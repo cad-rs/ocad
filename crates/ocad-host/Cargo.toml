@@ -1,0 +1,9 @@
+[package]
+name = "ocad-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "winit + wgpu test host for ocad-render (private; never published)."
+
+publish = false

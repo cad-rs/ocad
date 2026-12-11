@@ -1,0 +1,10 @@
+[package]
+name = "ocad-step"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "STEP (AP203/AP214/AP242) reader and writer."
+
+[lints]
+workspace = true

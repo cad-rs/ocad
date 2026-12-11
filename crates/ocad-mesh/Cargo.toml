@@ -1,0 +1,10 @@
+[package]
+name = "ocad-mesh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Mesher-facing data-model interface over the kernel."
+
+[lints]
+workspace = true

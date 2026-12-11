@@ -1,0 +1,10 @@
+[package]
+name = "ocad-math"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Math foundations: transforms, intervals, filtered exact predicates, root isolation."
+
+[lints]
+workspace = true

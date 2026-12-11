@@ -1,0 +1,10 @@
+[package]
+name = "ocad"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Session and typed-operation facade over the ocad kernel."
+
+[lints]
+workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "ocad-healing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Healing: defect analysis and repair."
+
+[lints]
+workspace = true

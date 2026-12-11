@@ -1,0 +1,220 @@
+//! Repository tooling driver, invoked as `cargo xtask <command>`.
+//!
+//! Commands:
+//! - `layers`: verify the dependency-direction rules of docs/requirements.md (chapter 6).
+//! - `ci`: the pre-push gate — rustfmt check, clippy with warnings denied, layer check, tests.
+
+use std::collections::BTreeMap;
+use std::process::{Command, ExitCode};
+
+/// Kernel crates (docs/requirements.md, chapter 6): pure computation, no I/O, no threads.
+const KERNEL: [&str; 12] = [
+    "ocad-math",
+    "ocad-geom",
+    "ocad-topo",
+    "ocad-geomalgo",
+    "ocad-brep",
+    "ocad-build",
+    "ocad-topoalgo",
+    "ocad-modeling",
+    "ocad-healing",
+    "ocad-assembly",
+    "ocad-tess",
+    "ocad-step",
+];
+
+/// Crates above the kernel.
+const ABOVE: [&str; 4] = ["ocad", "ocad-agent", "ocad-render", "ocad-mesh"];
+
+/// Private crates: never published, never a dependency of a published crate.
+const PRIVATE: [&str; 3] = ["ocad-draw", "ocad-host", "ocad-adapt"];
+
+fn is_kernel(name: &str) -> bool {
+    KERNEL.contains(&name)
+}
+
+fn is_private(name: &str) -> bool {
+    PRIVATE.contains(&name) || name == "xtask"
+}
+
+/// Crate name -> its ocad-* normal dependencies (dev and build deps are ignored;
+/// externals are ignored because the rules only constrain intra-workspace edges).
+fn workspace_graph() -> Result<BTreeMap<String, Vec<String>>, String> {
+    let output = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()
+        .map_err(|e| format!("failed to run cargo metadata: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("failed to parse cargo metadata: {e}"))?;
+    let packages = value["packages"]
+        .as_array()
+        .ok_or_else(|| "cargo metadata output has no packages array".to_string())?;
+
+    let mut graph = BTreeMap::new();
+    for package in packages {
+        let name = package["name"]
+            .as_str()
+            .ok_or_else(|| "package without a name".to_string())?
+            .to_string();
+        let mut deps = Vec::new();
+        if let Some(list) = package["dependencies"].as_array() {
+            for dep in list {
+                let kind = dep["kind"].as_str();
+                if kind != Some("normal") && !kind.is_none() {
+                    continue;
+                }
+                if let Some(dep_name) = dep["name"].as_str() {
+                    if dep_name.starts_with("ocad") {
+                        deps.push(dep_name.to_string());
+                    }
+                }
+            }
+        }
+        graph.insert(name, deps);
+    }
+    Ok(graph)
+}
+
+fn check_layers(graph: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut report = |crate_name: &str, dep: &str, msg: &str| {
+        violations.push(format!("{crate_name} -> {dep}: {msg}"));
+    };
+
+    for (crate_name, deps) in graph {
+        for dep in deps {
+            if is_kernel(crate_name) && (ABOVE.contains(&dep.as_str()) || is_private(dep)) {
+                report(
+                    crate_name,
+                    dep,
+                    "kernel crates must not depend on above-kernel or private crates (chapter 6, rule 1)",
+                );
+            }
+            if crate_name == "ocad-math" && dep.starts_with("ocad") {
+                report(crate_name, dep, "the math crate must stay a leaf");
+            }
+            if (crate_name == "ocad-geom" && dep == "ocad-topo")
+                || (crate_name == "ocad-topo" && dep == "ocad-geom")
+            {
+                report(
+                    crate_name,
+                    dep,
+                    "ocad-geom and ocad-topo must not depend on each other; they meet in ocad-brep (rule 1)",
+                );
+            }
+            if crate_name == "ocad-render" && dep.starts_with("ocad") {
+                report(
+                    crate_name,
+                    dep,
+                    "the renderer must not depend on any ocad crate; it only consumes tessellation output (R-03, rule 5)",
+                );
+            }
+            if crate_name == "ocad-agent" && dep != "ocad" {
+                report(
+                    crate_name,
+                    dep,
+                    "the agent layer depends only on the facade crate ocad (rule 3)",
+                );
+            }
+            if crate_name == "ocad-mesh" && !is_kernel(dep) {
+                report(
+                    crate_name,
+                    dep,
+                    "ocad-mesh may depend only on kernel crates (chapter 6)",
+                );
+            }
+            if crate_name == "ocad" && !is_kernel(dep) {
+                report(
+                    crate_name,
+                    dep,
+                    "the facade depends only on kernel crates; agent-layer code lives in ocad-agent (rule 3)",
+                );
+            }
+            if !is_private(crate_name) && is_private(dep) {
+                report(
+                    crate_name,
+                    dep,
+                    "published crates must not depend on private crates (rule 10)",
+                );
+            }
+        }
+    }
+    violations.sort();
+    violations.dedup();
+    violations
+}
+
+fn cmd_layers() -> Result<(), String> {
+    let graph = workspace_graph()?;
+    let violations = check_layers(&graph);
+    if violations.is_empty() {
+        println!("dependency layering OK ({} crates checked)", graph.len());
+        Ok(())
+    } else {
+        for v in &violations {
+            println!("VIOLATION {v}");
+        }
+        Err(format!("{} layering violations", violations.len()))
+    }
+}
+
+/// Run one cargo step, streaming its output, and fail the gate on error.
+fn run_step(label: &str, args: &[&str]) -> Result<(), String> {
+    println!("==> {label}");
+    let status = Command::new("cargo")
+        .args(args)
+        .status()
+        .map_err(|e| format!("failed to run cargo {label}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("step failed: {label}"))
+    }
+}
+
+fn cmd_ci() -> Result<(), String> {
+    run_step("rustfmt", &["fmt", "--all", "--", "--check"])?;
+    // missing_docs stays a warning until 1.0 (TS-06); only clippy lints deny here.
+    run_step(
+        "clippy",
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+            "-A",
+            "missing_docs",
+        ],
+    )?;
+    cmd_layers()?;
+    run_step("test", &["test", "--workspace"])?;
+    println!("ci gate passed");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let command = std::env::args().nth(1);
+    let result = match command.as_deref() {
+        Some("layers") => cmd_layers(),
+        Some("ci") => cmd_ci(),
+        _ => {
+            eprintln!("usage: cargo xtask <layers|ci>");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}

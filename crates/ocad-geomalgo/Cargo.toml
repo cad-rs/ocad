@@ -1,0 +1,10 @@
+[package]
+name = "ocad-geomalgo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Geometry algorithms: intersection, projection and extrema, approximation, surface construction."
+
+[lints]
+workspace = true

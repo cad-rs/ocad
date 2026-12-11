@@ -1,0 +1,10 @@
+[package]
+name = "ocad-assembly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Assembly structure and spatial indexing for large assemblies."
+
+[lints]
+workspace = true

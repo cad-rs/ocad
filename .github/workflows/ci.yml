@@ -1,0 +1,44 @@
+# Draft CI per docs/tech-selection.md TS-07 (pending confirmation of the repo host).
+# Native tests on three platforms, an MSRV job, and a wasm compile check.
+# The renderer image tests (headless browser) are added at M0 once the harness exists.
+
+name: ci
+
+on: [push, pull_request]
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      # missing_docs stays a warning until 1.0 (TS-06); only clippy lints deny here.
+      - run: cargo clippy --workspace --all-targets -- -D warnings -A missing_docs
+      - run: cargo test --workspace
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.87
+      - run: cargo check --workspace
+
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      # Kernel, facade and renderer must keep compiling for the browser;
+      # the windowing host and the OCCT/SolidCraft tools are native-only.
+      - run: >
+          cargo check --workspace --exclude ocad-host --exclude ocad-draw
+          --exclude ocad-adapt --target wasm32-unknown-unknown

@@ -1,0 +1,10 @@
+[package]
+name = "ocad-build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Low-level modeling: assembling and editing topology without intersection or solving."
+
+[lints]
+workspace = true

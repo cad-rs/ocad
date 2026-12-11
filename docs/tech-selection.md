@@ -1,0 +1,209 @@
+# OCAD 技术选型
+
+> 版本 0.3 草案 · 2026-12-11 · 状态: 讨论中
+>
+> 依据: 需求文档 (docs/requirements.md) 和 AGENTS.md. 本文档把需求文档第 7 章的一行式选型展开成可执行的决策, 并补上需求文档没有覆盖、但开工就要定的技术选择. 需求文档已确认的不再论证, 只标出处.
+>
+> 三种状态: **已定** = 需求文档或 AGENTS.md 已确认; **建议** ❓ = 我的推荐, 待你确认; **M0 验证** = 要实测才有结论, 结论写进决策记录 (`docs/adr/`).
+>
+> 依赖的版本和许可是 2026-12-11 按 crates.io 登记信息核对的快照; 用时再查当日值.
+>
+> **0.3 变更**: 新增 TS-46: rcad-pro 的 `rcad-core` 设计为可替换内核层, 最终由本内核经它接入 rcad-pro 的应用与工具 (已确认意图); 适配器私有不发布, 时点 ❓ M4 后评估. 并注明 rcad-pro 内部曾用 ocad 名称的部件将改名.
+>
+> **0.2 变更**: 渲染代码的来源定了 (已确认): `ocad-render`/`ocad-host` 从前期项目 rcad-pro 的 `rcad-render`, `rcad-scene`, `dev-host` 改造, 不从零写 (TS-44), 部分渲染研制省去; `rcad-draw` 抽查 62/64 个文件引用 OCCT 源码, 与内核同属不可复制, 只作只读参照 (TS-45). wgpu 要从 gpui 定制的 git 修订迁到 crates.io 版; rcad-render 内部的 glam 去留列为 M0 决策 (TS-10 补充).
+>
+> **0.1 变更**: 初稿. 后补: TS-16 点明关联表即常说的 arena.
+
+## 1. 决策总览
+
+| ID | 领域 | 决策 | 状态 |
+|---|---|---|---|
+| TS-01 | 语言与版次 | Rust stable, edition 2024; nightly 只给工具 (Miri、fuzz) | 建议 |
+| TS-02 | 最低 Rust 版本 | 1.87 (wgpu 的下限; 已实测 1.87 支持 edition 2024 和 `next_up`) | 建议 ❓ |
+| TS-03 | 工程形态 | 单 workspace, 统一版本号; `xtask` 成员 + cargo 别名 | 已定 (AGENTS.md) |
+| TS-04 | 目标平台 | macOS / Windows / Linux / `wasm32-unknown-unknown` | 已定 (第 3 章) |
+| TS-05 | wasm 工具链 | wasm-bindgen 0.2.130, wasm-bindgen-test 0.3.80, wasm-pack 0.15.1; wasm-opt 与 twiggy 只量体积 | 已定 (第 7 章) / 建议 (工具清单) |
+| TS-06 | 代码质量门 | 内核与发布 crate `#![forbid(unsafe_code)]`, 禁 unwrap/expect/panic; cargo-deny 管许可与重复; 1.0 后 cargo-semver-checks | 已定 (5.9) / 建议 (其余) |
+| TS-07 | CI | 三平台原生 + wasm 构建 + Node 上的 wasm 测试; 渲染图像测试用无头浏览器 ❓ | 建议, M0 验证 |
+| TS-08 | 仓库布局 | `AGENTS.md`, `docs/` (中文), `crates/`, `xtask/`, `examples/`, `benches/`, `.cargo/`, `temp/` (git 忽略) | 已定 (AGENTS.md) / 建议 (其余) |
+| TS-09 | Python | uv 管理, 只做分析与探针, 不进构建路径 | 已定 (AGENTS.md) |
+| TS-10 | 数学库 | nalgebra 全栈; 内核 f64, GPU 边界 f32 | 已定 (规则 11) |
+| TS-11 | 超越函数 | 显式调用纯 Rust 的 `libm` crate, 不用内建入口 | 建议 ❓, M0 验证 |
+| TS-12 | 精确判定 | 快筛 → 扩展精度 → 精确有理数; crate 候选收敛为 dashu 与 num-bigint/num-rational | 建议, M0 验证 |
+| TS-13 | 区间算术 | 自制小模块, `next_up`/`next_down` 定向舍入 | 建议 |
+| TS-14 | 多项式求根 | 四次以内闭式; 高次 Sturm/区间细分, 有理数算术 | 已定 (G-11) / 建议 (实现) |
+| TS-15 | 集合与顺序 | 输出依赖迭代顺序的地方不用 HashMap 的顺序; 热路径哈希用 rustc-hash | 建议 |
+| TS-16 | 拓扑存储 | 关联表 + 32 位类型化索引, 存好父子与邻接, SoA 数组; 不引第三方容器库 | 已定 (K-01, K-11, L-03) / 建议 (布局) |
+| TS-17 | 不可变体 | 体是不可变值, 几何去重共享, 快照只留句柄 | 已定 (规则 13) / 建议 (粒度) |
+| TS-18 | 几何表示 | 解析曲面是枚举变体; 程序性曲面存定义 + 逼近 + 精确性类别 | 已定 (4.16) / M1 细化 |
+| TS-19 | 求交策略 | 按曲面对分派: 闭式 → 代数 (Sturm) → 数值 (登记) | 已定 (G-09, G-10) / 建议 (实现) |
+| TS-20 | 布尔架构 | 求交 → 分割 → 精确分类 → 重建 → 校验; 溯源在重建时记录 | 建议, M0 验证 |
+| TS-21 | 圆角倒角 | 滚球定义; 能解析的解析, 其余逼近并存 | 建议, M0 验证 |
+| TS-22 | 偏移抽壳 | 偏移面是定义; 抽壳 = 面偏移 + 侧壁 | 建议, M0 验证 |
+| TS-23 | 细分算法 | 边先离散, 面在参数域做约束 Delaunay; 扁平缓冲分块输出 | 建议, M0 验证 |
+| TS-24 | STEP | 自研四层: tokenizer → 语法解析 → schema 生成的实体 → AP 映射; schema 取自 stepcode | 已定 (第 7 章) / 建议 (分层) |
+| TS-25 | 会话层 | 类型化操作 + 世代句柄; 原子性靠提交新体实现 | 建议 |
+| TS-26 | 容差与命名 | 分层接口, 默认混合方案 | 已定 (4.14, 4.18) |
+| TS-27 | wasm 绑定 | wasm-bindgen; 热路径走扁平缓冲, 不走 serde_json | 已定 (wasm-bindgen) / 建议 (扁平缓冲) |
+| TS-28 | MCP | rmcp 3.13.0, 只在原生侧 (`ocad-agent` 非默认 feature) | 已定 (rmcp) / 建议 (仅原生) |
+| TS-29 | schema 生成 | schemars 1.2.3 | 已定 (第 7 章) |
+| TS-30 | 会话格式 | 自研格式库, 编解码在 `ocad-agent` | 已定 (4.17) |
+| TS-31 | 渲染后端 | wgpu 31.0.1; WebGPU 一等, WebGL2 尽力支持 | 已定 (R-15) |
+| TS-32 | 着色器 | WGSL, 保持 naga 能翻译到 GLSL ES 3.0 的子集 | 建议 |
+| TS-33 | 线与拾取 | 线用屏幕空间扩展; 拾取用 ID 缓冲 | 建议 |
+| TS-34 | 抗锯齿 | MSAA 4x 为默认候选 | M0 验证 |
+| TS-35 | 剖析 | GPU timestamp query; CPU 用 Instruments/samply; 体积用 twiggy + wasm-opt + brotli | 建议 |
+| TS-36 | 窗口 | winit 0.30.13, 只在 `ocad-host` | 已定 (第 7 章) |
+| TS-37 | 属性测试 | proptest 1.12.0 | 建议 |
+| TS-38 | 诊断快照 | insta 或 expect-test, M0 定 | 建议 |
+| TS-39 | 模糊测试 | cargo-fuzz (libFuzzer) + arbitrary; Miri 过解析器 | 建议 |
+| TS-40 | 基准 | 自研 `cargo xtask bench` 按真实用例集计分; criterion 只做微基准 | 建议 |
+| TS-41 | 渲染回归 | 离屏 PNG 数值比对, 按后端分档容差 | 建议, M0 验证 |
+| TS-42 | Tcl | 嵌入系统 Tcl + 自制最小 FFI 绑定, 只在私有 `ocad-draw` | 建议, M0 验证 (DT-02) |
+| TS-43 | OCCT 对照 | 用本机已有构建做外部对照; wasm 差距用本机 emsdk 试编 | 建议, M0 验证 |
+| TS-44 | 渲染代码来源 | 从 rcad-pro 的 rcad-render, rcad-scene, dev-host 改造, 不从零写; 部分渲染研制省去 | 已确认 |
+| TS-45 | rcad-draw 的处置 | 62/64 个文件引用 OCCT 源码, 只读参照不复制; 命令清单与语义笔记是它的价值 | 已确认 (5.7) |
+| TS-46 | rcad-core 接入 | rcad-pro 的可替换内核层, 最终由本内核接入替换其移植内核; 适配器私有不发布 | 已确认意图, 时点 ❓ |
+
+## 2. 工具链与工程
+
+- **TS-01 语言与版次 (建议 ❓)**: 开发和 CI 都在 stable; edition 2024 (1.85 起). nightly 只给工具: Miri 查解析器的未定义行为, libFuzzer 做模糊测试. 内核代码不依赖任何 nightly 特性.
+- **TS-02 最低 Rust 版本 (建议 ❓)**: 全部 crate 声明同一 `rust-version = "1.87"`. 1.87 是 wgpu 31 的 MSRV (README 原文: "our MSRV is **1.87**"); edition 2024 (1.85) 和 `f64::next_up`/`next_down` 都已在本机 1.87 工具链上实测通过. CI 里加一个 1.87 的编译检查. 发 1.0 前复核一次.
+- **TS-03 工程形态 (已定机制)**: 根目录一个 Cargo workspace, 成员是第 6 章的 20 个 crate 加 `xtask`; 统一版本号 (workspace 级); 私有 crate (`ocad-draw`, `ocad-host`, `ocad-adapt`) 设 `publish = false` (5.8). `.cargo/config.toml` 里加 `xtask = "run -p xtask --"`.
+- **TS-05 wasm 工具链**: wasm-bindgen 0.2.130 与 wasm-bindgen-test 0.3.80 (测试在 Node 上跑); wasm-pack 只在出 npm 形态时用, 内核的 wasm 产物用 `cargo build --target wasm32-unknown-unknown` 加 wasm-bindgen 生成; 体积度量用 wasm-opt (Binaryen) 和 twiggy, brotli 压缩比用 brotli crate. 本机已装 wasm-pack 0.12.1 与 wasm-bindgen-test-runner 0.2.129, M0 升到与 crate 匹配的版本.
+- **TS-06 代码质量门**: 内核 crate 与发布 crate 一律 `#![forbid(unsafe_code)]` (5.9; FFI 只出现在私有 `ocad-draw` 的 Tcl 绑定里); workspace 级 lint 禁 `unwrap`/`expect`/`panic!`/`todo!`/`dbg!`/`println!`, 切片访问走带 `debug_assert` 的访问器; 公开 API 文档缺失在 1.0 前从 warn 收紧为 deny; `cargo deny` 检查许可白名单、重复依赖和安全通告; 1.0 之后 `cargo semver-checks` 进 CI.
+- **TS-07 CI (建议 ❓, M0 验证)**: 假定仓库在 GitHub 上, 用 GitHub Actions. 每个 PR: 三平台原生构建与测试 (Linux x86_64, macOS arm64, Windows), wasm 构建 + Node 上跑同一套测试 (第 6 章规则 8); 每夜: fuzz 与基准; 渲染图像测试跑在无头浏览器里 (WebGPU 用 SwiftShader, WebGL2 用 ANGLE), 这套环境 M0 先搭通再定通过标准. 基准要有固定的对照机器, 否则趋势没有意义.
+- **TS-08 仓库布局**: 根目录: `AGENTS.md`, `docs/` (需求文档、本档、路线图、决策记录, 中文), `crates/<crate 名>/`, `xtask/`, `examples/` (英文, 发布), `benches/` (用例集清单、黄金属性、结果趋势), `.cargo/`, `temp/` (git 忽略, AGENTS.md 第 3 条). `cargo xtask` 的子命令: `ci` (fmt+clippy+deny+测试), `layers` (用 cargo metadata 校验依赖方向, 第 6 章规则 1), `bench`, `corpus` (按种子生成合成语料), `draw` (跑 DRAW 套件), `step-gen` (EXPRESS → Rust), `wasm-size`, `occt` (驱动对照程序).
+- **TS-09 Python (已定)**: 只用于数据分析和一次性探针, 全部走 uv (AGENTS.md 第 2 条), 不进构建路径和发布物.
+
+## 3. 数学与数值
+
+- **TS-10 数学库 (已定)**: nalgebra 0.35.0 全栈, 不引 glam (规则 11). 上传 GPU 用 `convert-bytemuck` 特性; 三维向量按 WGSL 对齐补到 16 字节 (R-16). 渲染器 CPU 侧小向量 f32 的性能是否够, 是需求文档第 7 章留的 M0 实测项. **glam 的例外 (❓ M0 决策)**: rcad-pro 的 rcad-render 内部用 glam 0.29 (2026-12-11 核对), 接入它就带进了 glam. 规则 11 的原话允许"某个渲染依赖非用 glam 不可时, 只在渲染器的边界上转换"; 现在的问题是把整只渲染器算进这个例外, 还是把它的 glam 改成 nalgebra f32. M0 按改造代价和十万实例的性能差来定 (TS-44 的评估范围); 若保留, glam 只出现在 `ocad-render` 一个 crate, 不进内核.
+- **TS-11 超越函数 (建议 ❓, M0 验证)**: 内核与细分里的 `sin`/`cos`/`tan`/`asin`/`atan2`/`exp`/`log`/`pow` 全部显式调用纯 Rust 的 `libm` crate (0.2.16, MIT), 不用 `f64::sin` 这类内建入口. 依据: 原生平台的内建入口走系统数学库 (macOS libsystem_m、glibc 各不相同), 而 `wasm32-unknown-unknown` 没有系统数学库, 走 compiler-builtins 自带的纯 Rust libm (compiler-builtins 主 Cargo.toml 按路径依赖 libm, 2026-12-11 核对). 同一个表达式在两类平台上不是同一份实现, 5.3 的"细分输出逐字节一致"就会破. 做法: `ocad-math` 里包一层 `sin`/`cos`/…, 内核只准用这一层. M0 要回答两件事: (a) 原生与 wasm、libm crate 与系统库之间的逐位差异有多大; (b) libm crate 在细分热路径上的开销占比. 个别函数 (如圆离散化) 可以改用半角递归加 `sqrt` (`sqrt` 是 IEEE 精确运算) 来避开超越函数, 按实测结果逐个定.
+- **TS-12 精确判定 (M0 验证)**: 分层谓词: f64 快筛 (带误差界) → 拿不准走扩展精度 (双 double 或浮点展开, 自制, 算法取自公开文献, 按自己的规格实现) → 再拿不准走精确有理数. 精确有理数的 crate 候选已收敛: `dashu-int` 0.6.3 + `dashu-ratio` 0.6.2 (MIT OR Apache-2.0, 2026-12-06 发布, 纯 Rust) 对 `num-bigint` 0.4.8 + `num-rational` 0.1.43 (MIT OR Apache-2.0, 经 nalgebra 传递已在依赖图里). **排除**: malachite 系列 (LGPL-3.0-only, 违反 5.7); ibig (2022-09 后未更新). M0 用谓词密集的布尔用例在原生和 wasm 上比耗时与 wasm 体积, 过滤命中率目标 > 99%, 常规路径接近双精度 (G-06 的验收).
+- **TS-13 区间算术 (建议)**: 自制 `Interval<f64>` 模块, 定向舍入用 `next_up`/`next_down`. 只覆盖内核需要的运算 (加减乘除、内积、多项式求值、切比雪夫区间), 不引通用区间算术库.
+- **TS-14 多项式求根 (已定策略)**: 四次以内闭式解; 更高次用 Sturm 序列或区间细分做根隔离, 系数运算用 TS-12 的有理数. 不用没有收敛保证的迭代 (G-11).
+- **TS-15 集合与顺序 (建议)**: 5.3 要求结果确定, 所以凡是输出依赖迭代顺序的地方, 一律用 `BTreeMap`、排序后的 `Vec` 或按索引打包的结构, 不依赖 `HashMap` 的迭代顺序; 输出实体按稳定键排序. 热路径的无序查找用 `rustc-hash` 2.1.4 的哈希表, 但只用于不影响输出的场合.
+
+## 4. 内核的数据模型与算法
+
+- **TS-16 拓扑存储 (已定原则, 建议布局)**: 关联表, 即常说的 arena 写法 (对象存进数组, 引用用索引, 不用指针和引用计数): 每类实体一张 SoA 表 (`Vec<T>`), 32 位类型化索引 (自制 newtype, 每类一个); 父子与邻接显式存储 (面的环、边的使用/半个边、壳的面段), 遍历不递归 (L-02); 历史记录挂在体上 (N-10). 不引 slotmap/im/rpds 这类库: 索引都由表自己管理, 持久化结构不需要 (快照走体级共享, TS-17). 布局按"每面内存 ≤ 1 KB" (5.2) 在 M0 实测校准.
+- **TS-17 不可变体 (已定原则, 建议粒度)**: 体是不可变值 (规则 13): 操作成功后提交新体, 失败什么都不改 (C-02 的原子性); 快照 = 保存句柄列表 (C-05), 不复制未改动的体; 几何对象去重共享 (K-10 的几何哈希做 intern). 粒度取"体级": 体内部允许整体重建, 会话级的局部性 (C-09) 不受影响.
+- **TS-18 几何表示 (已定原则, M1 细化)**: 解析曲面是枚举的五个变体 (平面、圆柱、圆锥、球、圆环), 任何精确操作不得把它转成 B 样条 (G-01); 有理 Bézier、B 样条、NURBS 统一成一种分段有理 B 样条表示; 拉伸面、旋转面、直纹面、偏移面、螺旋线存"定义 + 逼近 + 精确性类别 + 误差界" (4.16, G-02); 面上参数曲线、裁剪曲线、组合曲线是独立类型; 位置变换 (K-06) 作为共享几何的属性单独存. 曲线类型同理.
+- **TS-19 求交策略 (已定策略, 建议实现)**: 按曲面对的类型分派 (G-10): 平面与任意二次曲面、共轴或轴线平行的二次曲面之间走闭式解; 其余二次曲面对走代数方法 (隐式化 + 结式 + TS-14 的根隔离); B 样条对走数值步进加细分, 全部登记在数值方法清单 (G-12) 里, 结果是带证书的逼近. 线面、线线求交同理分层. 实现入口收敛在 `ocad-geomalgo` 的一个分派函数里.
+- **TS-20 布尔架构 (建议, M0 验证)**: 流水线: 求交 → 分割 (把相交的面和边切开) → 分类 (每个碎片对两个操作数做内外判定, 用 TS-12 的精确谓词) → 重建 (按分类拼新壳, 溯源逐面逐边记录, N-09) → 校验 (K-09). 非破坏性; 模糊布尔和胶合是容差策略的操作级覆盖 (TL-02). M0 的 spike 用真实 STEP 几何验证这条流水线, 重点看退化情形 (共面、近相切).
+- **TS-21 圆角倒角 (建议, M0 验证)**: 定义用滚球; 两平面之间的圆角是解析圆柱面, 直接精确表示; 一般情形脊线和圆角面是逼近, 定义并存 (4.16). 变半径、面圆角、全圆角在其上扩展.
+- **TS-22 偏移抽壳 (建议, M0 验证)**: 偏移面是一种定义 (平面、球、圆柱、圆锥的偏移仍是同类解析曲面, 精确; 一般 B 样条的偏移逼近带证书); 抽壳 = 各面偏移 + 边界处补侧壁 + 求交修剪; 加厚 = 偏移 + 侧壁成实体.
+- **TS-23 细分算法 (建议, M0 验证)**: 三步: (a) 边先按弦高与角度误差离散, 相邻面共享同一条折线 (不裂缝, T-05 的边线数据同源); (b) 面在参数域内做带边界约束的 Delaunay 三角化, 内部按弦高加密; 判定用 TS-12 的谓词, 缝边、退化边、周期面单独处理; (c) 输出 SoA 扁平缓冲, 分块 (T-06), 零拷贝过 wasm 边界. LOD 按弦高分档, 缓存键 = (原型, 弦高, 角度), 可丢弃可重建 (T-09). 自制 CDT, 不引第三方剖分库 (细分是自研范围, 5.7).
+- **TS-24 STEP (已定自研, 建议分层)**: 四层: 字节级流式 tokenizer (增量状态, 输入分块送入, F-03) → Part 21 语法解析 (实体、复杂实例、列表/集合、`\X2\` 转义) → 由 EXPRESS schema 生成的实体定义 (构建期代码生成, `cargo xtask step-gen`) → AP203 / AP214 / AP242 的映射. schema 来源用 stepcode 仓库的 `data/` (BSD-3, 含 ap203 / ap214e3 / ap242 等, 2026-12-11 经 GitHub API 核对), ❓ 逐个核对 .exp 文件自带的版权声明, 不从 OCCT 资源目录取 (5.7). 写出按稳定键排序加去重 (F-02), 输出逐字节确定 (5.3); 浮点文本用 Rust 的最短往返格式 (`{:e}` 已实测) 按 STEP 的实数字面量规则包一层.
+- **TS-25 会话层 (建议)**: `Session` 持有体的表、命名方案、容差策略、认证开关、操作日志; 句柄 = (体索引, 世代号), 世代号防用过期句柄; 操作是强类型参数结构, 入口做校验 (A-01); 批量操作支持只试运行 (C-08); 原子性靠 TS-17 的提交语义, 不靠回滚快照.
+- **TS-26 容差与命名 (已定)**: 分层接口按 4.14 和 4.18; 默认命名方案与默认混合方案是内核自带实现; SolidCraft 的命名方案在适配器里做第二套 (SC-07); TL-04 的第二套容差实现留 P2.
+
+## 5. 内核之上
+
+- **TS-27 wasm 绑定 (已定 wasm-bindgen, 建议扁平缓冲)**: 热路径 (细分结果、批量操作、测量) 的参数与返回值用扁平缓冲 (`Float64Array`/`Uint32Array` 视图) 零拷贝传递, 不走 JSON 序列化; 冷路径 (schema、诊断) 才用 serde. 延迟预算按 A-08 验收 (绑定层 1 ms).
+- **TS-28 MCP (已定 rmcp, 建议仅原生)**: rmcp 3.13.0 (Apache-2.0, 官方 SDK). 它建立在 tokio 上 (README 原文: "with tokio async runtime"), 所以 MCP 适配器是 `ocad-agent` 的非默认 feature, 只编进原生的 stdio 服务; 内核 crate 保持无线程 (第 6 章规则 4). 浏览器侧不开 MCP 服务: 页面侧用自己的 JS 接口把工具暴露给 agent, schema 同样来自 TS-29.
+- **TS-29 schema 生成 (已定)**: schemars 1.2.3 从 Rust 类型生成 JSON Schema; 工具清单由类型化操作注册表生成, 带长度预算 (第 10 章默认).
+- **TS-30 会话格式 (已定)**: 容器沿用自研格式库 (按 4.17 的两条要求改造: 块自描述、追加写入), 编解码在 `ocad-agent`; 内核只定义装什么 (SF-01..SF-08).
+- **TS-46 rcad-core 接入 (已确认意图, 时点 ❓)**: rcad-pro 的 `rcad-core` 设计为可替换内核层, 最终由本内核经这个接缝接入 rcad-pro 的应用与工具, 替换它现在的 OCCT 移植内核. 它是继 SolidCraft 的 `Backend` (SC-01..SC-07) 之后第二个外部检验与采用面, 而且是自有代码, 许可无碍 (个别 OCCT 翻译片段除外, 按 TS-45 的规则甄别). 适配器仓库内私有, 不发布. 两个前提: (a) 接缝的精确形状以接入时 rcad-core 的定义为准 — 它仍在频繁变动; (b) rcad-pro 内部曾用 ocad 名称的部件将改名, 与本项目的 `ocad-*` crate 区分 (crates.io 名称已核对未被占用, 需求第 6 章). 时点倾向 M4 后内核操作面稳定时评估, M5 落地 (路线图 M5, 第 10 节).
+
+## 6. 渲染器
+
+- **TS-31 后端 (已定)**: wgpu 31.0.1 直接依赖 (R-15). 官方支持表 (README, 2026-12-11): wasm 上 WebGPU 是"一等支持", WebGL2 是"尽力支持" (downlevel); 所以 R-01 的 WebGL2 回退按尽力定位: 功能可降级, 图像回归的容差按后端分档 (TS-41). wgpu 的 MSRV 是 1.87 (TS-02 的依据). 注意 rcad-pro 的 rcad-render 目前钉在 gpui 定制的 wgpu git 修订上 (为了和 GPUI 应用共用设备), 接入时迁回 crates.io 的稳定版, 这是接入工作的一部分 (TS-44).
+- **TS-32 着色器 (建议)**: WGSL 编写, 只用 naga 能翻译到 GLSL ES 3.0 的子集 (WebGL2 回退经 naga 转译), 不用 subgroup 等 Web 回退不支持的能力; 着色器里的常量与布局对齐 R-16.
+- **TS-33 线与拾取 (建议)**: 边折线在屏幕空间扩展成三角形带, 线宽不依赖硬件线宽 (R-09), 按边的类别 (边界/光滑) 分色; 拾取用 ID 缓冲: 一遍渲染把 (实例, 面/边/顶点) 编号写进附件, 读一个像素就映射回内核实体 (R-11).
+- **TS-34 抗锯齿 (M0 验证)**: 默认候选 MSAA 4x (三条路径都支持); M0 的图像对比管线跑通后定容差和基线.
+- **TS-35 剖析 (建议)**: GPU 侧用 wgpu 的 timestamp query (可再评估 wgpu-profiler 0.28.0, 与 wgpu 31 的版本配套关系待核实); CPU 侧 macOS 用 Instruments、Linux 用 samply/perf; 内存用 dhat 类工具测"每面内存"; wasm 体积用 twiggy 加 wasm-opt, brotli 体积用 brotli crate (5.2 的两个预算).
+- **TS-36 窗口 (已定)**: winit 0.30.13 只出现在 `ocad-host` (R-17); 渲染器只接受宿主给的 surface 或离屏纹理 (R-02).
+- **TS-44 代码来源 (已确认, 2026-12-11)**: `ocad-render` 以 rcad-pro 的 `rcad-render` (约 3.4 万行, MIT OR Apache-2.0) 和 `rcad-scene` (约 0.74 万行, 同许可) 为起点改造, 不从零写; `ocad-host` 以 `dev-host` (约 1.3 万行, Proprietary, 自有) 的窗口、事件循环、相机与统计部分为起点, sketch 会话模块不迁 (草图不在范围, 第 2 章). 2026-12-11 只读抽查: rcad-render 引用移植内核的只有 6/30 个文件 (集中 tessellate.rs), 引用 OCCT 源码的只有 1/30 (tessellate.rs); rcad-scene 集中在 bake.rs (细分烘焙). 处置: 摘除这两处, 细分数据改由 ocad 的细分层按 T-06 扁平缓冲供给; pick/highlight 的实体映射改挂 ocad 的标识. 它已有的能力覆盖 R-01..R-13 的大半 — 离屏 (headless), 相机, 裁剪, LOD, 拾取, 顺序无关透明 (oit.rs), 高亮与选择, 灯光与阴影, 叠加层 — 这就是"部分渲染研制可以不做"的范围, 逐条核对后在映射表 (路线图第 4 节) 记验收. 另: `rcad-mesh-wire` (ODSHM v1, 单文件零依赖的二进制网格线格式, Proprietary 自有) 是 T-06 跨 wasm 边界格式的现成候选, M0 一并评估.
+
+## 7. 测试与质量
+
+- **TS-37 属性测试 (建议)**: proptest 1.12.0 (MIT OR Apache-2.0): 随机操作序列的命名不变量 (4.14)、布尔体积恒等式 (5.6)、随机轮廓拉伸的黄金属性.
+- **TS-38 诊断快照 (建议)**: 诊断信息的 golden 测试用 insta 1.49.0 或 expect-test 1.5.1, M0 定 (诊断是英文文本, 快照要稳定).
+- **TS-39 模糊测试 (建议)**: cargo-fuzz 0.13.2 (libFuzzer) 加 arbitrary 1.5.0: 目标至少三个 — STEP 解析 (SF-15 同源)、会话格式解码 (SF-11)、公开 API 的随机操作序列 (K-08 的零 panic); 解析器另过 Miri. fuzz 发现的问题最小化后进回归集.
+- **TS-40 基准 (建议)**: 自研 `cargo xtask bench` 按需求 5.2 的计分规则实现: 真实用例集、完成率单列、黄金属性核验、中位数与 p99、可复现脚本、原生与 wasm 都跑; criterion 0.8.2 只用于微基准回归. 结果落 `benches/` 下的趋势文件.
+- **TS-41 渲染回归 (建议, M0 验证)**: 离屏渲染读回为 PNG (png 0.18.1), 与黄金图像做数值比对: 逐像素阈值 + 差异像素比例; 按后端 (原生三 API、WebGPU、WebGL2) 分档容差; 黄金图像放测试数据目录, 不进发布物. 这同时是 A-05 数值化图像比对的实现.
+- **TS-42 Tcl (建议, M0 验证 = DT-02)**: 嵌入真正的 Tcl (C 库), 在私有 `ocad-draw` 里自制最小 FFI 绑定 (unsafe 只在这一个私有 crate). 依据: 仓库里的纯 Rust Tcl 都不可用 — `tcl` crate 停在 2024-02, `molt` 在 crates.io 上停在 2020 年的 0.3.1, 而测试脚本是真 Tcl 程序 (过程、正则、命令替换), 自写解释器等于另立一个项目; 本机 OCCT 8.0.2 的 DRAWEXE 自己就链在 macOS 系统 Tcl 8.5.9 上 (otool 核对), 说明脚本在 Tcl 8.5 就能跑. Linux CI 用发行版的 Tcl 8.6. M0 验证三平台的绑定构建和简单用例组.
+- **TS-43 OCCT 对照 (建议, M0 验证)**: 对照程序用本机已有的 OCCT 8.0.2 构建 (`/Users/alex/works/OCCT-install`, 含 DRAWEXE-8.0.2 和 264 个 TK 库), 以外部进程方式经 DRAW 脚本驱动, 不链接进发布物 (1.3). "OCCT 在 wasm 和原生下的差距" (M0 第 7 项): 用本机 emsdk (5.0.0-13, 未在 PATH 上) 把内核相关的 TK 库编到 wasm 试一次; 编不出来就退回只记原生差距加公开资料, 并在决策记录里写明.
+- **TS-45 rcad-draw 的处置 (已确认按 5.7)**: rcad-pro 的 `rcad-draw` (83 文件约 3.1 万行) 是 OCCT DRAW 测试运行时的 Rust 实现, 但 2026-12-11 抽查确认: **62/64 个源文件引用 OCCT 的 .cxx/.hxx 源码** (Draw、DrawTrSurf、TestCommands 等), 带逐行的 verbatim / translated 标记 — 与内核移植同源的许可问题, 不能搬进 MIT 项目. 处置: 与 OCCT 本体同档, 只读参照 (5.7). 它的价值: 证明这条路线跑得通 (真 Tcl 驱动语料), 它的命令清单、parse.rules 的处理方式和检查命令的语义笔记是写我们自己规格 (DT-03/DT-04) 的最好底稿; 实现对着 ocad 的 API 重写. 无标记的自有部分 (会话运行时、注册表) 逐文件甄别后可迁, 甄别规则同 5.7.
+- **发布物检查 (已定)**: 每个 PR 上 `cargo deny` (许可白名单: MIT、Apache-2.0、Apache-2.0 WITH LLVM-exception、BSD-2/3、Zlib、ISC、CC0-1.0、Unicode-3.0、NCSA; 来源只允许 crates.io), 默认 feature 组合在原生和 wasm 上都能编译 (5.8).
+
+## 8. 候选依赖核对表 (2026-12-11 快照)
+
+许可均已按 crates.io 核对, 全部在 5.7 的白名单内; 排除项单独说明. "内核"列 = 是否进入内核 crate 的依赖.
+
+| crate | 版本 | 许可 | 最近发布 | 用在哪 | 内核 |
+|---|---|---|---|---|---|
+| nalgebra | 0.35.0 | Apache-2.0 | 2026-05-24 | 全栈数学 | 是 |
+| simba / num-traits / num-complex / num-rational | — | MIT OR Apache-2.0 | — | nalgebra 的传递依赖, 直接可用 | 是 (传递) |
+| libm | 0.2.16 | MIT | 2026-01-24 | 确定性超越函数 (TS-11) | 是 |
+| bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | 2026-07-19 | 缓冲上传 (R-16) | 否 (渲染器) |
+| num-bigint | 0.4.8 | MIT OR Apache-2.0 | 2026-07-05 | 精确有理数候选 (TS-12) | 是 (M0 后定) |
+| dashu-int / dashu-ratio | 0.6.3 / 0.6.2 | MIT OR Apache-2.0 | 2026-12-06 | 精确有理数候选 (TS-12) | 是 (M0 后定) |
+| thiserror | 2.0.21 | MIT OR Apache-2.0 | 2026-09-23 | 错误类型 (诊断仍是自制结构, A-02) | 是 |
+| indexmap | 2.14.2 | Apache-2.0 OR MIT | 2026-09-05 | 保序映射 (TS-15) | 是 (按需) |
+| smallvec | 1.16.6 | MIT OR Apache-2.0 | 2026-11-18 | 热路径小数组 | 是 (按需) |
+| rustc-hash | 2.1.4 | Apache-2.0 OR MIT | 2026-12-04 | 无序查找的哈希 (TS-15) | 是 (按需) |
+| wgpu | 31.0.1 | MIT OR Apache-2.0 | 2026-12-05 | 渲染器 (TS-31), MSRV 1.87 | 否 |
+| winit | 0.30.13 | Apache-2.0 | 2026-03-02 | 测试宿主 (TS-36) | 否 |
+| wasm-bindgen / wasm-bindgen-test | 0.2.130 / 0.3.80 | MIT OR Apache-2.0 | 2026-10-30 | wasm 绑定与测试 | 否 (`ocad` 绑定层) |
+| web-sys / js-sys | 0.3.107 | MIT OR Apache-2.0 | 2026-10-30 | wasm 侧缓冲与回调 | 否 |
+| console_error_panic_hook | 0.1.7 | Apache-2.0 OR MIT | 2021-10-11 | wasm 开发期 panic 转发, 只在工具 | 否 |
+| serde / serde_json | 1.0.230 / 1.0.157 | MIT OR Apache-2.0 | 2026-12-08 / 2026-12-07 | 诊断、schema、日志 (第 7 章) | 否 (`ocad` 及以上) |
+| schemars | 1.2.3 | MIT | 2026-10-12 | 工具 schema (TS-29) | 否 (`ocad-agent`) |
+| rmcp | 3.13.0 | Apache-2.0 | 2026-12-09 | MCP 适配器 (TS-28, 依赖 tokio 1.54.1) | 否 (`ocad-agent` feature) |
+| rayon | 1.12.0 | MIT OR Apache-2.0 | 2026-04-14 | 会话层以上的可选并行 (第 7 章) | 否 |
+| log | 0.4.35 | MIT OR Apache-2.0 | 2026-10-30 | 工具与渲染器的日志门面 | 否 |
+| png | 0.18.1 | MIT OR Apache-2.0 | 2026-02-14 | 渲染回归与截图 (TS-41) | 否 |
+| clap | 4.6.10 | MIT OR Apache-2.0 | 2026-11-24 | 私有工具的命令行 | 否 |
+| proptest | 1.12.0 | MIT OR Apache-2.0 | 2026-10-10 | 属性测试 | 否 (dev) |
+| insta / expect-test | 1.49.0 / 1.5.1 | Apache-2.0 / MIT OR Apache-2.0 | 2026-10-03 / 2024-12-21 | 诊断快照, M0 二选一 | 否 (dev) |
+| criterion | 0.8.2 | Apache-2.0 OR MIT | 2026-02-04 | 微基准 | 否 (dev) |
+| cargo-fuzz / libfuzzer-sys / arbitrary | 0.13.2 / 0.4.13 / 1.5.0 | MIT OR Apache-2.0 / 含 NCSA / MIT OR Apache-2.0 | 2026-06-09 / 2026-06-04 / 2026-10-06 | fuzz (只进 fuzz 目标) | 否 (dev) |
+| cargo-deny / cargo-semver-checks / cargo-llvm-cov | 0.22.3 / 0.52.0 / 0.9.4 | MIT OR Apache-2.0 等 | 2026-12-03 / 2026-12-02 / 2026-12-06 | 质量门 | 否 (工具) |
+| wasm-opt (Binaryen) / twiggy / brotli | 0.133.0 / 0.8.0 / 9.1.5 | MIT OR Apache-2.0 等 | 2026-11-21 / 2025-06-15 / 2026-12-04 | 体积度量 | 否 (工具) |
+| mimalloc | 0.1.52 | MIT | 2026-05-22 | 私有工具的可选分配器 | 否 |
+| rcad-render / rcad-scene (自有) | — | MIT OR Apache-2.0 | rcad-pro, 2026-12-11 抽查 | ocad-render 的改造起点 (TS-44); 含 1 个引用 OCCT 的文件, 摘除 | 否 |
+| dev-host (自有) | — | Proprietary | rcad-pro, 同上 | ocad-host 的改造起点, 去 sketch 模块, 不发布 | 否 |
+| rcad-draw (自有) | — | MIT OR Apache-2.0, 含 OCCT 翻译 | rcad-pro, 同上 | 只读参照, 不复制 (TS-45) | 否 |
+| rcad-mesh-wire (自有) | — | Proprietary | rcad-pro, 单文件 | T-06 跨 wasm 边界格式的候选, M0 评估 | 否 |
+
+**排除的候选**: malachite / malachite-bigint / malachite-q 0.15.0 (LGPL-3.0-only, 5.7 不接受); ibig 0.3.6 (2022-09 后未更新); im 15.1.0 (MPL-2.0 且 2022 年后未更新, 且 TS-17 不需要持久化容器); `tcl` 0.1.9 / `tcl-sys` 0.2.0 (2023–2024 年后未更新, 依赖面杂, 改用自制最小 FFI, TS-42); `molt` 0.3.1 (2020 年后未更新, 不是完整 Tcl).
+
+## 9. M0 验证清单
+
+每项的结论写进 `docs/adr/` 对应决策记录, 并回填本文档的状态列.
+
+| # | 问题 | 方法 | 通过标准 | 决定 |
+|---|---|---|---|---|
+| 1 | MSRV 定在哪 | 全部 crate 在 1.87 下编译并测试 | 全绿 | TS-02 |
+| 2 | wasm 测试管线 | wasm-bindgen-test + Node 跑全套单测; 无头浏览器跑 WebGPU 与 WebGL2 图像测试 | CI 上可重复 | TS-07 |
+| 3 | 超越函数的差异与代价 | sin/cos/atan2/exp/log/pow 在原生三平台、wasm、libm crate 之间逐位比对; 细分热路径开销 | 差异清单成文; 开销占比可接受 (目标 < 5%) | TS-11 |
+| 4 | 精确有理数选型 | 真实 STEP 几何的布尔用例上, dashu 对 num-bigint/num-rational: 耗时、wasm 体积、过滤命中率 | 命中率 > 99%; 常规路径接近双精度 | TS-12 |
+| 5 | 认证的开销 | 扫掠构造最小样例: 定义 + 逼近 + 证明的误差界; wasm 上开关认证的耗时差 | 开销倍数有数, 可写进 4.16 的默认参数 | 4.16 力度 |
+| 6 | 拓扑布局 | 关联表 + SoA 的最小实现, 测每面内存与遍历吞吐 | 每面 ≤ 1 KB (5.2) | TS-16 |
+| 7 | 细分算法 | 参数域 CDT 的吞吐; 缝边、退化边、周期面的退化情形 | 吞吐与正确性有成数 | TS-23 |
+| 8 | STEP 大文件 | 500 MB 合成装配体: 流式 tokenizer 的结构可用时间 | ≤ 3 s (5.2) | TS-24 分块参数 |
+| 9 | Tcl 绑定 | 三平台编译链接; 跑通 helix 与 boolean 的简单用例组; 统计命令清单 | 用例组可跑; 命令清单成文; 通过率目标定了 | TS-42, DT-02/03/11 |
+| 10 | OCCT 的 wasm 差距 | emsdk 编内核相关 TK 库, 与原生同用例对比 | 能编则出数; 不能则记录退路 | TS-43, 5.2 口径 |
+| 11 | 渲染三路径 | 离屏图像对比可重复; MSAA 与后端差异量化 | 容差分档有数 | TS-34, TS-41 |
+| 12 | 渲染器 CPU 数学 | 十万实例变换: nalgebra f32 对 glam 0.34.3 | 达到 R-14 的帧预算 | 规则 11 的边界 |
+| 13 | 基线测量 | 解析速度、每面内存、细分吞吐、wasm 体积、启动与延迟 (5.2 全表) | 第 5 章的目标修订完 | 第 5 章 |
+| 14 | 渲染代码接入 | rcad-render/rcad-scene 摘除内核依赖, 对接 WP0.3/WP0.4 的细分输出; wgpu 迁到 crates.io 版; glam 的取舍按第 12 项的数据定; ocad-host 用 dev-host 核心 | 三后端 + wasm 图像对比可重复; 对移植内核的依赖清零 | TS-31, TS-44, 规则 11 |
+
+## 10. 待定问题
+
+1. ❓ 仓库宿主与 CI: 假定 GitHub + GitHub Actions (TS-07), 待确认.
+2. ❓ MSRV 最终值 (TS-02): 现按 1.87, 发 1.0 前复核.
+3. ❓ 精确有理数的 crate (TS-12): M0 后定.
+4. ❓ 诊断快照的 crate (TS-38): insta 对 expect-test, M0 定.
+5. ❓ 超越函数的逐函数选择 (TS-11): 全走 libm crate, 还是部分函数用递归避开, M0 后逐个定.
+6. ❓ wasm 构建配置: opt-level、LTO、panic 策略、`--max-memory`, 以体积与延迟实测定 (5.2 的 15 MB / 5 MB 预算).
+7. ❓ 命名接口与容差接口的精确形状: M1 以拉伸、体素和 M0 的布尔 spike 为准定, M2 布尔收口时复核 (4.14, 4.18).
+8. ❓ 适配器交换方式 (SC-06): 倾向进程内直接构造, M3 定.
+9. ❓ 剖分器移植的范围: 独立项目, M4 前单独讨论.
+10. ❓ 内核里的并行形态: 第 6 章规则 4 说内核无线程, 而布尔有"并行执行"的共用选项 (4.2). 建议的做法: 内核把可并行的独立工作暴露成工作项序列, 由会话层或应用用 rayon 执行; wasm 用串行执行器. M1 定接口.
+11. ❓ ocad-render 内部的数学库: 保留 glam (只此一个 crate) 还是改 nalgebra f32, M0 按清单第 12/14 项定 (TS-10, TS-44).
+12. ❓ T-06 的跨 wasm 边界格式是否采用 rcad-pro 的 ODSHM v1 (rcad-mesh-wire, 单文件零依赖) 为底, M0 定.
+13. ❓ rcad-core 适配器的时点与范围 (TS-46): M4 后启动评估还是直接 M5, 待接缝稳定后定.

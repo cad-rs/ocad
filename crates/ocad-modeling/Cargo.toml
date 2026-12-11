@@ -1,0 +1,10 @@
+[package]
+name = "ocad-modeling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "High-level modeling: booleans, fillets and chamfers, offsets, sweeps and lofts, local operations."
+
+[lints]
+workspace = true

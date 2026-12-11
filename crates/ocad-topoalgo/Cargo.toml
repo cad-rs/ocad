@@ -1,0 +1,10 @@
+[package]
+name = "ocad-topoalgo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Topology algorithms: validity checks, classification, sewing, measurement."
+
+[lints]
+workspace = true

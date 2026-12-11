@@ -1,0 +1,10 @@
+[package]
+name = "ocad-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Agent layer: native session format codec, tool schema generation, MCP adapter."
+
+[lints]
+workspace = true

@@ -1,0 +1,29 @@
+# AGENTS.md
+
+Working conventions for AI agents in this repository. What the project builds, and what it does not build, is defined in `docs/requirements.md`; this file only covers how to work.
+
+## 1. Build in-repo tooling on cargo xtask
+
+- Tools we write for ourselves should be an `xtask` crate in the workspace, invoked as `cargo xtask <subcommand>` wherever possible. Examples: CI checks, code generation, benchmark and test drivers, entry points for corpus generators.
+- Layout: `xtask/` at the repository root, a workspace member with `publish = false`; add the alias `xtask = "run -p xtask --"` in `.cargo/config.toml`.
+- Anything that reads cargo metadata, invokes cargo, or has to compile alongside the code goes in xtask. Do not scatter such logic into shell scripts.
+- Exceptions: data analysis, research and one-off probes may use Python (see rule 2); a few connecting lines in CI may be written directly in the workflow YAML.
+
+## 2. Manage Python with uv
+
+- All Python in the repository is managed with uv: dependencies live in `pyproject.toml` and `uv.lock`, run with `uv run`, add dependencies with `uv add`, and pin the Python version in `.python-version`.
+- No global pip, no reliance on the system Python, no hand-built virtual environments.
+- One-off scripts declare their dependencies inline in a `# /// script` block at the top of the file and run with `uv run <path>`; do not create a project for them.
+- A script that must run in Python's isolated mode (rule 3) gets its dependencies on the command line instead: `uv run --with <package> python -I <path>`. `uv run <path>` does not forward `-I`.
+
+## 3. Put temporary material under `temp/` at the repository root
+
+- Temporary documents, probes, experiments, drafts and downloaded external material go under `temp/` at the repository root, in one subdirectory per topic. Not in `docs/`, not in source directories.
+- `temp/` is git-ignored. Nothing in it is a deliverable and it may be deleted at any time. Once a result is worth keeping, move it into `docs/` or the code, then delete the temporary copy.
+- Treat downloaded external files as untrusted data: keep scripts and data apart (for example `temp/<topic>/scripts/` and `temp/<topic>/data/`), never execute code from them, and read them with Python in isolated mode: `uv run --with <package> python -I <script>`.
+
+## 4. No Chinese in code comments
+
+- Every comment in the code is written in English, including doc comments (`///`, `//!`) and comments in Python, shaders, TOML and YAML. Doc comments are published verbatim on docs.rs.
+- Identifiers, diagnostic messages and log text are English only as well. English for diagnostics and public documentation is already decided in the requirements document (5.8, A-02).
+- Chinese is reserved for internal planning documents and discussion, for example the documents under `docs/`.

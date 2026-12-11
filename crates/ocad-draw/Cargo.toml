@@ -1,0 +1,9 @@
+[package]
+name = "ocad-draw"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "OCCT DRAW test compatibility layer (private; never published)."
+
+publish = false
