@@ -28,3 +28,8 @@ Working conventions for AI agents in this repository. What the project builds, a
 - Comments are short, and exist only for what the code cannot express. Prefer names, types and structure that make code self-explanatory; never write a comment that restates what the next line does. What remains is the *why*: intent, contracts, invariants, and the public contract documented in doc comments.
 - Identifiers, diagnostic messages and log text are English only as well. English for diagnostics and public documentation is already decided in the requirements document (5.8, A-02).
 - Chinese is reserved for internal planning documents and discussion, for example the documents under `docs/`.
+
+## 5. Commit messages in English
+
+- Commit messages are English only: subject lines, bodies, and trailers (including merge and revert commits).
+- Keep the subject line short and in the imperative mood; put the reasoning in the body if it is needed at all.
