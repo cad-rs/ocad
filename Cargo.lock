@@ -225,6 +225,9 @@ version = "0.1.0"
 [[package]]
 name = "ocad-step"
 version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "ocad-tess"
