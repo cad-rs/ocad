@@ -11,7 +11,11 @@
 pub mod deterministic;
 pub mod interval;
 pub mod predicates;
+pub mod tolerance;
+pub mod transform;
 
 pub use deterministic::{cos, sin};
 pub use interval::Interval;
 pub use predicates::{Sign, orient2d};
+pub use tolerance::Tolerances;
+pub use transform::Rigid3;

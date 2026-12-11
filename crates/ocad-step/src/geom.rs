@@ -272,6 +272,9 @@ pub struct FaceRecord {
     pub surface: u64,
     /// Referenced `FACE_BOUND` / `FACE_OUTER_BOUND` entities.
     pub bounds: Vec<u64>,
+    /// `same_sense` flag: whether the face normal agrees with the surface's
+    /// own parametrization normal.
+    pub same_sense: bool,
 }
 
 /// Structure record for `CLOSED_SHELL` / `OPEN_SHELL`.
@@ -358,6 +361,9 @@ pub struct BoundRecord {
     pub bound: u64,
     /// Orientation flag.
     pub orientation: bool,
+    /// Whether the bound is the face's outer boundary
+    /// (`FACE_OUTER_BOUND`).
+    pub outer: bool,
 }
 
 /// Structure record for `EDGE_LOOP`.
@@ -613,8 +619,10 @@ impl GeometryMapper {
             self.record_surface_curve(id, &params)
         } else if has("pcurve") && simple {
             self.record_pcurve(id, &params)
-        } else if has("face_bound") || has("face_outer_bound") {
-            self.record_bound(id, &params)
+        } else if has("face_outer_bound") {
+            self.record_bound(id, &params, true)
+        } else if has("face_bound") {
+            self.record_bound(id, &params, false)
         } else if has("edge_loop") && simple {
             self.record_loop(id, &params)
         } else {
@@ -1027,10 +1035,15 @@ impl GeometryMapper {
             .map(|p| ref_id(Some(p)))
             .collect::<Result<Vec<u64>, _>>()?;
         let surface = ref_id(params.get(2))?;
+        let same_sense = match params.get(3) {
+            Some(Param::Enumeration(v)) => v == "t",
+            _ => return Err(Skip::Bad("advanced_face without same_sense")),
+        };
         self.file.faces.push(FaceRecord {
             id,
             surface,
             bounds,
+            same_sense,
         });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -1119,13 +1132,14 @@ impl GeometryMapper {
         Ok(())
     }
 
-    fn record_bound(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+    fn record_bound(&mut self, id: u64, params: &[Param], outer: bool) -> Result<(), Skip> {
         let bound = ref_id(params.get(1))?;
         let orientation = boolean(params.get(2))?;
         self.file.bounds.push(BoundRecord {
             id,
             bound,
             orientation,
+            outer,
         });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -1838,7 +1852,8 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
             vec![BoundRecord {
                 id: 12,
                 bound: 11,
-                orientation: true
+                orientation: true,
+                outer: false
             }]
         );
         assert_eq!(
@@ -1862,7 +1877,8 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
             vec![FaceRecord {
                 id: 16,
                 surface: 5,
-                bounds: vec![12]
+                bounds: vec![12],
+                same_sense: true
             }]
         );
         assert_eq!(

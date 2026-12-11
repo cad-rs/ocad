@@ -6,5 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 description = "B-rep model: topology bound to geometry."
 
+[dependencies]
+ocad-topo = { path = "../ocad-topo" }
+ocad-geom = { path = "../ocad-geom" }
+ocad-math = { path = "../ocad-math" }
+nalgebra.workspace = true
+thiserror.workspace = true
+
 [lints]
 workspace = true

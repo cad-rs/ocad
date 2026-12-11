@@ -6,5 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 description = "Topology algorithms: validity checks, classification, sewing, measurement."
 
+[dependencies]
+ocad-brep = { path = "../ocad-brep" }
+ocad-topo = { path = "../ocad-topo" }
+ocad-geom = { path = "../ocad-geom" }
+ocad-math = { path = "../ocad-math" }
+nalgebra.workspace = true
+thiserror.workspace = true
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+ocad-build = { path = "../ocad-build" }

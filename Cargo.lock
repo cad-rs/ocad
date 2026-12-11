@@ -173,10 +173,25 @@ version = "0.1.0"
 [[package]]
 name = "ocad-brep"
 version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "ocad-geom",
+ "ocad-math",
+ "ocad-topo",
+ "thiserror",
+]
 
 [[package]]
 name = "ocad-build"
 version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "ocad-brep",
+ "ocad-geom",
+ "ocad-math",
+ "ocad-topo",
+ "thiserror",
+]
 
 [[package]]
 name = "ocad-draw"
@@ -194,6 +209,12 @@ dependencies = [
 [[package]]
 name = "ocad-geomalgo"
 version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "ocad-geom",
+ "ocad-math",
+ "thiserror",
+]
 
 [[package]]
 name = "ocad-healing"
@@ -208,6 +229,7 @@ name = "ocad-math"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "nalgebra",
 ]
 
 [[package]]
@@ -217,6 +239,18 @@ version = "0.1.0"
 [[package]]
 name = "ocad-modeling"
 version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "ocad-brep",
+ "ocad-build",
+ "ocad-geom",
+ "ocad-geomalgo",
+ "ocad-math",
+ "ocad-step",
+ "ocad-topo",
+ "ocad-topoalgo",
+ "thiserror",
+]
 
 [[package]]
 name = "ocad-render"
@@ -227,7 +261,12 @@ name = "ocad-step"
 version = "0.1.0"
 dependencies = [
  "nalgebra",
+ "ocad-brep",
+ "ocad-build",
  "ocad-geom",
+ "ocad-math",
+ "ocad-topo",
+ "ocad-topoalgo",
  "thiserror",
 ]
 
@@ -242,6 +281,15 @@ version = "0.1.0"
 [[package]]
 name = "ocad-topoalgo"
 version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "ocad-brep",
+ "ocad-build",
+ "ocad-geom",
+ "ocad-math",
+ "ocad-topo",
+ "thiserror",
+]
 
 [[package]]
 name = "proc-macro2"

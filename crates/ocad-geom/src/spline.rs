@@ -9,6 +9,7 @@
 use nalgebra::{Point3, Vector3, Vector4};
 
 use crate::GeomError;
+use ocad_math::Rigid3;
 
 /// A clamped B-spline curve: rational when any weight differs from 1.
 #[derive(Debug, Clone, PartialEq)]
@@ -126,6 +127,23 @@ impl BSplineCurve {
         let h = homogeneous_at(self.degree, &self.knots, &self.controls, t, k);
         Ok((h, h.w))
     }
+
+    /// The curve under a rigid transform: control positions move, weights
+    /// and knots stay, so the parameter domain is unchanged.
+    pub fn transformed(&self, t: &Rigid3) -> Self {
+        Self {
+            degree: self.degree,
+            knots: self.knots.clone(),
+            controls: self
+                .controls
+                .iter()
+                .map(|c| {
+                    let p = t.apply_point(Point3::from(c.xyz()));
+                    Vector4::new(p.x, p.y, p.z, c.w)
+                })
+                .collect(),
+        }
+    }
 }
 
 /// A clamped tensor-product B-spline surface; controls form an `n_u * n_v`
@@ -215,6 +233,27 @@ impl BSplineSurface {
         let kv = span(&self.knots_v, self.n_v, self.degree_v, v);
         let h = homogeneous_at(self.degree_v, &self.knots_v, &row, v, kv);
         Ok(Point3::new(h.x / h.w, h.y / h.w, h.z / h.w))
+    }
+
+    /// The surface under a rigid transform: control positions move, weights
+    /// and knots stay, so the parameter domain is unchanged.
+    pub fn transformed(&self, t: &Rigid3) -> Self {
+        Self {
+            degree_u: self.degree_u,
+            degree_v: self.degree_v,
+            knots_u: self.knots_u.clone(),
+            knots_v: self.knots_v.clone(),
+            n_u: self.n_u,
+            n_v: self.n_v,
+            controls: self
+                .controls
+                .iter()
+                .map(|c| {
+                    let p = t.apply_point(Point3::from(c.xyz()));
+                    Vector4::new(p.x, p.y, p.z, c.w)
+                })
+                .collect(),
+        }
     }
 }
 
@@ -400,5 +439,63 @@ mod tests {
             BSplineCurve::try_new(1, vec![0.0, 0.0, 1.0, 1.0], zero_weight),
             Err(GeomError::NonPositiveWeight)
         );
+    }
+
+    #[test]
+    fn transform_moves_points_and_keeps_domain() {
+        let t = ocad_math::Rigid3::new(
+            nalgebra::Matrix3::identity(),
+            nalgebra::Vector3::new(1.0, 2.0, 3.0),
+        );
+        let c = BSplineCurve::try_new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls_xyz(&[(0.0, 0.0, 0.0), (2.0, 0.0, 0.0)]),
+        )
+        .unwrap();
+        let moved = c.transformed(&t);
+        assert_eq!(moved.domain(), c.domain());
+        assert_eq!(moved.point(0.5).unwrap(), Point3::new(2.0, 2.0, 3.0));
+        // Rational weights survive untouched.
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let quarter = BSplineCurve::try_new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Vector4::new(1.0, 0.0, 0.0, 1.0),
+                Vector4::new(1.0, 1.0, 0.0, w),
+                Vector4::new(0.0, 1.0, 0.0, 1.0),
+            ],
+        )
+        .unwrap();
+        let moved = quarter.transformed(&t);
+        let p = moved.point(1.0).unwrap();
+        assert!((p - Point3::new(1.0, 3.0, 3.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn surface_transform_moves_grid() {
+        let t = ocad_math::Rigid3::new(
+            nalgebra::Matrix3::identity(),
+            nalgebra::Vector3::new(0.0, 0.0, -1.0),
+        );
+        let controls = controls_xyz(&[
+            (0.0, 0.0, 0.0),
+            (2.0, 0.0, 0.0),
+            (0.0, 2.0, 1.0),
+            (2.0, 2.0, 1.0),
+        ]);
+        let s = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        let moved = s.transformed(&t);
+        assert_eq!(moved.domain(), s.domain());
+        let p = moved.point(0.25, 0.75).unwrap();
+        assert!(p.z < 0.0, "{p:?}");
     }
 }

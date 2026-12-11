@@ -1,3 +1,17 @@
-//! Topology algorithms: validity checks, classification, sewing, measurement.
+//! Topology algorithms (E-09, E-04 slices): point classification against
+//! solids, face-domain queries in surface parameters, and exact analytic
+//! measurement. Algorithms here run on a [`ocad_brep::Body`] and never
+//! create new geometry (chapter 6 rule 3).
 //!
-//! See docs/requirements.md for the responsibilities of this crate.
+//! Kernel crate: pure computation (chapter 6, rule 4).
+
+pub mod classify;
+pub mod domain;
+pub mod measure;
+
+pub use classify::{ClassifyError, PointClass, classify_point};
+pub use domain::{
+    DomainError, DomainSide, RayOutcome, angle_in_range, edge_uv_distance, normalized_face_loops,
+    orient_face_loops, point_in_domain, surface_to_uv, uv_to_surface_point,
+};
+pub use measure::{MeasureError, solid_volume};

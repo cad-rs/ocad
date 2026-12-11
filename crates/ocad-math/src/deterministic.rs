@@ -29,6 +29,11 @@ pub fn asin(x: f64) -> f64 {
     libm::asin(x)
 }
 
+/// Arccosine, computed identically on every target.
+pub fn acos(x: f64) -> f64 {
+    libm::acos(x)
+}
+
 /// Sine of an interval, widened outward by one ulp per side.
 pub fn sin_interval(x: Interval) -> Interval {
     // Endpoints sampled at the interval ends bound sin on monotone stretches;

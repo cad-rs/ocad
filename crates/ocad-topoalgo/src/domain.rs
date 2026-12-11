@@ -1,0 +1,683 @@
+//! Face-domain geometry in surface (u, v) coordinates (E-09 slice).
+//!
+//! Everything a classifier needs about "is this point inside this face's
+//! trimmed domain", computed exactly for the analytic surfaces of the
+//! spike: planes with line/circle boundary edges, and cylinder walls whose
+//! edges are rulings (iso-u) or latitude arcs (iso-v). Anything else is a
+//! typed [`DomainError::Unsupported`], never a silent guess.
+//!
+//! Ray parity uses a per-surface ray direction transversal to the edge
+//! families: the +u ray on planes, the +v ray on cylinder walls (on a
+//! periodic u axis a horizontal ray would wrap forever). The half-open
+//! endpoint rule counts vertex-passing rays exactly once; true proximity
+//! of the query point to any edge image is answered as
+//! [`DomainSide::OnBoundary`] before parity is consulted.
+
+use nalgebra::{Point3, Vector3};
+use ocad_brep::{Body, Curve3, Surface};
+use ocad_math::Tolerances;
+use ocad_topo::{EdgeUse, FaceId};
+
+/// A uv position pair.
+type UvPair = ((f64, f64), (f64, f64));
+
+/// Domain machinery limitations, all typed.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum DomainError {
+    /// The surface or edge kind is outside the spike's supported set.
+    #[error("face domain machinery does not support this surface/edge kind")]
+    Unsupported,
+    /// A referenced entity has no bound geometry.
+    #[error("entity has no bound geometry")]
+    Missing,
+}
+
+/// Where a (u, v) point sits relative to one face's trimmed domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DomainSide {
+    /// Strictly inside the trimmed area.
+    Inside,
+    /// Strictly outside every loop (even-odd).
+    Outside,
+    /// Within tolerance of some loop's edge image.
+    OnBoundary,
+}
+
+/// Outcome of one ray-parity crossing count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RayOutcome {
+    /// The ray crossed cleanly; the count feeds the parity.
+    Clean(usize),
+    /// The ray grazed an edge or touched tangentially; retry needed.
+    Degenerate,
+}
+
+/// Maps a world point to face (u, v) parameters for the supported surfaces.
+pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), DomainError> {
+    match surface {
+        Surface::Plane(s) => {
+            let d = p - s.origin();
+            Ok((d.dot(&s.u_dir()), d.dot(&s.v_dir())))
+        }
+        Surface::Cylinder(s) => {
+            let d = p - s.origin();
+            let v = d.dot(&s.axis());
+            let radial = d - v * s.axis();
+            let u = ocad_math::deterministic::atan2(radial.dot(&s.y_dir()), radial.dot(&s.x_dir()));
+            Ok((u.rem_euclid(std::f64::consts::TAU), v))
+        }
+        _ => Err(DomainError::Unsupported),
+    }
+}
+
+/// Maps a (u, v) back to a world point for the supported surfaces.
+pub fn uv_to_surface_point(surface: &Surface, u: f64, v: f64) -> Result<Point3<f64>, DomainError> {
+    match surface {
+        Surface::Plane(s) => Ok(s.point(u, v)),
+        Surface::Cylinder(s) => Ok(s.point(u, v)),
+        _ => Err(DomainError::Unsupported),
+    }
+}
+
+/// Shortest signed difference of two angles in (-pi, pi].
+fn angle_diff(a: f64, b: f64) -> f64 {
+    let d = (a - b).rem_euclid(std::f64::consts::TAU);
+    if d > std::f64::consts::PI {
+        d - std::f64::consts::TAU
+    } else {
+        d
+    }
+}
+
+/// Whether angle `a` lies in the arc range `[a0, a1]` (angles may wrap).
+pub fn angle_in_range(a: f64, a0: f64, a1: f64, t: &Tolerances) -> bool {
+    let span = angle_diff(a1, a0);
+    let off = angle_diff(a, a0);
+    if span >= 0.0 {
+        off >= -t.angular && off <= span + t.angular
+    } else {
+        off >= span - t.angular && off <= t.angular
+    }
+}
+
+/// The uv image endpoints of an edge curve over its range.
+fn edge_uv_endpoints(
+    surface: &Surface,
+    curve: &Curve3,
+    range: (f64, f64),
+) -> Result<UvPair, DomainError> {
+    let p0 = curve.point(range.0).map_err(|_| DomainError::Missing)?;
+    let p1 = curve.point(range.1).map_err(|_| DomainError::Missing)?;
+    Ok((surface_to_uv(surface, p0)?, surface_to_uv(surface, p1)?))
+}
+
+/// Wall-metric distance from `(u, v)` to one edge's uv image. On planes
+/// the uv frame is orthonormal so this is the plain 2D distance; on
+/// cylinder walls the angular coordinate is scaled by the radius, giving
+/// true linear distance.
+pub fn edge_uv_distance(
+    surface: &Surface,
+    curve: &Curve3,
+    range: (f64, f64),
+    u: f64,
+    v: f64,
+    t: &Tolerances,
+) -> Result<f64, DomainError> {
+    match (surface, curve) {
+        (Surface::Plane(_), Curve3::Line(_)) => {
+            let ((u0, v0), (u1, v1)) = edge_uv_endpoints(surface, curve, range)?;
+            Ok(point_segment_distance(u, v, u0, v0, u1, v1))
+        }
+        (Surface::Plane(_), Curve3::Circle(c)) => {
+            let (uc, vc) = surface_to_uv(surface, c.center())?;
+            Ok(point_arc_distance(u, v, uc, vc, c.radius(), range, t))
+        }
+        (Surface::Cylinder(s), Curve3::Line(line)) => {
+            let dir_world = line.derivative();
+            let along = dir_world.dot(&s.axis()).abs();
+            if (along - dir_world.norm()).abs() > t.angular {
+                // Generic wall line (helix-like): outside the slice.
+                return Err(DomainError::Unsupported);
+            }
+            // Iso-u ruling: distance in (r*angle, v) metric.
+            let ((ue, v0), (_, v1)) = edge_uv_endpoints(surface, curve, range)?;
+            let (lo, hi) = if v0 <= v1 { (v0, v1) } else { (v1, v0) };
+            let dv = (v.clamp(lo, hi) - v).abs();
+            let du = angle_diff(u, ue).abs() * s.radius();
+            Ok((du * du + dv * dv).sqrt())
+        }
+        (Surface::Cylinder(s), Curve3::Circle(c)) => {
+            // Iso-v latitude arc: distance in (r*angle, v) metric.
+            if (c.normal().dot(&s.axis()).abs() - 1.0).abs() > t.angular {
+                return Err(DomainError::Unsupported);
+            }
+            let (_, vc) = surface_to_uv(surface, c.center())?;
+            let dv = v - vc;
+            if dv.abs() <= s.radius() {
+                // Angular positions where the arc sits at this v level.
+                let du = (s.radius() * s.radius() - dv * dv).sqrt();
+                let (uc, _) = surface_to_uv(surface, c.center())?;
+                let _ = uc;
+                // The arc's own angular range is the curve range; check the
+                // two candidate angles against it.
+                let base_u = {
+                    // u of the arc center's angle is the circle param 0.
+                    let (u_center, _) = surface_to_uv(surface, c.center())?;
+                    u_center
+                };
+                let mut best = f64::INFINITY;
+                for cand in [base_u + du / s.radius(), base_u - du / s.radius()] {
+                    if angle_in_range(cand, range.0, range.1, t) {
+                        best = best.min(angle_diff(u, cand).abs() * s.radius());
+                    }
+                }
+                if best.is_finite() {
+                    return Ok((best * best + dv * dv).sqrt());
+                }
+            }
+            // Outside the arc's v band or its angular extent: nearest
+            // endpoint in wall metric.
+            let (e0, e1) = edge_uv_endpoints(surface, curve, range)?;
+            let d0 = wall_distance(s.radius(), u, v, e0.0, e0.1);
+            let d1 = wall_distance(s.radius(), u, v, e1.0, e1.1);
+            Ok(d0.min(d1))
+        }
+        _ => Err(DomainError::Unsupported),
+    }
+}
+
+/// Distance in the (r*angle, height) wall metric.
+fn wall_distance(r: f64, u: f64, v: f64, ue: f64, ve: f64) -> f64 {
+    let du = angle_diff(u, ue) * r;
+    let dv = v - ve;
+    (du * du + dv * dv).sqrt()
+}
+
+/// 2D point-segment distance.
+fn point_segment_distance(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 0.0 {
+        return ((px - x0).powi(2) + (py - y0).powi(2)).sqrt();
+    }
+    let s = ((px - x0) * dx + (py - y0) * dy) / len2;
+    let s = s.clamp(0.0, 1.0);
+    let cx = x0 + s * dx;
+    let cy = y0 + s * dy;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
+/// 2D point-to-arc distance (arc of the circle `(uc, vc, r)` over the
+/// angle range; angles may wrap).
+fn point_arc_distance(
+    px: f64,
+    py: f64,
+    uc: f64,
+    vc: f64,
+    r: f64,
+    range: (f64, f64),
+    t: &Tolerances,
+) -> f64 {
+    let dx = px - uc;
+    let dy = py - vc;
+    let angle = ocad_math::deterministic::atan2(dy, dx);
+    if angle_in_range(angle, range.0, range.1, t) {
+        ((dx * dx + dy * dy).sqrt() - r).abs()
+    } else {
+        let a0 = range.0;
+        let a1 = range.1;
+        let e0 = (
+            uc + r * ocad_math::deterministic::cos(a0),
+            vc + r * ocad_math::deterministic::sin(a0),
+        );
+        let e1 = (
+            uc + r * ocad_math::deterministic::cos(a1),
+            vc + r * ocad_math::deterministic::sin(a1),
+        );
+        let d0 = ((px - e0.0).powi(2) + (py - e0.1).powi(2)).sqrt();
+        let d1 = ((px - e1.0).powi(2) + (py - e1.1).powi(2)).sqrt();
+        d0.min(d1)
+    }
+}
+
+/// Classifies `(u, v)` against one face's loops (even-odd).
+pub fn point_in_domain(
+    body: &Body,
+    face: FaceId,
+    u: f64,
+    v: f64,
+    t: &Tolerances,
+) -> Result<DomainSide, DomainError> {
+    let geometry = body.face(face).map_err(|_| DomainError::Missing)?;
+    let mut crossings = 0usize;
+    let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
+    for uses in loops {
+        for use_ in &uses.uses {
+            let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+            // Boundary proximity first: within tolerance of the uv image
+            // means the point is on the face boundary.
+            let dist = edge_uv_distance(
+                &geometry.surface,
+                &edge_geometry.curve,
+                edge_geometry.range,
+                u,
+                v,
+                t,
+            )?;
+            if dist <= t.linear {
+                return Ok(DomainSide::OnBoundary);
+            }
+            crossings += count_ray_crossing(
+                &geometry.surface,
+                &edge_geometry.curve,
+                edge_geometry.range,
+                u,
+                v,
+                t,
+            )?;
+        }
+    }
+    if crossings % 2 == 1 {
+        Ok(DomainSide::Inside)
+    } else {
+        Ok(DomainSide::Outside)
+    }
+}
+
+/// Counts the crossings of the domain ray (horizontal +u on planes,
+/// vertical +v on cylinder walls) with one edge's uv image. All membership
+/// tests run against the piece's own uv endpoints — computed here from the
+/// curve range and the face surface — never against mixed frames.
+#[allow(clippy::too_many_lines)]
+fn count_ray_crossing(
+    surface: &Surface,
+    curve: &Curve3,
+    range: (f64, f64),
+    u: f64,
+    v: f64,
+    t: &Tolerances,
+) -> Result<usize, DomainError> {
+    // The piece's uv endpoints (for planes these are exact; for cylinder
+    // walls the u values are wrapped angles, compared with angle_diff).
+    let (a, b) = {
+        let p0 = curve.point(range.0).map_err(|_| DomainError::Missing)?;
+        let p1 = curve.point(range.1).map_err(|_| DomainError::Missing)?;
+        (surface_to_uv(surface, p0)?, surface_to_uv(surface, p1)?)
+    };
+    match surface {
+        Surface::Plane(_) => {
+            let tau = std::f64::consts::TAU;
+            // Horizontal (+u) ray against a uv line segment or arc.
+            if let Curve3::Circle(c) = curve {
+                let (uc, vc) = surface_to_uv(surface, c.center())?;
+                let r = c.radius();
+                let dv = v - vc;
+                if dv.abs() > r - t.linear {
+                    if (dv.abs() - r).abs() <= t.linear {
+                        return Err(DomainError::Unsupported); // grazing
+                    }
+                    return Ok(0);
+                }
+                let du = (r * r - dv * dv).sqrt();
+                // Arc membership in the uv frame: angles of the endpoints
+                // and of each candidate, in the arc's traversal direction.
+                let winding = if c.normal().dot(&surface_param_normal(surface)) >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let a0 = ocad_math::deterministic::atan2(a.1 - vc, a.0 - uc);
+                let a1 = ocad_math::deterministic::atan2(b.1 - vc, b.0 - uc);
+                let mut count = 0;
+                for cand in [uc + du, uc - du] {
+                    let ac = ocad_math::deterministic::atan2(dv, cand - uc);
+                    let mut off = (ac - a0) * winding;
+                    off = off.rem_euclid(tau);
+                    let mut span = (a1 - a0) * winding;
+                    span = span.rem_euclid(tau);
+                    if span == 0.0 {
+                        span = tau; // full circle
+                    }
+                    if off <= span + t.angular && cand > u + t.linear {
+                        count += 1;
+                    }
+                }
+                return Ok(count);
+            }
+            // Line piece: half-open straddle rule.
+            if (a.1 > v) != (b.1 > v) {
+                let s = (v - a.1) / (b.1 - a.1);
+                let u_hit = a.0 + s * (b.0 - a.0);
+                if u_hit > u { Ok(1) } else { Ok(0) }
+            } else {
+                Ok(0)
+            }
+        }
+        Surface::Cylinder(s) => {
+            let _ = s;
+            let _tau = std::f64::consts::TAU;
+            // Vertical (+v) ray.
+            if let Curve3::Circle(c) = curve {
+                // Iso-v latitude arc: uv image is a horizontal segment.
+                let (_, vc) = surface_to_uv(surface, c.center())?;
+                let du_a = angle_diff(u, a.0).abs();
+                let du_b = angle_diff(u, b.0).abs();
+                if du_a <= t.angular || du_b <= t.angular {
+                    return Ok(0); // grazing an endpoint
+                }
+                // u inside the arc's angular extent (short way between the
+                // endpoints).
+                let lo = a.0.min(b.0);
+                let hi = a.0.max(b.0);
+                let inside_span = if hi - lo <= std::f64::consts::PI {
+                    u > lo && u < hi
+                } else {
+                    u < lo || u > hi
+                };
+                if vc > v + t.linear && inside_span {
+                    Ok(1)
+                } else {
+                    Ok(0)
+                }
+            } else {
+                // Iso-u ruling: a vertical ray crosses only through grazing.
+                let ue = a.0;
+                let du = angle_diff(u, ue).abs();
+                if du <= t.angular {
+                    return Err(DomainError::Unsupported); // ray along the ruling
+                }
+                Ok(0)
+            }
+        }
+        _ => Err(DomainError::Unsupported),
+    }
+}
+
+/// The `du x dv` direction of a supported surface's parametrization.
+fn surface_param_normal(surface: &Surface) -> Vector3<f64> {
+    match surface {
+        Surface::Plane(s) => s.normal(),
+        Surface::Cylinder(s) => s.x_dir().cross(&s.y_dir()),
+        _ => Vector3::new(0.0, 0.0, 1.0),
+    }
+}
+
+/// Signed uv area of one loop, in the face's own (u, v) coordinates.
+/// Exact for the shapes the spike produces: on planes, straight loops and
+/// circle-arc loops (exact circular-segment corrections); on cylinder
+/// walls, rectangle loops of rulings and latitude arcs with the angular
+/// coordinate *unwrapped* along the traversal (so a loop crossing the
+/// u = 2pi seam yields its true rectangle area, not a wrapped sliver).
+pub fn loop_uv_signed_area(
+    body: &Body,
+    face: FaceId,
+    loop_index: usize,
+) -> Result<f64, DomainError> {
+    let geometry = body.face(face).map_err(|_| DomainError::Missing)?;
+    let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
+    let uses: &[EdgeUse] = loops
+        .get(loop_index)
+        .map(|l| l.uses.as_slice())
+        .ok_or(DomainError::Missing)?;
+    // Plane branch: plain wrapped coordinates are exact (orthonormal uv).
+    if matches!(geometry.surface, Surface::Plane(_)) {
+        let mut twice_area = 0.0;
+        for use_ in uses {
+            let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+            let (p0, p1) =
+                traversal_endpoints(&edge_geometry.curve, edge_geometry.range, use_.forward)?;
+            let (u0, v0) = surface_to_uv(&geometry.surface, p0)?;
+            let (u1, v1) = surface_to_uv(&geometry.surface, p1)?;
+            twice_area += u0 * v1 - u1 * v0;
+            if let Curve3::Circle(c) = &edge_geometry.curve {
+                twice_area +=
+                    planar_arc_segment(c, edge_geometry.range, use_.forward, &geometry.surface)?;
+            }
+        }
+        return Ok(twice_area / 2.0);
+    }
+    // Cylinder wall branch: unwrap u along the traversal. Latitude arcs
+    // advance u by sign(circle normal . axis) * parameter span; rulings
+    // hold u; the loop must be made of rulings and latitude arcs (typed
+    // otherwise).
+    let Surface::Cylinder(s) = &geometry.surface else {
+        return Err(DomainError::Unsupported);
+    };
+    let mut twice_area = 0.0;
+    // Running unwrapped cursor (u of the previous traversal endpoint).
+    let mut cursor: Option<f64> = None;
+    for use_ in uses {
+        let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+        let (p0, p1) =
+            traversal_endpoints(&edge_geometry.curve, edge_geometry.range, use_.forward)?;
+        let (raw0, v0) = surface_to_uv(&geometry.surface, p0)?;
+        let (raw1, v1) = surface_to_uv(&geometry.surface, p1)?;
+        let (u0, u1) = match (&edge_geometry.curve, cursor) {
+            (Curve3::Circle(_), _) => {
+                // u advance comes from the parameter span, signed by the
+                // circle's winding around the axis.
+                let c = match &edge_geometry.curve {
+                    Curve3::Circle(c) => c,
+                    _ => unreachable!("matched circle"),
+                };
+                let winding = c.normal().dot(&s.axis()).signum();
+                let delta = if use_.forward {
+                    edge_geometry.range.1 - edge_geometry.range.0
+                } else {
+                    edge_geometry.range.0 - edge_geometry.range.1
+                };
+                let base = match cursor {
+                    Some(c_cursor) => c_cursor,
+                    None => raw0,
+                };
+                (base, base + winding * delta)
+            }
+            (Curve3::Line(_), Some(c_cursor)) => {
+                // Ruling: both ends share the cursor's unwrapped u.
+                (c_cursor, c_cursor)
+            }
+            (Curve3::Line(_), None) => (raw0, raw1),
+            (Curve3::Spline(_), _) => return Err(DomainError::Unsupported),
+        };
+        twice_area += u0 * v1 - u1 * v0;
+        cursor = Some(u1);
+    }
+    Ok(twice_area / 2.0)
+}
+
+/// Returns the face's loops normalized so every traversal runs
+/// counter-clockwise around the face's outward normal (planes) or the
+/// outward radial direction (cylinder walls), composing the face's `sense`
+/// fact. Loops that already wind correctly are returned unchanged;
+/// reversed ones come back with flipped uses. Run this after importing a
+/// face so downstream measures can sum signed areas directly.
+pub fn normalized_face_loops(
+    body: &Body,
+    face: FaceId,
+) -> Result<Vec<ocad_topo::Loop>, DomainError> {
+    let geometry = body.face(face).map_err(|_| DomainError::Missing)?;
+    let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
+    let mut out = Vec::with_capacity(loops.len());
+    for (loop_index, uses) in loops.iter().enumerate() {
+        let positive = match &geometry.surface {
+            Surface::Plane(s) => {
+                let n_out = body.face_outward_normal(face, s.normal());
+                planar_loop_area_along(body, face, loop_index, n_out)? > 0.0
+            }
+            Surface::Cylinder(_) => {
+                let n_param = geometry
+                    .surface
+                    .parametrization_normal()
+                    .map_err(|_| DomainError::Unsupported)?;
+                let outward = body.face_outward_normal(face, n_param);
+                let flip = if outward.dot(&n_param) >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                flip * loop_uv_signed_area(body, face, loop_index)? > 0.0
+            }
+            _ => return Err(DomainError::Unsupported),
+        };
+        if positive {
+            out.push(uses.clone());
+        } else {
+            out.push(ocad_topo::Loop {
+                uses: uses
+                    .uses
+                    .iter()
+                    .rev()
+                    .map(|u| ocad_topo::EdgeUse {
+                        edge: u.edge,
+                        forward: !u.forward,
+                    })
+                    .collect(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Exact circular-segment uv area between an arc's chord and the arc on a
+/// plane, signed by traversal winding relative to the surface normal.
+fn planar_arc_segment(
+    c: &ocad_geom::Circle3,
+    range: (f64, f64),
+    forward: bool,
+    surface: &Surface,
+) -> Result<f64, DomainError> {
+    let delta = if forward {
+        range.1 - range.0
+    } else {
+        range.0 - range.1
+    };
+    let turn = delta.rem_euclid(std::f64::consts::TAU);
+    let turn = if turn == 0.0 && delta.abs() > 0.0 {
+        std::f64::consts::TAU
+    } else {
+        turn
+    };
+    let r = c.radius();
+    // Twice-area of the circular segment (the shoelace accumulator
+    // counts doubled areas).
+    let segment = r * r * (turn - ocad_math::deterministic::sin(turn));
+    // Increasing circle angle winds around the circle's own normal; its
+    // projection onto the surface normal decides the uv winding side.
+    let n_surf = surface
+        .parametrization_normal()
+        .map_err(|_| DomainError::Unsupported)?;
+    let winding = delta.signum() * c.normal().dot(&n_surf).signum();
+    Ok(winding * segment)
+}
+
+/// Traversal endpoints of one edge use in world space.
+fn traversal_endpoints(
+    curve: &Curve3,
+    range: (f64, f64),
+    forward: bool,
+) -> Result<(Point3<f64>, Point3<f64>), DomainError> {
+    let p0 = curve.point(range.0).map_err(|_| DomainError::Missing)?;
+    let p1 = curve.point(range.1).map_err(|_| DomainError::Missing)?;
+    Ok(if forward { (p0, p1) } else { (p1, p0) })
+}
+
+/// Signed planar loop area along the unit normal `n`: shoelace over
+/// traversal chords plus exact circular-segment corrections, for a loop
+/// lying in a plane whose normal is `n`.
+pub fn planar_loop_area_along(
+    body: &Body,
+    face: FaceId,
+    loop_index: usize,
+    n: Vector3<f64>,
+) -> Result<f64, DomainError> {
+    let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
+    let uses: &[EdgeUse] = loops
+        .get(loop_index)
+        .map(|l| l.uses.as_slice())
+        .ok_or(DomainError::Missing)?;
+    let mut twice_area = 0.0;
+    for use_ in uses {
+        let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+        let (p0, p1) =
+            traversal_endpoints(&edge_geometry.curve, edge_geometry.range, use_.forward)?;
+        twice_area += p0.coords.cross(&p1.coords).dot(&n);
+        if let Curve3::Circle(c) = &edge_geometry.curve {
+            let delta = if use_.forward {
+                edge_geometry.range.1 - edge_geometry.range.0
+            } else {
+                edge_geometry.range.0 - edge_geometry.range.1
+            };
+            let turn = delta.rem_euclid(std::f64::consts::TAU);
+            let turn = if turn == 0.0 && delta.abs() > 0.0 {
+                std::f64::consts::TAU
+            } else {
+                turn
+            };
+            let r = c.radius();
+            // Twice-area of the circular segment (the shoelace accumulator
+            // counts doubled areas).
+            let segment = r * r * (turn - ocad_math::deterministic::sin(turn));
+            // Increasing circle angle winds around the arc's own normal.
+            let side = delta.signum() * c.normal().dot(&n).signum();
+            twice_area += side * segment;
+        }
+    }
+    Ok(twice_area / 2.0)
+}
+
+/// Orients a face's loops by boundary role: outer boundaries run
+/// counter-clockwise around the face's outward normal, holes run
+/// clockwise. `outer` lists the desired role per loop (true = outer).
+/// Measurement and witness code can then sum signed areas directly.
+pub fn orient_face_loops(
+    body: &Body,
+    face: FaceId,
+    outer: &[bool],
+) -> Result<Vec<ocad_topo::Loop>, DomainError> {
+    let geometry = body.face(face).map_err(|_| DomainError::Missing)?;
+    let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
+    if outer.len() != loops.len() {
+        return Err(DomainError::Missing);
+    }
+    let mut out = Vec::with_capacity(loops.len());
+    for (loop_index, (want_outer, uses)) in outer.iter().zip(loops).enumerate() {
+        let positive = match &geometry.surface {
+            Surface::Plane(s) => {
+                let n_out = body.face_outward_normal(face, s.normal());
+                planar_loop_area_along(body, face, loop_index, n_out)? > 0.0
+            }
+            Surface::Cylinder(_) => {
+                let n_param = geometry
+                    .surface
+                    .parametrization_normal()
+                    .map_err(|_| DomainError::Unsupported)?;
+                let outward = body.face_outward_normal(face, n_param);
+                let flip = if outward.dot(&n_param) >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                flip * loop_uv_signed_area(body, face, loop_index)? > 0.0
+            }
+            _ => return Err(DomainError::Unsupported),
+        };
+        let wants_positive = *want_outer;
+        if positive == wants_positive {
+            out.push(uses.clone());
+        } else {
+            out.push(ocad_topo::Loop {
+                uses: uses
+                    .uses
+                    .iter()
+                    .rev()
+                    .map(|u| ocad_topo::EdgeUse {
+                        edge: u.edge,
+                        forward: !u.forward,
+                    })
+                    .collect(),
+            });
+        }
+    }
+    Ok(out)
+}

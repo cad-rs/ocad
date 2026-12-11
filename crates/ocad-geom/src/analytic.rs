@@ -9,6 +9,7 @@
 use nalgebra::{Point3, Vector3};
 
 use crate::GeomError;
+use ocad_math::Rigid3;
 use ocad_math::deterministic::{cos, sin};
 
 fn finite_frame(x: Vector3<f64>, y: Vector3<f64>, z: Vector3<f64>) -> Result<(), GeomError> {
@@ -27,7 +28,7 @@ fn finite_frame(x: Vector3<f64>, y: Vector3<f64>, z: Vector3<f64>) -> Result<(),
 }
 
 /// A straight line, parametrized by arc length from the origin point.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Line3 {
     origin: Point3<f64>,
     direction: Vector3<f64>,
@@ -47,15 +48,28 @@ impl Line3 {
         self.origin + t * self.direction
     }
 
+    /// The anchor point of the parametrization.
+    pub fn origin(&self) -> Point3<f64> {
+        self.origin
+    }
+
     /// Constant derivative: the unit direction.
     pub fn derivative(&self) -> Vector3<f64> {
         self.direction
+    }
+
+    /// The line under a rigid transform.
+    pub fn transformed(&self, t: &Rigid3) -> Self {
+        Self {
+            origin: t.apply_point(self.origin),
+            direction: t.apply_vector(self.direction),
+        }
     }
 }
 
 /// A full circle in the plane spanned by an orthonormal `(x, y)` frame;
 /// `theta` is the angle in radians from `x_dir` towards `y_dir`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Circle3 {
     center: Point3<f64>,
     x_dir: Vector3<f64>,
@@ -89,9 +103,44 @@ impl Circle3 {
         self.center + self.radius * (cos(theta) * self.x_dir + sin(theta) * self.y_dir)
     }
 
+    /// The circle center.
+    pub fn center(&self) -> Point3<f64> {
+        self.center
+    }
+
+    /// The circle radius.
+    pub fn radius(&self) -> f64 {
+        self.radius
+    }
+
+    /// The frame's first direction (angle zero).
+    pub fn x_dir(&self) -> Vector3<f64> {
+        self.x_dir
+    }
+
+    /// The frame's second direction (angle quarter turn).
+    pub fn y_dir(&self) -> Vector3<f64> {
+        self.y_dir
+    }
+
+    /// The circle plane normal (`x_dir x y_dir`).
+    pub fn normal(&self) -> Vector3<f64> {
+        self.x_dir.cross(&self.y_dir)
+    }
+
     /// Tangent vector at `theta`, magnitude `radius`.
     pub fn derivative(&self, theta: f64) -> Vector3<f64> {
         self.radius * (-sin(theta) * self.x_dir + cos(theta) * self.y_dir)
+    }
+
+    /// The circle under a rigid transform.
+    pub fn transformed(&self, t: &Rigid3) -> Self {
+        Self {
+            center: t.apply_point(self.center),
+            x_dir: t.apply_vector(self.x_dir),
+            y_dir: t.apply_vector(self.y_dir),
+            radius: self.radius,
+        }
     }
 }
 
@@ -106,7 +155,7 @@ pub struct SurfacePoint {
 }
 
 /// A plane spanned by an orthonormal `(u, v)` frame.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Plane {
     origin: Point3<f64>,
     u_dir: Vector3<f64>,
@@ -132,14 +181,38 @@ impl Plane {
         self.origin + u * self.u_dir + v * self.v_dir
     }
 
+    /// The anchor point of the parametrization.
+    pub fn origin(&self) -> Point3<f64> {
+        self.origin
+    }
+
+    /// First parametrization direction.
+    pub fn u_dir(&self) -> Vector3<f64> {
+        self.u_dir
+    }
+
+    /// Second parametrization direction.
+    pub fn v_dir(&self) -> Vector3<f64> {
+        self.v_dir
+    }
+
     /// Constant unit normal.
     pub fn normal(&self) -> Vector3<f64> {
         self.u_dir.cross(&self.v_dir).normalize()
     }
+
+    /// The plane under a rigid transform.
+    pub fn transformed(&self, t: &Rigid3) -> Self {
+        Self {
+            origin: t.apply_point(self.origin),
+            u_dir: t.apply_vector(self.u_dir),
+            v_dir: t.apply_vector(self.v_dir),
+        }
+    }
 }
 
 /// A cylinder: `v` along the axis, `u` the angle around it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Cylinder {
     origin: Point3<f64>,
     axis: Vector3<f64>,
@@ -176,15 +249,51 @@ impl Cylinder {
         self.origin + v * self.axis + self.radius * (cos(u) * self.x_dir + sin(u) * self.y_dir)
     }
 
+    /// A point on the axis (the anchor of the parametrization).
+    pub fn origin(&self) -> Point3<f64> {
+        self.origin
+    }
+
+    /// Unit axis direction.
+    pub fn axis(&self) -> Vector3<f64> {
+        self.axis
+    }
+
+    /// Reference direction of the angular parametrization.
+    pub fn x_dir(&self) -> Vector3<f64> {
+        self.x_dir
+    }
+
+    /// In-plane direction completing the frame (`axis x x_dir` up to sign).
+    pub fn y_dir(&self) -> Vector3<f64> {
+        self.y_dir
+    }
+
+    /// The cylinder radius.
+    pub fn radius(&self) -> f64 {
+        self.radius
+    }
+
     /// Outward unit normal: the radial direction at `u`.
     pub fn normal(&self, u: f64) -> Vector3<f64> {
         cos(u) * self.x_dir + sin(u) * self.y_dir
+    }
+
+    /// The cylinder under a rigid transform.
+    pub fn transformed(&self, t: &Rigid3) -> Self {
+        Self {
+            origin: t.apply_point(self.origin),
+            axis: t.apply_vector(self.axis),
+            x_dir: t.apply_vector(self.x_dir),
+            y_dir: t.apply_vector(self.y_dir),
+            radius: self.radius,
+        }
     }
 }
 
 /// A cone with apex at the anchor point; at height `v` the radius is
 /// `v * tan(semi_angle)` (`v > 0` above the apex).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Cone {
     apex: Point3<f64>,
     axis: Vector3<f64>,
@@ -221,10 +330,21 @@ impl Cone {
         let radius = v * self.semi_angle.tan();
         self.apex + v * self.axis + radius * (cos(u) * self.x_dir + sin(u) * self.y_dir)
     }
+
+    /// The cone under a rigid transform.
+    pub fn transformed(&self, t: &Rigid3) -> Self {
+        Self {
+            apex: t.apply_point(self.apex),
+            axis: t.apply_vector(self.axis),
+            x_dir: t.apply_vector(self.x_dir),
+            y_dir: t.apply_vector(self.y_dir),
+            semi_angle: self.semi_angle,
+        }
+    }
 }
 
 /// A sphere; `u` longitude, `v` latitude, `z_dir` the pole direction.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Sphere {
     center: Point3<f64>,
     radius: f64,
@@ -267,10 +387,21 @@ impl Sphere {
     pub fn normal(&self, u: f64, v: f64) -> Vector3<f64> {
         cos(v) * (cos(u) * self.x_dir + sin(u) * self.y_dir) + sin(v) * self.z_dir
     }
+
+    /// The sphere under a rigid transform.
+    pub fn transformed(&self, t: &Rigid3) -> Self {
+        Self {
+            center: t.apply_point(self.center),
+            radius: self.radius,
+            x_dir: t.apply_vector(self.x_dir),
+            y_dir: t.apply_vector(self.y_dir),
+            z_dir: t.apply_vector(self.z_dir),
+        }
+    }
 }
 
 /// A torus: `R` from center to tube center, `r` the tube radius.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Torus {
     center: Point3<f64>,
     x_dir: Vector3<f64>,
@@ -322,10 +453,22 @@ impl Torus {
     pub fn normal(&self, u: f64, v: f64) -> Vector3<f64> {
         cos(v) * (cos(u) * self.x_dir + sin(u) * self.y_dir) + sin(v) * self.z_dir
     }
+
+    /// The torus under a rigid transform.
+    pub fn transformed(&self, t: &Rigid3) -> Self {
+        Self {
+            center: t.apply_point(self.center),
+            x_dir: t.apply_vector(self.x_dir),
+            y_dir: t.apply_vector(self.y_dir),
+            z_dir: t.apply_vector(self.z_dir),
+            major_radius: self.major_radius,
+            minor_radius: self.minor_radius,
+        }
+    }
 }
 
 /// The five analytic surfaces as enum variants (G-01).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AnalyticSurface {
     /// Plane.
     Plane(Plane),
@@ -377,6 +520,17 @@ impl AnalyticSurface {
         SurfacePoint {
             point,
             normal: du.cross(&dv).normalize(),
+        }
+    }
+
+    /// The surface under a rigid transform (same variant, K-06).
+    pub fn transformed(&self, t: &Rigid3) -> Self {
+        match self {
+            AnalyticSurface::Plane(s) => AnalyticSurface::Plane(s.transformed(t)),
+            AnalyticSurface::Cylinder(s) => AnalyticSurface::Cylinder(s.transformed(t)),
+            AnalyticSurface::Cone(s) => AnalyticSurface::Cone(s.transformed(t)),
+            AnalyticSurface::Sphere(s) => AnalyticSurface::Sphere(s.transformed(t)),
+            AnalyticSurface::Torus(s) => AnalyticSurface::Torus(s.transformed(t)),
         }
     }
 }
@@ -467,5 +621,43 @@ mod tests {
             Cone::try_new(ORIGIN, Z, X, Y, 2.0).map(|_| ()),
             Err(GeomError::InvalidSemiAngle)
         );
+    }
+
+    #[test]
+    fn transform_moves_evaluation_points_exactly() {
+        // K-06: transforming then evaluating must agree, per surface kind,
+        // with evaluating then transforming.
+        let t = Rigid3::new(
+            nalgebra::Matrix3::new(0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0),
+            Vector3::new(5.0, -2.0, 1.0),
+        );
+        let shift = |p: Point3<f64>| t.apply_point(p);
+        let cylinder = Cylinder::try_new(Point3::new(1.0, 2.0, 3.0), Z, X, Y, 3.0).unwrap();
+        let moved = cylinder.transformed(&t);
+        let p = moved.point(1.1, 0.7);
+        let expected = shift(cylinder.point(1.1, 0.7));
+        assert!((p - expected).norm() < 1e-12);
+
+        let plane = Plane::try_new(Point3::new(1.0, 0.0, 2.0), X, Y).unwrap();
+        let moved = plane.transformed(&t);
+        assert!((moved.point(0.3, 0.9) - shift(plane.point(0.3, 0.9))).norm() < 1e-12);
+
+        let sphere = Sphere::try_new(Point3::new(0.0, 1.0, 0.0), X, Y, Z, 2.0).unwrap();
+        let moved = sphere.transformed(&t);
+        assert!((moved.point(0.4, 0.2) - shift(sphere.point(0.4, 0.2))).norm() < 1e-12);
+
+        let circle = Circle3::try_new(ORIGIN, X, Y, 1.5).unwrap();
+        let moved = circle.transformed(&t);
+        assert!((moved.point(2.0) - shift(circle.point(2.0))).norm() < 1e-12);
+
+        let line = Line3::try_new(ORIGIN, X).unwrap();
+        let moved = line.transformed(&t);
+        assert_eq!(moved.point(2.0), shift(Point3::new(2.0, 0.0, 0.0)));
+        assert!((moved.derivative() - t.apply_vector(X)).norm() < 1e-15);
+
+        // Enum dispatch keeps the variant.
+        let moved_enum = AnalyticSurface::Cylinder(cylinder).transformed(&t);
+        assert!(matches!(moved_enum, AnalyticSurface::Cylinder(_)));
+        assert!((moved_enum.evaluate(1.1, 0.7).point - expected).norm() < 1e-12);
     }
 }

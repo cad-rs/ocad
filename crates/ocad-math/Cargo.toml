@@ -8,6 +8,7 @@ description = "Math foundations: transforms, intervals, filtered exact predicate
 
 [dependencies]
 libm.workspace = true
+nalgebra.workspace = true
 
 [lints]
 workspace = true

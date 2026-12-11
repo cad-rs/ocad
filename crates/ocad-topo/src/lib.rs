@@ -1,3 +1,286 @@
-//! Topology structure: incidence tables without geometry.
+//! Topology arena (K-01, K-11; TS-16 minimal slice).
 //!
-//! See docs/requirements.md for the responsibilities of this crate.
+//! Entities live in `Vec` tables addressed by 32-bit typed indices; a face
+//! owns its loops inline, a shell lists its faces with orientation, and a
+//! solid references one shell. No geometry here — [`ocad_brep`] binds points,
+//! curves, and surfaces to these indices.
+//!
+//! Kernel crate: pure computation (chapter 6, rule 4).
+
+/// A typed index into the vertex table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VertexId(pub u32);
+
+/// A typed index into the edge table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EdgeId(pub u32);
+
+/// A typed index into the face table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FaceId(pub u32);
+
+/// A typed index into the shell table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ShellId(pub u32);
+
+/// A typed index into the solid table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SolidId(pub u32);
+
+/// One use of an edge inside a loop, with its traversal direction: the loop
+/// runs along the edge curve (`forward`) or against it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeUse {
+    /// Which edge.
+    pub edge: EdgeId,
+    /// Whether traversal follows the edge's own start-to-end direction.
+    pub forward: bool,
+}
+
+/// A closed path of edge uses in traversal order (owned by one face).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Loop {
+    /// Edge uses in path order; each edge appears at most once per loop,
+    /// except a seam edge of a periodic surface, which appears exactly
+    /// twice with opposite orientations.
+    pub uses: Vec<EdgeUse>,
+}
+
+/// Face payload: its boundary loops (the first loop is conventionally the
+/// outer one; nesting is decided by classification, not storage).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FaceData {
+    /// Boundary loops; empty for an unbounded face.
+    pub loops: Vec<Loop>,
+}
+
+/// Face use inside a shell, with the shell-level orientation flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaceUse {
+    /// Which face.
+    pub face: FaceId,
+    /// Whether the shell traversal agrees with the face's own orientation.
+    pub forward: bool,
+}
+
+/// Shell payload: the faces it bounds.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShellData {
+    /// Face uses of the shell.
+    pub faces: Vec<FaceUse>,
+}
+
+/// Solid payload: one bounding shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SolidData {
+    /// The (closed) shell of the solid.
+    pub shell: ShellId,
+}
+
+/// The topology arena.
+#[derive(Debug, Clone, Default)]
+pub struct Topology {
+    vertices: Vec<Vec<EdgeId>>,
+    edges: Vec<(VertexId, VertexId)>,
+    faces: Vec<FaceData>,
+    shells: Vec<ShellData>,
+    solids: Vec<SolidData>,
+}
+
+impl Topology {
+    /// An empty arena.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of vertices.
+    pub fn len_vertices(&self) -> usize {
+        self.vertices.len()
+    }
+
+    /// Number of edges.
+    pub fn len_edges(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// Number of faces.
+    pub fn len_faces(&self) -> usize {
+        self.faces.len()
+    }
+
+    /// Number of shells.
+    pub fn len_shells(&self) -> usize {
+        self.shells.len()
+    }
+
+    /// Number of solids.
+    pub fn len_solids(&self) -> usize {
+        self.solids.len()
+    }
+
+    /// Adds a vertex; returns its index. The (later-filled) incident-edge
+    /// list keeps the adjacency query K-11 needs without a rebuild.
+    pub fn add_vertex(&mut self) -> VertexId {
+        let id = VertexId(self.vertices.len() as u32);
+        self.vertices.push(Vec::new());
+        id
+    }
+
+    /// Start vertex of `edge`.
+    pub fn edge_start(&self, edge: EdgeId) -> Option<VertexId> {
+        self.edges.get(edge.0 as usize).map(|e| e.0)
+    }
+
+    /// End vertex of `edge`; a closed edge has `end == start`.
+    pub fn edge_end(&self, edge: EdgeId) -> Option<VertexId> {
+        self.edges.get(edge.0 as usize).map(|e| e.1)
+    }
+
+    /// Incident edges of `vertex`.
+    pub fn vertex_edges(&self, vertex: VertexId) -> Option<&[EdgeId]> {
+        self.vertices.get(vertex.0 as usize).map(|v| v.as_slice())
+    }
+
+    /// Adds an edge between two (already added) vertices and records the
+    /// incidence on both; a closed edge has `start == end`.
+    pub fn add_edge(&mut self, start: VertexId, end: VertexId) -> Option<EdgeId> {
+        if start.0 as usize >= self.vertices.len() || end.0 as usize >= self.vertices.len() {
+            return None;
+        }
+        let id = EdgeId(self.edges.len() as u32);
+        self.edges.push((start, end));
+        self.vertices[start.0 as usize].push(id);
+        if end != start {
+            self.vertices[end.0 as usize].push(id);
+        }
+        Some(id)
+    }
+
+    /// Adds a face with the given loops.
+    pub fn add_face(&mut self, loops: Vec<Loop>) -> FaceId {
+        let id = FaceId(self.faces.len() as u32);
+        self.faces.push(FaceData { loops });
+        id
+    }
+
+    /// Loops of `face`.
+    pub fn face_loops(&self, face: FaceId) -> Option<&[Loop]> {
+        self.faces.get(face.0 as usize).map(|f| f.loops.as_slice())
+    }
+
+    /// Adds a shell over the given face uses.
+    pub fn add_shell(&mut self, faces: Vec<FaceUse>) -> ShellId {
+        let id = ShellId(self.shells.len() as u32);
+        self.shells.push(ShellData { faces });
+        id
+    }
+
+    /// Face uses of `shell`.
+    pub fn shell_faces(&self, shell: ShellId) -> Option<&[FaceUse]> {
+        self.shells
+            .get(shell.0 as usize)
+            .map(|s| s.faces.as_slice())
+    }
+
+    /// Adds a solid over one (already added) shell.
+    pub fn add_solid(&mut self, shell: ShellId) -> Option<SolidId> {
+        if shell.0 as usize >= self.shells.len() {
+            return None;
+        }
+        let id = SolidId(self.solids.len() as u32);
+        self.solids.push(SolidData { shell });
+        Some(id)
+    }
+
+    /// Shell of `solid`.
+    pub fn solid_shell(&self, solid: SolidId) -> Option<ShellId> {
+        self.solids.get(solid.0 as usize).map(|s| s.shell)
+    }
+
+    /// Every (loop position, edge use) of one face, in loop order.
+    pub fn iter_face_edge_uses(&self, face: FaceId) -> impl Iterator<Item = EdgeUse> + '_ {
+        self.faces
+            .get(face.0 as usize)
+            .into_iter()
+            .flat_map(|f| f.loops.iter())
+            .flat_map(|l| l.uses.iter().copied())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// A tetrahedron-like closed shell on four vertices is too much for a
+    /// unit test; two triangles sharing one edge suffice to exercise the
+    /// incidence bookkeeping.
+    #[test]
+    fn shell_with_two_faces_shares_an_edge() {
+        let mut topo = Topology::new();
+        let v: Vec<VertexId> = (0..4).map(|_| topo.add_vertex()).collect();
+        let e01 = topo.add_edge(v[0], v[1]).unwrap();
+        let e12 = topo.add_edge(v[1], v[2]).unwrap();
+        let e20 = topo.add_edge(v[2], v[0]).unwrap();
+        let e13 = topo.add_edge(v[1], v[3]).unwrap();
+        let e31 = topo.add_edge(v[3], v[1]).unwrap();
+        assert_eq!(topo.edge_start(e01), Some(v[0]));
+        assert_eq!(topo.edge_end(e01), Some(v[1]));
+        assert_eq!(topo.vertex_edges(v[1]), Some(&[e01, e12, e13, e31][..]));
+
+        let f1 = topo.add_face(vec![
+            Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: e01,
+                        forward: true,
+                    },
+                    EdgeUse {
+                        edge: e12,
+                        forward: true,
+                    },
+                    EdgeUse {
+                        edge: e20,
+                        forward: true,
+                    },
+                ],
+            },
+            Loop::default(),
+        ]);
+        let f2 = topo.add_face(vec![Loop {
+            uses: vec![EdgeUse {
+                edge: e13,
+                forward: true,
+            }],
+        }]);
+        assert_eq!(topo.face_loops(f1).unwrap().len(), 2);
+        assert_eq!(topo.iter_face_edge_uses(f2).count(), 1);
+
+        let shell = topo.add_shell(vec![
+            FaceUse {
+                face: f1,
+                forward: true,
+            },
+            FaceUse {
+                face: f2,
+                forward: false,
+            },
+        ]);
+        let solid = topo.add_solid(shell).unwrap();
+        assert_eq!(topo.solid_shell(solid), Some(shell));
+        assert_eq!(topo.len_solids(), 1);
+    }
+
+    #[test]
+    fn out_of_range_lookups_are_none() {
+        let topo = Topology::new();
+        assert_eq!(topo.edge_start(EdgeId(0)), None);
+        assert_eq!(topo.face_loops(FaceId(3)), None);
+        assert_eq!(topo.shell_faces(ShellId(1)), None);
+        assert_eq!(topo.solid_shell(SolidId(0)), None);
+        let mut topo = Topology::new();
+        let v = topo.add_vertex();
+        assert_eq!(topo.add_edge(v, VertexId(99)), None);
+        assert_eq!(topo.add_solid(ShellId(7)), None);
+    }
+}

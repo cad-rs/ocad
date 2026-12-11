@@ -6,5 +6,21 @@ rust-version.workspace = true
 license.workspace = true
 description = "High-level modeling: booleans, fillets and chamfers, offsets, sweeps and lofts, local operations."
 
+[dependencies]
+ocad-brep = { path = "../ocad-brep" }
+ocad-build = { path = "../ocad-build" }
+ocad-topo = { path = "../ocad-topo" }
+ocad-geom = { path = "../ocad-geom" }
+ocad-geomalgo = { path = "../ocad-geomalgo" }
+ocad-math = { path = "../ocad-math" }
+nalgebra.workspace = true
+ocad-topoalgo = { path = "../ocad-topoalgo" }
+thiserror.workspace = true
+
+[dev-dependencies]
+# Kernel-to-kernel dev dependency for the real-file probes only (chapter 6,
+# rule 4 covers library code; probe tests read files via an env-var path).
+ocad-step = { path = "../ocad-step" }
+
 [lints]
 workspace = true

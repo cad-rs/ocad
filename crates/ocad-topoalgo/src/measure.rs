@@ -1,0 +1,319 @@
+//! Solid measurement (E-04 slice): exact volume of an analytic solid by
+//! the divergence theorem, `V = (1/3) * integral over the boundary of
+//! p . n_out dA`.
+//!
+//! For plane faces the integral reduces to the signed polygon vector area
+//! (chords + exact circular-segment corrections for arc edges); for
+//! cylinder wall patches with iso-u/iso-v bounded loops it reduces to
+//! `R^2 *` the signed uv area, exact because `p . n = R` on a cylinder
+//! anchored on its axis. Both come out exact — no quadrature, no
+//! sampling — which is what makes the boolean spike's volume identities
+//! checkable to machine precision.
+
+use ocad_brep::{Body, Surface};
+use ocad_math::Tolerances;
+use ocad_topo::SolidId;
+
+use crate::domain::{DomainError, loop_uv_signed_area, planar_loop_area_along};
+
+/// Measurement failures, all typed.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum MeasureError {
+    /// A face surface or edge kind is outside the supported slice.
+    #[error("measurement does not support this geometry")]
+    Unsupported,
+    /// A referenced entity has no bound geometry.
+    #[error("entity has no bound geometry")]
+    Missing,
+}
+
+fn domain_map(e: DomainError) -> MeasureError {
+    match e {
+        DomainError::Unsupported => MeasureError::Unsupported,
+        DomainError::Missing => MeasureError::Missing,
+    }
+}
+
+/// Exact signed volume of the solid bounded by one shell. Positive iff the
+/// faces are oriented outwards.
+pub fn solid_volume(body: &Body, solid: SolidId, _t: &Tolerances) -> Result<f64, MeasureError> {
+    let faces = body.solid_faces(solid).map_err(|_| MeasureError::Missing)?;
+    let mut volume = 0.0;
+    for use_ in faces {
+        let geometry = body.face(use_.face).map_err(|_| MeasureError::Missing)?;
+        let loops = body
+            .topo()
+            .face_loops(use_.face)
+            .ok_or(MeasureError::Missing)?;
+        match &geometry.surface {
+            Surface::Plane(s) => {
+                // p . n_out is constant over a plane: the face integral is
+                // (offset of the plane along n_out) times the signed area.
+                let n = s.normal();
+                let n_out = body.face_outward_normal(use_.face, n);
+                let offset = n_out.dot(&s.origin().coords);
+                let mut area = 0.0;
+                for loop_index in 0..loops.len() {
+                    area += planar_loop_area_along(body, use_.face, loop_index, n_out)
+                        .map_err(domain_map)?;
+                }
+                volume += offset * area / 3.0;
+            }
+            Surface::Cylinder(s) => {
+                // p . n_out = +/- R on the lateral surface (the anchor is
+                // on the axis), with the sign carried by the loop
+                // orientation: orient_face_loops already ran the loops to
+                // the outward frame, so the integral is exactly R^2 times
+                // the oriented uv area (hole walls enter negative).
+                let mut uv_area = 0.0;
+                for loop_index in 0..loops.len() {
+                    uv_area +=
+                        loop_uv_signed_area(body, use_.face, loop_index).map_err(domain_map)?;
+                }
+                volume += s.radius() * s.radius() * uv_area / 3.0;
+            }
+            _ => return Err(MeasureError::Unsupported),
+        }
+    }
+    Ok(volume)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use nalgebra::{Vector3, point, vector};
+    use ocad_brep::{Curve3, EdgeGeometry};
+    use ocad_build::BodyBuilder;
+    use ocad_geom::{Circle3, Line3, Plane};
+    use ocad_topo::{EdgeUse, FaceId, FaceUse, Loop, VertexId};
+
+    const X: Vector3<f64> = vector![1.0, 0.0, 0.0];
+    const Y: Vector3<f64> = vector![0.0, 1.0, 0.0];
+    const Z: Vector3<f64> = vector![0.0, 0.0, 1.0];
+    fn tols() -> Tolerances {
+        Tolerances::spike()
+    }
+
+    #[test]
+    fn box_volume_is_exact() {
+        // Box 2 x 3 x 4 = 24. Every face is built independently with its
+        // own four vertices, a frame (u, v) whose cross product is the
+        // outward normal, sense=true, and a counter-clockwise loop in
+        // (u, v). Volume must come out exact to the last ulp range.
+        let (sx, sy, sz) = (2.0f64, 3.0, 4.0);
+        let mut b = BodyBuilder::new();
+        let quad_face = |b: &mut BodyBuilder,
+                         origin: nalgebra::Point3<f64>,
+                         u: Vector3<f64>,
+                         v: Vector3<f64>,
+                         du: f64,
+                         dv: f64|
+         -> FaceId {
+            let p = |a: f64, c: f64| origin + a * u + c * v;
+            let corners = [p(0.0, 0.0), p(du, 0.0), p(du, dv), p(0.0, dv)];
+            let vs: Vec<VertexId> = corners.iter().map(|c| b.add_vertex(*c)).collect();
+            let mut uses = Vec::new();
+            for w in corners.windows(2) {
+                let dir = (w[1] - w[0]).normalize();
+                let e = b
+                    .add_edge(
+                        Curve3::Line(Line3::try_new(w[0], dir).unwrap()),
+                        (0.0, (w[1] - w[0]).norm()),
+                        vs[uses.len()],
+                        vs[uses.len() + 1],
+                        &tols(),
+                    )
+                    .unwrap();
+                uses.push(EdgeUse {
+                    edge: e,
+                    forward: true,
+                });
+            }
+            let last = (corners[3], corners[0]);
+            let dir = (last.1 - last.0).normalize();
+            let e = b
+                .add_edge(
+                    Curve3::Line(Line3::try_new(last.0, dir).unwrap()),
+                    (0.0, (last.1 - last.0).norm()),
+                    vs[3],
+                    vs[0],
+                    &tols(),
+                )
+                .unwrap();
+            uses.push(EdgeUse {
+                edge: e,
+                forward: true,
+            });
+            b.add_face(
+                Surface::Plane(Plane::try_new(origin, u, v).unwrap()),
+                true,
+                vec![Loop { uses }],
+                &tols(),
+            )
+            .unwrap()
+        };
+        // z = 0 (outward -z): frame (y, x).
+        #[allow(clippy::unwrap_used)]
+        let faces = [
+            // z = 0 (outward -z): frame (y, x).
+            quad_face(&mut b, point![0.0, 0.0, 0.0], Y, X, sy, sx),
+            // z = sz (+z): frame (x, y).
+            quad_face(&mut b, point![0.0, 0.0, sz], X, Y, sx, sy),
+            // y = 0 (-y): frame (x, z).
+            quad_face(&mut b, point![0.0, 0.0, 0.0], X, Z, sx, sz),
+            // y = sy (+y): frame (z, x).
+            quad_face(&mut b, point![0.0, sy, 0.0], Z, X, sz, sx),
+            // x = sx (+x): frame (y, z).
+            quad_face(&mut b, point![sx, 0.0, 0.0], Y, Z, sy, sz),
+            // x = 0 (-x): frame (z, y).
+            quad_face(&mut b, point![0.0, 0.0, 0.0], Z, Y, sz, sy),
+        ];
+        let shell = b
+            .add_shell(
+                faces
+                    .iter()
+                    .map(|f| FaceUse {
+                        face: *f,
+                        forward: true,
+                    })
+                    .collect(),
+                &tols(),
+            )
+            .unwrap();
+        let solid = b.add_solid(shell).unwrap();
+        let body = b.build();
+        let volume = solid_volume(&body, solid, &tols()).unwrap();
+        assert!((volume - 24.0).abs() < 1e-9, "volume {volume}");
+    }
+
+    #[test]
+    fn cylinder_with_caps_is_exact() {
+        // Cylinder r=2, height 5 along z, capped by two planes: volume
+        // pi * 4 * 5. The lateral wall is one loop around the seam.
+        let (r, h) = (2.0f64, 5.0);
+        let mut b = BodyBuilder::new();
+        let v_seam0 = b.add_vertex(point![r, 0.0, 0.0]);
+        let v_seam1 = b.add_vertex(point![r, 0.0, h]);
+        let seam = b
+            .add_edge(
+                Curve3::Line(Line3::try_new(point![r, 0.0, 0.0], Z).unwrap()),
+                (0.0, h),
+                v_seam0,
+                v_seam1,
+                &tols(),
+            )
+            .unwrap();
+        // Full circles are closed edges (same vertex at both ends).
+        let circle_bot = Circle3::try_new(point![0.0, 0.0, 0.0], X, Y, r).unwrap();
+        let circle_top = Circle3::try_new(point![0.0, 0.0, h], X, Y, r).unwrap();
+        let e_bot = b
+            .add_edge(
+                Curve3::Circle(circle_bot),
+                (0.0, std::f64::consts::TAU),
+                v_seam0,
+                v_seam0,
+                &tols(),
+            )
+            .unwrap();
+        let e_top = b
+            .add_edge(
+                Curve3::Circle(circle_top),
+                (0.0, std::f64::consts::TAU),
+                v_seam1,
+                v_seam1,
+                &tols(),
+            )
+            .unwrap();
+        // Wall: CCW in unwrapped uv = bottom circle forward (u: 0 -> tau),
+        // seam up at u = tau, top circle backward (u: tau -> 0), seam down.
+        let wall = b
+            .add_face(
+                Surface::Cylinder(
+                    ocad_geom::Cylinder::try_new(point![0.0, 0.0, 0.0], Z, X, Y, r).unwrap(),
+                ),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: e_bot,
+                            forward: true,
+                        },
+                        EdgeUse {
+                            edge: seam,
+                            forward: true,
+                        },
+                        EdgeUse {
+                            edge: e_top,
+                            forward: false,
+                        },
+                        EdgeUse {
+                            edge: seam,
+                            forward: false,
+                        },
+                    ],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        // Caps: plane frame (X, Y) with parametrization normal +z; the
+        // bottom cap faces -z so sense=false, the top faces +z with
+        // sense=true.
+        let cap_bot = b
+            .add_face(
+                Surface::Plane(Plane::try_new(point![0.0, 0.0, 0.0], X, Y).unwrap()),
+                false,
+                vec![Loop {
+                    uses: vec![EdgeUse {
+                        edge: e_bot,
+                        forward: true,
+                    }],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let cap_top = b
+            .add_face(
+                Surface::Plane(Plane::try_new(point![0.0, 0.0, h], X, Y).unwrap()),
+                true,
+                vec![Loop {
+                    uses: vec![EdgeUse {
+                        edge: e_top,
+                        forward: true,
+                    }],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let shell = b
+            .add_shell(
+                vec![
+                    FaceUse {
+                        face: wall,
+                        forward: true,
+                    },
+                    FaceUse {
+                        face: cap_bot,
+                        forward: true,
+                    },
+                    FaceUse {
+                        face: cap_top,
+                        forward: true,
+                    },
+                ],
+                &tols(),
+            )
+            .unwrap();
+        let solid = b.add_solid(shell).unwrap();
+        let body = b.build();
+        let volume = solid_volume(&body, solid, &tols()).unwrap();
+        let expected = std::f64::consts::PI * r * r * h;
+        assert!(
+            (volume - expected).abs() < 1e-9,
+            "volume {volume} vs {expected}"
+        );
+        // Face-geometry sanity for the helpers above.
+        let edge: &EdgeGeometry = body.edge(seam).unwrap();
+        assert_eq!(edge.range, (0.0, h));
+    }
+}
