@@ -33,3 +33,10 @@ Working conventions for AI agents in this repository. What the project builds, a
 
 - Commit messages are English only: subject lines, bodies, and trailers (including merge and revert commits).
 - Keep the subject line short and in the imperative mood; put the reasoning in the body if it is needed at all.
+
+## 6. Research before inventing
+
+- Never design a mechanism from scratch when a proven reference implementation exists. Before writing any non-trivial design — an algorithm, a data flow, a resolution or error-handling scheme — first consult the reference material available to this project: the OCCT sources (read-only, findings recorded per docs/requirements.md 5.7), the rcad-pro reference repos (`rcad-step`, `rcad-draw`; read-only, roadmap §10), the SolidCore STEP trio, or public literature. Then implement in the reference's proven shape and record where and why we deliberately diverge.
+- A design invented without investigation is a defect even when it happens to work: it cannot be cross-checked against anything, and its failure modes are unknown. Standing example: the WP0.4 geometry mapper's self-invented streaming-resolution scheme hung on the first real file and was replaced by the reference implementations' two-phase design.
+- If no reference exists for a decision, say so explicitly in `docs/tech-selection.md` or an ADR, together with what was surveyed before choosing.
+
