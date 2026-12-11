@@ -7,6 +7,8 @@ license.workspace = true
 description = "STEP (AP203/AP214/AP242) reader and writer."
 
 [dependencies]
+nalgebra.workspace = true
+ocad-geom = { path = "../ocad-geom" }
 thiserror.workspace = true
 
 [lints]

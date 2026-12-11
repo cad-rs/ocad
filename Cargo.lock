@@ -226,6 +226,8 @@ version = "0.1.0"
 name = "ocad-step"
 version = "0.1.0"
 dependencies = [
+ "nalgebra",
+ "ocad-geom",
  "thiserror",
 ]
 

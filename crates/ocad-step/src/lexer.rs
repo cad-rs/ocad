@@ -150,6 +150,14 @@ impl Lexer {
                 b'+' | b'-' | b'0'..=b'9' => return self.lex_number(),
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => return self.lex_keyword(),
                 b'/' => {
+                    if self.buf[self.pos..].len() < 2 {
+                        // The `/*` marker itself may still arrive.
+                        return if self.eof {
+                            Err(StepError::UnexpectedByte(b'/', self.offset()))
+                        } else {
+                            Ok(None)
+                        };
+                    }
                     if !self.starts_with(b"/*") {
                         return Err(StepError::UnexpectedByte(b'/', self.offset()));
                     }
@@ -246,6 +254,11 @@ impl Lexer {
                 } else {
                     Err(StepError::BadNumber(self.offset()))
                 };
+            }
+            // More exponent digits may still arrive; committing here would
+            // split a number like `0.E+000` into Real + Int at the boundary.
+            if end >= self.buf.len() && !self.eof {
+                return Ok(None);
             }
         }
         let text = std::str::from_utf8(&self.buf[start..end])
@@ -374,15 +387,22 @@ impl Lexer {
                         self.pos = entry;
                         return Err(error_at(self, StringError::Unterminated));
                     }
+                    macro_rules! simple {
+                        ($byte:expr) => {{
+                            if !self.simple_escape(entry, &mut out, $byte)? {
+                                return Ok(None);
+                            }
+                        }};
+                    }
                     match self.buf[self.pos] {
-                        b'A' => self.simple_escape(entry, &mut out, 0x07)?,
-                        b'B' => self.simple_escape(entry, &mut out, 0x08)?,
-                        b'T' => self.simple_escape(entry, &mut out, b'\t')?,
-                        b'N' => self.simple_escape(entry, &mut out, b'\n')?,
-                        b'F' => self.simple_escape(entry, &mut out, 0x0c)?,
-                        b'R' => self.simple_escape(entry, &mut out, b'\r')?,
-                        b'E' => self.simple_escape(entry, &mut out, 0x1b)?,
-                        b'\\' => self.simple_escape(entry, &mut out, b'\\')?,
+                        b'A' => simple!(0x07),
+                        b'B' => simple!(0x08),
+                        b'T' => simple!(b'\t'),
+                        b'N' => simple!(b'\n'),
+                        b'F' => simple!(0x0c),
+                        b'R' => simple!(b'\r'),
+                        b'E' => simple!(0x1b),
+                        b'\\' => simple!(b'\\'),
                         b'S' => {
                             // Simplified: the escaped byte is taken literally.
                             self.pos += 1;
@@ -410,7 +430,9 @@ impl Lexer {
                             match self.buf[self.pos] {
                                 b'\\' => {
                                     self.pos += 1;
-                                    let hex = self.hex_pair(entry)?;
+                                    let Some(hex) = self.hex_pair(entry)? else {
+                                        return Ok(None);
+                                    };
                                     out.push(hex);
                                 }
                                 b'2' => {
@@ -424,7 +446,9 @@ impl Lexer {
                                         return Err(error_at(self, StringError::InvalidEscape));
                                     }
                                     self.pos += 1;
-                                    self.utf16_segment(entry, &mut out)?;
+                                    if !self.utf16_segment(entry, &mut out)? {
+                                        return Ok(None);
+                                    }
                                 }
                                 _ => {
                                     self.pos = entry;
@@ -447,17 +471,18 @@ impl Lexer {
     }
 
     /// Consumes the trailing backslash of a single-letter escape and pushes
-    /// `byte`. Rewinds to `entry` when input is truncated.
+    /// `byte`. Returns `false` (with the position rewound to `entry`) when
+    /// input is truncated; the caller must stop and wait for more bytes.
     fn simple_escape(
         &mut self,
         entry: usize,
         out: &mut Vec<u8>,
         byte: u8,
-    ) -> Result<(), StepError> {
+    ) -> Result<bool, StepError> {
         self.pos += 1;
         if self.need_more(self.pos) {
             self.pos = entry;
-            return Ok(());
+            return Ok(false);
         }
         if self.pos >= self.buf.len() || self.buf[self.pos] != b'\\' {
             self.pos = entry;
@@ -465,14 +490,15 @@ impl Lexer {
         }
         self.pos += 1;
         out.push(byte);
-        Ok(())
+        Ok(true)
     }
 
-    /// Reads two hex digits after `\X\`. Rewinds when truncated.
-    fn hex_pair(&mut self, entry: usize) -> Result<u8, StepError> {
+    /// Reads two hex digits after `\X\`. Returns `None` (with the position
+    /// rewound to `entry`) when input is truncated.
+    fn hex_pair(&mut self, entry: usize) -> Result<Option<u8>, StepError> {
         if self.need_more(self.pos + 1) {
             self.pos = entry;
-            return Ok(0);
+            return Ok(None);
         }
         if self.pos + 1 >= self.buf.len() {
             self.pos = entry;
@@ -483,12 +509,13 @@ impl Lexer {
         let lo = hex_digit(self.buf[self.pos + 1])
             .ok_or(StepError::InvalidEscape(self.base + entry as u64))?;
         self.pos += 2;
-        Ok(hi << 4 | lo)
+        Ok(Some(hi << 4 | lo))
     }
 
-    /// Scans a `\X2\ ... \X0\` segment of UTF-16BE hex pairs. Rewinds to
-    /// `entry` when the terminator is not yet in the buffer.
-    fn utf16_segment(&mut self, entry: usize, out: &mut Vec<u8>) -> Result<(), StepError> {
+    /// Scans a `\X2\ ... \X0\` segment of UTF-16BE hex pairs. Returns
+    /// `false` (with the position rewound to `entry`) when the terminator is
+    /// not yet in the buffer; the caller must stop and wait for more bytes.
+    fn utf16_segment(&mut self, entry: usize, out: &mut Vec<u8>) -> Result<bool, StepError> {
         let mut units: Vec<u16> = Vec::new();
         loop {
             if self.starts_with(b"\\X0\\") {
@@ -497,7 +524,7 @@ impl Lexer {
             }
             if self.need_more(self.pos + 3) {
                 self.pos = entry;
-                return Ok(());
+                return Ok(false);
             }
             if self.pos + 3 >= self.buf.len() {
                 self.pos = entry;
@@ -514,7 +541,7 @@ impl Lexer {
             units.push(unit);
         }
         out.extend_from_slice(String::from_utf16_lossy(&units).as_bytes());
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -621,23 +648,76 @@ mod tests {
     }
 
     #[test]
-    fn byte_by_byte_feeding_is_identical() {
-        let input = "#7=PRODUCT('x','y',$,());#8=MANIFOLD_SOLID_BREP('b',#7);";
-        let one_shot = tokens(input);
-        let mut lexer = Lexer::new();
-        let mut fed = Vec::new();
-        for byte in input.as_bytes() {
-            fed.extend(lexer.feed(&[*byte]).unwrap());
-        }
-        fed.extend(lexer.finish().unwrap());
-        assert_eq!(fed, one_shot);
-        assert_eq!(fed.len(), 23);
-    }
-
-    #[test]
     fn unterminated_string_reports_an_error() {
         let mut lexer = Lexer::new();
         lexer.feed(b"#1=LABEL('open").unwrap();
         assert!(lexer.finish().is_err());
+    }
+
+    /// Text exercising every token form, especially the real literals
+    /// (`0.E+000`, `30.`, `5.E-001`) whose suffixes are legal prefixes of
+    /// longer numbers — the classic incremental-lexing trap.
+    const KITCHEN_SINK: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('A''B'));ENDSEC;\nDATA;\n\
+/* comment */ #1=CARTESIAN_POINT('',(0.E+000,1.5E-3,30.));\n\
+#2=DIRECTION('',(1.,-0.E+000));\n\
+#3=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n\
+#4=B_SPLINE_CURVE_WITH_KNOTS('',3,(#1,#1,#1,#1),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),\
+.PIECEWISE_BEZIER_KNOTS.);\n\
+#5=LABEL('\\X2\\2764\\X0\\');\n\
+#6=THING('a''b',\"0123ABC\",.T.,$,*);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+
+    /// Every chunk size must produce exactly the same tokens as one-shot
+    /// feeding: a token may only be committed once its next byte proves it
+    /// cannot continue.
+    #[test]
+    fn every_chunk_size_is_identical() {
+        let one_shot = tokens(KITCHEN_SINK);
+        let bytes = KITCHEN_SINK.as_bytes();
+        for chunk in 1..=bytes.len() {
+            let mut lexer = Lexer::new();
+            let mut fed = Vec::new();
+            for piece in bytes.chunks(chunk) {
+                fed.extend(
+                    lexer
+                        .feed(piece)
+                        .unwrap_or_else(|e| panic!("chunk size {chunk}: feed {e}")),
+                );
+            }
+            fed.extend(
+                lexer
+                    .finish()
+                    .unwrap_or_else(|e| panic!("chunk size {chunk}: finish {e}")),
+            );
+            assert_eq!(fed, one_shot, "chunk size {chunk}");
+        }
+    }
+
+    /// The same property end-to-end: entity counts must not depend on how
+    /// the bytes are cut.
+    #[test]
+    fn every_chunk_size_parses_identically() {
+        let bytes = KITCHEN_SINK.as_bytes();
+        let mut expected = None;
+        for chunk in [1usize, 2, 3, 5, 8, 13, 64, bytes.len()] {
+            let mut driver = crate::parser::Driver::new();
+            let mut sink = crate::stats::CountingSink::new();
+            for piece in bytes.chunks(chunk) {
+                driver
+                    .feed(piece, &mut sink)
+                    .unwrap_or_else(|e| panic!("chunk size {chunk}: feed {e}"));
+            }
+            driver
+                .finish(&mut sink)
+                .unwrap_or_else(|e| panic!("chunk size {chunk}: finish {e}"));
+            let total = sink.total();
+            match &expected {
+                None => expected = Some((total, sink.counts().clone())),
+                Some((e_total, e_counts)) => {
+                    assert_eq!(&total, e_total, "chunk size {chunk}");
+                    assert_eq!(sink.counts(), e_counts, "chunk size {chunk}");
+                }
+            }
+        }
     }
 }

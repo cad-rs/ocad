@@ -1,0 +1,2080 @@
+//! Geometry mapping (TS-24 layer 4, geometry subset): STEP entities resolved
+//! into [`ocad_geom`](ocad_geom) values, following the proven two-phase shape
+//! of the comparison implementations (OCCT reads instances into typed tables
+//! and translates on demand; the self-developed reference `rcad-step` keeps a
+//! `ParsedStep` instance table with pull-based `resolve_*` lookups — read
+//! as a reference, nothing copied, 5.7).
+//!
+//! Phase 1 (streaming, via [`EntitySink`]): every DATA-section entity lands
+//! in an instance table and the keyword counts fill; nothing is resolved yet,
+//! so arbitrarily long forward references cost nothing (F-03 belongs to the
+//! parser layers below; this sink may buffer).
+//!
+//! Phase 2 ([`GeometryMapper::finalize`]): entities are resolved in id order
+//! with memoized, failure-cached, cycle-checked recursion — the same pull
+//! model as the reference. Semantics follow the AP214 EXPRESS definitions
+//! (attribute order verified against the stepcode AP214E3 schema) and ISO
+//! 10303-42 evaluation rules: directions are normalized, `axis2_placement_3d`
+//! builds the frame `x = ref - (ref.z)z`, `y = z x x`, and the five
+//! elementary surfaces plus (rational) B-spline curves/surfaces map onto the
+//! ocad-geom types. Notable documented behaviors: the conical `radius` is the
+//! radius at the placement plane with the apex on the axis below it, and the
+//! B-spline surface control-point list is outer = u, inner = v.
+//!
+//! Topological entities (`ADVANCED_FACE`, `CLOSED_SHELL`, ...) are recorded as
+//! flat reference records only; the B-rep model belongs to ocad-brep and is
+//! not built here.
+//!
+//! The mapper never fails on content: an entity that cannot be mapped is
+//! counted under [`MappedFile::unsupported`] with a reason in
+//! [`MappedFile::skip_reasons`] and resolution continues, so audits on real
+//! files stay robust.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
+
+use ocad_geom::{
+    BSplineCurve, BSplineSurface, Circle3, Cone, Cylinder, GeomError, Line3, Plane, Sphere, Torus,
+};
+
+use crate::error::StepError;
+use crate::parser::{Entity, EntitySink, Param};
+
+/// A mapped cartesian point (2D inside pcurve definitions, 3D otherwise).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MappedPoint {
+    /// 2D point.
+    P2(Point2<f64>),
+    /// 3D point.
+    P3(Point3<f64>),
+}
+
+/// A mapped direction, normalized to unit length.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MappedDirection {
+    /// 2D direction.
+    D2(Vector2<f64>),
+    /// 3D direction.
+    D3(Vector3<f64>),
+}
+
+/// A mapped `VECTOR`: unit orientation times `magnitude` (the STEP
+/// parametrization speed of the referencing `LINE`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MappedVector {
+    /// Unit orientation.
+    pub orientation: MappedDirection,
+    /// Magnitude, `>= 0` per the schema where-rule.
+    pub magnitude: f64,
+}
+
+/// An `AXIS2_PLACEMENT_3D` frame: origin plus orthonormal `x`, `y`, `z`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AxisFrame {
+    /// Location point.
+    pub origin: Point3<f64>,
+    /// Ref direction orthogonalized against `z`.
+    pub x: Vector3<f64>,
+    /// `z x x`.
+    pub y: Vector3<f64>,
+    /// Axis direction (unit).
+    pub z: Vector3<f64>,
+}
+
+impl AxisFrame {
+    /// Builds and validates the frame: unit vectors, pairwise orthogonal
+    /// within `1e-9`.
+    fn try_new(
+        origin: Point3<f64>,
+        z: Vector3<f64>,
+        x_hint: Option<Vector3<f64>>,
+    ) -> Result<Self, GeomError> {
+        let x = match x_hint {
+            Some(r) => {
+                let cross = z.cross(&r);
+                // ISO wr4 requires a non-degenerate cross product; below this
+                // threshold the reference is effectively parallel to the axis
+                // and the deterministic fallback applies (the comparison
+                // implementation behaves the same way).
+                if cross.norm() < 1e-12 {
+                    fallback_x(z)
+                } else {
+                    let x = r - r.dot(&z) * z;
+                    x.normalize()
+                }
+            }
+            None => fallback_x(z),
+        };
+        let y = z.cross(&x);
+        let frame = Self { origin, x, y, z };
+        let unit = |v: &Vector3<f64>| (v.norm() - 1.0).abs() < 1e-9;
+        let ortho = |a: &Vector3<f64>, b: &Vector3<f64>| a.dot(b).abs() < 1e-9;
+        if unit(&frame.x)
+            && unit(&frame.y)
+            && unit(&frame.z)
+            && ortho(&frame.x, &frame.y)
+            && ortho(&frame.x, &frame.z)
+            && ortho(&frame.y, &frame.z)
+        {
+            Ok(frame)
+        } else {
+            Err(GeomError::NotOrthonormal)
+        }
+    }
+}
+
+/// In-plane `x` for placements without a usable ref direction, following the
+/// comparison implementation's public convention (a placement built from only
+/// a main direction zeroes the largest-magnitude component of `z`); written
+/// from the documented behavior, not copied (5.7). z = (0,0,1) gives
+/// x = (1,0,0); z = (1,0,0) gives x = (0,0,1).
+fn fallback_x(z: Vector3<f64>) -> Vector3<f64> {
+    let (a, b, c) = (z.x.abs(), z.y.abs(), z.z.abs());
+    let d = if b <= a && b <= c {
+        if a > c {
+            [-z.z, 0.0, z.x]
+        } else {
+            [z.z, 0.0, -z.x]
+        }
+    } else if a <= b && a <= c {
+        if b > c {
+            [0.0, -z.z, z.y]
+        } else {
+            [0.0, z.z, -z.y]
+        }
+    } else if a > b {
+        [-z.y, z.x, 0.0]
+    } else {
+        [z.y, -z.x, 0.0]
+    };
+    Vector3::new(d[0], d[1], d[2]).normalize()
+}
+
+/// A mapped curve.
+#[derive(Debug, Clone)]
+pub enum MappedCurve {
+    /// `LINE`: infinite line through the anchor point; the second element is
+    /// the magnitude of the defining `VECTOR` (STEP parameter `s` sits at
+    /// `origin + s * param_scale * direction`).
+    Line(Line3, f64),
+    /// `CIRCLE` in its placement plane, angle in radians from the frame `x`.
+    Circle(Circle3),
+    /// (Rational) B-spline curve, clamped.
+    Spline(BSplineCurve),
+}
+
+/// A mapped surface: the five analytic surfaces or a (rational) clamped
+/// B-spline surface.
+#[derive(Debug, Clone)]
+pub enum MappedSurface {
+    /// `PLANE`.
+    Plane(Plane),
+    /// `CYLINDRICAL_SURFACE`.
+    Cylinder(Cylinder),
+    /// `CONICAL_SURFACE` (apex on the axis).
+    Cone(Cone),
+    /// `SPHERICAL_SURFACE`.
+    Sphere(Sphere),
+    /// `TOROIDAL_SURFACE`.
+    Torus(Torus),
+    /// (Rational) B-spline surface, clamped.
+    Spline(BSplineSurface),
+}
+
+impl MappedSurface {
+    /// The analytic half of this surface, if it is analytic.
+    pub fn analytic(&self) -> Option<ocad_geom::AnalyticSurface> {
+        match self {
+            MappedSurface::Plane(s) => Some(ocad_geom::AnalyticSurface::Plane(s.clone())),
+            MappedSurface::Cylinder(s) => Some(ocad_geom::AnalyticSurface::Cylinder(s.clone())),
+            MappedSurface::Cone(s) => Some(ocad_geom::AnalyticSurface::Cone(s.clone())),
+            MappedSurface::Sphere(s) => Some(ocad_geom::AnalyticSurface::Sphere(s.clone())),
+            MappedSurface::Torus(s) => Some(ocad_geom::AnalyticSurface::Torus(s.clone())),
+            MappedSurface::Spline(_) => None,
+        }
+    }
+}
+
+/// All geometry built from the DATA section, keyed by entity id.
+#[derive(Debug, Default, Clone)]
+pub struct MappedModel {
+    points: BTreeMap<u64, MappedPoint>,
+    directions: BTreeMap<u64, MappedDirection>,
+    vectors: BTreeMap<u64, MappedVector>,
+    frames: BTreeMap<u64, AxisFrame>,
+    curves: BTreeMap<u64, MappedCurve>,
+    surfaces: BTreeMap<u64, MappedSurface>,
+}
+
+impl MappedModel {
+    /// Point mapped for `id`, if any.
+    pub fn point(&self, id: u64) -> Option<&MappedPoint> {
+        self.points.get(&id)
+    }
+
+    /// Direction mapped for `id`, if any.
+    pub fn direction(&self, id: u64) -> Option<&MappedDirection> {
+        self.directions.get(&id)
+    }
+
+    /// Vector mapped for `id`, if any.
+    pub fn vector(&self, id: u64) -> Option<&MappedVector> {
+        self.vectors.get(&id)
+    }
+
+    /// Placement frame mapped for `id`, if any.
+    pub fn frame(&self, id: u64) -> Option<&AxisFrame> {
+        self.frames.get(&id)
+    }
+
+    /// Curve mapped for `id`, if any.
+    pub fn curve(&self, id: u64) -> Option<&MappedCurve> {
+        self.curves.get(&id)
+    }
+
+    /// Surface mapped for `id`, if any.
+    pub fn surface(&self, id: u64) -> Option<&MappedSurface> {
+        self.surfaces.get(&id)
+    }
+
+    /// Built value counts: `(points, directions, vectors, frames, curves,
+    /// surfaces)`.
+    pub fn sizes(&self) -> (usize, usize, usize, usize, usize, usize) {
+        (
+            self.points.len(),
+            self.directions.len(),
+            self.vectors.len(),
+            self.frames.len(),
+            self.curves.len(),
+            self.surfaces.len(),
+        )
+    }
+
+    /// All built curves as `(entity id, curve)`, ordered by id.
+    pub fn iter_curves(&self) -> impl Iterator<Item = (u64, &MappedCurve)> {
+        self.curves.iter().map(|(id, c)| (*id, c))
+    }
+
+    /// All built surfaces as `(entity id, surface)`, ordered by id.
+    pub fn iter_surfaces(&self) -> impl Iterator<Item = (u64, &MappedSurface)> {
+        self.surfaces.iter().map(|(id, s)| (*id, s))
+    }
+}
+
+/// Structure record for `ADVANCED_FACE` (topology is not built here).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaceRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced surface entity.
+    pub surface: u64,
+    /// Referenced `FACE_BOUND` / `FACE_OUTER_BOUND` entities.
+    pub bounds: Vec<u64>,
+}
+
+/// Structure record for `CLOSED_SHELL` / `OPEN_SHELL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced face entities.
+    pub faces: Vec<u64>,
+}
+
+/// Structure record for `MANIFOLD_SOLID_BREP`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SolidRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced `CLOSED_SHELL`.
+    pub shell: u64,
+}
+
+/// Structure record for `EDGE_CURVE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeCurveRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Start vertex.
+    pub start: u64,
+    /// End vertex.
+    pub end: u64,
+    /// Edge geometry curve.
+    pub curve: u64,
+    /// `same_sense` flag.
+    pub same_sense: bool,
+}
+
+/// Structure record for `ORIENTED_EDGE` (its derived start/end arrive as `*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrientedEdgeRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced `EDGE_CURVE`.
+    pub element: u64,
+    /// Orientation flag.
+    pub orientation: bool,
+}
+
+/// Structure record for `VERTEX_POINT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VertexPointRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced point entity.
+    pub point: u64,
+}
+
+/// Structure record for `SURFACE_CURVE` (and its attribute-less subtypes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceCurveRecord {
+    /// Entity id.
+    pub id: u64,
+    /// 3D basis curve.
+    pub curve_3d: u64,
+    /// Associated geometry: pcurve or surface references.
+    pub associated: Vec<u64>,
+}
+
+/// Structure record for `PCURVE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcurveRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Basis surface.
+    pub basis_surface: u64,
+    /// Definitional representation of the 2D curve.
+    pub representation: u64,
+}
+
+/// Structure record for `FACE_BOUND` / `FACE_OUTER_BOUND`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced loop.
+    pub bound: u64,
+    /// Orientation flag.
+    pub orientation: bool,
+}
+
+/// Structure record for `EDGE_LOOP`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced oriented edges, in path order.
+    pub edges: Vec<u64>,
+}
+
+/// Everything mapped from one file: geometry values, topology structure
+/// records, keyword counts, and unmappable-entity counts.
+#[derive(Debug, Default, Clone)]
+pub struct MappedFile {
+    /// Geometry by entity id.
+    pub model: MappedModel,
+    /// `ADVANCED_FACE` records.
+    pub faces: Vec<FaceRecord>,
+    /// `CLOSED_SHELL` / `OPEN_SHELL` records.
+    pub shells: Vec<ShellRecord>,
+    /// `MANIFOLD_SOLID_BREP` records.
+    pub solids: Vec<SolidRecord>,
+    /// `EDGE_CURVE` records.
+    pub edge_curves: Vec<EdgeCurveRecord>,
+    /// `ORIENTED_EDGE` records.
+    pub oriented_edges: Vec<OrientedEdgeRecord>,
+    /// `VERTEX_POINT` records.
+    pub vertex_points: Vec<VertexPointRecord>,
+    /// `SURFACE_CURVE` records (including its attribute-less subtypes).
+    pub surface_curves: Vec<SurfaceCurveRecord>,
+    /// `PCURVE` records.
+    pub pcurves: Vec<PcurveRecord>,
+    /// `FACE_BOUND` / `FACE_OUTER_BOUND` records.
+    pub bounds: Vec<BoundRecord>,
+    /// `EDGE_LOOP` records.
+    pub loops: Vec<LoopRecord>,
+    /// DATA-section entity count per (lowercase) keyword, complex instances
+    /// under their `&`-joined keyword.
+    pub counts: BTreeMap<String, u64>,
+    /// Entities that arrived but could not be mapped, by keyword.
+    pub unsupported: BTreeMap<String, u64>,
+    /// Skip reasons with entity counts.
+    pub skip_reasons: BTreeMap<&'static str, u64>,
+}
+
+impl MappedFile {
+    /// Total DATA-section entities seen (equals the sum of `counts`).
+    pub fn total(&self) -> u64 {
+        self.counts.values().sum()
+    }
+}
+
+/// A built value, kept in the resolution cache. `Other` marks entities that
+/// need no geometry (topology, units, products) so repeated lookups stay
+/// memoized.
+#[derive(Debug, Clone)]
+enum Built {
+    Point(MappedPoint),
+    Direction(MappedDirection),
+    Vector(MappedVector),
+    Frame(AxisFrame),
+    Curve(MappedCurve),
+    Surface(MappedSurface),
+    Other,
+}
+
+/// Outcome of resolving one entity id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Res {
+    /// Resolved (check the typed caches, including `Other`).
+    Ready,
+    /// Absent from the table, failed mapping, or dangling reference.
+    Absent,
+    /// Currently being resolved up-stack: a reference cycle.
+    Cyclic,
+}
+
+/// Why an entity was not mapped. `UnsupportedGeometry` marks recognized
+/// geometry forms this slice does not convert; `Bad` marks shape, value, or
+/// reference problems (the `&'static str` is the recorded skip reason).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Skip {
+    UnsupportedGeometry,
+    Bad(&'static str),
+}
+
+impl From<ParamAccess> for Skip {
+    fn from(_: ParamAccess) -> Self {
+        Skip::Bad("parameter shape mismatch")
+    }
+}
+
+/// Internal marker for parameter access failures.
+struct ParamAccess;
+
+/// Entity sink that resolves STEP entities into ocad-geom geometry.
+///
+/// Feed it to a [`Driver`](crate::parser::Driver); call
+/// [`GeometryMapper::finalize`] after the driver reports completion.
+#[derive(Debug, Default)]
+pub struct GeometryMapper {
+    /// Phase 1: the raw instance table (id order = file definition order).
+    instances: BTreeMap<u64, Entity>,
+    /// Output accumulator.
+    file: MappedFile,
+    /// Phase 2 memoization.
+    built: BTreeMap<u64, Built>,
+    /// Entities whose mapping failed; never retried (keeps diamonds cheap).
+    failed: BTreeSet<u64>,
+    /// Reference-cycle detection during resolution.
+    in_progress: BTreeSet<u64>,
+}
+
+impl GeometryMapper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resolves every instance in id order and records topology structure.
+    /// Content problems are counted, never fatal.
+    pub fn finalize(mut self) -> Result<MappedFile, StepError> {
+        let ids: Vec<u64> = self.instances.keys().copied().collect();
+        for id in ids {
+            let _ = self.resolve(id)?;
+        }
+        for (id, built) in std::mem::take(&mut self.built) {
+            match built {
+                Built::Point(p) => {
+                    self.file.model.points.insert(id, p);
+                }
+                Built::Direction(d) => {
+                    self.file.model.directions.insert(id, d);
+                }
+                Built::Vector(v) => {
+                    self.file.model.vectors.insert(id, v);
+                }
+                Built::Frame(f) => {
+                    self.file.model.frames.insert(id, f);
+                }
+                Built::Curve(c) => {
+                    self.file.model.curves.insert(id, c);
+                }
+                Built::Surface(s) => {
+                    self.file.model.surfaces.insert(id, s);
+                }
+                Built::Other => {}
+            }
+        }
+        Ok(self.file)
+    }
+
+    /// Pull-based resolution with memoization (the reference implementations'
+    /// model): built values are cached, failures are remembered, and an
+    /// in-progress set turns reference cycles into skip reasons instead of
+    /// non-termination.
+    fn resolve(&mut self, id: u64) -> Result<Res, StepError> {
+        if self.built.contains_key(&id) {
+            return Ok(Res::Ready);
+        }
+        if self.failed.contains(&id) {
+            return Ok(Res::Absent);
+        }
+        if !self.instances.contains_key(&id) {
+            return Ok(Res::Absent);
+        }
+        if self.in_progress.contains(&id) {
+            return Ok(Res::Cyclic);
+        }
+        self.in_progress.insert(id);
+        let outcome = self.build(id);
+        self.in_progress.remove(&id);
+        match outcome {
+            Ok(()) => Ok(Res::Ready),
+            Err(Skip::UnsupportedGeometry) => {
+                self.note_skip(id, "unsupported geometry form");
+                Ok(Res::Absent)
+            }
+            Err(Skip::Bad(reason)) => {
+                self.note_skip(id, reason);
+                Ok(Res::Absent)
+            }
+        }
+    }
+
+    fn note_skip(&mut self, id: u64, reason: &'static str) {
+        self.failed.insert(id);
+        if let Some(entity) = self.instances.get(&id) {
+            let keyword = entity.keyword.clone();
+            *self.file.unsupported.entry(keyword).or_insert(0) += 1;
+        }
+        *self.file.skip_reasons.entry(reason).or_insert(0) += 1;
+    }
+
+    /// Maps one entity: geometry into the caches, topology into the record
+    /// lists, everything else marked `Other`.
+    fn build(&mut self, id: u64) -> Result<(), Skip> {
+        let entity = self
+            .instances
+            .get(&id)
+            .cloned()
+            .ok_or(Skip::Bad("unresolved reference"))?;
+        let params = entity.params;
+        let groups: Vec<&str> = entity.keyword.split('&').collect();
+        let simple = groups.len() == 1;
+        let has = |name: &str| groups.contains(&name);
+
+        if has("cartesian_point") && simple {
+            self.map_point(id, &params)
+        } else if has("direction") && simple {
+            self.map_direction(id, &params)
+        } else if has("vector") && simple {
+            self.map_vector(id, &params)
+        } else if has("axis2_placement_3d") && simple {
+            self.map_frame(id, &params)
+        } else if has("line") && simple {
+            self.map_line(id, &params)
+        } else if has("circle") && simple {
+            self.map_circle(id, &params)
+        } else if has("plane") && simple {
+            self.map_plane(id, &params)
+        } else if has("cylindrical_surface") && simple {
+            self.map_cylinder(id, &params)
+        } else if has("conical_surface") && simple {
+            self.map_cone(id, &params)
+        } else if has("spherical_surface") && simple {
+            self.map_sphere(id, &params)
+        } else if has("toroidal_surface") && simple {
+            self.map_torus(id, &params)
+        } else if has("b_spline_curve_with_knots") {
+            self.map_spline_curve(id, &params, has("rational_b_spline_curve"))
+        } else if has("b_spline_surface_with_knots") {
+            self.map_spline_surface(id, &params, has("rational_b_spline_surface"))
+        } else if is_unsupported_geometry(&groups) {
+            Err(Skip::UnsupportedGeometry)
+        } else if has("advanced_face") || has("face_surface") {
+            self.record_face(id, &params)
+        } else if has("closed_shell") || has("open_shell") {
+            self.record_shell(id, &params)
+        } else if has("manifold_solid_brep") && simple {
+            self.record_solid(id, &params)
+        } else if has("edge_curve") && simple {
+            self.record_edge_curve(id, &params)
+        } else if has("oriented_edge") && simple {
+            self.record_oriented_edge(id, &params)
+        } else if has("vertex_point") && simple {
+            self.record_vertex_point(id, &params)
+        } else if has("surface_curve") || has("seam_curve") || has("intersection_curve") {
+            self.record_surface_curve(id, &params)
+        } else if has("pcurve") && simple {
+            self.record_pcurve(id, &params)
+        } else if has("face_bound") || has("face_outer_bound") {
+            self.record_bound(id, &params)
+        } else if has("edge_loop") && simple {
+            self.record_loop(id, &params)
+        } else {
+            // Products, units, styles, shape representations, ...: no
+            // geometry, memoized so repeated references stay cheap.
+            self.built.insert(id, Built::Other);
+            Ok(())
+        }
+    }
+
+    fn map_point(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let coords = list(params.get(1))?;
+        let point = match coords.len() {
+            2 => MappedPoint::P2(Point2::new(num(&coords[0])?, num(&coords[1])?)),
+            3 => MappedPoint::P3(Point3::new(
+                num(&coords[0])?,
+                num(&coords[1])?,
+                num(&coords[2])?,
+            )),
+            _ => return Err(Skip::Bad("point with unsupported dimension")),
+        };
+        self.built.insert(id, Built::Point(point));
+        Ok(())
+    }
+
+    fn map_direction(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let ratios = list(params.get(1))?;
+        // Check the magnitude before normalizing: a zero-length direction
+        // normalizes to NaN, which would slip past the finite checks.
+        let direction = match ratios.len() {
+            2 => {
+                let v = Vector2::new(num(&ratios[0])?, num(&ratios[1])?);
+                if v.norm() < 1e-12 {
+                    return Err(Skip::Bad("zero-length direction"));
+                }
+                MappedDirection::D2(v.normalize())
+            }
+            3 => {
+                let v = Vector3::new(num(&ratios[0])?, num(&ratios[1])?, num(&ratios[2])?);
+                if v.norm() < 1e-12 {
+                    return Err(Skip::Bad("zero-length direction"));
+                }
+                MappedDirection::D3(v.normalize())
+            }
+            _ => return Err(Skip::Bad("direction with unsupported dimension")),
+        };
+        self.built.insert(id, Built::Direction(direction));
+        Ok(())
+    }
+
+    fn map_vector(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let orientation = ref_id(params.get(1))?;
+        let magnitude = arg_num(params, 2)?;
+        if !magnitude.is_finite() || magnitude < 0.0 {
+            return Err(Skip::Bad("negative vector magnitude"));
+        }
+        let direction = match self.resolved_direction(orientation)? {
+            Some(d) => d,
+            None => return Err(Skip::UnsupportedGeometry),
+        };
+        let MappedDirection::D3(dir) = direction else {
+            return Err(Skip::UnsupportedGeometry);
+        };
+        self.built.insert(
+            id,
+            Built::Vector(MappedVector {
+                orientation: MappedDirection::D3(dir),
+                magnitude,
+            }),
+        );
+        Ok(())
+    }
+
+    fn map_frame(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let location = ref_id(params.get(1))?;
+        let axis = opt_ref(params.get(2))?;
+        let ref_dir = opt_ref(params.get(3))?;
+        let MappedPoint::P3(origin) = self.point_of(location)? else {
+            return Err(Skip::Bad("placement location is not a 3D point"));
+        };
+        let mut z = Vector3::new(0.0, 0.0, 1.0);
+        if let Some(axis) = axis {
+            let d = self.direction_of(axis)?;
+            let MappedDirection::D3(d3) = d else {
+                return Err(Skip::Bad("placement axis is not a 3D direction"));
+            };
+            z = d3;
+        }
+        let x_hint = match ref_dir {
+            Some(r) => {
+                let d = self.direction_of(r)?;
+                let MappedDirection::D3(d3) = d else {
+                    return Err(Skip::Bad("placement ref direction is not 3D"));
+                };
+                Some(d3)
+            }
+            None => None,
+        };
+        let frame = AxisFrame::try_new(origin, z, x_hint)
+            .map_err(|_| Skip::Bad("placement frame did not validate"))?;
+        self.built.insert(id, Built::Frame(frame));
+        Ok(())
+    }
+
+    fn map_line(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let pnt = ref_id(params.get(1))?;
+        let dir = ref_id(params.get(2))?;
+        let MappedPoint::P3(origin) = self.point_of(pnt)? else {
+            return Err(Skip::UnsupportedGeometry);
+        };
+        let vector = self.vector_of(dir)?;
+        let MappedDirection::D3(direction) = vector.orientation else {
+            return Err(Skip::UnsupportedGeometry);
+        };
+        if vector.magnitude < 1e-12 {
+            return Err(Skip::Bad("line direction vector has zero magnitude"));
+        }
+        let line =
+            Line3::try_new(origin, direction).map_err(|_| Skip::Bad("line did not validate"))?;
+        self.built
+            .insert(id, Built::Curve(MappedCurve::Line(line, vector.magnitude)));
+        Ok(())
+    }
+
+    fn map_circle(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let radius = arg_num(params, 2)?;
+        let frame = self.frame_of(position)?;
+        let circle = Circle3::try_new(frame.origin, frame.x, frame.y, radius)
+            .map_err(|_| Skip::Bad("circle did not validate"))?;
+        self.built
+            .insert(id, Built::Curve(MappedCurve::Circle(circle)));
+        Ok(())
+    }
+
+    fn map_plane(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let frame = self.frame_of(position)?;
+        let plane = Plane::try_new(frame.origin, frame.x, frame.y)
+            .map_err(|_| Skip::Bad("plane did not validate"))?;
+        self.built
+            .insert(id, Built::Surface(MappedSurface::Plane(plane)));
+        Ok(())
+    }
+
+    fn map_cylinder(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let radius = arg_num(params, 2)?;
+        let frame = self.frame_of(position)?;
+        let cylinder = Cylinder::try_new(frame.origin, frame.z, frame.x, frame.y, radius)
+            .map_err(|_| Skip::Bad("cylinder did not validate"))?;
+        self.built
+            .insert(id, Built::Surface(MappedSurface::Cylinder(cylinder)));
+        Ok(())
+    }
+
+    fn map_cone(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let radius = arg_num(params, 2)?;
+        let semi_angle = arg_num(params, 3)?;
+        let frame = self.frame_of(position)?;
+        // The comparison implementation clamps near-zero and negative file
+        // angles to its angular precision (the degraded near-cylinder IS the
+        // OCCT reader output); the upper bound stays strict.
+        let semi_angle = semi_angle.max(1e-12);
+        if !(semi_angle > 0.0 && semi_angle < std::f64::consts::FRAC_PI_2) {
+            return Err(Skip::Bad("cone semi angle outside (0, pi/2)"));
+        }
+        // The AP214 `radius` is the radius at the placement plane; the apex
+        // sits on the axis below it at radius / tan(semi_angle).
+        let apex = frame.origin - (radius / semi_angle.tan()) * frame.z;
+        let cone = Cone::try_new(apex, frame.z, frame.x, frame.y, semi_angle)
+            .map_err(|_| Skip::Bad("cone did not validate"))?;
+        self.built
+            .insert(id, Built::Surface(MappedSurface::Cone(cone)));
+        Ok(())
+    }
+
+    fn map_sphere(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let radius = arg_num(params, 2)?;
+        let frame = self.frame_of(position)?;
+        let sphere = Sphere::try_new(frame.origin, frame.x, frame.y, frame.z, radius)
+            .map_err(|_| Skip::Bad("sphere did not validate"))?;
+        self.built
+            .insert(id, Built::Surface(MappedSurface::Sphere(sphere)));
+        Ok(())
+    }
+
+    fn map_torus(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let major = arg_num(params, 2)?;
+        let minor = arg_num(params, 3)?;
+        let frame = self.frame_of(position)?;
+        let torus = Torus::try_new(frame.origin, frame.x, frame.y, frame.z, major, minor)
+            .map_err(|_| Skip::Bad("torus did not validate"))?;
+        self.built
+            .insert(id, Built::Surface(MappedSurface::Torus(torus)));
+        Ok(())
+    }
+
+    /// `B_SPLINE_CURVE_WITH_KNOTS` (+ optional `RATIONAL_B_SPLINE_CURVE`
+    /// complex group). Curves with 2D control points (pcurve definitions)
+    /// are skipped: ocad-geom has no 2D spline yet.
+    fn map_spline_curve(&mut self, id: u64, params: &[Param], rational: bool) -> Result<(), Skip> {
+        // A simple instance carries the inherited `name` first:
+        // (name, degree, points, form, closed, self_intersect,
+        //  mults, knots, spec) = 9 parameters. A complex instance carries the
+        // groups in schema order with the name last:
+        // (degree, points, form, closed, self_intersect, mults, knots, spec,
+        //  [weights], name) = 10 parameters with the rational group.
+        let (degree_at, points_at, mults_at, knots_at, weights_at, expected) = if rational {
+            (0, 1, 5, 6, Some(8), 10)
+        } else {
+            (1, 2, 6, 7, None, 9)
+        };
+        if params.len() != expected {
+            return Err(Skip::Bad("curve parameter count"));
+        }
+        let degree = num(&params[degree_at])? as usize;
+        let points = list(params.get(points_at))?;
+        let mults = mult_list(&params[mults_at])?;
+        let knots = knot_list(&params[knots_at])?;
+        if degree == 0 {
+            return Err(Skip::Bad("curve degree 0"));
+        }
+        let knot_vector = expand_knots(mults, knots)?;
+        let mut controls = Vec::with_capacity(points.len());
+        for point in points {
+            let r = ref_id(Some(point))?;
+            match self.point_of(r)? {
+                MappedPoint::P3(p) => controls.push(Vector3::new(p.x, p.y, p.z)),
+                MappedPoint::P2(_) => return Err(Skip::UnsupportedGeometry),
+            }
+        }
+        let weighted: Vec<Vector4<f64>> = match weights_at {
+            None => controls
+                .iter()
+                .map(|c| Vector4::new(c.x, c.y, c.z, 1.0))
+                .collect(),
+            Some(weights_at) => {
+                let weights = list(params.get(weights_at))?;
+                if weights.len() != controls.len() {
+                    return Err(Skip::Bad("curve weight count"));
+                }
+                let mut out = Vec::with_capacity(controls.len());
+                for (c, w) in controls.iter().zip(weights) {
+                    let weight = num(w)?;
+                    out.push(Vector4::new(c.x, c.y, c.z, weight));
+                }
+                out
+            }
+        };
+        let curve = BSplineCurve::try_new(degree, knot_vector, weighted)
+            .map_err(|_| Skip::Bad("curve did not validate"))?;
+        self.built
+            .insert(id, Built::Curve(MappedCurve::Spline(curve)));
+        Ok(())
+    }
+
+    /// `B_SPLINE_SURFACE_WITH_KNOTS` (+ optional `RATIONAL_B_SPLINE_SURFACE`
+    /// complex group). The control point list is outer = u, inner = v
+    /// (matches the AP214E3 derive rules and the knot-multiplicity
+    /// identities of real files).
+    fn map_spline_surface(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        rational: bool,
+    ) -> Result<(), Skip> {
+        // A simple instance carries the inherited `name` first:
+        // (name, u_degree, v_degree, rows, form, u_closed, v_closed,
+        //  self_intersect, u_mults, v_mults, u_knots, v_knots, spec) = 13.
+        // A complex instance carries the groups in schema order, name last:
+        // (u_degree, v_degree, rows, form, u_closed, v_closed, self_intersect,
+        //  u_mults, v_mults, u_knots, v_knots, spec, [weights], name) = 14
+        // with the rational group.
+        let (degrees_at, rows_at, mults_at, knots_at, weights_at, expected) = if rational {
+            (0, 2, (7, 8), (9, 10), Some(12), 14)
+        } else {
+            (1, 3, (8, 9), (10, 11), None, 13)
+        };
+        if params.len() != expected {
+            return Err(Skip::Bad("surface parameter count"));
+        }
+        let degree_u = num(&params[degrees_at])? as usize;
+        let degree_v = num(&params[degrees_at + 1])? as usize;
+        let rows = list(params.get(rows_at))?;
+        let mults_u = mult_list(&params[mults_at.0])?;
+        let mults_v = mult_list(&params[mults_at.1])?;
+        let knots_u = knot_list(&params[knots_at.0])?;
+        let knots_v = knot_list(&params[knots_at.1])?;
+        if degree_u == 0 || degree_v == 0 {
+            return Err(Skip::Bad("surface degree 0"));
+        }
+        let n_u = rows.len();
+        let n_v = match rows.first() {
+            Some(row) => list(Some(row))?.len(),
+            None => return Err(Skip::Bad("surface without control rows")),
+        };
+        if n_v == 0 {
+            return Err(Skip::Bad("surface without control columns"));
+        }
+        // ocad-geom stores row-major index = j * n_u + i; the STEP outer list
+        // is u, so the grid is transposed on the way in.
+        let mut controls = Vec::with_capacity(n_u * n_v);
+        for j in 0..n_v {
+            for row in rows {
+                let cell = list(Some(row))?
+                    .get(j)
+                    .ok_or(Skip::Bad("ragged control grid"))?;
+                let r = ref_id(Some(cell))?;
+                match self.point_of(r)? {
+                    MappedPoint::P3(p) => controls.push(Vector4::new(p.x, p.y, p.z, 1.0)),
+                    MappedPoint::P2(_) => return Err(Skip::UnsupportedGeometry),
+                }
+            }
+        }
+        if let Some(weights_at) = weights_at {
+            let weight_rows = list(params.get(weights_at))?;
+            if weight_rows.len() != n_u {
+                return Err(Skip::Bad("surface weight row count"));
+            }
+            for (i, row) in weight_rows.iter().enumerate() {
+                let weights = list(Some(row))?;
+                if weights.len() != n_v {
+                    return Err(Skip::Bad("surface weight column count"));
+                }
+                for (j, w) in weights.iter().enumerate() {
+                    controls[j * n_u + i].w = num(w)?;
+                }
+            }
+        }
+        let surface = BSplineSurface::try_new(
+            degree_u,
+            degree_v,
+            expand_knots(mults_u, knots_u)?,
+            expand_knots(mults_v, knots_v)?,
+            controls,
+        )
+        .map_err(|_| Skip::Bad("surface did not validate"))?;
+        self.built
+            .insert(id, Built::Surface(MappedSurface::Spline(surface)));
+        Ok(())
+    }
+
+    fn point_of(&mut self, id: u64) -> Result<MappedPoint, Skip> {
+        match self.resolve(id) {
+            Ok(Res::Ready) => match self.built.get(&id) {
+                Some(Built::Point(p)) => Ok(*p),
+                _ => Err(Skip::Bad("referenced entity is not a point")),
+            },
+            Ok(Res::Absent) => Err(Skip::Bad("unresolved reference")),
+            Ok(Res::Cyclic) => Err(Skip::Bad("reference cycle")),
+            Err(_) => Err(Skip::Bad("resolution failed")),
+        }
+    }
+
+    fn direction_of(&mut self, id: u64) -> Result<MappedDirection, Skip> {
+        match self.resolve(id) {
+            Ok(Res::Ready) => match self.built.get(&id) {
+                Some(Built::Direction(d)) => Ok(*d),
+                _ => Err(Skip::Bad("referenced entity is not a direction")),
+            },
+            Ok(Res::Absent) => Err(Skip::Bad("unresolved reference")),
+            Ok(Res::Cyclic) => Err(Skip::Bad("reference cycle")),
+            Err(_) => Err(Skip::Bad("resolution failed")),
+        }
+    }
+
+    fn resolved_direction(&mut self, id: u64) -> Result<Option<MappedDirection>, Skip> {
+        match self.resolve(id) {
+            Ok(Res::Ready) => match self.built.get(&id) {
+                Some(Built::Direction(d)) => Ok(Some(*d)),
+                _ => Ok(None),
+            },
+            Ok(Res::Absent) => Ok(None),
+            Ok(Res::Cyclic) => Ok(None),
+            Err(_) => Err(Skip::Bad("resolution failed")),
+        }
+    }
+
+    fn vector_of(&mut self, id: u64) -> Result<MappedVector, Skip> {
+        match self.resolve(id) {
+            Ok(Res::Ready) => match self.built.get(&id) {
+                Some(Built::Vector(v)) => Ok(*v),
+                _ => Err(Skip::Bad("referenced entity is not a vector")),
+            },
+            Ok(Res::Absent) => Err(Skip::Bad("unresolved reference")),
+            Ok(Res::Cyclic) => Err(Skip::Bad("reference cycle")),
+            Err(_) => Err(Skip::Bad("resolution failed")),
+        }
+    }
+
+    fn frame_of(&mut self, id: u64) -> Result<AxisFrame, Skip> {
+        match self.resolve(id) {
+            Ok(Res::Ready) => match self.built.get(&id) {
+                Some(Built::Frame(f)) => Ok(*f),
+                _ => Err(Skip::Bad("referenced position is not a placement")),
+            },
+            Ok(Res::Absent) => Err(Skip::Bad("unresolved reference")),
+            Ok(Res::Cyclic) => Err(Skip::Bad("reference cycle")),
+            Err(_) => Err(Skip::Bad("resolution failed")),
+        }
+    }
+
+    fn record_face(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let bounds = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        let surface = ref_id(params.get(2))?;
+        self.file.faces.push(FaceRecord {
+            id,
+            surface,
+            bounds,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_shell(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let faces = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        self.file.shells.push(ShellRecord { id, faces });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_solid(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let shell = ref_id(params.get(1))?;
+        self.file.solids.push(SolidRecord { id, shell });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_edge_curve(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let start = ref_id(params.get(1))?;
+        let end = ref_id(params.get(2))?;
+        let curve = ref_id(params.get(3))?;
+        let same_sense = boolean(params.get(4))?;
+        self.file.edge_curves.push(EdgeCurveRecord {
+            id,
+            start,
+            end,
+            curve,
+            same_sense,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_oriented_edge(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        // Params: name, derived edge_start (*), derived edge_end (*),
+        // edge_element, orientation.
+        let element = ref_id(params.get(3))?;
+        let orientation = boolean(params.get(4))?;
+        self.file.oriented_edges.push(OrientedEdgeRecord {
+            id,
+            element,
+            orientation,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_vertex_point(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let point = ref_id(params.get(1))?;
+        self.file
+            .vertex_points
+            .push(VertexPointRecord { id, point });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_surface_curve(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let curve_3d = ref_id(params.get(1))?;
+        let associated = list(params.get(2))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        self.file.surface_curves.push(SurfaceCurveRecord {
+            id,
+            curve_3d,
+            associated,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_pcurve(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let basis_surface = ref_id(params.get(1))?;
+        let representation = ref_id(params.get(2))?;
+        self.file.pcurves.push(PcurveRecord {
+            id,
+            basis_surface,
+            representation,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_bound(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let bound = ref_id(params.get(1))?;
+        let orientation = boolean(params.get(2))?;
+        self.file.bounds.push(BoundRecord {
+            id,
+            bound,
+            orientation,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_loop(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let edges = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        self.file.loops.push(LoopRecord { id, edges });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+}
+
+impl EntitySink for GeometryMapper {
+    fn entity(&mut self, entity: Entity) -> Result<(), StepError> {
+        // Phase 1 only: buffer the instance and count it. Resolution happens
+        // in `finalize`, so forward references are free during streaming.
+        *self.file.counts.entry(entity.keyword.clone()).or_insert(0) += 1;
+        self.instances.insert(entity.id, entity);
+        Ok(())
+    }
+}
+
+/// Recognized geometry forms this slice does not convert (counted, not
+/// mapped): other B-spline variants, other conics, 2D/axis1 placements,
+/// sweeps, replicas, offsets, and trimmed curves.
+fn is_unsupported_geometry(groups: &[&str]) -> bool {
+    let has = |name: &str| groups.contains(&name);
+    has("b_spline_curve")
+        || has("uniform_curve")
+        || has("quasi_uniform_curve")
+        || has("bezier_curve")
+        || has("b_spline_surface")
+        || has("uniform_surface")
+        || has("quasi_uniform_surface")
+        || has("bezier_surface")
+        || has("ellipse")
+        || has("hyperbola")
+        || has("parabola")
+        || has("axis2_placement_2d")
+        || has("axis1_placement")
+        || has("trimmed_curve")
+        || has("composite_curve")
+        || has("offset_curve_3d")
+        || has("surface_of_linear_extrusion")
+        || has("surface_of_revolution")
+        || has("swept_surface")
+        || has("curve_replica")
+        || has("surface_replica")
+        || has("degenerate_pcurve")
+}
+
+fn list(p: Option<&Param>) -> Result<&[Param], ParamAccess> {
+    match p.ok_or(ParamAccess)? {
+        Param::List(items) => Ok(items),
+        _ => Err(ParamAccess),
+    }
+}
+
+fn num(p: &Param) -> Result<f64, ParamAccess> {
+    match p {
+        Param::Real(v) => Ok(*v),
+        Param::Int(v) => Ok(*v as f64),
+        _ => Err(ParamAccess),
+    }
+}
+
+/// Positional numeric argument.
+fn arg_num(params: &[Param], index: usize) -> Result<f64, ParamAccess> {
+    num(params.get(index).ok_or(ParamAccess)?)
+}
+
+fn ref_id(p: Option<&Param>) -> Result<u64, ParamAccess> {
+    match p.ok_or(ParamAccess)? {
+        Param::Reference(id) => Ok(*id),
+        _ => Err(ParamAccess),
+    }
+}
+
+fn opt_ref(p: Option<&Param>) -> Result<Option<u64>, ParamAccess> {
+    match p {
+        None | Some(Param::Unset) | Some(Param::Derived) => Ok(None),
+        Some(Param::Reference(id)) => Ok(Some(*id)),
+        Some(_) => Err(ParamAccess),
+    }
+}
+
+fn boolean(p: Option<&Param>) -> Result<bool, ParamAccess> {
+    match p.ok_or(ParamAccess)? {
+        Param::Enumeration(v) if v == "t" => Ok(true),
+        Param::Enumeration(v) if v == "f" => Ok(false),
+        _ => Err(ParamAccess),
+    }
+}
+
+/// Knot multiplicities (integers) and knot values, validated pairwise.
+fn mult_list(p: &Param) -> Result<Vec<i64>, ParamAccess> {
+    match p {
+        Param::List(items) => items
+            .iter()
+            .map(|item| match item {
+                Param::Int(v) => Ok(*v),
+                _ => Err(ParamAccess),
+            })
+            .collect(),
+        _ => Err(ParamAccess),
+    }
+}
+
+fn knot_list(p: &Param) -> Result<Vec<f64>, ParamAccess> {
+    match p {
+        Param::List(items) => items.iter().map(num).collect(),
+        _ => Err(ParamAccess),
+    }
+}
+
+/// Expands multiplicities into the full knot vector; clamped-end excess
+/// multiplicities fail later in `BSplineCurve::try_new` (the tolerant
+/// epsilon-merging the comparison implementation performs is a recorded
+/// pending question). The multiplicity bound guards against pathological
+/// files allocating huge vectors.
+fn expand_knots(mults: Vec<i64>, knots: Vec<f64>) -> Result<Vec<f64>, ParamAccess> {
+    if mults.len() != knots.len() {
+        return Err(ParamAccess);
+    }
+    let mut expanded = Vec::new();
+    for (mult, knot) in mults.into_iter().zip(knots) {
+        if !(0..=10000).contains(&mult) {
+            return Err(ParamAccess);
+        }
+        for _ in 0..mult {
+            expanded.push(knot);
+        }
+    }
+    Ok(expanded)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::parser::Driver;
+
+    /// Builds a `Param::Real`.
+    fn r(v: f64) -> Param {
+        Param::Real(v)
+    }
+
+    /// Builds a `Param::Int`.
+    fn i(v: i64) -> Param {
+        Param::Int(v)
+    }
+
+    /// Builds a `Param::Reference`.
+    fn rr(id: u64) -> Param {
+        Param::Reference(id)
+    }
+
+    fn pt(id: u64, x: f64, y: f64, z: f64) -> Entity {
+        Entity {
+            id,
+            keyword: "cartesian_point".into(),
+            params: vec![Param::Str("".into()), Param::List(vec![r(x), r(y), r(z)])],
+        }
+    }
+
+    fn dir(id: u64, x: f64, y: f64, z: f64) -> Entity {
+        Entity {
+            id,
+            keyword: "direction".into(),
+            params: vec![Param::Str("".into()), Param::List(vec![r(x), r(y), r(z)])],
+        }
+    }
+
+    fn placement(id: u64, loc: u64, axis: u64, ref_dir: u64) -> Entity {
+        Entity {
+            id,
+            keyword: "axis2_placement_3d".into(),
+            params: vec![Param::Str("".into()), rr(loc), rr(axis), rr(ref_dir)],
+        }
+    }
+
+    /// Feeds entities through the mapper directly, then finalizes.
+    fn run(entities: &[Entity]) -> Result<MappedFile, StepError> {
+        let mut mapper = GeometryMapper::new();
+        for e in entities {
+            mapper.entity(e.clone())?;
+        }
+        mapper.finalize()
+    }
+
+    #[test]
+    fn point_direction_vector_dimensions() {
+        let file = run(&[
+            pt(1, 1.0, 2.0, 3.0),
+            Entity {
+                id: 2,
+                keyword: "cartesian_point".into(),
+                params: vec![Param::Str("".into()), Param::List(vec![r(4.0), r(5.0)])],
+            },
+            dir(3, 0.0, 0.0, 2.0),
+            Entity {
+                id: 4,
+                keyword: "direction".into(),
+                params: vec![Param::Str("".into()), Param::List(vec![r(3.0), r(4.0)])],
+            },
+            Entity {
+                id: 5,
+                keyword: "vector".into(),
+                params: vec![Param::Str("".into()), rr(3), r(7.5)],
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            file.model.point(1),
+            Some(&MappedPoint::P3(Point3::new(1.0, 2.0, 3.0)))
+        );
+        assert_eq!(
+            file.model.point(2),
+            Some(&MappedPoint::P2(Point2::new(4.0, 5.0)))
+        );
+        assert_eq!(
+            file.model.direction(3),
+            Some(&MappedDirection::D3(Vector3::new(0.0, 0.0, 1.0)))
+        );
+        assert!(matches!(
+            file.model.direction(4),
+            Some(MappedDirection::D2(v)) if (v.norm() - 1.0).abs() < 1e-12
+        ));
+        assert_eq!(file.model.vector(5).map(|v| v.magnitude), Some(7.5));
+    }
+
+    #[test]
+    fn zero_direction_is_counted_as_bad() {
+        let file = run(&[dir(1, 0.0, 0.0, 0.0)]).unwrap();
+        assert!(file.model.direction(1).is_none());
+        assert_eq!(file.skip_reasons.get("zero-length direction"), Some(&1));
+    }
+
+    #[test]
+    fn frame_general_position_matches_build_axes() {
+        // z = (0,1,0); the normalized ref (1,1,0)/sqrt(2) projects onto the
+        // plane orthogonal to z as x = (1,0,0); y = z x x = (0,0,-1).
+        let file = run(&[
+            pt(1, 0.0, 5.0, 0.0),
+            dir(2, 0.0, 1.0, 0.0),
+            dir(3, 1.0, 1.0, 0.0),
+            placement(4, 1, 2, 3),
+        ])
+        .unwrap();
+        let f = file.model.frame(4).unwrap();
+        assert_eq!(f.origin, Point3::new(0.0, 5.0, 0.0));
+        assert!((f.x - Vector3::new(1.0, 0.0, 0.0)).norm() < 1e-12);
+        assert!((f.y - Vector3::new(0.0, 0.0, -1.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn frame_defaults_and_parallel_ref_fallback() {
+        // Defaults: no axis -> z = (0,0,1); no ref -> x = (1,0,0). A ref
+        // parallel to the axis falls back deterministically.
+        let file = run(&[
+            pt(1, 0.0, 0.0, 0.0),
+            Entity {
+                id: 2,
+                keyword: "axis2_placement_3d".into(),
+                params: vec![Param::Str("".into()), rr(1), Param::Unset, Param::Unset],
+            },
+            dir(3, 0.0, 0.0, 1.0),
+            dir(4, 0.0, 0.0, -2.0),
+            placement(5, 1, 3, 4),
+        ])
+        .unwrap();
+        let f = file.model.frame(2).unwrap();
+        assert_eq!(f.z, Vector3::new(0.0, 0.0, 1.0));
+        assert!((f.x - Vector3::new(1.0, 0.0, 0.0)).norm() < 1e-12);
+        let f = file.model.frame(5).unwrap();
+        assert_eq!(f.z, Vector3::new(0.0, 0.0, 1.0));
+        assert!((f.x - Vector3::new(1.0, 0.0, 0.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn plane_and_cylinder_semantics() {
+        let file = run(&[
+            pt(1, 2.0, 3.0, 4.0),
+            dir(2, 0.0, 0.0, 1.0),
+            dir(3, 1.0, 0.0, 0.0),
+            placement(4, 1, 2, 3),
+            Entity {
+                id: 5,
+                keyword: "plane".into(),
+                params: vec![Param::Str("".into()), rr(4)],
+            },
+            Entity {
+                id: 6,
+                keyword: "cylindrical_surface".into(),
+                params: vec![Param::Str("".into()), rr(4), r(2.5)],
+            },
+        ])
+        .unwrap();
+        let MappedSurface::Plane(plane) = file.model.surface(5).unwrap() else {
+            panic!("expected plane");
+        };
+        assert_eq!(plane.point(0.0, 0.0), Point3::new(2.0, 3.0, 4.0));
+        assert!((plane.normal() - Vector3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
+        let MappedSurface::Cylinder(cyl) = file.model.surface(6).unwrap() else {
+            panic!("expected cylinder");
+        };
+        // v along the axis, u the angle: point(0, 1) sits radius above origin.
+        assert_eq!(cyl.point(0.0, 1.0), Point3::new(4.5, 3.0, 5.0));
+        assert!(file.model.surface(6).unwrap().analytic().is_some());
+    }
+
+    #[test]
+    fn cone_radius_at_reference_plane() {
+        // radius 2 at the placement plane, semi-angle pi/4: apex 2 below it.
+        let file = run(&[
+            pt(1, 0.0, 0.0, 5.0),
+            dir(2, 0.0, 0.0, 1.0),
+            dir(3, 1.0, 0.0, 0.0),
+            placement(4, 1, 2, 3),
+            Entity {
+                id: 5,
+                keyword: "conical_surface".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    rr(4),
+                    r(2.0),
+                    r(std::f64::consts::FRAC_PI_4),
+                ],
+            },
+        ])
+        .unwrap();
+        let MappedSurface::Cone(cone) = file.model.surface(5).unwrap() else {
+            panic!("expected cone");
+        };
+        // STEP parameter w = 0 is the placement plane; ocad-geom measures v
+        // from the apex, so v = radius / tan(semi_angle) there.
+        let v_plane = 2.0 / std::f64::consts::FRAC_PI_4.tan();
+        assert!((cone.point(0.0, v_plane) - Point3::new(2.0, 0.0, 5.0)).norm() < 1e-12);
+        assert!((cone.point(0.0, 0.0) - Point3::new(0.0, 0.0, 3.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn sphere_and_torus_semantics() {
+        let file = run(&[
+            pt(1, 1.0, 2.0, 3.0),
+            dir(2, 0.0, 0.0, 1.0),
+            dir(3, 1.0, 0.0, 0.0),
+            placement(4, 1, 2, 3),
+            Entity {
+                id: 5,
+                keyword: "spherical_surface".into(),
+                params: vec![Param::Str("".into()), rr(4), r(3.0)],
+            },
+            Entity {
+                id: 6,
+                keyword: "toroidal_surface".into(),
+                params: vec![Param::Str("".into()), rr(4), r(5.0), r(1.0)],
+            },
+        ])
+        .unwrap();
+        let MappedSurface::Sphere(sphere) = file.model.surface(5).unwrap() else {
+            panic!("expected sphere");
+        };
+        let p = sphere.point(0.0, std::f64::consts::FRAC_PI_2);
+        assert!((p - Point3::new(1.0, 2.0, 6.0)).norm() < 1e-12, "{p:?}");
+        let MappedSurface::Torus(torus) = file.model.surface(6).unwrap() else {
+            panic!("expected torus");
+        };
+        assert_eq!(torus.point(0.0, 0.0), Point3::new(7.0, 2.0, 3.0));
+    }
+
+    #[test]
+    fn simple_spline_curve_maps_with_expanded_knots() {
+        let controls: Vec<Entity> = (0..4).map(|k| pt(10 + k, k as f64, 0.0, 0.0)).collect();
+        let curve = Entity {
+            id: 20,
+            keyword: "b_spline_curve_with_knots".into(),
+            // Simple instance: name first, then degree, points, form,
+            // closed, self_intersect, mults, knots, spec.
+            params: vec![
+                Param::Str("".into()),
+                i(3),
+                Param::List((0..4).map(|k| rr(10 + k)).collect()),
+                Param::Enumeration("unspecified".into()),
+                Param::Enumeration("f".into()),
+                Param::Enumeration("f".into()),
+                Param::List(vec![i(4), i(4)]),
+                Param::List(vec![r(0.0), r(1.0)]),
+                Param::Enumeration("piecewise_bezier_knots".into()),
+            ],
+        };
+        let mut entities = controls;
+        entities.push(curve);
+        let file = run(&entities).unwrap();
+        let MappedCurve::Spline(c) = file.model.curve(20).unwrap() else {
+            panic!("expected spline");
+        };
+        assert_eq!(c.degree(), 3);
+        assert_eq!(c.knots(), &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(c.point(0.5).unwrap(), Point3::new(1.5, 0.0, 0.0));
+    }
+
+    #[test]
+    fn rational_complex_curve_splits_groups_and_applies_weights() {
+        // ( B_SPLINE_CURVE(3,(pts),.UNSPECIFIED.,.F.,.F.)
+        //   B_SPLINE_CURVE_WITH_KNOTS((4,4),(0.,1.),.PIECEWISE_BEZIER_KNOTS.)
+        //   RATIONAL_B_SPLINE_CURVE((1.,0.5,0.5,1.)) REPRESENTATION_ITEM('') )
+        let controls: Vec<Entity> = (0..4).map(|k| pt(10 + k, k as f64, 0.0, 0.0)).collect();
+        let curve = Entity {
+            id: 20,
+            keyword: "bounded_curve&b_spline_curve&b_spline_curve_with_knots&curve&\
+geometric_representation_item&rational_b_spline_curve&representation_item"
+                .into(),
+            params: vec![
+                i(3),
+                Param::List((0..4).map(|k| rr(10 + k)).collect()),
+                Param::Enumeration("unspecified".into()),
+                Param::Enumeration("f".into()),
+                Param::Enumeration("f".into()),
+                Param::List(vec![i(4), i(4)]),
+                Param::List(vec![r(0.0), r(1.0)]),
+                Param::Enumeration("piecewise_bezier_knots".into()),
+                Param::List(vec![r(1.0), r(0.5), r(0.5), r(1.0)]),
+                Param::Str("".into()),
+            ],
+        };
+        let mut entities = controls;
+        entities.push(curve);
+        let file = run(&entities).unwrap();
+        let MappedCurve::Spline(c) = file.model.curve(20).unwrap() else {
+            panic!("expected spline");
+        };
+        let mid = c.point(0.5).unwrap();
+        assert!((mid.x - 1.5).abs() < 1e-12, "{mid:?}");
+        assert_eq!(c.controls().len(), 4);
+        assert!((c.controls()[1].w - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rational_complex_surface_transposes_to_row_major_grid() {
+        // 2 u-rows x 3 v-columns, degrees (1, 2), Bezier spans in both.
+        let controls: Vec<Entity> = (0..6)
+            .map(|k| pt(10 + k, (k % 3) as f64, (k / 3) as f64, 0.0))
+            .collect();
+        let rows = Param::List(vec![
+            Param::List(vec![rr(10), rr(11), rr(12)]),
+            Param::List(vec![rr(13), rr(14), rr(15)]),
+        ]);
+        let surface = Entity {
+            id: 20,
+            keyword: "bounded_surface&b_spline_surface&b_spline_surface_with_knots&\
+geometric_representation_item&rational_b_spline_surface&representation_item&surface"
+                .into(),
+            params: vec![
+                i(1),
+                i(2),
+                rows,
+                Param::Enumeration("unspecified".into()),
+                Param::Enumeration("f".into()),
+                Param::Enumeration("f".into()),
+                Param::Enumeration("f".into()),
+                Param::List(vec![i(2), i(2)]),
+                Param::List(vec![i(3), i(3)]),
+                Param::List(vec![r(0.0), r(1.0)]),
+                Param::List(vec![r(0.0), r(1.0)]),
+                Param::Enumeration("bezier_knots".into()),
+                Param::List(vec![
+                    Param::List(vec![r(1.0), r(1.0), r(1.0)]),
+                    Param::List(vec![r(1.0), r(1.0), r(1.0)]),
+                ]),
+                Param::Str("".into()),
+            ],
+        };
+        let mut entities = controls;
+        entities.push(surface);
+        let file = run(&entities).unwrap();
+        let MappedSurface::Spline(s) = file.model.surface(20).unwrap() else {
+            panic!("expected spline surface");
+        };
+        // Clamped corners evaluate exactly to grid corners: u picks the outer
+        // row, v the inner entry (the upper domain end picks the last one).
+        assert_eq!(s.point(0.0, 0.0).unwrap(), Point3::new(0.0, 0.0, 0.0));
+        assert_eq!(s.point(0.0, 1.0).unwrap(), Point3::new(2.0, 0.0, 0.0));
+        assert_eq!(s.point(1.0, 0.0).unwrap(), Point3::new(0.0, 1.0, 0.0));
+        assert_eq!(s.point(1.0, 1.0).unwrap(), Point3::new(2.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn line_keeps_parametrization_scale() {
+        let file = run(&[
+            pt(1, 0.0, 0.0, 0.0),
+            dir(2, 0.0, 2.0, 0.0),
+            Entity {
+                id: 3,
+                keyword: "vector".into(),
+                params: vec![Param::Str("".into()), rr(2), r(5.0)],
+            },
+            Entity {
+                id: 4,
+                keyword: "line".into(),
+                params: vec![Param::Str("".into()), rr(1), rr(3)],
+            },
+        ])
+        .unwrap();
+        let MappedCurve::Line(line, param_scale) = file.model.curve(4).unwrap() else {
+            panic!("expected line");
+        };
+        assert_eq!(line.point(0.0), Point3::new(0.0, 0.0, 0.0));
+        assert!((line.derivative() - Vector3::new(0.0, 1.0, 0.0)).norm() < 1e-12);
+        assert!((param_scale - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn forward_references_resolve() {
+        // Placement first, points after (legal forward references).
+        let file = run(&[
+            placement(4, 1, 2, 3),
+            pt(1, 0.0, 0.0, 0.0),
+            dir(2, 0.0, 0.0, 1.0),
+            dir(3, 1.0, 0.0, 0.0),
+        ])
+        .unwrap();
+        assert!(file.model.frame(4).is_some());
+        assert_eq!(file.total(), 4);
+    }
+
+    #[test]
+    fn dangling_reference_is_counted_not_fatal() {
+        // The placement references points that never appear; the entity is
+        // skipped with a reason and finalize still succeeds.
+        let file = run(&[placement(4, 1, 2, 3)]).unwrap();
+        assert!(file.model.frame(4).is_none());
+        assert_eq!(file.skip_reasons.get("unresolved reference"), Some(&1));
+        assert_eq!(file.unsupported.get("axis2_placement_3d"), Some(&1));
+        assert_eq!(file.total(), 1);
+    }
+
+    #[test]
+    fn reference_cycle_is_counted_not_fatal() {
+        // Two entities referencing each other: both skip, no hang.
+        let a = Entity {
+            id: 1,
+            keyword: "axis2_placement_3d".into(),
+            params: vec![Param::Str("".into()), rr(2), rr(2), rr(2)],
+        };
+        let b = Entity {
+            id: 2,
+            keyword: "vector".into(),
+            params: vec![Param::Str("".into()), rr(1), r(1.0)],
+        };
+        let file = run(&[a, b]).unwrap();
+        assert!(file.model.frame(1).is_none());
+        assert!(file.model.vector(2).is_none());
+        assert!(file.skip_reasons.values().sum::<u64>() >= 2);
+    }
+
+    #[test]
+    fn unsupported_geometry_is_counted_not_fatal() {
+        let ellipse = Entity {
+            id: 1,
+            keyword: "ellipse".into(),
+            params: vec![Param::Str("".into()), Param::Unset, r(1.0), r(0.5)],
+        };
+        let file = run(&[ellipse]).unwrap();
+        assert_eq!(file.unsupported.get("ellipse"), Some(&1));
+        assert_eq!(file.skip_reasons.get("unsupported geometry form"), Some(&1));
+        assert_eq!(file.model.sizes(), (0, 0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn topology_records_extract_references_and_flags() {
+        let entities = vec![
+            pt(1, 0.0, 0.0, 0.0),
+            dir(2, 0.0, 0.0, 1.0),
+            dir(3, 1.0, 0.0, 0.0),
+            placement(4, 1, 2, 3),
+            Entity {
+                id: 5,
+                keyword: "plane".into(),
+                params: vec![Param::Str("".into()), rr(4)],
+            },
+            Entity {
+                id: 6,
+                keyword: "vertex_point".into(),
+                params: vec![Param::Str("".into()), rr(1)],
+            },
+            Entity {
+                id: 7,
+                keyword: "edge_curve".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    rr(6),
+                    rr(6),
+                    rr(9),
+                    Param::Enumeration("t".into()),
+                ],
+            },
+            Entity {
+                id: 8,
+                keyword: "oriented_edge".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Derived,
+                    Param::Derived,
+                    rr(7),
+                    Param::Enumeration("f".into()),
+                ],
+            },
+            Entity {
+                id: 9,
+                keyword: "line".into(),
+                params: vec![Param::Str("".into()), rr(1), rr(10)],
+            },
+            Entity {
+                id: 10,
+                keyword: "vector".into(),
+                params: vec![Param::Str("".into()), rr(3), r(1.0)],
+            },
+            Entity {
+                id: 11,
+                keyword: "edge_loop".into(),
+                params: vec![Param::Str("".into()), Param::List(vec![rr(8)])],
+            },
+            Entity {
+                id: 12,
+                keyword: "face_bound".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    rr(11),
+                    Param::Enumeration("t".into()),
+                ],
+            },
+            Entity {
+                id: 13,
+                keyword: "surface_curve".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    rr(9),
+                    Param::List(vec![rr(14)]),
+                    Param::Enumeration("pcurve_s1".into()),
+                ],
+            },
+            Entity {
+                id: 14,
+                keyword: "pcurve".into(),
+                params: vec![Param::Str("".into()), rr(5), rr(15)],
+            },
+            Entity {
+                id: 15,
+                keyword: "definitional_representation".into(),
+                params: vec![Param::Str("".into()), Param::List(vec![]), rr(4)],
+            },
+            Entity {
+                id: 16,
+                keyword: "advanced_face".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::List(vec![rr(12)]),
+                    rr(5),
+                    Param::Enumeration("t".into()),
+                ],
+            },
+            Entity {
+                id: 17,
+                keyword: "closed_shell".into(),
+                params: vec![Param::Str("".into()), Param::List(vec![rr(16)])],
+            },
+            Entity {
+                id: 18,
+                keyword: "manifold_solid_brep".into(),
+                params: vec![Param::Str("".into()), rr(17)],
+            },
+        ];
+        let file = run(&entities).unwrap();
+        assert_eq!(
+            file.vertex_points,
+            vec![VertexPointRecord { id: 6, point: 1 }]
+        );
+        assert_eq!(
+            file.edge_curves,
+            vec![EdgeCurveRecord {
+                id: 7,
+                start: 6,
+                end: 6,
+                curve: 9,
+                same_sense: true
+            }]
+        );
+        assert_eq!(
+            file.oriented_edges,
+            vec![OrientedEdgeRecord {
+                id: 8,
+                element: 7,
+                orientation: false
+            }]
+        );
+        assert_eq!(
+            file.loops,
+            vec![LoopRecord {
+                id: 11,
+                edges: vec![8]
+            }]
+        );
+        assert_eq!(
+            file.bounds,
+            vec![BoundRecord {
+                id: 12,
+                bound: 11,
+                orientation: true
+            }]
+        );
+        assert_eq!(
+            file.surface_curves,
+            vec![SurfaceCurveRecord {
+                id: 13,
+                curve_3d: 9,
+                associated: vec![14]
+            }]
+        );
+        assert_eq!(
+            file.pcurves,
+            vec![PcurveRecord {
+                id: 14,
+                basis_surface: 5,
+                representation: 15
+            }]
+        );
+        assert_eq!(
+            file.faces,
+            vec![FaceRecord {
+                id: 16,
+                surface: 5,
+                bounds: vec![12]
+            }]
+        );
+        assert_eq!(
+            file.shells,
+            vec![ShellRecord {
+                id: 17,
+                faces: vec![16]
+            }]
+        );
+        assert_eq!(file.solids, vec![SolidRecord { id: 18, shell: 17 }]);
+        assert_eq!(file.total(), 18);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+    }
+
+    /// Streams a small Part 21 text through the real parser into the mapper.
+    fn parse_text(text: &str) -> Result<MappedFile, StepError> {
+        let mut driver = Driver::new();
+        let mut mapper = GeometryMapper::new();
+        driver.feed(text.as_bytes(), &mut mapper)?;
+        driver.finish(&mut mapper)?;
+        mapper.finalize()
+    }
+
+    #[test]
+    fn parses_a_full_model_from_text() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CYLINDRICAL_SURFACE('',#4,3.5);\n\
+#6=ADVANCED_FACE('',(#7),#5,.T.);\n\
+#7=FACE_OUTER_BOUND('',#8,.T.);\n\
+#8=EDGE_LOOP('',(#9));\n\
+#9=ORIENTED_EDGE('',*,*,#10,.T.);\n\
+#10=EDGE_CURVE('',#11,#11,#12,.T.);\n\
+#11=VERTEX_POINT('',#1);\n\
+#12=LINE('',#1,#13);\n\
+#13=VECTOR('',#3,1.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert_eq!(file.total(), 13);
+        assert_eq!(file.faces.len(), 1);
+        assert_eq!(file.faces[0].surface, 5);
+        let MappedSurface::Cylinder(c) = file.model.surface(5).unwrap() else {
+            panic!("expected cylinder");
+        };
+        assert_eq!(c.point(0.0, 0.0), Point3::new(3.5, 0.0, 0.0));
+        assert_eq!(file.bounds.len(), 1);
+        assert_eq!(file.loops.len(), 1);
+        assert_eq!(file.oriented_edges.len(), 1);
+        assert_eq!(file.edge_curves.len(), 1);
+        assert_eq!(file.vertex_points.len(), 1);
+    }
+
+    #[test]
+    fn complex_units_pass_through_counted() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#2=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert_eq!(file.total(), 1);
+        assert!(file.unsupported.is_empty());
+    }
+
+    #[test]
+    fn chunked_feeding_does_not_change_results() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=SPHERICAL_SURFACE('',#4,2.0);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let mut reference = None;
+        for chunk in [1usize, 7, 64, 4096] {
+            let mut driver = Driver::new();
+            let mut mapper = GeometryMapper::new();
+            for piece in text.as_bytes().chunks(chunk) {
+                driver.feed(piece, &mut mapper).unwrap();
+            }
+            driver.finish(&mut mapper).unwrap();
+            let file = mapper.finalize().unwrap();
+            let snapshot = (file.model.sizes(), file.faces.len(), file.total());
+            match &reference {
+                None => reference = Some(snapshot),
+                Some(expected) => assert_eq!(&snapshot, expected, "chunk {chunk}"),
+            }
+        }
+    }
+
+    /// Manual probe against a real AP214 file: set OCAD_STEP_PROBE and run
+    /// with `cargo test -p ocad-step -- --ignored --nocapture`. The hard
+    /// expectations match as1-oc-214-mat.stp from the public OCCT dataset,
+    /// cross-checked against `grep -c` (6484 total entities, 53
+    /// ADVANCED_FACE, 5 CLOSED_SHELL, 5 MANIFOLD_SOLID_BREP, 25 PLANE).
+    #[test]
+    #[ignore = "external-file probe; set OCAD_STEP_PROBE"]
+    #[allow(clippy::print_stdout)]
+    fn real_file_geometry_probe() {
+        let path = std::env::var("OCAD_STEP_PROBE").expect("set OCAD_STEP_PROBE");
+        let bytes = std::fs::read(&path).expect("read probe file");
+        let mut driver = Driver::new();
+        let mut mapper = GeometryMapper::new();
+        for chunk in bytes.chunks(64 * 1024) {
+            driver.feed(chunk, &mut mapper).unwrap();
+        }
+        driver.finish(&mut mapper).unwrap();
+        let file = mapper.finalize().unwrap();
+
+        println!("file: {path}");
+        let (points, directions, vectors, frames, curves, surfaces) = file.model.sizes();
+        println!("total entities: {}", file.total());
+        println!(
+            "geometry: {points} points, {directions} directions, {vectors} vectors, \
+{frames} frames, {curves} curves, {surfaces} surfaces"
+        );
+        println!(
+            "topology: {} faces, {} shells, {} solids, {} edge_curves, {} oriented_edges, \
+{} vertex_points, {} surface_curves, {} pcurves, {} bounds, {} loops",
+            file.faces.len(),
+            file.shells.len(),
+            file.solids.len(),
+            file.edge_curves.len(),
+            file.oriented_edges.len(),
+            file.vertex_points.len(),
+            file.surface_curves.len(),
+            file.pcurves.len(),
+            file.bounds.len(),
+            file.loops.len(),
+        );
+        println!("unsupported: {:?}", file.unsupported);
+        println!("skip reasons: {:?}", file.skip_reasons);
+
+        // Entity counts cross-checked against grep -c on this file.
+        assert_eq!(file.total(), 6484);
+        let count = |k: &str| file.counts.get(k).copied().unwrap_or(0);
+        assert_eq!(count("advanced_face"), 53);
+        assert_eq!(count("closed_shell"), 5);
+        assert_eq!(count("manifold_solid_brep"), 5);
+        assert_eq!(count("plane"), 25);
+        assert_eq!(file.faces.len(), 53);
+        assert_eq!(file.shells.len(), 5);
+        assert_eq!(file.solids.len(), 5);
+
+        // Every face must reference a mapped surface.
+        for face in &file.faces {
+            assert!(
+                file.model.surface(face.surface).is_some(),
+                "face #{} surface #{} did not map",
+                face.id,
+                face.surface
+            );
+        }
+        // Every solid's shell resolves.
+        for solid in &file.solids {
+            assert!(file.shells.iter().any(|s| s.id == solid.shell));
+        }
+
+        // Sample every mapped surface and curve: evaluation stays finite.
+        let mut spline_surfaces = 0u64;
+        let mut plane_surfaces = 0u64;
+        for (id, surface) in file.model.iter_surfaces() {
+            match surface {
+                MappedSurface::Plane(_) => plane_surfaces += 1,
+                MappedSurface::Spline(s) => {
+                    spline_surfaces += 1;
+                    let ((u0, u1), (v0, v1)) = s.domain();
+                    let mid = s.point((u0 + u1) / 2.0, (v0 + v1) / 2.0).unwrap();
+                    assert!(
+                        mid.iter().all(|c| c.is_finite()),
+                        "surface #{id} mid {mid:?}"
+                    );
+                }
+                other => {
+                    let sp = other
+                        .analytic()
+                        .expect("analytic variant")
+                        .evaluate(0.0, 0.0);
+                    assert!(sp.point.iter().all(|c| c.is_finite()));
+                }
+            }
+        }
+        println!("surface kinds: {plane_surfaces} planes, {spline_surfaces} spline surfaces");
+
+        let mut spline_curves = 0u64;
+        let mut line_curves = 0u64;
+        let mut circle_curves = 0u64;
+        for (_, curve) in file.model.iter_curves() {
+            match curve {
+                MappedCurve::Line(_, _) => line_curves += 1,
+                MappedCurve::Circle(_) => circle_curves += 1,
+                MappedCurve::Spline(c) => {
+                    spline_curves += 1;
+                    let (t0, t1) = c.domain();
+                    let mid = c.point((t0 + t1) / 2.0).unwrap();
+                    assert!(mid.iter().all(|v| v.is_finite()));
+                }
+            }
+        }
+        println!(
+            "curve kinds: {line_curves} lines, {circle_curves} circles, {spline_curves} spline curves"
+        );
+        assert_eq!(plane_surfaces, 25);
+        assert_eq!(spline_surfaces, 28);
+        assert_eq!(line_curves, 42);
+        assert_eq!(spline_curves, 84);
+
+        // The only skips are the 2D curves inside pcurve definitional
+        // representations: 252 pcurves carry 84 2D splines + 168 2D lines,
+        // whose 168 2D vectors are part of the same content.
+        assert_eq!(
+            file.skip_reasons,
+            [("unsupported geometry form", 420)].into_iter().collect()
+        );
+        assert_eq!(file.unsupported.get("line"), Some(&168));
+        assert_eq!(file.unsupported.get("vector"), Some(&168));
+        assert_eq!(file.unsupported.get("b_spline_curve_with_knots"), Some(&56));
+    }
+}

@@ -21,6 +21,9 @@ pub enum Param {
     Real(f64),
     /// String literal, escapes decoded.
     Str(String),
+    /// Binary literal `"0123ABC"` (contents kept as written, no bit
+    /// unpacking yet).
+    Binary(String),
     /// Enumeration without dots, lowercased.
     Enumeration(String),
     /// Nested list.
@@ -363,6 +366,7 @@ impl Driver {
             Some(Token::Int(v)) => Ok(Param::Int(v)),
             Some(Token::Real(v)) => Ok(Param::Real(v)),
             Some(Token::Str(s)) => Ok(Param::Str(s)),
+            Some(Token::Binary(s)) => Ok(Param::Binary(s)),
             Some(Token::Enumeration(e)) => Ok(Param::Enumeration(e)),
             Some(Token::Dollar) => Ok(Param::Unset),
             Some(Token::Asterisk) => Ok(Param::Derived),
