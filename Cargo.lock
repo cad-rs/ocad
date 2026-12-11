@@ -398,6 +398,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "ocad-step",
  "serde_json",
 ]
 

@@ -13,9 +13,6 @@ pub enum StepError {
     /// A string literal reached end of input while still open.
     #[error("unterminated string at offset {0}")]
     UnterminatedString(u64),
-    /// A string escape sequence is malformed or unsupported.
-    #[error("invalid escape sequence at offset {0}")]
-    InvalidEscape(u64),
     /// A numeric literal could not be parsed.
     #[error("bad number near offset {0}")]
     BadNumber(u64),

@@ -4,6 +4,8 @@
 //! - `layers`: verify the dependency-direction rules of docs/requirements.md (chapter 6).
 //! - `ci`: the pre-push gate — rustfmt check, clippy with warnings denied, layer check, tests.
 
+mod audit_step;
+
 use std::collections::BTreeMap;
 use std::process::{Command, ExitCode};
 
@@ -205,8 +207,12 @@ fn main() -> ExitCode {
     let result = match command.as_deref() {
         Some("layers") => cmd_layers(),
         Some("ci") => cmd_ci(),
+        Some("audit-step") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            audit_step::run(&rest)
+        }
         _ => {
-            eprintln!("usage: cargo xtask <layers|ci>");
+            eprintln!("usage: cargo xtask <layers|ci|audit-step>");
             return ExitCode::from(2);
         }
     };

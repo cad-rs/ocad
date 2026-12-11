@@ -99,7 +99,7 @@ impl Lexer {
     fn skip_space(&mut self) {
         while self.pos < self.buf.len() {
             match self.buf[self.pos] {
-                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                b' ' | b'\t' | b'\r' | b'\n' | b'\0' => self.pos += 1,
                 _ => return,
             }
         }
@@ -347,7 +347,6 @@ impl Lexer {
             let at = lexer.base + entry as u64;
             match kind {
                 StringError::Unterminated => StepError::UnterminatedString(at),
-                StringError::InvalidEscape => StepError::InvalidEscape(at),
             }
         };
         self.pos += 1; // opening quote
@@ -364,6 +363,12 @@ impl Lexer {
             let b = self.buf[self.pos];
             match b {
                 b'\'' => {
+                    // Close rule (aligned with the reference scanner): the
+                    // string ends here when the blanks after this apostrophe
+                    // are followed by `)` or `,` (or input ends); a doubled
+                    // apostrophe is one content quote; anything else is an
+                    // undoubled content apostrophe (files carry those inside
+                    // names).
                     if self.need_more(self.pos + 1) {
                         self.pos = entry;
                         return Ok(None);
@@ -371,13 +376,26 @@ impl Lexer {
                     if self.pos + 1 < self.buf.len() && self.buf[self.pos + 1] == b'\'' {
                         out.push(b'\'');
                         self.pos += 2;
-                    } else {
+                        continue;
+                    }
+                    let mut j = self.pos + 1;
+                    while j < self.buf.len() && matches!(self.buf[j], b' ' | b'\t' | b'\r' | b'\n')
+                    {
+                        j += 1;
+                    }
+                    if j >= self.buf.len() || self.buf[j] == b')' || self.buf[j] == b',' {
                         self.pos += 1;
                         return Ok(Some(Token::Str(String::from_utf8_lossy(&out).into_owned())));
                     }
+                    out.push(b'\'');
+                    self.pos += 1;
                 }
                 b'\\' => {
-                    // Every escape branch rewinds to `entry` when truncated.
+                    // Escape dispatch. Every branch either rewinds to `entry`
+                    // and returns "need more input" on truncation, or falls
+                    // back to keeping the backslash as literal data when the
+                    // form is unknown or malformed — the reference
+                    // implementations never fail a file on a bad escape.
                     self.pos += 1;
                     if self.need_more(self.pos) {
                         self.pos = entry;
@@ -387,80 +405,149 @@ impl Lexer {
                         self.pos = entry;
                         return Err(error_at(self, StringError::Unterminated));
                     }
-                    macro_rules! simple {
-                        ($byte:expr) => {{
-                            if !self.simple_escape(entry, &mut out, $byte)? {
-                                return Ok(None);
-                            }
-                        }};
+                    let letter = self.buf[self.pos];
+                    // \ \ (doubled backslash): one literal backslash.
+                    if letter == b'\\' {
+                        out.push(b'\\');
+                        self.pos += 1;
+                        continue;
                     }
-                    match self.buf[self.pos] {
-                        b'A' => simple!(0x07),
-                        b'B' => simple!(0x08),
-                        b'T' => simple!(b'\t'),
-                        b'N' => simple!(b'\n'),
-                        b'F' => simple!(0x0c),
-                        b'R' => simple!(b'\r'),
-                        b'E' => simple!(0x1b),
-                        b'\\' => simple!(b'\\'),
-                        b'S' => {
-                            // Simplified: the escaped byte is taken literally.
-                            self.pos += 1;
-                            if self.need_more(self.pos + 1) {
-                                self.pos = entry;
-                                return Ok(None);
-                            }
-                            if self.pos + 1 >= self.buf.len() || self.buf[self.pos + 1] != b'\\' {
-                                self.pos = entry;
-                                return Err(error_at(self, StringError::InvalidEscape));
-                            }
-                            out.push(self.buf[self.pos]);
+                    // Simple one-letter escapes \A\ \B\ \T\ \N\ \F\ \R\ \E\.
+                    let simple_byte = match letter {
+                        b'A' => Some(0x07),
+                        b'B' => Some(0x08),
+                        b'T' => Some(b'\t'),
+                        b'N' => Some(b'\n'),
+                        b'F' => Some(0x0c),
+                        b'R' => Some(b'\r'),
+                        b'E' => Some(0x1b),
+                        _ => None,
+                    };
+                    if let Some(byte) = simple_byte {
+                        if !self.need_more(self.pos + 1)
+                            && self.pos + 1 < self.buf.len()
+                            && self.buf[self.pos + 1] == b'\\'
+                        {
+                            out.push(byte);
                             self.pos += 2;
+                            continue;
                         }
-                        b'X' => {
-                            self.pos += 1;
-                            if self.need_more(self.pos) {
-                                self.pos = entry;
-                                return Ok(None);
-                            }
-                            if self.pos >= self.buf.len() {
-                                self.pos = entry;
-                                return Err(error_at(self, StringError::Unterminated));
-                            }
-                            match self.buf[self.pos] {
-                                b'\\' => {
-                                    self.pos += 1;
-                                    let Some(hex) = self.hex_pair(entry)? else {
-                                        return Ok(None);
-                                    };
-                                    out.push(hex);
-                                }
-                                b'2' => {
-                                    self.pos += 1;
-                                    if self.need_more(self.pos) {
-                                        self.pos = entry;
-                                        return Ok(None);
-                                    }
-                                    if self.pos >= self.buf.len() || self.buf[self.pos] != b'\\' {
-                                        self.pos = entry;
-                                        return Err(error_at(self, StringError::InvalidEscape));
-                                    }
-                                    self.pos += 1;
-                                    if !self.utf16_segment(entry, &mut out)? {
-                                        return Ok(None);
-                                    }
-                                }
-                                _ => {
-                                    self.pos = entry;
-                                    return Err(error_at(self, StringError::InvalidEscape));
-                                }
-                            }
-                        }
-                        _ => {
+                        if self.need_more(self.pos + 1) {
                             self.pos = entry;
-                            return Err(error_at(self, StringError::InvalidEscape));
+                            return Ok(None);
+                        }
+                        // Malformed (no closing slash): literal fallback.
+                        out.push(b'\\');
+                        continue;
+                    }
+                    if letter == b'S' {
+                        // \S\<byte>: the payload byte is kept literally
+                        // (the reference applies an ISO-8859 code page from
+                        // a preceding \P\ directive; recorded pending
+                        // question).
+                        if self.need_more(self.pos + 2) {
+                            self.pos = entry;
+                            return Ok(None);
+                        }
+                        if self.pos + 2 < self.buf.len() && self.buf[self.pos + 1] == b'\\' {
+                            out.push(self.buf[self.pos + 2]);
+                            self.pos += 3;
+                            continue;
+                        }
+                        out.push(b'\\');
+                        continue;
+                    }
+                    if letter == b'P' {
+                        // \P<N>\ selects the code page for following \S\
+                        // directives; we consume it silently (no code-page
+                        // conversion; same pending question).
+                        if self.need_more(self.pos + 2) {
+                            self.pos = entry;
+                            return Ok(None);
+                        }
+                        if self.pos + 2 < self.buf.len() && self.buf[self.pos + 2] == b'\\' {
+                            self.pos += 3;
+                            continue;
+                        }
+                        out.push(b'\\');
+                        continue;
+                    }
+                    if letter == b'X' {
+                        if self.need_more(self.pos + 1) {
+                            self.pos = entry;
+                            return Ok(None);
+                        }
+                        if self.pos + 1 >= self.buf.len() {
+                            self.pos = entry;
+                            return Err(error_at(self, StringError::Unterminated));
+                        }
+                        match self.buf[self.pos + 1] {
+                            // \X\hh: two hex digits (one byte, U+00FF range).
+                            b'\\' => {
+                                if self.need_more(self.pos + 3) {
+                                    self.pos = entry;
+                                    return Ok(None);
+                                }
+                                let (Some(hi), Some(lo)) = (
+                                    hex_digit(self.buf.get(self.pos + 2).copied().unwrap_or(b' ')),
+                                    hex_digit(self.buf.get(self.pos + 3).copied().unwrap_or(b' ')),
+                                ) else {
+                                    out.push(b'\\');
+                                    continue;
+                                };
+                                out.push(hi << 4 | lo);
+                                self.pos += 4;
+                                continue;
+                            }
+                            // \X2\...\X0\: a UTF-16BE hex segment. A stray
+                            // \X0\ without an open segment is consumed
+                            // silently (the reference decode does the same).
+                            // \X4\ is not supported and falls through as
+                            // literal data (zero files in the corpus; pending
+                            // question).
+                            // A stray \X0\ without an open segment is
+                            // consumed silently (the reference decode does
+                            // the same); \X2\/\X4\ open a hex segment.
+                            b'0' => {
+                                self.pos += 3;
+                                continue;
+                            }
+                            kind @ (b'2' | b'4') => {
+                                if self.need_more(self.pos + 2) {
+                                    self.pos = entry;
+                                    return Ok(None);
+                                }
+                                if self.pos + 2 >= self.buf.len() || self.buf[self.pos + 2] != b'\\'
+                                {
+                                    out.push(b'\\');
+                                    continue;
+                                }
+                                if self.need_more(self.pos + 3) {
+                                    self.pos = entry;
+                                    return Ok(None);
+                                }
+                                if self.pos + 3 >= self.buf.len() {
+                                    self.pos = entry;
+                                    return Err(error_at(self, StringError::Unterminated));
+                                }
+                                // Skip past the directive itself: the
+                                // segment scan starts at the hex content.
+                                self.pos += 3;
+                                if !self.hex_segment(entry, &mut out, kind == b'2')? {
+                                    return Ok(None);
+                                }
+                                continue;
+                            }
+                            _ => {
+                                out.push(b'\\');
+                                continue;
+                            }
                         }
                     }
+                    // Unknown directive letter: keep the backslash literally;
+                    // the next character is reprocessed as ordinary data.
+                    out.push(b'\\');
+                    continue;
                 }
                 _ => {
                     out.push(b);
@@ -470,84 +557,83 @@ impl Lexer {
         }
     }
 
-    /// Consumes the trailing backslash of a single-letter escape and pushes
-    /// `byte`. Returns `false` (with the position rewound to `entry`) when
-    /// input is truncated; the caller must stop and wait for more bytes.
-    fn simple_escape(
+    /// Scans a `\X2\/\X4\ ... \X0\` segment of hexadecimal code units:
+    /// UTF-16BE groups of four digits (three-digit groups occur in files and
+    /// are accepted like the reference decode does) or UTF-32 groups of
+    /// eight. A non-hex byte ends the segment where the content stops (files
+    /// occur without the `\X0\` terminator before the closing quote),
+    /// leaving the rest for ordinary processing. Returns `false` (with the
+    /// position rewound to `entry`) when the terminator is not yet in the
+    /// buffer; the caller must stop and wait for more bytes.
+    fn hex_segment(
         &mut self,
         entry: usize,
         out: &mut Vec<u8>,
-        byte: u8,
+        utf16: bool,
     ) -> Result<bool, StepError> {
-        self.pos += 1;
-        if self.need_more(self.pos) {
-            self.pos = entry;
-            return Ok(false);
-        }
-        if self.pos >= self.buf.len() || self.buf[self.pos] != b'\\' {
-            self.pos = entry;
-            return Err(StepError::InvalidEscape(self.base + entry as u64));
-        }
-        self.pos += 1;
-        out.push(byte);
-        Ok(true)
-    }
-
-    /// Reads two hex digits after `\X\`. Returns `None` (with the position
-    /// rewound to `entry`) when input is truncated.
-    fn hex_pair(&mut self, entry: usize) -> Result<Option<u8>, StepError> {
-        if self.need_more(self.pos + 1) {
-            self.pos = entry;
-            return Ok(None);
-        }
-        if self.pos + 1 >= self.buf.len() {
-            self.pos = entry;
-            return Err(StepError::InvalidEscape(self.base + entry as u64));
-        }
-        let hi = hex_digit(self.buf[self.pos])
-            .ok_or(StepError::InvalidEscape(self.base + entry as u64))?;
-        let lo = hex_digit(self.buf[self.pos + 1])
-            .ok_or(StepError::InvalidEscape(self.base + entry as u64))?;
-        self.pos += 2;
-        Ok(Some(hi << 4 | lo))
-    }
-
-    /// Scans a `\X2\ ... \X0\` segment of UTF-16BE hex pairs. Returns
-    /// `false` (with the position rewound to `entry`) when the terminator is
-    /// not yet in the buffer; the caller must stop and wait for more bytes.
-    fn utf16_segment(&mut self, entry: usize, out: &mut Vec<u8>) -> Result<bool, StepError> {
-        let mut units: Vec<u16> = Vec::new();
+        let mut digits: Vec<u8> = Vec::new();
         loop {
             if self.starts_with(b"\\X0\\") {
                 self.pos += 4;
                 break;
             }
-            if self.need_more(self.pos + 3) {
+            if self.need_more(self.pos) {
                 self.pos = entry;
                 return Ok(false);
             }
-            if self.pos + 3 >= self.buf.len() {
+            if self.pos >= self.buf.len() {
                 self.pos = entry;
                 return Err(StepError::UnterminatedString(self.base + entry as u64));
             }
-            // One UTF-16BE code unit is four hex digits.
-            let mut unit = 0u16;
-            for k in 0..4 {
-                let digit = hex_digit(self.buf[self.pos + k])
-                    .ok_or(StepError::InvalidEscape(self.base + entry as u64))?;
-                unit |= u16::from(digit) << (12 - 4 * k);
-            }
-            self.pos += 4;
-            units.push(unit);
+            let Some(digit) = hex_digit(self.buf[self.pos]) else {
+                break;
+            };
+            digits.push(digit);
+            self.pos += 1;
         }
-        out.extend_from_slice(String::from_utf16_lossy(&units).as_bytes());
+        if utf16 {
+            let step = if digits.len().is_multiple_of(4) {
+                4
+            } else if digits.len().is_multiple_of(3) {
+                3
+            } else {
+                digits.len()
+            };
+            let mut units: Vec<u16> = Vec::new();
+            for group in digits.chunks(step) {
+                let mut unit = 0u16;
+                let shift = 4 * group.len() as u16 - 4;
+                for (k, d) in group.iter().enumerate() {
+                    unit |= u16::from(*d) << (shift - 4 * k as u16);
+                }
+                units.push(unit);
+            }
+            out.extend_from_slice(String::from_utf16_lossy(&units).as_bytes());
+        } else {
+            for group in digits.chunks(8) {
+                if group.len() < 8 {
+                    out.push(b'?');
+                    continue;
+                }
+                let mut code = 0u32;
+                for d in group {
+                    code = code << 4 | u32::from(*d);
+                }
+                match char::from_u32(code) {
+                    Some(c) => {
+                        let mut buffer = [0u8; 4];
+                        out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+                    }
+                    None => out.push(b'?'),
+                }
+            }
+        }
         Ok(true)
     }
 }
 
 enum StringError {
     Unterminated,
-    InvalidEscape,
 }
 
 fn hex_digit(b: u8) -> Option<u8> {
@@ -690,6 +776,36 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     .unwrap_or_else(|e| panic!("chunk size {chunk}: finish {e}")),
             );
             assert_eq!(fed, one_shot, "chunk size {chunk}");
+        }
+    }
+
+    /// Unknown and malformed escapes stay literal data, and the doubled
+    /// backslash decodes to one backslash — the leniency both reference
+    /// implementations apply (33 corpus files carry Windows paths like
+    /// `I:\\isr` and would otherwise fail).
+    #[test]
+    fn unknown_and_malformed_escapes_stay_literal() {
+        let got = tokens(r"#1=PRODUCT('I:\isr\design','x\A2y','y\');");
+        match &got[..] {
+            [
+                EntityId(1),
+                Assign,
+                Keyword(k),
+                ListOpen,
+                Str(p),
+                Comma,
+                Str(form),
+                Comma,
+                Str(end),
+                ListClose,
+                StatementEnd,
+            ] => {
+                assert_eq!(k, "product");
+                assert_eq!(p, "I:\\isr\\design"); // \\ decodes to one backslash
+                assert_eq!(form, "x\\A2y"); // malformed \A falls back to literal
+                assert_eq!(end, "y\\"); // trailing unknown escape stays literal
+            }
+            other => panic!("unexpected {other:?}"),
         }
     }
 

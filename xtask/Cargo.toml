@@ -8,4 +8,5 @@ publish = false
 description = "Repository tooling driver, invoked as `cargo xtask <command>`."
 
 [dependencies]
+ocad-step = { path = "../crates/ocad-step" }
 serde_json = "1"

@@ -1,12 +1,14 @@
 # OCAD 技术选型
 
-> 版本 0.8 草案 · 2026-12-11 · 状态: 讨论中
+> 版本 0.9 草案 · 2026-12-11 · 状态: 讨论中
 >
 > 依据: 需求文档 (docs/requirements.md) 和 AGENTS.md. 本文档把需求文档第 7 章的一行式选型展开成可执行的决策, 并补上需求文档没有覆盖、但开工就要定的技术选择. 需求文档已确认的不再论证, 只标出处.
 >
 > 三种状态: **已定** = 需求文档或 AGENTS.md 已确认; **建议** ❓ = 我的推荐, 待你确认; **M0 验证** = 要实测才有结论, 结论写进决策记录 (`docs/adr/`).
 >
 > 依赖的版本和许可是 2026-12-11 按 crates.io 登记信息核对的快照; 用时再查当日值.
+>
+> **0.9 变更**: WP0.11 数据模型抽查落地 (2026-12-11): `cargo xtask audit-step` 读整个 OCCT 公开数据集的 step 目录 (336 个文件), 与 OCCT 8.0.2 DRAWEXE (`stepread` + `nbshapes`) 逐文件对比 VERTEX/EDGE/WIRE/FACE/SHELL/SOLID; 全部 DRAW 调用知识 (CASROOT/CSF_* 环境变量、`stepread` 的交互陷阱、`-f` 模式下命令输出不可见须用 Tcl 结果捕获) 固化在工具内. 顺带修出 lexer 字符串的 5 类真实缺陷 (语料驱动): 成对反斜杠 `\` 解码、未知/畸形转义按字面回退、NUL 填充跳过、缺 `\X0\` 终止符的 X2 段、X2 三位数组与 X4 UTF-32; 引用记录: OCCT 与 rcad-step 都不因坏转义失败 (字面保留), 字符串结束约定从纯 ISO 双写改为 OCCT lex 形态 (跳过空白后是 )/, 才结束, 双写仍是内容). §10 待定问题 +2 (19, 20).
 >
 > **0.8 变更**: WP0.4 余项之装配结构落地 (`ocad-step::assembly`, 2026-12-11): PRODUCT/PRODUCT_DEFINITION 链、NAUO 出现关系、CDSR+ITEM_DEFINED_TRANSFORMATION 实例变换, 数值验证用实例化包围盒 (as1: 9 产品 / 13 出现 / 根包围盒 (−10,0,−4)..(190,150,80) 手工核对一致). 参考记录: 变换语义按 OCCT `STEPCAFControl_Reader` (`ITEM_DEFINED_TRANSFORMATION(item1,item2)` = `gp_Trsf::SetTransformation(Ax3Targ,Ax3Orig)`, 沿树上乘); rcad-step 只读 NAUO 父子关系、写出时把变换烘焙进坐标, 不构成变换参考 (分歧记录). 待定问题 +1 (18).
 >
@@ -109,6 +111,7 @@
   **进展 (WP0.4 后半, 2026-12-11)**: 层 1-2 (增量 lexer + 流式 parser) 已在前一片落地; 本片落地层 4 的几何子集 (`ocad-step::geom`): `CARTESIAN_POINT`/`DIRECTION`/`VECTOR` → nalgebra, `AXIS2_PLACEMENT_3D` → 正交坐标系 (x = ref 对 z 正交化, y = z×x), 五种解析曲面 → `ocad_geom::AnalyticSurface`, `B_SPLINE_CURVE_WITH_KNOTS`/`B_SPLINE_SURFACE_WITH_KNOTS` (含 `RATIONAL_B_SPLINE_*` 复杂实例) → ocad-geom 的 B 样条, 拓扑实体 (`ADVANCED_FACE`/`CLOSED_SHELL`/`MANIFOLD_SOLID_BREP`/`EDGE_CURVE`/`ORIENTED_EDGE`/`VERTEX_POINT`/`PCURVE`/`SURFACE_CURVE`/`FACE_BOUND`/`EDGE_LOOP`) 只做引用记录与计数 (B-rep 模型归 ocad-brep). 复杂实例按 AP214E3 schema (stepcode, BSD-3, 下载至 temp/ 核对) 的组属性个数切分; 简单实例与复杂实例的参数布局不同 (继承的 `name` 位置不同). 参考记录 (只读, 均未复制代码与注释, 5.7):
   - **OCCT `StepToGeom` (V8_0_2, 本机源码)**: `MakeAxis2Placement` — z 取 axis (缺省 (0,0,1)), x 取 ref 对 z 正交化, ref 与轴平行时退化为仅主方向的坐标系 (gp_Ax2 约定: 清零 z 绝对值最大的分量); `MakeConicalSurface` — 文件 `radius` 是位置平面处的半径, apex 在轴上其下方 radius/tan(semi_angle) 处, 半角 clamp 到 `Precision::Angular()` (近零/负半角读成降级近圆柱, 是 OCCT 读取器的真实输出, ocad-step 同样 clamp 下界, 上界 π/2 仍拒绝); `MakeSphericalSurface`/`MakeToroidalSurface` — 中心/圆心 = 位置点, 无偏移; `MakeBSplineCurveCommon`/`MakeBSplineSurface` — 按 epsilon 合并近重复节点、丢弃端部超限重数、闭曲线转周期, 控制点表外层 = u 方向 (与 as1 文件的节点重数恒等式核对一致).
   - **rcad-step (roadmap §10, TS-45 同档只读参照)**: 其读取器为"实例表 (`ParsedStep`) + 按需 `resolve_*`"的两段式, 递归求值带按需缓存; ocad-step 映射器采纳同一形状 (流式阶段只缓冲实例与计数, `finalize` 按 id 序带记忆化/失败缓存/环检测解析); 它对圆锥半角 clamp 行为的 DRAWEXE 核对与上述 OCCT 结论互证.
+  - **数据模型抽查 (0.9)**: `cargo xtask audit-step` (--dataset/--occt-root/--filter/--limit/--out) 对 336 个数据集文件跑完整管线并与 DRAWEXE 形状计数对比: 335 解析成功 (1 个故意损坏的 bug32314 我们快速失败, OCCT 靠 scanner 恢复读入), 全指标一致 122 个文件, 有差异 213 个. 差异类别 (抽样核对): (a) OCCT 读取时在圆柱/圆锥/圆环面上补生成缝边与退化顶点/边 (EDGE/VERTEX 系统性偏高), (b) 形状图去重 vs 文件实体计数的语义差 (WIRE), (c) OCCT 默认 shape processing (修复序列) 可能合并/拆分 (FACE/SHELL/SOLID 少量) — 文件实体数与修复后形状图数本就是两种度量, 逐文件的差异表留在 temp/wp0.11-audit/. `\S\` 的 ISO-8859 码页转换与 `\P\` 页选择当前按字面保留 (OCCT 做转换), 仅影响名称元数据.
   - **装配结构 (0.8)**: `PRODUCT`→`PRODUCT_DEFINITION_FORMATION`→`PRODUCT_DEFINITION` 链, `SHAPE_DEFINITION_REPRESENTATION` 连到 shape representation (CDSR/SDR/IDT 皆有前向引用, 统一先收集后链接), `NEXT_ASSEMBLY_USAGE_OCCURRENCE` 出现关系 + `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` 复杂实例 (representation_relationship & with_transformation & shape_representation_relationship) 携带 `ITEM_DEFINED_TRANSFORMATION(item1,item2)` 实例变换 = `Rigid3` (origin2 + R2·R1ᵀ·(p−origin1), 同 OCCT `gp_Trsf::SetTransformation(Ax3Targ,Ax3Orig)`); 共享定义合法 (as1 的 nut 定义被 3 个出现复用). `Rigid3`/实例化包围盒是数值验证仪器, 不是装配数据模型的定稿 (L-01/L-02 的原型/实例分离归 ocad-assembly, WP1.9).
   - **验证**: as1-oc-214-mat.stp (外部只读, `#[ignore]` + `OCAD_STEP_PROBE`): 6,484 实体与 `grep -c "^#"` 一致; ADVANCED_FACE 53 / CLOSED_SHELL 5 / MANIFOLD_SOLID_BREP 5 / PLANE 25 与 `grep -c` 一致; 53 面 = 25 平面 + 28 B 样条曲面, 每面的曲面引用全部解析; 126 边曲线各有 3D 几何 (42 直线 + 84 样条); 420 个跳过项全部是 pcurve 定义中的 2D 内容 (84 2D 样条 + 168 2D 直线 + 168 2D 矢量), 与 252 个 pcurve 一一对应闭合; 任意分块尺寸 (1 B..1 MB) 逐字节一致的扫描通过.
 
@@ -230,5 +233,7 @@
 16. ❓ 2D 几何的表示: pcurve 定义中的 2D 点/方向已按 2D 记, 2D 直线/样条当前跳过计数; ocad-geom 尚无 2D 样条, 面上曲线 (M-03) 归 ocad-brep 片.
 17. ❓ 映射器的流式化: 当前两段式在 sink 内缓冲实例表 (对齐 rcad-step 的 `ParsedStep`); F-03 的"解析不要求整个文件在内存"由层 1-2 承担, 映射器的按需流式装配 (边解析边吐 B-rep) 归 WP1.6.
 18. ❓ 装配读取的边角语义: 一产品多 shape representation 时当前取首个 SDR (as1 语料一产品一表示); 无 CDSR 的出现按恒等变换放置; 装配级单位换算与实例颜色/名称元数据 (L-06 全量) 归 WP1.6/WP1.9 定.
+19. ❓ 数据模型抽查的对比语义: 审计对比的是"文件实体计数"对"OCCT 修复后形状图计数", 两者在含回转面的文件上本就不同 (缝边/退化拓扑/去重). 验收口径定为"实体计数与文件一致 + 形状计数差异可解释", 还是补一个实体级的独立计数器, WP0.11 收口时定.
+20. ❓ 读取器对损坏文件的策略: 我们快速失败 (K-08 结构化失败), OCCT 的 scanner 逐 token 恢复 (bug32314 这类故意损坏文件 OCCT 仍能读入大部分内容). 修复线 (H) 的读取恢复模式 (跳到下一可识别语句并报告) 是否做、何时做, 待定.
 12. ❓ T-06 的跨 wasm 边界格式是否采用 rcad-pro 的 ODSHM v1 (rcad-mesh-wire, 单文件零依赖) 为底, M0 定.
 13. ❓ rcad-core 适配器的时点与范围 (TS-46): M4 后启动评估还是直接 M5, 待接缝稳定后定.
