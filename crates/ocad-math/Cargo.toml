@@ -6,5 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 description = "Math foundations: transforms, intervals, filtered exact predicates, root isolation."
 
+[dependencies]
+libm.workspace = true
+
 [lints]
 workspace = true

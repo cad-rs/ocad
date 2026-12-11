@@ -1,3 +1,17 @@
-//! Math foundations: transforms, intervals, filtered exact predicates, root isolation.
+//! Math foundations for the ocad kernel: deterministic transcendentals,
+//! directed-rounding intervals, and filtered geometric predicates.
+//!
+//! Everything here is pure computation: no I/O, no clock, no randomness, no
+//! threads (docs/requirements.md, chapter 6, rule 4). Floating-point results
+//! must be identical across native and wasm targets (5.3), so transcendentals
+//! may only be called through [`deterministic`] (TS-11).
 //!
 //! See docs/requirements.md for the responsibilities of this crate.
+
+pub mod deterministic;
+pub mod interval;
+pub mod predicates;
+
+pub use deterministic::{cos, sin};
+pub use interval::Interval;
+pub use predicates::{Sign, orient2d};
