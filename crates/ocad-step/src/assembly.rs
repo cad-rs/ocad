@@ -1,0 +1,825 @@
+//! Assembly structure reading (L-04 foundation, L-06 data): products,
+//! occurrence hierarchy, and per-instance rigid transforms.
+//!
+//! Reference behavior (read-only, nothing copied, 5.7): OCCT
+//! `STEPCAFControl_Reader` treats each `NEXT_ASSEMBLY_USAGE_OCCURRENCE`
+//! (linked through a `PRODUCT_DEFINITION_SHAPE` to a
+//! `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`) as one component placement;
+//! the `ITEM_DEFINED_TRANSFORMATION(item1, item2)` becomes the rigid
+//! transform that maps the child's coordinate frame (`item1`) into the
+//! parent's (`item2`), i.e. `origin2 + R2 * R1^T * (p - origin1)`, and
+//! transforms compose along the tree. The self-developed reference
+//! `rcad-step` reads only the NAUO parent/child links and bakes transforms
+//! into coordinates when writing, so the transform semantics above follow
+//! OCCT and the as1 corpus instead.
+//!
+//! Structure is recorded flat (same policy as the topology records in
+//! [`crate::geom`]): products, occurrences, and per-occurrence placements;
+//! the B-rep assembly model belongs to ocad-brep/ocad-assembly. The tree
+//! walker and the conservative instantiated bounding box
+//! ([`MappedFile::instantiated_bounds`]) are the numeric verification
+//! instrument for this slice (WP0.4, numerical verification instead of
+//! rendering).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nalgebra::{Matrix3, Point3, Vector3};
+
+use crate::error::StepError;
+use crate::geom::{AxisFrame, MappedCurve, MappedFile, MappedPoint, MappedSurface, ref_id};
+use crate::parser::{Entity, Param};
+
+/// One product (part or assembly): `PRODUCT` through its definition chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductRecord {
+    /// `PRODUCT` entity id.
+    pub id: u64,
+    /// Definition (`PRODUCT_DEFINITION`) carrying the shape.
+    pub definition: u64,
+    /// Product name (first attribute).
+    pub name: String,
+    /// Shape representation referenced through
+    /// `SHAPE_DEFINITION_REPRESENTATION`, if any.
+    pub shape_rep: Option<u64>,
+}
+
+/// One `NEXT_ASSEMBLY_USAGE_OCCURRENCE`: a child definition used inside a
+/// parent definition, with its placement if the file carries one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OccurrenceRecord {
+    /// `NAUO` entity id.
+    pub id: u64,
+    /// Occurrence name (second attribute).
+    pub name: String,
+    /// Parent `PRODUCT_DEFINITION`.
+    pub parent_definition: u64,
+    /// Child `PRODUCT_DEFINITION` (shared definitions are legal: one `nut`
+    /// definition, three occurrences).
+    pub child_definition: u64,
+    /// Placement from the linked `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`.
+    pub placement: Option<InstancePlacement>,
+}
+
+/// Where and how an occurrence sits inside the parent's representation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstancePlacement {
+    /// Child shape representation.
+    pub child_rep: u64,
+    /// Parent shape representation the child is placed into.
+    pub parent_rep: u64,
+    /// `ITEM_DEFINED_TRANSFORMATION` item 1 (the child-local frame).
+    pub item1: u64,
+    /// `ITEM_DEFINED_TRANSFORMATION` item 2 (the frame in the parent rep).
+    pub item2: u64,
+}
+
+/// A rigid transform mapping child-local coordinates to parent coordinates:
+/// `p_parent = translation + rotation * p_child`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rigid3 {
+    /// Rotation `R2 * R1^T`.
+    pub rotation: Matrix3<f64>,
+    /// `origin2 - rotation * origin1`.
+    pub translation: Vector3<f64>,
+}
+
+impl Rigid3 {
+    pub fn identity() -> Self {
+        Self {
+            rotation: Matrix3::identity(),
+            translation: Vector3::zeros(),
+        }
+    }
+
+    /// The transform from the `item1` frame to the `item2` frame, matching
+    /// OCCT's `gp_Trsf::SetTransformation(Ax3Targ, Ax3Orig)` behavior.
+    pub fn from_placements(item1: &AxisFrame, item2: &AxisFrame) -> Self {
+        let r1 = Matrix3::from_columns(&[item1.x, item1.y, item1.z]);
+        let r2 = Matrix3::from_columns(&[item2.x, item2.y, item2.z]);
+        let rotation = r2 * r1.transpose();
+        let translation = item2.origin.coords - rotation * item1.origin.coords;
+        Self {
+            rotation,
+            translation,
+        }
+    }
+
+    /// Resolves both placement items through the mapped frames.
+    pub fn from_placement_ids(placement: &InstancePlacement, file: &MappedFile) -> Option<Self> {
+        let item1 = file.model.frame(placement.item1)?;
+        let item2 = file.model.frame(placement.item2)?;
+        Some(Self::from_placements(item1, item2))
+    }
+
+    /// Applies to a point.
+    pub fn apply(&self, p: Point3<f64>) -> Point3<f64> {
+        Point3::from(self.translation + self.rotation * p.coords)
+    }
+
+    /// Conservative axis-aligned bounds of a transformed box.
+    pub fn transform_bounds(
+        &self,
+        min: &Point3<f64>,
+        max: &Point3<f64>,
+    ) -> (Point3<f64>, Point3<f64>) {
+        let mut new_min = Point3::from(self.translation);
+        let mut new_max = new_min;
+        for cx in [min.x, max.x] {
+            for cy in [min.y, max.y] {
+                for cz in [min.z, max.z] {
+                    let corner =
+                        Point3::from(self.translation + self.rotation * Vector3::new(cx, cy, cz));
+                    new_min = new_min.inf(&corner);
+                    new_max = new_max.sup(&corner);
+                }
+            }
+        }
+        (new_min, new_max)
+    }
+}
+
+fn include(bounds: &mut Option<(Point3<f64>, Point3<f64>)>, p: Point3<f64>) {
+    *bounds = Some(match bounds {
+        Some((min, max)) => (min.inf(&p), max.sup(&p)),
+        None => (p, p),
+    });
+}
+
+/// The assembly facts extracted from one file.
+#[derive(Debug, Default, Clone)]
+pub struct AssemblyModel {
+    /// Products in entity-id order.
+    pub products: Vec<ProductRecord>,
+    /// Occurrences in entity-id order.
+    pub occurrences: Vec<OccurrenceRecord>,
+    /// Shape-representation items (`SHAPE_REPRESENTATION` and subtypes),
+    /// keyed by representation id — the geometry anchors for the walkers.
+    pub rep_items: BTreeMap<u64, Vec<u64>>,
+}
+
+impl MappedFile {
+    /// The assembly facts for this file (empty when the file has none).
+    pub fn assembly(&self) -> &AssemblyModel {
+        &self.assembly
+    }
+
+    /// The definition that is never a child (the assembly root); `None` when
+    /// there is no assembly or no unique root.
+    pub fn assembly_root(&self) -> Option<u64> {
+        let children: BTreeSet<u64> = self
+            .assembly
+            .occurrences
+            .iter()
+            .map(|o| o.child_definition)
+            .collect();
+        let mut roots: Vec<u64> = self
+            .assembly
+            .occurrences
+            .iter()
+            .map(|o| o.parent_definition)
+            .filter(|d| !children.contains(d))
+            .collect();
+        roots.sort();
+        roots.dedup();
+        match roots[..] {
+            [root] => Some(root),
+            _ => None,
+        }
+    }
+
+    /// The product record behind a definition, if any.
+    pub fn product_of_definition(&self, definition: u64) -> Option<&ProductRecord> {
+        self.assembly
+            .products
+            .iter()
+            .find(|p| p.definition == definition)
+    }
+
+    /// Occurrences directly inside `parent_definition`, entity-id order.
+    pub fn occurrences_of(&self, parent_definition: u64) -> Vec<&OccurrenceRecord> {
+        self.assembly
+            .occurrences
+            .iter()
+            .filter(|o| o.parent_definition == parent_definition)
+            .collect()
+    }
+
+    /// The instance transform of an occurrence, resolved through the mapped
+    /// frames; identity is only implied when the file carries no placement.
+    pub fn occurrence_transform(&self, occurrence: &OccurrenceRecord) -> Option<Rigid3> {
+        occurrence
+            .placement
+            .as_ref()
+            .and_then(|p| Rigid3::from_placement_ids(p, self))
+    }
+
+    /// Conservative axis-aligned bounds of one definition's geometry in its
+    /// own coordinate system, walked through the recorded structure: shape
+    /// representation items -> solids -> shells -> faces -> surfaces
+    /// (analytic anchors or spline control points) and faces -> bounds ->
+    /// loops -> oriented edges -> edge curves -> vertex points -> points.
+    /// Definitions with occurrences recursively include their children's
+    /// bounds, transformed by each occurrence's placement.
+    pub fn definition_bounds(&self, definition: u64) -> Option<(Point3<f64>, Point3<f64>)> {
+        self.definition_bounds_guarded(definition, &mut BTreeSet::new())
+    }
+
+    /// Full instantiated bounds of the assembly: the root definition's
+    /// bounds with the whole occurrence tree folded in.
+    pub fn instantiated_bounds(&self) -> Option<(Point3<f64>, Point3<f64>)> {
+        self.definition_bounds(self.assembly_root()?)
+    }
+
+    fn definition_bounds_guarded(
+        &self,
+        definition: u64,
+        stack: &mut BTreeSet<u64>,
+    ) -> Option<(Point3<f64>, Point3<f64>)> {
+        if !stack.insert(definition) {
+            // Cyclic hierarchy: treat the repeated side as empty rather than
+            // recursing forever; the audit counts surface this via the tree.
+            return None;
+        }
+        let mut bounds: Option<(Point3<f64>, Point3<f64>)> = None;
+        if let Some(product) = self.product_of_definition(definition) {
+            if let Some(rep) = product.shape_rep {
+                if let Some(items) = self.assembly.rep_items.get(&rep) {
+                    for &item in items {
+                        self.accumulate_item_bounds(item, &mut bounds);
+                    }
+                }
+            }
+        }
+        for occurrence in self.occurrences_of(definition) {
+            let child = self.definition_bounds_guarded(occurrence.child_definition, stack);
+            let (cmin, cmax) = match child {
+                Some(b) => b,
+                None => continue,
+            };
+            let transform = self
+                .occurrence_transform(occurrence)
+                .unwrap_or_else(Rigid3::identity);
+            let (tmin, tmax) = transform.transform_bounds(&cmin, &cmax);
+            include(&mut bounds, tmin);
+            include(&mut bounds, tmax);
+        }
+        stack.remove(&definition);
+        bounds
+    }
+
+    fn accumulate_item_bounds(&self, item: u64, bounds: &mut Option<(Point3<f64>, Point3<f64>)>) {
+        if let Some(MappedPoint::P3(p)) = self.model.point(item) {
+            include(bounds, *p);
+        }
+        if let Some(frame) = self.model.frame(item) {
+            include(bounds, frame.origin);
+        }
+        if let Some(solid) = self.solids.iter().find(|s| s.id == item) {
+            if let Some(shell) = self.shells.iter().find(|s| s.id == solid.shell) {
+                for face in &shell.faces {
+                    self.accumulate_face_bounds(*face, bounds);
+                }
+            }
+        }
+    }
+
+    fn accumulate_face_bounds(&self, face: u64, bounds: &mut Option<(Point3<f64>, Point3<f64>)>) {
+        let Some(record) = self.faces.iter().find(|f| f.id == face) else {
+            return;
+        };
+        if let Some(surface) = self.model.surface(record.surface) {
+            match surface {
+                MappedSurface::Plane(p) => include(bounds, p.point(0.0, 0.0)),
+                MappedSurface::Cylinder(c) => {
+                    include(bounds, c.point(0.0, 0.0));
+                    include(bounds, c.point(std::f64::consts::PI, 0.0));
+                }
+                MappedSurface::Cone(c) => {
+                    include(bounds, c.point(0.0, 0.0));
+                    include(bounds, c.point(std::f64::consts::PI, 0.0));
+                }
+                MappedSurface::Sphere(s) => {
+                    include(bounds, s.point(0.0, 0.0));
+                    include(bounds, s.point(0.0, std::f64::consts::FRAC_PI_2));
+                }
+                MappedSurface::Torus(t) => {
+                    include(bounds, t.point(0.0, 0.0));
+                    include(bounds, t.point(std::f64::consts::PI, 0.0));
+                }
+                MappedSurface::Spline(s) => {
+                    for control in s.controls() {
+                        include(bounds, Point3::new(control.x, control.y, control.z));
+                    }
+                }
+            }
+        }
+        for bound in &record.bounds {
+            let Some(bound_record) = self.bounds.iter().find(|b| b.id == *bound) else {
+                continue;
+            };
+            let Some(loop_record) = self.loops.iter().find(|l| l.id == bound_record.bound) else {
+                continue;
+            };
+            for edge in &loop_record.edges {
+                let Some(oriented) = self.oriented_edges.iter().find(|o| o.id == *edge) else {
+                    continue;
+                };
+                let Some(edge_record) = self.edge_curves.iter().find(|e| e.id == oriented.element)
+                else {
+                    continue;
+                };
+                for vertex in [edge_record.start, edge_record.end] {
+                    if let Some(vertex_record) = self.vertex_points.iter().find(|v| v.id == vertex)
+                    {
+                        if let Some(MappedPoint::P3(p)) = self.model.point(vertex_record.point) {
+                            include(bounds, *p);
+                        }
+                    }
+                }
+                if let Some(MappedCurve::Line(l, _)) = self.model.curve(edge_record.curve) {
+                    include(bounds, l.point(0.0));
+                }
+            }
+        }
+    }
+}
+
+/// Extracts assembly facts from the buffered instances into `file`. Called
+/// once from [`crate::geom::GeometryMapper::finalize`] so the walkers see
+/// the complete record set.
+pub(crate) fn extract_assembly(
+    instances: &BTreeMap<u64, Entity>,
+    file: &mut MappedFile,
+) -> Result<(), StepError> {
+    let mut assembly = AssemblyModel::default();
+    let mut products: Vec<ProductRecord> = Vec::new();
+    // formation id -> product id; definition id -> formation id.
+    let mut formation_product: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut definition_formation: BTreeMap<u64, u64> = BTreeMap::new();
+    // product-definition-shape id -> definition id.
+    let mut pds_definition: BTreeMap<u64, u64> = BTreeMap::new();
+    // SDR (pds id -> rep id) pairs; linked after the pass because SDRs
+    // may precede their PDS in file order.
+    let mut sdr_pairs: Vec<(u64, u64)> = Vec::new();
+    // item-defined-transformation id -> (item1, item2).
+    let mut transformation_items: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    // shape-representation-relationship id -> (child_rep, parent_rep, operator).
+    let mut relationship_operators: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new();
+    // CDSR id -> relationship id; CDSR id -> PDS id.
+    let mut cdsr_relationship: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut cdsr_pds: BTreeMap<u64, u64> = BTreeMap::new();
+
+    for (&id, entity) in instances {
+        let groups: Vec<&str> = entity.keyword.split('&').collect();
+        let has = |name: &str| groups.contains(&name);
+        let params = &entity.params;
+        let simple = groups.len() == 1;
+        let name_of = |at: usize| match params.get(at) {
+            Some(Param::Str(s)) => s.clone(),
+            _ => String::new(),
+        };
+        if simple && entity.keyword == "product" {
+            // PRODUCT(name, description, frame_context).
+            products.push(ProductRecord {
+                id,
+                definition: 0,
+                name: name_of(0),
+                shape_rep: None,
+            });
+        } else if simple && entity.keyword == "product_definition_formation" {
+            // (name, description, of_product).
+            if let Ok(product) = ref_id(params.get(2)) {
+                formation_product.insert(id, product);
+            }
+        } else if simple && entity.keyword == "product_definition" {
+            // (name, description, formation, frame).
+            if let Ok(formation) = ref_id(params.get(2)) {
+                definition_formation.insert(id, formation);
+            }
+        } else if simple && entity.keyword == "product_definition_shape" {
+            // (name, description, definition).
+            if let Ok(definition) = ref_id(params.get(2)) {
+                pds_definition.insert(id, definition);
+            }
+        } else if simple
+            && (entity.keyword == "shape_definition_representation"
+                || entity.keyword == "property_definition_representation")
+        {
+            // (definition: PDS, used_representation: rep).
+            if let (Ok(pds), Ok(rep)) = (ref_id(params.first()), ref_id(params.get(1))) {
+                sdr_pairs.push((pds, rep));
+            }
+        } else if simple && entity.keyword == "next_assembly_usage_occurrence" {
+            // (id, name, description, relating (parent), related (child),
+            //  reference_designator).
+            assembly.occurrences.push(OccurrenceRecord {
+                id,
+                name: name_of(1),
+                parent_definition: ref_id(params.get(3)).unwrap_or(0),
+                child_definition: ref_id(params.get(4)).unwrap_or(0),
+                placement: None,
+            });
+        } else if simple && entity.keyword == "item_defined_transformation" {
+            // (name, description, transform_item1, transform_item2).
+            if let (Ok(item1), Ok(item2)) = (ref_id(params.get(2)), ref_id(params.get(3))) {
+                transformation_items.insert(id, (item1, item2));
+            }
+        } else if has("representation_relationship")
+            && has("shape_representation_relationship")
+            && !simple
+        {
+            // Complex instance: representation_relationship(name, description,
+            // rep1, rep2) + representation_relationship_with_transformation(
+            // transformation_operator) [+ shape_representation_relationship()].
+            // Without a transformation group the operator slot is missing:
+            // param 4 is then the first shared attribute of the next group.
+            if let (Ok(rep1), Ok(rep2), Ok(operator)) = (
+                ref_id(params.get(2)),
+                ref_id(params.get(3)),
+                ref_id(params.get(4)),
+            ) {
+                relationship_operators.insert(id, (rep1, rep2, operator));
+            }
+        } else if simple && entity.keyword == "context_dependent_shape_representation" {
+            // (definition: relationship, represented_product_relation: PDS).
+            if let (Ok(relationship), Ok(pds)) = (ref_id(params.first()), ref_id(params.get(1))) {
+                cdsr_relationship.insert(id, relationship);
+                cdsr_pds.insert(id, pds);
+            }
+        }
+    }
+
+    // Link SDR pairs (PDS entities may be defined after the SDR that
+    // references them; first representation per definition wins, matching
+    // the one-representation-per-product corpus — see tech-selection SS10).
+    let mut definition_rep: BTreeMap<u64, u64> = BTreeMap::new();
+    for (pds, rep) in &sdr_pairs {
+        if let Some(&definition) = pds_definition.get(pds) {
+            definition_rep.entry(definition).or_insert(*rep);
+        }
+    }
+
+    // Resolve operators into placements (IDT entities may be defined after
+    // the referencing relationship in file order, so this links in a pass).
+    let mut relationship_placements: BTreeMap<u64, InstancePlacement> = BTreeMap::new();
+    for (&relationship, &(rep1, rep2, operator)) in &relationship_operators {
+        if let Some(&(item1, item2)) = transformation_items.get(&operator) {
+            relationship_placements.insert(
+                relationship,
+                InstancePlacement {
+                    child_rep: rep1,
+                    parent_rep: rep2,
+                    item1,
+                    item2,
+                },
+            );
+        }
+    }
+
+    // The definition slot of a NAUO's PDS points at the NAUO entity itself.
+    for (pds, &relationship) in &cdsr_relationship {
+        let Some(&pds_id) = cdsr_pds.get(pds) else {
+            continue;
+        };
+        let Some(&definition) = pds_definition.get(&pds_id) else {
+            continue;
+        };
+        let Some(placement) = relationship_placements.get(&relationship) else {
+            continue;
+        };
+        if let Some(occurrence) = assembly.occurrences.iter_mut().find(|o| o.id == definition) {
+            occurrence.placement = Some(*placement);
+        }
+    }
+
+    // definition -> product (through the formation chain) + shape rep.
+    for (&definition, &formation) in &definition_formation {
+        let Some(&product_id) = formation_product.get(&formation) else {
+            continue;
+        };
+        if let Some(product) = products.iter_mut().find(|p| p.id == product_id) {
+            product.definition = definition;
+            product.shape_rep = definition_rep.get(&definition).copied();
+        }
+    }
+    assembly.products = products;
+
+    // Shape-representation items for the walkers. Subtype keywords share the
+    // `..._shape_representation` suffix (ADVANCED_BREP_..., MANIFOLD_SURFACE_
+    // ..., GEOMETRICALLY_BOUNDED_...), matched by suffix rather than token
+    // equality.
+    for (&id, entity) in instances {
+        let groups: Vec<&str> = entity.keyword.split('&').collect();
+        let is_shape_rep = groups.iter().any(|g| g.ends_with("shape_representation"))
+            && !groups.iter().any(|g| g.ends_with("representation_context"));
+        if !is_shape_rep {
+            continue;
+        }
+        if let Some(Param::List(items)) = entity.params.get(1) {
+            let item_ids: Vec<u64> = items
+                .iter()
+                .filter_map(|p| match p {
+                    Param::Reference(r) => Some(*r),
+                    _ => None,
+                })
+                .collect();
+            assembly.rep_items.insert(id, item_ids);
+        }
+    }
+
+    file.assembly = assembly;
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::geom::GeometryMapper;
+    use crate::parser::{EntitySink, Param};
+
+    fn r(v: f64) -> Param {
+        Param::Real(v)
+    }
+
+    fn pt(id: u64, x: f64, y: f64, z: f64) -> Entity {
+        Entity {
+            id,
+            keyword: "cartesian_point".into(),
+            params: vec![Param::Str("".into()), Param::List(vec![r(x), r(y), r(z)])],
+        }
+    }
+
+    fn dir(id: u64, x: f64, y: f64, z: f64) -> Entity {
+        Entity {
+            id,
+            keyword: "direction".into(),
+            params: vec![Param::Str("".into()), Param::List(vec![r(x), r(y), r(z)])],
+        }
+    }
+
+    fn placement(id: u64, loc: u64, axis: u64, ref_dir: u64) -> Entity {
+        Entity {
+            id,
+            keyword: "axis2_placement_3d".into(),
+            params: vec![
+                Param::Str("".into()),
+                Param::Reference(loc),
+                Param::Reference(axis),
+                Param::Reference(ref_dir),
+            ],
+        }
+    }
+
+    fn parse(entities: &[Entity]) -> MappedFile {
+        let mut mapper = GeometryMapper::new();
+        for e in entities {
+            mapper.entity(e.clone()).unwrap();
+        }
+        mapper.finalize().unwrap()
+    }
+
+    /// The as1-style placement convention: item2's axis points the child's
+    /// z axis along parent +x, so a child point (0,0,d) lands at
+    /// origin2 + d on the parent x axis. This pins the
+    /// `SetTransformation(Ax3Targ, Ax3Orig)` contract (direction, transpose,
+    /// sign) that every instance placement depends on.
+    #[test]
+    fn rigid_maps_child_z_to_world_x() {
+        let item1 = AxisFrame {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            x: Vector3::new(1.0, 0.0, 0.0),
+            y: Vector3::new(0.0, 1.0, 0.0),
+            z: Vector3::new(0.0, 0.0, 1.0),
+        };
+        let item2 = AxisFrame {
+            origin: Point3::new(7.0, 0.0, 0.0),
+            x: Vector3::new(0.0, 0.0, -1.0),
+            y: Vector3::new(0.0, 1.0, 0.0),
+            z: Vector3::new(1.0, 0.0, 0.0),
+        };
+        let t = Rigid3::from_placements(&item1, &item2);
+        assert!((t.rotation.determinant() - 1.0).abs() < 1e-12);
+        let p = t.apply(Point3::new(0.0, 0.0, 5.0));
+        assert!((p - Point3::new(12.0, 0.0, 0.0)).norm() < 1e-12, "{p:?}");
+        // Conservative bounds of a 1x1x2 child box under the same rotation:
+        // world x is driven by child z only, world z by -child x.
+        let (min, max) =
+            t.transform_bounds(&Point3::new(-0.5, -0.5, 0.0), &Point3::new(0.5, 0.5, 2.0));
+        assert!((min.x - 7.0).abs() < 1e-12 && (max.x - 9.0).abs() < 1e-12);
+        assert!((min.z - -0.5).abs() < 1e-12 && (max.z - 0.5).abs() < 1e-12);
+    }
+
+    /// End-to-end extraction through the exact linking paths that failed on
+    /// real files: the CDSR complex instance arrives before the IDT it uses,
+    /// the NAUO before its PDS, and both SDRs before their PDS. The child
+    /// definition is shared by nothing here, but the occurrence placement
+    /// must still resolve to a shifted bounds box.
+    #[test]
+    fn two_level_assembly_links_forward_references() {
+        let entities = vec![
+            // Reverse-order assembly entities first. Exact attribute
+            // layouts: the CDSR and the SDR carry NO name attribute.
+            Entity {
+                id: 91,
+                keyword: "representation_relationship&representation_relationship_with_\
+transformation&shape_representation_relationship"
+                    .into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(70),
+                    Param::Reference(71),
+                    Param::Reference(92),
+                ],
+            },
+            Entity {
+                id: 90,
+                keyword: "context_dependent_shape_representation".into(),
+                params: vec![Param::Reference(91), Param::Reference(94)],
+            },
+            Entity {
+                id: 92,
+                keyword: "item_defined_transformation".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(104),
+                    Param::Reference(55),
+                ],
+            },
+            Entity {
+                id: 93,
+                keyword: "next_assembly_usage_occurrence".into(),
+                params: vec![
+                    Param::Str("n1".into()),
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(62),
+                    Param::Reference(82),
+                    Param::Unset,
+                ],
+            },
+            Entity {
+                id: 94,
+                keyword: "product_definition_shape".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(93),
+                ],
+            },
+            // Parent and child product chains.
+            Entity {
+                id: 60,
+                keyword: "product".into(),
+                params: vec![
+                    Param::Str("parent".into()),
+                    Param::Str("".into()),
+                    Param::List(vec![]),
+                ],
+            },
+            Entity {
+                id: 61,
+                keyword: "product_definition_formation".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(60),
+                ],
+            },
+            Entity {
+                id: 62,
+                keyword: "product_definition".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(61),
+                    Param::Unset,
+                ],
+            },
+            Entity {
+                id: 63,
+                keyword: "product_definition_shape".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(62),
+                ],
+            },
+            Entity {
+                id: 64,
+                keyword: "shape_definition_representation".into(),
+                params: vec![Param::Reference(63), Param::Reference(71)],
+            },
+            Entity {
+                id: 80,
+                keyword: "product".into(),
+                params: vec![
+                    Param::Str("child".into()),
+                    Param::Str("".into()),
+                    Param::List(vec![]),
+                ],
+            },
+            Entity {
+                id: 81,
+                keyword: "product_definition_formation".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(80),
+                ],
+            },
+            Entity {
+                id: 82,
+                keyword: "product_definition".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(81),
+                    Param::Unset,
+                ],
+            },
+            Entity {
+                id: 83,
+                keyword: "product_definition_shape".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(82),
+                ],
+            },
+            Entity {
+                id: 84,
+                keyword: "shape_definition_representation".into(),
+                params: vec![Param::Reference(83), Param::Reference(70)],
+            },
+            // Geometry: child frame + one point; parent frames.
+            pt(100, 0.0, 0.0, 0.0),
+            pt(101, 1.0, 1.0, 1.0),
+            dir(102, 0.0, 0.0, 1.0),
+            dir(103, 1.0, 0.0, 0.0),
+            placement(104, 100, 102, 103),
+            pt(50, 10.0, 0.0, 0.0),
+            pt(51, 0.0, 0.0, 0.0),
+            dir(52, 0.0, 0.0, 1.0),
+            dir(53, 1.0, 0.0, 0.0),
+            placement(54, 51, 52, 53),
+            placement(55, 50, 52, 53),
+            // Shape representations: child items include a point; parent
+            // items are the two placements.
+            Entity {
+                id: 70,
+                keyword: "shape_representation".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::List(vec![Param::Reference(104), Param::Reference(101)]),
+                    Param::Unset,
+                ],
+            },
+            Entity {
+                id: 71,
+                keyword: "shape_representation".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::List(vec![Param::Reference(54), Param::Reference(55)]),
+                    Param::Unset,
+                ],
+            },
+        ];
+        let file = parse(&entities);
+
+        assert_eq!(file.assembly().occurrences.len(), 1);
+        let occurrence = &file.assembly().occurrences[0];
+        assert_eq!(
+            (occurrence.parent_definition, occurrence.child_definition),
+            (62, 82)
+        );
+        let placement = occurrence
+            .placement
+            .expect("CDSR linked despite forward references");
+        assert_eq!((placement.child_rep, placement.parent_rep), (70, 71));
+        assert_eq!((placement.item1, placement.item2), (104, 55));
+
+        assert_eq!(file.assembly_root(), Some(62));
+        // Product chains resolved through the formations.
+        let child = file.product_of_definition(82).expect("child product");
+        assert_eq!((child.name.as_str(), child.shape_rep), ("child", Some(70)));
+
+        // Child bounds [0,1]^3 placed at (10,0,0): root bounds shifted +x.
+        let transform = file.occurrence_transform(occurrence).expect("frames exist");
+        assert!(
+            (transform.apply(Point3::new(1.0, 1.0, 1.0)) - Point3::new(11.0, 1.0, 1.0)).norm()
+                < 1e-12
+        );
+        let (wmin, wmax) = file.instantiated_bounds().expect("root bounds");
+        assert!(
+            (wmin - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9,
+            "{wmin:?}"
+        );
+        assert!(
+            (wmax - Point3::new(11.0, 1.0, 1.0)).norm() < 1e-9,
+            "{wmax:?}"
+        );
+    }
+}

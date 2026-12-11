@@ -38,6 +38,7 @@ use ocad_geom::{
     BSplineCurve, BSplineSurface, Circle3, Cone, Cylinder, GeomError, Line3, Plane, Sphere, Torus,
 };
 
+use crate::assembly::AssemblyModel;
 use crate::error::StepError;
 use crate::parser::{Entity, EntitySink, Param};
 
@@ -394,6 +395,9 @@ pub struct MappedFile {
     pub bounds: Vec<BoundRecord>,
     /// `EDGE_LOOP` records.
     pub loops: Vec<LoopRecord>,
+    /// Assembly facts (products, occurrences, placements), extracted at
+    /// finalize; see [`crate::assembly`].
+    pub assembly: AssemblyModel,
     /// DATA-section entity count per (lowercase) keyword, complex instances
     /// under their `&`-joined keyword.
     pub counts: BTreeMap<String, u64>,
@@ -451,7 +455,7 @@ impl From<ParamAccess> for Skip {
 }
 
 /// Internal marker for parameter access failures.
-struct ParamAccess;
+pub(crate) struct ParamAccess;
 
 /// Entity sink that resolves STEP entities into ocad-geom geometry.
 ///
@@ -483,6 +487,7 @@ impl GeometryMapper {
         for id in ids {
             let _ = self.resolve(id)?;
         }
+        crate::assembly::extract_assembly(&self.instances, &mut self.file)?;
         for (id, built) in std::mem::take(&mut self.built) {
             match built {
                 Built::Point(p) => {
@@ -1176,14 +1181,14 @@ fn is_unsupported_geometry(groups: &[&str]) -> bool {
         || has("degenerate_pcurve")
 }
 
-fn list(p: Option<&Param>) -> Result<&[Param], ParamAccess> {
+pub(crate) fn list(p: Option<&Param>) -> Result<&[Param], ParamAccess> {
     match p.ok_or(ParamAccess)? {
         Param::List(items) => Ok(items),
         _ => Err(ParamAccess),
     }
 }
 
-fn num(p: &Param) -> Result<f64, ParamAccess> {
+pub(crate) fn num(p: &Param) -> Result<f64, ParamAccess> {
     match p {
         Param::Real(v) => Ok(*v),
         Param::Int(v) => Ok(*v as f64),
@@ -1192,18 +1197,18 @@ fn num(p: &Param) -> Result<f64, ParamAccess> {
 }
 
 /// Positional numeric argument.
-fn arg_num(params: &[Param], index: usize) -> Result<f64, ParamAccess> {
+pub(crate) fn arg_num(params: &[Param], index: usize) -> Result<f64, ParamAccess> {
     num(params.get(index).ok_or(ParamAccess)?)
 }
 
-fn ref_id(p: Option<&Param>) -> Result<u64, ParamAccess> {
+pub(crate) fn ref_id(p: Option<&Param>) -> Result<u64, ParamAccess> {
     match p.ok_or(ParamAccess)? {
         Param::Reference(id) => Ok(*id),
         _ => Err(ParamAccess),
     }
 }
 
-fn opt_ref(p: Option<&Param>) -> Result<Option<u64>, ParamAccess> {
+pub(crate) fn opt_ref(p: Option<&Param>) -> Result<Option<u64>, ParamAccess> {
     match p {
         None | Some(Param::Unset) | Some(Param::Derived) => Ok(None),
         Some(Param::Reference(id)) => Ok(Some(*id)),
@@ -1211,7 +1216,7 @@ fn opt_ref(p: Option<&Param>) -> Result<Option<u64>, ParamAccess> {
     }
 }
 
-fn boolean(p: Option<&Param>) -> Result<bool, ParamAccess> {
+pub(crate) fn boolean(p: Option<&Param>) -> Result<bool, ParamAccess> {
     match p.ok_or(ParamAccess)? {
         Param::Enumeration(v) if v == "t" => Ok(true),
         Param::Enumeration(v) if v == "f" => Ok(false),
@@ -2076,5 +2081,62 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(file.unsupported.get("line"), Some(&168));
         assert_eq!(file.unsupported.get("vector"), Some(&168));
         assert_eq!(file.unsupported.get("b_spline_curve_with_knots"), Some(&56));
+
+        // Assembly structure: tree shape and placements.
+        println!(
+            "products: {:?}",
+            file.assembly()
+                .products
+                .iter()
+                .map(|p| (p.name.as_str(), p.definition, p.shape_rep))
+                .collect::<Vec<_>>()
+        );
+        for o in file.assembly().occurrences.iter() {
+            println!(
+                "occurrence {} parent={} child={} placement={:?}",
+                o.name,
+                o.parent_definition,
+                o.child_definition,
+                o.placement.map(|p| (p.item1, p.item2))
+            );
+        }
+        if let Some(root) = file.assembly_root() {
+            println!("root definition: {root}");
+            if let Some((min, max)) = file.instantiated_bounds() {
+                println!(
+                    "instantiated bounds: ({:.3}, {:.3}, {:.3}) .. ({:.3}, {:.3}, {:.3})",
+                    min.x, min.y, min.z, max.x, max.y, max.z
+                );
+                // Cross-checked by hand against the file's placements: plate
+                // 180x150x20 at the origin, the 200-long rod placed along +x
+                // at (−10,75,60), the l-brackets adding the z reach.
+                let eps = 1e-6;
+                assert!((min.x - (-10.0)).abs() < eps);
+                assert!((min.y - 0.0).abs() < eps);
+                assert!((min.z - (-4.0)).abs() < eps);
+                assert!((max.x - 190.0).abs() < eps);
+                assert!((max.y - 150.0).abs() < eps);
+                assert!((max.z - 80.0).abs() < eps);
+                // Every branch of the tree stays inside the root bounds.
+                for occurrence in file.assembly().occurrences.iter() {
+                    if let (Some((cmin, cmax)), Some(t)) = (
+                        file.definition_bounds(occurrence.child_definition),
+                        file.occurrence_transform(occurrence),
+                    ) {
+                        let parent = if occurrence.parent_definition == root {
+                            file.instantiated_bounds()
+                        } else {
+                            None
+                        };
+                        if let Some((pmin, pmax)) = parent {
+                            let (wmin, wmax) = t.transform_bounds(&cmin, &cmax);
+                            assert!(wmin.x >= pmin.x - eps && wmax.x <= pmax.x + eps);
+                        }
+                    }
+                }
+            }
+        } else {
+            panic!("expected an assembly root");
+        }
     }
 }

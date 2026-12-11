@@ -1,12 +1,14 @@
 # OCAD 技术选型
 
-> 版本 0.7 草案 · 2026-12-11 · 状态: 讨论中
+> 版本 0.8 草案 · 2026-12-11 · 状态: 讨论中
 >
 > 依据: 需求文档 (docs/requirements.md) 和 AGENTS.md. 本文档把需求文档第 7 章的一行式选型展开成可执行的决策, 并补上需求文档没有覆盖、但开工就要定的技术选择. 需求文档已确认的不再论证, 只标出处.
 >
 > 三种状态: **已定** = 需求文档或 AGENTS.md 已确认; **建议** ❓ = 我的推荐, 待你确认; **M0 验证** = 要实测才有结论, 结论写进决策记录 (`docs/adr/`).
 >
 > 依赖的版本和许可是 2026-12-11 按 crates.io 登记信息核对的快照; 用时再查当日值.
+>
+> **0.8 变更**: WP0.4 余项之装配结构落地 (`ocad-step::assembly`, 2026-12-11): PRODUCT/PRODUCT_DEFINITION 链、NAUO 出现关系、CDSR+ITEM_DEFINED_TRANSFORMATION 实例变换, 数值验证用实例化包围盒 (as1: 9 产品 / 13 出现 / 根包围盒 (−10,0,−4)..(190,150,80) 手工核对一致). 参考记录: 变换语义按 OCCT `STEPCAFControl_Reader` (`ITEM_DEFINED_TRANSFORMATION(item1,item2)` = `gp_Trsf::SetTransformation(Ax3Targ,Ax3Orig)`, 沿树上乘); rcad-step 只读 NAUO 父子关系、写出时把变换烘焙进坐标, 不构成变换参考 (分歧记录). 待定问题 +1 (18).
 >
 > **0.7 变更**: TS-24 补几何映射片的进展与参考记录 (WP0.4 后半): ocad-step 落地层 4 的几何子集 (点/方向/矢量/axis2_placement_3d → nalgebra; 五种解析曲面 → ocad-geom::AnalyticSurface; (有理) B 样条曲线/曲面 → ocad-geom; 拓扑实体只记引用与结构, 归 ocad-brep). 参考记录: OCCT StepToGeom (只读, 已核对 axis2 放置、圆锥 radius 语义与半角 clamp、球/环中心、B 样条节点合并与闭曲线周期化行为) 和 rcad-step (只读参照, 其"实例表 + 按需 resolve"的两段式被 ocad-step 映射器采纳). §10 新增 6 条待定问题. 映射器落地过程中修出增量 lexer 的四处分块截断缺陷 (指数数字、`/*` 标记、字符串转义 helper 的截断信号、parser 缺 Binary 参数), 现有"任意分块尺寸逐字节一致"属性测试把守.
 >
@@ -107,6 +109,7 @@
   **进展 (WP0.4 后半, 2026-12-11)**: 层 1-2 (增量 lexer + 流式 parser) 已在前一片落地; 本片落地层 4 的几何子集 (`ocad-step::geom`): `CARTESIAN_POINT`/`DIRECTION`/`VECTOR` → nalgebra, `AXIS2_PLACEMENT_3D` → 正交坐标系 (x = ref 对 z 正交化, y = z×x), 五种解析曲面 → `ocad_geom::AnalyticSurface`, `B_SPLINE_CURVE_WITH_KNOTS`/`B_SPLINE_SURFACE_WITH_KNOTS` (含 `RATIONAL_B_SPLINE_*` 复杂实例) → ocad-geom 的 B 样条, 拓扑实体 (`ADVANCED_FACE`/`CLOSED_SHELL`/`MANIFOLD_SOLID_BREP`/`EDGE_CURVE`/`ORIENTED_EDGE`/`VERTEX_POINT`/`PCURVE`/`SURFACE_CURVE`/`FACE_BOUND`/`EDGE_LOOP`) 只做引用记录与计数 (B-rep 模型归 ocad-brep). 复杂实例按 AP214E3 schema (stepcode, BSD-3, 下载至 temp/ 核对) 的组属性个数切分; 简单实例与复杂实例的参数布局不同 (继承的 `name` 位置不同). 参考记录 (只读, 均未复制代码与注释, 5.7):
   - **OCCT `StepToGeom` (V8_0_2, 本机源码)**: `MakeAxis2Placement` — z 取 axis (缺省 (0,0,1)), x 取 ref 对 z 正交化, ref 与轴平行时退化为仅主方向的坐标系 (gp_Ax2 约定: 清零 z 绝对值最大的分量); `MakeConicalSurface` — 文件 `radius` 是位置平面处的半径, apex 在轴上其下方 radius/tan(semi_angle) 处, 半角 clamp 到 `Precision::Angular()` (近零/负半角读成降级近圆柱, 是 OCCT 读取器的真实输出, ocad-step 同样 clamp 下界, 上界 π/2 仍拒绝); `MakeSphericalSurface`/`MakeToroidalSurface` — 中心/圆心 = 位置点, 无偏移; `MakeBSplineCurveCommon`/`MakeBSplineSurface` — 按 epsilon 合并近重复节点、丢弃端部超限重数、闭曲线转周期, 控制点表外层 = u 方向 (与 as1 文件的节点重数恒等式核对一致).
   - **rcad-step (roadmap §10, TS-45 同档只读参照)**: 其读取器为"实例表 (`ParsedStep`) + 按需 `resolve_*`"的两段式, 递归求值带按需缓存; ocad-step 映射器采纳同一形状 (流式阶段只缓冲实例与计数, `finalize` 按 id 序带记忆化/失败缓存/环检测解析); 它对圆锥半角 clamp 行为的 DRAWEXE 核对与上述 OCCT 结论互证.
+  - **装配结构 (0.8)**: `PRODUCT`→`PRODUCT_DEFINITION_FORMATION`→`PRODUCT_DEFINITION` 链, `SHAPE_DEFINITION_REPRESENTATION` 连到 shape representation (CDSR/SDR/IDT 皆有前向引用, 统一先收集后链接), `NEXT_ASSEMBLY_USAGE_OCCURRENCE` 出现关系 + `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` 复杂实例 (representation_relationship & with_transformation & shape_representation_relationship) 携带 `ITEM_DEFINED_TRANSFORMATION(item1,item2)` 实例变换 = `Rigid3` (origin2 + R2·R1ᵀ·(p−origin1), 同 OCCT `gp_Trsf::SetTransformation(Ax3Targ,Ax3Orig)`); 共享定义合法 (as1 的 nut 定义被 3 个出现复用). `Rigid3`/实例化包围盒是数值验证仪器, 不是装配数据模型的定稿 (L-01/L-02 的原型/实例分离归 ocad-assembly, WP1.9).
   - **验证**: as1-oc-214-mat.stp (外部只读, `#[ignore]` + `OCAD_STEP_PROBE`): 6,484 实体与 `grep -c "^#"` 一致; ADVANCED_FACE 53 / CLOSED_SHELL 5 / MANIFOLD_SOLID_BREP 5 / PLANE 25 与 `grep -c` 一致; 53 面 = 25 平面 + 28 B 样条曲面, 每面的曲面引用全部解析; 126 边曲线各有 3D 几何 (42 直线 + 84 样条); 420 个跳过项全部是 pcurve 定义中的 2D 内容 (84 2D 样条 + 168 2D 直线 + 168 2D 矢量), 与 252 个 pcurve 一一对应闭合; 任意分块尺寸 (1 B..1 MB) 逐字节一致的扫描通过.
 
 - **TS-25 会话层 (建议)**: `Session` 持有体的表、命名方案、容差策略、认证开关、操作日志; 句柄 = (体索引, 世代号), 世代号防用过期句柄; 操作是强类型参数结构, 入口做校验 (A-01); 批量操作支持只试运行 (C-08); 原子性靠 TS-17 的提交语义, 不靠回滚快照.
@@ -226,5 +229,6 @@
 15. ❓ 退化几何的放行范围: 退化圆环 (major ≤ minor) 与半角 ≥ π/2 的圆锥当前拒绝; OCCT 对圆环取绝对值放行. 归 H 线 (修复) 或 K-09 (有效性) 时定.
 16. ❓ 2D 几何的表示: pcurve 定义中的 2D 点/方向已按 2D 记, 2D 直线/样条当前跳过计数; ocad-geom 尚无 2D 样条, 面上曲线 (M-03) 归 ocad-brep 片.
 17. ❓ 映射器的流式化: 当前两段式在 sink 内缓冲实例表 (对齐 rcad-step 的 `ParsedStep`); F-03 的"解析不要求整个文件在内存"由层 1-2 承担, 映射器的按需流式装配 (边解析边吐 B-rep) 归 WP1.6.
+18. ❓ 装配读取的边角语义: 一产品多 shape representation 时当前取首个 SDR (as1 语料一产品一表示); 无 CDSR 的出现按恒等变换放置; 装配级单位换算与实例颜色/名称元数据 (L-06 全量) 归 WP1.6/WP1.9 定.
 12. ❓ T-06 的跨 wasm 边界格式是否采用 rcad-pro 的 ODSHM v1 (rcad-mesh-wire, 单文件零依赖) 为底, M0 定.
 13. ❓ rcad-core 适配器的时点与范围 (TS-46): M4 后启动评估还是直接 M5, 待接缝稳定后定.

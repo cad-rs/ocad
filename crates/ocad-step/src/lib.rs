@@ -11,12 +11,14 @@
 //!
 //! See docs/requirements.md for the responsibilities of this crate.
 
+pub mod assembly;
 pub mod error;
 pub mod geom;
 pub mod lexer;
 pub mod parser;
 pub mod stats;
 
+pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3};
 pub use error::StepError;
 pub use geom::{
     AxisFrame, BoundRecord, EdgeCurveRecord, FaceRecord, GeometryMapper, LoopRecord, MappedCurve,
