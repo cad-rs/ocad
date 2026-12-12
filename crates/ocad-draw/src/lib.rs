@@ -19,6 +19,8 @@
 pub mod bodies;
 pub mod booleans;
 pub mod commands;
+pub mod convert;
+pub mod curves;
 pub mod expr;
 pub mod harness;
 pub mod prelude;

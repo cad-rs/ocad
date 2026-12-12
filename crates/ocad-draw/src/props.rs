@@ -219,6 +219,20 @@ pub fn whatis(session: &mut Session, args: &[String]) -> Result<String, String> 
 
 /// The `Draw_Drawable3D::Whatis` text for one name (`""` when absent).
 fn drawable_whatis_body(session: &Session, name: &str) -> String {
+    // DrawTrSurf_Curve::Whatis — " a 3d curve" (the leading space is
+    // OCCT's). Trimmed carriers answer through the same lookup (a
+    // Geom_TrimmedCurve IS a curve drawable).
+    if session.carrier3(name).is_some() {
+        return " a 3d curve".to_string();
+    }
+    // DrawTrSurf_Curve2d::Whatis — "2d curve".
+    if session.carrier2(name).is_some() {
+        return "2d curve".to_string();
+    }
+    // DrawTrSurf_Point::Whatis.
+    if session.point3(name).is_some() || session.point2d(name).is_some() {
+        return "point".to_string();
+    }
     // DBRep_DrawableShape::Whatis for a stored body. ocad bodies are solids
     // with no per-shape flags, so the line stops after the orientation —
     // the `checkprops` guard only needs the body to be non-empty.

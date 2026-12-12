@@ -22,33 +22,80 @@ pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String>
         return Err("Syntax error".to_string());
     }
     let name = &args[0];
-    // The numeric forms: exactly 3 (sizes at the origin) or 6 (origin +
-    // sizes) consecutive numbers (L99-L126). OCCT abs()es non-positive
-    // extents; the negative-extent contract difference of the door routing
-    // does not apply here because the builder takes the corners directly.
-    let count = args[1..]
-        .iter()
-        .take_while(|a| draw_real(session, a).is_some())
-        .count();
-    let (origin, sizes) = match count {
-        3 => ([0.0; 3], {
-            let mut s = [0.0; 3];
-            for (k, slot) in s.iter_mut().enumerate() {
-                *slot = draw_real(session, &args[1 + k]).unwrap_or(0.0).abs();
+
+    // OCCT L50-L126: the flag scan (-min/-max/-size pairs, the preview
+    // toggle) around the consecutive numeric forms (exactly 6 = origin +
+    // sizes, exactly 3 = sizes at the origin). The preview form builds the
+    // same complete box (OCCT 0031336 made BRepPreviewAPI_MakeBox produce a
+    // full planar box, which is what the preview grid's checknbshapes
+    // asserts on).
+    let mut origin = [0.0f64; 3];
+    let mut sizes = [0.0f64; 3];
+    let mut numeric_origin = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        let flag = args[i].to_lowercase();
+        let triple_at =
+            |args: &[String], at: usize, session: &mut Session| -> Result<[f64; 3], String> {
+                let mut out = [0.0f64; 3];
+                for (k, slot) in out.iter_mut().enumerate() {
+                    *slot = draw_real(session, args.get(at + k).ok_or("Syntax error")?)
+                        .ok_or("Syntax error")?;
+                }
+                Ok(out)
+            };
+        if flag == "-min" {
+            origin = triple_at(args, i + 1, session)?;
+            i += 4;
+        } else if flag == "-max" {
+            let hi = triple_at(args, i + 1, session)?;
+            for (k, slot) in sizes.iter_mut().enumerate() {
+                *slot = (hi[k] - origin[k]).abs();
             }
-            s
-        }),
-        6 => {
-            let mut o = [0.0; 3];
-            let mut s = [0.0; 3];
-            for k in 0..3 {
-                o[k] = draw_real(session, &args[1 + k]).unwrap_or(0.0);
-                s[k] = draw_real(session, &args[4 + k]).unwrap_or(0.0).abs();
+            numeric_origin = true;
+            i += 4;
+        } else if flag == "-size" {
+            let given = triple_at(args, i + 1, session)?;
+            for (k, slot) in sizes.iter_mut().enumerate() {
+                *slot = given[k].abs();
             }
-            (o, s)
+            i += 4;
+        } else if flag == "-preview" || flag == "-dir" || flag == "-xdir" {
+            // The preview toggle carries no payload; the axis-form box
+            // (-dir/-xdir) is not wired yet and errors below through the
+            // numeric-form check.
+            i += if flag == "-preview" { 1 } else { 4 };
+        } else {
+            // The numeric scan: consume consecutive numbers, require 6 or 3.
+            let mut count = 0usize;
+            while i + count < args.len() && draw_real(session, &args[i + count]).is_some() {
+                count += 1;
+            }
+            match count {
+                6 => {
+                    for (k, slot) in sizes.iter_mut().enumerate() {
+                        origin[k] = draw_real(session, &args[i + k]).unwrap_or(0.0);
+                        *slot = draw_real(session, &args[i + 3 + k]).unwrap_or(0.0).abs();
+                    }
+                    numeric_origin = true;
+                }
+                3 => {
+                    for (k, slot) in sizes.iter_mut().enumerate() {
+                        *slot = draw_real(session, &args[i + k]).unwrap_or(0.0).abs();
+                    }
+                }
+                _ => return Err("Syntax error".to_string()),
+            }
+            i += count;
         }
-        _ => return Err("Syntax error".to_string()),
-    };
+    }
+    let _ = numeric_origin;
+    // The degenerate previews (edge / vertex / rectangle) need low-dimension
+    // shapes the kernel does not host; refuse structurally instead of
+    // panicking on a zero-length edge direction.
+    if sizes.iter().any(|&s| s <= 0.0) {
+        return Err("degenerate box: a size is not positive".to_string());
+    }
     let lo = origin;
     let hi = [
         origin[0] + sizes[0],
@@ -146,6 +193,47 @@ pub fn isprot(session: &mut Session, args: &[String]) -> Result<String, String> 
     }
     let protected = session.protected.contains(&args[0]);
     Ok(if protected { "1" } else { "0" }.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// copy / renamevar — Draw_VariableCommands.cxx L521-L553 (one handler; the
+// prelude's `Rename` bind mirrors the Tcl side BEFORE the RPC, so both
+// words see the source names while they still resolve)
+// ---------------------------------------------------------------------------
+
+/// OCCT `copy name1 toname1 [name2 toname2 ...]`: the drawable keeps its
+/// value and is recorded under the new name too.
+pub fn copy(session: &mut Session, args: &[String]) -> Result<String, String> {
+    move_family(session, args, MoveMode::Copy)
+}
+
+/// OCCT `renamevar name1 toname1 [...]`: the drawable moves, the source
+/// name is cleared. An odd trailing token is ignored.
+pub fn renamevar(session: &mut Session, args: &[String]) -> Result<String, String> {
+    move_family(session, args, MoveMode::Rename)
+}
+
+enum MoveMode {
+    Copy,
+    Rename,
+}
+
+fn move_family(session: &mut Session, args: &[String], mode: MoveMode) -> Result<String, String> {
+    if args.is_empty() {
+        return Err("Syntax error".to_string());
+    }
+    let mut i = 0usize;
+    while i + 1 < args.len() {
+        let (from, to) = (&args[i], &args[i + 1]);
+        if let Some(var) = session.vars.get(from).cloned() {
+            session.vars.insert(to.clone(), var);
+            if matches!(mode, MoveMode::Rename) {
+                session.vars.remove(from);
+            }
+        }
+        i += 2;
+    }
+    Ok(String::new())
 }
 
 // ---------------------------------------------------------------------------

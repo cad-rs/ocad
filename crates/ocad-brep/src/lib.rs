@@ -37,6 +37,34 @@ impl Curve3 {
         }
     }
 
+    /// First derivative at `t`.
+    pub fn derivative(&self, t: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+        match self {
+            Curve3::Line(c) => Ok(c.derivative()),
+            Curve3::Circle(c) => Ok(c.derivative(t)),
+            Curve3::Spline(c) => c.derivative(t).map_err(|_| GeomError::Evaluation),
+        }
+    }
+
+    /// Second derivative at `t`.
+    pub fn second_derivative(&self, t: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+        match self {
+            Curve3::Line(c) => Ok(c.second_derivative()),
+            Curve3::Circle(c) => Ok(c.second_derivative(t)),
+            Curve3::Spline(c) => c.second_derivative(t).map_err(|_| GeomError::Evaluation),
+        }
+    }
+
+    /// The natural parameter domain: unbounded for lines, one turn for
+    /// circles, the knot span for splines.
+    pub fn domain(&self) -> (f64, f64) {
+        match self {
+            Curve3::Line(_) => (f64::NEG_INFINITY, f64::INFINITY),
+            Curve3::Circle(_) => (0.0, std::f64::consts::TAU),
+            Curve3::Spline(c) => c.domain(),
+        }
+    }
+
     /// The curve under a rigid transform (same variant, K-06).
     pub fn transformed(&self, t: &ocad_math::Rigid3) -> Self {
         match self {

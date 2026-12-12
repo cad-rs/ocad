@@ -116,19 +116,27 @@ proc upvar {args} {
 "##;
 
 fn command_proc(name: &str, bind: Option<Bind>) -> String {
-    let bind_stmt = match bind {
+    let (pre_stmt, bind_stmt) = match bind {
         // OCCT Draw::Set L839: `Tcl_SetVar(name, name, 0)` — the carrier
         // under its own name (the handlers store the result under args[0],
         // the OCCT a[1]).
-        Some(Bind::Arg) => "\n    uplevel 1 set [lindex $args 0] [lindex $args 0]",
-        None => "",
+        Some(Bind::Arg) => ("", "\n    uplevel 1 set [lindex $args 0] [lindex $args 0]"),
+        // OCCT copy/renamevar L536-550: the source names must be captured
+        // before the RPC (the handler clears them server-side), then the
+        // old Tcl variable is unset and the new one minted under its own
+        // name.
+        Some(Bind::Rename) => (
+            "\n    set __ocad_renamed {}\n    foreach {__ocad_f __ocad_t} $args { if {[isdraw $__ocad_f]} { lappend __ocad_renamed $__ocad_f $__ocad_t } }",
+            "\n    foreach {__ocad_f __ocad_t} $__ocad_renamed { uplevel 1 unset -nocomplain $__ocad_f; uplevel 1 set $__ocad_t $__ocad_t }",
+        ),
+        None => ("", ""),
     };
     // `{*}` is required: `$args` alone would pass the whole argument list as a
     // SINGLE word (Tcl substitutions do not re-split), and the runtime would see
     // one argument containing spaces.
     format!(
         r#"
-proc {name} {{args}} {{
+proc {name} {{args}} {{{pre_stmt}
     set __ocad_result [__ocad_rpc {name} {{*}}$args]{bind_stmt}
     return $__ocad_result
 }}

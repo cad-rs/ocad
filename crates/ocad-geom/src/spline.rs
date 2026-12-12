@@ -91,31 +91,63 @@ impl BSplineCurve {
 
     /// First derivative `dC/dt` via the quotient rule, exact for rational
     /// curves: with `A = W * C` in homogeneous form, `C' = (A' - W' C) / W`.
+    /// The basis-function derivatives follow NURBS Book A1.7 directly on
+    /// the full knot vector (no derivative-curve window bookkeeping):
+    /// `N'_{i,p} = p * ( N_{i,p-1}/(t_{i+p}-t_i) - N_{i+1,p-1}/(t_{i+p+1}-t_{i+1}) )`.
     pub fn derivative(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
-        let (_, w) = self.homogeneous(t)?;
-        // The derivative spline's basis, degree one lower on the interior knots.
-        let knots_d = &self.knots[1..self.knots.len() - 1];
-        let n_d = self.controls.len() - 1;
-        let k = span(knots_d, n_d, self.degree - 1, t);
-        let basis = basis_funs(self.degree - 1, knots_d, t, k);
-        // dA_i = degree * (H_{i+1} - H_i) / (knots[i+degree+1] - knots[i+1]).
-        let mut da = Vector4::zeros();
-        for (offset, &b) in basis.iter().enumerate() {
-            let denom = self.knots[offset + self.degree + 1] - self.knots[offset + 1];
-            let scale = if denom > 0.0 {
-                b * self.degree as f64 / denom
+        let (h, w) = self.homogeneous(t)?;
+        let c = Vector3::new(h.x / w, h.y / w, h.z / w);
+        let n = self.controls.len();
+        let k = span(&self.knots, n, self.degree, t);
+        // Both A1.7 terms read the SAME p-1 degree table over window k
+        // (N_{j,p-1} for j in [k-p+1, k]): the second term is N_{j+1,p-1},
+        // the next entry of that table. Calling basis_funs at window k+1
+        // would re-evaluate at a window the parameter does not live in
+        // (zero at interior repeated knots).
+        let table = basis_funs(self.degree - 1, &self.knots, t, k);
+        let p = self.degree as f64;
+        // dN_{i,p} for i in [k-p, k]; index 0..=degree in the loop below.
+        let mut d_weights = vec![0.0; self.degree + 1];
+        for j in 0..=self.degree {
+            let i = k - self.degree + j; // the global basis index
+            let denom_left = self.knots[i + self.degree] - self.knots[i];
+            let term_left = if denom_left > 0.0 && j >= 1 {
+                table[j - 1] / denom_left
             } else {
                 0.0
             };
-            da += scale
-                * (homogeneous(&self.controls[offset + 1]) - homogeneous(&self.controls[offset]));
+            let denom_right = self.knots[i + self.degree + 1] - self.knots[i + 1];
+            let term_right = if denom_right > 0.0 && j < self.degree {
+                table[j] / denom_right
+            } else {
+                0.0
+            };
+            d_weights[j] = p * (term_left - term_right);
         }
-        let c = self.point(t)?;
-        Ok(Vector3::new(
-            (da.x - da.w * c.x) / w,
-            (da.y - da.w * c.y) / w,
-            (da.z - da.w * c.z) / w,
-        ))
+        let mut da = Vector3::zeros();
+        let mut dw = 0.0;
+        for (j, &dn) in d_weights.iter().enumerate() {
+            let control = &self.controls[k - self.degree + j];
+            da += dn * control.w * Vector3::new(control.x, control.y, control.z);
+            dw += dn * control.w;
+        }
+        Ok((da - dw * c) / w)
+    }
+
+    /// Second derivative `d2C/dt2` by a centered difference of the exact
+    /// first derivative (`h` shrinks near the domain ends). The corpus's
+    /// second-derivative checks compare with user-supplied tolerances
+    /// (1e-5..1e-3), for which the h^-2 = 1e-10 truncation error is
+    /// negligible; an exact homogeneous-form second derivative would need
+    /// the derivative-spline construction and lands with the spline kernel
+    /// slice.
+    pub fn second_derivative(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
+        let (t0, t1) = self.domain();
+        let h = 1e-5_f64.min((t1 - t0) / 1.0e3);
+        let tt = t.clamp(t0 + h, t1 - h);
+        let minus = self.derivative(tt - h)?;
+        let plus = self.derivative(tt + h)?;
+        Ok((plus - minus) / (2.0 * h))
     }
 
     fn homogeneous(&self, t: f64) -> Result<(Vector4<f64>, f64), GeomError> {

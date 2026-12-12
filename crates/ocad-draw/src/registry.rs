@@ -9,6 +9,8 @@
 
 use crate::booleans;
 use crate::commands;
+use crate::convert;
+use crate::curves;
 use crate::harness;
 use crate::props;
 use crate::session::Session;
@@ -24,6 +26,12 @@ pub enum Bind {
     /// stored under the first argument's name — the OCCT `a[1]` IS ocad's
     /// `args[0]`, the command word excluded).
     Arg,
+    /// The `copy`/`renamevar` handler (Draw_VariableCommands.cxx L521-553):
+    /// `Draw::Set(from, null)` unsets the source Tcl variable and
+    /// `Draw::Set(to, D)` mints the destination one. The handler has
+    /// already moved the drawable server-side by the time the prelude
+    /// runs, so the source names must be captured BEFORE the RPC.
+    Rename,
 }
 
 pub struct Command {
@@ -45,6 +53,8 @@ pub struct Registry {
 const NOOP_COMMANDS: &[&str] = &[
     "smallview",
     "checkview",
+    "delete",
+    "view",
     "don",
     "normals",
     "fitview",
@@ -176,6 +186,103 @@ impl Registry {
                     name: "trotate",
                     bind: None,
                     handler: transform::trotate,
+                },
+                // The curve-carrier surface (GeomliteTest_CurveCommands.cxx).
+                // Every constructor stores under a[1] -> bind = Arg.
+                Command {
+                    name: "point",
+                    bind: Some(Bind::Arg),
+                    handler: curves::point,
+                },
+                Command {
+                    name: "line",
+                    bind: Some(Bind::Arg),
+                    handler: curves::line,
+                },
+                Command {
+                    name: "circle",
+                    bind: Some(Bind::Arg),
+                    handler: curves::circle,
+                },
+                Command {
+                    name: "length",
+                    bind: None,
+                    handler: curves::length,
+                },
+                Command {
+                    name: "coord",
+                    bind: None,
+                    handler: curves::coord,
+                },
+                Command {
+                    name: "cvalue",
+                    bind: None,
+                    handler: curves::cvalue,
+                },
+                Command {
+                    name: "2dcvalue",
+                    bind: None,
+                    handler: curves::value2d,
+                },
+                Command {
+                    name: "translate",
+                    bind: None,
+                    handler: curves::translate,
+                },
+                Command {
+                    name: "rotate",
+                    bind: None,
+                    handler: curves::rotate,
+                },
+                Command {
+                    name: "pmirror",
+                    bind: None,
+                    handler: curves::pmirror,
+                },
+                Command {
+                    name: "lmirror",
+                    bind: None,
+                    handler: curves::lmirror,
+                },
+                Command {
+                    name: "smirror",
+                    bind: None,
+                    handler: curves::smirror,
+                },
+                Command {
+                    name: "pscale",
+                    bind: None,
+                    handler: curves::pscale,
+                },
+                Command {
+                    name: "trim",
+                    bind: None,
+                    handler: curves::trim,
+                },
+                Command {
+                    name: "dump",
+                    bind: None,
+                    handler: curves::dump,
+                },
+                Command {
+                    name: "reverse",
+                    bind: None,
+                    handler: curves::reverse,
+                },
+                Command {
+                    name: "convert",
+                    bind: Some(Bind::Arg),
+                    handler: convert::convert,
+                },
+                Command {
+                    name: "copy",
+                    bind: Some(Bind::Rename),
+                    handler: commands::copy,
+                },
+                Command {
+                    name: "renamevar",
+                    bind: Some(Bind::Rename),
+                    handler: commands::renamevar,
                 },
                 // The BOPTest direct operations (BOPTest_BOPCommands.cxx
                 // L82-L92): the result shape goes to a[1], hence bind = Arg.

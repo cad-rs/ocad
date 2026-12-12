@@ -10,16 +10,110 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ocad_brep::Body;
+use nalgebra::{Point2, Point3};
+use ocad_brep::{Body, Curve3};
+use ocad_geom::Curve2;
+
+/// A trimmed curve carrier (`Geom_TrimmedCurve`): the basis curve with the
+/// parameter window `[u1, u2]` shifted onto `[0, u2 - u1]` (OCCT
+/// `TrimmedCurve::Value(U) = basis->Value(U + first)`).
+#[derive(Clone)]
+pub struct Trimmed3 {
+    pub basis: Curve3,
+    pub u1: f64,
+    pub u2: f64,
+}
+
+/// The 2D trimmed carrier twin.
+#[derive(Clone)]
+pub struct Trimmed2 {
+    pub basis: Curve2,
+    pub u1: f64,
+    pub u2: f64,
+}
+
+/// What a curve-carrier name resolves to: the underlying curve, its
+/// accessible parameter window on the BASIS parametrization, and the shift
+/// the carrier applies to its own argument (OCCT
+/// `TrimmedCurve::Value(U) = basis(U + first)`).
+#[derive(Clone)]
+pub struct Carrier3 {
+    pub curve: Curve3,
+    /// The accessible window in basis parameters.
+    pub domain: (f64, f64),
+    /// `self_eval(u) = basis(u + shift)`; zero for bare carriers.
+    pub shift: f64,
+}
+
+impl Carrier3 {
+    /// Point at the carrier's own parameter `u`.
+    pub fn point(&self, u: f64) -> Result<Point3<f64>, ocad_geom::GeomError> {
+        self.curve
+            .point(u + self.shift)
+            .map_err(|_| ocad_geom::GeomError::NonFinite)
+    }
+
+    /// First derivative at the carrier's own parameter `u`.
+    pub fn derivative(&self, u: f64) -> Result<nalgebra::Vector3<f64>, ocad_geom::GeomError> {
+        self.curve
+            .derivative(u + self.shift)
+            .map_err(|_| ocad_geom::GeomError::NonFinite)
+    }
+
+    /// Second derivative at the carrier's own parameter `u`.
+    pub fn second_derivative(
+        &self,
+        u: f64,
+    ) -> Result<nalgebra::Vector3<f64>, ocad_geom::GeomError> {
+        self.curve
+            .second_derivative(u + self.shift)
+            .map_err(|_| ocad_geom::GeomError::NonFinite)
+    }
+}
+
+/// The 2D carrier view twin.
+#[derive(Clone)]
+pub struct Carrier2 {
+    pub curve: Curve2,
+    pub domain: (f64, f64),
+    pub shift: f64,
+}
+
+impl Carrier2 {
+    pub fn point(&self, u: f64) -> Point2<f64> {
+        self.curve.point(u + self.shift)
+    }
+
+    pub fn derivative(&self, u: f64) -> nalgebra::Vector2<f64> {
+        self.curve.derivative(u + self.shift)
+    }
+
+    pub fn second_derivative(&self, u: f64) -> nalgebra::Vector2<f64> {
+        self.curve.second_derivative(u + self.shift)
+    }
+}
 
 /// A DRAW variable. OCCT stores shapes (DBRep), reals (`dset`), plain text and
 /// geometric objects in one Tcl namespace backed by one drawable map; the ocad
-/// runtime carries the two kinds the command surface so far produces and keeps
-/// them apart the way the OCCT maps do — a shape lookup never sees a number.
+/// runtime carries the kinds the command surface produces and keeps them
+/// apart the way the OCCT maps do — a shape lookup never sees a curve and
+/// vice versa.
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)] // the shape IS the session payload; boxing every clone costs more than the padding
 pub enum Var {
     Shape(Body),
+    /// DrawTrSurf curve carrier (`DrawTrSurf::Set(name, Geom_Curve)`).
+    Curve(Curve3),
+    /// The Geom2d half (`DrawTrSurf::Set(name, Geom2d_Curve)`).
+    Curve2(Curve2),
+    /// `DrawTrSurf::Set(name, gp_Pnt)`.
+    Pnt3(Point3<f64>),
+    /// `DrawTrSurf::Set(name, gp_Pnt2d)`.
+    Pnt2(Point2<f64>),
+    /// `Geom_TrimmedCurve` over a 3D basis.
+    Trimmed3(Trimmed3),
+    /// `Geom2d_TrimmedCurve` over a 2D basis.
+    Trimmed2(Trimmed2),
     Num(f64),
 }
 
@@ -147,9 +241,118 @@ impl Session {
         }
     }
 
+    /// The 3D carrier view of a name: bare curves carry their natural
+    /// domain; trimmed carriers carry the window with the basis shift.
+    pub fn carrier3(&self, name: &str) -> Option<Carrier3> {
+        let key = self.resolve_name(name);
+        match self.vars.get(&key) {
+            Some(Var::Curve(c)) => Some(Carrier3 {
+                domain: c.domain(),
+                curve: c.clone(),
+                shift: 0.0,
+            }),
+            Some(Var::Trimmed3(t)) => Some(Carrier3 {
+                domain: (t.u1, t.u2),
+                curve: t.basis.clone(),
+                shift: t.u1,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The 2D carrier view twin.
+    pub fn carrier2(&self, name: &str) -> Option<Carrier2> {
+        let key = self.resolve_name(name);
+        match self.vars.get(&key) {
+            Some(Var::Curve2(c)) => Some(Carrier2 {
+                domain: match c {
+                    Curve2::Line(_) => (f64::NEG_INFINITY, f64::INFINITY),
+                    Curve2::Circle(_) => (0.0, std::f64::consts::TAU),
+                    Curve2::Spline(s) => s.domain(),
+                },
+                curve: c.clone(),
+                shift: 0.0,
+            }),
+            Some(Var::Trimmed2(t)) => Some(Carrier2 {
+                domain: (t.u1, t.u2),
+                curve: t.basis.clone(),
+                shift: t.u1,
+            }),
+            _ => None,
+        }
+    }
+
     /// OCCT `DBRep::Set(name, shape)` — record the body under the DRAW name.
     pub fn set_shape(&mut self, name: &str, body: Body) {
         self.vars.insert(name.to_string(), Var::Shape(body));
+    }
+
+    /// `DrawTrSurf::GetCurve(name)`: a missing name and a name bound to a
+    /// non-curve both yield `None`, matching the null handle the OCCT
+    /// commands test before use.
+    pub fn curve(&self, name: &str) -> Option<Curve3> {
+        let key = self.resolve_name(name);
+        match self.vars.get(&key) {
+            Some(Var::Curve(c)) => Some(c.clone()),
+            _ => None,
+        }
+    }
+
+    /// `DrawTrSurf::Set(name, Geom_Curve)`.
+    pub fn set_curve(&mut self, name: &str, curve: Curve3) {
+        self.vars.insert(name.to_string(), Var::Curve(curve));
+    }
+
+    /// `DrawTrSurf::GetCurve2d(name)`.
+    pub fn curve2d(&self, name: &str) -> Option<Curve2> {
+        let key = self.resolve_name(name);
+        match self.vars.get(&key) {
+            Some(Var::Curve2(c)) => Some(c.clone()),
+            _ => None,
+        }
+    }
+
+    /// `DrawTrSurf::Set(name, Geom2d_Curve)`.
+    pub fn set_curve2d(&mut self, name: &str, curve: Curve2) {
+        self.vars.insert(name.to_string(), Var::Curve2(curve));
+    }
+
+    /// `Geom_TrimmedCurve` stored as its own carrier.
+    pub fn set_trimmed3(&mut self, name: &str, trimmed: Trimmed3) {
+        self.vars.insert(name.to_string(), Var::Trimmed3(trimmed));
+    }
+
+    /// `Geom2d_TrimmedCurve` twin.
+    pub fn set_trimmed2(&mut self, name: &str, trimmed: Trimmed2) {
+        self.vars.insert(name.to_string(), Var::Trimmed2(trimmed));
+    }
+
+    /// `DrawTrSurf::GetPoint(name)`.
+    pub fn point3(&self, name: &str) -> Option<Point3<f64>> {
+        let key = self.resolve_name(name);
+        match self.vars.get(&key) {
+            Some(Var::Pnt3(p)) => Some(*p),
+            _ => None,
+        }
+    }
+
+    /// `DrawTrSurf::Set(name, gp_Pnt)`.
+    pub fn set_point3(&mut self, name: &str, p: Point3<f64>) {
+        self.vars.insert(name.to_string(), Var::Pnt3(p));
+    }
+
+    /// `DrawTrSurf::GetPoint2d(name)`.
+    pub fn point2d(&self, name: &str) -> Option<Point2<f64>> {
+        let key = self.resolve_name(name);
+        match self.vars.get(&key) {
+            Some(Var::Pnt2(p)) => Some(*p),
+            _ => None,
+        }
+    }
+
+    /// `DrawTrSurf::Set(name, gp_Pnt2d)`.
+    pub fn set_point2d(&mut self, name: &str, p: Point2<f64>) {
+        self.vars.insert(name.to_string(), Var::Pnt2(p));
     }
 
     /// OCCT `Draw::Get(name, double&)` — numeric DRAW variable lookup.

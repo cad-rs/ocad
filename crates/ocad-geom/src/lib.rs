@@ -6,11 +6,13 @@
 //! See docs/requirements.md for the responsibilities of this crate.
 
 pub mod analytic;
+pub mod curves2d;
 pub mod error;
 pub mod spline;
 
 pub use analytic::{
     AnalyticSurface, Circle3, Cone, Cylinder, Line3, Plane, Sphere, SurfacePoint, Torus,
 };
+pub use curves2d::{Circle2, Curve2, Line2};
 pub use error::GeomError;
 pub use spline::{BSplineCurve, BSplineSurface};
