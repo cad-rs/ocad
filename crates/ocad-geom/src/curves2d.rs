@@ -136,8 +136,36 @@ pub enum Curve2 {
     Line(Line2),
     /// Circular carrier.
     Circle(Circle2),
+    /// Elliptic carrier.
+    Ellipse(Ellipse2),
+    /// Parabolic carrier.
+    Parabola(Parabola2),
+    /// Hyperbolic carrier.
+    Hyperbola(Hyperbola2),
     /// B-spline carrier (z = 0).
     Spline(crate::BSplineCurve),
+    /// Trimmed carrier: window (u1, u2) in basis parameters, sense=false =
+    /// reversed traversal (derivatives flip sign).
+    Trimmed(Box<TrimmedCurve2>),
+    /// Offset carrier: basis shifted by `distance` along the clockwise
+    /// normal (T.y, -T.x) — Geom2d_OffsetCurveUtils.pxx L51.
+    Offset(Box<OffsetCurve2>),
+}
+
+/// The 2D trimmed-curve carrier payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrimmedCurve2 {
+    pub basis: Curve2,
+    pub u1: f64,
+    pub u2: f64,
+    pub sense: bool,
+}
+
+/// The 2D offset-curve carrier payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffsetCurve2 {
+    pub basis: Curve2,
+    pub distance: f64,
 }
 
 impl Curve2 {
@@ -146,10 +174,17 @@ impl Curve2 {
         match self {
             Curve2::Line(c) => c.point(t),
             Curve2::Circle(c) => c.point(t),
+            Curve2::Ellipse(c) => c.point(t),
+            Curve2::Parabola(c) => c.point(t),
+            Curve2::Hyperbola(c) => c.point(t),
             Curve2::Spline(s) => {
                 let p = s.point(t).unwrap_or_default();
                 Point2::new(p.x, p.y)
             }
+            // The trimmed window IS the basis parameterization (OCCT's
+            // Geom_TrimmedCurve keeps basis parameters, no re-basing).
+            Curve2::Trimmed(t2) => t2.basis.point(t),
+            Curve2::Offset(o) => offset2_point(&o.basis, t, o.distance),
         }
     }
 
@@ -158,9 +193,23 @@ impl Curve2 {
         match self {
             Curve2::Line(c) => c.derivative(),
             Curve2::Circle(c) => c.derivative(t),
+            Curve2::Ellipse(c) => c.derivative(t),
+            Curve2::Parabola(c) => c.derivative(t),
+            Curve2::Hyperbola(c) => c.derivative(t),
             Curve2::Spline(s) => {
                 let d = s.derivative(t).unwrap_or_default();
                 Vector2::new(d.x, d.y)
+            }
+            Curve2::Trimmed(t2) => {
+                let d = t2.basis.derivative(t);
+                if t2.sense { d } else { -d }
+            }
+            // Centered difference of the offset evaluation.
+            Curve2::Offset(o) => {
+                let h = 1e-7;
+                let minus = offset2_point(&o.basis, t - h, o.distance);
+                let plus = offset2_point(&o.basis, t + h, o.distance);
+                (plus - minus) / (2.0 * h)
             }
         }
     }
@@ -170,18 +219,104 @@ impl Curve2 {
         match self {
             Curve2::Line(c) => c.second_derivative(),
             Curve2::Circle(c) => c.second_derivative(t),
+            Curve2::Ellipse(c) => c.second_derivative(t),
+            Curve2::Parabola(c) => c.second_derivative(),
+            Curve2::Hyperbola(c) => c.second_derivative(t),
             Curve2::Spline(s) => {
                 let d = s.second_derivative(t).unwrap_or_default();
                 Vector2::new(d.x, d.y)
             }
+            Curve2::Trimmed(t2) => {
+                let d = t2.basis.second_derivative(t);
+                if t2.sense { d } else { -d }
+            }
+            // Centered difference of the offset evaluation (the 2D offset
+            // formula is algebraic but the chain rule needs the basis D2
+            // with the varying normal — the difference keeps one formula
+            // for every basis kind).
+            Curve2::Offset(o) => {
+                let h = 1e-5;
+                let p = offset2_point(&o.basis, t, o.distance);
+                let minus = offset2_point(&o.basis, t - h, o.distance);
+                let plus = offset2_point(&o.basis, t + h, o.distance);
+                (plus.coords - 2.0 * p.coords + minus.coords) / (h * h)
+            }
         }
     }
+}
+
+/// The 2D offset evaluation (Geom2d_OffsetCurveUtils.pxx L44-L54):
+/// `P(u) = B(u) + d * (T.y, -T.x) / |T|`.
+pub fn offset2_point(basis: &Curve2, u: f64, distance: f64) -> Point2<f64> {
+    let p = basis.point(u);
+    let t = basis.derivative(u);
+    let norm = t.norm();
+    if norm <= 1e-12 {
+        return p;
+    }
+    let n = Vector2::new(t.y, -t.x);
+    p + n * (distance / norm)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The 2D offset normal (T.y, -T.x) is the CLOCKWISE rotation of the
+    /// tangent — OUTER for a CCW circle (Geom2d_OffsetCurveUtils.pxx
+    /// L51; DRAWEXE anchor: r=20 offset +10 measures 188.4956).
+    #[test]
+    fn offset_normal_is_the_clockwise_rotation() {
+        let c = Circle2::try_new(Point2::origin(), Vector2::new(1.0, 0.0), None, 20.0).unwrap();
+        let ccw = Curve2::Circle(c);
+        let p = offset2_point(&ccw, 0.0, 10.0);
+        // At u=0 the circle point is (20, 0); the offset lands at (30, 0).
+        assert!(
+            (p.x - 30.0).abs() < 1e-9 && (p.y - 0.0).abs() < 1e-9,
+            "{p:?}"
+        );
+        // The offset carrier evaluates through the same formula.
+        let off = Curve2::Offset(Box::new(OffsetCurve2 {
+            basis: ccw.clone(),
+            distance: 10.0,
+        }));
+        let op = off.point(0.0);
+        assert!((op.x - 30.0).abs() < 1e-9);
+        // A negative distance steps inward.
+        let inn = offset2_point(&ccw, 0.0, -10.0);
+        assert!((inn.x - 10.0).abs() < 1e-9);
+    }
+
+    /// The trimmed 2D carrier with sense=false flips the derivative sign
+    /// (OCCT SetTrim U1>U2 -> Reverse) while the points stay.
+    #[test]
+    fn trimmed_reversal_flips_derivatives_only() {
+        let line = Line2::try_new(Point2::origin(), Vector2::new(1.0, 0.0)).unwrap();
+        let forward = Curve2::Trimmed(Box::new(TrimmedCurve2 {
+            basis: Curve2::Line(line.clone()),
+            u1: 0.0,
+            u2: 5.0,
+            sense: true,
+        }));
+        let reversed = Curve2::Trimmed(Box::new(TrimmedCurve2 {
+            basis: Curve2::Line(line),
+            u1: 5.0,
+            u2: 0.0,
+            sense: false,
+        }));
+        // This runtime's trimmed carrier: the window (u1, u2) stays in
+        // BASIS parameters (OCCT's Geom_TrimmedCurve does not re-base,
+        // Geom_TrimmedCurve.cxx L255-L268) and sense=false is the reversed
+        // TRAVERSAL flag — evaluation stays at the basis parameter, only
+        // the derivative direction flips (the converted/length consumers
+        // read exactly these two).
+        assert_eq!(forward.point(2.0), Point2::new(2.0, 0.0));
+        assert_eq!(reversed.point(2.0), Point2::new(2.0, 0.0));
+        let df = forward.derivative(2.0);
+        assert_eq!(df, Vector2::new(1.0, 0.0));
+        assert_eq!(reversed.derivative(2.0), -df);
+    }
 
     #[test]
     fn line_and_circle_evaluate_and_differentiate() {
@@ -201,5 +336,276 @@ mod tests {
         assert!((tangent.x - 0.0).abs() < 1e-12 && (tangent.y - 5.0).abs() < 1e-12);
         let inward = circle.second_derivative(0.0);
         assert!((inward.x + 5.0).abs() < 1e-12 && (inward.y - 0.0).abs() < 1e-12);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2D conics — the carrier forms of the DRAW geometry grids
+// ---------------------------------------------------------------------------
+
+/// A 2D ellipse centered at `center`: `P(u) = C + R·cos(u)·X + r·sin(u)·Y`
+/// over one full turn (`R` major along `x_dir`, `r` minor along `y_dir`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ellipse2 {
+    center: Point2<f64>,
+    x_dir: Vector2<f64>,
+    y_dir: Vector2<f64>,
+    major_radius: f64,
+    minor_radius: f64,
+}
+
+impl Ellipse2 {
+    /// Builds a 2D ellipse; `y_dir` defaults to the +90° turn of `x_dir`.
+    pub fn try_new(
+        center: Point2<f64>,
+        x_dir: Vector2<f64>,
+        y_dir: Option<Vector2<f64>>,
+        major_radius: f64,
+        minor_radius: f64,
+    ) -> Result<Self, GeomError> {
+        if !(major_radius.is_finite() && major_radius > 0.0)
+            || !(minor_radius.is_finite() && minor_radius > 0.0)
+        {
+            return Err(GeomError::InvalidRadius);
+        }
+        let norm = x_dir.norm();
+        if !norm.is_finite() || norm <= 1e-12 {
+            return Err(GeomError::NotOrthonormal);
+        }
+        let x = x_dir / norm;
+        let y = y_dir
+            .map(|v| v / v.norm())
+            .unwrap_or(Vector2::new(-x.y, x.x));
+        Ok(Self {
+            center,
+            x_dir: x,
+            y_dir: y,
+            major_radius,
+            minor_radius,
+        })
+    }
+
+    /// Point at eccentric angle `u`.
+    pub fn point(&self, u: f64) -> Point2<f64> {
+        use ocad_math::deterministic::{cos, sin};
+        self.center
+            + self.major_radius * cos(u) * self.x_dir
+            + self.minor_radius * sin(u) * self.y_dir
+    }
+
+    /// The ellipse center.
+    pub fn center(&self) -> Point2<f64> {
+        self.center
+    }
+
+    /// Major radius.
+    pub fn major_radius(&self) -> f64 {
+        self.major_radius
+    }
+
+    /// Minor radius.
+    pub fn minor_radius(&self) -> f64 {
+        self.minor_radius
+    }
+
+    /// Major-axis direction.
+    pub fn x_dir(&self) -> Vector2<f64> {
+        self.x_dir
+    }
+
+    /// Minor-axis direction.
+    pub fn y_dir(&self) -> Vector2<f64> {
+        self.y_dir
+    }
+
+    /// Tangent vector at `u`.
+    pub fn derivative(&self, u: f64) -> Vector2<f64> {
+        use ocad_math::deterministic::{cos, sin};
+        -self.major_radius * sin(u) * self.x_dir + self.minor_radius * cos(u) * self.y_dir
+    }
+
+    /// Second derivative at `u`.
+    pub fn second_derivative(&self, u: f64) -> Vector2<f64> {
+        use ocad_math::deterministic::{cos, sin};
+        -self.major_radius * cos(u) * self.x_dir - self.minor_radius * sin(u) * self.y_dir
+    }
+}
+
+/// A 2D parabola with vertex at `vertex` opening along `x_dir` (the focal
+/// axis): `P(u) = V + u²/(4f)·X + u·Y`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Parabola2 {
+    vertex: Point2<f64>,
+    x_dir: Vector2<f64>,
+    y_dir: Vector2<f64>,
+    focal: f64,
+}
+
+impl Parabola2 {
+    /// Builds a 2D parabola from its vertex, the focal-axis direction, and
+    /// the focal length (`gp_Parab2d` semantics: X = symmetry axis).
+    pub fn try_new(
+        vertex: Point2<f64>,
+        x_dir: Vector2<f64>,
+        focal: f64,
+    ) -> Result<Self, GeomError> {
+        let norm = x_dir.norm();
+        if !norm.is_finite() || norm <= 1e-12 {
+            return Err(GeomError::NotOrthonormal);
+        }
+        if !focal.is_finite() || focal <= 0.0 {
+            return Err(GeomError::InvalidRadius);
+        }
+        let x = x_dir / norm;
+        Ok(Self {
+            vertex,
+            x_dir: x,
+            y_dir: Vector2::new(-x.y, x.x),
+            focal,
+        })
+    }
+
+    /// Builds a 2D parabola with an explicit Y direction (`gp_Ax22d(P, X,
+    /// Y)` semantics) — the transform paths need it because a mirrored
+    /// frame's Y is the mirror of the original Y, not a fresh +90 turn.
+    pub fn try_new_with_y(
+        vertex: Point2<f64>,
+        x_dir: Vector2<f64>,
+        y_dir: Vector2<f64>,
+        focal: f64,
+    ) -> Result<Self, GeomError> {
+        let norm = x_dir.norm();
+        if !norm.is_finite() || norm <= 1e-12 {
+            return Err(GeomError::NotOrthonormal);
+        }
+        if !focal.is_finite() || focal <= 0.0 {
+            return Err(GeomError::InvalidRadius);
+        }
+        Ok(Self {
+            vertex,
+            x_dir: x_dir / norm,
+            y_dir: y_dir / y_dir.norm(),
+            focal,
+        })
+    }
+
+    /// Point at parameter `u`.
+    pub fn point(&self, u: f64) -> Point2<f64> {
+        self.vertex + (u * u / (4.0 * self.focal)) * self.x_dir + u * self.y_dir
+    }
+
+    /// The vertex (the dump "Center" field).
+    pub fn vertex(&self) -> Point2<f64> {
+        self.vertex
+    }
+
+    /// The focal length.
+    pub fn focal(&self) -> f64 {
+        self.focal
+    }
+
+    /// Focal-axis direction.
+    pub fn x_dir(&self) -> Vector2<f64> {
+        self.x_dir
+    }
+
+    /// The directrix-parallel direction.
+    pub fn y_dir(&self) -> Vector2<f64> {
+        self.y_dir
+    }
+
+    /// First derivative at `u`.
+    pub fn derivative(&self, u: f64) -> Vector2<f64> {
+        (u / (2.0 * self.focal)) * self.x_dir + self.y_dir
+    }
+
+    /// Second derivative at `u`.
+    pub fn second_derivative(&self) -> Vector2<f64> {
+        self.x_dir / (2.0 * self.focal)
+    }
+}
+
+/// A 2D hyperbola centered at `center`: `P(u) = C + R·cosh(u)·X +
+/// r·sinh(u)·Y` (main branch `u >= 0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hyperbola2 {
+    center: Point2<f64>,
+    x_dir: Vector2<f64>,
+    y_dir: Vector2<f64>,
+    major_radius: f64,
+    minor_radius: f64,
+}
+
+impl Hyperbola2 {
+    /// Builds a 2D hyperbola; `y_dir` defaults to the +90° turn.
+    pub fn try_new(
+        center: Point2<f64>,
+        x_dir: Vector2<f64>,
+        y_dir: Option<Vector2<f64>>,
+        major_radius: f64,
+        minor_radius: f64,
+    ) -> Result<Self, GeomError> {
+        if !(major_radius.is_finite() && major_radius > 0.0)
+            || !(minor_radius.is_finite() && minor_radius > 0.0)
+        {
+            return Err(GeomError::InvalidRadius);
+        }
+        let norm = x_dir.norm();
+        if !norm.is_finite() || norm <= 1e-12 {
+            return Err(GeomError::NotOrthonormal);
+        }
+        let x = x_dir / norm;
+        let y = y_dir
+            .map(|v| v / v.norm())
+            .unwrap_or(Vector2::new(-x.y, x.x));
+        Ok(Self {
+            center,
+            x_dir: x,
+            y_dir: y,
+            major_radius,
+            minor_radius,
+        })
+    }
+
+    /// Point at hyperbolic angle `u`.
+    pub fn point(&self, u: f64) -> Point2<f64> {
+        self.center
+            + self.major_radius * u.cosh() * self.x_dir
+            + self.minor_radius * u.sinh() * self.y_dir
+    }
+
+    /// The hyperbola center.
+    pub fn center(&self) -> Point2<f64> {
+        self.center
+    }
+
+    /// Transverse radius.
+    pub fn major_radius(&self) -> f64 {
+        self.major_radius
+    }
+
+    /// Conjugate radius.
+    pub fn minor_radius(&self) -> f64 {
+        self.minor_radius
+    }
+
+    /// Transverse-axis direction.
+    pub fn x_dir(&self) -> Vector2<f64> {
+        self.x_dir
+    }
+
+    /// Conjugate-axis direction.
+    pub fn y_dir(&self) -> Vector2<f64> {
+        self.y_dir
+    }
+
+    /// First derivative at `u`.
+    pub fn derivative(&self, u: f64) -> Vector2<f64> {
+        self.major_radius * u.sinh() * self.x_dir + self.minor_radius * u.cosh() * self.y_dir
+    }
+
+    /// Second derivative at `u`.
+    pub fn second_derivative(&self, u: f64) -> Vector2<f64> {
+        self.major_radius * u.cosh() * self.x_dir + self.minor_radius * u.sinh() * self.y_dir
     }
 }

@@ -16,6 +16,7 @@
 //! suites (`geometry` / `boolean`). The binary (`main.rs`) is a thin CLI
 //! over `list-commands` / `run` / `geometry` / `boolean`.
 
+pub mod anchors;
 pub mod bodies;
 pub mod booleans;
 pub mod commands;

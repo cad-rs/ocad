@@ -167,6 +167,12 @@ fn edge_traversal_length(body: &Body, use_: &EdgeUse) -> Result<f64, MeasureErro
     match &geometry.curve {
         Curve3::Line(_) => Ok((t1 - t0).abs()),
         Curve3::Circle(c) => Ok(c.radius() * (t1 - t0).abs()),
+        // Conic arc lengths are non-algebraic; the edge-level exact caliber
+        // does not host them (the DRAW carrier slice integrates numerically).
+        Curve3::Ellipse(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) => {
+            Err(MeasureError::Unsupported)
+        }
+        Curve3::Trimmed(_) | Curve3::Offset(_) => Err(MeasureError::Unsupported),
         Curve3::Spline(_) => Err(MeasureError::Unsupported),
     }
 }

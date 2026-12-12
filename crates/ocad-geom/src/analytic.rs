@@ -12,7 +12,11 @@ use crate::GeomError;
 use ocad_math::Rigid3;
 use ocad_math::deterministic::{cos, sin};
 
-fn finite_frame(x: Vector3<f64>, y: Vector3<f64>, z: Vector3<f64>) -> Result<(), GeomError> {
+pub(crate) fn finite_frame(
+    x: Vector3<f64>,
+    y: Vector3<f64>,
+    z: Vector3<f64>,
+) -> Result<(), GeomError> {
     let ok = [x, y, z].iter().all(|v| v.iter().all(|c| c.is_finite()))
         && ((x.norm() - 1.0).abs() < 1e-9
             && (y.norm() - 1.0).abs() < 1e-9
@@ -25,6 +29,33 @@ fn finite_frame(x: Vector3<f64>, y: Vector3<f64>, z: Vector3<f64>) -> Result<(),
     } else {
         Err(GeomError::NotOrthonormal)
     }
+}
+
+/// `gp_Ax2(P, V)`'s automatically computed X direction (gp_Ax2.cxx
+/// L31-L80): the coordinate axis with the SMALLEST absolute component of
+/// `V` is zeroed, and the remaining two components are arranged so the
+/// result stays orthogonal to `V` (with the larger one first).
+pub fn gp_ax2_default_x_dir(v: Vector3<f64>) -> Vector3<f64> {
+    let (a, b, c) = (v.x, v.y, v.z);
+    let (aabs, babs, cabs) = (a.abs(), b.abs(), c.abs());
+    if babs <= aabs && babs <= cabs {
+        if aabs > cabs {
+            Vector3::new(-c, 0.0, a)
+        } else {
+            Vector3::new(c, 0.0, -a)
+        }
+    } else if aabs <= babs && aabs <= cabs {
+        if babs > cabs {
+            Vector3::new(0.0, -c, b)
+        } else {
+            Vector3::new(0.0, c, -b)
+        }
+    } else if aabs > babs {
+        Vector3::new(-b, a, 0.0)
+    } else {
+        Vector3::new(a, -b, 0.0)
+    }
+    .normalize()
 }
 
 /// A straight line, parametrized by arc length from the origin point.

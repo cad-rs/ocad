@@ -503,6 +503,18 @@ fn edge_lc(curve: &Curve3) -> ocad_geomalgo::LineOrCircle<'_> {
     match curve {
         Curve3::Line(l) => ocad_geomalgo::curve_curve::LineOrCircle::Line(l),
         Curve3::Circle(c) => ocad_geomalgo::curve_curve::LineOrCircle::Circle(c),
+        // The closed-form intersection dispatch hosts lines and circles
+        // only; conic and spline edges arrive only through the DRAW
+        // carrier grids, never through the boolean operands so far.
+        Curve3::Ellipse(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) => {
+            unreachable!("conic edges not wired into the boolean dispatch")
+        }
+        // Compound carriers live in the DRAW runtime only; B-rep edges
+        // carry plain curves with ranges (STEP trimmed curves map to
+        // edge ranges, never to a TrimmedCurve payload).
+        Curve3::Trimmed(_) | Curve3::Offset(_) => {
+            unreachable!("compound carriers never ride B-rep edges")
+        }
         Curve3::Spline(_) => unreachable!("spline edges rejected at load"),
     }
 }
@@ -822,7 +834,11 @@ fn edge_face_hits(
 
 /// Parameter of a world point on an edge's curve, if within range.
 fn param_on_edge(geometry: &EdgeGeometry, p: Point3<f64>, t: &Tolerances) -> Option<f64> {
+    // Conic edges answer through the same closest-parameter walk (their
+    // parametrizations are smooth and monotone along the arc).
     let param = match &geometry.curve {
+        Curve3::Ellipse(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) => None,
+        Curve3::Trimmed(_) | Curve3::Offset(_) => None,
         Curve3::Line(line) => {
             let d = line.derivative();
             let s = (p - line.point(0.0)).dot(&d);
@@ -1714,7 +1730,12 @@ fn region_kept(
         let mid3d = match &uv_piece.curve {
             Curve3::Line(l) => l.point(mid_param),
             Curve3::Circle(c) => c.point(mid_param),
-            Curve3::Spline(_) => return Err(BoolError::Missing),
+            Curve3::Ellipse(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) => {
+                return Err(BoolError::Missing);
+            }
+            Curve3::Trimmed(_) | Curve3::Offset(_) | Curve3::Spline(_) => {
+                return Err(BoolError::Missing);
+            }
         };
         let mid = ocad_topoalgo::surface_to_uv(&geometry.surface, mid3d)
             .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()))?;

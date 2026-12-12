@@ -62,7 +62,28 @@ fn curve_to_bspline3(v: &crate::session::Carrier3) -> Result<BSplineCurve, Strin
             b,
         )?,
         Curve3::Circle(c) => circle_arc_spline(c, a + v.shift, b + v.shift),
+        Curve3::Ellipse(c) => ellipse_arc_spline(c, a + v.shift, b + v.shift),
+        Curve3::Parabola(c) => parabola_arc_spline(c, a + v.shift, b + v.shift),
+        Curve3::Hyperbola(c) => hyperbola_arc_spline(c, a + v.shift, b + v.shift),
         Curve3::Spline(s) => spline_window(s, a + v.shift, b + v.shift)?,
+        // A trimmed basis converts as its window on the basis (the same
+        // carrier-view recursion the caller already applied).
+        Curve3::Trimmed(t2) => curve_to_bspline3(&crate::session::Carrier3 {
+            curve: t2.basis.clone(),
+            domain: if t2.sense {
+                (t2.u1, t2.u2)
+            } else {
+                (t2.u2, t2.u1)
+            },
+            shift: 0.0,
+        })?,
+        // Converting an offset carrier is an APPROXIMATION in OCCT too
+        // (GeomConvert approximates the offset evaluation); the corpus
+        // slices never convert offsets, so this stays honest-unsupported
+        // until an approximate-conversion kernel slice lands.
+        Curve3::Offset(_) => {
+            return Err("convert of an offset carrier is not supported".to_string());
+        }
     };
     Ok(if forward {
         built
@@ -98,7 +119,24 @@ fn curve_to_bspline2(v: &crate::session::Carrier2) -> Result<Curve2, String> {
             .map_err(|e| format!("{e:?}"))?,
         ),
         Curve2::Circle(c) => Curve2::Spline(circle2_arc_spline(c, a + v.shift, b + v.shift)),
+        Curve2::Ellipse(c) => Curve2::Spline(ellipse_arc_spline_2d(c, a + v.shift, b + v.shift)),
+        Curve2::Parabola(c) => Curve2::Spline(parabola_arc_spline_2d(c, a + v.shift, b + v.shift)),
+        Curve2::Hyperbola(c) => {
+            Curve2::Spline(hyperbola_arc_spline_2d(c, a + v.shift, b + v.shift))
+        }
         Curve2::Spline(s) => Curve2::Spline(s.clone()),
+        Curve2::Trimmed(t2) => curve_to_bspline2(&crate::session::Carrier2 {
+            curve: t2.basis.clone(),
+            domain: if t2.sense {
+                (t2.u1, t2.u2)
+            } else {
+                (t2.u2, t2.u1)
+            },
+            shift: 0.0,
+        })?,
+        Curve2::Offset(_) => {
+            return Err("convert of an offset carrier is not supported".to_string());
+        }
     };
     Ok(if forward {
         built
@@ -207,6 +245,129 @@ fn point2_4(p: &Point2<f64>, w: f64) -> nalgebra::Vector4<f64> {
     nalgebra::Vector4::new(p.x, p.y, 0.0, w)
 }
 
+fn conic_segments(
+    a: f64,
+    b: f64,
+    max_step: f64,
+    point_at: &dyn Fn(f64) -> Point3<f64>,
+    pole_and_weight: &dyn Fn(f64, f64, f64) -> (Point3<f64>, f64),
+) -> BSplineCurve {
+    let span = b - a;
+    let segments = ((span / max_step).ceil() as usize).max(1);
+    let step = span / segments as f64;
+    let mut knots: Vec<f64> = vec![a, a, a];
+    let mut controls: Vec<nalgebra::Vector4<f64>> = vec![point4(&point_at(a), 1.0)];
+    for k in 0..segments {
+        let start = a + k as f64 * step;
+        let end = start + step;
+        let mid = start + step / 2.0;
+        let (pole, weight) = pole_and_weight(start, end, mid);
+        controls.push(point4(&pole, weight));
+        controls.push(point4(&point_at(end), 1.0));
+        if k + 1 < segments {
+            knots.push(end);
+            knots.push(end);
+        }
+    }
+    knots.extend([b, b, b]);
+    BSplineCurve::try_new(2, knots, controls).expect("conic spline is well-formed")
+}
+
+/// The 3D elliptic-arc conversion.
+fn ellipse_arc_spline(c: &ocad_geom::Ellipse3, a: f64, b: f64) -> BSplineCurve {
+    conic_segments(
+        a,
+        b,
+        std::f64::consts::FRAC_PI_2,
+        &|u| c.point(u),
+        &|start, end, mid| {
+            let half = (end - start) / 2.0;
+            let weight = ocad_math::deterministic::cos(half);
+            let pole = c.center()
+                + (c.major_radius() * ocad_math::deterministic::cos(mid) / weight) * c.x_dir()
+                + (c.minor_radius() * ocad_math::deterministic::sin(mid) / weight) * c.y_dir();
+            (pole, weight)
+        },
+    )
+}
+
+/// The 3D parabolic-arc conversion (polynomial quadratics, weight 1).
+fn parabola_arc_spline(c: &ocad_geom::Parabola3, a: f64, b: f64) -> BSplineCurve {
+    conic_segments(a, b, 1.0, &|u| c.point(u), &|start, end, _mid| {
+        let half = (end - start) / 2.0;
+        // B1 = B0 + C'(a) * h: the polynomial-quadratic middle pole.
+        let pole = c.point(start) + c.derivative(start) * half;
+        (pole, 1.0)
+    })
+}
+
+/// The 3D hyperbolic-arc conversion.
+fn hyperbola_arc_spline(c: &ocad_geom::Hyperbola3, a: f64, b: f64) -> BSplineCurve {
+    conic_segments(a, b, 1.0, &|u| c.point(u), &|start, end, mid| {
+        let half = (end - start) / 2.0;
+        let weight = half.cosh();
+        let pole = c.center()
+            + (c.major_radius() * mid.cosh() / weight) * c.x_dir()
+            + (c.minor_radius() * mid.sinh() / weight) * c.y_dir();
+        (pole, weight)
+    })
+}
+
+/// The 2D elliptic-arc conversion (z pinned to 0).
+fn ellipse_arc_spline_2d(c: &ocad_geom::Ellipse2, a: f64, b: f64) -> BSplineCurve {
+    conic_segments(
+        a,
+        b,
+        std::f64::consts::FRAC_PI_2,
+        &|u| point3_of_2(c.point(u)),
+        &|start, end, mid| {
+            let half = (end - start) / 2.0;
+            let weight = ocad_math::deterministic::cos(half);
+            let pole = c.center()
+                + (c.major_radius() * ocad_math::deterministic::cos(mid) / weight) * c.x_dir()
+                + (c.minor_radius() * ocad_math::deterministic::sin(mid) / weight) * c.y_dir();
+            (point3_of_2(pole), weight)
+        },
+    )
+}
+
+/// The 2D parabolic-arc conversion.
+fn parabola_arc_spline_2d(c: &ocad_geom::Parabola2, a: f64, b: f64) -> BSplineCurve {
+    conic_segments(
+        a,
+        b,
+        1.0,
+        &|u| point3_of_2(c.point(u)),
+        &|start, end, _mid| {
+            let half = (end - start) / 2.0;
+            let pole = c.point(start) + c.derivative(start) * half;
+            (point3_of_2(pole), 1.0)
+        },
+    )
+}
+
+/// The 2D hyperbolic-arc conversion.
+fn hyperbola_arc_spline_2d(c: &ocad_geom::Hyperbola2, a: f64, b: f64) -> BSplineCurve {
+    conic_segments(
+        a,
+        b,
+        1.0,
+        &|u| point3_of_2(c.point(u)),
+        &|start, end, mid| {
+            let half = (end - start) / 2.0;
+            let weight = half.cosh();
+            let pole = c.center()
+                + (c.major_radius() * mid.cosh() / weight) * c.x_dir()
+                + (c.minor_radius() * mid.sinh() / weight) * c.y_dir();
+            (point3_of_2(pole), weight)
+        },
+    )
+}
+
+fn point3_of_2(p: nalgebra::Point2<f64>) -> Point3<f64> {
+    Point3::new(p.x, p.y, 0.0)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -241,7 +402,26 @@ mod tests {
         assert!(max_radial < 1e-9, "max radial error {max_radial}");
         // The converted carrier integrates to the circle length exactly
         // (the spline's speed integral is parameterisation-independent).
-        let length = crate::curves::spline_length(&s, s.domain().0, s.domain().1);
+        let length = {
+            // The same numeric caliber as bounded_length: Simpson over the
+            // spline speed.
+            fn simpson(f: &dyn Fn(f64) -> f64, a: f64, b: f64, steps: usize) -> f64 {
+                let steps = steps.max(2) - steps.max(2) % 2;
+                let h = (b - a) / steps as f64;
+                let mut sum = f(a) + f(b);
+                for i in 1..steps {
+                    let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+                    sum += weight * f(a + i as f64 * h);
+                }
+                sum * h / 3.0
+            }
+            simpson(
+                &|t: f64| s.derivative(t).map(|d| d.norm()).unwrap_or(0.0),
+                s.domain().0,
+                s.domain().1,
+                512,
+            )
+        };
         assert!(
             (length - std::f64::consts::TAU).abs() < 1e-6,
             "spline length {length} vs tau"
@@ -261,7 +441,24 @@ mod tests {
             shift: 0.0,
         };
         let q = curve_to_bspline3(&carrier_q).unwrap();
-        let lq = crate::curves::spline_length(&q, q.domain().0, q.domain().1);
+        let lq = {
+            fn simpson(f: &dyn Fn(f64) -> f64, a: f64, b: f64, steps: usize) -> f64 {
+                let steps = steps.max(2) - steps.max(2) % 2;
+                let h = (b - a) / steps as f64;
+                let mut sum = f(a) + f(b);
+                for i in 1..steps {
+                    let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+                    sum += weight * f(a + i as f64 * h);
+                }
+                sum * h / 3.0
+            }
+            simpson(
+                &|t: f64| q.derivative(t).map(|d| d.norm()).unwrap_or(0.0),
+                q.domain().0,
+                q.domain().1,
+                512,
+            )
+        };
         assert!(
             (lq - std::f64::consts::FRAC_PI_2).abs() < 1e-6,
             "quarter length {lq}"

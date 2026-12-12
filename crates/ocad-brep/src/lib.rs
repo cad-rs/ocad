@@ -16,15 +16,52 @@ use ocad_geom::{BSplineCurve, BSplineSurface, Circle3, Line3};
 use ocad_topo::{EdgeId, FaceId, ShellId, SolidId, Topology, VertexId};
 
 /// The curve carried by one edge, in its own parametrization: [`Line3`] by
-/// arc length, [`Circle3`] by angle, splines by knot parameter.
+/// arc length, [`Circle3`] by angle, the conics by their own angles
+/// (eccentric / focal form / hyperbolic), splines by knot parameter.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Curve3 {
     /// Straight segment.
     Line(Line3),
     /// Circular arc or full circle.
     Circle(Circle3),
+    /// Elliptic arc or full ellipse.
+    Ellipse(ocad_geom::Ellipse3),
+    /// Parabolic arc.
+    Parabola(ocad_geom::Parabola3),
+    /// Hyperbolic arc.
+    Hyperbola(ocad_geom::Hyperbola3),
     /// (Rational) B-spline, clamped.
     Spline(BSplineCurve),
+    /// Trimmed carrier: the window (u1, u2) in BASIS parameters — OCCT's
+    /// Geom_TrimmedCurve does NOT re-base (FirstParameter() returns uTrim1,
+    /// Geom_TrimmedCurve.cxx L255-L268). sense=false is the reversed
+    /// traversal (OCCT's SetTrim U1>U2 -> Reverse, L78-L84): points stay,
+    /// derivatives flip sign.
+    Trimmed(Box<TrimmedCurve3>),
+    /// Offset carrier: basis shifted by `distance` along the normal defined
+    /// by a reference direction (Geom_OffsetCurve).
+    Offset(Box<OffsetCurve3>),
+}
+
+/// The trimmed-curve carrier payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrimmedCurve3 {
+    pub basis: Curve3,
+    pub u1: f64,
+    pub u2: f64,
+    /// true = the traversal runs u1 -> u2; false = reversed (derivatives
+    /// flip sign, points unchanged).
+    pub sense: bool,
+}
+
+/// The offset-curve carrier payload: `P(u) = B(u) + d * (T x D)/|T x D|`
+/// with `T` the basis first derivative and `D` the reference direction
+/// (Geom_OffsetCurveUtils.pxx L48-L62).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffsetCurve3 {
+    pub basis: Curve3,
+    pub distance: f64,
+    pub ref_dir: nalgebra::Vector3<f64>,
 }
 
 impl Curve3 {
@@ -33,7 +70,12 @@ impl Curve3 {
         match self {
             Curve3::Line(c) => Ok(c.point(t)),
             Curve3::Circle(c) => Ok(c.point(t)),
+            Curve3::Ellipse(c) => Ok(c.point(t)),
+            Curve3::Parabola(c) => Ok(c.point(t)),
+            Curve3::Hyperbola(c) => Ok(c.point(t)),
             Curve3::Spline(c) => c.point(t).map_err(|_| GeomError::Evaluation),
+            Curve3::Trimmed(t2) => t2.basis.point(t),
+            Curve3::Offset(o) => Ok(offset3_point(&o.basis, t, o.distance, o.ref_dir)),
         }
     }
 
@@ -42,7 +84,23 @@ impl Curve3 {
         match self {
             Curve3::Line(c) => Ok(c.derivative()),
             Curve3::Circle(c) => Ok(c.derivative(t)),
+            Curve3::Ellipse(c) => Ok(c.derivative(t)),
+            Curve3::Parabola(c) => Ok(c.derivative(t)),
+            Curve3::Hyperbola(c) => Ok(c.derivative(t)),
             Curve3::Spline(c) => c.derivative(t).map_err(|_| GeomError::Evaluation),
+            Curve3::Trimmed(t2) => {
+                let d = t2.basis.derivative(t)?;
+                Ok(if t2.sense { d } else { -d })
+            }
+            Curve3::Offset(o) => {
+                // Centered difference of the offset evaluation: the carrier
+                // grids consume the offset through length (speed) and iso
+                // extraction, both computed from point evaluation.
+                let h = 1e-7;
+                let minus = offset3_point(&o.basis, t - h, o.distance, o.ref_dir);
+                let plus = offset3_point(&o.basis, t + h, o.distance, o.ref_dir);
+                Ok((plus - minus) / (2.0 * h))
+            }
         }
     }
 
@@ -51,16 +109,38 @@ impl Curve3 {
         match self {
             Curve3::Line(c) => Ok(c.second_derivative()),
             Curve3::Circle(c) => Ok(c.second_derivative(t)),
+            Curve3::Ellipse(c) => Ok(c.second_derivative(t)),
+            Curve3::Parabola(c) => Ok(c.second_derivative()),
+            Curve3::Hyperbola(c) => Ok(c.second_derivative(t)),
             Curve3::Spline(c) => c.second_derivative(t).map_err(|_| GeomError::Evaluation),
+            Curve3::Trimmed(t2) => t2.basis.second_derivative(t),
+            Curve3::Offset(_) => {
+                // Second derivative rides on the same centered-difference
+                // convention as the first (see the Offset arm above).
+                let h = 1e-6;
+                let o = match self {
+                    Curve3::Offset(o) => o.as_ref(),
+                    _ => unreachable!(),
+                };
+                let minus = offset3_point(&o.basis, t - h, o.distance, o.ref_dir);
+                let plus = offset3_point(&o.basis, t + h, o.distance, o.ref_dir);
+                let p = offset3_point(&o.basis, t, o.distance, o.ref_dir);
+                Ok((plus.coords - 2.0 * p.coords + minus.coords) / (h * h))
+            }
         }
     }
 
-    /// The natural parameter domain: unbounded for lines, one turn for
-    /// circles, the knot span for splines.
+    /// The natural parameter domain: unbounded for lines, parabolas and
+    /// hyperbolas; one turn for circles and ellipses; the knot span for
+    /// splines.
     pub fn domain(&self) -> (f64, f64) {
         match self {
-            Curve3::Line(_) => (f64::NEG_INFINITY, f64::INFINITY),
-            Curve3::Circle(_) => (0.0, std::f64::consts::TAU),
+            Curve3::Line(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) => {
+                (f64::NEG_INFINITY, f64::INFINITY)
+            }
+            Curve3::Circle(_) | Curve3::Ellipse(_) => (0.0, std::f64::consts::TAU),
+            Curve3::Trimmed(t2) => (t2.u1, t2.u2),
+            Curve3::Offset(o) => o.basis.domain(),
             Curve3::Spline(c) => c.domain(),
         }
     }
@@ -70,9 +150,44 @@ impl Curve3 {
         match self {
             Curve3::Line(c) => Curve3::Line(c.transformed(t)),
             Curve3::Circle(c) => Curve3::Circle(c.transformed(t)),
+            Curve3::Ellipse(c) => Curve3::Ellipse(c.transformed(t)),
+            Curve3::Parabola(c) => Curve3::Parabola(c.transformed(t)),
+            Curve3::Hyperbola(c) => Curve3::Hyperbola(c.transformed(t)),
             Curve3::Spline(c) => Curve3::Spline(c.transformed(t)),
+            Curve3::Trimmed(t2) => Curve3::Trimmed(Box::new(TrimmedCurve3 {
+                basis: t2.basis.transformed(t),
+                u1: t2.u1,
+                u2: t2.u2,
+                sense: t2.sense,
+            })),
+            // A rigid transform has scale factor 1, so the offset value
+            // carries through unchanged (OCCT: offsetValue *= |scale|).
+            Curve3::Offset(o) => Curve3::Offset(Box::new(OffsetCurve3 {
+                basis: o.basis.transformed(t),
+                distance: o.distance,
+                ref_dir: t.apply_vector(o.ref_dir),
+            })),
         }
     }
+}
+
+/// The 3D offset evaluation (Geom_OffsetCurveUtils.pxx L48-L62):
+/// `P(u) = B(u) + (T x D) * d / |T x D|` with `T` the basis first
+/// derivative at `u` and `D` the reference direction.
+pub fn offset3_point(
+    basis: &Curve3,
+    u: f64,
+    distance: f64,
+    ref_dir: nalgebra::Vector3<f64>,
+) -> Point3<f64> {
+    let p = basis.point(u).unwrap_or_default();
+    let t_dir = basis.derivative(u).unwrap_or_default();
+    let n = t_dir.cross(&ref_dir);
+    let r = n.norm();
+    if r <= 1e-12 {
+        return p;
+    }
+    p + n * (distance / r)
 }
 
 /// The surface carried by one face. The five analytic variants are kept
@@ -325,4 +440,83 @@ pub struct Parts<'a> {
     pub edges: &'a [EdgeGeometry],
     /// Face geometry.
     pub faces: &'a [FaceGeometry],
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod compound_tests {
+    use super::*;
+    use nalgebra::{Point3, Vector3};
+    use ocad_geom::{Circle3, Line3, TrimmedCurve2};
+
+    /// TrimmedCurve3: the window stays in basis parameters; sense=false
+    /// flips the derivative sign only (Geom_TrimmedCurve.cxx L255-L268).
+    #[test]
+    fn trimmed_window_and_reversal() {
+        let line = Line3::try_new(Point3::origin(), Vector3::new(1.0, 0.0, 0.0)).unwrap();
+        let t = Curve3::Trimmed(Box::new(TrimmedCurve3 {
+            basis: Curve3::Line(line.clone()),
+            u1: 2.0,
+            u2: 7.0,
+            sense: true,
+        }));
+        assert_eq!(t.domain(), (2.0, 7.0));
+        assert_eq!(t.point(4.0), Ok(Point3::new(4.0, 0.0, 0.0)));
+        assert_eq!(t.derivative(4.0), Ok(Vector3::new(1.0, 0.0, 0.0)));
+        let reversed = Curve3::Trimmed(Box::new(TrimmedCurve3 {
+            basis: Curve3::Line(line),
+            u1: 7.0,
+            u2: 2.0,
+            sense: false,
+        }));
+        assert_eq!(reversed.point(4.0), Ok(Point3::new(4.0, 0.0, 0.0)));
+        assert_eq!(reversed.derivative(4.0), Ok(Vector3::new(-1.0, 0.0, 0.0)));
+    }
+
+    /// OffsetCurve3: P(u) = B(u) + (T x D) * d / |T x D| (Geom_OffsetCurveUtils.pxx
+    /// L48-L62). A +Z line with reference +X offsets toward +Y.
+    #[test]
+    fn offset_point_formula() {
+        let line =
+            Curve3::Line(Line3::try_new(Point3::origin(), Vector3::new(0.0, 0.0, 1.0)).unwrap());
+        let o = Curve3::Offset(Box::new(OffsetCurve3 {
+            basis: line,
+            distance: 5.0,
+            ref_dir: Vector3::new(1.0, 0.0, 0.0),
+        }));
+        let p = o.point(3.0);
+        assert_eq!(p, Ok(Point3::new(0.0, 5.0, 3.0)));
+        // The offset carrier's domain follows its basis (a line: unbounded).
+        assert_eq!(o.domain().1, f64::INFINITY);
+        // Rigid transform: the offset value carries through unchanged
+        // (scale factor 1).
+        let moved = o.transformed(&ocad_math::Rigid3::new(
+            nalgebra::Matrix3::identity(),
+            Vector3::new(1.0, 2.0, 3.0),
+        ));
+        assert_eq!(moved.point(3.0), Ok(Point3::new(1.0, 7.0, 6.0)));
+        let _ = Circle3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+    }
+
+    /// 2D trimmed twin: same window semantics through the carrier enum.
+    #[test]
+    fn trimmed2_dispatch() {
+        use ocad_geom::Line2;
+        let line =
+            Line2::try_new(nalgebra::Point2::origin(), nalgebra::Vector2::new(1.0, 0.0)).unwrap();
+        let t = ocad_geom::Curve2::Trimmed(Box::new(TrimmedCurve2 {
+            basis: ocad_geom::Curve2::Line(line),
+            u1: 1.0,
+            u2: 4.0,
+            sense: true,
+        }));
+        assert_eq!(t.point(2.0), nalgebra::Point2::new(2.0, 0.0));
+        let _ = t.second_derivative(2.0);
+    }
 }

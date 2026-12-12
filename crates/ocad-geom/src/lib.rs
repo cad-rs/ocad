@@ -6,13 +6,18 @@
 //! See docs/requirements.md for the responsibilities of this crate.
 
 pub mod analytic;
+pub mod conics;
 pub mod curves2d;
 pub mod error;
 pub mod spline;
 
+pub use analytic::gp_ax2_default_x_dir;
 pub use analytic::{
     AnalyticSurface, Circle3, Cone, Cylinder, Line3, Plane, Sphere, SurfacePoint, Torus,
 };
-pub use curves2d::{Circle2, Curve2, Line2};
+pub use conics::{Ellipse3, Hyperbola3, Parabola3};
+pub use curves2d::{
+    Circle2, Curve2, Ellipse2, Hyperbola2, Line2, OffsetCurve2, Parabola2, TrimmedCurve2,
+};
 pub use error::GeomError;
 pub use spline::{BSplineCurve, BSplineSurface};

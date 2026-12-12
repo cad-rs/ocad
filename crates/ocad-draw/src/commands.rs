@@ -1,20 +1,24 @@
 //! Batch 0 command surface: `box` and `nbshapes` (each a port of its OCCT
 //! DRAW implementation over the ocad kernel) plus the variable plumbing
-//! (`dset`/`dval`/`isdraw`/`protect`) and the no-op whitelist.
+//! (`dset`/`dval`/`isdraw`/`protect`/`copy`/`renamevar`) and the no-op
+//! whitelist.
 //!
 //! Handlers receive the argument vector WITHOUT the command word (so
 //! `args[0]` is OCCT's `a[1]`) and return the Tcl result text. An
 //! `Err(String)` is the DRAW failure path (`return 1`), which the prelude
 //! raises as a Tcl error so `catch` behaves as it does under DRAWEXE.
 
-use ocad_brep::Body;
+use nalgebra::Point3;
+use ocad_brep::{Body, Curve3, Surface};
+use ocad_build::BodyBuilder;
+use ocad_topo::Loop;
 
-use crate::bodies::box_body;
+use crate::bodies::{box_body, t};
 use crate::session::{Session, draw_real};
 
 // ---------------------------------------------------------------------------
 // box — OCCT src/Draw/TKTopTest/BRepTest/BRepTest_PrimitiveCommands.cxx
-// L38-L186, the two plain numeric forms (the corpus's box-on-box slice).
+// L38-L186, the numeric forms plus the 0031336 zero-extent previews.
 // ---------------------------------------------------------------------------
 
 pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String> {
@@ -23,15 +27,16 @@ pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String>
     }
     let name = &args[0];
 
-    // OCCT L50-L126: the flag scan (-min/-max/-size pairs, the preview
+    // OCCT L50-L126: the flag scan (-min/-max/-size triples, the preview
     // toggle) around the consecutive numeric forms (exactly 6 = origin +
     // sizes, exactly 3 = sizes at the origin). The preview form builds the
-    // same complete box (OCCT 0031336 made BRepPreviewAPI_MakeBox produce a
-    // full planar box, which is what the preview grid's checknbshapes
+    // same complete box (OCCT 0031336 made BRepPreviewAPI_MakeBox produce
+    // a full planar box, which is what the preview grid's checknbshapes
     // asserts on).
     let mut origin = [0.0f64; 3];
     let mut sizes = [0.0f64; 3];
     let mut numeric_origin = false;
+    let mut preview_flag = false;
     let mut i = 1usize;
     while i < args.len() {
         let flag = args[i].to_lowercase();
@@ -60,11 +65,13 @@ pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String>
                 *slot = given[k].abs();
             }
             i += 4;
-        } else if flag == "-preview" || flag == "-dir" || flag == "-xdir" {
-            // The preview toggle carries no payload; the axis-form box
-            // (-dir/-xdir) is not wired yet and errors below through the
-            // numeric-form check.
-            i += if flag == "-preview" { 1 } else { 4 };
+        } else if flag == "-preview" {
+            preview_flag = true;
+            i += 1;
+        } else if flag == "-dir" || flag == "-xdir" {
+            // The axis-form box is not wired yet and errors below through
+            // the numeric-form check.
+            i += 4;
         } else {
             // The numeric scan: consume consecutive numbers, require 6 or 3.
             let mut count = 0usize;
@@ -90,11 +97,22 @@ pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String>
         }
     }
     let _ = numeric_origin;
-    // The degenerate previews (edge / vertex / rectangle) need low-dimension
-    // shapes the kernel does not host; refuse structurally instead of
-    // panicking on a zero-length edge direction.
-    if sizes.iter().any(|&s| s <= 0.0) {
-        return Err("degenerate box: a size is not positive".to_string());
+    // OCCT 0031336: a `-preview` box with zero extents creates the
+    // lower-dimension shape the extents span — all zero: a vertex; one
+    // extent: an edge; two: a planar rectangle. The DRAWEXE ground truth
+    // stores the drawable (isdraw = 1) with the reduced shape.
+    let zero_count = sizes.iter().filter(|&&s| s <= 0.0).count();
+    if zero_count > 0 {
+        if !preview_flag {
+            return Err("degenerate box: a size is not positive".to_string());
+        }
+        let body = match zero_count {
+            3 => vertex_body(origin, &t()),
+            2 => edge_body(origin, sizes, &t()),
+            _ => rectangle_body(origin, sizes, &t()),
+        };
+        session.set_shape(name, body);
+        return Ok(String::new());
     }
     let lo = origin;
     let hi = [
@@ -135,7 +153,6 @@ pub fn dset(session: &mut Session, args: &[String]) -> Result<String, String> {
 
 // ---------------------------------------------------------------------------
 // dval — OCCT src/Draw/TKDraw/Draw/Draw_VariableCommands.cxx L444-L455
-// (`value`, registered as "dval" at L1437)
 // ---------------------------------------------------------------------------
 
 /// DRAW scripts read a numeric variable back by NAME (`[dval x1]`), because
@@ -165,8 +182,8 @@ pub fn isdraw(session: &mut Session, args: &[String]) -> Result<String, String> 
 }
 
 // ---------------------------------------------------------------------------
-// protect — Draw_VariableCommands.cxx L380-L397 (the corpus begin scripts
-// mark `SCALE`; the unset path and `dall` consult the mark)
+// protect / isprot — Draw_VariableCommands.cxx L380-L397 / L656-L675 (the
+// corpus begin scripts mark `SCALE`; the unset path consults the mark)
 // ---------------------------------------------------------------------------
 
 /// OCCT `protect name ...`: only names that resolve to a drawable are
@@ -241,12 +258,23 @@ fn move_family(session: &mut Session, args: &[String], mode: MoveMode) -> Result
 // ---------------------------------------------------------------------------
 
 /// OCCT DRAW registers these as pure display or session-environment commands
-/// (the corpus `checkview` legs reach `smallview`/`fit`/`xwd`/... through
-/// OCCT's own StandardViews.tcl procs). They have no kernel effect, so the
-/// runtime accepts them as no-ops: a corpus case's display calls exercise
-/// the geometry instead of aborting the run on an unimplemented viewer. No
+/// (the corpus `checkview` legs reach `smallview`/`fit`/... through OCCT's
+/// own StandardViews.tcl procs). They have no kernel effect, so the runtime
+/// accepts them as no-ops: a corpus case's display calls exercise the
+/// geometry instead of aborting the run on an unimplemented viewer. No
 /// value is ever invented.
 pub fn noop(_session: &mut Session, _args: &[String]) -> Result<String, String> {
+    Ok(String::new())
+}
+
+/// `checkview` with no viewer: the screenshot arm errors with OCCT's own
+/// headless text (DRAWEXE-8.0.2 without a display: "View 1 doesn't
+/// exists!"), so viewer-dependent cases classify as environment-skipped
+/// instead of silently passing or failing.
+pub fn checkview_headless(_session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.iter().any(|a| a == "-screenshot") {
+        return Err("View 1 doesn't exists!".to_string());
+    }
     Ok(String::new())
 }
 
@@ -275,7 +303,7 @@ pub fn nbshapes(session: &mut Session, args: &[String]) -> Result<String, String
 /// The sub-shape census of one ocad body in the `TopAbs_ShapeEnum` order
 /// VERTEX, EDGE, WIRE, FACE, SHELL, SOLID, COMPSOLID, COMPOUND. WIRE counts
 /// per-face loops (the per-face boundary chains a B-rep wire is).
-fn extent_counts(body: &Body) -> [usize; 8] {
+pub fn extent_counts(body: &Body) -> [usize; 8] {
     let topo = body.topo();
     let mut wires = 0usize;
     for i in 0..topo.len_faces() {
@@ -320,7 +348,123 @@ pub fn push_extent(out: &mut String, counts: &[usize; 8]) {
     out.push('\n');
 }
 
+// ---------------------------------------------------------------------------
+// zero-extent box previews — OCCT 0031336
+// ---------------------------------------------------------------------------
+
+/// A single-vertex body (box preview with all extents zero). No
+/// tolerance-relevant geometry is created, hence the unused parameter.
+fn vertex_body(lo: [f64; 3], _t: &ocad_math::Tolerances) -> Body {
+    let mut b = BodyBuilder::new();
+    b.add_vertex(Point3::new(lo[0], lo[1], lo[2]));
+    b.build()
+}
+
+/// A straight-edge body (box preview with exactly one extent).
+fn edge_body(origin: [f64; 3], sizes: [f64; 3], t: &ocad_math::Tolerances) -> Body {
+    let axis = sizes
+        .iter()
+        .position(|&s| s > 0.0)
+        .expect("one extent is positive");
+    let mut dir = [0.0f64; 3];
+    dir[axis] = 1.0;
+    let mut b = BodyBuilder::new();
+    let v0 = b.add_vertex(Point3::new(origin[0], origin[1], origin[2]));
+    let v1 = b.add_vertex(Point3::new(
+        origin[0] + sizes[0],
+        origin[1] + sizes[1],
+        origin[2] + sizes[2],
+    ));
+    b.add_edge(
+        Curve3::Line(
+            ocad_geom::Line3::try_new(
+                Point3::new(origin[0], origin[1], origin[2]),
+                nalgebra::Vector3::new(dir[0], dir[1], dir[2]),
+            )
+            .expect("axis direction"),
+        ),
+        (0.0, sizes[axis]),
+        v0,
+        v1,
+        t,
+    )
+    .expect("preview edge");
+    b.build()
+}
+
+/// A planar-rectangle body (box preview with exactly two extents): four
+/// vertices, four edges, one planar face, no shell or solid.
+fn rectangle_body(origin: [f64; 3], sizes: [f64; 3], t: &ocad_math::Tolerances) -> Body {
+    let free: Vec<usize> = (0..3).filter(|&k| sizes[k] > 0.0).collect();
+    let (k0, k1) = (free[0], free[1]);
+    let normal_axis = 3 - k0 - k1;
+    let corner = |a: f64, b: f64| {
+        let mut p = origin;
+        p[k0] += a;
+        p[k1] += b;
+        Point3::new(p[0], p[1], p[2])
+    };
+    let mut b = BodyBuilder::new();
+    let corners = [
+        corner(0.0, 0.0),
+        corner(sizes[k0], 0.0),
+        corner(sizes[k0], sizes[k1]),
+        corner(0.0, sizes[k1]),
+    ];
+    let vs: Vec<_> = corners.iter().map(|c| b.add_vertex(*c)).collect();
+    let mut edges = Vec::new();
+    for pair in [(0usize, 1usize), (1, 2), (2, 3), (3, 0)] {
+        let (a, c) = (corners[pair.0], corners[pair.1]);
+        let dv = c - a;
+        let len = dv.norm();
+        let e = b
+            .add_edge(
+                Curve3::Line(ocad_geom::Line3::try_new(a, dv / len).expect("unit")),
+                (0.0, len),
+                vs[pair.0],
+                vs[pair.1],
+                t,
+            )
+            .expect("preview edge");
+        edges.push((pair.0, pair.1, e));
+    }
+    let mut uses = Vec::new();
+    for pair in [(0usize, 1usize), (1, 2), (2, 3), (3, 0)] {
+        let hit = edges
+            .iter()
+            .find(|(x, y, _)| (*x == pair.0 && *y == pair.1) || (*x == pair.1 && *y == pair.0));
+        let (e, fwd) = match hit {
+            Some((x, _y, e)) => (*e, *x == pair.0),
+            _ => unreachable!("rectangle edge"),
+        };
+        uses.push(ocad_topo::EdgeUse {
+            edge: e,
+            forward: fwd,
+        });
+    }
+    let u = (corners[1] - corners[0]).normalize();
+    let w = (corners[3] - corners[0]).normalize();
+    let n_out = match (k0, k1) {
+        (0, 1) | (1, 2) => {
+            let mut n = [0.0f64; 3];
+            n[normal_axis] = 1.0;
+            nalgebra::Vector3::new(n[0], n[1], n[2])
+        }
+        _ => {
+            let mut n = [0.0f64; 3];
+            n[normal_axis] = -1.0;
+            nalgebra::Vector3::new(n[0], n[1], n[2])
+        }
+    };
+    let sense = u.cross(&w).dot(&n_out) > 0.0;
+    let frame = ocad_geom::Plane::try_new(corners[0], u, w).expect("planar preview");
+    b.add_face(Surface::Plane(frame), sense, vec![Loop { uses }], t)
+        .expect("preview face");
+    b.build()
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -413,5 +557,98 @@ mod tests {
         assert!(!s.erase_var("pinf"));
         dset(&mut s, &["tmp".into(), "1".into()]).unwrap();
         assert!(s.erase_var("tmp"));
+    }
+
+    /// OCCT 0031336 previews: zero extents create the matching
+    /// lower-dimension shape (DRAWEXE ground truth: isdraw = 1 with the
+    /// reduced census).
+    #[test]
+    fn box_preview_zero_extents_stores_a_vertex() {
+        let mut s = Session::new();
+        box_cmd(
+            &mut s,
+            &[
+                "vertex1".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "-preview".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(isdraw(&mut s, &["vertex1".to_string()]).unwrap(), "1");
+        let text = nbshapes(&mut s, &["vertex1".to_string()]).unwrap();
+        assert!(text.contains(" VERTEX    : 1"), "{text}");
+        assert!(text.contains(" FACE      : 0"), "{text}");
+    }
+
+    #[test]
+    fn box_preview_one_extent_stores_an_edge() {
+        let mut s = Session::new();
+        box_cmd(
+            &mut s,
+            &[
+                "edge1".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "10".into(),
+                "0".into(),
+                "0".into(),
+                "-preview".into(),
+            ],
+        )
+        .unwrap();
+        let text = nbshapes(&mut s, &["edge1".to_string()]).unwrap();
+        assert!(text.contains(" VERTEX    : 2"), "{text}");
+        assert!(text.contains(" EDGE      : 1"), "{text}");
+    }
+
+    #[test]
+    fn box_preview_two_extents_store_a_rectangle() {
+        let mut s = Session::new();
+        box_cmd(
+            &mut s,
+            &[
+                "rect1".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "20".into(),
+                "10".into(),
+                "0".into(),
+                "-preview".into(),
+            ],
+        )
+        .unwrap();
+        let text = nbshapes(&mut s, &["rect1".to_string()]).unwrap();
+        assert!(text.contains(" VERTEX    : 4"), "{text}");
+        assert!(text.contains(" EDGE      : 4"), "{text}");
+        assert!(text.contains(" FACE      : 1"), "{text}");
+        assert!(text.contains(" SOLID     : 0"), "{text}");
+    }
+
+    /// Without `-preview` a zero extent stays a hard error (the full-solid
+    /// contract refuses it), DRAWEXE parity.
+    #[test]
+    fn box_without_preview_refuses_zero_extents() {
+        let mut s = Session::new();
+        let err = box_cmd(
+            &mut s,
+            &[
+                "b".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "10".into(),
+                "0".into(),
+                "0".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("not positive"), "{err}");
     }
 }

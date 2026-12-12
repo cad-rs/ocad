@@ -52,7 +52,6 @@ pub struct Registry {
 /// corpus slices so far, so a no-op never invents a verdict.
 const NOOP_COMMANDS: &[&str] = &[
     "smallview",
-    "checkview",
     "delete",
     "view",
     "don",
@@ -273,6 +272,60 @@ impl Registry {
                     name: "convert",
                     bind: Some(Bind::Arg),
                     handler: convert::convert,
+                },
+                Command {
+                    name: "ellipse",
+                    bind: Some(Bind::Arg),
+                    handler: curves::ellipse,
+                },
+                Command {
+                    name: "parabola",
+                    bind: Some(Bind::Arg),
+                    handler: curves::parabola,
+                },
+                Command {
+                    name: "hyperbola",
+                    bind: Some(Bind::Arg),
+                    handler: curves::hyperbola,
+                },
+                Command {
+                    name: "2dtranslate",
+                    bind: None,
+                    handler: curves::translate2d,
+                },
+                Command {
+                    name: "2drotate",
+                    bind: None,
+                    handler: curves::rotate2d,
+                },
+                Command {
+                    name: "2dpmirror",
+                    bind: None,
+                    handler: curves::pmirror2d,
+                },
+                Command {
+                    name: "2dlmirror",
+                    bind: None,
+                    handler: curves::lmirror2d,
+                },
+                Command {
+                    name: "2dpscale",
+                    bind: None,
+                    handler: curves::pscale2d,
+                },
+                Command {
+                    name: "offset",
+                    bind: Some(Bind::Arg),
+                    handler: curves::offset,
+                },
+                // `checkview` without a viewer: DRAWEXE headless errors with
+                // its own "View 1 doesn't exists!" at the screenshot arm —
+                // our runtime carries no viewer either, so the same error
+                // keeps viewer-dependent cases honestly environment-skipped.
+                Command {
+                    name: "checkview",
+                    bind: None,
+                    handler: commands::checkview_headless,
                 },
                 Command {
                     name: "copy",

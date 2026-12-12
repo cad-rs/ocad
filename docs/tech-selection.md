@@ -261,3 +261,36 @@
 22. ❓ 布尔退化切片的时点与策略: 精确共面接触与共轴等径 (装配体的真实形态) 当前显式报 Degenerate 拒绝; 参照候选的对策分档: OCCT 用容差传播 + 重复求交, cadrs 在 1e-5/1e-4 处重试, Workpiece 在 4/16/64 倍容差处重试、仍不行即 Refuse (拒绝也是结果), SolveSpace 只报失败不重试. 本内核倾向 Workpiece 的"拒绝带原因 + 有限次容差重试", 与 TL-02 的操作级覆盖一致, M2 布尔收口 (WP2.5) 时定.
 23. ❓ uv 参数域的周期 seam 处理 (WP0.5 发现): 圆柱面跨越 u=0/2π 缝的面, 其 uv 展开与点在域内查询需要逐面一致的 frame 选择 (本片用"面内第一条圆弧中点"作基准), 一般曲面 (球/环/样条) 归 M2 求交核心 (WP2.3) 统一定.
 24. ❓ 布尔流水线的中间态可观测性: 本片的调试依赖临时 eprintln/错误串携带诊断; 参照 rcad-pro 的 StageSnapshot (builder 各阶段快照 + 消费器) 与 OCCT 的 DS 可转储, M1 拉伸片定"阶段快照 trait + 测试消费器"的正式形态.
+
+## 11. DRAW 曲线/曲面载体运行时的裁剪与偏移设计 (2026-12-12, WP0.5)
+
+geometry 语料全绿所需的裁剪/偏移能力, 语义全部对拍 OCCT 源码 (含本机 DRAWEXE-8.0.2 实测):
+
+- **载体表示**: 裁剪/偏移是"复合载体"——基载体 + 窗口/偏移量, 递归组合 (裁剪(偏移(样条))).
+  归属 ocad-geom 新模块 `compound.rs`, 并作为 `Curve3`/`Surface` 枚举变体
+  (`Trimmed`/`Offset`, `Box` 装基载体). 布尔/测量等 B-rep 消费者不承载复合载体
+  (STEP 的裁剪走 edge range, 不走 TrimmedCurve), match 臂 = 不可达/不支持并注明.
+- **TrimmedCurve 语义** (Geom_TrimmedCurve.cxx L255-L268): 不重基——FirstParameter()=
+  uTrim1, 即窗口就是基参数. 反向 (U1>U2, sense=false): OCCT 直接 Reverse() 基线
+  (L78-L84)——载体层等价实现 = 反向窗口求值时导数取负 (长度/转换不受影响).
+  dump: `Trimmed curve\nParameters : u1 u2\nBasis curve :\n<递归>` (GeomTools_CurveSet.cxx L530-L553).
+- **OffsetCurve2 语义** (Geom2d_OffsetCurveUtils.pxx L44-L54): 法向 N=(T.y, −T.x)
+  (切向顺时针旋转, 对 CCW 圆为**外**法向), P(u)=B(u)+d·N. DRAWEXE-8.0.2 实测锚点:
+  `circle c -40 0 1 0 20; offset r c 10` → r=30, length=188.49555921538757.
+- **OffsetCurve3**: `offset name basis dist dx dy dz` (GeomliteTest_SurfaceCommands.cxx
+  L1055-L1105), 带参考方向.
+- **复合载体的变换** (Geom2d_OffsetCurve.cxx L414-L419): `offsetValue *= |scale|`
+  不变号——反射翻转基线手性后, 同一 offset 值从外偏变内偏. DRAWEXE 实测锚点:
+  B1 案例链 offset(+10) → 2dlmirror → length=62.831853071795862 (r30→镜像→内偏10→r10).
+- **OffsetSurface**: S(u,v)+d·unit(N), N=du×dv 单位化. iso 提取 (uiso/viso) 对
+  OffsetSurface = 基面 iso 曲线的偏移曲线 (参考方向用基面在该 iso 上的法向约定,
+  与 OCCT Geom_OffsetSurface::VIso/UISo 同构).
+- **曲面 dump 字段** (GeomTools_SurfaceSet.cxx): Plane=Origin/Axis/XAxis/YAxis;
+  RectangularTrimmedSurface=Parameters(u1 u2 v1 v2)+BasisSurface 递归 (L690);
+  OffsetSurface=Offset+BasisSurface 递归 (L719).
+- **升阶实现取舍**: incdeg/incudeg/incvdeg 用"结点全段化 (Boehm 插入到重数 d) +
+  Bezier 升阶 (闭式) + 保持结点向量"——与 OCCT 的 A5.9 同曲线不同极点布局
+  (内部结点重数 d 而非 d+1), checklength 类判决只读长度故无差异; 差异记录于此.
+- **DRAWEXE 对拍配方** (TS-43 的工具知识): `CSF_OCCTResourcePath=<OCCT>/resources
+  DRAWEXE-8.0.2 -f script.tcl`, 脚本首行 `pload TOPTEST`; 语料判决以
+  `checklength/checkdump` 的文本正则为准.

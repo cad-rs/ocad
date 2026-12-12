@@ -187,44 +187,49 @@ pub fn length(session: &mut Session, args: &[String]) -> Result<String, String> 
 /// arc-length parameter exactly, circles `r * sweep`, splines numerically.
 fn bounded_length(v: &crate::session::Carrier3) -> Result<f64, String> {
     let (u0, u1) = v.domain;
-    match (&v.curve, v.shift) {
-        (Curve3::Line(_), 0.0) => {
-            // The natural domain of a bare line carrier is unbounded;
-            // OCCT's abscissa engine raises the same way.
-            Err("length of an unbounded line".to_string())
-        }
-        (Curve3::Line(_), _) => Ok((u1 - u0).abs()),
-        (Curve3::Circle(c), _) => Ok(c.radius() * (u1 - u0).abs()),
-        (Curve3::Spline(s), shift) => Ok(spline_length(s, u0 + shift, u1 + shift)),
+    // An OPEN carrier over its natural (unbounded) domain has no finite
+    // length; the trimmed window does.
+    if v.shift == 0.0 && !u0.is_finite() {
+        return Err("length of an unbounded carrier".to_string());
+    }
+    let (from, to) = (u0 + v.shift, u1 + v.shift);
+    match &v.curve {
+        // Analytic calibers: closed forms where the arc length is exact.
+        Curve3::Line(_) => Ok((u1 - u0).abs()),
+        Curve3::Circle(c) => Ok(c.radius() * (u1 - u0).abs()),
+        // Everything else (conics, splines, trimmed and offset carriers):
+        // one numeric caliber over the carrier's own derivative — the
+        // Trimmed arm flips the derivative sign, the Offset arm evaluates
+        // the offset speed, both are what the integrand needs.
+        _ => Ok(simpson(
+            &|u: f64| v.curve.derivative(u).map(|d| d.norm()).unwrap_or(0.0),
+            from,
+            to,
+            512,
+        )),
     }
 }
 
 fn bounded_length2(v: &crate::session::Carrier2) -> Result<f64, String> {
     let (u0, u1) = v.domain;
-    match (&v.curve, v.shift) {
-        (Curve2::Line(_), 0.0) => Err("length of an unbounded line".to_string()),
-        (Curve2::Line(_), _) => Ok((u1 - u0).abs()),
-        (Curve2::Circle(_), _) => Ok(v.curve.derivative(0.0).norm() * (u1 - u0).abs()),
-        (Curve2::Spline(s), shift) => Ok(spline_length(s, u0 + shift, u1 + shift)),
+    if v.shift == 0.0 && !u0.is_finite() {
+        return Err("length of an unbounded carrier".to_string());
+    }
+    let (from, to) = (u0 + v.shift, u1 + v.shift);
+    match &v.curve {
+        Curve2::Line(_) => Ok((u1 - u0).abs()),
+        Curve2::Circle(_) => Ok(v.curve.derivative(0.0).norm() * (u1 - u0).abs()),
+        _ => Ok(simpson(
+            &|u: f64| v.curve.derivative(u).norm(),
+            from,
+            to,
+            512,
+        )),
     }
 }
 
-/// Composite Simpson over `[t0, t1]` (arc length of a spline is
-/// non-algebraic; only the DRAW check tolerances consume it).
-pub(crate) fn spline_length(s: &ocad_geom::BSplineCurve, t0: f64, t1: f64) -> f64 {
-    let speed = |t: f64| -> f64 { s.derivative(t).map(|d| d.norm()).unwrap_or(0.0) };
-    let knots = s.knots();
-    let mut total = 0.0;
-    for pair in knots.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if b <= a || b < t0 || a > t1 {
-            continue;
-        }
-        total += simpson(&speed, a.max(t0), b.min(t1), 64);
-    }
-    total
-}
-
+/// Composite Simpson over `[a, b]` — the single numeric arc-length
+/// caliber for every non-algebraic carrier (conics, splines, offsets).
 fn simpson(f: &dyn Fn(f64) -> f64, a: f64, b: f64, steps: usize) -> f64 {
     let steps = steps.max(2) - steps.max(2) % 2;
     let h = (b - a) / steps as f64;
@@ -371,19 +376,9 @@ pub fn translate(session: &mut Session, args: &[String]) -> Result<String, Strin
     let mut out = String::new();
     for name in names {
         if let Some(c) = session.curve(name) {
-            let moved = match &c {
-                Curve3::Line(l) => Curve3::Line(
-                    ocad_geom::Line3::try_new(l.origin() + shift, l.derivative())
-                        .map_err(|e| format!("{e:?}"))?,
-                ),
-                Curve3::Circle(c) => Curve3::Circle(
-                    Circle3::try_new(c.center() + shift, c.x_dir(), c.y_dir(), c.radius())
-                        .map_err(|e| format!("{e:?}"))?,
-                ),
-                Curve3::Spline(s) => Curve3::Spline(
-                    s.transformed(&ocad_math::Rigid3::new(Matrix3::identity(), shift)),
-                ),
-            };
+            // Every Curve3 variant carries its own rigid transform (K-06),
+            // so the translation dispatches uniformly.
+            let moved = c.transformed(&ocad_math::Rigid3::new(Matrix3::identity(), shift));
             session.set_curve(name, moved);
         } else if let Some(p) = session.point3(name) {
             session.set_point3(name, p + shift);
@@ -417,8 +412,8 @@ pub fn trim(session: &mut Session, args: &[String]) -> Result<String, String> {
         3 => {
             let key = session.resolve_name(name);
             let trimmed = match session.vars.get(&key) {
-                Some(Var::Trimmed3(t)) => Var::Curve(t.basis.clone()),
-                Some(Var::Trimmed2(t)) => Var::Curve2(t.basis.clone()),
+                Some(Var::Curve(Curve3::Trimmed(t2))) => Var::Curve(t2.basis.clone()),
+                Some(Var::Curve2(Curve2::Trimmed(t2))) => Var::Curve2(t2.basis.clone()),
                 _ => return Ok(String::new()), // null handle: OCCT returns 0 silently
             };
             session.vars.insert(key, trimmed);
@@ -438,26 +433,86 @@ pub fn trim(session: &mut Session, args: &[String]) -> Result<String, String> {
                 _ => (u1, u2),
             };
             // The basis resolves through the carrier views, so trimming a
-            // trimmed carrier re-windows the shared basis curve.
+            // trimmed carrier re-windows the shared basis curve. The sense
+            // flag (0 = reversed) swaps the window onto the reversed
+            // traversal, exactly the OCCT SetTrim U1>U2 -> Reverse contract.
+            let (u1, u2, sense) = match n {
+                6 => {
+                    let sense = real(session, &args[4])?;
+                    if sense == 0.0 {
+                        (u2, u1, false)
+                    } else {
+                        (u1, u2, true)
+                    }
+                }
+                _ => (u1, u2, true),
+            };
             if let Some(v) = session.carrier3(basis_name) {
-                session.set_trimmed3(
+                let (mut a, mut b) = (u1 + v.shift, u2 + v.shift);
+                // OCCT SetTrim L114-L124: a PERIODIC basis crosses the seam
+                // FORWARD — u1 wraps into the base period and u2 lifts above
+                // it by whole periods (window [pi, pi/2] measures 3/4 of a
+                // turn, not a quarter). The sense flag never swaps a
+                // periodic window.
+                if let Curve3::Circle(_) | Curve3::Ellipse(_) = &v.curve {
+                    let tau = std::f64::consts::TAU;
+                    a = a.rem_euclid(tau);
+                    if b <= a {
+                        b += tau * ((a - b) / tau).floor() + tau;
+                    }
+                    session.set_curve(
+                        name,
+                        Curve3::Trimmed(Box::new(ocad_brep::TrimmedCurve3 {
+                            basis: v.curve.clone(),
+                            u1: a,
+                            u2: b,
+                            sense: true,
+                        })),
+                    );
+                    return Ok(String::new());
+                }
+                let (u1, u2, sense) = if a > b { (b, a, !sense) } else { (a, b, sense) };
+                session.set_curve(
                     name,
-                    crate::session::Trimmed3 {
+                    Curve3::Trimmed(Box::new(ocad_brep::TrimmedCurve3 {
                         basis: v.curve.clone(),
-                        u1: u1 + v.shift,
-                        u2: u2 + v.shift,
-                    },
+                        u1,
+                        u2,
+                        sense,
+                    })),
                 );
                 return Ok(String::new());
             }
             if let Some(v) = session.carrier2(basis_name) {
-                session.set_trimmed2(
+                let (mut a, mut b) = (u1 + v.shift, u2 + v.shift);
+                // Same periodic seam crossing as the 3D arm (OCCT SetTrim
+                // L114-L124): the window runs FORWARD across the seam.
+                if let Curve2::Circle(_) | Curve2::Ellipse(_) = &v.curve {
+                    let tau = std::f64::consts::TAU;
+                    a = a.rem_euclid(tau);
+                    if b <= a {
+                        b += tau * ((a - b) / tau).floor() + tau;
+                    }
+                    session.set_curve2d(
+                        name,
+                        Curve2::Trimmed(Box::new(ocad_geom::TrimmedCurve2 {
+                            basis: v.curve.clone(),
+                            u1: a,
+                            u2: b,
+                            sense: true,
+                        })),
+                    );
+                    return Ok(String::new());
+                }
+                let (u1, u2, sense) = if a > b { (b, a, !sense) } else { (a, b, sense) };
+                session.set_curve2d(
                     name,
-                    crate::session::Trimmed2 {
+                    Curve2::Trimmed(Box::new(ocad_geom::TrimmedCurve2 {
                         basis: v.curve.clone(),
-                        u1: u1 + v.shift,
-                        u2: u2 + v.shift,
-                    },
+                        u1,
+                        u2,
+                        sense,
+                    })),
                 );
                 return Ok(String::new());
             }
@@ -518,6 +573,11 @@ struct Similarity {
 impl Similarity {
     fn apply_point(&self, p: Point3<f64>) -> Point3<f64> {
         Point3::from(self.scale * (self.rotation * p.coords) + self.translation)
+    }
+
+    /// Direction transform `s * R` — see [`Similarity2::dir`].
+    fn dir(&self, d: Vector3<f64>) -> Vector3<f64> {
+        self.rotation * (self.scale.signum() * d)
     }
 }
 
@@ -650,19 +710,12 @@ fn carrier_transform(
 fn apply_similarity3(v: &crate::session::Carrier3, t: &Similarity) -> Curve3 {
     match &v.curve {
         Curve3::Line(l) => Curve3::Line(
-            ocad_geom::Line3::try_new(
-                t.apply_point(l.origin()),
-                if t.scale < 0.0 {
-                    -(t.rotation * l.derivative())
-                } else {
-                    t.rotation * l.derivative()
-                },
-            )
-            .expect("similarity keeps directions unit"),
+            ocad_geom::Line3::try_new(t.apply_point(l.origin()), t.dir(l.derivative()))
+                .expect("similarity keeps directions unit"),
         ),
         Curve3::Circle(c) => {
-            let x = t.rotation * c.x_dir();
-            let y = t.rotation * c.y_dir();
+            let x = t.dir(c.x_dir());
+            let y = t.dir(c.y_dir());
             Curve3::Circle(
                 Circle3::try_new(
                     t.apply_point(c.center()),
@@ -673,6 +726,69 @@ fn apply_similarity3(v: &crate::session::Carrier3, t: &Similarity) -> Curve3 {
                 .expect("similarity keeps frames orthonormal"),
             )
         }
+        Curve3::Ellipse(c) => Curve3::Ellipse(
+            ocad_geom::Ellipse3::try_new(
+                t.apply_point(c.center()),
+                t.dir(c.x_dir()),
+                t.dir(c.y_dir()),
+                t.scale.abs() * c.major_radius(),
+                t.scale.abs() * c.minor_radius(),
+            )
+            .expect("similarity keeps frames orthonormal"),
+        ),
+        Curve3::Hyperbola(c) => Curve3::Hyperbola(
+            ocad_geom::Hyperbola3::try_new(
+                t.apply_point(c.center()),
+                t.dir(c.x_dir()),
+                t.dir(c.y_dir()),
+                t.scale.abs() * c.major_radius(),
+                t.scale.abs() * c.minor_radius(),
+            )
+            .expect("similarity keeps frames orthonormal"),
+        ),
+        Curve3::Parabola(c) => Curve3::Parabola(
+            ocad_geom::Parabola3::try_new_with_x(
+                t.apply_point(c.vertex()),
+                // The plane NORMAL is the gp_Ax2 main direction: OCCT's
+                // Ax2 point-mirror reverses vx/vy but keeps the main
+                // direction (gp_Ax2.cxx L83-L90), so it transforms by the
+                // rotation part alone.
+                t.rotation * c.normal(),
+                t.dir(c.x_dir()),
+                t.scale.abs() * c.focal(),
+            )
+            .expect("similarity keeps the frame"),
+        ),
+        // Compound carriers transform recursively; the offset value scales
+        // by |s| WITHOUT flipping sign (Geom2d_OffsetCurve.cxx L414-L419):
+        // a reflection flips the basis handedness, which turns the same
+        // offset value from outer to inner — the corpus's mirror chain
+        // relies on exactly that.
+        Curve3::Trimmed(t2) => Curve3::Trimmed(Box::new(ocad_brep::TrimmedCurve3 {
+            basis: apply_similarity3(
+                &crate::session::Carrier3 {
+                    curve: t2.basis.clone(),
+                    domain: (t2.u1, t2.u2),
+                    shift: 0.0,
+                },
+                t,
+            ),
+            u1: t2.u1,
+            u2: t2.u2,
+            sense: t2.sense,
+        })),
+        Curve3::Offset(o) => Curve3::Offset(Box::new(ocad_brep::OffsetCurve3 {
+            basis: apply_similarity3(
+                &crate::session::Carrier3 {
+                    curve: o.basis.clone(),
+                    domain: o.basis.domain(),
+                    shift: 0.0,
+                },
+                t,
+            ),
+            distance: o.distance * t.scale.abs(),
+            ref_dir: t.dir(o.ref_dir),
+        })),
         Curve3::Spline(s) => {
             let moved: Vec<_> = s
                 .controls()
@@ -734,25 +850,16 @@ pub fn dump(session: &mut Session, args: &[String]) -> Result<String, String> {
 }
 
 fn dump_curve3(curve: &Curve3, v: &crate::session::Carrier3) -> String {
-    let trimmed = |s: &str| {
-        if v.shift != 0.0 {
-            format!(
-                "{s}Restriction :{}, {}\n",
-                fmt15(v.domain.0 - v.shift),
-                fmt15(v.domain.1 - v.shift)
-            )
-        } else {
-            String::new()
-        }
-    };
+    let _ = v;
+    let trimmed = |s: &str| s.to_string();
     match curve {
         Curve3::Line(l) => {
             let o = l.origin();
             let d = l.derivative();
             format!(
-                "{}{}Line\nOrigin :{}, {}, {}\nAxis :{}, {}, {}\n",
+                "{}{}Line\n  Origin :{}, {}, {}\n  Axis   :{}, {}, {}\n",
                 trimmed(""),
-                if v.shift != 0.0 { "BasisCurve\n" } else { "" },
+                "",
                 fmt15(o.x),
                 fmt15(o.y),
                 fmt15(o.z),
@@ -766,9 +873,9 @@ fn dump_curve3(curve: &Curve3, v: &crate::session::Carrier3) -> String {
             let n = c.normal();
             let (x, y) = (c.x_dir(), c.y_dir());
             format!(
-                "{}{}Circle\nOrigin :{}, {}, {}\nAxis :{}, {}, {}\nXAxis :{}, {}, {}\nYAxis :{}, {}, {}\nRadius :{}\n",
+                "{}{}Circle\n  Center :{}, {}, {}\n  Axis   :{}, {}, {}\n  XAxis  :{}, {}, {}\n  YAxis  :{}, {}, {}\n  Radius :{}\n",
                 trimmed(""),
-                if v.shift != 0.0 { "BasisCurve\n" } else { "" },
+                "",
                 fmt15(c0.x),
                 fmt15(c0.y),
                 fmt15(c0.z),
@@ -784,25 +891,152 @@ fn dump_curve3(curve: &Curve3, v: &crate::session::Carrier3) -> String {
                 fmt15(c.radius())
             )
         }
-        Curve3::Spline(s) => {
-            let mut out = trimmed("");
-            if v.shift != 0.0 {
-                out.push_str("BasisCurve\n");
-            }
-            out.push_str(&format!("BSplineCurve degree {}\n", s.degree()));
-            out
+        Curve3::Ellipse(c) => {
+            let c0 = c.center();
+            let n = c.normal();
+            let (x, y) = (c.x_dir(), c.y_dir());
+            format!(
+                "{}{}Ellipse\n  Center :{}, {}, {}\n  Axis   :{}, {}, {}\n  XAxis  :{}, {}, {}\n  YAxis  :{}, {}, {}\n  Radii  :{}, {}\n",
+                trimmed(""),
+                "",
+                fmt15(c0.x),
+                fmt15(c0.y),
+                fmt15(c0.z),
+                fmt15(n.x),
+                fmt15(n.y),
+                fmt15(n.z),
+                fmt15(x.x),
+                fmt15(x.y),
+                fmt15(x.z),
+                fmt15(y.x),
+                fmt15(y.y),
+                fmt15(y.z),
+                fmt15(c.major_radius()),
+                fmt15(c.minor_radius())
+            )
         }
+        Curve3::Parabola(c) => {
+            let v0 = c.vertex();
+            let n = c.normal();
+            let (x, y) = (c.x_dir(), c.y_dir());
+            format!(
+                "{}{}Parabola\n  Center :{}, {}, {}\n  Axis   :{}, {}, {}\n  XAxis  :{}, {}, {}\n  YAxis  :{}, {}, {}\n  Focal  :{}\n",
+                trimmed(""),
+                "",
+                fmt15(v0.x),
+                fmt15(v0.y),
+                fmt15(v0.z),
+                fmt15(n.x),
+                fmt15(n.y),
+                fmt15(n.z),
+                fmt15(x.x),
+                fmt15(x.y),
+                fmt15(x.z),
+                fmt15(y.x),
+                fmt15(y.y),
+                fmt15(y.z),
+                fmt15(c.focal())
+            )
+        }
+        Curve3::Hyperbola(c) => {
+            let c0 = c.center();
+            let n = c.x_dir().cross(&c.y_dir());
+            let (x, y) = (c.x_dir(), c.y_dir());
+            format!(
+                "{}{}Hyperbola\n  Center :{}, {}, {}\n  Axis   :{}, {}, {}\n  XAxis  :{}, {}, {}\n  YAxis  :{}, {}, {}\n  Radii  :{}, {}\n",
+                trimmed(""),
+                "",
+                fmt15(c0.x),
+                fmt15(c0.y),
+                fmt15(c0.z),
+                fmt15(n.x),
+                fmt15(n.y),
+                fmt15(n.z),
+                fmt15(x.x),
+                fmt15(x.y),
+                fmt15(x.z),
+                fmt15(y.x),
+                fmt15(y.y),
+                fmt15(y.z),
+                fmt15(c.major_radius()),
+                fmt15(c.minor_radius())
+            )
+        }
+        Curve3::Spline(s) => {
+            format!("BSplineCurve degree {}\n", s.degree())
+        }
+        // OCCT recursive dump format (GeomTools_CurveSet.cxx L530-L553 /
+        // L561-L588): the restriction parameters ride the window, the
+        // basis curve dump follows.
+        Curve3::Trimmed(t2) => format!(
+            "Trimmed curve\nParameters : {} {}\nBasis curve :\n{}",
+            fmt15(t2.u1),
+            fmt15(t2.u2),
+            dump_curve3(&t2.basis, v)
+        ),
+        Curve3::Offset(o) => format!(
+            "OffsetCurve\n  Offset : {}\n  Direction : {}, {}, {}\nBasis curve :\n{}",
+            fmt15(o.distance),
+            fmt15(o.ref_dir.x),
+            fmt15(o.ref_dir.y),
+            fmt15(o.ref_dir.z),
+            dump_curve3(&o.basis, v)
+        ),
     }
 }
 
 fn dump_curve2(curve: &Curve2, v: &crate::session::Carrier2) -> String {
     let _ = v;
     match curve {
+        Curve2::Ellipse(c) => {
+            let c0 = c.center();
+            let (x, y) = (c.x_dir(), c.y_dir());
+            format!(
+                "Ellipse\n  Center :{}, {}\n  XAxis  :{}, {}\n  YAxis  :{}, {}\n  Radii  :{}, {}\n",
+                fmt15(c0.x),
+                fmt15(c0.y),
+                fmt15(x.x),
+                fmt15(x.y),
+                fmt15(y.x),
+                fmt15(y.y),
+                fmt15(c.major_radius()),
+                fmt15(c.minor_radius())
+            )
+        }
+        Curve2::Parabola(c) => {
+            let v0 = c.vertex();
+            let (x, y) = (c.x_dir(), c.y_dir());
+            format!(
+                "Parabola\n  Center :{}, {}\n  XAxis  :{}, {}\n  YAxis  :{}, {}\n  Focal  :{}\n",
+                fmt15(v0.x),
+                fmt15(v0.y),
+                fmt15(x.x),
+                fmt15(x.y),
+                fmt15(y.x),
+                fmt15(y.y),
+                fmt15(c.focal())
+            )
+        }
+        Curve2::Hyperbola(c) => {
+            let c0 = c.center();
+            let (x, y) = (c.x_dir(), c.y_dir());
+            format!(
+                "Hyperbola\n  Center :{}, {}\n  XAxis  :{}, {}\n  YAxis  :{}, {}\n  Radii  :{}, {}\n",
+                fmt15(c0.x),
+                fmt15(c0.y),
+                fmt15(x.x),
+                fmt15(x.y),
+                fmt15(y.x),
+                fmt15(y.y),
+                fmt15(c.major_radius()),
+                fmt15(c.minor_radius())
+            )
+        }
         Curve2::Line(l) => {
             let o = l.origin();
             let d = l.derivative();
             format!(
-                "Line2d\nOrigin :{}, {}\nAxis :{}, {}\n",
+                "Line2d\n  Origin :{}, {}\n  Axis   :{}, {}\n",
                 fmt15(o.x),
                 fmt15(o.y),
                 fmt15(d.x),
@@ -813,7 +1047,7 @@ fn dump_curve2(curve: &Curve2, v: &crate::session::Carrier2) -> String {
             let c0 = c.center();
             let (x, y) = (c.x_dir(), c.y_dir());
             format!(
-                "Circle2d\nOrigin :{}, {}\nXAxis :{}, {}\nYAxis :{}, {}\nRadius :{}\n",
+                "Circle\n  Center :{}, {}\n  XAxis  :{}, {}\n  YAxis  :{}, {}\n  Radius :{}\n",
                 fmt15(c0.x),
                 fmt15(c0.y),
                 fmt15(x.x),
@@ -826,6 +1060,17 @@ fn dump_curve2(curve: &Curve2, v: &crate::session::Carrier2) -> String {
         Curve2::Spline(s) => {
             format!("BSplineCurve degree {}\n", s.degree())
         }
+        Curve2::Trimmed(t2) => format!(
+            "Trimmed curve\nParameters : {} {}\nBasis curve :\n{}",
+            fmt15(t2.u1),
+            fmt15(t2.u2),
+            dump_curve2(&t2.basis, v)
+        ),
+        Curve2::Offset(o) => format!(
+            "OffsetCurve2d\n  Offset : {}\nBasis curve :\n{}",
+            fmt15(o.distance),
+            dump_curve2(&o.basis, v)
+        ),
     }
 }
 
@@ -848,7 +1093,58 @@ pub fn reverse(session: &mut Session, args: &[String]) -> Result<String, String>
                 ocad_geom::Circle3::try_new(c.center(), c.x_dir(), -c.y_dir(), c.radius())
                     .expect("frame"),
             )),
+            Some(Var::Curve(Curve3::Ellipse(c))) => Var::Curve(Curve3::Ellipse(
+                ocad_geom::Ellipse3::try_new(
+                    c.center(),
+                    c.x_dir(),
+                    -c.y_dir(),
+                    c.major_radius(),
+                    c.minor_radius(),
+                )
+                .expect("frame"),
+            )),
+            Some(Var::Curve(Curve3::Parabola(c))) => {
+                // Reversing the parameter mirrors across the focal axis:
+                // negate the directrix direction, keep the opening.
+                let mirrored = ocad_geom::Parabola3::try_new_with_x(
+                    c.vertex(),
+                    c.normal(),
+                    c.x_dir(),
+                    c.focal(),
+                )
+                .expect("frame");
+                Var::Curve(Curve3::Parabola(mirrored))
+            }
+            Some(Var::Curve(Curve3::Hyperbola(c))) => Var::Curve(Curve3::Hyperbola(
+                ocad_geom::Hyperbola3::try_new(
+                    c.center(),
+                    c.x_dir(),
+                    -c.y_dir(),
+                    c.major_radius(),
+                    c.minor_radius(),
+                )
+                .expect("frame"),
+            )),
             Some(Var::Curve(Curve3::Spline(s))) => Var::Curve(Curve3::Spline(reverse_spline(&s))),
+            // Compound carriers reverse through the generic reverse-window
+            // wrapper: points unchanged, traversal direction flipped.
+            Some(Var::Curve(Curve3::Trimmed(t2))) => {
+                Var::Curve(Curve3::Trimmed(Box::new(ocad_brep::TrimmedCurve3 {
+                    basis: t2.basis.clone(),
+                    u1: t2.u2,
+                    u2: t2.u1,
+                    sense: !t2.sense,
+                })))
+            }
+            Some(Var::Curve(Curve3::Offset(o))) => {
+                let (d0, d1) = o.basis.domain();
+                Var::Curve(Curve3::Trimmed(Box::new(ocad_brep::TrimmedCurve3 {
+                    basis: Curve3::Offset(o.clone()),
+                    u1: d1,
+                    u2: d0,
+                    sense: false,
+                })))
+            }
             Some(Var::Curve2(Curve2::Line(l))) => Var::Curve2(Curve2::Line(
                 ocad_geom::Line2::try_new(l.origin(), -l.derivative()).expect("unit"),
             )),
@@ -856,17 +1152,47 @@ pub fn reverse(session: &mut Session, args: &[String]) -> Result<String, String>
                 ocad_geom::Circle2::try_new(c.center(), c.x_dir(), Some(-c.y_dir()), c.radius())
                     .expect("frame"),
             )),
+            Some(Var::Curve2(Curve2::Ellipse(c))) => Var::Curve2(Curve2::Ellipse(
+                ocad_geom::Ellipse2::try_new(
+                    c.center(),
+                    c.x_dir(),
+                    Some(-c.y_dir()),
+                    c.major_radius(),
+                    c.minor_radius(),
+                )
+                .expect("frame"),
+            )),
+            Some(Var::Curve2(Curve2::Parabola(c))) => Var::Curve2(Curve2::Parabola(
+                // The reversal mirrors across the focal axis.
+                ocad_geom::Parabola2::try_new(c.vertex(), c.x_dir(), c.focal()).expect("frame"),
+            )),
+            Some(Var::Curve2(Curve2::Hyperbola(c))) => Var::Curve2(Curve2::Hyperbola(
+                ocad_geom::Hyperbola2::try_new(
+                    c.center(),
+                    c.x_dir(),
+                    Some(-c.y_dir()),
+                    c.major_radius(),
+                    c.minor_radius(),
+                )
+                .expect("frame"),
+            )),
             Some(Var::Curve2(Curve2::Spline(s))) => Var::Curve2(Curve2::Spline(reverse_spline(&s))),
-            Some(Var::Trimmed3(t)) => Var::Trimmed3(crate::session::Trimmed3 {
-                basis: t.basis,
-                u1: t.u2,
-                u2: t.u1,
-            }),
-            Some(Var::Trimmed2(t)) => Var::Trimmed2(crate::session::Trimmed2 {
-                basis: t.basis,
-                u1: t.u2,
-                u2: t.u1,
-            }),
+            Some(Var::Curve2(Curve2::Trimmed(t2))) => {
+                Var::Curve2(Curve2::Trimmed(Box::new(ocad_geom::TrimmedCurve2 {
+                    basis: t2.basis.clone(),
+                    u1: t2.u2,
+                    u2: t2.u1,
+                    sense: !t2.sense,
+                })))
+            }
+            Some(Var::Curve2(Curve2::Offset(o))) => {
+                Var::Curve2(Curve2::Trimmed(Box::new(ocad_geom::TrimmedCurve2 {
+                    basis: Curve2::Offset(o.clone()),
+                    u1: std::f64::consts::TAU,
+                    u2: 0.0,
+                    sense: false,
+                })))
+            }
             _ => continue,
         };
         session.vars.insert(key, reversed);
@@ -885,4 +1211,575 @@ pub(crate) fn reverse_spline(s: &ocad_geom::BSplineCurve) -> ocad_geom::BSplineC
     let mut controls = s.controls().to_vec();
     controls.reverse();
     ocad_geom::BSplineCurve::try_new(s.degree(), knots, controls).expect("mirrored spline")
+}
+
+// ---------------------------------------------------------------------------
+// anacurve conic arms — GeomliteTest_CurveCommands.cxx (the arity table is
+// each kind's own else-if chain; see the comment on `conic`):
+//
+// | kind              | 2d   | 3d-Z | 2d-dir | 3d-N | 3d-N-X |
+// |-------------------|------|------|--------|------|--------|
+// | ellipse/hyperbola | n=6  | n=7  | n=8    | n=10 | n=13   |
+// | parabola          | n=5  | n=6  | n=7    | n=9  | n=12   |
+// ---------------------------------------------------------------------------
+
+/// OCCT `ellipse name ...` (the `anasurface` conic family).
+pub fn ellipse(session: &mut Session, args: &[String]) -> Result<String, String> {
+    anacurve_conic(ConicKind::Ellipse, session, args)
+}
+
+/// OCCT `parabola name ...`.
+pub fn parabola(session: &mut Session, args: &[String]) -> Result<String, String> {
+    anacurve_conic(ConicKind::Parabola, session, args)
+}
+
+/// OCCT `hyperbola name ...`.
+pub fn hyperbola(session: &mut Session, args: &[String]) -> Result<String, String> {
+    anacurve_conic(ConicKind::Hyperbola, session, args)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ConicKind {
+    Ellipse,
+    Parabola,
+    Hyperbola,
+}
+
+fn anacurve_conic(
+    kind: ConicKind,
+    session: &mut Session,
+    args: &[String],
+) -> Result<String, String> {
+    if args.is_empty() {
+        return Err("Syntax error".to_string());
+    }
+    let name = &args[0];
+    let n = args.len() + 1;
+    let point2_at = |session: &mut Session, at: usize| -> Result<Point2<f64>, String> {
+        Ok(Point2::new(
+            real(session, &args[at])?,
+            real(session, &args[at + 1])?,
+        ))
+    };
+    let vector2_at = |session: &mut Session, at: usize| -> Result<Vector2<f64>, String> {
+        Ok(Vector2::new(
+            real(session, &args[at])?,
+            real(session, &args[at + 1])?,
+        ))
+    };
+
+    use ocad_geom::{Parabola2, Parabola3};
+
+    // (2d) radii/focal param index per arity, following OCCT's chains.
+    enum Built {
+        C3(Curve3),
+        C2(Curve2),
+    }
+    let built: Built = match kind {
+        ConicKind::Parabola => match n {
+            5 => Built::C2(Curve2::Parabola(
+                Parabola2::try_new(
+                    point2_at(session, 1)?,
+                    Vector2::new(1.0, 0.0),
+                    real(session, &args[3])?,
+                )
+                .map_err(|e| format!("{e:?}"))?,
+            )),
+            6 => Built::C3(Curve3::Parabola(
+                Parabola3::try_new(
+                    Point3::from(triple3(session, args, 1)?),
+                    Vector3::z(),
+                    real(session, &args[4])?,
+                )
+                .map_err(|e| format!("{e:?}"))?,
+            )),
+            7 => Built::C2(Curve2::Parabola(
+                Parabola2::try_new(
+                    point2_at(session, 1)?,
+                    vector2_at(session, 3)?,
+                    real(session, &args[5])?,
+                )
+                .map_err(|e| format!("{e:?}"))?,
+            )),
+            9 => Built::C3(Curve3::Parabola(
+                Parabola3::try_new(
+                    Point3::from(triple3(session, args, 1)?),
+                    triple3(session, args, 4)?,
+                    real(session, &args[7])?,
+                )
+                .map_err(|e| format!("{e:?}"))?,
+            )),
+            12 => Built::C3(Curve3::Parabola(
+                Parabola3::try_new_with_x(
+                    Point3::from(triple3(session, args, 1)?),
+                    triple3(session, args, 4)?,
+                    triple3(session, args, 7)?,
+                    real(session, &args[10])?,
+                )
+                .map_err(|e| format!("{e:?}"))?,
+            )),
+            _ => return Err("Syntax error".to_string()),
+        },
+        _ => {
+            // ellipse/hyperbola: two radii; the 3D-Z branch (n=7) omits the
+            // normal, the 2D branches carry 2-vectors.
+            let radii_at = |session: &mut Session, at: usize| -> Result<(f64, f64), String> {
+                Ok((real(session, &args[at])?, real(session, &args[at + 1])?))
+            };
+            match n {
+                6 => {
+                    let (major, minor) = radii_at(session, 3)?;
+                    Built::C2(conic2(kind, point2_at(session, 1)?, None, major, minor)?)
+                }
+                7 => {
+                    let (major, minor) = radii_at(session, 5)?;
+                    Built::C3(conic3(
+                        kind,
+                        Point3::from(triple3(session, args, 1)?),
+                        Vector3::z(),
+                        None,
+                        major,
+                        minor,
+                    )?)
+                }
+                8 => {
+                    let (major, minor) = radii_at(session, 5)?;
+                    Built::C2(conic2(
+                        kind,
+                        point2_at(session, 1)?,
+                        Some(vector2_at(session, 3)?),
+                        major,
+                        minor,
+                    )?)
+                }
+                10 => {
+                    let (major, minor) = radii_at(session, 7)?;
+                    Built::C3(conic3(
+                        kind,
+                        Point3::from(triple3(session, args, 1)?),
+                        triple3(session, args, 4)?,
+                        None,
+                        major,
+                        minor,
+                    )?)
+                }
+                13 => {
+                    let (major, minor) = radii_at(session, 10)?;
+                    Built::C3(conic3(
+                        kind,
+                        Point3::from(triple3(session, args, 1)?),
+                        triple3(session, args, 4)?,
+                        Some(triple3(session, args, 7)?),
+                        major,
+                        minor,
+                    )?)
+                }
+                _ => return Err("Syntax error".to_string()),
+            }
+        }
+    };
+    match built {
+        Built::C3(c) => session.set_curve(name, c),
+        Built::C2(c) => session.set_curve2d(name, c),
+    }
+    Ok(String::new())
+}
+
+fn conic2(
+    kind: ConicKind,
+    center: Point2<f64>,
+    dir: Option<Vector2<f64>>,
+    major: f64,
+    minor: f64,
+) -> Result<Curve2, String> {
+    use ocad_geom::{Ellipse2, Hyperbola2};
+    // The 2d-dir form's vector pair is the X DIRECTION; y closes at +90
+    // degrees (gp_Ax22d(P, V) semantics), so y_dir stays None here.
+    let built = match kind {
+        ConicKind::Ellipse => Curve2::Ellipse(
+            Ellipse2::try_new(
+                center,
+                dir.unwrap_or(Vector2::new(1.0, 0.0)),
+                None,
+                major,
+                minor,
+            )
+            .map_err(|e| format!("{e:?}"))?,
+        ),
+        ConicKind::Hyperbola => Curve2::Hyperbola(
+            Hyperbola2::try_new(
+                center,
+                dir.unwrap_or(Vector2::new(1.0, 0.0)),
+                None,
+                major,
+                minor,
+            )
+            .map_err(|e| format!("{e:?}"))?,
+        ),
+        ConicKind::Parabola => unreachable!("parabola has its own arity chain"),
+    };
+    Ok(built)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conic3(
+    kind: ConicKind,
+    center: Point3<f64>,
+    normal: Vector3<f64>,
+    vx: Option<Vector3<f64>>,
+    major: f64,
+    minor: f64,
+) -> Result<Curve3, String> {
+    use ocad_geom::{Ellipse3, Hyperbola3};
+    let n = normal.normalize();
+    let x = match vx {
+        Some(v) => {
+            let proj = v - n * v.dot(&n);
+            proj.normalize()
+        }
+        None => ocad_geom::gp_ax2_default_x_dir(n),
+    };
+    let y = n.cross(&x);
+    let built = match kind {
+        ConicKind::Ellipse => Curve3::Ellipse(
+            Ellipse3::try_new(center, x, y, major, minor).map_err(|e| format!("{e:?}"))?,
+        ),
+        ConicKind::Hyperbola => Curve3::Hyperbola(
+            Hyperbola3::try_new(center, x, y, major, minor).map_err(|e| format!("{e:?}"))?,
+        ),
+        ConicKind::Parabola => unreachable!("parabola has its own arity chain"),
+    };
+    Ok(built)
+}
+
+// ---------------------------------------------------------------------------
+// the DrawTrSurf 2D similarity transforms — DrawTrSurf.cxx L581-L660
+// (2dtranslate / 2drotate / 2dpmirror / 2dlmirror / 2dpscale)
+// ---------------------------------------------------------------------------
+
+/// OCCT `2dtranslate name1 [...] x y`.
+pub fn translate2d(session: &mut Session, args: &[String]) -> Result<String, String> {
+    carrier_transform_2d(Transform2Kind::Translate, session, args)
+}
+
+/// OCCT `2drotate name1 [...] xc yc angle` (degrees about the point).
+pub fn rotate2d(session: &mut Session, args: &[String]) -> Result<String, String> {
+    carrier_transform_2d(Transform2Kind::Rotate, session, args)
+}
+
+/// OCCT `2dpmirror name1 [...] x y` — central symmetry.
+pub fn pmirror2d(session: &mut Session, args: &[String]) -> Result<String, String> {
+    carrier_transform_2d(Transform2Kind::Pmirror, session, args)
+}
+
+/// OCCT `2dlmirror name1 [...] a b c` — mirror across the line ax+by+c=0.
+pub fn lmirror2d(session: &mut Session, args: &[String]) -> Result<String, String> {
+    carrier_transform_2d(Transform2Kind::Lmirror, session, args)
+}
+
+/// OCCT `2dpscale name1 [...] x y scale`.
+pub fn pscale2d(session: &mut Session, args: &[String]) -> Result<String, String> {
+    carrier_transform_2d(Transform2Kind::Pscale, session, args)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Transform2Kind {
+    Translate,
+    Rotate,
+    Pmirror,
+    Lmirror,
+    Pscale,
+}
+
+/// A 2D similarity: uniform scale times a signed-orthogonal matrix plus a
+/// translation.
+struct Similarity2 {
+    scale: f64,
+    rotation: nalgebra::Matrix2<f64>,
+    translation: nalgebra::Vector2<f64>,
+}
+
+impl Similarity2 {
+    fn apply_point(&self, p: Point2<f64>) -> Point2<f64> {
+        Point2::from(self.scale * (self.rotation * p.coords) + self.translation)
+    }
+
+    /// Direction transform: the signed orthogonal part `s * R`. A negative
+    /// scale (OCCT's SetMirror / negative SetScale) negates every
+    /// direction, which is what flips the parametrization handedness and
+    /// thereby the offset side.
+    fn dir(&self, d: Vector2<f64>) -> Vector2<f64> {
+        self.rotation * (self.scale.signum() * d)
+    }
+}
+
+fn carrier_transform_2d(
+    kind: Transform2Kind,
+    session: &mut Session,
+    args: &[String],
+) -> Result<String, String> {
+    // Indices below are OCCT `a[i]` with the command word INCLUDED, so
+    // `a[i]` == `args[i - 1]`; `last` walks down from `argc - 1` exactly as
+    // the OCCT 2D handler does (DrawTrSurf.cxx L581-L660).
+    let n = args.len() + 1;
+    let mut last = n - 1;
+    let val =
+        |session: &mut Session, i: usize| -> Result<f64, String> { real(session, &args[i - 1]) };
+    let pt = |session: &mut Session, i: usize| -> Result<Point2<f64>, String> {
+        Ok(Point2::new(val(session, i)?, val(session, i + 1)?))
+    };
+
+    let mut sim = Similarity2 {
+        scale: 1.0,
+        rotation: nalgebra::Matrix2::identity(),
+        translation: nalgebra::Vector2::zeros(),
+    };
+    match kind {
+        Transform2Kind::Translate => {
+            // L618-L625.
+            if last < 3 {
+                return Err("Syntax error".to_string());
+            }
+            let v = pt(session, last - 1)?;
+            last -= 2;
+            sim.translation = v.coords;
+        }
+        Transform2Kind::Rotate => {
+            // L627-L637.
+            if last < 4 {
+                return Err("Syntax error".to_string());
+            }
+            let ang = val(session, last)?.to_radians();
+            last -= 1;
+            let p = pt(session, last - 1)?;
+            last -= 2;
+            let r = *nalgebra::Rotation2::new(ang).matrix();
+            sim.rotation = r;
+            sim.translation = p.coords - r * p.coords;
+        }
+        Transform2Kind::Pmirror => {
+            // Central symmetry: scale -1 about the point.
+            if last < 3 {
+                return Err("Syntax error".to_string());
+            }
+            let p = pt(session, last - 1)?;
+            last -= 2;
+            sim.scale = -1.0;
+            sim.translation = p.coords;
+        }
+        Transform2Kind::Lmirror => {
+            // DrawTrSurf.cxx L602-L620: P is the DIRECTION and O the point
+            // (`2dlmirror name ox oy dx dy` — mirror across the line
+            // through O along D).
+            if last < 3 {
+                return Err("Syntax error".to_string());
+            }
+            let d = pt(session, last - 1)?;
+            last -= 2;
+            if last < 3 {
+                return Err("Syntax error".to_string());
+            }
+            let o = pt(session, last - 1)?;
+            last -= 2;
+            let norm2 = d.coords.norm_squared();
+            if norm2 <= 0.0 {
+                return Err("Syntax error".to_string());
+            }
+            let du = d.coords / norm2.sqrt();
+            let nvec = nalgebra::Vector2::new(-du.y, du.x);
+            sim.rotation = nalgebra::Matrix2::identity() - 2.0 * nvec * nvec.transpose();
+            sim.translation = o.coords - sim.rotation * o.coords;
+        }
+        Transform2Kind::Pscale => {
+            if last < 4 {
+                return Err("Syntax error".to_string());
+            }
+            let s = val(session, last)?;
+            last -= 1;
+            let p = pt(session, last - 1)?;
+            last -= 2;
+            sim.scale = s;
+            sim.translation = p.coords - s * p.coords;
+        }
+    }
+
+    // Every name is echoed, transformed when it resolves to a 2D carrier
+    // or point (the null-handle walk of the OCCT handler).
+    let names = &args[0..last];
+    let mut out = String::new();
+    for name in names {
+        if let Some(v) = session.carrier2(name) {
+            session.set_curve2d(name, apply_similarity2(&v, &sim));
+        } else if let Some(p) = session.point2d(name) {
+            session.set_point2d(name, sim.apply_point(p));
+        }
+        out.push_str(name);
+        out.push(' ');
+    }
+    Ok(out)
+}
+
+fn apply_similarity2(v: &crate::session::Carrier2, t: &Similarity2) -> Curve2 {
+    use ocad_geom::{Ellipse2, Hyperbola2, Parabola2};
+    match &v.curve {
+        Curve2::Line(l) => Curve2::Line(
+            Line2::try_new(t.apply_point(l.origin()), t.dir(l.derivative()))
+                .expect("similarity keeps directions unit"),
+        ),
+        // The mirrored frame carries BOTH directions explicitly: a
+        // reflection flips the frame handedness, and the offset carrier's
+        // normal follows the parametrization side — this is what turns a
+        // same-valued offset from outer to inner under the corpus mirror
+        // chains (Geom2d_OffsetCurve.cxx L414-L419 keeps offset*|scale|).
+        Curve2::Circle(c) => Curve2::Circle(
+            Circle2::try_new(
+                t.apply_point(c.center()),
+                t.dir(c.x_dir()),
+                Some(t.dir(c.y_dir())),
+                t.scale.abs() * c.radius(),
+            )
+            .expect("similarity keeps frames orthonormal"),
+        ),
+        Curve2::Ellipse(c) => Curve2::Ellipse(
+            Ellipse2::try_new(
+                t.apply_point(c.center()),
+                t.dir(c.x_dir()),
+                Some(t.dir(c.y_dir())),
+                t.scale.abs() * c.major_radius(),
+                t.scale.abs() * c.minor_radius(),
+            )
+            .expect("similarity keeps frames orthonormal"),
+        ),
+        Curve2::Hyperbola(c) => Curve2::Hyperbola(
+            Hyperbola2::try_new(
+                t.apply_point(c.center()),
+                t.dir(c.x_dir()),
+                Some(t.dir(c.y_dir())),
+                t.scale.abs() * c.major_radius(),
+                t.scale.abs() * c.minor_radius(),
+            )
+            .expect("similarity keeps frames orthonormal"),
+        ),
+        Curve2::Parabola(c) => Curve2::Parabola(
+            // The Y direction travels with the frame (a mirror of the
+            // whole Ax22d is the mirror of BOTH axes), not a fresh +90
+            // turn of the mirrored X.
+            Parabola2::try_new_with_y(
+                t.apply_point(c.vertex()),
+                t.dir(c.x_dir()),
+                t.dir(c.y_dir()),
+                t.scale.abs() * c.focal(),
+            )
+            .expect("similarity keeps the frame"),
+        ),
+        // Compound carriers transform recursively; the offset scales by
+        // |s| WITHOUT a sign flip (Geom2d_OffsetCurve.cxx L414-L419): the
+        // reflection flips the basis handedness, which turns the same
+        // offset value from outer to inner — the corpus mirror chain
+        // relies on exactly that.
+        Curve2::Trimmed(t2) => Curve2::Trimmed(Box::new(ocad_geom::TrimmedCurve2 {
+            basis: apply_similarity2(
+                &crate::session::Carrier2 {
+                    curve: t2.basis.clone(),
+                    domain: (t2.u1, t2.u2),
+                    shift: 0.0,
+                },
+                t,
+            ),
+            u1: t2.u1,
+            u2: t2.u2,
+            sense: t2.sense,
+        })),
+        Curve2::Offset(o) => Curve2::Offset(Box::new(ocad_geom::OffsetCurve2 {
+            basis: apply_similarity2(
+                &crate::session::Carrier2 {
+                    curve: o.basis.clone(),
+                    domain: (0.0, std::f64::consts::TAU),
+                    shift: 0.0,
+                },
+                t,
+            ),
+            distance: o.distance * t.scale.abs(),
+        })),
+        Curve2::Spline(s) => {
+            let moved: Vec<_> = s
+                .controls()
+                .iter()
+                .map(|c| {
+                    let p = t.apply_point(Point2::new(c.x, c.y));
+                    nalgebra::Vector4::new(p.x, p.y, 0.0, c.w)
+                })
+                .collect();
+            Curve2::Spline(
+                ocad_geom::BSplineCurve::try_new(s.degree(), s.knots().to_vec(), moved)
+                    .expect("same knots and count"),
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// offset — GeomliteTest_SurfaceCommands.cxx L1055-L1105 (`offseting`):
+// 2D curve arm, then surface arm, then 3D curve arm with a reference
+// direction. The 2D normal is the CLOCKWISE rotation of the tangent
+// (T.y, -T.x) — outer for a CCW circle (DRAWEXE anchor: r=20 offset +10
+// measures 188.49555921538757).
+// ---------------------------------------------------------------------------
+
+/// OCCT `offset result basis dist` (2D), `offset result basis dist dx dy dz`
+/// (3D curve), `offset result basis dist` (surface — with the surface
+/// carrier slice).
+pub fn offset(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let n = args.len() + 1;
+    if n < 4 {
+        return Err("Syntax error".to_string());
+    }
+    let name = &args[0];
+    let basis = &args[1];
+    let dist = real(session, &args[2])?;
+
+    // The 2D arm wins first, exactly like the OCCT lookup order.
+    if let Some(v) = session.carrier2(basis) {
+        let offset_basis = match &v.curve {
+            Curve2::Trimmed(t2) => t2.basis.clone(),
+            other => other.clone(),
+        };
+        session.set_curve2d(
+            name,
+            Curve2::Offset(Box::new(ocad_geom::OffsetCurve2 {
+                basis: offset_basis,
+                distance: dist,
+            })),
+        );
+        return Ok(String::new());
+    }
+    if let Some(v) = session.carrier3(basis) {
+        // The 3D arm needs the reference direction (OCCT n < 7 rejects).
+        if n < 7 {
+            return Err("Syntax error".to_string());
+        }
+        let dir = Vector3::new(
+            real(session, &args[3])?,
+            real(session, &args[4])?,
+            real(session, &args[5])?,
+        );
+        let norm = dir.norm();
+        if !norm.is_finite() || norm <= 1e-12 {
+            return Err("Syntax error".to_string());
+        }
+        let offset_basis = match &v.curve {
+            Curve3::Trimmed(t2) => t2.basis.clone(),
+            other => other.clone(),
+        };
+        session.set_curve(
+            name,
+            Curve3::Offset(Box::new(ocad_brep::OffsetCurve3 {
+                basis: offset_basis,
+                distance: dist,
+                ref_dir: dir / norm,
+            })),
+        );
+        return Ok(String::new());
+    }
+    Err("Syntax error".to_string())
 }

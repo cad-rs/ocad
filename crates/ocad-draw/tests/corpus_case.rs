@@ -173,6 +173,9 @@ enum SkipKind {
     Command,
     /// `could not be found` — `locate_data_file` missed the referenced file.
     Data,
+    /// `View 1 doesn't exists!` — the case needs the viewer, which the
+    /// ocad runtime does not host (DRAWEXE headless errors identically).
+    Viewer,
 }
 
 /// Classifies the first unrunnable marker in the report; `Command` wins when
@@ -184,6 +187,9 @@ fn skip_kind(report: &ocad_draw::RunReport) -> Option<SkipKind> {
         }
         if l.contains("could not be found") {
             return Some(SkipKind::Data);
+        }
+        if l.contains("View 1 doesn't exists!") {
+            return Some(SkipKind::Viewer);
         }
     }
     None
@@ -487,6 +493,7 @@ fn corpus_grid_sweep() {
     // one number misattributes the latter to the port.
     let mut skip_command = 0usize;
     let mut skip_data = 0usize;
+    let mut skip_viewer = 0usize;
     let mut tally: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for grid in &grids {
         // One rule set per grid (grid file overrides group overrides common).
@@ -511,6 +518,7 @@ fn corpus_grid_sweep() {
                             }
                         }
                         Some(SkipKind::Data) => skip_data += 1,
+                        Some(SkipKind::Viewer) => skip_viewer += 1,
                         None => {}
                     }
                 }
@@ -524,7 +532,7 @@ fn corpus_grid_sweep() {
     // The tally prints before the verdict so a group with known failures
     // still reports which command blocks its skipped cases.
     println!(
-        "CORPUS {filter}: {passed} passed, {} failed, {skipped} skipped (command={skip_command}, data={skip_data})",
+        "CORPUS {filter}: {passed} passed, {} failed, {skipped} skipped (command={skip_command}, data={skip_data}, viewer={skip_viewer})",
         failures.len(),
     );
     if std::env::var_os("OCAD_CORPUS_CENSUS").is_some() {
@@ -534,7 +542,7 @@ fn corpus_grid_sweep() {
     }
     assert!(
         failures.is_empty(),
-        "{} case(s) failed, {passed} passed, {skipped} skipped (command={skip_command}, data={skip_data}):\n{}",
+        "{} case(s) failed, {passed} passed, {skipped} skipped (command={skip_command}, data={skip_data}, viewer={skip_viewer}):\n{}",
         failures.len(),
         failures.join("\n")
     );

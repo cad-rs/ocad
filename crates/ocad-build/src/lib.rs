@@ -73,11 +73,25 @@ impl BodyBuilder {
         end: VertexId,
         tolerances: &Tolerances,
     ) -> Result<EdgeId, BuildError> {
-        let domain = curve_domain(&curve).ok_or(BuildError::RangeOutsideDomain {
-            t0: range.0,
-            t1: range.1,
-        })?;
-        if range.0 < domain.0 - tolerances.linear || range.1 > domain.1 + tolerances.linear {
+        let (domain_lo, domain_hi, period) =
+            curve_domain_and_period(&curve).ok_or(BuildError::RangeOutsideDomain {
+                t0: range.0,
+                t1: range.1,
+            })?;
+        // OCCT's edge check (BRepLib_MakeEdge.cxx L628-634): a PERIODIC
+        // curve accepts parameters outside its base period (each evaluates
+        // modulo the period), requiring only a positive sweep within one
+        // period; an open curve requires the range inside its domain.
+        let sweep_ok = match period {
+            Some(p) => {
+                let span = range.1 - range.0;
+                span > 0.0 && span <= p + tolerances.linear
+            }
+            None => {
+                range.0 >= domain_lo - tolerances.linear && range.1 <= domain_hi + tolerances.linear
+            }
+        };
+        if !sweep_ok {
             return Err(BuildError::RangeOutsideDomain {
                 t0: range.0,
                 t1: range.1,
@@ -222,13 +236,23 @@ fn first_loop_break(body: &Body, uses: &[EdgeUse]) -> Result<Option<usize>, Buil
     Ok(None)
 }
 
-/// The natural parameter domain of a curve: unbounded for lines, one full
-/// turn for circles, the knot span for splines.
-fn curve_domain(curve: &Curve3) -> Option<(f64, f64)> {
+/// The natural parameter domain of a curve, with the period for closed
+/// curves: unbounded for lines, one full turn for circles and ellipses,
+/// unbounded for the open conics, the knot span for splines.
+fn curve_domain_and_period(curve: &Curve3) -> Option<(f64, f64, Option<f64>)> {
     match curve {
-        Curve3::Line(_) => Some((f64::NEG_INFINITY, f64::INFINITY)),
-        Curve3::Circle(_) => Some((0.0, std::f64::consts::TAU)),
-        Curve3::Spline(s) => Some(s.domain()),
+        Curve3::Line(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) => {
+            Some((f64::NEG_INFINITY, f64::INFINITY, None))
+        }
+        Curve3::Circle(_) | Curve3::Ellipse(_) => {
+            Some((0.0, std::f64::consts::TAU, Some(std::f64::consts::TAU)))
+        }
+        Curve3::Spline(s) => Some(s.domain()).map(|d| (d.0, d.1, None)),
+        // Compound carriers: the trimmed window is its own domain (no
+        // period); the offset follows its basis. These only arrive through
+        // the DRAW carrier runtime, never as B-rep edge curves.
+        Curve3::Trimmed(t2) => Some((t2.u1, t2.u2, None)),
+        Curve3::Offset(o) => curve_domain_and_period(&o.basis),
     }
 }
 

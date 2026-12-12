@@ -14,28 +14,11 @@ use nalgebra::{Point2, Point3};
 use ocad_brep::{Body, Curve3};
 use ocad_geom::Curve2;
 
-/// A trimmed curve carrier (`Geom_TrimmedCurve`): the basis curve with the
-/// parameter window `[u1, u2]` shifted onto `[0, u2 - u1]` (OCCT
-/// `TrimmedCurve::Value(U) = basis->Value(U + first)`).
-#[derive(Clone)]
-pub struct Trimmed3 {
-    pub basis: Curve3,
-    pub u1: f64,
-    pub u2: f64,
-}
-
-/// The 2D trimmed carrier twin.
-#[derive(Clone)]
-pub struct Trimmed2 {
-    pub basis: Curve2,
-    pub u1: f64,
-    pub u2: f64,
-}
-
 /// What a curve-carrier name resolves to: the underlying curve, its
 /// accessible parameter window on the BASIS parametrization, and the shift
-/// the carrier applies to its own argument (OCCT
-/// `TrimmedCurve::Value(U) = basis(U + first)`).
+/// the carrier applies to its own argument. Trimming and offsetting are
+/// kernel-level compound variants (ocad-brep `Curve3::Trimmed/Offset`),
+/// so the window/shift view derives uniformly from `Curve3::domain()`.
 #[derive(Clone)]
 pub struct Carrier3 {
     pub curve: Curve3,
@@ -110,10 +93,6 @@ pub enum Var {
     Pnt3(Point3<f64>),
     /// `DrawTrSurf::Set(name, gp_Pnt2d)`.
     Pnt2(Point2<f64>),
-    /// `Geom_TrimmedCurve` over a 3D basis.
-    Trimmed3(Trimmed3),
-    /// `Geom2d_TrimmedCurve` over a 2D basis.
-    Trimmed2(Trimmed2),
     Num(f64),
 }
 
@@ -242,7 +221,9 @@ impl Session {
     }
 
     /// The 3D carrier view of a name: bare curves carry their natural
-    /// domain; trimmed carriers carry the window with the basis shift.
+    /// domain; trimmed carriers carry their window as the domain (the
+    /// trimmed window IS the basis parameterization — OCCT's
+    /// Geom_TrimmedCurve does not re-base).
     pub fn carrier3(&self, name: &str) -> Option<Carrier3> {
         let key = self.resolve_name(name);
         match self.vars.get(&key) {
@@ -250,11 +231,6 @@ impl Session {
                 domain: c.domain(),
                 curve: c.clone(),
                 shift: 0.0,
-            }),
-            Some(Var::Trimmed3(t)) => Some(Carrier3 {
-                domain: (t.u1, t.u2),
-                curve: t.basis.clone(),
-                shift: t.u1,
             }),
             _ => None,
         }
@@ -266,18 +242,21 @@ impl Session {
         match self.vars.get(&key) {
             Some(Var::Curve2(c)) => Some(Carrier2 {
                 domain: match c {
-                    Curve2::Line(_) => (f64::NEG_INFINITY, f64::INFINITY),
-                    Curve2::Circle(_) => (0.0, std::f64::consts::TAU),
+                    Curve2::Line(_) | Curve2::Parabola(_) | Curve2::Hyperbola(_) => {
+                        (f64::NEG_INFINITY, f64::INFINITY)
+                    }
+                    Curve2::Circle(_) | Curve2::Ellipse(_) => (0.0, std::f64::consts::TAU),
+                    Curve2::Trimmed(t2) => (t2.u1, t2.u2),
+                    Curve2::Offset(o) => match o.basis {
+                        Curve2::Circle(_) | Curve2::Ellipse(_) => (0.0, std::f64::consts::TAU),
+                        _ => (f64::NEG_INFINITY, f64::INFINITY),
+                    },
                     Curve2::Spline(s) => s.domain(),
                 },
                 curve: c.clone(),
                 shift: 0.0,
             }),
-            Some(Var::Trimmed2(t)) => Some(Carrier2 {
-                domain: (t.u1, t.u2),
-                curve: t.basis.clone(),
-                shift: t.u1,
-            }),
+
             _ => None,
         }
     }
@@ -315,16 +294,6 @@ impl Session {
     /// `DrawTrSurf::Set(name, Geom2d_Curve)`.
     pub fn set_curve2d(&mut self, name: &str, curve: Curve2) {
         self.vars.insert(name.to_string(), Var::Curve2(curve));
-    }
-
-    /// `Geom_TrimmedCurve` stored as its own carrier.
-    pub fn set_trimmed3(&mut self, name: &str, trimmed: Trimmed3) {
-        self.vars.insert(name.to_string(), Var::Trimmed3(trimmed));
-    }
-
-    /// `Geom2d_TrimmedCurve` twin.
-    pub fn set_trimmed2(&mut self, name: &str, trimmed: Trimmed2) {
-        self.vars.insert(name.to_string(), Var::Trimmed2(trimmed));
     }
 
     /// `DrawTrSurf::GetPoint(name)`.

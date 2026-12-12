@@ -501,6 +501,10 @@ pub fn loop_uv_signed_area(
             }
             (Curve3::Line(_), None) => (raw0, raw1),
             (Curve3::Spline(_), _) => return Err(DomainError::Unsupported),
+            (Curve3::Ellipse(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_), _) => {
+                return Err(DomainError::Unsupported);
+            }
+            (Curve3::Trimmed(_) | Curve3::Offset(_), _) => return Err(DomainError::Unsupported),
         };
         twice_area += u0 * v1 - u1 * v0;
         cursor = Some(u1);
