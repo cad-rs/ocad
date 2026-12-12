@@ -12,6 +12,7 @@ use crate::commands;
 use crate::convert;
 use crate::curves;
 use crate::harness;
+use crate::polecurves;
 use crate::props;
 use crate::session::Session;
 use crate::transform;
@@ -69,6 +70,7 @@ const NOOP_COMMANDS: &[&str] = &[
     "pu",
     "md",
     "mu",
+    "top",
     "2dpl",
     "2dpd",
     "2dpr",
@@ -317,6 +319,61 @@ impl Registry {
                     name: "offset",
                     bind: Some(Bind::Arg),
                     handler: curves::offset,
+                },
+                // The pole-curve constructors (GeomliteTest_CurveCommands.cxx
+                // polecurve L351-L452 / polecurve2d L454-L553). Every
+                // constructor stores under a[1] -> bind = Arg.
+                Command {
+                    name: "bsplinecurve",
+                    bind: Some(Bind::Arg),
+                    handler: polecurves::bsplinecurve,
+                },
+                Command {
+                    name: "beziercurve",
+                    bind: Some(Bind::Arg),
+                    handler: polecurves::beziercurve,
+                },
+                Command {
+                    name: "2dbsplinecurve",
+                    bind: Some(Bind::Arg),
+                    handler: polecurves::bsplinecurve2d,
+                },
+                Command {
+                    name: "2dbeziercurve",
+                    bind: Some(Bind::Arg),
+                    handler: polecurves::beziercurve2d,
+                },
+                // The in-place pole-curve edits (L586-L1083): they mutate the
+                // stored carrier, so no rebind rides along.
+                Command {
+                    name: "incdeg",
+                    bind: None,
+                    handler: polecurves::incdeg,
+                },
+                Command {
+                    name: "insertknot",
+                    bind: None,
+                    handler: polecurves::insertknot,
+                },
+                Command {
+                    name: "remknot",
+                    bind: None,
+                    handler: polecurves::remknot,
+                },
+                Command {
+                    name: "cmovepoint",
+                    bind: None,
+                    handler: polecurves::cmovepoint,
+                },
+                Command {
+                    name: "cmovetangent",
+                    bind: None,
+                    handler: polecurves::cmovetangent,
+                },
+                Command {
+                    name: "insertpole",
+                    bind: None,
+                    handler: polecurves::insertpole,
                 },
                 // `checkview` without a viewer: DRAWEXE headless errors with
                 // its own "View 1 doesn't exists!" at the screenshot arm —

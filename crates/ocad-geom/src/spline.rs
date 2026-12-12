@@ -134,20 +134,45 @@ impl BSplineCurve {
         Ok((da - dw * c) / w)
     }
 
-    /// Second derivative `d2C/dt2` by a centered difference of the exact
-    /// first derivative (`h` shrinks near the domain ends). The corpus's
-    /// second-derivative checks compare with user-supplied tolerances
-    /// (1e-5..1e-3), for which the h^-2 = 1e-10 truncation error is
-    /// negligible; an exact homogeneous-form second derivative would need
-    /// the derivative-spline construction and lands with the spline kernel
-    /// slice.
+    /// Second derivative `d2C/dt2` exactly, through the derivative-spline
+    /// construction (NURBS Book A3.3) on the homogeneous poles and the
+    /// weights, combined by the quotient rule:
+    /// `C = A/W`, `C' = (A' - C W')/W`, `C'' = (A'' - 2 C' W' - C W'')/W`.
+    /// (The former centered-difference approximation failed the corpus's
+    /// 1e-6 second-derivative comparisons at the domain ends.)
     pub fn second_derivative(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
         let (t0, t1) = self.domain();
-        let h = 1e-5_f64.min((t1 - t0) / 1.0e3);
-        let tt = t.clamp(t0 + h, t1 - h);
-        let minus = self.derivative(tt - h)?;
-        let plus = self.derivative(tt + h)?;
-        Ok((plus - minus) / (2.0 * h))
+        if !(t0..=t1).contains(&t) {
+            return Err(GeomError::OutOfDomain);
+        }
+        if self.degree < 2 {
+            return Ok(Vector3::zeros());
+        }
+        let p = self.degree;
+        let flat = &self.knots;
+        // A carries (w*x, w*y, w*z, w); W carries (w, 0, 0, 1) so its
+        // evaluations read W, W', W'' off the x slot.
+        let a_poles: Vec<Vector4<f64>> = self.controls.iter().map(homogeneous).collect();
+        let w_poles: Vec<Vector4<f64>> = self
+            .controls
+            .iter()
+            .map(|c| Vector4::new(c.w, 0.0, 0.0, 1.0))
+            .collect();
+        let flat1 = &flat[1..flat.len() - 1];
+        let a1 = derivative_poles(&a_poles, p, flat);
+        let w1 = derivative_poles(&w_poles, p, flat);
+        let flat2 = &flat1[1..flat1.len() - 1];
+        let a2 = derivative_poles(&a1, p - 1, flat1);
+        let w2 = derivative_poles(&w1, p - 1, flat1);
+        let a = plain_eval(p, flat, &a_poles, t);
+        let w = a.w;
+        let a1v = plain_eval(p - 1, flat1, &a1, t);
+        let w1v = plain_eval(p - 1, flat1, &w1, t);
+        let a2v = plain_eval(p - 2, flat2, &a2, t);
+        let w2v = plain_eval(p - 2, flat2, &w2, t);
+        let c = a.xyz() / w;
+        let c1 = (a1v.xyz() - w1v.x * c) / w;
+        Ok((a2v.xyz() - 2.0 * w1v.x * c1 - w2v.x * c) / w)
     }
 
     fn homogeneous(&self, t: f64) -> Result<(Vector4<f64>, f64), GeomError> {
@@ -176,6 +201,594 @@ impl BSplineCurve {
                 .collect(),
         }
     }
+    // -----------------------------------------------------------------------
+    // Pole-curve editing (the DRAW bspline/bezier editing commands).
+    //
+    // The algorithms follow the standard references — Boehm insertion
+    // (NURBS Book A5.1), Tiller removal (A5.5) and the OCCT
+    // BSplCLib::MovePoint / MovePointAndTangent shapes
+    // (BSplCLib_CurveComputation.pxx L1746-L1830 / BSplCLib_2.cxx
+    // L567-L940). Degree elevation deliberately diverges from OCCT's
+    // Prautzsch averaging (recorded in docs/tech-selection.md 11): the curve
+    // is fully segmented (Boehm insertion of interior knots up to
+    // multiplicity `degree`) and each Bezier piece is elevated with the
+    // closed form, which produces the same geometry with OCCT's pole count
+    // but a different pole layout when interior knots exist.
+    // -----------------------------------------------------------------------
+
+    /// Compact knot view: the distinct knot values with their multiplicities.
+    pub fn knots_mults(&self) -> (Vec<f64>, Vec<i32>) {
+        let mut knots = Vec::new();
+        let mut mults = Vec::new();
+        for &k in &self.knots {
+            match (knots.last(), mults.last_mut()) {
+                (Some(&last), Some(mult)) if last == k => *mult += 1,
+                _ => {
+                    knots.push(k);
+                    mults.push(1);
+                }
+            }
+        }
+        (knots, mults)
+    }
+
+    /// 1-based compact index of the domain-start knot (OCCT
+    /// `BSplCLib::FirstUKnotIndex`): the first entry whose cumulative
+    /// multiplicity passes `degree`.
+    pub fn first_uknot_index(&self) -> i32 {
+        let (_, mults) = self.knots_mults();
+        let mut cum = 0;
+        for (i, &m) in mults.iter().enumerate() {
+            cum += m;
+            if cum > self.degree as i32 {
+                return i as i32 + 1;
+            }
+        }
+        mults.len() as i32
+    }
+
+    /// 1-based compact index of the domain-end knot (OCCT
+    /// `BSplCLib::LastUKnotIndex`): the last entry whose cumulative
+    /// multiplicity from the tail passes `degree`.
+    pub fn last_uknot_index(&self) -> i32 {
+        let (_, mults) = self.knots_mults();
+        let mut cum = 0;
+        for (i, &m) in mults.iter().enumerate().rev() {
+            cum += m;
+            if cum > self.degree as i32 {
+                return i as i32 + 1;
+            }
+        }
+        1
+    }
+
+    /// Whether the carrier is Bezier-shaped: one clamped span on `[0, 1]`
+    /// (the `beziercurve` construction and the `InsertPoleAfter` family).
+    pub fn is_bezier(&self) -> bool {
+        self.knots.len() == 2 * (self.degree + 1)
+            && self.knots[0] == 0.0
+            && self.knots[self.knots.len() - 1] == 1.0
+    }
+
+    /// OCCT `Geom_BSplineCurve::InsertKnots` (Geom_BSplineCurve.cxx
+    /// L351-L416 over BSplCLib::PrepareInsertKnots + InsertKnots): each pair
+    /// `(knot, mult)` states the TARGET multiplicity at `knot` (OCCT's
+    /// `Add = false`). Validates the knot window and refines the poles
+    /// through the OCCT Boor scheme (`bspl_ops`).
+    pub fn insert_knots_pairs(&mut self, pairs: &[(f64, i32)]) -> Result<(), GeomError> {
+        let (knots, mults) = self.knots_mults();
+        let insertions: Vec<crate::bspl_ops::KnotInsertion> = pairs
+            .iter()
+            .map(|&(knot, target)| crate::bspl_ops::KnotInsertion::new(knot, target))
+            .collect();
+        if insertions.is_empty() {
+            return Ok(());
+        }
+        let (nb_poles, _) =
+            crate::bspl_ops::prepare_insertions(self.degree, &knots, &mults, &insertions, 1.0e-9)
+                .ok_or(GeomError::InvalidKnots)?;
+        if nb_poles == self.controls.len() {
+            return Ok(());
+        }
+        // The blends run on the HOMOGENEOUS poles (w*x, w*y, w*z, w) — the
+        // space they are exact in for rational carriers (OCCT PLib::SetPoles
+        // packing); the ops answer in the same space.
+        let homogeneous = homogeneous_controls(&self.controls);
+        let (np, nk, nm) =
+            crate::bspl_ops::insert_knots(self.degree, &homogeneous, &knots, &mults, &insertions);
+        self.controls = unhomogeneous_controls(&np);
+        self.knots = expand_knots(&nk, &nm);
+        Ok(())
+    }
+
+    /// Single-knot convenience wrapper over [`BSplineCurve::insert_knots_pairs`].
+    pub fn insert_knot(&mut self, u: f64, target_mult: i32) {
+        let _ = self.insert_knots_pairs(&[(u, target_mult)]);
+    }
+
+    /// OCCT `Geom_BSplineCurve::RemoveKnot` (Geom_BSplineCurve.cxx
+    /// L420-L492 over BSplCLib::RemoveKnot): reduce the multiplicity of the
+    /// compact knot `index` (1-based) to `mult`, rejecting when the
+    /// anti-Boor deviation exceeds `tol`. Returns true when the carrier is
+    /// unchanged or the removal succeeded (the OCCT return convention).
+    pub fn remove_knot(&mut self, index: i32, mult: i32, tol: f64) -> bool {
+        if mult < 0 {
+            return true;
+        }
+        let (knots, mults) = self.knots_mults();
+        if index < 1 || index as usize > knots.len() {
+            return false;
+        }
+        // OCCT L441-L447: step <= 0 is already at the target.
+        if mults[(index - 1) as usize] <= mult {
+            return true;
+        }
+        let homogeneous = homogeneous_controls(&self.controls);
+        match crate::bspl_ops::remove_knot(
+            index,
+            mult,
+            self.degree,
+            &homogeneous,
+            &knots,
+            &mults,
+            tol,
+        ) {
+            Some((np, nk, nm)) => {
+                self.controls = unhomogeneous_controls(&np);
+                self.knots = expand_knots(&nk, &nm);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Degree elevation to `new_degree` (`incdeg`): full segmentation plus
+    /// the closed-form Bezier elevation per piece — docs/tech-selection.md
+    /// 11. The geometry is unchanged; the pole count matches OCCT's
+    /// IncreaseDegree (`poles + step * interior knot count`) and interior
+    /// knots end at multiplicity `new_degree`.
+    pub fn increase_degree(&mut self, new_degree: usize) -> Result<(), GeomError> {
+        if new_degree <= self.degree {
+            return Err(GeomError::DegreeTooSmall);
+        }
+        let (iknots, imults) = self.knots_mults();
+        // Segment-ize: interior knots up to multiplicity `degree` turn each
+        // span into a Bezier piece (the InsertKnots target semantics).
+        for (i, &k) in iknots.iter().enumerate() {
+            let interior = i > 0 && i + 1 < iknots.len();
+            if interior && imults[i] < self.degree as i32 {
+                self.insert_knot(k, self.degree as i32);
+            }
+        }
+        // Fully segmented, the pole blocks overlap at each junction knot
+        // (interior multiplicity = degree): piece j spans the poles
+        // [j*degree .. j*degree + degree].
+        let pieces = (self.controls.len() - 1) / self.degree;
+        // The Bernstein elevation runs on the HOMOGENEOUS poles (w*x, w*y,
+        // w*z, w), so rational weights elevate together with their
+        // positions; the raw (x, y, z, w) controls come back at the end.
+        let mut lifted: Vec<Vector4<f64>> = self.controls.iter().map(homogeneous).collect();
+        for _ in self.degree..new_degree {
+            let p = self.degree;
+            let src = lifted.clone();
+            let mut elevated = Vec::with_capacity(src.len() + pieces);
+            for piece in 0..pieces {
+                let at = piece * p;
+                if piece == 0 {
+                    // Q_0 = P_0; every later piece's first pole IS the
+                    // previous piece's final push (the shared junction).
+                    elevated.push(src[at]);
+                }
+                for i in 1..=p {
+                    // Q_i = (i/(p+1)) P_{i-1} + (1 - i/(p+1)) P_i.
+                    let t = i as f64 / (p + 1) as f64;
+                    elevated.push(t * src[at + i - 1] + (1.0 - t) * src[at + i]);
+                }
+                elevated.push(src[at + p]);
+            }
+            lifted = elevated;
+            self.degree += 1;
+        }
+        self.controls = lifted
+            .iter()
+            .map(|h| Vector4::new(h.x / h.w, h.y / h.w, h.z / h.w, h.w))
+            .collect();
+        // Rebuild the knot vector: ends at new_degree+1, interior knots at
+        // new_degree (the reassembled Bezier pieces).
+        let iknots = self.knots_mults().0;
+        let mut rebuilt = Vec::with_capacity(iknots.len() * (self.degree + 1));
+        for (i, &k) in iknots.iter().enumerate() {
+            let m = if i == 0 || i + 1 == iknots.len() {
+                self.degree + 1
+            } else {
+                self.degree
+            };
+            for _ in 0..m {
+                rebuilt.push(k);
+            }
+        }
+        self.knots = rebuilt;
+        Ok(())
+    }
+
+    /// OCCT `Geom_BSplineCurve::MovePoint` (Geom_BSplineCurve.cxx L1086-L1108
+    /// over BSplCLib_MovePoint, BSplCLib_CurveComputation.pxx L1746-L1830):
+    /// displace the curve point at `u` by `displ` through the poles in
+    /// 1-based `[index1, index2]`, distributing the move over the active
+    /// window by the inverse basis weights. Returns the modified pole range.
+    ///
+    /// The rational arm is always taken (OCCT passes `Weights()` even for
+    /// unit weights; with `w = 1` the coefficient degenerates to the
+    /// polynomial one).
+    pub fn move_point(
+        &mut self,
+        u: f64,
+        displ: nalgebra::Vector3<f64>,
+        index1: i32,
+        index2: i32,
+    ) -> (i32, i32) {
+        let p = self.degree as i32;
+        let n = self.controls.len();
+        let k = span(&self.knots, n, self.degree, u);
+        let first_nonzero = k - self.degree; // 0-based pole of the window start
+        let table = basis_funs(self.degree, &self.knots, u, k);
+        // Basis value of the 1-based pole j: table[j - 1 - first_nonzero].
+        let basis = |j: i32| -> f64 { table[(j - 1 - first_nonzero as i32) as usize] };
+        let mut first_index = first_nonzero as i32 + 1;
+        let mut last_index = first_nonzero as i32 + p;
+        if first_index < index1 {
+            first_index = index1;
+        }
+        if last_index > index2 {
+            last_index = index2;
+        }
+        // kk1: the pole with the largest basis value in the allowed window.
+        let mut kk1 = 0i32;
+        let mut max_value = 0.0f64;
+        for j in first_index..=last_index {
+            if basis(j) > max_value {
+                kk1 = j;
+                max_value = basis(j);
+            }
+        }
+        let mut kk2 = kk1;
+        if kk1 < last_index && (basis(kk1 + 1) - max_value).abs() < 1.0e-10 {
+            kk2 = kk1 + 1;
+        }
+        // D1 over the allowed window with the pole-distance weighting, D2
+        // over the whole active window.
+        let dval = |j: i32| -> f64 {
+            if j < kk1 {
+                (kk1 - j) as f64
+            } else if j > kk2 {
+                (j - kk2) as f64
+            } else {
+                0.0
+            }
+        };
+        let mut d1 = 0.0;
+        for j in first_index..=last_index {
+            d1 += self.controls[(j - 1) as usize].w * basis(j) / (dval(j) + 1.0);
+        }
+        let mut d2 = 0.0;
+        for (offset, &b) in table.iter().enumerate() {
+            d2 += b * self.controls[first_nonzero + offset].w;
+        }
+        let coef = d2 / d1;
+        for j in first_index..=last_index {
+            let i = (j - 1) as usize;
+            let step = (coef / (dval(j) + 1.0)) * displ;
+            let c = &mut self.controls[i];
+            c.x += step.x;
+            c.y += step.y;
+            c.z += step.z;
+        }
+        (first_index, last_index)
+    }
+
+    /// OCCT `Geom_BSplineCurve::MovePointAndTangent` (Geom_BSplineCurve.cxx
+    /// L1123-L1162 over BSplCLib::MovePointAndTangent, BSplCLib_2.cxx
+    /// L567-L940): move the curve point at `u` by `delta` and its tangent by
+    /// `delta_deriv` through two cubic ramp functions built over the
+    /// Schoenberg (Greville) abscissae. `start_cond`/`end_cond` bound the
+    /// pole range that may move (OCCT's `StartingCondition`/`EndingCondition`,
+    /// -1 ..= degree). Returns 0 on success, OCCT's error status otherwise;
+    /// the carrier is unchanged on a nonzero status.
+    pub fn move_point_and_tangent(
+        &mut self,
+        u: f64,
+        delta: nalgebra::Vector3<f64>,
+        delta_deriv: nalgebra::Vector3<f64>,
+        tolerance: f64,
+        start_cond: i32,
+        end_cond: i32,
+    ) -> i32 {
+        let p = self.degree;
+        let num_poles = self.controls.len();
+        let conditions = start_cond + end_cond + 4;
+        if !(start_cond >= -1 && start_cond <= p as i32 && end_cond >= -1 && end_cond <= p as i32)
+            || conditions as usize > num_poles
+        {
+            return 2;
+        }
+        // The window the poles may move in, on the FLAT knot vector (the
+        // OCCT indexes are 1-based: FlatKnots(Lower + Degree) .. Upper -
+        // Degree = the domain ends).
+        let (dom0, dom1) = self.domain();
+        let within = if start_cond == -1 {
+            dom0 <= u
+        } else {
+            dom0 + tolerance < u
+        } && if end_cond == -1 {
+            dom1 >= u
+        } else {
+            dom1 - tolerance > u
+        };
+        if !within {
+            return 1;
+        }
+        // Schoenberg points: pole i (1-based) sits at the average of the
+        // `degree` knots following it (BSplCLib.cxx L3340-L3357).
+        let schoenberg: Vec<f64> = (0..num_poles)
+            .map(|i| {
+                let sum: f64 = self.knots[i..i + p].iter().sum();
+                sum / p as f64
+            })
+            .collect();
+        let start_num_poles = (start_cond + 2) as usize; // 1-based pole index
+        let end_num_poles = num_poles - end_cond as usize - 1;
+        let index = locate_in_sorted(&schoenberg, u, start_num_poles - 1, end_num_poles - 1);
+        // OCCT compares against the FLAT knots in the third arm
+        // (BSplCLib_2.cxx L673-L681), not the Schoenberg points — ported
+        // verbatim.
+        let other_index = if index == start_num_poles - 1 {
+            index + 1
+        } else if index == end_num_poles - 1 || u - self.knots[index] < self.knots[index + 1] - u {
+            index - 1
+        } else {
+            index + 1
+        };
+        // Ramp anchors, extrapolated when the movable window touches the
+        // curve ends (BSplCLib_2.cxx L688-L707).
+        let start_value = if start_num_poles == 1 {
+            2.0 * schoenberg[0] - schoenberg[num_poles - 1]
+        } else {
+            schoenberg[start_num_poles - 2]
+        };
+        let end_value = if end_num_poles == num_poles {
+            2.0 * schoenberg[num_poles - 1] - schoenberg[0]
+        } else {
+            schoenberg[end_num_poles]
+        };
+        let mut first_fn = vec![0.0f64; num_poles];
+        let mut second_fn = vec![0.0f64; num_poles];
+        for ii in (start_num_poles - 1)..=index {
+            let value = (schoenberg[ii] - start_value) / (schoenberg[index] - start_value);
+            first_fn[ii] = value * value * value;
+        }
+        for ii in index..end_num_poles {
+            let value = (end_value - schoenberg[ii]) / (end_value - schoenberg[index]);
+            first_fn[ii] = value * value * value;
+        }
+        for ii in (start_num_poles - 1)..=other_index {
+            let value = (schoenberg[ii] - start_value) / (schoenberg[other_index] - start_value);
+            second_fn[ii] = value * value * value;
+        }
+        for ii in other_index..end_num_poles {
+            let value = (end_value - schoenberg[ii]) / (end_value - schoenberg[other_index]);
+            second_fn[ii] = value * value * value;
+        }
+        // Evaluate both ramps at `u` (value + derivative) in rational form
+        // over the carrier's weights — the same arm OCCT's homogeneous Eval
+        // + RationalDerivatives takes.
+        let f1 = self.eval_pole_function(&first_fn, u);
+        let f2 = self.eval_pole_function(&second_fn, u);
+        // The 2x2 system: f1(U) a + f2(U) b = delta and
+        // f1'(U) a + f2'(U) b = delta_deriv, i.e. A^T [a; b] = [delta; dd].
+        let det = f1[0] * f2[1] - f1[1] * f2[0];
+        if det == 0.0 || !det.is_finite() {
+            return 2;
+        }
+        let m00 = f2[1] / det;
+        let m01 = -f1[1] / det;
+        let m10 = -f2[0] / det;
+        let m11 = f1[0] / det;
+        // a = column 1 of A^{-1} dotted with (delta, dd) — the transpose
+        // solve (BSplCLib_2.cxx L824-L830).
+        let a = m00 * delta + m10 * delta_deriv;
+        let b = m01 * delta + m11 * delta_deriv;
+        for i in 0..num_poles {
+            let step = first_fn[i] * a + second_fn[i] * b;
+            let c = &mut self.controls[i];
+            c.x += step.x;
+            c.y += step.y;
+            c.z += step.z;
+        }
+        0
+    }
+
+    /// Value and first derivative at `u` of the scalar spline whose poles
+    /// are `values` under THIS carrier's knot vector and weights (the
+    /// homogeneous-evaluation arm of OCCT's `Eval` for the ramp functions).
+    fn eval_pole_function(&self, values: &[f64], u: f64) -> [f64; 2] {
+        let n = self.controls.len();
+        let k = span(&self.knots, n, self.degree, u);
+        let table = basis_funs(self.degree, &self.knots, u, k);
+        // Basis derivatives (A1.7 over the same window).
+        let sub = basis_funs(self.degree - 1, &self.knots, u, k);
+        let mut d_weights = vec![0.0f64; self.degree + 1];
+        for j in 0..=self.degree {
+            let i = k - self.degree + j;
+            let denom_left = self.knots[i + self.degree] - self.knots[i];
+            let term_left = if denom_left > 0.0 && j >= 1 {
+                sub[j - 1] / denom_left
+            } else {
+                0.0
+            };
+            let denom_right = self.knots[i + self.degree + 1] - self.knots[i + 1];
+            let term_right = if denom_right > 0.0 && j < self.degree {
+                sub[j] / denom_right
+            } else {
+                0.0
+            };
+            d_weights[j] = self.degree as f64 * (term_left - term_right);
+        }
+        let mut value = 0.0;
+        let mut dvalue = 0.0;
+        let mut w = 0.0;
+        let mut dw = 0.0;
+        for (j, &b) in table.iter().enumerate() {
+            let pole = k - self.degree + j;
+            let weight = self.controls[pole].w;
+            value += b * weight * values[pole];
+            dvalue += d_weights[j] * weight * values[pole];
+            w += b * weight;
+            dw += d_weights[j] * weight;
+        }
+        // Rational form: (A/W)' = (A' - f W')/W (PLib::RationalDerivatives).
+        let f = value / w;
+        [f, (dvalue - f * dw) / w]
+    }
+}
+
+/// OCCT `LocateParameter` over a strictly increasing array (the Schoenberg
+/// points): the position `index` in `[from, to-1]` with `a[index] <= u` and
+/// `u <= a[index + 1]`, epsilon-snapped like BSplCLib.cxx L218-L310 (the
+/// Hunt + epsilon bump + clamp; the zero-width-while loop is dead on a
+/// strictly increasing array).
+fn locate_in_sorted(a: &[f64], u: f64, from: usize, to: usize) -> usize {
+    // Hunt: the largest index with a[index] <= u (a is ascending).
+    let mut index = from;
+    for (i, &v) in a.iter().enumerate().skip(from).take(to + 1 - from) {
+        if v <= u {
+            index = i;
+        } else {
+            break;
+        }
+    }
+    // Epsilon snap to the next entry when u sits on it.
+    let eps = f64::EPSILON * (a.last().unwrap_or(&0.0).abs().max(u.abs()));
+    if index + 1 < a.len() && (u - a[index + 1]).abs() <= eps {
+        index += 1;
+    }
+    index.min(to.saturating_sub(1)).max(from)
+}
+
+/// Largest `k` in `[degree, n-1]` with `knots[k] <= t`, clamped for `t` at the
+/// upper domain end.
+fn span(knots: &[f64], n: usize, degree: usize, t: f64) -> usize {
+    if t >= knots[n] {
+        return n - 1;
+    }
+    let mut k = degree;
+    while k + 1 < n && knots[k + 1] <= t {
+        k += 1;
+    }
+    k
+}
+
+/// Homogeneous lift of a control point: `(w*x, w*y, w*z, w)`.
+fn homogeneous(c: &Vector4<f64>) -> Vector4<f64> {
+    Vector4::new(c.w * c.x, c.w * c.y, c.w * c.z, c.w)
+}
+
+/// Cox-de Boor basis functions of degree `degree` on the control window whose
+/// last index is the span `k`.
+///
+/// Zero-width knot spans contribute nothing (their quotients are skipped),
+/// and the half-open span convention with a closed last span comes from
+/// [`span`], so the clamped ends evaluate to exactly the first/last control.
+fn basis_funs(degree: usize, knots: &[f64], t: f64, k: usize) -> Vec<f64> {
+    // NURBS Book A2.2: n[r] holds the degree-(j-1) basis during level j, and
+    // zero-width knot spans make the quotient zero (their basis is zero).
+    let mut n = vec![0.0; degree + 1];
+    n[0] = 1.0;
+    for j in 1..=degree {
+        let mut saved = 0.0;
+        for r in 0..j {
+            let denom = knots[k + 1 + r] - knots[k - j + 1 + r];
+            let temp = if denom > 0.0 { n[r] / denom } else { 0.0 };
+            n[r] = saved + (knots[k + 1 + r] - t) * temp;
+            saved = (t - knots[k - j + 1 + r]) * temp;
+        }
+        n[j] = saved;
+    }
+    n
+}
+
+/// The controls in HOMOGENEOUS form `(w*x, w*y, w*z, w)` — the space the
+/// knot-operation blends are exact in for rational carriers.
+fn homogeneous_controls(controls: &[Vector4<f64>]) -> Vec<Vector4<f64>> {
+    controls
+        .iter()
+        .map(|c| Vector4::new(c.w * c.x, c.w * c.y, c.w * c.z, c.w))
+        .collect()
+}
+
+/// The inverse of [`homogeneous_controls`].
+fn unhomogeneous_controls(homogeneous: &[Vector4<f64>]) -> Vec<Vector4<f64>> {
+    homogeneous
+        .iter()
+        .map(|c| Vector4::new(c.x / c.w, c.y / c.w, c.z / c.w, c.w))
+        .collect()
+}
+
+/// The expanded knot vector from the compact (knots, mults) form.
+fn expand_knots(knots: &[f64], mults: &[i32]) -> Vec<f64> {
+    let mut flat = Vec::with_capacity(mults.iter().map(|&m| m.max(0) as usize).sum());
+    for (&k, &m) in knots.iter().zip(mults.iter()) {
+        for _ in 0..m.max(0) {
+            flat.push(k);
+        }
+    }
+    flat
+}
+
+/// The derivative-curve poles (NURBS Book A3.3): `Q_i = q (P_{i+1} - P_i)
+/// / (V[i+q+1] - V[i+1])` over the SAME knot vector, for a degree-`q`
+/// spline; the derivative spline itself runs on `knots[1..len-1]`. A zero
+/// span (degenerate pair) contributes a zero pole.
+fn derivative_poles(poles: &[Vector4<f64>], degree: usize, knots: &[f64]) -> Vec<Vector4<f64>> {
+    let q = degree as f64;
+    (0..poles.len().saturating_sub(1))
+        .map(|i| {
+            let denom = knots[i + degree + 1] - knots[i + 1];
+            if denom == 0.0 {
+                Vector4::zeros()
+            } else {
+                q * (poles[i + 1] - poles[i]) / denom
+            }
+        })
+        .collect()
+}
+
+/// Plain de Boor evaluation of a polynomial spline in homogeneous pole form
+/// (no further lift or division — the callers manage the quotient rule).
+fn plain_eval(degree: usize, knots: &[f64], poles: &[Vector4<f64>], t: f64) -> Vector4<f64> {
+    let k = span(knots, poles.len(), degree, t);
+    let basis = basis_funs(degree, knots, t, k);
+    let mut h = Vector4::zeros();
+    for (offset, &b) in basis.iter().enumerate() {
+        h += b * poles[k - degree + offset];
+    }
+    h
+}
+
+/// Homogeneous point: basis values times the lifted control window, summed in
+/// fixed ascending order (determinism, 5.3).
+fn homogeneous_at(
+    degree: usize,
+    knots: &[f64],
+    controls: &[Vector4<f64>],
+    t: f64,
+    k: usize,
+) -> Vector4<f64> {
+    let basis = basis_funs(degree, knots, t, k);
+    let mut h = Vector4::zeros();
+    for (offset, &coeff) in basis.iter().enumerate() {
+        h += coeff * homogeneous(&controls[k - degree + offset]);
+    }
+    h
 }
 
 /// A clamped tensor-product B-spline surface; controls form an `n_u * n_v`
@@ -289,65 +902,6 @@ impl BSplineSurface {
     }
 }
 
-/// Largest `k` in `[degree, n-1]` with `knots[k] <= t`, clamped for `t` at the
-/// upper domain end.
-fn span(knots: &[f64], n: usize, degree: usize, t: f64) -> usize {
-    if t >= knots[n] {
-        return n - 1;
-    }
-    let mut k = degree;
-    while k + 1 < n && knots[k + 1] <= t {
-        k += 1;
-    }
-    k
-}
-
-/// Homogeneous lift of a control point: `(w*x, w*y, w*z, w)`.
-fn homogeneous(c: &Vector4<f64>) -> Vector4<f64> {
-    Vector4::new(c.w * c.x, c.w * c.y, c.w * c.z, c.w)
-}
-
-/// Cox-de Boor basis functions of degree `degree` on the control window whose
-/// last index is the span `k`.
-///
-/// Zero-width knot spans contribute nothing (their quotients are skipped),
-/// and the half-open span convention with a closed last span comes from
-/// [`span`], so the clamped ends evaluate to exactly the first/last control.
-fn basis_funs(degree: usize, knots: &[f64], t: f64, k: usize) -> Vec<f64> {
-    // NURBS Book A2.2: n[r] holds the degree-(j-1) basis during level j, and
-    // zero-width knot spans make the quotient zero (their basis is zero).
-    let mut n = vec![0.0; degree + 1];
-    n[0] = 1.0;
-    for j in 1..=degree {
-        let mut saved = 0.0;
-        for r in 0..j {
-            let denom = knots[k + 1 + r] - knots[k - j + 1 + r];
-            let temp = if denom > 0.0 { n[r] / denom } else { 0.0 };
-            n[r] = saved + (knots[k + 1 + r] - t) * temp;
-            saved = (t - knots[k - j + 1 + r]) * temp;
-        }
-        n[j] = saved;
-    }
-    n
-}
-
-/// Homogeneous point: basis values times the lifted control window, summed in
-/// fixed ascending order (determinism, 5.3).
-fn homogeneous_at(
-    degree: usize,
-    knots: &[f64],
-    controls: &[Vector4<f64>],
-    t: f64,
-    k: usize,
-) -> Vector4<f64> {
-    let basis = basis_funs(degree, knots, t, k);
-    let mut h = Vector4::zeros();
-    for (offset, &coeff) in basis.iter().enumerate() {
-        h += coeff * homogeneous(&controls[k - degree + offset]);
-    }
-    h
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -358,6 +912,402 @@ mod tests {
             .iter()
             .map(|(x, y, z)| Vector4::new(*x, *y, *z, 1.0))
             .collect()
+    }
+
+    // ------------------------------------------------------------------
+    // Knot-operation invariants (the bspl_ops math contract): geometry
+    // preservation, count bookkeeping and the OCCT return conventions.
+    // ------------------------------------------------------------------
+
+    /// Max point deviation between two curves over a dense domain sweep
+    /// (junction knots included: the carriers agree at least C0 there).
+    fn sample_error(a: &BSplineCurve, b: &BSplineCurve) -> f64 {
+        let (t0, t1) = a.domain();
+        let mut worst = 0.0f64;
+        for k in 0..=200 {
+            let t = t0 + (t1 - t0) * (k as f64 / 200.0);
+            let pa = a.point(t).unwrap();
+            let pb = b.point(t).unwrap();
+            worst = worst.max((pa - pb).norm());
+        }
+        worst
+    }
+
+    /// The corpus `bsplinecurve/A3` shape: degree 3, three interior knots.
+    fn poly_three_segment() -> BSplineCurve {
+        BSplineCurve::try_new(
+            3,
+            vec![0., 0., 0., 0., 1., 2., 3., 4., 4., 4., 4.],
+            vec![
+                Vector4::new(0., 0., 0., 1.),
+                Vector4::new(1., 2., 0., 1.),
+                Vector4::new(2., 2., 0., 1.),
+                Vector4::new(2., 2., 0., 1.),
+                Vector4::new(3., 2., 0., 1.),
+                Vector4::new(4., 2., 0., 1.),
+                Vector4::new(5., 4., 0., 1.),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// The corpus `bsplinecurve/A5` shape: rational, three interior knots.
+    fn rational_three_segment() -> BSplineCurve {
+        BSplineCurve::try_new(
+            3,
+            vec![0., 0., 0., 0., 1., 2., 3., 4., 4., 4., 4.],
+            vec![
+                Vector4::new(0., 0., 0., 0.8),
+                Vector4::new(1., 0.5, 0., 0.6),
+                Vector4::new(2., 1., 0., 0.5),
+                Vector4::new(2., 2., 0., 1.),
+                Vector4::new(3., 1.5, 0., 1.),
+                Vector4::new(4., 1.5, 0., 1.),
+                Vector4::new(5., 2., 0., 1.),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn cubic_bezier_weighted(w1: f64, w2: f64) -> BSplineCurve {
+        BSplineCurve::try_new(
+            3,
+            vec![0., 0., 0., 0., 1., 1., 1., 1.],
+            vec![
+                Vector4::new(0., 0., 0., 1.),
+                Vector4::new(1., 0., 0., w1),
+                Vector4::new(1., 1., 0., w2),
+                Vector4::new(0., 1., 0., 1.),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn insert_knot_preserves_the_geometry() {
+        /// One insert sweep: a name, the carrier and the requested
+        /// (knot, target multiplicity) pairs.
+        type InsertCase<'a> = (&'a str, BSplineCurve, Vec<(f64, i32)>);
+        let cases: Vec<InsertCase> = vec![
+            (
+                "poly1",
+                cubic_bezier_weighted(1.0, 1.0),
+                vec![(0.5, 1), (0.5, 3), (0.0, 1), (0.3, 2)],
+            ),
+            (
+                "poly3",
+                poly_three_segment(),
+                vec![(0.5, 1), (1.0, 2), (1.5, 1), (2.0, 3), (3.9, 1), (0.3, 2)],
+            ),
+            (
+                "rat1",
+                cubic_bezier_weighted(0.6, 0.6),
+                vec![(0.5, 2), (0.25, 1)],
+            ),
+            (
+                "rat3",
+                rational_three_segment(),
+                vec![(0.5, 1), (2.0, 2), (1.5, 2), (0.3, 1)],
+            ),
+        ];
+        for (name, base, inserts) in cases {
+            for (u, m) in inserts {
+                let mut c = base.clone();
+                c.insert_knots_pairs(&[(u, m)]).unwrap();
+                let err = sample_error(&base, &c);
+                assert!(err < 1e-10, "{name} insert ({u},{m}): err {err}");
+                // Count bookkeeping: n = sigma - degree - 1.
+                let (_, mults) = c.knots_mults();
+                let sigma: i32 = mults.iter().sum();
+                assert_eq!(
+                    c.controls().len(),
+                    (sigma - c.degree() as i32 - 1) as usize,
+                    "{name} insert ({u},{m})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn insert_knot_target_semantics_and_window() {
+        // A target multiplicity at or below the existing one is a no-op.
+        let mut c = poly_three_segment();
+        let before = c.clone();
+        c.insert_knots_pairs(&[(2.0, 1)]).unwrap();
+        assert_eq!(c.controls().len(), before.controls().len());
+        assert_eq!(c.knots_mults(), before.knots_mults());
+        // A knot outside the domain window is refused.
+        assert!(c.insert_knots_pairs(&[(5.0, 1)]).is_err());
+        assert!(c.insert_knots_pairs(&[(-1.0, 1)]).is_err());
+        // Decreasing knot lists are refused.
+        assert!(c.insert_knots_pairs(&[(2.5, 1), (1.5, 1)]).is_err());
+        // The refusal leaves the carrier untouched.
+        assert_eq!(c.controls().len(), before.controls().len());
+    }
+
+    #[test]
+    fn remove_knot_round_trips_an_inserted_knot() {
+        let base = poly_three_segment();
+        let mut c = base.clone();
+        c.insert_knots_pairs(&[(1.5, 1)]).unwrap();
+        let (knots, _) = c.knots_mults();
+        let at = knots.iter().position(|&k| k == 1.5).unwrap() as i32 + 1;
+        assert!(
+            c.remove_knot(at, 0, 1e-9),
+            "a freshly inserted knot removes exactly"
+        );
+        let err = sample_error(&base, &c);
+        assert!(err < 1e-10, "round-trip err {err}");
+        assert_eq!(c.knots_mults(), base.knots_mults());
+        assert_eq!(c.controls().len(), base.controls().len());
+    }
+
+    #[test]
+    fn remove_knot_rejects_and_guards() {
+        // Removing an original interior knot moves the curve: rejected
+        // below the anti-Boor deviation (1.0 for this corner), accepted
+        // above it. The accept path is anchored against the local
+        // DRAWEXE-8.0.2 `remknot b 2 0 100` run (same construction): the
+        // resulting poles are exactly the DRAWEXE dump.
+        let mut c = poly_three_segment();
+        let before = c.clone();
+        assert!(!c.remove_knot(2, 0, 1e-12));
+        assert!(!c.remove_knot(2, 0, 0.5), "the corner deviation is 1.0");
+        assert_eq!(c.controls().len(), before.controls().len());
+        assert_eq!(c.knots_mults(), before.knots_mults());
+        // The clamped end knots are not removable.
+        assert!(!c.remove_knot(1, 0, 1.0));
+        assert!(!c.remove_knot(5, 0, 1.0));
+        // Accepted at a generous tolerance; the DRAWEXE anchor.
+        assert!(c.remove_knot(2, 0, 100.0));
+        let want: Vec<Vector4<f64>> = [
+            [0.0, 0.0, 0.0],
+            [2.0, 4.0, 0.0],
+            [1.83333333333333, 0.0, 0.0],
+            [3.0, 2.0, 0.0],
+            [4.0, 2.0, 0.0],
+            [5.0, 4.0, 0.0],
+        ]
+        .iter()
+        .map(|p| Vector4::new(p[0], p[1], p[2], 1.0))
+        .collect();
+        let got: Vec<_> = c.controls().to_vec();
+        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!((g - w).norm() < 1e-12, "pole {i}: {g:?} vs {w:?}");
+        }
+        assert_eq!(c.knots_mults().0, vec![0.0, 2.0, 3.0, 4.0]);
+        assert_eq!(c.knots_mults().1, vec![4, 1, 1, 4]);
+    }
+
+    #[test]
+    fn increase_degree_preserves_the_geometry() {
+        let cases: [(&str, BSplineCurve, usize); 4] = [
+            ("poly1", cubic_bezier_weighted(1.0, 1.0), 6),
+            ("poly3", poly_three_segment(), 6),
+            ("rat1", cubic_bezier_weighted(0.6, 0.6), 6),
+            ("rat3", rational_three_segment(), 6),
+        ];
+        for (name, base, target) in cases {
+            let mut c = base.clone();
+            c.increase_degree(target).unwrap();
+            let err = sample_error(&base, &c);
+            assert!(err < 1e-9, "{name} to deg {target}: err {err}");
+            // Layout: ends at target+1, interior knots at target, and the
+            // pole count consistent with the knot vector.
+            let (_, mults) = c.knots_mults();
+            assert_eq!(mults[0], (target + 1) as i32, "{name}");
+            assert_eq!(*mults.last().unwrap(), (target + 1) as i32, "{name}");
+            for &m in &mults[1..mults.len() - 1] {
+                assert_eq!(m, target as i32, "{name}");
+            }
+            let sigma: i32 = mults.iter().sum();
+            assert_eq!(
+                c.controls().len(),
+                (sigma - target as i32 - 1) as usize,
+                "{name}"
+            );
+            assert_eq!(c.degree(), target, "{name}");
+        }
+        // Degree reduction and repeats are refused.
+        let mut c = poly_three_segment();
+        assert!(c.increase_degree(3).is_err());
+        assert!(c.increase_degree(2).is_err());
+    }
+
+    #[test]
+    fn move_point_hits_the_target_exactly() {
+        for (name, base, u) in [
+            ("poly3", poly_three_segment(), 1.7),
+            ("poly1", cubic_bezier_weighted(1.0, 1.0), 0.3),
+            ("rat3", rational_three_segment(), 1.7),
+            ("rat1", cubic_bezier_weighted(0.6, 0.6), 0.5),
+        ] {
+            let mut c = base.clone();
+            let before = c.point(u).unwrap();
+            let displ = nalgebra::Vector3::new(0.0, 0.5, 0.0);
+            let np = c.controls().len() as i32;
+            let (first, last) = c.move_point(u, displ, 0, np);
+            assert!(first >= 1 && last <= np, "{name}");
+            let after = c.point(u).unwrap();
+            let want = before + displ;
+            assert!(
+                (after - want).norm() < 1e-9,
+                "{name}: {after:?} vs {want:?}"
+            );
+            // Poles outside the reported window are untouched.
+            let base_controls = base.controls();
+            let controls = c.controls();
+            for i in 0..base_controls.len() {
+                let j = i as i32 + 1;
+                if j < first || j > last {
+                    assert_eq!(controls[i], base_controls[i], "{name} pole {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn move_point_and_tangent_hits_both_targets() {
+        for (name, base, u, cond) in [
+            ("poly3", poly_three_segment(), 1.7, 1),
+            ("poly1", cubic_bezier_weighted(1.0, 1.0), 0.5, 0),
+            ("rat3", rational_three_segment(), 1.7, 1),
+            ("rat1", cubic_bezier_weighted(0.6, 0.6), 0.5, 0),
+        ] {
+            let mut c = base.clone();
+            let p0 = c.point(u).unwrap();
+            let d0 = c.derivative(u).unwrap();
+            let target_point = p0 + nalgebra::Vector3::new(0.0, 0.5, 0.0);
+            let target_tangent = d0 * 2.0;
+            let status = c.move_point_and_tangent(
+                u,
+                target_point - p0,
+                target_tangent - d0,
+                1.0e-5,
+                cond,
+                cond,
+            );
+            assert_eq!(status, 0, "{name}");
+            let p1 = c.point(u).unwrap();
+            let d1 = c.derivative(u).unwrap();
+            assert!((p1 - target_point).norm() < 1e-9, "{name} point {p1:?}");
+            assert!((d1 - target_tangent).norm() < 1e-9, "{name} tangent {d1:?}");
+        }
+    }
+
+    #[test]
+    fn move_point_and_tangent_reports_the_error_statuses() {
+        let mut c = poly_three_segment();
+        let before = c.clone();
+        // conditions = start + end + 4 > num_poles: status 2, no change.
+        let status = c.move_point_and_tangent(
+            1.7,
+            nalgebra::Vector3::new(0.0, 0.1, 0.0),
+            nalgebra::Vector3::zeros(),
+            1.0e-5,
+            4,
+            4,
+        );
+        assert_eq!(status, 2);
+        assert_eq!(c.controls(), before.controls());
+        // u outside the movable window: status 1, no change.
+        let status = c.move_point_and_tangent(
+            4.5,
+            nalgebra::Vector3::new(0.0, 0.1, 0.0),
+            nalgebra::Vector3::zeros(),
+            1.0e-5,
+            1,
+            1,
+        );
+        assert_eq!(status, 1);
+        assert_eq!(c.controls(), before.controls());
+    }
+
+    #[test]
+    fn second_derivative_is_exact_at_the_domain_ends() {
+        // Polynomial cubic: C''(t) = 6[(1-t)(P2-2P1+P0) + t(P3-2P2+P1)].
+        let c = cubic_bezier_weighted(1.0, 1.0);
+        let p: Vec<_> = c.controls().iter().map(|q| q.xyz()).collect();
+        for k in 0..=20 {
+            let t = k as f64 / 20.0;
+            let want =
+                6.0 * ((1.0 - t) * (p[2] - 2.0 * p[1] + p[0]) + t * (p[3] - 2.0 * p[2] + p[1]));
+            let got = c.second_derivative(t).unwrap();
+            assert!((got - want).norm() < 1e-12, "t={t} {got:?} vs {want:?}");
+        }
+        // The rational quarter circle: the reference C'' comes from the
+        // closed Bernstein form of the homogeneous numerator/denominator
+        // (N = sum B_i w_i P_i, D = sum B_i w_i; C'' = (N'' - 2 C' D'
+        // - C D'')/D). The u parameter is NOT the arc angle, so the naive
+        // -(C - center) identity does not hold.
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let circle = BSplineCurve::try_new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                Vector4::new(1.0, 0.0, 0.0, 1.0),
+                Vector4::new(1.0, 1.0, 0.0, w),
+                Vector4::new(0.0, 1.0, 0.0, 1.0),
+            ],
+        )
+        .unwrap();
+        let b2 = |i: usize, u: f64| -> f64 {
+            match i {
+                0 => (1.0 - u) * (1.0 - u),
+                1 => 2.0 * u * (1.0 - u),
+                _ => u * u,
+            }
+        };
+        let db2 = |i: usize, u: f64| -> f64 {
+            match i {
+                0 => -2.0 * (1.0 - u),
+                1 => 2.0 - 4.0 * u,
+                _ => 2.0 * u,
+            }
+        };
+        let poles: Vec<_> = circle.controls().iter().map(|c| c.xyz()).collect();
+        let weights: Vec<_> = circle.controls().iter().map(|c| c.w).collect();
+        for k in 0..=10 {
+            let u = k as f64 / 10.0;
+            let mut n = nalgebra::Vector3::zeros();
+            let mut d = 0.0;
+            let mut dn = nalgebra::Vector3::zeros();
+            let mut dd = 0.0;
+            let mut d2n = nalgebra::Vector3::zeros();
+            let mut d2d = 0.0;
+            for i in 0..3 {
+                let bw = weights[i];
+                n += b2(i, u) * bw * poles[i];
+                d += b2(i, u) * bw;
+                dn += db2(i, u) * bw * poles[i];
+                dd += db2(i, u) * bw;
+                let d2 = match i {
+                    0 => 2.0,
+                    1 => -4.0,
+                    _ => 2.0,
+                };
+                d2n += d2 * bw * poles[i];
+                d2d += d2 * bw;
+            }
+            let c = n / d;
+            let c1 = (dn - c * dd) / d;
+            let want = (d2n - 2.0 * c1 * dd - c * d2d) / d;
+            let got = circle.second_derivative(u).unwrap();
+            assert!((got - want).norm() < 1e-12, "u={u} {got:?} vs {want:?}");
+        }
+        // Cross-check against a centered difference of the exact first
+        // derivative at interior points.
+        let c3 = poly_three_segment();
+        let (t0, t1) = c3.domain();
+        let h = 1e-6;
+        for k in 1..20 {
+            let t = t0 + (t1 - t0) * (k as f64 / 20.0);
+            let minus = c3.derivative(t - h).unwrap();
+            let plus = c3.derivative(t + h).unwrap();
+            let want = (plus - minus) / (2.0 * h);
+            let got = c3.second_derivative(t).unwrap();
+            assert!((got - want).norm() < 1e-5, "t={t} {got:?} vs {want:?}");
+        }
     }
 
     #[test]

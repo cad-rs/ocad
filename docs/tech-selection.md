@@ -291,6 +291,14 @@ geometry 语料全绿所需的裁剪/偏移能力, 语义全部对拍 OCCT 源�
 - **升阶实现取舍**: incdeg/incudeg/incvdeg 用"结点全段化 (Boehm 插入到重数 d) +
   Bezier 升阶 (闭式) + 保持结点向量"——与 OCCT 的 A5.9 同曲线不同极点布局
   (内部结点重数 d 而非 d+1), checklength 类判决只读长度故无差异; 差异记录于此.
+- **结点操作内核 (bspl_ops)**: 插入 = 逐步 Boehm (NURBS Book A5.1, 目标重数
+  语义 = OCCT InsertKnots Add=false); 移除 = OCCT AntiBoorScheme (BSplCLib.cxx
+  L1075-L1160) 的双级联 + 交点偏差容差; 校验 = PrepareInsertKnots. 实现 Rust 化
+  (0-based 切片 + Vector4 齐次极点, 不继承 OCCT 的 1-based 游标/包装拷贝),
+  语义锚点 = scipy.interpolate.BSpline::insert_knot (temp/bspl-ref 生成) 与本机
+  DRAWEXE-8.0.2 remknot 实测 (角点结点 tol 0.5 拒/100 接, 极点逐一相等).
+  二阶导 = 齐次导函数样条两次构造 + 商法则 (NURBS Book A3.3)——语料 B1/B7 的
+  1e-6 D2 对拍否决了此前的中心差分近似.
 - **DRAWEXE 对拍配方** (TS-43 的工具知识): `CSF_OCCTResourcePath=<OCCT>/resources
   DRAWEXE-8.0.2 -f script.tcl`, 脚本首行 `pload TOPTEST`; 语料判决以
   `checklength/checkdump` 的文本正则为准.

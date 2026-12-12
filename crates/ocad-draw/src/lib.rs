@@ -24,6 +24,7 @@ pub mod convert;
 pub mod curves;
 pub mod expr;
 pub mod harness;
+pub mod polecurves;
 pub mod prelude;
 pub mod props;
 pub mod protocol;

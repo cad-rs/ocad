@@ -6,6 +6,7 @@
 //! See docs/requirements.md for the responsibilities of this crate.
 
 pub mod analytic;
+pub mod bspl_ops;
 pub mod conics;
 pub mod curves2d;
 pub mod error;
