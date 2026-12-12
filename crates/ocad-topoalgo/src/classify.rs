@@ -229,7 +229,7 @@ mod tests {
     }
 
     /// Builds the unit cube with a shared edge pool.
-    pub(crate) fn unit_cube() -> (Body, SolidId) {
+    fn unit_cube() -> (Body, SolidId) {
         let corners = [
             [0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
@@ -288,16 +288,16 @@ mod tests {
             };
         // Faces, each an outward loop: bottom (z=0, normal -z => clockwise
         // seen from +z), top, and four sides.
-        let quads: [(usize, [usize; 4], nalgebra::Point3<f64>); 6] = [
-            (0, [3, 2, 1, 0], Point3::new(0.0, 0.0, 0.0)), // bottom, normal -z
-            (1, [4, 5, 6, 7], Point3::new(0.0, 0.0, 1.0)), // top, normal +z
-            (2, [0, 1, 5, 4], Point3::new(0.0, 0.0, 0.0)), // front y=0, normal -y
-            (3, [1, 2, 6, 5], Point3::new(1.0, 0.0, 0.0)), // right x=1, +x
-            (4, [2, 3, 7, 6], Point3::new(0.0, 1.0, 0.0)), // back y=1, +y
-            (5, [3, 0, 4, 7], Point3::new(-1.0, 0.0, 0.0)), // left x=0, -x
+        let quads: [([usize; 4], nalgebra::Point3<f64>); 6] = [
+            ([3, 2, 1, 0], Point3::new(0.0, 0.0, 0.0)), // bottom, normal -z
+            ([4, 5, 6, 7], Point3::new(0.0, 0.0, 1.0)), // top, normal +z
+            ([0, 1, 5, 4], Point3::new(0.0, 0.0, 0.0)), // front y=0, normal -y
+            ([1, 2, 6, 5], Point3::new(1.0, 0.0, 0.0)), // right x=1, +x
+            ([2, 3, 7, 6], Point3::new(0.0, 1.0, 0.0)), // back y=1, +y
+            ([3, 0, 4, 7], Point3::new(-1.0, 0.0, 0.0)), // left x=0, -x
         ];
         let mut face_ids = Vec::new();
-        for (surface_index, order, origin) in quads {
+        for (order, origin) in quads {
             let mut uses = Vec::new();
             for w in order.windows(2) {
                 let (e, forward) = edge_of(w[0], w[1], &edges);
@@ -313,7 +313,6 @@ mod tests {
                 Point3::from_slice(&corners[order[3]]) - Point3::from_slice(&corners[order[0]]);
             let u3 = u3.normalize();
             let v3 = v3.normalize();
-            let _ = surface_index;
             let face = b
                 .add_face(
                     Surface::Plane(Plane::try_new(origin, u3, v3).unwrap()),

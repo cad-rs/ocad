@@ -205,6 +205,8 @@ pub struct Plane {
 }
 
 impl Plane {
+    /// Builds a plane from its anchor point and an orthonormal `(u, v)`
+    /// frame (the normal follows as `u x v`).
     pub fn try_new(
         origin: Point3<f64>,
         u_dir: Vector3<f64>,
@@ -549,6 +551,14 @@ pub enum AnalyticSurface {
     Torus(Torus),
 }
 
+/// The in-plane directions at angle `u`: the tangent (`-sin X + cos Y`)
+/// and the radial (`cos X + sin Y`) — the two vectors every
+/// surface-of-revolution partial derivative composes from.
+fn plane_axes(u: f64, x_dir: Vector3<f64>, y_dir: Vector3<f64>) -> (Vector3<f64>, Vector3<f64>) {
+    let (c, s) = (cos(u), sin(u));
+    (-s * x_dir + c * y_dir, c * x_dir + s * y_dir)
+}
+
 impl AnalyticSurface {
     /// Position plus the unit normal from the analytic partial derivatives.
     pub fn evaluate(&self, u: f64, v: f64) -> SurfacePoint {
@@ -559,29 +569,26 @@ impl AnalyticSurface {
             }
             AnalyticSurface::Cylinder(s) => {
                 let p = s.point(u, v);
-                let du = s.radius * (-sin(u) * s.x_dir + cos(u) * s.y_dir);
-                (p, du, s.axis)
+                let (du, _) = plane_axes(u, s.x_dir, s.y_dir);
+                (p, s.radius * du, s.axis)
             }
             AnalyticSurface::Cone(s) => {
                 let p = s.point(u, v);
-                let du = v * tan(s.semi_angle) * (-sin(u) * s.x_dir + cos(u) * s.y_dir);
-                let dv = s.axis + tan(s.semi_angle) * (cos(u) * s.x_dir + sin(u) * s.y_dir);
-                (p, du, dv)
+                let (du, radial) = plane_axes(u, s.x_dir, s.y_dir);
+                let slope = tan(s.semi_angle);
+                (p, v * slope * du, s.axis + slope * radial)
             }
             AnalyticSurface::Sphere(s) => {
                 let p = s.point(u, v);
-                let du = s.radius * cos(v) * (-sin(u) * s.x_dir + cos(u) * s.y_dir);
-                let dv =
-                    s.radius * (-sin(v) * (cos(u) * s.x_dir + sin(u) * s.y_dir) + cos(v) * s.z_dir);
-                (p, du, dv)
+                let (du, radial) = plane_axes(u, s.x_dir, s.y_dir);
+                let dv = s.radius * (-sin(v) * radial + cos(v) * s.z_dir);
+                (p, s.radius * cos(v) * du, dv)
             }
             AnalyticSurface::Torus(s) => {
                 let p = s.point(u, v);
-                let du = (s.major_radius + s.minor_radius * cos(v))
-                    * (-sin(u) * s.x_dir + cos(u) * s.y_dir);
-                let dv = s.minor_radius
-                    * (-sin(v) * (cos(u) * s.x_dir + sin(u) * s.y_dir) + cos(v) * s.z_dir);
-                (p, du, dv)
+                let (du, radial) = plane_axes(u, s.x_dir, s.y_dir);
+                let dv = s.minor_radius * (-sin(v) * radial + cos(v) * s.z_dir);
+                (p, (s.major_radius + s.minor_radius * cos(v)) * du, dv)
             }
         };
         SurfacePoint {

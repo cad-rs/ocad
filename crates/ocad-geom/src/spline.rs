@@ -302,8 +302,8 @@ impl BSplineCurve {
     }
 
     /// Single-knot convenience wrapper over [`BSplineCurve::insert_knots_pairs`].
-    pub fn insert_knot(&mut self, u: f64, target_mult: i32) {
-        let _ = self.insert_knots_pairs(&[(u, target_mult)]);
+    pub fn insert_knot(&mut self, u: f64, target_mult: i32) -> Result<(), GeomError> {
+        self.insert_knots_pairs(&[(u, target_mult)])
     }
 
     /// OCCT `Geom_BSplineCurve::RemoveKnot` (Geom_BSplineCurve.cxx
@@ -357,7 +357,7 @@ impl BSplineCurve {
         for (i, &k) in iknots.iter().enumerate() {
             let interior = i > 0 && i + 1 < iknots.len();
             if interior && imults[i] < self.degree as i32 {
-                self.insert_knot(k, self.degree as i32);
+                self.insert_knot(k, self.degree as i32)?;
             }
         }
         // Fully segmented, the pole blocks overlap at each junction knot

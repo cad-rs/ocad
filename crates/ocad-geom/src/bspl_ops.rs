@@ -30,11 +30,14 @@ pub type RefinedCurve = (Vec<Vector4<f64>>, Vec<f64>, Vec<i32>);
 /// `target_mult` (a knot absent from the vector starts from zero).
 #[derive(Debug, Clone, Copy)]
 pub struct KnotInsertion {
+    /// The knot to refine.
     pub knot: f64,
+    /// The multiplicity the knot should end up with.
     pub target_mult: i32,
 }
 
 impl KnotInsertion {
+    /// One refinement request at `knot`.
     pub fn new(knot: f64, target_mult: i32) -> Self {
         Self { knot, target_mult }
     }

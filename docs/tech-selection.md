@@ -565,3 +565,18 @@ iso 4 → law/polygon2d/2dproj 6)。
   世界系向量,直接加中心);circle-circle 的 Vec+下标绕行改
   array::map;plane_plane 复用已算好的叉积(原 n12 重复计算);
   cylinder_cylinder 的半成品轴对齐块(_a2 从未被读)删除。
+
+## 18. analytic/classify 审查轮 (2026-12-12)
+
+- **evaluate 的重复三角式**: 五族解析面的 D1 都由面内切向
+  (-sin X + cos Y)与面内径向(cos X + sin Y)两个向量复合,提为
+  plane_axes 助手,五臂收拢(锥的 slope = tan(semi_angle) 复用一次
+  求值);顺带补齐 Plane::try_new 与 bspl_ops 的缺文档(存量警告源头)。
+- **classify.rs**: 主体(嵌套 Result 的简并/硬错误分层、九向重试梯子)
+  设计良好不动;测试夹具的 surface_index 死绑定与 unit_cube 的
+  pub(crate) 收紧。
+- **insert_knot 吞错**: 单结点便捷包装此前 `let _` 丢弃
+  insert_knots_pairs 的 Result——升度分割依赖它,静默失败会带着错误
+  状态继续;改传播(increase_degree 用 ?),全仓唯一调用方随之收口。
+- ocad-build 的三处 `let _ = topo.add_*` 为 arena 重索引的契约性丢弃,
+  保留。
