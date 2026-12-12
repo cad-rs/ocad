@@ -1,0 +1,13 @@
+{
+  "COMPOUND": 1,
+  "COMPSOLID": 0,
+  "EDGE": 15,
+  "FACE": 7,
+  "SHAPE": 41,
+  "SHELL": 1,
+  "SOLID": 1,
+  "VERTEX": 9,
+  "WIRE": 7,
+  "case": "G8",
+  "grid": "bcommon_simple"
+}

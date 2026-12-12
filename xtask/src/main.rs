@@ -14,6 +14,7 @@
 
 mod align_props;
 mod audit_step;
+mod ref_topology;
 
 use std::collections::BTreeMap;
 use std::process::{Command, ExitCode};
@@ -231,9 +232,13 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             align_props::cmd_align_props(&rest)
         }
+        Some("gen-ref-topology") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            ref_topology::run(&rest)
+        }
         _ => {
             eprintln!(
-                "usage: cargo xtask <layers|ci|audit-step|align-props>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
+                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
             );
             return ExitCode::from(2);
         }

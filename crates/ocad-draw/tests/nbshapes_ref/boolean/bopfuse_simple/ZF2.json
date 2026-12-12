@@ -1,0 +1,13 @@
+{
+  "COMPOUND": 1,
+  "COMPSOLID": 0,
+  "EDGE": 10,
+  "FACE": 8,
+  "SHAPE": 33,
+  "SHELL": 1,
+  "SOLID": 1,
+  "VERTEX": 4,
+  "WIRE": 8,
+  "case": "ZF2",
+  "grid": "bopfuse_simple"
+}

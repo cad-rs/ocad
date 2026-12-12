@@ -834,3 +834,45 @@ restore 线框/边 BREP 缺口(操作数是 wire/edge, 非本 slice)。
 0 失败; 全门禁绿(ci、geometry sweep 232/0/0、boolean 12/12、
 建模单测 12/12)。剩余缺口不变: 部分角圆柱(§"建议下一 slice"B/C
 候选)、锥面求交、_2d wire/edge restore、构造命令余量。
+
+## 24. 拓扑一致测试规划 + nbshapes 参考生成器 (2026-12-13, WP0.5)
+
+**需求(用户定)**: 布尔结果与参考实现的拓扑**完全一致**——定义三层:
+① 计数层(nbshapes 全类逐项相等);② 结构层(面/边/顶点 DAG 同构:
+环的边序与方向、边的顶点对、壳的面方向);③ 几何承载层(对应面同
+曲面、对应边同曲线同参数区间、对应顶点同坐标,以及参考实现的**划分
+决策**:圆边不拆半弧、墙每带一张面、seam 每段一条边)。
+
+**实测证据(为何数值对齐不够)**: L2 fuse 两侧各自跑——参考
+nbshapes = 4V/7E/5W/5F/1 shell/1 solid(墙 3 张带面 + 2 盖);ocad
+solid trace = 8 面(墙 6 张半带面 + 2 盖)。checkprops 面积体积
+逐位对齐,面数却差 3——根源在图元构造(DRAW 装载式:两半墙、盖环
+复用半弧)与 rebuild 的面划分跟随操作数切片。拓扑一致会倒逼两处
+对齐: 图元构造形态(单墙面 + 闭合圆边 + seam 边)与 rebuild 整带
+面保持。
+
+**工具**(移植 rcad-pro gen_ref_topology 的成熟形态,xtask 驱动):
+`cargo xtask gen-ref-topology [--grid g ...] [--out dir] [--drawexe p]`
+—— 每案: pload 前奏 + 过滤后的案例体(check*/viz/imagedir 行剔除)
++ 结果变量静态表(形状产出命令最后匹配) → 参考解释器批处理,
+`nbshapes <var>` 经 Tcl 写文件捕获(命令输出不过 stdout,§audit-step
+同款教训) → 8 类计数 + SHAPE 落每案 JSON
+(`crates/ocad-draw/tests/nbshapes_ref/boolean/{grid}/{case}.json`,
+tracked)。**每案运行时长**同批记录: 机器本地 store
+`occt_draw_secs.json`(gitignored;cases 平铺表 + 按网格 targets
+聚合 total/max),用途 = 语料测试的逐案/逐网格超时预算按参考真值
+校准,不拍常数。对参考工具的已记录偏离: 计数补 WIRE/SHAPE(其正则
+跳过);JSON 分层树(其对账寻址与语料 runner 一致);store 键用
+`boolean/{grid}/{case}`。首跑: bfuse_simple 102/102、bcut_simple
+110/110、bcommon_simple 83/83 全部生成零错误。
+
+**测试推进三级**:
+1. **计数对账**(本 slice 后续): ocad-draw 落 `nbshapes` 命令(输出
+   参考契约文本),对账器逐案比较 ocad 输出与参考 JSON——先锁
+   L2/L8/J1 三个锚点,再 boolean simple 全网格,得到完整差异清单。
+2. **划分对齐**(由 ① 的差异清单驱动): pcylinder 构造改参考形态
+   (单墙面、闭合圆边、seam 边),rebuild 整带面;测量/walk/焊接表
+   适配闭合边环(1 顶点闭合边)。此时 nbshapes 逐项相等 = 验收。
+3. **同构校验**(后续 slice): 结构层 + 几何承载层的直接比较器
+   (面-边-顶点图同构 + 曲面/曲线/点几何相等),先于计数层发现
+   "同数不同构"。

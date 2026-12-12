@@ -1,0 +1,13 @@
+{
+  "COMPOUND": 1,
+  "COMPSOLID": 0,
+  "EDGE": 9,
+  "FACE": 5,
+  "SHAPE": 29,
+  "SHELL": 1,
+  "SOLID": 1,
+  "VERTEX": 5,
+  "WIRE": 7,
+  "case": "ZE8",
+  "grid": "bopcut_simple"
+}

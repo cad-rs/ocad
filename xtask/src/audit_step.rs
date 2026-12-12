@@ -398,7 +398,7 @@ fn parse_counts(output: &str) -> BTreeMap<&'static str, u64> {
     counts
 }
 
-fn apply_occt_env(command: &mut Command, occt_root: &Path, drawexe: &Path) {
+pub(crate) fn apply_occt_env(command: &mut Command, occt_root: &Path, drawexe: &Path) {
     command.env("CASROOT", occt_root);
     let resources = occt_root.join("resources");
     command.env("CSF_OCCTResourcePath", &resources);
@@ -422,7 +422,7 @@ fn apply_occt_env(command: &mut Command, occt_root: &Path, drawexe: &Path) {
 
 /// Finds DRAWEXE under `<root>/build`: macOS/Linux builds land in
 /// `build/<platform>/<compiler>/bin`, generic installs in `build/bin`.
-fn find_drawexe(occt_root: &Path) -> Option<PathBuf> {
+pub(crate) fn find_drawexe(occt_root: &Path) -> Option<PathBuf> {
     let build = occt_root.join("build");
     let mut candidates: Vec<PathBuf> = Vec::new();
     // build/<bin> and build/<platform>/<compiler>/bin (e.g.
