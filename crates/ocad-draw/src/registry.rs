@@ -580,6 +580,13 @@ impl Registry {
                     bind: None,
                     handler: checks::checkshape,
                 },
+                // The shape-count command (the reference's basic shape
+                // commands): per-kind entity counts of one shape.
+                Command {
+                    name: "nbshapes",
+                    bind: None,
+                    handler: checks::nbshapes,
+                },
                 // The primitive builders (the reference's primitive command
                 // library): pcylinder/cylinder and pcone/cone share handlers
                 // per pair.

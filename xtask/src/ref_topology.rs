@@ -28,7 +28,7 @@ use serde_json::json;
 use crate::audit_step::{apply_occt_env, find_drawexe};
 
 /// The grids whose cases permanently depend on external data files.
-const EXCLUDED_GRIDS: &[&str] = &[
+pub(crate) const EXCLUDED_GRIDS: &[&str] = &[
     "bcommon_2d",
     "bcut_2d",
     "bfuse_2d",

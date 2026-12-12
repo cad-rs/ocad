@@ -876,3 +876,23 @@ tracked)。**每案运行时长**同批记录: 机器本地 store
 3. **同构校验**(后续 slice): 结构层 + 几何承载层的直接比较器
    (面-边-顶点图同构 + 曲面/曲线/点几何相等),先于计数层发现
    "同数不同构"。
+
+**第 1 级对账落地**(2026-12-13,本轮): ocad-draw `nbshapes` 命令
+(checks.rs,输出契约逐行同参考;顶点/边按 solid 面的引用闭包收集,
+loop 占 wire 位;契约分歧已记录: 参考 result 带 compound 封装 →
+COMPOUND 1,我们裸 solid → 0,六类结构计数 gating,封装不 gate;
+单测 2 锁输出)。`cargo xtask align-nbshapes`(测量工具非门禁):
+语料案 + `puts [nbshapes result]` epilogue(命令返回值不自动进
+stdout,与 align-props 的 marker 同通道教训),逐案对参考 JSON。
+boolean simple 三网格首轮差异清单:
+- bfuse_simple/E2 **aligned**(箱-箱贴合 fuse 拓扑已同构);
+- bcut_simple/G7 仅差 VERTEX 11!=15(箱-箱 cut 的边/环/面全对齐,
+  剩多余顶点——嫌疑: 拆分端点未池化/rebuild 顶点余量);
+- L2 / L8 / J1: 数值对齐但拓扑全不同构——参考的圆柱族结果是
+  单墙面 + 整圆闭合边 + seam 边(L8/J1 = 2V/3E/3W/3F 一根完整
+  小圆柱;L2 fuse = 4V/7E/5W/5F 三带面),我们是半墙×2 + 半弧
+  (L8/J1 = 8V/6E/4W/4F;L2 = 8V/14E/8W/8F);
+- G9/H3/I5 布尔本体未支持(锥对/空 common),非拓扑层。
+第 2 级路线因此收窄为两件事: ① pcylinder 构造改参考形态(单墙面
++ 闭合圆边 + seam 边)——直接对齐 L8/J1 操作数与结果; ② rebuild
+墙带面整带保持 + G7 顶点余量排查。
