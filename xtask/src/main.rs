@@ -5,12 +5,14 @@
 //! - `ci`: the pre-push gate — rustfmt check, clippy with warnings denied, layer check, tests,
 //!   the ocad-draw geometry grid.
 //! - `audit-step`: the OCCT DRAWEXE corpus audit driver.
+//! - `align-props`: the corpus digit-alignment driver (measurement, not a gate).
 //!
 //! The DRAW test tool runs standalone as its own private crate
 //! (`cargo run -p ocad-draw -- ...`), not as an xtask subcommand: it grew a
 //! real option surface of its own (--resources/--tclsh/--filter), after
 //! rcad-draw's standalone-bin shape.
 
+mod align_props;
 mod audit_step;
 
 use std::collections::BTreeMap;
@@ -225,9 +227,13 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             audit_step::run(&rest)
         }
+        Some("align-props") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            align_props::cmd_align_props(&rest)
+        }
         _ => {
             eprintln!(
-                "usage: cargo xtask <layers|ci|audit-step>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
+                "usage: cargo xtask <layers|ci|audit-step|align-props>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
             );
             return ExitCode::from(2);
         }

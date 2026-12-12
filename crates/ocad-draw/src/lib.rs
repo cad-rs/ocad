@@ -22,6 +22,7 @@ pub mod booleans;
 pub mod cirtan;
 pub mod commands;
 pub mod convert;
+pub mod corpus;
 pub mod curves;
 pub mod expr;
 pub mod harness;

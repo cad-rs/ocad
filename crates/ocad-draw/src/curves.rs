@@ -183,6 +183,29 @@ pub fn length(session: &mut Session, args: &[String]) -> Result<String, String> 
     Ok(format!("{}is not a curve\n", args[0]))
 }
 
+/// The exact arc-length caliber of an analytic carrier basis, `Some` when
+/// the arc length is elementary (lines parametrized by arc length, circles
+/// by angle). Trimmed carriers keep basis parameters (no re-base), so the
+/// carrier's own window span applies to the basis directly; a trimmed
+/// non-analytic basis is `None` and falls to the numeric caliber.
+fn analytic_length3(curve: &Curve3, span: f64) -> Option<f64> {
+    match curve {
+        Curve3::Line(_) => Some(span.abs()),
+        Curve3::Circle(c) => Some(c.radius() * span.abs()),
+        Curve3::Trimmed(t) => analytic_length3(&t.basis, span),
+        _ => None,
+    }
+}
+
+fn analytic_length2(curve: &Curve2, span: f64) -> Option<f64> {
+    match curve {
+        Curve2::Line(_) => Some(span.abs()),
+        Curve2::Circle(c) => Some(c.radius() * span.abs()),
+        Curve2::Trimmed(t) => analytic_length2(&t.basis, span),
+        _ => None,
+    }
+}
+
 /// Arc length over the carrier's window: analytic lines integrate their
 /// arc-length parameter exactly, circles `r * sweep`, splines numerically.
 fn bounded_length(v: &crate::session::Carrier3) -> Result<f64, String> {
@@ -193,21 +216,23 @@ fn bounded_length(v: &crate::session::Carrier3) -> Result<f64, String> {
         return Err("length of an unbounded carrier".to_string());
     }
     let (from, to) = (u0 + v.shift, u1 + v.shift);
-    match &v.curve {
-        // Analytic calibers: closed forms where the arc length is exact.
-        Curve3::Line(_) => Ok((u1 - u0).abs()),
-        Curve3::Circle(c) => Ok(c.radius() * (u1 - u0).abs()),
-        // Everything else (conics, splines, trimmed and offset carriers):
-        // one numeric caliber over the carrier's own derivative — the
-        // Trimmed arm flips the derivative sign, the Offset arm evaluates
-        // the offset speed, both are what the integrand needs.
-        _ => Ok(simpson(
-            &|u: f64| v.curve.derivative(u).map(|d| d.norm()).unwrap_or(0.0),
-            from,
-            to,
-            512,
-        )),
+    // The exact caliber runs through trimmed carriers too: `trim c 0 pi`
+    // leaves a Trimmed(Circle) whose Simpson arm would otherwise smear the
+    // constant speed with sin/cos rounding noise and land one ulp off the
+    // closed form (the corpus constants carry the exact digits).
+    if let Some(length) = analytic_length3(&v.curve, u1 - u0) {
+        return Ok(length);
     }
+    // Everything else (conics, splines, offsets): one numeric caliber over
+    // the carrier's own derivative — the Trimmed arm flips the derivative
+    // sign, the Offset arm evaluates the offset speed, both are what the
+    // integrand needs.
+    Ok(simpson(
+        &|u: f64| v.curve.derivative(u).map(|d| d.norm()).unwrap_or(0.0),
+        from,
+        to,
+        512,
+    ))
 }
 
 fn bounded_length2(v: &crate::session::Carrier2) -> Result<f64, String> {
@@ -216,16 +241,15 @@ fn bounded_length2(v: &crate::session::Carrier2) -> Result<f64, String> {
         return Err("length of an unbounded carrier".to_string());
     }
     let (from, to) = (u0 + v.shift, u1 + v.shift);
-    match &v.curve {
-        Curve2::Line(_) => Ok((u1 - u0).abs()),
-        Curve2::Circle(_) => Ok(v.curve.derivative(0.0).norm() * (u1 - u0).abs()),
-        _ => Ok(simpson(
-            &|u: f64| v.curve.derivative(u).norm(),
-            from,
-            to,
-            512,
-        )),
+    if let Some(length) = analytic_length2(&v.curve, u1 - u0) {
+        return Ok(length);
     }
+    Ok(simpson(
+        &|u: f64| v.curve.derivative(u).norm(),
+        from,
+        to,
+        512,
+    ))
 }
 
 /// Composite Simpson over `[a, b]` — the single numeric arc-length
@@ -1848,4 +1872,61 @@ pub fn offset(session: &mut Session, args: &[String]) -> Result<String, String> 
         return Ok(String::new());
     }
     Err("Syntax error".to_string())
+}
+
+#[cfg(test)]
+mod length_tests {
+    use super::*;
+    use crate::session::Carrier3;
+
+    /// The corpus `trim c 0 pi` + `checklength` shape: the trimmed circle
+    /// must ride the exact caliber — Simpson over the constant speed would
+    /// smear sin/cos rounding noise into the last ulp and land one digit
+    /// off the closed form the script constants carry.
+    #[test]
+    fn trimmed_circle_length_is_the_closed_form() {
+        let circle = ocad_geom::Circle3::try_new(
+            nalgebra::Point3::new(-30.0, 30.0, 0.0),
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 1.0, 0.0),
+            20.0,
+        )
+        .unwrap();
+        let carrier = Carrier3 {
+            curve: Curve3::Trimmed(Box::new(ocad_brep::TrimmedCurve3 {
+                basis: Curve3::Circle(circle),
+                u1: 0.0,
+                u2: std::f64::consts::PI,
+                sense: true,
+            })),
+            domain: (0.0, std::f64::consts::PI),
+            shift: 0.0,
+        };
+        let length = bounded_length(&carrier).unwrap();
+        assert_eq!(length.to_bits(), (20.0 * std::f64::consts::PI).to_bits());
+    }
+
+    /// The reversed trim runs the same closed form through |span|.
+    #[test]
+    fn reversed_trimmed_circle_length_is_exact() {
+        let circle = ocad_geom::Circle3::try_new(
+            nalgebra::Point3::new(0.0, 0.0, 0.0),
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let carrier = Carrier3 {
+            curve: Curve3::Trimmed(Box::new(ocad_brep::TrimmedCurve3 {
+                basis: Curve3::Circle(circle),
+                u1: 0.0,
+                u2: std::f64::consts::TAU,
+                sense: false,
+            })),
+            domain: (0.0, std::f64::consts::TAU),
+            shift: 0.0,
+        };
+        let length = bounded_length(&carrier).unwrap();
+        assert_eq!(length.to_bits(), std::f64::consts::TAU.to_bits());
+    }
 }

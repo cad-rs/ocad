@@ -629,3 +629,65 @@ iso 4 → law/polygon2d/2dproj 6)。
 geometry sweep 232/0/0 不回退, boolean 三 simple 网格保持每网格
 恰 1 失败(E2/G7 相切族, 未动)。遗留: 相切族(DegenerateContact
 的 glue/fuzzy 策略)与 as1 Case B, 待后续 session。
+
+## 20. 语料数值对齐器与 -ffp-contract 排查 (2026-12-12, WP0.5)
+
+目标: 语料脚本里抄录的期望常量(DRAWEXE 当年测得的值)与 ocad
+运行时的打印值逐字符对齐。落 `cargo xtask align-props`(测量工具,
+不是门禁):解析案例脚本里的字面 `checkprops -s/-l/-v <const>` 与
+`checklength -l <const>`,经 `ocad-draw::corpus::run_corpus_case_
+epilogued`(案例执行器从 corpus_case.rs 提为库,测试与工具共享)
+跑完后用 `catch {puts "@ALIGN… [sprops/lprops/length …]"}` epilogue
+重测形状,常量经 `occt_double`/`occt_double_17` 归一化后逐字符比较。
+`checkprops` 消费的是命令 RESULT(eval),Mass 行不上 stdout——
+epilogue 重测是唯一干净的取值通道。
+
+**基线(首轮全量)**: 可跑 1463 案 / 201 条数值期望: 对齐 61。
+不匹配分层:
+- 末位 1 ulp(≤1e-13, 26 条): 两边闭式结合序差, π 的倍数族;
+- 求积尾数(1e-13..1e-10, 60 条): 样条长度积分器差异;
+- 真偏差(≥1e-9, 14 条): 见下。
+
+**修复**: `trim` 产生的 Trimmed(Circle) 载体此前落 Simpson 臂,
+常量速度被 sin/cos 噪声污染差 1 ulp(`circle/B6..B8` 62.831853071795855
+对闭式 62.831853071795862)。`bounded_length`/`bounded_length2` 加
+解析展开(Trimmed 透明, 窗口跨度直达 Line/Circle 基), 单测以
+`to_bits` 锁定位级。circle 网格 21→25 对齐。
+
+**-ffp-contract 排查(对齐目标的前置分类)**:
+- 本地 OCCT 为自编译: Apple clang 17.0.0, Release, ninja 实际
+  旗标 `-O3 -DNDEBUG -DNo_Exception -arch arm64`, **无 `-ffp-contract`
+  覆盖** → clang 默认 `on`, arm64 基线含 FMA, 收缩启用;
+  custom_clang_64.sh 另有 `CSF_FPE=0`(浮点异常陷阱关闭, 数值无关)。
+  OCCT 官方记录环境(GCC Linux)默认 `fast`, 同为收缩启用。
+- ocad 侧: Rust 语义保证无浮点收缩(LLVM fp-contract=off, 无
+  fast-math 入口), workspace 无 RUSTFLAGS/target-feature → 我们的
+  位型无收缩且跨构建稳定。全仓显式 FMA 仅 `gcc_ana/circ_2d_3_tan.rs`
+  的 13 处 `mul_add`——OCCT 源块(GccAna_Circ2d3Tan.cxx L437-L443)
+  是普通 Horner `(((A·y+B)·y+C)·y+D)·y+E`, 在 Recording 构建下
+  必然收缩为 FMA 链; 我们的 mul_add 是该收缩形态的显式镜像。
+- 收缩的影响面被 DRAWEXE 实证切割(探针脚本
+  temp/align-props/scripts/probe_lengths.tcl):
+  1. 闭式纯乘法链(π×20 圆弧)不受收缩影响: 本地 DRAWEXE 与脚本
+     常量逐位一致(62.831853071795862)——解析层的 17 位逐字符
+     对齐可以承诺;
+  2. 数值积分层(Σ wᵢ·fᵢ 是乘加链)收缩结构性改位, **同源不同
+     构建即分叉**: bsplinecurve B6 本地 5.5977282966295574 vs
+     脚本 5.5977288617103262(第 7 位分叉), 2dbsplinecurve A1
+     61.864387478500994 vs …78917727(第 11 位)——17 位常量在
+     这层不是跨构建位稳定的, 且 checklength 的 `length` 命令本身
+     带容差(GCPnts_AbscissaPoint, checklength 默认 eps 1e-4),
+     常量是收敛痕迹而非真值(circle/A4 期望 6.2800124… 对真值
+     6.28, 我们的 Simpson 反而更准)。
+
+**对齐政策(据此分层承诺)**:
+1. `checkprops` 6 位质量层: 承诺逐字符(收缩噪声 1e-16 ≪ 打印
+   分辨率 1e-7); boolean 组的 unmet 全部是命令缺口(census),
+   补命令后自然对齐;
+2. `checklength` 解析层(line/circle/trimmed-circle): 承诺逐位
+   (本轮修复);
+3. `checklength` 数值积分层(样条/convert-po): 不承诺逐位, 记录
+   构建方差为固有属性; 如需对齐唯一路径是忠实移植
+   CPnts_AbscissaPoint + myGaussIntegration 并显式 mul_add 锁
+   Recording 形态——独立 slice, 未开工;
+4. π-关联序 1 ulp 族(34 条)可逐个追平表达式序, 收益低, 挂起。
