@@ -198,7 +198,26 @@ fn canonical_section(curve: SectionCurve) -> SectionCurve {
                 Err(_) => SectionCurve::Line(l),
             }
         }
-        other => other,
+        SectionCurve::Circle(c) => {
+            // The geometric circle is (center, plane, radius); the
+            // (x_dir, y_dir) frame is parametrization and every derivation
+            // (edge payloads, closed-form surface pairs) makes its own.
+            // Flip the plane normal to the positive-lexicographic side and
+            // rebuild the frame the reference's way (its default X
+            // direction), so the same geometric circle arriving from a
+            // transversal pair and a same-domain imprint dedups to one
+            // section entry.
+            let n = c.normal();
+            let flip = n.x < 0.0 || (n.x == 0.0 && (n.y < 0.0 || (n.y == 0.0 && n.z < 0.0)));
+            let n = if flip { -n } else { n };
+            let x = ocad_geom::default_plane_x_dir(n);
+            let y = n.cross(&x);
+            match ocad_geom::Circle3::try_new(c.center(), x, y, c.radius()) {
+                Ok(canonical) => SectionCurve::Circle(canonical),
+                // The input circle was valid; keep it.
+                Err(_) => SectionCurve::Circle(c),
+            }
+        }
     }
 }
 
@@ -311,7 +330,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
             match result {
                 ocad_geomalgo::SurfacePairResult::Empty => {}
                 ocad_geomalgo::SurfacePairResult::Same => {
-                    // Same-domain contact (OCCT IntPatch's same-domain
+                    // Same-domain contact (the reference's same-domain
                     // faces): no transversal curve exists — the partner's
                     // boundary edges ARE the section, splitting each face's
                     // arrangement by the other's boundary. Only the
@@ -929,6 +948,21 @@ fn edge_face_hits(
                 }
             }
         }
+        (Curve3::Circle(circle), Surface::Cylinder(cyl)) => {
+            // A circle in a plane perpendicular to the cylinder axis (the
+            // latitude form the stacked-cylinder family produces: cap rims
+            // meeting the partner's wall) keeps a constant distance to the
+            // axis, so it either lies ON the surface entirely — equal
+            // radii, the edge-on-face contact whose splits belong to the
+            // section machinery (section piece endpoints land on the edge)
+            // — or never touches it at all. Both answer no crossing
+            // params. Oblique circle planes are the quartic tier.
+            if circle.normal().cross(&cyl.axis()).norm() > t.angular {
+                return Err(BoolError::UnsupportedGeometry(format!(
+                    "edge-face pair with {surface:?}"
+                )));
+            }
+        }
         (Curve3::Circle(circle), Surface::Plane(plane)) => {
             // n . radial(theta) = |n_perp| cos(theta - phi): two angles.
             let n = plane.normal();
@@ -1442,8 +1476,8 @@ fn uv_dir_of_curve(
 
 /// Traces closed cycles over directed uv pieces with the reference rule:
 /// at each node take the smallest clockwise turn from the reversed
-/// incoming direction (OCCT BOPAlgo_WireSplitter_1, ClockWiseAngle); every
-/// traced face keeps its interior on the left.
+/// incoming direction (the reference's wire splitter, clockwise-angle
+/// rule); every traced face keeps its interior on the left.
 #[allow(clippy::needless_range_loop)]
 fn wire_walk(label: &str, pieces: &[UvPiece]) -> Result<Vec<Vec<(usize, bool)>>, BoolError> {
     let n = pieces.len();
@@ -1491,7 +1525,7 @@ fn wire_walk(label: &str, pieces: &[UvPiece]) -> Result<Vec<Vec<(usize, bool)>>,
                 if candidate == current ^ 1 || used[candidate] || chain.contains(&candidate) {
                     continue;
                 }
-                // Reference rule (BOPAlgo_WireSplitter_1): the candidates
+                // Reference wire-splitter rule: the candidates
                 // are the ways out of the current node only; the smallest
                 // clockwise turn from the reversed incoming direction
                 // picks among them.
@@ -1846,24 +1880,43 @@ fn region_kept(
             ocad_topoalgo::uv_to_surface_point(&geometry.surface, sample_uv.0, sample_uv.1)
                 .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()))?;
         let offset = offset_for(&sample)?;
+        // All three operations probe the two face offsets first: material
+        // classifications of the other operand just inside and just
+        // outside the region.
+        let other_in = state(other, sample - eps * offset)?;
+        let other_out = state(other, sample + eps * offset)?;
+        // One classify answers the own material side: a valid solid
+        // holds material on exactly one side of the face.
+        let own_in = state(own, sample - eps * offset)?;
+        let (material_other, void_other) = if own_in == PointClass::Inside {
+            (other_in, other_out)
+        } else {
+            (other_out, other_in)
+        };
+        // The same-surface boundary band (the stacked cylinders' shared
+        // wall strip): other material fills this region's material side
+        // while its void side stays free. The patch still walls the
+        // result's exterior — exactly one of the two same-surface copies
+        // survives, the first operand's, deterministically. Cut removes
+        // the band whole (the A copy is the removed material, the B copy
+        // is not a hole wall — its void side points outside the solid).
+        if material_other == PointClass::Inside && void_other == PointClass::Outside {
+            crate::trace!(
+                "kept",
+                "same-surface overlap {side:?} {face:?}: keep the A copy, drop the B copy"
+            );
+            kept_decision = Some(match op {
+                BoolOp::Cut => false,
+                BoolOp::Fuse | BoolOp::Common => side == Side::A,
+            });
+            break;
+        }
         if matches!(op, BoolOp::Fuse) {
-            // Fuse decides from the two face offsets directly: the region
-            // is boundary material of the union only where NEITHER side
-            // holds other-operand material. A same-domain overlap region
-            // (other material on the region's void side — the straddle a
-            // transversal piece would treat as ambiguous) is interior and
-            // drops; this is also why the straddle cannot simply skip the
-            // piece here.
-            let other_in = state(other, sample - eps * offset)?;
-            let other_out = state(other, sample + eps * offset)?;
-            // One classify answers the own material side: a valid solid
-            // holds material on exactly one side of the face.
-            let own_in = state(own, sample - eps * offset)?;
-            let (material_other, void_other) = if own_in == PointClass::Inside {
-                (other_in, other_out)
-            } else {
-                (other_out, other_in)
-            };
+            // Fuse decides from the two offsets directly: the region is
+            // boundary material of the union only where its void side is
+            // free of other-operand material. Material on BOTH sides
+            // (other fills this region's void side) buries it — the
+            // same-domain overlap square of a side-contact weld.
             if material_other == PointClass::Inside || void_other == PointClass::Inside {
                 crate::trace!(
                     "kept",
@@ -1888,17 +1941,14 @@ fn region_kept(
         // that boundary, so one side classifies inside and the other
         // outside regardless of the region's own nature. The piece is no
         // witness; the interior fallback decides instead.
-        let rides_boundary =
-            state(other, sample - eps * offset)? != state(other, sample + eps * offset)?;
-        if rides_boundary {
+        if other_in != other_out {
             continue;
         }
-        let in_inward = state(own, sample - eps * offset)?;
         let in_outward = state(own, sample + eps * offset)?;
         // Neither offset finds material: this piece midpoints a hole
         // opening (both sides void) or a degenerate contact - try the
         // next piece.
-        let material_point = match (in_inward, in_outward) {
+        let material_point = match (own_in, in_outward) {
             (PointClass::Inside, PointClass::Outside) => Some(sample - eps * offset),
             (PointClass::Outside, PointClass::Inside) => Some(sample + eps * offset),
             _ => None,
@@ -2021,8 +2071,9 @@ fn rebuild(
         let own = region.side.body(a, b);
         let geometry = own.face(region.face).map_err(|_| BoolError::Missing)?;
         // Whole-region orientation, the second level of the reference's
-        // contract (BOPAlgo_BuilderSolid keeps the assembled pieces and
-        // re-orients at the solid level, never per operand): classify_regions
+        // contract (the reference's solid builder keeps the assembled
+        // pieces and re-orients at the solid level, never per operand):
+        // classify_regions
         // anchored every region to the operand's outward frame, which is
         // already the result's outward direction at every kept region —
         // Fuse and Common keep both operands' frames, only Cut's removed
@@ -3023,7 +3074,191 @@ mod staged_tests {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod same_domain_tests {
     use super::*;
-    use ocad_geom::{Line3, Plane};
+    use ocad_geom::{Circle3, Cylinder, Line3, Plane};
+
+    /// A vertical cylinder `r` at `(cx, cy)` spanning `z0..z1`, built the
+    /// way the DRAW loader builds one (ocad-draw `cylinder_body`): two
+    /// seam-split half walls plus two caps whose rings reuse the walls'
+    /// half arcs. The seams sit at angles 0 and pi.
+    fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> ocad_brep::Body {
+        let t = Tolerances::spike();
+        let mut b = BodyBuilder::new();
+        let a0 = b.add_vertex(Point3::new(cx + r, cy, z0));
+        let a1 = b.add_vertex(Point3::new(cx + r, cy, z1));
+        let b0 = b.add_vertex(Point3::new(cx - r, cy, z0));
+        let b1 = b.add_vertex(Point3::new(cx - r, cy, z1));
+        let circle = |z: f64| {
+            Circle3::try_new(
+                Point3::new(cx, cy, z),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                r,
+            )
+            .unwrap()
+        };
+        let (cb0, ct0) = (circle(z0), circle(z1));
+        let axis = Vector3::new(0.0, 0.0, 1.0);
+        let ab1 = b
+            .add_edge(
+                Curve3::Circle(cb0.clone()),
+                (0.0, std::f64::consts::PI),
+                a0,
+                b0,
+                &t,
+            )
+            .unwrap();
+        let ab2 = b
+            .add_edge(
+                Curve3::Circle(cb0),
+                (std::f64::consts::PI, std::f64::consts::TAU),
+                b0,
+                a0,
+                &t,
+            )
+            .unwrap();
+        let at1 = b
+            .add_edge(
+                Curve3::Circle(ct0.clone()),
+                (0.0, std::f64::consts::PI),
+                a1,
+                b1,
+                &t,
+            )
+            .unwrap();
+        let at2 = b
+            .add_edge(
+                Curve3::Circle(ct0),
+                (std::f64::consts::PI, std::f64::consts::TAU),
+                b1,
+                a1,
+                &t,
+            )
+            .unwrap();
+        let ra = b
+            .add_edge(
+                Curve3::Line(Line3::try_new(Point3::new(cx + r, cy, z0), axis).unwrap()),
+                (0.0, z1 - z0),
+                a0,
+                a1,
+                &t,
+            )
+            .unwrap();
+        let rb = b
+            .add_edge(
+                Curve3::Line(Line3::try_new(Point3::new(cx - r, cy, z0), axis).unwrap()),
+                (0.0, z1 - z0),
+                b0,
+                b1,
+                &t,
+            )
+            .unwrap();
+        let surf = Surface::Cylinder(
+            Cylinder::try_new(
+                Point3::new(cx, cy, z0),
+                axis,
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                r,
+            )
+            .unwrap(),
+        );
+        let half1 = vec![
+            EdgeUse {
+                edge: ab1,
+                forward: true,
+            },
+            EdgeUse {
+                edge: rb,
+                forward: true,
+            },
+            EdgeUse {
+                edge: at1,
+                forward: false,
+            },
+            EdgeUse {
+                edge: ra,
+                forward: false,
+            },
+        ];
+        let half2 = vec![
+            EdgeUse {
+                edge: ab2,
+                forward: true,
+            },
+            EdgeUse {
+                edge: ra,
+                forward: true,
+            },
+            EdgeUse {
+                edge: at2,
+                forward: false,
+            },
+            EdgeUse {
+                edge: rb,
+                forward: false,
+            },
+        ];
+        let mut faces = Vec::new();
+        for loop_ in [half1, half2] {
+            faces.push(
+                b.add_face(surf.clone(), true, vec![Loop { uses: loop_ }], &t)
+                    .unwrap(),
+            );
+        }
+        // Bottom cap faces -z (clockwise ring, sense=false), top faces +z.
+        let cap0 = vec![
+            EdgeUse {
+                edge: ab2,
+                forward: false,
+            },
+            EdgeUse {
+                edge: ab1,
+                forward: false,
+            },
+        ];
+        let cap1 = vec![
+            EdgeUse {
+                edge: at1,
+                forward: true,
+            },
+            EdgeUse {
+                edge: at2,
+                forward: true,
+            },
+        ];
+        for (z, sense, ring) in [(z0, false, cap0), (z1, true, cap1)] {
+            faces.push(
+                b.add_face(
+                    Surface::Plane(
+                        Plane::try_new(
+                            Point3::new(cx, cy, z),
+                            Vector3::new(1.0, 0.0, 0.0),
+                            Vector3::new(0.0, 1.0, 0.0),
+                        )
+                        .unwrap(),
+                    ),
+                    sense,
+                    vec![Loop { uses: ring }],
+                    &t,
+                )
+                .unwrap(),
+            );
+        }
+        let shell = b
+            .add_shell(
+                faces
+                    .iter()
+                    .map(|f| ocad_topo::FaceUse {
+                        face: *f,
+                        forward: true,
+                    })
+                    .collect(),
+                &t,
+            )
+            .unwrap();
+        b.add_solid(shell).unwrap();
+        b.build()
+    }
 
     /// Minimal box over `lo..hi` (loops CCW around each outward normal).
     fn unit_box(lo: [f64; 3], hi: [f64; 3]) -> ocad_brep::Body {
@@ -3173,5 +3408,77 @@ mod same_domain_tests {
         assert!((area - 54.0).abs() < 1e-9, "area {area}");
         let volume = ocad_topoalgo::solid_volume(&cut, SolidId(0), &t).unwrap();
         assert!((volume - 27.0).abs() < 1e-9, "volume {volume}");
+    }
+
+    /// The corpus bfuse_simple/L2 shape (CTS21801): two equal coaxial
+    /// cylinders r = 20, heights 100, the second stacked 50 up — overlap
+    /// z 50..100. The cap rims of the overlap range lie ON the partner's
+    /// wall (edge-on-cylinder-face), and the walls are same-domain over
+    /// the whole overlap. The fuse welds into one cylinder r = 20,
+    /// z 0..150: area 2*pi*20*150 + 2*pi*20^2 = 6800 pi, volume 60000 pi.
+    #[test]
+    fn coaxial_stacked_cylinders_fuse_weld_into_one() {
+        let t = Tolerances::spike();
+        let c1 = cylinder_body(0.0, 0.0, 20.0, 0.0, 100.0);
+        let c2 = cylinder_body(0.0, 0.0, 20.0, 50.0, 150.0);
+        let fused = boolean(BoolOp::Fuse, &c1, &c2, &t).expect("fuse");
+        let area = ocad_topoalgo::solid_area(&fused, SolidId(0), &t).unwrap();
+        let expected_area = 6800.0 * std::f64::consts::PI;
+        assert!(
+            (area - expected_area).abs() < 1e-6 * expected_area,
+            "area {area} vs {expected_area}"
+        );
+        let volume = ocad_topoalgo::solid_volume(&fused, SolidId(0), &t).unwrap();
+        let expected_volume = 60000.0 * std::f64::consts::PI;
+        assert!(
+            (volume - expected_volume).abs() < 1e-6 * expected_volume,
+            "volume {volume} vs {expected_volume}"
+        );
+    }
+
+    /// The corpus bcut_simple/L8 shape: the same pair cut. The overlap
+    /// z 50..100 vanishes whole, leaving the squat cylinder z 0..50:
+    /// area 2*pi*20*50 + 2*pi*20^2 = 2800 pi, volume 20000 pi.
+    #[test]
+    fn coaxial_stacked_cylinders_cut_trims_to_the_squat_one() {
+        let t = Tolerances::spike();
+        let c1 = cylinder_body(0.0, 0.0, 20.0, 0.0, 100.0);
+        let c2 = cylinder_body(0.0, 0.0, 20.0, 50.0, 150.0);
+        let cut = boolean(BoolOp::Cut, &c1, &c2, &t).expect("cut");
+        let area = ocad_topoalgo::solid_area(&cut, SolidId(0), &t).unwrap();
+        let expected_area = 2800.0 * std::f64::consts::PI;
+        assert!(
+            (area - expected_area).abs() < 1e-6 * expected_area,
+            "area {area} vs {expected_area}"
+        );
+        let volume = ocad_topoalgo::solid_volume(&cut, SolidId(0), &t).unwrap();
+        let expected_volume = 20000.0 * std::f64::consts::PI;
+        assert!(
+            (volume - expected_volume).abs() < 1e-6 * expected_volume,
+            "volume {volume} vs {expected_volume}"
+        );
+    }
+
+    /// The corpus bcommon_simple/J1 shape: the same pair intersected. The
+    /// common is the overlap itself, the squat cylinder z 50..100 with the
+    /// same 2800 pi area and 20000 pi volume.
+    #[test]
+    fn coaxial_stacked_cylinders_common_is_the_overlap() {
+        let t = Tolerances::spike();
+        let c1 = cylinder_body(0.0, 0.0, 20.0, 0.0, 100.0);
+        let c2 = cylinder_body(0.0, 0.0, 20.0, 50.0, 150.0);
+        let common = boolean(BoolOp::Common, &c1, &c2, &t).expect("common");
+        let area = ocad_topoalgo::solid_area(&common, SolidId(0), &t).unwrap();
+        let expected_area = 2800.0 * std::f64::consts::PI;
+        assert!(
+            (area - expected_area).abs() < 1e-6 * expected_area,
+            "area {area} vs {expected_area}"
+        );
+        let volume = ocad_topoalgo::solid_volume(&common, SolidId(0), &t).unwrap();
+        let expected_volume = 20000.0 * std::f64::consts::PI;
+        assert!(
+            (volume - expected_volume).abs() < 1e-6 * expected_volume,
+            "volume {volume} vs {expected_volume}"
+        );
     }
 }

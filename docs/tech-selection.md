@@ -776,3 +776,61 @@ bcommon/bfuse/bcut_simple 的剩余失败 = 同轴等径堆叠圆柱(L2 族:
 edge-on-cylinder-face 未支持)+ 部分角圆柱; _2d 网格的失败是
 restore 线框/边 BREP 缺口(操作数是 wire/edge, 非本 slice)。
 全门禁绿: ci、geometry sweep 232/0/0、boolean 12/12、单测 133/0。
+
+## 23. 布尔线: 同轴等径堆叠圆柱 (2026-12-13, WP0.5 · bfuse_simple/L2 解封)
+
+同面城族的第二刀: **同轴等径堆叠圆柱**(L2, CTS21801, r=20×h=100
+两根, 第二根上移 50)。接触 = 盖共面(已支持)+ 墙同柱面(§22 Same
+分支已发射 section)+ **棱躺在柱面上**(edge-on-cylinder-face,
+`edge_face_hits` 对 Circle×Cylinder 硬错误)——三件凑齐才闭合。
+单测先行(`coaxial_stacked_cylinders_fuse_weld_into_one`, 错误消息
+与语料逐字一致后修), fuse 面积 6800π / 体积 60000π 精确恒等。
+
+- **纬线圆判定**(`edge_face_hits` Circle×Cylinder 臂): 圆面⊥柱轴
+  (堆叠圆柱族的盖缘形态)时圆到轴距离为常数——等径即整条躺面
+  (edge-on-face, 无穿越参数, 分段由 section 端点落棱机制承担),
+  不等径即整条不触面; 两者穿越参数恒空, 不再硬错误。斜面圆维持
+  拒绝(quartic 层)。
+- **圆规范化键**(`canonical_section` Circle 臂): §22 只规范了线,
+  圆的 (x_dir, y_dir) 是参数化不是几何——横贯对(闭式层派生的
+  框架)与同面城印记(棱载荷自带的框架)到达的同一几何圆各成一条
+  section, arrangement 被双弦锯齿化(整面墙走成一个区域, 埋藏带
+  整体误判)。修法: 法线翻正字典序侧 + **参考实现的自动面内 X 向**
+  (`default_plane_x_dir`, 原名内嵌 OCCT 类名, 依 AGENTS.md §7 改名)
+  重建框架——同几何圆必并一条, 中点判别、焊接键随之对齐。
+- **同面域边界带单副本规则**(region_kept 前置分支, 三操作数统一):
+  同柱面重叠墙带(z∈[50,100] 一段, 两个操作数各有一份)——材料侧被
+  对方占、空侧自由 = 仍是并集边界, 必须保留**恰好一份**; 旧 fuse
+  "任一侧被占即弃"会两份全弃、撕开壳(validate 单使用报错即此)。
+  确定性: Fuse/Common 留 A 弃 B(参考实现同面域面优先保留第一操作
+  数副本的语义); **Cut 两份全弃**(A 侧是被切除材料, B 侧空侧朝外
+  不是洞壁——横贯洞壁的空侧在材料内, 走原 op_keeps 路径保留, 不入
+  新分支)。同轴 cut/common 里环件全部骑对方边界, 原路径整环跳空
+  落 fallback, fallback 质心对 B 侧带误判保留——前置分支先行截住。
+  E2/G7 的重叠方块是"空侧被占"(真埋藏), 不入新分支, 行为不变。
+- cut/common 的封盖来源: cut 结果顶盖(z=50)= B 底盖(材料侧对 A
+  Inside → op_keeps(Cut,B,Inside) 保留, 恰充当截面盖); common 的
+  顶盖 = A 顶盖、底盖 = B 底盖(各自材料侧在交内)——盖与墙带经
+  rebuild 焊接表(§22)按圆合并, 壳闭合。
+- **镜像锚点三件套**: bfuse_simple/L2(21362.8 = 6800π)、
+  bcut_simple/L8(8796.46 = 2800π)、bcommon_simple/J1(同 2800π),
+  全部单测锁定(fuse 6800π/60000π 恒等、cut/common 2800π/20000π
+  恒等)。
+- 焊接键按圆生效: 上带(A 墙 z∈[50,100])的顶界是 A 自己的顶缘弧,
+  B 上带(z∈[100,150])的底界是 section 圆片——同一几何圆由 rebuild
+  的焊接表合并成一条 result 边, 壳不撕。
+- **全仓 OCCT 名称清除**(AGENTS.md 新 §7, 用户规则): OCCT 类名/
+  源文件名/harness 名不再出现在任何标识符、代码与注释; 出处记录
+  归 docs/(规则 6 的记录义务由此处承担)。豁免仅限运行时接口字面
+  量(解释器可执行名、资源环境变量、语料 schema 文件、.rle 头标
+  记)。标识符层: `default_plane_x_dir`(原名内嵌 OCCT 类名)全仓
+  改名 11 处; 注释层 54 文件 400+ 行按组清理。
+- 剩余缺口盘点(读语料实证): bfuse/bcut/bcommon_simple 的其余
+  pcylinder 案(E3/E4/J9/G9/H3/K 族/M2/M3/I9)全部卡构造命令
+  (explode/blend/plane/vertex/wire/mkplane/revol/pcone), 非布尔
+  内核缺口; L1 需 updatetolerance/maxtolerance。
+
+**对账**: bfuse_simple 2 通过(E2 + L2, checkprops -s 21362.8),
+0 失败; 全门禁绿(ci、geometry sweep 232/0/0、boolean 12/12、
+建模单测 12/12)。剩余缺口不变: 部分角圆柱(§"建议下一 slice"B/C
+候选)、锥面求交、_2d wire/edge restore、构造命令余量。
