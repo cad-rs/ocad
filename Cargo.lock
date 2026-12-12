@@ -446,7 +446,15 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "nalgebra",
+ "ocad-brep",
+ "ocad-build",
+ "ocad-geom",
+ "ocad-math",
+ "ocad-modeling",
  "ocad-step",
+ "ocad-topo",
+ "ocad-topoalgo",
  "serde_json",
 ]
 

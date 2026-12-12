@@ -5,6 +5,7 @@
 //! - `ci`: the pre-push gate — rustfmt check, clippy with warnings denied, layer check, tests.
 
 mod audit_step;
+mod draw;
 
 use std::collections::BTreeMap;
 use std::process::{Command, ExitCode};
@@ -211,8 +212,12 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             audit_step::run(&rest)
         }
+        Some("draw") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            draw::run(&rest)
+        }
         _ => {
-            eprintln!("usage: cargo xtask <layers|ci|audit-step>");
+            eprintln!("usage: cargo xtask <layers|ci|audit-step|draw>");
             return ExitCode::from(2);
         }
     };

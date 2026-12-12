@@ -115,7 +115,48 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
     ) {
         for (face_index, use_) in faces.iter().enumerate() {
             let contribution = ocad_topoalgo::face_volume(&body, use_, t).unwrap_or(f64::NAN);
-            crate::trace!("solid", "face {face_index} contribution {contribution:+.4}");
+            let mut detail = String::new();
+            if let Ok(g) = body.face(use_.face) {
+                let loops = body.topo().face_loops(use_.face).unwrap_or_default();
+                match &g.surface {
+                    Surface::Plane(s) => {
+                        let n_out = body.face_outward_normal(use_.face, s.normal());
+                        let mut area = 0.0;
+                        for l in 0..loops.len() {
+                            area += ocad_topoalgo::domain::planar_loop_area_along(
+                                &body, use_.face, l, n_out,
+                            )
+                            .unwrap_or(f64::NAN);
+                        }
+                        detail = format!(
+                            "offset {:+.1} area {area:.2}",
+                            n_out.dot(&s.origin().coords)
+                        );
+                    }
+                    Surface::Cylinder(c) => {
+                        let mut uv = 0.0;
+                        for l in 0..loops.len() {
+                            uv += ocad_topoalgo::domain::loop_uv_signed_area(&body, use_.face, l)
+                                .unwrap_or(f64::NAN);
+                        }
+                        detail = format!("r {:.1} uv {uv:.2}", c.radius());
+                    }
+                    _ => {}
+                }
+            }
+            crate::trace!(
+                "solid",
+                "face {face_index} {} loops {} {detail} contribution {contribution:+.4}",
+                match body.face(use_.face) {
+                    Ok(g) => match &g.surface {
+                        Surface::Plane(_) => "plane",
+                        Surface::Cylinder(_) => "cyl",
+                        _ => "other",
+                    },
+                    Err(_) => "?",
+                },
+                body.topo().face_loops(use_.face).unwrap_or_default().len()
+            );
         }
     }
     if volume < -t.linear {

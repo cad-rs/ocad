@@ -165,9 +165,17 @@ pub fn classify_point(
         if dist.abs() <= t.linear {
             let (u, v) =
                 surface_to_uv(&geometry.surface, p).map_err(|_| ClassifyError::Unsupported)?;
-            match point_in_domain(body, use_.face, u, v, t).map_err(domain_map)? {
-                DomainSide::Inside | DomainSide::OnBoundary => return Ok(PointClass::OnBoundary),
-                DomainSide::Outside => {}
+            // A domain graze (e.g. the query sitting on a ruling's
+            // tolerance) cannot *confirm* boundary proximity; treating it
+            // as not-on-boundary lets the ray ladder decide, which is the
+            // reference's discard-and-retry behavior. Missing stays hard.
+            let side = match point_in_domain(body, use_.face, u, v, t) {
+                Ok(side) => side,
+                Err(DomainError::Unsupported) => DomainSide::Outside,
+                Err(e) => return Err(domain_map(e)),
+            };
+            if side == DomainSide::Inside || side == DomainSide::OnBoundary {
+                return Ok(PointClass::OnBoundary);
             }
         }
     }
@@ -646,5 +654,216 @@ mod tests {
             classify_point(&body, solid, Point3::new(1.0, 1.0, 0.5), &t).unwrap(),
             PointClass::OnBoundary
         );
+    }
+
+    /// A capped cylinder built the way STEP loads one (two seam-split half
+    /// walls plus two full-circle cap discs) — the shape whose cap-seam
+    /// neighborhood used to hard-fail the boundary pass.
+    fn capped_cylinder() -> (Body, SolidId) {
+        let t = tols();
+        let (cx, cy, r, z0, z1) = (2.0, 1.0, 0.5, -1.0, 3.0);
+        let mut b = BodyBuilder::new();
+        let a0 = b.add_vertex(Point3::new(cx + r, cy, z0));
+        let a1 = b.add_vertex(Point3::new(cx + r, cy, z1));
+        let b0 = b.add_vertex(Point3::new(cx - r, cy, z0));
+        let b1 = b.add_vertex(Point3::new(cx - r, cy, z1));
+        let circle = |z: f64| {
+            ocad_geom::Circle3::try_new(
+                Point3::new(cx, cy, z),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                r,
+            )
+            .unwrap()
+        };
+        let (cb0, cb1, ct0, ct1) = (circle(z0), circle(z0), circle(z1), circle(z1));
+        let axis = Vector3::new(0.0, 0.0, 1.0);
+        let ab1 = b
+            .add_edge(
+                Curve3::Circle(cb0.clone()),
+                (0.0, std::f64::consts::PI),
+                a0,
+                b0,
+                &t,
+            )
+            .unwrap();
+        let ab2 = b
+            .add_edge(
+                Curve3::Circle(cb0),
+                (std::f64::consts::PI, std::f64::consts::TAU),
+                b0,
+                a0,
+                &t,
+            )
+            .unwrap();
+        let at1 = b
+            .add_edge(
+                Curve3::Circle(ct0.clone()),
+                (0.0, std::f64::consts::PI),
+                a1,
+                b1,
+                &t,
+            )
+            .unwrap();
+        let at2 = b
+            .add_edge(
+                Curve3::Circle(ct0),
+                (std::f64::consts::PI, std::f64::consts::TAU),
+                b1,
+                a1,
+                &t,
+            )
+            .unwrap();
+        let ra = b
+            .add_edge(
+                Curve3::Line(Line3::try_new(Point3::new(cx + r, cy, z0), axis).unwrap()),
+                (0.0, z1 - z0),
+                a0,
+                a1,
+                &t,
+            )
+            .unwrap();
+        let rb = b
+            .add_edge(
+                Curve3::Line(Line3::try_new(Point3::new(cx - r, cy, z0), axis).unwrap()),
+                (0.0, z1 - z0),
+                b0,
+                b1,
+                &t,
+            )
+            .unwrap();
+        let full0 = b
+            .add_edge(
+                Curve3::Circle(cb1),
+                (0.0, std::f64::consts::TAU),
+                a0,
+                a0,
+                &t,
+            )
+            .unwrap();
+        let full1 = b
+            .add_edge(
+                Curve3::Circle(ct1),
+                (0.0, std::f64::consts::TAU),
+                a1,
+                a1,
+                &t,
+            )
+            .unwrap();
+        let surf = Surface::Cylinder(
+            ocad_geom::Cylinder::try_new(
+                Point3::new(cx, cy, z0),
+                axis,
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                r,
+            )
+            .unwrap(),
+        );
+        let mut wall = |uses| {
+            b.add_face(surf.clone(), true, vec![Loop { uses }], &t)
+                .unwrap()
+        };
+        let f0 = wall(vec![
+            EdgeUse {
+                edge: ab1,
+                forward: true,
+            },
+            EdgeUse {
+                edge: rb,
+                forward: true,
+            },
+            EdgeUse {
+                edge: at1,
+                forward: false,
+            },
+            EdgeUse {
+                edge: ra,
+                forward: false,
+            },
+        ]);
+        let f1 = wall(vec![
+            EdgeUse {
+                edge: ab2,
+                forward: true,
+            },
+            EdgeUse {
+                edge: ra,
+                forward: true,
+            },
+            EdgeUse {
+                edge: at2,
+                forward: false,
+            },
+            EdgeUse {
+                edge: rb,
+                forward: false,
+            },
+        ]);
+        let mut disc = |full, z, sense| {
+            b.add_face(
+                Surface::Plane(
+                    Plane::try_new(
+                        Point3::new(cx, cy, z),
+                        Vector3::new(1.0, 0.0, 0.0),
+                        Vector3::new(0.0, 1.0, 0.0),
+                    )
+                    .unwrap(),
+                ),
+                sense,
+                vec![Loop {
+                    uses: vec![EdgeUse {
+                        edge: full,
+                        forward: true,
+                    }],
+                }],
+                &t,
+            )
+            .unwrap()
+        };
+        let f2 = disc(full0, z0, false);
+        let f3 = disc(full1, z1, true);
+        let solid = b
+            .add_shell(
+                vec![f0, f1, f2, f3]
+                    .into_iter()
+                    .map(|f| ocad_topo::FaceUse {
+                        face: f,
+                        forward: true,
+                    })
+                    .collect(),
+                &t,
+            )
+            .unwrap();
+        let solid = b.add_solid(solid).unwrap();
+        (b.build(), solid)
+    }
+
+    #[test]
+    fn cap_seam_neighborhood_classifies_instead_of_failing() {
+        // Points 1e-5 off the cap, sitting on the seam ruling's tolerance:
+        // the boundary pass grazes the ruling (domain Unsupported) and must
+        // fall through to the ray ladder, not hard-fail.
+        let (body, solid) = capped_cylinder();
+        let t = tols();
+        let eps = 1e-5;
+        for p in [
+            Point3::new(2.5, 1.0, -1.0 - eps), // below the cap at the +x seam
+            Point3::new(1.5, 1.0, -1.0 - eps), // below the cap at the -x seam
+            Point3::new(2.5, 1.0, 3.0 + eps),  // above the top cap at the seam
+            Point3::new(2.0, 1.0, -1.0 - eps), // below the cap at the axis
+            Point3::new(2.0, 1.0, 3.0 + eps),  // above the top cap at the axis
+        ] {
+            let class = classify_point(&body, solid, p, &t).expect("classify");
+            assert_eq!(class, PointClass::Outside, "at {p:?}");
+        }
+        // And just inside the caps: Inside.
+        for p in [
+            Point3::new(2.0, 1.0, -1.0 + eps),
+            Point3::new(2.0, 1.0, 3.0 - eps),
+        ] {
+            let class = classify_point(&body, solid, p, &t).expect("classify");
+            assert_eq!(class, PointClass::Inside, "at {p:?}");
+        }
     }
 }
