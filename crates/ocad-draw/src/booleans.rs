@@ -42,6 +42,69 @@ fn direct(
     Ok(String::new())
 }
 
+/// `bop s1 s2`: stores the operand pair for the staged builders. OCCT runs
+/// the PaveFiller here; the ocad pipeline intersects inside its own build
+/// step, so storing the names is the whole stage (BOPTest_BOPCommands.cxx
+/// L196-L246).
+pub fn bop(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 2 {
+        return Ok(" use bop s1 s2 \n".to_string());
+    }
+    if session.shape(&args[0]).is_none() || session.shape(&args[1]).is_none() {
+        return Ok(" null shapes are not allowed \n".to_string());
+    }
+    session.bop_pair = Some((args[0].clone(), args[1].clone()));
+    Ok(String::new())
+}
+
+/// The staged builder behind `bopcommon` / `bopfuse` / `bopcut` / `boptuc`
+/// (BOPTest_BOPCommands.cxx `bopsmt`): the result shape goes to a[0].
+/// `boptuc` is CUT21 — the tool subtracted from the object.
+pub fn bopsmt(
+    session: &mut Session,
+    args: &[String],
+    op: ocad_modeling::BoolOp,
+    swapped: bool,
+) -> Result<String, String> {
+    if args.is_empty() {
+        return Ok(" use bopsmt r \n".to_string());
+    }
+    let Some((first, second)) = session.bop_pair.clone() else {
+        return Ok(" prepare PaveFiller first \n".to_string());
+    };
+    let (a_name, b_name) = if swapped {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    let Some(a) = session.shape(&a_name) else {
+        return Ok(" null shapes are not allowed \n".to_string());
+    };
+    let Some(b) = session.shape(&b_name) else {
+        return Ok(" null shapes are not allowed \n".to_string());
+    };
+    let result = ocad_modeling::boolean(op, &a, &b, &t()).map_err(|e| format!("{e}"))?;
+    session.set_shape(&args[0], result);
+    Ok(String::new())
+}
+
+pub fn bopcommon(session: &mut Session, args: &[String]) -> Result<String, String> {
+    bopsmt(session, args, ocad_modeling::BoolOp::Common, false)
+}
+
+pub fn bopfuse(session: &mut Session, args: &[String]) -> Result<String, String> {
+    bopsmt(session, args, ocad_modeling::BoolOp::Fuse, false)
+}
+
+pub fn bopcut(session: &mut Session, args: &[String]) -> Result<String, String> {
+    bopsmt(session, args, ocad_modeling::BoolOp::Cut, false)
+}
+
+/// CUT21: the tool minus the object — the operands swap.
+pub fn boptuc(session: &mut Session, args: &[String]) -> Result<String, String> {
+    bopsmt(session, args, ocad_modeling::BoolOp::Cut, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

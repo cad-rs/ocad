@@ -691,3 +691,43 @@ epilogue 重测是唯一干净的取值通道。
    CPnts_AbscissaPoint + myGaussIntegration 并显式 mul_add 锁
    Recording 形态——独立 slice, 未开工;
 4. π-关联序 1 ulp 族(34 条)可逐个追平表达式序, 收益低, 挂起。
+
+## 21. 布尔语料命令缺口第一轮: 图元与 bop 两段式 (2026-12-13, WP0.5)
+
+对 boolean 组 census(1937 条 command skip)的头部缺口第一轮补齐:
+`pcylinder`/`cylinder`(共用 handler, BRepTest_PrimitiveCommands
+L252-297)、`pcone`/`cone`、`bop` 两段式家族(`bop s1 s2` 存操作数对,
+`bopcommon`/`bopfuse`/`bopcut`/`boptuc` 构建; boptuc = CUT21 = 对象
+互换的 Cut; OCCT 的 PaveFiller 阶段即 ocad 管线的 intersect+split,
+语义等价)。覆盖语料形态: pcylinder `R H`(902/973)、pcone
+`R1 R2 H`(288/325);plane 框架与部分角形式(71 例)暂以语法错误
+干净退场, 属后续 slice。
+
+- **cone_body**(`bodies.rs`): 镜像 cylinder_body 的 seam 分半构造
+  (两半锥侧 + 两盖, 盖环复用侧壁半弧); 锥面参数法向已推导为
+  外向(∂u×∂v = v·k(r̂ − k·â)), sense=true 同圆柱。梯台参数
+  r1≠r2 且均正; 顶点式(半径 0)待退化边承载, 暂拒。
+- **测量层 Cone 臂**(`measure.rs`): 侧壁 dA = v·k·√(1+k²) du dv,
+  uv 面积是精确矩形; 面积 = k√(1+k²)·uv_area·(v0+v1)/2 精确;
+  体积保留逐面径向项 `A.r(u)`(半面上不为零, 跨配对半面抵消——
+  与圆柱臂同一约定, 文档注明), 端点轴向窗 + 游标展开 u 窗
+  (cone_v_bounds/cone_u_bounds, 走法同 loop_uv_signed_area)。
+- **domain 层**: `surface_to_uv`/`uv_to_surface_point`/
+  `loop_uv_signed_area` 增 Cone 臂(顶点锚系: v = (p−apex)·axis,
+  u = atan2 于 frame; 环走法与圆柱一致)。布尔侧对锥仍 Unsupported
+  (intersect_analytic 无 plane/cone 对), 诚实失败。
+- 恒等式单测: 梯台/反向梯台/偏心梯台三个 7π/3 体积恒等 + 面积
+  恒等 + pcylinder/pcone 命令单测 + bop 冒烟(tcl 端 vprops 位级:
+  785398 / 5497.79)。
+
+**迁移对账(命令缺口 → 内核缺口的诚实归因)**: boolean 组
+command skip 1937 → 596(−1341), failed 1397 → 2738(+1341),
+pass 0 → 0(该组此前亦为零通过, 无回退)。失败归因抽样:
+- **相切/共面族 ~1000**: 语料图元全部锚定原点, 共享面遍地
+  (coincident ~750 + tangential ~250)——E2/G7 的规模化, 下一
+  slice 的最大解锁点(glue/fuzzy 策略, as1 Case B 同族);
+- 锥面求交缺口 ~161: surface pair (cone,cone)/(plane,cone)/
+  (cylinder,cone);
+- 其余: walk 判向(角部圆弧族, 如 box 角与相切圆弧的排线)、
+  nurbsconvert/profile 等构造命令(census 余量: vertex 106 /
+  psphere 144 / nurbsconvert 96 / profile 42 / ptorus 17)。

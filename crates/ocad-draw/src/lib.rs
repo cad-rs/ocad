@@ -30,6 +30,7 @@ pub mod law;
 pub mod polecurves;
 pub mod poly;
 pub mod prelude;
+pub mod primitives;
 pub mod project;
 pub mod props;
 pub mod protocol;

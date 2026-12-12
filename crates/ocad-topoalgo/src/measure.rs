@@ -14,7 +14,7 @@ use ocad_brep::{Body, Curve3, Surface};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeUse, FaceUse, SolidId};
 
-use crate::domain::{DomainError, loop_uv_signed_area, planar_loop_area_along};
+use crate::domain::{DomainError, loop_uv_signed_area, planar_loop_area_along, surface_to_uv};
 
 /// Measurement failures, all typed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -70,8 +70,111 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
             }
             Ok(s.radius() * s.radius() * uv_area / 3.0)
         }
+        Surface::Cone(s) => {
+            // The lateral frustum wall, apex A, v the axial distance from
+            // A: n_out dA = sense * v * k (r(u) - k a) du dv, k =
+            // tan(semi_angle). p . (r(u) - k a) = A.r(u) - k (A.a): the
+            // radial term survives on a seam-split half (it cancels only
+            // across the paired halves), so the integral keeps the uv
+            // window exactly:
+            //   (1/3) sense k (v1^2 - v0^2)/2 * [A_x(sin u1 - sin u0)
+            //                                     - A_y(cos u1 - cos u0)
+            //                                     - k (A.a) (u1 - u0)].
+            let (v0, v1) = cone_v_bounds(body, use_.face, s)?;
+            let (u0, u1) = cone_u_bounds(body, use_.face, s)?;
+            let k = s.semi_angle().tan();
+            let apex = s.apex().coords;
+            let radial_u = apex.dot(&s.x_dir()) * (u1.sin() - u0.sin())
+                - apex.dot(&s.y_dir()) * (u1.cos() - u0.cos());
+            let axis_anchor = apex.dot(&s.axis());
+            let sense = if geometry.sense { 1.0 } else { -1.0 };
+            Ok(
+                sense * k * (v1 * v1 - v0 * v0) / 2.0 * (radial_u - k * axis_anchor * (u1 - u0))
+                    / 3.0,
+            )
+        }
         _ => Err(MeasureError::Unsupported),
     }
+}
+
+/// The unwrapped u window of a cone-of-revolution lateral face: the same
+/// cursor walk `loop_uv_signed_area` runs (latitude arcs advance u by their
+/// winding-signed span, rulings hold the cursor), collecting min/max.
+fn cone_u_bounds(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    cone: &ocad_geom::Cone,
+) -> Result<(f64, f64), MeasureError> {
+    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
+    let surface = Surface::Cone(cone.clone());
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    let mut cursor: Option<f64> = None;
+    for uses in loops {
+        for use_ in &uses.uses {
+            let geometry = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            let (start, end) = match use_.forward {
+                true => (geometry.range.0, geometry.range.1),
+                false => (geometry.range.1, geometry.range.0),
+            };
+            let end_u = match &geometry.curve {
+                Curve3::Circle(c) => {
+                    // u advance follows the arc's parametrized direction,
+                    // signed by the winding around the cone axis.
+                    let winding = c.normal().dot(&cone.axis()).signum();
+                    let base = match cursor {
+                        Some(value) => value,
+                        None => {
+                            let p = c.point(start);
+                            surface_to_uv(&surface, p).map_err(domain_map)?.0
+                        }
+                    };
+                    Some(base + winding * (end - start))
+                }
+                Curve3::Line(_) => cursor,
+                _ => return Err(MeasureError::Unsupported),
+            };
+            if let Some(value) = end_u {
+                lo = lo.min(value);
+                hi = hi.max(value);
+                cursor = Some(value);
+            }
+        }
+    }
+    if !lo.is_finite() {
+        return Err(MeasureError::Missing);
+    }
+    Ok((lo, hi))
+}
+
+/// The axial (v) window of a cone-of-revolution lateral face: every
+/// boundary endpoint sits at v = (p - apex) . axis.
+fn cone_v_bounds(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    cone: &ocad_geom::Cone,
+) -> Result<(f64, f64), MeasureError> {
+    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for uses in loops {
+        for use_ in &uses.uses {
+            let geometry = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            for param in [geometry.range.0, geometry.range.1] {
+                let p = geometry
+                    .curve
+                    .point(param)
+                    .map_err(|_| MeasureError::Missing)?;
+                let v = (p - cone.apex()).dot(&cone.axis());
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+    }
+    if !lo.is_finite() {
+        return Err(MeasureError::Missing);
+    }
+    Ok((lo, hi))
 }
 
 /// Exact signed volume of the solid bounded by one shell. Positive iff the
@@ -110,6 +213,14 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
     match &geometry.surface {
         Surface::Plane(_) => Ok(uv_area.abs()),
         Surface::Cylinder(s) => Ok(s.radius() * uv_area.abs()),
+        // The lateral wall's dA = v k sqrt(1 + k^2) du dv; the loop uv area
+        // is the (u-window) x (v-window) rectangle, so the area scales it
+        // by k sqrt(1 + k^2) times the window's mid-v.
+        Surface::Cone(s) => {
+            let (v0, v1) = cone_v_bounds(body, use_.face, s)?;
+            let k = s.semi_angle().tan();
+            Ok(k * (1.0 + k * k).sqrt() * uv_area.abs() * (v0 + v1) / 2.0)
+        }
         _ => Err(MeasureError::Unsupported),
     }
 }

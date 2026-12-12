@@ -239,6 +239,10 @@ pub struct Session {
     /// the reply's output line, which the Tcl prelude emits with
     /// `puts -nonewline`.
     pub out: String,
+    /// The two-stage BOPTest pair: `bop s1 s2` stores it (OCCT runs the
+    /// PaveFiller there; the ocad pipeline intersects inside its build step),
+    /// `bopcommon`/`bopfuse`/`bopcut`/`boptuc` consume it.
+    pub bop_pair: Option<(String, String)>,
 }
 
 impl Session {
@@ -265,6 +269,7 @@ impl Session {
             protected,
             aliases: HashMap::new(),
             out: String::new(),
+            bop_pair: None,
         }
     }
 

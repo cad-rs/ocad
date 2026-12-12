@@ -16,6 +16,7 @@ use crate::harness;
 use crate::law;
 use crate::polecurves;
 use crate::poly;
+use crate::primitives;
 use crate::project;
 use crate::props;
 use crate::restore;
@@ -542,6 +543,56 @@ impl Registry {
                     name: "bcut",
                     bind: Some(Bind::Arg),
                     handler: booleans::bcut,
+                },
+                // The staged BOPTest family (bopsmt): `bop s1 s2` stores the
+                // pair, the builders read it — the result name is a[0]
+                // (bind = Arg), like the direct operations above.
+                Command {
+                    name: "bop",
+                    bind: None,
+                    handler: booleans::bop,
+                },
+                Command {
+                    name: "bopcommon",
+                    bind: Some(Bind::Arg),
+                    handler: booleans::bopcommon,
+                },
+                Command {
+                    name: "bopfuse",
+                    bind: Some(Bind::Arg),
+                    handler: booleans::bopfuse,
+                },
+                Command {
+                    name: "bopcut",
+                    bind: Some(Bind::Arg),
+                    handler: booleans::bopcut,
+                },
+                Command {
+                    name: "boptuc",
+                    bind: Some(Bind::Arg),
+                    handler: booleans::boptuc,
+                },
+                // The primitive builders (BRepTest_PrimitiveCommands.cxx):
+                // pcylinder/cylinder and pcone/cone share handlers per pair.
+                Command {
+                    name: "pcylinder",
+                    bind: None,
+                    handler: primitives::pcylinder,
+                },
+                Command {
+                    name: "cylinder",
+                    bind: None,
+                    handler: primitives::pcylinder,
+                },
+                Command {
+                    name: "pcone",
+                    bind: None,
+                    handler: primitives::pcone,
+                },
+                Command {
+                    name: "cone",
+                    bind: None,
+                    handler: primitives::pcone,
                 },
             ]
             .into_iter()

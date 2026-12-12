@@ -57,6 +57,15 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
             let u = ocad_math::deterministic::atan2(radial.dot(&s.y_dir()), radial.dot(&s.x_dir()));
             Ok((u.rem_euclid(std::f64::consts::TAU), v))
         }
+        Surface::Cone(s) => {
+            // Cone-of-revolution: v the axial distance from the apex, u the
+            // angle over the frame the apex parametrization carries.
+            let d = p - s.apex();
+            let v = d.dot(&s.axis());
+            let radial = d - v * s.axis();
+            let u = ocad_math::deterministic::atan2(radial.dot(&s.y_dir()), radial.dot(&s.x_dir()));
+            Ok((u.rem_euclid(std::f64::consts::TAU), v))
+        }
         _ => Err(DomainError::Unsupported),
     }
 }
@@ -66,6 +75,7 @@ pub fn uv_to_surface_point(surface: &Surface, u: f64, v: f64) -> Result<Point3<f
     match surface {
         Surface::Plane(s) => Ok(s.point(u, v)),
         Surface::Cylinder(s) => Ok(s.point(u, v)),
+        Surface::Cone(s) => Ok(s.point(u, v)),
         _ => Err(DomainError::Unsupported),
     }
 }
@@ -469,8 +479,13 @@ pub fn loop_uv_signed_area(
     // advance u by sign(circle normal . axis) * parameter span; rulings
     // hold u; the loop must be made of rulings and latitude arcs (typed
     // otherwise).
-    let Surface::Cylinder(s) = &geometry.surface else {
-        return Err(DomainError::Unsupported);
+    // Cone-of-revolution walls run the same walk (latitude arcs advance u
+    // by their winding span, rulings hold u, the uv window stays the exact
+    // rectangle the measurement calibers integrate over).
+    let axis = match &geometry.surface {
+        Surface::Cylinder(s) => s.axis(),
+        Surface::Cone(s) => s.axis(),
+        _ => return Err(DomainError::Unsupported),
     };
     let mut twice_area = 0.0;
     // Running unwrapped cursor (u of the previous traversal endpoint).
@@ -489,7 +504,7 @@ pub fn loop_uv_signed_area(
                     Curve3::Circle(c) => c,
                     _ => unreachable!("matched circle"),
                 };
-                let winding = c.normal().dot(&s.axis()).signum();
+                let winding = c.normal().dot(&axis).signum();
                 let delta = if use_.forward {
                     edge_geometry.range.1 - edge_geometry.range.0
                 } else {
