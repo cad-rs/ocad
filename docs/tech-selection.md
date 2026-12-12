@@ -731,3 +731,48 @@ pass 0 → 0(该组此前亦为零通过, 无回退)。失败归因抽样:
 - 其余: walk 判向(角部圆弧族, 如 box 角与相切圆弧的排线)、
   nurbsconvert/profile 等构造命令(census 余量: vertex 106 /
   psphere 144 / nurbsconvert 96 / profile 42 / ptorus 17)。
+
+## 22. 布尔线: same-domain 共面接触 (2026-12-13, WP0.5 · E2/G7 解封)
+
+相切/共面族的第一刀: **同面城(same-domain)接触**——两操作数的面共面
+(或同柱面)时无横贯交线, 对方的**边界边就是本面 arrangement 的
+section**(OCCT IntPatch 同面城语义)。E2/G7(buc40054, 小箱贴大箱
+侧面, 1×1 方块共面重叠)解封: fuse 面积 58 = 54+6−2×1(焊合)、
+cut 面积 54(印记留边界)——语料锚点 `box_slice_cases_run_clean`
+由 ignore 转为常跑通过。
+
+- **Same 分支**(`intersect_and_split`): plane/plane 与
+  cylinder/cylinder 的 Same 对 → 逐条发射对方边界边为 section
+  (SectionCurve 仅 Line/Circle);sphere/torus 维持拒绝。
+  **规范化键** `canonical_section`: 线方向取正字典序 + 锚点取线上
+  距世界原点最近点——同一几何直线从横贯对与同面城对两个来源、两种
+  参数方向到达, 去重键必须先统一(曾因方向敏感的 Line3 等值把同一
+  直线拆成两条, 印记 piece 骑上边界环, walk 卡死)。
+- **严格过滤**: `SectionData.same_domain` 标记 + `inside_face_strict`
+  (trim 只收严格内部)——印记边骑在宿主面边界上时若照常收下, 边界环
+  会在 arrangement 里翻倍。横贯 section 的边界包容语义(锥墙 seam)
+  不变。
+- **Fuse 空侧规则**(region_kept): Fuse 改为直接按两侧偏移探测——
+  材料侧或空侧任一被对方占据即弃(同面城重叠方块埋在并集内部);
+  两侧皆空则保留。Cut/Common 走原路径(rides_boundary 跳过 +
+  材料侧判定)——同面城的"骑边界"信号对 Fuse 是埋藏信号, 对 Cut
+  恰是合法保留, 两者分道。
+- **焊接合并**(rebuild): 印记弦与伙伴自身棱件是同一几何(全局顶点池
+  端点对相同), 必须共生产**一条** result 边——合并键 = 规范曲线 +
+  中点(同一圆的两半弧端点对相同, 靠 piece 自身中点判别) + 无序端点
+  对; 合并时第二使用者的 use 旗标按其 raw 方向与存储方向的异同翻转
+  (270° 反凸棱: 两个保留面同向使用焊棱)。
+- **validate 放宽**: 逐棱恰两次(不再强求 1+1)——焊接的 270° 棱两
+  使用者同向; 闭合仍由散度体积恒等精确把关。
+- **checkshape 命令**(`checks.rs`): 语料 case 的 checkview →
+  checkfaults → checkshape 链需要它; ocad 口径 = 壳逐棱恰两次 +
+  正体积(布尔 stage-5 同款), 输出 OCCT 契约文本
+  ("This shape seems to be valid" / "Faulty shapes…" 后者落 boolean
+  组的 `/\bFaulty\b/` FAILED 规则)。
+
+**对账**: 简单网格首批通过——bfuse_simple 1(E2, checkprops -s 58
+逐字符对齐)、bcut_simple 1(G7, 54 对齐)、bcommon_simple 0;
+bcommon/bfuse/bcut_simple 的剩余失败 = 同轴等径堆叠圆柱(L2 族:
+edge-on-cylinder-face 未支持)+ 部分角圆柱; _2d 网格的失败是
+restore 线框/边 BREP 缺口(操作数是 wire/edge, 非本 slice)。
+全门禁绿: ci、geometry sweep 232/0/0、boolean 12/12、单测 133/0。

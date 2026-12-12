@@ -290,20 +290,13 @@ fn list_cases(root: &Path, group: &str, grid: &str) -> Vec<String> {
 /// The pinned first slice: the two pure-box boolean cases of the simple
 /// families (the only ones whose command surface — box / ttranslate /
 /// bfuse / bcut / checkprops -s / checkview — the ocad runtime already
-/// backs; the bcommon family's box cases all go through `nurbsconvert` or
-/// `wire` construction and stay out until those land). The minimal box
-/// census pin lives in `pin_batch0.rs`.
+/// backs). The minimal box census pin lives in `pin_batch0.rs`.
 ///
-/// Tracked failure: both cases are the TANGENT family — E2/G7 place the
-/// small box flush on the big one, so the shared plane raises
-/// DegenerateContact ("coincident surfaces"), the same degenerate family as
-/// the as1 Case B fuse. The end-to-end chain is otherwise proven: tclsh
-/// connects, the begin script's cpulimit/pload/dset/protect all serve, and
-/// the bfuse/bcut commands reach the boolean pipeline. Ignored until the
-/// pipeline handles coincident faces; run with
-/// `cargo test -p ocad-draw --test corpus_case -- --ignored`.
+/// E2/G7 place the small box flush against the big one — the same-domain
+/// contact family (the shared plane welds in the fuse; the cut keeps the
+/// imprint as boundary). Both run clean since the pipeline gained the
+/// same-domain sections.
 #[test]
-#[ignore = "tangent-face DegenerateContact (the as1 Case B degenerate family)"]
 fn box_slice_cases_run_clean() {
     if let Some(reason) = missing_prerequisite() {
         eprintln!("SKIP: {reason}");

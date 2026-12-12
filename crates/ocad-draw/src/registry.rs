@@ -8,6 +8,7 @@
 //! families append here per the corpus slice that needs them.
 
 use crate::booleans;
+use crate::checks;
 use crate::cirtan;
 use crate::commands;
 use crate::convert;
@@ -571,6 +572,12 @@ impl Registry {
                     name: "boptuc",
                     bind: Some(Bind::Arg),
                     handler: booleans::boptuc,
+                },
+                // The validity command (BRepTest_CheckCommands.cxx).
+                Command {
+                    name: "checkshape",
+                    bind: None,
+                    handler: checks::checkshape,
                 },
                 // The primitive builders (BRepTest_PrimitiveCommands.cxx):
                 // pcylinder/cylinder and pcone/cone share handlers per pair.

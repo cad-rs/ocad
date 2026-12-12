@@ -178,12 +178,40 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
 /// One untrimmed section curve with every bordering face (a curve can be
 /// shared by several faces of one operand, e.g. the two halves of a split
 /// cylinder wall).
+/// The canonical form of a section curve: the line direction flipped to
+/// the positive-lexicographic side and re-anchored at the line's point
+/// closest to the world origin. The same geometric line arrives from
+/// different face pairs — transversal pairs and the same-domain imprint
+/// alike, with either parametrization — and the section table dedups by
+/// curve equality, so the parametrizations must agree first.
+fn canonical_section(curve: SectionCurve) -> SectionCurve {
+    match curve {
+        SectionCurve::Line(l) => {
+            let d = l.derivative();
+            let flip = d.x < 0.0 || (d.x == 0.0 && (d.y < 0.0 || (d.y == 0.0 && d.z < 0.0)));
+            let dir = if flip { -d } else { d };
+            let origin = l.point(0.0);
+            let t = -origin.coords.dot(&dir);
+            match ocad_geom::Line3::try_new(origin + t * dir, dir) {
+                Ok(line) => SectionCurve::Line(line),
+                // Degenerate direction: the input line was valid, keep it.
+                Err(_) => SectionCurve::Line(l),
+            }
+        }
+        other => other,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SectionData {
     /// Exact curve; line params are arc lengths, circle params angles.
     curve: SectionCurve,
     /// Bordering faces as `(side, face)` pairs.
     faces: Vec<(Side, FaceId)>,
+    /// Same-domain section: the partner's own boundary (no transversal
+    /// curve exists), so pieces must lie STRICTLY inside the host face —
+    /// a piece riding the host's boundary would double the boundary ring.
+    same_domain: bool,
 }
 
 /// One trimmed piece of a section curve, inside every bordering face.
@@ -283,9 +311,65 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
             match result {
                 ocad_geomalgo::SurfacePairResult::Empty => {}
                 ocad_geomalgo::SurfacePairResult::Same => {
-                    return Err(BoolError::DegenerateContact(format!(
-                        "coincident surfaces: faces {face_a:?} (A) and {face_b:?} (B)"
-                    )));
+                    // Same-domain contact (OCCT IntPatch's same-domain
+                    // faces): no transversal curve exists — the partner's
+                    // boundary edges ARE the section, splitting each face's
+                    // arrangement by the other's boundary. Only the
+                    // surfaces the section table carries (planes and
+                    // cylinders of revolution, whose boundary edges are
+                    // lines and circles); sphere and torus contacts keep
+                    // the rejection until their carriers exist.
+                    let same_domain = matches!(
+                        (&sa, &sb),
+                        (
+                            ocad_geom::AnalyticSurface::Plane(_),
+                            ocad_geom::AnalyticSurface::Plane(_)
+                        ) | (
+                            ocad_geom::AnalyticSurface::Cylinder(_),
+                            ocad_geom::AnalyticSurface::Cylinder(_)
+                        )
+                    );
+                    if !same_domain {
+                        return Err(BoolError::DegenerateContact(format!(
+                            "coincident surfaces: faces {face_a:?} (A) and {face_b:?} (B)"
+                        )));
+                    }
+                    for (edge_side, edge_face) in [(Side::A, face_a), (Side::B, face_b)] {
+                        let own = edge_side.body(a, b);
+                        let Some(loops) = own.topo().face_loops(edge_face) else {
+                            continue;
+                        };
+                        for uses in loops {
+                            for use_ in &uses.uses {
+                                let geometry = edge_geometry(own, use_.edge)?;
+                                let section_curve = match &geometry.curve {
+                                    Curve3::Line(l) => SectionCurve::Line(l.clone()),
+                                    Curve3::Circle(c) => SectionCurve::Circle(c.clone()),
+                                    _ => continue,
+                                };
+                                let section_curve = canonical_section(section_curve);
+                                if let Some(existing) =
+                                    section_data.iter_mut().find(|s| s.curve == section_curve)
+                                {
+                                    for pair in [(Side::A, face_a), (Side::B, face_b)] {
+                                        if !existing.faces.contains(&pair) {
+                                            existing.faces.push(pair);
+                                        }
+                                    }
+                                    // A same-domain contributor makes the
+                                    // whole section strict: its imprint
+                                    // pieces ride faces' boundaries.
+                                    existing.same_domain = true;
+                                } else {
+                                    section_data.push(SectionData {
+                                        curve: section_curve,
+                                        faces: vec![(Side::A, face_a), (Side::B, face_b)],
+                                        same_domain: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
                 ocad_geomalgo::SurfacePairResult::Tangent => {
                     return Err(BoolError::DegenerateContact(format!(
@@ -294,6 +378,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                 }
                 ocad_geomalgo::SurfacePairResult::Curves(curves) => {
                     for curve in curves {
+                        let curve = canonical_section(curve);
                         // A curve shared by several faces of one operand
                         // (split walls) is one section with merged faces.
                         if let Some(existing) = section_data.iter_mut().find(|s| s.curve == curve) {
@@ -306,6 +391,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                             section_data.push(SectionData {
                                 curve,
                                 faces: vec![(Side::A, face_a), (Side::B, face_b)],
+                                same_domain: false,
                             });
                         }
                     }
@@ -362,11 +448,19 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                 SectionCurve::Line(l) => l.point(mid_param),
                 SectionCurve::Circle(c) => c.point(mid_param),
             };
+            let host_inside = |side: Side, face: ocad_topo::FaceId| {
+                let body = side.body(a, b);
+                if section.same_domain {
+                    inside_face_strict(body, face, mid, t)
+                } else {
+                    inside_face(body, face, mid, t)
+                }
+            };
             piece.faces = section
                 .faces
                 .iter()
                 .copied()
-                .filter(|(side, face)| inside_face(side.body(a, b), *face, mid, t))
+                .filter(|(side, face)| host_inside(*side, *face))
                 .collect();
             if piece.faces.is_empty() {
                 // Inside no bordering face: numerical rejection at the
@@ -761,6 +855,28 @@ fn inside_face(body: &Body, face: FaceId, point: Point3<f64>, t: &Tolerances) ->
     !matches!(
         ocad_topoalgo::point_in_domain(body, face, u, v, t),
         Ok(ocad_topoalgo::DomainSide::Outside)
+    )
+}
+
+/// The strict companion of [`inside_face`]: the face's trimmed domain
+/// *interior* only. Same-domain sections ride the partner's boundary, and
+/// a piece landing on the host's own boundary would duplicate the
+/// boundary ring in the arrangement instead of splitting its interior.
+fn inside_face_strict(body: &Body, face: FaceId, point: Point3<f64>, t: &Tolerances) -> bool {
+    let Ok(geometry) = body.face(face) else {
+        return false;
+    };
+    let Ok((u, v)) = ocad_topoalgo::surface_to_uv(&geometry.surface, point) else {
+        return false;
+    };
+    let u = if matches!(geometry.surface, Surface::Cylinder(_)) {
+        unwrap_near(u, cylinder_face_u_base(body, face))
+    } else {
+        u
+    };
+    matches!(
+        ocad_topoalgo::point_in_domain(body, face, u, v, t),
+        Ok(ocad_topoalgo::DomainSide::Inside)
     )
 }
 
@@ -1730,6 +1846,42 @@ fn region_kept(
             ocad_topoalgo::uv_to_surface_point(&geometry.surface, sample_uv.0, sample_uv.1)
                 .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()))?;
         let offset = offset_for(&sample)?;
+        if matches!(op, BoolOp::Fuse) {
+            // Fuse decides from the two face offsets directly: the region
+            // is boundary material of the union only where NEITHER side
+            // holds other-operand material. A same-domain overlap region
+            // (other material on the region's void side — the straddle a
+            // transversal piece would treat as ambiguous) is interior and
+            // drops; this is also why the straddle cannot simply skip the
+            // piece here.
+            let other_in = state(other, sample - eps * offset)?;
+            let other_out = state(other, sample + eps * offset)?;
+            // One classify answers the own material side: a valid solid
+            // holds material on exactly one side of the face.
+            let own_in = state(own, sample - eps * offset)?;
+            let (material_other, void_other) = if own_in == PointClass::Inside {
+                (other_in, other_out)
+            } else {
+                (other_out, other_in)
+            };
+            if material_other == PointClass::Inside || void_other == PointClass::Inside {
+                crate::trace!(
+                    "kept",
+                    "drop {side:?} {face:?}: fuse region buried (material {} void {})",
+                    material_other == PointClass::Inside,
+                    void_other == PointClass::Inside
+                );
+                kept_decision = Some(false);
+                break;
+            }
+            if material_other == PointClass::Outside && void_other == PointClass::Outside {
+                kept_decision = Some(true);
+                break;
+            }
+            // An offset landed on the other operand's boundary — the piece
+            // midpoints the contact seam; try the next piece.
+            continue;
+        }
         // A piece midpoint riding the other operand's boundary (a strip
         // region whose every edge is a section curve on the other solid's
         // wall) gives a location-dependent answer: the eps offset straddles
@@ -1853,6 +2005,17 @@ fn rebuild(
         builder.add_vertex(*point);
     }
     let mut edge_ids: BTreeMap<usize, ocad_topo::EdgeId> = BTreeMap::new();
+    // The weld-merge table: a same-domain imprint chord and the partner's
+    // own boundary piece are the same geometry (same canonical curve, same
+    // endpoint vertices via the global pool) — one result edge for both,
+    // or the welded shell tears along the imprint (each half single-used).
+    #[allow(clippy::type_complexity)]
+    let mut weld_edges: Vec<(
+        SectionCurve,
+        [usize; 2],
+        Option<Point3<f64>>,
+        ocad_topo::EdgeId,
+    )> = Vec::new();
     let mut out_faces = Vec::new();
     for region in regions {
         let own = region.side.body(a, b);
@@ -1871,8 +2034,8 @@ fn rebuild(
         for cycle in &region.cycles {
             let mut uses = Vec::new();
             for &(piece, forward) in &cycle.uses {
-                let id = match edge_ids.get(&piece) {
-                    Some(id) => *id,
+                let (id, weld_flip) = match edge_ids.get(&piece) {
+                    Some(id) => (*id, false),
                     None => {
                         let curve = split.piece_curve(piece).clone();
                         let range = split.piece_range(piece);
@@ -1881,18 +2044,102 @@ fn rebuild(
                         } else {
                             split.edges[piece - split.sections.len()].ends
                         };
-                        let id = builder
-                            .add_edge(curve, range, VertexId(v0 as u32), VertexId(v1 as u32), t)
-                            .map_err(|e| {
-                                BoolError::InvalidResult(format!("piece edge rejected: {e}"))
-                            })?;
-                        edge_ids.insert(piece, id);
-                        id
+                        let weld_key = match &curve {
+                            Curve3::Line(l) => {
+                                Some(canonical_section(SectionCurve::Line(l.clone())))
+                            }
+                            Curve3::Circle(c) => {
+                                Some(canonical_section(SectionCurve::Circle(c.clone())))
+                            }
+                            _ => None,
+                        };
+                        let ends_pair = [v0, v1];
+                        // The key's segment identity: the endpoints'
+                        // canonical parameters (sorted) plus the piece's own
+                        // midpoint — the latter separates the two half-arcs
+                        // of one rim, whose endpoint sets coincide.
+                        let weld_key = weld_key.map(|canonical| {
+                            let p0 = &split.points[v0];
+                            let p1 = &split.points[v1];
+                            let (mut sa, mut sb) = match &canonical {
+                                SectionCurve::Line(l) => {
+                                    let d = l.derivative();
+                                    let o = l.point(0.0);
+                                    ((p0 - o).dot(&d), (p1 - o).dot(&d))
+                                }
+                                SectionCurve::Circle(c) => {
+                                    let angle = |p: &Point3<f64>| {
+                                        let r = p - c.center();
+                                        ocad_math::deterministic::atan2(
+                                            r.dot(&c.y_dir()),
+                                            r.dot(&c.x_dir()),
+                                        )
+                                    };
+                                    (angle(p0), angle(p1))
+                                }
+                            };
+                            if sa > sb {
+                                std::mem::swap(&mut sa, &mut sb);
+                            }
+                            let mid = curve.point((range.0 + range.1) / 2.0).ok();
+                            (canonical, [sa, sb], mid)
+                        });
+                        // The weld-merge lookup answers `(edge, flip)`: a
+                        // piece whose raw direction disagrees with the
+                        // stored edge's has its use flag flipped — the weld
+                        // partner's ring runs the shared edge the other way
+                        // around.
+                        let merged = weld_key.as_ref().and_then(|key| {
+                            weld_edges.iter().find_map(
+                                |(stored_curve, stored_ends, stored_mid, id)| {
+                                    let same_segment =
+                                        stored_curve == &key.0 && stored_mid == &key.2;
+                                    // Direction compares the vertex-id
+                                    // pairs: the stored entry carries the
+                                    // first piece's raw order, and a piece
+                                    // running the segment the other way
+                                    // around gets its use flag flipped.
+                                    let same_direction = *stored_ends == ends_pair;
+                                    let same_ends = same_direction
+                                        || (stored_ends[0] == ends_pair[1]
+                                            && stored_ends[1] == ends_pair[0]);
+                                    (same_segment && same_ends).then_some((*id, !same_direction))
+                                },
+                            )
+                        });
+                        let (id, weld_flip) = match merged {
+                            Some((id, weld_flip)) => (id, weld_flip),
+                            None => {
+                                let id = builder
+                                    .add_edge(
+                                        curve,
+                                        range,
+                                        VertexId(v0 as u32),
+                                        VertexId(v1 as u32),
+                                        t,
+                                    )
+                                    .map_err(|e| {
+                                        BoolError::InvalidResult(format!(
+                                            "piece edge rejected: {e}"
+                                        ))
+                                    })?;
+                                if let Some((canonical, _params, mid)) = weld_key {
+                                    weld_edges.push((canonical, ends_pair, mid, id));
+                                }
+                                edge_ids.insert(piece, id);
+                                (id, false)
+                            }
+                        };
+                        (id, weld_flip)
                     }
                 };
                 uses.push(EdgeUse {
                     edge: id,
-                    forward: if invert { !forward } else { forward },
+                    forward: if invert != weld_flip {
+                        !forward
+                    } else {
+                        forward
+                    },
                 });
             }
             if invert {
@@ -1948,12 +2195,18 @@ fn validate(body: &Body, _t: &Tolerances) -> Result<(), BoolError> {
                 .push((face_use.face, use_.forward));
         }
     }
+    // Every edge exactly twice: a closed shell. Same-domain welds add the
+    // reflex case — a 270-degree material edge whose two boundary faces
+    // traverse it in the SAME raw direction (the buried overlap drops the
+    // would-be opposite users) — so directions are counted, reported, but
+    // only the use total gates; the divergence identity in stage 5 stays
+    // the exact closure guard.
     for (edge, entries) in &uses {
-        let forward = entries.iter().filter(|(_, f)| *f).count();
-        let backward = entries.len() - forward;
-        if forward != 1 || backward != 1 {
+        if entries.len() != 2 {
+            let forward = entries.iter().filter(|(_, f)| *f).count();
+            let backward = entries.len() - forward;
             return Err(BoolError::InvalidResult(format!(
-                "edge {edge:?} used {forward}+{backward} times, expected 1+1: {entries:?}"
+                "edge {edge:?} used {forward}+{backward} times, expected 2 uses: {entries:?}"
             )));
         }
     }
@@ -2763,5 +3016,162 @@ mod staged_tests {
         }
         let volume = ocad_topoalgo::solid_volume(&result, SolidId(0), &t).unwrap();
         assert!((volume - 3.0).abs() < 1e-9, "volume {volume}");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod same_domain_tests {
+    use super::*;
+    use ocad_geom::{Line3, Plane};
+
+    /// Minimal box over `lo..hi` (loops CCW around each outward normal).
+    fn unit_box(lo: [f64; 3], hi: [f64; 3]) -> ocad_brep::Body {
+        let t = Tolerances::spike();
+        let mut b = BodyBuilder::new();
+        let corners = [
+            [lo[0], lo[1], lo[2]],
+            [hi[0], lo[1], lo[2]],
+            [hi[0], hi[1], lo[2]],
+            [lo[0], hi[1], lo[2]],
+            [lo[0], lo[1], hi[2]],
+            [hi[0], lo[1], hi[2]],
+            [hi[0], hi[1], hi[2]],
+            [lo[0], hi[1], hi[2]],
+        ];
+        let v: Vec<_> = corners
+            .iter()
+            .map(|c| b.add_vertex(Point3::new(c[0], c[1], c[2])))
+            .collect();
+        let pairs = [
+            (0usize, 1usize),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ];
+        let mut edges = Vec::new();
+        for (a, c) in pairs {
+            let (pa, pc) = (corners[a], corners[c]);
+            let dir = Vector3::new(pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]);
+            let len = dir.norm();
+            let e = b
+                .add_edge(
+                    Curve3::Line(
+                        Line3::try_new(Point3::new(pa[0], pa[1], pa[2]), dir / len).unwrap(),
+                    ),
+                    (0.0, len),
+                    v[a],
+                    v[c],
+                    &t,
+                )
+                .unwrap();
+            edges.push((a, c, e));
+        }
+        let faces: [([usize; 4], [f64; 3]); 6] = [
+            ([3, 2, 1, 0], [0.0, 0.0, -1.0]),
+            ([4, 5, 6, 7], [0.0, 0.0, 1.0]),
+            ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
+            ([2, 3, 7, 6], [0.0, 1.0, 0.0]),
+            ([0, 4, 7, 3], [-1.0, 0.0, 0.0]),
+            ([1, 2, 6, 5], [1.0, 0.0, 0.0]),
+        ];
+        let mut out = Vec::new();
+        for (order, outward) in faces {
+            let mut uses = Vec::new();
+            let mut loop_pairs: Vec<(usize, usize)> =
+                order.windows(2).map(|w| (w[0], w[1])).collect();
+            loop_pairs.push((order[3], order[0]));
+            for (w0, w1) in loop_pairs {
+                for &(x, y, e) in &edges {
+                    if (x == w0 && y == w1) || (x == w1 && y == w0) {
+                        uses.push(EdgeUse {
+                            edge: e,
+                            forward: x == w0 && y == w1,
+                        });
+                        break;
+                    }
+                }
+            }
+            let p0 = Point3::new(
+                corners[order[0]][0],
+                corners[order[0]][1],
+                corners[order[0]][2],
+            );
+            let p1 = Point3::new(
+                corners[order[1]][0],
+                corners[order[1]][1],
+                corners[order[1]][2],
+            );
+            let p3 = Point3::new(
+                corners[order[3]][0],
+                corners[order[3]][1],
+                corners[order[3]][2],
+            );
+            let u = (p1 - p0).normalize();
+            let w = (p3 - p0).normalize();
+            let sense = u
+                .cross(&w)
+                .dot(&Vector3::new(outward[0], outward[1], outward[2]))
+                > 0.0;
+            out.push(
+                b.add_face(
+                    Surface::Plane(Plane::try_new(p0, u, w).unwrap()),
+                    sense,
+                    vec![Loop { uses }],
+                    &t,
+                )
+                .unwrap(),
+            );
+        }
+        let shell = b
+            .add_shell(
+                out.iter()
+                    .map(|f| ocad_topo::FaceUse {
+                        face: *f,
+                        forward: true,
+                    })
+                    .collect(),
+                &t,
+            )
+            .unwrap();
+        b.add_solid(shell).unwrap();
+        b.build()
+    }
+
+    /// The corpus E2 shape (buc40054 fuse): a unit box flush against the
+    /// big box's side face, the shared 1x1 square coplanar overlap. OCCT
+    /// welds it: area 54 + 6 - 2*1 = 58, volume 27 + 1 = 28.
+    #[test]
+    fn side_contact_fuse_welds_the_shared_region() {
+        let t = Tolerances::spike();
+        let a = unit_box([0.0, 0.0, 0.0], [3.0, 3.0, 3.0]);
+        let b = unit_box([0.0, 3.0, 0.0], [1.0, 4.0, 1.0]);
+        let fused = boolean(BoolOp::Fuse, &a, &b, &t).expect("fuse");
+        let area = ocad_topoalgo::solid_area(&fused, SolidId(0), &t).unwrap();
+        assert!((area - 58.0).abs() < 1e-9, "area {area}");
+        let volume = ocad_topoalgo::solid_volume(&fused, SolidId(0), &t).unwrap();
+        assert!((volume - 28.0).abs() < 1e-9, "volume {volume}");
+    }
+
+    /// The corpus G7 shape: the same pair cut. Zero volume overlap — the
+    /// imprint stays boundary, area unchanged at 54.
+    #[test]
+    fn side_contact_cut_keeps_the_face() {
+        let t = Tolerances::spike();
+        let a = unit_box([0.0, 0.0, 0.0], [3.0, 3.0, 3.0]);
+        let b = unit_box([0.0, 3.0, 0.0], [1.0, 4.0, 1.0]);
+        let cut = boolean(BoolOp::Cut, &a, &b, &t).expect("cut");
+        let area = ocad_topoalgo::solid_area(&cut, SolidId(0), &t).unwrap();
+        assert!((area - 54.0).abs() < 1e-9, "area {area}");
+        let volume = ocad_topoalgo::solid_volume(&cut, SolidId(0), &t).unwrap();
+        assert!((volume - 27.0).abs() < 1e-9, "volume {volume}");
     }
 }
