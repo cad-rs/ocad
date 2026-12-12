@@ -43,15 +43,6 @@ pub enum DomainSide {
     OnBoundary,
 }
 
-/// Outcome of one ray-parity crossing count.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RayOutcome {
-    /// The ray crossed cleanly; the count feeds the parity.
-    Clean(usize),
-    /// The ray grazed an edge or touched tangentially; retry needed.
-    Degenerate,
-}
-
 /// Maps a world point to face (u, v) parameters for the supported surfaces.
 pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), DomainError> {
     match surface {
@@ -448,7 +439,7 @@ pub fn loop_uv_signed_area(
         .map(|l| l.uses.as_slice())
         .ok_or(DomainError::Missing)?;
     // Plane branch: plain wrapped coordinates are exact (orthonormal uv).
-    if matches!(geometry.surface, Surface::Plane(_)) {
+    if let Surface::Plane(plane) = &geometry.surface {
         let mut twice_area = 0.0;
         for use_ in uses {
             let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
@@ -458,8 +449,12 @@ pub fn loop_uv_signed_area(
             let (u1, v1) = surface_to_uv(&geometry.surface, p1)?;
             twice_area += u0 * v1 - u1 * v0;
             if let Curve3::Circle(c) = &edge_geometry.curve {
-                twice_area +=
-                    planar_arc_segment(c, edge_geometry.range, use_.forward, &geometry.surface)?;
+                let delta = if use_.forward {
+                    edge_geometry.range.1 - edge_geometry.range.0
+                } else {
+                    edge_geometry.range.0 - edge_geometry.range.1
+                };
+                twice_area += planar_arc_twice_area(c, delta, &plane.normal());
             }
         }
         return Ok(twice_area / 2.0);
@@ -513,89 +508,20 @@ pub fn loop_uv_signed_area(
     Ok(twice_area / 2.0)
 }
 
-/// Returns the face's loops normalized so every traversal runs
-/// counter-clockwise around the face's outward normal (planes) or the
-/// outward radial direction (cylinder walls), composing the face's `sense`
-/// fact. Loops that already wind correctly are returned unchanged;
-/// reversed ones come back with flipped uses. Run this after importing a
-/// face so downstream measures can sum signed areas directly.
-pub fn normalized_face_loops(
-    body: &Body,
-    face: FaceId,
-) -> Result<Vec<ocad_topo::Loop>, DomainError> {
-    let geometry = body.face(face).map_err(|_| DomainError::Missing)?;
-    let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
-    let mut out = Vec::with_capacity(loops.len());
-    for (loop_index, uses) in loops.iter().enumerate() {
-        let positive = match &geometry.surface {
-            Surface::Plane(s) => {
-                let n_out = body.face_outward_normal(face, s.normal());
-                planar_loop_area_along(body, face, loop_index, n_out)? > 0.0
-            }
-            Surface::Cylinder(_) => {
-                let n_param = geometry
-                    .surface
-                    .parametrization_normal()
-                    .map_err(|_| DomainError::Unsupported)?;
-                let outward = body.face_outward_normal(face, n_param);
-                let flip = if outward.dot(&n_param) >= 0.0 {
-                    1.0
-                } else {
-                    -1.0
-                };
-                flip * loop_uv_signed_area(body, face, loop_index)? > 0.0
-            }
-            _ => return Err(DomainError::Unsupported),
-        };
-        if positive {
-            out.push(uses.clone());
-        } else {
-            out.push(ocad_topo::Loop {
-                uses: uses
-                    .uses
-                    .iter()
-                    .rev()
-                    .map(|u| ocad_topo::EdgeUse {
-                        edge: u.edge,
-                        forward: !u.forward,
-                    })
-                    .collect(),
-            });
-        }
-    }
-    Ok(out)
-}
-
-/// Exact circular-segment uv area between an arc's chord and the arc on a
-/// plane, signed by traversal winding relative to the surface normal.
-fn planar_arc_segment(
-    c: &ocad_geom::Circle3,
-    range: (f64, f64),
-    forward: bool,
-    surface: &Surface,
-) -> Result<f64, DomainError> {
-    let delta = if forward {
-        range.1 - range.0
-    } else {
-        range.0 - range.1
-    };
+/// Exact circular-segment twice-area between an arc's chord and the arc
+/// (the shoelace accumulator counts doubled areas), signed by the
+/// traversal's raw parameter advance `delta` and the arc normal's
+/// projection onto the surface parameter normal `n_param`. Pure: callers
+/// derive `delta` from whatever encodes the traversal direction.
+pub fn planar_arc_twice_area(c: &ocad_geom::Circle3, delta: f64, n_param: &Vector3<f64>) -> f64 {
     let turn = delta.rem_euclid(std::f64::consts::TAU);
     let turn = if turn == 0.0 && delta.abs() > 0.0 {
         std::f64::consts::TAU
     } else {
         turn
     };
-    let r = c.radius();
-    // Twice-area of the circular segment (the shoelace accumulator
-    // counts doubled areas).
-    let segment = r * r * (turn - ocad_math::deterministic::sin(turn));
-    // Increasing circle angle winds around the circle's own normal; its
-    // projection onto the surface normal decides the uv winding side.
-    let n_surf = surface
-        .parametrization_normal()
-        .map_err(|_| DomainError::Unsupported)?;
-    let winding = delta.signum() * c.normal().dot(&n_surf).signum();
-    Ok(winding * segment)
+    let winding = delta.signum() * c.normal().dot(n_param).signum();
+    winding * c.radius() * c.radius() * (turn - ocad_math::deterministic::sin(turn))
 }
 
 /// Traversal endpoints of one edge use in world space.
@@ -635,19 +561,7 @@ pub fn planar_loop_area_along(
             } else {
                 edge_geometry.range.0 - edge_geometry.range.1
             };
-            let turn = delta.rem_euclid(std::f64::consts::TAU);
-            let turn = if turn == 0.0 && delta.abs() > 0.0 {
-                std::f64::consts::TAU
-            } else {
-                turn
-            };
-            let r = c.radius();
-            // Twice-area of the circular segment (the shoelace accumulator
-            // counts doubled areas).
-            let segment = r * r * (turn - ocad_math::deterministic::sin(turn));
-            // Increasing circle angle winds around the arc's own normal.
-            let side = delta.signum() * c.normal().dot(&n).signum();
-            twice_area += side * segment;
+            twice_area += planar_arc_twice_area(c, delta, &n);
         }
     }
     Ok(twice_area / 2.0)

@@ -11,7 +11,7 @@ pub mod measure;
 
 pub use classify::{ClassifyError, PointClass, classify_point};
 pub use domain::{
-    DomainError, DomainSide, RayOutcome, angle_in_range, edge_uv_distance, normalized_face_loops,
-    orient_face_loops, point_in_domain, surface_to_uv, uv_to_surface_point,
+    DomainError, DomainSide, angle_in_range, edge_uv_distance, orient_face_loops,
+    planar_arc_twice_area, point_in_domain, surface_to_uv, uv_to_surface_point,
 };
-pub use measure::{MeasureError, solid_volume};
+pub use measure::{MeasureError, face_volume, solid_volume};

@@ -107,6 +107,17 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
         }
         ocad_topoalgo::MeasureError::Missing => BoolError::Missing,
     })?;
+    // Stage-5 instrument: the divergence identity is checked as a sum of
+    // per-face contributions, so a mismatch points at its face directly.
+    if let (true, Ok(faces)) = (
+        crate::trace::channel_enabled("solid"),
+        body.solid_faces(SolidId(0)),
+    ) {
+        for (face_index, use_) in faces.iter().enumerate() {
+            let contribution = ocad_topoalgo::face_volume(&body, use_, t).unwrap_or(f64::NAN);
+            crate::trace!("solid", "face {face_index} contribution {contribution:+.4}");
+        }
+    }
     if volume < -t.linear {
         let body = rebuild(op, a, b, &split, &regions, t, true)?;
         // Stage 5 — validate: closed shell, consistent edge use, positive
@@ -197,11 +208,6 @@ impl Split {
         } else {
             self.edges[piece - self.sections.len()].range
         }
-    }
-
-    /// Alias used by the area pass; same table lookup as [`piece_range`].
-    fn piece_range_of(&self, piece: usize) -> (f64, f64) {
-        self.piece_range(piece)
     }
 
     /// Finds or inserts a vertex at `p` (linear scan; pools are small).
@@ -668,6 +674,13 @@ fn unwrap_near(raw: f64, base: f64) -> f64 {
     u
 }
 
+/// Whether the face's trimmed domain *contains* the point: the section
+/// attachment test of stages 1-2. Containment includes the domain's
+/// boundary (`OnBoundary`): a section curve of a surface pair legitimately
+/// runs along the seam ruling that splits one periodic surface into two
+/// faces, and both halves must claim it — excluding the boundary there
+/// would drop the piece and leave the partition unclosable. The void case
+/// (`Outside`, e.g. a piece crossing a hole in the face) still drops.
 fn inside_face(body: &Body, face: FaceId, point: Point3<f64>, t: &Tolerances) -> bool {
     let Ok(geometry) = body.face(face) else {
         return false;
@@ -682,9 +695,9 @@ fn inside_face(body: &Body, face: FaceId, point: Point3<f64>, t: &Tolerances) ->
     } else {
         u
     };
-    matches!(
+    !matches!(
         ocad_topoalgo::point_in_domain(body, face, u, v, t),
-        Ok(ocad_topoalgo::DomainSide::Inside)
+        Ok(ocad_topoalgo::DomainSide::Outside)
     )
 }
 
@@ -707,9 +720,7 @@ fn edge_face_hits(
                 .iter()
                 .any(|existing: &f64| (existing - param).abs() <= t.linear)
         {
-            {
-                params.push(param);
-            }
+            params.push(param);
         }
     };
     match (&geometry.curve, surface) {
@@ -852,7 +863,7 @@ fn classify_regions(
                 continue;
             }
             let cycles = wire_walk(&format!("{side:?} face {face:?}"), &pieces)?;
-            let mut cycles = with_areas(own, face, split, &cycles, &pieces, t)?;
+            let mut cycles = with_areas(own, face, split, &cycles, &pieces)?;
             normalize_face_cycles(&mut cycles, t);
             crate::trace!(
                 "regions",
@@ -935,13 +946,7 @@ fn classify_regions(
         let Some(region_index) = conflict_at else {
             break;
         };
-        for cycle in &mut regions[region_index].cycles {
-            cycle.area = -cycle.area;
-            cycle.uses.reverse();
-            for use_ in cycle.uses.iter_mut() {
-                use_.1 = !use_.1;
-            }
-        }
+        flip_cycles(&mut regions[region_index].cycles);
     }
     // Absolute orientation anchor, the first level of the reference's
     // two-level contract (BuilderFace orients rings within the face frame;
@@ -966,13 +971,7 @@ fn classify_regions(
                 region.face,
                 region.side
             );
-            for cycle in &mut region.cycles {
-                cycle.area = -cycle.area;
-                cycle.uses.reverse();
-                for use_ in cycle.uses.iter_mut() {
-                    use_.1 = !use_.1;
-                }
-            }
+            flip_cycles(&mut region.cycles);
         }
     }
     Ok(regions)
@@ -1050,7 +1049,7 @@ fn face_uv_pieces(
                 });
             }
         }
-        seam_fix_pieces(&mut loop_pieces, &surface, periodic, &mut assigned);
+        seam_fix_pieces(&mut loop_pieces, &surface, periodic, &mut assigned, t);
         let start = pieces.len();
         pieces.extend(loop_pieces);
         loop_ranges.push((start, pieces.len() - start));
@@ -1100,6 +1099,7 @@ fn face_uv_pieces(
         &surface,
         periodic,
         &mut assigned,
+        t,
     );
     // Normalize every ring to counter-clockwise in the face's uv frame:
     // STEP winds rings freely between faces of one solid, and a clockwise
@@ -1126,6 +1126,7 @@ fn seam_fix_pieces(
     surface: &Surface,
     periodic: bool,
     assigned: &mut BTreeMap<usize, f64>,
+    t: &Tolerances,
 ) {
     if !periodic {
         return;
@@ -1171,6 +1172,11 @@ fn seam_fix_pieces(
         let u1 = piece.uv.1.0;
         assigned.entry(piece.ends.0).or_insert(u0);
         assigned.entry(piece.ends.1).or_insert(u1);
+        // The direction must agree with the *fixed* uv: pieces whose raw
+        // image crossed the seam had their chord computed on wrapped
+        // coordinates and point backwards otherwise, which reorders every
+        // turn they take in the wire walk.
+        piece.dir = uv_dir_straight(piece.uv.0, piece.uv.1, t);
     }
 }
 
@@ -1185,21 +1191,14 @@ fn ring_uv_area(surface: &Surface, pieces: &[UvPiece]) -> f64 {
         let (a, b) = (piece.uv.0, piece.uv.1);
         twice += a.0 * b.1 - b.0 * a.1;
         if let (Surface::Plane(plane), Curve3::Circle(c)) = (surface, &piece.curve) {
-            let span = piece.range;
+            // The stored uv runs along the face loop, whose relation to the
+            // raw curve direction is `face_forward`.
             let delta = if piece.face_forward {
-                span.1 - span.0
+                piece.range.1 - piece.range.0
             } else {
-                span.0 - span.1
+                piece.range.0 - piece.range.1
             };
-            let turn = delta.rem_euclid(std::f64::consts::TAU);
-            let turn = if turn == 0.0 && delta.abs() > 0.0 {
-                std::f64::consts::TAU
-            } else {
-                turn
-            };
-            let segment = c.radius() * c.radius() * (turn - ocad_math::deterministic::sin(turn));
-            let winding = delta.signum() * c.normal().dot(&plane.normal()).signum();
-            twice += winding * segment;
+            twice += ocad_topoalgo::planar_arc_twice_area(c, delta, &plane.normal());
         }
     }
     twice / 2.0
@@ -1324,6 +1323,7 @@ fn wire_walk(label: &str, pieces: &[UvPiece]) -> Result<Vec<Vec<(usize, bool)>>,
                     n
                 )));
             };
+
             current = next;
             if chain.len() > 2 * n {
                 return Err(BoolError::Undecidable("wire walk overrun".into()));
@@ -1336,7 +1336,6 @@ fn wire_walk(label: &str, pieces: &[UvPiece]) -> Result<Vec<Vec<(usize, bool)>>,
                 .collect::<Vec<(usize, bool)>>(),
         );
     }
-    let _ = label;
     Ok(loops)
 }
 
@@ -1348,7 +1347,6 @@ fn with_areas(
     split: &Split,
     cycles: &[Vec<(usize, bool)>],
     pieces: &[UvPiece],
-    t: &Tolerances,
 ) -> Result<Vec<Cycle>, BoolError> {
     let geometry = own.face(face).map_err(|_| BoolError::Missing)?;
     let surface = geometry.surface.clone();
@@ -1368,27 +1366,18 @@ fn with_areas(
             // Cylinder-wall latitude arcs are straight in uv: no
             // correction (the same rule the measurement crate uses).
             if let (Surface::Plane(plane), Curve3::Circle(c)) = (&surface, &uv_piece.curve) {
-                let span = split.piece_range_of(uv_piece.piece);
-                // The delta is the traversal's *raw* parameter advance: the
-                // walk flag is frame-relative (pieces of backward parent
-                // uses are stored along the loop, not along the curve), so
-                // raw = walk XOR face_forward.
+                // The correction runs along the traversal's *raw* parameter
+                // direction: the walk flag is frame-relative (pieces of
+                // backward parent uses are stored along the loop, not along
+                // the curve), so raw = walk XOR face_forward.
                 let along_raw = forward == uv_piece.face_forward;
+                let span = split.piece_range(uv_piece.piece);
                 let delta = if along_raw {
                     span.1 - span.0
                 } else {
                     span.0 - span.1
                 };
-                let turn = delta.rem_euclid(std::f64::consts::TAU);
-                let turn = if turn == 0.0 && delta.abs() > 0.0 {
-                    std::f64::consts::TAU
-                } else {
-                    turn
-                };
-                let segment =
-                    c.radius() * c.radius() * (turn - ocad_math::deterministic::sin(turn));
-                let winding = delta.signum() * c.normal().dot(&plane.normal()).signum();
-                twice += winding * segment;
+                twice += ocad_topoalgo::planar_arc_twice_area(c, delta, &plane.normal());
             }
         }
         out.push(Cycle {
@@ -1396,8 +1385,19 @@ fn with_areas(
             area: twice / 2.0,
         });
     }
-    let _ = t;
     Ok(out)
+}
+
+/// Reverses one group of traced cycles wholesale: every cycle flips
+/// traversal, keeping the outer/hole relationship intact.
+fn flip_cycles(cycles: &mut [Cycle]) {
+    for cycle in cycles {
+        cycle.area = -cycle.area;
+        cycle.uses.reverse();
+        for use_ in cycle.uses.iter_mut() {
+            use_.1 = !use_.1;
+        }
+    }
 }
 
 /// Normalizes one face's traced cycles so the material regions wind
@@ -1435,13 +1435,7 @@ fn normalize_face_cycles(cycles: &mut Vec<Cycle>, t: &Tolerances) {
         cycles.remove(i);
     }
     if cycles.iter().all(|c| c.area < 0.0) {
-        for cycle in cycles.iter_mut() {
-            cycle.area = -cycle.area;
-            cycle.uses.reverse();
-            for use_ in cycle.uses.iter_mut() {
-                use_.1 = !use_.1;
-            }
-        }
+        flip_cycles(cycles);
     }
 }
 
@@ -1472,7 +1466,7 @@ fn group_cycles(
         let sample = left_of_cycle(&cycles[hole], pieces, t)?;
         let mut best: Option<(usize, f64)> = None;
         for (group_index, &outer) in outers.iter().enumerate() {
-            if uv_even_odd(sample, &cycles[outer], pieces, t) {
+            if uv_even_odd(sample, &cycles[outer], pieces) {
                 let area = cycles[outer].area;
                 if best.is_none_or(|(_, a)| area < a) {
                     best = Some((group_index, area));
@@ -1524,7 +1518,7 @@ fn left_of_cycle(
 }
 
 /// Even-odd containment of a uv point against one cycle's piece chords.
-fn uv_even_odd(point: (f64, f64), cycle: &Cycle, pieces: &[UvPiece], t: &Tolerances) -> bool {
+fn uv_even_odd(point: (f64, f64), cycle: &Cycle, pieces: &[UvPiece]) -> bool {
     let mut crossings = 0usize;
     for &(piece, forward) in &cycle.uses {
         let uv_piece = &pieces[piece];
@@ -1540,9 +1534,25 @@ fn uv_even_odd(point: (f64, f64), cycle: &Cycle, pieces: &[UvPiece], t: &Toleran
                 crossings += 1;
             }
         }
-        let _ = t;
     }
     crossings % 2 == 1
+}
+
+/// The operation's keep table for one region boundary: does the result
+/// keep material on this region's material side (`other_point` = the
+/// classification of that side against the other operand)? Boundary
+/// answers are the callers' concern (a piece on the other operand's
+/// boundary cannot decide and is skipped).
+fn op_keeps(op: BoolOp, side: Side, other_point: PointClass) -> bool {
+    match other_point {
+        PointClass::Inside => {
+            matches!(op, BoolOp::Common) || matches!(op, BoolOp::Cut) && side == Side::B
+        }
+        PointClass::Outside => {
+            matches!(op, BoolOp::Fuse) || matches!(op, BoolOp::Cut) && side == Side::A
+        }
+        PointClass::OnBoundary => false,
+    }
 }
 
 /// Keeps or drops one region group by probing the material side at the
@@ -1644,15 +1654,7 @@ fn region_kept(
         match state(other, material_point)? {
             PointClass::OnBoundary => continue,
             other_state => {
-                kept_decision = Some(match other_state {
-                    PointClass::Inside => {
-                        matches!(op, BoolOp::Common) || matches!(op, BoolOp::Cut) && side == Side::B
-                    }
-                    PointClass::Outside => {
-                        matches!(op, BoolOp::Fuse) || matches!(op, BoolOp::Cut) && side == Side::A
-                    }
-                    PointClass::OnBoundary => unreachable!("checked above"),
-                });
+                kept_decision = Some(op_keeps(op, side, other_state));
                 break;
             }
         }
@@ -1718,15 +1720,7 @@ fn region_kept(
             Ok(false)
         }
         other_state => {
-            let kept = match other_state {
-                PointClass::Inside => {
-                    matches!(op, BoolOp::Common) || matches!(op, BoolOp::Cut) && side == Side::B
-                }
-                PointClass::Outside => {
-                    matches!(op, BoolOp::Fuse) || matches!(op, BoolOp::Cut) && side == Side::A
-                }
-                PointClass::OnBoundary => unreachable!("handled above"),
-            };
+            let kept = op_keeps(op, side, other_state);
             crate::trace!("kept", "face {side:?} {face:?}: fallback decided {kept}");
             Ok(kept)
         }
@@ -1933,21 +1927,18 @@ fn overlaps(
 }
 
 /// Conservative world bounds of a face: its edges' sample points.
-fn face_bounds(body: &Body, face: FaceId, _t: &Tolerances) -> Option<(Point3<f64>, Point3<f64>)> {
-    let mut min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let mut max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+fn face_bounds(body: &Body, face: FaceId, t: &Tolerances) -> Option<(Point3<f64>, Point3<f64>)> {
+    let mut bounds: Option<(Point3<f64>, Point3<f64>)> = None;
     for uses in body.topo().face_loops(face)? {
         for use_ in &uses.uses {
-            let geometry = body.edge(use_.edge).ok()?;
-            for s in [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0] {
-                let param = geometry.range.0 + s * (geometry.range.1 - geometry.range.0);
-                let p = geometry.curve.point(param).ok()?;
-                min = min.inf(&p);
-                max = max.sup(&p);
-            }
+            let (lo, hi) = edge_bounds(body, use_.edge, t)?;
+            bounds = match bounds {
+                Some((min, max)) => Some((min.inf(&lo), max.sup(&hi))),
+                None => Some((lo, hi)),
+            };
         }
     }
-    Some((min, max))
+    bounds
 }
 
 /// Conservative world bounds of an edge (9 samples).
@@ -2346,16 +2337,8 @@ mod wire_walk_tests {
         // Walk flags `true` along face-loop orientation = parameters run
         // descending = the circle winds clockwise = area −πr².
         let (body, face, split, pieces) = backward_rim_fixture();
-        let t = Tolerances::spike();
-        let cycles = with_areas(
-            &body,
-            face,
-            &split,
-            &[vec![(0, true), (1, true)]],
-            &pieces,
-            &t,
-        )
-        .unwrap();
+        let cycles =
+            with_areas(&body, face, &split, &[vec![(0, true), (1, true)]], &pieces).unwrap();
         let expected = -std::f64::consts::PI * 25.0;
         assert!(
             (cycles[0].area - expected).abs() < 1e-9,
@@ -2377,14 +2360,12 @@ mod wire_walk_tests {
         // runs against the face-loop orientation, so the parameters ascend
         // (0 -> pi -> tau) and the circle winds counter-clockwise.
         let (body, face, split, pieces) = backward_rim_fixture();
-        let t = Tolerances::spike();
         let cycles = with_areas(
             &body,
             face,
             &split,
             &[vec![(0, false), (1, false)]],
             &pieces,
-            &t,
         )
         .unwrap();
         let expected = std::f64::consts::PI * 25.0;

@@ -12,7 +12,7 @@
 
 use ocad_brep::{Body, Surface};
 use ocad_math::Tolerances;
-use ocad_topo::SolidId;
+use ocad_topo::{FaceUse, SolidId};
 
 use crate::domain::{DomainError, loop_uv_signed_area, planar_loop_area_along};
 
@@ -34,48 +34,51 @@ fn domain_map(e: DomainError) -> MeasureError {
     }
 }
 
+/// Signed volume contribution of one face of the shell (E-04): the exact
+/// divergence integral `(1/3) * integral p . n_out dA` over that face.
+/// The sum over the shell is [`solid_volume`]; callers instrument
+/// per-face values to attribute a volume identity mismatch.
+pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, MeasureError> {
+    let geometry = body.face(use_.face).map_err(|_| MeasureError::Missing)?;
+    let loops = body
+        .topo()
+        .face_loops(use_.face)
+        .ok_or(MeasureError::Missing)?;
+    match &geometry.surface {
+        Surface::Plane(s) => {
+            // p . n_out is constant over a plane: the face integral is
+            // (offset of the plane along n_out) times the signed area.
+            let n = s.normal();
+            let n_out = body.face_outward_normal(use_.face, n);
+            let offset = n_out.dot(&s.origin().coords);
+            let mut area = 0.0;
+            for loop_index in 0..loops.len() {
+                area += planar_loop_area_along(body, use_.face, loop_index, n_out)
+                    .map_err(domain_map)?;
+            }
+            Ok(offset * area / 3.0)
+        }
+        Surface::Cylinder(s) => {
+            // p . n_out = +/- R on the lateral surface (the anchor is
+            // on the axis), with the sign carried by the loop
+            // orientation: orient_face_loops already ran the loops to
+            // the outward frame, so the integral is exactly R^2 times
+            // the oriented uv area (hole walls enter negative).
+            let mut uv_area = 0.0;
+            for loop_index in 0..loops.len() {
+                uv_area += loop_uv_signed_area(body, use_.face, loop_index).map_err(domain_map)?;
+            }
+            Ok(s.radius() * s.radius() * uv_area / 3.0)
+        }
+        _ => Err(MeasureError::Unsupported),
+    }
+}
+
 /// Exact signed volume of the solid bounded by one shell. Positive iff the
 /// faces are oriented outwards.
-pub fn solid_volume(body: &Body, solid: SolidId, _t: &Tolerances) -> Result<f64, MeasureError> {
+pub fn solid_volume(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, MeasureError> {
     let faces = body.solid_faces(solid).map_err(|_| MeasureError::Missing)?;
-    let mut volume = 0.0;
-    for use_ in faces {
-        let geometry = body.face(use_.face).map_err(|_| MeasureError::Missing)?;
-        let loops = body
-            .topo()
-            .face_loops(use_.face)
-            .ok_or(MeasureError::Missing)?;
-        match &geometry.surface {
-            Surface::Plane(s) => {
-                // p . n_out is constant over a plane: the face integral is
-                // (offset of the plane along n_out) times the signed area.
-                let n = s.normal();
-                let n_out = body.face_outward_normal(use_.face, n);
-                let offset = n_out.dot(&s.origin().coords);
-                let mut area = 0.0;
-                for loop_index in 0..loops.len() {
-                    area += planar_loop_area_along(body, use_.face, loop_index, n_out)
-                        .map_err(domain_map)?;
-                }
-                volume += offset * area / 3.0;
-            }
-            Surface::Cylinder(s) => {
-                // p . n_out = +/- R on the lateral surface (the anchor is
-                // on the axis), with the sign carried by the loop
-                // orientation: orient_face_loops already ran the loops to
-                // the outward frame, so the integral is exactly R^2 times
-                // the oriented uv area (hole walls enter negative).
-                let mut uv_area = 0.0;
-                for loop_index in 0..loops.len() {
-                    uv_area +=
-                        loop_uv_signed_area(body, use_.face, loop_index).map_err(domain_map)?;
-                }
-                volume += s.radius() * s.radius() * uv_area / 3.0;
-            }
-            _ => return Err(MeasureError::Unsupported),
-        }
-    }
-    Ok(volume)
+    faces.iter().map(|use_| face_volume(body, use_, t)).sum()
 }
 
 #[cfg(test)]
