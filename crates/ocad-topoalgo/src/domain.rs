@@ -100,6 +100,36 @@ pub fn angle_in_range(a: f64, a0: f64, a1: f64, t: &Tolerances) -> bool {
     }
 }
 
+/// The angular extent of a latitude arc on a cylinder wall as
+/// `(start_u, signed_sweep)`: the sweep follows the arc's own parametrized
+/// direction, signed by the winding around the cylinder axis. Deriving the
+/// extent from the raw endpoint min/max would silently pick the
+/// complementary arc for ranges that wrap the u seam.
+fn arc_wall_extent(
+    s: &ocad_geom::Cylinder,
+    c: &ocad_geom::Circle3,
+    range: (f64, f64),
+) -> (f64, f64) {
+    let winding = if c.normal().dot(&s.axis()) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    let (p0, _) = {
+        let p0 = c.point(range.0);
+        let p1 = c.point(range.1);
+        (p0, p1)
+    };
+    let start_u = {
+        // raw u of the arc start (wrapped); the sweep extends from here.
+        let rel = p0 - s.origin();
+        let v = rel.dot(&s.axis());
+        let radial = rel - v * s.axis();
+        ocad_math::deterministic::atan2(radial.dot(&s.y_dir()), radial.dot(&s.x_dir()))
+    };
+    (start_u, (range.1 - range.0) * winding)
+}
+
 /// The uv image endpoints of an edge curve over its range.
 fn edge_uv_endpoints(
     surface: &Surface,
@@ -147,50 +177,35 @@ pub fn edge_uv_distance(
             Ok((du * du + dv * dv).sqrt())
         }
         (Surface::Cylinder(s), Curve3::Circle(c)) => {
-            // Iso-v latitude arc: distance in (r*angle, v) metric.
+            // Iso-v latitude arc: its uv image is a horizontal segment at
+            // v = v_center spanning the arc's angular extent; distance in
+            // the (r*angle, v) wall metric.
             if (c.normal().dot(&s.axis()).abs() - 1.0).abs() > t.angular {
                 return Err(DomainError::Unsupported);
             }
             let (_, vc) = surface_to_uv(surface, c.center())?;
             let dv = v - vc;
-            if dv.abs() <= s.radius() {
-                // Angular positions where the arc sits at this v level.
-                let du = (s.radius() * s.radius() - dv * dv).sqrt();
-                let (uc, _) = surface_to_uv(surface, c.center())?;
-                let _ = uc;
-                // The arc's own angular range is the curve range; check the
-                // two candidate angles against it.
-                let base_u = {
-                    // u of the arc center's angle is the circle param 0.
-                    let (u_center, _) = surface_to_uv(surface, c.center())?;
-                    u_center
-                };
-                let mut best = f64::INFINITY;
-                for cand in [base_u + du / s.radius(), base_u - du / s.radius()] {
-                    if angle_in_range(cand, range.0, range.1, t) {
-                        best = best.min(angle_diff(u, cand).abs() * s.radius());
-                    }
+            let (start_u, sweep) = arc_wall_extent(s, c, range);
+            let rel = (u - start_u).rem_euclid(std::f64::consts::TAU);
+            let tau = std::f64::consts::TAU;
+            let dang = if sweep >= 0.0 {
+                if rel <= sweep {
+                    0.0
+                } else {
+                    (rel - sweep).min(tau - rel)
                 }
-                if best.is_finite() {
-                    return Ok((best * best + dv * dv).sqrt());
+            } else {
+                let back = tau + sweep;
+                if rel >= back {
+                    0.0
+                } else {
+                    (back - rel).min(tau - rel)
                 }
-            }
-            // Outside the arc's v band or its angular extent: nearest
-            // endpoint in wall metric.
-            let (e0, e1) = edge_uv_endpoints(surface, curve, range)?;
-            let d0 = wall_distance(s.radius(), u, v, e0.0, e0.1);
-            let d1 = wall_distance(s.radius(), u, v, e1.0, e1.1);
-            Ok(d0.min(d1))
+            };
+            Ok(((dang * s.radius()).powi(2) + dv * dv).sqrt())
         }
         _ => Err(DomainError::Unsupported),
     }
-}
-
-/// Distance in the (r*angle, height) wall metric.
-fn wall_distance(r: f64, u: f64, v: f64, ue: f64, ve: f64) -> f64 {
-    let du = angle_diff(u, ue) * r;
-    let dv = v - ve;
-    (du * du + dv * dv).sqrt()
 }
 
 /// 2D point-segment distance.
@@ -222,7 +237,18 @@ fn point_arc_distance(
     let dx = px - uc;
     let dy = py - vc;
     let angle = ocad_math::deterministic::atan2(dy, dx);
-    if angle_in_range(angle, range.0, range.1, t) {
+    // Arc extent = the parametric sweep `range.1 - range.0`, never the
+    // wrapped endpoint difference (which collapses a full-circle range
+    // to span 0).
+    let tau = std::f64::consts::TAU;
+    let sweep = range.1 - range.0;
+    let off = (angle - range.0).rem_euclid(tau);
+    let in_range = if sweep >= 0.0 {
+        off <= sweep + t.angular
+    } else {
+        off >= sweep + tau - t.angular
+    };
+    if in_range {
         ((dx * dx + dy * dy).sqrt() - r).abs()
     } else {
         let a0 = range.0;
@@ -355,7 +381,6 @@ fn count_ray_crossing(
             }
         }
         Surface::Cylinder(s) => {
-            let _ = s;
             let _tau = std::f64::consts::TAU;
             // Vertical (+v) ray.
             if let Curve3::Circle(c) = curve {
@@ -366,14 +391,16 @@ fn count_ray_crossing(
                 if du_a <= t.angular || du_b <= t.angular {
                     return Ok(0); // grazing an endpoint
                 }
-                // u inside the arc's angular extent (short way between the
-                // endpoints).
-                let lo = a.0.min(b.0);
-                let hi = a.0.max(b.0);
-                let inside_span = if hi - lo <= std::f64::consts::PI {
-                    u > lo && u < hi
+                // u inside the arc's angular extent: the extent follows the
+                // parametrized sweep (winding-signed), never the raw
+                // endpoint min/max — that picks the complementary arc for
+                // ranges wrapping the u seam.
+                let (start_u, sweep) = arc_wall_extent(s, c, range);
+                let rel = (u - start_u).rem_euclid(_tau);
+                let inside_span = if sweep >= 0.0 {
+                    rel <= sweep + t.angular
                 } else {
-                    u < lo || u > hi
+                    rel >= _tau + sweep - t.angular
                 };
                 if vc > v + t.linear && inside_span {
                     Ok(1)
@@ -680,4 +707,132 @@ pub fn orient_face_loops(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use ocad_build::BodyBuilder;
+    use ocad_geom::{Circle3, Cylinder, Line3};
+    use ocad_topo::Loop;
+
+    fn tols() -> Tolerances {
+        Tolerances::spike()
+    }
+
+    /// Builds one half-cylinder wall face spanning wall u in [pi, 2pi]
+    /// (wrapping the u = 2pi seam), v in [0, 10], r = 5.
+    fn seam_wrapping_half_wall() -> (Body, FaceId) {
+        let pi = std::f64::consts::PI;
+        let tau = std::f64::consts::TAU;
+        let mut b = BodyBuilder::new();
+        let va = b.add_vertex(Point3::new(-5.0, 0.0, 0.0));
+        let vb = b.add_vertex(Point3::new(-5.0, 0.0, 10.0));
+        let vc = b.add_vertex(Point3::new(5.0, 0.0, 10.0));
+        let vd = b.add_vertex(Point3::new(5.0, 0.0, 0.0));
+        let cap_top = Circle3::try_new(
+            Point3::new(0.0, 0.0, 10.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            5.0,
+        )
+        .unwrap();
+        let cap_bottom = Circle3::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            5.0,
+        )
+        .unwrap();
+        // Rulings run bottom -> top so the loop A->B->C->D is CCW in uv.
+        let e_ruling_seam = b
+            .add_edge(
+                Curve3::Line(
+                    Line3::try_new(Point3::new(-5.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 1.0))
+                        .unwrap(),
+                ),
+                (0.0, 10.0),
+                va,
+                vb,
+                &tols(),
+            )
+            .unwrap();
+        let e_arc_top = b
+            .add_edge(Curve3::Circle(cap_top), (pi, tau), vb, vc, &tols())
+            .unwrap();
+        let e_ruling_seam2 = b
+            .add_edge(
+                Curve3::Line(
+                    Line3::try_new(Point3::new(5.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 1.0))
+                        .unwrap(),
+                ),
+                (0.0, 10.0),
+                vd,
+                vc,
+                &tols(),
+            )
+            .unwrap();
+        let e_arc_bottom = b
+            .add_edge(Curve3::Circle(cap_bottom), (pi, tau), va, vd, &tols())
+            .unwrap();
+        let cyl = Cylinder::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            5.0,
+        )
+        .unwrap();
+        let loop_ = Loop {
+            uses: vec![
+                EdgeUse {
+                    edge: e_ruling_seam,
+                    forward: true,
+                },
+                EdgeUse {
+                    edge: e_arc_top,
+                    forward: true,
+                },
+                EdgeUse {
+                    edge: e_ruling_seam2,
+                    forward: false,
+                },
+                EdgeUse {
+                    edge: e_arc_bottom,
+                    forward: false,
+                },
+            ],
+        };
+        let face = b
+            .add_face(Surface::Cylinder(cyl), true, vec![loop_], &tols())
+            .unwrap();
+        (b.build(), face)
+    }
+
+    #[test]
+    fn wrapped_arc_wall_classifies_across_the_seam() {
+        let (body, face) = seam_wrapping_half_wall();
+        let t = tols();
+        let pi = std::f64::consts::PI;
+        // Mid-wall point on the wrapped half: inside.
+        assert_eq!(
+            point_in_domain(&body, face, 3.0 * pi / 2.0, 5.0, &t).unwrap(),
+            DomainSide::Inside
+        );
+        // The complementary half: outside this face.
+        assert_eq!(
+            point_in_domain(&body, face, pi / 2.0, 5.0, &t).unwrap(),
+            DomainSide::Outside
+        );
+        // Points on the boundary rulings and cap arcs.
+        assert_eq!(
+            point_in_domain(&body, face, pi, 5.0, &t).unwrap(),
+            DomainSide::OnBoundary
+        );
+        assert_eq!(
+            point_in_domain(&body, face, 3.0 * pi / 2.0, 10.0, &t).unwrap(),
+            DomainSide::OnBoundary
+        );
+    }
 }

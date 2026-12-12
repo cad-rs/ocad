@@ -8,5 +8,6 @@
 //! keeps analytic types analytic (G-01).
 
 pub mod boolean;
+pub mod trace;
 
-pub use boolean::{BoolError, BoolOp, boolean, boolean_debug_sections, boolean_debug_split_state};
+pub use boolean::{BoolError, BoolOp, boolean};

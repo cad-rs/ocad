@@ -53,7 +53,11 @@ fn surface_distance(surface: &ocad_brep::Surface, p: Point3<f64>) -> Result<f64,
     }
 }
 
-/// One ray-face crossing count, or degenerate.
+/// One ray-face crossing count, or degenerate. A domain-level grazing
+/// (tangent-level plane hit, ray along a ruling) marks the *ray*
+/// degenerate — the reference classifier (BRepClass3d_SClassifier)
+/// discards such rays and retries the next direction — so it comes back
+/// as `Err(())`, not as a hard error.
 fn ray_face_crossings(
     body: &Body,
     face: ocad_topo::FaceId,
@@ -62,6 +66,14 @@ fn ray_face_crossings(
     t: &Tolerances,
 ) -> Result<Result<usize, ()>, ClassifyError> {
     let geometry = body.face(face).map_err(|_| ClassifyError::Missing)?;
+    let domain_of = |q: Point3<f64>| -> Result<Result<DomainSide, ()>, ClassifyError> {
+        let (u, v) = surface_to_uv(&geometry.surface, q).map_err(|_| ClassifyError::Unsupported)?;
+        match point_in_domain(body, face, u, v, t) {
+            Ok(side) => Ok(Ok(side)),
+            Err(DomainError::Unsupported) => Ok(Err(())),
+            Err(DomainError::Missing) => Err(ClassifyError::Missing),
+        }
+    };
     match &geometry.surface {
         ocad_brep::Surface::Plane(s) => {
             let denom = direction.dot(&s.normal());
@@ -75,12 +87,10 @@ fn ray_face_crossings(
                 return Ok(Ok(0));
             }
             let q = origin + s_star * direction;
-            let (u, v) =
-                surface_to_uv(&geometry.surface, q).map_err(|_| ClassifyError::Unsupported)?;
-            match point_in_domain(body, face, u, v, t).map_err(domain_map)? {
-                DomainSide::Inside => Ok(Ok(1)),
-                DomainSide::Outside => Ok(Ok(0)),
-                DomainSide::OnBoundary => Ok(Err(())),
+            match domain_of(q)? {
+                Ok(DomainSide::Inside) => Ok(Ok(1)),
+                Ok(DomainSide::Outside) => Ok(Ok(0)),
+                Ok(DomainSide::OnBoundary) | Err(()) => Ok(Err(())),
             }
         }
         ocad_brep::Surface::Cylinder(s) => {
@@ -110,12 +120,10 @@ fn ray_face_crossings(
                     continue;
                 }
                 let q = origin + s_star * direction;
-                let (u, v) =
-                    surface_to_uv(&geometry.surface, q).map_err(|_| ClassifyError::Unsupported)?;
-                match point_in_domain(body, face, u, v, t).map_err(domain_map)? {
-                    DomainSide::Inside => count += 1,
-                    DomainSide::Outside => {}
-                    DomainSide::OnBoundary => return Ok(Err(())),
+                match domain_of(q)? {
+                    Ok(DomainSide::Inside) => count += 1,
+                    Ok(DomainSide::Outside) => {}
+                    Ok(DomainSide::OnBoundary) | Err(()) => return Ok(Err(())),
                 }
             }
             Ok(Ok(count))
@@ -246,8 +254,8 @@ mod tests {
         ];
         let mut edges = Vec::new();
         for (a, c) in pairs {
-            let pa = Point3::from_slice(&corners[a]);
-            let pc = Point3::from_slice(&corners[c]);
+            let pa = Point3::new(corners[a][0], corners[a][1], corners[a][2]);
+            let pc = Point3::new(corners[c][0], corners[c][1], corners[c][2]);
             let dir = (pc - pa).normalize();
             let len = (pc - pa).norm();
             let e = b
@@ -322,6 +330,295 @@ mod tests {
             .unwrap();
         let solid = b.add_solid(shell).unwrap();
         (b.build(), solid)
+    }
+
+    /// Builds a plate x in [0,10], y in [0,2], z in [0,10] with one
+    /// through-hole of radius 1 at (x, z) = (5, 5): the boolean probe's
+    /// hole-wall shape in minimal form.
+    pub(crate) fn holed_plate() -> (Body, SolidId) {
+        let corners = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 0.0, 10.0],
+            [0.0, 0.0, 10.0],
+            [0.0, 2.0, 0.0],
+            [10.0, 2.0, 0.0],
+            [10.0, 2.0, 10.0],
+            [0.0, 2.0, 10.0],
+        ];
+        let t = tols();
+        let mut b = BodyBuilder::new();
+        let v: Vec<_> = corners
+            .iter()
+            .map(|c| b.add_vertex(Point3::from_slice(c)))
+            .collect();
+        let vb_cap = b.add_vertex(Point3::new(6.0, 0.0, 5.0));
+        let vt_cap = b.add_vertex(Point3::new(6.0, 2.0, 5.0));
+        let mut edges: Vec<(usize, usize, ocad_topo::EdgeId)> = Vec::new();
+        let line = |b: &mut BodyBuilder, a: usize, c: usize| -> ocad_topo::EdgeId {
+            let pa = Point3::new(corners[a][0], corners[a][1], corners[a][2]);
+            let pc = Point3::new(corners[c][0], corners[c][1], corners[c][2]);
+            let dir = (pc - pa).normalize();
+            let len = (pc - pa).norm();
+            b.add_edge(
+                Curve3::Line(Line3::try_new(pa, dir).unwrap()),
+                (0.0, len),
+                v[a],
+                v[c],
+                &t,
+            )
+            .unwrap()
+        };
+        let box_pairs = [
+            (0usize, 1usize),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ];
+        for (a, c) in box_pairs {
+            let e = line(&mut b, a, c);
+            edges.push((a, c, e));
+        }
+        let cap_circle =
+            |b: &mut BodyBuilder, y: f64, cap_vertex: ocad_topo::VertexId| -> ocad_topo::EdgeId {
+                let circle = ocad_geom::Circle3::try_new(
+                    Point3::new(5.0, y, 5.0),
+                    Vector3::new(1.0, 0.0, 0.0),
+                    Vector3::new(0.0, 0.0, 1.0),
+                    1.0,
+                )
+                .unwrap();
+                b.add_edge(
+                    Curve3::Circle(circle),
+                    (0.0, std::f64::consts::TAU),
+                    cap_vertex,
+                    cap_vertex,
+                    &t,
+                )
+                .unwrap()
+            };
+        let e_cap_bottom = cap_circle(&mut b, 0.0, vb_cap);
+        let e_cap_top = cap_circle(&mut b, 2.0, vt_cap);
+        // Seam ruling closing the wall loop (as the loaded bodies have).
+        let e_ruling = b
+            .add_edge(
+                Curve3::Line(
+                    Line3::try_new(Point3::new(6.0, 0.0, 5.0), Vector3::new(0.0, 1.0, 0.0))
+                        .unwrap(),
+                ),
+                (0.0, 2.0),
+                vb_cap,
+                vt_cap,
+                &t,
+            )
+            .unwrap();
+        let edge_of = |a: usize, c: usize| -> (ocad_topo::EdgeId, bool) {
+            for &(x, y, e) in &edges {
+                if (x == a && y == c) || (x == c && y == a) {
+                    return (e, x == a && y == c);
+                }
+            }
+            unreachable!("plate edge {a}-{c}");
+        };
+        let quad = |order: [usize; 4]| -> Loop {
+            let mut uses = Vec::new();
+            for w in order.windows(2) {
+                let (e, forward) = edge_of(w[0], w[1]);
+                uses.push(EdgeUse { edge: e, forward });
+            }
+            let (e, forward) = edge_of(order[3], order[0]);
+            uses.push(EdgeUse { edge: e, forward });
+            Loop { uses }
+        };
+        let plane = |origin: [f64; 3], u: [f64; 3], vv: [f64; 3]| -> Surface {
+            Surface::Plane(
+                Plane::try_new(
+                    Point3::new(origin[0], origin[1], origin[2]),
+                    Vector3::new(u[0], u[1], u[2]),
+                    Vector3::new(vv[0], vv[1], vv[2]),
+                )
+                .unwrap(),
+            )
+        };
+        let bottom_loop = quad([3, 2, 1, 0]);
+        let top_loop = quad([4, 5, 6, 7]);
+        let hole_loop_bottom = Loop {
+            uses: vec![EdgeUse {
+                edge: e_cap_bottom,
+                forward: true,
+            }],
+        };
+        let hole_loop_top = Loop {
+            uses: vec![EdgeUse {
+                edge: e_cap_top,
+                forward: true,
+            }],
+        };
+        let f_bottom = b
+            .add_face(
+                plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                true,
+                vec![bottom_loop, hole_loop_bottom],
+                &t,
+            )
+            .unwrap();
+        let f_top = b
+            .add_face(
+                plane([0.0, 2.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                true,
+                vec![top_loop, hole_loop_top],
+                &t,
+            )
+            .unwrap();
+        let f_x0 = b
+            .add_face(
+                plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+                true,
+                vec![quad([0, 3, 7, 4])],
+                &t,
+            )
+            .unwrap();
+        let f_x10 = b
+            .add_face(
+                plane([10.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+                true,
+                vec![quad([1, 5, 6, 2])],
+                &t,
+            )
+            .unwrap();
+        let f_z0 = b
+            .add_face(
+                plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+                true,
+                vec![quad([0, 1, 5, 4])],
+                &t,
+            )
+            .unwrap();
+        let f_z10 = b
+            .add_face(
+                plane([0.0, 0.0, 10.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+                true,
+                vec![quad([3, 2, 6, 7])],
+                &t,
+            )
+            .unwrap();
+        let wall = ocad_geom::Cylinder::try_new(
+            Point3::new(5.0, 0.0, 5.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        let f_wall = b
+            .add_face(
+                Surface::Cylinder(wall),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: e_cap_bottom,
+                            forward: true,
+                        },
+                        EdgeUse {
+                            edge: e_ruling,
+                            forward: true,
+                        },
+                        EdgeUse {
+                            edge: e_cap_top,
+                            forward: true,
+                        },
+                        EdgeUse {
+                            edge: e_ruling,
+                            forward: false,
+                        },
+                    ],
+                }],
+                &t,
+            )
+            .unwrap();
+        let shell = b
+            .add_shell(
+                [f_bottom, f_top, f_x0, f_x10, f_z0, f_z10, f_wall]
+                    .iter()
+                    .map(|f| ocad_topo::FaceUse {
+                        face: *f,
+                        forward: true,
+                    })
+                    .collect(),
+                &t,
+            )
+            .unwrap();
+        let solid = b.add_solid(shell).unwrap();
+        (b.build(), solid)
+    }
+
+    #[test]
+    fn holed_plate_classes() {
+        let (body, solid) = holed_plate();
+        let t = tols();
+        // Mid-plate in the material, away from the hole.
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(2.0, 1.0, 2.0), &t).unwrap(),
+            PointClass::Inside
+        );
+        // Inside the hole void.
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(5.0, 1.0, 5.0), &t).unwrap(),
+            PointClass::Outside
+        );
+        // Above the plate.
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(2.0, 3.0, 2.0), &t).unwrap(),
+            PointClass::Outside
+        );
+    }
+
+    #[test]
+    fn tangent_height_query_retries_instead_of_failing() {
+        let (body, solid) = holed_plate();
+        let t = tols();
+        // z = 4 is exactly the tangent height of the hole circle (center
+        // v = 5, r = 1): the +x ray's plane hit grazes the hole circle in
+        // uv, the wall crossing is tangential, and every axis ray lands
+        // on a grazing configuration. The ladder must retry through the
+        // degenerate directions and still decide - not error out.
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(2.0, 1.0, 4.0), &t).unwrap(),
+            PointClass::Inside
+        );
+    }
+
+    #[test]
+    fn hole_rim_and_rim_neighbors() {
+        let (body, solid) = holed_plate();
+        let t = tols();
+        // The rim point at the hole's -z extreme lies on both the bottom
+        // face and the wall.
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(5.0, 0.0, 4.0), &t).unwrap(),
+            PointClass::OnBoundary
+        );
+        // A hair above the rim, on the wall surface: boundary.
+        let above = classify_point(&body, solid, Point3::new(5.0, 1e-8, 4.0), &t);
+        assert!(
+            above.is_ok(),
+            "rim-adjacent query must not error: {above:?}"
+        );
+        // A hair below the rim, off every surface: decided, no error.
+        let below = classify_point(&body, solid, Point3::new(5.0, -1e-8, 4.0), &t);
+        assert!(
+            below.is_ok(),
+            "rim-adjacent query must not error: {below:?}"
+        );
     }
 
     #[test]
