@@ -10,7 +10,7 @@ use nalgebra::{Point3, Vector3};
 
 use crate::GeomError;
 use ocad_math::Rigid3;
-use ocad_math::deterministic::{cos, sin};
+use ocad_math::deterministic::{cos, sin, tan};
 
 pub(crate) fn finite_frame(
     x: Vector3<f64>,
@@ -369,7 +369,7 @@ impl Cone {
 
     /// Position at `(u, v)` in the surface's own parameters.
     pub fn point(&self, u: f64, v: f64) -> Point3<f64> {
-        let radius = v * self.semi_angle.tan();
+        let radius = v * tan(self.semi_angle);
         self.apex + v * self.axis + radius * (cos(u) * self.x_dir + sin(u) * self.y_dir)
     }
 
@@ -564,8 +564,8 @@ impl AnalyticSurface {
             }
             AnalyticSurface::Cone(s) => {
                 let p = s.point(u, v);
-                let du = v * s.semi_angle.tan() * (-sin(u) * s.x_dir + cos(u) * s.y_dir);
-                let dv = s.axis + s.semi_angle.tan() * (cos(u) * s.x_dir + sin(u) * s.y_dir);
+                let du = v * tan(s.semi_angle) * (-sin(u) * s.x_dir + cos(u) * s.y_dir);
+                let dv = s.axis + tan(s.semi_angle) * (cos(u) * s.x_dir + sin(u) * s.y_dir);
                 (p, du, dv)
             }
             AnalyticSurface::Sphere(s) => {

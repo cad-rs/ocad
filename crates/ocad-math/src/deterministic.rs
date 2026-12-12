@@ -24,6 +24,11 @@ pub fn atan2(y: f64, x: f64) -> f64 {
     libm::atan2(y, x)
 }
 
+/// Tangent, computed identically on every target.
+pub fn tan(x: f64) -> f64 {
+    libm::tan(x)
+}
+
 /// Arctangent, computed identically on every target.
 pub fn atan(x: f64) -> f64 {
     libm::atan(x)

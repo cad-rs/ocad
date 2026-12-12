@@ -6,7 +6,7 @@
 //! reported as [`CurveCurveHit::Overlap`] — contact, not a point — and the
 //! caller decides the policy, mirroring the surface-pair design.
 
-use nalgebra::{Point3, Vector3};
+use nalgebra::Point3;
 use ocad_geom::{Circle3, Line3};
 use ocad_math::Tolerances;
 
@@ -151,20 +151,16 @@ fn line_circle(l: &Line3, c: &Circle3, t: &Tolerances) -> CurveCurveHit {
             })
         } else {
             let root = disc.sqrt();
-            let hits = [(-b - root) / (2.0 * d_perp2), (-b + root) / (2.0 * d_perp2)];
-            let points: Vec<CurveCurvePoint> = hits
-                .into_iter()
-                .map(|s| {
-                    let p = l.point(s);
-                    CurveCurvePoint {
-                        t_a: s,
-                        t_b: angle_of(c, p),
-                        point: p,
-                    }
-                })
-                .collect();
-            let [p0, p1] = [points[0], points[1]];
-            CurveCurveHit::Two([p0, p1])
+            let roots = [(-b - root) / (2.0 * d_perp2), (-b + root) / (2.0 * d_perp2)];
+            let points: [CurveCurvePoint; 2] = roots.map(|s| {
+                let p = l.point(s);
+                CurveCurvePoint {
+                    t_a: s,
+                    t_b: angle_of(c, p),
+                    point: p,
+                }
+            });
+            CurveCurveHit::Two(points)
         }
     } else {
         CurveCurveHit::None
@@ -190,7 +186,6 @@ fn circle_circle(c1: &Circle3, c2: &Circle3, t: &Tolerances) -> CurveCurveHit {
         }
     } else {
         // Skewed planes: outside the slice (see module docs).
-        let _ = center_gap;
         CurveCurveHit::None
     }
 }
@@ -210,7 +205,7 @@ fn circle_circle_coplanar(c1: &Circle3, c2: &Circle3, t: &Tolerances) -> CurveCu
     if t.within(d, r1 + r2) || t.within(d, (r1 - r2).abs()) {
         // Tangent point on the center line.
         let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
-        let p = world_of_2d(c1, a * (o2 / d));
+        let p = c1.center() + a * (o2 / d);
         let u1 = angle_of(c1, p);
         let u2 = angle_of(c2, p);
         return CurveCurveHit::Point(CurveCurvePoint {
@@ -227,8 +222,7 @@ fn circle_circle_coplanar(c1: &Circle3, c2: &Circle3, t: &Tolerances) -> CurveCu
     let foot = n1.cross(&e);
     let h = h2.sqrt();
     let hit_at = |sign: f64| {
-        let local = a * e + sign * h * foot;
-        let p = world_of_2d(c1, local);
+        let p = c1.center() + a * e + sign * h * foot;
         CurveCurvePoint {
             t_a: angle_of(c1, p),
             t_b: angle_of(c2, p),
@@ -237,15 +231,6 @@ fn circle_circle_coplanar(c1: &Circle3, c2: &Circle3, t: &Tolerances) -> CurveCu
     };
     let [p0, p1] = [hit_at(1.0), hit_at(-1.0)];
     CurveCurveHit::Two([p0, p1])
-}
-
-/// Maps an in-plane offset from the circle center back to space.
-fn world_of_2d(c: &Circle3, local: Vector3<f64>) -> Point3<f64> {
-    let n = c.normal();
-    // Local coordinates are expressed in the world basis of the plane; the
-    // offset is already a 3D vector in the plane through the center.
-    let _ = n;
-    c.center() + local
 }
 
 /// The angle parameter of `p` on the circle, via `atan2` in the frame.
@@ -259,7 +244,7 @@ fn angle_of(c: &Circle3, p: Point3<f64>) -> f64 {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use nalgebra::{point, vector};
+    use nalgebra::{Vector3, point, vector};
 
     const X: Vector3<f64> = vector![1.0, 0.0, 0.0];
     const Y: Vector3<f64> = vector![0.0, 1.0, 0.0];

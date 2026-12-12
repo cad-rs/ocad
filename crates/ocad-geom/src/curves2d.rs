@@ -604,8 +604,8 @@ impl Hyperbola2 {
     /// Point at hyperbolic angle `u`.
     pub fn point(&self, u: f64) -> Point2<f64> {
         self.center
-            + self.major_radius * u.cosh() * self.x_dir
-            + self.minor_radius * u.sinh() * self.y_dir
+            + ocad_math::deterministic::cosh(u) * self.major_radius * self.x_dir
+            + ocad_math::deterministic::sinh(u) * self.minor_radius * self.y_dir
     }
 
     /// The hyperbola center.
@@ -635,12 +635,14 @@ impl Hyperbola2 {
 
     /// First derivative at `u`.
     pub fn derivative(&self, u: f64) -> Vector2<f64> {
-        self.major_radius * u.sinh() * self.x_dir + self.minor_radius * u.cosh() * self.y_dir
+        ocad_math::deterministic::sinh(u) * self.major_radius * self.x_dir
+            + ocad_math::deterministic::cosh(u) * self.minor_radius * self.y_dir
     }
 
     /// Second derivative at `u`.
     pub fn second_derivative(&self, u: f64) -> Vector2<f64> {
-        self.major_radius * u.cosh() * self.x_dir + self.minor_radius * u.sinh() * self.y_dir
+        ocad_math::deterministic::cosh(u) * self.major_radius * self.x_dir
+            + ocad_math::deterministic::sinh(u) * self.minor_radius * self.y_dir
     }
 
     /// Whether the frame is direct (`x × y` is the +90° turn, the

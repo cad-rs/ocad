@@ -550,3 +550,18 @@ iso 4 → law/polygon2d/2dproj 6)。
   项字面量表)、interval/predicates/tolerance/transform 本就是
   rust-native 契约;直接/三角多项式求根器 API 已是构造器 + 切片访问
   器形状,保留 is_done() 命名。
+
+## 17. geom/geomalgo 审查轮 (2026-12-12)
+
+- **位点确定性的漏网之鱼(TS-11)**: 双曲参数化(conics Hyperbola3、
+  curves2d Hyperbola2)直接调 `u.cosh()/u.sinh()`(平台 libm),brep 的
+  Rodrigues 旋转用 `u.sin_cos()`,圆锥半径用 `semi_angle.tan()`——
+  requirement 5.3(跨目标位级一致)要求全部走 deterministic 层。
+  deterministic 补 `tan`(libm::tan);cosh/sinh 该层本就有。
+- **conics 三族去重**: Ellipse3/Hyperbola3 共享私有 ConicFrame
+  (锚点 + 正交轴 + 双半径),验证/访问器/刚体变换单点维护;公开 API
+  不变(测试逐字段锁)。
+- **geomalgo 小疵**: world_of_2d 的死参数与死绑定删除(局内偏移已是
+  世界系向量,直接加中心);circle-circle 的 Vec+下标绕行改
+  array::map;plane_plane 复用已算好的叉积(原 n12 重复计算);
+  cylinder_cylinder 的半成品轴对齐块(_a2 从未被读)删除。

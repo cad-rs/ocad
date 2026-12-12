@@ -10,19 +10,16 @@
 
 use nalgebra::{Point3, Vector3};
 
-use crate::error::GeomError;
-// cosh/sinh have no quadrant branch ambiguity, so the platform libm
-// functions are deterministic enough on their own (TS-11's shared-table
-// concern covers the trigonometric quadrant choices only).
 use crate::analytic::gp_ax2_default_x_dir;
-use ocad_math::deterministic::{cos, sin};
+use crate::error::GeomError;
+use ocad_math::deterministic::{cos, cosh, sin, sinh};
 
-/// An ellipse centered at `center` in the orthonormal plane spanned by
-/// `(x_dir, y_dir)`: `P(u) = C + R·cos(u)·X + r·sin(u)·Y`, `u` the
-/// eccentric angle over one full turn. `R` is the major radius along
-/// `x_dir`, `r` the minor radius along `y_dir`.
+/// The shared centered-conic frame: an anchor point, an orthonormal
+/// in-plane pair of axes, and the two radii (major along `x_dir`, minor
+/// along `y_dir`). Ellipse and hyperbola carry it and share its
+/// validation, accessors and rigid transform.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Ellipse3 {
+struct ConicFrame {
     center: Point3<f64>,
     x_dir: Vector3<f64>,
     y_dir: Vector3<f64>,
@@ -30,10 +27,10 @@ pub struct Ellipse3 {
     minor_radius: f64,
 }
 
-impl Ellipse3 {
-    /// Builds an ellipse from its center, an orthonormal in-plane frame,
-    /// and the two radii.
-    pub fn try_new(
+impl ConicFrame {
+    /// Builds the frame; both radii must be positive and finite, the axes
+    /// orthonormal.
+    fn try_new(
         center: Point3<f64>,
         x_dir: Vector3<f64>,
         y_dir: Vector3<f64>,
@@ -55,61 +52,96 @@ impl Ellipse3 {
         })
     }
 
-    /// Point at eccentric angle `u`.
-    pub fn point(&self, u: f64) -> Point3<f64> {
-        self.center
-            + self.major_radius * cos(u) * self.x_dir
-            + self.minor_radius * sin(u) * self.y_dir
-    }
-
-    /// The ellipse center.
-    pub fn center(&self) -> Point3<f64> {
-        self.center
-    }
-
-    /// Major radius (along `x_dir`).
-    pub fn major_radius(&self) -> f64 {
-        self.major_radius
-    }
-
-    /// Minor radius (along `y_dir`).
-    pub fn minor_radius(&self) -> f64 {
-        self.minor_radius
-    }
-
-    /// Major-axis direction (eccentric angle zero).
-    pub fn x_dir(&self) -> Vector3<f64> {
-        self.x_dir
-    }
-
-    /// Minor-axis direction (eccentric angle quarter turn).
-    pub fn y_dir(&self) -> Vector3<f64> {
-        self.y_dir
-    }
-
-    /// The ellipse plane normal (`x_dir x y_dir`).
-    pub fn normal(&self) -> Vector3<f64> {
-        self.x_dir.cross(&self.y_dir)
-    }
-
-    /// Tangent vector at `u`.
-    pub fn derivative(&self, u: f64) -> Vector3<f64> {
-        -self.major_radius * sin(u) * self.x_dir + self.minor_radius * cos(u) * self.y_dir
-    }
-
-    /// Second derivative at `u`.
-    pub fn second_derivative(&self, u: f64) -> Vector3<f64> {
-        -self.major_radius * cos(u) * self.x_dir - self.minor_radius * sin(u) * self.y_dir
-    }
-
-    /// The ellipse under a rigid transform.
-    pub fn transformed(&self, t: &ocad_math::Rigid3) -> Self {
+    /// The frame under a rigid transform (positions and axes move, radii
+    /// stay).
+    fn transformed(&self, t: &ocad_math::Rigid3) -> Self {
         Self {
             center: t.apply_point(self.center),
             x_dir: t.apply_vector(self.x_dir),
             y_dir: t.apply_vector(self.y_dir),
             major_radius: self.major_radius,
             minor_radius: self.minor_radius,
+        }
+    }
+}
+
+/// An ellipse centered at `center` in the orthonormal plane spanned by
+/// `(x_dir, y_dir)`: `P(u) = C + R·cos(u)·X + r·sin(u)·Y`, `u` the
+/// eccentric angle over one full turn. `R` is the major radius along
+/// `x_dir`, `r` the minor radius along `y_dir`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ellipse3 {
+    frame: ConicFrame,
+}
+
+impl Ellipse3 {
+    /// Builds an ellipse from its center, an orthonormal in-plane frame,
+    /// and the two radii.
+    pub fn try_new(
+        center: Point3<f64>,
+        x_dir: Vector3<f64>,
+        y_dir: Vector3<f64>,
+        major_radius: f64,
+        minor_radius: f64,
+    ) -> Result<Self, GeomError> {
+        Ok(Self {
+            frame: ConicFrame::try_new(center, x_dir, y_dir, major_radius, minor_radius)?,
+        })
+    }
+
+    /// Point at eccentric angle `u`.
+    pub fn point(&self, u: f64) -> Point3<f64> {
+        self.frame.center
+            + self.frame.major_radius * cos(u) * self.frame.x_dir
+            + self.frame.minor_radius * sin(u) * self.frame.y_dir
+    }
+
+    /// The ellipse center.
+    pub fn center(&self) -> Point3<f64> {
+        self.frame.center
+    }
+
+    /// Major radius (along `x_dir`).
+    pub fn major_radius(&self) -> f64 {
+        self.frame.major_radius
+    }
+
+    /// Minor radius (along `y_dir`).
+    pub fn minor_radius(&self) -> f64 {
+        self.frame.minor_radius
+    }
+
+    /// Major-axis direction (eccentric angle zero).
+    pub fn x_dir(&self) -> Vector3<f64> {
+        self.frame.x_dir
+    }
+
+    /// Minor-axis direction (eccentric angle quarter turn).
+    pub fn y_dir(&self) -> Vector3<f64> {
+        self.frame.y_dir
+    }
+
+    /// The ellipse plane normal (`x_dir x y_dir`).
+    pub fn normal(&self) -> Vector3<f64> {
+        self.frame.x_dir.cross(&self.frame.y_dir)
+    }
+
+    /// Tangent vector at `u`.
+    pub fn derivative(&self, u: f64) -> Vector3<f64> {
+        -self.frame.major_radius * sin(u) * self.frame.x_dir
+            + self.frame.minor_radius * cos(u) * self.frame.y_dir
+    }
+
+    /// Second derivative at `u`.
+    pub fn second_derivative(&self, u: f64) -> Vector3<f64> {
+        -self.frame.major_radius * cos(u) * self.frame.x_dir
+            - self.frame.minor_radius * sin(u) * self.frame.y_dir
+    }
+
+    /// The ellipse under a rigid transform.
+    pub fn transformed(&self, t: &ocad_math::Rigid3) -> Self {
+        Self {
+            frame: self.frame.transformed(t),
         }
     }
 }
@@ -232,11 +264,7 @@ impl Parabola3 {
 /// branch is `u >= 0`; `u < 0` traces the conjugate branch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hyperbola3 {
-    center: Point3<f64>,
-    x_dir: Vector3<f64>,
-    y_dir: Vector3<f64>,
-    major_radius: f64,
-    minor_radius: f64,
+    frame: ConicFrame,
 }
 
 impl Hyperbola3 {
@@ -250,71 +278,59 @@ impl Hyperbola3 {
         major_radius: f64,
         minor_radius: f64,
     ) -> Result<Self, GeomError> {
-        if !(major_radius.is_finite() && major_radius > 0.0)
-            || !(minor_radius.is_finite() && minor_radius > 0.0)
-        {
-            return Err(GeomError::InvalidRadius);
-        }
-        crate::analytic::finite_frame(x_dir, y_dir, x_dir.cross(&y_dir))?;
         Ok(Self {
-            center,
-            x_dir,
-            y_dir,
-            major_radius,
-            minor_radius,
+            frame: ConicFrame::try_new(center, x_dir, y_dir, major_radius, minor_radius)?,
         })
     }
 
     /// Point at hyperbolic angle `u`.
     pub fn point(&self, u: f64) -> Point3<f64> {
-        self.center
-            + self.major_radius * u.cosh() * self.x_dir
-            + self.minor_radius * u.sinh() * self.y_dir
+        self.frame.center
+            + self.frame.major_radius * cosh(u) * self.frame.x_dir
+            + self.frame.minor_radius * sinh(u) * self.frame.y_dir
     }
 
     /// The hyperbola center (`gp_Hypr::Location`).
     pub fn center(&self) -> Point3<f64> {
-        self.center
+        self.frame.center
     }
 
     /// Transverse radius (`gp_Hypr::MajorRadius`).
     pub fn major_radius(&self) -> f64 {
-        self.major_radius
+        self.frame.major_radius
     }
 
     /// Conjugate radius (`gp_Hypr::MinorRadius`).
     pub fn minor_radius(&self) -> f64 {
-        self.minor_radius
+        self.frame.minor_radius
     }
 
     /// Transverse-axis direction.
     pub fn x_dir(&self) -> Vector3<f64> {
-        self.x_dir
+        self.frame.x_dir
     }
 
     /// Conjugate-axis direction.
     pub fn y_dir(&self) -> Vector3<f64> {
-        self.y_dir
+        self.frame.y_dir
     }
 
     /// First derivative at `u`.
     pub fn derivative(&self, u: f64) -> Vector3<f64> {
-        self.major_radius * u.sinh() * self.x_dir + self.minor_radius * u.cosh() * self.y_dir
+        self.frame.major_radius * sinh(u) * self.frame.x_dir
+            + self.frame.minor_radius * cosh(u) * self.frame.y_dir
     }
 
     /// Second derivative at `u`.
     pub fn second_derivative(&self, u: f64) -> Vector3<f64> {
-        self.major_radius * u.cosh() * self.x_dir + self.minor_radius * u.sinh() * self.y_dir
+        self.frame.major_radius * cosh(u) * self.frame.x_dir
+            + self.frame.minor_radius * sinh(u) * self.frame.y_dir
     }
 
     /// The hyperbola under a rigid transform.
     pub fn transformed(&self, t: &ocad_math::Rigid3) -> Self {
         Self {
-            center: t.apply_point(self.center),
-            x_dir: t.apply_vector(self.x_dir),
-            y_dir: t.apply_vector(self.y_dir),
-            major_radius: self.major_radius,
-            minor_radius: self.minor_radius,
+            frame: self.frame.transformed(t),
         }
     }
 }

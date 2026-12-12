@@ -449,7 +449,10 @@ fn rotate_about(
     u: f64,
 ) -> Point3<f64> {
     let rel = p - origin;
-    let (s, c) = u.sin_cos();
+    // sin/cos through the deterministic layer (TS-11): sin_cos hits the
+    // platform libm directly.
+    let s = ocad_math::deterministic::sin(u);
+    let c = ocad_math::deterministic::cos(u);
     let parallel = dir * rel.dot(&dir);
     let perpendicular = rel - parallel;
     let cross = dir.cross(&rel);

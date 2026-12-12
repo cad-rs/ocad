@@ -114,8 +114,7 @@ fn plane_plane(p1: &Plane, p2: &Plane, t: &Tolerances) -> SurfacePairResult {
         // p = ((d1 n2 - d2 n1) x (n1 x n2)) / |n1 x n2|^2 with di = ni . pi.
         let d1 = n1.dot(&p1.origin().coords);
         let d2 = n2.dot(&p2.origin().coords);
-        let n12 = n1.cross(&n2);
-        let point = ((d1 * n2 - d2 * n1).cross(&n12)) / n12.norm_squared();
+        let point = ((d1 * n2 - d2 * n1).cross(&cross)) / cross.norm_squared();
         match Line3::try_new(nalgebra::Point3::from(point), direction) {
             Ok(line) => SurfacePairResult::Curves(vec![SectionCurve::Line(line)]),
             Err(_) => SurfacePairResult::Empty,
@@ -189,16 +188,10 @@ fn plane_cylinder(
 /// axes are the quartic algebra tier (unsupported here).
 fn cylinder_cylinder_parallel(c1: &Cylinder, c2: &Cylinder, t: &Tolerances) -> SurfacePairResult {
     if c1.axis().dot(&c2.axis()).abs() < 1.0 - t.angular {
-        let _ = t;
+        // Non-parallel axes are the quartic algebra tier.
         return SurfacePairResult::Empty;
     }
-    // Align axis directions so the geometry reasoning is orientation-free.
     let a1 = c1.axis();
-    let _a2 = if c2.axis().dot(&a1) < 0.0 {
-        -c2.axis()
-    } else {
-        c2.axis()
-    };
     // Perpendicular distance between the two axis lines.
     let delta = c2.origin() - c1.origin();
     let along = delta.dot(&a1);
