@@ -1,15 +1,15 @@
 //! DRAW global-property commands (`lprops` / `sprops` / `vprops`) and the
 //! `whatis` type line.
 //!
-//! Ported from:
-//!   * `props` — OCCT src/Draw/TKTopTest/BRepTest/BRepTest_GPropCommands.cxx
-//!     L37-L219 (one shared implementation; the command word selects the
+//! Ported from the reference implementations:
+//!   * `props` — the reference global-property commands (one shared
+//!     implementation; the command word selects the
 //!     family), over the exact analytic measurements of `ocad-topoalgo`
 //!     (`solid_volume` / `solid_area` / `solid_length`).
-//!   * `DBRep_DrawableShape::Whatis` — DBRep_DrawableShape.cxx L1135-L1170.
+//!   * `DBRep_DrawableShape::Whatis` (the shape-kind line).
 //!
-//! Output is the Tcl RESULT, exactly as `di <<` does it, so
-//! `CheckCommands.tcl::checkprops` can regexp `Mass +: +([-0-9.+eE]+)` out
+//! Output is the Tcl RESULT, exactly as `di <<` does it, so the reference
+//! `checkprops` checker can regexp `Mass +: +([-0-9.+eE]+)` out
 //! of it.
 //!
 //! Deliberate divergence (recorded per AGENTS.md rule 6): the OCCT report's
@@ -34,15 +34,14 @@ pub fn occt_double(x: f64) -> String {
     occt_double_prec(x, 6)
 }
 
-/// `di << double` (Draw_Interpretor.cxx L437-L443): C `Sprintf("%.17g")` —
+/// `di << double`: C `Sprintf("%.17g")` —
 /// SEVENTEEN significant digits, NOT the six-digit `%g` form.
 pub fn occt_double_17(x: f64) -> String {
     occt_double_prec(x, 17)
 }
 
 /// The same `%.Ng` form at an arbitrary precision — the precision-15
-/// stream the `dump` command prints its drawables through
-/// (Draw_VariableCommands.cxx L508).
+/// stream the `dump` command prints its drawables through.
 pub fn occt_double_prec(x: f64, precision: usize) -> String {
     let p = precision.max(1);
     if x.is_nan() {
@@ -114,8 +113,8 @@ impl Prop {
     }
 }
 
-/// `props` itself is OCCT's single implementation shared by `lprops`/`sprops`/
-/// `vprops` (BRepTest_GPropCommands.cxx L392-L405, one handler dispatched on
+/// `props` itself is the reference's single implementation shared by `lprops`/
+/// `sprops`/`vprops` (one handler dispatched on
 /// `*a[0]`). The ocad families map onto the exact kernel measurements: volume
 /// by the divergence theorem, area by the loop uv sums, length by the
 /// occurrence caliber (the `-skip` caliber counts each edge once).
@@ -128,7 +127,7 @@ fn props(session: &mut Session, family: Prop, args: &[String]) -> Result<String,
     }
     let argv = args;
 
-    // L58-L75: the flag tails are stripped from the argument count first.
+    // The flag tails are stripped from the argument count first.
     let mut n = argv.len();
     if n >= 1 && argv[n - 1] == "-tri" {
         // The triangulation driver has no ocad counterpart; the flag is
@@ -151,7 +150,7 @@ fn props(session: &mut Session, family: Prop, args: &[String]) -> Result<String,
         return Ok(String::new());
     };
 
-    // L85-L96: `closed` when a[2] or a[3] starts with 'c'; epsilon when a[2]
+    // `closed` when a[2] or a[3] starts with 'c'; epsilon when a[2]
     // exists, is not that flag, and the count differs from the bare-x-y-z
     // form. The closed filter belongs to the numerical drivers; the exact
     // analytic measurement needs no epsilon and no only-closed switch.
@@ -162,7 +161,7 @@ fn props(session: &mut Session, family: Prop, args: &[String]) -> Result<String,
         eps = try_real(session, &visible[1]).ok_or("syntax error in epsilon")?;
         witheps = true;
     }
-    // OCCT L101-104: epsilon below the angular precision is refused.
+    // OCCT: epsilon below the angular precision is refused.
     if witheps && eps.abs() < 1e-12 {
         return Err("epsilon is too small".to_string());
     }
@@ -179,7 +178,7 @@ fn props(session: &mut Session, family: Prop, args: &[String]) -> Result<String,
             ));
         }
     } else {
-        // L189-L208: `-full` prints full precision with no padding.
+        // `-full` prints full precision with no padding.
         out.push_str(&format!("\n\nMass : {}\n\n", mass));
         if witheps && family != Prop::Length {
             out.push_str(&format!("Relative error of mass computation : {}\n\n", eps));
@@ -204,7 +203,7 @@ fn measure(family: Prop, shape: &ocad_brep::Body, skip_shared: bool) -> Result<f
 // whatis — Draw_Drawable3D::Whatis over the drawable kinds
 // ---------------------------------------------------------------------------
 
-/// OCCT Tcl proc `whatis` (StandardCommands.tcl L160-L171) over the `dtyp`
+/// The reference Tcl proc `whatis` over the `dtyp`
 /// command: one `<name> is a <drawable Whatis text>\n` line per argument,
 /// the body being empty for a non-drawable (the exact form the `check*`
 /// guards regexp on).
@@ -224,17 +223,17 @@ pub fn whatis(session: &mut Session, args: &[String]) -> Result<String, String> 
 
 /// The `Draw_Drawable3D::Whatis` text for one name (`""` when absent).
 fn drawable_whatis_body(session: &Session, name: &str) -> String {
-    // DrawTrSurf_Curve::Whatis — " a 3d curve" (the leading space is
+    // The reference 3d-curve Whatis — " a 3d curve" (the leading space is
     // OCCT's). Trimmed carriers answer through the same lookup (a
-    // Geom_TrimmedCurve IS a curve drawable).
+    // A trimmed curve IS a curve drawable).
     if session.carrier3(name).is_some() {
         return " a 3d curve".to_string();
     }
-    // DrawTrSurf_Curve2d::Whatis — "2d curve".
+    // The reference 2d-curve Whatis — "2d curve".
     if session.carrier2(name).is_some() {
         return "2d curve".to_string();
     }
-    // DrawTrSurf_Point::Whatis.
+    // The reference point Whatis.
     if session.point3(name).is_some() || session.point2d(name).is_some() {
         return "point".to_string();
     }

@@ -31,11 +31,12 @@ pub(crate) fn finite_frame(
     }
 }
 
-/// `gp_Ax2(P, V)`'s automatically computed X direction (gp_Ax2.cxx
-/// L31-L80): the coordinate axis with the SMALLEST absolute component of
-/// `V` is zeroed, and the remaining two components are arranged so the
-/// result stays orthogonal to `V` (with the larger one first).
-pub fn gp_ax2_default_x_dir(v: Vector3<f64>) -> Vector3<f64> {
+/// The reference's automatic in-plane X direction for a plane normal: the
+/// coordinate axis with the SMALLEST absolute component of `v` is zeroed,
+/// and the remaining two components are arranged so the result stays
+/// orthogonal to `v` (with the larger one first). Provenance:
+/// docs/tech-selection.md.
+pub fn default_plane_x_dir(v: Vector3<f64>) -> Vector3<f64> {
     let (a, b, c) = (v.x, v.y, v.z);
     let (aabs, babs, cabs) = (a.abs(), b.abs(), c.abs());
     if babs <= aabs && babs <= cabs {

@@ -1,4 +1,4 @@
-//! The GccAna tangency solvers (WP0.5): bisector families
+//! The reference's tangency solvers (WP0.5): bisector families
 //! ([`bisec`]), the analytic 2D intersections they need
 //! ([`int_ana2d`]), and the Apollonius solver
 //! ([`circ_2d_3_tan`]).

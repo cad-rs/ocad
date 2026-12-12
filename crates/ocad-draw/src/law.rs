@@ -1,16 +1,16 @@
 //! The law commands and the 2D point projection (the final geometry-grid
 //! slice):
 //!
-//!   * `law` — GeometryTest_CurveCommands.cxx `polelaw` L106-L158:
+//!   * `law` — the reference curve command `polelaw`:
 //!     `law name degree nbknots (knot mult)... value...` builds the 2D
 //!     B-spline whose poles ride the Schoenberg abscissae with the
 //!     arguments' values as y (the Law grid 1D spline, Law_BSpline's own
 //!     construction).
-//!   * `movelaw` — the same file L829-L882: Law_BSpline::MovePointAndTangent
-//!     on the y poles (the OCCT handler lifts the y coordinate out, moves
+//!   * `movelaw` — Law_BSpline::MovePointAndTangent
+//!     on the y poles (the reference handler lifts the y coordinate out, moves
 //!     the 1D law, and writes it back; the 2D carrier with x pinned to the
 //!     Schoenberg abscissae moves identically under a purely-y delta).
-//!   * `2dproj` — GeomliteTest_API2dCommands.cxx `proj` L57-L100: the
+//!   * `2dproj` — the reference 2D API command `proj`: the
 //!     perpendicular projections of a 2D point onto a 2D curve; each
 //!     extremum stores a point drawable when it coincides with the queried
 //!     point (distance under PConfusion) or a trimmed line toward it.
@@ -20,7 +20,8 @@ use nalgebra::Point2;
 use crate::session::{Session, Var};
 use ocad_geom::{Curve2, Line2};
 
-/// `law name degree nbknots (knot mult)... value...` (polelaw, L106).
+/// `law name degree nbknots (knot mult)... value...` (the reference
+/// `polelaw`).
 pub fn law(session: &mut Session, args: &[String]) -> Result<String, String> {
     // OCCT n counts the command word; the parse needs at least name,
     // degree, nbknots (a[1..3]).
@@ -44,7 +45,7 @@ pub fn law(session: &mut Session, args: &[String]) -> Result<String, String> {
         sigma += mult.max(0) as usize;
         at += 2;
     }
-    // np = Sigma - degree - 1 (L36); the tail values fill the y slots.
+    // np = Sigma - degree - 1; the tail values fill the y slots.
     let nb_poles = sigma
         .checked_sub((degree + 1).max(0) as usize)
         .ok_or("law: knot sigma too small")?;
@@ -52,7 +53,7 @@ pub fn law(session: &mut Session, args: &[String]) -> Result<String, String> {
     for (&k, &m) in knots.iter().zip(&mults) {
         flat.extend(std::iter::repeat_n(k, m.max(0) as usize));
     }
-    // BSplCLib::BuildSchoenbergPoints (BSplCLib.cxx L3340-L3358): pole ii
+    // The reference's Schoenberg point build: pole ii
     // (1-based) averages FlatKnots(ii+1)..FlatKnots(ii+degree), which is
     // the 0-based window flat[i+1..i+1+degree] for i = ii - 1.
     if degree < 1 {
@@ -77,7 +78,7 @@ pub fn law(session: &mut Session, args: &[String]) -> Result<String, String> {
     Ok(String::new())
 }
 
-/// `movelaw name u x tx [constraint]` (L829-L882): move the law value at
+/// `movelaw name u x tx [constraint]`: move the law value at
 /// `u` to `x` with tangent `tx` (a purely-y MovePointAndTangent on the 2D
 /// carrier; the x poles stay at the Schoenberg abscissae).
 pub fn movelaw(session: &mut Session, args: &[String]) -> Result<String, String> {
@@ -89,11 +90,11 @@ pub fn movelaw(session: &mut Session, args: &[String]) -> Result<String, String>
     let tx = crate::session::real(session, &args[3])?;
     let key = session.resolve_name(&args[0]);
     let Some(Var::Curve2(Curve2::Spline(spline))) = session.vars.get(&key) else {
-        // L841: a non-BSpline 2d carrier answers 0 with no output.
+        // The reference answers 0 (no output) for a non-BSpline 2d carrier.
         return Ok(String::new());
     };
     let mut spline = spline.clone();
-    // L848-852: the constraint clamps onto [max(-1, arg), degree - 1].
+    // The constraint clamps onto [max(-1, arg), degree - 1].
     let condition = if args.len() == 5 {
         let raw = crate::session::int_arg(session, &args[4])?;
         (raw.max(-1)).min(spline.degree() as i32 - 1)
@@ -121,7 +122,7 @@ pub fn movelaw(session: &mut Session, args: &[String]) -> Result<String, String>
     Ok(String::new())
 }
 
-/// `2dproj curve x y` (`proj`, GeomliteTest_API2dCommands.cxx L57-L100):
+/// `2dproj curve x y` (the reference `proj`):
 /// the perpendicular projections of the point onto the curve, stored as
 /// `ext_1`, `ext_2`, ... — a point drawable when the queried point
 /// coincides (distance under PConfusion), otherwise a trimmed line from
@@ -222,7 +223,7 @@ pub fn proj2d(session: &mut Session, args: &[String]) -> Result<String, String> 
         }
     }
     extrema.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    // L65-88: name, store, and echo each extremum.
+    // Name, store, and echo each extremum.
     let mut out = String::new();
     for (i, (_, q)) in extrema.iter().enumerate() {
         let dist = ((q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y)).sqrt();
@@ -234,7 +235,7 @@ pub fn proj2d(session: &mut Session, args: &[String]) -> Result<String, String> 
 
 /// Stores one extremum under `ext_<index>`: the point drawable when it
 /// coincides with the queried point (distance under PConfusion =
-/// Confusion * 0.01, Precision.hxx L334), otherwise the trimmed line
+/// Confusion * 0.01), otherwise the trimmed line
 /// from the point toward it.
 fn store_extremum(
     session: &mut Session,
@@ -269,10 +270,10 @@ mod tests {
     use super::*;
     use crate::session::Var;
 
-    /// law/A1's construction and first movelaw step, DRAWEXE-8.0.2
+    /// law/A1's construction and first movelaw step, 8.0.2 reference
     /// anchored: the Schoenberg poles (0, 0.2, 0.6, 1.2, 1.8, 2.4, 2.8, 3)
     /// carry the argument values; one movelaw(1.5, 1.0, 1.0, cond 0)
-    /// displaces poles 2..7 exactly as the DRAWEXE dump answers.
+    /// displaces poles 2..7 exactly as the reference dump answers.
     #[test]
     fn law_construction_and_first_move_match_the_drawexe_dump() {
         let mut s = Session::new();
@@ -311,10 +312,10 @@ mod tests {
             assert!((pole.x - want_x[i]).abs() < 1e-12, "pole {i} x {pole:?}");
             assert!((pole.y - want_y[i]).abs() < 1e-12, "pole {i} y {pole:?}");
         }
-        // y(1.5) = 0.3828125, the DRAWEXE echoed movelaw argument.
+        // y(1.5) = 0.3828125, the reference echoed movelaw argument.
         let here = spline.point(1.5).unwrap();
         assert!((here.y - 0.3828125).abs() < 1e-12, "y(1.5) {}", here.y);
-        // One move: value 1.0, tangent 1.0, condition 0. The DRAWEXE dump
+        // One move: value 1.0, tangent 1.0, condition 0. The reference dump
         // of the moved poles (all eight x abscissae unchanged).
         let mut moved = spline.clone();
         let speed = moved.derivative(1.5).unwrap();

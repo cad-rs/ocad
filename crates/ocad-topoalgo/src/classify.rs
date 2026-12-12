@@ -1,7 +1,7 @@
 //! Point classification against a solid (E-09 slice): ray parity with a
-//! deterministic direction-retry ladder, in the shape of the reference
-//! classifiers (OCCT `BRepClass3d_SolidClassifier`, springrep's nine
-//! fallback directions): a ray that grazes an edge or touches a face
+//! deterministic direction-retry ladder, in the shape of the reference's
+//! solid classifier and springrep's nine fallback directions: a ray that
+//! grazes an edge or touches a face
 //! tangentially is abandoned, never guessed; the answer must come from a
 //! clean ray or be reported as undecidable.
 
@@ -55,7 +55,7 @@ fn surface_distance(surface: &ocad_brep::Surface, p: Point3<f64>) -> Result<f64,
 
 /// One ray-face crossing count, or degenerate. A domain-level grazing
 /// (tangent-level plane hit, ray along a ruling) marks the *ray*
-/// degenerate — the reference classifier (BRepClass3d_SClassifier)
+/// degenerate — the reference classifier
 /// discards such rays and retries the next direction — so it comes back
 /// as `Err(())`, not as a hard error.
 fn ray_face_crossings(

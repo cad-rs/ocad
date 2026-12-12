@@ -1,9 +1,10 @@
-//! Brent's golden-section/parabolic one-dimensional minimization
-//! (`math_BrentMinimum.cxx`, Numerical Recipes brent): given a bracketing
+//! Brent's golden-section/parabolic one-dimensional minimization (the
+//! reference solver, Numerical Recipes brent): given a bracketing
 //! triplet `(a, b, c)` with `f(b) < f(a), f(c)`, converge on the minimum.
 //! The iteration, constants (`CGOLD`, `ZEPS` default) and the
-//! `IsSolutionReached` test are the OCCT ones verbatim; the API is
+//! `IsSolutionReached` test are the reference's verbatim; the API is
 //! Rust-native (`Option` solution instead of a `Done` flag).
+//! Provenance: docs/tech-selection.md.
 
 use crate::functions::ScalarFunction;
 
@@ -20,19 +21,19 @@ pub struct BrentMinimumSolution {
     pub iterations: usize,
 }
 
-/// The Brent minimizer state (`math_BrentMinimum`).
+/// The Brent minimizer state (the reference solver).
 #[derive(Debug, Clone)]
 pub struct BrentMinimum {
     tol_x: f64,
     eps_z: f64,
     max_iterations: usize,
-    /// `Some(value)` when `f(b)` is already known (the second OCCT
+    /// `Some(value)` when `f(b)` is already known (the reference's second
     /// constructor).
     known_fbx: Option<f64>,
 }
 
 impl BrentMinimum {
-    /// `math_BrentMinimum(TolX, NbIterations, ZEPS)`.
+    /// The reference constructor `(TolX, NbIterations, ZEPS)`.
     pub fn new(tol_x: f64, max_iterations: usize, z_eps: f64) -> Self {
         BrentMinimum {
             tol_x,
@@ -42,13 +43,13 @@ impl BrentMinimum {
         }
     }
 
-    /// The common default `ZEPS` (`math_BrentMinimum(TolX, NbIterations)`).
+    /// The common default `ZEPS` (the reference's two-argument constructor).
     pub fn with_default_zeps(tol_x: f64, max_iterations: usize) -> Self {
-        // OCCT's default argument: ZEPS = 1.0e-12.
+        // Reference default argument: ZEPS = 1.0e-12.
         Self::new(tol_x, max_iterations, 1.0e-12)
     }
 
-    /// The second OCCT constructor: `f(b)` is supplied up front.
+    /// The reference's second constructor: `f(b)` is supplied up front.
     pub fn with_known_value(tol_x: f64, fbx: f64, max_iterations: usize, z_eps: f64) -> Self {
         BrentMinimum {
             known_fbx: Some(fbx),
@@ -67,8 +68,8 @@ impl BrentMinimum {
         bx: f64,
         cx: f64,
     ) -> Option<BrentMinimumSolution> {
-        // OCCT defaults: NbIterations = 100, ZEPS = 1.0e-12 are carried by
-        // the constructors, not Perform.
+        // Reference defaults: NbIterations = 100, ZEPS = 1.0e-12 are carried
+        // by the constructors, not Perform.
         let iter_max = self.max_iterations.max(1);
         let x_tol = self.tol_x;
         let eps_z = self.eps_z;
@@ -171,8 +172,8 @@ impl BrentMinimum {
 mod tests {
     use super::*;
 
-    /// OCCT GTests/math_BrentMinimum_Test.cxx QuadraticFunction: the values
-    /// and tolerances are the GTest's.
+    /// The reference test's QuadraticFunction case: the values and
+    /// tolerances are the reference test's.
     #[test]
     fn quadratic_minimum() {
         let mut f = |x: f64| Some((x - 2.0) * (x - 2.0) + 1.0);
@@ -214,7 +215,7 @@ mod tests {
         assert!((sol.location - 2.0).abs() < 1.0e-8);
     }
 
-    /// Tight ZEPS sharpens the result (GTest L153-L160: 1e-2 default vs
+    /// Tight ZEPS sharpens the result (reference test: 1e-2 default vs
     /// 1e-8 tight).
     #[test]
     fn zeps_controls_accuracy() {

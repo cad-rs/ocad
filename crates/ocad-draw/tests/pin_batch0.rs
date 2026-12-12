@@ -1,5 +1,5 @@
-//! Batch 0 acceptance (the rcad-draw pacing): real tclsh + OCCT's own
-//! CheckCommands.tcl + the ocad kernel, closed on the shortest script —
+//! Batch 0 acceptance (the rcad-draw pacing): real tclsh + the reference
+//! check library + the ocad kernel, closed on the shortest script —
 //! `box` + `checknbshapes` + `puts TEST COMPLETED`.
 //!
 //! Both prerequisites are environment facts, not code: the test skips
@@ -81,7 +81,7 @@ fn minimal_box_script_passes_through_real_checkcommands() {
         report
             .stdout
             .contains("OK :  is GOOD because number of VERTEX entities"),
-        "the real CheckCommands.tcl did not accept the box:\n{}",
+        "the reference check procs did not accept the box:\n{}",
         report.stdout
     );
     assert!(report.stdout.contains("TEST COMPLETED"));

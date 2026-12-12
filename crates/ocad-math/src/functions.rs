@@ -1,14 +1,14 @@
-//! The evaluator traits of the extrema layer (the roles of OCCT's
-//! `math_Function`, `math_FunctionSetWithDerivatives` and
-//! `math_MultipleVarFunctionWithHessian`). Evaluators return `Option`
+//! The evaluator traits of the extrema layer (the roles of the
+//! reference's scalar-function, function-set and Hessian-function
+//! abstractions). Evaluators return `Option`
 //! where the reference used a `bool` plus out-parameters; vectors are
 //! `nalgebra::DVector`, matrices `DMatrix`.
 
 use nalgebra::{DMatrix, DVector};
 
-/// A scalar function of one variable (`math_Function`).
+/// A scalar function of one variable (the reference's same-named role).
 pub trait ScalarFunction {
-    /// The value at `x`; `None` when the evaluation fails (OCCT `false`).
+    /// The value at `x`; `None` where the reference reports failure.
     fn value(&mut self, x: f64) -> Option<f64>;
 }
 
@@ -18,7 +18,7 @@ impl<F: FnMut(f64) -> Option<f64>> ScalarFunction for F {
     }
 }
 
-/// A system of N equations in M unknowns (`math_FunctionSet`).
+/// A system of N equations in M unknowns (the reference's function set).
 pub trait FunctionSet {
     /// The number of equations.
     fn n_equations(&self) -> usize;
@@ -28,7 +28,7 @@ pub trait FunctionSet {
     fn value(&self, x: &DVector<f64>) -> Option<DVector<f64>>;
 }
 
-/// A function set with its Jacobian (`math_FunctionSetWithDerivatives`).
+/// A function set with its Jacobian (the reference's derivative-bearing set).
 pub trait FunctionSetWithDerivatives: FunctionSet {
     /// The Jacobian: `derivatives[j][i]` is ∂Fⱼ/∂xᵢ (the OCCT `D(J,I)`
     /// layout).
@@ -39,7 +39,7 @@ pub trait FunctionSetWithDerivatives: FunctionSet {
 }
 
 /// A multivariate function with gradient and Hessian
-/// (`math_MultipleVarFunctionWithHessian`).
+/// (the reference's Hessian-bearing multivariate function).
 pub trait FunctionWithHessian {
     /// The number of variables.
     fn n_variables(&self) -> usize;

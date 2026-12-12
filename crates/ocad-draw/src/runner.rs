@@ -20,14 +20,14 @@ pub struct RunOptions {
     /// tclsh executable; `$OCAD_TCLSH` then `$TCLSH` then `tclsh` on PATH.
     pub tclsh: Option<PathBuf>,
     /// The OCCT test dataset root, exported to the interpreter as
-    /// `CSF_TestDataPath` (`locate_data_file` walks it, TestCommands.tcl
-    /// L1181). Falls back to `$OCCT_DATA_DIR` in the runner's own
+    /// `CSF_TestDataPath` (walked by `locate_data_file`). Falls back to
+    /// `$OCCT_DATA_DIR` in the runner's own
     /// environment when unset.
     pub data_path: Option<PathBuf>,
-    /// Source OCCT's own Tcl resources: `CheckCommands.tcl` (the `check*`
-    /// procedures) and `TestCommands.tcl` (`locate_data_file`, `test`,
-    /// `testgrid`). Both source cleanly with the command surface so far;
-    /// `test`/`testgrid` additionally need the harness commands
+    /// Source OCCT's own Tcl resources: the check-command procedures (the
+    /// `check*` family) and the test-driver commands (`locate_data_file`,
+    /// `test`, `testgrid`). Both source cleanly with the command surface so
+    /// far; `test`/`testgrid` additionally need the harness commands
     /// (`dchrono`, `meminfo`, ...) before they can actually run a grid.
     pub occt_resources: bool,
 }
@@ -144,7 +144,7 @@ pub fn driver_script(opts: &RunOptions, registry: &Registry, resources: &Path) -
 
 /// Everything the interpreter produced, for callers that need to assert on
 /// it (the crate's own acceptance test does; the CLI keeps inheriting stdio
-/// so a run streams like DRAWEXE).
+/// so a run streams like the reference interpreter).
 pub struct RunReport {
     pub code: i32,
     pub stdout: String,
@@ -196,7 +196,7 @@ fn run_inner(opts: RunOptions, capture: bool) -> Result<RunReport, String> {
                 .to_string_lossy()
                 .as_ref(),
         )
-        // `locate_data_file` (TestCommands.tcl L1181) walks CSF_TestDataPath;
+        // `locate_data_file` walks CSF_TestDataPath;
         // the dataset location is an environment fact (the caller's
         // `data_path`, else OCCT_DATA_DIR).
         .env(

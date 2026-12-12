@@ -191,10 +191,10 @@ pub fn solid_volume(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, 
 /// normal, which is anti-parallel to the parametrization on `sense=false`
 /// faces.
 ///
-/// A face with no loops carries its natural restriction (OCCT's
-/// BRepBuilderAPI_MakeFace(surface, tol) form): the area integrates
+/// A face with no loops carries its natural restriction (the reference's
+/// face-from-surface-with-tolerance form): the area integrates
 /// |Du x Dv| over the surface's natural domain — gauss in both directions
-/// (the OCCT BRepGProp_Gauss caliber; math_GaussPoints' table lives in
+/// (the reference's Gauss caliber; the abscissa table lives in
 /// ocad-math). Carried for the revolution surfaces the DRAW `mkface`
 /// produces; the analytic kinds keep their loop calibers.
 pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, MeasureError> {
@@ -227,8 +227,7 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
 
 /// Area of a face's natural bounds: the double integral of |Du x Dv| over
 /// the surface's own domain, tensor-product gauss at the largest tabulated
-/// order (the OCCT BRepGProp default tops out at the same math_
-/// GaussPointsMax).
+/// order (the same maximum the reference's default caliber tops out at).
 fn natural_area(surface: &Surface) -> Result<f64, MeasureError> {
     let revolution = match surface {
         Surface::Revolution(s) => s,
@@ -600,8 +599,8 @@ mod tests {
     /// (6 poles, Bezier on [-1, 1], XZ plane) revolved around the axis
     /// through (1, 0, 0) along z. The curve's far end touches the axis, so
     /// the integrand's radial factor vanishes there; the gauss natural
-    /// area must still land on the DRAWEXE-8.0.2 `sprops` mass 13.8136
-    /// (Pappus cross-check: int 2 pi r |T| dv, computed to 1e-4).
+    /// area must still land on the reference harness's `sprops` mass
+    /// 13.8136 (Pappus cross-check: int 2 pi r |T| dv, computed to 1e-4).
     #[test]
     fn revolution_natural_area_matches_the_corpus_anchor() {
         let poles: [[f64; 3]; 6] = [

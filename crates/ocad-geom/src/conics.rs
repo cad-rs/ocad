@@ -1,16 +1,16 @@
-//! Conic section curves (the DRAW geometry carrier slice): ellipse,
-//! parabola, hyperbola in 3D, mirroring OCCT's `Geom_Ellipse` /
-//! `Geom_Parabola` / `Geom_Hyperbola` parametrizations.
+//! Conic section curves (the reference's geometry-carrier slice): ellipse,
+//! parabola, hyperbola in 3D, mirroring the reference parametrizations.
 //!
 //! Parametrizations (each documented at its type): ellipse by the eccentric
-//! angle over one turn, parabola by OCCT's focal form
-//! `P(u) = vertex + u²/(4f)·X + u·Y` (GeomTools_CurveSet.cxx L252 prints
-//! its `Focal`), hyperbola by the hyperbolic angle `P(u) = C +
+//! angle over one turn, parabola by the reference's focal form
+//! `P(u) = vertex + u²/(4f)·X + u·Y` (the dump prints its focal length),
+//! hyperbola by the hyperbolic angle `P(u) = C +
 //! R·cosh(u)·X + r·sinh(u)·Y` (main branch `u >= 0`, conjugate `u < 0`).
+//! Provenance: docs/tech-selection.md.
 
 use nalgebra::{Point3, Vector3};
 
-use crate::analytic::gp_ax2_default_x_dir;
+use crate::analytic::default_plane_x_dir;
 use crate::error::GeomError;
 use ocad_math::deterministic::{cos, cosh, sin, sinh};
 
@@ -147,15 +147,16 @@ impl Ellipse3 {
 }
 
 /// A parabola with vertex at `vertex` opening along `x_dir` (the focal
-/// axis): `P(u) = V + u²/(4f)·X + u·Y` — OCCT's focal form, where
-/// `gp_Parab::Focal` is the vertex-to-focus distance and the equation in
-/// the local frame is `Y² = 4f·X` (gp_Parab.hxx: the "X Axis" of the
-/// coordinate system is the axis of symmetry, the parabola opening toward
-/// its positive side). Unbounded; trimmed windows make it measurable.
+/// axis): `P(u) = V + u²/(4f)·X + u·Y` — the reference's focal form, where
+/// the focal length is the vertex-to-focus distance and the equation in
+/// the local frame is `Y² = 4f·X` (the X axis of the local frame is the
+/// axis of symmetry, the parabola opening toward its positive side).
+/// Unbounded; trimmed windows make it measurable.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parabola3 {
     vertex: Point3<f64>,
-    /// The `gp_Ax2` main direction: the plane normal (the dump "Axis").
+    /// The reference frame's main direction: the plane normal (the dump
+    /// "Axis").
     normal: Vector3<f64>,
     /// The focal axis (the dump "XAxis").
     x_dir: Vector3<f64>,
@@ -166,17 +167,19 @@ pub struct Parabola3 {
 
 impl Parabola3 {
     /// Builds a parabola from its vertex, the plane normal, and the focal
-    /// length; the focal axis is `gp_Ax2(P, N)`'s default X direction.
+    /// length; the focal axis is the reference's default in-plane X
+    /// direction for the normal.
     pub fn try_new(
         vertex: Point3<f64>,
         normal: Vector3<f64>,
         focal: f64,
     ) -> Result<Self, GeomError> {
-        Self::try_new_with_x(vertex, normal, gp_ax2_default_x_dir(normal), focal)
+        Self::try_new_with_x(vertex, normal, default_plane_x_dir(normal), focal)
     }
 
     /// Builds a parabola with an explicit focal-axis direction `vx`
-    /// (orthogonalized against the normal, like `gp_Ax2(P, N, Vx)`).
+    /// (orthogonalized against the normal, as the reference does for an
+    /// explicit X direction).
     pub fn try_new_with_x(
         vertex: Point3<f64>,
         normal: Vector3<f64>,
@@ -193,7 +196,7 @@ impl Parabola3 {
         let n = normal / norm;
         let proj = vx - n * vx.dot(&n);
         let x = if proj.norm() <= 1e-12 {
-            gp_ax2_default_x_dir(n)
+            default_plane_x_dir(n)
         } else {
             proj.normalize()
         };
@@ -211,7 +214,7 @@ impl Parabola3 {
         self.vertex + (u * u / (4.0 * self.focal)) * self.x_dir + u * self.y_dir
     }
 
-    /// The vertex (the dump "Center" field — `gp_Parab::Location`).
+    /// The vertex (the dump "Center" field).
     pub fn vertex(&self) -> Point3<f64> {
         self.vertex
     }
@@ -221,7 +224,7 @@ impl Parabola3 {
         self.normal
     }
 
-    /// The focal length (`gp_Parab::Focal`).
+    /// The focal length (the reference's `Focal`).
     pub fn focal(&self) -> f64 {
         self.focal
     }
@@ -290,17 +293,17 @@ impl Hyperbola3 {
             + self.frame.minor_radius * sinh(u) * self.frame.y_dir
     }
 
-    /// The hyperbola center (`gp_Hypr::Location`).
+    /// The hyperbola center (the reference's `Location`).
     pub fn center(&self) -> Point3<f64> {
         self.frame.center
     }
 
-    /// Transverse radius (`gp_Hypr::MajorRadius`).
+    /// Transverse radius (the reference's `MajorRadius`).
     pub fn major_radius(&self) -> f64 {
         self.frame.major_radius
     }
 
-    /// Conjugate radius (`gp_Hypr::MinorRadius`).
+    /// Conjugate radius (the reference's `MinorRadius`).
     pub fn minor_radius(&self) -> f64 {
         self.frame.minor_radius
     }
@@ -362,8 +365,8 @@ mod tests {
         assert!((e.derivative(std::f64::consts::FRAC_PI_2).norm() - 3.0).abs() < 1e-12);
     }
 
-    /// Parabola: OCCT's focal form P(u) = V + u^2/(4f) X + u Y, so the
-    /// focus sits at (f, 0) relative to the vertex.
+    /// Parabola: the reference's focal form P(u) = V + u^2/(4f) X + u Y, so
+    /// the focus sits at (f, 0) relative to the vertex.
     #[test]
     fn parabola_focal_form() {
         let p = Parabola3::try_new(nalgebra::Point3::origin(), Vector3::new(0.0, 0.0, 1.0), 2.0)
@@ -399,20 +402,21 @@ mod tests {
         assert!(pu.x >= 2.0, "main branch stays on the transverse side");
     }
 
-    /// gp_Ax2's default X direction (gp_Ax2.cxx L31-L80): for the Z normal
-    /// it is +X, for a general normal the smallest-component rule applies.
+    /// The reference's default in-plane X direction for a plane normal: for
+    /// the Z normal it is +X, for a general normal the smallest-component
+    /// rule applies.
     #[test]
-    fn default_x_direction_matches_gp_ax2() {
+    fn default_x_direction_matches_the_reference() {
         assert_eq!(
-            gp_ax2_default_x_dir(Vector3::new(0.0, 0.0, 1.0)),
+            default_plane_x_dir(Vector3::new(0.0, 0.0, 1.0)),
             Vector3::new(1.0, 0.0, 0.0)
         );
         assert_eq!(
-            gp_ax2_default_x_dir(Vector3::new(0.0, 1.0, 0.0)),
+            default_plane_x_dir(Vector3::new(0.0, 1.0, 0.0)),
             Vector3::new(0.0, 0.0, 1.0)
         );
         assert_eq!(
-            gp_ax2_default_x_dir(Vector3::new(-1.0, 0.0, 0.0)),
+            default_plane_x_dir(Vector3::new(-1.0, 0.0, 0.0)),
             Vector3::new(0.0, 0.0, -1.0)
         );
     }

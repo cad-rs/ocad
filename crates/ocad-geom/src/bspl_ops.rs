@@ -1,24 +1,25 @@
 //! B-spline knot operations on compact `(knots, mults)` curves, in plain
 //! Rust over homogeneous `Vector4` poles.
 //!
-//! The semantics follow OCCT's `BSplCLib` (checked against the local
-//! DRAWEXE-8.0.2 runs and scipy anchors, `temp/bspl-ref`):
+//! The semantics follow the reference B-spline library (checked against the
+//! local reference runs and scipy anchors, `temp/bspl-ref`;
+//! docs/tech-selection.md holds the provenance):
 //!
 //! * insertion — sequential single-step Boehm refinement (NURBS Book
 //!   A5.1): each step is the de Casteljau blend over the affected pole
-//!   window. A request states the TARGET multiplicity at the knot (OCCT
-//!   `InsertKnots` with `Add = false`), capped at the degree;
-//! * removal — the reverted Boor scheme (OCCT `AntiBoorScheme`,
-//!   BSplCLib.cxx L1075-L1160): two cascades through the strided pole
+//!   window. A request states the TARGET multiplicity at the knot (the
+//!   reference's insert with `Add = false`), capped at the degree;
+//! * removal — the reverted Boor scheme (the reference's anti-Boor
+//!   step): two cascades through the strided pole
 //!   window whose meeting-point deviations gate the acceptance;
-//! * validation — OCCT `PrepareInsertKnots`: the added knots must be
-//!   non-decreasing and sit inside `[FirstUKnot, LastUKnot]` up to the
-//!   parametric tolerance.
+//! * validation — the reference's insertion pre-check: the added knots
+//!   must be non-decreasing and sit inside `[FirstUKnot, LastUKnot]` up to
+//!   the parametric tolerance.
 //!
 //! The pole buffers are HOMOGENEOUS `(w*x, w*y, w*z, w)` — the space the
 //! blends are exact in for rational curves; polynomial carriers carry
-//! `w = 1` and are unaffected. The periodic branches of OCCT's algorithms
-//! are not carried (ocad carriers are clamped and non-periodic);
+//! `w = 1` and are unaffected. The periodic branches of the reference's
+//! algorithms are not carried (ocad carriers are clamped and non-periodic);
 //! docs/tech-selection.md 11 records the restriction.
 
 use nalgebra::Vector4;
@@ -43,8 +44,9 @@ impl KnotInsertion {
     }
 }
 
-/// OCCT `Precision::Epsilon(the_value)`: the gap to the next representable
-/// value (rcad precision.rs, `std::nextafter` over the bit representation).
+/// The reference's precision epsilon for `the_value`: the gap to the next
+/// representable value (rcad precision.rs, `std::nextafter` over the bit
+/// representation).
 pub fn epsilon_of(the_value: f64) -> f64 {
     if the_value == 0.0 {
         return f64::from_bits(1);
@@ -54,7 +56,7 @@ pub fn epsilon_of(the_value: f64) -> f64 {
     f64::from_bits(next).abs() - the_value.abs()
 }
 
-/// OCCT `BSplCLib::FirstUKnotIndex(Degree, Mults)`: the 1-based compact
+/// The reference's first-knot index `(Degree, Mults)`: the 1-based compact
 /// index of the domain-start knot.
 pub fn first_uknot_index(degree: usize, mults: &[i32]) -> i32 {
     let mut index = 1usize;
@@ -66,7 +68,7 @@ pub fn first_uknot_index(degree: usize, mults: &[i32]) -> i32 {
     index as i32
 }
 
-/// OCCT `BSplCLib::LastUKnotIndex(Degree, Mults)`: the 1-based compact
+/// The reference's last-knot index `(Degree, Mults)`: the 1-based compact
 /// index of the domain-end knot.
 pub fn last_uknot_index(degree: usize, mults: &[i32]) -> i32 {
     let mut index = mults.len();
@@ -78,9 +80,9 @@ pub fn last_uknot_index(degree: usize, mults: &[i32]) -> i32 {
     index as i32
 }
 
-/// OCCT `BSplCLib::PrepareInsertKnots` (non-periodic): the insertion list
+/// The reference's insertion pre-check (non-periodic): the insertion list
 /// must be non-decreasing and inside the knot window up to the tolerance.
-/// Duplicate knots merge into their strongest target (the OCCT
+/// Duplicate knots merge into their strongest target (the reference's
 /// epsilon-accumulation). Returns the refined (pole, compact-knot) counts.
 pub fn prepare_insertions(
     degree: usize,
@@ -99,7 +101,7 @@ pub fn prepare_insertions(
     {
         return None;
     }
-    // Merge duplicates (the OCCT epsilon-accumulation loop).
+    // Merge duplicates (the reference's epsilon-accumulation loop).
     let mut merged: Vec<KnotInsertion> = Vec::with_capacity(insertions.len());
     for ins in insertions {
         let eps = tolerance.max(epsilon_of(ins.knot));
@@ -235,8 +237,8 @@ pub fn insert_knots(
     (p, knots, mults)
 }
 
-/// OCCT `BSplCLib::BoorIndex` — the strided slot of window pole `i`
-/// (`depth` copies removed, `length = degree - mult`).
+/// The reference's strided pole index — the strided slot of window pole
+/// `i` (`depth` copies removed, `length = degree - mult`).
 fn boor_index(index: i32, length: i32, depth: i32) -> usize {
     if index <= depth {
         index as usize
@@ -275,7 +277,7 @@ fn local_knot_window(degree: usize, knots: &[f64], mults: &[i32], at: usize) -> 
     window
 }
 
-/// OCCT `BSplCLib::AntiBoorScheme` (non-periodic) over homogeneous poles:
+/// The reference's anti-Boor scheme (non-periodic) over homogeneous poles:
 /// the reverted Boor cascades whose meeting-point deviations gate the
 /// removal. `poles` is the strided window (2*degree+1 slots); `knots` the
 /// local 2*degree window. Returns false when any deviation exceeds the
@@ -305,8 +307,8 @@ fn anti_boor_scheme(
             let y = 1.0 - x;
             poles[at + 1] = (poles[at] - x * poles[at - 1]) / y;
         }
-        // Second cascade, right to left over half the window (the OCCT
-        // overflow guard), checking each meeting point.
+        // Second cascade, right to left over half the window (the
+        // reference's overflow guard), checking each meeting point.
         let half_length = (length - 1 + step) / 2;
         let mut at = depth + 2 * (length - 1 - step) + 2;
         let mut i = length - 1;
@@ -325,7 +327,7 @@ fn anti_boor_scheme(
     true
 }
 
-/// OCCT `BSplCLib::RemoveKnot` (non-periodic): reduce the multiplicity of
+/// The reference's knot removal (non-periodic): reduce the multiplicity of
 /// the compact knot `occt_index` (1-BASED, the corpus command's units) to
 /// `mult`, rejecting when the anti-Boor deviation exceeds `tolerance`.
 /// Returns the refined curve, or `None` when the removal is rejected or
@@ -355,7 +357,8 @@ pub fn remove_knot(
     let length = degree - mult as usize;
 
     // The strided anti-Boor window: the `length + depth + 1` poles from
-    // OCCT PoleIndex(Degree, TheIndex - 1) + Mult on.
+    // the reference's pole index of the slot before `the_index`, offset by
+    // `mult`.
     let mut consumed = 0i32;
     for &m in &mults[..the_index] {
         consumed += m;
@@ -366,7 +369,8 @@ pub fn remove_knot(
         window[boor_index(i as i32, length as i32, depth as i32)] = poles[start_pole + i];
     }
 
-    // OCCT builds both windows and splices: build #1 at TheIndex - 1, build
+    // The reference builds both windows and splices: build #1 at
+    // TheIndex - 1, build
     // #2 at TheIndex, then the first `mult` entries of build #1 drop and
     // build #2 splices from slot `degree - mult` on.
     let mut local = local_knot_window(degree, knots, mults, the_index - 1);
@@ -380,7 +384,7 @@ pub fn remove_knot(
         return None;
     }
 
-    // Reassemble (OCCT L2452-L2462): the unmodified poles through the
+    // Reassemble: the unmodified poles through the
     // window head (index_pole + 1 of them), the re-blended middle from the
     // depth-0 slots, and the unmodified tail after the window.
     let mut out = Vec::with_capacity(poles.len() - depth);
@@ -495,7 +499,7 @@ mod tests {
     }
 
     /// The removal of a freshly inserted knot restores the original curve;
-    /// the corner-knot removal follows the local DRAWEXE-8.0.2 ground truth.
+    /// the corner-knot removal follows the local reference ground truth.
     #[test]
     fn remove_matches_drawexe_and_inverts_insert() {
         let knots = vec![0.0, 1.0, 2.0, 3.0, 4.0];
@@ -521,7 +525,7 @@ mod tests {
         // Guards: the clamped end knots are refused.
         assert!(remove_knot(1, 0, 3, &refined, &rk, &rm, 1e-9).is_none());
         assert!(remove_knot(6, 0, 3, &refined, &rk, &rm, 1e-9).is_none());
-        // DRAWEXE-8.0.2 ground truth: removing the corner knot (compact 2,
+        // Reference ground truth: removing the corner knot (compact 2,
         // value 1) is refused at tol 0.5 (the anti-Boor deviation is 1.0)
         // and accepted at 100 with exactly the dumped poles.
         assert!(remove_knot(2, 0, 3, &poles, &knots, &mults, 0.5).is_none());

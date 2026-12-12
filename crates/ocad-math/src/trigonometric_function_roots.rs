@@ -1,14 +1,13 @@
-//! Roots of `A·cos²x + 2B·cos x·sin x + C·cos x + D·sin x + E = 0`
-//! (`math_TrigonometricFunctionRoots.cxx` L75-L551): closed-form handling of
-//! the low-degree cases, otherwise the `tan(x/2)` substitution reduces the
-//! equation to a quartic; every candidate angle is then Newton-refined on
-//! the original trig form (`math_NewtonFunctionRoot`) and the `x = π` family
-//! is checked separately.
+//! Roots of `A·cos²x + 2B·cos x·sin x + C·cos x + D·sin x + E = 0`:
+//! closed-form handling of the low-degree cases, otherwise the `tan(x/2)`
+//! substitution reduces the equation to a quartic; every candidate angle is
+//! then Newton-refined on the original trig form and the `x = π` family is
+//! checked separately. Provenance: docs/tech-selection.md.
 
 use crate::deterministic::{acos, asin, atan, cos, sin};
 use crate::direct_polynomial_roots::DirectPolynomialRoots;
 
-/// `math_TrigonometricEquationFunction.hxx` — the trig form plus its
+/// The reference's trig equation function — the trig form plus its
 /// derivative, evaluated together.
 fn trig_values(a: f64, b: f64, c: f64, d: f64, e: f64, x: f64) -> (f64, f64) {
     let cn = cos(x);
@@ -21,10 +20,10 @@ fn trig_values(a: f64, b: f64, c: f64, d: f64, e: f64, x: f64) -> (f64, f64) {
     (f, dv)
 }
 
-/// `math_NewtonFunctionRoot.cxx` L120-L152 — plain Newton with the
-/// best-so-far guard (the result is the iterate with the smallest |F|, which
-/// may be the initial guess); the ocad callers need no finite window, so the
-/// bounds stay at ±infinity as in the unbounded OCCT constructor.
+/// Plain Newton with the best-so-far guard (the result is the iterate with
+/// the smallest |F|, which may be the initial guess); the ocad callers need
+/// no finite window, so the bounds stay at ±infinity as in the reference's
+/// unbounded constructor.
 #[allow(clippy::too_many_arguments)]
 fn newton_root(
     a: f64,
@@ -86,7 +85,7 @@ impl TrigonometricFunctionRoots {
             infinite: false,
         };
 
-        // Window normalization (L96-L123).
+        // Window normalization.
         let (my_borne_inf, delta, modulo) = if inf_bound <= f64::MIN && sup_bound >= f64::MAX {
             (0.0, depi, 0.0)
         } else if sup_bound >= f64::MAX {
@@ -100,7 +99,7 @@ impl TrigonometricFunctionRoots {
         };
         let epsilon_delta = f64::EPSILON * delta.abs();
 
-        // L125-L237: the A = B = 0 reductions.
+        // The A = B = 0 reductions.
         if a.abs() <= EPS && b.abs() <= EPS {
             if c.abs() <= EPS {
                 if d.abs() <= EPS {
@@ -109,7 +108,7 @@ impl TrigonometricFunctionRoots {
                     }
                     return out;
                 }
-                // d·sin(x) + e = 0 (L144-L173)
+                // d·sin(x) + e = 0
                 let aa = -e / d;
                 if aa.abs() > 1.0 {
                     return out;
@@ -128,7 +127,7 @@ impl TrigonometricFunctionRoots {
                 }
                 return out;
             } else if d.abs() <= EPS {
-                // c·cos(x) + e = 0 (L175-L207)
+                // c·cos(x) + e = 0
                 let aa = -e / c;
                 if aa.abs() > 1.0 {
                     return out;
@@ -147,8 +146,8 @@ impl TrigonometricFunctionRoots {
                 }
                 return out;
             }
-            // Second degree in tan(x/2): (E-C)·t² + 2D·t + (E+C) = 0
-            // (L209-L236); the roots feed the shared tan-half-angle tail.
+            // Second degree in tan(x/2): (E-C)·t² + 2D·t + (E+C) = 0;
+            // the roots feed the shared tan-half-angle tail.
             let resol = DirectPolynomialRoots::quadratic(e - c, 2.0 * d, e + c);
             if !resol.is_done() {
                 out.done = false;
@@ -177,7 +176,7 @@ impl TrigonometricFunctionRoots {
             );
         }
 
-        // L241-L354: two additional analytical cases with A = E = 0.
+        // Two additional analytical cases with A = E = 0.
         if a.abs() <= EPS && e.abs() <= EPS && (c.abs() <= EPS || d.abs() <= EPS) {
             let mut candidates: Vec<f64> = Vec::new();
             if c.abs() <= EPS {
@@ -237,8 +236,9 @@ impl TrigonometricFunctionRoots {
             return out;
         }
 
-        // Equation du 4 ieme degre (L356-L434): the tan(x/2) quartic, with a
-        // retry-by-rescaling when a near-double is not a genuine double root.
+        // Fourth-degree equation (the reference keeps this stage under a
+        // French comment): the tan(x/2) quartic, with a retry-by-rescaling
+        // when a near-double is not a genuine double root.
         let mut ko = [
             a - c + e,
             2.0 * d - 4.0 * b,
@@ -313,12 +313,12 @@ impl TrigonometricFunctionRoots {
         &self.roots
     }
 
-    /// OCCT `Value(i)` — the 1-based read the callers use.
+    /// The reference's `Value(i)` — the 1-based read the callers use.
     pub fn value(&self, index: usize) -> f64 {
         self.roots[index - 1]
     }
 
-    /// The shared tail (L437-L550): map each candidate `t = tan(x/2)` root to
+    /// The shared tail: map each candidate `t = tan(x/2)` root to
     /// its angle, filter to the window, Newton-refine, insert ascending, then
     /// run the `x = π` special case.
     #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
@@ -366,7 +366,8 @@ impl TrigonometricFunctionRoots {
                 }
             }
         }
-        // Cas particulier de PI (L505-L550).
+        // Special case of π (the reference keeps this stage under a French
+        // comment).
         if sol.len() < 4 {
             let start_index = sol.len() + 1;
             'outer: for sol_it in start_index..=4 {
@@ -443,9 +444,9 @@ mod tests {
     #[test]
     fn unit_circle_zero_emits_double_roots() {
         // cos²+sin²-1 = 0 identically: the tan(x/2) quartic degenerates to
-        // z=0, so OCCT emits [0, 0, π, π] (double roots) and leaves
+        // z=0, so the reference emits [0, 0, π, π] (double roots) and leaves
         // `infinite` false — the CALLER dedups the coincident intersection
-        // points (Traitement_Points_Confondus).
+        // points.
         let r = TrigonometricFunctionRoots::new(1.0, 0.0, 0.0, 0.0, -1.0, 0.0, TAU);
         assert!(!r.infinite_roots(), "{r:?}");
         let roots = r.roots();

@@ -1,4 +1,4 @@
-//! Corpus-anchor unit tests: the geometry grid's DRAWEXE-verified chains,
+//! Corpus-anchor unit tests: the geometry grid's reference-verified chains,
 //! replayed in-process (no tclsh) as fast regressions. Each test cites its
 //! OCCT corpus case and the ground-truth number the DRAW harness accepts.
 
@@ -36,8 +36,8 @@ mod corpus_anchors {
 
     /// circle B1 (tests/geometry/circle/B1): circle r=20 -> offset +10 ->
     /// 2dlmirror across the y axis -> 62.83185307179586. The mirror flips
-    /// the offset side (offsetValue *= |scale|, Geom2d_OffsetCurve.cxx
-    /// L414-L419).
+    /// the offset side (offsetValue *= |scale| per the reference offset
+    /// curve).
     #[test]
     fn circle_b1_offset_mirror_chain() {
         let mut s = Session::new();
@@ -57,7 +57,7 @@ mod corpus_anchors {
     }
 
     /// circle B9: trim [pi, pi/2] crosses the seam FORWARD on a periodic
-    /// basis (OCCT SetTrim L114-L124) — 3/4 turn = 30*pi.
+    /// basis (the reference trim) — 3/4 turn = 30*pi.
     #[test]
     fn circle_b9_seam_crossing_trim() {
         let mut s = Session::new();
@@ -174,8 +174,8 @@ mod corpus_anchors {
     // ------------------------------------------------------------------
     // The circ2d3Tan grid (tests/geometry/circ2d3Tan): one anchor per
     // constructor combination plus the three no-solution cases. Each cites
-    // its corpus case; the ground-truth lengths are the DRAWEXE-8.0.2
-    // values the corpus checklength legs carry.
+    // its corpus case; the ground-truth lengths are the 8.0.2
+    // reference-interpreter values the corpus checklength legs carry.
     // ------------------------------------------------------------------
 
     fn len_of_solution(session: &mut Session, name: &str) -> f64 {
@@ -297,8 +297,8 @@ mod corpus_anchors {
         }
     }
 
-    /// CircleCirclePoint_13: the near-duplicate pair the DRAWEXE-8.0.2
-    /// binary keeps (centers 3.6e-15 apart; radii equal to the last ulp).
+    /// CircleCirclePoint_13: the near-duplicate pair the 8.0.2 reference
+    /// interpreter keeps (centers 3.6e-15 apart; radii equal to the last ulp).
     #[test]
     fn circ2d3tan_ccp_13() {
         let mut s = Session::new();
@@ -633,7 +633,7 @@ mod corpus_anchors {
     }
 
     /// project/A1 (pro5075 curve1 onto the trimmed cylinder): checklength
-    /// -l 0.062450996195736283 (1% bar; DRAWEXE-8.0.2 answers
+    /// -l 0.062450996195736283 (1% bar; the 8.0.2 reference answers
     /// 0.0624698...). The pcurve is the interpolated analytic projection.
     #[test]
     fn project_a1_cylinder_pcurve_length() {
@@ -700,7 +700,7 @@ mod corpus_anchors {
 
     /// revsurf/A1 end to end: restore the BSpline basis, revolve it around
     /// (1,0,0)+(0,0,1), svalue the axis-degenerate first row, mkface and
-    /// checkprops -s 13.8136 (the DRAWEXE mass).
+    /// checkprops -s 13.8136 (the reference mass).
     #[test]
     fn revsurf_a1_chain_matches_the_drawexe_mass() {
         const BASE: &str = "7 0 0  5 6 2  -1 0 0  -0.6 6.21724893790088e-17 0.56  -0.0894736842105263 -5.55111512312578e-17 -0.5  0.473684210526316 -3.38910186464521e-17 -0.305263157894737  0.752631578947368 -1.92828209540159e-17 -0.173684210526316  1 0 0 \n -1 6 1 6";
@@ -751,12 +751,12 @@ mod corpus_anchors {
         assert!((value - 13.8136).abs() < 13.8136 * 0.01, "mass {value}");
     }
 
-    /// iso/A1-A4's own chain (the DRAWEXE pole dumps anchor every step):
+    /// iso/A1-A4's own chain (the reference pole dumps anchor every step):
     /// plane -> trim [0,1]^2 -> convert (bilinear corners) -> incudeg/
     /// incvdeg 3 (the (i-1)/3 tensor elevation) -> movep 2 2 (0,0,1) ->
     /// nbiso (viewer) -> offset 0.3 -> viso 0.2 -> length
     /// 1.3447354805936929 (1% bar; the true integral answers
-    /// 1.3447354548, DRAWEXE's AdvApprox 1.3447354806).
+    /// 1.3447354548, the reference's approximation 1.3447354806).
     #[test]
     fn iso_a1_chain_offset_viso_length() {
         let mut s = Session::new();
@@ -765,7 +765,7 @@ mod corpus_anchors {
         call(&mut s, crate::convert::convert, &["p", "p"]);
         call(&mut s, crate::surfaces::incudeg, &["p", "3"]);
         call(&mut s, crate::surfaces::incvdeg, &["p", "3"]);
-        // The DRAWEXE pole layout after the elevations: pole (i,j) at
+        // The reference pole layout after the elevations: pole (i,j) at
         // ((i-1)/3, (j-1)/3, 0).
         let key = s.resolve_name("p");
         let Some(crate::session::Var::Surface(carrier)) = s.vars.get(&key) else {
@@ -842,7 +842,7 @@ mod corpus_anchors {
         assert_eq!(s.point2d("ext_1"), Some(nalgebra::Point2::new(0.0, 0.0001)));
     }
 
-    /// law/A1's chain: the DRAWEXE-anchored pole move in law::tests rides
+    /// law/A1's chain: the reference-anchored pole move in law::tests rides
     /// the shared MovePointAndTangent; here the case-level length anchor:
     /// 50 tangent-fixed value steps land the checklength
     /// 3.3374712943009293 (1% bar).

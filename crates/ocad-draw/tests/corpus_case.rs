@@ -1,7 +1,7 @@
 //! Corpus cases carried by `cargo test` (the rcad-draw corpus runner
 //! pattern): original OCCT corpus files, run UNCHANGED through a real tclsh
-//! plus OCCT's own CheckCommands.tcl, judged by the same bad-word rules the
-//! `TestCommands.tcl::_check_log` proc applies.
+//! plus the reference check library, judged by the same bad-word rules the
+//! reference log checker applies.
 //!
 //! Env:
 //!
@@ -27,7 +27,7 @@ struct Rule {
 /// The bad-word rules of one grid: `<grid>/parse.rules`, then
 /// `<group>/parse.rules`, then `<tests>/parse.rules`, in that order — OCCT
 /// scans them in this order and stops at the FIRST match, so the grid file
-/// overrides its parents (TestCommands.tcl L1448-L1465).
+/// overrides its parents (the reference rule-scan order).
 struct RuleSet {
     rules: Vec<Rule>,
 }
@@ -90,7 +90,7 @@ fn blocking_command(report: &ocad_draw::RunReport) -> Option<String> {
         })
 }
 
-/// Mirrors `TestCommands.tcl::_check_log` (L1440-L1610): TODO / REQUIRED
+/// Mirrors the reference log checker: TODO / REQUIRED
 /// markers, then the per-grid bad-word rules, then the completion and
 /// required-pattern checks. Statuses other than FAILED/SKIPPED (OK,
 /// "BAD (known problem)", IMPROVEMENT) count as acceptance here.
@@ -109,14 +109,14 @@ fn classify(report: &ocad_draw::RunReport, rules: &RuleSet) -> Verdict {
         .map(|l| l.to_string())
         .collect();
 
-    // L1472-1509: the TODO / REQUIRED markers. A TODO line names the
+    // The TODO / REQUIRED markers. A TODO line names the
     // platform it applies to; `All` covers every host. Marker lines
     // themselves are not scanned against the bad-word rules.
     let todo_re = regex::Regex::new(r"(?i)^\s*TODO\s+([^:]*):(.*)$").expect("TODO regexp");
     let required_re =
         regex::Regex::new(r"(?i)^\s*REQUIRED\s+([^:]*):\s*(.*)$").expect("REQUIRED regexp");
-    // OCCT L1478-1479: the platform gate — `\mAll\M` (a word) or the word of
-    // checkplatform (CheckCommands.tcl L1102-1122: $tcl_platform(os)).
+    // Reference: the platform gate — `\mAll\M` (a word) or the word of
+    // checkplatform (the current platform comes from $tcl_platform(os)).
     let current_platform = if cfg!(target_os = "windows") {
         "Windows"
     } else if cfg!(target_os = "macos") {
@@ -128,11 +128,11 @@ fn classify(report: &ocad_draw::RunReport, rules: &RuleSet) -> Verdict {
         .expect("platform regexp");
     let applies = |platforms: &str| platform_re.is_match(platforms);
     let mut todos: Vec<regex::Regex> = Vec::new();
-    // OCCT L1484-1486: a TODO whose platforms field carries `?` marks an
+    // Reference: a TODO whose platforms field carries `?` marks an
     // unstable case — the absence of its problem below is NOT an
     // improvement.
     let mut todos_unstable: Vec<bool> = Vec::new();
-    // OCCT L1489-1492: `TODO ...: TEST INCOMPLETE` marks an intentionally
+    // Reference: `TODO ...: TEST INCOMPLETE` marks an intentionally
     // non-completing case.
     let mut todo_incomplete: Option<usize> = None;
     let mut requs: Vec<regex::Regex> = Vec::new();
@@ -144,7 +144,7 @@ fn classify(report: &ocad_draw::RunReport, rules: &RuleSet) -> Verdict {
             if !applies(platforms) {
                 continue;
             }
-            // L1484-1486 / L1489-1492: the unstable `?` mark and the TEST
+            // Reference: the unstable `?` mark and the TEST
             // INCOMPLETE special case bookkeep alongside the pattern push.
             let pattern = caps
                 .get(2)
@@ -173,7 +173,7 @@ fn classify(report: &ocad_draw::RunReport, rules: &RuleSet) -> Verdict {
         }
     }
 
-    // L1511-1570: the line scan. REQUIRED hits short-circuit the bad words;
+    // The line scan. REQUIRED hits short-circuit the bad words;
     // a bad-word hit that matches a TODO pattern is a known problem,
     // otherwise it sets the status from the first matching rule.
     let mut status = String::new();
@@ -208,7 +208,7 @@ fn classify(report: &ocad_draw::RunReport, rules: &RuleSet) -> Verdict {
         }
     }
 
-    // OCCT L1561-1569: absence of TEST COMPLETED — a declared
+    // Reference: absence of TEST COMPLETED — a declared
     // `TODO ...: TEST INCOMPLETE` counts as the known problem instead.
     if status.is_empty() && !log.iter().any(|l| l.contains("TEST COMPLETED")) {
         if let Some(k) = todo_incomplete {
@@ -217,7 +217,7 @@ fn classify(report: &ocad_draw::RunReport, rules: &RuleSet) -> Verdict {
             status = "FAILED (no final message is found)".to_string();
         }
     }
-    // OCCT L1571-1581: a REQUIRED statement whose pattern never appeared.
+    // Reference: a REQUIRED statement whose pattern never appeared.
     if status.is_empty() {
         for (k, _) in requs.iter().enumerate() {
             if requ_hits[k] == 0 {
@@ -226,7 +226,7 @@ fn classify(report: &ocad_draw::RunReport, rules: &RuleSet) -> Verdict {
             }
         }
     }
-    // OCCT L1582-1597: a declared STABLE TODO whose problem did not fire is
+    // Reference: a declared STABLE TODO whose problem did not fire is
     // an improvement note; `?`-unstable TODOs are exempt.
     if status.is_empty() {
         for (k, unstable) in todos_unstable.iter().enumerate() {
@@ -239,7 +239,7 @@ fn classify(report: &ocad_draw::RunReport, rules: &RuleSet) -> Verdict {
             }
         }
     }
-    // OCCT L1599-1602: reported as a known problem when a declared TODO
+    // Reference: reported as a known problem when a declared TODO
     // fired.
     if status.is_empty() && todo_hits.iter().any(|&n| n > 0) {
         status = "BAD (known problem)".to_string();
@@ -255,8 +255,8 @@ fn classify(report: &ocad_draw::RunReport, rules: &RuleSet) -> Verdict {
 }
 
 /// Enumerates the cases under `group/grid` (skipping the `begin`/`end`
-/// scaffolding and non-case files). OCCT `TestCommands.tcl` L492-L498: a
-/// grid that carries a `cases.list` redirects its case directory.
+/// scaffolding and non-case files). Reference: a grid that carries a
+/// `cases.list` redirects its case directory.
 fn list_cases(root: &Path, group: &str, grid: &str) -> Vec<String> {
     let dir = root.join(group).join(grid);
     let mut base = dir.clone();

@@ -41,4 +41,10 @@ Working conventions for AI agents in this repository. What the project builds, a
 - If no reference exists for a decision, say so explicitly in `docs/tech-selection.md` or an ADR, together with what was surveyed before choosing.
 - Investigation output is an artifact, not a chat log. Non-obvious operational knowledge uncovered while working — invocation recipes, environment setup, tool quirks, corpus failure modes — is encoded into an xtask subcommand or recorded in `docs/tech-selection.md` within the same session, so nobody re-derives it later. Standing example: the OCCT DRAWEXE invocation knowledge (resource environment variables, `stepread` argument semantics, output capture under `-f`) lives in `cargo xtask audit-step`, not in a conversation.
 
+## 7. No OCCT names in code
+
+- OCCT class names (`gp_*`, `BOPAlgo*`, `BRep*`, `TopoDS*`, `IntPatch`, `math_*`, ...), OCCT source file names (`*.cxx`, `*.hxx`, `*.tcl`), and OCCT test-harness proc or command-library names never appear in ocad identifiers, code, or comments — including doc comments published on docs.rs. When a mechanism follows the reference sources, refer to "the reference" in the abstract and record the exact class/file/line provenance in `docs/tech-selection.md` (or an ADR) instead; rule 6's recording duty is fulfilled there, not in code.
+- Exempt are the external interface literals the runtime must spell to talk to OCCT: the interpreter executable name, its resource environment variables (`CASROOT`, `CSF_*`), and corpus data schema files (`parse.rules`, `cases.list`, `grids.list`). They stay in string literals and invocation recipes, never as provenance citations in comments.
+- `docs/` planning documents and `temp/` handoff notes are internal; the ban applies to shipped code and its comments only.
+
 

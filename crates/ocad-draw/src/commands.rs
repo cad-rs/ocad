@@ -6,7 +6,8 @@
 //! Handlers receive the argument vector WITHOUT the command word (so
 //! `args[0]` is OCCT's `a[1]`) and return the Tcl result text. An
 //! `Err(String)` is the DRAW failure path (`return 1`), which the prelude
-//! raises as a Tcl error so `catch` behaves as it does under DRAWEXE.
+//! raises as a Tcl error so `catch` behaves as it does under the reference
+//! interpreter.
 
 use nalgebra::Point3;
 use ocad_brep::{Body, Curve3, Surface};
@@ -17,8 +18,8 @@ use crate::bodies::{box_body, t};
 use crate::session::{Session, try_real};
 
 // ---------------------------------------------------------------------------
-// box — OCCT src/Draw/TKTopTest/BRepTest/BRepTest_PrimitiveCommands.cxx
-// L38-L186, the numeric forms plus the 0031336 zero-extent previews.
+// box — the reference primitive commands: the numeric forms plus the
+// 0031336 zero-extent previews.
 // ---------------------------------------------------------------------------
 
 pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String> {
@@ -27,10 +28,10 @@ pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String>
     }
     let name = &args[0];
 
-    // OCCT L50-L126: the flag scan (-min/-max/-size triples, the preview
+    // Reference: the flag scan (-min/-max/-size triples, the preview
     // toggle) around the consecutive numeric forms (exactly 6 = origin +
     // sizes, exactly 3 = sizes at the origin). The preview form builds the
-    // same complete box (OCCT 0031336 made BRepPreviewAPI_MakeBox produce
+    // same complete box (OCCT 0031336 made the preview builder produce
     // a full planar box, which is what the preview grid's checknbshapes
     // asserts on).
     let mut origin = [0.0f64; 3];
@@ -99,8 +100,8 @@ pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String>
     let _ = numeric_origin;
     // OCCT 0031336: a `-preview` box with zero extents creates the
     // lower-dimension shape the extents span — all zero: a vertex; one
-    // extent: an edge; two: a planar rectangle. The DRAWEXE ground truth
-    // stores the drawable (isdraw = 1) with the reduced shape.
+    // extent: an edge; two: a planar rectangle. The reference interpreter's
+    // ground truth stores the drawable (isdraw = 1) with the reduced shape.
     let zero_count = sizes.iter().filter(|&&s| s <= 0.0).count();
     if zero_count > 0 {
         if !preview_flag {
@@ -126,8 +127,7 @@ pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String>
 }
 
 // ---------------------------------------------------------------------------
-// dset — OCCT src/Draw/TKDraw/Draw/Draw_VariableCommands.cxx L575-L594 (`set`,
-// registered as "dset" at L1440)
+// dset — the reference variable commands (`set`, registered as "dset")
 // ---------------------------------------------------------------------------
 
 /// `Draw::Set(name, value)` stores a `Draw_Number`; the Tcl variable itself
@@ -152,7 +152,7 @@ pub fn dset(session: &mut Session, args: &[String]) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// dval — OCCT src/Draw/TKDraw/Draw/Draw_VariableCommands.cxx L444-L455
+// dval — the reference variable commands
 // ---------------------------------------------------------------------------
 
 /// DRAW scripts read a numeric variable back by NAME (`[dval x1]`), because
@@ -168,7 +168,7 @@ pub fn dval(session: &mut Session, args: &[String]) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// isdraw — OCCT src/Draw/TKDraw/Draw/Draw_VariableCommands.cxx L636-L652
+// isdraw — the reference variable commands
 // ---------------------------------------------------------------------------
 
 /// `Draw::Get(name)` returns a drawable for every DBRep entry and for the
@@ -182,7 +182,7 @@ pub fn isdraw(session: &mut Session, args: &[String]) -> Result<String, String> 
 }
 
 // ---------------------------------------------------------------------------
-// protect / isprot — Draw_VariableCommands.cxx L380-L397 / L656-L675 (the
+// protect / isprot — the reference variable commands (the
 // corpus begin scripts mark `SCALE`; the unset path consults the mark)
 // ---------------------------------------------------------------------------
 
@@ -213,7 +213,7 @@ pub fn isprot(session: &mut Session, args: &[String]) -> Result<String, String> 
 }
 
 // ---------------------------------------------------------------------------
-// copy / renamevar — Draw_VariableCommands.cxx L521-L553 (one handler; the
+// copy / renamevar — the reference variable commands (one handler; the
 // prelude's `Rename` bind mirrors the Tcl side BEFORE the RPC, so both
 // words see the source names while they still resolve)
 // ---------------------------------------------------------------------------
@@ -258,8 +258,8 @@ fn move_family(session: &mut Session, args: &[String], mode: MoveMode) -> Result
 // ---------------------------------------------------------------------------
 
 /// OCCT DRAW registers these as pure display or session-environment commands
-/// (the corpus `checkview` legs reach `smallview`/`fit`/... through OCCT's
-/// own StandardViews.tcl procs). They have no kernel effect, so the runtime
+/// (the corpus `checkview` legs reach `smallview`/`fit`/... through the
+/// reference viewer procs). They have no kernel effect, so the runtime
 /// accepts them as no-ops: a corpus case's display calls exercise the
 /// geometry instead of aborting the run on an unimplemented viewer. No
 /// value is ever invented.
@@ -268,9 +268,9 @@ pub fn noop(_session: &mut Session, _args: &[String]) -> Result<String, String> 
 }
 
 /// `checkview` with no viewer: the screenshot arm errors with OCCT's own
-/// headless text (DRAWEXE-8.0.2 without a display: "View 1 doesn't
-/// exists!"), so viewer-dependent cases classify as environment-skipped
-/// instead of silently passing or failing.
+/// headless text (the 8.0.2 reference interpreter without a display: "View
+/// 1 doesn't exists!"), so viewer-dependent cases classify as
+/// environment-skipped instead of silently passing or failing.
 pub fn checkview_headless(_session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.iter().any(|a| a == "-screenshot") {
         return Err("View 1 doesn't exists!".to_string());
@@ -279,14 +279,14 @@ pub fn checkview_headless(_session: &mut Session, args: &[String]) -> Result<Str
 }
 
 // ---------------------------------------------------------------------------
-// nbshapes — OCCT src/Draw/TKDraw/DBRep/DBRep.cxx L1020-L1057
+// nbshapes — the reference shape-census implementation
 // ---------------------------------------------------------------------------
 
 pub fn nbshapes(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.is_empty() {
         return Err("nbshapes: no shape name given".to_string());
     }
-    // L1031: the trailing "-t" selects the located-occurrence census; ocad
+    // The trailing "-t" selects the located-occurrence census; ocad
     // bodies carry no locations, so both keys count the same and the flag
     // only needs to be accepted.
     let mut out = String::new();
@@ -324,7 +324,7 @@ pub fn extent_counts(body: &Body) -> [usize; 8] {
     ]
 }
 
-/// OCCT `DBRep::DumpExtent` (DBRep.cxx L986-L1014) line format.
+/// The reference `DumpExtent` line format.
 pub fn push_extent(out: &mut String, counts: &[usize; 8]) {
     const NAMES: [&str; 8] = [
         " VERTEX    : ",
@@ -560,8 +560,8 @@ mod tests {
     }
 
     /// OCCT 0031336 previews: zero extents create the matching
-    /// lower-dimension shape (DRAWEXE ground truth: isdraw = 1 with the
-    /// reduced census).
+    /// lower-dimension shape (the reference interpreter's ground truth:
+    /// isdraw = 1 with the reduced census).
     #[test]
     fn box_preview_zero_extents_stores_a_vertex() {
         let mut s = Session::new();
@@ -632,7 +632,7 @@ mod tests {
     }
 
     /// Without `-preview` a zero extent stays a hard error (the full-solid
-    /// contract refuses it), DRAWEXE parity.
+    /// contract refuses it), reference parity.
     #[test]
     fn box_without_preview_refuses_zero_extents() {
         let mut s = Session::new();

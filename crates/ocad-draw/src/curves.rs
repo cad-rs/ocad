@@ -1,9 +1,9 @@
-//! The DRAW curve-carrier commands (`GeomliteTest_CurveCommands.cxx` and
-//! `GeometryTest_CurveCommands.cxx` analysis group): `point`, the
+//! The DRAW curve-carrier commands (the reference's curve command library
+//! and its analysis group): `point`, the
 //! `anacurve` family (`line` / `circle`; the conic arms land with the
 //! kernel conic slice), and the analysis commands (`length` / `cvalue` /
-//! `2dcvalue` / `coord`). 1:1 in arity and output format so OCCT's check
-//! procs parse it.
+//! `2dcvalue` / `coord`). 1:1 in arity and output format so the reference's
+//! check procs parse it.
 
 use nalgebra::{Matrix3, Point2, Point3, Vector2, Vector3};
 
@@ -14,11 +14,11 @@ use crate::props::occt_double_17;
 use crate::session::{Session, Var, real};
 
 // ---------------------------------------------------------------------------
-// point — GeomliteTest_CurveCommands.cxx L1401-L1419
+// point — the reference's curve constructor
 // ---------------------------------------------------------------------------
 
-/// OCCT `point name x y [z]`: three coordinates build a `gp_Pnt`, two a
-/// `gp_Pnt2d`. Both go to `DrawTrSurf::Set`.
+/// The reference `point name x y [z]`: three coordinates build a 3D point,
+/// two a 2D point. Both go to the point setters.
 pub fn point(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 3 {
         return Err("Syntax error".to_string());
@@ -39,8 +39,8 @@ pub fn point(session: &mut Session, args: &[String]) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// anacurve — GeomliteTest_CurveCommands.cxx L132-L347 (line / circle arms;
-// the conic arms land with the kernel conic slice)
+// anacurve — the reference's analytic-curve command group (line / circle
+// arms; the conic arms land with the kernel conic slice)
 // ---------------------------------------------------------------------------
 
 /// OCCT `line name x y dx dy` (2D, n=6) / `line name x y z dx dy dz` (3D,
@@ -133,16 +133,17 @@ pub fn circle(session: &mut Session, args: &[String]) -> Result<String, String> 
     Ok(String::new())
 }
 
-/// `gp_Ax2(p, N)` semantics: the circle's in-plane frame derives X from the
-/// default reference direction (`(DZ x N) x N`, DX when N is along Z), Y
-/// closes the frame.
+/// The reference's in-plane frame semantics: the circle's frame derives X
+/// from the default reference direction (`(Z x N) x N`, X when N is along
+/// Z), Y closes the frame.
 fn circle_at(center: Point3<f64>, normal: Vector3<f64>, radius: f64) -> Result<Circle3, String> {
     let x = default_x_dir(normal);
     let y = normal.cross(&x);
     Circle3::try_new(center, x, y, radius).map_err(|e| format!("{e:?}"))
 }
 
-/// `gp_Ax2::gp_Ax2(P, V)`'s default X direction (`gp_Dir::CrossCrossed`).
+/// The default X direction of the reference's point+normal frame (the
+/// cross-crossed product).
 fn default_x_dir(normal: Vector3<f64>) -> Vector3<f64> {
     let cross = Vector3::z().cross(&normal);
     if cross.norm() < 1e-12 {
@@ -161,10 +162,10 @@ fn triple3(session: &mut Session, args: &[String], at: usize) -> Result<Vector3<
 }
 
 // ---------------------------------------------------------------------------
-// length — GeomliteTest_CurveCommands.cxx L2301-L2333
+// length — the reference's curve command library
 // ---------------------------------------------------------------------------
 
-/// OCCT `length curve [Tol]`: `GCPnts_AbscissaPoint::Length` over the
+/// The reference `length curve [Tol]`: arc length over the
 /// natural range, printed as `The length <name> is <L>` (the `%.17g`
 /// form). Analytic carriers integrate exactly; splines integrate per knot
 /// span by composite Simpson (the checklength tolerance is 1e-2 relative).
@@ -266,7 +267,7 @@ fn simpson(f: &dyn Fn(f64) -> f64, a: f64, b: f64, steps: usize) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// cvalue / 2dcvalue — GeomliteTest_CurveCommands.cxx L1188-L1318
+// cvalue / 2dcvalue — the reference's curve command library
 // ---------------------------------------------------------------------------
 
 /// OCCT `cvalue curve U x y z [d1x d1y d1z] [d2x d2y d2z] [point]`.
@@ -351,7 +352,7 @@ pub fn value2d(session: &mut Session, args: &[String]) -> Result<String, String>
 }
 
 // ---------------------------------------------------------------------------
-// coord — GeomliteTest_CurveCommands.cxx analysis group
+// coord — the reference's curve analysis group
 // ---------------------------------------------------------------------------
 
 /// OCCT `coord pointname x y [z]`: publishes the stored point's coordinates
@@ -379,7 +380,7 @@ pub fn coord(session: &mut Session, args: &[String]) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// translate — DrawTrSurf.cxx L481-L578 (the 3D translate arm)
+// translate — the reference's carrier transforms (the 3D translate arm)
 // ---------------------------------------------------------------------------
 
 /// OCCT `translate name1 [name2 ...] x y z`: translates the named carriers
@@ -420,7 +421,7 @@ pub fn translate(session: &mut Session, args: &[String]) -> Result<String, Strin
 }
 
 // ---------------------------------------------------------------------------
-// trim — GeomliteTest_CurveCommands.cxx L421-L540 (curve arms; the surface
+// trim — the reference's curve command library (curve arms; the surface
 // arms follow with the surface-carrier slice)
 // ---------------------------------------------------------------------------
 
@@ -431,9 +432,9 @@ pub fn translate(session: &mut Session, args: &[String]) -> Result<String, Strin
 pub fn trim(session: &mut Session, args: &[String]) -> Result<String, String> {
     let n = args.len() + 1;
     let name = &args[0];
-    // The surface arm runs FIRST (the OCCT handler tests GS before the
-    // curve handles): `trim name surf u1 u2 v1 v2 [usense vsense]` builds
-    // the Geom_RectangularTrimmedSurface window carrier.
+    // The surface arm runs FIRST (the reference handler tests the surface
+    // handle before the curve handles): `trim name surf u1 u2 v1 v2
+    // [usense vsense]` builds the trimmed-window surface carrier.
     if (n == 7 || n == 8) && session.surface(&args[1]).is_some() {
         let u1 = real(session, &args[2])?;
         let u2 = real(session, &args[3])?;
@@ -479,7 +480,7 @@ pub fn trim(session: &mut Session, args: &[String]) -> Result<String, String> {
             // The basis resolves through the carrier views, so trimming a
             // trimmed carrier re-windows the shared basis curve. The sense
             // flag (0 = reversed) swaps the window onto the reversed
-            // traversal, exactly the OCCT SetTrim U1>U2 -> Reverse contract.
+            // traversal, exactly the reference's swap-ends-reverse contract.
             let (u1, u2, sense) = match n {
                 6 => {
                     let sense = real(session, &args[4])?;
@@ -493,7 +494,7 @@ pub fn trim(session: &mut Session, args: &[String]) -> Result<String, String> {
             };
             if let Some(v) = session.carrier3(basis_name) {
                 let (mut a, mut b) = (u1 + v.shift, u2 + v.shift);
-                // OCCT SetTrim L114-L124: a PERIODIC basis crosses the seam
+                // The reference trim: a PERIODIC basis crosses the seam
                 // FORWARD — u1 wraps into the base period and u2 lifts above
                 // it by whole periods (window [pi, pi/2] measures 3/4 of a
                 // turn, not a quarter). The sense flag never swaps a
@@ -529,8 +530,8 @@ pub fn trim(session: &mut Session, args: &[String]) -> Result<String, String> {
             }
             if let Some(v) = session.carrier2(basis_name) {
                 let (mut a, mut b) = (u1 + v.shift, u2 + v.shift);
-                // Same periodic seam crossing as the 3D arm (OCCT SetTrim
-                // L114-L124): the window runs FORWARD across the seam.
+                // Same periodic seam crossing as the 3D arm (the reference
+                // trim): the window runs FORWARD across the seam.
                 if let Curve2::Circle(_) | Curve2::Ellipse(_) = &v.curve {
                     let tau = std::f64::consts::TAU;
                     a = a.rem_euclid(tau);
@@ -567,7 +568,7 @@ pub fn trim(session: &mut Session, args: &[String]) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// the DrawTrSurf similarity transforms — DrawTrSurf.cxx L481-L578
+// the reference's carrier similarity transforms
 // (translate / rotate / pmirror / lmirror / smirror / pscale)
 // ---------------------------------------------------------------------------
 
@@ -606,8 +607,8 @@ enum TransformKind {
 }
 
 /// A similarity transform: uniform scale times a signed-orthogonal matrix
-/// plus a translation (the whole extent of `gp_Trsf`). Curves and points
-/// carry through it in closed form.
+/// plus a translation (the full extent of the reference transform). Curves
+/// and points carry through it in closed form.
 struct Similarity {
     scale: f64,
     rotation: nalgebra::Matrix3<f64>,
@@ -625,9 +626,9 @@ impl Similarity {
     }
 }
 
-/// The argument scan and per-name application of `DrawTrSurf::transform`
-/// (indices are OCCT `a[i]` with the command word included; `last` walks
-/// down exactly as in the source).
+/// The argument scan and per-name application of the reference's transform
+/// handler (indices are its `a[i]` with the command word included; `last`
+/// walks down exactly as in the source).
 fn carrier_transform(
     kind: TransformKind,
     session: &mut Session,
@@ -696,7 +697,7 @@ fn carrier_transform(
                 return Err("Syntax error".to_string());
             }
             if kind == TransformKind::Lmirror {
-                // gp_Trsf::SetMirror(gp_Ax1) == SetRotation(A1, M_PI).
+                // The reference line-mirror IS a half turn about the axis.
                 let r = *nalgebra::Rotation3::from_axis_angle(
                     &nalgebra::Unit::new_normalize(d),
                     std::f64::consts::PI,
@@ -723,7 +724,8 @@ fn carrier_transform(
         }
     }
 
-    // L559-L574: every name is echoed, transformed when it resolves.
+    // Every name is echoed, transformed when it resolves (the reference's
+    // tail loop).
     let names = &args[0..last];
     let mut out = String::new();
     for name in names {
@@ -793,9 +795,9 @@ fn apply_similarity3(v: &crate::session::Carrier3, t: &Similarity) -> Curve3 {
         Curve3::Parabola(c) => Curve3::Parabola(
             ocad_geom::Parabola3::try_new_with_x(
                 t.apply_point(c.vertex()),
-                // The plane NORMAL is the gp_Ax2 main direction: OCCT's
-                // Ax2 point-mirror reverses vx/vy but keeps the main
-                // direction (gp_Ax2.cxx L83-L90), so it transforms by the
+                // The plane NORMAL is the frame's main direction: the
+                // reference point-mirror reverses vx/vy but keeps the main
+                // direction, so it transforms by the
                 // rotation part alone.
                 t.rotation * c.normal(),
                 t.dir(c.x_dir()),
@@ -804,7 +806,7 @@ fn apply_similarity3(v: &crate::session::Carrier3, t: &Similarity) -> Curve3 {
             .expect("similarity keeps the frame"),
         ),
         // Compound carriers transform recursively; the offset value scales
-        // by |s| WITHOUT flipping sign (Geom2d_OffsetCurve.cxx L414-L419):
+        // by |s| WITHOUT flipping sign (the reference offset behavior):
         // a reflection flips the basis handedness, which turns the same
         // offset value from outer to inner — the corpus's mirror chain
         // relies on exactly that.
@@ -851,15 +853,14 @@ fn apply_similarity3(v: &crate::session::Carrier3, t: &Similarity) -> Curve3 {
 }
 
 // ---------------------------------------------------------------------------
-// dump — GeomTools formats (Draw_VariableCommands.cxx L1434 over
-// GeomTools_CurveSet::Print); `checkdump` regexps the named fields
-// (`Origin :`, `Axis :`, ...) and compares at the case's -eps.
+// dump — the reference's geometry dump formats; `checkdump` regexps the
+// named fields (`Origin :`, `Axis :`, ...) and compares at the case's -eps.
 // ---------------------------------------------------------------------------
 
-/// `dump name1 name2 ...` (Draw_VariableCommands.cxx L495-L515): one
+/// `dump name1 name2 ...`: one
 /// `\n\n*********** Dump of <name> *************\n` block per DRAW variable
 /// that carries a drawable — curves, 2d curves, surfaces and numbers
-/// (`Draw_Number::Dump` streams the raw value at the precision-15 stream);
+/// (numbers stream the raw value at the precision-15 stream);
 /// absent names produce nothing, exactly as the null handle skips.
 pub fn dump(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.is_empty() {
@@ -891,16 +892,16 @@ pub fn dump(session: &mut Session, args: &[String]) -> Result<String, String> {
     Ok(out)
 }
 
-/// The L509-510 dump header (a precision-15 stream).
+/// The dump header (a precision-15 stream).
 fn dump_header(name: &str) -> String {
     format!("\n\n*********** Dump of {name} *************\n")
 }
 
-/// The DrawTrSurf_Surface dump text for the carried kinds.
+/// The surface dump text for the carried kinds.
 fn dump_surface(surf: &crate::session::CarrierSurface) -> String {
     match &surf.surface {
         ocad_brep::Surface::Revolution(s) => {
-            // The DRAWEXE form: axis, then the basis curve body.
+            // The reference form: axis, then the basis curve body.
             format!(
                 "SurfaceOfRevolution\n  Origin    :{}, {}, {} \n  Direction :{}, {}, {} \n  Basis curve : \n{}",
                 crate::props::occt_double_prec(s.origin.x, 15),
@@ -1039,9 +1040,8 @@ fn dump_curve3(curve: &Curve3, v: &crate::session::Carrier3) -> String {
         Curve3::Spline(s) => {
             format!("BSplineCurve degree {}\n", s.degree())
         }
-        // OCCT recursive dump format (GeomTools_CurveSet.cxx L530-L553 /
-        // L561-L588): the restriction parameters ride the window, the
-        // basis curve dump follows.
+        // The reference recursive dump format: the restriction parameters
+        // ride the window, the basis curve dump follows.
         Curve3::Trimmed(t2) => format!(
             "Trimmed curve\nParameters : {} {}\nBasis curve :\n{}",
             crate::props::occt_double_prec(t2.u1, 15),
@@ -1149,7 +1149,7 @@ fn dump_curve2(curve: &Curve2, v: &crate::session::Carrier2) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// reverse — GeomliteTest_CurveCommands.cxx L1087 (carrier in place)
+// reverse — the reference's curve command library (carrier in place)
 // ---------------------------------------------------------------------------
 
 /// OCCT `reverse name1 [name2 ...]`: reverse the carrier's parametrization
@@ -1288,8 +1288,8 @@ pub(crate) fn reverse_spline(s: &ocad_geom::BSplineCurve) -> ocad_geom::BSplineC
 }
 
 // ---------------------------------------------------------------------------
-// anacurve conic arms — GeomliteTest_CurveCommands.cxx (the arity table is
-// each kind's own else-if chain; see the comment on `conic`):
+// anacurve conic arms — the reference's curve command library (the arity
+// table is each kind's own else-if chain; see the comment on `conic`):
 //
 // | kind              | 2d   | 3d-Z | 2d-dir | 3d-N | 3d-N-X |
 // |-------------------|------|------|--------|------|--------|
@@ -1468,7 +1468,8 @@ fn conic2(
 ) -> Result<Curve2, String> {
     use ocad_geom::{Ellipse2, Hyperbola2};
     // The 2d-dir form's vector pair is the X DIRECTION; y closes at +90
-    // degrees (gp_Ax22d(P, V) semantics), so y_dir stays None here.
+    // degrees (the reference's point+direction frame semantics), so y_dir
+    // stays None here.
     let built = match kind {
         ConicKind::Ellipse => Curve2::Ellipse(
             Ellipse2::try_new(
@@ -1511,7 +1512,7 @@ fn conic3(
             let proj = v - n * v.dot(&n);
             proj.normalize()
         }
-        None => ocad_geom::gp_ax2_default_x_dir(n),
+        None => ocad_geom::default_plane_x_dir(n),
     };
     let y = n.cross(&x);
     let built = match kind {
@@ -1527,7 +1528,7 @@ fn conic3(
 }
 
 // ---------------------------------------------------------------------------
-// the DrawTrSurf 2D similarity transforms — DrawTrSurf.cxx L581-L660
+// the reference's 2D carrier similarity transforms
 // (2dtranslate / 2drotate / 2dpmirror / 2dlmirror / 2dpscale)
 // ---------------------------------------------------------------------------
 
@@ -1579,7 +1580,7 @@ impl Similarity2 {
     }
 
     /// Direction transform: the signed orthogonal part `s * R`. A negative
-    /// scale (OCCT's SetMirror / negative SetScale) negates every
+    /// scale (the reference's mirror / negative scaling) negates every
     /// direction, which is what flips the parametrization handedness and
     /// thereby the offset side.
     fn dir(&self, d: Vector2<f64>) -> Vector2<f64> {
@@ -1592,9 +1593,9 @@ fn carrier_transform_2d(
     session: &mut Session,
     args: &[String],
 ) -> Result<String, String> {
-    // Indices below are OCCT `a[i]` with the command word INCLUDED, so
-    // `a[i]` == `args[i - 1]`; `last` walks down from `argc - 1` exactly as
-    // the OCCT 2D handler does (DrawTrSurf.cxx L581-L660).
+    // Indices below are the reference's `a[i]` with the command word
+    // INCLUDED, so `a[i]` == `args[i - 1]`; `last` walks down from
+    // `argc - 1` exactly as the reference 2D handler does.
     let n = args.len() + 1;
     let mut last = n - 1;
     let val =
@@ -1610,7 +1611,6 @@ fn carrier_transform_2d(
     };
     match kind {
         Transform2Kind::Translate => {
-            // L618-L625.
             if last < 3 {
                 return Err("Syntax error".to_string());
             }
@@ -1619,7 +1619,6 @@ fn carrier_transform_2d(
             sim.translation = v.coords;
         }
         Transform2Kind::Rotate => {
-            // L627-L637.
             if last < 4 {
                 return Err("Syntax error".to_string());
             }
@@ -1642,7 +1641,7 @@ fn carrier_transform_2d(
             sim.translation = p.coords;
         }
         Transform2Kind::Lmirror => {
-            // DrawTrSurf.cxx L602-L620: P is the DIRECTION and O the point
+            // The reference reads P as the DIRECTION and O as the point
             // (`2dlmirror name ox oy dx dy` — mirror across the line
             // through O along D).
             if last < 3 {
@@ -1704,7 +1703,7 @@ fn apply_similarity2(v: &crate::session::Carrier2, t: &Similarity2) -> Curve2 {
         // reflection flips the frame handedness, and the offset carrier's
         // normal follows the parametrization side — this is what turns a
         // same-valued offset from outer to inner under the corpus mirror
-        // chains (Geom2d_OffsetCurve.cxx L414-L419 keeps offset*|scale|).
+        // chains (the reference keeps offset*|scale|).
         Curve2::Circle(c) => Curve2::Circle(
             Circle2::try_new(
                 t.apply_point(c.center()),
@@ -1747,7 +1746,7 @@ fn apply_similarity2(v: &crate::session::Carrier2, t: &Similarity2) -> Curve2 {
             .expect("similarity keeps the frame"),
         ),
         // Compound carriers transform recursively; the offset scales by
-        // |s| WITHOUT a sign flip (Geom2d_OffsetCurve.cxx L414-L419): the
+        // |s| WITHOUT a sign flip (the reference offset behavior): the
         // reflection flips the basis handedness, which turns the same
         // offset value from outer to inner — the corpus mirror chain
         // relies on exactly that.
@@ -1793,10 +1792,10 @@ fn apply_similarity2(v: &crate::session::Carrier2, t: &Similarity2) -> Curve2 {
 }
 
 // ---------------------------------------------------------------------------
-// offset — GeomliteTest_SurfaceCommands.cxx L1055-L1105 (`offseting`):
+// offset — the reference's `offseting` group:
 // 2D curve arm, then surface arm, then 3D curve arm with a reference
 // direction. The 2D normal is the CLOCKWISE rotation of the tangent
-// (T.y, -T.x) — outer for a CCW circle (DRAWEXE anchor: r=20 offset +10
+// (T.y, -T.x) — outer for a CCW circle (reference anchor: r=20 offset +10
 // measures 188.49555921538757).
 // ---------------------------------------------------------------------------
 
@@ -1827,12 +1826,13 @@ pub fn offset(session: &mut Session, args: &[String]) -> Result<String, String> 
         );
         return Ok(String::new());
     }
-    // The surface arm sits behind the curve handles in the OCCT lookup
-    // order (offseting L1070-L1104): `offset name surface distance`.
+    // The surface arm sits behind the curve handles in the reference
+    // lookup order (`offset name surface distance`).
     if let Some(mut surf) = session.surface(basis) {
         let basis_surface = match &surf.surface {
             // An offset of a windowed carrier offsets the same surface;
-            // the window rides along (Geom_OffsetSurface Bounds = basis).
+            // the window rides along (the offset surface's bounds are the
+            // basis ones).
             ocad_brep::Surface::Spline(s) => ocad_brep::Surface::Spline(s.clone()),
             other => other.clone(),
         };

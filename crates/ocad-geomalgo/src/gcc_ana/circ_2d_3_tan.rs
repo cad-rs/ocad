@@ -1,7 +1,8 @@
-//! Circles tangent to three 2D arguments (`GccAna_Circ2d3Tan*.cxx`): the
-//! Apollonius solver. Every constructor keeps OCCT's solution ORDER (the
-//! `tan1_i` numbering the DRAW corpus checks), its qualifier derivations and
+//! Circles tangent to three 2D arguments: the
+//! Apollonius solver. Every constructor keeps the reference's solution ORDER
+//! (the `tan1_i` numbering the corpus checks), its qualifier derivations and
 //! its documented quirks; the containers and loops are Rust-native.
+//! Provenance: docs/tech-selection.md.
 
 use nalgebra::{Point2, Vector2};
 use ocad_geom::{Circle2, Line2};
@@ -13,8 +14,8 @@ use super::bisec::{
 };
 use super::int_ana2d::{AnaIntersection, CONFUSION, circle_parameter, line_parameter};
 
-/// `GccEnt_Position` (GccEnt.hxx) with the OCCT print table
-/// (GccEnt.cxx L26-L32).
+/// The reference's tangency-position enum, with the reference print table
+/// (the strings below).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GccPosition {
     #[default]
@@ -26,7 +27,7 @@ pub enum GccPosition {
 }
 
 impl GccPosition {
-    /// `GccEnt::PositionToString`.
+    /// The reference's position-to-string proc.
     pub fn as_occt_string(self) -> &'static str {
         match self {
             GccPosition::Unqualified => "UNQUALIFIED",
@@ -37,7 +38,8 @@ impl GccPosition {
         }
     }
 
-    /// `GccEnt::PositionFromString` (case-insensitive exact table match).
+    /// The reference's string-to-position proc (case-insensitive exact
+    /// table match).
     pub fn from_occt_string(text: &str) -> Option<Self> {
         let upper = text.to_ascii_uppercase();
         [
@@ -68,14 +70,14 @@ impl GccPosition {
     }
 }
 
-/// `GccEnt_QualifiedCirc`: a circle plus its tangency qualifier.
+/// The reference's qualified circle: a circle plus its tangency qualifier.
 #[derive(Debug, Clone)]
 pub struct QualifiedCirc {
     pub circle: Circle2,
     pub qualifier: GccPosition,
 }
 
-/// `GccEnt_QualifiedLin`: a line plus its tangency qualifier.
+/// The reference's qualified line: a line plus its tangency qualifier.
 #[derive(Debug, Clone)]
 pub struct QualifiedLin {
     pub line: Line2,
@@ -106,7 +108,7 @@ pub struct Circ2d3TanSolution {
     pub tangency3: Option<Tangency>,
 }
 
-/// The result of any of the ten constructors (`GccAna_Circ2d3Tan` state).
+/// The result of any of the ten constructors (the reference solver state).
 #[derive(Debug, Clone, Default)]
 pub struct Circ2d3Tan {
     done: bool,
@@ -140,29 +142,31 @@ fn pdist(a: Point2<f64>, b: Point2<f64>) -> f64 {
     (a - b).norm()
 }
 
-/// `gp_Dir2d(xy)`: a normalized direction (the OCCT constructor normalizes;
+/// The reference's direction type: a normalized direction (the reference
+/// constructor normalizes;
 /// a null input gives a null direction, which the callers never rely on).
 fn dir_of(v: Vector2<f64>) -> Vector2<f64> {
     let n = v.norm();
     if n > 0.0 { v / n } else { v }
 }
 
-/// Perpendicular distance from `p` to `line` (`gp_Lin2d::Distance`).
+/// Perpendicular distance from `p` to `line` (the reference's line
+/// distance).
 fn line_distance(line: &Line2, p: Point2<f64>) -> f64 {
     let d = line.derivative();
     let w = p - line.origin();
     (d.y * w.x - d.x * w.y).abs()
 }
 
-/// The solution-circle frame the constructors emit (`gp_Ax2d(Center, dirx)`
-/// with `dirx` the global X direction); `None` for the zero/negative radii
-/// the ocad `Circle2` invariant cannot carry.
+/// The solution-circle frame the constructors emit (centered at the
+/// solution center with the global X direction); `None` for the
+/// zero/negative radii the ocad `Circle2` invariant cannot carry.
 fn solution_circle(center: Point2<f64>, radius: f64) -> Option<Circle2> {
     Circle2::try_new(center, Vector2::new(1.0, 0.0), None, radius).ok()
 }
 
 /// The tangent point on the solution circle toward `target`, with both
-/// ElCLib parameters.
+/// reference curve parameters.
 fn tangency_on_circle(
     circle: &Circle2,
     target: Point2<f64>,
@@ -220,11 +224,11 @@ fn line_qualifier(center: Point2<f64>, line: &Line2) -> GccPosition {
 }
 
 // ---------------------------------------------------------------------------
-// GccAna_Circ2d3Tan.cxx L31-L1018 — three circles.
+// Three circles (the reference's first constructor family).
 // ---------------------------------------------------------------------------
 
 /// Circle tangent to three circles: the direct Apollonius path. The eight
-/// sign systems (comment block L178-L205) reduce to quadratic pairs in
+/// sign systems (the reference's comment block) reduce to quadratic pairs in
 /// `(X, Y)` whose y-roots come from cubics/quartics.
 #[allow(clippy::many_single_char_names)]
 pub fn three_circles(
@@ -249,7 +253,7 @@ pub fn three_circles(
     let (x2, y2) = (center2.x, center2.y);
     let (x3, y3) = (center3.x, center3.y);
 
-    // Degenerate-input early exits (L100-L146).
+    // Degenerate-input early exits.
     let dir2 = center1 - center2;
     let dir3 = center1 - center3;
     if ((r1 - r2).abs() <= tolerance && center1 == center2)
@@ -284,7 +288,7 @@ pub fn three_circles(
         }
     }
 
-    // Whether any pair of circles touches (L211-L217).
+    // Whether any pair of circles touches.
     let is_touch = [
         ((r1 - r2), center1, center2),
         ((r1 + r2), center1, center2),
@@ -298,10 +302,11 @@ pub fn three_circles(
         ((ca.x - cb.x) * (ca.x - cb.x) + (ca.y - cb.y) * (ca.y - cb.y) - rr * rr).abs() <= tolerance
     });
 
-    // First step (L229-L312): the eight systems' linear relations
+    // First step: the eight systems' linear relations
     // `R +/- Ri = Beta·X + Gamma·Y + Delta` and their quadratic coefficients.
     let sign_pattern = |i: usize| -> (bool, bool, bool) {
-        // (uses R1-R2 for the 1-2 pair, R1-R3 for the 1-3 pair) as L237/L278.
+        // (uses R1-R2 for the 1-2 pair, R1-R3 for the 1-3 pair), as in the
+        // reference.
         (matches!(i, 1 | 4 | 5 | 8), matches!(i, 1 | 3 | 6 | 8), true)
     };
     let mut beta2 = [0.0f64; 9];
@@ -337,7 +342,7 @@ pub fn three_circles(
                 (x2 * x2 - x1 * x1 + y2 * y2 - y1 * y1 + (r1 + r2) * (r1 + r2)) / (2.0 * (r1 + r2));
         }
         if minus12 && (r1 - r2).abs() <= tolerance {
-            // R1 = R2: the relation degenerates to a line (L253-L261).
+            // R1 = R2: the relation degenerates to a line.
             a2[i] = 0.0;
             b2[i] = 0.0;
             c2[i] = 0.0;
@@ -381,7 +386,7 @@ pub fn three_circles(
         }
     }
 
-    // Second step (L314-L672): solve each system for candidate (X, Y).
+    // Second step: solve each system for candidate (X, Y).
     let mut x_sol: Vec<f64> = Vec::new();
     let mut y_sol: Vec<f64> = Vec::new();
     let mut first_sol = [0usize; 10];
@@ -390,7 +395,7 @@ pub fn three_circles(
         let (a2i, b2i, c2i, d2i, e2i, f2i) = (a2[i], b2[i], c2[i], d2[i], e2[i], f2[i]);
         let (a3i, b3i, c3i, d3i, e3i, f3i) = (a3[i], b3[i], c3[i], d3[i], e3[i], f3[i]);
 
-        // Qualifier-driven system skips (L339-L359).
+        // Qualifier-driven system skips.
         if (matches!(i, 2 | 5 | 6 | 8)
             && (qualified1.qualifier.is_enclosed() || qualified1.qualifier.is_enclosing()))
             || (matches!(i, 1 | 3 | 4 | 7) && qualified1.qualifier.is_outside())
@@ -410,7 +415,7 @@ pub fn three_circles(
             continue;
         }
 
-        // Cir1 itself solves the system when the equations coincide (L361-L371).
+        // Cir1 itself solves the system when the equations coincide.
         if (a2i - a3i).abs() <= tolerance
             && (b2i - b3i).abs() <= tolerance
             && (c2i - c3i).abs() <= tolerance
@@ -424,7 +429,7 @@ pub fn three_circles(
         }
 
         if a2i.abs() <= tolerance {
-            // 1.1) b2·y + d2 = 0: substitute and solve for x (L373-L411).
+            // 1.1) b2·y + d2 = 0: substitute and solve for x.
             let ya = c2i;
             let yb = 2.0 * e2i;
             let yc = f2i;
@@ -452,7 +457,7 @@ pub fn three_circles(
                 }
             }
 
-            // 1.2) b2·y + d2 != 0: the quartic in y (L413-L487).
+            // 1.2) b2·y + d2 != 0: the quartic in y.
             let qa = a3i * c2i * c2i - 4.0 * b2i * (b3i * c2i - b2i * c3i);
             let qb = 4.0 * a3i * c2i * e2i - 4.0 * b3i * (c2i * d2i + 2.0 * b2i * e2i)
                 + 4.0 * b2i * (2.0 * c3i * d2i - c2i * d3i + 2.0 * b2i * e3i);
@@ -469,8 +474,7 @@ pub fn three_circles(
                 + 8.0 * b2i * d2i * f3i;
             let qe = a3i * f2i * f2i - 4.0 * d2i * d3i * f2i + 4.0 * d2i * d2i * f3i;
 
-            // Touching circles: stationary points of the quartic first
-            // (L423-L459).
+            // Touching circles: stationary points of the quartic first.
             if is_touch {
                 let deriv = DirectPolynomialRoots::cubic(4.0 * qa, 3.0 * qb, 2.0 * qc, qd);
                 if deriv.is_done() && !deriv.infinite_roots() {
@@ -517,7 +521,7 @@ pub fn three_circles(
                 }
             }
         } else {
-            // 2) a2 != 0 (L489-L669).
+            // 2) a2 != 0.
             let m =
                 2.0 * a3i * b2i * b2i / (a2i * a2i) - 2.0 * b2i * b3i / a2i - a3i * c2i / a2i + c3i;
             let n = 4.0 * a3i * b2i * d2i / (a2i * a2i)
@@ -531,7 +535,7 @@ pub fn three_circles(
             let v = 2.0 * d3i - 2.0 * d2i * a3i / a2i;
 
             if s.abs() <= tolerance && v.abs() <= tolerance {
-                // (s·y + v) = 0: quadratics only (L500-L543).
+                // (s·y + v) = 0: quadratics only.
                 let y_roots = DirectPolynomialRoots::quadratic(m, n, t);
                 if y_roots.is_done() && !y_roots.infinite_roots() {
                     for k in 1..=y_roots.roots().len() {
@@ -575,7 +579,7 @@ pub fn three_circles(
                     - 2.0 * n * t * a2i * a2i;
                 let qe = v * v * (d2i * d2i - a2i * f2i) - t * t * a2i * a2i;
 
-                // Touching circles: stationary points (L556-L617).
+                // Touching circles: stationary points.
                 if is_touch {
                     let deriv = DirectPolynomialRoots::cubic(4.0 * qa, 3.0 * qb, 2.0 * qc, qd);
                     if deriv.is_done() && !deriv.infinite_roots() {
@@ -659,7 +663,7 @@ pub fn three_circles(
     }
     first_sol[9] = x_sol.len();
 
-    // Third step (L674-L773): pair each center with R candidates from the
+    // Third step: pair each center with R candidates from the
     // 1-2 relation.
     let mut x_sol1: Vec<f64> = Vec::new();
     let mut y_sol1: Vec<f64> = Vec::new();
@@ -671,7 +675,7 @@ pub fn three_circles(
             let x = x_sol[j];
             let y = y_sol[j];
             if matches!(i, 1 | 4 | 5 | 8) && (r1 - r2).abs() <= tolerance {
-                // R1 = R2 (L685-L723).
+                // R1 = R2.
                 if matches!(i, 1 | 4) {
                     let r = r1 + ((x - x1) * (x - x1) + (y - y1) * (y - y1)).sqrt();
                     let eps = 10.0 * (2.0 * (r - r2).abs() + (x - x2).abs() + (y - y2).abs());
@@ -717,7 +721,7 @@ pub fn three_circles(
     }
     first_sol1[9] = x_sol1.len();
 
-    // Fourth step (L775-L862): verify the triplets against the 1-3
+    // Fourth step: verify the triplets against the 1-3
     // relation, keeping the per-system windows.
     let mut final_x: Vec<f64> = Vec::new();
     let mut final_y: Vec<f64> = Vec::new();
@@ -774,8 +778,8 @@ pub fn three_circles(
         final_windows[i] = final_x.len();
     }
 
-    // Fifth step (L864-L1016): emit one solution per surviving triplet; the
-    // sign-system index i steers the tangency directions (L961-L1008).
+    // Fifth step: emit one solution per surviving triplet; the
+    // sign-system index i steers the tangency directions.
     let mut window_start = 0usize;
     for (i, window_end) in (1..=8usize).zip(
         final_windows
@@ -811,7 +815,7 @@ pub fn three_circles(
                 continue;
             };
 
-            // OCCT reuses `distcc1` for qualifiers 2 and 3 (L897/L915/L933) —
+            // The reference reuses `distcc1` for qualifiers 2 and 3 —
             // ported as-is: every qualifier compares against CENTER1/R1.
             let qualifier1 = if !qualified1.qualifier.is_unqualified() {
                 qualified1.qualifier
@@ -834,7 +838,7 @@ pub fn three_circles(
                 None
             } else {
                 // The direction flips for the enclosing sign systems or when
-                // the solution outgrows the argument (L961-L968).
+                // the solution outgrows the argument.
                 let target = if matches!(i, 2 | 5 | 6 | 8) || r > r1 {
                     cir1.center()
                 } else {
@@ -891,7 +895,7 @@ pub fn three_circles(
 }
 
 // ---------------------------------------------------------------------------
-// GccAna_Circ2d3Tan_1.cxx L36-L417 — two circles and a line.
+// Two circles and a line.
 // ---------------------------------------------------------------------------
 
 /// Circle tangent to two circles and a line. The candidate centers come from
@@ -923,7 +927,7 @@ pub fn two_circles_line(
                 if !intp.is_empty() {
                     for j in 0..intp.nb_points() {
                         let center = intp.point(j).point;
-                        // OCCT L246-L249: over-large centers are dropped.
+                        // Reference rule: over-large centers are dropped.
                         if center.x > 1.0e10 || center.y > 1.0e10 {
                             break;
                         }
@@ -934,7 +938,7 @@ pub fn two_circles_line(
                             break;
                         }
 
-                        // Radius(1..2) candidates from qualifier 1 (L254-L272).
+                        // Radius(1..2) candidates from qualifier 1.
                         let mut radius = [0.0f64; 3];
                         let ok;
                         let mut nbsol1 = 0usize;
@@ -965,7 +969,7 @@ pub fn two_circles_line(
                             radius[2] = r1 + dist1;
                         }
 
-                        // Filter by qualifier 2 (L273-L304): matching
+                        // Filter by qualifier 2: matching
                         // candidates REWRITE the Radius array.
                         let mut nbsol2 = 0usize;
                         let mut rradius = 0.0f64;
@@ -1015,13 +1019,13 @@ pub fn two_circles_line(
                             }
                         }
 
-                        // OCCT writes nbsol2 through the filter above but
-                        // never reads it (_1.cxx L289-L297) — dead store
+                        // The reference writes nbsol2 through the filter
+                        // above but never reads it — dead store
                         // kept; the read here only satisfies the borrow
                         // checker without changing behavior.
                         let _ = nbsol2;
 
-                        // Qualifier 3 (L305-L323): OCCT tests the ENCLOSED
+                        // Qualifier 3: the reference tests the ENCLOSED
                         // case on Qualified3 but the OUTSIDE/UNQUALIFIED
                         // cases on Qualified2 — ported verbatim (harmless
                         // for the Unqualified corpus).
@@ -1051,8 +1055,8 @@ pub fn two_circles_line(
                                 } else {
                                     circle_qualifier(center, r, &cir1, tol)
                                 };
-                                // OCCT L354 computes distcc2 against center1
-                                // — verbatim.
+                                // The reference computes distcc2 against
+                                // center1 — verbatim.
                                 let qualifier2 = if !qualified2.qualifier.is_unqualified() {
                                     qualified2.qualifier
                                 } else {
@@ -1108,7 +1112,7 @@ pub fn two_circles_line(
 }
 
 // ---------------------------------------------------------------------------
-// GccAna_Circ2d3Tan_2.cxx L36-L323 — a circle and two lines.
+// A circle and two lines.
 // ---------------------------------------------------------------------------
 
 /// Circle tangent to a circle and two lines.
@@ -1135,7 +1139,7 @@ pub fn circle_line_line(
             match sol1 {
                 Bisec::Line(a) => intp.perform_lin_lin(a, sol2),
                 Bisec::Parabola(a) => {
-                    // OCCT L111-L115: the line stays the parametric side.
+                    // Reference rule: the line stays the parametric side.
                     let conic = super::int_ana2d::Conic::from_parabola(a);
                     intp.perform_lin_conic(sol2, &conic);
                 }
@@ -1152,7 +1156,7 @@ pub fn circle_line_line(
                         let mut radius = [0.0f64; 3];
                         let mut ok;
                         let mut nbsol1 = 0usize;
-                        // Radius candidates (L129-L159); the enclosing case
+                        // Radius candidates; the enclosing case
                         // uses |R1 - dist1| here — verbatim.
                         if qualified1.qualifier.is_enclosed() {
                             if dist1 - r1 < tolerance {
@@ -1181,7 +1185,7 @@ pub fn circle_line_line(
                             radius[2] = r1 + dist1;
                         }
 
-                        // Filters on lines 2 and 3 (L160-L236): a match keeps
+                        // Filters on lines 2 and 3: a match keeps
                         // Radius(1) = Radius(ii).
                         let d2 = lin2.derivative();
                         let side2 = (lin2.origin().x - center.x) * (-d2.y)
@@ -1277,8 +1281,8 @@ pub fn circle_line_line(
                         }
                     }
                 }
-                // OCCT L318: WellDone inside Intp.IsDone(), outside the
-                // empty/parallel guard.
+                // Reference rule: done is set inside Intp.IsDone(), outside
+                // the empty/parallel guard.
                 out.done = true;
             }
         }
@@ -1287,7 +1291,7 @@ pub fn circle_line_line(
 }
 
 // ---------------------------------------------------------------------------
-// GccAna_Circ2d3Tan_3.cxx L37-L547 — three lines.
+// Three lines.
 // ---------------------------------------------------------------------------
 
 /// Circle tangent to three lines: candidate centers from the two angle-
@@ -1307,7 +1311,7 @@ pub fn three_lines(
     let bisec1 = lin_lin_bisec(&lin1, &lin2);
     let bisec2 = lin_lin_bisec(&lin1, &lin3);
 
-    // First pass (L116-L208): candidate centers with mean-distance radius.
+    // First pass: candidate centers with mean-distance radius.
     let mut candidates: Vec<(Point2<f64>, f64)> = Vec::new();
     for sol1 in &bisec1 {
         for sol2 in &bisec2 {
@@ -1327,7 +1331,7 @@ pub fn three_lines(
         }
     }
 
-    // All-Unqualified short-circuit (L308-L328): the candidates ARE the
+    // All-Unqualified short-circuit: the candidates ARE the
     // solutions.
     if qualified1.qualifier.is_unqualified()
         && qualified2.qualifier.is_unqualified()
@@ -1360,7 +1364,7 @@ pub fn three_lines(
         return out;
     }
 
-    // Side-sign table (L210-L493): (cote1, cote2, cote3) pairs, 2 entries
+    // Side-sign table: (cote1, cote2, cote3) pairs, 2 entries
     // for an Unqualified argument, 1 otherwise.
     let side = |line: &Line2, center: Point2<f64>| -> f64 {
         let d = line.derivative();
@@ -1374,7 +1378,7 @@ pub fn three_lines(
             _ => &[],
         }
     };
-    // OCCT L210-L305 set the sign pairs only for Enclosed/Outside mixes;
+    // The reference sets the sign pairs only for Enclosed/Outside mixes;
     // any qualifier mix involving NOQUALIFIER (never produced here) leaves
     // the tables empty.
     for (center, radius) in &candidates {
@@ -1433,7 +1437,7 @@ pub fn three_lines(
 }
 
 // ---------------------------------------------------------------------------
-// GccAna_Circ2d3Tan_4.cxx L40-L465 — two circles and a point.
+// Two circles and a point.
 // ---------------------------------------------------------------------------
 
 /// Circle tangent to two circles through a point.
@@ -1443,7 +1447,7 @@ pub fn two_circles_point(
     point3: Point2<f64>,
     tolerance: f64,
 ) -> Circ2d3Tan {
-    // OCCT _4.cxx L34: static int MaxSol = 20.
+    // Reference constant: MaxSol = 20.
     const MAX_SOL: usize = 20;
     let tol = tolerance.abs();
     let mut out = Circ2d3Tan::default();
@@ -1545,7 +1549,7 @@ pub fn two_circles_point(
                     }
 
                     // Point filter: every Radius(ii) within Tol of dist3
-                    // counts (L299-L306). nbsol2 = 0 skips naturally.
+                    // counts. nbsol2 = 0 skips naturally.
                     let mut nbsol3 = 0usize;
                     let count = nbsol2.min(2);
                     let mut indices = [0usize; 3];
@@ -1580,7 +1584,7 @@ pub fn two_circles_point(
                             let tangency1 = if the_same1 {
                                 None
                             } else {
-                                // OCCT L360-L365: reverse the direction when
+                                // Reference rule: reverse the direction when
                                 // the solution is ENCLOSED by circle 1.
                                 let qualifier = qualifier1;
                                 let dc = dir_of(cir1.center() - center);
@@ -1602,7 +1606,7 @@ pub fn two_circles_point(
                                 None
                             } else {
                                 // Concentric arguments take the opposite
-                                // tangency side (L379-L386).
+                                // tangency side.
                                 let mut alpha = 1.0;
                                 if pdist(cir1.center(), cir2.center()) <= tolerance {
                                     alpha = -1.0;
@@ -1652,7 +1656,7 @@ pub fn two_circles_point(
         }
     }
 
-    // Post-pass 1 (L423-L432): the radius must equal |center - point3|.
+    // Post-pass 1: the radius must equal |center - point3|.
     for solution in &mut raw {
         let nr = pdist(solution.circle.center(), point3);
         if (nr - solution.circle.radius()).abs() > tol {
@@ -1663,8 +1667,8 @@ pub fn two_circles_point(
             }
         }
     }
-    // NOTE: the ocad source tree carries OCCT's Tol²-center-dedup pass
-    // (_4.cxx L434-L464), but the installed DRAWEXE-8.0.2 — the corpus
+    // NOTE: the reference's Tol²-center-dedup pass exists in its sources,
+    // but the installed reference harness — the corpus
     // ground truth — behaves differently: cases CircleCirclePoint_13/_14
     // verify NEAR-duplicate solutions (centers 3.6e-15 apart, radii equal to
     // the last ulp) that the master dedup would collapse, while cases
@@ -1687,7 +1691,7 @@ pub fn two_circles_point(
 }
 
 // ---------------------------------------------------------------------------
-// GccAna_Circ2d3Tan_5.cxx L38-L309 — a circle, a line and a point.
+// A circle, a line and a point.
 // ---------------------------------------------------------------------------
 
 /// Circle tangent to a circle, a line, through a point.
@@ -1698,7 +1702,7 @@ pub fn circle_line_point(
     tolerance: f64,
 ) -> Circ2d3Tan {
     let tol = tolerance.abs();
-    // PRO15604 guards (L68).
+    // The reference's PRO15604 radius guards.
     const MAX_RAD: f64 = 1.0e10;
     const MIN_RAD: f64 = 1.0e-6;
     let mut out = Circ2d3Tan::default();
@@ -1754,8 +1758,8 @@ pub fn circle_line_point(
                         radius[2] = r1 + dist1;
                     }
 
-                    // The three q2 branches are byte-identical in OCCT
-                    // (_5.cxx L170-L212) — collapsed here.
+                    // The three q2 branches are byte-identical in the
+                    // reference — collapsed here.
                     if ok
                         && matches!(
                             qualified2.qualifier,
@@ -1805,7 +1809,7 @@ pub fn circle_line_point(
                             let tangency1 = if the_same1 {
                                 None
                             } else {
-                                // OCCT L277-L283 (the NIZHNY-EAP modification):
+                                // Reference rule (its NIZHNY-EAP modification):
                                 // the direction is Center - C1 unconditionally.
                                 let dc = dir_of(center - cir1.center());
                                 let point = center + r * dc;
@@ -1847,7 +1851,7 @@ pub fn circle_line_point(
 }
 
 // ---------------------------------------------------------------------------
-// GccAna_Circ2d3Tan_6.cxx L34-L251 — two lines and a point.
+// Two lines and a point.
 // ---------------------------------------------------------------------------
 
 /// Circle tangent to two lines through a point.
@@ -1909,9 +1913,10 @@ pub fn two_lines_point(
                 let d2 = lin2.derivative();
                 let side2 =
                     (lin2.origin().x - center.x) * (-d2.y) + (lin2.origin().y - center.y) * d2.x;
-                // OCCT L141-L168: the ENCLOSED branch carries no `&& ok`
+                // Reference rule: the ENCLOSED branch carries no `&& ok`
                 // guard — ported verbatim.
-                // OCCT keeps the NaN-through shape (`if (|d - R| < Tol) {}
+                // The reference keeps the NaN-through shape (`if (|d - R| <
+                // Tol) {}
                 // else ok = false`), which a >= rewrite would change.
                 let matches2 = match qualified2.qualifier {
                     GccPosition::Enclosed => side2 <= 0.0,
@@ -1919,7 +1924,8 @@ pub fn two_lines_point(
                     GccPosition::Unqualified => ok,
                     _ => false,
                 };
-                // OCCT's literal shape: an empty match arm, else `ok =
+                // The reference's literal shape: an empty match arm, else
+                // `ok =
                 // false` — the NaN path (comparison false) rejects, so the
                 // `>=` rewrite would diverge.
                 if matches2 {
@@ -1957,7 +1963,7 @@ pub fn two_lines_point(
                         qualifier3: GccPosition::NoQualifier,
                         the_same1: false,
                         the_same2: false,
-                        // OCCT L235-L239 never assigns pnttg3sol here (it
+                        // The reference never assigns pnttg3sol here (it
                         // reads the unset slot); ocad carries no tangency.
                         the_same3: false,
                         tangency1: Some(tangency1),
@@ -1973,7 +1979,7 @@ pub fn two_lines_point(
 }
 
 // ---------------------------------------------------------------------------
-// GccAna_Circ2d3Tan_7.cxx L36-L241 — a circle and two points.
+// A circle and two points.
 // ---------------------------------------------------------------------------
 
 /// Circle tangent to a circle through two points.
@@ -1991,7 +1997,7 @@ pub fn circle_point_point(
     let center1 = cir1.center();
 
     if pdist(point2, point3) <= CONFUSION {
-        // OCCT L80-L84: coincident points leave the solver not-done.
+        // Reference rule: coincident points leave the solver not-done.
         return out;
     }
 
@@ -2041,7 +2047,7 @@ pub fn circle_point_point(
                     radius[2] = r1 + dist1;
                 }
 
-                // Both points filter the same candidate index (L160-L173);
+                // Both points filter the same candidate index;
                 // nbsol3 doubles as the INDEX of the surviving candidate.
                 let mut nbsol3 = 0usize;
                 let mut ok = ok;
@@ -2117,7 +2123,7 @@ pub fn circle_point_point(
 }
 
 // ---------------------------------------------------------------------------
-// GccAna_Circ2d3Tan_8.cxx L35-L177 — a line and two points.
+// A line and two points.
 // ---------------------------------------------------------------------------
 
 /// Circle tangent to a line through two points.
@@ -2215,11 +2221,12 @@ pub fn line_point_point(
 }
 
 // ---------------------------------------------------------------------------
-// GccAna_Circ2d3Tan_9.cxx L40-L160 — three points.
+// Three points.
 // ---------------------------------------------------------------------------
 
 /// Circle through three points (the circumcircle). All-coincident points
-/// would produce OCCT's zero-radius circle, which the ocad `Circle2`
+/// would produce the reference's zero-radius circle, which the ocad
+/// `Circle2`
 /// invariant (radius > 0) cannot carry — the solution is dropped, and the
 /// divergence is recorded in docs/tech-selection.md §11.
 pub fn three_points(
@@ -2235,13 +2242,13 @@ pub fn three_points(
     let dist3 = pdist(point2, point3);
 
     if dist1 < tolerance && dist2 < tolerance && dist3 < tolerance {
-        // OCCT L108-L133: the zero-radius circle at Point1.
+        // Reference rule: the zero-radius circle at Point1 (dropped here).
         out.done = true;
         return out;
     }
 
-    // Perpendicular bisectors, with OCCT's degenerate-pair fallbacks
-    // (L101-L128) ported verbatim: the coincident pair contributes the line
+    // Perpendicular bisectors, with the reference's degenerate-pair
+    // fallbacks ported verbatim: the coincident pair contributes the line
     // through P1 along the other pair's direction. A construction error is
     // unreachable for distinct points (the direction is the perpendicular
     // of a nonzero segment) and leaves the solver not-done.
@@ -2476,7 +2483,7 @@ mod tests {
         }
     }
 
-    /// corpus CircleCircleCircle_11: eight solutions in OCCT order.
+    /// corpus CircleCircleCircle_11: eight solutions in the reference order.
     #[test]
     fn ccc_11() {
         let c1 = qual_circ(0.0, 0.0, 50.0);

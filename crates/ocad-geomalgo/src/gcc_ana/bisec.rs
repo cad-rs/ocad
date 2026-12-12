@@ -1,12 +1,13 @@
-//! The GccAna bisector families (`GccAna_*Bisec.cxx`): the loci of centers
+//! The reference bisector families: the loci of centers
 //! equidistant — in the tangency sense — from a pair of arguments. A locus is
 //! a line (line/line, point/point), a parabola (line/point, circle/line), an
 //! ellipse or hyperbola (circle/circle, circle/point), or a circle
-//! (degenerate cases); OCCT carries them as `GccInt_Bisec` subtypes, ocad as
-//! the [`Bisec`] enum.
+//! (degenerate cases); the reference carries them as bisector subtypes, ocad
+//! as the [`Bisec`] enum. Provenance: docs/tech-selection.md.
 //!
-//! OCCT constructs every member unconditionally, and a few corners (the
-//! interior hyperbola of two nested unequal circles) carry NaN axes there.
+//! The reference constructs every member unconditionally, and a few corners
+//! (the interior hyperbola of two nested unequal circles) carry NaN axes
+//! there.
 //! The ocad `Curve2` constructors reject non-finite input, so a member that
 //! cannot be built is simply skipped — it never reaches the intersection
 //! stage, which is the same corpus behavior without the NaN flow
@@ -17,7 +18,8 @@ use ocad_geom::{Circle2, Ellipse2, Hyperbola2, Line2, Parabola2};
 
 use super::int_ana2d::{CONFUSION, RESOLUTION};
 
-/// The `GccInt_Bisec` carrier (GccInt_IType.hxx: Lin/Cir/Ell/Par/Hpr).
+/// The reference's bisector carrier (line/circle/ellipse/parabola/hyperbola
+/// kinds).
 #[derive(Debug, Clone)]
 pub enum Bisec {
     /// A line locus.
@@ -32,7 +34,7 @@ pub enum Bisec {
     Hyperbola(Hyperbola2),
 }
 
-/// The bisector of two lines (`GccAna_Lin2dBisec.cxx` L39-L123): the first
+/// The bisector of two lines: the first
 /// solution is the interior bisector (direction sum), the second the
 /// exterior one (direction difference, reversed for a non-negative directed
 /// angle Lin1 -> Lin2).
@@ -50,7 +52,7 @@ pub fn lin_lin_bisec(lin1: &Line2, lin2: &Line2) -> Vec<Line2> {
             out.push(lin1.clone());
         } else {
             // Midline between the parallels; the SIGNED distance avoids the
-            // `gp_Lin2d::Distance` concurrence trap (OCCT L66-L85).
+            // reference's unsigned-distance concurrence trap.
             let w = lin1.origin() - lin2.origin();
             let mut dist = ((d2.x * w.y - d2.y * w.x).abs()) / 2.0;
             let cross = Vector2::new(-d2.y, d2.x).dot(&w);
@@ -67,8 +69,8 @@ pub fn lin_lin_bisec(lin1: &Line2, lin2: &Line2) -> Vec<Line2> {
     }
     for i in 0..intp.nb_points() {
         let p = intp.point(i).point;
-        // OCCT L93-L103: the interior bisector first, the exterior second.
-        // OCCT L104-L107: the exterior bisector reverses when the directed
+        // Reference rule: the interior bisector first, the exterior second.
+        // The exterior bisector reverses when the directed
         // angle Lin1 -> Lin2 is non-negative (cross >= 0).
         let cross = d1.x * d2.y - d1.y * d2.x;
         let exterior_dir = if cross >= 0.0 { -(d1 - d2) } else { d1 - d2 };
@@ -82,7 +84,7 @@ pub fn lin_lin_bisec(lin1: &Line2, lin2: &Line2) -> Vec<Line2> {
     out
 }
 
-/// The bisector of a line and a point (`GccAna_LinPnt2dBisec.cxx` L32-L72):
+/// The bisector of a line and a point:
 /// one parabola with focus at the point, or the normal when the point is on
 /// the line. `None` only when the normal direction is degenerate, which the
 /// caller's non-degenerate line excludes.
@@ -117,8 +119,8 @@ pub fn lin_pnt_bisec(line: &Line2, point: Point2<f64>) -> Option<Bisec> {
     }
 }
 
-/// The bisector family of a circle and a line (`GccAna_CircLin2dBisec.cxx`
-/// L65-L148): always two solutions — two parabolas, the first replaced by
+/// The bisector family of a circle and a line: always two solutions — two
+/// parabolas, the first replaced by
 /// the center normal when the line is tangent to the circle.
 pub fn circ_lin_bisec(circle: &Circle2, line: &Line2) -> Vec<Bisec> {
     let mut out = Vec::new();
@@ -132,7 +134,7 @@ pub fn circ_lin_bisec(circle: &Circle2, line: &Line2) -> Vec<Bisec> {
         let first = index == 0;
         if (dist - r1).abs() <= RESOLUTION && first {
             // Tangent line: the bisector is the normal through the center
-            // (OCCT L87-L93).
+            // (reference rule).
             if let Ok(l) = Line2::try_new(c, Vector2::new(-d.y, d.x)) {
                 out.push(Bisec::Line(l));
             }
@@ -144,7 +146,7 @@ pub fn circ_lin_bisec(circle: &Circle2, line: &Line2) -> Vec<Bisec> {
             -1.0
         };
         let member = if dist != r1 {
-            // Two parabolas, focal (dist +/- R1) / 2 (OCCT L108-L132).
+            // Two parabolas, focal (dist +/- R1) / 2.
             let (vertex, axis, focal) = if first {
                 (
                     Point2::new(
@@ -171,7 +173,7 @@ pub fn circ_lin_bisec(circle: &Circle2, line: &Line2) -> Vec<Bisec> {
             };
             Parabola2::try_new(vertex, axis, focal).map(Bisec::Parabola)
         } else {
-            // Tangent circle, second solution (OCCT L136-L144): the
+            // Tangent circle, second solution: the
             // offset-line parabola with focal R1.
             let vertex = Point2::new(
                 c.x + side * d.y * (dist + r1) / 2.0,
@@ -187,12 +189,12 @@ pub fn circ_lin_bisec(circle: &Circle2, line: &Line2) -> Vec<Bisec> {
     out
 }
 
-/// The bisector family of a circle and a point (`GccAna_CircPnt2dBisec.cxx`
-/// L58-L184): ellipse (point inside), line (point on the circle), two
+/// The bisector family of a circle and a point: ellipse (point inside), line
+/// (point on the circle), two
 /// hyperbola branches (point outside), or the midpoint circle (point at the
 /// center).
 pub fn circ_pnt_bisec(circle: &Circle2, point: Point2<f64>) -> Vec<Bisec> {
-    // GccAna_CircPnt2dBisec pins its tolerance at 1.e-10 (L39, L49).
+    // The reference pins its tolerance at 1.e-10.
     let tolerance = 1.0e-10_f64;
     let mut out = Vec::new();
     let r1 = circle.radius();
@@ -218,7 +220,7 @@ pub fn circ_pnt_bisec(circle: &Circle2, point: Point2<f64>) -> Vec<Bisec> {
     match the_position {
         -1 => {
             // Point inside: the ellipse with the point and the circle center
-            // as foci (L129-L134).
+            // as foci.
             if let Ok(e) = Ellipse2::try_new(
                 center,
                 major_axis,
@@ -230,8 +232,7 @@ pub fn circ_pnt_bisec(circle: &Circle2, point: Point2<f64>) -> Vec<Bisec> {
             }
         }
         0 => {
-            // Point on the circle: the line through the point and the center
-            // (L142-L156).
+            // Point on the circle: the line through the point and the center.
             let dir = if circle.is_direct() {
                 circle.center() - point
             } else {
@@ -242,7 +243,7 @@ pub fn circ_pnt_bisec(circle: &Circle2, point: Point2<f64>) -> Vec<Bisec> {
             }
         }
         _ => {
-            // Point outside: two hyperbola branches (L163-L181).
+            // Point outside: two hyperbola branches.
             let d1 = (dist * dist - r1 * r1).sqrt() / 2.0;
             let d2 = r1 / 2.0;
             if let Ok(h) = Hyperbola2::try_new(center, major_axis, None, d2, d1) {
@@ -254,7 +255,7 @@ pub fn circ_pnt_bisec(circle: &Circle2, point: Point2<f64>) -> Vec<Bisec> {
     out
 }
 
-/// The bisector family of two circles (`GccAna_Circ2dBisec.cxx` L37-L397):
+/// The bisector family of two circles:
 /// lines, ellipses and hyperbola branches according to how the circles meet.
 /// The circles are ordered by decreasing radius first, and the
 /// `intersection` class (0..4: exterior / externally tangent / two points /
@@ -338,7 +339,7 @@ pub fn circ_circ_bisec(circ1: &Circle2, circ2: &Circle2) -> Vec<Bisec> {
     };
 
     match intersection {
-        // One circle inside the other, no contact (L178-L245): concentric
+        // One circle inside the other, no contact: concentric
         // arguments give two circles, otherwise two ellipses.
         0 => {
             if (circle2.center().x - circle1.center().x).abs() < 1.0e-14
@@ -352,13 +353,13 @@ pub fn circ_circ_bisec(circ1: &Circle2, circ2: &Circle2) -> Vec<Bisec> {
                 push_ellipse(&mut out, (r1 - r2) / 2.0, (s - r1 * r2 / 2.0).sqrt());
             }
         }
-        // Externally tangent (L193-L209).
+        // Externally tangent.
         1 => {
             let s = (r1 * r1 + r2 * r2 - dist * dist) / 4.0;
             push_ellipse(&mut out, (r1 + r2) / 2.0, (s + r1 * r2 / 2.0).sqrt());
             push_line(&mut out, circle1.center(), dircen);
         }
-        // Two intersection points (L247-L292).
+        // Two intersection points.
         2 => {
             if sameradius {
                 push_line(&mut out, pcen, medcen);
@@ -372,7 +373,7 @@ pub fn circ_circ_bisec(circ1: &Circle2, circ2: &Circle2) -> Vec<Bisec> {
                 push_ellipse(&mut out, (r1 + r2) / 2.0, (s + r1 * r2 / 2.0).sqrt());
             }
         }
-        // Internally tangent (L293-L335).
+        // Internally tangent.
         3 => {
             if sameradius {
                 push_line(&mut out, pcen, dircen);
@@ -385,7 +386,7 @@ pub fn circ_circ_bisec(circ1: &Circle2, circ2: &Circle2) -> Vec<Bisec> {
                 push_hyper(&mut out, a, b, true);
             }
         }
-        // One inside the other (L336-L394).
+        // One inside the other.
         _ => {
             if sameradius {
                 push_line(&mut out, pcen, medcen);
@@ -408,7 +409,7 @@ pub fn circ_circ_bisec(circ1: &Circle2, circ2: &Circle2) -> Vec<Bisec> {
     out
 }
 
-/// The bisector of two points (`GccAna_Pnt2dBisec.cxx` L30-L52): the
+/// The bisector of two points: the
 /// perpendicular bisector, or nothing when the points coincide.
 pub fn pnt_pnt_bisec(point1: Point2<f64>, point2: Point2<f64>) -> Option<Line2> {
     if (point1 - point2).norm() > 1.0e-10 {

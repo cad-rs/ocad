@@ -9,7 +9,7 @@
 //!   `CSF_DrawPluginDefaults` (<root>/resources/DrawResources), and the
 //!   per-OS library path (DYLD_LIBRARY_PATH on macOS, LD_LIBRARY_PATH on
 //!   Linux, PATH prepend on Windows) so `pload ALL` finds TKDESTEP;
-//! - `stepread` argument semantics (XSDRAWSTEP.cxx): `stepread <file>
+//! - `stepread` argument semantics: `stepread <file>
 //!   <prefix> *` transfers ALL roots, but only in this exact form — with
 //!   fewer arguments the command falls into an interactive menu that spins
 //!   forever on EOF, and any other fourth argument transfers roots by name;

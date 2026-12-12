@@ -1,26 +1,25 @@
-//! The `restore` DRAW command over the GeomTools RLE single-object format
+//! The `restore` DRAW command over the reference's RLE single-object format
 //! (the corpus `restore [locate_data_file ...] name` legs).
 //!
-//! Ported from:
-//!   * `restore`/`brestore` — Draw_VariableCommands.cxx L134-L181 (file
-//!     open, header word, dispatch, the trailing variable-name echo).
-//!   * The header factory dispatch — Draw_Drawable3D.cxx L44-L57 via the
-//!     DrawTrSurf registrations: "DrawTrSurf_Curve" /
-//!     "DrawTrSurf_BSplineCurve" read a GeomTools curve body,
-//!     "DrawTrSurf_Surface" / "DrawTrSurf_BSplineSurface" a surface body.
-//!   * The curve body readers — GeomTools_CurveSet.cxx: BSpline L822-L871
+//! Ported from the reference implementation:
+//!   * `restore`/`brestore` — file open, header word, dispatch, the
+//!     trailing variable-name echo.
+//!   * The header factory dispatch via the drawable registrations: the
+//!     curve headers read a curve body, the surface headers a surface
+//!     body.
+//!   * The curve body readers: BSpline
 //!     (`rational periodic degree nbPoles nbKnots`, poles x3 (+weights),
-//!     knot/mult pairs), Trimmed L875-L887 (`u1 u2` + the recursive basis
+//!     knot/mult pairs), Trimmed (`u1 u2` + the recursive basis
 //!     read, sense=true). The corpus files carry kinds 7 and 8 only
-//!     (GeomTools_CurveSet.cxx L44-L52 kind table).
-//!   * The surface body readers — GeomTools_SurfaceSet.cxx: the kind table
-//!     L49-L59, RectangularTrimmed L1120-L1139 (`U1 U2 V1 V2` + the
-//!     recursive basis read), cylinder L899-L911 (`Ax3` + `R`), cone
-//!     L915-L928 (`Ax3` + `R Ang`). The Ax3 read L873-L885: 12 reals
+//!     (the curve kind table).
+//!   * The surface body readers: the kind table,
+//!     RectangularTrimmed (`U1 U2 V1 V2` + the
+//!     recursive basis read), cylinder (the 12-real frame + `R`), cone
+//!     (the 12-real frame + `R Ang`). The frame read: 12 reals
 //!     P / axis / XDir / YDir, with YReverse when `AY . (A x AX) < 0`.
 //!
-//! The trailing `0\n\n` of the OCCT `save` format is a legacy footer; the
-//! reader stops after the body tokens and ignores it.
+//! The trailing `0\n\n` of the reference `save` format is a legacy footer;
+//! the reader stops after the body tokens and ignores it.
 
 use std::path::Path;
 
@@ -30,10 +29,11 @@ use crate::session::{CarrierSurface, Session};
 use ocad_brep::{Curve3, Surface, TrimmedCurve3};
 use ocad_geom::{Cone, Cylinder};
 
-/// OCCT `restore` (the `brestore` implementation, Draw_VariableCommands.cxx
-/// L134): open the file, read the type word, restore the drawable, store it
-/// under the DRAW name and echo the name. The failure texts are the OCCT
-/// ones (they reach the Tcl error channel through the nonzero return).
+/// The reference `restore` (the `brestore` implementation): open the file,
+/// read the type word, restore the drawable, store it
+/// under the DRAW name and echo the name. The failure texts are the
+/// reference's ones (they reach the Tcl error channel through the nonzero
+/// return).
 pub fn restore(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() != 2 {
         return Err("wrong number of arguments".to_string());
@@ -47,9 +47,9 @@ pub fn restore(session: &mut Session, args: &[String]) -> Result<String, String>
         return Err(format!("Error: cannot read file: '{file}'"));
     };
     let bound = match header {
-        // DrawTrSurf_Curve.cxx registers "DrawTrSurf_Curve" and
-        // "DrawTrSurf_BSplineCurve" over the same curve-body reader; the
-        // BSplineCurve header carries a body whose first kind is already 7.
+        // The plain and BSpline curve headers register over the same
+        // curve-body reader; the BSpline header carries a body whose first
+        // kind is already 7.
         "DrawTrSurf_Curve" | "DrawTrSurf_BSplineCurve" => {
             let curve = parse_curve(&mut tokens)?;
             Bound::Curve(curve)
@@ -108,7 +108,7 @@ impl<'a> Tokens<'a> {
     }
 }
 
-/// GeomTools_CurveSet::ReadCurve (L663-L705) over the kinds the corpus
+/// The reference curve-body reader over the kinds the corpus
 /// carries: 7 (BSpline) and 8 (Trimmed, recursive).
 fn parse_curve(tokens: &mut Tokens) -> Result<Curve3, String> {
     let kind = tokens
@@ -116,8 +116,7 @@ fn parse_curve(tokens: &mut Tokens) -> Result<Curve3, String> {
         .ok_or("Error: cannot restore a curve body")?;
     match kind {
         // BSPLINE: `rational periodic degree nbPoles nbKnots`, poles x3
-        // (+weights), then `knot mult` pairs (GeomTools_CurveSet.cxx
-        // L822-L871). The bools stream as ints.
+        // (+weights), then `knot mult` pairs. The bools stream as ints.
         7 => {
             let rational = tokens.next_int().ok_or("curve body: rational flag")?;
             let _periodic = tokens.next_int().ok_or("curve body: periodic flag")?;
@@ -148,8 +147,7 @@ fn parse_curve(tokens: &mut Tokens) -> Result<Curve3, String> {
             Ok(Curve3::Spline(spline))
         }
         // TRIMMED: `u1 u2` + the recursive basis read, sense=true
-        // (GeomTools_CurveSet.cxx L875-L887: `new Geom_TrimmedCurve(BC,
-        // p1, p2, true, false)` — the parameters are kept, not re-based).
+        // (the reference keeps the parameters, not re-based).
         8 => {
             let u1 = tokens.next_real().ok_or("trimmed: u1")?;
             let u2 = tokens.next_real().ok_or("trimmed: u2")?;
@@ -167,7 +165,7 @@ fn parse_curve(tokens: &mut Tokens) -> Result<Curve3, String> {
     }
 }
 
-/// GeomTools_SurfaceSet::ReadSurface over the kinds the corpus carries:
+/// The reference surface-body reader over the kinds the corpus carries:
 /// 10 (RectangularTrimmed), 2 (Cylinder), 3 (Cone). Returns the surface
 /// plus the trim window when the kind is 10.
 type SurfaceWindow = Option<(f64, f64, f64, f64)>;
@@ -177,8 +175,7 @@ fn parse_surface(tokens: &mut Tokens) -> Result<(Surface, SurfaceWindow), String
         .next_int()
         .ok_or("Error: cannot restore a surface body")?;
     match kind {
-        // RECTANGULAR: `U1 U2 V1 V2` + the recursive basis read
-        // (GeomTools_SurfaceSet.cxx L1120-L1139).
+        // RECTANGULAR: `U1 U2 V1 V2` + the recursive basis read.
         10 => {
             let u1 = tokens.next_real().ok_or("trimmed surface: u1")?;
             let u2 = tokens.next_real().ok_or("trimmed surface: u2")?;
@@ -187,7 +184,7 @@ fn parse_surface(tokens: &mut Tokens) -> Result<(Surface, SurfaceWindow), String
             let (basis, _) = parse_surface(tokens)?;
             Ok((basis, Some((u1, u2, v1, v2))))
         }
-        // CYLINDER: Ax3 (12 reals) + R (L899-L911).
+        // CYLINDER: the 12-real frame + R.
         2 => {
             let frame = parse_ax3(tokens)?;
             let radius = tokens.next_real().ok_or("cylinder: radius")?;
@@ -196,8 +193,8 @@ fn parse_surface(tokens: &mut Tokens) -> Result<(Surface, SurfaceWindow), String
                     .map_err(|e| format!("cylinder body: {e}"))?;
             Ok((Surface::Cylinder(cylinder), None))
         }
-        // CONE: Ax3 (12 reals) + R + Ang (L915-L928). The OCCT cone owns
-        // its apex at `Location - (R / tan Ang) * Direction` (the Ax3
+        // CONE: the 12-real frame + R + Ang. The reference cone owns
+        // its apex at `Location - (R / tan Ang) * Direction` (the frame
         // location sits on the REFERENCE circle of radius R); the ocad
         // cone parametrizes from that apex.
         3 => {
@@ -215,7 +212,7 @@ fn parse_surface(tokens: &mut Tokens) -> Result<(Surface, SurfaceWindow), String
     }
 }
 
-/// The gp_Ax3 read (GeomTools_SurfaceSet.cxx L873-L885): P(3) + axis(3) +
+/// The 12-real frame read: P(3) + axis(3) +
 /// XDir(3) + YDir(3), with YReverse when `AY . (A x AX) < 0` (the YDir
 /// fact decides handedness; the frame keeps a right-handed y otherwise).
 struct Ax3Frame {
@@ -235,18 +232,19 @@ fn parse_ax3(tokens: &mut Tokens) -> Result<Ax3Frame, String> {
         return Err("ax3: zero axis".to_string());
     }
     let axis = axis.normalize();
-    // gp_Ax2(P, A, AX): the x direction orthogonalizes against the axis.
+    // The reference frame construction: the x direction orthogonalizes
+    // against the axis.
     let raw_x = nalgebra::Vector3::new(ax[0], ax[1], ax[2]);
     let x_part = raw_x - axis * raw_x.dot(&axis);
     let x_dir = if x_part.norm() <= 1e-12 {
-        // Degenerate x: gp_Ax2 falls back to an automatic x direction.
-        ocad_geom::gp_ax2_default_x_dir(axis)
+        // Degenerate x: the reference falls back to an automatic x direction.
+        ocad_geom::default_plane_x_dir(axis)
     } else {
         x_part.normalize()
     };
     let y_dir = axis.cross(&x_dir);
-    // L879-L882: YReverse when the stored YDir votes against the
-    // right-handed one (`AY.DotCross(A, AX) = AY . (A x AX)`).
+    // YReverse when the stored YDir votes against the
+    // right-handed one (`AY . (A x AX)`).
     let vote = nalgebra::Vector3::new(ay[0], ay[1], ay[2]).dot(&axis.cross(&raw_x));
     Ok(Ax3Frame {
         origin: Point3::new(p[0], p[1], p[2]),
@@ -306,7 +304,7 @@ mod tests {
         assert!((end.x - 0.416156494).abs() < 1e-12, "{end:?}");
     }
 
-    /// The corpus cylinder surface (kind 2): the Ax3 carries the YReverse
+    /// The corpus cylinder surface (kind 2): the frame carries the YReverse
     /// vote (the stored YDir disagrees with A x AX for this file), and the
     /// parametrization maps (0, 0) onto the stored anchor.
     #[test]
@@ -326,12 +324,12 @@ mod tests {
         assert!((c.radius() - 0.0224999995856673).abs() < 1e-15);
         // The stored YDir votes YReverse for this file (AY . (A x AX) <
         // 0), so the parametrization frame is deliberately left-handed —
-        // gp_Ax3 keeps the stored handedness and the parametrization
-        // follows the STORED frame, which is what the check below reads.
-        // The DRAWEXE dump of the projected pcurve's first pole
-        // (1.66740235304683, 1.57755849887475e-05) is the analytic
-        // parameter of the curve's start point: reproduce it from the
-        // restored frame.
+        // the reference keeps the stored handedness and the
+        // parametrization follows the STORED frame, which is what the
+        // check below reads. The reference dump of the projected pcurve's
+        // first pole (1.66740235304683, 1.57755849887475e-05) is the
+        // analytic parameter of the curve's start point: reproduce it
+        // from the restored frame.
         let p = Point3::new(0.416540965, 0.00376147524, -0.00876296072);
         let op = p - c.origin();
         let x = op.dot(&c.x_dir());
@@ -343,9 +341,9 @@ mod tests {
     }
 
     /// The corpus cone surface (kind 3): the apex lands at
-    /// `Location - (R/tan Ang) Direction` (the Ax3 location sits on the
-    /// reference ring of radius R), and a point built through the OCCT
-    /// parametrization form inverts back to the same (u, v).
+    /// `Location - (R/tan Ang) Direction` (the frame location sits on the
+    /// reference ring of radius R), and a point built through the
+    /// reference parametrization form inverts back to the same (u, v).
     #[test]
     fn restores_the_corpus_cone_surface() {
         let text = "DrawTrSurf_Surface\n10 0 6.28318530717959 -0.01 0.05\n3 0.3530564775 -0.314386271 -0.0912393411 0.998875003867628 0.0386231001495384 0.0275133201065311 -0.0254582222287542 -0.0527284026611121 0.998284325467328 -0.0400075689013603 0.997861699679693 0.0516858079452819 0.030000000076373\n0.349065783320438\n\n0\n\n";
@@ -361,9 +359,9 @@ mod tests {
             panic!("expected a cone");
         };
         let (angle, radius) = (0.349065783320438f64, 0.030000000076373f64);
-        // The Ax3 location sits at height R/tan(A) above the apex.
+        // The frame location sits at height R/tan(A) above the apex.
         let loc = c.apex() + c.axis() * (radius / angle.tan());
-        // OCCT ConeValue: Loc + v cos(A) Z + (R + v sin(A)) (cos u X + sin u Y).
+        // The reference cone evaluation: Loc + v cos(A) Z + (R + v sin(A)) (cos u X + sin u Y).
         let (u, v) = (1.0f64, 0.02f64);
         let point = loc
             + v * angle.cos() * c.axis()

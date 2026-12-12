@@ -1,7 +1,7 @@
 //! OCCT test-corpus case runner shared by the corpus tests and the
 //! digit-alignment tooling (`cargo xtask align-props`): locates the corpus
 //! root, wraps one case in the group/grid `begin`/`end` scaffolding
-//! `TestCommands.tcl::_run_test` would apply, and runs it unchanged through
+//! the reference test driver would apply, and runs it unchanged through
 //! the ocad runtime.
 
 use std::io::Write;
@@ -49,7 +49,8 @@ fn data_root() -> Option<PathBuf> {
 }
 
 /// Runs one corpus case through the real Tcl runtime and returns the report.
-/// The wrapper reproduces the variables `_run_test` would have set, so a
+/// The wrapper reproduces the variables the reference test driver would
+/// have set, so a
 /// case can reference `${imagedir}` / `${test_image}` unchanged.
 pub fn run_corpus_case(root: &Path, group: &str, grid: &str, case: &str) -> (PathBuf, RunReport) {
     run_corpus_case_epilogued(root, group, grid, case, "")
@@ -85,10 +86,10 @@ pub fn run_corpus_case_epilogued(
         case_base,
         std::process::id()
     ));
-    // Mirrors `TestCommands.tcl::_run_test` L1337-1385: the group/grid begin
+    // Mirrors the reference test driver: the group/grid begin
     // scripts and the grid/group end scripts are sourced around the case, so
     // procs those files define (`profile`, `datadir`, ...) exist exactly as
-    // they do under DRAWEXE.
+    // they do under the reference interpreter.
     let group_dir = root.join(group);
     let grid_dir = group_dir.join(grid);
     let src = |path: &Path| {
@@ -143,7 +144,8 @@ pub enum SkipKind {
     /// `could not be found` — `locate_data_file` missed the referenced file.
     Data,
     /// `View 1 doesn't exists!` — the case needs the viewer, which the
-    /// ocad runtime does not host (DRAWEXE headless errors identically).
+    /// ocad runtime does not host (the reference binary, run headless,
+    /// errors identically).
     Viewer,
 }
 

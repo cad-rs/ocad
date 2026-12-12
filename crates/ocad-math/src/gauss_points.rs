@@ -1,11 +1,12 @@
-//! The Gauss-Legendre abscissae and weights of `GaussPoints.cxx`
-//! (`math.cxx` Point/Weight tables): one leading dummy entry, then the
-//! positive-half tables of orders 1..61 concatenated. `gauss_points` /
-//! `gauss_weights` rebuild the full order-N set with the OCCT symmetry
-//! scheme (math.cxx L1960-L1997). The literals are the OCCT table
+//! The reference's Gauss-Legendre abscissae and weight tables: one leading
+//! dummy entry, then the positive-half tables of orders 1..61 concatenated.
+//! `gauss_points` / `gauss_weights` rebuild the full order-N set with the
+//! reference's symmetry scheme. The literals are the reference table
 //! verbatim, so the numerics stay bit-compatible.
+//! Provenance: docs/tech-selection.md.
 
-/// The half-table of abscissae (OCCT `Point[]`, 1-based with a dummy at 0).
+/// The half-table of abscissae (the reference's `Point[]`, 1-based with a
+/// dummy at 0).
 #[rustfmt::skip]
 const POINT: [f64; 962] = [
     0.0, 0.0, 0.5773502691896257, 0.7745966692414834,
@@ -251,7 +252,7 @@ const POINT: [f64; 962] = [
     0.05105890670797435, 0.0,
 ];
 
-/// The half-table of weights (OCCT `Weight[]`).
+/// The half-table of weights (the reference's `Weight[]`).
 #[rustfmt::skip]
 const WEIGHT: [f64; 962] = [
     0.0, 2.0, 1.0, 0.5555555555555556,
@@ -497,8 +498,8 @@ const WEIGHT: [f64; 962] = [
     0.051014487038696245, 0.05108111944078199,
 ];
 
-/// `math::GaussPoints` — the order-N abscissae, unordered (the OCCT
-/// construction fills the positive half then mirrors it).
+/// The order-N abscissae, unordered (the reference construction fills the
+/// positive half then mirrors it).
 pub fn gauss_points(order: usize) -> Vec<f64> {
     let mut som = 0usize;
     for i in 1..order {
@@ -515,8 +516,7 @@ pub fn gauss_points(order: usize) -> Vec<f64> {
     out
 }
 
-/// `math::GaussWeights` — the order-N weights, same slot layout as
-/// [`gauss_points`].
+/// The order-N weights, same slot layout as [`gauss_points`].
 pub fn gauss_weights(order: usize) -> Vec<f64> {
     let mut som = 0usize;
     for i in 1..order {
@@ -533,7 +533,7 @@ pub fn gauss_weights(order: usize) -> Vec<f64> {
     out
 }
 
-/// `math::GaussPointsMax` — the largest tabulated order.
+/// The largest tabulated order of the reference tables.
 pub const GAUSS_POINTS_MAX: usize = 61;
 
 #[cfg(test)]

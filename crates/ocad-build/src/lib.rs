@@ -78,7 +78,7 @@ impl BodyBuilder {
                 t0: range.0,
                 t1: range.1,
             })?;
-        // OCCT's edge check (BRepLib_MakeEdge.cxx L628-634): a PERIODIC
+        // The reference's edge check: a PERIODIC
         // curve accepts parameters outside its base period (each evaluates
         // modulo the period), requiring only a positive sweep within one
         // period; an open curve requires the range inside its domain.

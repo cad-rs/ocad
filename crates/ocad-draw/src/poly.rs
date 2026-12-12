@@ -1,11 +1,11 @@
-//! The 2D polygon commands (GeometryTest_PolyCommands.cxx):
+//! The 2D polygon commands (the reference polygon command library):
 //!
-//!   * `polygon2d name nbnodes x1 y1 ...` — L208-L235, the bare node list.
-//!   * `addpolygonnode polygon x y` — the 2D arm of AddNode L242-L270:
+//!   * `polygon2d name nbnodes x1 y1 ...` — the bare node list.
+//!   * `addpolygonnode polygon x y` — the 2D arm of AddNode:
 //!     append one node.
 //!   * `polygonprops polygon [-area var] [-perimeter var]` —
-//!     PolygonProps L237-L274 over Poly::PolygonProperties (Poly.hxx
-//!     L166-L196): the shoelace area relative to the first node and the
+//!     PolygonProps over Poly::PolygonProperties: the shoelace area
+//!     relative to the first node and the
 //!     closed perimeter, printed on the result channel and stored into
 //!     the named DRAW variables.
 
@@ -68,7 +68,7 @@ pub fn polygonprops(session: &mut Session, args: &[String]) -> Result<String, St
         "Perimeter = {}\n",
         crate::props::occt_double(perimeter)
     ));
-    // L251-266: the -area / -perimeter tails store into the named
+    // The -area / -perimeter tails store into the named
     // variables; any other word errors (and stops the scan).
     let mut at = 1usize;
     while at < args.len() {
@@ -95,7 +95,7 @@ pub fn polygonprops(session: &mut Session, args: &[String]) -> Result<String, St
     Ok(out)
 }
 
-/// Poly::PolygonProperties (Poly.hxx L166-L196): the area sums the cross
+/// Poly::PolygonProperties: the area sums the cross
 /// products relative to the FIRST node (the shoelace in reference form),
 /// the perimeter closes back to that node; fewer than two nodes answers
 /// zeros.

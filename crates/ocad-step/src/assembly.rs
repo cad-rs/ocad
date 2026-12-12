@@ -1,8 +1,8 @@
 //! Assembly structure reading (L-04 foundation, L-06 data): products,
 //! occurrence hierarchy, and per-instance rigid transforms.
 //!
-//! Reference behavior (read-only, nothing copied, 5.7): OCCT
-//! `STEPCAFControl_Reader` treats each `NEXT_ASSEMBLY_USAGE_OCCURRENCE`
+//! Reference behavior (read-only, nothing copied, 5.7): the reference STEP
+//! reader treats each `NEXT_ASSEMBLY_USAGE_OCCURRENCE`
 //! (linked through a `PRODUCT_DEFINITION_SHAPE` to a
 //! `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`) as one component placement;
 //! the `ITEM_DEFINED_TRANSFORMATION(item1, item2)` becomes the rigid
@@ -11,7 +11,7 @@
 //! transforms compose along the tree. The self-developed reference
 //! `rcad-step` reads only the NAUO parent/child links and bakes transforms
 //! into coordinates when writing, so the transform semantics above follow
-//! OCCT and the as1 corpus instead.
+//! the reference reader and the as1 corpus instead.
 //!
 //! Structure is recorded flat (same policy as the topology records in
 //! [`crate::geom`]): products, occurrences, and per-occurrence placements;
@@ -92,7 +92,8 @@ impl Rigid3 {
     }
 
     /// The transform from the `item1` frame to the `item2` frame, matching
-    /// OCCT's `gp_Trsf::SetTransformation(Ax3Targ, Ax3Orig)` behavior.
+    /// the reference's set-transformation-from-frames behavior (target
+    /// frame, origin frame).
     pub fn from_placements(item1: &AxisFrame, item2: &AxisFrame) -> Self {
         let r1 = Matrix3::from_columns(&[item1.x, item1.y, item1.z]);
         let r2 = Matrix3::from_columns(&[item2.x, item2.y, item2.z]);

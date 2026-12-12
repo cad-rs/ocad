@@ -3,7 +3,7 @@
 //! unchanged).
 //!
 //! ```text
-//! case.tcl --(tclsh, real Tcl)--> DrawResources/*.tcl (OCCT's own check procs)
+//! case script --(tclsh, real Tcl)--> the reference check procs (sourced Tcl resources)
 //!                                       |
 //!                              DRAW command frames (protocol.rs)
 //!                                       v

@@ -32,14 +32,14 @@ pub enum Curve3 {
     Hyperbola(ocad_geom::Hyperbola3),
     /// (Rational) B-spline, clamped.
     Spline(BSplineCurve),
-    /// Trimmed carrier: the window (u1, u2) in BASIS parameters — OCCT's
-    /// Geom_TrimmedCurve does NOT re-base (FirstParameter() returns uTrim1,
-    /// Geom_TrimmedCurve.cxx L255-L268). sense=false is the reversed
-    /// traversal (OCCT's SetTrim U1>U2 -> Reverse, L78-L84): points stay,
-    /// derivatives flip sign.
+    /// Trimmed carrier: the window (u1, u2) in BASIS parameters — the
+    /// reference's trimmed curve does NOT re-base (its first parameter
+    /// stays uTrim1). sense=false is the reversed traversal (the
+    /// reference's trim with U1>U2 reverses): points stay, derivatives
+    /// flip sign.
     Trimmed(Box<TrimmedCurve3>),
     /// Offset carrier: basis shifted by `distance` along the normal defined
-    /// by a reference direction (Geom_OffsetCurve).
+    /// by a reference direction (the reference's offset curve).
     Offset(Box<OffsetCurve3>),
 }
 
@@ -56,7 +56,7 @@ pub struct TrimmedCurve3 {
 
 /// The offset-curve carrier payload: `P(u) = B(u) + d * (T x D)/|T x D|`
 /// with `T` the basis first derivative and `D` the reference direction
-/// (Geom_OffsetCurveUtils.pxx L48-L62).
+/// (the reference's offset-curve evaluation).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OffsetCurve3 {
     pub basis: Curve3,
@@ -161,7 +161,8 @@ impl Curve3 {
                 sense: t2.sense,
             })),
             // A rigid transform has scale factor 1, so the offset value
-            // carries through unchanged (OCCT: offsetValue *= |scale|).
+            // carries through unchanged (the reference scales the offset
+            // value by |scale|).
             Curve3::Offset(o) => Curve3::Offset(Box::new(OffsetCurve3 {
                 basis: o.basis.transformed(t),
                 distance: o.distance,
@@ -171,7 +172,7 @@ impl Curve3 {
     }
 }
 
-/// The 3D offset evaluation (Geom_OffsetCurveUtils.pxx L48-L62):
+/// The 3D offset evaluation (the reference's offset-curve formula):
 /// `P(u) = B(u) + (T x D) * d / |T x D|` with `T` the basis first
 /// derivative at `u` and `D` the reference direction.
 pub fn offset3_point(
@@ -209,8 +210,8 @@ pub enum Surface {
     Spline(BSplineSurface),
     /// Surface of revolution over a carried basis curve.
     Revolution(RevolutionSurface),
-    /// Offset surface over a carried basis surface (Geom_OffsetSurface):
-    /// every point moves `distance` along the basis normal.
+    /// Offset surface over a carried basis surface (the reference's offset
+    /// surface): every point moves `distance` along the basis normal.
     Offset(Box<OffsetSurface>),
 }
 
@@ -278,7 +279,7 @@ impl Surface {
     }
 }
 
-/// An offset surface (Geom_OffsetSurface): the basis surface pushed by
+/// An offset surface (the reference's offset surface): the basis surface pushed by
 /// `distance` along its own parametrization normal (the normalized
 /// Du x Dv). The domain is the basis domain. Derivatives are not carried
 /// (the DRAW iso slice samples the offset positions); the iso commands
@@ -291,7 +292,7 @@ pub struct OffsetSurface {
 
 impl OffsetSurface {
     /// Position at `(u, v)`: the basis point plus the offset along the
-    /// basis normal (Geom_OffsetSurfaceUtils' `P = B + d * N` shape).
+    /// basis normal (the reference's `P = B + d * N` shape).
     pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
         let base = self.basis.point(u, v)?;
         let (du, dv) = basis_derivatives(&self.basis, u, v)?;
@@ -349,7 +350,7 @@ fn basis_derivatives(
     }
 }
 
-/// A surface of revolution (Geom_SurfaceOfRevolution): the basis curve
+/// A surface of revolution (the reference's surface of revolution): the basis curve
 /// revolved by the angle `u` around the axis through `origin` along `dir`,
 /// right-hand rule; `v` runs in the basis curve's own parametrization, so
 /// the v-domain is the basis domain and the u-domain is one turn
@@ -364,7 +365,7 @@ pub struct RevolutionSurface {
 
 impl RevolutionSurface {
     /// Builds the surface. `dir` must be finite and non-zero; it is
-    /// normalized here (gp_Ax1 keeps a gp_Dir).
+    /// normalized here (the reference's axis keeps a unit direction).
     pub fn try_new(
         basis: Curve3,
         origin: Point3<f64>,
@@ -441,7 +442,8 @@ impl RevolutionSurface {
 }
 
 /// Rodrigues' rotation of `p` about the axis through `origin` along the
-/// unit `dir`, by the angle `u` (right-hand rule — gp_Trsf::SetRotation).
+/// unit `dir`, by the angle `u` (right-hand rule — the reference's
+/// rotation transform).
 fn rotate_about(
     p: &Point3<f64>,
     origin: Point3<f64>,
@@ -643,7 +645,8 @@ mod compound_tests {
     use ocad_geom::{Circle3, Line3, TrimmedCurve2};
 
     /// TrimmedCurve3: the window stays in basis parameters; sense=false
-    /// flips the derivative sign only (Geom_TrimmedCurve.cxx L255-L268).
+    /// flips the derivative sign only (the reference's trimmed-curve
+    /// semantics).
     #[test]
     fn trimmed_window_and_reversal() {
         let line = Line3::try_new(Point3::origin(), Vector3::new(1.0, 0.0, 0.0)).unwrap();
@@ -666,8 +669,8 @@ mod compound_tests {
         assert_eq!(reversed.derivative(4.0), Ok(Vector3::new(-1.0, 0.0, 0.0)));
     }
 
-    /// OffsetCurve3: P(u) = B(u) + (T x D) * d / |T x D| (Geom_OffsetCurveUtils.pxx
-    /// L48-L62). A +Z line with reference +X offsets toward +Y.
+    /// OffsetCurve3: P(u) = B(u) + (T x D) * d / |T x D| (the reference's
+    /// offset-curve formula). A +Z line with reference +X offsets toward +Y.
     #[test]
     fn offset_point_formula() {
         let line =

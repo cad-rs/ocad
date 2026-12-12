@@ -1,11 +1,11 @@
 //! The DRAW command table.
 //!
-//! One entry per OCCT `theCommands.Add(...)` registration the ocad kernel
-//! can back today; `bind` mirrors the `DBRep::Set(a[k], ...)` the OCCT
-//! handler performs, so the prelude can reproduce the Tcl variable side
-//! effect that every downstream command and every `check*` proc relies on
-//! (`upvar ${shape} ${shape}` in CheckCommands.tcl L218). Later command
-//! families append here per the corpus slice that needs them.
+//! One entry per reference command registration the ocad kernel can back
+//! today; `bind` mirrors the shape store the reference handler performs,
+//! so the prelude can reproduce the Tcl variable side effect that every
+//! downstream command and every `check*` proc relies on (the reference
+//! check procs link each lookup variable to itself with `upvar`). Later
+//! command families append here per the corpus slice that needs them.
 
 use crate::booleans;
 use crate::checks;
@@ -25,21 +25,21 @@ use crate::session::Session;
 use crate::surfaces;
 use crate::transform;
 
-/// The OCCT Tcl-variable side effect a command's handler performs, which the
-/// prelude reproduces (`Draw::Set` -> `Tcl_SetVar(name, name, 0)` at
-/// Draw_VariableCommands.cxx L836-846, every DRAW variable being a
-/// same-named Tcl global).
+/// The reference Tcl-variable side effect a command's handler performs,
+/// which the prelude reproduces (the store lands as
+/// `Tcl_SetVar(name, name, 0)`, every DRAW variable being a same-named
+/// Tcl global).
 #[derive(Debug, Clone, Copy)]
 pub enum Bind {
-    /// The single-carrier form (`DrawTrSurf::Set(a[1], ...)`, the result
-    /// stored under the first argument's name — the OCCT `a[1]` IS ocad's
-    /// `args[0]`, the command word excluded).
+    /// The single-carrier form (the result stored under the first
+    /// argument's name — the reference's `a[1]` IS ocad's `args[0]`, the
+    /// command word excluded).
     Arg,
-    /// The `copy`/`renamevar` handler (Draw_VariableCommands.cxx L521-553):
-    /// `Draw::Set(from, null)` unsets the source Tcl variable and
-    /// `Draw::Set(to, D)` mints the destination one. The handler has
-    /// already moved the drawable server-side by the time the prelude
-    /// runs, so the source names must be captured BEFORE the RPC.
+    /// The `copy`/`renamevar` handler: storing null unsets the source Tcl
+    /// variable and storing the moved drawable mints the destination one.
+    /// The handler has already moved the drawable server-side by the time
+    /// the prelude runs, so the source names must be captured BEFORE the
+    /// RPC.
     Rename,
 }
 
@@ -56,7 +56,7 @@ pub struct Registry {
 
 /// Visualization / environment command names accepted as no-ops (the
 /// rcad-draw batch whitelist): the corpus `checkview` legs reach these
-/// through OCCT's own StandardViews.tcl procs, which the runner sources.
+/// through the reference's own view procs, which the runner sources.
 /// Every word only drives the viewer; none has its RESULT captured in the
 /// corpus slices so far, so a no-op never invents a verdict.
 const NOOP_COMMANDS: &[&str] = &[
@@ -178,9 +178,10 @@ impl Registry {
                     bind: None,
                     handler: props::lprops,
                 },
-                // The harness command the corpus `<group>/begin` scripts arm
-                // (Draw_BasicCommands.cxx). `dchrono`/`dlog`/`decho`/`meminfo`
-                // follow with the corpus slices that reference them.
+                // The harness command the corpus `<group>/begin` scripts
+                // arm in the reference's basic command library.
+                // `dchrono`/`dlog`/`decho`/`meminfo` follow with the corpus
+                // slices that reference them.
                 Command {
                     name: "cpulimit",
                     bind: None,
@@ -196,8 +197,8 @@ impl Registry {
                     bind: None,
                     handler: transform::trotate,
                 },
-                // The curve-carrier surface (GeomliteTest_CurveCommands.cxx).
-                // Every constructor stores under a[1] -> bind = Arg.
+                // The curve-carrier slice of the reference's curve command
+                // library. Every constructor stores under a[1] -> bind = Arg.
                 Command {
                     name: "point",
                     bind: Some(Bind::Arg),
@@ -328,9 +329,9 @@ impl Registry {
                     bind: Some(Bind::Arg),
                     handler: curves::offset,
                 },
-                // The pole-curve constructors (GeomliteTest_CurveCommands.cxx
-                // polecurve L351-L452 / polecurve2d L454-L553). Every
-                // constructor stores under a[1] -> bind = Arg.
+                // The pole-curve constructors (the reference's
+                // `polecurve`/`polecurve2d` commands). Every constructor
+                // stores under a[1] -> bind = Arg.
                 Command {
                     name: "bsplinecurve",
                     bind: Some(Bind::Arg),
@@ -351,8 +352,8 @@ impl Registry {
                     bind: Some(Bind::Arg),
                     handler: polecurves::beziercurve2d,
                 },
-                // The in-place pole-curve edits (L586-L1083): they mutate the
-                // stored carrier, so no rebind rides along.
+                // The in-place pole-curve edits: they mutate the stored
+                // carrier, so no rebind rides along.
                 Command {
                     name: "incdeg",
                     bind: None,
@@ -383,13 +384,12 @@ impl Registry {
                     bind: None,
                     handler: polecurves::insertpole,
                 },
-                // The 2D tangency slice
-                // (GeometryTest_CurveTanCommands.cxx L351-L367): the
-                // qualified carriers store under a[1] -> bind = Arg.
-                // `circ2d3Tan` stores the solution circles name_1..N
-                // server-side only (the OCCT handler's DrawTrSurf::Set mints
-                // those Tcl variables; the corpus reads them back through
-                // checklength alone).
+                // The 2D tangency slice (the reference's curve-tangency
+                // command library): the qualified carriers store under
+                // a[1] -> bind = Arg. `circ2d3Tan` stores the solution
+                // circles name_1..N server-side only (the reference handler
+                // stores those Tcl variables; the corpus reads them back
+                // through checklength alone).
                 Command {
                     name: "qcircle",
                     bind: Some(Bind::Arg),
@@ -405,10 +405,11 @@ impl Registry {
                     bind: None,
                     handler: cirtan::circ2d3_tan,
                 },
-                // `checkview` without a viewer: DRAWEXE headless errors with
-                // its own "View 1 doesn't exists!" at the screenshot arm —
-                // our runtime carries no viewer either, so the same error
-                // keeps viewer-dependent cases honestly environment-skipped.
+                // `checkview` without a viewer: the reference binary run
+                // headless errors with its own "View 1 doesn't exists!" at
+                // the screenshot arm — our runtime carries no viewer either,
+                // so the same error keeps viewer-dependent cases honestly
+                // environment-skipped.
                 Command {
                     name: "checkview",
                     bind: None,
@@ -424,12 +425,12 @@ impl Registry {
                     bind: Some(Bind::Rename),
                     handler: commands::renamevar,
                 },
-                // The restore/project slice: the GeomTools RLE reader
-                // (restore.rs), the pcurve projection (project.rs) and
-                // the surface carriers (surfaces.rs). Every constructor
+                // The restore/project slice: the reference-format RLE
+                // reader (restore.rs), the pcurve projection (project.rs)
+                // and the surface carriers (surfaces.rs). Every constructor
                 // stores under a[1] -> bind = Arg (restore echoes its own
-                // name argument, so the prelude rebind matches OCCT's
-                // Draw::Set(aVarName, drawable)).
+                // name argument, so the prelude rebind matches the
+                // reference's store-under-own-name side effect).
                 Command {
                     name: "restore",
                     bind: Some(Bind::Arg),
@@ -455,7 +456,7 @@ impl Registry {
                     bind: Some(Bind::Arg),
                     handler: surfaces::mkface,
                 },
-                // The iso-grid slice (GeomliteTest_SurfaceCommands.cxx):
+                // The iso-grid slice (the reference's surface command library):
                 // plane under a[1] -> Arg; the degree/pole edits mutate the
                 // stored carrier in place; nbiso is viewer state; the iso
                 // extracts store under a[1] -> Arg.
@@ -497,7 +498,7 @@ impl Registry {
                 // The law/polygon/2dproj slice: the law grid 1D spline
                 // (law under a[1] -> Arg), the in-place movelaw edit, the
                 // 2D point projection (ext_N stored server-side, echo on
-                // the result channel), and the Poly_Polygon2D commands.
+                // the result channel), and the 2D polygon commands.
                 Command {
                     name: "law",
                     bind: Some(Bind::Arg),
@@ -528,8 +529,8 @@ impl Registry {
                     bind: None,
                     handler: poly::polygonprops,
                 },
-                // The BOPTest direct operations (BOPTest_BOPCommands.cxx
-                // L82-L92): the result shape goes to a[1], hence bind = Arg.
+                // The reference's direct boolean operations: the result
+                // shape goes to a[1], hence bind = Arg.
                 Command {
                     name: "bcommon",
                     bind: Some(Bind::Arg),
@@ -545,8 +546,8 @@ impl Registry {
                     bind: Some(Bind::Arg),
                     handler: booleans::bcut,
                 },
-                // The staged BOPTest family (bopsmt): `bop s1 s2` stores the
-                // pair, the builders read it — the result name is a[0]
+                // The staged boolean family (`bopsmt`): `bop s1 s2` stores
+                // the pair, the builders read it — the result name is a[0]
                 // (bind = Arg), like the direct operations above.
                 Command {
                     name: "bop",
@@ -573,14 +574,15 @@ impl Registry {
                     bind: Some(Bind::Arg),
                     handler: booleans::boptuc,
                 },
-                // The validity command (BRepTest_CheckCommands.cxx).
+                // The validity command (the reference's check command library).
                 Command {
                     name: "checkshape",
                     bind: None,
                     handler: checks::checkshape,
                 },
-                // The primitive builders (BRepTest_PrimitiveCommands.cxx):
-                // pcylinder/cylinder and pcone/cone share handlers per pair.
+                // The primitive builders (the reference's primitive command
+                // library): pcylinder/cylinder and pcone/cone share handlers
+                // per pair.
                 Command {
                     name: "pcylinder",
                     bind: None,

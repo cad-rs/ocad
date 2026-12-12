@@ -1,10 +1,10 @@
-//! The `checkshape` DRAW command (BRepTest_CheckCommands.cxx L1048): the
-//! ocad validity caliber over one stored shape. OCCT's analyzer runs a
-//! per-status taxonomy (BRepCheck_Analyzer + BRepCheck_Status.hxx); the
+//! The `checkshape` DRAW command (the reference check commands): the
+//! ocad validity caliber over one stored shape. The reference analyzer runs
+//! a per-status taxonomy; the
 //! ocad caliber checks what the kernel already guarantees elsewhere —
 //! every edge of the shell used exactly twice, and a positive exact
 //! volume — the same closure contract the boolean pipeline's stage 5
-//! enforces. Output texts match the OCCT contextual dump so the corpus
+//! enforces. Output texts match the reference contextual dump so the corpus
 //! bad-word rules (`/\bFaulty\b/`) and the `checkfaults` proc read them
 //! unchanged.
 

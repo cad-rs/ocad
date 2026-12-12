@@ -4,12 +4,12 @@
 //! runtime, re-measure the produced shapes, and compare our printed values
 //! with the script constants character for character.
 //!
-//! The comparison is a measurement, not a gate. OCCT's own corpus judges
-//! these lines with a 1% relative tolerance (`CheckCommands.tcl`,
-//! `depsilon`), and the trailing digits of the 17-significant-digit
-//! `checklength` constants follow the quadrature of whoever integrates
-//! them (OCCT's `GCPnts_AbscissaPoint` vs the ocad carriers' exact
-//! analytic / per-span Simpson). The report splits mismatches so
+//! The comparison is a measurement, not a gate. The reference corpus
+//! judges these lines with a 1% relative tolerance, and the trailing
+//! digits of the 17-significant-digit `checklength` constants follow the
+//! quadrature of whoever integrates them (the reference's arc-length
+//! parameterization vs the ocad carriers' exact analytic / per-span
+//! Simpson). The report splits mismatches so
 //! kernel-side rounding bugs surface separately from inherent
 //! trailing-digit divergence.
 

@@ -1,10 +1,10 @@
-//! Damped Newton minimization with convexity control
-//! (`math_NewtonMinimum.cxx`): eigenvalue check on the Hessian
-//! (non-convexity shifted by `CTol + 0.1·|λmin|` when allowed), LU solve for
-//! the step (`math_Gauss` here is nalgebra's LU), optional boundary
-//! projection, step halving on evaluation failure and the ×0.4 backtracking.
-//! Convergence needs two consecutive passes of `IsConverged` (step norm or
-//! value change within `XTol`).
+//! Damped Newton minimization with convexity control: eigenvalue check on
+//! the Hessian (non-convexity shifted by `CTol + 0.1·|λmin|` when allowed),
+//! LU solve for the step (the reference's dense Gauss solve is nalgebra's
+//! LU here), optional boundary projection, step halving on evaluation
+//! failure and the ×0.4 backtracking. Convergence needs two consecutive
+//! passes of `IsConverged` (step norm or value change within `XTol`).
+//! Provenance: docs/tech-selection.md.
 
 use crate::functions::FunctionWithHessian;
 use nalgebra::linalg::LU;
@@ -21,7 +21,7 @@ pub struct NewtonMinimumSolution {
     pub iterations: usize,
 }
 
-/// The minimizer configuration (`math_NewtonMinimum` constructor +
+/// The minimizer configuration (the reference solver's constructor +
 /// `SetBoundary`).
 #[derive(Debug, Clone)]
 pub struct NewtonMinimum {
@@ -33,9 +33,9 @@ pub struct NewtonMinimum {
 }
 
 impl NewtonMinimum {
-    /// `math_NewtonMinimum(F, Tolerance, NbIterations, Convexity,
-    /// WithSingularity)` (the OCCT defaults: `NbIterations = 100`,
-    /// `Convexity = 1.0`, `WithSingularity = false`).
+    /// Mirrors the reference solver's constructor `(F, Tolerance,
+    /// NbIterations, Convexity, WithSingularity)` (the reference defaults:
+    /// `NbIterations = 100`, `Convexity = 1.0`, `WithSingularity = false`).
     pub fn new(
         tolerance: f64,
         max_iterations: usize,
@@ -81,7 +81,7 @@ impl NewtonMinimum {
         while within_budget && converged_passes < 2 {
             iteration += 1;
 
-            // Position + convexity (L100-L142).
+            // Position + convexity.
             let (current_value, gradient, mut hessian) = f.values_with_hessian(&current)?;
             if iteration == 1 {
                 previous_minimum = current_value;
@@ -100,18 +100,19 @@ impl NewtonMinimum {
                 }
             }
 
-            // Newton step via LU (the OCCT math_Gauss role, L146-L153).
+            // Newton step via LU (the reference's dense Gauss solve role).
             let lu = LU::new(DMatrix::from_fn(n, n, |r, c| hessian[(r, c)]));
             let solved = lu.solve(&gradient)?;
             if solved.iter().any(|v| !v.is_finite()) {
-                // The OCCT math_Gauss reports failure on a singular matrix.
+                // The reference's Gauss solve reports failure on a singular
+                // matrix.
                 return None;
             }
             for i in 0..n {
                 step[i] = solved[i];
             }
 
-            // Boundary projection (L155-L205).
+            // Boundary projection.
             if let Some((left, right)) = &bounds {
                 let mut clamp_factor = f64::MAX;
                 for i in 0..n {
@@ -132,7 +133,7 @@ impl NewtonMinimum {
                         step *= clamp_factor;
                     } else {
                         // Old point on the border, new point out: nullify
-                        // the offending step coordinates (L190-L202).
+                        // the offending step coordinates.
                         for i in 0..n {
                             if ((current[i] - right[i]).abs() < 1.0e-9 && step[i] < 0.0)
                                 || ((current[i] - left[i]).abs() < 1.0e-9 && step[i] > 0.0)
@@ -144,7 +145,7 @@ impl NewtonMinimum {
                 }
             }
 
-            // Evaluation with halving on failure (L207-L219).
+            // Evaluation with halving on failure.
             let mut candidate;
             loop {
                 candidate = &current - &step;
@@ -157,7 +158,7 @@ impl NewtonMinimum {
                 }
             }
 
-            // Convergence: two consecutive passes (L221-L228).
+            // Convergence: two consecutive passes.
             let step_norm = step.iter().map(|s| s * s).sum::<f64>().sqrt();
             let is_converged = step_norm <= self.tolerance
                 || ((candidate_value - previous_minimum).abs()
@@ -171,8 +172,8 @@ impl NewtonMinimum {
                 break;
             }
 
-            // Control and correction (L230-L260): backtrack by 0.4 until the
-            // value stops rising, then accept only a non-increasing value.
+            // Control and correction: backtrack by 0.4 until the value
+            // stops rising, then accept only a non-increasing value.
             let mut v_iter = candidate_value;
             let mut backtracks = 0usize;
             while v_iter > current_value && backtracks < 10 {
@@ -190,8 +191,8 @@ impl NewtonMinimum {
                 candidate_value = v_iter;
                 within_budget = iteration < self.max_iterations;
             } else {
-                // The value still rises after the backtracks
-                // (math_DirectionSearchError).
+                // The value still rises after the backtracks (the
+                // reference's direction-search error status).
                 return None;
             }
         }
@@ -209,7 +210,7 @@ impl NewtonMinimum {
 mod tests {
     use super::*;
 
-    /// OCCT GTests/math_NewtonMinimum_Test.cxx QuadraticBowlWithHessian:
+    /// The reference test's QuadraticBowlWithHessian case:
     /// f = (x-1)² + 2(y-2)², Hessian [[2,0],[0,4]], minimum (1, 2).
     struct QuadraticBowl;
     impl FunctionWithHessian for QuadraticBowl {
@@ -237,7 +238,7 @@ mod tests {
         assert!(sol.minimum.abs() < 1.0e-12, "{}", sol.minimum);
     }
 
-    /// GTest Quadratic3DWithHessian: minimum (1, 2, 3).
+    /// The reference test's Quadratic3DWithHessian case: minimum (1, 2, 3).
     struct Quadratic3D;
     impl FunctionWithHessian for Quadratic3D {
         fn n_variables(&self) -> usize {

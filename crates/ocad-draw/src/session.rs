@@ -1,8 +1,8 @@
 //! The DRAW session state: the name table and the kernel bodies behind it.
 //!
-//! OCCT keeps one global map from variable name to `TopoDS_Shape`
-//! (`DBRep::Set`/`DBRep::Get`), and every command combines shapes taken from
-//! that one context. An ocad [`Body`] is a whole closed solid, so the session
+//! The reference keeps one global map from variable name to shape, and
+//! every command combines shapes taken from that one context. An ocad
+//! [`Body`] is a whole closed solid, so the session
 //! holds the name -> body table plus the numeric-variable namespace `dset`
 //! populates, and nothing else. Shapes produced by a command are stored under
 //! their DRAW name; identity is the name itself, which is exactly what the
@@ -76,36 +76,41 @@ impl Carrier2 {
     }
 }
 
-/// A DRAW variable. OCCT stores shapes (DBRep), reals (`dset`), plain text and
-/// geometric objects in one Tcl namespace backed by one drawable map; the ocad
-/// runtime carries the kinds the command surface produces and keeps them
-/// apart the way the OCCT maps do — a shape lookup never sees a curve and
-/// vice versa.
+/// A DRAW variable. The reference stores shapes, reals (`dset`), plain text
+/// and geometric objects in one Tcl namespace backed by one drawable map;
+/// the ocad runtime carries the kinds the command surface produces and keeps
+/// them apart the way the reference maps do — a shape lookup never sees a
+/// curve and vice versa.
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)] // the shape IS the session payload; boxing every clone costs more than the padding
 pub enum Var {
     Shape(Body),
-    /// DrawTrSurf curve carrier (`DrawTrSurf::Set(name, Geom_Curve)`).
+    /// A curve carrier stored under a variable name, like the reference's
+    /// curve setter.
     Curve(Curve3),
-    /// The Geom2d half (`DrawTrSurf::Set(name, Geom2d_Curve)`).
+    /// The 2D curve half, like the reference's 2D curve setter.
     Curve2(Curve2),
-    /// `GeometryTest_DrawableQualifiedCurve2d` (the qcircle/qline carrier):
-    /// the curve plus its GccEnt tangency qualifier.
+    /// The qualified 2D curve (the qcircle/qline carrier): the curve plus
+    /// its tangency qualifier.
     QualifiedCurve2(Curve2, ocad_geomalgo::GccPosition),
-    /// `DrawTrSurf::Set(name, gp_Pnt)`.
+    /// Stores a 3D point under a variable name, like the reference's point
+    /// setter.
     Pnt3(Point3<f64>),
-    /// `DrawTrSurf::Set(name, gp_Pnt2d)`.
+    /// Stores a 2D point under a variable name, like the reference's 2D
+    /// point setter.
     Pnt2(Point2<f64>),
-    /// `DrawTrSurf::Set(name, Geom_Surface)`.
+    /// Stores a surface carrier under a variable name, like the reference's
+    /// surface setter.
     Surface(CarrierSurface),
-    /// `DrawTrSurf::Set(name, Poly_Polygon2D)` — the bare node list.
+    /// Stores a 2D polygon (the bare node list) under a variable name, like
+    /// the reference's polygon setter.
     Polygon2(Vec<Point2<f64>>),
     Num(f64),
 }
 
-/// A surface carrier: the underlying surface plus, for a
-/// Geom_RectangularTrimmedSurface, the accessible `(u1, u2, v1, v2)`
-/// window in BASIS parameters (`Bounds()` answers the window, the
+/// A surface carrier: the underlying surface plus, for a trimmed window
+/// carrier, the accessible `(u1, u2, v1, v2)`
+/// window in BASIS parameters (the bounds query answers the window, the
 /// parametrization stays the basis one).
 #[derive(Clone)]
 pub struct CarrierSurface {
@@ -114,7 +119,7 @@ pub struct CarrierSurface {
 }
 
 impl CarrierSurface {
-    /// OCCT `Geom_Surface::Bounds`: the trimmed window when carried, the
+    /// The reference bounds query: the trimmed window when carried, the
     /// natural bounds otherwise (angle-parameterized kinds own one u-turn;
     /// revolution surfaces answer the same).
     pub fn bounds(&self) -> (f64, f64, f64, f64) {
@@ -169,29 +174,30 @@ impl CarrierSurface {
     }
 }
 
-/// `Draw::Get(name, double&)` — the numeric-variable half of the DRAW variable
-/// namespace (`Draw_Number`, set by `dset`).
+/// The numeric-variable half of the DRAW variable namespace (the numbers
+/// `dset` stores).
 impl crate::expr::NumericVars for Session {
     fn get(&mut self, name: &str) -> Option<f64> {
         self.num(name)
     }
 }
 
-/// One DRAW numeric argument: `Draw::Atof` with the session as the variable
-/// namespace. Returns `None` when OCCT would set `Draw_ParseFailed`.
+/// One DRAW numeric argument: the reference expression evaluator with the
+/// session as the variable namespace. Returns `None` when the reference
+/// would flag a parse failure.
 pub fn try_real(session: &mut Session, text: &str) -> Option<f64> {
     let mut out = 0.0;
     crate::expr::parse_real(text, session, &mut out).then_some(out)
 }
 
-/// The shared numeric-argument read of every command: OCCT `Draw::Atof`
-/// (Draw_VariableCommands.cxx L1230-1248) — the expression parser's PREFIX
-/// value is returned regardless of trailing garbage.
+/// The shared numeric-argument read of every command, with the reference
+/// evaluator's semantics: the expression parser's value
+/// is returned regardless of trailing garbage.
 pub fn real(session: &mut Session, text: &str) -> Result<f64, String> {
     Ok(crate::expr::atof(text, session))
 }
 
-/// One DRAW integer argument (`Draw::Atoi` semantics: the numeric
+/// One DRAW integer argument (the reference semantics: the numeric
 /// expression truncated toward zero).
 pub fn int_arg(session: &mut Session, text: &str) -> Result<i32, String> {
     let v = real(session, text)?;
@@ -201,7 +207,7 @@ pub fn int_arg(session: &mut Session, text: &str) -> Result<i32, String> {
     Ok(v as i32)
 }
 
-/// Three consecutive numeric arguments starting at `at` (`gp_Pnt`/`gp_Vec`).
+/// Three consecutive numeric arguments starting at `at` (a point or vector).
 pub fn triple_at(session: &mut Session, args: &[String], at: usize) -> Result<[f64; 3], String> {
     let mut xyz = [0.0f64; 3];
     for (k, slot) in xyz.iter_mut().enumerate() {
@@ -226,12 +232,12 @@ pub fn trim_zeros(text: &str) -> String {
 
 pub struct Session {
     pub vars: HashMap<String, Var>,
-    /// OCCT `Draw_Drawable3D::Protected` — the names `protect` marks
-    /// (Draw_VariableCommands.cxx L380-L397). `dset SCALE 100; protect SCALE`
+    /// The reference's protected flag — the names `protect` marks.
+    /// `dset SCALE 100; protect SCALE`
     /// in every corpus begin script relies on the mark.
     pub protected: HashSet<String>,
     /// Tcl `upvar` links mirrored from the interpreter (`local -> other`).
-    /// OCCT's `Draw::Get(name)` resolves the Tcl VARIABLE `name` before the
+    /// The reference resolves the Tcl VARIABLE `name` before the
     /// drawable lookup; the prelude's `upvar` wrapper forwards every link
     /// here (protocol frame `A`).
     pub aliases: HashMap<String, String>,
@@ -239,24 +245,24 @@ pub struct Session {
     /// the reply's output line, which the Tcl prelude emits with
     /// `puts -nonewline`.
     pub out: String,
-    /// The two-stage BOPTest pair: `bop s1 s2` stores it (OCCT runs the
-    /// PaveFiller there; the ocad pipeline intersects inside its build step),
+    /// The two-stage boolean pair: `bop s1 s2` stores it (the reference
+    /// builds its intersection there; the ocad pipeline intersects inside
+    /// its build step),
     /// `bopcommon`/`bopfuse`/`bopcut`/`boptuc` consume it.
     pub bop_pair: Option<(String, String)>,
 }
 
 impl Session {
     pub fn new() -> Self {
-        // A fresh DRAWEXE process starts with the elapsed-limit watcher
+        // A fresh reference interpreter process starts with the elapsed-limit watcher
         // disarmed; a cargo-borne corpus sweep hosts one session per case
         // in one process, so a case's `cpulimit` must not kill the whole
         // sweep after its session is gone (harness::disarm_elapsed_limit).
         crate::harness::disarm_elapsed_limit();
         let mut vars = HashMap::new();
-        // OCCT `Draw::Set` predefines these numeric variables at startup and
-        // marks every one of them PROTECTED (Draw_VariableCommands.cxx
-        // L1369-L1379); corpus scripts also use them in expressions
-        // (`atan2(1,2)*180/pi`).
+        // The reference predefines these numeric variables at startup and
+        // marks every one of them PROTECTED; corpus scripts also use them in
+        // expressions (`atan2(1,2)*180/pi`).
         vars.insert("pi".to_string(), Var::Num(std::f64::consts::PI));
         vars.insert("pinf".to_string(), Var::Num(f64::MAX));
         vars.insert("minf".to_string(), Var::Num(f64::MIN));
@@ -273,7 +279,7 @@ impl Session {
         }
     }
 
-    /// OCCT `Message::SendWarning() << ...` (the DRAW cout channel).
+    /// The reference's warning stream (the DRAW cout channel).
     pub fn warn(&mut self, text: &str) {
         self.out.push_str("Warning : ");
         self.out.push_str(text);
@@ -281,7 +287,7 @@ impl Session {
     }
 
     /// Resolve a DRAW variable name through the mirrored `upvar` links —
-    /// OCCT `Draw::Get(name)` reads the Tcl VARIABLE `name`, so a link
+    /// the reference reads the Tcl VARIABLE `name`, so a link
     /// `cc -> result` makes `cc` name the drawable stored under `result`.
     /// Self/cyclic links stop immediately.
     pub fn resolve_name(&self, name: &str) -> String {
@@ -295,8 +301,8 @@ impl Session {
         cur
     }
 
-    /// OCCT `DBRep::Get(name)` with the default `theToComplain = false`: a
-    /// missing name or a non-shape variable is `IsNull()`, never an error.
+    /// The reference shape lookup with complaining disabled: a
+    /// missing name or a non-shape variable is a null answer, never an error.
     pub fn shape(&self, name: &str) -> Option<Body> {
         let key = self.resolve_name(name);
         match self.vars.get(&key) {
@@ -307,8 +313,8 @@ impl Session {
 
     /// The 3D carrier view of a name: bare curves carry their natural
     /// domain; trimmed carriers carry their window as the domain (the
-    /// trimmed window IS the basis parameterization — OCCT's
-    /// Geom_TrimmedCurve does not re-base).
+    /// trimmed window IS the basis parameterization — the reference
+    /// trimmed curve does not re-base).
     pub fn carrier3(&self, name: &str) -> Option<Carrier3> {
         let key = self.resolve_name(name);
         match self.vars.get(&key) {
@@ -338,13 +344,13 @@ impl Session {
         })
     }
 
-    /// OCCT `DBRep::Set(name, shape)` — record the body under the DRAW name.
+    /// Record the body under the DRAW name (the reference's shape store).
     pub fn set_shape(&mut self, name: &str, body: Body) {
         self.vars.insert(name.to_string(), Var::Shape(body));
     }
 
-    /// `DrawTrSurf::GetCurve(name)`: a missing name and a name bound to a
-    /// non-curve both yield `None`, matching the null handle the OCCT
+    /// The curve lookup: a missing name and a name bound to a
+    /// non-curve both yield `None`, matching the null handle the reference
     /// commands test before use.
     pub fn curve(&self, name: &str) -> Option<Curve3> {
         let key = self.resolve_name(name);
@@ -354,12 +360,13 @@ impl Session {
         }
     }
 
-    /// `DrawTrSurf::Set(name, Geom_Curve)`.
+    /// Stores a curve under a variable name, like the reference's curve
+    /// setter.
     pub fn set_curve(&mut self, name: &str, curve: Curve3) {
         self.vars.insert(name.to_string(), Var::Curve(curve));
     }
 
-    /// `DrawTrSurf::GetCurve2d(name)`.
+    /// Looks a stored 2D curve up by variable name.
     pub fn curve2d(&self, name: &str) -> Option<Curve2> {
         let key = self.resolve_name(name);
         match self.vars.get(&key) {
@@ -368,13 +375,14 @@ impl Session {
         }
     }
 
-    /// `DrawTrSurf::Set(name, Geom2d_Curve)`.
+    /// Stores a 2D curve under a variable name, like the reference's 2D
+    /// curve setter.
     pub fn set_curve2d(&mut self, name: &str, curve: Curve2) {
         self.vars.insert(name.to_string(), Var::Curve2(curve));
     }
 
-    /// `Draw::Set(name, GeometryTest_DrawableQualifiedCurve2d)` — the
-    /// qcircle/qline carrier.
+    /// Stores the qcircle/qline carrier (curve plus tangency qualifier)
+    /// under a variable name, like the reference's typed setter.
     pub fn set_qualified_curve2(
         &mut self,
         name: &str,
@@ -386,7 +394,7 @@ impl Session {
     }
 
     /// The qualified-carrier read the `circ2d3Tan` dispatch performs
-    /// (`Draw::Get` downcast): `None` for missing names and for any other
+    /// (a typed lookup): `None` for missing names and for any other
     /// variable kind.
     pub fn qualified_curve2(&self, name: &str) -> Option<(Curve2, ocad_geomalgo::GccPosition)> {
         let key = self.resolve_name(name);
@@ -396,7 +404,7 @@ impl Session {
         }
     }
 
-    /// `DrawTrSurf::GetPoint(name)`.
+    /// Looks a stored 3D point up by variable name.
     pub fn point3(&self, name: &str) -> Option<Point3<f64>> {
         let key = self.resolve_name(name);
         match self.vars.get(&key) {
@@ -405,12 +413,13 @@ impl Session {
         }
     }
 
-    /// `DrawTrSurf::Set(name, gp_Pnt)`.
+    /// Stores a 3D point under a variable name, like the reference's point
+    /// setter.
     pub fn set_point3(&mut self, name: &str, p: Point3<f64>) {
         self.vars.insert(name.to_string(), Var::Pnt3(p));
     }
 
-    /// `DrawTrSurf::GetPoint2d(name)`.
+    /// Looks a stored 2D point up by variable name.
     pub fn point2d(&self, name: &str) -> Option<Point2<f64>> {
         let key = self.resolve_name(name);
         match self.vars.get(&key) {
@@ -419,12 +428,13 @@ impl Session {
         }
     }
 
-    /// `DrawTrSurf::Set(name, gp_Pnt2d)`.
+    /// Stores a 2D point under a variable name, like the reference's 2D
+    /// point setter.
     pub fn set_point2d(&mut self, name: &str, p: Point2<f64>) {
         self.vars.insert(name.to_string(), Var::Pnt2(p));
     }
 
-    /// `DrawTrSurf::GetSurface(name)`: a missing name and a name bound to
+    /// The surface lookup: a missing name and a name bound to
     /// a non-surface both yield `None`.
     pub fn surface(&self, name: &str) -> Option<CarrierSurface> {
         let key = self.resolve_name(name);
@@ -434,12 +444,13 @@ impl Session {
         }
     }
 
-    /// `DrawTrSurf::Set(name, Geom_Surface)`.
+    /// Stores a surface carrier under a variable name, like the reference's
+    /// surface setter.
     pub fn set_surface(&mut self, name: &str, carrier: CarrierSurface) {
         self.vars.insert(name.to_string(), Var::Surface(carrier));
     }
 
-    /// `DrawTrSurf::GetPolygon2D(name)`.
+    /// Looks a stored 2D polygon up by variable name.
     pub fn polygon2(&self, name: &str) -> Option<Vec<Point2<f64>>> {
         let key = self.resolve_name(name);
         match self.vars.get(&key) {
@@ -448,12 +459,13 @@ impl Session {
         }
     }
 
-    /// `DrawTrSurf::Set(name, Poly_Polygon2D)`.
+    /// Stores a 2D polygon (the bare node list) under a variable name, like
+    /// the reference's polygon setter.
     pub fn set_polygon2(&mut self, name: &str, nodes: Vec<Point2<f64>>) {
         self.vars.insert(name.to_string(), Var::Polygon2(nodes));
     }
 
-    /// OCCT `Draw::Get(name, double&)` — numeric DRAW variable lookup.
+    /// Numeric DRAW variable lookup, the reference's number getter.
     pub fn num(&self, name: &str) -> Option<f64> {
         match self.vars.get(name) {
             Some(Var::Num(v)) => Some(*v),
@@ -465,9 +477,9 @@ impl Session {
         self.vars.insert(name.to_string(), Var::Num(value));
     }
 
-    /// OCCT `Draw::Set(name, null)` (the removal path): drop the table entry
-    /// for `name` unless protected (the `tracevar` callback refuses the
-    /// unset of a protected drawable, L754-L778). Returns whether the name
+    /// The removal path of the reference's variable store: drop the table
+    /// entry for `name` unless protected (the variable-trace callback
+    /// refuses the unset of a protected drawable). Returns whether the name
     /// was present and removable.
     pub fn erase_var(&mut self, name: &str) -> bool {
         if self.protected.contains(name) {

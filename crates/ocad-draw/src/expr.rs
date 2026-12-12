@@ -1,20 +1,22 @@
-//! OCCT `Draw::Atof` / `Draw::ParseReal` — the DRAW numeric-expression
-//! evaluator.
+//! The DRAW numeric-expression evaluator, with the reference's `Atof` /
+//! `ParseReal` semantics.
 //!
-//! 1:1 transcription of `src/Draw/TKDraw/Draw/Draw_VariableCommands.cxx`
-//! L979-L1270 (`Numeric`, `Alphabetic`, `ParseValue`, `ParseFactor`, `Parse`,
-//! `Draw::Atof`, `Draw::ParseReal`).
+//! 1:1 transcription of the reference's numeric parser (`Numeric`,
+//! `Alphabetic`, `ParseValue`, `ParseFactor`, `Parse`,
+//! `Atof`, `ParseReal`).
 //!
 //! Two branches of the original are resolved locally instead of through the
 //! DRAW interpretor, with the difference recorded here rather than hidden:
-//!   * the bare-identifier branch (`Draw::Get(name, double&)`): the session's
+//!   * the bare-identifier branch (the reference's numeric-variable
+//!     getter): the session's
 //!     numeric table (populated by `dset`) is the DRAW variable namespace, so
 //!     the lookup is a table read.
-//!   * the function-call branch (`aCommands.Eval(theName)`, which runs the
-//!     string as a Tcl command): OCCT registers exactly seven math commands
-//!     (`cos sin tan acos asin atan2 sqrt`, Draw_VariableCommands.cxx
-//!     L1391-L1397). Those seven are applied directly; any other name answers
-//!     `0` with no parse-failure flag (OCCT's failed-Eval result, minus the
+//!   * the function-call branch (the reference evaluates the name as a Tcl
+//!     command): the reference registers exactly seven math commands
+//!     (`cos sin tan acos asin atan2 sqrt`). Those seven are applied
+//!     directly; any other name answers
+//!     `0` with no parse-failure flag (the reference's failed-evaluation
+//!     result, minus the
 //!     cout diagnostic). A script that defines its OWN Tcl function and calls
 //!     it from an expression would therefore differ — not observed in the
 //!     corpus.
@@ -33,12 +35,12 @@ fn failed() -> bool {
     PARSE_FAILED.with(|f| *f.borrow())
 }
 
-/// The variable namespace `Draw::Get(name, double&)` reads.
+/// The variable namespace the reference's numeric getter reads.
 pub trait NumericVars {
     fn get(&mut self, name: &str) -> Option<f64>;
 }
 
-/// OCCT `Draw::Atof(const char*)`: parse one expression and report whether
+/// The reference `Atof`: parse one expression and report whether
 /// anything was left over.
 pub fn atof<V: NumericVars>(text: &str, vars: &mut V) -> f64 {
     let bytes = text.as_bytes();
@@ -52,7 +54,7 @@ pub fn atof<V: NumericVars>(text: &str, vars: &mut V) -> f64 {
     value
 }
 
-/// OCCT `Draw::ParseReal`.
+/// The reference `ParseReal`.
 pub fn parse_real<V: NumericVars>(text: &str, vars: &mut V, out: &mut f64) -> bool {
     let value = atof(text, vars);
     if failed() {
@@ -206,9 +208,11 @@ fn parse_value<V: NumericVars>(b: &[u8], pos: &mut usize, vars: &mut V) -> f64 {
 }
 
 /// The function-call arm of `ParseValue`: `name(a, b, ...)` with the argument
-/// list already scanned. OCCT rewrites the text into `name a b ...` and lets
+/// list already scanned. The reference rewrites the text into `name a b ...`
+/// and lets
 /// the interpretor run it; here the seven registered DRAW math commands are
-/// applied and anything else fails exactly like OCCT's failed `Eval`.
+/// applied and anything else fails exactly like the reference's failed
+/// evaluation.
 fn call_function<V: NumericVars>(b: &[u8], pos: &mut usize, name: &str, vars: &mut V) -> f64 {
     let mut q = *pos;
     skip_blanks(b, &mut q);
@@ -248,16 +252,16 @@ fn call_function<V: NumericVars>(b: &[u8], pos: &mut usize, name: &str, vars: &m
     };
     *pos = q;
 
-    // Each argument is itself an expression (OCCT hands the rewritten text to
-    // the command, whose handler calls Draw::Atof on its own argument).
+    // Each argument is itself an expression (the reference hands the
+    // rewritten text to the command, whose handler re-parses its own
+    // argument).
     let mut args: Vec<f64> = Vec::with_capacity(argc.saturating_sub(1));
     for part in split_args(args_text) {
         let mut inner = 0usize;
         args.push(parse_expr(part.as_bytes(), &mut inner, vars));
     }
 
-    // The seven commands DRAW registers for expressions
-    // (Draw_VariableCommands.cxx L1391-L1397, `trigo`).
+    // The seven commands DRAW registers for expressions.
     match name {
         "cos" => cosine(args.first().copied().unwrap_or(0.0)),
         "sin" => args.first().copied().unwrap_or(0.0).sin(),

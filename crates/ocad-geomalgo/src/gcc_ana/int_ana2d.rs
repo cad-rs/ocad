@@ -1,12 +1,13 @@
-//! Analytic 2D intersections (`IntAna2d_AnaIntersection*.cxx`): one curve is
+//! Analytic 2D intersections: one curve is
 //! parameterized and substituted into the other's implicit quadratic
-//! (`IntAna2d_Conic`), giving a polynomial whose real roots are the
+//! (the [`Conic`] below), giving a polynomial whose real roots are the
 //! intersections. Line/line, line/circle and circle/circle have direct
 //! closed forms; line/conic is a quadratic, circle- and ellipse/conic are
 //! trigonometric, parabola- and hyperbola/conic are quartics.
 //!
-//! Ported 1:1 from OCCT (including `MyDirectPolynomialRoots`' degenerate
-//! retry and `Traitement_Points_Confondus`), Rust-native containers.
+//! Ported 1:1 from the reference implementation (including the internal
+//! direct-polynomial solver's degenerate retry and its coincident-point
+//! merge), Rust-native containers. Provenance: docs/tech-selection.md.
 
 use nalgebra::{Point2, Vector2};
 use ocad_geom::{Circle2, Ellipse2, Hyperbola2, Line2, Parabola2};
@@ -15,18 +16,19 @@ use ocad_math::trigonometric_function_roots::TrigonometricFunctionRoots;
 
 use super::bisec::Bisec;
 
-/// OCCT `Precision::Confusion`.
+/// The reference's confusion tolerance.
 pub(crate) const CONFUSION: f64 = 1.0e-7;
-/// OCCT `gp::Resolution` (`Precision::Resolution`).
+/// The reference's resolution tolerance.
 pub(crate) const RESOLUTION: f64 = 1.0e-12;
 
-/// OCCT `Epsilon(value)` — one machine epsilon scaled by the reference.
+/// The reference's relative epsilon: one machine epsilon scaled by the
+/// value.
 fn epsilon_of(value: f64) -> f64 {
     f64::EPSILON * value.abs()
 }
 
 /// The implicit quadratic `A·x² + B·y² + 2C·xy + 2D·x + 2E·y + F = 0`
-/// (`IntAna2d_Conic.hxx`).
+/// (the reference's implicit conic).
 #[derive(Debug, Clone, Copy)]
 pub struct Conic {
     pub a: f64,
@@ -37,7 +39,8 @@ pub struct Conic {
     pub f: f64,
 }
 
-/// The local frame of a parameterized curve (an OCCT `gp_Ax2d`).
+/// The local frame of a parameterized curve (the reference's 2D axis
+/// frame).
 #[derive(Debug, Clone, Copy)]
 pub struct Frame {
     pub location: Point2<f64>,
@@ -55,12 +58,12 @@ impl Frame {
 }
 
 impl Conic {
-    /// `IntAna2d_Conic::IntAna2d_Conic(const gp_Lin2d&)` (Conic.cxx L23-L31):
+    /// The reference's conic-from-line constructor:
     /// the line coefficients with `f` doubled into the `2E·y` convention.
     pub fn from_line(line: &Line2) -> Self {
         let (dx, dy) = (line.derivative().x, line.derivative().y);
         let (lx, ly) = (line.origin().x, line.origin().y);
-        // gp_Lin2d::Coefficients: A = dy, B = -dx, C = -(A·lx + B·ly).
+        // Reference line coefficients: A = dy, B = -dx, C = -(A·lx + B·ly).
         let a_coef = dy;
         let b_coef = -dx;
         let c_coef = -(a_coef * lx + b_coef * ly);
@@ -74,8 +77,8 @@ impl Conic {
         }
     }
 
-    /// `IntAna2d_Conic(const gp_Circ2d&)` — the direct implicit circle
-    /// (gp_Circ2d.hxx L255-L270).
+    /// The reference's conic-from-circle constructor — the direct implicit
+    /// circle.
     pub fn from_circle(circle: &Circle2) -> Self {
         let (xc, yc) = (circle.center().x, circle.center().y);
         Conic {
@@ -88,15 +91,16 @@ impl Conic {
         }
     }
 
-    /// `gp_Trsf2d::SetTransformation(XAxis)` as a coefficient table: the
-    /// global-to-local projection `(u, v) = T·(x, y, 1)`.
+    /// The reference's 2D transform for the local X axis, as a coefficient
+    /// table: the global-to-local projection `(u, v) = T·(x, y, 1)`.
     fn transform_table(frame: &Frame) -> [f64; 6] {
         let (cx, cy) = (frame.direction.x, frame.direction.y);
         let (lx, ly) = (frame.location.x, frame.location.y);
         [cx, cy, -(cx * lx + cy * ly), -cy, cx, cy * lx - cx * ly]
     }
 
-    /// `IntAna2d_Conic(const gp_Elips2d&)` (gp_Elips2d.cxx Coefficients).
+    /// The reference's conic-from-ellipse constructor (its coefficient
+    /// form).
     pub fn from_ellipse(ellipse: &Ellipse2) -> Self {
         let dmaj = ellipse.major_radius() * ellipse.major_radius();
         let dmin = ellipse.minor_radius() * ellipse.minor_radius();
@@ -133,7 +137,8 @@ impl Conic {
         }
     }
 
-    /// `IntAna2d_Conic(const gp_Parab2d&)` (gp_Parab2d.cxx Coefficients).
+    /// The reference's conic-from-parabola constructor (its coefficient
+    /// form).
     pub fn from_parabola(parabola: &Parabola2) -> Self {
         let p = 2.0 * parabola.focal();
         let [t11, t12, t13, t21, t22, t23] =
@@ -148,7 +153,8 @@ impl Conic {
         }
     }
 
-    /// `IntAna2d_Conic(const gp_Hypr2d&)` (gp_Hypr2d.cxx Coefficients).
+    /// The reference's conic-from-hyperbola constructor (its coefficient
+    /// form).
     pub fn from_hyperbola(hyperbola: &Hyperbola2) -> Self {
         let dmaj = hyperbola.major_radius() * hyperbola.major_radius();
         let dmin = hyperbola.minor_radius() * hyperbola.minor_radius();
@@ -185,7 +191,7 @@ impl Conic {
         }
     }
 
-    /// `IntAna2d_Conic::NewCoefficients` (Conic.cxx L55-L91): re-express the
+    /// The reference's coefficient re-expression: re-express the
     /// quadratic in the axis frame `(X, Y)` of `frame`.
     pub fn new_coefficients(&self, frame: &Frame) -> Conic {
         let t11 = frame.direction.x;
@@ -208,20 +214,20 @@ impl Conic {
 }
 
 /// One intersection point with the parameter on the parameterized curve
-/// (`IntAna2d_IntPoint`); conic-side parameters are not consumed by the
-/// GccAna callers, so only the parametric one is kept.
+/// (the reference's intersection point); conic-side parameters are not
+/// consumed by the bisector callers, so only the parametric one is kept.
 #[derive(Debug, Clone, Copy)]
 pub struct IntPoint2d {
     pub point: Point2<f64>,
     pub param: f64,
 }
 
-/// OCCT `Points_Confondus` (IntAna2d_Outils.cxx L250-L260).
+/// The reference's coincident-point test.
 fn points_confondus(x1: f64, y1: f64, x2: f64, y2: f64) -> bool {
     (x1 - x2).abs() < epsilon_of(x1) && (y1 - y2).abs() < epsilon_of(y1)
 }
 
-/// OCCT `Traitement_Points_Confondus` (IntAna2d_Outils.cxx L266-L297):
+/// The reference's coincident-point merge:
 /// drop the later of each pair of coincident points.
 fn traitement_points_confondus(points: &mut Vec<IntPoint2d>) {
     let mut i = points.len();
@@ -240,7 +246,7 @@ fn traitement_points_confondus(points: &mut Vec<IntPoint2d>) {
     }
 }
 
-/// OCCT `Coord_Ancien_Repere` (IntAna2d_Outils.cxx L301-L320): local frame
+/// The reference's old-frame mapping: local frame
 /// coordinates -> global.
 fn coord_ancien_repere(x1: &mut f64, y1: &mut f64, frame: &Frame) {
     let t11 = frame.direction.x;
@@ -255,7 +261,7 @@ fn coord_ancien_repere(x1: &mut f64, y1: &mut f64, frame: &Frame) {
     *y1 = y0;
 }
 
-/// The analytic intersection state (`IntAna2d_AnaIntersection.hxx`).
+/// The analytic intersection state (the reference's per-pair solver state).
 #[derive(Debug, Clone, Default)]
 pub struct AnaIntersection {
     pub(crate) done: bool,
@@ -301,13 +307,13 @@ impl AnaIntersection {
         self.points[index]
     }
 
-    /// `Perform(gp_Lin2d, gp_Lin2d)` (AnaIntersection_1.cxx L22-L129).
+    /// Line/line intersection.
     pub fn perform_lin_lin(&mut self, l1: &Line2, l2: &Line2) {
         self.done = false;
         let coef = |l: &Line2| {
             let d = l.derivative();
             let o = l.origin();
-            // gp_Lin2d::Coefficients: A = dy, B = -dx, C = -(A·lx + B·ly).
+            // Reference line coefficients: A = dy, B = -dx, C = -(A·lx + B·ly).
             (d.y, -d.x, -(d.y * o.x - d.x * o.y), o, d)
         };
         let (a1, b1, c1, o1, dir1) = coef(l1);
@@ -346,7 +352,7 @@ impl AnaIntersection {
         } else {
             let mut xs = (be1 * ga2 / al1 - be2 * ga1 / al1) / denom;
             let mut ys = (rap * ga1 - ga2) / denom;
-            // The pivot swap exchanges the solution coordinates (L101-L107).
+            // The pivot swap exchanges the solution coordinates.
             if swapped {
                 std::mem::swap(&mut xs, &mut ys);
             }
@@ -370,7 +376,7 @@ impl AnaIntersection {
         self.done = true;
     }
 
-    /// `Perform(gp_Lin2d, gp_Circ2d)` (AnaIntersection_3.cxx L24-L108).
+    /// Line/circle intersection.
     pub fn perform_lin_circ(&mut self, line: &Line2, circle: &Circle2) {
         self.done = false;
         self.iden = false;
@@ -419,7 +425,7 @@ impl AnaIntersection {
         self.done = true;
     }
 
-    /// `Perform(gp_Circ2d, gp_Circ2d)` (AnaIntersection_2.cxx L22-L212).
+    /// Circle/circle intersection.
     pub fn perform_circ_circ(&mut self, c1: &Circle2, c2: &Circle2) {
         self.done = false;
         let d = (c1.center() - c2.center()).norm();
@@ -532,7 +538,7 @@ impl AnaIntersection {
         self.done = true;
     }
 
-    /// `Perform(gp_Lin2d, IntAna2d_Conic)` (AnaIntersection_4.cxx L26-L77):
+    /// Line/conic intersection:
     /// the line parametrization `X = X0 - S·DR_B, Y = Y0 + S·DR_A`.
     pub fn perform_lin_conic(&mut self, line: &Line2, conic: &Conic) {
         self.done = false;
@@ -540,7 +546,7 @@ impl AnaIntersection {
         self.iden = false;
         self.points.clear();
         let (a, b, c, d, e, f) = (conic.a, conic.b, conic.c, conic.d, conic.e, conic.f);
-        // gp_Lin2d::Coefficients gives (A, B) = (dy, -dx); the OCCT
+        // Reference line coefficients give (A, B) = (dy, -dx); the reference
         // parametrization `X = X0 - S*DR_B, Y = Y0 + S*DR_A` then moves along
         // the TRUE line direction.
         let dir = line.derivative();
@@ -574,9 +580,8 @@ impl AnaIntersection {
         self.done = true;
     }
 
-    /// Shared body of the circle- and ellipse-vs-conic performers
-    /// (AnaIntersection_5.cxx L25-L87 / _6.cxx L26-L87): the trigonometric
-    /// route in the curve's own frame.
+    /// Shared body of the circle- and ellipse-vs-conic performers: the
+    /// trigonometric route in the curve's own frame.
     fn perform_trig_conic(
         &mut self,
         frame: Frame,
@@ -628,7 +633,7 @@ impl AnaIntersection {
         self.done = true;
     }
 
-    /// `Perform(gp_Circ2d, IntAna2d_Conic)`.
+    /// Circle/conic intersection.
     pub fn perform_circ_conic(&mut self, circle: &Circle2, conic: &Conic) {
         let frame = Frame::from_parts(circle.center(), circle.x_dir());
         self.perform_trig_conic(
@@ -640,7 +645,7 @@ impl AnaIntersection {
         );
     }
 
-    /// `Perform(gp_Elips2d, IntAna2d_Conic)`.
+    /// Ellipse/conic intersection.
     pub fn perform_ellipse_conic(&mut self, ellipse: &Ellipse2, conic: &Conic) {
         let frame = Frame::from_parts(ellipse.center(), ellipse.x_dir());
         self.perform_trig_conic(
@@ -652,8 +657,8 @@ impl AnaIntersection {
         );
     }
 
-    /// `Perform(gp_Parab2d, IntAna2d_Conic)` (AnaIntersection_7.cxx L26-L82):
-    /// the parametrization `x = y²/(2p)`, `y = y`.
+    /// Parabola/conic intersection: the parametrization `x = y²/(2p)`,
+    /// `y = y`.
     pub fn perform_parabola_conic(&mut self, parabola: &Parabola2, conic: &Conic) {
         self.done = false;
         self.para = false;
@@ -699,7 +704,7 @@ impl AnaIntersection {
         self.done = true;
     }
 
-    /// `Perform(gp_Hypr2d, IntAna2d_Conic)` (AnaIntersection_8.cxx L41-L123):
+    /// Hyperbola/conic intersection:
     /// `x = a·ch(t), y = b·sh(t)` rewritten in `S = exp(t)` (quartic), with
     /// the `S <= epsilon` roots rejected.
     pub fn perform_hyperbola_conic(&mut self, hyperbola: &Hyperbola2, conic: &Conic) {
@@ -757,9 +762,9 @@ impl AnaIntersection {
         self.done = true;
     }
 
-    /// The bisector-pair dispatcher the `GccAna_Circ2d3Tan` constructors
-    /// inline (e.g. _4.cxx L108-L183): the FIRST argument keeps the
-    /// parametric side wherever OCCT passes it first.
+    /// The bisector-pair dispatcher the reference's tangency constructors
+    /// inline: the FIRST argument keeps the
+    /// parametric side wherever the reference passes it first.
     pub fn perform_bisec_pair(&mut self, first: &Bisec, second: &Bisec) {
         use Bisec::*;
         let conic_of = |curve: &Bisec| -> Conic {
@@ -807,12 +812,13 @@ impl AnaIntersection {
     }
 }
 
-/// Arc-length parameter of `p` on `line` (`ElCLib::Parameter`).
+/// Arc-length parameter of `p` on `line` (the reference's parameter
+/// convention).
 pub(crate) fn line_parameter(line: &Line2, p: Point2<f64>) -> f64 {
     (p - line.origin()).dot(&line.derivative())
 }
 
-/// `ElCLib::Parameter(gp_Circ2d, gp_Pnt2d)`: the angle in the circle frame,
+/// The reference's circle parameter: the angle in the circle frame,
 /// normalized to `[0, 2π)`.
 pub(crate) fn circle_parameter(circle: &Circle2, p: Point2<f64>) -> f64 {
     let d = p - circle.center();
@@ -825,12 +831,13 @@ pub(crate) fn circle_parameter(circle: &Circle2, p: Point2<f64>) -> f64 {
     a
 }
 
-/// Angle from vector `from` to vector `to` in `(-π, π]` (gp_Vec2d::Angle).
+/// Angle from vector `from` to vector `to` in `(-π, π]` (the reference's
+/// vector angle).
 fn angle_of(from: Vector2<f64>, to: Vector2<f64>) -> f64 {
     ocad_math::deterministic::atan2(from.x * to.y - from.y * to.x, from.x * to.x + from.y * to.y)
 }
 
-/// `MyDirectPolynomialRoots(A2, A1, A0)` (IntAna2d_Outils.cxx L217-L248) —
+/// The reference's internal quadratic solve —
 /// the plain quadratic without the degenerate retry.
 struct MyRoots {
     done: bool,
@@ -857,7 +864,7 @@ fn my_quadratic(a2: f64, a1: f64, a0: f64) -> MyRoots {
     out
 }
 
-/// `MyDirectPolynomialRoots(A4..A0)` (IntAna2d_Outils.cxx L21-L215): the
+/// The reference's internal quartic solve: the
 /// full quartic first; when the results look numerically suspect, the
 /// degree-reduced polynomials are also solved and merged, then the roots are
 /// filtered by residual and kept in |val| order.
@@ -917,8 +924,8 @@ fn my_quartic(a4: f64, a3: f64, a2: f64, a1: f64, a0: f64) -> MyRoots {
                 val.push(poly(*x));
             }
         };
-        // L97/L122/L147: the shifted-coefficient windows (A4,A3,A2,A1) and
-        // (A3,A2,A1,A0) are CUBICS in OCCT (the 4-arg constructor), and
+        // The reference's shifted-coefficient windows (A4,A3,A2,A1) and
+        // (A3,A2,A1,A0) are CUBICS (its 4-arg constructor), and
         // (A3,A2,A1) is a quadratic — ported verbatim.
         let m4321 = DirectPolynomialRoots::cubic(a4, a3, a2, a1);
         if m4321.is_done() {
@@ -933,7 +940,7 @@ fn my_quartic(a4: f64, a3: f64, a2: f64, a1: f64, a0: f64) -> MyRoots {
             add_roots(m210.roots(), &mut sol, &mut val);
         }
 
-        // Sort jointly by |val| ascending (bubble, L177-L195).
+        // Sort jointly by |val| ascending (bubble).
         let n = sol.len();
         for i in 0..n {
             for j in 1..n - i {
@@ -944,7 +951,7 @@ fn my_quartic(a4: f64, a3: f64, a2: f64, a1: f64, a0: f64) -> MyRoots {
             }
         }
         // Keep at least the complete polynomial's roots, then the small-
-        // residual run that follows (L200-L203; the sentinel is RealLast).
+        // residual run that follows (the sentinel is RealLast).
         let mut kept = 0usize;
         while kept < nb_full || (kept < val.len() && val[kept].abs() < epsilon_of(10000.0)) {
             kept += 1;

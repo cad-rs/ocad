@@ -1,4 +1,5 @@
-//! Primitive-building DRAW commands (`BRepTest_PrimitiveCommands.cxx`):
+//! Primitive-building DRAW commands (the reference primitive command
+//! library):
 //! the `pcylinder`/`cylinder` and `pcone`/`cone` pairs — OCCT registers the
 //! two word forms on the same handler, so the corpus's `pcylinder name R H`
 //! and a direct `cylinder name R H` are one dispatch.
@@ -15,8 +16,8 @@
 use crate::bodies::{cone_body, cylinder_body};
 use crate::session::{Session, try_real};
 
-/// `pcylinder name R H` / `cylinder name R H` (BRepTest_PrimitiveCommands
-/// L252-L297, one handler on both words).
+/// `pcylinder name R H` / `cylinder name R H` (the reference primitive
+/// commands register both word forms on one handler).
 pub fn pcylinder(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() != 3 {
         return Err("Syntax error".to_string());

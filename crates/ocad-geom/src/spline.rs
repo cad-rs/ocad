@@ -202,18 +202,18 @@ impl BSplineCurve {
         }
     }
     // -----------------------------------------------------------------------
-    // Pole-curve editing (the DRAW bspline/bezier editing commands).
+    // Pole-curve editing (the reference's bspline/bezier editing commands).
     //
     // The algorithms follow the standard references — Boehm insertion
-    // (NURBS Book A5.1), Tiller removal (A5.5) and the OCCT
-    // BSplCLib::MovePoint / MovePointAndTangent shapes
-    // (BSplCLib_CurveComputation.pxx L1746-L1830 / BSplCLib_2.cxx
-    // L567-L940). Degree elevation deliberately diverges from OCCT's
+    // (NURBS Book A5.1), Tiller removal (A5.5) and the reference's
+    // move-point / move-point-and-tangent shapes
+    // (docs/tech-selection.md holds the provenance). Degree elevation
+    // deliberately diverges from the reference's
     // Prautzsch averaging (recorded in docs/tech-selection.md 11): the curve
     // is fully segmented (Boehm insertion of interior knots up to
     // multiplicity `degree`) and each Bezier piece is elevated with the
-    // closed form, which produces the same geometry with OCCT's pole count
-    // but a different pole layout when interior knots exist.
+    // closed form, which produces the same geometry with the reference's
+    // pole count but a different pole layout when interior knots exist.
     // -----------------------------------------------------------------------
 
     /// Compact knot view: the distinct knot values with their multiplicities.
@@ -232,8 +232,8 @@ impl BSplineCurve {
         (knots, mults)
     }
 
-    /// 1-based compact index of the domain-start knot (OCCT
-    /// `BSplCLib::FirstUKnotIndex`): the first entry whose cumulative
+    /// 1-based compact index of the domain-start knot (the reference's
+    /// first-knot index): the first entry whose cumulative
     /// multiplicity passes `degree`.
     pub fn first_uknot_index(&self) -> i32 {
         let (_, mults) = self.knots_mults();
@@ -247,8 +247,8 @@ impl BSplineCurve {
         mults.len() as i32
     }
 
-    /// 1-based compact index of the domain-end knot (OCCT
-    /// `BSplCLib::LastUKnotIndex`): the last entry whose cumulative
+    /// 1-based compact index of the domain-end knot (the reference's
+    /// last-knot index): the last entry whose cumulative
     /// multiplicity from the tail passes `degree`.
     pub fn last_uknot_index(&self) -> i32 {
         let (_, mults) = self.knots_mults();
@@ -270,11 +270,10 @@ impl BSplineCurve {
             && self.knots[self.knots.len() - 1] == 1.0
     }
 
-    /// OCCT `Geom_BSplineCurve::InsertKnots` (Geom_BSplineCurve.cxx
-    /// L351-L416 over BSplCLib::PrepareInsertKnots + InsertKnots): each pair
-    /// `(knot, mult)` states the TARGET multiplicity at `knot` (OCCT's
-    /// `Add = false`). Validates the knot window and refines the poles
-    /// through the OCCT Boor scheme (`bspl_ops`).
+    /// The reference's knot insertion: each pair
+    /// `(knot, mult)` states the TARGET multiplicity at `knot` (the
+    /// reference's `Add = false`). Validates the knot window and refines the
+    /// poles through the reference Boor scheme (`bspl_ops`).
     pub fn insert_knots_pairs(&mut self, pairs: &[(f64, i32)]) -> Result<(), GeomError> {
         let (knots, mults) = self.knots_mults();
         let insertions: Vec<crate::bspl_ops::KnotInsertion> = pairs
@@ -291,8 +290,8 @@ impl BSplineCurve {
             return Ok(());
         }
         // The blends run on the HOMOGENEOUS poles (w*x, w*y, w*z, w) — the
-        // space they are exact in for rational carriers (OCCT PLib::SetPoles
-        // packing); the ops answer in the same space.
+        // space they are exact in for rational carriers (the reference's
+        // pole packing); the ops answer in the same space.
         let homogeneous = homogeneous_controls(&self.controls);
         let (np, nk, nm) =
             crate::bspl_ops::insert_knots(self.degree, &homogeneous, &knots, &mults, &insertions);
@@ -306,11 +305,10 @@ impl BSplineCurve {
         self.insert_knots_pairs(&[(u, target_mult)])
     }
 
-    /// OCCT `Geom_BSplineCurve::RemoveKnot` (Geom_BSplineCurve.cxx
-    /// L420-L492 over BSplCLib::RemoveKnot): reduce the multiplicity of the
+    /// The reference's knot removal: reduce the multiplicity of the
     /// compact knot `index` (1-based) to `mult`, rejecting when the
     /// anti-Boor deviation exceeds `tol`. Returns true when the carrier is
-    /// unchanged or the removal succeeded (the OCCT return convention).
+    /// unchanged or the removal succeeded (the reference return convention).
     pub fn remove_knot(&mut self, index: i32, mult: i32, tol: f64) -> bool {
         if mult < 0 {
             return true;
@@ -319,7 +317,7 @@ impl BSplineCurve {
         if index < 1 || index as usize > knots.len() {
             return false;
         }
-        // OCCT L441-L447: step <= 0 is already at the target.
+        // Reference rule: step <= 0 is already at the target.
         if mults[(index - 1) as usize] <= mult {
             return true;
         }
@@ -344,9 +342,9 @@ impl BSplineCurve {
 
     /// Degree elevation to `new_degree` (`incdeg`): full segmentation plus
     /// the closed-form Bezier elevation per piece — docs/tech-selection.md
-    /// 11. The geometry is unchanged; the pole count matches OCCT's
-    /// IncreaseDegree (`poles + step * interior knot count`) and interior
-    /// knots end at multiplicity `new_degree`.
+    /// 11. The geometry is unchanged; the pole count matches the
+    /// reference's degree increase (`poles + step * interior knot count`)
+    /// and interior knots end at multiplicity `new_degree`.
     pub fn increase_degree(&mut self, new_degree: usize) -> Result<(), GeomError> {
         if new_degree <= self.degree {
             return Err(GeomError::DegreeTooSmall);
@@ -411,15 +409,14 @@ impl BSplineCurve {
         Ok(())
     }
 
-    /// OCCT `Geom_BSplineCurve::MovePoint` (Geom_BSplineCurve.cxx L1086-L1108
-    /// over BSplCLib_MovePoint, BSplCLib_CurveComputation.pxx L1746-L1830):
-    /// displace the curve point at `u` by `displ` through the poles in
+    /// The reference's move-point: displace the curve point at `u` by
+    /// `displ` through the poles in
     /// 1-based `[index1, index2]`, distributing the move over the active
     /// window by the inverse basis weights. Returns the modified pole range.
     ///
-    /// The rational arm is always taken (OCCT passes `Weights()` even for
-    /// unit weights; with `w = 1` the coefficient degenerates to the
-    /// polynomial one).
+    /// The rational arm is always taken (the reference passes the weights
+    /// even for unit weights; with `w = 1` the coefficient degenerates to
+    /// the polynomial one).
     pub fn move_point(
         &mut self,
         u: f64,
@@ -486,14 +483,14 @@ impl BSplineCurve {
         (first_index, last_index)
     }
 
-    /// OCCT `Geom_BSplineCurve::MovePointAndTangent` (Geom_BSplineCurve.cxx
-    /// L1123-L1162 over BSplCLib::MovePointAndTangent, BSplCLib_2.cxx
-    /// L567-L940): move the curve point at `u` by `delta` and its tangent by
+    /// The reference's move-point-and-tangent: move the curve point at `u`
+    /// by `delta` and its tangent by
     /// `delta_deriv` through two cubic ramp functions built over the
     /// Schoenberg (Greville) abscissae. `start_cond`/`end_cond` bound the
-    /// pole range that may move (OCCT's `StartingCondition`/`EndingCondition`,
-    /// -1 ..= degree). Returns 0 on success, OCCT's error status otherwise;
-    /// the carrier is unchanged on a nonzero status.
+    /// pole range that may move (the reference's
+    /// `StartingCondition`/`EndingCondition`,
+    /// -1 ..= degree). Returns 0 on success, the reference's error status
+    /// otherwise; the carrier is unchanged on a nonzero status.
     pub fn move_point_and_tangent(
         &mut self,
         u: f64,
@@ -512,8 +509,8 @@ impl BSplineCurve {
             return 2;
         }
         // The window the poles may move in, on the FLAT knot vector (the
-        // OCCT indexes are 1-based: FlatKnots(Lower + Degree) .. Upper -
-        // Degree = the domain ends).
+        // reference indexes are 1-based: flat knots from Lower + Degree up
+        // to Upper - Degree = the domain ends).
         let (dom0, dom1) = self.domain();
         let within = if start_cond == -1 {
             dom0 <= u
@@ -528,9 +525,9 @@ impl BSplineCurve {
             return 1;
         }
         // Schoenberg points: pole i (1-based) averages knots(i+1)..
-        // knots(i+degree) (BSplCLib.cxx L3340-L3357), the 0-based window
+        // knots(i+degree) in the reference, the 0-based window
         // knots[i..i+degree] for i = 1-based ii minus one — i.e. this
-        // loop's `knots[i + 1..i + 1 + p]` (the BuildSchoenbergPoints
+        // loop's `knots[i + 1..i + 1 + p]` (the reference's Schoenberg
         // indexing; an off-by-one here shifts every ramp anchor).
         let schoenberg: Vec<f64> = (0..num_poles)
             .map(|i| {
@@ -541,8 +538,8 @@ impl BSplineCurve {
         let start_num_poles = (start_cond + 2) as usize; // 1-based pole index
         let end_num_poles = num_poles - end_cond as usize - 1;
         let index = locate_in_sorted(&schoenberg, u, start_num_poles - 1, end_num_poles - 1);
-        // OCCT compares against the FLAT knots in the third arm
-        // (BSplCLib_2.cxx L673-L681), not the Schoenberg points — ported
+        // The reference compares against the FLAT knots in the third arm,
+        // not the Schoenberg points — ported
         // verbatim.
         let other_index = if index == start_num_poles - 1 {
             index + 1
@@ -552,7 +549,7 @@ impl BSplineCurve {
             index + 1
         };
         // Ramp anchors, extrapolated when the movable window touches the
-        // curve ends (BSplCLib_2.cxx L688-L707).
+        // curve ends.
         let start_value = if start_num_poles == 1 {
             2.0 * schoenberg[0] - schoenberg[num_poles - 1]
         } else {
@@ -582,8 +579,8 @@ impl BSplineCurve {
             second_fn[ii] = value * value * value;
         }
         // Evaluate both ramps at `u` (value + derivative) in rational form
-        // over the carrier's weights — the same arm OCCT's homogeneous Eval
-        // + RationalDerivatives takes.
+        // over the carrier's weights — the same arm of the reference's
+        // homogeneous evaluation + rational derivatives takes.
         let f1 = self.eval_pole_function(&first_fn, u);
         let f2 = self.eval_pole_function(&second_fn, u);
         // The 2x2 system: f1(U) a + f2(U) b = delta and
@@ -597,7 +594,7 @@ impl BSplineCurve {
         let m10 = -f2[0] / det;
         let m11 = f1[0] / det;
         // a = column 1 of A^{-1} dotted with (delta, dd) — the transpose
-        // solve (BSplCLib_2.cxx L824-L830).
+        // solve.
         let a = m00 * delta + m10 * delta_deriv;
         let b = m01 * delta + m11 * delta_deriv;
         for i in 0..num_poles {
@@ -612,7 +609,7 @@ impl BSplineCurve {
 
     /// Value and first derivative at `u` of the scalar spline whose poles
     /// are `values` under THIS carrier's knot vector and weights (the
-    /// homogeneous-evaluation arm of OCCT's `Eval` for the ramp functions).
+    /// homogeneous-evaluation arm of the reference's ramp evaluation).
     fn eval_pole_function(&self, values: &[f64], u: f64) -> [f64; 2] {
         let n = self.controls.len();
         let k = span(&self.knots, n, self.degree, u);
@@ -648,15 +645,17 @@ impl BSplineCurve {
             w += b * weight;
             dw += d_weights[j] * weight;
         }
-        // Rational form: (A/W)' = (A' - f W')/W (PLib::RationalDerivatives).
+        // Rational form: (A/W)' = (A' - f W')/W (the reference's rational
+        // derivative rule).
         let f = value / w;
         [f, (dvalue - f * dw) / w]
     }
 }
 
-/// OCCT `LocateParameter` over a strictly increasing array (the Schoenberg
+/// The reference's parameter location over a strictly increasing array (the
+/// Schoenberg
 /// points): the position `index` in `[from, to-1]` with `a[index] <= u` and
-/// `u <= a[index + 1]`, epsilon-snapped like BSplCLib.cxx L218-L310 (the
+/// `u <= a[index + 1]`, epsilon-snapped as in the reference (the
 /// Hunt + epsilon bump + clamp; the zero-width-while loop is dead on a
 /// strictly increasing array).
 fn locate_in_sorted(a: &[f64], u: f64, from: usize, to: usize) -> usize {
@@ -1020,7 +1019,7 @@ impl BSplineSurface {
         Ok((a_v.xyz() - s * a_v.w) / a.w)
     }
 
-    /// The exact iso curve at fixed `u = u0` (Geom_BSplineSurface::UIso):
+    /// The exact iso curve at fixed `u = u0` (the reference's u-iso):
     /// the tensor product makes `S(u0, ·)` a B-spline whose poles are the
     /// u-basis values weighting the pole columns — in homogeneous form, so
     /// rational weights ride along exactly.
@@ -1042,7 +1041,7 @@ impl BSplineSurface {
         BSplineCurve::try_new(self.degree_u, self.knots_u.clone(), poles)
     }
 
-    /// The exact iso curve at fixed `v = v0` (Geom_BSplineSurface::VIso).
+    /// The exact iso curve at fixed `v = v0` (the reference's v-iso).
     pub fn iso_curve_v(&self, v0: f64) -> Result<BSplineCurve, GeomError> {
         let (_, v_dom) = self.domain();
         if !(v_dom.0..=v_dom.1).contains(&v0) {
@@ -1061,8 +1060,8 @@ impl BSplineSurface {
         BSplineCurve::try_new(self.degree_v, self.knots_v.clone(), poles)
     }
 
-    /// OCCT `MovePole(row, col, dp)` (1-based; row indexes U, col V — the
-    /// DRAW `movep` convention): displace one pole by `dp`.
+    /// The reference's `MovePole(row, col, dp)` (1-based; row indexes U,
+    /// col V — the corpus `movep` convention): displace one pole by `dp`.
     pub fn move_pole(&mut self, row: usize, col: usize, dp: Vector3<f64>) -> Result<(), GeomError> {
         if row < 1 || row > self.n_u || col < 1 || col > self.n_v {
             return Err(GeomError::OutOfDomain);
@@ -1075,7 +1074,7 @@ impl BSplineSurface {
         Ok(())
     }
 
-    /// Degree elevation in U (Geom_BSplineSurface::IncreaseDegree's U
+    /// Degree elevation in U (the reference's surface degree increase, U
     /// arm): every v-row elevates as a curve; the rows share their knot
     /// vector, so the elevated layout stays a consistent tensor product.
     pub fn increase_degree_u(&mut self, new_degree: usize) -> Result<(), GeomError> {
@@ -1179,7 +1178,7 @@ mod tests {
 
     // ------------------------------------------------------------------
     // Knot-operation invariants (the bspl_ops math contract): geometry
-    // preservation, count bookkeeping and the OCCT return conventions.
+    // preservation, count bookkeeping and the reference return conventions.
     // ------------------------------------------------------------------
 
     /// Max point deviation between two curves over a dense domain sweep
@@ -1330,8 +1329,8 @@ mod tests {
         // Removing an original interior knot moves the curve: rejected
         // below the anti-Boor deviation (1.0 for this corner), accepted
         // above it. The accept path is anchored against the local
-        // DRAWEXE-8.0.2 `remknot b 2 0 100` run (same construction): the
-        // resulting poles are exactly the DRAWEXE dump.
+        // reference `remknot b 2 0 100` run (same construction): the
+        // resulting poles are exactly the reference dump.
         let mut c = poly_three_segment();
         let before = c.clone();
         assert!(!c.remove_knot(2, 0, 1e-12));
@@ -1341,7 +1340,7 @@ mod tests {
         // The clamped end knots are not removable.
         assert!(!c.remove_knot(1, 0, 1.0));
         assert!(!c.remove_knot(5, 0, 1.0));
-        // Accepted at a generous tolerance; the DRAWEXE anchor.
+        // Accepted at a generous tolerance; the reference anchor.
         assert!(c.remove_knot(2, 0, 100.0));
         let want: Vec<Vector4<f64>> = [
             [0.0, 0.0, 0.0],
@@ -1732,7 +1731,7 @@ mod tests {
     }
 
     /// Degree elevation on the corpus iso chain's patch: bilinear corners
-    /// elevated to 3x3 reproduce the DRAWEXE pole grid
+    /// elevated to 3x3 reproduce the reference pole grid
     /// ((i-1)/3, (j-1)/3, 0) with pole (2,2) lifted by movep.
     #[test]
     fn increase_degree_and_move_pole_reproduce_the_corpus_patch() {

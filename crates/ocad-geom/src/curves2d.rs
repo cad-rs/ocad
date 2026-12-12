@@ -1,5 +1,5 @@
-//! 2D analytic curves (the DRAW curve-carrier runtime, WP0.5): a line by
-//! arc length and a full circle by angle, mirroring the 3D forms of
+//! 2D analytic curves (the reference's curve-carrier runtime, WP0.5): a
+//! line by arc length and a full circle by angle, mirroring the 3D forms of
 //! [`crate::analytic`].
 
 use nalgebra::{Point2, Vector2};
@@ -15,7 +15,8 @@ pub struct Line2 {
 
 impl Line2 {
     /// Builds a 2D line from its anchor point and direction. The direction
-    /// is normalized on the way in (the DRAW carrier takes raw numbers).
+    /// is normalized on the way in (the reference carrier takes raw
+    /// numbers).
     pub fn try_new(origin: Point2<f64>, direction: Vector2<f64>) -> Result<Self, GeomError> {
         let norm = direction.norm();
         if !norm.is_finite() || norm <= 1e-12 {
@@ -112,7 +113,7 @@ impl Circle2 {
         self.y_dir
     }
 
-    /// Whether the frame is direct (`gp_Circ2d::IsDirect`).
+    /// Whether the frame is direct (the reference's `IsDirect`).
     pub fn is_direct(&self) -> bool {
         self.x_dir.x * self.y_dir.y - self.x_dir.y * self.y_dir.x >= 0.0
     }
@@ -131,10 +132,10 @@ impl Circle2 {
     }
 }
 
-/// The curve carried by a DRAW 2D carrier slot: [`Line2`] by arc length,
+/// The curve carried by a 2D carrier slot: [`Line2`] by arc length,
 /// [`Circle2`] by angle, and the B-spline carrier (the 3D rational type
-/// reused with z pinned to zero — the 2D conversions of the DRAW runtime
-/// produce exactly that).
+/// reused with z pinned to zero — the 2D conversions of the reference
+/// runtime produce exactly that).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Curve2 {
     /// Straight carrier.
@@ -153,7 +154,7 @@ pub enum Curve2 {
     /// reversed traversal (derivatives flip sign).
     Trimmed(Box<TrimmedCurve2>),
     /// Offset carrier: basis shifted by `distance` along the clockwise
-    /// normal (T.y, -T.x) — Geom2d_OffsetCurveUtils.pxx L51.
+    /// normal (T.y, -T.x), as in the reference.
     Offset(Box<OffsetCurve2>),
 }
 
@@ -186,8 +187,9 @@ impl Curve2 {
                 let p = s.point(t).unwrap_or_default();
                 Point2::new(p.x, p.y)
             }
-            // The trimmed window IS the basis parameterization (OCCT's
-            // Geom_TrimmedCurve keeps basis parameters, no re-basing).
+            // The trimmed window IS the basis parameterization (the
+            // reference's trimmed carrier keeps basis parameters, no
+            // re-basing).
             Curve2::Trimmed(t2) => t2.basis.point(t),
             Curve2::Offset(o) => offset2_point(&o.basis, t, o.distance),
         }
@@ -267,8 +269,7 @@ impl Curve2 {
     }
 }
 
-/// The 2D offset evaluation (Geom2d_OffsetCurveUtils.pxx L44-L54):
-/// `P(u) = B(u) + d * (T.y, -T.x) / |T|`.
+/// The 2D offset evaluation: `P(u) = B(u) + d * (T.y, -T.x) / |T|`.
 pub fn offset2_point(basis: &Curve2, u: f64, distance: f64) -> Point2<f64> {
     let p = basis.point(u);
     let t = basis.derivative(u);
@@ -286,8 +287,8 @@ mod tests {
     use super::*;
 
     /// The 2D offset normal (T.y, -T.x) is the CLOCKWISE rotation of the
-    /// tangent — OUTER for a CCW circle (Geom2d_OffsetCurveUtils.pxx
-    /// L51; DRAWEXE anchor: r=20 offset +10 measures 188.4956).
+    /// tangent — OUTER for a CCW circle (reference anchor: r=20 offset +10
+    /// measures 188.4956).
     #[test]
     fn offset_normal_is_the_clockwise_rotation() {
         let c = Circle2::try_new(Point2::origin(), Vector2::new(1.0, 0.0), None, 20.0).unwrap();
@@ -311,7 +312,7 @@ mod tests {
     }
 
     /// The trimmed 2D carrier with sense=false flips the derivative sign
-    /// (OCCT SetTrim U1>U2 -> Reverse) while the points stay.
+    /// (the reference's trim reverses for U1 > U2) while the points stay.
     #[test]
     fn trimmed_reversal_flips_derivatives_only() {
         let line = Line2::try_new(Point2::origin(), Vector2::new(1.0, 0.0)).unwrap();
@@ -328,8 +329,8 @@ mod tests {
             sense: false,
         }));
         // This runtime's trimmed carrier: the window (u1, u2) stays in
-        // BASIS parameters (OCCT's Geom_TrimmedCurve does not re-base,
-        // Geom_TrimmedCurve.cxx L255-L268) and sense=false is the reversed
+        // BASIS parameters (the reference's trimmed carrier does not
+        // re-base) and sense=false is the reversed
         // TRAVERSAL flag — evaluation stays at the basis parameter, only
         // the derivative direction flips (the converted/length consumers
         // read exactly these two).
@@ -362,7 +363,7 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// 2D conics — the carrier forms of the DRAW geometry grids
+// 2D conics — the carrier forms of the reference geometry grids
 // ---------------------------------------------------------------------------
 
 /// A 2D ellipse centered at `center`: `P(u) = C + R·cos(u)·X + r·sin(u)·Y`
@@ -452,8 +453,9 @@ impl Ellipse2 {
         -self.major_radius * cos(u) * self.x_dir - self.minor_radius * sin(u) * self.y_dir
     }
 
-    /// Whether the frame is direct (`gp_Elips2d::IsDirect`: the parameter
-    /// flip the 2D intersection code applies for indirect frames).
+    /// Whether the frame is direct (the reference's `IsDirect`: the
+    /// parameter flip the 2D intersection code applies for indirect
+    /// frames).
     pub fn is_direct(&self) -> bool {
         self.x_dir.x * self.y_dir.y - self.x_dir.y * self.y_dir.x >= 0.0
     }
@@ -471,7 +473,7 @@ pub struct Parabola2 {
 
 impl Parabola2 {
     /// Builds a 2D parabola from its vertex, the focal-axis direction, and
-    /// the focal length (`gp_Parab2d` semantics: X = symmetry axis).
+    /// the focal length (reference semantics: X = symmetry axis).
     pub fn try_new(
         vertex: Point2<f64>,
         x_dir: Vector2<f64>,
@@ -493,8 +495,8 @@ impl Parabola2 {
         })
     }
 
-    /// Builds a 2D parabola with an explicit Y direction (`gp_Ax22d(P, X,
-    /// Y)` semantics) — the transform paths need it because a mirrored
+    /// Builds a 2D parabola with an explicit Y direction (the reference's
+    /// frame semantics) — the transform paths need it because a mirrored
     /// frame's Y is the mirror of the original Y, not a fresh +90 turn.
     pub fn try_new_with_y(
         vertex: Point2<f64>,
@@ -542,7 +544,7 @@ impl Parabola2 {
         self.y_dir
     }
 
-    /// Whether the frame is direct (`gp_Parab2d::IsDirect`); the ocad
+    /// Whether the frame is direct (the reference's `IsDirect`); the ocad
     /// constructor always builds the direct (+90°) frame.
     pub fn is_direct(&self) -> bool {
         self.x_dir.x * self.y_dir.y - self.x_dir.y * self.y_dir.x >= 0.0
@@ -646,14 +648,14 @@ impl Hyperbola2 {
     }
 
     /// Whether the frame is direct (`x × y` is the +90° turn, the
-    /// `gp_Hypr2d::IsDirect` sense the 2D intersection code re-derives).
+    /// reference's `IsDirect` sense the 2D intersection code re-derives).
     pub fn is_direct(&self) -> bool {
         self.x_dir.x * self.y_dir.y - self.x_dir.y * self.y_dir.x >= 0.0
     }
 
-    /// The branch mirrored about the Y axis (`gp_Hypr2d::OtherBranch`,
-    /// gp_Hypr2d.hxx L275-L283: the X direction reverses and the sense is
-    /// kept, which negates both directions).
+    /// The branch mirrored about the Y axis (the reference's `OtherBranch`:
+    /// the X direction reverses and the sense is kept, which negates both
+    /// directions).
     pub fn other_branch(&self) -> Self {
         Self {
             center: self.center,

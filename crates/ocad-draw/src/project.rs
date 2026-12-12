@@ -1,16 +1,16 @@
-//! The `project` DRAW command (GeometryTest_CurveCommands.cxx L384-L496,
-//! registered L1894): project a 3D curve onto a surface and store the 2D
+//! The `project` DRAW command (the reference curve command library):
+//! project a 3D curve onto a surface and store the 2D
 //! pcurve under the first argument.
 //!
-//! OCCT dispatches through GeomProjLib::Curve2d -> ProjLib_ProjectedCurve.
-//! The corpus surfaces are trimmed cylinders and cones; for a non-analytic
-//! curve (the corpus BSplines) OCCT's analytic projector declines and the
-//! ProjLib_ComputeApprox approximation builds the pcurve: exact analytic
-//! sample projections (ElSLib::Parameters), a u-seam continuity walk
-//! (Function_SetUVBounds' Delta corrections), a Bezier-segment fit
+//! The reference dispatches through its projection entry point onto the
+//! projected-curve approximator. The corpus surfaces are trimmed cylinders
+//! and cones; for a non-analytic curve (the corpus BSplines) the reference's
+//! analytic projector declines and its approximation pass builds the
+//! pcurve: exact analytic sample projections, a u-seam continuity walk
+//! (the uv-bounds function's delta corrections), a Bezier-segment fit
 //! converted to BSpline, and a reparametrization onto the 3D curve's
-//! parameter range (the final Geom2d_TrimmedCurve wraps the curve's own
-//! [First, Last] window).
+//! parameter range (the final trim wraps the curve's own [First, Last]
+//! window).
 //!
 //! Deliberate divergence (docs/tech-selection.md 14): the ocad pcurve
 //! keeps OCCT's exact sample projections and seam walk and replaces the
@@ -26,8 +26,8 @@ use crate::session::{Carrier3, Session};
 use ocad_brep::Surface;
 use ocad_geom::{Curve2, TrimmedCurve2};
 
-/// `project result2d c3d surf [-e p] [-v n] [-t tol]`
-/// (GeometryTest_CurveCommands.cxx L384).
+/// `project result2d c3d surf [-e p] [-v n] [-t tol]` (the reference
+/// command).
 pub fn project(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 3 {
         return Err("project: need result, curve and surface names".to_string());
@@ -38,7 +38,7 @@ pub fn project(session: &mut Session, args: &[String]) -> Result<String, String>
     let Some(curve) = session.carrier3(&args[1]) else {
         return Err(format!("{} is not a curve", args[1]));
     };
-    // L56-L89: the flag tail (-e p / -v n / -t tol).
+    // The flag tail (-e p / -v n / -t tol).
     let (mut u1, mut u2, mut v1, mut v2) = surf.bounds();
     let mut verif = 0usize;
     let mut index = 3;
@@ -50,7 +50,7 @@ pub fn project(session: &mut Session, args: &[String]) -> Result<String, String>
         let value = crate::session::real(session, &args[index + 1])?;
         match flag.as_bytes().get(1) {
             Some(b'e') => {
-                // L67-L73: extent the window by p percent on each side.
+                // Extent the window by p percent on each side.
                 let du = value * (u2 - u1) / 100.0;
                 let dv = value * (v2 - v1) / 100.0;
                 u1 -= du;
@@ -75,7 +75,7 @@ pub fn project(session: &mut Session, args: &[String]) -> Result<String, String>
     session.set_curve2d(&args[0], pcurve.clone());
 
     if verif > 0 {
-        // L469-L489: verify at n interior points plus the two ends.
+        // Verify at n interior points plus the two ends.
         let (c0, c1) = curve.domain;
         let du = (c1 - c0) / (verif as f64 + 1.0);
         let mut dist_max = -1.0f64;
@@ -106,7 +106,7 @@ pub fn project(session: &mut Session, args: &[String]) -> Result<String, String>
     Ok(String::new())
 }
 
-/// GeomProjLib::Curve2d over the carried kinds: a trimmed cylinder or cone
+/// The reference's surface projection over the carried kinds: a trimmed cylinder or cone
 /// surface and any curve carrier. The pcurve coordinates are the basis
 /// surface's own (u, v); the surface window only bounds the projection.
 fn curve2d(curve: &Carrier3, surface: &Surface) -> Option<Curve2> {
@@ -148,9 +148,9 @@ fn curve2d(curve: &Carrier3, surface: &Surface) -> Option<Curve2> {
 /// the curve's own window, the exact analytic (u, v) at each, the u seam
 /// walk (continuity from the first sample's normalized angle), and the
 /// global cubic interpolation onto the same parameter range. The result
-/// re-trims to the curve's window exactly as GeomProjLib::Curve2d does
-/// for a Geom_TrimmedCurve basis (U1/U2 intersected with the pcurve's own
-/// domain, which the interpolant spans exactly).
+/// re-trims to the curve's window exactly as the reference does for a
+/// trimmed basis (its window intersected with the pcurve's own domain,
+/// which the interpolant spans exactly).
 fn project_analytic(
     curve: &Carrier3,
     inverse: impl Fn(nalgebra::Point3<f64>) -> (f64, f64),

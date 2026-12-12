@@ -34,7 +34,7 @@ impl Server {
             }
             let header = header.trim_end_matches(['\r', '\n']);
             // Alias frame (prelude `upvar` wrapper): mirror the Tcl link so
-            // drawable lookups follow `Draw::Get` semantics.
+            // drawable lookups follow the reference variable semantics.
             if let Some(rest) = header.strip_prefix("A ") {
                 let parsed =
                     rest.split_once(' ')
@@ -101,14 +101,13 @@ fn dispatch(registry: &Registry, session: &mut Session, argv: &[String]) -> (&'s
         return ("err", format!("unknown command \"{name}\""));
     };
     let args = &argv[1..];
-    // OCCT `Draw_Interpretor` wraps every command in a `catch
-    // (Standard_Failure)` that turns the raise into `TCL_ERROR` with the
-    // result "An exception was caught <what>" (Draw_Interpretor.cxx
-    // L162-176); the DRAW test harness then reports the case as an
-    // exception instead of dying.  A Rust panic is this runtime's
-    // Standard_Failure, so it takes the same exit — an aborted sweep would
-    // hide every later case's verdict and misreport an engine raise as a
-    // runtime crash.
+    // The reference interpretor wraps every command in a catch of its
+    // failure type that turns the raise into `TCL_ERROR` with the
+    // result "An exception was caught <what>"; the DRAW test harness then
+    // reports the case as an exception instead of dying.  A Rust panic is
+    // this runtime's equivalent raise, so it takes the same exit — an
+    // aborted sweep would hide every later case's verdict and misreport
+    // an engine raise as a runtime crash.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         (cmd.handler)(session, args)
     }));
@@ -122,7 +121,7 @@ fn dispatch(registry: &Registry, session: &mut Session, argv: &[String]) -> (&'s
     }
 }
 
-/// The `Standard_Failure` text of a panic payload (`&str` / `String`).
+/// The failure text of a panic payload (`&str` / `String`).
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()

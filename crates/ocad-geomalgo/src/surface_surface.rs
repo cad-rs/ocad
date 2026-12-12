@@ -1,8 +1,9 @@
 //! Face-face surface-surface intersection, closed-form slice (TS-19, G-10).
 //!
 //! Dispatch is by analytic surface kind, in the shape of the reference
-//! pipeline recorded in docs/tech-selection.md (OCCT `IntPatch_ImpImp` + its
-//! `IntAna_QuadQuadGeo` solver, SolveSpace's exact-case ladder): exact
+//! pipeline recorded in docs/tech-selection.md (the reference's
+//! implicit-implicit patch intersection + its quadric-quadric solver,
+//! SolveSpace's exact-case ladder): exact
 //! results first, and every configuration the closed form cannot express is
 //! reported as a typed [`IntersectError::UnsupportedPair`] instead of being
 //! silently handed to numerics. Degenerate contacts (coincident surfaces,
@@ -148,7 +149,7 @@ fn plane_cylinder(
         }
     } else if axis_alignment <= t.angular {
         // Axis parallel to the plane, in the reference solver's shape
-        // (OCCT IntAna_QuadQuadGeo plane/cylinder, IsParallel branch): the
+        // (the reference quadric-quadric solver's parallel branch): the
         // foot of the perpendicular from the axis anchor to the plane is
         // omega = anchor - dist * n; rulings run from omega +/- h * axey
         // with h^2 = r^2 - dist^2 and axey = axis x n (in-plane,

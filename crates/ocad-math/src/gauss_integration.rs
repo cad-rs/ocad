@@ -1,13 +1,12 @@
-//! Gauss-Legendre quadrature over the tabulated points
-//! (`math_GaussSingleIntegration.cxx`): the symmetric-order summation of the
-//! OCCT implementation plus its adaptive interval-doubling overload.
+//! Gauss-Legendre quadrature over the tabulated points: the symmetric-order
+//! summation of the reference implementation plus its adaptive
+//! interval-doubling overload. Provenance: docs/tech-selection.md.
 
 use crate::functions::ScalarFunction;
 use crate::gauss_points::{GAUSS_POINTS_MAX, gauss_points, gauss_weights};
 
-/// One quadrature over `[lower, upper]`
-/// (`math_GaussSingleIntegration::Perform`). Returns `None` when an
-/// evaluation fails.
+/// One quadrature over `[lower, upper]` in the reference's scheme. Returns
+/// `None` when an evaluation fails.
 pub fn integrate_order(
     f: &mut dyn ScalarFunction,
     lower: f64,
@@ -18,7 +17,8 @@ pub fn integrate_order(
     let gauss_p = gauss_points(order);
     let gauss_w = gauss_weights(order);
 
-    // Change of variable to [lower, upper] with the OCCT symmetry split.
+    // Change of variable to [lower, upper] with the reference's symmetry
+    // split.
     let xm = 0.5 * (upper + lower);
     let xr = 0.5 * (upper - lower);
     let mut total = 0.0;
@@ -38,7 +38,7 @@ pub fn integrate_order(
     Some(total * xr)
 }
 
-/// The adaptive form (`math_GaussSingleIntegration(F, L, U, Order, Tol)`):
+/// The reference's adaptive form `(F, L, U, Order, Tol)`:
 /// double the interval count until the estimate stabilizes within `tol`.
 pub fn integrate(
     f: &mut dyn ScalarFunction,

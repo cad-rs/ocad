@@ -1,9 +1,9 @@
-//! The pole-curve commands (`GeomliteTest_CurveCommands.cxx`): the four
-//! constructors `beziercurve` / `bsplinecurve` / `2dbeziercurve` /
-//! `2dbsplinecurve` (`polecurve` L351-L452, `polecurve2d` L454-L553) and the
-//! editing family `incdeg` (L968-L1006), `insertknot` (L806-L867), `remknot`
-//! (L919-L964), `cmovepoint` (L741-L804), `cmovetangent` (L647-L739) and
-//! `insertpole` (L1040-L1083).
+//! The pole-curve commands (the reference pole-curve command library): the
+//! four constructors `beziercurve` / `bsplinecurve` / `2dbeziercurve` /
+//! `2dbsplinecurve` (`polecurve`, `polecurve2d`) and the
+//! editing family `incdeg`, `insertknot`, `remknot`,
+//! `cmovepoint`, `cmovetangent` and
+//! `insertpole`.
 //!
 //! Argument indexes below are OCCT's `a[i]`; the ocad vector drops the
 //! command word, so `a[i] == args[i - 1]` and `n == args.len() + 1`. Both
@@ -13,7 +13,7 @@
 //! placeholder for polynomial cases), `beziercurve` takes weights only when
 //! 4 values per pole arrived.
 //!
-//! The editing commands mutate the DrawTrSurf table in place
+//! The editing commands mutate the drawable table in place
 //! (`Draw::Repaint()` is a no-op here); the degree/knot algorithms live on
 //! the kernel `BSplineCurve` and their reference anchors are recorded in
 //! `docs/tech-selection.md` 11.
@@ -26,17 +26,17 @@ use ocad_geom::{BSplineCurve, Curve2};
 use crate::expr;
 use crate::session::{Session, real};
 
-/// OCCT `Draw::Atoi` (Draw_VariableCommands.cxx L1265-L1268): the `Atof`
+/// OCCT `Draw::Atoi`: the `Atof`
 /// value truncated to int.
 fn atoi(session: &mut Session, text: &str) -> i32 {
     expr::atof(text, session) as i32
 }
 
 // ---------------------------------------------------------------------------
-// polecurve — GeomliteTest_CurveCommands.cxx L351-L452
+// polecurve — the reference pole-curve constructors
 // ---------------------------------------------------------------------------
 
-/// OCCT `bsplinecurve name deg nbk knot mult ... pole w ...` (L404-L451):
+/// OCCT `bsplinecurve name deg nbk knot mult ... pole w ...`:
 /// `np = sigma - deg - 1` poles with a weight each; the DISTINCT knots +
 /// multiplicities are expanded into the kernel's flat knot vector.
 pub fn bsplinecurve(session: &mut Session, args: &[String]) -> Result<String, String> {
@@ -80,7 +80,7 @@ pub fn bsplinecurve(session: &mut Session, args: &[String]) -> Result<String, St
 }
 
 /// OCCT `2dbsplinecurve name deg nbk knot mult ... pole w ...`
-/// (polecurve2d, the `bsplinecurve` arm L507-L553): the 2D twin.
+/// (polecurve2d, the `bsplinecurve` arm): the 2D twin.
 pub fn bsplinecurve2d(session: &mut Session, args: &[String]) -> Result<String, String> {
     let n = args.len() + 1;
     if n < 3 {
@@ -120,7 +120,7 @@ pub fn bsplinecurve2d(session: &mut Session, args: &[String]) -> Result<String, 
     Ok(String::new())
 }
 
-/// OCCT `beziercurve name np pole [weight] ...` (L360-L402): 3 or 4 values
+/// OCCT `beziercurve name np pole [weight] ...`: 3 or 4 values
 /// per pole decide the weight arm.
 pub fn beziercurve(session: &mut Session, args: &[String]) -> Result<String, String> {
     let n = args.len() + 1;
@@ -162,8 +162,8 @@ pub fn beziercurve(session: &mut Session, args: &[String]) -> Result<String, Str
     Ok(String::new())
 }
 
-/// OCCT `2dbeziercurve name np pole [weight] ...` (polecurve2d
-/// L463-L505): 2 or 3 values per pole.
+/// OCCT `2dbeziercurve name np pole [weight] ...` (polecurve2d): 2 or 3
+/// values per pole.
 pub fn beziercurve2d(session: &mut Session, args: &[String]) -> Result<String, String> {
     let n = args.len() + 1;
     if n < 3 {
@@ -233,11 +233,11 @@ fn bezier_from(controls: Vec<Vector4<f64>>) -> Result<BSplineCurve, String> {
 }
 
 // ---------------------------------------------------------------------------
-// incdeg — GeomliteTest_CurveCommands.cxx L968-L1006
+// incdeg — the reference degree elevation command
 // ---------------------------------------------------------------------------
 
 /// OCCT `incdeg name degree` (increasedegree): raises the degree of a
-/// B-spline or Bezier carrier in place; a missing carrier fails (L999-L1003).
+/// B-spline or Bezier carrier in place; a missing carrier fails.
 pub fn incdeg(session: &mut Session, args: &[String]) -> Result<String, String> {
     let n = args.len() + 1;
     if n < 3 {
@@ -269,12 +269,12 @@ pub fn incdeg(session: &mut Session, args: &[String]) -> Result<String, String> 
 }
 
 // ---------------------------------------------------------------------------
-// insertknot — GeomliteTest_CurveCommands.cxx L806-L867
+// insertknot — the reference knot insertion command
 // ---------------------------------------------------------------------------
 
 /// OCCT `insertknot name knot [mult]` / `insertknot name knot mult ...`
 /// (cinsertknot): the 3- and 4-arg forms take `InsertKnot`, the even
-/// multi-knot tail `InsertKnots`. Only B-spline carriers qualify (L816-L821).
+/// multi-knot tail `InsertKnots`. Only B-spline carriers qualify.
 pub fn insertknot(session: &mut Session, args: &[String]) -> Result<String, String> {
     let n = args.len() + 1;
     if n < 4 {
@@ -322,8 +322,8 @@ pub fn insertknot(session: &mut Session, args: &[String]) -> Result<String, Stri
     Err("Syntax error".to_string())
 }
 
-/// Guards the kernel insertion with the OCCT `PrepareInsertKnots` rejection
-/// (BSplCLib.cxx L2072): the added knots must be non-decreasing and lie
+/// Guards the kernel insertion with the OCCT `PrepareInsertKnots` rejection:
+/// the added knots must be non-decreasing and lie
 /// within `[FirstUKnot, LastUKnot]` up to `PConfusion`.
 fn insert_knots(s: &mut BSplineCurve, pairs: &[(f64, i32)]) -> Result<(), String> {
     // The kernel validates the window (OCCT PrepareInsertKnots) and refines
@@ -333,12 +333,11 @@ fn insert_knots(s: &mut BSplineCurve, pairs: &[(f64, i32)]) -> Result<(), String
 }
 
 // ---------------------------------------------------------------------------
-// remknot — GeomliteTest_CurveCommands.cxx L919-L964
+// remknot — the reference knot removal command
 // ---------------------------------------------------------------------------
 
 /// OCCT `remknot name index [mult] [tol]` (cremknot): `RemoveKnot(Index, M,
-/// Tol)`; a `false` return prints `Remove knots failed\n` and still succeeds
-/// (L947-L957).
+/// Tol)`; a `false` return prints `Remove knots failed\n` and still succeeds.
 pub fn remknot(session: &mut Session, args: &[String]) -> Result<String, String> {
     let n = args.len() + 1;
     if n < 3 {
@@ -374,7 +373,7 @@ pub fn remknot(session: &mut Session, args: &[String]) -> Result<String, String>
 }
 
 /// OCCT prints the diagnostic on a refused removal but keeps the command a
-/// success (cremknot L947-L957).
+/// success.
 fn finish_remknot(removed: bool) -> Result<String, String> {
     if removed {
         Ok(String::new())
@@ -384,13 +383,13 @@ fn finish_remknot(removed: bool) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// cmovepoint — GeomliteTest_CurveCommands.cxx L741-L804
+// cmovepoint — the reference pole-window move command
 // ---------------------------------------------------------------------------
 
 /// OCCT `cmovepoint name u dx dy [dz] [i1 i2]` (cmovepoint): displace the
 /// curve point at `u` by `(dx,dy,dz)` through the poles in the 1-based
-/// window, defaulting to `[2, NbPoles-1]` (L758-L761). A missing carrier is
-/// a silent success (L802).
+/// window, defaulting to `[2, NbPoles-1]`. A missing carrier is
+/// a silent success.
 pub fn cmovepoint(session: &mut Session, args: &[String]) -> Result<String, String> {
     let n = args.len() + 1;
     if n < 5 {
@@ -400,7 +399,7 @@ pub fn cmovepoint(session: &mut Session, args: &[String]) -> Result<String, Stri
     let u = real(session, &args[1])?;
     let dx = real(session, &args[2])?;
     let dy = real(session, &args[3])?;
-    // L748-L750: dz arrives with n >= 6 except the n == 7 (indexed) form.
+    // dz arrives with n >= 6 except the n == 7 (indexed) form.
     let dz = if n >= 6 && n != 7 {
         real(session, &args[4])?
     } else {
@@ -426,9 +425,8 @@ pub fn cmovepoint(session: &mut Session, args: &[String]) -> Result<String, Stri
     Ok(String::new())
 }
 
-/// The shared MovePoint body: the OCCT default window `[2, NbPoles-1]`
-/// (cmovepoint L758-L761) and the Standard_OutOfRange guard of
-/// Geom_BSplineCurve::MovePoint (Geom_BSplineCurve.cxx L1089-L1094).
+/// The shared MovePoint body: the reference's default window `[2, NbPoles-1]`
+/// and its out-of-range guard.
 fn apply_move_point(
     s: &mut BSplineCurve,
     u: f64,
@@ -454,7 +452,7 @@ fn apply_move_point(
 }
 
 // ---------------------------------------------------------------------------
-// cmovetangent — GeomliteTest_CurveCommands.cxx L647-L739
+// cmovetangent — the reference point+tangent move command
 // ---------------------------------------------------------------------------
 
 /// OCCT `cmovetangent name u x y [z] tx ty [tz] [cond]` (cmovetangent): move
@@ -516,7 +514,7 @@ pub fn cmovetangent(session: &mut Session, args: &[String]) -> Result<String, St
     Ok(String::new())
 }
 
-/// OCCT L669-L672 / L690-L693: `condition = clamp(Atoi(a[k]), -1, Degree-1)`
+/// OCCT: `condition = clamp(Atoi(a[k]), -1, Degree-1)`
 /// when the condition argument arrived, else 0.
 fn condition_from(arg: Option<&str>, session: &mut Session, degree: i32) -> i32 {
     match arg {
@@ -525,8 +523,8 @@ fn condition_from(arg: Option<&str>, session: &mut Session, degree: i32) -> i32 
     }
 }
 
-/// The deltas of `Geom_BSplineCurve::MovePointAndTangent`
-/// (Geom_BSplineCurve.cxx L1134-L1143): `delta = P - C(u)`,
+/// The deltas of the reference's move-point-and-tangent:
+/// `delta = P - C(u)`,
 /// `delta_deriv = V - C'(u)`.
 fn point_tangent_delta3(
     s: &BSplineCurve,
@@ -564,13 +562,13 @@ fn curve_eval3(
 }
 
 // ---------------------------------------------------------------------------
-// insertpole — GeomliteTest_CurveCommands.cxx L1040-L1083
+// insertpole — the reference pole insertion command
 // ---------------------------------------------------------------------------
 
 /// OCCT `insertpole name index x y [z] [weight]` (insertpole): insert a pole
 /// after 1-based `index` on a Bezier carrier — the 3D form reads the weight
 /// from `a[6]` (n == 7), the 2D form from `a[5]` (n == 6). Non-Bezier
-/// carriers print the OCCT diagnostic and fail (L1075-L1081).
+/// carriers print the OCCT diagnostic and fail.
 pub fn insertpole(session: &mut Session, args: &[String]) -> Result<String, String> {
     let n = args.len() + 1;
     if n < 6 {
@@ -618,14 +616,14 @@ pub fn insertpole(session: &mut Session, args: &[String]) -> Result<String, Stri
     Err("insertpole needs a bezier curve".to_string())
 }
 
-/// OCCT `Geom_BezierCurve::InsertPoleAfter` (Geom_BezierCurve.cxx L210-L280):
+/// The reference's insert-pole-after:
 /// the pole goes in raw (a data-level edit — the curve CHANGES shape) and the
 /// degree grows by one, which our flat-knot Bezier representation carries as
 /// one more clamped copy at each end.
 fn insert_pole_after(s: &mut BSplineCurve, index: i32, p: Vector4<f64>) -> Result<(), String> {
     let nb = s.controls().len() as i32;
     // OCCT bounds the degree at MaxDegree (25) and refuses non-positive
-    // weights (L214-L218).
+    // weights.
     if nb > 25 || p.w <= 0.0 {
         return Err("Standard_ConstructionError: Geom_BezierCurve::InsertPoleAfter".to_string());
     }
@@ -677,7 +675,7 @@ mod tests {
     }
 
     /// `geometry/bsplinecurve/A1`: incdeg to 11 then cmovepoint +-100 times
-    /// at u = 0; the DRAWEXE length is 3.0000000000000004.
+    /// at u = 0; the reference length is 3.0000000000000004.
     #[test]
     fn incdeg_cmovepoint_match_the_corpus_case() {
         let mut s = Session::new();
@@ -737,7 +735,7 @@ mod tests {
     }
 
     /// `geometry/bsplinecurve/A3`: 100 cmovetangent point moves with the
-    /// tangent held; the DRAWEXE length is 8.33469469556281.
+    /// tangent held; the reference length is 8.33469469556281.
     #[test]
     fn cmovetangent_moves_the_point_keeping_the_tangent() {
         let mut s = Session::new();
@@ -834,7 +832,7 @@ mod tests {
         assert!((deriv - d).norm() < 1e-9, "{deriv:?}");
         // The length anchor rides the corpus verdict caliber (checklength's
         // 1% relative): the ramp-based pole spreads after 100 moves differ
-        // from DRAWEXE's layout in the length-equivalent sense, and the
+        // from the reference's layout in the length-equivalent sense, and the
         // Simpson integration adds its own sub-1e-7 caliber on top.
         let text = dispatch(&mut s, &["length", "b1"]).unwrap();
         let value = parse(&text);
@@ -953,7 +951,7 @@ mod tests {
     }
 
     /// `geometry/beziecurve/A1` + `2dbeziecurve/A2`: insertpole extends the
-    /// Bezier; the DRAWEXE lengths are 5.876640301880485 / 7.18436426637848.
+    /// Bezier; the reference lengths are 5.876640301880485 / 7.18436426637848.
     #[test]
     fn insertpole_matches_the_corpus_cases() {
         let mut s = Session::new();
@@ -1102,7 +1100,7 @@ mod tests {
         )
         .unwrap();
         // The Simpson caliber on the 8-knot grid sits at ~1e-7 relative of
-        // the DRAWEXE GCPnts value; the corpus verdict is 1% relative.
+        // the reference length value; the corpus verdict is 1% relative.
         let value = parse(&dispatch(&mut s, &["length", "result"]).unwrap());
         assert!((value - 61.86438747891773).abs() < 1e-3, "{value}");
     }

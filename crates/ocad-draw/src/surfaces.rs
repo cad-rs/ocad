@@ -1,14 +1,14 @@
 //! The surface-carrier DRAW commands of the revsurf slice:
 //!
-//!   * `revsurf` — GeomliteTest_SurfaceCommands.cxx `algosurface`
-//!     L378-L414 (`revsurf name curve x y z dx dy dz` -> Geom_
-//!     SurfaceOfRevolution over a gp_Ax1).
-//!   * `svalue` — the same file's `value` L1169-L1239: surface evaluation
+//!   * `revsurf` — the reference surface command `algosurface`
+//!     (`revsurf name curve x y z dx dy dz` -> a surface of revolution
+//!     over a placed axis).
+//!   * `svalue` — the reference surface `value` command: surface evaluation
 //!     with the Draw::Set output-variable layout (P at 4..6, DU at 7..9,
 //!     DV at 10..12; from 22 arguments on, D2U/D2V/D2UV at 13..21).
-//!   * `mkface` — BRepTest_SurfaceCommands.cxx L63-L121: the 3-argument
-//!     form builds BRepBuilderAPI_MakeFace(surface, Confusion), the
-//!     natural-restriction face; ocad answers a one-face body.
+//!   * `mkface` — the reference surface command: the 3-argument
+//!     form builds the natural-restriction face at the confusion
+//!     tolerance; ocad answers a one-face body.
 
 use nalgebra::Point3;
 
@@ -46,7 +46,7 @@ pub fn revsurf(session: &mut Session, args: &[String]) -> Result<String, String>
 }
 
 /// `svalue name U V [x y z] [dux duy duz] [dvx dvy dvz] [d2u...]` — the
-/// surface `value` command (L1169-L1239). The optional trailing point name
+/// surface `value` command. The optional trailing point name
 /// (argument count mod 3 == 2) stores the point drawable as well.
 pub fn svalue(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 4 {
@@ -76,8 +76,7 @@ pub fn svalue(session: &mut Session, args: &[String]) -> Result<String, String> 
     if n >= 22 {
         // D2U at a[13..15], D2V at a[16..18], D2UV at a[19..21] (the D2
         // overload answers DU/DV too, so both arms share the writes
-        // below — the OCCT handler sets DU/DV OUTSIDE the D2 branch,
-        // L1219-L1223).
+        // below — the OCCT handler sets DU/DV OUTSIDE the D2 branch).
         set(session, 13, evaluation.d2u);
         set(session, 16, evaluation.d2v);
         set(session, 19, evaluation.d2uv);
@@ -161,8 +160,8 @@ fn surface_derivatives(
     ))
 }
 
-/// `mkface result surface` (the natural-restriction form; BRepTest_
-/// SurfaceCommands.cxx L63-L121). The windowed and wire forms follow with
+/// `mkface result surface` (the natural-restriction form). The windowed and
+/// wire forms follow with
 /// the iso slice.
 pub fn mkface(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 2 {
@@ -178,7 +177,7 @@ pub fn mkface(session: &mut Session, args: &[String]) -> Result<String, String> 
     Ok(String::new())
 }
 
-/// The one-natural-face body (the OCCT BRepBuilderAPI_MakeFace arm): a
+/// The one-natural-face body (the OCCT natural-face builder arm): a
 /// faceless-loop body wrapped by the shared shell/solid finisher.
 fn build_face_body(surf: CarrierSurface) -> Body {
     let mut builder = BodyBuilder::new();
@@ -188,8 +187,8 @@ fn build_face_body(surf: CarrierSurface) -> Body {
     crate::bodies::finish(builder, vec![face])
 }
 
-/// The analytic-surface constructors (`anasurface`, GeomliteTest_SurfaceCommands.cxx
-/// L151-L230): `plane name [x y z [dx dy dz [ux uy uz]]]`. The bare form is
+/// The analytic-surface constructors (`anasurface`):
+/// `plane name [x y z [dx dy dz [ux uy uz]]]`. The bare form is
 /// the default Ax3 (origin, +Z axis, +X reference).
 pub fn plane(session: &mut Session, args: &[String]) -> Result<String, String> {
     // The argument-count ladder of the OCCT handler: fewer than five
@@ -221,11 +220,12 @@ pub fn plane(session: &mut Session, args: &[String]) -> Result<String, String> {
     } else {
         nalgebra::Vector3::new(1.0, 0.0, 0.0)
     };
-    // gp_Ax3(P, D, UX): the x direction orthogonalizes against the axis;
-    // a degenerate projection falls back to the automatic x direction.
+    // The placed frame (P, D, UX): the x direction orthogonalizes against
+    // the axis; a degenerate projection falls back to the automatic x
+    // direction.
     let x_part = x_raw - axis * x_raw.dot(&axis);
     let x_dir = if x_part.norm() <= 1e-12 {
-        ocad_geom::gp_ax2_default_x_dir(axis)
+        ocad_geom::default_plane_x_dir(axis)
     } else {
         x_part.normalize()
     };
@@ -242,8 +242,8 @@ pub fn plane(session: &mut Session, args: &[String]) -> Result<String, String> {
     Ok(String::new())
 }
 
-/// `incudeg name degree` / `incvdeg name degree` (`incdegree`,
-/// GeomliteTest_SurfaceCommands.cxx L1505-L1562): raise the U or V degree
+/// `incudeg name degree` / `incvdeg name degree` (`incdegree`):
+/// raise the U or V degree
 /// of a stored BSpline surface in place.
 pub fn incudeg(session: &mut Session, args: &[String]) -> Result<String, String> {
     incdegree(session, args, DegreeDir::U)
@@ -275,7 +275,7 @@ fn incdegree(session: &mut Session, args: &[String], dir: DegreeDir) -> Result<S
         DegreeDir::V => (s.degree_v(), s.degree_u()),
     };
     if current > target {
-        // L1540-1545: the degree may only rise.
+        // The degree may only rise.
         return Err(format!("The Degree must be greater than {current}\n"));
     }
     let mut s = s.clone();
@@ -302,7 +302,7 @@ fn real_usize(session: &mut Session, text: &str) -> Result<usize, String> {
     Ok(v as usize)
 }
 
-/// `movep name row col dx dy dz` (`movepole`, L1298-L1345): displace the
+/// `movep name row col dx dy dz` (`movepole`): displace the
 /// pole at the 1-based (row = U, col = V) grid slot by the delta.
 pub fn movep(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 6 {
@@ -321,7 +321,7 @@ pub fn movep(session: &mut Session, args: &[String]) -> Result<String, String> {
     let Surface::Spline(s) = &carrier.surface else {
         return Err(format!("{} is not a bspline surface", args[0]));
     };
-    // L1319-1324: the pole indices are validated against the grid first.
+    // The pole indices are validated against the grid first.
     if row > s.n_u() || col > s.n_v() {
         return Err("movep: pole index out of range".to_string());
     }
@@ -338,14 +338,14 @@ pub fn movep(session: &mut Session, args: &[String]) -> Result<String, String> {
     Ok(String::new())
 }
 
-/// `nbiso name [names...] nuiso nviso` (DrawTrSurf.cxx L227-L252): the
+/// `nbiso name [names...] nuiso nviso`: the
 /// display iso counts of the surface drawables — pure viewer state, so
 /// the ocad runtime accepts and forgets.
 pub fn nbiso(_session: &mut Session, _args: &[String]) -> Result<String, String> {
     Ok(String::new())
 }
 
-/// `uiso name surface u` / `viso name surface v` (`iso`, L1137-L1167):
+/// `uiso name surface u` / `viso name surface v` (`iso`):
 /// extract the iso curve at the parameter and store it under the name.
 pub fn uiso(session: &mut Session, args: &[String]) -> Result<String, String> {
     iso(session, args, IsoDir::U)
@@ -365,13 +365,13 @@ fn iso(session: &mut Session, args: &[String], dir: IsoDir) -> Result<String, St
         return Err("iso: need curve name, surface name and parameter".to_string());
     }
     let Some(surf) = session.surface(&args[1]) else {
-        // L1153-1161: a null surface drawable answers 0 with no output.
+        // A null surface drawable answers 0 with no output.
         return Ok(String::new());
     };
     let par = crate::session::real(session, &args[2])?;
     let curve = match &surf.surface {
         Surface::Spline(s) => {
-            // The exact pole collapse (Geom_BSplineSurface::UIso/VIso).
+            // The exact pole collapse (the reference's u/v iso).
             let built = match dir {
                 IsoDir::U => s.iso_curve_u(par),
                 IsoDir::V => s.iso_curve_v(par),
@@ -379,8 +379,8 @@ fn iso(session: &mut Session, args: &[String], dir: IsoDir) -> Result<String, St
             Curve3::Spline(built.map_err(|e| format!("iso: {e}"))?)
         }
         Surface::Offset(o) => {
-            // Geom_OffsetSurface::UIso/VIso approximates (AdvApprox over
-            // the basis domain, L657-L690): the same divergence as the
+            // The reference's offset-surface iso approximates (its approximator over
+            // the basis domain): the same divergence as the
             // project pcurve — exact sample positions plus the NURBS Book
             // A9.1 interpolation (docs/tech-selection.md 15).
             let domain = o.domain().map_err(|e| format!("iso: {e}"))?;
@@ -402,7 +402,7 @@ fn iso(session: &mut Session, args: &[String], dir: IsoDir) -> Result<String, St
             Curve3::Spline(spline)
         }
         Surface::Plane(p) => {
-            // Geom_Plane::UIso/VIso: the iso is the straight line through
+            // A plane's iso is the straight line through
             // the anchored offset along the varying direction.
             let origin = match dir {
                 IsoDir::U => p.origin() + p.v_dir() * par,
@@ -433,7 +433,7 @@ mod tests {
 
     /// A revolution over the corpus base_revol curve (revsurf/A1's own
     /// construction) evaluates its first svalue row exactly as the
-    /// DRAWEXE dump: at (0, 1) the basis endpoint sits ON the axis, so DU
+    /// reference dump: at (0, 1) the basis endpoint sits ON the axis, so DU
     /// degenerates to zero while DV carries the basis tangent.
     #[test]
     fn svalue_at_the_axis_point_matches_the_drawexe_dump() {
@@ -508,7 +508,7 @@ mod tests {
     }
 
     /// The revsurf/A1 body: mkface then checkprops -s reproduces the
-    /// DRAWEXE mass 13.8136 through the natural-bounds gauss area.
+    /// reference mass 13.8136 through the natural-bounds gauss area.
     #[test]
     fn mkface_area_matches_the_drawexe_mass() {
         let basis = Curve3::Spline(

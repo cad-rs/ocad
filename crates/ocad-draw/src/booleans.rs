@@ -1,5 +1,5 @@
-//! The BOPTest direct boolean operations over the ocad kernel: `bcommon` /
-//! `bfuse` / `bcut result s1 s2` (BOPTest_BOPCommands.cxx L82-L92, the
+//! The reference direct boolean operations over the ocad kernel: `bcommon`
+//! / `bfuse` / `bcut result s1 s2` (the reference BOP command library's
 //! `bsmt` dispatch arms; the two-stage `bop` family and the section/
 //! curves consumers follow once the kernel hosts them).
 //!
@@ -44,8 +44,8 @@ fn direct(
 
 /// `bop s1 s2`: stores the operand pair for the staged builders. OCCT runs
 /// the PaveFiller here; the ocad pipeline intersects inside its own build
-/// step, so storing the names is the whole stage (BOPTest_BOPCommands.cxx
-/// L196-L246).
+/// step, so storing the names is the whole stage (the reference stage
+/// handler).
 pub fn bop(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() != 2 {
         return Ok(" use bop s1 s2 \n".to_string());
@@ -58,7 +58,7 @@ pub fn bop(session: &mut Session, args: &[String]) -> Result<String, String> {
 }
 
 /// The staged builder behind `bopcommon` / `bopfuse` / `bopcut` / `boptuc`
-/// (BOPTest_BOPCommands.cxx `bopsmt`): the result shape goes to a[0].
+/// (the reference `bopsmt` handler): the result shape goes to a[0].
 /// `boptuc` is CUT21 — the tool subtracted from the object.
 pub fn bopsmt(
     session: &mut Session,

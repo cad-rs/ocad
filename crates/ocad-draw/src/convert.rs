@@ -1,5 +1,5 @@
 //! DRAW `convert result c2d/c3d [qa|c1|s1..s4|po]`
-//! (`GeomliteTest_SurfaceCommands.cxx` `converting`, L545-L612): the
+//! (the reference surface command `converting`): the
 //! analytic carrier to a rational B-spline carrier.
 //!
 //! The ocad kernel carries rational B-splines, so the line/circle
@@ -18,7 +18,7 @@ use ocad_geom::{BSplineCurve, Circle3, Curve2};
 
 use crate::session::Session;
 
-/// OCCT `converting` (L545-L612).
+/// OCCT `converting`.
 pub fn convert(session: &mut Session, args: &[String]) -> Result<String, String> {
     let n = args.len() + 1;
     if n < 3 {
@@ -52,9 +52,9 @@ pub fn convert(session: &mut Session, args: &[String]) -> Result<String, String>
     Err("Syntax error".to_string())
 }
 
-/// GeomConvert::SurfaceToBSplineSurface over the carried kinds
-/// (GeomConvert_1.cxx L342-L436): the trimmed plane becomes the bilinear
-/// patch whose poles sit on the window corners (L410-L426); a stored
+/// The reference surface-to-bspline conversion over the carried kinds:
+/// the trimmed plane becomes the bilinear
+/// patch whose poles sit on the window corners; a stored
 /// B-spline passes through; the quadric conversions (rational periodic
 /// patches) follow with their slices.
 fn surface_to_bspline(
@@ -63,7 +63,7 @@ fn surface_to_bspline(
     match (&v.surface, v.window) {
         (ocad_brep::Surface::Spline(s), _) => Ok(s.clone()),
         (ocad_brep::Surface::Plane(p), Some((u1, u2, v1, v2))) => {
-            // L412-L416: the four window corners, pole (I, J) at U=I, V=J
+            // The four window corners, pole (I, J) at U=I, V=J
             // (ocad's grid stores row-major index = j * n_u + i).
             let pole = |u: f64, vv: f64| {
                 nalgebra::Vector4::new(
@@ -84,7 +84,7 @@ fn surface_to_bspline(
             .map_err(|e| format!("convert: {e}"))
         }
         (ocad_brep::Surface::Plane(_), None) => {
-            // L353-L358: an infinite (unwindowed) surface is refused.
+            // An infinite (unwindowed) surface is refused.
             Err("convert: infinite surface".to_string())
         }
         _ => Err("convert: this surface kind is not carried yet".to_string()),
@@ -198,7 +198,7 @@ fn curve_to_bspline2(v: &crate::session::Carrier2) -> Result<Curve2, String> {
     })
 }
 
-/// Two-pole degree-1 spline of a segment (GeomConvert.cxx L200-214).
+/// Two-pole degree-1 spline of a segment (the reference line conversion).
 fn line_spline(a: Point3<f64>, b: Point3<f64>, u0: f64, u1: f64) -> Result<BSplineCurve, String> {
     BSplineCurve::try_new(
         1,

@@ -1,21 +1,22 @@
-//! The line-search Newton root finder for function systems
-//! (`math_FunctionSetRoot.cxx`): a Newton/SVD direction with quarter-domain
-//! step clamping, boundary trimming, step_scale growth descent, quadratic and
-//! Brent minimization along the direction, and the OCCT stop tests (the
-//! `Save[]` quasi-quadratic acceleration included). Linear algebra is
-//! nalgebra's LU/SVD in place of `math_Gauss`/`math_SVD`/
-//! `math_GaussLeastSquare`.
+//! The line-search Newton root finder for function systems: a Newton/SVD
+//! direction with quarter-domain step clamping, boundary trimming,
+//! step_scale growth descent, quadratic and Brent minimization along the
+//! direction, and the reference stop tests (the `Save[]` quasi-quadratic
+//! acceleration included). Linear algebra is nalgebra's LU/SVD in place of
+//! the reference's Gauss/SVD/least-square solvers.
+//! Provenance: docs/tech-selection.md.
 
 use nalgebra::{DMatrix, DVector, SVD};
 
 use crate::brent_minimum::BrentMinimum;
 use crate::functions::{FunctionSetWithDerivatives, ScalarFunction};
 
-/// Objective magnitude below which the point is a root (OCCT EPS).
+/// Objective magnitude below which the point is a root (reference EPS).
 const EPS_SQRT: f64 = 1.0e-16;
-/// Directional-slope magnitude below which the line search stalls (OCCT EPS).
+/// Directional-slope magnitude below which the line search stalls
+/// (reference EPS).
 const EPS: f64 = 1.0e-32;
-/// Gradient-norm magnitude counted as stationary (OCCT EPS/EPS2 pair).
+/// Gradient-norm magnitude counted as stationary (reference EPS/EPS2 pair).
 const EPS2: f64 = 1.0e-64;
 /// A step must shrink the objective by this factor to count as progress.
 const PROGRESS_FLOOR: f64 = 0.005;
@@ -59,7 +60,7 @@ impl ScalarFunction for LineFunction<'_> {
     }
 }
 
-/// The `SearchDirection` helper (L451-L536): Newton via LU (square), SVD
+/// The `SearchDirection` helper: Newton via LU (square), SVD
 /// (overdetermined or singular), least squares (underdetermined), the
 /// quarter-domain clamp, and the gradient fallback.
 #[allow(clippy::too_many_arguments)]
@@ -106,7 +107,7 @@ fn search_direction(
             }
         }
         std::cmp::Ordering::Less => {
-            // math_GaussLeastSquare: the min-norm least squares.
+            // The reference's min-norm least squares solve.
             let svd = SVD::new(
                 DMatrix::from_fn(n_eq, n_inc, |r, c| jacobian[(r, c)]),
                 true,
@@ -122,7 +123,7 @@ fn search_direction(
         }
     };
 
-    // Block the over-long steps to a quarter of the domain (L496-L508).
+    // Block the over-long steps to a quarter of the domain.
     let ratio = direction
         .iter()
         .zip(inv_length_max.iter())
@@ -144,7 +145,7 @@ fn search_direction(
     (direction, slope, change_direction)
 }
 
-/// The boundary-constrained `SearchDirection` (L539-L620): solve the
+/// The boundary-constrained `SearchDirection`: solve the
 /// sub-problem over the free coordinates, zero the constrained ones.
 fn search_direction_constrained(
     jacobian: &DMatrix<f64>,
@@ -187,7 +188,7 @@ fn search_direction_constrained(
     (direction, slope, changed)
 }
 
-/// `MinimizeDirection` (the 3-point form, L201-L258): Brent over
+/// `MinimizeDirection` (the 3-point form): Brent over
 /// `[P1, P2]` along `P1 - P0`.
 fn minimize_direction_3p(
     f: &dyn FunctionSetWithDerivatives,
@@ -237,7 +238,7 @@ fn minimize_direction_3p(
     }
 }
 
-/// `MinimizeDirection` (the 2-point + derivative form, L263-L437): quadratic
+/// `MinimizeDirection` (the 2-point + derivative form): quadratic
 /// interpolation first, Brent continuation when it does not progress.
 #[allow(clippy::too_many_arguments)]
 fn minimize_direction_2p(
@@ -341,7 +342,7 @@ fn minimize_direction_2p(
     if good { Some(tsol) } else { None }
 }
 
-/// The `Bounds` trimming (L550-L632): clamp `sol` into the domain, tracking
+/// The `Bounds` trimming: clamp `sol` into the domain, tracking
 /// which coordinates hit a boundary (`constraints`) and the shrinking ratio.
 #[allow(clippy::too_many_arguments)]
 fn bounds_trim(
@@ -401,7 +402,7 @@ fn bounds_trim(
     (out, is_new_sol)
 }
 
-/// The solver configuration (`math_FunctionSetRoot`).
+/// The solver configuration (the reference's root finder).
 #[derive(Debug, Clone)]
 pub struct FunctionSetRoot {
     tolerance: DVector<f64>,
@@ -411,8 +412,8 @@ pub struct FunctionSetRoot {
 }
 
 impl FunctionSetRoot {
-    /// `math_FunctionSetRoot(F, Tolerance, NbIterations)`; the bounds stay
-    /// unbounded unless [`FunctionSetRoot::with_bounds`].
+    /// The reference constructor `(F, Tolerance, NbIterations)`; the bounds
+    /// stay unbounded unless [`FunctionSetRoot::with_bounds`].
     pub fn new(tolerance: DVector<f64>, nb_iterations: usize) -> Self {
         FunctionSetRoot {
             tolerance,
@@ -448,8 +449,8 @@ impl FunctionSetRoot {
         let n_eq = f.n_equations();
         let iter_max = self.nb_iterations;
 
-        // Unbounded defaults when no bounds are set (the OCCT RealFirst /
-        // RealLast pair).
+        // Unbounded defaults when no bounds are set (the reference's
+        // RealFirst / RealLast pair).
         let inf_bound = self
             .inf_bound
             .clone()
@@ -464,7 +465,7 @@ impl FunctionSetRoot {
             inv_length_max[i] = 1.0 / ((sup_bound[i] - inf_bound[i]) / 4.0).max(1.0e-9);
         }
 
-        // Initial evaluation + recentering onto the bounds (L868-L890).
+        // Initial evaluation + recentering onto the bounds.
         let mut sol = starting_point.clone();
         for i in 0..n_inc {
             if sol[i] <= inf_bound[i] {
@@ -578,7 +579,7 @@ impl FunctionSetRoot {
                 let mut good;
                 let mut descent_steps = 0usize;
 
-                // Standard processing without boundary handling (L1006-L1092).
+                // Standard processing without boundary handling.
                 if !hit_boundary {
                     while objective / previous_minimum > PROGRESS_FLOOR && !stop {
                         if objective < old_f && slope < 0.0 {
@@ -635,8 +636,8 @@ impl FunctionSetRoot {
                                 if descent_steps == 0 {
                                     // The first step faltered: the quadratic
                                     // interpolation on (SolSave, Delta) with
-                                    // the recorded gradient (OCCT L1035-L1039,
-                                    // the 2-point MinimizeDirection).
+                                    // the recorded gradient (the 2-point
+                                    // MinimizeDirection).
                                     descent_steps += 1;
                                     let dir = delta.clone();
                                     if let Some(tsol) = minimize_direction_2p(
@@ -658,7 +659,7 @@ impl FunctionSetRoot {
                                 {
                                     // Progress was useful: minimize along
                                     // PreviousSolution -> SolSave -> Sol (the
-                                    // 3-point form, OCCT L1040-L1044).
+                                    // 3-point form).
                                     descent_steps += 1;
                                     good = minimize_direction_3p(
                                         f,
@@ -706,7 +707,7 @@ impl FunctionSetRoot {
                     }
                 }
 
-                // Boundary-following branch (L1095-L1268): walk along the
+                // Boundary-following branch: walk along the
                 // boundary with constrained directions, then fall back to
                 // the Brent minimization.
                 if hit_boundary {
@@ -763,7 +764,7 @@ impl FunctionSetRoot {
                         } else {
                             stop = true;
                         }
-                        // The conditional descent (L1204-L1244).
+                        // The conditional descent.
                         while objective / previous_minimum > PROGRESS_FLOOR
                             && objective < old_f
                             && !stop
@@ -807,7 +808,7 @@ impl FunctionSetRoot {
                     if (objective / previous_minimum > PROGRESS_FLOOR && objective >= old_f)
                         || objective >= previous_minimum
                     {
-                        // The 3-point Brent fallback (OCCT L1246-L1262); the
+                        // The 3-point Brent fallback; the
                         // reference bumps its descent counter here, but the
                         // count has no later reader on this path.
                         let mut delta_work = delta.clone();
@@ -853,7 +854,7 @@ impl FunctionSetRoot {
                 }
             }
 
-            // Stop tests (L1280-L1390): the Save[] history acceleration.
+            // Stop tests: the Save[] history acceleration.
             history.push(objective);
             let verif = if change_direction {
                 true
@@ -879,9 +880,9 @@ impl FunctionSetRoot {
                 }
             }
 
-            // Progress analysis (L1392-L1410): flip to the gradient after a
+            // Progress analysis: flip to the gradient after a
             // stalled window; the second flip terminates with Done (a
-            // stationary point of the residual, OCCT L1400-L1412).
+            // stationary point of the residual).
             if objective - previous_minimum <= a_tol_func
                 && iteration > 5
                 && objective >= 0.95 * history[iteration - 5]
@@ -910,7 +911,7 @@ mod tests {
     use super::*;
     use crate::functions::FunctionSet;
 
-    /// OCCT GTests/math_FunctionSetRoot_Test.cxx LinearSystem2D.
+    /// The reference test's LinearSystem2D case.
     struct LinearSystem2D;
     impl FunctionSet for LinearSystem2D {
         fn n_equations(&self) -> usize {
@@ -935,7 +936,7 @@ mod tests {
         }
     }
 
-    /// GTest SingleVariableSystem: x² = 4.
+    /// The reference test's SingleVariableSystem: x² = 4.
     struct SingleVariableSystem;
     impl FunctionSet for SingleVariableSystem {
         fn n_equations(&self) -> usize {
@@ -957,7 +958,7 @@ mod tests {
         }
     }
 
-    /// GTest OverdeterminedSystem: 3 equations in 2 unknowns.
+    /// The reference test's OverdeterminedSystem: 3 equations in 2 unknowns.
     struct OverdeterminedSystem;
     impl FunctionSet for OverdeterminedSystem {
         fn n_equations(&self) -> usize {
@@ -987,7 +988,8 @@ mod tests {
         }
     }
 
-    /// GTest ThreeVariableSystem: x + y + z = 6, 2x - y = 2, z = 2.
+    /// The reference test's ThreeVariableSystem: x + y + z = 6, 2x - y = 2,
+    /// z = 2.
     struct ThreeVariableSystem;
     impl FunctionSet for ThreeVariableSystem {
         fn n_equations(&self) -> usize {

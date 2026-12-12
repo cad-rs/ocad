@@ -1,4 +1,4 @@
-//! The 2D tangency commands (`GeometryTest_CurveTanCommands.cxx`):
+//! The 2D tangency commands (the reference curve-tangency command library):
 //! `qcircle`/`qline` (the qualified-carrier constructor `qcurve`) and
 //! `circ2d3Tan` with its `solutions` reporter. The solutions text is the
 //! command RESULT in Tcl (`set log [circ2d3Tan ...]` captures it), which the
@@ -14,8 +14,9 @@ use ocad_geomalgo::{
 
 use crate::session::{Session, Var, real};
 
-/// `qcurve` (`GeometryTest_CurveTanCommands.cxx` L41-L95): the handler behind
-/// both `qcircle` and `qline`. The stored drawable is the qualified curve.
+/// `qcurve` (the reference qualified-carrier constructor): the handler
+/// behind both `qcircle` and `qline`. The stored drawable is the qualified
+/// curve.
 pub fn qcurve(session: &mut Session, args: &[String], command: &str) -> Result<String, String> {
     if args.len() < 4 {
         return Err("Error: wrong number of argument".to_string());
@@ -66,7 +67,7 @@ pub fn qcurve(session: &mut Session, args: &[String], command: &str) -> Result<S
     };
 
     // GccEnt::PositionFromString: an unrecognized qualifier leaves the
-    // default UNQUALIFIED (OCCT L76-L84).
+    // default UNQUALIFIED.
     let position = GccPosition::from_occt_string(position_text.trim_start_matches('-'))
         .unwrap_or(GccPosition::Unqualified);
 
@@ -74,8 +75,8 @@ pub fn qcurve(session: &mut Session, args: &[String], command: &str) -> Result<S
     Ok(String::new())
 }
 
-/// One DRAW argument triple resolved the way the OCCT handler does
-/// (`Draw::Get` downcast + `DrawTrSurf::GetPoint2d`).
+/// One DRAW argument triple resolved the way the reference handler does
+/// (the name lookup downcast to a qualified curve or a 2D point).
 enum ArgCurve {
     Qualified(Curve2, GccPosition),
     Point(Point2<f64>),
@@ -92,18 +93,18 @@ fn resolve_arg(session: &Session, name: &str) -> ArgCurve {
     ArgCurve::Missing
 }
 
-/// The `solutions` reporter (`GeometryTest_CurveTanCommands.cxx` L96-L160):
-/// the text is the command RESULT, so `$log` captures it.
+/// The `solutions` reporter: the text is the command RESULT, so `$log`
+/// captures it.
 fn solutions(
     session: &mut Session,
     builder: ocad_geomalgo::Circ2d3Tan,
     name: &str,
 ) -> Result<String, String> {
     if !builder.is_done() {
-        // OCCT sends "GccAna_Circ2d3Tan is not done" through the FAIL
-        // channel, which DRAWEXE -f does not print: the Tcl result stays
-        // empty and the script continues. The ocad runtime mirrors that —
-        // out-channel note, empty result.
+        // The reference sends its not-done message through the FAIL
+        // channel, which the reference interpreter's file mode does not
+        // print: the Tcl result stays empty and the script continues. The
+        // ocad runtime mirrors that — out-channel note, empty result.
         session.out.push_str("GccAna_Circ2d3Tan is not done\n");
         return Ok(String::new());
     }
@@ -111,8 +112,8 @@ fn solutions(
     let nb = builder.nb_solutions();
     for (index, solution) in (0..nb).map(|i| (i, builder.solution(i))) {
         let sol_name = format!("{name}_{}", index + 1);
-        // DrawTrSurf::Set(aSolIdName, Geom2d_Circle): the solution circle
-        // becomes a plain 2D curve carrier under its own name.
+        // The reference stores the solution circle as a plain 2D curve
+        // carrier under its own name.
         session.set_curve2d(&sol_name, Curve2::Circle(solution.circle.clone()));
         text.push_str(&format!(
             "circle: {}, qualifiers: {}, {}, {}\n",
@@ -150,8 +151,8 @@ fn solutions(
     Ok(text)
 }
 
-/// The `circ2d3Tan` dispatch (`GeometryTest_CurveTanCommands.cxx` L185-L417):
-/// point/curve kinds resolve the ten constructor combinations.
+/// The `circ2d3Tan` dispatch: point/curve kinds resolve the ten constructor
+/// combinations.
 pub fn circ2d3_tan(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 4 {
         return Err("Error: wrong number of arguments".to_string());
@@ -163,7 +164,7 @@ pub fn circ2d3_tan(session: &mut Session, args: &[String]) -> Result<String, Str
     let tolerance = if args.len() > 4 {
         real(session, &args[4])?
     } else {
-        1.0e-7 // Precision::Confusion
+        1.0e-7 // the reference's confusion tolerance
     };
 
     let qualifier_of = |curve: &Curve2, _position: GccPosition| curve.clone();

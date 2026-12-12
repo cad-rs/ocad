@@ -1,7 +1,7 @@
-//! Direct root finding for real polynomials up to degree 4
-//! (`math_DirectPolynomialRoots.cxx`): stable quadratic formula, Cardano's
-//! cubic, and Ferrari's quartic with coefficient scaling plus a
-//! Newton-Raphson refinement of every root.
+//! Direct root finding for real polynomials up to degree 4: stable
+//! quadratic formula, Cardano's cubic, and Ferrari's quartic with
+//! coefficient scaling plus a Newton-Raphson refinement of every root.
+//! Provenance: docs/tech-selection.md.
 //!
 //! All real roots, unsorted; a constant polynomial "0 = 0" reports infinitely
 //! many roots ([`DirectPolynomialRoots::infinite_roots`]).
@@ -12,9 +12,8 @@ fn epsilon(value: f64) -> f64 {
     f64::EPSILON * value
 }
 
-/// Evaluates the polynomial at `x` by Horner's scheme
-/// (`math_DirectPolynomialRoots.cxx` L64-L72). Coefficients run from the
-/// highest degree down.
+/// Evaluates the polynomial at `x` by Horner's scheme, as in the reference.
+/// Coefficients run from the highest degree down.
 fn evaluate(poly: &[f64], x: f64) -> f64 {
     let mut result = poly[0];
     for &c in &poly[1..] {
@@ -23,7 +22,7 @@ fn evaluate(poly: &[f64], x: f64) -> f64 {
     result
 }
 
-/// Evaluates the polynomial and its derivative in one pass (L75-L89).
+/// Evaluates the polynomial and its derivative in one pass.
 fn evaluate_with_derivative(poly: &[f64], x: f64) -> (f64, f64) {
     let mut value = poly[0] * x + poly[1];
     let mut derivative = poly[0];
@@ -34,8 +33,7 @@ fn evaluate_with_derivative(poly: &[f64], x: f64) -> (f64, f64) {
     (value, derivative)
 }
 
-/// Newton-Raphson refinement, kept only when it improved the residual
-/// (L92-L120).
+/// Newton-Raphson refinement, kept only when it improved the residual.
 fn refine_root(poly: &[f64], guess: f64) -> f64 {
     let initial_value = evaluate(poly, guess);
     let mut solution = guess;
@@ -59,7 +57,7 @@ fn refine_root(poly: &[f64], guess: f64) -> f64 {
     }
 }
 
-/// Base-2 exponent of `value` for coefficient scaling (L147-L158).
+/// Base-2 exponent of `value` for coefficient scaling.
 fn compute_base_exponent(value: f64) -> i32 {
     if value > 1.0 {
         (value.ln() * (1.0 / std::f64::consts::LN_2)) as i32
@@ -70,8 +68,7 @@ fn compute_base_exponent(value: f64) -> i32 {
     }
 }
 
-/// The `p < 0` cubic-discriminant path with the near-multiple-root clamp
-/// (L196-L223).
+/// The `p < 0` cubic-discriminant path with the near-multiple-root clamp.
 fn compute_special_discriminant(beta: f64, gamma: f64, del: f64, a1: f64) -> f64 {
     let sigma = beta * gamma / 3.0 - 2.0 * beta * beta * beta / 27.0;
     let psi = gamma * gamma * (4.0 * gamma - beta * beta) / 27.0;
@@ -91,7 +88,7 @@ fn compute_special_discriminant(beta: f64, gamma: f64, del: f64, a1: f64) -> f64
     0.0
 }
 
-/// Three-real-root cubic via the trigonometric (Viète) route (L226-L268).
+/// Three-real-root cubic via the trigonometric (Viète) route.
 #[allow(clippy::many_single_char_names)]
 fn solve_cubic_three_real_roots(
     beta: f64,
@@ -125,12 +122,13 @@ fn solve_cubic_three_real_roots(
         roots.push(dbg / den1 + sdbg * (-27.0 * discr).sqrt() / den2);
     }
     let _ = gamma;
-    // Vieta's formula for the third root (OCCT theRoots[2] = -Del/R0/R1).
+    // Vieta's formula for the third root (the reference's
+    // theRoots[2] = -Del/R0/R1).
     let third = -del / (roots[0] * roots[1]);
     roots.push(third);
 }
 
-/// One-real-root cubic via Cardano (L271-L306).
+/// One-real-root cubic via Cardano.
 fn solve_cubic_one_real_root(
     beta: f64,
     del: f64,
@@ -163,7 +161,7 @@ fn solve_cubic_one_real_root(
     }
 }
 
-/// Multiple-root cubic (discriminant = 0), L309-L341.
+/// Multiple-root cubic (discriminant = 0).
 fn solve_cubic_multiple_roots(
     beta: f64,
     gamma: f64,
@@ -191,7 +189,7 @@ fn solve_cubic_multiple_roots(
     }
 }
 
-/// Whether the quartic degenerates to its cubic part (L344-L393).
+/// Whether the quartic degenerates to its cubic part.
 fn should_reduce_degree_quartic(a: f64, b: f64, c: f64, d: f64, e: f64) -> bool {
     if a.abs() <= 1.0e-30 {
         return true;
@@ -214,7 +212,7 @@ fn should_reduce_degree_quartic(a: f64, b: f64, c: f64, d: f64, e: f64) -> bool 
     false
 }
 
-/// Ferrari's resolvent cubic, returning its largest root (L396-L428).
+/// Ferrari's resolvent cubic, returning its largest root.
 fn solve_ferrari_resolvent(a: f64, b: f64, c: f64, d: f64) -> Option<f64> {
     let r3 = -b;
     let s3 = a * c - 4.0 * d;
@@ -233,8 +231,8 @@ fn solve_ferrari_resolvent(a: f64, b: f64, c: f64, d: f64) -> Option<f64> {
     )
 }
 
-/// The two quadratic factors of the quartic after the resolvent root
-/// (L445-L505): `(x² + p1·x + q1)·(x² + p2·x + q2)`.
+/// The two quadratic factors of the quartic after the resolvent root:
+/// `(x² + p1·x + q1)·(x² + p2·x + q2)`.
 #[allow(clippy::many_single_char_names)]
 fn factor_quartic_via_ferrari(a: f64, b: f64, c: f64, d: f64, y0: f64) -> [f64; 4] {
     let discr = a * y0 * 0.5 - c;
@@ -265,10 +263,9 @@ fn factor_quartic_via_ferrari(a: f64, b: f64, c: f64, d: f64, y0: f64) -> [f64; 
 }
 
 /// All real roots of `A·x⁴ + B·x³ + C·x² + D·x + E`, or of the lower-degree
-/// tail when the leading coefficients vanish (the four `Solve` overloads of
-/// `math_DirectPolynomialRoots.cxx` L556-L786, one entry point with degree
-/// inferred from the slice length: 2 = linear, 3 = quadratic, 4 = cubic,
-/// 5 = quartic).
+/// tail when the leading coefficients vanish (the reference's four `Solve`
+/// overloads in one entry point with degree inferred from the slice length:
+/// 2 = linear, 3 = quadratic, 4 = cubic, 5 = quartic).
 #[derive(Debug, Clone)]
 pub struct DirectPolynomialRoots {
     roots: Vec<f64>,
@@ -331,12 +328,13 @@ impl DirectPolynomialRoots {
         self.infinite
     }
 
-    /// The real roots, unsorted (OCCT keeps the solver's emission order).
+    /// The real roots, unsorted (the reference keeps the solver's emission
+    /// order).
     pub fn roots(&self) -> &[f64] {
         &self.roots
     }
 
-    /// OCCT `Value(i)` — the 1-based root read the callers use.
+    /// The reference's `Value(i)` — the 1-based root read the callers use.
     pub fn value(&self, index: usize) -> f64 {
         self.roots[index - 1]
     }
@@ -394,7 +392,7 @@ impl DirectPolynomialRoots {
         let gamma = c / a;
         let del = d / a;
 
-        // Scale by the base-2 exponent to avoid overflow/underflow (L182-L192).
+        // Scale by the base-2 exponent to avoid overflow/underflow.
         let exp = compute_base_exponent(del) / 3;
         let scale = 2.0_f64.powi(exp);
         let scale2 = scale * scale;
@@ -456,7 +454,7 @@ impl DirectPolynomialRoots {
             return;
         }
         // Normalize by the leading coefficient (the five Solve args stay
-        // intact for the final Newton refinement, OCCT L570-L573).
+        // intact for the final Newton refinement).
         let (na, nb, nc, nd) = (b / a, c / a, d / a, e / a);
 
         let exp = compute_base_exponent(nd) / 4;

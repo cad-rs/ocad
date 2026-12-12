@@ -6,8 +6,8 @@
 //! replaced here by caller-supplied parameters: the pcurve builder
 //! interpolates the (u, v) samples AS A FUNCTION of the 3D curve's own
 //! parameter, which is the parametrization the projected curve keeps
-//! (OCCT reparametrizes its approximation onto the 3D parameter range,
-//! ProjLib_ComputeApprox.cxx L1372 BSplCLib::Reparametrize). Uniform
+//! (the reference reparametrizes its approximation onto the 3D parameter
+//! range). Uniform
 //! parameters over dense samples of a smooth path behave identically for
 //! that use and keep the domain mapping trivial (docs/tech-selection.md
 //! 14).

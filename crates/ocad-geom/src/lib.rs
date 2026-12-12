@@ -13,7 +13,7 @@ pub mod error;
 pub mod interpolate;
 pub mod spline;
 
-pub use analytic::gp_ax2_default_x_dir;
+pub use analytic::default_plane_x_dir;
 pub use analytic::{
     AnalyticSurface, Circle3, Cone, Cylinder, Line3, Plane, Sphere, SurfacePoint, Torus,
 };

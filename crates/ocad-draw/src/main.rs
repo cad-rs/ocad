@@ -2,9 +2,9 @@
 //! with the Rust-native suites):
 //!
 //! - `list-commands` — the registered DRAW command words.
-//! - `run <script.tcl>` — run one DRAW/Tcl script against the ocad kernel
-//!   through a real tclsh + OCCT's own CheckCommands.tcl (the corpus asset
-//!   runs unchanged).
+//! - `run <script>` — run one DRAW/Tcl script against the ocad kernel
+//!   through a real tclsh + the reference check procedures (the corpus
+//!   asset runs unchanged).
 //! - `geometry` — the geometry-body grid: primitive construction, exact
 //!   volume identities, topology counts, orientation, rigid transforms.
 //! - `boolean` — the two-primitive boolean truth table (volume identities
@@ -56,8 +56,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// Parses `run <script.tcl> [--resources dir] [--tclsh exe]` (the rcad-draw
-/// option scan verbatim) and streams the report like DRAWEXE.
+/// Parses `run <script> [--resources dir] [--tclsh exe]` (the rcad-draw
+/// option scan verbatim) and streams the report like the reference
+/// interpreter.
 fn run_script(args: &[String]) -> ExitCode {
     let mut script: Option<PathBuf> = None;
     let mut resources: Option<PathBuf> = None;
@@ -104,7 +105,7 @@ fn run_script(args: &[String]) -> ExitCode {
     };
     match run_captured(opts) {
         Ok(report) => {
-            // Echo the interpreter's output verbatim (the DRAWEXE
+            // Echo the interpreter's output verbatim (the reference
             // contract: the case's own prints reach the terminal).
             print!("{}", report.stdout);
             eprint!("{}", report.stderr);

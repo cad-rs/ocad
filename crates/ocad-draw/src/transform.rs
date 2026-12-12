@@ -1,5 +1,5 @@
-//! The rigid half of the OCCT transform family (BRepTest_BasicCommands.cxx
-//! L1736-L1796): `ttranslate` / `trotate` re-store the named body through a
+//! The rigid half of the OCCT transform family (the reference basic
+//! commands): `ttranslate` / `trotate` re-store the named body through a
 //! rigid transform (`ocad_build::transformed_body`, K-06). The scale and
 //! mirror words need non-rigid mapping the kernel does not carry yet and
 //! stay unregistered rather than silently degrading.
@@ -30,7 +30,7 @@ pub fn ttranslate(session: &mut Session, args: &[String]) -> Result<String, Stri
 
 /// `trotate name x y z dx dy dz angle` — rotate in place about the axis
 /// through (x, y, z) along (dx, dy, dz); the angle is DEGREES (OCCT
-/// converts with `angle * M_PI / 180.`, BRepTest_BasicCommands.cxx L1776).
+/// converts with `angle * M_PI / 180.`).
 pub fn trotate(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() != 8 {
         return Err("Use: trotate name x y z dx dy dz angle".to_string());

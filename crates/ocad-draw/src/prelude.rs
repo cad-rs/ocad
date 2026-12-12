@@ -4,8 +4,8 @@
 //! It is emitted verbatim at the top of every driver script (runner.rs) and
 //! owns exactly three things: the socket channel, the frame codec, and one
 //! forwarding proc per registered DRAW command. Everything else — the check
-//! procedures, `test`/`testgrid`, `locate_data_file` — comes from OCCT's own
-//! `resources/DrawResources/*.tcl`, sourced unchanged by the runner.
+//! procedures, `test`/`testgrid`, `locate_data_file` — comes from the
+//! reference's own Tcl resources, sourced unchanged by the runner.
 
 use crate::registry::{Bind, Registry};
 
@@ -18,13 +18,13 @@ pub fn generate(registry: &Registry) -> String {
     out
 }
 
-/// OCCT `Draw::help` (Draw_BasicCommands.cxx) registers a synopsis per
-/// command so that `help <pattern>` can print it. Sourcing CheckCommands.tcl
+/// The reference registers a synopsis per command so that `help <pattern>`
+/// can print it. Sourcing the reference's check procedures
 /// calls `help` once per check proc; no test reads the accumulated text
 /// back, so the runtime keeps the call as a no-op rather than inventing a
 /// help database.
 const HELP_STUB: &str = r#"
-# OCCT `help` accumulates command synopses; nothing in the corpus reads them.
+# The reference `help` accumulates command synopses; nothing in the corpus reads them.
 proc help {args} {}
 "#;
 
@@ -94,8 +94,9 @@ proc __ocad_rpc {cmd args} {
 }
 
 # Mirror Tcl `upvar` links to the runtime (protocol frame "A <local> <other>").
-# OCCT's Draw::Get(name) reads the Tcl VARIABLE name, so a corpus proc doing
-# `upvar $c cc` then `cvalue cc ...` must reach the drawable stored under $c.
+# The runtime's variable getter reads the Tcl VARIABLE name, so a corpus
+# proc doing `upvar $c cc` then `cvalue cc ...` must reach the drawable
+# stored under $c.
 proc __ocad_alias {local other} {
     puts $::ocad_chan "A [__ocad_escape $local] [__ocad_escape $other]"
     flush $::ocad_chan
@@ -117,11 +118,11 @@ proc upvar {args} {
 
 fn command_proc(name: &str, bind: Option<Bind>) -> String {
     let (pre_stmt, bind_stmt) = match bind {
-        // OCCT Draw::Set L839: `Tcl_SetVar(name, name, 0)` — the carrier
+        // The reference store: `Tcl_SetVar(name, name, 0)` — the carrier
         // under its own name (the handlers store the result under args[0],
-        // the OCCT a[1]).
+        // the reference's a[1]).
         Some(Bind::Arg) => ("", "\n    uplevel 1 set [lindex $args 0] [lindex $args 0]"),
-        // OCCT copy/renamevar L536-550: the source names must be captured
+        // The reference copy/renamevar: the source names must be captured
         // before the RPC (the handler clears them server-side), then the
         // old Tcl variable is unset and the new one minted under its own
         // name.
@@ -144,8 +145,9 @@ proc {name} {{args}} {{{pre_stmt}
     )
 }
 
-/// The pure-Tcl helpers of `resources/DrawResources/StandardCommands.tcl`
-/// that corpus begin scripts use.  DRAWEXE sources that file at startup, so
+/// The pure-Tcl helpers of the reference's standard Tcl resource
+/// that corpus begin scripts use.  The reference interpreter sources that
+/// file at startup, so
 /// these procs exist there; only the ones that do NOT shadow one of our DRAW
 /// command procs (`whatis`/`restore`/`save`/`disp`/`don`/`del`/`era`) are
 /// provided here — those keep the runtime's C++-equivalent behaviour.
@@ -203,7 +205,7 @@ if {[info procs directory] eq ""} {
 }
 "#;
 
-/// Emitted after the prelude when the driver sources OCCT's own Tcl resources.
+/// Emitted after the prelude when the driver sources the reference's own Tcl resources.
 pub fn resource_preamble() -> String {
     format!("{HELP_STUB}{STANDARD_TCL_HELPERS}")
 }
@@ -218,12 +220,13 @@ mod tests {
         let text = generate(&reg);
         assert!(text.contains("proc box {args}"), "{text}");
         assert!(text.contains("proc nbshapes {args}"), "{text}");
-        // box stores its result under the first argument (DBRep::Set(a[1], ...))
+        // box stores its result under the first argument (the reference
+        // store under a[1])
         assert!(
             text.contains("proc box {args} {\n    set __ocad_result [__ocad_rpc box {*}$args]\n    uplevel 1 set [lindex $args 0] [lindex $args 0]\n    return $__ocad_result\n}"),
             "{text}"
         );
-        // nbshapes only returns text; it has no DBRep side effect
+        // nbshapes only returns text; it has no shape-store side effect
         assert!(!text.contains("proc nbshapes {args} {\n    set __ocad_result [__ocad_rpc nbshapes {*}$args]\n    uplevel"), "{text}");
     }
 }
