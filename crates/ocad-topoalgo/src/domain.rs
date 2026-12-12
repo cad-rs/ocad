@@ -356,7 +356,13 @@ fn count_ray_crossing(
                     if span == 0.0 {
                         span = tau; // full circle
                     }
-                    if off <= span + t.angular && cand > u + t.linear {
+                    // Half-open membership, the arc twin of the line
+                    // branch's straddle rule: the traversal start counts,
+                    // the end does not, so a vertex shared with the next
+                    // piece is counted exactly once.
+                    let on_start = off <= t.angular;
+                    let in_span = off < span - t.angular;
+                    if (on_start || in_span) && cand > u + t.linear {
                         count += 1;
                     }
                 }
@@ -726,6 +732,94 @@ mod tests {
             .add_face(Surface::Cylinder(cyl), true, vec![loop_], &tols())
             .unwrap();
         (b.build(), face)
+    }
+
+    /// Builds one planar disc face (r = 1, uv = (x, y)) whose loop is two
+    /// half-circle arcs joined at the seam vertices (1, 0) and (-1, 0) —
+    /// the loaded cap form shared by the boolean operands.
+    fn two_arc_disc() -> (Body, FaceId) {
+        let pi = std::f64::consts::PI;
+        let tau = std::f64::consts::TAU;
+        let mut b = BodyBuilder::new();
+        let va = b.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let vb = b.add_vertex(Point3::new(-1.0, 0.0, 0.0));
+        let upper = Circle3::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let e_upper = b
+            .add_edge(Curve3::Circle(upper), (0.0, pi), va, vb, &tols())
+            .unwrap();
+        let lower = Circle3::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let e_lower = b
+            .add_edge(Curve3::Circle(lower), (pi, tau), vb, va, &tols())
+            .unwrap();
+        let loop_ = Loop {
+            uses: vec![
+                EdgeUse {
+                    edge: e_upper,
+                    forward: true,
+                },
+                EdgeUse {
+                    edge: e_lower,
+                    forward: true,
+                },
+            ],
+        };
+        let face = b
+            .add_face(
+                Surface::Plane(
+                    ocad_geom::Plane::try_new(
+                        Point3::new(0.0, 0.0, 0.0),
+                        Vector3::new(1.0, 0.0, 0.0),
+                        Vector3::new(0.0, 1.0, 0.0),
+                    )
+                    .unwrap(),
+                ),
+                true,
+                vec![loop_],
+                &tols(),
+            )
+            .unwrap();
+        (b.build(), face)
+    }
+
+    #[test]
+    fn disc_probe_through_arc_junction_counts_once() {
+        // The horizontal ray from (0.5, 0) crosses the rim exactly at the
+        // upper arc's end = lower arc's start. Both arcs counting that
+        // vertex made the crossing even and classified the disc interior
+        // as outside — the boolean stage then dropped every cap section
+        // piece (cyl_cut_box_segment's wire walk stuck at a floating node).
+        let (body, face) = two_arc_disc();
+        let t = tols();
+        assert_eq!(
+            point_in_domain(&body, face, 0.5, 0.0, &t).unwrap(),
+            DomainSide::Inside
+        );
+        // The opposite junction (-1, 0): the upper arc's start end.
+        assert_eq!(
+            point_in_domain(&body, face, -0.5, 0.0, &t).unwrap(),
+            DomainSide::Inside
+        );
+        // Off-axis control: the ray crosses arc interiors only.
+        assert_eq!(
+            point_in_domain(&body, face, 0.0, 0.5, &t).unwrap(),
+            DomainSide::Inside
+        );
+        assert_eq!(
+            point_in_domain(&body, face, 3.0, 0.0, &t).unwrap(),
+            DomainSide::Outside
+        );
     }
 
     #[test]

@@ -580,3 +580,52 @@ iso 4 → law/polygon2d/2dproj 6)。
   状态继续;改传播(increase_degree 用 ?),全仓唯一调用方随之收口。
 - ocad-build 的三处 `let _ = topo.add_*` 为 arena 重索引的契约性丢弃,
   保留。
+
+## 19. 布尔线: 方向契约与内孔分区修复 (2026-12-12, WP0.5 · 12 案 12/12)
+
+布尔套件 7/12 → 12/12, 两个 `#[ignore]` 锚点(staged 契约、对称两箱
+恒等式)解封。四处独立缺陷, 各先以单测/锚点复现再修:
+
+- **rebuild 的 material_flip 多翻了 Common&&A**(缺陷 a 实根)。
+  交接记名"walk→raw 标志翻译", 实勘排除: `forward == face_forward`
+  表达式与 with_areas/ring_uv_area 的用法自洽
+  (`cut_with_backward_face_uses_rebuilds` 锁着的后装 rim 两案仍绿),
+  对称两箱锚点 fuse/cut 过、唯 common 挂, staged 复现里恰 side A
+  两面颠倒(`[-2, -4/3, -1, -1/3, -0.5, +1.5]` 对正确
+  `[+2, +4/3, -1, -1/3, -0.5, +1.5]`)。对照 OCCT
+  (BOPAlgo_BOP.cxx 的 BuildRC/BuildBOP 无逐操作数翻转;
+  BOPAlgo_BuilderSolid 只做相对一致 + 负体积整体重定向): 锚定在
+  操作数外侧的区域, 其外侧即结果外侧, Cut 的挖除工具(侧 B)是唯一
+  需要翻转的旁例。material_flip 收为 `Cut && Side::B`。
+- **staged 契约测试的 face 4 断言本来就错**: B x=1 壁朝 -x,
+  散度贡献 `(1/3)·offset·area = -0.5`, 原断言要求 `>0` 永不可过
+  (写测试时的半诊断状态残留)。改为手核的逐面精确向量。
+- **group_cycles 两处**(cyl_through 三案同根): 其一, attached_twins
+  无条件丢弃与孔同 |area| 的正环——环+内孔结构里那正是合法区域
+  (圆盘单元), 去留属 region_kept 的操作决策; db0b535 为 as1 探针
+  一次性所加, region_kept 重写后已无必要, 删。其二, 孔归属的
+  见证点 `left_of_cycle` 对单闭合环(整圆 rim)返回圆周上的点,
+  奇偶判定退化且两面随机——改为跳过零长 piece、闭合环用投影圆心;
+  并补 OCCT 语义的镜像规则(同一边界的两个走向互不为容器,
+  对齐 BuilderFace 的 IsHole + BVH 归属)。单测
+  `interior_disc_groups_as_region_and_hole` 锁环+盘结构。
+- **point_in_domain 弧分支双计共享端点**(缺陷 c 实根, 即"弦
+  section"): 水平射线恰穿两段圆弧的接缝顶点时, 成员判定
+  `off <= span + tol` 双闭, 两段各计一次 → 偶数 → 圆盘内点判
+  Outside → 盖×壁 section 全被 trim 丢弃 → cyl_cut_box_segment 的
+  walk 卡在悬空节点。线段分支早已半开, 弧分支补齐同规则
+  (起点计入, 终点不计)。单测 `disc_probe_through_arc_junction_counts_once`。
+- **region_kept 的骑边界探针**: 窗strip区域(四条边全是骑在另一
+  操作数壁上的 section 线)的 piece 中点探针, ±eps 偏移跨过对方
+  边界, 样本侧 5e-7 在内、材料侧在外, 答案依赖探针位置而非区域
+  性质 → 误丢。piece 的 eps 探针在对方边界两侧异号时判不可定,
+  跳过该 piece 落到质心兜底(窗中心 → Inside → 保留)。
+- **套件常量勘误**: box_cut/fuse_cyl_through 的期望把 box4 体积
+  写成 8(实际 4×2×2=16; 同表 box_cut_box 用的是 16−3)。修复后
+  内核给出几何正确值 14.429/17.571, 常量随之改正。
+
+验证: ocad-modeling/topoalgo/draw 92 测试全绿(2 个解封),
+`cargo run -p ocad-draw -- boolean` 12/12, `cargo xtask ci` 全绿,
+geometry sweep 232/0/0 不回退, boolean 三 simple 网格保持每网格
+恰 1 失败(E2/G7 相切族, 未动)。遗留: 相切族(DegenerateContact
+的 glue/fuzzy 策略)与 as1 Case B, 待后续 session。

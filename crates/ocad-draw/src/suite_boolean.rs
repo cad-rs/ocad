@@ -73,7 +73,7 @@ fn cases() -> Vec<Case> {
             Cut,
             box4,
             drill,
-            8.0 - std::f64::consts::PI * 0.25 * 2.0,
+            16.0 - std::f64::consts::PI * 0.25 * 2.0,
         ),
         (
             "box_common_cyl_through",
@@ -87,7 +87,7 @@ fn cases() -> Vec<Case> {
             Fuse,
             box4,
             drill,
-            8.0 + std::f64::consts::PI - std::f64::consts::PI * 0.25 * 2.0,
+            16.0 + std::f64::consts::PI - std::f64::consts::PI * 0.25 * 2.0,
         ),
         (
             "cyl_cut_box_segment",

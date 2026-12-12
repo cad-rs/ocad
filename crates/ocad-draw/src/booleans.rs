@@ -51,14 +51,7 @@ mod tests {
     /// (`box b 0 0 0 10 10 10` x `box c 5 5 5 10 10 10`): fuse 1875, cut
     /// 875, common 125 — the arithmetic identity a boolean grid is built
     /// from.
-    ///
-    /// Tracked failure: the fuse arm hits the rebuild validator's
-    /// `edge used 2+0 times, expected 1+1` on this pair — the same
-    /// walk-flag -> raw-flag translation family as the grid's
-    /// `box_common_box` (defect a). Ignored until that lands; run with
-    /// `cargo test -p ocad-draw --lib -- --ignored booleans`.
     #[test]
-    #[ignore = "rebuild validator: edge used 2+0 (defect-a family) on the symmetric two-box fuse"]
     fn two_box_operations_match_the_anchor_identities() {
         let mut s = Session::new();
         box_cmd(

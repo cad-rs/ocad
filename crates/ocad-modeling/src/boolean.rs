@@ -375,6 +375,16 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
             }
         }
         trimmed.retain(|piece| !piece.faces.is_empty());
+        crate::trace!(
+            "split",
+            "section {index} {:?}: section.faces {:?} breaks {} kept {} ranges {:?} faces {:?}",
+            section.curve,
+            section.faces,
+            breaks.len(),
+            trimmed.len(),
+            trimmed.iter().map(|p| p.range).collect::<Vec<_>>(),
+            trimmed.iter().map(|p| p.faces.clone()).collect::<Vec<_>>(),
+        );
         if !trimmed.is_empty() {
             section_curves.push(section.curve.clone());
             // Re-index into the compacted curve table.
@@ -938,7 +948,12 @@ fn classify_regions(
                     .map(|p| (p.piece, p.ends, p.uv))
                     .collect::<Vec<_>>()
             );
-            for group in group_cycles(&cycles, &pieces, t)? {
+            let surface = own
+                .face(face)
+                .map_err(|_| BoolError::Missing)?
+                .surface
+                .clone();
+            for group in group_cycles(&cycles, &pieces, &surface, t)? {
                 if region_kept(op, own, other, side, face, &group, &pieces, t)? {
                     // Cycle uses carry this face's uv-array indexes; the
                     // region addresses pieces globally from here on.
@@ -1498,10 +1513,13 @@ fn normalize_face_cycles(cycles: &mut Vec<Cycle>, t: &Tolerances) {
 
 /// Groups cycles into regions: positive cycles are outers, negative cycles
 /// are holes of the smallest containing positive cycle, negatives with no
-/// container bound the infinite face and are dropped.
+/// container bound the infinite face and are dropped. A cycle's mirror twin
+/// (the same pieces walked the other way) never contains it — one boundary
+/// is not a hole of itself.
 fn group_cycles(
     cycles: &[Cycle],
     pieces: &[UvPiece],
+    surface: &Surface,
     t: &Tolerances,
 ) -> Result<Vec<Vec<Cycle>>, BoolError> {
     let mut outers: Vec<usize> = Vec::new();
@@ -1514,15 +1532,13 @@ fn group_cycles(
         }
     }
     let mut groups: Vec<Vec<Cycle>> = outers.iter().map(|&i| vec![cycles[i].clone()]).collect();
-    // A hole whose twin (the same |area|) never attaches anywhere is the
-    // ring's other orientation, not a hole - record it so its positive
-    // twin (an identical-|area| outer: the disc of a removed through
-    // hole) is dropped instead of surviving as a spurious region.
-    let mut attached_twins: Vec<f64> = Vec::new();
     for &hole in &holes {
-        let sample = left_of_cycle(&cycles[hole], pieces, t)?;
+        let sample = left_of_cycle(&cycles[hole], pieces, surface, t)?;
         let mut best: Option<(usize, f64)> = None;
         for (group_index, &outer) in outers.iter().enumerate() {
+            if mirror_cycles(&cycles[hole], &cycles[outer]) {
+                continue;
+            }
             if uv_even_odd(sample, &cycles[outer], pieces) {
                 let area = cycles[outer].area;
                 if best.is_none_or(|(_, a)| area < a) {
@@ -1532,46 +1548,65 @@ fn group_cycles(
         }
         if let Some((group_index, _)) = best {
             groups[group_index].push(cycles[hole].clone());
-            attached_twins.push(cycles[hole].area.abs());
         }
-        // No container: the cycle bounds the infinite face; drop it.
+        // No container: the cycle bounds the infinite face; drop it. Its
+        // positive twin (the mirror outer — the disc cell of a through
+        // hole) is a genuine region here: whether it survives is the
+        // operation's decision (region_kept), not grouping's.
     }
-    groups.retain(|group| {
-        !group.iter().any(|cycle| {
-            cycle.area > 0.0
-                && attached_twins
-                    .iter()
-                    .any(|a| (cycle.area - *a).abs() <= t.linear * 10.0)
-        })
-    });
     Ok(groups)
 }
 
-/// A point just left of one cycle's first piece midpoint (inside the face
-/// the cycle bounds).
+/// Whether two cycles traverse the same piece multiset in opposite
+/// directions — the walk's two orientations of one boundary.
+fn mirror_cycles(a: &Cycle, b: &Cycle) -> bool {
+    if a.uses.len() != b.uses.len() {
+        return false;
+    }
+    let mut flipped: Vec<(usize, bool)> = a.uses.iter().map(|&(p, f)| (p, !f)).collect();
+    flipped.sort_unstable();
+    let mut other = b.uses.clone();
+    other.sort_unstable();
+    flipped == other
+}
+
+/// A witness point inside the face area one cycle bounds: just left of the
+/// first non-degenerate piece's midpoint. A cycle of closed pieces alone
+/// (a full-circle rim) has no chord to nudge off, so its witness is the
+/// projected curve center — the one point every rim traversal encloses.
 fn left_of_cycle(
     cycle: &Cycle,
     pieces: &[UvPiece],
+    surface: &Surface,
     t: &Tolerances,
 ) -> Result<(f64, f64), BoolError> {
-    let Some(&(piece, forward)) = cycle.uses.first() else {
+    if cycle.uses.is_empty() {
         return Err(BoolError::Undecidable("empty cycle".into()));
-    };
-    let uv_piece = &pieces[piece];
-    let (a, b) = if forward {
-        (uv_piece.uv.0, uv_piece.uv.1)
-    } else {
-        (uv_piece.uv.1, uv_piece.uv.0)
-    };
-    let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
-    let d = (b.0 - a.0, b.1 - a.1);
-    let n = (d.0 * d.0 + d.1 * d.1).sqrt();
-    if n <= t.linear {
-        return Ok(mid);
     }
-    // Left normal of the traversal direction.
-    let left = (-d.1 / n, d.0 / n);
-    Ok((mid.0 + left.0 * 1e-6, mid.1 + left.1 * 1e-6))
+    for &(piece, forward) in &cycle.uses {
+        let uv_piece = &pieces[piece];
+        let (a, b) = if forward {
+            (uv_piece.uv.0, uv_piece.uv.1)
+        } else {
+            (uv_piece.uv.1, uv_piece.uv.0)
+        };
+        let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        let d = (b.0 - a.0, b.1 - a.1);
+        let n = (d.0 * d.0 + d.1 * d.1).sqrt();
+        if n <= t.linear {
+            continue;
+        }
+        // Left normal of the traversal direction.
+        let left = (-d.1 / n, d.0 / n);
+        return Ok((mid.0 + left.0 * 1e-6, mid.1 + left.1 * 1e-6));
+    }
+    for &(piece, _) in &cycle.uses {
+        if let Curve3::Circle(c) = &pieces[piece].curve {
+            return ocad_topoalgo::surface_to_uv(surface, c.center())
+                .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()));
+        }
+    }
+    Err(BoolError::Undecidable("degenerate cycle witness".into()))
 }
 
 /// Even-odd containment of a uv point against one cycle's piece chords.
@@ -1695,6 +1730,17 @@ fn region_kept(
             ocad_topoalgo::uv_to_surface_point(&geometry.surface, sample_uv.0, sample_uv.1)
                 .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()))?;
         let offset = offset_for(&sample)?;
+        // A piece midpoint riding the other operand's boundary (a strip
+        // region whose every edge is a section curve on the other solid's
+        // wall) gives a location-dependent answer: the eps offset straddles
+        // that boundary, so one side classifies inside and the other
+        // outside regardless of the region's own nature. The piece is no
+        // witness; the interior fallback decides instead.
+        let rides_boundary =
+            state(other, sample - eps * offset)? != state(other, sample + eps * offset)?;
+        if rides_boundary {
+            continue;
+        }
         let in_inward = state(own, sample - eps * offset)?;
         let in_outward = state(own, sample + eps * offset)?;
         // Neither offset finds material: this piece midpoints a hole
@@ -1812,14 +1858,14 @@ fn rebuild(
         let own = region.side.body(a, b);
         let geometry = own.face(region.face).map_err(|_| BoolError::Missing)?;
         // Whole-region orientation, the second level of the reference's
-        // contract (the BOP assembly keeps operands' pieces and flips the
-        // ones whose material side changes): classify_regions anchored
-        // every region to the operand's outward frame; a kept region of
-        // the removed operand (Cut, side B) or of the intersected-away
-        // operand (Common, side A) faces the opposite way in the result,
+        // contract (BOPAlgo_BuilderSolid keeps the assembled pieces and
+        // re-orients at the solid level, never per operand): classify_regions
+        // anchored every region to the operand's outward frame, which is
+        // already the result's outward direction at every kept region —
+        // Fuse and Common keep both operands' frames, only Cut's removed
+        // tool (side B) walls the hole and must face the removed material,
         // and a negative measured volume inverts the whole shell.
-        let material_flip = matches!(op, BoolOp::Cut) && region.side == Side::B
-            || matches!(op, BoolOp::Common) && region.side == Side::A;
+        let material_flip = matches!(op, BoolOp::Cut) && region.side == Side::B;
         let invert = flip_all != material_flip;
         let mut loops = Vec::new();
         for cycle in &region.cycles {
@@ -2059,6 +2105,88 @@ mod wire_walk_tests {
             range: (0.0, 1.0),
             face_forward: true,
         }
+    }
+
+    /// A closed-in-uv piece (full circle rim, both ends on one vertex) for
+    /// the interior-disc fixture: a circle centered on the uv point, so
+    /// the grouping witness can fall back to its projected center.
+    fn closed_piece(index: usize, vertex: usize, uv: (f64, f64)) -> UvPiece {
+        UvPiece {
+            piece: index,
+            ends: (vertex, vertex),
+            uv: (uv, uv),
+            dir: (1.0, 0.0),
+            curve: Curve3::Circle(
+                ocad_geom::Circle3::try_new(
+                    Point3::new(uv.0, uv.1, 0.0),
+                    Vector3::new(1.0, 0.0, 0.0),
+                    Vector3::new(0.0, 1.0, 0.0),
+                    0.4,
+                )
+                .unwrap(),
+            ),
+            range: (0.0, 1.0),
+            face_forward: true,
+        }
+    }
+
+    #[test]
+    fn interior_disc_groups_as_region_and_hole() {
+        // The through-hole face structure: a square ring plus an interior
+        // disc rim, no shared vertices, so the walk yields four cycles —
+        // the ring and the disc, each with its mirror twin. The groups
+        // must be [ring outer + disc hole] and [disc region]: the disc's
+        // positive twin is the genuine disc cell whose keeping is the
+        // operation's decision (region_kept), not something grouping may
+        // drop. Dropping it tore the through-hole results (the cylinder
+        // cap regions vanished and the result shell lost the disc pieces).
+        let pieces = vec![
+            piece(0, 0, 1, (0.0, 0.0), (1.0, 0.0)),
+            piece(1, 1, 2, (1.0, 0.0), (1.0, 1.0)),
+            piece(2, 2, 3, (1.0, 1.0), (0.0, 1.0)),
+            piece(3, 3, 0, (0.0, 1.0), (0.0, 0.0)),
+            closed_piece(4, 9, (0.7, 0.5)),
+        ];
+        let disc_area = std::f64::consts::PI * 0.16;
+        let cycles = vec![
+            Cycle {
+                uses: vec![(0, true), (1, true), (2, true), (3, true)],
+                area: 1.0,
+            },
+            Cycle {
+                uses: vec![(0, false), (3, false), (2, false), (1, false)],
+                area: -1.0,
+            },
+            Cycle {
+                uses: vec![(4, true)],
+                area: disc_area,
+            },
+            Cycle {
+                uses: vec![(4, false)],
+                area: -disc_area,
+            },
+        ];
+        let surface = Surface::Plane(
+            ocad_geom::Plane::try_new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let groups = group_cycles(&cycles, &pieces, &surface, &Tolerances::spike()).unwrap();
+        assert_eq!(groups.len(), 2, "ring-with-hole group + disc group");
+        let ring_group = groups
+            .iter()
+            .find(|g| (g[0].area - 1.0).abs() < 1e-9)
+            .expect("ring outer group");
+        assert_eq!(ring_group.len(), 2, "ring outer + disc hole");
+        assert!((ring_group[1].area + disc_area).abs() < 1e-9, "disc hole");
+        let disc_group = groups
+            .iter()
+            .find(|g| (g[0].area - disc_area).abs() < 1e-9)
+            .expect("the disc cell must survive grouping");
+        assert_eq!(disc_group.len(), 1, "disc region has no holes");
     }
 
     #[test]
@@ -2578,7 +2706,6 @@ mod staged_tests {
     }
 
     #[test]
-    #[ignore = "defect a (box_common_box): the rebuild translation inverts regions 0/1/4; split and regions contracts pass"]
     fn box_common_staged_contract() {
         let (a, b) = stage_box_pair();
         let t = Tolerances::spike();
@@ -2616,20 +2743,24 @@ mod staged_tests {
         // ---- after_rebuild ----
         let result = rebuild(BoolOp::Common, &a, &b, &split, &regions, &t, false).expect("rebuild");
         assert_eq!(result.topo().len_faces(), 6, "result faces");
-        // The rebuild keeps all six regions positive-uv, yet faces 0 (A
-        // top), 1 (A y=2) and 4 (B x=1) measure inverted: the walk-flag ->
-        // raw-flag translation (forward == face_forward) disagrees with at
-        // least one piece's face_forward on those regions.
+        // Hand-verified divergence contributions (1/3) offset * area per
+        // face, region order: A top +2, A y=2 +4/3, B bottom -1, B y=0.5
+        // -1/3, B x=1 -0.5, B x=3 +1.5. The side A faces keep the
+        // operand's outward frame (Common flips nothing); the B x=1 wall
+        // faces -x and must measure negative.
         let contributions: Vec<f64> = result
             .solid_faces(SolidId(0))
             .unwrap()
             .iter()
             .map(|use_| ocad_topoalgo::face_volume(&result, use_, &t).unwrap_or(f64::NAN))
             .collect();
-        assert!(
-            contributions[0] > 0.0 && contributions[1] > 0.0 && contributions[4] > 0.0,
-            "regions 0/1/4 rebuild inverted: {contributions:?}"
-        );
+        let expected = [2.0, 4.0 / 3.0, -1.0, -1.0 / 3.0, -0.5, 1.5];
+        for (i, (got, want)) in contributions.iter().zip(expected).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-9,
+                "face {i}: {got} vs {want}: {contributions:?}"
+            );
+        }
         let volume = ocad_topoalgo::solid_volume(&result, SolidId(0), &t).unwrap();
         assert!((volume - 3.0).abs() < 1e-9, "volume {volume}");
     }
