@@ -832,27 +832,6 @@ fn apply_similarity3(v: &crate::session::Carrier3, t: &Similarity) -> Curve3 {
 // (`Origin :`, `Axis :`, ...) and compares at the case's -eps.
 // ---------------------------------------------------------------------------
 
-/// C++ `operator<<` at precision 15, defaultfloat (rcad dump.rs `fmt15`).
-fn fmt15(x: f64) -> String {
-    if x == 0.0 {
-        return "0".to_string();
-    }
-    let exponent = x.abs().log10().floor();
-    if exponent < -4.0 || exponent >= 15.0 {
-        let text = format!("{x:.14e}");
-        let (mantissa, exp) = text.split_once('e').unwrap_or((text.as_str(), "0"));
-        let exp_value: i32 = exp.parse().unwrap_or(0);
-        let sign = if exp_value < 0 { '-' } else { '+' };
-        return format!(
-            "{}e{sign}{:02}",
-            crate::session::trim_zeros(mantissa),
-            exp_value.unsigned_abs()
-        );
-    }
-    let decimals = (14 - exponent as i32).max(0) as usize;
-    crate::session::trim_zeros(&format!("{x:.decimals$}"))
-}
-
 /// `dump name1 name2 ...` (Draw_VariableCommands.cxx L495-L515): one
 /// `\n\n*********** Dump of <name> *************\n` block per DRAW variable
 /// that carries a drawable — curves, 2d curves, surfaces and numbers
@@ -931,12 +910,12 @@ fn dump_curve3(curve: &Curve3, v: &crate::session::Carrier3) -> String {
                 "{}{}Line\n  Origin :{}, {}, {}\n  Axis   :{}, {}, {}\n",
                 trimmed(""),
                 "",
-                fmt15(o.x),
-                fmt15(o.y),
-                fmt15(o.z),
-                fmt15(d.x),
-                fmt15(d.y),
-                fmt15(d.z)
+                crate::props::occt_double_prec(o.x, 15),
+                crate::props::occt_double_prec(o.y, 15),
+                crate::props::occt_double_prec(o.z, 15),
+                crate::props::occt_double_prec(d.x, 15),
+                crate::props::occt_double_prec(d.y, 15),
+                crate::props::occt_double_prec(d.z, 15)
             )
         }
         Curve3::Circle(c) => {
@@ -947,19 +926,19 @@ fn dump_curve3(curve: &Curve3, v: &crate::session::Carrier3) -> String {
                 "{}{}Circle\n  Center :{}, {}, {}\n  Axis   :{}, {}, {}\n  XAxis  :{}, {}, {}\n  YAxis  :{}, {}, {}\n  Radius :{}\n",
                 trimmed(""),
                 "",
-                fmt15(c0.x),
-                fmt15(c0.y),
-                fmt15(c0.z),
-                fmt15(n.x),
-                fmt15(n.y),
-                fmt15(n.z),
-                fmt15(x.x),
-                fmt15(x.y),
-                fmt15(x.z),
-                fmt15(y.x),
-                fmt15(y.y),
-                fmt15(y.z),
-                fmt15(c.radius())
+                crate::props::occt_double_prec(c0.x, 15),
+                crate::props::occt_double_prec(c0.y, 15),
+                crate::props::occt_double_prec(c0.z, 15),
+                crate::props::occt_double_prec(n.x, 15),
+                crate::props::occt_double_prec(n.y, 15),
+                crate::props::occt_double_prec(n.z, 15),
+                crate::props::occt_double_prec(x.x, 15),
+                crate::props::occt_double_prec(x.y, 15),
+                crate::props::occt_double_prec(x.z, 15),
+                crate::props::occt_double_prec(y.x, 15),
+                crate::props::occt_double_prec(y.y, 15),
+                crate::props::occt_double_prec(y.z, 15),
+                crate::props::occt_double_prec(c.radius(), 15)
             )
         }
         Curve3::Ellipse(c) => {
@@ -970,20 +949,20 @@ fn dump_curve3(curve: &Curve3, v: &crate::session::Carrier3) -> String {
                 "{}{}Ellipse\n  Center :{}, {}, {}\n  Axis   :{}, {}, {}\n  XAxis  :{}, {}, {}\n  YAxis  :{}, {}, {}\n  Radii  :{}, {}\n",
                 trimmed(""),
                 "",
-                fmt15(c0.x),
-                fmt15(c0.y),
-                fmt15(c0.z),
-                fmt15(n.x),
-                fmt15(n.y),
-                fmt15(n.z),
-                fmt15(x.x),
-                fmt15(x.y),
-                fmt15(x.z),
-                fmt15(y.x),
-                fmt15(y.y),
-                fmt15(y.z),
-                fmt15(c.major_radius()),
-                fmt15(c.minor_radius())
+                crate::props::occt_double_prec(c0.x, 15),
+                crate::props::occt_double_prec(c0.y, 15),
+                crate::props::occt_double_prec(c0.z, 15),
+                crate::props::occt_double_prec(n.x, 15),
+                crate::props::occt_double_prec(n.y, 15),
+                crate::props::occt_double_prec(n.z, 15),
+                crate::props::occt_double_prec(x.x, 15),
+                crate::props::occt_double_prec(x.y, 15),
+                crate::props::occt_double_prec(x.z, 15),
+                crate::props::occt_double_prec(y.x, 15),
+                crate::props::occt_double_prec(y.y, 15),
+                crate::props::occt_double_prec(y.z, 15),
+                crate::props::occt_double_prec(c.major_radius(), 15),
+                crate::props::occt_double_prec(c.minor_radius(), 15)
             )
         }
         Curve3::Parabola(c) => {
@@ -994,19 +973,19 @@ fn dump_curve3(curve: &Curve3, v: &crate::session::Carrier3) -> String {
                 "{}{}Parabola\n  Center :{}, {}, {}\n  Axis   :{}, {}, {}\n  XAxis  :{}, {}, {}\n  YAxis  :{}, {}, {}\n  Focal  :{}\n",
                 trimmed(""),
                 "",
-                fmt15(v0.x),
-                fmt15(v0.y),
-                fmt15(v0.z),
-                fmt15(n.x),
-                fmt15(n.y),
-                fmt15(n.z),
-                fmt15(x.x),
-                fmt15(x.y),
-                fmt15(x.z),
-                fmt15(y.x),
-                fmt15(y.y),
-                fmt15(y.z),
-                fmt15(c.focal())
+                crate::props::occt_double_prec(v0.x, 15),
+                crate::props::occt_double_prec(v0.y, 15),
+                crate::props::occt_double_prec(v0.z, 15),
+                crate::props::occt_double_prec(n.x, 15),
+                crate::props::occt_double_prec(n.y, 15),
+                crate::props::occt_double_prec(n.z, 15),
+                crate::props::occt_double_prec(x.x, 15),
+                crate::props::occt_double_prec(x.y, 15),
+                crate::props::occt_double_prec(x.z, 15),
+                crate::props::occt_double_prec(y.x, 15),
+                crate::props::occt_double_prec(y.y, 15),
+                crate::props::occt_double_prec(y.z, 15),
+                crate::props::occt_double_prec(c.focal(), 15)
             )
         }
         Curve3::Hyperbola(c) => {
@@ -1017,20 +996,20 @@ fn dump_curve3(curve: &Curve3, v: &crate::session::Carrier3) -> String {
                 "{}{}Hyperbola\n  Center :{}, {}, {}\n  Axis   :{}, {}, {}\n  XAxis  :{}, {}, {}\n  YAxis  :{}, {}, {}\n  Radii  :{}, {}\n",
                 trimmed(""),
                 "",
-                fmt15(c0.x),
-                fmt15(c0.y),
-                fmt15(c0.z),
-                fmt15(n.x),
-                fmt15(n.y),
-                fmt15(n.z),
-                fmt15(x.x),
-                fmt15(x.y),
-                fmt15(x.z),
-                fmt15(y.x),
-                fmt15(y.y),
-                fmt15(y.z),
-                fmt15(c.major_radius()),
-                fmt15(c.minor_radius())
+                crate::props::occt_double_prec(c0.x, 15),
+                crate::props::occt_double_prec(c0.y, 15),
+                crate::props::occt_double_prec(c0.z, 15),
+                crate::props::occt_double_prec(n.x, 15),
+                crate::props::occt_double_prec(n.y, 15),
+                crate::props::occt_double_prec(n.z, 15),
+                crate::props::occt_double_prec(x.x, 15),
+                crate::props::occt_double_prec(x.y, 15),
+                crate::props::occt_double_prec(x.z, 15),
+                crate::props::occt_double_prec(y.x, 15),
+                crate::props::occt_double_prec(y.y, 15),
+                crate::props::occt_double_prec(y.z, 15),
+                crate::props::occt_double_prec(c.major_radius(), 15),
+                crate::props::occt_double_prec(c.minor_radius(), 15)
             )
         }
         Curve3::Spline(s) => {
@@ -1041,16 +1020,16 @@ fn dump_curve3(curve: &Curve3, v: &crate::session::Carrier3) -> String {
         // basis curve dump follows.
         Curve3::Trimmed(t2) => format!(
             "Trimmed curve\nParameters : {} {}\nBasis curve :\n{}",
-            fmt15(t2.u1),
-            fmt15(t2.u2),
+            crate::props::occt_double_prec(t2.u1, 15),
+            crate::props::occt_double_prec(t2.u2, 15),
             dump_curve3(&t2.basis, v)
         ),
         Curve3::Offset(o) => format!(
             "OffsetCurve\n  Offset : {}\n  Direction : {}, {}, {}\nBasis curve :\n{}",
-            fmt15(o.distance),
-            fmt15(o.ref_dir.x),
-            fmt15(o.ref_dir.y),
-            fmt15(o.ref_dir.z),
+            crate::props::occt_double_prec(o.distance, 15),
+            crate::props::occt_double_prec(o.ref_dir.x, 15),
+            crate::props::occt_double_prec(o.ref_dir.y, 15),
+            crate::props::occt_double_prec(o.ref_dir.z, 15),
             dump_curve3(&o.basis, v)
         ),
     }
@@ -1064,14 +1043,14 @@ fn dump_curve2(curve: &Curve2, v: &crate::session::Carrier2) -> String {
             let (x, y) = (c.x_dir(), c.y_dir());
             format!(
                 "Ellipse\n  Center :{}, {}\n  XAxis  :{}, {}\n  YAxis  :{}, {}\n  Radii  :{}, {}\n",
-                fmt15(c0.x),
-                fmt15(c0.y),
-                fmt15(x.x),
-                fmt15(x.y),
-                fmt15(y.x),
-                fmt15(y.y),
-                fmt15(c.major_radius()),
-                fmt15(c.minor_radius())
+                crate::props::occt_double_prec(c0.x, 15),
+                crate::props::occt_double_prec(c0.y, 15),
+                crate::props::occt_double_prec(x.x, 15),
+                crate::props::occt_double_prec(x.y, 15),
+                crate::props::occt_double_prec(y.x, 15),
+                crate::props::occt_double_prec(y.y, 15),
+                crate::props::occt_double_prec(c.major_radius(), 15),
+                crate::props::occt_double_prec(c.minor_radius(), 15)
             )
         }
         Curve2::Parabola(c) => {
@@ -1079,13 +1058,13 @@ fn dump_curve2(curve: &Curve2, v: &crate::session::Carrier2) -> String {
             let (x, y) = (c.x_dir(), c.y_dir());
             format!(
                 "Parabola\n  Center :{}, {}\n  XAxis  :{}, {}\n  YAxis  :{}, {}\n  Focal  :{}\n",
-                fmt15(v0.x),
-                fmt15(v0.y),
-                fmt15(x.x),
-                fmt15(x.y),
-                fmt15(y.x),
-                fmt15(y.y),
-                fmt15(c.focal())
+                crate::props::occt_double_prec(v0.x, 15),
+                crate::props::occt_double_prec(v0.y, 15),
+                crate::props::occt_double_prec(x.x, 15),
+                crate::props::occt_double_prec(x.y, 15),
+                crate::props::occt_double_prec(y.x, 15),
+                crate::props::occt_double_prec(y.y, 15),
+                crate::props::occt_double_prec(c.focal(), 15)
             )
         }
         Curve2::Hyperbola(c) => {
@@ -1093,14 +1072,14 @@ fn dump_curve2(curve: &Curve2, v: &crate::session::Carrier2) -> String {
             let (x, y) = (c.x_dir(), c.y_dir());
             format!(
                 "Hyperbola\n  Center :{}, {}\n  XAxis  :{}, {}\n  YAxis  :{}, {}\n  Radii  :{}, {}\n",
-                fmt15(c0.x),
-                fmt15(c0.y),
-                fmt15(x.x),
-                fmt15(x.y),
-                fmt15(y.x),
-                fmt15(y.y),
-                fmt15(c.major_radius()),
-                fmt15(c.minor_radius())
+                crate::props::occt_double_prec(c0.x, 15),
+                crate::props::occt_double_prec(c0.y, 15),
+                crate::props::occt_double_prec(x.x, 15),
+                crate::props::occt_double_prec(x.y, 15),
+                crate::props::occt_double_prec(y.x, 15),
+                crate::props::occt_double_prec(y.y, 15),
+                crate::props::occt_double_prec(c.major_radius(), 15),
+                crate::props::occt_double_prec(c.minor_radius(), 15)
             )
         }
         Curve2::Line(l) => {
@@ -1108,10 +1087,10 @@ fn dump_curve2(curve: &Curve2, v: &crate::session::Carrier2) -> String {
             let d = l.derivative();
             format!(
                 "Line2d\n  Origin :{}, {}\n  Axis   :{}, {}\n",
-                fmt15(o.x),
-                fmt15(o.y),
-                fmt15(d.x),
-                fmt15(d.y)
+                crate::props::occt_double_prec(o.x, 15),
+                crate::props::occt_double_prec(o.y, 15),
+                crate::props::occt_double_prec(d.x, 15),
+                crate::props::occt_double_prec(d.y, 15)
             )
         }
         Curve2::Circle(c) => {
@@ -1119,13 +1098,13 @@ fn dump_curve2(curve: &Curve2, v: &crate::session::Carrier2) -> String {
             let (x, y) = (c.x_dir(), c.y_dir());
             format!(
                 "Circle\n  Center :{}, {}\n  XAxis  :{}, {}\n  YAxis  :{}, {}\n  Radius :{}\n",
-                fmt15(c0.x),
-                fmt15(c0.y),
-                fmt15(x.x),
-                fmt15(x.y),
-                fmt15(y.x),
-                fmt15(y.y),
-                fmt15(c.radius())
+                crate::props::occt_double_prec(c0.x, 15),
+                crate::props::occt_double_prec(c0.y, 15),
+                crate::props::occt_double_prec(x.x, 15),
+                crate::props::occt_double_prec(x.y, 15),
+                crate::props::occt_double_prec(y.x, 15),
+                crate::props::occt_double_prec(y.y, 15),
+                crate::props::occt_double_prec(c.radius(), 15)
             )
         }
         Curve2::Spline(s) => {
@@ -1133,13 +1112,13 @@ fn dump_curve2(curve: &Curve2, v: &crate::session::Carrier2) -> String {
         }
         Curve2::Trimmed(t2) => format!(
             "Trimmed curve\nParameters : {} {}\nBasis curve :\n{}",
-            fmt15(t2.u1),
-            fmt15(t2.u2),
+            crate::props::occt_double_prec(t2.u1, 15),
+            crate::props::occt_double_prec(t2.u2, 15),
             dump_curve2(&t2.basis, v)
         ),
         Curve2::Offset(o) => format!(
             "OffsetCurve2d\n  Offset : {}\nBasis curve :\n{}",
-            fmt15(o.distance),
+            crate::props::occt_double_prec(o.distance, 15),
             dump_curve2(&o.basis, v)
         ),
     }

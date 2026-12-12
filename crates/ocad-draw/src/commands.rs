@@ -14,7 +14,7 @@ use ocad_build::BodyBuilder;
 use ocad_topo::Loop;
 
 use crate::bodies::{box_body, t};
-use crate::session::{Session, draw_real};
+use crate::session::{Session, try_real};
 
 // ---------------------------------------------------------------------------
 // box — OCCT src/Draw/TKTopTest/BRepTest/BRepTest_PrimitiveCommands.cxx
@@ -44,7 +44,7 @@ pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String>
             |args: &[String], at: usize, session: &mut Session| -> Result<[f64; 3], String> {
                 let mut out = [0.0f64; 3];
                 for (k, slot) in out.iter_mut().enumerate() {
-                    *slot = draw_real(session, args.get(at + k).ok_or("Syntax error")?)
+                    *slot = try_real(session, args.get(at + k).ok_or("Syntax error")?)
                         .ok_or("Syntax error")?;
                 }
                 Ok(out)
@@ -75,20 +75,20 @@ pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String>
         } else {
             // The numeric scan: consume consecutive numbers, require 6 or 3.
             let mut count = 0usize;
-            while i + count < args.len() && draw_real(session, &args[i + count]).is_some() {
+            while i + count < args.len() && try_real(session, &args[i + count]).is_some() {
                 count += 1;
             }
             match count {
                 6 => {
                     for (k, slot) in sizes.iter_mut().enumerate() {
-                        origin[k] = draw_real(session, &args[i + k]).unwrap_or(0.0);
-                        *slot = draw_real(session, &args[i + 3 + k]).unwrap_or(0.0).abs();
+                        origin[k] = try_real(session, &args[i + k]).unwrap_or(0.0);
+                        *slot = try_real(session, &args[i + 3 + k]).unwrap_or(0.0).abs();
                     }
                     numeric_origin = true;
                 }
                 3 => {
                     for (k, slot) in sizes.iter_mut().enumerate() {
-                        *slot = draw_real(session, &args[i + k]).unwrap_or(0.0).abs();
+                        *slot = try_real(session, &args[i + k]).unwrap_or(0.0).abs();
                     }
                 }
                 _ => return Err("Syntax error".to_string()),
@@ -142,7 +142,7 @@ pub fn dset(session: &mut Session, args: &[String]) -> Result<String, String> {
     let mut i = 0usize;
     while i < args.len() {
         if i + 1 < args.len() {
-            val = draw_real(session, &args[i + 1])
+            val = try_real(session, &args[i + 1])
                 .ok_or_else(|| format!("syntax error: {:?} is not a number", args[i + 1]))?;
         }
         session.set_num(&args[i], val);
@@ -162,7 +162,7 @@ pub fn dval(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() != 1 {
         return Err("dval: expected exactly one variable name".to_string());
     }
-    let value = draw_real(session, &args[0])
+    let value = try_real(session, &args[0])
         .ok_or_else(|| format!("syntax error: {:?} is not a number", args[0]))?;
     Ok(crate::props::occt_double_17(value))
 }

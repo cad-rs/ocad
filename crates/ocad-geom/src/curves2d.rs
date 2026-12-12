@@ -219,6 +219,23 @@ impl Curve2 {
         }
     }
 
+    /// The natural parameter domain: unbounded for lines, parabolas and
+    /// hyperbolas, one turn for circles and ellipses, the trimmed window
+    /// for a trimmed carrier (the trimmed window IS the basis
+    /// parametrization), the knot span for splines.
+    pub fn domain(&self) -> (f64, f64) {
+        match self {
+            Curve2::Line(_) | Curve2::Parabola(_) | Curve2::Hyperbola(_) => {
+                (f64::NEG_INFINITY, f64::INFINITY)
+            }
+            Curve2::Circle(_) | Curve2::Ellipse(_) => (0.0, std::f64::consts::TAU),
+            Curve2::Trimmed(t2) => (t2.u1, t2.u2),
+            Curve2::Spline(s) => s.domain(),
+            // The offset rides its basis's domain (the 3D twin's rule).
+            Curve2::Offset(o) => o.basis.domain(),
+        }
+    }
+
     /// Second derivative at `t`.
     pub fn second_derivative(&self, t: f64) -> Vector2<f64> {
         match self {

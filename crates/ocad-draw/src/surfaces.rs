@@ -18,7 +18,6 @@ use crate::session::{CarrierSurface, Session};
 use ocad_brep::Curve3;
 use ocad_brep::{Body, RevolutionSurface, Surface};
 use ocad_build::BodyBuilder;
-use ocad_topo::FaceUse;
 
 /// `revsurf name curve x y z dx dy dz` (the `algosurface` revolution arm).
 pub fn revsurf(session: &mut Session, args: &[String]) -> Result<String, String> {
@@ -179,24 +178,14 @@ pub fn mkface(session: &mut Session, args: &[String]) -> Result<String, String> 
     Ok(String::new())
 }
 
-/// Builds the one-natural-face body (split out so the natural-face path
-/// stays readable next to the OCCT's BRepBuilderAPI_MakeFace arm).
+/// The one-natural-face body (the OCCT BRepBuilderAPI_MakeFace arm): a
+/// faceless-loop body wrapped by the shared shell/solid finisher.
 fn build_face_body(surf: CarrierSurface) -> Body {
     let mut builder = BodyBuilder::new();
     let face = builder
         .add_face(surf.surface, true, vec![], &t())
         .expect("a natural face always builds");
-    let shell = builder
-        .add_shell(
-            vec![FaceUse {
-                face,
-                forward: true,
-            }],
-            &t(),
-        )
-        .expect("one face shell");
-    builder.add_solid(shell).expect("one shell solid");
-    builder.build()
+    crate::bodies::finish(builder, vec![face])
 }
 
 /// The analytic-surface constructors (`anasurface`, GeomliteTest_SurfaceCommands.cxx
@@ -306,8 +295,8 @@ fn incdegree(session: &mut Session, args: &[String], dir: DegreeDir) -> Result<S
 }
 
 fn real_usize(session: &mut Session, text: &str) -> Result<usize, String> {
-    let v = crate::session::real(session, text)?;
-    if !(v.is_finite()) || v < 1.0 {
+    let v = crate::session::int_arg(session, text)?;
+    if v < 1 {
         return Err("degree must be a positive integer".to_string());
     }
     Ok(v as usize)
@@ -402,19 +391,14 @@ fn iso(session: &mut Session, args: &[String], dir: IsoDir) -> Result<String, St
             if !(t0..=t1).contains(&par) {
                 return Err("iso: parameter outside the surface domain".to_string());
             }
-            const SAMPLES: usize = 513;
-            let mut points = Vec::with_capacity(SAMPLES);
-            for k in 0..SAMPLES {
-                let t = t0 + (t1 - t0) * (k as f64 / (SAMPLES - 1) as f64);
+            let spline = crate::project::interpolate_samples((t0, t1), |t| {
                 let p = match dir {
                     IsoDir::U => o.point(par, t),
                     IsoDir::V => o.point(t, par),
                 }
                 .map_err(|e| format!("iso: {e}"))?;
-                points.push(nalgebra::Vector4::new(p.x, p.y, p.z, 1.0));
-            }
-            let spline = ocad_geom::interpolate::interpolate_curve(&points, (t0, t1))
-                .map_err(|e| format!("iso: {e}"))?;
+                Ok(nalgebra::Vector4::new(p.x, p.y, p.z, 1.0))
+            })?;
             Curve3::Spline(spline)
         }
         Surface::Plane(p) => {

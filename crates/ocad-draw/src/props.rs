@@ -19,7 +19,7 @@
 //! consumer — reads exactly those.
 
 use crate::bodies::t;
-use crate::session::{Session, draw_real, trim_zeros};
+use crate::session::{Session, trim_zeros, try_real};
 
 // ---------------------------------------------------------------------------
 // OCCT ostream default float formatting (precision 6, defaultfloat)
@@ -31,29 +31,7 @@ use crate::session::{Session, draw_real, trim_zeros};
 /// dropped, so `785.398163` prints as `785.398` and `1234567` as
 /// `1.23457e+06`.
 pub fn occt_double(x: f64) -> String {
-    if x.is_nan() {
-        return "nan".to_string();
-    }
-    if x.is_infinite() {
-        return if x < 0.0 { "-inf" } else { "inf" }.to_string();
-    }
-    if x == 0.0 {
-        return "0".to_string();
-    }
-    let exponent = x.abs().log10().floor();
-    if exponent < -4.0 || exponent >= 6.0 {
-        // C++ prints "1.23457e+06"; Rust's LowerExp gives "1.23457e6".
-        let text = format!("{x:.5e}");
-        let (mantissa, exp) = text.split_once('e').unwrap_or((text.as_str(), "0"));
-        let exp_value: i32 = exp.parse().unwrap_or(0);
-        let sign = if exp_value < 0 { '-' } else { '+' };
-        let magnitude = exp_value.unsigned_abs();
-        // Trailing zeros are dropped here too ("1.00000e-05" -> "1e-05").
-        return format!("{}e{sign}{magnitude:02}", trim_zeros(mantissa));
-    }
-    let decimals = (5 - exponent as i32).max(0) as usize;
-    let text = format!("{x:.decimals$}");
-    trim_zeros(&text)
+    occt_double_prec(x, 6)
 }
 
 /// `di << double` (Draw_Interpretor.cxx L437-L443): C `Sprintf("%.17g")` —
@@ -78,7 +56,10 @@ pub fn occt_double_prec(x: f64, precision: usize) -> String {
     }
     let exponent = x.abs().log10().floor();
     let digits = p as i32 - 1;
-    if exponent < -4.0 || exponent >= digits as f64 {
+    // %.Ng switches to scientific once the integer exponent reaches N
+    // (one more digit than the mantissa carries); the fixed form keeps
+    // `digits` fractional digits.
+    if exponent < -4.0 || exponent >= p as f64 {
         // Rust's LowerExp matches C's normalized mantissa (one digit before
         // the point); %g pads the exponent to at least two digits and drops
         // trailing mantissa zeros.
@@ -103,15 +84,34 @@ fn w15(x: f64) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn vprops(session: &mut Session, args: &[String]) -> Result<String, String> {
-    props(session, "vprops", args)
+    props(session, Prop::Volume, args)
 }
 
 pub fn sprops(session: &mut Session, args: &[String]) -> Result<String, String> {
-    props(session, "sprops", args)
+    props(session, Prop::Area, args)
 }
 
 pub fn lprops(session: &mut Session, args: &[String]) -> Result<String, String> {
-    props(session, "lprops", args)
+    props(session, Prop::Length, args)
+}
+
+/// The measured caliber behind one `*props` word.
+#[derive(Clone, Copy, PartialEq)]
+enum Prop {
+    Volume,
+    Area,
+    Length,
+}
+
+impl Prop {
+    /// The DRAW command word the caliber answers.
+    fn word(self) -> &'static str {
+        match self {
+            Prop::Length => "lprops",
+            Prop::Area => "sprops",
+            Prop::Volume => "vprops",
+        }
+    }
 }
 
 /// `props` itself is OCCT's single implementation shared by `lprops`/`sprops`/
@@ -119,10 +119,11 @@ pub fn lprops(session: &mut Session, args: &[String]) -> Result<String, String> 
 /// `*a[0]`). The ocad families map onto the exact kernel measurements: volume
 /// by the divergence theorem, area by the loop uv sums, length by the
 /// occurrence caliber (the `-skip` caliber counts each edge once).
-fn props(session: &mut Session, family: &str, args: &[String]) -> Result<String, String> {
+fn props(session: &mut Session, family: Prop, args: &[String]) -> Result<String, String> {
     if args.is_empty() {
         return Err(format!(
-            "Use: {family} shape [epsilon] [c[losed]] [x y z] [-skip] [-full] [-tri]"
+            "Use: {} shape [epsilon] [c[losed]] [x y z] [-skip] [-full] [-tri]",
+            family.word()
         ));
     }
     let argv = args;
@@ -158,7 +159,7 @@ fn props(session: &mut Session, family: &str, args: &[String]) -> Result<String,
     let mut eps = 1.0f64;
     let mut witheps = false;
     if visible.len() > 1 && !visible[1].starts_with('c') && visible.len() != 4 {
-        eps = draw_real(session, &visible[1]).ok_or("syntax error in epsilon")?;
+        eps = try_real(session, &visible[1]).ok_or("syntax error in epsilon")?;
         witheps = true;
     }
     // OCCT L101-104: epsilon below the angular precision is refused.
@@ -171,7 +172,7 @@ fn props(session: &mut Session, family: &str, args: &[String]) -> Result<String,
     if !is_full_mode {
         out.push_str("\n\n");
         out.push_str(&format!("Mass : {}\n\n", w15(mass)));
-        if witheps && family != "lprops" {
+        if witheps && family != Prop::Length {
             out.push_str(&format!(
                 "Relative error of mass computation : {}\n\n",
                 w15(eps)
@@ -180,26 +181,21 @@ fn props(session: &mut Session, family: &str, args: &[String]) -> Result<String,
     } else {
         // L189-L208: `-full` prints full precision with no padding.
         out.push_str(&format!("\n\nMass : {}\n\n", mass));
-        if witheps && family != "lprops" {
+        if witheps && family != Prop::Length {
             out.push_str(&format!("Relative error of mass computation : {}\n\n", eps));
         }
     }
     Ok(out)
 }
 
-fn measure(family: &str, shape: &ocad_brep::Body, skip_shared: bool) -> Result<f64, String> {
+fn measure(family: Prop, shape: &ocad_brep::Body, skip_shared: bool) -> Result<f64, String> {
     let t = t();
-    let volume = ocad_topo::SolidId(0);
-    let value = match family {
-        "lprops" => {
-            if skip_shared {
-                ocad_topoalgo::solid_length_shared(shape, volume, &t)
-            } else {
-                ocad_topoalgo::solid_length(shape, volume, &t)
-            }
-        }
-        "sprops" => ocad_topoalgo::solid_area(shape, volume, &t),
-        _ => ocad_topoalgo::solid_volume(shape, volume, &t),
+    let solid = ocad_topo::SolidId(0);
+    let value = match (family, skip_shared) {
+        (Prop::Length, true) => ocad_topoalgo::solid_length_shared(shape, solid, &t),
+        (Prop::Length, false) => ocad_topoalgo::solid_length(shape, solid, &t),
+        (Prop::Area, _) => ocad_topoalgo::solid_area(shape, solid, &t),
+        (Prop::Volume, _) => ocad_topoalgo::solid_volume(shape, solid, &t),
     };
     value.map_err(|e| format!("{e}"))
 }
@@ -254,6 +250,17 @@ fn drawable_whatis_body(session: &Session, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn precision_boundary_matches_the_c_contract() {
+        // %.Ng goes scientific once the integer exponent reaches N; below
+        // it, the fixed form carries N significant digits total.
+        assert_eq!(occt_double_prec(1234567890123456.0, 17), "1234567890123456");
+        assert_eq!(occt_double_prec(1e16, 17), "10000000000000000");
+        assert_eq!(occt_double_prec(1e17, 17), "1e+17");
+        assert_eq!(occt_double_prec(123456789012345.0, 15), "123456789012345");
+        assert_eq!(occt_double_prec(1e15, 15), "1e+15");
+    }
 
     #[test]
     fn default_float_formatting() {

@@ -173,16 +173,13 @@ impl CarrierSurface {
 /// namespace (`Draw_Number`, set by `dset`).
 impl crate::expr::NumericVars for Session {
     fn get(&mut self, name: &str) -> Option<f64> {
-        match self.vars.get(name) {
-            Some(Var::Num(v)) => Some(*v),
-            _ => None,
-        }
+        self.num(name)
     }
 }
 
 /// One DRAW numeric argument: `Draw::Atof` with the session as the variable
 /// namespace. Returns `None` when OCCT would set `Draw_ParseFailed`.
-pub fn draw_real(session: &mut Session, text: &str) -> Option<f64> {
+pub fn try_real(session: &mut Session, text: &str) -> Option<f64> {
     let mut out = 0.0;
     crate::expr::parse_real(text, session, &mut out).then_some(out)
 }
@@ -192,6 +189,16 @@ pub fn draw_real(session: &mut Session, text: &str) -> Option<f64> {
 /// value is returned regardless of trailing garbage.
 pub fn real(session: &mut Session, text: &str) -> Result<f64, String> {
     Ok(crate::expr::atof(text, session))
+}
+
+/// One DRAW integer argument (`Draw::Atoi` semantics: the numeric
+/// expression truncated toward zero).
+pub fn int_arg(session: &mut Session, text: &str) -> Result<i32, String> {
+    let v = real(session, text)?;
+    if !v.is_finite() {
+        return Err(format!("expected an integer, got {v:?}"));
+    }
+    Ok(v as i32)
 }
 
 /// Three consecutive numeric arguments starting at `at` (`gp_Pnt`/`gp_Vec`).
@@ -312,48 +319,18 @@ impl Session {
     /// The 2D carrier view twin.
     pub fn carrier2(&self, name: &str) -> Option<Carrier2> {
         let key = self.resolve_name(name);
-        if let Some(Var::QualifiedCurve2(c, _)) = self.vars.get(&key) {
+        let curve = match self.vars.get(&key) {
             // The qualified carrier reads as its curve everywhere a plain
             // 2D carrier does (the OCCT drawable IS-A curve drawable).
-            let c2 = c.clone();
-            let domain = match &c2 {
-                Curve2::Trimmed(t2) => (t2.u1, t2.u2),
-                Curve2::Offset(o) => match &o.basis {
-                    Curve2::Circle(_) | Curve2::Ellipse(_) => (0.0, std::f64::consts::TAU),
-                    _ => (f64::NEG_INFINITY, f64::INFINITY),
-                },
-                Curve2::Spline(s) => s.domain(),
-                Curve2::Circle(_) | Curve2::Ellipse(_) => (0.0, std::f64::consts::TAU),
-                Curve2::Line(_) | Curve2::Parabola(_) | Curve2::Hyperbola(_) => {
-                    (f64::NEG_INFINITY, f64::INFINITY)
-                }
-            };
-            return Some(Carrier2 {
-                domain,
-                curve: c2,
-                shift: 0.0,
-            });
-        }
-        match self.vars.get(&key) {
-            Some(Var::Curve2(c)) => Some(Carrier2 {
-                domain: match c {
-                    Curve2::Line(_) | Curve2::Parabola(_) | Curve2::Hyperbola(_) => {
-                        (f64::NEG_INFINITY, f64::INFINITY)
-                    }
-                    Curve2::Circle(_) | Curve2::Ellipse(_) => (0.0, std::f64::consts::TAU),
-                    Curve2::Trimmed(t2) => (t2.u1, t2.u2),
-                    Curve2::Offset(o) => match o.basis {
-                        Curve2::Circle(_) | Curve2::Ellipse(_) => (0.0, std::f64::consts::TAU),
-                        _ => (f64::NEG_INFINITY, f64::INFINITY),
-                    },
-                    Curve2::Spline(s) => s.domain(),
-                },
-                curve: c.clone(),
-                shift: 0.0,
-            }),
-
-            _ => None,
-        }
+            Some(Var::QualifiedCurve2(c, _)) => c.clone(),
+            Some(Var::Curve2(c)) => c.clone(),
+            _ => return None,
+        };
+        Some(Carrier2 {
+            domain: curve.domain(),
+            curve,
+            shift: 0.0,
+        })
     }
 
     /// OCCT `DBRep::Set(name, shape)` — record the body under the DRAW name.

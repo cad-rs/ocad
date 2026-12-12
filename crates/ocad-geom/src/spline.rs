@@ -679,7 +679,7 @@ fn locate_in_sorted(a: &[f64], u: f64, from: usize, to: usize) -> usize {
 
 /// Largest `k` in `[degree, n-1]` with `knots[k] <= t`, clamped for `t` at the
 /// upper domain end.
-fn span(knots: &[f64], n: usize, degree: usize, t: f64) -> usize {
+pub(crate) fn span(knots: &[f64], n: usize, degree: usize, t: f64) -> usize {
     if t >= knots[n] {
         return n - 1;
     }
@@ -701,7 +701,7 @@ fn homogeneous(c: &Vector4<f64>) -> Vector4<f64> {
 /// Zero-width knot spans contribute nothing (their quotients are skipped),
 /// and the half-open span convention with a closed last span comes from
 /// [`span`], so the clamped ends evaluate to exactly the first/last control.
-fn basis_funs(degree: usize, knots: &[f64], t: f64, k: usize) -> Vec<f64> {
+pub(crate) fn basis_funs(degree: usize, knots: &[f64], t: f64, k: usize) -> Vec<f64> {
     // NURBS Book A2.2: n[r] holds the degree-(j-1) basis during level j, and
     // zero-width knot spans make the quotient zero (their basis is zero).
     let mut n = vec![0.0; degree + 1];
@@ -722,10 +722,7 @@ fn basis_funs(degree: usize, knots: &[f64], t: f64, k: usize) -> Vec<f64> {
 /// The controls in HOMOGENEOUS form `(w*x, w*y, w*z, w)` — the space the
 /// knot-operation blends are exact in for rational carriers.
 fn homogeneous_controls(controls: &[Vector4<f64>]) -> Vec<Vector4<f64>> {
-    controls
-        .iter()
-        .map(|c| Vector4::new(c.w * c.x, c.w * c.y, c.w * c.z, c.w))
-        .collect()
+    controls.iter().map(homogeneous).collect()
 }
 
 /// The inverse of [`homogeneous_controls`].
@@ -775,6 +772,26 @@ fn plain_eval(degree: usize, knots: &[f64], poles: &[Vector4<f64>], t: f64) -> V
         h += b * poles[k - degree + offset];
     }
     h
+}
+
+/// Elevates one pole line and pins the shared knot vector: the first line
+/// donates its elevated knots, every later line must reproduce them (all
+/// lines start from the same knots, so a mismatch would corrupt the tensor
+/// product).
+fn elevate_line(
+    line: &mut BSplineCurve,
+    new_degree: usize,
+    knots: &mut Option<Vec<f64>>,
+) -> Result<Vec<Vector4<f64>>, GeomError> {
+    line.increase_degree(new_degree)?;
+    match knots {
+        Some(shared) if line.knots() != shared.as_slice() => Err(GeomError::InvalidKnots),
+        Some(_) => Ok(line.controls().to_vec()),
+        None => {
+            *knots = Some(line.knots().to_vec());
+            Ok(line.controls().to_vec())
+        }
+    }
 }
 
 /// Homogeneous point: basis values times the lifted control window, summed in
@@ -1066,25 +1083,19 @@ impl BSplineSurface {
             return Err(GeomError::DegreeTooSmall);
         }
         let input_knots = self.knots_u.clone();
+        let mut knots = None;
         let mut elevated = Vec::with_capacity(self.controls.len());
         for j in 0..self.n_v {
-            let mut row = BSplineCurve::try_new(
+            let mut line = BSplineCurve::try_new(
                 self.degree_u,
                 input_knots.clone(),
                 self.controls[j * self.n_u..(j + 1) * self.n_u].to_vec(),
             )?;
-            row.increase_degree(new_degree)?;
-            if j == 0 {
-                self.knots_u = row.knots().to_vec();
-            } else if row.knots() != self.knots_u.as_slice() {
-                // All rows start from the same knots, so this cannot
-                // trigger; guard the invariant instead of corrupting.
-                return Err(GeomError::InvalidKnots);
-            }
-            elevated.extend(row.controls().iter().copied());
+            elevated.extend(elevate_line(&mut line, new_degree, &mut knots)?);
         }
         self.controls = elevated;
         self.degree_u = new_degree;
+        self.knots_u = knots.ok_or(GeomError::CountsMismatch)?;
         self.n_u = self.knots_u.len() - new_degree - 1;
         Ok(())
     }
@@ -1096,19 +1107,14 @@ impl BSplineSurface {
             return Err(GeomError::DegreeTooSmall);
         }
         let input_knots = self.knots_v.clone();
+        let mut knots = None;
         let mut elevated = Vec::with_capacity(self.controls.len());
         for i in 0..self.n_u {
             let column: Vec<Vector4<f64>> = (0..self.n_v)
                 .map(|j| self.controls[j * self.n_u + i])
                 .collect();
-            let mut col_curve = BSplineCurve::try_new(self.degree_v, input_knots.clone(), column)?;
-            col_curve.increase_degree(new_degree)?;
-            if i == 0 {
-                self.knots_v = col_curve.knots().to_vec();
-            } else if col_curve.knots() != self.knots_v.as_slice() {
-                return Err(GeomError::InvalidKnots);
-            }
-            elevated.extend(col_curve.controls().iter().copied());
+            let mut line = BSplineCurve::try_new(self.degree_v, input_knots.clone(), column)?;
+            elevated.extend(elevate_line(&mut line, new_degree, &mut knots)?);
         }
         // The column loops produced v-major order; re-interleave to the
         // row-major grid.
@@ -1121,6 +1127,7 @@ impl BSplineSurface {
         }
         self.controls = grid;
         self.degree_v = new_degree;
+        self.knots_v = knots.ok_or(GeomError::CountsMismatch)?;
         self.n_v = new_n_v;
         Ok(())
     }

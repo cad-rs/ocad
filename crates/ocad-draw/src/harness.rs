@@ -7,7 +7,7 @@
 //! generation counter, so a later `cpulimit` (or a bare `cpulimit`) stops
 //! the previous watcher before it fires.
 
-use crate::session::{Session, draw_real};
+use crate::session::{Session, try_real};
 
 static DEADLINE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -33,7 +33,7 @@ pub fn cpulimit(session: &mut Session, args: &[String]) -> Result<String, String
         // OCCT L625-628 / L648-650: RLIM_INFINITY (= 0x7fffffff here).
         2147483647.0
     } else {
-        draw_real(session, &args[0])
+        try_real(session, &args[0])
             .ok_or_else(|| format!("syntax error: {:?} is not a number", args[0]))?
     };
     // CSF_CPULIMIT_FACTOR scales the requested value (L604-615).

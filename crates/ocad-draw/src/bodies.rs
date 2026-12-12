@@ -356,7 +356,7 @@ pub fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
     finish(b, out_faces)
 }
 
-fn finish(mut b: BodyBuilder, faces: Vec<ocad_topo::FaceId>) -> Body {
+pub(crate) fn finish(mut b: BodyBuilder, faces: Vec<ocad_topo::FaceId>) -> Body {
     let shell = b
         .add_shell(
             faces

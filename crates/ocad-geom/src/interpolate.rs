@@ -14,6 +14,7 @@
 
 use nalgebra::Vector4;
 
+use crate::spline::{basis_funs, span};
 use crate::{BSplineCurve, GeomError};
 
 /// Interpolates a clamped B-spline through `points`, mapping the sample
@@ -74,11 +75,15 @@ pub fn interpolate_curve(
         let mut rhs = vec![Vector4::<f64>::zeros(); size];
         for row in 1..(n - 1) {
             let r = row - 1;
-            let table = basis_funs(degree, &knots, params[row]);
-            let span = span_index(&knots, n, degree, params[row]);
+            let k = span(&knots, n, degree, params[row]);
+            // Descending window: the shared ascending table reversed puts
+            // the span anchor first.
+            let table: Vec<f64> = basis_funs(degree, &knots, params[row], k)
+                .into_iter()
+                .rev()
+                .collect();
             for (offset, &value) in table.iter().enumerate() {
-                // Descending window: table[offset] is N_{span - offset}.
-                let j = span - offset;
+                let j = k - offset;
                 if j == 0 {
                     rhs[r] -= value * points[0];
                 } else if j == n - 1 {
@@ -95,41 +100,6 @@ pub fn interpolate_curve(
         }
     }
     BSplineCurve::try_new(degree, knots, controls)
-}
-
-/// Largest `k` in `[degree, n-1]` with `knots[k] <= t`, clamped for `t` at
-/// the upper domain end.
-fn span_index(knots: &[f64], n: usize, degree: usize, t: f64) -> usize {
-    if t >= knots[n] {
-        return n - 1;
-    }
-    let mut k = degree;
-    while k + 1 < n && knots[k + 1] <= t {
-        k += 1;
-    }
-    k
-}
-
-/// Cox-de Boor basis of degree `degree` at `u`, returned in DESCENDING
-/// window order: `values[offset]` is `N_{span - offset, degree}` for the
-/// span of [`span_index`].
-fn basis_funs(degree: usize, knots: &[f64], u: f64) -> Vec<f64> {
-    let n = knots.len() - degree - 1;
-    let k = span_index(knots, n, degree, u);
-    let mut values = vec![0.0; degree + 1];
-    values[0] = 1.0;
-    for j in 1..=degree {
-        let mut saved = 0.0;
-        for r in 0..j {
-            let denom = knots[k + 1 + r] - knots[k - j + 1 + r];
-            let temp = if denom > 0.0 { values[r] / denom } else { 0.0 };
-            values[r] = saved + (knots[k + 1 + r] - u) * temp;
-            saved = (u - knots[k - j + 1 + r]) * temp;
-        }
-        values[j] = saved;
-    }
-    values.reverse();
-    values
 }
 
 /// Gaussian elimination with partial pivoting over an identity-column

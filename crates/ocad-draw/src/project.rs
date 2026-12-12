@@ -156,39 +156,45 @@ fn project_analytic(
     inverse: impl Fn(nalgebra::Point3<f64>) -> (f64, f64),
 ) -> Curve2 {
     let (t0, t1) = curve.domain;
-    // Dense enough that the cubic interpolation error sits orders of
-    // magnitude under the corpus's 1% length bar even for the wiggle-heavy
-    // pole-curve shapes (65 samples overshot project/A1 by 1.6%).
-    let samples = 513usize;
-    let mut points = Vec::with_capacity(samples);
+    // The seam walk: keep u continuous with the previous sample (the
+    // ±2 pi corrections of Function_SetUVBounds). Length in the (u, v)
+    // plane is invariant under the constant 2-pi frame shift, which is
+    // the corpus's acceptance fact.
     let mut previous = 0.0f64;
-    for k in 0..samples {
-        let t = t0 + (t1 - t0) * (k as f64 / (samples - 1) as f64);
+    let spline = interpolate_samples((t0, t1), |t| {
         let p = curve.point(t).unwrap_or_default();
         let (mut u, v) = inverse(p);
-        if k == 0 {
-            previous = u;
-        } else {
-            // The seam walk: keep u continuous with the previous sample
-            // (the ±2 pi corrections of Function_SetUVBounds). Length in
-            // the (u, v) plane is invariant under the constant 2-pi
-            // frame shift, which is the corpus's acceptance fact.
-            while u - previous > std::f64::consts::PI {
-                u -= std::f64::consts::TAU;
-            }
-            while previous - u > std::f64::consts::PI {
-                u += std::f64::consts::TAU;
-            }
-            previous = u;
+        if u - previous > std::f64::consts::PI {
+            u -= std::f64::consts::TAU;
+        } else if previous - u > std::f64::consts::PI {
+            u += std::f64::consts::TAU;
         }
-        points.push(Vector4::new(u, v, 0.0, 1.0));
-    }
-    let spline = ocad_geom::interpolate::interpolate_curve(&points, (t0, t1))
-        .expect("pcurve interpolation over a smooth path");
+        previous = u;
+        Ok(Vector4::new(u, v, 0.0, 1.0))
+    })
+    .expect("pcurve interpolation over a smooth path");
     Curve2::Trimmed(Box::new(TrimmedCurve2 {
         basis: Curve2::Spline(spline),
         u1: t0,
         u2: t1,
         sense: true,
     }))
+}
+
+/// The shared dense-sample interpolation pipeline (project pcurves and
+/// offset-surface isos): 513 uniform samples of `sample` over `domain`,
+/// run through the A9.1 global cubic. The density is the accuracy lever —
+/// 65 samples overshot the wiggle-heavy project/A1 pcurve by 1.6%, 513
+/// land at ~2e-5 relative (docs/tech-selection.md 14).
+pub(crate) fn interpolate_samples(
+    domain: (f64, f64),
+    mut sample: impl FnMut(f64) -> Result<nalgebra::Vector4<f64>, String>,
+) -> Result<ocad_geom::BSplineCurve, String> {
+    const SAMPLES: usize = 513;
+    let mut points = Vec::with_capacity(SAMPLES);
+    for k in 0..SAMPLES {
+        let t = domain.0 + (domain.1 - domain.0) * (k as f64 / (SAMPLES - 1) as f64);
+        points.push(sample(t)?);
+    }
+    ocad_geom::interpolate::interpolate_curve(&points, domain).map_err(|e| e.to_string())
 }

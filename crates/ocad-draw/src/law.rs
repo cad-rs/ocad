@@ -27,15 +27,15 @@ pub fn law(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 3 {
         return Err("law: need name, degree and knot count".to_string());
     }
-    let degree = int_arg(session, &args[1])?;
-    let nbknots = int_arg(session, &args[2])?;
+    let degree = crate::session::int_arg(session, &args[1])?;
+    let nbknots = crate::session::int_arg(session, &args[2])?;
     let mut at = 3usize;
     let mut knots = Vec::with_capacity(nbknots.max(0) as usize);
     let mut mults = Vec::with_capacity(nbknots.max(0) as usize);
     let mut sigma = 0usize;
     for _ in 0..nbknots.max(0) {
         let knot = crate::session::real(session, args.get(at).ok_or("law: missing knot")?)?;
-        let mult = int_arg(
+        let mult = crate::session::int_arg(
             session,
             args.get(at + 1).ok_or("law: missing multiplicity")?,
         )?;
@@ -95,7 +95,7 @@ pub fn movelaw(session: &mut Session, args: &[String]) -> Result<String, String>
     let mut spline = spline.clone();
     // L848-852: the constraint clamps onto [max(-1, arg), degree - 1].
     let condition = if args.len() == 5 {
-        let raw = int_arg(session, &args[4])?;
+        let raw = crate::session::int_arg(session, &args[4])?;
         (raw.max(-1)).min(spline.degree() as i32 - 1)
     } else {
         0
@@ -119,14 +119,6 @@ pub fn movelaw(session: &mut Session, args: &[String]) -> Result<String, String>
             .push_str("Not enough degree of freedom increase degree please\n");
     }
     Ok(String::new())
-}
-
-fn int_arg(session: &mut Session, text: &str) -> Result<i32, String> {
-    let v = crate::session::real(session, text)?;
-    if !v.is_finite() {
-        return Err(format!("expected an integer, got {v:?}"));
-    }
-    Ok(v as i32)
 }
 
 /// `2dproj curve x y` (`proj`, GeomliteTest_API2dCommands.cxx L57-L100):
