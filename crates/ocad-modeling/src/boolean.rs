@@ -2417,3 +2417,199 @@ mod wire_walk_tests {
         );
     }
 }
+
+/// Staged tests (the rcad pavefiller_stage_tests idea): run the pipeline
+/// up to each stage boundary and assert a frozen, hand-verified contract
+/// for that stage's output — the first diverging stage names itself.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod staged_tests {
+    use super::*;
+    use ocad_geom::{Line3, Plane};
+
+    fn stage_box_pair() -> (Body, Body) {
+        let t = Tolerances::spike();
+        #[allow(clippy::unwrap_used)]
+        let mk = |lo: [f64; 3], hi: [f64; 3]| {
+            let mut b = BodyBuilder::new();
+            let corners = [
+                [lo[0], lo[1], lo[2]],
+                [hi[0], lo[1], lo[2]],
+                [hi[0], hi[1], lo[2]],
+                [lo[0], hi[1], lo[2]],
+                [lo[0], lo[1], hi[2]],
+                [hi[0], lo[1], hi[2]],
+                [hi[0], hi[1], hi[2]],
+                [lo[0], hi[1], hi[2]],
+            ];
+            let v: Vec<_> = corners
+                .iter()
+                .map(|c| b.add_vertex(Point3::new(c[0], c[1], c[2])))
+                .collect();
+            let pairs = [
+                (0usize, 1usize),
+                (1, 2),
+                (2, 3),
+                (3, 0),
+                (4, 5),
+                (5, 6),
+                (6, 7),
+                (7, 4),
+                (0, 4),
+                (1, 5),
+                (2, 6),
+                (3, 7),
+            ];
+            let mut edges = Vec::new();
+            for (a, c) in pairs {
+                let (pa, pc) = (corners[a], corners[c]);
+                let dir = Vector3::new(pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]);
+                let len = dir.norm();
+                let e = b
+                    .add_edge(
+                        Curve3::Line(
+                            Line3::try_new(Point3::new(pa[0], pa[1], pa[2]), dir / len).unwrap(),
+                        ),
+                        (0.0, len),
+                        v[a],
+                        v[c],
+                        &t,
+                    )
+                    .unwrap();
+                edges.push((a, c, e));
+            }
+            let faces: [([usize; 4], [f64; 3]); 6] = [
+                ([3, 2, 1, 0], [0.0, 0.0, -1.0]),
+                ([4, 5, 6, 7], [0.0, 0.0, 1.0]),
+                ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
+                ([2, 3, 7, 6], [0.0, 1.0, 0.0]),
+                ([0, 4, 7, 3], [-1.0, 0.0, 0.0]),
+                ([1, 2, 6, 5], [1.0, 0.0, 0.0]),
+            ];
+            let mut out = Vec::new();
+            for (order, outward) in faces {
+                let mut uses = Vec::new();
+                let mut loop_pairs: Vec<(usize, usize)> =
+                    order.windows(2).map(|w| (w[0], w[1])).collect();
+                loop_pairs.push((order[3], order[0]));
+                for (w0, w1) in loop_pairs {
+                    for &(x, y, e) in &edges {
+                        if (x == w0 && y == w1) || (x == w1 && y == w0) {
+                            uses.push(EdgeUse {
+                                edge: e,
+                                forward: x == w0 && y == w1,
+                            });
+                            break;
+                        }
+                    }
+                }
+                let p0 = Point3::new(
+                    corners[order[0]][0],
+                    corners[order[0]][1],
+                    corners[order[0]][2],
+                );
+                let p1 = Point3::new(
+                    corners[order[1]][0],
+                    corners[order[1]][1],
+                    corners[order[1]][2],
+                );
+                let p3 = Point3::new(
+                    corners[order[3]][0],
+                    corners[order[3]][1],
+                    corners[order[3]][2],
+                );
+                let u = (p1 - p0).normalize();
+                let w = (p3 - p0).normalize();
+                let sense = u
+                    .cross(&w)
+                    .dot(&Vector3::new(outward[0], outward[1], outward[2]))
+                    > 0.0;
+                out.push(
+                    b.add_face(
+                        Surface::Plane(Plane::try_new(p0, u, w).unwrap()),
+                        sense,
+                        vec![Loop { uses }],
+                        &t,
+                    )
+                    .unwrap(),
+                );
+            }
+            let shell = b
+                .add_shell(
+                    out.iter()
+                        .map(|f| ocad_topo::FaceUse {
+                            face: *f,
+                            forward: true,
+                        })
+                        .collect(),
+                    &t,
+                )
+                .unwrap();
+            b.add_solid(shell).unwrap();
+            b.build()
+        };
+        // The common-box pair: A spans 0..4 x 0..2 x 0..2, B spans
+        // 1..3 x 0.5..2.5 x 1..3 — their common is 2 x 1.5 x 1 = 3.
+        (
+            mk([0.0, 0.0, 0.0], [4.0, 2.0, 2.0]),
+            mk([1.0, 0.5, 1.0], [3.0, 2.5, 3.0]),
+        )
+    }
+
+    #[test]
+    #[ignore = "defect a (box_common_box): the rebuild translation inverts regions 0/1/4; split and regions contracts pass"]
+    fn box_common_staged_contract() {
+        let (a, b) = stage_box_pair();
+        let t = Tolerances::spike();
+
+        // ---- after_split ----
+        // Hand-verified against the geometry:
+        // - 6 section curves: the common box's 6 edges. The 7th candidate
+        //   (A top x B y=2.5) falls outside A's top face domain (the face
+        //   spans y 0..2) and correctly carries no piece; A y=2 x B z=3
+        //   likewise falls outside A's z range.
+        // - 6 section pieces, one per curve (the common box's 6 edges).
+        // - 22 pool points = 16 operand corners + 8 common-box corners,
+        //   two of which coincide with B's bottom-front corners.
+        // - 30 edge pieces = 24 uncut operand edges + 6 cut edges (A top's
+        //   y=2 edge split at x=1,3; B's x=1/x=3 wall edges split at y=2;
+        //   B's y=0.5 edges split at z=2).
+        let split = intersect_and_split(&a, &b, &t).expect("split");
+        assert_eq!(split.points.len(), 22, "pool points");
+        assert_eq!(split.section_curves.len(), 6, "section curves");
+        assert_eq!(split.sections.len(), 6, "section pieces");
+        assert_eq!(split.edges.len(), 30, "edge pieces");
+
+        // ---- after_regions (kept) ----
+        // The common box's 6 faces: A top (area 3), A y=2 (2), B bottom
+        // (3), B y=0.5 (2), B x=1 (1.5), B x=3 (1.5) — every region one
+        // 4-piece cycle; the stored signs follow each face's anchor target
+        // (outward_result . parametrization normal).
+        let regions = classify_regions(BoolOp::Common, &a, &b, &split, &t).expect("regions");
+        assert_eq!(regions.len(), 6, "kept regions");
+        for region in &regions {
+            assert_eq!(region.cycles.len(), 1, "one cycle per box face");
+            assert_eq!(region.cycles[0].uses.len(), 4, "4 pieces per cycle");
+        }
+
+        // ---- after_rebuild ----
+        let result = rebuild(BoolOp::Common, &a, &b, &split, &regions, &t, false).expect("rebuild");
+        assert_eq!(result.topo().len_faces(), 6, "result faces");
+        // The rebuild keeps all six regions positive-uv, yet faces 0 (A
+        // top), 1 (A y=2) and 4 (B x=1) measure inverted: the walk-flag ->
+        // raw-flag translation (forward == face_forward) disagrees with at
+        // least one piece's face_forward on those regions.
+        let contributions: Vec<f64> = result
+            .solid_faces(SolidId(0))
+            .unwrap()
+            .iter()
+            .map(|use_| ocad_topoalgo::face_volume(&result, use_, &t).unwrap_or(f64::NAN))
+            .collect();
+        assert!(
+            contributions[0] > 0.0 && contributions[1] > 0.0 && contributions[4] > 0.0,
+            "regions 0/1/4 rebuild inverted: {contributions:?}"
+        );
+        let volume = ocad_topoalgo::solid_volume(&result, SolidId(0), &t).unwrap();
+        assert!((volume - 3.0).abs() < 1e-9, "volume {volume}");
+    }
+}
