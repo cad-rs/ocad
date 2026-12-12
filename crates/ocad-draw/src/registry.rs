@@ -13,7 +13,9 @@ use crate::commands;
 use crate::convert;
 use crate::curves;
 use crate::harness;
+use crate::law;
 use crate::polecurves;
+use crate::poly;
 use crate::project;
 use crate::props;
 use crate::restore;
@@ -489,6 +491,40 @@ impl Registry {
                     name: "viso",
                     bind: Some(Bind::Arg),
                     handler: surfaces::viso,
+                },
+                // The law/polygon/2dproj slice: the law grid 1D spline
+                // (law under a[1] -> Arg), the in-place movelaw edit, the
+                // 2D point projection (ext_N stored server-side, echo on
+                // the result channel), and the Poly_Polygon2D commands.
+                Command {
+                    name: "law",
+                    bind: Some(Bind::Arg),
+                    handler: law::law,
+                },
+                Command {
+                    name: "movelaw",
+                    bind: None,
+                    handler: law::movelaw,
+                },
+                Command {
+                    name: "2dproj",
+                    bind: None,
+                    handler: law::proj2d,
+                },
+                Command {
+                    name: "polygon2d",
+                    bind: Some(Bind::Arg),
+                    handler: poly::polygon2d,
+                },
+                Command {
+                    name: "addpolygonnode",
+                    bind: None,
+                    handler: poly::addpolygonnode,
+                },
+                Command {
+                    name: "polygonprops",
+                    bind: None,
+                    handler: poly::polygonprops,
                 },
                 // The BOPTest direct operations (BOPTest_BOPCommands.cxx
                 // L82-L92): the result shape goes to a[1], hence bind = Arg.

@@ -527,11 +527,14 @@ impl BSplineCurve {
         if !within {
             return 1;
         }
-        // Schoenberg points: pole i (1-based) sits at the average of the
-        // `degree` knots following it (BSplCLib.cxx L3340-L3357).
+        // Schoenberg points: pole i (1-based) averages knots(i+1)..
+        // knots(i+degree) (BSplCLib.cxx L3340-L3357), the 0-based window
+        // knots[i..i+degree] for i = 1-based ii minus one — i.e. this
+        // loop's `knots[i + 1..i + 1 + p]` (the BuildSchoenbergPoints
+        // indexing; an off-by-one here shifts every ramp anchor).
         let schoenberg: Vec<f64> = (0..num_poles)
             .map(|i| {
-                let sum: f64 = self.knots[i..i + p].iter().sum();
+                let sum: f64 = self.knots[i + 1..i + 1 + p].iter().sum();
                 sum / p as f64
             })
             .collect();

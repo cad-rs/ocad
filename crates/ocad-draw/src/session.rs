@@ -98,6 +98,8 @@ pub enum Var {
     Pnt2(Point2<f64>),
     /// `DrawTrSurf::Set(name, Geom_Surface)`.
     Surface(CarrierSurface),
+    /// `DrawTrSurf::Set(name, Poly_Polygon2D)` — the bare node list.
+    Polygon2(Vec<Point2<f64>>),
     Num(f64),
 }
 
@@ -453,6 +455,20 @@ impl Session {
     /// `DrawTrSurf::Set(name, Geom_Surface)`.
     pub fn set_surface(&mut self, name: &str, carrier: CarrierSurface) {
         self.vars.insert(name.to_string(), Var::Surface(carrier));
+    }
+
+    /// `DrawTrSurf::GetPolygon2D(name)`.
+    pub fn polygon2(&self, name: &str) -> Option<Vec<Point2<f64>>> {
+        let key = self.resolve_name(name);
+        match self.vars.get(&key) {
+            Some(Var::Polygon2(nodes)) => Some(nodes.clone()),
+            _ => None,
+        }
+    }
+
+    /// `DrawTrSurf::Set(name, Poly_Polygon2D)`.
+    pub fn set_polygon2(&mut self, name: &str, nodes: Vec<Point2<f64>>) {
+        self.vars.insert(name.to_string(), Var::Polygon2(nodes));
     }
 
     /// OCCT `Draw::Get(name, double&)` — numeric DRAW variable lookup.

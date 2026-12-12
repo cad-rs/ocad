@@ -827,4 +827,94 @@ mod corpus_anchors {
             "uiso length {l}"
         );
     }
+
+    /// project/A9 (the 2dproj leg): a 2D line and a point ON it — ext_1
+    /// must be a point drawable (whatis contains "point"), the case's own
+    /// regexp contract.
+    #[test]
+    fn proj_a9_point_on_line_stores_a_point_extremum() {
+        let mut s = Session::new();
+        call(&mut s, crate::curves::line, &["ll", "0", "0", "0", "1"]);
+        call(&mut s, crate::law::proj2d, &["ll", "0", "0.0001"]);
+        let text = crate::props::whatis(&mut s, &["ext_1".to_string()]).unwrap();
+        assert!(text.contains("point"), "{text}");
+        // The extremum IS the queried point (distance zero).
+        assert_eq!(s.point2d("ext_1"), Some(nalgebra::Point2::new(0.0, 0.0001)));
+    }
+
+    /// law/A1's chain: the DRAWEXE-anchored pole move in law::tests rides
+    /// the shared MovePointAndTangent; here the case-level length anchor:
+    /// 50 tangent-fixed value steps land the checklength
+    /// 3.3374712943009293 (1% bar).
+    #[test]
+    fn law_a1_movelaw_chain_length() {
+        let mut s = Session::new();
+        call(
+            &mut s,
+            crate::law::law,
+            &[
+                "law1", "5", "4", "0.0e0", "6", "1.0e0", "1", "2.0e0", "1", "3.0e0", "6", "0", "0",
+                "0.1", "0.2", "0.7", "0.3", "1", "1",
+            ],
+        );
+        call(
+            &mut s,
+            crate::curves::value2d,
+            &["law1", "1.5", "x", "y", "dx", "dy"],
+        );
+        // repeat 50 { movelaw law1 1.5 $value dy 0; value += 0.01 }.
+        let mut value = s.num("y").expect("y set by 2dcvalue");
+        for _ in 0..50 {
+            let dy = format!("{}", s.num("dy").expect("dy set"));
+            call(
+                &mut s,
+                crate::law::movelaw,
+                &["law1", "1.5", &format!("{value}"), &dy, "0"],
+            );
+            value += 0.01;
+        }
+        call(&mut s, crate::commands::copy, &["law1", "result"]);
+        let l = length_of(&mut s, "result");
+        assert!(
+            (l - 3.3374712943009293).abs() < 3.3374712943009293 * 0.01,
+            "law A1 length {l}"
+        );
+    }
+
+    /// law/A2's chain: the tangent-following arm (100 steps moving the
+    /// tangent with the value fixed at y) — checklength
+    /// 3.3254491241005475.
+    #[test]
+    fn law_a2_movelaw_chain_length() {
+        let mut s = Session::new();
+        call(
+            &mut s,
+            crate::law::law,
+            &[
+                "law1", "5", "4", "0.0e0", "6", "1.0e0", "1", "2.0e0", "1", "3.0e0", "6", "0", "0",
+                "0.1", "0.2", "0.7", "0.3", "1", "1",
+            ],
+        );
+        call(
+            &mut s,
+            crate::curves::value2d,
+            &["law1", "1.5", "x", "y", "dx", "dy"],
+        );
+        let y = format!("{}", s.num("y").expect("y"));
+        let mut tvalue = s.num("dy").expect("dy");
+        for _ in 0..100 {
+            call(
+                &mut s,
+                crate::law::movelaw,
+                &["law1", "1.5", &y, &format!("{tvalue}"), "1"],
+            );
+            tvalue += 0.007;
+        }
+        call(&mut s, crate::commands::copy, &["law1", "result"]);
+        let l = length_of(&mut s, "result");
+        assert!(
+            (l - 3.3254491241005475).abs() < 3.3254491241005475 * 0.01,
+            "law A2 length {l}"
+        );
+    }
 }
