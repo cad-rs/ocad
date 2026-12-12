@@ -24,6 +24,31 @@ pub fn atan2(y: f64, x: f64) -> f64 {
     libm::atan2(y, x)
 }
 
+/// Arctangent, computed identically on every target.
+pub fn atan(x: f64) -> f64 {
+    libm::atan(x)
+}
+
+/// Hyperbolic cosine, computed identically on every target.
+pub fn cosh(x: f64) -> f64 {
+    libm::cosh(x)
+}
+
+/// Hyperbolic sine, computed identically on every target.
+pub fn sinh(x: f64) -> f64 {
+    libm::sinh(x)
+}
+
+/// Natural exponential, computed identically on every target.
+pub fn exp(x: f64) -> f64 {
+    libm::exp(x)
+}
+
+/// Natural logarithm, computed identically on every target.
+pub fn log(x: f64) -> f64 {
+    libm::log(x)
+}
+
 /// Arcsine, computed identically on every target.
 pub fn asin(x: f64) -> f64 {
     libm::asin(x)

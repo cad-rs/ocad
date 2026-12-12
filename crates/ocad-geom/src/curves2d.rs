@@ -112,6 +112,11 @@ impl Circle2 {
         self.y_dir
     }
 
+    /// Whether the frame is direct (`gp_Circ2d::IsDirect`).
+    pub fn is_direct(&self) -> bool {
+        self.x_dir.x * self.y_dir.y - self.x_dir.y * self.y_dir.x >= 0.0
+    }
+
     /// Tangent vector at `theta`, magnitude `radius`.
     pub fn derivative(&self, theta: f64) -> Vector2<f64> {
         use ocad_math::deterministic::{cos, sin};
@@ -429,6 +434,12 @@ impl Ellipse2 {
         use ocad_math::deterministic::{cos, sin};
         -self.major_radius * cos(u) * self.x_dir - self.minor_radius * sin(u) * self.y_dir
     }
+
+    /// Whether the frame is direct (`gp_Elips2d::IsDirect`: the parameter
+    /// flip the 2D intersection code applies for indirect frames).
+    pub fn is_direct(&self) -> bool {
+        self.x_dir.x * self.y_dir.y - self.x_dir.y * self.y_dir.x >= 0.0
+    }
 }
 
 /// A 2D parabola with vertex at `vertex` opening along `x_dir` (the focal
@@ -512,6 +523,12 @@ impl Parabola2 {
     /// The directrix-parallel direction.
     pub fn y_dir(&self) -> Vector2<f64> {
         self.y_dir
+    }
+
+    /// Whether the frame is direct (`gp_Parab2d::IsDirect`); the ocad
+    /// constructor always builds the direct (+90°) frame.
+    pub fn is_direct(&self) -> bool {
+        self.x_dir.x * self.y_dir.y - self.x_dir.y * self.y_dir.x >= 0.0
     }
 
     /// First derivative at `u`.
@@ -607,5 +624,24 @@ impl Hyperbola2 {
     /// Second derivative at `u`.
     pub fn second_derivative(&self, u: f64) -> Vector2<f64> {
         self.major_radius * u.cosh() * self.x_dir + self.minor_radius * u.sinh() * self.y_dir
+    }
+
+    /// Whether the frame is direct (`x × y` is the +90° turn, the
+    /// `gp_Hypr2d::IsDirect` sense the 2D intersection code re-derives).
+    pub fn is_direct(&self) -> bool {
+        self.x_dir.x * self.y_dir.y - self.x_dir.y * self.y_dir.x >= 0.0
+    }
+
+    /// The branch mirrored about the Y axis (`gp_Hypr2d::OtherBranch`,
+    /// gp_Hypr2d.hxx L275-L283: the X direction reverses and the sense is
+    /// kept, which negates both directions).
+    pub fn other_branch(&self) -> Self {
+        Self {
+            center: self.center,
+            x_dir: -self.x_dir,
+            y_dir: -self.y_dir,
+            major_radius: self.major_radius,
+            minor_radius: self.minor_radius,
+        }
     }
 }

@@ -8,6 +8,7 @@
 //! families append here per the corpus slice that needs them.
 
 use crate::booleans;
+use crate::cirtan;
 use crate::commands;
 use crate::convert;
 use crate::curves;
@@ -374,6 +375,28 @@ impl Registry {
                     name: "insertpole",
                     bind: None,
                     handler: polecurves::insertpole,
+                },
+                // The 2D tangency slice
+                // (GeometryTest_CurveTanCommands.cxx L351-L367): the
+                // qualified carriers store under a[1] -> bind = Arg.
+                // `circ2d3Tan` stores the solution circles name_1..N
+                // server-side only (the OCCT handler's DrawTrSurf::Set mints
+                // those Tcl variables; the corpus reads them back through
+                // checklength alone).
+                Command {
+                    name: "qcircle",
+                    bind: Some(Bind::Arg),
+                    handler: cirtan::qcircle,
+                },
+                Command {
+                    name: "qline",
+                    bind: Some(Bind::Arg),
+                    handler: cirtan::qline,
+                },
+                Command {
+                    name: "circ2d3Tan",
+                    bind: None,
+                    handler: cirtan::circ2d3_tan,
                 },
                 // `checkview` without a viewer: DRAWEXE headless errors with
                 // its own "View 1 doesn't exists!" at the screenshot arm —

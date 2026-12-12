@@ -89,6 +89,9 @@ pub enum Var {
     Curve(Curve3),
     /// The Geom2d half (`DrawTrSurf::Set(name, Geom2d_Curve)`).
     Curve2(Curve2),
+    /// `GeometryTest_DrawableQualifiedCurve2d` (the qcircle/qline carrier):
+    /// the curve plus its GccEnt tangency qualifier.
+    QualifiedCurve2(Curve2, ocad_geomalgo::GccPosition),
     /// `DrawTrSurf::Set(name, gp_Pnt)`.
     Pnt3(Point3<f64>),
     /// `DrawTrSurf::Set(name, gp_Pnt2d)`.
@@ -239,6 +242,28 @@ impl Session {
     /// The 2D carrier view twin.
     pub fn carrier2(&self, name: &str) -> Option<Carrier2> {
         let key = self.resolve_name(name);
+        if let Some(Var::QualifiedCurve2(c, _)) = self.vars.get(&key) {
+            // The qualified carrier reads as its curve everywhere a plain
+            // 2D carrier does (the OCCT drawable IS-A curve drawable).
+            let c2 = c.clone();
+            let domain = match &c2 {
+                Curve2::Trimmed(t2) => (t2.u1, t2.u2),
+                Curve2::Offset(o) => match &o.basis {
+                    Curve2::Circle(_) | Curve2::Ellipse(_) => (0.0, std::f64::consts::TAU),
+                    _ => (f64::NEG_INFINITY, f64::INFINITY),
+                },
+                Curve2::Spline(s) => s.domain(),
+                Curve2::Circle(_) | Curve2::Ellipse(_) => (0.0, std::f64::consts::TAU),
+                Curve2::Line(_) | Curve2::Parabola(_) | Curve2::Hyperbola(_) => {
+                    (f64::NEG_INFINITY, f64::INFINITY)
+                }
+            };
+            return Some(Carrier2 {
+                domain,
+                curve: c2,
+                shift: 0.0,
+            });
+        }
         match self.vars.get(&key) {
             Some(Var::Curve2(c)) => Some(Carrier2 {
                 domain: match c {
@@ -294,6 +319,29 @@ impl Session {
     /// `DrawTrSurf::Set(name, Geom2d_Curve)`.
     pub fn set_curve2d(&mut self, name: &str, curve: Curve2) {
         self.vars.insert(name.to_string(), Var::Curve2(curve));
+    }
+
+    /// `Draw::Set(name, GeometryTest_DrawableQualifiedCurve2d)` — the
+    /// qcircle/qline carrier.
+    pub fn set_qualified_curve2(
+        &mut self,
+        name: &str,
+        curve: Curve2,
+        position: ocad_geomalgo::GccPosition,
+    ) {
+        self.vars
+            .insert(name.to_string(), Var::QualifiedCurve2(curve, position));
+    }
+
+    /// The qualified-carrier read the `circ2d3Tan` dispatch performs
+    /// (`Draw::Get` downcast): `None` for missing names and for any other
+    /// variable kind.
+    pub fn qualified_curve2(&self, name: &str) -> Option<(Curve2, ocad_geomalgo::GccPosition)> {
+        let key = self.resolve_name(name);
+        match self.vars.get(&key) {
+            Some(Var::QualifiedCurve2(curve, position)) => Some((curve.clone(), *position)),
+            _ => None,
+        }
     }
 
     /// `DrawTrSurf::GetPoint(name)`.

@@ -302,3 +302,67 @@ geometry 语料全绿所需的裁剪/偏移能力, 语义全部对拍 OCCT 源�
 - **DRAWEXE 对拍配方** (TS-43 的工具知识): `CSF_OCCTResourcePath=<OCCT>/resources
   DRAWEXE-8.0.2 -f script.tcl`, 脚本首行 `pload TOPTEST`; 语料判决以
   `checklength/checkdump` 的文本正则为准.
+
+## 12. circ2d3Tan 片 (2026-12-12, WP0.5)
+
+Apollonius 求解器 (2d 圆与三个参数相切) 与其全部依赖层的移植取舍。
+参照: OCCT GccAna_Circ2d3Tan.cxx + _1.._9.cxx, GccAna_{Lin2d,LinPnt2d,CircLin2d,
+CircPnt2d,Circ2d,Pnt2d}Bisec.cxx, IntAna2d_AnaIntersection_{1..8}.cxx +
+IntAna2d_Conic/Outils.cxx, math_DirectPolynomialRoots.cxx,
+math_TrigonometricFunctionRoots.cxx (+math_NewtonFunctionRoot /
+math_TrigonometricEquationFunction); rcad 参照 = rcad-allo geomalgo/gcc_ana
+(3532 行) + rcad-kernel geom_base/int_ana2d (1462 行) + math 求根器 (只读,
+已与 DRAW 对拍)。
+
+- **层次**: ocad-math 新增 direct_polynomial_roots (Ferrari 四次 + Cardano
+  三次 + 稳定二次, Newton 精化) 与 trigonometric_function_roots (tan(t/2)
+  代换 → 四次 + 逐根 Newton, 低次闭式分支 1:1); ocad-geomalgo 新增 gcc_ana/
+  {int_ana2d, bisec, circ_2d_3_tan}。实现 Rust 化 (Vec/0-based/每解一个
+  struct), 但**迭代顺序与解序**与 OCCT 逐构造体一致 (外层 bis1 → 内层
+  bis2 → 交点 j → 半径候选), 这是 tan1_i 编号对拍的前提。
+- **CircCircCirc 不走平分线**: 主文件 GccAna_Circ2d3Tan.cxx L31-L1018 是
+  直接 Apollonius (8 组符号系统消 R → 二次对, y 根来自三次/四次)。已 1:1
+  移植含 IsTouch 驻点支路与 FirstSol 窗口去重。
+- **照抄的 OCCT 怪味** (逐条核实, 注释带行号): _1.cxx 的 qualifier3 分支
+  误测 Qualified2 (L305-L323, 语料全 Unqualified 时恒真); CCC 的
+  qualifier2/3 重推复用 distcc1 (L897/L915/L933); _5 的 q2 三分支逐字节
+  相同 (L170-L212); nbsol2 死存储 (_1 L289-L297); _6 从不写 pnttg3sol
+  (读未初始化槽, ocad 置 None); _5 的切点方向用 NIZHNY-EAP 修改版
+  (Center−C1 无条件)。
+- **DRAWEXE-8.0.2 二进制 vs 源码树分歧 (重要)**: _4.cxx L434-L464 的
+  中心去重遍 (Tol² 门限) 在 master 源码树存在, 但安装的 8.0.2 二进制
+  **没有**——语料 CircleCirclePoint_13/_14 的重复解 (圆心差 3.6e-15, 半径
+  逐 ulp 相等) 在 DRAWEXE 实测中被保留。ocad 采用**精确相等去重** (圆心与
+  半径 bitwise 相等才折叠): _11/_12 的两次 pairing 精确重算副本折叠,
+  _13/_14 的近重复保留——与二进制逐位吻合。取证脚本 = DRAWEXE
+  `circ2d3Tan tan1 c1 c2 p1; dump tan1_2` (Center :20, -3.5527136788005e-15)。
+- **lin-conic 直线参数化的坑**: IntAna2d_AnaIntersection_4 的 DR_A/DR_B 是
+  `gp_Lin2d::Coefficients()` 的 (A,B)=(dy,−dx), 不是方向 (dx,dy); 参数化
+  X=X0−S·DR_B 沿真实方向。初版误用 (dx,dy) 导致 CPP/CCP/LPP 全数落空。
+- **MyDirectPolynomialRoots 的降阶补根**: (A4,A3,A2,A1) 与 (A3,A2,A1,A0)
+  是**三次** (4 参构造 = 三次), (A3,A2,A1) 是**二次**——按系数窗口平移
+  照抄, 不是零常数四次。
+- **int_ana2d 形状**: Conic = 6 系数隐式二次 (四类 try_new 全按 OCCT
+  Coefficients, gp_Trsf2d::SetTransformation 的 T 表已数值验证);
+  perform_{lin_lin,lin_circ,circ_circ,lin_conic,circ_conic,ellipse_conic,
+  parabola_conic,hyperbola_conic} + perform_bisec_pair 16 配对分派 (参数侧
+  与 OCCT 各构造的调用序一致); Traitement_Points_Confondus 保留前点删后点。
+- **NaN 支路的处理**: Circ2dBisec 的内含不等半径档 (intersection=4) 在
+  OCCT 会构造 sqrt(负数) 的 NaN 双曲线轴; ocad 的 try_new 拒绝非有限,
+  该成员直接跳过 (到不了求交阶段, 语料行为等价)。_6 的 NaN 吸收形
+  (`if (|d−R|<Tol) {} else ok=false`) 保持原样 (>= 改写会变 NaN 语义)。
+- **三分点 (PPP) 的零半径解**: 三点全重合时 OCCT 给半径 0 的圆, ocad 的
+  Circle2 不变量 (radius > 0) 不收——该解被丢弃 (done=true, 0 解)。
+  语料不覆盖此角落。
+- **polynomial roots 的语义锁定**: cos²+sin²−1=0 这类恒等式在
+  TrigonometricFunctionRoots 里不报 infinite (四次退化 z=0 → [0,0,π,π]
+  双根), infinite 只在全系数 ≈ 0 或二次路径 0=0 时出现; 下游交点去重
+  负责消化双根——单测 unit_circle_zero_emits_double_roots 锁定。
+- **DRAW 层**: Var 新增 QualifiedCurve2 (qcircle/qline 的限定符随载体存),
+  circ2d3Tan 的解圆以普通 Curve2::Circle 存 name_1..N (isdraw 服务端可
+  见, 与 OCCT DrawTrSurf::Set 的 Tcl 变量铸造等价——语料只经 checklength
+  读回); IsDone=false 时结果串为空 + out 通道带 "GccAna_Circ2d3Tan is not
+  done" (DRAWEXE -f 的 SendFail 不可见, 语料判 llength==0), 不走 Tcl
+  error (会中断脚本, 与 OCCT return 1 行为不符)。solutions 文本 (circle:
+  tanN_i, qualifiers: … + tangent points) 是 Tcl 命令结果, 与 DRAWEXE
+  逐字符同构, 17 位实数格式沿用 props::occt_double_17。

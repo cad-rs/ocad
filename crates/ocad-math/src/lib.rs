@@ -9,10 +9,12 @@
 //! See docs/requirements.md for the responsibilities of this crate.
 
 pub mod deterministic;
+pub mod direct_polynomial_roots;
 pub mod interval;
 pub mod predicates;
 pub mod tolerance;
 pub mod transform;
+pub mod trigonometric_function_roots;
 
 pub use deterministic::{cos, sin};
 pub use interval::Interval;

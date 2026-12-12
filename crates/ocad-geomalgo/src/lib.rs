@@ -5,7 +5,15 @@
 //! Kernel crate: pure computation (chapter 6, rule 4).
 
 pub mod curve_curve;
+pub mod gcc_ana;
 pub mod surface_surface;
 
 pub use curve_curve::{CurveCurveHit, CurveCurvePoint, LineOrCircle, curve_curve};
+pub use gcc_ana::circ_2d_3_tan::{
+    Circ2d3Tan, Circ2d3TanSolution, GccPosition, QualifiedCirc, QualifiedLin, Tangency,
+};
+pub use gcc_ana::circ_2d_3_tan::{
+    circle_line_line, circle_line_point, circle_point_point, line_point_point, three_circles,
+    three_lines, three_points, two_circles_line, two_circles_point, two_lines_point,
+};
 pub use surface_surface::{IntersectError, SectionCurve, SurfacePairResult, intersect_analytic};

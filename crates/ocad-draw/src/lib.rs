@@ -19,6 +19,7 @@
 pub mod anchors;
 pub mod bodies;
 pub mod booleans;
+pub mod cirtan;
 pub mod commands;
 pub mod convert;
 pub mod curves;

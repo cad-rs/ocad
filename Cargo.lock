@@ -210,6 +210,7 @@ dependencies = [
  "ocad-brep",
  "ocad-build",
  "ocad-geom",
+ "ocad-geomalgo",
  "ocad-math",
  "ocad-modeling",
  "ocad-topo",
