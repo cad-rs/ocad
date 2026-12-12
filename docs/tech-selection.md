@@ -524,3 +524,29 @@ iso 4 → law/polygon2d/2dproj 6)。
 - 语料: 232/0/0。三层单测: math 46 / geom 41 / draw 68(锚点 30)。
 - ocad-draw 命令面: 60+ 注册命令; corpus runner 自动解析
   CSF_TestDataPath。
+
+## 16. ocad-math 去 OCCT 味 (2026-12-12)
+
+13 节移植时的"保形"产物在 GTest 锚点锁定行为后清除(46 项单测 + 下游
+250 项 + geometry 232/0/0 全部不回退):
+
+- **死存储清除**: math_FunctionSetRoot 移植里的 `let _ =` 抑制 shim 与
+  `#[allow(unused_assignments)]` 全部移除——编译器逐一证明对应写入在
+  任何路径上都不被读取(OCCT 的 JakobFl 重臂、Sort=Standard_False、
+  descente 计数尾递增等),删除即行为等价;Save[] 历史改名 history。
+- **命名 rust 化**: OCCT 误导性标识符逐个落地——sort/sortbis →
+  hit_boundary/boundary_walk(OCCT "Sort" 与排序无关), amba/ambda2
+  (lambda 拼写错误)→ step_scale/staged_scale, kount → iteration,
+  descente_iter → descent_steps, 法语 precedent/suivant →
+  current/candidate, nb_ 前缀 → n_ 前缀, MultiVarFunctionWithHessian →
+  FunctionWithHessian, 解算结果字段 nb_iterations → iterations,
+  eval 五元组 → Evaluation 具名字段结构。
+- **语义陷阱记录**: while 条件(OCCT `while (ok && nbConv < 2)`)在
+  correction 之后复查——退出读到的 minimum 是回溯后的值;改写成
+  loop+顶部 break 会读到修正前的值(错误的最小值/位置配对),必须保持
+  条件式循环。牛顿半分环同理改 `loop { ... break }` 时 break 必须放在
+  成功分支内。
+- 数学函数层不动: deterministic(libm 位点确定性)、gauss_points(962
+  项字面量表)、interval/predicates/tolerance/transform 本就是
+  rust-native 契约;直接/三角多项式求根器 API 已是构造器 + 切片访问
+  器形状,保留 is_done() 命名。

@@ -1,6 +1,6 @@
 //! The line-search Newton root finder for function systems
 //! (`math_FunctionSetRoot.cxx`): a Newton/SVD direction with quarter-domain
-//! step clamping, boundary trimming, lambda growth descent, quadratic and
+//! step clamping, boundary trimming, step_scale growth descent, quadratic and
 //! Brent minimization along the direction, and the OCCT stop tests (the
 //! `Save[]` quasi-quadratic acceleration included). Linear algebra is
 //! nalgebra's LU/SVD in place of `math_Gauss`/`math_SVD`/
@@ -11,14 +11,26 @@ use nalgebra::{DMatrix, DVector, SVD};
 use crate::brent_minimum::BrentMinimum;
 use crate::functions::{FunctionSetWithDerivatives, ScalarFunction};
 
+/// Objective magnitude below which the point is a root (OCCT EPS).
 const EPS_SQRT: f64 = 1.0e-16;
+/// Directional-slope magnitude below which the line search stalls (OCCT EPS).
 const EPS: f64 = 1.0e-32;
+/// Gradient-norm magnitude counted as stationary (OCCT EPS/EPS2 pair).
 const EPS2: f64 = 1.0e-64;
-const PROGRES: f64 = 0.005;
+/// A step must shrink the objective by this factor to count as progress.
+const PROGRESS_FLOOR: f64 = 0.005;
 
-/// The evaluation payload of [`FunctionSetRoot::perform`]'s `eval` helper:
-/// (values, jacobian, gradient, 0.5·‖F‖², ‖∇(0.5·‖F‖²)‖²).
-type EvalOut = (DVector<f64>, DMatrix<f64>, DVector<f64>, f64, f64);
+/// The evaluation payload of [`FunctionSetRoot::perform`]'s `eval` helper.
+struct Evaluation {
+    values: DVector<f64>,
+    jacobian: DMatrix<f64>,
+    /// ∇(0.5·‖F‖²).
+    gradient: DVector<f64>,
+    /// 0.5·‖F‖².
+    objective: f64,
+    /// ‖∇(0.5·‖F‖²)‖².
+    gradient_norm: f64,
+}
 
 /// A found root (`Root()` + the last equation values).
 #[derive(Debug, Clone)]
@@ -52,18 +64,18 @@ impl ScalarFunction for LineFunction<'_> {
 /// quarter-domain clamp, and the gradient fallback.
 #[allow(clippy::too_many_arguments)]
 fn search_direction(
-    df: &DMatrix<f64>,
-    gh: &DVector<f64>,
-    ff: &DVector<f64>,
+    jacobian: &DMatrix<f64>,
+    gradient: &DVector<f64>,
+    values: &DVector<f64>,
     inv_length_max: &DVector<f64>,
 ) -> (DVector<f64>, f64, bool) {
-    let n_eq = df.nrows();
-    let n_inc = df.ncols();
+    let n_eq = jacobian.nrows();
+    let n_inc = jacobian.ncols();
     let mut change_direction = false;
     let mut direction = match n_inc.cmp(&n_eq) {
         std::cmp::Ordering::Equal => {
-            let a = DMatrix::from_fn(n_eq, n_inc, |r, c| df[(r, c)]);
-            let b = -ff;
+            let a = DMatrix::from_fn(n_eq, n_inc, |r, c| jacobian[(r, c)]);
+            let b = -values;
             match a.clone().lu().solve(&b) {
                 Some(x) => x,
                 None => {
@@ -80,8 +92,12 @@ fn search_direction(
             }
         }
         std::cmp::Ordering::Greater => {
-            let svd = SVD::new(DMatrix::from_fn(n_eq, n_inc, |r, c| df[(r, c)]), true, true);
-            match svd.solve(&-ff, 1.0e-9).ok() {
+            let svd = SVD::new(
+                DMatrix::from_fn(n_eq, n_inc, |r, c| jacobian[(r, c)]),
+                true,
+                true,
+            );
+            match svd.solve(&-values, 1.0e-9).ok() {
                 Some(x) => x,
                 None => {
                     change_direction = true;
@@ -91,8 +107,12 @@ fn search_direction(
         }
         std::cmp::Ordering::Less => {
             // math_GaussLeastSquare: the min-norm least squares.
-            let svd = SVD::new(DMatrix::from_fn(n_eq, n_inc, |r, c| df[(r, c)]), true, true);
-            match svd.solve(&-ff, 1.0e-9).ok() {
+            let svd = SVD::new(
+                DMatrix::from_fn(n_eq, n_inc, |r, c| jacobian[(r, c)]),
+                true,
+                true,
+            );
+            match svd.solve(&-values, 1.0e-9).ok() {
                 Some(x) => x,
                 None => {
                     change_direction = true;
@@ -112,32 +132,32 @@ fn search_direction(
         direction /= ratio;
     }
 
-    let mut dy = direction.dot(gh);
-    if dy >= -EPS {
+    let mut slope = direction.dot(gradient);
+    if slope >= -EPS {
         // Newton does not descend: take the gradient.
         change_direction = true;
     }
     if change_direction {
-        direction = -gh;
-        dy = -gh.iter().map(|g| g * g).sum::<f64>();
+        direction = -gradient;
+        slope = -gradient.iter().map(|g| g * g).sum::<f64>();
     }
-    (direction, dy, change_direction)
+    (direction, slope, change_direction)
 }
 
 /// The boundary-constrained `SearchDirection` (L539-L620): solve the
 /// sub-problem over the free coordinates, zero the constrained ones.
 fn search_direction_constrained(
-    df: &DMatrix<f64>,
-    gh: &DVector<f64>,
-    ff: &DVector<f64>,
+    jacobian: &DMatrix<f64>,
+    gradient: &DVector<f64>,
+    values: &DVector<f64>,
     constraints: &DVector<f64>,
     inv_length_max: &DVector<f64>,
 ) -> (DVector<f64>, f64, bool) {
-    let n_inc = df.ncols();
-    let n_eq = df.nrows();
+    let n_inc = jacobian.ncols();
+    let n_eq = jacobian.nrows();
     let n_free = constraints.iter().filter(|c| **c == 0.0).count();
     if n_free == n_inc {
-        return search_direction(df, gh, ff, inv_length_max);
+        return search_direction(jacobian, gradient, values, inv_length_max);
     }
     if n_free == 0 {
         return (DVector::zeros(n_inc), 0.0, false);
@@ -153,18 +173,18 @@ fn search_direction_constrained(
     let mut my_gh = DVector::zeros(n_free);
     let mut my_inv = DVector::zeros(n_free);
     for (k, &i) in free_idx.iter().enumerate() {
-        my_gh[k] = gh[i];
+        my_gh[k] = gradient[i];
         my_inv[k] = inv_length_max[i];
         for j in 0..n_eq {
-            df2[(j, k)] = df[(j, i)];
+            df2[(j, k)] = jacobian[(j, i)];
         }
     }
-    let (my_dir, dy, changed) = search_direction(&df2, &my_gh, ff, &my_inv);
+    let (my_dir, slope, changed) = search_direction(&df2, &my_gh, values, &my_inv);
     let mut direction = DVector::zeros(n_inc);
     for (k, &i) in free_idx.iter().enumerate() {
-        direction[i] = if changed { -gh[i] } else { my_dir[k] };
+        direction[i] = if changed { -gradient[i] } else { my_dir[k] };
     }
-    (direction, dy, changed)
+    (direction, slope, changed)
 }
 
 /// `MinimizeDirection` (the 3-point form, L201-L258): Brent over
@@ -318,8 +338,7 @@ fn minimize_direction_2p(
             }
         }
     }
-    let _ = fsol;
-    if good { Some(tsol * 1.0) } else { None }
+    if good { Some(tsol) } else { None }
 }
 
 /// The `Bounds` trimming (L550-L632): clamp `sol` into the domain, tracking
@@ -425,8 +444,8 @@ impl FunctionSetRoot {
         f: &dyn FunctionSetWithDerivatives,
         starting_point: &DVector<f64>,
     ) -> Option<FunctionSetRootSolution> {
-        let n_inc = f.nb_variables();
-        let n_eq = f.nb_equations();
+        let n_inc = f.n_variables();
+        let n_eq = f.n_equations();
         let iter_max = self.nb_iterations;
 
         // Unbounded defaults when no bounds are set (the OCCT RealFirst /
@@ -455,70 +474,71 @@ impl FunctionSetRoot {
             }
         }
 
-        let eval = |f: &dyn FunctionSetWithDerivatives, x: &DVector<f64>| -> Option<EvalOut> {
-            let (ff, df) = f.values(x)?;
-            let f2 = 0.5 * ff.iter().map(|v| v * v).sum::<f64>();
-            let gh = df.transpose() * &ff;
-            let gnr1 = gh.iter().map(|g| g * g).sum::<f64>();
-            Some((ff, df, gh, f2, gnr1))
+        let eval = |f: &dyn FunctionSetWithDerivatives, x: &DVector<f64>| -> Option<Evaluation> {
+            let (values, jacobian) = f.values(x)?;
+            let objective = 0.5 * values.iter().map(|v| v * v).sum::<f64>();
+            let gradient = jacobian.transpose() * &values;
+            let gradient_norm = gradient.iter().map(|g| g * g).sum::<f64>();
+            Some(Evaluation {
+                values,
+                jacobian,
+                gradient,
+                objective,
+                gradient_norm,
+            })
         };
 
-        let (mut ff, mut df, mut gh, mut f2, mut gnr1) = eval(f, &sol)?;
-        let mut ambda2 = gnr1;
-        let save_0 = f2.max(EPS_SQRT);
-        let a_tol_func = f64::EPSILON * f2.abs();
+        let Evaluation {
+            mut values,
+            mut jacobian,
+            mut gradient,
+            mut objective,
+            mut gradient_norm,
+        } = eval(f, &sol)?;
+        let mut staged_scale = gradient_norm;
+        let save_0 = objective.max(EPS_SQRT);
+        let a_tol_func = f64::EPSILON * objective.abs();
 
-        if f2 <= EPS || gnr1 <= EPS2 {
+        if objective <= EPS || gradient_norm <= EPS2 {
             return Some(FunctionSetRootSolution {
                 root: sol,
-                value: ff,
+                value: values,
                 nb_iterations: 0,
             });
         }
 
-        #[allow(unused_assignments)]
-        let mut change_direction = false;
-        #[allow(unused_assignments)]
-        let mut direction = DVector::zeros(n_inc);
-        let mut dy;
-        let mut ambda;
-        let mut kount = 0usize;
-        let mut save: Vec<f64> = vec![save_0];
+        let mut iteration = 0usize;
+        let mut history: Vec<f64> = vec![save_0];
 
-        while kount < iter_max {
-            kount += 1;
-            let previous_minimum = f2;
+        while iteration < iter_max {
+            iteration += 1;
+            let previous_minimum = objective;
             let previous_solution = sol.clone();
             let mut sol_save = sol.clone();
 
-            let (dir, dy_new, changed) = search_direction(&df, &gh, &ff, &inv_length_max);
-            direction = dir;
-            dy = dy_new;
-            change_direction = changed;
-            // OCCT re-assigns ambda2 here; the next reader only appears on
-            // the boundary path — a dead store kept verbatim.
-            let _ = ambda2;
-            if dy.abs() <= EPS {
+            // `direction` and `slope` mutate along the descent branches;
+            // `change_direction` is read by the stop tests below.
+            let (mut direction, mut slope, mut change_direction) =
+                search_direction(&jacobian, &gradient, &values, &inv_length_max);
+            if slope.abs() <= EPS {
                 return Some(FunctionSetRootSolution {
                     root: sol,
-                    value: ff,
-                    nb_iterations: kount,
+                    value: values,
+                    nb_iterations: iteration,
                 });
             }
-            if change_direction {
-                ambda = (ambda2 / dy.abs().sqrt()).min(1.0);
+            let mut step_scale = if change_direction {
+                (staged_scale / slope.abs().sqrt()).min(1.0)
             } else {
-                ambda = 1.0;
-                ambda2 = 0.5 * ambda / direction.iter().map(|d| d * d).sum::<f64>().sqrt();
-                let _ = ambda2;
-            }
+                staged_scale = 0.5 / direction.iter().map(|d| d * d).sum::<f64>().sqrt();
+                1.0
+            };
 
-            sol = &sol + ambda * &direction;
-            #[allow(unused_assignments)]
-            let mut dh_save = gh.clone();
+            sol = &sol + step_scale * &direction;
+            let mut dh_save = gradient.clone();
             let mut constraints = DVector::zeros(n_inc);
             let mut delta = DVector::zeros(n_inc);
-            let (mut sort, is_new_sol) = bounds_trim(
+            let (mut hit_boundary, is_new_sol) = bounds_trim(
                 &inf_bound,
                 &sup_bound,
                 &self.tolerance,
@@ -529,38 +549,44 @@ impl FunctionSetRoot {
             );
 
             if is_new_sol {
-                let (nff, ndf, ngh, nf2, ngnr1) = eval(f, &sol)?;
-                ff = nff;
-                df = ndf;
-                gh = ngh;
-                f2 = nf2;
-                gnr1 = ngnr1;
+                let Evaluation {
+                    values: fresh_values,
+                    jacobian: fresh_jacobian,
+                    gradient: fresh_gradient,
+                    objective: fresh_objective,
+                    gradient_norm: fresh_gradient_norm,
+                } = eval(f, &sol)?;
+                values = fresh_values;
+                jacobian = fresh_jacobian;
+                gradient = fresh_gradient;
+                objective = fresh_objective;
+                gradient_norm = fresh_gradient_norm;
             }
 
-            if f2 <= EPS || gnr1 <= EPS2 {
+            if objective <= EPS || gradient_norm <= EPS2 {
                 return Some(FunctionSetRootSolution {
                     root: sol,
-                    value: ff,
-                    nb_iterations: kount,
+                    value: values,
+                    nb_iterations: iteration,
                 });
             }
 
-            if sort || (f2 / previous_minimum > PROGRES) {
-                dy = gh.dot(&direction);
+            if hit_boundary || (objective / previous_minimum > PROGRESS_FLOOR) {
+                slope = gradient.dot(&direction);
                 let mut old_f = previous_minimum;
                 let mut stop = false;
-                let mut good = false;
-                let mut descente_iter = 0usize;
+                let mut good;
+                let mut descent_steps = 0usize;
 
                 // Standard processing without boundary handling (L1006-L1092).
-                if !sort {
-                    while f2 / previous_minimum > PROGRES && !stop {
-                        if f2 < old_f && dy < 0.0 {
-                            descente_iter += 1;
+                if !hit_boundary {
+                    while objective / previous_minimum > PROGRESS_FLOOR && !stop {
+                        if objective < old_f && slope < 0.0 {
+                            descent_steps += 1;
                             sol_save = sol.clone();
-                            old_f = f2;
-                            sol = &sol + ambda * &direction;
-                            let (s, is_new) = bounds_trim(
+                            old_f = objective;
+                            sol = &sol + step_scale * &direction;
+                            let (boundary, is_new) = bounds_trim(
                                 &inf_bound,
                                 &sup_bound,
                                 &self.tolerance,
@@ -569,61 +595,71 @@ impl FunctionSetRoot {
                                 &mut constraints,
                                 &mut delta,
                             );
-                            stop = s;
-                            ambda *= 1.7;
+                            stop = boundary;
+                            step_scale *= 1.7;
                             if is_new {
-                                let (nff, ndf, ngh, nf2, ngnr1) = eval(f, &sol)?;
-                                ff = nff;
-                                df = ndf;
-                                gh = ngh;
-                                f2 = nf2;
-                                gnr1 = ngnr1;
+                                let Evaluation {
+                                    values: fresh_values,
+                                    jacobian: fresh_jacobian,
+                                    gradient: fresh_gradient,
+                                    objective: fresh_objective,
+                                    gradient_norm: fresh_gradient_norm,
+                                } = eval(f, &sol)?;
+                                values = fresh_values;
+                                jacobian = fresh_jacobian;
+                                gradient = fresh_gradient;
+                                objective = fresh_objective;
+                                gradient_norm = fresh_gradient_norm;
                             }
-                            dy = gh.dot(&direction);
-                            if dy.abs() <= EPS {
-                                let root = if f2 > old_f { sol_save } else { sol };
-                                let value = if f2 > old_f { ff.clone() } else { ff };
+                            slope = gradient.dot(&direction);
+                            if slope.abs() <= EPS {
+                                let root = if objective > old_f { sol_save } else { sol };
+                                let value = if objective > old_f {
+                                    values.clone()
+                                } else {
+                                    values
+                                };
                                 return Some(FunctionSetRootSolution {
                                     root,
                                     value,
-                                    nb_iterations: kount,
+                                    nb_iterations: iteration,
                                 });
                             }
-                            dh_save = gh.clone();
-                            if descente_iter >= 100 {
+                            dh_save = gradient.clone();
+                            if descent_steps >= 100 {
                                 stop = true;
                             }
                         } else {
                             good = false;
-                            if f2 >= old_f || f2 >= previous_minimum {
-                                if descente_iter == 0 {
+                            if objective >= old_f || objective >= previous_minimum {
+                                if descent_steps == 0 {
                                     // The first step faltered: the quadratic
                                     // interpolation on (SolSave, Delta) with
                                     // the recorded gradient (OCCT L1035-L1039,
                                     // the 2-point MinimizeDirection).
-                                    descente_iter += 1;
+                                    descent_steps += 1;
                                     let dir = delta.clone();
                                     if let Some(tsol) = minimize_direction_2p(
                                         f,
                                         &sol_save,
                                         &dir,
                                         old_f,
-                                        f2,
+                                        objective,
                                         &dh_save,
-                                        &gh,
+                                        &gradient,
                                         &self.tolerance,
                                     ) {
                                         good = true;
                                         delta = dir * tsol;
                                     }
                                 } else if change_direction
-                                    || descente_iter > 1
+                                    || descent_steps > 1
                                     || old_f > previous_minimum
                                 {
                                     // Progress was useful: minimize along
                                     // PreviousSolution -> SolSave -> Sol (the
                                     // 3-point form, OCCT L1040-L1044).
-                                    descente_iter += 1;
+                                    descent_steps += 1;
                                     good = minimize_direction_3p(
                                         f,
                                         &previous_solution,
@@ -636,10 +672,10 @@ impl FunctionSetRoot {
                                 }
                                 if !good {
                                     sol = sol_save.clone();
-                                    f2 = old_f;
+                                    objective = old_f;
                                 } else {
                                     sol = &sol_save + &delta;
-                                    let (s, is_new) = bounds_trim(
+                                    let (_boundary, is_new) = bounds_trim(
                                         &inf_bound,
                                         &sup_bound,
                                         &self.tolerance,
@@ -648,20 +684,22 @@ impl FunctionSetRoot {
                                         &mut constraints,
                                         &mut delta,
                                     );
-                                    #[allow(unused_assignments)]
-                                    {
-                                        sort = s;
-                                    }
                                     if is_new {
-                                        let (nff, ndf, ngh, nf2, ngnr1) = eval(f, &sol)?;
-                                        ff = nff;
-                                        df = ndf;
-                                        gh = ngh;
-                                        f2 = nf2;
-                                        gnr1 = ngnr1;
+                                        let Evaluation {
+                                            values: fresh_values,
+                                            jacobian: fresh_jacobian,
+                                            gradient: fresh_gradient,
+                                            objective: fresh_objective,
+                                            gradient_norm: fresh_gradient_norm,
+                                        } = eval(f, &sol)?;
+                                        values = fresh_values;
+                                        jacobian = fresh_jacobian;
+                                        gradient = fresh_gradient;
+                                        objective = fresh_objective;
+                                        gradient_norm = fresh_gradient_norm;
                                     }
                                 }
-                                sort = false;
+                                hit_boundary = false;
                             }
                             stop = true;
                         }
@@ -671,37 +709,34 @@ impl FunctionSetRoot {
                 // Boundary-following branch (L1095-L1268): walk along the
                 // boundary with constrained directions, then fall back to
                 // the Brent minimization.
-                if sort {
-                    let mut stop = f2 > 1.001 * old_f;
-                    let mut sortbis = sort;
-                    #[allow(unused_assignments)]
-                    let mut descente_iter = 0;
-                    while sortbis && (f2 < old_f || descente_iter == 0) && !stop {
-                        descente_iter += 1;
+                if hit_boundary {
+                    let mut stop = objective > 1.001 * old_f;
+                    let mut boundary_walk = hit_boundary;
+                    let mut descent_steps = 0usize;
+                    while boundary_walk && (objective < old_f || descent_steps == 0) && !stop {
+                        descent_steps += 1;
                         sol_save = sol.clone();
-                        old_f = f2;
+                        old_f = objective;
                         let (dir, dy_new, changed) = search_direction_constrained(
-                            &df,
-                            &gh,
-                            &ff,
+                            &jacobian,
+                            &gradient,
+                            &values,
                             &constraints,
                             &inv_length_max,
                         );
                         direction = dir;
-                        dy = dy_new;
+                        slope = dy_new;
                         change_direction = changed;
-                        let _ = change_direction;
-                        let _ = change_direction;
-                        if dy < -EPS {
+                        if slope < -EPS {
                             if change_direction {
-                                ambda = (ambda2 / (-dy).sqrt()).min(1.0);
+                                step_scale = (staged_scale / (-slope).sqrt()).min(1.0);
                             } else {
-                                ambda = 1.0;
-                                ambda2 = 0.5 * ambda
+                                step_scale = 1.0;
+                                staged_scale = 0.5 * step_scale
                                     / direction.iter().map(|d| d * d).sum::<f64>().sqrt();
                             }
-                            sol = &sol + ambda * &direction;
-                            let (_s, is_new) = bounds_trim(
+                            sol = &sol + step_scale * &direction;
+                            let (boundary, is_new) = bounds_trim(
                                 &inf_bound,
                                 &sup_bound,
                                 &self.tolerance,
@@ -710,27 +745,35 @@ impl FunctionSetRoot {
                                 &mut constraints,
                                 &mut delta,
                             );
-                            sortbis = _s;
+                            boundary_walk = boundary;
                             if is_new {
-                                let (nff, ndf, ngh, nf2, ngnr1) = eval(f, &sol)?;
-                                ff = nff;
-                                df = ndf;
-                                gh = ngh;
-                                f2 = nf2;
-                                gnr1 = ngnr1;
+                                let Evaluation {
+                                    values: fresh_values,
+                                    jacobian: fresh_jacobian,
+                                    gradient: fresh_gradient,
+                                    objective: fresh_objective,
+                                    gradient_norm: fresh_gradient_norm,
+                                } = eval(f, &sol)?;
+                                values = fresh_values;
+                                jacobian = fresh_jacobian;
+                                gradient = fresh_gradient;
+                                objective = fresh_objective;
+                                gradient_norm = fresh_gradient_norm;
                             }
-                            let _ = ambda2;
                         } else {
                             stop = true;
                         }
                         // The conditional descent (L1204-L1244).
-                        while f2 / previous_minimum > PROGRES && f2 < old_f && !stop {
-                            descente_iter += 1;
-                            if f2 < old_f && dy < 0.0 {
+                        while objective / previous_minimum > PROGRESS_FLOOR
+                            && objective < old_f
+                            && !stop
+                        {
+                            descent_steps += 1;
+                            if objective < old_f && slope < 0.0 {
                                 sol_save = sol.clone();
-                                old_f = f2;
-                                sol = &sol + ambda * &direction;
-                                let (s, is_new) = bounds_trim(
+                                old_f = objective;
+                                sol = &sol + step_scale * &direction;
+                                let (boundary, is_new) = bounds_trim(
                                     &inf_bound,
                                     &sup_bound,
                                     &self.tolerance,
@@ -739,27 +782,35 @@ impl FunctionSetRoot {
                                     &mut constraints,
                                     &mut delta,
                                 );
-                                sortbis = s;
-                                let _ = s;
+                                boundary_walk = boundary;
                                 if is_new {
-                                    let (nff, ndf, ngh, nf2, ngnr1) = eval(f, &sol)?;
-                                    ff = nff;
-                                    df = ndf;
-                                    gh = ngh;
-                                    f2 = nf2;
-                                    gnr1 = ngnr1;
+                                    let Evaluation {
+                                        values: fresh_values,
+                                        jacobian: fresh_jacobian,
+                                        gradient: fresh_gradient,
+                                        objective: fresh_objective,
+                                        gradient_norm: fresh_gradient_norm,
+                                    } = eval(f, &sol)?;
+                                    values = fresh_values;
+                                    jacobian = fresh_jacobian;
+                                    gradient = fresh_gradient;
+                                    objective = fresh_objective;
+                                    gradient_norm = fresh_gradient_norm;
                                 }
                             }
-                            ambda2 = gnr1;
-                            dy = gh.dot(&direction);
-                            stop = dy >= 0.0 || descente_iter >= 10 || sortbis;
+                            staged_scale = gradient_norm;
+                            slope = gradient.dot(&direction);
+                            stop = slope >= 0.0 || descent_steps >= 10 || boundary_walk;
                         }
-                        stop = dy >= 0.0 || descente_iter >= 10;
+                        stop = slope >= 0.0 || descent_steps >= 10;
                     }
-                    if (f2 / previous_minimum > PROGRES && f2 >= old_f) || f2 >= previous_minimum {
-                        descente_iter += 1;
+                    if (objective / previous_minimum > PROGRESS_FLOOR && objective >= old_f)
+                        || objective >= previous_minimum
+                    {
+                        // The 3-point Brent fallback (OCCT L1246-L1262); the
+                        // reference bumps its descent counter here, but the
+                        // count has no later reader on this path.
                         let mut delta_work = delta.clone();
-                        let _ = descente_iter;
                         good = minimize_direction_3p(
                             f,
                             &previous_solution,
@@ -771,11 +822,10 @@ impl FunctionSetRoot {
                         );
                         if !good {
                             sol = sol_save.clone();
-                            sort = false;
                         } else {
                             delta = delta_work;
                             sol = &sol_save + &delta;
-                            let (s, is_new) = bounds_trim(
+                            let (_boundary, is_new) = bounds_trim(
                                 &inf_bound,
                                 &sup_bound,
                                 &self.tolerance,
@@ -784,46 +834,47 @@ impl FunctionSetRoot {
                                 &mut constraints,
                                 &mut delta,
                             );
-                            sort = s;
-                            let _ = sort;
                             if is_new {
-                                let (nff, ndf, ngh, nf2, ngnr1) = eval(f, &sol)?;
-                                ff = nff;
-                                df = ndf;
-                                gh = ngh;
-                                f2 = nf2;
-                                gnr1 = ngnr1;
+                                let Evaluation {
+                                    values: fresh_values,
+                                    jacobian: fresh_jacobian,
+                                    gradient: fresh_gradient,
+                                    objective: fresh_objective,
+                                    gradient_norm: fresh_gradient_norm,
+                                } = eval(f, &sol)?;
+                                values = fresh_values;
+                                jacobian = fresh_jacobian;
+                                gradient = fresh_gradient;
+                                objective = fresh_objective;
+                                gradient_norm = fresh_gradient_norm;
                             }
                         }
-                        dy = gh.dot(&direction);
                     }
-                    let _ = (stop, good, dy);
                 }
-                let _ = (sort, good, dy);
             }
 
             // Stop tests (L1280-L1390): the Save[] history acceleration.
-            save.push(f2);
+            history.push(objective);
             let verif = if change_direction {
                 true
-            } else if kount > 1 {
-                save[kount - 1] < 1.0e-4 * save[kount - 2]
+            } else if iteration > 1 {
+                history[iteration - 1] < 1.0e-4 * history[iteration - 2]
             } else {
-                f2 < 1.0e-6 * save_0
+                objective < 1.0e-6 * save_0
             };
             if verif {
                 let reached = (0..n_inc)
                     .all(|i| ((previous_solution[i] - sol[i]).abs()) <= self.tolerance[i]);
                 if reached {
-                    let (root, value) = if previous_minimum < f2 {
-                        (sol_save, ff.clone())
+                    let (root, value) = if previous_minimum < objective {
+                        (sol_save, values.clone())
                     } else {
-                        (sol.clone(), ff.clone())
+                        (sol.clone(), values.clone())
                     };
                     return Some(FunctionSetRootSolution {
                         root,
                         value,
-                        nb_iterations: kount,
+                        nb_iterations: iteration,
                     });
                 }
             }
@@ -831,19 +882,22 @@ impl FunctionSetRoot {
             // Progress analysis (L1392-L1410): flip to the gradient after a
             // stalled window; the second flip terminates with Done (a
             // stationary point of the residual, OCCT L1400-L1412).
-            if f2 - previous_minimum <= a_tol_func && kount > 5 && f2 >= 0.95 * save[kount - 5] {
+            if objective - previous_minimum <= a_tol_func
+                && iteration > 5
+                && objective >= 0.95 * history[iteration - 5]
+            {
                 #[allow(unused_assignments)]
                 if !change_direction {
                     change_direction = true;
                 } else {
                     return Some(FunctionSetRootSolution {
                         root: sol,
-                        value: ff,
-                        nb_iterations: kount,
+                        value: values,
+                        nb_iterations: iteration,
                     });
                 }
             }
-            let _ = gnr1;
+            let _ = gradient_norm;
             let _ = n_eq;
         }
         None
@@ -859,10 +913,10 @@ mod tests {
     /// OCCT GTests/math_FunctionSetRoot_Test.cxx LinearSystem2D.
     struct LinearSystem2D;
     impl FunctionSet for LinearSystem2D {
-        fn nb_equations(&self) -> usize {
+        fn n_equations(&self) -> usize {
             2
         }
-        fn nb_variables(&self) -> usize {
+        fn n_variables(&self) -> usize {
             2
         }
         fn value(&self, x: &DVector<f64>) -> Option<DVector<f64>> {
@@ -884,10 +938,10 @@ mod tests {
     /// GTest SingleVariableSystem: x² = 4.
     struct SingleVariableSystem;
     impl FunctionSet for SingleVariableSystem {
-        fn nb_equations(&self) -> usize {
+        fn n_equations(&self) -> usize {
             1
         }
-        fn nb_variables(&self) -> usize {
+        fn n_variables(&self) -> usize {
             1
         }
         fn value(&self, x: &DVector<f64>) -> Option<DVector<f64>> {
@@ -906,10 +960,10 @@ mod tests {
     /// GTest OverdeterminedSystem: 3 equations in 2 unknowns.
     struct OverdeterminedSystem;
     impl FunctionSet for OverdeterminedSystem {
-        fn nb_equations(&self) -> usize {
+        fn n_equations(&self) -> usize {
             3
         }
-        fn nb_variables(&self) -> usize {
+        fn n_variables(&self) -> usize {
             2
         }
         fn value(&self, x: &DVector<f64>) -> Option<DVector<f64>> {
@@ -936,10 +990,10 @@ mod tests {
     /// GTest ThreeVariableSystem: x + y + z = 6, 2x - y = 2, z = 2.
     struct ThreeVariableSystem;
     impl FunctionSet for ThreeVariableSystem {
-        fn nb_equations(&self) -> usize {
+        fn n_equations(&self) -> usize {
             3
         }
-        fn nb_variables(&self) -> usize {
+        fn n_variables(&self) -> usize {
             3
         }
         fn value(&self, x: &DVector<f64>) -> Option<DVector<f64>> {

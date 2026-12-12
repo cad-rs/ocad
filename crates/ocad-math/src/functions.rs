@@ -1,7 +1,8 @@
-//! The function abstractions of the extrema layer (`math_Function`,
-//! `math_FunctionSetWithDerivatives`, `math_MultipleVarFunctionWithHessian`).
-//! Rust-native: evaluators return `Option` (OCCT's `bool` + out-params),
-//! vectors are `nalgebra::DVector`, matrices `DMatrix`.
+//! The evaluator traits of the extrema layer (the roles of OCCT's
+//! `math_Function`, `math_FunctionSetWithDerivatives` and
+//! `math_MultipleVarFunctionWithHessian`). Evaluators return `Option`
+//! where the reference used a `bool` plus out-parameters; vectors are
+//! `nalgebra::DVector`, matrices `DMatrix`.
 
 use nalgebra::{DMatrix, DVector};
 
@@ -19,10 +20,10 @@ impl<F: FnMut(f64) -> Option<f64>> ScalarFunction for F {
 
 /// A system of N equations in M unknowns (`math_FunctionSet`).
 pub trait FunctionSet {
-    /// The number of equations (`NbEquations`).
-    fn nb_equations(&self) -> usize;
-    /// The number of unknowns (`NbVariables`).
-    fn nb_variables(&self) -> usize;
+    /// The number of equations.
+    fn n_equations(&self) -> usize;
+    /// The number of unknowns.
+    fn n_variables(&self) -> usize;
     /// The equation values at `x`.
     fn value(&self, x: &DVector<f64>) -> Option<DVector<f64>>;
 }
@@ -39,9 +40,9 @@ pub trait FunctionSetWithDerivatives: FunctionSet {
 
 /// A multivariate function with gradient and Hessian
 /// (`math_MultipleVarFunctionWithHessian`).
-pub trait MultiVarFunctionWithHessian {
+pub trait FunctionWithHessian {
     /// The number of variables.
-    fn nb_variables(&self) -> usize;
+    fn n_variables(&self) -> usize;
     /// Value, gradient and Hessian in one call (`Values`).
     fn values_with_hessian(&self, x: &DVector<f64>) -> Option<(f64, DVector<f64>, DMatrix<f64>)>;
 }

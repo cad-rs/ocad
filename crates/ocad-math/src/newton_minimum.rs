@@ -6,7 +6,7 @@
 //! Convergence needs two consecutive passes of `IsConverged` (step norm or
 //! value change within `XTol`).
 
-use crate::functions::MultiVarFunctionWithHessian;
+use crate::functions::FunctionWithHessian;
 use nalgebra::linalg::LU;
 use nalgebra::{DMatrix, DVector};
 
@@ -18,7 +18,7 @@ pub struct NewtonMinimumSolution {
     /// The function value there.
     pub minimum: f64,
     /// Performed iteration count.
-    pub nb_iterations: usize,
+    pub iterations: usize,
 }
 
 /// The minimizer configuration (`math_NewtonMinimum` constructor +
@@ -26,7 +26,7 @@ pub struct NewtonMinimumSolution {
 #[derive(Debug, Clone)]
 pub struct NewtonMinimum {
     tolerance: f64,
-    nb_iterations: usize,
+    max_iterations: usize,
     convexity: f64,
     with_singularity: bool,
     bounds: Option<(DVector<f64>, DVector<f64>)>,
@@ -38,13 +38,13 @@ impl NewtonMinimum {
     /// `Convexity = 1.0`, `WithSingularity = false`).
     pub fn new(
         tolerance: f64,
-        nb_iterations: usize,
+        max_iterations: usize,
         convexity: f64,
         with_singularity: bool,
     ) -> Self {
         NewtonMinimum {
             tolerance,
-            nb_iterations,
+            max_iterations,
             convexity,
             with_singularity,
             bounds: None,
@@ -61,28 +61,30 @@ impl NewtonMinimum {
     /// the singularity treatment.
     pub fn perform(
         &self,
-        f: &mut dyn MultiVarFunctionWithHessian,
+        f: &mut dyn FunctionWithHessian,
         starting_point: &DVector<f64>,
     ) -> Option<NewtonMinimumSolution> {
-        let n = f.nb_variables();
-        let mut precedent = starting_point.clone();
+        let n = f.n_variables();
+        let mut current = starting_point.clone();
         let mut step = DVector::from_element(n, 10.0 * self.tolerance);
         let bounds = self.bounds.clone();
 
         let mut previous_minimum = 0.0;
-        let mut the_minimum = 0.0;
-        let mut nb_conv = 0usize;
-        let mut nbiter = 0usize;
-        let mut ok = true;
+        let mut candidate_value = 0.0;
+        let mut converged_passes = 0usize;
+        let mut iteration = 0usize;
+        let mut within_budget = true;
 
-        while ok && nb_conv < 2 {
-            nbiter += 1;
+        // The condition re-checks AFTER the correction block, so the
+        // reported minimum is the backtracked value of the last pass (the
+        // reference's `while (ok && nbConv < 2)`).
+        while within_budget && converged_passes < 2 {
+            iteration += 1;
 
             // Position + convexity (L100-L142).
-            let (v_precedent, gradient, mut hessian) = f.values_with_hessian(&precedent)?;
-            if nbiter == 1 {
-                previous_minimum = v_precedent;
-                the_minimum = v_precedent;
+            let (current_value, gradient, mut hessian) = f.values_with_hessian(&current)?;
+            if iteration == 1 {
+                previous_minimum = current_value;
             }
 
             let eigen = DMatrix::from_fn(n, n, |r, c| hessian[(r, c)]).symmetric_eigen();
@@ -111,29 +113,29 @@ impl NewtonMinimum {
 
             // Boundary projection (L155-L205).
             if let Some((left, right)) = &bounds {
-                let mut a_mult = f64::MAX;
+                let mut clamp_factor = f64::MAX;
                 for i in 0..n {
                     let abs_step = step[i].abs();
                     if abs_step < 1.0e-12 {
                         continue;
                     }
-                    let following_i = precedent[i] - step[i];
+                    let following_i = current[i] - step[i];
                     if following_i < left[i] {
-                        a_mult = a_mult.min((precedent[i] - left[i]).abs() / abs_step);
+                        clamp_factor = clamp_factor.min((current[i] - left[i]).abs() / abs_step);
                     }
                     if following_i > right[i] {
-                        a_mult = a_mult.min((precedent[i] - right[i]).abs() / abs_step);
+                        clamp_factor = clamp_factor.min((current[i] - right[i]).abs() / abs_step);
                     }
                 }
-                if a_mult != f64::MAX {
-                    if a_mult > 1.0e-9 {
-                        step *= a_mult;
+                if clamp_factor != f64::MAX {
+                    if clamp_factor > 1.0e-9 {
+                        step *= clamp_factor;
                     } else {
                         // Old point on the border, new point out: nullify
                         // the offending step coordinates (L190-L202).
                         for i in 0..n {
-                            if ((precedent[i] - right[i]).abs() < 1.0e-9 && step[i] < 0.0)
-                                || ((precedent[i] - left[i]).abs() < 1.0e-9 && step[i] > 0.0)
+                            if ((current[i] - right[i]).abs() < 1.0e-9 && step[i] < 0.0)
+                                || ((current[i] - left[i]).abs() < 1.0e-9 && step[i] > 0.0)
                             {
                                 step[i] = 0.0;
                             }
@@ -143,14 +145,13 @@ impl NewtonMinimum {
             }
 
             // Evaluation with halving on failure (L207-L219).
-            let mut suivant = &precedent - &step;
-            let mut has_problem = true;
-            while has_problem {
-                suivant = &precedent - &step;
-                match f.values_with_hessian(&suivant) {
+            let mut candidate;
+            loop {
+                candidate = &current - &step;
+                match f.values_with_hessian(&candidate) {
                     Some((value, _, _)) => {
-                        the_minimum = value;
-                        has_problem = false;
+                        candidate_value = value;
+                        break;
                     }
                     None => step /= 2.0,
                 }
@@ -159,42 +160,46 @@ impl NewtonMinimum {
             // Convergence: two consecutive passes (L221-L228).
             let step_norm = step.iter().map(|s| s * s).sum::<f64>().sqrt();
             let is_converged = step_norm <= self.tolerance
-                || ((the_minimum - previous_minimum).abs()
+                || ((candidate_value - previous_minimum).abs()
                     <= self.tolerance * previous_minimum.abs());
             if is_converged {
-                nb_conv += 1;
+                converged_passes += 1;
             } else {
-                nb_conv = 0;
+                converged_passes = 0;
+            }
+            if converged_passes >= 2 {
+                break;
             }
 
             // Control and correction (L230-L260): backtrack by 0.4 until the
             // value stops rising, then accept only a non-increasing value.
-            let mut v_iter = the_minimum;
-            let mut n_reduction = 0usize;
-            while v_iter > v_precedent && n_reduction < 10 {
+            let mut v_iter = candidate_value;
+            let mut backtracks = 0usize;
+            while v_iter > current_value && backtracks < 10 {
                 step *= 0.4;
-                suivant = &precedent - &step;
-                if let Some((value, _, _)) = f.values_with_hessian(&suivant) {
+                candidate = &current - &step;
+                if let Some((value, _, _)) = f.values_with_hessian(&candidate) {
                     v_iter = value;
                 }
-                n_reduction += 1;
+                backtracks += 1;
             }
 
-            if v_iter <= v_precedent {
-                precedent = suivant;
-                previous_minimum = v_precedent;
-                the_minimum = v_iter;
-                ok = nbiter < self.nb_iterations;
+            if v_iter <= current_value {
+                current = candidate;
+                previous_minimum = current_value;
+                candidate_value = v_iter;
+                within_budget = iteration < self.max_iterations;
             } else {
-                // math_DirectionSearchError.
+                // The value still rises after the backtracks
+                // (math_DirectionSearchError).
                 return None;
             }
         }
 
         Some(NewtonMinimumSolution {
-            location: precedent,
-            minimum: the_minimum,
-            nb_iterations: nbiter,
+            location: current,
+            minimum: candidate_value,
+            iterations: iteration,
         })
     }
 }
@@ -207,8 +212,8 @@ mod tests {
     /// OCCT GTests/math_NewtonMinimum_Test.cxx QuadraticBowlWithHessian:
     /// f = (x-1)² + 2(y-2)², Hessian [[2,0],[0,4]], minimum (1, 2).
     struct QuadraticBowl;
-    impl MultiVarFunctionWithHessian for QuadraticBowl {
-        fn nb_variables(&self) -> usize {
+    impl FunctionWithHessian for QuadraticBowl {
+        fn n_variables(&self) -> usize {
             2
         }
         fn values_with_hessian(
@@ -234,8 +239,8 @@ mod tests {
 
     /// GTest Quadratic3DWithHessian: minimum (1, 2, 3).
     struct Quadratic3D;
-    impl MultiVarFunctionWithHessian for Quadratic3D {
-        fn nb_variables(&self) -> usize {
+    impl FunctionWithHessian for Quadratic3D {
+        fn n_variables(&self) -> usize {
             3
         }
         fn values_with_hessian(

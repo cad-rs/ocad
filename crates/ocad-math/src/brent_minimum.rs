@@ -16,8 +16,8 @@ pub struct BrentMinimumSolution {
     pub location: f64,
     /// The function value there (`Minimum`).
     pub minimum: f64,
-    /// Performed iteration count (`NbIterations`).
-    pub nb_iterations: usize,
+    /// Performed iteration count.
+    pub iterations: usize,
 }
 
 /// The Brent minimizer state (`math_BrentMinimum`).
@@ -25,7 +25,7 @@ pub struct BrentMinimumSolution {
 pub struct BrentMinimum {
     tol_x: f64,
     eps_z: f64,
-    nb_iterations: usize,
+    max_iterations: usize,
     /// `Some(value)` when `f(b)` is already known (the second OCCT
     /// constructor).
     known_fbx: Option<f64>,
@@ -33,26 +33,26 @@ pub struct BrentMinimum {
 
 impl BrentMinimum {
     /// `math_BrentMinimum(TolX, NbIterations, ZEPS)`.
-    pub fn new(tol_x: f64, nb_iterations: usize, z_eps: f64) -> Self {
+    pub fn new(tol_x: f64, max_iterations: usize, z_eps: f64) -> Self {
         BrentMinimum {
             tol_x,
             eps_z: z_eps,
-            nb_iterations,
+            max_iterations,
             known_fbx: None,
         }
     }
 
     /// The common default `ZEPS` (`math_BrentMinimum(TolX, NbIterations)`).
-    pub fn with_default_zeps(tol_x: f64, nb_iterations: usize) -> Self {
+    pub fn with_default_zeps(tol_x: f64, max_iterations: usize) -> Self {
         // OCCT's default argument: ZEPS = 1.0e-12.
-        Self::new(tol_x, nb_iterations, 1.0e-12)
+        Self::new(tol_x, max_iterations, 1.0e-12)
     }
 
     /// The second OCCT constructor: `f(b)` is supplied up front.
-    pub fn with_known_value(tol_x: f64, fbx: f64, nb_iterations: usize, z_eps: f64) -> Self {
+    pub fn with_known_value(tol_x: f64, fbx: f64, max_iterations: usize, z_eps: f64) -> Self {
         BrentMinimum {
             known_fbx: Some(fbx),
-            ..Self::new(tol_x, nb_iterations, z_eps)
+            ..Self::new(tol_x, max_iterations, z_eps)
         }
     }
 
@@ -69,7 +69,7 @@ impl BrentMinimum {
     ) -> Option<BrentMinimumSolution> {
         // OCCT defaults: NbIterations = 100, ZEPS = 1.0e-12 are carried by
         // the constructors, not Perform.
-        let iter_max = self.nb_iterations.max(1);
+        let iter_max = self.max_iterations.max(1);
         let x_tol = self.tol_x;
         let eps_z = self.eps_z;
 
@@ -99,7 +99,7 @@ impl BrentMinimum {
                 return Some(BrentMinimumSolution {
                     location: x,
                     minimum: fx,
-                    nb_iterations: iter,
+                    iterations: iter,
                 });
             }
             if e.abs() > tol1 {
@@ -181,7 +181,7 @@ mod tests {
             .unwrap();
         assert!((sol.location - 2.0).abs() < 1.0e-8, "{}", sol.location);
         assert!((sol.minimum - 1.0).abs() < 1.0e-10, "{}", sol.minimum);
-        assert!(sol.nb_iterations > 0);
+        assert!(sol.iterations > 0);
     }
 
     #[test]
