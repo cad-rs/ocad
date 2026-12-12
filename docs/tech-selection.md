@@ -467,3 +467,60 @@ IsSolutionReached 的 2Tol 窗; NewtonMinimum 的 NbConv<2 双收敛、×0.4 回
   (locate_data_file BFS); corpus_case.rs 取 OCCT_DATA_DIR →
   CSF_TestDataPath env → 本机数据集缺省
   /Users/alex/works/opencascade-dataset-7.9.0 (is_dir 门, 环境事实)。
+
+## 15. 曲面载体与 law/polygon/2dproj 片 (2026-12-12, WP0.5 · geometry 语料收尾)
+
+geometry 全网格 16 grids 232/0/0 全绿(本 session 三片: restore 9 →
+iso 4 → law/polygon2d/2dproj 6)。
+
+### 曲面载体 (iso 网格)
+
+- **BSplineSurface 求导** (ocad-geom spline.rs): 张量积商规则——u 向按
+  A1.7 子表求导折叠行、v 向普通基值折叠。实现坑: 导数输出已是齐次形式
+  (w 槽 = W_u), 二次 homogeneous 提升直接归零——折叠用普通累加, 测试
+  以有限差分锁。
+- **升度** (IncreaseDegree U/V 臂): 逐行/列走 BSplineCurve::increase_
+  degree(行共享结点 → 张量积一致); 输入结点先存副本(循环内改写
+  knots_u 会弄脏下一行的 try_new——初版踩坑)。对拍锚 = DRAWEXE 极点
+  dump: 双线性角点升到 3x3 后 pole(i,j) = ((i-1)/3, (j-1)/3)。
+- **iso 提取** (UIso/VIso): 样条面 = 极点精确塌缩(齐次形式, 有理权重
+  兼容); plane = 直线; offset 面 = 逐点采样 + A9.1 插值(与 project
+  pcurve 同一取舍, 见 14)。
+- **OffsetSurface 变体** (ocad-brep): basis + d·normalize(Du x Dv); 基面
+  求导目前只接样条(语料 offset 目标恒为 convert 产物)。
+- trim/convert/offset 的曲面臂: trim = CarrierSurface 窗口(OCCT 面分支
+  先于曲线); convert 面 = GeomConvert_1.cxx L410-L426 平面臂(窗口四角
+  极点, 精确), 样条直通, 无穷面拒绝(L353-L358); movep/nbiso 按
+  L1298-L1345 / DrawTrSurf.cxx L227-L252(后者纯 viewer 状态, no-op)。
+
+### law / polygon / 2dproj
+
+- **law** (polelaw, GeometryTest_CurveCommands.cxx L106-L158): Schoenberg
+  横坐标 + 参数值为 y 的 2D 样条。**BuildSchoenbergPoints 移植的偏移
+  bug**: 1-based FlatKnots(jj+ii) = 0-based flat[i+1..i+1+degree], 初版
+  写成 flat[i..i+degree]——同一 bug 也在 spline.rs 的 move_point_and_
+  tangent 里(BSplCLib_2.cxx L643 调同一构造), 两处一起修; 旧值下
+  cmovetangent 语料仍过是因为其锚点对 ramp 锚点平移不敏感, law 长度
+  敏感(law/A1 一次移动 3.3855 vs 3.5240)。复现单测锁 DRAWEXE 极点
+  dump 全部 8 根。
+- **movelaw** (L829-L882): Law_BSpline = y 分量的一维律, MovePointAnd_
+  Tangent(dimension=1)——2D 载体上纯 y 的 delta 等价(极点 ramp 只在
+  y 上动); constraint 钳位 [-1, deg-1]; status 非零照抄 "Not enough
+  degree of freedom" 提示(极点不动)。
+- **polygon2d/polygonprops/addpolygonnode** (GeometryTest_PolyCommands +
+  Poly.hxx L166-L196): Poly_Polygon2D = 节点表(session 新 Polygon2
+  变体); 面积 = 相对首节点的鞋带公式, 周长闭合回首节点; -area/
+  -perimeter 写 DRAW 变量。2dpolygon/A1 的 checkview -screenshot 走
+  纯 Tcl xwd(显示白名单 no-op), 无 viewer 错误, 判定只落在 checkreal。
+- **2dproj** (GeomliteTest_API2dCommands.cxx L57-L100): 点到 2D 曲线的
+  垂足投影; PConfusion(= Confusion x 0.01 = 1e-9)以内存点, 否则存
+  修剪直线。实现: 直线解析垂足; 其余密集局部极小 + Newton 精化——
+  无界载体(非直线)裁窗到点邻域。
+- DRAW 交互细节再证: tclsh 驱动不回显 RESULT 通道是正确行为(语料的
+  checklength 经 Tcl 结果通道 regexp 消费), DRAWEXE 的回显属交互壳。
+
+### 状态
+
+- 语料: 232/0/0。三层单测: math 46 / geom 41 / draw 68(锚点 30)。
+- ocad-draw 命令面: 60+ 注册命令; corpus runner 自动解析
+  CSF_TestDataPath。
