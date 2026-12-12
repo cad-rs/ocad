@@ -373,6 +373,31 @@ impl Cone {
         self.apex + v * self.axis + radius * (cos(u) * self.x_dir + sin(u) * self.y_dir)
     }
 
+    /// The apex of the cone.
+    pub fn apex(&self) -> Point3<f64> {
+        self.apex
+    }
+
+    /// Unit axis direction (upward from the apex).
+    pub fn axis(&self) -> Vector3<f64> {
+        self.axis
+    }
+
+    /// Reference direction of the angular parametrization.
+    pub fn x_dir(&self) -> Vector3<f64> {
+        self.x_dir
+    }
+
+    /// In-plane direction completing the frame.
+    pub fn y_dir(&self) -> Vector3<f64> {
+        self.y_dir
+    }
+
+    /// The semi-opening angle in radians.
+    pub fn semi_angle(&self) -> f64 {
+        self.semi_angle
+    }
+
     /// The cone under a rigid transform.
     pub fn transformed(&self, t: &Rigid3) -> Self {
         Self {

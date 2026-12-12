@@ -87,12 +87,22 @@ pub fn solid_volume(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, 
 /// orientation-independent: loops are anchored to the face's outward
 /// normal, which is anti-parallel to the parametrization on `sense=false`
 /// faces.
+///
+/// A face with no loops carries its natural restriction (OCCT's
+/// BRepBuilderAPI_MakeFace(surface, tol) form): the area integrates
+/// |Du x Dv| over the surface's natural domain — gauss in both directions
+/// (the OCCT BRepGProp_Gauss caliber; math_GaussPoints' table lives in
+/// ocad-math). Carried for the revolution surfaces the DRAW `mkface`
+/// produces; the analytic kinds keep their loop calibers.
 pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, MeasureError> {
     let geometry = body.face(use_.face).map_err(|_| MeasureError::Missing)?;
     let loops = body
         .topo()
         .face_loops(use_.face)
         .ok_or(MeasureError::Missing)?;
+    if loops.is_empty() {
+        return natural_area(&geometry.surface);
+    }
     let mut uv_area = 0.0;
     for loop_index in 0..loops.len() {
         uv_area += loop_uv_signed_area(body, use_.face, loop_index).map_err(domain_map)?;
@@ -102,6 +112,39 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
         Surface::Cylinder(s) => Ok(s.radius() * uv_area.abs()),
         _ => Err(MeasureError::Unsupported),
     }
+}
+
+/// Area of a face's natural bounds: the double integral of |Du x Dv| over
+/// the surface's own domain, tensor-product gauss at the largest tabulated
+/// order (the OCCT BRepGProp default tops out at the same math_
+/// GaussPointsMax).
+fn natural_area(surface: &Surface) -> Result<f64, MeasureError> {
+    let revolution = match surface {
+        Surface::Revolution(s) => s,
+        _ => return Err(MeasureError::Unsupported),
+    };
+    let order = ocad_math::gauss_points::GAUSS_POINTS_MAX;
+    let xs = ocad_math::gauss_points::gauss_points(order);
+    let ws = ocad_math::gauss_points::gauss_weights(order);
+    let (u0, u1) = (0.0, std::f64::consts::TAU);
+    let (v0, v1) = revolution.v_domain();
+    let half_u = (u1 - u0) / 2.0;
+    let half_v = (v1 - v0) / 2.0;
+    let mut total = 0.0;
+    for (iu, &xu) in xs.iter().enumerate() {
+        let u = u0 + half_u * (xu + 1.0);
+        for (iv, &xv) in xs.iter().enumerate() {
+            let v = v0 + half_v * (xv + 1.0);
+            let du = revolution
+                .u_derivative(u, v)
+                .map_err(|_| MeasureError::Unsupported)?;
+            let dv = revolution
+                .v_derivative(u, v)
+                .map_err(|_| MeasureError::Unsupported)?;
+            total += ws[iu] * ws[iv] * du.cross(&dv).norm();
+        }
+    }
+    Ok(total * half_u * half_v)
 }
 
 /// Exact boundary area of one solid (the `sprops` mass).
@@ -439,6 +482,61 @@ mod tests {
         assert!(
             (shared - expected_shared).abs() < 1e-9,
             "shared length {shared} vs {expected_shared}"
+        );
+    }
+
+    /// The geometry corpus `revsurf/A1` surface: the degree-5 basis curve
+    /// (6 poles, Bezier on [-1, 1], XZ plane) revolved around the axis
+    /// through (1, 0, 0) along z. The curve's far end touches the axis, so
+    /// the integrand's radial factor vanishes there; the gauss natural
+    /// area must still land on the DRAWEXE-8.0.2 `sprops` mass 13.8136
+    /// (Pappus cross-check: int 2 pi r |T| dv, computed to 1e-4).
+    #[test]
+    fn revolution_natural_area_matches_the_corpus_anchor() {
+        let poles: [[f64; 3]; 6] = [
+            [-1.0, 0.0, 0.0],
+            [-0.6, 0.0, 0.56],
+            [-0.0894736842105263, 0.0, -0.5],
+            [0.473684210526316, 0.0, -0.305263157894737],
+            [0.752631578947368, 0.0, -0.173684210526316],
+            [1.0, 0.0, 0.0],
+        ];
+        let basis = Curve3::Spline(
+            ocad_geom::BSplineCurve::try_new(
+                5,
+                vec![-1., -1., -1., -1., -1., -1., 1., 1., 1., 1., 1., 1.],
+                poles
+                    .iter()
+                    .map(|p| nalgebra::Vector4::new(p[0], p[1], p[2], 1.0))
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let surface = Surface::Revolution(
+            ocad_brep::RevolutionSurface::try_new(
+                basis,
+                point![1.0, 0.0, 0.0],
+                vector![0.0, 0.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let mut b = BodyBuilder::new();
+        let face = b.add_face(surface, true, vec![], &tols()).unwrap();
+        let shell = b
+            .add_shell(
+                vec![FaceUse {
+                    face,
+                    forward: true,
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let solid = b.add_solid(shell).unwrap();
+        let body = b.build();
+        let area = solid_area(&body, solid, &tols()).unwrap();
+        assert!(
+            (area - 13.8136).abs() < 13.8136 * 1e-5,
+            "natural area {area} vs 13.8136"
         );
     }
 }

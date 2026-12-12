@@ -99,6 +99,8 @@ fn run_script(args: &[String]) -> ExitCode {
         resources,
         tclsh,
         occt_resources: true,
+        // The binary inherits the dataset root from its own environment.
+        data_path: std::env::var("OCCT_DATA_DIR").ok().map(PathBuf::from),
     };
     match run_captured(opts) {
         Ok(report) => {

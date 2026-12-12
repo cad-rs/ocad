@@ -59,6 +59,14 @@ pub fn occt_double(x: f64) -> String {
 /// `di << double` (Draw_Interpretor.cxx L437-L443): C `Sprintf("%.17g")` —
 /// SEVENTEEN significant digits, NOT the six-digit `%g` form.
 pub fn occt_double_17(x: f64) -> String {
+    occt_double_prec(x, 17)
+}
+
+/// The same `%.Ng` form at an arbitrary precision — the precision-15
+/// stream the `dump` command prints its drawables through
+/// (Draw_VariableCommands.cxx L508).
+pub fn occt_double_prec(x: f64, precision: usize) -> String {
+    let p = precision.max(1);
     if x.is_nan() {
         return "nan".to_string();
     }
@@ -69,18 +77,19 @@ pub fn occt_double_17(x: f64) -> String {
         return "0".to_string();
     }
     let exponent = x.abs().log10().floor();
-    if exponent < -4.0 || exponent >= 17.0 {
+    let digits = p as i32 - 1;
+    if exponent < -4.0 || exponent >= digits as f64 {
         // Rust's LowerExp matches C's normalized mantissa (one digit before
         // the point); %g pads the exponent to at least two digits and drops
         // trailing mantissa zeros.
-        let text = format!("{x:.16e}");
+        let text = format!("{x:.*e}", digits as usize);
         let (mantissa, exp) = text.split_once('e').unwrap_or((text.as_str(), "0"));
         let exp_value: i32 = exp.parse().unwrap_or(0);
         let sign = if exp_value < 0 { '-' } else { '+' };
         let magnitude = exp_value.unsigned_abs();
         return format!("{}e{sign}{magnitude:02}", trim_zeros(mantissa));
     }
-    let decimals = (16 - exponent as i32).max(0) as usize;
+    let decimals = (digits - exponent as i32).max(0) as usize;
     trim_zeros(&format!("{x:.decimals$}"))
 }
 

@@ -207,6 +207,8 @@ pub enum Surface {
     Torus(ocad_geom::Torus),
     /// (Rational) B-spline surface, clamped.
     Spline(BSplineSurface),
+    /// Surface of revolution over a carried basis curve.
+    Revolution(RevolutionSurface),
 }
 
 impl Surface {
@@ -218,7 +220,7 @@ impl Surface {
             Surface::Cone(s) => Some(ocad_geom::AnalyticSurface::Cone(s.clone())),
             Surface::Sphere(s) => Some(ocad_geom::AnalyticSurface::Sphere(s.clone())),
             Surface::Torus(s) => Some(ocad_geom::AnalyticSurface::Torus(s.clone())),
-            Surface::Spline(_) => None,
+            Surface::Spline(_) | Surface::Revolution(_) => None,
         }
     }
 
@@ -231,6 +233,7 @@ impl Surface {
             Surface::Sphere(s) => Surface::Sphere(s.transformed(t)),
             Surface::Torus(s) => Surface::Torus(s.transformed(t)),
             Surface::Spline(s) => Surface::Spline(s.transformed(t)),
+            Surface::Revolution(s) => Surface::Revolution(s.transformed(t)),
         }
     }
 
@@ -247,9 +250,11 @@ impl Surface {
         match self {
             Surface::Plane(s) => Ok(s.normal()),
             Surface::Cylinder(s) => Ok(s.x_dir().cross(&s.y_dir())),
-            Surface::Sphere(_) | Surface::Torus(_) | Surface::Spline(_) | Surface::Cone(_) => {
-                Err(GeomError::Unsupported)
-            }
+            Surface::Sphere(_)
+            | Surface::Torus(_)
+            | Surface::Spline(_)
+            | Surface::Cone(_)
+            | Surface::Revolution(_) => Err(GeomError::Unsupported),
         }
     }
 
@@ -262,8 +267,116 @@ impl Surface {
             Surface::Sphere(s) => Ok(s.point(u, v)),
             Surface::Torus(s) => Ok(s.point(u, v)),
             Surface::Spline(s) => s.point(u, v).map_err(|_| GeomError::Evaluation),
+            Surface::Revolution(s) => s.point(u, v).map_err(|_| GeomError::Evaluation),
         }
     }
+}
+
+/// A surface of revolution (Geom_SurfaceOfRevolution): the basis curve
+/// revolved by the angle `u` around the axis through `origin` along `dir`,
+/// right-hand rule; `v` runs in the basis curve's own parametrization, so
+/// the v-domain is the basis domain and the u-domain is one turn
+/// `[0, 2 pi]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RevolutionSurface {
+    pub basis: Curve3,
+    pub origin: Point3<f64>,
+    /// Unit axis direction.
+    pub dir: nalgebra::Vector3<f64>,
+}
+
+impl RevolutionSurface {
+    /// Builds the surface. `dir` must be finite and non-zero; it is
+    /// normalized here (gp_Ax1 keeps a gp_Dir).
+    pub fn try_new(
+        basis: Curve3,
+        origin: Point3<f64>,
+        dir: nalgebra::Vector3<f64>,
+    ) -> Result<Self, GeomError> {
+        if !dir.iter().all(|v| v.is_finite()) || dir.norm() <= 1e-12 {
+            return Err(GeomError::Unsupported);
+        }
+        Ok(Self {
+            basis,
+            origin,
+            dir: dir.normalize(),
+        })
+    }
+
+    /// The v-domain: the basis curve's natural domain.
+    pub fn v_domain(&self) -> (f64, f64) {
+        self.basis.domain()
+    }
+
+    /// The rotation carrying the basis point from angle 0 to `u`
+    /// (Rodrigues' formula — a rotation about `dir` is exact in
+    /// `+ - * /` arithmetic).
+    fn rotated(&self, v: f64, u: f64) -> Result<Point3<f64>, GeomError> {
+        let p = self.basis.point(v)?;
+        Ok(rotate_about(&p, self.origin, self.dir, u))
+    }
+
+    /// Position at `(u, v)`.
+    pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+        self.rotated(v, u)
+    }
+
+    /// `dP/du = w x (P - origin)`: the angular speed of the rotation.
+    pub fn u_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+        let p = self.rotated(v, u)?;
+        Ok(self.dir.cross(&(p - self.origin)))
+    }
+
+    /// `dP/dv`: the basis tangent, carried through the same rotation.
+    pub fn v_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+        let t = self.basis.derivative(v)?;
+        Ok(rotate_about(&(self.origin + t), self.origin, self.dir, u) - self.origin)
+    }
+
+    /// `d2P/du2 = w x (w x (P - origin))`.
+    pub fn uu_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+        let du = self.u_derivative(u, v)?;
+        Ok(self.dir.cross(&du))
+    }
+
+    /// `d2P/dv2`: the basis second derivative, carried through the same
+    /// rotation.
+    pub fn vv_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+        let k = self.basis.second_derivative(v)?;
+        Ok(rotate_about(&(self.origin + k), self.origin, self.dir, u) - self.origin)
+    }
+
+    /// `d2P/dudv = w x dP/dv` (the u-derivative of the carried tangent).
+    pub fn uv_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+        let dv = self.v_derivative(u, v)?;
+        Ok(self.dir.cross(&dv))
+    }
+
+    /// The surface under a rigid transform: the basis curve moves as a
+    /// curve, the axis point and direction move as a point and vector.
+    pub fn transformed(&self, t: &ocad_math::Rigid3) -> Self {
+        Self {
+            basis: self.basis.transformed(t),
+            origin: t.apply_point(self.origin),
+            dir: t.apply_vector(self.dir).normalize(),
+        }
+    }
+}
+
+/// Rodrigues' rotation of `p` about the axis through `origin` along the
+/// unit `dir`, by the angle `u` (right-hand rule — gp_Trsf::SetRotation).
+fn rotate_about(
+    p: &Point3<f64>,
+    origin: Point3<f64>,
+    dir: nalgebra::Vector3<f64>,
+    u: f64,
+) -> Point3<f64> {
+    let rel = p - origin;
+    let (s, c) = u.sin_cos();
+    let parallel = dir * rel.dot(&dir);
+    let perpendicular = rel - parallel;
+    let cross = dir.cross(&rel);
+    origin + perpendicular * c + cross * s + parallel
 }
 
 /// Geometry bound to one edge.

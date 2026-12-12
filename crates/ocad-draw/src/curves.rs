@@ -833,20 +833,71 @@ fn fmt15(x: f64) -> String {
     crate::session::trim_zeros(&format!("{x:.decimals$}"))
 }
 
-/// `dump name`: the GeomTools text of the carrier (curves only so far; the
-/// point/surface forms follow with their slices).
+/// `dump name1 name2 ...` (Draw_VariableCommands.cxx L495-L515): one
+/// `\n\n*********** Dump of <name> *************\n` block per DRAW variable
+/// that carries a drawable — curves, 2d curves, surfaces and numbers
+/// (`Draw_Number::Dump` streams the raw value at the precision-15 stream);
+/// absent names produce nothing, exactly as the null handle skips.
 pub fn dump(session: &mut Session, args: &[String]) -> Result<String, String> {
-    if args.len() != 1 {
+    if args.is_empty() {
         return Err("Syntax error".to_string());
     }
-    let name = &args[0];
-    if let Some(v) = session.carrier3(name) {
-        return Ok(dump_curve3(&v.curve, &v));
+    let mut out = String::new();
+    for name in args {
+        if let Some(v) = session.num(name) {
+            out.push_str(&dump_header(name));
+            out.push_str(&crate::props::occt_double_prec(v, 15));
+            out.push('\n');
+            continue;
+        }
+        if let Some(surf) = session.surface(name) {
+            out.push_str(&dump_header(name));
+            out.push_str(&dump_surface(&surf));
+            continue;
+        }
+        if let Some(v) = session.carrier3(name) {
+            out.push_str(&dump_header(name));
+            out.push_str(&dump_curve3(&v.curve, &v));
+            continue;
+        }
+        if let Some(v) = session.carrier2(name) {
+            out.push_str(&dump_header(name));
+            out.push_str(&dump_curve2(&v.curve, &v));
+        }
     }
-    if let Some(v) = session.carrier2(name) {
-        return Ok(dump_curve2(&v.curve, &v));
+    Ok(out)
+}
+
+/// The L509-510 dump header (a precision-15 stream).
+fn dump_header(name: &str) -> String {
+    format!("\n\n*********** Dump of {name} *************\n")
+}
+
+/// The DrawTrSurf_Surface dump text for the carried kinds.
+fn dump_surface(surf: &crate::session::CarrierSurface) -> String {
+    match &surf.surface {
+        ocad_brep::Surface::Revolution(s) => {
+            // The DRAWEXE form: axis, then the basis curve body.
+            format!(
+                "SurfaceOfRevolution\n  Origin    :{}, {}, {} \n  Direction :{}, {}, {} \n  Basis curve : \n{}",
+                crate::props::occt_double_prec(s.origin.x, 15),
+                crate::props::occt_double_prec(s.origin.y, 15),
+                crate::props::occt_double_prec(s.origin.z, 15),
+                crate::props::occt_double_prec(s.dir.x, 15),
+                crate::props::occt_double_prec(s.dir.y, 15),
+                crate::props::occt_double_prec(s.dir.z, 15),
+                dump_curve3(
+                    &s.basis,
+                    &crate::session::Carrier3 {
+                        curve: s.basis.clone(),
+                        domain: s.basis.domain(),
+                        shift: 0.0,
+                    }
+                )
+            )
+        }
+        _ => String::new(),
     }
-    Ok(String::new())
 }
 
 fn dump_curve3(curve: &Curve3, v: &crate::session::Carrier3) -> String {

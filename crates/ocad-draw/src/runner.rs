@@ -19,6 +19,11 @@ pub struct RunOptions {
     pub resources: Option<PathBuf>,
     /// tclsh executable; `$OCAD_TCLSH` then `$TCLSH` then `tclsh` on PATH.
     pub tclsh: Option<PathBuf>,
+    /// The OCCT test dataset root, exported to the interpreter as
+    /// `CSF_TestDataPath` (`locate_data_file` walks it, TestCommands.tcl
+    /// L1181). Falls back to `$OCCT_DATA_DIR` in the runner's own
+    /// environment when unset.
+    pub data_path: Option<PathBuf>,
     /// Source OCCT's own Tcl resources: `CheckCommands.tcl` (the `check*`
     /// procedures) and `TestCommands.tcl` (`locate_data_file`, `test`,
     /// `testgrid`). Both source cleanly with the command surface so far;
@@ -192,10 +197,14 @@ fn run_inner(opts: RunOptions, capture: bool) -> Result<RunReport, String> {
                 .as_ref(),
         )
         // `locate_data_file` (TestCommands.tcl L1181) walks CSF_TestDataPath;
-        // the dataset location is an environment fact (OCCT_DATA_DIR).
+        // the dataset location is an environment fact (the caller's
+        // `data_path`, else OCCT_DATA_DIR).
         .env(
             "CSF_TestDataPath",
-            std::env::var("OCCT_DATA_DIR").unwrap_or_default(),
+            opts.data_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| std::env::var("OCCT_DATA_DIR").unwrap_or_default()),
         )
         .stdin(Stdio::piped());
     if capture {

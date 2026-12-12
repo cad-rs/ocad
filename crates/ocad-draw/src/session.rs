@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use nalgebra::{Point2, Point3};
-use ocad_brep::{Body, Curve3};
+use ocad_brep::{Body, Curve3, Surface};
 use ocad_geom::Curve2;
 
 /// What a curve-carrier name resolves to: the underlying curve, its
@@ -96,7 +96,66 @@ pub enum Var {
     Pnt3(Point3<f64>),
     /// `DrawTrSurf::Set(name, gp_Pnt2d)`.
     Pnt2(Point2<f64>),
+    /// `DrawTrSurf::Set(name, Geom_Surface)`.
+    Surface(CarrierSurface),
     Num(f64),
+}
+
+/// A surface carrier: the underlying surface plus, for a
+/// Geom_RectangularTrimmedSurface, the accessible `(u1, u2, v1, v2)`
+/// window in BASIS parameters (`Bounds()` answers the window, the
+/// parametrization stays the basis one).
+#[derive(Clone)]
+pub struct CarrierSurface {
+    pub surface: Surface,
+    pub window: Option<(f64, f64, f64, f64)>,
+}
+
+impl CarrierSurface {
+    /// OCCT `Geom_Surface::Bounds`: the trimmed window when carried, the
+    /// natural bounds otherwise (angle-parameterized kinds own one u-turn;
+    /// revolution surfaces answer the same).
+    pub fn bounds(&self) -> (f64, f64, f64, f64) {
+        if let Some(w) = self.window {
+            return w;
+        }
+        match &self.surface {
+            Surface::Plane(s) => {
+                // The plane is infinite in both directions; its DRAW
+                // natural bounds are the infinite uv range.
+                let _ = s;
+                (
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                )
+            }
+            Surface::Cylinder(_) | Surface::Cone(_) => {
+                (0.0, std::f64::consts::TAU, f64::NEG_INFINITY, f64::INFINITY)
+            }
+            Surface::Sphere(_) => (
+                0.0,
+                std::f64::consts::TAU,
+                -std::f64::consts::FRAC_PI_2,
+                std::f64::consts::FRAC_PI_2,
+            ),
+            Surface::Torus(_) => (0.0, std::f64::consts::TAU, 0.0, std::f64::consts::TAU),
+            Surface::Spline(s) => {
+                let ((u0, u1), (v0, v1)) = s.domain();
+                (u0, u1, v0, v1)
+            }
+            Surface::Revolution(s) => {
+                let (v0, v1) = s.v_domain();
+                (0.0, std::f64::consts::TAU, v0, v1)
+            }
+        }
+    }
+
+    /// Position at `(u, v)` (basis parameters).
+    pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, ocad_brep::GeomError> {
+        self.surface.point(u, v)
+    }
 }
 
 /// `Draw::Get(name, double&)` — the numeric-variable half of the DRAW variable
@@ -370,6 +429,21 @@ impl Session {
     /// `DrawTrSurf::Set(name, gp_Pnt2d)`.
     pub fn set_point2d(&mut self, name: &str, p: Point2<f64>) {
         self.vars.insert(name.to_string(), Var::Pnt2(p));
+    }
+
+    /// `DrawTrSurf::GetSurface(name)`: a missing name and a name bound to
+    /// a non-surface both yield `None`.
+    pub fn surface(&self, name: &str) -> Option<CarrierSurface> {
+        let key = self.resolve_name(name);
+        match self.vars.get(&key) {
+            Some(Var::Surface(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    /// `DrawTrSurf::Set(name, Geom_Surface)`.
+    pub fn set_surface(&mut self, name: &str, carrier: CarrierSurface) {
+        self.vars.insert(name.to_string(), Var::Surface(carrier));
     }
 
     /// OCCT `Draw::Get(name, double&)` — numeric DRAW variable lookup.

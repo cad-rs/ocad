@@ -36,6 +36,23 @@ fn missing_prerequisite() -> Option<String> {
     }
 }
 
+/// The OCCT test dataset root `locate_data_file` walks (`CSF_TestDataPath`):
+/// the `OCCT_DATA_DIR` environment, then the local dataset checkout the
+/// corpus recipes use (environment fact of this checkout — the 7.9.0
+/// dataset tree; see the WP0.5 handoff). `None` keeps `locate_data_file`
+/// on the script-directory `data/` subfolder only.
+fn data_root() -> Option<PathBuf> {
+    for key in ["OCCT_DATA_DIR", "CSF_TestDataPath"] {
+        if let Ok(root) = std::env::var(key) {
+            if !root.is_empty() {
+                return Some(PathBuf::from(root));
+            }
+        }
+    }
+    let local = PathBuf::from("/Users/alex/works/opencascade-dataset-7.9.0");
+    local.is_dir().then_some(local)
+}
+
 /// Runs one corpus case through the real Tcl runtime and returns the report.
 /// The wrapper reproduces the variables `_run_test` would have set, so a
 /// case can reference `${imagedir}` / `${test_image}` unchanged.
@@ -95,6 +112,7 @@ fn run_case(root: &Path, group: &str, grid: &str, case: &str) -> (PathBuf, ocad_
         resources: None,
         tclsh: None,
         occt_resources: true,
+        data_path: data_root(),
     })
     .expect("the driver runs");
     (wrapper, report)

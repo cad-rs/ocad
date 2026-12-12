@@ -611,4 +611,143 @@ mod corpus_anchors {
         let got = len_of_solution(&mut s, "tan1_1");
         assert!((got - 566.81157580298293).abs() < 1e-6, "{got}");
     }
+
+    // ------------------------------------------------------------------
+    // restore / project / revsurf (the WP0.5 restore slice). The .rle
+    // bodies are the corpus dataset files verbatim (7.9.0 tree); each
+    // anchor writes them to a temp file the `restore` handler reads.
+    // ------------------------------------------------------------------
+
+    /// Writes one .rle payload to a private temp file and restores it.
+    fn restore_text(session: &mut Session, name: &str, header: &str, body: &str) {
+        let path = std::env::temp_dir().join(format!(
+            "ocad_anchor_{}_{}_{}.rle",
+            name,
+            std::process::id(),
+            body.len()
+        ));
+        std::fs::write(&path, format!("{header}\n{body}\n0\n\n")).expect("write the rle fixture");
+        let file = path.to_string_lossy().into_owned();
+        crate::restore::restore(session, &[file, name.to_string()]).expect("restore");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// project/A1 (pro5075 curve1 onto the trimmed cylinder): checklength
+    /// -l 0.062450996195736283 (1% bar; DRAWEXE-8.0.2 answers
+    /// 0.0624698...). The pcurve is the interpolated analytic projection.
+    #[test]
+    fn project_a1_cylinder_pcurve_length() {
+        const CURVE: &str = "8 0 4\n7 0 0  5 21 5  0.416540965 0.00376147524 -0.00876296072  0.416540706 0.00376260341 -0.00875942192  0.416540447 0.00376373157 -0.00875588311  0.416540188 0.0037648597 -0.00875234427  0.41653993 0.00376598781 -0.00874880539  0.416539672 0.00376711591 -0.00874526652  0.416494365 0.00396306044 -0.00812627927  0.416449596 0.0041102037 -0.00749147879  0.416400763 0.00419998738 -0.00684330673  0.416350145 0.00425401155 -0.00619561348  0.416284192 0.00419945278 -0.00554889586  0.416269139 0.0041869751 -0.00540134301  0.416252289 0.00416089827 -0.0052558707  0.416235499 0.00413571539 -0.00510986092  0.416220089 0.00412016932 -0.00496278561  0.416205304 0.00410875015 -0.00481523022  0.416195705 0.00410133677 -0.00471943655  0.416186369 0.00409566274 -0.00462344056  0.416177081 0.00409032107 -0.00452715588  0.416167555 0.00408276953 -0.00443176681  0.416156494 0.00406487061 -0.00433726567 \n 0 6 1 5 2 5 3 5 4 6";
+        const SURFACE: &str = "10 0 6.28318530717959 0 0.051\n2 0.4388258375 0.00166219985 -0.0064765661185 -0.122577458099083 -0.246717072055912 0.961304037816405 0.0312066449680352 -0.969087553503891 -0.244735487728449 -0.991968201141451 -1.9822082645421e-08 -0.126487501059168 0.0224999995856673";
+        let mut s = Session::new();
+        restore_text(&mut s, "curv1", "DrawTrSurf_Curve", CURVE);
+        restore_text(&mut s, "surf1", "DrawTrSurf_Surface", SURFACE);
+        call(
+            &mut s,
+            crate::project::project,
+            &["result", "curv1", "surf1", "-v", "50"],
+        );
+        let l = length_of(&mut s, "result");
+        assert!(
+            (l - 0.062450996195736283).abs() < 0.062450996195736283 * 0.01,
+            "A1 length {l}"
+        );
+    }
+
+    /// project/A4 (pro5103: a straight segment onto the trimmed cylinder,
+    /// 0.0074999999675910405) — the degree-1 basis exercises the seam-free
+    /// small-window case.
+    #[test]
+    fn project_a4_line_on_cylinder_pcurve_length() {
+        const CURVE: &str = "8 0 1\n7 0 0  1 2 2  0.346664943 -0.383313784 -0.0810931337  0.342631864 -0.38314807 -0.0874142738 \n 0 2 1 2";
+        const SURFACE: &str = "10 0 6.28318530717959 -0.01 0.01\n2 0.3398434595 -0.383812038 -0.0767538823 -0.537743868990365 0.0220952000954756 -0.842818683641988 0.842158492954775 0.0615128402896616 -0.535710036515689 -0.0400075506300438 0.997861700142981 0.051685813143889 0.0080999998087463";
+        let mut s = Session::new();
+        restore_text(&mut s, "curv1", "DrawTrSurf_Curve", CURVE);
+        restore_text(&mut s, "surf1", "DrawTrSurf_Surface", SURFACE);
+        call(
+            &mut s,
+            crate::project::project,
+            &["result", "curv1", "surf1"],
+        );
+        let l = length_of(&mut s, "result");
+        assert!(
+            (l - 0.0074999999675910405).abs() < 0.0074999999675910405 * 0.01,
+            "A4 length {l}"
+        );
+    }
+
+    /// project/A3 (pro5102: a BSpline onto the trimmed CONE, crossing the
+    /// u seam — 3.1415926535897993). The seam walk keeps u continuous; the
+    /// 2D length is invariant under the 2-pi frame shift.
+    #[test]
+    fn project_a3_cone_seam_crossing_pcurve_length() {
+        const CURVE: &str = "8 0 1\n7 0 0  8 9 2  0.357240778 -0.315870965 -0.059336516  0.357740686 -0.328339855 -0.0599819894  0.358383452 -0.340513238 -0.0662287344  0.359051138 -0.349459605 -0.0779103299  0.359580806 -0.352352962 -0.0930783217  0.35981503 -0.347877448 -0.107864631  0.359717954 -0.337749245 -0.118558229  0.359360855 -0.324984196 -0.123513249  0.358860927 -0.312515346 -0.122867033 \n 0 9 1 9";
+        const SURFACE: &str = "10 0 6.28318530717959 -0.01 0.05\n3 0.3530564775 -0.314386271 -0.0912393411 0.998875003867628 0.0386231001495384 0.0275133201065311 -0.0254582222287542 -0.0527284026611121 0.998284325467328 -0.0400075689013603 0.997861699679693 0.0516858079452819 0.030000000076373\n0.349065783320438";
+        let mut s = Session::new();
+        restore_text(&mut s, "curv1", "DrawTrSurf_Curve", CURVE);
+        restore_text(&mut s, "surf1", "DrawTrSurf_Surface", SURFACE);
+        call(
+            &mut s,
+            crate::project::project,
+            &["result", "curv1", "surf1"],
+        );
+        let l = length_of(&mut s, "result");
+        assert!(
+            (l - 3.1415926535897993).abs() < 3.1415926535897993 * 0.01,
+            "A3 length {l}"
+        );
+    }
+
+    /// revsurf/A1 end to end: restore the BSpline basis, revolve it around
+    /// (1,0,0)+(0,0,1), svalue the axis-degenerate first row, mkface and
+    /// checkprops -s 13.8136 (the DRAWEXE mass).
+    #[test]
+    fn revsurf_a1_chain_matches_the_drawexe_mass() {
+        const BASE: &str = "7 0 0  5 6 2  -1 0 0  -0.6 6.21724893790088e-17 0.56  -0.0894736842105263 -5.55111512312578e-17 -0.5  0.473684210526316 -3.38910186464521e-17 -0.305263157894737  0.752631578947368 -1.92828209540159e-17 -0.173684210526316  1 0 0 \n -1 6 1 6";
+        let mut s = Session::new();
+        restore_text(&mut s, "base_revol", "DrawTrSurf_BSplineCurve", BASE);
+        call(
+            &mut s,
+            crate::surfaces::revsurf,
+            &["revolution1", "base_revol", "1", "0", "0", "0", "0", "1"],
+        );
+        // svalue revolution1 0.0 1.0 x y z dux duy duz dvx dvy dvz (the
+        // D1 row; the dump reads it back through the numeric table).
+        call(
+            &mut s,
+            crate::surfaces::svalue,
+            &[
+                "revolution1",
+                "0.0",
+                "1.0",
+                "x",
+                "y",
+                "z",
+                "dux",
+                "duy",
+                "duz",
+                "dvx",
+                "dvy",
+                "dvz",
+            ],
+        );
+        assert!(
+            (s.num("dvx").unwrap() - 0.61842105263158).abs() < 1e-9,
+            "dvx {:?}",
+            s.num("dvx")
+        );
+        // `dump revolution1` must carry the OCCT header and the axis.
+        let dump = crate::curves::dump(&mut s, &["revolution1".to_string()]).unwrap();
+        assert!(dump.contains("*********** Dump of revolution1 *************"));
+        assert!(dump.contains("SurfaceOfRevolution"));
+        call(&mut s, crate::surfaces::mkface, &["result", "revolution1"]);
+        let mass = crate::props::sprops(&mut s, &["result".to_string()]).unwrap();
+        let value = mass
+            .split("Mass : ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|text| text.parse::<f64>().ok())
+            .expect("the Mass line parses");
+        assert!((value - 13.8136).abs() < 13.8136 * 0.01, "mass {value}");
+    }
 }

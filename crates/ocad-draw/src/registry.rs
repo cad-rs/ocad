@@ -14,8 +14,11 @@ use crate::convert;
 use crate::curves;
 use crate::harness;
 use crate::polecurves;
+use crate::project;
 use crate::props;
+use crate::restore;
 use crate::session::Session;
+use crate::surfaces;
 use crate::transform;
 
 /// The OCCT Tcl-variable side effect a command's handler performs, which the
@@ -416,6 +419,37 @@ impl Registry {
                     name: "renamevar",
                     bind: Some(Bind::Rename),
                     handler: commands::renamevar,
+                },
+                // The restore/project slice: the GeomTools RLE reader
+                // (restore.rs), the pcurve projection (project.rs) and
+                // the surface carriers (surfaces.rs). Every constructor
+                // stores under a[1] -> bind = Arg (restore echoes its own
+                // name argument, so the prelude rebind matches OCCT's
+                // Draw::Set(aVarName, drawable)).
+                Command {
+                    name: "restore",
+                    bind: Some(Bind::Arg),
+                    handler: restore::restore,
+                },
+                Command {
+                    name: "project",
+                    bind: Some(Bind::Arg),
+                    handler: project::project,
+                },
+                Command {
+                    name: "revsurf",
+                    bind: Some(Bind::Arg),
+                    handler: surfaces::revsurf,
+                },
+                Command {
+                    name: "svalue",
+                    bind: None,
+                    handler: surfaces::svalue,
+                },
+                Command {
+                    name: "mkface",
+                    bind: Some(Bind::Arg),
+                    handler: surfaces::mkface,
                 },
                 // The BOPTest direct operations (BOPTest_BOPCommands.cxx
                 // L82-L92): the result shape goes to a[1], hence bind = Arg.

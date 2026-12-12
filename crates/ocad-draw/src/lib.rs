@@ -27,14 +27,17 @@ pub mod expr;
 pub mod harness;
 pub mod polecurves;
 pub mod prelude;
+pub mod project;
 pub mod props;
 pub mod protocol;
 pub mod registry;
+pub mod restore;
 pub mod runner;
 pub mod server;
 pub mod session;
 pub mod suite_boolean;
 pub mod suite_geometry;
+pub mod surfaces;
 pub mod transform;
 
 pub use registry::Registry;

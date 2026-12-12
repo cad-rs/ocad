@@ -397,3 +397,73 @@ IsSolutionReached 的 2Tol 窗; NewtonMinimum 的 NbConv<2 双收敛、×0.4 回
   拒绝路径回退到起点死循环; 三点式/两点式 MinimizeDirection 的分支选择
   (首挫 = 两点式插值, DescenteIter>1 = 三点式 Brent) 初版接反——两者均以
   OCCT 行号注释锁定。
+
+## 14. restore / project / revsurf 片 (2026-12-12, WP0.5)
+
+语料 project/A1-A8 + revsurf/A1 转绿 (geometry 213→222 passed, skip 19→10;
+剩余 skip = iso 的 plane 4 + law 4 + polygon2d 1 + 2dproj 1, 恰为后续两片)。
+
+### RLE 读取器 (restore.rs)
+
+- 参照: brestore (Draw_VariableCommands.cxx L134-L181), 头字串分发
+  (Draw_Drawable3D.cxx factory map), GeomTools_CurveSet L822-L887
+  (kind 7 BSpline = `rational periodic degree nbPoles nbKnots` + 极点×3
+  (+w) + knot/mult 对; kind 8 Trimmed = `u1 u2` + 递归基曲线, sense=true),
+  GeomTools_SurfaceSet L873-L1139 (kind 10 RectangularTrimmed = uv 窗 +
+  递归基面; kind 2/3 圆柱/圆锥 = Ax3(12 实数) + R(+Ang))。
+- **Ax3 的 YReverse 语义照抄** (L879-L882): `AY.DotCross(A, AX) = AY.(A×AX)
+  < 0` 时 y_dir 翻转——pro5075/pro5102/pro5103 三个文件均带反向票, 参数化
+  框架刻意"左手"; 对拍锚 = DRAWEXE 投影 pcurve 首极点 (1.6674, 1.58e-5)。
+- 尾部 `0\n\n` 是 save 的 legacy footer, 读 body 后即停 (OCCT 同)。
+- 圆锥映射: OCCT Geom_ConicalSurface apex = Loc − (R/tan A)·Dir (Ax3 位置
+  在参考圆上); ocad Cone 以 apex 锚定, v = 顶点上方高度。ElSLib 对拍
+  (ConeValue/ConeParameters) 进 restore.rs 单测。
+
+### project 命令 (project.rs) — 刻意分歧, 压缩近似层
+
+- OCCT 对解析面上的非解析曲线: 解析投影器拒绝 (ProjLib_Cylinder/Cone 只认
+  Line/Circle) → ProjLib_ComputeApprox: ElSLib::Parameters 逐点精确投影 +
+  Function_SetUVBounds 缝合行走 (Δ±2π 连续化) + Approx_FitAndDivide2d
+  Bezier 分段拟合 → Convert 转拼接 BSpline → BSplCLib::Reparametrize 回 3D
+  参数域。A1 实测产物 = Trimmed(0,4){BSpline deg8 100 极点 15 结点}。
+- **ocad 保留前两级, 替换拟合级**: 同样的精确解析采样 + 缝合行走, 拟合改
+  NURBS Book A9.1 全局三次插值 (513 均匀采样)。理由: (a) 语料验收只有
+  checklength 1% 相对容差, 插值长度相对差 ~2e-5; (b) FitAndDivide2d +
+  Convert_CompBezier + AppParCurves 机器量与该片不成比例; (c) A9.1 是
+  有出处的标准算法, 平均结点向量 (A9.2/A9.3), 参数化取均匀 3D 参数而非
+  A9.1 默认的弦长——投影 pcurve 的参数化本来就是 3D 曲线参数 (OCCT 自身
+  最终 Reparametrize 也归一到该域), 该分歧记于此。
+- A9.1 的 (n−2)×(n−2) 带状系统用稠密 GEPP 解 (参考为免主元 LU): 行数
+  ~500 的规模下一次 O(n³) 求解无感, 换实现换验收的复杂度不值。
+- 采样密度教训: 65 采样在 A1 起始段的密集 u 摆动区过冲 1.6% 超差,
+  513 采样后 ~2e-5; 密度是插值精度杠杆, 不是摆动跟随 (A9.1 系统规模
+  随之线性, 仍在毫秒级)。
+- A3 缝合形态: OCCT 起点取 2π (seam 保护), ocad 取 atan2 归一值再连续
+  行走——坐标相差常数 2πk, 2D 长度不变量成立; -v 校验距离经曲面周期性
+  亦一致。
+- 圆锥 v 约定: pcurve 的 v 用 ocad 圆锥自身参数 (顶点上方高度), 与 OCCT
+  (自参考圆起的斜距) 相差常数平移 + 1/cos A 的导数缩放; 语料长度贡献
+  < 0.3%, 且 self-consistent (svalue/-v 用同一参数化)。
+- -v 校验输出: 源码逐点打印 ` Parameter = U\tDistance = D` + Maximum 行
+  (occt_double_17); 8.0.2 二进制 -f 模式下 di 输出丢失属运行器差异,
+  交互模式实测有输出, ocad 按源码语义打印。
+
+### revsurf / svalue / mkface / 自然面面积
+
+- revsurf = Geom_SurfaceOfRevolution(GC, gp_Ax1) (GeomliteTest
+  algosurface L378-L414); u∈[0,2π], v=基曲线自身域。
+- **ocad-brep 新 Surface::Revolution 变体**: 基曲线 Curve3 + 轴 (点/向),
+  Rodrigues 旋转求值; DU = ω×(P−O), D2U = ω×DU, DV = R_u(T), D2UV = ω×DV
+  ——DRAWEXE 实测 (轴点处 DU=0 的奇异行) 与公式逐项吻合。
+- svalue = value (GeomliteTest L1169-L1239): **DU/DV 写出在 n>=22 分支
+  之外** (两臂共用, L1219-L1223)——初版错放 else 臂导致 revsurf/A1 的
+  `dval dovx+dvx` 读到未设变量; OCCT 参数下标 a[i] = ocad args[i-1]
+  (命令字剔除), 输出槽按 a 索引换算。n%3==2 的尾参 = 点名 (DrawPoint)。
+- mkface n==3 = BRepBuilderAPI_MakeFace(S, tol) 自然限制面 → ocad 单面
+  Body (无环)。面积 = ∬|Du×Dv| 高斯积分 (measure.rs 新自然边界臂),
+  math_GaussPointsMax=61 阶, u 向旋转不变 (精确), v 向端点 r→0 恰在
+  开区间外 (被积函数光滑)——13.8136 锚点相对差 < 1e-5。
+- corpus runner 环境: RunOptions 新增 data_path → CSF_TestDataPath
+  (locate_data_file BFS); corpus_case.rs 取 OCCT_DATA_DIR →
+  CSF_TestDataPath env → 本机数据集缺省
+  /Users/alex/works/opencascade-dataset-7.9.0 (is_dir 门, 环境事实)。

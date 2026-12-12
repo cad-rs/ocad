@@ -68,6 +68,8 @@ fn minimal_box_script_passes_through_real_checkcommands() {
         resources: None,
         tclsh: None,
         occt_resources: true,
+        // The pins use no data files.
+        data_path: None,
     })
     .expect("the driver runs");
     assert_eq!(
@@ -97,6 +99,8 @@ fn a_tcl_error_is_reported_as_a_nonzero_exit() {
         resources: None,
         tclsh: None,
         occt_resources: true,
+        // The pins use no data files.
+        data_path: None,
     })
     .expect("the driver runs");
     assert_eq!(report.code, 1, "stdout:\n{}", report.stdout);
