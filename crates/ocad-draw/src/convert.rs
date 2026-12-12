@@ -38,7 +38,57 @@ pub fn convert(session: &mut Session, args: &[String]) -> Result<String, String>
         session.set_curve2d(target, converted);
         return Ok(String::new());
     }
+    if let Some(v) = session.surface(source) {
+        let converted = surface_to_bspline(&v)?;
+        session.set_surface(
+            target,
+            crate::session::CarrierSurface {
+                surface: ocad_brep::Surface::Spline(converted),
+                window: None,
+            },
+        );
+        return Ok(String::new());
+    }
     Err("Syntax error".to_string())
+}
+
+/// GeomConvert::SurfaceToBSplineSurface over the carried kinds
+/// (GeomConvert_1.cxx L342-L436): the trimmed plane becomes the bilinear
+/// patch whose poles sit on the window corners (L410-L426); a stored
+/// B-spline passes through; the quadric conversions (rational periodic
+/// patches) follow with their slices.
+fn surface_to_bspline(
+    v: &crate::session::CarrierSurface,
+) -> Result<ocad_geom::BSplineSurface, String> {
+    match (&v.surface, v.window) {
+        (ocad_brep::Surface::Spline(s), _) => Ok(s.clone()),
+        (ocad_brep::Surface::Plane(p), Some((u1, u2, v1, v2))) => {
+            // L412-L416: the four window corners, pole (I, J) at U=I, V=J
+            // (ocad's grid stores row-major index = j * n_u + i).
+            let pole = |u: f64, vv: f64| {
+                nalgebra::Vector4::new(
+                    (p.point(u, vv)).x,
+                    (p.point(u, vv)).y,
+                    (p.point(u, vv)).z,
+                    1.0,
+                )
+            };
+            let controls = vec![pole(u1, v1), pole(u2, v1), pole(u1, v2), pole(u2, v2)];
+            ocad_geom::BSplineSurface::try_new(
+                1,
+                1,
+                vec![u1, u1, u2, u2],
+                vec![v1, v1, v2, v2],
+                controls,
+            )
+            .map_err(|e| format!("convert: {e}"))
+        }
+        (ocad_brep::Surface::Plane(_), None) => {
+            // L353-L358: an infinite (unwindowed) surface is refused.
+            Err("convert: infinite surface".to_string())
+        }
+        _ => Err("convert: this surface kind is not carried yet".to_string()),
+    }
 }
 
 /// The trailing parameterisation word (an unrecognized word keeps the OCCT

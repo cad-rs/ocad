@@ -791,6 +791,43 @@ fn homogeneous_at(
     h
 }
 
+/// Homogeneous derivative of the collapse of `controls` at `t` over the
+/// window `k` (the A1.7 subtable on the p-1 basis — the same construction
+/// [`BSplineCurve::derivative`] runs, factored for the tensor-product
+/// evaluations).
+fn derivative_at(
+    degree: usize,
+    knots: &[f64],
+    controls: &[Vector4<f64>],
+    t: f64,
+    k: usize,
+) -> Vector4<f64> {
+    let sub = basis_funs(degree - 1, knots, t, k);
+    let p = degree as f64;
+    let mut d_weights = vec![0.0; degree + 1];
+    for j in 0..=degree {
+        let i = k - degree + j;
+        let denom_left = knots[i + degree] - knots[i];
+        let term_left = if denom_left > 0.0 && j >= 1 {
+            sub[j - 1] / denom_left
+        } else {
+            0.0
+        };
+        let denom_right = knots[i + degree + 1] - knots[i + 1];
+        let term_right = if denom_right > 0.0 && j < degree {
+            sub[j] / denom_right
+        } else {
+            0.0
+        };
+        d_weights[j] = p * (term_left - term_right);
+    }
+    let mut d = Vector4::zeros();
+    for (j, &dn) in d_weights.iter().enumerate() {
+        d += dn * homogeneous(&controls[k - degree + j]);
+    }
+    d
+}
+
 /// A clamped tensor-product B-spline surface; controls form an `n_u * n_v`
 /// grid in row-major order (`index = j * n_u + i`).
 #[derive(Debug, Clone, PartialEq)]
@@ -854,6 +891,36 @@ impl BSplineSurface {
         &self.controls
     }
 
+    /// Degree of the polynomial pieces along U.
+    pub fn degree_u(&self) -> usize {
+        self.degree_u
+    }
+
+    /// Degree of the polynomial pieces along V.
+    pub fn degree_v(&self) -> usize {
+        self.degree_v
+    }
+
+    /// Pole count along U.
+    pub fn n_u(&self) -> usize {
+        self.n_u
+    }
+
+    /// Pole count along V.
+    pub fn n_v(&self) -> usize {
+        self.n_v
+    }
+
+    /// The full U knot vector, clamped ends included.
+    pub fn knots_u(&self) -> &[f64] {
+        &self.knots_u
+    }
+
+    /// The full V knot vector, clamped ends included.
+    pub fn knots_v(&self) -> &[f64] {
+        &self.knots_v
+    }
+
     /// Valid `(u, v)` domain.
     pub fn domain(&self) -> ((f64, f64), (f64, f64)) {
         (
@@ -878,6 +945,192 @@ impl BSplineSurface {
         let kv = span(&self.knots_v, self.n_v, self.degree_v, v);
         let h = homogeneous_at(self.degree_v, &self.knots_v, &row, v, kv);
         Ok(Point3::new(h.x / h.w, h.y / h.w, h.z / h.w))
+    }
+
+    /// `dS/du` through the quotient rule on the tensor-product collapse:
+    /// the rows collapse with the u-derivative basis (the A1.7 subtable —
+    /// the same arm [`BSplineCurve::derivative`] runs), then the v
+    /// direction collapses with plain basis values.
+    pub fn u_derivative(&self, u: f64, v: f64) -> Result<Vector3<f64>, GeomError> {
+        let ((u0, u1), (v0, v1)) = self.domain();
+        if !(u0..=u1).contains(&u) || !(v0..=v1).contains(&v) {
+            return Err(GeomError::OutOfDomain);
+        }
+        let ku = span(&self.knots_u, self.n_u, self.degree_u, u);
+        let kv = span(&self.knots_v, self.n_v, self.degree_v, v);
+        let mut row = Vec::with_capacity(self.n_v);
+        for j in 0..self.n_v {
+            let cells = &self.controls[j * self.n_u..(j + 1) * self.n_u];
+            row.push(derivative_at(self.degree_u, &self.knots_u, cells, u, ku));
+        }
+        // The row entries carry the derivative IN HOMOGENEOUS form already
+        // (the w slot holds W_u): a plain basis sum, no further lift.
+        let values = basis_funs(self.degree_v, &self.knots_v, v, kv);
+        let mut a_u = Vector4::zeros();
+        for (offset, &b) in values.iter().enumerate() {
+            a_u += b * row[kv - self.degree_v + offset];
+        }
+        let a = self.homogeneous(u, v, ku, kv);
+        let s = a.xyz() / a.w;
+        Ok((a_u.xyz() - s * a_u.w) / a.w)
+    }
+
+    /// `dS/dv` — the transpose of [`BSplineSurface::u_derivative`].
+    pub fn v_derivative(&self, u: f64, v: f64) -> Result<Vector3<f64>, GeomError> {
+        let ((u0, u1), (v0, v1)) = self.domain();
+        if !(u0..=u1).contains(&u) || !(v0..=v1).contains(&v) {
+            return Err(GeomError::OutOfDomain);
+        }
+        let ku = span(&self.knots_u, self.n_u, self.degree_u, u);
+        let kv = span(&self.knots_v, self.n_v, self.degree_v, v);
+        let mut column = Vec::with_capacity(self.n_u);
+        for i in 0..self.n_u {
+            let cells: Vec<Vector4<f64>> = (0..self.n_v)
+                .map(|j| self.controls[j * self.n_u + i])
+                .collect();
+            column.push(derivative_at(self.degree_v, &self.knots_v, &cells, v, kv));
+        }
+        let values = basis_funs(self.degree_u, &self.knots_u, u, ku);
+        let mut a_v = Vector4::zeros();
+        for (offset, &b) in values.iter().enumerate() {
+            a_v += b * column[ku - self.degree_u + offset];
+        }
+        let a = self.homogeneous(u, v, ku, kv);
+        let s = a.xyz() / a.w;
+        Ok((a_v.xyz() - s * a_v.w) / a.w)
+    }
+
+    /// The exact iso curve at fixed `u = u0` (Geom_BSplineSurface::UIso):
+    /// the tensor product makes `S(u0, ·)` a B-spline whose poles are the
+    /// u-basis values weighting the pole columns — in homogeneous form, so
+    /// rational weights ride along exactly.
+    pub fn iso_curve_u(&self, u0: f64) -> Result<BSplineCurve, GeomError> {
+        let (u_dom, _) = self.domain();
+        if !(u_dom.0..=u_dom.1).contains(&u0) {
+            return Err(GeomError::OutOfDomain);
+        }
+        let ku = span(&self.knots_u, self.n_u, self.degree_u, u0);
+        let values = basis_funs(self.degree_u, &self.knots_u, u0, ku);
+        let mut poles = Vec::with_capacity(self.n_v);
+        for j in 0..self.n_v {
+            let mut h = Vector4::zeros();
+            for (offset, &b) in values.iter().enumerate() {
+                h += b * homogeneous(&self.controls[j * self.n_u + ku - self.degree_u + offset]);
+            }
+            poles.push(Vector4::new(h.x / h.w, h.y / h.w, h.z / h.w, h.w));
+        }
+        BSplineCurve::try_new(self.degree_u, self.knots_u.clone(), poles)
+    }
+
+    /// The exact iso curve at fixed `v = v0` (Geom_BSplineSurface::VIso).
+    pub fn iso_curve_v(&self, v0: f64) -> Result<BSplineCurve, GeomError> {
+        let (_, v_dom) = self.domain();
+        if !(v_dom.0..=v_dom.1).contains(&v0) {
+            return Err(GeomError::OutOfDomain);
+        }
+        let kv = span(&self.knots_v, self.n_v, self.degree_v, v0);
+        let values = basis_funs(self.degree_v, &self.knots_v, v0, kv);
+        let mut poles = Vec::with_capacity(self.n_u);
+        for i in 0..self.n_u {
+            let mut h = Vector4::zeros();
+            for (offset, &b) in values.iter().enumerate() {
+                h += b * homogeneous(&self.controls[(kv - self.degree_v + offset) * self.n_u + i]);
+            }
+            poles.push(Vector4::new(h.x / h.w, h.y / h.w, h.z / h.w, h.w));
+        }
+        BSplineCurve::try_new(self.degree_v, self.knots_v.clone(), poles)
+    }
+
+    /// OCCT `MovePole(row, col, dp)` (1-based; row indexes U, col V — the
+    /// DRAW `movep` convention): displace one pole by `dp`.
+    pub fn move_pole(&mut self, row: usize, col: usize, dp: Vector3<f64>) -> Result<(), GeomError> {
+        if row < 1 || row > self.n_u || col < 1 || col > self.n_v {
+            return Err(GeomError::OutOfDomain);
+        }
+        let at = (col - 1) * self.n_u + (row - 1);
+        let pole = &mut self.controls[at];
+        pole.x += dp.x;
+        pole.y += dp.y;
+        pole.z += dp.z;
+        Ok(())
+    }
+
+    /// Degree elevation in U (Geom_BSplineSurface::IncreaseDegree's U
+    /// arm): every v-row elevates as a curve; the rows share their knot
+    /// vector, so the elevated layout stays a consistent tensor product.
+    pub fn increase_degree_u(&mut self, new_degree: usize) -> Result<(), GeomError> {
+        if new_degree <= self.degree_u {
+            return Err(GeomError::DegreeTooSmall);
+        }
+        let input_knots = self.knots_u.clone();
+        let mut elevated = Vec::with_capacity(self.controls.len());
+        for j in 0..self.n_v {
+            let mut row = BSplineCurve::try_new(
+                self.degree_u,
+                input_knots.clone(),
+                self.controls[j * self.n_u..(j + 1) * self.n_u].to_vec(),
+            )?;
+            row.increase_degree(new_degree)?;
+            if j == 0 {
+                self.knots_u = row.knots().to_vec();
+            } else if row.knots() != self.knots_u.as_slice() {
+                // All rows start from the same knots, so this cannot
+                // trigger; guard the invariant instead of corrupting.
+                return Err(GeomError::InvalidKnots);
+            }
+            elevated.extend(row.controls().iter().copied());
+        }
+        self.controls = elevated;
+        self.degree_u = new_degree;
+        self.n_u = self.knots_u.len() - new_degree - 1;
+        Ok(())
+    }
+
+    /// Degree elevation in V (the [`BSplineSurface::increase_degree_u`]
+    /// transpose over the pole columns).
+    pub fn increase_degree_v(&mut self, new_degree: usize) -> Result<(), GeomError> {
+        if new_degree <= self.degree_v {
+            return Err(GeomError::DegreeTooSmall);
+        }
+        let input_knots = self.knots_v.clone();
+        let mut elevated = Vec::with_capacity(self.controls.len());
+        for i in 0..self.n_u {
+            let column: Vec<Vector4<f64>> = (0..self.n_v)
+                .map(|j| self.controls[j * self.n_u + i])
+                .collect();
+            let mut col_curve = BSplineCurve::try_new(self.degree_v, input_knots.clone(), column)?;
+            col_curve.increase_degree(new_degree)?;
+            if i == 0 {
+                self.knots_v = col_curve.knots().to_vec();
+            } else if col_curve.knots() != self.knots_v.as_slice() {
+                return Err(GeomError::InvalidKnots);
+            }
+            elevated.extend(col_curve.controls().iter().copied());
+        }
+        // The column loops produced v-major order; re-interleave to the
+        // row-major grid.
+        let new_n_v = elevated.len() / self.n_u;
+        let mut grid = Vec::with_capacity(elevated.len());
+        for j in 0..new_n_v {
+            for i in 0..self.n_u {
+                grid.push(elevated[i * new_n_v + j]);
+            }
+        }
+        self.controls = grid;
+        self.degree_v = new_degree;
+        self.n_v = new_n_v;
+        Ok(())
+    }
+
+    /// The homogeneous double collapse at `(u, v)` (the point, without the
+    /// domain re-check — callers validated the window).
+    fn homogeneous(&self, u: f64, v: f64, ku: usize, kv: usize) -> Vector4<f64> {
+        let mut row = Vec::with_capacity(self.n_v);
+        for j in 0..self.n_v {
+            let cells = &self.controls[j * self.n_u..(j + 1) * self.n_u];
+            row.push(homogeneous_at(self.degree_u, &self.knots_u, cells, u, ku));
+        }
+        homogeneous_at(self.degree_v, &self.knots_v, &row, v, kv)
     }
 
     /// The surface under a rigid transform: control positions move, weights
@@ -1396,6 +1649,120 @@ mod tests {
         let p = s.point(0.5, 0.5).unwrap();
         let distance = (p - Point3::new(1.0, 1.0, 0.5)).norm();
         assert!(distance < 1e-12, "{p:?}");
+    }
+
+    /// The iso of a tensor-product surface is exactly the pole collapse:
+    /// the u-iso at u=0.5 of the bilinear grid is the v-line through the
+    /// interpolated edge midpoints.
+    #[test]
+    fn iso_curves_collapse_the_poles_exactly() {
+        let controls = controls_xyz(&[
+            (0.0, 0.0, 0.0),
+            (2.0, 0.0, 0.0),
+            (0.0, 2.0, 1.0),
+            (2.0, 2.0, 1.0),
+        ]);
+        let s = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        let u_iso = s.iso_curve_u(0.5).unwrap();
+        assert_eq!(u_iso.degree(), 1);
+        for k in 0..=4 {
+            let v = k as f64 / 4.0;
+            let got = u_iso.point(v).unwrap();
+            let want = s.point(0.5, v).unwrap();
+            assert!((got - want).norm() < 1e-12, "v={v}: {got:?} vs {want:?}");
+        }
+        let v_iso = s.iso_curve_v(0.25).unwrap();
+        for k in 0..=4 {
+            let u = k as f64 / 4.0;
+            let got = v_iso.point(u).unwrap();
+            let want = s.point(u, 0.25).unwrap();
+            assert!((got - want).norm() < 1e-12, "u={u}: {got:?} vs {want:?}");
+        }
+    }
+
+    /// Surface derivatives against finite differences on the bulged patch
+    /// the corpus iso chain builds (pole (2,2) lifted in z).
+    #[test]
+    fn surface_derivatives_match_finite_differences() {
+        let controls = controls_xyz(&[
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (1.0, 1.0, 1.0),
+        ]);
+        let s = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        let h = 1e-7;
+        for k in 1..9 {
+            let (u, v) = (k as f64 / 10.0, (10 - k) as f64 / 10.0);
+            let du = s.u_derivative(u, v).unwrap();
+            let plus = s.point(u + h, v).unwrap();
+            let minus = s.point(u - h, v).unwrap();
+            let want = (plus - minus) / (2.0 * h);
+            assert!((du - want).norm() < 1e-4, "u={u} v={v}: {du:?} vs {want:?}");
+            let dv = s.v_derivative(u, v).unwrap();
+            let plus = s.point(u, v + h).unwrap();
+            let minus = s.point(u, v - h).unwrap();
+            let want = (plus - minus) / (2.0 * h);
+            assert!((dv - want).norm() < 1e-4, "u={u} v={v}: {dv:?} vs {want:?}");
+        }
+    }
+
+    /// Degree elevation on the corpus iso chain's patch: bilinear corners
+    /// elevated to 3x3 reproduce the DRAWEXE pole grid
+    /// ((i-1)/3, (j-1)/3, 0) with pole (2,2) lifted by movep.
+    #[test]
+    fn increase_degree_and_move_pole_reproduce_the_corpus_patch() {
+        let controls = controls_xyz(&[
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (1.0, 1.0, 0.0),
+        ]);
+        let mut s = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        s.increase_degree_u(3).unwrap();
+        s.increase_degree_v(3).unwrap();
+        s.move_pole(2, 2, Vector3::new(0.0, 0.0, 1.0)).unwrap();
+        assert_eq!((s.degree_u(), s.degree_v()), (3, 3));
+        assert_eq!((s.n_u(), s.n_v()), (4, 4));
+        assert_eq!(s.knots_u(), &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+        for i in 1..=4usize {
+            for j in 1..=4usize {
+                let pole = s.controls()[(j - 1) * 4 + (i - 1)];
+                let lift = if (i, j) == (2, 2) { 1.0 } else { 0.0 };
+                let want = [(i as f64 - 1.0) / 3.0, (j as f64 - 1.0) / 3.0, lift];
+                assert!(
+                    (pole.xyz() - nalgebra::Vector3::from(want)).norm() < 1e-12,
+                    "pole ({i},{j}): {pole:?} vs {want:?}"
+                );
+            }
+        }
+        // Out-of-range poles are refused.
+        assert!(s.move_pole(5, 1, Vector3::zeros()).is_err());
+        assert!(s.move_pole(1, 5, Vector3::zeros()).is_err());
+        // Degree reduction is refused.
+        let mut s2 = s.clone();
+        assert!(s2.increase_degree_u(2).is_err());
     }
 
     #[test]

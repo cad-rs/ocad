@@ -451,6 +451,45 @@ impl Registry {
                     bind: Some(Bind::Arg),
                     handler: surfaces::mkface,
                 },
+                // The iso-grid slice (GeomliteTest_SurfaceCommands.cxx):
+                // plane under a[1] -> Arg; the degree/pole edits mutate the
+                // stored carrier in place; nbiso is viewer state; the iso
+                // extracts store under a[1] -> Arg.
+                Command {
+                    name: "plane",
+                    bind: Some(Bind::Arg),
+                    handler: surfaces::plane,
+                },
+                Command {
+                    name: "incudeg",
+                    bind: None,
+                    handler: surfaces::incudeg,
+                },
+                Command {
+                    name: "incvdeg",
+                    bind: None,
+                    handler: surfaces::incvdeg,
+                },
+                Command {
+                    name: "movep",
+                    bind: None,
+                    handler: surfaces::movep,
+                },
+                Command {
+                    name: "nbiso",
+                    bind: None,
+                    handler: surfaces::nbiso,
+                },
+                Command {
+                    name: "uiso",
+                    bind: Some(Bind::Arg),
+                    handler: surfaces::uiso,
+                },
+                Command {
+                    name: "viso",
+                    bind: Some(Bind::Arg),
+                    handler: surfaces::viso,
+                },
                 // The BOPTest direct operations (BOPTest_BOPCommands.cxx
                 // L82-L92): the result shape goes to a[1], hence bind = Arg.
                 Command {

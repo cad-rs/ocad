@@ -407,6 +407,26 @@ pub fn translate(session: &mut Session, args: &[String]) -> Result<String, Strin
 pub fn trim(session: &mut Session, args: &[String]) -> Result<String, String> {
     let n = args.len() + 1;
     let name = &args[0];
+    // The surface arm runs FIRST (the OCCT handler tests GS before the
+    // curve handles): `trim name surf u1 u2 v1 v2 [usense vsense]` builds
+    // the Geom_RectangularTrimmedSurface window carrier.
+    if (n == 7 || n == 8) && session.surface(&args[1]).is_some() {
+        let u1 = real(session, &args[2])?;
+        let u2 = real(session, &args[3])?;
+        let v1 = real(session, &args[4])?;
+        let v2 = real(session, &args[5])?;
+        let (mut usense, mut vsense) = (true, true);
+        if n == 8 {
+            usense = real(session, &args[6])? != 0.0;
+            vsense = real(session, &args[7])? != 0.0;
+        }
+        let (u1, u2) = if usense { (u1, u2) } else { (u2, u1) };
+        let (v1, v2) = if vsense { (v1, v2) } else { (v2, v1) };
+        let mut carrier = session.surface(&args[1]).expect("checked above");
+        carrier.window = Some((u1, u2, v1, v2));
+        session.set_surface(name, carrier);
+        return Ok(String::new());
+    }
     match n {
         // The untrim form: the name must hold a trimmed carrier.
         3 => {
@@ -1802,6 +1822,22 @@ pub fn offset(session: &mut Session, args: &[String]) -> Result<String, String> 
                 distance: dist,
             })),
         );
+        return Ok(String::new());
+    }
+    // The surface arm sits behind the curve handles in the OCCT lookup
+    // order (offseting L1070-L1104): `offset name surface distance`.
+    if let Some(mut surf) = session.surface(basis) {
+        let basis_surface = match &surf.surface {
+            // An offset of a windowed carrier offsets the same surface;
+            // the window rides along (Geom_OffsetSurface Bounds = basis).
+            ocad_brep::Surface::Spline(s) => ocad_brep::Surface::Spline(s.clone()),
+            other => other.clone(),
+        };
+        surf.surface = ocad_brep::Surface::Offset(Box::new(ocad_brep::OffsetSurface {
+            basis: basis_surface,
+            distance: dist,
+        }));
+        session.set_surface(name, surf);
         return Ok(String::new());
     }
     if let Some(v) = session.carrier3(basis) {

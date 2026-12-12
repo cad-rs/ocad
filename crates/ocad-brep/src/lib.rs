@@ -209,6 +209,9 @@ pub enum Surface {
     Spline(BSplineSurface),
     /// Surface of revolution over a carried basis curve.
     Revolution(RevolutionSurface),
+    /// Offset surface over a carried basis surface (Geom_OffsetSurface):
+    /// every point moves `distance` along the basis normal.
+    Offset(Box<OffsetSurface>),
 }
 
 impl Surface {
@@ -220,7 +223,7 @@ impl Surface {
             Surface::Cone(s) => Some(ocad_geom::AnalyticSurface::Cone(s.clone())),
             Surface::Sphere(s) => Some(ocad_geom::AnalyticSurface::Sphere(s.clone())),
             Surface::Torus(s) => Some(ocad_geom::AnalyticSurface::Torus(s.clone())),
-            Surface::Spline(_) | Surface::Revolution(_) => None,
+            Surface::Spline(_) | Surface::Revolution(_) | Surface::Offset(_) => None,
         }
     }
 
@@ -234,6 +237,7 @@ impl Surface {
             Surface::Torus(s) => Surface::Torus(s.transformed(t)),
             Surface::Spline(s) => Surface::Spline(s.transformed(t)),
             Surface::Revolution(s) => Surface::Revolution(s.transformed(t)),
+            Surface::Offset(s) => Surface::Offset(Box::new(s.transformed(t))),
         }
     }
 
@@ -254,7 +258,8 @@ impl Surface {
             | Surface::Torus(_)
             | Surface::Spline(_)
             | Surface::Cone(_)
-            | Surface::Revolution(_) => Err(GeomError::Unsupported),
+            | Surface::Revolution(_)
+            | Surface::Offset(_) => Err(GeomError::Unsupported),
         }
     }
 
@@ -268,7 +273,79 @@ impl Surface {
             Surface::Torus(s) => Ok(s.point(u, v)),
             Surface::Spline(s) => s.point(u, v).map_err(|_| GeomError::Evaluation),
             Surface::Revolution(s) => s.point(u, v).map_err(|_| GeomError::Evaluation),
+            Surface::Offset(s) => s.point(u, v).map_err(|_| GeomError::Evaluation),
         }
+    }
+}
+
+/// An offset surface (Geom_OffsetSurface): the basis surface pushed by
+/// `distance` along its own parametrization normal (the normalized
+/// Du x Dv). The domain is the basis domain. Derivatives are not carried
+/// (the DRAW iso slice samples the offset positions); the iso commands
+/// evaluate through [`OffsetSurface::point`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffsetSurface {
+    pub basis: Surface,
+    pub distance: f64,
+}
+
+impl OffsetSurface {
+    /// Position at `(u, v)`: the basis point plus the offset along the
+    /// basis normal (Geom_OffsetSurfaceUtils' `P = B + d * N` shape).
+    pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+        let base = self.basis.point(u, v)?;
+        let (du, dv) = basis_derivatives(&self.basis, u, v)?;
+        let n = du.cross(&dv);
+        let len = n.norm();
+        if len <= 1e-12 {
+            // A degenerate basis normal leaves the offset undefined; the
+            // base point is the only honest answer (OCCT raises here).
+            return Ok(base);
+        }
+        Ok(base + n * (self.distance / len))
+    }
+
+    /// The basis point at `(u, v)` (the offset's own basis evaluation).
+    pub fn basis_point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+        self.basis.point(u, v)
+    }
+
+    /// The offset's domain: the basis domain.
+    pub fn domain(&self) -> Result<UvDomain, GeomError> {
+        match &self.basis {
+            Surface::Spline(s) => Ok(s.domain()),
+            _ => Err(GeomError::Unsupported),
+        }
+    }
+
+    /// The surface under a rigid transform: the basis moves as a surface,
+    /// the offset distance is scale-invariant under a rotation.
+    pub fn transformed(&self, t: &ocad_math::Rigid3) -> Self {
+        Self {
+            basis: self.basis.transformed(t),
+            distance: self.distance,
+        }
+    }
+}
+
+/// A `(u, v)` parameter window (the surface bounds shape).
+pub type UvDomain = ((f64, f64), (f64, f64));
+
+/// First derivatives of the carried basis kinds the offset slice needs
+/// (only the B-spline basis carries them — the corpus offset target is
+/// always a converted patch).
+fn basis_derivatives(
+    basis: &Surface,
+    u: f64,
+    v: f64,
+) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), GeomError> {
+    match basis {
+        Surface::Spline(s) => {
+            let du = s.u_derivative(u, v).map_err(|_| GeomError::Evaluation)?;
+            let dv = s.v_derivative(u, v).map_err(|_| GeomError::Evaluation)?;
+            Ok((du, dv))
+        }
+        _ => Err(GeomError::Unsupported),
     }
 }
 

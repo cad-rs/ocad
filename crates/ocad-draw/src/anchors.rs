@@ -750,4 +750,81 @@ mod corpus_anchors {
             .expect("the Mass line parses");
         assert!((value - 13.8136).abs() < 13.8136 * 0.01, "mass {value}");
     }
+
+    /// iso/A1-A4's own chain (the DRAWEXE pole dumps anchor every step):
+    /// plane -> trim [0,1]^2 -> convert (bilinear corners) -> incudeg/
+    /// incvdeg 3 (the (i-1)/3 tensor elevation) -> movep 2 2 (0,0,1) ->
+    /// nbiso (viewer) -> offset 0.3 -> viso 0.2 -> length
+    /// 1.3447354805936929 (1% bar; the true integral answers
+    /// 1.3447354548, DRAWEXE's AdvApprox 1.3447354806).
+    #[test]
+    fn iso_a1_chain_offset_viso_length() {
+        let mut s = Session::new();
+        call(&mut s, crate::surfaces::plane, &["p"]);
+        call(&mut s, crate::curves::trim, &["p", "p", "0", "1", "0", "1"]);
+        call(&mut s, crate::convert::convert, &["p", "p"]);
+        call(&mut s, crate::surfaces::incudeg, &["p", "3"]);
+        call(&mut s, crate::surfaces::incvdeg, &["p", "3"]);
+        // The DRAWEXE pole layout after the elevations: pole (i,j) at
+        // ((i-1)/3, (j-1)/3, 0).
+        let key = s.resolve_name("p");
+        let Some(crate::session::Var::Surface(carrier)) = s.vars.get(&key) else {
+            panic!("p must hold a surface");
+        };
+        let ocad_brep::Surface::Spline(patch) = &carrier.surface else {
+            panic!("p must hold a bspline surface");
+        };
+        assert_eq!((patch.degree_u(), patch.degree_v()), (3, 3));
+        assert_eq!(patch.n_u(), 4);
+        for i in 1..=4usize {
+            for j in 1..=4usize {
+                let pole = patch.controls()[(j - 1) * 4 + (i - 1)];
+                let want = [(i as f64 - 1.0) / 3.0, (j as f64 - 1.0) / 3.0, 0.0];
+                assert!(
+                    (pole.xyz() - nalgebra::Vector3::from(want)).norm() < 1e-12,
+                    "pole ({i},{j}): {pole:?}"
+                );
+            }
+        }
+        call(
+            &mut s,
+            crate::surfaces::movep,
+            &["p", "2", "2", "0", "0", "1"],
+        );
+        call(&mut s, crate::surfaces::nbiso, &["p", "20", "20"]);
+        call(&mut s, crate::curves::offset, &["offs1", "p", "0.3"]);
+        call(&mut s, crate::surfaces::viso, &["curv_v2", "offs1", "0.2"]);
+        call(&mut s, crate::commands::copy, &["curv_v2", "result"]);
+        let l = length_of(&mut s, "result");
+        assert!(
+            (l - 1.3447354805936929).abs() < 1.3447354805936929 * 0.01,
+            "iso length {l}"
+        );
+    }
+
+    /// iso/A2's u-arm: uiso 0.2 of the same offset surface has the same
+    /// length (the patch is symmetric under the u/v swap up to the bulged
+    /// pole, which sits at (2,2) — symmetric too).
+    #[test]
+    fn iso_a2_uiso_length_matches() {
+        let mut s = Session::new();
+        call(&mut s, crate::surfaces::plane, &["p"]);
+        call(&mut s, crate::curves::trim, &["p", "p", "0", "1", "0", "1"]);
+        call(&mut s, crate::convert::convert, &["p", "p"]);
+        call(&mut s, crate::surfaces::incudeg, &["p", "3"]);
+        call(&mut s, crate::surfaces::incvdeg, &["p", "3"]);
+        call(
+            &mut s,
+            crate::surfaces::movep,
+            &["p", "2", "2", "0", "0", "1"],
+        );
+        call(&mut s, crate::curves::offset, &["offs1", "p", "0.3"]);
+        call(&mut s, crate::surfaces::uiso, &["curv_u2", "offs1", "0.2"]);
+        call(&mut s, crate::commands::copy, &["curv_u2", "result"]);
+        let l = length_of(&mut s, "result");
+        assert!(
+            (l - 1.3447354805936929).abs() < 1.3447354805936929 * 0.01,
+            "uiso length {l}"
+        );
+    }
 }

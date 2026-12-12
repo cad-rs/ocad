@@ -149,6 +149,15 @@ impl CarrierSurface {
                 let (v0, v1) = s.v_domain();
                 (0.0, std::f64::consts::TAU, v0, v1)
             }
+            Surface::Offset(s) => match s.domain() {
+                Ok(((u0, u1), (v0, v1))) => (u0, u1, v0, v1),
+                Err(_) => (
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                ),
+            },
         }
     }
 
