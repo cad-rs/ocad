@@ -896,3 +896,24 @@ boolean simple 三网格首轮差异清单:
 第 2 级路线因此收窄为两件事: ① pcylinder 构造改参考形态(单墙面
 + 闭合圆边 + seam 边)——直接对齐 L8/J1 操作数与结果; ② rebuild
 墙带面整带保持 + G7 顶点余量排查。
+
+**第 2 级(闭合边支持)首轮尝试的发现(2026-12-13,未落地即回滚)**:
+pcylinder 改参考形态(单墙面 + 闭合圆边 + seam)本身直接可行
+(BodyBuilder 原生支持闭合边;测量层体积/面积对闭合边环**已经精确**,
+bodies 恒等测试即证),但布尔管线的 wire walk 在 turn 实例图上出现
+两类系统性死锁,首轮 turn 累计 + 回溯 DFS 方案不足:
+1. **合法伪环**:uv 实例图中"seam 往返"(同 EdgePiece 双向)与
+   "整墙外环"(借 u=−τ 镜像分支闭合)都与带区环一样满足闭合判定;
+   贪心/回溯按角度序选中它们后,要么退化环吞掉分区(z50 线漏用),
+   要么合法带环被外环抢先、覆盖不完。
+2. **分支定位需 wire 邻接**:闭合横线的 u 分支(0 或 ±τ)由环内
+   前驱决定,piece 级 sort 后邻接信息丢失,静态 turn 标注定错。
+**正确形态 = 参考实现的参数域 2D DCEL**(其 wire 分割即此):每
+EdgePiece 在面域有显式 2D 曲线(pcurve),seam 边两条(u=0/u=τ)、
+闭合圆边一条(从 seam 点整圈),节点 = 2D 坐标实例(天然区分分支,
+无需 vertex+turn),环 = 2D 图回路,每 2D 边恰用一次;3D 边在面
+wire 的使用数由 pcurve 数决定(seam 2、圆边 1)。落地 = 重写
+face_uv_pieces 的输出契约(pieces 带 2D 端点分支)+ walk 以 2D 点
+配对。离线复现数据(L8 cut 墙面 7-piece arrangement 与期望双带环)
+与工具链已备: `cargo xtask align-nbshapes`(L8/J1 目标 2V/3E/3W/3F)
++ wire_walk 离线 probe 单测模式。此为下一 session 的第 2 级主体。
