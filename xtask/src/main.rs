@@ -2,10 +2,16 @@
 //!
 //! Commands:
 //! - `layers`: verify the dependency-direction rules of docs/requirements.md (chapter 6).
-//! - `ci`: the pre-push gate — rustfmt check, clippy with warnings denied, layer check, tests.
+//! - `ci`: the pre-push gate — rustfmt check, clippy with warnings denied, layer check, tests,
+//!   the ocad-draw geometry grid.
+//! - `audit-step`: the OCCT DRAWEXE corpus audit driver.
+//!
+//! The DRAW test tool runs standalone as its own private crate
+//! (`cargo run -p ocad-draw -- ...`), not as an xtask subcommand: it grew a
+//! real option surface of its own (--resources/--tclsh/--filter), after
+//! rcad-draw's standalone-bin shape.
 
 mod audit_step;
-mod draw;
 
 use std::collections::BTreeMap;
 use std::process::{Command, ExitCode};
@@ -199,6 +205,13 @@ fn cmd_ci() -> Result<(), String> {
     )?;
     cmd_layers()?;
     run_step("test", &["test", "--workspace"])?;
+    // The ocad-draw geometry grid (the boolean grid stays red until the
+    // known pipeline defects land; it runs via `cargo run -p ocad-draw --
+    // boolean` by hand).
+    run_step(
+        "ocad-draw geometry",
+        &["run", "-q", "-p", "ocad-draw", "--", "geometry"],
+    )?;
     println!("ci gate passed");
     Ok(())
 }
@@ -212,12 +225,10 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             audit_step::run(&rest)
         }
-        Some("draw") => {
-            let rest: Vec<String> = std::env::args().skip(2).collect();
-            draw::run(&rest)
-        }
         _ => {
-            eprintln!("usage: cargo xtask <layers|ci|audit-step|draw>");
+            eprintln!(
+                "usage: cargo xtask <layers|ci|audit-step>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
+            );
             return ExitCode::from(2);
         }
     };

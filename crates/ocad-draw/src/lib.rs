@@ -1,3 +1,36 @@
-//! OCCT DRAW test compatibility layer (private; never published).
+//! The DRAW test-session runtime over the ocad kernel (ported from
+//! rcad-draw, whose architecture runs OCCT's original Tcl corpus
+//! unchanged).
 //!
-//! See docs/requirements.md for the responsibilities of this crate.
+//! ```text
+//! case.tcl --(tclsh, real Tcl)--> DrawResources/*.tcl (OCCT's own check procs)
+//!                                       |
+//!                              DRAW command frames (protocol.rs)
+//!                                       v
+//!                              ocad kernel / modeling
+//! ```
+//!
+//! The library side is everything the tests and the binary share: the frame
+//! codec (protocol), the Tcl prelude generator, the tclsh runner, the
+//! session name table, the command registry, and the two Rust-native
+//! suites (`geometry` / `boolean`). The binary (`main.rs`) is a thin CLI
+//! over `list-commands` / `run` / `geometry` / `boolean`.
+
+pub mod bodies;
+pub mod booleans;
+pub mod commands;
+pub mod expr;
+pub mod harness;
+pub mod prelude;
+pub mod props;
+pub mod protocol;
+pub mod registry;
+pub mod runner;
+pub mod server;
+pub mod session;
+pub mod suite_boolean;
+pub mod suite_geometry;
+pub mod transform;
+
+pub use registry::Registry;
+pub use runner::{RunOptions, RunReport, find_resources, run, run_captured};

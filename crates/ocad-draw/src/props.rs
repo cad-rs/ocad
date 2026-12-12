@@ -1,0 +1,311 @@
+//! DRAW global-property commands (`lprops` / `sprops` / `vprops`) and the
+//! `whatis` type line.
+//!
+//! Ported from:
+//!   * `props` — OCCT src/Draw/TKTopTest/BRepTest/BRepTest_GPropCommands.cxx
+//!     L37-L219 (one shared implementation; the command word selects the
+//!     family), over the exact analytic measurements of `ocad-topoalgo`
+//!     (`solid_volume` / `solid_area` / `solid_length`).
+//!   * `DBRep_DrawableShape::Whatis` — DBRep_DrawableShape.cxx L1135-L1170.
+//!
+//! Output is the Tcl RESULT, exactly as `di <<` does it, so
+//! `CheckCommands.tcl::checkprops` can regexp `Mass +: +([-0-9.+eE]+)` out
+//! of it.
+//!
+//! Deliberate divergence (recorded per AGENTS.md rule 6): the OCCT report's
+//! Center-of-gravity / Matrix-of-Inertia / Moments blocks need the first and
+//! second moment integrals, which ocad does not carry yet; the report stops
+//! after the Mass and relative-error lines. `checkprops` — the only corpus
+//! consumer — reads exactly those.
+
+use crate::bodies::t;
+use crate::session::{Session, draw_real, trim_zeros};
+
+// ---------------------------------------------------------------------------
+// OCCT ostream default float formatting (precision 6, defaultfloat)
+// ---------------------------------------------------------------------------
+
+/// Reproduces what `di << double` prints: libstdc++ `operator<<` with the
+/// default precision of 6 significant digits, fixed notation while the
+/// decimal exponent is in [-4, 6), scientific outside. Trailing zeros are
+/// dropped, so `785.398163` prints as `785.398` and `1234567` as
+/// `1.23457e+06`.
+pub fn occt_double(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".to_string();
+    }
+    if x.is_infinite() {
+        return if x < 0.0 { "-inf" } else { "inf" }.to_string();
+    }
+    if x == 0.0 {
+        return "0".to_string();
+    }
+    let exponent = x.abs().log10().floor();
+    if exponent < -4.0 || exponent >= 6.0 {
+        // C++ prints "1.23457e+06"; Rust's LowerExp gives "1.23457e6".
+        let text = format!("{x:.5e}");
+        let (mantissa, exp) = text.split_once('e').unwrap_or((text.as_str(), "0"));
+        let exp_value: i32 = exp.parse().unwrap_or(0);
+        let sign = if exp_value < 0 { '-' } else { '+' };
+        let magnitude = exp_value.unsigned_abs();
+        // Trailing zeros are dropped here too ("1.00000e-05" -> "1e-05").
+        return format!("{}e{sign}{magnitude:02}", trim_zeros(mantissa));
+    }
+    let decimals = (5 - exponent as i32).max(0) as usize;
+    let text = format!("{x:.decimals$}");
+    trim_zeros(&text)
+}
+
+/// `di << double` (Draw_Interpretor.cxx L437-L443): C `Sprintf("%.17g")` —
+/// SEVENTEEN significant digits, NOT the six-digit `%g` form.
+pub fn occt_double_17(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".to_string();
+    }
+    if x.is_infinite() {
+        return if x < 0.0 { "-inf" } else { "inf" }.to_string();
+    }
+    if x == 0.0 {
+        return "0".to_string();
+    }
+    let exponent = x.abs().log10().floor();
+    if exponent < -4.0 || exponent >= 17.0 {
+        // Rust's LowerExp matches C's normalized mantissa (one digit before
+        // the point); %g pads the exponent to at least two digits and drops
+        // trailing mantissa zeros.
+        let text = format!("{x:.16e}");
+        let (mantissa, exp) = text.split_once('e').unwrap_or((text.as_str(), "0"));
+        let exp_value: i32 = exp.parse().unwrap_or(0);
+        let sign = if exp_value < 0 { '-' } else { '+' };
+        let magnitude = exp_value.unsigned_abs();
+        return format!("{}e{sign}{magnitude:02}", trim_zeros(mantissa));
+    }
+    let decimals = (16 - exponent as i32).max(0) as usize;
+    trim_zeros(&format!("{x:.decimals$}"))
+}
+
+/// `std::setw(15)` — right-aligned in a 15-character field.
+fn w15(x: f64) -> String {
+    format!("{:>15}", occt_double(x))
+}
+
+// ---------------------------------------------------------------------------
+// props
+// ---------------------------------------------------------------------------
+
+pub fn vprops(session: &mut Session, args: &[String]) -> Result<String, String> {
+    props(session, "vprops", args)
+}
+
+pub fn sprops(session: &mut Session, args: &[String]) -> Result<String, String> {
+    props(session, "sprops", args)
+}
+
+pub fn lprops(session: &mut Session, args: &[String]) -> Result<String, String> {
+    props(session, "lprops", args)
+}
+
+/// `props` itself is OCCT's single implementation shared by `lprops`/`sprops`/
+/// `vprops` (BRepTest_GPropCommands.cxx L392-L405, one handler dispatched on
+/// `*a[0]`). The ocad families map onto the exact kernel measurements: volume
+/// by the divergence theorem, area by the loop uv sums, length by the
+/// occurrence caliber (the `-skip` caliber counts each edge once).
+fn props(session: &mut Session, family: &str, args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Err(format!(
+            "Use: {family} shape [epsilon] [c[losed]] [x y z] [-skip] [-full] [-tri]"
+        ));
+    }
+    let argv = args;
+
+    // L58-L75: the flag tails are stripped from the argument count first.
+    let mut n = argv.len();
+    if n >= 1 && argv[n - 1] == "-tri" {
+        // The triangulation driver has no ocad counterpart; the flag is
+        // accepted and ignored (the analytic integrals are exact already).
+        n -= 1;
+    }
+    let mut is_full_mode = false;
+    if n >= 1 && argv[n - 1] == "-full" {
+        is_full_mode = true;
+        n -= 1;
+    }
+    let mut skip_shared = false;
+    if n >= 1 && argv[n - 1] == "-skip" {
+        skip_shared = true;
+        n -= 1;
+    }
+
+    let Some(shape) = session.shape(&argv[0]) else {
+        // OCCT returns 0 (no output) for an unknown shape.
+        return Ok(String::new());
+    };
+
+    // L85-L96: `closed` when a[2] or a[3] starts with 'c'; epsilon when a[2]
+    // exists, is not that flag, and the count differs from the bare-x-y-z
+    // form. The closed filter belongs to the numerical drivers; the exact
+    // analytic measurement needs no epsilon and no only-closed switch.
+    let visible = &argv[..n];
+    let mut eps = 1.0f64;
+    let mut witheps = false;
+    if visible.len() > 1 && !visible[1].starts_with('c') && visible.len() != 4 {
+        eps = draw_real(session, &visible[1]).ok_or("syntax error in epsilon")?;
+        witheps = true;
+    }
+    // OCCT L101-104: epsilon below the angular precision is refused.
+    if witheps && eps.abs() < 1e-12 {
+        return Err("epsilon is too small".to_string());
+    }
+
+    let mass = measure(family, &shape, skip_shared)?;
+    let mut out = String::new();
+    if !is_full_mode {
+        out.push_str("\n\n");
+        out.push_str(&format!("Mass : {}\n\n", w15(mass)));
+        if witheps && family != "lprops" {
+            out.push_str(&format!(
+                "Relative error of mass computation : {}\n\n",
+                w15(eps)
+            ));
+        }
+    } else {
+        // L189-L208: `-full` prints full precision with no padding.
+        out.push_str(&format!("\n\nMass : {}\n\n", mass));
+        if witheps && family != "lprops" {
+            out.push_str(&format!("Relative error of mass computation : {}\n\n", eps));
+        }
+    }
+    Ok(out)
+}
+
+fn measure(family: &str, shape: &ocad_brep::Body, skip_shared: bool) -> Result<f64, String> {
+    let t = t();
+    let volume = ocad_topo::SolidId(0);
+    let value = match family {
+        "lprops" => {
+            if skip_shared {
+                ocad_topoalgo::solid_length_shared(shape, volume, &t)
+            } else {
+                ocad_topoalgo::solid_length(shape, volume, &t)
+            }
+        }
+        "sprops" => ocad_topoalgo::solid_area(shape, volume, &t),
+        _ => ocad_topoalgo::solid_volume(shape, volume, &t),
+    };
+    value.map_err(|e| format!("{e}"))
+}
+
+// ---------------------------------------------------------------------------
+// whatis — Draw_Drawable3D::Whatis over the drawable kinds
+// ---------------------------------------------------------------------------
+
+/// OCCT Tcl proc `whatis` (StandardCommands.tcl L160-L171) over the `dtyp`
+/// command: one `<name> is a <drawable Whatis text>\n` line per argument,
+/// the body being empty for a non-drawable (the exact form the `check*`
+/// guards regexp on).
+pub fn whatis(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Err("whatis: expected at least one variable name".to_string());
+    }
+    let mut out = String::new();
+    for name in args {
+        out.push_str(name);
+        out.push_str(" is a ");
+        out.push_str(&drawable_whatis_body(session, name));
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// The `Draw_Drawable3D::Whatis` text for one name (`""` when absent).
+fn drawable_whatis_body(session: &Session, name: &str) -> String {
+    // DBRep_DrawableShape::Whatis for a stored body. ocad bodies are solids
+    // with no per-shape flags, so the line stops after the orientation —
+    // the `checkprops` guard only needs the body to be non-empty.
+    if session.shape(name).is_some() {
+        return "shape SOLID FORWARD".to_string();
+    }
+    String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_float_formatting() {
+        assert_eq!(occt_double(0.0), "0");
+        assert_eq!(occt_double(1.0), "1");
+        assert_eq!(occt_double(-1.5), "-1.5");
+        assert_eq!(occt_double(785.3981633974483), "785.398");
+        assert_eq!(occt_double(3534.2914291880933), "3534.29");
+        assert_eq!(occt_double(1234567.0), "1.23457e+06");
+        assert_eq!(occt_double(0.0001), "0.0001");
+        assert_eq!(occt_double(0.00001), "1e-05");
+        assert_eq!(w15(785.398), "        785.398");
+    }
+
+    #[test]
+    fn whatis_reports_the_occt_type_line() {
+        let mut s = Session::new();
+        crate::commands::box_cmd(&mut s, &["b".into(), "1".into(), "2".into(), "3".into()])
+            .unwrap();
+        let text = whatis(&mut s, &["b".into()]).unwrap();
+        assert_eq!(text, "b is a shape SOLID FORWARD\n");
+        // A non-drawable keeps the Tcl proc's `<name> is a \n` line (the
+        // `check*` guards regexp on exactly that).
+        assert_eq!(
+            whatis(&mut s, &["nosuch".into()]).unwrap(),
+            "nosuch is a \n"
+        );
+    }
+
+    /// A 2x2x1 box: volume 4, surface 16, edge lengths 20 shared / 40 by
+    /// occurrence (four 2-edges, four 2-edges, four 1-edges); the `sprops`
+    /// Mass line carries the OCCT field padding.
+    #[test]
+    fn props_commands_report_the_mass_line() {
+        let mut s = Session::new();
+        crate::commands::box_cmd(&mut s, &["b".into(), "2".into(), "2".into(), "1".into()])
+            .unwrap();
+        let volume = vprops(&mut s, &["b".into()]).unwrap();
+        assert!(volume.contains(&format!("Mass : {}", w15(4.0))), "{volume}");
+        // checkprops's regexp `Mass +: +(...)` must resolve.
+        let area = sprops(&mut s, &["b".into(), "1.0e-4".into()]).unwrap();
+        assert!(area.contains(&format!("Mass : {}", w15(16.0))), "{area}");
+        assert!(
+            area.contains("Relative error of mass computation"),
+            "{area}"
+        );
+        let length = lprops(&mut s, &["b".into(), "-skip".into()]).unwrap();
+        assert!(
+            length.contains(&format!("Mass : {}", w15(20.0))),
+            "{length}"
+        );
+        let occurrences = lprops(&mut s, &["b".into()]).unwrap();
+        assert!(
+            occurrences.contains(&format!("Mass : {}", w15(40.0))),
+            "{occurrences}"
+        );
+    }
+
+    #[test]
+    fn unknown_shape_and_bad_epsilon() {
+        let mut s = Session::new();
+        // An unknown shape answers no output (return 0) before any epsilon
+        // check — OCCT's argument order.
+        assert_eq!(vprops(&mut s, &["nosuch".into()]).unwrap(), "");
+        assert_eq!(
+            vprops(&mut s, &["nosuch".into(), "1e-13".into()]).unwrap(),
+            ""
+        );
+        assert!(vprops(&mut s, &[]).is_err());
+        // A real shape with an epsilon below the angular precision errors.
+        crate::commands::box_cmd(&mut s, &["b".into(), "1".into(), "1".into(), "1".into()])
+            .unwrap();
+        assert_eq!(
+            vprops(&mut s, &["b".into(), "1e-13".into()]).unwrap_err(),
+            "epsilon is too small"
+        );
+    }
+}

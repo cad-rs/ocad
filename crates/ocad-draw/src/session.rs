@@ -1,0 +1,183 @@
+//! The DRAW session state: the name table and the kernel bodies behind it.
+//!
+//! OCCT keeps one global map from variable name to `TopoDS_Shape`
+//! (`DBRep::Set`/`DBRep::Get`), and every command combines shapes taken from
+//! that one context. An ocad [`Body`] is a whole closed solid, so the session
+//! holds the name -> body table plus the numeric-variable namespace `dset`
+//! populates, and nothing else. Shapes produced by a command are stored under
+//! their DRAW name; identity is the name itself, which is exactly what the
+//! corpus's `upvar`-mirrored lookups rely on.
+
+use std::collections::{HashMap, HashSet};
+
+use ocad_brep::Body;
+
+/// A DRAW variable. OCCT stores shapes (DBRep), reals (`dset`), plain text and
+/// geometric objects in one Tcl namespace backed by one drawable map; the ocad
+/// runtime carries the two kinds the command surface so far produces and keeps
+/// them apart the way the OCCT maps do — a shape lookup never sees a number.
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)] // the shape IS the session payload; boxing every clone costs more than the padding
+pub enum Var {
+    Shape(Body),
+    Num(f64),
+}
+
+/// `Draw::Get(name, double&)` — the numeric-variable half of the DRAW variable
+/// namespace (`Draw_Number`, set by `dset`).
+impl crate::expr::NumericVars for Session {
+    fn get(&mut self, name: &str) -> Option<f64> {
+        match self.vars.get(name) {
+            Some(Var::Num(v)) => Some(*v),
+            _ => None,
+        }
+    }
+}
+
+/// One DRAW numeric argument: `Draw::Atof` with the session as the variable
+/// namespace. Returns `None` when OCCT would set `Draw_ParseFailed`.
+pub fn draw_real(session: &mut Session, text: &str) -> Option<f64> {
+    let mut out = 0.0;
+    crate::expr::parse_real(text, session, &mut out).then_some(out)
+}
+
+/// The shared numeric-argument read of every command: OCCT `Draw::Atof`
+/// (Draw_VariableCommands.cxx L1230-1248) — the expression parser's PREFIX
+/// value is returned regardless of trailing garbage.
+pub fn real(session: &mut Session, text: &str) -> Result<f64, String> {
+    Ok(crate::expr::atof(text, session))
+}
+
+/// Three consecutive numeric arguments starting at `at` (`gp_Pnt`/`gp_Vec`).
+pub fn triple_at(session: &mut Session, args: &[String], at: usize) -> Result<[f64; 3], String> {
+    let mut xyz = [0.0f64; 3];
+    for (k, slot) in xyz.iter_mut().enumerate() {
+        *slot = real(session, &args[at + k])?;
+    }
+    Ok(xyz)
+}
+
+/// DRAW's `%g`-style real formatting shared by the props reports: trailing
+/// fractional zeros (and a bare decimal point) are trimmed, with `0` for an
+/// empty or `-` mantissa.
+pub fn trim_zeros(text: &str) -> String {
+    if text.contains('.') {
+        let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+        if trimmed.is_empty() || trimmed == "-" {
+            return "0".to_string();
+        }
+        return trimmed.to_string();
+    }
+    text.to_string()
+}
+
+pub struct Session {
+    pub vars: HashMap<String, Var>,
+    /// OCCT `Draw_Drawable3D::Protected` — the names `protect` marks
+    /// (Draw_VariableCommands.cxx L380-L397). `dset SCALE 100; protect SCALE`
+    /// in every corpus begin script relies on the mark.
+    pub protected: HashSet<String>,
+    /// Tcl `upvar` links mirrored from the interpreter (`local -> other`).
+    /// OCCT's `Draw::Get(name)` resolves the Tcl VARIABLE `name` before the
+    /// drawable lookup; the prelude's `upvar` wrapper forwards every link
+    /// here (protocol frame `A`).
+    pub aliases: HashMap<String, String>,
+    /// DRAW's cout channel: text a handler prints. The server drains it into
+    /// the reply's output line, which the Tcl prelude emits with
+    /// `puts -nonewline`.
+    pub out: String,
+}
+
+impl Session {
+    pub fn new() -> Self {
+        // A fresh DRAWEXE process starts with the elapsed-limit watcher
+        // disarmed; a cargo-borne corpus sweep hosts one session per case
+        // in one process, so a case's `cpulimit` must not kill the whole
+        // sweep after its session is gone (harness::disarm_elapsed_limit).
+        crate::harness::disarm_elapsed_limit();
+        let mut vars = HashMap::new();
+        // OCCT `Draw::Set` predefines these numeric variables at startup and
+        // marks every one of them PROTECTED (Draw_VariableCommands.cxx
+        // L1369-L1379); corpus scripts also use them in expressions
+        // (`atan2(1,2)*180/pi`).
+        vars.insert("pi".to_string(), Var::Num(std::f64::consts::PI));
+        vars.insert("pinf".to_string(), Var::Num(f64::MAX));
+        vars.insert("minf".to_string(), Var::Num(f64::MIN));
+        let mut protected = HashSet::new();
+        protected.insert("pi".to_string());
+        protected.insert("pinf".to_string());
+        protected.insert("minf".to_string());
+        Session {
+            vars,
+            protected,
+            aliases: HashMap::new(),
+            out: String::new(),
+        }
+    }
+
+    /// OCCT `Message::SendWarning() << ...` (the DRAW cout channel).
+    pub fn warn(&mut self, text: &str) {
+        self.out.push_str("Warning : ");
+        self.out.push_str(text);
+        self.out.push('\n');
+    }
+
+    /// Resolve a DRAW variable name through the mirrored `upvar` links —
+    /// OCCT `Draw::Get(name)` reads the Tcl VARIABLE `name`, so a link
+    /// `cc -> result` makes `cc` name the drawable stored under `result`.
+    /// Self/cyclic links stop immediately.
+    pub fn resolve_name(&self, name: &str) -> String {
+        let mut cur = name.to_string();
+        for _ in 0..16 {
+            match self.aliases.get(&cur) {
+                Some(next) if next != &cur => cur = next.clone(),
+                _ => break,
+            }
+        }
+        cur
+    }
+
+    /// OCCT `DBRep::Get(name)` with the default `theToComplain = false`: a
+    /// missing name or a non-shape variable is `IsNull()`, never an error.
+    pub fn shape(&self, name: &str) -> Option<Body> {
+        let key = self.resolve_name(name);
+        match self.vars.get(&key) {
+            Some(Var::Shape(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    /// OCCT `DBRep::Set(name, shape)` — record the body under the DRAW name.
+    pub fn set_shape(&mut self, name: &str, body: Body) {
+        self.vars.insert(name.to_string(), Var::Shape(body));
+    }
+
+    /// OCCT `Draw::Get(name, double&)` — numeric DRAW variable lookup.
+    pub fn num(&self, name: &str) -> Option<f64> {
+        match self.vars.get(name) {
+            Some(Var::Num(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn set_num(&mut self, name: &str, value: f64) {
+        self.vars.insert(name.to_string(), Var::Num(value));
+    }
+
+    /// OCCT `Draw::Set(name, null)` (the removal path): drop the table entry
+    /// for `name` unless protected (the `tracevar` callback refuses the
+    /// unset of a protected drawable, L754-L778). Returns whether the name
+    /// was present and removable.
+    pub fn erase_var(&mut self, name: &str) -> bool {
+        if self.protected.contains(name) {
+            return false;
+        }
+        self.vars.remove(name).is_some()
+    }
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self::new()
+    }
+}

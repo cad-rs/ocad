@@ -4,6 +4,21 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "OCCT DRAW test compatibility layer (private; never published)."
+description = "The DRAW test-session runtime over the ocad kernel (private; never published)."
 
 publish = false
+
+[dependencies]
+ocad-modeling = { path = "../ocad-modeling" }
+ocad-topoalgo = { path = "../ocad-topoalgo" }
+ocad-build = { path = "../ocad-build" }
+ocad-brep = { path = "../ocad-brep" }
+ocad-geom = { path = "../ocad-geom" }
+ocad-topo = { path = "../ocad-topo" }
+ocad-math = { path = "../ocad-math" }
+nalgebra.workspace = true
+
+[dev-dependencies]
+# The corpus classifier reads OCCT's own `parse.rules` (Perl-flavoured
+# regexps); dev-only, the runtime itself stays dependency-free of it.
+regex = "1"

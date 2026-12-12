@@ -10,9 +10,9 @@
 //! sampling — which is what makes the boolean spike's volume identities
 //! checkable to machine precision.
 
-use ocad_brep::{Body, Surface};
+use ocad_brep::{Body, Curve3, Surface};
 use ocad_math::Tolerances;
-use ocad_topo::{FaceUse, SolidId};
+use ocad_topo::{EdgeUse, FaceUse, SolidId};
 
 use crate::domain::{DomainError, loop_uv_signed_area, planar_loop_area_along};
 
@@ -79,6 +79,96 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
 pub fn solid_volume(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, MeasureError> {
     let faces = body.solid_faces(solid).map_err(|_| MeasureError::Missing)?;
     faces.iter().map(|use_| face_volume(body, use_, t)).sum()
+}
+
+/// Exact unsigned area of one face: planes sum their loops' signed uv
+/// areas (holes enter negative), cylinder walls scale the same sum by the
+/// radius (`dA = R du dv`). The absolute value makes the result
+/// orientation-independent: loops are anchored to the face's outward
+/// normal, which is anti-parallel to the parametrization on `sense=false`
+/// faces.
+pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, MeasureError> {
+    let geometry = body.face(use_.face).map_err(|_| MeasureError::Missing)?;
+    let loops = body
+        .topo()
+        .face_loops(use_.face)
+        .ok_or(MeasureError::Missing)?;
+    let mut uv_area = 0.0;
+    for loop_index in 0..loops.len() {
+        uv_area += loop_uv_signed_area(body, use_.face, loop_index).map_err(domain_map)?;
+    }
+    match &geometry.surface {
+        Surface::Plane(_) => Ok(uv_area.abs()),
+        Surface::Cylinder(s) => Ok(s.radius() * uv_area.abs()),
+        _ => Err(MeasureError::Unsupported),
+    }
+}
+
+/// Exact boundary area of one solid (the `sprops` mass).
+pub fn solid_area(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, MeasureError> {
+    let faces = body.solid_faces(solid).map_err(|_| MeasureError::Missing)?;
+    faces.iter().map(|use_| face_area(body, use_, t)).sum()
+}
+
+/// Exact total length of the solid's edge occurrences (the `lprops` mass):
+/// every loop use counts its edge's parametrized traversal, so an edge
+/// shared by two faces counts twice, matching the reference's occurrence
+/// caliber. The `skip_shared` caliber (each edge once) is
+/// [`solid_length_shared`].
+pub fn solid_length(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, MeasureError> {
+    let faces = body.solid_faces(solid).map_err(|_| MeasureError::Missing)?;
+    let mut total = 0.0;
+    for use_ in faces {
+        let loops = body
+            .topo()
+            .face_loops(use_.face)
+            .ok_or(MeasureError::Missing)?;
+        for loop_ in loops {
+            for edge_use in &loop_.uses {
+                total += edge_traversal_length(body, edge_use)?;
+            }
+        }
+    }
+    let _ = t;
+    Ok(total)
+}
+
+/// [`solid_length`] with each distinct edge counted once (`lprops -skip`).
+pub fn solid_length_shared(
+    body: &Body,
+    solid: SolidId,
+    _t: &Tolerances,
+) -> Result<f64, MeasureError> {
+    let faces = body.solid_faces(solid).map_err(|_| MeasureError::Missing)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0.0;
+    for use_ in faces {
+        let loops = body
+            .topo()
+            .face_loops(use_.face)
+            .ok_or(MeasureError::Missing)?;
+        for loop_ in loops {
+            for edge_use in &loop_.uses {
+                if seen.insert(edge_use.edge) {
+                    total += edge_traversal_length(body, edge_use)?;
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Parametrized traversal length of one edge use: the range span for
+/// lines (arc-length parameters), `R * |sweep|` for circles (angle
+/// parameters).
+fn edge_traversal_length(body: &Body, use_: &EdgeUse) -> Result<f64, MeasureError> {
+    let geometry = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+    let (t0, t1) = geometry.range;
+    match &geometry.curve {
+        Curve3::Line(_) => Ok((t1 - t0).abs()),
+        Curve3::Circle(c) => Ok(c.radius() * (t1 - t0).abs()),
+        Curve3::Spline(_) => Err(MeasureError::Unsupported),
+    }
 }
 
 #[cfg(test)]
@@ -318,5 +408,31 @@ mod tests {
         // Face-geometry sanity for the helpers above.
         let edge: &EdgeGeometry = body.edge(seam).unwrap();
         assert_eq!(edge.range, (0.0, h));
+
+        // Area and length identities on the same body: lateral wall
+        // 2*pi*r*h plus TWO caps of pi*r^2 each; the two latitude circles
+        // plus the seam ruling, occurrence-counted (the seam is used
+        // twice: up and down the wall loop).
+        let area = solid_area(&body, solid, &tols()).unwrap();
+        let expected_area = std::f64::consts::TAU * r * h + 2.0 * std::f64::consts::PI * r * r;
+        assert!(
+            (area - expected_area).abs() < 1e-9,
+            "area {area} vs {expected_area}"
+        );
+        let length = solid_length(&body, solid, &tols()).unwrap();
+        // Occurrence caliber: each latitude circle serves its wall loop AND
+        // its cap loop (2 uses x TAU*r per circle), the seam ruling runs up
+        // and down the wall loop (2 uses x h).
+        let expected_length = 2.0 * 2.0 * (std::f64::consts::TAU * r) + 2.0 * h;
+        assert!(
+            (length - expected_length).abs() < 1e-9,
+            "length {length} vs {expected_length}"
+        );
+        let shared = solid_length_shared(&body, solid, &tols()).unwrap();
+        let expected_shared = 2.0 * (std::f64::consts::TAU * r) + h;
+        assert!(
+            (shared - expected_shared).abs() < 1e-9,
+            "shared length {shared} vs {expected_shared}"
+        );
     }
 }

@@ -1,35 +1,28 @@
-//! ocad-draw: the boolean test driver (WP0.5), after OCCT's
-//! `tests/boolean/{bcut,bfuse,bcommon}_simple` pacing and rcad-draw's
-//! batch0-minimal/batch1-primitives order — two-primitive combinations
-//! first, each case closed by an exact analytic volume identity, one
-//! truth-table row per case.
+//! Primitive `Body` construction over `ocad-build` (moved here from the old
+//! xtask draw driver): the two shapes the boolean grid and the geometry grid
+//! are built from.
 //!
-//! Usage: `cargo xtask draw [--filter NAME]`. Exits non-zero when any case
-//! fails, so the grid is CI-able. Set `OCAD_TRACE=solid` to attribute a
-//! volume mismatch to its faces.
+//! Construction notes carried from the bring-up (do not regress):
+//! the box's six outward labels must agree with the corner loops (the
+//! dynamic `sense` below), and the cylinder keeps the STEP form — two
+//! seam-split half walls plus two full-circle caps whose rings REUSE the
+//! walls' half arcs. Equal-coordinate coplanar bases trigger
+//! DegenerateContact, so placements avoid them.
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_build::BodyBuilder;
 use ocad_geom::{Circle3, Line3, Plane};
 use ocad_math::Tolerances;
-use ocad_topo::{EdgeUse, FaceUse, Loop, SolidId};
+use ocad_topo::{EdgeUse, FaceUse, Loop};
 
-type Case = (
-    &'static str,
-    ocad_modeling::BoolOp,
-    fn() -> Body,
-    fn() -> Body,
-    f64,
-);
-
-fn t() -> Tolerances {
+pub fn t() -> Tolerances {
     Tolerances::spike()
 }
 
 /// Axis-aligned box `lo..hi`, loops CCW around each outward normal
 /// (sense true everywhere).
-fn box_body(lo: [f64; 3], hi: [f64; 3]) -> Body {
+pub fn box_body(lo: [f64; 3], hi: [f64; 3]) -> Body {
     let t = t();
     let corners = [
         [lo[0], lo[1], lo[2]],
@@ -176,7 +169,7 @@ fn plane_from(order: [usize; 4], corners: &[[f64; 3]]) -> Plane {
 
 /// A vertical cylinder `r` at `(cx, cy)` spanning `z0..z1`, built the way
 /// STEP loads one: two seam-split half walls plus two full-circle caps.
-fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
+pub fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
     let t = t();
     let mut b = BodyBuilder::new();
     let a0 = b.add_vertex(Point3::new(cx + r, cy, z0));
@@ -303,15 +296,19 @@ fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
         );
     }
     // The cap loops share the walls' half arcs (the loaded form), so
-    // wall and cap use each arc once per direction.
+    // wall and cap use each arc once per direction. The bottom cap faces
+    // -z: its loop runs clockwise around the (X, Y) frame direction so the
+    // winding agrees with the outward normal (the `sense=false` fact) —
+    // measurement's divergence sums assume loops wound around the outward
+    // normal, and an offset cap plane otherwise flips its volume share.
     let cap0 = vec![
         EdgeUse {
-            edge: ab1,
-            forward: true,
+            edge: ab2,
+            forward: false,
         },
         EdgeUse {
-            edge: ab2,
-            forward: true,
+            edge: ab1,
+            forward: false,
         },
     ];
     let cap1 = vec![
@@ -374,183 +371,4 @@ fn finish(mut b: BodyBuilder, faces: Vec<ocad_topo::FaceId>) -> Body {
         .unwrap();
     b.add_solid(shell).unwrap();
     b.build()
-}
-
-fn box4() -> Body {
-    box_body([0.0, 0.0, 0.0], [4.0, 2.0, 2.0])
-}
-
-fn tool_through() -> Body {
-    box_body([1.0, 0.5, 1.0], [3.0, 2.5, 3.0])
-}
-
-fn drill() -> Body {
-    cylinder_body(2.0, 1.0, 0.5, -1.0, 3.0)
-}
-
-fn slab_drill() -> Body {
-    cylinder_body(2.0, 1.0, 0.5, 1.0, 3.0)
-}
-
-fn rod() -> Body {
-    cylinder_body(0.0, 0.0, 1.0, 0.0, 2.0)
-}
-
-fn slicer() -> Body {
-    box_body([0.5, -3.0, -1.0], [3.0, 3.0, 3.0])
-}
-
-fn far_rod() -> Body {
-    cylinder_body(0.0, 0.0, 1.0, 3.0, 5.0)
-}
-
-fn box4x4() -> Body {
-    box_body([0.0, 0.0, 0.0], [4.0, 4.0, 4.0])
-}
-
-/// (name, op, a, b, exact result volume)
-fn cases() -> Vec<Case> {
-    use ocad_modeling::BoolOp::*;
-    let seg = |d: f64| d.acos() - d * (1.0 - d * d).sqrt();
-    vec![
-        (
-            "box_cut_box",
-            Cut,
-            box4 as fn() -> Body,
-            tool_through as fn() -> Body,
-            16.0 - 3.0,
-        ),
-        ("box_fuse_box", Fuse, box4, tool_through, 16.0 + 8.0 - 3.0),
-        ("box_common_box", Common, box4, tool_through, 3.0),
-        (
-            "box_cut_cyl_through",
-            Cut,
-            box4,
-            drill,
-            8.0 - std::f64::consts::PI * 0.25 * 2.0,
-        ),
-        (
-            "box_common_cyl_through",
-            Common,
-            box4,
-            drill,
-            std::f64::consts::PI * 0.25 * 2.0,
-        ),
-        (
-            "box_fuse_cyl_through",
-            Fuse,
-            box4,
-            drill,
-            8.0 + std::f64::consts::PI - std::f64::consts::PI * 0.25 * 2.0,
-        ),
-        (
-            "cyl_cut_box_segment",
-            Cut,
-            rod,
-            slicer,
-            std::f64::consts::PI * 2.0 - seg(0.5) * 2.0,
-        ),
-        (
-            "box_common_cyl_inside",
-            Common,
-            box4x4 as fn() -> Body,
-            slab_drill,
-            std::f64::consts::PI * 0.25 * 2.0,
-        ),
-        (
-            "box_fuse_cyl_inside",
-            Fuse,
-            box4x4 as fn() -> Body,
-            slab_drill,
-            64.0,
-        ),
-        (
-            "box_cut_cyl_inside",
-            Cut,
-            box4x4 as fn() -> Body,
-            slab_drill,
-            64.0 - std::f64::consts::PI * 0.25 * 2.0,
-        ),
-        (
-            "cyl_fuse_cyl_disjoint",
-            Fuse,
-            rod,
-            far_rod,
-            std::f64::consts::PI * 2.0 + std::f64::consts::PI * 2.0,
-        ),
-        (
-            "cyl_cut_cyl_disjoint",
-            Cut,
-            rod,
-            far_rod,
-            std::f64::consts::PI * 2.0,
-        ),
-    ]
-}
-
-pub fn run(args: &[String]) -> Result<(), String> {
-    let filter = args
-        .iter()
-        .position(|a| a == "--filter")
-        .and_then(|i| args.get(i + 1));
-    let t = t();
-    let mut pass = 0usize;
-    let mut failed = 0usize;
-    println!(
-        "{:<24} {:>7} {:>14} {:>14} {:>10}  status",
-        "case", "op", "expected", "actual", "rel err"
-    );
-    for (name, op, a, b, expected) in cases() {
-        if let Some(f) = filter {
-            if !name.contains(f.as_str()) {
-                continue;
-            }
-        }
-        let (a, b) = (a(), b());
-        let op_name = match op {
-            ocad_modeling::BoolOp::Fuse => "fuse",
-            ocad_modeling::BoolOp::Cut => "cut",
-            ocad_modeling::BoolOp::Common => "common",
-        };
-        match ocad_modeling::boolean(op, &a, &b, &t) {
-            Ok(result) => {
-                let actual =
-                    ocad_topoalgo::solid_volume(&result, SolidId(0), &t).unwrap_or(f64::NAN);
-                let err = (actual - expected).abs() / expected.abs().max(1.0);
-                let analytic = (0..result.topo().len_faces()).all(|i| {
-                    matches!(
-                        result
-                            .face(ocad_topo::FaceId(i as u32))
-                            .expect("face")
-                            .surface,
-                        Surface::Plane(_) | Surface::Cylinder(_)
-                    )
-                });
-                let ok = err < 1e-6 && analytic;
-                if ok {
-                    pass += 1;
-                } else {
-                    failed += 1;
-                }
-                println!(
-                    "{name:<24} {op_name:>7} {expected:>14.6} {actual:>14.6} {err:>10.2e}  {}{}",
-                    if ok { "PASS" } else { "FAIL" },
-                    if analytic { "" } else { " (non-analytic face)" }
-                );
-            }
-            Err(e) => {
-                failed += 1;
-                println!(
-                    "{name:<24} {op_name:>7} {expected:>14.6} {:>14} {:>10}  FAIL ({e})",
-                    "-", "-"
-                );
-            }
-        }
-    }
-    println!("{pass} passed, {failed} failed");
-    if failed == 0 {
-        Ok(())
-    } else {
-        Err(format!("{failed} boolean cases failed"))
-    }
 }

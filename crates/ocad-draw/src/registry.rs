@@ -1,0 +1,253 @@
+//! The DRAW command table.
+//!
+//! One entry per OCCT `theCommands.Add(...)` registration the ocad kernel
+//! can back today; `bind` mirrors the `DBRep::Set(a[k], ...)` the OCCT
+//! handler performs, so the prelude can reproduce the Tcl variable side
+//! effect that every downstream command and every `check*` proc relies on
+//! (`upvar ${shape} ${shape}` in CheckCommands.tcl L218). Later command
+//! families append here per the corpus slice that needs them.
+
+use crate::booleans;
+use crate::commands;
+use crate::harness;
+use crate::props;
+use crate::session::Session;
+use crate::transform;
+
+/// The OCCT Tcl-variable side effect a command's handler performs, which the
+/// prelude reproduces (`Draw::Set` -> `Tcl_SetVar(name, name, 0)` at
+/// Draw_VariableCommands.cxx L836-846, every DRAW variable being a
+/// same-named Tcl global).
+#[derive(Debug, Clone, Copy)]
+pub enum Bind {
+    /// The single-carrier form (`DrawTrSurf::Set(a[1], ...)`, the result
+    /// stored under the first argument's name — the OCCT `a[1]` IS ocad's
+    /// `args[0]`, the command word excluded).
+    Arg,
+}
+
+pub struct Command {
+    pub name: &'static str,
+    /// The OCCT Tcl-variable side effect the prelude must mirror.
+    pub bind: Option<Bind>,
+    pub handler: fn(&mut Session, &[String]) -> Result<String, String>,
+}
+
+pub struct Registry {
+    commands: Vec<Command>,
+}
+
+/// Visualization / environment command names accepted as no-ops (the
+/// rcad-draw batch whitelist): the corpus `checkview` legs reach these
+/// through OCCT's own StandardViews.tcl procs, which the runner sources.
+/// Every word only drives the viewer; none has its RESULT captured in the
+/// corpus slices so far, so a no-op never invents a verdict.
+const NOOP_COMMANDS: &[&str] = &[
+    "smallview",
+    "checkview",
+    "don",
+    "normals",
+    "fitview",
+    "disp",
+    "vdrawtext",
+    "pload",
+    "vselect",
+    "color",
+    "hcolor",
+    "pr",
+    "pl",
+    "pd",
+    "pu",
+    "md",
+    "mu",
+    "2dpl",
+    "2dpd",
+    "2dpr",
+    "2dpu",
+    "2dmu",
+    "2dmd",
+    "fu",
+    "fd",
+    "grid",
+    "focal",
+    "dtext",
+    "dptv",
+    "ptv",
+    "dflush",
+    "dfont",
+    "repaint",
+    "dmode",
+    // The display/dump halves of `checkview -display ... -path ...`: real
+    // viewer commands in OCCT, display-only for the ocad runtime.
+    "display",
+    "xwd",
+    "vdump",
+    "vinit",
+    "vclear",
+    "vdisplay",
+    "vfit",
+    "fit",
+    "2dfit",
+    "zoom",
+    "2dzoom",
+    "erase",
+    "clear",
+    "2dclear",
+    "donly",
+    "dall",
+];
+
+impl Registry {
+    /// The command surface of the first corpus slice (construction, census,
+    /// props, rigid transforms, direct booleans). Batch 0 delivered `box` +
+    /// `nbshapes`; the boolean families landed with the two-box pins.
+    pub fn batch0() -> Self {
+        Registry {
+            commands: vec![
+                Command {
+                    name: "box",
+                    bind: Some(Bind::Arg),
+                    handler: commands::box_cmd,
+                },
+                Command {
+                    name: "nbshapes",
+                    bind: None,
+                    handler: commands::nbshapes,
+                },
+                Command {
+                    name: "isdraw",
+                    bind: None,
+                    handler: commands::isdraw,
+                },
+                Command {
+                    name: "dset",
+                    bind: Some(Bind::Arg),
+                    handler: commands::dset,
+                },
+                Command {
+                    name: "dval",
+                    bind: None,
+                    handler: commands::dval,
+                },
+                Command {
+                    name: "protect",
+                    bind: None,
+                    handler: commands::protect,
+                },
+                Command {
+                    name: "isprot",
+                    bind: None,
+                    handler: commands::isprot,
+                },
+                Command {
+                    name: "whatis",
+                    bind: None,
+                    handler: props::whatis,
+                },
+                Command {
+                    name: "vprops",
+                    bind: None,
+                    handler: props::vprops,
+                },
+                Command {
+                    name: "sprops",
+                    bind: None,
+                    handler: props::sprops,
+                },
+                Command {
+                    name: "lprops",
+                    bind: None,
+                    handler: props::lprops,
+                },
+                // The harness command the corpus `<group>/begin` scripts arm
+                // (Draw_BasicCommands.cxx). `dchrono`/`dlog`/`decho`/`meminfo`
+                // follow with the corpus slices that reference them.
+                Command {
+                    name: "cpulimit",
+                    bind: None,
+                    handler: harness::cpulimit,
+                },
+                Command {
+                    name: "ttranslate",
+                    bind: None,
+                    handler: transform::ttranslate,
+                },
+                Command {
+                    name: "trotate",
+                    bind: None,
+                    handler: transform::trotate,
+                },
+                // The BOPTest direct operations (BOPTest_BOPCommands.cxx
+                // L82-L92): the result shape goes to a[1], hence bind = Arg.
+                Command {
+                    name: "bcommon",
+                    bind: Some(Bind::Arg),
+                    handler: booleans::bcommon,
+                },
+                Command {
+                    name: "bfuse",
+                    bind: Some(Bind::Arg),
+                    handler: booleans::bfuse,
+                },
+                Command {
+                    name: "bcut",
+                    bind: Some(Bind::Arg),
+                    handler: booleans::bcut,
+                },
+            ]
+            .into_iter()
+            // The visualization / environment whitelist: registered no-ops
+            // so a corpus case's display calls do not abort the run.
+            .chain(NOOP_COMMANDS.iter().map(|name| Command {
+                name,
+                bind: None,
+                handler: commands::noop,
+            }))
+            .collect(),
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Command> {
+        self.commands.iter().find(|c| c.name == name)
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.commands.iter().map(|c| c.name)
+    }
+
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slice_commands_are_registered() {
+        let reg = Registry::batch0();
+        for name in [
+            "box",
+            "nbshapes",
+            "bfuse",
+            "bcut",
+            "bcommon",
+            "vprops",
+            "sprops",
+            "lprops",
+            "ttranslate",
+            "trotate",
+            "dset",
+            "dval",
+            "isdraw",
+            "whatis",
+            "protect",
+        ] {
+            assert!(reg.get(name).is_some(), "{name}");
+        }
+        // The display whitelist is present as no-ops.
+        assert!(reg.get("smallview").is_some());
+        assert!(reg.get("xwd").is_some());
+    }
+}
