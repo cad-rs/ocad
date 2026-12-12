@@ -366,3 +366,34 @@ math_TrigonometricEquationFunction); rcad 参照 = rcad-allo geomalgo/gcc_ana
   error (会中断脚本, 与 OCCT return 1 行为不符)。solutions 文本 (circle:
   tanN_i, qualifiers: … + tangent points) 是 Tcl 命令结果, 与 DRAWEXE
   逐字符同构, 17 位实数格式沿用 props::occt_double_17。
+
+## 13. TKMath 极值层 (2026-12-12, WP0.5)
+
+`cargo xtask ci` 全绿后的 ocad-math 新增 (restore/project 与 2dproj 的前置):
+`math_DirectPolynomialRoots`/`math_TrigonometricFunctionRoots` 之外, 落地
+math_BrentMinimum / math_NewtonMinimum / math_GaussSingleIntegration /
+math_FunctionSetRoot + GaussPoints 表。对齐方式 = **OCCT 自带 GTests 作
+数据锚** (GTests/math_{BrentMinimum,FunctionSetRoot,NewtonMinimum}_Test.cxx
+的期望值逐条搬进随库单测: 二次→(2.0, 1.0)@1e-8、四次→(1.0, 2.0)@1e-4、
+cos→(π,−1)、LinearSystem2D→(2,1)、单变量→±2、超定→(2,1)@1e-3、三变量
+(线性)→(2,2,2)、带界求解仍达内点), 迭代语义 1:1 (Brent 的 CGOLD/ZEPS 与
+IsSolutionReached 的 2Tol 窗; NewtonMinimum 的 NbConv<2 双收敛、×0.4 回溯、
+λmin<CTol 时的 CTol+0.1|λmin| 移位; FunctionSetRoot 的 1/4 域步长钳、
+λ×1.7 下降、Save[] 准二次加速、停滞双翻转 = Done)。
+
+- **去 OCCT 味**: 1-based math_Vector → nalgebra DVector/DMatrix; Done 旗标
+  + 访问器 → Option<Solution>; math_Gauss/math_SVD/math_GaussLeastSquare →
+  nalgebra LU/SVD (min-norm 最小二乘); math_Jacobi → SymmetricEigen;
+  math_Function 的 out-param + bool → Option 返回 + FnMut blanket impl。
+- **OCCT 死存储照抄** (逐处注释): ambda2/save/sort/change_direction 的
+  "written-never-read" 以 `let _` / `#[allow(unused_assignments)]` 保形。
+- **GaussPoints 表** (math.cxx Point/Weight 962 项) 程序化提取成
+  gauss_points.rs, 字面量保真 → 数值 bit 兼容; 布局 = 1-based 哑元 +
+  各阶半表拼接, gauss_points()/gauss_weights() 复刻对称填充。
+- **FunctionSetRoot 边界支路**: 带约束方向搜索 (自由坐标子问题重组) 与
+  边界行走循环 (L1095-L1268) 已移植; 起点 (0,0) 恰在下界的 GTest 带界
+  案例作为锚。
+- **教训 (调试踩坑)**: descent 循环里 `let sol_save = ...` 遮蔽外层导致
+  拒绝路径回退到起点死循环; 三点式/两点式 MinimizeDirection 的分支选择
+  (首挫 = 两点式插值, DescenteIter>1 = 三点式 Brent) 初版接反——两者均以
+  OCCT 行号注释锁定。

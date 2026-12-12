@@ -8,9 +8,15 @@
 //!
 //! See docs/requirements.md for the responsibilities of this crate.
 
+pub mod brent_minimum;
 pub mod deterministic;
 pub mod direct_polynomial_roots;
+pub mod function_set_root;
+pub mod functions;
+pub mod gauss_integration;
+pub mod gauss_points;
 pub mod interval;
+pub mod newton_minimum;
 pub mod predicates;
 pub mod tolerance;
 pub mod transform;
