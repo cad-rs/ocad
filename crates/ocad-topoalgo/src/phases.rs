@@ -1158,8 +1158,118 @@ fn intersect_segments(
             parts
         }
         (Curve3::Circle(a), Curve3::Circle(b)) => intersect_circle_circle(a, r1, tol1, b, r2, tol2),
+        (Curve3::Spline(a), Curve3::Spline(b)) => {
+            // Converted carriers: degree-one splines are their analytic
+            // lines verbatim (poles at the endpoints, knots at the trim
+            // parameters), so the closed-form line arms still hold;
+            // rational pairs run the general crossing primitive.
+            match (linear_of(a, r1), linear_of(b, r2)) {
+                (Some(l1), Some(l2)) => intersect_line_line(&l1, r1, tol1, &l2, r2, tol2),
+                (Some(l), None) => match b.degree() {
+                    2 => intersect_spline_rational_line(b, r2, tol2, &l, r1, tol1),
+                    _ => Vec::new(),
+                },
+                (None, Some(l)) => match a.degree() {
+                    2 => intersect_spline_rational_line(a, r1, tol1, &l, r2, tol2),
+                    _ => Vec::new(),
+                },
+                (None, None) => {
+                    let tol = tol1 + tol2;
+                    let crossings = ocad_geom::project::curves_crossings(a, r1, b, r2, tol);
+                    crossings
+                        .iter()
+                        .map(|&(t1, t2)| {
+                            let tangent1 = a.derivative(t1).unwrap_or(Vector3::x());
+                            let tangent2 = b.derivative(t2).unwrap_or(Vector3::x());
+                            let angle = tangent1.angle(&tangent2);
+                            let dt1 = capped_window(
+                                compute_int_range(tol1, tol2, angle),
+                                &Curve3::Spline(a.clone()),
+                                tol,
+                            );
+                            let dt2 = capped_window(
+                                compute_int_range(tol2, tol1, angle),
+                                &Curve3::Spline(b.clone()),
+                                tol,
+                            );
+                            CommonPrt {
+                                kind: PrtKind::Point,
+                                r1: (t1 - dt1, t1 + dt1),
+                                r2: (t2 - dt2, t2 + dt2),
+                                t1,
+                                t2,
+                                mix_line_range: None,
+                            }
+                        })
+                        .collect()
+                }
+            }
+        }
         _ => Vec::new(),
     }
+}
+
+/// The line a degree-one spline carries verbatim: poles at the
+/// endpoints, knot domain equal to the edge range (arc-length
+/// parameterization preserved by the conversion).
+fn linear_of(spline: &ocad_geom::BSplineCurve, range: (f64, f64)) -> Option<Line3> {
+    if spline.degree() != 1 || spline.controls().len() != 2 {
+        return None;
+    }
+    let p0 = spline.controls()[0];
+    let p1 = spline.controls()[1];
+    let a = Point3::new(p0.x / p0.w, p0.y / p0.w, p0.z / p0.w);
+    let b = Point3::new(p1.x / p1.w, p1.y / p1.w, p1.z / p1.w);
+    let unit = (b - a).normalize();
+    // Shift the anchor so `line.point(t)` reproduces the spline pole at
+    // every parameter of the carried range (the conversion preserves
+    // the arc-length parameterization, so the pole at parameter t sits
+    // at `a + (t - range.0) * unit`).
+    let anchor = a - unit * range.0;
+    Line3::try_new(anchor, unit).ok()
+}
+
+/// Rational-spline × line crossings: the line arm from the spline side,
+/// with the input order matching `(spline, line)` - the crossing
+/// parameters come back in the caller's role order.
+fn intersect_spline_rational_line(
+    spline: &ocad_geom::BSplineCurve,
+    rs: (f64, f64),
+    tols: f64,
+    line: &Line3,
+    rl: (f64, f64),
+    toll: f64,
+) -> Vec<CommonPrt> {
+    // Reuse the closed-form line arm by evaluating the spline's rational
+    // representation as an equivalent analytic carrier is not available
+    // here; run the general crossing primitive against the line's
+    // pole-borne linear carrier instead.
+    let mut parts = Vec::new();
+    let tol = tols + toll;
+    let crossings = ocad_geom::project::curves_crossings(spline, rs, line, rl, tol);
+    for &(t1, t2) in &crossings {
+        let tangent1 = spline.derivative(t1).unwrap_or(Vector3::x());
+        let angle = tangent1.angle(&line.derivative());
+        let dt1 = capped_window(
+            compute_int_range(tols, toll, angle),
+            &Curve3::Spline(spline.clone()),
+            tol,
+        );
+        let dt2 = capped_window(
+            compute_int_range(toll, tols, angle),
+            &Curve3::Line(line.clone()),
+            tol,
+        );
+        parts.push(CommonPrt {
+            kind: PrtKind::Point,
+            r1: (t1 - dt1, t1 + dt1),
+            r2: (t2 - dt2, t2 + dt2),
+            t1,
+            t2,
+            mix_line_range: None,
+        });
+    }
+    parts
 }
 
 /// Line/line (the reference's closed-form line arm): collinear overlap or

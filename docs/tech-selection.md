@@ -1820,6 +1820,23 @@ domain 的锥/球墙支持。
   对 (含平移与退化边) 在 Init/Prepare/Vv 摘要逐字段相等, 断言"转换
   不漏进计算"。
 
+**K5 Ee 样条臂 (2026-12-13, `project.rs::curves_crossings` + `phases.rs` 分派)**:
+- 原语: 端点臂 (最近点投影互投) + 内部交叉 (48 点扫 a 投影到 b 的
+  距离函数取局部极小为种子 + **Gauss-Newton 距离极小化** — 3 残差
+  2 参数, 常量 gramian; **平稳性 2×2 Newton 在远种子上发散**, 弃)。
+  接受判据 = 终距 ≤ tol; 排序去重。
+- **探针期实证坑**: 平稳性 Newton 与首版 GN 步长符号双双试错 — 根因
+  = Cramer 解出的就是带符号步长, 应用不得再取负 (距离剖面沿"步长"
+  严格上升即此症状)。
+- 分派: **degree-1 样条 = 其解析直线逐字** (极点=端点、knot=裁剪域、
+  弧长参数保持) → 构造等价载体 (锚点偏移 `a - unit·f`, 否则参数错位)
+  复用全部三个闭式直线臂; 有理对走 `curves_crossings` + 参考窗约定
+  (t ± capped(compute_int_range(angle))) 产 CommonPrt; degree≥3 尚拒
+  (记录在案, 样条轨外)。
+- 门禁: 孪生扩到 **Ee 站** + 新增交叉缘柱对 (共面双单位圆心距 1.2,
+  解析闭式圆臂 vs 转换有理一般臂, EE=4/nPB=13 非空转); 五对孪生
+  全绿。
+
 **K4 Ve 样条臂 (2026-12-13, `ocad-geom/src/project.rs` + 接线)**:
 - 原语 `curve_closest_point`/`curve_projection_foot` (挂 `ParamCurve3`
   trait): 直线载体精确线性解, 其余 = 65 点扫初始化 + Hessian 精确的

@@ -58,12 +58,23 @@ fn converted_spheres_match_their_twin_through_vv() {
     assert_twin_matches(&a, &b);
 }
 
+/// Crossing rims: two unit cylinders whose bottom rims (coplanar,
+/// centers 1.2 apart) cross twice - the edge/edge station runs the
+/// converted rational storages through the general crossing primitive
+/// against the analytic twins' closed-form circle arm.
+#[test]
+fn converted_crossing_rim_cylinders_match_their_twin_through_ee() {
+    let a = prim::cylinder_solid(1.0, 2.0).unwrap();
+    let b = translate(&prim::cylinder_solid(1.0, 2.0).unwrap(), [1.2, 0.0, 0.0]);
+    assert_twin_matches(&a, &b);
+}
+
 /// The gate: at Init, Prepare and Vv the two engines' summaries are
 /// equal bit for bit.
 fn assert_twin_matches(a: &ocad_brep::Body, b: &ocad_brep::Body) {
     let a_spline = nurbs_convert_body(a, &Tolerances::spike()).unwrap();
     let b_spline = nurbs_convert_body(b, &Tolerances::spike()).unwrap();
-    for phase in [Phase::Init, Phase::Prepare, Phase::Vv, Phase::Ve] {
+    for phase in [Phase::Init, Phase::Prepare, Phase::Vv, Phase::Ve, Phase::Ee] {
         let mut analytic = SplitEngine::load(a, b, TOL).unwrap();
         analytic.stop_after = Some(phase);
         let analytic_report = analytic.run().unwrap();

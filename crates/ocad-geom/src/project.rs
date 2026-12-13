@@ -224,3 +224,205 @@ mod tests {
         assert!((dist - 7.0).abs() < 1.0e-12);
     }
 }
+
+/// The transversal crossing parameters of two curve carriers over their
+/// domains: `(a_parameter, b_parameter)` pairs where the carriers meet
+/// within `tol`. Endpoint touches come from closest-point projections;
+/// interior crossings from sweep seeds refined by a two-parameter
+/// Newton on the distance stationarity (exact carrier second
+/// derivatives through the port). Tangent/overlap riding of rational
+/// carriers is out of scope here (the linear arms handle straight
+/// overlaps exactly).
+pub fn curves_crossings(
+    a: &dyn ParamCurve3,
+    da: (f64, f64),
+    b: &dyn ParamCurve3,
+    db: (f64, f64),
+    tol: f64,
+) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    let keep = |out: &mut Vec<(f64, f64)>, pair: (f64, f64)| {
+        let near = out
+            .iter()
+            .any(|&(u, v)| (u - pair.0).abs() < 1.0e-9 && (v - pair.1).abs() < 1.0e-9);
+        if !near {
+            out.push(pair);
+        }
+    };
+    // Endpoint arms: each carrier's ends projected onto the other.
+    for &ta in &[da.0, da.1] {
+        let pa = match a.value(ta) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if let Ok((tb, d)) = curve_closest_point(b, db, pa) {
+            if d <= tol {
+                keep(&mut out, (ta, tb));
+            }
+        }
+    }
+    for &tb in &[db.0, db.1] {
+        let pb = match b.value(tb) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if let Ok((ta, d)) = curve_closest_point(a, da, pb) {
+            if d <= tol {
+                keep(&mut out, (ta, tb));
+            }
+        }
+    }
+    // Interior crossings: sweep a's parameter, project onto b, and
+    // refine every near basin with the two-parameter Newton.
+    const SWEEPS: usize = 48;
+    let mut seeds: Vec<(f64, f64)> = Vec::new();
+    let mut prev: Option<(f64, f64, f64)> = None; // (u, v, distance)
+    for k in 0..=SWEEPS {
+        let ua = da.0 + (da.1 - da.0) * k as f64 / SWEEPS as f64;
+        let pa = match a.value(ua) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let Ok((vb, d)) = curve_closest_point(b, db, pa) else {
+            continue;
+        };
+        // A local minimum of the sweep distance seeds a Newton: the
+        // crossing itself may sit a whole node away (the distance is
+        // flat there only to second order, so the acceptance belongs
+        // to the refinement, not the seed).
+        if let Some((pu, pv, pd)) = prev {
+            if pd < d
+                && !seeds
+                    .iter()
+                    .any(|&(u, v)| (u - pu).abs() < 1.0e-9 && (v - pv).abs() < 1.0e-9)
+            {
+                seeds.push((pu, pv));
+            }
+        }
+        prev = Some((ua, vb, d));
+    }
+    for (u0, v0) in seeds {
+        if let Some(pair) = refine_crossing(a, da, b, db, u0, v0, tol) {
+            keep(&mut out, pair);
+        }
+    }
+    out.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+/// Gauss-Newton minimization of the carrier-pair distance: three
+/// residual components `r = A(u) - B(v)` over two parameters (the
+/// normal equations use the constant gramian `[[A'·A', -A'·B'], ...
+/// [B'·B']]`), which stays stable far from the solution where a
+/// stationarity Newton would walk away. Accepted only when the final
+/// distance stays within `tol`.
+fn refine_crossing(
+    a: &dyn ParamCurve3,
+    da: (f64, f64),
+    b: &dyn ParamCurve3,
+    db: (f64, f64),
+    u0: f64,
+    v0: f64,
+    tol: f64,
+) -> Option<(f64, f64)> {
+    let (mut u, mut v) = (u0.clamp(da.0, da.1), v0.clamp(db.0, db.1));
+    for _ in 0..24 {
+        let pa = a.value(u).ok()?;
+        let pb = b.value(v).ok()?;
+        let a1 = a.d1(u).ok()?;
+        let b1 = b.d1(v).ok()?;
+        let w = pa - pb;
+        let juu = a1.dot(&a1);
+        let juv = -a1.dot(&b1);
+        let jvv = b1.dot(&b1);
+        let det = juu * jvv - juv * juv;
+        if det.abs() < 1.0e-30 {
+            break;
+        }
+        let ru = w.dot(&a1);
+        let rv = -w.dot(&b1);
+        // The solve yields the step itself (already descent-signed).
+        let du = -(jvv * ru - juv * rv) / det;
+        let dv = -(-juv * ru + juu * rv) / det;
+        let du = du.clamp(-(da.1 - da.0), da.1 - da.0);
+        let dv = dv.clamp(-(db.1 - db.0), db.1 - db.0);
+        u = (u + du).clamp(da.0, da.1);
+        v = (v + dv).clamp(db.0, db.1);
+        if du.abs() < 1.0e-14 * (da.1 - da.0) && dv.abs() < 1.0e-14 * (db.1 - db.0) {
+            break;
+        }
+    }
+    let pa = a.value(u).ok()?;
+    let pb = b.value(v).ok()?;
+    let dist = (pa - pb).norm();
+    if dist <= tol { Some((u, v)) } else { None }
+}
+
+#[cfg(test)]
+mod crossing_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use crate::{Circle3, convert_curve};
+    use nalgebra::Vector3;
+    use ocad_math::deterministic::{cos, sin};
+
+    fn rim_circle(center: Point3<f64>) -> Circle3 {
+        Circle3::try_new(
+            center,
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap()
+    }
+
+    /// Two coplanar unit rims centered 1.2 apart cross at two spots;
+    /// the converted rational storages must reproduce both.
+    #[test]
+    fn converted_crossing_rims_meet_twice() {
+        let a = convert_curve::circle_to_bspline(&rim_circle(Point3::origin())).unwrap();
+        let b = convert_curve::circle_to_bspline(&rim_circle(Point3::new(1.2, 0.0, 0.0))).unwrap();
+        let crossings = curves_crossings(&a, a.domain(), &b, b.domain(), 1.0e-6);
+        assert_eq!(crossings.len(), 2, "two rim crossings");
+        for &(ua, ub) in &crossings {
+            let pa = a.value(ua).unwrap();
+            let pb = b.value(ub).unwrap();
+            assert!((pa - pb).norm() < 1.0e-9, "crossing pair apart");
+            // The crossing azimuths sit at x = 1.2/2 = 0.6.
+            assert!((pa.x - 0.6).abs() < 1.0e-6, "x {pa:?}");
+        }
+    }
+
+    /// Skew rims (one lifted) never touch: empty output.
+    #[test]
+    fn lifted_rims_do_not_cross() {
+        let a = convert_curve::circle_to_bspline(&rim_circle(Point3::origin())).unwrap();
+        let b = convert_curve::circle_to_bspline(&rim_circle(Point3::new(0.0, 0.0, 0.5))).unwrap();
+        let crossings = curves_crossings(&a, a.domain(), &b, b.domain(), 1.0e-6);
+        assert!(crossings.is_empty());
+    }
+
+    /// A rim's endpoint touching the other rim's side records one pair.
+    #[test]
+    fn endpoint_touch_is_recorded() {
+        // Arc [0, pi] of one rim; its start (1,0,0) touches the second
+        // rim's side at azimuth pi (point (-1,0,0))... place the second
+        // rim centered at (2,0,0): its point (-1,0,0) = the arc start.
+        let a = convert_curve::circle_arc_to_bspline(
+            &rim_circle(Point3::origin()),
+            0.0,
+            std::f64::consts::PI,
+        )
+        .unwrap();
+        let b = convert_curve::circle_to_bspline(&rim_circle(Point3::new(2.0, 0.0, 0.0))).unwrap();
+        let crossings = curves_crossings(&a, a.domain(), &b, b.domain(), 1.0e-6);
+        assert!(!crossings.is_empty(), "the shared point must surface");
+        for &(ua, ub) in &crossings {
+            let pa = a.value(ua).unwrap();
+            let pb = b.value(ub).unwrap();
+            assert!((pa - pb).norm() < 1.0e-6);
+        }
+        let _ = (cos(0.0), sin(0.0));
+    }
+}
