@@ -1031,3 +1031,24 @@ env 后备)、图元文件头陈旧注释刷新。
 闭合边 (0,τ) 双向遍历均闭合(容差口径:deterministic trig 在整圈处
 ~1 ulp,构造层 add_edge 同口径)、ranged 视图窗口/kind。门状态:
 build 9/0、brep 4/0、ci 全绿、geometry 语料 232/0/0。
+
+**③落地记录(2026-12-13)**:`ocad-modeling/src/pcurve.rs`(`EdgePcurve`
+/`PcurveCopy`/`PcurveForm`)+ boolean.rs 的 `face_pcurves`(面布置器,
+`FacePcurvePiece` 集合)。**实测修正**:旧 `face_uv_pieces` 的
+"静态副本"是坍缩形态——闭合圆两端 uv 同为 (0,v) 零宽、seam 两份同在
+u=0,§24 第二轮记录的静态契约(双分支/整圈横线)并未真正落地,退化环
+(往返/吞带)由此而生;交接文档称 11-piece,L8 实测 A/B 墙各
+**7 pieces**(4 own + 2 seam 分段×双向 + 1 section),记录以实测为
+准。**新契约 = 环连续性游标**:每条 use 的副本恰一个,入边 u 由布置
+器的游标给出(起点锚在面的 meridian u),静态分支由 `EdgePcurve`
+一次实现——meridian 贴游标竖线、闭合周期边整宽横线(entry→entry±τ,
+两端是**不同节点**尽管 3D 端点同顶点)、部分弧 unwrapped、非周期面
+Direct(圆弧保 Circular 载荷供精确面积)。坐标全精确:出口 = 入口 ±
+精确扫掠,不查顶点身份、不 wrap。坐标节点下 A 墙 7 份连成:
+底横线/τ 侧 seam 上行链/顶横线反向/0 侧 seam 下行链 + v=50 section
+横线——**度>2 节点恰在 section 与 seam 链相接处(每墙一个)**,即 §24
+记下的配对难点;期望分区 = 双带环各 50τ 面积、每条无向 2D 边恰用一
+次、无退化环(断言随 ④ 的 walk 落地接入同一 probe)。门:pcurve 三
+形态 + Direct 精确端点 5 测,probe 1 测(A/B 墙 7 份逐坐标断言);
+modeling 21/0、ci 全绿、232/0/0。旧 `face_uv_pieces` 未动(12 案仍
+红 = 预期中间态),④ 以 `face_pcurves` 输出重写 walk 后切换。

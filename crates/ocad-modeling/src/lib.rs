@@ -8,6 +8,7 @@
 //! keeps analytic types analytic (G-01).
 
 pub mod boolean;
+pub mod pcurve;
 pub mod trace;
 
 pub use boolean::{BoolError, BoolOp, boolean};

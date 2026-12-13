@@ -172,6 +172,143 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
 }
 
 // ---------------------------------------------------------------------------
+// The pcurve arrangement (docs/tech-selection.md §26 layers 3-4): the face
+// arrangement the third wire-splitting round consumes. Built through the
+// pcurve adapter's static branch contract — the seam copies land on the two
+// branch lines and the closed circles span the whole width by ring
+// continuity, so no piece ever collapses onto a zero-width image.
+// ---------------------------------------------------------------------------
+
+/// One piece of a face's 2D arrangement: the global piece index plus its
+/// static-branch pcurve copy. The production consumer is the third
+/// wire-splitting round (landing next); the resident probe exercises the
+/// builder meanwhile.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct FacePcurvePiece {
+    piece: usize,
+    copy: crate::pcurve::PcurveCopy,
+}
+
+/// The 2D arrangement pieces of one face: loop-edge pieces in ring order
+/// (each use placed at the running u cursor the previous copy exited at)
+/// plus the section pieces bordering the face (placed in the face's
+/// branch window). This is the input form of the third wire-splitting
+/// round — nodes are exact uv coordinates, never vertex identities.
+#[allow(dead_code)]
+fn face_pcurves(
+    own: &Body,
+    side: Side,
+    face: FaceId,
+    split: &Split,
+    t: &Tolerances,
+) -> Result<Vec<FacePcurvePiece>, BoolError> {
+    let geometry = own.face(face).map_err(|_| BoolError::Missing)?;
+    let surface = geometry.surface.clone();
+    let tau = std::f64::consts::TAU;
+    let to_uv = |p: Point3<f64>| -> Result<(f64, f64), BoolError> {
+        ocad_topoalgo::surface_to_uv(&surface, p)
+            .map_err(|_| BoolError::UnsupportedGeometry("uv of unsupported surface".into()))
+    };
+    // Branch anchor: the face's own meridian (seam ruling); a wall with no
+    // meridian anchors at zero.
+    let anchor = match &surface {
+        Surface::Cylinder(cyl) => {
+            let mut found = 0.0f64;
+            'anchor: for uses in own.topo().face_loops(face).ok_or(BoolError::Missing)? {
+                for use_ in &uses.uses {
+                    let Ok(g) = own.edge(use_.edge) else {
+                        continue;
+                    };
+                    if let Curve3::Line(line) = &g.curve {
+                        if line.derivative().cross(&cyl.axis()).norm() <= t.linear {
+                            found = to_uv(line.point(g.range.0))?.0.rem_euclid(tau);
+                            break 'anchor;
+                        }
+                    }
+                }
+            }
+            found
+        }
+        _ => 0.0,
+    };
+    let pieces_of_edge: BTreeMap<ocad_topo::EdgeId, Vec<usize>> = {
+        let mut map: BTreeMap<ocad_topo::EdgeId, Vec<usize>> = BTreeMap::new();
+        for (index, piece) in split.edges.iter().enumerate() {
+            if piece.side == side {
+                map.entry(piece.edge)
+                    .or_default()
+                    .push(split.sections.len() + index);
+            }
+        }
+        map
+    };
+    let mut out = Vec::new();
+    let mut cursor: Option<f64> = None;
+    let loops = own.topo().face_loops(face).ok_or(BoolError::Missing)?;
+    for uses in loops.iter() {
+        for use_ in &uses.uses {
+            let Some(indices) = pieces_of_edge.get(&use_.edge) else {
+                continue;
+            };
+            // A split edge contributes its pieces in ascending param
+            // order; a backward use walks them in reverse.
+            let mut indices = indices.clone();
+            if !use_.forward {
+                indices.reverse();
+            }
+            for index in indices {
+                let piece = &split.edges[index - split.sections.len()];
+                let entry_point = split.point(if use_.forward {
+                    piece.ends.0
+                } else {
+                    piece.ends.1
+                });
+                let raw_u = to_uv(entry_point)?.0;
+                let entry_u = match cursor {
+                    Some(c) => crate::pcurve::unwrap_to_branch(raw_u, c),
+                    None => crate::pcurve::unwrap_to_branch(raw_u, anchor),
+                };
+                let view = crate::pcurve::EdgePcurve::on_curve(
+                    &surface,
+                    &piece.curve,
+                    piece.range,
+                    use_.forward,
+                );
+                let copy = view
+                    .copy(entry_u, t)
+                    .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?;
+                cursor = Some(copy.to.0);
+                out.push(FacePcurvePiece { piece: index, copy });
+            }
+        }
+    }
+    // Section pieces: placed in the face's branch window, each from its own
+    // start point (they chain with the rings through shared nodes at the
+    // walk level, not here).
+    for (index, sp) in split.sections.iter().enumerate() {
+        if !sp
+            .faces
+            .iter()
+            .any(|(piece_side, f)| *piece_side == side && *f == face)
+        {
+            continue;
+        }
+        let entry_point = split.point(sp.ends_v.0);
+        let raw_u = to_uv(entry_point)?.0;
+        let entry_u = crate::pcurve::unwrap_to_branch(raw_u, anchor);
+        let curve = split.piece_curve(index);
+        let range = split.piece_range(index);
+        let view = crate::pcurve::EdgePcurve::on_curve(&surface, &curve, range, true);
+        let copy = view
+            .copy(entry_u, t)
+            .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?;
+        out.push(FacePcurvePiece { piece: index, copy });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // Stage 1 + 2: intersect and split (piece numbering is fixed here)
 // ---------------------------------------------------------------------------
 
@@ -3074,7 +3211,9 @@ mod staged_tests {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod same_domain_tests {
     use super::*;
+    use crate::pcurve::PcurveForm;
     use ocad_geom::{Circle3, Cylinder, Line3, Plane};
+    use ocad_topo::FaceUse;
 
     /// A vertical cylinder `r` at `(cx, cy)` spanning `z0..z1`, built the
     /// way the DRAW loader builds one (ocad-draw `cylinder_body`): two
@@ -3480,5 +3619,240 @@ mod same_domain_tests {
             (volume - expected_volume).abs() < 1e-6 * expected_volume,
             "volume {volume} vs {expected_volume}"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // The offline probe (docs/tech-selection.md 24, resident fixture):
+    // the L8 cut's wall arrangements through the pcurve adapter.
+    // ------------------------------------------------------------------
+    /// A vertical cylinder `r` at `(cx, cy)` spanning `z0..z1` in the
+    /// reference primitive form (ONE wall face whose ring is the seam used
+    /// twice plus the two closed cap edges; two caps on the shared closed
+    /// circles) — the same construction as the DRAW layer's `cylinder_body`.
+    fn probe_reference_cylinder(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
+        let t = Tolerances::spike();
+        let tau = std::f64::consts::TAU;
+        let mut b = BodyBuilder::new();
+        let v0 = b.add_vertex(Point3::new(cx + r, cy, z0));
+        let v1 = b.add_vertex(Point3::new(cx + r, cy, z1));
+        let circle = |z: f64| {
+            Circle3::try_new(
+                Point3::new(cx, cy, z),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                r,
+            )
+            .unwrap()
+        };
+        let axis = Vector3::new(0.0, 0.0, 1.0);
+        let bottom = b
+            .add_edge(Curve3::Circle(circle(z0)), (0.0, tau), v0, v0, &t)
+            .unwrap();
+        let top = b
+            .add_edge(Curve3::Circle(circle(z1)), (0.0, tau), v1, v1, &t)
+            .unwrap();
+        let seam = b
+            .add_edge(
+                Curve3::Line(Line3::try_new(Point3::new(cx + r, cy, z0), axis).unwrap()),
+                (0.0, z1 - z0),
+                v0,
+                v1,
+                &t,
+            )
+            .unwrap();
+        let surf = Surface::Cylinder(
+            Cylinder::try_new(
+                Point3::new(cx, cy, z0),
+                axis,
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                r,
+            )
+            .unwrap(),
+        );
+        let wall = b
+            .add_face(
+                surf,
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: bottom,
+                            forward: true,
+                        },
+                        EdgeUse {
+                            edge: seam,
+                            forward: true,
+                        },
+                        EdgeUse {
+                            edge: top,
+                            forward: false,
+                        },
+                        EdgeUse {
+                            edge: seam,
+                            forward: false,
+                        },
+                    ],
+                }],
+                &t,
+            )
+            .unwrap();
+        let mut cap_at = |z: f64, edge: ocad_topo::EdgeId, forward: bool, sense: bool| {
+            b.add_face(
+                Surface::Plane(
+                    Plane::try_new(
+                        Point3::new(cx, cy, z),
+                        Vector3::new(1.0, 0.0, 0.0),
+                        Vector3::new(0.0, 1.0, 0.0),
+                    )
+                    .unwrap(),
+                ),
+                sense,
+                vec![Loop {
+                    uses: vec![EdgeUse { edge, forward }],
+                }],
+                &t,
+            )
+            .unwrap()
+        };
+        let cap0 = cap_at(z0, bottom, false, false);
+        let cap1 = cap_at(z1, top, true, true);
+        let shell = b
+            .add_shell(
+                vec![
+                    FaceUse {
+                        face: wall,
+                        forward: true,
+                    },
+                    FaceUse {
+                        face: cap0,
+                        forward: true,
+                    },
+                    FaceUse {
+                        face: cap1,
+                        forward: true,
+                    },
+                ],
+                &t,
+            )
+            .unwrap();
+        b.add_solid(shell).unwrap();
+        b.build()
+    }
+
+    /// The probe: the L8 cut (full cylinder minus the raised cylinder) is
+    /// the twice-failed wire-splitting round's resident fixture. Each
+    /// operand's wall arrangement through the pcurve adapter carries SEVEN
+    /// copies with the static contract's exact coordinates — the two
+    /// meridian chains at u=0 and u=tau (the seam edge is split in two by
+    /// the section vertex, each half used twice), the two closed cap
+    /// circles as full-width lines, and the section circle as a third
+    /// full-width line. The partition this arrangement must walk to (the
+    /// walk layer's acceptance, asserted when it lands): exactly two band
+    /// cycles per wall, [0, tau] x [0, 50] and [0, tau] x [50, 100],
+    /// each with signed area ±50*tau, every undirected 2D edge used once,
+    /// and no degenerate rings — the only degree>2 nodes are where the
+    /// section line meets a meridian chain.
+    #[test]
+    fn l8_wall_arrangements_carry_the_static_contract() {
+        let a = probe_reference_cylinder(0.0, 0.0, 20.0, 0.0, 100.0);
+        let b = probe_reference_cylinder(0.0, 0.0, 20.0, 50.0, 150.0);
+        let t = Tolerances::spike();
+        let split = intersect_and_split(&a, &b, &t).unwrap();
+        let tau = std::f64::consts::TAU;
+
+        for (
+            side,
+            expected_bottom_piece,
+            expected_top_piece,
+            expected_seam_pieces,
+            expected_section_piece,
+        ) in [
+            (Side::A, 2usize, 3usize, [4usize, 5usize], 1usize),
+            (Side::B, 6usize, 7usize, [8usize, 9usize], 0usize),
+        ] {
+            let own = side.body(&a, &b);
+            let wall = FaceId(0);
+            let arrange = face_pcurves(own, side, wall, &split, &t).unwrap();
+            assert_eq!(arrange.len(), 7, "{side:?} wall piece count");
+            let find = |piece: usize| -> Vec<&crate::pcurve::PcurveCopy> {
+                arrange
+                    .iter()
+                    .filter(|p| p.piece == piece)
+                    .map(|p| &p.copy)
+                    .collect()
+            };
+            // The closed cap circles: full-width lines at v=0 and v=100.
+            let bottom = find(expected_bottom_piece);
+            assert_eq!(bottom.len(), 1);
+            assert_eq!(
+                (bottom[0].form, bottom[0].from, bottom[0].to),
+                (PcurveForm::FullTurn, (0.0, 0.0), (tau, 0.0))
+            );
+            assert!(bottom[0].along_raw);
+            let top = find(expected_top_piece);
+            assert_eq!(top.len(), 1);
+            assert_eq!(
+                (top[0].form, top[0].from, top[0].to),
+                (PcurveForm::FullTurn, (tau, 100.0), (0.0, 100.0))
+            );
+            assert!(!top[0].along_raw);
+
+            // The seam halves: the forward traversal chain runs the tau
+            // branch upward, the backward traversal chain runs the 0
+            // branch downward (ring continuity, not orientation, picks
+            // the branch).
+            let (lower, upper) = (expected_seam_pieces[0], expected_seam_pieces[1]);
+            let lower_copies = find(lower);
+            assert_eq!(lower_copies.len(), 2);
+            assert_eq!(
+                (
+                    lower_copies[0].form,
+                    lower_copies[0].from,
+                    lower_copies[0].to
+                ),
+                (PcurveForm::Meridian, (tau, 0.0), (tau, 50.0))
+            );
+            assert!(lower_copies[0].along_raw);
+            assert_eq!(
+                (
+                    lower_copies[1].form,
+                    lower_copies[1].from,
+                    lower_copies[1].to
+                ),
+                (PcurveForm::Meridian, (0.0, 50.0), (0.0, 0.0))
+            );
+            assert!(!lower_copies[1].along_raw);
+            let upper_copies = find(upper);
+            assert_eq!(upper_copies.len(), 2);
+            assert_eq!(
+                (
+                    upper_copies[0].form,
+                    upper_copies[0].from,
+                    upper_copies[0].to
+                ),
+                (PcurveForm::Meridian, (tau, 50.0), (tau, 100.0))
+            );
+            assert!(upper_copies[0].along_raw);
+            assert_eq!(
+                (
+                    upper_copies[1].form,
+                    upper_copies[1].from,
+                    upper_copies[1].to
+                ),
+                (PcurveForm::Meridian, (0.0, 100.0), (0.0, 50.0))
+            );
+            assert!(!upper_copies[1].along_raw);
+
+            // The section circle: a third full-width line at v=50, from
+            // the 0 branch to the tau branch.
+            let section = find(expected_section_piece);
+            assert_eq!(section.len(), 1);
+            assert_eq!(
+                (section[0].form, section[0].from, section[0].to),
+                (PcurveForm::FullTurn, (0.0, 50.0), (tau, 50.0))
+            );
+            assert!(section[0].along_raw);
+        }
     }
 }
