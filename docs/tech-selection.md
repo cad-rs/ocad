@@ -956,3 +956,43 @@ wire_walk 以精确 2D 坐标为节点 + DFS 回溯 + 非退化闭合),成果与
   geometry 语料 232/0/0。**12 案布尔套件在此层预期红**(walk 层
   未清,见上两轮记录)——这是"底层到高层"清理的中间态,12 案
   转绿 = modeling 层清理完成的验收。
+
+## 26. 适配器架构:端口 trait + 拓扑适配器(2026-12-13,WP0.6 立项)
+
+**问题**:参考实现的两层适配器(BRepAdaptor_* 拓扑适配器 vs
+Adaptor3d_/Adaptor2d_ 算法端口)是 ports & adapters:端口(抽象
+契约,低层,算法-facing)/ 适配器(GeomAdaptor 几何数据层、
+BRepAdaptor 拓扑层)。它买到的三样东西——算法不依赖拓扑、拓扑
+语义(REVERSED 参数镜像、edge range、退化边)集中在适配器一处、
+一个算法吃多数据源——我们目前**靠手写散落各处**:face_uv_pieces
+的 from/to 翻转、UvPiece 的 face_forward 舞蹈、region_kept 的方向
+翻转,两轮 wire 分割失败的分支错误都有这一份重复实现的份。
+
+**决策(Rust 形态)**:
+- **端口 trait**(低层,算法-facing,无拓扑依赖):
+  `ParamCurve3/ParamCurve2`(value/d1/bounds/kind),由既有封闭
+  enum(Line/Circle/.../Spline)实现 + 适配器实现;kind 派发保持
+  enum(闭式解编译器查完备性),端口 trait 服务复合适配器。
+- **适配器 struct**(高层,语义集中):
+  - `Reversed<T>`:遍历方向包装(value/bounds/dir 翻转一次)——
+    替代一切手写方向翻转;
+  - `EdgeCurve<'a>`:edge(curve+range+orientation)→
+    ParamCurve3(遍历方向语义);
+  - `EdgePcurve<'a>`:edge + face(surface+sense)→ 2D 端点与
+    遍历方向(pcurve 角色;静态分支契约:经线 u=0/τ 两份、闭合
+    圆边整圈横线、部分弧 unwrapped)——face_uv_pieces 的副本
+    逻辑收编于此,一次实现;
+  - `FacePcurves<'a>`:face → 2D DCEL 视图(wire 分割的输入形态)。
+- **依赖方向由 cargo 图强制**:端口在低 crate,适配器在高层,
+  算法只见端口。
+
+**落地顺序(自底向上,用户定,每层门通过才上移)**:
+1. ocad-geom:端口 trait + Reversed 门(翻转恒等)。
+2. ocad-build/topo:EdgeCurve 门(REVERSED 映射、闭合边 range)。
+3. ocad-modeling:EdgePcurve 门(静态分支三形态)+ **离线 probe
+   常驻测试**(11-piece arrangement → 期望双带环,§24 复现件)。
+4. modeling walk 第三轮:**先精读参考 wire 分割源码**(度>2 节点
+   配对规则、zone 构造,规则 6 强制)再动手,消费 FacePcurves。
+5. ocad-draw:cylinder_body 参考形态已就位(e8ae8ad);12 案转绿 =
+  本线验收。
+6. 语料:align-nbshapes L8/J1/L2 aligned。
