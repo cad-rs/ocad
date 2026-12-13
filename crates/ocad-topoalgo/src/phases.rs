@@ -1330,12 +1330,17 @@ fn intersect_line_circle(
     let b = 2.0 * (w2x * d2x + w2y * d2y);
     let c = w2x * w2x + w2y * w2y + h * h - radius * radius;
     let disc = b * b - 4.0 * a * c;
-    if disc < 0.0 {
+    // A tangent touch zeroes the discriminant; rounding can push it to
+    // either side (the line's own parametrization decides), so the
+    // negative side accepts the tangency band of the summed tolerance
+    // instead of requiring an exact zero.
+    let tangent_band = 4.0 * a * (2.0 * radius * tol + tol * tol);
+    if disc < -tangent_band {
         return out;
     }
-    let sq = disc.sqrt();
+    let sq = disc.max(0.0).sqrt();
     let mut roots = [(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)];
-    if disc == 0.0 {
+    if disc <= 0.0 {
         // A tangent touch is one point; the equal roots collapse.
         roots[1] = f64::NAN;
     }

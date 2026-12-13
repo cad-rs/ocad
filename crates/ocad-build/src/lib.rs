@@ -17,6 +17,7 @@ use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, ShellId, SolidId, VertexId};
 
 pub mod edge_curve;
+pub mod prim;
 
 pub use edge_curve::{EdgeCurve, Ranged};
 
@@ -43,6 +44,13 @@ pub enum BuildError {
     /// before shells, ...).
     #[error("missing prerequisite entity")]
     MissingPrerequisite,
+    /// A primitive argument violates its geometric preconditions
+    /// (non-positive size, coincident radii, ...).
+    #[error("invalid primitive argument: {reason}")]
+    InvalidPrimitive {
+        /// The violated precondition.
+        reason: &'static str,
+    },
 }
 
 /// Assembles one [`Body`].
