@@ -213,6 +213,8 @@ pub struct RunReport {
 pub struct SplitEngine {
     /// The shared table.
     pub table: SplitTable,
+    /// The operands (the phase bodies classify against their geometry).
+    pub bodies: [Body; 2],
     /// Phases the run stops after (diagnostic hook).
     pub stop_after: Option<Phase>,
 }
@@ -222,6 +224,7 @@ impl SplitEngine {
     pub fn load(a: &Body, b: &Body, tolerance: SplitTolerance) -> Result<SplitEngine, LedgerError> {
         Ok(SplitEngine {
             table: SplitTable::load(a, b, tolerance)?,
+            bodies: [a.clone(), b.clone()],
             stop_after: None,
         })
     }
@@ -233,7 +236,9 @@ impl SplitEngine {
         let mut report = RunReport::default();
         for &phase in Phase::ALL.iter() {
             match phase {
-                Phase::Vv | Phase::Ve | Phase::Ee => crate::phases::run_phase(self, phase),
+                Phase::Vv | Phase::Ve | Phase::Ee | Phase::Vf | Phase::Ef => {
+                    crate::phases::run_phase(self, phase)
+                }
                 _ => self.phase_stub(phase)?,
             }
             report.summaries.push((phase, self.summary()));

@@ -7,10 +7,11 @@
 
 pub mod classify;
 pub mod domain;
+pub mod ef;
 pub mod engine;
 pub mod ledger;
 pub mod measure;
-pub mod pairscan;
+mod pairscan;
 mod phases;
 pub mod shrink;
 
@@ -32,3 +33,4 @@ pub use measure::{
     MeasureError, face_area, face_volume, solid_area, solid_length, solid_length_shared,
     solid_volume,
 };
+pub use ocad_topo;

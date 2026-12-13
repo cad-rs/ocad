@@ -1,0 +1,679 @@
+//! The edge/face common-part judgment (tech-selection §27.3): the
+//! closed-form bean-vs-surface passes for the analytic subset, as pure
+//! geometry over (curve window, surface) with a domain-membership
+//! predicate supplied by the caller. Each rule is unit-tested against the
+//! collected reference behavior; divergences from the reference's
+//! numerical bean-face intersector are recorded in §27.
+//!
+//! Kernel crate: pure computation (chapter 6, rule 4).
+
+use nalgebra::{Point3, Vector3};
+use ocad_brep::{Curve3, Surface};
+use ocad_geom::{Circle3, Cylinder, Line3, Plane, Sphere};
+
+/// The angular equality bound for the parallel arms.
+const TOLANG: f64 = 1.0e-9;
+
+/// One common part of an edge/face intersection, on the edge's parameter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EfPart {
+    /// The edge crosses the face at one parameter; the window is the
+    /// contact band around it.
+    Point {
+        /// The crossing parameter.
+        t: f64,
+        /// The contact band around the crossing.
+        window: (f64, f64),
+    },
+    /// The edge rides on the face over the parameter window.
+    Ride {
+        /// The riding window.
+        window: (f64, f64),
+    },
+}
+
+/// The domain sight predicate: true when the surface point at (u, v) is
+/// not outside the face (inside or on its boundary — the reference's
+/// projectable gate; the caller owns the classification and the
+/// tolerance policy).
+pub type Domain<'a> = dyn Fn(f64, f64) -> bool + 'a;
+
+/// The common parts of an edge window and a face. `tol` is the summed
+/// edge+face tolerance band (the reference's criteria).
+pub fn edge_face_parts(
+    curve: &Curve3,
+    range: (f64, f64),
+    tol: f64,
+    surface: &Surface,
+    domain: &Domain<'_>,
+) -> Vec<EfPart> {
+    match (curve, surface) {
+        (Curve3::Line(line), Surface::Plane(plane)) => line_plane(line, range, tol, plane, domain),
+        (Curve3::Line(line), Surface::Cylinder(cyl)) => {
+            line_quadric(line, range, tol, &Quadric::Cylinder(cyl.clone()), domain)
+        }
+        (Curve3::Line(line), Surface::Cone(cone)) => {
+            line_quadric(line, range, tol, &Quadric::Cone(cone.clone()), domain)
+        }
+        (Curve3::Line(line), Surface::Sphere(sph)) => {
+            line_quadric(line, range, tol, &Quadric::Sphere(sph.clone()), domain)
+        }
+        (Curve3::Circle(circle), Surface::Plane(plane)) => {
+            circle_plane(circle, range, tol, plane, domain)
+        }
+        (Curve3::Circle(circle), Surface::Cylinder(cyl)) => {
+            circle_quadric(circle, range, tol, &Quadric::Cylinder(cyl.clone()), domain)
+        }
+        (Curve3::Circle(circle), Surface::Cone(cone)) => {
+            circle_quadric(circle, range, tol, &Quadric::Cone(cone.clone()), domain)
+        }
+        (Curve3::Circle(circle), Surface::Sphere(sph)) => {
+            circle_quadric(circle, range, tol, &Quadric::Sphere(sph.clone()), domain)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The sight test for a line window vs a plane: the window midpoint's
+/// foot must not fall outside the face's domain.
+fn sight(line: &Line3, range: (f64, f64), plane: &Plane, domain: &Domain<'_>) -> bool {
+    let mid = 0.5 * (range.0 + range.1);
+    let local = line.point(mid) - plane.origin();
+    domain(local.dot(&plane.u_dir()), local.dot(&plane.v_dir()))
+}
+
+/// The sight test for a line window vs a quadric.
+fn quadric_sight(quadric: &Quadric, line: &Line3, range: (f64, f64), domain: &Domain<'_>) -> bool {
+    let mid = 0.5 * (range.0 + range.1);
+    let p = line.point(mid);
+    quadric.uv(&p).is_some_and(|(u, v)| domain(u, v))
+}
+
+/// The crossing window on the line around a transversal meeting: the
+/// parameters whose points sit within `tol` of the surface, capped at the
+/// merge scale.
+fn crossing_window(t: f64, slope: f64, tol: f64) -> (f64, f64) {
+    let half = if slope.abs() > 1e-300 {
+        (tol / slope.abs()).min(2.0e-6)
+    } else {
+        2.0e-6
+    };
+    (t - half, t + half)
+}
+
+/// Line vs plane (the reference's fast line/plane pass): an in-plane line
+/// rides over the whole window (both ends within the band, parallel or
+/// not); a transversal line crosses at one parameter with the meeting
+/// point inside the domain.
+fn line_plane(
+    line: &Line3,
+    range: (f64, f64),
+    tol: f64,
+    plane: &Plane,
+    domain: &Domain,
+) -> Vec<EfPart> {
+    let n = plane.normal();
+    let d = line.derivative();
+    let direc = d.dot(&n);
+    let dis = (line.origin() - plane.origin()).dot(&n);
+    let at = |t: f64| (dis + direc * (t - 0.0)).abs();
+    // Distances at the window ends.
+    let d1 = at(range.0);
+    let d2 = at(range.1);
+    if direc.abs() < TOLANG {
+        if dis.abs() <= tol && sight(line, range, plane, domain) {
+            return vec![EfPart::Ride { window: range }];
+        }
+        return Vec::new();
+    }
+    if d1 <= tol && d2 <= tol && sight(line, range, plane, domain) {
+        // Both ends in the band: the window lies in the plane.
+        return vec![EfPart::Ride { window: range }];
+    }
+    let t = range.0 - dis / direc;
+    if t < range.0 - 1e-12 || t > range.1 + 1e-12 {
+        return Vec::new();
+    }
+    let p = line.point(t);
+    let local = p - plane.origin();
+    let (u, v) = (local.dot(&plane.u_dir()), local.dot(&plane.v_dir()));
+    if !domain(u, v) {
+        return Vec::new();
+    }
+    vec![EfPart::Point {
+        t,
+        window: crossing_window(t, direc, tol),
+    }]
+}
+
+/// The quadric carriers wrapped for the distance function.
+enum Quadric {
+    Cylinder(Cylinder),
+    Cone(ocad_geom::Cone),
+    Sphere(Sphere),
+}
+
+impl Quadric {
+    /// The implicit distance signed value at a point: zero on the
+    /// surface.
+    fn value(&self, p: &Point3<f64>) -> f64 {
+        match self {
+            Quadric::Cylinder(c) => {
+                let w = p - c.origin();
+                let axial = w.dot(&c.axis());
+                let radial = w - axial * c.axis();
+                radial.norm() - c.radius()
+            }
+            Quadric::Cone(c) => {
+                let w = p - c.apex();
+                let axial = w.dot(&c.axis());
+                let radial = (w - axial * c.axis()).norm();
+                radial - axial * c.semi_angle().tan()
+            }
+            Quadric::Sphere(s) => (p - s.center()).norm() - s.radius(),
+        }
+    }
+
+    /// The surface point's parameters.
+    fn uv(&self, p: &Point3<f64>) -> Option<(f64, f64)> {
+        match self {
+            Quadric::Cylinder(c) => {
+                let w = p - c.origin();
+                let v = w.dot(&c.axis());
+                let radial = w - v * c.axis();
+                let u = radial
+                    .dot(&c.y_dir())
+                    .atan2(radial.dot(&c.x_dir()))
+                    .rem_euclid(std::f64::consts::TAU);
+                Some((u, v))
+            }
+            Quadric::Cone(c) => {
+                let w = p - c.apex();
+                let v = w.dot(&c.axis());
+                let radial = w - v * c.axis();
+                let u = radial
+                    .dot(&c.y_dir())
+                    .atan2(radial.dot(&c.x_dir()))
+                    .rem_euclid(std::f64::consts::TAU);
+                Some((u, v))
+            }
+            Quadric::Sphere(s) => {
+                let w = p - s.center();
+                let longitude = w.dot(&s.y_dir()).atan2(w.dot(&s.x_dir()));
+                let latitude = w
+                    .dot(&s.z_dir())
+                    .atan2(w.dot(&s.x_dir()).hypot(w.dot(&s.y_dir())));
+                Some((longitude.rem_euclid(std::f64::consts::TAU), latitude))
+            }
+        }
+    }
+}
+
+/// Line vs a quadric wall: riding when the whole window sits on the
+/// surface (the carrier line's every point within the band), otherwise
+/// the transversal roots inside the window and domain.
+fn line_quadric(
+    line: &Line3,
+    range: (f64, f64),
+    tol: f64,
+    quadric: &Quadric,
+    domain: &Domain,
+) -> Vec<EfPart> {
+    let d = line.derivative();
+    let whole_on = quadric.value(&line.point(range.0)).abs() <= tol
+        && quadric.value(&line.point(range.1)).abs() <= tol
+        && quadric_sight(quadric, line, range, domain);
+    if whole_on {
+        return vec![EfPart::Ride { window: range }];
+    }
+    // Sample-and-bisect on the signed distance: the reference's bean pass
+    // is numerical on these carriers too; recorded in §27. Samples that
+    // land on the surface count as roots (one per maximal run).
+    let steps = 64;
+    let mut out = Vec::new();
+    let mut prev_t = range.0;
+    let mut prev_v = quadric.value(&line.point(prev_t));
+    let mut in_band = false;
+    for i in 1..=steps {
+        let t = range.0 + (range.1 - range.0) * (i as f64) / steps as f64;
+        let v = quadric.value(&line.point(t));
+        if prev_v.abs() <= tol && !in_band {
+            in_band = true;
+            prev_t = capture_root(&mut out, line, prev_t, quadric, domain, d, tol);
+        } else if prev_v * v < 0.0 {
+            in_band = false;
+            let (mut lo, mut hi) = (prev_t, t);
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                if quadric.value(&line.point(lo)) * quadric.value(&line.point(mid)) <= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let tc = 0.5 * (lo + hi);
+            let p = line.point(tc);
+            if let Some((u, v2)) = quadric.uv(&p) {
+                if domain(u, v2) {
+                    let slope = (d.dot(&surface_gradient(quadric, &p))).abs();
+                    out.push(EfPart::Point {
+                        t: tc,
+                        window: crossing_window(tc, slope, tol),
+                    });
+                }
+            }
+        } else {
+            in_band = false;
+        }
+        prev_v = v;
+    }
+    out
+}
+
+/// Emits one crossing at an on-surface sample (the bisection collapses to
+/// the sample) and answers the captured parameter.
+fn capture_root(
+    out: &mut Vec<EfPart>,
+    line: &Line3,
+    t: f64,
+    quadric: &Quadric,
+    domain: &Domain,
+    d: Vector3<f64>,
+    tol: f64,
+) -> f64 {
+    let p = line.point(t);
+    if let Some((u, v2)) = quadric.uv(&p) {
+        if domain(u, v2) {
+            let slope = (d.dot(&surface_gradient(quadric, &p))).abs();
+            out.push(EfPart::Point {
+                t,
+                window: crossing_window(t, slope, tol),
+            });
+        }
+    }
+    t
+}
+
+/// The surface gradient at a point (for the crossing window's slope).
+fn surface_gradient(quadric: &Quadric, p: &Point3<f64>) -> Vector3<f64> {
+    match quadric {
+        Quadric::Cylinder(c) => {
+            let w = p - c.origin();
+            let axial = w.dot(&c.axis());
+            let radial = w - axial * c.axis();
+            if radial.norm() > 1e-12 {
+                radial / radial.norm()
+            } else {
+                c.x_dir()
+            }
+        }
+        Quadric::Cone(c) => {
+            let w = p - c.apex();
+            let axial = w.dot(&c.axis());
+            let radial = w - axial * c.axis();
+            let rn = radial.norm();
+            if rn > 1e-12 {
+                radial / rn - c.axis() * c.semi_angle().tan()
+            } else {
+                c.x_dir()
+            }
+        }
+        Quadric::Sphere(s) => {
+            let w = p - s.center();
+            if w.norm() > 1e-12 {
+                w / w.norm()
+            } else {
+                s.x_dir()
+            }
+        }
+    }
+}
+
+/// Circle vs plane: coplanar rides over the whole window, otherwise the
+/// crossing points with the plane (the plane's line vs the circle).
+fn circle_plane(
+    circle: &Circle3,
+    range: (f64, f64),
+    tol: f64,
+    plane: &Plane,
+    domain: &Domain,
+) -> Vec<EfPart> {
+    let n = plane.normal();
+    let h = circle.center() - plane.origin();
+    let circle_normal = circle.normal();
+    // Coplanar means the circle's own plane coincides with the face
+    // plane (center in the plane, normals parallel); endpoints touching
+    // the plane say nothing about the carrier.
+    let parallel = (circle_normal.dot(&n)).abs() > 1.0 - 1e-9;
+    if parallel && h.dot(&n).abs() <= tol && h.norm() <= tol + 1e-9 {
+        // Coplanar: the in-domain arc runs become the parts (the
+        // reference's bean ranges over the face polygon; a window wholly
+        // inside rides, partial windows turn into vertex-arm material at
+        // their run midpoints).
+        const STEPS: usize = 128;
+        let span = range.1 - range.0;
+        let mut runs: Vec<(f64, f64)> = Vec::new();
+        let mut run_start: Option<f64> = None;
+        for i in 0..=STEPS {
+            let t = range.0 + span * (i as f64) / STEPS as f64;
+            let local = circle.point(t) - plane.origin();
+            let seen = domain(local.dot(&plane.u_dir()), local.dot(&plane.v_dir()));
+            match (seen, run_start) {
+                (true, None) => run_start = Some(t),
+                (false, Some(s)) => {
+                    runs.push((s, t));
+                    run_start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = run_start {
+            runs.push((s, range.1));
+        }
+        let mut out = Vec::new();
+        for (s, e) in runs {
+            if e - s <= 0.0 {
+                continue;
+            }
+            if (s - range.0).abs() < 1e-9 && (e - range.1).abs() < 1e-9 {
+                out.push(EfPart::Ride { window: range });
+            } else {
+                let mid = 0.5 * (s + e);
+                out.push(EfPart::Point {
+                    t: mid,
+                    window: (s, e),
+                });
+            }
+        }
+        return out;
+    }
+    let mut out = Vec::new();
+    for t in circle_plane_roots(circle, range, plane, tol) {
+        let p = circle.point(t);
+        let local = p - plane.origin();
+        let (u, v) = (local.dot(&plane.u_dir()), local.dot(&plane.v_dir()));
+        if !domain(u, v) {
+            continue;
+        }
+        let tangent = circle.derivative(t).normalize();
+        let slope = tangent.dot(&n);
+        out.push(EfPart::Point {
+            t,
+            window: crossing_window(t, slope, tol),
+        });
+    }
+    out
+}
+
+/// The circle's parameters where it meets the plane (up to two).
+fn circle_plane_roots(circle: &Circle3, range: (f64, f64), plane: &Plane, tol: f64) -> Vec<f64> {
+    let f = |t: f64| (circle.point(t) - plane.origin()).dot(&plane.normal());
+    // Sample-and-bisect across the window; wraps need the extra turn.
+    // Samples on the surface latch (one root per maximal run).
+    let mut roots = Vec::new();
+    let steps = 64;
+    let mut prev_t = range.0;
+    let mut prev_v = f(prev_t);
+    let mut in_band = false;
+    let span = range.1 - range.0;
+    for i in 1..=steps {
+        let t = range.0 + span * (i as f64) / steps as f64;
+        let v = f(t);
+        if prev_v.abs() <= tol {
+            if !in_band {
+                in_band = true;
+                roots.push(prev_t);
+            }
+        } else {
+            in_band = false;
+        }
+        if prev_v.abs() > tol && prev_v * v < 0.0 {
+            let (mut lo, mut hi) = (prev_t, t);
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                if f(lo) * f(mid) <= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            roots.push(0.5 * (lo + hi));
+        }
+        prev_t = t;
+        prev_v = v;
+    }
+    if prev_v.abs() <= tol {
+        roots.push(prev_t);
+    }
+    roots.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    roots.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    // A full-turn window's end coincides with its start: the wrap root is
+    // the same physical meeting.
+    if roots.len() > 1 && span > std::f64::consts::TAU - 1e-9 {
+        roots.retain(|t| range.1 - *t > 1e-9);
+    }
+    roots
+}
+
+/// Circle vs a quadric wall: riding when the whole window sits on the
+/// surface, else the sampled transversal roots inside the domain.
+fn circle_quadric(
+    circle: &Circle3,
+    range: (f64, f64),
+    tol: f64,
+    quadric: &Quadric,
+    domain: &Domain,
+) -> Vec<EfPart> {
+    let mid = 0.5 * (range.0 + range.1);
+    let mid_p = circle.point(mid);
+    let whole_on = quadric.value(&circle.point(range.0)).abs() <= tol
+        && quadric.value(&circle.point(range.1)).abs() <= tol
+        && quadric.value(&mid_p).abs() <= tol
+        && quadric.uv(&mid_p).is_some_and(|(u, v)| domain(u, v));
+    if whole_on {
+        return vec![EfPart::Ride { window: range }];
+    }
+    let f = |t: f64| quadric.value(&circle.point(t));
+    let mut out = Vec::new();
+    let steps = 128;
+    let mut prev_t = range.0;
+    let mut prev_v = f(prev_t);
+    let mut in_band = false;
+    let span = range.1 - range.0;
+    for i in 1..=steps {
+        let t = range.0 + span * (i as f64) / steps as f64;
+        let v = f(t);
+        if prev_v.abs() <= tol && !in_band {
+            in_band = true;
+            let p = circle.point(prev_t);
+            if let Some((u, v2)) = quadric.uv(&p) {
+                if domain(u, v2) {
+                    let tangent = circle.derivative(prev_t);
+                    let slope = tangent.dot(&surface_gradient(quadric, &p)).abs();
+                    out.push(EfPart::Point {
+                        t: prev_t,
+                        window: crossing_window(prev_t, slope, tol),
+                    });
+                }
+            }
+        } else if prev_v * v < 0.0 {
+            in_band = false;
+            let (mut lo, mut hi) = (prev_t, t);
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                if f(lo) * f(mid) <= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let tc = 0.5 * (lo + hi);
+            let p = circle.point(tc);
+            if let Some((u, v2)) = quadric.uv(&p) {
+                if domain(u, v2) {
+                    let tangent = circle.derivative(tc);
+                    let slope = tangent.dot(&surface_gradient(quadric, &p)).abs();
+                    out.push(EfPart::Point {
+                        t: tc,
+                        window: crossing_window(tc, slope, tol),
+                    });
+                }
+            }
+        } else {
+            in_band = false;
+        }
+        prev_t = t;
+        prev_v = v;
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use nalgebra::vector;
+
+    const ORIGIN: Point3<f64> = Point3::new(0.0, 0.0, 0.0);
+
+    fn plane_xy() -> Plane {
+        Plane::try_new(ORIGIN, vector![1.0, 0.0, 0.0], vector![0.0, 1.0, 0.0]).unwrap()
+    }
+
+    fn inside_all(_: f64, _: f64) -> bool {
+        true
+    }
+
+    fn inside_none(_: f64, _: f64) -> bool {
+        false
+    }
+
+    #[test]
+    fn line_in_plane_rides_the_whole_window() {
+        let line = Line3::try_new(ORIGIN, vector![1.0, 0.0, 0.0]).unwrap();
+        let parts = line_plane(&line, (0.0, 1.0), 2.0e-9, &plane_xy(), &inside_all);
+        assert_eq!(parts, vec![EfPart::Ride { window: (0.0, 1.0) }]);
+    }
+
+    #[test]
+    fn parallel_out_of_plane_line_has_no_parts() {
+        let line = Line3::try_new(Point3::new(0.0, 0.0, 1.0), vector![1.0, 0.0, 0.0]).unwrap();
+        let parts = line_plane(&line, (0.0, 1.0), 2.0e-9, &plane_xy(), &inside_all);
+        assert!(parts.is_empty());
+    }
+
+    #[test]
+    fn crossing_line_gets_one_point_inside_the_domain() {
+        let line = Line3::try_new(Point3::new(0.5, 0.5, -1.0), vector![0.0, 0.0, 1.0]).unwrap();
+        let parts = line_plane(&line, (0.0, 2.0), 2.0e-9, &plane_xy(), &inside_all);
+        assert_eq!(parts.len(), 1);
+        let EfPart::Point { t, .. } = parts[0] else {
+            panic!("expected a crossing");
+        };
+        assert!((t - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn crossing_outside_the_domain_is_dropped() {
+        let line = Line3::try_new(Point3::new(0.5, 0.5, -1.0), vector![0.0, 0.0, 1.0]).unwrap();
+        let parts = line_plane(&line, (0.0, 2.0), 2.0e-9, &plane_xy(), &inside_none);
+        assert!(parts.is_empty());
+    }
+
+    #[test]
+    fn line_on_cylinder_wall_rides() {
+        let cyl = Cylinder::try_new(
+            ORIGIN,
+            vector![0.0, 0.0, 1.0],
+            vector![1.0, 0.0, 0.0],
+            vector![0.0, 1.0, 0.0],
+            1.0,
+        )
+        .unwrap();
+        // A seam-parallel line at radius 1.
+        let line = Line3::try_new(Point3::new(1.0, 0.0, 0.0), vector![0.0, 0.0, 1.0]).unwrap();
+        let parts = line_quadric(
+            &line,
+            (0.0, 2.0),
+            2.0e-9,
+            &Quadric::Cylinder(cyl),
+            &inside_all,
+        );
+        assert_eq!(parts, vec![EfPart::Ride { window: (0.0, 2.0) }]);
+    }
+
+    #[test]
+    fn line_crossing_cylinder_wall_gets_two_roots() {
+        let cyl = Cylinder::try_new(
+            ORIGIN,
+            vector![0.0, 0.0, 1.0],
+            vector![1.0, 0.0, 0.0],
+            vector![0.0, 1.0, 0.0],
+            1.0,
+        )
+        .unwrap();
+        let line = Line3::try_new(Point3::new(-2.0, 0.5, 1.0), vector![1.0, 0.0, 0.0]).unwrap();
+        let parts = line_quadric(
+            &line,
+            (0.0, 4.0),
+            2.0e-9,
+            &Quadric::Cylinder(cyl),
+            &inside_all,
+        );
+        assert_eq!(parts.len(), 2);
+    }
+
+    #[test]
+    fn coplanar_circle_rides_the_window() {
+        let circle =
+            Circle3::try_new(ORIGIN, vector![1.0, 0.0, 0.0], vector![0.0, 1.0, 0.0], 1.0).unwrap();
+        let tau = std::f64::consts::TAU;
+        let parts = circle_plane(&circle, (0.0, tau), 2.0e-9, &plane_xy(), &inside_all);
+        assert_eq!(parts, vec![EfPart::Ride { window: (0.0, tau) }]);
+    }
+
+    #[test]
+    fn circle_crossing_a_perpendicular_plane_gets_two_points() {
+        let circle =
+            Circle3::try_new(ORIGIN, vector![1.0, 0.0, 0.0], vector![0.0, 1.0, 0.0], 1.0).unwrap();
+        let plane_xz =
+            Plane::try_new(ORIGIN, vector![1.0, 0.0, 0.0], vector![0.0, 0.0, 1.0]).unwrap();
+        let tau = std::f64::consts::TAU;
+        let parts = circle_plane(&circle, (0.0, tau), 2.0e-9, &plane_xz, &inside_all);
+        assert_eq!(parts.len(), 2);
+    }
+
+    #[test]
+    fn line_through_sphere_gets_two_roots() {
+        let sph = ocad_geom::Sphere::try_new(
+            ORIGIN,
+            vector![1.0, 0.0, 0.0],
+            vector![0.0, 1.0, 0.0],
+            vector![0.0, 0.0, 1.0],
+            1.0,
+        )
+        .unwrap();
+        let line = Line3::try_new(Point3::new(-2.0, 0.0, 0.0), vector![1.0, 0.0, 0.0]).unwrap();
+        let parts = line_quadric(
+            &line,
+            (0.0, 4.0),
+            2.0e-9,
+            &Quadric::Sphere(sph),
+            &inside_all,
+        );
+        assert_eq!(parts.len(), 2);
+    }
+
+    #[test]
+    fn edge_face_parts_dispatches_line_plane() {
+        let curve = Curve3::Line(Line3::try_new(ORIGIN, vector![1.0, 0.0, 0.0]).unwrap());
+        let parts = edge_face_parts(
+            &curve,
+            (0.0, 1.0),
+            2.0e-9,
+            &Surface::Plane(plane_xy()),
+            &inside_all,
+        );
+        assert_eq!(parts.len(), 1);
+    }
+}

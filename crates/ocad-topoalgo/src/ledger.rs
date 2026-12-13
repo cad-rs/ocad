@@ -565,6 +565,12 @@ pub struct SplitTable {
     vertex_edges: Vec<Vec<RowId>>,
     /// Interfered sorted pairs (the contact dedup table).
     pair_table: BTreeSet<(u32, u32)>,
+    /// Vertices whose tolerance grew in place (the repeat-intersection
+    /// trigger set, §27.5).
+    increased: Vec<RowId>,
+    /// Vertices exempted from further tolerance growth by the touching
+    /// arms (§27.5).
+    avoid_extension: BTreeSet<u32>,
     interfered: Vec<bool>,
     contact_vv: Vec<ContactVv>,
     contact_ve: Vec<ContactVe>,
@@ -1025,6 +1031,16 @@ impl SplitTable {
         gid
     }
 
+    /// Appends face rows to a group's shared-face list (deduplicated).
+    pub fn group_append_faces(&mut self, gid: GroupId, faces: &[RowId]) {
+        let group = &mut self.groups[gid.0 as usize];
+        for f in faces {
+            if !group.faces.contains(f) {
+                group.faces.push(*f);
+            }
+        }
+    }
+
     /// The group of a segment, if any.
     pub fn group_of(&self, id: SegmentId) -> Option<GroupId> {
         self.segment_group.get(id.0 as usize).copied().flatten()
@@ -1154,6 +1170,28 @@ impl SplitTable {
             .get(row.0 as usize)
             .copied()
             .unwrap_or(false)
+    }
+
+    /// Whether a row sits in the tolerance-increased set.
+    pub fn is_increased(&self, row: RowId) -> bool {
+        self.increased.contains(&row)
+    }
+
+    /// Marks a row tolerance-increased (deduplicated).
+    pub fn mark_increased(&mut self, row: RowId) {
+        if !self.is_increased(row) {
+            self.increased.push(row);
+        }
+    }
+
+    /// Whether a row is exempt from further tolerance growth.
+    pub fn avoids_extension(&self, row: RowId) -> bool {
+        self.avoid_extension.contains(&row.0)
+    }
+
+    /// Marks a row exempt from further tolerance growth.
+    pub fn mark_avoid_extension(&mut self, row: RowId) {
+        self.avoid_extension.insert(row.0);
     }
 
     /// The vertex/vertex contacts.

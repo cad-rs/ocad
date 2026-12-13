@@ -66,6 +66,17 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
             let u = ocad_math::deterministic::atan2(radial.dot(&s.y_dir()), radial.dot(&s.x_dir()));
             Ok((u.rem_euclid(std::f64::consts::TAU), v))
         }
+        Surface::Sphere(s) => {
+            // Longitude over the frame, latitude from the equator toward
+            // the pole direction.
+            let d = p - s.center();
+            let longitude = ocad_math::deterministic::atan2(d.dot(&s.y_dir()), d.dot(&s.x_dir()));
+            let latitude = ocad_math::deterministic::atan2(
+                d.dot(&s.z_dir()),
+                d.dot(&s.x_dir()).hypot(d.dot(&s.y_dir())),
+            );
+            Ok((longitude.rem_euclid(std::f64::consts::TAU), latitude))
+        }
         _ => Err(DomainError::Unsupported),
     }
 }
@@ -76,6 +87,7 @@ pub fn uv_to_surface_point(surface: &Surface, u: f64, v: f64) -> Result<Point3<f
         Surface::Plane(s) => Ok(s.point(u, v)),
         Surface::Cylinder(s) => Ok(s.point(u, v)),
         Surface::Cone(s) => Ok(s.point(u, v)),
+        Surface::Sphere(s) => Ok(s.point(u, v)),
         _ => Err(DomainError::Unsupported),
     }
 }
@@ -204,6 +216,91 @@ pub fn edge_uv_distance(
                 }
             };
             Ok(((dang * s.radius()).powi(2) + dv * dv).sqrt())
+        }
+        (Surface::Cone(s), Curve3::Line(line)) => {
+            let dir_world = line.derivative();
+            let along = dir_world.dot(&s.axis()).abs();
+            if (along - dir_world.norm()).abs() > t.angular {
+                return Err(DomainError::Unsupported);
+            }
+            // Iso-u ruling; the angular metric scales with the wall
+            // radius at the query's height.
+            let ((ue, v0), (_, v1)) = edge_uv_endpoints(surface, curve, range)?;
+            let (lo, hi) = if v0 <= v1 { (v0, v1) } else { (v1, v0) };
+            let dv = (v.clamp(lo, hi) - v).abs();
+            let radius = v.abs() * s.semi_angle().tan();
+            let du = angle_diff(u, ue).abs() * radius.max(t.linear);
+            Ok((du * du + dv * dv).sqrt())
+        }
+        (Surface::Cone(s), Curve3::Circle(c)) => {
+            // Iso-v latitude rim: horizontal uv segment; the wall metric
+            // scale is the rim's own radius.
+            if (c.normal().dot(&s.axis()).abs() - 1.0).abs() > t.angular {
+                return Err(DomainError::Unsupported);
+            }
+            let (_, vc) = surface_to_uv(surface, c.center())?;
+            let dv = v - vc;
+            let scale = vc.abs() * s.semi_angle().tan();
+            let (start_u, sweep) = arc_extent(s.axis(), c, range);
+            let rel = (u - start_u).rem_euclid(std::f64::consts::TAU);
+            let tau = std::f64::consts::TAU;
+            let dang = if sweep >= 0.0 {
+                if rel <= sweep {
+                    0.0
+                } else {
+                    (rel - sweep).min(tau - rel)
+                }
+            } else {
+                let back = tau + sweep;
+                if rel >= back {
+                    0.0
+                } else {
+                    (back - rel).min(tau - rel)
+                }
+            };
+            Ok(((dang * scale.max(t.linear)).powi(2) + dv * dv).sqrt())
+        }
+        (Surface::Sphere(s), Curve3::Line(line)) => {
+            let dir_world = line.derivative();
+            let along = dir_world.dot(&s.z_dir()).abs();
+            if (along - dir_world.norm()).abs() > t.angular {
+                return Err(DomainError::Unsupported);
+            }
+            // Iso-u meridian; the angular metric scales with the
+            // parallel's radius at the query's latitude.
+            let ((ue, v0), (_, v1)) = edge_uv_endpoints(surface, curve, range)?;
+            let (lo, hi) = if v0 <= v1 { (v0, v1) } else { (v1, v0) };
+            let dv = (v.clamp(lo, hi) - v).abs();
+            let parallel = s.radius() * v.cos();
+            let du = angle_diff(u, ue).abs() * parallel.abs().max(t.linear);
+            Ok((du * du + dv * dv).sqrt())
+        }
+        (Surface::Sphere(s), Curve3::Circle(c)) => {
+            // Latitude rim: horizontal uv segment at the rim's latitude.
+            if (c.normal().dot(&s.z_dir()).abs() - 1.0).abs() > t.angular {
+                return Err(DomainError::Unsupported);
+            }
+            let (_, vc) = surface_to_uv(surface, c.center())?;
+            let dv = v - vc;
+            let scale = (s.radius() * vc.cos()).abs();
+            let (start_u, sweep) = arc_extent(s.z_dir(), c, range);
+            let rel = (u - start_u).rem_euclid(std::f64::consts::TAU);
+            let tau = std::f64::consts::TAU;
+            let dang = if sweep >= 0.0 {
+                if rel <= sweep {
+                    0.0
+                } else {
+                    (rel - sweep).min(tau - rel)
+                }
+            } else {
+                let back = tau + sweep;
+                if rel >= back {
+                    0.0
+                } else {
+                    (back - rel).min(tau - rel)
+                }
+            };
+            Ok(((dang * scale.max(t.linear)).powi(2) + dv * dv).sqrt())
         }
         _ => Err(DomainError::Unsupported),
     }
@@ -424,6 +521,43 @@ fn count_ray_crossing(
                 Ok(0)
             }
         }
+        Surface::Cone(_) | Surface::Sphere(_) => {
+            // Revolution walls share the cylinder wall's uv topology:
+            // latitude rims (horizontal uv segments) and rulings
+            // (iso-u verticals).
+            if let Curve3::Circle(c) = curve {
+                let (_, vc) = surface_to_uv(surface, c.center())?;
+                let du_a = angle_diff(u, a.0).abs();
+                let du_b = angle_diff(u, b.0).abs();
+                if du_a <= t.angular || du_b <= t.angular {
+                    return Ok(0); // grazing an endpoint
+                }
+                let axis = match surface {
+                    Surface::Cone(cs) => cs.axis(),
+                    Surface::Sphere(ss) => ss.z_dir(),
+                    _ => return Err(DomainError::Unsupported),
+                };
+                let (start_u, sweep) = arc_extent(axis, c, range);
+                let rel = (u - start_u).rem_euclid(std::f64::consts::TAU);
+                let inside_span = if sweep >= 0.0 {
+                    rel <= sweep + t.angular
+                } else {
+                    rel >= std::f64::consts::TAU + sweep - t.angular
+                };
+                if vc > v + t.linear && inside_span {
+                    Ok(1)
+                } else {
+                    Ok(0)
+                }
+            } else {
+                let ue = a.0;
+                let du = angle_diff(u, ue).abs();
+                if du <= t.angular {
+                    return Err(DomainError::Unsupported); // ray along the ruling
+                }
+                Ok(0)
+            }
+        }
         _ => Err(DomainError::Unsupported),
     }
 }
@@ -433,8 +567,27 @@ fn surface_param_normal(surface: &Surface) -> Vector3<f64> {
     match surface {
         Surface::Plane(s) => s.normal(),
         Surface::Cylinder(s) => s.x_dir().cross(&s.y_dir()),
+        Surface::Cone(s) => s.x_dir().cross(&s.y_dir()),
+        Surface::Sphere(s) => s.x_dir().cross(&s.y_dir()),
         _ => Vector3::new(0.0, 0.0, 1.0),
     }
+}
+
+/// The angular extent of a latitude arc on a revolution wall as
+/// `(start_u, signed_sweep)` (the wall-generic form of the cylinder
+/// helper).
+fn arc_extent(axis: Vector3<f64>, c: &ocad_geom::Circle3, range: (f64, f64)) -> (f64, f64) {
+    let winding = if c.normal().dot(&axis) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    // The sweep follows the arc's own parametrized direction, signed by
+    // the winding around the wall axis; the wrapped comparisons in the
+    // callers only need a consistent origin on the same circle, which the
+    // arc's parameter start provides.
+    let span = (range.1 - range.0) * winding;
+    (range.0, span)
 }
 
 /// Signed uv area of one loop, in the face's own (u, v) coordinates.

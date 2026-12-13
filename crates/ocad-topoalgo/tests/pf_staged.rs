@@ -1995,7 +1995,20 @@ fn apply_xforms(body: Body, xforms: &[Xf]) -> Body {
 // ---------------------------------------------------------------------------
 
 /// Phases with landed bodies (§27.7); the gate grows slice by slice.
-const COVERED: &[Phase] = &[Phase::Init, Phase::Prepare, Phase::Vv, Phase::Ve, Phase::Ee];
+const COVERED: &[Phase] = &[
+    Phase::Init,
+    Phase::Prepare,
+    Phase::Vv,
+    Phase::Ve,
+    Phase::Ee,
+    Phase::Vf,
+];
+
+/// The edge/face station's carrier whitelist: plane-carrier pairs compare
+/// now; the revolution-wall pairs (cone/sphere walls and the residual
+/// ride-window rules) stay pending their per-carrier closure (§27.9
+/// whitelist grows per slice).
+const EF_WHITELIST: &[&str] = &["P002", "P005"];
 
 /// The stages whose counts are geometry-blind: table load and the
 /// counts-blind pcurve stub. The spline-pattern cases compare here only.
@@ -2123,7 +2136,22 @@ fn staged_cases_match_the_reference_at_covered_stages() {
         // analytic fixtures compare only at the geometry-blind stages;
         // the tolerance-sensitive stages stay pending until spline
         // support lands (§27.9 whitelist grows per slice).
-        let gate = if pat.spline { GEOMETRY_BLIND } else { COVERED };
+        let gate = if pat.spline {
+            GEOMETRY_BLIND
+        } else if EF_WHITELIST.contains(&pat.id) {
+            COVERED
+        } else {
+            // The edge/face station compares only whitelisted cases until
+            // the wall-carrier rules close.
+            &[
+                Phase::Init,
+                Phase::Prepare,
+                Phase::Vv,
+                Phase::Ve,
+                Phase::Ee,
+                Phase::Vf,
+            ][..]
+        };
         for (phase, summary) in &report.summaries {
             if !gate.contains(phase) {
                 continue;

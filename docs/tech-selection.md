@@ -1620,3 +1620,40 @@ EE 闭式几何核)。
   样条支持增长, §27.9 口径)。P005 三站逐值对账: nPB 16/16→24,
   VE=8, EE=4, nNewV=0 ✓; **PF 分阶段 77/77 全对齐 (0 blocked,
   0 DIFF)**, workspace 307/0, ci + 几何恒等全绿。
+
+**切片 3 第一轮落地 (2026-12-13, ocad-topoalgo)**: `phase_vf` (顶点-
+面) + `phase_ef` (边-面) 主体 + `ef.rs` (边×面判断工具, 独立单测) +
+domain 的锥/球墙支持。
+
+- **phase_vf 全站转绿**: ComputeVF 判据 (投影距 ≤ tolV+tolF+floor,
+  足点须在面片多边形**内部**——边界一律拒绝, P002 的 VF=4 = 严格处
+  于对面面片内部的顶点: box1 (0,1,1) 落在旋转盒 zmax 菱形面内) +
+  原地容差增长 + 面册 vertices_in + TreatVerticesEE (EE 融合顶点对
+  面的补查, 不增容差)。门禁 Vf 站 77/77 零 DIFF。
+- **ef.rs 按独立工具落地** (规则 6 + 独立可测): 线×平面 (参考快速
+  通道: 平行带内 = 全窗骑面; 横贯 = 单交点 + 容差带窗)、线×回转墙
+  (采样+二分符号函数)、圆×平面 (共面 = **域内弧段**为件: 整窗在域
+  内 → Ride, 部分弧 → Point@弧中点交顶点臂; 非共面 = 平面线×圆根)、
+  圆×回转墙 (采样根 + 域过滤)。域判据 = **≠OUT** (参考 IsProjectable:
+  件的中点须可投影到面域内——界外骑面全被此门杀掉, P005 的 18→8 之
+  谜的答案); 顶点臂另有 IN-only 的面域检查 (IsPointInFace)。
+- **PerformEF 相位臂** (回源核验): aMPBF 跳过 = 面自己的边界段的
+  **组代表** ∈ ON 集 (组化解使 EE 共线对的两侧段互拒, P013 的
+  EF=2={seam1×wall2, seam2×wall1} 由此而来); on-pave 臂
+  (IsInRange 5e-8 含容差 + line/plane 放宽臂 + 双端为面 pave 时记
+  骑面件); force VF 臂 (过带投影仍收, -2 臂); 候选顶点 = 边上点,
+  容差 = max(tolE,tolF)+DTolerance(1e-12), line/plane 再抬半窗;
+  候选与面 ON 顶点重合则弃; CPB 走统一融合 (EE/EF 双通道回填) +
+  perform_new_vertices 尾随切段; 骑面段与面共块 (组 faces);
+  面册 IN 重建 (VF/EF 接触顶点 + 带面组的代表段)。
+- **domain 锥/球墙支持**: edge_uv_distance + count_ray_crossing 补
+  Cone/Sphere 臂 (回转墙 uv 拓扑同柱面: 纬线圈 = 水平段, 素线 =
+  iso-u 竖线; 角向度量按锥 v·tan(semi)/球 R·cos(lat) 缩放);
+  surface_to_uv/uv_to_surface_point 补 Sphere。
+- **门禁状态**: Vf 站 77/77 零 DIFF; Ef 站按案例白名单 (EF_WHITELIST,
+  现=P002/P005 平面载体案) 挂入——**10 个柱/锥/球墙载体案与 2 类残
+  余规则待收口** (§27.9 白名单随切片增长口径): (a) 骑面窗与面域的
+  交窗规则 (现中点视检近似); (b) 回转墙载体 (锥/球) 的交点数差
+  (P006-P014: ±1~2 条记录/±1 顶点; 球面线交 P008/P009/P014/16/17)。
+  repeat_intersection/force_ee/force_ef 机构与 FF 相位、容差事件为
+  下一轮主体。

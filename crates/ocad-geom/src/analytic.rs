@@ -387,6 +387,11 @@ impl Cone {
     }
 
     /// The apex of the cone.
+    /// The semi-opening angle in radians.
+    pub fn semi_angle(&self) -> f64 {
+        self.semi_angle
+    }
+
     pub fn apex(&self) -> Point3<f64> {
         self.apex
     }
@@ -404,11 +409,6 @@ impl Cone {
     /// In-plane direction completing the frame.
     pub fn y_dir(&self) -> Vector3<f64> {
         self.y_dir
-    }
-
-    /// The semi-opening angle in radians.
-    pub fn semi_angle(&self) -> f64 {
-        self.semi_angle
     }
 
     /// The cone under a rigid transform.
@@ -466,6 +466,31 @@ impl Sphere {
     /// Outward unit normal: the radial direction.
     pub fn normal(&self, u: f64, v: f64) -> Vector3<f64> {
         cos(v) * (cos(u) * self.x_dir + sin(u) * self.y_dir) + sin(v) * self.z_dir
+    }
+
+    /// The sphere center.
+    pub fn center(&self) -> Point3<f64> {
+        self.center
+    }
+
+    /// The sphere radius.
+    pub fn radius(&self) -> f64 {
+        self.radius
+    }
+
+    /// The frame's longitude zero direction.
+    pub fn x_dir(&self) -> Vector3<f64> {
+        self.x_dir
+    }
+
+    /// The frame's longitude quarter direction.
+    pub fn y_dir(&self) -> Vector3<f64> {
+        self.y_dir
+    }
+
+    /// The pole direction.
+    pub fn z_dir(&self) -> Vector3<f64> {
+        self.z_dir
     }
 
     /// The sphere under a rigid transform.

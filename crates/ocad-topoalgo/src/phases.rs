@@ -23,7 +23,7 @@ use ocad_brep::Curve3;
 use ocad_geom::{Circle3, Line3};
 
 use crate::ledger::{
-    ContactEe, ContactVe, ContactVv, EdgeCut, RowId, RowKind, SegmentId, SplitTable,
+    ContactEe, ContactVe, ContactVf, ContactVv, EdgeCut, RowId, RowKind, SegmentId, SplitTable,
     curve_extent_box,
 };
 use crate::pairscan;
@@ -61,6 +61,8 @@ pub(crate) fn run_phase(engine: &mut crate::engine::SplitEngine, phase: crate::e
         crate::engine::Phase::Vv => phase_vv(table),
         crate::engine::Phase::Ve => phase_ve(table),
         crate::engine::Phase::Ee => phase_ee(table),
+        crate::engine::Phase::Vf => phase_vf(engine),
+        crate::engine::Phase::Ef => phase_ef(engine),
         _ => {}
     }
 }
@@ -562,13 +564,8 @@ fn intersect_ve(
                 table.tolerance_of(sd),
                 fuzzy,
             ) else {
-                eprintln!("DBG ve compute failed v={} e={}", sd.0, edge.0);
                 continue;
             };
-            eprintln!(
-                "DBG ve v={} e={} t={} dist={} within={}",
-                sd.0, edge.0, t, dist, within
-            );
             if !within {
                 continue;
             }
@@ -881,6 +878,155 @@ fn phase_ee(table: &mut SplitTable) {
 }
 
 // ---------------------------------------------------------------------------
+// Vertex/face
+// ---------------------------------------------------------------------------
+
+/// The vertex/face test: `(u, v, distance)` of the vertex point's foot on
+/// the face's surface when the foot sits inside the face's domain and the
+/// distance stays within `tolV + tolF + floor` (the reference's
+/// compute-VF rule; boundary feet are rejected by the IN-only domain
+/// arm).
+fn compute_vf(
+    engine: &crate::engine::SplitEngine,
+    face: RowId,
+    point: Point3<f64>,
+    tol_v: f64,
+    tol_f: f64,
+    fuzzy: f64,
+) -> Option<(f64, f64, f64)> {
+    let row = engine.table.row(face);
+    let surface = engine
+        .bodies
+        .get(row.operand as usize)?
+        .face(ocad_topo::FaceId(row.source))
+        .ok()?
+        .surface
+        .clone();
+    let (u, v) = crate::domain::surface_to_uv(&surface, point).ok()?;
+    let foot = crate::domain::uv_to_surface_point(&surface, u, v).ok()?;
+    let dist = pdist(foot, point);
+    if dist > tol_v + tol_f + fuzzy.max(CONFUSION) {
+        return None;
+    }
+    let inside = crate::domain::point_in_domain(
+        &engine.bodies[row.operand as usize],
+        ocad_topo::FaceId(row.source),
+        u,
+        v,
+        &ocad_math::Tolerances::spike(),
+    )
+    .ok()?;
+    if inside != crate::domain::DomainSide::Inside {
+        return None;
+    }
+    Some((u, v, dist))
+}
+
+/// Vertex/face (§27.3): fenced pairs, the IN-only domain test, the
+/// contacts per original vertex, the in-place tolerance growth, and the
+/// face's IN-vertex bookkeeping. The EE-fused vertices then get their
+/// forced pass against the faces (the reference's TreatVerticesEE).
+fn phase_vf(engine: &mut crate::engine::SplitEngine) {
+    let fuzzy = engine.table.tolerance().fuzzy;
+    let pairs = pairscan::scan(&engine.table, RowKind::Vertex, RowKind::Face);
+    let mut targets: BTreeMap<RowId, Vec<RowId>> = BTreeMap::new();
+    for (a, b) in pairs {
+        let (v, f) = if engine.table.row(a).kind == RowKind::Vertex {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        if engine.table.row(f).sub_rows.contains(&v) {
+            continue;
+        }
+        if engine.table.has_interference(v, f) {
+            continue;
+        }
+        engine.table.sides_mut(f);
+        if engine.table.interfered_shape_subshapes(v, f) {
+            continue;
+        }
+        let sdv = engine.table.resolve_same_surface(v);
+        targets.entry(f).or_default().push(v);
+        let _ = sdv;
+    }
+    // Group by the same-surface vertex per face (the fence).
+    let mut fenced: BTreeMap<(RowId, RowId), Vec<RowId>> = BTreeMap::new();
+    for (f, rows) in &targets {
+        for &v in rows {
+            let sdv = engine.table.resolve_same_surface(v);
+            fenced.entry((*f, sdv)).or_default().push(v);
+        }
+    }
+    for ((f, sdv), rows) in fenced {
+        let tol_v = engine.table.tolerance_of(sdv);
+        let tol_f = engine.table.tolerance_of(f);
+        let point = engine.table.vertex_point(sdv);
+        let Some((u, v, dist)) = compute_vf(engine, f, point, tol_v, tol_f, fuzzy) else {
+            continue;
+        };
+        for &row in &rows {
+            engine.table.contacts_vf_mut().push(ContactVf {
+                vertex: row,
+                face: f,
+                u,
+                v,
+                new_vertex: None,
+            });
+            engine.table.add_interference(row, f);
+        }
+        // The update arm grows the row in place (destructive mode).
+        update_vertex(&mut engine.table, sdv, dist + tol_f);
+        engine.table.sides_mut(f).vertices_in.insert(sdv);
+    }
+    treat_vertices_ee(engine, fuzzy);
+}
+
+/// The EE-fused vertices' forced pass against the faces (the reference's
+/// TreatVerticesEE): the pairs are box-driven, the test is the same
+/// compute-VF, no tolerance growth — the contacts and the IN bookkeeping
+/// only.
+fn treat_vertices_ee(engine: &mut crate::engine::SplitEngine, fuzzy: f64) {
+    let mut news: Vec<RowId> = engine
+        .table
+        .contacts_ee()
+        .iter()
+        .filter_map(|c| c.new_vertex)
+        .collect();
+    news.sort_by_key(|r| r.0);
+    news.dedup();
+    if news.is_empty() {
+        return;
+    }
+    let face_rows: Vec<RowId> = (0..engine.table.nb_source())
+        .map(|i| RowId(i as u32))
+        .filter(|&r| engine.table.row(r).kind == RowKind::Face)
+        .collect();
+    for nv in news {
+        let tol_v = engine.table.tolerance_of(nv);
+        let point = engine.table.vertex_point(nv);
+        for f in &face_rows {
+            let tol_f = engine.table.tolerance_of(*f);
+            let Some((u, v, _)) = compute_vf(engine, *f, point, tol_v, tol_f, fuzzy) else {
+                continue;
+            };
+            if engine.table.has_interference(nv, *f) {
+                continue;
+            }
+            engine.table.contacts_vf_mut().push(ContactVf {
+                vertex: nv,
+                face: *f,
+                u,
+                v,
+                new_vertex: None,
+            });
+            engine.table.add_interference(nv, *f);
+            engine.table.sides_mut(*f).vertices_in.insert(nv);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Edge/edge geometry core (closed form, analytic subset)
 // ---------------------------------------------------------------------------
 
@@ -908,13 +1054,15 @@ struct CommonPrt {
 }
 
 /// One candidate crossing vertex pending fusion (the reference's
-/// pave-block couple).
+/// pave-block couple); `is_ef` routes the backfill to the edge/face
+/// contacts (the reference's EE/EF switch).
 struct Cpb {
     point: Point3<f64>,
     tolerance: f64,
     s1: SegmentId,
     s2: SegmentId,
     contact: usize,
+    is_ef: bool,
 }
 
 /// The intersection window of a segment: full range and box when the
@@ -1459,6 +1607,440 @@ fn coincident_circle_parts(
 }
 
 // ---------------------------------------------------------------------------
+// Edge/face
+// ---------------------------------------------------------------------------
+
+/// Whether a parameter window sits inside a zone within the deciding
+/// tolerance (the reference's IsInRange containment arm).
+fn is_in_range(zone: (f64, f64), window: (f64, f64), tol: f64) -> bool {
+    window.0 >= zone.0 - tol && window.1 <= zone.1 + tol
+}
+
+/// Vertex/face forced pass (the reference's ForceInterfVF): a projection
+/// that reaches the face's domain records the contact even when the
+/// distance overshoots the band (the -2 arm). Answers whether the vertex
+/// counts as interfering.
+fn force_vf(engine: &mut crate::engine::SplitEngine, row: RowId, face: RowId, fuzzy: f64) -> bool {
+    if engine.table.has_interference(row, face) {
+        return true;
+    }
+    let sdv = engine.table.resolve_same_surface(row);
+    let tol_v = engine.table.tolerance_of(sdv);
+    let tol_f = engine.table.tolerance_of(face);
+    let point = engine.table.vertex_point(sdv);
+    let Some((u, v, dist)) = compute_vf(engine, face, point, tol_v, tol_f, fuzzy) else {
+        // The forced arm also accepts an over-band projection whose foot
+        // still lands inside the face.
+        let inside_only = compute_vf_over_band(engine, face, point);
+        let Some((u, v)) = inside_only else {
+            return false;
+        };
+        engine.table.contacts_vf_mut().push(ContactVf {
+            vertex: row,
+            face,
+            u,
+            v,
+            new_vertex: None,
+        });
+        engine.table.add_interference(row, face);
+        engine.table.sides_mut(face).vertices_in.insert(sdv);
+        return true;
+    };
+    engine.table.contacts_vf_mut().push(ContactVf {
+        vertex: row,
+        face,
+        u,
+        v,
+        new_vertex: None,
+    });
+    engine.table.add_interference(row, face);
+    let nvx = update_vertex(&mut engine.table, sdv, dist + tol_f);
+    engine.table.sides_mut(face).vertices_in.insert(nvx);
+    true
+}
+
+/// The over-band projection of a point onto a face (the forced arm's
+/// -2 acceptance): the foot's parameters when it lands inside the face.
+fn compute_vf_over_band(
+    engine: &crate::engine::SplitEngine,
+    face: RowId,
+    point: Point3<f64>,
+) -> Option<(f64, f64)> {
+    let row = engine.table.row(face);
+    let surface = engine
+        .bodies
+        .get(row.operand as usize)?
+        .face(ocad_topo::FaceId(row.source))
+        .ok()?
+        .surface
+        .clone();
+    let (u, v) = crate::domain::surface_to_uv(&surface, point).ok()?;
+    let inside = crate::domain::point_in_domain(
+        &engine.bodies[row.operand as usize],
+        ocad_topo::FaceId(row.source),
+        u,
+        v,
+        &ocad_math::Tolerances::spike(),
+    )
+    .ok()?;
+    if inside != crate::domain::DomainSide::Inside {
+        return None;
+    }
+    Some((u, v))
+}
+
+/// Edge/face (§27.3): the phase-head shrunk fill, the closed-form
+/// common-part judgment over the face's domain, the on-pave arms, the
+/// riding blocks with their faces, the fused crossing vertices, and the
+/// IN bookkeeping rebuild.
+fn phase_ef(engine: &mut crate::engine::SplitEngine) {
+    let fuzzy = engine.table.tolerance().fuzzy;
+    let pairs = pairscan::scan(&engine.table, RowKind::Edge, RowKind::Face);
+    fill_shrunk_data(&mut engine.table, &pairs, fuzzy);
+
+    // The faces' sides exist before the walk (the reference's
+    // ChangeFaceInfo per pair).
+    let mut face_rows = Vec::new();
+    for &(_, f) in &pairs {
+        if !face_rows.contains(&f) {
+            face_rows.push(f);
+        }
+    }
+    for f in &face_rows {
+        engine.table.sides_mut(*f);
+    }
+
+    // Pass one (immutable): the candidates' common parts.
+    struct Candidate {
+        edge: RowId,
+        face: RowId,
+        seg: SegmentId,
+        parts: Vec<crate::ef::EfPart>,
+        line_plane: bool,
+    }
+    let mut cands: Vec<Candidate> = Vec::new();
+    {
+        let table = &engine.table;
+        let bodies = &engine.bodies;
+        for (a, b) in pairs {
+            let (e, f) = if table.row(a).kind == RowKind::Edge {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            if table.row(e).flag.is_some() {
+                continue;
+            }
+            let on_segs = match table.sides_of(f) {
+                Some(sides) => sides.blocks_on.clone(),
+                None => continue,
+            };
+            let tol_e = table.tolerance_of(e);
+            let tol_f = table.tolerance_of(f);
+            let surface = bodies[table.row(f).operand as usize]
+                .face(ocad_topo::FaceId(table.row(f).source))
+                .ok()
+                .map(|g| g.surface.clone());
+            let Some(surface) = surface else { continue };
+            let face_id = ocad_topo::FaceId(table.row(f).source);
+            let body = &bodies[table.row(f).operand as usize];
+            let domain = move |u: f64, v: f64| {
+                crate::domain::point_in_domain(body, face_id, u, v, &ocad_math::Tolerances::spike())
+                    != Ok(crate::domain::DomainSide::Outside)
+            };
+            for &sid in table.segments_of(e) {
+                let rep = table.real_segment(sid);
+                if on_segs.contains(&rep) {
+                    continue;
+                }
+                let Some(win) = segment_window(table, sid) else {
+                    continue;
+                };
+                if !bounds_overlap(&win.bounds, &table.bounds_of(f)) {
+                    continue;
+                }
+                let Some(curve) = table.edge_curve(table.segment(sid).original_edge).cloned()
+                else {
+                    continue;
+                };
+                let line_plane = matches!(curve, Curve3::Line(_))
+                    && matches!(surface, ocad_brep::Surface::Plane(_));
+                let parts =
+                    crate::ef::edge_face_parts(&curve, win.range, tol_e + tol_f, &surface, &domain);
+                if parts.is_empty() {
+                    continue;
+                }
+                cands.push(Candidate {
+                    edge: e,
+                    face: f,
+                    seg: sid,
+                    parts,
+                    line_plane,
+                });
+            }
+        }
+    }
+
+    // Pass two (mutable): the records, the on-pave arms, the candidates.
+    let mut cpbs: Vec<Cpb> = Vec::new();
+    let mut block_faces: BTreeMap<SegmentId, Vec<RowId>> = BTreeMap::new();
+    let mut touched: BTreeSet<RowId> = BTreeSet::new();
+    for cand in cands {
+        let seg = engine.table.segment(cand.seg);
+        let (n0, n1) = seg.indices();
+        let range = seg.range();
+        let splittable = seg.splittable;
+        let shrunk = if seg.has_shrunk_data() {
+            (seg.ts1, seg.ts2)
+        } else {
+            range
+        };
+        let curve = engine.table.edge_curve(seg.original_edge).cloned();
+        let (on_v, in_v) = match engine.table.sides_of(cand.face) {
+            Some(s) => (s.vertices_on.clone(), s.vertices_in.clone()),
+            None => continue,
+        };
+        let is_face_pave = |v: RowId| on_v.contains(&v) || in_v.contains(&v);
+        for part in &cand.parts {
+            touched.insert(cand.face);
+            match *part {
+                crate::ef::EfPart::Ride { window } => {
+                    let mid = 0.5 * (window.0 + window.1);
+                    let point = curve
+                        .as_ref()
+                        .and_then(|c| c.point(mid).ok())
+                        .unwrap_or(Point3::origin());
+                    let both = is_face_pave(n0) && is_face_pave(n1);
+                    engine
+                        .table
+                        .contacts_ef_mut()
+                        .push(crate::ledger::ContactEf {
+                            edge: cand.edge,
+                            face: cand.face,
+                            point,
+                            edge_parameter: mid,
+                            new_vertex: None,
+                            common: Some(crate::ledger::CommonPart::Ride),
+                        });
+                    engine.table.add_interference(cand.edge, cand.face);
+                    if both {
+                        block_faces.entry(cand.seg).or_default().push(cand.face);
+                    }
+                }
+                crate::ef::EfPart::Point { t, window } => {
+                    let mut on_pave = [
+                        is_in_range((range.0, shrunk.0), window, 5.0e-8),
+                        is_in_range((shrunk.1, range.1), window, 5.0e-8),
+                    ];
+                    let bv = [is_face_pave(n0), is_face_pave(n1)];
+                    // The line/plane arm widens the acceptance: either
+                    // end suffices when both sit on face paves.
+                    let both_paves = (on_pave[0] && on_pave[1])
+                        || (cand.line_plane && (on_pave[0] || on_pave[1]));
+                    if both_paves && bv[0] && bv[1] {
+                        let point = curve
+                            .as_ref()
+                            .and_then(|c| c.point(t).ok())
+                            .unwrap_or(Point3::origin());
+                        engine
+                            .table
+                            .contacts_ef_mut()
+                            .push(crate::ledger::ContactEf {
+                                edge: cand.edge,
+                                face: cand.face,
+                                point,
+                                edge_parameter: t,
+                                new_vertex: None,
+                                common: Some(crate::ledger::CommonPart::Ride),
+                            });
+                        engine.table.add_interference(cand.edge, cand.face);
+                        block_faces.entry(cand.seg).or_default().push(cand.face);
+                        continue;
+                    }
+                    if !splittable {
+                        continue;
+                    }
+                    let endpoints = [n0, n1];
+                    for (j, pave) in on_pave.iter_mut().enumerate() {
+                        if *pave && !bv[j] {
+                            *pave = force_vf(engine, endpoints[j], cand.face, fuzzy);
+                        }
+                    }
+                    if on_pave[0] || on_pave[1] {
+                        // Touching near a pave: grow the existing vertex
+                        // when the meeting is real, then stop.
+                        let pnew = curve
+                            .as_ref()
+                            .and_then(|c| c.point(t).ok())
+                            .unwrap_or(Point3::origin());
+                        let foot_dist =
+                            compute_vf(engine, cand.face, pnew, 0.0, 0.0, -f64::INFINITY)
+                                .map(|(_, _, d)| d)
+                                .unwrap_or(f64::INFINITY);
+                        if foot_dist < 1.0e-9 {
+                            for (j, pave) in on_pave.iter().enumerate() {
+                                if *pave {
+                                    let v = endpoints[j];
+                                    let dist = pdist(engine.table.vertex_point(v), pnew);
+                                    update_vertex(&mut engine.table, v, dist);
+                                    engine.table.mark_avoid_extension(v);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let pnew = curve
+                        .as_ref()
+                        .and_then(|c| c.point(t).ok())
+                        .unwrap_or(Point3::origin());
+                    let tol_e = engine.table.tolerance_of(cand.edge);
+                    let tol_f = engine.table.tolerance_of(cand.face);
+                    let mut tol_new = (tol_e + tol_f + 1.0e-12).max(tol_e.max(tol_f));
+                    if cand.line_plane {
+                        tol_new = tol_new.max(0.5 * (window.1 - window.0));
+                    }
+                    if !in_domain_tol(engine, cand.face, pnew, tol_new) {
+                        continue;
+                    }
+                    let dup = on_v.iter().any(|&v| {
+                        let sum = tol_new + engine.table.tolerance_of(v);
+                        pdist_sq(pnew, engine.table.vertex_point(v)) < sum * sum
+                    });
+                    if dup {
+                        continue;
+                    }
+                    engine
+                        .table
+                        .contacts_ef_mut()
+                        .push(crate::ledger::ContactEf {
+                            edge: cand.edge,
+                            face: cand.face,
+                            point: pnew,
+                            edge_parameter: t,
+                            new_vertex: None,
+                            common: Some(crate::ledger::CommonPart::Point),
+                        });
+                    engine.table.add_interference(cand.edge, cand.face);
+                    cpbs.push(Cpb {
+                        point: pnew,
+                        tolerance: tol_new,
+                        s1: cand.seg,
+                        s2: cand.seg,
+                        contact: engine.table.contacts_ef().len() - 1,
+                        is_ef: true,
+                    });
+                }
+            }
+        }
+    }
+
+    // The riding blocks join groups that carry their faces.
+    for (seg, faces) in &block_faces {
+        let gid = match engine.table.group_of(*seg) {
+            Some(gid) => gid,
+            None => engine.table.add_group_member(None, *seg),
+        };
+        engine.table.group_append_faces(gid, faces);
+    }
+    // Group tolerance arrives with the tolerance events (slice 4 hook).
+    perform_new_vertices(&mut engine.table, &mut cpbs, fuzzy);
+    rebuild_face_info_in(engine, &touched);
+}
+
+/// The face's domain test at a tolerance (the reference's
+/// IsPointInFace(point, face, tol)).
+fn in_domain_tol(
+    engine: &crate::engine::SplitEngine,
+    face: RowId,
+    point: Point3<f64>,
+    tol: f64,
+) -> bool {
+    let row = engine.table.row(face);
+    let Some(body) = engine.bodies.get(row.operand as usize) else {
+        return false;
+    };
+    let Ok(geo) = body.face(ocad_topo::FaceId(row.source)) else {
+        return false;
+    };
+    let Ok((u, v)) = crate::domain::surface_to_uv(&geo.surface, point) else {
+        return false;
+    };
+    crate::domain::point_in_domain(
+        body,
+        ocad_topo::FaceId(row.source),
+        u,
+        v,
+        &ocad_math::Tolerances {
+            linear: tol,
+            angular: 1.0e-12,
+        },
+    ) == Ok(crate::domain::DomainSide::Inside)
+}
+
+/// Rebuilds the IN bookkeeping of the touched faces from the contacts
+/// (the reference's UpdateFaceInfoIn).
+fn rebuild_face_info_in(engine: &mut crate::engine::SplitEngine, faces: &BTreeSet<RowId>) {
+    for &f in faces {
+        // Recompute the ON side from the boundary, then the IN side from
+        // the contacts.
+        let mut on: Vec<SegmentId> = Vec::new();
+        let mut on_v: Vec<RowId> = Vec::new();
+        let sub = engine.table.row(f).sub_rows.clone();
+        for r in sub {
+            if engine.table.row(r).kind == RowKind::Edge {
+                for &sid in engine.table.segments_of(r) {
+                    let seg = engine.table.segment(sid);
+                    on_v.push(seg.first.vertex);
+                    on_v.push(seg.last.vertex);
+                    on.push(engine.table.real_segment(sid));
+                }
+            }
+        }
+        // Collect the IN members from the contacts first, then write.
+        let mut in_v: Vec<RowId> = Vec::new();
+        let mut in_b: Vec<SegmentId> = Vec::new();
+        for ct in engine.table.contacts_vf() {
+            if ct.face == f {
+                in_v.push(engine.table.resolve_same_surface(ct.vertex));
+            }
+        }
+        for ct in engine.table.contacts_ef() {
+            if ct.face != f {
+                continue;
+            }
+            if let Some(nv) = ct.new_vertex {
+                in_v.push(engine.table.resolve_same_surface(nv));
+            } else if ct.common == Some(crate::ledger::CommonPart::Ride) {
+                // The riding segments sit in the groups carrying this
+                // face.
+                for &sid in engine.table.segments_of(ct.edge) {
+                    let rep = engine.table.real_segment(sid);
+                    if let Some(gid) = engine.table.group_of(rep) {
+                        if engine.table.group(gid).faces.contains(&f) {
+                            in_b.push(rep);
+                        }
+                    }
+                }
+            }
+        }
+        let sides = engine.table.sides_mut(f);
+        sides.clear_on_in();
+        for v in on_v {
+            sides.vertices_on.insert(v);
+        }
+        for sid in on {
+            sides.blocks_on.insert(sid);
+        }
+        for v in in_v {
+            sides.vertices_in.insert(v);
+        }
+        for sid in in_b {
+            sides.blocks_in.insert(sid);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Edge/edge phase helpers
 // ---------------------------------------------------------------------------
 
@@ -1589,6 +2171,7 @@ fn vertex_arm(
         s1,
         s2,
         contact: contact_index,
+        is_ef: false,
     });
     true
 }
@@ -1695,7 +2278,11 @@ fn perform_new_vertices(table: &mut SplitTable, cpbs: &mut [Cpb], fuzzy: f64) {
         for &i in chain {
             row_of[i] = Some(row);
             let contact = cpbs[i].contact;
-            table.contacts_ee_mut()[contact].new_vertex = Some(row);
+            if cpbs[i].is_ef {
+                table.contacts_ef_mut()[contact].new_vertex = Some(row);
+            } else {
+                table.contacts_ee_mut()[contact].new_vertex = Some(row);
+            }
         }
     }
     // Segment-to-vertices map for the cut pass.
