@@ -1820,6 +1820,14 @@ domain 的锥/球墙支持。
   对 (含平移与退化边) 在 Init/Prepare/Vv 摘要逐字段相等, 断言"转换
   不漏进计算"。
 
+**钉测落地 (`ocad-build tests/nurbs_reference_truth.rs`, 2026-12-13)**:
+常量自 probe-nurbs 的 JSON 复制进测试源 (bspl_ops scipy 锚点同形):
+盒六面世界极点多重集逐位、盒边 degree-1 + 裁剪域保持、柱墙节点值
+{0, 2π/3, 4π/3, 2π} (我们 clamped {3,2,2,3} vs 参考 periodic {2,2,2,2},
+分歧在案)、柱墙权 {1,0.5} 交替 (我们第 7 列 = seam 重复列, 映射
+i%6 对账)、柱顶圆 periodic 6 极点形态经测试内小求值器与我们全域
+网格逐点对 (1e-9 带)。重取配方 = 重跑 probe-nurbs, 常量随 JSON 更新。
+
 **DRAWEXE 真值探针 (`cargo xtask probe-nurbs`, 2026-12-13)**: 对钉死的
 本地 DRAWEXE (83f9abe947, ~/works/OCCT-install; 查找与环境注入走
 audit-step 的 find_drawexe/apply_occt_env, 已适配安装前缀布局
