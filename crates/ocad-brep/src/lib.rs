@@ -66,28 +66,28 @@ pub struct OffsetCurve3 {
 
 impl Curve3 {
     /// Point at parameter `t`.
-    pub fn point(&self, t: f64) -> Result<Point3<f64>, GeomError> {
+    pub fn point(&self, t: f64) -> Result<Point3<f64>, BodyError> {
         match self {
             Curve3::Line(c) => Ok(c.point(t)),
             Curve3::Circle(c) => Ok(c.point(t)),
             Curve3::Ellipse(c) => Ok(c.point(t)),
             Curve3::Parabola(c) => Ok(c.point(t)),
             Curve3::Hyperbola(c) => Ok(c.point(t)),
-            Curve3::Spline(c) => c.point(t).map_err(|_| GeomError::Evaluation),
+            Curve3::Spline(c) => c.point(t).map_err(|_| BodyError::Evaluation),
             Curve3::Trimmed(t2) => t2.basis.point(t),
             Curve3::Offset(o) => Ok(offset3_point(&o.basis, t, o.distance, o.ref_dir)),
         }
     }
 
     /// First derivative at `t`.
-    pub fn derivative(&self, t: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+    pub fn derivative(&self, t: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
         match self {
             Curve3::Line(c) => Ok(c.derivative()),
             Curve3::Circle(c) => Ok(c.derivative(t)),
             Curve3::Ellipse(c) => Ok(c.derivative(t)),
             Curve3::Parabola(c) => Ok(c.derivative(t)),
             Curve3::Hyperbola(c) => Ok(c.derivative(t)),
-            Curve3::Spline(c) => c.derivative(t).map_err(|_| GeomError::Evaluation),
+            Curve3::Spline(c) => c.derivative(t).map_err(|_| BodyError::Evaluation),
             Curve3::Trimmed(t2) => {
                 let d = t2.basis.derivative(t)?;
                 Ok(if t2.sense { d } else { -d })
@@ -105,14 +105,14 @@ impl Curve3 {
     }
 
     /// Second derivative at `t`.
-    pub fn second_derivative(&self, t: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+    pub fn second_derivative(&self, t: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
         match self {
             Curve3::Line(c) => Ok(c.second_derivative()),
             Curve3::Circle(c) => Ok(c.second_derivative(t)),
             Curve3::Ellipse(c) => Ok(c.second_derivative(t)),
             Curve3::Parabola(c) => Ok(c.second_derivative()),
             Curve3::Hyperbola(c) => Ok(c.second_derivative(t)),
-            Curve3::Spline(c) => c.second_derivative(t).map_err(|_| GeomError::Evaluation),
+            Curve3::Spline(c) => c.second_derivative(t).map_err(|_| BodyError::Evaluation),
             Curve3::Trimmed(t2) => t2.basis.second_derivative(t),
             Curve3::Offset(_) => {
                 // Second derivative rides on the same centered-difference
@@ -243,15 +243,15 @@ impl Surface {
     }
 
     /// Position plus the parametrization normal, for the analytic variants.
-    pub fn evaluate(&self, u: f64, v: f64) -> Result<ocad_geom::SurfacePoint, GeomError> {
+    pub fn evaluate(&self, u: f64, v: f64) -> Result<ocad_geom::SurfacePoint, BodyError> {
         self.analytic()
             .map(|a| a.evaluate(u, v))
-            .ok_or(GeomError::Evaluation)
+            .ok_or(BodyError::Evaluation)
     }
 
     /// The `du x dv` direction of the uv parametrization (constant for
     /// planes and quadrics of revolution, pole-dependent otherwise).
-    pub fn parametrization_normal(&self) -> Result<nalgebra::Vector3<f64>, GeomError> {
+    pub fn parametrization_normal(&self) -> Result<nalgebra::Vector3<f64>, BodyError> {
         match self {
             Surface::Plane(s) => Ok(s.normal()),
             Surface::Cylinder(s) => Ok(s.x_dir().cross(&s.y_dir())),
@@ -260,21 +260,21 @@ impl Surface {
             | Surface::Spline(_)
             | Surface::Cone(_)
             | Surface::Revolution(_)
-            | Surface::Offset(_) => Err(GeomError::Unsupported),
+            | Surface::Offset(_) => Err(BodyError::Unsupported),
         }
     }
 
     /// Position, for any variant.
-    pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+    pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, BodyError> {
         match self {
             Surface::Plane(s) => Ok(s.point(u, v)),
             Surface::Cylinder(s) => Ok(s.point(u, v)),
             Surface::Cone(s) => Ok(s.point(u, v)),
             Surface::Sphere(s) => Ok(s.point(u, v)),
             Surface::Torus(s) => Ok(s.point(u, v)),
-            Surface::Spline(s) => s.point(u, v).map_err(|_| GeomError::Evaluation),
-            Surface::Revolution(s) => s.point(u, v).map_err(|_| GeomError::Evaluation),
-            Surface::Offset(s) => s.point(u, v).map_err(|_| GeomError::Evaluation),
+            Surface::Spline(s) => s.point(u, v).map_err(|_| BodyError::Evaluation),
+            Surface::Revolution(s) => s.point(u, v).map_err(|_| BodyError::Evaluation),
+            Surface::Offset(s) => s.point(u, v).map_err(|_| BodyError::Evaluation),
         }
     }
 }
@@ -293,7 +293,7 @@ pub struct OffsetSurface {
 impl OffsetSurface {
     /// Position at `(u, v)`: the basis point plus the offset along the
     /// basis normal (the reference's `P = B + d * N` shape).
-    pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+    pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, BodyError> {
         let base = self.basis.point(u, v)?;
         let (du, dv) = basis_derivatives(&self.basis, u, v)?;
         let n = du.cross(&dv);
@@ -307,15 +307,15 @@ impl OffsetSurface {
     }
 
     /// The basis point at `(u, v)` (the offset's own basis evaluation).
-    pub fn basis_point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+    pub fn basis_point(&self, u: f64, v: f64) -> Result<Point3<f64>, BodyError> {
         self.basis.point(u, v)
     }
 
     /// The offset's domain: the basis domain.
-    pub fn domain(&self) -> Result<UvDomain, GeomError> {
+    pub fn domain(&self) -> Result<UvDomain, BodyError> {
         match &self.basis {
             Surface::Spline(s) => Ok(s.domain()),
-            _ => Err(GeomError::Unsupported),
+            _ => Err(BodyError::Unsupported),
         }
     }
 
@@ -339,14 +339,14 @@ fn basis_derivatives(
     basis: &Surface,
     u: f64,
     v: f64,
-) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), GeomError> {
+) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), BodyError> {
     match basis {
         Surface::Spline(s) => {
-            let du = s.u_derivative(u, v).map_err(|_| GeomError::Evaluation)?;
-            let dv = s.v_derivative(u, v).map_err(|_| GeomError::Evaluation)?;
+            let du = s.u_derivative(u, v).map_err(|_| BodyError::Evaluation)?;
+            let dv = s.v_derivative(u, v).map_err(|_| BodyError::Evaluation)?;
             Ok((du, dv))
         }
-        _ => Err(GeomError::Unsupported),
+        _ => Err(BodyError::Unsupported),
     }
 }
 
@@ -370,9 +370,9 @@ impl RevolutionSurface {
         basis: Curve3,
         origin: Point3<f64>,
         dir: nalgebra::Vector3<f64>,
-    ) -> Result<Self, GeomError> {
+    ) -> Result<Self, BodyError> {
         if !dir.iter().all(|v| v.is_finite()) || dir.norm() <= 1e-12 {
-            return Err(GeomError::Unsupported);
+            return Err(BodyError::Unsupported);
         }
         Ok(Self {
             basis,
@@ -389,43 +389,43 @@ impl RevolutionSurface {
     /// The rotation carrying the basis point from angle 0 to `u`
     /// (Rodrigues' formula — a rotation about `dir` is exact in
     /// `+ - * /` arithmetic).
-    fn rotated(&self, v: f64, u: f64) -> Result<Point3<f64>, GeomError> {
+    fn rotated(&self, v: f64, u: f64) -> Result<Point3<f64>, BodyError> {
         let p = self.basis.point(v)?;
         Ok(rotate_about(&p, self.origin, self.dir, u))
     }
 
     /// Position at `(u, v)`.
-    pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+    pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, BodyError> {
         self.rotated(v, u)
     }
 
     /// `dP/du = w x (P - origin)`: the angular speed of the rotation.
-    pub fn u_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+    pub fn u_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
         let p = self.rotated(v, u)?;
         Ok(self.dir.cross(&(p - self.origin)))
     }
 
     /// `dP/dv`: the basis tangent, carried through the same rotation.
-    pub fn v_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+    pub fn v_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
         let t = self.basis.derivative(v)?;
         Ok(rotate_about(&(self.origin + t), self.origin, self.dir, u) - self.origin)
     }
 
     /// `d2P/du2 = w x (w x (P - origin))`.
-    pub fn uu_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+    pub fn uu_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
         let du = self.u_derivative(u, v)?;
         Ok(self.dir.cross(&du))
     }
 
     /// `d2P/dv2`: the basis second derivative, carried through the same
     /// rotation.
-    pub fn vv_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+    pub fn vv_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
         let k = self.basis.second_derivative(v)?;
         Ok(rotate_about(&(self.origin + k), self.origin, self.dir, u) - self.origin)
     }
 
     /// `d2P/dudv = w x dP/dv` (the u-derivative of the carried tangent).
-    pub fn uv_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+    pub fn uv_derivative(&self, u: f64, v: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
         let dv = self.v_derivative(u, v)?;
         Ok(self.dir.cross(&dv))
     }
@@ -498,7 +498,7 @@ pub struct Body {
 
 /// Errors raised while binding geometry to topology.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
-pub enum GeomError {
+pub enum BodyError {
     /// A lookup hit an index that has no bound geometry.
     #[error("entity has no bound geometry")]
     Missing,
@@ -526,47 +526,47 @@ impl Body {
     }
 
     /// Point of `vertex`.
-    pub fn point(&self, vertex: VertexId) -> Result<Point3<f64>, GeomError> {
+    pub fn point(&self, vertex: VertexId) -> Result<Point3<f64>, BodyError> {
         self.points
             .get(vertex.0 as usize)
             .copied()
-            .ok_or(GeomError::Missing)
+            .ok_or(BodyError::Missing)
     }
 
     /// Geometry of `edge`.
-    pub fn edge(&self, edge: EdgeId) -> Result<&EdgeGeometry, GeomError> {
-        self.edges.get(edge.0 as usize).ok_or(GeomError::Missing)
+    pub fn edge(&self, edge: EdgeId) -> Result<&EdgeGeometry, BodyError> {
+        self.edges.get(edge.0 as usize).ok_or(BodyError::Missing)
     }
 
     /// Geometry of `face`.
-    pub fn face(&self, face: FaceId) -> Result<&FaceGeometry, GeomError> {
-        self.faces.get(face.0 as usize).ok_or(GeomError::Missing)
+    pub fn face(&self, face: FaceId) -> Result<&FaceGeometry, BodyError> {
+        self.faces.get(face.0 as usize).ok_or(BodyError::Missing)
     }
 
     /// Tolerance of `shell`.
-    pub fn shell_tolerance(&self, shell: ShellId) -> Result<f64, GeomError> {
+    pub fn shell_tolerance(&self, shell: ShellId) -> Result<f64, BodyError> {
         self.shells
             .get(shell.0 as usize)
             .copied()
-            .ok_or(GeomError::Missing)
+            .ok_or(BodyError::Missing)
     }
 
     /// The solid (topology payload) of `solid`.
-    pub fn solid(&self, solid: SolidId) -> Result<ocad_topo::SolidData, GeomError> {
+    pub fn solid(&self, solid: SolidId) -> Result<ocad_topo::SolidData, BodyError> {
         self.solids
             .get(solid.0 as usize)
             .copied()
-            .ok_or(GeomError::Missing)
+            .ok_or(BodyError::Missing)
     }
 
     /// Faces of the (single-shell) solid, with shell-level orientation.
-    pub fn solid_faces(&self, solid: SolidId) -> Result<&[ocad_topo::FaceUse], GeomError> {
+    pub fn solid_faces(&self, solid: SolidId) -> Result<&[ocad_topo::FaceUse], BodyError> {
         let shell = self.solid(solid)?.shell;
-        self.topo.shell_faces(shell).ok_or(GeomError::Missing)
+        self.topo.shell_faces(shell).ok_or(BodyError::Missing)
     }
 
     /// Point on an edge at parameter `t`.
-    pub fn edge_point(&self, edge: EdgeId, t: f64) -> Result<Point3<f64>, GeomError> {
+    pub fn edge_point(&self, edge: EdgeId, t: f64) -> Result<Point3<f64>, BodyError> {
         let g = self.edge(edge)?;
         g.curve.point(t)
     }

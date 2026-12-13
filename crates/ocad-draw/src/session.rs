@@ -169,7 +169,7 @@ impl CarrierSurface {
     }
 
     /// Position at `(u, v)` (basis parameters).
-    pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, ocad_brep::GeomError> {
+    pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, ocad_brep::BodyError> {
         self.surface.point(u, v)
     }
 }
