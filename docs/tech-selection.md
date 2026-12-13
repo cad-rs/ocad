@@ -1717,3 +1717,12 @@ domain 的锥/球墙支持。
   (c) P009/P016 球案 (handoff 指认球面 point_in_domain 退化边臂)
   与 P008/P014 大差未动; 11 案逐案点亮即按 (a)(b)(c) 收口推进,
   白名单随修随扩。
+- **P003 打印实证 (2026-12-13 轮内, 打印已还原)**: 圈×盒底 [8,43]
+  的 Ride 部件**已生成** (`e0.2×f1.4 seg[0,1.369] → Ride`, pass-two
+  丢失, 落点待查——嫌疑 = Ride 臂前的 sides_of/块带面路径或记录被
+  后续覆盖); 同时暴露**边界 latch 伪件族**: 无交的线×墙
+  (`e1.0×f0.0`, 竖棱距柱面 0.8) 也出 `Point t=0` 件 (窗 ±2e-9 =
+  tol/slope=100 的形状, 非横贯根亦非 latch 常量), 各臂的窗口
+  构造需逐一对参考核验 (crossing_window/compute_int_range 的 slope
+  与角度输入)。gen: 打印代码已删, 复现 = temp/wp0.5-ef-closure 的
+  对照数据 + 重加打印。
