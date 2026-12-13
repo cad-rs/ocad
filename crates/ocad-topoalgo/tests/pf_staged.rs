@@ -1636,7 +1636,7 @@ const COVERED: &[Phase] = &[
 /// wall-carrier cases (revolution walls and the residual ride-window
 /// rules) join as their rules close, one case per landing (§27.9
 /// whitelist grows per slice).
-const EF_WHITELIST: &[&str] = &["P002", "P003", "P005"];
+const EF_WHITELIST: &[&str] = &["P002", "P003", "P004", "P005"];
 
 /// The whitelist cases' gate: the landed stations plus the Ef stage.
 const EF_COVERED: &[Phase] = &[
