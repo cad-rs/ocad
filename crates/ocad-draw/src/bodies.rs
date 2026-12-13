@@ -4,10 +4,11 @@
 //!
 //! Construction notes carried from the bring-up (do not regress):
 //! the box's six outward labels must agree with the corner loops (the
-//! dynamic `sense` below), and the cylinder keeps the STEP form — two
-//! seam-split half walls plus two full-circle caps whose rings REUSE the
-//! walls' half arcs. Equal-coordinate coplanar bases trigger
-//! DegenerateContact, so placements avoid them.
+//! dynamic `sense` below), and the cylinder keeps the reference form — ONE
+//! wall face whose ring is the seam edge used twice plus the two closed
+//! full-circle cap edges (2V/3E/3F), while the cone still carries the
+//! seam-split form pending its apex handling. Equal-coordinate coplanar
+//! bases trigger DegenerateContact, so placements avoid them.
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
