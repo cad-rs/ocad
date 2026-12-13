@@ -17,6 +17,19 @@ const TOL: SplitTolerance = SplitTolerance {
     fuzzy: 0.0,
 };
 
+/// Overlapping boxes (the P005 form): the vertex/edge station paves
+/// eight interior edge spots through the converted degree-one splines -
+/// the strongest Ve twin.
+#[test]
+fn converted_overlapping_boxes_match_their_twin_through_ve() {
+    let a = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+    let b = translate(
+        &prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap(),
+        [0.2, 0.0, 0.0],
+    );
+    assert_twin_matches(&a, &b);
+}
+
 /// Touching boxes: the vertex/vertex station records the shared-corner
 /// contact on both twins identically.
 #[test]
@@ -50,7 +63,7 @@ fn converted_spheres_match_their_twin_through_vv() {
 fn assert_twin_matches(a: &ocad_brep::Body, b: &ocad_brep::Body) {
     let a_spline = nurbs_convert_body(a, &Tolerances::spike()).unwrap();
     let b_spline = nurbs_convert_body(b, &Tolerances::spike()).unwrap();
-    for phase in [Phase::Init, Phase::Prepare, Phase::Vv] {
+    for phase in [Phase::Init, Phase::Prepare, Phase::Vv, Phase::Ve] {
         let mut analytic = SplitEngine::load(a, b, TOL).unwrap();
         analytic.stop_after = Some(phase);
         let analytic_report = analytic.run().unwrap();
@@ -64,9 +77,50 @@ fn assert_twin_matches(a: &ocad_brep::Body, b: &ocad_brep::Body) {
             converted_report.summaries.last().unwrap(),
         );
         assert_eq!(pa.0, pc.0);
-        assert_eq!(
-            pa.1, pc.1,
-            "twin summaries diverge at {phase:?}: conversion leaked into the computations"
+        compare_with_band(&pa.1, &pc.1, phase);
+    }
+}
+
+/// Station-field comparison under the conversion band: counts,
+/// interference totals, section curves, pooled segments and per-face /
+/// per-edge books must agree exactly; vertex positions and tolerances
+/// ride a 1e-9 band (the converted carriers' Newton floor sits far
+/// inside the 1e-7 shape tolerance).
+fn compare_with_band(
+    a: &ocad_topoalgo::PhaseSummary,
+    b: &ocad_topoalgo::PhaseSummary,
+    phase: Phase,
+) {
+    let ca = &a.counts;
+    let cb = &b.counts;
+    assert_eq!(
+        (ca.n_v, ca.n_e, ca.n_f),
+        (cb.n_v, cb.n_e, cb.n_f),
+        "{phase:?} counts"
+    );
+    assert_eq!(
+        (ca.n_new_v, ca.n_new_e),
+        (cb.n_new_v, cb.n_new_e),
+        "{phase:?} new rows"
+    );
+    assert_eq!(
+        (a.n_vv, a.n_ve, a.n_vf, a.n_ee, a.n_ef, a.n_ff),
+        (b.n_vv, b.n_ve, b.n_vf, b.n_ee, b.n_ef, b.n_ff),
+        "{phase:?} interference counts"
+    );
+    assert_eq!(a.n_curves, b.n_curves, "{phase:?} nIC");
+    assert_eq!(a.n_segments, b.n_segments, "{phase:?} nPB");
+    assert_eq!(a.faces, b.faces, "{phase:?} face books");
+    assert_eq!(a.edges, b.edges, "{phase:?} edge books");
+    assert_eq!(a.vertices.len(), b.vertices.len(), "{phase:?} vertex count");
+    for (i, (va, vb)) in a.vertices.iter().zip(b.vertices.iter()).enumerate() {
+        let d = (va.point - vb.point).norm();
+        assert!(d < 1.0e-9, "{phase:?} vertex {i} moved {d}");
+        assert!(
+            (va.tolerance - vb.tolerance).abs() < 1.0e-12,
+            "{phase:?} vertex {i} tolerance {} vs {}",
+            va.tolerance,
+            vb.tolerance
         );
     }
 }

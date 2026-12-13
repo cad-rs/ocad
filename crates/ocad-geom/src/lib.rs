@@ -14,6 +14,7 @@ pub mod curves2d;
 pub mod error;
 pub mod interpolate;
 pub mod port;
+pub mod project;
 pub mod spline;
 
 pub use analytic::default_plane_x_dir;

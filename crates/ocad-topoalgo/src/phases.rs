@@ -125,20 +125,11 @@ fn project_on_curve(curve: &Curve3, range: (f64, f64), p: Point3<f64>) -> Option
             best
         }
         _ => {
-            // Sampled projection for later carriers.
-            let mut best: Option<(f64, f64)> = None;
-            const STEPS: usize = 64;
-            for i in 0..=STEPS {
-                let t = range.0 + (range.1 - range.0) * (i as f64) / STEPS as f64;
-                let Ok(q) = curve.point(t) else {
-                    continue;
-                };
-                let dist = pdist(q, p);
-                if best.is_none_or(|(_, d0)| dist < d0) {
-                    best = Some((t, dist));
-                }
-            }
-            best
+            // The bounded closest-point primitive (sweep + exact-Hessian
+            // Newton) over the carrier's own domain; the converted
+            // splines' domain equals their edge range.
+            let domain = curve.domain();
+            ocad_geom::project::curve_closest_point(curve, domain, p).ok()
         }
     }
 }

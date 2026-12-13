@@ -1820,6 +1820,23 @@ domain 的锥/球墙支持。
   对 (含平移与退化边) 在 Init/Prepare/Vv 摘要逐字段相等, 断言"转换
   不漏进计算"。
 
+**K4 Ve 样条臂 (2026-12-13, `ocad-geom/src/project.rs` + 接线)**:
+- 原语 `curve_closest_point`/`curve_projection_foot` (挂 `ParamCurve3`
+  trait): 直线载体精确线性解, 其余 = 65 点扫初始化 + Hessian 精确的
+  Newton (g = (P−X)·P', g' = P'·P' + (P−X)·P''), 逐迭代跟踪最优点 +
+  端点竞争。**trait 加 `d2`** (默认 = d1 的中心差分, `BSplineCurve`
+  覆盖精确二阶导) —— 二次收敛, 无 FD 精度地板。
+- **两个实证坑**: (1) 转换载体的参数 ≠ 角度 (TgtThetaOver2 映射),
+  最近点检验只能比足点位置/距离, 不可比参数值; (2) 平坦极小处距离
+  分辨不出次 ulp 改进, best 跟踪并列取最后一步 (`<=`) = 收敛根 ——
+  否则停在倒数第二步 (实测差 9e-9)。
+- 接线: `phases.rs::project_on_curve` 的 `_` 臂换原语 (64 步网格臂
+  退役); `shrink.rs::curve_resolution` 用载体自身 `domain()` 中点
+  (转换样条 domain = 边 range), 死函数 `range_mid` 删除。
+- 门禁: 孪生扩到 **Ve 站** + 按带比较 (计数/干涉/nPB/册全等, 顶点
+  位置 1e-9 带, 容差 1e-12 带) + 新增 P005 型重叠盒对 (八处内棱
+  pave, 最强 Ve 门禁)。四对孪生全绿。
+
 **钉测落地 (`ocad-build tests/nurbs_reference_truth.rs`, 2026-12-13)**:
 常量自 probe-nurbs 的 JSON 复制进测试源 (bspl_ops scipy 锚点同形):
 盒六面世界极点多重集逐位、盒边 degree-1 + 裁剪域保持、柱墙节点值

@@ -58,6 +58,17 @@ pub trait ParamCurve3 {
     fn value(&self, t: f64) -> Result<Point3<f64>, GeomError>;
     /// First derivative at parameter `t`.
     fn d1(&self, t: f64) -> Result<Vector3<f64>, GeomError>;
+    /// Second derivative at parameter `t`. The default is a central
+    /// difference of [`ParamCurve3::d1`] scaled to this view's bounds;
+    /// carriers with an exact second derivative override it (the
+    /// projection Newton needs it for quadratic convergence).
+    fn d2(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
+        let (lo, hi) = self.bounds();
+        let h = (hi - lo) * 1.0e-6;
+        let tp = self.d1((t + h).min(hi))?;
+        let tm = self.d1((t - h).max(lo))?;
+        Ok((tp - tm) / (2.0 * h))
+    }
     /// The parameter bounds of this view of the curve.
     fn bounds(&self) -> (f64, f64);
     /// The carrier kind behind this view.
@@ -179,6 +190,10 @@ impl ParamCurve3 for BSplineCurve {
 
     fn d1(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
         Self::derivative(self, t)
+    }
+
+    fn d2(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
+        Self::second_derivative(self, t)
     }
 
     fn bounds(&self) -> (f64, f64) {

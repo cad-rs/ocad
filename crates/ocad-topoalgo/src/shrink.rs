@@ -51,23 +51,16 @@ pub(crate) fn curve_resolution(curve: &Curve3, tol: f64) -> f64 {
         Curve3::Line(_) => tol,
         Curve3::Circle(c) => tol / c.radius(),
         _ => {
-            // Sampled fallback: the largest |dt| moving the point by tol.
+            // The converted carriers carry their edge range as the knot
+            // domain, so the mid-domain derivative is the honest local
+            // speed (the analytic arms above stay closed-form).
+            let (lo, hi) = curve.domain();
             let df = curve
-                .derivative(range_mid(curve))
+                .derivative((lo + hi) * 0.5)
                 .map(|d| d.norm())
                 .unwrap_or(1.0);
             if df > 1e-12 { tol / df } else { tol }
         }
-    }
-}
-
-fn range_mid(curve: &Curve3) -> f64 {
-    match curve {
-        Curve3::Line(_) | Curve3::Circle(_) => 1.0,
-        // Derivative evaluation needs a valid parameter; splines in the
-        // shrunk path arrive only from later slices, where callers pass
-        // real ranges.
-        _ => 0.0,
     }
 }
 
