@@ -22,4 +22,10 @@
 逐相位逐字段对账 (计数全等; 顶点坐标/容差按 §20 分层)。
 
 **当前对账白名单** (随切片增长, 见 §27.7):
-- (空; 切片 2 起按解析子集逐案点亮)
+- 切片 2 已点亮: 解析案 (`spline: false`, 44 案) 全部五站
+  (Init/Prepare/Vv/Ve/Ee); spline 案 (33 案, 参考经 nurbsconvert
+  采集) 只对账几何盲站 (Init/Prepare), 容差敏感站 PENDING 至样条
+  支持落地 (pf_staged.rs 的 GEOMETRY_BLIND 门控)。对账字段 = counts
+  五项 + 六类干涉计数 + nIC + nPB (nSource 除外 = wire 行分歧);
+  更细粒度: 本文件各站 `interf_pairs` (逐对索引) 与 `edge_pb`
+  (逐边段数) 可支撑超越计数的对账, 随后续切片启用。
