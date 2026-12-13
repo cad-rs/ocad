@@ -126,46 +126,7 @@ impl CarrierSurface {
         if let Some(w) = self.window {
             return w;
         }
-        match &self.surface {
-            Surface::Plane(s) => {
-                // The plane is infinite in both directions; its DRAW
-                // natural bounds are the infinite uv range.
-                let _ = s;
-                (
-                    f64::NEG_INFINITY,
-                    f64::INFINITY,
-                    f64::NEG_INFINITY,
-                    f64::INFINITY,
-                )
-            }
-            Surface::Cylinder(_) | Surface::Cone(_) => {
-                (0.0, std::f64::consts::TAU, f64::NEG_INFINITY, f64::INFINITY)
-            }
-            Surface::Sphere(_) => (
-                0.0,
-                std::f64::consts::TAU,
-                -std::f64::consts::FRAC_PI_2,
-                std::f64::consts::FRAC_PI_2,
-            ),
-            Surface::Torus(_) => (0.0, std::f64::consts::TAU, 0.0, std::f64::consts::TAU),
-            Surface::Spline(s) => {
-                let ((u0, u1), (v0, v1)) = s.domain();
-                (u0, u1, v0, v1)
-            }
-            Surface::Revolution(s) => {
-                let (v0, v1) = s.v_domain();
-                (0.0, std::f64::consts::TAU, v0, v1)
-            }
-            Surface::Offset(s) => match s.domain() {
-                Ok(((u0, u1), (v0, v1))) => (u0, u1, v0, v1),
-                Err(_) => (
-                    f64::NEG_INFINITY,
-                    f64::INFINITY,
-                    f64::NEG_INFINITY,
-                    f64::INFINITY,
-                ),
-            },
-        }
+        self.surface.uv_bounds()
     }
 
     /// Position at `(u, v)` (basis parameters).
