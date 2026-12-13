@@ -994,5 +994,25 @@ BRepAdaptor 拓扑层)。它买到的三样东西——算法不依赖拓扑、�
 4. modeling walk 第三轮:**先精读参考 wire 分割源码**(度>2 节点
    配对规则、zone 构造,规则 6 强制)再动手,消费 FacePcurves。
 5. ocad-draw:cylinder_body 参考形态已就位(e8ae8ad);12 案转绿 =
-  本线验收。
+   本线验收。
 6. 语料:align-nbshapes L8/J1/L2 aligned。
+
+**①落地记录(2026-12-13)**:`ocad-geom/src/port.rs`。`ParamCurve3/2`
+(value/d1/bounds/kind)+ 单一 `CurveKind` enum(两端口共用,无载荷:
+闭式解派发仍在载体封闭 enum 上做,kind 只服务端口级路由,不做下行
+转型通道——适配器没有义务能重新物化载荷,带载荷会开语义漏洞)。
+载体 impl:3D 六种 + 2D 五种叶类型 + `Curve2` 封闭 enum(`Curve2`
+的 spline 臂在此**传播求值错误**,不再走 enum `point` 的
+`unwrap_or_default` 静默原点——端口契约:失败必须浮现,精确 2D
+坐标是 walk 承重件)。`Reversed<T>` 镜像形态定为**参考实现的遍历帧
+规范化**:bounds 不变(恒递增),value 在镜像参数 `a+b−t` 求值、d1
+翻负——拒绝 bounds 互换形态(递增区间假设被 Span>0 检查、弧增量
+符号等全部消费方依赖)。推论:翻转需要有界遍历帧,线族无界载体
+不可直接翻转,开曲线段的反向经 EdgeCurve 的 range 视图获得(②)。
+门测试:有界载体(圆/椭圆/spline,2D+3D+trimmed 窗口)全镜像恒等
+(bounds 不变/端点互换/镜像/双翻恒等/kind 透传)+ 闭合圆翻转闭合 +
+无界载体只报 frames + 2D spline 失败浮现为错误。门状态:geom
+46/0、ci 全绿、geometry 语料 232/0/0。同日顺手件(评审定,零行为):
+brep 访问错误改名 `BodyError`(与 geom `GeomError` 同名异义清理)、
+trace 改注入 sink(内核无 I/O,规则 4;draw 入口安装,test 下保留
+env 后备)、图元文件头陈旧注释刷新。

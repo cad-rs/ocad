@@ -11,6 +11,7 @@ pub mod conics;
 pub mod curves2d;
 pub mod error;
 pub mod interpolate;
+pub mod port;
 pub mod spline;
 
 pub use analytic::default_plane_x_dir;
@@ -22,4 +23,5 @@ pub use curves2d::{
     Circle2, Curve2, Ellipse2, Hyperbola2, Line2, OffsetCurve2, Parabola2, TrimmedCurve2,
 };
 pub use error::GeomError;
+pub use port::{CurveKind, ParamCurve2, ParamCurve3, Reversed};
 pub use spline::{BSplineCurve, BSplineSurface};
