@@ -459,13 +459,16 @@ pub fn loop_uv_signed_area(
         let mut twice_area = 0.0;
         for use_ in uses {
             let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
-            let (p0, p1) =
-                traversal_endpoints(&edge_geometry.curve, edge_geometry.range, use_.forward)?;
+            let (p0, p1) = traversal_endpoints(
+                &edge_geometry.curve,
+                edge_geometry.range,
+                use_.sense.is_forward(),
+            )?;
             let (u0, v0) = surface_to_uv(&geometry.surface, p0)?;
             let (u1, v1) = surface_to_uv(&geometry.surface, p1)?;
             twice_area += u0 * v1 - u1 * v0;
             if let Curve3::Circle(c) = &edge_geometry.curve {
-                let delta = if use_.forward {
+                let delta = if use_.sense.is_forward() {
                     edge_geometry.range.1 - edge_geometry.range.0
                 } else {
                     edge_geometry.range.0 - edge_geometry.range.1
@@ -492,8 +495,11 @@ pub fn loop_uv_signed_area(
     let mut cursor: Option<f64> = None;
     for use_ in uses {
         let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
-        let (p0, p1) =
-            traversal_endpoints(&edge_geometry.curve, edge_geometry.range, use_.forward)?;
+        let (p0, p1) = traversal_endpoints(
+            &edge_geometry.curve,
+            edge_geometry.range,
+            use_.sense.is_forward(),
+        )?;
         let (raw0, v0) = surface_to_uv(&geometry.surface, p0)?;
         let (raw1, v1) = surface_to_uv(&geometry.surface, p1)?;
         let (u0, u1) = match (&edge_geometry.curve, cursor) {
@@ -505,7 +511,7 @@ pub fn loop_uv_signed_area(
                     _ => unreachable!("matched circle"),
                 };
                 let winding = c.normal().dot(&axis).signum();
-                let delta = if use_.forward {
+                let delta = if use_.sense.is_forward() {
                     edge_geometry.range.1 - edge_geometry.range.0
                 } else {
                     edge_geometry.range.0 - edge_geometry.range.1
@@ -577,11 +583,14 @@ pub fn planar_loop_area_along(
     let mut twice_area = 0.0;
     for use_ in uses {
         let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
-        let (p0, p1) =
-            traversal_endpoints(&edge_geometry.curve, edge_geometry.range, use_.forward)?;
+        let (p0, p1) = traversal_endpoints(
+            &edge_geometry.curve,
+            edge_geometry.range,
+            use_.sense.is_forward(),
+        )?;
         twice_area += p0.coords.cross(&p1.coords).dot(&n);
         if let Curve3::Circle(c) = &edge_geometry.curve {
-            let delta = if use_.forward {
+            let delta = if use_.sense.is_forward() {
                 edge_geometry.range.1 - edge_geometry.range.0
             } else {
                 edge_geometry.range.0 - edge_geometry.range.1
@@ -639,7 +648,7 @@ pub fn orient_face_loops(
                     .rev()
                     .map(|u| ocad_topo::EdgeUse {
                         edge: u.edge,
-                        forward: !u.forward,
+                        sense: u.sense.flipped(),
                     })
                     .collect(),
             });
@@ -655,6 +664,7 @@ mod tests {
     use ocad_build::BodyBuilder;
     use ocad_geom::{Circle3, Cylinder, Line3};
     use ocad_topo::Loop;
+    use ocad_topo::Sense;
 
     fn tols() -> Tolerances {
         Tolerances::spike()
@@ -727,19 +737,19 @@ mod tests {
             uses: vec![
                 EdgeUse {
                     edge: e_ruling_seam,
-                    forward: true,
+                    sense: Sense::Forward,
                 },
                 EdgeUse {
                     edge: e_arc_top,
-                    forward: true,
+                    sense: Sense::Forward,
                 },
                 EdgeUse {
                     edge: e_ruling_seam2,
-                    forward: false,
+                    sense: Sense::Reversed,
                 },
                 EdgeUse {
                     edge: e_arc_bottom,
-                    forward: false,
+                    sense: Sense::Reversed,
                 },
             ],
         };
@@ -782,11 +792,11 @@ mod tests {
             uses: vec![
                 EdgeUse {
                     edge: e_upper,
-                    forward: true,
+                    sense: Sense::Forward,
                 },
                 EdgeUse {
                     edge: e_lower,
-                    forward: true,
+                    sense: Sense::Forward,
                 },
             ],
         };

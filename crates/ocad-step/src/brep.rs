@@ -16,7 +16,7 @@ use nalgebra::Point3;
 use ocad_brep::{Body, Curve3, EdgeGeometry, Surface};
 use ocad_build::BodyBuilder;
 use ocad_math::Tolerances;
-use ocad_topo::{EdgeUse, FaceUse, Loop};
+use ocad_topo::{EdgeUse, FaceUse, Loop, Sense};
 
 use crate::geom::{MappedCurve, MappedFile, MappedPoint, MappedSurface};
 
@@ -216,7 +216,7 @@ pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Bo
                     .ok_or(BrepError::Missing("edge"))?;
                 uses.push(EdgeUse {
                     edge,
-                    forward: oriented.orientation,
+                    sense: ocad_topo::Sense::from_bool(oriented.orientation),
                 });
             }
             if !bound.orientation {
@@ -225,7 +225,7 @@ pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Bo
                     .rev()
                     .map(|u| EdgeUse {
                         edge: u.edge,
-                        forward: !u.forward,
+                        sense: u.sense.flipped(),
                     })
                     .collect();
             }
@@ -301,7 +301,7 @@ pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Bo
             .ok_or(BrepError::Missing("face"))?;
         face_uses.push(FaceUse {
             face: id,
-            forward: true,
+            sense: Sense::Forward,
         });
     }
     let shell = oriented

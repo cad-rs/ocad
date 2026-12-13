@@ -27,14 +27,52 @@ pub struct ShellId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SolidId(pub u32);
 
-/// One use of an edge inside a loop, with its traversal direction: the loop
-/// runs along the edge curve (`forward`) or against it.
+/// The traversal orientation of one use: along the entity's own
+/// start-to-end parametrization ([`Sense::Forward`]) or against it
+/// ([`Sense::Reversed`]). Named instead of a bool because orientation
+/// flips are the bug class a kernel keeps meeting — a flip is a match
+/// arm, not a `!`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sense {
+    /// Along the entity's own direction.
+    Forward,
+    /// Against the entity's own direction.
+    Reversed,
+}
+
+impl Sense {
+    /// The boundary conversion for file readers and fixtures; kernel
+    /// logic names the sense directly.
+    pub fn from_bool(forward: bool) -> Self {
+        if forward {
+            Sense::Forward
+        } else {
+            Sense::Reversed
+        }
+    }
+
+    /// Whether this is the forward sense.
+    pub fn is_forward(self) -> bool {
+        matches!(self, Sense::Forward)
+    }
+
+    /// The opposite sense.
+    pub fn flipped(self) -> Self {
+        match self {
+            Sense::Forward => Sense::Reversed,
+            Sense::Reversed => Sense::Forward,
+        }
+    }
+}
+
+/// One use of an edge inside a loop, with its traversal orientation: the
+/// loop runs along the edge curve or against it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EdgeUse {
     /// Which edge.
     pub edge: EdgeId,
-    /// Whether traversal follows the edge's own start-to-end direction.
-    pub forward: bool,
+    /// The traversal orientation against the edge's own direction.
+    pub sense: Sense,
 }
 
 /// A closed path of edge uses in traversal order (owned by one face).
@@ -54,13 +92,13 @@ pub struct FaceData {
     pub loops: Vec<Loop>,
 }
 
-/// Face use inside a shell, with the shell-level orientation flag.
+/// Face use inside a shell, with the shell-level orientation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FaceUse {
     /// Which face.
     pub face: FaceId,
     /// Whether the shell traversal agrees with the face's own orientation.
-    pub forward: bool,
+    pub sense: Sense,
 }
 
 /// Shell payload: the faces it bounds.
@@ -233,15 +271,15 @@ mod tests {
                 uses: vec![
                     EdgeUse {
                         edge: e01,
-                        forward: true,
+                        sense: Sense::Forward,
                     },
                     EdgeUse {
                         edge: e12,
-                        forward: true,
+                        sense: Sense::Forward,
                     },
                     EdgeUse {
                         edge: e20,
-                        forward: true,
+                        sense: Sense::Forward,
                     },
                 ],
             },
@@ -250,7 +288,7 @@ mod tests {
         let f2 = topo.add_face(vec![Loop {
             uses: vec![EdgeUse {
                 edge: e13,
-                forward: true,
+                sense: Sense::Forward,
             }],
         }]);
         assert_eq!(topo.face_loops(f1).unwrap().len(), 2);
@@ -259,11 +297,11 @@ mod tests {
         let shell = topo.add_shell(vec![
             FaceUse {
                 face: f1,
-                forward: true,
+                sense: Sense::Forward,
             },
             FaceUse {
                 face: f2,
-                forward: false,
+                sense: Sense::Reversed,
             },
         ]);
         let solid = topo.add_solid(shell).unwrap();

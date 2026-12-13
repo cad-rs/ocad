@@ -91,14 +91,14 @@ pub struct EdgePcurve<'a> {
     surface: &'a Surface,
     curve: &'a Curve3,
     range: (f64, f64),
-    forward: bool,
+    sense: ocad_topo::Sense,
 }
 
 impl<'a> EdgePcurve<'a> {
     /// The pcurve view of one edge use on `surface` (orientation from the
     /// consuming loop use).
-    pub fn new(surface: &'a Surface, geometry: &'a EdgeGeometry, forward: bool) -> Self {
-        Self::on_curve(surface, &geometry.curve, geometry.range, forward)
+    pub fn new(surface: &'a Surface, geometry: &'a EdgeGeometry, sense: ocad_topo::Sense) -> Self {
+        Self::on_curve(surface, &geometry.curve, geometry.range, sense)
     }
 
     /// The pcurve view of a bare trimmed piece on `surface` (a section
@@ -107,13 +107,13 @@ impl<'a> EdgePcurve<'a> {
         surface: &'a Surface,
         curve: &'a Curve3,
         range: (f64, f64),
-        forward: bool,
+        sense: ocad_topo::Sense,
     ) -> Self {
         Self {
             surface,
             curve,
             range,
-            forward,
+            sense,
         }
     }
 
@@ -136,7 +136,7 @@ impl<'a> EdgePcurve<'a> {
                 let (p0, p1) = (line.point(self.range.0), line.point(self.range.1));
                 let v0 = to_uv(&p0)?.1;
                 let v1 = to_uv(&p1)?.1;
-                let (from, to) = if self.forward {
+                let (from, to) = if self.sense.is_forward() {
                     ((entry_u, v0), (entry_u, v1))
                 } else {
                     ((entry_u, v1), (entry_u, v0))
@@ -146,7 +146,7 @@ impl<'a> EdgePcurve<'a> {
             (Surface::Cylinder(cyl), Curve3::Circle(circle)) => {
                 let span = self.range.1 - self.range.0;
                 let winding = circle.normal().dot(&cyl.axis()).signum();
-                let sweep = if self.forward { span } else { -span };
+                let sweep = if self.sense.is_forward() { span } else { -span };
                 if span >= std::f64::consts::TAU - t.angular {
                     let v = to_uv(&circle.point(self.range.0))?.1;
                     let exit = entry_u + winding * std::f64::consts::TAU * self.dir_sign();
@@ -158,7 +158,7 @@ impl<'a> EdgePcurve<'a> {
                     let p1 = circle.point(self.range.1);
                     let v0 = to_uv(&p0)?.1;
                     let v1 = to_uv(&p1)?.1;
-                    let (from, to) = if self.forward {
+                    let (from, to) = if self.sense.is_forward() {
                         ((entry_u, v0), (entry_u + winding * sweep, v1))
                     } else {
                         ((entry_u, v1), (entry_u + winding * sweep, v0))
@@ -174,7 +174,7 @@ impl<'a> EdgePcurve<'a> {
     /// The traversal direction along the raw parametrization: +1 forward,
     /// -1 backward.
     fn dir_sign(&self) -> f64 {
-        if self.forward { 1.0 } else { -1.0 }
+        if self.sense.is_forward() { 1.0 } else { -1.0 }
     }
 
     /// The direct (non-periodic) copy: exact uv endpoints and the true 2D
@@ -194,7 +194,11 @@ impl<'a> EdgePcurve<'a> {
             .value(self.range.1)
             .map_err(|_| PcurveError::Evaluation)?;
         let (uv0, uv1) = (to_uv(&p0)?, to_uv(&p1)?);
-        let (from, to) = if self.forward { (uv0, uv1) } else { (uv1, uv0) };
+        let (from, to) = if self.sense.is_forward() {
+            (uv0, uv1)
+        } else {
+            (uv1, uv0)
+        };
         let payload = match (surface, curve) {
             (Surface::Plane(plane), Curve3::Circle(circle)) => {
                 // The plane's orthonormal uv maps the 3D circle to a uv
@@ -234,7 +238,7 @@ impl<'a> EdgePcurve<'a> {
             to,
             form: PcurveForm::Direct,
             curve: payload,
-            along_raw: self.forward,
+            along_raw: self.sense.is_forward(),
         })
     }
 
@@ -264,7 +268,7 @@ impl<'a> EdgePcurve<'a> {
             to,
             form,
             curve: Curve2::Line(payload),
-            along_raw: self.forward,
+            along_raw: self.sense.is_forward(),
         })
     }
 }
@@ -330,14 +334,14 @@ mod tests {
     fn meridian_copies_follow_the_entry_branch() {
         let line = seam_line(0.0);
         let face = wall();
-        let forward = EdgePcurve::on_curve(&face, &line, (0.0, 50.0), true);
+        let forward = EdgePcurve::on_curve(&face, &line, (0.0, 50.0), ocad_topo::Sense::Forward);
         let c = forward.copy(0.0, &t()).unwrap();
         assert_eq!(c.form, PcurveForm::Meridian);
         assert_eq!(c.from, (0.0, 0.0));
         assert_eq!(c.to, (0.0, 50.0));
         assert!(c.along_raw);
 
-        let backward = EdgePcurve::on_curve(&face, &line, (0.0, 50.0), false);
+        let backward = EdgePcurve::on_curve(&face, &line, (0.0, 50.0), ocad_topo::Sense::Reversed);
         let c = backward.copy(0.0, &t()).unwrap();
         assert_eq!(c.from, (0.0, 50.0));
         assert_eq!(c.to, (0.0, 0.0));
@@ -365,7 +369,7 @@ mod tests {
         );
         let tau = std::f64::consts::TAU;
         let face = wall();
-        let forward = EdgePcurve::on_curve(&face, &circle, (0.0, tau), true);
+        let forward = EdgePcurve::on_curve(&face, &circle, (0.0, tau), ocad_topo::Sense::Forward);
         let c = forward.copy(0.0, &t()).unwrap();
         assert_eq!(c.form, PcurveForm::FullTurn);
         assert_eq!(c.from, (0.0, 50.0));
@@ -373,7 +377,7 @@ mod tests {
         assert!(c.along_raw);
 
         // Backward use entering at tau sweeps back to 0.
-        let backward = EdgePcurve::on_curve(&face, &circle, (0.0, tau), false);
+        let backward = EdgePcurve::on_curve(&face, &circle, (0.0, tau), ocad_topo::Sense::Reversed);
         let c = backward.copy(tau, &t()).unwrap();
         assert_eq!(c.from, (tau, 50.0));
         assert_eq!(c.to, (0.0, 50.0));
@@ -394,13 +398,13 @@ mod tests {
             .unwrap(),
         );
         let face = wall();
-        let forward = EdgePcurve::on_curve(&face, &circle, (0.0, 1.5), true);
+        let forward = EdgePcurve::on_curve(&face, &circle, (0.0, 1.5), ocad_topo::Sense::Forward);
         let c = forward.copy(0.0, &t()).unwrap();
         assert_eq!(c.form, PcurveForm::Arc);
         assert_eq!(c.from, (0.0, 50.0));
         assert_eq!(c.to, (1.5, 50.0));
 
-        let backward = EdgePcurve::on_curve(&face, &circle, (0.0, 1.5), false);
+        let backward = EdgePcurve::on_curve(&face, &circle, (0.0, 1.5), ocad_topo::Sense::Reversed);
         let c = backward.copy(1.5, &t()).unwrap();
         assert_eq!(c.from, (1.5, 50.0));
         assert_eq!(c.to, (0.0, 50.0));
@@ -419,7 +423,12 @@ mod tests {
         .unwrap();
         let arc = Curve3::Circle(circle3);
         let face = plane_face();
-        let view = EdgePcurve::on_curve(&face, &arc, (0.0, std::f64::consts::FRAC_PI_2), true);
+        let view = EdgePcurve::on_curve(
+            &face,
+            &arc,
+            (0.0, std::f64::consts::FRAC_PI_2),
+            ocad_topo::Sense::Forward,
+        );
         let c = view.copy(0.0, &t()).unwrap();
         assert_eq!(c.form, PcurveForm::Direct);
         assert_eq!(c.from, (20.0, 0.0));
@@ -439,7 +448,7 @@ mod tests {
             ocad_geom::Line3::try_new(Point3::new(0.0, 0.0, 50.0), Vector3::new(1.0, 0.0, 0.0))
                 .unwrap(),
         );
-        let view = EdgePcurve::on_curve(&face, &line, (0.0, 5.0), true);
+        let view = EdgePcurve::on_curve(&face, &line, (0.0, 5.0), ocad_topo::Sense::Forward);
         let c = view.copy(0.0, &t()).unwrap();
         assert_eq!(c.from, (0.0, 0.0));
         assert_eq!(c.to, (5.0, 0.0));

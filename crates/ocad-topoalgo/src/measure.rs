@@ -113,7 +113,7 @@ fn cone_u_bounds(
     for uses in loops {
         for use_ in &uses.uses {
             let geometry = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
-            let (start, end) = match use_.forward {
+            let (start, end) = match use_.sense.is_forward() {
                 true => (geometry.range.0, geometry.range.1),
                 false => (geometry.range.1, geometry.range.0),
             };
@@ -338,6 +338,7 @@ mod tests {
     use ocad_brep::{Curve3, EdgeGeometry};
     use ocad_build::BodyBuilder;
     use ocad_geom::{Circle3, Line3, Plane};
+    use ocad_topo::Sense;
     use ocad_topo::{EdgeUse, FaceId, FaceUse, Loop, VertexId};
 
     const X: Vector3<f64> = vector![1.0, 0.0, 0.0];
@@ -379,7 +380,7 @@ mod tests {
                     .unwrap();
                 uses.push(EdgeUse {
                     edge: e,
-                    forward: true,
+                    sense: Sense::Forward,
                 });
             }
             let last = (corners[3], corners[0]);
@@ -395,7 +396,7 @@ mod tests {
                 .unwrap();
             uses.push(EdgeUse {
                 edge: e,
-                forward: true,
+                sense: Sense::Forward,
             });
             b.add_face(
                 Surface::Plane(Plane::try_new(origin, u, v).unwrap()),
@@ -427,7 +428,7 @@ mod tests {
                     .iter()
                     .map(|f| FaceUse {
                         face: *f,
-                        forward: true,
+                        sense: Sense::Forward,
                     })
                     .collect(),
                 &tols(),
@@ -489,19 +490,19 @@ mod tests {
                     uses: vec![
                         EdgeUse {
                             edge: e_bot,
-                            forward: true,
+                            sense: Sense::Forward,
                         },
                         EdgeUse {
                             edge: seam,
-                            forward: true,
+                            sense: Sense::Forward,
                         },
                         EdgeUse {
                             edge: e_top,
-                            forward: false,
+                            sense: Sense::Reversed,
                         },
                         EdgeUse {
                             edge: seam,
-                            forward: false,
+                            sense: Sense::Reversed,
                         },
                     ],
                 }],
@@ -518,7 +519,7 @@ mod tests {
                 vec![Loop {
                     uses: vec![EdgeUse {
                         edge: e_bot,
-                        forward: true,
+                        sense: Sense::Forward,
                     }],
                 }],
                 &tols(),
@@ -531,7 +532,7 @@ mod tests {
                 vec![Loop {
                     uses: vec![EdgeUse {
                         edge: e_top,
-                        forward: true,
+                        sense: Sense::Forward,
                     }],
                 }],
                 &tols(),
@@ -542,15 +543,15 @@ mod tests {
                 vec![
                     FaceUse {
                         face: wall,
-                        forward: true,
+                        sense: Sense::Forward,
                     },
                     FaceUse {
                         face: cap_bot,
-                        forward: true,
+                        sense: Sense::Forward,
                     },
                     FaceUse {
                         face: cap_top,
-                        forward: true,
+                        sense: Sense::Forward,
                     },
                 ],
                 &tols(),
@@ -636,7 +637,7 @@ mod tests {
             .add_shell(
                 vec![FaceUse {
                     face,
-                    forward: true,
+                    sense: Sense::Forward,
                 }],
                 &tols(),
             )

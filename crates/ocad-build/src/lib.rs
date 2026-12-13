@@ -215,7 +215,7 @@ fn first_loop_break(body: &Body, uses: &[EdgeUse]) -> Result<Option<usize>, Buil
     // The traversal endpoint of one use: a forward use ends at the edge's
     // own end (and starts at its start); a reversed use is the mirror image.
     let traversal_vertex = |use_: &EdgeUse, at_end: bool| -> Result<VertexId, BuildError> {
-        let vertex = if use_.forward == at_end {
+        let vertex = if use_.sense.is_forward() == at_end {
             parts.topo.edge_end(use_.edge)
         } else {
             parts.topo.edge_start(use_.edge)
@@ -324,6 +324,7 @@ mod tests {
     use super::*;
     use nalgebra::{Matrix3, Vector3, vector};
     use ocad_geom::{Circle3, Line3, Plane};
+    use ocad_topo::Sense;
 
     const X: Vector3<f64> = vector![1.0, 0.0, 0.0];
     const Y: Vector3<f64> = vector![0.0, 1.0, 0.0];
@@ -373,15 +374,15 @@ mod tests {
                     uses: vec![
                         EdgeUse {
                             edge: e_ab,
-                            forward: true,
+                            sense: Sense::Forward,
                         },
                         EdgeUse {
                             edge: e_bc,
-                            forward: true,
+                            sense: Sense::Forward,
                         },
                         EdgeUse {
                             edge: e_ca,
-                            forward: true,
+                            sense: Sense::Forward,
                         },
                     ],
                 }],
@@ -429,11 +430,11 @@ mod tests {
                     uses: vec![
                         EdgeUse {
                             edge: e_ab,
-                            forward: true,
+                            sense: Sense::Forward,
                         },
                         EdgeUse {
                             edge: e_bc,
-                            forward: false,
+                            sense: Sense::Reversed,
                         },
                     ],
                 }],
@@ -464,7 +465,7 @@ mod tests {
                 vec![Loop {
                     uses: vec![EdgeUse {
                         edge: e_ab,
-                        forward: true,
+                        sense: Sense::Forward,
                     }],
                 }],
                 &tols(),
@@ -515,7 +516,7 @@ mod closed_edge_tests {
     use super::*;
     use nalgebra::Vector3;
     use ocad_geom::{Circle3, Line3, Plane};
-    use ocad_topo::{EdgeUse, Loop};
+    use ocad_topo::{EdgeUse, Loop, Sense};
 
     /// A closed edge (start vertex == end vertex) builds, and a face
     /// bounded by that single use passes the loop-connectivity check:
@@ -552,7 +553,7 @@ mod closed_edge_tests {
                 vec![Loop {
                     uses: vec![EdgeUse {
                         edge,
-                        forward: true,
+                        sense: Sense::Forward,
                     }],
                 }],
                 &t,

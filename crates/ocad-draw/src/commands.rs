@@ -439,7 +439,7 @@ fn rectangle_body(origin: [f64; 3], sizes: [f64; 3], t: &ocad_math::Tolerances) 
         };
         uses.push(ocad_topo::EdgeUse {
             edge: e,
-            forward: fwd,
+            sense: ocad_topo::Sense::from_bool(fwd),
         });
     }
     let u = (corners[1] - corners[0]).normalize();

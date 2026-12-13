@@ -19,6 +19,7 @@ use std::process::ExitCode;
 use nalgebra::{Matrix3, Rotation3, Unit, Vector3};
 use ocad_brep::Surface;
 use ocad_math::Rigid3;
+use ocad_topo::Sense;
 use ocad_topo::SolidId;
 
 use crate::bodies::{box_body, cylinder_body, t};
@@ -313,7 +314,7 @@ fn inverted_box() -> ocad_brep::Body {
                     .rev()
                     .map(|u| ocad_topo::EdgeUse {
                         edge: u.edge,
-                        forward: !u.forward,
+                        sense: u.sense.flipped(),
                     })
                     .collect(),
             })
@@ -327,7 +328,7 @@ fn inverted_box() -> ocad_brep::Body {
                 .iter()
                 .map(|face| ocad_topo::FaceUse {
                     face: *face,
-                    forward: true,
+                    sense: Sense::Forward,
                 })
                 .collect(),
             &t,

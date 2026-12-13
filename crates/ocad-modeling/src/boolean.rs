@@ -25,7 +25,7 @@ use ocad_brep::{Body, Curve3, EdgeGeometry, Surface};
 use ocad_build::BodyBuilder;
 use ocad_geomalgo::{SectionCurve, intersect_analytic};
 use ocad_math::Tolerances;
-use ocad_topo::{EdgeUse, FaceId, Loop, SolidId, VertexId};
+use ocad_topo::{EdgeUse, FaceId, Loop, Sense, SolidId, VertexId};
 use ocad_topoalgo::{PointClass, classify_point};
 
 /// Boolean operation kind.
@@ -254,12 +254,12 @@ fn face_pcurves(
             // A split edge contributes its pieces in ascending param
             // order; a backward use walks them in reverse.
             let mut indices = indices.clone();
-            if !use_.forward {
+            if !use_.sense.is_forward() {
                 indices.reverse();
             }
             for index in indices {
                 let piece = &split.edges[index - split.sections.len()];
-                let entry_point = split.point(if use_.forward {
+                let entry_point = split.point(if use_.sense.is_forward() {
                     piece.ends.0
                 } else {
                     piece.ends.1
@@ -273,7 +273,7 @@ fn face_pcurves(
                     &surface,
                     &piece.curve,
                     piece.range,
-                    use_.forward,
+                    use_.sense,
                 );
                 let copy = view
                     .copy(entry_u, t)
@@ -299,7 +299,8 @@ fn face_pcurves(
         let entry_u = crate::pcurve::unwrap_to_branch(raw_u, anchor);
         let curve = split.piece_curve(index);
         let range = split.piece_range(index);
-        let view = crate::pcurve::EdgePcurve::on_curve(&surface, &curve, range, true);
+        let view =
+            crate::pcurve::EdgePcurve::on_curve(&surface, &curve, range, ocad_topo::Sense::Forward);
         let copy = view
             .copy(entry_u, t)
             .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?;
@@ -1382,7 +1383,7 @@ fn face_uv_pieces(
             // A split edge contributes its pieces in ascending param
             // order; a backward use walks them in reverse.
             let mut indices = indices.clone();
-            if !use_.forward {
+            if !use_.sense.is_forward() {
                 indices.reverse();
             }
             for index in indices {
@@ -1391,7 +1392,7 @@ fn face_uv_pieces(
                     to_uv_raw(split.point(piece.ends.0))?,
                     to_uv_raw(split.point(piece.ends.1))?,
                 );
-                let (from, to, uv_from, uv_to) = if use_.forward {
+                let (from, to, uv_from, uv_to) = if use_.sense.is_forward() {
                     (piece.ends.0, piece.ends.1, uv0, uv1)
                 } else {
                     (piece.ends.1, piece.ends.0, uv1, uv0)
@@ -1404,7 +1405,7 @@ fn face_uv_pieces(
                     dir,
                     curve: piece.curve.clone(),
                     range: piece.range,
-                    face_forward: use_.forward,
+                    face_forward: use_.sense.is_forward(),
                 });
             }
         }
@@ -2323,11 +2324,11 @@ fn rebuild(
                 };
                 uses.push(EdgeUse {
                     edge: id,
-                    forward: if invert != weld_flip {
+                    sense: ocad_topo::Sense::from_bool(if invert != weld_flip {
                         !forward
                     } else {
                         forward
-                    },
+                    }),
                 });
             }
             if invert {
@@ -2351,7 +2352,7 @@ fn rebuild(
                 .iter()
                 .map(|f| ocad_topo::FaceUse {
                     face: *f,
-                    forward: true,
+                    sense: Sense::Forward,
                 })
                 .collect(),
             t,
@@ -2380,7 +2381,7 @@ fn validate(body: &Body, _t: &Tolerances) -> Result<(), BoolError> {
         for use_ in body.topo().iter_face_edge_uses(face_use.face) {
             uses.entry(use_.edge)
                 .or_default()
-                .push((face_use.face, use_.forward));
+                .push((face_use.face, use_.sense.is_forward()));
         }
     }
     // Every edge exactly twice: a closed shell. Same-domain welds add the
@@ -2766,10 +2767,16 @@ mod wire_walk_tests {
             // edge_of's flag already reads "traverses chain order".
             for win in chain.windows(2) {
                 let (e, forward) = edge_of(win[0], win[1]);
-                uses.push(EdgeUse { edge: e, forward });
+                uses.push(EdgeUse {
+                    edge: e,
+                    sense: ocad_topo::Sense::from_bool(forward),
+                });
             }
             let (e, forward) = edge_of(chain[3], chain[0]);
-            uses.push(EdgeUse { edge: e, forward });
+            uses.push(EdgeUse {
+                edge: e,
+                sense: ocad_topo::Sense::from_bool(forward),
+            });
             // The plane comes from the chain's own corners, so the
             // parametrization follows the stored traversal and the loops
             // always wind +uv around it; `sense` then just records whether
@@ -2797,7 +2804,7 @@ mod wire_walk_tests {
                     .iter()
                     .map(|f| ocad_topo::FaceUse {
                         face: *f,
-                        forward: true,
+                        sense: Sense::Forward,
                     })
                     .collect(),
                 &t,
@@ -2909,11 +2916,11 @@ mod wire_walk_tests {
                     uses: vec![
                         EdgeUse {
                             edge: e0,
-                            forward: false,
+                            sense: Sense::Reversed,
                         },
                         EdgeUse {
                             edge: e1,
-                            forward: false,
+                            sense: Sense::Reversed,
                         },
                     ],
                 }],
@@ -3087,7 +3094,7 @@ mod staged_tests {
                         if (x == w0 && y == w1) || (x == w1 && y == w0) {
                             uses.push(EdgeUse {
                                 edge: e,
-                                forward: x == w0 && y == w1,
+                                sense: ocad_topo::Sense::from_bool(x == w0 && y == w1),
                             });
                             break;
                         }
@@ -3129,7 +3136,7 @@ mod staged_tests {
                     out.iter()
                         .map(|f| ocad_topo::FaceUse {
                             face: *f,
-                            forward: true,
+                            sense: Sense::Forward,
                         })
                         .collect(),
                     &t,
@@ -3304,37 +3311,37 @@ mod same_domain_tests {
         let half1 = vec![
             EdgeUse {
                 edge: ab1,
-                forward: true,
+                sense: Sense::Forward,
             },
             EdgeUse {
                 edge: rb,
-                forward: true,
+                sense: Sense::Forward,
             },
             EdgeUse {
                 edge: at1,
-                forward: false,
+                sense: Sense::Reversed,
             },
             EdgeUse {
                 edge: ra,
-                forward: false,
+                sense: Sense::Reversed,
             },
         ];
         let half2 = vec![
             EdgeUse {
                 edge: ab2,
-                forward: true,
+                sense: Sense::Forward,
             },
             EdgeUse {
                 edge: ra,
-                forward: true,
+                sense: Sense::Forward,
             },
             EdgeUse {
                 edge: at2,
-                forward: false,
+                sense: Sense::Reversed,
             },
             EdgeUse {
                 edge: rb,
-                forward: false,
+                sense: Sense::Reversed,
             },
         ];
         let mut faces = Vec::new();
@@ -3348,21 +3355,21 @@ mod same_domain_tests {
         let cap0 = vec![
             EdgeUse {
                 edge: ab2,
-                forward: false,
+                sense: Sense::Reversed,
             },
             EdgeUse {
                 edge: ab1,
-                forward: false,
+                sense: Sense::Reversed,
             },
         ];
         let cap1 = vec![
             EdgeUse {
                 edge: at1,
-                forward: true,
+                sense: Sense::Forward,
             },
             EdgeUse {
                 edge: at2,
-                forward: true,
+                sense: Sense::Forward,
             },
         ];
         for (z, sense, ring) in [(z0, false, cap0), (z1, true, cap1)] {
@@ -3389,7 +3396,7 @@ mod same_domain_tests {
                     .iter()
                     .map(|f| ocad_topo::FaceUse {
                         face: *f,
-                        forward: true,
+                        sense: Sense::Forward,
                     })
                     .collect(),
                 &t,
@@ -3468,7 +3475,7 @@ mod same_domain_tests {
                     if (x == w0 && y == w1) || (x == w1 && y == w0) {
                         uses.push(EdgeUse {
                             edge: e,
-                            forward: x == w0 && y == w1,
+                            sense: ocad_topo::Sense::from_bool(x == w0 && y == w1),
                         });
                         break;
                     }
@@ -3510,7 +3517,7 @@ mod same_domain_tests {
                 out.iter()
                     .map(|f| ocad_topo::FaceUse {
                         face: *f,
-                        forward: true,
+                        sense: Sense::Forward,
                     })
                     .collect(),
                 &t,
@@ -3678,19 +3685,19 @@ mod same_domain_tests {
                     uses: vec![
                         EdgeUse {
                             edge: bottom,
-                            forward: true,
+                            sense: Sense::Forward,
                         },
                         EdgeUse {
                             edge: seam,
-                            forward: true,
+                            sense: Sense::Forward,
                         },
                         EdgeUse {
                             edge: top,
-                            forward: false,
+                            sense: Sense::Reversed,
                         },
                         EdgeUse {
                             edge: seam,
-                            forward: false,
+                            sense: Sense::Reversed,
                         },
                     ],
                 }],
@@ -3709,7 +3716,10 @@ mod same_domain_tests {
                 ),
                 sense,
                 vec![Loop {
-                    uses: vec![EdgeUse { edge, forward }],
+                    uses: vec![EdgeUse {
+                        edge,
+                        sense: ocad_topo::Sense::from_bool(forward),
+                    }],
                 }],
                 &t,
             )
@@ -3722,15 +3732,15 @@ mod same_domain_tests {
                 vec![
                     FaceUse {
                         face: wall,
-                        forward: true,
+                        sense: Sense::Forward,
                     },
                     FaceUse {
                         face: cap0,
-                        forward: true,
+                        sense: Sense::Forward,
                     },
                     FaceUse {
                         face: cap1,
-                        forward: true,
+                        sense: Sense::Forward,
                     },
                 ],
                 &t,

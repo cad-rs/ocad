@@ -15,7 +15,7 @@ use ocad_brep::{Body, Curve3, Surface};
 use ocad_build::BodyBuilder;
 use ocad_geom::{Circle3, Cylinder, Line3, Plane};
 use ocad_math::Tolerances;
-use ocad_topo::{EdgeUse, FaceUse, Loop};
+use ocad_topo::{EdgeUse, FaceUse, Loop, Sense};
 
 pub fn t() -> Tolerances {
     Tolerances::spike()
@@ -87,13 +87,13 @@ pub fn box_body(lo: [f64; 3], hi: [f64; 3]) -> Body {
             let (e, fwd) = edge_of(&edges, w[0], w[1]);
             uses.push(EdgeUse {
                 edge: e,
-                forward: fwd,
+                sense: ocad_topo::Sense::from_bool(fwd),
             });
         }
         let (e, fwd) = edge_of(&edges, order[3], order[0]);
         uses.push(EdgeUse {
             edge: e,
-            forward: fwd,
+            sense: ocad_topo::Sense::from_bool(fwd),
         });
         // The parametrization follows the stored loop (STEP-style); the
         // sense flag records whether that parametrization normal agrees
@@ -227,19 +227,19 @@ pub fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
                 uses: vec![
                     EdgeUse {
                         edge: bottom,
-                        forward: true,
+                        sense: Sense::Forward,
                     },
                     EdgeUse {
                         edge: seam,
-                        forward: true,
+                        sense: Sense::Forward,
                     },
                     EdgeUse {
                         edge: top,
-                        forward: false,
+                        sense: Sense::Reversed,
                     },
                     EdgeUse {
                         edge: seam,
-                        forward: false,
+                        sense: Sense::Reversed,
                     },
                 ],
             }],
@@ -260,7 +260,7 @@ pub fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
             vec![Loop {
                 uses: vec![EdgeUse {
                     edge: bottom,
-                    forward: false,
+                    sense: Sense::Reversed,
                 }],
             }],
             &t,
@@ -280,7 +280,7 @@ pub fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
             vec![Loop {
                 uses: vec![EdgeUse {
                     edge: top,
-                    forward: true,
+                    sense: Sense::Forward,
                 }],
             }],
             &t,
@@ -296,7 +296,7 @@ pub(crate) fn finish(mut b: BodyBuilder, faces: Vec<ocad_topo::FaceId>) -> Body 
                 .iter()
                 .map(|f| FaceUse {
                     face: *f,
-                    forward: true,
+                    sense: Sense::Forward,
                 })
                 .collect(),
             &t(),
@@ -400,37 +400,37 @@ pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result
     let half1 = vec![
         EdgeUse {
             edge: ab1,
-            forward: true,
+            sense: Sense::Forward,
         },
         EdgeUse {
             edge: rb,
-            forward: true,
+            sense: Sense::Forward,
         },
         EdgeUse {
             edge: at1,
-            forward: false,
+            sense: Sense::Reversed,
         },
         EdgeUse {
             edge: ra,
-            forward: false,
+            sense: Sense::Reversed,
         },
     ];
     let half2 = vec![
         EdgeUse {
             edge: ab2,
-            forward: true,
+            sense: Sense::Forward,
         },
         EdgeUse {
             edge: ra,
-            forward: true,
+            sense: Sense::Forward,
         },
         EdgeUse {
             edge: at2,
-            forward: false,
+            sense: Sense::Reversed,
         },
         EdgeUse {
             edge: rb,
-            forward: false,
+            sense: Sense::Reversed,
         },
     ];
     let mut out_faces = Vec::new();
@@ -446,21 +446,21 @@ pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result
     let cap0 = vec![
         EdgeUse {
             edge: ab2,
-            forward: false,
+            sense: Sense::Reversed,
         },
         EdgeUse {
             edge: ab1,
-            forward: false,
+            sense: Sense::Reversed,
         },
     ];
     let cap1 = vec![
         EdgeUse {
             edge: at1,
-            forward: true,
+            sense: Sense::Forward,
         },
         EdgeUse {
             edge: at2,
-            forward: true,
+            sense: Sense::Forward,
         },
     ];
     out_faces.push(

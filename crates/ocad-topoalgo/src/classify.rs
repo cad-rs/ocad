@@ -222,7 +222,7 @@ mod tests {
     use ocad_brep::{Curve3, Surface};
     use ocad_build::BodyBuilder;
     use ocad_geom::{Line3, Plane};
-    use ocad_topo::{EdgeUse, Loop};
+    use ocad_topo::{EdgeUse, Loop, Sense};
 
     fn tols() -> Tolerances {
         Tolerances::spike()
@@ -301,10 +301,16 @@ mod tests {
             let mut uses = Vec::new();
             for w in order.windows(2) {
                 let (e, forward) = edge_of(w[0], w[1], &edges);
-                uses.push(EdgeUse { edge: e, forward });
+                uses.push(EdgeUse {
+                    edge: e,
+                    sense: ocad_topo::Sense::from_bool(forward),
+                });
             }
             let (e, forward) = edge_of(order[3], order[0], &edges);
-            uses.push(EdgeUse { edge: e, forward });
+            uses.push(EdgeUse {
+                edge: e,
+                sense: ocad_topo::Sense::from_bool(forward),
+            });
             // The plane frame is picked per face from its first two loop
             // directions; orthonormal (u, v) is what domain checks need.
             let u3 =
@@ -329,7 +335,7 @@ mod tests {
                     .iter()
                     .map(|f| ocad_topo::FaceUse {
                         face: *f,
-                        forward: true,
+                        sense: Sense::Forward,
                     })
                     .collect(),
                 &tols(),
@@ -439,10 +445,16 @@ mod tests {
             let mut uses = Vec::new();
             for w in order.windows(2) {
                 let (e, forward) = edge_of(w[0], w[1]);
-                uses.push(EdgeUse { edge: e, forward });
+                uses.push(EdgeUse {
+                    edge: e,
+                    sense: ocad_topo::Sense::from_bool(forward),
+                });
             }
             let (e, forward) = edge_of(order[3], order[0]);
-            uses.push(EdgeUse { edge: e, forward });
+            uses.push(EdgeUse {
+                edge: e,
+                sense: ocad_topo::Sense::from_bool(forward),
+            });
             Loop { uses }
         };
         let plane = |origin: [f64; 3], u: [f64; 3], vv: [f64; 3]| -> Surface {
@@ -460,13 +472,13 @@ mod tests {
         let hole_loop_bottom = Loop {
             uses: vec![EdgeUse {
                 edge: e_cap_bottom,
-                forward: true,
+                sense: Sense::Forward,
             }],
         };
         let hole_loop_top = Loop {
             uses: vec![EdgeUse {
                 edge: e_cap_top,
-                forward: true,
+                sense: Sense::Forward,
             }],
         };
         let f_bottom = b
@@ -533,19 +545,19 @@ mod tests {
                     uses: vec![
                         EdgeUse {
                             edge: e_cap_bottom,
-                            forward: true,
+                            sense: Sense::Forward,
                         },
                         EdgeUse {
                             edge: e_ruling,
-                            forward: true,
+                            sense: Sense::Forward,
                         },
                         EdgeUse {
                             edge: e_cap_top,
-                            forward: true,
+                            sense: Sense::Forward,
                         },
                         EdgeUse {
                             edge: e_ruling,
-                            forward: false,
+                            sense: Sense::Reversed,
                         },
                     ],
                 }],
@@ -558,7 +570,7 @@ mod tests {
                     .iter()
                     .map(|f| ocad_topo::FaceUse {
                         face: *f,
-                        forward: true,
+                        sense: Sense::Forward,
                     })
                     .collect(),
                 &t,
@@ -766,37 +778,37 @@ mod tests {
         let f0 = wall(vec![
             EdgeUse {
                 edge: ab1,
-                forward: true,
+                sense: Sense::Forward,
             },
             EdgeUse {
                 edge: rb,
-                forward: true,
+                sense: Sense::Forward,
             },
             EdgeUse {
                 edge: at1,
-                forward: false,
+                sense: Sense::Reversed,
             },
             EdgeUse {
                 edge: ra,
-                forward: false,
+                sense: Sense::Reversed,
             },
         ]);
         let f1 = wall(vec![
             EdgeUse {
                 edge: ab2,
-                forward: true,
+                sense: Sense::Forward,
             },
             EdgeUse {
                 edge: ra,
-                forward: true,
+                sense: Sense::Forward,
             },
             EdgeUse {
                 edge: at2,
-                forward: false,
+                sense: Sense::Reversed,
             },
             EdgeUse {
                 edge: rb,
-                forward: false,
+                sense: Sense::Reversed,
             },
         ]);
         let mut disc = |full, z, sense| {
@@ -813,7 +825,7 @@ mod tests {
                 vec![Loop {
                     uses: vec![EdgeUse {
                         edge: full,
-                        forward: true,
+                        sense: Sense::Forward,
                     }],
                 }],
                 &t,
@@ -828,7 +840,7 @@ mod tests {
                     .into_iter()
                     .map(|f| ocad_topo::FaceUse {
                         face: f,
-                        forward: true,
+                        sense: Sense::Forward,
                     })
                     .collect(),
                 &t,
