@@ -1726,3 +1726,18 @@ domain 的锥/球墙支持。
   构造需逐一对参考核验 (crossing_window/compute_int_range 的 slope
   与角度输入)。gen: 打印代码已删, 复现 = temp/wp0.5-ef-closure 的
   对照数据 + 重加打印。
+- **P003 收口 (2026-12-13, 第三笔)**: 三个根因修复后 Ef 站三计数
+  全等 (EF 5=5, nNewV 3=3, nPB 16=16), P003 进 EF_WHITELIST。
+  (1) **擦边射线重试**: point_in_domain 的 +u 射线在查询点 v 恰于
+  圆切线高时判 grazing→Err, 而 phase_ef 的域闭包 `!= Ok(Outside)`
+  把 Err 当"非外"放行 → 幽灵骑面 (盘外点 (0.7,1) 距圆心 1.22)。
+  修复 = 擦边改 +v 射线重试 (同数学 u/v 互换) + 闭包 fail-closed
+  (matches! Ok 且非 Outside)。(2) **切向 latch 窗塌缩**:
+  crossing_window 在 slope≈0 (方向⊥面梯度) 时窗应为点宽 (参考的
+  ComputeIntRange 对切向 ≈0), 原 ±2e-6 上限窗把端点触墙面件送过
+  触碰臂进 IN 域查 → 伪 EF Point (P004)。注意 P004 柱高 h=2,
+  v=1 是合法内部点——此前"顶圆纬线边界"假设系误读。
+  (3) **P004 余差**: EF/nNewV 已等 (5/0), nPB 14 vs 15 = 闭边双切
+  段计数语义 (参考闭边 PB = 1+切数: 切 1 → 2, 切 2 → 3; 我们的
+  split 闭边双切只得 2 段, 第二切点未落段/计数) —— 与球案
+  P009/P016 同族 (球极点闭边双退化), 下轮 EE split 闭边语义一并收。
