@@ -2189,8 +2189,11 @@ fn rebuild(
     flip_all: bool,
 ) -> Result<Body, BoolError> {
     let mut builder = BodyBuilder::new();
+    // Pool index -> result vertex id, collected at add time: the mapping
+    // is by construction, never by order convention.
+    let mut vertex_ids: Vec<VertexId> = Vec::with_capacity(split.points.len());
     for point in &split.points {
-        builder.add_vertex(*point);
+        vertex_ids.push(builder.add_vertex(*point));
     }
     let mut edge_ids: BTreeMap<usize, ocad_topo::EdgeId> = BTreeMap::new();
     // The weld-merge table: a same-domain imprint chord and the partner's
@@ -2300,13 +2303,7 @@ fn rebuild(
                             Some((id, weld_flip)) => (id, weld_flip),
                             None => {
                                 let id = builder
-                                    .add_edge(
-                                        curve,
-                                        range,
-                                        VertexId(v0 as u32),
-                                        VertexId(v1 as u32),
-                                        t,
-                                    )
+                                    .add_edge(curve, range, vertex_ids[v0], vertex_ids[v1], t)
                                     .map_err(|e| {
                                         BoolError::InvalidResult(format!(
                                             "piece edge rejected: {e}"

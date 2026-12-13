@@ -12,7 +12,7 @@
 //! value push in fixed order.
 
 use nalgebra::Point3;
-use ocad_brep::{Body, Curve3, EdgeGeometry, FaceGeometry, Surface};
+use ocad_brep::{Body, Curve3, Surface};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, ShellId, SolidId, VertexId};
 
@@ -59,10 +59,7 @@ impl BodyBuilder {
 
     /// Adds a vertex carrying `point`.
     pub fn add_vertex(&mut self, point: Point3<f64>) -> VertexId {
-        let parts = self.body.parts_mut();
-        let id = parts.topo.add_vertex();
-        parts.points.push(point);
-        id
+        self.body.add_vertex(point)
     }
 
     /// Adds an edge over `curve` restricted to `range`, between two already
@@ -118,17 +115,9 @@ impl BodyBuilder {
                 t1: range.1,
             });
         }
-        let parts = self.body.parts_mut();
-        let id = parts
-            .topo
-            .add_edge(start, end)
-            .ok_or(BuildError::MissingPrerequisite)?;
-        parts.edges.push(EdgeGeometry {
-            curve,
-            range,
-            tolerance: tolerances.linear,
-        });
-        Ok(id)
+        self.body
+            .add_edge(start, end, curve, range, tolerances.linear)
+            .ok_or(BuildError::MissingPrerequisite)
     }
 
     /// Adds a face over `loops` carrying `surface` (with the `sense` fact
@@ -150,14 +139,7 @@ impl BodyBuilder {
                 });
             }
         }
-        let parts = self.body.parts_mut();
-        let id = parts.topo.add_face(loops);
-        parts.faces.push(FaceGeometry {
-            surface,
-            sense,
-            tolerance: tolerances.linear,
-        });
-        Ok(id)
+        Ok(self.body.add_face(loops, surface, sense, tolerances.linear))
     }
 
     /// Adds a shell over already-added faces.
@@ -166,31 +148,19 @@ impl BodyBuilder {
         faces: Vec<FaceUse>,
         tolerances: &Tolerances,
     ) -> Result<ShellId, BuildError> {
-        {
-            let parts = self.body.parts();
-            for use_ in &faces {
-                if (use_.face.0 as usize) >= parts.faces.len() {
-                    return Err(BuildError::MissingPrerequisite);
-                }
+        for use_ in &faces {
+            if (use_.face.0 as usize) >= self.body.topo().len_faces() {
+                return Err(BuildError::MissingPrerequisite);
             }
         }
-        let parts = self.body.parts_mut();
-        let id = parts.topo.add_shell(faces);
-        parts.shells.push(tolerances.linear);
-        Ok(id)
+        Ok(self.body.add_shell(faces, tolerances.linear))
     }
 
     /// Adds a solid over an already-added shell.
     pub fn add_solid(&mut self, shell: ShellId) -> Result<SolidId, BuildError> {
-        let parts = self.body.parts_mut();
-        let topo_id = parts
-            .topo
+        self.body
             .add_solid(shell)
-            .ok_or(BuildError::MissingPrerequisite)?;
-        // The brep solid table must stay index-aligned with the topo one.
-        debug_assert_eq!(topo_id.0 as usize, parts.solids.len());
-        parts.solids.push(ocad_topo::SolidData { shell });
-        Ok(topo_id)
+            .ok_or(BuildError::MissingPrerequisite)
     }
 
     /// Read-only look at the body under construction (diagnostics).
@@ -211,14 +181,14 @@ fn first_loop_break(body: &Body, uses: &[EdgeUse]) -> Result<Option<usize>, Buil
     if uses.is_empty() {
         return Ok(None);
     }
-    let parts = body.parts();
+    let topo = body.topo();
     // The traversal endpoint of one use: a forward use ends at the edge's
     // own end (and starts at its start); a reversed use is the mirror image.
     let traversal_vertex = |use_: &EdgeUse, at_end: bool| -> Result<VertexId, BuildError> {
         let vertex = if use_.sense.is_forward() == at_end {
-            parts.topo.edge_end(use_.edge)
+            topo.edge_end(use_.edge)
         } else {
-            parts.topo.edge_start(use_.edge)
+            topo.edge_start(use_.edge)
         };
         vertex.ok_or(BuildError::MissingPrerequisite)
     };
@@ -265,13 +235,11 @@ fn curve_domain_and_period(curve: &Curve3) -> Option<(f64, f64, Option<f64>)> {
 /// result is bit-identical to the input.
 pub fn transformed_body(body: &Body, t: &ocad_math::Rigid3) -> Body {
     let mut out = Body::new();
-    let parts = out.parts_mut();
     let topo = body.topo();
     for i in 0..topo.len_vertices() {
         let vertex = VertexId(i as u32);
         let p = body.point(vertex).unwrap_or(Point3::origin());
-        parts.topo.add_vertex();
-        parts.points.push(t.apply_point(p));
+        out.add_vertex(t.apply_point(p));
     }
     for i in 0..topo.len_edges() {
         let edge = EdgeId(i as u32);
@@ -281,12 +249,13 @@ pub fn transformed_body(body: &Body, t: &ocad_math::Rigid3) -> Body {
         let Ok(geometry) = body.edge(edge) else {
             continue;
         };
-        let _ = parts.topo.add_edge(start, end);
-        parts.edges.push(EdgeGeometry {
-            curve: geometry.curve.transformed(t),
-            range: geometry.range,
-            tolerance: geometry.tolerance,
-        });
+        out.add_edge(
+            start,
+            end,
+            geometry.curve.transformed(t),
+            geometry.range,
+            geometry.tolerance,
+        );
     }
     for i in 0..topo.len_faces() {
         let face = FaceId(i as u32);
@@ -294,25 +263,23 @@ pub fn transformed_body(body: &Body, t: &ocad_math::Rigid3) -> Body {
         let Ok(geometry) = body.face(face) else {
             continue;
         };
-        let _ = parts.topo.add_face(loops);
-        parts.faces.push(FaceGeometry {
-            surface: geometry.surface.transformed(t),
-            sense: geometry.sense,
-            tolerance: geometry.tolerance,
-        });
+        out.add_face(
+            loops,
+            geometry.surface.transformed(t),
+            geometry.sense,
+            geometry.tolerance,
+        );
     }
     for i in 0..topo.len_shells() {
         let shell = ShellId(i as u32);
         let faces = topo.shell_faces(shell).unwrap_or(&[]).to_vec();
         let tolerance = body.shell_tolerance(shell).unwrap_or(0.0);
-        let _ = parts.topo.add_shell(faces);
-        parts.shells.push(tolerance);
+        out.add_shell(faces, tolerance);
     }
     for i in 0..topo.len_solids() {
         let solid = SolidId(i as u32);
         if let Some(shell) = topo.solid_shell(solid) {
-            parts.topo.add_solid(shell);
-            parts.solids.push(ocad_topo::SolidData { shell });
+            out.add_solid(shell);
         }
     }
     out

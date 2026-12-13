@@ -622,56 +622,69 @@ impl Body {
         }
     }
 
-    /// Low-level construction views for `ocad-build` (K-12): the builder
-    /// crate assembles bodies through these; algorithms only read.
-    pub fn parts_mut(&mut self) -> PartsMut<'_> {
-        PartsMut {
-            topo: &mut self.topo,
-            points: &mut self.points,
-            edges: &mut self.edges,
-            faces: &mut self.faces,
-            shells: &mut self.shells,
-            solids: &mut self.solids,
-        }
+    /// Appends one vertex carrying `point`: the topology table and the
+    /// point table move together, so the parallel tables cannot drift
+    /// apart (the reference's builder-object form - geometry hangs off
+    /// the topology, one append per entity).
+    pub fn add_vertex(&mut self, point: Point3<f64>) -> VertexId {
+        let id = self.topo.add_vertex();
+        self.points.push(point);
+        id
     }
 
-    /// Reads for builders that need to consult already-added data.
-    pub fn parts(&self) -> Parts<'_> {
-        Parts {
-            topo: &self.topo,
-            points: &self.points,
-            edges: &self.edges,
-            faces: &self.faces,
-        }
+    /// Appends one edge over `curve` restricted to `range` between two
+    /// already-added vertices; a closed edge passes the same vertex twice.
+    /// Returns `None` when a vertex id is out of range.
+    pub fn add_edge(
+        &mut self,
+        start: VertexId,
+        end: VertexId,
+        curve: Curve3,
+        range: (f64, f64),
+        tolerance: f64,
+    ) -> Option<EdgeId> {
+        let id = self.topo.add_edge(start, end)?;
+        self.edges.push(EdgeGeometry {
+            curve,
+            range,
+            tolerance,
+        });
+        Some(id)
     }
-}
 
-/// Mutable construction views handed to `ocad-build`.
-pub struct PartsMut<'a> {
-    /// Topology arena.
-    pub topo: &'a mut Topology,
-    /// Vertex points.
-    pub points: &'a mut Vec<Point3<f64>>,
-    /// Edge geometry.
-    pub edges: &'a mut Vec<EdgeGeometry>,
-    /// Face geometry.
-    pub faces: &'a mut Vec<FaceGeometry>,
-    /// Shell tolerances.
-    pub shells: &'a mut Vec<f64>,
-    /// Solid payloads.
-    pub solids: &'a mut Vec<ocad_topo::SolidData>,
-}
+    /// Appends one face over `loops` carrying `surface` (with the `sense`
+    /// fact from the source geometry).
+    pub fn add_face(
+        &mut self,
+        loops: Vec<ocad_topo::Loop>,
+        surface: Surface,
+        sense: bool,
+        tolerance: f64,
+    ) -> FaceId {
+        let id = self.topo.add_face(loops);
+        self.faces.push(FaceGeometry {
+            surface,
+            sense,
+            tolerance,
+        });
+        id
+    }
 
-/// Read views for builders.
-pub struct Parts<'a> {
-    /// Topology arena.
-    pub topo: &'a Topology,
-    /// Vertex points.
-    pub points: &'a [Point3<f64>],
-    /// Edge geometry.
-    pub edges: &'a [EdgeGeometry],
-    /// Face geometry.
-    pub faces: &'a [FaceGeometry],
+    /// Appends one shell over already-added faces.
+    pub fn add_shell(&mut self, faces: Vec<ocad_topo::FaceUse>, tolerance: f64) -> ShellId {
+        let id = self.topo.add_shell(faces);
+        self.shells.push(tolerance);
+        id
+    }
+
+    /// Appends one solid over an already-added shell. Returns `None` when
+    /// the shell id is out of range.
+    pub fn add_solid(&mut self, shell: ShellId) -> Option<SolidId> {
+        let id = self.topo.add_solid(shell)?;
+        debug_assert_eq!(id.0 as usize, self.solids.len());
+        self.solids.push(ocad_topo::SolidData { shell });
+        Some(id)
+    }
 }
 
 #[cfg(test)]
