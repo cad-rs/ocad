@@ -110,6 +110,7 @@ fn cone_u_bounds(
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
     let mut cursor: Option<f64> = None;
+    let mut arc_base: Option<f64> = None;
     for uses in loops {
         for use_ in &uses.uses {
             let geometry = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
@@ -129,12 +130,22 @@ fn cone_u_bounds(
                             surface_to_uv(&surface, p).map_err(domain_map)?.0
                         }
                     };
+                    arc_base = Some(base);
                     Some(base + winding * (end - start))
                 }
+                // A ruling holds the cursor; the previous arc's base was
+                // already folded when that arc was processed (refolding is
+                // idempotent).
                 Curve3::Line(_) => cursor,
                 _ => return Err(MeasureError::Unsupported),
             };
             if let Some(value) = end_u {
+                // The arc spans [base, value]; both ends bound the window
+                // (the first arc's base opens it).
+                if let Some(base) = arc_base {
+                    lo = lo.min(base);
+                    hi = hi.max(base);
+                }
                 lo = lo.min(value);
                 hi = hi.max(value);
                 cursor = Some(value);
@@ -160,11 +171,22 @@ fn cone_v_bounds(
     for uses in loops {
         for use_ in &uses.uses {
             let geometry = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
-            for param in [geometry.range.0, geometry.range.1] {
-                let p = geometry
-                    .curve
-                    .point(param)
-                    .map_err(|_| MeasureError::Missing)?;
+            // A degenerated edge carries no own curve: its pole vertex is
+            // the geometry (the apex rim of an apex-form cone).
+            let points: Vec<_> = if geometry.degenerated {
+                let vertex = body
+                    .topo()
+                    .edge_start(use_.edge)
+                    .ok_or(MeasureError::Missing)?;
+                vec![body.point(vertex).map_err(|_| MeasureError::Missing)?]
+            } else {
+                [geometry.range.0, geometry.range.1]
+                    .iter()
+                    .map(|&param| geometry.curve.point(param))
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| MeasureError::Missing)?
+            };
+            for p in points {
                 let v = (p - cone.apex()).dot(&cone.axis());
                 lo = lo.min(v);
                 hi = hi.max(v);

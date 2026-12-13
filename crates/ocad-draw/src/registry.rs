@@ -593,15 +593,11 @@ impl Registry {
                     handler: checks::nbshapes,
                 },
                 // The primitive builders (the reference's primitive command
-                // library): pcylinder/cylinder and pcone/cone share handlers
-                // per pair.
+                // library): only the `p`-prefixed solid forms; the bare
+                // names belong to the analytic-surface family (the
+                // reference's `anasurface` handler).
                 Command {
                     name: "pcylinder",
-                    bind: None,
-                    handler: primitives::pcylinder,
-                },
-                Command {
-                    name: "cylinder",
                     bind: None,
                     handler: primitives::pcylinder,
                 },
@@ -611,9 +607,24 @@ impl Registry {
                     handler: primitives::pcone,
                 },
                 Command {
+                    name: "cylinder",
+                    bind: None,
+                    handler: surfaces::cylinder,
+                },
+                Command {
+                    name: "sphere",
+                    bind: None,
+                    handler: surfaces::sphere,
+                },
+                Command {
                     name: "cone",
                     bind: None,
-                    handler: primitives::pcone,
+                    handler: surfaces::cone,
+                },
+                Command {
+                    name: "torus",
+                    bind: None,
+                    handler: surfaces::torus,
                 },
             ]
             .into_iter()

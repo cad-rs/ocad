@@ -110,9 +110,9 @@ struct SurfaceDerivatives {
 }
 
 /// D2 evaluation over the carried kinds. The revolution surface computes
-/// the rotation derivatives exactly (Rodrigues); the Geom_
-/// SurfaceOfRevolution convention puts u in [0, 2 pi] and v in the basis
-/// curve's own parametrization.
+/// the rotation derivatives exactly (Rodrigues); the reference's
+/// surface-of-revolution convention puts u in [0, 2 pi] and v in the
+/// basis curve's own parametrization.
 fn surface_derivatives(
     surf: &CarrierSurface,
     u: f64,
@@ -189,37 +189,47 @@ fn build_face_body(surf: CarrierSurface) -> Body {
 
 /// The analytic-surface constructors (`anasurface`):
 /// `plane name [x y z [dx dy dz [ux uy uz]]]`. The bare form is
-/// the default Ax3 (origin, +Z axis, +X reference).
+/// the default Ax3 (origin, +Z axis, +X reference). `args[0]` is the
+/// stored name (the `Arg` binding), so the reference's count ladder
+/// (`<5/<8/<11/<14` over arguments including the command word) maps to
+/// `<4/<7/<10/<13` here; each branch reads whole triples only.
 pub fn plane(session: &mut Session, args: &[String]) -> Result<String, String> {
-    // The argument-count ladder of the OCCT handler: fewer than five
-    // arguments builds the default frame; each triple refines the last.
     let n = args.len();
-    if n > 9 {
-        return Err("plane: too many arguments".to_string());
-    }
-    let origin = if n >= 3 {
-        let p = crate::session::triple_at(session, args, 0)?;
-        Point3::new(p[0], p[1], p[2])
+    let default_origin = [0.0, 0.0, 0.0];
+    let default_axis = [0.0, 0.0, 1.0];
+    let default_x = [1.0, 0.0, 0.0];
+    let (origin, axis, x_raw) = if n < 4 {
+        // The reference ignores partial coordinates on the bare form.
+        (default_origin, default_axis, default_x)
+    } else if n < 7 {
+        (
+            crate::session::triple_at(session, args, 1)?,
+            default_axis,
+            default_x,
+        )
+    } else if n < 10 {
+        (
+            crate::session::triple_at(session, args, 1)?,
+            crate::session::triple_at(session, args, 4)?,
+            default_x,
+        )
+    } else if n < 13 {
+        (
+            crate::session::triple_at(session, args, 1)?,
+            crate::session::triple_at(session, args, 4)?,
+            crate::session::triple_at(session, args, 7)?,
+        )
     } else {
-        Point3::new(0.0, 0.0, 0.0)
+        return Err("Syntax error".to_string());
     };
-    let axis = if n >= 6 {
-        let d = crate::session::triple_at(session, args, 3)?;
-        nalgebra::Vector3::new(d[0], d[1], d[2])
-    } else {
-        nalgebra::Vector3::new(0.0, 0.0, 1.0)
-    };
+    let origin = Point3::new(origin[0], origin[1], origin[2]);
+    let axis = nalgebra::Vector3::new(axis[0], axis[1], axis[2]);
     let axis_norm = axis.norm();
     if !axis_norm.is_finite() || axis_norm <= 1e-12 {
         return Err("plane: zero direction".to_string());
     }
     let axis = axis.normalize();
-    let x_raw = if n >= 9 {
-        let d = crate::session::triple_at(session, args, 6)?;
-        nalgebra::Vector3::new(d[0], d[1], d[2])
-    } else {
-        nalgebra::Vector3::new(1.0, 0.0, 0.0)
-    };
+    let x_raw = nalgebra::Vector3::new(x_raw[0], x_raw[1], x_raw[2]);
     // The placed frame (P, D, UX): the x direction orthogonalizes against
     // the axis; a degenerate projection falls back to the automatic x
     // direction.
@@ -236,6 +246,130 @@ pub fn plane(session: &mut Session, args: &[String]) -> Result<String, String> {
         &args[0],
         CarrierSurface {
             surface: Surface::Plane(built),
+            window: None,
+        },
+    );
+    Ok(String::new())
+}
+
+/// The analytic-surface constructor family (`cylinder`, `sphere`,
+/// `cone`, `torus`): the reference registers the bare names on its one
+/// `anasurface` handler — the `plane` frame ladder decides where the
+/// parameters start, then the kind reads one radius (cylinder, sphere),
+/// an angle in degrees plus a radius (cone), or two radii (torus).
+/// The reference's primitive library owns only the `p`-prefixed solid
+/// forms.
+#[derive(Clone, Copy, PartialEq)]
+enum AnaKind {
+    Cylinder,
+    Sphere,
+    Cone,
+    Torus,
+}
+
+pub fn cylinder(session: &mut Session, args: &[String]) -> Result<String, String> {
+    anasurface(session, args, AnaKind::Cylinder)
+}
+
+pub fn sphere(session: &mut Session, args: &[String]) -> Result<String, String> {
+    anasurface(session, args, AnaKind::Sphere)
+}
+
+pub fn cone(session: &mut Session, args: &[String]) -> Result<String, String> {
+    anasurface(session, args, AnaKind::Cone)
+}
+
+pub fn torus(session: &mut Session, args: &[String]) -> Result<String, String> {
+    anasurface(session, args, AnaKind::Torus)
+}
+
+fn anasurface(session: &mut Session, args: &[String], kind: AnaKind) -> Result<String, String> {
+    let n = args.len();
+    let default_axis = [0.0, 0.0, 1.0];
+    let default_x = [1.0, 0.0, 0.0];
+    let (origin, axis, x_raw, slot) = if n < 4 {
+        ([0.0, 0.0, 0.0], default_axis, default_x, 1usize)
+    } else if n < 7 {
+        (
+            crate::session::triple_at(session, args, 1)?,
+            default_axis,
+            default_x,
+            4,
+        )
+    } else if n < 10 {
+        (
+            crate::session::triple_at(session, args, 1)?,
+            crate::session::triple_at(session, args, 4)?,
+            default_x,
+            7,
+        )
+    } else if n < 13 {
+        (
+            crate::session::triple_at(session, args, 1)?,
+            crate::session::triple_at(session, args, 4)?,
+            crate::session::triple_at(session, args, 7)?,
+            10,
+        )
+    } else {
+        return Err("Syntax error".to_string());
+    };
+    let origin = Point3::new(origin[0], origin[1], origin[2]);
+    let axis = nalgebra::Vector3::new(axis[0], axis[1], axis[2]);
+    let axis_norm = axis.norm();
+    if !axis_norm.is_finite() || axis_norm <= 1e-12 {
+        return Err("anasurface: zero direction".to_string());
+    }
+    let axis = axis.normalize();
+    let x_raw = nalgebra::Vector3::new(x_raw[0], x_raw[1], x_raw[2]);
+    let x_part = x_raw - axis * x_raw.dot(&axis);
+    let x_dir = if x_part.norm() <= 1e-12 {
+        ocad_geom::default_plane_x_dir(axis)
+    } else {
+        x_part.normalize()
+    };
+    let y_dir = axis.cross(&x_dir);
+    let second = matches!(kind, AnaKind::Cone | AnaKind::Torus);
+    if slot >= n || (second && slot + 1 >= n) {
+        return Err("Syntax error".to_string());
+    }
+    let p1 = crate::session::real(session, &args[slot])?;
+    let p2 = if second {
+        Some(crate::session::real(session, &args[slot + 1])?)
+    } else {
+        None
+    };
+    let surface = match kind {
+        AnaKind::Cylinder => {
+            let c = ocad_geom::Cylinder::try_new(origin, axis, x_dir, y_dir, p1)
+                .map_err(|e| format!("cylinder: {e}"))?;
+            Surface::Cylinder(c)
+        }
+        AnaKind::Sphere => {
+            let c = ocad_geom::Sphere::try_new(origin, x_dir, y_dir, axis, p1)
+                .map_err(|e| format!("sphere: {e}"))?;
+            Surface::Sphere(c)
+        }
+        AnaKind::Cone => {
+            // The angle argument is degrees; the frame location sits on
+            // the reference ring of radius `p2`, so the apex is one
+            // `p2 / tan` step down the axis.
+            let ang = p1 * std::f64::consts::PI / 180.0;
+            let radius = p2.unwrap_or(0.0);
+            let apex = origin - axis * (radius / ang.tan());
+            let c = ocad_geom::Cone::try_new(apex, axis, x_dir, y_dir, ang)
+                .map_err(|e| format!("cone: {e}"))?;
+            Surface::Cone(c)
+        }
+        AnaKind::Torus => {
+            let c = ocad_geom::Torus::try_new(origin, x_dir, y_dir, axis, p1, p2.unwrap_or(0.0))
+                .map_err(|e| format!("torus: {e}"))?;
+            Surface::Torus(c)
+        }
+    };
+    session.set_surface(
+        &args[0],
+        CarrierSurface {
+            surface,
             window: None,
         },
     );

@@ -108,11 +108,31 @@ impl BodyBuilder {
                 t1: range.1,
             });
         }
-        let endpoint_on_vertex = |t: f64, vertex: VertexId| -> Result<bool, BuildError> {
-            let curve_point = curve.point(t).map_err(|_| BuildError::RangeOutsideDomain {
+        // The endpoint check evaluates through the reference's adaptor
+        // semantics: a range end may sit a rounding step outside an open
+        // curve's own domain, and the evaluation saturates to the nearest
+        // end instead of failing; periodic curves wrap and are evaluated
+        // as stored.
+        let (_, _, period) =
+            curve_domain_and_period(&curve).ok_or(BuildError::RangeOutsideDomain {
                 t0: range.0,
                 t1: range.1,
             })?;
+        let saturate = |t: f64| match period {
+            Some(_) => t,
+            None => {
+                let (lo, hi) = curve.domain();
+                t.clamp(lo, hi)
+            }
+        };
+        let endpoint_on_vertex = |t: f64, vertex: VertexId| -> Result<bool, BuildError> {
+            let curve_point =
+                curve
+                    .point(saturate(t))
+                    .map_err(|_| BuildError::RangeOutsideDomain {
+                        t0: range.0,
+                        t1: range.1,
+                    })?;
             let vertex_point = self
                 .body
                 .point(vertex)
@@ -127,6 +147,28 @@ impl BodyBuilder {
         }
         self.body
             .add_edge(start, end, curve, range, tolerances.linear)
+            .ok_or(BuildError::MissingPrerequisite)
+    }
+
+    /// Adds one edge from external data without the construction-time
+    /// validation: container files may store ranges that disagree with
+    /// their curves (the reference's reader accepts them as stored, and
+    /// validity is the check tools' business). The arena append still
+    /// requires both vertices to exist.
+    pub fn add_edge_unchecked(
+        &mut self,
+        curve: Curve3,
+        range: (f64, f64),
+        start: VertexId,
+        end: VertexId,
+        tolerance: f64,
+    ) -> Result<EdgeId, BuildError> {
+        let len = self.body.topo().len_vertices();
+        if start.0 as usize >= len || end.0 as usize >= len {
+            return Err(BuildError::MissingPrerequisite);
+        }
+        self.body
+            .add_edge(start, end, curve, range, tolerance)
             .ok_or(BuildError::MissingPrerequisite)
     }
 

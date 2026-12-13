@@ -309,12 +309,161 @@ pub(crate) fn finish(mut b: BodyBuilder, faces: Vec<ocad_topo::FaceId>) -> Body 
 /// Conical frustum `r1` at `z0`, `r2` at `z1` (both > 0, r1 != r2), the
 /// same seam-split construction as [`cylinder_body`]: two half walls on the
 /// cone surface plus two caps whose rings reuse the walls' half arcs.
-pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result<Body, String> {
-    if r1 <= 0.0 || r2 <= 0.0 {
-        return Err("cone_body needs positive radii (apex forms pending)".to_string());
+/// The apex form (`pcone name R 0 H`): the lateral wall runs from the
+/// base ring to one apex vertex, the top rim is a degenerated edge at
+/// the apex (the reference's cone primitive carries a degenerated top
+/// circle), and the body owns only the bottom cap.
+fn apex_cone_body(cx: f64, cy: f64, r1: f64, z0: f64, z1: f64) -> Result<Body, String> {
+    let t = t();
+    let height = z1 - z0;
+    let semi_angle = (r1 / height).atan();
+    let mut b = BodyBuilder::new();
+    let a0 = b.add_vertex(Point3::new(cx + r1, cy, z0));
+    let b0 = b.add_vertex(Point3::new(cx - r1, cy, z0));
+    let apex = b.add_vertex(Point3::new(cx, cy, z1));
+    let circle = Circle3::try_new(
+        Point3::new(cx, cy, z0),
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.0, 1.0, 0.0),
+        r1,
+    )
+    .map_err(|e| format!("cone circle: {e}"))?;
+    let ab1 = b
+        .add_edge(
+            Curve3::Circle(circle.clone()),
+            (0.0, std::f64::consts::PI),
+            a0,
+            b0,
+            &t,
+        )
+        .map_err(|e| format!("cone rim: {e}"))?;
+    let ab2 = b
+        .add_edge(
+            Curve3::Circle(circle),
+            (std::f64::consts::PI, std::f64::consts::TAU),
+            b0,
+            a0,
+            &t,
+        )
+        .map_err(|e| format!("cone rim: {e}"))?;
+    let ruling = |from: Point3<f64>, to: Point3<f64>| {
+        let dir = Vector3::new(to.x - from.x, to.y - from.y, to.z - from.z);
+        let len = dir.norm();
+        (
+            Curve3::Line(Line3::try_new(from, dir / len).unwrap()),
+            (0.0, len),
+        )
+    };
+    let apex_point = Point3::new(cx, cy, z1);
+    let (ra_curve, ra_range) = ruling(Point3::new(cx + r1, cy, z0), apex_point);
+    let (rb_curve, rb_range) = ruling(Point3::new(cx - r1, cy, z0), apex_point);
+    let ra = b
+        .add_edge(ra_curve, ra_range, a0, apex, &t)
+        .map_err(|e| format!("cone ruling: {e}"))?;
+    let rb = b
+        .add_edge(rb_curve, rb_range, b0, apex, &t)
+        .map_err(|e| format!("cone ruling: {e}"))?;
+    // The degenerated top rim (the pole edge at the apex).
+    let at = b
+        .add_degenerated_edge(apex, &t)
+        .map_err(|e| format!("cone apex rim: {e}"))?;
+    // The axis points DOWN from the apex: the wall then spans positive v
+    // and the parametrization keeps the untwisted form the measurement
+    // and domain walks rely on.
+    let surf = Surface::Cone(
+        ocad_geom::Cone::try_new(
+            Point3::new(cx, cy, z1),
+            Vector3::new(0.0, 0.0, -1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            semi_angle,
+        )
+        .map_err(|e| format!("cone surface: {e}"))?,
+    );
+    let half1 = vec![
+        EdgeUse {
+            edge: ab1,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: rb,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: at,
+            sense: Sense::Reversed,
+        },
+        EdgeUse {
+            edge: ra,
+            sense: Sense::Reversed,
+        },
+    ];
+    let half2 = vec![
+        EdgeUse {
+            edge: ab2,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: ra,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: at,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: rb,
+            sense: Sense::Reversed,
+        },
+    ];
+    let mut out_faces = Vec::new();
+    for loop_ in [half1, half2] {
+        out_faces.push(
+            b.add_face(surf.clone(), true, vec![Loop { uses: loop_ }], &t)
+                .map_err(|e| format!("cone wall: {e}"))?,
+        );
     }
-    if r1 == r2 || z1 == z0 {
+    // The bottom cap only: the apex is a point, there is no top face.
+    let cap0 = vec![
+        EdgeUse {
+            edge: ab2,
+            sense: Sense::Reversed,
+        },
+        EdgeUse {
+            edge: ab1,
+            sense: Sense::Reversed,
+        },
+    ];
+    out_faces.push(
+        b.add_face(
+            Surface::Plane(
+                Plane::try_new(
+                    Point3::new(cx, cy, z0),
+                    Vector3::new(1.0, 0.0, 0.0),
+                    Vector3::new(0.0, 1.0, 0.0),
+                )
+                .map_err(|e| format!("cone cap: {e}"))?,
+            ),
+            false,
+            vec![Loop { uses: cap0 }],
+            &t,
+        )
+        .map_err(|e| format!("cone cap: {e}"))?,
+    );
+    Ok(finish(b, out_faces))
+}
+
+pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result<Body, String> {
+    if r1 <= 0.0 || r2 < 0.0 {
+        return Err(
+            "cone_body needs a positive base radius and a non-negative top radius".to_string(),
+        );
+    }
+    if z1 == z0 || (r2 > 0.0 && r1 == r2) {
         return Err("cone_body needs distinct radii and heights".to_string());
+    }
+    if r2 == 0.0 {
+        return apex_cone_body(cx, cy, r1, z0, z1);
     }
     let t = t();
     let height = z1 - z0;
@@ -501,6 +650,19 @@ pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result
 #[cfg(test)]
 mod cone_tests {
     use super::*;
+
+    /// The apex form (`pcone b 1 0 3`): volume pi r^2 h / 3, and the
+    /// degenerated top rim sits at the apex.
+    #[test]
+    fn apex_cone_volume_identity() {
+        let body = cone_body(0.0, 0.0, 1.0, 0.0, 0.0, 3.0).unwrap();
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t()).unwrap();
+        let expected = std::f64::consts::PI;
+        assert!(
+            (volume - expected).abs() < 1e-9,
+            "volume {volume} vs {expected}"
+        );
+    }
 
     /// The frustum identity: r1=1 at z0=0, r2=2 at z1=1 has volume
     /// integral of pi (1+z)^2 dz over [0,1] = 7 pi / 3, exact through the

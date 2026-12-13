@@ -276,6 +276,8 @@ pub enum Surface {
     Sphere(ocad_geom::Sphere),
     /// Torus.
     Torus(ocad_geom::Torus),
+    /// Linear extrusion of a basis curve along a fixed direction.
+    Extrusion(ExtrusionSurface),
     /// (Rational) B-spline surface, clamped.
     Spline(BSplineSurface),
     /// Surface of revolution over a carried basis curve.
@@ -294,7 +296,10 @@ impl Surface {
             Surface::Cone(s) => Some(ocad_geom::AnalyticSurface::Cone(s.clone())),
             Surface::Sphere(s) => Some(ocad_geom::AnalyticSurface::Sphere(s.clone())),
             Surface::Torus(s) => Some(ocad_geom::AnalyticSurface::Torus(s.clone())),
-            Surface::Spline(_) | Surface::Revolution(_) | Surface::Offset(_) => None,
+            Surface::Spline(_)
+            | Surface::Revolution(_)
+            | Surface::Extrusion(_)
+            | Surface::Offset(_) => None,
         }
     }
 
@@ -308,6 +313,7 @@ impl Surface {
             Surface::Torus(s) => Surface::Torus(s.transformed(t)),
             Surface::Spline(s) => Surface::Spline(s.transformed(t)),
             Surface::Revolution(s) => Surface::Revolution(s.transformed(t)),
+            Surface::Extrusion(s) => Surface::Extrusion(s.transformed(t)),
             Surface::Offset(s) => Surface::Offset(Box::new(s.transformed(t))),
         }
     }
@@ -349,6 +355,10 @@ impl Surface {
                 let (v0, v1) = s.v_domain();
                 (0.0, std::f64::consts::TAU, v0, v1)
             }
+            Surface::Extrusion(s) => {
+                let (u0, u1) = s.u_domain();
+                (u0, u1, f64::NEG_INFINITY, f64::INFINITY)
+            }
             Surface::Offset(s) => match s.domain() {
                 Ok(((u0, u1), (v0, v1))) => (u0, u1, v0, v1),
                 Err(_) => (
@@ -372,6 +382,7 @@ impl Surface {
             | Surface::Spline(_)
             | Surface::Cone(_)
             | Surface::Revolution(_)
+            | Surface::Extrusion(_)
             | Surface::Offset(_) => Err(BodyError::Unsupported),
         }
     }
@@ -386,6 +397,7 @@ impl Surface {
             Surface::Torus(s) => Ok(s.point(u, v)),
             Surface::Spline(s) => s.point(u, v).map_err(|_| BodyError::Evaluation),
             Surface::Revolution(s) => s.point(u, v).map_err(|_| BodyError::Evaluation),
+            Surface::Extrusion(s) => s.point(u, v),
             Surface::Offset(s) => s.point(u, v).map_err(|_| BodyError::Evaluation),
         }
     }
@@ -548,6 +560,64 @@ impl RevolutionSurface {
         Self {
             basis: self.basis.transformed(t),
             origin: t.apply_point(self.origin),
+            dir: t.apply_vector(self.dir).normalize(),
+        }
+    }
+}
+
+/// A linear-extrusion surface: the basis curve swept along the constant
+/// unit `dir` by the parameter `v`; `u` runs in the basis curve's own
+/// parametrization (the reference's linear-extrusion surface).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtrusionSurface {
+    pub basis: Curve3,
+    /// Unit extrusion direction.
+    pub dir: nalgebra::Vector3<f64>,
+}
+
+impl ExtrusionSurface {
+    /// Builds the surface. `dir` must be finite and non-zero; it is
+    /// normalized here.
+    pub fn try_new(basis: Curve3, dir: nalgebra::Vector3<f64>) -> Result<Self, BodyError> {
+        if !dir.iter().all(|v| v.is_finite()) || dir.norm() <= 1e-12 {
+            return Err(BodyError::Unsupported);
+        }
+        Ok(Self {
+            basis,
+            dir: dir.normalize(),
+        })
+    }
+
+    /// The u-domain: the basis curve's natural domain.
+    pub fn u_domain(&self) -> (f64, f64) {
+        self.basis.domain()
+    }
+
+    /// Position at `(u, v)`.
+    pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, BodyError> {
+        Ok(self.basis.point(u)? + self.dir * v)
+    }
+
+    /// `dP/du`: the basis tangent.
+    pub fn u_derivative(&self, u: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
+        self.basis.derivative(u)
+    }
+
+    /// `dP/dv`: the constant extrusion direction.
+    pub fn v_derivative(&self) -> nalgebra::Vector3<f64> {
+        self.dir
+    }
+
+    /// `d2P/du2`: the basis second derivative.
+    pub fn uu_derivative(&self, u: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
+        self.basis.second_derivative(u)
+    }
+
+    /// The surface under a rigid transform: the basis curve moves as a
+    /// curve, the direction moves as a vector.
+    pub fn transformed(&self, t: &ocad_math::Rigid3) -> Self {
+        Self {
+            basis: self.basis.transformed(t),
             dir: t.apply_vector(self.dir).normalize(),
         }
     }

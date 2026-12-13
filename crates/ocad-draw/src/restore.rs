@@ -23,11 +23,7 @@
 
 use std::path::Path;
 
-use nalgebra::Point3;
-
 use crate::session::{CarrierSurface, Session};
-use ocad_brep::{Curve3, Surface, TrimmedCurve3};
-use ocad_geom::{Cone, Cylinder};
 
 /// The reference `restore` (the `brestore` implementation): open the file,
 /// read the type word, restore the drawable, store it
@@ -42,222 +38,42 @@ pub fn restore(session: &mut Session, args: &[String]) -> Result<String, String>
     let text = std::fs::read_to_string(Path::new(file)).map_err(|_| {
         format!("Error: cannot open file for reading: '{file}'\nError: cannot read file: '{file}'")
     })?;
-    let mut tokens = Tokens::new(&text);
-    let Some(header) = tokens.next_word() else {
-        return Err(format!("Error: cannot read file: '{file}'"));
-    };
-    let bound = match header {
-        // The plain and BSpline curve headers register over the same
-        // curve-body reader; the BSpline header carries a body whose first
-        // kind is already 7.
+    let header = text
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| format!("Error: cannot read file: '{file}'"))?;
+    match header {
+        // The plain and BSpline curve headers register over one curve
+        // record read; the surface headers over one surface record read
+        // (the BSpline headers carry a body whose kind tag is already the
+        // b-spline one).
         "DrawTrSurf_Curve" | "DrawTrSurf_BSplineCurve" => {
-            let curve = parse_curve(&mut tokens)?;
-            Bound::Curve(curve)
+            let curve = crate::brep_reader::read_carrier_curve(&text)
+                .map_err(|e| format!("Error: cannot read from the file '{file}' ({e})"))?;
+            session.set_curve(name, curve);
         }
         "DrawTrSurf_Surface" | "DrawTrSurf_BSplineSurface" => {
-            let (surface, window) = parse_surface(&mut tokens)?;
-            Bound::Surface(surface, window)
+            let (surface, window) = crate::brep_reader::read_carrier_surface(&text)
+                .map_err(|e| format!("Error: cannot read from the file '{file}' ({e})"))?;
+            session.set_surface(name, CarrierSurface { surface, window });
+        }
+        // The shape container: a full topology body (the reference's
+        // DBRep_DrawableShape fallback).
+        "DBRep_DrawableShape" => {
+            let body = crate::brep_reader::read_brep_body(&text)
+                .map_err(|e| format!("Error: cannot read from the file '{file}' ({e})"))?;
+            session.set_shape(name, body);
         }
         other => return Err(format!("Error: cannot restore a {other}")),
     };
-    match bound {
-        Bound::Curve(curve) => session.set_curve(name, curve),
-        Bound::Surface(surface, window) => {
-            session.set_surface(name, CarrierSurface { surface, window })
-        }
-    }
     Ok(name.clone())
-}
-
-enum Bound {
-    Curve(Curve3),
-    Surface(Surface, SurfaceWindow),
-}
-
-/// Whitespace-separated token stream over one .rle file (the C++
-/// `operator>>` views: floats and ints skip whitespace uniformly).
-struct Tokens<'a> {
-    words: Vec<&'a str>,
-    at: usize,
-}
-
-impl<'a> Tokens<'a> {
-    fn new(text: &'a str) -> Self {
-        Tokens {
-            words: text.split_whitespace().collect(),
-            at: 0,
-        }
-    }
-
-    fn next_word(&mut self) -> Option<&'a str> {
-        let w = self.words.get(self.at)?;
-        self.at += 1;
-        Some(w)
-    }
-
-    fn next_real(&mut self) -> Option<f64> {
-        self.next_word()?.parse::<f64>().ok()
-    }
-
-    fn next_int(&mut self) -> Option<i64> {
-        self.next_word()?.parse::<i64>().ok()
-    }
-
-    fn reals(&mut self, count: usize) -> Option<Vec<f64>> {
-        (0..count).map(|_| self.next_real()).collect()
-    }
-}
-
-/// The reference curve-body reader over the kinds the corpus
-/// carries: 7 (BSpline) and 8 (Trimmed, recursive).
-fn parse_curve(tokens: &mut Tokens) -> Result<Curve3, String> {
-    let kind = tokens
-        .next_int()
-        .ok_or("Error: cannot restore a curve body")?;
-    match kind {
-        // BSPLINE: `rational periodic degree nbPoles nbKnots`, poles x3
-        // (+weights), then `knot mult` pairs. The bools stream as ints.
-        7 => {
-            let rational = tokens.next_int().ok_or("curve body: rational flag")?;
-            let _periodic = tokens.next_int().ok_or("curve body: periodic flag")?;
-            let degree = tokens.next_int().ok_or("curve body: degree")?.max(1) as usize;
-            let nb_poles = tokens.next_int().ok_or("curve body: nbPoles")? as usize;
-            let nb_knots = tokens.next_int().ok_or("curve body: nbKnots")? as usize;
-            let mut controls = Vec::with_capacity(nb_poles);
-            for _ in 0..nb_poles {
-                let xyz = tokens.reals(3).ok_or("curve body: poles")?;
-                let weight = if rational != 0 {
-                    tokens.next_real().ok_or("curve body: weight")?
-                } else {
-                    1.0
-                };
-                controls.push(nalgebra::Vector4::new(xyz[0], xyz[1], xyz[2], weight));
-            }
-            let mut knots = Vec::with_capacity(nb_poles + degree + 1);
-            for _ in 0..nb_knots {
-                let knot = tokens.next_real().ok_or("curve body: knots")?;
-                let mult = tokens
-                    .next_int()
-                    .ok_or("curve body: multiplicities")?
-                    .max(0) as usize;
-                knots.extend(std::iter::repeat_n(knot, mult));
-            }
-            let spline = ocad_geom::BSplineCurve::try_new(degree, knots, controls)
-                .map_err(|e| format!("curve body: {e}"))?;
-            Ok(Curve3::Spline(spline))
-        }
-        // TRIMMED: `u1 u2` + the recursive basis read, sense=true
-        // (the reference keeps the parameters, not re-based).
-        8 => {
-            let u1 = tokens.next_real().ok_or("trimmed: u1")?;
-            let u2 = tokens.next_real().ok_or("trimmed: u2")?;
-            let basis = parse_curve(tokens)?;
-            Ok(Curve3::Trimmed(Box::new(TrimmedCurve3 {
-                basis,
-                u1,
-                u2,
-                sense: true,
-            })))
-        }
-        other => Err(format!(
-            "curve body: curve kind {other} is not carried by this slice"
-        )),
-    }
-}
-
-/// The reference surface-body reader over the kinds the corpus carries:
-/// 10 (RectangularTrimmed), 2 (Cylinder), 3 (Cone). Returns the surface
-/// plus the trim window when the kind is 10.
-type SurfaceWindow = Option<(f64, f64, f64, f64)>;
-
-fn parse_surface(tokens: &mut Tokens) -> Result<(Surface, SurfaceWindow), String> {
-    let kind = tokens
-        .next_int()
-        .ok_or("Error: cannot restore a surface body")?;
-    match kind {
-        // RECTANGULAR: `U1 U2 V1 V2` + the recursive basis read.
-        10 => {
-            let u1 = tokens.next_real().ok_or("trimmed surface: u1")?;
-            let u2 = tokens.next_real().ok_or("trimmed surface: u2")?;
-            let v1 = tokens.next_real().ok_or("trimmed surface: v1")?;
-            let v2 = tokens.next_real().ok_or("trimmed surface: v2")?;
-            let (basis, _) = parse_surface(tokens)?;
-            Ok((basis, Some((u1, u2, v1, v2))))
-        }
-        // CYLINDER: the 12-real frame + R.
-        2 => {
-            let frame = parse_ax3(tokens)?;
-            let radius = tokens.next_real().ok_or("cylinder: radius")?;
-            let cylinder =
-                Cylinder::try_new(frame.origin, frame.axis, frame.x_dir, frame.y_dir, radius)
-                    .map_err(|e| format!("cylinder body: {e}"))?;
-            Ok((Surface::Cylinder(cylinder), None))
-        }
-        // CONE: the 12-real frame + R + Ang. The reference cone owns
-        // its apex at `Location - (R / tan Ang) * Direction` (the frame
-        // location sits on the REFERENCE circle of radius R); the ocad
-        // cone parametrizes from that apex.
-        3 => {
-            let frame = parse_ax3(tokens)?;
-            let radius = tokens.next_real().ok_or("cone: radius")?;
-            let angle = tokens.next_real().ok_or("cone: angle")?;
-            let apex = frame.origin - frame.axis * (radius / angle.tan());
-            let cone = Cone::try_new(apex, frame.axis, frame.x_dir, frame.y_dir, angle)
-                .map_err(|e| format!("cone body: {e}"))?;
-            Ok((Surface::Cone(cone), None))
-        }
-        other => Err(format!(
-            "surface body: surface kind {other} is not carried by this slice"
-        )),
-    }
-}
-
-/// The 12-real frame read: P(3) + axis(3) +
-/// XDir(3) + YDir(3), with YReverse when `AY . (A x AX) < 0` (the YDir
-/// fact decides handedness; the frame keeps a right-handed y otherwise).
-struct Ax3Frame {
-    origin: Point3<f64>,
-    axis: nalgebra::Vector3<f64>,
-    x_dir: nalgebra::Vector3<f64>,
-    y_dir: nalgebra::Vector3<f64>,
-}
-
-fn parse_ax3(tokens: &mut Tokens) -> Result<Ax3Frame, String> {
-    let p = tokens.reals(3).ok_or("ax3: location")?;
-    let a = tokens.reals(3).ok_or("ax3: axis")?;
-    let ax = tokens.reals(3).ok_or("ax3: x direction")?;
-    let ay = tokens.reals(3).ok_or("ax3: y direction")?;
-    let axis = nalgebra::Vector3::new(a[0], a[1], a[2]);
-    if axis.norm() <= 1e-12 {
-        return Err("ax3: zero axis".to_string());
-    }
-    let axis = axis.normalize();
-    // The reference frame construction: the x direction orthogonalizes
-    // against the axis.
-    let raw_x = nalgebra::Vector3::new(ax[0], ax[1], ax[2]);
-    let x_part = raw_x - axis * raw_x.dot(&axis);
-    let x_dir = if x_part.norm() <= 1e-12 {
-        // Degenerate x: the reference falls back to an automatic x direction.
-        ocad_geom::default_plane_x_dir(axis)
-    } else {
-        x_part.normalize()
-    };
-    let y_dir = axis.cross(&x_dir);
-    // YReverse when the stored YDir votes against the
-    // right-handed one (`AY . (A x AX)`).
-    let vote = nalgebra::Vector3::new(ay[0], ay[1], ay[2]).dot(&axis.cross(&raw_x));
-    Ok(Ax3Frame {
-        origin: Point3::new(p[0], p[1], p[2]),
-        axis,
-        x_dir,
-        y_dir: if vote < 0.0 { -y_dir } else { y_dir },
-    })
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::*;
+    use nalgebra::Point3;
+    use ocad_brep::{Curve3, Surface};
 
     /// The exact corpus file `pro5075_bug-proj4-curve1.rle` (trimmed
     /// degree-5 BSpline on [0, 4]) restores to a trimmed spline carrier
@@ -269,9 +85,7 @@ mod tests {
         // (the knot vector of the fixture matches the trimmed window, not
         // the pole count, so parse must fail on the count mismatch — the
         // full-file behavior is anchored in the project tests).
-        let mut tokens = Tokens::new(text);
-        tokens.next_word(); // the header
-        let parsed = parse_curve(&mut tokens);
+        let parsed = crate::brep_reader::read_carrier_curve(text);
         // 21 poles requested, 2 present: the reader hits EOF mid-poles.
         assert!(parsed.is_err(), "a truncated body must not parse");
     }
@@ -283,9 +97,7 @@ mod tests {
     #[test]
     fn restores_the_full_corpus_curve_file() {
         let text = "DrawTrSurf_Curve\n8 0 4\n7 0 0  5 21 5  0.416540965 0.00376147524 -0.00876296072  0.416540706 0.00376260341 -0.00875942192  0.416540447 0.00376373157 -0.00875588311  0.416540188 0.0037648597 -0.00875234427  0.41653993 0.00376598781 -0.00874880539  0.416539672 0.00376711591 -0.00874526652  0.416494365 0.00396306044 -0.00812627927  0.416449596 0.0041102037 -0.00749147879  0.416400763 0.00419998738 -0.00684330673  0.416350145 0.00425401155 -0.00619561348  0.416284192 0.00419945278 -0.00554889586  0.416269139 0.0041869751 -0.00540134301  0.416252289 0.00416089827 -0.0052558707  0.416235499 0.00413571539 -0.00510986092  0.416220089 0.00412016932 -0.00496278561  0.416205304 0.00410875015 -0.00481523022  0.416195705 0.00410133677 -0.00471943655  0.416186369 0.00409566274 -0.00462344056  0.416177081 0.00409032107 -0.00452715588  0.416167555 0.00408276953 -0.00443176681  0.416156494 0.00406487061 -0.00433726567 \n 0 6 1 5 2 5 3 5 4 6\n\n0\n\n";
-        let mut tokens = Tokens::new(text);
-        tokens.next_word();
-        let curve = parse_curve(&mut tokens).unwrap();
+        let curve = crate::brep_reader::read_carrier_curve(text).unwrap();
         let trimmed = match &curve {
             Curve3::Trimmed(t) => t,
             other => panic!("expected a trimmed carrier, got {other:?}"),
@@ -310,9 +122,7 @@ mod tests {
     #[test]
     fn restores_the_corpus_cylinder_surface() {
         let text = "DrawTrSurf_Surface\n10 0 6.28318530717959 0 0.051\n2 0.4388258375 0.00166219985 -0.0064765661185 -0.122577458099083 -0.246717072055912 0.961304037816405 0.0312066449680352 -0.969087553503891 -0.244735487728449 -0.991968201141451 -1.9822082645421e-08 -0.126487501059168 0.0224999995856673\n\n0\n\n";
-        let mut tokens = Tokens::new(text);
-        tokens.next_word();
-        let (surface, window) = parse_surface(&mut tokens).unwrap();
+        let (surface, window) = crate::brep_reader::read_carrier_surface(text).unwrap();
         let (wu1, wu2, wv1, wv2) = window.expect("the trimmed window");
         assert!((wu1 - 0.0).abs() < 1e-12);
         assert!((wu2 - std::f64::consts::TAU).abs() < 1e-9);
@@ -347,9 +157,7 @@ mod tests {
     #[test]
     fn restores_the_corpus_cone_surface() {
         let text = "DrawTrSurf_Surface\n10 0 6.28318530717959 -0.01 0.05\n3 0.3530564775 -0.314386271 -0.0912393411 0.998875003867628 0.0386231001495384 0.0275133201065311 -0.0254582222287542 -0.0527284026611121 0.998284325467328 -0.0400075689013603 0.997861699679693 0.0516858079452819 0.030000000076373\n0.349065783320438\n\n0\n\n";
-        let mut tokens = Tokens::new(text);
-        tokens.next_word();
-        let (surface, window) = parse_surface(&mut tokens).unwrap();
+        let (surface, window) = crate::brep_reader::read_carrier_surface(text).unwrap();
         let (wu1, wu2, wv1, wv2) = window.expect("the trimmed window");
         assert!((wu1 - 0.0).abs() < 1e-12);
         assert!((wu2 - std::f64::consts::TAU).abs() < 1e-9);

@@ -367,7 +367,11 @@ impl Cone {
         y_dir: Vector3<f64>,
         semi_angle: f64,
     ) -> Result<Self, GeomError> {
-        if !(semi_angle > 0.0 && semi_angle < std::f64::consts::FRAC_PI_2) {
+        // The reference's cone accepts any semi-angle with a nonzero
+        // magnitude strictly inside (-pi/2, pi/2): a negative angle flips
+        // the opening direction, not the surface kind.
+        let magnitude = semi_angle.abs();
+        if !(magnitude > 1.0e-12 && magnitude < std::f64::consts::FRAC_PI_2 - 1.0e-9) {
             return Err(GeomError::InvalidSemiAngle);
         }
         finite_frame(x_dir, y_dir, axis)?;
