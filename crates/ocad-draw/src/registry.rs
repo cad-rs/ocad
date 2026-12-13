@@ -22,6 +22,7 @@ use crate::project;
 use crate::props;
 use crate::restore;
 use crate::session::Session;
+use crate::shapes;
 use crate::surfaces;
 use crate::transform;
 
@@ -612,6 +613,16 @@ impl Registry {
                     handler: surfaces::cylinder,
                 },
                 Command {
+                    name: "psphere",
+                    bind: None,
+                    handler: shapes::psphere,
+                },
+                Command {
+                    name: "ptorus",
+                    bind: None,
+                    handler: shapes::ptorus,
+                },
+                Command {
                     name: "sphere",
                     bind: None,
                     handler: surfaces::sphere,
@@ -625,6 +636,76 @@ impl Registry {
                     name: "torus",
                     bind: None,
                     handler: surfaces::torus,
+                },
+                Command {
+                    name: "explode",
+                    bind: None,
+                    handler: shapes::explode,
+                },
+                Command {
+                    name: "mksurface",
+                    bind: Some(Bind::Arg),
+                    handler: shapes::mksurface,
+                },
+                Command {
+                    name: "mkcurve",
+                    bind: Some(Bind::Arg),
+                    handler: shapes::mkcurve,
+                },
+                Command {
+                    name: "mkedge",
+                    bind: None,
+                    handler: shapes::mkedge,
+                },
+                Command {
+                    name: "trimu",
+                    bind: Some(Bind::Arg),
+                    handler: shapes::trim_surface,
+                },
+                Command {
+                    name: "trimv",
+                    bind: Some(Bind::Arg),
+                    handler: shapes::trim_surface,
+                },
+                Command {
+                    name: "bounds",
+                    bind: None,
+                    handler: shapes::bounds,
+                },
+                Command {
+                    name: "removeloc",
+                    bind: None,
+                    handler: shapes::removeloc,
+                },
+                Command {
+                    name: "extsurf",
+                    bind: None,
+                    handler: shapes::extsurf,
+                },
+                Command {
+                    name: "clpoles",
+                    bind: None,
+                    handler: shapes::noop,
+                },
+                Command {
+                    name: "vsetdispmode",
+                    bind: None,
+                    handler: shapes::noop,
+                },
+                Command {
+                    name: "dsetsignal",
+                    bind: None,
+                    handler: shapes::noop,
+                },
+                Command {
+                    name: "dchrono",
+                    bind: None,
+                    handler: shapes::noop,
+                },
+                Command {
+                    name: "brestore",
+                    bind: None,
+                    handler: shapes::brestore,
                 },
             ]
             .into_iter()

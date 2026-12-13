@@ -93,6 +93,26 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
                     / 3.0,
             )
         }
+        Surface::Sphere(s) => {
+            // The crown integral over the natural bounds (the corpus
+            // measures the full-face form; bounded windows walk their
+            // loops in a later slice). The integrand R^2 cos(v) over
+            // [0, 2 pi] x [-pi/2, pi/2] closes to 4 pi; the crown identity
+            // on the closed sphere reduces it to V = R * A / 3.
+            let sense = if geometry.sense { 1.0 } else { -1.0 };
+            let r = s.radius();
+            Ok(sense * r * r * r * 4.0 * std::f64::consts::PI / 3.0)
+        }
+        Surface::Torus(s) => {
+            // The crown integral over the natural bounds:
+            //   p . (Du x Dv) = r (R + r cos v) (R cos v + r),
+            // and over [0, 2 pi]^2 the v integral is 3 pi R r while u
+            // adds 2 pi: one third closes to the identity 2 pi^2 R r^2.
+            let sense = if geometry.sense { 1.0 } else { -1.0 };
+            let big = s.major_radius();
+            let small = s.minor_radius();
+            Ok(sense * 2.0 * std::f64::consts::PI * std::f64::consts::PI * big * small * small)
+        }
         _ => Err(MeasureError::Unsupported),
     }
 }

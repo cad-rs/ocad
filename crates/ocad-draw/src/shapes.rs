@@ -1,0 +1,700 @@
+//! Shape-inspection and extraction DRAW commands (the reference's shape
+//! and geometry command families): `explode`, `mksurface`, `mkcurve`,
+//! `mkedge`, the trimmed-surface cuts (`trimu`/`trimv`), the parameter
+//! `bounds` query, the location strip, the analytic solid primitives
+//! (`psphere`/`ptorus`), the extrusion-surface constructor, and the
+//! viewer/profiling no-ops the corpus scripts expect.
+
+use ocad_brep::{Body, Curve3, Surface, TrimmedCurve3};
+use ocad_topo::{EdgeId, FaceId, FaceUse, Loop, VertexId};
+
+use crate::bodies::t;
+use crate::session::{CarrierSurface, Session};
+
+// ---------------------------------------------------------------------------
+// Extraction: face/edge/vertex sub-bodies off the flat arena
+// ---------------------------------------------------------------------------
+
+/// One body holding only `face` of `body` (with its full arena: the
+/// loop edge ids stay valid). No shell/solid wrap — the drawable is the
+/// face itself.
+fn face_body(body: &Body, face: FaceId) -> Result<Body, String> {
+    let topo = body.topo();
+    let mut b = ocad_build::BodyBuilder::new();
+    for k in 0..topo.len_vertices() {
+        let p = body.point(VertexId(k as u32)).map_err(|e| e.to_string())?;
+        b.add_vertex(p);
+    }
+    for k in 0..topo.len_edges() {
+        let edge = EdgeId(k as u32);
+        let (Some(start), Some(end)) = (topo.edge_start(edge), topo.edge_end(edge)) else {
+            return Err("edge without endpoints".to_string());
+        };
+        let geometry = body.edge(edge).map_err(|e| e.to_string())?.clone();
+        if geometry.degenerated {
+            b.add_degenerated_edge(start, &t())
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+        b.add_edge(geometry.curve, geometry.range, start, end, &t())
+            .map_err(|e| e.to_string())?;
+    }
+    let geometry = body.face(face).map_err(|e| e.to_string())?.clone();
+    let loops: Vec<Loop> = topo.face_loops(face).unwrap_or(&[]).to_vec();
+    b.add_face(geometry.surface, geometry.sense, loops, &t())
+        .map_err(|e| e.to_string())?;
+    Ok(b.build())
+}
+
+/// One body holding only `edge` of `body` (with its endpoint vertices
+/// first, so the ids remap).
+fn edge_body(body: &Body, edge: EdgeId) -> Result<Body, String> {
+    let topo = body.topo();
+    let Some(start) = topo.edge_start(edge) else {
+        return Err("edge without a start vertex".to_string());
+    };
+    let Some(end) = topo.edge_end(edge) else {
+        return Err("edge without an end vertex".to_string());
+    };
+    let geometry = body.edge(edge).map_err(|e| e.to_string())?.clone();
+    let mut b = ocad_build::BodyBuilder::new();
+    b.add_vertex(body.point(start).map_err(|e| e.to_string())?);
+    if end != start {
+        b.add_vertex(body.point(end).map_err(|e| e.to_string())?);
+    }
+    // A closed edge passes its single vertex twice.
+    let new_end = if end == start {
+        VertexId(0)
+    } else {
+        VertexId(1)
+    };
+    if geometry.degenerated {
+        b.add_degenerated_edge(VertexId(0), &t())
+            .map_err(|e| e.to_string())?;
+    } else {
+        b.add_edge(geometry.curve, geometry.range, VertexId(0), new_end, &t())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(b.build())
+}
+
+/// One body holding only `vertex` of `body`.
+fn vertex_body(body: &Body, vertex: VertexId) -> Result<Body, String> {
+    let mut b = ocad_build::BodyBuilder::new();
+    b.add_vertex(body.point(vertex).map_err(|e| e.to_string())?);
+    Ok(b.build())
+}
+
+/// One body holding only `shell` of `body` (faces carried with their
+/// shell-level sense).
+fn shell_body(body: &Body, shell: ocad_topo::ShellId) -> Result<Body, String> {
+    let topo = body.topo();
+    let mut b = ocad_build::BodyBuilder::new();
+    for k in 0..topo.len_vertices() {
+        let p = body.point(VertexId(k as u32)).map_err(|e| e.to_string())?;
+        b.add_vertex(p);
+    }
+    for k in 0..topo.len_edges() {
+        let edge = EdgeId(k as u32);
+        let (Some(start), Some(end)) = (topo.edge_start(edge), topo.edge_end(edge)) else {
+            return Err("edge without endpoints".to_string());
+        };
+        let geometry = body.edge(edge).map_err(|e| e.to_string())?.clone();
+        if geometry.degenerated {
+            b.add_degenerated_edge(start, &t())
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+        b.add_edge(geometry.curve, geometry.range, start, end, &t())
+            .map_err(|e| e.to_string())?;
+    }
+    let face_uses: Vec<FaceUse> = topo
+        .shell_faces(shell)
+        .ok_or("shell without faces")?
+        .to_vec();
+    for use_ in &face_uses {
+        let geometry = body.face(use_.face).map_err(|e| e.to_string())?.clone();
+        let loops: Vec<Loop> = topo.face_loops(use_.face).unwrap_or(&[]).to_vec();
+        b.add_face(geometry.surface, geometry.sense, loops, &t())
+            .map_err(|e| e.to_string())?;
+    }
+    let remapped: Vec<FaceUse> = face_uses
+        .iter()
+        .enumerate()
+        .map(|(k, use_)| FaceUse {
+            face: FaceId(k as u32),
+            sense: use_.sense,
+        })
+        .collect();
+    let new_shell = b.add_shell(remapped, &t()).map_err(|e| e.to_string())?;
+    b.add_solid(new_shell).map_err(|e| e.to_string())?;
+    Ok(b.build())
+}
+
+/// The children of one type letter: a `Vec` of (sub-body, count).
+enum Exploded {
+    Faces(Vec<FaceId>),
+    Edges(Vec<EdgeId>),
+    Vertices(Vec<VertexId>),
+    Shells(Vec<ocad_topo::ShellId>),
+    Solids(Vec<ocad_topo::SolidId>),
+}
+
+fn children_of_type(body: &Body, letter: char) -> Result<Exploded, String> {
+    let topo = body.topo();
+    Ok(match letter {
+        'F' | 'f' => Exploded::Faces((0..topo.len_faces() as u32).map(FaceId).collect()),
+        'E' | 'e' => Exploded::Edges((0..topo.len_edges() as u32).map(EdgeId).collect()),
+        'V' | 'v' => Exploded::Vertices((0..topo.len_vertices() as u32).map(VertexId).collect()),
+        'S' | 's' => {
+            let lower = letter.is_ascii_lowercase();
+            if lower {
+                Exploded::Shells(
+                    (0..topo.len_shells() as u32)
+                        .map(ocad_topo::ShellId)
+                        .collect(),
+                )
+            } else {
+                Exploded::Solids(
+                    (0..topo.len_solids() as u32)
+                        .map(ocad_topo::SolidId)
+                        .collect(),
+                )
+            }
+        }
+        other => {
+            return Err(format!("explode: no carrier for type {other}"));
+        }
+    })
+}
+
+/// `explode name [Cd/C/So/Sh/F/W/E/V]`: stores the children as
+/// `name_1`, `name_2`, ... and returns the names (the reference's
+/// list-append convention, which the corpus captures with `set`).
+pub fn explode(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let (name, letter) = match args.len() {
+        1 => (args[0].clone(), ' '),
+        2 => (
+            args[0].clone(),
+            args[1].chars().next().ok_or("explode: empty type")?,
+        ),
+        _ => return Err("explode: wrong number of arguments".to_string()),
+    };
+    let Some(body) = session.shape(&name) else {
+        return Err(format!("{name} is not a shape"));
+    };
+    // The untyped form walks the body's highest stored level down:
+    // solids, then shells, then faces, then edges.
+    let exploded = if letter == ' ' {
+        let topo = body.topo();
+        if topo.len_solids() > 0 {
+            children_of_type(&body, 'S')?
+        } else if topo.len_shells() > 0 {
+            children_of_type(&body, 's')?
+        } else if topo.len_faces() > 0 {
+            children_of_type(&body, 'F')?
+        } else {
+            children_of_type(&body, 'E')?
+        }
+    } else {
+        children_of_type(&body, letter)?
+    };
+    let mut names = Vec::new();
+    let mut store = |sub: Body, k: usize, names: &mut Vec<String>| {
+        let child = format!("{name}_{}", k + 1);
+        session.set_shape(&child, sub);
+        names.push(child);
+    };
+    match exploded {
+        Exploded::Faces(list) => {
+            for (k, f) in list.iter().enumerate() {
+                store(face_body(&body, *f)?, k, &mut names);
+            }
+        }
+        Exploded::Edges(list) => {
+            for (k, e) in list.iter().enumerate() {
+                store(edge_body(&body, *e)?, k, &mut names);
+            }
+        }
+        Exploded::Vertices(list) => {
+            for (k, v) in list.iter().enumerate() {
+                store(vertex_body(&body, *v)?, k, &mut names);
+            }
+        }
+        Exploded::Shells(list) => {
+            for (k, sh) in list.iter().enumerate() {
+                store(shell_body(&body, *sh)?, k, &mut names);
+            }
+        }
+        Exploded::Solids(list) => {
+            for (k, so) in list.iter().enumerate() {
+                store(body.clone(), k, &mut names);
+                let _ = so;
+            }
+        }
+    }
+    Ok(names.join(" "))
+}
+
+/// `mksurface surfacename facename`: the face's carried surface as a
+/// carrier.
+pub fn mksurface(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 2 {
+        return Err("mksurface: need result and face".to_string());
+    }
+    let Some(body) = session.shape(&args[1]) else {
+        return Err(format!("{} is not a shape", args[1]));
+    };
+    if body.topo().len_faces() < 1 {
+        return Err(format!("{} carries no face", args[1]));
+    }
+    let geometry = body.face(FaceId(0)).map_err(|e| e.to_string())?.clone();
+    session.set_surface(
+        &args[0],
+        CarrierSurface {
+            surface: geometry.surface,
+            window: None,
+        },
+    );
+    Ok(String::new())
+}
+
+/// `mkcurve curvename edgename`: the edge's 3D curve, trimmed to its
+/// stored range.
+pub fn mkcurve(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 2 {
+        return Err("mkcurve: need result and edge".to_string());
+    }
+    let Some(body) = session.shape(&args[1]) else {
+        return Err(format!("{} is not a shape", args[1]));
+    };
+    if body.topo().len_edges() < 1 {
+        return Err(format!("{} carries no edge", args[1]));
+    }
+    let geometry = body.edge(EdgeId(0)).map_err(|e| e.to_string())?.clone();
+    if geometry.degenerated {
+        return Err(format!("{} is degenerated", args[1]));
+    }
+    let curve = Curve3::Trimmed(Box::new(TrimmedCurve3 {
+        basis: geometry.curve,
+        u1: geometry.range.0,
+        u2: geometry.range.1,
+        sense: true,
+    }));
+    session.set_curve(&args[0], curve);
+    Ok(String::new())
+}
+
+/// `mkedge edgename curve [first last]`: an edge over the carrier with
+/// vertices synthesized at the window ends.
+pub fn mkedge(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let (name, curve_name, range) = match args.len() {
+        2 => (args[0].clone(), args[1].clone(), None),
+        4 => {
+            let f = crate::session::real(session, &args[2])?;
+            let l = crate::session::real(session, &args[3])?;
+            (args[0].clone(), args[1].clone(), Some((f, l)))
+        }
+        _ => return Err("mkedge: need result, curve, [first, last]".to_string()),
+    };
+    let Some(curve) = session.curve(&curve_name) else {
+        return Err(format!("{curve_name} is not a curve"));
+    };
+    let domain = curve.domain();
+    let (f, l) = range.unwrap_or(domain);
+    let t = t();
+    let mut b = ocad_build::BodyBuilder::new();
+    let start = b.add_vertex(curve.point(f).unwrap_or_default());
+    let end = b.add_vertex(curve.point(l).unwrap_or_default());
+    b.add_edge(curve.clone(), (f, l), start, end, &t)
+        .map_err(|e| format!("mkedge: {e}"))?;
+    session.set_shape(&name, b.build());
+    Ok(String::new())
+}
+
+/// `trimu`/`trimv result name u1 u2 [sense]`: the surface cut to the
+/// parameter window (our carrier keeps the window beside the basis
+/// surface).
+pub fn trim_surface(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 4 || args.len() > 5 {
+        return Err("trim: need result, name, u1, u2, [sense]".to_string());
+    }
+    let Some(carrier) = session.surface(&args[1]) else {
+        return Err(format!("{} is not a surface", args[1]));
+    };
+    let u1 = crate::session::real(session, &args[2])?;
+    let u2 = crate::session::real(session, &args[3])?;
+    let direction_u = args[0].eq_ignore_ascii_case("trimu");
+    let base = carrier.bounds();
+    let window = if direction_u {
+        (u1, u2, base.2, base.3)
+    } else {
+        (base.0, base.1, u1, u2)
+    };
+    session.set_surface(
+        &args[0],
+        CarrierSurface {
+            surface: carrier.surface,
+            window: Some(window),
+        },
+    );
+    Ok(String::new())
+}
+
+/// `bounds name outU1 outU2 [outV1 outV2]`: the carrier's parameter
+/// domain stored into DRAW number variables.
+pub fn bounds(session: &mut Session, args: &[String]) -> Result<String, String> {
+    match args.len() {
+        3 => {
+            let (lo, hi) = if let Some(curve) = session.curve(&args[0]) {
+                curve.domain()
+            } else if let Some(curve2d) = session.curve2d(&args[0]) {
+                curve2d.domain()
+            } else {
+                return Err(format!("{} is not a curve", args[0]));
+            };
+            session.set_num(&args[1], lo);
+            session.set_num(&args[2], hi);
+        }
+        5 => {
+            let Some(carrier) = session.surface(&args[0]) else {
+                return Err(format!("{} is not a surface", args[0]));
+            };
+            let (u1, u2, v1, v2) = carrier.bounds();
+            session.set_num(&args[1], u1);
+            session.set_num(&args[2], u2);
+            session.set_num(&args[3], v1);
+            session.set_num(&args[4], v2);
+        }
+        _ => return Err("bounds: need name and output variables".to_string()),
+    }
+    Ok(String::new())
+}
+
+/// `removeloc result shape [level]`: our bodies carry no locations (the
+/// reader bakes them at load), so the strip is the identity.
+pub fn removeloc(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 2 {
+        return Err("removeloc: need result and shape".to_string());
+    }
+    let Some(body) = session.shape(&args[1]) else {
+        return Err(format!("{} is not a shape", args[1]));
+    };
+    session.set_shape(&args[0], body);
+    Ok(String::new())
+}
+
+/// `extsurf name curvename dx dy dz`: the linear-extrusion carrier over
+/// the curve.
+pub fn extsurf(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 5 {
+        return Err("extsurf: need result, curve, direction".to_string());
+    }
+    let Some(curve) = session.curve(&args[1]) else {
+        return Err(format!("{} is not a curve", args[1]));
+    };
+    let d = crate::session::triple_at(session, args, 2)?;
+    let dir = nalgebra::Vector3::new(d[0], d[1], d[2]);
+    let norm = dir.norm();
+    if !norm.is_finite() || norm <= 1e-12 {
+        return Err("extsurf: zero direction".to_string());
+    }
+    let extrusion = ocad_brep::ExtrusionSurface {
+        basis: curve,
+        dir: dir / norm,
+    };
+    session.set_surface(
+        &args[0],
+        CarrierSurface {
+            surface: Surface::Extrusion(extrusion),
+            window: None,
+        },
+    );
+    Ok(String::new())
+}
+
+/// `psphere name R [angle1 angle2] [angle]`: the analytic sphere
+/// primitive. The corpus form is the full sphere; segment windows are
+/// their own slice.
+pub fn psphere(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 2 || args.len() > 6 {
+        return Err("psphere: need name and radius".to_string());
+    }
+    let r = crate::session::real(session, &args[1])?;
+    if !r.is_finite() || r <= 0.0 {
+        return Err("psphere: radius must be positive".to_string());
+    }
+    let body = crate::bodies::sphere_body(r)?;
+    session.set_shape(&args[0], body);
+    Ok(String::new())
+}
+
+/// `ptorus name R1 R2 [angle1 angle2] [angle]`: the analytic torus
+/// primitive. The corpus forms are the full torus and the u wedge
+/// (`ptorus name R1 R2 angle`); the segment windows are their own slice.
+pub fn ptorus(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 3 || args.len() > 6 {
+        return Err("ptorus: need name, major and minor radii".to_string());
+    }
+    let big = crate::session::real(session, &args[1])?;
+    let small = crate::session::real(session, &args[2])?;
+    if !big.is_finite() || !small.is_finite() || big <= 0.0 || small <= 0.0 || big <= small {
+        return Err("ptorus: radii must be positive with R1 > R2".to_string());
+    }
+    let body = match args.len() {
+        3 => crate::bodies::torus_body(big, small)?,
+        4 => {
+            let wedge = crate::session::real(session, &args[3])?;
+            crate::bodies::torus_wedge_body(big, small, wedge * std::f64::consts::PI / 180.0)?
+        }
+        _ => return Err("ptorus: segment forms are their own slice".to_string()),
+    };
+    session.set_shape(&args[0], body);
+    Ok(String::new())
+}
+
+/// Viewer/profile state the corpus scripts toggle: carried as a no-op
+/// (the ocad runtime renders nothing and profiles nothing).
+pub fn noop(_session: &mut Session, _args: &[String]) -> Result<String, String> {
+    Ok(String::new())
+}
+
+/// `brestore`: the same file-restore dispatch under the binary-name
+/// convention (ASCII containers fall through identically).
+pub fn brestore(session: &mut Session, args: &[String]) -> Result<String, String> {
+    crate::restore::restore(session, args)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::bodies::cylinder_body;
+    use nalgebra::Point3;
+    use ocad_geom::Line3;
+
+    /// `explode b f` on the box: six one-face bodies stored as b_1..b_6,
+    /// the names returned space-joined (the list-append convention).
+    #[test]
+    fn explode_faces_names_and_stores_the_children() {
+        let mut s = Session::new();
+        s.set_shape(
+            "b",
+            crate::bodies::box_body([0.0, 0.0, 0.0], [2.0, 3.0, 4.0]),
+        );
+        let out = explode(&mut s, &["b".into(), "f".into()]).unwrap();
+        let names: Vec<&str> = out.split(' ').collect();
+        assert_eq!(names.len(), 6, "names {out}");
+        for (k, n) in names.iter().enumerate() {
+            assert_eq!(*n, format!("b_{}", k + 1));
+            let body = s.shape(n).unwrap();
+            assert_eq!(body.topo().len_faces(), 1, "{n} carries one face");
+        }
+    }
+
+    /// The untyped explode on a compound-of-edges-like body (edges only)
+    /// walks down to the edge level: two edge bodies.
+    #[test]
+    fn untyped_explode_walks_to_the_deepest_level() {
+        let mut s = Session::new();
+        let two_edges = {
+            let mut b = ocad_build::BodyBuilder::new();
+            let (pa, pc, pd, pe) = (
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(0.0, 1.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+            );
+            let a = b.add_vertex(pa);
+            let c = b.add_vertex(pc);
+            let d = b.add_vertex(pd);
+            let e = b.add_vertex(pe);
+            let curve = |from: Point3<f64>, to: Point3<f64>| {
+                let dir = to - from;
+                Curve3::Line(Line3::try_new(from, dir).unwrap())
+            };
+            b.add_edge(curve(pa, pc), (0.0, 1.0), a, c, &t()).unwrap();
+            b.add_edge(curve(pd, pe), (0.0, 1.0), d, e, &t()).unwrap();
+            b.build()
+        };
+        s.set_shape("a", two_edges);
+        let out = explode(&mut s, &["a".into()]).unwrap();
+        let names: Vec<&str> = out.split(' ').collect();
+        assert_eq!(names.len(), 2);
+        for n in names {
+            assert_eq!(s.shape(n).unwrap().topo().len_edges(), 1);
+        }
+    }
+
+    /// `mksurface` + `mkcurve` round trips: the surface carrier and the
+    /// trimmed curve come back from the sub-bodies.
+    #[test]
+    fn mksurface_and_mkcurve_extract_the_geometry() {
+        let mut s = Session::new();
+        let body = cylinder_body(0.0, 0.0, 5.0, 0.0, 10.0);
+        s.set_shape("w", body);
+        mksurface(&mut s, &["surf".into(), "w".into()]).unwrap();
+        let carrier = s.surface("surf").unwrap();
+        assert!(matches!(carrier.surface, Surface::Cylinder(_)));
+        // The analytic surface's NATURAL bounds: infinite along the axis
+        // (the reference mksurface keeps the bare surface; the face's
+        // loops carry the trim, not the surface payload).
+        assert_eq!(
+            carrier.bounds(),
+            (0.0, std::f64::consts::TAU, f64::NEG_INFINITY, f64::INFINITY)
+        );
+        explode(&mut s, &["w".into(), "e".into()]).unwrap();
+        // The full rim circles explode to trimmed curves over (0, 2 pi).
+        let mut saw_full_rim = false;
+        for k in 1..=12 {
+            let name = format!("w_{k}");
+            if s.shape(&name).is_none() {
+                break;
+            }
+            if mkcurve(&mut s, &["c".into(), name.clone()]).is_err() {
+                continue;
+            }
+            let Some(curve) = s.curve("c") else {
+                continue;
+            };
+            if curve.domain() == (0.0, std::f64::consts::TAU) {
+                saw_full_rim = true;
+                break;
+            }
+        }
+        assert!(
+            saw_full_rim,
+            "no exploded edge carries the (0, 2 pi) rim window"
+        );
+    }
+
+    /// `mkedge` from a stored curve with an explicit window: vertices
+    /// land on the window ends.
+    #[test]
+    fn mkedge_builds_an_edge_over_the_window() {
+        let mut s = Session::new();
+        let line = Curve3::Line(
+            Line3::try_new(
+                Point3::new(0.0, 0.0, 0.0),
+                nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap(),
+        );
+        s.set_curve("ln", line);
+        mkedge(&mut s, &["e".into(), "ln".into(), "2".into(), "5".into()]).unwrap();
+        let body = s.shape("e").unwrap();
+        assert_eq!(body.topo().len_edges(), 1);
+        let geometry = body.edge(EdgeId(0)).unwrap();
+        assert_eq!(geometry.range, (2.0, 5.0));
+    }
+
+    /// `trimv` cuts the v window; the u window stays the carrier's.
+    #[test]
+    fn trim_cut_keeps_the_other_direction() {
+        let mut s = Session::new();
+        s.set_shape("w", cylinder_body(0.0, 0.0, 5.0, 0.0, 10.0));
+        mksurface(&mut s, &["surf".into(), "w".into()]).unwrap();
+        trim_surface(
+            &mut s,
+            &["cut".into(), "surf".into(), "2".into(), "7".into()],
+        )
+        .unwrap();
+        let carrier = s.surface("cut").unwrap();
+        assert_eq!(carrier.bounds(), (0.0, std::f64::consts::TAU, 2.0, 7.0));
+    }
+
+    /// `bounds` stores the surface domain into the number variables.
+    #[test]
+    fn bounds_stores_numbers() {
+        let mut s = Session::new();
+        s.set_shape("w", cylinder_body(0.0, 0.0, 5.0, 0.0, 10.0));
+        mksurface(&mut s, &["surf".into(), "w".into()]).unwrap();
+        bounds(
+            &mut s,
+            &[
+                "surf".into(),
+                "u1".into(),
+                "u2".into(),
+                "v1".into(),
+                "v2".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(s.num("u1"), Some(0.0));
+        assert_eq!(s.num("u2"), Some(std::f64::consts::TAU));
+        assert_eq!(s.num("v2"), Some(f64::INFINITY));
+    }
+
+    /// `removeloc` copies the shape (our bodies carry no locations).
+    #[test]
+    fn removeloc_copies_the_body() {
+        let mut s = Session::new();
+        s.set_shape("a", cylinder_body(0.0, 0.0, 5.0, 0.0, 10.0));
+        removeloc(&mut s, &["b".into(), "a".into()]).unwrap();
+        assert!(s.shape("b").is_some());
+    }
+
+    /// `extsurf` builds the extrusion carrier over the stored curve.
+    #[test]
+    fn extsurf_carries_the_extrusion() {
+        let mut s = Session::new();
+        s.set_curve(
+            "ln",
+            Curve3::Line(
+                Line3::try_new(
+                    Point3::new(0.0, 0.0, 0.0),
+                    nalgebra::Vector3::new(1.0, 0.0, 0.0),
+                )
+                .unwrap(),
+            ),
+        );
+        extsurf(
+            &mut s,
+            &["es".into(), "ln".into(), "0".into(), "0".into(), "4".into()],
+        )
+        .unwrap();
+        let carrier = s.surface("es").unwrap();
+        assert!(matches!(carrier.surface, Surface::Extrusion(_)));
+        let p = carrier.point(0.5, 2.0).unwrap();
+        assert!((p.x - 0.5).abs() < 1e-12 && (p.z - 2.0).abs() < 1e-12);
+    }
+
+    /// The sphere primitive: volume identity 4/3 pi r^3 through the
+    /// measurement crate.
+    #[test]
+    fn psphere_volume_identity() {
+        let body = crate::bodies::sphere_body(10.0).unwrap();
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t()).unwrap();
+        let expected = 4.0 / 3.0 * std::f64::consts::PI * 1000.0;
+        assert!(
+            (volume - expected).abs() < 1e-6 * expected,
+            "volume {volume} vs {expected}"
+        );
+    }
+
+    /// The torus primitive: volume identity 2 pi^2 R r^2.
+    #[test]
+    fn ptorus_volume_identity() {
+        let body = crate::bodies::torus_body(100.0, 20.0).unwrap();
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t()).unwrap();
+        let expected = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 100.0 * 400.0;
+        assert!(
+            (volume - expected).abs() < 1e-6 * expected,
+            "volume {volume} vs {expected}"
+        );
+    }
+
+    /// The solid primitives register the reference subshape counts: a
+    /// sphere restores 1 face / 2 edges / 2 vertices (the seam meridian
+    /// and the two pole degenerated edges).
+    #[test]
+    fn sphere_registers_the_reference_counts() {
+        let body = crate::bodies::sphere_body(10.0).unwrap();
+        let topo = body.topo();
+        assert_eq!(topo.len_faces(), 1);
+        // The seam meridian plus the two pole degenerated edges (the
+        // reference sphere counts V=2 E=3 F=1).
+        assert_eq!(topo.len_edges(), 3);
+        assert_eq!(topo.len_vertices(), 2);
+    }
+}

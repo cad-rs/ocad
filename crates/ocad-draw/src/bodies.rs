@@ -453,6 +453,285 @@ fn apex_cone_body(cx: f64, cy: f64, r1: f64, z0: f64, z1: f64) -> Result<Body, S
     Ok(finish(b, out_faces))
 }
 
+/// The torus u-wedge (the `ptorus name R1 R2 angle` form): the lateral
+/// face cut to `u in [0, w]` between the two diaphragm disks. Angles in
+/// radians.
+pub fn torus_wedge_body(major: f64, minor: f64, w: f64) -> Result<Body, String> {
+    let t = t();
+    if !(w > 1e-12 && w < std::f64::consts::TAU - 1e-12) {
+        return Err("torus wedge: angle outside (0, 2 pi)".to_string());
+    }
+    let mut b = BodyBuilder::new();
+    let (sin_w, cos_w) = (
+        ocad_math::deterministic::sin(w),
+        ocad_math::deterministic::cos(w),
+    );
+    let p0 = Point3::new(major + minor, 0.0, 0.0);
+    let p1 = Point3::new((major + minor) * cos_w, (major + minor) * sin_w, 0.0);
+    let v0 = b.add_vertex(p0);
+    let v1 = b.add_vertex(p1);
+    // The diaphragm v circles: full rings centered on the big circle.
+    let ring_at = |center: nalgebra::Point3<f64>, radial: nalgebra::Vector3<f64>| {
+        Circle3::try_new(center, radial, nalgebra::Vector3::new(0.0, 0.0, 1.0), minor)
+            .map_err(|e| format!("torus wedge ring: {e}"))
+    };
+    let ring0 = ring_at(
+        Point3::new(major, 0.0, 0.0),
+        nalgebra::Vector3::new(1.0, 0.0, 0.0),
+    )?;
+    let ring1 = ring_at(
+        Point3::new(major * cos_w, major * sin_w, 0.0),
+        nalgebra::Vector3::new(cos_w, sin_w, 0.0),
+    )?;
+    let arc = Circle3::try_new(
+        Point3::new(0.0, 0.0, 0.0),
+        nalgebra::Vector3::new(1.0, 0.0, 0.0),
+        nalgebra::Vector3::new(0.0, 1.0, 0.0),
+        major + minor,
+    )
+    .map_err(|e| format!("torus wedge arc: {e}"))?;
+    let c0 = b
+        .add_edge(
+            Curve3::Circle(ring0),
+            (0.0, std::f64::consts::TAU),
+            v0,
+            v0,
+            &t,
+        )
+        .map_err(|e| format!("torus wedge ring edge: {e}"))?;
+    let c1 = b
+        .add_edge(
+            Curve3::Circle(ring1),
+            (0.0, std::f64::consts::TAU),
+            v1,
+            v1,
+            &t,
+        )
+        .map_err(|e| format!("torus wedge ring edge: {e}"))?;
+    let arc_edge = b
+        .add_edge(Curve3::Circle(arc), (0.0, w), v0, v1, &t)
+        .map_err(|e| format!("torus wedge arc edge: {e}"))?;
+    let torus = Surface::Torus(
+        ocad_geom::Torus::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 1.0, 0.0),
+            nalgebra::Vector3::new(0.0, 0.0, 1.0),
+            major,
+            minor,
+        )
+        .map_err(|e| format!("torus wedge surface: {e}"))?,
+    );
+    // The lateral face: ring at u=0, arc forward, ring at u=w, arc back.
+    let lateral_loop = vec![
+        EdgeUse {
+            edge: c0,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: arc_edge,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: c1,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: arc_edge,
+            sense: Sense::Reversed,
+        },
+    ];
+    let lateral = b
+        .add_face(torus, true, vec![Loop { uses: lateral_loop }], &t)
+        .map_err(|e| format!("torus wedge lateral: {e}"))?;
+    // The diaphragm disks: plane faces bounded by their rings. The plane
+    // at u = 0 is the xz half-plane through (major, 0, 0); at u = w the
+    // rotated one.
+    let diaphragm0 = b
+        .add_face(
+            Surface::Plane(
+                ocad_geom::Plane::try_new(
+                    Point3::new(major, 0.0, 0.0),
+                    nalgebra::Vector3::new(1.0, 0.0, 0.0),
+                    nalgebra::Vector3::new(0.0, 0.0, 1.0),
+                )
+                .map_err(|e| format!("torus wedge diaphragm: {e}"))?,
+            ),
+            false,
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge: c0,
+                    sense: Sense::Forward,
+                }],
+            }],
+            &t,
+        )
+        .map_err(|e| format!("torus wedge diaphragm: {e}"))?;
+    let diaphragm1 = b
+        .add_face(
+            Surface::Plane(
+                ocad_geom::Plane::try_new(
+                    Point3::new(major * cos_w, major * sin_w, 0.0),
+                    nalgebra::Vector3::new(cos_w, sin_w, 0.0),
+                    nalgebra::Vector3::new(0.0, 0.0, 1.0),
+                )
+                .map_err(|e| format!("torus wedge diaphragm: {e}"))?,
+            ),
+            false,
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge: c1,
+                    sense: Sense::Forward,
+                }],
+            }],
+            &t,
+        )
+        .map_err(|e| format!("torus wedge diaphragm: {e}"))?;
+    Ok(finish(b, vec![lateral, diaphragm0, diaphragm1]))
+}
+
+/// The full sphere solid (the reference's sphere primitive): one
+/// lateral face bounded by the seam meridian (used twice), the two pole
+/// degenerated edges, and no caps. Centered at the origin, axis +z.
+pub fn sphere_body(r: f64) -> Result<Body, String> {
+    let t = t();
+    let mut b = BodyBuilder::new();
+    let north = b.add_vertex(Point3::new(0.0, 0.0, r));
+    let south = b.add_vertex(Point3::new(0.0, 0.0, -r));
+    // The seam meridian: the great circle through the poles in the xz
+    // half-plane, parametrized from south (-pi/2) to north (+pi/2).
+    let meridian = Circle3::try_new(
+        Point3::new(0.0, 0.0, 0.0),
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.0, 0.0, 1.0),
+        r,
+    )
+    .map_err(|e| format!("sphere meridian: {e}"))?;
+    let up = b
+        .add_edge(
+            Curve3::Circle(meridian.clone()),
+            (-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2),
+            south,
+            north,
+            &t,
+        )
+        .map_err(|e| format!("sphere meridian edge: {e}"))?;
+    let top = b
+        .add_degenerated_edge(north, &t)
+        .map_err(|e| format!("sphere pole edge: {e}"))?;
+    let bottom = b
+        .add_degenerated_edge(south, &t)
+        .map_err(|e| format!("sphere pole edge: {e}"))?;
+    let sphere = Surface::Sphere(
+        ocad_geom::Sphere::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            r,
+        )
+        .map_err(|e| format!("sphere surface: {e}"))?,
+    );
+    let loop_ = vec![
+        EdgeUse {
+            edge: up,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: top,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: up,
+            sense: Sense::Reversed,
+        },
+        EdgeUse {
+            edge: bottom,
+            sense: Sense::Forward,
+        },
+    ];
+    let face = b
+        .add_face(sphere, true, vec![Loop { uses: loop_ }], &t)
+        .map_err(|e| format!("sphere face: {e}"))?;
+    Ok(finish(b, vec![face]))
+}
+
+/// The full torus solid (the reference's torus primitive): one lateral
+/// face whose wire runs the u seam and the v seam twice, one seam
+/// crossing vertex. Centered at the origin, axis +z.
+pub fn torus_body(major: f64, minor: f64) -> Result<Body, String> {
+    let t = t();
+    let mut b = BodyBuilder::new();
+    let crossing = b.add_vertex(Point3::new(major + minor, 0.0, 0.0));
+    // The v seam: the meridian circle at u = 0, closed at the crossing.
+    let v_seam = Circle3::try_new(
+        Point3::new(major, 0.0, 0.0),
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.0, 0.0, 1.0),
+        minor,
+    )
+    .map_err(|e| format!("torus v seam: {e}"))?;
+    // The u seam: the big circle at v = 0, closed at the crossing.
+    let u_seam = Circle3::try_new(
+        Point3::new(0.0, 0.0, 0.0),
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.0, 1.0, 0.0),
+        major + minor,
+    )
+    .map_err(|e| format!("torus u seam: {e}"))?;
+    let vseam = b
+        .add_edge(
+            Curve3::Circle(v_seam),
+            (0.0, std::f64::consts::TAU),
+            crossing,
+            crossing,
+            &t,
+        )
+        .map_err(|e| format!("torus v seam edge: {e}"))?;
+    let useam = b
+        .add_edge(
+            Curve3::Circle(u_seam),
+            (0.0, std::f64::consts::TAU),
+            crossing,
+            crossing,
+            &t,
+        )
+        .map_err(|e| format!("torus u seam edge: {e}"))?;
+    let torus = Surface::Torus(
+        ocad_geom::Torus::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            major,
+            minor,
+        )
+        .map_err(|e| format!("torus surface: {e}"))?,
+    );
+    let loop_ = vec![
+        EdgeUse {
+            edge: useam,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: vseam,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: useam,
+            sense: Sense::Reversed,
+        },
+        EdgeUse {
+            edge: vseam,
+            sense: Sense::Reversed,
+        },
+    ];
+    let face = b
+        .add_face(torus, true, vec![Loop { uses: loop_ }], &t)
+        .map_err(|e| format!("torus face: {e}"))?;
+    Ok(finish(b, vec![face]))
+}
+
 pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result<Body, String> {
     if r1 <= 0.0 || r2 < 0.0 {
         return Err(

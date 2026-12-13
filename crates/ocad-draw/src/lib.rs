@@ -41,6 +41,7 @@ pub mod restore;
 pub mod runner;
 pub mod server;
 pub mod session;
+pub mod shapes;
 pub mod suite_boolean;
 pub mod suite_geometry;
 pub mod surfaces;
