@@ -15,6 +15,7 @@
 mod align_nbshapes;
 mod align_props;
 mod audit_step;
+mod gen_pf_tests;
 mod ref_topology;
 
 use std::collections::BTreeMap;
@@ -229,6 +230,10 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             audit_step::run(&rest)
         }
+        Some("gen-pf-tests") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            gen_pf_tests::run(&rest)
+        }
         Some("align-props") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             align_props::cmd_align_props(&rest)
@@ -243,7 +248,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
+                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
             );
             return ExitCode::from(2);
         }

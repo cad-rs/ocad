@@ -26,12 +26,15 @@
 // (e.g. a w of sqrt(2)); they are data, not approximations.
 #![allow(clippy::approx_constant)]
 
+#[path = "pf_stage_expect.rs"]
+mod pf_stage_expect;
+
 use nalgebra::{Matrix3, Rotation3, Vector3};
 use ocad_brep::Body;
 use ocad_build::{prim, transformed_body};
 use ocad_math::Rigid3;
 use ocad_math::Tolerances;
-use ocad_topoalgo::{Phase, PhaseSummary, SplitEngine, SplitTolerance};
+use ocad_topoalgo::{Phase, SplitEngine, SplitTolerance};
 
 const TOL: Tolerances = Tolerances::spike();
 
@@ -1653,94 +1656,193 @@ const EF_COVERED: &[Phase] = &[
 /// counts-blind pcurve stub. The spline-pattern cases compare here only.
 const GEOMETRY_BLIND: &[Phase] = &[Phase::Init, Phase::Prepare];
 
-fn ref_stage_ds(doc: &serde_json::Value, id: &str, label: &str) -> Option<serde_json::Value> {
-    let pats = doc["patterns"].as_array()?;
-    let pat = pats.iter().find(|p| p["id"] == id)?;
-    for entry in pat["stages"]["_files"].as_array()? {
-        let data = &entry["data"];
-        if data["stage"].as_str() == Some(label) && data.get("ds").is_some() {
-            return Some(data["ds"].clone());
-        }
+/// (v, e, f) sub-shape counts per operand kind: the row addressing of
+/// the operand's ledger block (vertices, edges, faces, shell, solid).
+fn shape_counts(kind: Kind) -> (usize, usize, usize) {
+    match kind {
+        Kind::Box | Kind::Prism => (8, 12, 6),
+        Kind::Cylinder | Kind::Cone => (2, 3, 3),
+        Kind::Sphere => (2, 3, 1),
     }
-    None
 }
 
-fn compare_stage(ours: &PhaseSummary, reference: &serde_json::Value) -> Vec<String> {
-    let mut diff = Vec::new();
-    let rc = &reference["counts"];
-    let c = &ours.counts;
-    for (name, got, want) in [
-        ("nV", c.n_v as i64, rc["nV"].as_i64().unwrap_or(-1)),
-        ("nE", c.n_e as i64, rc["nE"].as_i64().unwrap_or(-1)),
-        ("nF", c.n_f as i64, rc["nF"].as_i64().unwrap_or(-1)),
-        (
-            "nNewV",
-            c.n_new_v as i64,
-            rc["nNewV"].as_i64().unwrap_or(-1),
-        ),
-        (
-            "nNewE",
-            c.n_new_e as i64,
-            rc["nNewE"].as_i64().unwrap_or(-1),
-        ),
-    ] {
-        if got != want {
-            diff.push(format!("{name}: ours {got} vs ref {want}"));
+/// One entity's ledger row from (operand, ordinal).
+fn entity_row(pat: &P, op: usize, ord: usize, slot: u8) -> ocad_topoalgo::RowId {
+    let (v, e, _f) = shape_counts(if op == 0 { pat.s1.kind } else { pat.s2.kind });
+    let base = if op == 0 {
+        0
+    } else {
+        let (v1, e1, f1) = shape_counts(pat.s1.kind);
+        v1 + e1 + f1 + 2
+    };
+    let offset = match slot {
+        0 => ord,
+        1 => v + ord,
+        _ => v + e + ord,
+    };
+    ocad_topoalgo::RowId((base + offset) as u32)
+}
+
+/// Fine-grained comparison of one stage against the generated static
+/// table (the reference test's per-field form): counts and interference
+/// totals everywhere; vertices, per-edge pave counts, and decoded
+/// per-pair interferences for analytic cases. The per-face books stay
+/// known-gap (printed): the reference builds them at prepare time and
+/// updates in every phase while ours grow lazily.
+#[allow(clippy::too_many_arguments)]
+fn compare_expect(
+    pat: &P,
+    engine: &SplitEngine,
+    summary: &ocad_topoalgo::PhaseSummary,
+    se: &pf_stage_expect::StageExpect,
+    diffs: &mut Vec<String>,
+) {
+    let got_counts = [
+        summary.counts.n_v,
+        summary.counts.n_e,
+        summary.counts.n_f,
+        summary.counts.n_new_v,
+        summary.counts.n_new_e,
+    ];
+    for (i, name) in ["nV", "nE", "nF", "nNewV", "nNewE"].iter().enumerate() {
+        if got_counts[i] != se.counts[i] {
+            diffs.push(format!(
+                "{name}: ours {} vs ref {}",
+                got_counts[i], se.counts[i]
+            ));
         }
     }
-    for (name, got, want) in [
-        (
-            "VV",
-            ours.n_vv as i64,
-            reference["interf"]["VV"].as_i64().unwrap_or(-1),
-        ),
-        (
-            "VE",
-            ours.n_ve as i64,
-            reference["interf"]["VE"].as_i64().unwrap_or(-1),
-        ),
-        (
-            "VF",
-            ours.n_vf as i64,
-            reference["interf"]["VF"].as_i64().unwrap_or(-1),
-        ),
-        (
-            "EE",
-            ours.n_ee as i64,
-            reference["interf"]["EE"].as_i64().unwrap_or(-1),
-        ),
-        (
-            "EF",
-            ours.n_ef as i64,
-            reference["interf"]["EF"].as_i64().unwrap_or(-1),
-        ),
-        (
-            "FF",
-            ours.n_ff as i64,
-            reference["interf"]["FF"].as_i64().unwrap_or(-1),
-        ),
-    ] {
-        if got != want {
-            diff.push(format!("interf {name}: ours {got} vs ref {want}"));
+    let got_interf = [
+        summary.n_vv,
+        summary.n_ve,
+        summary.n_vf,
+        summary.n_ee,
+        summary.n_ef,
+        summary.n_ff,
+    ];
+    for (i, name) in ["VV", "VE", "VF", "EE", "EF", "FF"].iter().enumerate() {
+        if got_interf[i] != se.interf[i] {
+            diffs.push(format!(
+                "interf {name}: ours {} vs ref {}",
+                got_interf[i], se.interf[i]
+            ));
         }
     }
-    let n_ic = reference["curves"]["nIC"].as_i64().unwrap_or(-1);
-    if ours.n_curves as i64 != n_ic {
-        diff.push(format!("nIC: ours {} vs ref {n_ic}", ours.n_curves));
+    if summary.n_curves != se.n_ic {
+        diffs.push(format!("nIC: ours {} vs ref {}", summary.n_curves, se.n_ic));
     }
-    let n_pb = reference["split"]["nPB"].as_i64().unwrap_or(-1);
-    if ours.n_segments as i64 != n_pb {
-        diff.push(format!("nPB: ours {} vs ref {n_pb}", ours.n_segments));
+    if summary.n_segments != se.n_pb {
+        diffs.push(format!(
+            "nPB: ours {} vs ref {}",
+            summary.n_segments, se.n_pb
+        ));
     }
-    diff
+    if pat.spline {
+        return; // geometry-blind: counts and totals only
+    }
+    for (i, rv) in se.vertices.iter().enumerate() {
+        let Some(gv) = summary.vertices.get(i) else {
+            diffs.push(format!("vertex {i}: ours missing"));
+            continue;
+        };
+        for (name, got, want) in [
+            ("x", gv.point.x, rv.0),
+            ("y", gv.point.y, rv.1),
+            ("z", gv.point.z, rv.2),
+        ] {
+            let scale = want.abs().max(1.0);
+            if (got - want).abs() > 1.0e-12 * scale {
+                diffs.push(format!("vertex {i}.{name}: ours {got} vs ref {want}"));
+            }
+        }
+        // The row tolerance stays table-level until the tolerance events
+        // land (the recorded divergence, §27.2); the reference's
+        // per-vertex value is not compared yet.
+        let _ = (rv.3, gv.tolerance);
+    }
+    for &(op, ord, want) in se.edge_pb {
+        let row = entity_row(pat, op, ord, 1);
+        let got = engine.table.segments_of(row).len();
+        if got != want {
+            diffs.push(format!("e{op}.{ord} nPB: ours {got} vs ref {want}"));
+        }
+    }
+    for &(op, ord, pb_in, pb_on, _pb_sc, _nav, v_in, v_on) in se.face_info {
+        let row = entity_row(pat, op, ord, 2);
+        let got = engine
+            .table
+            .sides_of(row)
+            .map(|s| {
+                [
+                    s.blocks_in.len(),
+                    s.blocks_on.len(),
+                    s.vertices_in.len(),
+                    s.vertices_on.len(),
+                ]
+            })
+            .unwrap_or([0, 0, 0, 0]);
+        let want = [pb_in, pb_on, v_in, v_on];
+        if got != want {
+            println!(
+                "  KNOWN f{op}.{ord} books ours {got:?} vs ref pbIn={pb_in} pbOn={pb_on} nVIn={v_in} nVOn={v_on}"
+            );
+        }
+    }
+    let mut got_ef: Vec<(usize, usize, usize, usize)> = engine
+        .table
+        .contacts_ef()
+        .iter()
+        .map(|ct| {
+            let e = engine.table.row(ct.edge);
+            let f = engine.table.row(ct.face);
+            (
+                e.operand as usize,
+                e.source as usize,
+                f.operand as usize,
+                f.source as usize,
+            )
+        })
+        .collect();
+    got_ef.sort();
+    let mut want_ef: Vec<_> = se.ef_pairs.to_vec();
+    want_ef.sort();
+    if got_ef != want_ef {
+        diffs.push(format!("EF pairs ours {got_ef:?} vs ref {want_ef:?}"));
+    }
+    let mut got_ee: Vec<(usize, usize, usize, usize)> = engine
+        .table
+        .contacts_ee()
+        .iter()
+        .map(|ct| {
+            let a = engine.table.row(ct.e1);
+            let b = engine.table.row(ct.e2);
+            let key = (
+                a.operand as usize,
+                a.source as usize,
+                b.operand as usize,
+                b.source as usize,
+            );
+            let rev = (
+                b.operand as usize,
+                b.source as usize,
+                a.operand as usize,
+                a.source as usize,
+            );
+            if rev < key { rev } else { key }
+        })
+        .collect();
+    got_ee.sort();
+    let mut want_ee: Vec<_> = se.ee_pairs.to_vec();
+    want_ee.sort();
+    if got_ee != want_ee {
+        diffs.push(format!("EE pairs ours {got_ee:?} vs ref {want_ee:?}"));
+    }
 }
 
 #[test]
 fn staged_cases_match_the_reference_at_covered_stages() {
-    let raw = include_str!("pavefiller_ref/pf_ref.json");
-    let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
     assert_eq!(
-        doc["patterns"].as_array().unwrap().len(),
+        pf_stage_expect::CASES.len(),
         PATS.len(),
         "77 cases registered"
     );
@@ -1760,22 +1862,12 @@ fn staged_cases_match_the_reference_at_covered_stages() {
             println!("{:6} BLOCKED fixture", pat.id);
             continue;
         };
-        let mut engine = SplitEngine::load(
-            &a,
-            &b,
-            SplitTolerance {
-                vertex: TOL.linear,
-                fuzzy: 0.0,
-            },
-        )
-        .unwrap();
-        let report = engine.run().unwrap();
         let mut case_diffs = Vec::new();
         // Spline-pattern cases carry nurbsconvert reference truth: the
         // analytic fixtures compare only at the geometry-blind stages;
         // the tolerance-sensitive stages stay pending until spline
         // support lands (§27.9 whitelist grows per slice).
-        let gate = if pat.spline {
+        let gate: &[Phase] = if pat.spline {
             GEOMETRY_BLIND
         } else if EF_WHITELIST.contains(&pat.id) {
             // The edge/face station compares only whitelisted cases until
@@ -1784,15 +1876,75 @@ fn staged_cases_match_the_reference_at_covered_stages() {
         } else {
             COVERED
         };
-        for (phase, summary) in &report.summaries {
-            if !gate.contains(phase) {
-                continue;
-            }
-            let Some(reference) = ref_stage_ds(&doc, pat.id, phase.stage_label()) else {
-                case_diffs.push(format!("{}: reference stage missing", phase.stage_label()));
+        // The reference test's stop-after form: a fresh engine per gated
+        // stage, each field asserted against the generated static table.
+        let Some(expect) = pf_stage_expect::CASES.iter().find(|c| c.id == pat.id) else {
+            diffs.push(format!("{}: no generated expectation", pat.id));
+            continue;
+        };
+        for phase in gate {
+            let mut engine = SplitEngine::load(
+                &a,
+                &b,
+                SplitTolerance {
+                    vertex: TOL.linear,
+                    fuzzy: 0.0,
+                },
+            )
+            .unwrap();
+            engine.stop_after = Some(*phase);
+            let report = engine.run().unwrap();
+            let Some((_, summary)) = report.summaries.last() else {
+                case_diffs.push(format!("{}: no summary", phase.stage_label()));
                 continue;
             };
-            case_diffs.extend(compare_stage(summary, &reference));
+            let Some(se) = expect
+                .stages
+                .iter()
+                .find(|s| s.stage == phase.stage_label())
+            else {
+                case_diffs.push(format!(
+                    "{}: stage missing in generated table",
+                    phase.stage_label()
+                ));
+                continue;
+            };
+            // The reference's prism is the extrusion assembly whose
+            // vertex order follows the profile, not the box DFS order;
+            // prim carries no prism_solid yet, so prism cases assert
+            // totals only (known gap, §27).
+            if pat.s1.kind == Kind::Prism || pat.s2.kind == Kind::Prism {
+                let got_interf = [
+                    summary.n_vv,
+                    summary.n_ve,
+                    summary.n_vf,
+                    summary.n_ee,
+                    summary.n_ef,
+                    summary.n_ff,
+                ];
+                for (i, name) in ["VV", "VE", "VF", "EE", "EF", "FF"].iter().enumerate() {
+                    if got_interf[i] != se.interf[i] {
+                        case_diffs.push(format!(
+                            "interf {name}: ours {} vs ref {}",
+                            got_interf[i], se.interf[i]
+                        ));
+                    }
+                }
+                if summary.counts.n_new_v != se.counts[3]
+                    || summary.counts.n_new_e != se.counts[4]
+                    || summary.n_segments != se.n_pb
+                {
+                    case_diffs.push(format!(
+                        "{}: nNewV/nNewE/nPB vs ref {}/{}/{}",
+                        phase.stage_label(),
+                        se.counts[3],
+                        se.counts[4],
+                        se.n_pb
+                    ));
+                }
+                continue;
+            }
+            compare_expect(pat, &engine, summary, se, &mut case_diffs);
         }
         if case_diffs.is_empty() {
             aligned += 1;
