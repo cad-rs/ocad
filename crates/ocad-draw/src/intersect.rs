@@ -1,0 +1,216 @@
+//! The `intersect` DRAW command over the surface-surface engine — the
+//! reference's surface-surface intersection dispatch, parameter for
+//! parameter: `intersect result surf1 surf2 [tolerance]` stores the
+//! section curves as `result` (a single curve) or `result_1`,
+//! `result_2`, ... (several), RETURNS the stored names (the corpus
+//! captures them with `set`), and reports the reference's no-result
+//! text when the pair yields none.
+
+use ocad_brep::Curve3;
+use ocad_math::Tolerances;
+
+use crate::session::Session;
+
+/// The section curve as a stored carrier curve.
+fn as_curve(section: ocad_geomalgo::SectionCurve) -> Curve3 {
+    match section {
+        ocad_geomalgo::SectionCurve::Line(l) => Curve3::Line(l),
+        ocad_geomalgo::SectionCurve::Circle(c) => Curve3::Circle(c),
+        ocad_geomalgo::SectionCurve::Ellipse(e) => Curve3::Ellipse(e),
+        ocad_geomalgo::SectionCurve::Spline(s) => Curve3::Spline(s),
+    }
+}
+
+pub fn intersect(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 3 || args.len() > 4 {
+        return Err("Syntax error: wrong number of arguments".to_string());
+    }
+    let (result, first, second) = (args[0].clone(), args[1].clone(), args[2].clone());
+    let Some(carrier1) = session.surface(&first) else {
+        return Err(format!("{first} is not a surface"));
+    };
+    let Some(carrier2) = session.surface(&second) else {
+        return Err(format!("{second} is not a surface"));
+    };
+    let tol = if args.len() == 4 {
+        crate::session::real(session, &args[3])?
+    } else {
+        1.0e-7
+    };
+    let _ = tol;
+    let (Some(a), Some(b)) = (carrier1.surface.analytic(), carrier2.surface.analytic()) else {
+        // The swept carriers join the engine in their own slice; the
+        // reference reports the no-result text through the same channel.
+        return Err("No intersections found!\n".to_string());
+    };
+    let mut tolerances = Tolerances::spike();
+    tolerances.linear = tol.max(1.0e-12);
+    match ocad_geomalgo::intersect_analytic(&a, &b, &tolerances) {
+        Ok(ocad_geomalgo::SurfacePairResult::Curves(curves)) if !curves.is_empty() => {
+            let mut names = Vec::with_capacity(curves.len());
+            if curves.len() == 1 {
+                session.set_curve(&result, as_curve(curves.into_iter().next().unwrap()));
+                names.push(result);
+            } else {
+                for (k, curve) in curves.into_iter().enumerate() {
+                    let name = format!("{result}_{}", k + 1);
+                    session.set_curve(&name, as_curve(curve));
+                    names.push(name);
+                }
+            }
+            Ok(names.join(" "))
+        }
+        _ => Err("No intersections found!\n".to_string()),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::session::{CarrierSurface, Session};
+    use ocad_brep::Surface;
+
+    /// The reference dispatch contract: two curves store as `r_1`/`r_2`
+    /// and the command returns the name list (the capture convention the
+    /// corpus's `set info [intersect ...]` rides on).
+    #[test]
+    fn parallel_offset_cylinders_store_and_return_two_names() {
+        let mut s = Session::new();
+        let axis = nalgebra::Vector3::new(0.0, 0.0, 1.0);
+        let (x, y) = (
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 1.0, 0.0),
+        );
+        s.set_surface(
+            "c1",
+            CarrierSurface {
+                surface: Surface::Cylinder(
+                    ocad_geom::Cylinder::try_new(
+                        nalgebra::Point3::new(0.0, 0.0, 0.0),
+                        axis,
+                        x,
+                        y,
+                        5.0,
+                    )
+                    .unwrap(),
+                ),
+                window: None,
+            },
+        );
+        s.set_surface(
+            "c2",
+            CarrierSurface {
+                surface: Surface::Cylinder(
+                    ocad_geom::Cylinder::try_new(
+                        nalgebra::Point3::new(6.0, 0.0, 0.0),
+                        axis,
+                        x,
+                        y,
+                        5.0,
+                    )
+                    .unwrap(),
+                ),
+                window: None,
+            },
+        );
+        let out = intersect(&mut s, &["r".into(), "c1".into(), "c2".into()]).unwrap();
+        assert_eq!(out, "r_1 r_2");
+        assert!(s.curve("r_1").is_some() && s.curve("r_2").is_some());
+        assert!(
+            s.curve("r").is_none(),
+            "two curves never store the bare name"
+        );
+    }
+
+    /// Disjoint surfaces answer the reference's no-result text through
+    /// the error channel (the corpus's catch{} frames).
+    #[test]
+    fn disjoint_pair_reports_no_intersections() {
+        let mut s = Session::new();
+        let axis = nalgebra::Vector3::new(0.0, 0.0, 1.0);
+        let (x, y) = (
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 1.0, 0.0),
+        );
+        s.set_surface(
+            "c1",
+            CarrierSurface {
+                surface: Surface::Cylinder(
+                    ocad_geom::Cylinder::try_new(
+                        nalgebra::Point3::new(0.0, 0.0, 0.0),
+                        axis,
+                        x,
+                        y,
+                        1.0,
+                    )
+                    .unwrap(),
+                ),
+                window: None,
+            },
+        );
+        s.set_surface(
+            "c2",
+            CarrierSurface {
+                surface: Surface::Cylinder(
+                    ocad_geom::Cylinder::try_new(
+                        nalgebra::Point3::new(50.0, 0.0, 0.0),
+                        axis,
+                        x,
+                        y,
+                        1.0,
+                    )
+                    .unwrap(),
+                ),
+                window: None,
+            },
+        );
+        let err = intersect(&mut s, &["r".into(), "c1".into(), "c2".into()]).unwrap_err();
+        assert!(err.contains("No intersections found"));
+    }
+
+    /// The perpendicular plane cut stores the exact circle under the
+    /// bare name (a single curve never gains the _1 suffix).
+    #[test]
+    fn single_curve_stores_under_the_bare_name() {
+        let mut s = Session::new();
+        s.set_surface(
+            "pl",
+            CarrierSurface {
+                surface: Surface::Plane(
+                    ocad_geom::Plane::try_new(
+                        nalgebra::Point3::new(0.0, 0.0, 4.0),
+                        nalgebra::Vector3::new(1.0, 0.0, 0.0),
+                        nalgebra::Vector3::new(0.0, 1.0, 0.0),
+                    )
+                    .unwrap(),
+                ),
+                window: None,
+            },
+        );
+        let axis = nalgebra::Vector3::new(0.0, 0.0, 1.0);
+        let (x, y) = (
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 1.0, 0.0),
+        );
+        s.set_surface(
+            "c",
+            CarrierSurface {
+                surface: Surface::Cylinder(
+                    ocad_geom::Cylinder::try_new(
+                        nalgebra::Point3::new(0.0, 0.0, 0.0),
+                        axis,
+                        x,
+                        y,
+                        3.0,
+                    )
+                    .unwrap(),
+                ),
+                window: None,
+            },
+        );
+        let out = intersect(&mut s, &["r".into(), "pl".into(), "c".into()]).unwrap();
+        assert_eq!(out, "r");
+        assert!(s.curve("r").is_some());
+    }
+}

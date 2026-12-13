@@ -6,6 +6,7 @@
 
 pub mod curve_curve;
 pub mod gcc_ana;
+pub mod implicit;
 pub mod surface_surface;
 
 pub use curve_curve::{CurveCurveHit, CurveCurvePoint, LineOrCircle, curve_curve};

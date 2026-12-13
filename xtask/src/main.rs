@@ -16,6 +16,7 @@ mod align_nbshapes;
 mod align_props;
 mod audit_step;
 mod gen_pf_tests;
+mod probe_intss;
 mod probe_nurbs;
 mod ref_topology;
 
@@ -230,6 +231,10 @@ fn main() -> ExitCode {
         Some("audit-step") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             audit_step::run(&rest)
+        }
+        Some("probe-intss") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            probe_intss::run(&rest)
         }
         Some("probe-nurbs") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();

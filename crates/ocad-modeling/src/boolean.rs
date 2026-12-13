@@ -356,6 +356,8 @@ fn canonical_section(curve: SectionCurve) -> SectionCurve {
                 Err(_) => SectionCurve::Circle(c),
             }
         }
+        SectionCurve::Ellipse(e) => SectionCurve::Ellipse(e),
+        SectionCurve::Spline(sp) => SectionCurve::Spline(sp),
     }
 }
 
@@ -422,6 +424,8 @@ impl Split {
             match &self.section_curves[self.sections[piece].section] {
                 SectionCurve::Line(l) => Curve3::Line(l.clone()),
                 SectionCurve::Circle(c) => Curve3::Circle(c.clone()),
+                SectionCurve::Ellipse(e) => Curve3::Ellipse(e.clone()),
+                SectionCurve::Spline(sp) => Curve3::Spline(sp.clone()),
             }
         } else {
             self.edges[piece - self.sections.len()].curve.clone()
@@ -604,6 +608,8 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
             let mid = match &section.curve {
                 SectionCurve::Line(l) => l.point(mid_param),
                 SectionCurve::Circle(c) => c.point(mid_param),
+                SectionCurve::Ellipse(e) => e.point(mid_param),
+                SectionCurve::Spline(sp) => sp.point(mid_param).unwrap_or_default(),
             };
             let host_inside = |side: Side, face: ocad_topo::FaceId| {
                 let body = side.body(a, b);
@@ -757,6 +763,12 @@ fn section_lc(curve: &SectionCurve) -> ocad_geomalgo::LineOrCircle<'_> {
     match curve {
         SectionCurve::Line(l) => ocad_geomalgo::curve_curve::LineOrCircle::Line(l),
         SectionCurve::Circle(c) => ocad_geomalgo::curve_curve::LineOrCircle::Circle(c),
+        // The boolean's own section producers emit lines and circles
+        // only; ellipse and spline sections arrive through the DRAW
+        // intersection surface and never feed this path.
+        SectionCurve::Ellipse(_) | SectionCurve::Spline(_) => {
+            unreachable!("ellipse/spline sections do not feed the boolean path")
+        }
     }
 }
 
@@ -799,6 +811,9 @@ fn raw_section_param(curve: &SectionCurve, p: Point3<f64>, t: &Tolerances) -> Op
                     .rem_euclid(std::f64::consts::TAU),
             )
         }
+        // Ellipse and spline sections are intersection-command outputs,
+        // not boolean operands: no parameter query is defined here.
+        SectionCurve::Ellipse(_) | SectionCurve::Spline(_) => None,
     }
 }
 
@@ -814,6 +829,8 @@ fn trim_section(
     let point_at = |param: f64| match curve {
         SectionCurve::Line(l) => l.point(param),
         SectionCurve::Circle(c) => c.point(param),
+        SectionCurve::Ellipse(e) => e.point(param),
+        SectionCurve::Spline(sp) => sp.point(param).unwrap_or_default(),
     };
     let mut pieces = Vec::new();
     // Candidate intervals: for lines, the window is the bordering faces'
@@ -825,6 +842,9 @@ fn trim_section(
         .map(|p| match curve {
             SectionCurve::Line(_) => *p,
             SectionCurve::Circle(_) => p.rem_euclid(std::f64::consts::TAU),
+            // Ellipse/spline sections are intersection-command outputs;
+            // the boolean trim path never sees them.
+            SectionCurve::Ellipse(_) | SectionCurve::Spline(_) => *p,
         })
         .collect();
     cuts.sort_by(|x, y| x.total_cmp(y));
@@ -832,6 +852,11 @@ fn trim_section(
     let inside_every =
         |param: f64| -> bool { inside_faces(a, b, &section.faces, point_at(param), t) };
     match curve {
+        SectionCurve::Ellipse(_) | SectionCurve::Spline(_) => {
+            // Intersection-command outputs, not boolean operands: the
+            // trim path has no bordering-face window for them.
+            return Ok(pieces);
+        }
         SectionCurve::Line(l) => {
             let mut lo = f64::INFINITY;
             let mut hi = f64::NEG_INFINITY;
@@ -2250,32 +2275,39 @@ fn rebuild(
                         // canonical parameters (sorted) plus the piece's own
                         // midpoint — the latter separates the two half-arcs
                         // of one rim, whose endpoint sets coincide.
-                        let weld_key = weld_key.map(|canonical| {
-                            let p0 = &split.points[v0];
-                            let p1 = &split.points[v1];
-                            let (mut sa, mut sb) = match &canonical {
-                                SectionCurve::Line(l) => {
-                                    let d = l.derivative();
-                                    let o = l.point(0.0);
-                                    ((p0 - o).dot(&d), (p1 - o).dot(&d))
+                        let weld_key = weld_key
+                            .filter(|canonical| {
+                                matches!(canonical, SectionCurve::Line(_) | SectionCurve::Circle(_))
+                            })
+                            .map(|canonical| {
+                                let p0 = &split.points[v0];
+                                let p1 = &split.points[v1];
+                                let (mut sa, mut sb) = match &canonical {
+                                    SectionCurve::Line(l) => {
+                                        let d = l.derivative();
+                                        let o = l.point(0.0);
+                                        ((p0 - o).dot(&d), (p1 - o).dot(&d))
+                                    }
+                                    SectionCurve::Circle(c) => {
+                                        let angle = |p: &Point3<f64>| {
+                                            let r = p - c.center();
+                                            ocad_math::deterministic::atan2(
+                                                r.dot(&c.y_dir()),
+                                                r.dot(&c.x_dir()),
+                                            )
+                                        };
+                                        (angle(p0), angle(p1))
+                                    }
+                                    // The filter above keeps lines and
+                                    // circles only.
+                                    _ => unreachable!(),
+                                };
+                                if sa > sb {
+                                    std::mem::swap(&mut sa, &mut sb);
                                 }
-                                SectionCurve::Circle(c) => {
-                                    let angle = |p: &Point3<f64>| {
-                                        let r = p - c.center();
-                                        ocad_math::deterministic::atan2(
-                                            r.dot(&c.y_dir()),
-                                            r.dot(&c.x_dir()),
-                                        )
-                                    };
-                                    (angle(p0), angle(p1))
-                                }
-                            };
-                            if sa > sb {
-                                std::mem::swap(&mut sa, &mut sb);
-                            }
-                            let mid = curve.point((range.0 + range.1) / 2.0).ok();
-                            (canonical, [sa, sb], mid)
-                        });
+                                let mid = curve.point((range.0 + range.1) / 2.0).ok();
+                                (canonical, [sa, sb], mid)
+                            });
                         // The weld-merge lookup answers `(edge, flip)`: a
                         // piece whose raw direction disagrees with the
                         // stored edge's has its use flag flipped — the weld

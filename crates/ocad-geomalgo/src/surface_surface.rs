@@ -17,8 +17,8 @@
 //! TS-14 root isolation) and are pending; B-spline pairs belong to the
 //! registered marching tier (G-12).
 
-use nalgebra::Vector3;
-use ocad_geom::{AnalyticSurface, Circle3, Cylinder, Line3, Plane};
+use nalgebra::{Point3, Vector3};
+use ocad_geom::{AnalyticSurface, Circle3, Cylinder, Ellipse3, Line3, Plane};
 use ocad_math::Tolerances;
 
 /// One exact intersection curve between two surfaces.
@@ -30,6 +30,12 @@ pub enum SectionCurve {
     /// A full circle in space (plane-cylinder, axis perpendicular to the
     /// plane).
     Circle(Circle3),
+    /// A full ellipse in space (the oblique plane-cylinder section).
+    Ellipse(ocad_geom::Ellipse3),
+    /// A marched intersection curve, interpolated as a clamped rational
+    /// B-spline over the marching polyline (the reference's walking
+    /// lines are the same approximation shape).
+    Spline(ocad_geom::BSplineCurve),
 }
 
 /// Outcome of a closed-form surface-pair intersection.
@@ -63,7 +69,9 @@ pub enum IntersectError {
     },
 }
 
-/// Intersects two analytic surfaces in the closed-form slice.
+/// Intersects two analytic surfaces: the exact closed-form ladder first,
+/// then the marching tier over the implicit forms (the reference's
+/// walking-line shape), and a typed rejection for what remains.
 pub fn intersect_analytic(
     a: &AnalyticSurface,
     b: &AnalyticSurface,
@@ -74,12 +82,360 @@ pub fn intersect_analytic(
         (AnalyticSurface::Plane(p), AnalyticSurface::Cylinder(c)) => plane_cylinder(p, c, t),
         (AnalyticSurface::Cylinder(c), AnalyticSurface::Plane(p)) => plane_cylinder(p, c, t),
         (AnalyticSurface::Cylinder(c1), AnalyticSurface::Cylinder(c2)) => {
-            Ok(cylinder_cylinder_parallel(c1, c2, t))
+            let parallel = c1.axis().cross(&c2.axis()).norm() < t.angular;
+            if parallel {
+                return Ok(cylinder_cylinder_parallel(c1, c2, t));
+            }
+            march_pair(a, b, t)
         }
+        (x, y) if carries_implicit(x) && carries_implicit(y) => march_pair(a, b, t),
         (x, y) => Err(IntersectError::UnsupportedPair {
             a: kind_name(x),
             b: kind_name(y),
         }),
+    }
+}
+
+/// Whether the analytic kind carries an implicit form (the quadric
+/// families plus the ring torus).
+fn carries_implicit(s: &AnalyticSurface) -> bool {
+    matches!(
+        s,
+        AnalyticSurface::Plane(_)
+            | AnalyticSurface::Cylinder(_)
+            | AnalyticSurface::Cone(_)
+            | AnalyticSurface::Sphere(_)
+            | AnalyticSurface::Torus(_)
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The marching tier: implicit-implicit walking (the reference's
+// walking-line shape)
+// ---------------------------------------------------------------------------
+
+/// The implicit view of one analytic surface: value, gradient, and the
+/// parametric seed grid the sampler walks.
+enum ImplicitOf<'a> {
+    Plane(&'a Plane),
+    Cylinder(&'a Cylinder),
+    Cone(&'a ocad_geom::Cone),
+    Sphere(&'a ocad_geom::Sphere),
+    Torus(&'a ocad_geom::Torus),
+}
+
+impl<'a> ImplicitOf<'a> {
+    fn of(s: &'a AnalyticSurface) -> Option<ImplicitOf<'a>> {
+        match s {
+            AnalyticSurface::Plane(x) => Some(ImplicitOf::Plane(x)),
+            AnalyticSurface::Cylinder(x) => Some(ImplicitOf::Cylinder(x)),
+            AnalyticSurface::Cone(x) => Some(ImplicitOf::Cone(x)),
+            AnalyticSurface::Sphere(x) => Some(ImplicitOf::Sphere(x)),
+            AnalyticSurface::Torus(x) => Some(ImplicitOf::Torus(x)),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+}
+
+use crate::implicit::Implicit;
+
+impl<'a> Implicit for ImplicitOf<'a> {
+    fn value(&self, p: Point3<f64>) -> f64 {
+        match self {
+            ImplicitOf::Plane(x) => x.value(p),
+            ImplicitOf::Cylinder(x) => x.value(p),
+            ImplicitOf::Cone(x) => x.value(p),
+            ImplicitOf::Sphere(x) => x.value(p),
+            ImplicitOf::Torus(x) => x.value(p),
+        }
+    }
+    fn gradient(&self, p: Point3<f64>) -> Vector3<f64> {
+        match self {
+            ImplicitOf::Plane(x) => x.gradient(p),
+            ImplicitOf::Cylinder(x) => x.gradient(p),
+            ImplicitOf::Cone(x) => x.gradient(p),
+            ImplicitOf::Sphere(x) => x.gradient(p),
+            ImplicitOf::Torus(x) => x.gradient(p),
+        }
+    }
+    fn work_extent(&self) -> f64 {
+        match self {
+            ImplicitOf::Plane(x) => x.work_extent(),
+            ImplicitOf::Cylinder(x) => x.work_extent(),
+            ImplicitOf::Cone(x) => x.work_extent(),
+            ImplicitOf::Sphere(x) => x.work_extent(),
+            ImplicitOf::Torus(x) => x.work_extent(),
+        }
+    }
+}
+
+/// The seed grid: the (u, v) sample values per carrier kind — angle
+/// axes span one turn, linear axes clip to the work extent.
+fn seed_axes(s: &ImplicitOf<'_>, extent: f64) -> (Vec<f64>, Vec<f64>) {
+    let angles = |steps: usize| -> Vec<f64> {
+        (0..=steps)
+            .map(|k| std::f64::consts::TAU * k as f64 / steps as f64)
+            .collect()
+    };
+    let line = |lo: f64, hi: f64, steps: usize| -> Vec<f64> {
+        (0..steps)
+            .map(|k| lo + (hi - lo) * k as f64 / (steps - 1) as f64)
+            .collect()
+    };
+    match s {
+        ImplicitOf::Plane(_) => (line(-extent, extent, 21), line(-extent, extent, 21)),
+        ImplicitOf::Cylinder(_) => (angles(24), line(-extent, extent, 21)),
+        ImplicitOf::Cone(_) => (angles(24), line(-extent, extent, 21)),
+        ImplicitOf::Sphere(_) => (
+            angles(24),
+            line(
+                -std::f64::consts::FRAC_PI_2,
+                std::f64::consts::FRAC_PI_2,
+                21,
+            ),
+        ),
+        ImplicitOf::Torus(_) => (angles(24), angles(24)),
+    }
+}
+
+/// The surface point at (u, v) per carrier kind (the seed sampler).
+fn sample_point(s: &ImplicitOf<'_>, u: f64, v: f64) -> Point3<f64> {
+    match s {
+        ImplicitOf::Plane(x) => x.point(u, v),
+        ImplicitOf::Cylinder(x) => x.point(u, v),
+        ImplicitOf::Cone(x) => x.point(u, v),
+        ImplicitOf::Sphere(x) => x.point(u, v),
+        ImplicitOf::Torus(x) => x.point(u, v),
+    }
+}
+
+/// Newton-corrects `p` onto the simultaneous zero set of the two
+/// implicit forms: the least-squares step of the 2x3 system, iterated a
+/// bounded count. Returns the corrected point and whether it landed.
+fn correct_pair(a: &ImplicitOf<'_>, b: &ImplicitOf<'_>, p: &mut Point3<f64>) -> bool {
+    for _ in 0..12 {
+        let f1 = a.value(*p);
+        let f2 = b.value(*p);
+        if f1.abs() < 1.0e-11 && f2.abs() < 1.0e-11 {
+            return true;
+        }
+        let g1 = a.gradient(*p);
+        let g2 = b.gradient(*p);
+        // The least-squares step: delta = J^T (J J^T)^-1 (-F).
+        let g11 = g1.dot(&g1);
+        let g12 = g1.dot(&g2);
+        let g22 = g2.dot(&g2);
+        let det = g11 * g22 - g12 * g12;
+        if det.abs() < 1.0e-30 {
+            return false;
+        }
+        let w1 = (-f1 * g22 + f2 * g12) / det;
+        let w2 = (-f2 * g11 + f1 * g12) / det;
+        *p += g1 * w1 + g2 * w2;
+    }
+    let f1 = a.value(*p);
+    let f2 = b.value(*p);
+    f1.abs() < 1.0e-11 && f2.abs() < 1.0e-11
+}
+
+/// One marched polyline, resampled into a spline over its chord length.
+fn polyline_to_spline(points: &[Point3<f64>]) -> Option<SectionCurve> {
+    if points.len() < 4 {
+        return None;
+    }
+    // Chord-length samples over the marched polyline, resampled to a
+    // fixed count so the splines stay bounded.
+    let resample = 64.min(points.len());
+    let mut lengths = Vec::with_capacity(points.len());
+    let mut total = 0.0;
+    let mut prev = points[0];
+    for p in points {
+        total += (p - prev).norm();
+        lengths.push(total);
+        prev = *p;
+    }
+    if total <= 1.0e-12 {
+        return None;
+    }
+    let mut samples = Vec::with_capacity(resample);
+    for k in 0..resample {
+        let target = total * k as f64 / (resample - 1) as f64;
+        let mut idx = lengths.partition_point(|&l| l < target);
+        if idx == 0 {
+            idx = 1;
+        }
+        if idx >= points.len() {
+            idx = points.len() - 1;
+        }
+        let seg = lengths[idx] - lengths[idx - 1];
+        let frac = if seg > 1.0e-30 {
+            (target - lengths[idx - 1]) / seg
+        } else {
+            0.0
+        };
+        let p = points[idx - 1].lerp(&points[idx], frac);
+        samples.push(nalgebra::Vector4::new(p.x, p.y, p.z, 1.0));
+    }
+    let spline = ocad_geom::interpolate::interpolate_curve(&samples, (0.0, total)).ok()?;
+    Some(SectionCurve::Spline(spline))
+}
+
+/// The marching tier for a pair of surfaces carrying implicit forms:
+/// seeds from a grid sign-change scan of one surface sampled over the
+/// other's zero set, then the tangent walk with least-squares Newton
+/// correction, closed loops preferred (the reference's walking lines).
+fn march_pair(
+    a: &AnalyticSurface,
+    b: &AnalyticSurface,
+    _t: &Tolerances,
+) -> Result<SurfacePairResult, IntersectError> {
+    let ia = ImplicitOf::of(a).ok_or(IntersectError::UnsupportedPair {
+        a: kind_name(a),
+        b: kind_name(b),
+    })?;
+    let ib = ImplicitOf::of(b).ok_or(IntersectError::UnsupportedPair {
+        a: kind_name(a),
+        b: kind_name(b),
+    })?;
+    // The work box centers on the pair's geometry (the corpus pairs sit
+    // far from the origin): anchors are the carriers' anchor points, the
+    // extent swallows both carriers' own extents and the anchor gap.
+    let anchor = |s: &ImplicitOf<'_>| match s {
+        ImplicitOf::Plane(x) => x.origin(),
+        ImplicitOf::Cylinder(x) => x.origin(),
+        ImplicitOf::Cone(x) => x.apex(),
+        ImplicitOf::Sphere(x) => x.center(),
+        ImplicitOf::Torus(x) => x.center(),
+    };
+    let anchor_a = anchor(&ia);
+    let anchor_b = anchor(&ib);
+    let center = nalgebra::Point3::from((anchor_a.coords + anchor_b.coords) * 0.5);
+    let extent = ia
+        .work_extent()
+        .max(ib.work_extent())
+        .max((anchor_a - anchor_b).norm() * 1.5);
+
+    // -- Seeds: sample surface `a` over its parametric grid; each grid
+    // point sits on `a`, so a sign change of `b.value` across a grid edge
+    // brackets a crossing.
+    let (us, vs) = seed_axes(&ia, extent);
+    let mut seeds: Vec<Point3<f64>> = Vec::new();
+    for &u in &us {
+        for w in vs.windows(2) {
+            let p0 = sample_point(&ia, u, w[0]);
+            let p1 = sample_point(&ia, u, w[1]);
+            let f0 = ib.value(p0);
+            let f1 = ib.value(p1);
+            if (f0 > 0.0) != (f1 > 0.0) {
+                // Bisection on the chord, then pair correction.
+                let mut lo = 0.0f64;
+                let mut hi = 1.0f64;
+                let mut pm = p0.lerp(&p1, 0.5);
+                for _ in 0..40 {
+                    let frac = lo + (hi - lo) * 0.5;
+                    pm = p0.lerp(&p1, frac);
+                    if (ib.value(pm) > 0.0) == (f0 > 0.0) {
+                        lo = frac;
+                    } else {
+                        hi = frac;
+                    }
+                }
+                let mut seed = pm;
+                if correct_pair(&ia, &ib, &mut seed)
+                    && seeds.iter().all(|s| (s - seed).norm() > extent * 1.0e-3)
+                {
+                    seeds.push(seed);
+                }
+            }
+        }
+    }
+    if seeds.is_empty() {
+        return Ok(SurfacePairResult::Empty);
+    }
+
+    // -- Walk each seed in both directions; lines whose new points fall
+    // near an existing line are dropped (the same sheet branch).
+    let step = extent / 100.0;
+    let max_steps = 4000;
+    let mut lines: Vec<Vec<Point3<f64>>> = Vec::new();
+    for seed in &seeds {
+        let covered = lines
+            .iter()
+            .any(|line| line.iter().any(|p| (p - seed).norm() < step * 2.0));
+        if covered {
+            continue;
+        }
+        let mut forward = vec![*seed];
+        let mut backward: Vec<Point3<f64>> = Vec::new();
+        for direction in [1.0, -1.0] {
+            let mut p = *seed;
+            let mut prev_tangent = None::<Vector3<f64>>;
+            let sink = match direction {
+                1.0 => &mut forward,
+                _ => &mut backward,
+            };
+            for _ in 0..max_steps {
+                let g1 = ia.gradient(p);
+                let g2 = ib.gradient(p);
+                let mut tangent = g1.cross(&g2);
+                let tnorm = tangent.norm();
+                if tnorm < 1.0e-14 {
+                    break; // tangency or degenerate contact
+                }
+                tangent /= tnorm;
+                if let Some(prev) = prev_tangent {
+                    if tangent.dot(&prev) < 0.0 {
+                        tangent = -tangent;
+                    }
+                }
+                prev_tangent = Some(tangent);
+                let mut next = p + tangent * (step * direction);
+                if !correct_pair(&ia, &ib, &mut next) {
+                    break;
+                }
+                let moved = (next - p).norm();
+                if moved < step * 1.0e-6 {
+                    break;
+                }
+                p = next;
+                if nalgebra::Vector3::from(p - center).norm() > extent * 4.0 {
+                    break; // left the work box (an open branch)
+                }
+                // Closure: near the seed after enough steps.
+                if (p - *seed).norm() < step * 0.5 && sink.len() > 8 {
+                    break;
+                }
+                // Already covered by another line.
+                if !sink.is_empty()
+                    && lines
+                        .iter()
+                        .any(|line| line.iter().any(|q| (q - p).norm() < step * 1.5))
+                {
+                    break;
+                }
+                sink.push(p);
+            }
+        }
+        backward.reverse();
+        backward.extend(forward);
+        if let Some(curve) = polyline_to_spline(&backward) {
+            lines.push(backward);
+            // stash the curve list aside: the caller shape below
+            let _ = curve;
+        }
+    }
+
+    // -- Convert to splines.
+    let mut curves = Vec::new();
+    for line in &lines {
+        if let Some(curve) = polyline_to_spline(line) {
+            curves.push(curve);
+        }
+    }
+    match curves.len() {
+        0 => Ok(SurfacePairResult::Empty),
+        _ => Ok(SurfacePairResult::Curves(curves)),
     }
 }
 
@@ -174,12 +530,25 @@ fn plane_cylinder(
             Ok(SurfacePairResult::Curves(curves))
         }
     } else {
-        // Oblique plane: an exact ellipse, which needs the conic curve
-        // type (pending with the algebra tier).
-        Err(IntersectError::UnsupportedPair {
-            a: "plane",
-            b: "cylinder",
-        })
+        // Oblique plane: the section ellipse, exactly. The axis meets the
+        // plane at the ellipse center; the major semi-axis is R / |cos|
+        // along the tilt direction m (the axis's in-plane projection),
+        // the minor is R across it.
+        let cos_phi = cy.axis().dot(&n);
+        let center = cy.origin() + cy.axis() * ((pl.origin() - cy.origin()).dot(&n) / cos_phi);
+        let major_dir = (cy.axis() - n * cos_phi).normalize();
+        let minor_dir = major_dir.cross(&n);
+        let major = cy.radius() / cos_phi.abs();
+        let ellipse =
+            Ellipse3::try_new(center, major_dir, minor_dir, major, cy.radius()).map_err(|_| {
+                IntersectError::UnsupportedPair {
+                    a: "plane",
+                    b: "cylinder",
+                }
+            })?;
+        Ok(SurfacePairResult::Curves(vec![SectionCurve::Ellipse(
+            ellipse,
+        )]))
     }
 }
 
@@ -257,7 +626,6 @@ fn in_plane_frame(n: Vector3<f64>) -> (Vector3<f64>, Vector3<f64>) {
 mod tests {
     use super::*;
     use nalgebra::{point, vector};
-    use ocad_geom::Sphere;
 
     const X: Vector3<f64> = vector![1.0, 0.0, 0.0];
     const Y: Vector3<f64> = vector![0.0, 1.0, 0.0];
@@ -396,35 +764,38 @@ mod tests {
     }
 
     #[test]
-    fn oblique_plane_is_reported_unsupported() {
+    fn oblique_plane_cut_lands_the_exact_ellipse() {
         let pl = Plane::try_new(point![0.0, 0.0, 0.0], X, Y).unwrap();
-        // Axis (1,0,1)/sqrt(2): oblique against the plane normal z.
+        // Axis (1,0,1)/sqrt(2): oblique against the plane normal z. The
+        // 45-degree cut of the unit cylinder is the ellipse with major
+        // sqrt(2) across the tilt and minor 1 across it.
         let axis = vector![1.0, 0.0, 1.0].normalize();
         let x_dir = vector![1.0, 0.0, -1.0].normalize();
         let y_dir = vector![0.0, 1.0, 0.0];
         let cy = Cylinder::try_new(point![0.0, 0.0, 0.0], axis, x_dir, y_dir, 1.0).unwrap();
-        let err = intersect_analytic(
+        let r = intersect_analytic(
             &AnalyticSurface::Plane(pl),
             &AnalyticSurface::Cylinder(cy),
             &tols(),
         )
-        .unwrap_err();
-        assert!(matches!(err, IntersectError::UnsupportedPair { .. }));
-        // So is any spline or missing-kind pair.
-        let s = Sphere::try_new(point![0.0, 0.0, 0.0], X, Y, Z, 1.0).unwrap();
-        let err = intersect_analytic(
-            &AnalyticSurface::Sphere(s),
-            &AnalyticSurface::Plane(Plane::try_new(point![0.0, 0.0, 0.0], X, Y).unwrap()),
-            &tols(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            err,
-            IntersectError::UnsupportedPair {
-                a: "sphere",
-                b: "plane"
-            }
-        );
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected the section curve");
+        };
+        let SectionCurve::Ellipse(e) = &curves[0] else {
+            panic!("exact ellipse expected, got {curves:?}");
+        };
+        assert!((e.major_radius() - std::f64::consts::SQRT_2).abs() < 1e-12);
+        assert!((e.minor_radius() - 1.0).abs() < 1e-12);
+        // Identical planes answer the Same classification, not curves.
+        assert!(matches!(
+            intersect_analytic(
+                &AnalyticSurface::Plane(Plane::try_new(point![0.0, 0.0, 0.0], X, Y).unwrap()),
+                &AnalyticSurface::Plane(Plane::try_new(point![0.0, 0.0, 0.0], X, Y).unwrap()),
+                &tols(),
+            ),
+            Ok(SurfacePairResult::Same)
+        ));
     }
 
     #[test]
@@ -490,5 +861,176 @@ mod tests {
             intersect_analytic(&a, &AnalyticSurface::Cylinder(far), &tols()).unwrap(),
             SurfacePairResult::Empty
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::approx_constant,
+    clippy::excessive_precision
+)]
+mod march_tests {
+    use super::*;
+
+    fn tols() -> Tolerances {
+        Tolerances::spike()
+    }
+
+    fn cylinder(axis: Vector3<f64>, radius: f64, origin: [f64; 3]) -> AnalyticSurface {
+        let x = if axis.x.abs() < 0.9 {
+            Vector3::new(1.0, 0.0, 0.0)
+        } else {
+            Vector3::new(0.0, 1.0, 0.0)
+        };
+        let x = (x - axis * x.dot(&axis)).normalize();
+        let y = axis.cross(&x);
+        AnalyticSurface::Cylinder(
+            Cylinder::try_new(
+                Point3::new(origin[0], origin[1], origin[2]),
+                axis,
+                x,
+                y,
+                radius,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn plane(origin: [f64; 3], normal: Vector3<f64>) -> AnalyticSurface {
+        let x = if normal.x.abs() < 0.9 {
+            Vector3::new(1.0, 0.0, 0.0)
+        } else {
+            Vector3::new(0.0, 1.0, 0.0)
+        };
+        let x = (x - normal * x.dot(&normal)).normalize();
+        let y = normal.cross(&x);
+        AnalyticSurface::Plane(
+            Plane::try_new(Point3::new(origin[0], origin[1], origin[2]), x, y).unwrap(),
+        )
+    }
+
+    /// The oblique cylinder-plane section: one exact closed curve
+    /// (the reference's analytic arm), membership pinned through the
+    /// implicit forms.
+    #[test]
+    fn oblique_plane_cylinder_marches_one_closed_curve() {
+        let pl = plane([1.0, 2.0, 3.0], Vector3::new(3.0, 1.0, 1.0).normalize());
+        let cy = cylinder(Vector3::new(0.0, 0.0, 1.0), 5.0, [0.0, 0.0, 0.0]);
+        let r = intersect_analytic(&pl, &cy, &tols()).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves, got {r:?}");
+        };
+        assert_eq!(curves.len(), 1, "an oblique cut is one closed curve");
+        let SectionCurve::Ellipse(e) = &curves[0] else {
+            panic!("exact ellipse expected, got {curves:?}");
+        };
+        let ia = ImplicitOf::of(&pl).unwrap();
+        let ib = ImplicitOf::of(&cy).unwrap();
+        for k in 0..40 {
+            let t = std::f64::consts::TAU * k as f64 / 40.0;
+            let p = e.point(t);
+            let f_plane = ia.value(p);
+            assert!(f_plane.abs() < 1e-9, "plane residual {f_plane}");
+            let f_cyl = ib.value(p);
+            assert!(f_cyl.abs() < 1e-8, "cylinder residual {f_cyl}");
+        }
+    }
+
+    /// Two equal oblique cylinders (the bug21750 configuration shape):
+    /// the reference reports exactly two intersection curves.
+    #[test]
+    fn equal_oblique_cylinders_march_two_curves() {
+        let c1 = cylinder(
+            Vector3::new(-0.86602540378443815, 0.50000000000000089, 0.0),
+            76.5,
+            [1031.3339148728076, -113.25868616662650, 56.152387686082520],
+        );
+        let c2 = cylinder(
+            Vector3::new(0.86602540378443915, -0.49999999999999933, 0.0),
+            76.5,
+            [1017.0706583606553, -103.24955863669388, 56.152387686082548],
+        );
+        let r = intersect_analytic(&c1, &c2, &tols()).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves, got {r:?}");
+        };
+        assert_eq!(curves.len(), 2, "the reference reports two curves");
+        // Antiparallel equal radii hit the exact ruling arm: each line
+        // lies on both cylinders (membership through the ruling anchor).
+        let AnalyticSurface::Cylinder(cc1) = &c1 else {
+            unreachable!()
+        };
+        for curve in &curves {
+            let SectionCurve::Line(line) = curve else {
+                panic!("exact ruling expected, got {curve:?}");
+            };
+            let foot = line.origin() - cc1.axis() * (line.origin() - cc1.origin()).dot(&cc1.axis());
+            let perp = (foot - cc1.origin()) - cc1.axis() * (foot - cc1.origin()).dot(&cc1.axis());
+            assert!((perp.norm() - 76.5).abs() < 1e-6, "ruling off the wall");
+        }
+    }
+
+    /// A horizontal plane cutting a torus above the tube center: two
+    /// closed rings (the classic double-section case).
+    #[test]
+    fn plane_torus_marches_two_rings() {
+        let pl = plane([0.0, 0.0, 1.0], Vector3::new(0.0, 0.0, 1.0));
+        let torus = AnalyticSurface::Torus(
+            ocad_geom::Torus::try_new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                Vector3::new(0.0, 0.0, 1.0),
+                5.0,
+                2.0,
+            )
+            .unwrap(),
+        );
+        let r = intersect_analytic(&pl, &torus, &tols()).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves, got {r:?}");
+        };
+        assert_eq!(curves.len(), 2, "two rings at height 1");
+    }
+
+    /// A perpendicular plane-cylinder cut stays in the exact circle arm
+    /// (regression over the closed-form ladder).
+    #[test]
+    fn perpendicular_plane_cylinder_keeps_the_exact_circle() {
+        let pl = plane([0.0, 0.0, 4.0], Vector3::new(0.0, 0.0, 1.0));
+        let cy = cylinder(Vector3::new(0.0, 0.0, 1.0), 3.0, [0.0, 0.0, 0.0]);
+        let r = intersect_analytic(&pl, &cy, &tols()).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves");
+        };
+        assert!(matches!(curves[0], SectionCurve::Circle(_)));
+    }
+
+    /// The oblique plane-cylinder cut lands the exact ellipse arm: the
+    /// constructed ellipse samples satisfy both surfaces exactly.
+    #[test]
+    fn oblique_plane_cylinder_keeps_the_exact_ellipse() {
+        let pl = plane([1.0, 2.0, 3.0], Vector3::new(3.0, 1.0, 1.0).normalize());
+        let cy = cylinder(Vector3::new(0.0, 0.0, 1.0), 5.0, [0.0, 0.0, 0.0]);
+        let r = intersect_analytic(&pl, &cy, &tols()).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves");
+        };
+        let SectionCurve::Ellipse(e) = &curves[0] else {
+            panic!("exact ellipse expected, got {curves:?}");
+        };
+        let ia = ImplicitOf::of(&pl).unwrap();
+        let ib = ImplicitOf::of(&cy).unwrap();
+        for k in 0..40 {
+            let t = std::f64::consts::TAU * k as f64 / 40.0;
+            let p = e.point(t);
+            let f_plane = ia.value(p);
+            assert!(f_plane.abs() < 1e-9, "plane residual {f_plane}");
+            let f_cyl = ib.value(p);
+            assert!(f_cyl.abs() < 1e-8, "cylinder residual {f_cyl}");
+        }
     }
 }

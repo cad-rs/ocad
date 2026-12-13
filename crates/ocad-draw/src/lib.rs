@@ -28,6 +28,7 @@ pub mod corpus;
 pub mod curves;
 pub mod expr;
 pub mod harness;
+pub mod intersect;
 pub mod law;
 pub mod polecurves;
 pub mod poly;

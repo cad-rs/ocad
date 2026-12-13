@@ -14,6 +14,7 @@ use crate::commands;
 use crate::convert;
 use crate::curves;
 use crate::harness;
+use crate::intersect;
 use crate::law;
 use crate::polecurves;
 use crate::poly;
@@ -616,6 +617,11 @@ impl Registry {
                     name: "psphere",
                     bind: None,
                     handler: shapes::psphere,
+                },
+                Command {
+                    name: "intersect",
+                    bind: None,
+                    handler: intersect::intersect,
                 },
                 Command {
                     name: "ptorus",

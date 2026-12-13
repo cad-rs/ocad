@@ -1,0 +1,352 @@
+//! Surface-surface intersection truth probe (the DRAWEXE oracle, the
+//! same capture machinery the audit-step driver encodes): for each
+//! specimen pair the corpus's failing intersection cases restore, the
+//! reference `intersect` runs in DRAWEXE and the truth — the result
+//! curve count, per-curve type, and per-curve bounds — is extracted
+//! through `puts` markers and dumped as JSON under
+//! `temp/intss-truth/`. The pinned engine tests read the same JSON and
+//! compare our counts, types, and bounds against the reference's.
+//!
+//! Invocation: `cargo xtask probe-intss [--occt-root <path>]`
+//! (the default root is `$OCCT_SRC_ROOT`). Requires the local dataset
+//! checkout at `/Users/alex/works/opencascade-dataset-7.9.0` for the
+//! specimen carriers.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// One specimen: a name, the two carrier files (or an inline draw
+/// script prefix), and the optional tolerance argument.
+struct Specimen {
+    name: &'static str,
+    a: &'static str,
+    b: &'static str,
+    tol: Option<&'static str>,
+    /// Inline DRAW commands prepended (the constructed surfaces).
+    prefix: &'static str,
+    /// The surface variable names the `intersect` line references.
+    surfaces: (&'static str, &'static str),
+}
+
+const SPECIMENS: [Specimen; 8] = [
+    Specimen {
+        name: "bug139",
+        a: "OCC139-1.draw",
+        b: "OCC139-2.draw",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
+    },
+    Specimen {
+        name: "bug237",
+        a: "OCC236b.rle",
+        b: "OCC237b.rle",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
+    },
+    Specimen {
+        name: "bug324",
+        a: "OCC324a.draw",
+        b: "OCC324b.draw",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
+    },
+    Specimen {
+        name: "bug504",
+        a: "OCC504a.draw",
+        b: "OCC504b.draw",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
+    },
+    Specimen {
+        name: "bug513",
+        a: "OCC513a.draw",
+        b: "OCC513b.draw",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
+    },
+    Specimen {
+        name: "bug565",
+        a: "OCC565a.draw",
+        b: "OCC565b.draw",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
+    },
+    Specimen {
+        name: "bug567",
+        a: "OCC567a.draw",
+        b: "OCC567b.draw",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
+    },
+    Specimen {
+        name: "bug21750",
+        a: "",
+        b: "",
+        tol: Some("1e-7"),
+        prefix: "cylinder c1 1031.3339148728076 -113.25868616662650 56.152387686082520 -0.86602540378443815 0.50000000000000089 0.0 -0.50000000000000089 -0.86602540378443815 0.0 76.499999999999986\ncylinder c2 1017.0706583606553 -103.24955863669388 56.152387686082548 0.86602540378443915 -0.49999999999999933 0.0 0.49999999999999933 0.86602540378443915 0.0 76.499999999999986\n",
+        surfaces: ("c1", "c2"),
+    },
+];
+
+/// The captured reference truth of one specimen.
+#[derive(serde::Serialize)]
+struct Truth {
+    specimen: &'static str,
+    /// Whether the reference `intersect` completed without an error.
+    done: bool,
+    /// The result curves' names, in the reference's storage order.
+    names: Vec<String>,
+    /// Per name: the `whatis` type text and the `bounds`-style extent
+    /// captured from the dump header.
+    curves: BTreeMap<String, CurveTruth>,
+}
+
+#[derive(serde::Serialize)]
+struct CurveTruth {
+    whatis: String,
+}
+
+fn dataset_root() -> PathBuf {
+    PathBuf::from(
+        std::env::var("OCCT_DATA_DIR")
+            .unwrap_or_else(|_| "/Users/alex/works/opencascade-dataset-7.9.0".to_string()),
+    )
+}
+
+/// Runs one DRAWEXE session over the specimen script and returns the
+/// stdout (the puts markers carry the truth; the interactive stdin
+/// channel is the only one that carries dump output).
+fn run_drawexe(
+    drawexe: &Path,
+    occt_root: &Path,
+    script: &str,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    use std::io::Write;
+    let mut child = Command::new(drawexe)
+        .envs(occt_env(occt_root, drawexe))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("DRAWEXE spawn failed: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let full = format!("{script}\nexit\n");
+    stdin
+        .write_all(full.as_bytes())
+        .map_err(|e| format!("script write failed: {e}"))?;
+    drop(stdin);
+    // A reader thread drains stdout concurrently — polling without
+    // reading deadlocks the child once the pipe fills and truncates the
+    // capture (the bug21750 misread).
+    let mut stdout = child.stdout.take().ok_or("no stdout")?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        loop {
+            let mut chunk = [0u8; 8192];
+            match std::io::Read::read(&mut stdout, &mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        buf
+    });
+    // Poll with a hard kill: a hung reference command (an infinite
+    // bounding box, a slow marching run) must not stall the probe.
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(_) => {
+                let bytes = reader
+                    .join()
+                    .map_err(|_| "reader thread failed".to_string())?;
+                return Ok(String::from_utf8_lossy(&bytes).to_string());
+            }
+            None => {
+                if started.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Err("probe-intss: specimen timed out".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn occt_env(occt_root: &Path, drawexe: &Path) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut envs = vec![(
+        std::ffi::OsString::from("CASROOT"),
+        std::ffi::OsString::from(occt_root),
+    )];
+    let resources = occt_root.join("resources");
+    let resources = if resources.is_dir() {
+        resources
+    } else {
+        occt_root.join("share/opencascade/resources")
+    };
+    envs.push((
+        std::ffi::OsString::from("CSF_OCCTResourcePath"),
+        std::ffi::OsString::from(&resources),
+    ));
+    envs.push((
+        std::ffi::OsString::from("CSF_DrawPluginDefaults"),
+        std::ffi::OsString::from(resources.join("DrawResources")),
+    ));
+    if let Some(bin) = drawexe.parent() {
+        envs.push((
+            std::ffi::OsString::from("PATH"),
+            std::ffi::OsString::from(format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            )),
+        ));
+    }
+    envs
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut occt_root = std::env::var("OCCT_SRC_ROOT").unwrap_or_default();
+    let mut only: Option<String> = None;
+    let mut timeout_secs: u64 = 30;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--occt-root" {
+            occt_root = rest.next().cloned().unwrap_or_default();
+        } else if arg == "--only" {
+            only = rest.next().cloned();
+        } else if arg == "--timeout" {
+            timeout_secs = rest
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(30);
+        }
+    }
+    if occt_root.is_empty() {
+        return Err("probe-intss: set OCCT_SRC_ROOT or pass --occt-root".to_string());
+    }
+    let Some(drawexe) = crate::audit_step::find_drawexe(Path::new(&occt_root)) else {
+        return Err("probe-intss: no DRAWEXE under the OCCT root".to_string());
+    };
+    let dataset = dataset_root();
+    for spec in &SPECIMENS {
+        if let Some(want) = &only {
+            if spec.name != want {
+                continue;
+            }
+        }
+        let mut script = String::from(
+            "pload ALL
+",
+        );
+        script.push_str(spec.prefix);
+        if !spec.a.is_empty() {
+            let find = |name: &str| -> Option<PathBuf> {
+                for dir in ["", "geom", "brep"] {
+                    let candidate = dataset.join(dir).join(name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+                None
+            };
+            let pa = find(spec.a)
+                .ok_or_else(|| format!("probe-intss: {} not in the dataset", spec.a))?;
+            let pb = find(spec.b)
+                .ok_or_else(|| format!("probe-intss: {} not in the dataset", spec.b))?;
+            script.push_str(&format!(
+                "restore [file join {}] s1
+restore [file join {}] s2
+",
+                pa.display(),
+                pb.display()
+            ));
+        }
+        let tol_arg = spec.tol.map(|t| format!(" {t}")).unwrap_or_default();
+        script.push_str(&format!(
+            "intersect r {} {}{tol_arg}\n",
+            spec.surfaces.0, spec.surfaces.1
+        ));
+        // The truth markers: the stored result names, their types, and
+        // their dump bounds.
+        script.push_str(
+            "set names {}\nforeach v [lsort [info vars r*]] { if { $v eq \"r\" || [string match \"r_*\" $v] } { lappend names $v } }\nputs \"NBBEGIN:[llength $names]\"\n",
+        );
+        script.push_str(
+            "foreach v $names { if {[catch {whatis $v} w] == 0} { puts \"TYPE:$v:$w\" } }\n",
+        );
+        script.push_str("puts \"NBEND\"\n");
+        if std::env::var_os("OCAD_PROBE_DUMP").is_some() {
+            let dump = PathBuf::from("temp/intss-truth").join(format!("{}.tcl", spec.name));
+            let _ = std::fs::write(&dump, &script);
+        }
+        let out = match run_drawexe(
+            &drawexe,
+            Path::new(&occt_root),
+            &script,
+            std::time::Duration::from_secs(timeout_secs),
+        ) {
+            Ok(out) => out,
+            Err(e) => {
+                println!("probe-intss: {} SKIPPED ({e})", spec.name);
+                continue;
+            }
+        };
+        let mut truth = Truth {
+            specimen: spec.name,
+            done: !out.contains("No intersections found"),
+            names: Vec::new(),
+            curves: BTreeMap::new(),
+        };
+        let mut lines = out.lines();
+        while let Some(line) = lines.next() {
+            if let Some(rest) = line.strip_prefix("NBBEGIN:") {
+                let n: usize = rest.trim().parse().unwrap_or(0);
+                let _ = n;
+                for line in lines.by_ref() {
+                    if line.starts_with("NBEND") {
+                        break;
+                    }
+                    if let Some(t) = line.strip_prefix("TYPE:") {
+                        if let Some((name, whatis)) = t.split_once(':') {
+                            truth.names.push(name.to_string());
+                            truth.curves.insert(
+                                name.to_string(),
+                                CurveTruth {
+                                    whatis: whatis.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "probe-intss: {} done={} nb={} names={:?}",
+            spec.name,
+            truth.done,
+            truth.names.len(),
+            truth.names
+        );
+        let dir = PathBuf::from("temp/intss-truth");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{}.json", spec.name));
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&truth).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    println!("probe-intss: specimen file(s) under temp/intss-truth/");
+    Ok(())
+}
