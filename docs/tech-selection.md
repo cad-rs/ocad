@@ -1069,3 +1069,23 @@ staged 期望 6 kept 现 3;E2 的印痕棱须恰好 2 用),需在"分区间拼�
 与"保留单副本"之间按 §22/§23 的同面域规则定夺;12 案现 2/12(从 0),
 rebuild 对多重度模型的棱计数/体积集成未通(disjoint fuse 6π vs 4π)。
 **main 保持 ③+Sense 全绿;分支上 walk 核心 + L8 probe 全绿。**
+
+**架构清账落地(2026-12-13,main,三项全绿推送)**:
+- **Body 原子构造**(TShape-analog):`Body::add_vertex/add_edge/
+  add_face/add_shell/add_solid` 单调用内聚追加拓扑+几何,并行表不可
+  能错位;Builder 只留校验;`PartsMut/Parts` 视图删除;布尔 rebuild
+  的池下标→顶点 id 改为 add 时显式映射(消灭 `VertexId(v0 as u32)`
+  隐式约定)。
+- **`Surface::uv_bounds` 下沉**:曲面自然 uv 域知识从 draw 的
+  `CarrierSurface::bounds` 手写 match 收归 brep 一处穷尽 match,draw
+  只留裁剪窗覆盖。
+- **偏移解析导数**(规则 12):3D/2D 偏移 D1/D2 从中心差分换为单位法
+  链式法则闭式(W=T×D / J·T);基曲线全链补 `third_derivative`
+  (参考载体暴露 D3,对齐;spline = A3.3 再进一层);`offset3_point`
+  可失败化(杀静默默认点);嵌套偏移三阶类型化拒绝;圆基测试钉到
+  同心圆精确导数。
+每项全门:workspace 289/0、ci、232/0/0。
+**余项**:测量层迁移 EdgeCurve(消第三份翻转副本)、step 死重清理;
+WIP 分支(wip/wp0.6-walk-round3)上:同面域区域语义(按 PerformAreas
+机制裁)→ #7 PieceRef → #10 拆分收尾 → #11 testbed → ⑤ 12 案 →
+⑥ align-nbshapes。
