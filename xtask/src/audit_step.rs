@@ -400,7 +400,14 @@ fn parse_counts(output: &str) -> BTreeMap<&'static str, u64> {
 
 pub(crate) fn apply_occt_env(command: &mut Command, occt_root: &Path, drawexe: &Path) {
     command.env("CASROOT", occt_root);
-    let resources = occt_root.join("resources");
+    // Source-tree layouts keep resources at <root>/resources; install
+    // prefixes at <root>/share/opencascade/resources.
+    let source_resources = occt_root.join("resources");
+    let resources = if source_resources.join("DrawResources").is_dir() {
+        source_resources
+    } else {
+        occt_root.join("share/opencascade/resources")
+    };
     command.env("CSF_OCCTResourcePath", &resources);
     command.env("CSF_DrawPluginDefaults", resources.join("DrawResources"));
     let lib_dir = drawexe
@@ -425,9 +432,11 @@ pub(crate) fn apply_occt_env(command: &mut Command, occt_root: &Path, drawexe: &
 pub(crate) fn find_drawexe(occt_root: &Path) -> Option<PathBuf> {
     let build = occt_root.join("build");
     let mut candidates: Vec<PathBuf> = Vec::new();
-    // build/<bin> and build/<platform>/<compiler>/bin (e.g.
-    // build/mac64/clang/bin), plus DRAWEXE versioned suffixes.
+    // build/<bin>, build/<platform>/<compiler>/bin (e.g.
+    // build/mac64/clang/bin) and plain install-prefix <root>/bin, plus
+    // DRAWEXE versioned suffixes.
     let mut dirs: Vec<PathBuf> = Vec::new();
+    dirs.push(occt_root.join("bin"));
     dirs.push(build.join("bin"));
     if let Ok(entries) = std::fs::read_dir(&build) {
         for entry in entries.filter_map(|e| e.ok()) {

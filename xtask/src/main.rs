@@ -16,6 +16,7 @@ mod align_nbshapes;
 mod align_props;
 mod audit_step;
 mod gen_pf_tests;
+mod probe_nurbs;
 mod ref_topology;
 
 use std::collections::BTreeMap;
@@ -229,6 +230,10 @@ fn main() -> ExitCode {
         Some("audit-step") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             audit_step::run(&rest)
+        }
+        Some("probe-nurbs") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            probe_nurbs::run(&rest)
         }
         Some("gen-pf-tests") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();

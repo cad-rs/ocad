@@ -11,3 +11,8 @@ description = "Repository tooling driver, invoked as `cargo xtask <command>`."
 ocad-step = { path = "../crates/ocad-step" }
 serde_json = "1"
 ocad-draw = { path = "../crates/ocad-draw" }
+ocad-build = { path = "../crates/ocad-build" }
+ocad-brep = { path = "../crates/ocad-brep" }
+ocad-geom = { path = "../crates/ocad-geom" }
+ocad-math = { path = "../crates/ocad-math" }
+ocad-topo = { path = "../crates/ocad-topo" }

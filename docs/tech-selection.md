@@ -1820,6 +1820,24 @@ domain 的锥/球墙支持。
   对 (含平移与退化边) 在 Init/Prepare/Vv 摘要逐字段相等, 断言"转换
   不漏进计算"。
 
+**DRAWEXE 真值探针 (`cargo xtask probe-nurbs`, 2026-12-13)**: 对钉死的
+本地 DRAWEXE (83f9abe947, ~/works/OCCT-install; 查找与环境注入走
+audit-step 的 find_drawexe/apply_occt_env, 已适配安装前缀布局
+share/opencascade/resources) 逐 specimen 跑 "图元 → nurbsconvert →
+dump", 解析出转换后全部载体 (曲线/曲面的次数/极点/权/节点) 落 JSON
+(temp/nurbs-truth/data/, git-ignore 素材) 并在进程内对我们的转换器
+比对。**采集通道勘定**: dump 的控制台输出只在交互模式 (stdin 管道)
+出现, `-f` 模式只有 puts 可见 (与 audit-step 的 puts-[nbshapes] 通道
+同一 quirks); dump 段结构 = 段头后紧跟一条分隔线, 段体终于下一条
+分隔线 (双分隔线, 切片时不可在第一条截止)。
+**实证结论**: (1) 盒子六面极点集 (世界坐标多重集) 与我们逐位全等;
+(2) 柱墙参考存 periodic 6 极点形态, 与我们 clamped 7 极点在全域网格
+最大偏差 9.3e-15 —— 记录的分歧评估等价, 实证钉死; (3) 参考转换产物
+在所有内节点处重数 = 次数 (分段 Bézier), 周期滑窗步长 = 次数 (v 主
+序?否 —— dump 极点按 u 主序 i·nv+j 列出); (4) 有理求值必须齐次提升
+(权重混入分子), 第二方向不得再次提升 (内核 point() 双提升 bug 的
+探针侧镜像)。锥/球/环已提取待各自切片钉测。
+
 **勘误 (§27 第二轮段 P004 余差条)**: 该条 "(3) nPB 14 vs 15 =
 闭边双切段计数" 系陈旧探针数字误导 —— 参考真值 nPB = 14, P004 已于
 同日以三计数全等收口进 EF_WHITELIST (提交 6fa1641), "闭边双切"假设
