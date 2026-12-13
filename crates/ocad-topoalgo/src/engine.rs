@@ -227,27 +227,14 @@ impl SplitEngine {
     }
 
     /// Runs the phase sequence in order, capturing a summary after each
-    /// phase. Phase bodies land slice by slice; this slice carries the
-    /// skeleton only.
+    /// phase. Landed phase bodies live in the phase module; later slices
+    /// replace the remaining stubs (§27.7).
     pub fn run(&mut self) -> Result<RunReport, LedgerError> {
         let mut report = RunReport::default();
         for &phase in Phase::ALL.iter() {
             match phase {
-                Phase::Init => {}
-                Phase::Prepare => self.phase_stub(phase)?,
-                Phase::Vv => self.phase_stub(phase)?,
-                Phase::Ve => self.phase_stub(phase)?,
-                Phase::Ee => self.phase_stub(phase)?,
-                Phase::Vf => self.phase_stub(phase)?,
-                Phase::Ef => self.phase_stub(phase)?,
-                Phase::RepeatIntersection => self.phase_stub(phase)?,
-                Phase::ForceEe => self.phase_stub(phase)?,
-                Phase::ForceEf => self.phase_stub(phase)?,
-                Phase::Ff => self.phase_stub(phase)?,
-                Phase::MakeSplitEdges => self.phase_stub(phase)?,
-                Phase::MakeBlocks => self.phase_stub(phase)?,
-                Phase::MakePcurves => self.phase_stub(phase)?,
-                Phase::ProcessDe => self.phase_stub(phase)?,
+                Phase::Vv | Phase::Ve | Phase::Ee => crate::phases::run_phase(self, phase),
+                _ => self.phase_stub(phase)?,
             }
             report.summaries.push((phase, self.summary()));
             if self.stop_after == Some(phase) {

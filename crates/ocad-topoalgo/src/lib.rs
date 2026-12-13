@@ -10,6 +10,9 @@ pub mod domain;
 pub mod engine;
 pub mod ledger;
 pub mod measure;
+pub mod pairscan;
+mod phases;
+pub mod shrink;
 
 pub use classify::{ClassifyError, PointClass, classify_point};
 pub use domain::{

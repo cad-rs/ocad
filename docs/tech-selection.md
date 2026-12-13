@@ -1305,15 +1305,17 @@ init → prepare → phase_vv → phase_ve → rewrite_sd → phase_ee → rewri
 到"3D 点离顶点 ≥ 顶点容差球"的最近有效参数, 是骑边界误判族的结构解。
 
 **计算** (`ShrunkRange::perform`, 对 (段, 边)):
-1. 段窗 < 2e-7 直接失败; 取边曲线 + 两端顶点点/容差;
+1. 段窗 < 1e-9 直接失败 (PConfusion = Confusion×0.01; 切片 2 回原文
+   勘误——初稿误记 2e-7); 取边曲线 + 两端顶点点/容差;
 2. 顶点容差 clamp 到 max(顶点容差, 边容差) + 1e-7 (两端各自);
 3. `find_valid_range(曲线, 边容差, p1,tolV1', p2,tolV2')`:
-   eps = max(曲线.resolution(边容差)*0.1, Epsilon(max|t|), 1e-7);
+   eps = max(曲线.resolution(边容差)*0.1, Epsilon(max|t|), 1e-9)
+   (Epsilon = 单 ULP; 末项同为 PConfusion, 切片 2 勘正);
    两端各 `find_nearest_valid_point`: 从端参数向内扫, 找第一个
-   曲线点到顶点距离 ≥ 该端容差球的位置 (具体: 检查点容差语义的
-   有效/无效交替, 取最近有效者, 见 OCCT BRepLib_1 L173-258 的
-   findNearestValidPoint); 失败或区间互相侵入 (< eps) → false;
-   ts1 > ts2 → false;
+   曲线点到顶点距离 ≥ 该端容差球的位置 (具体: 步进
+   resolution(tol)×1.01 越球 + 二分到 eps; 见 OCCT BRepLib_1
+   L173-258 的 findNearestValidPoint); 失败或区间互相侵入 (< eps) →
+   false; ts1 > ts2 → false;
 4. 区间长 < 1e-7 → 失败; 段长 = 曲线在 [ts1,ts2] 的弧长
    (GCPnts 层, 分层容差); 长 < 1e-7 → 失败; done;
    可分割 = 长 > 2*(边容差 + 1e-7);
@@ -1562,3 +1564,59 @@ BRepPrim_OneAxis): 球 = 泛型回转装配, 子午线 = 圆弧窗 [3π/2, 5π/2
 按连通链旋转等价形), 3 球体案解锁——**PF 分阶段测试 77/77 全对齐
 (0 blocked, 0 diff)**, workspace 303/0, ci 全绿。退化棱的相位消费
 (FillShrunkData/VE 跳过、ProcessDE) 随切片 2/3 相位体落地。
+
+**切片 2 落地 (2026-12-13, ocad-topoalgo)**: `pairscan.rs` (配对扫描:
+gap 扩盒相交 × 跨操作数 × 去自身子形状, x 轴 sweep-and-prune, 输出按
+索引对排序; 刻意分歧: 参考 BVH, 同一配对集 = 盒相交, 零依赖实现) +
+`shrink.rs` (收缩区间, §27.4 勘误后口径: End{参数,点,容差} 两端进,
+步进+二分回原文形态; Line/Circle 段长闭式, 其余载体采样兜底) +
+`phases.rs` (phase_vv/ve/ee 相位体 + fill_shrunk_data +
+split_pave_blocks + intersect_ve + force_interf_ve + 顶点融合/统一 +
+EE 闭式几何核)。
+
+相位语义回原文核验的新勘定 (规则 6, 均逐字回源):
+- **fill_shrunk_data 在 VE/EE 相位开头跑, 只池化扫描对的边** (惰性
+  建池 = ChangePaveBlocks→InitPaveBlocks) —— 参考站账 nPB
+  0→16(P005 VE)→24(P005 EE) 的唯一来源; 未入对的边无池、无段。
+- **HasInterfShapeSubShapes 默认 theAnyInterference=true** (any_of:
+  顶点与边的任一子形状有干涉即跳过该 (V,E) 对); 初稿未记默认值。
+- **PerformVV 的统一顶点带干涉记录** (MakeSDVertices 默认
+  theAddInterfs=true): VV 相位在融合时记 VV 接触 + 干涉对 (P002 参
+  考 VV=2 即此); 融合行 = 每成分一行 (2 成员: 包含球整取 / 最小包
+  球; >2: 排序均值 + 覆盖半径), ShapesSD 全体旧顶点重初始化其边的池。
+- **UpdateVertex 默认 destructive 模式 = 原地抬容差, 绝不建新行**:
+  有同域链则抬到链尾行; 因此 VE 相位 nNewV 恒不涨 (77 案数据验证)。
+  行级顶点容差随切片 2 落地 (27.5 的逐点容差字段提前引入; 容差事件
+  本体仍留切片 3), 行载荷加边曲线 (行携带自身几何, 同参考行含形状)。
+- **切分 = Update(带端 pave, 默认 true)**: 待分割段被其全窗连续子段
+  **替换** (原段出池), 子段端点经同域链重写 + 各自 FillShrunkData;
+  无有效域的子段按 ComputeVV 判据统一端点顶点后弃段 (P005 无此臂);
+  **init_segments 的断点顶点改经同域链解析** (InitPaveBlocks 的
+  GetSameDomainIndex 语义) —— VV 融合后共享竖棱的两池端点行一致,
+  同线共线对的 HasSameBounds 才成立 (P002 第三条 EE 的来源)。
+- **EE 几何核闭式** (27.3 既定分歧): line/line 按 ComputeLineLine
+  形态 (角 < 1e-12 门 + 端点叉积共线臂 + 三段重叠臂 + 歪斜距离 +
+  交点与 ComputeIntRange); line/circle 二次方程闭式 (垂直臂 = 穿面
+  点须**在圆周上**, 穿盘不算); circle/circle 同圆弧重叠片 (经框架旋
+  转映射 + 整圈归一, 弧长 ≤ 容差的触点片丢弃) / 共面 2D 解 / 两面交
+  线候选。**窗口 cap = 20×resolution (合并尺度)**: 切向相遇时闭式
+  ComputeIntRange 发散 (tan/sin 爆), 参考的数值合并窗是分辨率尺度,
+  cap 保住端点容差臂行为; 切点双等根合并为一。
+- **EE 顶点臂** 逐字核验: 端点容差臂 (IsOnPave1: 窗内或距端 ≤
+  Confusion) 互补即弃 (端点相触); 非互补侧走 force VE 臂 (含过容差
+  投影仍收的 -4 臂); 候选顶点 = 两曲线点中点, 容差 = max(边容差) +
+  距离/2; line/circle 混合臂再抬线侧窗口半长; 候选与对方段端点
+  100×(容差和)² 内重则弃; IntersectVertices 聚类 (容差和球) 每链
+  一行 + 接触回填 + 断点经 VE 臂落段 (其尾随 SplitPaveBlocks)。
+- **配对迭代器语义**: BVH 对 = gap 盒相交, 跨操作数 (同操作数区间
+  对丢弃), 父子形状对过滤, 输出有序 —— pairscan 同集合。
+- **Bounds::void 哨兵改 ±∞**: 旧 (0,0,0) 哨兵被 is_void 判空失败,
+  原点混入一切范围盒 —— 切片 1 无人消费故无害, 切片 2 配对使其致命;
+  27.2 的"采样+弦高裕量"已知近似一并解决: 边盒改逐型精确 (线端点,
+  圆弧极值 + 端点), shrink 盒同源。
+- **分阶段测试门禁扩到五站** (Init/Prepare/Vv/Ve/Ee); **spline 案
+  (参考经 nurbsconvert 采集) 只在几何盲站 (Init/Prepare) 对账**,
+  容差敏感站诚实 PENDING (解析 fixture 无法复现样条数值; 白名单随
+  样条支持增长, §27.9 口径)。P005 三站逐值对账: nPB 16/16→24,
+  VE=8, EE=4, nNewV=0 ✓; **PF 分阶段 77/77 全对齐 (0 blocked,
+  0 DIFF)**, workspace 307/0, ci + 几何恒等全绿。

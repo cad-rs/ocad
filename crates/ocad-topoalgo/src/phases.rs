@@ -1,0 +1,1717 @@
+//! The phase bodies of the intersection stage (tech-selection §27.3).
+//!
+//! Slice 2 lands `phase_vv`, `phase_ve`, and `phase_ee` plus the
+//! machinery they share: the shrunk-data fill at the phase heads, the
+//! segment split pass, the VE intersection pass, and the vertex fusion.
+//! The semantics follow the reference phase implementations; the specs
+//! in §27 are the input and the sources the cross-check (rule 6
+//! provenance lives there). `Prepare` stays a counts-blind stub until
+//! the pcurve carrier lands (slice 5); later phases remain stubs.
+//!
+//! The edge/edge geometry core is the closed form the spec prescribes
+//! for the analytic subset (line/line, line/circle, circle/circle);
+//! the reference reaches the same decisions through its numerical
+//! subdivision on these carriers, and the divergence is recorded in
+//! §27.
+//!
+//! Kernel crate: pure computation (chapter 6, rule 4).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nalgebra::{Point3, Vector3};
+use ocad_brep::Curve3;
+use ocad_geom::{Circle3, Line3};
+
+use crate::ledger::{
+    ContactEe, ContactVe, ContactVv, EdgeCut, RowId, RowKind, SegmentId, SplitTable,
+    curve_extent_box,
+};
+use crate::pairscan;
+use crate::shrink::{self, ShrunkRange};
+
+/// The real-space confusion floor the phase decisions ride on.
+const CONFUSION: f64 = shrink::CONFUSION;
+/// The parametric confusion floor.
+const P_CONFUSION: f64 = shrink::P_CONFUSION;
+/// The angular equality bound (the reference's angular precision).
+const ANGULAR: f64 = 1.0e-12;
+/// The intersection precision (the reference's point-touch bound).
+const INTERSECTION: f64 = 1.0e-9;
+
+/// Point distance.
+fn pdist(a: Point3<f64>, b: Point3<f64>) -> f64 {
+    (a - b).norm()
+}
+
+/// Squared point distance.
+fn pdist_sq(a: Point3<f64>, b: Point3<f64>) -> f64 {
+    (a - b).norm_squared()
+}
+
+/// Point onto vector projection.
+fn pdot(p: Point3<f64>, v: Vector3<f64>) -> f64 {
+    p.coords.dot(&v)
+}
+
+/// Dispatches one phase body. Unlanded phases answer as no-ops; the
+/// skeleton never fabricates results (§27.7).
+pub(crate) fn run_phase(engine: &mut crate::engine::SplitEngine, phase: crate::engine::Phase) {
+    let table = &mut engine.table;
+    match phase {
+        crate::engine::Phase::Vv => phase_vv(table),
+        crate::engine::Phase::Ve => phase_ve(table),
+        crate::engine::Phase::Ee => phase_ee(table),
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Coincidence primitives
+// ---------------------------------------------------------------------------
+
+/// Whether two vertex spheres interfere: distance within the tolerance sum
+/// plus the confusion floor (the vertex/vertex test).
+fn compute_vv(p1: Point3<f64>, tol1: f64, p2: Point3<f64>, tol2: f64, fuzzy: f64) -> bool {
+    let sum = tol1 + tol2 + fuzzy.max(CONFUSION);
+    pdist(p1, p2) <= sum
+}
+
+/// The bounded projection of a point onto an edge curve: `(parameter,
+/// distance)` of the lowest-distance projection inside the curve's range
+/// (endpoints included). `None` when the evaluation fails.
+fn project_on_curve(curve: &Curve3, range: (f64, f64), p: Point3<f64>) -> Option<(f64, f64)> {
+    match curve {
+        Curve3::Line(line) => {
+            // The bounded projection of a line parameter clamps to the
+            // window ends.
+            let d = line.derivative();
+            let t = (p - line.origin()).dot(&d).clamp(range.0, range.1);
+            let q = line.point(t);
+            Some((t, pdist(q, p)))
+        }
+        Curve3::Circle(circle) => {
+            let w = p - circle.center();
+            if w.norm_squared() < 1e-24 {
+                // At the center every rim point ties; take the window end.
+                let t = range.0;
+                return Some((t, pdist(circle.point(t), p)));
+            }
+            let angle = (w.dot(&circle.y_dir())).atan2(w.dot(&circle.x_dir()));
+            let mut best: Option<(f64, f64)> = None;
+            for shift in [-std::f64::consts::TAU, 0.0, std::f64::consts::TAU] {
+                let cand = angle + shift;
+                if cand < range.0 || cand > range.1 {
+                    continue;
+                }
+                let q = circle.point(cand);
+                let dist = pdist(q, p);
+                if best.is_none_or(|(_, d0)| dist < d0) {
+                    best = Some((cand, dist));
+                }
+            }
+            if best.is_some() {
+                return best;
+            }
+            // Outside the arc: the projection lands on an endpoint.
+            for t in [range.0, range.1] {
+                let q = circle.point(t);
+                let dist = pdist(q, p);
+                if best.is_none_or(|(_, d0)| dist < d0) {
+                    best = Some((t, dist));
+                }
+            }
+            best
+        }
+        _ => {
+            // Sampled projection for later carriers.
+            let mut best: Option<(f64, f64)> = None;
+            const STEPS: usize = 64;
+            for i in 0..=STEPS {
+                let t = range.0 + (range.1 - range.0) * (i as f64) / STEPS as f64;
+                let Ok(q) = curve.point(t) else {
+                    continue;
+                };
+                let dist = pdist(q, p);
+                if best.is_none_or(|(_, d0)| dist < d0) {
+                    best = Some((t, dist));
+                }
+            }
+            best
+        }
+    }
+}
+
+/// The vertex/edge test: `(parameter, distance, within tolerance)` for the
+/// bounded projection of the vertex point; the tolerance arm is
+/// `tolV + tolE + floor`.
+fn compute_ve(
+    curve: &Curve3,
+    range: (f64, f64),
+    edge_tol: f64,
+    p: Point3<f64>,
+    tol_v: f64,
+    fuzzy: f64,
+) -> Option<(f64, f64, bool)> {
+    let (t, dist) = project_on_curve(curve, range, p)?;
+    let limit = tol_v + edge_tol + fuzzy.max(CONFUSION);
+    let within = dist <= limit;
+    Some((t, dist, within))
+}
+
+/// The parameter window a crossing vertex covers on each edge, from the
+/// meeting angle (the reference's intersection-range rule).
+fn compute_int_range(tol_own: f64, tol_other: f64, angle: f64) -> f64 {
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    if (half_pi - angle).abs() < ANGULAR {
+        return tol_other;
+    }
+    let angle = if angle > half_pi {
+        std::f64::consts::PI - angle
+    } else {
+        angle
+    };
+    let a1 = tol_own * (half_pi - angle).tan();
+    let a2 = tol_other / angle.sin();
+    a1 + a2
+}
+
+/// The crossing window capped at the merge scale: the closed form's
+/// window grows unbounded at tangential meetings, where the reference's
+/// numerical merge keeps a resolution-scale span; the cap preserves the
+/// endpoint tolerance arms' behavior (recorded in §27).
+fn capped_window(dt: f64, curve: &Curve3, tol: f64) -> f64 {
+    let cap = 20.0 * shrink::curve_resolution(curve, tol);
+    dt.min(cap)
+}
+
+/// Maps a principal angle into the circle's parameter window by whole
+/// turns; `None` when the angle misses the arc.
+fn angle_into_range(angle: f64, range: (f64, f64)) -> Option<f64> {
+    let tau = std::f64::consts::TAU;
+    for shift in [-tau, 0.0, tau] {
+        let t = angle + shift;
+        if t >= range.0 && t <= range.1 {
+            return Some(t);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Vertex fusion
+// ---------------------------------------------------------------------------
+
+/// The fused point and tolerance of coincident vertex spheres (the
+/// reference's bounding-vertex rule): a containing sphere wins wholesale,
+/// two separate spheres take the minimal enclosing one, larger sets take
+/// the sorted mean with the covering radius.
+fn bounding_vertex(members: &[(Point3<f64>, f64)]) -> (Point3<f64>, f64) {
+    if members.len() == 1 {
+        return members[0];
+    }
+    if members.len() == 2 {
+        let (pa, ra) = members[0];
+        let (pb, rb) = members[1];
+        let (p_big, r_big, p_small, r_small) = if ra >= rb {
+            (pa, ra, pb, rb)
+        } else {
+            (pb, rb, pa, rb)
+        };
+        let d = pdist(p_big, p_small);
+        let dr = r_big - r_small;
+        if d <= dr || d < f64::EPSILON {
+            return (p_big, r_big);
+        }
+        let vd = p_small - p_big;
+        let center = p_big + vd * (0.5 - dr / d * 0.5);
+        return (center, 0.5 * (r_big + r_small + d));
+    }
+    // Sorted mean for order-stable summation; the tolerance covers every
+    // member sphere.
+    let mut pts: Vec<(Point3<f64>, f64)> = members.to_vec();
+    pts.sort_by(|a, b| {
+        (a.0.x, a.0.y, a.0.z)
+            .partial_cmp(&(b.0.x, b.0.y, b.0.z))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut sum = Vector3::zeros();
+    for (p, _) in &pts {
+        sum += p.coords;
+    }
+    let mean = Point3::from(sum / pts.len() as f64);
+    let mut tol = 0.0f64;
+    for (p, r) in &pts {
+        tol = tol.max(pdist(mean, *p) + r);
+    }
+    (mean, tol)
+}
+
+/// Fuses one component of coincident vertices into a same-surface target:
+/// an existing target row survives and moves, a fresh component appends
+/// one row. With `add_interfs`, the pair records and interferences land
+/// as well (the vertex/vertex phase keeps them off; the forced paths
+/// switch them on).
+fn make_sd_vertices(table: &mut SplitTable, members: &[RowId], add_interfs: bool) {
+    if members.is_empty() {
+        return;
+    }
+    // The fused shape: own spheres plus every same-surface target except
+    // the first one found (that row survives and absorbs).
+    let mut target: Option<RowId> = None;
+    let mut shapes: Vec<(Point3<f64>, f64)> = Vec::new();
+    for &m in members {
+        let sd = table.resolve_same_surface(m);
+        if sd != m {
+            match target {
+                None => target = Some(sd),
+                Some(t) if t != sd => {
+                    shapes.push((table.vertex_point(sd), table.tolerance_of(sd)));
+                }
+                Some(_) => {}
+            }
+        }
+        shapes.push((table.vertex_point(m), table.tolerance_of(m)));
+    }
+    let fused = bounding_vertex(&shapes);
+    let new_row = match target {
+        Some(row) => {
+            table.set_vertex_point(row, fused.0, fused.1);
+            row
+        }
+        None => table.push_vertex(fused.0, fused.1),
+    };
+    for &m in members {
+        table.add_same_surface(m, new_row);
+    }
+    if add_interfs {
+        for (i, &a) in members.iter().enumerate() {
+            for &b in members.iter().skip(i + 1) {
+                if table.add_interference(a, b) {
+                    table.contacts_vv_mut().push(ContactVv {
+                        v1: a,
+                        v2: b,
+                        new_vertex: Some(new_row),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// The vertex update of the reference's destructive mode: resolve the
+/// same-surface chain and grow that row in place; no new row is appended
+/// here. Answers the row the consumers must reference.
+fn update_vertex(table: &mut SplitTable, row: RowId, new_tolerance: f64) -> RowId {
+    let target = table.resolve_same_surface(row);
+    table.grow_vertex_tolerance(target, new_tolerance);
+    target
+}
+
+// ---------------------------------------------------------------------------
+// Shrunk data
+// ---------------------------------------------------------------------------
+
+/// Fills the shrunk data of every edge in the pair list (the phase-head
+/// pass): pools initialize lazily on first touch, and each segment
+/// without valid data gets its window computed and analyzed.
+fn fill_shrunk_data(table: &mut SplitTable, pairs: &[(RowId, RowId)], fuzzy: f64) {
+    let mut fence = BTreeSet::new();
+    let mut edges = Vec::new();
+    for &(a, b) in pairs {
+        for &r in [&a, &b] {
+            if table.row(r).kind != RowKind::Edge {
+                continue;
+            }
+            if fence.insert(r) {
+                edges.push(r);
+            }
+        }
+    }
+    for edge in edges {
+        if table.row(edge).flag.is_some() {
+            continue;
+        }
+        table.init_segments(edge);
+        let segs = table.segments_of(edge).to_vec();
+        for sid in segs {
+            let has = table.segment(sid).has_shrunk_data();
+            let valid = has && valid_shrunk_data(table, sid);
+            if has && valid {
+                continue;
+            }
+            let sr = compute_shrunk_range(table, sid);
+            analyze_shrunk_data(table, sid, &sr);
+        }
+    }
+    let _ = fuzzy;
+}
+
+/// The shrunk range of one segment against its original edge.
+fn compute_shrunk_range(table: &SplitTable, sid: SegmentId) -> ShrunkRange {
+    let seg = table.segment(sid);
+    let edge = seg.original_edge;
+    let Some(curve) = table.edge_curve(edge) else {
+        return ShrunkRange {
+            ts1: 0.0,
+            ts2: 0.0,
+            bounds: None,
+            splittable: false,
+        };
+    };
+    let curve = curve.clone();
+    let tol_e = table.tolerance_of(edge);
+    let (v1, v2) = seg.indices();
+    let first = shrink::End {
+        parameter: seg.first.parameter,
+        point: table.vertex_point(v1),
+        tolerance: table.tolerance_of(v1),
+    };
+    let last = shrink::End {
+        parameter: seg.last.parameter,
+        point: table.vertex_point(v2),
+        tolerance: table.tolerance_of(v2),
+    };
+    shrink::perform(&curve, tol_e, &first, &last)
+}
+
+/// The validity margin check on stored shrunk data.
+fn valid_shrunk_data(table: &SplitTable, sid: SegmentId) -> bool {
+    let seg = table.segment(sid);
+    let Some(curve) = table.edge_curve(seg.original_edge) else {
+        return false;
+    };
+    let tol_e = table.tolerance_of(seg.original_edge);
+    let (v1, v2) = seg.indices();
+    let first = shrink::End {
+        parameter: seg.first.parameter,
+        point: table.vertex_point(v1),
+        tolerance: table.tolerance_of(v1),
+    };
+    let last = shrink::End {
+        parameter: seg.last.parameter,
+        point: table.vertex_point(v2),
+        tolerance: table.tolerance_of(v2),
+    };
+    shrink::is_valid_shrunk_data(curve, &first, &last, seg.ts1, seg.ts2, tol_e)
+}
+
+/// Records the computed shrunk data (the analyze step): a failed window
+/// leaves the segment without data, so intersection windows fall back to
+/// the full range and the segment stays in place (§27.4).
+fn analyze_shrunk_data(table: &mut SplitTable, sid: SegmentId, sr: &ShrunkRange) {
+    let seg = table.segment_mut(sid);
+    if sr.done() {
+        seg.set_shrunk_data(sr.ts1, sr.ts2, sr.bounds, sr.splittable);
+    } else {
+        let (t1, t2) = seg.range();
+        seg.set_shrunk_data(t1, t2, None, false);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Segment split pass
+// ---------------------------------------------------------------------------
+
+/// Splits the pending cuts of every modified edge's segments: each pending
+/// segment replaces itself with its full window's consecutive pieces, each
+/// piece gets its shrunk data, and pieces without a valid range fuse
+/// their endpoint vertices (which re-initializes their edges' pools).
+fn split_pave_blocks(
+    table: &mut SplitTable,
+    edges: &BTreeSet<RowId>,
+    add_interfs: bool,
+    _fuzzy: f64,
+) {
+    let mut unify_fence: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut vertices_to_init: BTreeSet<RowId> = BTreeSet::new();
+    let mut regroup: Vec<(crate::ledger::GroupId, SegmentId)> = Vec::new();
+    for &edge in edges {
+        let segs = table.segments_of(edge).to_vec();
+        // The survivors keep their places; each pending segment's valid
+        // pieces take its slot in order (the reference's list rewrite).
+        let mut new_pool: Vec<SegmentId> = Vec::new();
+        for sid in segs {
+            if !table.segment(sid).is_to_update() {
+                new_pool.push(sid);
+                continue;
+            }
+            let group = table.group_of(sid);
+            let mut scratch: Vec<crate::ledger::EdgeSegment> = Vec::new();
+            let _ = table.segment_mut(sid).update(&mut scratch, true);
+            let new_ids = table.extend_segments(scratch);
+            for &nid in &new_ids {
+                // Same-surface rewrite of the piece's endpoints, then its
+                // own shrunk data.
+                let (v1, v2) = table.segment(nid).indices();
+                let r1 = table.resolve_same_surface(v1);
+                let r2 = table.resolve_same_surface(v2);
+                {
+                    let seg = table.segment_mut(nid);
+                    seg.first.vertex = r1;
+                    seg.last.vertex = r2;
+                }
+                let sr = compute_shrunk_range(table, nid);
+                analyze_shrunk_data(table, nid, &sr);
+                if let Some(gid) = group {
+                    regroup.push((gid, nid));
+                }
+                // Valid-range arm: pieces that cannot split fuse their
+                // endpoint vertices and drop out of the pool.
+                let seg = table.segment(nid);
+                let has = seg.has_shrunk_data();
+                let check_dist = has && !seg.splittable;
+                let (v1, v2) = seg.indices();
+                if v1 == v2 {
+                    continue;
+                }
+                let mut valid = has;
+                if check_dist
+                    && compute_vv(
+                        table.vertex_point(v1),
+                        table.tolerance_of(v1),
+                        table.vertex_point(v2),
+                        table.tolerance_of(v2),
+                        _fuzzy,
+                    )
+                {
+                    valid = false;
+                }
+                if !valid {
+                    let key = if v1.0 <= v2.0 {
+                        (v1.0, v2.0)
+                    } else {
+                        (v2.0, v1.0)
+                    };
+                    if unify_fence.insert(key) {
+                        make_sd_vertices(table, &[v1, v2], add_interfs);
+                        vertices_to_init.insert(v1);
+                        vertices_to_init.insert(v2);
+                    }
+                    continue;
+                }
+                new_pool.push(nid);
+            }
+        }
+        table.pool_replace(edge, new_pool);
+    }
+    // Regroup the pieces of grouped segments (the group's geometry
+    // carries over; the per-pair refinement lands with slice 3).
+    for (gid, nid) in regroup {
+        table.add_group_member(Some(gid), nid);
+    }
+    for v in vertices_to_init {
+        for e in table.edges_of_vertex(v).to_vec() {
+            table.init_segments(e);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared VE intersection pass
+// ---------------------------------------------------------------------------
+
+/// The vertex/edge intersection pass over a segment-to-vertices map: per
+/// edge, the fenced projections append cuts to the containing segments;
+/// with `add_interfs`, vertex/edge contacts and interference pairs land.
+/// Answers the modified edges.
+fn intersect_ve(
+    table: &mut SplitTable,
+    targets: &BTreeMap<SegmentId, Vec<RowId>>,
+    add_interfs: bool,
+    fuzzy: f64,
+) -> BTreeSet<RowId> {
+    let mut modified = BTreeSet::new();
+    // Per-edge vertex groups (the reference groups by the edge's first
+    // segment, which folds to the edge itself).
+    let mut by_edge: BTreeMap<RowId, Vec<RowId>> = BTreeMap::new();
+    for (seg, rows) in targets {
+        let edge = table.segment(*seg).original_edge;
+        by_edge
+            .entry(edge)
+            .or_default()
+            .extend(rows.iter().copied());
+    }
+    for (edge, rows) in by_edge {
+        let Some(curve) = table.edge_curve(edge) else {
+            continue;
+        };
+        let curve = curve.clone();
+        let range = table.row(edge).edge_range.unwrap_or((0.0, 0.0));
+        let tol_e = table.tolerance_of(edge);
+        // Fence: every vertex row already cutting this edge.
+        let mut cut_fence: BTreeSet<u32> = BTreeSet::new();
+        for &sid in table.segments_of(edge) {
+            let seg = table.segment(sid);
+            cut_fence.insert(seg.first.vertex.0);
+            cut_fence.insert(seg.last.vertex.0);
+        }
+        let mut pair_fence: BTreeSet<(u32, u32)> = BTreeSet::new();
+        for row in rows {
+            let sd = table.resolve_same_surface(row);
+            if cut_fence.contains(&sd.0) {
+                continue;
+            }
+            if !pair_fence.insert((sd.0, edge.0)) {
+                continue;
+            }
+            let Some((t, dist, within)) = compute_ve(
+                &curve,
+                range,
+                tol_e,
+                table.vertex_point(sd),
+                table.tolerance_of(sd),
+                fuzzy,
+            ) else {
+                eprintln!("DBG ve compute failed v={} e={}", sd.0, edge.0);
+                continue;
+            };
+            eprintln!(
+                "DBG ve v={} e={} t={} dist={} within={}",
+                sd.0, edge.0, t, dist, within
+            );
+            if !within {
+                continue;
+            }
+            let nvx = update_vertex(table, sd, dist + tol_e);
+            // Land the cut on the segment strictly containing t.
+            let mut landed = false;
+            for &sid in table.segments_of(edge) {
+                let seg = table.segment(sid);
+                let (t1, t2) = seg.range();
+                if t > t1 && t < t2 {
+                    table.segment_mut(sid).append_extra_cut(EdgeCut {
+                        vertex: nvx,
+                        parameter: t,
+                    });
+                    landed = true;
+                    break;
+                }
+            }
+            if !landed {
+                continue;
+            }
+            modified.insert(edge);
+            if add_interfs {
+                let is_new = table.is_new_row(nvx);
+                table.contacts_ve_mut().push(ContactVe {
+                    vertex: row,
+                    edge,
+                    parameter: t,
+                    new_vertex: if is_new { Some(nvx) } else { None },
+                });
+                table.add_interference(row, edge);
+            }
+        }
+    }
+    modified
+}
+
+/// The forced vertex/edge pass (the arm that turns endpoint-side edge/edge
+/// crossings into cuts): answers whether the vertex counts as existing on
+/// the other edge. More permissive than the plain test: an over-tolerance
+/// projection still counts (the forced arm records it).
+fn force_interf_ve(
+    table: &mut SplitTable,
+    row: RowId,
+    sid: SegmentId,
+    modified: &mut BTreeSet<RowId>,
+    fuzzy: f64,
+) -> bool {
+    let edge = table.segment(sid).original_edge;
+    if table.row(edge).sub_rows.contains(&row) {
+        return true;
+    }
+    if table.has_interference(row, edge) {
+        return true;
+    }
+    if table.interfered_shape_subshapes(row, edge) {
+        return true;
+    }
+    let (first_vertex, last_vertex) = {
+        let seg = table.segment(sid);
+        (seg.first.vertex, seg.last.vertex)
+    };
+    if first_vertex == row || last_vertex == row {
+        return true;
+    }
+    let sd = table.resolve_same_surface(row);
+    let Some(curve) = table.edge_curve(edge) else {
+        return false;
+    };
+    let curve = curve.clone();
+    let range = table.row(edge).edge_range.unwrap_or((0.0, 0.0));
+    let tol_e = table.tolerance_of(edge);
+    let Some((t, dist, _)) = compute_ve(
+        &curve,
+        range,
+        tol_e,
+        table.vertex_point(sd),
+        table.tolerance_of(sd),
+        fuzzy,
+    ) else {
+        return false;
+    };
+    let nvx = update_vertex(table, sd, dist + tol_e);
+    let is_new = table.is_new_row(nvx);
+    table.contacts_ve_mut().push(ContactVe {
+        vertex: row,
+        edge,
+        parameter: t,
+        new_vertex: if is_new { Some(nvx) } else { None },
+    });
+    table.add_interference(row, edge);
+    table.segment_mut(sid).append_extra_cut(EdgeCut {
+        vertex: nvx,
+        parameter: t,
+    });
+    modified.insert(edge);
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Phase bodies
+// ---------------------------------------------------------------------------
+
+/// Vertex/vertex coincidence (§27.3): scan pairs, sphere tests on the
+/// same-surface-resolved shapes, connected components, one fused row per
+/// component (no contact records — the phase's fusion runs with records
+/// off), and pool initialization for every vertex that acquired a target.
+fn phase_vv(table: &mut SplitTable) {
+    let fuzzy = table.tolerance().fuzzy;
+    let pairs = pairscan::scan(table, RowKind::Vertex, RowKind::Vertex);
+    let mut links: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let connect = |links: &mut BTreeMap<u32, BTreeSet<u32>>, a: RowId, b: RowId| {
+        links.entry(a.0).or_default().insert(b.0);
+        links.entry(b.0).or_default().insert(a.0);
+    };
+    for (n1, n2) in pairs {
+        if table.has_interference(n1, n2) {
+            connect(&mut links, n1, n2);
+            continue;
+        }
+        let s1 = table.resolve_same_surface(n1);
+        let s2 = table.resolve_same_surface(n2);
+        if compute_vv(
+            table.vertex_point(s1),
+            table.tolerance_of(s1),
+            table.vertex_point(s2),
+            table.tolerance_of(s2),
+            fuzzy,
+        ) {
+            connect(&mut links, n1, n2);
+        }
+    }
+    // Connected components, key order deterministic.
+    let mut visited: BTreeSet<u32> = BTreeSet::new();
+    for &k in links.keys() {
+        if visited.contains(&k) {
+            continue;
+        }
+        let mut members: Vec<RowId> = Vec::new();
+        let mut queue = vec![k];
+        while let Some(cur) = queue.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            members.push(RowId(cur));
+            if let Some(nexts) = links.get(&cur) {
+                for &n in nexts {
+                    if !visited.contains(&n) {
+                        queue.push(n);
+                    }
+                }
+            }
+        }
+        members.sort_by_key(|r| r.0);
+        // The phase's fusion records the pairs (the reference's default
+        // add-interference arm).
+        make_sd_vertices(table, &members, true);
+    }
+    // Every vertex that acquired a same-surface target re-initializes its
+    // edges' pools.
+    let mut with_sd = Vec::new();
+    for i in 0..table.nb_rows() {
+        let row = RowId(i as u32);
+        if table.has_same_surface(row).is_some() {
+            with_sd.push(row);
+        }
+    }
+    for row in with_sd {
+        for e in table.edges_of_vertex(row).to_vec() {
+            table.init_segments(e);
+        }
+    }
+}
+
+/// Vertex/edge (§27.3): the phase-head shrunk fill, the fenced pair
+/// grouping, the shared VE pass, and the split.
+fn phase_ve(table: &mut SplitTable) {
+    let fuzzy = table.tolerance().fuzzy;
+    let pairs = pairscan::scan(table, RowKind::Vertex, RowKind::Edge);
+    fill_shrunk_data(table, &pairs, fuzzy);
+    let mut by_edge: BTreeMap<RowId, Vec<RowId>> = BTreeMap::new();
+    for (a, b) in pairs {
+        // The scan emits sorted index pairs; the vertex leads by kind,
+        // not necessarily by index.
+        let (v, e) = if table.row(a).kind == RowKind::Vertex {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        if table.row(e).sub_rows.contains(&v) {
+            continue;
+        }
+        if table.row(e).flag.is_some() {
+            continue;
+        }
+        if table.has_interference(v, e) {
+            continue;
+        }
+        if table.interfered_shape_subshapes(v, e) {
+            continue;
+        }
+        let segs = table.segments_of(e);
+        if segs.is_empty() || !table.segment(segs[0]).splittable {
+            // A micro edge (or one without a splittable head segment) is
+            // ignored.
+            continue;
+        }
+        by_edge.entry(e).or_default().push(v);
+    }
+    let mut targets: BTreeMap<SegmentId, Vec<RowId>> = BTreeMap::new();
+    for (e, rows) in by_edge {
+        let first = table.segments_of(e)[0];
+        targets.entry(first).or_default().extend(rows);
+    }
+    let modified = intersect_ve(table, &targets, true, fuzzy);
+    split_pave_blocks(table, &modified, true, fuzzy);
+}
+
+/// Edge/edge (§27.3): the phase-head shrunk fill, the segment-pair
+/// closed-form intersections with the endpoint tolerance arms, the
+/// common blocks of the riding pairs, and the fused crossing vertices.
+fn phase_ee(table: &mut SplitTable) {
+    let fuzzy = table.tolerance().fuzzy;
+    let pairs = pairscan::scan(table, RowKind::Edge, RowKind::Edge);
+    fill_shrunk_data(table, &pairs, fuzzy);
+    let mut cb_links: BTreeMap<SegmentId, BTreeSet<SegmentId>> = BTreeMap::new();
+    let mut modified: BTreeSet<RowId> = BTreeSet::new();
+    let mut cpbs: Vec<Cpb> = Vec::new();
+    for (e1, e2) in pairs {
+        if table.row(e1).flag.is_some() || table.row(e2).flag.is_some() {
+            continue;
+        }
+        let segs1 = table.segments_of(e1).to_vec();
+        let segs2 = table.segments_of(e2).to_vec();
+        if segs1.is_empty() || segs2.is_empty() {
+            continue;
+        }
+        for &s1 in &segs1 {
+            let Some(win1) = segment_window(table, s1) else {
+                continue;
+            };
+            for &s2 in &segs2 {
+                let Some(win2) = segment_window(table, s2) else {
+                    continue;
+                };
+                if !bounds_overlap(&win1.bounds, &win2.bounds) {
+                    continue;
+                }
+                let parts = intersect_segments(table, s1, s2, fuzzy);
+                for part in &parts {
+                    match part.kind {
+                        PrtKind::Ride => {
+                            if parts.len() > 1 {
+                                break;
+                            }
+                            if !same_bounds(table, s1, s2) {
+                                continue;
+                            }
+                            let curve1 = table.edge_curve(e1).cloned();
+                            let point = table.segment(s1).range();
+                            let mid = 0.5 * (point.0 + point.1);
+                            let p = curve1
+                                .and_then(|c| c.point(mid).ok())
+                                .unwrap_or(Point3::origin());
+                            table.contacts_ee_mut().push(ContactEe {
+                                e1,
+                                e2,
+                                point: p,
+                                param1: 0.5 * part.r1.0 + 0.5 * part.r1.1,
+                                param2: 0.5 * part.r2.0 + 0.5 * part.r2.1,
+                                new_vertex: None,
+                            });
+                            table.add_interference(e1, e2);
+                            cb_links.entry(s1).or_default().insert(s2);
+                            cb_links.entry(s2).or_default().insert(s1);
+                        }
+                        PrtKind::Point => {
+                            let contact_index = table.contacts_ee().len();
+                            if !vertex_arm(
+                                table,
+                                s1,
+                                s2,
+                                e1,
+                                e2,
+                                part,
+                                &mut modified,
+                                &mut cpbs,
+                                contact_index,
+                                fuzzy,
+                            ) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    perform_common_blocks(table, &cb_links);
+    // Group-tolerance vertex growth needs the tolerance events (slice 3);
+    // the groups carry zero tolerance here, so the pass is a no-op.
+    perform_new_vertices(table, &mut cpbs, fuzzy);
+    for cpb in &cpbs {
+        modified.remove(&table.segment(cpb.s1).original_edge);
+        modified.remove(&table.segment(cpb.s2).original_edge);
+    }
+    if !modified.is_empty() {
+        split_pave_blocks(table, &modified, false, fuzzy);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Edge/edge geometry core (closed form, analytic subset)
+// ---------------------------------------------------------------------------
+
+/// The kind of a common part: a crossing point or a riding overlap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PrtKind {
+    Point,
+    Ride,
+}
+
+/// One common part of an edge/edge intersection, in input order.
+#[derive(Debug, Clone)]
+struct CommonPrt {
+    kind: PrtKind,
+    /// Parameter window on the first edge.
+    r1: (f64, f64),
+    /// Parameter window on the second edge.
+    r2: (f64, f64),
+    /// Best parameters at the crossing point.
+    t1: f64,
+    t2: f64,
+    /// The line side's window when one edge is a line and the other a
+    /// circle (the analytical tolerance bump arm).
+    mix_line_range: Option<(f64, f64)>,
+}
+
+/// One candidate crossing vertex pending fusion (the reference's
+/// pave-block couple).
+struct Cpb {
+    point: Point3<f64>,
+    tolerance: f64,
+    s1: SegmentId,
+    s2: SegmentId,
+    contact: usize,
+}
+
+/// The intersection window of a segment: full range and box when the
+/// shrunk data is missing, the shrunk window otherwise.
+struct SegmentWindow {
+    range: (f64, f64),
+    shrunk: (f64, f64),
+    bounds: crate::ledger::Bounds,
+    splittable: bool,
+}
+
+/// The segment's intersection window (the reference's pave-block box).
+fn segment_window(table: &SplitTable, sid: SegmentId) -> Option<SegmentWindow> {
+    let seg = table.segment(sid);
+    let range = seg.range();
+    if range.1 - range.0 <= P_CONFUSION {
+        return None;
+    }
+    if let Some(bounds) = seg.shrunk_bounds {
+        return Some(SegmentWindow {
+            range,
+            shrunk: (seg.ts1, seg.ts2),
+            bounds,
+            splittable: seg.splittable,
+        });
+    }
+    let edge = seg.original_edge;
+    let curve = table.edge_curve(edge)?;
+    let mut bounds = curve_extent_box(curve, range).ok()?;
+    bounds.set_gap(table.tolerance_of(edge) + CONFUSION);
+    Some(SegmentWindow {
+        range,
+        shrunk: range,
+        bounds,
+        splittable: false,
+    })
+}
+
+/// Gap-inclusive box overlap.
+fn bounds_overlap(a: &crate::ledger::Bounds, b: &crate::ledger::Bounds) -> bool {
+    (a.min.x - a.gap <= b.max.x + b.gap)
+        && (b.min.x - b.gap <= a.max.x + a.gap)
+        && (a.min.y - a.gap <= b.max.y + b.gap)
+        && (b.min.y - b.gap <= a.max.y + a.gap)
+        && (a.min.z - a.gap <= b.max.z + b.gap)
+        && (b.min.z - b.gap <= a.max.z + a.gap)
+}
+
+/// Whether two segments carry the same endpoint vertex pair (either
+/// orientation).
+fn same_bounds(table: &SplitTable, s1: SegmentId, s2: SegmentId) -> bool {
+    let (a1, a2) = table.segment(s1).indices();
+    let (b1, b2) = table.segment(s2).indices();
+    (a1 == b1 && a2 == b2) || (a1 == b2 && a2 == b1)
+}
+
+/// The closed-form common parts of two segments (line/line, line/circle,
+/// circle/circle over the segment windows).
+fn intersect_segments(
+    table: &SplitTable,
+    s1: SegmentId,
+    s2: SegmentId,
+    fuzzy: f64,
+) -> Vec<CommonPrt> {
+    let seg1 = table.segment(s1);
+    let seg2 = table.segment(s2);
+    let edge1 = seg1.original_edge;
+    let edge2 = seg2.original_edge;
+    let (Some(c1), Some(c2)) = (table.edge_curve(edge1), table.edge_curve(edge2)) else {
+        return Vec::new();
+    };
+    let tol1 = table.tolerance_of(edge1) + fuzzy * 0.5;
+    let tol2 = table.tolerance_of(edge2) + fuzzy * 0.5;
+    let r1 = seg1.range();
+    let r2 = seg2.range();
+    match (c1, c2) {
+        (Curve3::Line(l1), Curve3::Line(l2)) => intersect_line_line(l1, r1, tol1, l2, r2, tol2),
+        (Curve3::Line(l), Curve3::Circle(c)) => intersect_line_circle(l, r1, tol1, c, r2, tol2),
+        (Curve3::Circle(c), Curve3::Line(l)) => {
+            // The windows and windows' roles swap with the input order.
+            let mut parts = intersect_line_circle(l, r2, tol2, c, r1, tol1);
+            for p in &mut parts {
+                std::mem::swap(&mut p.r1, &mut p.r2);
+                std::mem::swap(&mut p.t1, &mut p.t2);
+            }
+            parts
+        }
+        (Curve3::Circle(a), Curve3::Circle(b)) => intersect_circle_circle(a, r1, tol1, b, r2, tol2),
+        _ => Vec::new(),
+    }
+}
+
+/// Line/line (the reference's closed-form line arm): collinear overlap or
+/// a single crossing, in input order.
+fn intersect_line_line(
+    l1: &Line3,
+    r1: (f64, f64),
+    tol1: f64,
+    l2: &Line3,
+    r2: (f64, f64),
+    tol2: f64,
+) -> Vec<CommonPrt> {
+    let tol = tol1 + tol2;
+    let d1 = l1.derivative();
+    let d2 = l2.derivative();
+    let cross = d1.cross(&d2);
+    let angle = d1.angle(&d2);
+    let mut coincide = angle < ANGULAR;
+    if coincide {
+        // Parallel carriers: the second origin's distance to the first
+        // line decides.
+        let w = l2.origin() - l1.origin();
+        let perp = w - d1 * w.dot(&d1);
+        if perp.norm() > tol {
+            return Vec::new();
+        }
+    }
+    let p11 = l1.point(r1.0);
+    let p12 = l1.point(r1.1);
+    if !coincide {
+        let o2 = l2.point(0.5 * (r2.0 + r2.1));
+        let v1 = (p11 - o2).cross(&d2);
+        let v2 = (p12 - o2).cross(&d2);
+        coincide = v1.norm_squared() <= tol * tol && v2.norm_squared() <= tol * tol;
+        if !coincide && v1.dot(&v2) > 0.0 {
+            // Both ends on the same side: no crossing.
+            return Vec::new();
+        }
+    }
+    if coincide {
+        let t21 = (p11 - l2.origin()).dot(&d2);
+        let t22 = (p12 - l2.origin()).dot(&d2);
+        if (t21 > r2.1 && t22 > r2.1) || (t21 < r2.0 && t22 < r2.0) {
+            return Vec::new();
+        }
+        let (ta, tb) = if t21 <= t22 { (t21, t22) } else { (t22, t21) };
+        let (win1, win2) = if ta >= r2.0 && tb <= r2.1 {
+            (r1, (ta, tb))
+        } else if ta >= r2.0 {
+            ((r1.0, r1.1 - (tb - r2.1)), (ta, r2.1))
+        } else {
+            ((r1.0 + (r2.0 - ta), r1.1), (r2.0, tb))
+        };
+        return vec![CommonPrt {
+            kind: PrtKind::Ride,
+            r1: win1,
+            r2: win2,
+            t1: 0.5 * (win1.0 + win1.1),
+            t2: 0.5 * (win2.0 + win2.1),
+            mix_line_range: None,
+        }];
+    }
+    // Skew distance of the carriers.
+    let o1o2 = l2.origin() - l1.origin();
+    let Some(normal) = cross.try_normalize(1e-14) else {
+        return Vec::new();
+    };
+    if o1o2.dot(&normal).abs() > tol {
+        return Vec::new();
+    }
+    // The crossing parameters.
+    let sq_sin = cross.norm_squared();
+    if sq_sin < 1e-24 {
+        return Vec::new();
+    }
+    let t2 = (d1 * o1o2.dot(&d1) - o1o2).dot(&d2) / sq_sin;
+    if t2 < r2.0 || t2 > r2.1 {
+        return Vec::new();
+    }
+    let p2 = l2.point(t2);
+    let t1 = (p2 - l1.origin()).dot(&d1);
+    if t1 < r1.0 || t1 > r1.1 {
+        return Vec::new();
+    }
+    if pdist_sq(l1.point(t1), p2) > tol * tol {
+        return Vec::new();
+    }
+    let dt1 = capped_window(
+        compute_int_range(tol1, tol2, angle),
+        &Curve3::Line(l1.clone()),
+        tol,
+    );
+    let dt2 = capped_window(
+        compute_int_range(tol2, tol1, angle),
+        &Curve3::Line(l2.clone()),
+        tol,
+    );
+    vec![CommonPrt {
+        kind: PrtKind::Point,
+        r1: (t1 - dt1, t1 + dt1),
+        r2: (t2 - dt2, t2 + dt2),
+        t1,
+        t2,
+        mix_line_range: None,
+    }]
+}
+
+/// Line/circle crossings (the line's parameter solved from the circle's
+/// plane geometry; the tangent cases fall to the discriminant floor).
+fn intersect_line_circle(
+    line: &Line3,
+    r1: (f64, f64),
+    tol1: f64,
+    circle: &Circle3,
+    r2: (f64, f64),
+    tol2: f64,
+) -> Vec<CommonPrt> {
+    let tol = tol1 + tol2;
+    let radius = circle.radius();
+    let w = line.origin() - circle.center();
+    let x = circle.x_dir();
+    let y = circle.y_dir();
+    let n = circle.normal();
+    let d = line.derivative();
+    let d2x = d.dot(&x);
+    let d2y = d.dot(&y);
+    let in_plane = (d2x * d2x + d2y * d2y).sqrt();
+    let mut out = Vec::new();
+    if in_plane < 1e-12 {
+        // The line is nearly perpendicular to the circle plane: at most
+        // one crossing, at the plane piercing point.
+        let dn = d.dot(&n);
+        if dn.abs() < 1e-14 {
+            return out;
+        }
+        let s = -w.dot(&n) / dn;
+        if s < r1.0 || s > r1.1 {
+            return out;
+        }
+        let p = line.point(s);
+        // Piercing the disc is not crossing the rim: the point must sit
+        // on the circle.
+        if ((p - circle.center()).norm() - radius).abs() > tol {
+            return out;
+        }
+        let Some(t) = circle_parameter(circle, r2, p) else {
+            return out;
+        };
+        let tangent = circle.derivative(t).normalize();
+        let angle = d.angle(&tangent);
+        let dt1 = capped_window(
+            compute_int_range(tol1, tol2, angle),
+            &Curve3::Line(line.clone()),
+            tol,
+        );
+        let dt2 = capped_window(
+            compute_int_range(tol2, tol1, angle),
+            &Curve3::Circle(circle.clone()),
+            tol,
+        );
+        out.push(CommonPrt {
+            kind: PrtKind::Point,
+            r1: (s - dt1, s + dt1),
+            r2: (t - dt2, t + dt2),
+            t1: s,
+            t2: t,
+            mix_line_range: Some((s - dt1, s + dt1)),
+        });
+        return out;
+    }
+    let w2x = w.dot(&x);
+    let w2y = w.dot(&y);
+    let h = w.dot(&n);
+    let a = d2x * d2x + d2y * d2y;
+    let b = 2.0 * (w2x * d2x + w2y * d2y);
+    let c = w2x * w2x + w2y * w2y + h * h - radius * radius;
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        return out;
+    }
+    let sq = disc.sqrt();
+    let mut roots = [(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)];
+    if disc == 0.0 {
+        // A tangent touch is one point; the equal roots collapse.
+        roots[1] = f64::NAN;
+    }
+    for s in roots {
+        if s.is_nan() {
+            continue;
+        }
+        if s < r1.0 || s > r1.1 {
+            continue;
+        }
+        let p = line.point(s);
+        let q = p - circle.center();
+        if (q.norm() - radius).abs() > tol {
+            continue;
+        }
+        let Some(t) = circle_parameter(circle, r2, p) else {
+            continue;
+        };
+        let tangent = circle.derivative(t).normalize();
+        let angle = d.angle(&tangent);
+        let dt1 = capped_window(
+            compute_int_range(tol1, tol2, angle),
+            &Curve3::Line(line.clone()),
+            tol,
+        );
+        let dt2 = capped_window(
+            compute_int_range(tol2, tol1, angle),
+            &Curve3::Circle(circle.clone()),
+            tol,
+        );
+        out.push(CommonPrt {
+            kind: PrtKind::Point,
+            r1: (s - dt1, s + dt1),
+            r2: (t - dt2, t + dt2),
+            t1: s,
+            t2: t,
+            mix_line_range: Some((s - dt1, s + dt1)),
+        });
+    }
+    out
+}
+
+/// The circle parameter of a rim point, mapped into the arc window.
+fn circle_parameter(circle: &Circle3, range: (f64, f64), p: Point3<f64>) -> Option<f64> {
+    let q = p - circle.center();
+    let angle = (q.dot(&circle.y_dir())).atan2(q.dot(&circle.x_dir()));
+    angle_into_range(angle, range)
+}
+
+/// Circle/circle: coincident arcs (riding overlap pieces), coplanar
+/// crossings, or the two-plane line candidates.
+fn intersect_circle_circle(
+    c1: &Circle3,
+    r1: (f64, f64),
+    tol1: f64,
+    c2: &Circle3,
+    r2: (f64, f64),
+    tol2: f64,
+) -> Vec<CommonPrt> {
+    let tol = tol1 + tol2;
+    let n1 = c1.normal();
+    let n2 = c2.normal();
+    let cross_n = n1.cross(&n2);
+    let sin_planes = cross_n.norm();
+    let mut out = Vec::new();
+    if sin_planes < 1e-12 {
+        let gap = (c2.center() - c1.center()).dot(&n1).abs();
+        if gap > tol {
+            // Parallel planes, different heights.
+            return out;
+        }
+        let d = (c2.center() - c1.center()).norm();
+        if d <= tol && (c1.radius() - c2.radius()).abs() <= tol {
+            // The same circle: riding overlap pieces between the windows.
+            return coincident_circle_parts(c1, r1, c2, r2, tol);
+        }
+        // Coplanar crossing: the 2D circle/circle solution in the first
+        // frame.
+        let w = c2.center() - c1.center();
+        let wx = w.dot(&c1.x_dir());
+        let wy = w.dot(&c1.y_dir());
+        let dist = wx.hypot(wy);
+        let (r_a, r_b) = (c1.radius(), c2.radius());
+        if dist <= 1e-12 || dist > r_a + r_b + tol || dist < (r_a - r_b).abs() - tol {
+            return out;
+        }
+        let along = (r_a * r_a - r_b * r_b + dist * dist) / (2.0 * dist);
+        let h_sq = r_a * r_a - along * along;
+        let h = if h_sq < 0.0 {
+            if -h_sq > tol * tol {
+                return out;
+            }
+            0.0
+        } else {
+            h_sq.sqrt()
+        };
+        let ux = wx / dist;
+        let uy = wy / dist;
+        let mut cands = Vec::new();
+        let px = ux * along;
+        let py = uy * along;
+        if h > 0.0 {
+            cands.push((px - uy * h, py + ux * h));
+            cands.push((px + uy * h, py - ux * h));
+        } else {
+            cands.push((px, py));
+        }
+        for (px, py) in cands {
+            let p = c1.center() + c1.x_dir() * px + c1.y_dir() * py;
+            if ((p - c2.center()).norm() - r_b).abs() > tol {
+                continue;
+            }
+            let Some(t1) = circle_parameter(c1, r1, p) else {
+                continue;
+            };
+            let Some(t2) = circle_parameter(c2, r2, p) else {
+                continue;
+            };
+            let tang1 = c1.derivative(t1).normalize();
+            let tang2 = c2.derivative(t2).normalize();
+            let angle = tang1.angle(&tang2);
+            let dt1 = capped_window(
+                compute_int_range(tol1, tol2, angle),
+                &Curve3::Circle(c1.clone()),
+                tol,
+            );
+            let dt2 = capped_window(
+                compute_int_range(tol2, tol1, angle),
+                &Curve3::Circle(c2.clone()),
+                tol,
+            );
+            out.push(CommonPrt {
+                kind: PrtKind::Point,
+                r1: (t1 - dt1, t1 + dt1),
+                r2: (t2 - dt2, t2 + dt2),
+                t1,
+                t2,
+                mix_line_range: None,
+            });
+        }
+        return out;
+    }
+    // Intersecting planes: the crossing candidates sit on the planes'
+    // common line.
+    let m = cross_n / sin_planes;
+    let h2 = pdot(c2.center(), n2);
+    // A point on the common line: shift from the first center along an
+    // in-plane direction until the second plane equation holds.
+    let mut anchor = None;
+    for dir in [c1.x_dir(), c1.y_dir()] {
+        let dn = dir.dot(&n2);
+        if dn.abs() < 1e-12 {
+            continue;
+        }
+        let shift = (c2.center() - c1.center()).dot(&n2) / dn;
+        let q = c1.center() + dir * shift;
+        if (pdot(q, n2) - h2).abs() < 1e-9 {
+            anchor = Some(q);
+            break;
+        }
+    }
+    let Some(q0) = anchor else {
+        return out;
+    };
+    // Circle 1 against the common line, then the circle 2 distance check.
+    let w = q0 - c1.center();
+    let m2x = m.dot(&c1.x_dir());
+    let m2y = m.dot(&c1.y_dir());
+    let w2x = w.dot(&c1.x_dir());
+    let w2y = w.dot(&c1.y_dir());
+    let a = m2x * m2x + m2y * m2y;
+    if a < 1e-14 {
+        return out;
+    }
+    let b = 2.0 * (w2x * m2x + w2y * m2y);
+    let c = w2x * w2x + w2y * w2y - c1.radius() * c1.radius();
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        return out;
+    }
+    let sq = disc.sqrt();
+    for s in [(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)] {
+        let p = q0 + m * s;
+        // On-rim check against the second circle.
+        if ((p - c2.center()).norm() - c2.radius()).abs() > tol {
+            continue;
+        }
+        let Some(t1) = circle_parameter(c1, r1, p) else {
+            continue;
+        };
+        let Some(t2) = circle_parameter(c2, r2, p) else {
+            continue;
+        };
+        let tang1 = c1.derivative(t1).normalize();
+        let tang2 = c2.derivative(t2).normalize();
+        let angle = tang1.angle(&tang2);
+        let dt1 = capped_window(
+            compute_int_range(tol1, tol2, angle),
+            &Curve3::Circle(c1.clone()),
+            tol,
+        );
+        let dt2 = capped_window(
+            compute_int_range(tol2, tol1, angle),
+            &Curve3::Circle(c2.clone()),
+            tol,
+        );
+        out.push(CommonPrt {
+            kind: PrtKind::Point,
+            r1: (t1 - dt1, t1 + dt1),
+            r2: (t2 - dt2, t2 + dt2),
+            t1,
+            t2,
+            mix_line_range: None,
+        });
+    }
+    out
+}
+
+/// The riding overlap pieces of two windows on the same circle: both
+/// windows mapped into the first frame, whole-turn shifts reconciled, and
+/// each piece mapped back to its own parameters. Pieces shorter than the
+/// contact tolerance are touchings, not rides, and are dropped.
+fn coincident_circle_parts(
+    c1: &Circle3,
+    r1: (f64, f64),
+    c2: &Circle3,
+    r2: (f64, f64),
+    tol: f64,
+) -> Vec<CommonPrt> {
+    let n = c1.normal();
+    let x1 = c1.x_dir();
+    let x2 = c2.x_dir();
+    // Signed rotation from the first frame to the second about the plane.
+    let phi = (x1.cross(&x2)).dot(&n).atan2(x1.dot(&x2));
+    // The second window in first-frame angles.
+    let w2 = (r2.0 + phi, r2.1 + phi);
+    let tau = std::f64::consts::TAU;
+    let mut out = Vec::new();
+    for shift in [-tau, 0.0, tau] {
+        let (a2, b2) = (w2.0 + shift, w2.1 + shift);
+        let lo = r1.0.max(a2);
+        let hi = r1.1.min(b2);
+        if hi - lo <= 0.0 {
+            continue;
+        }
+        if c1.radius() * (hi - lo) <= tol {
+            // A touching piece: left to the point arms (which drop it at
+            // the endpoint tolerance).
+            continue;
+        }
+        // Map the piece back to the second circle's parameters.
+        let Some(ta) = angle_into_range(lo - phi, r2) else {
+            continue;
+        };
+        let Some(tb) = angle_into_range(hi - phi, r2) else {
+            continue;
+        };
+        out.push(CommonPrt {
+            kind: PrtKind::Ride,
+            r1: (lo, hi),
+            r2: (ta, tb),
+            t1: 0.5 * (lo + hi),
+            t2: 0.5 * (ta + tb),
+            mix_line_range: None,
+        });
+    }
+    out.sort_by(|a, b| a.r1.partial_cmp(&b.r1).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Edge/edge phase helpers
+// ---------------------------------------------------------------------------
+
+/// The point-arm of the edge/edge phase (the reference's vertex branch):
+/// the endpoint tolerance arms, the forced vertex/edge passes, the fused
+/// vertex candidate, and the duplicate screen. Appends the contact and
+/// the candidate when kept.
+#[allow(clippy::too_many_arguments)]
+fn vertex_arm(
+    table: &mut SplitTable,
+    s1: SegmentId,
+    s2: SegmentId,
+    e1: RowId,
+    e2: RowId,
+    part: &CommonPrt,
+    modified: &mut BTreeSet<RowId>,
+    cpbs: &mut Vec<Cpb>,
+    contact_index: usize,
+    fuzzy: f64,
+) -> bool {
+    let Some(win1) = segment_window(table, s1) else {
+        return false;
+    };
+    let Some(win2) = segment_window(table, s2) else {
+        return false;
+    };
+    if !win1.splittable || !win2.splittable {
+        return false;
+    }
+    let t1 = part.t1;
+    let t2 = part.t2;
+    let tol = CONFUSION;
+    let cr1 = part.r1;
+    let cr2 = part.r2;
+    let r11 = (win1.range.0, win1.shrunk.0);
+    let r12 = (win1.shrunk.1, win1.range.1);
+    let r21 = (win2.range.0, win2.shrunk.0);
+    let r22 = (win2.shrunk.1, win2.range.1);
+    let mut on = [
+        on_pave(t1, r11, tol) || on_pave(r11.0, cr1, tol),
+        on_pave(t1, r12, tol) || on_pave(r12.1, cr1, tol),
+        on_pave(t2, r21, tol) || on_pave(r21.0, cr2, tol),
+        on_pave(t2, r22, tol) || on_pave(r22.1, cr2, tol),
+    ];
+    let (n0, n1v, n2v, n3) = {
+        let seg = table.segment(s1);
+        let seg2 = table.segment(s2);
+        (
+            seg.first.vertex,
+            seg.last.vertex,
+            seg2.first.vertex,
+            seg2.last.vertex,
+        )
+    };
+    if (on[0] && on[2]) || (on[0] && on[3]) || (on[1] && on[2]) || (on[1] && on[3]) {
+        // The crossing sits at both edges' endpoints: a touching.
+        return false;
+    }
+    let endpoints = [n0, n1v, n2v, n3];
+    let mut is_v_exists = false;
+    for j in 0..4 {
+        if !on[j] {
+            continue;
+        }
+        let other = if j < 2 { s2 } else { s1 };
+        on[j] = force_interf_ve(table, endpoints[j], other, modified, fuzzy);
+        if on[j] {
+            is_v_exists = true;
+        }
+    }
+    // The candidate vertex: midpoint of the two curve points.
+    let (Some(curve1), Some(curve2)) = (table.edge_curve(e1), table.edge_curve(e2)) else {
+        return false;
+    };
+    let (Ok(p1), Ok(p2)) = (curve1.point(t1), curve2.point(t2)) else {
+        return false;
+    };
+    let pnew = Point3::from((p1.coords + p2.coords) * 0.5);
+    let mut tol_new = table.tolerance_of(e1).max(table.tolerance_of(e2)) + 0.5 * pdist(p1, p2);
+    if is_v_exists {
+        if pdist(p1, p2) > INTERSECTION {
+            return false;
+        }
+        for j in 0..4 {
+            if !on[j] {
+                continue;
+            }
+            let v = endpoints[j];
+            let dist = pdist(table.vertex_point(v), pnew);
+            update_vertex(table, v, dist);
+        }
+    }
+    // The analytical mix bump: a line against a circle takes half the
+    // line side's crossing window.
+    if let Some(lr) = part.mix_line_range {
+        tol_new = tol_new.max(0.5 * (lr.1 - lr.0));
+    }
+    // Duplicate screen: a candidate sitting on the other segment's
+    // endpoint vertices is not a new crossing.
+    let mut dup = false;
+    for &v in &[n2v, n3] {
+        let a = v.0 == n0.0 || v.0 == n1v.0;
+        if !a {
+            continue;
+        }
+        let px = table.vertex_point(v);
+        let dtol = tol_new + table.tolerance_of(v);
+        if pdist_sq(pnew, px) < 100.0 * dtol * dtol {
+            dup = true;
+            break;
+        }
+    }
+    if dup {
+        return false;
+    }
+    table.contacts_ee_mut().push(ContactEe {
+        e1,
+        e2,
+        point: pnew,
+        param1: t1,
+        param2: t2,
+        new_vertex: None,
+    });
+    table.add_interference(e1, e2);
+    cpbs.push(Cpb {
+        point: pnew,
+        tolerance: tol_new,
+        s1,
+        s2,
+        contact: contact_index,
+    });
+    true
+}
+
+/// The endpoint tolerance arm: inside the range, or within `tol` of
+/// either end.
+fn on_pave(t: f64, r: (f64, f64), tol: f64) -> bool {
+    (t >= r.0 && t <= r.1) || (t - r.0).abs() <= tol || (t - r.1).abs() <= tol
+}
+
+/// Creates the common groups of the riding segment pairs (connected
+/// components over the pair links, smallest original edge first; the
+/// group tolerance arrives with the tolerance events, slice 3).
+fn perform_common_blocks(table: &mut SplitTable, links: &BTreeMap<SegmentId, BTreeSet<SegmentId>>) {
+    if links.is_empty() {
+        return;
+    }
+    let mut visited: BTreeSet<SegmentId> = BTreeSet::new();
+    for &k in links.keys() {
+        if visited.contains(&k) {
+            continue;
+        }
+        let mut members: Vec<SegmentId> = Vec::new();
+        let mut queue = vec![k];
+        while let Some(cur) = queue.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            members.push(cur);
+            if let Some(nexts) = links.get(&cur) {
+                for &n in nexts {
+                    if !visited.contains(&n) {
+                        queue.push(n);
+                    }
+                }
+            }
+        }
+        if members.len() < 2 {
+            continue;
+        }
+        let mut gid = None;
+        for m in members {
+            gid = Some(table.add_group_member(gid, m));
+        }
+    }
+}
+
+/// Fuses the crossing-vertex candidates into rows (the reference's
+/// new-vertex pass): tolerance-sum clustering, one row per chain, the
+/// contacts back-filled, and the cuts landed through the VE pass with
+/// records off.
+fn perform_new_vertices(table: &mut SplitTable, cpbs: &mut [Cpb], fuzzy: f64) {
+    if cpbs.is_empty() {
+        return;
+    }
+    // Cluster candidates whose spheres interfere.
+    let mut links: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for i in 0..cpbs.len() {
+        for j in i + 1..cpbs.len() {
+            let sum = cpbs[i].tolerance + cpbs[j].tolerance + fuzzy;
+            if pdist_sq(cpbs[i].point, cpbs[j].point) < sum * sum {
+                links.entry(i).or_default().insert(j);
+                links.entry(j).or_default().insert(i);
+            }
+        }
+    }
+    let mut chain_of: Vec<Option<usize>> = vec![None; cpbs.len()];
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+    let mut visited: BTreeSet<usize> = BTreeSet::new();
+    for i in 0..cpbs.len() {
+        if visited.contains(&i) {
+            continue;
+        }
+        let mut chain = vec![i];
+        let mut queue = vec![i];
+        while let Some(cur) = queue.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(nexts) = links.get(&cur) {
+                for &n in nexts {
+                    if !visited.contains(&n) {
+                        chain.push(n);
+                        queue.push(n);
+                    }
+                }
+            }
+        }
+        chain.sort();
+        for &m in &chain {
+            chain_of[m] = Some(chains.len());
+        }
+        chains.push(chain);
+    }
+    // One row per chain; contacts back-filled.
+    let mut row_of: Vec<Option<RowId>> = vec![None; cpbs.len()];
+    for chain in &chains {
+        let spheres: Vec<(Point3<f64>, f64)> = chain
+            .iter()
+            .map(|&i| (cpbs[i].point, cpbs[i].tolerance))
+            .collect();
+        let (p, tol) = bounding_vertex(&spheres);
+        let row = table.push_vertex(p, tol);
+        for &i in chain {
+            row_of[i] = Some(row);
+            let contact = cpbs[i].contact;
+            table.contacts_ee_mut()[contact].new_vertex = Some(row);
+        }
+    }
+    // Segment-to-vertices map for the cut pass.
+    let mut targets: BTreeMap<SegmentId, Vec<RowId>> = BTreeMap::new();
+    for (i, cpb) in cpbs.iter().enumerate() {
+        let Some(row) = row_of[i] else {
+            continue;
+        };
+        targets.entry(cpb.s1).or_default().push(row);
+        if cpb.s2 != cpb.s1 {
+            targets.entry(cpb.s2).or_default().push(row);
+        }
+    }
+    // The cut pass splits as it goes (the reference's intersect-VE tail).
+    let modified = intersect_ve(table, &targets, false, fuzzy);
+    if !modified.is_empty() {
+        split_pave_blocks(table, &modified, false, fuzzy);
+    }
+}

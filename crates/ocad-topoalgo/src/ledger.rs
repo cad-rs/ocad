@@ -67,11 +67,13 @@ pub struct Bounds {
 }
 
 impl Bounds {
-    /// The void box (no extent); unions treat it as identity.
+    /// The void box (no extent); unions treat it as identity. The corners
+    /// sit at the infinities so any first point overwrites them whole.
     pub fn void() -> Self {
+        let inf = f64::INFINITY;
         Bounds {
-            min: Point3::origin(),
-            max: Point3::origin(),
+            min: Point3::new(inf, inf, inf),
+            max: Point3::new(-inf, -inf, -inf),
             gap: 0.0,
         }
     }
@@ -133,6 +135,13 @@ pub struct ShapeRow {
     pub source: u32,
     /// Bounding box with tolerance gap.
     pub bounds: Bounds,
+    /// The entity's own tolerance (the bound geometry's tolerance; vertices
+    /// start at the table-level vertex tolerance and grow in place through
+    /// the phase bodies).
+    pub tolerance: f64,
+    /// The edge's bound curve (edges only; the phases evaluate it
+    /// directly, mirroring rows carrying their shapes).
+    pub curve: Option<Curve3>,
     /// Flattened sub-shape rows: face rows list edges and vertices (not
     /// loops); shell and solid rows list faces and edges (skipping the
     /// level between) — the reference's flatten rule.
@@ -594,7 +603,13 @@ impl SplitTable {
         for vi in 0..topo.len_vertices() {
             let p = body.point(VertexId(vi as u32))?;
             let bounds = Bounds::around_point(p, self.tolerance.vertex + t);
-            let row = self.push_row(RowKind::Vertex, operand, vi as u32, bounds);
+            let row = self.push_row(
+                RowKind::Vertex,
+                operand,
+                vi as u32,
+                bounds,
+                self.tolerance.vertex,
+            );
             self.lookup[operand as usize].vertex.push(row);
         }
         // Edges: curve extent box union the vertex boxes, then the
@@ -614,8 +629,9 @@ impl SplitTable {
                 sub_rows.push(vr);
             }
             bounds.set_gap(bounds.gap + t);
-            let row = self.push_row(RowKind::Edge, operand, ei as u32, bounds);
+            let row = self.push_row(RowKind::Edge, operand, ei as u32, bounds, geo.tolerance);
             let r = &mut self.rows[row.0 as usize];
+            r.curve = Some(geo.curve.clone());
             r.sub_rows = sub_rows;
             r.edge_range = Some(geo.range);
             if geo.degenerated {
@@ -640,7 +656,7 @@ impl SplitTable {
                 }
             }
             bounds.set_gap(geo.tolerance + t);
-            let row = self.push_row(RowKind::Face, operand, fi as u32, bounds);
+            let row = self.push_row(RowKind::Face, operand, fi as u32, bounds, geo.tolerance);
             self.rows[row.0 as usize].sub_rows = flat.into_iter().map(RowId).collect();
             let sub_rows = self.rows[row.0 as usize].sub_rows.clone();
             for erow in sub_rows {
@@ -665,7 +681,7 @@ impl SplitTable {
                 }
             }
             bounds.set_gap(tol + t);
-            let row = self.push_row(RowKind::Shell, operand, si as u32, bounds);
+            let row = self.push_row(RowKind::Shell, operand, si as u32, bounds, tol);
             self.rows[row.0 as usize].sub_rows = flat.into_iter().map(RowId).collect();
             self.lookup[operand as usize].shell.push(row);
         }
@@ -684,20 +700,29 @@ impl SplitTable {
                     flat.insert(sr.0);
                 }
             }
-            let row = self.push_row(RowKind::Solid, operand, soi as u32, bounds);
+            let row = self.push_row(RowKind::Solid, operand, soi as u32, bounds, 0.0);
             self.rows[row.0 as usize].sub_rows = flat.into_iter().map(RowId).collect();
             self.lookup[operand as usize].solid.push(row);
         }
         Ok(())
     }
 
-    fn push_row(&mut self, kind: RowKind, operand: u8, source: u32, bounds: Bounds) -> RowId {
+    fn push_row(
+        &mut self,
+        kind: RowKind,
+        operand: u8,
+        source: u32,
+        bounds: Bounds,
+        tolerance: f64,
+    ) -> RowId {
         let id = RowId(self.rows.len() as u32);
         self.rows.push(ShapeRow {
             kind,
             operand,
             source,
             bounds,
+            tolerance,
+            curve: None,
             sub_rows: Vec::new(),
             edge_range: None,
             segments_slot: None,
@@ -793,6 +818,30 @@ impl SplitTable {
         self.rows[row.0 as usize].bounds
     }
 
+    /// The row's own tolerance.
+    pub fn tolerance_of(&self, row: RowId) -> f64 {
+        self.rows[row.0 as usize].tolerance
+    }
+
+    /// The vertex row's position.
+    pub fn vertex_point(&self, row: RowId) -> Point3<f64> {
+        self.rows[row.0 as usize].bounds.min
+    }
+
+    /// The edge row's bound curve.
+    pub fn edge_curve(&self, row: RowId) -> Option<&Curve3> {
+        self.rows[row.0 as usize].curve.as_ref()
+    }
+
+    /// Whether `row` interferes with any sub-shape of `other`'s row (the
+    /// any-shape rule the phase skips key on).
+    pub fn interfered_shape_subshapes(&self, row: RowId, other: RowId) -> bool {
+        self.rows[other.0 as usize]
+            .sub_rows
+            .iter()
+            .any(|&sub| self.has_interference(row, sub))
+    }
+
     // -- segments --------------------------------------------------------
 
     /// The segment pool of an edge row, initializing it on first access.
@@ -812,7 +861,13 @@ impl SplitTable {
         let Some((t0, t1)) = edge_range else {
             return;
         };
-        let seg = match sub_rows.as_slice() {
+        // Cut vertices resolve through the same-surface chain (the fused
+        // rows are the segments' shared identity).
+        let resolved: Vec<RowId> = sub_rows
+            .iter()
+            .map(|&v| self.resolve_same_surface(v))
+            .collect();
+        let seg = match resolved.as_slice() {
             [v] => EdgeSegment::new(
                 Some(edge),
                 edge,
@@ -912,6 +967,21 @@ impl SplitTable {
             }
         };
         self.pools[slot].push(id);
+    }
+
+    /// Replaces an edge row's pool contents (the split pass rewrites the
+    /// pool as pending segments are consumed and their pieces appended).
+    pub fn pool_replace(&mut self, edge: RowId, ids: Vec<SegmentId>) {
+        let slot = match self.rows[edge.0 as usize].segments_slot {
+            Some(slot) => slot,
+            None => {
+                let slot = self.pools.len();
+                self.pools.push(Vec::new());
+                self.rows[edge.0 as usize].segments_slot = Some(slot);
+                slot
+            }
+        };
+        self.pools[slot] = ids;
     }
 
     /// Total segment count over all pools (the reference's nPB).
@@ -1158,20 +1228,21 @@ impl SplitTable {
 
     // -- new rows --------------------------------------------------------
 
-    /// Appends a new vertex row (point with the table-level tolerance);
-    /// the row lands past [`Self::nb_source`].
-    pub fn push_vertex(&mut self, p: Point3<f64>) -> RowId {
-        let bounds = Bounds::around_point(p, self.tolerance.vertex + 1.0e-7);
-        let id = self.push_row(RowKind::Vertex, u8::MAX, u32::MAX, bounds);
+    /// Appends a new vertex row at `p` with tolerance `tolerance`; the row
+    /// lands past [`Self::nb_source`].
+    pub fn push_vertex(&mut self, p: Point3<f64>, tolerance: f64) -> RowId {
+        let bounds = Bounds::around_point(p, tolerance + 1.0e-7);
+        let id = self.push_row(RowKind::Vertex, u8::MAX, u32::MAX, bounds, tolerance);
         self.vertex_edges.push(Vec::new());
         id
     }
 
-    /// Moves a vertex row onto `p` (the fused position of a unified
-    /// vertex) and rebuilds its bounds.
-    pub fn set_vertex_point(&mut self, row: RowId, p: Point3<f64>) {
+    /// Moves a vertex row onto `p` with tolerance `tolerance` (the fused
+    /// position of a unified vertex) and rebuilds its bounds.
+    pub fn set_vertex_point(&mut self, row: RowId, p: Point3<f64>, tolerance: f64) {
         if let Some(r) = self.rows.get_mut(row.0 as usize) {
-            r.bounds = Bounds::around_point(p, self.tolerance.vertex + 1.0e-7);
+            r.bounds = Bounds::around_point(p, tolerance + 1.0e-7);
+            r.tolerance = r.tolerance.max(tolerance);
         }
     }
 
@@ -1183,33 +1254,82 @@ impl SplitTable {
             return false;
         };
         let p = r.bounds.min;
-        let grew = new_tolerance > self.tolerance.vertex;
+        let grew = new_tolerance > r.tolerance;
         if grew {
+            r.tolerance = new_tolerance;
             r.bounds = Bounds::around_point(p, new_tolerance + 1.0e-7);
-            self.tolerance.vertex = self.tolerance.vertex.max(new_tolerance);
         }
         grew
     }
 }
 
-/// A conservative extent box of a bounded curve: uniform samples plus the
-/// half-chord margin of the largest sample gap (slice-1 approximation;
-/// exact per-type boxes land with the pair-scan slice, §27.7 slice 2).
-fn curve_extent_box(curve: &Curve3, range: (f64, f64)) -> Result<Bounds, LedgerError> {
-    const SAMPLES: usize = 32;
+/// The extent box of a bounded curve on its window: exact for lines
+/// (endpoints) and circles (endpoints + arc extremes); sampled for the
+/// later carriers (a conservative margin rides on the gap there).
+pub(crate) fn curve_extent_box(curve: &Curve3, range: (f64, f64)) -> Result<Bounds, LedgerError> {
     let mut bounds = Bounds::void();
-    let mut max_chord = 0.0f64;
-    let mut prev = curve.point(range.0).map_err(|_| LedgerError::Evaluation)?;
-    bounds.add_point(prev);
-    for i in 1..=SAMPLES {
-        let t = range.0 + (range.1 - range.0) * (i as f64) / SAMPLES as f64;
+    for t in [range.0, range.1] {
         let p = curve.point(t).map_err(|_| LedgerError::Evaluation)?;
         bounds.add_point(p);
-        max_chord = max_chord.max((p - prev).norm() * 0.5);
-        prev = p;
     }
-    bounds.set_gap(max_chord);
+    if matches!(curve, Curve3::Circle(_)) {
+        for t in arc_extreme_parameters(curve, range) {
+            bounds.add_point(curve.point(t).map_err(|_| LedgerError::Evaluation)?);
+        }
+        return Ok(bounds);
+    }
+    if !matches!(curve, Curve3::Line(_)) {
+        // Non-analytic carriers: uniform samples plus the half-chord
+        // margin of the largest sample gap.
+        let mut max_chord = 0.0f64;
+        let mut prev = curve.point(range.0).map_err(|_| LedgerError::Evaluation)?;
+        for i in 1..=SAMPLE_STEPS {
+            let t = range.0 + (range.1 - range.0) * (i as f64) / SAMPLE_STEPS as f64;
+            let p = curve.point(t).map_err(|_| LedgerError::Evaluation)?;
+            bounds.add_point(p);
+            max_chord = max_chord.max((p - prev).norm() * 0.5);
+            prev = p;
+        }
+        bounds.set_gap(max_chord);
+    }
     Ok(bounds)
+}
+
+const SAMPLE_STEPS: usize = 32;
+
+/// The parameters inside `range` where a circular arc reaches the world
+/// coordinate extremes: per world axis, the angles where the in-plane
+/// projection of the axis peaks (each tested across the wrap).
+fn arc_extreme_parameters(curve: &Curve3, range: (f64, f64)) -> Vec<f64> {
+    let Curve3::Circle(c) = curve else {
+        return Vec::new();
+    };
+    let x = c.x_dir();
+    let y = c.y_dir();
+    let mut out = Vec::new();
+    for axis in [
+        nalgebra::Vector3::new(1.0, 0.0, 0.0),
+        nalgebra::Vector3::new(0.0, 1.0, 0.0),
+        nalgebra::Vector3::new(0.0, 0.0, 1.0),
+    ] {
+        let (xa, ya) = (x.dot(&axis), y.dot(&axis));
+        if xa.hypot(ya) < 1e-12 {
+            continue;
+        }
+        let base = ya.atan2(xa);
+        for k in 0..2u32 {
+            let t = base + k as f64 * std::f64::consts::PI;
+            for offset in [0.0, std::f64::consts::TAU, -std::f64::consts::TAU] {
+                let cand = t + offset;
+                if cand >= range.0 && cand <= range.1 {
+                    out.push(cand);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    out.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+    out
 }
 
 #[cfg(test)]
@@ -1561,9 +1681,9 @@ mod tests {
         let mut table = load_two(&a, &b);
         let f0 = table.face_row(0, ocad_topo::FaceId(0));
         assert!(!table.add_same_surface(f0, f0), "self link rejected");
-        let nv = table.push_vertex(ORIGIN);
+        let nv = table.push_vertex(ORIGIN, 1.0e-9);
         assert!(table.add_same_surface(f0, nv));
-        let nv2 = table.push_vertex(ORIGIN);
+        let nv2 = table.push_vertex(ORIGIN, 1.0e-9);
         assert!(table.add_same_surface(nv, nv2));
         assert_eq!(table.resolve_same_surface(f0), nv2);
         assert_eq!(table.resolve_same_surface(nv2), nv2);

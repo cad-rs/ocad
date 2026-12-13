@@ -1995,7 +1995,11 @@ fn apply_xforms(body: Body, xforms: &[Xf]) -> Body {
 // ---------------------------------------------------------------------------
 
 /// Phases with landed bodies (§27.7); the gate grows slice by slice.
-const COVERED: &[Phase] = &[Phase::Init];
+const COVERED: &[Phase] = &[Phase::Init, Phase::Prepare, Phase::Vv, Phase::Ve, Phase::Ee];
+
+/// The stages whose counts are geometry-blind: table load and the
+/// counts-blind pcurve stub. The spline-pattern cases compare here only.
+const GEOMETRY_BLIND: &[Phase] = &[Phase::Init, Phase::Prepare];
 
 fn ref_stage_ds(doc: &serde_json::Value, id: &str, label: &str) -> Option<serde_json::Value> {
     let pats = doc["patterns"].as_array()?;
@@ -2115,8 +2119,13 @@ fn staged_cases_match_the_reference_at_covered_stages() {
         .unwrap();
         let report = engine.run().unwrap();
         let mut case_diffs = Vec::new();
+        // Spline-pattern cases carry nurbsconvert reference truth: the
+        // analytic fixtures compare only at the geometry-blind stages;
+        // the tolerance-sensitive stages stay pending until spline
+        // support lands (§27.9 whitelist grows per slice).
+        let gate = if pat.spline { GEOMETRY_BLIND } else { COVERED };
         for (phase, summary) in &report.summaries {
-            if !COVERED.contains(phase) {
+            if !gate.contains(phase) {
                 continue;
             }
             let Some(reference) = ref_stage_ds(&doc, pat.id, phase.stage_label()) else {
@@ -2127,7 +2136,11 @@ fn staged_cases_match_the_reference_at_covered_stages() {
         }
         if case_diffs.is_empty() {
             aligned += 1;
-            let spline_note = if pat.spline { " (spline)" } else { "" };
+            let spline_note = if pat.spline {
+                " (spline: geometry-blind stages)"
+            } else {
+                ""
+            };
             println!("{:6} ALIGNED at covered stages{spline_note}", pat.id);
         } else {
             println!("{:6} DIFF {}", pat.id, case_diffs.join("; "));
