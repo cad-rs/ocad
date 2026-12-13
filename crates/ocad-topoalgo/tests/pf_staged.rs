@@ -1692,6 +1692,7 @@ fn entity_row(pat: &P, op: usize, ord: usize, slot: u8) -> ocad_topoalgo::RowId 
 #[allow(clippy::too_many_arguments)]
 fn compare_expect(
     pat: &P,
+    stage: &str,
     engine: &SplitEngine,
     summary: &ocad_topoalgo::PhaseSummary,
     se: &pf_stage_expect::StageExpect,
@@ -1784,7 +1785,8 @@ fn compare_expect(
         let want = [pb_in, pb_on, v_in, v_on];
         if got != want {
             println!(
-                "  KNOWN f{op}.{ord} books ours {got:?} vs ref pbIn={pb_in} pbOn={pb_on} nVIn={v_in} nVOn={v_on}"
+                "  KNOWN {} {} f{op}.{ord} books ours {got:?} vs ref pbIn={pb_in} pbOn={pb_on} nVIn={v_in} nVOn={v_on}",
+                pat.id, stage
             );
         }
     }
@@ -1944,7 +1946,14 @@ fn staged_cases_match_the_reference_at_covered_stages() {
                 }
                 continue;
             }
-            compare_expect(pat, &engine, summary, se, &mut case_diffs);
+            compare_expect(
+                pat,
+                phase.stage_label(),
+                &engine,
+                summary,
+                se,
+                &mut case_diffs,
+            );
         }
         if case_diffs.is_empty() {
             aligned += 1;

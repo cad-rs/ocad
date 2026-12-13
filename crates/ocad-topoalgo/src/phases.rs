@@ -983,9 +983,12 @@ fn phase_vf(engine: &mut crate::engine::SplitEngine) {
 }
 
 /// The EE-fused vertices' forced pass against the faces (the reference's
-/// TreatVerticesEE): the pairs are box-driven, the test is the same
-/// compute-VF, no tolerance growth — the contacts and the IN bookkeeping
-/// only.
+/// TreatVerticesEE): a box-driven sub-iteration over every source face
+/// and every fused vertex (new rows included, no operand filter); the
+/// face book exists before the ON gate (the reference's ChangeFaceInfo
+/// per pair), and only a vertex not already ON the face reaches the
+/// compute-VF — no tolerance growth, the contacts and the IN
+/// bookkeeping only.
 fn treat_vertices_ee(engine: &mut crate::engine::SplitEngine, fuzzy: f64) {
     let mut news: Vec<RowId> = engine
         .table
@@ -1003,16 +1006,29 @@ fn treat_vertices_ee(engine: &mut crate::engine::SplitEngine, fuzzy: f64) {
         .filter(|&r| engine.table.row(r).kind == RowKind::Face)
         .collect();
     for nv in news {
-        let tol_v = engine.table.tolerance_of(nv);
-        let point = engine.table.vertex_point(nv);
         for f in &face_rows {
-            let tol_f = engine.table.tolerance_of(*f);
-            let Some((u, v, _)) = compute_vf(engine, *f, point, tol_v, tol_f, fuzzy) else {
+            if !pairscan::interfere(&engine.table, nv, *f) {
                 continue;
-            };
+            }
+            // The book exists before the ON gate (the reference's
+            // ChangeFaceInfo per candidate pair).
+            engine.table.sides_mut(*f);
+            if engine
+                .table
+                .sides_of(*f)
+                .is_some_and(|s| s.vertices_on.contains(&nv))
+            {
+                continue;
+            }
             if engine.table.has_interference(nv, *f) {
                 continue;
             }
+            let tol_v = engine.table.tolerance_of(nv);
+            let tol_f = engine.table.tolerance_of(*f);
+            let point = engine.table.vertex_point(nv);
+            let Some((u, v, _)) = compute_vf(engine, *f, point, tol_v, tol_f, fuzzy) else {
+                continue;
+            };
             engine.table.contacts_vf_mut().push(ContactVf {
                 vertex: nv,
                 face: *f,
@@ -1986,24 +2002,10 @@ fn in_domain_tol(
 }
 
 /// Rebuilds the IN bookkeeping of the touched faces from the contacts
-/// (the reference's UpdateFaceInfoIn).
+/// (the reference's UpdateFaceInfoIn). The ON side is untouched: it
+/// keeps the creation-time snapshot until the face/face refresh.
 fn rebuild_face_info_in(engine: &mut crate::engine::SplitEngine, faces: &BTreeSet<RowId>) {
     for &f in faces {
-        // Recompute the ON side from the boundary, then the IN side from
-        // the contacts.
-        let mut on: Vec<SegmentId> = Vec::new();
-        let mut on_v: Vec<RowId> = Vec::new();
-        let sub = engine.table.row(f).sub_rows.clone();
-        for r in sub {
-            if engine.table.row(r).kind == RowKind::Edge {
-                for &sid in engine.table.segments_of(r) {
-                    let seg = engine.table.segment(sid);
-                    on_v.push(seg.first.vertex);
-                    on_v.push(seg.last.vertex);
-                    on.push(engine.table.real_segment(sid));
-                }
-            }
-        }
         // Collect the IN members from the contacts first, then write.
         let mut in_v: Vec<RowId> = Vec::new();
         let mut in_b: Vec<SegmentId> = Vec::new();
@@ -2032,13 +2034,7 @@ fn rebuild_face_info_in(engine: &mut crate::engine::SplitEngine, faces: &BTreeSe
             }
         }
         let sides = engine.table.sides_mut(f);
-        sides.clear_on_in();
-        for v in on_v {
-            sides.vertices_on.insert(v);
-        }
-        for sid in on {
-            sides.blocks_on.insert(sid);
-        }
+        sides.clear_in();
         for v in in_v {
             sides.vertices_in.insert(v);
         }

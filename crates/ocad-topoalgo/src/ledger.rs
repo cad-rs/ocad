@@ -374,13 +374,12 @@ pub struct FaceSides {
 }
 
 impl FaceSides {
-    /// Clears only the IN and ON members (SC survives — the reference's
-    /// clear rule).
-    pub fn clear_on_in(&mut self) {
+    /// Clears only the IN members (SC survives — the reference's clear
+    /// rule). The ON side keeps its creation-time snapshot until the
+    /// face/face refresh rebuilds it; the edge/face phase never touches it.
+    pub fn clear_in(&mut self) {
         self.blocks_in.clear();
         self.vertices_in.clear();
-        self.blocks_on.clear();
-        self.vertices_on.clear();
     }
 }
 

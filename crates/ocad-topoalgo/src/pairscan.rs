@@ -28,6 +28,12 @@ fn boxes_interfere(table: &SplitTable, a: RowId, b: RowId) -> bool {
         && axis_overlap(ba.min.z, ba.max.z, ba.gap, bb.min.z, bb.max.z, bb.gap)
 }
 
+/// The box-interference test for one row pair, usable outside the source
+/// sweep (the sub-iteration passes mix source faces with new rows).
+pub(crate) fn interfere(table: &SplitTable, a: RowId, b: RowId) -> bool {
+    boxes_interfere(table, a, b)
+}
+
 /// Whether either row is registered as a sub-shape of the other (the
 /// parent/own-sub-shape filter of the reference scan).
 fn is_subshape_pair(table: &SplitTable, a: RowId, b: RowId) -> bool {
