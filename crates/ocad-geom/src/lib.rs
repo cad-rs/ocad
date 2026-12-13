@@ -9,6 +9,7 @@ pub mod analytic;
 pub mod bspl_ops;
 pub mod conics;
 pub mod convert_curve;
+pub mod convert_surface;
 pub mod curves2d;
 pub mod error;
 pub mod interpolate;

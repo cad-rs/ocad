@@ -1003,8 +1003,14 @@ impl BSplineSurface {
             let cells = &self.controls[j * self.n_u..(j + 1) * self.n_u];
             row.push(homogeneous_at(self.degree_u, &self.knots_u, cells, u, ku));
         }
+        // The row entries are already in homogeneous form (the u collapse
+        // lifted them): a plain basis sum, no further lift.
         let kv = span(&self.knots_v, self.n_v, self.degree_v, v);
-        let h = homogeneous_at(self.degree_v, &self.knots_v, &row, v, kv);
+        let values = basis_funs(self.degree_v, &self.knots_v, v, kv);
+        let mut h = Vector4::zeros();
+        for (offset, &b) in values.iter().enumerate() {
+            h += b * row[kv - self.degree_v + offset];
+        }
         Ok(Point3::new(h.x / h.w, h.y / h.w, h.z / h.w))
     }
 
@@ -1700,6 +1706,48 @@ mod tests {
         let p = s.point(0.5, 0.5).unwrap();
         let distance = (p - Point3::new(1.0, 1.0, 0.5)).norm();
         assert!(distance < 1e-12, "{p:?}");
+    }
+
+    /// The tensor collapse of a surface with varying weights per BOTH
+    /// directions: the second direction blends already-homogeneous row
+    /// entries, so a plane of varying-weight poles keeps its constant
+    /// coordinate exactly (a re-lift there would square the row weights
+    /// and bend the plane).
+    #[test]
+    fn rational_surface_keeps_the_second_direction_exact() {
+        // weights[row j][column i], varying in both directions
+        let weights = [[1.0, 1.0], [2.0, 3.0]];
+        let mut controls = Vec::new();
+        for (j, row) in weights.iter().enumerate() {
+            for (i, &w) in row.iter().enumerate() {
+                controls.push(Vector4::new(i as f64, j as f64, 5.0, w));
+            }
+        }
+        let s = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        for k in 1..10 {
+            for m in 1..10 {
+                let (u, v) = (k as f64 / 10.0, m as f64 / 10.0);
+                let p = s.point(u, v).unwrap();
+                assert!(
+                    (p.z - 5.0).abs() < 1.0e-12,
+                    "({u},{v}): z drifted to {}",
+                    p.z
+                );
+                // Closed form of this very weight matrix.
+                let den = (1.0 - u) * ((1.0 - v) + 2.0 * v) + u * ((1.0 - v) + 3.0 * v);
+                let want_x = u * ((1.0 - v) + 3.0 * v) / den;
+                let want_y = v * (2.0 * (1.0 - u) + 3.0 * u) / den;
+                assert!((p.x - want_x).abs() < 1.0e-12, "({u},{v}): x {p:?}");
+                assert!((p.y - want_y).abs() < 1.0e-12, "({u},{v}): y {p:?}");
+            }
+        }
     }
 
     /// The iso of a tensor-product surface is exactly the pole collapse:

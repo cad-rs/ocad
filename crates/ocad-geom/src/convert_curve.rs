@@ -131,8 +131,12 @@ fn conic_arc_to_bspline(
         // Odd poles leave the curve: they sit where the tangents of the
         // neighboring even poles meet, a factor 1/cos(alpha) out along
         // the frame ray, and carry weight cos(alpha).
-        let scale = if i % 2 == 0 { 1.0 } else { 1.0 / cos_alpha };
-        let weight = if i % 2 == 0 { 1.0 } else { cos_alpha };
+        let scale = if i.is_multiple_of(2) {
+            1.0
+        } else {
+            1.0 / cos_alpha
+        };
+        let weight = if i.is_multiple_of(2) { 1.0 } else { cos_alpha };
         let p = center + x_dir * (cx * scale) + y_dir * (cy * scale);
         controls.push(Vector4::new(p.x, p.y, p.z, weight));
     }
@@ -210,7 +214,7 @@ mod tests {
         // Odd poles carry cos(alpha) with alpha = pi/3; even poles ride
         // the circle with weight one.
         for (i, c) in spline.controls().iter().enumerate() {
-            let want = if i % 2 == 0 { 1.0 } else { 0.5 };
+            let want = if i.is_multiple_of(2) { 1.0 } else { 0.5 };
             assert!((c.w - want).abs() < 1.0e-15);
         }
     }

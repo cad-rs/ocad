@@ -546,6 +546,36 @@ impl Torus {
         })
     }
 
+    /// The torus center.
+    pub fn center(&self) -> Point3<f64> {
+        self.center
+    }
+
+    /// Ring-plane direction (eccentric angle zero).
+    pub fn x_dir(&self) -> Vector3<f64> {
+        self.x_dir
+    }
+
+    /// Ring-plane direction a quarter turn along.
+    pub fn y_dir(&self) -> Vector3<f64> {
+        self.y_dir
+    }
+
+    /// The tube axis direction.
+    pub fn z_dir(&self) -> Vector3<f64> {
+        self.z_dir
+    }
+
+    /// Ring radius (center circle).
+    pub fn major_radius(&self) -> f64 {
+        self.major_radius
+    }
+
+    /// Tube radius.
+    pub fn minor_radius(&self) -> f64 {
+        self.minor_radius
+    }
+
     /// Position at `(u, v)` in the surface's own parameters.
     pub fn point(&self, u: f64, v: f64) -> Point3<f64> {
         let ring = self.major_radius + self.minor_radius * cos(v);
