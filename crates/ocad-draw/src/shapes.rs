@@ -36,7 +36,8 @@ fn face_body(body: &Body, face: FaceId) -> Result<Body, String> {
                 .map_err(|e| e.to_string())?;
             continue;
         }
-        b.add_edge(geometry.curve, geometry.range, start, end, &t())
+        // External-data convention: store the window as read.
+        b.add_edge_unchecked(geometry.curve, geometry.range, start, end, t().linear)
             .map_err(|e| e.to_string())?;
     }
     let geometry = body.face(face).map_err(|e| e.to_string())?.clone();
@@ -105,7 +106,8 @@ fn shell_body(body: &Body, shell: ocad_topo::ShellId) -> Result<Body, String> {
                 .map_err(|e| e.to_string())?;
             continue;
         }
-        b.add_edge(geometry.curve, geometry.range, start, end, &t())
+        // External-data convention: store the window as read.
+        b.add_edge_unchecked(geometry.curve, geometry.range, start, end, t().linear)
             .map_err(|e| e.to_string())?;
     }
     let face_uses: Vec<FaceUse> = topo
@@ -306,7 +308,9 @@ pub fn mkedge(session: &mut Session, args: &[String]) -> Result<String, String> 
     let mut b = ocad_build::BodyBuilder::new();
     let start = b.add_vertex(curve.point(f).unwrap_or_default());
     let end = b.add_vertex(curve.point(l).unwrap_or_default());
-    b.add_edge(curve.clone(), (f, l), start, end, &t)
+    // External-data convention: the window is stored as given (the
+    // reference's builder accepts the file as stored).
+    b.add_edge_unchecked(curve.clone(), (f, l), start, end, t.linear)
         .map_err(|e| format!("mkedge: {e}"))?;
     session.set_shape(&name, b.build());
     Ok(String::new())
@@ -420,7 +424,16 @@ pub fn psphere(session: &mut Session, args: &[String]) -> Result<String, String>
     if args.len() < 2 || args.len() > 6 {
         return Err("psphere: need name and radius".to_string());
     }
-    let r = crate::session::real(session, &args[1])?;
+    // `psphere name [plane] R ...`: the placement-variable form carries
+    // the frame in a DRAW variable; our slice keeps the default frame
+    // and reads the radius after it.
+    let radius_slot = if args.len() >= 3 && args[1].parse::<f64>().is_err() {
+        // A variable name, not a number: the placement-variable form.
+        2
+    } else {
+        1
+    };
+    let r = crate::session::real(session, &args[radius_slot]).unwrap_or(0.0);
     if !r.is_finite() || r <= 0.0 {
         return Err("psphere: radius must be positive".to_string());
     }

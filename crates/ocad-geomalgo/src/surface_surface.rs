@@ -321,33 +321,49 @@ fn march_pair(
     // brackets a crossing.
     let (us, vs) = seed_axes(&ia, extent);
     let mut seeds: Vec<Point3<f64>> = Vec::new();
-    for &u in &us {
-        for w in vs.windows(2) {
-            let p0 = sample_point(&ia, u, w[0]);
-            let p1 = sample_point(&ia, u, w[1]);
-            let f0 = ib.value(p0);
-            let f1 = ib.value(p1);
-            if (f0 > 0.0) != (f1 > 0.0) {
-                // Bisection on the chord, then pair correction.
-                let mut lo = 0.0f64;
-                let mut hi = 1.0f64;
-                let mut pm = p0.lerp(&p1, 0.5);
-                for _ in 0..40 {
-                    let frac = lo + (hi - lo) * 0.5;
-                    pm = p0.lerp(&p1, frac);
-                    if (ib.value(pm) > 0.0) == (f0 > 0.0) {
-                        lo = frac;
-                    } else {
-                        hi = frac;
-                    }
-                }
-                let mut seed = pm;
-                if correct_pair(&ia, &ib, &mut seed)
-                    && seeds.iter().all(|s| (s - seed).norm() > extent * 1.0e-3)
-                {
-                    seeds.push(seed);
+    // Grid edges run along BOTH axes: a section that varies along u
+    // (a plane through a sphere's poles) never changes sign along v.
+    let scan_edge = |p0: Point3<f64>, p1: Point3<f64>, seeds: &mut Vec<_>| {
+        let f0 = ib.value(p0);
+        let f1 = ib.value(p1);
+        if (f0 > 0.0) != (f1 > 0.0) {
+            // Bisection on the chord, then pair correction.
+            let mut lo = 0.0f64;
+            let mut hi = 1.0f64;
+            let mut pm = p0.lerp(&p1, 0.5);
+            for _ in 0..40 {
+                let frac = lo + (hi - lo) * 0.5;
+                pm = p0.lerp(&p1, frac);
+                if (ib.value(pm) > 0.0) == (f0 > 0.0) {
+                    lo = frac;
+                } else {
+                    hi = frac;
                 }
             }
+            let mut seed = pm;
+            if correct_pair(&ia, &ib, &mut seed)
+                && seeds.iter().all(|s| (s - seed).norm() > extent * 1.0e-3)
+            {
+                seeds.push(seed);
+            }
+        }
+    };
+    for &u in &us {
+        for w in vs.windows(2) {
+            scan_edge(
+                sample_point(&ia, u, w[0]),
+                sample_point(&ia, u, w[1]),
+                &mut seeds,
+            );
+        }
+    }
+    for &v in &vs {
+        for w in us.windows(2) {
+            scan_edge(
+                sample_point(&ia, w[0], v),
+                sample_point(&ia, w[1], v),
+                &mut seeds,
+            );
         }
     }
     if seeds.is_empty() {
@@ -402,8 +418,10 @@ fn march_pair(
                 if nalgebra::Vector3::from(p - center).norm() > extent * 4.0 {
                     break; // left the work box (an open branch)
                 }
-                // Closure: near the seed after enough steps.
-                if (p - *seed).norm() < step * 0.5 && sink.len() > 8 {
+                // Closure: back within one step of the seed (the final
+                // trim below keeps only the first lap when the walk
+                // re-approaches later).
+                if sink.len() > 8 && (p - *seed).norm() < step {
                     break;
                 }
                 // Already covered by another line.
@@ -419,9 +437,28 @@ fn march_pair(
         }
         backward.reverse();
         backward.extend(forward);
-        if let Some(curve) = polyline_to_spline(&backward) {
-            lines.push(backward);
-            // stash the curve list aside: the caller shape below
+        // Hygiene: collapse near-duplicate consecutive points, then trim
+        // the retrace — the smallest index back within one step of the
+        // start ends the loop (a walked loop's points need not pass
+        // through the seed, so the in-walk check cannot be exact).
+        let mut line: Vec<Point3<f64>> = Vec::with_capacity(backward.len());
+        for p in &backward {
+            if line.last().is_none_or(|q| (q - p).norm() > step * 0.1) {
+                line.push(*p);
+            }
+        }
+        let mut close_at = None;
+        for k in 8..line.len() {
+            if (line[k] - line[0]).norm() < step {
+                close_at = Some(k);
+                break;
+            }
+        }
+        if let Some(k) = close_at {
+            line.truncate(k + 1);
+        }
+        if let Some(curve) = polyline_to_spline(&line) {
+            lines.push(line);
             let _ = curve;
         }
     }
@@ -970,6 +1007,45 @@ mod march_tests {
             let foot = line.origin() - cc1.axis() * (line.origin() - cc1.origin()).dot(&cc1.axis());
             let perp = (foot - cc1.origin()) - cc1.axis() * (foot - cc1.origin()).dot(&cc1.axis());
             assert!((perp.norm() - 76.5).abs() < 1e-6, "ruling off the wall");
+        }
+    }
+
+    /// A plane through a sphere's center cuts one great circle — the
+    /// section varies along the SEED GRID's u axis only, pinning the
+    /// both-axis scan (the bug370 configuration).
+    #[test]
+    fn center_plane_sphere_marches_one_great_circle() {
+        let pl = plane([0.0, 0.0, 0.0], Vector3::new(1.0, 0.0, 0.0));
+        let sphere = AnalyticSurface::Sphere(
+            ocad_geom::Sphere::try_new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                Vector3::new(0.0, 0.0, 1.0),
+                1.0,
+            )
+            .unwrap(),
+        );
+        let r = intersect_analytic(&pl, &sphere, &tols()).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves, got {r:?}");
+        };
+        assert_eq!(curves.len(), 1, "one great circle");
+        let ia = ImplicitOf::of(&pl).unwrap();
+        let ib = ImplicitOf::of(&sphere).unwrap();
+        let SectionCurve::Spline(spline) = &curves[0] else {
+            panic!("marched curve expected, got {curves:?}");
+        };
+        // Sample the middle band, away from the clamped interpolation
+        // ends. The residual floor belongs to the interpolation tier
+        // (64-node cubic through the marched loop, ~2e-6 on the unit
+        // sphere); the exact arms carry exact membership where it
+        // matters.
+        for k in 4..20 {
+            let t = spline.domain().0 + (spline.domain().1 - spline.domain().0) * k as f64 / 24.0;
+            let p = spline.point(t).unwrap();
+            assert!(ia.value(p).abs() < 1e-6, "plane residual {}", ia.value(p));
+            assert!(ib.value(p).abs() < 5e-6, "sphere residual {}", ib.value(p));
         }
     }
 

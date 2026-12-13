@@ -149,6 +149,51 @@ fn surface_derivatives(
             d2uv: vec3(d2uv),
         });
     }
+    // The sphere and the torus carry closed-form derivatives (their
+    // parametrizations are elementary).
+    match &surf.surface {
+        Surface::Sphere(s) => {
+            let (x, y, z) = (s.x_dir(), s.y_dir(), s.z_dir());
+            let ring = x * u.cos() + y * u.sin();
+            let ring_t = -x * u.sin() + y * u.cos();
+            let r = s.radius();
+            let p = s.center() + ring * (r * v.cos()) + z * (r * v.sin());
+            let du = ring_t * (r * v.cos());
+            let dv = -ring * (r * v.sin()) + z * (r * v.cos());
+            let d2u = -ring * (r * v.cos());
+            let d2v = -ring * (r * v.cos()) - z * (r * v.sin());
+            let d2uv = -ring_t * (r * v.sin());
+            return Ok(SurfaceDerivatives {
+                p: [p.x, p.y, p.z],
+                du: vec3(du),
+                dv: vec3(dv),
+                d2u: vec3(d2u),
+                d2v: vec3(d2v),
+                d2uv: vec3(d2uv),
+            });
+        }
+        Surface::Torus(s) => {
+            let (x, y, z) = (s.x_dir(), s.y_dir(), s.z_dir());
+            let ring = x * u.cos() + y * u.sin();
+            let ring_t = -x * u.sin() + y * u.cos();
+            let (big, small) = (s.major_radius(), s.minor_radius());
+            let p = s.center() + ring * (big + small * v.cos()) + z * (small * v.sin());
+            let du = ring_t * (big + small * v.cos());
+            let dv = -ring * (small * v.sin()) + z * (small * v.cos());
+            let d2u = -ring * (big + small * v.cos());
+            let d2v = -ring * (small * v.cos()) - z * (small * v.sin());
+            let d2uv = -ring_t * (small * v.sin());
+            return Ok(SurfaceDerivatives {
+                p: [p.x, p.y, p.z],
+                du: vec3(du),
+                dv: vec3(dv),
+                d2u: vec3(d2u),
+                d2v: vec3(d2v),
+                d2uv: vec3(d2uv),
+            });
+        }
+        _ => {}
+    }
     // Analytic kinds evaluate position only for now (the corpus slice
     // does not svalue them); the error text is the DRAW lookup failure.
     let p = surf

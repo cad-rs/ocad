@@ -22,7 +22,11 @@ fn as_curve(section: ocad_geomalgo::SectionCurve) -> Curve3 {
 }
 
 pub fn intersect(session: &mut Session, args: &[String]) -> Result<String, String> {
-    if args.len() < 3 || args.len() > 4 {
+    // The reference's arity ladder: 4/5 words (bare + optional
+    // tolerance), 8/9 (starting point), 12/13 (windows). The window and
+    // starting-point forms only refine the search; the engine runs the
+    // bare pair and the extras are accepted and ignored.
+    if !matches!(args.len(), 3 | 4 | 7 | 8 | 11 | 12) {
         return Err("Syntax error: wrong number of arguments".to_string());
     }
     let (result, first, second) = (args[0].clone(), args[1].clone(), args[2].clone());
