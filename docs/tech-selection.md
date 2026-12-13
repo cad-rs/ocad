@@ -1657,3 +1657,63 @@ domain 的锥/球墙支持。
   (P006-P014: ±1~2 条记录/±1 顶点; 球面线交 P008/P009/P014/16/17)。
   repeat_intersection/force_ee/force_ef 机构与 FF 相位、容差事件为
   下一轮主体。
+
+**切片 3 第二轮进度 (2026-12-13, ocad-topoalgo)**: 门禁接线、基元 API
+库化、两项语义修复; Ef 站逐案收口进行中 (下轮入口在段末)。
+
+- **门禁接线**: 上轮交接失实由断言暴露——`EF_WHITELIST` 分支的 gate
+  与普通分支同为六站, Ef 站从未真断言。本轮接上 `EF_COVERED`
+  (六站 + Ef); P002 绿、P005 红 (EF 6 vs 8) 即暴露旧 fixture 的
+  box2 YMin 面平面框架写错 (u,v 张成 x=const 面), 框架修正后
+  P005 8=8 绿。教训: 白名单必须真断言, 探针事实必须固化。
+- **基元构造契约 (源码 + 参考数据双钉死, prim 实现即契约)**:
+  box = 面序 [XMin,XMax,YMin,YMax,ZMin,ZMax] (GWedge::Shell 逐字),
+  顶点 DFS 序 [(0,0,h),(0,0,0),(0,d,h),(0,d,0),...H] (顶先于底,
+  x=0 列先), 12 棱序 = 两竖面线环序 (前竖/顶横/后竖/底横 ×2) +
+  y=0/y=d 各两横棱, 棱向 = 自由轴正向; 面 plane 锚点 = 各自最小角
+  点、法向 = +轴 (min 面内向 + 面反转 → 我们取外向帧 + sense 位,
+  记录分歧: 环向 flag 按我们编码取最小调整)。柱/锥 (OneAxis):
+  顶点 [顶,底] (数据钉死), 棱 [顶圆, seam, 底圆] (LateralWire 序),
+  面 [壁, 顶盖, 底盖] (Shell 序), 壁线环 [顶圆 F, seam R, 底圆 R,
+  seam F]; 球: 顶点 [北,南], 棱 [北退化, seam, 南退化], 子午窗
+  [3π/2,5π/2] 南→北。wedge/torus/顶点锥 (r2=0) 待参考案。
+- **ocad-build::prim 落地**: box/cylinder/cone/sphere 四工厂 (Result
+  型, 契约写模块头), pf_staged fixture 全部改走 prim API, 三处分叉
+  (draw 手写体/pf_staged 手写体/OCCT 真值) 收敛为一。AGENTS 规则 7
+  增 API 面例外: pub 项 doc 注释可带一处 OCCT 对应名 (对应文档,
+  非出处叙述)。
+- **线×圆切点判别式**: 双根处 disc 的浮点符号随线参数化方向摆动
+  (旧 fixture 蒙对、新参数化丢根, P017/P029 EE 6→7 差的根)。
+  修复 = 负侧接受切向容差带 4a(2r·tol+tol²), 与参数化无关。
+- **IsInRange 语义修正** (IntTools_Tools 原文): 判据 = **窗任一端
+  落入 zone±tol**, 我们曾实现为整窗含于 zone±tol → P004 端点触墙
+  (top 棱端点恰在柱面) 误入 IN 域查记 EF Point。已改。
+- **PerformEF 记录粒度 (BOPAlgo_PaveFiller_5 逐字核验)**: **每
+  CommonPrt 一条 BOPDS_InterfEF** (占位条目也计入 nEF); VERTEX 型
+  臂序 = IsInRange(5e-8, PB 原窗被收缩窗切开的两段) → 双端 pave
+  (或 line/plane 单端) + CheckFacePaves 两端命中 → 记 **EDGE 型**
+  (CPart 改型, 骑面块) + break → !splittable 弃 → 单端 pave
+  CheckFacePaves 败则 ForceInterfVF → 触碰臂 (投影距 <
+  Precision::Intersection=1e-9 → UpdateVertex+AvoidExtension,
+  不记 EF) → CheckFacePaves(aVnew, 面 ON 册) 重合弃 → 容差 =
+  max(候选, tolE, tolF) + line/plane 抬半窗 → IsPointInFace
+  IN-only → Appended + CPB; EDGE 型件直接 Appended, 两端
+  CheckFacePaves 败则只 AddInterf。VERTEX 件先经
+  ReduceIntersectionRange (以该边×面边界棱的 EE 干涉缩窗)。
+  我们 phase_ef 的臂结构与之一致。
+- **圈×平面共面判定修正**: 只看法向距 |h·n| ≤ tol; 原 h.norm()
+  条件把平移圆心 (面内位移) 误判非共面 → t=0/2π 同点双记
+  (P006/P007/P011/P012 家族)。
+- **下轮入口 (Ef 逐案收口的未决语义, 均有数据在
+  temp/wp0.5-ef-closure/{scripts/decode_ref.py,data/})**:
+  (a) 圈×盘共面件语义未闭合: P006 参考 [8,24]×2 的证据链 =
+  face24 pbIn 0→2 (两个 EDGE 型骑面段入册) 而几何上圈被 2 交点
+  分两段仅 1 段在盘内——段划分与 ReduceIntersectionRange/
+  CorrectRange 的窗语义需精读 IntTools_EdgeFace 后再定 ef.rs 的
+  runs 臂输出形态 (现 partial run→Point@mid 系近似);
+  (b) P003 ours 缺圈×盒底 [8,43] 的直接原因未定位 (闭式是否进
+  circle_plane 待打印); 多 1 条 bottom-back×底盖域外骑面 (sight
+  中点域查应杀未杀) 同待打印;
+  (c) P009/P016 球案 (handoff 指认球面 point_in_domain 退化边臂)
+  与 P008/P014 大差未动; 11 案逐案点亮即按 (a)(b)(c) 收口推进,
+  白名单随修随扩。

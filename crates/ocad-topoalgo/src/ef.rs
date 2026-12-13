@@ -345,7 +345,9 @@ fn circle_plane(
     // plane (center in the plane, normals parallel); endpoints touching
     // the plane say nothing about the carrier.
     let parallel = (circle_normal.dot(&n)).abs() > 1.0 - 1e-9;
-    if parallel && h.dot(&n).abs() <= tol && h.norm() <= tol + 1e-9 {
+    // Coplanar means the circle's own plane coincides with the face
+    // plane: the in-plane offset of the centers plays no role.
+    if parallel && h.dot(&n).abs() <= tol {
         // Coplanar: the in-domain arc runs become the parts (the
         // reference's bean ranges over the face polygon; a window wholly
         // inside rides, partial windows turn into vertex-arm material at

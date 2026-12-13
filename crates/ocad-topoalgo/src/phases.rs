@@ -1618,7 +1618,8 @@ fn coincident_circle_parts(
 /// Whether a parameter window sits inside a zone within the deciding
 /// tolerance (the reference's IsInRange containment arm).
 fn is_in_range(zone: (f64, f64), window: (f64, f64), tol: f64) -> bool {
-    window.0 >= zone.0 - tol && window.1 <= zone.1 + tol
+    let (lo, hi) = (zone.0 - tol, zone.1 + tol);
+    (window.0 >= lo && window.0 <= hi) || (window.1 >= lo && window.1 <= hi)
 }
 
 /// Vertex/face forced pass (the reference's ForceInterfVF): a projection
