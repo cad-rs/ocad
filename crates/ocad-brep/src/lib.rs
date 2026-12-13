@@ -576,12 +576,20 @@ fn rotate_about(
 /// Geometry bound to one edge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EdgeGeometry {
-    /// The carried curve.
+    /// The carried curve. A degenerated edge carries a placeholder line
+    /// over a zero range: every evaluation lands on its vertex point, and
+    /// the real parameter window (if any) lives in the face's pcurve rows
+    /// (the reference's no-3D-curve form; the optional-curve model lands
+    /// with the face-zone slice, tech-selection §27 slice 5).
     pub curve: Curve3,
     /// Valid parameter range `[t0, t1]`; a closed edge has `t0 == t1`.
     pub range: (f64, f64),
     /// Edge tolerance in model units.
     pub tolerance: f64,
+    /// Whether the edge collapses to its vertex (the reference's
+    /// degenerated pole edge: no own geometry, one vertex carrying both
+    /// ends).
+    pub degenerated: bool,
 }
 
 /// Geometry bound to one face.
@@ -680,7 +688,12 @@ impl Body {
     /// Point on an edge at parameter `t`.
     pub fn edge_point(&self, edge: EdgeId, t: f64) -> Result<Point3<f64>, BodyError> {
         let g = self.edge(edge)?;
-        g.curve.point(t)
+        // The query is about the edge, so the parameter folds into the
+        // edge's valid range (a degenerated edge's zero range pins every
+        // evaluation onto its vertex point).
+        let (t0, t1) = g.range;
+        let tc = if t1 > t0 { t.clamp(t0, t1) } else { t0 };
+        g.curve.point(tc)
     }
 
     /// Effective outward normal direction of a face at a surface point,
@@ -723,6 +736,26 @@ impl Body {
             curve,
             range,
             tolerance,
+            degenerated: false,
+        });
+        Some(id)
+    }
+
+    /// Appends one degenerated edge at `vertex`: no own geometry, the
+    /// vertex carries both ends (the reference's pole edge). The stored
+    /// curve is a placeholder line over the zero range, so every
+    /// evaluation lands on the vertex point.
+    pub fn add_degenerated_edge(&mut self, vertex: VertexId, tolerance: f64) -> Option<EdgeId> {
+        let point = self.point(vertex).ok()?;
+        let curve = Curve3::Line(
+            ocad_geom::Line3::try_new(point, nalgebra::Vector3::new(0.0, 0.0, 1.0)).ok()?,
+        );
+        let id = self.topo.add_edge(vertex, vertex)?;
+        self.edges.push(EdgeGeometry {
+            curve,
+            range: (0.0, 0.0),
+            tolerance,
+            degenerated: true,
         });
         Some(id)
     }

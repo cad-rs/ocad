@@ -1089,3 +1089,476 @@ rebuild 对多重度模型的棱计数/体积集成未通(disjoint fuse 6π vs 4
 WIP 分支(wip/wp0.6-walk-round3)上:同面域区域语义(按 PerformAreas
 机制裁)→ #7 PieceRef → #10 拆分收尾 → #11 testbed → ⑤ 12 案 →
 ⑥ align-nbshapes。
+
+## 27. 求交分割段的忠实形状规格: 分割总表与相位序 (2026-12-13, WP0.5 · PaveFiller 对齐切片 0)
+
+**目标**: 布尔求交段(ocad 管线的 intersect+split, 即参考的求交机)的结果
+全面对齐 OCCT。本节是把参考机制提炼成**可脱离源码实现的方法规格**——
+后续切片 1..6 的唯一实现输入, 同时是 5.7/原则 7 的合规证据链。
+
+**出处与抽验 (规则 6 记录)**: 读了两处源, 只读未复制:
+(1) OCCT 8.0.2 (V8_0_2, 只读): TKBO/BOPDS (DS/Pave/PaveBlock/CommonBlock/
+FaceInfo/Interf/Iterator), TKBO/BOPAlgo (PaveFiller.cxx + _1.._11,
+WireSplitter.cxx/_1/lxx, BuilderFace), TKBO/BOPTools (AlgoTools 族),
+TKTopAlgo/BRepLib (FindValidRange), IntTools (ShrunkRange 等);
+(2) rcad-pro `rcad-algo::bop` (只读, 1:1 移植, 注释逐行引 OCCT 行号)。
+两处交叉互证; 对两条最关键规则回了 OCCT 原文逐字抽验: WireSplitter_1
+Path 的候选选择块 (L525-611) 与 BRepLib_1::FindValidRange (L173-258),
+均与移植一致。本文只记**方法与规则**, 不携带任何代码文本; 函数级分解、
+命名、所有权形态由 ocad 自定 (切片 1 起执行)。
+
+**落地位置与范围**: 分割总表+相位序+面环排线进 `ocad-topoalgo`
+(与 classify/domain 同层); 曲面对分派留 `ocad-geomalgo` (TS-19 既定);
+`boolean()` 编排留 `ocad-modeling`。范围 = 解析子集 (plane/plane,
+plane/cylinder, cylinder/cylinder, 横贯+同面城), 锥对与样条对维持诚实
+拒绝 (Unsupported); fuzzy/glue 本系列不承诺。
+
+### 27.1 中立命名表 (规则 7; 切片 1 定稿, 实现按此命名)
+
+| 参考概念 (OCCT) | ocad 中立名 | 说明 |
+|---|---|---|
+| BOPDS_DS | `SplitTable` (分割总表) | 求交段共享账本: 登记行+断点+边段+面侧+接触 |
+| BOPDS_ShapeInfo | `ShapeRow` | 扁平索引竞技场的一行 |
+| BOPDS_Pave | `EdgeCut` | 边断点 = (顶点索引, 边参数) |
+| BOPDS_PaveBlock | `EdgeSegment` | 两断点间的边段 + 收缩区间 |
+| BOPDS_CommonBlock | `CommonGroup` | 同位组: 同几何重合边段的成员集合 |
+| BOPDS_FaceInfo | `FaceSides` | 每面收集到的 ON/IN/截面 三类边段与顶点 |
+| BOPDS_InterfVV/VE/... | `Contact*` | 类型化接触记录 (ContactVV/VE/EE/VF/EF/FF...) |
+| BOPDS_Curve | `SectionCurve` | 截面曲线: 3D 曲线+两面 2D+容差+边段表 (与 modeling 现名一致) |
+| BOPDS_CoupleOfPaveBlocks | `ContactRef` | 形状→{接触索引, 序号, 边段对, 容差} |
+| BOPDS_Iterator/SubIterator | `PairScan` | BVH 包围盒配对扫描 |
+| BOPAlgo_PaveFiller | `SplitEngine` (求交分割机) | 相位序宿主 |
+| IntTools_ShrunkRange | `ShrunkRange` | 收缩区间计算 (通用词, 不避) |
+| BRepLib::FindValidRange | `find_valid_range` | 有效参数区间 |
+| BOPAlgo_WireSplitter | `loop_wiring` (环排线) | 面上边集合→环 |
+| BOPAlgo_EdgeInfo | `EdgeDir` | 顶点处边方向记录 (边, 已走, 入, 边界侧, 角) |
+| BOPTools_ConnexityBlock | `EdgeCluster` | 按共享顶点分簇 |
+| BOPAlgo_Tools::MakeBlocks (连通分量) | `connected_components` | 泛型工具 |
+| ComputeVV / MakeSDVertices / UpdateVertex | `vertices_coincide` / `unify_vertices` / `grow_vertex_tolerance` | 顶点重合/统一/容差增长 |
+| 阶段名 VV/VE/EE/VF/EF/FF | `phase_vv..phase_ff` | 内部函数名; 对外交付物只有 boolean() |
+| MakeSplitEdges / MakeBlocks / MakePCurves / ProcessDE | `emit_split_edges` / `build_face_zones` / `make_face_pcurves` / `treat_degenerate_edges` | |
+
+### 27.2 分割总表数据规格
+
+**登记行表** (扁平索引竞技场, 深度展开两操作数树):
+- 每行 = {形状, 类型, 包围盒(含 gap), 子形状索引表, 池引用(-1), 标记}。
+  形状同一性键 = (TShape 指针, 位置链), **忽略朝向** (IsSame 语义)。
+- 装载: 逐操作数深展开登记, 每操作数得一个索引区间; rank = 所属操作数
+  序号; `i >= 源形状数` 即新增形状。子形状去重 (闭合边只登记顶点一次,
+  不得 [v,v])。位置链按 父×子 组合 (基准链表 intern, 结构化组合,
+  不折叠矩阵); 朝向逐层复合。
+- **面的子形状表扁平化**: wire 索引替换为 边+顶点 索引 (确定性桶序 map);
+  **体的子形状表扁平化**: shell 索引替换为 面+边 索引。
+- 包围盒 gap 语义 (对齐容差传播, 缺了它 BVH 配对会漏对面):
+  - 顶点: 盒=点, gap = 顶点容差 + t, 其中 t = max(fuzzy, 1e-7)*0.5;
+  - 边: 曲线盒 (无限参数端开边) ∪ 端点顶点盒 (含 gap), gap 累加 t;
+    退化边不动曲线盒; **退化边标记: 行.标记 = 自索引**;
+  - 面: 有三角网用三角网盒 (deflection+面容差); 柱/回转面按 UV 窗
+    (V 无穷侧开边); 有线平面 = 边盒并集; 无线平面 = **开盒** (法向近轴
+    → 对应两侧开, 否则全开——无限平面必须与一切配对);
+    gap = max(边盒 gap) + t; **退化边标记: 行.标记 = 面索引**;
+  - 体 (单操作数模式): 面盒并集; 开壳或内翻体 → 全开盒。
+- 顶点→边表 (map_ve): 每顶点的边索引表, 供断点初始化。
+
+**边断点 EdgeCut** = {顶点索引, 边参数}, 按参数排序比较。
+
+**边段 EdgeSegment**:
+- 字段: 边索引 (截段为 无), 原始边索引, 首末断点, 待分割断点表
+  (ext, 带 fence 集防重), 收缩参数 (ts1,ts2), 收缩盒, 可分割标记。
+- **初始化** (每条边惰性): 取边子形状顶点; 每顶点: 参数 = 有标记?
+  端点匹配 (距离² < 边容差² 匹配首/末端点, 都不中回 0 的遗留语义) :
+  BRep 参数; 顶点索引经同域链解析; 入 ext 表 (退化边走不设防通道);
+  **闭合边 (单顶点占两端) 追加第二断点** = 反向出现的参数——seam/整圆
+  天然两断点, 这是闭合边问题的参考解法 (第三轮的构造性根据)。
+  然后按参数排序切分成子段入池 (子段边索引=无, 原始边=父段原始边),
+  池槽号记入行.池引用。
+- **切分 update**: 待分割断点 (+可选两端) 排序后两两成新子段;
+  ≤1 个则清空放弃。
+- **收缩区间**: 见 27.4。
+- `contains_parameter`, `has_same_bounds` (同序或交换序端点相等)。
+
+**同位组 CommonGroup** = {成员边段表 (最小原始边在前——组首=代表),
+共享面索引表 (可重复), 容差}。语义: 多张同曲面面上的同一几何直线段。
+组内所有段可被 set_edge 一次改边; `real_segment(seg)` = 组首段。
+成员判定按句柄指针同一性。
+
+**面侧 FaceSides** (每面, 惰性建):
+- ON: 面的边界边各段 (经同位组解析为**代表段**) + 边界顶点的同域索引;
+- IN: 面的**游离内部顶点** (非边端点) 的同域索引 + VF 接触顶点的同域
+  + EF 接触的新顶点同域 (或无新顶点时组代表段);
+- Sc (截面): FF/EF 产生的截面边段 (build_face_zones 末尾的
+  update_face_info 填充; 另含 PutSEInOtherFaces 的异面补挂)。
+- `clear` 只清 ON/IN; `refine_on/in` 清理: ON 中的段若所属边已释放
+  (池槽空) 则移出; IN 中不再属于任何干涉的移出。
+- `sub_shapes_on_in(面1,面2)`: ON/IN 段并集 + 端点顶点 → 双面共有集;
+  面1 的 ON/IN 段/顶点若也出现在面2 → 公共集 (同面城语义的数据基础)。
+
+**同域链 shapes_sd**: 顶点/面 级。`add(i→sd)` (禁自环); 解析沿链直到
+无后继 (可上跳, 防护限 1000)。顶点统一 (unify_vertices): 新顶点按
+(容差和+fuzzy)² 配对聚类成链/融合点; 链成员的接触记录回填新顶点索引;
+链上顶点的边段断点统一重写 (update_segments_with_sd_vertices)。
+
+**接触记录** (类型化, 各自独立存储 + 已触表 sorted-pair set + 参与集):
+- VV {v1,v2, 新顶点}; VE {顶点,边,参数,新顶点};
+- EE {e1,e2,点,参数1,参数2,新顶点,公共部区间1/2};
+- VF {顶点,面,u,v,新顶点};
+- EF {边,面,点,边参数,新顶点,公共部区间,公共部类型(点/段)};
+- FF {f1,f2, 曲线索引表, 接触点表 {3D点, uv1, uv2, 顶点索引}, 相切标记};
+- VZ/EZ/FZ/ZZ (体参与, 本系列暂缺体操作数时留位)。
+
+**截面曲线 SectionCurve** = {3D 曲线, 参数区间, 容差, 相切容差,
+pcurve1/pcurve2 (各自面的 2D), 边段表 (随 build_face_zones 填充)}。
+
+**追加原语** (builder 等价): push_vertex(点,容差); push_edge(曲线,区间,
+首末顶点索引)——**首顶点存 FORWARD 末顶点存 REVERSED, 区间保持原样
+不排序** (截段边约定); 截段边形状先游离构建 (含顶点位置链继承),
+只在 FF 后处理统一入表; push_face(曲面, 外环, 内环, 自然边界)。
+
+### 27.3 相位序契约 (SplitEngine::perform 的固定顺序)
+
+```
+init → prepare → phase_vv → phase_ve → rewrite_sd → phase_ee → rewrite_sd
+→ phase_vf → rewrite_sd → phase_ef → rewrite_sd+interfs_sd
+→ repeat_intersection → force_ee → force_ef → phase_ff
+→ update_blocks_shared_vertices → refine_face_in
+→ emit_split_edges → rewrite_sd → build_face_zones
+→ self_interference_check → interfs_sd → release_segments
+→ refine_face_on → remove_micro_edges → make_face_pcurves
+→ treat_degenerate_edges
+```
+
+- **init**: 装载 (27.2) + 顶点/边/面/体准备 + map_ve + 池预留。
+- **prepare (pcurve 预建)**: 收集所有基于平面的面 (经 V/F、E/F、F/F
+  配对相遇者), 对每面每边若缺 2D 行则投影建 pcurve 并挂行 (容差保持
+  边容差)。这是排线与 EF 的数据前提。
+- **phase_vv (顶点-顶点)**: BVH 配对; 已触对只填连接表; 其余经
+  `vertices_coincide` (距离 < 容差和 (+fuzzy), 三态: 距离远/近/中——
+  中间带比较到更细判据) 判重合 → 连接表 → 连通分量 → 每分量
+  `unify_vertices`(建同域链, 融合点=成员点均值按加权, 容差=成员最大);
+  链上每个旧顶点 re-init 其边的断点段。
+- **phase_ve (顶点-边)**: 先对该型配对 **fill_shrunk_data**(27.4);
+  顶点非边子形状、边非退化、无已有干涉才查; 目标段须可分割;
+  按"段→顶点表"分组投影求交 (段用**收缩区间**做参数窗), 得 VE 接触
+  (参数+新顶点或原顶点), 段加断点。
+- **phase_ee (边-边)**: BVH 配对后按段对求交 (几何核: 线/线、线/圆、
+  圆/圆 闭式 + 端点容差臂; 公共部可为 点或 段); 交点建**裸新顶点**
+  (容差=涉及容差和) 挂 ContactRef; 随后 perform_new_vertices: 新顶点
+  聚类统一 (27.2 同域链) → 接触回填 → 按"段→[新顶点]"表走 VE 臂把
+  断点落到段上 (AddSplitPoint 校验: 点到曲线距离 ≤ 容差才收)。
+- **phase_vf (顶点-面)**: 顶点投影到面 (分类 In/On/Out + UV);
+  In/On → VF 接触 (记 UV); On 带顶点容差增长语义; 顶点若因此与对面
+  顶点重合走 unify。ForceInterfVF: 已判新顶点强制补查其与面的干涉。
+- **phase_ef (边-面)**: 段×面 (收缩区间窗), 得交点序列与**公共部**
+  (点: 边穿面; 段: 边骑面——同面城的棱躺面); 交点建裸新顶点挂
+  ContactRef (后续统一同 VE 臂); 骑面段登记为该面的截面候选
+  (EF 公共部段→section); ReduceIntersectionRange: 用顶点容差收窄
+  跨越点的边参数区间, 防顶点容差污染交点参数。
+- **repeat_intersection (有界重复求交)**: 容差增长过的顶点
+  (increased 集) 及其同域顶点 → 扩充配对表 → **重跑 vv/ve/vf** (各一次,
+  不迭代; 有界性的来源) + 断点/接触同域重写。
+- **force_ee / force_ef**: 同位组内共线/重合边的强制 EE; 骑面段与
+  宿主面边界边的强制 EF (同面城的印记来源)。
+- **phase_ff (面-面)**: BVH 配对; 平面对短路 (CheckPlanes: 共面平面
+  直接走同面城语义: 对方边界边=本面截面); 每对面走曲面对分派求交得
+  **截面曲线**(闭式线/圆, 本子集) + 接触点; **EF 交点作走线种子**
+  (get_ef_pnts); 相切面对打相切标记。FF 后处理 (post_treat_ff):
+  截段边统一 Append 入表 + set_edge; update_face_info (Sc 填充);
+  make_sd_vertices_ff (FF 点聚类统一); put_se_in_other_faces (截面边
+  挂进共享该几何的其它面——同面城双份机制)。
+- **emit_split_edges (切边)**: 全池遍历; 跳退化边与已处理组; 端点全旧
+  且无同位组且单段 → 不切 (set_edge=原边); 组内找"单段边"成员 → 不切
+  (组代表改指该边 + 组容差回填边容差); 否则切: 新边 = 原始边曲线的
+  [t1,t2] 子段, FORWARD, 子形状=两端顶点; 同位组段 → set_edge(新边)
+  + ComputeToleranceOfCB (27.5) 抬容差; 单段 → 段.边=新边; 重建边盒。
+- **build_face_zones (成块; 切片 4 主体)**: 逐 FF 接触:
+  1. 接触点: 非既存 (vs 双面 ON/IN 顶点集, 容差=max(两面容差)) →
+     建新顶点 (容差=max(两面容差)) 挂 ContactRef;
+  2. 双面 ON/IN 顶点+段端点 → 候选投影集; 每曲线: 把候选顶点投影到
+     曲线参数 (投影距离 ≤ 顶点容差+曲线容差才收) + **粘着顶点**
+     (stick: VF/EF 骑面顶点) + 单曲线时 EF 交点 + 有界曲线的**界点**
+     (曲线两端点→边界顶点) + 闭曲线的**合拢点**;
+  3. filter: 投影过密的顶点对按容差择一 (记录原容差, 未用者还原);
+  4. 曲线首段 update 切分成子段; 每子段: 零长跳过; `valid_block_for_
+     faces` (子段在两面 UV 域上的 2D 中点判定, 容差 r3d) 才有效;
+     **既存边复用检查** (IsExistingPaveBlock: 与共享边/ON 段几何重合
+     → 复用 + 抬容差, 不新建); 有效区 `find_valid_range` 失败 → 微段
+     (挂后处理, 微段剔除); 否则 **建截段边**: 游离边形状 [t1,t2] +
+     两面 2D (FF 精确 pcurve 裁剪到段 + **AdjustPCurveOnSurf 域内平移**
+     ——闭合截面边的 pcurve 必须落在面 UV 域内 (u∈[0,2π] 而非 [-2π,0]),
+     否则排线的 2D 距离过滤失效——已知坑) + 挂曲线边段表 + ContactRef;
+  5. 复查机制: 无有效子段且带曲线的 FF 对 → 入重查队尾重跑一遍;
+  6. 未用顶点容差还原; 微截段边剔除; FF 点 unify;
+     post_treat_ff → update_face_info (Sc) → update_pave_blocks
+     (断点同域重写) → put_se_in_other_faces。
+- **release_segments**: 未动过的单段边 (两端全旧、无组) 释放池槽
+  (行.池引用=-1, 槽清空)——RefineFaceInfoOn 据此把释放段移出 ON。
+- **make_face_pcurves**: 对 FaceSides.IN/ON 里的段补 2D: IN 无条件建
+  (投影); ON 已有则跳; ON 缺失时同位组成员有 2D 的**复制**过来
+  (同几何面共享 pcurve 的语义), 无组才投影。
+- **treat_degenerate_edges**: 退化边在相交面上的 2D 化与容差处理
+  (本子集暂可诚实拒绝)。
+
+### 27.4 收缩区间 (shrunk range; 切片 2 必选项)
+
+**动机**: 断点参数是曲线参数, 但顶点有容差球; 直接用断点参数做段窗
+会把顶点容差"污染"进交点判定。收缩区间 = 段两端各从断点参数向内收
+到"3D 点离顶点 ≥ 顶点容差球"的最近有效参数, 是骑边界误判族的结构解。
+
+**计算** (`ShrunkRange::perform`, 对 (段, 边)):
+1. 段窗 < 2e-7 直接失败; 取边曲线 + 两端顶点点/容差;
+2. 顶点容差 clamp 到 max(顶点容差, 边容差) + 1e-7 (两端各自);
+3. `find_valid_range(曲线, 边容差, p1,tolV1', p2,tolV2')`:
+   eps = max(曲线.resolution(边容差)*0.1, Epsilon(max|t|), 1e-7);
+   两端各 `find_nearest_valid_point`: 从端参数向内扫, 找第一个
+   曲线点到顶点距离 ≥ 该端容差球的位置 (具体: 检查点容差语义的
+   有效/无效交替, 取最近有效者, 见 OCCT BRepLib_1 L173-258 的
+   findNearestValidPoint); 失败或区间互相侵入 (< eps) → false;
+   ts1 > ts2 → false;
+4. 区间长 < 1e-7 → 失败; 段长 = 曲线在 [ts1,ts2] 的弧长
+   (GCPnts 层, 分层容差); 长 < 1e-7 → 失败; done;
+   可分割 = 长 > 2*(边容差 + 1e-7);
+5. 盒 = 曲线在 [ts1,ts2] 的包围盒, gap = 边容差 + 1e-7 (+ fuzzy/2 在
+   analyze 时加)。
+**消费**: VE/EE/VF/EF 的求交参数窗用收缩区间; GetPBBox 兜底 (无收缩
+数据时区间=原区间, 盒按原区间算)。
+**校验** `is_valid_shrunk_data`: 曲线(ts) 到对应顶点距离 ≤ 顶点容差
++ 1e-7 + 边容差*0.01 的裕量检查, 失败重算。
+**analyze 警告档**: 不可收缩/不可分割时: 全边 (段窗盖住边全域) →
+TooSmallEdge / NotSplittableEdge 警告, 否则 BadPositioning; 收缩数据
+仍落 (盒空, 可分割=false)——**段保留, 求交窗退回原区间**, 不丢段。
+
+### 27.5 容差事件 (贯穿线)
+
+- **grow_vertex_tolerance(顶点, 新容差)**: 新形状 → 原地抬容差
+  (容差只增不减) + 盒 gap = 新容差 + 1e-7, 记入 increased 集;
+  旧源形状顶点 → **建新顶点** (同点, max(旧,新)) + 同域链 旧→新
+  + 新顶点入 avoid-extension 表; 返回同域解析后索引。
+- **UpdateVerticesOfCB**: 每组 (按组首去重) 的组容差 > 0 → 组首段两端
+  顶点 grow。
+- **ComputeToleranceOfCB**: 组容差 = 成员段彼此采样距离 + 到宿主面
+  距离的最大值 (采样沿曲线, 见参考 BOPAlgo_Tools L248-356 形状;
+  切片 3 实现时再精读该函数原文)。
+- **UpdateEdgeTolerance(边, tol)**: 只增不减; 传播到边子形状顶点
+  (它们的容差也抬) + 重建边盒。
+- **RepeatIntersection**: 27.3 已述——increased 顶点触发一轮
+  vv/ve/vf 重跑, 有界。
+- **顶点容差的还原**: build_face_zones 中为投影临时抬过的顶点容差,
+  未被任何截段边使用时**还原并重置盒** (a_mv_tol 表)。
+
+### 27.6 环排线 (loop_wiring; 切片 5 主体; 第三轮的构造性准绳)
+
+**输入**: 面 + 该面收集到的边集合 (边界段边 + 截段边 + 同位组边)。
+**簇分** (`cluster_by_shared_vertices`): 按共享顶点 BFS 分簇; 同一边
+出现两次 (seam 双向/双向使用) → 该边置**多连通**, 簇标记不规则, 且
+该边以 F 和 R **两个朝向都入簇**; 簇内每顶点恰 2 边 → 正则簇 →
+直接成环 (wire, closed 标志按"顶点偶次"判定); 不规则簇进排线。
+
+**排线 SplitBlock**:
+1. 顶点映射 smart map: 顶点 (同一性键) → (顶点形状, EdgeDir 表)。
+   只收有面上 2D 行的边 (HasCurveOnSurface: 行范围 ≥ 1e-7 + 存储行
+   或平面投影兜底)。边按出现登记 fence: 重复出现且非闭合 → 移出
+   fence (**inside=真**, 即截面/内部边); 单次出现 → boundary (inside=假);
+   闭合边重复出现仍算 boundary。
+   每顶点出现: 入 = 出现朝向为 REVERSED (该顶点是边的到达端)。
+   顶点闭合标记: 任一入边 IsSame 两端顶点 (seam/整圆) → 闭合顶点。
+2. **bNothingToDo**: 每顶点恰 1 入 1 出 且 边无重复对 → 直接成单环。
+3. **角度**: 每顶点每边: inside 由 fence 定; 角 = Angle2D: 顶点在边的
+   参数 t; 2D 行在 t 的切向; 步长 dt = 2D行.resolution(2*tol2D) 与
+   曲率修正 max(acos(R/(R+tol2d))) 与 5% 区间窗 (下限 5e-5) 的最大;
+   采样点 t±dt; **方向: 入端 (REVERSED) 取 采样点→顶点 (到达向),
+   出端取 顶点→采样点 (出发向)**; atan2 规范到 [0,2π)。
+   tol2D = max(URes(tolV), VRes(tolV), tolV), B 样条面 ×1.1。
+4. **RefineAngles**: 某顶点恰有 2 条 boundary 边 (一出一入, 角 aA1/aA2)
+   + 若干内部边时: 边界楔 delta = ClockWiseAngle(aA2, aA1); 内部
+   **出边**若 ClockWiseAngle(aA2, 角) ≥ delta (落在材料楔内) →
+   精化: 内部边 2D 行与两条射线 (方向 aA1 与 aA2+π) 求交, 取
+   |t−tV|<0.3·区间  内最近交点, t 外推 1%, 新角落在楔内才收;
+   失败且恰 2 内部边 → 兜底 aA1+1e-7 或 aA2−1e-7; 同边的入出现
+   角度 +π (因为入角是到达向)。
+5. **Path (环走; 度>2 节点的配对规则——前两轮回滚的正解)**:
+   入口: 依 smart map 序, 对每个顶点的未走出边发起。
+   走循环:
+   a. 单边守卫: 集合仅剩一条且就是当前出边 → 返回 (不原路逃逸);
+   b. 标记当前 EdgeDir 已走, 边入环序列 (带顶点与 2D 坐标);
+   c. 下一顶点 VB = 出边另一端 (按 IsEqual 匹配, 朝向敏感);
+   d. **回扫闭环**: 沿序列从尾向头找 Vprev IsSame(VB) 的顶点
+      (闭合顶点加 2D 判据: 距离² < (2·tol2D)² 且逐轴 ≤ 2·tolU/2·tolV
+      ——seam 两个 UV 实例靠 2D 区分, 3D 同一不算闭合);
+      找到 → 缓冲区 (该点到尾) 成环; **两元素且 IsSame 同一边 → 伪环,
+      丢弃**; 其余: 若保留头部 (截断点 ≥1) → 序列截断至该点, 从截断处
+      继续; 否则清空返回;
+   e. **选下一出边** (核心规则, OCCT WireSplitter_1 L525-611 逐字抽验):
+      angleIn = 当前出边在 VB 的**入记录**角 (按 IsEqual 精确匹配,
+      朝向敏感); 候选 = VB 的出且未走;
+      - 无候选 → 返回 (死路);
+      - **恰一候选 → 直接取** (不看角度);
+      - 候选 == 当前出边 (IsSame) → 角 = 2π (原路返回垫底);
+      - VB 是闭合顶点 → 候选边的 FORWARD 端 2D 坐标离 VB 的 2D 坐标
+        超过 (2·tol2D)² → **跳过** (seam 分支由 UV 消歧);
+      - 其余: 角 = ClockWiseAngle(angleIn, 候选角), 取最小 (严格
+        小于 min−eps 才替换);
+      - **入 web 优先**: 当前边是 boundary 且候选恰有一条 inside →
+        **该候选胜出** (不管角度; 保证从边界恰一次进入截面网);
+   f. 继续: 顶点=VB, 出边=选中边。
+6. **ClockWiseAngle(aIn, aOut)**: 双方规范到 [0,2π); a1 = aIn+π
+   (再规范); dA = a1 − aOut; dA ≤ 0 → +2π; dA ≤ 1e-14 → 2π。
+   语义: 从"反向到达向"顺时针转到出边的角, 全域 (0,2π], 最小者胜。
+7. **seam 的 2D 行双槽**: FORWARD 出现读 pcurve1 (u=2π 侧), REVERSED
+   读 pcurve2 (u=0 侧); BRep::Parameter(V,E,F) 按顶点朝向与槽定
+   f/l。**闭合圆边单槽一条整圈 2D 行**。这取代 turn 实例图与
+   坐标节点 DFS 的两轮方案: 配对在**图上**做 (每顶点的出边表),
+   歧义只发生在 seam 顶点, 由 UV 判据消除; 每条 (顶点出现, 朝向)
+   的边恰用一次, 无全局回溯——度>2 节点不产生组合爆炸。
+
+### 27.7 对齐验收与门禁 (随切片)
+
+- 切片 1: 总表装载 dump; 现套件不回退。
+- 切片 2: 每边断点数/参数对闭式期望 fixture; 收缩区间对闭式期望
+  (L2 同轴圆柱: 盖缘段收缩到盖圆半径外)。
+- 切片 3: E2/L2/L8/J1 经新链 align-props 逐位。
+- 切片 4: L2/L8/J1 面/边计数对参考 JSON。
+- 切片 5: nbshapes 全项对齐 (含 seam/闭合边); 11-piece 墙面 fixture
+  (§24 已备) 过双带环期望。
+- 切片 6: 12 案全绿 + 三网格对账清单清零 + 特设机制删除清单
+  (canonical_section / region_kept 前置分支 / 焊接表 / 旧 arrangement)。
+- 每切片: cargo xtask ci + geometry sweep 232/0/0 + 许可自查
+  (无翻译腔注释/镜像控制流; 出处条目按规则 6 归档)。
+
+### 27.8 与在途 work 的关系
+
+wip/wp0.6-walk-round3 分支的 arrange.rs walk (12 案 2/12) 是切片 5
+地形上的旧路线尝试; 本节 27.6 的规则是它的**收口准绳**: 该分支的
+"分区间拼接 vs 单副本"未决问题按 27.2 FaceSides ON/IN/Sc + 27.3
+build_face_zones 的块语义定夺; 若分支方案与 27.6 规则冲突, 以本节
+为准 (参考形状优先, 不再自证)。
+
+### 27.9 验收协议与数据采集合规 (2026-12-13, 切片 0 补遗)
+
+**三层验收**:
+1. **门禁层 (对 OCCT, 黑盒, 最终裁决)**: align-nbshapes 三网格参考
+   JSON (102/110/83 案) + align-props (解析层逐位, §20 政策) + 12 案
+   套件 + ci + geometry sweep。中间切片 = 锚点案转绿; 切片 6 = 清单
+   清零。采集协议: 全程钉死同一本地 DRAWEXE 二进制 (§20 构建方差),
+   store 记构建指纹; 案例 TCL 外部执行不入仓 (现行做法)。
+2. **相位层 (逐相位 DS 摘要对账, 内环主通道)**: **OCCT 相位插桩
+   逐相位 DS 摘要参考 JSON 为主, 自有闭式 fixture 佐证** (原判
+   "OCCT 无 DS 输出通道"有误——原生无, 插桩后有, 工具已存在, 见下
+   "rcad 分阶段对账工具"段)。切片 1 的 stop-after 钩子按参考工具
+   的**同一字段模式** dump 我们的分割总表摘要 (counts/顶点含容差/
+   干涉逐对/截面曲线数/边段数/面侧计数), 逐相位逐字段对账: 计数层
+   全等; 顶点坐标与容差按 §20 分层 (解析案逐位, 其余按界)。
+3. **一致性层 (管道不变量)**: 断点有序、段窗不重叠、ON 段属边界边、
+   组代表=最小原始边、同域链无环、接触表与参与集一致——单测常驻。
+
+**rcad 采集合规判定** (只读甄别, 2026-12-13): 合规, 纪律 = "工具不
+搬、事实可采、出处必记": 事实 (计数/数值/结构摘要) 不受版权保护;
+rcad 工具在 rcad 仓运行不进本仓 (gen-ref-topology 已是形态移植, §24
+在案); 进仓采集物只落事实 JSON; 出处记解释器与构建指纹。
+
+**rcad 分阶段对账工具** (2026-12-13 更正; 前判"价值有限"系看错对象,
+作废): 正主是 `rcad-pro/tools/occt-bool-runner` —— **对真 OCCT 做相位
+插桩的逐相位内部态对账链**, 不是 gtests (那批确为端到端鲁棒测试,
+价值有限, 维持该分判):
+- `pipeline_dump.h` + `add_dump_to_bop.patch`: 打进 TKBO 源的相位
+  插桩, `DUMP_PF_STAGE("after_...")` 在求交机每相位边界调
+  `dump_ds_snapshot`, `RCAD_DUMP_PIPELINE=1` 门控; **嵌套求交机
+  (FF 后处理内的嵌套实例) 抑制不记**, 只记最外层——相位名与本节
+  27.3 的相位序一一对应;
+- 每相位 JSON: 形状计数 (nV/nE/nF/nSource/nNewV/nNewE)、**顶点
+  表 (坐标+容差, 前 20 个)**、六类干涉**逐对索引** (FF 带曲线数)、
+  截面曲线总数、**边段总数、逐边段数+退化标记、逐面 ON/IN/Sc/
+  孤立顶点/顶点 ON/IN 计数**——字段语义与我们的分割总表摘要
+  一一对应, 即现成的相位级对账协议; 顶点截断 20 是已知限制,
+  解析 pattern 案够用, 大案需自写插桩全量 dump;
+- `pavefiller_stage_dump.cpp`: 读 `tests/pavefiller_patterns.json`
+  (81 pattern 的解析对分派矩阵, 含干涉类型组合与 variant_count),
+  构形 → 插桩求交 → 汇总成单一参考 JSON;
+- `occt_bool_runner`: 同名网格案 (bfuse_simple A1…) 的 OCCT 端
+  拓扑/面积真值, 与 align-nbshapes/align-props 同源。
+**合规**: 插桩 = 对 OCCT 的私有修改构建, LGPL 允许修改、私有运行
+无分发义务, 插桩构建永不发布不入仓; 工具代码留 rcad 仓; 产出参考
+JSON = 事实, 带出处 (OCCT 构建指纹 + 工具版本) 导入本仓 tracked
+测试资源。
+**采纳路线 (2026-12-13 首采落地, 口径更正)**: 采集范围 = **全量**
+(一次性插桩采集, 参考事实耐久; fixture 白名单按切片增长, 不裁剪
+采集面——"先取解析子集重叠者"的旧口径作废)。已落地: 自写相位插桩
+(15 相位边界 DUMP_PF_STAGE + 嵌套抑制, env 门控) 临时部署进 OCCT
+83f9abe947 源树 → 重建 TKBO → rcad-pro e9372831
+`pavefiller_stage_dump` 跑 `tests/pavefiller_patterns.json` →
+**实采 77 案 / 1155 相位快照** →
+`crates/ocad-topoalgo/tests/pavefiller_ref/pf_ref.json` + MANIFEST
+(tracked)。剔除 3 案 BREP_FILE (采集器将其静默退化为单位盒, 真值
+失真) 与 1 案采集器自身 analytic 过滤。采集后 OCCT 源码已还原并
+重装干净构建。重采配方 = 本段 + MANIFEST。模式跑通后若需全量顶点
+/自定义 pattern, 转自写插桩扩展 (方法通用, 相位名按 27.3 自己的
+表)。gtests 侧仅采纳 ds_gtests 的 SubShapesOnIn 一案 (union 6 /
+common 2, 读值自写 fixture); pipeline_observer 明标非对齐件
+(Builder 层应用设施), 不用。
+
+**采集工具源码入仓判定** (2026-12-13): 分三层。① 参考 JSON 产物 =
+事实, 入本仓 tracked (oracle 永续, 不随 rcad 仓漂移), 带出处 (OCCT
+构建指纹 + 工具版本 + 日期)。② 插桩材料 (pipeline_dump.h /
+add_dump_to_bop.patch / stage_dump_common.h) **不入仓**: 其存在形式
+即"对 OCCT 源的修改" (patch 进 TKBO 编译进 LGPL 组合作品), 入宽松
+许可仓会搅浑组合作品边界, 违反 5.7 只读分档; 留 rcad 仓或私有 OCCT
+worktree。③ 客户端驱动 (runner/main/probe) 法律上可按 LGPL §2
+"使用库的独立程序" + 作者授权 + TS-45 甄别入仓, 但会为本仓引入
+CMake+OCCT 的 C++ 构建面 (本仓现零 C++, 对 OCCT 全走 DRAWEXE
+子进程), 不采纳; 除非实证 rcad 仓不够用, 再按 TS-45 形态升级。
+再生协议: 工具名 + pattern 集 (81 案, 实采 77, 见上) + OCCT 构建
+要求 + 命令行, 详录
+`crates/ocad-topoalgo/tests/pavefiller_ref/MANIFEST.md`; 方法 (相位
+插桩) 已文档化 = 自写权, 自写时 patch/header 留私有 worktree。
+
+**切片 1 落地 (2026-12-13, ocad-topoalgo)**: `ledger.rs` (分割总表:
+登记行/断点/边段+extra fence/同位组/面侧/六类接触/截面曲线/同曲面链
++ 两操作数装载器: 扁平登记+面与体扁平化子行+边界盒 gap 语义+顶边表;
+闭合边单顶点两断点按构造落位) + `engine.rs` (15 相位序骨架 + stop_after
+钩子 + PhaseSummary + 参考模式手写 JSON 发射器, 相位体待各切片落)。
+刻意的形状分歧 (§27.2 记录): 段同一性 = 稳定竞技场下标 (无共享句柄
+锁机制), 有序集 = BTreeSet (零依赖), 形状注册去重 = 按操作数分名字
+空间 (ocad 操作数是独立 Body)。已知近似: 边界盒 = 采样+弦高裕量
+(切片 2 换逐型精确盒); 顶点容差 = 表级 (27.5 容差事件切片引入逐点)。
+参考相位语义勘定一处: `update(flag=false)` 只对内部断点连续对切段,
+端段留原段由调用方处置 (回 OCCT 原文核验, 与参考移植一致)。测试:
+总表 20 + pf_ref 冒烟 2 (参考 77 案 stage 集与 Phase 标签逐一对应,
+摘要 schema 字段逐项对上), workspace 301/0, ci + 几何恒等全绿。
+相位参考已在仓: `tests/pavefiller_ref/pf_ref.json` + MANIFEST。
+
+**PF 分阶段测试落地 (2026-12-13, `ocad-topoalgo/tests/pf_staged.rs`)**:
+77 案全量注册单文件——pattern 表程序化生成自参考 JSON 的权威 id 集
+(P002..P080, 缺 P001/15/22/27 = 采集器排除的 BREP 案); 每案
+{id, spline(参考 nurbsconvert 标记), blocked, s1, s2 (图元+参数+
+逐形状变换序列)}。fixture 构建器复刻参考驱动器语义: MakeBox(w,d,h)
+(含 origin 参数形态), PRISM=1×1×h, 圆柱/锥 = seam 形态 2V/3E/3F
+(锥轴向按半径梯度取向, v 自顶点向外增长; r1 键名勘误: 参考参数用
+r1 非 r), 变换 = rotation(轴点/轴向/度)+translation, 经
+`transformed_body` 应用 (gp_Trsf 语义: 平移项 = 点 − R·点)。
+对账 = 阶段门控 (`COVERED` 常量, 当前仅 Init) 逐相位比 counts
+(nV/nE/nF/nNewV/nNewE, nSource 除外 = wire 行分歧) + 六类接触计数
++ nIC + nPB; 状态机 ALIGNED/DIFF/BLOCKED/PENDING, 断言零 DIFF。
+首轮结果: **74 aligned + 3 blocked (球体, 需退化边) + 0 diff**。
+生成器勘误存档: OVERLAP 无 vec 时参考驱动器默认 (0.2,0,0); 线方向
+必须单位化、参数域=弧长 (Line3::try_new 正交性校验); 盒棱参数域随
+棱长非 1 变化。后续 slice 扩 `COVERED` 即推进门禁; P005 (BOX×BOX
+overlap 0.2, VE=8/EE=4 参考演进已从参考 JSON 摘出) 为切片 2 相位体
+的对账首案。
+
+**退化边前置落地 (2026-12-13, 球体图元解锁)**: 参考精读链定案
+(BRepPrimAPI_MakeSphere → BRepPrim_Sphere → BRepPrim_Revolution →
+BRepPrim_OneAxis): 球 = 泛型回转装配, 子午线 = 圆弧窗 [3π/2, 5π/2]
+(SetMeridianOffset 2π, x>0 侧, 南→北), 侧面线四用向 [顶退化 R, seam F,
+底退化 F, seam R] (seam 双向出现 = seam 约定), 退化棱 =
+`MakeDegeneratedEdge` = 裸边 + Degenerated(true), 闭形式 = 单顶点在
+参数 (0, 2π) 双次登记, 无 3D 曲线; 参考数据核验: 球图元 2V/3E/1F
+(P009/16/25 nV=4 nE=6 nF=4)。ocad 模型落地: `EdgeGeometry.degenerated`
+标志 + `Body/BodyBuilder::add_degenerated_edge`(占位曲线 = 零参数域
+线——**记录分歧**: 参考为无曲线模型, Option<Curve3> 留到切片 5
+(pcurve/成块) 承重时落; 本阶段全部相位消费走标志位, `edge_point`
+改为夹参数域求值, 退化边零域钉在极点); ledger 登记行加 `flag`
+(退化棱 = 自行号, 面登记覆写为面行号——参考 prepareFaces 规则),
+`init_segments` 跳过退化棱, 摘要 `flag` 字段透出。球体 fixture
+按参考装配 (seam 圆 y_dir=Z 轴, 窗 [3π/2,5π/2], 双退化闭形式, 环序
+按连通链旋转等价形), 3 球体案解锁——**PF 分阶段测试 77/77 全对齐
+(0 blocked, 0 diff)**, workspace 303/0, ci 全绿。退化棱的相位消费
+(FillShrunkData/VE 跳过、ProcessDE) 随切片 2/3 相位体落地。

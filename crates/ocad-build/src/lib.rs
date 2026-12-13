@@ -120,6 +120,22 @@ impl BodyBuilder {
             .ok_or(BuildError::MissingPrerequisite)
     }
 
+    /// Adds one degenerated edge at `vertex`: no own geometry, the vertex
+    /// carries both ends (the reference's pole edge). No curve-endpoint
+    /// validation applies — the edge carries none.
+    pub fn add_degenerated_edge(
+        &mut self,
+        vertex: VertexId,
+        tolerances: &Tolerances,
+    ) -> Result<EdgeId, BuildError> {
+        if vertex.0 as usize >= self.body.topo().len_vertices() {
+            return Err(BuildError::MissingPrerequisite);
+        }
+        self.body
+            .add_degenerated_edge(vertex, tolerances.linear)
+            .ok_or(BuildError::MissingPrerequisite)
+    }
+
     /// Adds a face over `loops` carrying `surface` (with the `sense` fact
     /// from the source geometry: whether the loops' natural traversal runs
     /// counter-clockwise around the surface normal). Validates that every
@@ -298,6 +314,78 @@ mod tests {
     const ORIGIN: Point3<f64> = Point3::new(0.0, 0.0, 0.0);
     fn tols() -> Tolerances {
         Tolerances::spike()
+    }
+
+    #[test]
+    fn degenerated_edge_carries_no_geometry_and_one_vertex() {
+        use ocad_geom::{Circle3, Plane};
+        use ocad_topo::{EdgeUse, Loop, Sense};
+        let mut b = BodyBuilder::new();
+        let south = b.add_vertex(nalgebra::Point3::new(0.0, 0.0, -1.0));
+        let north = b.add_vertex(nalgebra::Point3::new(0.0, 0.0, 1.0));
+        let seam = b
+            .add_edge(
+                Curve3::Circle(
+                    Circle3::try_new(
+                        nalgebra::Point3::new(0.0, 0.0, 0.0),
+                        nalgebra::Vector3::new(1.0, 0.0, 0.0),
+                        nalgebra::Vector3::new(0.0, 0.0, 1.0),
+                        1.0,
+                    )
+                    .unwrap(),
+                ),
+                (1.5 * std::f64::consts::PI, 2.5 * std::f64::consts::PI),
+                south,
+                north,
+                &Tolerances::spike(),
+            )
+            .unwrap();
+        let deg_north = b.add_degenerated_edge(north, &Tolerances::spike()).unwrap();
+        let deg_south = b.add_degenerated_edge(south, &Tolerances::spike()).unwrap();
+        let face = b
+            .add_face(
+                Surface::Plane(
+                    Plane::try_new(
+                        nalgebra::Point3::new(0.0, 0.0, 0.0),
+                        nalgebra::Vector3::new(1.0, 0.0, 0.0),
+                        nalgebra::Vector3::new(0.0, 1.0, 0.0),
+                    )
+                    .unwrap(),
+                ),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: deg_south,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: seam,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: deg_north,
+                            sense: Sense::Reversed,
+                        },
+                        EdgeUse {
+                            edge: seam,
+                            sense: Sense::Reversed,
+                        },
+                    ],
+                }],
+                &Tolerances::spike(),
+            )
+            .unwrap();
+        let body = b.peek();
+        let deg = body.edge(deg_north).unwrap();
+        assert!(deg.degenerated);
+        assert_eq!(deg.range, (0.0, 0.0));
+        // Every evaluation lands on the pole.
+        let p = body.edge_point(deg_north, 0.5).unwrap();
+        assert!((p - nalgebra::Point3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
+        // The face validates: one wire, four uses, seam twice.
+        assert_eq!(body.topo().face_loops(face).unwrap().len(), 1);
+        let _ = (deg_south,);
     }
 
     #[test]
