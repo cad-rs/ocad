@@ -516,3 +516,50 @@ mod tests {
         let _ = t();
     }
 }
+
+/// `nurbsconvert target source`: whole-shape analytic-to-spline
+/// conversion through the build-layer body converter (shape-level form
+/// of [`convert`], which serves the curve/surface carriers).
+pub fn nurbsconvert(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let n = args.len() + 1;
+    if n < 3 {
+        return Err("Syntax error".to_string());
+    }
+    let target = &args[0];
+    let source = &args[1];
+    let Some(body) = session.shape(source) else {
+        return Err("Syntax error".to_string());
+    };
+    let converted =
+        ocad_build::nurbs_convert_body(&body, &crate::bodies::t()).map_err(|e| e.to_string())?;
+    session.set_shape(target, converted);
+    Ok(String::new())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod nurbsconvert_tests {
+    use super::*;
+    use crate::bodies;
+
+    /// The shape-level command converts a stored box into a spline body
+    /// with identical topology counts (the DRAW `nurbsconvert` form).
+    #[test]
+    fn nurbsconvert_command_converts_a_stored_shape() {
+        let mut session = Session::new();
+        let box_ = bodies::box_body([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]);
+        session.set_shape("b", box_);
+        let args = vec!["n".to_string(), "b".to_string()];
+        nurbsconvert(&mut session, &args).unwrap();
+        let converted = session.shape("n").expect("converted shape stored");
+        let analytic = session.shape("b").unwrap();
+        let (tb, tn) = (analytic.topo(), converted.topo());
+        assert_eq!(tn.len_vertices(), tb.len_vertices());
+        assert_eq!(tn.len_edges(), tb.len_edges());
+        assert_eq!(tn.len_faces(), tb.len_faces());
+        for i in 0..tn.len_faces() {
+            let surface = &converted.face(ocad_topo::FaceId(i as u32)).unwrap().surface;
+            assert!(matches!(surface, ocad_brep::Surface::Spline(_)));
+        }
+    }
+}

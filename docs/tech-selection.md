@@ -1799,6 +1799,27 @@ domain 的锥/球墙支持。
   半径线性), 球 (球面不变量), 环 (管不变量), 域/拒绝, 柱底行极点
   与曲线转换逐极点一致。
 
+**K3 Body 级转换 (`ocad-build/src/nurbs.rs::nurbs_convert_body`) + DRAW
+命令 (ocad-draw `nurbsconvert`, 形态同 `convert` 载体命令)**:
+- 拓扑/朝向/容差/range 全保持; 顶点不动; 已是样条的载体直通;
+  覆盖面 = plane/cylinder/cone/sphere/torus, 覆盖边 = line/circle/
+  ellipse。平面矩形 UV 域从边界取 (直线 = 端点精确, 面内圆 =
+  投影保距的精确外接矩形, 其余 64 步采样回退); 柱/锥轴向窗 =
+  边界投影到轴; 整圈回转面按整域转换。
+- **刻意分歧 (SHAPE 级参考 = BRepTools 修改器)**: (1) 参考 pcurve
+  重投影产物我们不落 (模型无 pcurve, 引擎按需求 uv); (2) 参考经
+  CheckCurveOnSurface 抬边容差 + CorrectVertexTol 抬顶点容差 ——
+  精确转换下数值上不触发 (DRAWEXE 实证: nurbsconverted 盒子面/边/
+  顶点容差全部保持 1e-7), 见 probe-nurbs 段; (3) 周期方向存储 =
+  clamped 化 (K1 分歧的曲面版)。
+- **顺带修出 transformed_body 既有 bug**: 边循环硬走 Body::add_edge
+  (degenerated 恒 false), 退化体经变换丢极点边标志 —— K-06 恒等
+  断言对球体不成立。修复 = 退化边走 add_degenerated_edge; pf 案未
+  暴露只因带变换的球体此前不在 fixture 里。回归测试盯住。
+- 门禁 = 转换孪生 (ocad-topoalgo tests/pf_spline_twin.rs): 盒/柱/球
+  对 (含平移与退化边) 在 Init/Prepare/Vv 摘要逐字段相等, 断言"转换
+  不漏进计算"。
+
 **勘误 (§27 第二轮段 P004 余差条)**: 该条 "(3) nPB 14 vs 15 =
 闭边双切段计数" 系陈旧探针数字误导 —— 参考真值 nPB = 14, P004 已于
 同日以三计数全等收口进 EF_WHITELIST (提交 6fa1641), "闭边双切"假设

@@ -285,6 +285,11 @@ impl Registry {
                     handler: convert::convert,
                 },
                 Command {
+                    name: "nurbsconvert",
+                    bind: Some(Bind::Arg),
+                    handler: convert::nurbsconvert,
+                },
+                Command {
                     name: "ellipse",
                     bind: Some(Bind::Arg),
                     handler: curves::ellipse,

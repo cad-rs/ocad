@@ -17,9 +17,11 @@ use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, ShellId, SolidId, VertexId};
 
 pub mod edge_curve;
+pub mod nurbs;
 pub mod prim;
 
 pub use edge_curve::{EdgeCurve, Ranged};
+pub use nurbs::nurbs_convert_body;
 
 /// Assembly errors: builder-level, geometry-independent.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -273,6 +275,13 @@ pub fn transformed_body(body: &Body, t: &ocad_math::Rigid3) -> Body {
         let Ok(geometry) = body.edge(edge) else {
             continue;
         };
+        if geometry.degenerated {
+            // The pole edge carries no own geometry; the flag must
+            // survive the transform or the twin stops being the twin
+            // (K-06 identity).
+            out.add_degenerated_edge(start, geometry.tolerance);
+            continue;
+        }
         out.add_edge(
             start,
             end,
@@ -631,5 +640,40 @@ mod closed_edge_tests {
             Line3::try_new(Point3::new(10.0, 0.0, 2.0), Vector3::new(0.0, 0.0, 1.0)).unwrap(),
         );
         assert!(b.add_edge(line, (0.0, 4.0), v, v, &t).is_err());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod transform_tests {
+    use super::*;
+    use crate::prim;
+    use nalgebra::{Matrix3, vector};
+
+    /// K-06 identity: a transformed degenerated body keeps the pole
+    /// edges degenerated (the flag rides the transform, not the build).
+    #[test]
+    fn transformed_body_preserves_degenerated_edges() {
+        let sphere = prim::sphere_solid(1.5).unwrap();
+        let t = ocad_math::Rigid3::new(Matrix3::identity(), vector![0.5, 0.0, 0.5]);
+        let moved = transformed_body(&sphere, &t);
+        let want: Vec<bool> = (0..sphere.topo().len_edges())
+            .map(|i| sphere.edge(EdgeId(i as u32)).unwrap().degenerated)
+            .collect();
+        let got: Vec<bool> = (0..moved.topo().len_edges())
+            .map(|i| moved.edge(EdgeId(i as u32)).unwrap().degenerated)
+            .collect();
+        assert_eq!(
+            got, want,
+            "the degeneration flags must survive the transform"
+        );
+        assert_eq!(
+            got.iter().filter(|&&d| d).count(),
+            2,
+            "a sphere carries two pole edges"
+        );
+        // Vertex positions move; the payload count does not change.
+        assert_eq!(moved.topo().len_vertices(), sphere.topo().len_vertices());
+        assert_eq!(moved.topo().len_faces(), sphere.topo().len_faces());
     }
 }
