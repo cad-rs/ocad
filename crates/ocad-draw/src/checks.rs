@@ -115,10 +115,10 @@ mod tests {
     use crate::primitives::pcylinder;
 
     /// The output contract, line for line: the reference label rows at
-    /// their fixed column, the total row last. The counts themselves are
-    /// the current loader-form construction (two half walls, two caps)
-    /// — the topology alignment against the reference counts is the
-    /// next slice's business (docs/tech-selection.md 24).
+    /// their fixed column, the total row last. The counts follow the
+    /// reference construction form (one wall, two caps, closed cap
+    /// edges, one seam), which the topology aligner matches against the
+    /// reference tree (docs/tech-selection.md 24).
     #[test]
     fn nbshapes_prints_the_reference_contract() {
         let mut s = Session::new();
@@ -126,21 +126,20 @@ mod tests {
         let out = nbshapes(&mut s, &["b".into()]).unwrap();
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines[0], "Number of shapes in result");
-        assert_eq!(lines[1], " VERTEX    : 4");
-        assert_eq!(lines[2], " EDGE      : 6");
-        assert_eq!(lines[3], " WIRE      : 4");
-        assert_eq!(lines[4], " FACE      : 4");
+        assert_eq!(lines[1], " VERTEX    : 2");
+        assert_eq!(lines[2], " EDGE      : 3");
+        assert_eq!(lines[3], " WIRE      : 3");
+        assert_eq!(lines[4], " FACE      : 3");
         assert_eq!(lines[5], " SHELL     : 1");
         assert_eq!(lines[6], " SOLID     : 1");
         assert_eq!(lines[7], " COMPSOLID : 0");
         assert_eq!(lines[8], " COMPOUND  : 0");
-        assert_eq!(lines[9], " SHAPE     : 20");
         let total: u64 = lines[1..9]
             .iter()
             .filter_map(|l| l.split(':').nth(1))
             .filter_map(|v| v.trim().parse::<u64>().ok())
             .sum();
-        assert_eq!(total, 20, "kind rows must sum to the SHAPE row");
+        assert_eq!(total, 13, "kind rows must sum to the SHAPE row");
         assert_eq!(lines[9], format!(" SHAPE     : {total}"));
     }
 

@@ -504,3 +504,64 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod closed_edge_tests {
+    use super::*;
+    use nalgebra::Vector3;
+    use ocad_geom::{Circle3, Line3, Plane};
+    use ocad_topo::{EdgeUse, Loop};
+
+    /// A closed edge (start vertex == end vertex) builds, and a face
+    /// bounded by that single use passes the loop-connectivity check:
+    /// the chain closes because the edge's traversal endpoint is the
+    /// vertex itself. This is the reference primitive's cap-ring form.
+    #[test]
+    fn closed_edge_and_single_use_ring_build() {
+        let t = Tolerances::spike();
+        let mut b = BodyBuilder::new();
+        let v = b.add_vertex(Point3::new(10.0, 0.0, 2.0));
+        let circle = Curve3::Circle(
+            Circle3::try_new(
+                Point3::new(0.0, 0.0, 2.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                10.0,
+            )
+            .unwrap(),
+        );
+        let edge = b
+            .add_edge(circle.clone(), (0.0, std::f64::consts::TAU), v, v, &t)
+            .expect("closed edge");
+        let face = b
+            .add_face(
+                Surface::Plane(
+                    Plane::try_new(
+                        Point3::new(0.0, 0.0, 2.0),
+                        Vector3::new(1.0, 0.0, 0.0),
+                        Vector3::new(0.0, 1.0, 0.0),
+                    )
+                    .unwrap(),
+                ),
+                true,
+                vec![Loop {
+                    uses: vec![EdgeUse {
+                        edge,
+                        forward: true,
+                    }],
+                }],
+                &t,
+            )
+            .expect("single-use closed ring");
+        let _ = face;
+        // A "closed" straight edge is a contradiction: the range end
+        // evaluates off the shared vertex, so the builder rejects it.
+        // Closed edges are the periodic curves' privilege (the reference's
+        // same rule - degenerate edges do not exist).
+        let line = Curve3::Line(
+            Line3::try_new(Point3::new(10.0, 0.0, 2.0), Vector3::new(0.0, 0.0, 1.0)).unwrap(),
+        );
+        assert!(b.add_edge(line, (0.0, 4.0), v, v, &t).is_err());
+    }
+}

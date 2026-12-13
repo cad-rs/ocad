@@ -75,21 +75,21 @@ fn prims() -> Vec<Prim> {
             kind: Kind::Cylinder,
             build: || cylinder_body(0.0, 0.0, 1.0, 0.0, 2.0),
             volume: std::f64::consts::PI * 2.0,
-            counts: [4, 6, 4, 4, 1, 1, 0, 0],
+            counts: [2, 3, 3, 3, 1, 1, 0, 0],
         },
         Prim {
             name: "cyl_thin_off_axis",
             kind: Kind::Cylinder,
             build: || cylinder_body(2.0, 1.0, 0.5, -1.0, 3.0),
             volume: std::f64::consts::PI * 0.25 * 4.0,
-            counts: [4, 6, 4, 4, 1, 1, 0, 0],
+            counts: [2, 3, 3, 3, 1, 1, 0, 0],
         },
         Prim {
             name: "cyl_squat",
             kind: Kind::Cylinder,
             build: || cylinder_body(0.0, 0.0, 3.0, 0.0, 0.5),
             volume: std::f64::consts::PI * 9.0 * 0.5,
-            counts: [4, 6, 4, 4, 1, 1, 0, 0],
+            counts: [2, 3, 3, 3, 1, 1, 0, 0],
         },
     ]
 }
@@ -145,7 +145,7 @@ fn surface_kinds(body: &ocad_brep::Body) -> Vec<&'static str> {
 fn expected_kinds(kind: Kind) -> Vec<&'static str> {
     match kind {
         Kind::Box => vec!["plane"; 6],
-        Kind::Cylinder => vec!["cylinder", "cylinder", "plane", "plane"],
+        Kind::Cylinder => vec!["cylinder", "plane", "plane"],
     }
 }
 

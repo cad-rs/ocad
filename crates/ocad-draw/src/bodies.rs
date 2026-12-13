@@ -12,7 +12,7 @@
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_build::BodyBuilder;
-use ocad_geom::{Circle3, Line3, Plane};
+use ocad_geom::{Circle3, Cylinder, Line3, Plane};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeUse, FaceUse, Loop};
 
@@ -168,14 +168,21 @@ fn plane_from(order: [usize; 4], corners: &[[f64; 3]]) -> Plane {
 }
 
 /// A vertical cylinder `r` at `(cx, cy)` spanning `z0..z1`, built the way
-/// STEP loads one: two seam-split half walls plus two full-circle caps.
+/// the reference primitive builds one: ONE wall face whose ring is the
+/// seam edge used twice plus the two full-circle cap edges (closed edges
+/// through the seam vertex), and two caps each bounded by the shared
+/// full-circle edge. Two vertices, three edges, three faces.
+///
+/// The boolean pipeline cannot walk closed-edge arrangements yet (the
+/// wire-splitting layer is being rebuilt bottom-up; see
+/// docs/tech-selection.md 24), so the twelve-case boolean suite runs
+/// against this form only after that layer lands.
 pub fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
     let t = t();
+    let tau = std::f64::consts::TAU;
     let mut b = BodyBuilder::new();
-    let a0 = b.add_vertex(Point3::new(cx + r, cy, z0));
-    let a1 = b.add_vertex(Point3::new(cx + r, cy, z1));
-    let b0 = b.add_vertex(Point3::new(cx - r, cy, z0));
-    let b1 = b.add_vertex(Point3::new(cx - r, cy, z1));
+    let v0 = b.add_vertex(Point3::new(cx + r, cy, z0));
+    let v1 = b.add_vertex(Point3::new(cx + r, cy, z1));
     let circle = |z: f64| {
         Circle3::try_new(
             Point3::new(cx, cy, z),
@@ -185,65 +192,24 @@ pub fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
         )
         .unwrap()
     };
-    let (cb0, ct0) = (circle(z0), circle(z1));
     let axis = Vector3::new(0.0, 0.0, 1.0);
-    let ab1 = b
-        .add_edge(
-            Curve3::Circle(cb0.clone()),
-            (0.0, std::f64::consts::PI),
-            a0,
-            b0,
-            &t,
-        )
+    let bottom = b
+        .add_edge(Curve3::Circle(circle(z0)), (0.0, tau), v0, v0, &t)
         .unwrap();
-    let ab2 = b
-        .add_edge(
-            Curve3::Circle(cb0),
-            (std::f64::consts::PI, std::f64::consts::TAU),
-            b0,
-            a0,
-            &t,
-        )
+    let top = b
+        .add_edge(Curve3::Circle(circle(z1)), (0.0, tau), v1, v1, &t)
         .unwrap();
-    let at1 = b
-        .add_edge(
-            Curve3::Circle(ct0.clone()),
-            (0.0, std::f64::consts::PI),
-            a1,
-            b1,
-            &t,
-        )
-        .unwrap();
-    let at2 = b
-        .add_edge(
-            Curve3::Circle(ct0),
-            (std::f64::consts::PI, std::f64::consts::TAU),
-            b1,
-            a1,
-            &t,
-        )
-        .unwrap();
-    let ra = b
+    let seam = b
         .add_edge(
             Curve3::Line(Line3::try_new(Point3::new(cx + r, cy, z0), axis).unwrap()),
             (0.0, z1 - z0),
-            a0,
-            a1,
+            v0,
+            v1,
             &t,
         )
         .unwrap();
-    let rb = b
-        .add_edge(
-            Curve3::Line(Line3::try_new(Point3::new(cx - r, cy, z0), axis).unwrap()),
-            (0.0, z1 - z0),
-            b0,
-            b1,
-            &t,
-        )
-        .unwrap();
-
     let surf = Surface::Cylinder(
-        ocad_geom::Cylinder::try_new(
+        Cylinder::try_new(
             Point3::new(cx, cy, z0),
             axis,
             Vector3::new(1.0, 0.0, 0.0),
@@ -252,77 +218,35 @@ pub fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
         )
         .unwrap(),
     );
-    let half1 = vec![
-        EdgeUse {
-            edge: ab1,
-            forward: true,
-        },
-        EdgeUse {
-            edge: rb,
-            forward: true,
-        },
-        EdgeUse {
-            edge: at1,
-            forward: false,
-        },
-        EdgeUse {
-            edge: ra,
-            forward: false,
-        },
-    ];
-    let half2 = vec![
-        EdgeUse {
-            edge: ab2,
-            forward: true,
-        },
-        EdgeUse {
-            edge: ra,
-            forward: true,
-        },
-        EdgeUse {
-            edge: at2,
-            forward: false,
-        },
-        EdgeUse {
-            edge: rb,
-            forward: false,
-        },
-    ];
-    let mut out_faces = Vec::new();
-    for loop_ in [half1, half2] {
-        out_faces.push(
-            b.add_face(surf.clone(), true, vec![Loop { uses: loop_ }], &t)
-                .unwrap(),
-        );
-    }
-    // The cap loops share the walls' half arcs (the loaded form), so
-    // wall and cap use each arc once per direction. The bottom cap faces
-    // -z: its loop runs clockwise around the (X, Y) frame direction so the
-    // winding agrees with the outward normal (the `sense=false` fact) —
-    // measurement's divergence sums assume loops wound around the outward
-    // normal, and an offset cap plane otherwise flips its volume share.
-    let cap0 = vec![
-        EdgeUse {
-            edge: ab2,
-            forward: false,
-        },
-        EdgeUse {
-            edge: ab1,
-            forward: false,
-        },
-    ];
-    let cap1 = vec![
-        EdgeUse {
-            edge: at1,
-            forward: true,
-        },
-        EdgeUse {
-            edge: at2,
-            forward: true,
-        },
-    ];
-    out_faces.push(
-        b.add_face(
+    let wall = b
+        .add_face(
+            surf,
+            true,
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: bottom,
+                        forward: true,
+                    },
+                    EdgeUse {
+                        edge: seam,
+                        forward: true,
+                    },
+                    EdgeUse {
+                        edge: top,
+                        forward: false,
+                    },
+                    EdgeUse {
+                        edge: seam,
+                        forward: false,
+                    },
+                ],
+            }],
+            &t,
+        )
+        .unwrap();
+    let cap0 = b
+        .add_face(
             Surface::Plane(
                 Plane::try_new(
                     Point3::new(cx, cy, z0),
@@ -332,13 +256,17 @@ pub fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
                 .unwrap(),
             ),
             false,
-            vec![Loop { uses: cap0 }],
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge: bottom,
+                    forward: false,
+                }],
+            }],
             &t,
         )
-        .unwrap(),
-    );
-    out_faces.push(
-        b.add_face(
+        .unwrap();
+    let cap1 = b
+        .add_face(
             Surface::Plane(
                 Plane::try_new(
                     Point3::new(cx, cy, z1),
@@ -348,12 +276,16 @@ pub fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
                 .unwrap(),
             ),
             true,
-            vec![Loop { uses: cap1 }],
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge: top,
+                    forward: true,
+                }],
+            }],
             &t,
         )
-        .unwrap(),
-    );
-    finish(b, out_faces)
+        .unwrap();
+    finish(b, vec![wall, cap0, cap1])
 }
 
 pub(crate) fn finish(mut b: BodyBuilder, faces: Vec<ocad_topo::FaceId>) -> Body {
@@ -615,6 +547,57 @@ mod cone_tests {
         assert!(
             (volume - expected).abs() < 1e-9,
             "volume {volume} vs {expected}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod cylinder_tests {
+    use super::*;
+
+    /// The reference construction form: two vertices, three edges (the
+    /// two closed cap circles through the seam vertex plus the seam), one
+    /// wall face whose ring uses the seam twice, two caps. Volume and
+    /// area stay the exact identities through the closed-edge rings, and
+    /// the validity caliber (every edge exactly twice, positive volume)
+    /// accepts the solid.
+    #[test]
+    fn cylinder_body_reference_form() {
+        let body = cylinder_body(0.0, 0.0, 2.0, 1.0, 5.0);
+        assert_eq!(body.topo().len_vertices(), 2, "seam vertex pair");
+        assert_eq!(
+            body.topo().len_edges(),
+            3,
+            "bottom circle, top circle, seam"
+        );
+        assert_eq!(body.topo().len_faces(), 3, "wall + two caps");
+        let t = t();
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).unwrap();
+        let expected = std::f64::consts::PI * 4.0 * 4.0;
+        assert!(
+            (volume - expected).abs() < 1e-6 * expected,
+            "volume {volume}"
+        );
+        let area = ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &t).unwrap();
+        let expected_area =
+            2.0 * std::f64::consts::PI * 2.0 * 4.0 + 2.0 * std::f64::consts::PI * 4.0;
+        assert!(
+            (area - expected_area).abs() < 1e-6 * expected_area,
+            "area {area} vs {expected_area}"
+        );
+        // The validity caliber over the closed-edge rings.
+        let mut uses: std::collections::BTreeMap<ocad_topo::EdgeId, usize> = Default::default();
+        for face_use in body.solid_faces(ocad_topo::SolidId(0)).unwrap() {
+            for loop_ in body.topo().face_loops(face_use.face).unwrap() {
+                for use_ in &loop_.uses {
+                    *uses.entry(use_.edge).or_default() += 1;
+                }
+            }
+        }
+        assert!(
+            uses.values().all(|&n| n == 2),
+            "every edge exactly twice: {uses:?}"
         );
     }
 }
