@@ -7,6 +7,7 @@
 //! (rule 13). Surfaces are shared by value into the result, which is what
 //! keeps analytic types analytic (G-01).
 
+pub mod arrange;
 pub mod boolean;
 pub mod pcurve;
 pub mod trace;

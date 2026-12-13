@@ -62,7 +62,7 @@ pub enum BoolError {
 
 /// Which operand an entity belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Side {
+pub(crate) enum Side {
     /// The first operand.
     A,
     /// The second operand.
@@ -179,136 +179,6 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
 // continuity, so no piece ever collapses onto a zero-width image.
 // ---------------------------------------------------------------------------
 
-/// One piece of a face's 2D arrangement: the global piece index plus its
-/// static-branch pcurve copy. The production consumer is the third
-/// wire-splitting round (landing next); the resident probe exercises the
-/// builder meanwhile.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct FacePcurvePiece {
-    piece: usize,
-    copy: crate::pcurve::PcurveCopy,
-}
-
-/// The 2D arrangement pieces of one face: loop-edge pieces in ring order
-/// (each use placed at the running u cursor the previous copy exited at)
-/// plus the section pieces bordering the face (placed in the face's
-/// branch window). This is the input form of the third wire-splitting
-/// round — nodes are exact uv coordinates, never vertex identities.
-#[allow(dead_code)]
-fn face_pcurves(
-    own: &Body,
-    side: Side,
-    face: FaceId,
-    split: &Split,
-    t: &Tolerances,
-) -> Result<Vec<FacePcurvePiece>, BoolError> {
-    let geometry = own.face(face).map_err(|_| BoolError::Missing)?;
-    let surface = geometry.surface.clone();
-    let tau = std::f64::consts::TAU;
-    let to_uv = |p: Point3<f64>| -> Result<(f64, f64), BoolError> {
-        ocad_topoalgo::surface_to_uv(&surface, p)
-            .map_err(|_| BoolError::UnsupportedGeometry("uv of unsupported surface".into()))
-    };
-    // Branch anchor: the face's own meridian (seam ruling); a wall with no
-    // meridian anchors at zero.
-    let anchor = match &surface {
-        Surface::Cylinder(cyl) => {
-            let mut found = 0.0f64;
-            'anchor: for uses in own.topo().face_loops(face).ok_or(BoolError::Missing)? {
-                for use_ in &uses.uses {
-                    let Ok(g) = own.edge(use_.edge) else {
-                        continue;
-                    };
-                    if let Curve3::Line(line) = &g.curve {
-                        if line.derivative().cross(&cyl.axis()).norm() <= t.linear {
-                            found = to_uv(line.point(g.range.0))?.0.rem_euclid(tau);
-                            break 'anchor;
-                        }
-                    }
-                }
-            }
-            found
-        }
-        _ => 0.0,
-    };
-    let pieces_of_edge: BTreeMap<ocad_topo::EdgeId, Vec<usize>> = {
-        let mut map: BTreeMap<ocad_topo::EdgeId, Vec<usize>> = BTreeMap::new();
-        for (index, piece) in split.edges.iter().enumerate() {
-            if piece.side == side {
-                map.entry(piece.edge)
-                    .or_default()
-                    .push(split.sections.len() + index);
-            }
-        }
-        map
-    };
-    let mut out = Vec::new();
-    let mut cursor: Option<f64> = None;
-    let loops = own.topo().face_loops(face).ok_or(BoolError::Missing)?;
-    for uses in loops.iter() {
-        for use_ in &uses.uses {
-            let Some(indices) = pieces_of_edge.get(&use_.edge) else {
-                continue;
-            };
-            // A split edge contributes its pieces in ascending param
-            // order; a backward use walks them in reverse.
-            let mut indices = indices.clone();
-            if !use_.sense.is_forward() {
-                indices.reverse();
-            }
-            for index in indices {
-                let piece = &split.edges[index - split.sections.len()];
-                let entry_point = split.point(if use_.sense.is_forward() {
-                    piece.ends.0
-                } else {
-                    piece.ends.1
-                });
-                let raw_u = to_uv(entry_point)?.0;
-                let entry_u = match cursor {
-                    Some(c) => crate::pcurve::unwrap_to_branch(raw_u, c),
-                    None => crate::pcurve::unwrap_to_branch(raw_u, anchor),
-                };
-                let view = crate::pcurve::EdgePcurve::on_curve(
-                    &surface,
-                    &piece.curve,
-                    piece.range,
-                    use_.sense,
-                );
-                let copy = view
-                    .copy(entry_u, t)
-                    .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?;
-                cursor = Some(copy.to.0);
-                out.push(FacePcurvePiece { piece: index, copy });
-            }
-        }
-    }
-    // Section pieces: placed in the face's branch window, each from its own
-    // start point (they chain with the rings through shared nodes at the
-    // walk level, not here).
-    for (index, sp) in split.sections.iter().enumerate() {
-        if !sp
-            .faces
-            .iter()
-            .any(|(piece_side, f)| *piece_side == side && *f == face)
-        {
-            continue;
-        }
-        let entry_point = split.point(sp.ends_v.0);
-        let raw_u = to_uv(entry_point)?.0;
-        let entry_u = crate::pcurve::unwrap_to_branch(raw_u, anchor);
-        let curve = split.piece_curve(index);
-        let range = split.piece_range(index);
-        let view =
-            crate::pcurve::EdgePcurve::on_curve(&surface, &curve, range, ocad_topo::Sense::Forward);
-        let copy = view
-            .copy(entry_u, t)
-            .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?;
-        out.push(FacePcurvePiece { piece: index, copy });
-    }
-    Ok(out)
-}
-
 // ---------------------------------------------------------------------------
 // Stage 1 + 2: intersect and split (piece numbering is fixed here)
 // ---------------------------------------------------------------------------
@@ -373,51 +243,54 @@ struct SectionData {
 
 /// One trimmed piece of a section curve, inside every bordering face.
 #[derive(Debug, Clone)]
-struct SectionPiece {
+pub(crate) struct SectionPiece {
     /// Index into [`Split::section_curves`].
-    section: usize,
+    pub(crate) section: usize,
     /// Param range on the section curve.
-    range: (f64, f64),
+    pub(crate) range: (f64, f64),
     /// World endpoints (until stage 2 registers them).
-    ends: (Point3<f64>, Point3<f64>),
+    pub(crate) ends: (Point3<f64>, Point3<f64>),
     /// Global vertex ids of the ends, filled at registration.
-    ends_v: (usize, usize),
+    pub(crate) ends_v: (usize, usize),
     /// Bordering faces as `(side, face)` pairs.
-    faces: Vec<(Side, FaceId)>,
+    pub(crate) faces: Vec<(Side, FaceId)>,
+    /// Whether the section is a same-domain imprint (the partner's own
+    /// boundary): regions it separates weld into one face.
+    pub(crate) same_domain: bool,
 }
 
 /// One piece of an operand edge after splitting.
 #[derive(Debug, Clone)]
-struct EdgePiece {
+pub(crate) struct EdgePiece {
     /// The original edge's curve (payload cloned from the operand).
-    curve: Curve3,
+    pub(crate) curve: Curve3,
     /// Original edge.
-    edge: ocad_topo::EdgeId,
+    pub(crate) edge: ocad_topo::EdgeId,
     /// Operand of the original edge.
-    side: Side,
+    pub(crate) side: Side,
     /// Param range on the original edge.
-    range: (f64, f64),
+    pub(crate) range: (f64, f64),
     /// Global vertex ids of the ends.
-    ends: (usize, usize),
+    pub(crate) ends: (usize, usize),
 }
 
 /// Stage 2 output: the global vertex pool and the global piece table.
 /// Piece index `i < sections.len()` addresses `sections[i]`, otherwise
 /// `edges[i - sections.len()]`.
 #[derive(Debug, Default)]
-struct Split {
-    points: Vec<Point3<f64>>,
-    section_curves: Vec<SectionCurve>,
-    sections: Vec<SectionPiece>,
-    edges: Vec<EdgePiece>,
+pub(crate) struct Split {
+    pub(crate) points: Vec<Point3<f64>>,
+    pub(crate) section_curves: Vec<SectionCurve>,
+    pub(crate) sections: Vec<SectionPiece>,
+    pub(crate) edges: Vec<EdgePiece>,
 }
 
 impl Split {
-    fn point(&self, id: usize) -> Point3<f64> {
+    pub(crate) fn point(&self, id: usize) -> Point3<f64> {
         self.points[id]
     }
 
-    fn piece_curve(&self, piece: usize) -> Curve3 {
+    pub(crate) fn piece_curve(&self, piece: usize) -> Curve3 {
         if piece < self.sections.len() {
             match &self.section_curves[self.sections[piece].section] {
                 SectionCurve::Line(l) => Curve3::Line(l.clone()),
@@ -428,7 +301,7 @@ impl Split {
         }
     }
 
-    fn piece_range(&self, piece: usize) -> (f64, f64) {
+    pub(crate) fn piece_range(&self, piece: usize) -> (f64, f64) {
         if piece < self.sections.len() {
             self.sections[piece].range
         } else {
@@ -861,6 +734,7 @@ fn trim_section(
                         ends: (point_at(pair[0]), point_at(pair[1])),
                         ends_v: (usize::MAX, usize::MAX),
                         faces: section.faces.clone(),
+                        same_domain: section.same_domain,
                     });
                 }
             }
@@ -876,6 +750,7 @@ fn trim_section(
                         ends: (point_at(0.0), point_at(0.0)),
                         ends_v: (usize::MAX, usize::MAX),
                         faces: section.faces.clone(),
+                        same_domain: section.same_domain,
                     });
                 }
                 return Ok(pieces);
@@ -889,6 +764,7 @@ fn trim_section(
                         ends: (point_at(pair[0]), point_at(pair[1])),
                         ends_v: (usize::MAX, usize::MAX),
                         faces: section.faces.clone(),
+                        same_domain: section.same_domain,
                     });
                 }
             }
@@ -905,6 +781,7 @@ fn trim_section(
                     ends: (point_at(last), point_at(first)),
                     ends_v: (usize::MAX, usize::MAX),
                     faces: section.faces.clone(),
+                    same_domain: section.same_domain,
                 });
             }
         }
@@ -1164,33 +1041,12 @@ fn dedup_params(params: &mut Vec<f64>, t: &Tolerances) {
 // Stage 3: classify
 // ---------------------------------------------------------------------------
 
-/// One directed uv piece fed to the wire walk.
-#[derive(Debug, Clone)]
-struct UvPiece {
-    /// Global piece index.
-    piece: usize,
-    /// Global vertex ids of the ends (start, end), oriented along the
-    /// face's own traversal.
-    ends: (usize, usize),
-    /// Uv positions of the ends (start, end).
-    uv: ((f64, f64), (f64, f64)),
-    /// Unit uv tangent leaving the start end.
-    dir: (f64, f64),
-    /// The piece's own curve payload (for area corrections).
-    curve: Curve3,
-    /// The piece's param range (for arc extents).
-    range: (f64, f64),
-    /// Whether this face's traversal runs along the *raw* edge direction
-    /// (true for section pieces, whose ends are already raw). Walk flags
-    /// are uv-frame flags; rebuild needs them translated back to raw
-    /// orientations.
-    face_forward: bool,
-}
-
-/// One traced cycle of the face arrangement, with its signed uv area.
+/// One traced cycle of a face's partition, with its signed uv area. The
+/// use senses are the RAW piece orientations (traversal-vs-stored composed
+/// with the copy's along-raw fact at partition time).
 #[derive(Debug, Clone)]
 struct Cycle {
-    uses: Vec<(usize, bool)>,
+    uses: Vec<(usize, Sense)>,
     area: f64,
 }
 
@@ -1201,6 +1057,9 @@ struct Region {
     cycles: Vec<Cycle>,
 }
 
+/// Stage 3 - classify: per-face arrangement built through the pcurve
+/// adapter, walked with the reference's wire-splitting rules, partitioned
+/// into regions (outer cycles with their holes), kept by the op table.
 fn classify_regions(
     op: BoolOp,
     a: &Body,
@@ -1213,108 +1072,122 @@ fn classify_regions(
         let own = side.body(a, b);
         let other = side.other().body(a, b);
         for face in faces_of(own) {
-            let pieces = face_uv_pieces(own, side, face, split, t)?;
-            if pieces.is_empty() {
+            let arrangement = crate::arrange::Arrangement::build(own, side, face, split, t)?;
+            if arrangement.pieces.is_empty() {
                 continue;
             }
-            let cycles = wire_walk(&format!("{side:?} face {face:?}"), &pieces)?;
-            let mut cycles = with_areas(own, face, split, &cycles, &pieces)?;
-            normalize_face_cycles(&mut cycles, t);
+            let cycles = arrangement.walk(t)?;
             crate::trace!(
                 "regions",
-                "{side:?} face {face:?}: pieces {} cycles {:?} ends {:?}",
-                pieces.len(),
+                "{side:?} face {face:?}: pieces {} cycles {:?}",
+                arrangement.pieces.len(),
                 cycles
                     .iter()
-                    .map(|c| (
-                        c.uses.iter().map(|u| (u.0, u.1)).collect::<Vec<_>>(),
-                        c.area
-                    ))
-                    .collect::<Vec<_>>(),
-                pieces
-                    .iter()
-                    .map(|p| (p.piece, p.ends, p.uv))
+                    .map(|c| (c.uses.clone(), c.area))
                     .collect::<Vec<_>>()
             );
-            let surface = own
-                .face(face)
-                .map_err(|_| BoolError::Missing)?
-                .surface
-                .clone();
-            for group in group_cycles(&cycles, &pieces, &surface, t)? {
-                if region_kept(op, own, other, side, face, &group, &pieces, t)? {
-                    // Cycle uses carry this face's uv-array indexes; the
-                    // region addresses pieces globally from here on.
-                    regions.push(Region {
-                        face,
-                        side,
-                        cycles: group
-                            .into_iter()
-                            .map(|cycle| Cycle {
-                                uses: cycle
-                                    .uses
-                                    .into_iter()
-                                    .map(|(index, forward)| {
-                                        let uv_piece = &pieces[index];
-                                        (
-                                            uv_piece.piece,
-                                            // Walk flags live in the face's
-                                            // uv frame; edges are stored raw.
-                                            forward == uv_piece.face_forward,
-                                        )
-                                    })
-                                    .collect(),
-                                area: cycle.area,
+            for (outer, holes) in crate::arrange::partition(&arrangement, cycles, t) {
+                if region_kept(op, own, other, side, face, &outer, &arrangement, t)? {
+                    // The walk senses are traversal-vs-stored; regions
+                    // carry the RAW piece orientations (rebuild reads them
+                    // directly): raw = traversal along stored matches
+                    // stored along raw.
+                    let translate = |uses: Vec<(usize, Sense)>| -> Vec<(usize, Sense)> {
+                        uses.into_iter()
+                            .map(|(occ, sense)| {
+                                let along_raw = arrangement.pieces[occ].copy.along_raw;
+                                (
+                                    arrangement.pieces[occ].piece,
+                                    if sense.is_forward() == along_raw {
+                                        Sense::Forward
+                                    } else {
+                                        Sense::Reversed
+                                    },
+                                )
                             })
-                            .collect(),
-                    });
+                            .collect()
+                    };
+                    let mut cycles = vec![Cycle {
+                        uses: translate(outer.uses),
+                        area: outer.area,
+                    }];
+                    cycles.extend(holes.into_iter().map(|hole| Cycle {
+                        uses: translate(hole.uses),
+                        area: hole.area,
+                    }));
+                    regions.push(Region { face, side, cycles });
                 }
             }
         }
     }
     // Shell consistency: a piece shared between two regions must be
     // traversed once forward and once backward across them. Per-face ring
-    // signs cannot know the shared-piece graph, so conflicts are resolved
-    // by a fixpoint sweep: whenever both users of a piece agree in
-    // direction, the later region flips wholesale (every cycle together,
-    // preserving the outer/hole relationship) and the sweep restarts. A
-    // consistently orientable partition converges.
-    loop {
-        let mut piece_dir: BTreeMap<usize, bool> = BTreeMap::new();
-        let mut conflict_at: Option<usize> = None;
-        for (region_index, region) in regions.iter().enumerate() {
-            for cycle in &region.cycles {
-                for (piece, forward) in &cycle.uses {
-                    match piece_dir.get(piece) {
-                        Some(&first) if first == *forward => {
-                            conflict_at = Some(region_index);
-                        }
-                        Some(_) => {}
-                        None => {
-                            piece_dir.insert(*piece, *forward);
-                        }
+    // signs cannot know the shared-piece graph, so the conflicts are
+    // resolved by two-coloring the region conflict graph: an edge joins
+    // two regions that use a shared piece in the SAME direction, and one
+    // color class flips wholesale (every cycle together, preserving the
+    // outer/hole relationship). A consistently orientable partition is
+    // bipartite; the coloring terminates where the old flip-one-restart
+    // sweep could oscillate.
+    {
+        let shared_conflict = |a: &Region, b: &Region| -> bool {
+            let mut dirs: BTreeMap<usize, Sense> = BTreeMap::new();
+            let mut other_dirs: BTreeMap<usize, Sense> = BTreeMap::new();
+            for cycle in &a.cycles {
+                for (piece, sense) in &cycle.uses {
+                    dirs.entry(*piece).or_insert(*sense);
+                }
+            }
+            for cycle in &b.cycles {
+                for (piece, sense) in &cycle.uses {
+                    other_dirs.entry(*piece).or_insert(*sense);
+                }
+            }
+            dirs.iter()
+                .any(|(piece, sense)| other_dirs.get(piece).is_some_and(|other| other == sense))
+        };
+        let n = regions.len();
+        let mut color = vec![0u8; n];
+        let mut visited = vec![false; n];
+        for start in 0..n {
+            if visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            let mut queue = std::collections::VecDeque::new();
+            queue.push_back(start);
+            while let Some(region_index) = queue.pop_front() {
+                for other in 0..n {
+                    if other == region_index || visited[other] {
+                        continue;
+                    }
+                    if shared_conflict(&regions[region_index], &regions[other]) {
+                        color[other] = 1 - color[region_index];
+                        visited[other] = true;
+                        queue.push_back(other);
                     }
                 }
-                if conflict_at.is_some() {
-                    break;
-                }
-            }
-            if conflict_at.is_some() {
-                break;
             }
         }
-        let Some(region_index) = conflict_at else {
-            break;
-        };
-        flip_cycles(&mut regions[region_index].cycles);
+        for region_index in 0..n {
+            if color[region_index] == 1 {
+                crate::trace!(
+                    "regions",
+                    "two-color flip region {region_index} face {:?}",
+                    regions[region_index].face
+                );
+                flip_cycles(&mut regions[region_index].cycles);
+            }
+        }
     }
     // Absolute orientation anchor, the first level of the reference's
-    // two-level contract (BuilderFace orients rings within the face frame;
-    // the solid stage re-orients whole faces): the sweep above fixes only
-    // *relative* piece consistency and flips regions with no anchor, so
-    // every region's outer cycle is pinned here to the operand's outward
-    // frame, sign(outward . parametrization normal). Rebuild then composes
-    // the operation's material-side flip on this known sign.
+    // two-level contract (the reference's face builder orients rings within
+    // the face frame; the solid stage re-orients whole faces): the sweep
+    // above fixes only *relative* piece consistency and flips regions with
+    // no anchor, so every region's outer cycle is pinned here to the
+    // operand's outward frame, sign(outward . parametrization normal).
+    // Rebuild then composes the operation's material-side flip on this
+    // known sign.
     for region in regions.iter_mut() {
         let own = region.side.body(a, b);
         let geometry = own.face(region.face).map_err(|_| BoolError::Missing)?;
@@ -1337,592 +1210,18 @@ fn classify_regions(
     Ok(regions)
 }
 
-/// The uv pieces of one face: boundary sub-pieces plus section pieces
-/// bordering the face.
-fn face_uv_pieces(
-    own: &Body,
-    side: Side,
-    face: FaceId,
-    split: &Split,
-    t: &Tolerances,
-) -> Result<Vec<UvPiece>, BoolError> {
-    let geometry = own.face(face).map_err(|_| BoolError::Missing)?;
-    let surface = geometry.surface.clone();
-    // Cylinder walls are periodic in u: unwrap every uv relative to a
-    // running cursor so a face spanning the u = 2pi seam stays connected.
-    // Cylinder walls are periodic in u. Unwrapping is done in two passes:
-    // each piece first keeps its own ends close together, then pieces are
-    // shifted by whole turns to match the uv already assigned to their
-    // shared vertices — the standard seam fix, independent of piece order.
-    let periodic = matches!(surface, Surface::Cylinder(_));
-    let to_uv_raw = |p: Point3<f64>| -> Result<(f64, f64), BoolError> {
-        ocad_topoalgo::surface_to_uv(&surface, p)
-            .map_err(|_| BoolError::UnsupportedGeometry("uv of unsupported surface".into()))
-    };
-    let pieces_of_edge: BTreeMap<ocad_topo::EdgeId, Vec<usize>> = {
-        let mut map: BTreeMap<ocad_topo::EdgeId, Vec<usize>> = BTreeMap::new();
-        for (index, piece) in split.edges.iter().enumerate() {
-            if piece.side == side {
-                map.entry(piece.edge)
-                    .or_default()
-                    .push(split.sections.len() + index);
-            }
-        }
-        map
-    };
-    let mut pieces = Vec::new();
-    let mut loop_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut assigned: BTreeMap<usize, f64> = BTreeMap::new();
-    let loops = own.topo().face_loops(face).ok_or(BoolError::Missing)?;
-    for uses in loops.iter() {
-        let mut loop_pieces: Vec<UvPiece> = Vec::new();
-        for use_ in &uses.uses {
-            let Some(indices) = pieces_of_edge.get(&use_.edge) else {
-                continue;
-            };
-            // A split edge contributes its pieces in ascending param
-            // order; a backward use walks them in reverse.
-            let mut indices = indices.clone();
-            if !use_.sense.is_forward() {
-                indices.reverse();
-            }
-            for index in indices {
-                let piece = &split.edges[index - split.sections.len()];
-                let (uv0, uv1) = (
-                    to_uv_raw(split.point(piece.ends.0))?,
-                    to_uv_raw(split.point(piece.ends.1))?,
-                );
-                let (from, to, uv_from, uv_to) = if use_.sense.is_forward() {
-                    (piece.ends.0, piece.ends.1, uv0, uv1)
-                } else {
-                    (piece.ends.1, piece.ends.0, uv1, uv0)
-                };
-                let dir = uv_dir_straight(uv_from, uv_to, t);
-                loop_pieces.push(UvPiece {
-                    piece: index,
-                    ends: (from, to),
-                    uv: (uv_from, uv_to),
-                    dir,
-                    curve: piece.curve.clone(),
-                    range: piece.range,
-                    face_forward: use_.sense.is_forward(),
-                });
-            }
-        }
-        seam_fix_pieces(&mut loop_pieces, &surface, periodic, &mut assigned, t);
-        let start = pieces.len();
-        pieces.extend(loop_pieces);
-        loop_ranges.push((start, pieces.len() - start));
-    }
-    crate::trace!(
-        "sections",
-        "face {side:?} {face:?}: split.sections {} matched {}",
-        split.sections.len(),
-        split
-            .sections
-            .iter()
-            .filter(|piece| piece
-                .faces
-                .iter()
-                .any(|(piece_side, f)| *piece_side == side && *f == face))
-            .count()
-    );
-    let sections_start = pieces.len();
-    for (index, piece) in split.sections.iter().enumerate() {
-        if !piece
-            .faces
-            .iter()
-            .any(|(piece_side, f)| *piece_side == side && *f == face)
-        {
-            continue;
-        }
-        let (uv0, uv1) = (
-            to_uv_raw(split.point(piece.ends_v.0))?,
-            to_uv_raw(split.point(piece.ends_v.1))?,
-        );
-        let curve = split.piece_curve(index);
-        let dir = uv_dir_of_curve(&surface, &curve, piece.range, uv0, uv1, t)?;
-        pieces.push(UvPiece {
-            piece: index,
-            ends: piece.ends_v,
-            uv: (uv0, uv1),
-            dir,
-            curve,
-            range: piece.range,
-            face_forward: true,
-        });
-    }
-    // The section pieces join the rings' vertex assignments so a wall's
-    // sections land in the same unwrapped frame as its rulings.
-    seam_fix_pieces(
-        &mut pieces[sections_start..],
-        &surface,
-        periodic,
-        &mut assigned,
-        t,
-    );
-    // Normalize every ring to counter-clockwise in the face's uv frame:
-    // STEP winds rings freely between faces of one solid, and a clockwise
-    // ring mirrors the whole arrangement's partition - the walk then
-    // traces the material regions with reversed orientation. The sign
-    // comes from the pieces' own seam-fixed uv.
-    for (start, len) in loop_ranges {
-        if ring_uv_area(&surface, &pieces[start..start + len]) < 0.0 {
-            for piece in &mut pieces[start..start + len] {
-                piece.ends = (piece.ends.1, piece.ends.0);
-                piece.uv = (piece.uv.1, piece.uv.0);
-                piece.dir = (-piece.dir.0, -piece.dir.1);
-                piece.face_forward = !piece.face_forward;
-            }
-        }
-    }
-    Ok(pieces)
-}
-
-/// One ring's uv winding check: arcs first (their own 3D midpoints fix
-/// the unwrapped frame), then rulings propagate through shared vertices.
-fn seam_fix_pieces(
-    pieces: &mut [UvPiece],
-    surface: &Surface,
-    periodic: bool,
-    assigned: &mut BTreeMap<usize, f64>,
-    t: &Tolerances,
-) {
-    if !periodic {
-        return;
-    }
-    // Arc pieces first: an iso-v arc's own 3D midpoint fixes the face's
-    // unwrapped frame (the two halves of a split wall share their seam
-    // vertices, so rulings alone cannot).
-    pieces.sort_by_key(|p| !matches!(p.curve, Curve3::Circle(_)));
-    let tau = std::f64::consts::TAU;
-    for piece in pieces.iter_mut() {
-        // Keep the piece's own ends close together; arcs wrap around
-        // their own 3D midpoint (its lateral angle picks the branch).
-        if let (Curve3::Circle(c), Surface::Cylinder(cyl)) = (&piece.curve, surface) {
-            let mid = c.point((piece.range.0 + piece.range.1) / 2.0);
-            let rel = mid - cyl.origin();
-            let mid_u =
-                ocad_math::deterministic::atan2(rel.dot(&cyl.y_dir()), rel.dot(&cyl.x_dir()));
-            piece.uv.0.0 = unwrap_near(piece.uv.0.0, mid_u);
-            piece.uv.1.0 = unwrap_near(piece.uv.1.0, mid_u);
-        } else {
-            let (u0, u1) = (piece.uv.0.0, piece.uv.1.0);
-            piece.uv.1.0 = unwrap_near(u1, u0);
-        }
-        // Adopt the ring-assigned branch for every end vertex exactly:
-        // the anchor may pick a branch one whole turn off the ring's, and
-        // the two ends can need *different* turns - a turns-shift on the
-        // whole piece cannot express that, and mixed branches cancel the
-        // ring's uv area downstream.
-        if let Some(u) = assigned.get(&piece.ends.0) {
-            piece.uv.0.0 = *u;
-        }
-        if let Some(u) = assigned.get(&piece.ends.1) {
-            piece.uv.1.0 = *u;
-        }
-        // Re-check piece self-consistency after shifts.
-        let drift = piece.uv.1.0 - piece.uv.0.0;
-        if drift > std::f64::consts::PI {
-            piece.uv.1.0 -= tau * (drift / tau).round();
-        } else if drift < -std::f64::consts::PI {
-            piece.uv.1.0 += tau * ((-drift) / tau).round();
-        }
-        let u0 = piece.uv.0.0;
-        let u1 = piece.uv.1.0;
-        assigned.entry(piece.ends.0).or_insert(u0);
-        assigned.entry(piece.ends.1).or_insert(u1);
-        // The direction must agree with the *fixed* uv: pieces whose raw
-        // image crossed the seam had their chord computed on wrapped
-        // coordinates and point backwards otherwise, which reorders every
-        // turn they take in the wire walk.
-        piece.dir = uv_dir_straight(piece.uv.0, piece.uv.1, t);
-    }
-}
-
-/// One ring's signed uv area from its built pieces (order-independent for
-/// a closed ring): chord shoelace plus the plane-circle segment
-/// corrections, all in the built (traversal) direction. The correction's
-/// delta is the raw parameter advance of that direction (`face_forward`),
-/// not the stored uv order.
-fn ring_uv_area(surface: &Surface, pieces: &[UvPiece]) -> f64 {
-    let mut twice = 0.0;
-    for piece in pieces {
-        let (a, b) = (piece.uv.0, piece.uv.1);
-        twice += a.0 * b.1 - b.0 * a.1;
-        if let (Surface::Plane(plane), Curve3::Circle(c)) = (surface, &piece.curve) {
-            // The stored uv runs along the face loop, whose relation to the
-            // raw curve direction is `face_forward`.
-            let delta = if piece.face_forward {
-                piece.range.1 - piece.range.0
-            } else {
-                piece.range.0 - piece.range.1
-            };
-            twice += ocad_topoalgo::planar_arc_twice_area(c, delta, &plane.normal());
-        }
-    }
-    twice / 2.0
-}
-
-/// Uv direction of a straight-in-uv piece (lines everywhere; cylinder-wall
-/// latitude arcs are horizontal segments in uv).
-fn uv_dir_straight(from: (f64, f64), to: (f64, f64), t: &Tolerances) -> (f64, f64) {
-    let du = to.0 - from.0;
-    let dv = to.1 - from.1;
-    let n = (du * du + dv * dv).sqrt();
-    if n <= t.linear {
-        (1.0, 0.0)
-    } else {
-        (du / n, dv / n)
-    }
-}
-
-/// Uv direction of a section piece at its start (parameter order). A
-/// circle arc on a plane curves in uv; its tangent is the in-plane
-/// derivative projected to uv.
-fn uv_dir_of_curve(
-    surface: &Surface,
-    curve: &Curve3,
-    _range: (f64, f64),
-    uv_from: (f64, f64),
-    uv_to: (f64, f64),
-    t: &Tolerances,
-) -> Result<(f64, f64), BoolError> {
-    match (surface, curve) {
-        (Surface::Plane(plane), Curve3::Circle(c)) => {
-            let center = ocad_topoalgo::surface_to_uv(surface, c.center())
-                .map_err(|_| BoolError::UnsupportedGeometry("uv direction".into()))?;
-            let du = uv_from.0 - center.0;
-            let dv = uv_from.1 - center.1;
-            let n = (du * du + dv * dv).sqrt();
-            if n <= t.linear {
-                return Err(BoolError::Undecidable("zero uv radius".into()));
-            }
-            let radial = (du / n, dv / n);
-            // Tangent = radial rotated a quarter turn, signed by the arc's
-            // winding against the plane's parametrization normal.
-            let winding = if c.normal().dot(&plane.normal()) >= 0.0 {
-                1.0
-            } else {
-                -1.0
-            };
-            Ok((-radial.1 * winding, radial.0 * winding))
-        }
-        _ => Ok(uv_dir_straight(uv_from, uv_to, t)),
-    }
-}
-
-/// Traces closed cycles over directed uv pieces with the reference rule:
-/// at each node take the smallest clockwise turn from the reversed
-/// incoming direction (the reference's wire splitter, clockwise-angle
-/// rule); every traced face keeps its interior on the left.
-#[allow(clippy::needless_range_loop)]
-fn wire_walk(label: &str, pieces: &[UvPiece]) -> Result<Vec<Vec<(usize, bool)>>, BoolError> {
-    let n = pieces.len();
-    let mut used = vec![false; 2 * n];
-    let ends_of = |he: usize| {
-        let piece = &pieces[he / 2];
-        if he.is_multiple_of(2) {
-            piece.ends
-        } else {
-            (piece.ends.1, piece.ends.0)
-        }
-    };
-    let dir_of = |he: usize| {
-        let piece = &pieces[he / 2];
-        if he.is_multiple_of(2) {
-            piece.dir
-        } else {
-            (-piece.dir.0, -piece.dir.1)
-        }
-    };
-    let angle_of = |d: (f64, f64)| ocad_math::deterministic::atan2(d.1, d.0);
-    let mut loops = Vec::new();
-    for start in 0..(2 * n) {
-        if used[start] {
-            continue;
-        }
-        // One walk: pieces join at shared vertices; the cycle closes when
-        // the traversal returns to the start piece's from-vertex (for a
-        // closed piece that is immediate). Never step back along the piece
-        // just used, and never reuse a piece inside the walk.
-        let start_from = ends_of(start).0;
-        let mut chain: Vec<usize> = Vec::new();
-        let mut current = start;
-        loop {
-            chain.push(current);
-            used[current] = true;
-            if ends_of(current).1 == start_from {
-                break;
-            }
-            let node = ends_of(current).1;
-            let back = angle_of(dir_of(current)) + std::f64::consts::PI;
-            let mut best: Option<usize> = None;
-            let mut best_turn = f64::INFINITY;
-            for candidate in 0..(2 * n) {
-                if candidate == current ^ 1 || used[candidate] || chain.contains(&candidate) {
-                    continue;
-                }
-                // Reference wire-splitter rule: the candidates
-                // are the ways out of the current node only; the smallest
-                // clockwise turn from the reversed incoming direction
-                // picks among them.
-                if ends_of(candidate).0 != node {
-                    continue;
-                }
-                let turn = (back - angle_of(dir_of(candidate))).rem_euclid(std::f64::consts::TAU);
-                if turn < best_turn {
-                    best_turn = turn;
-                    best = Some(candidate);
-                }
-            }
-            let Some(next) = best else {
-                return Err(BoolError::Undecidable(format!(
-                    "wire walk stuck: face {label}, node {node}, chain {} of {} pieces",
-                    chain.len(),
-                    n
-                )));
-            };
-
-            current = next;
-            if chain.len() > 2 * n {
-                return Err(BoolError::Undecidable("wire walk overrun".into()));
-            }
-        }
-        loops.push(
-            chain
-                .iter()
-                .map(|&he| (he / 2, he % 2 == 0))
-                .collect::<Vec<(usize, bool)>>(),
-        );
-    }
-    Ok(loops)
-}
-
-/// Signed uv area per traced cycle (chord shoelace + exact circular
-/// segment corrections for arcs that curve in uv).
-fn with_areas(
-    own: &Body,
-    face: FaceId,
-    split: &Split,
-    cycles: &[Vec<(usize, bool)>],
-    pieces: &[UvPiece],
-) -> Result<Vec<Cycle>, BoolError> {
-    let geometry = own.face(face).map_err(|_| BoolError::Missing)?;
-    let surface = geometry.surface.clone();
-    let mut out = Vec::with_capacity(cycles.len());
-    for cycle in cycles {
-        let mut twice = 0.0;
-        for &(piece, forward) in cycle {
-            let uv_piece = &pieces[piece];
-            let (a, b) = if forward {
-                (uv_piece.uv.0, uv_piece.uv.1)
-            } else {
-                (uv_piece.uv.1, uv_piece.uv.0)
-            };
-            twice += a.0 * b.1 - b.0 * a.1;
-            // Arc correction on planes: the uv image of a 3D circle is a
-            // circular arc whose chord misses the exact segment area.
-            // Cylinder-wall latitude arcs are straight in uv: no
-            // correction (the same rule the measurement crate uses).
-            if let (Surface::Plane(plane), Curve3::Circle(c)) = (&surface, &uv_piece.curve) {
-                // The correction runs along the traversal's *raw* parameter
-                // direction: the walk flag is frame-relative (pieces of
-                // backward parent uses are stored along the loop, not along
-                // the curve), so raw = walk XOR face_forward.
-                let along_raw = forward == uv_piece.face_forward;
-                let span = split.piece_range(uv_piece.piece);
-                let delta = if along_raw {
-                    span.1 - span.0
-                } else {
-                    span.0 - span.1
-                };
-                twice += ocad_topoalgo::planar_arc_twice_area(c, delta, &plane.normal());
-            }
-        }
-        out.push(Cycle {
-            uses: cycle.clone(),
-            area: twice / 2.0,
-        });
-    }
-    Ok(out)
-}
-
-/// Reverses one group of traced cycles wholesale: every cycle flips
-/// traversal, keeping the outer/hole relationship intact.
+/// Reverses one region wholesale: every cycle flipped together, preserving
+/// the outer/hole relationship.
 fn flip_cycles(cycles: &mut [Cycle]) {
     for cycle in cycles {
         cycle.area = -cycle.area;
         cycle.uses.reverse();
         for use_ in cycle.uses.iter_mut() {
-            use_.1 = !use_.1;
+            use_.1 = use_.1.flipped();
         }
     }
 }
 
-/// Normalizes one face's traced cycles so the material regions wind
-/// positive: drops the exterior boundary and reorients a fully mirrored
-/// partition.
-///
-/// The walk traces every half-edge once, so a face's partition is one
-/// DCEL decomposition - but which side of it comes out positive depends
-/// on how the operand's loop uses happened to orient the pieces. Two
-/// structural facts hold regardless:
-/// - the *exterior* boundary (the whole-face ring) has no twin in the
-///   partition and its area equals the sum of the region areas;
-/// - a partition whose every cycle is negative is the exact mirror of
-///   its positive twin and flips wholesale.
-fn normalize_face_cycles(cycles: &mut Vec<Cycle>, t: &Tolerances) {
-    if cycles.len() < 2 {
-        return;
-    }
-    let total: f64 = cycles.iter().map(|c| c.area.abs()).sum();
-    if total <= t.linear {
-        return;
-    }
-    let tol = total * 1e-6;
-    let exterior = (0..cycles.len()).position(|i| {
-        let a = cycles[i].area.abs();
-        // Covers the union: twice its area is the whole partition area,
-        // and an exterior has no twin of equal |area| in the partition.
-        (2.0 * a - total).abs() <= tol
-            && !cycles
-                .iter()
-                .enumerate()
-                .any(|(j, c)| j != i && (c.area.abs() - a).abs() <= tol)
-    });
-    if let Some(i) = exterior {
-        cycles.remove(i);
-    }
-    if cycles.iter().all(|c| c.area < 0.0) {
-        flip_cycles(cycles);
-    }
-}
-
-/// Groups cycles into regions: positive cycles are outers, negative cycles
-/// are holes of the smallest containing positive cycle, negatives with no
-/// container bound the infinite face and are dropped. A cycle's mirror twin
-/// (the same pieces walked the other way) never contains it — one boundary
-/// is not a hole of itself.
-fn group_cycles(
-    cycles: &[Cycle],
-    pieces: &[UvPiece],
-    surface: &Surface,
-    t: &Tolerances,
-) -> Result<Vec<Vec<Cycle>>, BoolError> {
-    let mut outers: Vec<usize> = Vec::new();
-    let mut holes: Vec<usize> = Vec::new();
-    for (index, cycle) in cycles.iter().enumerate() {
-        if cycle.area > 0.0 {
-            outers.push(index);
-        } else {
-            holes.push(index);
-        }
-    }
-    let mut groups: Vec<Vec<Cycle>> = outers.iter().map(|&i| vec![cycles[i].clone()]).collect();
-    for &hole in &holes {
-        let sample = left_of_cycle(&cycles[hole], pieces, surface, t)?;
-        let mut best: Option<(usize, f64)> = None;
-        for (group_index, &outer) in outers.iter().enumerate() {
-            if mirror_cycles(&cycles[hole], &cycles[outer]) {
-                continue;
-            }
-            if uv_even_odd(sample, &cycles[outer], pieces) {
-                let area = cycles[outer].area;
-                if best.is_none_or(|(_, a)| area < a) {
-                    best = Some((group_index, area));
-                }
-            }
-        }
-        if let Some((group_index, _)) = best {
-            groups[group_index].push(cycles[hole].clone());
-        }
-        // No container: the cycle bounds the infinite face; drop it. Its
-        // positive twin (the mirror outer — the disc cell of a through
-        // hole) is a genuine region here: whether it survives is the
-        // operation's decision (region_kept), not grouping's.
-    }
-    Ok(groups)
-}
-
-/// Whether two cycles traverse the same piece multiset in opposite
-/// directions — the walk's two orientations of one boundary.
-fn mirror_cycles(a: &Cycle, b: &Cycle) -> bool {
-    if a.uses.len() != b.uses.len() {
-        return false;
-    }
-    let mut flipped: Vec<(usize, bool)> = a.uses.iter().map(|&(p, f)| (p, !f)).collect();
-    flipped.sort_unstable();
-    let mut other = b.uses.clone();
-    other.sort_unstable();
-    flipped == other
-}
-
-/// A witness point inside the face area one cycle bounds: just left of the
-/// first non-degenerate piece's midpoint. A cycle of closed pieces alone
-/// (a full-circle rim) has no chord to nudge off, so its witness is the
-/// projected curve center — the one point every rim traversal encloses.
-fn left_of_cycle(
-    cycle: &Cycle,
-    pieces: &[UvPiece],
-    surface: &Surface,
-    t: &Tolerances,
-) -> Result<(f64, f64), BoolError> {
-    if cycle.uses.is_empty() {
-        return Err(BoolError::Undecidable("empty cycle".into()));
-    }
-    for &(piece, forward) in &cycle.uses {
-        let uv_piece = &pieces[piece];
-        let (a, b) = if forward {
-            (uv_piece.uv.0, uv_piece.uv.1)
-        } else {
-            (uv_piece.uv.1, uv_piece.uv.0)
-        };
-        let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
-        let d = (b.0 - a.0, b.1 - a.1);
-        let n = (d.0 * d.0 + d.1 * d.1).sqrt();
-        if n <= t.linear {
-            continue;
-        }
-        // Left normal of the traversal direction.
-        let left = (-d.1 / n, d.0 / n);
-        return Ok((mid.0 + left.0 * 1e-6, mid.1 + left.1 * 1e-6));
-    }
-    for &(piece, _) in &cycle.uses {
-        if let Curve3::Circle(c) = &pieces[piece].curve {
-            return ocad_topoalgo::surface_to_uv(surface, c.center())
-                .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()));
-        }
-    }
-    Err(BoolError::Undecidable("degenerate cycle witness".into()))
-}
-
-/// Even-odd containment of a uv point against one cycle's piece chords.
-fn uv_even_odd(point: (f64, f64), cycle: &Cycle, pieces: &[UvPiece]) -> bool {
-    let mut crossings = 0usize;
-    for &(piece, forward) in &cycle.uses {
-        let uv_piece = &pieces[piece];
-        let (a, b) = if forward {
-            (uv_piece.uv.0, uv_piece.uv.1)
-        } else {
-            (uv_piece.uv.1, uv_piece.uv.0)
-        };
-        if (a.1 > point.1) != (b.1 > point.1) {
-            let s = (point.1 - a.1) / (b.1 - a.1);
-            let u_hit = a.0 + s * (b.0 - a.0);
-            if u_hit > point.0 {
-                crossings += 1;
-            }
-        }
-    }
-    crossings % 2 == 1
-}
-
-/// The operation's keep table for one region boundary: does the result
-/// keep material on this region's material side (`other_point` = the
-/// classification of that side against the other operand)? Boundary
-/// answers are the callers' concern (a piece on the other operand's
-/// boundary cannot decide and is skipped).
 fn op_keeps(op: BoolOp, side: Side, other_point: PointClass) -> bool {
     match other_point {
         PointClass::Inside => {
@@ -1935,12 +1234,12 @@ fn op_keeps(op: BoolOp, side: Side, other_point: PointClass) -> bool {
     }
 }
 
-/// Keeps or drops one region group by probing the material side at the
-/// outer cycle's first piece midpoint: both sides are classified against
-/// the region's own operand (a real boundary has material on exactly one
-/// side — hole openings and far-side cycles fail this and drop), then the
-/// material side is classified against the other operand and the op table
-/// decides.
+/// Keeps or drops one region group (its outer cycle plus holes) by
+/// probing the material side at the outer cycle's pieces: both sides are
+/// classified against the region's own operand (a real boundary has
+/// material on exactly one side — hole openings and far-side cycles fail
+/// this and drop), then the material side is classified against the other
+/// operand and the op table decides.
 #[allow(clippy::too_many_arguments)]
 fn region_kept(
     op: BoolOp,
@@ -1948,13 +1247,10 @@ fn region_kept(
     other: &Body,
     side: Side,
     face: FaceId,
-    group: &[Cycle],
-    pieces: &[UvPiece],
+    outer: &crate::arrange::ArrCycle,
+    arrangement: &crate::arrange::Arrangement,
     t: &Tolerances,
 ) -> Result<bool, BoolError> {
-    let Some(outer) = group.first() else {
-        return Ok(false);
-    };
     let geometry = own.face(face).map_err(|_| BoolError::Missing)?;
     // Material-side offsets must move *off* the face's surface. A plane's
     // offset direction is its normal; a cylinder wall's is the true radial
@@ -2000,12 +1296,13 @@ fn region_kept(
         }
     };
     let mut kept_decision: Option<bool> = None;
-    for &(piece, forward) in &outer.uses {
-        let uv_piece = &pieces[piece];
-        let (a, b) = if forward {
-            (uv_piece.uv.0, uv_piece.uv.1)
+    for &(occ, sense) in &outer.uses {
+        let piece = arrangement.pieces[occ].piece;
+        let copy = &arrangement.pieces[occ].copy;
+        let (a, b) = if sense.is_forward() {
+            (copy.from, copy.to)
         } else {
-            (uv_piece.uv.1, uv_piece.uv.0)
+            (copy.to, copy.from)
         };
         let mid_uv = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
         let d = (b.0 - a.0, b.1 - a.1);
@@ -2026,6 +1323,11 @@ fn region_kept(
         // One classify answers the own material side: a valid solid
         // holds material on exactly one side of the face.
         let own_in = state(own, sample - eps * offset)?;
+        if std::env::var("OCAD_KEPT_DEBUG").is_ok() {
+            eprintln!(
+                "probe face {face:?}: piece {piece} own_in {own_in:?} other_in {other_in:?} other_out {other_out:?}"
+            );
+        }
         let (material_other, void_other) = if own_in == PointClass::Inside {
             (other_in, other_out)
         } else {
@@ -2110,10 +1412,29 @@ fn region_kept(
     // pieces, branch-aligned in u) - clears the uv seam of closed rings.
     let mut uv_sum = (0.0, 0.0);
     let mut count = 0usize;
-    for &(piece, _) in &outer.uses {
-        let uv_piece = &pieces[piece];
-        let mid_param = (uv_piece.range.0 + uv_piece.range.1) / 2.0;
-        let mid3d = match &uv_piece.curve {
+    for &(occ, _) in &outer.uses {
+        let arr_piece = &arrangement.pieces[occ];
+        // A closed disc boundary (a Direct circle payload with coincident
+        // endpoints) witnesses at its projected CENTER - the parametric
+        // midpoint is a rim point and classifies as boundary.
+        if let (Curve3::Circle(circle3), ocad_geom::Curve2::Circle(_)) =
+            (&arr_piece.curve, &arr_piece.copy.curve)
+        {
+            let closed = (arr_piece.copy.from.0 - arr_piece.copy.to.0).abs() <= t.linear
+                && (arr_piece.copy.from.1 - arr_piece.copy.to.1).abs() <= t.linear;
+            if closed {
+                let mid3d = circle3.point((arr_piece.range.0 + arr_piece.range.1) / 2.0);
+                let center = ocad_topoalgo::surface_to_uv(&geometry.surface, circle3.center())
+                    .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()))?;
+                uv_sum.0 += center.0;
+                uv_sum.1 += center.1;
+                let _ = mid3d;
+                count += 1;
+                continue;
+            }
+        }
+        let mid_param = (arr_piece.range.0 + arr_piece.range.1) / 2.0;
+        let mid3d = match &arr_piece.curve {
             Curve3::Line(l) => l.point(mid_param),
             Curve3::Circle(c) => c.point(mid_param),
             Curve3::Ellipse(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) => {
@@ -2125,12 +1446,19 @@ fn region_kept(
         };
         let mid = ocad_topoalgo::surface_to_uv(&geometry.surface, mid3d)
             .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()))?;
-        let tau = std::f64::consts::TAU;
-        let mut du = (mid.0 - uv_piece.uv.0.0).rem_euclid(tau);
-        if du > std::f64::consts::PI {
-            du -= tau;
-        }
-        uv_sum.0 += uv_piece.uv.0.0 + du;
+        // Branch-align u only on u-periodic faces; a plane's uv is
+        // already exact and must not wrap.
+        let u = if matches!(&geometry.surface, Surface::Cylinder(_)) {
+            let tau = std::f64::consts::TAU;
+            let mut du = (mid.0 - arr_piece.copy.from.0).rem_euclid(tau);
+            if du > std::f64::consts::PI {
+                du -= tau;
+            }
+            arr_piece.copy.from.0 + du
+        } else {
+            mid.0
+        };
+        uv_sum.0 += u;
         uv_sum.1 += mid.1;
         count += 1;
     }
@@ -2221,8 +1549,14 @@ fn rebuild(
         let invert = flip_all != material_flip;
         let mut loops = Vec::new();
         for cycle in &region.cycles {
+            if std::env::var("OCAD_ARR_DEBUG").is_ok() {
+                eprintln!(
+                    "region face {:?} side {:?} cycle uses {:?} invert {invert}",
+                    region.face, region.side, cycle.uses
+                );
+            }
             let mut uses = Vec::new();
-            for &(piece, forward) in &cycle.uses {
+            for &(piece, use_sense) in &cycle.uses {
                 let (id, weld_flip) = match edge_ids.get(&piece) {
                     Some(id) => (*id, false),
                     None => {
@@ -2324,11 +1658,11 @@ fn rebuild(
                 };
                 uses.push(EdgeUse {
                     edge: id,
-                    sense: ocad_topo::Sense::from_bool(if invert != weld_flip {
-                        !forward
+                    sense: if invert != weld_flip {
+                        use_sense.flipped()
                     } else {
-                        forward
-                    }),
+                        use_sense
+                    },
                 });
             }
             if invert {
@@ -2339,6 +1673,16 @@ fn rebuild(
         let face = builder
             .add_face(geometry.surface.clone(), geometry.sense, loops.clone(), t)
             .map_err(|e| {
+                if std::env::var("OCAD_ARR_DEBUG").is_ok() {
+                    for (position, use_) in loops[0].uses.iter().enumerate() {
+                        let start = builder.peek().topo().edge_start(use_.edge);
+                        let end = builder.peek().topo().edge_end(use_.edge);
+                        eprintln!(
+                            "loop use {position}: edge {:?} sense {:?} start {start:?} end {end:?}",
+                            use_.edge, use_.sense
+                        );
+                    }
+                }
                 BoolError::InvalidResult(format!(
                     "face {:?} side {:?} rejected: {e}",
                     region.face, region.side
@@ -2509,515 +1853,6 @@ fn edge_bounds(
     Some((min, max))
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod wire_walk_tests {
-    use super::*;
-    use nalgebra::Vector3;
-    use ocad_geom::Line3;
-
-    /// One straight-in-uv piece for the walk tests (payload line unused by
-    /// the walk itself).
-    fn piece(
-        index: usize,
-        from: usize,
-        to: usize,
-        uv_from: (f64, f64),
-        uv_to: (f64, f64),
-    ) -> UvPiece {
-        let (du, dv) = (uv_to.0 - uv_from.0, uv_to.1 - uv_from.1);
-        let n = (du * du + dv * dv).sqrt();
-        let dir = if n <= 1e-12 {
-            (1.0, 0.0)
-        } else {
-            (du / n, dv / n)
-        };
-        UvPiece {
-            piece: index,
-            ends: (from, to),
-            uv: (uv_from, uv_to),
-            dir,
-            curve: Curve3::Line(
-                Line3::try_new(
-                    Point3::new(uv_from.0, uv_from.1, 0.0),
-                    Vector3::new(1.0, 0.0, 0.0),
-                )
-                .unwrap(),
-            ),
-            range: (0.0, 1.0),
-            face_forward: true,
-        }
-    }
-
-    /// A closed-in-uv piece (full circle rim, both ends on one vertex) for
-    /// the interior-disc fixture: a circle centered on the uv point, so
-    /// the grouping witness can fall back to its projected center.
-    fn closed_piece(index: usize, vertex: usize, uv: (f64, f64)) -> UvPiece {
-        UvPiece {
-            piece: index,
-            ends: (vertex, vertex),
-            uv: (uv, uv),
-            dir: (1.0, 0.0),
-            curve: Curve3::Circle(
-                ocad_geom::Circle3::try_new(
-                    Point3::new(uv.0, uv.1, 0.0),
-                    Vector3::new(1.0, 0.0, 0.0),
-                    Vector3::new(0.0, 1.0, 0.0),
-                    0.4,
-                )
-                .unwrap(),
-            ),
-            range: (0.0, 1.0),
-            face_forward: true,
-        }
-    }
-
-    #[test]
-    fn interior_disc_groups_as_region_and_hole() {
-        // The through-hole face structure: a square ring plus an interior
-        // disc rim, no shared vertices, so the walk yields four cycles —
-        // the ring and the disc, each with its mirror twin. The groups
-        // must be [ring outer + disc hole] and [disc region]: the disc's
-        // positive twin is the genuine disc cell whose keeping is the
-        // operation's decision (region_kept), not something grouping may
-        // drop. Dropping it tore the through-hole results (the cylinder
-        // cap regions vanished and the result shell lost the disc pieces).
-        let pieces = vec![
-            piece(0, 0, 1, (0.0, 0.0), (1.0, 0.0)),
-            piece(1, 1, 2, (1.0, 0.0), (1.0, 1.0)),
-            piece(2, 2, 3, (1.0, 1.0), (0.0, 1.0)),
-            piece(3, 3, 0, (0.0, 1.0), (0.0, 0.0)),
-            closed_piece(4, 9, (0.7, 0.5)),
-        ];
-        let disc_area = std::f64::consts::PI * 0.16;
-        let cycles = vec![
-            Cycle {
-                uses: vec![(0, true), (1, true), (2, true), (3, true)],
-                area: 1.0,
-            },
-            Cycle {
-                uses: vec![(0, false), (3, false), (2, false), (1, false)],
-                area: -1.0,
-            },
-            Cycle {
-                uses: vec![(4, true)],
-                area: disc_area,
-            },
-            Cycle {
-                uses: vec![(4, false)],
-                area: -disc_area,
-            },
-        ];
-        let surface = Surface::Plane(
-            ocad_geom::Plane::try_new(
-                Point3::new(0.0, 0.0, 0.0),
-                Vector3::new(1.0, 0.0, 0.0),
-                Vector3::new(0.0, 1.0, 0.0),
-            )
-            .unwrap(),
-        );
-        let groups = group_cycles(&cycles, &pieces, &surface, &Tolerances::spike()).unwrap();
-        assert_eq!(groups.len(), 2, "ring-with-hole group + disc group");
-        let ring_group = groups
-            .iter()
-            .find(|g| (g[0].area - 1.0).abs() < 1e-9)
-            .expect("ring outer group");
-        assert_eq!(ring_group.len(), 2, "ring outer + disc hole");
-        assert!((ring_group[1].area + disc_area).abs() < 1e-9, "disc hole");
-        let disc_group = groups
-            .iter()
-            .find(|g| (g[0].area - disc_area).abs() < 1e-9)
-            .expect("the disc cell must survive grouping");
-        assert_eq!(disc_group.len(), 1, "disc region has no holes");
-    }
-
-    #[test]
-    fn probe_rectangle_walks_both_directions() {
-        // The axis-aligned rectangle the as1 probe failed on: every side
-        // has a parallel twin at another node, so node-blind continuation
-        // jumps between them instead of closing. The reference rule
-        // yields the face twice — once per direction — covering every
-        // half-edge exactly once.
-        let pieces = vec![
-            piece(4, 0, 3, (-40.0, 20.0), (140.0, 20.0)),
-            piece(3, 3, 2, (140.0, 20.0), (140.0, 0.0)),
-            piece(2, 2, 1, (140.0, 0.0), (-40.0, 0.0)),
-            piece(1, 1, 0, (-40.0, 0.0), (-40.0, 20.0)),
-        ];
-        let loops = wire_walk("test rectangle", &pieces).unwrap();
-        assert_eq!(loops.len(), 2, "face loop + reversed twin");
-        let mut uses: Vec<usize> = Vec::new();
-        for loop_ in &loops {
-            assert_eq!(loop_.len(), 4);
-            uses.extend(loop_.iter().map(|&(p, _)| p));
-        }
-        uses.sort();
-        assert_eq!(uses, [0, 0, 1, 1, 2, 2, 3, 3]);
-        let forward = loops.iter().any(|l| l.iter().all(|&(_, f)| f));
-        let backward = loops.iter().any(|l| l.iter().all(|&(_, f)| !f));
-        assert!(forward && backward, "one all-forward, one all-backward");
-    }
-
-    #[test]
-    fn touching_rectangles_do_not_mix() {
-        // Two rectangles sharing exactly one corner: the degree-4 node
-        // dispatches by the clockwise-turn rule (face on the left), so
-        // each rectangle walks its own positive cycle and the combined
-        // exterior walks as one negative cycle — no bleed between them.
-        let pieces = vec![
-            piece(0, 0, 1, (0.0, 0.0), (1.0, 0.0)),
-            piece(1, 1, 2, (1.0, 0.0), (1.0, 1.0)),
-            piece(2, 2, 3, (1.0, 1.0), (0.0, 1.0)),
-            piece(3, 3, 0, (0.0, 1.0), (0.0, 0.0)),
-            piece(4, 2, 4, (1.0, 1.0), (2.0, 1.0)),
-            piece(5, 4, 5, (2.0, 1.0), (2.0, 2.0)),
-            piece(6, 5, 6, (2.0, 2.0), (1.0, 2.0)),
-            piece(7, 6, 2, (1.0, 2.0), (1.0, 1.0)),
-        ];
-        let loops = wire_walk("test touching", &pieces).unwrap();
-        assert_eq!(loops.len(), 3, "rect1 + rect2 + combined exterior");
-        let total: usize = loops.iter().map(|l| l.len()).sum();
-        assert_eq!(total, 16, "every half-edge exactly once");
-        let rect1 = loops
-            .iter()
-            .any(|l| l.len() == 4 && l.iter().all(|&(p, f)| [0, 1, 2, 3].contains(&p) && f));
-        let rect2 = loops
-            .iter()
-            .any(|l| l.len() == 4 && l.iter().all(|&(p, f)| [4, 5, 6, 7].contains(&p) && f));
-        assert!(rect1 && rect2, "each rectangle walks forward as one loop");
-    }
-
-    /// Builds a box `x0..x1, y0..y1, z0..z1`. With `backward_loops` the
-    /// face loops run clockwise around the outward normal and `sense` is
-    /// false - the shape the STEP loader produces for flipped faces.
-    fn box_body(lo: [f64; 3], hi: [f64; 3], backward_loops: bool) -> ocad_brep::Body {
-        use ocad_geom::{Line3, Plane};
-        let t = Tolerances::spike();
-        let corners = [
-            [lo[0], lo[1], lo[2]],
-            [hi[0], lo[1], lo[2]],
-            [hi[0], lo[1], hi[2]],
-            [lo[0], lo[1], hi[2]],
-            [lo[0], hi[1], lo[2]],
-            [hi[0], hi[1], lo[2]],
-            [hi[0], hi[1], hi[2]],
-            [lo[0], hi[1], hi[2]],
-        ];
-        let mut b = BodyBuilder::new();
-        let v: Vec<_> = corners
-            .iter()
-            .map(|c| b.add_vertex(Point3::new(c[0], c[1], c[2])))
-            .collect();
-        let pairs = [
-            (0usize, 1usize),
-            (1, 2),
-            (2, 3),
-            (3, 0),
-            (4, 5),
-            (5, 6),
-            (6, 7),
-            (7, 4),
-            (0, 4),
-            (1, 5),
-            (2, 6),
-            (3, 7),
-        ];
-        let mut edges = Vec::new();
-        for (a, c) in pairs {
-            let pa = Point3::new(corners[a][0], corners[a][1], corners[a][2]);
-            let pc = Point3::new(corners[c][0], corners[c][1], corners[c][2]);
-            let dir = (pc - pa).normalize();
-            let len = (pc - pa).norm();
-            let e = b
-                .add_edge(
-                    Curve3::Line(Line3::try_new(pa, dir).unwrap()),
-                    (0.0, len),
-                    v[a],
-                    v[c],
-                    &t,
-                )
-                .unwrap();
-            edges.push(e);
-        }
-        let edge_of = |a: usize, c: usize| -> (ocad_topo::EdgeId, bool) {
-            for (i, &(x, y)) in pairs.iter().enumerate() {
-                if (x == a && y == c) || (x == c && y == a) {
-                    return (edges[i], x == a && y == c);
-                }
-            }
-            unreachable!("box edge {a}-{c}");
-        };
-        // (loop order, outward direction of this box face).
-        let quads: [([usize; 4], [f64; 3]); 6] = [
-            ([3, 2, 1, 0], [0.0, -1.0, 0.0]),
-            ([4, 5, 6, 7], [0.0, 1.0, 0.0]),
-            ([0, 1, 5, 4], [0.0, 0.0, -1.0]),
-            ([1, 2, 6, 5], [1.0, 0.0, 0.0]),
-            ([2, 3, 7, 6], [0.0, 0.0, 1.0]),
-            ([3, 0, 4, 7], [-1.0, 0.0, 0.0]),
-        ];
-        let corner = |i: usize| Point3::new(corners[i][0], corners[i][1], corners[i][2]);
-        let mut faces = Vec::new();
-        for (order, outward) in quads {
-            let mut uses = Vec::new();
-            let mut chain = order;
-            if backward_loops {
-                chain.reverse();
-            }
-            // edge_of's flag already reads "traverses chain order".
-            for win in chain.windows(2) {
-                let (e, forward) = edge_of(win[0], win[1]);
-                uses.push(EdgeUse {
-                    edge: e,
-                    sense: ocad_topo::Sense::from_bool(forward),
-                });
-            }
-            let (e, forward) = edge_of(chain[3], chain[0]);
-            uses.push(EdgeUse {
-                edge: e,
-                sense: ocad_topo::Sense::from_bool(forward),
-            });
-            // The plane comes from the chain's own corners, so the
-            // parametrization follows the stored traversal and the loops
-            // always wind +uv around it; `sense` then just records whether
-            // that param normal is the true outward (as the loader does).
-            // The reversed chain keeps the use flags mostly backward
-            // against the edge storage - the STEP-style stress.
-            let origin = corner(chain[0]);
-            let u = (corner(chain[1]) - origin).normalize();
-            let w = (corner(chain[3]) - origin).normalize();
-            let outward = Vector3::new(outward[0], outward[1], outward[2]);
-            let sense = u.cross(&w).dot(&outward) > 0.0;
-            let face = b
-                .add_face(
-                    ocad_brep::Surface::Plane(Plane::try_new(origin, u, w).unwrap()),
-                    sense,
-                    vec![Loop { uses }],
-                    &t,
-                )
-                .unwrap();
-            faces.push(face);
-        }
-        let shell = b
-            .add_shell(
-                faces
-                    .iter()
-                    .map(|f| ocad_topo::FaceUse {
-                        face: *f,
-                        sense: Sense::Forward,
-                    })
-                    .collect(),
-                &t,
-            )
-            .unwrap();
-        b.add_solid(shell).unwrap();
-        b.build()
-    }
-
-    #[test]
-    fn cut_two_boxes_end_to_end() {
-        let t = Tolerances::spike();
-        // Plate 4 x 2 x 2 minus a tool box standing through its top.
-        let plate = box_body([0.0, 0.0, 0.0], [4.0, 2.0, 2.0], false);
-        let tool = box_body([1.0, 0.5, 1.0], [3.0, 2.5, 3.0], false);
-        let result = boolean(BoolOp::Cut, &plate, &tool, &t).expect("cut");
-        let volume = ocad_topoalgo::solid_volume(&result, SolidId(0), &t).unwrap();
-        assert!((volume - 13.0).abs() < 1e-9, "volume {volume}");
-    }
-
-    #[test]
-    fn cut_with_backward_face_uses_rebuilds() {
-        // Same cut with the plate's loops loaded backward (STEP-style
-        // flipped faces): the region rebuild must translate the walk's
-        // uv-frame flags back to raw edge orientations.
-        let t = Tolerances::spike();
-        let plate = box_body([0.0, 0.0, 0.0], [4.0, 2.0, 2.0], true);
-        let tool = box_body([1.0, 0.5, 1.0], [3.0, 2.5, 3.0], false);
-        let result = boolean(BoolOp::Cut, &plate, &tool, &t).expect("cut");
-        let volume = ocad_topoalgo::solid_volume(&result, SolidId(0), &t).unwrap();
-        assert!((volume - 13.0).abs() < 1e-9, "volume {volume}");
-    }
-
-    #[test]
-    fn closed_piece_forms_its_own_loop() {
-        // A piece with both ends on one vertex (full circle) closes
-        // immediately in both directions; the remaining rectangle walks
-        // as two loops, one per direction.
-        let pieces = vec![
-            piece(0, 7, 7, (3.0, 0.0), (3.0, 0.0)),
-            piece(1, 0, 1, (0.0, 0.0), (1.0, 0.0)),
-            piece(2, 1, 2, (1.0, 0.0), (1.0, 1.0)),
-            piece(3, 2, 3, (1.0, 1.0), (0.0, 1.0)),
-            piece(4, 3, 0, (0.0, 1.0), (0.0, 0.0)),
-        ];
-        let loops = wire_walk("test closed", &pieces).unwrap();
-        assert_eq!(loops.len(), 4, "closed piece fwd+rev, rectangle fwd+rev");
-        assert!(loops.iter().any(|l| l == &vec![(0, true)]));
-        assert!(loops.iter().any(|l| l == &vec![(0, false)]));
-        let rect = loops
-            .iter()
-            .find(|l| l.len() == 4 && l.iter().all(|&(_, f)| f))
-            .expect("rectangle forward loop");
-        let rect_pieces: std::collections::BTreeSet<usize> = rect.iter().map(|&(p, _)| p).collect();
-        assert_eq!(rect_pieces, [1, 2, 3, 4].into_iter().collect());
-    }
-
-    /// A two-half-circle rim whose parent loop used the edges backward
-    /// (STEP-style flipped faces): `face_forward = false` on both pieces.
-    /// The traversal is the circle run clockwise (uv area −πr²), whatever
-    /// flag encodes it — the arc-segment correction's parameter delta must
-    /// come from the *raw* direction of the traversal, never from the walk
-    /// flag alone (which is frame-relative when the parent use was backward).
-    fn backward_rim_fixture() -> (ocad_brep::Body, FaceId, Split, Vec<UvPiece>) {
-        let t = Tolerances::spike();
-        let r = 5.0;
-        let circle = ocad_geom::Circle3::try_new(
-            Point3::new(30.0, 10.0, 0.0),
-            Vector3::new(1.0, 0.0, 0.0),
-            Vector3::new(0.0, 1.0, 0.0),
-            r,
-        )
-        .unwrap();
-        let va = Point3::new(25.0, 10.0, 0.0); // angle pi
-        let vb = Point3::new(35.0, 10.0, 0.0); // angle 0 / tau
-        let mut b = BodyBuilder::new();
-        let v0 = b.add_vertex(va);
-        let v1 = b.add_vertex(vb);
-        let e0 = b
-            .add_edge(
-                Curve3::Circle(circle.clone()),
-                (0.0, std::f64::consts::PI),
-                v1,
-                v0,
-                &t,
-            )
-            .unwrap();
-        let e1 = b
-            .add_edge(
-                Curve3::Circle(circle.clone()),
-                (std::f64::consts::PI, std::f64::consts::TAU),
-                v0,
-                v1,
-                &t,
-            )
-            .unwrap();
-        let face = b
-            .add_face(
-                ocad_brep::Surface::Plane(
-                    ocad_geom::Plane::try_new(
-                        Point3::new(0.0, 0.0, 0.0),
-                        Vector3::new(1.0, 0.0, 0.0),
-                        Vector3::new(0.0, 1.0, 0.0),
-                    )
-                    .unwrap(),
-                ),
-                true,
-                vec![Loop {
-                    uses: vec![
-                        EdgeUse {
-                            edge: e0,
-                            sense: Sense::Reversed,
-                        },
-                        EdgeUse {
-                            edge: e1,
-                            sense: Sense::Reversed,
-                        },
-                    ],
-                }],
-                &t,
-            )
-            .unwrap();
-        let mut split = Split::default();
-        split.points.push(va);
-        split.points.push(vb);
-        split.edges.push(EdgePiece {
-            curve: Curve3::Circle(circle.clone()),
-            edge: e0,
-            side: Side::A,
-            range: (0.0, std::f64::consts::PI),
-            ends: (1, 0),
-        });
-        split.edges.push(EdgePiece {
-            curve: Curve3::Circle(circle.clone()),
-            edge: e1,
-            side: Side::A,
-            range: (std::f64::consts::PI, std::f64::consts::TAU),
-            ends: (0, 1),
-        });
-        // Face-loop traversal of the rim runs the parameters descending
-        // (backward parent uses), so `face_forward` is false while the walk
-        // may still traverse either way.
-        let pieces = vec![
-            UvPiece {
-                piece: 0,
-                ends: (0, 1),
-                uv: ((25.0, 10.0), (35.0, 10.0)),
-                dir: (1.0, 0.0),
-                curve: Curve3::Circle(circle.clone()),
-                range: (0.0, std::f64::consts::PI),
-                face_forward: false,
-            },
-            UvPiece {
-                piece: 1,
-                ends: (1, 0),
-                uv: ((35.0, 10.0), (25.0, 10.0)),
-                dir: (-1.0, 0.0),
-                curve: Curve3::Circle(circle),
-                range: (std::f64::consts::PI, std::f64::consts::TAU),
-                face_forward: false,
-            },
-        ];
-        (b.build(), face, split, pieces)
-    }
-
-    #[test]
-    fn backward_loaded_rim_keeps_true_area() {
-        // Walk flags `true` along face-loop orientation = parameters run
-        // descending = the circle winds clockwise = area −πr².
-        let (body, face, split, pieces) = backward_rim_fixture();
-        let cycles =
-            with_areas(&body, face, &split, &[vec![(0, true), (1, true)]], &pieces).unwrap();
-        let expected = -std::f64::consts::PI * 25.0;
-        assert!(
-            (cycles[0].area - expected).abs() < 1e-9,
-            "area {} vs {expected}",
-            cycles[0].area
-        );
-        // Same ring from the pre-walk normalization path.
-        let surface = body.face(face).unwrap().surface.clone();
-        let area = ring_uv_area(&surface, &pieces);
-        assert!(
-            (area - expected).abs() < 1e-9,
-            "ring area {area} vs {expected}"
-        );
-    }
-
-    #[test]
-    fn forward_loaded_rim_keeps_true_area() {
-        // Mirror traversal on the same backward-loaded fixture: the walk
-        // runs against the face-loop orientation, so the parameters ascend
-        // (0 -> pi -> tau) and the circle winds counter-clockwise.
-        let (body, face, split, pieces) = backward_rim_fixture();
-        let cycles = with_areas(
-            &body,
-            face,
-            &split,
-            &[vec![(0, false), (1, false)]],
-            &pieces,
-        )
-        .unwrap();
-        let expected = std::f64::consts::PI * 25.0;
-        assert!(
-            (cycles[0].area - expected).abs() < 1e-9,
-            "area {} vs {expected}",
-            cycles[0].area
-        );
-    }
-}
-
-/// Staged tests (the rcad pavefiller_stage_tests idea): run the pipeline
-/// up to each stage boundary and assert a frozen, hand-verified contract
-/// for that stage's output — the first diverging stage names itself.
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod staged_tests {
@@ -3783,10 +2618,14 @@ mod same_domain_tests {
         ] {
             let own = side.body(&a, &b);
             let wall = FaceId(0);
-            let arrange = face_pcurves(own, side, wall, &split, &t).unwrap();
-            assert_eq!(arrange.len(), 7, "{side:?} wall piece count");
+            let arrangement =
+                crate::arrange::Arrangement::build(own, side, wall, &split, &t).unwrap();
+            // 4 ring pieces + the section twice (one occurrence per
+            // adjacent region side) = 8.
+            assert_eq!(arrangement.pieces.len(), 8, "{side:?} wall piece count");
             let find = |piece: usize| -> Vec<&crate::pcurve::PcurveCopy> {
-                arrange
+                arrangement
+                    .pieces
                     .iter()
                     .filter(|p| p.piece == piece)
                     .map(|p| &p.copy)
@@ -3855,14 +2694,17 @@ mod same_domain_tests {
             assert!(!upper_copies[1].along_raw);
 
             // The section circle: a third full-width line at v=50, from
-            // the 0 branch to the tau branch.
+            // the 0 branch to the tau branch — TWO occurrences now, both
+            // identical.
             let section = find(expected_section_piece);
-            assert_eq!(section.len(), 1);
-            assert_eq!(
-                (section[0].form, section[0].from, section[0].to),
-                (PcurveForm::FullTurn, (0.0, 50.0), (tau, 50.0))
-            );
-            assert!(section[0].along_raw);
+            assert_eq!(section.len(), 2);
+            for section_copy in &section {
+                assert_eq!(
+                    (section_copy.form, section_copy.from, section_copy.to),
+                    (PcurveForm::FullTurn, (0.0, 50.0), (tau, 50.0))
+                );
+                assert!(section_copy.along_raw);
+            }
         }
     }
 }

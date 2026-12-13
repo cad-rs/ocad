@@ -32,6 +32,9 @@ fn main() -> ExitCode {
         usage();
     };
     let rest: Vec<String> = args[1..].to_vec();
+    // The kernel trace sink is injected per entry point (the kernel holds
+    // no I/O); the suites run modeling code, so install here too.
+    ocad_draw::runner::install_trace_sink();
     match first.as_str() {
         "list-commands" => {
             for name in ocad_draw::Registry::batch0().names() {
