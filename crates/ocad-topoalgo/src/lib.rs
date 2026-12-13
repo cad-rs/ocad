@@ -7,12 +7,23 @@
 
 pub mod classify;
 pub mod domain;
+pub mod engine;
+pub mod ledger;
 pub mod measure;
 
 pub use classify::{ClassifyError, PointClass, classify_point};
 pub use domain::{
     DomainError, DomainSide, angle_in_range, edge_uv_distance, orient_face_loops,
     planar_arc_twice_area, point_in_domain, surface_to_uv, uv_to_surface_point,
+};
+pub use engine::{
+    Phase, PhaseSummary, RunReport, SplitEngine, SummaryCounts, SummaryEdge, SummaryFace,
+    SummaryVertex,
+};
+pub use ledger::{
+    Bounds, CommonGroup, CommonPart, ContactEe, ContactEf, ContactFf, ContactVe, ContactVf,
+    ContactVv, EdgeCut, EdgeSegment, FfPoint, GroupId, LedgerError, RowId, RowKind, SectionCurve,
+    SegmentId, ShapeRow, SplitTable, SplitTolerance,
 };
 pub use measure::{
     MeasureError, face_area, face_volume, solid_area, solid_length, solid_length_shared,

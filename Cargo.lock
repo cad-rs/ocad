@@ -309,6 +309,7 @@ dependencies = [
  "ocad-geom",
  "ocad-math",
  "ocad-topo",
+ "serde_json",
  "thiserror",
 ]
 
