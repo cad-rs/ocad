@@ -95,6 +95,11 @@ impl Line3 {
         Vector3::zeros()
     }
 
+    /// Constant zero third derivative.
+    pub fn third_derivative(&self) -> Vector3<f64> {
+        Vector3::zeros()
+    }
+
     /// The line under a rigid transform.
     pub fn transformed(&self, t: &Rigid3) -> Self {
         Self {
@@ -174,6 +179,11 @@ impl Circle3 {
     /// `radius^2`.
     pub fn second_derivative(&self, theta: f64) -> Vector3<f64> {
         -self.radius * (cos(theta) * self.x_dir + sin(theta) * self.y_dir)
+    }
+
+    /// Third derivative at `theta`.
+    pub fn third_derivative(&self, theta: f64) -> Vector3<f64> {
+        self.radius * (sin(theta) * self.x_dir - cos(theta) * self.y_dir)
     }
 
     /// The circle under a rigid transform.

@@ -75,7 +75,7 @@ impl Curve3 {
             Curve3::Hyperbola(c) => Ok(c.point(t)),
             Curve3::Spline(c) => c.point(t).map_err(|_| BodyError::Evaluation),
             Curve3::Trimmed(t2) => t2.basis.point(t),
-            Curve3::Offset(o) => Ok(offset3_point(&o.basis, t, o.distance, o.ref_dir)),
+            Curve3::Offset(o) => offset3_point(&o.basis, t, o.distance, o.ref_dir),
         }
     }
 
@@ -93,13 +93,20 @@ impl Curve3 {
                 Ok(if t2.sense { d } else { -d })
             }
             Curve3::Offset(o) => {
-                // Centered difference of the offset evaluation: the carrier
-                // grids consume the offset through length (speed) and iso
-                // extraction, both computed from point evaluation.
-                let h = 1e-7;
-                let minus = offset3_point(&o.basis, t - h, o.distance, o.ref_dir);
-                let plus = offset3_point(&o.basis, t + h, o.distance, o.ref_dir);
-                Ok((plus - minus) / (2.0 * h))
+                // The closed form: P' = B' + d*n' with n the unit normal
+                // W/|W|, W = T x D (T the basis tangent, D the constant
+                // reference direction) - the chain rule on the normal, no
+                // numerical differentiation (chapter 6 rule 12).
+                let basis_t1 = o.basis.derivative(t)?;
+                let basis_t2 = o.basis.second_derivative(t)?;
+                let w = basis_t1.cross(&o.ref_dir);
+                let m = w.norm();
+                if m <= 1e-12 {
+                    return Err(BodyError::Evaluation);
+                }
+                let w1 = basis_t2.cross(&o.ref_dir);
+                let n1 = w1 / m - w * (w.dot(&w1) / (m * m * m));
+                Ok(basis_t1 + n1 * o.distance)
             }
         }
     }
@@ -114,19 +121,45 @@ impl Curve3 {
             Curve3::Hyperbola(c) => Ok(c.second_derivative(t)),
             Curve3::Spline(c) => c.second_derivative(t).map_err(|_| BodyError::Evaluation),
             Curve3::Trimmed(t2) => t2.basis.second_derivative(t),
-            Curve3::Offset(_) => {
-                // Second derivative rides on the same centered-difference
-                // convention as the first (see the Offset arm above).
-                let h = 1e-6;
-                let o = match self {
-                    Curve3::Offset(o) => o.as_ref(),
-                    _ => unreachable!(),
-                };
-                let minus = offset3_point(&o.basis, t - h, o.distance, o.ref_dir);
-                let plus = offset3_point(&o.basis, t + h, o.distance, o.ref_dir);
-                let p = offset3_point(&o.basis, t, o.distance, o.ref_dir);
-                Ok((plus.coords - 2.0 * p.coords + minus.coords) / (h * h))
+            Curve3::Offset(o) => {
+                // The closed form: P'' = B'' + d*n'' - the second chain
+                // rule on the unit normal (see the D1 arm).
+                let basis_t1 = o.basis.derivative(t)?;
+                let basis_t2 = o.basis.second_derivative(t)?;
+                let basis_t3 = o.basis.third_derivative(t)?;
+                let w = basis_t1.cross(&o.ref_dir);
+                let m = w.norm();
+                if m <= 1e-12 {
+                    return Err(BodyError::Evaluation);
+                }
+                let w1 = basis_t2.cross(&o.ref_dir);
+                let w2 = basis_t3.cross(&o.ref_dir);
+                let s1 = w.dot(&w1);
+                let s2 = w1.dot(&w1);
+                let s3 = w.dot(&w2);
+                let m3 = m * m * m;
+                let n2 = w2 / m - w1 * (2.0 * s1 / m3) - w * ((s2 + s3) / m3)
+                    + w * (3.0 * s1 * s1 / (m3 * m));
+                Ok(basis_t2 + n2 * o.distance)
             }
+        }
+    }
+
+    /// Third derivative at `t`. A nested offset refuses (its own third
+    /// derivative rides the basis fourth derivative, not carried).
+    pub fn third_derivative(&self, t: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
+        match self {
+            Curve3::Line(c) => Ok(c.third_derivative()),
+            Curve3::Circle(c) => Ok(c.third_derivative(t)),
+            Curve3::Ellipse(c) => Ok(c.third_derivative(t)),
+            Curve3::Parabola(c) => Ok(c.third_derivative()),
+            Curve3::Hyperbola(c) => Ok(c.third_derivative(t)),
+            Curve3::Spline(c) => c.third_derivative(t).map_err(|_| BodyError::Evaluation),
+            Curve3::Trimmed(t2) => {
+                let d = t2.basis.third_derivative(t)?;
+                Ok(if t2.sense { d } else { -d })
+            }
+            Curve3::Offset(_) => Err(BodyError::Unsupported),
         }
     }
 
@@ -217,15 +250,15 @@ pub fn offset3_point(
     u: f64,
     distance: f64,
     ref_dir: nalgebra::Vector3<f64>,
-) -> Point3<f64> {
-    let p = basis.point(u).unwrap_or_default();
-    let t_dir = basis.derivative(u).unwrap_or_default();
+) -> Result<Point3<f64>, BodyError> {
+    let p = basis.point(u)?;
+    let t_dir = basis.derivative(u)?;
     let n = t_dir.cross(&ref_dir);
     let r = n.norm();
     if r <= 1e-12 {
-        return p;
+        return Ok(p);
     }
-    p + n * (distance / r)
+    Ok(p + n * (distance / r))
 }
 
 /// The surface carried by one face. The five analytic variants are kept
@@ -790,6 +823,46 @@ mod compound_tests {
             1.0,
         )
         .unwrap();
+    }
+
+    /// The offset derivatives in closed form: offsetting a circle by +d
+    /// yields the concentric circle of radius r+d, so the closed-form D1/D2
+    /// must equal the concentric circle's exact derivatives (the former
+    /// centered differences only approximated them; rule 12).
+    #[test]
+    fn offset_derivatives_closed_form_on_a_circle_basis() {
+        use nalgebra::vector;
+        let circle = Curve3::Circle(
+            Circle3::try_new(
+                Point3::origin(),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                3.0,
+            )
+            .unwrap(),
+        );
+        let offset = Curve3::Offset(Box::new(OffsetCurve3 {
+            basis: circle.clone(),
+            distance: 5.0,
+            ref_dir: Vector3::new(0.0, 0.0, 1.0),
+        }));
+        let radius = 8.0;
+        for &t in &[0.3, 1.1, 2.4, 4.9] {
+            let (s, c) = (
+                ocad_math::deterministic::sin(t),
+                ocad_math::deterministic::cos(t),
+            );
+            let expected_p = Point3::new(radius * c, radius * s, 0.0);
+            let expected_d1 = vector![radius * -s, radius * c, 0.0];
+            let expected_d2 = vector![radius * -c, radius * -s, 0.0];
+            assert!((offset.point(t).unwrap() - expected_p).norm() < 1e-9);
+            assert!((offset.derivative(t).unwrap() - expected_d1).norm() < 1e-9);
+            let got_d2 = offset.second_derivative(t).unwrap();
+            assert!(
+                (got_d2 - expected_d2).norm() < 1e-9,
+                "t = {t} got {got_d2:?} want {expected_d2}"
+            );
+        }
     }
 
     /// 2D trimmed twin: same window semantics through the carrier enum.

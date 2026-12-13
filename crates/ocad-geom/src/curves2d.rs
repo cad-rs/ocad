@@ -47,6 +47,11 @@ impl Line2 {
     pub fn second_derivative(&self) -> Vector2<f64> {
         Vector2::zeros()
     }
+
+    /// Constant zero third derivative.
+    pub fn third_derivative(&self) -> Vector2<f64> {
+        Vector2::zeros()
+    }
 }
 
 /// A full circle in the 2D plane spanned by an orthonormal `(x, y)` frame;
@@ -130,6 +135,12 @@ impl Circle2 {
         use ocad_math::deterministic::{cos, sin};
         -self.radius * (cos(theta) * self.x_dir + sin(theta) * self.y_dir)
     }
+
+    /// Third derivative at `theta`.
+    pub fn third_derivative(&self, theta: f64) -> Vector2<f64> {
+        use ocad_math::deterministic::{cos, sin};
+        self.radius * (sin(theta) * self.x_dir - cos(theta) * self.y_dir)
+    }
 }
 
 /// The curve carried by a 2D carrier slot: [`Line2`] by arc length,
@@ -211,12 +222,12 @@ impl Curve2 {
                 let d = t2.basis.derivative(t);
                 if t2.sense { d } else { -d }
             }
-            // Centered difference of the offset evaluation.
+            // The analytic chain rule (rule 12); the offset's own second
+            // derivative feeds it.
             Curve2::Offset(o) => {
-                let h = 1e-7;
-                let minus = offset2_point(&o.basis, t - h, o.distance);
-                let plus = offset2_point(&o.basis, t + h, o.distance);
-                (plus - minus) / (2.0 * h)
+                let (_, first, _) =
+                    offset2_derivatives(&o.basis, t, o.distance).unwrap_or_default();
+                first
             }
         }
     }
@@ -254,19 +265,70 @@ impl Curve2 {
                 let d = t2.basis.second_derivative(t);
                 if t2.sense { d } else { -d }
             }
-            // Centered difference of the offset evaluation (the 2D offset
-            // formula is algebraic but the chain rule needs the basis D2
-            // with the varying normal — the difference keeps one formula
-            // for every basis kind).
+            // The analytic chain rule (rule 12).
             Curve2::Offset(o) => {
-                let h = 1e-5;
-                let p = offset2_point(&o.basis, t, o.distance);
-                let minus = offset2_point(&o.basis, t - h, o.distance);
-                let plus = offset2_point(&o.basis, t + h, o.distance);
-                (plus.coords - 2.0 * p.coords + minus.coords) / (h * h)
+                let (_, _, second) =
+                    offset2_derivatives(&o.basis, t, o.distance).unwrap_or_default();
+                second
             }
         }
     }
+
+    /// Third derivative at `t` (fallible: nested offsets refuse).
+    pub fn third_derivative(&self, t: f64) -> Result<Vector2<f64>, GeomError> {
+        match self {
+            Curve2::Line(c) => Ok(c.third_derivative()),
+            Curve2::Circle(c) => Ok(c.third_derivative(t)),
+            Curve2::Ellipse(c) => Ok(c.third_derivative(t)),
+            Curve2::Parabola(c) => Ok(c.third_derivative()),
+            Curve2::Hyperbola(c) => Ok(c.third_derivative(t)),
+            Curve2::Spline(s) => {
+                let d = s.third_derivative(t)?;
+                Ok(Vector2::new(d.x, d.y))
+            }
+            Curve2::Trimmed(t2) => {
+                let d = t2.basis.third_derivative(t)?;
+                Ok(if t2.sense { d } else { -d })
+            }
+            // A nested offset's third derivative rides the basis fourth
+            // derivative - not carried (typed refusal, no corpus case).
+            Curve2::Offset(_) => Err(GeomError::OutOfDomain),
+        }
+    }
+}
+
+/// The analytic derivatives of the 2D offset evaluation `P = B + d*n`
+/// (`n = J*T/|T|`, `J` the clockwise quarter turn): `(P', P'')` by the
+/// chain rule on the unit normal - W = J*T, W' = J*T', W'' = J*T'' with
+/// T the basis tangent - no numerical differentiation (chapter 6 rule 12).
+/// Returns `(point, first, second)`; the point rides along for callers
+/// that want the full evaluation from one basis pass.
+pub type Offset2Derivatives = (Point2<f64>, Vector2<f64>, Vector2<f64>);
+
+pub fn offset2_derivatives(
+    basis: &Curve2,
+    t: f64,
+    distance: f64,
+) -> Result<Offset2Derivatives, GeomError> {
+    let t1 = basis.derivative(t);
+    let t2 = basis.second_derivative(t);
+    let t3 = basis.third_derivative(t)?;
+    let rot = |v: Vector2<f64>| Vector2::new(v.y, -v.x);
+    let w = rot(t1);
+    let w1 = rot(t2);
+    let w2 = rot(t3);
+    let m = w.norm();
+    if m <= 1e-12 {
+        return Err(GeomError::DegenerateDomain);
+    }
+    let s1 = w.dot(&w1);
+    let s2 = w1.dot(&w1);
+    let s3 = w.dot(&w2);
+    let m3 = m * m * m;
+    let n1 = w1 / m - w * (s1 / m3);
+    let n2 = w2 / m - w1 * (s1 / m3) - w * ((s2 + 2.0 * s3) / m3) + w * (3.0 * s1 * s1 / (m3 * m));
+    let point = offset2_point(basis, t, distance);
+    Ok((point, t1 + n1 * distance, t2 + n2 * distance))
 }
 
 /// The 2D offset evaluation: `P(u) = B(u) + d * (T.y, -T.x) / |T|`.
@@ -441,6 +503,12 @@ impl Ellipse2 {
         self.y_dir
     }
 
+    /// Third derivative at `u`.
+    pub fn third_derivative(&self, u: f64) -> Vector2<f64> {
+        use ocad_math::deterministic::{cos, sin};
+        self.major_radius * sin(u) * self.x_dir - self.minor_radius * cos(u) * self.y_dir
+    }
+
     /// Tangent vector at `u`.
     pub fn derivative(&self, u: f64) -> Vector2<f64> {
         use ocad_math::deterministic::{cos, sin};
@@ -559,6 +627,11 @@ impl Parabola2 {
     pub fn second_derivative(&self) -> Vector2<f64> {
         self.x_dir / (2.0 * self.focal)
     }
+
+    /// Constant zero third derivative.
+    pub fn third_derivative(&self) -> Vector2<f64> {
+        Vector2::zeros()
+    }
 }
 
 /// A 2D hyperbola centered at `center`: `P(u) = C + R·cosh(u)·X +
@@ -645,6 +718,12 @@ impl Hyperbola2 {
     pub fn second_derivative(&self, u: f64) -> Vector2<f64> {
         ocad_math::deterministic::cosh(u) * self.major_radius * self.x_dir
             + ocad_math::deterministic::sinh(u) * self.minor_radius * self.y_dir
+    }
+
+    /// Third derivative at `u`.
+    pub fn third_derivative(&self, u: f64) -> Vector2<f64> {
+        ocad_math::deterministic::sinh(u) * self.major_radius * self.x_dir
+            + ocad_math::deterministic::cosh(u) * self.minor_radius * self.y_dir
     }
 
     /// Whether the frame is direct (`x × y` is the +90° turn, the

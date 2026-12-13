@@ -175,6 +175,48 @@ impl BSplineCurve {
         Ok((a2v.xyz() - 2.0 * w1v.x * c1 - w2v.x * c) / w)
     }
 
+    /// Third derivative exactly, through the same homogeneous quotient
+    /// chain as the second derivative (A3.3 one level further):
+    /// the numerator A3 minus the weight terms, over W.
+    pub fn third_derivative(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
+        let (t0, t1) = self.domain();
+        if !(t0..=t1).contains(&t) {
+            return Err(GeomError::OutOfDomain);
+        }
+        if self.degree < 3 {
+            return Ok(Vector3::zeros());
+        }
+        let p = self.degree;
+        let flat = &self.knots;
+        let a_poles: Vec<Vector4<f64>> = self.controls.iter().map(homogeneous).collect();
+        let w_poles: Vec<Vector4<f64>> = self
+            .controls
+            .iter()
+            .map(|c| Vector4::new(c.w, 0.0, 0.0, 1.0))
+            .collect();
+        let flat1 = &flat[1..flat.len() - 1];
+        let a1 = derivative_poles(&a_poles, p, flat);
+        let w1 = derivative_poles(&w_poles, p, flat);
+        let flat2 = &flat1[1..flat1.len() - 1];
+        let a2 = derivative_poles(&a1, p - 1, flat1);
+        let w2 = derivative_poles(&w1, p - 1, flat1);
+        let flat3 = &flat2[1..flat2.len() - 1];
+        let a3 = derivative_poles(&a2, p - 2, flat2);
+        let w3 = derivative_poles(&w2, p - 2, flat2);
+        let a = plain_eval(p, flat, &a_poles, t);
+        let w = a.w;
+        let a1v = plain_eval(p - 1, flat1, &a1, t);
+        let w1v = plain_eval(p - 1, flat1, &w1, t);
+        let a2v = plain_eval(p - 2, flat2, &a2, t);
+        let w2v = plain_eval(p - 2, flat2, &w2, t);
+        let a3v = plain_eval(p - 3, flat3, &a3, t);
+        let w3v = plain_eval(p - 3, flat3, &w3, t);
+        let c = a.xyz() / w;
+        let c1 = (a1v.xyz() - w1v.x * c) / w;
+        let c2 = (a2v.xyz() - 2.0 * w1v.x * c1 - w2v.x * c) / w;
+        Ok((a3v.xyz() - 3.0 * w1v.x * c2 - 3.0 * w2v.x * c1 - w3v.x * c) / w)
+    }
+
     fn homogeneous(&self, t: f64) -> Result<(Vector4<f64>, f64), GeomError> {
         let (t0, t1) = self.domain();
         if !(t0..=t1).contains(&t) {

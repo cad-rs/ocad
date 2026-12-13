@@ -138,6 +138,12 @@ impl Ellipse3 {
             - self.frame.minor_radius * sin(u) * self.frame.y_dir
     }
 
+    /// Third derivative at `u`.
+    pub fn third_derivative(&self, u: f64) -> Vector3<f64> {
+        self.frame.major_radius * sin(u) * self.frame.x_dir
+            - self.frame.minor_radius * cos(u) * self.frame.y_dir
+    }
+
     /// The ellipse under a rigid transform.
     pub fn transformed(&self, t: &ocad_math::Rigid3) -> Self {
         Self {
@@ -250,6 +256,11 @@ impl Parabola3 {
         self.x_dir / (2.0 * self.focal)
     }
 
+    /// Constant zero third derivative.
+    pub fn third_derivative(&self) -> Vector3<f64> {
+        Vector3::zeros()
+    }
+
     /// The parabola under a rigid transform.
     pub fn transformed(&self, t: &ocad_math::Rigid3) -> Self {
         Self {
@@ -328,6 +339,12 @@ impl Hyperbola3 {
     pub fn second_derivative(&self, u: f64) -> Vector3<f64> {
         self.frame.major_radius * cosh(u) * self.frame.x_dir
             + self.frame.minor_radius * sinh(u) * self.frame.y_dir
+    }
+
+    /// Third derivative at `u`.
+    pub fn third_derivative(&self, u: f64) -> Vector3<f64> {
+        self.frame.major_radius * sinh(u) * self.frame.x_dir
+            + self.frame.minor_radius * cosh(u) * self.frame.y_dir
     }
 
     /// The hyperbola under a rigid transform.

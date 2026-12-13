@@ -319,15 +319,11 @@ impl ParamCurve2 for Curve2 {
                 let d = t2.basis.d1(t)?;
                 Ok(if t2.sense { d } else { -d })
             }
+            // The analytic chain rule (rule 12).
             Curve2::Offset(o) => {
-                // Centered difference of the offset evaluation (the 2D
-                // offset derivative is algebraic but the chain rule needs
-                // the basis D1 with the varying normal — the difference
-                // keeps one formula for every basis kind).
-                let h = 1e-7;
-                let minus = crate::curves2d::offset2_point(&o.basis, t - h, o.distance);
-                let plus = crate::curves2d::offset2_point(&o.basis, t + h, o.distance);
-                Ok((plus - minus) / (2.0 * h))
+                let (_, first, _) = crate::curves2d::offset2_derivatives(&o.basis, t, o.distance)
+                    .unwrap_or_default();
+                Ok(first)
             }
         }
     }
