@@ -1016,3 +1016,18 @@ BRepAdaptor 拓扑层)。它买到的三样东西——算法不依赖拓扑、�
 brep 访问错误改名 `BodyError`(与 geom `GeomError` 同名异义清理)、
 trace 改注入 sink(内核无 I/O,规则 4;draw 入口安装,test 下保留
 env 后备)、图元文件头陈旧注释刷新。
+
+**②落地记录(2026-12-13)**:`ocad-brep`(Curve3 端口 impl)+
+`ocad-build/src/edge_curve.rs`(`Ranged`/`EdgeCurve`)。`Curve3` 的
+端口 impl **求值委托给载体自身方法**(trimmed 的 sense 反转语义只
+住在 `Curve3::derivative` 一处,端口是薄皮),spline 臂传播载体的
+真实 `GeomError`,其余臂的错误折叠为 `OutOfDomain`(point/d1 内唯一
+失败源)。`Ranged<'a>` = 载体 + 参数窗(bounds=窗口,无朝向)——
+即 section piece 的端口形态,公开供后续复用;`EdgeCurve<'a>` =
+`Forward(Ranged)` | `Backward(Reversed<Ranged>)` 两臂,**镜像零新
+代码**(翻转恒发生在 `Reversed` 一处,② 的承诺由此兑现);朝向由
+消费处的 use 提供(构造签名 `EdgeCurve::new(&EdgeGeometry, forward)`,
+边自身无朝向属性)。门测试:遍历端点随朝向互换+切向翻负+内点镜像、
+闭合边 (0,τ) 双向遍历均闭合(容差口径:deterministic trig 在整圈处
+~1 ulp,构造层 add_edge 同口径)、ranged 视图窗口/kind。门状态:
+build 9/0、brep 4/0、ci 全绿、geometry 语料 232/0/0。

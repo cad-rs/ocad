@@ -12,7 +12,7 @@
 //! values (rule 13): operations build and return new ones.
 
 use nalgebra::Point3;
-use ocad_geom::{BSplineCurve, BSplineSurface, Circle3, Line3};
+use ocad_geom::{BSplineCurve, BSplineSurface, Circle3, CurveKind, GeomError, Line3, ParamCurve3};
 use ocad_topo::{EdgeId, FaceId, ShellId, SolidId, Topology, VertexId};
 
 /// The curve carried by one edge, in its own parametrization: [`Line3`] by
@@ -168,6 +168,43 @@ impl Curve3 {
                 distance: o.distance,
                 ref_dir: t.apply_vector(o.ref_dir),
             })),
+        }
+    }
+}
+
+/// The closed 3D carrier enum as the curve port (docs/tech-selection.md
+/// §26): evaluation delegates to the carrier's own methods — the trimmed
+/// window's reversal semantics live there and only there — and the spline
+/// arm propagates the carrier's own evaluation error.
+impl ParamCurve3 for Curve3 {
+    fn value(&self, t: f64) -> Result<Point3<f64>, GeomError> {
+        match self {
+            Curve3::Spline(c) => c.point(t),
+            other => Self::point(other, t).map_err(|_| GeomError::OutOfDomain),
+        }
+    }
+
+    fn d1(&self, t: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+        match self {
+            Curve3::Spline(c) => c.derivative(t),
+            other => Self::derivative(other, t).map_err(|_| GeomError::OutOfDomain),
+        }
+    }
+
+    fn bounds(&self) -> (f64, f64) {
+        Self::domain(self)
+    }
+
+    fn kind(&self) -> CurveKind {
+        match self {
+            Curve3::Line(_) => CurveKind::Line,
+            Curve3::Circle(_) => CurveKind::Circle,
+            Curve3::Ellipse(_) => CurveKind::Ellipse,
+            Curve3::Parabola(_) => CurveKind::Parabola,
+            Curve3::Hyperbola(_) => CurveKind::Hyperbola,
+            Curve3::Spline(_) => CurveKind::Spline,
+            Curve3::Trimmed(_) => CurveKind::Trimmed,
+            Curve3::Offset(_) => CurveKind::Offset,
         }
     }
 }
@@ -714,5 +751,57 @@ mod compound_tests {
         }));
         assert_eq!(t.point(2.0), nalgebra::Point2::new(2.0, 0.0));
         let _ = t.second_derivative(2.0);
+    }
+
+    /// The carrier enum as the curve port: every arm reports its kind, and
+    /// evaluation delegates to the carrier (the trimmed arm's sense=false
+    /// flips the port d1 like it flips the carrier derivative).
+    #[test]
+    fn curve3_port_reports_kinds_and_delegates() {
+        use ocad_geom::{CurveKind, ParamCurve3};
+        let line =
+            Curve3::Line(Line3::try_new(Point3::origin(), Vector3::new(1.0, 0.0, 0.0)).unwrap());
+        assert_eq!(line.kind(), CurveKind::Line);
+        assert_eq!(line.value(2.0), Ok(Point3::new(2.0, 0.0, 0.0)));
+        assert_eq!(line.bounds(), (f64::NEG_INFINITY, f64::INFINITY));
+
+        let circle = Curve3::Circle(
+            Circle3::try_new(
+                Point3::origin(),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                3.0,
+            )
+            .unwrap(),
+        );
+        assert_eq!(circle.kind(), CurveKind::Circle);
+        assert_eq!(circle.bounds(), (0.0, std::f64::consts::TAU));
+
+        // The trimmed arm keeps its window as bounds and reverses d1.
+        let trimmed = Curve3::Trimmed(Box::new(TrimmedCurve3 {
+            basis: line,
+            u1: 0.0,
+            u2: 5.0,
+            sense: false,
+        }));
+        assert_eq!(trimmed.kind(), CurveKind::Trimmed);
+        assert_eq!(trimmed.bounds(), (0.0, 5.0));
+        assert_eq!(trimmed.value(3.0), Ok(Point3::new(3.0, 0.0, 0.0)));
+        assert_eq!(trimmed.d1(3.0), Ok(-nalgebra::Vector3::new(1.0, 0.0, 0.0)));
+
+        // A spline evaluation outside its domain surfaces as an error
+        // through the port (no silently wrong coordinate).
+        let spline = Curve3::Spline(
+            ocad_geom::BSplineCurve::try_new(
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![
+                    nalgebra::Vector4::new(0.0, 0.0, 0.0, 1.0),
+                    nalgebra::Vector4::new(1.0, 0.0, 0.0, 1.0),
+                ],
+            )
+            .unwrap(),
+        );
+        assert!(spline.value(4.0).is_err());
     }
 }

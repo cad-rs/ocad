@@ -16,6 +16,10 @@ use ocad_brep::{Body, Curve3, EdgeGeometry, FaceGeometry, Surface};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, ShellId, SolidId, VertexId};
 
+pub mod edge_curve;
+
+pub use edge_curve::{EdgeCurve, Ranged};
+
 /// Assembly errors: builder-level, geometry-independent.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum BuildError {

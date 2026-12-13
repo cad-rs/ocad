@@ -376,6 +376,11 @@ impl<T> Reversed<T> {
     pub fn new(inner: T) -> Self {
         Self { inner }
     }
+
+    /// The wrapped curve.
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
 }
 
 impl<T: ParamCurve3> ParamCurve3 for Reversed<T> {
