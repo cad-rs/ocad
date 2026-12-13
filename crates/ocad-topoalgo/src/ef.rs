@@ -93,11 +93,13 @@ fn quadric_sight(quadric: &Quadric, line: &Line3, range: (f64, f64), domain: &Do
 /// parameters whose points sit within `tol` of the surface, capped at the
 /// merge scale.
 fn crossing_window(t: f64, slope: f64, tol: f64) -> (f64, f64) {
-    let half = if slope.abs() > 1e-300 {
-        (tol / slope.abs()).min(2.0e-6)
-    } else {
-        2.0e-6
-    };
+    // A tangential latch (the direction orthogonal to the surface
+    // gradient) has no crossing band: the reference's range collapses
+    // to the point, which routes the part into the touching arm.
+    if slope.abs() <= 1.0e-12 {
+        return (t, t);
+    }
+    let half = (tol / slope.abs()).min(2.0e-6);
     (t - half, t + half)
 }
 
@@ -121,7 +123,15 @@ fn line_plane(
     let d1 = at(range.0);
     let d2 = at(range.1);
     if direc.abs() < TOLANG {
-        if dis.abs() <= tol && sight(line, range, plane, domain) {
+        let s_ok = dis.abs() <= tol && sight(line, range, plane, domain);
+        eprintln!(
+            "[LP] dir0 dis={} mid=({},{}) sight={}",
+            dis,
+            (line.point(0.5 * (range.0 + range.1)) - plane.origin()).dot(&plane.u_dir()),
+            (line.point(0.5 * (range.0 + range.1)) - plane.origin()).dot(&plane.v_dir()),
+            s_ok
+        );
+        if s_ok {
             return vec![EfPart::Ride { window: range }];
         }
         return Vec::new();

@@ -1751,8 +1751,10 @@ fn phase_ef(engine: &mut crate::engine::SplitEngine) {
             let face_id = ocad_topo::FaceId(table.row(f).source);
             let body = &bodies[table.row(f).operand as usize];
             let domain = move |u: f64, v: f64| {
-                crate::domain::point_in_domain(body, face_id, u, v, &ocad_math::Tolerances::spike())
-                    != Ok(crate::domain::DomainSide::Outside)
+                matches!(
+                    crate::domain::point_in_domain(body, face_id, u, v, &ocad_math::Tolerances::spike()),
+                    Ok(side) if side != crate::domain::DomainSide::Outside
+                )
             };
             for &sid in table.segments_of(e) {
                 let rep = table.real_segment(sid);

@@ -436,14 +436,6 @@ fn count_ray_crossing(
             if let Curve3::Circle(c) = curve {
                 let (uc, vc) = surface_to_uv(surface, c.center())?;
                 let r = c.radius();
-                let dv = v - vc;
-                if dv.abs() > r - t.linear {
-                    if (dv.abs() - r).abs() <= t.linear {
-                        return Err(DomainError::Unsupported); // grazing
-                    }
-                    return Ok(0);
-                }
-                let du = (r * r - dv * dv).sqrt();
                 // Arc membership in the uv frame: angles of the endpoints
                 // and of each candidate, in the arc's traversal direction.
                 let winding = if c.normal().dot(&surface_param_normal(surface)) >= 0.0 {
@@ -453,16 +445,46 @@ fn count_ray_crossing(
                 };
                 let a0 = ocad_math::deterministic::atan2(a.1 - vc, a.0 - uc);
                 let a1 = ocad_math::deterministic::atan2(b.1 - vc, b.0 - uc);
+                let mut span = (a1 - a0) * winding;
+                span = span.rem_euclid(tau);
+                if span == 0.0 {
+                    span = tau; // full circle
+                }
+                let dv = v - vc;
+                if dv.abs() > r - t.linear {
+                    if (dv.abs() - r).abs() > t.linear {
+                        return Ok(0);
+                    }
+                    // Grazing +u ray (the point's v sits at the circle's
+                    // tangent height): retry with the +v ray, whose
+                    // crossing test is the same math with u and v swapped.
+                    let du_r = u - uc;
+                    if du_r.abs() > r - t.linear {
+                        if (du_r.abs() - r).abs() <= t.linear {
+                            return Err(DomainError::Unsupported);
+                        }
+                        return Ok(0);
+                    }
+                    let dv_r = (r * r - du_r * du_r).sqrt();
+                    let mut count_r = 0;
+                    for cand in [vc + dv_r, vc - dv_r] {
+                        let ac = ocad_math::deterministic::atan2(cand - vc, du_r);
+                        let mut off = (ac - a0) * winding;
+                        off = off.rem_euclid(tau);
+                        let on_start = off <= t.angular;
+                        let in_span = off < span - t.angular;
+                        if (on_start || in_span) && cand > v + t.linear {
+                            count_r += 1;
+                        }
+                    }
+                    return Ok(count_r);
+                }
+                let du = (r * r - dv * dv).sqrt();
                 let mut count = 0;
                 for cand in [uc + du, uc - du] {
                     let ac = ocad_math::deterministic::atan2(dv, cand - uc);
                     let mut off = (ac - a0) * winding;
                     off = off.rem_euclid(tau);
-                    let mut span = (a1 - a0) * winding;
-                    span = span.rem_euclid(tau);
-                    if span == 0.0 {
-                        span = tau; // full circle
-                    }
                     // Half-open membership, the arc twin of the line
                     // branch's straddle rule: the traversal start counts,
                     // the end does not, so a vertex shared with the next
