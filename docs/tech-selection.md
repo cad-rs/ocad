@@ -2597,3 +2597,30 @@ runaway 挂死全清 (bug20524/bug27079_1/2/bug429 限时完成)。
 
 **随库单测**: geomalgo 72 例全绿 (双母线/平行挤出圆/平面⊥挤出圆/偏置锥
 钉保持), ocad-draw lib 128 例, pin_intss_truth / pin_26509_chain 全绿。
+
+## 39. 检查命令补片: checkoverlapedges / maxtolerance / tcopy (2026-12-15, intss 延续片)
+
+**checkoverlapedges** (SWDRAW 形状修复检查, 3 案): `edge1 edge2 [toler
+domaindist]` — 整边形态 = 短边弧长站点 (0/.25/.5/.75/1, 参考的
+IsOverlapPartEdges 站点采样) 逐点对长边求最小距离 (稠密采样 + 弦挠度
+Newton 精化), 全部 ≤ toler → 重叠; domaindist == 0 答
+"Edges are overlapping completely\n", 否则段形态文本; 不重叠答
+"Edges are not overlapped\n" — begin 的 CheckOverlapIntCurves 以此正则
+裁决求交曲线两两不重叠。退化边报 "name is degenerated\n"。语料
+bug27937_1 / bug26576_1 双双转绿。
+
+**maxtolerance** (1 案): `shape` — 每类容差范围报告 (`## Tolerances on
+the shape <n>  (nbFaces:.. nbEdges:.. nbVtx:..)` 头 + Face/Edge/Vertex
+Min/Max 行, C++ scientific 5 位 + e±NN 指数)。顶点无容差槽 (Body 模型
+限制, 同 tolerance 记录), Vertex 行答零。
+
+**tcopy** (1 案): `[-n] [-m] name1 result1 [name2 result2 ...]` — 对偶
+深拷贝重存 (ocad Body 为自有值类型, clone 即深拷贝); -n/-m 收下忽略。
+语料 bug27227 的 tcopy→trotate→explode 链解锁。
+
+**语料**: `42/60/109 (command=22)` → **43 passed, 63 failed, 105 skipped
+(command=18)** — census 清掉 tcopy/maxtolerance/tolerance/
+checkoverlapedges(3); bug27227 (tcopy 链) 与 maxtolerance 案 skip→failed
+(内容检查属后续)。剩余 census: bfillds 10 (General Fuse 管线切片)、
+settolerance (模糊容差语义)、pcurve、clknots、binrestore、bopargcheck、
+QACheckBends、OCC20766、Error 各 1。

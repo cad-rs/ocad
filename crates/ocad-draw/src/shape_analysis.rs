@@ -345,3 +345,103 @@ mod tests {
         assert!(text.starts_with("myshape  : analyses a shape"), "{text}");
     }
 }
+
+/// OCCT `maxtolerance shape` (the shape-analysis QA command): the per-kind
+/// tolerance range report. The ocad bodies carry tolerances on edges and
+/// faces; the vertices have no slot (the recorded model limit, the same
+/// as the `tolerance` note), so the vertex row answers zeros.
+pub fn maxtolerance(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Err("Syntax error".to_string());
+    }
+    let Some(shape) = session.shape(&args[0]) else {
+        return Err(format!("Error: shape with name {} is not found", args[0]));
+    };
+    let topo = shape.topo();
+    let ranges = [
+        (
+            "Face",
+            (0..topo.len_faces() as u32)
+                .filter_map(|k| shape.face(ocad_topo::FaceId(k)).ok())
+                .map(|f| f.tolerance)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "Edge",
+            (0..topo.len_edges() as u32)
+                .filter_map(|k| shape.edge(ocad_topo::EdgeId(k)).ok())
+                .map(|e| e.tolerance)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "Vertex",
+            std::iter::repeat_n(0.0, topo.len_vertices()).collect::<Vec<_>>(),
+        ),
+    ];
+    let mut out = format!(
+        "\n## Tolerances on the shape {}  (nbFaces:{}  nbEdges:{} nbVtx:{})\n",
+        args[0],
+        topo.len_faces(),
+        topo.len_edges(),
+        topo.len_vertices(),
+    );
+    for (label, values) in ranges {
+        if values.is_empty() {
+            continue;
+        }
+        let min = values.iter().cloned().fold(f64::MAX, f64::min);
+        let max = values.iter().cloned().fold(f64::MIN, f64::max);
+        if min <= max {
+            out.push_str(&format!(
+                "\n    {label:<7}: Min {:>8}    Max  {:>8}\n ",
+                scientific(min),
+                scientific(max)
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// The C++ `precision(5)` + `scientific` field: `1.00000e-07`.
+fn scientific(x: f64) -> String {
+    let text = format!("{x:.5e}");
+    // Rust prints e-7 where C++ prints e-07.
+    match text.split_once('e') {
+        Some((mantissa, exp)) => {
+            let value: i32 = exp.parse().unwrap_or(0);
+            let sign = if value < 0 { '-' } else { '+' };
+            format!("{mantissa}e{sign}{:02}", value.unsigned_abs())
+        }
+        None => text,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod maxtolerance_tests {
+    use super::*;
+
+    /// The report contract: the header with the entity counts, the Face
+    /// and Edge rows in the C++ scientific field, the vertices at zero
+    /// (the body model's no-slot limit).
+    #[test]
+    fn maxtolerance_prints_the_contract() {
+        let mut s = Session::new();
+        crate::commands::box_cmd(&mut s, &["b".into(), "1".into(), "1".into(), "1".into()])
+            .unwrap();
+        let text = maxtolerance(&mut s, &["b".into()]).unwrap();
+        assert!(
+            text.contains("## Tolerances on the shape b  (nbFaces:6  nbEdges:12 nbVtx:8)"),
+            "{text}"
+        );
+        assert!(text.contains("Face   : Min"), "{text}");
+        assert!(text.contains("Edge   : Min"), "{text}");
+        assert!(text.contains("Vertex : Min"), "{text}");
+        // The C++ scientific field pads the exponent to two digits.
+        assert!(text.contains("e-0"), "{text}");
+        // Guards.
+        assert!(maxtolerance(&mut s, &[]).is_err());
+        let err = maxtolerance(&mut s, &["ghost".into()]).unwrap_err();
+        assert_eq!(err, "Error: shape with name ghost is not found");
+    }
+}

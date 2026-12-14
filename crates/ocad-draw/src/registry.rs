@@ -647,6 +647,23 @@ impl Registry {
                     bind: None,
                     handler: shape_analysis::tolerance,
                 },
+                Command {
+                    name: "maxtolerance",
+                    bind: None,
+                    handler: shape_analysis::maxtolerance,
+                },
+                // The edge-overlap check (SWDRAW's shape-fix checks).
+                Command {
+                    name: "checkoverlapedges",
+                    bind: None,
+                    handler: checks::checkoverlapedges,
+                },
+                // The deep-copy pairs (the reference basic commands).
+                Command {
+                    name: "tcopy",
+                    bind: None,
+                    handler: commands::tcopy,
+                },
                 // The reference's direct boolean operations: the result
                 // shape goes to a[1], hence bind = Arg.
                 Command {

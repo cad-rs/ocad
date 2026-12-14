@@ -701,3 +701,78 @@ mod tests {
         assert!(err.contains("not positive"), "{err}");
     }
 }
+
+/// OCCT `tcopy [-n(ogeom)] [-m(esh)] name1 result1 [name2 result2 ...]`
+/// (the reference basic commands' BRepBuilderAPI_Copy pairs): every named
+/// shape re-stores under its result name (the ocad bodies are owned
+/// values, so the copy is deep). The `-n`/`-m` flags are accepted; the
+/// ocad carriers carry no shared-geometry or mesh distinction.
+pub fn tcopy(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let mut first = 0usize;
+    for i in 0..2 {
+        match args.get(i) {
+            Some(a) if a.starts_with('-') => first = i + 1,
+            _ => break,
+        }
+    }
+    let mut i = first;
+    while i + 1 < args.len() {
+        if let Some(body) = session.shape(&args[i]) {
+            session.set_shape(&args[i + 1], body);
+        }
+        i += 2;
+    }
+    Ok(String::new())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tcopy_tests {
+    use super::*;
+
+    /// The corpus form `tcopy a0 a1`: the copy answers under the new name
+    /// while the source keeps its identity; the flags ride along.
+    #[test]
+    fn tcopy_pairs_deep_copy_under_the_result_names() {
+        let mut s = Session::new();
+        box_cmd(&mut s, &["a0".into(), "1".into(), "2".into(), "3".into()]).unwrap();
+        tcopy(&mut s, &["a0".into(), "a1".into()]).unwrap();
+        let src = s.shape("a0").expect("source kept");
+        let dst = s.shape("a1").expect("result minted");
+        assert_eq!(src.topo().len_faces(), dst.topo().len_faces());
+        // The copy is a distinct value: mutating (translating) one leaves
+        // the other in place.
+        crate::transform::ttranslate(&mut s, &["a1".into(), "10".into(), "0".into(), "0".into()])
+            .unwrap();
+        let p_src = s
+            .shape("a0")
+            .unwrap()
+            .point(ocad_topo::VertexId(0))
+            .unwrap();
+        let p_dst = s
+            .shape("a1")
+            .unwrap()
+            .point(ocad_topo::VertexId(0))
+            .unwrap();
+        assert_eq!(p_src.x, 0.0);
+        assert_eq!(p_dst.x, 10.0);
+
+        // The flag tail is consumed; several pairs walk two at a time.
+        box_cmd(&mut s, &["b".into(), "1".into(), "1".into(), "1".into()]).unwrap();
+        tcopy(
+            &mut s,
+            &[
+                "-m".into(),
+                "a0".into(),
+                "a2".into(),
+                "b".into(),
+                "b2".into(),
+            ],
+        )
+        .unwrap();
+        assert!(s.shape("a2").is_some());
+        assert!(s.shape("b2").is_some());
+        // An odd trailing name copies nothing and stays silent.
+        tcopy(&mut s, &["b".into()]).unwrap();
+    }
+}

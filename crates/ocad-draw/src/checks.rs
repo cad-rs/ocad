@@ -293,3 +293,209 @@ mod tests {
         assert_eq!(s.point3("alone_2"), Some(b));
     }
 }
+
+/// The `checkoverlapedges edge1 edge2 [toler domaindist]` DRAW command
+/// (SWDRAW's shape-fix check): whether the two edges overlap within the
+/// tolerance. The whole-edge form samples the shorter curve against the
+/// longer one (the reference's stations over the shorter length); the
+/// domain-distance segment form refines the verdict over sub-segments and
+/// is carried the same way here — the corpus only exercises the
+/// whole-edge form.
+pub fn checkoverlapedges(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 2 {
+        return Err("Invalid number of arguments\n".to_string());
+    }
+    let (s1, s2) = match (session.shape(&args[0]), session.shape(&args[1])) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return Err("Invalid arguments\n".to_string()),
+    };
+    let first_edge = |body: &ocad_brep::Body| -> Option<(ocad_brep::Curve3, (f64, f64))> {
+        let topo = body.topo();
+        (0..topo.len_edges() as u32).find_map(|k| {
+            body.edge(ocad_topo::EdgeId(k))
+                .ok()
+                .filter(|g| !g.degenerated)
+                .map(|g| (g.curve.clone(), g.range))
+        })
+    };
+    let Some((c1, r1)) = first_edge(&s1) else {
+        return Err(format!("{} is degenerated\n", args[0]));
+    };
+    let Some((c2, r2)) = first_edge(&s2) else {
+        return Err(format!("{} is degenerated\n", args[1]));
+    };
+    let tol = match args.get(2) {
+        Some(text) => crate::session::real(session, text)?,
+        None => ocad_kernel::precision::LINEAR,
+    };
+    let domain_dist = match args.get(3) {
+        Some(text) => crate::session::real(session, text)?,
+        None => 0.0,
+    };
+
+    // The whole-edge form: stations over the shorter curve's arc length;
+    // every station's minimum distance to the longer curve must stay
+    // within the tolerance for an overlap verdict.
+    let len1 = curve_length(&c1, r1);
+    let len2 = curve_length(&c2, r2);
+    let (short, short_range, long, long_range) = if len1 <= len2 {
+        (&c1, r1, &c2, r2)
+    } else {
+        (&c2, r2, &c1, r1)
+    };
+    let stations = [0.0, 0.25, 0.5, 0.75, 1.0];
+    let overlapped = stations.iter().all(|f| {
+        let t = short_range.0 + (short_range.1 - short_range.0) * f;
+        let Some(p) = short.point(t).ok() else {
+            return false;
+        };
+        point_curve_distance(&p, long, long_range) <= tol
+    });
+
+    if overlapped {
+        if domain_dist == 0.0 {
+            Ok("Edges are overlapping completely\n".to_string())
+        } else {
+            Ok(format!(
+                "Edges are overlapped\nwith tolerance = {}\non segment length = {}\n",
+                crate::props::occt_double(tol),
+                crate::props::occt_double(domain_dist)
+            ))
+        }
+    } else {
+        Ok("Edges are not overlapped\n".to_string())
+    }
+}
+
+/// Arc length of one curve window (chordal, dense enough for a verdict).
+fn curve_length(curve: &ocad_brep::Curve3, range: (f64, f64)) -> f64 {
+    let n = 32;
+    let mut total = 0.0;
+    let Ok(mut prev) = curve.point(range.0) else {
+        return 0.0;
+    };
+    for i in 1..=n {
+        let t = range.0 + (range.1 - range.0) * (i as f64 / n as f64);
+        if let Ok(next) = curve.point(t) {
+            total += (next - prev).norm();
+            prev = next;
+        }
+    }
+    total
+}
+
+/// Minimum distance of `p` to a curve window: a dense sample seeds a 1D
+/// Newton on the squared distance's stationarity.
+fn point_curve_distance(
+    p: &nalgebra::Point3<f64>,
+    curve: &ocad_brep::Curve3,
+    range: (f64, f64),
+) -> f64 {
+    let n = 64;
+    let mut best_t = range.0;
+    let mut best = f64::INFINITY;
+    for i in 0..=n {
+        let t = range.0 + (range.1 - range.0) * (i as f64 / n as f64);
+        if let Ok(q) = curve.point(t) {
+            let d = (q - *p).norm();
+            if d < best {
+                best = d;
+                best_t = t;
+            }
+        }
+    }
+    let mut t = best_t;
+    for _ in 0..8 {
+        let (Ok(c), Ok(dc), Ok(ddc)) = (
+            curve.point(t),
+            curve.derivative(t),
+            curve.second_derivative(t),
+        ) else {
+            break;
+        };
+        let rel = c - *p;
+        let f = rel.dot(&dc);
+        let f1 = dc.dot(&dc) + rel.dot(&ddc);
+        if f1.abs() < 1.0e-30 {
+            break;
+        }
+        let step = f / f1;
+        t -= step;
+        if t < range.0 || t > range.1 {
+            break;
+        }
+        if step.abs() < 1.0e-14 {
+            break;
+        }
+        if let Ok(q) = curve.point(t) {
+            let d = (q - *p).norm();
+            if d < best {
+                best = d;
+            }
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod overlap_tests {
+    use super::*;
+
+    #[test]
+    fn checkoverlapedges_verdicts_match_the_contract() {
+        let mut s = Session::new();
+        // Two collinear unit lines on the x axis, and a separate line.
+        let mut line = |name: &str, origin: [f64; 3], dir: [f64; 3], range: [&str; 2]| {
+            s.set_curve(
+                name,
+                ocad_brep::Curve3::Line(
+                    ocad_geom::Line3::try_new(
+                        nalgebra::Point3::new(origin[0], origin[1], origin[2]),
+                        nalgebra::Vector3::new(dir[0], dir[1], dir[2]),
+                    )
+                    .unwrap(),
+                ),
+            );
+            crate::shapes::mkedge(
+                &mut s,
+                &[
+                    name.to_string() + "_e",
+                    name.into(),
+                    range[0].into(),
+                    range[1].into(),
+                ],
+            )
+            .unwrap();
+        };
+        // l1 spans [0, 1] on x; l2 is the nested segment [0.2, 0.8]; l3
+        // sits 5 units off in y.
+        line("l1", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], ["0", "1"]);
+        line("l2", [0.2, 0.0, 0.0], [1.0, 0.0, 0.0], ["0", "0.6"]);
+        line("l3", [0.0, 5.0, 0.0], [1.0, 0.0, 0.0], ["0", "1"]);
+
+        let text =
+            checkoverlapedges(&mut s, &["l1_e".into(), "l2_e".into(), "1e-7".into()]).unwrap();
+        assert_eq!(text, "Edges are overlapping completely\n");
+
+        let text =
+            checkoverlapedges(&mut s, &["l1_e".into(), "l3_e".into(), "1e-7".into()]).unwrap();
+        assert_eq!(text, "Edges are not overlapped\n");
+
+        // A tolerance large enough to reach the second line flips the
+        // verdict to the segment form.
+        let text = checkoverlapedges(
+            &mut s,
+            &["l1_e".into(), "l3_e".into(), "10.0".into(), "1.0".into()],
+        )
+        .unwrap();
+        assert!(
+            text.starts_with("Edges are overlapped\nwith tolerance = "),
+            "{text}"
+        );
+
+        // The guards: arity, unknown shapes.
+        assert!(checkoverlapedges(&mut s, &["l1_e".into()]).is_err());
+        assert!(checkoverlapedges(&mut s, &["ghost".into(), "l1_e".into()]).is_err());
+    }
+}
