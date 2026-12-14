@@ -647,6 +647,13 @@ impl Registry {
                     bind: None,
                     handler: checks::nbshapes,
                 },
+                // The section-quality check (the reference's BOP test
+                // check library): odd-weight vertices of one shape.
+                Command {
+                    name: "checksection",
+                    bind: None,
+                    handler: checks::checksection,
+                },
                 // The primitive builders (the reference's primitive command
                 // library): only the `p`-prefixed solid forms; the bare
                 // names belong to the analytic-surface family (the
