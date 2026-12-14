@@ -44,12 +44,11 @@ pub enum Bind {
     /// RPC.
     Rename,
     /// The solutions-mint form (`intersect`): every result word that
-    /// answers `isdraw` becomes a same-named Tcl variable (the reference's
-    /// `Draw::Set` per minted carrier).
+    /// answers `isdraw` becomes a same-named Tcl variable.
     ResultWords,
     /// Trailing numeric output arguments (`bounds c t1 t2`, `bounds s u1
-    /// u2 v1 v2`): the reference's `Draw::Set(name, val)` mirrors each
-    /// numeric variable into Tcl under its own name.
+    /// u2 v1 v2`): each numeric variable mirrors into Tcl under its own
+    /// name.
     TailNums,
 }
 

@@ -130,8 +130,8 @@ pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String>
 // dset — the reference variable commands (`set`, registered as "dset")
 // ---------------------------------------------------------------------------
 
-/// `Draw::Set(name, value)` stores a `Draw_Number`; the Tcl variable itself
-/// holds the NAME (Draw::Set -> Tcl_SetVar(name, name)), so `$var` never
+/// The numeric store keeps the value server-side; the Tcl variable itself
+/// holds the NAME (the store mints a same-named Tcl variable), so `$var` never
 /// carries the value — scripts pass the bare name and `Draw::Atof` resolves
 /// it.
 pub fn dset(session: &mut Session, args: &[String]) -> Result<String, String> {
@@ -156,7 +156,7 @@ pub fn dset(session: &mut Session, args: &[String]) -> Result<String, String> {
 // ---------------------------------------------------------------------------
 
 /// DRAW scripts read a numeric variable back by NAME (`[dval x1]`), because
-/// `Draw::Set` stores the name in the Tcl variable and keeps the number in
+/// The store keeps the name in the Tcl variable and the number server-side:
 /// the drawable.
 pub fn dval(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() != 1 {
@@ -171,8 +171,8 @@ pub fn dval(session: &mut Session, args: &[String]) -> Result<String, String> {
 // isdraw — the reference variable commands
 // ---------------------------------------------------------------------------
 
-/// `Draw::Get(name)` returns a drawable for every DBRep entry and for the
-/// real/text variables `Draw::Set` registers; anything else is null.
+/// A variable answers as a drawable when the session table holds a shape,
+/// curve or surface under it; anything else is null.
 pub fn isdraw(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() != 1 {
         return Err("isdraw: expected exactly one variable name".to_string());

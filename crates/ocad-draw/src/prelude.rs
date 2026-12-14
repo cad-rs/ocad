@@ -126,7 +126,7 @@ fn command_proc(name: &str, bind: Option<Bind>) -> String {
         // before the RPC (the handler clears them server-side), then the
         // old Tcl variable is unset and the new one minted under its own
         // name.
-        // The reference Draw::Set per minted carrier: the solutions()
+        // Per minted carrier: the solutions()
         // names echo into the result and each becomes a same-named Tcl
         // variable; the isdraw gate keeps prefix words out of the
         // variable space.
@@ -134,7 +134,7 @@ fn command_proc(name: &str, bind: Option<Bind>) -> String {
             "",
             "\n    foreach __ocad_w [split $__ocad_result] { if {[isdraw $__ocad_w]} { uplevel 1 set $__ocad_w $__ocad_w } }",
         ),
-        // The reference Draw::Set(name, val) per trailing numeric output
+        // Per trailing numeric output argument:
         // argument: each mirrors into Tcl under its own name.
         Some(Bind::TailNums) => (
             "",

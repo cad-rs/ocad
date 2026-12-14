@@ -112,17 +112,6 @@ impl Implicit for Torus {
     }
 }
 
-/// The implicit view of any analytic surface (the dispatch the marching
-/// tier runs on).
-pub fn implicit_of(kind: &ocad_geom::AnalyticSurface) -> Option<&'static dyn Implicit> {
-    // The carriers live in the enum; each dispatch arm returns a wrapper
-    // over a reference — the static lifetime comes from the caller pinning
-    // the enum. Simpler contract: the marching tier takes the enum and
-    // dispatches inline (see surface_surface::march_pair).
-    let _ = kind;
-    None
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
