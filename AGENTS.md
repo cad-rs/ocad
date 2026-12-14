@@ -50,3 +50,8 @@ Working conventions for AI agents in this repository. What the project builds, a
 - `docs/` planning documents and `temp/` handoff notes are internal; the ban applies to shipped code and its comments only.
 
 
+
+## 8. Git push goes through the local proxy
+
+- Network access to GitHub requires the local proxy: `HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890 git push origin main`. A bare push times out after 75 s.
+- After `cargo xtask ci` passes and the English commit lands, push with the proxy; never leave committed slices only local.
