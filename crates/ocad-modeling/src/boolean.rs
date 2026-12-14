@@ -546,7 +546,8 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                         "point contact: faces {face_a:?} (A) and {face_b:?} (B)"
                     )));
                 }
-                ocad_geomalgo::SurfacePairResult::Curves(curves) => {
+                ocad_geomalgo::SurfacePairResult::Curves(curves)
+                | ocad_geomalgo::SurfacePairResult::Mixed { curves, points: _ } => {
                     for curve in curves {
                         let curve = canonical_section(curve);
                         // A curve shared by several faces of one operand

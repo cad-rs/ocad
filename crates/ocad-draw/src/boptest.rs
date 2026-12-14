@@ -107,8 +107,20 @@ pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, Strin
     // The reference's approximation tolerance for the section curves.
     let app_tol = 1.0e-7;
     let result = crate::intersect::pair_result(&carrier1, &carrier2, app_tol)?;
-    let curves = match result {
-        ocad_geomalgo::SurfacePairResult::Curves(curves) if !curves.is_empty() => curves,
+    // Isolated contact points ride beside the curves (the reference
+    // reports lines and points of one solve concurrently).
+    let (curves, points) = match result {
+        ocad_geomalgo::SurfacePairResult::Curves(curves) if !curves.is_empty() => {
+            (curves, Vec::new())
+        }
+        ocad_geomalgo::SurfacePairResult::Mixed { curves, points }
+            if !curves.is_empty() || !points.is_empty() =>
+        {
+            (curves, points)
+        }
+        ocad_geomalgo::SurfacePairResult::Points(points) if !points.is_empty() => {
+            (Vec::new(), points)
+        }
         _ => {
             // The reference prints the reached tolerance before the empty
             // report (`Tolerance Reached=0\n has no 3d curves`).
@@ -118,17 +130,23 @@ pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, Strin
     // The faces' windows clip the engine's carrier curves: one stored curve
     // per admitted piece.
     let pieces = crate::intersect::clip_to_windows(&curves, &carrier1, &carrier2);
-    if pieces.is_empty() {
+    if pieces.is_empty() && points.is_empty() {
         return Ok("Tolerance Reached=0\n has no 3d curves\n has no 3d points\n".to_string());
     }
     // The reached tolerance: the sampled deviation of the stored pieces
-    // from their carriers, first-order through the analytic forms.
-    let ranged: Vec<_> = pieces
-        .iter()
-        .map(|p| (p.curve.clone(), p.first, p.last))
-        .collect();
+    // from their carriers, first-order through the analytic forms; the
+    // non-analytic carriers keep the probe's approximation tolerance.
     let reached = match (carrier1.surface.analytic(), carrier2.surface.analytic()) {
-        (Some(a), Some(b)) => ocad_geomalgo::section_deviation_ranged(&ranged, &a, &b),
+        (Some(a), Some(b)) if pieces.is_empty() => {
+            ocad_geomalgo::contact_deviation(&points, &a, &b)
+        }
+        (Some(a), Some(b)) => {
+            let ranged: Vec<_> = pieces
+                .iter()
+                .map(|p| (p.curve.clone(), p.first, p.last))
+                .collect();
+            ocad_geomalgo::section_deviation_ranged(&ranged, &a, &b)
+        }
         _ => app_tol,
     };
     let mut out = format!(
@@ -151,6 +169,17 @@ pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, Strin
                 crate::props::occt_double_17(reached)
             ));
             out.push_str("Tangential tolerance: 0\n\n");
+        }
+    }
+    // The contact points section: stored as p_<i>, printed after the
+    // curves (the reference's line-and-point report of one solve).
+    if !points.is_empty() {
+        out.push_str(&format!("{} point(s) found.\n", points.len()));
+        for (k, point) in points.iter().enumerate() {
+            let name = format!("p_{}", k + 1);
+            session.set_point3(&name, *point);
+            out.push_str(&name);
+            out.push(' ');
         }
     }
     if !extended {

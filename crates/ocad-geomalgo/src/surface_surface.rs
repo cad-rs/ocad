@@ -18,7 +18,7 @@
 //! registered marching tier (G-12).
 
 use nalgebra::{Point3, Vector3};
-use ocad_geom::{AnalyticSurface, Circle3, Cone, Cylinder, Ellipse3, Line3, Plane};
+use ocad_geom::{AnalyticSurface, Circle3, Cone, Cylinder, Ellipse3, Line3, Plane, Sphere};
 use ocad_math::Tolerances;
 
 /// One exact intersection curve between two surfaces.
@@ -61,6 +61,13 @@ pub enum SurfacePairResult {
     /// Isolated contact points (the reference's section-point outputs: a
     /// skew external tangency of two cylinders touches at one point).
     Points(Vec<Point3<f64>>),
+    /// Section curves and isolated contact points from the same solve
+    /// (the reference reports lines and points concurrently: a coaxial
+    /// cone-sphere pair crosses in one circle and touches at the apex).
+    Mixed {
+        curves: Vec<SectionCurve>,
+        points: Vec<Point3<f64>>,
+    },
 }
 
 /// Typed rejection of a surface pair the closed-form slice does not cover.
@@ -103,6 +110,10 @@ pub fn intersect_analytic(
                 return Ok(SurfacePairResult::Points(vec![point]));
             }
             march_pair(a, b, t)
+        }
+        (AnalyticSurface::Cone(c), AnalyticSurface::Sphere(sp))
+        | (AnalyticSurface::Sphere(sp), AnalyticSurface::Cone(c)) => {
+            Ok(cone_sphere_coaxial(c, sp, t))
         }
         (x, y) if carries_implicit(x) && carries_implicit(y) => march_pair(a, b, t),
         (x, y) => Err(IntersectError::UnsupportedPair {
@@ -468,6 +479,61 @@ fn plane_cone(p: &Plane, c: &Cone, tol: &Tolerances) -> SurfacePairResult {
         return SurfacePairResult::Curves(vec![SectionCurve::Ellipse(ellipse)]);
     }
     SurfacePairResult::Empty
+}
+
+/// The coaxial cone-sphere section: with the sphere's center on the cone's
+/// axis, the sphere equation pulls to one quadratic in the axial parameter.
+/// Each root is a circle at that height, and a root at the apex (the
+/// sphere passing through it) degenerates to the contact point. Off-axis
+/// centers and tilted axes are the walking tier's general quartic.
+fn cone_sphere_coaxial(c: &Cone, sp: &Sphere, t: &Tolerances) -> SurfacePairResult {
+    let axis = c.axis();
+    let parallel = sp.z_dir().cross(&axis).norm() >= t.angular;
+    // The sphere center must sit on the cone's axis line.
+    let rel = sp.center() - c.apex();
+    let along = rel.dot(&axis);
+    let off = rel - axis * along;
+    if parallel || off.norm() > t.linear {
+        return march_pair(
+            &AnalyticSurface::Cone(c.clone()),
+            &AnalyticSurface::Sphere(sp.clone()),
+            t,
+        )
+        .unwrap_or(SurfacePairResult::Empty);
+    }
+    // |P(v) - center|^2 = (v - d)^2 + v^2 tan^2 semi = R^2, P the cone
+    // point at height v: one quadratic, two roots.
+    let tan_a = c.semi_angle().tan();
+    let a = 1.0 + tan_a * tan_a;
+    let b = -2.0 * along;
+    let c0 = along * along - sp.radius() * sp.radius();
+    let disc = b * b - 4.0 * a * c0;
+    if disc < 0.0 || a <= 1.0e-30 {
+        return SurfacePairResult::Empty;
+    }
+    let root = disc.sqrt();
+    let v1 = (-b + root) / (2.0 * a);
+    let v2 = (-b - root) / (2.0 * a);
+    let mut curves = Vec::new();
+    let mut points = Vec::new();
+    for v in [v1, v2] {
+        let radius = v * tan_a;
+        if radius.abs() <= t.linear * 10.0 {
+            // A zero-radius root is the apex itself, a contact point when
+            // the sphere passes through it (the quadratic guarantees it).
+            points.push(c.apex());
+        } else if let Ok(circle) =
+            ocad_geom::Circle3::try_new(c.apex() + axis * v, c.x_dir(), c.y_dir(), radius.abs())
+        {
+            curves.push(SectionCurve::Circle(circle));
+        }
+    }
+    match (curves.len(), points.len()) {
+        (0, 0) => SurfacePairResult::Empty,
+        (0, _) => SurfacePairResult::Points(points),
+        (_, 0) => SurfacePairResult::Curves(curves),
+        _ => SurfacePairResult::Mixed { curves, points },
+    }
 }
 
 /// The unit eigenvector of the symmetric 2x2 form [[a, b], [b, c]] for the
@@ -1474,6 +1540,28 @@ pub fn section_deviation(
     if measured == 0 { 1.0e-7 } else { reached }
 }
 
+/// The first-order deviation sampled at the isolated contact points (the
+/// same metric family as [`section_deviation`], one sample per point).
+pub fn contact_deviation(
+    points: &[Point3<f64>],
+    a: &ocad_geom::AnalyticSurface,
+    b: &ocad_geom::AnalyticSurface,
+) -> f64 {
+    let views = [ImplicitOf::of(a), ImplicitOf::of(b)];
+    let mut reached = 0.0f64;
+    let mut measured = 0usize;
+    for p in points {
+        for view in views.iter().flatten() {
+            let grad = view.gradient(*p).norm();
+            if grad > 1.0e-30 {
+                reached = reached.max(view.value(*p).abs() / grad);
+                measured += 1;
+            }
+        }
+    }
+    if measured == 0 { 1.0e-7 } else { reached }
+}
+
 /// The same first-order deviation over each curve's own clipped parameter
 /// range `(first, last)` (the window-clipped pieces the face probe stores).
 pub fn section_deviation_ranged(
@@ -1939,6 +2027,63 @@ mod int_quad_quad_pins {
         let d2 = ((p.y - r1 - r2) * (p.y - r1 - r2) + p.z * p.z).sqrt();
         assert!((d1 - r1).abs() < 1.0e-9, "axis-1 distance {d1}");
         assert!((d2 - r2).abs() < 1.0e-9, "axis-2 distance {d2}");
+    }
+
+    /// The coaxial cone-sphere pair (the corpus's own numbers: cone base
+    /// radius 15 apex at z=10, sphere radius 10 at the origin): one circle
+    /// at the lower crossing and the apex as the contact point, reported
+    /// together (the reference's line-and-point outputs).
+    #[test]
+    fn coaxial_cone_sphere_yields_circle_and_apex_point() {
+        let t = Tolerances::spike();
+        let apex = Point3::new(0.0, 0.0, 10.0);
+        let axis = nalgebra::Vector3::new(0.0, 0.0, -1.0);
+        let (x, y) = (
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 1.0, 0.0),
+        );
+        let cone = AnalyticSurface::Cone(
+            ocad_geom::Cone::try_new(apex, axis, x, y, (15.0f64 / 10.0).atan()).unwrap(),
+        );
+        let sphere = AnalyticSurface::Sphere(
+            Sphere::try_new(
+                Point3::new(0.0, 0.0, 0.0),
+                x,
+                y,
+                nalgebra::Vector3::new(0.0, 0.0, 1.0),
+                10.0,
+            )
+            .unwrap(),
+        );
+        let r = intersect_analytic(&cone, &sphere, &t).unwrap();
+        let SurfacePairResult::Mixed { curves, points } = r else {
+            panic!("expected the circle and the apex point together, got {r:?}");
+        };
+        assert_eq!(curves.len(), 1, "one crossing circle");
+        assert_eq!(points.len(), 1, "the apex contact");
+        assert!((points[0] - apex).norm() < 1.0e-9, "the point is the apex");
+        let SectionCurve::Circle(circle) = &curves[0] else {
+            panic!("expected a circle, got {:?}", curves[0]);
+        };
+        // The circle's plane sits at z ~ 3.846 with radius ~ 9.23.
+        let z = circle.center().z;
+        assert!((z - 3.8461538461538463).abs() < 1.0e-6, "circle height {z}");
+        assert!(
+            (circle.radius() - 9.23076923076923).abs() < 1.0e-5,
+            "circle radius {}",
+            circle.radius()
+        );
+        // Every sampled point sits on both carriers.
+        for k in 0..12 {
+            let p = circle.point(std::f64::consts::TAU * k as f64 / 12.0);
+            let d_sphere = (p - Point3::new(0.0, 0.0, 0.0)).norm();
+            assert!((d_sphere - 10.0).abs() < 1.0e-9, "off sphere: {d_sphere}");
+            let cone_r = (p.x * p.x + p.y * p.y).sqrt();
+            assert!(
+                (cone_r - 1.5 * (10.0 - p.z)).abs() < 1.0e-9,
+                "off cone: {cone_r}"
+            );
+        }
     }
 
     /// The general cylinder-sphere pair (the walking tier): at least one

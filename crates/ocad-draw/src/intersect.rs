@@ -871,15 +871,29 @@ pub fn intersect(session: &mut Session, args: &[String]) -> Result<String, Strin
     match pair_result(&carrier1, &carrier2, tol) {
         Ok(ocad_geomalgo::SurfacePairResult::Points(points)) if !points.is_empty() => {
             let mut names = Vec::with_capacity(points.len());
-            if points.len() == 1 {
-                session.set_point3(&result, points[0]);
-                names.push(result);
+            for (k, point) in points.into_iter().enumerate() {
+                let name = format!("{result}_p_{}", k + 1);
+                session.set_point3(&name, point);
+                names.push(name);
+            }
+            Ok(names.join(" "))
+        }
+        Ok(ocad_geomalgo::SurfacePairResult::Mixed { curves, points }) => {
+            let mut names = Vec::with_capacity(curves.len() + points.len());
+            if curves.len() == 1 {
+                session.set_curve(&result, as_curve(curves.into_iter().next().unwrap()));
+                names.push(result.clone());
             } else {
-                for (k, point) in points.into_iter().enumerate() {
+                for (k, curve) in curves.into_iter().enumerate() {
                     let name = format!("{result}_{}", k + 1);
-                    session.set_point3(&name, point);
+                    session.set_curve(&name, as_curve(curve));
                     names.push(name);
                 }
+            }
+            for (k, point) in points.into_iter().enumerate() {
+                let name = format!("{result}_p_{}", k + 1);
+                session.set_point3(&name, point);
+                names.push(name);
             }
             Ok(names.join(" "))
         }
