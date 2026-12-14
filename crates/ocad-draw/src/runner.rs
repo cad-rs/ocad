@@ -294,28 +294,45 @@ fn run_inner(opts: RunOptions, capture: bool) -> Result<RunReport, String> {
         stdin.flush().ok();
     }
 
+    // Drain the captured pipes WHILE the session serves: a case that prints
+    // steadily (the check procs' per-step lines) fills the 64 KB pipe buffer
+    // within seconds, and a write into a full pipe never returns — the
+    // interpreter stalls mid-`puts` and stops issuing commands while the
+    // server idles on the socket. The drains join after the serve loop; the
+    // child has exited by then, so neither read can block past EOF.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_drain = stdout_pipe.map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut buf);
+            buf
+        })
+    });
+    let stderr_drain = stderr_pipe.map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut buf);
+            buf
+        })
+    });
+
     Server::new(Registry::batch0())
         .serve(listener)
         .map_err(|e| format!("ocad-draw: serving failed: {e}"))?;
 
-    // Drain the captured pipes to EOF (the child has exited by now, so this
-    // also cannot block on a full pipe buffer) and only then reap it.
-    let stdout = match child.stdout.take() {
-        Some(mut pipe) => {
-            let mut buf = String::new();
-            std::io::Read::read_to_string(&mut pipe, &mut buf)
-                .map_err(|e| format!("ocad-draw: reading tclsh stdout failed: {e}"))?;
-            buf
-        }
+    // The child has exited by now (its socket close ended the serve loop), so
+    // the drains have hit EOF; joining only collects their buffers.
+    let stdout = match stdout_drain {
+        Some(handle) => handle
+            .join()
+            .map_err(|_| "ocad-draw: stdout drain failed".to_string())?,
         None => String::new(),
     };
-    let stderr = match child.stderr.take() {
-        Some(mut pipe) => {
-            let mut buf = String::new();
-            std::io::Read::read_to_string(&mut pipe, &mut buf)
-                .map_err(|e| format!("ocad-draw: reading tclsh stderr failed: {e}"))?;
-            buf
-        }
+    let stderr = match stderr_drain {
+        Some(handle) => handle
+            .join()
+            .map_err(|_| "ocad-draw: stderr drain failed".to_string())?,
         None => String::new(),
     };
 

@@ -16,6 +16,7 @@ mod align_nbshapes;
 mod align_props;
 mod audit_step;
 mod gen_pf_tests;
+mod probe_ext;
 mod probe_intss;
 mod probe_nurbs;
 mod ref_topology;
@@ -24,7 +25,8 @@ use std::collections::BTreeMap;
 use std::process::{Command, ExitCode};
 
 /// Kernel crates (docs/requirements.md, chapter 6): pure computation, no I/O, no threads.
-const KERNEL: [&str; 12] = [
+const KERNEL: [&str; 13] = [
+    "ocad-kernel",
     "ocad-math",
     "ocad-geom",
     "ocad-topo",
@@ -235,6 +237,10 @@ fn main() -> ExitCode {
         Some("probe-intss") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             probe_intss::run(&rest)
+        }
+        Some("probe-ext") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            probe_ext::run(&rest)
         }
         Some("probe-nurbs") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();

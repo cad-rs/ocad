@@ -900,6 +900,26 @@ fn dump_header(name: &str) -> String {
 /// The surface dump text for the carried kinds.
 fn dump_surface(surf: &crate::session::CarrierSurface) -> String {
     match &surf.surface {
+        ocad_brep::Surface::Plane(p) => {
+            // The reference plane dump: the origin, the axis, and the
+            // in-plane frame the corpus's regexes scan for.
+            let (x, y) = (p.u_dir(), p.v_dir());
+            format!(
+                "Plane\n  Origin :{}, {}, {}\n  Axis   :{}, {}, {}\n  XAxis  :{}, {}, {}\n  YAxis  :{}, {}, {}\n",
+                crate::props::occt_double_prec(p.origin().x, 15),
+                crate::props::occt_double_prec(p.origin().y, 15),
+                crate::props::occt_double_prec(p.origin().z, 15),
+                crate::props::occt_double_prec(p.normal().x, 15),
+                crate::props::occt_double_prec(p.normal().y, 15),
+                crate::props::occt_double_prec(p.normal().z, 15),
+                crate::props::occt_double_prec(x.x, 15),
+                crate::props::occt_double_prec(x.y, 15),
+                crate::props::occt_double_prec(x.z, 15),
+                crate::props::occt_double_prec(y.x, 15),
+                crate::props::occt_double_prec(y.y, 15),
+                crate::props::occt_double_prec(y.z, 15)
+            )
+        }
         ocad_brep::Surface::Revolution(s) => {
             // The reference form: axis, then the basis curve body.
             format!(

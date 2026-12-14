@@ -97,6 +97,7 @@ proc __ocad_rpc {cmd args} {
 # The runtime's variable getter reads the Tcl VARIABLE name, so a corpus
 # proc doing `upvar $c cc` then `cvalue cc ...` must reach the drawable
 # stored under $c.
+rename unset __ocad_unset_builtin
 proc __ocad_alias {local other} {
     puts $::ocad_chan "A [__ocad_escape $local] [__ocad_escape $other]"
     flush $::ocad_chan
@@ -140,9 +141,19 @@ fn command_proc(name: &str, bind: Option<Bind>) -> String {
             "",
             "\n    foreach __ocad_v [lrange $args 1 end] { if {[isdraw $__ocad_v]} { uplevel 1 set $__ocad_v [dval $__ocad_v] } }",
         ),
+        // The variable removal: the handler erased the server-side entries;
+        // the Tcl half follows through the renamed builtin.
+        Some(Bind::UnsetWords) => (
+            "",
+            "\n    foreach __ocad_n $args { catch { __ocad_unset_builtin -- $__ocad_n } }",
+        ),
         Some(Bind::Rename) => (
             "\n    set __ocad_renamed {}\n    foreach {__ocad_f __ocad_t} $args { if {[isdraw $__ocad_f]} { lappend __ocad_renamed $__ocad_f $__ocad_t } }",
-            "\n    foreach {__ocad_f __ocad_t} $__ocad_renamed { uplevel 1 unset -nocomplain $__ocad_f; uplevel 1 set $__ocad_t $__ocad_t }",
+            // The source-name cleanup is Tcl-variable only (the server's
+            // move/copy handler already did its half) — the renamed builtin
+            // keeps it from re-entering the registered `unset` command,
+            // whose RPC would erase the server-side source of a `copy`.
+            "\n    foreach {__ocad_f __ocad_t} $__ocad_renamed { uplevel 1 __ocad_unset_builtin -nocomplain $__ocad_f; uplevel 1 set $__ocad_t $__ocad_t }",
         ),
         None => ("", ""),
     };

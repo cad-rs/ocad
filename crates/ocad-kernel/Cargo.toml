@@ -1,0 +1,10 @@
+[package]
+name = "ocad-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CAD kernel core: the precision scale and shared primitives every engine compares against."
+
+[lints]
+workspace = true

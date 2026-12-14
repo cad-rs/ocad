@@ -211,6 +211,7 @@ dependencies = [
  "ocad-build",
  "ocad-geom",
  "ocad-geomalgo",
+ "ocad-kernel",
  "ocad-math",
  "ocad-modeling",
  "ocad-topo",
@@ -235,6 +236,7 @@ version = "0.1.0"
 dependencies = [
  "nalgebra",
  "ocad-geom",
+ "ocad-kernel",
  "ocad-math",
  "thiserror",
 ]
@@ -245,6 +247,10 @@ version = "0.1.0"
 
 [[package]]
 name = "ocad-host"
+version = "0.1.0"
+
+[[package]]
+name = "ocad-kernel"
 version = "0.1.0"
 
 [[package]]

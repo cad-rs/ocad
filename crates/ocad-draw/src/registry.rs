@@ -13,6 +13,7 @@ use crate::cirtan;
 use crate::commands;
 use crate::convert;
 use crate::curves;
+use crate::extrema;
 use crate::harness;
 use crate::intersect;
 use crate::law;
@@ -50,6 +51,9 @@ pub enum Bind {
     /// u2 v1 v2`): each numeric variable mirrors into Tcl under its own
     /// name.
     TailNums,
+    /// The variable removal (`unset`): the handler erased the server-side
+    /// entries; the prelude follows through the renamed Tcl builtin.
+    UnsetWords,
 }
 
 pub struct Command {
@@ -146,6 +150,11 @@ impl Registry {
                     name: "directory",
                     bind: None,
                     handler: commands::directory,
+                },
+                Command {
+                    name: "unset",
+                    bind: Some(Bind::UnsetWords),
+                    handler: commands::unset,
                 },
                 Command {
                     name: "isdraw",
@@ -634,6 +643,16 @@ impl Registry {
                     name: "intersect",
                     bind: Some(Bind::ResultWords),
                     handler: intersect::intersect,
+                },
+                Command {
+                    name: "extrema",
+                    bind: None,
+                    handler: extrema::extrema,
+                },
+                Command {
+                    name: "proj",
+                    bind: None,
+                    handler: extrema::proj,
                 },
                 Command {
                     name: "ptorus",

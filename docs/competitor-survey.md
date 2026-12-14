@@ -103,3 +103,69 @@
      - 行走 = **OCCT `IntImp_ComputeTangence` 精确 UV 切向回拉 + SolidCore/cadrs/Workpiece/barocss 共识的 4×4 增广正交平面约束伪弧长 Newton**（$S_1-S_2=0$ 联立 $(S_1-P_{\text{pred}})\cdot T=0$），较固定单参数 3×3 切轴更平滑；非周期边界溢出时切入 **OCCT `IntImp_Int2S` 固定溢出参数的 3×3 精确边界着陆**；周期方向跨缝自然回绕；自适应步长控制转角与残差。
 
 > *路线已定稿（2026-12-14），精炼摘要与参考出处同步落入 `docs/tech-selection.md` §31。*
+
+---
+
+## 2. 极值与投影（Extrema & Closest-Point / Projection，2026-12-14）
+
+**调研问题**：`ocad-geomalgo` 在构建 `ExtCC`（曲线×曲线）、`ExtCS`（曲线×曲面）、`ExtSS`（曲面×曲面）及底层点到曲线/点到曲面投影（`ExtPC`/`ExtPS`）时，应如何划分解析闭式快轨与通用数值求解器（全局寻优 + 局部精化），以及如何统一处理裁剪域、周期缝与平行/同心退化（无穷解 vs 端点回退）？
+
+| 内核 | 自研几何极值 | 方法族 | 解析快轨覆盖 | 通用自由曲线 / 曲面求解机制 | 裁剪域 / 退化与并行处理 | 源码出处（已核实） |
+|---|---|---|---|---|---|---|
+| **OCCT** | 是（全量 PC/PS/CC/CS/SS） | **解析闭式快轨 + 全局优化/网格寻种 + Newton/BFGS 精化** | CC：线×线、线×圆/椭圆/抛物/双曲（4 次三角多项式根）、共面圆×圆；CS：线×平面/球/柱、圆×平面/球/柱、双曲×平面；SS：平面×平面 | CC（`Extrema_GGenExtCC`）：按 $C^2$/$C^1$ 段分块 + Evtushenko Lipschitz 全局极小（`math_GlobOptMin`）+ `CellFilter` 去重 + 中点并行检；CS（`Extrema_GenExtCS`）：按二次曲面/圆锥曲线降维（1/2/3 维）PSO 粒子群（48 粒子）+ `math_FunctionSetRoot` Newton + $C^1$ 尖点补投；SS（`Extrema_GenExtSS`）：20×20 双网格极值点 → `math_BFGS` + `math_FunctionSetRoot` | 裁剪平行线/同心圆/圆×轴线有显式区间投影交叠裁决（`PrepareParallelResult`）：交叠宽 > Confusion → `IsParallel`（无穷解），单点接触 → 交点解，分离 → 端点最小距离；CS 解析解落出域后补测曲线两端点投影 | `Extrema_{ExtCC,ExtElC,GGenExtCC,ExtCS,ExtElCS,GenExtCS,ExtSS,ExtElSS,GenExtSS,ExtPElC,ExtPElS}.{cxx,hxx}`, `GeomAPI_Extrema{CurveCurve,CurveSurface,SurfaceSurface}.cxx`, `GeometryTest_APICommands.cxx` |
+| **SolidCore** | 是（点/面/曲线距离与认证下界） | **精确闭式 + Bernstein 凸包分支定界（认证下界）+ Newton** | 平面/球精确下界、精确椭圆距离（`ellipse_distance.rs`）、圆锥/样条正交投影 | NURBS 拆有理 Bézier 片，利用正权凸包性 + de Casteljau 细分 + Higham $\gamma_k$ 舍入误差上界，小根堆按最低下界优先展开（上限 4096 片）产出认证距离下界 | 显式以浮点舍入界认证，不依赖魔法容差；与上游 USD BRep/SMLib 仅保留兼容层 | `crates/solidcore-kernel/src/{query/distance_bound.rs,surface/distance_bound.rs,curve/conic_projection.rs,curve/spline_projection.rs}`, `crates/cad-geom/src/{ellipse_distance.rs,simplify/nearest.rs}` |
+| **rcad-pro** | 是（OCCT 1:1 Rust 移植，只读参照） | 同 OCCT 解析 + 全局/网格 + Newton | 同 OCCT `ExtElC`/`ExtElCS`/`ExtElSS` | 同 OCCT，实证记录了 `Trimmed` 包装必须透传基类型与域、线×通用面必须先按曲面盒裁剪线区间、无限域钳位会毒化网格密度等工程坑 | 同 OCCT（另见 `w181-extrema-lane-notes.md` 实证） | `libs/rcad-kernel/src/base/extrema_*.rs`, `docs/w181-extrema-lane-notes.md` |
+| **SolveSpace** | 有限（仅点-曲线/曲面投影） | **细分初值 + Newton** | 直线/圆/平面解析求解 | `SBezier::ClosestPointTo` / `SSurface::ClosestPointTo` 沿控制点/采样求初值 + Newton 精化（内部细节仅核函数签，未逐行审） | 仅服务草图约束与求交，无独立通用 CC/CS/SS 多极值引擎 | `src/srf/surface.cpp` (`ClosestPointTo`), `src/srf/ratpoly.cpp` |
+| **SISL / GoTools** | 是（PC/PS/CC/SS 极值与切触） | **细分隔离 + 精确 Newton（Markot–Magedson 隐函数求导）** | 无独立解析阶梯（统一走样条） | SISL `s1953`（点×线）、`s1954`（点×面）、`s1955`（线×线）以细分+迭代求最近点；GoTools `extremalPtSurfSurf`（移植自 SISL `shsing_ext`）按 Markot & Magedson (CAD 1989) 联立 $\langle S_u, N_Q \rangle = 0$ 并对最近点映射 $(r(u,v),t(u,v))$ 泰勒展开牛顿迭代 | 可约束到等参边界线；面向最近点/切触奇点，不区分多局部极值输出协议 | SISL `src/{s1953,s1954,s1955}.c`; GoTools `gotools-core/{include/GoTools/geometry/{ExtremalPoint.h,extremalPtSurfSurf.h},src/geometry/{GSCclosestPoint,GSSclosestPoint}.C}` |
+| **IRIT** | 是（未本地逐行核实，基于文献与树结构） | **多变量求解器（Mvar）零点细分** | 统一走样条多项式系统 | 距平方梯度 $\nabla \|C_1-C_2\|^2 = 0$ 写成多变量 B-spline 方程交由 `Mvar` 盒细分+牛顿求解（未逐行核实源码） | 细分隔离全极值点，对无限域需先裁剪 | `mvar_lib/`（未逐行核实） |
+| **BRL-CAD** | 有限（openNURBS 点-曲线/曲面投影） | **四叉/二分包围盒树 + Newton** | 基础图元见 `libbg`（线/平面） | `libbrep/opennurbs_ext.cpp` `get_closest_point` 对 NURBS 建曲面/曲线 BVH 盒树剪枝后局部 Newton（未逐行核实 CC/SS 通用实现） | 服务射线追踪与 B-rep 边界查询，无独立多极值 `ExtCC/CS/SS` | `src/libbrep/opennurbs_ext.cpp`, `src/libbg/tests/{line_distance,plane_dist}.c` |
+| **cadrs** | 是（点/边/面/体最小与最大距离） | **盒分支定界（Best-First 优先队列）+ 完整 Hessian LM-Newton** | 实体按维拆成面/边/顶点，逐对求解 | 每单元建保证包含盒（曲线按 $h^2/8\cdot\|C''\|$ 扩盒，曲面 `patch_bbox`），小根堆按盒下界（最小）/远角上界（最大）剪枝细分至 1/50，叶中心启 Levenberg-Marquardt 阻尼二阶 Newton（解 $\nabla \frac12\|P-Q\|^2=0$ 含完整二阶导） | 边界极值由降维拆分（边/顶点对）自动覆盖，内部求解保持在参数盒内 | `crates/cadrs_kernel/src/native/distance.rs` |
+| **brepkit** | 是（PC/PS/CC + Lipschitz 2D 全局优化） | **解析快轨 + 网格/Lipschitz 2D 分支定界 + Newton** | 点×线/圆/平面/柱/锥/球/环、线×线闭式解析 | `curve_curve`：32 点采样 + Newton（≤50 步）；`lipschitz.rs`：16×16 网格估 Lipschitz 常数 $L$ + 坐标下降 + 深度优先盒细分（剪枝 $f(c)-L\cdot r > f^*$，上限 500k 单元） | 仅求单一全局最小距离，无平行无穷解标记与全局部极值列举 | `crates/geometry/src/extrema/{mod,curve_curve,lipschitz,point_curve,point_surface,segment}.rs`, `crates/check/src/distance/analytic.rs` |
+| **Workpiece** | 极简（仅射线×直线/平面） | 解析公式 | 直线×直线共垂线、射线×平面 | 无通用曲线/曲面极值模块 | 仅交互拾取 | `core/src/ray/closest.rs` |
+| **popkern** | 是（点-曲线/曲面投影） | **解析逆映射 + 多起点阻尼 Gauss-Newton** | 平面（2×2 Gram）、柱、球、锥、环闭式逆（实证 PK-737：此前解析面走通用多起点 Gauss-Newton 在近轴处误差高达 0.18！） | 自由曲面用种子缓存 + 迭代 Gauss-Newton 投影；`analytic_closest.rs` 显式规定周期主支 $[0,2\pi)$ 与退化轴/极点取 0 | 仅点投影（PC/PS），无通用 CC/CS/SS 极值求解 | `crates/popkern-core/src/geometry/{analytic_closest,uv_projection,curve_nearest_param}.rs` |
+| **geop** | 是（点/曲线/曲面通用最近距离与方向极值） | **凸包分离分支定界 + 区间认证 + 阻尼 Newton/Gauss-Newton** | 统一走有理 NURBS | `nearest.rs`（`least_distance`）：正权凸包沿连心方向分离下界（二阶收敛于片段尺寸平方，远优于纯 AABB 盒剪枝）+ 优先队列细分至 handoff，全部残留候选片逐一交给阻尼 Newton（Hessian 严格正定用全 Newton，否则退 Gauss-Newton / 一阶基本形式，不降即折半）；方向极值 `nurb_curve/extrema.rs` 显式求分子多项式 $A'W-AW'$ 的 Bernstein 系数 de Casteljau 隔离零点 | 返回距离包围区间；不区分无穷平行解与多局部极值 | `core/geop-core-geometry/src/{nearest.rs,nurb_curve/{closest,extrema}.rs,nurb_surface/closest.rs}` |
+| **barocss/cad** | 有限（曲线投影与应用层草图最近曲线） | 采样 + 投影拟合 | 未见独立通用 CC/CS/SS 极值库 | `projectCurve` 为面向特征的曲线投影至目标面（导出 NURBS），未逐行核实底层核极值代码 | 面向建模特征而非底层多极值接口 | `packages/barocss-cad-model/src/engine/projectCurve.ts` |
+| **OpenGeometry** | 否 | 无独立几何极值模块 | — | 仓库树未见 `extrema`/`closest`/`distance` 内核模块 | — | 仓库树已核 |
+| **vcad** | 有限（仅倒角用的点-面投影） | 解析逆映射 + 多起点 Newton | 平面、柱、球、锥闭式 UV 逆 | 其余曲面走 `closest_point_uv_multistart` | 仅服务倒角点投影，无 CC/CS/SS | `crates/vcad-kernel-fillet/src/closest_point.rs` |
+| **springrep** | 是（实体间最近距离） | **解析闭式特殊体 + 粗网格 BVH 寻种 + 精确几何 Newton** | 点×解析体、球×解析面/线/圆、两凸多面体、同轴回转体、平行双柱 | 双侧先剖分粗网格 + BVH 找接近网格片对（带网格挠度容限），每个近邻对种子交给精确几何 Newton 求驻点，再做精确面域/边域包含检验 | 网格只作种子不作答案，边界极值由降维边/顶点片覆盖；面向最小距离而非全极值列举 | `src/distance.rs` |
+| **kernelCAD-web** | 否（应用壳） | 委托 OCCT WASM / 底层核 | — | 仓库当前不可访问（404），沿用 §1 定位记录 | — | — |
+| **Fornjot** | 否（已停止开发） | 无独立极值模块 | — | 仓库树未见极值模块 | — | 仓库树已核 |
+| **Geometric Tools** | 是（图元解析距离百科） | **纯精确解析 + 1D 根/多项式求根** | 线×线/段、点×圆、**3D 线×圆**（四次方程/二分）、**3D 圆×圆**（规范化坐标 + 8 次多项式实根） | 无自由曲面 NURBS 极值 | 显式输出 `equidistant`（同轴/平行等距标志）与多对最近点 | `GTE/Mathematics/Dist{LineLine,Line3Circle3,Circle3Circle3,Point3Circle3}.h` |
+| **opencamlib** | 否（仅网格刀具投影） | Drop-cutter 网格三角形投影 | 无解析/参数曲线曲面 | 仅 STL 三角网格下刀点高度查询 | — | `examples/python/drop-cutter/` |
+
+### 行业收敛与关键分歧
+1. **压倒性共识（两阶段分层架构）**：全部具备工业级或现代 Rust 几何极值实现的内核（OCCT、SolidCore、cadrs、brepkit、geop、popkern、springrep）一致收敛于：
+   - **第一层（解析闭式快轨，绝不绕走数值）**：popkern PK-737 的实证血泪教训说明，解析图元（线/圆/平面/球/柱/锥）若绕走多起点 Gauss-Newton，在近轴/退化处会出现宏观误差且无法可靠识别「平行/同心无穷解」。解析快轨必须覆盖高频图元对与全部点-解析曲线/曲面投影。
+   - **第二层（全局隔离 + 局部二阶精化）**：自由曲线/曲面绝不可仅靠单起点 Newton。成熟实现分两派：
+     - **分支定界 / 细分派**（OCCT `GlobOptMin` Lipschitz、SolidCore Bernstein 凸包、cadrs 盒优先队列、brepkit Lipschitz 2D、geop 凸包分离下界）：把全局搜索框住，不漏全局极小，再对候选单元交由局部 Newton/LM 精化；
+     - **网格/采样寻种派**（OCCT `GenExtCS` 采样+PSO / `GenExtSS` 20×20 网格+BFGS、springrep BVH 网格种子）：高维（3D/4D 参数空间）时评估廉价，再用局部二阶优化（LM-Newton / BFGS）精化到机器精度。
+2. **关键分歧：只求「全局最小距离」vs 列举「多局部极值 + 并行无穷解语义」**：
+   - 大多数现代 Rust 内核（brepkit、cadrs、geop、springrep）的 API 只关心「全局最小距离」，因此可以把边界极值直接并入候选、把平行无穷解静默返回任意一对点。
+   - **但 OCCT `GeomAPI_Extrema*` / `extrema` 语料语义要求更细**：
+     1. 必须精确区分 **平行/同心无穷解（`IsParallel` + 距离）**、**有限个孤立驻点/交点（如圆×球 2 个交点、样条×样条 3 个极小/交点）** 与 **无解（`No solutions!`）**；
+     2. 对**裁剪/有界**的平行线、同心圆、圆×轴线，不能直接对无限基曲线判平行，必须按裁剪区间投影交叠区分「一段重叠（无穷解） / 端点切接（1 个解） / 错开分离（端点最小解或无解）」（`extcc/bug26269_*` 与 `bug29712_2..43` 共 44 案全盯此契约）；
+     3. 自由曲线 `ExtCC` 在非唯一全局最小（多个近零交点，如 `bug29858_04` / `bug32882`）时，需要找出**全部全局最小驻点**并去重，同时校验相邻解中点防止误把多解当平行或把真平行当离散点。
+
+### ocad 路线决策
+- **选定路线**：在 `ocad-geomalgo` 新增独立 `extrema` 模块，建立与 `ParamCurve3` / `ParamSurface` 端口同构的 **四件套分层极值引擎**（`ext_pc` / `ext_ps` / `ext_cc` / `ext_cs` / `ext_ss`）：
+  1. **底层点投影基石（`ext_pc`、`ext_ps`）**：解析曲线（线/圆/椭圆/抛物/双曲）与解析曲面（平/球/柱/锥/环）全闭式逆与驻点，自由曲线/曲面用分段采样 + 有界阻尼 Newton 精化（供 `proj` 命令、并行边界投影、CS 端点/尖点补投共用）。
+  2. **`ExtCC`（曲线×曲线）**：
+     - Tier 1 解析闭式：线×线、线×圆（共面/平行平面 2D 降维 + 空间 4 次三角多项式根）、共面圆×圆（含同心、外/内切、双交点）、线×椭圆/抛物/双曲；
+     - **裁剪平行/同心裁决器**（精确对齐参考 `PrepareParallelResult` 契约）：处理线×线、同心圆×圆（含反方向 `lmirror` 与 $\pi$ 对径扫描）、圆×轴线（端点投影容差边界）；
+     - Tier 2 通用自由曲线（及非共面双圆、任意 `ParamCurve3` 对）：按曲线 $C^2$/$C^1$ 节点区间（或闭曲线 3 分）划分子域，每个子域对上结合 **Lipschitz/包围盒自适应 2D 分支定界 + 多起点有界 LM-Newton 精化**（直接操作 `ParamCurve3`，无需转 NURBS）+ 空间去重 + 相邻解中点并行检验，确保既不漏多交点（`bug29858_04` / `bug32882`）又不误报平行（`bug29465`）。
+  3. **`ExtCS`（曲线×曲面）**：
+     - Tier 1 解析闭式：线×平面/球/柱、圆×平面/球/柱（含圆×球：同轴平行判据 + 球面截圆降维至圆×圆，全覆盖 `bug29426_*` 与 `circ_sph_*` 四大压力集）、双曲×平面；解落出域时按参考契约补测曲线有限端点投影；
+     - Tier 2 通用 `ParamCurve3 × ParamSurface`：线×有界曲面先按曲面盒裁线区间；一侧为解析二次曲面时降维为 1D（曲线 $t \mapsto d(C(t), S)$，借 `ext_ps` 精确闭式）；一般对采用多分辨率网格粗筛（闭曲线/样条分段）+ 3D 有界阻尼 Newton / BFGS 精化 + $C^1$ 尖点补投。
+  4. **`ExtSS`（曲面×曲面）**：
+     - Tier 1 解析闭式：平面×平面（平行判 `IsParallel` + 平面距）；
+     - Tier 2 通用 `ParamSurface × ParamSurface`：双面评估网格粗找最小/最大种子 + 4D 阻尼 BFGS / 有界 Newton 精化 + 周期回绕与域过滤。
+- **不选的路线与理由**：
+  - 不选「把解析曲线/曲面统一转 NURBS 走单一细分器」：丢失无限域、退化平行/同心语义无法准确判定，且圆×球千次循环性能与近轴精度受损（popkern PK-737 实证）；
+  - 不选「纯随机 PSO」：不可复现（违反确定性纪律），用确定性子区间网格 + Lipschitz/盒分支定界 + LM-Newton 替代。
+- **对标与验证口径**：
+  - 工具化 `cargo xtask probe-ext` 从本地 DRAWEXE 抓真值（`temp/ext-truth/*.json`）；
+  - 随库钉测 `crates/ocad-draw/tests/pin_ext_truth.rs` 钉住距离、解计数、平行标志、曲线/曲面隶属残差；
+  - 主轨验收 `lowalgos/extcc`、`lowalgos/extcs`、`lowalgos/extss` 逐格过绿线。
+
+> *路线已定稿（2026-12-14），精炼摘要与参考出处同步落入 `docs/tech-selection.md` §32。*
+

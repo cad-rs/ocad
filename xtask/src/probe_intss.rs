@@ -138,7 +138,7 @@ struct CurveTruth {
     end: Option<[f64; 3]>,
 }
 
-fn dataset_root() -> PathBuf {
+pub(crate) fn dataset_root() -> PathBuf {
     PathBuf::from(
         std::env::var("OCCT_DATA_DIR")
             .unwrap_or_else(|_| "/Users/alex/works/opencascade-dataset-7.9.0".to_string()),
@@ -148,7 +148,7 @@ fn dataset_root() -> PathBuf {
 /// Runs one DRAWEXE session over the specimen script and returns the
 /// stdout (the puts markers carry the truth; the interactive stdin
 /// channel is the only one that carries dump output).
-fn run_drawexe(
+pub(crate) fn run_drawexe(
     drawexe: &Path,
     occt_root: &Path,
     script: &str,

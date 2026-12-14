@@ -197,6 +197,18 @@ pub fn directory(session: &mut Session, args: &[String]) -> Result<String, Strin
     Ok(names.join(" "))
 }
 
+/// The reference's `unset name ...`: plain Tcl unset over the one variable
+/// namespace. The runtime half erases the server-side entries; the prelude
+/// mirrors the Tcl half through the renamed builtin (the corpus's
+/// `foreach a [directory ext_*] { unset $a }` cleanup rides on both
+/// halves seeing the removal).
+pub fn unset(session: &mut Session, args: &[String]) -> Result<String, String> {
+    for name in args {
+        session.erase_var(name);
+    }
+    Ok(String::new())
+}
+
 /// The glob matcher `directory` needs: `*` any run, `?` one char.
 fn glob_match(pattern: &str, name: &str) -> bool {
     fn inner(p: &[u8], n: &[u8]) -> bool {

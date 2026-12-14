@@ -5,12 +5,14 @@
 //! Kernel crate: pure computation (chapter 6, rule 4).
 
 pub mod curve_curve;
+pub mod extrema;
 pub mod gcc_ana;
 pub mod implicit;
 pub mod param_surface;
 pub mod surface_surface;
 
 pub use curve_curve::{CurveCurveHit, CurveCurvePoint, LineOrCircle, curve_curve};
+pub use extrema::{CurveCarrier, Extremum, PairExtrema, SideParams, SurfaceCarrier};
 pub use gcc_ana::circ_2d_3_tan::{
     Circ2d3Tan, Circ2d3TanSolution, GccPosition, QualifiedCirc, QualifiedLin, Tangency,
 };

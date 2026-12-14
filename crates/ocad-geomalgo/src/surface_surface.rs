@@ -81,6 +81,8 @@ pub fn intersect_analytic(
         (AnalyticSurface::Plane(p1), AnalyticSurface::Plane(p2)) => Ok(plane_plane(p1, p2, t)),
         (AnalyticSurface::Plane(p), AnalyticSurface::Cylinder(c)) => plane_cylinder(p, c, t),
         (AnalyticSurface::Cylinder(c), AnalyticSurface::Plane(p)) => plane_cylinder(p, c, t),
+        (AnalyticSurface::Plane(p), AnalyticSurface::Sphere(s)) => Ok(plane_sphere(p, s, t)),
+        (AnalyticSurface::Sphere(s), AnalyticSurface::Plane(p)) => Ok(plane_sphere(p, s, t)),
         (AnalyticSurface::Cylinder(c1), AnalyticSurface::Cylinder(c2)) => {
             let parallel = c1.axis().cross(&c2.axis()).norm() < t.angular;
             if parallel {
@@ -485,6 +487,26 @@ fn kind_name(s: &AnalyticSurface) -> &'static str {
         AnalyticSurface::Cone(_) => "cone",
         AnalyticSurface::Sphere(_) => "sphere",
         AnalyticSurface::Torus(_) => "torus",
+    }
+}
+
+/// Plane-sphere: the exact section circle when the plane cuts the sphere,
+/// the touch at tangency, `Empty` when the plane misses.
+fn plane_sphere(pl: &Plane, s: &ocad_geom::Sphere, t: &Tolerances) -> SurfacePairResult {
+    let n = pl.normal();
+    let gap = (s.center() - pl.origin()).dot(&n);
+    let r_section2 = s.radius() * s.radius() - gap * gap;
+    if r_section2 < -t.linear * t.linear {
+        return SurfacePairResult::Empty;
+    }
+    if r_section2 <= t.linear * t.linear {
+        return SurfacePairResult::Tangent;
+    }
+    let center = s.center() - gap * n;
+    let (x_dir, y_dir) = in_plane_frame(n);
+    match Circle3::try_new(center, x_dir, y_dir, r_section2.sqrt()) {
+        Ok(circle) => SurfacePairResult::Curves(vec![SectionCurve::Circle(circle)]),
+        Err(_) => SurfacePairResult::Empty,
     }
 }
 
@@ -1032,16 +1054,24 @@ mod march_tests {
             panic!("expected curves, got {r:?}");
         };
         assert_eq!(curves.len(), 1, "one great circle");
+        // The exact plane-sphere ladder carries the section as a circle
+        // (radius 1, centered at the origin); the marched fallback behind
+        // it stays for the kinds the ladder does not cover.
+        let SectionCurve::Circle(circle) = &curves[0] else {
+            panic!("exact section circle expected, got {curves:?}");
+        };
+        assert!((circle.radius() - 1.0).abs() < 1e-12);
+        assert!(circle.center().coords.norm() < 1e-12);
+        // The marching tier itself still handles the same pair directly.
+        let SurfacePairResult::Curves(marched) = march_pair(&pl, &sphere, &tols()).unwrap() else {
+            panic!("expected marched curves");
+        };
+        assert_eq!(marched.len(), 1);
+        let SectionCurve::Spline(spline) = &marched[0] else {
+            panic!("marched spline expected");
+        };
         let ia = ImplicitOf::of(&pl).unwrap();
         let ib = ImplicitOf::of(&sphere).unwrap();
-        let SectionCurve::Spline(spline) = &curves[0] else {
-            panic!("marched curve expected, got {curves:?}");
-        };
-        // Sample the middle band, away from the clamped interpolation
-        // ends. The residual floor belongs to the interpolation tier
-        // (64-node cubic through the marched loop, ~2e-6 on the unit
-        // sphere); the exact arms carry exact membership where it
-        // matters.
         for k in 4..20 {
             let t = spline.domain().0 + (spline.domain().1 - spline.domain().0) * k as f64 / 24.0;
             let p = spline.point(t).unwrap();

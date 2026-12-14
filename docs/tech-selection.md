@@ -2111,3 +2111,131 @@ reach 取 2.5×点距 (续走片段停在吸收半径外); (6) 桶用 HashMap �
 数值不稳定产物 (bug567 案例头自注 8/9/10/11 跨平台浮动), 钉测按覆盖
 而非片数; 挠度控步以跳跃守卫 (校正落点偏离预测 >2×步距即减半) 的粗形
 落地, TestDeflection 全量形态待后续切片。
+
+## 32. 几何极值与投影引擎: ExtCC / ExtCS / ExtSS 与 extrema 命令面 (2026-12-14, lowalgos 极值线)
+
+**路线决定 (rule 6 调研在先, 20 家源码核实见 docs/competitor-survey.md §2)**:
+全量有自研极值/投影实现的内核收敛于「解析闭式快轨 + 全局隔离寻种 + 局部二阶
+精化」两层架构 (popkern PK-737 实证解析面绕走多起点 Gauss-Newton 会出现 0.18
+宏观误差); 同时 `lowalgos/ext*` 语料契约要求精确区分 `IsParallel` (无穷解 +
+距离)、多孤立驻点/交点与无解 (`No solutions!`), 且对裁剪平行线/同心圆/圆×轴线
+执行区间投影裁决。**否决**「全转 NURBS 统一细分」与「随机 PSO」; **选定**在
+`ocad-geomalgo/src/extrema/` 下基于现有 `ParamCurve3` + `ParamSurface` 端口落地
+确定性两层极值引擎 (`ext_pc`/`ext_ps` 基石 + `ext_cc` + `ext_cs` + `ext_ss`),
+公共 API 参数形态对齐参考 `GeomAPI_Extrema{CurveCurve,CurveSurface,SurfaceSurface}`。
+
+**参考出处登记 (rule 7: 下列 OCCT 内部类名/文件名仅记本节, 严禁落入代码与注释)**:
+- 命令面与输出格式 ↔ `GeometryTest_APICommands.cxx` L48-175 (`showProjSolution`,
+  `proj`) 与 L501-721 (`extrema`):
+  - `extrema a b [extended_output]`: 支持 C×C、C×S、S×C、S×S;
+  - 无解打印 `No solutions!\n`; 并行无穷解打印
+    `Infinite number of extremas, distance = <d>\n`;
+  - 每个有限解: 若 `dist(P1, P2) < 1e-16` 打印
+    `Extrema <j> is point : <x> <y> <z>\n` (不建 `ext_<j>`), 否则建裁剪直线段
+    `ext_<j>` (`[0, dist]`) 并输出 `ext_<j> `;
+  - 传入第 3 参数 (`n >= 4`, 扩展输出): 额外建 `ext_<j>_2` (`P1`)、`ext_<j>_3`
+    (`P2`) 及参数数值变量 `prm_1_<k>`..`prm_4_<k>` (槽位 1/2 归第一对象、3/4 归
+    第二对象: CC 用 1/3, CS 用 1/3/4, SC 用 1/2/3, SS 用 1/2/3/4)。
+  - `proj curve/surf x y z`: 对每个投影解建 `ext_<i>` (距离 > `Confusion` 建线段,
+    否则存点并打印 ` Point on curve ` / ` Point on surface `), 尾随参数输出。
+- 顶层包装 ↔ `GeomAPI_ExtremaCurveCurve.cxx` / `GeomAPI_ExtremaCurveSurface.cxx` /
+  `GeomAPI_ExtremaSurfaceSurface.cxx` (默认参数容差 `Precision::PConfusion()` = 1e-9,
+  线性容差 `Precision::Confusion()` = 1e-7, 角度容差 `Precision::Angular()` = 1e-12)。
+- `ExtPC` / `ExtPS` 基石 ↔ `Extrema_ExtPElC.cxx` (点×线/圆/椭圆/抛物/双曲闭式,
+  含圆的 `TolU = Tol / R` 周期调整与 `AdjustPeriodic`) 与 `Extrema_ExtPElS.cxx`
+  (点×平/球/柱/锥/环闭式)。
+- `ExtCC` ↔ `Extrema_ExtCC.cxx` + `Extrema_ExtElC.cxx` + `Extrema_GGenExtCC.hxx`:
+  - 解析快轨 (`Extrema_ExtElC`): 线×线 (平行判 `1 - cos² < Resolution || IsParallel`,
+    非平行解 2×2 共垂线)、线×圆 (共面/平行平面降 2D `PlanarLineCircleExtrema` 含极值+交点;
+    空间一般位解 4 次三角多项式 $A_1\cos^2 + 2A_2\cos\sin + A_3\cos + A_4\sin + A_5 = 0$,
+    全零系判 `IsParallel` 距离 $R$)、共面圆×圆 (同心判 `IsParallel` 距离 $|R_1-R_2|$;
+    非同心产出连心线 4 极值 + 相交时 1~2 交点)、线×椭圆/抛物/双曲;
+  - 裁剪平行裁决 (`Extrema_ExtCC::PrepareParallelResult` L397-828):
+    - 圆×轴线: 圈上一点投到裁剪直线 (`ExtPElC`, 容差 `Confusion = 1e-7`) — 命中则
+      维持 `IsParallel`, 落出直线范围则取消 `IsParallel` 返回 0 解 (`No solutions!`,
+      对应 `bug29712_39..43`);
+    - 平行线×线: 一侧全无限则维持 `IsParallel`; 否则将线 1 端点投到线 2 参数轴求与
+      线 2 区间交集 `common` — 宽 > `Confusion` 维持 `IsParallel`, 非空点宽取中点单解,
+      空集取四组端点最小距离单解 (`bug26269_1`, `bug29712_3..12`);
+    - 同心圆×圆: 将圆 1 弧端点按同/反向 (`d1·d2 < 0` 处理 `lmirror`) 投到圆 2 周期区间,
+      从 `-2π` 起按步长 `π` 扫描 3 次 (捕捉同向与对径重迭) 求交集 `common` — 宽 >
+      `Confusion` 且投回圆 1 命中则记 `IsParallel` (若已达真实最小距 $|R_1-R_2|$ 提前止步),
+      点宽接触则把该接触点投回圆 1 得 1~2 个解 (如 `bug29712_34` 的非对称双解契约!),
+      空集则取四组端点最小距 (`bug26269_2`, `bug29712_13..38`)。
+  - 通用 `ExtCC` (`Extrema_GGenExtCC`): 按 $C^2$/$C^1$ 段分块 (闭曲线单段时 3 分, 长短悬殊时
+    细化长曲线), 用确定性 2D 网格 + 分支定界/多起点有界 LM-Newton 找全局最小驻点集,
+    Cell 去重, 排序后按相邻解中点距与端点互投校验并行性 (`bug29465`, `bug29858`,
+    `bug32882`, `bug29712_2`)。
+- `ExtCS` ↔ `Extrema_ExtCS.cxx` + `Extrema_ExtElCS.cxx` + `Extrema_GenExtCS.cxx`:
+  - 解析快轨 (`Extrema_ExtElCS`): 线×平面/球/柱、圆×平面/球/柱、双曲×平面;
+    其中 **圆×球** (`Extrema_ExtElCS::Perform(gp_Circ, gp_Sphere)` L566-695):
+    - 若球心到圆轴线平方距 < `SquareConfusion` → `IsParallel`, 距离 $= |\sqrt{d^2 + R_c^2} - R_s|$
+      (`circ_sph_parallel`);
+    - 否则用圆所在平面截球: 无交或单点切 → 圆上取球心投影角单解再投球面 (`circ_sph_nointer`
+      远距分支); 截得圆 `C_int` → 调共面圆×圆 `ExtElC(C, C_int)` 取全部与最小距差 <
+      `SquareConfusion` 的解并投回球面 (`bug29426_1/2`, `circ_sph_inter`, `circ_sph_touch`);
+    - 解析解经域过滤后为空但原解非空时, 补测曲线有限端点投曲面取最小 (`Extrema_ExtCS.cxx`
+      L321-411, 对应 `circ_sph_nointer` 裁剪弧端点分支!).
+  - 通用 `ExtCS` (`Extrema_GenExtCS`): 线×有限曲面先按曲面盒 8 角点投影裁线范围;
+    二次曲面降维为 1D (沿曲线 $t$ 调解析 `ExtPS`), 一般对按 (t,u,v) 确定性网格寻种 +
+    3D 有界阻尼 Newton 精化 + 曲线 $C^1$ 尖点补投。
+- `ExtSS` ↔ `Extrema_ExtSS.cxx` + `Extrema_ExtElSS.cxx` + `Extrema_GenExtSS.cxx`:
+  - 解析快轨: 平面×平面平行判 `IsParallel` + 平面距离;
+  - 通用 `ExtSS`: 双面确定性 20×20 网格粗找最小/最大种子 → 4D 阻尼 BFGS / 边界钳位 Newton
+    精化 → 周期回绕与域过滤。
+
+**刻意偏离 (§32)**:
+- **共享精度叶子 crate (`ocad-kernel`)**: 遵循用户收敛指令, 新增零依赖叶子 crate
+  `crates/ocad-kernel` (`ocad_kernel::precision`) 统一承载内核级公差常量
+  (`LINEAR=1e-7`, `SQUARE_LINEAR`, `ANGULAR=1e-12`, `PARAMETER=1e-9`,
+  `REAL_EPSILON`, `INFINITE_BOUND=1e100`, `SNAP=1e-12`, `eps_of`), 消除各算法模块
+  散落的局部容差常量; `ocad-geomalgo/src/extrema` 公共入口不再重复收 `&Tolerances`。
+- **球×球解析闭式 (`analytic::sphere_sphere`)**: 参考 `Extrema_ExtElSS::Perform(gp_Sphere, gp_Sphere)`
+  抛出 `Standard_NotImplemented` 落回 20×20 网格; 我们直接以解析连心线 4 极值 + 根轴交点
+  闭式求解, 精度达机器精度且覆盖 `Extrema_ExtSS_Test::Points_SeparatedSpheres_ReturnsExtrema`。
+- **平面×球面精确解析求交 (`surface_surface::plane_sphere`)**: `circ_sph_nointer` 在内环
+  6250 次调用 `intersect s_to_int p_int`, 原先走隐式 marching 产出样条; 补齐精确闭式圆臂,
+  既保持精确圆类型又把 `extcs` 压测总耗时压到 ~10s。
+- 通用 `ExtCC` 用确定性网格 + 阻尼 2×2 Gauss-Newton 替代参考 Evtushenko 全局搜索
+  (`math_GlobOptMin`), 通用 `ExtCS` 用确定性 1D 扫描 + 黄金分割替代参考随机 PSO
+  (`math_PSO`), 保证跨进程/跨平台确定性。
+
+**真值、随库钉测与 gtest 转化 (2026-12-14)**:
+- 工具化 `cargo xtask probe-ext` 捕获 23 组代表案真值 (`temp/ext-truth/*.json`);
+- 钉测 `crates/ocad-draw/tests/pin_ext_truth.rs` 23/23 全绿 (钉平行标志/距离、无解标志、
+  距离全覆盖);
+- 随库单测 `ocad-geomalgo::extrema::tests` 16/16 绿 (含从 OCCT gtest 转化的
+  `Extrema_ExtCS_Test`、`Extrema_ExtSS_Test`、`Extrema_ExtPC_Test`、`ExtremaPC_Circle_Test`
+  以及 `circle_sphere` 减法式轴距回归钉)、`ocad-draw::extrema::tests` 6/6 绿、`ocad-kernel` 2/2 绿。
+
+**语料实证结果与已知参考脚本伪影 (2026-12-14)**:
+- `lowalgos/extcs`: **6 passed, 0 failed, 1 skipped** (`data=1`: `bug32225` 缺 `.draw` 数据文件;
+  `bug29426_1/2` 与 4 个千次循环压测 `circ_sph_{inter,nointer,parallel,touch}` 全绿, ~10s)。
+- `lowalgos/extcc`: **46 passed, 2 failed, 4 skipped** (`data=4`: `bug29465_1/2`, `bug32796`,
+  `bug32882` 数据不在本地 dataset 7.9.0)。2 个失败均已实证为 **参考优化器 ULP 噪声钉死伪影**,
+  且双案均已在 `pin_ext_truth.rs` 以几何精度 `1e-7` 钉绿:
+  1. `bug29858_03`: 真实交点处我们的 Newton 收敛至距离 `0.0 < 1e-16`, 按 `GeometryTest` 契约输出
+     `Extrema 1 is point : ...` (不建 `ext_1`), 而参考优化器停在 `1.11e-16` (1 ULP 高于 `1e-16`)
+     恰好建了 `ext_1`, 原脚本漏检 `Extrema 1 is point` 分支;
+  2. `bug29858_04`: 我们的计数完全匹配 (2 解), 距离 `4.44e-16 / 5.90e-16` 对参考
+     `2.22e-16 / 9.69e-16`, 原脚本 `checklength -l 2.22e-16 -eps 0.01` 对 1 ULP 噪声设 1%
+     相对容差, 任何非逐位相同求解器均无法通过。
+- `lowalgos/extss`: **0 passed, 1 failed** (`bug29712_44`): 经 `probe-ext` 实跑本地 DRAWEXE
+  实证, 原脚本第 16/19 行把 `extrema s1 s2` / `extrema s2 s1` 笔误写成了 `extrema s1 s1` 与
+  `extrema s2 s2` (自距为 0 却断言期望 10.0), 参考 DRAWEXE 本身也返回 `distance = 0` 并报错;
+  我们坚持数学真值 (`s1 s1 → 0`, `s1 s2 → 10`), 两者均由 `pin_ext_truth.rs` 钉绿。
+
+**本片实证坑 (勿再踩)**:
+1. **`runner.rs` 管道 64KB 缓冲死锁**: `run_captured` 原先在 `Server::serve` 返回后才读
+   `child.stdout`/`stderr`; 任何高频输出 `checkreal` 的压测 (`circ_sph_*` 输出 ~400KB)
+   在 ~3296 帧写满 64KB 管道后 tclsh 永久阻塞在 `write`, server 空等下一帧, 双进程 0% CPU 死锁;
+   改为在 `serve` 期间并发线程排空 `stdout`/`stderr` 后, 整格 10s 内完结。
+2. **`prelude.rs` `Bind::Rename` 与注册 `unset` 命令冲突**: 注册 `unset` 命令镜像清理服务端
+   `session.vars` (`foreach a [directory ext_*] { unset $a }`) 后, `Bind::Rename` 尾随的
+   `uplevel 1 unset -nocomplain` 误调用了注册命令从而把 `copy` 的源变量也从服务端删掉;
+   `Bind::Rename` 必须直调改名后的 Tcl 内建 `__ocad_unset_builtin`。
+3. **`circle_sphere` 轴距灾难性抵消**: 用 `|rel|² − (rel·axis)²` 判球心是否在圆轴上,
+   平移距离 ~8 时两个 ~64 大数相减放大 2 ULP 舍入噪声至 `1.42e-14 > 1e-14 = SQUARE_LINEAR`,
+   导致 `circ_sph_parallel` 120 步丢平行判定; 改为减法式 `|rel − (rel·axis)·axis|²` (~1e-29) 彻底消除。
+
+
