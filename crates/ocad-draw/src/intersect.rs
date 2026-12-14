@@ -234,6 +234,8 @@ pub(crate) fn as_curve(section: ocad_geomalgo::SectionCurve) -> Curve3 {
         ocad_geomalgo::SectionCurve::Line(l) => Curve3::Line(l),
         ocad_geomalgo::SectionCurve::Circle(c) => Curve3::Circle(c),
         ocad_geomalgo::SectionCurve::Ellipse(e) => Curve3::Ellipse(e),
+        ocad_geomalgo::SectionCurve::Parabola(par) => Curve3::Parabola(par),
+        ocad_geomalgo::SectionCurve::Hyperbola(hyp) => Curve3::Hyperbola(hyp),
         ocad_geomalgo::SectionCurve::Spline(s) => Curve3::Spline(s),
     }
 }

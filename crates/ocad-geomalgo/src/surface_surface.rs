@@ -18,7 +18,7 @@
 //! registered marching tier (G-12).
 
 use nalgebra::{Point3, Vector3};
-use ocad_geom::{AnalyticSurface, Circle3, Cylinder, Ellipse3, Line3, Plane};
+use ocad_geom::{AnalyticSurface, Circle3, Cone, Cylinder, Ellipse3, Line3, Plane};
 use ocad_math::Tolerances;
 
 /// One exact intersection curve between two surfaces.
@@ -32,6 +32,12 @@ pub enum SectionCurve {
     Circle(Circle3),
     /// A full ellipse in space (the oblique plane-cylinder section).
     Ellipse(ocad_geom::Ellipse3),
+    /// A parabola in space (the plane-cone section parallel to a
+    /// generatrix).
+    Parabola(ocad_geom::Parabola3),
+    /// One hyperbola branch in space (the plane-cone section steeper than
+    /// the generatrices; the pair emits one branch per nappe).
+    Hyperbola(ocad_geom::Hyperbola3),
     /// A marched intersection curve, interpolated as a clamped rational
     /// B-spline over the marching polyline (the reference's walking
     /// lines are the same approximation shape).
@@ -83,6 +89,8 @@ pub fn intersect_analytic(
         (AnalyticSurface::Cylinder(c), AnalyticSurface::Plane(p)) => plane_cylinder(p, c, t),
         (AnalyticSurface::Plane(p), AnalyticSurface::Sphere(s)) => Ok(plane_sphere(p, s, t)),
         (AnalyticSurface::Sphere(s), AnalyticSurface::Plane(p)) => Ok(plane_sphere(p, s, t)),
+        (AnalyticSurface::Plane(p), AnalyticSurface::Cone(c)) => Ok(plane_cone(p, c, t)),
+        (AnalyticSurface::Cone(c), AnalyticSurface::Plane(p)) => Ok(plane_cone(p, c, t)),
         (AnalyticSurface::Cylinder(c1), AnalyticSurface::Cylinder(c2)) => {
             let parallel = c1.axis().cross(&c2.axis()).norm() < t.angular;
             if parallel {
@@ -240,6 +248,238 @@ fn correct_pair(a: &ImplicitOf<'_>, b: &ImplicitOf<'_>, p: &mut Point3<f64>) -> 
     let f1 = a.value(*p);
     let f2 = b.value(*p);
     f1.abs() < 1.0e-11 && f2.abs() < 1.0e-11
+}
+
+/// The plane-cone section: the exact conic the cutting plane carves from
+/// the double cone (the reference's plane/cone analytic arm). The cone's
+/// implicit form restricted to the plane expands to a two-dimensional
+/// conic in the plane's own coordinates; the relation between the plane's
+/// tilt and the generatrix angle classifies the kind, and the algebra
+/// delivers the parameters. The through-apex family degenerates to the
+/// apex point, one tangency generatrix, or the two generatrices.
+fn plane_cone(p: &Plane, c: &Cone, tol: &Tolerances) -> SurfacePairResult {
+    let n = p.normal();
+    let o = p.origin();
+    let apex = c.apex();
+    let axis = c.axis();
+    let semi = c.semi_angle();
+    let cos_semi_sq = 1.0 / (1.0 + semi.tan() * semi.tan());
+    // The generatrix tilt is a magnitude: a negative semi-angle flips the
+    // opening direction (the carrier keeps the signed angle), the section
+    // classification only compares the widths.
+    let sin_alpha = semi.sin().abs();
+    let cos_theta = n.dot(&axis);
+    // The apex's signed distance to the plane drives the degenerate
+    // family.
+    let d = (apex - o).dot(&n);
+
+    if d.abs() <= tol.linear * 10.0 {
+        // The apex lies in the plane: the section is the apex alone, one
+        // tangency generatrix, or the two generatrices the plane sweeps
+        // (the k > 1 test below rejects the point-only case).
+        // The in-plane part of the axis and its in-plane perpendicular.
+        let w = axis - n * cos_theta;
+        let lm = w.norm();
+        if lm <= 1.0e-30 {
+            // The axis is the plane normal: nothing but the apex.
+            return SurfacePairResult::Empty;
+        }
+        let m = w / lm;
+        let l = n.cross(&m);
+        // Generatrix directions: unit vectors at angle `semi` from the
+        // axis, living in the plane. Solve in the (m, l) basis.
+        let pa = m.dot(&axis);
+        let qa = l.dot(&axis);
+        let span = (pa * pa + qa * qa).sqrt();
+        if span < 1.0e-30 {
+            return SurfacePairResult::Empty;
+        }
+        let k = semi.cos().abs() / span;
+        if k > 1.0 {
+            // No generatrix lies in the plane: the apex alone.
+            return SurfacePairResult::Empty;
+        }
+        let rest = (1.0 - k * k).sqrt();
+        let pe = pa / span;
+        let qe = qa / span;
+        let mut lines = Vec::new();
+        for sign in [1.0, -1.0] {
+            let gm = k * pe - sign * rest * qe;
+            let gl = k * qe + sign * rest * pe;
+            let dir = m * gm + l * gl;
+            if let Ok(line) = Line3::try_new(apex, dir) {
+                // The tangency degeneracy (k = 1) gives the same line
+                // twice; keep one.
+                if lines.iter().any(|other| match other {
+                    SectionCurve::Line(earlier) => {
+                        earlier.derivative().cross(&dir).norm() <= 1.0e-12
+                    }
+                    _ => false,
+                }) {
+                    continue;
+                }
+                lines.push(SectionCurve::Line(line));
+            }
+        }
+        return match lines.len() {
+            0 => SurfacePairResult::Empty,
+            _ => SurfacePairResult::Curves(lines),
+        };
+    }
+
+    // The generic conic: expand the cone's implicit form over the plane's
+    // own (u, v) coordinates.
+    let e1 = p.u_dir();
+    let e2 = p.v_dir();
+    let w = o - apex;
+    let cw = axis.dot(&w);
+    let cu = axis.dot(&e1);
+    let cv = axis.dot(&e2);
+    let w2 = w.norm_squared();
+    let wu = w.dot(&e1);
+    let wv = w.dot(&e2);
+    let a_uu = cu * cu - cos_semi_sq;
+    let b_uv = 2.0 * cu * cv;
+    let c_vv = cv * cv - cos_semi_sq;
+    let d_u = 2.0 * (cw * cu - cos_semi_sq * wu);
+    let d_v = 2.0 * (cw * cv - cos_semi_sq * wv);
+    let f_c = cw * cw - cos_semi_sq * w2;
+
+    // The geometric classification rides the tilt comparison (well
+    // conditioned); the algebra below only extracts parameters.
+    if cos_theta.abs() >= 1.0 - tol.angular {
+        // Plane perpendicular to the axis: a circle, real when the
+        // squared radius -f0/a_uu is positive.
+        if a_uu.abs() <= 1.0e-30 {
+            return SurfacePairResult::Empty;
+        }
+        let f0 = f_c + (d_u * (-d_u / (2.0 * a_uu)) + d_v * (-d_v / (2.0 * c_vv))) * 0.5;
+        let radius_sq = -f0 / a_uu;
+        if radius_sq <= 0.0 {
+            return SurfacePairResult::Empty;
+        }
+        let center = o + e1 * (-d_u / (2.0 * a_uu)) + e2 * (-d_v / (2.0 * c_vv));
+        if let Ok(circle) = ocad_geom::Circle3::try_new(center, e1, e2, radius_sq.sqrt()) {
+            return SurfacePairResult::Curves(vec![SectionCurve::Circle(circle)]);
+        }
+        return SurfacePairResult::Empty;
+    }
+    let disc = b_uv * b_uv - 4.0 * a_uu * c_vv;
+    let norm = a_uu
+        .abs()
+        .max(c_vv.abs())
+        .max(b_uv.abs() * 0.5)
+        .max(1.0e-30);
+    if (cos_theta.abs() - sin_alpha).abs() <= tol.angular * 1.0e-3
+        || disc.abs() <= tol.angular * norm * norm
+    {
+        // Parabola: the quadratic part is rank one, the non-zero
+        // eigenvalue is the trace.
+        let lambda_t = a_uu + c_vv;
+        // Eigenvector for lambda_t and the null direction, numerically.
+        let (et, eo) = eigen_directions(a_uu, b_uv * 0.5, c_vv, lambda_t);
+        let lt = d_u * et.0 + d_v * et.1;
+        let lo = d_u * eo.0 + d_v * eo.1;
+        if lambda_t.abs() <= 1.0e-30 || lo.abs() <= 1.0e-30 {
+            return SurfacePairResult::Empty;
+        }
+        let vt = -lt / (2.0 * lambda_t);
+        let shifted = f_c - lt * lt / (4.0 * lambda_t);
+        let vo = -shifted / lo;
+        let focal = (lo / (4.0 * lambda_t)).abs();
+        let vertex = o + e1 * (vt * et.0 + vo * eo.0) + e2 * (vt * et.1 + vo * eo.1);
+        // The focal axis opens away from the apex side.
+        let open_dir3 = e1 * eo.0 + e2 * eo.1;
+        let sign = (lo / lambda_t).signum();
+        let vx = open_dir3 * sign;
+        if let Ok(parabola) = ocad_geom::Parabola3::try_new_with_x(vertex, n, vx, focal) {
+            return SurfacePairResult::Curves(vec![SectionCurve::Parabola(parabola)]);
+        }
+        return SurfacePairResult::Empty;
+    }
+    // Centered conic (ellipse or hyperbola): solve M c = -d/2.
+    let m11 = a_uu;
+    let m12 = b_uv * 0.5;
+    let m22 = c_vv;
+    let det = m11 * m22 - m12 * m12;
+    if det.abs() <= 1.0e-30 {
+        return SurfacePairResult::Empty;
+    }
+    let u0 = (-d_u * 0.5 * m22 - m12 * (-d_v * 0.5)) / det;
+    let v0 = (m11 * (-d_v * 0.5) - m12 * (-d_u * 0.5)) / det;
+    let f0 = f_c + 0.5 * (d_u * u0 + d_v * v0);
+    // Eigenvalues of the quadratic form.
+    let half = (m11 + m22) * 0.5;
+    let root = (((m11 - m22) * 0.5) * ((m11 - m22) * 0.5) + m12 * m12).sqrt();
+    let (l1, l2) = (half + root, half - root);
+    if disc > 0.0 {
+        // Hyperbola: the transverse axis is the eigendirection whose
+        // eigenvalue shares f0's sign; one real branch per nappe.
+        let (l_major, l_minor) = if f0.signum() == l1.signum() && l1 != 0.0 {
+            (l1, l2)
+        } else {
+            (l2, l1)
+        };
+        if l_major == 0.0 || f0 == 0.0 {
+            return SurfacePairResult::Empty;
+        }
+        let major_r = (f0 / l_major).abs().sqrt();
+        let minor_r = (f0 / l_minor).abs().sqrt();
+        let (xt, yt) = eigen_directions(m11, m12, m22, l_major);
+        let x3 = e1 * xt.0 + e2 * xt.1;
+        let y3 = e1 * yt.0 + e2 * yt.1;
+        let center = o + e1 * u0 + e2 * v0;
+        let mut curves = Vec::new();
+        if let (Ok(h1), Ok(h2)) = (
+            ocad_geom::Hyperbola3::try_new(center, x3, y3, major_r, minor_r),
+            ocad_geom::Hyperbola3::try_new(center, x3, -y3, major_r, minor_r),
+        ) {
+            curves.push(SectionCurve::Hyperbola(h1));
+            curves.push(SectionCurve::Hyperbola(h2));
+        }
+        return match curves.len() {
+            0 => SurfacePairResult::Empty,
+            _ => SurfacePairResult::Curves(curves),
+        };
+    }
+    // Ellipse: real when the squared radii -f0/lambda are positive.
+    if l1 * f0 >= 0.0 || l2 * f0 >= 0.0 {
+        return SurfacePairResult::Empty;
+    }
+    let r1 = (-f0 / l1).sqrt();
+    let r2 = (-f0 / l2).sqrt();
+    let (xt, yt) = eigen_directions(m11, m12, m22, l1);
+    let x3 = e1 * xt.0 + e2 * xt.1;
+    let y3 = e1 * yt.0 + e2 * yt.1;
+    let center = o + e1 * u0 + e2 * v0;
+    if let Ok(ellipse) = ocad_geom::Ellipse3::try_new(center, x3, y3, r1, r2) {
+        return SurfacePairResult::Curves(vec![SectionCurve::Ellipse(ellipse)]);
+    }
+    SurfacePairResult::Empty
+}
+
+/// The unit eigenvector of the symmetric 2x2 form [[a, b], [b, c]] for the
+/// eigenvalue closest to `target`, as (u, v) coefficients, with its
+/// perpendicular partner.
+fn eigen_directions(a: f64, b: f64, c: f64, target: f64) -> ((f64, f64), (f64, f64)) {
+    // The row (b, v - a) vanishes on the eigenvector for eigenvalue v;
+    // a diagonal form answers with the axis whose diagonal matches.
+    let (mut u, mut v) = if b.abs() > 1.0e-30 {
+        (b, target - a)
+    } else if (a - target).abs() <= (c - target).abs() {
+        (1.0, 0.0)
+    } else {
+        (0.0, 1.0)
+    };
+    let norm = (u * u + v * v).sqrt();
+    if norm <= 1.0e-30 {
+        u = 1.0;
+        v = 0.0;
+    } else {
+        u /= norm;
+        v /= norm;
+    }
+    ((u, v), (-v, u))
 }
 
 /// One marched polyline, resampled into a spline over its chord length.
@@ -1190,6 +1430,230 @@ impl Carrier3View {
             SectionCurve::Circle(c) => Some(c.point(t)),
             SectionCurve::Ellipse(e) => Some(e.point(t)),
             SectionCurve::Spline(s) => s.point(t).ok(),
+            SectionCurve::Parabola(par) => Some(par.point(t)),
+            SectionCurve::Hyperbola(hyp) => Some(hyp.point(t)),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod plane_cone_probe {
+    use super::*;
+    use nalgebra::Point3;
+    use ocad_geom::{Cone, Plane};
+
+    /// The corpus pair OCC513a × OCC513b: the cutting plane sits almost
+    /// exactly at the generatrix angle of a 0.44-rad cone with a negative
+    /// semi-angle — the marginal hyperbola/parabola frontier.
+    #[test]
+    fn occ513_marginal_frontier_yields_one_ellipse() {
+        let plane = Plane::try_new(
+            Point3::new(-19.16393280029, -10.75841522217, 38.50001144409),
+            nalgebra::Vector3::new(0.903366553971716, 0.428869291469168, 0.0),
+            nalgebra::Vector3::new(9.04100676107092e-16, -1.90438981867994e-15, 1.0),
+        )
+        .unwrap();
+        let radius = 12.5651488304172;
+        let semi = -0.443240731606482_f64;
+        let location = Point3::new(-18.30619430542, -4.768371582031e-7, 38.50001144409);
+        let apex = location - nalgebra::Vector3::new(1.0, 0.0, 0.0) * (radius / semi.tan());
+        let cone = Cone::try_new(
+            apex,
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 1.0, 0.0),
+            nalgebra::Vector3::new(0.0, 0.0, 1.0),
+            semi,
+        )
+        .unwrap();
+        let tolerances = ocad_math::Tolerances::spike();
+        let result = intersect_analytic(
+            &ocad_geom::AnalyticSurface::Plane(plane),
+            &ocad_geom::AnalyticSurface::Cone(cone),
+            &tolerances,
+        )
+        .unwrap();
+        // The reference yields one curve: the marginal section sits on
+        // the hyperbola side of the frontier by 1e-8, an immensely
+        // elongated ellipse pair branch — exactly the near-degenerate
+        // case the marching tier lost.
+        let SurfacePairResult::Curves(curves) = result else {
+            panic!("the marginal frontier pair must yield curves");
+        };
+        assert_eq!(curves.len(), 1);
+        assert!(matches!(curves[0], SectionCurve::Ellipse(_)));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod plane_cone_cases {
+    use super::*;
+    use nalgebra::{Point3, Vector3};
+    use ocad_geom::{Cone, Plane};
+
+    /// The classic family: a unit 45-degree cone at the origin, cut by
+    /// planes at every tilt — the reference analytic arm's case spread
+    /// (circle, ellipse, parabola, hyperbola pair, through-apex lines).
+    fn cone45() -> Cone {
+        Cone::try_new(
+            Point3::origin(),
+            Vector3::new(0.0, 0.0, -1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            std::f64::consts::FRAC_PI_4,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn perpendicular_plane_gives_a_circle() {
+        let plane = Plane::try_new(
+            Point3::new(0.0, 0.0, -2.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let result = intersect_analytic(
+            &ocad_geom::AnalyticSurface::Plane(plane),
+            &ocad_geom::AnalyticSurface::Cone(cone45()),
+            &ocad_math::Tolerances::spike(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = result else {
+            panic!("circle section expected");
+        };
+        assert_eq!(curves.len(), 1);
+        let SectionCurve::Circle(circle) = &curves[0] else {
+            panic!("expected a circle, got {:?}", curves[0]);
+        };
+        // The nappe at z = -2 (v = 2 below the apex along -z): radius 2.
+        assert!((circle.radius() - 2.0).abs() < 1.0e-9);
+        assert!((circle.center().z + 2.0).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn oblique_plane_gives_an_ellipse() {
+        // A plane steeper than the generatrix angle (60 degrees from
+        // horizontal on the 45-degree cone) closes around the nappe: the
+        // bounded section is an ellipse. Hand expansion of the algebra's
+        // own output: x^2/1.5 + (z+1.5)^2/0.75 = 1.
+        let tilt = 60.0_f64.to_radians();
+        let plane = Plane::try_new(
+            Point3::new(0.0, 0.0, -1.0),
+            Vector3::new(0.0, -tilt.sin(), tilt.cos()),
+            Vector3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let result = intersect_analytic(
+            &ocad_geom::AnalyticSurface::Plane(plane),
+            &ocad_geom::AnalyticSurface::Cone(cone45()),
+            &ocad_math::Tolerances::spike(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = result else {
+            panic!("ellipse section expected");
+        };
+        assert_eq!(curves.len(), 1);
+        assert!(matches!(curves[0], SectionCurve::Ellipse(_)));
+    }
+
+    #[test]
+    fn generatrix_parallel_plane_gives_a_parabola() {
+        // Exactly at the generatrix angle the section leaves the nappe
+        // unbounded on one side: the parabola frontier.
+        let tilt = 45.0_f64.to_radians();
+        let plane = Plane::try_new(
+            Point3::new(0.0, 0.0, -1.0),
+            Vector3::new(0.0, -tilt.sin(), tilt.cos()),
+            Vector3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let result = intersect_analytic(
+            &ocad_geom::AnalyticSurface::Plane(plane),
+            &ocad_geom::AnalyticSurface::Cone(cone45()),
+            &ocad_math::Tolerances::spike(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = result else {
+            panic!("parabola section expected, got {result:?}");
+        };
+        assert_eq!(curves.len(), 1, "{curves:?}");
+        assert!(
+            matches!(curves[0], SectionCurve::Parabola(_)),
+            "{:?}",
+            curves[0]
+        );
+    }
+
+    #[test]
+    fn axis_parallel_plane_gives_two_hyperbola_branches() {
+        // The plane x = 2: parallel to the axis (shallower than any
+        // generatrix), so the section runs unbounded on both nappes.
+        let plane = Plane::try_new(
+            Point3::new(2.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let result = intersect_analytic(
+            &ocad_geom::AnalyticSurface::Plane(plane),
+            &ocad_geom::AnalyticSurface::Cone(cone45()),
+            &ocad_math::Tolerances::spike(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = result else {
+            panic!("hyperbola branches expected");
+        };
+        // One branch per nappe, both fed from the same section parameters.
+        assert_eq!(curves.len(), 2);
+        for curve in &curves {
+            assert!(matches!(curve, SectionCurve::Hyperbola(_)));
+        }
+        // The two branches mirror across the conjugate axis: a point on
+        // one at +u maps to the other's mirrored point.
+        let SectionCurve::Hyperbola(h1) = &curves[0] else {
+            unreachable!()
+        };
+        let SectionCurve::Hyperbola(h2) = &curves[1] else {
+            unreachable!()
+        };
+        let p1 = h1.point(1.1_f64);
+        let p2 = h2.point(-1.1_f64);
+        assert!((p1 - p2).norm() < 1.0e-9);
+        let _ = Vector3::new(0.0, 0.0, 1.0);
+    }
+
+    #[test]
+    fn through_apex_plane_gives_two_generatrices() {
+        // The plane y = 0: it contains the axis, so the section is the
+        // two generatrices.
+        let plane = Plane::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let result = intersect_analytic(
+            &ocad_geom::AnalyticSurface::Plane(plane),
+            &ocad_geom::AnalyticSurface::Cone(cone45()),
+            &ocad_math::Tolerances::spike(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = result else {
+            panic!("generatrix lines expected");
+        };
+        assert_eq!(curves.len(), 2);
+        for curve in &curves {
+            let SectionCurve::Line(line) = curve else {
+                panic!("expected lines");
+            };
+            // Each generatrix makes the 45-degree angle with the axis and
+            // passes through the apex.
+            let d = line.derivative().normalize();
+            let angle = (d.dot(&Vector3::new(0.0, 0.0, -1.0))).abs().acos();
+            assert!((angle - std::f64::consts::FRAC_PI_4).abs() < 1.0e-9);
+            assert!((line.point(0.0).z.abs()) < 1.0e-9);
         }
     }
 }

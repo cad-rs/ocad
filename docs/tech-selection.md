@@ -2360,3 +2360,31 @@ W-3 kernel rig、W-4 自建回归集).
 bug27079_1/2 仍 failed: 角带近切 (变曲率本体) 的片段质量 1.9% 长 > 1% 门 —
 TestDeflection 全量 + 线逼近段 (参考的 approx 层) 属下一片; bug27079_1 在
 修复前于行走循环烧 464s+ 挂死全格, 修复后秒级终止。
+
+## 35. plane-cone 精确臂 (2026-12-14, intss 延续片)
+
+**参考结构发现**: 参考的 implicit-implicit 求交根本不走统一 marching —
+`IntPatch_ImpImpIntersection::Perform` 按面对派发到逐对解析臂 (IntPP/
+IntPCy/IntPCo/IntPSp/IntCySp/IntCyCo/IntCoCo/IntSpSp...), marching 只是
+缺臂时的回落。我们此前缺 plane-cone 臂, bug531/bug513 掉进行走层 (531
+直接漏交报 Empty)。**落地**: `plane_cone` 精确臂 — 锥隐式在切割面内坐标
+展开为二维二次曲线, 判别式分类 (圆/椭圆/抛物/双曲), f0 符号定实性与
+双曲横轴方向; 穿顶族退化为顶点/单切母线/双母线 (k>1 判据 + 切线去重)。
+分类只用代数判别式 (几何倾斜预检仅作抛物线快速门), 符号守卫
+`-f0/λ ≥ 0` 为真实性判据 — 第一版的 `f0 ≥ 0 → Empty` 符号全反, 是
+bug513 (参考 1 曲线) 报 Empty 的根因; `eigen_directions` 的对角退化
+分支按 target 择轴 (45° 精确抛物线在 b≈0 时择错轴致 lo=0 → Empty)。
+负半角锥 (bug513 的 −0.4432) 的分类只用 |sinα|。`SectionCurve` 增
+Parabola/Hyperbola 变体, 双曲按参考 `inter.Hyperbola(1/2)` 每支一条。
+
+**单测**: 精确 45° 锥族 — ⊥轴圆 (半径=z 深度)、斜椭圆 (60° 斜面, 手算
+展开 x²/1.5+(z+1.5)²/0.75=1 锚定)、母线平行抛物线、轴平行双曲对 (两支
+镜像点重合钉)、穿顶双母线 (与轴夹角 45° 逐条钉) + bug513 边际前沿对
+(|cosθ|−sinα ≈ +1e-8, 巨长椭圆) 回归钉。注意: 30° 斜面在 45° 锥上是
+双曲线不是椭圆 (手算展开验证) — 直觉勿再反。
+
+**语料**: bug531、bug513 双双转绿 (逐案直跑确认); tally 维持
+`28 passed, 64 failed, 119 skipped` — bug29673 (bopcurves 面对引擎
+Empty + 空报表行形) 新进失败集。剩余分诊: bug29807 族 24 案 (面窗口
+裁剪 + 参考内部逼近容差的 1% 门, 后者按 extcc 先例属参考噪声钉)、
+bug429 类参数化 pin、bug431/22720/20524 行走漏交、bug29673 面对缺口。

@@ -347,5 +347,11 @@ fn sample_curve(c: &SectionCurve, n: usize) -> Vec<nalgebra::Point3<f64>> {
                 })
                 .collect()
         }
+        SectionCurve::Parabola(par) => (0..n)
+            .map(|k| par.point(-8.0 + 16.0 * k as f64 / (n - 1) as f64))
+            .collect(),
+        SectionCurve::Hyperbola(hyp) => (0..n)
+            .map(|k| hyp.point(-4.0 + 8.0 * k as f64 / (n - 1) as f64))
+            .collect(),
     }
 }

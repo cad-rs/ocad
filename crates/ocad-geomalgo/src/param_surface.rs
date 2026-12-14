@@ -1858,6 +1858,8 @@ mod tests {
             SectionCurve::Ellipse(e) => (0..32)
                 .map(|k| e.point(std::f64::consts::TAU * k as f64 / 32.0))
                 .collect(),
+            SectionCurve::Parabola(par) => (-8..=8).map(|k| par.point(k as f64)).collect(),
+            SectionCurve::Hyperbola(hyp) => (-4..=4).map(|k| hyp.point(k as f64)).collect(),
             SectionCurve::Line(l) => (0..32).map(|k| l.point(k as f64 / 31.0)).collect(),
         }
     }

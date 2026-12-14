@@ -357,6 +357,8 @@ fn canonical_section(curve: SectionCurve) -> SectionCurve {
             }
         }
         SectionCurve::Ellipse(e) => SectionCurve::Ellipse(e),
+        SectionCurve::Parabola(par) => SectionCurve::Parabola(par),
+        SectionCurve::Hyperbola(hyp) => SectionCurve::Hyperbola(hyp),
         SectionCurve::Spline(sp) => SectionCurve::Spline(sp),
     }
 }
@@ -425,6 +427,8 @@ impl Split {
                 SectionCurve::Line(l) => Curve3::Line(l.clone()),
                 SectionCurve::Circle(c) => Curve3::Circle(c.clone()),
                 SectionCurve::Ellipse(e) => Curve3::Ellipse(e.clone()),
+                SectionCurve::Parabola(par) => Curve3::Parabola(par.clone()),
+                SectionCurve::Hyperbola(hyp) => Curve3::Hyperbola(hyp.clone()),
                 SectionCurve::Spline(sp) => Curve3::Spline(sp.clone()),
             }
         } else {
@@ -609,6 +613,8 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                 SectionCurve::Line(l) => l.point(mid_param),
                 SectionCurve::Circle(c) => c.point(mid_param),
                 SectionCurve::Ellipse(e) => e.point(mid_param),
+                SectionCurve::Parabola(par) => par.point(mid_param),
+                SectionCurve::Hyperbola(hyp) => hyp.point(mid_param),
                 SectionCurve::Spline(sp) => sp.point(mid_param).unwrap_or_default(),
             };
             let host_inside = |side: Side, face: ocad_topo::FaceId| {
@@ -764,10 +770,13 @@ fn section_lc(curve: &SectionCurve) -> ocad_geomalgo::LineOrCircle<'_> {
         SectionCurve::Line(l) => ocad_geomalgo::curve_curve::LineOrCircle::Line(l),
         SectionCurve::Circle(c) => ocad_geomalgo::curve_curve::LineOrCircle::Circle(c),
         // The boolean's own section producers emit lines and circles
-        // only; ellipse and spline sections arrive through the DRAW
+        // only; conic and spline sections arrive through the DRAW
         // intersection surface and never feed this path.
-        SectionCurve::Ellipse(_) | SectionCurve::Spline(_) => {
-            unreachable!("ellipse/spline sections do not feed the boolean path")
+        SectionCurve::Ellipse(_)
+        | SectionCurve::Parabola(_)
+        | SectionCurve::Hyperbola(_)
+        | SectionCurve::Spline(_) => {
+            unreachable!("conic/spline sections do not feed the boolean path")
         }
     }
 }
@@ -811,9 +820,12 @@ fn raw_section_param(curve: &SectionCurve, p: Point3<f64>, t: &Tolerances) -> Op
                     .rem_euclid(std::f64::consts::TAU),
             )
         }
-        // Ellipse and spline sections are intersection-command outputs,
+        // Conic and spline sections are intersection-command outputs,
         // not boolean operands: no parameter query is defined here.
-        SectionCurve::Ellipse(_) | SectionCurve::Spline(_) => None,
+        SectionCurve::Ellipse(_)
+        | SectionCurve::Parabola(_)
+        | SectionCurve::Hyperbola(_)
+        | SectionCurve::Spline(_) => None,
     }
 }
 
@@ -830,6 +842,8 @@ fn trim_section(
         SectionCurve::Line(l) => l.point(param),
         SectionCurve::Circle(c) => c.point(param),
         SectionCurve::Ellipse(e) => e.point(param),
+        SectionCurve::Parabola(par) => par.point(param),
+        SectionCurve::Hyperbola(hyp) => hyp.point(param),
         SectionCurve::Spline(sp) => sp.point(param).unwrap_or_default(),
     };
     let mut pieces = Vec::new();
@@ -842,9 +856,12 @@ fn trim_section(
         .map(|p| match curve {
             SectionCurve::Line(_) => *p,
             SectionCurve::Circle(_) => p.rem_euclid(std::f64::consts::TAU),
-            // Ellipse/spline sections are intersection-command outputs;
+            // Conic/spline sections are intersection-command outputs;
             // the boolean trim path never sees them.
-            SectionCurve::Ellipse(_) | SectionCurve::Spline(_) => *p,
+            SectionCurve::Ellipse(_)
+            | SectionCurve::Parabola(_)
+            | SectionCurve::Hyperbola(_)
+            | SectionCurve::Spline(_) => *p,
         })
         .collect();
     cuts.sort_by(|x, y| x.total_cmp(y));
@@ -852,7 +869,10 @@ fn trim_section(
     let inside_every =
         |param: f64| -> bool { inside_faces(a, b, &section.faces, point_at(param), t) };
     match curve {
-        SectionCurve::Ellipse(_) | SectionCurve::Spline(_) => {
+        SectionCurve::Ellipse(_)
+        | SectionCurve::Parabola(_)
+        | SectionCurve::Hyperbola(_)
+        | SectionCurve::Spline(_) => {
             // Intersection-command outputs, not boolean operands: the
             // trim path has no bordering-face window for them.
             return Ok(pieces);
