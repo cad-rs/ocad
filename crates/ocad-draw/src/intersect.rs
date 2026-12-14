@@ -32,6 +32,10 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
         surface_point(self.surface, u, v)
     }
 
+    fn is_spline(&self) -> bool {
+        matches!(self.surface, ocad_brep::Surface::Spline(_))
+    }
+
     fn derivatives(
         &self,
         u: f64,

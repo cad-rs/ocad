@@ -15,14 +15,14 @@ use ocad_draw::session::Session;
 use ocad_topo::Sense;
 
 /// The reference's per-case bopcurves counts (probe-intss case1..6
-/// against the same construction), with the engine state this slice
-/// leaves: our walking fragments the pair into ~30 pieces — the
-/// TestDeflection group (closed-loop + pasuv + per-step deflection) is
-/// the fix that lands these counts.
+/// against the same construction). The TestDeflection walk lands these
+/// counts (case1: 3 = 3); the corpus cases now hold only on the
+/// checkreal tolerance band (the reference's approximation noise) and
+/// the section length's 1% gate.
 const REFERENCE_NB: [usize; 6] = [3, 1, 2, 2, 2, 1];
 const ENGINE_PENDING_NOTE: &str =
-    "the walking layer fragments the pair (the corpus cases fail on NbCurv);
-the TestDeflection rework lands the counts";
+    "the corpus cases hold on the checkreal noise band and the 1% length
+gate, not on the counts";
 
 fn truth_path() -> Option<PathBuf> {
     let path = PathBuf::from("temp/intss-truth/bug26509.json");

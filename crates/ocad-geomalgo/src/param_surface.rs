@@ -22,6 +22,7 @@
 
 use nalgebra::{Point3, Vector3};
 use ocad_geom::{AnalyticSurface, GeomError};
+use ocad_kernel::precision;
 use ocad_math::Tolerances;
 
 use crate::implicit::Implicit;
@@ -64,6 +65,11 @@ pub trait ParamSurface {
     /// The carrier's own geometric scale (a radius-like extent the work
     /// box sizing swallows).
     fn extent_hint(&self) -> f64;
+    /// Whether the carrier is a B-spline patch (both sides spline halves
+    /// the walk's deflection budget, the reference's own rule).
+    fn is_spline(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -923,6 +929,24 @@ fn build_mesh(ps: &dyn ParamSurface, win: &Window, nu: usize, nv: usize) -> Vec<
 type JointEval = (Point3<f64>, Point3<f64>, [Vector3<f64>; 4]);
 
 /// The 4-unknown joint point state and its residual/derivative bundle.
+/// The intersection curve's 4D tangent: the null vector of the pair's
+/// Jacobian (columns `[du1, dv1, -du2, -dv2]`), i.e. the signed 3x3
+/// minors — the per-surface uv tangent pairs the deflection gates compare
+/// are this vector's halves (the reference's `DirectionOnS1/S2`).
+fn kernel_tangent(cols: &[Vector3<f64>; 4]) -> [f64; 4] {
+    let det3 = |a: Vector3<f64>, b: Vector3<f64>, c: Vector3<f64>| {
+        a.x * (b.y * c.z - b.z * c.y) - a.y * (b.x * c.z - b.z * c.x)
+            + a.z * (b.x * c.y - b.y * c.x)
+    };
+    let (c0, c1, c2, c3) = (cols[0], cols[1], cols[2], cols[3]);
+    [
+        det3(c1, c2, c3),
+        -det3(c0, c2, c3),
+        det3(c0, c1, c3),
+        -det3(c0, c1, c2),
+    ]
+}
+
 struct Joint<'a> {
     a: &'a dyn ParamSurface,
     b: &'a dyn ParamSurface,
@@ -1402,16 +1426,28 @@ pub fn march_param_pair(
         return Ok(SurfacePairResult::Empty);
     }
 
-    // -- Walk. The per-parameter step budget: 0.1% of each axis's window
-    // width, capped at 10 absolute.
-    let axis_step = |w: (f64, f64)| ((w.1 - w.0).abs() * 0.001).min(10.0);
-    let steps = [
-        axis_step(win_a.0),
-        axis_step(win_a.1),
-        axis_step(win_b.0),
-        axis_step(win_b.1),
-    ];
+    // -- Walk. The per-parameter step budgets evolve under the deflection
+    // tests (the reference's pasuv state machine): the budget starts at
+    // 0.2 of the uv step increment times the axis's window span, capped
+    // at 10, and the deflection tests grow it toward the walked line's
+    // own span calibration.
+    const INCREMENT: f64 = 1.0e-3;
+    const PAS_MAX: f64 = 0.2 * INCREMENT;
+    // The deflection budget (the reference's fleche): the sagitta band
+    // [fleche/2, fleche] is the accepted chord error; two spline patches
+    // halve it (the reference's own rule).
+    let fleche = if a.is_spline() && b.is_spline() {
+        0.05
+    } else {
+        0.1
+    };
+    let windows = [win_a.0, win_a.1, win_b.0, win_b.1];
+    let pas_base = |k: usize| (PAS_MAX * (windows[k].1 - windows[k].0).abs()).min(10.0);
     let mut lines: Vec<Vec<Point3<f64>>> = Vec::new();
+    // The pair's whole-walk step budget: the corpus's legitimate pairs
+    // spend well under 100k steps; the budget bounds the pathological
+    // spiral pairs deterministically (a step count, not a clock).
+    let mut step_budget: usize = 200_000;
     // Every end splices in the parametric-parametric tier (the walk
     // slides along borders by design), so all hardness flags stay false.
     let mut ends: Vec<(bool, bool)> = Vec::new();
@@ -1429,18 +1465,34 @@ pub fn march_param_pair(
         })
     };
     for seed in &seeds {
+        if step_budget == 0 {
+            break;
+        }
         let (Some((pa, _, _)),) = (joint.eval(seed),) else {
             continue;
         };
-        if covered(&lines, &boxes, pa, extent * 4.0e-3) {
+        // The seed prune (the reference's IsPointOnLine over the walked
+        // lines with the deflection as the tolerance): a seed on walked
+        // territory is covered, no new walk.
+        if covered(&lines, &boxes, pa, fleche) {
             continue;
         }
         let mut forward: Vec<Point3<f64>> = Vec::new();
         let mut backward: Vec<Point3<f64>> = Vec::new();
         // A closed forward walk makes the backward pass redundant.
         let mut closed = false;
+        // The cadre hardness: a direction that lands on a non-periodic
+        // window border leaves the carrier there (the splice blocker).
+        let mut head_hard = false;
+        let mut tail_hard = false;
         for direction in [1.0, -1.0] {
             if direction < 0.0 && closed {
+                break;
+            }
+            if step_budget == 0 {
+                break;
+            }
+            if step_budget == 0 {
                 break;
             }
             let sink = if direction > 0.0 {
@@ -1449,17 +1501,40 @@ pub fn march_param_pair(
                 &mut backward
             };
             let mut x = *seed;
-            let mut scale = 1.0f64;
-            let mut fails = 0usize;
+            let seed_params = *seed;
+            let mut pasuv = [pas_base(0), pas_base(1), pas_base(2), pas_base(3)];
+            // The calibration ceilings (the reference's pasInit): raised
+            // toward the walked line's own uv span as the line grows.
+            let mut pas_init = pasuv;
+            // The per-parameter resolutions (the reference's Reso: the
+            // parameter delta that moves the 3D point by the tolerance).
+            let mut step_reso = [tol * 1.0e4; 4];
             let mut absorbed = 0usize;
             let mut prev_dir = None::<[f64; 4]>;
+            // The state at the last committed point: the tangent (3D + the
+            // per-surface uv velocity pairs) the deflection gates compare
+            // against. Retries never advance it.
+            let mut last_t3 = None::<Vector3<f64>>;
+            let mut last_kernel = None::<[f64; 4]>;
             let mut prev_pt = pa;
+            let mut ok_streak = 0usize;
+            let mut confondu = 0usize;
+            let mut inflexion_cooldown = 0usize;
+            let mut wraps = [0usize; 4];
+            // The no-append stall breaker (the reference's
+            // LevelOfIterWithoutAppend): retries that keep refusing the
+            // point end the walk instead of spinning.
+            let mut stalled = 0usize;
+            // The walked line's own parameter extent (the ComputePasInit
+            // calibration input).
+            let mut walk_lo = *seed;
+            let mut walk_hi = *seed;
             // The border pin persists between steps: while the walk rides
             // a window border, that axis stays frozen in the correction
             // and out of the step budget.
             let mut frozen = None::<(usize, f64)>;
-            for _ in 0..60_000 {
-                let Some((pa, _pb, d)) = joint.eval(&x) else {
+            for _ in 0..30_000 {
+                let Some((_pa, _pb, d)) = joint.eval(&x) else {
                     break;
                 };
                 let n1 = d[0].cross(&d[1]);
@@ -1501,6 +1576,9 @@ pub fn march_param_pair(
                     *v /= vn;
                 }
                 prev_dir = Some(vel);
+                // The true uv tangents (the Jacobian's kernel), normalized;
+                // the sign is set against the step's own displacement at
+                // the gates (the walk's sens).
                 // The step: every parameter moves at most its budget share;
                 // a frozen border axis is excluded from the budget so the
                 // walk keeps sliding along the border at full pace.
@@ -1510,12 +1588,13 @@ pub fn march_param_pair(
                         continue;
                     }
                     if vel[k].abs() > 1.0e-30 {
-                        h = h.min(steps[k] * scale / vel[k].abs());
+                        h = h.min(pasuv[k] / vel[k].abs());
                     }
                 }
                 if !h.is_finite() {
                     break;
                 }
+                let x_prev = x;
                 let mut x_pred = x;
                 for k in 0..4 {
                     x_pred[k] += direction * h * vel[k];
@@ -1527,24 +1606,27 @@ pub fn march_param_pair(
                 let mut cand = x_pred;
                 let t3 = tangent * direction;
                 if !joint.correct(&mut cand, &t3, &pa_pred, tol, frozen) {
-                    scale *= 0.5;
-                    fails += 1;
-                    if fails > 6 || scale < 1.0e-4 {
+                    // The correction refused: halve every budget and retry
+                    // from the same point.
+                    for p in &mut pasuv {
+                        *p *= 0.5;
+                    }
+                    if (0..4).all(|k| pasuv[k] < step_reso[k]) {
                         break;
                     }
                     continue;
                 }
-                // The leap guard (a coarse chord-deflection control): a
-                // correction landing far from its prediction jumped to
-                // another intersection branch — reject and shrink.
+                // The leap guard: a correction landing far from its
+                // prediction jumped to another intersection branch.
                 let Some((pa_now, _, _)) = joint.eval(&cand) else {
                     break;
                 };
                 let intended = (pa_pred - prev_pt).norm();
                 if (pa_now - pa_pred).norm() > 2.0 * intended.max(1.0e-12) {
-                    scale *= 0.5;
-                    fails += 1;
-                    if fails > 6 || scale < 1.0e-4 {
+                    for p in &mut pasuv {
+                        *p *= 0.5;
+                    }
+                    if (0..4).all(|k| pasuv[k] < step_reso[k]) {
                         break;
                     }
                     continue;
@@ -1553,13 +1635,204 @@ pub fn march_param_pair(
                 if moved <= 1.0e-14 {
                     break;
                 }
-                fails = 0;
-                scale = (scale * 1.2).min(2.0);
+                stalled += 1;
+                step_budget = step_budget.saturating_sub(1);
+                if stalled > 60 {
+                    break; // no append for 60 iterations: stalled
+                }
+
+                // -- The deflection tests run on the accepted step before
+                // the point joins the line (the reference's
+                // TestDeflection). The per-parameter resolutions: the
+                // parameter delta that moves the 3D point by the walk
+                // tolerance.
+                let dpar = [
+                    cand[0] - x_prev[0],
+                    cand[1] - x_prev[1],
+                    cand[2] - x_prev[2],
+                    cand[3] - x_prev[3],
+                ];
+                for k in 0..4 {
+                    let speed = [d[0], d[1], d[2], d[3]][k].norm();
+                    step_reso[k] = tol / speed.max(1.0e-30);
+                }
+                let chord = (pa_now - prev_pt).norm();
+                // The inflexion gate: the 3D tangent flipped. A cooldown
+                // keeps the halving from oscillating (the reference's
+                // STATIC_PRECEDENT_INFLEXION).
+                if inflexion_cooldown > 0 {
+                    inflexion_cooldown -= 1;
+                } else if last_t3.is_some_and(|t| t.dot(&tangent) < 0.0) {
+                    for p in &mut pasuv {
+                        *p *= 0.5;
+                    }
+                    inflexion_cooldown = 2;
+                    if (0..4).all(|k| pasuv[k] < step_reso[k]) {
+                        break;
+                    }
+                    continue;
+                }
+                // Confused points: the chord vanished under the confusion
+                // radius — grow the budgets toward the local resolutions.
+                if chord < precision::LINEAR {
+                    for k in 0..4 {
+                        pas_init[k] = pas_init[k].max(5.0 * step_reso[k]);
+                        pasuv[k] = pasuv[k].max((1.5 * pasuv[k]).min(pas_init[k]));
+                    }
+                    confondu += 1;
+                    if confondu > 5 {
+                        break;
+                    }
+                } else {
+                    confondu = 0;
+                    // A step whose every parameter moved under its own
+                    // resolution retraced into the walk (the reference's
+                    // ArretSurPointPrecedent).
+                    if (0..4).all(|k| dpar[k].abs() < step_reso[k]) {
+                        break;
+                    }
+                    // The 2D gates: the displacement keeps the walk
+                    // direction (the cosine gate against the tangent at
+                    // the previous point) and the uv tangent does not turn
+                    // past a right angle (tangent at the previous point vs
+                    // tangent now).
+                    const COS_REF_2D: f64 = 0.9396926207859084; // cos(20 deg)
+                    let mut kern = kernel_tangent(&[d[0], d[1], -d[2], -d[3]]);
+                    let kdot: f64 = kern.iter().zip(&dpar).map(|(a, b)| a * b).sum();
+                    if kdot < 0.0 {
+                        for v in &mut kern {
+                            *v = -*v;
+                        }
+                    }
+                    let kn = kern.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    if kn > 1.0e-30 {
+                        for v in &mut kern {
+                            *v /= kn;
+                        }
+                    }
+                    let mut rejected = false;
+                    for s in 0..2 {
+                        let (du, dv) = (dpar[2 * s], dpar[2 * s + 1]);
+                        let duv = du * du + dv * dv;
+                        if duv <= 1.0e-300 {
+                            continue;
+                        }
+                        if let Some(pv) = last_kernel {
+                            let (tu, tv) = (pv[2 * s], pv[2 * s + 1]);
+                            let tl = (tu * tu + tv * tv).sqrt();
+                            if tl > 1.0e-30 {
+                                let cosi = (du * tu + dv * tv) / tl;
+                                if cosi * cosi < COS_REF_2D * COS_REF_2D * duv {
+                                    rejected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(pv) = last_kernel {
+                            let a = (pv[2 * s], pv[2 * s + 1]);
+                            let b = (kern[2 * s], kern[2 * s + 1]);
+                            let (al, bl) = (
+                                (a.0 * a.0 + a.1 * a.1).sqrt(),
+                                (b.0 * b.0 + b.1 * b.1).sqrt(),
+                            );
+                            if al > 1.0e-30 && bl > 1.0e-30 {
+                                let cross = a.0 * b.1 - a.1 * b.0;
+                                let dot = a.0 * b.0 + a.1 * b.1;
+                                if cross.atan2(dot).abs() > std::f64::consts::FRAC_PI_2 {
+                                    rejected = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if rejected {
+                        for p in &mut pasuv {
+                            *p *= 0.5;
+                        }
+                        if (0..4).all(|k| pasuv[k] < step_reso[k]) {
+                            break;
+                        }
+                        continue;
+                    }
+                    // The sagitta band: the chord's deflection against the
+                    // budget [fleche/2, fleche] (the reference's
+                    // FlecheCourante).
+                    let fleche_courante = last_t3
+                        .map(|t| (t - tangent).norm() * chord / 8.0)
+                        .unwrap_or(0.0);
+                    if fleche_courante > fleche {
+                        let ratio = fleche / fleche_courante;
+                        for p in &mut pasuv {
+                            *p *= ratio;
+                        }
+                        if (0..4).all(|k| pasuv[k] < step_reso[k]) {
+                            break;
+                        }
+                        continue;
+                    }
+                    ok_streak += 1;
+                    if fleche_courante <= fleche * 0.5 {
+                        ok_streak = 0;
+                        let ratio = if fleche_courante > 1.0e-16 {
+                            0.5 * fleche / fleche_courante
+                        } else {
+                            10.0
+                        };
+                        // Floors: the realized displacements, then the
+                        // resolutions.
+                        for k in 0..4 {
+                            pasuv[k] = pasuv[k].max(dpar[k].abs()).max(step_reso[k]);
+                        }
+                        let cap = (0..4)
+                            .map(|k| pas_init[k] / pasuv[k])
+                            .fold(f64::INFINITY, f64::min);
+                        let ratio = ratio.min(cap);
+                        for k in 0..4 {
+                            pasuv[k] = (ratio * pasuv[k]).min(pas_init[k]);
+                        }
+                    } else if ok_streak >= 5 {
+                        // Five accepted steps in a row: grow the budgets
+                        // toward their ceilings (the reference's
+                        // NbPasOKConseq arm).
+                        ok_streak = 0;
+                        for k in 0..4 {
+                            if pasuv[k] < pas_init[k] {
+                                let mut t = (pas_init[k] - pasuv[k]) * 0.25;
+                                if t > 0.1 * pas_init[k] {
+                                    t = 0.1 * pasuv[k];
+                                }
+                                pasuv[k] += t;
+                            }
+                        }
+                    }
+                }
                 x = cand;
+                last_t3 = Some(tangent);
+                let mut kern_commit = kernel_tangent(&[d[0], d[1], -d[2], -d[3]]);
+                let kdot: f64 = kern_commit.iter().zip(&dpar).map(|(a, b)| a * b).sum();
+                if kdot < 0.0 {
+                    for v in &mut kern_commit {
+                        *v = -*v;
+                    }
+                }
+                let kn = kern_commit.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if kn > 1.0e-30 {
+                    for v in &mut kern_commit {
+                        *v /= kn;
+                    }
+                }
+                last_kernel = Some(kern_commit);
+                for k in 0..4 {
+                    walk_lo[k] = walk_lo[k].min(cand[k]);
+                    walk_hi[k] = walk_hi[k].max(cand[k]);
+                }
                 prev_pt = pa_now;
                 // Periodic wrap: fold the parameter back into the primary
                 // period and keep walking (the seam is invisible to the
-                // evaluation; the loop closes geometrically).
+                // evaluation; the loop closes geometrically). A second wrap
+                // of the same axis means the walk is spiralling around the
+                // period, not closing a loop — the line ends at the seam
+                // (the reference's own walks arrive at the period bounds).
                 let periods = [a.u_period(), a.v_period(), b.u_period(), b.v_period()];
                 for (k, period) in periods.into_iter().enumerate() {
                     if let Some(p) = period {
@@ -1569,20 +1842,88 @@ pub fn march_param_pair(
                             2 => win_b.0,
                             _ => win_b.1,
                         };
+                        // The fold belongs to a window that IS one natural
+                        // period; a trimmed sub-window (trimv) is an
+                        // ordinary border — the cadre stop ends the walk.
+                        if ((hi - lo) - p).abs() > p * 1.0e-9 {
+                            continue;
+                        }
+                        let mut wrapped = false;
                         while x[k] >= hi {
                             x[k] -= p;
+                            wrapped = true;
                         }
                         while x[k] < lo {
                             x[k] += p;
+                            wrapped = true;
+                        }
+                        if wrapped {
+                            if wraps[k] > 0 {
+                                if direction > 0.0 {
+                                    tail_hard = true;
+                                } else {
+                                    head_hard = true;
+                                }
+                                break;
+                            }
+                            wraps[k] += 1;
                         }
                     }
+                }
+                if (tail_hard && direction > 0.0) || (head_hard && direction < 0.0) {
+                    break;
                 }
                 let Some((pa_now, _, _)) = joint.eval(&x) else {
                     break;
                 };
-                if sink.len() > 8 && (pa_now - pa).norm() < extent * 2.0e-3 {
-                    closed = true;
-                    break; // closed the loop
+                // The closure test (the reference's TestArret): the step
+                // passed the walk's own first point on BOTH surfaces'
+                // parameter planes — the loop closed geometrically. The
+                // deltas fold across periodic axes.
+                if sink.len() > 8 {
+                    let periods = [a.u_period(), a.v_period(), b.u_period(), b.v_period()];
+                    let folded = |a_value: f64, b_value: f64, axis: usize| {
+                        let mut d = a_value - b_value;
+                        if let Some(p) = periods[axis] {
+                            d -= p * (d / p).round();
+                        }
+                        d
+                    };
+                    let crossed = [0usize, 2].iter().all(|&s| {
+                        (folded(seed_params[s], x_prev[s], s) * folded(seed_params[s], x[s], s)
+                            + folded(seed_params[s + 1], x_prev[s + 1], s + 1)
+                                * folded(seed_params[s + 1], x[s + 1], s + 1))
+                            < 0.0
+                    });
+                    if crossed {
+                        closed = true;
+                        break; // closed the loop
+                    }
+                }
+                // The cadre stop (the reference's Arrive): a walk resting
+                // pinned on a non-periodic window border leaves the
+                // carrier beyond it — the line ends there, hard for
+                // splicing.
+                let pins = [a.u_period(), a.v_period(), b.u_period(), b.v_period()];
+                for k in 0..4 {
+                    if pins[k].is_some() {
+                        continue;
+                    }
+                    let (lo, hi) = windows[k];
+                    let span = (hi - lo).abs();
+                    if span.is_finite()
+                        && ((x[k] - lo).abs() < span * 1.0e-9 || (x[k] - hi).abs() < span * 1.0e-9)
+                    {
+                        if direction > 0.0 {
+                            tail_hard = true;
+                        } else {
+                            head_hard = true;
+                        }
+                        break;
+                    }
+                }
+                if tail_hard && direction > 0.0 || head_hard && direction < 0.0 {
+                    break;
                 }
                 // Merge/absorb: points already covered by a walked line are
                 // absorbed (not pushed) but the walk continues — a resuming
@@ -1601,7 +1942,20 @@ pub fn march_param_pair(
                     continue;
                 }
                 absorbed = 0;
+                stalled = 0;
                 sink.push(pa_now);
+                // The line-span calibration (the reference's
+                // ComputePasInit): the ceilings rise toward twice pasMax
+                // times the walked line's own uv extent, with the 1%
+                // window share as the floor.
+                if sink.len() % 16 == 0 {
+                    for k in 0..4 {
+                        let window_span = (windows[k].1 - windows[k].0).abs();
+                        let line_span = walk_hi[k] - walk_lo[k];
+                        pas_init[k] = pas_init[k]
+                            .max((2.0 * PAS_MAX * line_span.max(0.01 * window_span)).min(10.0));
+                    }
+                }
             }
         }
         backward.reverse();
@@ -1615,26 +1969,19 @@ pub fn march_param_pair(
                 line.push(*p);
             }
         }
-        let mut close_at = None;
-        for k in 8..line.len() {
-            if (line[k] - line[0]).norm() < extent * 2.0e-3 {
-                close_at = Some(k);
-                break;
-            }
-        }
-        if let Some(k) = close_at {
-            line.truncate(k + 1);
-        }
         // A closed line smaller than one seed-cell diagonal is a numerical
-        // tangent touch circling in place, not a section curve.
+        // tangent touch circling in place, not a section curve. (The
+        // loop's own closure is the walk's crossing test; the assembled
+        // line keeps its walked extent.)
         let (lo, hi) = polyline_bbox(&line);
         let is_micro = line.len() >= 8
             && line.iter().all(|p| p.iter().all(|c| c.is_finite()))
             && (hi - lo).norm() < extent * 2.0e-3;
-        if polyline_to_spline(&line).is_some() && !is_micro {
+        let splined = polyline_to_spline(&line).is_some();
+        if splined && !is_micro {
             boxes.push(polyline_bbox(&line));
             lines.push(line);
-            ends.push((false, false));
+            ends.push((head_hard, tail_hard));
         }
     }
 

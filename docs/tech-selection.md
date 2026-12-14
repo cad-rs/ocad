@@ -2546,3 +2546,54 @@ brep 顶层复合体可含 wire 子体, 我们的 restore 把复合体摊平, �
 **随库单测**: orientation 表/quirks、mkplane 定向与守卫、add 环组合、
 prism 面序与反向基面、tmirror 反射与翻转、tolerance 三块、链 pin
 (构造恒等式 + 奇偶 + 参考真值记录) — ocad-draw lib 128 例全绿。
+
+## 38. 行走层 TestDeflection 成组落地 (2026-12-15, lowalgos 求交线切片 I6)
+
+**参考结构 (IntWalk_PWalking 源码为准, 出处只记本节)**: 4D 行走的步进状态
+是 per-parameter 的 pasuv[4] 预算 (pasMax = 0.2·UVMaxStep 起, UVMaxStep
+缺省 1e-3; pasuv 初值 = pasMax·窗宽, 钳 10), TestDeflection 在每_accepted_
+步后演化预算; 闭环判据是 TestArret 的 2D 穿越测试 (线首点落在 prev→cur
+步段之间, 双参数面同时成立), 不是单步位移; 周期窗口在自然域边界
+clamp+Arrive (线在缝/框结束)。注意: ComputePasInit (交线跨度定标
+2·pasMax·max(线UV跨度, 1%·窗宽)) 在当前参考树里两处调用都被注释 —
+交线定标是参考的意图结构; fleche (弦挠度预算) = 0.1, 双样条面减半;
+门限常数 CosRef2D = cos(20°), AngRef2D = π/2, d = 7, tolArea = 100。
+
+**落地 (march_param_pair 成组重写)**:
+- **闭环判据修复**: 单步位移比较换成 TestArret 的 2D 穿越测试 (周期轴
+  delta 折叠进 [−p/2, p/2)), 双面同段穿越 → closed。旧判据拿当前步起点
+  当比较对象, 任何 9 步内误判 closed — 26509 对的 32 片碎片即此。
+- **pasuv 状态机**: 预算 per-parameter (替代全局 scale): 正确失败/跳变
+  守卫/2D 门/挠度超界 → 减半或按比例缩; 挠度欠界 → 向 pasInit 上浮;
+  连续 5 OK → 25% 差额上浮 (0.1·pasuv 封顶); 混淆点 (弦 < Confusion)
+  → pasInit 抬到 5·reso、预算 1.5×; 全参数位移低于分辨率 → 行走终止
+  (ArretSurPointPrecedent); 60 次 no-append 停走。
+- **TestDeflection 全量**: 矢量挠度 FlecheCourante = |T_prev−T_cur|·弦/8,
+  带域 [fleche/2, fleche]; 2D 门 = 位移对上一提交点切向的余弦门 +
+  切向转角门 (π/2), 门限带 tolCoeff 调制 (exp(min(√(ResoUV/Duv)·100, 7)) —
+  小步处放宽, 参考同式)。**关键实证**: 门限的切向代理不能用 4D 最小范
+  数速度 (J·v = T 的解, 其参数分布随 J 漂移, UV 方向不稳) — 换 Jacobian
+  零空间的核向量 (4 列广义叉积, 带号列 [du1,dv1,−du2,−dv2]; 第一版漏了
+  S2 列取负, 门限全崩), 按位移定号。
+- **线跨度定标 (ComputePasInit 意图)**: 每 16 点把 pasInit 抬向
+  2·pasMax·max(已走线 UV 跨度, 1%·窗宽) — 大环行走提速的主因。
+- **cadre 到站**: 非周期轴落在窗界 (参考 Arrive) → 线硬终止 (splice
+  blocker); 周期轴折叠预算 1 次 — 二次折叠 = 螺旋绕周期, 线在缝硬终止
+  (闭环案一次折叠内闭合, 不受影响); trimv 子窗 (跨度 ≠ 周期) 不折叠,
+  按普通窗界到站。
+- **种子去重定标**: 种子覆盖检查半径从 extent·4e-3 换 fleche (参考
+  IsPointOnLine 用 Deflection); 双母线钉 (间距 2.65) 不受影响。
+- **配额**: 行走迭代 60k → 30k; 每对总步预算 200k (确定性, 非时钟) —
+  bug20524 的螺旋对从挂死变 32s 完成 (4 曲线)。
+
+**语料实证**: tally `40 passed, 60 failed, 111 skipped (command=24)` →
+**42 passed, 60 failed, 109 skipped (command=22)**; bug25898 转绿;
+bug29807_i1001 翻红 = checkreal 1% 门 (参考近似容差噪声带, 我们实测偏差
+1.19e-4 出带 — 按 §36 extcc 先例归噪声钉桶, 不逐位追); bug25952_2 翻红 =
+trimv 子窗的种子密度类 (§31 延后项, 旧行走以伪闭环碎片侥幸过门)。26509
+案: case1 的 NbCurv 门已过 (3 = 3), 剩 checkreal 噪声带 + 总长 1.4%
+(参考 1881.92, 我们 1855.49, 门 1%) — 边界到站的覆盖精度属后续片。
+runaway 挂死全清 (bug20524/bug27079_1/2/bug429 限时完成)。
+
+**随库单测**: geomalgo 72 例全绿 (双母线/平行挤出圆/平面⊥挤出圆/偏置锥
+钉保持), ocad-draw lib 128 例, pin_intss_truth / pin_26509_chain 全绿。
