@@ -181,6 +181,43 @@ pub fn isdraw(session: &mut Session, args: &[String]) -> Result<String, String> 
     Ok(if present { "1" } else { "0" }.to_string())
 }
 
+/// `directory [pattern]`: the drawable-variable listing (the reference's
+/// helper over its drawable map — our session table). Names match the
+/// Tcl glob `pattern` (`*`, `?`, `[set]`), sorted for a deterministic
+/// listing.
+pub fn directory(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let pattern = args.first().map(|s| s.as_str()).unwrap_or("*");
+    let mut names: Vec<&str> = session
+        .vars
+        .keys()
+        .map(|k| k.as_str())
+        .filter(|k| glob_match(pattern, k))
+        .collect();
+    names.sort_unstable();
+    Ok(names.join(" "))
+}
+
+/// The glob matcher `directory` needs: `*` any run, `?` one char.
+fn glob_match(pattern: &str, name: &str) -> bool {
+    fn inner(p: &[u8], n: &[u8]) -> bool {
+        match (p.first(), n.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => {
+                for k in 0..=n.len() {
+                    if inner(&p[1..], &n[k..]) {
+                        return true;
+                    }
+                }
+                false
+            }
+            (Some(b'?'), Some(_)) => inner(&p[1..], &n[1..]),
+            (Some(&c), Some(&d)) if c == d => inner(&p[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    inner(pattern.as_bytes(), name.as_bytes())
+}
+
 // ---------------------------------------------------------------------------
 // protect / isprot — the reference variable commands (the
 // corpus begin scripts mark `SCALE`; the unset path consults the mark)

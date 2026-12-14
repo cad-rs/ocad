@@ -2015,3 +2015,99 @@ None, 不作真值)。
 构造 (45° 切单位柱 → √2/1); march 输出的双曲面隶属残差、闭环首尾、
 环面×平面双环计数; 命令面的名字约定 (2 曲线 → r_1/r_2 且无裸名、单
 曲线 → 裸名)、无结果错误文本。
+
+## 31. 参数化曲面求交引擎: swept 载体的行走线 (2026-12-14, lowalgos 求交线切片 I2)
+
+**路线决定 (rule 6 调研在先, 全量对照表与行业收敛分析见
+docs/competitor-survey.md §1)**: 20 家开源内核/库里 13 家有真实自由
+曲面求交实现, 除 BRL-CAD (固定深度四叉剖分+点链化) 外全部收敛于
+"解析闭式阶梯 → 参数化 marching 主干 → 边界零点+内部结构化种子" 三层
+范式; 纯代数、纯网格逼近、先 NURBS 化再求交均无一家作主线。
+**否决 nurbs 转换桥**: 挤出面 v 无界、回转基线是高次多段样条
+(OCC236b 134 极点实证), 转换引入有理权/无限域截断/求值放大, 且通用
+求交器一样要写。**选定**: `ParamSurface` 端口 trait 原生参数化求解
+(与 §26 `ParamCurve3` 端口架构同构, 覆盖 Extrusion/Revolution/
+Spline/Offset/Trimmed 全部载体, 零转换损失; M4 认证期可在端口上叠
+区间/法向锥证书层不返工)。
+
+**Tier 2 imp-prm (一侧带隐式形式的解析面对任意参数面)** ↔ 参考
+`IntPatch_ImpPrmIntersection` + `IntWalk_IWalking` (出处只记本节):
+- 函数形态 ↔ 参考 `IntImp_ZerImpFunc`: g(u,v) = F(S(u,v)),
+  ∇g = (∇F·S_u, ∇F·S_v); UV 切向 = (∇F·S_v, −∇F·S_u) (参考
+  `IsTangent` 的 tgdu/tgdv 同式)。
+- 种子两源 ↔ 参考: 域**边界**符号变号扫描 (开弧, ↔ TheSOnBounds 在
+  矩形窗上的退化形态 — 我们的载体域只有矩形窗, 无一般限制弧, 记录的
+  简化) + 域**内部**网格采样逐点局部 Newton (闭环, ↔
+  `IntStart_SearchInside` 的采样+±du 窗 Newton 形态)。
+- 行走 ↔ `IntWalk_IWalking` 主循环: 步长按主导分量换算
+  (PasC = pas·min(wu/|du|, wv/|dv|), DRAW 层 pas 默认 0.001), 预测后
+  1×2 欠定校正 = 伪逆 Newton Δ = −Jᵀ(JJᵀ)⁻¹F (↔ `math_FunctionSetRoot`
+  对 Ninc>Neq 的 SVD 最小范数步, 已核 `math_FunctionSetRoot.cxx`
+  L489-497); 残差超差减半步、步塌缩终止、边界钳位止步、接近已走线
+  判重、几何回近种子闭环截断。
+- 无限轴定界 ↔ 参考 `FUN_TrimBothSurf`/`FUN_TrimInfSurf`: 按对面载体
+  锚距把无限参数轴钳到有限工作窗。
+
+**Tier 3 prm-prm (双侧参数面)** ↔ `IntPatch_PrmPrmIntersection` +
+`IntWalk_PWalking`:
+- 种子 = 双面评估网格三角化 + 三角-三角交叉 (Möller) + AABB 盒剪枝,
+  重心插值回 (u1,v1,u2,v2) 后 Newton 精化 ↔ 参考的多面体干涉
+  (`IntPatch_InterferencePolyhedron` 形态; barocss 同构实证); 网格
+  密度阶梯 ↔ `Adaptor3d_TopolTool::ComputeSamplePoints` (回转/挤出
+  15×15, 样条 knots×degree, 钳 [6,50]; 无限域钳 ±1e5)。
+- 行走 = 4D (u1,v1,u2,v2) 预测 + **4×4 增广正交平面约束伪弧长
+  Newton** (S1−S2=0 联立 (S1−P_pred)·T=0; SolidCore solidcore-ssi/
+  cadrs/Workpiece/barocss 四家共识形态) — 刻意偏离参考的固定单参数
+  3×3 等参切换 (任意斜交方向无切换抖动), 但**边界溢出回落参考
+  `IntImp_Int2S` 的固定溢出参数 3×3 精确边界着陆**; 步长按 UV 归一
+  (pasuv = min(10, 0.001·域宽) ↔ `ComputePasInit`+钳 10), 转角/残差
+  自适应 (↔ TestDeflection 的反曲减半主支), 判重与同线保留更长
+  (↔ RemovePrevLine), 种子起点取截面线中点附近入射角最小 (↔
+  Perform 的 incidence 扫描)。
+- 周期轴 (回转 u) 跨缝自然回绕, 闭环不按缝切分 — §30 分件偏离政策
+  延续 (参考在缝处的分件数是数值不稳定产物: bug567 案例头自注
+  8/9/10/11 跨平台浮动)。
+
+**真值与钉测**: probe-intss 已扩 bug236 (=2)/bug6474 (=1) 两条新
+specimen 并给全部结果曲线捕获 bounds/端点/中点几何; 钉测契约 = 计数
+(ours 确定值; 与参考同则直接等, 不同按 §30 记录分件偏离) + 参考真值
+点覆盖 (每条参考曲线的端点/中点落在我们曲线采样带内, 段距判定) + 双面
+隶属残差带。目标 corpus 绿: bug237/bug106 (intersect 成功 + whatis 即
+可)、bug6474 (计数 1); bug139/bug236/bug567_x 因 checksection/xdistcs/
+bop 命令缺口保持 skip (命令缺口属后续切片)。
+
+**实证结果 (2026-12-14)**: 钉测全绿 — bug237 imp-prm 4 片对参考 3 缝片
+覆盖 9/9; bug139 prm-prm 覆盖 21/21; bug567 (双环面) 覆盖 27/27;
+bug6474 计数 1 = 参考; bug324 维持 §30 偏离; bug236 的真值钉暂缓 (行走
+在两载体 u 边界交叠区的片段仍不稳, 2/6 真值点, 待参考 TestDeflection
+全量移植后收口; 其语料用例本就因缺 checksection 跳过)。corpus 绿:
+bug237/bug106/bug6474 ✓, bug139/bug236 本体/bug567_1/bug567_2 转绿或
+跳过 (bug236 前缀跑的 FAILED 是 bug23644 球×平面 — 种子密度轨, 已知)。
+
+**随库单测 (OCCT gtest 对应物, 2026-12-14)**: plane⊥挤出圆 → 1 条截面
+圆 + 双面隶属 (GeomAPI_IntSS OCC26675 计数+非退化形态); 平行双挤出圆
+→ 2 条母线裁决 + 双参数序不变 (TKBO IntTools_FaceFace 的对称性钉);
+锥×锥偏移 → ≥2 条 + 采样点双锥隶属 (OCC23972); 网格构造 sanity
+(IntPatch_Polyhedron); 锥顶点 F=0/∇F 有限 (IntSurf_Quadric apex 钉)。
+
+**实证坑 (勿再踩)**: (1) 步长预算公式 — 参考 pasuv = min(0.001·域宽,
+10), 错写成 min(域宽,10)·0.001 差千倍, 行走原地爬行被闭环判据截断;
+(2) 内部种子无预门槛 — 参考 SearchInside 从每个格点做有界 Newton, 加
+残差预门会漏掉全部离线格点 (发现机制就是那个 Newton); (3) 干涉桶格必
+须由网格三角形自身尺度导出 (work extent 可远大于场景, 退化成全对全);
+(4) 无限轴锚点取窗中点得 NaN → 工作盒全 NaN, 无界轴代表值取 0; (5) 去
+重半径必须随行走点距自适应 (固定半径在步长增长后漏判中点重走), 拼接
+reach 取 2.5×点距 (续走片段停在吸收半径外); (6) 桶用 HashMap 遍历序不
+定 → 种子序不定 → 拼接结果进程间漂移, 换 BTreeMap; (7) tcl 侧变量镜像
+缺口 — intersect 的 result/result_1..n 名字必须镜像成同名 tcl 全局
+(rcad-draw 的 Bind::ResultWords 形态, 自研可照搬), bounds 的尾随数值
+输出同理 (Bind::TailNums); prelude 旧 directory 依赖 info globals 看
+不到 Rust 侧变量, 换运行时命令按 session.vars 列名。
+
+**刻意偏离 (§31)**: 修正器用 4×4 增广平面约束伪弧长 Newton 而非固定单
+参数 3×3 等参切换 (SolidCore/cadrs/Workpiece/barocss 四家共识形态),
+但边界溢出回落参考的固定参数冻结重解; 闭环不按缝切分 (§30 政策) — 我
+们的片数 (如 bug139 25 片) 高于参考 (7 片), 参考的分件本身是缝/边界
+数值不稳定产物 (bug567 案例头自注 8/9/10/11 跨平台浮动), 钉测按覆盖
+而非片数; 挠度控步以跳跃守卫 (校正落点偏离预测 >2×步距即减半) 的粗形
+落地, TestDeflection 全量形态待后续切片。

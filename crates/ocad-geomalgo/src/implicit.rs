@@ -199,4 +199,23 @@ mod tests {
             torus.value(on_tube)
         );
     }
+
+    /// The cone apex is a degenerate point of the implicit form: the
+    /// value vanishes and the gradient stays finite there (the reference
+    /// quadric's apex pin — walkers pass through apex neighborhoods).
+    #[test]
+    fn cone_apex_value_and_gradient_stay_finite() {
+        let cone = Cone::try_new(
+            Point3::new(1.0, 2.0, 3.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            0.7,
+        )
+        .unwrap();
+        let apex = cone.apex();
+        assert!(cone.value(apex).abs() <= 1e-12, "{}", cone.value(apex));
+        let g = cone.gradient(apex);
+        assert!(g.iter().all(|c| c.is_finite()), "apex gradient {g:?}");
+    }
 }

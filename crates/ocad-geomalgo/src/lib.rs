@@ -7,6 +7,7 @@
 pub mod curve_curve;
 pub mod gcc_ana;
 pub mod implicit;
+pub mod param_surface;
 pub mod surface_surface;
 
 pub use curve_curve::{CurveCurveHit, CurveCurvePoint, LineOrCircle, curve_curve};
@@ -16,5 +17,8 @@ pub use gcc_ana::circ_2d_3_tan::{
 pub use gcc_ana::circ_2d_3_tan::{
     circle_line_line, circle_line_point, circle_point_point, line_point_point, three_circles,
     three_lines, three_points, two_circles_line, two_circles_point, two_lines_point,
+};
+pub use param_surface::{
+    PairSide, ParamSurface, intersect_pair, march_imp_param, march_param_pair,
 };
 pub use surface_surface::{IntersectError, SectionCurve, SurfacePairResult, intersect_analytic};

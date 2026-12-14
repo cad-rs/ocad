@@ -29,11 +29,19 @@ struct Specimen {
     surfaces: (&'static str, &'static str),
 }
 
-const SPECIMENS: [Specimen; 8] = [
+const SPECIMENS: [Specimen; 10] = [
     Specimen {
         name: "bug139",
         a: "OCC139-1.draw",
         b: "OCC139-2.draw",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
+    },
+    Specimen {
+        name: "bug236",
+        a: "OCC236a.rle",
+        b: "OCC236b.rle",
         tol: None,
         prefix: "",
         surfaces: ("s1", "s2"),
@@ -87,6 +95,14 @@ const SPECIMENS: [Specimen; 8] = [
         surfaces: ("s1", "s2"),
     },
     Specimen {
+        name: "bug6474",
+        a: "OCC6474-s1.draw",
+        b: "OCC6474-s2.draw",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
+    },
+    Specimen {
         name: "bug21750",
         a: "",
         b: "",
@@ -104,14 +120,22 @@ struct Truth {
     done: bool,
     /// The result curves' names, in the reference's storage order.
     names: Vec<String>,
-    /// Per name: the `whatis` type text and the `bounds`-style extent
-    /// captured from the dump header.
+    /// Per name: the `whatis` type text, parameter bounds, and sample
+    /// endpoints captured via `bounds` + `cvalue`.
     curves: BTreeMap<String, CurveTruth>,
 }
 
 #[derive(serde::Serialize)]
 struct CurveTruth {
     whatis: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bounds: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mid: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end: Option<[f64; 3]>,
 }
 
 fn dataset_root() -> PathBuf {
@@ -283,7 +307,7 @@ restore [file join {}] s2
             "set names {}\nforeach v [lsort [info vars r*]] { if { $v eq \"r\" || [string match \"r_*\" $v] } { lappend names $v } }\nputs \"NBBEGIN:[llength $names]\"\n",
         );
         script.push_str(
-            "foreach v $names { if {[catch {whatis $v} w] == 0} { puts \"TYPE:$v:$w\" } }\n",
+            "foreach v $names {\n  if {[catch {whatis $v} w] == 0} {\n    puts \"TYPE:$v:$w\"\n    if {[catch {bounds $v u1 u2} ] == 0} {\n      set uu1 [dval u1]; set uu2 [dval u2]\n      puts \"BOUNDS:$v:$uu1 $uu2\"\n      if {abs($uu1) < 1e50 && abs($uu2) < 1e50} {\n        set um [expr {0.5*($uu1+$uu2)}]\n        if {[catch {cvalue $v $uu1 x0 y0 z0; cvalue $v $um xm ym zm; cvalue $v $uu2 x1 y1 z1}] == 0} {\n          puts \"PTS:$v:[dval x0] [dval y0] [dval z0] [dval xm] [dval ym] [dval zm] [dval x1] [dval y1] [dval z1]\"\n        }\n      }\n    }\n  }\n}\n",
         );
         script.push_str("puts \"NBEND\"\n");
         if std::env::var_os("OCAD_PROBE_DUMP").is_some() {
@@ -324,8 +348,38 @@ restore [file join {}] s2
                                 name.to_string(),
                                 CurveTruth {
                                     whatis: whatis.to_string(),
+                                    bounds: None,
+                                    start: None,
+                                    mid: None,
+                                    end: None,
                                 },
                             );
+                        }
+                    } else if let Some(b) = line.strip_prefix("BOUNDS:") {
+                        if let Some((name, vals)) = b.split_once(':') {
+                            let nums: Vec<f64> = vals
+                                .split_whitespace()
+                                .filter_map(|s| s.parse().ok())
+                                .collect();
+                            if nums.len() == 2 {
+                                if let Some(entry) = truth.curves.get_mut(name) {
+                                    entry.bounds = Some([nums[0], nums[1]]);
+                                }
+                            }
+                        }
+                    } else if let Some(p) = line.strip_prefix("PTS:") {
+                        if let Some((name, vals)) = p.split_once(':') {
+                            let nums: Vec<f64> = vals
+                                .split_whitespace()
+                                .filter_map(|s| s.parse().ok())
+                                .collect();
+                            if nums.len() == 9 {
+                                if let Some(entry) = truth.curves.get_mut(name) {
+                                    entry.start = Some([nums[0], nums[1], nums[2]]);
+                                    entry.mid = Some([nums[3], nums[4], nums[5]]);
+                                    entry.end = Some([nums[6], nums[7], nums[8]]);
+                                }
+                            }
                         }
                     }
                 }

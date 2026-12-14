@@ -115,8 +115,9 @@ fn carries_implicit(s: &AnalyticSurface) -> bool {
 // ---------------------------------------------------------------------------
 
 /// The implicit view of one analytic surface: value, gradient, and the
-/// parametric seed grid the sampler walks.
-enum ImplicitOf<'a> {
+/// parametric seed grid the sampler walks. The parametric tier
+/// (`param_surface`) reuses the same view for the implicit side.
+pub(crate) enum ImplicitOf<'a> {
     Plane(&'a Plane),
     Cylinder(&'a Cylinder),
     Cone(&'a ocad_geom::Cone),
@@ -125,7 +126,7 @@ enum ImplicitOf<'a> {
 }
 
 impl<'a> ImplicitOf<'a> {
-    fn of(s: &'a AnalyticSurface) -> Option<ImplicitOf<'a>> {
+    pub(crate) fn of(s: &'a AnalyticSurface) -> Option<ImplicitOf<'a>> {
         match s {
             AnalyticSurface::Plane(x) => Some(ImplicitOf::Plane(x)),
             AnalyticSurface::Cylinder(x) => Some(ImplicitOf::Cylinder(x)),
@@ -240,7 +241,7 @@ fn correct_pair(a: &ImplicitOf<'_>, b: &ImplicitOf<'_>, p: &mut Point3<f64>) -> 
 }
 
 /// One marched polyline, resampled into a spline over its chord length.
-fn polyline_to_spline(points: &[Point3<f64>]) -> Option<SectionCurve> {
+pub(crate) fn polyline_to_spline(points: &[Point3<f64>]) -> Option<SectionCurve> {
     if points.len() < 4 {
         return None;
     }

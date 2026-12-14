@@ -126,6 +126,20 @@ fn command_proc(name: &str, bind: Option<Bind>) -> String {
         // before the RPC (the handler clears them server-side), then the
         // old Tcl variable is unset and the new one minted under its own
         // name.
+        // The reference Draw::Set per minted carrier: the solutions()
+        // names echo into the result and each becomes a same-named Tcl
+        // variable; the isdraw gate keeps prefix words out of the
+        // variable space.
+        Some(Bind::ResultWords) => (
+            "",
+            "\n    foreach __ocad_w [split $__ocad_result] { if {[isdraw $__ocad_w]} { uplevel 1 set $__ocad_w $__ocad_w } }",
+        ),
+        // The reference Draw::Set(name, val) per trailing numeric output
+        // argument: each mirrors into Tcl under its own name.
+        Some(Bind::TailNums) => (
+            "",
+            "\n    foreach __ocad_v [lrange $args 1 end] { if {[isdraw $__ocad_v]} { uplevel 1 set $__ocad_v [dval $__ocad_v] } }",
+        ),
         Some(Bind::Rename) => (
             "\n    set __ocad_renamed {}\n    foreach {__ocad_f __ocad_t} $args { if {[isdraw $__ocad_f]} { lappend __ocad_renamed $__ocad_f $__ocad_t } }",
             "\n    foreach {__ocad_f __ocad_t} $__ocad_renamed { uplevel 1 unset -nocomplain $__ocad_f; uplevel 1 set $__ocad_t $__ocad_t }",
@@ -192,15 +206,6 @@ if {[info procs datadir] eq ""} {
             set Draw_DataDir $dir
         }
         return $Draw_DataDir
-    }
-}
-if {[info procs directory] eq ""} {
-    proc directory {{joker *}} {
-        set res ""
-        foreach var [info globals $joker] {
-            if {[isdraw $var]} { lappend res $var }
-        }
-        return $res
     }
 }
 "#;

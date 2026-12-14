@@ -216,6 +216,8 @@ dependencies = [
  "ocad-topo",
  "ocad-topoalgo",
  "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

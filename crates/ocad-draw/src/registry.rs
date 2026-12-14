@@ -43,6 +43,14 @@ pub enum Bind {
     /// the prelude runs, so the source names must be captured BEFORE the
     /// RPC.
     Rename,
+    /// The solutions-mint form (`intersect`): every result word that
+    /// answers `isdraw` becomes a same-named Tcl variable (the reference's
+    /// `Draw::Set` per minted carrier).
+    ResultWords,
+    /// Trailing numeric output arguments (`bounds c t1 t2`, `bounds s u1
+    /// u2 v1 v2`): the reference's `Draw::Set(name, val)` mirrors each
+    /// numeric variable into Tcl under its own name.
+    TailNums,
 }
 
 pub struct Command {
@@ -134,6 +142,11 @@ impl Registry {
                     name: "nbshapes",
                     bind: None,
                     handler: commands::nbshapes,
+                },
+                Command {
+                    name: "directory",
+                    bind: None,
+                    handler: commands::directory,
                 },
                 Command {
                     name: "isdraw",
@@ -620,7 +633,7 @@ impl Registry {
                 },
                 Command {
                     name: "intersect",
-                    bind: None,
+                    bind: Some(Bind::ResultWords),
                     handler: intersect::intersect,
                 },
                 Command {
@@ -675,7 +688,7 @@ impl Registry {
                 },
                 Command {
                     name: "bounds",
-                    bind: None,
+                    bind: Some(Bind::TailNums),
                     handler: shapes::bounds,
                 },
                 Command {
