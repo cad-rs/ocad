@@ -295,10 +295,16 @@ fn plane_cone(p: &Plane, c: &Cone, tol: &Tolerances) -> SurfacePairResult {
             return SurfacePairResult::Empty;
         }
         let k = semi.cos().abs() / span;
-        if k > 1.0 {
+        // A plane steeper than the generatrix slope misses every
+        // generatrix (the apex alone); the tangency case lands at k = 1,
+        // within a rounding step of it either side - a clamp, not a
+        // rejection, or a generatrix-parallel cut reads as empty.
+        const K_SLACK: f64 = 1.0e-9;
+        if k > 1.0 + K_SLACK {
             // No generatrix lies in the plane: the apex alone.
             return SurfacePairResult::Empty;
         }
+        let k = if (1.0 - k).abs() <= K_SLACK { 1.0 } else { k };
         let rest = (1.0 - k * k).sqrt();
         let pe = pa / span;
         let qe = qa / span;
@@ -1686,5 +1692,83 @@ mod plane_cone_cases {
             assert!((angle - std::f64::consts::FRAC_PI_4).abs() < 1.0e-9);
             assert!((line.point(0.0).z.abs()) < 1.0e-9);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod bug29673_probe {
+    use super::*;
+    use ocad_geom::{Cone, Plane};
+
+    /// bug29673: a horizontal plane containing a horizontal cone axis (the
+    /// through-apex family, two generatrices) - the corpus pair's numbers.
+    #[test]
+    fn plane_containing_the_axis_yields_two_generatrices() {
+        let plane = Plane::try_new(
+            Point3::new(2000.1228668941912, -1293.0, 10000.0),
+            nalgebra::Vector3::new(-0.258104768872902_7, -0.966116933028847, 0.0),
+            nalgebra::Vector3::new(-0.966116933028847, 0.258104768872903, 0.0),
+        )
+        .unwrap();
+        let radius = 0.12286689419124741_f64;
+        let semi = 1.3097363389843149_f64;
+        let frame_origin = Point3::new(2000.0, -1293.0, 10000.0);
+        let axis = nalgebra::Vector3::new(0.0, -1.0, 0.0);
+        let apex = frame_origin - axis * (radius / semi.tan());
+        let cone = Cone::try_new(
+            apex,
+            axis,
+            nalgebra::Vector3::new(-1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 0.0, -1.0),
+            semi,
+        )
+        .unwrap();
+        let r = intersect_analytic(
+            &ocad_geom::AnalyticSurface::Plane(plane),
+            &ocad_geom::AnalyticSurface::Cone(cone),
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected the through-apex generatrices, got {r:?}");
+        };
+        assert_eq!(curves.len(), 2, "two generatrices through the apex");
+    }
+
+    /// bug29673: the apex-in-plane generatrix-parallel cut (|cos| matches
+    /// the generatrix width to 1e-16) - the tangency degeneracy gives one
+    /// generatrix; a strict k > 1 rejection read the rounding as empty.
+    #[test]
+    fn generatrix_parallel_apex_cut_yields_one_tangency_line() {
+        let plane = Plane::try_new(
+            Point3::new(2000.1228668941912, -1293.0, 10000.0),
+            nalgebra::Vector3::new(-0.966116933028847, 0.258104768872903, 0.0),
+            nalgebra::Vector3::new(0.0, 0.0, -1.0),
+        )
+        .unwrap();
+        let radius = 0.12286689419124741_f64;
+        let semi = 1.3097363389843149_f64;
+        let frame_origin = Point3::new(2000.0, -1293.0, 10000.0);
+        let axis = nalgebra::Vector3::new(0.0, -1.0, 0.0);
+        let apex = frame_origin - axis * (radius / semi.tan());
+        let cone = Cone::try_new(
+            apex,
+            axis,
+            nalgebra::Vector3::new(-1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 0.0, -1.0),
+            semi,
+        )
+        .unwrap();
+        let r = intersect_analytic(
+            &ocad_geom::AnalyticSurface::Plane(plane),
+            &ocad_geom::AnalyticSurface::Cone(cone),
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected the tangency generatrix, got {r:?}");
+        };
+        assert_eq!(curves.len(), 1, "one generatrix, tangent to the plane");
     }
 }
