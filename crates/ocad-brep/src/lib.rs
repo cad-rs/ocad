@@ -684,6 +684,11 @@ pub struct Body {
     faces: Vec<FaceGeometry>,
     shells: Vec<f64>,
     solids: Vec<ocad_topo::SolidData>,
+    /// The whole-shape orientation flag (forward by default). The
+    /// per-entity senses stay on the edge uses and face uses; this flag is
+    /// what a shape-level orientation command sets and what container
+    /// builders compose when they take the body as a sub-shape.
+    pub orientation: ocad_topo::Orientation,
 }
 
 /// Errors raised while binding geometry to topology.

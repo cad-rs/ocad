@@ -92,6 +92,51 @@ pub struct FaceData {
     pub loops: Vec<Loop>,
 }
 
+/// The four-way orientation flag a whole-shape use can carry, beside the
+/// per-use senses already stored on edges and face uses. Only FORWARD and
+/// REVERSED carry direction; INTERNAL and EXTERNAL mark shapes used as
+/// interior/exterior regions, which the ocad carriers do not model beyond
+/// keeping the flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Orientation {
+    /// The shape is used along its own natural orientation.
+    #[default]
+    Forward,
+    /// The shape is used against its own natural orientation.
+    Reversed,
+    /// The shape bounds the interior of its container.
+    Internal,
+    /// The shape lies outside its container's material.
+    External,
+}
+
+impl Orientation {
+    /// F R swap (I/E unchanged) — the flip a `reverse` of the whole shape
+    /// applies.
+    pub fn flipped(self) -> Self {
+        match self {
+            Orientation::Forward => Orientation::Reversed,
+            Orientation::Reversed => Orientation::Forward,
+            other => other,
+        }
+    }
+
+    /// I E swap (F/R unchanged) — the flip a `complement` of the whole
+    /// shape applies.
+    pub fn complemented(self) -> Self {
+        match self {
+            Orientation::Internal => Orientation::External,
+            Orientation::External => Orientation::Internal,
+            other => other,
+        }
+    }
+
+    /// Whether the flag carries a direction reversal (F or R).
+    pub fn is_reversed(self) -> bool {
+        matches!(self, Orientation::Reversed)
+    }
+}
+
 /// Face use inside a shell, with the shell-level orientation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FaceUse {

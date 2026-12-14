@@ -2477,3 +2477,72 @@ offset 载体承载片; bug20524 = v-周期样条 (10x73) x 小样条 (9x6), 交
 bug139 等大环案超 60s 预算被杀; 仅修 (2) → 近平行柱对钉红 (大步无挠
 度守卫, 双母线串成一条)。故两缺陷必须与 TestDeflection 步控**成组落
 地**, 本片不单独动。
+
+## 37. 26509 链: 形状级朝向与拓扑建造命令面 (2026-12-15, lowalgos 求交线切片 I5)
+
+**命令面 (census 排序的 orientation 6 案 + mkplane/bsection/tolerance 各 1 案)**:
+`orientation`/`treverse`/`complement`、`mkplane`、`add`、`prism`、`tmirror`、
+`bsection`、`tolerance` 全部落地, 命令面照搬 rcad-draw (orientation.rs 的
+共享三态 handler、topology.rs 的 mkplane/add/prism 契约、transform.rs 的
+mirror 形态、shape_analysis.rs 的 SWDRAW 报告契约), 引擎机制按 OCCT 源码
+形态实现 (出处只记本节)。
+
+- **形状级朝向的最小适配**: ocad Body 增 `orientation: Orientation` 四值旗
+  (forward 缺省; F/R 携方向, I/E 仅作旗值保留 — Body 模型无内部/外部区域
+  语义, 记录局限)。每实体 sense 仍在 edge use / face use 上不动; 消费侧
+  (`add` 的 wire 入面、`prism` 的基面) 组合旗: reversed → 环 sense 逐 use
+  翻转。参考的 TopoDS 每句柄旗即此形态; 我们按旗组合而非物化翻转, `wire`
+  体保持裸边存储。
+- **mkplane**: 线性最小二乘平面拟合 (采样协方差最小特征向量, 幂迭代) +
+  平面度判据按线框尺度定标; 面法向跟随线框绕行 (Green 定理面积向量与
+  拟合法向同号, 反号换 u/v 轴)。OnlyPlane 拒非平面 (参考错误文本原样)。
+- **闭环边缝线 (MakeWire 顶点缝合, §34 记录的延后项至此落地)**: `mkedge`
+  闭环窗口共享一个端点顶点 (参考闭环边形态); `wire` 按位置缝合已有顶点
+  (线框构造器的缝合规则)。此前 wire 体端点双生导致面环校验拒绝闭环线框。
+- **add**: wire/edge 入面 = 环追加; what 体实体并入 (顶点/边按 where 池
+  偏移重映射), 兼容表只承载 wire→face (语料形态), 其余组合明确报错
+  (rcad 全表对应其 compound 模型)。
+- **prism**: 每边界边一面墙 (环序) + 首尾双盖 (面序 = 墙序 + 底盖 + 顶盖,
+  与参考 explode 序对齐 — 探针实证 p1_1 = 外墙 r75 / p1_2 = 内墙 r65)。
+  闭环边的墙环 = [轮廓, 缝线, 顶轮廓(反), 缝线(反)] (参考闭环棱环形态);
+  开边墙环按行进序缝合 (profile→远侧→顶(反)→近侧), 反向轮廓镜像序。
+  无限棱 (Inf/Seminf) 不承载, 明确报错。
+- **tmirror + 反射**: `ocad_build::Mirror` 平面反射 (I−2nnᵀ 线部 + 锚点
+  平移) 与 `reflected_body`: 几何载荷闭式镜像 (line/circle/ellipse/plane/
+  cylinder/extrusion), 其余载体拒绝整个变换 (不静默降精度); 反射为
+  逆涉变换, 全部行进 sense 翻转、face sense 翻转、形状旗 F↔R (参考负
+  变换行为)。参数化按镜像框架自然携带 (解析载体验证 only-orthonormal,
+  无手性约束)。
+- **bsection**: face×face 走与 bopcurves 同一 pair_result + 窗口裁剪;
+  每片段一条边、端点焊接 (1e-6 容差共享顶点), 结果 = 裸边体 (checksection
+  的 wire-only 通道直接消费)。**记录偏离**: 参考的下游合并把同底曲线的
+  相邻片段并成单边 (探针实证 case1: 3 条 bopcurves 曲线 → 1 边 1 顶点);
+  我们保留每片段一边 — 语料检查 (checksection 奇偶 + checkprops 总长 +
+  checkmaxtol) 均合并不变量, 逐字合并留给布尔线拓扑段。
+- **tolerance**: 汇总块 (`Tolerance MAX=` 四行, checkmaxtol 的正则目标)
+  + 过滤形态 (模式字母 + tol_<i> 子形存储)。顶点在 Body 模型无容差槽,
+  VERTEX 块答零 (与 maxtolerance 同款记录局限)。
+- **lprops wire-only 回落**: 无 solid 体按裸边各一次求长 (32 采样弦长和),
+  bsection 结果直接可查 (checkprops -l 的 1% 门)。
+
+**探针**: probe-intss 增链式 specimen (chain 字段整体替换脚本体,
+TRUTH: 标记逐键入 JSON facts; Tcl proc 局部变量须 global 声明 — 探针
+坑一处)。bug26509.json 实证参考真值: 逐案 NbCurv = 3/1/2/2/2/1 (与语料
+断言一致), toler ≈ 3.645e-7, bsection 结果 case1 = 1 边 1 顶点、case3-5
+= 2 边 2 顶点、case2/6 = 1 边 1 顶点, 总长 1881.92; 棱柱面序 lprops 实证
+(p1_1 周长 2942.48 = 2×2π·75 + 2×1000, CoG z = 2000·(−75)/2942.48 =
+−50.98; p1_2 = 2816.81 / −46.15 → 内墙; p1_3 = 879.65 → 单环面盖)。参考
+prism 将双盖并为单环面 (3 面) — 语料只消费墙, 不追。
+
+**语料实证**: tally `39 passed, 53 failed, 119 skipped (command=32)` →
+**40 passed, 60 failed, 111 skipped (command=24)** — bug26251 (bsection
+阻塞) 转绿; 26509×6 全链跑通后败于引擎数值 (checkreal 容差带 + NbCurv) +
+bug27252_1 败于 explode 复合体子体模型 (mkplane 收到面而非线框 — 参考
+brep 顶层复合体可含 wire 子体, 我们的 restore 把复合体摊平, 属复合体
+子体建模片)。26509 的 NbCurv 缺口 = 行走层碎片化 (本对 4D prm-prm 行走
+产 28-32 片, 参考闭曲线 1 条; 总长 1065.14 vs 参考 1881.92) — 与 bug20524
+诊断同症, 属 TestDeflection 成组片的开票标的。
+
+**随库单测**: orientation 表/quirks、mkplane 定向与守卫、add 环组合、
+prism 面序与反向基面、tmirror 反射与翻转、tolerance 三块、链 pin
+(构造恒等式 + 奇偶 + 参考真值记录) — ocad-draw lib 128 例全绿。

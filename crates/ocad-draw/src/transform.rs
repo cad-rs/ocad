@@ -1,11 +1,13 @@
-//! The rigid half of the OCCT transform family (the reference basic
-//! commands): `ttranslate` / `trotate` re-store the named body through a
-//! rigid transform (`ocad_build::transformed_body`, K-06). The scale and
-//! mirror words need non-rigid mapping the kernel does not carry yet and
-//! stay unregistered rather than silently degrading.
+//! The transform family (the reference basic commands): `ttranslate` /
+//! `trotate` re-store the named body through a rigid transform
+//! (`ocad_build::transformed_body`, K-06); `tmirror` re-stores it through
+//! a plane reflection (`ocad_build::reflected_body`). The scale word
+//! still needs a non-rigid mapping the kernel does not carry and stays
+//! unregistered rather than silently degrading.
 
-use nalgebra::{Matrix3, Rotation3, Vector3};
+use nalgebra::{Matrix3, Point3, Rotation3, Vector3};
 
+use ocad_build::Mirror;
 use ocad_math::Rigid3;
 
 use crate::session::{Session, real};
@@ -55,6 +57,38 @@ pub fn trotate(session: &mut Session, args: &[String]) -> Result<String, String>
     // p -> R (p - pivot) + pivot: the translation absorbs the pivot.
     let translation = pivot_v - rotation * pivot_v;
     let moved = ocad_build::transformed_body(&body, &Rigid3::new(rotation, translation));
+    session.set_shape(&args[0], moved);
+    Ok(String::new())
+}
+
+/// `tmirror name px py pz dx dy dz` — mirror in place across the plane
+/// through (x, y, z) with the normal (dx, dy, dz). The reflection is an
+/// improper transform: the traversal senses flip with the geometry (the
+/// reference's own behaviour for a negative transform).
+pub fn tmirror(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 7 {
+        return Err("Use: tmirror name px py pz dx dy dz".to_string());
+    }
+    let Some(body) = session.shape(&args[0]) else {
+        return Ok(String::new()); // OCCT: a null shape is a no-op (return 0).
+    };
+    let mut point = [0.0f64; 3];
+    let mut normal = [0.0f64; 3];
+    for k in 0..3 {
+        point[k] = real(session, &args[1 + k])?;
+        normal[k] = real(session, &args[4 + k])?;
+    }
+    let Some(mirror) = Mirror::across_plane(
+        Point3::new(point[0], point[1], point[2]),
+        Vector3::new(normal[0], normal[1], normal[2]),
+    ) else {
+        return Err("null mirror normal".to_string());
+    };
+    // A carrier without a closed reflection form refuses the command (the
+    // kernel does not degrade silently).
+    let moved = ocad_build::reflected_body(&body, &mirror).ok_or_else(|| {
+        "tmirror: the body carries a carrier without a reflection form".to_string()
+    })?;
     session.set_shape(&args[0], moved);
     Ok(String::new())
 }
@@ -174,6 +208,92 @@ mod tests {
                 ]
             )
             .is_ok()
+        );
+    }
+
+    /// The corpus form `tmirror f 0 -500 0 0 1 0`: the geometry mirrors
+    /// across the plane, the traversal senses flip, and a null shape stays
+    /// a silent no-op.
+    #[test]
+    fn tmirror_reflects_and_flips_senses() {
+        let mut s = Session::new();
+        // A box off the mirror plane y = -500.
+        box_cmd(
+            &mut s,
+            &[
+                "b".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "2".into(),
+                "3".into(),
+            ],
+        )
+        .unwrap();
+        tmirror(
+            &mut s,
+            &[
+                "b".into(),
+                "0".into(),
+                "-500".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "0".into(),
+            ],
+        )
+        .unwrap();
+        let mirrored = s.shape("b").unwrap();
+        let t = crate::bodies::t();
+        let volume = ocad_topoalgo::solid_volume(&mirrored, ocad_topo::SolidId(0), &t).unwrap();
+        assert!((volume - 6.0).abs() < 1e-9, "{volume}");
+        // The y=0 face now sits at y=-1000..-998 (mirrored through -500).
+        let lowest = (0..mirrored.topo().len_vertices() as u32)
+            .map(|k| mirrored.point(ocad_topo::VertexId(k)).unwrap().y)
+            .fold(f64::INFINITY, f64::min);
+        assert!((lowest - (-1002.0)).abs() < 1e-9, "lowest y = {lowest}");
+        // The reflection flipped the whole-shape flag.
+        assert_eq!(
+            mirrored.orientation,
+            ocad_topo::Orientation::Reversed,
+            "an improper transform reverses the shape"
+        );
+        // The counts are orientation-blind.
+        assert_eq!(mirrored.topo().len_faces(), 6);
+
+        // Null shape: silent no-op. Wrong arity: refused.
+        assert!(
+            tmirror(
+                &mut s,
+                &[
+                    "ghost".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                    "1".into(),
+                    "0".into(),
+                ]
+            )
+            .is_ok()
+        );
+        assert!(tmirror(&mut s, &["b".into(), "0".into()]).is_err());
+        // Degenerate normal refused.
+        assert!(
+            tmirror(
+                &mut s,
+                &[
+                    "b".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                ]
+            )
+            .is_err()
         );
     }
 }

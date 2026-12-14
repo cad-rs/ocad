@@ -298,6 +298,187 @@ fn curve_domain_and_period(curve: &Curve3) -> Option<(f64, f64, Option<f64>)> {
     }
 }
 
+/// The plane reflection across one plane (point + unit normal): the
+/// improper half of the transform family the rigid maps do not carry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mirror {
+    /// The reflection's linear part (`I - 2 n n^T`).
+    linear: nalgebra::Matrix3<f64>,
+    /// The translation that anchors the plane
+    /// (`2 (point . n) n`).
+    offset: nalgebra::Vector3<f64>,
+}
+
+impl Mirror {
+    /// The reflection across the plane through `point` with the given
+    /// normal (normalized here).
+    pub fn across_plane(
+        point: nalgebra::Point3<f64>,
+        normal: nalgebra::Vector3<f64>,
+    ) -> Option<Self> {
+        let n = normal.try_normalize(1e-12)?;
+        let linear = nalgebra::Matrix3::identity() - 2.0 * n * n.transpose();
+        Some(Self {
+            linear,
+            offset: 2.0 * n.dot(&point.coords) * n,
+        })
+    }
+
+    fn apply_point(&self, p: nalgebra::Point3<f64>) -> nalgebra::Point3<f64> {
+        nalgebra::Point3::from(self.linear * p.coords + self.offset)
+    }
+
+    fn apply_vector(&self, v: nalgebra::Vector3<f64>) -> nalgebra::Vector3<f64> {
+        self.linear * v
+    }
+
+    /// The mirror image of one curve. Only the carriers with a closed
+    /// reflection form are carried; the rest answer `None` (the command
+    /// refuses rather than guessing).
+    fn curve(&self, curve: &Curve3) -> Option<Curve3> {
+        match curve {
+            Curve3::Line(l) => {
+                let origin = self.apply_point(l.origin());
+                let direction = self.apply_vector(l.derivative());
+                ocad_geom::Line3::try_new(origin, direction)
+                    .ok()
+                    .map(Curve3::Line)
+            }
+            Curve3::Circle(c) => {
+                let center = self.apply_point(c.center());
+                let x = self.apply_vector(c.x_dir());
+                let y = self.apply_vector(c.y_dir());
+                ocad_geom::Circle3::try_new(center, x, y, c.radius())
+                    .ok()
+                    .map(Curve3::Circle)
+            }
+            Curve3::Ellipse(e) => {
+                let center = self.apply_point(e.center());
+                let x = self.apply_vector(e.x_dir());
+                let y = self.apply_vector(e.y_dir());
+                ocad_geom::Ellipse3::try_new(center, x, y, e.major_radius(), e.minor_radius())
+                    .ok()
+                    .map(Curve3::Ellipse)
+            }
+            _ => None,
+        }
+    }
+
+    /// The mirror image of one surface (the same closed-form rule as the
+    /// curve arm).
+    fn surface(&self, surface: &Surface) -> Option<Surface> {
+        match surface {
+            Surface::Plane(p) => {
+                let origin = self.apply_point(p.origin());
+                let u = self.apply_vector(p.u_dir());
+                let v = self.apply_vector(p.v_dir());
+                ocad_geom::Plane::try_new(origin, u, v)
+                    .ok()
+                    .map(Surface::Plane)
+            }
+            Surface::Cylinder(c) => {
+                let origin = self.apply_point(c.origin());
+                let axis = self.apply_vector(c.axis());
+                let x = self.apply_vector(c.x_dir());
+                let y = self.apply_vector(c.y_dir());
+                ocad_geom::Cylinder::try_new(origin, axis, x, y, c.radius())
+                    .ok()
+                    .map(Surface::Cylinder)
+            }
+            Surface::Extrusion(e) => {
+                let basis = self.curve(&e.basis)?;
+                let dir = self.apply_vector(e.dir);
+                ocad_brep::ExtrusionSurface::try_new(basis, dir)
+                    .ok()
+                    .map(Surface::Extrusion)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A new body mapped through a plane reflection: same topology, every
+/// geometric payload mirrored, and every orientation flag flipped (the
+/// improper transform reverses the shape's traversal senses).
+///
+/// The carriers without a closed reflection form refuse the whole
+/// transform (`None`) instead of silently dropping precision.
+pub fn reflected_body(body: &Body, mirror: &Mirror) -> Option<Body> {
+    let mut out = Body::new();
+    let topo = body.topo();
+    for i in 0..topo.len_vertices() {
+        let vertex = VertexId(i as u32);
+        let p = body.point(vertex).unwrap_or(nalgebra::Point3::origin());
+        out.add_vertex(mirror.apply_point(p));
+    }
+    for i in 0..topo.len_edges() {
+        let edge = EdgeId(i as u32);
+        let (Some(start), Some(end)) = (topo.edge_start(edge), topo.edge_end(edge)) else {
+            continue;
+        };
+        let Ok(geometry) = body.edge(edge) else {
+            continue;
+        };
+        if geometry.degenerated {
+            out.add_degenerated_edge(start, geometry.tolerance);
+            continue;
+        }
+        let curve = mirror.curve(&geometry.curve)?;
+        out.add_edge(start, end, curve, geometry.range, geometry.tolerance);
+    }
+    for i in 0..topo.len_faces() {
+        let face = FaceId(i as u32);
+        let loops = topo.face_loops(face).unwrap_or(&[]);
+        // The reflection reverses every traversal sense, so the mirrored
+        // loops still wind counter-clockwise around the (flipped) surface
+        // normal.
+        let loops = loops
+            .iter()
+            .map(|loop_| Loop {
+                uses: loop_
+                    .uses
+                    .iter()
+                    .map(|use_| EdgeUse {
+                        edge: use_.edge,
+                        sense: use_.sense.flipped(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let Ok(geometry) = body.face(face) else {
+            continue;
+        };
+        out.add_face(
+            loops,
+            mirror.surface(&geometry.surface)?,
+            !geometry.sense,
+            geometry.tolerance,
+        );
+    }
+    for i in 0..topo.len_shells() {
+        let shell = ShellId(i as u32);
+        let faces = topo.shell_faces(shell).unwrap_or(&[]);
+        let faces = faces
+            .iter()
+            .map(|use_| ocad_topo::FaceUse {
+                face: use_.face,
+                sense: use_.sense.flipped(),
+            })
+            .collect();
+        let tolerance = body.shell_tolerance(shell).unwrap_or(0.0);
+        out.add_shell(faces, tolerance);
+    }
+    for i in 0..topo.len_solids() {
+        let solid = SolidId(i as u32);
+        if let Some(shell) = topo.solid_shell(solid) {
+            out.add_solid(shell);
+        }
+    }
+    let mut built = out;
+    built.orientation = body.orientation.flipped();
+    Some(built)
+}
+
 /// A new body mapped through a rigid transform: same topology, every
 /// geometric payload transformed (K-06). With the identity transform the
 /// result is bit-identical to the input.

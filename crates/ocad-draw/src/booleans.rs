@@ -105,6 +105,83 @@ pub fn boptuc(session: &mut Session, args: &[String]) -> Result<String, String> 
     bopsmt(session, args, ocad_modeling::BoolOp::Cut, true)
 }
 
+// ---------------------------------------------------------------------------
+// bsection
+// ---------------------------------------------------------------------------
+
+/// `bsection result s1 s2 [-n2d/-n2d1/-n2d2] [-na] [tol]` — the section
+/// operation: the two shapes' intersection curves as a body of edges with
+/// extremity vertices, endpoints that coincide welded into shared
+/// vertices (so a closed section leaves no alone vertex).
+///
+/// The face-face form runs the same solve as `bopcurves`; the flag tail
+/// (2d-curve suppression, approximation) is consumed for contract parity.
+/// The recorded divergence: the reference's downstream merger collapses
+/// abutting curve pieces of one underlying curve into single edges; the
+/// ocad body keeps one edge per piece (the corpus checks count the
+/// vertices' parity and the total length, both merge-invariant).
+pub fn bsection(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 3 {
+        return Ok("use bsection r s1 s2 [-n2d/-n2d1/-n2d2] [-na] [tol]\n".to_string());
+    }
+    let (a_s1, a_s2) = match (session.shape(&args[1]), session.shape(&args[2])) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return Ok(" Null shapes are not allowed \n".to_string()),
+    };
+    if a_s1.topo().len_faces() != 1 || a_s2.topo().len_faces() != 1 {
+        return Err("bsection: only the face-face form is carried by this slice".to_string());
+    }
+    // The flag tail: every token is consumed silently (the approximation
+    // and pcurve flags have no ocad carrier effect yet).
+    let face_surface = |body: &ocad_brep::Body| -> crate::session::CarrierSurface {
+        let geometry = body
+            .face(ocad_topo::FaceId(0))
+            .expect("one face checked above");
+        crate::session::CarrierSurface {
+            surface: geometry.surface.clone(),
+            window: Some(crate::boptest::face_uv_window(body)),
+        }
+    };
+    let carrier1 = face_surface(&a_s1);
+    let carrier2 = face_surface(&a_s2);
+    let app_tol = 1.0e-7;
+    let curves = match crate::intersect::pair_result(&carrier1, &carrier2, app_tol)? {
+        ocad_geomalgo::SurfacePairResult::Curves(curves) => curves,
+        ocad_geomalgo::SurfacePairResult::Mixed { curves, .. } => curves,
+        _ => Vec::new(),
+    };
+    let pieces = crate::intersect::clip_to_windows(&curves, &carrier1, &carrier2);
+    let mut b = ocad_build::BodyBuilder::new();
+    // The welded vertex table: endpoints within the weld tolerance share
+    // one vertex (the reference's section vertex sewing).
+    let weld_tol = ocad_kernel::precision::LINEAR * 10.0;
+    let mut welded: Vec<(nalgebra::Point3<f64>, ocad_topo::VertexId)> = Vec::new();
+    let vertex_at = |b: &mut ocad_build::BodyBuilder,
+                     welded: &mut Vec<(nalgebra::Point3<f64>, ocad_topo::VertexId)>,
+                     p: nalgebra::Point3<f64>|
+     -> ocad_topo::VertexId {
+        for (q, v) in welded.iter() {
+            if (*q - p).norm() <= weld_tol {
+                return *v;
+            }
+        }
+        let v = b.add_vertex(p);
+        welded.push((p, v));
+        v
+    };
+    for piece in &pieces {
+        let curve = crate::intersect::as_piece_curve(piece);
+        let p_start = curve.point(piece.first).unwrap_or_default();
+        let p_end = curve.point(piece.last).unwrap_or_default();
+        let vs = vertex_at(&mut b, &mut welded, p_start);
+        let ve = vertex_at(&mut b, &mut welded, p_end);
+        b.add_edge_unchecked(curve, (piece.first, piece.last), vs, ve, weld_tol)
+            .map_err(|e| format!("bsection: {e}"))?;
+    }
+    session.set_shape(&args[0], b.build());
+    Ok(String::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

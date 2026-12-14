@@ -194,7 +194,7 @@ pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, Strin
 /// sampled span reaches across the seam widens to the full natural period
 /// (the reference's box rule for seam-crossing pcurve boxes). A face with
 /// no bounding samples answers its natural domain.
-fn face_uv_window(body: &ocad_brep::Body) -> (f64, f64, f64, f64) {
+pub(crate) fn face_uv_window(body: &ocad_brep::Body) -> (f64, f64, f64, f64) {
     let face = ocad_topo::FaceId(0);
     let Ok(geometry) = body.face(face) else {
         return body_topo_window(body);
@@ -312,6 +312,23 @@ pub fn wire(session: &mut Session, args: &[String]) -> Result<String, String> {
     }
     let tolerances = t();
     let mut b = BodyBuilder::new();
+    // The vertices sewn so far (the wire builder's sewing rule: an edge
+    // end meeting an existing vertex's position extends that vertex's
+    // edges instead of minting a twin).
+    let mut sewn: Vec<(nalgebra::Point3<f64>, ocad_topo::VertexId)> = Vec::new();
+    let sew = |b: &mut BodyBuilder,
+               sewn: &mut Vec<(nalgebra::Point3<f64>, ocad_topo::VertexId)>,
+               p: nalgebra::Point3<f64>|
+     -> ocad_topo::VertexId {
+        for (q, v) in sewn.iter() {
+            if (*q - p).norm() <= tolerances.linear {
+                return *v;
+            }
+        }
+        let v = b.add_vertex(p);
+        sewn.push((p, v));
+        v
+    };
     for body in sources {
         let topo = body.topo().clone();
         for k in 0..topo.len_edges() as u32 {
@@ -325,8 +342,8 @@ pub fn wire(session: &mut Session, args: &[String]) -> Result<String, String> {
             let end = body
                 .point(topo.edge_end(edge).expect("edge endpoints exist"))
                 .expect("vertex position");
-            let vs = b.add_vertex(start);
-            let ve = b.add_vertex(end);
+            let vs = sew(&mut b, &mut sewn, start);
+            let ve = sew(&mut b, &mut sewn, end);
             if geometry.degenerated {
                 let _ = b.add_degenerated_edge(vs, &tolerances);
             } else {

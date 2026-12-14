@@ -307,7 +307,12 @@ pub fn mkedge(session: &mut Session, args: &[String]) -> Result<String, String> 
     let t = t();
     let mut b = ocad_build::BodyBuilder::new();
     let start = b.add_vertex(curve.point(f).unwrap_or_default());
-    let end = b.add_vertex(curve.point(l).unwrap_or_default());
+    // A closed window (both ends at the same point) shares its extremity
+    // vertex (the reference's closed-edge form: one vertex, both ends).
+    let p_start = curve.point(f).unwrap_or_default();
+    let p_end = curve.point(l).unwrap_or_default();
+    let closed = (p_start - p_end).norm() <= t.linear;
+    let end = if closed { start } else { b.add_vertex(p_end) };
     // External-data convention: the window is stored as given (the
     // reference's builder accepts the file as stored).
     b.add_edge_unchecked(curve.clone(), (f, l), start, end, t.linear)

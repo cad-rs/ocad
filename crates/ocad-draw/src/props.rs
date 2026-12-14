@@ -190,6 +190,35 @@ fn props(session: &mut Session, family: Prop, args: &[String]) -> Result<String,
 fn measure(family: Prop, shape: &ocad_brep::Body, skip_shared: bool) -> Result<f64, String> {
     let t = t();
     let solid = ocad_topo::SolidId(0);
+    // A body without a solid (the wire-only form of a section result)
+    // answers its bare edges, one occurrence each.
+    if shape.topo().len_solids() == 0 {
+        if family != Prop::Length {
+            return Ok(0.0);
+        }
+        let mut total = 0.0;
+        let topo = shape.topo();
+        let mut seen = std::collections::BTreeSet::new();
+        for k in 0..topo.len_edges() as u32 {
+            let edge = ocad_topo::EdgeId(k);
+            if skip_shared && !seen.insert(edge) {
+                continue;
+            }
+            let geometry = shape.edge(edge).map_err(|e| e.to_string())?;
+            let (a, b) = geometry.range;
+            let n = 32;
+            let mut length = 0.0;
+            let mut prev = geometry.curve.point(a).map_err(|e| e.to_string())?;
+            for i in 1..=n {
+                let t_param = a + (b - a) * (i as f64 / n as f64);
+                let next = geometry.curve.point(t_param).map_err(|e| e.to_string())?;
+                length += (next - prev).norm();
+                prev = next;
+            }
+            total += length;
+        }
+        return Ok(total);
+    }
     let value = match (family, skip_shared) {
         (Prop::Length, true) => ocad_topoalgo::solid_length_shared(shape, solid, &t),
         (Prop::Length, false) => ocad_topoalgo::solid_length(shape, solid, &t),

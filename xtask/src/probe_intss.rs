@@ -27,10 +27,20 @@ struct Specimen {
     prefix: &'static str,
     /// The surface variable names the `intersect` line references.
     surfaces: (&'static str, &'static str),
+    /// A full replacement body (construction chains): the restore +
+    /// intersect + curve-marker scaffolding is skipped and the script's
+    /// own `TRUTH:<key>:<text>` markers are captured verbatim as facts.
+    chain: Option<&'static str>,
 }
 
-const SPECIMENS: [Specimen; 13] = [
-    Specimen {
+macro_rules! specimen {
+    ($($field:ident : $value:expr),* $(,)?) => {
+        Specimen { $($field: $value,)* chain: None }
+    };
+}
+
+const SPECIMENS: [Specimen; 14] = [
+    specimen! {
         name: "bug139",
         a: "OCC139-1.draw",
         b: "OCC139-2.draw",
@@ -38,7 +48,7 @@ const SPECIMENS: [Specimen; 13] = [
         prefix: "",
         surfaces: ("s1", "s2"),
     },
-    Specimen {
+    specimen! {
         name: "bug236",
         a: "OCC236a.rle",
         b: "OCC236b.rle",
@@ -46,7 +56,7 @@ const SPECIMENS: [Specimen; 13] = [
         prefix: "",
         surfaces: ("s1", "s2"),
     },
-    Specimen {
+    specimen! {
         name: "bug237",
         a: "OCC236b.rle",
         b: "OCC237b.rle",
@@ -54,7 +64,7 @@ const SPECIMENS: [Specimen; 13] = [
         prefix: "",
         surfaces: ("s1", "s2"),
     },
-    Specimen {
+    specimen! {
         name: "bug324",
         a: "OCC324a.draw",
         b: "OCC324b.draw",
@@ -62,7 +72,7 @@ const SPECIMENS: [Specimen; 13] = [
         prefix: "",
         surfaces: ("s1", "s2"),
     },
-    Specimen {
+    specimen! {
         name: "bug504",
         a: "OCC504a.draw",
         b: "OCC504b.draw",
@@ -70,7 +80,7 @@ const SPECIMENS: [Specimen; 13] = [
         prefix: "",
         surfaces: ("s1", "s2"),
     },
-    Specimen {
+    specimen! {
         name: "bug513",
         a: "OCC513a.draw",
         b: "OCC513b.draw",
@@ -78,7 +88,7 @@ const SPECIMENS: [Specimen; 13] = [
         prefix: "",
         surfaces: ("s1", "s2"),
     },
-    Specimen {
+    specimen! {
         name: "bug565",
         a: "OCC565a.draw",
         b: "OCC565b.draw",
@@ -86,7 +96,7 @@ const SPECIMENS: [Specimen; 13] = [
         prefix: "",
         surfaces: ("s1", "s2"),
     },
-    Specimen {
+    specimen! {
         name: "bug567",
         a: "OCC567a.draw",
         b: "OCC567b.draw",
@@ -94,7 +104,7 @@ const SPECIMENS: [Specimen; 13] = [
         prefix: "",
         surfaces: ("s1", "s2"),
     },
-    Specimen {
+    specimen! {
         name: "bug6474",
         a: "OCC6474-s1.draw",
         b: "OCC6474-s2.draw",
@@ -102,7 +112,7 @@ const SPECIMENS: [Specimen; 13] = [
         prefix: "",
         surfaces: ("s1", "s2"),
     },
-    Specimen {
+    specimen! {
         name: "bug21750",
         a: "",
         b: "",
@@ -110,7 +120,7 @@ const SPECIMENS: [Specimen; 13] = [
         prefix: "cylinder c1 1031.3339148728076 -113.25868616662650 56.152387686082520 -0.86602540378443815 0.50000000000000089 0.0 -0.50000000000000089 -0.86602540378443815 0.0 76.499999999999986\ncylinder c2 1017.0706583606553 -103.24955863669388 56.152387686082548 0.86602540378443915 -0.49999999999999933 0.0 0.49999999999999933 0.86602540378443915 0.0 76.499999999999986\n",
         surfaces: ("c1", "c2"),
     },
-    Specimen {
+    specimen! {
         name: "bug20524",
         a: "OCC20524-surf1.draw",
         b: "OCC20524-surf2.draw",
@@ -118,7 +128,7 @@ const SPECIMENS: [Specimen; 13] = [
         prefix: "",
         surfaces: ("s1", "s2"),
     },
-    Specimen {
+    specimen! {
         name: "bug27079",
         a: "bug27079_s1.draw",
         b: "bug27079_s2.draw",
@@ -126,13 +136,95 @@ const SPECIMENS: [Specimen; 13] = [
         prefix: "",
         surfaces: ("s1", "s2"),
     },
-    Specimen {
+    specimen! {
         name: "bug429",
         a: "OCC429a.draw",
         b: "OCC429b.draw",
         tol: None,
         prefix: "",
         surfaces: ("s1", "s2"),
+    },
+    Specimen {
+        name: "bug26509",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            // The 26509 corpus chain (built exactly as the case writes it;
+            // each case re-runs the construction so session state cannot
+            // leak across cases). Facts: the prism face order (the Mass
+            // lines lprops prints right after each TRUTHNEXT:area marker),
+            // then per case the bopcurves count/tolerance and the section
+            // result's counts/mass/tolerances.
+            r#"
+proc build {} {
+  foreach v {c1 c2 c3 f1 f2 p1 p2 p1_1 p1_2 p1_3 p1_4 p2_1 p2_2} { global $v }
+  circle c1 0 0 0 0 -1 0 75
+  circle c2 0 0 0 0 -1 0 65
+  mkedge c1 c1
+  mkedge c2 c2
+  wire c1 c1
+  wire c2 c2
+  orientation c2 R
+  mkplane f1 c1 1
+  add c2 f1
+  prism p1 f1 0 1000 0
+  trotate p1 0 0 0 0 0 1 180
+  circle c3 50 500 -2000 0 0 1 50
+  mkedge c3 c3
+  wire c3 c3
+  mkplane f2 c3 1
+  prism p2 f2 0 0 4000
+  explode p1 f
+  explode p2 f
+  trotate p2_1 0 500 0 1 0 0 -77
+  trotate p2_1 0 0 0 0 0 1 180
+}
+proc line1 {cmd} {
+  set m [string map {\n "; "} [uplevel 1 $cmd]]
+  return $m
+}
+build
+puts "TRUTH:nbshapes_p1:[line1 {nbshapes p1}]"
+foreach n {p1_1 p1_2 p1_3 p2_1 p2_2} {
+  set m [lprops $n 1e-4]
+  puts "TRUTH:area_$n:[string map {\n "; " } $m]"
+  set w [whatis $n]
+  puts "TRUTH:whatis_$n:$w"
+}
+build
+foreach k {1 2 3 4 5 6} {
+  build
+  set tag "case$k"
+  if {$k == 2 || $k == 6} {
+    trotate p1_2 0 0 0 1.22464679914735e-16 1 0 "-1.57079632679489655800*180/pi"
+  }
+  if {$k == 3 || $k == 4} {
+    trotate p1_2 0 0 0 1.22464679914735e-16 1 0 "1.57079632679489655800*180/pi"
+  }
+  if {$k == 4} { tmirror p2_1 0 -500 0 0 1 0 }
+  if {$k == 5 || $k == 6} {
+    trotate p2_1 -49.9999999999998, 1448.74012957047, -449.90210868773 1.19325918102424e-16, 0.974370064785235, -0.224951054343865 "-1.26610367277949897868*180/pi"
+  }
+  if {[catch {regexp {Tolerance Reached=+([-0-9.+eE]+)\n+([-0-9.+eE]+)} [bopcurves p1_2 p2_1 -2d] full toler nbcurv} msg]} {
+    puts "TRUTH:$tag.bopcurves:failed: $msg"
+    continue
+  }
+  puts "TRUTH:$tag.nb:$nbcurv"
+  puts "TRUTH:$tag.toler:$toler"
+  if {[catch {bsection result p1_2 p2_1} msg]} {
+    puts "TRUTH:$tag.bsection:failed: $msg"
+    continue
+  }
+  puts "TRUTH:$tag.nbshapes_result:[line1 {nbshapes result}]"
+  set m [lprops result 1e-4]
+  puts "TRUTH:$tag.mass_result:[string map {\n "; " } $m]"
+  puts "TRUTH:$tag.tolerance_result:[line1 {tolerance result}]"
+}
+"#,
+        ),
     },
 ];
 
@@ -147,6 +239,10 @@ struct Truth {
     /// Per name: the `whatis` type text, parameter bounds, and sample
     /// endpoints captured via `bounds` + `cvalue`.
     curves: BTreeMap<String, CurveTruth>,
+    /// The chain specimens' verbatim `TRUTH:` facts (construction-chain
+    /// probes: face orders, command counts, masses).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    facts: BTreeMap<String, String>,
 }
 
 #[derive(serde::Serialize)]
@@ -297,6 +393,56 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "pload ALL
 ",
         );
+        if let Some(chain) = spec.chain {
+            // The chain form: the specimen script is the whole body; its
+            // TRUTH: markers land in the JSON facts verbatim.
+            script.push_str(chain);
+            script.push('\n');
+            if std::env::var_os("OCAD_PROBE_DUMP").is_some() {
+                let dump = PathBuf::from("temp/intss-truth").join(format!("{}.tcl", spec.name));
+                let _ = std::fs::write(&dump, &script);
+            }
+            let out = match run_drawexe(
+                &drawexe,
+                Path::new(&occt_root),
+                &script,
+                std::time::Duration::from_secs(timeout_secs),
+            ) {
+                Ok(out) => out,
+                Err(e) => {
+                    println!("probe-intss: {} SKIPPED ({e})", spec.name);
+                    continue;
+                }
+            };
+            let mut facts = BTreeMap::new();
+            for line in out.lines() {
+                if let Some(rest) = line.strip_prefix("TRUTH:") {
+                    if let Some((key, text)) = rest.split_once(':') {
+                        facts.insert(key.to_string(), text.to_string());
+                    }
+                }
+            }
+            if std::env::var_os("OCAD_PROBE_RAW").is_some() {
+                println!("probe-intss: raw output ----\n{out}\n----");
+            }
+            println!("probe-intss: {} facts={:?}", spec.name, facts);
+            let dir = PathBuf::from("temp/intss-truth");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let truth = Truth {
+                specimen: spec.name,
+                done: !facts.is_empty(),
+                names: Vec::new(),
+                curves: BTreeMap::new(),
+                facts,
+            };
+            let path = dir.join(format!("{}.json", spec.name));
+            std::fs::write(
+                &path,
+                serde_json::to_string_pretty(&truth).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            continue;
+        }
         script.push_str(spec.prefix);
         if !spec.a.is_empty() {
             let find = |name: &str| -> Option<PathBuf> {
@@ -355,6 +501,7 @@ restore [file join {}] s2
             done: !out.contains("No intersections found"),
             names: Vec::new(),
             curves: BTreeMap::new(),
+            facts: BTreeMap::new(),
         };
         let mut lines = out.lines();
         while let Some(line) = lines.next() {

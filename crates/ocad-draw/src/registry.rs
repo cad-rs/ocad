@@ -18,6 +18,7 @@ use crate::extrema;
 use crate::harness;
 use crate::intersect;
 use crate::law;
+use crate::orientation;
 use crate::polecurves;
 use crate::poly;
 use crate::primitives;
@@ -25,8 +26,10 @@ use crate::project;
 use crate::props;
 use crate::restore;
 use crate::session::Session;
+use crate::shape_analysis;
 use crate::shapes;
 use crate::surfaces;
+use crate::topology;
 use crate::transform;
 
 /// The reference Tcl-variable side effect a command's handler performs,
@@ -588,6 +591,61 @@ impl Registry {
                     name: "wire",
                     bind: None,
                     handler: boptest::wire,
+                },
+                // The shape-orientation family (the reference shape
+                // commands' shared handler).
+                Command {
+                    name: "orientation",
+                    bind: None,
+                    handler: orientation::orientation,
+                },
+                Command {
+                    name: "treverse",
+                    bind: None,
+                    handler: orientation::treverse,
+                },
+                Command {
+                    name: "complement",
+                    bind: None,
+                    handler: orientation::complement,
+                },
+                // The topology builders (the reference's topology command
+                // library).
+                Command {
+                    name: "mkplane",
+                    bind: Some(Bind::Arg),
+                    handler: topology::mkplane,
+                },
+                Command {
+                    name: "add",
+                    bind: None,
+                    handler: topology::add,
+                },
+                Command {
+                    name: "prism",
+                    bind: Some(Bind::Arg),
+                    handler: topology::prism,
+                },
+                // The section operation (the reference's BOP command
+                // library): the intersection curves as an edge body.
+                Command {
+                    name: "bsection",
+                    bind: Some(Bind::Arg),
+                    handler: booleans::bsection,
+                },
+                // The transform mirror (the reference's transform command
+                // family, improper half).
+                Command {
+                    name: "tmirror",
+                    bind: Some(Bind::Arg),
+                    handler: transform::tmirror,
+                },
+                // The shape-tolerance report (the reference's shape
+                // analysis command library).
+                Command {
+                    name: "tolerance",
+                    bind: None,
+                    handler: shape_analysis::tolerance,
                 },
                 // The reference's direct boolean operations: the result
                 // shape goes to a[1], hence bind = Arg.
