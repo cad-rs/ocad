@@ -541,6 +541,11 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                         "tangential contact: faces {face_a:?} (A) and {face_b:?} (B)"
                     )));
                 }
+                ocad_geomalgo::SurfacePairResult::Points(_) => {
+                    return Err(BoolError::DegenerateContact(format!(
+                        "point contact: faces {face_a:?} (A) and {face_b:?} (B)"
+                    )));
+                }
                 ocad_geomalgo::SurfacePairResult::Curves(curves) => {
                     for curve in curves {
                         let curve = canonical_section(curve);

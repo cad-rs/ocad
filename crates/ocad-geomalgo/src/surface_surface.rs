@@ -58,6 +58,9 @@ pub enum SurfacePairResult {
     Tangent,
     /// Transversal intersection: one or more exact curves.
     Curves(Vec<SectionCurve>),
+    /// Isolated contact points (the reference's section-point outputs: a
+    /// skew external tangency of two cylinders touches at one point).
+    Points(Vec<Point3<f64>>),
 }
 
 /// Typed rejection of a surface pair the closed-form slice does not cover.
@@ -95,6 +98,9 @@ pub fn intersect_analytic(
             let parallel = c1.axis().cross(&c2.axis()).norm() < t.angular;
             if parallel {
                 return Ok(cylinder_cylinder_parallel(c1, c2, t));
+            }
+            if let Some(point) = cylinder_cylinder_skew_tangent(c1, c2, t) {
+                return Ok(SurfacePairResult::Points(vec![point]));
             }
             march_pair(a, b, t)
         }
@@ -903,6 +909,50 @@ fn cylinder_cylinder_parallel(c1: &Cylinder, c2: &Cylinder, t: &Tolerances) -> S
         let curves: Vec<_> = [make(1.0), make(-1.0)].into_iter().flatten().collect();
         SurfacePairResult::Curves(curves)
     }
+}
+
+/// The skew-tangent contact of two non-parallel cylinders: when the axis
+/// lines pass each other at exactly the sum (or the absolute difference)
+/// of the radii, the surfaces touch at the single point where both common
+/// perpendiculars meet. `Some(point)` at the tangency, `None` otherwise
+/// (the general quartic belongs to the walking tier).
+fn cylinder_cylinder_skew_tangent(
+    c1: &Cylinder,
+    c2: &Cylinder,
+    t: &Tolerances,
+) -> Option<Point3<f64>> {
+    let a1 = c1.axis();
+    let a2 = c2.axis();
+    let delta = c2.origin() - c1.origin();
+    let a1_sq = a1.norm_squared();
+    let a2_sq = a2.norm_squared();
+    let a1_dot_a2 = a1.dot(&a2);
+    // The common perpendicular's feet: solve the 2x2 line-parameter system.
+    let det = a1_sq * a2_sq - a1_dot_a2 * a1_dot_a2;
+    if det.abs() < 1.0e-30 {
+        return None;
+    }
+    let s = (delta.dot(&a1) * a2_sq - delta.dot(&a2) * a1_dot_a2) / det;
+    let u = (delta.dot(&a1) * a1_dot_a2 - delta.dot(&a2) * a1_sq) / det;
+    let foot1 = c1.origin() + a1 * s;
+    let foot2 = c2.origin() + a2 * u;
+    let dist = (foot2 - foot1).norm();
+    if dist <= 1.0e-30 {
+        return None;
+    }
+    let (r1, r2) = (c1.radius(), c2.radius());
+    let external = t.within(dist, r1 + r2);
+    let internal = dist > t.linear && t.within(dist, (r1 - r2).abs());
+    if !external && !internal {
+        return None;
+    }
+    // The contact sits on the perpendicular line, at cylinder 1's radius
+    // from its foot: toward cylinder 2 for an external touch or when
+    // cylinder 1 is the outer one; away from it when cylinder 1 rides
+    // inside cylinder 2's waist.
+    let perp = (foot2 - foot1) / dist;
+    let sign = if external || r1 >= r2 { 1.0 } else { -1.0 };
+    Some(foot1 + perp * (r1 * sign))
 }
 
 /// Deterministic in-plane orthonormal frame for a unit normal: cross with
@@ -1800,5 +1850,133 @@ mod bug29673_probe {
             panic!("expected the great circle, got {r:?}");
         };
         assert!(matches!(curves[0], SectionCurve::Circle(_)));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod int_quad_quad_pins {
+    //! The quadric-quadric analytic solver's behavioral pins, converted
+    //! from the reference's IntAna_IntQuadQuad gtest cases (the parallel
+    //! and skew cylinder arms' tolerance contracts).
+
+    use super::*;
+    use ocad_geom::{Cylinder, Sphere};
+
+    fn z_cylinder(origin: (f64, f64, f64), radius: f64) -> AnalyticSurface {
+        AnalyticSurface::Cylinder(
+            Cylinder::try_new(
+                Point3::new(origin.0, origin.1, origin.2),
+                nalgebra::Vector3::new(0.0, 0.0, 1.0),
+                nalgebra::Vector3::new(1.0, 0.0, 0.0),
+                nalgebra::Vector3::new(0.0, 1.0, 0.0),
+                radius,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// A near-tangent parallel pair (the center distance misses the radius
+    /// sum by 1e-9, well inside the 1e-4 tolerance) reads as the tangency
+    /// topology, not two rulings. Recorded divergence: the reference's
+    /// solver collapses this to one line for the section consumers, ours
+    /// answers the typed contact for the boolean pipeline.
+    #[test]
+    fn near_tangent_parallel_pair_reads_as_tangency() {
+        let t = Tolerances::spike();
+        let mut t = t;
+        t.linear = 1.0e-4;
+        let a = z_cylinder((0.0, 0.0, 0.0), 1.0);
+        let b = z_cylinder((2.0 - 1.0e-9, 0.0, 0.0), 1.0);
+        let r = intersect_analytic(&a, &b, &t).unwrap();
+        assert!(
+            matches!(r, SurfacePairResult::Tangent),
+            "near-tangent pair: {r:?}"
+        );
+    }
+
+    /// A clear non-tangent parallel pair keeps the two rulings.
+    #[test]
+    fn non_tangent_parallel_pair_keeps_two_rulings() {
+        let t = Tolerances::spike();
+        let a = z_cylinder((0.0, 0.0, 0.0), 1.0);
+        let b = z_cylinder((1.8, 0.0, 0.0), 1.0);
+        let r = intersect_analytic(&a, &b, &t).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected the two rulings, got {r:?}");
+        };
+        assert_eq!(curves.len(), 2);
+    }
+
+    /// Skew externally tangent cylinders (perpendicular axes, the axis
+    /// lines passing at exactly the radius sum) touch at one point; the
+    /// point sits at each radius from the corresponding axis (the
+    /// reference's point-contact arm).
+    #[test]
+    fn skew_external_tangency_touches_at_one_point() {
+        let t = Tolerances::spike();
+        let (r1, r2) = (3.0_f64, 2.0_f64);
+        let a = z_cylinder((0.0, 0.0, 0.0), r1);
+        let b = AnalyticSurface::Cylinder(
+            Cylinder::try_new(
+                Point3::new(0.0, r1 + r2, 0.0),
+                nalgebra::Vector3::new(1.0, 0.0, 0.0),
+                nalgebra::Vector3::new(0.0, 1.0, 0.0),
+                nalgebra::Vector3::new(0.0, 0.0, 1.0),
+                r2,
+            )
+            .unwrap(),
+        );
+        let r = intersect_analytic(&a, &b, &t).unwrap();
+        let SurfacePairResult::Points(points) = r else {
+            panic!("expected the tangency point, got {r:?}");
+        };
+        assert_eq!(points.len(), 1);
+        let p = points[0];
+        // Distance from cylinder 1's axis (the z-line through the origin)
+        // and from cylinder 2's axis (the x-line through (0, r1+r2, 0)).
+        let d1 = (p.x * p.x + p.y * p.y).sqrt();
+        let d2 = ((p.y - r1 - r2) * (p.y - r1 - r2) + p.z * p.z).sqrt();
+        assert!((d1 - r1).abs() < 1.0e-9, "axis-1 distance {d1}");
+        assert!((d2 - r2).abs() < 1.0e-9, "axis-2 distance {d2}");
+    }
+
+    /// The general cylinder-sphere pair (the walking tier): at least one
+    /// real curve, every sample on both carriers (the reference's general
+    /// quadric-quadric smoke case).
+    #[test]
+    fn cylinder_sphere_pair_marches_real_curves() {
+        let t = Tolerances::spike();
+        let a = z_cylinder((0.0, 0.0, 0.0), 3.0);
+        let b = AnalyticSurface::Sphere(
+            Sphere::try_new(
+                Point3::new(0.0, 0.0, 0.0),
+                nalgebra::Vector3::new(1.0, 0.0, 0.0),
+                nalgebra::Vector3::new(0.0, 1.0, 0.0),
+                nalgebra::Vector3::new(0.0, 0.0, 1.0),
+                5.0,
+            )
+            .unwrap(),
+        );
+        let r = intersect_analytic(&a, &b, &t).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected section curves, got {r:?}");
+        };
+        assert!(!curves.is_empty());
+        let ia = ImplicitOf::of(&a).unwrap();
+        let ib = ImplicitOf::of(&b).unwrap();
+        let mut checked = 0usize;
+        for curve in &curves {
+            if let SectionCurve::Spline(s) = curve {
+                let (lo, hi) = s.domain();
+                for k in 0..=16 {
+                    let p = s.point(lo + (hi - lo) * (k as f64 / 16.0)).unwrap();
+                    checked += 1;
+                    assert!(ia.value(p).abs() < 2.0e-2, "off cylinder: {}", ia.value(p));
+                    assert!(ib.value(p).abs() < 2.0e-2, "off sphere: {}", ib.value(p));
+                }
+            }
+        }
+        assert!(checked >= 8, "membership sampled on both carriers");
     }
 }
