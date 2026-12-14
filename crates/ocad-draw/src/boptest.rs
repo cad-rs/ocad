@@ -42,11 +42,13 @@ pub fn bcleartools(session: &mut Session, args: &[String]) -> Result<String, Str
 
 /// `bopcurves F1 F2 [-2d/-2d1/-2d2] [-v]`: the face-face section probe. The
 /// two arguments must be face shapes; the engine runs on their carried
-/// surfaces. The stored names follow the reference (`c_<i>`), and the
-/// report lines are the reference's verbatim (`Tolerance Reached=`,
-/// `<n> curve(s) found.`, ` has no 3d curves`). Recorded divergence: the
-/// 2d pcurve mirrors are accepted as flags but not yet generated, so the
-/// per-curve `(...)` name groups stay empty.
+/// surfaces restricted to the faces' UV windows, and each stored curve is
+/// one window-clipped piece (docs/tech-selection.md §36). The stored names
+/// follow the reference (`c_<i>`), and the report lines are the reference's
+/// verbatim (`Tolerance Reached=`, `<n> curve(s) found.`, ` has no 3d
+/// curves`). Recorded divergence: the 2d pcurve mirrors are accepted as
+/// flags but not yet generated, so the per-curve `(...)` name groups stay
+/// empty.
 pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 2 {
         return Err(
@@ -97,7 +99,7 @@ pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, Strin
             .expect("one face checked above");
         CarrierSurface {
             surface: geometry.surface.clone(),
-            window: None,
+            window: Some(face_uv_window(body)),
         }
     };
     let carrier1 = face_surface(&f1);
@@ -113,29 +115,36 @@ pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, Strin
             return Ok("Tolerance Reached=0\n has no 3d curves\n has no 3d points\n".to_string());
         }
     };
-    // The reached tolerance: the sampled deviation of the stored curves
+    // The faces' windows clip the engine's carrier curves: one stored curve
+    // per admitted piece.
+    let pieces = crate::intersect::clip_to_windows(&curves, &carrier1, &carrier2);
+    if pieces.is_empty() {
+        return Ok("Tolerance Reached=0\n has no 3d curves\n has no 3d points\n".to_string());
+    }
+    // The reached tolerance: the sampled deviation of the stored pieces
     // from their carriers, first-order through the analytic forms.
+    let ranged: Vec<_> = pieces
+        .iter()
+        .map(|p| (p.curve.clone(), p.first, p.last))
+        .collect();
     let reached = match (carrier1.surface.analytic(), carrier2.surface.analytic()) {
-        (Some(a), Some(b)) => ocad_geomalgo::section_deviation(&curves, &a, &b),
+        (Some(a), Some(b)) => ocad_geomalgo::section_deviation_ranged(&ranged, &a, &b),
         _ => app_tol,
     };
     let mut out = format!(
         "Tolerance Reached={}\n",
         crate::props::occt_double_17(reached)
     );
-    out.push_str(&format!("{} curve(s) found.\n", curves.len()));
-    for (k, curve) in curves.iter().enumerate() {
+    out.push_str(&format!("{} curve(s) found.\n", pieces.len()));
+    for (k, piece) in pieces.iter().enumerate() {
         let name = format!("c_{}", k + 1);
-        session.set_curve(&name, crate::intersect::as_curve(curve.clone()));
+        session.set_curve(&name, crate::intersect::as_piece_curve(piece));
         out.push_str(&name);
         out.push(' ');
         // The 2d name group prints per the flags; the pcurve generation is
         // a recorded divergence (the names stay absent for now).
         let (has_pc1, has_pc2) = (false, false);
-        let _ = want_2d;
-        if has_pc1 || has_pc2 {
-            let _ = (has_pc1, has_pc2);
-        }
+        let _ = (want_2d, has_pc1, has_pc2);
         if extended {
             out.push_str(&format!(
                 "\nTolerance: {}\n",
@@ -148,6 +157,112 @@ pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, Strin
         out.push('\n');
     }
     Ok(out)
+}
+
+/// The face's accessible UV window: the bounding box of its boundary edges'
+/// surface parameters (each boundary sample projects onto the carried
+/// surface), clamped to the natural domain per axis. A periodic axis whose
+/// sampled span reaches across the seam widens to the full natural period
+/// (the reference's box rule for seam-crossing pcurve boxes). A face with
+/// no bounding samples answers its natural domain.
+fn face_uv_window(body: &ocad_brep::Body) -> (f64, f64, f64, f64) {
+    let face = ocad_topo::FaceId(0);
+    let Ok(geometry) = body.face(face) else {
+        return body_topo_window(body);
+    };
+    let surface = geometry.surface.clone();
+    let natural = surface.uv_bounds();
+    let topo = body.topo();
+    let Some(loops) = topo.face_loops(face) else {
+        return natural;
+    };
+    let period_u = crate::intersect::u_period_of(&surface);
+    let period_v = crate::intersect::v_period_of(&surface);
+    let mut u_lo = f64::INFINITY;
+    let mut u_hi = f64::NEG_INFINITY;
+    let mut v_lo = f64::INFINITY;
+    let mut v_hi = f64::NEG_INFINITY;
+    let mut any = false;
+    let mut accumulate = |uv: Option<(f64, f64)>| {
+        if let Some((u, v)) = uv {
+            any = true;
+            u_lo = u_lo.min(u);
+            u_hi = u_hi.max(u);
+            v_lo = v_lo.min(v);
+            v_hi = v_hi.max(v);
+        }
+    };
+    for bound in loops {
+        for item in &bound.uses {
+            let Ok(geom) = body.edge(item.edge) else {
+                continue;
+            };
+            if geom.degenerated {
+                // The collapsed row's vertex still bounds the window (the
+                // cone-apex circle).
+                if let Some(vertex) = topo.edge_start(item.edge) {
+                    if let Ok(p) = body.point(vertex) {
+                        accumulate(crate::intersect::uv_on(&surface, p));
+                    }
+                }
+                continue;
+            }
+            let (t0, t1) = geom.range;
+            for k in 0..=16 {
+                let t = t0 + (t1 - t0) * (k as f64 / 16.0);
+                if let Ok(p) = geom.curve.point(t) {
+                    accumulate(crate::intersect::uv_on(&surface, p));
+                }
+            }
+        }
+    }
+    if !any {
+        return natural;
+    }
+    // A sampled span reaching across a periodic seam widens to the full
+    // natural period (the wrap makes the plain bbox read the whole axis).
+    let widen = |lo: &mut f64, hi: &mut f64, natural: (f64, f64), period: Option<f64>| {
+        if let Some(p) = period {
+            if *hi - *lo > p - std::f64::consts::FRAC_PI_2 {
+                let (nlo, nhi) = if natural.0.is_finite() && natural.1.is_finite() {
+                    natural
+                } else {
+                    (0.0, p)
+                };
+                *lo = nlo;
+                *hi = nhi;
+            }
+        }
+    };
+    widen(&mut u_lo, &mut u_hi, (natural.0, natural.1), period_u);
+    widen(&mut v_lo, &mut v_hi, (natural.2, natural.3), period_v);
+    let clamp = |lo: &mut f64, hi: &mut f64, natural: (f64, f64)| {
+        if natural.0.is_finite() {
+            *lo = natural.0.max(*lo);
+        }
+        if natural.1.is_finite() {
+            *hi = natural.1.min(*hi);
+        }
+    };
+    clamp(&mut u_lo, &mut u_hi, (natural.0, natural.1));
+    clamp(&mut v_lo, &mut v_hi, (natural.2, natural.3));
+    if !(u_lo < u_hi && v_lo < v_hi) {
+        return natural;
+    }
+    (u_lo, u_hi, v_lo, v_hi)
+}
+
+/// The natural window of the body's single face (the fallback for a face
+/// without bound geometry).
+fn body_topo_window(body: &ocad_brep::Body) -> (f64, f64, f64, f64) {
+    body.face(ocad_topo::FaceId(0))
+        .map(|g| g.surface.uv_bounds())
+        .unwrap_or((
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        ))
 }
 
 /// `wire result edge...`: rebuild the arguments' edges as one wire body
@@ -272,6 +387,47 @@ mod tests {
         assert!(bopcurves(&mut s, &["c".into(), "c".into()]).is_err());
         crate::shapes::explode(&mut s, &["c".into(), "f".into()]).unwrap();
         assert!(bopcurves(&mut s, &["c_1".into(), "-zz".into()]).is_err());
+    }
+
+    /// The face window derives from the boundary edges' surface parameters:
+    /// the exploded cylinder's side face spans the full turn over its own
+    /// height band.
+    #[test]
+    fn face_uv_window_covers_the_boundary_samples() {
+        let mut s = Session::new();
+        pcylinder(&mut s, &["c".into(), "5".into(), "10".into()]).unwrap();
+        crate::shapes::explode(&mut s, &["c".into(), "f".into()]).unwrap();
+        let mut checked = false;
+        for name in ["c_1", "c_2", "c_3"] {
+            let Some(body) = s.shape(name) else {
+                continue;
+            };
+            if body.topo().len_faces() != 1 {
+                continue;
+            }
+            let Ok(geometry) = body.face(ocad_topo::FaceId(0)) else {
+                continue;
+            };
+            if !matches!(
+                geometry.surface.analytic(),
+                Some(ocad_geom::AnalyticSurface::Cylinder(_))
+            ) {
+                continue;
+            }
+            checked = true;
+            let window = face_uv_window(&body);
+            // Full turn over the prism height (the pcylinder is r=5 h=10).
+            let turn = std::f64::consts::TAU;
+            assert!(
+                (window.0 < 1.0e-9 && (window.1 - window.0 - turn).abs() < 1.0e-6),
+                "side face u window: {window:?}",
+            );
+            assert!(
+                (window.2 - 0.0).abs() < 1.0e-6 && (window.3 - 10.0).abs() < 1.0e-6,
+                "side face v window: {window:?}",
+            );
+        }
+        assert!(checked, "no cylinder side face among the exploded faces");
     }
 
     #[test]

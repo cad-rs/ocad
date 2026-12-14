@@ -169,3 +169,40 @@
 
 > *路线已定稿（2026-12-14），精炼摘要与参考出处同步落入 `docs/tech-selection.md` §32。*
 
+---
+
+## 3. 面窗口：修剪数据存储、UV 域求取与求交结果的裁剪（2026-12-14，lowalgos 求交线切片 I4）
+
+**调研问题**：`ocad` 的拓扑把 face 边界存成 loop 上的 edge use（无 pcurve），求交引擎输出的是无限载体的全曲线；面窗口（face UV 限制域）应当怎么来——Rust 开源内核各自如何存储面的修剪数据（pcurve）、如何求面 UV 窗口、如何把求交曲线裁剪到面窗口内？
+
+| 内核 | 修剪数据存储 | 面 UV 域求取 | 求交结果的面限制 | 源码出处（已核实） |
+|---|---|---|---|---|
+| **OCCT** | pcurve 按 edge 存多行 representation（`BRep_CurveOnSurface`，每邻接面一行：2D 曲线 + 支承面 + location + 范围） | `BRepTools::UVBounds` = 对面的全部边 pcurve 求 2D 包围盒（`Bnd_Box2d` + `BndLib_Add2dCurve`，盒跨周期缝时扩到自然域并做闭合性采样验证） | **FF 阶段只用 UV 矩形**：`IntTools_FaceFace` 把 UVBounds（经 `CorrectPlaneBoundaries`/`CorrectSurfaceBoundaries` 缝收紧）`Load` 进曲面适配器，`IntTools_TopolTool` 就是矩形域（wire 不装入）；解析线裁剪 = `PutPointsOnLine` 把面边界穿过求交线的点投成分裂顶点 → `GeomInt_LineConstructor` 在顶点切分、逐段中点对两个矩形域分类（`AdjustPeriodic` 处理周期回绕）→ 每个有效段一条输出曲线（圆/椭圆跨 0 段拆 `[f,2π]+[0,l]`）；面内孔的精确修剪在 PaveFiller blocks 下游 | `IntTools_FaceFace.cxx` L395-546/MakeCurve L695-1846, `GeomInt_LineConstructor.cxx` L114-733, `BRepTools.cxx` L64-360, `IntAna_QuadQuadGeo.cxx` L1324-1344 |
+| **rcad-pro**（OCCT 1:1 移植，只读） | 同 OCCT：`Arc<Curve2d>` 按 edge 多行 representation，`BRep_CurveOnClosedSurface` 双 pcurve 行 | 同 OCCT：`brep_tools_uv_bounds` 1:1（`BndBox2d` + 周期展开 + B 样条闭合性采样验证） | 同 OCCT：`face_face.rs` 把校正后 UV 窗 `load_with_window` 进适配器；`face_make_curve.rs` 1:1 移植 LineConstructor（中点矩形分类 + 域参数钳位 + `parameter_out_of_boundary` 顶点微调）；注意 rcad 注明 FF 阶段 DS 分类器尚不可靠，域分类走 UV 矩形 | `rcad-brep/src/brep_adaptor/brep_adaptor_kernel.rs` L72-360, `rcad-algo/src/bop/int_tools/{face_face.rs,face_make_curve.rs}` |
+| **SolidCore** | 求交曲线自带双侧 pcurve（与 3D 曲线**同参数同节点向量**逐段三次样条，invariant 5）；精确闭式曲线先无 UV，随后由 3D 曲线向面**投影拟合**补齐（`cylinder_section.rs` 精确臂则直接生成） | UV 曲线被 invariant 6 钉在自己的面域内（跨缝处切开） | `face_intersect` 对每条交线对两个面分类，**保留在两面上都在面内/面上的区间**；区间再 imprint 成边；边界种子 = 一面自然边界曲线与另一面求交 | `docs/ssi.md` §4.2/§4.3/§4.6, invariant 5/6 |
+| **geop** | pcurve 挂在 **coedge** 上（radial-pair 拓扑，每面一份 UV 边界段；退化段 pcurve-only，无 3D 边） | `Face = { surface, outer, holes }`；域判定走 loop pcurves（精确有符号面积/采样多边形），不求矩形盒 | 求交 branch 在裸 NURBS 上行走，**面包含性由调用方裁决**（booleans 的 `face_contains`），分支端点 = 面内顶点 | `geop-core-topology/src/{coedge.rs,uv_loop.rs,face.rs}`, `geop-core-geometry/src/intersection/branch.rs` |
+| **Workpiece** | pcurve 挂在 **coedge** 上（Body→Lump→Shell→Face→Loop→Coedge→Edge，头部注释明示 "Coedge … carries the pcurve of that use"；锥顶/球极走 pcurve-only coedge） | 统一 NURBS 面，域 = pcurve 环 | 求交/追踪以 coedge 环为面域真值 | `core/src/world/topo/entity.rs`（文件头架构注释） |
+| **brepkit** | **(edge, face) 键控 pcurve 中央注册表**（拓扑侧表）——明示动机："avoids modifying the `OrientedEdge` struct (which is `Copy`) and follows a relational design" | Face 持 `FaceSurface`（解析五种/NURBS）+ wire 环 | 布尔的 face splitter 以 pcurve + 采样分类 | `crates/topology/src/pcurve.rs`（文件头）, `crates/topology/src/face.rs` |
+| **Fornjot** | 每个半边在其面上有一条 `Path<2>`（UV 内直线/圆，几何层按 (half-edge, surface) 缓存） | `Face = surface + Region(exterior cycle + hole cycles)` | 面域 = 环的包含性（绕向 + 分类） | `crates/fj/src/core/topology/objects/{face.rs,half_edge.rs}`, `crates/fj/src/core/geometry/{geometry.rs,path.rs}` |
+| **barocss**（TS 参照） | pcurve 挂 coedge（按 coedge 采样 UV 域，默认 9 点/段） | 采样框 | tolerant SSI 后按 coedge pcurve 分类 | `packages/…/tolerant-ssi-boolean.ts` L294-305 |
+| **vcad** | 无 pcurve 修剪模型（解析臂 + 网格 CSG 兜底；真实交线标记 unrepresentable） | — | — | `crates/vcad-kernel-booleans/src/ssi.rs` |
+
+### 行业收敛与关键观察
+1. **修剪数据全部是"每面一份的 UV 边界"**：五家真实 B-rep 内核（OCCT/rcad-pro 按 edge 多行 representation、geop/Workpiece/barocss 挂 coedge、brepkit (edge,face) 侧表、Fornjot 半边 Path<2>）没有任何一家在运行时纯凭 3D 几何反推面域——pcurve 是一等数据。其中 brepkit 的 **(edge,face) 键控侧表**形态明确服务于"保持 edge-use 结构 Copy/轻量"的约束，与 ocad-topo 现状同构。
+2. **求交阶段消费的是 UV 矩形，不是精确修剪域**：OCCT FF 明确把 UVBounds 矩形 Load 进适配器（TopolTool 不装 wire），面内孔的精确分类留给 PaveFiller blocks；SolidCore 的 face_intersect 也只做"区间是否在两面上"的分类。求交线裁剪的公认形态 = **边界穿越点分裂 + 区间中点（双侧）分类 + 每有效区间一条曲线**。
+3. **精确曲线的 UV 表示可以后补**：SolidCore 对精确闭式曲线先不带 UV，随后由 3D 曲线向面投影补 trim——投影是可接受的补数据手段（对解析载体是闭式逆，无拟合误差）。
+4. **参考的圆柱×锥解析臂只解同轴特例**（`IntAna_QuadQuadGeo(Cyl,Con)`：同轴 → 两圆；一般位 → `NoGeometricSolution` 回落行走层）。bug29807 参考输出的"过锥顶两支锥母线"来自**行走层按窗口裁剪无限交环**：无限环被圆柱面 v 窗 [5.5,10] 裁出近顶点两弧（实证：参考 `Tolerance Reached=0.000153`、两支各长 4.589、共享锥顶端点）。ocad 当前输出 [0,427] 全环未裁——同族 bug27079 同症。
+
+### ocad 路线决策
+- **选定路线（I4）**：
+  1. **面 UV 窗口按需推导**（Route C）：`face_uv_window` = 对面的 loop 边 3D 曲线向面载体投影采样求 bbox（解析载体闭式逆，样条载体采样投影），周期轴按参考 `AddUVBounds` 意图跨缝扩到自然域；无修剪数据（构造面）回落自然域。零拓扑改动。
+  2. **bopcurves 把两面窗口填进 `CarrierSurface.window`**（该字段与 `SurfacePort::window` 通路已存在，此前被 `window: None` 丢弃）。
+  3. **求交输出按双窗口裁剪**（参考 LineConstructor 意图）：对每条 SectionCurve 求其在两面上的 UV 参数路径（解析载体闭式逆；行走样条逐点），求"双侧同时在窗"的参数区间集合，每个区间一条输出曲线（解析曲线切弧、样条切子段）；窗口缺省（None）不裁，`intersect` 命令与既有钉测不受影响。
+  4. 后续片（pcurve 成为承重数据的布尔/pave 片）按 brepkit 形态补 **(edge, face) 键控 pcurve 侧表**（ocad-brep Body 层，brep 读取器已解析 Curve2ds 表与 edge 行，按支承面索引匹配即可填充），届时 `face_uv_window` 换数据源不改消费端。
+- **不选的路线与理由**：
+  - 不选本次即落 per-use pcurve 拓扑改动（geop/Workpiece 形态）：ocad-topo `EdgeUse` 是 `Copy`，改成挂 pcurve 波及 wire/boolean/healing 全线，超出 I4 语料目标；brepkit 侧表形态留作后续片。
+  - 不选"求交阶段做精确修剪域分类"：调研一致表明 FF 阶段只消费矩形，精确域属下游 blocks。
+- **对标与验证口径**：bug29807_i1001 计数门（NbCurv=2，双侧窗口裁出两弧）；`cargo xtask probe-intss` 扩面对 specimen（restore+explode+bopcurves 捕获 count/容差/端点）；随库单测钉窗口裁剪语义（窗口内两弧、窗口外全曲线不变、周期缝回绕）。
+
+> *路线已定稿（2026-12-14），精炼摘要与参考出处同步落入 `docs/tech-selection.md` §36。*
+

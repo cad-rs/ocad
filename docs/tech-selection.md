@@ -2388,3 +2388,54 @@ Parabola/Hyperbola 变体, 双曲按参考 `inter.Hyperbola(1/2)` 每支一条�
 Empty + 空报表行形) 新进失败集。剩余分诊: bug29807 族 24 案 (面窗口
 裁剪 + 参考内部逼近容差的 1% 门, 后者按 extcc 先例属参考噪声钉)、
 bug429 类参数化 pin、bug431/22720/20524 行走漏交、bug29673 面对缺口。
+
+## 36. 面窗口: UV 域推导与求交裁剪 (2026-12-14, lowalgos 求交线切片 I4)
+
+**路线决定 (rule 6 调研在先, 全量对照表见 docs/competitor-survey.md §3)**:
+五家真实 B-rep 内核 (参考按 edge 存多行 pcurve representation; geop/
+Workpiece/barocss 挂 coedge; brepkit (edge,face) 键控侧表 — 动机明示为
+保持 edge-use 结构 Copy; Fornjot 半边 Path<2>) 无一在运行时凭 3D 几何
+反推面域 — pcurve 是一等数据; 但**求交阶段消费的只是 UV 矩形** (参考
+FF 把 UVBounds 校正后 Load 进适配器, TopolTool 不装 wire, 面内孔留给
+PaveFiller blocks; SolidCore 同样只做双侧区间分类), 裁剪形态一致收敛为
+"边界穿越点分裂 + 区间中点双侧分类 + 每有效区间一条输出曲线"; 精确
+曲线的 UV 表示可后补 (SolidCore 由 3D 曲线向面投影)。
+
+**参考结构实证 (bug29807_i1001, DRAWEXE 直跑)**: 圆柱×锥一般位在参考
+解析臂只解同轴特例 (`IntAna_QuadQuadGeo(柱,锥)` 同轴 → 两圆, 一般位 →
+NoGeometricSolution 回落行走层), 两支"过锥顶锥母线"实为**无限交环被
+圆柱面 v 窗 [5.5,10] 裁出的两弧** (参考 Tolerance Reached=0.000153,
+两支各长 4.589, 共享锥顶端点; 我们输出 [0,427] 全环未裁 — 与 bug27079
+同症)。故修复主轴 = 窗口裁剪, 不需动行走层奇异点行为。
+
+**落地 (Route C, 零拓扑改动)**:
+- `face_uv_window`: 面 loop 边 3D 曲线向面载体投影采样求 bbox (解析
+  载体闭式逆, 样条载体采样投影), 周期轴跨缝按参考 AddUVBounds 意图扩
+  到自然域; 无修剪数据回落自然域。bopcurves 的 face_surface 闭包此前
+  丢窗 (`window: None`), 改填两面窗口。
+- 求交输出按双窗口裁剪 (LineConstructor 意图): 每条 SectionCurve 求双
+  面 UV 参数路径 (解析闭式逆; 行走样条逐点), 求"双侧同时在窗"的参数
+  区间集合, 每区间一条输出曲线; 窗口缺省不裁 — `intersect` 命令与既有
+  钉测不受影响。
+- 后续片 (布尔/pave) 按 brepkit 形态补 (edge,face) 键控 pcurve 侧表
+  (ocad-brep Body 层; brep 读取器已解析 Curve2ds 表与 edge 行, 按支承
+  面索引匹配即可填充), 届时 face_uv_window 换数据源不改消费端。
+
+**刻意偏离 (§36)**: 面窗口由投影推导而非读存储 pcurve — 与参考
+AddUVBounds 的数值等价性在解析载体上是精确的 (边落在面上, 闭式逆无
+拟合); 投影是 SolidCore 对精确曲线补 UV 的同款手段; 存储侧表的完整
+形态留给 pcurve 承重的后续片。checkreal Tolerance 的 1% 门仍是参考
+内部逼近容差噪声钉 (我们的精确曲线偏差 ~0, 参考的样条逼近 ~1.5e-4),
+按 extcc bug29858 先例处理。
+
+**单测**: 窗口内两弧 (bug29807 形态圆柱窗)、窗口缺省不裁 (既有解析钉
+不变)、周期缝回绕 (圆窗跨 0)、uv_on 五类解析闭式逆往返回钉、爆炸面
+窗口推导钉 (pcylinder 侧面 = 全转 × 高度带)。
+
+**语料实证 (2026-12-14)**: tally `28 passed, 64 failed` →
+`31 passed, 61 failed` — 新绿 bug29807_i1002/i3002 与 bug23948_1/2
+(bopcurves 族同享窗口裁剪); i1001 计数门转绿 (两弧端点对齐参考真值:
+锥顶共享端 z=5.5、顶面端 z=10.000, 径向差 ~2e-5 = 行走逼近自身量级)。
+族内剩余分诊: 15 案 checkreal 1% 门 (参考内部逼近容差噪声钉, extcc
+先例)、5 案上门 5.1e-5/8e-7 (需参考 TestDeflection 全量的行走逼近
+质量, 延后项)、i5002 命令链。
