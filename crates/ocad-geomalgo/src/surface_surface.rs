@@ -1771,4 +1771,34 @@ mod bug29673_probe {
         };
         assert_eq!(curves.len(), 1, "one generatrix, tangent to the plane");
     }
+
+    /// bug22720: a plane through the sphere's center - the great circle
+    /// (the corpus pair's own numbers).
+    #[test]
+    fn plane_through_the_center_yields_the_great_circle() {
+        let plane = Plane::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let sphere = ocad_geom::Sphere::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 0.0, 1.0),
+            nalgebra::Vector3::new(0.0, -1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let r = intersect_analytic(
+            &ocad_geom::AnalyticSurface::Plane(plane),
+            &ocad_geom::AnalyticSurface::Sphere(sphere),
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected the great circle, got {r:?}");
+        };
+        assert!(matches!(curves[0], SectionCurve::Circle(_)));
+    }
 }

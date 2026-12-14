@@ -883,7 +883,9 @@ pub fn intersect(session: &mut Session, args: &[String]) -> Result<String, Strin
             }
             Ok(names.join(" "))
         }
-        _ => Err("No intersections found!\n".to_string()),
+        // The reference answers an empty pair silently: nothing is stored,
+        // the script keeps running (the result name stays unset).
+        _ => Ok(String::new()),
     }
 }
 
@@ -988,8 +990,11 @@ mod tests {
                 window: None,
             },
         );
-        let err = intersect(&mut s, &["r".into(), "c1".into(), "c2".into()]).unwrap_err();
-        assert!(err.contains("No intersections found"));
+        // The reference contract: the empty pair is silent - the command
+        // succeeds, nothing is stored.
+        let out = intersect(&mut s, &["r".into(), "c1".into(), "c2".into()]).unwrap();
+        assert_eq!(out, "");
+        assert!(s.curve("r").is_none() && s.curve("r_1").is_none());
     }
 
     /// The perpendicular plane cut stores the exact circle under the

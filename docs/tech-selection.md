@@ -1977,8 +1977,10 @@ v 全正, 避免负 v 区参数化扭转破坏体积公式的 u 游走); 体积�
 DRAW 命令逐参对应 — `intersect result surf1 surf2 [tolerance]`; 单结果
 存裸名 `result`、多结果存 `result_1..n`; 命令**返回值 = 存储名列表**
 (语料 `set info [intersect ...]` 与 `[llength $info]` 断言依赖此约定);
-无结果时报参考同文 "No intersections found!"。同一份语料脚本在参考
-解释器与我们运行器上逐行为可比。
+空结果时参考**静默继续** (不存储、不打印、不中断脚本 — I4 片经
+DRAWEXE 直跑勘误: 此前误记为报 "No intersections found!", 该文本不在
+lowalgos/intss 任何语料脚本中出现; 2026-12-14 已对齐为静默空继续)。
+同一份语料脚本在参考解释器与我们运行器上逐行为可比。
 
 **引擎结构对应 (rule 7: 代码零参考名, 对应关系记此)**:
 - 隐式化层 `ocad-geomalgo/src/implicit.rs` ↔ 参考的二次曲面隐式机制
@@ -2447,3 +2449,11 @@ k = |cosα|/span 施硬门 `k > 1 → Empty`, 噪声落在 1 上方时把切触�
 k 钳到 1 (rest = 0, 双 sign 迭代给同一条线, 既有去重保一); k > 1+slack
 仍是顶点独点 (面陡于母线斜率, 数学上无母线在面内)。语料 bug29673 转绿
 (1 curve, Tolerance Reached=1.2e-13 ≤ 1e-7 门); tally `31 → 32 passed`。
+
+**空结果通道对齐 (I4 片续)**: intersect 空结果由 Err 改为静默 Ok
+(参考实跑证据: 平面×球切配与平行双平面在参考 DRAWEXE 中不打印、
+不抛错、脚本继续、结果名未设; lowalgos/intss 语料无一引用
+"No intersections found!" 文本)。语料 tally `32 → 36 passed, 60 →
+54 failed` — 新绿 bug22720/buc60623_3/bug22766/bug27950/bug28012/
+bug29807_i5002 (这些案只执行 intersect, 无断言, 参考下空结果即通过)。
+剩余行走漏交 (bug431/bug20524, 样条×样条真实漏交) 属行走层种子片。
