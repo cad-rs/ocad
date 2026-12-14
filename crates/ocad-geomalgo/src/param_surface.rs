@@ -357,6 +357,17 @@ pub fn march_imp_param(
         let Some(seed_point) = ps.point(seed[0], seed[1]).ok() else {
             continue;
         };
+        // A seed on a singular parametrization point (a pole: one surface
+        // derivative vanishes — the degenerate boundary collapses to a
+        // point) has no regular level-set tangent; skip it (the pole line
+        // would otherwise spawn a degenerate walk that crawls along the
+        // collapsed boundary).
+        if let Ok((su, sv)) = ps.derivatives(seed[0], seed[1]) {
+            let scale = extent.max(1.0e-12);
+            if su.norm() <= 1.0e-12 * scale || sv.norm() <= 1.0e-12 * scale {
+                continue;
+            }
+        }
         if line_hit(&lines, &boxes, seed_point, wu.max(wv) * 2.0e-3) {
             continue;
         }
@@ -463,6 +474,9 @@ pub fn march_imp_param(
             // previous point ten times over is a rest, not a branch.
             let mut confused_cycles = 0i32;
             let mut uv = *seed;
+            // Continuous parameter offset from the seed (unfolded): the
+            // closure test's coordinates.
+            let mut rel = [0.0f64, 0.0f64];
             let mut last_p = seed_point;
             let mut status_prev = Deflect::Ok;
             let mut nb_division = 0i32;
@@ -635,11 +649,42 @@ pub fn march_imp_param(
                 } else {
                     step = step.min(grow(du, dv));
                 }
-                // Closed-loop detection: the walk re-approaches its seed.
-                if sink.len() > 8 && (p - seed_point).norm() < fleche * 2.0 {
-                    closed = true;
-                    sink.push(p);
-                    break;
+                // Closed-loop detection (the reference's TestArretPassage):
+                // the step segment crosses the walk's own seed in the
+                // parameter plane — (seed - prev) . (seed - cand) < 0 (the
+                // reference's Dup*UV1mUtest + Dvp*UV2mVtest < 0), or the
+                // candidate lands within the parameter tolerances of the
+                // seed. The relative coordinates accumulate the continuous
+                // increments `du`/`dv` (the folded step deltas), so a
+                // periodic axis wraps without the sign flip a per-point
+                // modular fold would fake at the half period. The old 3D
+                // proximity test (dist < 2 fleche after 8 points) mis-fired
+                // on every slow walk.
+                if sink.len() > 8 {
+                    let rel_cur = [rel[0] + du, rel[1] + dv];
+                    // The seed's lattice copies (periodic axes wrap by the
+                    // period): pick the copy nearest the step's end so the
+                    // segment is tested against the right datum.
+                    let k0 = ps
+                        .u_period()
+                        .map(|per| (rel_cur[0] / per).round())
+                        .unwrap_or(0.0);
+                    let k1 = ps
+                        .v_period()
+                        .map(|per| (rel_cur[1] / per).round())
+                        .unwrap_or(0.0);
+                    let p0 = ps.u_period().unwrap_or(0.0);
+                    let p1 = ps.v_period().unwrap_or(0.0);
+                    let (du_prev, dv_prev) = (rel[0] - k0 * p0, rel[1] - k1 * p1);
+                    let (du_cur, dv_cur) = (rel_cur[0] - k0 * p0, rel_cur[1] - k1 * p1);
+                    let (tolu, tolv) = resolutions(&uv);
+                    if du_prev * du_cur + dv_prev * dv_cur < 0.0
+                        || (du_cur.abs() < tolu && dv_cur.abs() < tolv)
+                    {
+                        closed = true;
+                        sink.push(p);
+                        break;
+                    }
                 }
                 sink.push(p);
                 if cadre_u || cadre_v {
@@ -649,6 +694,8 @@ pub fn march_imp_param(
                     break;
                 }
                 uv = cand;
+                rel[0] += du;
+                rel[1] += dv;
                 prev_d2d = cur_d2d;
                 prev_d3d = cur_d3d;
                 last_p = p;
@@ -685,17 +732,6 @@ pub fn march_imp_param(
             {
                 line.push(*p);
             }
-        }
-        let step_close = wu.max(wv) * 2.0e-3;
-        let mut close_at = None;
-        for k in 8..line.len() {
-            if (line[k] - line[0]).norm() < step_close {
-                close_at = Some(k);
-                break;
-            }
-        }
-        if let Some(k) = close_at {
-            line.truncate(k + 1);
         }
         if polyline_to_spline(&line).is_some() {
             boxes.push(polyline_bbox(&line));
@@ -1492,9 +1528,6 @@ pub fn march_param_pair(
             if step_budget == 0 {
                 break;
             }
-            if step_budget == 0 {
-                break;
-            }
             let sink = if direction > 0.0 {
                 &mut forward
             } else {
@@ -1514,8 +1547,6 @@ pub fn march_param_pair(
             // The state at the last committed point: the tangent (3D + the
             // per-surface uv velocity pairs) the deflection gates compare
             // against. Retries never advance it.
-            let mut last_t3 = None::<Vector3<f64>>;
-            let mut last_kernel = None::<[f64; 4]>;
             let mut prev_pt = pa;
             let mut ok_streak = 0usize;
             let mut confondu = 0usize;
@@ -1616,11 +1647,40 @@ pub fn march_param_pair(
                     }
                     continue;
                 }
+                let dpar = [
+                    cand[0] - x_prev[0],
+                    cand[1] - x_prev[1],
+                    cand[2] - x_prev[2],
+                    cand[3] - x_prev[3],
+                ];
                 // The leap guard: a correction landing far from its
                 // prediction jumped to another intersection branch.
-                let Some((pa_now, _, _)) = joint.eval(&cand) else {
+                let Some((pa_now, _, d_cand)) = joint.eval(&cand) else {
                     break;
                 };
+                // The candidate point's tangents (the reference's
+                // TgCourante / DirectionOnS1/S2): the 3D unit tangent and
+                // the 4D kernel, both at `cand`.
+                let n1_cand = d_cand[0].cross(&d_cand[1]);
+                let n2_cand = d_cand[2].cross(&d_cand[3]);
+                let mut tangent_cand = n1_cand.cross(&n2_cand);
+                if tangent_cand.norm_squared() <= 1.0e-30 {
+                    break;
+                }
+                tangent_cand.normalize_mut();
+                let mut kern_cand = kernel_tangent(&[d_cand[0], d_cand[1], -d_cand[2], -d_cand[3]]);
+                let kdot_cand: f64 = kern_cand.iter().zip(&dpar).map(|(a, b)| a * b).sum();
+                if kdot_cand < 0.0 {
+                    for v in &mut kern_cand {
+                        *v = -*v;
+                    }
+                }
+                let kn_cand = kern_cand.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if kn_cand > 1.0e-30 {
+                    for v in &mut kern_cand {
+                        *v /= kn_cand;
+                    }
+                }
                 let intended = (pa_pred - prev_pt).norm();
                 if (pa_now - pa_pred).norm() > 2.0 * intended.max(1.0e-12) {
                     for p in &mut pasuv {
@@ -1646,23 +1706,22 @@ pub fn march_param_pair(
                 // TestDeflection). The per-parameter resolutions: the
                 // parameter delta that moves the 3D point by the walk
                 // tolerance.
-                let dpar = [
-                    cand[0] - x_prev[0],
-                    cand[1] - x_prev[1],
-                    cand[2] - x_prev[2],
-                    cand[3] - x_prev[3],
-                ];
                 for k in 0..4 {
                     let speed = [d[0], d[1], d[2], d[3]][k].norm();
                     step_reso[k] = tol / speed.max(1.0e-30);
                 }
                 let chord = (pa_now - prev_pt).norm();
-                // The inflexion gate: the 3D tangent flipped. A cooldown
-                // keeps the halving from oscillating (the reference's
-                // STATIC_PRECEDENT_INFLEXION).
+                // The inflexion gate: the 3D tangent flipped between the
+                // previous and the candidate point (the reference's
+                // TgCourante.Dot(previousd) < 0). A cooldown keeps the
+                // halving from oscillating (STATIC_PRECEDENT_INFLEXION).
+                let mut skip_tests = false;
                 if inflexion_cooldown > 0 {
                     inflexion_cooldown -= 1;
-                } else if last_t3.is_some_and(|t| t.dot(&tangent) < 0.0) {
+                    // The reference returns OK for the cooldown calls: the
+                    // point is accepted without the remaining tests.
+                    skip_tests = true;
+                } else if tangent.dot(&tangent_cand) < 0.0 {
                     for p in &mut pasuv {
                         *p *= 0.5;
                     }
@@ -1683,7 +1742,7 @@ pub fn march_param_pair(
                     if confondu > 5 {
                         break;
                     }
-                } else {
+                } else if !skip_tests {
                     confondu = 0;
                     // A step whose every parameter moved under its own
                     // resolution retraced into the walk (the reference's
@@ -1691,12 +1750,17 @@ pub fn march_param_pair(
                     if (0..4).all(|k| dpar[k].abs() < step_reso[k]) {
                         break;
                     }
-                    // The 2D gates: the displacement keeps the walk
-                    // direction (the cosine gate against the tangent at
-                    // the previous point) and the uv tangent does not turn
-                    // past a right angle (tangent at the previous point vs
-                    // tangent now).
-                    const COS_REF_2D: f64 = 0.9396926207859084; // cos(20 deg)
+                    // The 2D gates (the reference's TestDeflection): the
+                    // displacement keeps the walk direction against the
+                    // tangent at the previous point AND the tangent at the
+                    // candidate, and the 2D tangents do not turn past a
+                    // right angle (scaled by the resolution coefficient
+                    // tolCoeff = exp(min(sqrt(ResoUV/Duv)*tolArea, 7)) —
+                    // small steps get a looser gate).
+                    const COS_REF_2D: f64 = 0.9396926207859084; // cos(pi/9)
+                    const ANG_REF_2D: f64 = std::f64::consts::FRAC_PI_2;
+                    const D_MAX: f64 = 7.0;
+                    const TOL_AREA: f64 = 100.0;
                     let mut kern = kernel_tangent(&[d[0], d[1], -d[2], -d[3]]);
                     let kdot: f64 = kern.iter().zip(&dpar).map(|(a, b)| a * b).sum();
                     if kdot < 0.0 {
@@ -1717,31 +1781,46 @@ pub fn march_param_pair(
                         if duv <= 1.0e-300 {
                             continue;
                         }
-                        if let Some(pv) = last_kernel {
-                            let (tu, tv) = (pv[2 * s], pv[2 * s + 1]);
+                        let reso_uv = step_reso[2 * s] * step_reso[2 * s]
+                            + step_reso[2 * s + 1] * step_reso[2 * s + 1];
+                        let d1 = if duv > 1.0e-14 {
+                            ((reso_uv / duv).abs().sqrt() * TOL_AREA).min(D_MAX)
+                        } else {
+                            D_MAX
+                        };
+                        let tol_coeff = d1.exp();
+                        let cos_ref = COS_REF_2D / tol_coeff;
+                        let ang_ref = ANG_REF_2D * tol_coeff;
+                        let prev_dir = {
+                            let (tu, tv) = (kern[2 * s], kern[2 * s + 1]);
                             let tl = (tu * tu + tv * tv).sqrt();
-                            if tl > 1.0e-30 {
-                                let cosi = (du * tu + dv * tv) / tl;
-                                if cosi * cosi < COS_REF_2D * COS_REF_2D * duv {
-                                    rejected = true;
-                                    break;
-                                }
+                            (tl > 1.0e-30).then_some((tu / tl, tv / tl))
+                        };
+                        let cur_dir = {
+                            let (tu, tv) = (kern_cand[2 * s], kern_cand[2 * s + 1]);
+                            let tl = (tu * tu + tv * tv).sqrt();
+                            (tl > 1.0e-30).then_some((tu / tl, tv / tl))
+                        };
+                        if let Some((px, py)) = prev_dir {
+                            let cosi = du * px + dv * py;
+                            if cosi * cosi < cos_ref * duv {
+                                rejected = true;
+                                break;
                             }
                         }
-                        if let Some(pv) = last_kernel {
-                            let a = (pv[2 * s], pv[2 * s + 1]);
-                            let b = (kern[2 * s], kern[2 * s + 1]);
-                            let (al, bl) = (
-                                (a.0 * a.0 + a.1 * a.1).sqrt(),
-                                (b.0 * b.0 + b.1 * b.1).sqrt(),
-                            );
-                            if al > 1.0e-30 && bl > 1.0e-30 {
-                                let cross = a.0 * b.1 - a.1 * b.0;
-                                let dot = a.0 * b.0 + a.1 * b.1;
-                                if cross.atan2(dot).abs() > std::f64::consts::FRAC_PI_2 {
-                                    rejected = true;
-                                    break;
-                                }
+                        if let Some((cx, cy)) = cur_dir {
+                            let cosi = du * cx + dv * cy;
+                            if cosi * cosi < cos_ref * duv {
+                                rejected = true;
+                                break;
+                            }
+                        }
+                        if let (Some((px, py)), Some((cx, cy))) = (prev_dir, cur_dir) {
+                            let cross = px * cy - py * cx;
+                            let dot = px * cx + py * cy;
+                            if cross.atan2(dot).abs() > ang_ref {
+                                rejected = true;
+                                break;
                             }
                         }
                     }
@@ -1754,12 +1833,10 @@ pub fn march_param_pair(
                         }
                         continue;
                     }
-                    // The sagitta band: the chord's deflection against the
-                    // budget [fleche/2, fleche] (the reference's
-                    // FlecheCourante).
-                    let fleche_courante = last_t3
-                        .map(|t| (t - tangent).norm() * chord / 8.0)
-                        .unwrap_or(0.0);
+                    // The sagitta band (the reference's FlecheCourante):
+                    // |previousd - TgCourante| * chord / 8 against the
+                    // budget [fleche/2, fleche].
+                    let fleche_courante = (tangent - tangent_cand).norm() * chord / 8.0;
                     if fleche_courante > fleche {
                         let ratio = fleche / fleche_courante;
                         for p in &mut pasuv {
@@ -1807,21 +1884,6 @@ pub fn march_param_pair(
                     }
                 }
                 x = cand;
-                last_t3 = Some(tangent);
-                let mut kern_commit = kernel_tangent(&[d[0], d[1], -d[2], -d[3]]);
-                let kdot: f64 = kern_commit.iter().zip(&dpar).map(|(a, b)| a * b).sum();
-                if kdot < 0.0 {
-                    for v in &mut kern_commit {
-                        *v = -*v;
-                    }
-                }
-                let kn = kern_commit.iter().map(|v| v * v).sum::<f64>().sqrt();
-                if kn > 1.0e-30 {
-                    for v in &mut kern_commit {
-                        *v /= kn;
-                    }
-                }
-                last_kernel = Some(kern_commit);
                 for k in 0..4 {
                     walk_lo[k] = walk_lo[k].min(cand[k]);
                     walk_hi[k] = walk_hi[k].max(cand[k]);

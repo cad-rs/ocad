@@ -2624,3 +2624,58 @@ checkoverlapedges(3); bug27227 (tcopy 链) 与 maxtolerance 案 skip→failed
 (内容检查属后续)。剩余 census: bfillds 10 (General Fuse 管线切片)、
 settolerance (模糊容差语义)、pcurve、clknots、binrestore、bopargcheck、
 QACheckBends、OCC20766、Error 各 1。
+
+## 40. 行走门限对齐、级联闭合判据与平面-环面解析臂 (2026-12-15, intss 延续片)
+
+**行走门控与参考 TestDeflection 的对齐 (march_param_pair)**: 门限的切向和
+阈值都换了新读法 (出处: IntWalk_PWalking 与 IWalking 源码):
+- 门限比较的两条切向必须是「上一提交点」与「候选点」各自现算的切向
+  (TgCourante / DirectionOnS1/S2 形态): 3D 转角门 |T_prev−T_cand|、
+  2D 余弦门 (dpar 对 prev / cur 的 UV 切向)、2D 转角门 (prev vs cur),
+  挠度带 FlecheCourante 也用 |T_prev−T_cand|·chord/8。旧实现把切向存成
+  跨步陈旧缓存, 在 UV 切向急转 (v 极值附近) 处门限永不通过 → 步预算
+  反复折半塌到分辨率, 行走提前终止 (26509 分裂的根因之一)。
+- **tolCoeff 分辨率调制** (参考同式): d1 = min(√(ResoUV/Duv)·tolArea,
+  7), tolCoeff = exp(d1), CosRef = COS_REF_2D / tolCoeff,
+  AngRef = π/2 · tolCoeff, 判定 `cosi² < CosRef·duv`。小步 (Duv 相对
+  分辨率小) 门限放宽近零, 大步收紧至 cos20°; 旧实现用固定 cos²20° 门,
+  在转角处一直拒绝。
+- 拐点冷却 (STATIC_PRECEDENT_INFLEXION): 冷却期内直接接受下一步并跳过
+  其余门限 (参考的 return OK 语义)。
+- 结果: 26509 六案 bopcurves 计数 1/1/2/2/1/1 对参考 3/1/2/2/2/1
+  (case2/3/4/6 精确一致; case1/case5 的差额是参考在参数缝处的碎片产物,
+  见下), 长度进入 1% 门。
+
+**spline 重采样与测量口径**: polyline_to_spline 的弦长重采样 64 → 256
+(大环 1880 长的曲线 64 点插值切角掉 0.3% 长度); wire-only lprops 回落
+的 32 弦和 → 512 段 Simpson 速度积分 (与 length 命令同口径, 0.7% 误差
+来源)。两处合计令 26509 各案 checkprops 的 1% 长度门通过。
+
+**march_imp_param 闭环与截断** (二层级同款病因):
+- 闭环判据从「3D 回到种子附近 2·fleche」换成 TestArretPassage 的穿越
+  判据: 步段穿越种子在参数面的位置 ((seed−prev)·(seed−cand)<0) 或候选
+  落入种子的参数分辨率容差。按周期轴用「种子格点副本」定基准 (rel_prev/
+  rel_cur 减 k·period, k 由 rel_cur 取最近格点), 避免半周期处的伪穿越和
+  绕周期后的永不闭合两类误判。旧判据在慢走 (小步) 上 8 点即误触发
+  (bug27079 因此碎成 65 片; bug30703 44 片, 现实为 2 片)。
+- 删掉 line 装配后的 close_at 截断 (近首点 2e-3·窗宽的提前截断): 尾部
+  步长塌缩时相邻点落在阈值内, 把整条线截成 9 点 (bug30703 慢+碎根因)。
+- **极点种子跳过**: 参数化奇异点 (某一向偏导≈0, 如旋转面两极的退化
+  边界) 上的种子没有正规等值线切向; 直接跳过 (否则沿塌缩边界空转
+  千步). bug26576_4 (平面×半圆回转面) 从 90s+ 挂死变 2 曲线 0.1s。
+
+**平面-环面解析臂** (参考 IntAna_QuadQuadGeo(pln,torus) 形态, 出处只记
+本节): 只解两支共轴特例 — 平面⊥环轴 (|dist|≤r_min: 圆 R±√(r_min²−d²),
+相切单圆, 越过空) 与过环心的含轴平面 (两支半径 r_min 的管圆, 圆心
+环心±R_maj·(轴×法)); 其余位形回落行走层。bug23177_1/2 转绿 (结果类型
+Circle + 参数界 2π 断言通过)。
+
+**语料实证**: tally `43 passed, 63 failed, 105 skipped` →
+**45 passed, 61 failed, 105 skipped (command=18)** — 净增 2
+(bug23177_1/2), 无回归; bug27079 从 65 碎片变 2 主弧 (+ 1 微小残弧),
+长度 6.62 vs 6.887 (3.8%, 待曲率带步控再收); bug30703 从 44 片/8.4s
+变 2 片/3.9s。
+
+**探针**: probe-intss 链 specimen 增逐曲线 facts (whatis/bounds/起终点/
+中点/length), 用于比对参考分片形态 (26509 case1 = 1 全环 + 2 条 3.3e-6
+微弧, case3 = 两段 940.96, case5 = 1375.93+505.99)。

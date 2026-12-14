@@ -214,6 +214,21 @@ foreach k {1 2 3 4 5 6} {
   }
   puts "TRUTH:$tag.nb:$nbcurv"
   puts "TRUTH:$tag.toler:$toler"
+  for {set i 1} {$i <= $nbcurv} {incr i} {
+    if {[catch {
+      bounds c_$i u1 u2
+      set a [dval u1]; set b [dval u2]
+      cvalue c_$i $a ax ay az
+      cvalue c_$i $b bx by bz
+      set rr [bounds c_$i uu1 uu2]
+      set w [string map {\n " "} [whatis c_$i]]
+      set lm [string map {\n " "} [length c_$i 1e-4]]
+      cvalue c_$i [expr {0.5*($a+$b)}] mx my mz
+      puts "TRUTH:$tag.c$i:$w|bounds=[dval uu1] [dval uu2]|start=[dval ax] [dval ay] [dval az]|end=[dval bx] [dval by] [dval bz]|mid=[dval mx] [dval my] [dval mz]|len=$lm"
+    } msg]} {
+      puts "TRUTH:$tag.c$i:err $msg"
+    }
+  }
   if {[catch {bsection result p1_2 p2_1} msg]} {
     puts "TRUTH:$tag.bsection:failed: $msg"
     continue

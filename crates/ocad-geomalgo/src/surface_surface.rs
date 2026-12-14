@@ -101,6 +101,11 @@ pub fn intersect_analytic(
         (AnalyticSurface::Sphere(s), AnalyticSurface::Plane(p)) => Ok(plane_sphere(p, s, t)),
         (AnalyticSurface::Plane(p), AnalyticSurface::Cone(c)) => Ok(plane_cone(p, c, t)),
         (AnalyticSurface::Cone(c), AnalyticSurface::Plane(p)) => Ok(plane_cone(p, c, t)),
+        (AnalyticSurface::Plane(p), AnalyticSurface::Torus(tr))
+        | (AnalyticSurface::Torus(tr), AnalyticSurface::Plane(p)) => match plane_torus(p, tr, t) {
+            Some(result) => Ok(result),
+            None => march_pair(a, b, t),
+        },
         (AnalyticSurface::Cylinder(c1), AnalyticSurface::Cylinder(c2)) => {
             let parallel = c1.axis().cross(&c2.axis()).norm() < t.angular;
             if parallel {
@@ -566,8 +571,10 @@ pub(crate) fn polyline_to_spline(points: &[Point3<f64>]) -> Option<SectionCurve>
         return None;
     }
     // Chord-length samples over the marched polyline, resampled to a
-    // fixed count so the splines stay bounded.
-    let resample = 64.min(points.len());
+    // bounded count: dense enough that the interpolating cubic tracks
+    // the walked polyline's length and curvature (the 64-sample cap cut
+    // corners on long loops: 0.3% length loss on a 1880-long curve).
+    let resample = 256.min(points.len());
     let mut lengths = Vec::with_capacity(points.len());
     let mut total = 0.0;
     let mut prev = points[0];
@@ -826,6 +833,74 @@ fn plane_sphere(pl: &Plane, s: &ocad_geom::Sphere, t: &Tolerances) -> SurfacePai
         Ok(circle) => SurfacePairResult::Curves(vec![SectionCurve::Circle(circle)]),
         Err(_) => SurfacePairResult::Empty,
     }
+}
+
+/// Plane-torus: the reference analytic solver's two coaxial arms —
+/// the plane perpendicular to the torus axis (one circle on the tangent
+/// ring, two when the cut crosses the tube, empty outside), and the
+/// plane containing the axis through the torus center (two circles of
+/// the tube radius). Any other arrangement falls through to marching
+/// (`None`).
+fn plane_torus(pl: &Plane, tor: &ocad_geom::Torus, t: &Tolerances) -> Option<SurfacePairResult> {
+    // The reference solver's radial-delta tolerance.
+    const EPS_DELTA_RADIUS: f64 = 1.0e-13;
+    let r_min = tor.minor_radius();
+    let r_maj = tor.major_radius();
+    if r_min >= r_maj {
+        return None;
+    }
+    let n = pl.normal();
+    let axis = tor.z_dir();
+    let parallel = axis.cross(&n).norm() <= t.angular;
+    if parallel {
+        // Plane perpendicular to the torus axis: signed distance of the
+        // center to the plane; circles at R_maj +/- sqrt(r_min^2 - d^2).
+        let dist = (tor.center() - pl.origin()).dot(&n);
+        let dr = dist.abs() - r_min;
+        if dr > EPS_DELTA_RADIUS {
+            return Some(SurfacePairResult::Empty);
+        }
+        let dist = if dr.abs() < EPS_DELTA_RADIUS {
+            if dist < 0.0 { -r_min } else { r_min }
+        } else {
+            dist
+        };
+        let center = tor.center() - n * dist;
+        let dt = (r_min * r_min - dist * dist).abs().sqrt();
+        let (x_dir, y_dir) = in_plane_frame(n);
+        let mut curves = Vec::new();
+        for radius in [r_maj + dt, r_maj - dt] {
+            if curves.is_empty() || (dr < -EPS_DELTA_RADIUS && dt > t.linear) {
+                if let Ok(circle) = Circle3::try_new(center, x_dir, y_dir, radius) {
+                    curves.push(SectionCurve::Circle(circle));
+                }
+                if dr.abs() < EPS_DELTA_RADIUS {
+                    break;
+                }
+            }
+        }
+        return Some(SurfacePairResult::Curves(curves));
+    }
+    let normal = !parallel && axis.dot(&n).abs() <= t.angular;
+    if !normal {
+        return None;
+    }
+    // Plane containing the axis direction: only the plane through the
+    // torus center gives analytic circles (two tubes).
+    let dist = (tor.center() - pl.origin()).dot(&n).abs();
+    if dist > 1.0e-14 {
+        return None;
+    }
+    let a_dir = axis.cross(&n).normalize();
+    let (x_dir, y_dir) = in_plane_frame(n);
+    let mut curves = Vec::new();
+    for side in [1.0, -1.0] {
+        let center = tor.center() + a_dir * (r_maj * side);
+        if let Ok(circle) = Circle3::try_new(center, x_dir, y_dir, r_min) {
+            curves.push(SectionCurve::Circle(circle));
+        }
+    }
+    Some(SurfacePairResult::Curves(curves))
 }
 
 /// Plane-plane: transversal pairs give the exact line
@@ -1439,6 +1514,77 @@ mod march_tests {
             let p = spline.point(t).unwrap();
             assert!(ia.value(p).abs() < 1e-6, "plane residual {}", ia.value(p));
             assert!(ib.value(p).abs() < 5e-6, "sphere residual {}", ib.value(p));
+        }
+    }
+
+    /// The plane-torus analytic arm (the reference's coaxial cases): a
+    /// cut perpendicular to the axis gives the exact circles R ± sqrt(r² -
+    /// d²); the tangent plane gives one circle; a miss is empty; the
+    /// plane containing the axis through the center gives the two tube
+    /// circles of radius r.
+    #[test]
+    fn plane_torus_analytic_arm() {
+        let torus = AnalyticSurface::Torus(
+            ocad_geom::Torus::try_new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                Vector3::new(0.0, 0.0, 1.0),
+                100.0,
+                10.0,
+            )
+            .unwrap(),
+        );
+        // A cut 5 above the center: radii 100 +/- sqrt(100 - 25).
+        let pl = plane([0.0, 0.0, 5.0], Vector3::new(0.0, 0.0, 1.0));
+        let r = intersect_analytic(&pl, &torus, &tols()).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves, got {r:?}");
+        };
+        assert_eq!(curves.len(), 2);
+        let h = 75.0f64.sqrt();
+        for (curve, want) in curves.iter().zip([100.0 + h, 100.0 - h]) {
+            let SectionCurve::Circle(circle) = curve else {
+                panic!("analytic circle expected, got {curve:?}");
+            };
+            assert!((circle.radius() - want).abs() < 1e-9, "radius {want}");
+            assert!((circle.center().z - 5.0).abs() < 1e-12);
+            assert!(circle.normal().z.abs() > 1.0 - 1e-12);
+        }
+        // Tangent at the very top: one circle of the major radius.
+        let top = plane([0.0, 0.0, 10.0], Vector3::new(0.0, 0.0, 1.0));
+        let r = intersect_analytic(&top, &torus, &tols()).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves, got {r:?}");
+        };
+        assert_eq!(curves.len(), 1);
+        let SectionCurve::Circle(circle) = &curves[0] else {
+            panic!("tangent circle expected, got {:?}", curves[0]);
+        };
+        assert!((circle.radius() - 100.0).abs() < 1e-9);
+        assert!((circle.center().z - 10.0).abs() < 1e-12);
+        // A miss: empty.
+        let miss = plane([0.0, 0.0, 11.0], Vector3::new(0.0, 0.0, 1.0));
+        assert!(matches!(
+            intersect_analytic(&miss, &torus, &tols()).unwrap(),
+            SurfacePairResult::Empty
+        ));
+        // The axial plane through the center: two tube circles of radius 10
+        // at (0, 0, +/-100) in the plane y = 0.
+        let axial = plane([0.0, 0.0, 0.0], Vector3::new(0.0, 1.0, 0.0));
+        let r = intersect_analytic(&axial, &torus, &tols()).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves, got {r:?}");
+        };
+        assert_eq!(curves.len(), 2);
+        for curve in &curves {
+            let SectionCurve::Circle(circle) = curve else {
+                panic!("tube circle expected, got {curve:?}");
+            };
+            assert!((circle.radius() - 10.0).abs() < 1e-9);
+            assert!((circle.center().x.abs() - 100.0).abs() < 1e-9);
+            assert!(circle.center().y.abs() < 1e-9 && circle.center().z.abs() < 1e-9);
+            assert!(circle.normal().y.abs() > 1.0 - 1e-12);
         }
     }
 
