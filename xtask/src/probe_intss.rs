@@ -29,7 +29,7 @@ struct Specimen {
     surfaces: (&'static str, &'static str),
 }
 
-const SPECIMENS: [Specimen; 10] = [
+const SPECIMENS: [Specimen; 13] = [
     Specimen {
         name: "bug139",
         a: "OCC139-1.draw",
@@ -109,6 +109,30 @@ const SPECIMENS: [Specimen; 10] = [
         tol: Some("1e-7"),
         prefix: "cylinder c1 1031.3339148728076 -113.25868616662650 56.152387686082520 -0.86602540378443815 0.50000000000000089 0.0 -0.50000000000000089 -0.86602540378443815 0.0 76.499999999999986\ncylinder c2 1017.0706583606553 -103.24955863669388 56.152387686082548 0.86602540378443915 -0.49999999999999933 0.0 0.49999999999999933 0.86602540378443915 0.0 76.499999999999986\n",
         surfaces: ("c1", "c2"),
+    },
+    Specimen {
+        name: "bug20524",
+        a: "OCC20524-surf1.draw",
+        b: "OCC20524-surf2.draw",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
+    },
+    Specimen {
+        name: "bug27079",
+        a: "bug27079_s1.draw",
+        b: "bug27079_s2.draw",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
+    },
+    Specimen {
+        name: "bug429",
+        a: "OCC429a.draw",
+        b: "OCC429b.draw",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
     },
 ];
 
