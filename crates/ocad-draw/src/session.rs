@@ -211,6 +211,12 @@ pub struct Session {
     /// its build step),
     /// `bopcommon`/`bopfuse`/`bopcut`/`boptuc` consume it.
     pub bop_pair: Option<(String, String)>,
+    /// The cumulative BOP object/tool lists (`baddobjects`/`baddtools`
+    /// append, `bclearobjects`/`bcleartools` drop). Names resolve at
+    /// consumption time; a missing name is the reference's null-shape
+    /// entry.
+    pub bop_objects: Vec<String>,
+    pub bop_tools: Vec<String>,
 }
 
 impl Session {
@@ -237,6 +243,8 @@ impl Session {
             aliases: HashMap::new(),
             out: String::new(),
             bop_pair: None,
+            bop_objects: Vec::new(),
+            bop_tools: Vec::new(),
         }
     }
 

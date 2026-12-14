@@ -123,22 +123,30 @@ fn clipped_windows(a: &dyn ParamSurface, b: &dyn ParamSurface, box_: &WorkBox) -
 use crate::surface_surface::ImplicitOf as ImplicitView;
 
 /// The level-set function value and UV gradient at `(u, v)`.
-fn level(
-    view: &ImplicitView<'_>,
-    ps: &dyn ParamSurface,
-    u: f64,
-    v: f64,
-) -> Option<(f64, f64, f64)> {
+/// The level-set sample: the implicit value, its gradient dot the two
+/// surface derivatives, the derivatives themselves, and the implicit
+/// gradient.
+type LevelSample = (
+    f64,
+    f64,
+    f64,
+    Vector3<f64>,
+    Vector3<f64>,
+    nalgebra::Vector3<f64>,
+);
+
+fn level(view: &ImplicitView<'_>, ps: &dyn ParamSurface, u: f64, v: f64) -> Option<LevelSample> {
     let p = ps.point(u, v).ok()?;
     let f = view.value(p);
     let grad = view.gradient(p);
     let (du, dv) = ps.derivatives(u, v).ok()?;
-    Some((f, grad.dot(&du), grad.dot(&dv)))
+    Some((f, grad.dot(&du), grad.dot(&dv), du, dv, grad))
 }
 
 /// One minimum-norm Newton correction of `(u, v)` onto the level set,
-/// clamped to the window: `Δ = −Jᵀ(JJᵀ)⁻¹F`, the pseudo-inverse step the
-/// underdetermined level set needs.
+/// clamped to the window (periodic axes fold across the seam instead):
+/// `Δ = −Jᵀ(JJᵀ)⁻¹F`, the pseudo-inverse step the underdetermined level
+/// set needs.
 fn level_correct(
     view: &ImplicitView<'_>,
     ps: &dyn ParamSurface,
@@ -146,8 +154,26 @@ fn level_correct(
     win: &Window,
     tol: f64,
 ) -> bool {
+    let fold = |axis: usize, x: &mut [f64; 2]| {
+        let (period, (lo, hi)) = match axis {
+            0 => (ps.u_period(), win.0),
+            _ => (ps.v_period(), win.1),
+        };
+        let Some(p) = period else {
+            return;
+        };
+        // The walking windows are widened by one period per side, so the
+        // natural window is the widened one shrunk back.
+        let (nat_lo, nat_hi) = (lo + p, hi - p);
+        while x[axis] >= nat_hi {
+            x[axis] -= p;
+        }
+        while x[axis] < nat_lo {
+            x[axis] += p;
+        }
+    };
     for _ in 0..16 {
-        let Some((f, gu, gv)) = level(view, ps, uv[0], uv[1]) else {
+        let Some((f, gu, gv, ..)) = level(view, ps, uv[0], uv[1]) else {
             return false;
         };
         if f.abs() <= tol {
@@ -159,10 +185,12 @@ fn level_correct(
         }
         uv[0] -= f * gu / denom;
         uv[1] -= f * gv / denom;
+        fold(0, uv);
+        fold(1, uv);
         uv[0] = uv[0].clamp(win.0.0, win.0.1);
         uv[1] = uv[1].clamp(win.1.0, win.1.1);
     }
-    level(view, ps, uv[0], uv[1]).is_some_and(|(f, _, _)| f.abs() <= tol)
+    level(view, ps, uv[0], uv[1]).is_some_and(|(f, ..)| f.abs() <= tol)
 }
 
 /// Bisection along a parameter-space segment between two level samples.
@@ -172,13 +200,13 @@ fn bisect_uv(
     a: [f64; 2],
     b: [f64; 2],
 ) -> Option<[f64; 2]> {
-    let (fa, _, _) = level(view, ps, a[0], a[1])?;
+    let (fa, ..) = level(view, ps, a[0], a[1])?;
     let (mut lo, mut hi) = (0.0f64, 1.0f64);
     let mut m = [0.0; 2];
     for _ in 0..48 {
         let frac = lo + (hi - lo) * 0.5;
         m = [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac];
-        let (fm, _, _) = level(view, ps, m[0], m[1])?;
+        let (fm, ..) = level(view, ps, m[0], m[1])?;
         if (fm > 0.0) == (fa > 0.0) {
             lo = frac;
         } else {
@@ -236,8 +264,13 @@ pub fn march_imp_param(
             seeds.push(m);
         }
     };
+    // The seed acceptance gate is three orders tighter than the walk's
+    // root tolerance: a point bisected onto a sign crossing sits on the
+    // level set exactly, while a near-tangential band (the implicit value
+    // small but not crossing) only reaches its valley floor and fails.
+    let tol_seed = tol_f * 1.0e-3;
     let mut scan = |p0: [f64; 2], p1: [f64; 2]| {
-        let (Some((f0, _, _)), Some((f1, _, _))) = (
+        let (Some((f0, ..)), Some((f1, ..))) = (
             level(&view, ps, p0[0], p0[1]),
             level(&view, ps, p1[0], p1[1]),
         ) else {
@@ -245,7 +278,7 @@ pub fn march_imp_param(
         };
         if (f0 > 0.0) != (f1 > 0.0) {
             if let Some(mut m) = bisect_uv(&view, ps, p0, p1) {
-                if level_correct(&view, ps, &mut m, &win, tol_f) {
+                if level_correct(&view, ps, &mut m, &win, tol_seed) {
                     push_seed(m);
                 }
             }
@@ -257,49 +290,76 @@ pub fn march_imp_param(
     for &v in &vs {
         scan([win.0.0, v], [win.0.1, v]);
     }
-    // Interior: a bounded Newton from EVERY grid point (no residual
-    // pre-gate: the bounded solve bridges the gap to the level set, which
-    // is the discovery mechanism), accepted only strictly inside the
-    // window.
-    for &u in &us {
-        for &v in &vs {
-            if level(&view, ps, u, v).is_none() {
-                continue;
+    // Interior: crossings between adjacent grid samples only — the
+    // reference's interior search is gated on the sampled grid showing a
+    // sign change, so a near-tangential band where the implicit value
+    // stays small without crossing yields no seeds at all.
+    for (iu, &u) in us.iter().enumerate() {
+        for (iv, &v) in vs.iter().enumerate() {
+            if iu + 1 < us.len() {
+                scan([u, v], [us[iu + 1], v]);
             }
-            let margin_u = wu * 1.0e-3;
-            let margin_v = wv * 1.0e-3;
-            let mut m = [u, v];
-            if level_correct(&view, ps, &mut m, &win, tol_f)
-                && m[0] > win.0.0 + margin_u
-                && m[0] < win.0.1 - margin_u
-                && m[1] > win.1.0 + margin_v
-                && m[1] < win.1.1 - margin_v
-            {
-                push_seed(m);
+            if iv + 1 < vs.len() {
+                scan([u, v], [u, vs[iv + 1]]);
             }
         }
     }
     if seeds.is_empty() {
         return Ok(SurfacePairResult::Empty);
     }
+    // -- Walk both directions from every unused seed. The step control is
+    // the reference's deflection walk: chord/tangent angle gates, a sag
+    // (deflection) budget on the chord, a confused-point crawl, and a
+    // step-collapse stop at the surface's own parameter resolutions (the
+    // walking tier of docs/tech-selection.md §31; the control's shape is
+    // the reference implementation's, provenance in §33).
+    const COS_REF_3D: f64 = 0.98; // ~11.5 deg
+    const COS_REF_2D: f64 = 0.88; // ~25 deg
+    const MAX_DIVISION: i32 = 60;
+    // The walking budget share and the sag budget of the reference
+    // intersection flow: the uv step share defaults to 1e-3, the
+    // deflection to 0.1 at the intersect-command level (halved only for
+    // spline-spline pairs, which this analytic-carrier tier never sees).
+    let pas = 1.0e-3;
+    let fleche = 0.1;
 
-    // -- Walk both directions from every unused seed.
+    // The outcome of one step's deflection test.
+    #[derive(PartialEq, Clone, Copy)]
+    enum Deflect {
+        Ok,
+        /// The chord vanished: the walk sits on its previous point and
+        /// the next step crawls at the realized displacement's scale.
+        PointConfondu,
+        /// The step was too big: retry from the previous point, smaller.
+        StepTooBig,
+        /// The walk has come to rest: the line ends here.
+        Stop,
+    }
+
     let mut lines: Vec<Vec<Point3<f64>>> = Vec::new();
+    // Per line: whether the head/tail end landed on a window boundary (a
+    // hard end for splicing: the level set leaves the carrier there).
+    let mut ends: Vec<(bool, bool)> = Vec::new();
     // Cached bounding boxes per line (cheap reject for the duplicate
     // checks, which otherwise rescan every walked point per step).
     let mut boxes: Vec<(Point3<f64>, Point3<f64>)> = Vec::new();
     for seed in &seeds {
-        // The duplicate-seed test rides the adaptive polyline reach.
+        // The duplicate-seed test rides the adaptive polyline reach; the
+        // floor follows the walk's step budget (the dedup radius follows
+        // the walking point spacing, so a distinct branch closer than one
+        // step to an existing line is below this tier's resolution).
         let Some(seed_point) = ps.point(seed[0], seed[1]).ok() else {
             continue;
         };
-        if line_hit(&lines, &boxes, seed_point, wu.max(wv) * 1.0e-4) {
+        if line_hit(&lines, &boxes, seed_point, wu.max(wv) * 2.0e-3) {
             continue;
         }
         let mut forward = Vec::new();
         let mut backward = Vec::new();
         // A closed forward walk makes the backward pass redundant.
         let mut closed = false;
+        // Whether each direction's walk ended pinned on a window edge.
+        let (mut head_hard, mut tail_hard) = (false, false);
         for direction in [1.0, -1.0] {
             if direction < 0.0 && closed {
                 break;
@@ -309,73 +369,305 @@ pub fn march_imp_param(
             } else {
                 &mut backward
             };
+            // Periodic axes fold instead of clamping (the seam is
+            // invisible to the evaluation, so a walk crossing it keeps
+            // going); their widened edges are never boundary ends. The
+            // natural window is the widened one shrunk by the periods the
+            // clip added.
+            // Folds and returns the period offset it applied, so the
+            // displacement arithmetic downstream stays honest (a folded
+            // coordinate differs from its prediction by whole periods).
+            let fold = |axis: usize, x: &mut [f64; 2]| -> f64 {
+                let (period, (lo, hi)) = match axis {
+                    0 => (ps.u_period(), win.0),
+                    _ => (ps.v_period(), win.1),
+                };
+                let Some(p) = period else {
+                    return 0.0;
+                };
+                let (nat_lo, nat_hi) = (lo + p, hi - p);
+                let before = x[axis];
+                while x[axis] >= nat_hi {
+                    x[axis] -= p;
+                }
+                while x[axis] < nat_lo {
+                    x[axis] += p;
+                }
+                before - x[axis]
+            };
+            // The per-axis parameter tolerance at a point: the 3D
+            // resolution mapped through the local first derivatives (the
+            // reference surface resolutions; a plane answers the raw 3D
+            // value, curved carriers divide by the derivative magnitude).
+            let resolutions = |uv: &[f64; 2]| -> (f64, f64) {
+                match level(&view, ps, uv[0], uv[1]) {
+                    Some((_, _, _, su, sv, _)) => {
+                        let nu = su.norm().max(1.0e-30);
+                        let nv = sv.norm().max(1.0e-30);
+                        (
+                            ocad_kernel::precision::LINEAR / nu,
+                            ocad_kernel::precision::LINEAR / nv,
+                        )
+                    }
+                    None => (
+                        ocad_kernel::precision::LINEAR,
+                        ocad_kernel::precision::LINEAR,
+                    ),
+                }
+            };
+            // The walking direction at `uv`: the normalized UV level
+            // tangent with its 3D image; `None` where the level set is
+            // tangent (no direction to walk along).
+            let tangent_at = |uv: &[f64; 2]| -> Option<([f64; 2], Vector3<f64>)> {
+                let (_, gu, gv, su, sv, grad) = level(&view, ps, uv[0], uv[1])?;
+                let n2g = grad.dot(&grad);
+                // The tangency test rides an epsilon-angle form: the
+                // tangent components fall below the gradient scaled by
+                // 1e-16 against the surface derivatives.
+                let eps = n2g * 1.0e-16;
+                let tg = [gv, -gu];
+                if (tg[0] * tg[0] <= eps * sv.norm_squared())
+                    && (tg[1] * tg[1] <= eps * su.norm_squared())
+                {
+                    return None;
+                }
+                let n = (tg[0] * tg[0] + tg[1] * tg[1]).sqrt();
+                if !n.is_finite() || n <= 1.0e-30 {
+                    return None;
+                }
+                let d2d = [tg[0] / n, tg[1] / n];
+                let d3d = d2d[0] * su + d2d[1] * sv;
+                Some((d2d, d3d))
+            };
+            let Some((mut prev_d2d, mut prev_d3d)) = tangent_at(seed) else {
+                continue; // a tangency point carries no branch
+            };
+            // First step: the walking budget shared over the direction's
+            // parameter travel (pas · window over the tangent component),
+            // with degenerate directions answered by the other axis.
+            let (tol_u0, tol_v0) = resolutions(seed);
+            let mut step = if prev_d2d[0].abs() < tol_u0 {
+                pas * wv / prev_d2d[1].abs().max(1.0e-30)
+            } else if prev_d2d[1].abs() < tol_v0 {
+                pas * wu / prev_d2d[0].abs().max(1.0e-30)
+            } else {
+                pas * (wu / prev_d2d[0].abs()).min(wv / prev_d2d[1].abs())
+            };
+            // The confused-point cycle guard: a walk sitting on its own
+            // previous point ten times over is a rest, not a branch.
+            let mut confused_cycles = 0i32;
             let mut uv = *seed;
-            let mut step = wu.max(wv) * 1.0e-3;
-            let mut prev_t = None::<[f64; 2]>;
-            let mut fails = 0usize;
-            let mut ok_streak = 0usize;
-            for _ in 0..6000 {
-                let Some((_, gu, gv)) = level(&view, ps, uv[0], uv[1]) else {
-                    break;
-                };
-                // The UV level tangent, kept in the walking direction.
-                let mut t = [gv, -gu];
-                let tn = (t[0] * t[0] + t[1] * t[1]).sqrt();
-                if tn <= 1.0e-30 {
-                    break; // tangency or gradient collapse
-                }
-                t = [t[0] / tn, t[1] / tn];
-                if let Some(prev) = prev_t {
-                    if t[0] * prev[0] + t[1] * prev[1] < 0.0 {
-                        t = [-t[0], -t[1]];
-                    }
-                }
-                prev_t = Some(t);
-                // Step so the dominant component moves by `step`.
-                let dom = t[0].abs().max(t[1].abs()).max(1.0e-30);
-                let predict = |step: f64| {
-                    [
-                        uv[0] + direction * step * t[0] / dom,
-                        uv[1] + direction * step * t[1] / dom,
-                    ]
-                };
-                let mut accepted = false;
-                for _ in 0..8 {
-                    let mut cand = predict(step);
-                    cand[0] = cand[0].clamp(win.0.0, win.0.1);
-                    cand[1] = cand[1].clamp(win.1.0, win.1.1);
-                    if level_correct(&view, ps, &mut cand, &win, tol_f) {
-                        uv = cand;
-                        accepted = true;
-                        break;
-                    }
+            let mut last_p = seed_point;
+            let mut status_prev = Deflect::Ok;
+            let mut nb_division = 0i32;
+            for _ in 0..100_000 {
+                // Cadrage: the prediction, folded on periodic axes and
+                // clamped into the window elsewhere. A clamped axis pins
+                // the step to the border (the walk slides along it); a
+                // periodic axis never counts as a boundary.
+                let mut cand = [
+                    uv[0] + direction * step * prev_d2d[0],
+                    uv[1] + direction * step * prev_d2d[1],
+                ];
+                let (fold_u, fold_v) = (fold(0, &mut cand), fold(1, &mut cand));
+                let cadre_u = ps.u_period().is_none() && (cand[0] <= win.0.0 || cand[0] >= win.0.1);
+                let cadre_v = ps.v_period().is_none() && (cand[1] <= win.1.0 || cand[1] >= win.1.1);
+                cand[0] = cand[0].clamp(win.0.0, win.0.1);
+                cand[1] = cand[1].clamp(win.1.0, win.1.1);
+                if !level_correct(&view, ps, &mut cand, &win, tol_f) {
                     step *= 0.5;
-                }
-                if !accepted {
-                    fails += 1;
-                    if fails > 4 || step < (wu + wv) * 1.0e-12 {
-                        break;
+                    let (tu, tv) = resolutions(&uv);
+                    if step * prev_d2d[0].abs() <= tu && step * prev_d2d[1].abs() <= tv {
+                        break; // the step collapsed onto the resolution
                     }
                     continue;
                 }
-                fails = 0;
-                ok_streak += 1;
-                if ok_streak.is_multiple_of(8) {
-                    step *= 1.25;
-                }
-                step = step.min(wu.max(wv) * 2.0e-3);
-                let Ok(p) = ps.point(uv[0], uv[1]) else {
+                let (du, dv) = (cand[0] + fold_u - uv[0], cand[1] + fold_v - uv[1]);
+                let duv = du * du + dv * dv;
+                let Ok(p) = ps.point(cand[0], cand[1]) else {
                     break;
                 };
-                if sink.len() > 8 && (p - seed_point).norm() < step * 1.5 {
+                let chord = p - last_p;
+                let norme = chord.norm_squared();
+
+                // The deflection test on this step (the reference's
+                // TestDeflection): angle gates, the sag budget, the
+                // confused-point crawl.
+                let Some((cur_d2d, cur_d3d)) = tangent_at(&cand) else {
+                    sink.push(p);
+                    break; // walked into a tangency: the line ends here
+                };
+                let mut status = Deflect::Ok;
+                if (norme <= 4.0 * ocad_kernel::precision::SQUARE_LINEAR)
+                    && (duv
+                        <= ocad_kernel::precision::PARAMETER * ocad_kernel::precision::PARAMETER
+                        || status_prev != Deflect::Ok)
+                {
+                    // Confused point: the chord vanished. The next step
+                    // crawls along the direction at the realized
+                    // displacement's scale, bounded by the remaining
+                    // window budget.
+                    status = Deflect::PointConfondu;
+                    if status_prev == Deflect::StepTooBig {
+                        status = Deflect::Stop;
+                    }
+                } else {
+                    let cosi = chord.dot(&prev_d3d);
+                    let mut cosi2 = 0.0;
+                    if cosi * direction >= 0.0 {
+                        let denom = prev_d3d.norm_squared() * norme;
+                        if denom > 0.0 {
+                            cosi2 = cosi * cosi / denom;
+                        }
+                    }
+                    if cosi2 < COS_REF_3D {
+                        step /= 2.0;
+                        let (tu, tv) = resolutions(&uv);
+                        status = if step * prev_d2d[0].abs() < tu && step * prev_d2d[1].abs() < tv {
+                            Deflect::Stop
+                        } else {
+                            Deflect::StepTooBig
+                        };
+                    }
+                }
+                if status == Deflect::Ok || status == Deflect::PointConfondu {
+                    // A step that stays at the previous point in 2D is a
+                    // rest, whatever the 3D chord does: the tolerance is
+                    // the parameter resolution, narrowed by a tenth of
+                    // the step's own reach where that is tighter.
+                    let (tu, tv) = resolutions(&uv);
+                    let reach_u = 0.1 * (step * prev_d2d[0].abs());
+                    let reach_v = 0.1 * (step * prev_d2d[1].abs());
+                    let a_tol_u = if reach_u > 0.0 { tu.min(reach_u) } else { tu };
+                    let a_tol_v = if reach_v > 0.0 { tv.min(reach_v) } else { tv };
+                    if du.abs() < a_tol_u && dv.abs() < a_tol_v {
+                        status = Deflect::Stop;
+                    }
+                    let cosi2d = direction * (du * prev_d2d[0] + dv * prev_d2d[1]);
+                    if cosi2d < 0.0 && status == Deflect::PointConfondu {
+                        status = Deflect::Stop; // stepping backwards: rest
+                    }
+                }
+                if status == Deflect::Stop {
+                    // The 2D-confusion rest: mark the end. A window-pinned
+                    // last point is a hard end for splicing.
+                    sink.push(p);
+                    break;
+                }
+                if status == Deflect::StepTooBig {
+                    // Retry from the previous point with the halved step.
+                    status_prev = Deflect::StepTooBig;
+                    continue;
+                }
+                // The angle gates against the NEW tangent and the sag
+                // budget, then the push. (nb_division bounds the
+                // consecutive halvings so a pathological stretch cannot
+                // grind the walk to a halt silently.)
+                let cosi2d = direction * (du * prev_d2d[0] + dv * prev_d2d[1]);
+                if nb_division < MAX_DIVISION && status != Deflect::PointConfondu {
+                    let mut halve = false;
+                    if duv > 0.0 {
+                        let c2 = cosi2d * cosi2d / duv;
+                        if c2 < COS_REF_2D || cosi2d < 0.0 {
+                            halve = true;
+                        }
+                    }
+                    if !halve {
+                        let c3 = chord.dot(&cur_d3d);
+                        let denom = cur_d3d.norm_squared() * norme;
+                        if denom > 0.0 && c3 * c3 / denom < COS_REF_3D {
+                            halve = true;
+                        }
+                    }
+                    if !halve && duv > 0.0 {
+                        let c2 = du * cur_d2d[0] + dv * cur_d2d[1];
+                        if c2 * c2 / duv < COS_REF_2D
+                            || cur_d2d[0] * prev_d2d[0] + cur_d2d[1] * prev_d2d[1] < 0.0
+                        {
+                            halve = true;
+                        }
+                    }
+                    if halve {
+                        step /= 2.0;
+                        nb_division += 1;
+                        let (tu, tv) = resolutions(&uv);
+                        if step * prev_d2d[0].abs() < tu && step * prev_d2d[1].abs() < tv {
+                            sink.push(p);
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                // The sag (deflection) budget: the chord's deviation from
+                // the tangent turn, scaled off the reference's sag form.
+                let n1 = prev_d3d / prev_d3d.norm().max(1.0e-30);
+                let n2 = cur_d3d / cur_d3d.norm().max(1.0e-30);
+                let sag = (n1 - n2).norm_squared() * norme / 64.0;
+                // The next step from the realized displacement, bounded by
+                // the remaining window budget per axis.
+                let grow = |du: f64, dv: f64| -> f64 {
+                    let (tu, tv) = resolutions(&uv);
+                    let (d2x, d2y) = (cur_d2d[0].abs(), cur_d2d[1].abs());
+                    let step_u = (1.5 * du).abs().min(pas * wu);
+                    let step_v = (1.5 * dv).abs().min(pas * wv);
+                    if d2x < tu {
+                        step_v / d2y.max(1.0e-30)
+                    } else if d2y < tv {
+                        step_u / d2x.max(1.0e-30)
+                    } else {
+                        (step_u / d2x).min(step_v / d2y)
+                    }
+                };
+                if status == Deflect::PointConfondu {
+                    // The confused-point crawl: the next step rides the
+                    // realized displacement (1.5x), bounded by the window.
+                    step = grow(du, dv);
+                } else if sag <= 0.25 * fleche * fleche {
+                    step = grow(du, dv);
+                } else if sag > fleche * fleche {
+                    step = (step / 2.0).min(grow(du, dv) * 0.5);
+                } else {
+                    step = step.min(grow(du, dv));
+                }
+                // Closed-loop detection: the walk re-approaches its seed.
+                if sink.len() > 8 && (p - seed_point).norm() < fleche * 2.0 {
                     closed = true;
-                    break; // closed the loop
+                    sink.push(p);
+                    break;
                 }
                 sink.push(p);
+                if cadre_u || cadre_v {
+                    // The prediction crossed the frame and the solve
+                    // landed pinned on it: the level set leaves the
+                    // carrier there, so the line ends at this landing.
+                    break;
+                }
+                uv = cand;
+                prev_d2d = cur_d2d;
+                prev_d3d = cur_d3d;
+                last_p = p;
+                status_prev = status;
+                if status == Deflect::PointConfondu {
+                    confused_cycles += 1;
+                } else {
+                    confused_cycles = 0;
+                }
+                if confused_cycles > 10 {
+                    break;
+                }
+            }
+            // A walk that rests pinned on a non-periodic window edge
+            // leaves the carrier beyond it: that end is hard for splicing.
+            let bound_end = (ps.u_period().is_none() && (uv[0] <= win.0.0 || uv[0] >= win.0.1))
+                || (ps.v_period().is_none() && (uv[1] <= win.1.0 || uv[1] >= win.1.1));
+            if direction > 0.0 {
+                tail_hard = bound_end;
+            } else {
+                head_hard = bound_end;
             }
         }
         backward.reverse();
-        backward.extend(forward);
+        backward.append(&mut forward);
         // Hygiene: collapse near-duplicate consecutive points, then trim
         // the retrace at the first return to the start (the implicit tier's
         // closed-loop post-processing).
@@ -401,11 +693,12 @@ pub fn march_imp_param(
         }
         if polyline_to_spline(&line).is_some() {
             boxes.push(polyline_bbox(&line));
+            ends.push((head_hard, tail_hard));
             lines.push(line);
         }
     }
 
-    stitch(&mut lines, extent * 5.0e-4);
+    stitch(&mut lines, &mut ends, extent * 5.0e-4);
     Ok(finish(lines))
 }
 
@@ -769,8 +1062,12 @@ impl<'a> Joint<'a> {
 
 /// Stitches walked polylines whose endpoints touch: a resumed fragment
 /// begins where a stalled branch ended, and the two are one section
-/// curve. Passes until stable, bounded.
-fn stitch(lines: &mut Vec<Vec<Point3<f64>>>, floor: f64) {
+/// curve. Passes until stable, bounded. `ends[k]` carries `(head, tail)`
+/// hardness: an end that landed on a window boundary is a hard stop (the
+/// level set leaves the carrier there), so it never joins — two arcs
+/// meeting only through a geometric domain wrap stay separate pieces,
+/// exactly like the reference's separate boundary-terminated lines.
+fn stitch(lines: &mut Vec<Vec<Point3<f64>>>, ends: &mut Vec<(bool, bool)>, floor: f64) {
     // Resumed fragments end one absorption radius short of the stalled
     // branch they resume, so the reach exceeds the point spacing.
     let reach = |line: &Vec<Point3<f64>>| floor.max(2.5 * mean_spacing(line));
@@ -790,8 +1087,12 @@ fn stitch(lines: &mut Vec<Vec<Point3<f64>>>, floor: f64) {
                     Some(a) => (*a, lines[j].first().copied()),
                     None => break,
                 };
-                let join_head = b_start.is_some_and(|b| (b - a_end).norm() < r_j);
-                let join_tail_reversed = lines[j].last().is_some_and(|b| (b - a_end).norm() < r_j);
+                let a_tail_free = !ends[i].1;
+                let join_head =
+                    a_tail_free && !ends[j].0 && b_start.is_some_and(|b| (b - a_end).norm() < r_j);
+                let join_tail_reversed = a_tail_free
+                    && !ends[j].1
+                    && lines[j].last().is_some_and(|b| (b - a_end).norm() < r_j);
                 if join_head || join_tail_reversed {
                     let mut tail = std::mem::take(&mut lines[j]);
                     if join_tail_reversed {
@@ -806,6 +1107,9 @@ fn stitch(lines: &mut Vec<Vec<Point3<f64>>>, floor: f64) {
                         tail.remove(0);
                     }
                     lines[i].extend(tail);
+                    // Head survives the join; the tail becomes the joined
+                    // fragment's far end (its head when reversed).
+                    ends[i].1 = if join_head { ends[j].1 } else { ends[j].0 };
                     drop.push(j);
                     merged = true;
                 }
@@ -815,12 +1119,15 @@ fn stitch(lines: &mut Vec<Vec<Point3<f64>>>, floor: f64) {
             break;
         }
         let mut kept: Vec<Vec<Point3<f64>>> = Vec::with_capacity(lines.len());
+        let mut kept_ends: Vec<(bool, bool)> = Vec::with_capacity(lines.len());
         for (idx, line) in lines.drain(..).enumerate() {
             if !drop.contains(&idx) {
                 kept.push(line);
+                kept_ends.push(ends[idx]);
             }
         }
         *lines = kept;
+        *ends = kept_ends;
     }
 }
 
@@ -1105,6 +1412,9 @@ pub fn march_param_pair(
         axis_step(win_b.1),
     ];
     let mut lines: Vec<Vec<Point3<f64>>> = Vec::new();
+    // Every end splices in the parametric-parametric tier (the walk
+    // slides along borders by design), so all hardness flags stay false.
+    let mut ends: Vec<(bool, bool)> = Vec::new();
     // Cached bounding boxes per line (cheap reject for the duplicate
     // checks, which otherwise rescan every walked point per step).
     let mut boxes: Vec<(Point3<f64>, Point3<f64>)> = Vec::new();
@@ -1324,10 +1634,11 @@ pub fn march_param_pair(
         if polyline_to_spline(&line).is_some() && !is_micro {
             boxes.push(polyline_bbox(&line));
             lines.push(line);
+            ends.push((false, false));
         }
     }
 
-    stitch(&mut lines, extent * 5.0e-4);
+    stitch(&mut lines, &mut ends, extent * 5.0e-4);
     Ok(finish(lines))
 }
 

@@ -2238,4 +2238,125 @@ reach 取 2.5×点距 (续走片段停在吸收半径外); (6) 桶用 HashMap �
    平移距离 ~8 时两个 ~64 大数相减放大 2 ULP 舍入噪声至 `1.42e-14 > 1e-14 = SQUARE_LINEAR`,
    导致 `circ_sph_parallel` 120 步丢平行判定; 改为减法式 `|rel − (rel·axis)·axis|²` (~1e-29) 彻底消除。
 
+## 33. SolidCore 的 goldens 与两套用例语料 (2026-12-14)
 
+**核对版本**: 仓库 `github.com/tangency-labs/solidcore`, main 提交 `2e85e574` (2026-12-13),
+本机在 `~/.cargo/git/checkouts/solidcore-*/2e85e57`; 只读核对, 未构建、未运行其用例。
+
+**它不是"42.5 万个案例".** `crates/goldens/src` 共 425,024 行 Rust, 是 301 个 unit runner
+(按 reference 的模块划分, 如 `nlib.*`, `curve.*`, `surface.*`, `blend.*`) 及其输入/输出
+构造代码; 案例数据在仓库根 `fixtures/<unit>/*.json`. 实测: 270 个 fixture 目录、890 个
+JSON 文件、163,535 个固定案例、127 MiB; 279 个 runner 有生成器, 其中 211 个声明
+`MIN_GENERATED` (合计 360,656), 其余 68 个按默认 16 生成 (+1,088), 所以默认运行至少
+约 361,744 个生成案例、合计至少约 52.5 万个案例 (`--seeds` 还能再加).
+
+**它也不是"带期望值的黄金语料".** goldens 是夜间差分回归器: 每晚在 main 上跑全部 unit,
+把每个案例压成一行 (status: built/error/deferred/rejected, `input_hash`, 少量浮点/整数/
+拓扑度量), 与前一晚的结果比; 任何移动、新的拒绝、破坏或不 sound 的体都失败并要求 PR
+在正文里申报. 结果不提交: `expected/` 只有 `known_failing.json` (9 个 unit, 283 个案例),
+`certified/` 只有 16 行已证明的数值. 因此不能把它的输出当作真值, 只能当"变化检测器".
+浮点比较用 1e-6 相对容差, 另有 `abs_floors`, 不允许为通过而放宽容差.
+
+**固定案例之外的依赖**: fixture 里 8,520 处 `$upstream_file`、693 处 `$pts` 指向
+NVIDIA usd-brep v1.0.1 (`3fd5b95`, Apache-2.0) 的 `TestFiles/`; 这些案例需要另 clone
+`upstream/`, 其余案例自带数据. goldens 的 runner 是 reference 的 Rust 侧代码, 我们是
+从零内核, 不能直接复用其结构.
+
+**两套真正带独立真值的语料 (与 goldens 分开)**:
+
+| 语料 | 规模 | 真值 | 许可 | 对 ocad 的用处 |
+|---|---|---|---|---|
+| jyviko 的 SSI corpus | 119 案 (平面、二次曲面、环面、B 样条/NURBS 对; 25 案来自 Yang/Jia/Yan 2023) | 稠密精确交线 + 期望拓扑; 自带评分器 | MIT OR Apache-2.0 (25 案 CC-BY) | 当前 SSI 线的外部精确基准; SolidCore 自报 `solidcore-ssi` 118/119、生产引擎 78/119 |
+| SolidCore 的 kernel rig | 1,317 个操作级条目, 5.9 MiB; fillets 388、booleans 177、sweeps 105、shell 95、sheet-metal 78 | 1,149 条解析期望 + 168 条不变量; 995 条有体积; 明确"不从内核输出取值" | Apache-2.0 | 建模操作成熟后的对照语料; operand 以 `solidcore-record` 的 B-rep 记录给出 |
+| STEP Tools 的 STEP corpus | 样本集 | 无独立真值, 只做导入/构建报告 | "All Rights Reserved", 仅非商业信息性使用, 不提交 | 不用; 许可不允许当作我们的语料 |
+
+**ocad 的用法 (按优先级)**:
+
+1. **先把 SSI corpus 做成 xtask**: 固定 commit `b04c8a6` 拉取到 git 忽略目录, 读
+   `cases/data/*.json` (只读数据, 不执行 corpus 里的代码), 跑我们的解析/行走引擎,
+   按 corpus 的 runner 采样方式输出 JSON, 再用其评分器或等价 Rust 评分器判定
+   PASS/INACCURATE/WRONG TOPOLOGY/INCOMPLETE/ERROR/DEFERRED. 当前引擎只覆盖
+   平面-平面、平面-柱、平行柱-柱加 swept 行走, 初期大量 DEFERRED 是正常的, 按曲面对
+   分类记分, 这是最直接的外部真值.
+2. **kernel rig 放到建模操作之后**: 等布尔/圆角/抽壳等操作面稳定, 再写
+   `solidcore-record` 读取器或转换器, 用它的解析体积/计数做验收. 不要现在把
+   SolidCraft 的操作语义一起搬进来.
+3. **goldens 的 fixture 只做"选摘"**: 取与当前模块语义一致的 unit (如 `nlib.knots`,
+   `nlib.basis_basic`, `curve.conic`, `surface.plane_p1`, `surface.cone_p1`), 自己写
+   输入适配器; 期望值用不变量/闭式 (单位分解、导数和、节点合法性) 或把 solidcore 当
+   外部对照程序, 不用它的夜间输出当真值. 127 MiB 数据不入库, 按需从固定 commit 读取.
+4. **借机制, 不借代码**: 我们自己的几何回归集 (5.6) 可以照搬它的成熟做法 — 每个 unit
+   一个 runner + 数据案例、紧凑度量、status 记录 (error/deferred/rejected 不能混成空输出)、
+   容差与 `abs_floors`、bless 必须带理由、known_failing 单列、soundness 复测、反序运行、
+   native/wasm 摘要对比. 但我们的 golden 必须是独立真值; solidcore 的 golden 只是"昨晚".
+5. **不用**: 把 goldens 输出当期望值; 用 STEP Tools 语料; 复制 425k 行 runner; 把外部
+   语料提交进发布物; 在代码里出现 reference 的类名/函数名 (规则 7).
+
+**运行配方 (参考, 不进入本仓库构建)**:
+
+```sh
+G="nice -n 10 cargo run --profile goldens -p goldens --"
+$G --list
+$G --unit 'nlib.*' --bless --goldens-dir /tmp/base
+$G --unit nlib.knots --goldens --goldens-dir /tmp/base
+scripts/fetch-ssi-corpus.sh
+cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
+```
+
+**与需求文档的差异**: 5.6 的 "SolidCore 的内核用例: 约 740 个 (未核对)" 已过时;
+kernel rig 现在 1,317 条, goldens 则是另一套 301 unit / 16.35 万固定案例的夜间回归器,
+两者不要混为一条. ❓ 是否把 5.6 的该行改成这两个数字, 待确认.
+
+**工作规划与记录**: `docs/corpus-work.md` (2026-12-14 初稿; W-1 SSI corpus、W-2 选摘 fixtures、
+W-3 kernel rig、W-4 自建回归集).
+
+
+
+## 34. intss 命令面补全与行走线对齐 (2026-12-14, lowalgos 求交线切片 I3)
+
+**命令面 (intss 全格 census 排序)**: `bopcurves`(48 案) > `bclearobjects`/
+`bcleartools`/`baddobjects`(10) > `xdistcs`(9) > `wire`(6) > `checksection`(1)。
+全部落地:
+- `bopcurves` ↔ 参考的裸 face-face 探针 (`IntTools_FaceFace` 形态): 输出契约
+  `Tolerance Reached=<17g>\n<n> curve(s) found.\nc_1 c_2 ...` 逐行对齐 (rcad-draw
+  booleans.rs 的同款契约); 引擎走 ocad 的 `pair_result`, 到位容差 =
+  曲线采样点对两载体的一阶偏差 (新增公共 `section_deviation`, 隐式形式在
+  geomalgo 内部, 出处只记本节); 记录偏离: `-2d` 的 pcurve 镜像接受旗帜但
+  暂不生成, `-p` 起点接受不消费。
+- `checksection` ↔ 参考拓扑检查库的同名命令: 奇数权顶点 (遍历面 loop 的
+  边使用; wire 体回落裸边表), ` nb alone Vertices : <n>\n`、`Section is OK\n`、
+  `Error: <r> vertices are expected but <n> are found.\n`、`alone_<i>` 存点
+  全部逐字对齐; 非形状变量 (求交曲线) 零顶点 = 参考的 null 形状路径。
+- `xdistcs` ↔ 参考投影命令库: 逐采样 ` T=<t>\tD=<d>\n`、`Error in <curve>:`
+  /`Attention (critical value of tolerance) :` 前缀、`Max distance =`/
+  `Param =` 尾随, 阈值参数缺省 +inf、宽松 Atoi; 距离走 extrema 的点面足
+  (平面/球/柱/锥/环闭式逆 + generic 网格种子阻尼 Gauss-Newton, 新公共
+  `SurfaceCarrier::point_surface`)。
+- 对象列表三件套 = 会话状态 (`bop_objects`/`bop_tools`), 语义照参考:
+  `baddobjects` 缺名照收 (null 形状占位)。
+- `wire` = 边体重建; 记录偏离: 端点共享的链合 (MakeWire 的 vertex 缝合)
+  留给布尔线拓扑段。
+
+**行走线对齐 (OCCT 源码为准; 移植版 rcad-algo 有缺漏, 用户指示改读原源)**:
+`march_imp_param` 的步控换成本参考 `IntWalk_IWalking` 的精确形态:
+- 角门 `COS_REF_3D=0.98` / `COS_REF_2D=0.88`、`MaxDivision=60`、混淆点循环
+  `aNbIter=10`; 步长预算 `PasC = pas·min(wu/|d2dx|, wv/|d2dy|)` (全窗宽),
+  挠度 `fleche = 0.1` (GeomInt 层常量, 样条对样条才减半 — 本层不触发);
+  步塌缩以面分辨率 `U/VResolution(Confusion)` 为界 (`tolerance(1,2)`)。
+- **cadre 落边即到站**: 预测越框、解落在钳位边上 → 线终止 (参考
+  `ArretAjout || Cadre → Arrive`); 周期轴折返 (fold) 不算落边 — 位移按
+  折回的整周期修正。
+- **换边判据** = 两条切向量的点积 `< 0` (参考 `Direction2d()·previousd2d`),
+  不是位移投影 (第一版误抄导致 bug6474 碎成 16+ 片, 修正后回 1)。
+- **种子 = 符号变号** (参考内部搜索的门: 采样网格 `rvalf·Valf < 0` 才
+  搜索), 窗边界 + 内部网格邻对; 种子验收门收紧到根容差的 1e-3 — 近切
+  带 (|F| 小而不变号) 不产种子, 对分点原样通过。
+
+**真值与实证**: `cargo xtask probe-intss` (工具化); bug6474 = 1 = 参考。
+全格 tally 两次测量: 行走线修好后 (命令面补全前) `20 passed, 22 failed,
+169 skipped (command=82, data=87)`; 命令面补全后 `28 passed, 64 failed,
+119 skipped (command=32, data=87)` — 新到达的案例从 skip 转 failed (内容
+精度是下一片的工作), census 链推进到 orientation/bfillds/checkoverlapedges。
+bug27079_1/2 仍 failed: 角带近切 (变曲率本体) 的片段质量 1.9% 长 > 1% 门 —
+TestDeflection 全量 + 线逼近段 (参考的 approx 层) 属下一片; bug27079_1 在
+修复前于行走循环烧 464s+ 挂死全格, 修复后秒级终止。

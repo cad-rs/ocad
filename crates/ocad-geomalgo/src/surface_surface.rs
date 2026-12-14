@@ -1141,3 +1141,55 @@ mod march_tests {
         }
     }
 }
+
+/// The reached-tolerance measure behind the `bopcurves` report: the largest
+/// first-order deviation of the section curves from one of the two analytic
+/// carriers, sampled along each curve (`|F| / |grad F|` at the samples; a
+/// carrier without an analytic form contributes nothing, since the 3d
+/// curve lies on it by the engine's own residual gate). A result with no
+/// measurable sample reports the approximation tolerance the command
+/// passes its engine.
+pub fn section_deviation(
+    curves: &[SectionCurve],
+    a: &ocad_geom::AnalyticSurface,
+    b: &ocad_geom::AnalyticSurface,
+) -> f64 {
+    let views = [ImplicitOf::of(a), ImplicitOf::of(b)];
+    let mut reached = 0.0f64;
+    let mut measured = 0usize;
+    for curve in curves {
+        let carrier = Carrier3View {
+            curve: curve.clone(),
+        };
+        for k in 0..=8 {
+            let t = k as f64 / 8.0;
+            let Some(p) = carrier.point(t) else {
+                continue;
+            };
+            for view in views.iter().flatten() {
+                let grad = view.gradient(p).norm();
+                if grad > 1.0e-30 {
+                    reached = reached.max(view.value(p).abs() / grad);
+                    measured += 1;
+                }
+            }
+        }
+    }
+    if measured == 0 { 1.0e-7 } else { reached }
+}
+
+/// A tiny section-curve evaluator for the deviation sampling.
+struct Carrier3View {
+    curve: SectionCurve,
+}
+
+impl Carrier3View {
+    fn point(&self, t: f64) -> Option<Point3<f64>> {
+        match &self.curve {
+            SectionCurve::Line(l) => Some(l.point(t)),
+            SectionCurve::Circle(c) => Some(c.point(t)),
+            SectionCurve::Ellipse(e) => Some(e.point(t)),
+            SectionCurve::Spline(s) => s.point(t).ok(),
+        }
+    }
+}

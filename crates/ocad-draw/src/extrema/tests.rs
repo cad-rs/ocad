@@ -2,9 +2,11 @@
 //! the stored segment lengths, the extended parameter slots, and the
 //! projection report.
 
-use super::{extrema, proj};
+use super::{extrema, proj, xdistcs};
 use crate::curves::{circle, line, trim};
+use crate::session::CarrierSurface;
 use crate::session::Session;
+use ocad_brep::{Curve3, Surface};
 
 fn line_cmd(s: &mut Session, name: &str, ox: f64, oy: f64, dx: f64, dy: f64) {
     line(
@@ -155,4 +157,60 @@ fn proj_reports_the_feet() {
     let length = crate::curves::length(&mut s, &["ext_1".into()]).unwrap();
     let value: f64 = length.split_whitespace().last().unwrap().parse().unwrap();
     assert!((value - 5.0).abs() < 1e-9);
+}
+
+/// The reference projection-check contract: per-sample ` T=<t>\tD=<d>`
+/// lines, the max report, and the two threshold prefixes. The plane at
+/// z=2 under the x-axis line gives the constant distance 2.
+#[test]
+fn xdistcs_reports_the_reference_contract() {
+    let mut s = Session::new();
+    s.set_curve(
+        "c",
+        Curve3::Line(
+            ocad_geom::Line3::try_new(
+                nalgebra::Point3::new(0.0, 0.0, 0.0),
+                nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap(),
+        ),
+    );
+    s.set_surface(
+        "pl",
+        CarrierSurface {
+            surface: Surface::Plane(
+                ocad_geom::Plane::try_new(
+                    nalgebra::Point3::new(0.0, 0.0, 2.0),
+                    nalgebra::Vector3::new(1.0, 0.0, 0.0),
+                    nalgebra::Vector3::new(0.0, 1.0, 0.0),
+                )
+                .unwrap(),
+            ),
+            window: None,
+        },
+    );
+    let out = xdistcs(
+        &mut s,
+        &[
+            "c".into(),
+            "pl".into(),
+            "0".into(),
+            "4".into(),
+            "3".into(),
+            "1.0".into(),
+            "0.5".into(),
+        ],
+    )
+    .unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 5, "{out}");
+    // Every sample sits at distance 2, past the error threshold 1: each
+    // line carries the error prefix, and the running max keeps the FIRST
+    // sample (the strict improvement rule).
+    for line in &lines[..3] {
+        assert!(line.starts_with("Error in c: T="), "{out}");
+        assert!(line.ends_with("\tD=2"), "{out}");
+    }
+    assert!(lines[3].starts_with("Max distance = 2"), "{out}");
+    assert!(lines[4].starts_with("Param = 0"), "{out}");
 }

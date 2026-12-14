@@ -108,6 +108,95 @@ pub fn nbshapes(session: &mut Session, args: &[String]) -> Result<String, String
     Ok(out)
 }
 
+/// The `checksection` DRAW command (the reference closure check over a
+/// section result): the vertices appearing an odd number of times among
+/// the shape's edge ends are the "alone" ones — a closed section leaves
+/// none. A variable that is not a topological shape (an intersection
+/// curve, a surface, or an unknown name) explores to no vertices, which
+/// the reference reports as zero alone vertices. The `-r <ref>` option
+/// compares the count and names the surviving vertices `alone_1..`.
+pub fn checksection(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Err("checksection shape [-r <ref_val>]\n".to_string());
+    }
+    let name = &args[0];
+    let mut compare = None;
+    let mut k = 1;
+    while k < args.len() {
+        if args[k] == "-r" {
+            let Some(text) = args.get(k + 1) else {
+                return Err("checksection shape [-r <ref_val>]\n".to_string());
+            };
+            compare = Some(crate::session::real(session, text)? as i64);
+            k += 2;
+        } else {
+            return Err(format!("Error: Wrong option {}\n", args[k]));
+        }
+    }
+    // The alone set: vertices whose edge-end occurrence count is odd,
+    // walked over the shape's face loops (the reference's vertex explorer
+    // visits each edge use's ends; a closed solid leaves everything even).
+    let mut alone: Vec<(ocad_topo::VertexId, nalgebra::Point3<f64>)> = Vec::new();
+    if let Some(body) = session.shape(name) {
+        let topo = body.topo();
+        let mut odd = vec![false; topo.len_vertices()];
+        let count = |edge: ocad_topo::EdgeId, odd: &mut [bool]| {
+            if let Some(v) = topo.edge_start(edge) {
+                odd[v.0 as usize] = !odd[v.0 as usize];
+            }
+            if let Some(v) = topo.edge_end(edge) {
+                odd[v.0 as usize] = !odd[v.0 as usize];
+            }
+        };
+        match body.solid_faces(ocad_topo::SolidId(0)) {
+            Ok(faces) => {
+                for face_use in faces {
+                    if let Some(loops) = topo.face_loops(face_use.face) {
+                        for loop_ in loops {
+                            for use_ in &loop_.uses {
+                                count(use_.edge, &mut odd);
+                            }
+                        }
+                    }
+                }
+            }
+            // A wire-only body has no shell: the reference's explorer
+            // walks its bare edges, one occurrence per end.
+            Err(_) => {
+                for k in 0..topo.len_edges() as u32 {
+                    count(ocad_topo::EdgeId(k), &mut odd);
+                }
+            }
+        }
+        for (k, is_odd) in odd.iter().enumerate() {
+            if *is_odd {
+                let vertex = ocad_topo::VertexId(k as u32);
+                let p = body.point(vertex).map_err(|e| e.to_string())?;
+                alone.push((vertex, p));
+            }
+        }
+    }
+    let mut out = format!(" nb alone Vertices : {}\n", alone.len());
+    if let Some(expected) = compare {
+        if alone.len() as i64 == expected {
+            out.push_str("Section is OK\n");
+        } else {
+            out.push_str(&format!(
+                "Error: {expected} vertices are expected but {} are found.\n",
+                alone.len()
+            ));
+        }
+    }
+    for (k, (_, p)) in alone.iter().enumerate() {
+        let alone_name = format!("alone_{}", k + 1);
+        session.set_point3(&alone_name, *p);
+        out.push_str(&alone_name);
+        out.push(' ');
+    }
+    out.push('\n');
+    Ok(out)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -148,5 +237,59 @@ mod tests {
         let mut s = Session::new();
         let out = nbshapes(&mut s, &["nope".into()]).unwrap();
         assert_eq!(out, "nope is not a topological shape!!!\n");
+    }
+
+    /// The closure contract: a closed solid has no odd-parity vertices
+    /// (every edge end pairs up); the reference output lines ride verbatim.
+    #[test]
+    fn checksection_closed_shape_reports_zero_alone() {
+        let mut s = Session::new();
+        pcylinder(&mut s, &["b".into(), "20".into(), "100".into()]).unwrap();
+        let out = checksection(&mut s, &["b".into(), "-r".into(), "0".into()]).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], " nb alone Vertices : 0");
+        assert_eq!(lines[1], "Section is OK");
+    }
+
+    /// A non-shape variable explores to no vertices (the reference's null
+    /// shape): zero alone vertices, no comparison output.
+    #[test]
+    fn checksection_non_shape_reports_zero() {
+        let mut s = Session::new();
+        let out = checksection(&mut s, &["nosuch".into()]).unwrap();
+        assert_eq!(out, " nb alone Vertices : 0\n\n");
+        // The mismatch path names the expectation and the finding.
+        let out = checksection(&mut s, &["nosuch".into(), "-r".into(), "2".into()]).unwrap();
+        assert!(out.contains("Error: 2 vertices are expected but 0 are found."));
+    }
+
+    /// The alone vertices store under their names (the odd-parity
+    /// contract exercised on an open wire body).
+    #[test]
+    fn checksection_names_the_alone_vertices() {
+        let mut s = Session::new();
+        let a = nalgebra::Point3::new(0.0, 0.0, 0.0);
+        let b = nalgebra::Point3::new(10.0, 0.0, 0.0);
+        let mut builder = ocad_build::BodyBuilder::new();
+        let va = builder.add_vertex(a);
+        let vb = builder.add_vertex(b);
+        let edge = builder
+            .add_edge(
+                ocad_brep::Curve3::Line(
+                    ocad_geom::Line3::try_new(a, nalgebra::Vector3::new(1.0, 0.0, 0.0)).unwrap(),
+                ),
+                (0.0, 10.0),
+                va,
+                vb,
+                &t(),
+            )
+            .unwrap();
+        let _ = edge;
+        s.set_shape("w", builder.build());
+        let out = checksection(&mut s, &["w".into()]).unwrap();
+        assert!(out.contains(" nb alone Vertices : 2\n"), "{out}");
+        assert!(out.contains("alone_1 alone_2 "));
+        assert_eq!(s.point3("alone_1"), Some(a));
+        assert_eq!(s.point3("alone_2"), Some(b));
     }
 }

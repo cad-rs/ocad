@@ -19,6 +19,7 @@
 pub mod anchors;
 pub mod bodies;
 pub mod booleans;
+pub mod boptest;
 pub mod brep_reader;
 pub mod checks;
 pub mod cirtan;

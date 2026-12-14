@@ -8,6 +8,7 @@
 //! command families append here per the corpus slice that needs them.
 
 use crate::booleans;
+use crate::boptest;
 use crate::checks;
 use crate::cirtan;
 use crate::commands;
@@ -557,6 +558,37 @@ impl Registry {
                     bind: None,
                     handler: poly::polygonprops,
                 },
+                // The BOPTest object/tool lists (the reference's BOPTest
+                // object command library).
+                Command {
+                    name: "baddobjects",
+                    bind: None,
+                    handler: boptest::baddobjects,
+                },
+                Command {
+                    name: "bclearobjects",
+                    bind: None,
+                    handler: boptest::bclearobjects,
+                },
+                Command {
+                    name: "bcleartools",
+                    bind: None,
+                    handler: boptest::bcleartools,
+                },
+                // The bare face-face section probe (the reference's
+                // BOPTest boolean command library).
+                Command {
+                    name: "bopcurves",
+                    bind: None,
+                    handler: boptest::bopcurves,
+                },
+                // The wire rebuild (the reference's basic topology
+                // commands).
+                Command {
+                    name: "wire",
+                    bind: None,
+                    handler: boptest::wire,
+                },
                 // The reference's direct boolean operations: the result
                 // shape goes to a[1], hence bind = Arg.
                 Command {
@@ -648,6 +680,13 @@ impl Registry {
                     name: "extrema",
                     bind: None,
                     handler: extrema::extrema,
+                },
+                // The projection distance check (the reference's projection
+                // command library).
+                Command {
+                    name: "xdistcs",
+                    bind: None,
+                    handler: extrema::xdistcs,
                 },
                 Command {
                     name: "proj",

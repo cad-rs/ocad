@@ -229,7 +229,7 @@ pub fn pair_result(
 }
 
 /// The section curve as a stored carrier curve.
-fn as_curve(section: ocad_geomalgo::SectionCurve) -> Curve3 {
+pub(crate) fn as_curve(section: ocad_geomalgo::SectionCurve) -> Curve3 {
     match section {
         ocad_geomalgo::SectionCurve::Line(l) => Curve3::Line(l),
         ocad_geomalgo::SectionCurve::Circle(c) => Curve3::Circle(c),

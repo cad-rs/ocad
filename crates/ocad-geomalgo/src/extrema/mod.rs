@@ -278,6 +278,100 @@ impl<'a> SurfaceCarrier<'a> {
         }
     }
 
+    /// The nearest foot of `p` on the carrier with its parameters and the
+    /// distance: the quadric families in closed form through their own
+    /// parametric inverses, the generic port through a window grid seed
+    /// plus damped Gauss-Newton refinement. `None` where no finite foot
+    /// resolves (a degenerate window).
+    pub fn point_surface(&self, p: Point3<f64>) -> Option<(Point3<f64>, (f64, f64), f64)> {
+        match self {
+            SurfaceCarrier::Plane(pl) => {
+                let n = pl.normal();
+                let foot = p - n * ((p - pl.origin()).dot(&n));
+                let rel = foot - pl.origin();
+                Some((
+                    foot,
+                    (rel.dot(&pl.u_dir()), rel.dot(&pl.v_dir())),
+                    (p - foot).norm(),
+                ))
+            }
+            SurfaceCarrier::Sphere(sp) => {
+                let rel = p - sp.center();
+                let len = rel.norm();
+                if len < LINEAR {
+                    return None;
+                }
+                let foot = sp.center() + rel * (sp.radius() / len);
+                let uv = self.parameters_of(foot)?;
+                Some((foot, uv, (p - foot).norm()))
+            }
+            _ => {
+                // The quadric tubes (cylinder, cone, torus) and the
+                // generic port: seed from the closed-form inverse where
+                // it exists, else a window grid, then polish.
+                let mut seed = self.parameters_of(p);
+                if seed.is_none() {
+                    let ((u0, u1), (v0, v1)) = self.param_window()?;
+                    let n = 8usize;
+                    let mut best = (f64::INFINITY, (u0, v0));
+                    for i in 0..=n {
+                        let u = u0 + (u1 - u0) * (i as f64 / n as f64);
+                        for j in 0..=n {
+                            let v = v0 + (v1 - v0) * (j as f64 / n as f64);
+                            if let Ok(q) = self.point(u, v) {
+                                let sq = (p - q).norm_squared();
+                                if sq < best.0 {
+                                    best = (sq, (u, v));
+                                }
+                            }
+                        }
+                    }
+                    if best.0.is_finite() {
+                        seed = Some(best.1);
+                    }
+                }
+                let (mut u, mut v) = seed?;
+                // Damped Gauss-Newton on d(u,v) = |S(u,v) - p|^2.
+                for _ in 0..32 {
+                    let Ok(q) = self.point(u, v) else {
+                        break;
+                    };
+                    let derived = match self {
+                        SurfaceCarrier::Param(port) => port.derivatives(u, v),
+                        _ => numeric_derivatives(self, u, v),
+                    };
+                    let Ok((du, dv)) = derived else {
+                        break;
+                    };
+                    let r = q - p;
+                    let gu = r.dot(&du);
+                    let gv = r.dot(&dv);
+                    let h11 = du.dot(&du);
+                    let h12 = du.dot(&dv);
+                    let h22 = dv.dot(&dv);
+                    let det = h11 * h22 - h12 * h12;
+                    if !det.is_finite() || det.abs() <= 1.0e-30 {
+                        break;
+                    }
+                    let delta_u = -(h22 * gu - h12 * gv) / det;
+                    let delta_v = -(h11 * gv - h12 * gu) / det;
+                    u += delta_u;
+                    v += delta_v;
+                    if delta_u * delta_u + delta_v * delta_v < 1.0e-24 {
+                        break;
+                    }
+                }
+                let ((u0, u1), (v0, v1)) = self
+                    .param_window()
+                    .unwrap_or(((-1.0e100, 1.0e100), (-1.0e100, 1.0e100)));
+                u = u.clamp(u0.min(u1), u1.max(u0));
+                v = v.clamp(v0.min(v1), v1.max(v0));
+                let foot = self.point(u, v).ok()?;
+                Some((foot, (u, v), (p - foot).norm()))
+            }
+        }
+    }
+
     /// The accessible window when the carrier declares one (the generic
     /// port); `None` for the analytic payloads the ladder covers.
     pub(crate) fn param_window(&self) -> Option<((f64, f64), (f64, f64))> {
@@ -432,3 +526,18 @@ pub fn surface_surface(a: &SurfaceCarrier, b: &SurfaceCarrier) -> PairExtrema {
 
 #[cfg(test)]
 mod tests;
+
+/// Central-difference first derivatives of an analytic carrier (the
+/// generic port overrides with exact forms through its own port).
+pub(crate) fn numeric_derivatives(
+    s: &SurfaceCarrier<'_>,
+    u: f64,
+    v: f64,
+) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), GeomError> {
+    let h = 1.0e-7;
+    let pu_p = s.point(u + h, v)?;
+    let pu_m = s.point(u - h, v)?;
+    let pv_p = s.point(u, v + h)?;
+    let pv_m = s.point(u, v - h)?;
+    Ok(((pu_p - pu_m) / (2.0 * h), (pv_p - pv_m) / (2.0 * h)))
+}

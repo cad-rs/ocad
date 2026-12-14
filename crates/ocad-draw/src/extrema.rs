@@ -71,6 +71,9 @@ impl ParamCurve3 for GenericCurve {
 enum SurfaceSide {
     Plane(Plane),
     Sphere(Sphere),
+    Cylinder(ocad_geom::Cylinder),
+    Cone(ocad_geom::Cone),
+    Torus(ocad_geom::Torus),
     /// Any other carrier through the parametric-surface port.
     Generic(GenericSurface),
 }
@@ -183,6 +186,9 @@ fn surface_side(carrier: &CarrierSurface) -> SurfaceSide {
     match &carrier.surface {
         Surface::Plane(p) => SurfaceSide::Plane(p.clone()),
         Surface::Sphere(s) => SurfaceSide::Sphere(s.clone()),
+        Surface::Cylinder(c) => SurfaceSide::Cylinder(c.clone()),
+        Surface::Cone(c) => SurfaceSide::Cone(c.clone()),
+        Surface::Torus(c) => SurfaceSide::Torus(c.clone()),
         _ => SurfaceSide::Generic(GenericSurface(carrier.clone())),
     }
 }
@@ -260,6 +266,11 @@ fn surface_carrier(side: &SurfaceSide) -> SurfaceCarrier<'_> {
         SurfaceSide::Plane(p) => SurfaceCarrier::Plane(p),
         SurfaceSide::Sphere(s) => SurfaceCarrier::Sphere(s),
         SurfaceSide::Generic(g) => SurfaceCarrier::Param(g),
+        // The tube quadrics ride the generic port here (the extrema
+        // dispatch resolves them through the parametric tier).
+        SurfaceSide::Cylinder(_) | SurfaceSide::Cone(_) | SurfaceSide::Torus(_) => {
+            unreachable!("tube quadrics resolve through point_surface_foot")
+        }
     }
 }
 
@@ -466,8 +477,140 @@ fn point_surface_foot(
             let uv = SurfaceCarrier::Sphere(s).parameters_of(foot)?;
             Some((foot, uv, (p - foot).norm()))
         }
-        SurfaceSide::Generic(_) => None,
+        SurfaceSide::Cylinder(cyl) => {
+            let rel = p - cyl.origin();
+            let v = rel.dot(&cyl.axis());
+            let radial = rel - cyl.axis() * v;
+            let rho = radial.norm();
+            if rho < LINEAR {
+                return None;
+            }
+            let u =
+                ocad_math::deterministic::atan2(radial.dot(&cyl.y_dir()), radial.dot(&cyl.x_dir()));
+            let foot = cyl.point(u, v);
+            Some((foot, (u, v), (p - foot).norm()))
+        }
+        SurfaceSide::Cone(cone) => {
+            let rel = p - cone.apex();
+            let v = rel.dot(&cone.axis());
+            let radial = rel - cone.axis() * v;
+            if radial.norm() < LINEAR && v.abs() < LINEAR {
+                return None;
+            }
+            let u = ocad_math::deterministic::atan2(
+                radial.dot(&cone.y_dir()),
+                radial.dot(&cone.x_dir()),
+            );
+            let foot = cone.point(u, v);
+            Some((foot, (u, v), (p - foot).norm()))
+        }
+        SurfaceSide::Torus(tor) => {
+            let rel = p - tor.center();
+            let z = rel.dot(&tor.z_dir());
+            let planar = rel - tor.z_dir() * z;
+            let rho = planar.norm();
+            if rho < LINEAR {
+                return None;
+            }
+            let u =
+                ocad_math::deterministic::atan2(planar.dot(&tor.y_dir()), planar.dot(&tor.x_dir()));
+            let v = ocad_math::deterministic::atan2(z, rho - tor.major_radius());
+            let foot = tor.point(u, v);
+            Some((foot, (u, v), (p - foot).norm()))
+        }
+        SurfaceSide::Generic(g) => {
+            let carrier = SurfaceCarrier::Param(g);
+            carrier_point_surface(&carrier, p)
+        }
     }
+}
+
+/// The generic-carrier point foot through the engine's public point
+/// projection.
+fn carrier_point_surface(
+    carrier: &ocad_geomalgo::SurfaceCarrier<'_>,
+    p: nalgebra::Point3<f64>,
+) -> Option<(nalgebra::Point3<f64>, (f64, f64), f64)> {
+    carrier.point_surface(p)
+}
+
+/// `xdistcs curve surface t1 t2 nbpoints [tol [warn_tol]]` (the reference
+/// projection-check command): probe `nbpoints` curve points and report
+/// each point's distance to the surface, ` T=<t>\tD=<d>\n` per sample
+/// (prefixed `Error in <curve>:` or `Attention (critical value of
+/// tolerance) :` past the respective thresholds), then the running
+/// maximum's distance and parameter. A sample the curve cannot evaluate
+/// contributes nothing (the reference's evaluation error).
+pub fn xdistcs(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 5 {
+        return Err("Use: xdistcs curve surface t1 t2 nbpoints [tol [warn_tol]]".to_string());
+    }
+    let Some(curve_carrier) = session.carrier3(&args[0]) else {
+        return Err(format!("Error: {} is not a curve!", args[0]));
+    };
+    let surface_carrier = session
+        .surface(&args[1])
+        .ok_or(format!("Error: {} is not a surface!", args[1]))?;
+    let t1 = crate::session::real(session, &args[2])?;
+    let t2 = crate::session::real(session, &args[3])?;
+    // The reference's permissive integers: a failed parse reads 0.
+    let nbpoints = crate::session::try_real(session, &args[4])
+        .map(|v| v as i32)
+        .unwrap_or(0)
+        .max(0) as usize;
+    let error_tol = match args.get(5) {
+        Some(text) => crate::session::real(session, text)?,
+        None => f64::INFINITY,
+    };
+    let warn_tol = match args.get(6) {
+        Some(text) => crate::session::real(session, text)?,
+        None => f64::INFINITY,
+    };
+    let side = surface_side(&surface_carrier);
+    let mut out = String::new();
+    let mut max_dist = 0.0f64;
+    let mut max_param = 0.0f64;
+    if nbpoints > 0 {
+        let step = (t2 - t1) / (nbpoints as f64 - 1.0);
+        for i in 0..nbpoints {
+            let t = if i + 1 == nbpoints {
+                t2
+            } else {
+                t1 + i as f64 * step
+            };
+            let Ok(p) = curve_carrier.point(t) else {
+                continue;
+            };
+            let Some((_, _, dist)) = point_surface_foot(&side, p) else {
+                continue;
+            };
+            if dist > error_tol {
+                out.push_str(&format!("Error in {}:", args[0]));
+            } else if dist > warn_tol {
+                out.push_str("Attention (critical value of tolerance) :");
+            }
+            out.push_str(&format!(
+                " T={}	D={}
+",
+                t, dist
+            ));
+            if dist > max_dist {
+                max_dist = dist;
+                max_param = t;
+            }
+        }
+    }
+    out.push_str(&format!(
+        "Max distance = {}
+",
+        max_dist
+    ));
+    out.push_str(&format!(
+        "Param = {}
+",
+        max_param
+    ));
+    Ok(out)
 }
 
 #[cfg(test)]
