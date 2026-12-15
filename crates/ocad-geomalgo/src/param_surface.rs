@@ -1039,6 +1039,79 @@ fn kernel_tangent(cols: &[Vector3<f64>; 4]) -> [f64; 4] {
     ]
 }
 
+/// The kernel direction closest to `prev` at a near-degenerate pair: the
+/// Jacobian's row space in four parameters is orthonormalized and `prev`
+/// projected onto its orthogonal complement. Near a tangency the Jacobian
+/// rank drops and the determinant minor vector becomes noise; the
+/// continuation direction is the nearest vector in the wider kernel.
+fn kernel_near(cols: &[Vector3<f64>; 4], prev: [f64; 4]) -> Option<[f64; 4]> {
+    let mut basis: Vec<[f64; 4]> = Vec::with_capacity(3);
+    let rows = [
+        [cols[0].x, cols[1].x, cols[2].x, cols[3].x],
+        [cols[0].y, cols[1].y, cols[2].y, cols[3].y],
+        [cols[0].z, cols[1].z, cols[2].z, cols[3].z],
+    ];
+    for mut row in rows {
+        let orig = row.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if orig <= 1.0e-30 {
+            continue;
+        }
+        for q in &basis {
+            let d: f64 = row.iter().zip(q.iter()).map(|(a, b)| a * b).sum();
+            for (rk, qk) in row.iter_mut().zip(q.iter()) {
+                *rk -= d * qk;
+            }
+        }
+        let n = row.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if n <= orig * 1.0e-10 {
+            continue;
+        }
+        for x in &mut row {
+            *x /= n;
+        }
+        basis.push(row);
+    }
+    let mut v = prev;
+    for q in &basis {
+        let d: f64 = v.iter().zip(q.iter()).map(|(a, b)| a * b).sum();
+        for (vk, qk) in v.iter_mut().zip(q.iter()) {
+            *vk -= d * qk;
+        }
+    }
+    let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if n <= 1.0e-10 {
+        return None;
+    }
+    for x in &mut v {
+        *x /= n;
+    }
+    Some(v)
+}
+
+/// The per-surface parameter velocities carrying the unit 3D tangent on
+/// both carriers: solve `[d0 d1] (u, v) = T` for each surface separately.
+/// Unlike the normalised four-parameter kernel vector, this keeps the
+/// physical scale (a tangent direction lies in both tangent planes to
+/// first order) and stays well conditioned where the parameter scales of
+/// the two surfaces differ.
+fn pair_velocity(d: &[Vector3<f64>; 4], tangent: &Vector3<f64>) -> Option<[f64; 4]> {
+    let solve2 = |a: Vector3<f64>, b: Vector3<f64>| -> Option<[f64; 2]> {
+        let aa = a.norm_squared();
+        let ab = a.dot(&b);
+        let bb = b.norm_squared();
+        let det = aa * bb - ab * ab;
+        if det <= aa * bb * 1.0e-24 || det <= 1.0e-300 {
+            return None;
+        }
+        let ra = a.dot(tangent);
+        let rb = b.dot(tangent);
+        Some([(bb * ra - ab * rb) / det, (aa * rb - ab * ra) / det])
+    };
+    let v1 = solve2(d[0], d[1])?;
+    let v2 = solve2(d[2], d[3])?;
+    Some([v1[0], v1[1], v2[0], v2[1]])
+}
+
 struct Joint<'a> {
     a: &'a dyn ParamSurface,
     b: &'a dyn ParamSurface,
@@ -1069,13 +1142,15 @@ impl<'a> Joint<'a> {
         tol: f64,
         frozen: Option<(usize, f64)>,
     ) -> bool {
+        let gate = tol * 1.0e-3;
         for _ in 0..20 {
             let Some((pa, pb, d)) = self.eval(x) else {
                 return false;
             };
             let r3 = pa.coords - pb.coords;
             let r4 = (pa - *pred).dot(tangent);
-            if r3.norm() <= tol && r4.abs() <= tol {
+            let constrained = frozen.is_none();
+            if r3.norm() <= gate && (!constrained || r4.abs() <= gate) {
                 return true;
             }
             if let Some((k, value)) = frozen {
@@ -1083,13 +1158,20 @@ impl<'a> Joint<'a> {
             }
             // The 4 residual rows' coefficients per parameter (columns 2/3
             // negated: the residual is S1 − S2).
-            let coef = [
+            let mut coef = [
                 [d[0].x, d[1].x, -d[2].x, -d[3].x],
                 [d[0].y, d[1].y, -d[2].y, -d[3].y],
                 [d[0].z, d[1].z, -d[2].z, -d[3].z],
                 [d[0].dot(tangent), d[1].dot(tangent), 0.0, 0.0],
             ];
-            let res = [-r3.x, -r3.y, -r3.z, -r4];
+            let mut res = [-r3.x, -r3.y, -r3.z, -r4];
+            if frozen.is_some() {
+                // A border-frozen parameter turns the solve into the three
+                // coincidence equations over the remaining three unknowns:
+                // the plane row belongs to the unconstrained tangent step.
+                coef[3] = [0.0; 4];
+                res[3] = 0.0;
+            }
             // Least squares over the free axes (normal equations); with no
             // frozen axis this is the plain square solve.
             let free: Vec<usize> = (0..4)
@@ -1110,36 +1192,52 @@ impl<'a> Joint<'a> {
                     .sum();
                 jtr[a] = sum;
             }
-            let delta = match n {
-                4 => solve(&jtj, &jtr),
-                3 => solve(&sub3(&jtj), &[jtr[0], jtr[1], jtr[2]])
-                    .map(|d3| [d3[0], d3[1], d3[2], 0.0]),
-                2 => {
-                    let det = jtj[0][0] * jtj[1][1] - jtj[0][1] * jtj[1][0];
-                    if det.abs() <= 1.0e-30 {
-                        None
-                    } else {
-                        Some([
-                            (jtj[1][1] * jtr[0] - jtj[0][1] * jtr[1]) / det,
-                            (jtj[0][0] * jtr[1] - jtj[1][0] * jtr[0]) / det,
-                            0.0,
-                            0.0,
-                        ])
+            let mut delta = [0.0f64; 4];
+            if n == 4 {
+                let Some(d4) = solve(&coef, &res) else {
+                    return false;
+                };
+                delta = d4;
+            } else {
+                let sol: Option<Vec<f64>> = match n {
+                    3 => solve(&sub3(&jtj), &[jtr[0], jtr[1], jtr[2]]).map(|d3| d3.to_vec()),
+                    2 => {
+                        let det = jtj[0][0] * jtj[1][1] - jtj[0][1] * jtj[1][0];
+                        if det.abs() <= 1.0e-30 {
+                            None
+                        } else {
+                            Some(vec![
+                                (jtj[1][1] * jtr[0] - jtj[0][1] * jtr[1]) / det,
+                                (jtj[0][0] * jtr[1] - jtj[1][0] * jtr[0]) / det,
+                            ])
+                        }
                     }
+                    1 => {
+                        let d0 = jtj[0][0];
+                        if d0.abs() <= 1.0e-30 {
+                            None
+                        } else {
+                            Some(vec![jtr[0] / d0])
+                        }
+                    }
+                    _ => None,
+                };
+                let Some(sol) = sol else {
+                    return false;
+                };
+                for (a, &i) in free.iter().enumerate() {
+                    delta[i] = sol[a];
                 }
-                _ => None,
-            };
-            let Some(delta) = delta else {
-                return false;
-            };
-            for (a, &i) in free.iter().enumerate() {
-                x[i] += delta[a];
+            }
+            for k in 0..4 {
+                x[k] += delta[k];
             }
             // Clamp the parameters to their windows.
             self.clamp(x);
         }
-        self.eval(x)
-            .is_some_and(|(pa, pb, _)| (pa.coords - pb.coords).norm() <= tol)
+        self.eval(x).is_some_and(|(pa, pb, _)| {
+            (pa.coords - pb.coords).norm() <= gate && frozen.is_none_or(|_| true)
+        })
     }
 
     fn clamp(&self, x: &mut [f64; 4]) {
@@ -1480,7 +1578,7 @@ pub fn march_param_pair(
     b: &dyn ParamSurface,
     t: &Tolerances,
 ) -> Result<SurfacePairResult, crate::IntersectError> {
-    march_param_pair_impl(a, b, t, None)
+    march_param_pair_impl(a, b, t, None, false)
 }
 
 /// The walk started from an approximate intersection parameter quadruple
@@ -1492,7 +1590,18 @@ pub fn march_param_pair_from(
     t: &Tolerances,
     start: [f64; 4],
 ) -> Result<SurfacePairResult, crate::IntersectError> {
-    march_param_pair_impl(a, b, t, Some(start))
+    march_param_pair_impl(a, b, t, Some(start), false)
+}
+
+/// Joint walker variant that splits a walked line at exact tangency
+/// points of the two carriers (the cylinder-cylinder quartic's
+/// tangent-node pieces of the reference's dedicated solver).
+pub(crate) fn march_param_pair_split(
+    a: &dyn ParamSurface,
+    b: &dyn ParamSurface,
+    t: &Tolerances,
+) -> Result<SurfacePairResult, crate::IntersectError> {
+    march_param_pair_impl(a, b, t, None, true)
 }
 
 fn march_param_pair_impl(
@@ -1500,6 +1609,7 @@ fn march_param_pair_impl(
     b: &dyn ParamSurface,
     t: &Tolerances,
     forced_seed: Option<[f64; 4]>,
+    split_tangencies: bool,
 ) -> Result<SurfacePairResult, crate::IntersectError> {
     let box_ = work_box(a, b, None);
     let (win_a, win_b) = bounded_windows(a, b, &box_);
@@ -1531,7 +1641,7 @@ fn march_param_pair_impl(
     let mut seeds: Vec<[f64; 4]> = Vec::new();
     if let Some(start) = forced_seed {
         let mut x = start;
-        let ok = refine_start(&joint, &mut x, tol);
+        let ok = refine_start(&joint, &mut x, tol * 1.0e-3);
         if ok {
             seeds.push(x);
         }
@@ -1717,8 +1827,21 @@ fn march_param_pair_impl(
         if covered(&lines, &boxes, pa, fleche) {
             continue;
         }
+        let metric = |d: &[Vector3<f64>; 4]| -> f64 {
+            let n1 = d[0].cross(&d[1]);
+            let n2 = d[2].cross(&d[3]);
+            let denom = n1.norm() * n2.norm();
+            if denom > 1.0e-300 {
+                n1.cross(&n2).norm() / denom
+            } else {
+                0.0
+            }
+        };
+        let seed_metric = joint.eval(seed).map(|(_, _, d)| metric(&d)).unwrap_or(1.0);
         let mut forward: Vec<Point3<f64>> = Vec::new();
         let mut backward: Vec<Point3<f64>> = Vec::new();
+        let mut forward_m: Vec<f64> = Vec::new();
+        let mut backward_m: Vec<f64> = Vec::new();
         // A closed forward walk makes the backward pass redundant.
         let mut closed = false;
         // The cadre hardness: a direction that lands on a non-periodic
@@ -1732,12 +1855,13 @@ fn march_param_pair_impl(
             if step_budget == 0 {
                 break;
             }
-            let sink = if direction > 0.0 {
-                &mut forward
+            let (sink, sink_m) = if direction > 0.0 {
+                (&mut forward, &mut forward_m)
             } else {
-                &mut backward
+                (&mut backward, &mut backward_m)
             };
             sink.push(pa);
+            sink_m.push(seed_metric);
             let mut x = *seed;
             let seed_params = *seed;
             let mut pasuv = [pas_base(0), pas_base(1), pas_base(2), pas_base(3)];
@@ -1747,7 +1871,7 @@ fn march_param_pair_impl(
             // The per-parameter resolutions (the reference's Reso: the
             // parameter delta that moves the 3D point by the tolerance).
             let mut step_reso = [tol * 1.0e4; 4];
-            let mut prev_dir = None::<[f64; 4]>;
+            let mut prev_t3 = None::<Vector3<f64>>;
             // The state at the last committed point: the tangent (3D + the
             // per-surface uv velocity pairs) the deflection gates compare
             // against. Retries never advance it.
@@ -1773,36 +1897,57 @@ fn march_param_pair_impl(
                 };
                 let n1 = d[0].cross(&d[1]);
                 let n2 = d[2].cross(&d[3]);
-                let mut tangent = n1.cross(&n2);
-                if tangent.norm_squared() <= 1.0e-30 {
-                    break; // tangency
-                }
-                tangent.normalize_mut();
-                // The 4D velocity: the kernel of the pair's Jacobian (the
-                // reference's per-surface intersection directions), so
-                // both surfaces carry the same 3D velocity along the
-                // tangent. The least-norm right-inverse step (J·v = T) is
-                // orthogonal to the section tangent and only moves through
-                // the Newton correction; it stalls where the two surfaces'
-                // parameter scales differ (the wrong-direction step).
-                let cols = [d[0], d[1], -d[2], -d[3]];
-                let mut vel = kernel_tangent(&cols);
-                if let Some(pv) = prev_dir {
-                    let dot: f64 = pv.iter().zip(&vel).map(|(u, v)| u * v).sum();
-                    if dot < 0.0 {
-                        for v in &mut vel {
-                            *v = -*v;
+                let (n1n, n2n) = (n1.norm(), n2.norm());
+                let cross = n1.cross(&n2);
+                let cross_n = cross.norm();
+                let tangent = if n1n > 1.0e-30 && n2n > 1.0e-30 && cross_n > 1.0e-12 * n1n * n2n {
+                    let mut t = cross / cross_n;
+                    if let Some(pt) = prev_t3 {
+                        if t.dot(&pt) < 0.0 {
+                            t = -t;
                         }
                     }
-                }
+                    t
+                } else if let Some(pt) = prev_t3 {
+                    // Near a tangency the surface normals are parallel and
+                    // the cross product loses its direction: continue on
+                    // the previous tangent projected into the current
+                    // tangent planes.
+                    let mut t = pt;
+                    if n1n > 1.0e-30 {
+                        t -= n1 * (t.dot(&n1) / (n1n * n1n));
+                    }
+                    if n2n > 1.0e-30 {
+                        t -= n2 * (t.dot(&n2) / (n2n * n2n));
+                    }
+                    let l = t.norm();
+                    if l <= 1.0e-12 {
+                        break;
+                    }
+                    t / l
+                } else {
+                    break; // tangency without a continuation direction
+                };
+                prev_t3 = Some(tangent);
+                let cols = [d[0], d[1], -d[2], -d[3]];
+                let vel = match pair_velocity(&d, &tangent) {
+                    Some(v) => v,
+                    None => {
+                        let mut k = kernel_tangent(&cols);
+                        let kn = k.iter().map(|x| x * x).sum::<f64>().sqrt();
+                        if kn <= 1.0e-30 {
+                            break;
+                        }
+                        for x in &mut k {
+                            *x /= kn;
+                        }
+                        k
+                    }
+                };
                 let vn = vel.iter().map(|v| v * v).sum::<f64>().sqrt();
                 if vn <= 1.0e-30 {
                     break;
                 }
-                for v in &mut vel {
-                    *v /= vn;
-                }
-                prev_dir = Some(vel);
                 // The true uv tangents (the Jacobian's kernel), normalized;
                 // the sign is set against the step's own displacement at
                 // the gates (the walk's sens).
@@ -1879,6 +2024,7 @@ fn march_param_pair_impl(
                                 .is_none_or(|q| (q - pa_now).norm() > extent * 1.0e-5)
                             {
                                 sink.push(pa_now);
+                                sink_m.push(metric(&d_cand));
                             }
                         }
                         if direction > 0.0 {
@@ -1890,7 +2036,13 @@ fn march_param_pair_impl(
                     break;
                 }
                 tangent_cand.normalize_mut();
-                let mut kern_cand = kernel_tangent(&[d_cand[0], d_cand[1], -d_cand[2], -d_cand[3]]);
+                if tangent_cand.dot(&tangent) < 0.0 {
+                    tangent_cand = -tangent_cand;
+                }
+                let cols_cand = [d_cand[0], d_cand[1], -d_cand[2], -d_cand[3]];
+                let mut kern_cand = pair_velocity(&d_cand, &tangent_cand).unwrap_or_else(|| {
+                    kernel_near(&cols_cand, vel).unwrap_or_else(|| kernel_tangent(&cols_cand))
+                });
                 let kdot_cand: f64 = kern_cand.iter().zip(&dpar).map(|(a, b)| a * b).sum();
                 if kdot_cand < 0.0 {
                     for v in &mut kern_cand {
@@ -1983,7 +2135,8 @@ fn march_param_pair_impl(
                     const ANG_REF_2D: f64 = std::f64::consts::FRAC_PI_2;
                     const D_MAX: f64 = 7.0;
                     const TOL_AREA: f64 = 100.0;
-                    let mut kern = kernel_tangent(&[d[0], d[1], -d[2], -d[3]]);
+                    let mut kern = pair_velocity(&d, &tangent)
+                        .unwrap_or_else(|| kernel_tangent(&[d[0], d[1], -d[2], -d[3]]));
                     let kdot: f64 = kern.iter().zip(&dpar).map(|(a, b)| a * b).sum();
                     if kdot < 0.0 {
                         for v in &mut kern {
@@ -2158,12 +2311,14 @@ fn march_param_pair_impl(
                         .is_none_or(|q| (q - pa_now).norm() > extent * 1.0e-5)
                 {
                     sink.push(pa_now);
+                    sink_m.push(metric(&d_cand));
                 }
                 if tail_hard && direction > 0.0 || head_hard && direction < 0.0 {
                     break;
                 }
                 stalled = 0;
                 sink.push(pa_now);
+                sink_m.push(metric(&d_cand));
                 // The line-span calibration (the reference's
                 // ComputePasInit): the ceilings rise toward twice pasMax
                 // times the walked line's own uv extent, with the 1%
@@ -2195,29 +2350,76 @@ fn march_param_pair_impl(
             }
         }
         backward.reverse();
+        backward_m.reverse();
         backward.extend(forward);
+        backward_m.extend(forward_m);
         let mut line: Vec<Point3<f64>> = Vec::with_capacity(backward.len());
-        for p in &backward {
+        let mut line_m: Vec<f64> = Vec::with_capacity(backward_m.len());
+        for (idx, p) in backward.iter().enumerate() {
             if line
                 .last()
                 .is_none_or(|q| (q - *p).norm() > extent * 1.0e-5)
             {
                 line.push(*p);
+                line_m.push(backward_m.get(idx).copied().unwrap_or(1.0));
             }
         }
         // A closed line smaller than one seed-cell diagonal is a numerical
         // tangent touch circling in place, not a section curve. (The
         // loop's own closure is the walk's crossing test; the assembled
         // line keeps its walked extent.)
-        let (lo, hi) = polyline_bbox(&line);
-        let is_micro = line.len() >= 8
-            && line.iter().all(|p| p.iter().all(|c| c.is_finite()))
-            && (hi - lo).norm() < extent * 2.0e-3;
-        let splined = polyline_to_spline(&line).is_some();
-        if splined && !is_micro {
-            boxes.push(polyline_bbox(&line));
-            lines.push(line);
-            ends.push((head_hard, tail_hard));
+        let mut split_at: Vec<usize> = Vec::new();
+        if split_tangencies && line.len() > 6 {
+            // Exact tangent nodes show as deep local minima of the
+            // normalized normal cross product along the line.
+            let mut i = 1usize;
+            while i + 1 < line_m.len() {
+                if line_m[i] < 1.0e-2 {
+                    let mut best = i;
+                    let mut j = i;
+                    while j + 1 < line_m.len() && line_m[j + 1] < 1.0e-2 {
+                        j += 1;
+                        if line_m[j] < line_m[best] {
+                            best = j;
+                        }
+                    }
+                    if best > 2 && best + 2 < line.len() {
+                        split_at.push(best);
+                    }
+                    i = j;
+                }
+                i += 1;
+            }
+        }
+        if split_at.is_empty() {
+            split_at.push(0);
+        } else {
+            split_at.insert(0, 0);
+        }
+        let last_idx = line.len() - 1;
+        if split_at.last().copied() != Some(last_idx) {
+            split_at.push(last_idx);
+        }
+        for pair in split_at.windows(2) {
+            let (s, e) = (pair[0], pair[1]);
+            if e <= s {
+                continue;
+            }
+            let piece = line[s..=e].to_vec();
+            let (lo, hi) = polyline_bbox(&piece);
+            let is_micro = split_at.len() <= 2
+                && piece.len() >= 8
+                && piece.iter().all(|p| p.iter().all(|c| c.is_finite()))
+                && (hi - lo).norm() < extent * 2.0e-3;
+            let splined = polyline_to_spline(&piece).is_some();
+            if splined && !is_micro {
+                boxes.push(polyline_bbox(&piece));
+                lines.push(piece);
+                ends.push((
+                    if s == 0 { head_hard } else { true },
+                    if e == last_idx { tail_hard } else { true },
+                ));
+            }
         }
     }
 

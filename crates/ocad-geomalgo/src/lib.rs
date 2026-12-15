@@ -21,5 +21,7 @@ pub use gcc_ana::circ_2d_3_tan::{
     three_lines, three_points, two_circles_line, two_circles_point, two_lines_point,
 };
 pub use param_surface::{ParamSurface, march_imp_param, march_param_pair, march_param_pair_from};
-pub use surface_surface::{IntersectError, SectionCurve, SurfacePairResult, intersect_analytic};
+pub use surface_surface::{
+    IntersectError, SectionCurve, SurfacePairResult, intersect_analytic, intersect_analytic_in,
+};
 pub use surface_surface::{contact_deviation, section_deviation, section_deviation_ranged};

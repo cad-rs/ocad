@@ -243,26 +243,29 @@ pub fn plane(session: &mut Session, args: &[String]) -> Result<String, String> {
     let default_origin = [0.0, 0.0, 0.0];
     let default_axis = [0.0, 0.0, 1.0];
     let default_x = [1.0, 0.0, 0.0];
-    let (origin, axis, x_raw) = if n < 4 {
+    let (origin, axis, x_raw, explicit_x) = if n < 4 {
         // The reference ignores partial coordinates on the bare form.
-        (default_origin, default_axis, default_x)
+        (default_origin, default_axis, default_x, false)
     } else if n < 7 {
         (
             crate::session::triple_at(session, args, 1)?,
             default_axis,
             default_x,
+            false,
         )
     } else if n < 10 {
         (
             crate::session::triple_at(session, args, 1)?,
             crate::session::triple_at(session, args, 4)?,
             default_x,
+            false,
         )
     } else if n < 13 {
         (
             crate::session::triple_at(session, args, 1)?,
             crate::session::triple_at(session, args, 4)?,
             crate::session::triple_at(session, args, 7)?,
+            true,
         )
     } else {
         return Err("Syntax error".to_string());
@@ -275,11 +278,11 @@ pub fn plane(session: &mut Session, args: &[String]) -> Result<String, String> {
     }
     let axis = axis.normalize();
     let x_raw = nalgebra::Vector3::new(x_raw[0], x_raw[1], x_raw[2]);
-    // The placed frame (P, D, UX): the x direction orthogonalizes against
-    // the axis; a degenerate projection falls back to the automatic x
-    // direction.
+    // The placed frame (P, D, UX): an explicit x direction orthogonalizes
+    // against the axis; without one the reference's automatic in-plane
+    // reference direction applies.
     let x_part = x_raw - axis * x_raw.dot(&axis);
-    let x_dir = if x_part.norm() <= 1e-12 {
+    let x_dir = if !explicit_x || x_part.norm() <= 1e-12 {
         ocad_geom::default_plane_x_dir(axis)
     } else {
         x_part.normalize()
@@ -332,14 +335,15 @@ fn anasurface(session: &mut Session, args: &[String], kind: AnaKind) -> Result<S
     let n = args.len();
     let default_axis = [0.0, 0.0, 1.0];
     let default_x = [1.0, 0.0, 0.0];
-    let (origin, axis, x_raw, slot) = if n < 4 {
-        ([0.0, 0.0, 0.0], default_axis, default_x, 1usize)
+    let (origin, axis, x_raw, slot, explicit_x) = if n < 4 {
+        ([0.0, 0.0, 0.0], default_axis, default_x, 1usize, false)
     } else if n < 7 {
         (
             crate::session::triple_at(session, args, 1)?,
             default_axis,
             default_x,
             4,
+            false,
         )
     } else if n < 10 {
         (
@@ -347,6 +351,7 @@ fn anasurface(session: &mut Session, args: &[String], kind: AnaKind) -> Result<S
             crate::session::triple_at(session, args, 4)?,
             default_x,
             7,
+            false,
         )
     } else if n < 13 {
         (
@@ -354,6 +359,7 @@ fn anasurface(session: &mut Session, args: &[String], kind: AnaKind) -> Result<S
             crate::session::triple_at(session, args, 4)?,
             crate::session::triple_at(session, args, 7)?,
             10,
+            true,
         )
     } else {
         return Err("Syntax error".to_string());
@@ -367,7 +373,7 @@ fn anasurface(session: &mut Session, args: &[String], kind: AnaKind) -> Result<S
     let axis = axis.normalize();
     let x_raw = nalgebra::Vector3::new(x_raw[0], x_raw[1], x_raw[2]);
     let x_part = x_raw - axis * x_raw.dot(&axis);
-    let x_dir = if x_part.norm() <= 1e-12 {
+    let x_dir = if !explicit_x || x_part.norm() <= 1e-12 {
         ocad_geom::default_plane_x_dir(axis)
     } else {
         x_part.normalize()
@@ -735,5 +741,34 @@ mod tests {
             .and_then(|text| text.parse::<f64>().ok())
             .expect("the Mass line parses");
         assert!((value - 13.8136).abs() < 13.8136 * 0.01, "mass {value}");
+    }
+
+    /// The default in-plane X direction of the placed analytic frames
+    /// follows the reference's automatic algorithm when no explicit UX
+    /// triple is given (the Y-axis sets X to +Z, not +X).
+    #[test]
+    fn analytic_default_x_direction_matches_the_reference() {
+        let mut s = Session::new();
+        cylinder(
+            &mut s,
+            &[
+                "c".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "0".into(),
+                "5".into(),
+            ],
+        )
+        .unwrap();
+        let carrier = s.surface("c").unwrap();
+        let Surface::Cylinder(c) = carrier.surface else {
+            panic!("expected a cylinder");
+        };
+        assert_eq!(c.axis(), nalgebra::Vector3::new(0.0, 1.0, 0.0));
+        assert_eq!(c.x_dir(), nalgebra::Vector3::new(0.0, 0.0, 1.0));
+        assert_eq!(c.y_dir(), nalgebra::Vector3::new(1.0, 0.0, 0.0));
     }
 }

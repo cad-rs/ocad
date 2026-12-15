@@ -39,7 +39,7 @@ macro_rules! specimen {
     };
 }
 
-const SPECIMENS: [Specimen; 22] = [
+const SPECIMENS: [Specimen; 29] = [
     specimen! {
         name: "bug139",
         a: "OCC139-1.draw",
@@ -127,6 +127,96 @@ const SPECIMENS: [Specimen; 22] = [
         tol: None,
         prefix: "",
         surfaces: ("s1", "s2"),
+    },
+    specimen! {
+        name: "bug23178",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "cylinder s1 4.999999999813 1.35836143386791 0.20975890778078 -1 0 0 0 0 1 10\ncylinder s2 9.999999999813 9.1401960568287 0.11837300583107 0 -0.75870713028692 0.651431877061437 0 -0.651431877061437 -0.75870713028692 5\n",
+        surfaces: ("s1", "s2"),
+    },
+    specimen! {
+        name: "bug28222_2",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "cylinder s1 -35 13.3706576198285 30.5814570420266 0 -0.258819045102521 -0.965925826289068 0 0.965925826289068 -0.258819045102521 11\ncylinder s2 0 0 0 1 0 0 0 0 -1 16.5\n",
+        surfaces: ("s1", "s2"),
+    },
+    specimen! {
+        name: "bug28222_3",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "cylinder s1 -9 -5 -2.2058 0 -1 0 0.001\ncylinder s2 0 0 -2.2058 0 0 -1 9\n",
+        surfaces: ("s1", "s2"),
+    },
+    specimen! {
+        name: "bug24648",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "cone s1 60 0\ntorus s2 30 20\n",
+        surfaces: ("s1", "s2"),
+    },
+    Specimen {
+        name: "bug30202_2",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+set dir /Users/alex/works/opencascade-dataset-7.9.0/brep
+restore [file join $dir bug30202_src.brep] b1
+restore [file join $dir bug30202_tool.brep] b2
+explode b1 f
+explode b2 f
+puts "TRUTH:dump15:[string range [string map {"\n" " | "} [dump b1_5]] 0 500]"
+puts "TRUTH:dump27:[string range [string map {"\n" " | "} [dump b2_7]] 0 500]"
+if {[catch {bopcurves b1_5 b2_7 -2d} msg]} { puts "TRUTH:bop:err $msg" } else { puts "TRUTH:bop:[join [split $msg "\n"] " | "]" }
+"#,
+        ),
+    },
+    specimen! {
+        name: "bug28222_1",
+        a: "bug28222_s1_cyl_read_d2.draw",
+        b: "bug28222_s2_cyl_read_d2.draw",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
+    },
+    Specimen {
+        name: "bug24772",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+set dir /Users/alex/works/opencascade-dataset-7.9.0
+restore [file join $dir brep bug24772_s1.draw] s1
+restore [file join $dir brep bug24772_s2.draw] s2
+restore [file join $dir others bug24772_s3.draw] s3
+foreach {tag a b} {r1 s1 s2 r2 s2 s3} {
+  puts "TRUTH:${tag}.log:[join [split [intersect $tag $a $b] " "] " | "]"
+  foreach c [lsort [directory ${tag}*]] {
+    if {[catch {
+      bounds $c u1 u2
+      set lo [dval u1]; set hi [dval u2]
+      cvalue $c $lo ax ay az
+      cvalue $c $hi bx by bz
+      set w [string map {"\n" " "} [whatis $c]]
+      set lm [string map {"\n" " "} [length $c 1e-4]]
+      puts "TRUTH:$c:${w}|bounds=$lo $hi|start=[dval ax] [dval ay] [dval az]|end=[dval bx] [dval by] [dval bz]|len=$lm"
+    } emsg]} { puts "TRUTH:$c:err $emsg" }
+  }
+}
+"#,
+        ),
     },
     specimen! {
         name: "bug25898",

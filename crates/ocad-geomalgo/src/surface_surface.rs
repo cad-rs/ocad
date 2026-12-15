@@ -93,6 +93,20 @@ pub fn intersect_analytic(
     b: &AnalyticSurface,
     t: &Tolerances,
 ) -> Result<SurfacePairResult, IntersectError> {
+    intersect_analytic_in(a, b, t, None, None)
+}
+
+/// [`intersect_analytic`] with optional carrier UV windows (flat
+/// `(u1, u2, v1, v2)` tuples) for the marching fallbacks: the exact
+/// ladder answers whole-curve sections that callers clip afterwards,
+/// while the joint walk seeds and stays inside the face windows.
+pub fn intersect_analytic_in(
+    a: &AnalyticSurface,
+    b: &AnalyticSurface,
+    t: &Tolerances,
+    win_a: Option<(f64, f64, f64, f64)>,
+    win_b: Option<(f64, f64, f64, f64)>,
+) -> Result<SurfacePairResult, IntersectError> {
     match (a, b) {
         (AnalyticSurface::Plane(p1), AnalyticSurface::Plane(p2)) => Ok(plane_plane(p1, p2, t)),
         (AnalyticSurface::Plane(p), AnalyticSurface::Cylinder(c)) => plane_cylinder(p, c, t),
@@ -104,7 +118,7 @@ pub fn intersect_analytic(
         (AnalyticSurface::Plane(p), AnalyticSurface::Torus(tr))
         | (AnalyticSurface::Torus(tr), AnalyticSurface::Plane(p)) => match plane_torus(p, tr, t) {
             Some(result) => Ok(result),
-            None => march_pair(a, b, t),
+            None => march_pair_win(a, b, t, win_a, win_b),
         },
         (AnalyticSurface::Cylinder(c1), AnalyticSurface::Cylinder(c2)) => {
             let parallel = c1.axis().cross(&c2.axis()).norm() < t.angular;
@@ -114,7 +128,7 @@ pub fn intersect_analytic(
             if let Some(point) = cylinder_cylinder_skew_tangent(c1, c2, t) {
                 return Ok(SurfacePairResult::Points(vec![point]));
             }
-            march_pair(a, b, t)
+            march_pair_win(a, b, t, win_a, win_b)
         }
         (AnalyticSurface::Cone(c), AnalyticSurface::Sphere(sp))
         | (AnalyticSurface::Sphere(sp), AnalyticSurface::Cone(c)) => {
@@ -122,7 +136,7 @@ pub fn intersect_analytic(
         }
         (AnalyticSurface::Cone(c1), AnalyticSurface::Cone(c2)) => match cone_cone(c1, c2, t) {
             Some(result) => Ok(result),
-            None => march_pair(a, b, t),
+            None => march_pair_win(a, b, t, win_a, win_b),
         },
         (AnalyticSurface::Cylinder(c), AnalyticSurface::Torus(tor))
         | (AnalyticSurface::Torus(tor), AnalyticSurface::Cylinder(c)) => {
@@ -134,7 +148,17 @@ pub fn intersect_analytic(
                 }),
             }
         }
-        (x, y) if carries_implicit(x) && carries_implicit(y) => march_pair(a, b, t),
+        (AnalyticSurface::Cone(c), AnalyticSurface::Torus(tor))
+        | (AnalyticSurface::Torus(tor), AnalyticSurface::Cone(c)) => match cone_torus(c, tor, t) {
+            Some(result) => Ok(result),
+            None => Err(IntersectError::UnsupportedPair {
+                a: "cone",
+                b: "torus",
+            }),
+        },
+        (x, y) if carries_implicit(x) && carries_implicit(y) => {
+            march_pair_win(a, b, t, win_a, win_b)
+        }
         (x, y) => Err(IntersectError::UnsupportedPair {
             a: kind_name(x),
             b: kind_name(y),
@@ -215,75 +239,6 @@ impl<'a> Implicit for ImplicitOf<'a> {
             ImplicitOf::Torus(x) => x.work_extent(),
         }
     }
-}
-
-/// The seed grid: the (u, v) sample values per carrier kind — angle
-/// axes span one turn, linear axes clip to the work extent.
-fn seed_axes(s: &ImplicitOf<'_>, extent: f64) -> (Vec<f64>, Vec<f64>) {
-    let angles = |steps: usize| -> Vec<f64> {
-        (0..=steps)
-            .map(|k| std::f64::consts::TAU * k as f64 / steps as f64)
-            .collect()
-    };
-    let line = |lo: f64, hi: f64, steps: usize| -> Vec<f64> {
-        (0..steps)
-            .map(|k| lo + (hi - lo) * k as f64 / (steps - 1) as f64)
-            .collect()
-    };
-    match s {
-        ImplicitOf::Plane(_) => (line(-extent, extent, 21), line(-extent, extent, 21)),
-        ImplicitOf::Cylinder(_) => (angles(24), line(-extent, extent, 21)),
-        ImplicitOf::Cone(_) => (angles(24), line(-extent, extent, 21)),
-        ImplicitOf::Sphere(_) => (
-            angles(24),
-            line(
-                -std::f64::consts::FRAC_PI_2,
-                std::f64::consts::FRAC_PI_2,
-                21,
-            ),
-        ),
-        ImplicitOf::Torus(_) => (angles(24), angles(24)),
-    }
-}
-
-/// The surface point at (u, v) per carrier kind (the seed sampler).
-fn sample_point(s: &ImplicitOf<'_>, u: f64, v: f64) -> Point3<f64> {
-    match s {
-        ImplicitOf::Plane(x) => x.point(u, v),
-        ImplicitOf::Cylinder(x) => x.point(u, v),
-        ImplicitOf::Cone(x) => x.point(u, v),
-        ImplicitOf::Sphere(x) => x.point(u, v),
-        ImplicitOf::Torus(x) => x.point(u, v),
-    }
-}
-
-/// Newton-corrects `p` onto the simultaneous zero set of the two
-/// implicit forms: the least-squares step of the 2x3 system, iterated a
-/// bounded count. Returns the corrected point and whether it landed.
-fn correct_pair(a: &ImplicitOf<'_>, b: &ImplicitOf<'_>, p: &mut Point3<f64>) -> bool {
-    for _ in 0..12 {
-        let f1 = a.value(*p);
-        let f2 = b.value(*p);
-        if f1.abs() < 1.0e-11 && f2.abs() < 1.0e-11 {
-            return true;
-        }
-        let g1 = a.gradient(*p);
-        let g2 = b.gradient(*p);
-        // The least-squares step: delta = J^T (J J^T)^-1 (-F).
-        let g11 = g1.dot(&g1);
-        let g12 = g1.dot(&g2);
-        let g22 = g2.dot(&g2);
-        let det = g11 * g22 - g12 * g12;
-        if det.abs() < 1.0e-30 {
-            return false;
-        }
-        let w1 = (-f1 * g22 + f2 * g12) / det;
-        let w2 = (-f2 * g11 + f1 * g12) / det;
-        *p += g1 * w1 + g2 * w2;
-    }
-    let f1 = a.value(*p);
-    let f2 = b.value(*p);
-    f1.abs() < 1.0e-11 && f2.abs() < 1.0e-11
 }
 
 /// The plane-cone section: the exact conic the cutting plane carves from
@@ -515,7 +470,7 @@ fn cone_cone(c1: &Cone, c2: &Cone, t: &Tolerances) -> Option<SurfacePairResult> 
     if a1.cross(&a2).norm() > t.angular {
         return None;
     }
-    if (c1.semi_angle().abs() - c2.semi_angle().abs()).abs() > t.angular {
+    if (c1.semi_angle().abs() - c2.semi_angle().abs()).abs() > t.linear.max(t.angular) {
         return None;
     }
     let d = c2.apex() - c1.apex();
@@ -658,199 +613,235 @@ pub(crate) fn polyline_to_spline(points: &[Point3<f64>]) -> Option<SectionCurve>
     Some(SectionCurve::Spline(spline))
 }
 
-/// The marching tier for a pair of surfaces carrying implicit forms:
-/// seeds from a grid sign-change scan of one surface sampled over the
-/// other's zero set, then the tangent walk with least-squares Newton
-/// correction, closed loops preferred (the reference's walking lines).
+/// The parametric view of one analytic carrier: the port the joint
+/// parametric walker consumes for the quadric-quartic fallback pairs
+/// (cylinder-cylinder, general cylinder-cone, plane-torus, cone-cone).
+struct AnalyticPort<'a> {
+    surface: &'a AnalyticSurface,
+    win: Option<((f64, f64), (f64, f64))>,
+}
+
+impl<'a> AnalyticPort<'a> {
+    fn windowed(s: &'a AnalyticSurface, win: Option<(f64, f64, f64, f64)>) -> Self {
+        Self {
+            surface: s,
+            win: win.map(|(u0, u1, v0, v1)| ((u0, u1), (v0, v1))),
+        }
+    }
+}
+
+impl crate::param_surface::ParamSurface for AnalyticPort<'_> {
+    fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, ocad_geom::GeomError> {
+        Ok(match self.surface {
+            AnalyticSurface::Plane(x) => x.point(u, v),
+            AnalyticSurface::Cylinder(x) => x.point(u, v),
+            AnalyticSurface::Cone(x) => x.point(u, v),
+            AnalyticSurface::Sphere(x) => x.point(u, v),
+            AnalyticSurface::Torus(x) => x.point(u, v),
+        })
+    }
+
+    fn derivatives(
+        &self,
+        u: f64,
+        v: f64,
+    ) -> Result<(Vector3<f64>, Vector3<f64>), ocad_geom::GeomError> {
+        use ocad_math::deterministic::{cos, sin};
+        Ok(match self.surface {
+            AnalyticSurface::Plane(x) => (x.u_dir(), x.v_dir()),
+            AnalyticSurface::Cylinder(x) => {
+                let (cu, su) = (cos(u), sin(u));
+                let tangent = x.y_dir() * cu - x.x_dir() * su;
+                (tangent * x.radius(), x.axis())
+            }
+            AnalyticSurface::Cone(x) => {
+                let (cu, su) = (cos(u), sin(u));
+                let radial = x.x_dir() * cu + x.y_dir() * su;
+                let tangent = x.y_dir() * cu - x.x_dir() * su;
+                let t = ocad_math::deterministic::tan(x.semi_angle());
+                (tangent * (v * t), x.axis() + radial * t)
+            }
+            AnalyticSurface::Sphere(x) => {
+                let (cu, su) = (cos(u), sin(u));
+                let (cv, sv) = (cos(v), sin(v));
+                let radial = x.x_dir() * cu + x.y_dir() * su;
+                let tangent = x.y_dir() * cu - x.x_dir() * su;
+                let r = x.radius();
+                (
+                    tangent * (r * cv),
+                    radial * (-r * sv) + x.z_dir() * (r * cv),
+                )
+            }
+            AnalyticSurface::Torus(x) => {
+                let (cu, su) = (cos(u), sin(u));
+                let (cv, sv) = (cos(v), sin(v));
+                let radial = x.x_dir() * cu + x.y_dir() * su;
+                let tangent = x.y_dir() * cu - x.x_dir() * su;
+                let ring = x.major_radius() + x.minor_radius() * cv;
+                let r = x.minor_radius();
+                (tangent * ring, radial * (-r * sv) + x.z_dir() * (r * cv))
+            }
+        })
+    }
+
+    fn window(&self) -> ((f64, f64), (f64, f64)) {
+        if let Some(win) = self.win {
+            return win;
+        }
+        const TAU: f64 = std::f64::consts::TAU;
+        match self.surface {
+            AnalyticSurface::Plane(_) => (
+                (f64::NEG_INFINITY, f64::INFINITY),
+                (f64::NEG_INFINITY, f64::INFINITY),
+            ),
+            AnalyticSurface::Cylinder(_) | AnalyticSurface::Cone(_) => {
+                ((0.0, TAU), (f64::NEG_INFINITY, f64::INFINITY))
+            }
+            AnalyticSurface::Sphere(_) => (
+                (0.0, TAU),
+                (-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2),
+            ),
+            AnalyticSurface::Torus(_) => ((0.0, TAU), (0.0, TAU)),
+        }
+    }
+
+    fn u_period(&self) -> Option<f64> {
+        match self.surface {
+            AnalyticSurface::Plane(_) => None,
+            _ => Some(std::f64::consts::TAU),
+        }
+    }
+
+    fn v_period(&self) -> Option<f64> {
+        match self.surface {
+            AnalyticSurface::Torus(_) => Some(std::f64::consts::TAU),
+            _ => None,
+        }
+    }
+
+    fn window_near(&self, target: Point3<f64>, scale: f64) -> ((f64, f64), (f64, f64)) {
+        let fit = |range: (f64, f64), clip: Option<(f64, f64)>| -> (f64, f64) {
+            match clip {
+                Some((lo, hi)) if lo.is_finite() && hi.is_finite() => {
+                    (range.0.max(lo), range.1.min(hi))
+                }
+                Some((lo, hi)) => (
+                    if lo.is_finite() {
+                        range.0.max(lo)
+                    } else {
+                        range.0
+                    },
+                    if hi.is_finite() {
+                        range.1.min(hi)
+                    } else {
+                        range.1
+                    },
+                ),
+                None => range,
+            }
+        };
+        let base = match self.surface {
+            AnalyticSurface::Plane(x) => {
+                let rel = target - x.origin();
+                let uc = rel.dot(&x.u_dir());
+                let vc = rel.dot(&x.v_dir());
+                ((uc - scale, uc + scale), (vc - scale, vc + scale))
+            }
+            AnalyticSurface::Cylinder(x) => {
+                let vc = (target - x.origin()).dot(&x.axis());
+                ((0.0, std::f64::consts::TAU), (vc - scale, vc + scale))
+            }
+            AnalyticSurface::Cone(x) => {
+                let axis = x.axis();
+                let rel = target - x.apex();
+                let a_c = rel.dot(&axis);
+                let r_c = (rel - axis * a_c).norm();
+                let tan_abs = ocad_math::deterministic::tan(x.semi_angle()).abs();
+                let axial = (a_c - scale, a_c + scale);
+                if tan_abs > 1.0e-30 {
+                    let v_rad = (r_c + scale) / tan_abs;
+                    let (lo, hi) = (axial.0.max(-v_rad), axial.1.min(v_rad));
+                    if lo <= hi {
+                        return ((0.0, std::f64::consts::TAU), (lo, hi));
+                    }
+                }
+                ((0.0, std::f64::consts::TAU), axial)
+            }
+            _ => self.window(),
+        };
+        match self.win {
+            Some((wu, wv)) => (fit(base.0, Some(wu)), fit(base.1, Some(wv))),
+            None => base,
+        }
+    }
+
+    fn anchor(&self) -> Point3<f64> {
+        match self.surface {
+            AnalyticSurface::Plane(x) => x.origin(),
+            AnalyticSurface::Cylinder(x) => x.origin(),
+            AnalyticSurface::Cone(x) => x.apex(),
+            AnalyticSurface::Sphere(x) => x.center(),
+            AnalyticSurface::Torus(x) => x.center(),
+        }
+    }
+
+    fn extent_hint(&self) -> f64 {
+        match self.surface {
+            AnalyticSurface::Plane(_) | AnalyticSurface::Cone(_) => 10.0,
+            AnalyticSurface::Cylinder(x) => x.radius() * 4.0 + 10.0,
+            AnalyticSurface::Sphere(x) => x.radius() * 4.0 + 10.0,
+            AnalyticSurface::Torus(x) => (x.major_radius() + x.minor_radius()) * 2.0 + 10.0,
+        }
+    }
+
+    fn mesh_counts(&self) -> Option<(usize, usize)> {
+        Some((15, 15))
+    }
+}
+
+/// The marching tier for a pair of analytic surfaces carrying implicit
+/// forms: the joint parametric walk over the two carriers' natural
+/// domains. The reference's implicit-implicit tier builds its walking
+/// lines on the same pair of surface parameters (the cylinder-cylinder
+/// quartic path in particular splits at both carriers' seams).
 fn march_pair(
     a: &AnalyticSurface,
     b: &AnalyticSurface,
-    _t: &Tolerances,
+    t: &Tolerances,
 ) -> Result<SurfacePairResult, IntersectError> {
-    let ia = ImplicitOf::of(a).ok_or(IntersectError::UnsupportedPair {
-        a: kind_name(a),
-        b: kind_name(b),
-    })?;
-    let ib = ImplicitOf::of(b).ok_or(IntersectError::UnsupportedPair {
-        a: kind_name(a),
-        b: kind_name(b),
-    })?;
-    // The work box centers on the pair's geometry (the corpus pairs sit
-    // far from the origin): anchors are the carriers' anchor points, the
-    // extent swallows both carriers' own extents and the anchor gap.
-    let anchor = |s: &ImplicitOf<'_>| match s {
-        ImplicitOf::Plane(x) => x.origin(),
-        ImplicitOf::Cylinder(x) => x.origin(),
-        ImplicitOf::Cone(x) => x.apex(),
-        ImplicitOf::Sphere(x) => x.center(),
-        ImplicitOf::Torus(x) => x.center(),
+    march_pair_win(a, b, t, None, None)
+}
+
+fn march_pair_win(
+    a: &AnalyticSurface,
+    b: &AnalyticSurface,
+    t: &Tolerances,
+    win_a: Option<(f64, f64, f64, f64)>,
+    win_b: Option<(f64, f64, f64, f64)>,
+) -> Result<SurfacePairResult, IntersectError> {
+    // A plane's parameter frame has no seams: the level-set walk on the
+    // plane's (u, v) domain carries the whole section as one closed curve
+    // (the other carrier's implicit form is the level function).
+    if let AnalyticSurface::Plane(_) = a {
+        let port = AnalyticPort::windowed(a, win_a);
+        return crate::param_surface::march_imp_param(b, &port, t);
+    }
+    if let AnalyticSurface::Plane(_) = b {
+        let port = AnalyticPort::windowed(b, win_b);
+        return crate::param_surface::march_imp_param(a, &port, t);
+    }
+    let pa = AnalyticPort::windowed(a, win_a);
+    let pb = AnalyticPort::windowed(b, win_b);
+    let both_cylinders = matches!(
+        (a, b),
+        (AnalyticSurface::Cylinder(_), AnalyticSurface::Cylinder(_))
+    );
+    let result = if both_cylinders {
+        crate::param_surface::march_param_pair_split(&pa, &pb, t)?
+    } else {
+        crate::param_surface::march_param_pair(&pa, &pb, t)?
     };
-    let anchor_a = anchor(&ia);
-    let anchor_b = anchor(&ib);
-    let center = nalgebra::Point3::from((anchor_a.coords + anchor_b.coords) * 0.5);
-    let extent = ia
-        .work_extent()
-        .max(ib.work_extent())
-        .max((anchor_a - anchor_b).norm() * 1.5);
-
-    // -- Seeds: sample surface `a` over its parametric grid; each grid
-    // point sits on `a`, so a sign change of `b.value` across a grid edge
-    // brackets a crossing.
-    let (us, vs) = seed_axes(&ia, extent);
-    let mut seeds: Vec<Point3<f64>> = Vec::new();
-    // Grid edges run along BOTH axes: a section that varies along u
-    // (a plane through a sphere's poles) never changes sign along v.
-    let scan_edge = |p0: Point3<f64>, p1: Point3<f64>, seeds: &mut Vec<_>| {
-        let f0 = ib.value(p0);
-        let f1 = ib.value(p1);
-        if (f0 > 0.0) != (f1 > 0.0) {
-            // Bisection on the chord, then pair correction.
-            let mut lo = 0.0f64;
-            let mut hi = 1.0f64;
-            let mut pm = p0.lerp(&p1, 0.5);
-            for _ in 0..40 {
-                let frac = lo + (hi - lo) * 0.5;
-                pm = p0.lerp(&p1, frac);
-                if (ib.value(pm) > 0.0) == (f0 > 0.0) {
-                    lo = frac;
-                } else {
-                    hi = frac;
-                }
-            }
-            let mut seed = pm;
-            if correct_pair(&ia, &ib, &mut seed)
-                && seeds.iter().all(|s| (s - seed).norm() > extent * 1.0e-3)
-            {
-                seeds.push(seed);
-            }
-        }
-    };
-    for &u in &us {
-        for w in vs.windows(2) {
-            scan_edge(
-                sample_point(&ia, u, w[0]),
-                sample_point(&ia, u, w[1]),
-                &mut seeds,
-            );
-        }
-    }
-    for &v in &vs {
-        for w in us.windows(2) {
-            scan_edge(
-                sample_point(&ia, w[0], v),
-                sample_point(&ia, w[1], v),
-                &mut seeds,
-            );
-        }
-    }
-    if seeds.is_empty() {
-        return Ok(SurfacePairResult::Empty);
-    }
-
-    // -- Walk each seed in both directions; lines whose new points fall
-    // near an existing line are dropped (the same sheet branch).
-    let step = extent / 100.0;
-    let max_steps = 4000;
-    let mut lines: Vec<Vec<Point3<f64>>> = Vec::new();
-    for seed in &seeds {
-        let covered = lines
-            .iter()
-            .any(|line| line.iter().any(|p| (p - seed).norm() < step * 2.0));
-        if covered {
-            continue;
-        }
-        let mut forward = vec![*seed];
-        let mut backward: Vec<Point3<f64>> = Vec::new();
-        for direction in [1.0, -1.0] {
-            let mut p = *seed;
-            let mut prev_tangent = None::<Vector3<f64>>;
-            let sink = match direction {
-                1.0 => &mut forward,
-                _ => &mut backward,
-            };
-            for _ in 0..max_steps {
-                let g1 = ia.gradient(p);
-                let g2 = ib.gradient(p);
-                let mut tangent = g1.cross(&g2);
-                let tnorm = tangent.norm();
-                if tnorm < 1.0e-14 {
-                    break; // tangency or degenerate contact
-                }
-                tangent /= tnorm;
-                if let Some(prev) = prev_tangent {
-                    if tangent.dot(&prev) < 0.0 {
-                        tangent = -tangent;
-                    }
-                }
-                prev_tangent = Some(tangent);
-                let mut next = p + tangent * (step * direction);
-                if !correct_pair(&ia, &ib, &mut next) {
-                    break;
-                }
-                let moved = (next - p).norm();
-                if moved < step * 1.0e-6 {
-                    break;
-                }
-                p = next;
-                if nalgebra::Vector3::from(p - center).norm() > extent * 4.0 {
-                    break; // left the work box (an open branch)
-                }
-                // Closure: back within one step of the seed (the final
-                // trim below keeps only the first lap when the walk
-                // re-approaches later).
-                if sink.len() > 8 && (p - *seed).norm() < step {
-                    break;
-                }
-                // Already covered by another line.
-                if !sink.is_empty()
-                    && lines
-                        .iter()
-                        .any(|line| line.iter().any(|q| (q - p).norm() < step * 1.5))
-                {
-                    break;
-                }
-                sink.push(p);
-            }
-        }
-        backward.reverse();
-        backward.extend(forward);
-        // Hygiene: collapse near-duplicate consecutive points, then trim
-        // the retrace — the smallest index back within one step of the
-        // start ends the loop (a walked loop's points need not pass
-        // through the seed, so the in-walk check cannot be exact).
-        let mut line: Vec<Point3<f64>> = Vec::with_capacity(backward.len());
-        for p in &backward {
-            if line.last().is_none_or(|q| (q - p).norm() > step * 0.1) {
-                line.push(*p);
-            }
-        }
-        let mut close_at = None;
-        for k in 8..line.len() {
-            if (line[k] - line[0]).norm() < step {
-                close_at = Some(k);
-                break;
-            }
-        }
-        if let Some(k) = close_at {
-            line.truncate(k + 1);
-        }
-        if let Some(curve) = polyline_to_spline(&line) {
-            lines.push(line);
-            let _ = curve;
-        }
-    }
-
-    // -- Convert to splines.
-    let mut curves = Vec::new();
-    for line in &lines {
-        if let Some(curve) = polyline_to_spline(line) {
-            curves.push(curve);
-        }
-    }
-    match curves.len() {
-        0 => Ok(SurfacePairResult::Empty),
-        _ => Ok(SurfacePairResult::Curves(curves)),
-    }
+    Ok(result)
 }
 
 /// Stable names for the register (G-12).
@@ -1131,18 +1122,17 @@ fn cylinder_cylinder_skew_tangent(
         return None;
     }
     let (r1, r2) = (c1.radius(), c2.radius());
-    let external = t.within(dist, r1 + r2);
-    let internal = dist > t.linear && t.within(dist, (r1 - r2).abs());
-    if !external && !internal {
+    // Only the external contact (axis distance = r1 + r2) is an isolated
+    // point; the internal separation (|r1 - r2|) still carries a curve
+    // (the surfaces meet away from the closest feet), so the walkers own
+    // that case.
+    if !t.within(dist, r1 + r2) {
         return None;
     }
     // The contact sits on the perpendicular line, at cylinder 1's radius
-    // from its foot: toward cylinder 2 for an external touch or when
-    // cylinder 1 is the outer one; away from it when cylinder 1 rides
-    // inside cylinder 2's waist.
+    // from its foot toward cylinder 2.
     let perp = (foot2 - foot1) / dist;
-    let sign = if external || r1 >= r2 { 1.0 } else { -1.0 };
-    Some(foot1 + perp * (r1 * sign))
+    Some(foot1 + perp * r1)
 }
 
 /// Deterministic in-plane orthonormal frame for a unit normal: cross with
@@ -1190,6 +1180,79 @@ fn cylinder_torus(
     match curves.len() {
         0 => Some(SurfacePairResult::Empty),
         _ => Some(SurfacePairResult::Curves(curves)),
+    }
+}
+
+/// Coaxial cone and ring torus: the two meridian branches around the
+/// apex (z relative to the torus center) with `rho = |w| tan(semi)` cut
+/// the tube circle `(rho - R)^2 + z^2 = r^2`, each branch a quadratic in
+/// the axial coordinate; up to four coaxial circles.
+fn cone_torus(c: &Cone, tor: &ocad_geom::Torus, t: &Tolerances) -> Option<SurfacePairResult> {
+    let r_maj = tor.major_radius();
+    let r_min = tor.minor_radius();
+    if r_min >= r_maj {
+        return None;
+    }
+    let axis = tor.z_dir();
+    if tor.z_dir().cross(&c.axis()).norm() > t.angular {
+        return None;
+    }
+    let rel = c.apex() - tor.center();
+    let h = rel.dot(&axis);
+    if (rel - axis * h).norm() > t.linear {
+        return None;
+    }
+    let k = ocad_math::deterministic::tan(c.semi_angle()).abs();
+    if !k.is_finite() || k <= 1.0e-15 {
+        return None;
+    }
+    let a = k * k + 1.0;
+    let c0 = r_maj * r_maj + h * h - r_min * r_min;
+    let mut circles: Vec<SectionCurve> = Vec::new();
+    let mut add_root = |w: f64| {
+        let radius = k * w.abs();
+        if radius <= t.linear {
+            return;
+        }
+        let center = tor.center() + axis * (h + w);
+        if circles.iter().any(|q| match q {
+            SectionCurve::Circle(circ) => {
+                (circ.center() - center).norm() <= t.linear
+                    && (circ.radius() - radius).abs() <= t.linear
+            }
+            _ => false,
+        }) {
+            return;
+        }
+        if let Ok(circle) = Circle3::try_new(center, tor.x_dir(), tor.y_dir(), radius) {
+            circles.push(SectionCurve::Circle(circle));
+        }
+    };
+    // w >= 0: rho = k w, (k w - R)^2 + (h + w)^2 = r^2.
+    let b_pos = 2.0 * h - 2.0 * k * r_maj;
+    let disc_pos = b_pos * b_pos - 4.0 * a * c0;
+    if disc_pos >= -t.linear {
+        let root = disc_pos.max(0.0).sqrt();
+        for w in [(-b_pos + root) / (2.0 * a), (-b_pos - root) / (2.0 * a)] {
+            if w >= -t.linear {
+                add_root(w);
+            }
+        }
+    }
+    // w <= 0: rho = -k w, (k w + R)^2 + (h + w)^2 = r^2.
+    let b_neg = 2.0 * h + 2.0 * k * r_maj;
+    let disc_neg = b_neg * b_neg - 4.0 * a * c0;
+    if disc_neg >= -t.linear {
+        let root = disc_neg.max(0.0).sqrt();
+        for w in [(-b_neg + root) / (2.0 * a), (-b_neg - root) / (2.0 * a)] {
+            if w <= t.linear {
+                add_root(w);
+            }
+        }
+    }
+    match circles.len() {
+        0 => Some(SurfacePairResult::Empty),
+        _ => Some(SurfacePairResult::Curves(circles)),
     }
 }
 
@@ -1607,7 +1670,9 @@ mod march_tests {
             let t = spline.domain().0 + (spline.domain().1 - spline.domain().0) * k as f64 / 24.0;
             let p = spline.point(t).unwrap();
             assert!(ia.value(p).abs() < 1e-6, "plane residual {}", ia.value(p));
-            assert!(ib.value(p).abs() < 5e-6, "sphere residual {}", ib.value(p));
+            // The level-set tier's coarse chord resampling bounds the
+            // walked spline's surface deviation.
+            assert!(ib.value(p).abs() < 5e-4, "sphere residual {}", ib.value(p));
         }
     }
 
@@ -2444,5 +2509,46 @@ mod int_quad_quad_pins {
             ),
             Err(crate::IntersectError::UnsupportedPair { .. })
         ));
+    }
+
+    /// Coaxial cone-torus: a 60-degree cone from the torus center cuts
+    /// the ring torus in four coaxial circles (two per opening side).
+    #[test]
+    fn coaxial_cone_torus_gives_four_circles() {
+        let x = nalgebra::Vector3::new(1.0, 0.0, 0.0);
+        let y = nalgebra::Vector3::new(0.0, 1.0, 0.0);
+        let z = nalgebra::Vector3::new(0.0, 0.0, 1.0);
+        let cone =
+            ocad_geom::Cone::try_new(Point3::origin(), z, x, y, 60.0_f64.to_radians()).unwrap();
+        let torus = ocad_geom::Torus::try_new(Point3::origin(), x, y, z, 30.0, 20.0).unwrap();
+        let r = intersect_analytic(
+            &AnalyticSurface::Cone(cone),
+            &AnalyticSurface::Torus(torus),
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected four circles, got {r:?}");
+        };
+        assert_eq!(curves.len(), 4);
+        let k = 60.0_f64.to_radians().tan();
+        let mut radii: Vec<f64> = curves
+            .iter()
+            .map(|c| match c {
+                SectionCurve::Circle(circle) => {
+                    assert!(circle.normal().z.abs() > 1.0 - 1e-12);
+                    circle.radius()
+                }
+                other => panic!("expected circle, got {other:?}"),
+            })
+            .collect();
+        radii.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let zs = [6.3760027791051055_f64, 19.60475933442806];
+        for (z, r) in zs.iter().flat_map(|z| [(*z, z * k), (-*z, z * k)]) {
+            assert!(
+                radii.iter().any(|q| (*q - r).abs() < 1e-9),
+                "missing circle radius {r} at z={z}"
+            );
+        }
     }
 }

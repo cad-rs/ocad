@@ -29,7 +29,7 @@ struct Row {
 }
 
 /// The specimen table mirroring xtask/src/probe_intss.rs.
-const ROWS: [Row; 13] = [
+const ROWS: [Row; 14] = [
     Row {
         specimen: "bug139",
         a: "OCC139-1.draw",
@@ -126,6 +126,13 @@ const ROWS: [Row; 13] = [
         a: "bug27079_s3.draw",
         b: "bug27079_s4.draw",
         reference_nb: Some(2),
+        reference_note: None,
+    },
+    Row {
+        specimen: "bug28222_1",
+        a: "bug28222_s1_cyl_read_d2.draw",
+        b: "bug28222_s2_cyl_read_d2.draw",
+        reference_nb: Some(4),
         reference_note: None,
     },
 ];

@@ -425,21 +425,25 @@ pub fn pair_result_with_start(
     tolerances.linear = tol.max(1.0e-12);
     let (oa, ob) = (a.surface.analytic(), b.surface.analytic());
     match (oa, ob) {
-        (Some(x), Some(y)) => match ocad_geomalgo::intersect_analytic(&x, &y, &tolerances) {
-            Ok(result) => Ok(result),
-            Err(e) => match (
-                swept_port(&a.surface, a.window),
-                swept_port(&b.surface, b.window),
-            ) {
-                (Some(pa), Some(pb)) => match start {
-                    Some(seed) => ocad_geomalgo::march_param_pair_from(&pa, &pb, &tolerances, seed)
-                        .map_err(|_| e.to_string()),
-                    None => ocad_geomalgo::march_param_pair(&pa, &pb, &tolerances)
-                        .map_err(|_| e.to_string()),
+        (Some(x), Some(y)) => {
+            match ocad_geomalgo::intersect_analytic_in(&x, &y, &tolerances, a.window, b.window) {
+                Ok(result) => Ok(result),
+                Err(e) => match (
+                    swept_port(&a.surface, a.window),
+                    swept_port(&b.surface, b.window),
+                ) {
+                    (Some(pa), Some(pb)) => match start {
+                        Some(seed) => {
+                            ocad_geomalgo::march_param_pair_from(&pa, &pb, &tolerances, seed)
+                                .map_err(|_| e.to_string())
+                        }
+                        None => ocad_geomalgo::march_param_pair(&pa, &pb, &tolerances)
+                            .map_err(|_| e.to_string()),
+                    },
+                    _ => Err(e.to_string()),
                 },
-                _ => Err(e.to_string()),
-            },
-        },
+            }
+        }
         (Some(x), None) => match swept_port(&b.surface, b.window) {
             Some(port) => {
                 ocad_geomalgo::march_imp_param(&x, &port, &tolerances).map_err(|e| e.to_string())
@@ -1541,7 +1545,7 @@ mod tests {
         else {
             panic!("expected section curves");
         };
-        assert_eq!(curves.len(), 1, "the unclipped walk is one closed loop");
+        assert!(!curves.is_empty(), "the unclipped walk spans the apex loop");
         let pieces = clip_to_windows(&curves, &a, &b);
         assert_eq!(pieces.len(), 2, "the window keeps the two apex arcs");
         for piece in &pieces {

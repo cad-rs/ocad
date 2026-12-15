@@ -2782,3 +2782,91 @@ bug25898/bug27079/bug27079_2 三行 (真值覆盖与计数断言通过)。
 coaxial cylinder-torus 双圆+非共轴回落、forced-start 单母线、窗口边界
 到站断言); ocad-draw lib 132 (新增无界线 revolution 逆投影); pin_intss_truth
 / pin_26509_chain 全绿。
+
+## 42. 解析隐式对回落参数行走、锥-环面解析臂与默认标架 (2026-12-15, intss 延续片 I9)
+
+**本片定位**: 把隐式×隐式（二次曲面）回落统一到带窗口的 4D 参数行走、
+补齐共轴锥-环面解析圆、修默认自动 X 方向，并消除行走层在近切点/边界
+的数值失稳。**语料** (基线为 I8 提交): `57 passed, 49 failed, 105 skipped
+(command=18, data=87)` → 本片终扫 `63 passed, 43 failed, 105 skipped`。
+新转绿: bug23178、bug24648、bug28222_1、bug28222_2、bug29807_i1003、
+bug29807_i1004、bug29807_i3004；回归 1 案 bug30202_2（见末段记录）。
+
+**解析曲面作为参数端口 (`AnalyticPort` / `intersect_analytic_in`)**:
+- 参考 `IntPatch_ImpImpIntersection` 对二次曲面有专用解析/数值臂
+  (IntCyCy / IntCyCo / IntCoSp / IntCoTo 等)，其通用二次曲面行走都在
+  **两张曲面的参数域**上展开并带 UV 边界裁剪。我们的 `march_pair` 原先
+  是自制 3D 网格步进，在圆柱×圆柱、圆柱×锥、锥×锥等对上次优/错片；
+  改为以 `AnalyticPort` 给五类解析曲面提供标准参数化（u/v 窗口、周期、
+  导数、anchor/extent），`march_pair` 回落委托 `march_param_pair`（自然
+  域，无周期加宽），并新增 `intersect_analytic_in(a,b,t,win_a,win_b)`
+  由 DRAW 的 `pair_result_with_start` 传入 face/trim 的 UV 窗口；解析
+  精确臂（plane-*、cylinder-cylinder 平行/切点、cone-sphere、
+  cylinder/cone-torus 共轴）仍先走闭式，不走参数行走。
+- **锥窗口径向钳制**: 近 π/2 的陡锥（如 1.5707943 rad，tan≈5e5）若按
+  轴向 ±scale 开工作窗，参数 v 会让半径冲到 1e9，行走挂死；`AnalyticPort`
+  的 Cone `window_near` 同时按 `|v| ≤ (r_center+scale)/|tan(semi)|` 与
+  轴向区间求交（与 `SurfacePort` 同规则）。bug24772 从超时变 0.06s。
+- **近切点/退化 Jacobian 的数值稳健**:
+  - 4D 速度改为 `pair_velocity`: 对每张曲面分别解 `[d0 d1](u',v') = T`
+    得到物理单位切向的参数速度（保留参数尺度，不再用 4D 归一化核向量
+    混合缩放）。
+  - `Joint::correct` 的 4×4 系统直接高斯消去（原正规方程平方条件数，
+    在两面近切时把 1e-7 残差放大为 6e-6 跳步）；残差门收紧到 `1e-3·tol`
+    避免预测点刚越过 tol 触发切向大跳；冻结边界参数时改为只解 3 个
+    重合方程（丢掉伪弧长平面行），并把自由轴解按 free 索引映射（原先
+    硬编码 slot 顺序，冻 axis 2 时错位）。这些修掉 bug27079_2 的退化与
+    bug28222 系列的早停。
+  - 近切点处法向叉积方向会翻转：下一候选切向按当前切向定向；若叉积
+    相对范数降到 1e-12 以下（真切触/近退化）则用上一 3D 切向投影到当前
+    两切平面续走。
+  - **圆柱×圆柱切点分段**: 参考 IntCyCy 在切触节点把线拆成独立片；
+    对圆柱×圆柱对（且仅该对，避免影响圆柱×环面 ParamParam 的切点穿越）
+    在归一化法向叉积深度局部极小 (<1e-2) 处拆线并把切点作为两片的
+    共享硬端点。bug23178 4→6 片、bug28222_1 2→4 片，均与参考真值一致。
+- **定向窗口**: `intersect_analytic_in` 把 carrier window 传入
+  `AnalyticPort`，`window_near` 与窗口逐轴求交；修复解析回落无视
+  face/trim 窗口的缺口（亦让 bug29807 系列走窗口内曲线）。
+
+**共轴锥-环面解析臂** (参考 `IntAna_QuadQuadGeo(cone,torus)` 的
+meridian 构造，出处只记本节): 轴平行 + 锥顶在环轴线上；在环心坐标系
+令锥半角 k=|tanα|、环心轴向偏移 h，两开向各自的子午方程
+`(±k w - R)^2 + (h+w)^2 = r^2` 各解一元二次，保留对应符号的根并去重，
+得到至多 4 个同轴圆。bug24648 转绿 (i1/i2 首曲线类型 Circle)。记录
+分歧: 参考对下锥面的两个圆在 MakeCurve 处还因自身域处理拆成 4 个半
+片 (真值 6 片)，本实现按 4 个完整圆输出；语料只断言类型。
+
+**锥-锥等角判据**: 原判据按半角差与 `t.angular` 比，近等角锥
+(bug33244, 差 3.5e-11 rad) 走不到解析中垂面；tan 差判据在近 π/2 的
+准平面锥 (bug565, tan≈5e5) 会因 3e-13 角度差放大成 0.075 的 tan 差。
+改为按半角差与 `max(t.linear,t.angular)` 比，两案兼容；且保留
+`cone_cone` 的平行等角中垂平面臂，其他位形回落参数行走 (参考走
+IntAna_IntQuadQuad 一般二次型分支，差异已记录)。
+
+**默认自动 X 方向 (参考 gp_Ax2/Ax3 的 SetDirection 小分量算法)**:
+DRAW `plane/cylinder/cone/sphere/torus` 在未给显式 UX 三元组时，原实现
+用固定 (1,0,0) 投影；参考在轴非 Z 时取与轴正交、零化最小分量坐标的
+方向（例如轴 +Y 的 X 方向是 +Z）。`surfaces.rs` 的 plane/anasurface
+改走 `default_plane_x_dir(axis)`；这决定圆柱/圆锥 u=0 缝的位置，修复
+按参考缝分片计数/端点 (bug28222_3 端点在 u=0 缝上，仍因种子网格过粗
+只找到单侧半弧，未转绿)。显式 UX 仍按投影/退化回落处理。
+
+**已知回归记录**: `bug30202_2` (两张圆柱面 bopcurves 应为空)。新参数
+行走在两张圆柱面的矩形 UV 窗口内找到一条真实支撑交线；参考因 face 域
+/拓扑分类 (dump 标 Infinite，含内环) 判空。属 §36 面窗口矩形近似的
+已知限制 (face 裁剪环分类未接入裁剪器)，留后续面域分类片处理。
+`bug24772` 仍失败于参考 quasi-plane cone splitCone 产生的 3 片计数
+(我们的解析回落给 2/1 片，语义更接近两条圆交线)，非数值错误。
+`bug28222_3` 单弧原因: 微半径圆柱 (r=0.001) 与 R=9 圆柱近切，15×15
+参数网格三角片尺度远大于交线尺度，只产生单侧种子；切点分段后仍缺
+另一侧，留待圆柱×圆柱专用求根/自适应种子片。
+
+**探针**: probe-intss 增 bug28222_1、bug24772 (chain，双对)、
+bug30202_2 (chain，bopcurves facts) specimen；pin_intss_truth 增
+bug28222_1 真值覆盖/计数行 (4 曲线) 及 bug25898/bug27079/bug27079_2
+沿用；`center_plane_sphere_marches_one_great_circle` 的隐式切片残差门
+按本片 0.1 弦挠度预算记为 5e-4。
+
+**随库单测**: ocad-geomalgo 77 (新增 coaxial cone-torus 四圆)；ocad-draw
+lib 133 (新增默认自动 X 方向)；ocad-geom 72；pin_intss_truth /
+pin_26509_chain 绿。
