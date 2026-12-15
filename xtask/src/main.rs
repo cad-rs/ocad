@@ -6,6 +6,8 @@
 //!   the ocad-draw geometry grid.
 //! - `audit-step`: the OCCT DRAWEXE corpus audit driver.
 //! - `align-props`: the corpus digit-alignment driver (measurement, not a gate).
+//! - `ssi-corpus`: fetch and inspect the external SSI corpus (read-only data).
+//! - `bool-corpus`: fetch, catalog and diff the external boolean corpus snapshots.
 //!
 //! The DRAW test tool runs standalone as its own private crate
 //! (`cargo run -p ocad-draw -- ...`), not as an xtask subcommand: it grew a
@@ -15,11 +17,14 @@
 mod align_nbshapes;
 mod align_props;
 mod audit_step;
+mod bool_corpus;
 mod gen_pf_tests;
 mod probe_ext;
 mod probe_intss;
 mod probe_nurbs;
 mod ref_topology;
+mod ssi_corpus;
+mod ssi_score;
 
 use std::collections::BTreeMap;
 use std::process::{Command, ExitCode};
@@ -262,9 +267,17 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             align_nbshapes::run(&rest)
         }
+        Some("ssi-corpus") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            ssi_corpus::run(&rest)
+        }
+        Some("bool-corpus") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            bool_corpus::run(&rest)
+        }
         _ => {
             eprintln!(
-                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
+                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|ssi-corpus|bool-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
             );
             return ExitCode::from(2);
         }

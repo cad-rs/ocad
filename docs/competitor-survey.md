@@ -33,6 +33,7 @@
 | 18 | **Fornjot** | https://github.com/hannobraun/fornjot | Rust | 开源 | 早期 Rust CAD 内核实验项目（已停止开发） |
 | 19 | **Geometric Tools** | https://github.com/davideberly/GeometricTools | C++ | BSL-1.0 | 通用计算几何库（图元求交为主，无自由曲面 SSI） |
 | 20 | **opencamlib** | https://github.com/aewallin/opencamlib | C++ | LGPL-2.1 | CAM 刀具路径库（仅 STL 三角网格，无 NURBS） |
+| 21 | **scx** | https://github.com/tangency-labs/scx (只读核对 2026-12-15) | Rust | Apache-2.0 | SolidCore 的结构重写版（同组织；从 solidcore pin `03e16c9` 重排为 37 crate / 11 层，真值优先、跨平台位一致；见 §4） |
 
 ---
 
@@ -205,4 +206,47 @@
 - **对标与验证口径**：bug29807_i1001 计数门（NbCurv=2，双侧窗口裁出两弧）；`cargo xtask probe-intss` 扩面对 specimen（restore+explode+bopcurves 捕获 count/容差/端点）；随库单测钉窗口裁剪语义（窗口内两弧、窗口外全曲线不变、周期缝回绕）。
 
 > *路线已定稿（2026-12-14），精炼摘要与参考出处同步落入 `docs/tech-selection.md` §36。*
+
+---
+
+## 4. 内核架构与工程机制：SolidCore 结构重写版 scx 设计对照（2026-12-15）
+
+**调研问题**：scx 从 SolidCore 固定提交出发重做 crate 结构与内核机制，它在分层、体数据模型、容差、错误、确定性、测试与真值上的规则，哪些可作为 ocad 的对照参照，哪些与 ocad 现行需求已一致或存在分歧？
+
+**核对范围与版本**：仓库 `tangency-labs/scx`，main 截至 2026-12-15；只读其 `README.md`、`docs/{01-architecture,02-testing,03-upfront-planning,06-licence-and-source,07-conventions,08-glossary,09-tolerances,14-missing-from-solidcore}.md` 与 `layers.txt`（未逐行审阅 crate 源码，规则以文档自述为准）。scx 的 solidcore pin 为 `03e16c9`（2026-11-26，镜像树 `3775da4b28`），README 成绩截至 `3924c3e4`（2026-11-30）；本仓库 `corpus-work` 核对的 solidcore 提交 `2e85e57`（2026-12-13）更晚，两者数字不可直接拼接。
+
+### 4.1 机制对照
+
+| 机制 | SolidCore（scx 文档所记问题） | scx 的规则 | 与 ocad 的关系 / 参照点 | 出处（scx） |
+|---|---|---|---|---|
+| crate 分层 | 单一 kernel crate，`&mut Kernel` 贯穿 89% 函数，26 个修正开关，全局可变状态 | 37 库 crate / 11 层，仅依赖下层，`cargo xtask layers` 含 dev-dependencies 强制；几何层不知拓扑；特性族独立 crate 只依赖核心 | 与需求第 6 章分层、单向依赖同向；`layers.txt` 把 testkit/difftest/bench 也纳入分层，可作为 `cargo xtask layers` 检查项的形态参照 | `01-architecture` §1, `layers.txt` |
+| 体数据模型 | `Brep` 可变；五种 body 类型跨仓重复；use 记录占体字节 71–80%；几何带 owner 指针回拓扑 | `Brep` 不可变 + 按面 `Arc` 共享；唯一可变 `Draft`（COW）；`finish` 检查结构、打 resolution 戳、重建 body cells 并返回 `Changes`；面记录内含 loop 列表和两个面侧，边存径向邻接，无 `VertexUse`/`LoopUse`；id 稠密 `u32` 永不复用、跨存取保留，压缩只能显式 `Brep::compact` | 与 TS-17（不可变体）一致；scx 把"逐面共享 + 本地编辑的 `Changes`"定为不能后加的设计铰点，ocad 现行 TS-17 为体级粒度，可在 M1 细化粒度时对照；id 不复用/存取保留与需求 4.14 稳定命名同向 | `01-architecture` §2, `07-conventions` §8, `08-glossary` §1–2 |
+| Cell / memo | 读操作会改体（树构建 393 次写体、用 2×gap 放大容差）；`&Kernel` 上挂 `Cell`/`RefCell` memo；缓存键含 `k.tolerances` | 区分 **Cell**（随体值存储的一次性派生值，纯函数且读取集写在类型里；任何写路径清空，`finish` 重建 body cells）与 **Memo**（`Scratch` 中可丢弃，按输入内容键控）；读操作绝不写体 | 直接支撑需求 5.3 确定性与 4.18 事实层：缓存不是隐藏状态，也不能改结果 | `01-architecture` §3, `08-glossary` §3–4 |
+| 容差 | 体/面/边/顶点各带 tolerance，同一字段兼作 accuracy 与 resolution；20 点采样 gap 放大；体容差取结果两者较大 | **Accuracy**（每实体，已证明偏差上界，来自证书，构造不放大）与 **Resolution**（每文档一个，由 `Document` 持有，改它只能走 `rebase`；`Brep` 只带 resolution 戳，不匹配则 `Refused(ResolutionMismatch)`）二分；无体容差、无角度容差；重合判据 `max(res, acc₁, acc₂)`，求交间隙 `acc₁ + acc₂`；`Cert {claim, bound, method, reads}` + `Basis`；仅导入数据且被包络的 gap 可 raise 并记录 | 与需求 4.18 已确认的混合方案（事实层偏差 + 可替换策略层）同构，并给出更具体的类型边界与判定式；注意 scx 把基准放 `Document`、无角度容差、无体容差，而 ocad 4.18 仍保留角度容差类别与方案层接口，M1 定接口时应对照；`Cert` 可作为 4.16 证书的数据形状参照 | `09-tolerances` §3–6, `01-architecture` §4 |
+| 约定 | 角度/弧度混用 692 处；面 `uv_domain` 实为曲面全域；平面 frame 导入时重导；容差常量散落 6 处 | 单位 mm、仅 `f64`；内部全弧度（`Angle`）；每曲线/曲面唯一自然参数，edge 存自然区间，face 存由 trim 求得的 `uv_box`；loop 相对自然法向，face 侧 `outward` 独立；`Frame {origin, x, z}` 右手系原样保存、矩阵列向量；常量集中于 `num::consts`，无哨兵值，NaN 必走拒绝分支，排序 `total_cmp` | 多与需求 4.16/4.18 及 TS-10/TS-11 同向；"face `uv_box` 派生而非存曲面全域"与竞品调研 §3 的面窗口结论一致；无哨兵/NaN 拒绝分支可作编码规范素材 | `07-conventions` §1–6 |
+| 错误 | 单一 `SolidError` 混合拒绝、缺陷与状态码 | 每 crate 一错误类型；按原因类型归五类 `Refused / Unsupported / Exhausted / Cancelled / Defect`（`ErrorKind` 由类型算出而非存字段）；类型化 cause 链与 `Remedy` 数据；部分成功显式 `Items`/`Skip`；库代码不 panic，缺陷走 `Defect` | 直接对应需求 5.4（全 `Result`、零 panic）与 4.16 拒绝语义；五分类与结构化 `Remedy` 可作 ocad 诊断接口的参照 | `01-architecture` §5, `08-glossary` §4 |
+| 确定性 | 结果依赖历史：体面顺序改变使 380/474 导出变化；`HashMap` 随机序；线程错误取最先失败；平台 libm | 同输入同 `Document`/`Settings` 得同 bits（任意 worker 数、缓存状态、调用顺序、存取）；固定哈希；排序键含 id；归约按 id 序；每操作 `Rng(mix(seed, op_id, entity_id))`；`mul_add` 仅限 `num::eft`；禁 `thread_local!`/可变 static；自有 `fmath` 超越函数；`Executor` 可插拔（默认串行）；CI x86_64 位一致 + aarch64/wasm32 hash 腿 | 比需求 5.3 更强（跨平台位一致 vs 几何属性 1e-9 + 细分逐字节）；是"若要提升 5.3 口径"的现成蓝本；`fmath` 与 TS-11 的纯 Rust `libm` 思路一致但更激进（自有实现） | `01-architecture` §8, `07-conventions` §7, `02-testing` §6 |
+| 测试与真值 | 283 个 golden unit、591,833 行、168 MB；97% 只有 256 项块和；golden 由 Rust 输出自 bless，会 bless 无效体；案例可重抽输入直到核接受 | 取消 dump 金样；真值优先：精确/高精度参考、闭式、不变量、代数律、蜕变关系；`scx-difftest` 仅作烟雾报警（1e-12 相对容差，体按结果比较：同构、面积/体积、双向距离、有效性）；每个缺陷回归钉性质；确定性矩阵（跑两次、冷/热、1 vs 3 worker、存取往返）、lint/scan 禁破坏确定性的写法；工作计数门（>10% 需说明） | 与本仓库 `corpus-work` 直接相关：solidcore goldens 的体量与缺陷是"只作输入/不作 oracle"的实证；scx 的"把旧输出当输入生成性质断言"用法可借鉴；与需求 5.6（真值、性质、确定性）同向 | `02-testing` §1–9, `09-tolerances` §8 |
+| 正确性/许可 | solidcore 派生自 NVIDIA SMLib（Apache-2.0）；逐文件保留衍生头 | scx Apache-2.0 整库；其余内核只读不抄，copyleft（OCCT/CGAL/SISL）仅读文档与论文；测试数据仅宽松许可 | 按需求 5.7，scx 属"可读可移植"档，但我们的纪律是"参考不复制"；且 scx 自身说明其从 solidcore 搬来的部分不能再以 MIT 发布（NVIDIA 权利），若未来引用须走 Apache-2.0 署名/NOTICE/改动说明 | `06-licence-and-source`, `README` |
+| 现状与缺口 | — | 布尔语料 176 建对 / 111 unsupported（其中 98 带 NURBS 面）/ 0 错；CAD acid tests 22/72 阶段（pin 49/72）；blend replay 159/239 built；NURBS 布尔/细分不支持；变半径与 G2 圆角精度缺口；草图不全 | 说明它是重写初期状态，不是成熟替代；对标数字不能直接用于评估 ocad，但可作为"重写初期如何用真值 + 拒绝控制错体"的案例 | `README` Status/Known gaps, `14-missing-from-solidcore` |
+
+### 4.2 关键观察
+
+1. **结构重写而非算法重写**：scx 明确算法知识来自 solidcore（Apache-2.0，允许搬运并保留署名），重做的是 crate 边界、数据模型以及容差/错误/确定性纪律；因此它的覆盖数字下降（acid 49→22）是覆盖面下降，不是能力退化，并以"带名拒绝而非错体"约束质量。
+2. **真值与 pin 分账**：`scx-difftest` 只作烟雾探测，发现差异由闭式/高精度/不变量裁定谁错；pin 缺陷用输入谓词豁免且每次对真值复查。这与 `corpus-work` 对 solidcore goldens 的处理方向一致，并给出"把 goldens 当输入生成性质断言"的省力用法。
+3. **容差二分是硬约束**：accuracy（事实、证书、永不为了过检而放大）与 resolution（文档级策略、重合阈值）分开，并把 `Cert` 的 claim/bound/method/reads 做成数据，使"为什么这个实体在这个误差内"可审计。
+4. **确定性要从第一天做**：固定哈希/排序/归约/随机流、无环境状态、`mul_add` 与超越函数收口、CI 跨平台 hash 腿；这些是事后难以回填的设计约束。
+5. **局部性靠不可变 + 逐面共享**：未改动的面用 `Arc` 保留连同 cells 与证明；`Changes` 显式报告替换/新建/合并/删除；与"保留体级不可变、后续细化粒度"的路线可对接。
+
+### 4.3 对 ocad 的参照结论
+
+- **已一致、可直接对照的**：分层与单向依赖、不可变体 + `Changes` 溯源、事实/方案两层容差、证书化误差界、无 panic + 类型化拒绝、真值与确定性测试、宽松许可只读参照。
+- **M1 细化接口时应参考的差异**：
+  - 容差：scx 无体容差、无角度容差、resolution 单文档值、重合判据 `max(res, acc₁, acc₂)`、求交 gap `acc₁+acc₂`、导入 raise 必须有包络并记录；ocad 4.18 仍保留角度容差与方案层接口，需决定吸收其中哪些具体形状。
+  - 确定性：scx 目标为跨平台位一致并自带 `fmath`；ocad 5.3 当前口径是几何属性 1e-9 + 细分逐字节，若未来收紧需评估 `fmath`/排序/归约的全线成本。
+  - 粒度：scx 从一开始按面 `Arc` 共享并强制 `assert_kept`；ocad TS-17 目前是体级不可变，局部编辑热路径出现后可参考其结构。
+  - 诊断：五类 `ErrorKind` + 结构化 `Remedy` + 部分成功策略可直接作为 `ocad` 错误类型设计的对照稿。
+- **不照搬的**：scx 目前覆盖面明显低于 solidcore（NURBS 布尔/细分、blend 角、acid 等），其功能清单不能替代 OCCT 对标矩阵；其 pin 与成绩日期也早于本仓库的 solidcore 核对点。
+
+> *调研记录（2026-12-15），只读 `docs/` 与元数据，未逐行审阅 scx crate 源码；后续若把其具体机制用于实现决策，按规则 6/7 补源码行级出处与 `tech-selection` 条目。*
 

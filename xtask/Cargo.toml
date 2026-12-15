@@ -8,12 +8,15 @@ publish = false
 description = "Repository tooling driver, invoked as `cargo xtask <command>`."
 
 [dependencies]
+flate2 = "1"
 ocad-step = { path = "../crates/ocad-step" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ocad-draw = { path = "../crates/ocad-draw" }
 ocad-build = { path = "../crates/ocad-build" }
 ocad-brep = { path = "../crates/ocad-brep" }
+ocad-geomalgo = { path = "../crates/ocad-geomalgo" }
 ocad-geom = { path = "../crates/ocad-geom" }
 ocad-math = { path = "../crates/ocad-math" }
+nalgebra.workspace = true
 ocad-topo = { path = "../crates/ocad-topo" }
