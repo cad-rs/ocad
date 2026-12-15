@@ -1,6 +1,6 @@
 # 外部语料与 SSI/布尔基准：工作规划与记录
 
-> 版本 0.4 草案 · 2026-12-15 · 状态: 讨论中
+> 版本 0.5 草案 · 2026-12-15 · 状态: 讨论中
 >
 > 依据: `docs/requirements.md` 5.6/5.7, `AGENTS.md` 规则 3/6/7, `docs/tech-selection.md` §33 (2026-12-14 的语料核对).
 > 本文档是这条工作线的规划与记录入口: 计划、xtask 口径、验收和每次实跑的结果都记在这里; 算法设计与 provenance 仍归 tech-selection.
@@ -70,6 +70,7 @@
 | W-6.1 | 跨内核一致性套件跟踪工具 | `cargo xtask conformance {fetch,report,diff}`; 版本/内核注册表/family 目录/差分 | — | 完成 (2026-12-15); adapter 待开始 |
 | W-6.2 | brep-bench 全量目录工具 | `cargo xtask bench-corpus {fetch,report,diff}`; 612 案 frontmatter 解析/分组/差分 | — | 完成 (2026-12-15) |
 | W-6.3 | Workpiece 布尔基准数据集工具 | `cargo xtask bool-bench {fetch,report,diff,fetch-data}`; 690 数据集清单 + baseline + 下载校验 | — | 完成 (2026-12-15) |
+| W-6.4 | 小型 B-rep/STEP 夹具工具 | `cargo xtask fixture-corpus {fetch,report,diff}`; usd-brep 31 brep + cadrs 期望表 + springrep 夹具 | — | 完成 (2026-12-15) |
 
 ## 5. W-1: SSI corpus 详细设计
 
@@ -423,6 +424,7 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 | `cargo xtask conformance {fetch,report,diff}` | `temp/corpus/conformance/` | `springcraft-ai/brep-conformance` @ `0c56dd4ee6cf23b417f9788f2c275a0fb65a8067` | `report/{summary.json,kernels.tsv,families.tsv}` |
 | `cargo xtask bench-corpus {fetch,report,diff}` | `temp/corpus/bench/` | `bmander/brep-bench` @ `9ea876141a21d450d3aa15a82e8f1dbaf7657fb8` | `report/{summary.json,cases.tsv}` |
 | `cargo xtask bool-bench {fetch,report,diff,fetch-data}` | `temp/corpus/boolbench/` | `geop-cad/Workpiece` @ `50d6dd01f3382ec3c794f80d285311369a7e6e35` | `report/{summary.json,datasets.tsv,baseline_cases.tsv}`; 下载数据在 `data/` |
+| `cargo xtask fixture-corpus {fetch,report,diff}` | `temp/corpus/fixtures/` | `NVIDIA-Omniverse/usd-brep` @ `9701dd0cf4b8f4fe379290b3032e9407deb220df`, `springcraft-ai/springrep` @ `16aac7251446a51c894843c6cf060cf399cde1c0`, `netrondev/cadrs` @ `ab8ddd640ee37b10dc2685bfc239caee9fea5825` | `report/{summary.json,usd_breps.tsv,springrep_fixtures.tsv}` |
 
 共同约定 (与 `bool-corpus`、`ssi-corpus` 一致):
 
@@ -463,11 +465,32 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 - `fetch-data [--set SET]... [--out DIR]`: 按 manifest 用 `curl` 下载到 `temp/corpus/boolbench/data/<set>/<file>`, 已存在且 sha 匹配则跳过, 下载后逐文件校验 sha256, `.zip` 自动 `unzip`; 实测 `--set step-conformance` 47 文件 4.3 MB 全部校验通过. 许可提醒: NIST 公开领域/需致谢, step-conformance CC0, FreeCAD CC-BY 3.0, KiCad CC-BY-SA 4.0 (带例外); 只作外部只读数据.
 - `diff` 比较数据集条目的增删/sha/url 变化与 baseline case 的增删/grade 变化; 上游更新时直接捕获.
 
-### 13.5 快速决策提示
+### 13.5 fixture-corpus (usd-brep 角落文件 + springrep 对抗 STEP)
+
+- 当前快照: usd-brep `TestFiles/occt_breps` **31** 个 `.brep` (含 seam/pole/稀疏/不一致 pcurve/双圈周期面/NURBS 等); cadrs `usd_brep_files.rs` 期望表 **29** 条 (face/solid 数、volume/area, 闭式或回归值); 差 2 个 (`periodic_nurbs_cylinder_across_seam`, `plane_bspline_bulge`) 待补期望; springrep `tests/fixtures` **26** 文件 (21 STEP + 5 NOTICE, MIT/Apache).
+- `report/{summary.json,usd_breps.tsv,springrep_fixtures.tsv}`: usd 表按文件名合并期望值; springrep 表登记路径/字节/sha256/kind。
+- 用途: 作为 B-rep 读取/查询/极值/求交与 STEP 导入的早期对抗回归输入 (小、许可干净); `diff` 跟踪上游新增文件或期望表变化.
+
+### 13.6 快速决策提示
 
 - **要推进 STEP 导入/细分**: 用 `step-corpus`, 先 `fetch --nist` + `report`; `parts.tsv` 的 27 部件与 truth 文件是现成验收表; 必要时 `diff` 看上游变化.
 - **要判断"离主流内核还差多少"**: 用 `conformance`; 先跟踪版本/注册表/family 目录; 写 adapter 后以 `--family` 跑子集, 不一次全绿.
 - **要挑建模操作的真值与回归案**: 用 `bench-corpus`; 以 `cases.tsv` 过滤 `settled=true` 且有闭式的类别; 配合 `bool-corpus` 的解析面真值子集 (200 条 tracked + 11 条 untracked) 先用小集.
 - **要拉公共 STEP 做导入/布尔压力**: 用 `bool-bench`; 先 `fetch-data --set step-conformance --set nist` 或 `--set freecad --set kicad` (注意许可/体积), baseline 与数据集变化用 `diff` 看.
 - **许可边界**: 只读上游公开数据; AGPL/GPL/非商业项目 (brepkit/popkern/kentron/SolveSpace/SISL/GoTools/IRIT 等) 不接入; NIST 公开领域需致谢; FreeCAD/KiCad 后续按各自 CC-BY/CC-BY-SA 条款另行处理.
-- **下一步工作项**: W-6.0 runner (我们的 STEP+细分跑 step-corpus 并出评分表), W-6.1 私有 adapter 骨架 + 报告解析, W-6.2 按 category 的构造器/真值驱动; 均先不阻塞当前内核切片, 等相应能力落地后按 §13.5 顺序推进.
+- **下一步工作项**: W-6.0 runner (我们的 STEP+细分跑 step-corpus 并出评分表), W-6.1 私有 adapter 骨架 + 报告解析, W-6.2 按 category 的构造器/真值驱动; 均先不阻塞当前内核切片, 等相应能力落地后按 §13.6 顺序推进.
+
+
+### 13.7 工具链完成状态 (2026-12-15)
+
+| 工具 | 状态 | 当前快照/结果 | 入口 |
+|---|---|---|---|
+| `bool-corpus` | 完成 (fetch/report/diff) | rig 394 tracked 布尔调用 + 116 boolean_tagged; pin_tests 1,327; brep-bench 布尔元数据 | `cargo xtask bool-corpus ...` |
+| `ssi-corpus` | 初版 (fetch/list/run/score; 生产代码稳定后重跑) | 119 案 | `cargo xtask ssi-corpus ...` |
+| `step-corpus` | 完成 (fetch/report/diff/import 诊断) | 27 STEP 部件 (20 truth) + NIST 33; import: 27/27 解析映射, 13 solid 建体成功/17 失败 | `cargo xtask step-corpus ...` |
+| `conformance` | 完成跟踪 (fetch/report/diff; adapter 待内核能力) | suite 3.0.2, 5,169 cases, 9 内核 | `cargo xtask conformance ...` |
+| `bench-corpus` | 完成 (fetch/report/diff) | 612 案 / 23 类; 595 settled | `cargo xtask bench-corpus ...` |
+| `bool-bench` | 完成 (fetch/report/diff/fetch-data) | 690 数据集条目, 1,902 baseline 案 | `cargo xtask bool-bench ...` |
+| `fixture-corpus` | 完成 (fetch/report/diff) | usd-brep 31 brep + 29 期望; springrep 26 文件 | `cargo xtask fixture-corpus ...` |
+
+**仍待内核能力的下游项**: W-6.0 的网格评分 (等 `ocad-tess` 实现; 目前只做 import 诊断), W-6.1 conformance adapter, W-6.2 bench 构造器; MFCAD (P3, 2020 后未更新, 1.16 GB) 暂不建工具; ABC/CADEvolve/商业数据继续搁置. 所有工具不默认进 `cargo xtask ci`, 上游更新用 §13 的 `fetch --rev main` → `report` → `diff` 手动循环.
