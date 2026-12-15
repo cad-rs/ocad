@@ -3532,3 +3532,88 @@ census 清掉 `bopargcheck 1`，`Error: 1` 定位见下（非缺命令）。
 `xtask/src/step_freeform.rs` 两条 lint 挡住（本片 `probe_intss.rs` 无
 告警）。共享工作树其他会话的文件 (`xtask/src/main.rs`,
 `xtask/src/step_mesh.rs`, `xtask/src/step_freeform.rs`) 未触碰、未纳入。
+
+## 52. `bopcurves -2d` pcurve 生成、`pcurve` 命令与拉伸面逆参数修复 (2026-12-15, intss 延续片 I19)
+
+**本片定位**: 清 census `pcurve` 并转绿 `bug27780`：实现 `bopcurves`
+`-2d/-2d1/-2d2` 的 c2d pcurve 存储与输出、`pcurve` face pcurve 导出命令，
+并修复拉伸面 `uv_on` 逆参数在非平面轮廓上的偏差。全扫
+`81 passed, 27 failed, 103 skipped (command=16, data=87)` →
+**82 passed, 27 failed, 102 skipped (command=15, data=87)**，失败案集合
+不变、无回归；census 清掉 `pcurve 1`。
+
+**参考出处 (出处只记本节)**:
+- `bopcurves` (`BOPTest_BOPCommands.cxx` L528-705):
+  `-2d/-2d1/-2d2` 置 `aToApproxC2dOnS1/S2`，结果循环每曲线存 `c_i` 并打印
+  `c_i (c2d1_i, c2d2_i) `（只一侧时打印单名）；`-p u1 v1 u2 v2` 追加
+  `IntSurf_PntOn2S` 起点列表。pcurve 来自 `IntTools_FaceFace` 的
+  `IntTools_Curve::FirstCurve2d/SecondCurve2d`；`bug27780` 参考实测
+  `c2d1_1` 参数范围 0..1（`bounds`），两端
+  `(7.0518603215770312, 12.398874327380938)` /
+  `(6.2406621764215569, 0.239999994635582)`，末端导数
+  `(-7.8275447387302233, -10.060837848289282)`，`trim c c2d1_1 0 1` 后
+  `dot=128.67815285265701`；参考 `Tolerance Reached=2.7008419e-6`。
+- `pcurve` 命令 (`BRepTest_SurfaceCommands.cxx` L278-387，注册 L881):
+  `pcurve [name edgename] facename`；n==2 遍历 face 的 edge（`TopExp_Explorer`
+  `TopAbs_EDGE`），取 `CurveOnSurface(edge, face)` 存为 `facename_i`；
+  缺 pcurve 打印 `Error: Edge i does not have pcurve`；n>=4 取指定 edge 在
+  face 上的 pcurve 存为 `name`；`-mute` 仅关闭颜色输出（不改变语义）。
+- 4D/隐式行走之外，本片不引入新几何机制；pcurve 投影复用既有
+  `uv_on` 逆参数与 A9.1 全局三次插值 (`project.rs` 同一管线)。
+
+**落地**:
+- `ocad-draw/src/project.rs`:
+  * 新增 `pcurve_over_range(surface, curve, range)`：把截面曲线在
+    `[first,last]` 上均匀取 129 点映射到 pcurve 参数 `[0,1]`，逐点求
+    曲面逆参数；周期轴按前一采样做周期展开；首点用 `uv_on`，后续用
+    上一点 `(u,v)` 作种子的步长限制 2x2 Newton (`refine_uv_from`)，
+    失败回退 `uv_on`；最后走 `interpolate_samples_n` 全局三次插值
+    （新增内部采样数参数版，原 `project` 命令仍 513 点）。
+  * 129 采样相对参考 pcurve 长度误差 `c2d1` 2.7e-8、`c2d2` 2e-5，
+    全扫耗时约 42s（与基线 ~44s 同量级）。
+- `ocad-draw/src/boptest.rs`: `bopcurves` 按 `-2d/-2d1/-2d2` 为每条
+  piece 生成 `c2d1_i`/`c2d2_i` 并存入 Session (Curve2)，输出按参考
+  括号格式打印；保持 §44 的 3D 残差 `Tolerance Reached` 口径，不叠加
+  pcurve 近似分量；`-p` 起点仍按既有契约仅消费。
+- `ocad-draw/src/shapes.rs` + `registry.rs`: 新增并注册 `pcurve` 命令
+  （n==2 face 形式按 wire/loop 顺序导出 `face_i`；n>=4 显式
+  `name edgename facename`；接受 `-mute`）。优先使用 Body 上已挂的
+  face pcurve；draw 侧 `restore` 读入 `.brep` 时尚未把 `Curve2ds` 行挂到
+  face（Step 侧在 1cea1ee/f137ebf 已挂），故 restored face 无挂载
+  pcurve 时回退为把 edge 3D 曲线投影到 face 载体——一条记录分歧，
+  后续 restore 挂 pcurve 后自动走存储路径。
+- `ocad-draw/src/intersect.rs`:
+  * 修复 `uv_on` 的 Extrusion 一般轮廓分支：旧实现用 seed 点的 z 构造
+    target 再求轮廓最近点，非平面轮廓时把离面误差记成 3D 残差
+    （bug27780 `parametric_deviation_ranged` 曾报 0.0317）；改为最小化
+    到 ruling 线 `p - b(u)` 垂直于 `dir` 的分量
+    (`r(u)=perp(p-b(u))`，64 点种子 + Newton `r'=-perp(b')`)，再取
+    `v=(p-b(u))·dir`；删除不再使用的旧 seed/最近点 helper。
+  * `surface_point`/`surface_derivatives` 改为 `pub(crate)` 供 pcurve
+    投影的种子 Newton 复用。
+- `xtask/src/probe_intss.rs`: 新增 `bug27780` chain specimen (共 40)，
+  已采 `temp/intss-truth/bug27780.json`（bop.log、c2d1 bounds/start/end/
+  dir、trim 后 c.dot=128.67815285265701）。
+
+**语料实证**:
+- `bug27780` 转绿: `bopcurves p t1_2 -2d -p ...` 输出
+  `1 curve(s) found.` + `c_1 (c2d1_1, c2d2_1)`；c2d bounds 0..1；
+  `c2d1_1` 两端与参考差 ~1e-12、长度 12.39572056 vs 参考 12.39572053；
+  `c2d2_1` 长度 1.00005394 vs 参考 1.00007371；`trim c c2d1_1 0 1`
+  后 `2dcvalue` 末端 `dot=125.747>0`（正向；参考参数化不同值
+  128.678，符号一致），不再有末端反向问题；`pcurve p` 生成 `p_1..`
+  无错误。本对 `Tolerance Reached` 由 0.0317 修正为
+  `5.48e-11`（参考 2.70e-6 含其 pcurve 近似噪声，§44）。
+- 全扫 `82 passed, 27 failed, 102 skipped (command=15, data=87)`，
+  27 失败案与上片完全相同；census 剩: bfillds 11, clknots 1,
+  settolerance 1, binrestore 1, Error:1 (bug30703)。
+- 仍失败 27 案不变: 容差参考噪声 26 (§44) + bug32701 (ocad-modeling
+  布尔 Extrusion edge-face)。
+
+**验证**: ocad-geom 73、ocad-geomalgo 82、ocad-draw lib 136 (新增
+`bopcurves_2d_stores_pcurves_and_prints_the_group`、
+`pcurve_exports_the_face_edge_pcurves` 两例) 全绿；
+`pin_intss_truth`/`pin_26509_chain` 绿；`ocad-draw`/`ocad-geomalgo`/
+`xtask` all-targets clippy (`-D warnings -A missing_docs`) 全通过。
+共享工作树中并发会话提交 `f137ebf` (ocad-brep/build/step/tess) 未触碰、
+未纳入本片。

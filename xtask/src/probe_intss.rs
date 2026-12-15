@@ -39,7 +39,7 @@ macro_rules! specimen {
     };
 }
 
-const SPECIMENS: [Specimen; 39] = [
+const SPECIMENS: [Specimen; 40] = [
     specimen! {
         name: "bug139",
         a: "OCC139-1.draw",
@@ -854,6 +854,37 @@ set log [bopcurves f1 f2 -2d]
 puts "TRUTH:bop.log:[join [split $log "\n"] " | "]"
 bsection result f1 f2
 puts "TRUTH:nbshapes:[join [split [nbshapes result] "\n"] " | "]"
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug27780",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+restore /Users/alex/works/opencascade-dataset-7.9.0/brep/buc60532a.brep p
+restore /Users/alex/works/opencascade-dataset-7.9.0/brep/buc60532b.brep t1
+explode t1 f
+set log [bopcurves p t1_2 -2d -p 6.2406621764215551 0.23999999463558200 0.00034444887595448459 -5.0019657458625186]
+puts "TRUTH:bop.log:[join [split $log "\n"] " | "]"
+bounds c2d1_1 a b
+puts "TRUTH:c2d1.bounds:[dval a] [dval b]"
+2dcvalue c2d1_1 0 x0 y0 dx0 dy0
+puts "TRUTH:c2d1.start:[dval x0] [dval y0]"
+2dcvalue c2d1_1 1 x1 y1 dx1 dy1
+puts "TRUTH:c2d1.end:[dval x1] [dval y1]"
+puts "TRUTH:c2d1.dir:[dval dx1] [dval dy1]"
+trim c c2d1_1 0 1
+2dcvalue c 0 u0 v0
+2dcvalue c 1 u1 v1 du dv
+dset u01 u1-u0
+dset v01 v1-v0
+dset dot u01*du+v01*dv
+puts "TRUTH:c.dot:[dval dot]"
 "#,
         ),
     },

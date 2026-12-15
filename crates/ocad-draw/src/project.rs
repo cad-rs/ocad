@@ -23,7 +23,7 @@
 use nalgebra::Vector4;
 
 use crate::session::{Carrier3, Session};
-use ocad_brep::Surface;
+use ocad_brep::{Curve3, Surface};
 use ocad_geom::{Curve2, TrimmedCurve2};
 
 /// `project result2d c3d surf [-e p] [-v n] [-t tol]` (the reference
@@ -181,6 +181,95 @@ fn project_analytic(
     }))
 }
 
+/// Projects one clipped section curve onto `surface` as a pcurve over
+/// `[0, 1]`: 3D point samples over the piece's basis window, the surface
+/// inverse at each, periodic seam continuity, and the global cubic
+/// interpolation.
+pub(crate) fn pcurve_over_range(
+    surface: &Surface,
+    curve: &Curve3,
+    range: (f64, f64),
+) -> Option<Curve2> {
+    const PCURVE_SAMPLES: usize = 129;
+    let period_u = crate::intersect::u_period_of(surface);
+    let period_v = crate::intersect::v_period_of(surface);
+    let mut previous: Option<(f64, f64)> = None;
+    let spline = interpolate_samples_n((0.0, 1.0), PCURVE_SAMPLES, |s| {
+        let t = range.0 + (range.1 - range.0) * s;
+        let p = curve.point(t).map_err(|e| e.to_string())?;
+        let projected = previous
+            .and_then(|guess| refine_uv_from(surface, p, guess))
+            .or_else(|| crate::intersect::uv_on(surface, p));
+        let Some((mut u, mut v)) = projected else {
+            return Err("pcurve projection failed".to_string());
+        };
+        if let Some((pu, pv)) = previous {
+            if let Some(period) = period_u {
+                u += ((pu - u) / period).round() * period;
+            }
+            if let Some(period) = period_v {
+                v += ((pv - v) / period).round() * period;
+            }
+        }
+        previous = Some((u, v));
+        Ok(Vector4::new(u, v, 0.0, 1.0))
+    })
+    .ok()?;
+    Some(Curve2::Spline(spline))
+}
+
+/// Refines a surface inverse at `p` from the previous sample's `(u, v)`
+/// with a step-limited 2x2 Newton on `S(u, v) = p`; periodic axes stay
+/// unbounded so a seam crossing continues in the same parameter frame.
+fn refine_uv_from(
+    surface: &Surface,
+    p: nalgebra::Point3<f64>,
+    guess: (f64, f64),
+) -> Option<(f64, f64)> {
+    let (mut u, mut v) = guess;
+    let (u0, u1, v0, v1) = surface.uv_bounds();
+    let clamp_u = crate::intersect::u_period_of(surface).is_none();
+    let clamp_v = crate::intersect::v_period_of(surface).is_none();
+    for _ in 0..16 {
+        let q = crate::intersect::surface_point(surface, u, v).ok()?;
+        let r = q - p;
+        if r.norm() <= 1.0e-13 * (1.0 + p.coords.norm()) {
+            break;
+        }
+        let (su, sv) = crate::intersect::surface_derivatives(surface, u, v).ok()?;
+        let a11 = su.dot(&su);
+        let a12 = su.dot(&sv);
+        let a22 = sv.dot(&sv);
+        let det = a11 * a22 - a12 * a12;
+        let (mut du, mut dv) = if det.abs() > 1.0e-30 {
+            let b1 = -r.dot(&su);
+            let b2 = -r.dot(&sv);
+            ((b1 * a22 - b2 * a12) / det, (b2 * a11 - b1 * a12) / det)
+        } else if a11 >= a22 && a11 > 1.0e-30 {
+            (-r.dot(&su) / a11, 0.0)
+        } else if a22 > 1.0e-30 {
+            (0.0, -r.dot(&sv) / a22)
+        } else {
+            return None;
+        };
+        let step = du.abs().max(dv.abs());
+        if step > 1.0 {
+            du /= step;
+            dv /= step;
+        }
+        u += du;
+        v += dv;
+        if clamp_u && u0.is_finite() {
+            u = u.clamp(u0, u1);
+        }
+        if clamp_v && v0.is_finite() {
+            v = v.clamp(v0, v1);
+        }
+    }
+    let q = crate::intersect::surface_point(surface, u, v).ok()?;
+    ((q - p).norm() <= 1.0e-8 * (1.0 + p.coords.norm())).then_some((u, v))
+}
+
 /// The shared dense-sample interpolation pipeline (project pcurves and
 /// offset-surface isos): 513 uniform samples of `sample` over `domain`,
 /// run through the A9.1 global cubic. The density is the accuracy lever —
@@ -188,12 +277,19 @@ fn project_analytic(
 /// land at ~2e-5 relative (docs/tech-selection.md 14).
 pub(crate) fn interpolate_samples(
     domain: (f64, f64),
+    sample: impl FnMut(f64) -> Result<nalgebra::Vector4<f64>, String>,
+) -> Result<ocad_geom::BSplineCurve, String> {
+    interpolate_samples_n(domain, 513, sample)
+}
+
+fn interpolate_samples_n(
+    domain: (f64, f64),
+    samples: usize,
     mut sample: impl FnMut(f64) -> Result<nalgebra::Vector4<f64>, String>,
 ) -> Result<ocad_geom::BSplineCurve, String> {
-    const SAMPLES: usize = 513;
-    let mut points = Vec::with_capacity(SAMPLES);
-    for k in 0..SAMPLES {
-        let t = domain.0 + (domain.1 - domain.0) * (k as f64 / (SAMPLES - 1) as f64);
+    let mut points = Vec::with_capacity(samples);
+    for k in 0..samples {
+        let t = domain.0 + (domain.1 - domain.0) * (k as f64 / (samples - 1) as f64);
         points.push(sample(t)?);
     }
     ocad_geom::interpolate::interpolate_curve(&points, domain).map_err(|e| e.to_string())

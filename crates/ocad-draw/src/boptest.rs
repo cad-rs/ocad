@@ -137,8 +137,8 @@ pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, Strin
     // from their carriers, first-order through the analytic forms; the
     // non-analytic carriers keep the probe's approximation tolerance. The
     // reference adds its 3D-vs-pcurve mismatch in -2d mode (the projection
-    // approximation noise, docs/tech-selection.md §44); ocad stores no
-    // pcurves yet, so the surface deviation is the honest component.
+    // approximation noise, docs/tech-selection.md §44); ocad keeps the
+    // surface deviation as the honest component.
     let reached = match (carrier1.surface.analytic(), carrier2.surface.analytic()) {
         (Some(a), Some(b)) if pieces.is_empty() => {
             ocad_geomalgo::contact_deviation(&points, &a, &b)
@@ -161,14 +161,38 @@ pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, Strin
     );
     out.push_str(&format!("{} curve(s) found.\n", pieces.len()));
     for (k, piece) in pieces.iter().enumerate() {
-        let name = format!("c_{}", k + 1);
-        session.set_curve(&name, crate::intersect::as_piece_curve(piece));
+        let index = k + 1;
+        let name = format!("c_{index}");
+        let curve3 = crate::intersect::as_piece_curve(piece);
+        let range = (piece.first, piece.last);
+        let pc1 = want_2d[0]
+            .then(|| crate::project::pcurve_over_range(&carrier1.surface, &curve3, range))
+            .flatten();
+        let pc2 = want_2d[1]
+            .then(|| crate::project::pcurve_over_range(&carrier2.surface, &curve3, range))
+            .flatten();
+        if let Some(curve) = &pc1 {
+            session.set_curve2d(&format!("c2d1_{index}"), curve.clone());
+        }
+        if let Some(curve) = &pc2 {
+            session.set_curve2d(&format!("c2d2_{index}"), curve.clone());
+        }
+        session.set_curve(&name, curve3);
         out.push_str(&name);
         out.push(' ');
-        // The 2d name group prints per the flags; the pcurve generation is
-        // a recorded divergence (the names stay absent for now).
-        let (has_pc1, has_pc2) = (false, false);
-        let _ = (want_2d, has_pc1, has_pc2);
+        if pc1.is_some() || pc2.is_some() {
+            out.push('(');
+            if pc1.is_some() {
+                out.push_str(&format!("c2d1_{index}"));
+            }
+            if pc2.is_some() {
+                if pc1.is_some() {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!("c2d2_{index}"));
+            }
+            out.push_str(") ");
+        }
         if extended {
             out.push_str(&format!(
                 "\nTolerance: {}\n",
@@ -520,6 +544,37 @@ mod tests {
         assert!(out.contains("curve(s) found."), "{out}");
         let k = 1;
         assert!(s.curve(&format!("c_{k}")).is_some());
+    }
+
+    #[test]
+    fn bopcurves_2d_stores_pcurves_and_prints_the_group() {
+        let mut s = Session::new();
+        pcylinder(&mut s, &["c1".into(), "5".into(), "10".into()]).unwrap();
+        pcylinder(&mut s, &["c2".into(), "5".into(), "10".into()]).unwrap();
+        crate::shapes::explode(&mut s, &["c1".into(), "f".into()]).unwrap();
+        crate::shapes::explode(&mut s, &["c2".into(), "f".into()]).unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "c2_2".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "0".into(),
+                "0".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        let out = bopcurves(&mut s, &["c1_2".into(), "c2_2".into(), "-2d".into()]).unwrap();
+        assert!(out.contains("(c2d1_1, c2d2_1)"), "{out}");
+        let pc1 = s.curve2d("c2d1_1").expect("c2d1_1 stored");
+        let pc2 = s.curve2d("c2d2_1").expect("c2d2_1 stored");
+        assert_eq!(pc1.domain(), (0.0, 1.0));
+        assert_eq!(pc2.domain(), (0.0, 1.0));
+        let one_side = bopcurves(&mut s, &["c1_2".into(), "c2_2".into(), "-2d1".into()]).unwrap();
+        assert!(one_side.contains("(c2d1_1)"), "{one_side}");
     }
 
     #[test]

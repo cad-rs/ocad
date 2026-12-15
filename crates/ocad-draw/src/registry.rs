@@ -829,6 +829,11 @@ impl Registry {
                     handler: shapes::mkedge,
                 },
                 Command {
+                    name: "pcurve",
+                    bind: None,
+                    handler: shapes::pcurve,
+                },
+                Command {
                     name: "trimu",
                     bind: Some(Bind::Arg),
                     handler: shapes::trimu,

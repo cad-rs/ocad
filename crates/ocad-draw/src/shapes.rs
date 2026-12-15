@@ -381,6 +381,92 @@ fn trim_surface(
     Ok(String::new())
 }
 
+/// `pcurve [name edge] face`: exports a face's edge pcurves as 2D
+/// drawables (`face_i` over the face's edges in wire order). A stored face
+/// pcurve wins; a restored face without attached pcurves projects the
+/// edge's 3D curve onto the carried surface.
+pub fn pcurve(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let filtered: Vec<String> = args
+        .iter()
+        .filter(|a| !a.eq_ignore_ascii_case("-mute"))
+        .cloned()
+        .collect();
+    let args = filtered.as_slice();
+    let n = args.len() + 1;
+    if n == 2 {
+        let face_name = &args[0];
+        let Some(body) = session.shape(face_name) else {
+            return Err(String::new());
+        };
+        let face = FaceId(0);
+        let Ok(geometry) = body.face(face) else {
+            return Err(String::new());
+        };
+        let surface = geometry.surface.clone();
+        let edges: Vec<EdgeId> = body
+            .topo()
+            .face_loops(face)
+            .unwrap_or(&[])
+            .iter()
+            .flat_map(|l| l.uses.iter().map(|u| u.edge))
+            .collect();
+        let mut out = String::new();
+        for (i, edge) in edges.into_iter().enumerate() {
+            let index = i + 1;
+            let curve = if let Some(pc) = body.face_pcurve(face, edge) {
+                Some(pc.curve.clone())
+            } else if let Ok(eg) = body.edge(edge) {
+                if eg.degenerated {
+                    None
+                } else {
+                    crate::project::pcurve_over_range(&surface, &eg.curve, eg.range)
+                }
+            } else {
+                None
+            };
+            match curve {
+                Some(curve) => session.set_curve2d(&format!("{face_name}_{index}"), curve),
+                None => out.push_str(&format!("Error: Edge {index} does not have pcurve\n")),
+            }
+        }
+        Ok(out)
+    } else if n >= 4 {
+        let result = &args[0];
+        let edge_name = &args[1];
+        let face_name = &args[2];
+        let Some(edge_body) = session.shape(edge_name) else {
+            return Err(String::new());
+        };
+        let Some(face_body) = session.shape(face_name) else {
+            return Err(String::new());
+        };
+        let face = FaceId(0);
+        let Ok(face_geometry) = face_body.face(face) else {
+            return Err(String::new());
+        };
+        let surface = face_geometry.surface.clone();
+        let edge = EdgeId(0);
+        let curve = if let Some(pc) = face_body.face_pcurve(face, edge) {
+            Some(pc.curve.clone())
+        } else if let Ok(eg) = edge_body.edge(edge) {
+            if eg.degenerated {
+                None
+            } else {
+                crate::project::pcurve_over_range(&surface, &eg.curve, eg.range)
+            }
+        } else {
+            None
+        };
+        let Some(curve) = curve else {
+            return Ok("Error: Edge 1 does not have pcurve\n".to_string());
+        };
+        session.set_curve2d(result, curve);
+        Ok(String::new())
+    } else {
+        Err(String::new())
+    }
+}
+
 /// `bounds name outU1 outU2 [outV1 outV2]`: the carrier's parameter
 /// domain stored into DRAW number variables.
 pub fn bounds(session: &mut Session, args: &[String]) -> Result<String, String> {
@@ -755,5 +841,29 @@ mod tests {
         // reference sphere counts V=2 E=3 F=1).
         assert_eq!(topo.len_edges(), 3);
         assert_eq!(topo.len_vertices(), 2);
+    }
+
+    #[test]
+    fn pcurve_exports_the_face_edge_pcurves() {
+        let mut s = Session::new();
+        crate::primitives::pcylinder(&mut s, &["c".into(), "5".into(), "10".into()]).unwrap();
+        explode(&mut s, &["c".into(), "f".into()]).unwrap();
+        let mut checked = false;
+        for name in ["c_1", "c_2", "c_3"] {
+            let Some(body) = s.shape(name) else {
+                continue;
+            };
+            let Ok(geometry) = body.face(FaceId(0)) else {
+                continue;
+            };
+            if !matches!(geometry.surface, Surface::Cylinder(_)) {
+                continue;
+            }
+            checked = true;
+            let out = pcurve(&mut s, &[name.to_string()]).unwrap();
+            assert!(out.is_empty(), "{name}: {out}");
+            assert!(s.curve2d(&format!("{name}_1")).is_some());
+        }
+        assert!(checked, "no cylinder side face among the exploded faces");
     }
 }

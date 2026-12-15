@@ -257,7 +257,7 @@ fn finite_axis(lo: f64, hi: f64, frac: f64) -> f64 {
     }
 }
 
-fn surface_point(
+pub(crate) fn surface_point(
     surface: &ocad_brep::Surface,
     u: f64,
     v: f64,
@@ -334,7 +334,7 @@ fn offset_derivatives(
     Ok((bu + nu * s.distance, bv + nv * s.distance))
 }
 
-fn surface_derivatives(
+pub(crate) fn surface_derivatives(
     surface: &ocad_brep::Surface,
     u: f64,
     v: f64,
@@ -597,17 +597,49 @@ pub(crate) fn uv_on(surface: &Surface, p: nalgebra::Point3<f64>) -> Option<(f64,
                     return Some((u, v));
                 }
             }
-            // v is the offset along the ruling direction; u the profile
-            // parameter where the profile passes p's ruling line.
+            // General profile: minimize the distance from p to the ruling
+            // line through b(u) (the component perpendicular to `dir`),
+            // then read the ruling offset from the solved profile point.
             let dir = e.dir;
-            let u0 = profile_seed(&e.basis, p, dir)?;
-            let Ok(b0) = e.basis.point(u0) else {
+            let perp = |q: nalgebra::Vector3<f64>| q - dir * q.dot(&dir);
+            let (dom_lo, dom_hi) = e.basis.domain();
+            if !dom_lo.is_finite() || !dom_hi.is_finite() {
                 return None;
-            };
-            let v0 = (p - b0).dot(&dir);
-            let target = p - dir * v0;
-            let u = curve_param_near(&e.basis, target)?;
-            Some((u, v0))
+            }
+            let n = 64usize;
+            let mut best = (f64::INFINITY, dom_lo);
+            for k in 0..=n {
+                let u = dom_lo + (dom_hi - dom_lo) * k as f64 / n as f64;
+                if let Ok(b) = e.basis.point(u) {
+                    let d = perp(p - b).norm_squared();
+                    if d < best.0 {
+                        best = (d, u);
+                    }
+                }
+            }
+            let mut u = best.1;
+            for _ in 0..32 {
+                let Ok(b) = e.basis.point(u) else { break };
+                let r = perp(p - b);
+                if r.norm_squared() <= 1.0e-24 * (1.0 + p.coords.norm_squared()) {
+                    break;
+                }
+                let Ok(db) = e.basis.derivative(u) else { break };
+                let rp = -perp(db);
+                let denom = rp.norm_squared();
+                if denom <= 1.0e-30 {
+                    break;
+                }
+                let next = (u - r.dot(&rp) / denom).clamp(dom_lo, dom_hi);
+                if (next - u).abs() <= 1.0e-14 * (1.0 + u.abs()) {
+                    u = next;
+                    break;
+                }
+                u = next;
+            }
+            let b = e.basis.point(u).ok()?;
+            let v = (p - b).dot(&dir);
+            Some((u, v))
         }
         Surface::Revolution(s) => {
             // Invert the revolution in two steps: the profile parameter
@@ -826,77 +858,6 @@ pub(crate) fn uv_on(surface: &Surface, p: nalgebra::Point3<f64>) -> Option<(f64,
         }
         _ => None,
     }
-}
-
-/// A starting profile parameter for the swept inverses: the profile sample
-/// nearest to `p`'s projection along `dir` (the ruling line through p).
-fn profile_seed(
-    basis: &Curve3,
-    p: nalgebra::Point3<f64>,
-    dir: nalgebra::Vector3<f64>,
-) -> Option<f64> {
-    let (dom_lo, dom_hi) = basis.domain();
-    if !dom_lo.is_finite() || !dom_hi.is_finite() {
-        return None;
-    }
-    let n = 32usize;
-    let mut best = (f64::INFINITY, dom_lo);
-    for k in 0..=n {
-        let t = dom_lo + (dom_hi - dom_lo) * (k as f64 / n as f64);
-        if let Ok(q) = basis.point(t) {
-            let off = p - q;
-            let along = off.dot(&dir) * dir;
-            let d = (off - along).norm();
-            if d < best.0 {
-                best = (d, t);
-            }
-        }
-    }
-    (best.0 < f64::INFINITY).then_some(best.1)
-}
-
-/// The curve parameter whose point is nearest `target`: a coarse sample
-/// seed refined by Newton on the tangential residual.
-fn curve_param_near(basis: &Curve3, target: nalgebra::Point3<f64>) -> Option<f64> {
-    let (dom_lo, dom_hi) = basis.domain();
-    if !dom_lo.is_finite() || !dom_hi.is_finite() {
-        return None;
-    }
-    let n = 32usize;
-    let mut t = dom_lo;
-    let mut best = f64::INFINITY;
-    for k in 0..=n {
-        let tk = dom_lo + (dom_hi - dom_lo) * (k as f64 / n as f64);
-        if let Ok(q) = basis.point(tk) {
-            let d = (q - target).norm();
-            if d < best {
-                best = d;
-                t = tk;
-            }
-        }
-    }
-    for _ in 0..12 {
-        let Ok(q) = basis.point(t) else {
-            return None;
-        };
-        let Ok(d1) = basis.derivative(t) else {
-            return None;
-        };
-        let r = target - q;
-        if r.norm() < 1.0e-12 {
-            break;
-        }
-        let dd = d1.norm_squared();
-        if dd < 1.0e-30 {
-            break;
-        }
-        let step = r.dot(&d1) / dd;
-        t = (t + step).clamp(dom_lo, dom_hi);
-        if (r - d1 * step).norm() < 1.0e-12 {
-            break;
-        }
-    }
-    Some(t)
 }
 
 /// The angular period of a surface's `u` axis (`None` for open axes).
