@@ -17,9 +17,14 @@
 //! 10303-42 evaluation rules: directions are normalized, `axis2_placement_3d`
 //! builds the frame `x = ref - (ref.z)z`, `y = z x x`, and the five
 //! elementary surfaces plus (rational) B-spline curves/surfaces map onto the
-//! ocad-geom types. Notable documented behaviors: the conical `radius` is the
-//! radius at the placement plane with the apex on the axis below it, and the
-//! B-spline surface control-point list is outer = u, inner = v.
+//! ocad-geom types. The 2D forms carried by pcurve definitional
+//! representations (`AXIS2_PLACEMENT_2D`, 2D lines/circles/ellipses and
+//! B-splines) map onto `ocad_geom::Curve2` in the surface parameter space
+//! without length conversion; `SURFACE_CURVE` subtypes resolve to their 3D
+//! basis curve while keeping their pcurve references. Notable documented
+//! behaviors: the conical `radius` is the radius at the placement plane with
+//! the apex on the axis below it, and the B-spline surface control-point list
+//! is outer = u, inner = v.
 //!
 //! Topological entities (`ADVANCED_FACE`, `CLOSED_SHELL`, ...) are recorded as
 //! flat reference records only; the B-rep model belongs to ocad-brep and is
@@ -40,8 +45,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
 
 use ocad_geom::{
-    BSplineCurve, BSplineSurface, Circle3, Cone, Cylinder, Ellipse3, GeomError, Line3, Plane,
-    Sphere, Torus,
+    BSplineCurve, BSplineSurface, Circle2, Circle3, Cone, Curve2, Cylinder, Ellipse2, Ellipse3,
+    GeomError, Line2, Line3, Plane, Sphere, Torus,
 };
 
 use crate::assembly::AssemblyModel;
@@ -132,6 +137,39 @@ impl AxisFrame {
     }
 }
 
+/// An `AXIS2_PLACEMENT_2D` frame: origin plus the orthonormal in-plane
+/// directions `x` (ref direction, default `(1, 0)`) and `y` (a +90 degree
+/// turn of `x`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AxisFrame2 {
+    /// Location point.
+    pub origin: Point2<f64>,
+    /// Ref direction (unit).
+    pub x: Vector2<f64>,
+    /// `x` rotated a quarter turn counter-clockwise.
+    pub y: Vector2<f64>,
+}
+
+impl AxisFrame2 {
+    fn try_new(origin: Point2<f64>, x_hint: Option<Vector2<f64>>) -> Result<Self, GeomError> {
+        let x = match x_hint {
+            Some(v) => {
+                let norm = v.norm();
+                if !norm.is_finite() || norm <= 1e-12 {
+                    return Err(GeomError::NotOrthonormal);
+                }
+                v / norm
+            }
+            None => Vector2::new(1.0, 0.0),
+        };
+        let y = Vector2::new(-x.y, x.x);
+        if !(x.iter().all(|v| v.is_finite()) && origin.iter().all(|v| v.is_finite())) {
+            return Err(GeomError::NonFinite);
+        }
+        Ok(Self { origin, x, y })
+    }
+}
+
 /// In-plane `x` for placements without a usable ref direction, following the
 /// comparison implementation's public convention (a placement built from only
 /// a main direction zeroes the largest-magnitude component of `z`); written
@@ -214,7 +252,9 @@ pub struct MappedModel {
     directions: BTreeMap<u64, MappedDirection>,
     vectors: BTreeMap<u64, MappedVector>,
     frames: BTreeMap<u64, AxisFrame>,
+    frames2d: BTreeMap<u64, AxisFrame2>,
     curves: BTreeMap<u64, MappedCurve>,
+    curves2d: BTreeMap<u64, Curve2>,
     surfaces: BTreeMap<u64, MappedSurface>,
 }
 
@@ -239,9 +279,20 @@ impl MappedModel {
         self.frames.get(&id)
     }
 
-    /// Curve mapped for `id`, if any.
+    /// 2D placement frame mapped for `id`, if any.
+    pub fn frame2d(&self, id: u64) -> Option<&AxisFrame2> {
+        self.frames2d.get(&id)
+    }
+
+    /// Curve mapped for `id`, if any. A `SURFACE_CURVE` subtype resolves to
+    /// its 3D basis curve under its own id.
     pub fn curve(&self, id: u64) -> Option<&MappedCurve> {
         self.curves.get(&id)
+    }
+
+    /// 2D curve mapped for `id`, if any (pcurve definitional content).
+    pub fn curve2d(&self, id: u64) -> Option<&Curve2> {
+        self.curves2d.get(&id)
     }
 
     /// Surface mapped for `id`, if any.
@@ -262,9 +313,19 @@ impl MappedModel {
         )
     }
 
+    /// Built 2D value counts: `(frames2d, curves2d)`.
+    pub fn sizes2d(&self) -> (usize, usize) {
+        (self.frames2d.len(), self.curves2d.len())
+    }
+
     /// All built curves as `(entity id, curve)`, ordered by id.
     pub fn iter_curves(&self) -> impl Iterator<Item = (u64, &MappedCurve)> {
         self.curves.iter().map(|(id, c)| (*id, c))
+    }
+
+    /// All built 2D curves as `(entity id, curve)`, ordered by id.
+    pub fn iter_curves2d(&self) -> impl Iterator<Item = (u64, &Curve2)> {
+        self.curves2d.iter().map(|(id, c)| (*id, c))
     }
 
     /// All built surfaces as `(entity id, surface)`, ordered by id.
@@ -362,6 +423,18 @@ pub struct PcurveRecord {
     pub representation: u64,
 }
 
+/// Structure record for `DEFINITIONAL_REPRESENTATION` (the container holding
+/// a pcurve's 2D curve items).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefinitionalRepresentationRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Representation item references (2D curves).
+    pub items: Vec<u64>,
+    /// Representation context reference.
+    pub context: Option<u64>,
+}
+
 /// Structure record for `FACE_BOUND` / `FACE_OUTER_BOUND`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundRecord {
@@ -417,6 +490,8 @@ pub struct MappedFile {
     pub surface_curves: Vec<SurfaceCurveRecord>,
     /// `PCURVE` records.
     pub pcurves: Vec<PcurveRecord>,
+    /// `DEFINITIONAL_REPRESENTATION` records.
+    pub definitional_representations: Vec<DefinitionalRepresentationRecord>,
     /// `FACE_BOUND` / `FACE_OUTER_BOUND` records.
     pub bounds: Vec<BoundRecord>,
     /// `EDGE_LOOP` records.
@@ -457,7 +532,9 @@ enum Built {
     Direction(MappedDirection),
     Vector(MappedVector),
     Frame(AxisFrame),
+    Frame2(AxisFrame2),
     Curve(MappedCurve),
+    Curve2(Curve2),
     Surface(MappedSurface),
     Other,
 }
@@ -480,6 +557,13 @@ enum Res {
 enum Skip {
     UnsupportedGeometry,
     Bad(&'static str),
+}
+
+/// A placement resolved as either the 2D or 3D frame form.
+#[derive(Debug, Clone, Copy)]
+enum Placement {
+    Frame3(AxisFrame),
+    Frame2(AxisFrame2),
 }
 
 impl From<ParamAccess> for Skip {
@@ -542,8 +626,14 @@ impl GeometryMapper {
                 Built::Frame(f) => {
                     self.file.model.frames.insert(id, f);
                 }
+                Built::Frame2(f) => {
+                    self.file.model.frames2d.insert(id, f);
+                }
                 Built::Curve(c) => {
                     self.file.model.curves.insert(id, c);
+                }
+                Built::Curve2(c) => {
+                    self.file.model.curves2d.insert(id, c);
                 }
                 Built::Surface(s) => {
                     self.file.model.surfaces.insert(id, s);
@@ -617,6 +707,8 @@ impl GeometryMapper {
             self.map_vector(id, &params)
         } else if has("axis2_placement_3d") && simple {
             self.map_frame(id, &params)
+        } else if has("axis2_placement_2d") && simple {
+            self.map_frame2(id, &params)
         } else if has("line") && simple {
             self.map_line(id, &params)
         } else if has("circle") && simple {
@@ -655,6 +747,8 @@ impl GeometryMapper {
             self.record_surface_curve(id, &params)
         } else if has("pcurve") && simple {
             self.record_pcurve(id, &params)
+        } else if has("definitional_representation") && simple {
+            self.record_definitional_representation(id, &params)
         } else if has("face_outer_bound") {
             self.record_bound(id, &params, true)
         } else if has("face_bound") {
@@ -722,18 +816,20 @@ impl GeometryMapper {
         if !magnitude.is_finite() || magnitude < 0.0 {
             return Err(Skip::Bad("negative vector magnitude"));
         }
-        let magnitude = magnitude * self.units.length_to_mm;
         let direction = match self.resolved_direction(orientation)? {
             Some(d) => d,
             None => return Err(Skip::UnsupportedGeometry),
         };
-        let MappedDirection::D3(dir) = direction else {
-            return Err(Skip::UnsupportedGeometry);
+        // Only 3D vector magnitudes are lengths; 2D vectors live in a
+        // surface's parameter space and keep their file values.
+        let magnitude = match direction {
+            MappedDirection::D3(_) => magnitude * self.units.length_to_mm,
+            MappedDirection::D2(_) => magnitude,
         };
         self.built.insert(
             id,
             Built::Vector(MappedVector {
-                orientation: MappedDirection::D3(dir),
+                orientation: direction,
                 magnitude,
             }),
         );
@@ -771,56 +867,134 @@ impl GeometryMapper {
         Ok(())
     }
 
+    fn map_frame2(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let location = ref_id(params.get(1))?;
+        let ref_dir = opt_ref(params.get(2))?;
+        let MappedPoint::P2(origin) = self.point_of(location)? else {
+            return Err(Skip::Bad("2D placement location is not a 2D point"));
+        };
+        // The reference falls back to the +x direction when the ref
+        // direction is absent or not a 2D direction.
+        let x_hint = match ref_dir {
+            Some(r) => match self.resolved_direction(r) {
+                Ok(Some(MappedDirection::D2(v))) => Some(v),
+                Ok(_) | Err(_) => None,
+            },
+            None => None,
+        };
+        let frame = AxisFrame2::try_new(origin, x_hint)
+            .map_err(|_| Skip::Bad("2D placement frame did not validate"))?;
+        self.built.insert(id, Built::Frame2(frame));
+        Ok(())
+    }
+
+    /// Resolves a placement entity that may be either 2D or 3D.
+    fn placement_of(&mut self, id: u64) -> Result<Placement, Skip> {
+        match self.resolve(id) {
+            Ok(Res::Ready) => match self.built.get(&id) {
+                Some(Built::Frame(f)) => Ok(Placement::Frame3(*f)),
+                Some(Built::Frame2(f)) => Ok(Placement::Frame2(*f)),
+                _ => Err(Skip::Bad("referenced position is not a placement")),
+            },
+            Ok(Res::Absent) => Err(Skip::Bad("unresolved reference")),
+            Ok(Res::Cyclic) => Err(Skip::Bad("reference cycle")),
+            Err(_) => Err(Skip::Bad("resolution failed")),
+        }
+    }
+
     fn map_line(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let pnt = ref_id(params.get(1))?;
         let dir = ref_id(params.get(2))?;
-        let MappedPoint::P3(origin) = self.point_of(pnt)? else {
-            return Err(Skip::UnsupportedGeometry);
-        };
-        let vector = self.vector_of(dir)?;
-        let MappedDirection::D3(direction) = vector.orientation else {
-            return Err(Skip::UnsupportedGeometry);
-        };
-        if vector.magnitude < 1e-12 {
-            return Err(Skip::Bad("line direction vector has zero magnitude"));
+        match self.point_of(pnt)? {
+            MappedPoint::P2(origin) => {
+                let vector = self.vector_of(dir)?;
+                let MappedDirection::D2(direction) = vector.orientation else {
+                    return Err(Skip::Bad("2D line direction vector is not 2D"));
+                };
+                if vector.magnitude < 1e-12 {
+                    return Err(Skip::Bad("line direction vector has zero magnitude"));
+                }
+                let line = Line2::try_new(origin, direction)
+                    .map_err(|_| Skip::Bad("2D line did not validate"))?;
+                self.built.insert(id, Built::Curve2(Curve2::Line(line)));
+                Ok(())
+            }
+            MappedPoint::P3(origin) => {
+                let vector = self.vector_of(dir)?;
+                let MappedDirection::D3(direction) = vector.orientation else {
+                    return Err(Skip::Bad("3D line direction vector is not 3D"));
+                };
+                if vector.magnitude < 1e-12 {
+                    return Err(Skip::Bad("line direction vector has zero magnitude"));
+                }
+                let line = Line3::try_new(origin, direction)
+                    .map_err(|_| Skip::Bad("line did not validate"))?;
+                self.built
+                    .insert(id, Built::Curve(MappedCurve::Line(line, vector.magnitude)));
+                Ok(())
+            }
         }
-        let line =
-            Line3::try_new(origin, direction).map_err(|_| Skip::Bad("line did not validate"))?;
-        self.built
-            .insert(id, Built::Curve(MappedCurve::Line(line, vector.magnitude)));
-        Ok(())
     }
 
     fn map_circle(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let position = ref_id(params.get(1))?;
-        let radius = arg_num(params, 2)? * self.units.length_to_mm;
-        let frame = self.frame_of(position)?;
-        let circle = Circle3::try_new(frame.origin, frame.x, frame.y, radius)
-            .map_err(|_| Skip::Bad("circle did not validate"))?;
-        self.built
-            .insert(id, Built::Curve(MappedCurve::Circle(circle)));
+        let raw_radius = arg_num(params, 2)?;
+        match self.placement_of(position)? {
+            Placement::Frame2(frame) => {
+                let circle = Circle2::try_new(frame.origin, frame.x, Some(frame.y), raw_radius)
+                    .map_err(|_| Skip::Bad("2D circle did not validate"))?;
+                self.built.insert(id, Built::Curve2(Curve2::Circle(circle)));
+            }
+            Placement::Frame3(frame) => {
+                let radius = raw_radius * self.units.length_to_mm;
+                let circle = Circle3::try_new(frame.origin, frame.x, frame.y, radius)
+                    .map_err(|_| Skip::Bad("circle did not validate"))?;
+                self.built
+                    .insert(id, Built::Curve(MappedCurve::Circle(circle)));
+            }
+        }
         Ok(())
     }
 
     fn map_ellipse(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let position = ref_id(params.get(1))?;
-        let axis1 = arg_num(params, 2)? * self.units.length_to_mm;
-        let axis2 = arg_num(params, 3)? * self.units.length_to_mm;
-        let frame = self.frame_of(position)?;
-        // The reference swaps the frame axes when the second semi-axis is
-        // larger, making the first axis the major direction (its x becomes
-        // the old -y and its y the old x, keeping the placement normal).
-        let (x_dir, y_dir, major, minor) = if axis1 >= axis2 {
-            (frame.x, frame.y, axis1, axis2)
-        } else {
-            let x = frame.x.cross(&frame.z);
-            let y = frame.z.cross(&x);
-            (x, y, axis2, axis1)
-        };
-        let ellipse = Ellipse3::try_new(frame.origin, x_dir, y_dir, major, minor)
-            .map_err(|_| Skip::Bad("ellipse did not validate"))?;
-        self.built
-            .insert(id, Built::Curve(MappedCurve::Ellipse(ellipse)));
+        let raw_axis1 = arg_num(params, 2)?;
+        let raw_axis2 = arg_num(params, 3)?;
+        match self.placement_of(position)? {
+            Placement::Frame2(frame) => {
+                // The same in-plane -90 degree swap as the 3D branch keeps
+                // the ellipse set while making semi-axis 2 the major axis.
+                let (x_dir, y_dir, major, minor) = if raw_axis1 >= raw_axis2 {
+                    (frame.x, frame.y, raw_axis1, raw_axis2)
+                } else {
+                    let x = -frame.y;
+                    let y = frame.x;
+                    (x, y, raw_axis2, raw_axis1)
+                };
+                let ellipse = Ellipse2::try_new(frame.origin, x_dir, Some(y_dir), major, minor)
+                    .map_err(|_| Skip::Bad("2D ellipse did not validate"))?;
+                self.built
+                    .insert(id, Built::Curve2(Curve2::Ellipse(ellipse)));
+            }
+            Placement::Frame3(frame) => {
+                let axis1 = raw_axis1 * self.units.length_to_mm;
+                let axis2 = raw_axis2 * self.units.length_to_mm;
+                // The reference swaps the frame axes when the second semi-axis is
+                // larger, making the first axis the major direction (its x becomes
+                // the old -y and its y the old x, keeping the placement normal).
+                let (x_dir, y_dir, major, minor) = if axis1 >= axis2 {
+                    (frame.x, frame.y, axis1, axis2)
+                } else {
+                    let x = frame.x.cross(&frame.z);
+                    let y = frame.z.cross(&x);
+                    (x, y, axis2, axis1)
+                };
+                let ellipse = Ellipse3::try_new(frame.origin, x_dir, y_dir, major, minor)
+                    .map_err(|_| Skip::Bad("ellipse did not validate"))?;
+                self.built
+                    .insert(id, Built::Curve(MappedCurve::Ellipse(ellipse)));
+            }
+        }
         Ok(())
     }
 
@@ -920,18 +1094,28 @@ impl GeometryMapper {
         }
         let knot_vector = expand_knots(mults, knots)?;
         let mut controls = Vec::with_capacity(points.len());
+        let mut is_2d = None;
         for point in points {
             let r = ref_id(Some(point))?;
             match self.point_of(r)? {
-                MappedPoint::P3(p) => controls.push(Vector3::new(p.x, p.y, p.z)),
-                MappedPoint::P2(_) => return Err(Skip::UnsupportedGeometry),
+                MappedPoint::P3(p) => {
+                    if is_2d == Some(true) {
+                        return Err(Skip::Bad("mixed-dimension control points"));
+                    }
+                    is_2d = Some(false);
+                    controls.push(Vector4::new(p.x, p.y, p.z, 1.0));
+                }
+                MappedPoint::P2(p) => {
+                    if is_2d == Some(false) {
+                        return Err(Skip::Bad("mixed-dimension control points"));
+                    }
+                    is_2d = Some(true);
+                    controls.push(Vector4::new(p.x, p.y, 0.0, 1.0));
+                }
             }
         }
         let weighted: Vec<Vector4<f64>> = match weights_at {
-            None => controls
-                .iter()
-                .map(|c| Vector4::new(c.x, c.y, c.z, 1.0))
-                .collect(),
+            None => controls,
             Some(weights_at) => {
                 let weights = list(params.get(weights_at))?;
                 if weights.len() != controls.len() {
@@ -949,8 +1133,12 @@ impl GeometryMapper {
             .ok_or(Skip::Bad("curve did not validate"))?;
         let curve = BSplineCurve::try_new(degree, knot_vector, weighted)
             .map_err(|_| Skip::Bad("curve did not validate"))?;
-        self.built
-            .insert(id, Built::Curve(MappedCurve::Spline(curve)));
+        if is_2d == Some(true) {
+            self.built.insert(id, Built::Curve2(Curve2::Spline(curve)));
+        } else {
+            self.built
+                .insert(id, Built::Curve(MappedCurve::Spline(curve)));
+        }
         Ok(())
     }
 
@@ -1191,7 +1379,23 @@ impl GeometryMapper {
             curve_3d,
             associated,
         });
-        self.built.insert(id, Built::Other);
+        // An edge may name the surface curve directly; expose the mapped 3D
+        // basis curve under the surface curve's id as well.
+        let mapped = match self.resolve(curve_3d) {
+            Ok(Res::Ready) => match self.built.get(&curve_3d) {
+                Some(Built::Curve(c)) => Some(c.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        match mapped {
+            Some(c) => {
+                self.built.insert(id, Built::Curve(c));
+            }
+            None => {
+                self.built.insert(id, Built::Other);
+            }
+        }
         Ok(())
     }
 
@@ -1203,6 +1407,23 @@ impl GeometryMapper {
             basis_surface,
             representation,
         });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_definitional_representation(
+        &mut self,
+        id: u64,
+        params: &[Param],
+    ) -> Result<(), Skip> {
+        let items = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        let context = opt_ref(params.get(2))?;
+        self.file
+            .definitional_representations
+            .push(DefinitionalRepresentationRecord { id, items, context });
         self.built.insert(id, Built::Other);
         Ok(())
     }
@@ -1249,8 +1470,8 @@ impl EntitySink for GeometryMapper {
 }
 
 /// Recognized geometry forms this slice does not convert (counted, not
-/// mapped): other B-spline variants, other conics, 2D/axis1 placements,
-/// sweeps, replicas, offsets, and trimmed curves.
+/// mapped): other B-spline variants, other conics, axis1 placements, sweeps,
+/// replicas, offsets, and trimmed curves.
 fn is_unsupported_geometry(groups: &[&str]) -> bool {
     let has = |name: &str| groups.contains(&name);
     has("b_spline_curve")
@@ -1263,7 +1484,6 @@ fn is_unsupported_geometry(groups: &[&str]) -> bool {
         || has("bezier_surface")
         || has("hyperbola")
         || has("parabola")
-        || has("axis2_placement_2d")
         || has("axis1_placement")
         || has("trimmed_curve")
         || has("composite_curve")
@@ -1604,6 +1824,34 @@ mod tests {
         }
     }
 
+    fn pt2(id: u64, x: f64, y: f64) -> Entity {
+        Entity {
+            id,
+            keyword: "cartesian_point".into(),
+            params: vec![Param::Str("".into()), Param::List(vec![r(x), r(y)])],
+        }
+    }
+
+    fn dir2(id: u64, x: f64, y: f64) -> Entity {
+        Entity {
+            id,
+            keyword: "direction".into(),
+            params: vec![Param::Str("".into()), Param::List(vec![r(x), r(y)])],
+        }
+    }
+
+    fn placement2(id: u64, loc: u64, ref_dir: Option<u64>) -> Entity {
+        Entity {
+            id,
+            keyword: "axis2_placement_2d".into(),
+            params: vec![
+                Param::Str("".into()),
+                rr(loc),
+                ref_dir.map(rr).unwrap_or(Param::Unset),
+            ],
+        }
+    }
+
     /// Feeds entities through the mapper directly, then finalizes.
     fn run(entities: &[Entity]) -> Result<MappedFile, StepError> {
         let mut mapper = GeometryMapper::new();
@@ -1611,6 +1859,177 @@ mod tests {
             mapper.entity(e.clone())?;
         }
         mapper.finalize()
+    }
+
+    #[test]
+    fn two_d_geometry_maps_into_parameter_space() {
+        let file = run(&[
+            pt2(1, 1.0, 2.0),
+            dir2(2, 0.0, -2.0),
+            Entity {
+                id: 3,
+                keyword: "vector".into(),
+                params: vec![Param::Str("".into()), rr(2), r(3.0)],
+            },
+            Entity {
+                id: 4,
+                keyword: "line".into(),
+                params: vec![Param::Str("".into()), rr(1), rr(3)],
+            },
+            placement2(5, 1, Some(2)),
+            Entity {
+                id: 6,
+                keyword: "circle".into(),
+                params: vec![Param::Str("".into()), rr(5), r(4.5)],
+            },
+            Entity {
+                id: 7,
+                keyword: "ellipse".into(),
+                params: vec![Param::Str("".into()), rr(5), r(2.0), r(5.0)],
+            },
+        ])
+        .unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(file.model.sizes2d(), (1, 3));
+        let frame = file.model.frame2d(5).unwrap();
+        assert_eq!(frame.origin, Point2::new(1.0, 2.0));
+        assert!((frame.x - Vector2::new(0.0, -1.0)).norm() < 1e-12);
+        assert!((frame.y - Vector2::new(1.0, 0.0)).norm() < 1e-12);
+        let Some(Curve2::Line(line)) = file.model.curve2d(4) else {
+            panic!("expected 2D line");
+        };
+        assert_eq!(line.origin(), Point2::new(1.0, 2.0));
+        assert!((line.derivative() - Vector2::new(0.0, -1.0)).norm() < 1e-12);
+        assert_eq!(line.point(3.0), Point2::new(1.0, -1.0));
+        let Some(Curve2::Circle(circle)) = file.model.curve2d(6) else {
+            panic!("expected 2D circle");
+        };
+        assert_eq!(circle.center(), Point2::new(1.0, 2.0));
+        assert!((circle.radius() - 4.5).abs() < 1e-12);
+        assert!((circle.x_dir() - Vector2::new(0.0, -1.0)).norm() < 1e-12);
+        assert!((circle.y_dir() - Vector2::new(1.0, 0.0)).norm() < 1e-12);
+        // Larger second semi-axis swaps the frame by a -90 degree turn so
+        // the major axis is first; the point set stays the same.
+        let Some(Curve2::Ellipse(ellipse)) = file.model.curve2d(7) else {
+            panic!("expected 2D ellipse");
+        };
+        assert!((ellipse.major_radius() - 5.0).abs() < 1e-12);
+        assert!((ellipse.minor_radius() - 2.0).abs() < 1e-12);
+        assert!((ellipse.x_dir() - Vector2::new(-1.0, 0.0)).norm() < 1e-12);
+        assert!((ellipse.y_dir() - Vector2::new(0.0, -1.0)).norm() < 1e-12);
+        let p = ellipse.point(std::f64::consts::FRAC_PI_2);
+        assert!((p - Point2::new(1.0, 0.0)).norm() < 1e-12, "{p:?}");
+    }
+
+    #[test]
+    fn two_d_spline_keeps_parameter_values_and_units() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n\
+#3=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1);\n\
+#4=( CONVERSION_BASED_UNIT('INCH',#3) LENGTH_UNIT() NAMED_UNIT(#2) );\n\
+#5=( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );\n\
+#6=( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );\n\
+#7=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#4,#5,#6)) REPRESENTATION_CONTEXT('','3D') );\n\
+#8=CARTESIAN_POINT('',(1.,2.,3.));\n\
+#9=CARTESIAN_POINT('',(0.,0.));\n\
+#10=CARTESIAN_POINT('',(1.,0.));\n\
+#11=CARTESIAN_POINT('',(2.,0.));\n\
+#12=CARTESIAN_POINT('',(3.,0.));\n\
+#13=B_SPLINE_CURVE_WITH_KNOTS('',3,(#9,#10,#11,#12),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.);\n\
+#14=CARTESIAN_POINT('',(0.,0.));\n\
+#15=DIRECTION('',(1.,0.));\n\
+#16=AXIS2_PLACEMENT_2D('',#14,#15);\n\
+#17=CIRCLE('',#16,2.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        let Some(MappedPoint::P3(point)) = file.model.point(8) else {
+            panic!("expected 3D point");
+        };
+        assert!((*point - Point3::new(25.4, 50.8, 76.2)).norm() < 1e-12);
+        let Some(Curve2::Spline(spline)) = file.model.curve2d(13) else {
+            panic!("expected 2D spline");
+        };
+        assert_eq!(spline.domain(), (0.0, 1.0));
+        let p = spline.point(0.5).unwrap();
+        assert_eq!(p, Point3::new(1.5, 0.0, 0.0));
+        let Some(Curve2::Circle(circle)) = file.model.curve2d(17) else {
+            panic!("expected 2D circle");
+        };
+        assert!((circle.radius() - 2.0).abs() < 1e-12);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+    }
+
+    #[test]
+    fn surface_curve_and_seam_curve_associate_pcurves_and_two_d_curves() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CIRCLE('',#4,10.);\n\
+#6=CARTESIAN_POINT('',(2.,3.));\n\
+#7=DIRECTION('',(1.,0.));\n\
+#8=AXIS2_PLACEMENT_2D('',#6,#7);\n\
+#9=CIRCLE('',#8,4.);\n\
+#10=DEFINITIONAL_REPRESENTATION('',(#9),#11);\n\
+#11=( GEOMETRIC_REPRESENTATION_CONTEXT(2) REPRESENTATION_CONTEXT('2D SPACE','') );\n\
+#12=PLANE('',#4);\n\
+#13=PCURVE('',#12,#10);\n\
+#14=SURFACE_CURVE('',#5,(#13),.PCURVE_S1.);\n\
+#15=SEAM_CURVE('',#5,(#13),.PCURVE_S1.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(
+            file.definitional_representations,
+            vec![DefinitionalRepresentationRecord {
+                id: 10,
+                items: vec![9],
+                context: Some(11),
+            }]
+        );
+        assert_eq!(
+            file.pcurves,
+            vec![PcurveRecord {
+                id: 13,
+                basis_surface: 12,
+                representation: 10,
+            }]
+        );
+        assert_eq!(
+            file.surface_curves,
+            vec![
+                SurfaceCurveRecord {
+                    id: 14,
+                    curve_3d: 5,
+                    associated: vec![13],
+                },
+                SurfaceCurveRecord {
+                    id: 15,
+                    curve_3d: 5,
+                    associated: vec![13],
+                },
+            ]
+        );
+        // Both surface-curve subtypes resolve to their 3D basis curve under
+        // their own id, and the pcurve chain reaches the 2D circle.
+        for id in [14u64, 15] {
+            let Some(MappedCurve::Circle(circle)) = file.model.curve(id) else {
+                panic!("surface curve #{id} did not resolve");
+            };
+            assert!((circle.radius() - 10.0).abs() < 1e-12);
+        }
+        let rep = file
+            .definitional_representations
+            .iter()
+            .find(|r| r.id == file.pcurves[0].representation)
+            .unwrap();
+        let Some(Curve2::Circle(circle)) = file.model.curve2d(rep.items[0]) else {
+            panic!("pcurve 2D curve did not map");
+        };
+        assert_eq!(circle.center(), Point2::new(2.0, 3.0));
+        assert!((circle.radius() - 4.0).abs() < 1e-12);
     }
 
     #[test]
@@ -2570,10 +2989,11 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 
         println!("file: {path}");
         let (points, directions, vectors, frames, curves, surfaces) = file.model.sizes();
+        let (frames2d, curves2d) = file.model.sizes2d();
         println!("total entities: {}", file.total());
         println!(
             "geometry: {points} points, {directions} directions, {vectors} vectors, \
-{frames} frames, {curves} curves, {surfaces} surfaces"
+{frames} frames, {curves} curves, {surfaces} surfaces; 2D: {frames2d} frames, {curves2d} curves"
         );
         println!(
             "topology: {} faces, {} shells, {} solids, {} edge_curves, {} oriented_edges, \
@@ -2664,19 +3084,39 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         );
         assert_eq!(plane_surfaces, 25);
         assert_eq!(spline_surfaces, 28);
-        assert_eq!(line_curves, 42);
-        assert_eq!(spline_curves, 84);
+        // 42 3D edge lines + 42 surface-curve aliases, 84 3D splines + 84
+        // surface-curve aliases.
+        assert_eq!(line_curves, 84);
+        assert_eq!(spline_curves, 168);
 
-        // The only skips are the 2D curves inside pcurve definitional
-        // representations: 252 pcurves carry 84 2D splines + 168 2D lines,
-        // whose 168 2D vectors are part of the same content.
-        assert_eq!(
-            file.skip_reasons,
-            [("unsupported geometry form", 420)].into_iter().collect()
-        );
-        assert_eq!(file.unsupported.get("line"), Some(&168));
-        assert_eq!(file.unsupported.get("vector"), Some(&168));
-        assert_eq!(file.unsupported.get("b_spline_curve_with_knots"), Some(&56));
+        // All 2D pcurve content maps into parameter space: 252 definitional
+        // representations carrying 168 2D lines and 84 2D splines.
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert!(file.skip_reasons.is_empty(), "{:?}", file.skip_reasons);
+        assert_eq!(file.definitional_representations.len(), 252);
+        assert_eq!(curves2d, 252);
+        assert_eq!(frames2d, 0);
+        let mut lines2d = 0u64;
+        let mut splines2d = 0u64;
+        for (_, curve) in file.model.iter_curves2d() {
+            match curve {
+                Curve2::Line(line) => {
+                    lines2d += 1;
+                    assert!(line.point(0.0).iter().all(|v| v.is_finite()));
+                }
+                Curve2::Spline(spline) => {
+                    splines2d += 1;
+                    let (t0, t1) = spline.domain();
+                    let mid = spline.point((t0 + t1) / 2.0).unwrap();
+                    assert!(mid.iter().all(|v| v.is_finite()));
+                }
+                Curve2::Circle(_) | Curve2::Ellipse(_) => {}
+                other => panic!("unexpected 2D curve kind: {other:?}"),
+            }
+        }
+        println!("2D curve kinds: {lines2d} lines, {splines2d} splines");
+        assert_eq!(lines2d, 168);
+        assert_eq!(splines2d, 84);
 
         // Assembly structure: tree shape and placements.
         println!(

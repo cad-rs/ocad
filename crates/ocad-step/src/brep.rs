@@ -681,6 +681,31 @@ ENDSEC;\nEND-ISO-10303-21;\n",
     }
 
     #[test]
+    fn edge_geometry_dereferences_surface_curve_to_its_basis_curve() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CIRCLE('',#4,10.);\n\
+#6=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#7=VERTEX_POINT('',#6);\n\
+#8=CARTESIAN_POINT('',(0.,10.,0.));\n\
+#9=VERTEX_POINT('',#8);\n\
+#10=SURFACE_CURVE('',#5,(),.CURVE_3D.);\n\
+#11=EDGE_CURVE('',#7,#9,#10,.T.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let ec = file.edge_curves.iter().find(|e| e.id == 11).unwrap();
+        let assembled = assemble_edge(&file, ec, &Tolerances::spike()).unwrap();
+        assert!(matches!(assembled.curve, Curve3::Circle(_)));
+        assert!((assembled.range.0 - 0.0).abs() < 1e-12);
+        assert!((assembled.range.1 - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert!(assembled.gap < 1e-12);
+    }
+
+    #[test]
     fn spline_edge_range_is_projected_from_its_vertices() {
         let file = parse_text(
             "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\

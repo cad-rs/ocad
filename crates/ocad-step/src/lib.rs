@@ -24,10 +24,10 @@ pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRe
 pub use brep::{BrepError, solid_body};
 pub use error::StepError;
 pub use geom::{
-    AxisFrame, BoundRecord, EdgeCurveRecord, FaceRecord, GeometryMapper, LoopRecord, MappedCurve,
-    MappedDirection, MappedFile, MappedModel, MappedPoint, MappedSurface, MappedVector,
-    OrientedEdgeRecord, PcurveRecord, ShellRecord, SolidRecord, SurfaceCurveRecord,
-    VertexLoopRecord, VertexPointRecord,
+    AxisFrame, AxisFrame2, BoundRecord, DefinitionalRepresentationRecord, EdgeCurveRecord,
+    FaceRecord, GeometryMapper, LoopRecord, MappedCurve, MappedDirection, MappedFile, MappedModel,
+    MappedPoint, MappedSurface, MappedVector, OrientedEdgeRecord, PcurveRecord, ShellRecord,
+    SolidRecord, SurfaceCurveRecord, VertexLoopRecord, VertexPointRecord,
 };
 pub use lexer::{Lexer, Token};
 pub use parser::{Driver, Entity, EntitySink, Param};
