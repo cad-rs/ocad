@@ -403,6 +403,123 @@ impl Surface {
             Surface::Offset(s) => s.point(u, v).map_err(|_| BodyError::Evaluation),
         }
     }
+
+    /// The partial derivatives `(dS/du, dS/dv)` at `(u, v)`: exact closed
+    /// forms per kind, the offset surface through a central difference of
+    /// its (recursive) normal field.
+    pub fn derivatives(
+        &self,
+        u: f64,
+        v: f64,
+    ) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), BodyError> {
+        match self {
+            Surface::Revolution(s) => {
+                let du = s.u_derivative(u, v).map_err(|_| BodyError::Evaluation)?;
+                let dv = s.v_derivative(u, v).map_err(|_| BodyError::Evaluation)?;
+                Ok((du, dv))
+            }
+            Surface::Extrusion(s) => {
+                let du = s.u_derivative(u).map_err(|_| BodyError::Evaluation)?;
+                Ok((du, s.v_derivative()))
+            }
+            Surface::Spline(s) => {
+                let du = s.u_derivative(u, v).map_err(|_| BodyError::Evaluation)?;
+                let dv = s.v_derivative(u, v).map_err(|_| BodyError::Evaluation)?;
+                Ok((du, dv))
+            }
+            Surface::Cone(s) => {
+                use ocad_math::deterministic::{cos, sin};
+                let cu = cos(u);
+                let su = sin(u);
+                let radial = s.x_dir() * cu + s.y_dir() * su;
+                let tangent = s.y_dir() * cu - s.x_dir() * su;
+                let t = ocad_math::deterministic::tan(s.semi_angle());
+                Ok((tangent * (v * t), s.axis() + radial * t))
+            }
+            Surface::Cylinder(s) => {
+                use ocad_math::deterministic::{cos, sin};
+                let cu = cos(u);
+                let su = sin(u);
+                let tangent = s.y_dir() * cu - s.x_dir() * su;
+                Ok((tangent * s.radius(), s.axis()))
+            }
+            Surface::Torus(s) => {
+                use ocad_math::deterministic::{cos, sin};
+                let (cu, su) = (cos(u), sin(u));
+                let (cv, sv) = (cos(v), sin(v));
+                let radial = s.x_dir() * cu + s.y_dir() * su;
+                let tangent = s.y_dir() * cu - s.x_dir() * su;
+                let ring = s.major_radius() + s.minor_radius() * cv;
+                Ok((
+                    tangent * ring,
+                    radial * (-s.minor_radius() * sv) + s.z_dir() * (s.minor_radius() * cv),
+                ))
+            }
+            Surface::Offset(s) => offset_surface_derivatives(s, u, v),
+            _ => Err(BodyError::Evaluation),
+        }
+    }
+}
+
+/// The offset surface's partials: `S' = B' + d * n'` — the basis
+/// partials plus the normal-field derivative (a central difference of
+/// the recursive basis cross product over the domain's own parameter
+/// spans; the projection of the cross-product derivative onto the
+/// tangent plane of the unit normal).
+fn offset_surface_derivatives(
+    s: &OffsetSurface,
+    u: f64,
+    v: f64,
+) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), BodyError> {
+    let (bu, bv) = s.basis.derivatives(u, v)?;
+    let w = bu.cross(&bv);
+    let wlen = w.norm();
+    if wlen <= 1.0e-30 {
+        return Err(BodyError::Evaluation);
+    }
+    let n = w / wlen;
+    let cross_at = |uu: f64, vv: f64| -> Result<nalgebra::Vector3<f64>, BodyError> {
+        let (a, b) = s.basis.derivatives(uu, vv)?;
+        Ok(a.cross(&b))
+    };
+    let finite_span = |lo: f64, hi: f64| -> f64 {
+        if lo.is_finite() && hi.is_finite() {
+            (hi - lo).abs().max(1.0e-6)
+        } else {
+            1.0
+        }
+    };
+    let (u0, u1, v0, v1) = s.basis.uv_bounds();
+    let (hu, hv) = (1.0e-5 * finite_span(u0, u1), 1.0e-5 * finite_span(v0, v1));
+    let deriv = |axis: usize,
+                 base: f64,
+                 h: f64,
+                 other: f64,
+                 lo: f64,
+                 hi: f64|
+     -> Result<nalgebra::Vector3<f64>, BodyError> {
+        let eval = |x: f64| -> Result<nalgebra::Vector3<f64>, BodyError> {
+            if axis == 0 {
+                cross_at(x, other)
+            } else {
+                cross_at(other, x)
+            }
+        };
+        if base - h >= lo && base + h <= hi {
+            Ok((eval(base + h)? - eval(base - h)?) / (2.0 * h))
+        } else if base + h <= hi {
+            Ok((eval(base + h)? - eval(base)?) / h)
+        } else if base - h >= lo {
+            Ok((eval(base)? - eval(base - h)?) / h)
+        } else {
+            Err(BodyError::Evaluation)
+        }
+    };
+    let wu = deriv(0, u, hu, v, u0, u1)?;
+    let wv = deriv(1, v, hv, u, v0, v1)?;
+    let nu = (wu - n * n.dot(&wu)) / wlen;
+    let nv = (wv - n * n.dot(&wv)) / wlen;
+    Ok((bu + nu * s.distance, bv + nv * s.distance))
 }
 
 /// An offset surface (the reference's offset surface): the basis surface pushed by

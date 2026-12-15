@@ -284,113 +284,14 @@ pub(crate) fn surface_point(
 /// the chain rule (`N' = (W' - N (N·W')) / |W|`, `W = Bu × Bv`), with the
 /// normal derivative read from central differences of the basis first
 /// derivatives (the carried spline exposes first derivatives only).
-fn offset_derivatives(
-    s: &ocad_brep::OffsetSurface,
-    u: f64,
-    v: f64,
-) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), GeomError> {
-    let (bu, bv) = surface_derivatives(&s.basis, u, v)?;
-    let w = bu.cross(&bv);
-    let wlen = w.norm();
-    if wlen <= 1.0e-30 {
-        return Err(GeomError::OutOfDomain);
-    }
-    let n = w / wlen;
-    let (u0, u1, v0, v1) = s.basis.uv_bounds();
-    let finite_span = |lo: f64, hi: f64| -> f64 {
-        if lo.is_finite() && hi.is_finite() {
-            (hi - lo).abs().max(1.0e-6)
-        } else {
-            1.0
-        }
-    };
-    let (du_span, dv_span) = (finite_span(u0, u1), finite_span(v0, v1));
-    let hu = 1.0e-5 * du_span;
-    let hv = 1.0e-5 * dv_span;
-    let w_at = |uu: f64, vv: f64| -> Result<nalgebra::Vector3<f64>, GeomError> {
-        let (a, b) = surface_derivatives(&s.basis, uu, vv)?;
-        Ok(a.cross(&b))
-    };
-    let der = |base: f64,
-               lo: f64,
-               hi: f64,
-               h: f64,
-               eval: &dyn Fn(f64) -> Result<nalgebra::Vector3<f64>, GeomError>|
-     -> Result<nalgebra::Vector3<f64>, GeomError> {
-        if base - h >= lo && base + h <= hi {
-            let a = eval(base - h)?;
-            let b = eval(base + h)?;
-            Ok((b - a) / (2.0 * h))
-        } else if base + h <= hi {
-            let a = eval(base)?;
-            let b = eval(base + h)?;
-            Ok((b - a) / h)
-        } else if base - h >= lo {
-            let a = eval(base - h)?;
-            let b = eval(base)?;
-            Ok((b - a) / h)
-        } else {
-            Err(GeomError::OutOfDomain)
-        }
-    };
-    let wu = der(u, u0, u1, hu, &|uu| w_at(uu, v))?;
-    let wv = der(v, v0, v1, hv, &|vv| w_at(u, vv))?;
-    let nu = (wu - n * n.dot(&wu)) / wlen;
-    let nv = (wv - n * n.dot(&wv)) / wlen;
-    Ok((bu + nu * s.distance, bv + nv * s.distance))
-}
-
 pub(crate) fn surface_derivatives(
     surface: &ocad_brep::Surface,
     u: f64,
     v: f64,
 ) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), GeomError> {
-    match surface {
-        ocad_brep::Surface::Revolution(s) => {
-            let du = s.u_derivative(u, v).map_err(|_| GeomError::OutOfDomain)?;
-            let dv = s.v_derivative(u, v).map_err(|_| GeomError::OutOfDomain)?;
-            Ok((du, dv))
-        }
-        ocad_brep::Surface::Extrusion(s) => {
-            let du = s.u_derivative(u).map_err(|_| GeomError::OutOfDomain)?;
-            Ok((du, s.v_derivative()))
-        }
-        ocad_brep::Surface::Spline(s) => {
-            let du = s.u_derivative(u, v)?;
-            let dv = s.v_derivative(u, v)?;
-            Ok((du, dv))
-        }
-        ocad_brep::Surface::Cone(s) => {
-            use ocad_math::deterministic::{cos, sin};
-            let cu = cos(u);
-            let su = sin(u);
-            let radial = s.x_dir() * cu + s.y_dir() * su;
-            let tangent = s.y_dir() * cu - s.x_dir() * su;
-            let t = ocad_math::deterministic::tan(s.semi_angle());
-            Ok((tangent * (v * t), s.axis() + radial * t))
-        }
-        ocad_brep::Surface::Cylinder(s) => {
-            use ocad_math::deterministic::{cos, sin};
-            let cu = cos(u);
-            let su = sin(u);
-            let tangent = s.y_dir() * cu - s.x_dir() * su;
-            Ok((tangent * s.radius(), s.axis()))
-        }
-        ocad_brep::Surface::Torus(s) => {
-            use ocad_math::deterministic::{cos, sin};
-            let (cu, su) = (cos(u), sin(u));
-            let (cv, sv) = (cos(v), sin(v));
-            let radial = s.x_dir() * cu + s.y_dir() * su;
-            let tangent = s.y_dir() * cu - s.x_dir() * su;
-            let ring = s.major_radius() + s.minor_radius() * cv;
-            Ok((
-                tangent * ring,
-                radial * (-s.minor_radius() * sv) + s.z_dir() * (s.minor_radius() * cv),
-            ))
-        }
-        ocad_brep::Surface::Offset(s) => offset_derivatives(s, u, v),
-        _ => Err(GeomError::OutOfDomain),
-    }
+    surface
+        .derivatives(u, v)
+        .map_err(|_| GeomError::OutOfDomain)
 }
 
 /// The port view of one carrier: `None` for kinds the parametric tier

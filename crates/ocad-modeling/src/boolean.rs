@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, EdgeGeometry, Surface};
 use ocad_build::BodyBuilder;
-use ocad_geomalgo::{SectionCurve, intersect_analytic};
+use ocad_geomalgo::SectionCurve;
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeUse, FaceId, Loop, Sense, SolidId, VertexId};
 use ocad_topoalgo::{PointClass, classify_point};
@@ -469,10 +469,69 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
             if !face_boxes_overlap(a, face_a, b, face_b, t) {
                 continue;
             }
-            let sa = analytic_surface(a, face_a)?;
-            let sb = analytic_surface(b, face_b)?;
-            let result = intersect_analytic(&sa, &sb, t)
-                .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?;
+            // The four-way pair dispatch: the exact analytic ladder for
+            // quadric pairs, the implicit walk for mixed pairs, the joint
+            // walk for swept pairs (both carriers through their face
+            // ports; docs/tech-selection.md §60).
+            let surface_a = a
+                .face(face_a)
+                .map_err(|_| BoolError::Missing)?
+                .surface
+                .clone();
+            let surface_b = b
+                .face(face_b)
+                .map_err(|_| BoolError::Missing)?
+                .surface
+                .clone();
+            let window_a = face_uv_window(a, face_a, t);
+            let window_b = face_uv_window(b, face_b, t);
+            let result = match (surface_a.analytic(), surface_b.analytic()) {
+                // The exact analytic ladder stays windowless (its
+                // sections are whole curves the stage trims afterwards;
+                // the windows steer only the marching tiers).
+                (Some(x), Some(y)) => ocad_geomalgo::intersect_analytic(&x, &y, t)
+                    .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?,
+                (Some(x), None) => {
+                    let mut port =
+                        crate::port::FacePort::for_surface(&surface_b).ok_or_else(|| {
+                            BoolError::UnsupportedGeometry("swept face carrier".into())
+                        })?;
+                    if let Some(win) = window_b {
+                        port.with_uv_window(((win.0, win.1), (win.2, win.3)));
+                    }
+                    ocad_geomalgo::march_imp_param(&x, &port, t)
+                        .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?
+                }
+                (None, Some(y)) => {
+                    let mut port =
+                        crate::port::FacePort::for_surface(&surface_a).ok_or_else(|| {
+                            BoolError::UnsupportedGeometry("swept face carrier".into())
+                        })?;
+                    if let Some(win) = window_a {
+                        port.with_uv_window(((win.0, win.1), (win.2, win.3)));
+                    }
+                    ocad_geomalgo::march_imp_param(&y, &port, t)
+                        .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?
+                }
+                (None, None) => {
+                    let mut port_a =
+                        crate::port::FacePort::for_surface(&surface_a).ok_or_else(|| {
+                            BoolError::UnsupportedGeometry("swept face carrier".into())
+                        })?;
+                    let mut port_b =
+                        crate::port::FacePort::for_surface(&surface_b).ok_or_else(|| {
+                            BoolError::UnsupportedGeometry("swept face carrier".into())
+                        })?;
+                    if let Some(win) = window_a {
+                        port_a.with_uv_window(((win.0, win.1), (win.2, win.3)));
+                    }
+                    if let Some(win) = window_b {
+                        port_b.with_uv_window(((win.0, win.1), (win.2, win.3)));
+                    }
+                    ocad_geomalgo::march_param_pair(&port_a, &port_b, t)
+                        .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?
+                }
+            };
             match result {
                 ocad_geomalgo::SurfacePairResult::Empty => {}
                 ocad_geomalgo::SurfacePairResult::Same => {
@@ -485,13 +544,13 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                     // lines and circles); sphere and torus contacts keep
                     // the rejection until their carriers exist.
                     let same_domain = matches!(
-                        (&sa, &sb),
+                        (surface_a.analytic(), surface_b.analytic()),
                         (
-                            ocad_geom::AnalyticSurface::Plane(_),
-                            ocad_geom::AnalyticSurface::Plane(_)
+                            Some(ocad_geom::AnalyticSurface::Plane(_)),
+                            Some(ocad_geom::AnalyticSurface::Plane(_))
                         ) | (
-                            ocad_geom::AnalyticSurface::Cylinder(_),
-                            ocad_geom::AnalyticSurface::Cylinder(_)
+                            Some(ocad_geom::AnalyticSurface::Cylinder(_)),
+                            Some(ocad_geom::AnalyticSurface::Cylinder(_))
                         )
                     );
                     if !same_domain {
@@ -747,8 +806,8 @@ fn section_boundary_breaks(
             for use_ in &uses.uses {
                 let geometry = edge_geometry(body, use_.edge)?;
                 let hits = ocad_geomalgo::curve_curve(
-                    &section_lc(&section.curve),
-                    &edge_lc(&geometry.curve),
+                    &section_lc(&section.curve)?,
+                    &edge_lc(&geometry.curve)?,
                     t,
                 );
                 for point in hit_points(hits) {
@@ -771,39 +830,38 @@ fn hit_points(hit: ocad_geomalgo::CurveCurveHit) -> Vec<Point3<f64>> {
     }
 }
 
-fn section_lc(curve: &SectionCurve) -> ocad_geomalgo::LineOrCircle<'_> {
+fn section_lc(curve: &SectionCurve) -> Result<ocad_geomalgo::LineOrCircle<'_>, BoolError> {
     match curve {
-        SectionCurve::Line(l) => ocad_geomalgo::curve_curve::LineOrCircle::Line(l),
-        SectionCurve::Circle(c) => ocad_geomalgo::curve_curve::LineOrCircle::Circle(c),
-        // The boolean's own section producers emit lines and circles
-        // only; conic and spline sections arrive through the DRAW
-        // intersection surface and never feed this path.
+        SectionCurve::Line(l) => Ok(ocad_geomalgo::curve_curve::LineOrCircle::Line(l)),
+        SectionCurve::Circle(c) => Ok(ocad_geomalgo::curve_curve::LineOrCircle::Circle(c)),
+        // Conic and spline sections ride the swept-pair marches now; the
+        // generic (sampled) boundary-break arm they need is the next
+        // slice's entry point — honest rejection until it lands.
         SectionCurve::Ellipse(_)
         | SectionCurve::Parabola(_)
         | SectionCurve::Hyperbola(_)
-        | SectionCurve::Spline(_) => {
-            unreachable!("conic/spline sections do not feed the boolean path")
-        }
+        | SectionCurve::Spline(_) => Err(BoolError::UnsupportedGeometry(
+            "spline sections in the boolean path".into(),
+        )),
     }
 }
 
-fn edge_lc(curve: &Curve3) -> ocad_geomalgo::LineOrCircle<'_> {
+fn edge_lc(curve: &Curve3) -> Result<ocad_geomalgo::LineOrCircle<'_>, BoolError> {
     match curve {
-        Curve3::Line(l) => ocad_geomalgo::curve_curve::LineOrCircle::Line(l),
-        Curve3::Circle(c) => ocad_geomalgo::curve_curve::LineOrCircle::Circle(c),
-        // The closed-form intersection dispatch hosts lines and circles
-        // only; conic and spline edges arrive only through the DRAW
-        // carrier grids, never through the boolean operands so far.
-        Curve3::Ellipse(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) => {
-            unreachable!("conic edges not wired into the boolean dispatch")
-        }
+        Curve3::Line(l) => Ok(ocad_geomalgo::curve_curve::LineOrCircle::Line(l)),
+        Curve3::Circle(c) => Ok(ocad_geomalgo::curve_curve::LineOrCircle::Circle(c)),
+        // Spline and conic operand edges ride the swept-pair marches
+        // now; the generic (sampled) boundary-break arm they need is the
+        // next slice's entry point — honest rejection until it lands.
+        Curve3::Ellipse(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) | Curve3::Spline(_) => Err(
+            BoolError::UnsupportedGeometry("spline edges in the boolean path".into()),
+        ),
         // Compound carriers live in the DRAW runtime only; B-rep edges
         // carry plain curves with ranges (STEP trimmed curves map to
         // edge ranges, never to a TrimmedCurve payload).
-        Curve3::Trimmed(_) | Curve3::Offset(_) => {
-            unreachable!("compound carriers never ride B-rep edges")
-        }
-        Curve3::Spline(_) => unreachable!("spline edges rejected at load"),
+        Curve3::Trimmed(_) | Curve3::Offset(_) => Err(BoolError::UnsupportedGeometry(
+            "compound edge carriers in the boolean path".into(),
+        )),
     }
 }
 
@@ -1145,11 +1203,13 @@ fn edge_face_hits(
             // radii, the edge-on-face contact whose splits belong to the
             // section machinery (section piece endpoints land on the edge)
             // — or never touches it at all. Both answer no crossing
-            // params. Oblique circle planes are the quartic tier.
+            // params. Oblique circle planes take the polling tier below
+            // (the exact curve-surface numeric arm).
             if circle.normal().cross(&cyl.axis()).norm() > t.angular {
-                return Err(BoolError::UnsupportedGeometry(format!(
-                    "edge-face pair with {surface:?}"
-                )));
+                let analytic = surface
+                    .analytic()
+                    .ok_or_else(|| BoolError::UnsupportedGeometry("analytic face".into()))?;
+                implicit_polling_hits(&geometry.curve, geometry.range, &analytic, &mut push, t)?;
             }
         }
         (Curve3::Circle(circle), Surface::Plane(plane)) => {
@@ -1172,6 +1232,33 @@ fn edge_face_hits(
                 }
             }
         }
+        // The polling tier: the analytic faces carry implicit forms, so
+        // the crossing parameters are the roots of the implicit
+        // restricted to the edge's range — deterministic scan,
+        // bisection, and a distance gate (the reference's exact
+        // curve-surface numeric arm; provenance docs/tech-selection.md
+        // §60). Tangential grazes (no sign change) stay with the
+        // overlap machinery, as in the closed forms.
+        (
+            _,
+            surface @ (Surface::Plane(_)
+            | Surface::Cylinder(_)
+            | Surface::Cone(_)
+            | Surface::Sphere(_)
+            | Surface::Torus(_)),
+        ) => {
+            let analytic = surface
+                .analytic()
+                .ok_or_else(|| BoolError::UnsupportedGeometry("analytic face".into()))?;
+            implicit_polling_hits(&geometry.curve, geometry.range, &analytic, &mut push, t)?;
+        }
+        // The swept faces: a 3-unknown Newton on the parametric system
+        // edge(t) = surface(u, v), seeded from the edge's samples, gated
+        // on transversality (a riding edge belongs to the overlap
+        // machinery, not to the crossing set).
+        (_, surface @ (Surface::Extrusion(_) | Surface::Revolution(_))) => {
+            swept_face_hits(surface, &geometry.curve, geometry.range, &mut push, t)?;
+        }
         _ => {
             return Err(BoolError::UnsupportedGeometry(format!(
                 "edge-face pair with {surface:?}"
@@ -1179,6 +1266,760 @@ fn edge_face_hits(
         }
     }
     Ok(params)
+}
+
+/// The polling tier's hit parameters (docs/tech-selection.md §60): the
+/// roots of the analytic face's implicit form restricted to the edge's
+/// range. A fixed deterministic scan brackets the sign changes,
+/// bisection narrows each bracket until the point sits within the
+/// linear tolerance of the surface (`|F| <= tol * |grad F|` — the
+/// implicit value scaled to a distance), and every root passes through
+/// the caller's border predicate.
+fn implicit_polling_hits(
+    curve: &Curve3,
+    range: (f64, f64),
+    analytic: &ocad_geom::AnalyticSurface,
+    push: &mut dyn FnMut(f64, Point3<f64>),
+    t: &Tolerances,
+) -> Result<(), BoolError> {
+    let level = |param: f64| -> Result<(f64, f64), BoolError> {
+        let p = curve.point(param).map_err(|_| BoolError::Missing)?;
+        let (f, grad) = ocad_geomalgo::implicit_value_gradient(analytic, p)
+            .ok_or_else(|| BoolError::UnsupportedGeometry("implicit form of the face".into()))?;
+        Ok((f, grad.norm()))
+    };
+    // Sample count: conic and line carriers poll at 64; splines scale
+    // with their spans (4 per span, bounded) so a wiggly basis cannot
+    // hide a pair of crossings between samples.
+    let samples = match curve {
+        Curve3::Spline(s) => {
+            let spans = s.knots().len().saturating_sub(1);
+            (spans * 4).clamp(16, 256)
+        }
+        _ => 64,
+    };
+    // Unevaluable samples are skipped (an edge whose stated range runs
+    // past its carrier's own domain — a restore-semantics gap — polls
+    // over the evaluable prefix instead of failing the whole boolean).
+    let mut prev_t = f64::NAN;
+    let mut prev_f = 0.0;
+    for k in 0..=samples {
+        let param = range.0 + (range.1 - range.0) * k as f64 / samples as f64;
+        let Ok(value) = level(param).map(|(f, _)| f) else {
+            continue;
+        };
+        if prev_t.is_nan() {
+            prev_t = param;
+            prev_f = value;
+            continue;
+        }
+        if (prev_f > 0.0) != (value > 0.0) {
+            let (mut lo, mut hi) = (prev_t, param);
+            let (mut f_lo, mut f_hi) = (prev_f, value);
+            let mut root = 0.5 * (lo + hi);
+            for _ in 0..80 {
+                root = 0.5 * (lo + hi);
+                let (mid_f, mid_scale) = level(root)?;
+                if mid_f.abs() <= t.linear * mid_scale {
+                    break;
+                }
+                if (f_lo > 0.0) != (mid_f > 0.0) {
+                    hi = root;
+                    f_hi = mid_f;
+                } else {
+                    lo = root;
+                    f_lo = mid_f;
+                }
+            }
+            let _ = f_hi;
+            if let Ok(p) = curve.point(root) {
+                push(root, p);
+            }
+        }
+        prev_t = param;
+        prev_f = value;
+    }
+    Ok(())
+}
+
+/// One swept surface's parametric evaluation bundle: the finite window
+/// axes, the point, the two partials, and the unit normal.
+type SweptSurfaceEval<'a> = (
+    (f64, f64),
+    (f64, f64),
+    &'a dyn Fn(f64, f64) -> Result<Point3<f64>, BoolError>,
+    &'a dyn Fn(f64, f64) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), BoolError>,
+    &'a dyn Fn(f64, f64) -> Option<nalgebra::Vector3<f64>>,
+);
+
+/// The swept faces' hit parameters: a 3-unknown Newton on the parametric
+/// system `edge(t) = surface(u, v)`, seeded from the edge's samples
+/// (each seed is the sample's uv projection), clamped into the surface's
+/// domain, and gated on transversality — a riding edge (tangent plane
+/// parallel) belongs to the overlap machinery, not to the crossing set.
+/// Hits land in the same border predicate as the closed forms.
+fn swept_face_hits(
+    surface: &Surface,
+    curve: &Curve3,
+    range: (f64, f64),
+    push: &mut dyn FnMut(f64, Point3<f64>),
+    t: &Tolerances,
+) -> Result<(), BoolError> {
+    // The surface's parametric evaluation and its two partials.
+    let (domain_u, domain_v, point, partials, unit_normal): SweptSurfaceEval<'_> = match surface {
+        Surface::Extrusion(s) => {
+            let (u0, u1) = s.u_domain();
+            (
+                (u0, u1),
+                (f64::NEG_INFINITY, f64::INFINITY),
+                &|u: f64, v: f64| s.point(u, v).map_err(|_| BoolError::Missing),
+                &|u: f64, _v: f64| {
+                    Ok((
+                        s.u_derivative(u).map_err(|_| BoolError::Missing)?,
+                        s.v_derivative(),
+                    ))
+                },
+                &|u: f64, _v: f64| {
+                    s.u_derivative(u)
+                        .ok()
+                        .map(|du| du.cross(&s.v_derivative()).normalize())
+                },
+            )
+        }
+        Surface::Revolution(s) => {
+            let (u0, u1) = (0.0, std::f64::consts::TAU);
+            (
+                (u0, u1),
+                s.v_domain(),
+                &|u: f64, v: f64| s.point(u, v).map_err(|_| BoolError::Missing),
+                &|u: f64, v: f64| {
+                    Ok((
+                        s.u_derivative(u, v).map_err(|_| BoolError::Missing)?,
+                        s.v_derivative(u, v).map_err(|_| BoolError::Missing)?,
+                    ))
+                },
+                &|u: f64, v: f64| match (s.u_derivative(u, v), s.v_derivative(u, v)) {
+                    (Ok(du), Ok(dv)) => Some(du.cross(&dv).normalize()),
+                    _ => None,
+                },
+            )
+        }
+        _ => return Err(BoolError::UnsupportedGeometry("swept face".into())),
+    };
+    // Seeds and Newton refine per edge sample.
+    let samples = match curve {
+        Curve3::Spline(s) => {
+            let spans = s.knots().len().saturating_sub(1);
+            (spans * 4).clamp(16, 256)
+        }
+        _ => 64,
+    };
+    let mut accepted: Vec<f64> = Vec::new();
+    for k in 0..=samples {
+        let t_seed = range.0 + (range.1 - range.0) * k as f64 / samples as f64;
+        let Ok(seed_point) = curve.point(t_seed) else {
+            continue;
+        };
+        let Ok((seed_u, seed_v)) = ocad_topoalgo::surface_to_uv(surface, seed_point) else {
+            continue;
+        };
+        // Newton on (t, u, v): residual = edge(t) - surface(u, v).
+        let (mut ct, mut cu, mut cv) = (t_seed, seed_u, seed_v);
+        let mut converged = false;
+        for _ in 0..24 {
+            let Ok(p_edge) = curve.point(ct) else {
+                break;
+            };
+            let Ok(p_surf) = point(cu, cv) else {
+                break;
+            };
+            let r = p_edge - p_surf;
+            if r.norm() <= t.linear {
+                converged = true;
+                break;
+            }
+            let Ok(e1) = curve.derivative(ct) else {
+                break;
+            };
+            let Ok((su, sv)) = partials(cu, cv) else {
+                break;
+            };
+            // J = [e'(t), -S_u, -S_v]; solve J * delta = -r (3x3,
+            // partial pivots).
+            let mut m = [
+                [e1.x, -su.x, -sv.x],
+                [e1.y, -su.y, -sv.y],
+                [e1.z, -su.z, -sv.z],
+            ];
+            let rhs = [-r.x, -r.y, -r.z];
+            let Some(delta) = solve3(&mut m, &rhs) else {
+                break;
+            };
+            ct += delta[0];
+            cu += delta[1];
+            cv += delta[2];
+            // Keep the iterate in the domain: the edge parameter and the
+            // finite axes clamp; the revolution's angular axis wraps.
+            ct = ct.clamp(range.0, range.1);
+            cu = if matches!(surface, Surface::Revolution(_)) {
+                cu.rem_euclid(std::f64::consts::TAU)
+            } else {
+                cu.clamp(domain_u.0, domain_u.1)
+            };
+            cv = cv.clamp(domain_v.0, domain_v.1);
+        }
+        if !converged {
+            continue;
+        }
+        // Transversality gate: the edge's tangent must pierce the
+        // surface's tangent plane (a riding edge repeats per sample and
+        // is the overlap machinery's object).
+        let Some(n) = unit_normal(cu, cv) else {
+            continue;
+        };
+        let Ok(e1) = curve.derivative(ct) else {
+            continue;
+        };
+        let speed = e1.norm();
+        if speed <= 1.0e-30 || e1.dot(&n).abs() <= speed * t.angular {
+            continue;
+        }
+        if accepted.iter().any(|a| (a - ct).abs() <= t.linear) {
+            continue;
+        }
+        accepted.push(ct);
+        let Ok(p) = point(cu, cv) else {
+            continue;
+        };
+        push(ct, p);
+    }
+    Ok(())
+}
+
+/// Solves a 3x3 system by Gaussian elimination with partial pivoting
+/// (the Newton step's small dense solve).
+fn solve3(m: &mut [[f64; 3]; 3], rhs: &[f64; 3]) -> Option<[f64; 3]> {
+    let mut a = *m;
+    let mut b = *rhs;
+    for col in 0..3 {
+        let pivot = (col..3).fold(col, |best, row| {
+            if a[row][col].abs() > a[best][col].abs() {
+                row
+            } else {
+                best
+            }
+        });
+        if a[pivot][col].abs() <= 1.0e-30 {
+            return None;
+        }
+        a.swap(col, pivot);
+        b.swap(col, pivot);
+        for row in 0..3 {
+            if row == col {
+                continue;
+            }
+            let f = a[row][col] / a[col][col];
+            let pivot_row = a[col];
+            for (k, ak) in a[row].iter_mut().enumerate() {
+                *ak -= f * pivot_row[k];
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    Some([b[0] / a[0][0], b[1] / a[1][1], b[2] / a[2][2]])
+}
+
+/// The shared test-body builders (one box, one cylinder of revolution),
+/// hoisted for the numeric-tier and stage tests.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+pub(crate) mod test_bodies {
+    use super::*;
+    use ocad_geom::{Circle3, Cylinder, Line3, Plane};
+    use ocad_topo::{Loop, Sense};
+
+    pub(crate) fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> ocad_brep::Body {
+        let t = Tolerances::spike();
+        let mut b = BodyBuilder::new();
+        let a0 = b.add_vertex(Point3::new(cx + r, cy, z0));
+        let a1 = b.add_vertex(Point3::new(cx + r, cy, z1));
+        let b0 = b.add_vertex(Point3::new(cx - r, cy, z0));
+        let b1 = b.add_vertex(Point3::new(cx - r, cy, z1));
+        let circle = |z: f64| {
+            Circle3::try_new(
+                Point3::new(cx, cy, z),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                r,
+            )
+            .unwrap()
+        };
+        let (cb0, ct0) = (circle(z0), circle(z1));
+        let axis = Vector3::new(0.0, 0.0, 1.0);
+        let ab1 = b
+            .add_edge(
+                Curve3::Circle(cb0.clone()),
+                (0.0, std::f64::consts::PI),
+                a0,
+                b0,
+                &t,
+            )
+            .unwrap();
+        let ab2 = b
+            .add_edge(
+                Curve3::Circle(cb0),
+                (std::f64::consts::PI, std::f64::consts::TAU),
+                b0,
+                a0,
+                &t,
+            )
+            .unwrap();
+        let at1 = b
+            .add_edge(
+                Curve3::Circle(ct0.clone()),
+                (0.0, std::f64::consts::PI),
+                a1,
+                b1,
+                &t,
+            )
+            .unwrap();
+        let at2 = b
+            .add_edge(
+                Curve3::Circle(ct0),
+                (std::f64::consts::PI, std::f64::consts::TAU),
+                b1,
+                a1,
+                &t,
+            )
+            .unwrap();
+        let ra = b
+            .add_edge(
+                Curve3::Line(Line3::try_new(Point3::new(cx + r, cy, z0), axis).unwrap()),
+                (0.0, z1 - z0),
+                a0,
+                a1,
+                &t,
+            )
+            .unwrap();
+        let rb = b
+            .add_edge(
+                Curve3::Line(Line3::try_new(Point3::new(cx - r, cy, z0), axis).unwrap()),
+                (0.0, z1 - z0),
+                b0,
+                b1,
+                &t,
+            )
+            .unwrap();
+        let surf = Surface::Cylinder(
+            Cylinder::try_new(
+                Point3::new(cx, cy, z0),
+                axis,
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                r,
+            )
+            .unwrap(),
+        );
+        let half1 = vec![
+            EdgeUse {
+                edge: ab1,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: rb,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: at1,
+                sense: Sense::Reversed,
+            },
+            EdgeUse {
+                edge: ra,
+                sense: Sense::Reversed,
+            },
+        ];
+        let half2 = vec![
+            EdgeUse {
+                edge: ab2,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: ra,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: at2,
+                sense: Sense::Reversed,
+            },
+            EdgeUse {
+                edge: rb,
+                sense: Sense::Reversed,
+            },
+        ];
+        let mut faces = Vec::new();
+        for loop_ in [half1, half2] {
+            faces.push(
+                b.add_face(surf.clone(), true, vec![Loop { uses: loop_ }], &t)
+                    .unwrap(),
+            );
+        }
+        // Bottom cap faces -z (clockwise ring, sense=false), top faces +z.
+        let cap0 = vec![
+            EdgeUse {
+                edge: ab2,
+                sense: Sense::Reversed,
+            },
+            EdgeUse {
+                edge: ab1,
+                sense: Sense::Reversed,
+            },
+        ];
+        let cap1 = vec![
+            EdgeUse {
+                edge: at1,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: at2,
+                sense: Sense::Forward,
+            },
+        ];
+        for (z, sense, ring) in [(z0, false, cap0), (z1, true, cap1)] {
+            faces.push(
+                b.add_face(
+                    Surface::Plane(
+                        Plane::try_new(
+                            Point3::new(cx, cy, z),
+                            Vector3::new(1.0, 0.0, 0.0),
+                            Vector3::new(0.0, 1.0, 0.0),
+                        )
+                        .unwrap(),
+                    ),
+                    sense,
+                    vec![Loop { uses: ring }],
+                    &t,
+                )
+                .unwrap(),
+            );
+        }
+        let shell = b
+            .add_shell(
+                faces
+                    .iter()
+                    .map(|f| ocad_topo::FaceUse {
+                        face: *f,
+                        sense: Sense::Forward,
+                    })
+                    .collect(),
+                &t,
+            )
+            .unwrap();
+        b.add_solid(shell).unwrap();
+        b.build()
+    }
+
+    pub(crate) fn unit_box(lo: [f64; 3], hi: [f64; 3]) -> ocad_brep::Body {
+        let t = Tolerances::spike();
+        let mut b = BodyBuilder::new();
+        let corners = [
+            [lo[0], lo[1], lo[2]],
+            [hi[0], lo[1], lo[2]],
+            [hi[0], hi[1], lo[2]],
+            [lo[0], hi[1], lo[2]],
+            [lo[0], lo[1], hi[2]],
+            [hi[0], lo[1], hi[2]],
+            [hi[0], hi[1], hi[2]],
+            [lo[0], hi[1], hi[2]],
+        ];
+        let v: Vec<_> = corners
+            .iter()
+            .map(|c| b.add_vertex(Point3::new(c[0], c[1], c[2])))
+            .collect();
+        let pairs = [
+            (0usize, 1usize),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ];
+        let mut edges = Vec::new();
+        for (a, c) in pairs {
+            let (pa, pc) = (corners[a], corners[c]);
+            let dir = Vector3::new(pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]);
+            let len = dir.norm();
+            let e = b
+                .add_edge(
+                    Curve3::Line(
+                        Line3::try_new(Point3::new(pa[0], pa[1], pa[2]), dir / len).unwrap(),
+                    ),
+                    (0.0, len),
+                    v[a],
+                    v[c],
+                    &t,
+                )
+                .unwrap();
+            edges.push((a, c, e));
+        }
+        let faces: [([usize; 4], [f64; 3]); 6] = [
+            ([3, 2, 1, 0], [0.0, 0.0, -1.0]),
+            ([4, 5, 6, 7], [0.0, 0.0, 1.0]),
+            ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
+            ([2, 3, 7, 6], [0.0, 1.0, 0.0]),
+            ([0, 4, 7, 3], [-1.0, 0.0, 0.0]),
+            ([1, 2, 6, 5], [1.0, 0.0, 0.0]),
+        ];
+        let mut out = Vec::new();
+        for (order, outward) in faces {
+            let mut uses = Vec::new();
+            let mut loop_pairs: Vec<(usize, usize)> =
+                order.windows(2).map(|w| (w[0], w[1])).collect();
+            loop_pairs.push((order[3], order[0]));
+            for (w0, w1) in loop_pairs {
+                for &(x, y, e) in &edges {
+                    if (x == w0 && y == w1) || (x == w1 && y == w0) {
+                        uses.push(EdgeUse {
+                            edge: e,
+                            sense: ocad_topo::Sense::from_bool(x == w0 && y == w1),
+                        });
+                        break;
+                    }
+                }
+            }
+            let p0 = Point3::new(
+                corners[order[0]][0],
+                corners[order[0]][1],
+                corners[order[0]][2],
+            );
+            let p1 = Point3::new(
+                corners[order[1]][0],
+                corners[order[1]][1],
+                corners[order[1]][2],
+            );
+            let p3 = Point3::new(
+                corners[order[3]][0],
+                corners[order[3]][1],
+                corners[order[3]][2],
+            );
+            let u = (p1 - p0).normalize();
+            let w = (p3 - p0).normalize();
+            let sense = u
+                .cross(&w)
+                .dot(&Vector3::new(outward[0], outward[1], outward[2]))
+                > 0.0;
+            out.push(
+                b.add_face(
+                    Surface::Plane(Plane::try_new(p0, u, w).unwrap()),
+                    sense,
+                    vec![Loop { uses }],
+                    &t,
+                )
+                .unwrap(),
+            );
+        }
+        let shell = b
+            .add_shell(
+                out.iter()
+                    .map(|f| ocad_topo::FaceUse {
+                        face: *f,
+                        sense: Sense::Forward,
+                    })
+                    .collect(),
+                &t,
+            )
+            .unwrap();
+        b.add_solid(shell).unwrap();
+        b.build()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod numeric_tier_tests {
+    use super::*;
+    use ocad_geom::{Circle3, Line3};
+
+    /// One edge geometry over the full range of the carried curve.
+    fn edge_of(curve: Curve3) -> EdgeGeometry {
+        let range = curve.domain();
+        EdgeGeometry {
+            curve,
+            range,
+            tolerance: 1.0e-7,
+            degenerated: false,
+        }
+    }
+
+    /// The polling tier on an oblique circle against the cylinder wall:
+    /// the exact crossings the old closed form honestly rejected.
+    #[test]
+    fn polling_finds_the_oblique_circle_cylinder_crossings() {
+        let t = Tolerances::spike();
+        let body = test_bodies::cylinder_body(0.0, 0.0, 10.0, -5.0, 5.0);
+        // A circle of radius 6 centered at (8, 0, 0.5), its plane tilted
+        // 15 degrees off the horizontal: the ring reaches from radius 2
+        // to 14 from the axis, so it pierces the wall twice, both
+        // crossings inside the wall band.
+        let n = nalgebra::Vector3::new(0.0, (15f64).to_radians().sin(), (15f64).to_radians().cos());
+        let x = nalgebra::Vector3::new(1.0, 0.0, 0.0);
+        let x = x - n * x.dot(&n);
+        let x = x.normalize();
+        let y = n.cross(&x);
+        let circle = Circle3::try_new(Point3::new(8.0, 0.0, 0.5), x, y, 6.0).unwrap();
+        let geometry = EdgeGeometry {
+            curve: Curve3::Circle(circle),
+            range: (0.0, std::f64::consts::TAU),
+            tolerance: 1.0e-7,
+            degenerated: false,
+        };
+        // The builder splits the wall into two half faces; the two
+        // crossings sit one per half.
+        let mut params: Vec<f64> = Vec::new();
+        for face in [FaceId(0), FaceId(1)] {
+            params.extend(edge_face_hits(&geometry, &body, face, &t).expect("hits"));
+        }
+        params.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(params.len(), 2, "two wall crossings, got {params:?}");
+        for got in &params {
+            let q = geometry.curve.point(*got).unwrap();
+            let radial = (q.x * q.x + q.y * q.y).sqrt();
+            assert!((radial - 10.0).abs() < 1.0e-4, "crossing radius {radial}");
+        }
+    }
+
+    /// The polling tier on a spline edge through a box face: the two
+    /// transversal crossings.
+    #[test]
+    fn polling_finds_the_spline_plane_crossings() {
+        let t = Tolerances::spike();
+        let body = test_bodies::unit_box([-5.0, -5.0, -1.0], [5.0, 5.0, 1.0]);
+        // The top face z = 1 pierced by a wiggly spline running along x.
+        let poles = [
+            nalgebra::Vector4::new(-6.0, 0.0, 2.5, 1.0),
+            nalgebra::Vector4::new(-3.0, 1.0, 0.0, 1.0),
+            nalgebra::Vector4::new(0.0, -1.0, -1.5, 1.0),
+            nalgebra::Vector4::new(3.0, 1.0, 0.5, 1.0),
+            nalgebra::Vector4::new(6.0, 0.0, 2.0, 1.0),
+        ];
+        let knots: Vec<f64> = [0.0; 4].into_iter().chain([0.5]).chain([1.0; 4]).collect();
+        let spline = ocad_geom::BSplineCurve::try_new(3, knots, poles.to_vec()).unwrap();
+        let geometry = edge_of(Curve3::Spline(spline));
+        // The box's top face is the last face the builder adds; find it
+        // by its plane normal.
+        let faces = faces_of(&body);
+        let mut face = None;
+        for candidate in faces {
+            if let Ok(g) = body.face(candidate) {
+                if let Surface::Plane(p) = &g.surface {
+                    if p.normal().z > 0.9 {
+                        face = Some(candidate);
+                    }
+                }
+            }
+        }
+        let face = face.expect("top face");
+        let params = edge_face_hits(&geometry, &body, face, &t).expect("hits");
+        assert_eq!(params.len(), 2, "two plane crossings, got {params:?}");
+    }
+
+    /// The swept Newton on a line against an extruded circle: entry and
+    /// exit through the tube wall.
+    #[test]
+    fn swept_newton_finds_the_extrusion_crossings() {
+        let t = Tolerances::spike();
+        let basis = Circle3::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 1.0, 0.0),
+            10.0,
+        )
+        .unwrap();
+        let extrusion = ocad_brep::ExtrusionSurface {
+            basis: Curve3::Circle(basis),
+            dir: nalgebra::Vector3::new(0.0, 0.0, 1.0),
+        };
+        let surface = Surface::Extrusion(extrusion);
+        let line = Line3::try_new(
+            Point3::new(-20.0, 0.0, 3.0),
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let geometry = EdgeGeometry {
+            curve: Curve3::Line(line),
+            range: (-25.0, 35.0),
+            tolerance: 1.0e-7,
+            degenerated: false,
+        };
+        let mut params: Vec<f64> = Vec::new();
+        let mut push = |param: f64, _q: Point3<f64>| params.push(param);
+        swept_face_hits(&surface, &geometry.curve, geometry.range, &mut push, &t).expect("hits");
+        params.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(params.len(), 2, "two wall crossings, got {params:?}");
+        for (expected, got) in [(10.0, params[0]), (30.0, params[1])] {
+            assert!(
+                (got - expected).abs() < 1.0e-4,
+                "crossing {got} vs {expected}"
+            );
+        }
+    }
+
+    /// The swept Newton on a line against a revolution face (a line
+    /// basis offset from the axis sweeps a cone-like band): entry and
+    /// exit.
+    #[test]
+    fn swept_newton_finds_the_revolution_crossings() {
+        let t = Tolerances::spike();
+        // Basis: a segment from (3, 0, -1) to (3, 0, 1) swept about the
+        // z axis — a cylinder of radius 3, height band [-1, 1]. The
+        // trimmed carrier keeps the basis parameters (no re-base), so
+        // its domain is the segment's finite window.
+        let line = Line3::try_new(
+            Point3::new(3.0, 0.0, -1.0),
+            nalgebra::Vector3::new(0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let basis = Curve3::Trimmed(Box::new(ocad_brep::TrimmedCurve3 {
+            basis: Curve3::Line(line),
+            u1: -1.0,
+            u2: 1.0,
+            sense: true,
+        }));
+        let revolution = ocad_brep::RevolutionSurface::try_new(
+            basis,
+            Point3::new(0.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let surface = Surface::Revolution(revolution);
+        let line = Line3::try_new(
+            Point3::new(-20.0, 0.0, 0.0),
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let geometry = EdgeGeometry {
+            curve: Curve3::Line(line),
+            range: (-25.0, 40.0),
+            tolerance: 1.0e-7,
+            degenerated: false,
+        };
+        let mut params: Vec<f64> = Vec::new();
+        let mut push = |param: f64, _q: Point3<f64>| params.push(param);
+        swept_face_hits(&surface, &geometry.curve, geometry.range, &mut push, &t).expect("hits");
+        params.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(params.len(), 2, "two wall crossings, got {params:?}");
+        for (expected, got) in [(17.0, params[0]), (23.0, params[1])] {
+            assert!(
+                (got - expected).abs() < 1.0e-4,
+                "crossing {got} vs {expected}"
+            );
+        }
+    }
 }
 
 /// Parameter of a world point on an edge's curve, if within range.
@@ -2479,14 +3320,6 @@ fn vertices_of(body: &Body) -> Vec<VertexId> {
         .collect()
 }
 
-fn analytic_surface(body: &Body, face: FaceId) -> Result<ocad_geom::AnalyticSurface, BoolError> {
-    body.face(face)
-        .map_err(|_| BoolError::Missing)?
-        .surface
-        .analytic()
-        .ok_or_else(|| BoolError::UnsupportedGeometry("spline face".into()))
-}
-
 fn edge_geometry(body: &Body, edge: ocad_topo::EdgeId) -> Result<EdgeGeometry, BoolError> {
     body.edge(edge).map_err(|_| BoolError::Missing).cloned()
 }
@@ -2533,8 +3366,24 @@ fn overlaps(
 
 /// Conservative world bounds of a face: its edges' sample points.
 fn face_bounds(body: &Body, face: FaceId, t: &Tolerances) -> Option<(Point3<f64>, Point3<f64>)> {
+    // A wireless face (the reference's untrimmed carrier) carries no edge
+    // ring to bound from: its pair scan runs against an open box — the
+    // infinite bounds pair with everything, and the exact section tests
+    // behind the scan filter the false positives (the §27.2 registration
+    // rule for untrimmed faces).
+    let bordered = body
+        .topo()
+        .face_loops(face)
+        .is_some_and(|loops| loops.iter().any(|uses| !uses.uses.is_empty()));
+    if !bordered {
+        return Some((
+            Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+        ));
+    }
+    let loops = body.topo().face_loops(face).unwrap_or_default();
     let mut bounds: Option<(Point3<f64>, Point3<f64>)> = None;
-    for uses in body.topo().face_loops(face)? {
+    for uses in loops {
         for use_ in &uses.uses {
             let (lo, hi) = edge_bounds(body, use_.edge, t)?;
             bounds = match bounds {
@@ -2544,6 +3393,50 @@ fn face_bounds(body: &Body, face: FaceId, t: &Tolerances) -> Option<(Point3<f64>
         }
     }
     bounds
+}
+
+/// The face's own uv reach: the sampled uv bounding box of its boundary
+/// edges (`None` for a wireless face — the carrier's natural window is
+/// the honest reach there). The swept faces project through the domain
+/// mapper; the analytic ones answer through their closed uv forms.
+fn face_uv_window(body: &Body, face: FaceId, t: &Tolerances) -> Option<(f64, f64, f64, f64)> {
+    let geometry = body.face(face).ok()?;
+    let loops = body.topo().face_loops(face)?;
+    let bordered = loops.iter().any(|uses| !uses.uses.is_empty());
+    if !bordered {
+        return None;
+    }
+    let mut window: Option<(f64, f64, f64, f64)> = None;
+    let mut grow = |u: f64, v: f64| {
+        window = match window {
+            Some((u0, u1, v0, v1)) => Some((u0.min(u), u1.max(u), v0.min(v), v1.max(v))),
+            None => Some((u, u, v, v)),
+        };
+    };
+    for uses in loops {
+        for use_ in &uses.uses {
+            let Ok(edge) = body.edge(use_.edge) else {
+                continue;
+            };
+            for s in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let param = edge.range.0 + s * (edge.range.1 - edge.range.0);
+                let Ok(p) = edge.curve.point(param) else {
+                    continue;
+                };
+                let Ok((u, v)) = ocad_topoalgo::surface_to_uv(&geometry.surface, p) else {
+                    return None;
+                };
+                grow(u, v);
+            }
+        }
+    }
+    let (u0, u1, v0, v1) = window?;
+    // A degenerate box (a face whose whole ring projects onto one uv
+    // point) widens by the tolerance so the walkers keep a nonzero seed
+    // region.
+    let pad_u = (u1 - u0).max(t.linear * 2.0) * 0.5;
+    let pad_v = (v1 - v0).max(t.linear * 2.0) * 0.5;
+    Some((u0 - pad_u, u1 + pad_u, v0 - pad_v, v1 + pad_v))
 }
 
 /// Conservative world bounds of an edge (9 samples).

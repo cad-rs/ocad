@@ -202,6 +202,18 @@ fn carries_implicit(s: &AnalyticSurface) -> bool {
     )
 }
 
+/// The implicit form's value and gradient at one world point for the
+/// analytic kinds that carry one (`None` for the swept/free-form
+/// carriers). The published view the topology tiers share with the pair
+/// dispatch.
+pub fn implicit_value_gradient(
+    surface: &AnalyticSurface,
+    p: Point3<f64>,
+) -> Option<(f64, Vector3<f64>)> {
+    let view = ImplicitOf::of(surface)?;
+    Some((view.value(p), view.gradient(p)))
+}
+
 // ---------------------------------------------------------------------------
 // The marching tier: implicit-implicit walking (the reference's
 // walking-line shape)

@@ -77,8 +77,89 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
             );
             Ok((longitude.rem_euclid(std::f64::consts::TAU), latitude))
         }
+        Surface::Extrusion(s) => {
+            // u: the perpendicular projection of p onto the basis curve
+            // (sampled bracket + ternary refinement over the basis
+            // domain); v: the along-direction component of the residual
+            // at that foot.
+            let perp = |x: nalgebra::Vector3<f64>| x - s.dir * x.dot(&s.dir);
+            let residual = |u: f64| -> Result<f64, DomainError> {
+                let b = s.basis.point(u).map_err(|_| DomainError::Missing)?;
+                Ok(perp(p - b).norm_squared())
+            };
+            let u = minimize_in_domain(&s.u_domain(), &residual)?;
+            let b = s.basis.point(u).map_err(|_| DomainError::Missing)?;
+            let v = (p - b).dot(&s.dir);
+            Ok((u, v))
+        }
+        Surface::Revolution(s) => {
+            // The meridian foot: the basis point carrying the point's
+            // (ring radius, axial height) pair, least-squares over the
+            // basis domain (sampled bracket + ternary refinement); then
+            // u from the rotation angle between the two radial
+            // directions about the axis.
+            let d = p - s.origin;
+            let axial = d.dot(&s.dir);
+            let radial = d - s.dir * axial;
+            let rho = radial.norm();
+            let residual = |v: f64| -> Result<f64, DomainError> {
+                let b = s.basis.point(v).map_err(|_| DomainError::Missing)? - s.origin;
+                let z = b.dot(&s.dir);
+                let r = (b - s.dir * z).norm();
+                Ok((r - rho) * (r - rho) + (z - axial) * (z - axial))
+            };
+            let v = minimize_in_domain(&s.v_domain(), &residual)?;
+            let b = s.basis.point(v).map_err(|_| DomainError::Missing)? - s.origin;
+            let bz = b.dot(&s.dir);
+            let radial_b = b - s.dir * bz;
+            let scale = (radial_b.norm() * rho).max(1.0e-30);
+            let cos = (radial_b.dot(&radial) / scale).clamp(-1.0, 1.0);
+            let sin = (s.dir.dot(&radial_b.cross(&radial)) / scale).clamp(-1.0, 1.0);
+            let u = ocad_math::deterministic::atan2(sin, cos).rem_euclid(std::f64::consts::TAU);
+            Ok((u, v))
+        }
         _ => Err(DomainError::Unsupported),
     }
+}
+
+/// Minimizes a nonnegative residual over a finite parameter domain: a
+/// fixed 64-sample scan brackets the best basin, then ternary refinement
+/// narrows it (deterministic iteration counts; the residual of a swept
+/// face's parameter fit may carry several local minima, so the scan
+/// keeps the global best bracket).
+fn minimize_in_domain(
+    domain: &(f64, f64),
+    residual: &dyn Fn(f64) -> Result<f64, DomainError>,
+) -> Result<f64, DomainError> {
+    let (lo, hi) = *domain;
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return Err(DomainError::Unsupported);
+    }
+    const SCAN: usize = 64;
+    let mut best_k = 0usize;
+    let mut best = residual(lo)?;
+    for k in 1..=SCAN {
+        let x = lo + (hi - lo) * k as f64 / SCAN as f64;
+        let value = residual(x)?;
+        if value < best {
+            best = value;
+            best_k = k;
+        }
+    }
+    let pitch = (hi - lo) / SCAN as f64;
+    let mut a = (lo + pitch * best_k as f64 - pitch).max(lo);
+    let mut b = (lo + pitch * best_k as f64 + pitch).min(hi);
+    // Ternary refinement inside the bracket.
+    for _ in 0..60 {
+        let m1 = a + (b - a) / 3.0;
+        let m2 = b - (b - a) / 3.0;
+        if residual(m1)? <= residual(m2)? {
+            b = m2;
+        } else {
+            a = m1;
+        }
+    }
+    Ok(0.5 * (a + b))
 }
 
 /// Maps a (u, v) back to a world point for the supported surfaces.
@@ -88,6 +169,8 @@ pub fn uv_to_surface_point(surface: &Surface, u: f64, v: f64) -> Result<Point3<f
         Surface::Cylinder(s) => Ok(s.point(u, v)),
         Surface::Cone(s) => Ok(s.point(u, v)),
         Surface::Sphere(s) => Ok(s.point(u, v)),
+        Surface::Extrusion(s) => s.point(u, v).map_err(|_| DomainError::Missing),
+        Surface::Revolution(s) => s.point(u, v).map_err(|_| DomainError::Missing),
         _ => Err(DomainError::Unsupported),
     }
 }
@@ -301,6 +384,30 @@ pub fn edge_uv_distance(
                 }
             };
             Ok(((dang * scale.max(t.linear)).powi(2) + dv * dv).sqrt())
+        }
+        // The swept faces (and any later kind): the metric-honest generic
+        // arm — 3D distance from the domain point's world image to the
+        // edge's sampled polyline. Their uv units are neither metric nor
+        // mutually comparable, so a uv-plane distance would be meaningless.
+        (surface, _) if matches!(surface, Surface::Extrusion(_) | Surface::Revolution(_)) => {
+            let world = uv_to_surface_point(surface, u, v)?;
+            const SAMPLES: usize = 32;
+            let mut best = f64::INFINITY;
+            let mut prev: Option<Point3<f64>> = None;
+            for k in 0..=SAMPLES {
+                let tt = range.0 + (range.1 - range.0) * k as f64 / SAMPLES as f64;
+                let Ok(p) = curve.point(tt) else {
+                    continue;
+                };
+                best = best.min((p - world).norm());
+                if let Some(q) = prev {
+                    let ab = p - q;
+                    let s = ((world - q).dot(&ab) / ab.norm_squared().max(1.0e-30)).clamp(0.0, 1.0);
+                    best = best.min((q + ab * s - world).norm());
+                }
+                prev = Some(p);
+            }
+            Ok(best)
         }
         _ => Err(DomainError::Unsupported),
     }
@@ -579,6 +686,34 @@ fn count_ray_crossing(
                 }
                 Ok(0)
             }
+        }
+        // The swept faces (extrusion, revolution; any later kind): the
+        // generic arm — the edge's uv polyline sampled through
+        // `surface_to_uv`, half-open straddle of the +v ray. The
+        // boundary-proximity gate ran before the crosser (metric-honest
+        // 3D distance), so grazing samples here are genuine geometry.
+        Surface::Extrusion(_) | Surface::Revolution(_) => {
+            const SAMPLES: usize = 32;
+            let mut count = 0usize;
+            let mut prev: Option<(f64, f64)> = None;
+            for k in 0..=SAMPLES {
+                let tt = range.0 + (range.1 - range.0) * k as f64 / SAMPLES as f64;
+                let Ok(sp) = curve.point(tt) else {
+                    continue;
+                };
+                let (pu, pv) = surface_to_uv(surface, sp)?;
+                if let Some((qu, qv)) = prev {
+                    if (qv > v) != (pv > v) {
+                        let s = (v - qv) / (pv - qv);
+                        let u_hit = qu + s * (pu - qu);
+                        if u_hit > u {
+                            count += 1;
+                        }
+                    }
+                }
+                prev = Some((pu, pv));
+            }
+            Ok(count)
         }
         _ => Err(DomainError::Unsupported),
     }

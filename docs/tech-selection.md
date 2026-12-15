@@ -8,6 +8,7 @@
 >
 > 依赖的版本和许可是 2026-12-11 按 crates.io 登记信息核对的快照; 用时再查当日值.
 >
+> **0.28 变更**: 锥扇区边界走查落地 + 孔环平移 (2026-12-15): NIST 螺纹侧面(锥扇区, 触锥顶)118 面失败修复: (a) 走查层极点规则——锥顶样本的 u 由**离开角**决定(沿边切向朝 run 邻样本 1e-3 处投影, springrep `pole_param` 解析分支); 出极点(run 首样本)取整周期像中距环上已有角度簇最近者(最小化 UV 张角, 单 sheet), 入极点(末样本)按 run 自身分支 lift 到 prev; (b) 分类层接受**非整周期端点漂移**的环为闭合区域(极点扇区矩形, CDT 隐式末→首边闭合)——springrep `one_sheet` 判据(仅整周期漂移 = winding)取代原"端点须逐点重合"; (c) 多环周期面的**孔环整周期平移**(springrep `one_sheet` 第二部分): 面积最大环为外环, 其余环搜 (du,dv) ∈ −3..+3·周期 的最小平移使质心落入外环(even-odd)。附 OCAD_FACE_DEBUG env 门控面级诊断助手(常驻)。实测: ctc_02 74→0, ctc_04 44→0, ctc_05 10→0, stc_07→0, ctc_02_e2/ftc_07_e2→0; 全 tess 35 测试过, 新增 ±y 双族锥扇区合成夹具(回归钉, 面积公式 = (θ/2)·r_max·slant, 首版公式误作圆台式被实测纠正)。剩余 ~23 面 = 接缝拆分带宽电路对(stc_06 6, 两环均绕整周期, `build_band_boundary` 下游 Triangulation 待查) + winding+regular 混合面(ftc_10 6, stc_10 6, 需带+孔组合) + 球面帽(stc_08 2) + ftc_06 1——各自独立成片。出处: springrep `pcurve.rs`(`pole_param`/`follow`+`side`)/`mesh/mod.rs`(`one_sheet`/`snap_repeats`), OCCT `ShapeAnalysis_Surface.cxx`(奇点全 u 域记录)/`ShapeFix_Wire::FixShifted`。
 > **0.27 变更**: NIST 结构性缺口第一轮 + 单位上下文选择 (2026-12-15): (a) `step-corpus mesh --nist` 首轮全量评分的跟进排查: `nist_ftc_07` 98/209 mm 异常的根因是**单位上下文选择**——该文件声明两个 `GLOBAL_UNIT_ASSIGNED_CONTEXT`(实体的 ABSR 挂 INCH(以 centi-metre 为基的换算单位 2.54 cm=25.4 mm) 在前、milli-metre 在后), 原规则"多上下文取最后一个"选了毫米, 整件按文件单位(英寸)建体, 评分偏差恰为 25.4×。修复按参考的 per-representation 单位语义(`ShapeAnalysis_Surface`/StepToTopoDS 按表示自身的上下文取单位): 提取器改为**优先取携带 B-rep 记录(shape representation 的 items 含 solid/shell 实体)的表示的上下文**, 无则回退最后一个; 33 文件核对仅 ftc_07_rd 落入此陷阱(ftc_10/ftc_11 的两上下文皆毫米, 方向无关)。修复后 ftc_07 0.1 mm 档通过。附带发现: 此前对参考网格缓存的"轴置换"怀疑是自写 python 一次性解析脚本的偏移读数错误(把 nv,nt,nf 连读), 缓存本身无恙。单测 +2: brep 表示上下文优先 / 无 B-rep 项回退最后上下文。ocad-step 72 测试。(b) `ocad-tess` 补 Offset 曲面细分支持(periods/point/normal/project 经 basis 求值, 法向按 distance 符号翻转, 投影为 basis 投影+两次沿法向回退校正; 出处: 参考按 `P = B + d*N` 直解, 网格化走 basis 参数域), 移除面网格化的 Offset 早退; 33 测试含 offset 圆柱带新例(面积精确/顶点全部落在偏移半径)。NIST 33 文件实无 OFFSET_SURFACE, 本项为能力补齐(交接 G 记录的按需映射)。(c) 锥扇区(螺纹侧面)边界走查: 逐样本规则的四种组合(继承 prev/离开角+lift prev/离开角+邻居分支/纯离开角)实测均为修好一族、劣化另一族(ctc_02 在 44↔74 间摆动, 合成扇区夹具复现 fake winding); 参考实现的正确层次是**环级整周期调和**——springrep `mesh/face.rs`+`topo/pcurve.rs`(PCurve::Projected 每 coedge 一次求值, `pole_param` 极点离开角=沿边切向 1e-3 处投影, `follow` 步减半 + `side` 回调由面环给出半圈分支, `one_sheet` 全环调和+孔环整周期平移进外环) 与 OCCT `ShapeAnalysis_Surface::ComputeSingularities`(奇点记录全 u 域)+`ShapeFix_Wire::FixShifted`(wire 级整周期搬到一张 sheet)。本片不动边界走查, 该重构(走查后按环调和周期像、真 winding 保持、孔环平移进外环、winding+regular 混合面支持)记为下一片工作项, 出处与实测数据入 handoff H。
 > **0.26 变更**: NIST 网格评分接入与 pcurve 同参重基于 (2026-12-15): (a) `step-corpus mesh --nist` 复用 `step_ref_mesh` 的本机 DRAWEXE 参考网格 (0.001 mm, 缓存 `report/ref_mesh/<stem>-<tol>.bin`), 双向 BVH 评分口径同 shop 件; 无 B-rep 的纯 AP242 三角化文件记 `no_brep` 不评分. 首跑暴露 `instantiated_bodies` 对 24/33 个 NIST 文件返回空: 根因是产品结构链只认 `PRODUCT_DEFINITION_FORMATION` 基类型, NIST 全用 `PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE` 子类型 (前三个属性相同, 提取器补认; 33 文件逐一核对, 8 个用基类型的文件恰好是此前能建体的 8 个) —— 修复后 32/32 有几何, 33 文件全可评分. (b) pcurve 同参缺口 (交接 F/G 记录的 H-06): 附着的 pcurve 一律按**边参数**求值 (`Pcurve.range` = 边 range, tess 也按边参数取 clamp), 线性载体 (弧长线 / 幅值≠1 的一度段) 的参数是纯度量、不与 3D 边共享自然参数域, 附着时必须**重基于边 range**: 裸线按缩放后方向"毫米每参数"折算窗口端点, 裸段按自身极点搬移, TRIMMED 包裹取窗口端点 (此前把整段 re-knot 到窗口上, 几何塌成端点; 另发现裸线在 inch 文件被二次缩放 25.4×——旧 `Curve2::Line` 分支用毫米 range 值评文件单位参数化). 同参不变式与参考一致 (参考以顶点投影存每份 pcurve 自己的窗口, `ShapeAnalysis_Edge::PCurve` 的 (w1,w2) / `B.Range(E,U1,U2)`; 本仓不改 Pcurve 结构, 在附着时完成重基于, 是记录在案的机械分歧). 新增单测 5: 裸线/裸段/trimmed 段/trimmed 线重基于 + 跨 (face, edge) 对拍 (`pcurves_follow_their_edges_across_faces`, seam 双支 + 单位幅值线 + trimmed 圆盘三变体逐采样对拍 3D 边). ocad-step 70 测试. NIST 评分分布 (4×tol, release): 11/33 全过 (过件最大双向 0.21–0.49 mm, 距 4×tol 上限裕量大, **阈值维持 shop 口径 4×tol 不另设**), 21 件失败均为结构性缺口 ( unsupported 曲面种类 / 边界不可三角化 → 空面), 另 `nist_ftc_07` 双向 98/209 mm 为单独异常 (0 错误但网格过粗, 各档数值不变, 待单独排查), 未支持的曲面种类与不可三角化面是下一片工作项.
 > **0.25 变更**: 细分共享边细化两阶段化 (2026-12-15): 按 7 家实现 (OCCT 8.0.2 BRepMesh / springrep / brepkit / popkern / solidcore / fornjot / Workpiece) 的结构普查重写 `tessellate_body` 相位序: 边采样一次进共享表 → **面网格化前**跑全局 uncross 预循环 (逐面参数域交叉检测 + 弦中点细分共享表, `sag_bound` 弦偏差闭式界 + edge tolerance 双守卫, ≤32 轮无进展即停) → 每面**只网格化一次** (边界节点固定). 删除 0.24 的 8 轮全局重画回写 (0.24 的性能回退根因: face 0 refine 占每轮 92%, 重画无意义; 普查证实七家无一面网格化后重画). 新增 `ocad-tess::sag` (直线 0 / 圆锥矢高 / 样条控制点凸包经节点插入取跨度, 权重非正或跨域则无界) 与 `ocad-tess::uncross` 预循环; `walk_face_loops` 从 `mesh_face` 提取共享, UV 投影按 (face, edge, 参数比特) 跨轮缓存 (对齐 brepkit per-face UV 缓存/springrep memo 思想, 实测 freeform_panel 5 面 pcurve=0, 投影 85µs/节点). 开放环回绕弦伪影修复 (检测弹出闭合重复点/开环不加回绕弦, cylinder_placed 曾被误细分 2×). 保留面内 uncross_loop+拆环兜底 (实测 freeform_panel face 1 靠它出网格, 优于参考的拒绝/跳面). 效果: freeform_panel 0.0125 release **6.35s→1.49s** (拆环仍兜底), 27×4 语料 **108/108** 无评分回归 (dome_nurbs/torus_ring_nurbs/cylinder_placed 三角数回到基线±0.4%), 单测 32 (新增 sag 9 例 + 折叠 pcurve e2e + 手造 X 交叉拆环). 出处/分歧/后续差距入 TS-23 与 §55.
@@ -4107,3 +4108,96 @@ pin_26509_chain 全绿; 单案 bug567_1 复跑分类不变;
 clippy -p xtask all-targets (`-D warnings -A missing_docs`) 通过。
 本片代码改动仅 xtask/src/probe_intss.rs (两个 specimen 的 chain
 真值扩展)。
+
+## 60. 布尔栈扩容第一层: edge-face 数值梯级、非解析面截面路由与共享求值面 (2026-12-15, intss 延续片 I27 / 布尔容量片 1)
+
+**本片定位**: 布尔底层三件推进 (盘点 §59.3 后用户排序 1/3/4):
+件1 edge-face 扩容 + 件3 第一层 (非解析面双门之一: 截面门与
+配对门) + 域成员/uv 基础设施。件4 (闭合边/锥对链) 未动。
+全扫 tally 不变; bool 12 案套件 4/8 为**存量状态** (基线
+4392caf 与 HEAD 逐案相同, 见验证)。
+
+### 60.1 edge-face 数值梯级 (件1)
+
+参考机制溯源 (规则 6): 参考的 bean-face 求交 (TKBO/IntTools
+BeanFaceIntersector) 的 FastComputeAnalytic 只处理平行/重合特例
+(线∥柱轴、圆∥面等); 真正的求交走精确曲线-曲面求交器
+(IntCurveSurface_HInter): 闭式臂 (线×面, 圆×面) + **polling
+数值臂** (采样-细化), bspline 曲线亦由 polling 覆盖。本仓移植
+polling 形状:
+
+- `implicit_polling_hits` (modeling/boolean.rs): 解析面带隐式形,
+  交点 = 隐式限制在边 range 上的根 — 定长扫描 (样条 4×span 封顶
+  256, 其余 64) 括号 + 二分到距离门 (`|F| ≤ tol·|∇F|`), 每根过
+  既有边界面谓词。覆盖斜交圆×柱、样条边×解析面等原诚实拒绝类。
+  切触掠过 (无变号) 仍归重叠机制, 与闭式臂语义一致。
+- `swept_face_hits`: Extrusion/Revolution 面 = 3 未知 (t,u,v)
+  Newton (残差 edge(t)−surface(u,v), 雅可比 [e′,−S_u,−S_v], 种子
+  = 样本点 uv 投影, u/v 夹域、revolution 角轴折绕), 收敛门
+  `|r| ≤ tol` + 横穿门 (`|e′·n| > |e′|·angular` — 骑乘边归重叠
+  机制), 参数去重。
+- 圆×柱垂直径纬线快路径保留 (等半径=面接触归截面机制), 斜交落
+  polling。
+- 单测 4: 斜交圆×柱 (两穿壁, 半径门)、样条×箱面 (两穿)、
+  线×Extrusion (t=10/30 精确)、线×Revolution (t=17/23 精确)。
+
+### 60.2 域成员与共享求值面 (件3 基础设施)
+
+- `domain.rs::surface_to_uv/uv_to_surface_point` 增 Extrusion
+  (垂直投影 = 采样括号+三分细化 `minimize_in_domain`) 与
+  Revolution (子午线最小二乘 + 轴向角) 两臂; `edge_uv_distance`
+  与 `count_ray_crossing` 各增 swept 通用臂 (3D 度量诚实的边界
+  距离; 采样 uv 折线 +v 半开跨越)。
+- `ocad_brep::Surface::derivatives(u,v)` 上移共享: 原本的 per-kind
+  闭式偏导躺在 draw::intersect 私有, 现 brep 所有者公开
+  (offset 臂 = B′ + d·n′, n′ 中心差分), draw 改薄封装。
+
+### 60.3 非解析面截面路由 (件3 第一层)
+
+- `face_bounds`/`edge_bounds` 的配对门: 无环面 (bug32701s.brep 的
+  Revolution 面, 参考 untrimmed 载体) 按 §27.2 的登记规则开盒
+  (无限界配对一切, 精确检验过滤假阳性)。曾试"不可求值样本→开
+  盒"后按逐案对比还原 (见 60.5 验证: 该改动改变存量案配对集)。
+- `intersect_and_split` 四路分派: 解析×解析保持**无窗**
+  `intersect_analytic` (精确梯级答案全曲线, 调用方裁剪 — 曾试带
+  窗 `intersect_analytic_in` 引发 8 案回归, 还原); 混合对走
+  `march_imp_param`, swept×swept 走 `march_param_pair`, 载体经
+  新 `modeling::port::FacePort` (非解析 kinds, 面环 uv 窗经
+  `face_uv_window`, 无环面自然窗; revolution 缝周期; ruled 轴
+  work-window 裁剪)。
+- `section_lc`/`edge_lc` 的 unreachable!() 改诚实拒绝: spline
+  截面/边的通用边界断臂 (采样曲线-曲线) 是下一片入口。
+- bug32701 推进: bopcurves 两步已通 (1 条, 容差 5e-13, 案内前四
+  检查可过); bcommon 从 "edge-face pair with Extrusion" 推进到
+  spline 截面的诚实拒绝 — 剩余墙: ①样条截面的边界断/参数投影
+  (`raw_section_param`/`param_on_edge` 无样条臂), ②体积验证的
+  swept 面臂, ③checkprops 面积的 swept 面臂, ④**边 range 超出
+  曲线域的 restore 语义缺口** (bug32701s.brep 边 2 range
+  (0,130.17) 中段点求值失败 — 件4 的 restore 域)。
+
+### 60.4 并发协作事实 (记录)
+
+共享树并发会话 (wip/wp0.6-walk-round3 线) 在本片工作期间提交了
+b9209a9/1d9f973 并 stash 了在途改动; 本片的 git stash 二分试验
+弹出对方条目引发冲突, 已按悬空提交 f087fe79 完整恢复本片工作
+(对方 stash b90055a 与其 untracked arrange.rs 原样保留)。
+**教训 (入 handoff)**: 共享树上禁用 `git stash` 做二分, 改用
+`git diff > temp/backup.patch` + `git checkout` 文件级还原。
+
+### 60.5 验证
+
+- 全扫 88 passed, 32 failed, 91 skipped (command=4, data=87),
+  失败集合与 sliceR 逐案一致 (temp/intss_sweep_sliceT.log)。
+- modeling 25 (含 numeric_tier 4 新测)、geomalgo 84、topoalgo 36、
+  draw 137 lib 全绿; pin 全绿; bug32701 单案分类不变 (诚实拒绝)。
+- bool 12 案套件 4/8: 与 4392caf、1d9f973 两个基线**失败集合逐案
+  相同** — 8 案失败为存量状态 (handoff-s 的 "12/12" 口径过期),
+  本片零回归; 两处试错 (带窗精确梯级、edge_bounds 开盒化) 均已
+  按套件对比还原。
+- clippy 五 crate all-targets (`-D warnings -A missing_docs`)
+  通过; fmt 对改动文件 rustfmt --edition 2024。
+
+**遗留 (件3/件4 后续排序)**: ①样条截面/边的 boolean 内通用臂
+(边界断+参数投影) — bug32701 下一墙; ②体积/面积验证的 swept 面
+臂; ③边 range restore 语义; ④2 级闭合边、锥对闭式层 (件4 原单);
+⑤共享树 stash 教训已入 handoff。
