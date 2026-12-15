@@ -39,7 +39,7 @@ macro_rules! specimen {
     };
 }
 
-const SPECIMENS: [Specimen; 32] = [
+const SPECIMENS: [Specimen; 35] = [
     specimen! {
         name: "bug139",
         a: "OCC139-1.draw",
@@ -689,6 +689,85 @@ puts "TRUTH:i2001.log:[join [split $log "\n"] " | "]"
 regexp {Tolerance Reached=+([-0-9.+eE]+)\n+([-0-9.+eE]+)} $log full Toler NbCurv
 puts "TRUTH:i2001.toler:$Toler"
 puts "TRUTH:i2001.nb:$NbCurv"
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug27937_2",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+ellipse c1 0 0 0 0 0 1 6.03031367203927 3.11993062568844
+extsurf s1 c1 0 0 1
+cylinder s2 0 0 0 1 0 0 0.249128788767645
+set n [intersect result s1 s2]
+puts "TRUTH:names:[join $n " | "]"
+foreach c [lsort $n] {
+  bounds $c u1 u2
+  set a [dval u1]; set b [dval u2]
+  puts "TRUTH:$c.len:[string map {"\n" " "} [length $c 1e-4]]"
+  puts "TRUTH:$c.bounds:$a $b"
+}
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug24418_2",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+ptorus b1 25 24 90
+plane p 20 20 10 0 0 1
+pcone b2 p 10 8 40
+explode b1 f; copy b1_1 b1
+explode b2 f; copy b2_1 b2
+mksurface s1 b1
+mksurface s2 b2
+trimu s1t s1 0 1.5707963267948966
+trimv s2t s2 0 40.049968789001575
+set n [intersect ii s1t s2t]
+puts "TRUTH:names:[join $n " | "]"
+foreach c [lsort $n] {
+  bounds $c u1 u2
+  set a [dval u1]; set b [dval u2]
+  puts "TRUTH:$c.len:[string map {"\n" " "} [length $c 1e-4]]"
+  puts "TRUTH:$c.bounds:$a $b"
+}
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug20766",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+OCC20766 plane 1 0 0 3522.4299999999998
+set x -3522.4299999999998
+set y 2540
+set z -1461.4300000000001
+set dx 5449.7857099692965
+set dy 0
+set dz 5537.6938973109054
+set PI180 0.017453292519943295
+set semi-angle [expr {0.46689346637921703 / ${PI180}}]
+cone c ${x} ${y} ${z} ${dx} ${dy} ${dz} ${semi-angle} 0.
+if {[catch {set n [intersect result plane c]} msg]} {
+  puts "TRUTH:status:ERR $msg"
+} else {
+  puts "TRUTH:status:OK [join $n " | "]"
+}
 "#,
         ),
     },

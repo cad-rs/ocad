@@ -3251,6 +3251,11 @@ ocad-tess 文件未触碰，也未纳入本片。
 bug20766 的 plane/cone apex 构造后 `intersect result plane c` 不再出错，
 球面/锥面行为未改。
 
+**探针**: `probe-intss` 增 bug27937_2、bug24418_2、bug20766 chain
+specimen (共 35)，`OCCT_SRC_ROOT=~/works/OCCT cargo xtask probe-intss`
+已采集 temp/intss-truth/{bug27937_2,bug24418_2,bug20766}.json
+(4/2 曲线长度与 bounds，bug20766 参考 status ERR)。
+
 **语料**: 单案 bug20766 从 skip→pass；全扫复查
 `76 passed, 30 failed, 105 skipped (command=18, data=87)` →
 **77 passed, 30 failed, 104 skipped (command=17, data=87)**，无回归；
