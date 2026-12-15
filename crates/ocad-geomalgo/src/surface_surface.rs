@@ -125,8 +125,24 @@ pub fn intersect_analytic_in(
             if parallel {
                 return Ok(cylinder_cylinder_parallel(c1, c2, t));
             }
+            if let Some(result) = cylinder_cylinder_equal_radius_ellipses(c1, c2, t) {
+                return Ok(result);
+            }
             if let Some(point) = cylinder_cylinder_skew_tangent(c1, c2, t) {
                 return Ok(SurfacePairResult::Points(vec![point]));
+            }
+            match cylinder_cylinder_general(c1, c2, t, win_a, win_b) {
+                Some(result) => Ok(result),
+                None => march_pair_win(a, b, t, win_a, win_b),
+            }
+        }
+        (AnalyticSurface::Cylinder(c), AnalyticSurface::Cone(k))
+        | (AnalyticSurface::Cone(k), AnalyticSurface::Cylinder(c)) => {
+            let quasi = (std::f64::consts::FRAC_PI_2 - k.semi_angle().abs()).abs() < t.linear;
+            if !quasi {
+                if let Some(result) = cylinder_cone_coaxial(c, k, t) {
+                    return Ok(result);
+                }
             }
             march_pair_win(a, b, t, win_a, win_b)
         }
@@ -720,25 +736,51 @@ impl crate::param_surface::ParamSurface for AnalyticPort<'_> {
     }
 
     fn window_near(&self, target: Point3<f64>, scale: f64) -> ((f64, f64), (f64, f64)) {
-        let fit = |range: (f64, f64), clip: Option<(f64, f64)>| -> (f64, f64) {
-            match clip {
-                Some((lo, hi)) if lo.is_finite() && hi.is_finite() => {
-                    (range.0.max(lo), range.1.min(hi))
+        let apply =
+            |range: (f64, f64), clip: Option<(f64, f64)>, period: Option<f64>| -> (f64, f64) {
+                match clip {
+                    None => range,
+                    Some((lo, hi)) if lo.is_finite() && hi.is_finite() => match period {
+                        Some(p) => {
+                            let width = hi - lo;
+                            if width <= 0.0 {
+                                (lo, hi)
+                            } else if width >= p - 1.0e-9 * p {
+                                if range.0.is_finite()
+                                    && range.1.is_finite()
+                                    && (range.1 - range.0 - p).abs() <= 1.0e-9 * p
+                                {
+                                    range
+                                } else {
+                                    (0.0, p)
+                                }
+                            } else {
+                                (lo, hi)
+                            }
+                        }
+                        None => (range.0.max(lo), range.1.min(hi)),
+                    },
+                    Some((lo, hi)) => (
+                        if lo.is_finite() {
+                            range.0.max(lo)
+                        } else {
+                            range.0
+                        },
+                        if hi.is_finite() {
+                            range.1.min(hi)
+                        } else {
+                            range.1
+                        },
+                    ),
                 }
-                Some((lo, hi)) => (
-                    if lo.is_finite() {
-                        range.0.max(lo)
-                    } else {
-                        range.0
-                    },
-                    if hi.is_finite() {
-                        range.1.min(hi)
-                    } else {
-                        range.1
-                    },
-                ),
-                None => range,
-            }
+            };
+        let period_u = match self.surface {
+            AnalyticSurface::Plane(_) => None,
+            _ => Some(std::f64::consts::TAU),
+        };
+        let period_v = match self.surface {
+            AnalyticSurface::Torus(_) => Some(std::f64::consts::TAU),
+            _ => None,
         };
         let base = match self.surface {
             AnalyticSurface::Plane(x) => {
@@ -758,19 +800,42 @@ impl crate::param_surface::ParamSurface for AnalyticPort<'_> {
                 let r_c = (rel - axis * a_c).norm();
                 let tan_abs = ocad_math::deterministic::tan(x.semi_angle()).abs();
                 let axial = (a_c - scale, a_c + scale);
+                let mut cone = ((0.0, std::f64::consts::TAU), axial);
                 if tan_abs > 1.0e-30 {
                     let v_rad = (r_c + scale) / tan_abs;
                     let (lo, hi) = (axial.0.max(-v_rad), axial.1.min(v_rad));
                     if lo <= hi {
-                        return ((0.0, std::f64::consts::TAU), (lo, hi));
+                        cone = ((0.0, std::f64::consts::TAU), (lo, hi));
                     }
                 }
-                ((0.0, std::f64::consts::TAU), axial)
+                cone
             }
             _ => self.window(),
         };
         match self.win {
-            Some((wu, wv)) => (fit(base.0, Some(wu)), fit(base.1, Some(wv))),
+            Some((wu, wv)) => {
+                let mut out = (
+                    apply(base.0, Some(wu), period_u),
+                    apply(base.1, Some(wv), period_v),
+                );
+                // A cone window whose boundary passes through the apex
+                // (the carrier's v = 0) keeps the walker able to cross the
+                // singular point: the clip stage splits the walked line at
+                // the window border afterwards.
+                if let AnalyticSurface::Cone(c) = self.surface {
+                    let margin = (std::f64::consts::FRAC_PI_2 - c.semi_angle().abs()).abs();
+                    if margin >= 1.0e-7 {
+                        let widen = 1.0e-3 * scale;
+                        if wv.0.is_finite() && wv.0.abs() <= 1.0e-12 && out.1.0 >= wv.0 - 1.0e-12 {
+                            out.1.0 -= widen;
+                        }
+                        if wv.1.is_finite() && wv.1.abs() <= 1.0e-12 && out.1.1 <= wv.1 + 1.0e-12 {
+                            out.1.1 += widen;
+                        }
+                    }
+                }
+                out
+            }
             None => base,
         }
     }
@@ -830,18 +895,89 @@ fn march_pair_win(
         let port = AnalyticPort::windowed(b, win_b);
         return crate::param_surface::march_imp_param(a, &port, t);
     }
-    let pa = AnalyticPort::windowed(a, win_a);
-    let pb = AnalyticPort::windowed(b, win_b);
     let both_cylinders = matches!(
         (a, b),
         (AnalyticSurface::Cylinder(_), AnalyticSurface::Cylinder(_))
     );
-    let result = if both_cylinders {
-        crate::param_surface::march_param_pair_split(&pa, &pb, t)?
-    } else {
-        crate::param_surface::march_param_pair(&pa, &pb, t)?
+    let split_windows = |s: &AnalyticSurface, win: Option<(f64, f64, f64, f64)>| {
+        quasi_plane_cone_windows(s, win, t.linear)
     };
-    Ok(result)
+    let windows_a = split_windows(a, win_a);
+    let windows_b = split_windows(b, win_b);
+    let list_a: Vec<Option<(f64, f64, f64, f64)>> = match windows_a {
+        Some(parts) => parts.into_iter().map(Some).collect(),
+        None => vec![win_a],
+    };
+    let list_b: Vec<Option<(f64, f64, f64, f64)>> = match windows_b {
+        Some(parts) => parts.into_iter().map(Some).collect(),
+        None => vec![win_b],
+    };
+    let mut curves = Vec::new();
+    let mut points = Vec::new();
+    for wa in &list_a {
+        for wb in &list_b {
+            let pa = AnalyticPort::windowed(a, *wa);
+            let pb = AnalyticPort::windowed(b, *wb);
+            let result = if both_cylinders {
+                crate::param_surface::march_param_pair_split(&pa, &pb, t)?
+            } else {
+                crate::param_surface::march_param_pair(&pa, &pb, t)?
+            };
+            match result {
+                SurfacePairResult::Curves(cs) => curves.extend(cs),
+                SurfacePairResult::Points(ps) => points.extend(ps),
+                SurfacePairResult::Mixed {
+                    curves: cs,
+                    points: ps,
+                } => {
+                    curves.extend(cs);
+                    points.extend(ps);
+                }
+                SurfacePairResult::Empty | SurfacePairResult::Same | SurfacePairResult::Tangent => {
+                }
+            }
+        }
+    }
+    Ok(match (curves.is_empty(), points.is_empty()) {
+        (true, true) => SurfacePairResult::Empty,
+        (false, true) => SurfacePairResult::Curves(curves),
+        (true, false) => SurfacePairResult::Points(points),
+        (false, false) => SurfacePairResult::Mixed { curves, points },
+    })
+}
+
+/// The reference's quasi-plane cone preparation: a cone whose half angle
+/// sits within the tolerance of a right angle is split across the apex
+/// (the carrier's `v = 0`) into its two nappe windows before intersection
+/// (the reference's surface-area trim split). `None` when the cone is not
+/// quasi-plane or the window already lies on one side.
+fn quasi_plane_cone_windows(
+    s: &AnalyticSurface,
+    win: Option<(f64, f64, f64, f64)>,
+    tol: f64,
+) -> Option<Vec<(f64, f64, f64, f64)>> {
+    let AnalyticSurface::Cone(c) = s else {
+        return None;
+    };
+    let margin = (std::f64::consts::FRAC_PI_2 - c.semi_angle().abs()).abs();
+    if margin >= tol {
+        return None;
+    }
+    let (u0, u1, v0, v1) =
+        win.unwrap_or((0.0, std::f64::consts::TAU, f64::NEG_INFINITY, f64::INFINITY));
+    if v1 < 0.0 || v0 > 0.0 {
+        return None;
+    }
+    let lower_hi = v1.min(0.0);
+    let upper_lo = v0.max(0.0);
+    let mut parts = Vec::new();
+    if lower_hi > v0 || (!v0.is_finite() && lower_hi.is_finite()) {
+        parts.push((u0, u1, v0, lower_hi));
+    }
+    if v1 > upper_lo || (!v1.is_finite() && upper_lo.is_finite()) {
+        parts.push((u0, u1, upper_lo, v1));
+    }
+    if parts.is_empty() { None } else { Some(parts) }
 }
 
 /// Stable names for the register (G-12).
@@ -1092,6 +1228,654 @@ fn cylinder_cylinder_parallel(c1: &Cylinder, c2: &Cylinder, t: &Tolerances) -> S
     }
 }
 
+/// Equal-radius non-parallel cylinders whose axes intersect: the two
+/// bisector-plane ellipses of the reference's quadric-quadric solver. The
+/// plane normals are the normalized axis sum and difference, the major
+/// axis is the other diagonal, and the two semi-axes are `R / |cos(A/2)|`
+/// (sum plane) and `R / |sin(A/2)|` (difference plane) with the cylinder
+/// radius as the minor semi-axis. `None` when the configuration is not
+/// the coincident-radius intersecting-axis family.
+fn cylinder_cylinder_equal_radius_ellipses(
+    c1: &Cylinder,
+    c2: &Cylinder,
+    t: &Tolerances,
+) -> Option<SurfacePairResult> {
+    let (r1, r2) = (c1.radius(), c2.radius());
+    let r_max = r1.max(r2);
+    if r_max <= 1.0e-30 || (r1 - r2).abs() / r_max > 1.0e-13 {
+        return None;
+    }
+    let a1 = c1.axis();
+    let a2 = c2.axis();
+    let cross = a1.cross(&a2);
+    let cross_norm = cross.norm();
+    if cross_norm <= t.angular {
+        return None;
+    }
+    // Closest points of the two axis lines: a coplanar pair meets at the
+    // shared point, a skew pair has a nonzero gap.
+    let delta = c2.origin() - c1.origin();
+    let a1_dot_a2 = a1.dot(&a2);
+    let denom = 1.0 - a1_dot_a2 * a1_dot_a2;
+    if denom <= 1.0e-30 {
+        return None;
+    }
+    let s = (delta.dot(&a1) - a1_dot_a2 * delta.dot(&a2)) / denom;
+    let u = (a1_dot_a2 * delta.dot(&a1) - delta.dot(&a2)) / denom;
+    let foot1 = c1.origin() + a1 * s;
+    let foot2 = c2.origin() + a2 * u;
+    let gap = (foot2 - foot1).norm();
+    let scale = 1.0 + foot1.coords.norm().max(foot2.coords.norm());
+    if gap > 1.0e-12 * scale {
+        return None;
+    }
+    let sum = a1 + a2;
+    let diff = a1 - a2;
+    let (sum_n, diff_n) = (sum.norm(), diff.norm());
+    if sum_n <= 1.0e-12 || diff_n <= 1.0e-12 {
+        return None;
+    }
+    let d_sum = sum / sum_n;
+    let d_diff = diff / diff_n;
+    let half_angle = 0.5 * ocad_math::deterministic::acos(a1_dot_a2.clamp(-1.0, 1.0));
+    let cos_half = ocad_math::deterministic::cos(half_angle);
+    let sin_half = ocad_math::deterministic::sin(half_angle);
+    if cos_half <= 1.0e-12 || sin_half <= 1.0e-12 {
+        return None;
+    }
+    let center = foot1;
+    let radius = 0.5 * (r1 + r2);
+    // Plane 1: normal along the axis sum, major axis along the difference.
+    let ellipse1 = Ellipse3::try_new(
+        center,
+        d_diff,
+        d_sum.cross(&d_diff),
+        radius / cos_half,
+        radius,
+    )
+    .ok()
+    .map(SectionCurve::Ellipse);
+    // Plane 2: normal along the axis difference, major axis along the sum.
+    let ellipse2 = Ellipse3::try_new(
+        center,
+        d_sum,
+        d_diff.cross(&d_sum),
+        radius / sin_half,
+        radius,
+    )
+    .ok()
+    .map(SectionCurve::Ellipse);
+    match (ellipse1, ellipse2) {
+        (Some(e1), Some(e2)) => Some(SurfacePairResult::Curves(vec![e1, e2])),
+        (Some(e), None) | (None, Some(e)) => Some(SurfacePairResult::Curves(vec![e])),
+        (None, None) => None,
+    }
+}
+
+/// The two tangent-node parameters of the equal-radius intersecting-axis
+/// cylinder pair's bisector ellipses (quarter turns of the conic frame);
+/// `None` for every other pair. The clip stage splits admitted ellipse
+/// pieces at these nodes, matching the reference's multiple-point vertices.
+pub fn cylinder_cylinder_ellipse_nodes(
+    a: &AnalyticSurface,
+    b: &AnalyticSurface,
+    t: &Tolerances,
+) -> Option<[f64; 2]> {
+    match (a, b) {
+        (AnalyticSurface::Cylinder(c1), AnalyticSurface::Cylinder(c2)) => {
+            if c1.axis().cross(&c2.axis()).norm() < t.angular {
+                return None;
+            }
+            cylinder_cylinder_equal_radius_ellipses(c1, c2, t)
+                .is_some()
+                .then_some([
+                    std::f64::consts::FRAC_PI_2,
+                    3.0 * std::f64::consts::FRAC_PI_2,
+                ])
+        }
+        _ => None,
+    }
+}
+
+/// One cylinder-cylinder explicit parameterization: the linear elimination
+/// of the two axial parameters reduces the coincidence system to
+/// `cos(u2 - phi2) = m cos(u1 - psi) + c` (the reference solver's
+/// cylindrical trig reduction). `params` returns `(u2, v1, v2)` for a
+/// chosen branch sign at `u1`.
+struct CyCyEquation {
+    axis1: [f64; 3],
+    axis2_neg: [f64; 3],
+    a1: Vector3<f64>,
+    b1: Vector3<f64>,
+    a2: Vector3<f64>,
+    b2: Vector3<f64>,
+    d: Vector3<f64>,
+    i: usize,
+    j: usize,
+    det: f64,
+    phi2: f64,
+    m: f64,
+    c: f64,
+    psi: f64,
+}
+
+impl CyCyEquation {
+    fn g(&self, u1: f64) -> f64 {
+        use ocad_math::deterministic::cos;
+        self.m * cos(u1 - self.psi) + self.c
+    }
+
+    fn params(&self, u1: f64, sign: f64) -> (f64, f64, f64) {
+        use ocad_math::deterministic::{acos, cos, sin};
+        let g = self.g(u1).clamp(-1.0, 1.0);
+        let u2 = self.phi2 + sign * acos(g);
+        let r =
+            self.a1 * cos(u1) + self.b1 * sin(u1) + self.a2 * cos(u2) + self.b2 * sin(u2) + self.d;
+        let comp = |v: &Vector3<f64>, k: usize| -> f64 { v[k] };
+        let l1 = (comp(&r, self.i) * self.axis2_neg[self.j]
+            - comp(&r, self.j) * self.axis2_neg[self.i])
+            / self.det;
+        let l2 = (self.axis1[self.i] * comp(&r, self.j) - self.axis1[self.j] * comp(&r, self.i))
+            / self.det;
+        (u2, l1, l2)
+    }
+}
+
+fn cycy_equation(c1: &Cylinder, c2: &Cylinder) -> Option<CyCyEquation> {
+    let z1 = c1.axis();
+    let z2 = c2.axis();
+    let axis1 = [z1.x, z1.y, z1.z];
+    let axis2_neg = [-z2.x, -z2.y, -z2.z];
+    let (r1, r2) = (c1.radius(), c2.radius());
+    let a1 = c1.x_dir() * (-r1);
+    let b1 = c1.y_dir() * (-r1);
+    let a2 = c2.x_dir() * r2;
+    let b2 = c2.y_dir() * r2;
+    let d = c2.origin() - c1.origin();
+    let pairs = [(0usize, 1usize), (1, 2), (0, 2)];
+    let mut best = (0usize, 1usize, 0.0f64);
+    for &(i, j) in &pairs {
+        let det = axis1[i] * axis2_neg[j] - axis1[j] * axis2_neg[i];
+        if det.abs() > best.2.abs() {
+            best = (i, j, det);
+        }
+    }
+    let (i, j, det) = best;
+    if det.abs() <= 1.0e-12 {
+        return None;
+    }
+    let k = (0usize..3).find(|&k| k != i && k != j)?;
+    let comp = |v: &Vector3<f64>, k: usize| -> f64 { v[k] };
+    let l1 = |v: Vector3<f64>| -> f64 {
+        (comp(&v, i) * axis2_neg[j] - comp(&v, j) * axis2_neg[i]) / det
+    };
+    let l2 = |v: Vector3<f64>| -> f64 { (axis1[i] * comp(&v, j) - axis1[j] * comp(&v, i)) / det };
+    let a1c = l1(a1) * axis1[k] + l2(a1) * axis2_neg[k] - comp(&a1, k);
+    let a1s = l1(b1) * axis1[k] + l2(b1) * axis2_neg[k] - comp(&b1, k);
+    let a2c = l1(a2) * axis1[k] + l2(a2) * axis2_neg[k] - comp(&a2, k);
+    let a2s = l1(b2) * axis1[k] + l2(b2) * axis2_neg[k] - comp(&b2, k);
+    let d0 = l1(d) * axis1[k] + l2(d) * axis2_neg[k] - comp(&d, k);
+    let amp2 = (a2c * a2c + a2s * a2s).sqrt();
+    let scale = 1.0 + a1c.abs() + a1s.abs() + a2c.abs() + a2s.abs() + d0.abs();
+    if !amp2.is_finite() || amp2 <= 1.0e-30 * scale {
+        return None;
+    }
+    let phi2 = ocad_math::deterministic::atan2(a2s, a2c);
+    let bc = -a1c / amp2;
+    let bs = -a1s / amp2;
+    let c = -d0 / amp2;
+    let m = (bc * bc + bs * bs).sqrt();
+    let psi = if m > 0.0 {
+        ocad_math::deterministic::atan2(bs, bc)
+    } else {
+        0.0
+    };
+    if !m.is_finite() || !c.is_finite() || m <= 1.0e-14 * (1.0 + c.abs()) {
+        return None;
+    }
+    Some(CyCyEquation {
+        axis1,
+        axis2_neg,
+        a1,
+        b1,
+        a2,
+        b2,
+        d,
+        i,
+        j,
+        det,
+        phi2,
+        m,
+        c,
+        psi,
+    })
+}
+
+/// The `u` values in `[lo, hi]` where `g(u) = val`; a near-tangent extremum
+/// (`|rhs|` within rounding of 1) collapses to its single touch point.
+fn cycy_g_roots(eq: &CyCyEquation, val: f64, lo: f64, hi: f64) -> Vec<f64> {
+    use ocad_math::deterministic::acos;
+    const TAU: f64 = std::f64::consts::TAU;
+    let mut out = Vec::new();
+    if eq.m <= 1.0e-300 {
+        return out;
+    }
+    let rhs = (val - eq.c) / eq.m;
+    if !rhs.is_finite() || rhs > 1.0 + 1.0e-12 || rhs < -1.0 - 1.0e-12 {
+        return out;
+    }
+    let bases = if rhs >= 1.0 - 1.0e-12 {
+        vec![eq.psi]
+    } else if rhs <= -1.0 + 1.0e-12 {
+        vec![eq.psi + std::f64::consts::PI]
+    } else {
+        let th = acos(rhs);
+        vec![eq.psi + th, eq.psi - th]
+    };
+    for base in bases {
+        let k0 = ((lo - base - 1.0e-12) / TAU).ceil() as i64;
+        let k1 = ((hi - base + 1.0e-12) / TAU).floor() as i64;
+        for k in k0..=k1 {
+            let u = base + k as f64 * TAU;
+            if u >= lo - 1.0e-11 && u <= hi + 1.0e-11 {
+                out.push(u.clamp(lo, hi));
+            }
+        }
+    }
+    out.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    let mut dedup: Vec<f64> = Vec::new();
+    for u in out {
+        if dedup
+            .last()
+            .is_none_or(|last| (u - last).abs() > 1.0e-10 * (1.0 + u.abs()))
+        {
+            dedup.push(u);
+        }
+    }
+    dedup
+}
+
+/// The total `u` measure where `|g(u)| <= 1` over one natural turn: the
+/// reference solver uses the larger of the two parameterization directions
+/// as the curve parameter.
+fn cycy_valid_measure(eq: &CyCyEquation) -> f64 {
+    const TAU: f64 = std::f64::consts::TAU;
+    let mut cuts = vec![0.0, TAU];
+    cuts.extend(cycy_g_roots(eq, 1.0, 0.0, TAU));
+    cuts.extend(cycy_g_roots(eq, -1.0, 0.0, TAU));
+    cuts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    let mut measure = 0.0;
+    for pair in cuts.windows(2) {
+        if pair[1] - pair[0] <= 1.0e-14 {
+            continue;
+        }
+        let mid = 0.5 * (pair[0] + pair[1]);
+        if eq.g(mid).abs() <= 1.0 + 1.0e-9 {
+            measure += pair[1] - pair[0];
+        }
+    }
+    measure
+}
+
+struct CyCyWindow {
+    u: (f64, f64),
+    v: (f64, f64),
+}
+
+fn cycy_window(win: Option<(f64, f64, f64, f64)>) -> Option<CyCyWindow> {
+    const TAU: f64 = std::f64::consts::TAU;
+    let (mut u0, mut u1, v0, v1) = match win {
+        Some((u0, u1, v0, v1)) => (u0, u1, v0, v1),
+        None => (0.0, TAU, f64::NEG_INFINITY, f64::INFINITY),
+    };
+    if !u0.is_finite() || !u1.is_finite() {
+        u0 = 0.0;
+        u1 = TAU;
+    }
+    if u1 < u0 {
+        std::mem::swap(&mut u0, &mut u1);
+    }
+    if u1 - u0 > TAU {
+        u1 = u0 + TAU;
+    }
+    if u1 - u0 <= 1.0e-14 {
+        return None;
+    }
+    Some(CyCyWindow {
+        u: (u0, u1),
+        v: (v0, v1),
+    })
+}
+
+fn range_admits(x: f64, range: (f64, f64), eps: f64) -> bool {
+    if range.0.is_finite() && x < range.0 - eps {
+        return false;
+    }
+    if range.1.is_finite() && x > range.1 + eps {
+        return false;
+    }
+    true
+}
+
+fn periodic_u_admits(x: f64, range: (f64, f64)) -> bool {
+    const TAU: f64 = std::f64::consts::TAU;
+    let width = range.1 - range.0;
+    if width >= TAU - 1.0e-10 {
+        return true;
+    }
+    let d = (x - range.0).rem_euclid(TAU);
+    d <= width + 1.0e-12 * (1.0 + TAU)
+}
+
+struct PolylineBuilder<'a> {
+    eval: &'a dyn Fn(f64) -> Option<Point3<f64>>,
+    tol: f64,
+    out: Vec<(f64, Point3<f64>)>,
+}
+
+impl PolylineBuilder<'_> {
+    fn rec(&mut self, ua: f64, pa: Point3<f64>, ub: f64, pb: Point3<f64>, depth: u32) -> bool {
+        if depth < 14 && self.out.len() < 4096 {
+            let um = 0.5 * (ua + ub);
+            if let Some(pm) = (self.eval)(um) {
+                let ab = pb - pa;
+                let l2 = ab.norm_squared();
+                let dev = if l2 > 1.0e-300 {
+                    let t = (pm - pa).dot(&ab) / l2;
+                    ((pa + ab * t) - pm).norm()
+                } else {
+                    (pm - pa).norm()
+                };
+                if dev > self.tol {
+                    if !self.rec(ua, pa, um, pm, depth + 1) {
+                        return false;
+                    }
+                    if !self.rec(um, pm, ub, pb, depth + 1) {
+                        return false;
+                    }
+                    return true;
+                }
+            }
+        }
+        self.out.push((ub, pb));
+        true
+    }
+}
+
+fn adapt_polyline(
+    eval: &dyn Fn(f64) -> Option<Point3<f64>>,
+    s0: f64,
+    s1: f64,
+    tol: f64,
+) -> Option<Vec<(f64, Point3<f64>)>> {
+    let p0 = eval(s0)?;
+    let p1 = eval(s1)?;
+    let mut builder = PolylineBuilder {
+        eval,
+        tol,
+        out: vec![(s0, p0)],
+    };
+    if !builder.rec(s0, p0, s1, p1, 0) {
+        return None;
+    }
+    Some(builder.out)
+}
+
+fn arc_param_at(poly: &[(f64, Point3<f64>)], cum: &[f64], total: f64, frac: f64) -> f64 {
+    let target = total * frac;
+    let mut idx = 0usize;
+    while idx + 2 < poly.len() && cum[idx + 1] < target {
+        idx += 1;
+    }
+    let seg = cum[idx + 1] - cum[idx];
+    let f = if seg > 1.0e-300 {
+        ((target - cum[idx]) / seg).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    poly[idx].0 + f * (poly[idx + 1].0 - poly[idx].0)
+}
+
+/// One explicit branch arc, sampled at its exact curve points and fitted
+/// by a clamped cubic spline: the sample count doubles until the midpoint
+/// fit error meets the resolution target (the spline stays accurate on
+/// both scale-free and tiny-radius pairs).
+fn cycy_branch_spline(
+    eval: &dyn Fn(f64) -> Option<Point3<f64>>,
+    s0: f64,
+    s1: f64,
+    scale: f64,
+) -> Option<SectionCurve> {
+    let ref_tol = 1.0e-6 * (1.0 + scale);
+    let poly = adapt_polyline(eval, s0, s1, ref_tol)?;
+    if poly.len() < 2 {
+        return None;
+    }
+    let mut cum = vec![0.0f64; poly.len()];
+    for k in 1..poly.len() {
+        cum[k] = cum[k - 1] + (poly[k].1 - poly[k - 1].1).norm();
+    }
+    let total = *cum.last()?;
+    if !(total.is_finite() && total > 1.0e-12) {
+        return None;
+    }
+    let target = 1.0e-9 * (1.0 + scale);
+    let make_point =
+        |p: Point3<f64>| -> nalgebra::Vector4<f64> { nalgebra::Vector4::new(p.x, p.y, p.z, 1.0) };
+    let mut n = 17usize;
+    loop {
+        let mut pts: Vec<nalgebra::Vector4<f64>> = Vec::with_capacity(n);
+        for k in 0..n {
+            let frac = k as f64 / (n - 1) as f64;
+            let p = if k == 0 {
+                poly[0].1
+            } else if k == n - 1 {
+                poly[poly.len() - 1].1
+            } else {
+                let u = arc_param_at(&poly, &cum, total, frac);
+                eval(u)?
+            };
+            pts.push(make_point(p));
+        }
+        let domain = (0.0, total);
+        let spline = ocad_geom::interpolate::interpolate_curve(&pts, domain).ok()?;
+        let mut err = 0.0f64;
+        for k in 0..(n - 1) {
+            let frac = (k as f64 + 0.5) / (n - 1) as f64;
+            let u = arc_param_at(&poly, &cum, total, frac);
+            let pe = eval(u)?;
+            let Ok(ps) = spline.point(domain.0 + (domain.1 - domain.0) * frac) else {
+                return None;
+            };
+            err = err.max((ps - pe).norm());
+        }
+        if err <= target || n >= 257 {
+            return Some(SectionCurve::Spline(spline));
+        }
+        n = (2 * n - 1).min(257);
+    }
+}
+
+/// General non-parallel cylinder-cylinder intersection: the explicit
+/// cylindrical parameterization evaluated branch by branch inside both
+/// carrier windows, split at surface seams, window borders and tangent
+/// nodes (the reference's analytic-reduction branch structure). `None`
+/// when the reduction is too ill-conditioned and the walking fallback
+/// should own the pair.
+fn cylinder_cylinder_general(
+    c1: &Cylinder,
+    c2: &Cylinder,
+    _t: &Tolerances,
+    win_a: Option<(f64, f64, f64, f64)>,
+    win_b: Option<(f64, f64, f64, f64)>,
+) -> Option<SurfacePairResult> {
+    const TAU: f64 = std::f64::consts::TAU;
+    let eq_ab = cycy_equation(c1, c2)?;
+    let eq_ba = cycy_equation(c2, c1);
+    let swapped = match &eq_ba {
+        Some(ba) => cycy_valid_measure(ba) > cycy_valid_measure(&eq_ab) + 1.0e-12,
+        None => false,
+    };
+    let eq = if swapped { eq_ba.as_ref()? } else { &eq_ab };
+    let (a_cyl, b_cyl) = if swapped { (c2, c1) } else { (c1, c2) };
+    let (raw_wa, raw_wb) = if swapped {
+        (win_b, win_a)
+    } else {
+        (win_a, win_b)
+    };
+    let wa = cycy_window(raw_wa)?;
+    let wb = cycy_window(raw_wb)?;
+    let (ulo, uhi) = wa.u;
+    if uhi <= ulo {
+        return Some(SurfacePairResult::Empty);
+    }
+    let scale = a_cyl.radius().max(b_cyl.radius());
+    let v_eps_a = 1.0e-9 * (1.0 + wa.v.0.abs().min(f64::MAX).max(wa.v.1.abs().min(f64::MAX)));
+    let v_eps_b = 1.0e-9 * (1.0 + wb.v.0.abs().min(f64::MAX).max(wb.v.1.abs().min(f64::MAX)));
+    let mut cuts = vec![ulo, uhi];
+    cuts.extend(cycy_g_roots(eq, 1.0, ulo, uhi));
+    cuts.extend(cycy_g_roots(eq, -1.0, ulo, uhi));
+    cuts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    let mut uniq: Vec<f64> = Vec::new();
+    for c in cuts {
+        if uniq
+            .last()
+            .is_none_or(|last| (c - last).abs() > 1.0e-11 * (1.0 + c.abs()))
+        {
+            uniq.push(c);
+        }
+    }
+    let endpoint_eps = 1.0e-10 * (1.0 + ulo.abs().max(uhi.abs()));
+    let mut curves: Vec<SectionCurve> = Vec::new();
+    for pair in uniq.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if b - a <= 1.0e-13 * (1.0 + a.abs()) {
+            continue;
+        }
+        let mid = 0.5 * (a + b);
+        if eq.g(mid).abs() > 1.0 + 1.0e-9 {
+            continue;
+        }
+        for &sign in &[1.0f64, -1.0f64] {
+            let eval = |u: f64| -> Option<(f64, f64, f64, Point3<f64>)> {
+                let (u2, v1, v2) = eq.params(u, sign);
+                if !(u2.is_finite() && v1.is_finite() && v2.is_finite()) {
+                    return None;
+                }
+                Some((u2, v1, v2, a_cyl.point(u, v1)))
+            };
+            let admitted = |u2: f64, v1: f64, v2: f64| -> bool {
+                range_admits(v1, wa.v, v_eps_a)
+                    && range_admits(v2, wb.v, v_eps_b)
+                    && periodic_u_admits(u2, wb.u)
+            };
+            let mut splits = vec![a, b];
+            let k0 = ((a - endpoint_eps) / TAU).ceil() as i64;
+            let k1 = ((b + endpoint_eps) / TAU).floor() as i64;
+            for k in k0..=k1 {
+                let seam = k as f64 * TAU;
+                if seam > a + endpoint_eps && seam < b - endpoint_eps {
+                    splits.push(seam);
+                }
+            }
+            let scan_n = 2048usize;
+            let Some((mut pu2, start_v1, start_v2, _)) = eval(a) else {
+                continue;
+            };
+            let mut prev_ok = admitted(pu2, start_v1, start_v2);
+            let mut prev_seam = (pu2 / TAU).floor() as i64;
+            let mut prev_u = a;
+            for idx in 1..=scan_n {
+                let u = a + (b - a) * idx as f64 / scan_n as f64;
+                let Some((u2, v1, v2, _)) = eval(u) else {
+                    break;
+                };
+                let ok = admitted(u2, v1, v2);
+                if ok != prev_ok {
+                    let was = prev_ok;
+                    let (mut lo, mut hi) = (prev_u, u);
+                    for _ in 0..60 {
+                        let m = 0.5 * (lo + hi);
+                        let ok_m =
+                            eval(m).is_some_and(|(u2m, v1m, v2m, _)| admitted(u2m, v1m, v2m));
+                        if ok_m == was {
+                            lo = m;
+                        } else {
+                            hi = m;
+                        }
+                    }
+                    let root = 0.5 * (lo + hi);
+                    if root > a + endpoint_eps && root < b - endpoint_eps {
+                        splits.push(root);
+                    }
+                }
+                let seam = (u2 / TAU).floor() as i64;
+                if seam != prev_seam {
+                    let boundary = prev_seam.max(seam) as f64 * TAU;
+                    let f_prev = pu2 - boundary;
+                    let (mut lo, mut hi) = (prev_u, u);
+                    for _ in 0..60 {
+                        let m = 0.5 * (lo + hi);
+                        let Some((u2m, _, _, _)) = eval(m) else { break };
+                        let fm = u2m - boundary;
+                        if f_prev * fm > 0.0 {
+                            lo = m;
+                        } else {
+                            hi = m;
+                        }
+                    }
+                    let root = 0.5 * (lo + hi);
+                    if root > a + endpoint_eps && root < b - endpoint_eps {
+                        splits.push(root);
+                    }
+                }
+                prev_u = u;
+                pu2 = u2;
+                prev_ok = ok;
+                prev_seam = seam;
+            }
+            splits.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            let mut piece_bounds: Vec<f64> = Vec::new();
+            for s in splits {
+                if piece_bounds
+                    .last()
+                    .is_none_or(|last| (s - last).abs() > 1.0e-10 * (1.0 + s.abs()))
+                {
+                    piece_bounds.push(s);
+                }
+            }
+            for pair in piece_bounds.windows(2) {
+                let (s0, s1) = (pair[0], pair[1]);
+                if s1 - s0 <= 1.0e-12 {
+                    continue;
+                }
+                let sm = 0.5 * (s0 + s1);
+                let Some((mu2, mv1, mv2, _)) = eval(sm) else {
+                    continue;
+                };
+                if !admitted(mu2, mv1, mv2) {
+                    continue;
+                }
+                let point_eval = |u: f64| -> Option<Point3<f64>> {
+                    let (u2, v1, _) = eq.params(u, sign);
+                    if !(u2.is_finite() && v1.is_finite()) {
+                        return None;
+                    }
+                    Some(a_cyl.point(u, v1))
+                };
+                if let Some(curve) = cycy_branch_spline(&point_eval, s0, s1, scale) {
+                    curves.push(curve);
+                }
+            }
+        }
+    }
+    if curves.is_empty() {
+        Some(SurfacePairResult::Empty)
+    } else {
+        Some(SurfacePairResult::Curves(curves))
+    }
+}
+
 /// The skew-tangent contact of two non-parallel cylinders: when the axis
 /// lines pass each other at exactly the sum (or the absolute difference)
 /// of the radii, the surfaces touch at the single point where both common
@@ -1180,6 +1964,42 @@ fn cylinder_torus(
     match curves.len() {
         0 => Some(SurfacePairResult::Empty),
         _ => Some(SurfacePairResult::Curves(curves)),
+    }
+}
+
+/// Coaxial cylinder and cone: the reference analytic solver's two
+/// circles, one on each nappe, at `dist = R_cyl / tan(semi)` above and
+/// below the cone apex on the shared axis. Non-coaxial pairs fall through
+/// to the marching tier (`None`).
+fn cylinder_cone_coaxial(cy: &Cylinder, cone: &Cone, t: &Tolerances) -> Option<SurfacePairResult> {
+    let axis = cy.axis();
+    if axis.cross(&cone.axis()).norm() > t.angular {
+        return None;
+    }
+    let offset = cone.apex() - cy.origin();
+    let along = offset.dot(&axis);
+    let scale = 1.0 + cone.apex().coords.norm().max(cy.origin().coords.norm());
+    if (offset - axis * along).norm() > 1.0e-12 * scale {
+        return None;
+    }
+    let tan_semi = ocad_math::deterministic::tan(cone.semi_angle());
+    if !tan_semi.is_finite() || tan_semi.abs() <= 1.0e-15 {
+        return None;
+    }
+    let radius = cy.radius();
+    let dist = radius / tan_semi;
+    let apex = cone.apex();
+    let mut curves = Vec::new();
+    for signed in [-dist, dist] {
+        let center = apex + axis * signed;
+        if let Ok(circle) = Circle3::try_new(center, cy.x_dir(), cy.y_dir(), radius) {
+            curves.push(SectionCurve::Circle(circle));
+        }
+    }
+    if curves.is_empty() {
+        None
+    } else {
+        Some(SurfacePairResult::Curves(curves))
     }
 }
 
@@ -1806,6 +2626,123 @@ mod march_tests {
             let f_cyl = ib.value(p);
             assert!(f_cyl.abs() < 1e-8, "cylinder residual {f_cyl}");
         }
+    }
+    /// The trimmed-cylinder seam-crossing pair (the corpus 0031552 data):
+    /// the explicit solver keeps the exposed boundary arc on both sides of
+    /// the second cylinder's seam.
+    #[test]
+    fn trimmed_cylinder_pair_splits_at_the_wrapped_window_seam() {
+        let s1 = Cylinder::try_new(
+            Point3::new(0.0, 557.800010681152, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(-1.0, 0.0, 0.0),
+            347.850006103516,
+        )
+        .unwrap();
+        let a2 = Vector3::new(-0.254420004160252, 0.96709382248213, 0.0).normalize();
+        let x2 = Vector3::new(0.96709382248213, 0.254420004160252, 0.0).normalize();
+        let s2 = Cylinder::try_new(
+            Point3::new(5.45639675193397, 189.209310035068, 0.0),
+            a2,
+            x2,
+            a2.cross(&x2),
+            88.5,
+        )
+        .unwrap();
+        let sa = AnalyticSurface::Cylinder(s1);
+        let sb = AnalyticSurface::Cylinder(s2);
+        let win_a = Some((3.2385, 6.28319, -39.957, 39.957));
+        let win_b = Some((6.19592, 6.37045, 0.0, 10.0002));
+        let r = intersect_analytic_in(&sa, &sb, &tols(), win_a, win_b).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected the two seam halves, got {r:?}");
+        };
+        assert_eq!(curves.len(), 2);
+        let mut z_ranges = Vec::new();
+        for curve in &curves {
+            let SectionCurve::Spline(sp) = curve else {
+                panic!("expected spline piece, got {curve:?}");
+            };
+            let (lo, hi) = sp.domain();
+            let mut zlo = f64::INFINITY;
+            let mut zhi = f64::NEG_INFINITY;
+            let ia = ImplicitOf::of(&sa).unwrap();
+            let ib = ImplicitOf::of(&sb).unwrap();
+            for k in 0..=32 {
+                let t = lo + (hi - lo) * k as f64 / 32.0;
+                let p = sp.point(t).unwrap();
+                zlo = zlo.min(p.z);
+                zhi = zhi.max(p.z);
+                assert!(ia.value(p).abs() < 1e-4, "first cylinder {}", ia.value(p));
+                assert!(ib.value(p).abs() < 1e-4, "second cylinder {}", ib.value(p));
+            }
+            z_ranges.push((zlo, zhi));
+        }
+        let upper = z_ranges.iter().any(|&(lo, hi)| lo >= -1.0e-3 && hi > 7.0);
+        let lower = z_ranges.iter().any(|&(lo, hi)| hi <= 1.0e-3 && lo < -7.0);
+        assert!(upper && lower, "z ranges {z_ranges:?}");
+    }
+
+    /// Equal-radius intersecting-axis cylinders: two bisector-plane
+    /// ellipses, every sample on both cylinders.
+    #[test]
+    fn equal_radius_intersecting_cylinders_give_two_ellipses() {
+        let c1 = cylinder(Vector3::new(0.0, 0.0, 1.0), 5.0, [0.0, 0.0, 0.0]);
+        let c2 = cylinder(Vector3::new(1.0, 0.0, 0.0), 5.0, [0.0, 0.0, 0.0]);
+        let r = intersect_analytic(&c1, &c2, &tols()).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected two ellipses, got {r:?}");
+        };
+        assert_eq!(curves.len(), 2);
+        let ia = ImplicitOf::of(&c1).unwrap();
+        let ib = ImplicitOf::of(&c2).unwrap();
+        for curve in &curves {
+            let SectionCurve::Ellipse(e) = curve else {
+                panic!("expected ellipse, got {curve:?}");
+            };
+            for k in 0..40 {
+                let t = std::f64::consts::TAU * k as f64 / 40.0;
+                let p = e.point(t);
+                assert!(ia.value(p).abs() < 1e-8, "first residual {}", ia.value(p));
+                assert!(ib.value(p).abs() < 1e-8, "second residual {}", ib.value(p));
+            }
+        }
+    }
+
+    /// Coaxial cylinder-cone: one circle per nappe at `R_cyl / tan(semi)`
+    /// above and below the apex.
+    #[test]
+    fn coaxial_cylinder_cone_gives_two_nappe_circles() {
+        let cy = cylinder(Vector3::new(0.0, 0.0, 1.0), 2.0, [0.0, 0.0, 0.0]);
+        let cone = ocad_geom::Cone::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            0.5,
+        )
+        .unwrap();
+        let co = AnalyticSurface::Cone(cone.clone());
+        let r = intersect_analytic(&cy, &co, &tols()).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected two circles, got {r:?}");
+        };
+        assert_eq!(curves.len(), 2);
+        let dist = 2.0 / ocad_math::deterministic::tan(0.5);
+        let mut centers: Vec<f64> = curves
+            .iter()
+            .map(|c| {
+                let SectionCurve::Circle(circle) = c else {
+                    panic!("expected circle, got {c:?}");
+                };
+                assert!((circle.radius() - 2.0).abs() < 1e-12);
+                circle.center().z
+            })
+            .collect();
+        centers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        assert!((centers[0] + dist).abs() < 1e-10);
+        assert!((centers[1] - dist).abs() < 1e-10);
     }
 }
 

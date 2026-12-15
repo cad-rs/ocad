@@ -1010,6 +1010,206 @@ fn open_range_in_box(
     ((lo - pad).max(-1.0e6), (hi + pad).min(1.0e6))
 }
 
+/// The parameter values along the curve where each carrier-window
+/// boundary is crossed: dense samples unwrap the periodic axis copies and
+/// bisect the scalar boundary functions, so narrow admitted arcs between
+/// close crossings are not skipped by predicate-only sampling.
+fn collect_boundary_cuts(
+    samples: &[f64],
+    values: &[f64],
+    axis: usize,
+    surface: &Surface,
+    window: (f64, f64, f64, f64),
+    curve: &ocad_geomalgo::SectionCurve,
+    cuts: &mut Vec<f64>,
+) {
+    let (wlo, whi) = if axis == 0 {
+        (window.0, window.1)
+    } else {
+        (window.2, window.3)
+    };
+    if !wlo.is_finite() || !whi.is_finite() || samples.len() != values.len() || samples.len() < 2 {
+        return;
+    }
+    let period = if axis == 0 {
+        u_period_of(surface)
+    } else {
+        v_period_of(surface)
+    };
+    if let Some(p) = period {
+        if whi - wlo >= p - 1.0e-9 * p {
+            return;
+        }
+    }
+    let mut vals = values.to_vec();
+    if let Some(p) = period {
+        for k in 1..vals.len() {
+            vals[k] += ((vals[k - 1] - vals[k]) / p).round() * p;
+        }
+    }
+    let eval_coord = |t: f64| -> Option<f64> {
+        let p = section_point(curve, t)?;
+        let uv = uv_on(surface, p)?;
+        Some(if axis == 0 { uv.0 } else { uv.1 })
+    };
+    let (min_v, max_v) = vals
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+            (lo.min(v), hi.max(v))
+        });
+    let mut bounds: Vec<f64> = Vec::new();
+    for base in [wlo, whi] {
+        match period {
+            Some(p) => {
+                let m0 = ((min_v - base) / p).floor() as i64 - 1;
+                let m1 = ((max_v - base) / p).ceil() as i64 + 1;
+                for m in m0..=m1 {
+                    let b = base + m as f64 * p;
+                    if b >= min_v - p && b <= max_v + p {
+                        bounds.push(b);
+                    }
+                }
+            }
+            None => bounds.push(base),
+        }
+    }
+    for bound in bounds {
+        for k in 0..(vals.len() - 1) {
+            let f0 = vals[k] - bound;
+            let f1 = vals[k + 1] - bound;
+            if f0 == 0.0 {
+                cuts.push(samples[k]);
+            } else if f0 * f1 < 0.0 {
+                let (mut lo, mut hi) = (samples[k], samples[k + 1]);
+                let mut f_lo = f0;
+                for _ in 0..70 {
+                    let mid = 0.5 * (lo + hi);
+                    let Some(raw) = eval_coord(mid) else { break };
+                    let shifted = match period {
+                        Some(p) => raw + ((bound - raw) / p).round() * p,
+                        None => raw,
+                    };
+                    let fm = shifted - bound;
+                    if f_lo * fm > 0.0 {
+                        lo = mid;
+                        f_lo = fm;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                cuts.push(0.5 * (lo + hi));
+            }
+        }
+    }
+}
+
+/// The admitted parameter runs of a periodic analytic section curve in one
+/// base period `[0, TAU]`.
+fn periodic_admitted_intervals(
+    curve: &ocad_geomalgo::SectionCurve,
+    a: &CarrierSurface,
+    b: &CarrierSurface,
+    window_a: (f64, f64, f64, f64),
+    window_b: (f64, f64, f64, f64),
+    ellipse_nodes: Option<[f64; 2]>,
+) -> Vec<(f64, f64)> {
+    use std::f64::consts::TAU;
+    const SCAN: usize = 2048;
+    let samples: Vec<f64> = (0..=SCAN).map(|k| TAU * k as f64 / SCAN as f64).collect();
+    let mut cuts = vec![0.0, TAU];
+    for (carrier, window) in [(a, window_a), (b, window_b)] {
+        let mut u_vals = Vec::with_capacity(samples.len());
+        let mut v_vals = Vec::with_capacity(samples.len());
+        let mut complete = true;
+        for &t in &samples {
+            let Some(p) = section_point(curve, t) else {
+                complete = false;
+                break;
+            };
+            let Some((u, v)) = uv_on(&carrier.surface, p) else {
+                complete = false;
+                break;
+            };
+            u_vals.push(u);
+            v_vals.push(v);
+        }
+        if !complete {
+            continue;
+        }
+        collect_boundary_cuts(
+            &samples,
+            &u_vals,
+            0,
+            &carrier.surface,
+            window,
+            curve,
+            &mut cuts,
+        );
+        collect_boundary_cuts(
+            &samples,
+            &v_vals,
+            1,
+            &carrier.surface,
+            window,
+            curve,
+            &mut cuts,
+        );
+    }
+    cuts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    let mut uniq: Vec<f64> = Vec::new();
+    for c in cuts {
+        if uniq
+            .last()
+            .is_none_or(|last| (c - last).abs() > 1.0e-11 * (1.0 + c.abs()))
+        {
+            uniq.push(c);
+        }
+    }
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    for pair in uniq.windows(2) {
+        let (t0, t1) = (pair[0], pair[1]);
+        if t1 - t0 <= 1.0e-14 {
+            continue;
+        }
+        let mid = 0.5 * (t0 + t1);
+        let admitted = section_point(curve, mid).is_some_and(|p| {
+            uv_on(&a.surface, p).is_some_and(|uv| admits(&a.surface, window_a, uv))
+                && uv_on(&b.surface, p).is_some_and(|uv| admits(&b.surface, window_b, uv))
+        });
+        if !admitted {
+            continue;
+        }
+        match intervals.last_mut() {
+            Some(last) if (t0 - last.1).abs() <= 1.0e-10 => last.1 = t1,
+            _ => intervals.push((t0, t1)),
+        }
+    }
+    // The analytic ellipse pair carries multiple-point vertices at the
+    // quarter turns: split admitted runs at those nodes.
+    if matches!(curve, ocad_geomalgo::SectionCurve::Ellipse(_)) {
+        if let Some(nodes) = ellipse_nodes {
+            let mut split: Vec<(f64, f64)> = Vec::new();
+            for (t0, t1) in intervals {
+                let mut points = vec![t0];
+                for node in nodes {
+                    if node > t0 + 1.0e-11 && node < t1 - 1.0e-11 {
+                        points.push(node);
+                    }
+                }
+                points.push(t1);
+                points.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                for pair in points.windows(2) {
+                    if pair[1] - pair[0] > 1.0e-13 {
+                        split.push((pair[0], pair[1]));
+                    }
+                }
+            }
+            intervals = split;
+        }
+    }
+    intervals
+}
+
 /// Splits each section curve by both face windows: the admitted parameter
 /// runs become one piece each (the reference clips each intersection line
 /// where it crosses a face boundary and keeps the parts whose midpoint
@@ -1021,28 +1221,47 @@ pub(crate) fn clip_to_windows(
     b: &CarrierSurface,
 ) -> Vec<ClipPiece> {
     let mut out = Vec::new();
+    let window_a = a.window.unwrap_or_else(|| a.surface.uv_bounds());
+    let window_b = b.window.unwrap_or_else(|| b.surface.uv_bounds());
+    let ellipse_nodes = match (a.surface.analytic(), b.surface.analytic()) {
+        (Some(sa), Some(sb)) => ocad_geomalgo::cylinder_cylinder_ellipse_nodes(
+            &sa,
+            &sb,
+            &ocad_math::Tolerances::spike(),
+        ),
+        _ => None,
+    };
     for curve in curves {
-        let (raw_lo, raw_hi) = clip_range(curve, a, b);
-        // The scan wraps once around periodic curve parameters (a full
-        // circle's admitted arc may cross the parameter seam) — three
-        // periods wide, pieces wrapped back and merged afterwards.
         let is_periodic_curve = matches!(
             curve,
             ocad_geomalgo::SectionCurve::Circle(_) | ocad_geomalgo::SectionCurve::Ellipse(_)
         );
-        let period = std::f64::consts::TAU;
-        let (lo, hi) = if is_periodic_curve {
-            (-period, 2.0 * period)
-        } else {
-            (raw_lo, raw_hi)
-        };
+        if is_periodic_curve {
+            for (t0, t1) in
+                periodic_admitted_intervals(curve, a, b, window_a, window_b, ellipse_nodes)
+            {
+                let (Some(p0), Some(p1)) = (section_point(curve, t0), section_point(curve, t1))
+                else {
+                    continue;
+                };
+                let full_turn = (t1 - t0 - std::f64::consts::TAU).abs() <= 1.0e-9;
+                if (p1 - p0).norm() < 8.0 * ocad_kernel::precision::LINEAR && !full_turn {
+                    continue;
+                }
+                out.push(ClipPiece {
+                    curve: curve.clone(),
+                    first: t0,
+                    last: t1,
+                });
+            }
+            continue;
+        }
+        let (lo, hi) = clip_range(curve, a, b);
         let span = hi - lo;
         if !(span.is_finite() && span > 0.0) {
             continue;
         }
-        let samples = if is_periodic_curve { 721 } else { 361 };
-        let window_a = a.window.unwrap_or_else(|| a.surface.uv_bounds());
-        let window_b = b.window.unwrap_or_else(|| b.surface.uv_bounds());
+        let samples = 361usize;
         let point_admits = |p: &nalgebra::Point3<f64>| -> bool {
             let ua = uv_on(&a.surface, *p);
             let ub = uv_on(&b.surface, *p);
@@ -1055,8 +1274,6 @@ pub(crate) fn clip_to_windows(
             let admitted = section_point(curve, t).is_some_and(|p| point_admits(&p));
             state.push((t, admitted));
         }
-        // Consecutive admitted runs -> candidate intervals, edges refined
-        // by bisection on the sampled predicate.
         let mut k = 0usize;
         let mut pieces: Vec<(f64, f64)> = Vec::new();
         while k <= samples {
@@ -1093,36 +1310,6 @@ pub(crate) fn clip_to_windows(
                 refine(end, end + 1)
             };
             pieces.push((t0, t1));
-        }
-        // Wrap periodic pieces back into the base period and merge runs
-        // that touch across the seam.
-        let mut wrapped: Vec<(f64, f64)> = Vec::new();
-        if is_periodic_curve {
-            for (t0, t1) in pieces {
-                let t0 = t0.rem_euclid(period);
-                let mut t1 = t1.rem_euclid(period);
-                if t1 <= t0 {
-                    // The run crossed the seam: split-around or full turn.
-                    if (t1 - t0).abs() < 1.0e-12 {
-                        t1 = t0 + period;
-                    } else {
-                        wrapped.push((t0, period));
-                        wrapped.push((0.0, t1));
-                        continue;
-                    }
-                }
-                wrapped.push((t0, t1));
-            }
-            wrapped.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
-            let mut merged: Vec<(f64, f64)> = Vec::new();
-            for (t0, t1) in wrapped {
-                match merged.last_mut() {
-                    Some(last) if t0 <= last.1 + 1.0e-12 => last.1 = last.1.max(t1),
-                    _ => merged.push((t0, t1)),
-                }
-            }
-            // A single piece spanning the full period is the uncut curve.
-            pieces = merged;
         }
         for (t0, t1) in pieces {
             let (Some(p0), Some(p1)) = (section_point(curve, t0), section_point(curve, t1)) else {

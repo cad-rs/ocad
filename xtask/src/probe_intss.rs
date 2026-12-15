@@ -39,7 +39,7 @@ macro_rules! specimen {
     };
 }
 
-const SPECIMENS: [Specimen; 29] = [
+const SPECIMENS: [Specimen; 31] = [
     specimen! {
         name: "bug139",
         a: "OCC139-1.draw",
@@ -151,6 +151,73 @@ const SPECIMENS: [Specimen; 29] = [
         tol: None,
         prefix: "cylinder s1 -9 -5 -2.2058 0 -1 0 0.001\ncylinder s2 0 0 -2.2058 0 0 -1 9\n",
         surfaces: ("s1", "s2"),
+    },
+    Specimen {
+        name: "bug32850",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+cylinder s1 25.8071575178163 0 -373.974517822281 0 1 0 -1.73024882663956e-06 0 0.999999999998503 408.974517822893
+trim s1 s1 0 0.0225015452057227 -146.010003766057 2146.01000376606
+cylinder s2 0 1974.19284248218 -373.974517822281 1 0 0 -0 1.73024882663956e-06 0.999999999998503 408.974517822893
+trim s2 s2 0 0.0225015452057227 -146.010003766057 946.010003766057
+mkface f1 s1
+mkface f2 s2
+set log [bopcurves f1 f2]
+puts "TRUTH:log:[join [split $log "\n"] " | "]"
+foreach c [lsort [directory c_*]] {
+  if {[catch {
+    bounds $c u1 u2
+    set a [dval u1]; set b [dval u2]
+    cvalue $c $a ax ay az
+    cvalue $c $b bx by bz
+    set w [string map {"\n" " "} [whatis $c]]
+    set lm [string map {"\n" " "} [length $c 1e-4]]
+    cvalue $c [expr {0.5*($a+$b)}] mx my mz
+    puts "TRUTH:$c:${w}|bounds=$a $b|start=[dval ax] [dval ay] [dval az]|end=[dval bx] [dval by] [dval bz]|mid=[dval mx] [dval my] [dval mz]|len=$lm"
+  } emsg]} { puts "TRUTH:$c:err $emsg" }
+}
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug31552",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+cylinder s1 0 557.800010681152 0 0 0 1 0 1 0  347.850006103516
+trim s1 s1 3.2385 6.28319 -39.957 39.957
+cylinder s2 5.45639675193397 189.209310035068 0 -0.254420004160252 0.96709382248213 0 0.96709382248213 0.254420004160252 0 88.5
+trim s2 s2 6.19592 6.37045 0 10.0002
+if {[catch {intersect res s1 s2} msg]} {
+  puts "TRUTH:log:ERR $msg"
+} else {
+  puts "TRUTH:log:[join [split $msg " "] " | "]"
+}
+foreach c [lsort [directory res*]] {
+  if {[catch {
+    bounds $c u1 u2
+    set a [dval u1]; set b [dval u2]
+    cvalue $c $a ax ay az
+    cvalue $c $b bx by bz
+    set w [string map {"\n" " "} [whatis $c]]
+    set lm [string map {"\n" " "} [length $c 1e-4]]
+    cvalue $c [expr {0.5*($a+$b)}] mx my mz
+    puts "TRUTH:$c:${w}|bounds=$a $b|start=[dval ax] [dval ay] [dval az]|end=[dval bx] [dval by] [dval bz]|mid=[dval mx] [dval my] [dval mz]|len=$lm"
+  } emsg]} { puts "TRUTH:$c:err $emsg" }
+}
+puts "TRUTH:whatis_s1:[string map {"\n" " "} [whatis s1]]"
+puts "TRUTH:whatis_s2:[string map {"\n" " "} [whatis s2]]"
+"#,
+        ),
     },
     specimen! {
         name: "bug24648",

@@ -192,94 +192,184 @@ pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, Strin
 }
 
 /// The face's accessible UV window: the bounding box of its boundary edges'
-/// surface parameters (each boundary sample projects onto the carried
-/// surface), clamped to the natural domain per axis. A periodic axis whose
-/// sampled span reaches across the seam widens to the full natural period
-/// (the reference's box rule for seam-crossing pcurve boxes). A face with
-/// no bounding samples answers its natural domain.
+/// projected onto the carried surface. Periodic axes unwrap the samples
+/// along each wire (the periodic copy is chosen by continuity, then the
+/// loops align to the outer wire) so a domain spanning the parameter seam
+/// keeps its real interval instead of collapsing to a principal-value box.
+/// A face with no bounding samples answers its natural domain.
 pub(crate) fn face_uv_window(body: &ocad_brep::Body) -> (f64, f64, f64, f64) {
     let face = ocad_topo::FaceId(0);
     let Ok(geometry) = body.face(face) else {
         return body_topo_window(body);
     };
     let surface = geometry.surface.clone();
+    let face_window = geometry.window;
     let natural = surface.uv_bounds();
     let topo = body.topo();
     let Some(loops) = topo.face_loops(face) else {
-        return natural;
+        return face_window.unwrap_or(natural);
     };
     let period_u = crate::intersect::u_period_of(&surface);
     let period_v = crate::intersect::v_period_of(&surface);
-    let mut u_lo = f64::INFINITY;
-    let mut u_hi = f64::NEG_INFINITY;
-    let mut v_lo = f64::INFINITY;
-    let mut v_hi = f64::NEG_INFINITY;
-    let mut any = false;
-    let mut accumulate = |uv: Option<(f64, f64)>| {
-        if let Some((u, v)) = uv {
-            any = true;
-            u_lo = u_lo.min(u);
-            u_hi = u_hi.max(u);
-            v_lo = v_lo.min(v);
-            v_hi = v_hi.max(v);
-        }
-    };
+    const EDGE_SAMPLES: usize = 64;
+    // One loop's bbox in a continuous periodic copy of each axis.
+    let mut loop_boxes: Vec<((f64, f64), (f64, f64))> = Vec::new();
     for bound in loops {
+        let mut u_lo = f64::INFINITY;
+        let mut u_hi = f64::NEG_INFINITY;
+        let mut v_lo = f64::INFINITY;
+        let mut v_hi = f64::NEG_INFINITY;
+        let mut prev: Option<(f64, f64)> = None;
+        let mut any = false;
         for item in &bound.uses {
             let Ok(geom) = body.edge(item.edge) else {
                 continue;
             };
+            let mut samples: Vec<(f64, f64)> = Vec::new();
             if geom.degenerated {
                 // The collapsed row's vertex still bounds the window (the
                 // cone-apex circle).
                 if let Some(vertex) = topo.edge_start(item.edge) {
                     if let Ok(p) = body.point(vertex) {
-                        accumulate(crate::intersect::uv_on(&surface, p));
+                        if let Some(uv) = crate::intersect::uv_on(&surface, p) {
+                            samples.push(uv);
+                        }
                     }
                 }
-                continue;
-            }
-            let (t0, t1) = geom.range;
-            for k in 0..=16 {
-                let t = t0 + (t1 - t0) * (k as f64 / 16.0);
-                if let Ok(p) = geom.curve.point(t) {
-                    accumulate(crate::intersect::uv_on(&surface, p));
+            } else {
+                let (t0, t1) = geom.range;
+                let reversed = matches!(item.sense, ocad_topo::Sense::Reversed);
+                for k in 0..=EDGE_SAMPLES {
+                    let frac = k as f64 / EDGE_SAMPLES as f64;
+                    let t = if reversed {
+                        t1 + (t0 - t1) * frac
+                    } else {
+                        t0 + (t1 - t0) * frac
+                    };
+                    if let Ok(p) = geom.curve.point(t) {
+                        if let Some(uv) = crate::intersect::uv_on(&surface, p) {
+                            samples.push(uv);
+                        }
+                    }
                 }
             }
-        }
-    }
-    if !any {
-        return natural;
-    }
-    // A sampled span reaching across a periodic seam widens to the full
-    // natural period (the wrap makes the plain bbox read the whole axis).
-    let widen = |lo: &mut f64, hi: &mut f64, natural: (f64, f64), period: Option<f64>| {
-        if let Some(p) = period {
-            if *hi - *lo > p - std::f64::consts::FRAC_PI_2 {
-                let (nlo, nhi) = if natural.0.is_finite() && natural.1.is_finite() {
-                    natural
-                } else {
-                    (0.0, p)
-                };
-                *lo = nlo;
-                *hi = nhi;
+            if samples.is_empty() {
+                continue;
             }
+            // Unwrap: each step takes the periodic copy nearest the
+            // previous sample; the first sample lands near the previous
+            // edge's last sample so the wire chain stays on one copy.
+            let unwrap_axis = |vals: &mut [f64], period: Option<f64>, anchor: Option<f64>| {
+                let Some(p) = period else {
+                    return;
+                };
+                if vals.is_empty() {
+                    return;
+                }
+                if let Some(anchor) = anchor {
+                    vals[0] += ((anchor - vals[0]) / p).round() * p;
+                }
+                for k in 1..vals.len() {
+                    let prev = vals[k - 1];
+                    vals[k] += ((prev - vals[k]) / p).round() * p;
+                }
+            };
+            let (mut us, mut vs): (Vec<f64>, Vec<f64>) = samples.iter().copied().unzip();
+            unwrap_axis(&mut us, period_u, prev.map(|q| q.0));
+            unwrap_axis(&mut vs, period_v, prev.map(|q| q.1));
+            for &u in &us {
+                u_lo = u_lo.min(u);
+                u_hi = u_hi.max(u);
+            }
+            for &v in &vs {
+                v_lo = v_lo.min(v);
+                v_hi = v_hi.max(v);
+            }
+            prev = Some((*us.last().unwrap_or(&us[0]), *vs.last().unwrap_or(&vs[0])));
+            any = true;
         }
+        if any {
+            loop_boxes.push(((u_lo, u_hi), (v_lo, v_hi)));
+        }
+    }
+    if loop_boxes.is_empty() {
+        return face_window.unwrap_or(natural);
+    }
+    // Align every inner loop to the outer loop's periodic copy.
+    let outer = loop_boxes[0];
+    let align_loop = |range: (f64, f64), outer_range: (f64, f64), period: Option<f64>| match period
+    {
+        Some(p) if range.1 > range.0 => {
+            let local_center = 0.5 * (range.0 + range.1);
+            let outer_center = 0.5 * (outer_range.0 + outer_range.1);
+            let shift = ((outer_center - local_center) / p).round() * p;
+            (range.0 + shift, range.1 + shift)
+        }
+        _ => range,
     };
-    widen(&mut u_lo, &mut u_hi, (natural.0, natural.1), period_u);
-    widen(&mut v_lo, &mut v_hi, (natural.2, natural.3), period_v);
-    let clamp = |lo: &mut f64, hi: &mut f64, natural: (f64, f64)| {
-        if natural.0.is_finite() {
-            *lo = natural.0.max(*lo);
+    let mut u_lo = f64::INFINITY;
+    let mut u_hi = f64::NEG_INFINITY;
+    let mut v_lo = f64::INFINITY;
+    let mut v_hi = f64::NEG_INFINITY;
+    for (k, &((lu0, lu1), (lv0, lv1))) in loop_boxes.iter().enumerate() {
+        let ((lu0, lu1), (lv0, lv1)) = if k == 0 {
+            ((lu0, lu1), (lv0, lv1))
+        } else {
+            (
+                align_loop((lu0, lu1), outer.0, period_u),
+                align_loop((lv0, lv1), outer.1, period_v),
+            )
+        };
+        u_lo = u_lo.min(lu0);
+        u_hi = u_hi.max(lu1);
+        v_lo = v_lo.min(lv0);
+        v_hi = v_hi.max(lv1);
+    }
+    // Normalize a periodic axis into its canonical period copy: a full
+    // turn covers the whole natural domain, a partial interval keeps its
+    // span with its midpoint in the base period.
+    let normalize = |lo: &mut f64, hi: &mut f64, natural: (f64, f64), period: Option<f64>| {
+        let Some(p) = period else {
+            if natural.0.is_finite() {
+                *lo = natural.0.max(*lo);
+            }
+            if natural.1.is_finite() {
+                *hi = natural.1.min(*hi);
+            }
+            return;
+        };
+        let eps = 1.0e-9 * p;
+        if *hi - *lo >= p - eps {
+            let (nlo, nhi) = if natural.0.is_finite() && natural.1.is_finite() {
+                natural
+            } else {
+                (0.0, p)
+            };
+            *lo = nlo;
+            *hi = nhi;
+            return;
         }
-        if natural.1.is_finite() {
-            *hi = natural.1.min(*hi);
-        }
+        let mid = 0.5 * (*lo + *hi);
+        let shift = (mid / p).floor() * p;
+        *lo -= shift;
+        *hi -= shift;
     };
-    clamp(&mut u_lo, &mut u_hi, (natural.0, natural.1));
-    clamp(&mut v_lo, &mut v_hi, (natural.2, natural.3));
+    normalize(&mut u_lo, &mut u_hi, (natural.0, natural.1), period_u);
+    normalize(&mut v_lo, &mut v_hi, (natural.2, natural.3), period_v);
     if !(u_lo < u_hi && v_lo < v_hi) {
-        return natural;
+        return face_window.unwrap_or(natural);
+    }
+    if let Some((w0, w1, w2, w3)) = face_window {
+        let clip = |lo: &mut f64, hi: &mut f64, w0: f64, w1: f64| {
+            if w0.is_finite() {
+                *lo = lo.max(w0);
+            }
+            if w1.is_finite() {
+                *hi = hi.min(w1);
+            }
+        };
+        clip(&mut u_lo, &mut u_hi, w0, w1);
+        clip(&mut v_lo, &mut v_hi, w2, w3);
     }
     (u_lo, u_hi, v_lo, v_hi)
 }

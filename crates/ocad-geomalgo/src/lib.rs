@@ -22,6 +22,7 @@ pub use gcc_ana::circ_2d_3_tan::{
 };
 pub use param_surface::{ParamSurface, march_imp_param, march_param_pair, march_param_pair_from};
 pub use surface_surface::{
-    IntersectError, SectionCurve, SurfacePairResult, intersect_analytic, intersect_analytic_in,
+    IntersectError, SectionCurve, SurfacePairResult, cylinder_cylinder_ellipse_nodes,
+    intersect_analytic, intersect_analytic_in,
 };
 pub use surface_surface::{contact_deviation, section_deviation, section_deviation_ranged};

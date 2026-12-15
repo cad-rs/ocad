@@ -2873,3 +2873,92 @@ bug28222_1 真值覆盖/计数行 (4 曲线) 及 bug25898/bug27079/bug27079_2
 **随库单测**: ocad-geomalgo 77 (新增 coaxial cone-torus 四圆)；ocad-draw
 lib 133 (新增默认自动 X 方向)；ocad-geom 72；pin_intss_truth /
 pin_26509_chain 绿。
+
+## 43. 圆柱×圆柱显式参数求交、等半径相交轴椭圆臂、准平面锥与面窗口展开 (2026-12-15, intss 延续片 I10)
+
+**本片定位**: 清掉手递队列前四项 (bug31552、bug30202_2、bug28222_3/圆柱×圆柱、
+bug24772/准平面锥) 并修正面窗口与锥窗口的周期/接缝处理。**语料** (基线 I9
+`962a429`/`c27f9e3`): `63 passed, 43 failed, 105 skipped (command=18,
+data=87)` → **70 passed, 36 failed, 105 skipped (command=18, data=87)**。
+新转绿 7 案: bug31552、bug30202_2、bug28222_3、bug32850、bug24772、
+bug29807_i1005、bug29807_i3005；无回归。
+
+**圆柱×圆柱一般位显式参数化 (bug31552 / bug28222_3 / bug23178 / bug28222_1/2)**
+(参考出处: `IntPatch_ImpImpIntersection.cxx` 的 `ComputationMethods::stCoeffsValue`
+L3949-4260、`IntCyCy` L7881-8100 与 `CyCyNoGeometric` L6573+；方程约化
+`cos(U2-FI2) = B cos(U1-FI1) + C` L4090-4260):
+- `surface_surface.rs` 新增 `cylinder_cylinder_general`: 两轴线性消元选行列式
+  最大坐标对，把第三式化为 `cos(u2 - phi2) = m cos(u1 - psi) + c`，分支
+  `u2 = phi2 ± acos(g(u1))`，`v1,v2` 由两坐标方程回代 (reference 的显式
+  柱面参数化)。按参考比较两参数化方向的有效 `u` 测度选择参数柱面；退化
+  (行列式小/振幅近零) 返回 `None` 回落参数行走。
+- 有效区间切点 `g=±1` 含切触根 (近 ±1 合并单切点)，分支在 `g=±1`、两柱
+  自然周期缝 (`u = k*2π`) 与双方窗口边界处切分；周期窗口支持任意相移
+  (包括跨缝窗口如 `[6.19592, 6.37045]`，参考 `IntCyCy` L7960-8005 的
+  周期平移注释同形)；窗口边界用逐标量函数采样+二分定位，不受近切窄弧
+  影响。每段用精确参数点自适应拟合 clamped 三次样条 (中点误差倍增采样,
+  目标 `1e-9·(1+scale)`)，微半径 (bug28222_3 r=0.001) 不依赖网格种子。
+- 结果: bug31552 得两条跨缝半弧 (端点对参考真值)；bug28222_3 得两曲线且
+  过 `xdistcs` 2e-7；bug23178 6 片、bug28222_1 4 片、bug28222_2 4 片保持。
+
+**等半径相交轴圆柱椭圆臂 (bug32850)** (参考出处:
+`IntAna_QuadQuadGeo.cxx` `Perform(Cyl,Cyl)` 等半径相交轴分支 L1224-1255、
+`IntAna_QuadQuadGeo::Ellipse` L2771-2807；多个顶点
+`IntPatch_ImpImpIntersection.cxx` `CyCyAnalyticalIntersect` L5100-5200):
+- `cylinder_cylinder_equal_radius_ellipses`: 半径相对差 ≤1e-13 且轴线相交
+  (间距门 `1e-12·scale`) 时返回两平面椭圆: 法向 `normalize(a1+a2)` /
+  `normalize(a1−a2)`，长轴为另一对角方向，长半轴 `R/|cos(A/2)|` 与
+  `R/|sin(A/2)|`，短半轴 `R`；与参考 `gp_Ax2` 取法一致。
+- 参考解析臂在 π/2、3π/2 四个四分点加 multiple 顶点；`clip_to_windows`
+  对等半径柱面椭圆对按 `cylinder_cylinder_ellipse_nodes` 返回的
+  `[π/2, 3π/2]` 在裁剪后弧段内再切分，bug32850 得 4 段 (1 长 + 3 微弧)，
+  Tolerance Reached ~1e-13 ≤ 1e-12 门。
+
+**周期解析裁剪切分与标量边界根** (bug32850、bug29807 族):
+- `clip_to_windows` 的圆/椭圆分支改为按标量边界函数求根: 沿曲线采样展开
+  周期坐标，对窗口边界 `wlo + kP / whi + kP` 的符号变化二分求根，而不是
+  只采样 admit 布尔谓词；bug32850 椭圆与窗口边界的两条近切窄弧 (角宽
+  ~3.5e-6 rad) 由此被精确捕获。周期曲线仍保持跨缝单弧语义 (既有
+  `angular_windows_wrap_across_the_seam` 钉测不变)，不额外在自然缝拆片。
+
+**面 UV 窗口展开与自然面修剪窗口** (bug30202_2、bug32850、bug29807):
+- `boptest.rs` `face_uv_window` 重写: 每条边沿 wire 顺序按 Sense 采样
+  (64 点)，周期坐标沿样本连续性展开 (nearest-copy)，相邻边按上一段末
+  样本接续；内环按外环周期副本对齐 (中心最近平移)，最后归一化到
+  `[0, 2π)` 基准副本 (整周回自然域)。删除原「跨度 > π/2 就放宽到整周」
+  近似 — bug30202_2 的 b1_5 面窗口恢复为参考 pcurves 的 `[π, 2π]×[0.2,20.1]`，
+  矩形窗口外的支撑交线窄条不再误入，bopcurves 正确判空。
+- `ocad-brep` `FaceGeometry` 增 `window: Option<(u1,u2,v1,v2)>` 与
+  `Body::set_face_window`；`mkface result trimmed_surface` 把载体 trim 窗口
+  保留为自然面矩形域 (bug32850 f1/f2 域)，`face_uv_window` 无环时返回该
+  窗口，有环时与环盒求交。
+
+**共轴柱-锥解析臂、准平面锥 splitCone 与锥窗口修正** (bug24772、bug29807 族)
+(参考出处: `IntAna_QuadQuadGeo.cxx` `Perform(Cyl,Con)` L1318-1360；
+`IntPatch_ImpImpIntersection.cxx` `IntCyCo` L8374-8500；`IntPatch_Intersection.cxx`
+`PrepareSurfaces`/`splitCone` L2412-2475 与 `TreatAsBiParametric` L1098-1245；
+`GeomInt_IntSS.cxx` L90-160 的 `PrepareSurfaces` 调用):
+- `cylinder_cone_coaxial`: 同轴柱-锥两圆，圆心在锥顶轴线上
+  `apex ± (R_cyl/tan(semi))·axis`，半径 `R_cyl` (参考同式)。
+- 准平面锥 (|semi| 与 π/2 差小于 tolerance) 按参考 `PrepareSurfaces` 在
+  apex (`v=0`) 拆成两 nappe 窗口分别行走 (`quasi_plane_cone_windows`)；
+  bug24772 r1/r2 均得 3 曲线 (两半弧 + 整圆)，通过计数门 (参考同分片数
+  来自 splitCone 后的行走/缝分段)。
+- 修 `AnalyticPort::window_near`: 原 Cone 分支在 `lo <= hi` 时 `return`
+  跳过 `self.win` 拟合，载体窗口对锥完全失效；现统一经 `apply`，周期轴
+  窗口宽小于周期时按原周期副本保留 (支持跨缝窗口)，宽等于整周回自然域。
+  非准平面锥窗口边界落在 apex (v=0) 时行走窗口向对侧扩 `1e-3·scale` 的
+  余量，让行走穿过奇异点、由裁剪层在面窗口边界切开 (bug29807_i1002/
+  i1003/i1004/i1005 恢复 2 曲线与容差门)。
+
+**剩余 36 失败分桶** (2026-12-15 全扫): Tolerance 参考近似噪声
+bug26509×6、bug26684×2、bug29807_i1001/i1006/i2001-2006/i3001/i3003/
+i4001-4005、bug30082_1；结果/计数 bug25890、bug25952_1/2、bug26576_4、
+bug26894、bug27227、bug27937_2、bug30354、bug333；语法/复合体 bug24418_2、
+bug27252_1；布尔切片 bug32701。census 仍为 bfillds 11、clknots 2、
+pcurve/settolerance/bopargcheck/binrestore/OCC20766 各 1。
+
+**探针与单测**: probe-intss 增 bug31552、bug32850 (chain) specimen (共 31)；
+temp/intss-truth 采集对应参考 truth。ocad-geomalgo 80 例 (新增跨缝柱对
+2 半弧、等半径相交轴两椭圆、共轴柱-锥两圆 3 例)；ocad-draw lib 133；
+ocad-geom 72；pin_intss_truth / pin_26509_chain 绿。

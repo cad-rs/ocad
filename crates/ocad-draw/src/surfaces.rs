@@ -223,13 +223,18 @@ pub fn mkface(session: &mut Session, args: &[String]) -> Result<String, String> 
 }
 
 /// The one-natural-face body (the OCCT natural-face builder arm): a
-/// faceless-loop body wrapped by the shared shell/solid finisher.
+/// faceless-loop body wrapped by the shared shell/solid finisher. A trim
+/// window carried by the source surface stays on the face as its
+/// rectangular domain restriction.
 fn build_face_body(surf: CarrierSurface) -> Body {
+    let window = surf.window;
     let mut builder = BodyBuilder::new();
     let face = builder
         .add_face(surf.surface, true, vec![], &t())
         .expect("a natural face always builds");
-    crate::bodies::finish(builder, vec![face])
+    let mut body = crate::bodies::finish(builder, vec![face]);
+    let _ = body.set_face_window(face, window);
+    body
 }
 
 /// The analytic-surface constructors (`anasurface`):

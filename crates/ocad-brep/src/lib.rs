@@ -673,6 +673,10 @@ pub struct FaceGeometry {
     pub sense: bool,
     /// Face tolerance in model units.
     pub tolerance: f64,
+    /// Rectangular UV restriction carried by a natural face created from
+    /// a trimmed surface carrier (`(u1, u2, v1, v2)`); `None` for faces
+    /// whose domain comes from their loops.
+    pub window: Option<(f64, f64, f64, f64)>,
 }
 
 /// One solid body: topology plus geometry.
@@ -849,8 +853,23 @@ impl Body {
             surface,
             sense,
             tolerance,
+            window: None,
         });
         id
+    }
+
+    /// Sets the rectangular UV restriction carried beside a face.
+    pub fn set_face_window(
+        &mut self,
+        face: FaceId,
+        window: Option<(f64, f64, f64, f64)>,
+    ) -> Result<(), BodyError> {
+        let entry = self
+            .faces
+            .get_mut(face.0 as usize)
+            .ok_or(BodyError::Missing)?;
+        entry.window = window;
+        Ok(())
     }
 
     /// Appends one shell over already-added faces.
