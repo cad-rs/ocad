@@ -725,8 +725,53 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
             section_curves.push(section.curve.clone());
             // Re-index into the compacted curve table.
             let curve_index = section_curves.len() - 1;
+            // The reference's PutToBoundary: a march line's end within the
+            // pair's boundary tolerance of the carriers' domain bounds
+            // snaps onto the bound exactly (min parametric range * 1e-3,
+            // IntPatch_PrmPrmIntersection's post-walk snap). The operand
+            // edges ride those bounds (a ruling IS the u bound), so the
+            // snapped end's projection onto the edge replaces the point -
+            // the piece's vertex and the edge's split vertex then merge
+            // in the pool instead of duplicating a sub-tolerance apart.
+            let mut atol = f64::INFINITY;
+            for (side, face) in &section.faces {
+                let body = side.body(a, b);
+                if let Ok(geometry) = body.face(*face) {
+                    let (u_span, v_span) = ocad_topoalgo::surface_param_spans(&geometry.surface);
+                    for span in [u_span, v_span] {
+                        if span.is_finite() && span > 0.0 {
+                            atol = atol.min(span);
+                        }
+                    }
+                }
+            }
+            let atol = if atol.is_finite() { atol * 1.0e-3 } else { 0.0 };
             for piece in &mut trimmed {
                 piece.section = curve_index;
+                for end in [&mut piece.ends.0, &mut piece.ends.1] {
+                    for (side, face) in &section.faces {
+                        let body = side.body(a, b);
+                        let Some(loops) = body.topo().face_loops(*face) else {
+                            continue;
+                        };
+                        'snap: for uses in loops {
+                            for use_ in &uses.uses {
+                                let Ok(geometry) = edge_geometry(body, use_.edge) else {
+                                    continue;
+                                };
+                                let Some(param) = param_on_edge_within(&geometry, *end, atol)
+                                else {
+                                    continue;
+                                };
+                                if let Ok(snapped) = geometry.curve.point(param) {
+                                    *end = snapped;
+                                    edge_cuts.entry((*side, use_.edge)).or_default().push(param);
+                                    break 'snap;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             pieces.extend(trimmed);
         }
@@ -2424,24 +2469,47 @@ mod numeric_tier_tests {
 
 /// Parameter of a world point on an edge's curve, if within range.
 fn param_on_edge(geometry: &EdgeGeometry, p: Point3<f64>, t: &Tolerances) -> Option<f64> {
+    param_on_edge_within(geometry, p, t.linear)
+}
+
+/// [`param_on_edge`] at a caller-supplied acceptance distance: the
+/// boundary-snap correspondence of a march section's end works at the
+/// walk's own reach (the reference's PutToBoundary tolerance), not at
+/// the point-coincidence tolerance.
+fn param_on_edge_within(geometry: &EdgeGeometry, p: Point3<f64>, gate: f64) -> Option<f64> {
     // Conic edges answer through the same closest-parameter walk (their
     // parametrizations are smooth and monotone along the arc).
     let param = match &geometry.curve {
         Curve3::Ellipse(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) => None,
         Curve3::Trimmed(_) | Curve3::Offset(_) => None,
-        Curve3::Spline(_) => project_on_curve(&geometry.curve, geometry.range, p, t),
+        Curve3::Spline(_) => project_on_curve(
+            &geometry.curve,
+            geometry.range,
+            p,
+            &Tolerances {
+                linear: gate,
+                angular: 0.0,
+            },
+        ),
         Curve3::Line(line) => {
             let d = line.derivative();
             let s = (p - line.point(0.0)).dot(&d);
-            if (line.point(s) - p).norm() <= t.linear {
+            if (line.point(s) - p).norm() <= gate {
                 Some(s)
             } else {
                 None
             }
         }
-        Curve3::Circle(c) => raw_section_param(&SectionCurve::Circle(c.clone()), p, t),
+        Curve3::Circle(c) => raw_section_param(
+            &SectionCurve::Circle(c.clone()),
+            p,
+            &Tolerances {
+                linear: gate,
+                angular: 0.0,
+            },
+        ),
     }?;
-    if param >= geometry.range.0 - t.linear && param <= geometry.range.1 + t.linear {
+    if param >= geometry.range.0 - gate && param <= geometry.range.1 + gate {
         Some(param.clamp(geometry.range.0, geometry.range.1))
     } else {
         None
@@ -2509,21 +2577,7 @@ fn classify_regions(
             if pieces.is_empty() {
                 continue;
             }
-            let cycles = {
-                for (i, p) in pieces.iter().enumerate() {
-                    crate::trace!(
-                        "walk",
-                        "piece[{i}] idx {} ends {:?} uv ({:.4},{:.4})-({:.4},{:.4})",
-                        p.piece,
-                        p.ends,
-                        p.uv.0.0,
-                        p.uv.0.1,
-                        p.uv.1.0,
-                        p.uv.1.1
-                    );
-                }
-                wire_walk(&format!("{side:?} face {face:?}"), &pieces)?
-            };
+            let cycles = wire_walk(&format!("{side:?} face {face:?}"), &pieces)?;
             let mut cycles = with_areas(own, face, split, &cycles, &pieces)?;
             normalize_face_cycles(&mut cycles, t);
             crate::trace!(
@@ -3971,10 +4025,42 @@ fn face_uv_window(body: &Body, face: FaceId, t: &Tolerances) -> Option<(f64, f64
     let (u0, u1, v0, v1) = window?;
     // A degenerate box (a face whose whole ring projects onto one uv
     // point) widens by the tolerance so the walkers keep a nonzero seed
-    // region.
-    let pad_u = (u1 - u0).max(t.linear * 2.0) * 0.5;
-    let pad_v = (v1 - v0).max(t.linear * 2.0) * 0.5;
-    Some((u0 - pad_u, u1 + pad_u, v0 - pad_v, v1 + pad_v))
+    // region; otherwise the window is the exact ring bbox - the
+    // reference's member domain is the face's own UV bounds with no
+    // padding (the solve box carries the overshoot room instead).
+    let pad_u = (u1 - u0 <= t.linear * 2.0).then_some(t.linear * 2.0);
+    let pad_v = (v1 - v0 <= t.linear * 2.0).then_some(t.linear * 2.0);
+    let (mut wu0, mut wu1, mut wv0, mut wv1) = (
+        u0 - pad_u.unwrap_or(0.0),
+        u1 + pad_u.unwrap_or(0.0),
+        v0 - pad_v.unwrap_or(0.0),
+        v1 + pad_v.unwrap_or(0.0),
+    );
+    // The window never exceeds the carrier's evaluable domain (the
+    // reference walks the natural UV rectangles): a prediction clamped
+    // past the natural bound makes the surface evaluation fail and the
+    // walk dies mid-face instead of ending on the boundary.
+    let natural = match &geometry.surface {
+        Surface::Revolution(s) => ((0.0, std::f64::consts::TAU), s.v_domain()),
+        Surface::Extrusion(s) => (s.u_domain(), (f64::NEG_INFINITY, f64::INFINITY)),
+        Surface::Spline(s) => s.domain(),
+        _ => (
+            (f64::NEG_INFINITY, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::INFINITY),
+        ),
+    };
+    if natural.0.0.is_finite() && natural.0.1.is_finite() {
+        wu0 = wu0.max(natural.0.0);
+        wu1 = wu1.min(natural.0.1);
+    }
+    if natural.1.0.is_finite() && natural.1.1.is_finite() {
+        wv0 = wv0.max(natural.1.0);
+        wv1 = wv1.min(natural.1.1);
+    }
+    if wu0 >= wu1 || wv0 >= wv1 {
+        return None;
+    }
+    Some((wu0, wu1, wv0, wv1))
 }
 
 /// Conservative world bounds of an edge (9 samples).

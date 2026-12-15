@@ -4412,3 +4412,31 @@ edge-dist 诊断, 已撤) 截面端点在两面曲面上、域内, 但距所有�
 - fmt (rustfmt --edition 2024) + clippy 两 crate all-targets
   (`-D warnings -A missing_docs`) 通过。
 - 探针 (tests/tmp32701.rs, 已删): 面种类/环/predicate 判定 dump。
+
+### 62.8 行走窗口的参考语义与端点吸附 (同片第三轮, IntWalk_PWalking 溯源)
+
+- **参考溯源 (IntWalk_PWalking.cxx)**: 成员域 = 面自身 UV bounds
+  **无 pad** (IntPatch_PrmPrmIntersection.cxx:1850-1859 传入
+  BRepTools::UVBounds; 周期轴按整周期扩, cxx:341-396); 牛顿求解盒 =
+  自然域 ±1% (IntImp_ZerParFunc.gxx:319-327, math_FunctionSetRoot
+  截断 cxx:655-700); 解出越界在 Epsilon(range) 内吸附到精确边界
+  (cxx:981-1005), TestArret 把穿越坐标精确重置到边界并重解
+  (cxx:3971-4062); **PutToBoundary** (cxx:2951-3155) 行走后把线端
+  在 min(range)×1e-3 容差内精确吸附到边界 (平行方向跳过);
+  pointisvalid 只收域内点 (cxx:1353)。
+- **落地面**: ①face_uv_window 改为环 bbox **无 pad** + 自然域裁剪
+  (半跨度 pad 曾把窗口撑到载体不可求值域外 — march 预测步 eval
+  失败面内死停, 也曾让种子 mesh 的 work box 漂移丢三对截面的种子;
+  无 pad 后 7 对全恢复); ②**PutToBoundary 对应物**: 截面 piece
+  端点在 min(自然域 span)×1e-3 内投影吸附到操作边 (端点重写为边上
+  点 + edge_cuts 直推), param_on_edge_within 泛化接受门;
+  ③surface_param_spans (domain.rs)。
+- **bug32701 推进**: 行走卡点从 "chain 2 of 8" 推进到
+  **"chain 5 of 11"** — 环 piece 的 uv 链完整 (两份子午线 u=0/2π、
+  顶圆整圈), 六条截面回归且互相共享顶点成网络; 剩余卡点 = 网络的
+  端点尚未与 A 侧环边或闭环连通 (s∩t 面内穿行段的下游段几何归因
+  待下一片), march 面内停步 (62.5) 经窗口语义修正后已大幅减少
+  (MARCHPRED 域死亡清零)。
+- 验证: 全扫 88/32/91 失败集合与 sliceW3 逐案一致
+  (temp/intss_sweep_sliceX3.log); bool 套件与 HEAD 逐案一致;
+  modeling/topoalgo/geomalgo lib 全绿; fmt+clippy 过。

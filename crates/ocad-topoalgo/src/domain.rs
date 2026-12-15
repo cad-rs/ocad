@@ -162,6 +162,27 @@ fn minimize_in_domain(
     Ok(0.5 * (a + b))
 }
 
+/// The surface's parametric spans (u span, v span), `INFINITY` on an
+/// unbounded axis — the pair-scale quantity the boundary tolerances
+/// scale with (the reference's min-range boundary snap).
+pub fn surface_param_spans(surface: &Surface) -> (f64, f64) {
+    match surface {
+        Surface::Revolution(s) => {
+            let (v0, v1) = s.v_domain();
+            (std::f64::consts::TAU, v1 - v0)
+        }
+        Surface::Extrusion(s) => {
+            let (u0, u1) = s.u_domain();
+            (u1 - u0, f64::INFINITY)
+        }
+        Surface::Spline(s) => {
+            let ((u0, u1), (v0, v1)) = s.domain();
+            (u1 - u0, v1 - v0)
+        }
+        _ => (f64::INFINITY, f64::INFINITY),
+    }
+}
+
 /// Maps a (u, v) back to a world point for the supported surfaces.
 pub fn uv_to_surface_point(surface: &Surface, u: f64, v: f64) -> Result<Point3<f64>, DomainError> {
     match surface {
