@@ -489,48 +489,120 @@ fn scale_conic2(
         .map(Curve2::Ellipse)
 }
 
+/// The poles of a degree-1 span over `(a, b)` walking a linear carrier's
+/// window endpoints, scaled by the axis factors.
+fn linear_span(
+    p0: Point2<f64>,
+    p1: Point2<f64>,
+    uf: f64,
+    vf: f64,
+    a: f64,
+    b: f64,
+) -> Option<Curve2> {
+    let q0 = scale_point2(p0, uf, vf);
+    let q1 = scale_point2(p1, uf, vf);
+    let poles = vec![
+        Vector4::new(q0.x, q0.y, 0.0, 1.0),
+        Vector4::new(q1.x, q1.y, 0.0, 1.0),
+    ];
+    BSplineCurve::try_new(1, vec![a, a, b, b], poles)
+        .ok()
+        .map(Curve2::Spline)
+}
+
+/// Whether `curve` is a linear carrier: an arc-length line, or the degree-1
+/// two-pole segment that stands in for a line whose vector magnitude the
+/// carrier could not hold.
+fn is_linear_carrier(curve: &Curve2) -> bool {
+    match curve {
+        Curve2::Line(_) => true,
+        Curve2::Spline(spline) => spline.degree() == 1 && spline.controls().len() == 2,
+        _ => false,
+    }
+}
+
 fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<Curve2> {
+    let (a, b) = (range.0.min(range.1), range.0.max(range.1));
+    // A linear carrier is re-based onto the edge's own range: attached
+    // pcurves are evaluated at edge parameters, and a linear parameter is a
+    // plain measure rather than a natural angle or knot domain the 3D edge
+    // shares. The re-base carries the axis scale and runs with or without
+    // one, so it stays ahead of the identity-scale early return below.
+    //
+    // A bare carrier spans its edge fully. A line's parameter is a file
+    // length, so its window ends sit at the range divided by the scaled
+    // direction's millimetres-per-parameter; a segment's knots already
+    // correspond affinely to the range, so its own poles move over as they
+    // are.
+    if let Some(line) = match curve {
+        Curve2::Line(line) => Some(line),
+        _ => None,
+    } {
+        if a.is_finite() && b.is_finite() && b > a {
+            let o = line.origin();
+            let d = line.derivative();
+            // Millimetres per unit of the line's own parameter after the
+            // axis scale: a unit file direction scaled by the factors. The
+            // window ends sit at the range divided by it.
+            let per_param = (Vector2::new(d.x * uf, d.y * vf)).norm();
+            if per_param > 1e-14 {
+                let p0 = o + d * (a / per_param);
+                let p1 = o + d * (b / per_param);
+                return linear_span(p0, p1, uf, vf, a, b);
+            }
+            return None;
+        }
+    }
+    if let Curve2::Spline(spline) = curve {
+        if spline.degree() == 1
+            && spline.controls().len() == 2
+            && a.is_finite()
+            && b.is_finite()
+            && b > a
+        {
+            let c = spline.controls();
+            let p0 = Point2::new(c[0].x, c[0].y);
+            let p1 = Point2::new(c[1].x, c[1].y);
+            return linear_span(p0, p1, uf, vf, a, b);
+        }
+    }
+    // A trimmed wrapper around a linear carrier re-bases its window onto the
+    // range: the window is the edge's extent in the carrier's parameters, so
+    // the scaled span walks the window endpoints and the trim values map
+    // affinely onto the range.
+    if let Curve2::Trimmed(trimmed) = curve {
+        let (lo, hi) = (trimmed.u1.min(trimmed.u2), trimmed.u1.max(trimmed.u2));
+        if a.is_finite() && b.is_finite() && b > a && hi > lo && is_linear_carrier(&trimmed.basis) {
+            let at = |s: f64| -> Option<Point2<f64>> {
+                match &trimmed.basis {
+                    Curve2::Line(line) => Some(line.point(s)),
+                    Curve2::Spline(spline) => {
+                        let p = spline.point(s).ok()?;
+                        Some(Point2::new(p.x, p.y))
+                    }
+                    _ => None,
+                }
+            };
+            if let (Some(p0), Some(p1)) = (at(lo), at(hi)) {
+                let basis = linear_span(p0, p1, uf, vf, a, b)?;
+                let map = |s: f64| a + (s - lo) / (hi - lo) * (b - a);
+                return Some(Curve2::Trimmed(Box::new(TrimmedCurve2 {
+                    basis,
+                    u1: map(trimmed.u1),
+                    u2: map(trimmed.u2),
+                    sense: trimmed.sense,
+                })));
+            }
+            return None;
+        }
+    }
     if (uf - 1.0).abs() <= 1e-12 && (vf - 1.0).abs() <= 1e-12 {
         return Some(curve.clone());
     }
-    // A degree-1 two-pole segment (a line whose magnitude the carrier could
-    // not hold) re-knots onto the edge's own range, so its parameters line
-    // up with the edge after the axis scale.
-    if let Curve2::Spline(spline) = curve {
-        if spline.degree() == 1 && spline.controls().len() == 2 {
-            let lo = range.0.min(range.1);
-            let hi = range.0.max(range.1);
-            if lo.is_finite() && hi.is_finite() && hi > lo {
-                let poles: Vec<Vector4<f64>> = spline
-                    .controls()
-                    .iter()
-                    .map(|c| Vector4::new(c.x * uf, c.y * vf, 0.0, c.w))
-                    .collect();
-                return BSplineCurve::try_new(1, vec![lo, lo, hi, hi], poles)
-                    .ok()
-                    .map(Curve2::Spline);
-            }
-        }
-    }
     match curve {
-        Curve2::Line(line) => {
-            let lo = range.0.min(range.1);
-            let hi = range.0.max(range.1);
-            if !lo.is_finite() || !hi.is_finite() || hi <= lo {
-                return None;
-            }
-            // A degree-1 span over the valid range keeps point(t) unchanged
-            // under a non-uniform axis scale.
-            let p0 = scale_point2(line.point(lo), uf, vf);
-            let p1 = scale_point2(line.point(hi), uf, vf);
-            let controls = vec![
-                Vector4::new(p0.x, p0.y, 0.0, 1.0),
-                Vector4::new(p1.x, p1.y, 0.0, 1.0),
-            ];
-            BSplineCurve::try_new(1, vec![lo, lo, hi, hi], controls)
-                .ok()
-                .map(Curve2::Spline)
-        }
+        // A bare line whose range is degenerate cannot be re-based; there is
+        // no valid attachment, so the caller falls back to projection.
+        Curve2::Line(_) => None,
         Curve2::Circle(circle) => {
             if (uf - vf).abs() <= 1e-12 * uf.abs().max(vf.abs()).max(1.0) {
                 let center = scale_point2(circle.center(), uf, vf);
@@ -1223,7 +1295,11 @@ impl MappedFile {
                     let local = self.definition_bodies(product.definition, t)?;
                     out.extend(local);
                 }
-            } else {
+            }
+            // The product chain can miss the geometry on files whose product
+            // structure is incomplete; the B-rep records are still the truth,
+            // so fall back to record order rather than reporting no shape.
+            if out.is_empty() {
                 for solid in &self.solids {
                     out.push(solid_body(self, solid.id, t)?);
                 }
@@ -1685,13 +1761,16 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let line =
             Curve2::Line(Line2::try_new(Point2::new(1.0, 2.0), Vector2::new(1.0, 0.0)).unwrap());
         let scaled = scale_pcurve(&line, 2.0, 3.0, (0.0, 2.0)).unwrap();
+        // A line re-bases onto the edge range: one unit of its own
+        // parameter covers `per_param` = |(uf*dx, vf*dy)| = 2 range units,
+        // so the range end sits at parameter 1 of the carrier.
         let q0 = scaled.point(0.0);
         let q2 = scaled.point(2.0);
         assert!((q0.x - 2.0).abs() < 1e-12 && (q0.y - 6.0).abs() < 1e-12);
-        assert!((q2.x - 6.0).abs() < 1e-12 && (q2.y - 6.0).abs() < 1e-12);
-        // The transformed line still walks the same parameter values.
+        assert!((q2.x - 4.0).abs() < 1e-12 && (q2.y - 6.0).abs() < 1e-12);
+        // The re-based span walks linearly in between.
         let q1 = scaled.point(1.0);
-        assert!((q1.x - 4.0).abs() < 1e-12 && (q1.y - 6.0).abs() < 1e-12);
+        assert!((q1.x - 3.0).abs() < 1e-12 && (q1.y - 6.0).abs() < 1e-12);
 
         let circle = Curve2::Circle(
             Circle2::try_new(Point2::new(1.0, 1.0), Vector2::new(1.0, 0.0), None, 2.0).unwrap(),
@@ -1712,6 +1791,195 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             }
             other => panic!("expected ellipse, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_bare_line_pcurve_rebases_onto_the_edge_range() {
+        use ocad_geom::Line2;
+        // An arc-length line keeps its file-unit parameter, so attaching it
+        // to a millimetre edge divides the range by the scaled direction's
+        // millimetres-per-parameter; evaluating the file parameterization at
+        // millimetre values and scaling again would 25.4x overshoot.
+        let line =
+            Curve2::Line(Line2::try_new(Point2::new(0.0, 0.0), Vector2::new(0.0, 1.0)).unwrap());
+        let scaled = scale_pcurve(&line, 25.4, 25.4, (0.0, 50.8)).unwrap();
+        let mid = scaled.point(25.4);
+        assert!(
+            mid.x.abs() < 1e-9 && (mid.y - 25.4).abs() < 1e-9,
+            "mid {mid:?}"
+        );
+        let end = scaled.point(50.8);
+        assert!(
+            end.x.abs() < 1e-9 && (end.y - 50.8).abs() < 1e-9,
+            "end {end:?}"
+        );
+    }
+
+    #[test]
+    fn a_segment_pcurve_rebases_onto_the_edge_range() {
+        // The degree-1 segment standing in for a magnitude-two line walks
+        // its extent over the unit knots; attaching moves its own poles onto
+        // the edge range with the axis scale.
+        let controls = vec![
+            Vector4::new(0.0, 0.0, 0.0, 1.0),
+            Vector4::new(0.0, 2.0, 0.0, 1.0),
+        ];
+        let segment = BSplineCurve::try_new(1, vec![0.0, 0.0, 1.0, 1.0], controls).unwrap();
+        let scaled = scale_pcurve(&Curve2::Spline(segment), 25.4, 25.4, (0.0, 50.8)).unwrap();
+        let end = scaled.point(50.8);
+        assert!(
+            end.x.abs() < 1e-9 && (end.y - 50.8).abs() < 1e-9,
+            "end {end:?}"
+        );
+    }
+
+    #[test]
+    fn a_trimmed_segment_pcurve_rebases_its_window_onto_the_edge_range() {
+        // TRIMMED of a magnitude-two line, window 0.25..0.75 of the extent:
+        // the attached span walks the scaled window endpoints (not the full
+        // extent re-knotted onto the window) and the trim values land on the
+        // range ends.
+        let controls = vec![
+            Vector4::new(0.0, 0.0, 0.0, 1.0),
+            Vector4::new(2.0, 0.0, 0.0, 1.0),
+        ];
+        let segment = BSplineCurve::try_new(1, vec![0.0, 0.0, 1.0, 1.0], controls).unwrap();
+        let trimmed = Curve2::Trimmed(Box::new(TrimmedCurve2 {
+            basis: Curve2::Spline(segment),
+            u1: 0.25,
+            u2: 0.75,
+            sense: true,
+        }));
+        let scaled = scale_pcurve(&trimmed, 2.0, 2.0, (4.0, 8.0)).unwrap();
+        let Curve2::Trimmed(out) = &scaled else {
+            panic!("expected a trimmed wrapper, got {scaled:?}");
+        };
+        assert!((out.u1 - 4.0).abs() < 1e-9 && (out.u2 - 8.0).abs() < 1e-9);
+        let start = scaled.point(4.0);
+        assert!(
+            (start.x - 1.0).abs() < 1e-9 && start.y.abs() < 1e-9,
+            "start {start:?}"
+        );
+        let end = scaled.point(8.0);
+        assert!(
+            (end.x - 3.0).abs() < 1e-9 && end.y.abs() < 1e-9,
+            "end {end:?}"
+        );
+        // A reversed window keeps the mapped order.
+        let reversed = Curve2::Trimmed(Box::new(TrimmedCurve2 {
+            basis: {
+                let controls = vec![
+                    Vector4::new(0.0, 0.0, 0.0, 1.0),
+                    Vector4::new(2.0, 0.0, 0.0, 1.0),
+                ];
+                Curve2::Spline(
+                    BSplineCurve::try_new(1, vec![0.0, 0.0, 1.0, 1.0], controls).unwrap(),
+                )
+            },
+            u1: 0.75,
+            u2: 0.25,
+            sense: false,
+        }));
+        let scaled = scale_pcurve(&reversed, 2.0, 2.0, (4.0, 8.0)).unwrap();
+        let Curve2::Trimmed(out) = &scaled else {
+            panic!("expected a trimmed wrapper, got {scaled:?}");
+        };
+        assert!((out.u1 - 8.0).abs() < 1e-9 && (out.u2 - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_trimmed_line_pcurve_rebases_its_window_onto_the_edge_range() {
+        use ocad_geom::Line2;
+        // TRIMMED of an arc-length line: the window parameters are file
+        // lengths, so the span evaluates the line at the window ends.
+        let line =
+            Curve2::Line(Line2::try_new(Point2::new(0.0, 0.0), Vector2::new(0.0, 1.0)).unwrap());
+        let trimmed = Curve2::Trimmed(Box::new(TrimmedCurve2 {
+            basis: line,
+            u1: 0.25,
+            u2: 0.75,
+            sense: true,
+        }));
+        let scaled = scale_pcurve(&trimmed, 2.0, 2.0, (4.0, 8.0)).unwrap();
+        let start = scaled.point(4.0);
+        assert!(
+            (start.y - 0.5).abs() < 1e-9 && start.x.abs() < 1e-9,
+            "start {start:?}"
+        );
+        let end = scaled.point(8.0);
+        assert!(
+            (end.y - 1.5).abs() < 1e-9 && end.x.abs() < 1e-9,
+            "end {end:?}"
+        );
+    }
+
+    /// Same-parameter cross-check: every attached pcurve evaluated at edge
+    /// parameters must land on the 3D edge through the face surface. Returns
+    /// how many pcurve uses were checked.
+    fn assert_pcurves_follow_their_edges(body: &Body) -> usize {
+        let mut checked = 0usize;
+        for fi in 0..body.topo().len_faces() {
+            let face = FaceId(fi as u32);
+            let geometry = body.face(face).unwrap();
+            for lp in body.topo().face_loops(face).unwrap() {
+                for use_ in &lp.uses {
+                    let Some(_) = body.face_pcurve_for_use(face, use_.edge, use_.sense) else {
+                        continue;
+                    };
+                    let edge = body.edge(use_.edge).unwrap();
+                    if edge.degenerated {
+                        continue;
+                    }
+                    checked += 1;
+                    const STEPS: usize = 8;
+                    for k in 0..=STEPS {
+                        let t =
+                            edge.range.0 + (edge.range.1 - edge.range.0) * k as f64 / STEPS as f64;
+                        let p3 = edge.curve.point(t).unwrap();
+                        let uv = body
+                            .edge_parameter_to_uv_for_use(face, use_.edge, use_.sense, t)
+                            .unwrap();
+                        let q3 = geometry.surface.point(uv.x, uv.y).unwrap();
+                        let d = (q3 - p3).norm();
+                        assert!(
+                            d <= 1e-6,
+                            "face {fi} edge {} t {t}: uv {uv:?} -> {q3}, 3d {p3}",
+                            use_.edge.0
+                        );
+                    }
+                }
+            }
+        }
+        checked
+    }
+
+    #[test]
+    fn pcurves_follow_their_edges_across_faces() {
+        // The seam fixture with its pcurves reachable: the seam branches
+        // (magnitude-two lines), a unit-magnitude seam line, and a
+        // trimmed-circle cap all have to land on their 3D edges.
+        let rewired = CYLINDER_INCH_DEGREE_SEAM
+            .replace(
+                "#36=EDGE_CURVE('',#29,#31,#34,.T.);\n",
+                "#36=EDGE_CURVE('',#29,#31,#71,.T.);\n",
+            )
+            .replace(
+                "#37=EDGE_CURVE('',#29,#29,#26,.T.);\n",
+                "#37=EDGE_CURVE('',#29,#29,#86,.T.);\n",
+            );
+        let body = solid_body(&parse_text(&rewired), 58, &Tolerances::spike()).unwrap();
+        assert!(assert_pcurves_follow_their_edges(&body) >= 3);
+
+        let unit_line = rewired.replace("#62=VECTOR('',#61,2.);", "#62=VECTOR('',#61,1.);");
+        let body = solid_body(&parse_text(&unit_line), 58, &Tolerances::spike()).unwrap();
+        assert!(assert_pcurves_follow_their_edges(&body) >= 3);
+
+        let trimmed = rewired.replace(
+            "#84=DEFINITIONAL_REPRESENTATION('',(#83),#68);\n",
+            "#87=TRIMMED_CURVE('',#83,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(360.)),.T.,.PARAMETER.);\n#84=DEFINITIONAL_REPRESENTATION('',(#87),#68);\n",
+        );
+        let body = solid_body(&parse_text(&trimmed), 58, &Tolerances::spike()).unwrap();
+        assert!(assert_pcurves_follow_their_edges(&body) >= 3);
     }
 
     // A one-inch-radius, two-inch-tall cylinder whose plane angle unit is

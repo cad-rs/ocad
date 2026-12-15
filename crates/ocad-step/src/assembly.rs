@@ -484,8 +484,12 @@ pub(crate) fn extract_assembly(
                 description: name_of(2),
                 shape_rep: None,
             });
-        } else if simple && entity.keyword == "product_definition_formation" {
-            // (name, description, of_product).
+        } else if simple
+            && (entity.keyword == "product_definition_formation"
+                || entity.keyword == "product_definition_formation_with_specified_source")
+        {
+            // (name, description, of_product[, source]); the with-specified-
+            // source subtype (AP203/AP242) keeps the first three attributes.
             if let Ok(product) = ref_id(params.get(2)) {
                 formation_product.insert(id, product);
             }

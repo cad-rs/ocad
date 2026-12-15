@@ -1,6 +1,7 @@
 //! STEP corpus mesh scoring: tessellate imported bodies at the
 //! step-conformance tolerances and score generated/freeform parts against
-//! their exact truth and shop parts against reference meshes built at 0.001 mm.
+//! their exact truth and shop/NIST parts against reference meshes built at
+//! 0.001 mm.
 //!
 //! Invocation:
 //!   cargo xtask step-corpus mesh [--dir DIR] [--out FILE] [--filter TEXT]
@@ -137,6 +138,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut failed = 0usize;
     let mut no_truth = 0usize;
     let mut reference_errors = 0usize;
+    let mut no_brep = 0usize;
     for part in &parts {
         if let Some(filter) = &opts.filter {
             if !part.rel.contains(filter.as_str()) {
@@ -172,7 +174,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             None => None,
         };
-        let want_reference = truth.is_none() && part.kind == "shop" && !opts.skip_reference;
+        let has_geometry = match &bodies {
+            Ok(world) => !world.is_empty(),
+            Err(_) => false,
+        };
+        let want_reference = truth.is_none()
+            && matches!(part.kind.as_str(), "shop" | "nist")
+            && !opts.skip_reference
+            && has_geometry;
         let mut ref_error: Option<String> = None;
         let ref_mesh = if want_reference {
             eprintln!("  reference mesh: {}", part.rel);
@@ -240,6 +249,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     let reached =
                         vertices_reached(&combined.topo_vertices, &combined.vertices, tol);
                     row.vertices_reached = reached;
+                    if row.faces_file == 0 && row.faces_mesh == 0 && combined.errors.is_empty() {
+                        row.status = "no_brep".into();
+                        no_brep += 1;
+                        rows.push(row);
+                        continue;
+                    }
                     if let Some(root) = &opts.write_meshes {
                         write_step_bin(root, tol, &part.rel, &combined)?;
                     }
@@ -299,7 +314,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         String::new()
     };
     println!(
-        "step-corpus mesh: parts={} rows={} scored={} passed={} failed={} no_truth={}{reference_note} tolerances={tolerances}",
+        "step-corpus mesh: parts={} rows={} scored={} passed={} failed={} no_truth={} no_brep={no_brep}{reference_note} tolerances={tolerances}",
         parts.len(),
         rows.len(),
         scored,
@@ -323,6 +338,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
             );
         } else if row.status == "build_error" || row.status == "reference_error" {
             println!("  {} @ {}: {}", row.part, row.tolerance, row.detail);
+        } else if row.status == "no_brep" {
+            println!(
+                "  {} @ {}: no B-rep geometry to mesh",
+                row.part, row.tolerance
+            );
         }
     }
     println!("wrote {}", out_path.display());
