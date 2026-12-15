@@ -243,6 +243,53 @@ fn classify_edge(body: &Body, edge_id: EdgeId, uses: &[FaceId]) -> EdgeClass {
 /// body is still meshed. Fatal parameter or topology errors return `Err`.
 pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyMesh, TessError> {
     validate(params)?;
+    let edge_count = body.topo().len_edges();
+    let mut edge_parameters: Vec<Vec<f64>> = Vec::with_capacity(edge_count);
+    for i in 0..edge_count {
+        let edge_id = EdgeId(i as u32);
+        let geometry = body.edge(edge_id).map_err(|_| TessError::Missing)?;
+        if geometry.degenerated {
+            edge_parameters.push(Vec::new());
+        } else {
+            edge_parameters.push(edge::sample_parameters(
+                &geometry.curve,
+                geometry.range,
+                params,
+            )?);
+        }
+    }
+    for _ in 0..8 {
+        let (mesh, requested) = tessellate_pass(body, params, &edge_parameters)?;
+        let mut added = false;
+        for (edge, t) in requested {
+            let Some(ts) = edge_parameters.get_mut(edge) else {
+                continue;
+            };
+            if ts.is_empty() {
+                continue;
+            }
+            let close = |x: f64| (x - t).abs() <= 1e-12 * (1.0 + x.abs() + t.abs());
+            if !ts.iter().any(|&x| close(x)) {
+                ts.push(t);
+                added = true;
+            }
+        }
+        if !added {
+            return Ok(mesh);
+        }
+        for ts in &mut edge_parameters {
+            ts.sort_by(f64::total_cmp);
+        }
+    }
+    let (mesh, _) = tessellate_pass(body, params, &edge_parameters)?;
+    Ok(mesh)
+}
+
+fn tessellate_pass(
+    body: &Body,
+    params: &TessellationParams,
+    edge_parameters: &[Vec<f64>],
+) -> Result<(BodyMesh, Vec<(usize, f64)>), TessError> {
     let vertex_count = body.topo().len_vertices();
     let mut pool = VertexPool::new();
     let mut vertex_gids = Vec::with_capacity(vertex_count);
@@ -297,7 +344,7 @@ pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyM
             });
             continue;
         }
-        let ts = edge::sample_parameters(&geometry.curve, geometry.range, params)?;
+        let ts = edge_parameters.get(i).cloned().ok_or(TessError::Missing)?;
         let n = ts.len();
         let mut gids = Vec::with_capacity(n);
         for (k, &t) in ts.iter().enumerate() {
@@ -335,12 +382,28 @@ pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyM
         edges,
         ..BodyMesh::default()
     };
+    let mut requested: Vec<(usize, f64)> = Vec::new();
     for fi in 0..face_count {
         let face_id = FaceId(fi as u32);
         let start = mesh.triangles.len();
         let outcome = face::mesh_face(body, face_id, &edge_samples, &mut pool, params);
         match outcome {
             Ok(result) => {
+                for node in &result.nodes {
+                    let Some((edge, t)) = node.source else {
+                        continue;
+                    };
+                    let Some(ts) = edge_samples.get(edge as usize) else {
+                        continue;
+                    };
+                    let known = ts
+                        .parameters
+                        .iter()
+                        .any(|&x| (x - t).abs() <= 1e-12 * (1.0 + x.abs() + t.abs()));
+                    if !known && ts.parameters.len() >= 2 {
+                        requested.push((edge as usize, t));
+                    }
+                }
                 let geometry = body.face(face_id).map_err(|_| TessError::Missing)?;
                 let eval = SurfaceEval::new(&geometry.surface);
                 let sense = geometry.sense;
@@ -360,7 +423,7 @@ pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyM
                         if len > 1e-30 {
                             geom / len
                         } else {
-                            nalgebra::Vector3::new(0.0, 0.0, 1.0)
+                            Vector3::new(0.0, 0.0, 1.0)
                         }
                     };
                     let mut corner = [[0.0f64; 3]; 3];
@@ -404,7 +467,7 @@ pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyM
         });
     }
     mesh.vertices = pool.points.into_iter().map(to_array).collect();
-    Ok(mesh)
+    Ok((mesh, requested))
 }
 
 #[cfg(test)]

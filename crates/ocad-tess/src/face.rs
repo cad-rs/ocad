@@ -984,6 +984,10 @@ fn uncross_loop(
                 if e0 == e1 && (t0 - t1).abs() > 1e-14 {
                     let tm = 0.5 * (t0 + t1);
                     let geometry = body.edge(EdgeId(e0)).map_err(|_| TessError::Missing)?;
+                    let within = geometry.tolerance.max(1e-7);
+                    if (node.pos - next.pos).norm() <= within {
+                        continue;
+                    }
                     let pos = geometry
                         .curve
                         .point(tm)
