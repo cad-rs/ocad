@@ -792,10 +792,65 @@ pub(crate) fn mesh_face(
         boundaries.push(Boundary { nodes });
     }
     if !winding.is_empty() {
-        if !boundaries.is_empty() {
-            debug_line("winding+regular mix rejected");
-            return Err(TessError::UnsupportedSurface);
-        }
+        if winding.len() == 1 && boundaries.len() == 1 && poles.is_empty() {
+            // A band with holes (the reference's one-sheet rule, part
+            // three): the winding loop spans one whole period, so its bbox
+            // is the band rectangle; the hole joins it on the same sheet.
+            let loop_nodes = &winding[0].nodes;
+            let tau = std::f64::consts::TAU;
+            let u_lo = loop_nodes
+                .iter()
+                .map(|n| n.uv.x)
+                .fold(f64::INFINITY, f64::min);
+            let v_lo = loop_nodes
+                .iter()
+                .map(|n| n.uv.y)
+                .fold(f64::INFINITY, f64::min);
+            let v_hi = loop_nodes
+                .iter()
+                .map(|n| n.uv.y)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let hole = &mut boundaries[0];
+            let h_lo = hole
+                .nodes
+                .iter()
+                .map(|n| n.uv.x)
+                .fold(f64::INFINITY, f64::min);
+            let shift = ((u_lo - h_lo) / tau).round() * tau;
+            for n in hole.nodes.iter_mut() {
+                n.uv.x += shift;
+            }
+            let corners = [
+                Vector2::new(u_lo, v_lo),
+                Vector2::new(u_lo + tau, v_lo),
+                Vector2::new(u_lo + tau, v_hi),
+                Vector2::new(u_lo, v_hi),
+            ];
+            let mut nodes = Vec::new();
+            for i in 0..4 {
+                let start = corners[i];
+                let end = corners[(i + 1) % 4];
+                let sampled = sample_uv_segment(&eval, start, end, params)?;
+                let count = sampled.len();
+                for (k, uv) in sampled.into_iter().enumerate() {
+                    if i > 0 && k == 0 {
+                        continue;
+                    }
+                    if i == 3 && k == count - 1 {
+                        continue;
+                    }
+                    let pos = eval.point(uv.x, uv.y)?;
+                    nodes.push(FaceNode {
+                        uv,
+                        gid: pool.add(pos),
+                        pos,
+                        source: None,
+                        normal: None,
+                    });
+                }
+            }
+            boundaries.push(Boundary { nodes });
+        } else if boundaries.is_empty() {
         let boundary = if winding.len() == 1 {
             build_cap_boundary(
                 &winding[0],
@@ -819,6 +874,10 @@ pub(crate) fn mesh_face(
             return Err(TessError::UnsupportedSurface);
         };
         boundaries.push(Boundary { nodes: boundary });
+        } else {
+            debug_line("winding+regular mix rejected");
+            return Err(TessError::UnsupportedSurface);
+        }
     }
     let mut loops: Vec<Vec<FaceNode>> = boundaries.into_iter().map(|b| b.nodes).collect();
     {
