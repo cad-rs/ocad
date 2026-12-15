@@ -1223,6 +1223,37 @@ mod tests {
         area
     }
 
+    /// Asserts the hole of a wall band fixture is actually cut: no triangle
+    /// centroid deep inside the hole's angular/z rectangle. The 2% area
+    /// tolerance cannot see a filled hole on its own. `flip_y` mirrors the
+    /// cylinder frame, so the parameter angle reads -atan2(y, x) there.
+    fn assert_hole_cut(
+        mesh: &BodyMesh,
+        face: ocad_topo::FaceId,
+        flip_y: bool,
+        hole: (f64, f64, f64, f64),
+    ) {
+        let tau = std::f64::consts::TAU;
+        let (u0, v0, du, dv) = hole;
+        let entry = mesh.faces.iter().find(|f| f.face == face).unwrap();
+        for tri in &mesh.triangles[entry.start..entry.start + entry.count] {
+            let c: [f64; 3] = [0usize, 1, 2].map(|k| {
+                [0usize, 1, 2]
+                    .iter()
+                    .map(|&i| mesh.vertices[tri[i] as usize][k])
+                    .sum::<f64>()
+                    / 3.0
+            });
+            let ang = c[1].atan2(c[0]) * if flip_y { -1.0 } else { 1.0 };
+            let d = (ang - u0 + std::f64::consts::PI).rem_euclid(tau) - std::f64::consts::PI;
+            assert!(
+                d.abs() > du * 0.5 || (c[2] - v0).abs() > dv * 0.5,
+                "hole filled: centroid at angle {ang} z {} in hole {hole:?}",
+                c[2]
+            );
+        }
+    }
+
     #[test]
     fn sphere_cap_winding_loop_meshes_to_the_cap_area() {
         let mut b = BodyBuilder::new();
@@ -2299,6 +2330,9 @@ mod tests {
             (area - exact).abs() / exact < 0.02,
             "area {area} exact {exact}"
         );
+        if let Some(hole) = hole {
+            assert_hole_cut(&mesh, face, flip_y, hole);
+        }
     }
 
     #[test]
@@ -2383,6 +2417,33 @@ mod tests {
             0.0,
             true,
             Some((std::f64::consts::PI, 5.0, 0.4, 2.0)),
+        );
+    }
+
+    #[test]
+    fn interior_hole_stays_inside_the_band_window() {
+        // The stc_10 drilled wall: the hole sits at 3*pi/2 while the band's
+        // window starts at 0. Shifting the hole by whole periods toward the
+        // window's start puts it outside the window, where nothing bounds
+        // its orientation and the fill covers the physical bore; the hole
+        // must stay where it fits.
+        assert_band_pair_meshes(
+            false,
+            0.0,
+            0.0,
+            false,
+            Some((3.0 * std::f64::consts::FRAC_PI_2, 5.0, 0.4, 2.0)),
+        );
+    }
+
+    #[test]
+    fn interior_hole_stays_inside_the_band_window_mirrored() {
+        assert_band_pair_meshes(
+            true,
+            0.0,
+            0.0,
+            false,
+            Some((3.0 * std::f64::consts::FRAC_PI_2, 5.0, 0.4, 2.0)),
         );
     }
 

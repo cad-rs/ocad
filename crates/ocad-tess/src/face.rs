@@ -497,6 +497,25 @@ pub(crate) fn walk_face_loops(
     let geometry = body.face(face).map_err(|_| TessError::Missing)?;
     let eval = SurfaceEval::new(&geometry.surface);
     let topo_loops = body.topo().face_loops(face).ok_or(TessError::Missing)?;
+    face_debug(
+        face,
+        &format!(
+            "walk loops={} uses={:?} surface={}",
+            topo_loops.len(),
+            topo_loops.iter().map(|l| l.uses.len()).collect::<Vec<_>>(),
+            match &geometry.surface {
+                Surface::Plane(_) => "plane",
+                Surface::Cylinder(_) => "cylinder",
+                Surface::Cone(_) => "cone",
+                Surface::Sphere(_) => "sphere",
+                Surface::Torus(_) => "torus",
+                Surface::Extrusion(_) => "extrusion",
+                Surface::Spline(_) => "spline",
+                Surface::Revolution(_) => "revolution",
+                Surface::Offset(_) => "offset",
+            },
+        ),
+    );
     let (u_period, v_period) = eval.periods();
     let mut loops: Vec<Vec<FaceNode>> = Vec::new();
     let mut poles: Vec<(u32, Point3<f64>)> = Vec::new();
@@ -665,6 +684,26 @@ pub(crate) fn mesh_face(
         let closed = uv_close(first, last);
         if closed {
             nodes.pop();
+            let lo = nodes
+                .iter()
+                .fold(Vector2::new(f64::INFINITY, f64::INFINITY), |a, n| {
+                    Vector2::new(a.x.min(n.uv.x), a.y.min(n.uv.y))
+                });
+            let hi = nodes.iter().fold(
+                Vector2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+                |a, n| Vector2::new(a.x.max(n.uv.x), a.y.max(n.uv.y)),
+            );
+            face_debug(
+                face,
+                &format!(
+                    "closed loop nodes={} uv x[{:.4},{:.4}] y[{:.4},{:.4}]",
+                    nodes.len(),
+                    lo.x,
+                    hi.x,
+                    lo.y,
+                    hi.y
+                ),
+            );
         }
         let closes = closed;
         let mut w_u = 0i64;
@@ -864,15 +903,7 @@ pub(crate) fn mesh_face(
             let u_lo = band.iter().map(|n| n.uv.x).fold(f64::INFINITY, f64::min);
             let period = u_period.ok_or(TessError::UnsupportedSurface)?;
             for hole in &mut boundaries {
-                let h_lo = hole
-                    .nodes
-                    .iter()
-                    .map(|n| n.uv.x)
-                    .fold(f64::INFINITY, f64::min);
-                let shift = ((u_lo - h_lo) / period).round() * period;
-                for n in hole.nodes.iter_mut() {
-                    n.uv.x += shift;
-                }
+                shift_loop_into_window(&mut hole.nodes, u_lo, u_lo + period, period);
             }
             boundaries.push(Boundary { nodes: band });
         } else if boundaries.is_empty() {
@@ -905,6 +936,36 @@ pub(crate) fn mesh_face(
         }
     }
     let mut loops: Vec<Vec<FaceNode>> = boundaries.into_iter().map(|b| b.nodes).collect();
+    // Hole loops walk in their own period images; on a u-periodic surface a
+    // hole may sit a whole period away from the loop that bounds it, where
+    // the triangulation sees no containment and the fill covers the physical
+    // opening. Shift every smaller loop wholly inside the outermost loop's
+    // window so the classification sees the nesting it must cut by. Whole
+    // periods are the same physical sheet, so nothing moves in space.
+    if let Some(period) = u_period {
+        if loops.len() > 1 {
+            let areas: Vec<f64> = loops.iter().map(|l| polygon_signed_area(l).abs()).collect();
+            let outer = areas
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i)
+                .ok_or(TessError::Triangulation)?;
+            let u_lo = loops[outer]
+                .iter()
+                .map(|n| n.uv.x)
+                .fold(f64::INFINITY, f64::min);
+            let u_hi = loops[outer]
+                .iter()
+                .map(|n| n.uv.x)
+                .fold(f64::NEG_INFINITY, f64::max);
+            for (k, loop_nodes) in loops.iter_mut().enumerate() {
+                if k != outer {
+                    shift_loop_into_window(loop_nodes, u_lo, u_hi, period);
+                }
+            }
+        }
+    }
     {
         let mut work = std::mem::take(&mut loops);
         let mut splits_left = 64usize;
@@ -923,6 +984,32 @@ pub(crate) fn mesh_face(
         }
     }
     orient_regular_loops(&mut loops);
+    for loop_nodes in &loops {
+        face_debug(
+            face,
+            &format!(
+                "cdt loop nodes={} area={:.4} x[{:.4},{:.4}] y[{:.4},{:.4}]",
+                loop_nodes.len(),
+                polygon_signed_area(loop_nodes),
+                loop_nodes
+                    .iter()
+                    .map(|n| n.uv.x)
+                    .fold(f64::INFINITY, f64::min),
+                loop_nodes
+                    .iter()
+                    .map(|n| n.uv.x)
+                    .fold(f64::NEG_INFINITY, f64::max),
+                loop_nodes
+                    .iter()
+                    .map(|n| n.uv.y)
+                    .fold(f64::INFINITY, f64::min),
+                loop_nodes
+                    .iter()
+                    .map(|n| n.uv.y)
+                    .fold(f64::NEG_INFINITY, f64::max)
+            ),
+        );
+    }
     let boundaries: Vec<Boundary> = loops.into_iter().map(|nodes| Boundary { nodes }).collect();
     // Parameter-space scale for the constrained triangulation.
     let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
@@ -1627,53 +1714,34 @@ fn build_band_boundary(
     } else if v_up_raw <= v_low {
         return Err(TessError::Triangulation);
     }
-    // Align the upper path into the lower path's period window. Each sample
-    // moves by whole periods onto its window image: a winding loop's samples
-    // cover the window exactly once, so a pair whose walks start apart — or
-    // whose upper path steps across v levels at the surface's profile seam —
-    // still lands on one sheet. The imaged path then wraps once where it
-    // crosses the window edge; re-rooting there leaves one continuous run
-    // from the window's right edge to its left, with the loop's closing
-    // point (once per side of the wrap) kept once.
-    let u_l = lower_path[0].uv.x;
-    for n in &mut upper_path {
-        let q = (n.uv.x - u_l) / pu;
-        let k = if (q - q.round()).abs() < 1e-6 {
-            q.round() as i64
-        } else {
-            q.floor() as i64
-        };
-        n.uv.x -= k as f64 * pu;
-    }
-    if let Some(i) = upper_path
-        .windows(2)
-        .position(|w| (w[1].uv.x - w[0].uv.x).abs() > 0.5 * pu)
-    {
-        let mut rerolled = upper_path[i + 1..].to_vec();
-        rerolled.extend_from_slice(&upper_path[..=i]);
-        upper_path = rerolled;
-        let j = upper_path.len() - i - 2;
-        if upper_path[j].gid == upper_path[j + 1].gid
-            && uv_close(upper_path[j].uv, upper_path[j + 1].uv)
-        {
-            upper_path.remove(j + 1);
-        }
-    }
-    if upper_path[0].uv.x > upper_path[upper_path.len() - 1].uv.x {
-        upper_path.reverse();
-    }
-    let seam_start = Vector2::new(u_l, v_low);
-    let seam_end = Vector2::new(upper_path[0].uv.x, upper_path[0].uv.y);
+    // The reference's seamed band: the two whole-period rings merge into one
+    // continuous ring on a seam meridian — lower full turn, seam up, upper
+    // full turn, seam down, winding sum zero. Both rings lift in walk order
+    // (each u step rounds to its whole-period image, so a ring that steps
+    // across v keeps its step wherever the seam falls); moving samples onto
+    // window images one by one instead scrambles whatever ring feature sits
+    // at the window edge and cuts the wall corner there. The seam runs on
+    // the lower walk's own start meridian — a real boundary point — with the
+    // upper ring anchored on it by rotation, or by cutting a new vertex
+    // where it crosses the meridian.
+    let lower = lift_chain(&lower_path, pu);
+    let upper = {
+        let lifted = lift_chain(&upper_path, pu);
+        anchor_ring_at_seam(lifted, lower[0].uv.x, pu, eval, pool)?
+    };
+    let u_s = lower[0].uv.x;
+    let seam_start = Vector2::new(u_s, lower[0].uv.y);
+    let seam_end = Vector2::new(u_s, upper[0].uv.y);
     let seam_uvs = sample_uv_segment(eval, seam_start, seam_end, params)?;
     let mut seam_gids = Vec::with_capacity(seam_uvs.len());
     let mut seam_pos = Vec::with_capacity(seam_uvs.len());
     for (i, uv) in seam_uvs.iter().enumerate() {
         if i == 0 {
-            seam_gids.push(lower_path[0].gid);
-            seam_pos.push(lower_path[0].pos);
+            seam_gids.push(lower[0].gid);
+            seam_pos.push(lower[0].pos);
         } else if i == seam_uvs.len() - 1 {
-            seam_gids.push(upper_path[0].gid);
-            seam_pos.push(upper_path[0].pos);
+            seam_gids.push(upper[0].gid);
+            seam_pos.push(upper[0].pos);
         } else {
             let pos = eval.point(uv.x, uv.y)?;
             seam_gids.push(pool.add(pos));
@@ -1681,17 +1749,16 @@ fn build_band_boundary(
         }
     }
     let mut out = Vec::new();
-    // Bottom path, from u_l to u_l + pu.
-    out.extend(lower_path.iter().cloned());
+    // Lower ring, one full turn from the seam to its period image.
+    out.extend(lower);
     // Right seam (the left seam shifted by one period in u). Its top corner
-    // is the left corner's point one period over: the same physical point,
-    // so the corner keeps its true position however the imaging placed the
-    // samples.
+    // is the anchor's period image: the same physical point, so the corner
+    // keeps its true position.
     for i in 1..seam_uvs.len() {
         let uv = Vector2::new(seam_uvs[i].x + pu, seam_uvs[i].y);
         let last = i + 1 == seam_uvs.len();
         let (gid, pos) = if last {
-            (upper_path[0].gid, upper_path[0].pos)
+            (upper[0].gid, upper[0].pos)
         } else {
             (seam_gids[i], seam_pos[i])
         };
@@ -1703,13 +1770,12 @@ fn build_band_boundary(
             normal: None,
         });
     }
-    // Upper path reversed: skip its last point already placed by the right seam.
-    if upper_path.len() >= 2 {
-        for node in upper_path.iter().rev().skip(1) {
-            out.push(node.clone());
-        }
+    // Upper ring walked back from its period image to the seam; its last
+    // point is already placed by the right seam.
+    for node in upper.iter().rev().skip(1) {
+        out.push(node.clone());
     }
-    // Left seam descending between the upper start and the lower start.
+    // Left seam descending to the lower ring's start, which closes the ring.
     for i in (1..seam_uvs.len() - 1).rev() {
         out.push(FaceNode {
             uv: seam_uvs[i],
@@ -1721,6 +1787,127 @@ fn build_band_boundary(
     }
     if polygon_signed_area(&out) < 0.0 {
         out.reverse();
+    }
+    Ok(out)
+}
+
+/// Lifts a walked winding loop into one continuous chain: consecutive
+/// samples sit close on the surface, so each u step rounds to its true
+/// whole-period image. The lifted chain rises exactly one period from its
+/// first to its last sample.
+fn lift_chain(path: &[FaceNode], pu: f64) -> Vec<FaceNode> {
+    let mut out = Vec::with_capacity(path.len());
+    let mut u = path[0].uv.x;
+    out.push(path[0].clone());
+    for node in &path[1..] {
+        let raw = node.uv.x - u;
+        u += raw - pu * (raw / pu).round();
+        let mut lifted = node.clone();
+        lifted.uv.x = u;
+        out.push(lifted);
+    }
+    out
+}
+
+/// Shifts a loop by whole periods so it sits wholly inside the window
+/// `[u_lo, u_hi]`: the smallest placement whose left end clears the window's
+/// left edge (the reference ceils the span after the seam and refuses a hole
+/// that crosses it). A loop that fits no placement — it wraps the seam
+/// physically — falls back to the center-aligned shift; a seam clear of
+/// holes is a recorded follow-up.
+fn shift_loop_into_window(loop_nodes: &mut [FaceNode], u_lo: f64, u_hi: f64, period: f64) {
+    let h_lo = loop_nodes
+        .iter()
+        .map(|n| n.uv.x)
+        .fold(f64::INFINITY, f64::min);
+    let h_hi = loop_nodes
+        .iter()
+        .map(|n| n.uv.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let h_mid = (h_lo + h_hi) / 2.0;
+    let base = ((u_lo - h_lo) / period).ceil() * period;
+    let shift = if h_hi + base <= u_hi {
+        base
+    } else {
+        ((u_lo - h_mid) / period).round() * period
+    };
+    for n in loop_nodes.iter_mut() {
+        n.uv.x += shift;
+    }
+}
+
+/// Rotates a lifted ring (one whole period, rising) to start on the seam
+/// meridian `u_s`, so the merged band's seam corners sit on both rings. A
+/// sample already on the meridian anchors the ring; otherwise a new vertex
+/// is cut where the ring crosses the meridian — the reference's split-edge
+/// fallback. Either way the anchor ends up at exactly `u_s`, one whole
+/// period image of its true position.
+fn anchor_ring_at_seam(
+    ring: Vec<FaceNode>,
+    u_s: f64,
+    pu: f64,
+    eval: &SurfaceEval<'_>,
+    pool: &mut VertexPool,
+) -> Result<Vec<FaceNode>, TessError> {
+    let meridian_gap = |u: f64| {
+        let q = (u - u_s) / pu;
+        let frac = q - q.floor();
+        frac.min(1.0 - frac) * pu
+    };
+    let nearest = |ring: &[FaceNode]| {
+        (0..ring.len())
+            .map(|i| (i, meridian_gap(ring[i].uv.x)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .ok_or(TessError::Triangulation)
+    };
+    let (_, gap) = nearest(&ring)?;
+    let ring = if gap <= 1e-5 * (1.0 + u_s.abs()) {
+        ring
+    } else {
+        // The meridian's image inside the ring's one-period span falls
+        // strictly between two samples (a sample on it would have anchored).
+        // If it reaches past the closure's end sample within the walk's
+        // endpoint drift, the closure sample anchors instead.
+        let c0 = ring[0].uv.x;
+        let q = (u_s - c0) / pu;
+        let u_cut = c0 + (q - q.floor()) * pu;
+        match (1..ring.len()).find(|&i| ring[i].uv.x > u_cut) {
+            Some(span) => {
+                let a = &ring[span - 1];
+                let b = &ring[span];
+                let t = (u_cut - a.uv.x) / (b.uv.x - a.uv.x);
+                let v = a.uv.y + (b.uv.y - a.uv.y) * t;
+                let pos = eval.point(u_cut, v)?;
+                let mut cut = ring;
+                cut.splice(
+                    span..span,
+                    [FaceNode {
+                        uv: Vector2::new(u_cut, v),
+                        gid: pool.add(pos),
+                        pos,
+                        source: None,
+                        normal: None,
+                    }],
+                );
+                cut
+            }
+            None => ring,
+        }
+    };
+    let (k, _) = nearest(&ring)?;
+    let mut doubled = Vec::with_capacity(2 * ring.len());
+    doubled.extend(ring.iter().cloned());
+    doubled.extend(ring.iter().map(|n| {
+        let mut im = n.clone();
+        im.uv.x += pu;
+        im
+    }));
+    let mut out = doubled[k..k + ring.len()].to_vec();
+    let shift = u_s - out[0].uv.x;
+    if shift != 0.0 {
+        for n in &mut out {
+            n.uv.x += shift;
+        }
     }
     Ok(out)
 }
