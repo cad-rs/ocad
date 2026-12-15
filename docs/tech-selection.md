@@ -3234,3 +3234,26 @@ layers / workspace tests / geometry) 已逐项验证通过。
 ocad-draw lib 133 全绿；本片 crate all-targets clippy 通过；全扫 tally
 如上。共享工作树中其他会话未跟踪/未提交的 ocad-step examples 与
 ocad-tess 文件未触碰，也未纳入本片。
+
+## 47. Census: QA 平面方程命令 OCC20766 (2026-12-15, intss 延续片 I14)
+
+**本片定位**: 清掉 census `OCC20766` 1 案 (bug20766)，其余不变。
+
+**参考出处 (出处只记本节)**: `QABugs_11.cxx` L4640-4665 `OCC20766`:
+`OCC20766 plane a b c d` 创建方程 `a x + b y + c z + d = 0` 的
+`Geom_Plane` 并存入 DrawTrSurf (参数个数 6，含命令名；退化法向见
+`Geom_Plane` 构造约束)。
+
+**落地**: `surfaces::occ20766_plane` 解析 `a,b,c,d`，法向归一化为 `n`、
+原点 `-d*n/|n|²`、`x_dir = default_plane_x_dir(n)`、`y_dir = n × x_dir`，
+经 `Plane::try_new` 存入 Session；registry 注册 `OCC20766` 名字；
+单测 `occ20766_builds_the_equation_plane` (方程 `x=3522.43`) 钉住。
+bug20766 的 plane/cone apex 构造后 `intersect result plane c` 不再出错，
+球面/锥面行为未改。
+
+**语料**: 单案 bug20766 从 skip→pass；全扫复查
+`76 passed, 30 failed, 105 skipped (command=18, data=87)` →
+**77 passed, 30 failed, 104 skipped (command=17, data=87)**，无回归；
+census 清掉 OCC20766 1 项，失败数不变 (skip→pass 不改变未通过案数)。
+ocad-draw lib 134 例全绿；clippy 本 crate all-targets 通过。
+

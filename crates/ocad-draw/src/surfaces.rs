@@ -305,6 +305,37 @@ pub fn plane(session: &mut Session, args: &[String]) -> Result<String, String> {
     Ok(String::new())
 }
 
+/// QA command `OCC20766 plane A B C D`: stores the plane `A x + B y + C z + D = 0`
+/// (the reference QA command's plane-equation constructor).
+pub fn occ20766_plane(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 5 {
+        return Err("Usage : OCC20766 plane a b c d\n".to_string());
+    }
+    let a = crate::session::real(session, &args[1])?;
+    let b = crate::session::real(session, &args[2])?;
+    let c = crate::session::real(session, &args[3])?;
+    let d = crate::session::real(session, &args[4])?;
+    let normal = nalgebra::Vector3::new(a, b, c);
+    let norm2 = normal.norm_squared();
+    if !norm2.is_finite() || norm2 <= 1.0e-24 {
+        return Err("OCC20766: degenerate plane coefficients".to_string());
+    }
+    let n = normal / norm2.sqrt();
+    let origin = -normal * (d / norm2);
+    let x_dir = ocad_geom::default_plane_x_dir(n);
+    let y_dir = n.cross(&x_dir);
+    let plane = ocad_geom::Plane::try_new(origin.into(), x_dir, y_dir)
+        .map_err(|e| format!("OCC20766 plane: {e}"))?;
+    session.set_surface(
+        &args[0],
+        CarrierSurface {
+            surface: Surface::Plane(plane),
+            window: None,
+        },
+    );
+    Ok(String::new())
+}
+
 /// The analytic-surface constructor family (`cylinder`, `sphere`,
 /// `cone`, `torus`): the reference registers the bare names on its one
 /// `anasurface` handler — the `plane` frame ladder decides where the
@@ -775,5 +806,22 @@ mod tests {
         assert_eq!(c.axis(), nalgebra::Vector3::new(0.0, 1.0, 0.0));
         assert_eq!(c.x_dir(), nalgebra::Vector3::new(0.0, 0.0, 1.0));
         assert_eq!(c.y_dir(), nalgebra::Vector3::new(1.0, 0.0, 0.0));
+    }
+    /// The QA plane command stores the plane `x = 3522.43` from its
+    /// equation coefficients `1 0 0 3522.43`.
+    #[test]
+    fn occ20766_builds_the_equation_plane() {
+        let mut s = Session::new();
+        let args: Vec<String> = ["plane", "1", "0", "0", "3522.43"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        occ20766_plane(&mut s, &args).unwrap();
+        let carrier = s.surface("plane").unwrap();
+        let Surface::Plane(p) = carrier.surface else {
+            panic!("expected a plane");
+        };
+        assert!((p.origin().x + 3522.43).abs() < 1.0e-9);
+        assert!((p.normal().x - 1.0).abs() < 1.0e-12);
     }
 }

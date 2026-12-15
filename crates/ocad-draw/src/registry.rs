@@ -841,6 +841,11 @@ impl Registry {
                     handler: shapes::extsurf,
                 },
                 Command {
+                    name: "OCC20766",
+                    bind: None,
+                    handler: surfaces::occ20766_plane,
+                },
+                Command {
                     name: "clpoles",
                     bind: None,
                     handler: shapes::noop,
