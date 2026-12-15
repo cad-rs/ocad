@@ -24,11 +24,11 @@ pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRe
 pub use brep::{BrepError, shell_body, shell_model_body, solid_body};
 pub use error::StepError;
 pub use geom::{
-    AxisFrame, AxisFrame2, BoundRecord, DefinitionalRepresentationRecord, EdgeCurveRecord,
-    FaceRecord, GeometryMapper, LoopRecord, MappedCurve, MappedDirection, MappedFile, MappedModel,
-    MappedPoint, MappedSurface, MappedVector, OrientedEdgeRecord, OrientedShellRecord,
-    PcurveRecord, ShellModelRecord, ShellRecord, SolidRecord, SurfaceCurveRecord, VertexLoopRecord,
-    VertexPointRecord,
+    Axis1Frame, AxisFrame, AxisFrame2, BoundRecord, DefinitionalRepresentationRecord,
+    EdgeCurveRecord, FaceRecord, GeometryMapper, LoopRecord, MappedCurve, MappedDirection,
+    MappedFile, MappedModel, MappedPoint, MappedSurface, MappedVector, OrientedEdgeRecord,
+    OrientedShellRecord, PcurveRecord, ShellModelRecord, ShellRecord, SolidRecord,
+    SurfaceCurveRecord, VertexLoopRecord, VertexPointRecord,
 };
 pub use lexer::{Lexer, Token};
 pub use parser::{Driver, Entity, EntitySink, Param};

@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 
 use nalgebra::Point3;
-use ocad_brep::{Body, Curve3, EdgeGeometry, Surface};
+use ocad_brep::{Body, Curve3, EdgeGeometry, ExtrusionSurface, RevolutionSurface, Surface};
 use ocad_build::BodyBuilder;
 use ocad_geom::BSplineCurve;
 use ocad_math::Tolerances;
@@ -313,6 +313,15 @@ fn add_edge_with_gap(
     })
 }
 
+fn mapped_curve_to_curve3(curve: &MappedCurve) -> Option<Curve3> {
+    match curve {
+        MappedCurve::Line(line, _) => Some(Curve3::Line(line.clone())),
+        MappedCurve::Circle(circle) => Some(Curve3::Circle(circle.clone())),
+        MappedCurve::Ellipse(ellipse) => Some(Curve3::Ellipse(ellipse.clone())),
+        MappedCurve::Spline(spline) => Some(Curve3::Spline(spline.clone())),
+    }
+}
+
 /// A shell reference resolved through any oriented-shell wrappers.
 #[derive(Debug, Clone, Copy)]
 struct ResolvedShell {
@@ -488,6 +497,33 @@ fn build_shells_body(
             Some(MappedSurface::Sphere(s)) => Surface::Sphere(s.clone()),
             Some(MappedSurface::Torus(s)) => Surface::Torus(s.clone()),
             Some(MappedSurface::Spline(s)) => Surface::Spline(s.clone()),
+            Some(MappedSurface::Revolution { basis, axis }) => {
+                let basis_curve = file
+                    .model
+                    .curve(*basis)
+                    .and_then(mapped_curve_to_curve3)
+                    .ok_or(BrepError::Unmapped("surface basis curve"))?;
+                let surface = RevolutionSurface::try_new(basis_curve, axis.origin, axis.dir)
+                    .map_err(|_| BrepError::Rejected {
+                        entity: "surface",
+                        reason: "revolution surface did not validate".into(),
+                    })?;
+                Surface::Revolution(surface)
+            }
+            Some(MappedSurface::Extrusion { basis, direction }) => {
+                let basis_curve = file
+                    .model
+                    .curve(*basis)
+                    .and_then(mapped_curve_to_curve3)
+                    .ok_or(BrepError::Unmapped("surface basis curve"))?;
+                let surface = ExtrusionSurface::try_new(basis_curve, *direction).map_err(|_| {
+                    BrepError::Rejected {
+                        entity: "surface",
+                        reason: "extrusion surface did not validate".into(),
+                    }
+                })?;
+                Surface::Extrusion(surface)
+            }
             None => return Err(BrepError::Unmapped("face surface")),
         };
         let mut loops = Vec::new();
@@ -832,6 +868,46 @@ ENDSEC;\nEND-ISO-10303-21;\n",
 #39=SHELL_BASED_SURFACE_MODEL('',(#37));\n\
 #40=BREP_WITH_VOIDS('',#36,(#37));\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn revolution_and_extrusion_surfaces_bind_to_bodies() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=VECTOR('',#3,1.);\n\
+#5=LINE('',#1,#4);\n\
+#6=AXIS1_PLACEMENT('',#1,#2);\n\
+#7=SURFACE_OF_REVOLUTION('',#5,#6);\n\
+#8=ADVANCED_FACE('',(),#7,.T.);\n\
+#9=CLOSED_SHELL('',(#8));\n\
+#10=MANIFOLD_SOLID_BREP('',#9);\n\
+#11=VECTOR('',#2,1.);\n\
+#12=SURFACE_OF_LINEAR_EXTRUSION('',#5,#11);\n\
+#13=ADVANCED_FACE('',(),#12,.T.);\n\
+#14=CLOSED_SHELL('',(#13));\n\
+#15=MANIFOLD_SOLID_BREP('',#14);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let revolved = solid_body(&file, 10, &Tolerances::spike()).unwrap();
+        let geometry = revolved.face(FaceId(0)).unwrap();
+        let Surface::Revolution(surface) = &geometry.surface else {
+            panic!("expected revolution surface");
+        };
+        assert!((surface.point(0.0, 1.0).unwrap() - Point3::new(1.0, 0.0, 0.0)).norm() < 1e-12);
+        assert!(
+            (surface.point(std::f64::consts::FRAC_PI_2, 1.0).unwrap() - Point3::new(0.0, 1.0, 0.0))
+                .norm()
+                < 1e-12
+        );
+        let extruded = solid_body(&file, 15, &Tolerances::spike()).unwrap();
+        let geometry = extruded.face(FaceId(0)).unwrap();
+        let Surface::Extrusion(surface) = &geometry.surface else {
+            panic!("expected extrusion surface");
+        };
+        assert!((surface.point(1.0, 2.0).unwrap() - Point3::new(1.0, 0.0, 2.0)).norm() < 1e-12);
+    }
 
     #[test]
     fn shell_model_builds_sheet_bodies_and_applies_orientation() {

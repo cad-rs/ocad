@@ -170,6 +170,15 @@ impl AxisFrame2 {
     }
 }
 
+/// An `AXIS1_PLACEMENT`: location plus unit axis direction (default +Z).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Axis1Frame {
+    /// Axis location point.
+    pub origin: Point3<f64>,
+    /// Unit axis direction.
+    pub dir: Vector3<f64>,
+}
+
 /// In-plane `x` for placements without a usable ref direction, following the
 /// comparison implementation's public convention (a placement built from only
 /// a main direction zeroes the largest-magnitude component of `z`); written
@@ -229,6 +238,21 @@ pub enum MappedSurface {
     Torus(Torus),
     /// (Rational) B-spline surface, clamped.
     Spline(BSplineSurface),
+    /// `SURFACE_OF_REVOLUTION`: basis curve entity and axis placement.
+    Revolution {
+        /// Referenced 3D basis curve entity.
+        basis: u64,
+        /// Axis placement.
+        axis: Axis1Frame,
+    },
+    /// `SURFACE_OF_LINEAR_EXTRUSION`: basis curve entity and unit
+    /// extrusion direction.
+    Extrusion {
+        /// Referenced 3D basis curve entity.
+        basis: u64,
+        /// Unit extrusion direction.
+        direction: Vector3<f64>,
+    },
 }
 
 impl MappedSurface {
@@ -240,7 +264,9 @@ impl MappedSurface {
             MappedSurface::Cone(s) => Some(ocad_geom::AnalyticSurface::Cone(s.clone())),
             MappedSurface::Sphere(s) => Some(ocad_geom::AnalyticSurface::Sphere(s.clone())),
             MappedSurface::Torus(s) => Some(ocad_geom::AnalyticSurface::Torus(s.clone())),
-            MappedSurface::Spline(_) => None,
+            MappedSurface::Spline(_)
+            | MappedSurface::Revolution { .. }
+            | MappedSurface::Extrusion { .. } => None,
         }
     }
 }
@@ -252,6 +278,7 @@ pub struct MappedModel {
     directions: BTreeMap<u64, MappedDirection>,
     vectors: BTreeMap<u64, MappedVector>,
     frames: BTreeMap<u64, AxisFrame>,
+    axes1: BTreeMap<u64, Axis1Frame>,
     frames2d: BTreeMap<u64, AxisFrame2>,
     curves: BTreeMap<u64, MappedCurve>,
     curves2d: BTreeMap<u64, Curve2>,
@@ -282,6 +309,11 @@ impl MappedModel {
     /// 2D placement frame mapped for `id`, if any.
     pub fn frame2d(&self, id: u64) -> Option<&AxisFrame2> {
         self.frames2d.get(&id)
+    }
+
+    /// Axis1 placement mapped for `id`, if any.
+    pub fn axis1(&self, id: u64) -> Option<&Axis1Frame> {
+        self.axes1.get(&id)
     }
 
     /// Curve mapped for `id`, if any. A `SURFACE_CURVE` subtype resolves to
@@ -562,6 +594,7 @@ enum Built {
     Direction(MappedDirection),
     Vector(MappedVector),
     Frame(AxisFrame),
+    Axis1(Axis1Frame),
     Frame2(AxisFrame2),
     Curve(MappedCurve),
     Curve2(Curve2),
@@ -656,6 +689,9 @@ impl GeometryMapper {
                 Built::Frame(f) => {
                     self.file.model.frames.insert(id, f);
                 }
+                Built::Axis1(a) => {
+                    self.file.model.axes1.insert(id, a);
+                }
                 Built::Frame2(f) => {
                     self.file.model.frames2d.insert(id, f);
                 }
@@ -739,6 +775,8 @@ impl GeometryMapper {
             self.map_frame(id, &params)
         } else if has("axis2_placement_2d") && simple {
             self.map_frame2(id, &params)
+        } else if has("axis1_placement") && simple {
+            self.map_axis1(id, &params)
         } else if has("line") && simple {
             self.map_line(id, &params)
         } else if has("circle") && simple {
@@ -755,6 +793,10 @@ impl GeometryMapper {
             self.map_sphere(id, &params)
         } else if has("toroidal_surface") && simple {
             self.map_torus(id, &params)
+        } else if has("surface_of_revolution") && simple {
+            self.map_revolution(id, &params)
+        } else if has("surface_of_linear_extrusion") && simple {
+            self.map_extrusion(id, &params)
         } else if has("b_spline_curve_with_knots") {
             self.map_spline_curve(id, &params, has("rational_b_spline_curve"))
         } else if has("b_spline_surface_with_knots") {
@@ -922,6 +964,48 @@ impl GeometryMapper {
             .map_err(|_| Skip::Bad("2D placement frame did not validate"))?;
         self.built.insert(id, Built::Frame2(frame));
         Ok(())
+    }
+
+    fn map_axis1(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let location = ref_id(params.get(1))?;
+        let axis = opt_ref(params.get(2))?;
+        let MappedPoint::P3(origin) = self.point_of(location)? else {
+            return Err(Skip::Bad("axis1 placement location is not a 3D point"));
+        };
+        let mut dir = Vector3::new(0.0, 0.0, 1.0);
+        if let Some(axis) = axis {
+            if let Ok(Some(MappedDirection::D3(v))) = self.resolved_direction(axis) {
+                dir = v;
+            }
+        }
+        self.built
+            .insert(id, Built::Axis1(Axis1Frame { origin, dir }));
+        Ok(())
+    }
+
+    fn axis1_of(&mut self, id: u64) -> Result<Axis1Frame, Skip> {
+        match self.resolve(id) {
+            Ok(Res::Ready) => match self.built.get(&id) {
+                Some(Built::Axis1(a)) => Ok(*a),
+                _ => Err(Skip::Bad("referenced position is not an axis1 placement")),
+            },
+            Ok(Res::Absent) => Err(Skip::Bad("unresolved reference")),
+            Ok(Res::Cyclic) => Err(Skip::Bad("reference cycle")),
+            Err(_) => Err(Skip::Bad("resolution failed")),
+        }
+    }
+
+    /// Resolves a referenced 3D curve entity, cloning the mapped curve.
+    fn mapped_curve_of(&mut self, id: u64) -> Result<MappedCurve, Skip> {
+        match self.resolve(id) {
+            Ok(Res::Ready) => match self.built.get(&id) {
+                Some(Built::Curve(c)) => Ok(c.clone()),
+                _ => Err(Skip::Bad("referenced entity is not a 3D curve")),
+            },
+            Ok(Res::Absent) => Err(Skip::Bad("unresolved reference")),
+            Ok(Res::Cyclic) => Err(Skip::Bad("reference cycle")),
+            Err(_) => Err(Skip::Bad("resolution failed")),
+        }
     }
 
     /// Resolves a placement entity that may be either 2D or 3D.
@@ -1100,6 +1184,43 @@ impl GeometryMapper {
             .map_err(|_| Skip::Bad("torus did not validate"))?;
         self.built
             .insert(id, Built::Surface(MappedSurface::Torus(torus)));
+        Ok(())
+    }
+
+    fn map_revolution(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let basis = ref_id(params.get(1))?;
+        let axis_position = ref_id(params.get(2))?;
+        let _ = self.mapped_curve_of(basis)?;
+        let axis = self.axis1_of(axis_position)?;
+        self.built.insert(
+            id,
+            Built::Surface(MappedSurface::Revolution { basis, axis }),
+        );
+        Ok(())
+    }
+
+    fn map_extrusion(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let basis = ref_id(params.get(1))?;
+        let axis_vector = ref_id(params.get(2))?;
+        let curve = self.mapped_curve_of(basis)?;
+        let vector = self.vector_of(axis_vector)?;
+        let MappedDirection::D3(direction) = vector.orientation else {
+            return Err(Skip::Bad("extrusion axis vector is not 3D"));
+        };
+        if vector.magnitude < 1e-12 {
+            return Err(Skip::Bad("extrusion axis vector has zero magnitude"));
+        }
+        if let MappedCurve::Line(line, _) = &curve {
+            if line.derivative().cross(&direction).norm() < 1e-12 {
+                return Err(Skip::Bad(
+                    "linear extrusion direction is parallel to its line basis",
+                ));
+            }
+        }
+        self.built.insert(
+            id,
+            Built::Surface(MappedSurface::Extrusion { basis, direction }),
+        );
         Ok(())
     }
 
@@ -1546,7 +1667,7 @@ impl EntitySink for GeometryMapper {
 }
 
 /// Recognized geometry forms this slice does not convert (counted, not
-/// mapped): other B-spline variants, other conics, axis1 placements, sweeps,
+/// mapped): other B-spline variants, other conics, swept-surface subtypes,
 /// replicas, offsets, and trimmed curves.
 fn is_unsupported_geometry(groups: &[&str]) -> bool {
     let has = |name: &str| groups.contains(&name);
@@ -1560,12 +1681,9 @@ fn is_unsupported_geometry(groups: &[&str]) -> bool {
         || has("bezier_surface")
         || has("hyperbola")
         || has("parabola")
-        || has("axis1_placement")
         || has("trimmed_curve")
         || has("composite_curve")
         || has("offset_curve_3d")
-        || has("surface_of_linear_extrusion")
-        || has("surface_of_revolution")
         || has("swept_surface")
         || has("curve_replica")
         || has("surface_replica")
@@ -2106,6 +2224,74 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         assert_eq!(circle.center(), Point2::new(2.0, 3.0));
         assert!((circle.radius() - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn axis1_revolution_and_extrusion_map() {
+        let file = run(&[
+            pt(1, 0.0, 0.0, 0.0),
+            dir(2, 0.0, 0.0, 2.0),
+            dir(3, 1.0, 0.0, 0.0),
+            Entity {
+                id: 4,
+                keyword: "vector".into(),
+                params: vec![Param::Str("".into()), rr(3), r(1.0)],
+            },
+            Entity {
+                id: 5,
+                keyword: "line".into(),
+                params: vec![Param::Str("".into()), rr(1), rr(4)],
+            },
+            Entity {
+                id: 6,
+                keyword: "axis1_placement".into(),
+                params: vec![Param::Str("".into()), rr(1), rr(2)],
+            },
+            Entity {
+                id: 7,
+                keyword: "surface_of_revolution".into(),
+                params: vec![Param::Str("".into()), rr(5), rr(6)],
+            },
+            Entity {
+                id: 8,
+                keyword: "vector".into(),
+                params: vec![Param::Str("".into()), rr(2), r(2.0)],
+            },
+            Entity {
+                id: 9,
+                keyword: "surface_of_linear_extrusion".into(),
+                params: vec![Param::Str("".into()), rr(5), rr(8)],
+            },
+            Entity {
+                id: 10,
+                keyword: "surface_of_linear_extrusion".into(),
+                params: vec![Param::Str("".into()), rr(5), rr(4)],
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            file.unsupported.get("surface_of_linear_extrusion"),
+            Some(&1)
+        );
+        let axis = file.model.axis1(6).unwrap();
+        assert_eq!(axis.origin, Point3::new(0.0, 0.0, 0.0));
+        assert!((axis.dir - Vector3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
+        let Some(MappedSurface::Revolution { basis, axis: a }) = file.model.surface(7) else {
+            panic!("expected revolution surface");
+        };
+        assert_eq!(*basis, 5);
+        assert!((a.dir - Vector3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
+        let Some(MappedSurface::Extrusion { basis, direction }) = file.model.surface(9) else {
+            panic!("expected extrusion surface");
+        };
+        assert_eq!(*basis, 5);
+        assert!((*direction - Vector3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
+        // A direction parallel to a line basis is rejected like the reference.
+        assert_eq!(
+            file.skip_reasons
+                .get("linear extrusion direction is parallel to its line basis"),
+            Some(&1)
+        );
     }
 
     #[test]

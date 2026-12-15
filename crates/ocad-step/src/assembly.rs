@@ -312,6 +312,24 @@ impl MappedFile {
                         include(bounds, Point3::new(control.x, control.y, control.z));
                     }
                 }
+                MappedSurface::Revolution { basis, axis } => {
+                    include(bounds, axis.origin);
+                    if let Some(curve) = self.model.curve(*basis) {
+                        for p in mapped_curve_samples(curve) {
+                            for angle in [0.0, std::f64::consts::FRAC_PI_2] {
+                                include(bounds, rotate_about_axis(p, axis.origin, axis.dir, angle));
+                            }
+                        }
+                    }
+                }
+                MappedSurface::Extrusion { basis, direction } => {
+                    if let Some(curve) = self.model.curve(*basis) {
+                        for p in mapped_curve_samples(curve) {
+                            include(bounds, p);
+                            include(bounds, p + *direction);
+                        }
+                    }
+                }
             }
         }
         for bound in &record.bounds {
@@ -530,6 +548,35 @@ pub(crate) fn extract_assembly(
 
     file.assembly = assembly;
     Ok(())
+}
+
+fn mapped_curve_samples(curve: &MappedCurve) -> Vec<Point3<f64>> {
+    match curve {
+        MappedCurve::Line(line, _) => vec![line.point(0.0)],
+        MappedCurve::Circle(circle) => vec![circle.point(0.0), circle.point(std::f64::consts::PI)],
+        MappedCurve::Ellipse(ellipse) => {
+            vec![ellipse.point(0.0), ellipse.point(std::f64::consts::PI)]
+        }
+        MappedCurve::Spline(spline) => {
+            let (t0, t1) = spline.domain();
+            [t0, (t0 + t1) / 2.0, t1]
+                .into_iter()
+                .filter_map(|t| spline.point(t).ok())
+                .collect()
+        }
+    }
+}
+
+fn rotate_about_axis(
+    p: Point3<f64>,
+    origin: Point3<f64>,
+    dir: Vector3<f64>,
+    angle: f64,
+) -> Point3<f64> {
+    let rel = p - origin;
+    let c = ocad_math::deterministic::cos(angle);
+    let s = ocad_math::deterministic::sin(angle);
+    origin + rel * c + dir.cross(&rel) * s + dir * (dir.dot(&rel) * (1.0 - c))
 }
 
 #[cfg(test)]
