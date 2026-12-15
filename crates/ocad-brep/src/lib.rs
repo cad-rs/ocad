@@ -379,13 +379,28 @@ impl Surface {
         match self {
             Surface::Plane(s) => Ok(s.normal()),
             Surface::Cylinder(s) => Ok(s.x_dir().cross(&s.y_dir())),
-            Surface::Sphere(_)
-            | Surface::Torus(_)
-            | Surface::Spline(_)
-            | Surface::Cone(_)
-            | Surface::Revolution(_)
-            | Surface::Extrusion(_)
-            | Surface::Offset(_) => Err(BodyError::Unsupported),
+            // The swept/free-form kinds answer the parametrization
+            // frame's own sign convention through the domain midpoint:
+            // the orientation bookkeeping only consumes the frame's
+            // side, and the midpoint keeps the answer deterministic.
+            // The analytic kinds keep their carriers (their orientation
+            // paths predate this arm; widening the answer changes
+            // standing classification behavior).
+            Surface::Revolution(_) | Surface::Extrusion(_) | Surface::Spline(_) => {
+                let (u0, u1, v0, v1) = self.uv_bounds();
+                let mid = |lo: f64, hi: f64| {
+                    if lo.is_finite() && hi.is_finite() {
+                        0.5 * (lo + hi)
+                    } else {
+                        0.0
+                    }
+                };
+                let (du, dv) = self.derivatives(mid(u0, u1), mid(v0, v1))?;
+                Ok(du.cross(&dv))
+            }
+            Surface::Sphere(_) | Surface::Torus(_) | Surface::Cone(_) | Surface::Offset(_) => {
+                Err(BodyError::Unsupported)
+            }
         }
     }
 

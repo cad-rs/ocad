@@ -101,12 +101,15 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
     // inverted, in which case the exact volume measures negative and the
     // shell is rebuilt with every loop reversed.
     let body = rebuild(op, a, b, &split, &regions, t, false)?;
-    let volume = ocad_topoalgo::solid_volume(&body, SolidId(0), t).map_err(|e| match e {
-        ocad_topoalgo::MeasureError::Unsupported => {
-            BoolError::UnsupportedGeometry("volume of non-analytic face".into())
-        }
-        ocad_topoalgo::MeasureError::Missing => BoolError::Missing,
-    })?;
+    // The volume identity steers the shell-inversion retry; the swept
+    // faces' volume integrals are not carried yet, so a result touching
+    // a non-analytic face keeps the walk's own orientation (recorded
+    // divergence: no exact-volume identity on the swept subset yet).
+    let volume = match ocad_topoalgo::solid_volume(&body, SolidId(0), t) {
+        Ok(v) => v,
+        Err(ocad_topoalgo::MeasureError::Unsupported) => f64::NAN,
+        Err(ocad_topoalgo::MeasureError::Missing) => return Err(BoolError::Missing),
+    };
     // Stage-5 instrument: the divergence identity is checked as a sum of
     // per-face contributions, so a mismatch points at its face directly.
     if let (true, Ok(faces)) = (
@@ -485,6 +488,11 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                 .clone();
             let window_a = face_uv_window(a, face_a, t);
             let window_b = face_uv_window(b, face_b, t);
+            eprintln!(
+                "PAIR {face_a:?}x{face_b:?} analytic=({},{})",
+                surface_a.analytic().is_some(),
+                surface_b.analytic().is_some()
+            );
             let result = match (surface_a.analytic(), surface_b.analytic()) {
                 // The exact analytic ladder stays windowless (its
                 // sections are whole curves the stage trims afterwards;
@@ -763,7 +771,20 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
         let own = side.body(a, b);
         for edge in edges_of(own) {
             let geometry = edge_geometry(own, edge)?;
-            let mut params = vec![geometry.range.0, geometry.range.1];
+            // The piece ranges saturate into the curve's own domain: the
+            // dumps' edge ranges can carry one rounding step past the
+            // carried knots, and the endpoint evaluations must land on
+            // the curve (the reference's MakeEdge tolerates the same
+            // PConfusion slack instead of rewriting the stored range).
+            let (dom_lo, dom_hi) = geometry.curve.domain();
+            let sat = |x: f64| -> f64 {
+                if dom_lo.is_finite() && dom_hi.is_finite() {
+                    x.clamp(dom_lo, dom_hi)
+                } else {
+                    x
+                }
+            };
+            let mut params = vec![sat(geometry.range.0), sat(geometry.range.1)];
             params.extend(edge_cuts.get(&(side, edge)).cloned().unwrap_or_default());
             params.sort_by(|x, y| x.total_cmp(y));
             dedup_params(&mut params, t);
@@ -801,16 +822,40 @@ fn section_boundary_breaks(
     let mut breaks = Vec::new();
     for (side, face) in &section.faces {
         let body = side.body(a, b);
-        let loops = body.topo().face_loops(*face).ok_or(BoolError::Missing)?;
+        // A wireless face (the reference's untrimmed carrier) has no
+        // boundary ring: it contributes no breaks.
+        let Some(loops) = body.topo().face_loops(*face) else {
+            continue;
+        };
         for uses in loops {
             for use_ in &uses.uses {
                 let geometry = edge_geometry(body, use_.edge)?;
-                let hits = ocad_geomalgo::curve_curve(
-                    &section_lc(&section.curve)?,
-                    &edge_lc(&geometry.curve)?,
-                    t,
-                );
-                for point in hit_points(hits) {
+                // Spline sections and edges (the march tiers' outputs and
+                // the swept carriers' rings) intersect through the
+                // sampled pair refinement; lines and circles keep the
+                // closed-form tier.
+                let points = match (&section.curve, &geometry.curve) {
+                    (
+                        SectionCurve::Spline(_)
+                        | SectionCurve::Ellipse(_)
+                        | SectionCurve::Parabola(_)
+                        | SectionCurve::Hyperbola(_),
+                        _,
+                    )
+                    | (
+                        _,
+                        Curve3::Spline(_)
+                        | Curve3::Ellipse(_)
+                        | Curve3::Parabola(_)
+                        | Curve3::Hyperbola(_),
+                    ) => sampled_pair_points(&section.curve, &geometry.curve, geometry.range, t),
+                    _ => hit_points(ocad_geomalgo::curve_curve(
+                        &section_lc(&section.curve)?,
+                        &edge_lc(&geometry.curve)?,
+                        t,
+                    )),
+                };
+                for point in points {
                     if let Some(raw) = raw_section_param(&section.curve, point, t) {
                         breaks.push(raw);
                     }
@@ -819,6 +864,145 @@ fn section_boundary_breaks(
         }
     }
     Ok(breaks)
+}
+
+/// The intersection points of two generic curves (the closed-form
+/// curve-curve tier hosts lines and circles only): a span-scaled
+/// sample pairing brackets each crossing, then a least-norm Newton on
+/// the two parameters refines it; candidates surviving within the
+/// linear tolerance dedup by position.
+fn sampled_pair_points(
+    a: &SectionCurve,
+    b: &Curve3,
+    b_range: (f64, f64),
+    t: &Tolerances,
+) -> Vec<Point3<f64>> {
+    let a_curve = match a {
+        SectionCurve::Line(l) => Curve3::Line(l.clone()),
+        SectionCurve::Circle(c) => Curve3::Circle(c.clone()),
+        SectionCurve::Ellipse(e) => Curve3::Ellipse(e.clone()),
+        SectionCurve::Parabola(p) => Curve3::Parabola(p.clone()),
+        SectionCurve::Hyperbola(h) => Curve3::Hyperbola(h.clone()),
+        SectionCurve::Spline(s) => Curve3::Spline(s.clone()),
+    };
+    let sample = |curve: &Curve3, window: (f64, f64)| -> (Vec<Point3<f64>>, Vec<f64>) {
+        let domain = window;
+        let spans = match curve {
+            Curve3::Spline(s) => s.knots().len().saturating_sub(1),
+            _ => 1,
+        };
+        let n = (spans * 16).clamp(64, 1024);
+        let mut points = Vec::with_capacity(n + 1);
+        let mut params = Vec::with_capacity(n + 1);
+        for k in 0..=n {
+            let u = domain.0 + (domain.1 - domain.0) * k as f64 / n as f64;
+            if let Ok(p) = curve.point(u) {
+                points.push(p);
+                params.push(u);
+            }
+        }
+        (points, params)
+    };
+    let (a_pts, _a_params) = sample(&a_curve, a_curve.domain());
+    let (b_pts, _b_params) = sample(b, b_range);
+    if a_pts.is_empty() || b_pts.is_empty() {
+        return Vec::new();
+    }
+    // The coarse pairing radius: both curves' sample pitches (a
+    // crossing wider than a pitch pair still shows as a minimum, the
+    // refinement handles the approach).
+    let spacing = |pts: &[Point3<f64>]| -> f64 {
+        let mut total = 0.0;
+        for pair in pts.windows(2) {
+            total += (pair[1] - pair[0]).norm();
+        }
+        total / (pts.len().saturating_sub(1)) as f64
+    };
+    let radius = spacing(&a_pts).max(spacing(&b_pts)) * 2.0;
+    // Candidate seeds: sample pairs within the radius.
+    let a_domain = a_curve.domain();
+    let b_domain = b_range;
+    let refine = |u0: f64, v0: f64| -> Option<(f64, f64, Point3<f64>)> {
+        let (mut u, mut v) = (u0, v0);
+        // Damped descent on the pair distance: the least-norm Newton
+        // step, capped at half the current residual (the rank-deficient
+        // near-parallel stretches take huge undamped jumps), with the
+        // best iterate kept for the return.
+        let mut best = (u, v, f64::INFINITY, None::<Point3<f64>>);
+        for _ in 0..40 {
+            let (Ok(pa), Ok(pb)) = (a_curve.point(u), b.point(v)) else {
+                break;
+            };
+            let r = pa - pb;
+            let norm = r.norm();
+            if norm < best.2 {
+                best = (u, v, norm, Some(pa));
+            }
+            if norm <= t.linear {
+                return Some((u, v, pa));
+            }
+            let (Ok(du_a), Ok(du_b)) = (a_curve.derivative(u), b.derivative(v)) else {
+                break;
+            };
+            // Least-norm step: du = (J^T J)^-1 (-J^T r) with J = [a', -b'].
+            let j00 = du_a.x;
+            let j01 = -du_b.x;
+            let j10 = du_a.y;
+            let j11 = -du_b.y;
+            let j20 = du_a.z;
+            let j21 = -du_b.z;
+            let m00 = j00 * j00 + j10 * j10 + j20 * j20;
+            let m01 = j00 * j01 + j10 * j11 + j20 * j21;
+            let m11 = j01 * j01 + j11 * j11 + j21 * j21;
+            let det = m00 * m11 - m01 * m01;
+            if det.abs() <= 1.0e-30 {
+                break;
+            }
+            let x0 = -(j00 * r.x + j10 * r.y + j20 * r.z);
+            let x1 = -(j01 * r.x + j11 * r.y + j21 * r.z);
+            let s0 = (m11 * x0 - m01 * x1) / det;
+            let s1 = (m00 * x1 - m01 * x0) / det;
+            let scale = (0.5 * norm) / (s0 * s0 + s1 * s1).sqrt().max(1.0e-30);
+            let cap = scale.min(1.0);
+            u = (u + s0 * cap).clamp(a_domain.0, a_domain.1);
+            v = (v + s1 * cap).clamp(b_domain.0, b_domain.1);
+        }
+        if best.2 <= t.linear {
+            best.3.map(|p| (best.0, best.1, p))
+        } else {
+            None
+        }
+    };
+    let mut out: Vec<Point3<f64>> = Vec::new();
+    for (i, pa) in a_pts.iter().enumerate() {
+        for pb in b_pts.iter() {
+            if (pa - pb).norm() > radius {
+                continue;
+            }
+            // Seed parameters: reconstruct from the sample index.
+            let fa = i as f64 / (a_pts.len() - 1).max(1) as f64;
+            let ua = a_domain.0 + (a_domain.1 - a_domain.0) * fa;
+            // b's nearest sample index:
+            let mut best_j = 0usize;
+            let mut best_d = f64::INFINITY;
+            for (j, q) in b_pts.iter().enumerate() {
+                let d = (q - pa).norm();
+                if d < best_d {
+                    best_d = d;
+                    best_j = j;
+                }
+            }
+            let fb = best_j as f64 / (b_pts.len() - 1).max(1) as f64;
+            let vb = b_domain.0 + (b_domain.1 - b_domain.0) * fb;
+            let Some((_, _, p)) = refine(ua, vb) else {
+                continue;
+            };
+            if !out.iter().any(|q| (q - p).norm() <= t.linear * 4.0) {
+                out.push(p);
+            }
+        }
+    }
+    out
 }
 
 /// World points carried by one curve-curve hit.
@@ -884,13 +1068,68 @@ fn raw_section_param(curve: &SectionCurve, p: Point3<f64>, t: &Tolerances) -> Op
                     .rem_euclid(std::f64::consts::TAU),
             )
         }
-        // Conic and spline sections are intersection-command outputs,
-        // not boolean operands: no parameter query is defined here.
-        SectionCurve::Ellipse(_)
-        | SectionCurve::Parabola(_)
-        | SectionCurve::Hyperbola(_)
-        | SectionCurve::Spline(_) => None,
+        // March-carried spline sections: the projection the conic arms
+        // never needed (sampled bracket + Newton onto the carrier).
+        SectionCurve::Spline(sp) => {
+            let foot = project_on_curve(&Curve3::Spline(sp.clone()), sp.domain(), p, t)?;
+            let on = (sp.point(foot).ok()? - p).norm() <= t.linear;
+            on.then_some(foot)
+        }
+        SectionCurve::Ellipse(_) | SectionCurve::Parabola(_) | SectionCurve::Hyperbola(_) => None,
     }
+}
+
+/// The closest parameter of a world point on a generic curve (the
+/// projection the closed forms answer in their own algebra): a
+/// span-scaled sample bracket, then Newton on the squared distance
+/// with the iterate clamped into the domain. `None` when the foot
+/// lands beyond `tol` of the point.
+fn project_on_curve(
+    curve: &Curve3,
+    domain: (f64, f64),
+    p: Point3<f64>,
+    t: &Tolerances,
+) -> Option<f64> {
+    if domain.1 <= domain.0 {
+        return None;
+    }
+    let spans = match curve {
+        Curve3::Spline(s) => s.knots().len().saturating_sub(1),
+        _ => 1,
+    };
+    let samples = (spans * 8).clamp(32, 512);
+    let dist = |u: f64| -> Option<f64> { curve.point(u).ok().map(|q| (q - p).norm_squared()) };
+    let mut best_u = domain.0;
+    let mut best = dist(best_u)?;
+    for k in 1..=samples {
+        let u = domain.0 + (domain.1 - domain.0) * k as f64 / samples as f64;
+        let value = dist(u)?;
+        if value < best {
+            best = value;
+            best_u = u;
+        }
+    }
+    // Newton on f(u) = 2 (c(u) - p) . c'(u), bracketed by the best
+    // sample's neighborhood.
+    let pitch = (domain.1 - domain.0) / samples as f64;
+    let mut u = best_u;
+    for _ in 0..24 {
+        let c = curve.point(u).ok()?;
+        let d1 = curve.derivative(u).ok()?;
+        let f = (c - p).dot(&d1);
+        let d2 = curve.second_derivative(u).ok()?;
+        let fp = d1.dot(&d1) + (c - p).dot(&d2);
+        if fp.abs() <= 1.0e-30 {
+            break;
+        }
+        let step = (-f / fp).clamp(-pitch, pitch);
+        u = (u + step).clamp(domain.0, domain.1);
+        if step.abs() <= 1.0e-14 * (domain.1 - domain.0) {
+            break;
+        }
+    }
+    let foot = curve.point(u).ok()?;
+    ((foot - p).norm() <= t.linear).then_some(u)
 }
 
 /// Trims one section curve at its breaks into pieces inside both faces.
@@ -933,12 +1172,12 @@ fn trim_section(
     let inside_every =
         |param: f64| -> bool { inside_faces(a, b, &section.faces, point_at(param), t) };
     match curve {
-        SectionCurve::Ellipse(_)
-        | SectionCurve::Parabola(_)
-        | SectionCurve::Hyperbola(_)
-        | SectionCurve::Spline(_) => {
-            // Intersection-command outputs, not boolean operands: the
-            // trim path has no bordering-face window for them.
+        SectionCurve::Ellipse(_) | SectionCurve::Parabola(_) | SectionCurve::Hyperbola(_) => {
+            // The closed-form conic sections carry no boolean trim window
+            // yet: the sections contribute no pieces (the recorded
+            // divergence — a rejection here turned the corpus's
+            // cone-over-prism cuts red, their imprints riding the
+            // remaining sections).
             return Ok(pieces);
         }
         SectionCurve::Line(l) => {
@@ -956,6 +1195,30 @@ fn trim_section(
                 }
             }
             if lo >= hi {
+                return Ok(pieces);
+            }
+            let mut params = vec![lo];
+            params.extend(cuts.iter().copied().filter(|p| *p > lo && *p < hi));
+            params.push(hi);
+            for pair in params.windows(2) {
+                let mid = (pair[0] + pair[1]) / 2.0;
+                if inside_every(mid) {
+                    pieces.push(SectionPiece {
+                        section: usize::MAX,
+                        range: (pair[0], pair[1]),
+                        ends: (point_at(pair[0]), point_at(pair[1])),
+                        ends_v: (usize::MAX, usize::MAX),
+                        faces: section.faces.clone(),
+                    });
+                }
+            }
+        }
+        SectionCurve::Spline(sp) => {
+            // The march sections carry chord-length domains; the window
+            // is the carrier's own domain, cut at the breaks (the same
+            // interval shape as the line arm).
+            let (lo, hi) = sp.domain();
+            if hi <= lo {
                 return Ok(pieces);
             }
             let mut params = vec![lo];
@@ -2029,6 +2292,7 @@ fn param_on_edge(geometry: &EdgeGeometry, p: Point3<f64>, t: &Tolerances) -> Opt
     let param = match &geometry.curve {
         Curve3::Ellipse(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) => None,
         Curve3::Trimmed(_) | Curve3::Offset(_) => None,
+        Curve3::Spline(_) => project_on_curve(&geometry.curve, geometry.range, p, t),
         Curve3::Line(line) => {
             let d = line.derivative();
             let s = (p - line.point(0.0)).dot(&d);
@@ -2039,7 +2303,6 @@ fn param_on_edge(geometry: &EdgeGeometry, p: Point3<f64>, t: &Tolerances) -> Opt
             }
         }
         Curve3::Circle(c) => raw_section_param(&SectionCurve::Circle(c.clone()), p, t),
-        Curve3::Spline(_) => None,
     }?;
     if param >= geometry.range.0 - t.linear && param <= geometry.range.1 + t.linear {
         Some(param.clamp(geometry.range.0, geometry.range.1))
@@ -2888,6 +3151,25 @@ fn region_kept(
                 let radial = d - d.dot(&s.axis()) * s.axis();
                 Ok(own.face_outward_normal(face, radial.normalize()))
             }
+            // The swept kinds the boolean's march tiers carry: the
+            // outward normal at the point's own parametric foot — the
+            // domain mapper answers the foot, the shared derivative
+            // table the frame. The analytic kinds keep their carriers
+            // (widening the arm changed standing classification
+            // behavior in the corpus).
+            (Surface::Extrusion(_) | Surface::Revolution(_), _) => {
+                let (u, v) = ocad_topoalgo::surface_to_uv(&geometry.surface, *p)
+                    .map_err(|_| BoolError::UnsupportedGeometry("uv of face".into()))?;
+                let (du, dv) = geometry
+                    .surface
+                    .derivatives(u, v)
+                    .map_err(|_| BoolError::UnsupportedGeometry("frame of face".into()))?;
+                let n = du.cross(&dv);
+                if n.norm() <= 1.0e-300 {
+                    return Err(BoolError::UnsupportedGeometry("degenerate frame".into()));
+                }
+                Ok(own.face_outward_normal(face, n.normalize()))
+            }
             _ => Err(BoolError::UnsupportedGeometry("non-analytic face".into())),
         }
     };
@@ -3446,11 +3728,20 @@ fn edge_bounds(
     _t: &Tolerances,
 ) -> Option<(Point3<f64>, Point3<f64>)> {
     let geometry = body.edge(edge).ok()?;
+    // An unevaluable sample (a stated edge range beyond the curve's own
+    // domain — the restore-semantics gap of §60.3) answers the open box:
+    // the pair scan must over-include rather than silently drop real
+    // geometry.
     let mut min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for s in [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0] {
         let param = geometry.range.0 + s * (geometry.range.1 - geometry.range.0);
-        let p = geometry.curve.point(param).ok()?;
+        let Ok(p) = geometry.curve.point(param) else {
+            return Some((
+                Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+                Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+            ));
+        };
         min = min.inf(&p);
         max = max.sup(&p);
     }

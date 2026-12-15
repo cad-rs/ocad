@@ -4201,3 +4201,92 @@ b9209a9/1d9f973 并 stash 了在途改动; 本片的 git stash 二分试验
 (边界断+参数投影) — bug32701 下一墙; ②体积/面积验证的 swept 面
 臂; ③边 range restore 语义; ④2 级闭合边、锥对闭式层 (件4 原单);
 ⑤共享树 stash 教训已入 handoff。
+
+## 61. 布尔栈扩容第二层: 样条截面臂、swept 域成员与边域饱和 (2026-12-15, intss 延续片 I28 / 布尔容量片 2)
+
+**本片定位**: bug32701 专片第一轮。样条截面/边的 boolean 通用臂、
+reader 边域饱和、swept 面域成员(整环链解绕 + 绕数法)、定向与体
+积验证的 swept 臂。bug32701 从 "edge-face 拒绝" 推进到
+"wire walk stuck"(真实几何已流入分类行走)。件②面积臂与行走
+链修复留待下片。bool 套件与全扫 tally 不变。
+
+### 61.1 样条截面/边通用臂 (件①)
+
+- `trim_section` 增样条臂: 载体域为窗口、breaks 切区间、中点
+  `inside_every` 保留 — 与线臂同一区间形状。`raw_section_param`
+  与 `param_on_edge` 增样条投影臂 (`project_on_curve`: 采样括号
+  + Newton, 距离门 tol)。
+- `sampled_pair_points` (通用边界断): 两条一般曲线的交点 = 采样
+  配对 + 阻尼最小范数 Newton (步长 ≤ 残差半, 近平行秩亏段不
+  飞跳), 候选半径 = 两侧采样间距 ×2。**注意**: 边的采样窗必须用
+  边的声明 range (线的自然域无穷 → NaN 种子)。
+- bcommon 实测: 该臂产出 breaks=0 — 截面端点距边界 ~0.012
+  (行走停点不在边界上), 参数级精确断点不可达。**下片方案**:
+  裁剪改用**成员采样签名** — 沿截面 N 点探测 `inside_faces`,
+  在 inside/outside 变号处二分切割(以面成员为谓词, 不依赖边界
+  对求交); 边界断臂保留作快路径。
+
+### 61.2 swept 域成员: 整环链解绕 + 绕数法
+
+- bug32701s 的 s 面暴露经典缝难题: 全周回转面的环 = 两条子午线
+  边(u=0 与 u=2π 的同一 3D 样条两份拷贝)+ 环圆 + **极点退化边**
+  (基曲线触轴)。逐边独立解绕会把两份子午线折叠到同一 u 支, uv
+  区域塌缩。
+- `point_in_domain` 对 swept 面改环级处理: 边界距离仍逐边 3D
+  度量; 跨越计数改为**环序 uv 链**(逐样本整周期解绕, 查询最近
+  样本锚定; 极点样本(u 无定义)重置分支传播) + **绕数法**
+  (|角度和| > π 即内部, 含闭合对)。探针验证: 查询点绕数
+  −2π → Inside。`count_ray_crossing` 保持逐边版公开(逐边调用
+  处仍用)。
+
+### 61.3 定向与验证的 swept 臂 + 边域饱和 (件③)
+
+- `Surface::parametrization_normal` 增 swept 臂(域中点 du×dv;
+  Revolution/Extrusion/Spline — 球/锥/环维持原 Err, 见 61.4 的
+  归因教训); classify 行走的 `offset_for` 增 swept 臂(查询点
+  参数足点的 du×dv, 经 face_outward_normal 组合; 同样仅
+  Extrusion/Revolution)。
+- `boolean()` 的体积等式: swept 面积分未携带 → Unsupported 时
+  **跳过翻转重试**(NaN 比较), 保持 validate(闭合+边使用) —
+  记录偏差: swept 子集暂无精确体积身份。
+- **边域失配的参考语义 (规则 6 证据链)**: 参考 dump 的边 range
+  以少位数字打印 (bug32701s 边 2 声明 130.171139321128, 节点表
+  17 位 ...767 — 差 1e-10)。参考的处理: **存储端原样保留**
+  (BOPTools_AlgoTools::MakeSplitEdge 直接 BB.Range(aP1,aP2),
+  垫块参数构造上在域内); **消费端容差消化**
+  (BRepLib_MakeEdge L624-654: 非周期越域超 PConfusion 即
+  ParameterOutOfRange, 周期则 AdjustPeriodic; FindValidRange/
+  ShrunkRange 作收缩)。**已试并撤销**: reader 存储侧饱和夹域 —
+  文件级对照扫归因其翻转 11 个 bug29807_i* 案 (夹域改变恢复
+  几何, 下游切割/成员判定随之漂移)。**落地面**: 消费端饱和 —
+  boolean 的 stage-2 边段表构造把 range 端点夹进曲线域后求值
+  (与 add_edge 端点检查的既有饱和一致); bug32701 边 2 的其余
+  消费点 (edge_bounds/参数投影) 留待下片的成员签名裁剪片
+  一并处理。
+
+### 61.4 归因试验与教训 (两轮)
+
+- **二次截面拒绝**: 首轮曾把 trim_section 的二次截面臂
+  (Ellipse/Parabola/Hyperbola, 锥-平面解析截线) 从"静默返回空"
+  改为诚实拒绝 — 11 个 bug29807_i* 案翻转红 (cone from prism 族
+  的截面印记一直 riding 其余截面)。还原静默空并记录偏差。
+- **reader 边域夹域**: 存储侧饱和夹域同样翻转同族案 (61.3)。
+  两轮归因都用**文件级备份 + HEAD 减本片文件的对照扫**
+  (temp/intss_sweep_base_i28.log vs sliceU/sliceU2/U3/V),
+  禁用 git stash 的纪律再次生效。
+- 教训: 语料驱动的管线里, "诚实拒绝"与"读入改写"都是行为变更,
+  必须过全扫对照再落; 消费端饱和是零回归的参考形状。
+
+### 61.5 验证与遗留
+
+- 全扫 88/32/91 失败集合与 HEAD 减本片基线逐案一致
+  (temp/intss_sweep_sliceV.log);
+  modeling 25 / topoalgo 36 / geomalgo 84 / draw 137 全绿;
+  bool 套件 4/8 与基线同集合; clippy 四 crate 过。
+- bug32701 现处 Missing 态 (reader 撤销后, 边 2 出域样本使配对
+  扫描丢弃 s 面; 消费点逐个饱和或成员签名裁剪后即回到
+  wire walk)。剩余墙(下片排序): ①截面裁剪的成员采样签名方案
+  (§61.1) + 行走在缝分裂 swept 面上的链修复; ②checkprops 面积
+  的带环 swept 面臂(无线 Revolution 已有 Gauss 自然面积; 带环需
+  区域积分); ③bcut 全链复用同机。
+- 件4 链(2 级闭合边、锥对闭式层)维持排序。
