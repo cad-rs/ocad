@@ -21,13 +21,14 @@ pub mod stats;
 pub mod units;
 
 pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3};
-pub use brep::{BrepError, solid_body};
+pub use brep::{BrepError, shell_body, shell_model_body, solid_body};
 pub use error::StepError;
 pub use geom::{
     AxisFrame, AxisFrame2, BoundRecord, DefinitionalRepresentationRecord, EdgeCurveRecord,
     FaceRecord, GeometryMapper, LoopRecord, MappedCurve, MappedDirection, MappedFile, MappedModel,
-    MappedPoint, MappedSurface, MappedVector, OrientedEdgeRecord, PcurveRecord, ShellRecord,
-    SolidRecord, SurfaceCurveRecord, VertexLoopRecord, VertexPointRecord,
+    MappedPoint, MappedSurface, MappedVector, OrientedEdgeRecord, OrientedShellRecord,
+    PcurveRecord, ShellModelRecord, ShellRecord, SolidRecord, SurfaceCurveRecord, VertexLoopRecord,
+    VertexPointRecord,
 };
 pub use lexer::{Lexer, Token};
 pub use parser::{Driver, Entity, EntitySink, Param};

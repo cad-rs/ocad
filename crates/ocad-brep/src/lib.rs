@@ -754,7 +754,7 @@ impl Body {
     pub fn solid(&self, solid: SolidId) -> Result<ocad_topo::SolidData, BodyError> {
         self.solids
             .get(solid.0 as usize)
-            .copied()
+            .cloned()
             .ok_or(BodyError::Missing)
     }
 
@@ -882,9 +882,14 @@ impl Body {
     /// Appends one solid over an already-added shell. Returns `None` when
     /// the shell id is out of range.
     pub fn add_solid(&mut self, shell: ShellId) -> Option<SolidId> {
-        let id = self.topo.add_solid(shell)?;
+        self.add_solid_with_voids(shell, Vec::new())
+    }
+
+    /// Appends one solid over an outer shell and its void shells.
+    pub fn add_solid_with_voids(&mut self, shell: ShellId, voids: Vec<ShellId>) -> Option<SolidId> {
+        let id = self.topo.add_solid_with_voids(shell, voids.clone())?;
         debug_assert_eq!(id.0 as usize, self.solids.len());
-        self.solids.push(ocad_topo::SolidData { shell });
+        self.solids.push(ocad_topo::SolidData { shell, voids });
         Some(id)
     }
 }

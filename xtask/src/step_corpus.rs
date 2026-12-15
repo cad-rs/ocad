@@ -662,53 +662,68 @@ fn cmd_import(args: &[String]) -> Result<(), String> {
     let mut mapped = 0usize;
     let mut bodies_built = 0usize;
     let mut body_failed = 0usize;
+    let mut sheets_built = 0usize;
+    let mut sheet_failed = 0usize;
     for (part, kind, path) in &candidates {
         if let Some(filter) = &filter {
             if !part.contains(filter.as_str()) {
                 continue;
             }
         }
-        let (parsed, mapped_flag, counts, body_ok, body_count, body_faces, errors) =
-            import_part(path);
-        if parsed {
+        let outcome = import_part(path);
+        if outcome.parsed {
             imported += 1;
         }
-        if mapped_flag {
+        if outcome.mapped {
             mapped += 1;
         }
-        bodies_built += body_ok;
-        body_failed += body_count - body_ok;
+        bodies_built += outcome.bodies_built;
+        body_failed += outcome.body_count - outcome.bodies_built;
+        sheets_built += outcome.sheets_built;
+        sheet_failed += outcome.sheet_count - outcome.sheets_built;
         rows.push(ImportRow {
             part: part.clone(),
             kind: kind.clone(),
-            parsed,
-            mapped: mapped_flag,
-            faces: counts.faces,
-            edges: counts.edges,
-            vertices: counts.vertices,
-            solids: counts.solids,
-            shells: counts.shells,
-            entities: counts.entities,
-            unsupported: counts.unsupported,
-            bodies_built: body_ok,
-            body_faces,
-            error: errors,
+            parsed: outcome.parsed,
+            mapped: outcome.mapped,
+            faces: outcome.counts.faces,
+            edges: outcome.counts.edges,
+            vertices: outcome.counts.vertices,
+            solids: outcome.counts.solids,
+            shells: outcome.counts.shells,
+            shell_models: outcome.counts.shell_models,
+            entities: outcome.counts.entities,
+            unsupported: outcome.counts.unsupported,
+            bodies_built: outcome.bodies_built,
+            body_faces: outcome.body_faces,
+            sheets_built: outcome.sheets_built,
+            sheet_faces: outcome.sheet_faces,
+            sheet_error: outcome.sheet_error,
+            error: outcome.error,
         });
     }
     fs::create_dir_all(out_path.parent().unwrap_or_else(|| Path::new(".")))
         .map_err(|e| format!("cannot create report directory: {e}"))?;
     write_import_tsv(&out_path, &rows)?;
     println!(
-        "step-corpus import: parts={} parsed={} mapped={} bodies_built={} body_failed={}",
+        "step-corpus import: parts={} parsed={} mapped={} bodies_built={} body_failed={} \
+sheets_built={} sheet_failed={}",
         rows.len(),
         imported,
         mapped,
         bodies_built,
-        body_failed
+        body_failed,
+        sheets_built,
+        sheet_failed
     );
     for row in rows.iter().filter(|r| r.error.is_some()) {
         if let Some(err) = &row.error {
             println!("  {}: {}", row.part, err);
+        }
+    }
+    for row in rows.iter().filter(|r| r.sheet_error.is_some()) {
+        if let Some(err) = &row.sheet_error {
+            println!("  {} (sheet): {}", row.part, err);
         }
     }
     println!("wrote {}", out_path.display());
@@ -722,6 +737,7 @@ struct ImportCounts {
     vertices: usize,
     solids: usize,
     shells: usize,
+    shell_models: usize,
     entities: u64,
     unsupported: u64,
 }
@@ -736,28 +752,40 @@ struct ImportRow {
     vertices: usize,
     solids: usize,
     shells: usize,
+    shell_models: usize,
     entities: u64,
     unsupported: u64,
     bodies_built: usize,
     body_faces: usize,
+    sheets_built: usize,
+    sheet_faces: usize,
+    sheet_error: Option<String>,
     error: Option<String>,
 }
 
-fn import_part(
-    path: &Path,
-) -> (
-    bool,
-    bool,
-    ImportCounts,
-    usize,
-    usize,
-    usize,
-    Option<String>,
-) {
-    let mut counts = ImportCounts::default();
+#[derive(Default)]
+struct ImportOutcome {
+    parsed: bool,
+    mapped: bool,
+    counts: ImportCounts,
+    bodies_built: usize,
+    body_count: usize,
+    body_faces: usize,
+    sheets_built: usize,
+    sheet_count: usize,
+    sheet_faces: usize,
+    sheet_error: Option<String>,
+    error: Option<String>,
+}
+
+fn import_part(path: &Path) -> ImportOutcome {
+    let mut outcome = ImportOutcome::default();
     let bytes = match fs::read(path) {
         Ok(b) => b,
-        Err(e) => return (false, false, counts, 0, 0, 0, Some(format!("read: {e}"))),
+        Err(e) => {
+            outcome.error = Some(format!("read: {e}"));
+            return outcome;
+        }
     };
     let mut driver = Driver::new();
     let mut mapper = GeometryMapper::new();
@@ -774,17 +802,25 @@ fn import_part(
         }
     }
     if let Some(err) = parse_err {
-        return (false, false, counts, 0, 0, 0, Some(err));
+        outcome.error = Some(err);
+        return outcome;
     }
+    outcome.parsed = true;
     let file: MappedFile = match mapper.finalize() {
         Ok(f) => f,
-        Err(e) => return (true, false, counts, 0, 0, 0, Some(format!("map: {e}"))),
+        Err(e) => {
+            outcome.error = Some(format!("map: {e}"));
+            return outcome;
+        }
     };
+    outcome.mapped = true;
+    let counts = &mut outcome.counts;
     counts.faces = file.faces.len();
     counts.edges = file.edge_curves.len();
     counts.vertices = file.vertex_points.len();
     counts.solids = file.solids.len();
     counts.shells = file.shells.len();
+    counts.shell_models = file.shell_models.len();
     counts.entities = file.total();
     counts.unsupported = file.unsupported.values().sum();
     let tol = Tolerances::spike();
@@ -800,25 +836,40 @@ fn import_part(
             Err(e) => body_errors.push(format!("solid {}: {e}", solid.id)),
         }
     }
-    let error = if body_errors.is_empty() {
+    let mut sheets_built = 0usize;
+    let mut sheet_faces = 0usize;
+    let mut sheet_errors = Vec::new();
+    for model in &file.shell_models {
+        match ocad_step::shell_model_body(&file, model.id, &tol) {
+            Ok(body) => {
+                sheets_built += 1;
+                sheet_faces += body.topo().len_faces();
+            }
+            Err(e) => sheet_errors.push(format!("shell model {}: {e}", model.id)),
+        }
+    }
+    outcome.bodies_built = bodies_built;
+    outcome.body_count = file.solids.len();
+    outcome.body_faces = body_faces;
+    outcome.error = if body_errors.is_empty() {
         None
     } else {
         Some(body_errors.join("; "))
     };
-    (
-        true,
-        true,
-        counts,
-        bodies_built,
-        file.solids.len(),
-        body_faces,
-        error,
-    )
+    outcome.sheets_built = sheets_built;
+    outcome.sheet_count = file.shell_models.len();
+    outcome.sheet_faces = sheet_faces;
+    outcome.sheet_error = if sheet_errors.is_empty() {
+        None
+    } else {
+        Some(sheet_errors.join("; "))
+    };
+    outcome
 }
 
 fn write_import_tsv(path: &Path, rows: &[ImportRow]) -> Result<(), String> {
     let mut out = String::from(
-        "part\tkind\tparsed\tmapped\tentities\tfaces\tedges\tvertices\tsolids\tshells\tunsupported\tbodies_built\tbody_faces\terror\n",
+        "part\tkind\tparsed\tmapped\tentities\tfaces\tedges\tvertices\tsolids\tshells\tshell_models\tunsupported\tbodies_built\tbody_faces\tsheets_built\tsheet_faces\tsheet_error\terror\n",
     );
     for r in rows {
         let error = r
@@ -826,9 +877,14 @@ fn write_import_tsv(path: &Path, rows: &[ImportRow]) -> Result<(), String> {
             .as_deref()
             .unwrap_or("")
             .replace(['\t', '\n', '\r'], " ");
+        let sheet_error = r
+            .sheet_error
+            .as_deref()
+            .unwrap_or("")
+            .replace(['\t', '\n', '\r'], " ");
         let _ = writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.part,
             r.kind,
             r.parsed,
@@ -839,9 +895,13 @@ fn write_import_tsv(path: &Path, rows: &[ImportRow]) -> Result<(), String> {
             r.vertices,
             r.solids,
             r.shells,
+            r.shell_models,
             r.unsupported,
             r.bodies_built,
             r.body_faces,
+            r.sheets_built,
+            r.sheet_faces,
+            sheet_error,
             error
         );
     }

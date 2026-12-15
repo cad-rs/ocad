@@ -355,15 +355,41 @@ pub struct ShellRecord {
     pub id: u64,
     /// Referenced face entities.
     pub faces: Vec<u64>,
+    /// Whether this is a closed shell (`OPEN_SHELL` is open).
+    pub closed: bool,
 }
 
-/// Structure record for `MANIFOLD_SOLID_BREP`.
+/// Structure record for `ORIENTED_CLOSED_SHELL` / `ORIENTED_OPEN_SHELL`
+/// (the inherited face list is redefined and arrives as `*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrientedShellRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced shell element.
+    pub element: u64,
+    /// Orientation flag relative to the element.
+    pub orientation: bool,
+}
+
+/// Structure record for `SHELL_BASED_SURFACE_MODEL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellModelRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced shell boundaries (open/closed/oriented shells).
+    pub boundaries: Vec<u64>,
+}
+
+/// Structure record for `MANIFOLD_SOLID_BREP` and `BREP_WITH_VOIDS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolidRecord {
     /// Entity id.
     pub id: u64,
-    /// Referenced `CLOSED_SHELL`.
+    /// Referenced outer `CLOSED_SHELL`.
     pub shell: u64,
+    /// Referenced void shells (`BREP_WITH_VOIDS`, usually oriented closed
+    /// shells).
+    pub voids: Vec<u64>,
 }
 
 /// Structure record for `EDGE_CURVE`.
@@ -478,7 +504,11 @@ pub struct MappedFile {
     pub faces: Vec<FaceRecord>,
     /// `CLOSED_SHELL` / `OPEN_SHELL` records.
     pub shells: Vec<ShellRecord>,
-    /// `MANIFOLD_SOLID_BREP` records.
+    /// `ORIENTED_CLOSED_SHELL` / `ORIENTED_OPEN_SHELL` records.
+    pub oriented_shells: Vec<OrientedShellRecord>,
+    /// `SHELL_BASED_SURFACE_MODEL` records.
+    pub shell_models: Vec<ShellModelRecord>,
+    /// `MANIFOLD_SOLID_BREP` and `BREP_WITH_VOIDS` records.
     pub solids: Vec<SolidRecord>,
     /// `EDGE_CURVE` records.
     pub edge_curves: Vec<EdgeCurveRecord>,
@@ -734,9 +764,15 @@ impl GeometryMapper {
         } else if has("advanced_face") || has("face_surface") {
             self.record_face(id, &params)
         } else if has("closed_shell") || has("open_shell") {
-            self.record_shell(id, &params)
+            self.record_shell(id, &params, has("closed_shell"))
+        } else if (has("oriented_closed_shell") || has("oriented_open_shell")) && simple {
+            self.record_oriented_shell(id, &params)
         } else if has("manifold_solid_brep") && simple {
             self.record_solid(id, &params)
+        } else if has("brep_with_voids") && simple {
+            self.record_brep_with_voids(id, &params)
+        } else if has("shell_based_surface_model") && simple {
+            self.record_shell_model(id, &params)
         } else if has("edge_curve") && simple {
             self.record_edge_curve(id, &params)
         } else if has("oriented_edge") && simple {
@@ -1312,19 +1348,59 @@ impl GeometryMapper {
         Ok(())
     }
 
-    fn record_shell(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+    fn record_shell(&mut self, id: u64, params: &[Param], closed: bool) -> Result<(), Skip> {
         let faces = list(params.get(1))?
             .iter()
             .map(|p| ref_id(Some(p)))
             .collect::<Result<Vec<u64>, _>>()?;
-        self.file.shells.push(ShellRecord { id, faces });
+        self.file.shells.push(ShellRecord { id, faces, closed });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_oriented_shell(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        // Params: name, derived face list (*), shell element, orientation.
+        let element = ref_id(params.get(2))?;
+        let orientation = boolean(params.get(3))?;
+        self.file.oriented_shells.push(OrientedShellRecord {
+            id,
+            element,
+            orientation,
+        });
         self.built.insert(id, Built::Other);
         Ok(())
     }
 
     fn record_solid(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let shell = ref_id(params.get(1))?;
-        self.file.solids.push(SolidRecord { id, shell });
+        self.file.solids.push(SolidRecord {
+            id,
+            shell,
+            voids: Vec::new(),
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_brep_with_voids(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let shell = ref_id(params.get(1))?;
+        let voids = list(params.get(2))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        self.file.solids.push(SolidRecord { id, shell, voids });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_shell_model(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let boundaries = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        self.file
+            .shell_models
+            .push(ShellModelRecord { id, boundaries });
         self.built.insert(id, Built::Other);
         Ok(())
     }
@@ -2660,10 +2736,18 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
             file.shells,
             vec![ShellRecord {
                 id: 17,
-                faces: vec![16]
+                faces: vec![16],
+                closed: true
             }]
         );
-        assert_eq!(file.solids, vec![SolidRecord { id: 18, shell: 17 }]);
+        assert_eq!(
+            file.solids,
+            vec![SolidRecord {
+                id: 18,
+                shell: 17,
+                voids: Vec::new()
+            }]
+        );
         assert_eq!(file.total(), 18);
         assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
     }
@@ -2689,6 +2773,57 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
             vec![VertexLoopRecord { id: 3, vertex: 2 }]
         );
         assert!(file.unsupported.is_empty());
+    }
+
+    #[test]
+    fn shell_model_voids_and_oriented_shell_records_are_extracted() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=OPEN_SHELL('',());\n\
+#2=CLOSED_SHELL('',());\n\
+#3=ORIENTED_CLOSED_SHELL('',*,#2,.F.);\n\
+#4=SHELL_BASED_SURFACE_MODEL('',(#1,#3));\n\
+#5=BREP_WITH_VOIDS('',#2,(#3));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(
+            file.shells,
+            vec![
+                ShellRecord {
+                    id: 1,
+                    faces: Vec::new(),
+                    closed: false
+                },
+                ShellRecord {
+                    id: 2,
+                    faces: Vec::new(),
+                    closed: true
+                },
+            ]
+        );
+        assert_eq!(
+            file.oriented_shells,
+            vec![OrientedShellRecord {
+                id: 3,
+                element: 2,
+                orientation: false
+            }]
+        );
+        assert_eq!(
+            file.shell_models,
+            vec![ShellModelRecord {
+                id: 4,
+                boundaries: vec![1, 3]
+            }]
+        );
+        assert_eq!(
+            file.solids,
+            vec![SolidRecord {
+                id: 5,
+                shell: 2,
+                voids: vec![3]
+            }]
+        );
     }
 
     /// Streams a small Part 21 text through the real parser into the mapper.

@@ -231,6 +231,17 @@ impl BodyBuilder {
             .ok_or(BuildError::MissingPrerequisite)
     }
 
+    /// Adds a solid over an already-added outer shell and void shells.
+    pub fn add_solid_with_voids(
+        &mut self,
+        shell: ShellId,
+        voids: Vec<ShellId>,
+    ) -> Result<SolidId, BuildError> {
+        self.body
+            .add_solid_with_voids(shell, voids)
+            .ok_or(BuildError::MissingPrerequisite)
+    }
+
     /// Read-only look at the body under construction (diagnostics).
     pub fn peek(&self) -> &Body {
         &self.body
@@ -471,7 +482,8 @@ pub fn reflected_body(body: &Body, mirror: &Mirror) -> Option<Body> {
     for i in 0..topo.len_solids() {
         let solid = SolidId(i as u32);
         if let Some(shell) = topo.solid_shell(solid) {
-            out.add_solid(shell);
+            let voids = topo.solid_voids(solid).unwrap_or(&[]).to_vec();
+            out.add_solid_with_voids(shell, voids);
         }
     }
     let mut built = out;
@@ -535,7 +547,8 @@ pub fn transformed_body(body: &Body, t: &ocad_math::Rigid3) -> Body {
     for i in 0..topo.len_solids() {
         let solid = SolidId(i as u32);
         if let Some(shell) = topo.solid_shell(solid) {
-            out.add_solid(shell);
+            let voids = topo.solid_voids(solid).unwrap_or(&[]).to_vec();
+            out.add_solid_with_voids(shell, voids);
         }
     }
     out

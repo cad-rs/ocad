@@ -1,10 +1,13 @@
-//! STEP topology records to B-rep bodies (the WP1.6 bridge, minimal
-//! subset): one [`solid_body`] builds an oriented [`Body`] from a
-//! [`MANIFOLD_SOLID_BREP`] record, binding the mapped analytic surfaces
-//! and curves, orienting each face's loops by its bounds' roles (outer
-//! counter-clockwise around the outward normal, holes clockwise) so
-//! downstream measurement and classification can sum signed areas
-//! directly.
+//! STEP topology records to B-rep bodies (the WP1.6 bridge): [`solid_body`]
+//! builds an oriented [`Body`] from a `MANIFOLD_SOLID_BREP` or
+//! `BREP_WITH_VOIDS` record (outer shell plus void shells), while
+//! [`shell_body`] and [`shell_model_body`] build sheet bodies from a single
+//! shell or a `SHELL_BASED_SURFACE_MODEL` without a solid wrapper. The
+//! builder binds the mapped surfaces and curves, orienting each face's
+//! loops by its bounds' roles (outer counter-clockwise around the outward
+//! normal, holes clockwise) so downstream measurement and classification
+//! can sum signed areas directly; oriented-shell wrappers flip the face-use
+//! sense of every face in the shell.
 //!
 //! Edge parameter ranges are projections of the end vertices onto the
 //! carried curve (not the curve's natural domain), and `EDGE_CURVE`
@@ -310,27 +313,73 @@ fn add_edge_with_gap(
     })
 }
 
-/// Builds one oriented solid body from a `MANIFOLD_SOLID_BREP` record.
-pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Body, BrepError> {
-    let solid = file
-        .solids
-        .iter()
-        .find(|s| s.id == solid_id)
-        .ok_or(BrepError::Missing("solid"))?;
-    let shell = file
-        .shells
-        .iter()
-        .find(|s| s.id == solid.shell)
-        .ok_or(BrepError::Missing("shell"))?;
-    // The solid's own entity set, walked down the shell membership.
-    let mut face_ids: Vec<u64> = Vec::new();
-    for face in &shell.faces {
-        face_ids.push(*face);
+/// A shell reference resolved through any oriented-shell wrappers.
+#[derive(Debug, Clone, Copy)]
+struct ResolvedShell {
+    id: u64,
+    reversed: bool,
+}
+
+fn resolve_shell(file: &MappedFile, id: u64) -> Result<ResolvedShell, BrepError> {
+    let mut current = id;
+    let mut reversed = false;
+    let mut seen: Vec<u64> = Vec::new();
+    loop {
+        if seen.contains(&current) {
+            return Err(BrepError::Missing("shell"));
+        }
+        seen.push(current);
+        if file.shells.iter().any(|s| s.id == current) {
+            return Ok(ResolvedShell {
+                id: current,
+                reversed,
+            });
+        }
+        let Some(oriented) = file.oriented_shells.iter().find(|s| s.id == current) else {
+            return Err(BrepError::Missing("shell"));
+        };
+        if !oriented.orientation {
+            reversed = !reversed;
+        }
+        current = oriented.element;
     }
-    let faces: Vec<&crate::geom::FaceRecord> = face_ids
-        .iter()
-        .filter_map(|id| file.faces.iter().find(|f| f.id == *id))
-        .collect();
+}
+
+/// Builds one body from a set of resolved shells. When `solid_voids` is
+/// given, shells[0] is the outer shell, the listed shell indices are its
+/// void shells, and a solid wraps them; otherwise the result is a sheet
+/// body with only shells.
+fn build_shells_body(
+    file: &MappedFile,
+    shells: &[ResolvedShell],
+    solid_voids: Option<Vec<usize>>,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    if shells.is_empty() {
+        return Err(BrepError::Missing("shell"));
+    }
+    let mut faces: Vec<&crate::geom::FaceRecord> = Vec::new();
+    let mut face_index: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut shell_face_ids: Vec<Vec<u64>> = Vec::with_capacity(shells.len());
+    for spec in shells {
+        let shell = file
+            .shells
+            .iter()
+            .find(|s| s.id == spec.id)
+            .ok_or(BrepError::Missing("shell"))?;
+        for face_id in &shell.faces {
+            if !face_index.contains_key(face_id) {
+                let face = file
+                    .faces
+                    .iter()
+                    .find(|f| f.id == *face_id)
+                    .ok_or(BrepError::Missing("face"))?;
+                face_index.insert(*face_id, faces.len());
+                faces.push(face);
+            }
+        }
+        shell_face_ids.push(shell.faces.clone());
+    }
     let bound_of = |id: u64| file.bounds.iter().find(|b| b.id == id);
     let loop_of = |id: u64| file.loops.iter().find(|l| l.id == id);
     let vertex_loop_of = |id: u64| file.vertex_loops.iter().find(|l| l.id == id);
@@ -431,7 +480,6 @@ pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Bo
         degenerate_edges.insert(*loop_id, edge);
     }
     // Faces: bounds (with role and orientation) over oriented edge loops.
-    let mut face_map: BTreeMap<u64, FaceId> = BTreeMap::new();
     for face in &faces {
         let surface = match file.model.surface(face.surface) {
             Some(MappedSurface::Plane(p)) => Surface::Plane(p.clone()),
@@ -497,13 +545,12 @@ pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Bo
             }
             loops.push(Loop { uses });
         }
-        let id = builder
+        builder
             .add_face(surface, face.same_sense, loops, t)
             .map_err(|e| BrepError::Rejected {
                 entity: "face",
                 reason: e.to_string(),
             })?;
-        face_map.insert(face.id, id);
     }
     // Rebuild with the role-oriented loops (outer CCW, holes CW).
     let mut oriented = BodyBuilder::new();
@@ -546,9 +593,9 @@ pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Bo
                 })?;
         }
     }
-    // The built body's faces sit in `faces` order (the shell order).
-    for (face_index, face) in faces.iter().enumerate() {
-        let built_face = FaceId(face_index as u32);
+    // The built body's faces sit in `faces` order.
+    for (index, face) in faces.iter().enumerate() {
+        let built_face = FaceId(index as u32);
         let Some(built_geometry) = built.face(built_face).ok().cloned() else {
             continue;
         };
@@ -571,28 +618,91 @@ pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Bo
                 reason: e.to_string(),
             })?;
     }
-    let mut face_uses = Vec::new();
-    for face in &shell.faces {
-        let id = face_map
-            .get(face)
-            .copied()
-            .ok_or(BrepError::Missing("face"))?;
-        face_uses.push(FaceUse {
-            face: id,
-            sense: Sense::Forward,
-        });
+    let mut shell_ids = Vec::with_capacity(shells.len());
+    for (spec, face_ids_in_shell) in shells.iter().zip(&shell_face_ids) {
+        let mut face_uses = Vec::with_capacity(face_ids_in_shell.len());
+        for face_id in face_ids_in_shell {
+            let index = *face_index.get(face_id).ok_or(BrepError::Missing("face"))?;
+            face_uses.push(FaceUse {
+                face: FaceId(index as u32),
+                sense: if spec.reversed {
+                    Sense::Reversed
+                } else {
+                    Sense::Forward
+                },
+            });
+        }
+        let id = oriented
+            .add_shell(face_uses, t)
+            .map_err(|e| BrepError::Rejected {
+                entity: "shell",
+                reason: e.to_string(),
+            })?;
+        shell_ids.push(id);
     }
-    let shell = oriented
-        .add_shell(face_uses, t)
-        .map_err(|e| BrepError::Rejected {
-            entity: "shell",
-            reason: e.to_string(),
-        })?;
-    oriented.add_solid(shell).map_err(|e| BrepError::Rejected {
-        entity: "solid",
-        reason: e.to_string(),
-    })?;
+    if let Some(void_indices) = solid_voids {
+        let outer = shell_ids
+            .first()
+            .copied()
+            .ok_or(BrepError::Missing("shell"))?;
+        let mut voids = Vec::with_capacity(void_indices.len());
+        for index in void_indices {
+            let void = shell_ids
+                .get(index)
+                .copied()
+                .ok_or(BrepError::Missing("shell"))?;
+            voids.push(void);
+        }
+        oriented
+            .add_solid_with_voids(outer, voids)
+            .map_err(|e| BrepError::Rejected {
+                entity: "solid",
+                reason: e.to_string(),
+            })?;
+    }
     Ok(oriented.build())
+}
+
+/// Builds one oriented solid body from a `MANIFOLD_SOLID_BREP` or
+/// `BREP_WITH_VOIDS` record (outer shell plus any void shells).
+pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Body, BrepError> {
+    let solid = file
+        .solids
+        .iter()
+        .find(|s| s.id == solid_id)
+        .ok_or(BrepError::Missing("solid"))?;
+    let mut shells = vec![resolve_shell(file, solid.shell)?];
+    for void_ref in &solid.voids {
+        shells.push(resolve_shell(file, *void_ref)?);
+    }
+    let void_indices = (1..shells.len()).collect();
+    build_shells_body(file, &shells, Some(void_indices), t)
+}
+
+/// Builds one oriented sheet body from a closed or open shell (or an
+/// oriented shell wrapper) without wrapping it in a solid.
+pub fn shell_body(file: &MappedFile, shell_id: u64, t: &Tolerances) -> Result<Body, BrepError> {
+    let shell = resolve_shell(file, shell_id)?;
+    build_shells_body(file, &[shell], None, t)
+}
+
+/// Builds one oriented sheet body from a `SHELL_BASED_SURFACE_MODEL`:
+/// every boundary shell becomes a body shell and no solid is created.
+pub fn shell_model_body(
+    file: &MappedFile,
+    model_id: u64,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let model = file
+        .shell_models
+        .iter()
+        .find(|m| m.id == model_id)
+        .ok_or(BrepError::Missing("shell model"))?;
+    let mut shells = Vec::with_capacity(model.boundaries.len());
+    for boundary in &model.boundaries {
+        shells.push(resolve_shell(file, *boundary)?);
+    }
+    build_shells_body(file, &shells, None, t)
 }
 
 /// Unused alias kept for callers reaching for the edge payload type.
@@ -678,6 +788,89 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert!((assembled.range.0 - 0.0).abs() < 1e-12);
         assert!((assembled.range.1 - 1.0).abs() < 1e-12);
         assert!(assembled.gap < 1e-12);
+    }
+
+    const QUAD_SHELLS: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#3=CARTESIAN_POINT('',(1.,1.,0.));\n\
+#4=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#5=VERTEX_POINT('',#1);\n\
+#6=VERTEX_POINT('',#2);\n\
+#7=VERTEX_POINT('',#3);\n\
+#8=VERTEX_POINT('',#4);\n\
+#9=DIRECTION('',(0.,0.,1.));\n\
+#10=DIRECTION('',(1.,0.,0.));\n\
+#11=DIRECTION('',(0.,1.,0.));\n\
+#12=DIRECTION('',(-1.,0.,0.));\n\
+#13=DIRECTION('',(0.,-1.,0.));\n\
+#14=VECTOR('',#10,1.);\n\
+#15=VECTOR('',#11,1.);\n\
+#16=VECTOR('',#12,1.);\n\
+#17=VECTOR('',#13,1.);\n\
+#18=LINE('',#1,#14);\n\
+#19=LINE('',#2,#15);\n\
+#20=LINE('',#3,#16);\n\
+#21=LINE('',#4,#17);\n\
+#22=EDGE_CURVE('',#5,#6,#18,.T.);\n\
+#23=EDGE_CURVE('',#6,#7,#19,.T.);\n\
+#24=EDGE_CURVE('',#7,#8,#20,.T.);\n\
+#25=EDGE_CURVE('',#8,#5,#21,.T.);\n\
+#26=ORIENTED_EDGE('',*,*,#22,.T.);\n\
+#27=ORIENTED_EDGE('',*,*,#23,.T.);\n\
+#28=ORIENTED_EDGE('',*,*,#24,.T.);\n\
+#29=ORIENTED_EDGE('',*,*,#25,.T.);\n\
+#30=EDGE_LOOP('',(#26,#27,#28,#29));\n\
+#31=FACE_OUTER_BOUND('',#30,.T.);\n\
+#32=AXIS2_PLACEMENT_3D('',#1,#9,#10);\n\
+#33=PLANE('',#32);\n\
+#34=ADVANCED_FACE('',(#31),#33,.T.);\n\
+#35=OPEN_SHELL('',(#34));\n\
+#36=CLOSED_SHELL('',(#34));\n\
+#37=ORIENTED_CLOSED_SHELL('',*,#36,.F.);\n\
+#38=SHELL_BASED_SURFACE_MODEL('',(#35));\n\
+#39=SHELL_BASED_SURFACE_MODEL('',(#37));\n\
+#40=BREP_WITH_VOIDS('',#36,(#37));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn shell_model_builds_sheet_bodies_and_applies_orientation() {
+        let file = parse_text(QUAD_SHELLS);
+        let sheet = shell_model_body(&file, 38, &Tolerances::spike()).unwrap();
+        assert_eq!(sheet.topo().len_faces(), 1);
+        assert_eq!(sheet.topo().len_shells(), 1);
+        assert_eq!(sheet.topo().len_solids(), 0);
+        assert_eq!(
+            sheet.topo().shell_faces(ocad_topo::ShellId(0)).unwrap()[0].sense,
+            Sense::Forward
+        );
+        let direct = shell_body(&file, 35, &Tolerances::spike()).unwrap();
+        assert_eq!(direct.topo().len_faces(), 1);
+        assert_eq!(direct.topo().len_solids(), 0);
+        let oriented = shell_model_body(&file, 39, &Tolerances::spike()).unwrap();
+        assert_eq!(
+            oriented.topo().shell_faces(ocad_topo::ShellId(0)).unwrap()[0].sense,
+            Sense::Reversed
+        );
+    }
+
+    #[test]
+    fn brep_with_voids_links_void_shells_to_the_solid() {
+        let file = parse_text(QUAD_SHELLS);
+        let body = solid_body(&file, 40, &Tolerances::spike()).unwrap();
+        assert_eq!(body.topo().len_faces(), 1);
+        assert_eq!(body.topo().len_shells(), 2);
+        assert_eq!(body.topo().len_solids(), 1);
+        let solid = body.solid(ocad_topo::SolidId(0)).unwrap();
+        assert_eq!(solid.voids.len(), 1);
+        assert_eq!(
+            body.topo().shell_faces(solid.shell).unwrap()[0].sense,
+            Sense::Forward
+        );
+        assert_eq!(
+            body.topo().shell_faces(solid.voids[0]).unwrap()[0].sense,
+            Sense::Reversed
+        );
     }
 
     #[test]

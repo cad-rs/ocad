@@ -2,8 +2,8 @@
 //!
 //! Entities live in `Vec` tables addressed by 32-bit typed indices; a face
 //! owns its loops inline, a shell lists its faces with orientation, and a
-//! solid references one shell. No geometry here — [`ocad_brep`] binds points,
-//! curves, and surfaces to these indices.
+//! solid references one outer shell plus any void shells. No geometry here —
+//! [`ocad_brep`] binds points, curves, and surfaces to these indices.
 //!
 //! Kernel crate: pure computation (chapter 6, rule 4).
 
@@ -153,11 +153,14 @@ pub struct ShellData {
     pub faces: Vec<FaceUse>,
 }
 
-/// Solid payload: one bounding shell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Solid payload: one outer bounding shell and the void shells enclosed by
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolidData {
-    /// The (closed) shell of the solid.
+    /// The outer (closed) shell of the solid.
     pub shell: ShellId,
+    /// Closed shells bounding internal voids.
+    pub voids: Vec<ShellId>,
 }
 
 /// The topology arena.
@@ -267,17 +270,31 @@ impl Topology {
 
     /// Adds a solid over one (already added) shell.
     pub fn add_solid(&mut self, shell: ShellId) -> Option<SolidId> {
-        if shell.0 as usize >= self.shells.len() {
+        self.add_solid_with_voids(shell, Vec::new())
+    }
+
+    /// Adds a solid over an outer shell and its void shells (all already
+    /// added).
+    pub fn add_solid_with_voids(&mut self, shell: ShellId, voids: Vec<ShellId>) -> Option<SolidId> {
+        let in_range = |s: ShellId| (s.0 as usize) < self.shells.len();
+        if !in_range(shell) || !voids.iter().all(|&s| in_range(s)) {
             return None;
         }
         let id = SolidId(self.solids.len() as u32);
-        self.solids.push(SolidData { shell });
+        self.solids.push(SolidData { shell, voids });
         Some(id)
     }
 
-    /// Shell of `solid`.
+    /// Outer shell of `solid`.
     pub fn solid_shell(&self, solid: SolidId) -> Option<ShellId> {
         self.solids.get(solid.0 as usize).map(|s| s.shell)
+    }
+
+    /// Void shells of `solid`.
+    pub fn solid_voids(&self, solid: SolidId) -> Option<&[ShellId]> {
+        self.solids
+            .get(solid.0 as usize)
+            .map(|s| s.voids.as_slice())
     }
 
     /// Every (loop position, edge use) of one face, in loop order.
@@ -351,7 +368,14 @@ mod tests {
         ]);
         let solid = topo.add_solid(shell).unwrap();
         assert_eq!(topo.solid_shell(solid), Some(shell));
+        assert_eq!(topo.solid_voids(solid), Some(&[][..]));
         assert_eq!(topo.len_solids(), 1);
+
+        let void_shell = topo.add_shell(Vec::new());
+        let voided = topo.add_solid_with_voids(shell, vec![void_shell]).unwrap();
+        assert_eq!(topo.solid_shell(voided), Some(shell));
+        assert_eq!(topo.solid_voids(voided), Some(&[void_shell][..]));
+        assert_eq!(topo.len_solids(), 2);
     }
 
     #[test]
