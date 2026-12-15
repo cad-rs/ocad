@@ -36,6 +36,18 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
         matches!(self.surface, ocad_brep::Surface::Spline(_))
     }
 
+    fn is_singular(&self, u: f64, v: f64) -> bool {
+        if !matches!(self.surface, ocad_brep::Surface::Revolution(_)) {
+            return false;
+        }
+        let Ok((su, sv)) = surface_derivatives(self.surface, u, v) else {
+            return false;
+        };
+        let (a, b) = (su.norm(), sv.norm());
+        let hi = a.max(b);
+        hi > 1.0e-300 && a.min(b) <= 1.0e-9 * hi
+    }
+
     fn derivatives(
         &self,
         u: f64,
@@ -428,6 +440,9 @@ pub fn pair_result_with_start(
         (Some(x), Some(y)) => {
             match ocad_geomalgo::intersect_analytic_in(&x, &y, &tolerances, a.window, b.window) {
                 Ok(result) => Ok(result),
+                Err(ocad_geomalgo::IntersectError::InfiniteSectionCurve) => {
+                    Err("No intersections found!\n".to_string())
+                }
                 Err(e) => match (
                     swept_port(&a.surface, a.window),
                     swept_port(&b.surface, b.window),
@@ -545,6 +560,23 @@ pub(crate) fn uv_on(surface: &Surface, p: nalgebra::Point3<f64>) -> Option<(f64,
             ))
         }
         Surface::Extrusion(e) => {
+            // A straight profile has no finite natural domain to seed from:
+            // solve the ruling line's closest point directly (the prism's
+            // planar walls are extrusions of line edges).
+            if let Curve3::Line(line) = &e.basis {
+                let d = line.derivative();
+                let dir = e.dir;
+                let dd = d.dot(&dir);
+                let denom = 1.0 - dd * dd;
+                if denom > 1.0e-24 {
+                    let r = p - line.origin();
+                    let rd = r.dot(&d);
+                    let rr = r.dot(&dir);
+                    let u = (rd - dd * rr) / denom;
+                    let v = (rr - dd * rd) / denom;
+                    return Some((u, v));
+                }
+            }
             // v is the offset along the ruling direction; u the profile
             // parameter where the profile passes p's ruling line.
             let dir = e.dir;
@@ -620,6 +652,52 @@ pub(crate) fn uv_on(surface: &Surface, p: nalgebra::Point3<f64>) -> Option<(f64,
             } else {
                 return None;
             };
+            if bounded {
+                // Refine the profile parameter against the target's
+                // meridian coordinates; a seed sitting on the collapsed
+                // axis point has no radial direction for the 2D Newton.
+                let span = v1 - v0;
+                if v <= v0 + 1.0e-12 * span {
+                    v = v0 + 1.0e-6 * span;
+                } else if v >= v1 - 1.0e-12 * span {
+                    v = v1 - 1.0e-6 * span;
+                }
+                for _ in 0..12 {
+                    let Ok(qp) = s.basis.point(v) else { break };
+                    let qrel = qp - s.origin;
+                    let a = qrel.dot(&s.dir);
+                    let radial = qrel - s.dir * a;
+                    let r = radial.norm();
+                    let Ok(dq) = s.basis.derivative(v) else {
+                        break;
+                    };
+                    let da = dq.dot(&s.dir);
+                    let dqp = dq - s.dir * da;
+                    let dr = if r > 1.0e-30 {
+                        radial.dot(&dqp) / r
+                    } else if v <= v0 {
+                        dqp.norm()
+                    } else if v >= v1 {
+                        -dqp.norm()
+                    } else {
+                        dqp.norm()
+                    };
+                    let denom = da * da + dr * dr;
+                    if denom <= 1.0e-30 {
+                        break;
+                    }
+                    let step = -((a - axial_p) * da + (r - r_p) * dr) / denom;
+                    if !step.is_finite() {
+                        break;
+                    }
+                    let next = (v + step).clamp(v0, v1);
+                    if (next - v).abs() <= 1.0e-14 * (1.0 + v.abs()) {
+                        v = next;
+                        break;
+                    }
+                    v = next;
+                }
+            }
             let Ok(q) = s.basis.point(v) else {
                 return None;
             };
@@ -1312,12 +1390,23 @@ pub(crate) fn clip_to_windows(
             pieces.push((t0, t1));
         }
         for (t0, t1) in pieces {
-            let (Some(p0), Some(p1)) = (section_point(curve, t0), section_point(curve, t1)) else {
+            let (Some(p0), Some(_p1)) = (section_point(curve, t0), section_point(curve, t1)) else {
                 continue;
             };
             // Sub-chord fragments are the reference's part-granularity
             // rejects (its part tolerance sits at the confusion scale).
-            if (p1 - p0).norm() < 8.0 * ocad_kernel::precision::LINEAR {
+            // Measure the sampled path, not just the endpoint chord, so a
+            // closed section loop whose endpoints coincide survives.
+            let mut path_len = 0.0;
+            let mut prev = p0;
+            for k in 1..=8 {
+                let t = t0 + (t1 - t0) * (k as f64 / 8.0);
+                if let Some(p) = section_point(curve, t) {
+                    path_len += (p - prev).norm();
+                    prev = p;
+                }
+            }
+            if path_len < 8.0 * ocad_kernel::precision::LINEAR {
                 continue;
             }
             out.push(ClipPiece {
@@ -1474,7 +1563,9 @@ pub fn intersect(session: &mut Session, args: &[String]) -> Result<String, Strin
             Ok(names.join(" "))
         }
         // The reference answers an empty pair silently: nothing is stored,
-        // the script keeps running (the result name stays unset).
+        // the script keeps running (the result name stays unset). Its
+        // infinite-section-curve rejection surfaces as a Tcl error.
+        Err(e) if e == "No intersections found!\n" => Err(e),
         _ => Ok(String::new()),
     }
 }

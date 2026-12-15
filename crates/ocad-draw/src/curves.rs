@@ -953,6 +953,51 @@ fn dump_surface(surf: &crate::session::CarrierSurface) -> String {
     }
 }
 
+fn dump_spline3(s: &ocad_geom::BSplineCurve) -> String {
+    let controls = s.controls();
+    let rational = controls.iter().any(|c| (c.w - 1.0).abs() > 1.0e-12);
+    let mut knots: Vec<(f64, i32)> = Vec::new();
+    for &k in s.knots() {
+        match knots.last_mut() {
+            Some((value, mult)) if *value == k => *mult += 1,
+            _ => knots.push((k, 1)),
+        }
+    }
+    let mut out = String::from("BSplineCurve");
+    if rational {
+        out.push_str(" rational");
+    }
+    out.push_str(&format!(
+        "\n  Degree {}, {} Poles, {}  Knots\nPoles :\n",
+        s.degree(),
+        controls.len(),
+        knots.len()
+    ));
+    for (i, c) in controls.iter().enumerate() {
+        out.push_str(&format!(
+            "\n  {:2} : {}, {}, {} ",
+            i + 1,
+            crate::props::occt_double_prec(c.x, 15),
+            crate::props::occt_double_prec(c.y, 15),
+            crate::props::occt_double_prec(c.z, 15)
+        ));
+        if rational {
+            out.push_str(&format!("{} ", crate::props::occt_double_prec(c.w, 15)));
+        }
+    }
+    out.push_str("\nKnots :\n");
+    for (i, (k, mult)) in knots.iter().enumerate() {
+        out.push_str(&format!(
+            "\n  {:2} :  {} {}",
+            i + 1,
+            crate::props::occt_double_prec(*k, 15),
+            mult
+        ));
+    }
+    out.push_str("\n\n");
+    out
+}
+
 fn dump_curve3(curve: &Curve3, v: &crate::session::Carrier3) -> String {
     let _ = v;
     let trimmed = |s: &str| s.to_string();
@@ -1066,9 +1111,7 @@ fn dump_curve3(curve: &Curve3, v: &crate::session::Carrier3) -> String {
                 crate::props::occt_double_prec(c.minor_radius(), 15)
             )
         }
-        Curve3::Spline(s) => {
-            format!("BSplineCurve degree {}\n", s.degree())
-        }
+        Curve3::Spline(s) => dump_spline3(s),
         // The reference recursive dump format: the restriction parameters
         // ride the window, the basis curve dump follows.
         Curve3::Trimmed(t2) => format!(

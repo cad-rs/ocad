@@ -70,6 +70,13 @@ pub trait ParamSurface {
     fn is_spline(&self) -> bool {
         false
     }
+    /// Whether `(u, v)` is a parameterization singularity (a point where
+    /// one surface derivative collapses, e.g. a revolution pole); the
+    /// walking tier stops the line there instead of sliding on the
+    /// collapsed preimage.
+    fn is_singular(&self, _u: f64, _v: f64) -> bool {
+        false
+    }
     /// Explicit seed-mesh sample counts `(u, v)` for this carrier (the
     /// reference's surface-type sampling ladder); `None` falls back to the
     /// span-proportional density.
@@ -280,6 +287,9 @@ pub fn march_imp_param(
     let seed_du = wu * 1.0e-4;
     let seed_dv = wv * 1.0e-4;
     let mut push_seed = |m: [f64; 2]| {
+        if ps.is_singular(m[0], m[1]) {
+            return;
+        }
         if seeds
             .iter()
             .all(|q| (q[0] - m[0]).abs() > seed_du || (q[1] - m[1]).abs() > seed_dv)
@@ -420,6 +430,7 @@ pub fn march_imp_param(
             if direction < 0.0 && closed {
                 break;
             }
+            let mut hit_singular = false;
             let sink = if direction > 0.0 {
                 &mut forward
             } else {
@@ -556,6 +567,11 @@ pub fn march_imp_param(
                 let Ok(p) = ps.point(cand[0], cand[1]) else {
                     break;
                 };
+                if ps.is_singular(cand[0], cand[1]) {
+                    sink.push(p);
+                    hit_singular = true;
+                    break;
+                }
                 let chord = p - last_p;
                 let norme = chord.norm_squared();
 
@@ -746,6 +762,7 @@ pub fn march_imp_param(
                     // The prediction crossed the frame and the solve
                     // landed pinned on it: the level set leaves the
                     // carrier there, so the line ends at this landing.
+                    uv = cand;
                     break;
                 }
                 uv = cand;
@@ -766,7 +783,8 @@ pub fn march_imp_param(
             }
             // A walk that rests pinned on a non-periodic window edge
             // leaves the carrier beyond it: that end is hard for splicing.
-            let bound_end = (ps.u_period().is_none() && (uv[0] <= win.0.0 || uv[0] >= win.0.1))
+            let bound_end = hit_singular
+                || (ps.u_period().is_none() && (uv[0] <= win.0.0 || uv[0] >= win.0.1))
                 || (ps.v_period().is_none() && (uv[1] <= win.1.0 || uv[1] >= win.1.1));
             if direction > 0.0 {
                 tail_hard = bound_end;
@@ -1604,6 +1622,80 @@ pub(crate) fn march_param_pair_split(
     march_param_pair_impl(a, b, t, None, true)
 }
 
+/// Residual of an exact tangency between two carrier surfaces: the 3D
+/// coincidence rows plus the normalized normal cross product. Its zeros
+/// are the points where the intersection curve reaches a tangent contact.
+fn tangency_residual(joint: &Joint, x: &[f64; 4]) -> Option<[f64; 6]> {
+    let (pa, pb, d) = joint.eval(x)?;
+    let n1 = d[0].cross(&d[1]);
+    let n2 = d[2].cross(&d[3]);
+    let denom = n1.norm() * n2.norm();
+    if denom <= 1.0e-300 {
+        return None;
+    }
+    let c = n1.cross(&n2) / denom;
+    Some([pa.x - pb.x, pa.y - pb.y, pa.z - pb.z, c.x, c.y, c.z])
+}
+
+/// Completes a walk that stalled just short of a tangent contact by solving
+/// coincidence plus parallel normals from its last parameter point.
+fn refine_tangency(joint: &Joint, x0: &[f64; 4]) -> Option<[f64; 4]> {
+    let mut x = *x0;
+    let norm2 = |r: &[f64; 6]| r.iter().map(|v| v * v).sum::<f64>();
+    let mut r = tangency_residual(joint, &x)?;
+    let mut res = norm2(&r);
+    for _ in 0..24 {
+        if res.sqrt() <= 1.0e-13 {
+            return Some(x);
+        }
+        let mut jac = [[0.0f64; 4]; 6];
+        for k in 0..4 {
+            let h = 1.0e-7 * (1.0 + x[k].abs());
+            let mut xp = x;
+            let mut xm = x;
+            xp[k] += h;
+            xm[k] -= h;
+            let rp = tangency_residual(joint, &xp)?;
+            let rm = tangency_residual(joint, &xm)?;
+            for row in 0..6 {
+                jac[row][k] = (rp[row] - rm[row]) / (2.0 * h);
+            }
+        }
+        let mut gram = [[0.0f64; 4]; 4];
+        let mut rhs = [0.0f64; 4];
+        for a in 0..4 {
+            for b in 0..4 {
+                gram[a][b] = (0..6).map(|row| jac[row][a] * jac[row][b]).sum();
+            }
+            rhs[a] = -(0..6).map(|row| jac[row][a] * r[row]).sum::<f64>();
+        }
+        let delta = solve(&gram, &rhs)?;
+        let mut alpha = 1.0;
+        let mut accepted = false;
+        for _ in 0..8 {
+            let mut trial = x;
+            for k in 0..4 {
+                trial[k] += alpha * delta[k];
+            }
+            if let Some(rt) = tangency_residual(joint, &trial) {
+                let nt = norm2(&rt);
+                if nt < res {
+                    x = trial;
+                    r = rt;
+                    res = nt;
+                    accepted = true;
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+    (res.sqrt() <= 1.0e-11).then_some(x)
+}
+
 fn march_param_pair_impl(
     a: &dyn ParamSurface,
     b: &dyn ParamSurface,
@@ -2017,21 +2109,21 @@ fn march_param_pair_impl(
                             && ((cand[k] - lo).abs() <= span * 1.0e-9
                                 || (cand[k] - hi).abs() <= span * 1.0e-9)
                     });
-                    if border {
-                        if let Some((pa_now, _, _)) = joint.eval(&cand) {
-                            if sink
-                                .last()
-                                .is_none_or(|q| (q - pa_now).norm() > extent * 1.0e-5)
-                            {
-                                sink.push(pa_now);
-                                sink_m.push(metric(&d_cand));
-                            }
+                    let _ = border;
+                    x = cand;
+                    if let Some((pa_now, _, _)) = joint.eval(&cand) {
+                        if sink
+                            .last()
+                            .is_none_or(|q| (q - pa_now).norm() > extent * 1.0e-5)
+                        {
+                            sink.push(pa_now);
+                            sink_m.push(metric(&d_cand));
                         }
-                        if direction > 0.0 {
-                            tail_hard = true;
-                        } else {
-                            head_hard = true;
-                        }
+                    }
+                    if direction > 0.0 {
+                        tail_hard = true;
+                    } else {
+                        head_hard = true;
                     }
                     break;
                 }
@@ -2332,6 +2424,42 @@ fn march_param_pair_impl(
                     }
                 }
             }
+            if sink.len() > 1 {
+                if let Some((_, _, d_end)) = joint.eval(&x) {
+                    if metric(&d_end) < 1.0e-2 {
+                        if let Some(tx) = refine_tangency(&joint, &x) {
+                            let windows = [win_a.0, win_a.1, win_b.0, win_b.1];
+                            let inside = (0..4).all(|k| {
+                                let (lo, hi) = windows[k];
+                                let span = (hi - lo).abs();
+                                let pad = if span.is_finite() { span * 1.0e-8 } else { 0.0 };
+                                tx[k] >= lo - pad && tx[k] <= hi + pad
+                            });
+                            if inside {
+                                if let Some((pt, _, d_t)) = joint.eval(&tx) {
+                                    if let Some(last) = sink.last_mut() {
+                                        let dist = (pt - *last).norm();
+                                        if dist <= extent * 1.0e-9 {
+                                            *last = pt;
+                                            if let Some(m) = sink_m.last_mut() {
+                                                *m = metric(&d_t);
+                                            }
+                                        } else if dist < extent * 1.0e-3 {
+                                            sink.push(pt);
+                                            sink_m.push(metric(&d_t));
+                                        }
+                                    }
+                                    if direction > 0.0 {
+                                        tail_hard = true;
+                                    } else {
+                                        head_hard = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if sink.len() <= 1 {
                 let seed_border = (0..4).any(|k| {
                     let (lo, hi) = windows[k];
@@ -2362,6 +2490,17 @@ fn march_param_pair_impl(
             {
                 line.push(*p);
                 line_m.push(backward_m.get(idx).copied().unwrap_or(1.0));
+            }
+        }
+        // The dedup spacing above is coarser than the step collapse near a
+        // tangent contact; the walk's final endpoint must survive so a
+        // refined tangency is not dropped.
+        if let (Some(&end), Some(last)) = (backward.last(), line.last_mut()) {
+            if *last != end {
+                *last = end;
+                if let Some(m) = line_m.last_mut() {
+                    *m = backward_m.last().copied().unwrap_or(*m);
+                }
             }
         }
         // A closed line smaller than one seed-cell diagonal is a numerical

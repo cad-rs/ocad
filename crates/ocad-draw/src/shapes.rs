@@ -185,8 +185,20 @@ pub fn explode(session: &mut Session, args: &[String]) -> Result<String, String>
     let Some(body) = session.shape(&name) else {
         return Err(format!("{name} is not a shape"));
     };
-    // The untyped form walks the body's highest stored level down:
-    // solids, then shells, then faces, then edges.
+    // The untyped form on a restored compound reproduces the reference's
+    // direct-child iteration (a compound of a solid and a free wire keeps
+    // both); other shapes walk the body's highest stored level down.
+    if letter == ' ' {
+        if let Some(children) = session.shape_children(&name) {
+            let mut names = Vec::with_capacity(children.len());
+            for (k, child) in children.into_iter().enumerate() {
+                let child_name = format!("{name}_{}", k + 1);
+                session.set_shape(&child_name, child);
+                names.push(child_name);
+            }
+            return Ok(names.join(" "));
+        }
+    }
     let exploded = if letter == ' ' {
         let topo = body.topo();
         if topo.len_solids() > 0 {
@@ -321,10 +333,21 @@ pub fn mkedge(session: &mut Session, args: &[String]) -> Result<String, String> 
     Ok(String::new())
 }
 
-/// `trimu`/`trimv result name u1 u2 [sense]`: the surface cut to the
-/// parameter window (our carrier keeps the window beside the basis
-/// surface).
-pub fn trim_surface(session: &mut Session, args: &[String]) -> Result<String, String> {
+/// `trimu result name u1 u2 [sense]`: cut the u window.
+pub fn trimu(session: &mut Session, args: &[String]) -> Result<String, String> {
+    trim_surface(session, args, true)
+}
+
+/// `trimv result name v1 v2 [sense]`: cut the v window.
+pub fn trimv(session: &mut Session, args: &[String]) -> Result<String, String> {
+    trim_surface(session, args, false)
+}
+
+fn trim_surface(
+    session: &mut Session,
+    args: &[String],
+    direction_u: bool,
+) -> Result<String, String> {
     if args.len() < 4 || args.len() > 5 {
         return Err("trim: need result, name, u1, u2, [sense]".to_string());
     }
@@ -333,12 +356,20 @@ pub fn trim_surface(session: &mut Session, args: &[String]) -> Result<String, St
     };
     let u1 = crate::session::real(session, &args[2])?;
     let u2 = crate::session::real(session, &args[3])?;
-    let direction_u = args[0].eq_ignore_ascii_case("trimu");
     let base = carrier.bounds();
     let window = if direction_u {
         (u1, u2, base.2, base.3)
     } else {
-        (base.0, base.1, u1, u2)
+        let (v1, v2) = match &carrier.surface {
+            ocad_brep::Surface::Cone(c) => {
+                // The command's V is the reference cone parameter; this
+                // carrier's axial v maps as v_zero + cos(semi_angle) * V.
+                let scale = ocad_math::deterministic::cos(c.semi_angle());
+                (c.v_zero() + scale * u1, c.v_zero() + scale * u2)
+            }
+            _ => (u1, u2),
+        };
+        (base.0, base.1, v1, v2)
     };
     session.set_surface(
         &args[0],
@@ -612,13 +643,23 @@ mod tests {
         let mut s = Session::new();
         s.set_shape("w", cylinder_body(0.0, 0.0, 5.0, 0.0, 10.0));
         mksurface(&mut s, &["surf".into(), "w".into()]).unwrap();
-        trim_surface(
+        trimv(
             &mut s,
             &["cut".into(), "surf".into(), "2".into(), "7".into()],
         )
         .unwrap();
         let carrier = s.surface("cut").unwrap();
         assert_eq!(carrier.bounds(), (0.0, std::f64::consts::TAU, 2.0, 7.0));
+        trimu(
+            &mut s,
+            &["cutu".into(), "surf".into(), "0.5".into(), "2.5".into()],
+        )
+        .unwrap();
+        let carrier = s.surface("cutu").unwrap();
+        assert_eq!(
+            carrier.bounds(),
+            (0.5, 2.5, f64::NEG_INFINITY, f64::INFINITY)
+        );
     }
 
     /// `bounds` stores the surface domain into the number variables.

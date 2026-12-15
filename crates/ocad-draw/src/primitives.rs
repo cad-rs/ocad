@@ -7,13 +7,14 @@
 //! Covered argument forms (the corpus's usage envelope: 902 of 973
 //! pcylinder and 288 of 325 pcone invocations):
 //! - `pcylinder name R H` — origin, +Z axis;
-//! - `pcone name R1 R2 H` — conical frustum on +Z, both radii positive.
+//! - `pcone name R1 R2 H` — conical frustum on +Z, both radii positive;
+//! - `pcone name plane R1 R2 H` — the same frustum placed on a plane
+//!   surface's frame (the reference's `plane(Ax2)` argument).
 //!
-//! The plane-argument and partial-angle forms (the rest of the envelope)
-//! error cleanly for now; the wedge lateral and the plane-frame placement
-//! are their own slice.
+//! The partial-angle forms error cleanly for now; the wedge lateral is its
+//! own slice.
 
-use crate::bodies::{cone_body, cylinder_body};
+use crate::bodies::{cone_body, cylinder_body, framed_cone_body};
 use crate::session::{Session, try_real};
 
 /// `pcylinder name R H` / `cylinder name R H` (the reference primitive
@@ -29,16 +30,50 @@ pub fn pcylinder(session: &mut Session, args: &[String]) -> Result<String, Strin
     Ok(String::new())
 }
 
-/// `pcone name R1 R2 H` / `cone name R1 R2 H` (the frustum form; the
-/// apex forms and plane placements stay pending).
+/// `pcone name [plane] R1 R2 H [angle]` / `cone name ...` (the reference
+/// primitive command; the frustum forms carried, the partial-angle form
+/// rejected).
 pub fn pcone(session: &mut Session, args: &[String]) -> Result<String, String> {
-    if args.len() != 4 {
+    let n = args.len();
+    let plane_first = n >= 4 && try_real(session, &args[1]).is_none();
+    let (frame, base) = if plane_first {
+        let Some(carrier) = session.surface(&args[1]) else {
+            return Err("Syntax error".to_string());
+        };
+        let ocad_brep::Surface::Plane(plane) = carrier.surface else {
+            return Err("Syntax error".to_string());
+        };
+        (Some(plane), 2usize)
+    } else {
+        (None, 1usize)
+    };
+    let expected = if plane_first { 5 } else { 4 };
+    if n != expected && n != expected + 1 {
         return Err("Syntax error".to_string());
     }
-    let r1 = try_real(session, &args[1]).ok_or("Syntax error")?;
-    let r2 = try_real(session, &args[2]).ok_or("Syntax error")?;
-    let height = try_real(session, &args[3]).ok_or("Syntax error")?;
-    let body = cone_body(0.0, 0.0, r1, r2, 0.0, height)?;
+    if n == expected + 1 {
+        return Err("pcone: partial cone angles are not supported".to_string());
+    }
+    let r1 = try_real(session, &args[base]).ok_or("Syntax error")?;
+    let r2 = try_real(session, &args[base + 1]).ok_or("Syntax error")?;
+    let height = try_real(session, &args[base + 2]).ok_or("Syntax error")?;
+    let body = match frame {
+        Some(plane) => {
+            if r2 <= 0.0 {
+                return Err("pcone: the plane form needs both radii positive".to_string());
+            }
+            framed_cone_body(
+                plane.origin(),
+                plane.normal(),
+                plane.u_dir(),
+                plane.v_dir(),
+                r1,
+                r2,
+                height,
+            )?
+        }
+        None => cone_body(0.0, 0.0, r1, r2, 0.0, height)?,
+    };
     session.set_shape(&args[0], body);
     Ok(String::new())
 }

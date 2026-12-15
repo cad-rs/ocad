@@ -926,6 +926,179 @@ pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result
     Ok(finish(b, out_faces))
 }
 
+/// Conical frustum on an arbitrary right-handed frame: the base ring sits
+/// at `origin` with radius `r1`, the top ring at `origin + axis * height`
+/// with radius `r2`. The half-angle is signed and the axial parameter zero
+/// is the base ring's frame, matching the reference construction.
+pub fn framed_cone_body(
+    origin: Point3<f64>,
+    axis: Vector3<f64>,
+    x_dir: Vector3<f64>,
+    y_dir: Vector3<f64>,
+    r1: f64,
+    r2: f64,
+    height: f64,
+) -> Result<Body, String> {
+    if r1 <= 0.0 || r2 <= 0.0 {
+        return Err("framed cone needs positive radii".to_string());
+    }
+    if height <= 0.0 || (r1 - r2).abs() <= 1.0e-12 {
+        return Err("framed cone needs a positive height and distinct radii".to_string());
+    }
+    let t = t();
+    let delta_r = r2 - r1;
+    let semi_angle = (delta_r / height).atan();
+    let v_zero = r1 / semi_angle.tan();
+    let apex = origin - axis * v_zero;
+    let top_center = origin + axis * height;
+    let mut b = BodyBuilder::new();
+    let a0 = b.add_vertex(origin + x_dir * r1);
+    let b0 = b.add_vertex(origin - x_dir * r1);
+    let a1 = b.add_vertex(top_center + x_dir * r2);
+    let b1v = b.add_vertex(top_center - x_dir * r2);
+    let circle = |center: Point3<f64>, r: f64| Circle3::try_new(center, x_dir, y_dir, r).unwrap();
+    let (cb0, ct0) = (circle(origin, r1), circle(top_center, r2));
+    let ab1 = b
+        .add_edge(
+            Curve3::Circle(cb0.clone()),
+            (0.0, std::f64::consts::PI),
+            a0,
+            b0,
+            &t,
+        )
+        .unwrap();
+    let ab2 = b
+        .add_edge(
+            Curve3::Circle(cb0),
+            (std::f64::consts::PI, std::f64::consts::TAU),
+            b0,
+            a0,
+            &t,
+        )
+        .unwrap();
+    let at1 = b
+        .add_edge(
+            Curve3::Circle(ct0.clone()),
+            (0.0, std::f64::consts::PI),
+            a1,
+            b1v,
+            &t,
+        )
+        .unwrap();
+    let at2 = b
+        .add_edge(
+            Curve3::Circle(ct0),
+            (std::f64::consts::PI, std::f64::consts::TAU),
+            b1v,
+            a1,
+            &t,
+        )
+        .unwrap();
+    let ruling = |from: Point3<f64>, to: Point3<f64>| {
+        let dir = to - from;
+        let len = dir.norm();
+        (
+            Curve3::Line(Line3::try_new(from, dir / len).unwrap()),
+            (0.0, len),
+        )
+    };
+    let (ra_curve, ra_range) = ruling(origin + x_dir * r1, top_center + x_dir * r2);
+    let (rb_curve, rb_range) = ruling(origin - x_dir * r1, top_center - x_dir * r2);
+    let ra = b.add_edge(ra_curve, ra_range, a0, a1, &t).unwrap();
+    let rb = b.add_edge(rb_curve, rb_range, b0, b1v, &t).unwrap();
+    let surf = Surface::Cone(
+        ocad_geom::Cone::try_new(apex, axis, x_dir, y_dir, semi_angle)
+            .map_err(|e| format!("cone surface: {e}"))?
+            .with_v_zero(v_zero),
+    );
+    let half1 = vec![
+        EdgeUse {
+            edge: ab1,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: rb,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: at1,
+            sense: Sense::Reversed,
+        },
+        EdgeUse {
+            edge: ra,
+            sense: Sense::Reversed,
+        },
+    ];
+    let half2 = vec![
+        EdgeUse {
+            edge: ab2,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: ra,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: at2,
+            sense: Sense::Reversed,
+        },
+        EdgeUse {
+            edge: rb,
+            sense: Sense::Reversed,
+        },
+    ];
+    let mut out_faces = Vec::new();
+    for loop_ in [half1, half2] {
+        out_faces.push(
+            b.add_face(surf.clone(), true, vec![Loop { uses: loop_ }], &t)
+                .unwrap(),
+        );
+    }
+    let cap0 = vec![
+        EdgeUse {
+            edge: ab2,
+            sense: Sense::Reversed,
+        },
+        EdgeUse {
+            edge: ab1,
+            sense: Sense::Reversed,
+        },
+    ];
+    let cap1 = vec![
+        EdgeUse {
+            edge: at1,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: at2,
+            sense: Sense::Forward,
+        },
+    ];
+    out_faces.push(
+        b.add_face(
+            Surface::Plane(
+                Plane::try_new(origin, x_dir, y_dir).expect("orthonormal frame checked"),
+            ),
+            false,
+            vec![Loop { uses: cap0 }],
+            &t,
+        )
+        .unwrap(),
+    );
+    out_faces.push(
+        b.add_face(
+            Surface::Plane(
+                Plane::try_new(top_center, x_dir, y_dir).expect("orthonormal frame checked"),
+            ),
+            true,
+            vec![Loop { uses: cap1 }],
+            &t,
+        )
+        .unwrap(),
+    );
+    Ok(finish(b, out_faces))
+}
+
 #[cfg(test)]
 mod cone_tests {
     use super::*;

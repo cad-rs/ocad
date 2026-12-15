@@ -1167,6 +1167,11 @@ fn eval_case(path: &Path, tol: f64) -> Result<RawOutput, String> {
             tol,
             format!("unsupported surface pair ({a}, {b})"),
         )),
+        Err(IntersectError::InfiniteSectionCurve) => Ok(RawOutput::deferred(
+            &case.id,
+            tol,
+            "infinite section curve".into(),
+        )),
     }
 }
 

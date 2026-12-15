@@ -60,9 +60,12 @@ pub fn restore(session: &mut Session, args: &[String]) -> Result<String, String>
         // The shape container: a full topology body (the reference's
         // DBRep_DrawableShape fallback).
         "DBRep_DrawableShape" => {
-            let body = crate::brep_reader::read_brep_body(&text)
+            let (body, children) = crate::brep_reader::read_brep_body_with_children(&text)
                 .map_err(|e| format!("Error: cannot read from the file '{file}' ({e})"))?;
             session.set_shape(name, body);
+            if !children.is_empty() {
+                session.set_shape_children(name, children);
+            }
         }
         other => return Err(format!("Error: cannot restore a {other}")),
     };

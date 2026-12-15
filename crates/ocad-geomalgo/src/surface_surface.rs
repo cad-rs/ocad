@@ -83,6 +83,10 @@ pub enum IntersectError {
         /// Second surface kind.
         b: &'static str,
     },
+    /// Two nearly parallel cylinders whose section is an unbounded-scale
+    /// quartic (the reference's infinite-section-curve failure status).
+    #[error("infinite section curve")]
+    InfiniteSectionCurve,
 }
 
 /// Intersects two analytic surfaces: the exact closed-form ladder first,
@@ -130,6 +134,9 @@ pub fn intersect_analytic_in(
             }
             if let Some(point) = cylinder_cylinder_skew_tangent(c1, c2, t) {
                 return Ok(SurfacePairResult::Points(vec![point]));
+            }
+            if cylinder_cylinder_infinite_extent(c1, c2, t) {
+                return Err(IntersectError::InfiniteSectionCurve);
             }
             match cylinder_cylinder_general(c1, c2, t, win_a, win_b) {
                 Some(result) => Ok(result),
@@ -1242,6 +1249,38 @@ fn cylinder_cylinder_parallel(c1: &Cylinder, c2: &Cylinder, t: &Tolerances) -> S
         let curves: Vec<_> = [make(1.0), make(-1.0)].into_iter().flatten().collect();
         SurfacePairResult::Curves(curves)
     }
+}
+
+/// The reference's infinite-section-curve limit: the non-analytical
+/// cylinder pair solver estimates the boundary parameter range of the
+/// quartic and fails the whole operation when it exceeds 1e5 radii. For
+/// nearly parallel axes the range scales as the radii over the axis
+/// angle, so the condition reduces to that estimate against the bound.
+fn cylinder_cylinder_infinite_extent(c1: &Cylinder, c2: &Cylinder, t: &Tolerances) -> bool {
+    let a1 = c1.axis();
+    let a2 = c2.axis();
+    let cross = a1.cross(&a2).norm();
+    if cross <= t.angular || cross >= 0.05 {
+        return false;
+    }
+    let (r1, r2) = (c1.radius(), c2.radius());
+    let extent = 2.0 * (r1 + r2) / cross;
+    if extent <= 1.0e5 * r1.max(r2) {
+        return false;
+    }
+    // The axes must be close enough to intersect somewhere: the skew
+    // distance between the axis lines stays within the radii sum.
+    let delta = c2.origin() - c1.origin();
+    let dot = a1.dot(&a2);
+    let denom = 1.0 - dot * dot;
+    if denom <= 1.0e-30 {
+        return false;
+    }
+    let s = (delta.dot(&a1) - dot * delta.dot(&a2)) / denom;
+    let u = (dot * delta.dot(&a1) - delta.dot(&a2)) / denom;
+    let p1 = c1.origin() + a1 * s;
+    let p2 = c2.origin() + a2 * u;
+    (p2 - p1).norm() <= r1 + r2 + t.linear
 }
 
 /// Equal-radius non-parallel cylinders whose axes intersect: the two

@@ -3055,3 +3055,105 @@ bug29807_i1001/i1006/i2001-2006/i3001/i3003/i4001-4005、bug30082_1),
 i1001/i2001 参考容差 1.5297e-4 / 2.693e-8 与 2 曲线计数); temp/intss-truth
 采集 bug29807.json。ocad-geom 73 例 (新增弦长参数不均匀样本圆插值 1 例);
 ocad-geomalgo 80; ocad-draw lib 133; pin_intss_truth / pin_26509_chain 绿。
+
+## 45. 求交边界/奇点/复合体与样条 dump 补片 (2026-12-15, intss 延续片 I12)
+
+**本片定位**: §44 之后推进结果/语法/复合体案，落地 4 案转绿:
+bug26576_4、bug26894、bug27227、bug27252_1；全扫
+`70 passed, 36 failed, 105 skipped` →
+**74 passed, 32 failed, 105 skipped (command=18, data=87)**，无回归。
+
+**参考出处 (出处只记本节)**:
+- 复合体无类型 `explode name`: `DBRep.cxx` L569-609 在 n==2 时用
+  `TopoDS_Iterator` 直接遍历形状的顶层子形状 (含混合类型 compound 的
+  solid + free wire)，命名 `name_1..`；不是下钻到最高层实体。ocad 平面
+  Body arena 丢失了 compound/混合类型层级，故 restore 记录顶层子体列表
+  (`read_brep_body_with_children` + `Session.shape_children`)，无类型
+  explode 优先使用该列表。
+- `pcone name [plane] R1 R2 H [angle]`: `BRepTest_PrimitiveCommands.cxx`
+  L300-349 (`BRepPrimAPI_MakeCone(gp_Ax2, R1, R2, H)`)，`BRepPrim_Cone.cxx`
+  L160-172 (`myRadius = R1`, `myHalfAngle = atan((R2 - R1) / H)`，R2<R1 时
+  半角为负)；ocad `framed_cone_body` 按同一有符号半角构造
+  `v_zero = R1 / tan(semi)`、`apex = origin - axis * v_zero`，墙面仍按参考
+  参数化切成两半并带底/顶圆盖；`pcone` 支持 plane 参数形式，Partial angle
+  仍明确拒绝。
+- `trimu`/`trimv`: `GeomliteTest_SurfaceCommands.cxx` L523
+  (`Utrim = !strcasecmp(a[0], "trimu")`) 与 L2126-2140 两条命令字；ocad
+  旧实现把方向从结果名推断 (都落入 trimv)，改为独立 `trimu`/`trimv`
+  包装；锥面命令 V 到载体轴向 v 的映射为 `v = v_zero + cos(semi)*V`。
+- 无限交线失败状态: `IntPatch_ImpImpIntersection.hxx` L45
+  `IntStatus_InfiniteSectionCurve`；`IntPatch_ImpImpIntersection.cxx`
+  `CyCyNoGeometric` L6590-6610 边界参数范围超过 `aF * Radius`
+  (`aF = 1e5`) 时返回 fail 状态。ocad `cylinder_cylinder_infinite_extent`
+  用非平行柱轴夹角估计范围 `2*(r1+r2)/sin(angle)` 并加轴间偏斜距离门，
+  命中时返回 `IntersectError::InfiniteSectionCurve`；`intersect` 命令按
+  参考转 Tcl 错误 `No intersections found!`，`bopcurves`/ssi 语料按无曲线
+  或 deferred 处理。
+- 样条 dump 格式: `GeomTools_CurveSet.cxx` `Print(BSplineCurve)` L427-517
+  (rational 标记、`Degree %d, %d Poles, %d  Knots` 头、`Poles :` 逐点带
+  `(x, y, z[, w])`、`Knots :` 唯一点加重复度) 与 `Print(gp_Pnt)` L94-109；
+  `DrawTrSurf_Curve.cxx` L203 走 `GeomTools_CurveSet::PrintCurve`。
+  `curves.rs::dump_spline3` 按此格式输出；权重接近 1 (误差 ≤1e-12) 的
+  插值样条不标 rational。
+- 切点端点修补: bug27227 参考 dump 的两个端点 pole 是精确切触点
+  `(80,0,0)` / `(120,0,0)`；ocad 4D 行走在切触附近法向叉积趋零、Jacobian
+  病态而提前停住。参考源码以 `IntWalk_PWalking` 的切线/到站判定产生切触
+  端点；本片追加的是自写数值补全 (非直接移植): 沿停止参数点用 6 行残差
+  (3D 重合 + 单位法向叉积) 的 Gauss-Newton 收束到精确切触，随后把端点
+  标为硬端，避免不同分支在切触顶点被 stitch 合并 (参考也保持切触处曲线
+  分开)。此外记录: 4D 行走线的去重阈值会吞掉切触附近步长塌缩后的最终
+  端点，line 组装现强制保留最终端点、clip 的近零弦过滤改为抽样路径长度，
+  使闭合环首尾重合时不被误删。
+
+**落地**:
+- 复合体恢复与 explode: `brep_reader::read_brep_body_with_children` 按
+  顶层 compound/compSolid 的直接子记录构建子体 (带 location/orientation)；
+  `Session.shape_children` 存子体，`set_shape`/`erase_var` 清理陈旧项；
+  `explode` 无类型形式优先返回这些直接子体。
+- 锥面平面放置、trim 方向、棱柱墙参数反演: `primitives::pcone` 支持
+  `pcone name plane R1 R2 H`；`bodies::framed_cone_body` 用有符号半角；
+  `shapes::trimu`/`trimv` 独立并修正锥 V 映射；`uv_on` 对直线母线挤出
+  面解析求最近点 (棱柱平面墙的有限窗口)。
+- 旋转面极点与 2D 层: `ParamSurface::is_singular` (旋转面极点，导数相对
+  1e-9 阈值) 让 `march_imp_param` 跳过奇异种子、到奇异点即停并标硬端；
+  边界到站 `uv = cand` 修正使 cadre 硬端生效；`uv_on` 对旋转面把种子从
+  极点挪开并按子午坐标做 12 步 1D Gauss-Newton 精化，修 bug26576_4 的
+  极点附近丢点/碎片。
+- 4D 行走与裁剪: `tangency_residual`/`refine_tangency` 完成切触端点；
+  端点去重保留最终点；切触端点硬标记；`polyline_to_spline` 与弦长参数
+  插值 (来自 §44) 保持；`clip_to_windows` 闭合环按抽样路径长度而非首尾
+  弦过滤；`dump_spline3` 输出参考格式，bug27227 的 c_5 首/尾 pole 达到
+  `(80,0,0)`/`(120,0,0)` 且 dump 正则匹配。
+- `xtask::ssi_corpus` 补 `InfiniteSectionCurve` 的 deferred 分支。
+
+**语料实证**:
+- 转绿 4 案: bug26576_4 (旋转极点 bug)、bug26894 (近共线圆柱无限交线
+  fail 状态)、bug27227 (样条 dump + 切触端点)、bug27252_1 (复合体子体
+  explode + pcone plane + trimu/trimv + 棱柱墙反演)。
+- bug27227 计数仍与参考有差 (我们 6 条曲线 vs 参考 8 条): 负 x 侧闭合环
+  经过中间切触点 -80 时未拆成两段，且曲线顺序/朝向与参考不同；本片只
+  修通 c_5 检查项，切触环拆分留待后续 (与 bug27937_2 同源: implicit 层
+  缺隐式面参数缝)。
+- 仍失败 32 案分桶:
+  * Tolerance 参考近似噪声 (勿放大容差, §44 决定): bug26509×6、
+    bug26684×2、bug29807_i1001/i1006/i2001-2006/i3001/i3003/i4001-4005、
+    bug30082_1 (共 24)。
+  * 结果/计数 7 案: bug24418_2 (仍 1 闭合环 vs 参考 2 曲线)、bug25890 /
+    bug25952_1 (bopcurves 空、无 Toler 变量)、bug25952_2 (trimv 后 0 曲线)、
+    bug27937_2 3 vs 4 (implicit×extrusion 只在挤出 u 周期缝拆，未在隐式
+    圆柱参数缝拆)、bug30354 (长度约半)、bug333
+    (6 vs 14 曲线)。
+  * 布尔切片 bug32701 1 案 (Extrusion edge-face，属 ocad-modeling)。
+  * Census 未动: bfillds 11, clknots 2, pcurve/settolerance/bopargcheck/
+    binrestore/OCC20766 各 1。
+  * 下一片建议: 将 cylinder×extrusion 等解析×扫掠对路由到 4D 参数行走
+    (带 AnalyticPort 自身 u 周期窗) 或按隐式面参数缝拆 implicit 环，先
+    攻 bug27937_2/bug24418_2 计数；再诊断 bug25890/25952/30354/333。
+
+**验证**: ocad-geom 73、ocad-geomalgo 80、ocad-draw lib 133 全绿；
+workspace tests、layers、geometry 36/36 全绿；全扫 tally 如上。
+临时注: 共享工作树中另一会话新增未跟踪
+`crates/ocad-step/examples/probe_tess.rs` 会让 `cargo xtask ci` 的
+clippy all-targets 在该文件上报错；本片未触碰该文件，其余 CI 步骤
+(fmt / workspace lib+bins+tests clippy + 本片 crate all-targets clippy /
+layers / workspace tests / geometry) 已逐项验证通过。

@@ -1454,17 +1454,43 @@ use std::collections::HashMap;
 /// wire members reorder into a connected chain, and reference
 /// orientations compose down the tree.
 pub fn read_brep_body(text: &str) -> Result<ocad_brep::Body, String> {
+    read_brep_body_with_children(text).map(|(body, _)| body)
+}
+
+/// Reads the flat body plus, for a compound root, one body per direct
+/// child record in file order (the reference `explode name` form keeps the
+/// mixed-type compound level a flat arena cannot carry).
+pub fn read_brep_body_with_children(
+    text: &str,
+) -> Result<(ocad_brep::Body, Vec<ocad_brep::Body>), String> {
     let mut tokens = Tokens::new(text);
     let container = read_shape_set(&mut tokens)?;
-    let mut state = AssembleState {
-        container: &container,
-        builder: BodyBuilder::new(),
-        memo: HashMap::new(),
-        welds: Vec::new(),
-    };
     let root_loc = location_of(&container.locations, container.root.location);
-    assemble(&mut state, container.root.record, &root_loc, false)?;
-    Ok(state.builder.build())
+    let build_from = |record: usize, loc: &Rigid3, flip: bool| -> Result<ocad_brep::Body, String> {
+        let mut state = AssembleState {
+            container: &container,
+            builder: BodyBuilder::new(),
+            memo: HashMap::new(),
+            welds: Vec::new(),
+        };
+        assemble(&mut state, record, loc, flip)?;
+        Ok(state.builder.build())
+    };
+    let body = build_from(container.root.record, &root_loc, false)?;
+    let mut children = Vec::new();
+    if let Some(root) = container.records.get(container.root.record.wrapping_sub(1)) {
+        if matches!(root.tag, TopoTag::Compound | TopoTag::CompSolid) {
+            for r in &root.refs {
+                let child_loc = child_location(&container, &root_loc, r.location);
+                let mut child = build_from(r.record, &child_loc, r.reversed)?;
+                if r.reversed {
+                    child.orientation = ocad_topo::Orientation::Reversed;
+                }
+                children.push(child);
+            }
+        }
+    }
+    Ok((body, children))
 }
 
 struct AssembleState<'a> {

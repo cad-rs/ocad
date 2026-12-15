@@ -217,6 +217,12 @@ pub struct Session {
     /// entry.
     pub bop_objects: Vec<String>,
     pub bop_tools: Vec<String>,
+    /// The direct children of a restored compound shape, in file order:
+    /// the reference `explode name` without a type letter stores these as
+    /// `name_1..`. The flat body arena cannot keep the mixed-type compound
+    /// hierarchy (a solid plus a free wire), so the reader records the
+    /// top-level split beside it.
+    pub shape_children: HashMap<String, Vec<Body>>,
 }
 
 impl Session {
@@ -245,6 +251,7 @@ impl Session {
             bop_pair: None,
             bop_objects: Vec::new(),
             bop_tools: Vec::new(),
+            shape_children: HashMap::new(),
         }
     }
 
@@ -315,7 +322,19 @@ impl Session {
 
     /// Record the body under the DRAW name (the reference's shape store).
     pub fn set_shape(&mut self, name: &str, body: Body) {
+        self.shape_children.remove(name);
         self.vars.insert(name.to_string(), Var::Shape(body));
+    }
+
+    /// Records the direct children of a restored compound shape.
+    pub fn set_shape_children(&mut self, name: &str, children: Vec<Body>) {
+        self.shape_children.insert(name.to_string(), children);
+    }
+
+    /// The recorded direct children of a restored compound shape.
+    pub fn shape_children(&self, name: &str) -> Option<Vec<Body>> {
+        let key = self.resolve_name(name);
+        self.shape_children.get(&key).cloned()
     }
 
     /// The curve lookup: a missing name and a name bound to a
@@ -454,6 +473,7 @@ impl Session {
         if self.protected.contains(name) {
             return false;
         }
+        self.shape_children.remove(name);
         self.vars.remove(name).is_some()
     }
 }

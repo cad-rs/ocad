@@ -818,12 +818,12 @@ impl Registry {
                 Command {
                     name: "trimu",
                     bind: Some(Bind::Arg),
-                    handler: shapes::trim_surface,
+                    handler: shapes::trimu,
                 },
                 Command {
                     name: "trimv",
                     bind: Some(Bind::Arg),
-                    handler: shapes::trim_surface,
+                    handler: shapes::trimv,
                 },
                 Command {
                     name: "bounds",
