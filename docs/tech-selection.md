@@ -4440,3 +4440,12 @@ edge-dist 诊断, 已撤) 截面端点在两面曲面上、域内, 但距所有�
 - 验证: 全扫 88/32/91 失败集合与 sliceW3 逐案一致
   (temp/intss_sweep_sliceX3.log); bool 套件与 HEAD 逐案一致;
   modeling/topoalgo/geomalgo lib 全绿; fmt+clippy 过。
+
+### 62.9 种子域夹取 (同片第四轮)
+
+- march 的三角形干涉种子贴共享棱线时, 插值 uv 落在载体自然域外
+  (棱线是两面的公共边界), 求值直接拒绝 → 种子丢失。种子在求值前
+  夹入行走窗口 (参考求解盒 = 自然域 ±1% 的不拒绝语义,
+  IntImp_ZerParFunc.gxx:319-327)。全扫零回归 (sliceY 与 X3 逐案
+  一致); bug32701 本轮未解锁 (卡点 chain 3 of 9, 断头顶点 14/16,
+  缺口对 s∩t2 / s∩平面盖 march Empty — 归因入 handoff-t)。

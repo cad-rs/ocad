@@ -2890,6 +2890,12 @@ fn march_param_pair_impl(
         seeds.clear();
         for (_point, uva, uvb) in &raw {
             let mut x = [uva[0], uva[1], uvb[0], uvb[1]];
+            // Triangle-interpolated uvs at shared domain edges land
+            // sub-tolerance outside the carrier's natural domain (a
+            // ruling is both faces' bound): clamp onto the domain before
+            // evaluating - the reference's solver box tolerates domain
+            // +-1% instead of rejecting.
+            joint.clamp(&mut x);
             // Refine the seed onto the pair (a few coincidence Newtons).
             let Some((pa, _pb, d)) = joint.eval(&x) else {
                 continue;
