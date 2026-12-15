@@ -3157,3 +3157,80 @@ workspace tests、layers、geometry 36/36 全绿；全扫 tally 如上。
 clippy all-targets 在该文件上报错；本片未触碰该文件，其余 CI 步骤
 (fmt / workspace lib+bins+tests clippy + 本片 crate all-targets clippy /
 layers / workspace tests / geometry) 已逐项验证通过。
+
+## 46. 闭合环边界拆分与隐式行走 seed 闭合补片 (2026-12-15, intss 延续片 I13)
+
+**本片定位**: 修 §45 遗留的 bug27937_2、bug24418_2 计数/闭合环问题；
+同时 bug30354 的几何长度与计数已对齐，只剩参考默认容差下限噪声。
+全扫 `74 passed, 32 failed, 105 skipped` →
+**76 passed, 30 failed, 105 skipped (command=18, data=87)**；无回归
+(中间曾出现 bug24772 回归，已在最终版修正)。
+
+**参考出处 (出处只记本节)**:
+- `intersect` 命令 (`GeometryTest_CurveCommands.cxx` L1582 起
+  `intersection`，L1622/L1628 调 `GeomInt_IntSS::Perform(GS1, GS2, tol,
+  true)`)；曲线按表面参数边界切分的实现在 `GeomInt_IntSS_1.cxx`
+  `IntersectCurveAndBoundary` (L203 起，L1443-1445 同时切两面边界)。
+  单曲线命名规则 L1706-1727：`NbLines >= 2` 时 `name_i`，否则保持 `name`；
+  bug24418_2 参考返回 `ii_1/ii_2`，证实其闭合环被边界切为两段。
+- 闭合 WLine 的边界拆分形态 (参考 bug27937_2/24418_2 实测): WLine 以
+  seed 为参数起点；闭环在参数边界/周期缝处拆开时，结果曲线分别为
+  `seed → 边界点` 与 `边界点 → seed`，两段共享这两个端点。bug27937_2
+  参考两条负 x 侧弧长 0.3919 / 1.1757 合起来等于我们整环周长 1.5676；
+  bug24418_2 参考 0.2306 / 59.5351 合计等于我们整环 59.7657。
+- bug24772 (cylinder×cone 非共轴) 参考把解析圆保留为一条闭合曲线
+  (解析支无行走边界拆分)，所以 4D 行走的边界拆环只应作用于带有限裁剪
+  窗口的曲面；ocad 自然窗口带无限轴的解析 port (Cylinder/Cone 的 v)
+  不拆。该限制修掉了本片中间版本的 bug24772 回归。
+- bug30354: 参考 `Tolerance Reached=1e-7` (默认近似下限) 而几何曲线
+  长度 0.0067028841；ocad 几何长度 0.0067028855、单曲线与 -p 首点形式
+  均对齐，仅 `checkreal Tolerance` 期望 1e-7 ±10% 失败 — 按 §44 口径
+  记参考容差近似噪声钉，不放大报告中没有的几何容差。
+
+**落地** (全部在 `ocad-geomalgo/src/param_surface.rs`):
+- `march_imp_param`:
+  * 每个行走方向把 seed 点先 push 进 sink (之前漏掉 seed，闭环/开路
+    都从 seed 后一步开始，正 x 弧端 y=0.019 处缺一小段，负 x 环不闭合)；
+  * 闭环检测时把收尾点直接落到 seed 点，保证首尾精确闭合；
+  * 新增 `implicit_angular_parameter` / `implicit_seam_cuts`: 对隐式
+    Cylinder/Cone 按自身框架求绕轴角，沿折线展开角度，找到每个整圈
+    (2π 倍数) 的参数缝交点最近顶点并切分；闭环切成两段 (`seed→缝` 与
+    `缝→seed`)，所有切分点与闭环 seed 端标硬端，避免 stitch 再合并；
+    开放曲线的原首/尾硬度保留；
+  * 单测 `implicit_seam_cuts_find_the_axis_seam_once_per_turn` 钉住整圈
+    单切点。
+- `march_param_pair_impl` (4D):
+  * 分离 `head_border`/`tail_border` 与硬端标记；
+  * 当闭环从两方向停在同一 border 点、两曲面自然窗口均有限
+    (`finite_natural`，即带裁剪窗口的曲面)、且端点度量非切触
+    (`max(line_m)>1e-2`) 时，按 seed 拆成两条 `boundary→seed` 与
+    `seed→boundary` 弧，硬端防止 stitch 合并 — 对 bug24418_2 的 trimmed
+    torus×cone 闭环成立；对自然无限轴的解析 cylinder×cone (bug24772)
+    与切触闭环 (bug27227) 不触发。
+
+**语料实证**:
+- 转绿 2 案: bug27937_2 (3→4 曲线：正 x 环两半 + 负 x 环在隐式圆柱
+  角缝拆成两段；不再有重叠，xdistcs 过 4e-5/1e-5)、bug24418_2
+  (1 闭合 spline → 2 段 `ii_1`/`ii_2`，范围与表面距离通过 2e-7)。
+- bug30354 长度由 0.003351 (半长) 变为 0.0067028855 (参考 0.0067028841，
+  单曲线)；转回仅因 `ToleranceNoStartPoint`/`WithStartPoint` 参考 1e-7
+  门失败 → 归容差噪声钉。
+- 仍失败 30 案:
+  * Tolerance 参考近似噪声 25 案 (§44 决定 + bug30354): bug26509×6,
+    bug26684×2, bug29807_i1001/i1006/i2001-2006/i3001/i3003/i4001-4005,
+    bug30082_1, bug30354。
+  * 结果/计数 4 案: bug25890 (两 BSpline 面共享边界 V=0，法向反平行，
+    4D 种子 tangency gate 跳过无种子)、bug25952_1 (相邻 Bezier 面共享
+    边界/极小交线 0.000686，粗 mesh 无种子)、bug25952_2 (trimv 后 0
+    曲线，同源极小交线)、bug333 (两 Torus 参考 14 条短弧，我们 7 条
+    长弧，4D 种子/行走分片待对齐)。
+  * 布尔切片: bug32701 1 案。
+  * Census 未动: bfillds 11, clknots 2, pcurve/settolerance/bopargcheck/
+    binrestore/OCC20766 各 1。
+  * 下一片建议: 4D 边界面/相切边界种子 (bug25890/25952) 与 torus×torus
+    多分片对齐 (bug333)；或先做 bfillds/bbuild 等 census 命令薄片。
+
+**验证**: ocad-geom 73、ocad-geomalgo 81 (新增 seam cut 单测)、
+ocad-draw lib 133 全绿；本片 crate all-targets clippy 通过；全扫 tally
+如上。共享工作树中其他会话未跟踪/未提交的 ocad-step examples 与
+ocad-tess 文件未触碰，也未纳入本片。

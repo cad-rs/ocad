@@ -246,6 +246,83 @@ fn bisect_uv(
     Some(m)
 }
 
+/// The angular parameter of an implicit carrier whose parameterization
+/// wraps around an axis (the reference surface boundary seam at u = 0).
+fn implicit_angular_parameter(imp: &AnalyticSurface, p: Point3<f64>) -> Option<f64> {
+    match imp {
+        AnalyticSurface::Cylinder(c) => {
+            let rel = p - c.origin();
+            let ax = c.axis();
+            let radial = rel - ax * rel.dot(&ax);
+            Some(ocad_math::deterministic::atan2(
+                radial.dot(&c.y_dir()),
+                radial.dot(&c.x_dir()),
+            ))
+        }
+        AnalyticSurface::Cone(c) => {
+            let rel = p - c.apex();
+            let ax = c.axis();
+            let radial = rel - ax * rel.dot(&ax);
+            Some(ocad_math::deterministic::atan2(
+                radial.dot(&c.y_dir()),
+                radial.dot(&c.x_dir()),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Interior polyline indices where a line crosses the implicit carrier's
+/// angular seam (the reference boundary-split point). The angle is
+/// unwrapped continuously along the line so a closed loop wrapping the
+/// axis yields one crossing per full turn.
+fn implicit_seam_cuts(imp: &AnalyticSurface, line: &[Point3<f64>]) -> Vec<usize> {
+    let tau = std::f64::consts::TAU;
+    let mut cuts = Vec::new();
+    let Some(mut prev) = line
+        .first()
+        .and_then(|p| implicit_angular_parameter(imp, *p))
+    else {
+        return cuts;
+    };
+    let mut unwrapped = prev;
+    for i in 1..line.len() {
+        let Some(angle) = implicit_angular_parameter(imp, line[i]) else {
+            return Vec::new();
+        };
+        let mut delta = angle - prev;
+        while delta > std::f64::consts::PI {
+            delta -= tau;
+        }
+        while delta < -std::f64::consts::PI {
+            delta += tau;
+        }
+        let next = unwrapped + delta;
+        let (lo, hi) = (unwrapped.min(next), unwrapped.max(next));
+        let k0 = (lo / tau).ceil() as i32;
+        let k1 = (hi / tau).floor() as i32;
+        for k in k0..=k1 {
+            let target = k as f64 * tau;
+            if target < lo || target > hi {
+                continue;
+            }
+            let pick = if (unwrapped - target).abs() <= (next - target).abs() {
+                i - 1
+            } else {
+                i
+            };
+            if pick > 0 && pick + 1 < line.len() && cuts.last().copied() != Some(pick) {
+                cuts.push(pick);
+            }
+        }
+        prev = angle;
+        unwrapped = next;
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
+
 /// The implicit × parametric marching tier: bounds seeds (open branches),
 /// interior grid seeds (closed loops), and the UV level-set walk.
 pub fn march_imp_param(
@@ -436,6 +513,7 @@ pub fn march_imp_param(
             } else {
                 &mut backward
             };
+            sink.push(seed_point);
             // Periodic axes fold instead of clamping (the seam is
             // invisible to the evaluation, so a walk crossing it keeps
             // going); their widened edges are never boundary ends. The
@@ -753,7 +831,7 @@ pub fn march_imp_param(
                         || (du_cur.abs() < tolu && dv_cur.abs() < tolv)
                     {
                         closed = true;
-                        sink.push(p);
+                        sink.push(seed_point);
                         break;
                     }
                 }
@@ -807,10 +885,41 @@ pub fn march_imp_param(
                 line.push(*p);
             }
         }
-        if polyline_to_spline(&line).is_some() {
-            boxes.push(polyline_bbox(&line));
-            ends.push((head_hard, tail_hard));
-            lines.push(line);
+        // The reference boundary-split: a curve crossing the implicit
+        // carrier's angular seam is cut there into separate pieces (a
+        // closed loop wrapping the axis yields two arcs sharing the seam
+        // and its seed). The seam ends are hard so stitching cannot merge
+        // the pieces back.
+        let cuts = implicit_seam_cuts(imp, &line);
+        if cuts.is_empty() {
+            if polyline_to_spline(&line).is_some() {
+                boxes.push(polyline_bbox(&line));
+                ends.push((head_hard, tail_hard));
+                lines.push(line);
+            }
+        } else {
+            let last_idx = line.len() - 1;
+            let mut start = 0usize;
+            for cut in cuts.iter().copied().chain(std::iter::once(last_idx)) {
+                if cut <= start {
+                    continue;
+                }
+                let piece = line[start..=cut].to_vec();
+                let piece_ends = if closed {
+                    (true, true)
+                } else {
+                    (
+                        if start == 0 { head_hard } else { true },
+                        if cut == last_idx { tail_hard } else { true },
+                    )
+                };
+                if polyline_to_spline(&piece).is_some() {
+                    boxes.push(polyline_bbox(&piece));
+                    ends.push(piece_ends);
+                    lines.push(piece);
+                }
+                start = cut;
+            }
         }
     }
 
@@ -1940,6 +2049,8 @@ fn march_param_pair_impl(
         // window border leaves the carrier there (the splice blocker).
         let mut head_hard = false;
         let mut tail_hard = false;
+        let mut head_border = false;
+        let mut tail_border = false;
         for direction in [1.0, -1.0] {
             if direction < 0.0 && closed {
                 break;
@@ -2391,8 +2502,10 @@ fn march_param_pair_impl(
                         on_border = true;
                         if direction > 0.0 {
                             tail_hard = true;
+                            tail_border = true;
                         } else {
                             head_hard = true;
+                            head_border = true;
                         }
                         break;
                     }
@@ -2503,6 +2616,58 @@ fn march_param_pair_impl(
                 }
             }
         }
+        // A closed loop cut at the same periodic border point from both
+        // directions is the reference's boundary-split closed WLine: keep
+        // its two seed-to-border arcs separate (the reference returns one
+        // curve per side of the seam). A tangency contact is not such a
+        // border seam: tangent ends stay in one line for the tangent-node
+        // split below.
+        let finite_natural = |ps: &dyn ParamSurface| {
+            let ((u0, u1), (v0, v1)) = ps.window();
+            u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()
+        };
+        let closed_at_border = head_border
+            && tail_border
+            && finite_natural(a)
+            && finite_natural(b)
+            && line.len() > 4
+            && line
+                .first()
+                .zip(line.last())
+                .is_some_and(|(a, b)| (*a - *b).norm() <= extent * 1.0e-5)
+            && line_m
+                .first()
+                .zip(line_m.last())
+                .is_some_and(|(a, b)| a.max(*b) > 1.0e-2);
+        if closed_at_border {
+            let mut seed_idx = None;
+            let mut best = f64::INFINITY;
+            for (idx, p) in line.iter().enumerate().skip(1).take(line.len() - 2) {
+                let d = (*p - pa).norm();
+                if d < best {
+                    best = d;
+                    seed_idx = Some(idx);
+                }
+            }
+            if let Some(idx) = seed_idx.filter(|_| best <= extent * 1.0e-3) {
+                for (lo, hi) in [(0usize, idx), (idx, line.len() - 1)] {
+                    if hi <= lo {
+                        continue;
+                    }
+                    let piece = line[lo..=hi].to_vec();
+                    let (plo, phi) = polyline_bbox(&piece);
+                    let is_micro = piece.len() >= 8
+                        && piece.iter().all(|p| p.iter().all(|c| c.is_finite()))
+                        && (phi - plo).norm() < extent * 2.0e-3;
+                    if polyline_to_spline(&piece).is_some() && !is_micro {
+                        boxes.push(polyline_bbox(&piece));
+                        lines.push(piece);
+                        ends.push((true, true));
+                    }
+                }
+                continue;
+            }
+        }
         // A closed line smaller than one seed-cell diagonal is a numerical
         // tangent touch circling in place, not a section curve. (The
         // loop's own closure is the walk's crossing test; the assembled
@@ -2577,6 +2742,27 @@ mod tests {
     use super::*;
     use crate::surface_surface::SectionCurve;
     use nalgebra::{point, vector};
+
+    #[test]
+    fn implicit_seam_cuts_find_the_axis_seam_once_per_turn() {
+        let cylinder = ocad_geom::Cylinder::try_new(
+            point![0.0, 0.0, 0.0],
+            vector![1.0, 0.0, 0.0],
+            vector![0.0, 0.0, 1.0],
+            vector![0.0, -1.0, 0.0],
+            1.0,
+        )
+        .unwrap();
+        let imp = AnalyticSurface::Cylinder(cylinder);
+        let pts: Vec<Point3<f64>> = (0..=64)
+            .map(|k| {
+                let angle = -std::f64::consts::FRAC_PI_2 + std::f64::consts::TAU * k as f64 / 64.0;
+                point![0.0, -angle.sin(), angle.cos()]
+            })
+            .collect();
+        let cuts = implicit_seam_cuts(&imp, &pts);
+        assert_eq!(cuts, vec![16]);
+    }
 
     /// A circle of radius `r` in the z = `z0` plane, extruded along +z:
     /// u the angle over one turn, v the extrusion height (a cylinder in
