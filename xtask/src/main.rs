@@ -40,7 +40,9 @@ mod ref_topology;
 mod ssi_corpus;
 mod ssi_score;
 mod step_corpus;
+mod step_freeform;
 mod step_mesh;
+mod step_ref_mesh;
 
 use std::collections::BTreeMap;
 use std::process::{Command, ExitCode};

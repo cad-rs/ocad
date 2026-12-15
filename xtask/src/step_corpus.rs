@@ -64,7 +64,7 @@ fn usage() -> String {
      \n  report [--dir DIR] [--out DIR]\
      \n  diff   --old DIR --new DIR [--out FILE]\
      \n  import [--dir DIR] [--out FILE] [--filter TEXT] [--nist]\
-     \n  mesh   [--dir DIR] [--out FILE] [--filter TEXT] [--tolerance T] [--nist] [--write-meshes DIR]"
+     \n  mesh   [--dir DIR] [--out FILE] [--filter TEXT] [--tolerance T] [--tolerances a,b,c] [--nist] [--write-meshes DIR]\n         [--reference-tolerance T] [--ref-dir DIR] [--occt-root DIR] [--refresh-reference] [--no-reference]"
         .into()
 }
 

@@ -1,11 +1,14 @@
 //! STEP corpus mesh scoring: tessellate imported bodies at the
-//! step-conformance tolerances and score the generated parts against their
-//! exact surface truth (solids of revolution and prisms).
+//! step-conformance tolerances and score generated/freeform parts against
+//! their exact truth and shop parts against reference meshes built at 0.001 mm.
 //!
 //! Invocation:
 //!   cargo xtask step-corpus mesh [--dir DIR] [--out FILE] [--filter TEXT]
 //!                                [--tolerance MM] [--tolerances a,b,c]
 //!                                [--write-meshes DIR] [--nist]
+//!                                [--reference-tolerance MM] [--ref-dir DIR]
+//!                                [--occt-root DIR] [--refresh-reference]
+//!                                [--no-reference]
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -21,6 +24,8 @@ use serde::Deserialize;
 
 use crate::corpus_common::{repo_root, take_value};
 use crate::step_corpus::corpus_parts;
+use crate::step_freeform::Freeform;
+use crate::step_ref_mesh::{RefMesh, load_or_build};
 
 const DEFAULT_TOLS: [f64; 4] = [0.0125, 0.05, 0.1, 0.5];
 
@@ -31,6 +36,11 @@ struct Options {
     tolerances: Vec<f64>,
     write_meshes: Option<PathBuf>,
     nist: bool,
+    reference_tolerance: f64,
+    ref_dir: Option<PathBuf>,
+    occt_root: Option<PathBuf>,
+    refresh_reference: bool,
+    skip_reference: bool,
 }
 
 fn default_dir() -> PathBuf {
@@ -45,6 +55,11 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         tolerances: DEFAULT_TOLS.to_vec(),
         write_meshes: None,
         nist: false,
+        reference_tolerance: 0.001,
+        ref_dir: None,
+        occt_root: None,
+        refresh_reference: false,
+        skip_reference: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -84,6 +99,24 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 opts.tolerances = list;
             }
             "--nist" => opts.nist = true,
+            "--reference-tolerance" => {
+                let value = take_value(args, &mut i, "--reference-tolerance")?;
+                let t = value
+                    .parse::<f64>()
+                    .map_err(|_| format!("bad reference tolerance {value}"))?;
+                if !t.is_finite() || t <= 0.0 {
+                    return Err(format!("bad reference tolerance {value}"));
+                }
+                opts.reference_tolerance = t;
+            }
+            "--ref-dir" => {
+                opts.ref_dir = Some(PathBuf::from(take_value(args, &mut i, "--ref-dir")?))
+            }
+            "--occt-root" => {
+                opts.occt_root = Some(PathBuf::from(take_value(args, &mut i, "--occt-root")?))
+            }
+            "--refresh-reference" => opts.refresh_reference = true,
+            "--no-reference" => opts.skip_reference = true,
             other => return Err(format!("unknown mesh argument {other}")),
         }
         i += 1;
@@ -100,12 +133,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "mesh.tsv"
         })
     });
+    let ref_dir = opts
+        .ref_dir
+        .clone()
+        .unwrap_or_else(|| opts.dir.join("report").join("ref_mesh"));
     let parts = corpus_parts(&opts.dir, opts.nist)?;
     let mut rows: Vec<Row> = Vec::new();
     let mut scored = 0usize;
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut no_truth = 0usize;
+    let mut reference_errors = 0usize;
     for part in &parts {
         if let Some(filter) = &opts.filter {
             if !part.rel.contains(filter.as_str()) {
@@ -133,7 +171,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let truth = match part.truth.as_ref() {
             Some(path) => {
                 let truth = read_truth(path)?;
-                if truth.solids.is_empty() && truth.prisms.is_empty() {
+                if truth.solids.is_empty() && truth.prisms.is_empty() && truth.freeform.is_none() {
                     None
                 } else {
                     Some(truth)
@@ -141,6 +179,39 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             None => None,
         };
+        let want_reference = truth.is_none() && part.kind == "shop" && !opts.skip_reference;
+        let mut ref_error: Option<String> = None;
+        let ref_mesh: Option<RefMesh> = if want_reference {
+            eprintln!("  reference mesh: {}", part.rel);
+            match load_or_build(
+                &part.path,
+                &ref_dir,
+                opts.occt_root.as_deref(),
+                opts.reference_tolerance,
+                opts.refresh_reference,
+            ) {
+                Ok(mesh) => Some(mesh),
+                Err(e) => {
+                    ref_error = Some(e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let ref_bvh = ref_mesh
+            .as_ref()
+            .map(|m| Bvh::build(&m.vertices, &m.triangles));
+        let ref_points = ref_mesh.as_ref().map(RefMesh::points);
+        let freeform_bvh = truth.as_ref().and_then(|t| t.freeform.as_ref()).map(|f| {
+            let (vertices, triangles) = f.mesh();
+            Bvh::build(vertices, triangles)
+        });
+        let freeform_samples = truth.as_ref().and_then(|t| t.freeform.as_ref()).map(|f| {
+            let mut samples = Vec::new();
+            f.samples(&mut samples);
+            samples
+        });
         for &tol in &opts.tolerances {
             let mesh_start = Instant::now();
             let mut row = Row {
@@ -180,7 +251,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     }
                     match &truth {
                         Some(truth) => {
-                            let score = score_truth(truth, &combined, tol);
+                            let score = score_truth(
+                                truth,
+                                &combined,
+                                tol,
+                                freeform_bvh.as_ref(),
+                                freeform_samples.as_deref(),
+                            );
                             row.max_mesh_surface = score.mesh_to_surface;
                             row.max_surface_mesh = score.surface_to_mesh;
                             let checks = combined.errors.is_empty()
@@ -205,8 +282,40 @@ pub fn run(args: &[String]) -> Result<(), String> {
                             }
                         }
                         None => {
-                            row.status = "no_truth".into();
-                            no_truth += 1;
+                            if let (Some(rbvh), Some(points)) =
+                                (ref_bvh.as_ref(), ref_points.as_deref())
+                            {
+                                let score = score_reference(rbvh, points, &combined);
+                                row.max_mesh_surface = score.mesh_to_surface;
+                                row.max_surface_mesh = score.surface_to_mesh;
+                                let checks = combined.errors.is_empty()
+                                    && row.empty_faces == 0
+                                    && row.faces_mesh >= row.faces_file
+                                    && row.vertices_reached;
+                                row.pass = Some(
+                                    checks
+                                        && score.mesh_to_surface <= 4.0 * tol
+                                        && score.surface_to_mesh <= 4.0 * tol,
+                                );
+                                row.status = if row.pass == Some(true) {
+                                    "pass".into()
+                                } else {
+                                    "fail".into()
+                                };
+                                scored += 1;
+                                if row.pass == Some(true) {
+                                    passed += 1;
+                                } else {
+                                    failed += 1;
+                                }
+                            } else if let Some(err) = &ref_error {
+                                row.status = "reference_error".into();
+                                row.detail = err.clone();
+                                reference_errors += 1;
+                            } else {
+                                row.status = "no_truth".into();
+                                no_truth += 1;
+                            }
                         }
                     }
                 }
@@ -219,21 +328,40 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     write_report(&out_path, &rows)?;
-    println!(
-        "step-corpus mesh: parts={} rows={} scored={} passed={} failed={} no_truth={} \
+    if reference_errors > 0 {
+        println!(
+            "step-corpus mesh: parts={} rows={} scored={} passed={} failed={} no_truth={} \
+reference_errors={} tolerances={}",
+            parts.len(),
+            rows.len(),
+            scored,
+            passed,
+            failed,
+            no_truth,
+            reference_errors,
+            opts.tolerances
+                .iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    } else {
+        println!(
+            "step-corpus mesh: parts={} rows={} scored={} passed={} failed={} no_truth={} \
 tolerances={}",
-        parts.len(),
-        rows.len(),
-        scored,
-        passed,
-        failed,
-        no_truth,
-        opts.tolerances
-            .iter()
-            .map(|t| t.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    );
+            parts.len(),
+            rows.len(),
+            scored,
+            passed,
+            failed,
+            no_truth,
+            opts.tolerances
+                .iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
     for row in &rows {
         if row.status == "fail" {
             println!(
@@ -248,7 +376,7 @@ tolerances={}",
                 row.face_errors,
                 row.detail
             );
-        } else if row.status == "build_error" {
+        } else if row.status == "build_error" || row.status == "reference_error" {
             println!("  {} @ {}: {}", row.part, row.tolerance, row.detail);
         }
     }
@@ -622,6 +750,8 @@ struct TruthRaw {
     solids: Vec<TruthSolidRaw>,
     #[serde(default)]
     prisms: Vec<TruthPrismRaw>,
+    #[serde(default)]
+    freeform: Option<Freeform>,
 }
 
 fn element_bbox(el: &TruthElement) -> ([f64; 2], [f64; 2]) {
@@ -691,6 +821,7 @@ struct TruthPrism {
 struct Truth {
     solids: Vec<TruthSolid>,
     prisms: Vec<TruthPrism>,
+    freeform: Option<Freeform>,
 }
 
 fn read_truth(path: &Path) -> Result<Truth, String> {
@@ -749,7 +880,11 @@ fn read_truth(path: &Path) -> Result<Truth, String> {
             bbox2: (bmin, bmax),
         });
     }
-    Ok(Truth { solids, prisms })
+    Ok(Truth {
+        solids,
+        prisms,
+        freeform: raw.freeform,
+    })
 }
 
 fn loop_polyline(elements: &[TruthElement]) -> (Vec<[f64; 2]>, [f64; 2], [f64; 2]) {
@@ -777,7 +912,7 @@ fn loop_polyline(elements: &[TruthElement]) -> (Vec<[f64; 2]>, [f64; 2], [f64; 2
 }
 
 impl Truth {
-    fn distance(&self, p: Point3<f64>) -> f64 {
+    fn distance(&self, p: Point3<f64>, freeform_bvh: Option<&Bvh>) -> f64 {
         let mut best = f64::INFINITY;
         for solid in &self.solids {
             let rel = p - solid.origin;
@@ -819,6 +954,21 @@ impl Truth {
         }
         for prism in &self.prisms {
             let d = prism.distance(p);
+            if d < best {
+                best = d;
+            }
+        }
+        if let Some(f) = &self.freeform {
+            if let Some(bvh) = freeform_bvh {
+                let d2 = bvh.distance_sq([p.x, p.y, p.z]);
+                if d2.is_finite() {
+                    let d = d2.sqrt();
+                    if d < best {
+                        best = d;
+                    }
+                }
+            }
+            let d = f.cap_distance([p.x, p.y, p.z]);
             if d < best {
                 best = d;
             }
@@ -999,11 +1149,17 @@ struct Score {
     surface_to_mesh: f64,
 }
 
-fn score_truth(truth: &Truth, mesh: &Combined, tol: f64) -> Score {
+fn score_truth(
+    truth: &Truth,
+    mesh: &Combined,
+    tol: f64,
+    freeform_bvh: Option<&Bvh>,
+    freeform_samples: Option<&[Point3<f64>]>,
+) -> Score {
     let mut max_fwd = 0.0f64;
     for v in &mesh.vertices {
         let p = Point3::new(v[0], v[1], v[2]);
-        let d = truth.distance(p);
+        let d = truth.distance(p, freeform_bvh);
         if d > max_fwd {
             max_fwd = d;
         }
@@ -1023,7 +1179,7 @@ fn score_truth(truth: &Truth, mesh: &Combined, tol: f64) -> Score {
             (a[1] + b[1] + c[1]) / 3.0,
             (a[2] + b[2] + c[2]) / 3.0,
         );
-        let d = truth.distance(p);
+        let d = truth.distance(p, freeform_bvh);
         if d > max_fwd {
             max_fwd = d;
         }
@@ -1036,6 +1192,9 @@ fn score_truth(truth: &Truth, mesh: &Combined, tol: f64) -> Score {
     for prism in &truth.prisms {
         prism.sample_surface(&mut samples, tol);
     }
+    if let Some(fs) = freeform_samples {
+        samples.extend_from_slice(fs);
+    }
     let mut max_rev = 0.0f64;
     for p in samples {
         let d2 = bvh.distance_sq([p.x, p.y, p.z]);
@@ -1044,6 +1203,59 @@ fn score_truth(truth: &Truth, mesh: &Combined, tol: f64) -> Score {
             if d > max_rev {
                 max_rev = d;
             }
+        }
+    }
+    Score {
+        mesh_to_surface: max_fwd,
+        surface_to_mesh: max_rev,
+    }
+}
+
+const FAR: f64 = 1000.0;
+
+fn point_mesh_distance(bvh: &Bvh, p: [f64; 3]) -> f64 {
+    let d2 = bvh.distance_sq(p);
+    if d2.is_finite() {
+        d2.sqrt().min(FAR)
+    } else {
+        FAR
+    }
+}
+
+fn score_reference(reference: &Bvh, reference_points: &[[f64; 3]], mesh: &Combined) -> Score {
+    let mut max_fwd = 0.0f64;
+    for v in &mesh.vertices {
+        let d = point_mesh_distance(reference, *v);
+        if d > max_fwd {
+            max_fwd = d;
+        }
+    }
+    for tri in &mesh.triangles {
+        let Some(a) = mesh.vertices.get(tri[0] as usize) else {
+            continue;
+        };
+        let Some(b) = mesh.vertices.get(tri[1] as usize) else {
+            continue;
+        };
+        let Some(c) = mesh.vertices.get(tri[2] as usize) else {
+            continue;
+        };
+        let p = [
+            (a[0] + b[0] + c[0]) / 3.0,
+            (a[1] + b[1] + c[1]) / 3.0,
+            (a[2] + b[2] + c[2]) / 3.0,
+        ];
+        let d = point_mesh_distance(reference, p);
+        if d > max_fwd {
+            max_fwd = d;
+        }
+    }
+    let bvh = Bvh::build(&mesh.vertices, &mesh.triangles);
+    let mut max_rev = 0.0f64;
+    for p in reference_points {
+        let d = point_mesh_distance(&bvh, *p);
+        if d > max_rev {
+            max_rev = d;
         }
     }
     Score {
@@ -1106,6 +1318,72 @@ fn node_dist_sq(node: &BvhNode, p: [f64; 3]) -> f64 {
     }
 }
 
+fn centroid_of(vertices: &[[f64; 3]], tri: [u32; 3]) -> [f64; 3] {
+    let a = vertex(vertices, tri[0]);
+    let b = vertex(vertices, tri[1]);
+    let c = vertex(vertices, tri[2]);
+    [
+        (a[0] + b[0] + c[0]) / 3.0,
+        (a[1] + b[1] + c[1]) / 3.0,
+        (a[2] + b[2] + c[2]) / 3.0,
+    ]
+}
+
+fn build_bvh_node(
+    order: &mut [usize],
+    centroids: &[[f64; 3]],
+    vertices: &[[f64; 3]],
+    triangles: &[[u32; 3]],
+    nodes: &mut Vec<BvhNode>,
+    start: usize,
+    end: usize,
+) -> usize {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for &idx in &order[start..end] {
+        for &corner in &triangles[idx] {
+            let p = vertex(vertices, corner);
+            for k in 0..3 {
+                min[k] = min[k].min(p[k]);
+                max[k] = max[k].max(p[k]);
+            }
+        }
+    }
+    let idx = nodes.len();
+    nodes.push(BvhNode::Leaf {
+        min,
+        max,
+        start,
+        count: end - start,
+    });
+    if end - start <= 8 {
+        return idx;
+    }
+    let ext = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+    let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+        0
+    } else if ext[1] >= ext[2] {
+        1
+    } else {
+        2
+    };
+    let mid = start + (end - start) / 2;
+    order[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
+        centroids[a][axis]
+            .total_cmp(&centroids[b][axis])
+            .then(a.cmp(&b))
+    });
+    let left = build_bvh_node(order, centroids, vertices, triangles, nodes, start, mid);
+    let right = build_bvh_node(order, centroids, vertices, triangles, nodes, mid, end);
+    nodes[idx] = BvhNode::Inner {
+        min,
+        max,
+        left,
+        right,
+    };
+    idx
+}
+
 impl<'a> Bvh<'a> {
     fn build(vertices: &'a [[f64; 3]], triangles: &'a [[u32; 3]]) -> Self {
         let mut bvh = Self {
@@ -1115,79 +1393,22 @@ impl<'a> Bvh<'a> {
             nodes: Vec::new(),
         };
         if !triangles.is_empty() {
+            let centroids: Vec<[f64; 3]> = triangles
+                .iter()
+                .map(|&tri| centroid_of(vertices, tri))
+                .collect();
             let n = triangles.len();
-            bvh.build_node(0, n);
+            build_bvh_node(
+                &mut bvh.order,
+                &centroids,
+                vertices,
+                triangles,
+                &mut bvh.nodes,
+                0,
+                n,
+            );
         }
         bvh
-    }
-
-    fn node_bounds(&self, start: usize, end: usize) -> ([f64; 3], [f64; 3]) {
-        let mut min = [f64::INFINITY; 3];
-        let mut max = [f64::NEG_INFINITY; 3];
-        for &idx in &self.order[start..end] {
-            for &corner in &self.triangles[idx] {
-                let p = vertex(self.vertices, corner);
-                for k in 0..3 {
-                    min[k] = min[k].min(p[k]);
-                    max[k] = max[k].max(p[k]);
-                }
-            }
-        }
-        (min, max)
-    }
-
-    fn centroid(&self, idx: usize) -> [f64; 3] {
-        let tri = self.triangles[idx];
-        let a = vertex(self.vertices, tri[0]);
-        let b = vertex(self.vertices, tri[1]);
-        let c = vertex(self.vertices, tri[2]);
-        [
-            (a[0] + b[0] + c[0]) / 3.0,
-            (a[1] + b[1] + c[1]) / 3.0,
-            (a[2] + b[2] + c[2]) / 3.0,
-        ]
-    }
-
-    fn build_node(&mut self, start: usize, end: usize) -> usize {
-        let (min, max) = self.node_bounds(start, end);
-        let idx = self.nodes.len();
-        self.nodes.push(BvhNode::Leaf {
-            min,
-            max,
-            start,
-            count: end - start,
-        });
-        if end - start <= 4 {
-            return idx;
-        }
-        let ext = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
-        let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
-            0
-        } else if ext[1] >= ext[2] {
-            1
-        } else {
-            2
-        };
-        let mut slice: Vec<usize> = self.order[start..end].to_vec();
-        slice.sort_by(|&a, &b| {
-            let ca = self.centroid(a)[axis];
-            let cb = self.centroid(b)[axis];
-            ca.total_cmp(&cb).then(a.cmp(&b))
-        });
-        self.order[start..end].copy_from_slice(&slice);
-        let mid = start + (end - start) / 2;
-        if mid == start || mid == end {
-            return idx;
-        }
-        let left = self.build_node(start, mid);
-        let right = self.build_node(mid, end);
-        self.nodes[idx] = BvhNode::Inner {
-            min,
-            max,
-            left,
-            right,
-        };
-        idx
     }
 
     fn distance_sq(&self, p: [f64; 3]) -> f64 {
@@ -1327,6 +1548,53 @@ fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bvh_distance_matches_brute_force() {
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::new();
+        for i in 0..4 {
+            for j in 0..4 {
+                let x = i as f64;
+                let y = j as f64;
+                let z = 0.1 * ((i * 7 + j * 3) as f64).sin();
+                let b = vertices.len() as u32;
+                vertices.push([x, y, z]);
+                vertices.push([x + 1.0, y, z]);
+                vertices.push([x + 1.0, y + 1.0, 0.2]);
+                vertices.push([x, y + 1.0, -0.1]);
+                triangles.push([b, b + 1, b + 2]);
+                triangles.push([b, b + 2, b + 3]);
+            }
+        }
+        let bvh = Bvh::build(&vertices, &triangles);
+        let queries = [
+            [0.5, 0.5, 0.5],
+            [2.2, 1.3, -0.4],
+            [4.0, 4.0, 0.0],
+            [-1.0, 2.0, 0.3],
+            [1.5, 1.5, 2.0],
+            [10.0, 0.0, 0.0],
+        ];
+        for q in queries {
+            let brute = triangles
+                .iter()
+                .map(|t| {
+                    point_triangle_dist_sq(
+                        q,
+                        vertices[t[0] as usize],
+                        vertices[t[1] as usize],
+                        vertices[t[2] as usize],
+                    )
+                })
+                .fold(f64::INFINITY, f64::min);
+            let got = bvh.distance_sq(q);
+            assert!(
+                (got - brute).abs() <= 1e-12 * brute.max(1.0),
+                "{q:?}: {got} vs {brute}"
+            );
+        }
+    }
 
     #[test]
     fn point_triangle_distance_matches_regions() {

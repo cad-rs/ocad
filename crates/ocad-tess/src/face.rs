@@ -711,7 +711,12 @@ pub(crate) fn mesh_face(
             }
         }
     }
-    let boundaries = uncrossed;
+    let mut boundaries: Vec<Boundary> = uncrossed;
+    {
+        let mut loops: Vec<Vec<FaceNode>> = boundaries.into_iter().map(|b| b.nodes).collect();
+        orient_regular_loops(&mut loops);
+        boundaries = loops.into_iter().map(|nodes| Boundary { nodes }).collect();
+    }
     // Parameter-space scale for the constrained triangulation.
     let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
     let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -1502,5 +1507,28 @@ mod tests {
         };
         let square = vec![mk(0.0, 0.0), mk(1.0, 0.0), mk(1.0, 1.0), mk(0.0, 1.0)];
         assert!((polygon_signed_area(&square) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn nested_loops_sharing_a_point_orient_the_inner_loop_as_a_hole() {
+        let mk = |x: f64, y: f64| FaceNode {
+            uv: Vector2::new(x, y),
+            gid: 0,
+            pos: Point3::new(x, y, 0.0),
+            source: None,
+            normal: None,
+        };
+        let outer = vec![
+            mk(0.0, 0.0),
+            mk(5.0, 0.0),
+            mk(10.0, 0.0),
+            mk(10.0, 10.0),
+            mk(0.0, 10.0),
+        ];
+        let hole = vec![mk(5.0, 0.0), mk(6.0, 2.0), mk(4.0, 2.0)];
+        let mut loops = vec![outer, hole];
+        orient_regular_loops(&mut loops);
+        assert!(polygon_signed_area(&loops[0]) > 0.0);
+        assert!(polygon_signed_area(&loops[1]) < 0.0);
     }
 }
