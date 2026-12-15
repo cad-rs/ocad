@@ -720,6 +720,14 @@ impl Registry {
                     bind: None,
                     handler: checks::qacheckbends,
                 },
+                // The argument-check stub: the reference's checker has no
+                // ocad host yet, so the command stays silent and the
+                // corpus case's own checks decide (the rcad-draw shape).
+                Command {
+                    name: "bopargcheck",
+                    bind: None,
+                    handler: commands::noop,
+                },
                 // The shape-count command (the reference's basic shape
                 // commands): per-kind entity counts of one shape.
                 Command {
@@ -930,5 +938,12 @@ mod tests {
         // The display whitelist is present as no-ops.
         assert!(reg.get("smallview").is_some());
         assert!(reg.get("xwd").is_some());
+        // The argument checker is a silent stub until its host lands.
+        let mut s = Session::new();
+        let checker = reg.get("bopargcheck").expect("registered");
+        assert_eq!(
+            (checker.handler)(&mut s, &["result".to_string()]).unwrap(),
+            ""
+        );
     }
 }

@@ -2452,6 +2452,28 @@ fn refine_tangency(joint: &Joint, x0: &[f64; 4]) -> Option<[f64; 4]> {
     (res.sqrt() <= 1.0e-11).then_some(x)
 }
 
+/// Records a walk endpoint: an endpoint within the dedup spacing replaces
+/// the last stored point so the exact border/tangency point survives.
+fn record_walk_endpoint(
+    sink: &mut Vec<Point3<f64>>,
+    sink_m: &mut Vec<f64>,
+    point: Point3<f64>,
+    metric_value: f64,
+    snap: f64,
+) {
+    if let Some(last) = sink.last_mut() {
+        if (*last - point).norm() <= snap {
+            *last = point;
+            if let Some(last_m) = sink_m.last_mut() {
+                *last_m = metric_value;
+            }
+            return;
+        }
+    }
+    sink.push(point);
+    sink_m.push(metric_value);
+}
+
 fn march_param_pair_impl(
     a: &dyn ParamSurface,
     b: &dyn ParamSurface,
@@ -2877,13 +2899,13 @@ fn march_param_pair_impl(
                     let _ = border;
                     x = cand;
                     if let Some((pa_now, _, _)) = joint.eval(&cand) {
-                        if sink
-                            .last()
-                            .is_none_or(|q| (q - pa_now).norm() > extent * 1.0e-5)
-                        {
-                            sink.push(pa_now);
-                            sink_m.push(metric(&d_cand));
-                        }
+                        record_walk_endpoint(
+                            sink,
+                            sink_m,
+                            pa_now,
+                            metric(&d_cand),
+                            extent * 1.0e-5,
+                        );
                     }
                     if direction > 0.0 {
                         tail_hard = true;
@@ -3164,13 +3186,8 @@ fn march_param_pair_impl(
                         break;
                     }
                 }
-                if on_border
-                    && sink
-                        .last()
-                        .is_none_or(|q| (q - pa_now).norm() > extent * 1.0e-5)
-                {
-                    sink.push(pa_now);
-                    sink_m.push(metric(&d_cand));
+                if on_border {
+                    record_walk_endpoint(sink, sink_m, pa_now, metric(&d_cand), extent * 1.0e-5);
                 }
                 if tail_hard && direction > 0.0 || head_hard && direction < 0.0 {
                     break;
@@ -3642,6 +3659,18 @@ mod tests {
                 assert!(p.iter().all(|c| c.is_finite()), "non-finite mesh vertex");
             }
         }
+    }
+
+    #[test]
+    fn record_walk_endpoint_snaps_a_border_point_within_dedup_spacing() {
+        let mut sink = vec![point![1.0, 0.0, 0.0019]];
+        let mut metrics = vec![0.5];
+        record_walk_endpoint(&mut sink, &mut metrics, point![1.0, 0.0, 0.0], 0.9, 0.0038);
+        assert_eq!(sink, vec![point![1.0, 0.0, 0.0]]);
+        assert_eq!(metrics, vec![0.9]);
+        record_walk_endpoint(&mut sink, &mut metrics, point![0.0, 0.0, 0.0], 0.1, 0.0038);
+        assert_eq!(sink.len(), 2);
+        assert_eq!(metrics, vec![0.9, 0.1]);
     }
 
     /// Samples a section curve over its traversal (the pin's sampling

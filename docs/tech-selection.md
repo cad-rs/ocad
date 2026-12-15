@@ -3435,3 +3435,95 @@ all-targets clippy 通过；全扫 78/29/104 (command=17,data=87)。
 `pin_intss_truth`/`pin_26509_chain` 绿；本片 crate (`ocad-draw`,
 `ocad-geomalgo`, `xtask`) all-targets clippy 通过；全扫 tally 如上。
 共享工作树其他会话提交 (ocad-step/ocad-tess 等) 未纳入本片、未修改。
+
+## 51. Census: 参数行走边界端点保留与 bopargcheck 占位 (2026-12-15, intss 延续片 I18)
+
+**本片定位**: 定位 census `Error: 1` 的阻塞来源；选取 census 薄片
+`bopargcheck`；清理 `bug29910_2` 的剩余阻断。全扫
+`80 passed, 27 failed, 104 skipped (command=17, data=87)` →
+**81 passed, 27 failed, 103 skipped (command=16, data=87)**，无回归；
+census 清掉 `bopargcheck 1`，`Error: 1` 定位见下（非缺命令）。
+
+**census 调研 (调查记录)**:
+- `Error: 1` 实为 `bug30703` 自身脚本条件
+  `if {[llength $info] != 1} { Error: Incorrect number of solutions. }`
+  触发，Tcl 在命令位执行 `Error:` 报 `invalid command name "Error:"`，
+  于是被 runner 归到 command skip，不是缺注册命令。该案曲面
+  s1/s2 在数据集 7.9.0 上 `intersect res s1 s2` 返回 2 条曲线：
+  我们 `res_1`/`res_2` 弧长 13.9825760 / 22.9775926，端点与参考
+  `DRAWEXE-8.0.2` 输出一致（参考 `res_1` 13.9807949、`res_2`
+  22.9782030，均为两曲线，且 `bounds` 0..1）；脚本注释写
+  "There should be only 2 solution." 但条件写成 `!= 1`。保持参考
+  两曲线几何，不为错误条件伪造单曲线；`checklength res` 因而不可达。
+- 其余 census 候选调研（stub 后观察隐藏失败）：
+  * `settolerance`: `bug27431` 在 bopcurves 处我们 10 曲线、参考
+    8.0.2 7 曲线、语料期望 4 曲线；补 `settolerance` 只会 skip→fail，
+    且连带几何/计数差异，暂不选。
+  * `clknots`/`compound`: `bug25950` 仅 stub 这两个命令后仍报
+    "3 curves is expected but 2 ones are found"（几何少一条曲线），
+    且后续需 `bfillds`/`bbuild`；暂不选。
+  * `bfillds` (11 案): 全部下一步卡 `bbuild`；其中
+    `bug23948_1` 已报容差 3.32e-10 vs 期望 1e-6、`bug29994` 报曲线数错、
+    `bug567_1`/`bug567_2` 报期望 10/1 曲线实际 5/0。rcad-draw 的
+    `bfillds` 依赖 `rcad_algo::bop::algo::pave_filler::PaveFiller`，
+    ocad 无对应引擎，不是薄片。
+  * `pcurve`: `bug27780` 需 bopcurves `-2d` 生成 c2d1_1 等 pcurve 与
+    面 pcurve drawable；`binrestore`: `bug29807_i5001` 需二进制 BRep
+    恢复加 `trim`/`intersect`/`bfillds`/`bbuild` 链路。均非薄片。
+- 所选薄片: `bopargcheck` 占位 + `bug29910_2` 的 4D 行走边界端点。
+
+**参考出处 (出处只记本节)**:
+- `bopargcheck` 占位按 rcad-draw 的 DRAW 命令面实现移植：
+  `rcad-draw/src/registry.rs` L703 `Command { name: "bopargcheck",
+  bind: None, handler: commands::noop }`（其注释指向 OCCT
+  `BOPTest_CheckCommands.cxx` L365+ 的 `BOPAlgo_ArgumentAnalyzer` 尚未
+  host，占位让语料自身检查决定）。
+- `bug29910_2` 的 bsection 参考真值 (`probe-intss` 采到
+  `temp/intss-truth/bug29910.json`): `bopcurves f1 f2 -2d` 报
+  `Tolerance Reached=1e-7`、4 曲线；参考 `bsection result f1 f2` 后
+  `nbshapes result` 为 7 VERTEX / 5 EDGE（语料 TODO 豁免该已知缺陷），
+  `checknbshapes result -edge 4 -vertex 6` 期望 6 顶点。ocad 旧输出
+  8 顶点 4 边，仅此一项报忽略 TODO 之外的
+  "number of VERTEX entities ... is 8"。
+- 4D 行走边界端点语义: OCCT `IntWalk_PWalking.cxx` L3918
+  `TestArret` 把越过窗口边界的参数夹到精确边界值
+  (`ParC[im1] = Uvd[im1]` / `Uvf[im1]`) 后再由行走继续/收尾；边界点
+  即线的精确端点。
+
+**根因与落地**:
+- `ocad-geomalgo/src/param_surface.rs` 的 `march_param_pair_impl`
+  在两处记录窗口边界停下点（退化切向边界与常规 `on_border`）时，
+  只有距上一点超过线去重间距 `extent * 1e-5` 才 push；`bug29910_2`
+  的 torus×torus 交线最后一步距窗口角点 (30, 84.8528, 0) 约
+  1.9e-3，小于该间距（extent 约 380），精确边界点被吞掉，线段停在
+  v≈0.00019 处。两条弧因此无法与另两条弧共享角点，`bsection` 的
+  端点焊接落空（8 顶点而非 6 顶点）。
+- 新增 `record_walk_endpoint`：边界点与末点距离不超过去重间距时
+  替换末点并更新 metric，否则 push；两处边界停点统一调用。这样
+  边界端点与参考一样精确落位，也补齐 §45 的"最终端点必须保留"
+  在 sink 记录阶段的缺口（此前只在 line 组装阶段兜底）。
+- `ocad-draw/src/registry.rs`: 注册 `bopargcheck` -> `commands::noop`
+  （rcad-draw 同形），新增注册/空返回单测。
+- `ocad-geomalgo/src/param_surface.rs`: 新增
+  `record_walk_endpoint_snaps_a_border_point_within_dedup_spacing` 单测。
+- `xtask/src/probe_intss.rs`: 新增 `bug29910` chain specimen (共 39)，
+  已采 `temp/intss-truth/bug29910.json`。
+
+**语料实证**:
+- `bug29910_2` 转绿: `bopcurves f1 f2 -2d` 4 曲线、Tolerance
+  2.4e-12；`bsection result f1 f2` 4 边 6 顶点（与检查期望一致），
+  `checkshape`/`checksection`/`checknbshapes`/`checkprops -l 97.2011`
+  与 `bopargcheck` 均通过。
+- 全扫 `81 passed, 27 failed, 103 skipped (command=16, data=87)`，
+  无回归；census 剩: bfillds 11, clknots 1, pcurve 1, settolerance 1,
+  binrestore 1, Error:1 (bug30703)。
+- 剩余 27 失败不变: 容差参考噪声 26 (§44 噪声钉，不追) + bug32701
+  (ocad-modeling 布尔 Extrusion edge-face)。
+
+**验证**: ocad-geom 73、ocad-geomalgo 82、ocad-draw lib 134 全绿；
+`pin_intss_truth`/`pin_26509_chain` 绿；本片 crate (`ocad-geomalgo`,
+`ocad-draw`) all-targets clippy (`-D warnings -A missing_docs`) 通过；
+`xtask` all-targets clippy 仅被并发会话未提交的
+`xtask/src/step_freeform.rs` 两条 lint 挡住（本片 `probe_intss.rs` 无
+告警）。共享工作树其他会话的文件 (`xtask/src/main.rs`,
+`xtask/src/step_mesh.rs`, `xtask/src/step_freeform.rs`) 未触碰、未纳入。

@@ -39,7 +39,7 @@ macro_rules! specimen {
     };
 }
 
-const SPECIMENS: [Specimen; 38] = [
+const SPECIMENS: [Specimen; 39] = [
     specimen! {
         name: "bug139",
         a: "OCC139-1.draw",
@@ -836,6 +836,24 @@ foreach c [lsort $n] {
 }
 set log [bopcurves b1 b2 -2d]
 puts "TRUTH:bop.log:[join [split $log "\n"] " | "]"
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug29910",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+restore /Users/alex/works/opencascade-dataset-7.9.0/brep/bug29910_f1.brep f1
+restore /Users/alex/works/opencascade-dataset-7.9.0/brep/bug29910_f2.brep f2
+set log [bopcurves f1 f2 -2d]
+puts "TRUTH:bop.log:[join [split $log "\n"] " | "]"
+bsection result f1 f2
+puts "TRUTH:nbshapes:[join [split [nbshapes result] "\n"] " | "]"
 "#,
         ),
     },
