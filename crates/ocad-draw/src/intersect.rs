@@ -25,6 +25,8 @@ struct SurfacePort<'a> {
     /// The accessible window in basis parameters (the trim view), already
     /// intersected with the natural domain by [`swept_port`].
     win: ((f64, f64), (f64, f64)),
+    /// Whether the caller handed a trim window in (a face boundary).
+    caller_window: bool,
 }
 
 impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
@@ -34,6 +36,10 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
 
     fn is_spline(&self) -> bool {
         matches!(self.surface, ocad_brep::Surface::Spline(_))
+    }
+
+    fn has_caller_window(&self) -> bool {
+        self.caller_window
     }
 
     fn is_singular(&self, u: f64, v: f64) -> bool {
@@ -393,6 +399,7 @@ fn swept_port(
     surface: &ocad_brep::Surface,
     trim: Option<(f64, f64, f64, f64)>,
 ) -> Option<SurfacePort<'_>> {
+    let caller_window = trim.is_some();
     // The natural window per carried kind.
     let natural: ((f64, f64), (f64, f64)) = match surface {
         ocad_brep::Surface::Revolution(s) => ((0.0, std::f64::consts::TAU), s.v_domain()),
@@ -429,7 +436,11 @@ fn swept_port(
         ),
         None => natural,
     };
-    Some(SurfacePort { surface, win })
+    Some(SurfacePort {
+        surface,
+        win,
+        caller_window,
+    })
 }
 
 /// The full pair dispatch behind the `intersect` command (the command and

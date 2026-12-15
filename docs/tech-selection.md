@@ -3836,3 +3836,71 @@ crate clippy 被并发会话未提交的 ocad-tess/face.rs lint 挡，非本片�
 - `split_shared_chords` 后处理 (springrep `mod.rs:1078`): 拆环产生的 T 形缝就地劈分。
 - solidcore 的交叉点精确参数插入 (优于盲中点, `tangle.rs:54-68`) 与 popkern 的检查器复用 (未变面网格缓存)。
 - UV memo 通用化 (springrep `topo/mod.rs:690`: 按输入比特+ts 比特键控, 周期多圈稠密扫描)。
+
+## 55. 近切触双支的切触停止与触点拆分补片 (2026-12-15, intss 延续片 I22)
+
+**本片定位**: 转绿 `bug24429` (细圆柱掠过环面管, 2 曲线 vs 期望 8)。
+全扫 `87 passed, 33 failed, 91 skipped (command=4, data=87)` →
+**88 passed, 32 failed, 91 skipped (command=4, data=87)**，转绿 1 案，
+失败集合 = 基线 − {bug24429}，零回归 (bug27079_2、bug27227 保持绿)。
+
+**参考真值 (probe bug24429 specimen, temp/intss-truth/bug24429.json)**:
+8 条弧 = 每侧掠过区 (x≈-41 与 x≈-77.5) 各 2 个近等长闭环 (双支)，每环
+在圆柱 u=0 缝点与近切触顶点之间拆成两弧 (0.653/1.486 与 0.835/1.690，
+两支在切触顶点处相距 ~1e-7~0.017)。
+
+**根因与参考出处 (出处只记本节)**:
+- 工作盒欠覆盖: 盒由两锚点中点 + 各自 extent_hint 定尺寸，环面 (+x 侧
+  reach) 的另一半落在盒外 (盒 x 上界 -45.7，近侧交叉在 x≈-41)——种子
+  三角干涉在近侧零命中。修法: 盒增长到覆盖两载体采样窗口 (各自
+  window_near 的 5×5 采样点距盒心最远者)。
+- 切触停步: 参考 `IntImp_ComputeTangence` (经 `IntWalk_PWalking::
+  TestDeflection` 顶部的 `IsTangent`) 每步检查四个跨平面导数分量
+  (`|∂p1/∂u1·N2| ≤ ures1·|∂p1/∂v1|` 等，EpsUV 为 Confusion 分辨率)
+  或法向平行；切触处行走以 `ArretSurPoint` 停步。我们的行走此前平滑
+  穿过切触极小 (metric 4e-4~5e-5，切向 cos=1.000，4D 核方向恒定——
+  双支切触处两支切向共线，穿行即跨支)。
+- 触点拆分: 参考的 8 条弧 = 各环侧的独立 WLine (其行走停在切触点)。
+  我们改为: 切触停步置对级标志；未裁剪对的装配线在**迟后重拆**中按
+  切触极小切开 (行走线点位再播种的受控替代，规则 6 记录性分歧；
+  `IntPatch_PrmPrmIntersection` 的 nbp/2 再播种 + AddWLine 去重，
+  §50/§54 已记录)；线级去重丢弃被其他线完全覆盖的重复弧 (同一真支
+  被两种子各走一遍)。
+
+**落地** (除注明外在 `ocad-geomalgo/src/param_surface.rs`):
+- `work_box`: 增长到两载体采样窗口的最远采样点。
+- 切触停步 (行走步内、分辨率更新后): 四分量跨平面测试 (Confusion
+  分辨率) 命中即以硬端停在切触点；近平行 (法向 |cos| > 1−1e-9) 进入
+  **近平行区**: 步长减半继续走入触点 (触点处退化切向/四分量接管，
+  端点精确)，仅当度量自区内谷值显著回升 (×4) 未达触点才在该处停步
+  (浅切触掠过，如 bug24429 远触点谷底 1.68e-5)；区入口即置
+  `tangence_fired`。
+- `untrimmed` 门控 (新增 `ParamSurface::has_caller_window`，解析端口
+  与 draw 端口各自实现): 近平行区机制、迟后重拆与线级去重仅作用于
+  双侧无调用方窗口的对 (§48 未裁剪规则)；面窗口对 (bug27227
+  bopcurves) 保持原行走分段——其 c_5 片段索引依赖旧序，切触停步的
+  四分量子句在精确切触处与旧退化停步同点接管，行为不变。
+- 迟后重拆: 种子循环内装配的单段线记录其度量序列；循环结束后
+  (标志最终化) 对切触对重算切分并同步 boxes/ends；重复弧去重
+  (采样点全部被其他线以 `extent·1e-5` 覆盖者丢弃)。
+- `xtask::probe_intss`: 增 bug24429 specimen (共 46)。
+
+**语料实证**:
+- `bug24429` 转绿: 8 曲线，弧长 0.653/0.835/1.486/1.690 ×2 与参考一致；
+  `checknbshapes -edge 8`、`checksection -r 0` (2 alone 顶点在语料
+  TODO 声明内)、`xdistcs 2e-6` 全过。
+- `bug27079_2` 保持绿: 其切触极小 1.25e-4 未进近平行区 (阈值 4.5e-5)、
+  不触发标志/重拆——两环整支保留，checklength 4.2844 不变。
+- `bug27227` 保持绿: 四分量子句在精确切触处与旧退化停步同点接管
+  (TSTOP 痕迹: (80,0,0)/(120,0,0) 精确)，面窗口对不重拆，c_5 极点
+  不变。
+- `bug333` 保持绿 (split_tangencies 路由的四分量停步与切点拆分边界
+  一致)；bug29972_1/2、bug30082_2、bug24418_2、bug24772 全部保持绿。
+- 剩余 32 失败: 容差参考噪声 26 (§44) + bug32701 (ocad-modeling) +
+  bug29972_3 (4 vs 6) + bug29994 (计数) + bug567_1 (5 vs 9/10) +
+  bug567_2 (0 vs 1) + bug23948_1 (容差噪声类)。
+
+**验证**: ocad-geomalgo 84、ocad-draw lib 137 全绿；
+`pin_intss_truth`/`pin_26509_chain` 绿；`ocad-geomalgo`/`ocad-draw`
+all-targets clippy (`-D warnings -A missing_docs`) 通过。共享工作树
+并发提交 a01d619 (ocad-tess) 与未提交 ocad-step 改动未触碰、未纳入。

@@ -885,6 +885,10 @@ impl crate::param_surface::ParamSurface for AnalyticPort<'_> {
     fn mesh_counts(&self) -> Option<(usize, usize)> {
         Some((15, 15))
     }
+
+    fn has_caller_window(&self) -> bool {
+        self.win.is_some()
+    }
 }
 
 /// The marching tier for a pair of analytic surfaces carrying implicit

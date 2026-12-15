@@ -39,7 +39,7 @@ macro_rules! specimen {
     };
 }
 
-const SPECIMENS: [Specimen; 45] = [
+const SPECIMENS: [Specimen; 46] = [
     specimen! {
         name: "bug139",
         a: "OCC139-1.draw",
@@ -962,6 +962,29 @@ trim s1x s1 0 2*pi 0 2*pi/13
 trim s2x s2 0 2*pi 0 2*pi/13
 set m [intersect resx s1x s2x]
 puts "TRUTH:count.trimmed:[llength $m]"
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug24429",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+restore /Users/alex/works/opencascade-dataset-7.9.0/brep/bug24429_s1.draw s1
+restore /Users/alex/works/opencascade-dataset-7.9.0/brep/bug24429_s2.draw s2
+set n [intersect res s1 s2]
+puts "TRUTH:count:[llength $n]"
+foreach c [lsort $n] {
+  bounds $c a b
+  set aa [dval a]; set bb [dval b]
+  cvalue $c $aa x0 y0 z0
+  cvalue $c $bb x1 y1 z1
+  puts "TRUTH:$c:[dval aa] [dval bb] p0=[dval x0] [dval y0] [dval z0] p1=[dval x1] [dval y1] [dval z1] len=[string map {"\n" " "} [length $c 1e-4]]"
+}
 "#,
         ),
     },

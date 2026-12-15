@@ -77,6 +77,12 @@ pub trait ParamSurface {
     fn is_singular(&self, _u: f64, _v: f64) -> bool {
         false
     }
+    /// Whether the caller handed this port a trimmed window (a face
+    /// boundary). The untrimmed pairs' near-parallel approach and its
+    /// tangent-piece re-split engage only when both carriers are plain.
+    fn has_caller_window(&self) -> bool {
+        false
+    }
     /// Explicit seed-mesh sample counts `(u, v)` for this carrier (the
     /// reference's surface-type sampling ladder); `None` falls back to the
     /// span-proportional density.
@@ -116,6 +122,30 @@ fn work_box(a: &dyn ParamSurface, b: &dyn ParamSurface, imp_extent: Option<f64>)
         extent = extent.max(e);
     }
     extent = extent.max((anchor_a - anchor_b).norm() * 1.5);
+    // Grow the box to cover both carriers' sampled windows: a carrier much
+    // larger than its anchor's reach leaves the opposite side of its
+    // domain outside the hint-based extent, and intersections there lose
+    // their seeds (bug24429's second crossing sat beyond the box).
+    for ps in [a, b] {
+        let ((u0, u1), (v0, v1)) = ps.window_near(center, extent);
+        let at = |t: f64, lo: f64, hi: f64| {
+            if hi.is_finite() && lo.is_finite() {
+                lo + (hi - lo) * t
+            } else {
+                0.0
+            }
+        };
+        for i in 0..=4 {
+            for j in 0..=4 {
+                let Ok(p) = ps.point(at(i as f64 / 4.0, u0, u1), at(j as f64 / 4.0, v0, v1)) else {
+                    continue;
+                };
+                if p.iter().all(|c| c.is_finite()) {
+                    extent = extent.max((p - center).norm());
+                }
+            }
+        }
+    }
     WorkBox { center, extent }
 }
 
@@ -2914,8 +2944,21 @@ fn march_param_pair_impl(
         0.1
     };
     let windows = [win_a.0, win_a.1, win_b.0, win_b.1];
+    // The untrimmed pair (the §48 rule): the near-parallel approach and
+    // its tangent-piece re-split engage for the plain analytic pairs the
+    // reference walks untrimmed; face-window pairs keep their walked
+    // segmentation.
+    let untrimmed = !a.has_caller_window() && !b.has_caller_window();
     let pas_base = |k: usize| (PAS_MAX * (windows[k].1 - windows[k].0).abs()).min(10.0);
     let mut lines: Vec<Vec<Point3<f64>>> = Vec::new();
+    // Whether the walk hit a true tangent contact (the reference's
+    // ArretSurPoint): such pairs split their walked lines at the tangent
+    // minima like the reference's dedicated tangent-node solvers.
+    let mut tangence_fired = false;
+    // The metrics of the lines pushed as single unsplitted pieces: a walk
+    // that fires the pair's tangence flag later in the seed loop arrives
+    // after their assembly, so they re-split once the loop is done.
+    let mut whole_m: Vec<Option<Vec<f64>>> = Vec::new();
     // The loop-gap completion requests (collected during the seed loop,
     // walked after it: a bridging continuation from one hard stop of a
     // nearly-closed line to the other).
@@ -2996,6 +3039,13 @@ fn march_param_pair_impl(
             sink_m.push(seed_metric);
             let mut x = *seed;
             let seed_params = *seed;
+            // The near-parallel zone (the tangent contact approach): once
+            // entered, the step budgets shrink so the walk reaches the
+            // contact instead of crossing the dip boundary. `zone_min`
+            // tracks the deepest contact approach in the zone; the line
+            // ends on a turn-away only past a clear rise from it.
+            let mut para_zone = false;
+            let mut zone_min = f64::INFINITY;
             let mut pasuv = [pas_base(0), pas_base(1), pas_base(2), pas_base(3)];
             // The calibration ceilings (the reference's pasInit): raised
             // toward the walked line's own uv span as the line grows.
@@ -3215,6 +3265,91 @@ fn march_param_pair_impl(
                 for k in 0..4 {
                     let speed = [d[0], d[1], d[2], d[3]][k].norm();
                     step_reso[k] = tol / speed.max(1.0e-30);
+                }
+                // The tangence stop (the reference's IsTangent /
+                // ComputeTangence ahead of its TestDeflection): while the
+                // carriers' tangent planes are separated past the walking
+                // resolutions the intersection is transversal; at a tangent
+                // contact the line ends on the contact point (the
+                // reference's ArretSurPoint). The contact test is the four
+                // cross-plane derivative components against the confusion
+                // resolutions. The near-parallel approach (normals within
+                // 1e-9) shrinks the steps so the walk reaches the contact;
+                // a shallow dip that turns away before the contact ends the
+                // line at its turn (the near-tangent pass of a double
+                // branch).
+                {
+                    let (n1n, n2n) = (n1_cand.norm(), n2_cand.norm());
+                    if n1n > 1.0e-30 && n2n > 1.0e-30 {
+                        let (n1u, n2u) = (n1_cand / n1n, n2_cand / n2n);
+                        let reso = ocad_kernel::precision::LINEAR;
+                        let tg0 = d_cand[1].dot(&n2u);
+                        let tg1 = d_cand[0].dot(&n2u);
+                        let tg2 = d_cand[3].dot(&n1u);
+                        let tg3 = d_cand[2].dot(&n1u);
+                        let (nd0, nd1, nd2, nd3) = (
+                            d_cand[0].norm(),
+                            d_cand[1].norm(),
+                            d_cand[2].norm(),
+                            d_cand[3].norm(),
+                        );
+                        let four = tg0.abs() <= reso * nd1
+                            && tg1.abs() <= reso * nd0
+                            && tg2.abs() <= reso * nd3
+                            && tg3.abs() <= reso * nd2;
+                        let para = n1u.dot(&n2u).abs() > 0.999999999;
+                        if four {
+                            tangence_fired = true;
+                            sink.push(pa_now);
+                            sink_m.push(metric(&d_cand));
+                            if direction > 0.0 {
+                                tail_hard = true;
+                            } else {
+                                head_hard = true;
+                            }
+                            x = cand;
+                            break;
+                        }
+                        if para && untrimmed {
+                            let m_cand = metric(&d_cand);
+                            if m_cand < zone_min {
+                                zone_min = m_cand;
+                            }
+                            let turned_away = para_zone && m_cand > zone_min * 4.0;
+                            if turned_away {
+                                tangence_fired = true;
+                                sink.push(pa_now);
+                                sink_m.push(metric(&d_cand));
+                                if direction > 0.0 {
+                                    tail_hard = true;
+                                } else {
+                                    head_hard = true;
+                                }
+                                x = cand;
+                                break;
+                            }
+                            para_zone = true;
+                            tangence_fired = true;
+                            zone_min = metric(&d_cand);
+                            for p in &mut pasuv {
+                                *p *= 0.5;
+                            }
+                            if (0..4).all(|k| pasuv[k] < step_reso[k]) {
+                                tangence_fired = true;
+                                sink.push(pa_now);
+                                sink_m.push(metric(&d_cand));
+                                if direction > 0.0 {
+                                    tail_hard = true;
+                                } else {
+                                    head_hard = true;
+                                }
+                                x = cand;
+                                break;
+                            }
+                        } else {
+                            para_zone = false;
+                        }
+                    }
                 }
                 let chord = (pa_now - prev_pt).norm();
                 // The inflexion gate: the 3D tangent flipped between the
@@ -3629,9 +3764,16 @@ fn march_param_pair_impl(
         let last_idx = line.len() - 1;
         let mut segments: Vec<WalkSegment> = Vec::new();
         let mut border_split = false;
+        // Whether this line was assembled whole (a single unsplitted
+        // piece): such a push records its metrics for the late re-split.
+        let mut assembled_whole = false;
         if closed_at_border {
             border_split = true;
-            let ranges = tangent_split_ranges(&line_m, line.len(), split_tangencies);
+            let ranges = tangent_split_ranges(
+                &line_m,
+                line.len(),
+                split_tangencies || (tangence_fired && untrimmed),
+            );
             if ranges.len() > 1 {
                 for (s, e) in ranges {
                     segments.push(WalkSegment {
@@ -3657,8 +3799,11 @@ fn march_param_pair_impl(
                         }
                         let piece = line[lo..=hi].to_vec();
                         let piece_m = line_m[lo..=hi].to_vec();
-                        let piece_ranges =
-                            tangent_split_ranges(&piece_m, piece.len(), split_tangencies);
+                        let piece_ranges = tangent_split_ranges(
+                            &piece_m,
+                            piece.len(),
+                            split_tangencies || (tangence_fired && untrimmed),
+                        );
                         let single = piece_ranges.len() == 1;
                         for (s, e) in piece_ranges {
                             segments.push(WalkSegment {
@@ -3678,8 +3823,13 @@ fn march_param_pair_impl(
             // numerical tangent touch circling in place, not a section
             // curve. (The loop's own closure is the walk's crossing
             // test; the assembled line keeps its walked extent.)
-            let ranges = tangent_split_ranges(&line_m, line.len(), split_tangencies);
+            let ranges = tangent_split_ranges(
+                &line_m,
+                line.len(),
+                split_tangencies || (tangence_fired && untrimmed),
+            );
             let single = ranges.len() == 1;
+            assembled_whole = single;
             // The loop-gap completion: a single open line with two hard
             // stops whose ends nearly meet across an uncovered gap gets a
             // bridging walk (the reference's re-seed contract, recorded as
@@ -3709,6 +3859,7 @@ fn march_param_pair_impl(
                 });
             }
         }
+        let unsplitted = !border_split && assembled_whole;
         for segment in segments {
             let piece = segment.points;
             let (lo, hi) = polyline_bbox(&piece);
@@ -3721,7 +3872,112 @@ fn march_param_pair_impl(
                 boxes.push(polyline_bbox(&piece));
                 lines.push(piece);
                 ends.push(segment.ends);
+                whole_m.push(unsplitted.then(|| line_m.clone()));
             }
+        }
+    }
+
+    // The late tangence re-split: walks that fired the pair's tangence
+    // flag after earlier lines were assembled whole re-split those lines
+    // at their tangent minima now (the reference's tangent-node pieces).
+    if tangence_fired && untrimmed {
+        for k in (0..lines.len()).rev() {
+            let Some(m) = &whole_m[k] else {
+                continue;
+            };
+            let ranges = tangent_split_ranges(m, lines[k].len(), true);
+            if ranges.len() <= 1 {
+                continue;
+            }
+            let base = lines[k].clone();
+            let base_ends = ends[k];
+            let mut replacement: Vec<WalkSegment> = Vec::new();
+            for (s, e) in &ranges {
+                let piece = base[*s..=*e].to_vec();
+                let (lo, hi) = polyline_bbox(&piece);
+                let is_micro = piece.len() >= 8
+                    && piece.iter().all(|p| p.iter().all(|c| c.is_finite()))
+                    && (hi - lo).norm() < extent * 2.0e-3;
+                if polyline_to_spline(&piece).is_some() && !is_micro {
+                    replacement.push(WalkSegment {
+                        points: piece,
+                        ends: (
+                            if *s == 0 { base_ends.0 } else { true },
+                            if *e == base.len() - 1 {
+                                base_ends.1
+                            } else {
+                                true
+                            },
+                        ),
+                        single: false,
+                    });
+                }
+            }
+            if replacement.is_empty() {
+                continue;
+            }
+            lines[k] = replacement[0].points.clone();
+            ends[k] = replacement[0].ends;
+            whole_m[k] = None;
+            boxes[k] = polyline_bbox(&lines[k]);
+            for (offset, seg) in replacement[1..].iter().enumerate() {
+                let at = k + 1 + offset;
+                lines.insert(at, seg.points.clone());
+                ends.insert(at, seg.ends);
+                whole_m.insert(at, None);
+                boxes.insert(at, polyline_bbox(&seg.points));
+            }
+        }
+    }
+
+    // The tangent-contact pairs' line-level dedup (the reference's
+    // AddWLine): walks that stop at the same tangent contact from
+    // different seeds cover the same ring side; a line whose sampled
+    // points are all covered by the other lines is a duplicate piece.
+    if tangence_fired && untrimmed && lines.len() > 1 {
+        // The duplicate arcs are two walks over the same true branch: their
+        // points sit on one polyline within the curve's own accuracy, two
+        // orders below the ring separation at the touch.
+        let cover = (extent * 1.0e-5).max(tol);
+        let sample_step = 4usize;
+        let mut drop: Vec<usize> = Vec::new();
+        for k in 0..lines.len() {
+            let line_k = &lines[k];
+            let mut checked = 0usize;
+            let mut covered_pts = 0usize;
+            for (i, p) in line_k.iter().enumerate() {
+                if i % sample_step != 0 {
+                    continue;
+                }
+                checked += 1;
+                let seen = lines.iter().enumerate().any(|(j, other)| {
+                    j != k
+                        && !drop.contains(&j)
+                        && near_bbox(&boxes[j].0, &boxes[j].1, *p, cover * 4.0)
+                        && near_polyline(other, *p, cover)
+                });
+                if seen {
+                    covered_pts += 1;
+                }
+            }
+            if checked > 0 && covered_pts == checked && line_k.len() >= 8 {
+                // TEMP-DEBUG (remove): dedup decision trace.
+                if std::env::var("OCAD_WALK_DEBUG").is_ok() {
+                    eprintln!(
+                        "DEDUP drop[{k}] n={} x0={:.3} x1={:.3}",
+                        line_k.len(),
+                        line_k.first().map(|p| p.x).unwrap_or(f64::NAN),
+                        line_k.last().map(|p| p.x).unwrap_or(f64::NAN)
+                    );
+                }
+                drop.push(k);
+            }
+        }
+        for k in drop.into_iter().rev() {
+            lines.remove(k);
+            ends.remove(k);
+            whole_m.remove(k);
+            boxes.remove(k);
         }
     }
 
