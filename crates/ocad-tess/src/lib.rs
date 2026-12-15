@@ -1254,6 +1254,40 @@ mod tests {
         }
     }
 
+    /// Asserts every triangle centroid of the stepped thread wall stays
+    /// inside its analytic region: below the stepped top run (v1, then v2,
+    /// then v1 over the window) in the cylinder's own parameters. The area
+    /// tolerance alone cannot see a seam-corner wedge a bad merge adds or
+    /// cuts between the two rings (1% of the wall).
+    fn assert_stepped_profile(mesh: &BodyMesh, face: ocad_topo::FaceId, flip_y: bool) {
+        let tau = std::f64::consts::TAU;
+        let v1 = 12.7_f64;
+        let v2 = 38.1_f64;
+        let g1 = 1.445_f64;
+        let window_lo = std::f64::consts::FRAC_PI_2;
+        let up_to_v2 = tau - g1;
+        let down_at = g1 + tau;
+        let sign = if flip_y { -1.0 } else { 1.0 };
+        let entry = mesh.faces.iter().find(|f| f.face == face).unwrap();
+        for tri in &mesh.triangles[entry.start..entry.start + entry.count] {
+            let c: [f64; 3] = [0usize, 1, 2].map(|k| {
+                [0usize, 1, 2]
+                    .iter()
+                    .map(|&i| mesh.vertices[tri[i] as usize][k])
+                    .sum::<f64>()
+                    / 3.0
+            });
+            let raw_u = (c[1] * sign).atan2(c[0]);
+            let u = window_lo + (raw_u - window_lo).rem_euclid(tau);
+            let top = if u <= up_to_v2 || u > down_at { v1 } else { v2 };
+            assert!(
+                c[2] <= top + 1e-9,
+                "centroid at u={u} v={} above the wall top {top}",
+                c[2]
+            );
+        }
+    }
+
     #[test]
     fn sphere_cap_winding_loop_meshes_to_the_cap_area() {
         let mut b = BodyBuilder::new();
@@ -2569,6 +2603,7 @@ mod tests {
             (area - exact).abs() / exact < 0.02,
             "area {area} exact {exact}"
         );
+        assert_stepped_profile(&mesh, face, false);
     }
 
     #[test]
@@ -2581,5 +2616,6 @@ mod tests {
             (area - exact).abs() / exact < 0.02,
             "area {area} exact {exact}"
         );
+        assert_stepped_profile(&mesh, face, true);
     }
 }

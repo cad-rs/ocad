@@ -1770,9 +1770,10 @@ fn build_band_boundary(
             normal: None,
         });
     }
-    // Upper ring walked back from its period image to the seam; its last
-    // point is already placed by the right seam.
-    for node in upper.iter().rev().skip(1) {
+    // Upper ring walked back from its period image to the seam; the ring's
+    // last sample sits before the anchor's period image, which the right
+    // seam's top corner already placed.
+    for node in upper.iter().rev() {
         out.push(node.clone());
     }
     // Left seam descending to the lower ring's start, which closes the ring.
@@ -1842,6 +1843,11 @@ fn shift_loop_into_window(loop_nodes: &mut [FaceNode], u_lo: f64, u_hi: f64, per
 /// is cut where the ring crosses the meridian — the reference's split-edge
 /// fallback. Either way the anchor ends up at exactly `u_s`, one whole
 /// period image of its true position.
+///
+/// Returns an open chain starting at the anchor and ending at the sample
+/// just before the anchor's period image (a repeated closure point is kept
+/// once), so the caller closes the merged band across the seam without
+/// dropping any boundary sample.
 fn anchor_ring_at_seam(
     ring: Vec<FaceNode>,
     u_s: f64,
@@ -1922,6 +1928,21 @@ fn anchor_ring_at_seam(
             }
         }
         kept.push(node);
+    }
+    // The ring's own closure point may straddle the slice: when the anchor is
+    // the chain's first sample, the slice starts at the closure point and
+    // ends at its period image. Keep it once; the anchor's period image is
+    // placed by the merged band's right seam corner, not by the ring.
+    if kept.len() > 1 {
+        let first = kept[0].uv;
+        let last = kept[kept.len() - 1].uv;
+        let im = first + Vector2::new(pu, 0.0);
+        let drift = (last - im).norm();
+        if kept[0].gid == kept[kept.len() - 1].gid
+            && drift <= 1e-5 * (2.0 + im.norm() + last.norm())
+        {
+            kept.pop();
+        }
     }
     let shift = u_s - kept[0].uv.x;
     if shift != 0.0 {
