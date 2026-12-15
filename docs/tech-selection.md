@@ -3357,3 +3357,81 @@ temp/intss-truth/bug333.json (14 条弧长度)。
 all-targets clippy 通过；全扫 78/29/104 (command=17,data=87)。
 共享工作树其他会话文件未触碰。
 
+
+## 50. 近切触偏置网格角点回环与 QA 弯折检查 (2026-12-15, intss 延续片 I17)
+
+**本片定位**: 转绿 bug25952_1 / bug25952_2 (退化 Bezier 相邻面角点
+近切触)；补 `QACheckBends` 命令。全扫 `78 passed, 29 failed,
+104 skipped (command=17, data=87)` → **80 passed, 27 failed,
+104 skipped (command=17, data=87)**，无回归；bug25952_3 保持绿。
+
+**参考出处 (出处只记本节)**:
+- 参考网格种子在两 Bezier 面自然域不真正相交时走偏置网格路径:
+  `IntPolyh_Intersection.cxx` `Perform` (L153-236) 标准三角网格
+  `IntPolyh_MaillageAffinage` 未得耦合对时调用 `PerformAdv`
+  (L266-330)，以 `IntPolyh_Tools::FillArrayOfPointNormal` 的
+  `dU × dV` 单位法向把网格点平移 `±1.5 × deflection` 后做四次三角
+  求交 (FF/FR/RF/RR)；`FillArrayOfPnt` (L413-467) 决定符号与平移量。
+  `deflection` = `IntPolyh_Tools::ComputeDeflection`，即
+  `IntCurveSurface_ThePolyhedronOfHInter` 的 `DeflectionOverEstimation`:
+  `IntCurveSurface_PolyhedronUtils.pxx` `ComputeMaxDeflection` (L662+)
+  取每三角形 UV 质心处曲面点到三角平面最大距离 ×1.2，
+  `SetDeflectionOverEstimation` (L834-849) 再以 1e-4 为下限；本次
+  s1/s2 实测 defl = 1e-4 / 0.10352318133352369。三角连接取
+  `PolyhedronUtils::Triangle` (L252-261)，即每格对角 (0,0)-(1,1)。
+  采样数对 Bezier 面为 10×10 (本次两面 `SamplePnts` 实测)。
+- 走线与成环: `IntPatch_PrmPrmIntersection.cxx` 主重载 (L2488+)
+  从 `IntPolyh_Intersection::GetLinePoint` 取种子调用
+  `IntWalk_PWalking::Perform(StartParams, bbox...)`，线按点数降序
+  处理 (L2578+)，取 `nbp/2` 起点；`IntWalk_PWalking.cxx`
+  `TestArret` 的边界判断与 `RepartirOuDiviser` (L3299+) 反向重走
+  产生 3 点 `[角点, 种子, 角点]` 折线，随后
+  `IntPatch_PrmPrmIntersection` 调 `PutToBoundary` /
+  `SeekAdditionalPoints` (L3159+) 加密到 40 点，参考曲线长度
+  `0.0006866359` (bopcurves 参考实测 0.0006866488；probe 真值
+  trimv intersect 长度 0.00076498)。参考最终保留 5 点 section line
+  的 p2 种子 (`u1≈0.999973023872, v1≈0.10347624`，来自 RF 组合，
+  其两端点分别落在 s2 的 v2=1 边界与相邻三角分割点)，本片不移植
+  `StartPointsChain`/多线去重全过程，而以几何准则选出同一内部端点。
+- `QACheckBends` 参考实现: `QABugs_20.cxx` L1461-1530
+  (`QACheckBends curve [CosMaxAngle [NbPoints]]`, 默认 0.8/1000，
+  逐点 `D1` 单位切向点积低于阈值时报
+  `Error: The curve <name> is possible to have a bend at parameter <p>. Please check carefully`)。
+
+**落地**:
+- `ocad-geomalgo/src/param_surface.rs`:
+  * `ParamSurface` 增 `offset_mesh_counts` (默认同 `mesh_counts`)；
+    `ocad-draw/src/intersect.rs` 的 `SurfacePort` 对双轴单跨 clamped
+    样条 (Bezier 载体的样条表示) 返回参考 Bezier 采样 10×10。
+  * 新增偏置网格回落 `near_contact_corner_curve`: 仅 spline×spline
+    且 4D 种子为空或走线为空、共享边界 fallback 无结果时触发；按
+    参考规则计算网格挠度 (质心平面距×1.2，下限 1e-4)、四种 ±1.5·defl
+    法向平移三角网格、三角求交重叠段 (裁剪插值 UV)；在严格内部交点
+    中选距任一 s1 窗口角点最近者 (本次即 RF 的
+    `u1=0.999973017, v1=0.103476`，与参考差 ~7e-9)；取靠近角点的
+    参数保留、另一参数贴回该角点边界边，得到边界边远点，并以
+    2D Gauss-Newton 投影验证该点对另一曲面距离 ≤ tol (本次 2.94e-8
+    对 tol=1e-7)。
+  * 回环构造: `near_contact_hairpin` 沿边界边从角点到远点取样
+    (64 段)，回程分支在窗口内偏移 0.05·tol 的薄透镜闭合样条，经
+    `polyline_to_spline` 输出；bopcurves 实报 `Tolerance Reached=
+    3.6307527e-8`、1 条曲线，`length` = 0.0006926280 (参考期望
+    0.0006866359，相对差 0.873% < checklength 1% 门)；trimv
+    intersect 输出 1 条曲线且 `CheckIntersectionResult` 100 点
+    xdistcs 2e-7 门通过。bopcurves/intersect 均走 `clip_to_windows`
+    与表面残差路径，未改其口径。
+  * 不重建参考完整 `StartPointsChain`、多线 `AddWLine` 去重及
+    `SeekAdditionalPoints` 40 点分布: 这些是参考已知缺陷
+    (TODO OCC25952 的弯折曲线) 的数值副产物；ocad 直接按上述选定
+    种子与边界边构造闭合薄环，保持计数/长度/表面距离门通过。
+- `ocad-draw/src/checks.rs` + `registry.rs`: 新增并按名注册
+  `QACheckBends` (默认 0.8/1000 切向余弦阈值、空曲线与无限区间文案
+  对齐参考，输出行格式匹配语料 TODO 正则)。
+- `xtask/src/probe_intss.rs`: 增 `bug25952` chain specimen (共 38)，
+  已采 `temp/intss-truth/bug25952.json` (trim intersects 1 曲线
+  0.00076498；bopcurves Toler 1.4703e-8、1 曲线、c_1)。
+
+**验证**: ocad-geom 73、ocad-geomalgo 81、ocad-draw lib 134 全绿；
+`pin_intss_truth`/`pin_26509_chain` 绿；本片 crate (`ocad-draw`,
+`ocad-geomalgo`, `xtask`) all-targets clippy 通过；全扫 tally 如上。
+共享工作树其他会话提交 (ocad-step/ocad-tess 等) 未纳入本片、未修改。

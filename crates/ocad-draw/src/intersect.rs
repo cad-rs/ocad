@@ -90,6 +90,13 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
         }
     }
 
+    fn offset_mesh_counts(&self) -> Option<(usize, usize)> {
+        match self.surface {
+            ocad_brep::Surface::Spline(s) if bezier_like_surface(s) => Some((10, 10)),
+            _ => self.mesh_counts(),
+        }
+    }
+
     fn window_near(&self, target: nalgebra::Point3<f64>, scale: f64) -> ((f64, f64), (f64, f64)) {
         // The ruled axis of an extrusion clips against the work box: the
         // projection parameters of `target` onto the ruling lines (the
@@ -172,6 +179,19 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
         }
         reach
     }
+}
+
+/// Whether the spline is a single clamped span on both axes (a Bezier
+/// patch carried as a clamped spline); the reference's near-contact mesh
+/// ladder samples such patches on a fixed 10 × 10 grid.
+fn bezier_like_surface(s: &ocad_geom::BSplineSurface) -> bool {
+    let single_span = |degree: usize, knots: &[f64]| -> bool {
+        let n = degree + 1;
+        knots.len() == 2 * n
+            && knots[..n].iter().all(|&k| k == knots[0])
+            && knots[n..].iter().all(|&k| k == knots[n])
+    };
+    single_span(s.degree_u(), s.knots_u()) && single_span(s.degree_v(), s.knots_v())
 }
 
 /// The seed-mesh sample counts of a B-spline carrier: the knot-span ×

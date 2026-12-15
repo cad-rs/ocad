@@ -499,3 +499,56 @@ mod overlap_tests {
         assert!(checkoverlapedges(&mut s, &["ghost".into(), "l1_e".into()]).is_err());
     }
 }
+
+/// `QACheckBends curve [CosMaxAngle [NbPoints]]`: reports every sampled
+/// parameter where the curve's unit tangent turns past the given cosine
+/// threshold (the reference QA bend check). Missing curve data prints the
+/// reference's NULL-curve line; unbounded ranges print its infinite-interval
+/// line.
+pub fn qacheckbends(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let Some(name) = args.first() else {
+        return Err("Use: QACheckBends curve [CosMaxAngle [NbPoints]]".to_string());
+    };
+    let Some(carrier) = session.carrier3(name) else {
+        return Ok(format!(" {name} : NULL curve\n"));
+    };
+    let cos_max = match args.get(1) {
+        Some(text) => crate::session::real(session, text)?,
+        None => 0.8,
+    };
+    let nb_points = match args.get(2) {
+        Some(text) => crate::session::real(session, text)? as usize,
+        None => 1000,
+    };
+    let (u1, u2) = carrier.domain;
+    if !u1.is_finite() || !u2.is_finite() {
+        return Ok(format!("Infinite interval  : {u1}  {u2}\n"));
+    }
+    if nb_points == 0 {
+        return Ok(String::new());
+    }
+    let delta = (u2 - u1) / nb_points as f64;
+    let unit_tangent = |u: f64| -> Option<nalgebra::Vector3<f64>> {
+        let d = carrier.derivative(u).ok()?;
+        let len = d.norm();
+        (len > 1.0e-300).then_some(d / len)
+    };
+    let mut out = String::new();
+    let mut prev = unit_tangent(u1);
+    let mut p = u1;
+    while p <= u2 {
+        let cur = unit_tangent(p);
+        if let (Some(d1), Some(d2)) = (prev, cur) {
+            if d1.dot(&d2) < cos_max {
+                out.push_str(&format!(
+                    "Error: The curve {name} is possible to have a bend at parameter {p}. Please check carefully \n"
+                ));
+            }
+        }
+        if cur.is_some() {
+            prev = cur;
+        }
+        p += delta;
+    }
+    Ok(out)
+}

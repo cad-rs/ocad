@@ -715,6 +715,11 @@ impl Registry {
                     bind: None,
                     handler: checks::checkshape,
                 },
+                Command {
+                    name: "QACheckBends",
+                    bind: None,
+                    handler: checks::qacheckbends,
+                },
                 // The shape-count command (the reference's basic shape
                 // commands): per-kind entity counts of one shape.
                 Command {

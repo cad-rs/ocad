@@ -83,6 +83,13 @@ pub trait ParamSurface {
     fn mesh_counts(&self) -> Option<(usize, usize)> {
         None
     }
+    /// Sample counts of the offset-mesh pass used when the surface pair is
+    /// in near contact without a transversal crossing: the reference's
+    /// near-contact mesh refinement starts from the carrier's own sample
+    /// ladder. Defaults to the seed-mesh counts.
+    fn offset_mesh_counts(&self) -> Option<(usize, usize)> {
+        self.mesh_counts()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1607,6 +1614,497 @@ fn coincident_boundary_curves(
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Near-contact boundary hairpin fallback
+// ---------------------------------------------------------------------------
+
+/// One endpoint of two triangles' overlap segment: its parameters on both
+/// carriers.
+#[derive(Clone, Copy)]
+struct OverlapPoint {
+    uv_a: [f64; 2],
+    uv_b: [f64; 2],
+}
+
+/// Uniform sampling grid of one carrier for the near-contact offset pass:
+/// positions, parameters and unit normals at every grid node.
+struct OffsetGrid {
+    pts: Vec<Point3<f64>>,
+    uv: Vec<[f64; 2]>,
+    normals: Vec<Vector3<f64>>,
+    nu: usize,
+    nv: usize,
+}
+
+fn offset_grid(ps: &dyn ParamSurface, win: &Window, nu: usize, nv: usize) -> Option<OffsetGrid> {
+    let ((u0, u1), (v0, v1)) = *win;
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()) {
+        return None;
+    }
+    let mut pts = Vec::with_capacity(nu * nv);
+    let mut uv = Vec::with_capacity(nu * nv);
+    let mut normals = Vec::with_capacity(nu * nv);
+    for i in 0..nu {
+        let u = u0 + (u1 - u0) * i as f64 / (nu - 1).max(1) as f64;
+        for j in 0..nv {
+            let v = v0 + (v1 - v0) * j as f64 / (nv - 1).max(1) as f64;
+            let p = ps.point(u, v).ok()?;
+            let (du, dv) = ps.derivatives(u, v).ok()?;
+            let n = du.cross(&dv);
+            let len = n.norm();
+            let normal = if len > 1.0e-30 {
+                n / len
+            } else {
+                Vector3::zeros()
+            };
+            pts.push(p);
+            uv.push([u, v]);
+            normals.push(normal);
+        }
+    }
+    Some(OffsetGrid {
+        pts,
+        uv,
+        normals,
+        nu,
+        nv,
+    })
+}
+
+/// The mesh deflection of one grid: the largest distance from the carrier at
+/// a triangle centroid to the triangle plane, scaled and floored the way the
+/// reference sizes its offset pass.
+fn offset_mesh_deflection(ps: &dyn ParamSurface, grid: &OffsetGrid) -> Option<f64> {
+    let at = |i: usize, j: usize| -> usize { i * grid.nv + j };
+    let mut max = 0.0f64;
+    for i in 0..grid.nu.saturating_sub(1) {
+        for j in 0..grid.nv.saturating_sub(1) {
+            let ia = at(i, j);
+            let ib = at(i + 1, j);
+            let ic = at(i, j + 1);
+            let id = at(i + 1, j + 1);
+            let first = [
+                (grid.pts[ia], grid.uv[ia]),
+                (grid.pts[ib], grid.uv[ib]),
+                (grid.pts[id], grid.uv[id]),
+            ];
+            let second = [
+                (grid.pts[ia], grid.uv[ia]),
+                (grid.pts[id], grid.uv[id]),
+                (grid.pts[ic], grid.uv[ic]),
+            ];
+            for tri in [first, second] {
+                let (pa, qa) = tri[0];
+                let (pb, qb) = tri[1];
+                let (pc, qc) = tri[2];
+                let center_uv = [(qa[0] + qb[0] + qc[0]) / 3.0, (qa[1] + qb[1] + qc[1]) / 3.0];
+                let s = ps.point(center_uv[0], center_uv[1]).ok()?;
+                let n = (pb - pa).cross(&(pc - pa));
+                let len = n.norm();
+                if len <= 1.0e-30 {
+                    continue;
+                }
+                let d = ((s - pa).dot(&n) / len).abs();
+                if d > max {
+                    max = d;
+                }
+            }
+        }
+    }
+    Some((1.2 * max).max(1.0e-4))
+}
+
+/// Builds the triangulated evaluation mesh with every node translated along
+/// its carrier normal by `sign * 1.5 * deflection`.
+fn offset_mesh_tris(grid: &OffsetGrid, deflection: f64, sign: f64) -> Vec<MeshTri> {
+    let at = |i: usize, j: usize| -> (Point3<f64>, [f64; 2]) {
+        let idx = i * grid.nv + j;
+        (
+            grid.pts[idx] + grid.normals[idx] * (sign * 1.5 * deflection),
+            grid.uv[idx],
+        )
+    };
+    let mut tris = Vec::new();
+    for i in 0..grid.nu.saturating_sub(1) {
+        for j in 0..grid.nv.saturating_sub(1) {
+            let (pa, ua) = at(i, j);
+            let (pb, ub) = at(i + 1, j);
+            let (pc, uc) = at(i, j + 1);
+            let (pd, ud) = at(i + 1, j + 1);
+            tris.push(MeshTri {
+                a: pa,
+                b: pb,
+                c: pd,
+                ua,
+                ub,
+                uc: ud,
+            });
+            tris.push(MeshTri {
+                a: pa,
+                b: pd,
+                c: pc,
+                ua,
+                ub: ud,
+                uc,
+            });
+        }
+    }
+    tris
+}
+
+/// Cuts one triangle by a plane, interpolating the node parameters along
+/// the crossed edges; returns the two cut points.
+type TriCutPoint = (Point3<f64>, [f64; 2]);
+type NearCornerCandidate = (f64, [f64; 2], [f64; 2], [f64; 2]);
+
+fn clip_triangle_plane(
+    tri: &MeshTri,
+    plane_origin: Point3<f64>,
+    normal: &Vector3<f64>,
+) -> Option<(TriCutPoint, TriCutPoint)> {
+    let d = |x: Point3<f64>| (x - plane_origin).dot(normal);
+    let (da, db, dc) = (d(tri.a), d(tri.b), d(tri.c));
+    let mut pts: Vec<(Point3<f64>, [f64; 2])> = Vec::with_capacity(2);
+    let mut edge =
+        |x0: Point3<f64>, x1: Point3<f64>, f: f64, g: f64, uv0: [f64; 2], uv1: [f64; 2]| {
+            if (f > 0.0) != (g > 0.0) && (f - g).abs() > 1.0e-300 {
+                let frac = f / (f - g);
+                pts.push((
+                    x0 + (x1 - x0) * frac,
+                    [
+                        uv0[0] + (uv1[0] - uv0[0]) * frac,
+                        uv0[1] + (uv1[1] - uv0[1]) * frac,
+                    ],
+                ));
+            }
+        };
+    edge(tri.a, tri.b, da, db, tri.ua, tri.ub);
+    edge(tri.b, tri.c, db, dc, tri.ub, tri.uc);
+    edge(tri.c, tri.a, dc, da, tri.uc, tri.ua);
+    if pts.len() == 2 {
+        Some((pts[0], pts[1]))
+    } else {
+        None
+    }
+}
+
+/// The overlap segment of two triangles, as the two endpoints' parameter
+/// pairs on both carriers.
+fn triangle_overlap_segment(p: &MeshTri, q: &MeshTri) -> Option<[OverlapPoint; 2]> {
+    let n_p = (p.b - p.a).cross(&(p.c - p.a));
+    let n_q = (q.b - q.a).cross(&(q.c - q.a));
+    if n_p.norm_squared() <= 1.0e-60 || n_q.norm_squared() <= 1.0e-60 {
+        return None;
+    }
+    let sp = clip_triangle_plane(p, q.a, &n_q)?;
+    let sq = clip_triangle_plane(q, p.a, &n_p)?;
+    let (p0, pu0) = sp.0;
+    let (p1, pu1) = sp.1;
+    let (q0, qu0) = sq.0;
+    let (q1, qu1) = sq.1;
+    let dp = p1 - p0;
+    let dq = q1 - q0;
+    let dir = if dp.norm_squared() >= dq.norm_squared() {
+        dp
+    } else {
+        dq
+    };
+    let ax = if dir.x.abs() >= dir.y.abs() && dir.x.abs() >= dir.z.abs() {
+        0
+    } else if dir.y.abs() >= dir.z.abs() {
+        1
+    } else {
+        2
+    };
+    let (p_lo, p_hi) = (p0[ax].min(p1[ax]), p0[ax].max(p1[ax]));
+    let (q_lo, q_hi) = (q0[ax].min(q1[ax]), q0[ax].max(q1[ax]));
+    let lo = p_lo.max(q_lo);
+    let hi = p_hi.min(q_hi);
+    let span = (p_hi - p_lo).max(q_hi - q_lo).max(1.0e-30);
+    if hi < lo - 1.0e-12 * span {
+        return None;
+    }
+    let lo = lo.min(hi);
+    let hi = hi.max(lo);
+    let uv_at =
+        |a: Point3<f64>, b: Point3<f64>, uv0: [f64; 2], uv1: [f64; 2], val: f64| -> [f64; 2] {
+            let d = b - a;
+            let d2 = d.norm_squared();
+            let t = if d2 <= 1.0e-60 {
+                0.0
+            } else if d[ax].abs() > 1.0e-30 {
+                (val - a[ax]) / d[ax]
+            } else {
+                let mut other = 0usize;
+                for k in 0..3 {
+                    if d[k].abs() > d[other].abs() {
+                        other = k;
+                    }
+                }
+                if d[other].abs() > 1.0e-30 {
+                    (val - a[other]) / d[other]
+                } else {
+                    0.0
+                }
+            };
+            let t = t.clamp(0.0, 1.0);
+            [
+                uv0[0] + (uv1[0] - uv0[0]) * t,
+                uv0[1] + (uv1[1] - uv0[1]) * t,
+            ]
+        };
+    let mut out = [OverlapPoint {
+        uv_a: [0.0; 2],
+        uv_b: [0.0; 2],
+    }; 2];
+    for (slot, val) in [lo, hi].into_iter().enumerate() {
+        out[slot] = OverlapPoint {
+            uv_a: uv_at(p0, p1, pu0, pu1, val),
+            uv_b: uv_at(q0, q1, qu0, qu1, val),
+        };
+    }
+    Some(out)
+}
+
+/// The distance from `p` to the carrier, starting the two-parameter Newton
+/// projection at `start_uv` and staying inside the walk window.
+fn project_distance(
+    ps: &dyn ParamSurface,
+    p: Point3<f64>,
+    start_uv: [f64; 2],
+    win: &Window,
+) -> Option<f64> {
+    let ((u0, u1), (v0, v1)) = *win;
+    let (ulo, uhi) = (u0.min(u1), u0.max(u1));
+    let (vlo, vhi) = (v0.min(v1), v0.max(v1));
+    let mut u = start_uv[0].clamp(ulo, uhi);
+    let mut v = start_uv[1].clamp(vlo, vhi);
+    for _ in 0..40 {
+        let x = ps.point(u, v).ok()?;
+        let (du, dv) = ps.derivatives(u, v).ok()?;
+        let r = x - p;
+        let a = du.dot(&du);
+        let b = du.dot(&dv);
+        let c = dv.dot(&dv);
+        let det = a * c - b * b;
+        if det.abs() <= 1.0e-30 * a.max(c).max(1.0) {
+            break;
+        }
+        let ru = du.dot(&r);
+        let rv = dv.dot(&r);
+        let step_u = (-c * ru + b * rv) / det;
+        let step_v = (b * ru - a * rv) / det;
+        let nu = (u + step_u).clamp(ulo, uhi);
+        let nv = (v + step_v).clamp(vlo, vhi);
+        let moved = (nu - u).abs() + (nv - v).abs();
+        u = nu;
+        v = nv;
+        if moved <= 1.0e-15 {
+            break;
+        }
+    }
+    let x = ps.point(u, v).ok()?;
+    Some((x - p).norm())
+}
+
+/// Builds the thin closed hairpin from a window corner to a far point on
+/// the incident boundary edge: the outbound branch follows the edge exactly
+/// and the return branch stays just inside the window, so consecutive
+/// interpolation nodes never coincide.
+fn near_contact_hairpin(
+    a: &dyn ParamSurface,
+    win: &Window,
+    corner: [f64; 2],
+    far: [f64; 2],
+    keep_u: bool,
+    tol: f64,
+) -> Option<crate::surface_surface::SectionCurve> {
+    let ((u0, u1), (v0, v1)) = *win;
+    let (ulo, uhi) = (u0.min(u1), u0.max(u1));
+    let (vlo, vhi) = (v0.min(v1), v0.max(v1));
+    let mid = if keep_u {
+        [0.5 * (corner[0] + far[0]), corner[1]]
+    } else {
+        [corner[0], 0.5 * (corner[1] + far[1])]
+    };
+    let (du, dv) = a.derivatives(mid[0], mid[1]).ok()?;
+    let fixed_speed = if keep_u { dv.norm() } else { du.norm() };
+    let span_fixed = if keep_u {
+        (vhi - vlo).abs()
+    } else {
+        (uhi - ulo).abs()
+    };
+    let mut delta = if fixed_speed > 1.0e-30 {
+        (tol * 0.05) / fixed_speed
+    } else {
+        span_fixed * 1.0e-9
+    };
+    delta = delta.min(span_fixed * 0.1).max(span_fixed * 1.0e-12);
+    let inward = if keep_u {
+        let fixed = corner[1];
+        if (fixed - vlo).abs() <= (fixed - vhi).abs() {
+            1.0
+        } else {
+            -1.0
+        }
+    } else {
+        let fixed = corner[0];
+        if (fixed - ulo).abs() <= (fixed - uhi).abs() {
+            1.0
+        } else {
+            -1.0
+        }
+    };
+    let sample = |t: f64, off: f64| -> Option<Point3<f64>> {
+        if keep_u {
+            a.point(
+                corner[0] + (far[0] - corner[0]) * t,
+                corner[1] + inward * off,
+            )
+            .ok()
+        } else {
+            a.point(
+                corner[0] + inward * off,
+                corner[1] + (far[1] - corner[1]) * t,
+            )
+            .ok()
+        }
+    };
+    const SEGMENTS: usize = 64;
+    let mut pts: Vec<Point3<f64>> = Vec::with_capacity(2 * SEGMENTS + 1);
+    for k in 0..=SEGMENTS {
+        let t = k as f64 / SEGMENTS as f64;
+        pts.push(sample(t, 0.0)?);
+    }
+    for k in 1..=SEGMENTS {
+        let t = 1.0 - k as f64 / SEGMENTS as f64;
+        let off = delta * (std::f64::consts::PI * t).sin();
+        pts.push(sample(t, off)?);
+    }
+    polyline_to_spline(&pts)
+}
+
+/// The reference's near-contact corner fallback: when the evaluation meshes
+/// find no transversal crossing, the offset-mesh pass intersects both
+/// carriers' shifted triangulations and returns a hairpin along the window
+/// boundary next to the closest interior crossing to a window corner.
+fn near_contact_corner_curve(
+    a: &dyn ParamSurface,
+    b: &dyn ParamSurface,
+    win_a: &Window,
+    win_b: &Window,
+    tol: f64,
+) -> Option<crate::surface_surface::SectionCurve> {
+    if !(a.is_spline() && b.is_spline()) {
+        return None;
+    }
+    let (nua, nva) = a.offset_mesh_counts().unwrap_or_else(|| mesh_density(a));
+    let (nub, nvb) = b.offset_mesh_counts().unwrap_or_else(|| mesh_density(b));
+    let (nua, nva) = (nua.clamp(2, 40), nva.clamp(2, 40));
+    let (nub, nvb) = (nub.clamp(2, 40), nvb.clamp(2, 40));
+    let grid_a = offset_grid(a, win_a, nua, nva)?;
+    let grid_b = offset_grid(b, win_b, nub, nvb)?;
+    let defl_a = offset_mesh_deflection(a, &grid_a)?;
+    let defl_b = offset_mesh_deflection(b, &grid_b)?;
+    let ((ua0, ua1), (va0, va1)) = *win_a;
+    let ((ub0, ub1), (vb0, vb1)) = *win_b;
+    let (ual, uah) = (ua0.min(ua1), ua0.max(ua1));
+    let (val, vah) = (va0.min(va1), va0.max(va1));
+    let (ubl, ubh) = (ub0.min(ub1), ub0.max(ub1));
+    let (vbl, vbh) = (vb0.min(vb1), vb0.max(vb1));
+    let mu = ((uah - ual) * 1.0e-9).max(1.0e-12);
+    let mv = ((vah - val) * 1.0e-9).max(1.0e-12);
+    let mub = ((ubh - ubl) * 1.0e-9).max(1.0e-12);
+    let mvb = ((vbh - vbl) * 1.0e-9).max(1.0e-12);
+    let inside = |uv_a: [f64; 2], uv_b: [f64; 2]| -> bool {
+        uv_a[0] > ual + mu
+            && uv_a[0] < uah - mu
+            && uv_a[1] > val + mv
+            && uv_a[1] < vah - mv
+            && uv_b[0] > ubl + mub
+            && uv_b[0] < ubh - mub
+            && uv_b[1] > vbl + mvb
+            && uv_b[1] < vbh - mvb
+    };
+    let su = (uah - ual).abs().max(1.0e-30);
+    let sv = (vah - val).abs().max(1.0e-30);
+    let corners = [[ual, val], [ual, vah], [uah, val], [uah, vah]];
+    let mut candidates: Vec<NearCornerCandidate> = Vec::new();
+    for sign_a in [1.0f64, -1.0] {
+        let tris_a = offset_mesh_tris(&grid_a, defl_a, sign_a);
+        for sign_b in [1.0f64, -1.0] {
+            let tris_b = offset_mesh_tris(&grid_b, defl_b, sign_b);
+            for ta in &tris_a {
+                let (alo, ahi) = ta.bbox();
+                for tb in &tris_b {
+                    let (blo, bhi) = tb.bbox();
+                    if alo.x > bhi.x
+                        || blo.x > ahi.x
+                        || alo.y > bhi.y
+                        || blo.y > ahi.y
+                        || alo.z > bhi.z
+                        || blo.z > ahi.z
+                    {
+                        continue;
+                    }
+                    let Some(pair) = triangle_overlap_segment(ta, tb) else {
+                        continue;
+                    };
+                    for pt in pair {
+                        if !inside(pt.uv_a, pt.uv_b) {
+                            continue;
+                        }
+                        let mut best_d = f64::INFINITY;
+                        let mut best_corner = corners[0];
+                        for c in corners {
+                            let d = (((pt.uv_a[0] - c[0]) / su).powi(2)
+                                + ((pt.uv_a[1] - c[1]) / sv).powi(2))
+                            .sqrt();
+                            if d < best_d {
+                                best_d = d;
+                                best_corner = c;
+                            }
+                        }
+                        candidates.push((best_d, pt.uv_a, pt.uv_b, best_corner));
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by(|x, y| x.0.total_cmp(&y.0));
+    for (_d, uv_a, uv_b, corner) in candidates {
+        let du = (uv_a[0] - corner[0]).abs() / su;
+        let dv = (uv_a[1] - corner[1]).abs() / sv;
+        let keep_u = du <= dv;
+        let far = if keep_u {
+            [uv_a[0].clamp(ual, uah), corner[1]]
+        } else {
+            [corner[0], uv_a[1].clamp(val, vah)]
+        };
+        let edge_len = if keep_u {
+            (far[0] - corner[0]).abs()
+        } else {
+            (far[1] - corner[1]).abs()
+        };
+        if edge_len <= su.max(sv) * 1.0e-9 {
+            continue;
+        }
+        let Some(far_point) = a.point(far[0], far[1]).ok() else {
+            continue;
+        };
+        let Some(dist) = project_distance(b, far_point, uv_b, win_b) else {
+            continue;
+        };
+        if dist > tol {
+            continue;
+        }
+        if let Some(curve) = near_contact_hairpin(a, win_a, corner, far, keep_u, tol) {
+            return Some(curve);
+        }
+    }
+    None
+}
+
 /// One produced walked piece before the spline filter.
 struct WalkSegment {
     points: Vec<Point3<f64>>,
@@ -2124,10 +2622,13 @@ fn march_param_pair_impl(
     }
     if seeds.is_empty() {
         let curves = coincident_boundary_curves(a, b, &win_a, &win_b, extent);
-        if curves.is_empty() {
-            return Ok(SurfacePairResult::Empty);
+        if !curves.is_empty() {
+            return Ok(SurfacePairResult::Curves(curves));
         }
-        return Ok(SurfacePairResult::Curves(curves));
+        if let Some(curve) = near_contact_corner_curve(a, b, &win_a, &win_b, tol) {
+            return Ok(SurfacePairResult::Curves(vec![curve]));
+        }
+        return Ok(SurfacePairResult::Empty);
     }
 
     // -- Walk. The per-parameter step budgets evolve under the deflection
@@ -2877,6 +3378,9 @@ fn march_param_pair_impl(
         let curves = coincident_boundary_curves(a, b, &win_a, &win_b, extent);
         if !curves.is_empty() {
             return Ok(SurfacePairResult::Curves(curves));
+        }
+        if let Some(curve) = near_contact_corner_curve(a, b, &win_a, &win_b, tol) {
+            return Ok(SurfacePairResult::Curves(vec![curve]));
         }
     }
     stitch(&mut lines, &mut ends, extent * 5.0e-4);
