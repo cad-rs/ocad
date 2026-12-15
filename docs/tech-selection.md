@@ -3708,3 +3708,89 @@ census 剩: settolerance 1, clknots 1, binrestore 1, Error:1。
 全绿；`pin_intss_truth`/`pin_26509_chain` 绿；`ocad-draw`/`ocad-geomalgo`/
 `xtask` all-targets clippy (`-D warnings -A missing_docs`) 全通过。
 共享工作树并发提交 (f137ebf/bbd2db9/eb2c07e 等) 未触碰、未纳入本片。
+
+## 54. 行走层边界到达与闭环缺口桥接补片 (2026-12-15, intss 延续片 I21)
+
+**本片定位**: 消掉 edge-only `bfillds`/`bbuild` 暴露的两个真实几何差异:
+`bug29807_i5002` (res_1 端点提前停 2e-5, bbuild 3 顶点 vs 期望 2) 与
+`bug23176` (缺两端点间 1.076 短弧, 3 曲线 vs 期望 4)。全扫
+`85 passed, 35 failed, 91 skipped (command=4, data=87)` →
+**87 passed, 33 failed, 91 skipped (command=4, data=87)**，转绿 2 案，
+失败集合 = 基线 − {bug29807_i5002, bug23176}，零回归。
+
+**根因与参考出处 (出处只记本节)**:
+- `bug29807_i5002` (两 DRAW 锥，一支准圆柱): 两个分支都是绕角参数缝闭合
+  的整环。正向行走预测越过缝 → `border_pin` 冻结角参数、滑行提交精确缝点
+  → `on_border` 硬停；反向行走逼近缝时步长已全部低于自身分辨率
+  (`dpar[k] < step_reso[k]`)，retrace (ArretSurPointPrecedent) 先于边界
+  pin 触发——剩余距离 (u 差 9.9e-5) 本身低于分辨率 (4.8e-4)，此后任何
+  一步都不可能覆盖，线停在距缝 2e-5 (3D) 处且端点为软端。参考对已到达
+  域边界的行走把到达参数精确夹取到边界值 (`IntWalk_PWalking.cxx`
+  `TestArret` 的 `ParC[im1] = Uvd/Uvf` 夹取，§51 已记录该出处；本片为其
+  在"步长塌缩但正逼近边界"状态的补位)。
+- `bug23176` (准圆柱锥 × 平行轴圆柱，语料 draw 解析面): 近切触双支。参考
+  8.0.2 产出 4 条 WLine: 长弧 1280.9909 + 1.0763736 短弧 + 639.9573/642.1100
+  两弧 (probe-intss truth, temp/intss-truth/bug23176.json)。两引擎的行走
+  停点完全一致 (分支切触点 B=-531.9534,28.2772,-173.5765 与共享角缝点
+  A=-532.3216,27.2658,-173.5793，1e-11 级吻合)：B 是两支近切触的"角点"，
+  主行走在该处退化停步 (两引擎同停)，其后 1.076 的缝隙由参考的行走线
+  点位再播种机制补出独立 WLine (§50 记录的 `IntPatch_PrmPrmIntersection`
+  "按点数降序、取 nbp/2 起点"再播种，AddWLine 去重、各 WLine 保持独立)。
+  本片不移植完整再播种/去重链 (§50 决定维持)，而以受控的桥接行走补齐
+  该契约，属规则 6 的记录性分歧: "开口线两端硬停且缝隙极小时，由一次
+  定向续行走补出缝隙弧，作为独立硬端曲线保留"。
+
+**落地** (全部在 `ocad-geomalgo/src/param_surface.rs`):
+- 边界到达: retrace 分支增加边界逼近检查——任一轴正朝有限窗口边界运动
+  且剩余距离 ≤ 自身分辨率时，把该参数精确夹取到边界值并以 `frozen`
+  修正重新解算重合 (参考 TestArret 夹取语义)，`record_walk_endpoint`
+  记录精确边界点并置 border+hard 旗标。两端同落缝点后 `bug29807_i5002`
+  的整环端点重合 (残差 ~1.5e-8 < 1e-7 焊接门)，bbuild 得 2 顶点 2 边。
+  单测 `quasi_cylindrical_cone_loops_close_on_the_seam` (复刻语料两锥)
+  钉住。
+- `Joint::correct_bounded` / `apply_bounds`: 修正的窗口收束可选"周期折叠"
+  模式 (`fold: Option<&[Option<f64>; 4]>`)——周期轴跨缝回绕而非夹取；
+  原 `correct` 保持夹取行为不变。
+- `walk_gap_bridge` 闭环缺口桥接: 输入一侧硬停的参数点与对端停点，沿
+  交线定向续走 (两个切向取向各试一次)；周期轴折叠过缝；弦长上界随
+  目标距离比例收缩 (`h ≤ dist/2` 的参数当量) 以解析分辨角点 (若无此帽，
+  0.218 弦跨过切触角点、目标停在 0.014 外)；候选点远离目标时减半重试；
+  目标带 `snap = tol·10` 精确停步 (末点直接落目标点) 或 `gap·5e-3` 宽松
+  带 (末段弦矢高 ≤ 2e-7 量级)；弧长预算 `2.2×gap` 防误走整环。
+- 桥接请求收集: 单段、两端硬停、`gap > extent·1e-9` (未重合) 且
+  `gap ≤ 弧长·2%` 的装配线入队；种子循环结束后统一执行，产出独立
+  硬端曲线 (硬端天然不参与 stitch 合并，对齐参考 res_3/res_4 独立
+  保留的契约)。`bug23176` 单测
+  `near_tangent_cylinder_cone_branch_gets_the_gap_arc` 钉住 (4 曲线、
+  缺口弧 1.0763736、长弧 1280.99)。
+- `xtask::probe_intss`: 增 bug23176、bug29972_3、bug29994、bug567 chain
+  specimen (共 45)，采
+  temp/intss-truth/{bug23176,bug29972_3,bug29994,bug567}.json。
+
+**语料实证**:
+- `bug29807_i5002` 转绿: `checknbshapes -edge 2 -vertex 2` 通过
+  (此前 vertex 3)；`checksection -r 0`、`checkmaxtol -min_tol 2e-7` 通过。
+- `bug23176` 转绿: 4 曲线，缺口弧长 1.0763736344441914 vs 参考
+  1.0763736344442598 (差 7e-14)；长弧 1280.9909353 与参考一致；
+  `checksection -r 0`、`checkmaxtol`、`checknbshapes -edge 4 -vertex 4`
+  全过。
+- 计数差异案的参考对照 (全部为真实几何缺口，记录供下片排序):
+  * `bug29972_3` (torus×cylinder): 参考 6 曲线 (17.49/20.89/38.38 的
+    三对近等长分支对)，我们 4 — 双支成对拆分缺失，与 bug23176 同源
+    (近切触双支)；
+  * `bug29994` (torus×draw 面): 参考 1 曲线长 0.70541045555，我们计数
+    不符 — 真实缺口；
+  * `bug567_1`: 参考 8.0.2 得 9 曲线，语料期望 10 (其 Linux TODO 明确
+    声明参考 9 的已知状态)，我们 5 — 真实缺口 + 语料期望相对 8.0.2
+    已陈旧；
+  * `bug567_2` (两面 `trim 0 2π 0 2π/13`): 参考 1 曲线，我们 0 —
+    trimmed 窗口下真实缺口。
+- 剩余 33 失败: 容差参考噪声 26 (§44 噪声钉，不追) + bug32701
+  (ocad-modeling 布尔 Extrusion edge-face) + 上述 6 案。
+
+**验证**: ocad-geomalgo 84 (新增 2 例)、ocad-draw lib 137 全绿；
+`pin_intss_truth`/`pin_26509_chain` 绿；`ocad-geomalgo` all-targets clippy
+(`-D warnings -A missing_docs`) 通过 (probe_intss.rs 无告警；xtask 全
+crate clippy 被并发会话未提交的 ocad-tess/face.rs lint 挡，非本片文件)。
+共享工作树并发提交 b0fd7de (ocad-brep/build/step/tess) 未触碰、未纳入
+本片。

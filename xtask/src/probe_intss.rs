@@ -39,7 +39,7 @@ macro_rules! specimen {
     };
 }
 
-const SPECIMENS: [Specimen; 41] = [
+const SPECIMENS: [Specimen; 45] = [
     specimen! {
         name: "bug139",
         a: "OCC139-1.draw",
@@ -877,6 +877,91 @@ foreach c [lsort $n] {
 bfillds
 bbuild result
 puts "TRUTH:nbshapes:[join [split [nbshapes result] "\n"] " | "]"
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug23176",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+restore /Users/alex/works/opencascade-dataset-7.9.0/brep/bug23176_surface1_draw.draw s1
+restore /Users/alex/works/opencascade-dataset-7.9.0/brep/bug23176_surface2_draw.draw s2
+set n [intersect res s1 s2]
+puts "TRUTH:count:[llength $n]"
+foreach c [lsort $n] {
+  bounds $c u0 u1
+  set aa [dval u0]; set bb [dval u1]
+  cvalue $c $aa x0 y0 z0
+  cvalue $c $bb x1 y1 z1
+  puts "TRUTH:$c:[dval aa] [dval bb] p0=[dval x0] [dval y0] [dval z0] p1=[dval x1] [dval y1] [dval z1] len=[string map {"\n" " "} [length $c 1e-4]]"
+}
+foreach c [lsort $n] { mkedge e_$c $c; baddobjects e_$c }
+bfillds
+bbuild rw
+puts "TRUTH:nbshapes:[join [split [nbshapes rw] "\n"] " | "]"
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug29972_3",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+torus s1 -127 84 100 0 0 -1 1 0 0 23 10
+cylinder s2 -132 61.5500556793564 131 0 0 -1 1 0 0 10
+set n [intersect res s1 s2 1.0e-4]
+puts "TRUTH:count:[llength $n]"
+foreach c [lsort $n] {
+  puts "TRUTH:$c:[string map {"\n" " "} [length $c 1e-4]]"
+}
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug29994",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+torus s1 185.793144150183 -13 70.9931441501827 0 -1 0 0 0 -1 27.0094480547676 0.25
+restore /Users/alex/works/opencascade-dataset-7.9.0/geom/bug29994_s2.draw s2
+set n [intersect res s1 s2 1.0e-4]
+puts "TRUTH:count:[llength $n]"
+foreach c [lsort $n] {
+  puts "TRUTH:$c:[string map {"\n" " "} [length $c 1e-4]]"
+}
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug567",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+restore /Users/alex/works/opencascade-dataset-7.9.0/geom/OCC567a.draw s1
+restore /Users/alex/works/opencascade-dataset-7.9.0/geom/OCC567b.draw s2
+set n [intersect res s1 s2]
+puts "TRUTH:count.full:[llength $n]"
+trim s1x s1 0 2*pi 0 2*pi/13
+trim s2x s2 0 2*pi 0 2*pi/13
+set m [intersect resx s1x s2x]
+puts "TRUTH:count.trimmed:[llength $m]"
 "#,
         ),
     },

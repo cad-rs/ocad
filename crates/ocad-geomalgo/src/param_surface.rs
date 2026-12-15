@@ -1276,6 +1276,21 @@ impl<'a> Joint<'a> {
         tol: f64,
         frozen: Option<(usize, f64)>,
     ) -> bool {
+        self.correct_bounded(x, tangent, pred, tol, frozen, None)
+    }
+
+    /// The same correction with periodic axes folding across their seam
+    /// instead of clamping to the window (the closed-loop completion walk
+    /// crosses the seam). `None` keeps the window-clamped behavior.
+    fn correct_bounded(
+        &self,
+        x: &mut [f64; 4],
+        tangent: &Vector3<f64>,
+        pred: &Point3<f64>,
+        tol: f64,
+        frozen: Option<(usize, f64)>,
+        fold: Option<&[Option<f64>; 4]>,
+    ) -> bool {
         let gate = tol * 1.0e-3;
         for _ in 0..20 {
             let Some((pa, pb, d)) = self.eval(x) else {
@@ -1366,8 +1381,9 @@ impl<'a> Joint<'a> {
             for k in 0..4 {
                 x[k] += delta[k];
             }
-            // Clamp the parameters to their windows.
-            self.clamp(x);
+            // Clamp the parameters to their windows, folding periodic axes
+            // across the seam when the caller walks a closed loop.
+            self.apply_bounds(x, fold);
         }
         self.eval(x).is_some_and(|(pa, pb, _)| {
             (pa.coords - pb.coords).norm() <= gate && frozen.is_none_or(|_| true)
@@ -1375,13 +1391,29 @@ impl<'a> Joint<'a> {
     }
 
     fn clamp(&self, x: &mut [f64; 4]) {
-        let clamp_axis = |lo: f64, hi: f64, v: &mut f64| {
-            *v = v.clamp(lo.min(hi), hi.max(lo));
+        self.apply_bounds(x, None);
+    }
+
+    /// Window bounds for the correction: plain clamping, or folding across
+    /// the seam on the periodic axes the caller lists.
+    fn apply_bounds(&self, x: &mut [f64; 4], fold: Option<&[Option<f64>; 4]>) {
+        let axis = |k: usize, lo: f64, hi: f64, v: &mut f64| match fold.and_then(|f| f[k]) {
+            Some(period) => {
+                while *v > hi {
+                    *v -= period;
+                }
+                while *v < lo {
+                    *v += period;
+                }
+            }
+            None => {
+                *v = v.clamp(lo.min(hi), hi.max(lo));
+            }
         };
-        clamp_axis(self.win_a.0.0, self.win_a.0.1, &mut x[0]);
-        clamp_axis(self.win_a.1.0, self.win_a.1.1, &mut x[1]);
-        clamp_axis(self.win_b.0.0, self.win_b.0.1, &mut x[2]);
-        clamp_axis(self.win_b.1.0, self.win_b.1.1, &mut x[3]);
+        axis(0, self.win_a.0.0, self.win_a.0.1, &mut x[0]);
+        axis(1, self.win_a.1.0, self.win_a.1.1, &mut x[1]);
+        axis(2, self.win_b.0.0, self.win_b.0.1, &mut x[2]);
+        axis(3, self.win_b.1.0, self.win_b.1.1, &mut x[3]);
     }
 
     /// Pins the prediction's window-border overflows: clamps each axis
@@ -2112,6 +2144,15 @@ struct WalkSegment {
     single: bool,
 }
 
+/// One loop-gap completion request: a bridging continuation from one
+/// hard stop (parameters and point) of a nearly-closed line toward the
+/// other stop's point.
+struct BridgeRequest {
+    from_x: [f64; 4],
+    from_pt: Point3<f64>,
+    to_pt: Point3<f64>,
+}
+
 /// The inclusive sub-ranges of a walked line after splitting at its deep
 /// tangent minima (the normalized normal cross product below the tangent
 /// gate). Without splitting the whole line is one range.
@@ -2474,6 +2515,210 @@ fn record_walk_endpoint(
     sink_m.push(metric_value);
 }
 
+/// The loop-gap completion walk (a deliberate divergence from the
+/// reference recorded in tech-selection: the reference fills an open
+/// line's last uncovered gap by re-seeding from its own walked points;
+/// here one directed continuation from a stop point covers the gap).
+/// Starting at the parameter point `start` — one hard stop of an open
+/// line whose two ends nearly meet — the walk steps along the section
+/// toward the opposite stop `target`, folding periodic axes across their
+/// seam, and ends exactly on `target` once within `snap`. `None` — the
+/// arc budget ran out, the walk stalled, or it lost the target — leaves
+/// the line unchanged.
+#[allow(clippy::too_many_arguments)]
+fn walk_gap_bridge(
+    joint: &Joint<'_>,
+    periods: &[Option<f64>; 4],
+    pas_init: &[f64; 4],
+    fleche: f64,
+    tol: f64,
+    snap: f64,
+    max_arc: f64,
+    start: &[f64; 4],
+    target: Point3<f64>,
+    direction: f64,
+) -> Option<Vec<Point3<f64>>> {
+    let mut x = *start;
+    let (pa, _, d) = joint.eval(&x)?;
+    let gap0 = (pa - target).norm();
+    if gap0 <= snap {
+        // Already closed: nothing to bridge.
+        return None;
+    }
+    let mut last_dist = gap0;
+    let n1 = d[0].cross(&d[1]);
+    let n2 = d[2].cross(&d[3]);
+    let n1n = n1.norm();
+    let n2n = n2.norm();
+    let cross = n1.cross(&n2);
+    if n1n <= 1.0e-30 || n2n <= 1.0e-30 || cross.norm() <= 1.0e-12 * n1n * n2n {
+        return None;
+    }
+    let mut pasuv = *pas_init;
+    let mut step_reso = [tol * 1.0e4; 4];
+    let mut prev_t = None::<Vector3<f64>>;
+    let mut piece = vec![pa];
+    let mut walked = 0.0f64;
+    let mut cooldown = 0usize;
+    for _ in 0..30_000 {
+        let (_pa, _, d) = joint.eval(&x)?;
+        let n1 = d[0].cross(&d[1]);
+        let n2 = d[2].cross(&d[3]);
+        let n1n = n1.norm();
+        let n2n = n2.norm();
+        let cross = n1.cross(&n2);
+        let tangent = if n1n > 1.0e-30 && n2n > 1.0e-30 && cross.norm() > 1.0e-12 * n1n * n2n {
+            let mut t = cross / cross.norm();
+            if let Some(pt) = prev_t {
+                if t.dot(&pt) < 0.0 {
+                    t = -t;
+                }
+            }
+            t
+        } else {
+            return None;
+        };
+        prev_t = Some(tangent);
+        let vel = pair_velocity(&d, &tangent)
+            .unwrap_or_else(|| kernel_tangent(&[d[0], d[1], -d[2], -d[3]]));
+        let vn: f64 = vel.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if vn <= 1.0e-30 {
+            return None;
+        }
+        let mut h = f64::INFINITY;
+        for k in 0..4 {
+            if vel[k].abs() > 1.0e-30 {
+                h = h.min(pasuv[k] / vel[k].abs());
+            }
+        }
+        if !h.is_finite() {
+            return None;
+        }
+        // The target-proportional step cap: the closing distance sets the
+        // chord ceiling so the walk resolves a corner stop instead of
+        // leaping across it.
+        {
+            let dir3d = vel[0] * d[0] + vel[1] * d[1] + vel[2] * d[2] + vel[3] * d[3];
+            let speed3d = dir3d.norm();
+            if speed3d > 1.0e-30 {
+                let h_cap = (last_dist * 0.5) / speed3d;
+                if h > h_cap {
+                    h = h_cap;
+                }
+            }
+        }
+        let x_prev = x;
+        let mut cand = x;
+        for k in 0..4 {
+            cand[k] += direction * h * vel[k];
+        }
+        let (pa_pred, _, _) = joint.eval(&cand)?;
+        let t3 = tangent * direction;
+        if !joint.correct_bounded(&mut cand, &t3, &pa_pred, tol, None, Some(periods)) {
+            for p in &mut pasuv {
+                *p *= 0.5;
+            }
+            if (0..4).all(|k| pasuv[k] < step_reso[k]) {
+                return None;
+            }
+            continue;
+        }
+        let (pa_cand, _, d_cand) = joint.eval(&cand)?;
+        // The target stop: within the snap of the opposite line end the
+        // gap is closed and the piece ends exactly on the target. The
+        // loose band bounds the final chord's sagitta against the
+        // curve's own radius of curvature.
+        let dist = (pa_cand - target).norm();
+        if dist <= snap || dist <= gap0 * 5.0e-3 {
+            piece.push(target);
+            return Some(piece);
+        }
+        // Receding from the target: the closest approach lies between the
+        // last point and this candidate; halve the step and retry from
+        // the same point.
+        if dist > last_dist {
+            for p in &mut pasuv {
+                *p *= 0.5;
+            }
+            if (0..4).all(|k| pasuv[k] < step_reso[k]) {
+                return None;
+            }
+            continue;
+        }
+        last_dist = dist;
+        let dpar = [
+            cand[0] - x_prev[0],
+            cand[1] - x_prev[1],
+            cand[2] - x_prev[2],
+            cand[3] - x_prev[3],
+        ];
+        let last_pt = piece.last().copied()?;
+        let chord = (pa_cand - last_pt).norm();
+        if chord <= 1.0e-14 {
+            return None;
+        }
+        walked += chord;
+        if walked > max_arc {
+            return None;
+        }
+        // The deflection gates (the reference's TestDeflection): a tangent
+        // flip halves with a cooldown, the sagitta band [fleche/2, fleche]
+        // keeps the chord error budget.
+        if cooldown > 0 {
+            cooldown -= 1;
+        } else {
+            let tangent_cand = {
+                let q1 = d_cand[0].cross(&d_cand[1]);
+                let q2 = d_cand[2].cross(&d_cand[3]);
+                let c = q1.cross(&q2);
+                let (qn1, qn2, cn) = (q1.norm(), q2.norm(), c.norm());
+                if qn1 <= 1.0e-30 || qn2 <= 1.0e-30 || cn <= 1.0e-12 * qn1 * qn2 {
+                    return None;
+                }
+                let mut t = c / cn;
+                if t.dot(&tangent) < 0.0 {
+                    t = -t;
+                }
+                t
+            };
+            if tangent.dot(&tangent_cand) < 0.0 {
+                for p in &mut pasuv {
+                    *p *= 0.5;
+                }
+                cooldown = 2;
+                if (0..4).all(|k| pasuv[k] < step_reso[k]) {
+                    return None;
+                }
+                continue;
+            }
+            let fleche_courante = (tangent - tangent_cand).norm() * chord / 8.0;
+            if fleche_courante > fleche {
+                let ratio = fleche / fleche_courante;
+                for p in &mut pasuv {
+                    *p *= ratio;
+                }
+                if (0..4).all(|k| pasuv[k] < step_reso[k]) {
+                    return None;
+                }
+                continue;
+            }
+        }
+        for k in 0..4 {
+            let speed = [d[0], d[1], d[2], d[3]][k].norm();
+            step_reso[k] = tol / speed.max(1.0e-30);
+        }
+        // A step under its own resolution in every parameter crawls in
+        // place (the reference's ArretSurPointPrecedent): the gap's far
+        // stop stays out of reach, the bridge gives up.
+        if (0..4).all(|k| dpar[k].abs() < step_reso[k]) {
+            return None;
+        }
+        piece.push(pa_cand);
+        x = cand;
+    }
+    None
+}
+
 fn march_param_pair_impl(
     a: &dyn ParamSurface,
     b: &dyn ParamSurface,
@@ -2671,6 +2916,10 @@ fn march_param_pair_impl(
     let windows = [win_a.0, win_a.1, win_b.0, win_b.1];
     let pas_base = |k: usize| (PAS_MAX * (windows[k].1 - windows[k].0).abs()).min(10.0);
     let mut lines: Vec<Vec<Point3<f64>>> = Vec::new();
+    // The loop-gap completion requests (collected during the seed loop,
+    // walked after it: a bridging continuation from one hard stop of a
+    // nearly-closed line to the other).
+    let mut bridges: Vec<BridgeRequest> = Vec::new();
     // The pair's whole-walk step budget: the corpus's legitimate pairs
     // spend well under 100k steps; the budget bounds the pathological
     // spiral pairs deterministically (a step count, not a clock).
@@ -2727,6 +2976,10 @@ fn march_param_pair_impl(
         let mut tail_hard = false;
         let mut head_border = false;
         let mut tail_border = false;
+        // The exit parameters per direction (the loop-gap completion
+        // starts a bridge walk from one stop toward the other).
+        let mut head_x = None::<[f64; 4]>;
+        let mut tail_x = None::<[f64; 4]>;
         for direction in [1.0, -1.0] {
             if direction < 0.0 && closed {
                 break;
@@ -3001,6 +3254,59 @@ fn march_param_pair_impl(
                     // resolution retraced into the walk (the reference's
                     // ArretSurPointPrecedent).
                     if (0..4).all(|k| dpar[k].abs() < step_reso[k]) {
+                        // The border arrival: a walk crawling below its own
+                        // resolutions against a window border has effectively
+                        // arrived there — no later step can cover the
+                        // remaining distance (it is under the resolution too).
+                        // The arrived parameter clamps to the exact border
+                        // value and the coincidence re-solves over the rest,
+                        // so the line ends on the border like a pinned
+                        // arrival instead of stopping short of it.
+                        let arrived = (0..4).find_map(|k| {
+                            let motion = direction * vel[k];
+                            if motion.abs() <= 1.0e-30 {
+                                return None;
+                            }
+                            let (lo, hi) = windows[k];
+                            let heads_to = |value: f64, remaining: f64| {
+                                remaining.is_finite()
+                                    && remaining >= 0.0
+                                    && remaining <= step_reso[k]
+                                    && (x[k] - value) * motion <= 0.0
+                            };
+                            if heads_to(lo, x[k] - lo) {
+                                Some((k, lo))
+                            } else if heads_to(hi, hi - x[k]) {
+                                Some((k, hi))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((k, value)) = arrived {
+                            let mut xb = x;
+                            xb[k] = value;
+                            let t3 = tangent * direction;
+                            if joint.correct(&mut xb, &t3, &prev_pt, tol, Some((k, value))) {
+                                if let Some((pa_end, _, d_end)) = joint.eval(&xb) {
+                                    x = xb;
+                                    record_walk_endpoint(
+                                        sink,
+                                        sink_m,
+                                        pa_end,
+                                        metric(&d_end),
+                                        extent * 1.0e-5,
+                                    );
+                                    if direction > 0.0 {
+                                        tail_hard = true;
+                                        tail_border = true;
+                                    } else {
+                                        head_hard = true;
+                                        head_border = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                         break;
                     }
                     // The 2D gates (the reference's TestDeflection): the
@@ -3265,6 +3571,11 @@ fn march_param_pair_impl(
                     }
                 }
             }
+            if direction > 0.0 {
+                tail_x = Some(x);
+            } else {
+                head_x = Some(x);
+            }
         }
         backward.reverse();
         backward_m.reverse();
@@ -3369,6 +3680,24 @@ fn march_param_pair_impl(
             // test; the assembled line keeps its walked extent.)
             let ranges = tangent_split_ranges(&line_m, line.len(), split_tangencies);
             let single = ranges.len() == 1;
+            // The loop-gap completion: a single open line with two hard
+            // stops whose ends nearly meet across an uncovered gap gets a
+            // bridging walk (the reference's re-seed contract, recorded as
+            // a divergence in tech-selection §54).
+            if single && head_hard && tail_hard {
+                if let (Some(hx), Some(tx)) = (head_x, tail_x) {
+                    let first = line[0];
+                    let last = line[last_idx];
+                    let gap = (first - last).norm();
+                    if gap > extent * 1.0e-9 && gap <= polyline_length(&line) * 2.0e-2 {
+                        bridges.push(BridgeRequest {
+                            from_x: if head_border { hx } else { tx },
+                            from_pt: if head_border { first } else { last },
+                            to_pt: if head_border { last } else { first },
+                        });
+                    }
+                }
+            }
             for (s, e) in ranges {
                 segments.push(WalkSegment {
                     points: line[s..=e].to_vec(),
@@ -3403,6 +3732,41 @@ fn march_param_pair_impl(
         }
         if let Some(curve) = near_contact_corner_curve(a, b, &win_a, &win_b, tol) {
             return Ok(SurfacePairResult::Curves(vec![curve]));
+        }
+    }
+    // The loop-gap completion walks: one directed continuation per
+    // request, tried in both tangent orientations, appended as a
+    // separate hard-ended piece (the reference keeps the re-seeded
+    // piece as its own curve).
+    let periods = [a.u_period(), a.v_period(), b.u_period(), b.v_period()];
+    for req in bridges {
+        if step_budget == 0 {
+            break;
+        }
+        let gap = (req.from_pt - req.to_pt).norm();
+        let max_arc = 2.0 * gap * 1.1;
+        let snap = tol * 10.0;
+        for direction in [1.0, -1.0] {
+            if let Some(piece) = walk_gap_bridge(
+                &joint,
+                &periods,
+                &[pas_base(0), pas_base(1), pas_base(2), pas_base(3)],
+                fleche,
+                tol,
+                snap,
+                max_arc,
+                &req.from_x,
+                req.to_pt,
+                direction,
+            ) {
+                let (lo, hi) = polyline_bbox(&piece);
+                if polyline_to_spline(&piece).is_some() {
+                    boxes.push((lo, hi));
+                    lines.push(piece);
+                    ends.push((true, true));
+                }
+                break;
+            }
         }
     }
     stitch(&mut lines, &mut ends, extent * 5.0e-4);
@@ -3676,6 +4040,137 @@ mod tests {
         record_walk_endpoint(&mut sink, &mut metrics, point![0.0, 0.0, 0.0], 0.1, 0.0038);
         assert_eq!(sink.len(), 2);
         assert_eq!(metrics, vec![0.9, 0.1]);
+    }
+
+    /// The bug29807 i5002 pair (two DRAW cones, one quasi-cylindrical):
+    /// both intersection branches are closed loops whose walk ends on the
+    /// carriers' angular seam. The border arrival (a retrace stop within
+    /// one resolution of the seam) lands the end exactly on it, so every
+    /// branch's two ends coincide — without it one loop stops ~2e-5 short
+    /// and its ends will not weld.
+    #[test]
+    fn quasi_cylindrical_cone_loops_close_on_the_seam() {
+        let cone = |origin: [f64; 3], x: [f64; 3], y: [f64; 3], r: f64, semi_deg: f64| {
+            let semi = semi_deg.to_radians();
+            let v_zero = r / semi.tan();
+            let apex = point![origin[0], origin[1], origin[2]] - vector![0.0, 0.0, 1.0] * v_zero;
+            AnalyticSurface::Cone(
+                ocad_geom::Cone::try_new(
+                    apex,
+                    vector![0.0, 0.0, 1.0],
+                    vector![x[0], x[1], x[2]],
+                    vector![y[0], y[1], y[2]],
+                    semi,
+                )
+                .unwrap()
+                .with_v_zero(v_zero),
+            )
+        };
+        let a = cone(
+            [11.4307383137554, 3.49999999999979, -89.7537975119388],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            80.00072567014229,
+            9.45659107381736,
+        );
+        let b = cone(
+            [-3.6479413426839, -11.578679656441, -89.9782110643133],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            5.0,
+            0.250951325477062,
+        );
+        let tol = Tolerances {
+            linear: 1.0e-4,
+            angular: 1.0e-12,
+        };
+        let r = crate::intersect_analytic(&a, &b, &tol).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves, got {r:?}");
+        };
+        assert_eq!(curves.len(), 2, "two closed branches");
+        for curve in &curves {
+            let pts = sample_polyline(curve);
+            let gap = (pts[0] - pts[pts.len() - 1]).norm();
+            // The seam ends weld in the partition builder (1e-7); the
+            // arrival's own correction gate keeps them an order below it.
+            assert!(gap < 1.0e-7, "branch ends apart by {gap:e}");
+        }
+    }
+
+    /// The bug23176 pair (a quasi-cylindrical cone and a cylinder with
+    /// parallel axes, restored analytically from the corpus draw files):
+    /// two near-tangent branches. One branch's walk stalls at the branch
+    /// touch ~1.076 before closing; the loop-gap completion bridge walks
+    /// the gap through the angular seam as its own hard-ended piece.
+    #[test]
+    fn near_tangent_cylinder_cone_branch_gets_the_gap_arc() {
+        let axis = vector![-0.93969262078590854, 0.34202014332566877, 0.0];
+        let semi = 1.5668389936197462f64;
+        let r1 = 156.70305356996514;
+        let v_zero = r1 / semi.tan();
+        let apex = point![
+            -531.89069676872464,
+            28.254400967036187,
+            -0.0051904731220062264
+        ] - axis * v_zero;
+        let a = AnalyticSurface::Cone(
+            ocad_geom::Cone::try_new(
+                apex,
+                axis,
+                vector![0.0, 0.0, -1.0],
+                vector![-0.34202014332566877, -0.93969262078590854, 0.0],
+                semi,
+            )
+            .unwrap()
+            .with_v_zero(v_zero),
+        );
+        let b = AnalyticSurface::Cylinder(
+            ocad_geom::Cylinder::try_new(
+                point![-212.8829589484819, -89.000367684101306, 30.468033867163403],
+                axis,
+                vector![0.0, 0.0, -1.0],
+                vector![-0.34202014332566877, -0.93969262078590854, 0.0],
+                204.0473341228325,
+            )
+            .unwrap(),
+        );
+        let tol = Tolerances {
+            linear: 1.0e-7,
+            angular: 1.0e-12,
+        };
+        let r = crate::intersect_analytic(&a, &b, &tol).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves, got {r:?}");
+        };
+        assert_eq!(curves.len(), 4, "long arc, gap arc, two split arcs");
+        let lengths: Vec<f64> = curves
+            .iter()
+            .map(|c| match c {
+                SectionCurve::Spline(s) => {
+                    let (lo, hi) = s.domain();
+                    let n = 4096;
+                    (0..n)
+                        .map(|k| {
+                            let t0 = lo + (hi - lo) * k as f64 / n as f64;
+                            let t1 = lo + (hi - lo) * (k + 1) as f64 / n as f64;
+                            (s.point(t1).unwrap() - s.point(t0).unwrap()).norm()
+                        })
+                        .sum()
+                }
+                other => panic!("expected splines, got {other:?}"),
+            })
+            .collect();
+        assert!(
+            lengths
+                .iter()
+                .any(|l| (l - 1.0763736344442598).abs() < 1.0e-6),
+            "the bridged gap arc is present: {lengths:?}"
+        );
+        assert!(
+            lengths.iter().any(|l| (l - 1280.9909353).abs() < 1.0e-3),
+            "the long stalled arc is present: {lengths:?}"
+        );
     }
 
     /// Samples a section curve over its traversal (the pin's sampling
