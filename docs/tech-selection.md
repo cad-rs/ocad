@@ -4368,14 +4368,18 @@ bug32701 从 "wire walk stuck (chain 1 of 7)" 推进到 "截面 piece 端点
 
 ### 62.5 bug32701 新墙与下片排序
 
-现态: bcommon 卡 "wire walk stuck: node 13, chain 1 of 11" —
-六条截面 piece 的端点是 march 窗口停点 (距边界 ~0.012, §61.1),
-不在任何操作边上 → 无 edge_cuts 共享顶点, 行走无法经截面闭合。
+现态: bcommon 卡 "wire walk stuck: node 13, chain 1 of 17" —
+六条截面 piece 的端点是 **march 面内提前停步点**: 实测 (白盒
+edge-dist 诊断, 已撤) 截面端点在两面曲面上、域内, 但距所有环边
+15–17 个模型单位 — march 不是停在窗口边, 是在面内深处停步
+(stall/deflection/预算类终止, 具体归因待专片); 端点不落任何操作边
+→ 无 edge_cuts 共享顶点, 行走无法经截面闭合。注意 §61.1 的
+"停点距边界 ~0.012" 是边界断臂层面的旧测量, 与本轮面内停步不同源。
 剩余墙排序:
-1. **march 停步规则**: 行走应跑到面的真实边界穿越处 (参考的
-   section 曲线由 pave 钉在边界; 本仓 march 停在窗口内)。方向:
-   march 层 (ocad-geomalgo/param_surface.rs) 停步条件改为
-   面成员出域, 或截面端点向边界延伸的参考机制溯源。
+1. **march 面内停步归因**: 行走应跑到面的真实边界穿越处 (参考的
+   section 曲线由 pave 钉在边界)。先白盒 param_surface.rs 的终止
+   分支 (stalled/confondu/deflection/budget) 逐个排除, 再按参考
+   (TestDeflection 后的 continuation 语义) 对齐。
 2. 截面端点落边 → edge_cuts 共享 → 行走闭合 (62.4 机制已备)。
 3. classify 的 face 操作体臂 (s 无 solid): COMMON(face, solid)
    只留 face 侧 IN 分片 (62.1 维度规则), region_kept 的
@@ -4383,7 +4387,22 @@ bug32701 从 "wire walk stuck (chain 1 of 7)" 推进到 "截面 piece 端点
 4. checkprops 面积的带环 swept 面臂 (④, 未动)。
 5. bcut 全链复用同机。
 
-### 62.6 验证
+### 62.6 成员谓词的离面门 (同片第二轮)
+
+- `inside_face` 与成员签名闭包的 swept 分支增**离面检查** (参考
+  IntTools_Context::IsPointInFace 的距离门, Context.cxx:612-635):
+  投影足点 `uv_to_surface_point(surface_to_uv(p))` 与点的距离超
+  t.linear 即 Outside — march 截面越过载体自然域外的尾段投影会
+  落进裁剪域, 无此门会被误判 Inside。解析面足点即原点, 门零作用,
+  全扫零回归实证。
+- 验证: 全扫 88/32/91 失败集合与 sliceW2 逐案一致
+  (temp/intss_sweep_sliceW3.log); bool 套件与 HEAD 逐案一致
+  (temp/bool_mine_w3.txt vs bool_base_w2.txt); lib 全绿。
+- 同片实证修正: 六条截面中两条 (3/4 号) 的签名裁剪产出 3/5 段
+  (跨面边界处二分), 其余四条全程在两面内为合法单段 — 裁剪机制
+  工作正常, 卡点是 march 面内停步 (62.5)。
+
+### 62.7 验证 (第一轮)
 
 - 全扫 88 passed, 32 failed, 91 skipped (command=4, data=87),
   失败集合与 sliceV 逐案一致 (temp/intss_sweep_sliceW2.log)。

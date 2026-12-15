@@ -1344,8 +1344,16 @@ fn membership_signature_cuts(
             let body = side.body(a, b);
             let hit = match &domains[i] {
                 Some(domain) => {
-                    let (u, v) =
-                        ocad_topoalgo::surface_to_uv(&body.face(*face).ok()?.surface, p).ok()?;
+                    let surface = &body.face(*face).ok()?.surface;
+                    let (u, v) = ocad_topoalgo::surface_to_uv(surface, p).ok()?;
+                    // The off-surface gate rides the cached-domain path
+                    // too (the projection's foot must carry the point;
+                    // see `inside_face`).
+                    if let Ok(foot) = ocad_topoalgo::uv_to_surface_point(surface, u, v) {
+                        if (foot - p).norm() > t.linear {
+                            return Some(false);
+                        }
+                    }
                     !matches!(
                         domain.classify(u, v, t),
                         Ok(ocad_topoalgo::DomainSide::Outside)
@@ -1493,6 +1501,16 @@ fn inside_face(body: &Body, face: FaceId, point: Point3<f64>, t: &Tolerances) ->
     let Ok((u, v)) = ocad_topoalgo::surface_to_uv(&geometry.surface, point) else {
         return false;
     };
+    // Off-surface rejection (the reference's IsPointInFace distance gate):
+    // the projection's foot must carry the point. A march section's end
+    // past the carrier's natural extent projects into the trimmed domain
+    // but sits far off the surface - without the gate such a point reads
+    // Inside and the section's true boundary crossings never bisect.
+    if let Ok(foot) = ocad_topoalgo::uv_to_surface_point(&geometry.surface, u, v) {
+        if (foot - point).norm() > t.linear {
+            return false;
+        }
+    }
     // Only the periodic cylinder wall unwraps u; wrapping a plane's uv
     // coordinate (arbitrary origin, unbounded range) corrupts it.
     let u = if matches!(geometry.surface, Surface::Cylinder(_)) {
