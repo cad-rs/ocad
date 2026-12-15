@@ -17,7 +17,7 @@ mod face;
 mod mapping;
 mod predicates;
 
-use nalgebra::Point3;
+use nalgebra::{Point3, Vector3};
 use ocad_brep::Body;
 use ocad_topo::{EdgeId, FaceId, VertexId};
 
@@ -100,6 +100,20 @@ pub struct FaceTriangles {
     pub count: usize,
 }
 
+/// How an edge reads in a CAD-style line display (T-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeClass {
+    /// Edge of an open sheet: one incident face, used once.
+    Boundary,
+    /// Seam of a periodic face: one incident face uses the edge twice.
+    Seam,
+    /// Two faces meeting tangentially at the edge; degenerate pole edges also
+    /// carry no crease or open boundary and land here.
+    Smooth,
+    /// Two faces meeting at an angle, or a non-manifold edge.
+    Sharp,
+}
+
 /// The polyline of one edge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EdgePolyline {
@@ -107,6 +121,8 @@ pub struct EdgePolyline {
     pub edge: EdgeId,
     /// Polyline points in curve-forward order.
     pub points: Vec<[f64; 3]>,
+    /// Edge classification for line display (boundary, smooth, sharp, seam).
+    pub class: EdgeClass,
 }
 
 /// A face that could not be meshed.
@@ -164,6 +180,63 @@ fn validate(params: &TessellationParams) -> Result<(), TessError> {
     Ok(())
 }
 
+const SMOOTH_NORMAL_TOLERANCE: f64 = 1e-6;
+
+fn classify_edge(body: &Body, edge_id: EdgeId, uses: &[FaceId]) -> EdgeClass {
+    let Ok(geometry) = body.edge(edge_id) else {
+        return EdgeClass::Boundary;
+    };
+    if geometry.degenerated {
+        return EdgeClass::Smooth;
+    }
+    let mut distinct: Vec<FaceId> = Vec::new();
+    for &face in uses {
+        if !distinct.contains(&face) {
+            distinct.push(face);
+        }
+    }
+    if distinct.len() == 1 && uses.len() >= 2 {
+        return EdgeClass::Seam;
+    }
+    if distinct.len() <= 1 {
+        return EdgeClass::Boundary;
+    }
+    if distinct.len() != 2 || uses.len() != 2 {
+        return EdgeClass::Sharp;
+    }
+    let (t0, t1) = geometry.range;
+    for &fraction in &[0.25, 0.5, 0.75] {
+        let t = t0 + (t1 - t0) * fraction;
+        let Ok(p) = geometry.curve.point(t) else {
+            return EdgeClass::Sharp;
+        };
+        let mut normals = [Vector3::zeros(); 2];
+        for (slot, &face) in distinct.iter().enumerate() {
+            let Ok(face_geometry) = body.face(face) else {
+                return EdgeClass::Sharp;
+            };
+            let eval = SurfaceEval::new(&face_geometry.surface);
+            let Ok((u, v)) = eval.project(p, None) else {
+                return EdgeClass::Sharp;
+            };
+            let Ok(n) = eval.normal(u, v) else {
+                return EdgeClass::Sharp;
+            };
+            let n = body.face_outward_normal(face, n);
+            if !(n.x.is_finite() && n.y.is_finite() && n.z.is_finite()) || n.norm() <= 1e-14 {
+                return EdgeClass::Sharp;
+            }
+            normals[slot] = n.normalize();
+        }
+        let cross = normals[0].cross(&normals[1]).norm();
+        let dot = normals[0].dot(&normals[1]);
+        if cross > SMOOTH_NORMAL_TOLERANCE || dot <= 0.0 {
+            return EdgeClass::Sharp;
+        }
+    }
+    EdgeClass::Smooth
+}
+
 /// Tessellates every face and edge of `body`.
 ///
 /// Per-face failures are collected in [`BodyMesh::errors`]; the rest of the
@@ -180,9 +253,21 @@ pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyM
         vertex_gids.push(pool.add(p));
     }
     let edge_count = body.topo().len_edges();
+    let face_count = body.topo().len_faces();
+    let mut edge_uses: Vec<Vec<FaceId>> = vec![Vec::new(); edge_count];
+    for fi in 0..face_count {
+        let face = FaceId(fi as u32);
+        for lp in body.topo().face_loops(face).unwrap_or(&[]) {
+            for use_ in &lp.uses {
+                if let Some(list) = edge_uses.get_mut(use_.edge.0 as usize) {
+                    list.push(face);
+                }
+            }
+        }
+    }
     let mut edge_samples: Vec<EdgeSamples> = Vec::with_capacity(edge_count);
     let mut edges: Vec<EdgePolyline> = Vec::with_capacity(edge_count);
-    for i in 0..edge_count {
+    for (i, uses) in edge_uses.iter().enumerate() {
         let edge_id = EdgeId(i as u32);
         let geometry = body.edge(edge_id).map_err(|_| TessError::Missing)?;
         let start_v = body.topo().edge_start(edge_id).ok_or(TessError::Missing)?;
@@ -208,6 +293,7 @@ pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyM
             edges.push(EdgePolyline {
                 edge: edge_id,
                 points: vec![to_array(p)],
+                class: classify_edge(body, edge_id, uses),
             });
             continue;
         }
@@ -234,9 +320,11 @@ pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyM
                     .ok_or(TessError::Missing)
             })
             .collect::<Result<_, _>>()?;
+        let class = classify_edge(body, edge_id, uses);
         edges.push(EdgePolyline {
             edge: edge_id,
             points,
+            class,
         });
         edge_samples.push(EdgeSamples {
             parameters: ts,
@@ -247,7 +335,6 @@ pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyM
         edges,
         ..BodyMesh::default()
     };
-    let face_count = body.topo().len_faces();
     for fi in 0..face_count {
         let face_id = FaceId(fi as u32);
         let start = mesh.triangles.len();
@@ -327,7 +414,7 @@ mod tests {
     use nalgebra::{Point2, Point3};
     use ocad_brep::{Curve3, Surface};
     use ocad_build::BodyBuilder;
-    use ocad_geom::{Circle3, Cylinder, Line3};
+    use ocad_geom::{Circle3, Cylinder, Line3, Plane};
     use ocad_math::Tolerances;
     use ocad_topo::{EdgeUse, Loop, Sense};
 
@@ -508,6 +595,365 @@ mod tests {
             area += 0.5 * (p[1] - p[0]).cross(&(p[2] - p[0])).norm();
         }
         assert!((area - 4.0).abs() < 1e-9, "area {area}");
+        assert!(mesh.edges.iter().all(|e| e.class == EdgeClass::Boundary));
+    }
+
+    #[test]
+    fn edge_classes_cover_boundary_seam_smooth_and_sharp() {
+        // A periodic face with a seam edge used twice in its loop.
+        let mut b = BodyBuilder::new();
+        let radius = 2.0;
+        let height = 3.0;
+        let vb = b.add_vertex(Point3::new(radius, 0.0, 0.0));
+        let vt = b.add_vertex(Point3::new(radius, 0.0, height));
+        let cb = Circle3::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            radius,
+        )
+        .unwrap();
+        let ct = Circle3::try_new(
+            Point3::new(0.0, 0.0, height),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            radius,
+        )
+        .unwrap();
+        let e_bottom = b
+            .add_edge(
+                Curve3::Circle(cb),
+                (0.0, std::f64::consts::TAU),
+                vb,
+                vb,
+                &tols(),
+            )
+            .unwrap();
+        let e_top = b
+            .add_edge(
+                Curve3::Circle(ct),
+                (0.0, std::f64::consts::TAU),
+                vt,
+                vt,
+                &tols(),
+            )
+            .unwrap();
+        let e_seam = b
+            .add_edge(
+                Curve3::Line(
+                    Line3::try_new(Point3::new(radius, 0.0, 0.0), nalgebra::Vector3::z()).unwrap(),
+                ),
+                (0.0, height),
+                vb,
+                vt,
+                &tols(),
+            )
+            .unwrap();
+        let cyl = Cylinder::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::z(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            radius,
+        )
+        .unwrap();
+        let loop_ = Loop {
+            uses: vec![
+                EdgeUse {
+                    edge: e_bottom,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_seam,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_top,
+                    sense: Sense::Reversed,
+                },
+                EdgeUse {
+                    edge: e_seam,
+                    sense: Sense::Reversed,
+                },
+            ],
+        };
+        let _face = b
+            .add_face(Surface::Cylinder(cyl), true, vec![loop_], &tols())
+            .unwrap();
+        let body = b.build();
+        let mesh = tessellate_body(&body, &TessellationParams::new(0.1, 0.5)).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        let class_of = |mesh: &BodyMesh, e| {
+            mesh.edges
+                .iter()
+                .find(|p| p.edge == e)
+                .map(|p| p.class)
+                .unwrap()
+        };
+        assert_eq!(class_of(&mesh, e_seam), EdgeClass::Seam);
+        assert_eq!(class_of(&mesh, e_bottom), EdgeClass::Boundary);
+        assert_eq!(class_of(&mesh, e_top), EdgeClass::Boundary);
+
+        // Two coplanar faces sharing an edge: smooth; perpendicular: sharp.
+        let add_line = |b: &mut BodyBuilder,
+                        origin: Point3<f64>,
+                        dir: nalgebra::Vector3<f64>,
+                        len: f64,
+                        va,
+                        vb| {
+            b.add_edge(
+                Curve3::Line(Line3::try_new(origin, dir).unwrap()),
+                (0.0, len),
+                va,
+                vb,
+                &tols(),
+            )
+            .unwrap()
+        };
+        let mut b = BodyBuilder::new();
+        let v0 = b.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let v2 = b.add_vertex(Point3::new(2.0, 0.0, 0.0));
+        let v3 = b.add_vertex(Point3::new(2.0, 1.0, 0.0));
+        let v4 = b.add_vertex(Point3::new(1.0, 1.0, 0.0));
+        let v5 = b.add_vertex(Point3::new(0.0, 1.0, 0.0));
+        let e_bot_l = add_line(
+            &mut b,
+            Point3::new(0.0, 0.0, 0.0),
+            nalgebra::Vector3::x(),
+            1.0,
+            v0,
+            v1,
+        );
+        let e_bot_r = add_line(
+            &mut b,
+            Point3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::x(),
+            1.0,
+            v1,
+            v2,
+        );
+        let e_right = add_line(
+            &mut b,
+            Point3::new(2.0, 0.0, 0.0),
+            nalgebra::Vector3::y(),
+            1.0,
+            v2,
+            v3,
+        );
+        let e_top_r = add_line(
+            &mut b,
+            Point3::new(2.0, 1.0, 0.0),
+            -nalgebra::Vector3::x(),
+            1.0,
+            v3,
+            v4,
+        );
+        let e_top_l = add_line(
+            &mut b,
+            Point3::new(1.0, 1.0, 0.0),
+            -nalgebra::Vector3::x(),
+            1.0,
+            v4,
+            v5,
+        );
+        let e_left = add_line(
+            &mut b,
+            Point3::new(0.0, 1.0, 0.0),
+            -nalgebra::Vector3::y(),
+            1.0,
+            v5,
+            v0,
+        );
+        let e_shared = add_line(
+            &mut b,
+            Point3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::y(),
+            1.0,
+            v1,
+            v4,
+        );
+        let plane = || {
+            Surface::Plane(
+                Plane::try_new(
+                    Point3::origin(),
+                    nalgebra::Vector3::x(),
+                    nalgebra::Vector3::y(),
+                )
+                .unwrap(),
+            )
+        };
+        let left = Loop {
+            uses: vec![
+                EdgeUse {
+                    edge: e_bot_l,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_shared,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_top_l,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_left,
+                    sense: Sense::Forward,
+                },
+            ],
+        };
+        let right = Loop {
+            uses: vec![
+                EdgeUse {
+                    edge: e_bot_r,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_right,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_top_r,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_shared,
+                    sense: Sense::Reversed,
+                },
+            ],
+        };
+        b.add_face(plane(), true, vec![left], &tols()).unwrap();
+        b.add_face(plane(), true, vec![right], &tols()).unwrap();
+        let body = b.build();
+        let mesh = tessellate_body(&body, &TessellationParams::new(0.1, 0.5)).unwrap();
+        assert_eq!(class_of(&mesh, e_shared), EdgeClass::Smooth);
+        assert_eq!(class_of(&mesh, e_bot_l), EdgeClass::Boundary);
+
+        let mut b = BodyBuilder::new();
+        let v0 = b.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let v4 = b.add_vertex(Point3::new(1.0, 1.0, 0.0));
+        let v5 = b.add_vertex(Point3::new(0.0, 1.0, 0.0));
+        let v6 = b.add_vertex(Point3::new(1.0, 1.0, 1.0));
+        let v7 = b.add_vertex(Point3::new(1.0, 0.0, 1.0));
+        let e_bot = add_line(
+            &mut b,
+            Point3::new(0.0, 0.0, 0.0),
+            nalgebra::Vector3::x(),
+            1.0,
+            v0,
+            v1,
+        );
+        let e_shared = add_line(
+            &mut b,
+            Point3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::y(),
+            1.0,
+            v1,
+            v4,
+        );
+        let e_top = add_line(
+            &mut b,
+            Point3::new(1.0, 1.0, 0.0),
+            -nalgebra::Vector3::x(),
+            1.0,
+            v4,
+            v5,
+        );
+        let e_left = add_line(
+            &mut b,
+            Point3::new(0.0, 1.0, 0.0),
+            -nalgebra::Vector3::y(),
+            1.0,
+            v5,
+            v0,
+        );
+        let e_up = add_line(
+            &mut b,
+            Point3::new(1.0, 1.0, 0.0),
+            nalgebra::Vector3::z(),
+            1.0,
+            v4,
+            v6,
+        );
+        let e_back = add_line(
+            &mut b,
+            Point3::new(1.0, 1.0, 1.0),
+            -nalgebra::Vector3::y(),
+            1.0,
+            v6,
+            v7,
+        );
+        let e_down = add_line(
+            &mut b,
+            Point3::new(1.0, 0.0, 1.0),
+            -nalgebra::Vector3::z(),
+            1.0,
+            v7,
+            v1,
+        );
+        let floor = Loop {
+            uses: vec![
+                EdgeUse {
+                    edge: e_bot,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_shared,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_top,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_left,
+                    sense: Sense::Forward,
+                },
+            ],
+        };
+        let wall = Loop {
+            uses: vec![
+                EdgeUse {
+                    edge: e_shared,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_up,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_back,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e_down,
+                    sense: Sense::Forward,
+                },
+            ],
+        };
+        let floor_plane = Surface::Plane(
+            Plane::try_new(
+                Point3::origin(),
+                nalgebra::Vector3::x(),
+                nalgebra::Vector3::y(),
+            )
+            .unwrap(),
+        );
+        let wall_plane = Surface::Plane(
+            Plane::try_new(
+                Point3::new(1.0, 0.0, 0.0),
+                nalgebra::Vector3::y(),
+                nalgebra::Vector3::z(),
+            )
+            .unwrap(),
+        );
+        b.add_face(floor_plane, true, vec![floor], &tols()).unwrap();
+        b.add_face(wall_plane, true, vec![wall], &tols()).unwrap();
+        let body = b.build();
+        let mesh = tessellate_body(&body, &TessellationParams::new(0.1, 0.5)).unwrap();
+        assert_eq!(class_of(&mesh, e_shared), EdgeClass::Sharp);
     }
 
     #[test]
