@@ -36,8 +36,13 @@ pub struct ProductRecord {
     pub id: u64,
     /// Definition (`PRODUCT_DEFINITION`) carrying the shape.
     pub definition: u64,
-    /// Product name (first attribute).
+    /// Product identifier (first attribute).
+    pub identifier: String,
+    /// Product name (second attribute, falling back to the identifier when
+    /// empty, matching the reference reader's label naming).
     pub name: String,
+    /// Product description (third attribute).
+    pub description: String,
     /// Shape representation referenced through
     /// `SHAPE_DEFINITION_REPRESENTATION`, if any.
     pub shape_rep: Option<u64>,
@@ -49,7 +54,8 @@ pub struct ProductRecord {
 pub struct OccurrenceRecord {
     /// `NAUO` entity id.
     pub id: u64,
-    /// Occurrence name (second attribute).
+    /// Occurrence name: the description when present, else the name, else
+    /// the identifier (the reference reader's label precedence).
     pub name: String,
     /// Parent `PRODUCT_DEFINITION`.
     pub parent_definition: u64,
@@ -115,6 +121,12 @@ impl Rigid3 {
     /// Applies to a point.
     pub fn apply(&self, p: Point3<f64>) -> Point3<f64> {
         Point3::from(self.translation + self.rotation * p.coords)
+    }
+
+    /// The same transform in the ocad-math value type, ready for
+    /// [`ocad_build::transformed_body`].
+    pub fn to_math(&self) -> ocad_math::Rigid3 {
+        ocad_math::Rigid3::new(self.rotation, self.translation)
     }
 
     /// Conservative axis-aligned bounds of a transformed box.
@@ -212,6 +224,34 @@ impl MappedFile {
             .placement
             .as_ref()
             .and_then(|p| Rigid3::from_placement_ids(p, self))
+    }
+
+    /// Items of the shape representation attached to a definition, if any.
+    pub fn definition_shape_items(&self, definition: u64) -> Option<&[u64]> {
+        let rep = self.product_of_definition(definition)?.shape_rep?;
+        self.assembly.rep_items.get(&rep).map(Vec::as_slice)
+    }
+
+    /// Solid entity ids directly carried by a definition's shape
+    /// representation, in item order.
+    pub fn definition_solids(&self, definition: u64) -> Vec<u64> {
+        self.definition_shape_items(definition)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .filter(|item| self.solids.iter().any(|solid| solid.id == *item))
+            .collect()
+    }
+
+    /// Shell-model entity ids directly carried by a definition's shape
+    /// representation, in item order.
+    pub fn definition_shell_models(&self, definition: u64) -> Vec<u64> {
+        self.definition_shape_items(definition)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .filter(|item| self.shell_models.iter().any(|model| model.id == *item))
+            .collect()
     }
 
     /// Conservative axis-aligned bounds of one definition's geometry in its
@@ -398,11 +438,20 @@ pub(crate) fn extract_assembly(
             _ => String::new(),
         };
         if simple && entity.keyword == "product" {
-            // PRODUCT(name, description, frame_context).
+            // PRODUCT(id, name, description, frame_of_reference).
+            let identifier = name_of(0);
+            let raw_name = name_of(1);
+            let name = if raw_name.is_empty() {
+                identifier.clone()
+            } else {
+                raw_name
+            };
             products.push(ProductRecord {
                 id,
                 definition: 0,
-                name: name_of(0),
+                identifier,
+                name,
+                description: name_of(2),
                 shape_rep: None,
             });
         } else if simple && entity.keyword == "product_definition_formation" {
@@ -431,9 +480,19 @@ pub(crate) fn extract_assembly(
         } else if simple && entity.keyword == "next_assembly_usage_occurrence" {
             // (id, name, description, relating (parent), related (child),
             //  reference_designator).
+            let description = name_of(2);
+            let raw_name = name_of(1);
+            let identifier = name_of(0);
+            let name = if !description.is_empty() {
+                description
+            } else if !raw_name.is_empty() {
+                raw_name
+            } else {
+                identifier
+            };
             assembly.occurrences.push(OccurrenceRecord {
                 id,
-                name: name_of(1),
+                name,
                 parent_definition: ref_id(params.get(3)).unwrap_or(0),
                 child_definition: ref_id(params.get(4)).unwrap_or(0),
                 placement: None,
@@ -814,15 +873,38 @@ transformation&shape_representation_relationship"
             dir(53, 1.0, 0.0, 0.0),
             placement(54, 51, 52, 53),
             placement(55, 50, 52, 53),
-            // Shape representations: child items include a point; parent
-            // items are the two placements.
+            // Shape representations: child items include a point plus a
+            // solid and a shell model; parent items are the two placements.
             Entity {
                 id: 70,
                 keyword: "shape_representation".into(),
                 params: vec![
                     Param::Str("".into()),
-                    Param::List(vec![Param::Reference(104), Param::Reference(101)]),
+                    Param::List(vec![
+                        Param::Reference(104),
+                        Param::Reference(101),
+                        Param::Reference(110),
+                        Param::Reference(112),
+                    ]),
                     Param::Unset,
+                ],
+            },
+            Entity {
+                id: 110,
+                keyword: "manifold_solid_brep".into(),
+                params: vec![Param::Str("".into()), Param::Reference(111)],
+            },
+            Entity {
+                id: 111,
+                keyword: "closed_shell".into(),
+                params: vec![Param::Str("".into()), Param::List(vec![])],
+            },
+            Entity {
+                id: 112,
+                keyword: "shell_based_surface_model".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::List(vec![Param::Reference(111)]),
                 ],
             },
             Entity {
@@ -853,9 +935,22 @@ transformation&shape_representation_relationship"
         // Product chains resolved through the formations.
         let child = file.product_of_definition(82).expect("child product");
         assert_eq!((child.name.as_str(), child.shape_rep), ("child", Some(70)));
+        assert_eq!(
+            (child.identifier.as_str(), child.description.as_str()),
+            ("child", "")
+        );
+        assert_eq!(
+            file.definition_shape_items(82).unwrap(),
+            &[104, 101, 110, 112]
+        );
+        assert_eq!(file.definition_solids(82), vec![110]);
+        assert_eq!(file.definition_shell_models(82), vec![112]);
 
         // Child bounds [0,1]^3 placed at (10,0,0): root bounds shifted +x.
         let transform = file.occurrence_transform(occurrence).expect("frames exist");
+        let math_transform = transform.to_math();
+        assert_eq!(math_transform.rotation, transform.rotation);
+        assert_eq!(math_transform.translation, transform.translation);
         assert!(
             (transform.apply(Point3::new(1.0, 1.0, 1.0)) - Point3::new(11.0, 1.0, 1.0)).norm()
                 < 1e-12

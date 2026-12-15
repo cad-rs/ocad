@@ -741,6 +741,29 @@ pub fn shell_model_body(
     build_shells_body(file, &shells, None, t)
 }
 
+impl MappedFile {
+    /// Builds the local-coordinate bodies carried by one product
+    /// definition's shape representation: every solid and shell-model item in
+    /// item order. Occurrence placements are applied with
+    /// [`crate::assembly::Rigid3::to_math`] and
+    /// [`ocad_build::transformed_body`].
+    pub fn definition_bodies(
+        &self,
+        definition: u64,
+        t: &Tolerances,
+    ) -> Result<Vec<Body>, BrepError> {
+        let mut bodies = Vec::new();
+        for item in self.definition_shape_items(definition).unwrap_or(&[]) {
+            if self.solids.iter().any(|solid| solid.id == *item) {
+                bodies.push(solid_body(self, *item, t)?);
+            } else if self.shell_models.iter().any(|model| model.id == *item) {
+                bodies.push(shell_model_body(self, *item, t)?);
+            }
+        }
+        Ok(bodies)
+    }
+}
+
 /// Unused alias kept for callers reaching for the edge payload type.
 pub type LoadedEdgeGeometry = EdgeGeometry;
 
@@ -867,6 +890,12 @@ ENDSEC;\nEND-ISO-10303-21;\n",
 #38=SHELL_BASED_SURFACE_MODEL('',(#35));\n\
 #39=SHELL_BASED_SURFACE_MODEL('',(#37));\n\
 #40=BREP_WITH_VOIDS('',#36,(#37));\n\
+#41=PRODUCT('p1','Part One','desc',());\n\
+#42=PRODUCT_DEFINITION_FORMATION('','',#41);\n\
+#43=PRODUCT_DEFINITION('','',#42,$);\n\
+#44=PRODUCT_DEFINITION_SHAPE('','',#43);\n\
+#45=SHAPE_REPRESENTATION('SR',(#38),$);\n\
+#46=SHAPE_DEFINITION_REPRESENTATION(#44,#45);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
@@ -928,6 +957,19 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             oriented.topo().shell_faces(ocad_topo::ShellId(0)).unwrap()[0].sense,
             Sense::Reversed
         );
+    }
+
+    #[test]
+    fn definition_bodies_builds_shape_representation_items() {
+        let file = parse_text(QUAD_SHELLS);
+        let bodies = file.definition_bodies(43, &Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].topo().len_faces(), 1);
+        assert_eq!(bodies[0].topo().len_solids(), 0);
+        let product = file.product_of_definition(43).unwrap();
+        assert_eq!(product.identifier, "p1");
+        assert_eq!(product.name, "Part One");
+        assert_eq!(product.description, "desc");
     }
 
     #[test]

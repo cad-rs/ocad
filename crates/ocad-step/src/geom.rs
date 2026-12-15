@@ -51,6 +51,7 @@ use ocad_geom::{
 
 use crate::assembly::AssemblyModel;
 use crate::error::StepError;
+use crate::metadata::MetadataModel;
 use crate::parser::{Entity, EntitySink, Param};
 use crate::units::FileUnits;
 
@@ -569,6 +570,9 @@ pub struct MappedFile {
     /// Assembly facts (products, occurrences, placements), extracted at
     /// finalize; see [`crate::assembly`].
     pub assembly: AssemblyModel,
+    /// Presentation metadata (item names, colours, layers), extracted at
+    /// finalize; see [`crate::metadata`].
+    pub metadata: MetadataModel,
     /// DATA-section entity count per (lowercase) keyword, complex instances
     /// under their `&`-joined keyword.
     pub counts: BTreeMap<String, u64>,
@@ -675,6 +679,7 @@ impl GeometryMapper {
             let _ = self.resolve(id)?;
         }
         crate::assembly::extract_assembly(&self.instances, &mut self.file)?;
+        crate::metadata::extract_metadata(&self.instances, &mut self.file);
         for (id, built) in std::mem::take(&mut self.built) {
             match built {
                 Built::Point(p) => {
