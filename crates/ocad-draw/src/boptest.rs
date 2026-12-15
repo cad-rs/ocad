@@ -135,7 +135,10 @@ pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, Strin
     }
     // The reached tolerance: the sampled deviation of the stored pieces
     // from their carriers, first-order through the analytic forms; the
-    // non-analytic carriers keep the probe's approximation tolerance.
+    // non-analytic carriers keep the probe's approximation tolerance. The
+    // reference adds its 3D-vs-pcurve mismatch in -2d mode (the projection
+    // approximation noise, docs/tech-selection.md §44); ocad stores no
+    // pcurves yet, so the surface deviation is the honest component.
     let reached = match (carrier1.surface.analytic(), carrier2.surface.analytic()) {
         (Some(a), Some(b)) if pieces.is_empty() => {
             ocad_geomalgo::contact_deviation(&points, &a, &b)

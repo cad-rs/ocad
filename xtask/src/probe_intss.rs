@@ -39,7 +39,7 @@ macro_rules! specimen {
     };
 }
 
-const SPECIMENS: [Specimen; 31] = [
+const SPECIMENS: [Specimen; 32] = [
     specimen! {
         name: "bug139",
         a: "OCC139-1.draw",
@@ -659,6 +659,36 @@ if {[catch {intersect result su1 su2 $U1 $V1 $U2 $V2} msg]} {
     } emsg]} { puts "TRUTH:$c:err $emsg" }
   }
 }
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug29807",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+set dir /Users/alex/works/opencascade-dataset-7.9.0/brep
+restore [file join $dir bug29807-obj.brep] b1
+restore [file join $dir bug29807-tool.brep] b2
+explode b1 f
+explode b2 f
+foreach v [directory c_*] { unset $v }
+set log [bopcurves b1_5 b2_2 -2d]
+puts "TRUTH:i1001.log:[join [split $log "\n"] " | "]"
+regexp {Tolerance Reached=+([-0-9.+eE]+)\n+([-0-9.+eE]+)} $log full Toler NbCurv
+puts "TRUTH:i1001.toler:$Toler"
+puts "TRUTH:i1001.nb:$NbCurv"
+nurbsconvert f1 b1_5
+foreach v [directory c_*] { unset $v }
+set log [bopcurves f1 b2_2 -2d]
+puts "TRUTH:i2001.log:[join [split $log "\n"] " | "]"
+regexp {Tolerance Reached=+([-0-9.+eE]+)\n+([-0-9.+eE]+)} $log full Toler NbCurv
+puts "TRUTH:i2001.toler:$Toler"
+puts "TRUTH:i2001.nb:$NbCurv"
 "#,
         ),
     },

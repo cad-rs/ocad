@@ -585,16 +585,17 @@ fn eigen_directions(a: f64, b: f64, c: f64, target: f64) -> ((f64, f64), (f64, f
     ((u, v), (-v, u))
 }
 
-/// One marched polyline, resampled into a spline over its chord length.
+/// One marched polyline, fitted into a spline over its chord length.
 pub(crate) fn polyline_to_spline(points: &[Point3<f64>]) -> Option<SectionCurve> {
     if points.len() < 4 {
         return None;
     }
-    // Chord-length samples over the marched polyline, resampled to a
-    // bounded count: dense enough that the interpolating cubic tracks
-    // the walked polyline's length and curvature (the 64-sample cap cut
-    // corners on long loops: 0.3% length loss on a 1880-long curve).
-    let resample = 256.min(points.len());
+    // Keep only walked vertices: they lie on both carrier surfaces, while
+    // samples interpolated along a chord leave the curved surfaces by the
+    // chord sagitta (the 1880-long loops read that as 1e-5..1e-3 surface
+    // deviation). Above the cap, select existing vertices spread uniformly
+    // in chord length instead of synthesizing samples.
+    const MAX_SAMPLES: usize = 2048;
     let mut lengths = Vec::with_capacity(points.len());
     let mut total = 0.0;
     let mut prev = points[0];
@@ -606,26 +607,41 @@ pub(crate) fn polyline_to_spline(points: &[Point3<f64>]) -> Option<SectionCurve>
     if total <= 1.0e-12 {
         return None;
     }
-    let mut samples = Vec::with_capacity(resample);
-    for k in 0..resample {
-        let target = total * k as f64 / (resample - 1) as f64;
-        let mut idx = lengths.partition_point(|&l| l < target);
-        if idx == 0 {
-            idx = 1;
+    let mut indices = Vec::with_capacity(MAX_SAMPLES);
+    if points.len() <= MAX_SAMPLES {
+        indices.extend(0..points.len());
+    } else {
+        indices.push(0);
+        let mut cursor = 0usize;
+        for k in 1..MAX_SAMPLES {
+            let target = total * k as f64 / (MAX_SAMPLES - 1) as f64;
+            while cursor + 1 < points.len() && lengths[cursor + 1] <= target {
+                cursor += 1;
+            }
+            let mut pick = cursor;
+            if cursor + 1 < points.len() {
+                let d0 = (lengths[cursor] - target).abs();
+                let d1 = (lengths[cursor + 1] - target).abs();
+                if d1 < d0 {
+                    pick = cursor + 1;
+                }
+            }
+            if k == MAX_SAMPLES - 1 {
+                pick = points.len() - 1;
+            }
+            if indices.last().is_none_or(|&last| pick > last) {
+                indices.push(pick);
+            }
         }
-        if idx >= points.len() {
-            idx = points.len() - 1;
-        }
-        let seg = lengths[idx] - lengths[idx - 1];
-        let frac = if seg > 1.0e-30 {
-            (target - lengths[idx - 1]) / seg
-        } else {
-            0.0
-        };
-        let p = points[idx - 1].lerp(&points[idx], frac);
-        samples.push(nalgebra::Vector4::new(p.x, p.y, p.z, 1.0));
     }
-    let spline = ocad_geom::interpolate::interpolate_curve(&samples, (0.0, total)).ok()?;
+    let samples: Vec<nalgebra::Vector4<f64>> = indices
+        .iter()
+        .map(|&k| {
+            let p = points[k];
+            nalgebra::Vector4::new(p.x, p.y, p.z, 1.0)
+        })
+        .collect();
+    let spline = ocad_geom::interpolate::interpolate_curve_chord(&samples, (0.0, total)).ok()?;
     Some(SectionCurve::Spline(spline))
 }
 

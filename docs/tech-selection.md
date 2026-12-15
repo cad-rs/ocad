@@ -2968,3 +2968,78 @@ pcurve/settolerance/bopargcheck/binrestore/OCC20766 各 1。
 temp/intss-truth 采集对应参考 truth。ocad-geomalgo 80 例 (新增跨缝柱对
 2 半弧、等半径相交轴两椭圆、共轴柱-锥两圆 3 例)；ocad-draw lib 133；
 ocad-geom 72；pin_intss_truth / pin_26509_chain 绿。
+
+## 44. 求交容差口径: 参考 WLine→BSpline 近似噪声与行走样条精度 (2026-12-15, intss 延续片 I11)
+
+**本片定位**: 处置 tolerance 参考近似噪声桶 (bug26509×6、bug26684×2、
+bug29807_i1001/i1006/i2001-2006/i3001/i3003/i4001-4005、bug30082_1),
+调研参考 `bopcurves` 的 `Tolerance Reached` 口径，修正我们行走样条的插值
+精度，不放大真实几何容差。
+
+**参考口径 (OCCT 源码实证, 出处只记本节)**:
+- `BOPTest_BOPCommands.cxx` L659 打印 `Lines()` 中最大的
+  `IntTools_Curve::Tolerance()`; `IntTools_FaceFace::Perform` 末尾调
+  `ComputeTolReached3d` (L620-691)，逐曲线取
+  - 有 pcurve 一侧 (DRAW `-2d` 经 `GeomProjLib::Curve2d` /
+    `ProjLib_ProjectedCurve` 生成 2D 曲线，如 bug29807_i1001 的
+    `c2d1_1` 为 degree 6 / 12 极点 BSpline，knot 与 3D 曲线一致) 时:
+    `IntTools_Tools::ComputeTolerance` (L737-779) =
+    `(1 + 1e-5) × GeomLib_CheckCurveOnSurface::MaxDistance(3D curve,
+    2D pcurve lifted to surface)`，测 3D 曲线与 2D 曲线在曲面上的不一致;
+  - 无 pcurve 时: `FindMaxDistance(theCurve, face)` (L2899-2935) 把曲线
+    范围 11 等分、每段黄金分割求 `GeomAPI_ProjectPointOnSurf` 距离极大;
+  - 另有分支初始值/下限: 平面-平面解析支取 max(两面容差) (≈1e-7)，
+    分解 WLine 起点 1e-7，平面-环面行走支下限 1e-6。
+- 因此 `Tolerance Reached` 是参考自身近似过程的误差报告，不是几何质量
+  下限。DRAWEXE 直跑实证 (temp/intss-diag/ref29807b.tcl、ref26509.tcl):
+  - bug29807_i1001: 参考报告 1.5297e-4 (语料存档 1.5253e-4)，但参考
+    `c_1`/`c_2` 用 `xdistcs` 对两面距离仅 ≤2.5e-8 / 2.8e-10 — 报告值来自
+    2D pcurve 在锥顶奇点附近的 3D-2D 不一致 (其 2D 曲线为粗 12 极点样条);
+  - bug26509_1: 参考报告 3.645e-7，其 `c_1` 对两面距离仅 ≤1.45e-8 /
+    3.17e-8; bug26684_1 非 `-2d` 报 5.86e-9、`-2d` 变 1.49e-7,
+    bug26684_2 `-2d` 4.05e-4 (均为 pcurve 近似分量)。
+- ocad 现口径: `boptest` 报 3D 输出曲线对两载体的实测残差 (解析对=隐式
+  一阶残差, 扫掠/样条对=逆参数残差; 9 采样)，不生成 pcurve，故比参考
+  `-2d` 口径少 3D-2D 不一致分量 (boptest 注释已记此差异)。
+
+**发现并修正的真实缺陷 (行走样条精度)**:
+- 原 `polyline_to_spline` 把行走折线按弦长重采样到 256 点并对相邻顶点
+  线性插值，既丢弃实际行走顶点又让采样离开曲面 (弦矢高); 加上
+  `interpolate_curve` 固定密集 O(n³) 解，采样数被 256 上限锁死，实测
+  曲线对曲面偏差达 1e-5..1e-3 (bug26509 7.5e-6..9.6e-4、bug26684_1
+  9.6e-7、bug29807_i2001 2.5e-3)。
+- 改为: `polyline_to_spline` 只选实际行走顶点 (两点都在两载体上)，超过
+  2048 时按弦长均匀挑原顶点、不再沿弦合成; `ocad-geom::interpolate` 增
+  A9.1 弦长参数版 `interpolate_curve_chord` (行走顶点步长不均匀，均匀
+  参数会插值过冲); 共用的插值解算器从稠密 GEPP 换成参考 A9.1 的带状
+  LU (O(n))，2048 点行走曲线与 513 点 pcurve 都保持线性耗时。
+- 实测 (改后): bug26509 六案容差 7.5e-6..9.6e-4 → 1.9e-9..5.3e-8
+  (参考自身曲线对曲面 1.5e-8..3.2e-8 同量级); bug26684_1 9.6e-7 →
+  3.6e-13; bug26684_2 2.5e-3 → 1.0e-7; bug29807_i2001 2.5e-3 → 3.0e-4
+  (残余属 NURBS 转换面×锥在锥顶交叉处的分支合并/提前裁剪几何缺陷，
+  非样条误差)。全格无回归。
+
+**决定 (不追噪声，记参考噪声钉)**:
+- 语料 `checkreal Tolerance` 是对参考内部近似噪声的两侧相对门 (1% 或
+  10%，如 bug29807_i1001 的 1.5253e-4 ±1%、bug26509 的 3.643e-7 ±10%、
+  bug26684_1 第二检需值 ≥4.9e-8、bug30354 的 1e-7 ±10%)。按 extcc
+  bug29858 先例 (§32)，精确/高精度实现不可能也不应通过放大报告容差或
+  复刻参考的粗近似 (degree-6/12 极点 pcurve、1e-7 行走近似) 来命中存档
+  值 — 此即"勿放大真实几何容差"。
+- 处置: 保持诚实的 3D-对载体残差报告，不引入虚假下限; 本桶的真实数值
+  缺陷 (行走样条精度) 已修; 其余按参考近似噪声钉记录，不逐位追。
+- 逐案分诊 (改后全扫): bug26509×6 仅余 checkreal 噪声 (case1/5 计数门
+  差为参考参数缝碎片 1 全环 + 2×3.3e-6 微弧 vs 我们整环，同 §43);
+  bug26684_1 第二检与 bug26684_2 第二检属 `-2d` pcurve 噪声;
+  bug29807_i1001/i1006/i3001/i3003 实测 1e-11..1e-10 vs 参考
+  1.5e-4..1.6e-3 (锥顶附近参考 pcurve/WLine 近似); i2001-2006/i4001-4005
+  仍另含真实几何缺陷 (NURBS 转换面在锥顶交叉处合并两分支并留下 z=9.99
+  提前裁剪，i2003/i2004/i2006 计数偏差) — 归 NURBS 行走片;
+  bug30082_1 精确解析 2.4e-14 vs 参考 6.5e-7。
+- 本片 tally 不变: `70 passed, 36 failed, 105 skipped (command=18,
+  data=87)` — 修正的是几何精度与口径记录，不修改噪声钉判定。
+
+**探针与单测**: probe-intss 增 bug29807 chain specimen (共 32, facts:
+i1001/i2001 参考容差 1.5297e-4 / 2.693e-8 与 2 曲线计数); temp/intss-truth
+采集 bug29807.json。ocad-geom 73 例 (新增弦长参数不均匀样本圆插值 1 例);
+ocad-geomalgo 80; ocad-draw lib 133; pin_intss_truth / pin_26509_chain 绿。

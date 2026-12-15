@@ -1,16 +1,14 @@
 //! Global curve interpolation through sample points (NURBS Book A9.1-A9.3):
 //! a clamped non-rational B-spline of degree min(3, n-1) through `n`
-//! points, with the interpolation parameters given by the caller.
+//! points, with caller-supplied or chord-length interpolation parameters.
 //!
-//! The reference's chord-length parameters (A9.1 first paragraph) are
-//! replaced here by caller-supplied parameters: the pcurve builder
-//! interpolates the (u, v) samples AS A FUNCTION of the 3D curve's own
-//! parameter, which is the parametrization the projected curve keeps
-//! (the reference reparametrizes its approximation onto the 3D parameter
-//! range). Uniform
-//! parameters over dense samples of a smooth path behave identically for
-//! that use and keep the domain mapping trivial (docs/tech-selection.md
-//! 14).
+//! The pcurve builder interpolates the (u, v) samples AS A FUNCTION of the
+//! 3D curve's own parameter, which is the parametrization the projected
+//! curve keeps; uniform parameters over dense samples of a smooth path
+//! behave identically for that use and keep the domain mapping trivial
+//! (docs/tech-selection.md 14). The walked-polyline fit uses the A9.1
+//! chord-length parameters instead, because its vertices are unevenly
+//! spaced on the carriers.
 
 use nalgebra::Vector4;
 
@@ -25,8 +23,47 @@ pub fn interpolate_curve(
     points: &[Vector4<f64>],
     domain: (f64, f64),
 ) -> Result<BSplineCurve, GeomError> {
+    validate(points, domain)?;
     let n = points.len();
-    if n < 2 {
+    let params: Vec<f64> = (0..n)
+        .map(|k| {
+            let t = k as f64 / (n - 1) as f64;
+            domain.0 + (domain.1 - domain.0) * t
+        })
+        .collect();
+    interpolate_with_params(points, &params)
+}
+
+/// The A9.1 chord-length parameterization mapped onto `domain`: dense
+/// samples on the carriers may have uneven spacing, which uniform
+/// parameters turn into spline overshoot.
+pub fn interpolate_curve_chord(
+    points: &[Vector4<f64>],
+    domain: (f64, f64),
+) -> Result<BSplineCurve, GeomError> {
+    validate(points, domain)?;
+    let n = points.len();
+    let mut lengths = Vec::with_capacity(n);
+    let mut total = 0.0;
+    let mut prev = points[0];
+    for p in points {
+        total += (p - prev).norm();
+        lengths.push(total);
+        prev = *p;
+    }
+    if total <= 1.0e-12 {
+        return Err(GeomError::NonFinite);
+    }
+    let span_ = domain.1 - domain.0;
+    let params: Vec<f64> = lengths
+        .iter()
+        .map(|&l| domain.0 + span_ * (l / total))
+        .collect();
+    interpolate_with_params(points, &params)
+}
+
+fn validate(points: &[Vector4<f64>], domain: (f64, f64)) -> Result<(), GeomError> {
+    if points.len() < 2 {
         return Err(GeomError::CountsMismatch);
     }
     if !points.iter().all(|p| p.iter().all(|v| v.is_finite()))
@@ -36,16 +73,17 @@ pub fn interpolate_curve(
     {
         return Err(GeomError::NonFinite);
     }
+    Ok(())
+}
+
+/// A9.1-A9.3 at explicit strictly increasing parameters.
+fn interpolate_with_params(
+    points: &[Vector4<f64>],
+    params: &[f64],
+) -> Result<BSplineCurve, GeomError> {
+    let n = points.len();
     let degree = 3.min(n - 1);
     let m = n + degree + 1; // flat knot count
-
-    // Uniform parameters over the requested domain (the divergence above).
-    let params: Vec<f64> = (0..n)
-        .map(|k| {
-            let t = k as f64 / (n - 1) as f64;
-            domain.0 + (domain.1 - domain.0) * t
-        })
-        .collect();
 
     // A9.2 averaged knots: clamped ends, each interior knot the average of
     // `degree` consecutive parameters.
@@ -60,18 +98,18 @@ pub fn interpolate_curve(
     }
 
     // A9.1: the first and last poles ARE the first and last points; the
-    // interior poles solve the (n-2) x (n-2) banded system
-    // sum_j N_j,p(params[k]) Q_j = P_k, k = 1..n-2. The reference solves
-    // it with pivoting-free banded LU (its matrix is diagonally dominant);
-    // here the same system goes through dense GEPP, which is the same
-    // solution at the cost of an O(n^3) solve on systems that stay in the
-    // dozens of rows for the pcurve use (docs/tech-selection.md 14).
+    // interior poles solve the (n-2) x (n-2) collocation system
+    // sum_j N_j,p(params[k]) Q_j = P_k, k = 1..n-2. Its bandwidth is the
+    // degree (the basis of A9.2 knots is local), so the NURBS Book's
+    // pivoting-free banded LU solves it in O(n) — the dense solve this
+    // replaced limited the sample count and the curve accuracy with it.
     let mut controls = vec![Vector4::zeros(); n];
     controls[0] = points[0];
     controls[n - 1] = points[n - 1];
     if n > 2 {
         let size = n - 2;
-        let mut matrix = vec![vec![0.0f64; size]; size];
+        let width = degree;
+        let mut matrix = vec![vec![0.0f64; 2 * width + 1]; size];
         let mut rhs = vec![Vector4::<f64>::zeros(); size];
         for row in 1..(n - 1) {
             let r = row - 1;
@@ -89,12 +127,15 @@ pub fn interpolate_curve(
                 } else if j == n - 1 {
                     rhs[r] -= value * points[n - 1];
                 } else {
-                    matrix[r][j - 1] = value;
+                    let col = j - 1;
+                    let idx = col + width - r;
+                    debug_assert!(idx <= 2 * width);
+                    matrix[r][idx] = value;
                 }
             }
             rhs[r] += points[row];
         }
-        let solution = solve_dense(&mut matrix, &mut rhs);
+        let solution = solve_banded(&mut matrix, &mut rhs, width);
         for (j, q) in solution.into_iter().enumerate() {
             controls[j + 1] = q;
         }
@@ -102,42 +143,42 @@ pub fn interpolate_curve(
     BSplineCurve::try_new(degree, knots, controls)
 }
 
-/// Gaussian elimination with partial pivoting over an identity-column
-/// layout shared by the four rhs slots of each Vector4.
-fn solve_dense(matrix: &mut [Vec<f64>], rhs: &mut [Vector4<f64>]) -> Vec<Vector4<f64>> {
+/// Gaussian elimination without pivoting over a banded matrix stored as
+/// rows of `2*width+1` entries, entry `(r, c)` at `c + width - r` (the
+/// collocation matrix is banded and its banded LU is the A9.1 shape).
+fn solve_banded(
+    matrix: &mut [Vec<f64>],
+    rhs: &mut [Vector4<f64>],
+    width: usize,
+) -> Vec<Vector4<f64>> {
     let size = rhs.len();
-    // Forward elimination.
     for col in 0..size {
-        let pivot = (col..size)
-            .map(|r| (matrix[r][col].abs(), r))
-            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(_, r)| r)
-            .unwrap_or(col);
-        matrix.swap(col, pivot);
-        rhs.swap(col, pivot);
-        let inv = 1.0 / matrix[col][col];
-        for r in (col + 1)..size {
-            let factor = matrix[r][col] * inv;
+        let inv = 1.0 / matrix[col][width];
+        let r_end = (col + width).min(size - 1);
+        for r in (col + 1)..=r_end {
+            let idx = col + width - r;
+            let factor = matrix[r][idx] * inv;
             if factor == 0.0 {
                 continue;
             }
-            let (head, rest) = matrix.split_at_mut(col + 1);
-            let pivot_row = head[col].as_slice();
-            let row = rest[r - col - 1].as_mut_slice();
-            for c in (col + 1)..size {
-                row[c] -= factor * pivot_row[c];
+            matrix[r][idx] = 0.0;
+            let c_end = (col + width).min(size - 1);
+            for c in (col + 1)..=c_end {
+                let pidx = c + width - col;
+                let ridx = c + width - r;
+                matrix[r][ridx] -= factor * matrix[col][pidx];
             }
             rhs[r] -= factor * rhs[col];
         }
     }
-    // Back substitution.
     let mut out = vec![Vector4::<f64>::zeros(); size];
     for r in (0..size).rev() {
         let mut acc = rhs[r];
-        for c in (r + 1)..size {
-            acc -= matrix[r][c] * out[c];
+        let c_end = (r + width).min(size - 1);
+        for c in (r + 1)..=c_end {
+            acc -= matrix[r][c + width - r] * out[c];
         }
-        out[r] = acc / matrix[r][r];
+        out[r] = acc / matrix[r][width];
     }
     out
 }
@@ -219,6 +260,42 @@ mod tests {
             worst = worst.max((got - want).norm());
         }
         assert!(worst < 1e-6, "worst deviation {worst}");
+    }
+
+    /// Chord-length parameters follow unevenly spaced samples on a curved
+    /// carrier: the interpolant passes through every walked vertex and
+    /// tracks the circle between them (the walked-polyline fit).
+    #[test]
+    fn chord_parameters_track_uneven_samples() {
+        let radius = 65.0f64;
+        let n = 257usize;
+        let points: Vec<Vector4<f64>> = (0..n)
+            .map(|k| {
+                let frac = k as f64 / (n - 1) as f64;
+                let angle = std::f64::consts::TAU * (frac + 0.08 * (frac * 9.0).sin());
+                v4(radius * angle.cos(), radius * angle.sin(), 0.0)
+            })
+            .collect();
+        let curve = interpolate_curve_chord(&points, (0.0, 1.0)).unwrap();
+        let mut total = 0.0f64;
+        let mut lengths = Vec::with_capacity(n);
+        let mut prev = points[0];
+        for p in &points {
+            total += (p - prev).norm();
+            lengths.push(total);
+            prev = *p;
+        }
+        for (p, &length) in points.iter().zip(lengths.iter()) {
+            let got = curve.point(length / total).unwrap();
+            let miss = (got - nalgebra::Point3::new(p.x, p.y, p.z)).norm();
+            assert!(miss < 1e-9, "walked vertex missed by {miss}");
+        }
+        let mut worst = 0.0f64;
+        for k in 0..=400 {
+            let got = curve.point(k as f64 / 400.0).unwrap();
+            worst = worst.max(((got.x * got.x + got.y * got.y).sqrt() - radius).abs());
+        }
+        assert!(worst < 1e-4, "circle deviation {worst}");
     }
 
     #[test]
