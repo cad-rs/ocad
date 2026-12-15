@@ -53,6 +53,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "report" => cmd_report(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "import" => cmd_import(&args[1..]),
+        "mesh" => crate::step_mesh::run(&args[1..]),
         other => Err(format!("unknown step-corpus command {other}; {}", usage())),
     }
 }
@@ -62,7 +63,8 @@ fn usage() -> String {
      \n  fetch  [--dir DIR] [--rev REV] [--nist]\
      \n  report [--dir DIR] [--out DIR]\
      \n  diff   --old DIR --new DIR [--out FILE]\
-     \n  import [--dir DIR] [--out FILE] [--filter TEXT] [--nist]"
+     \n  import [--dir DIR] [--out FILE] [--filter TEXT] [--nist]\
+     \n  mesh   [--dir DIR] [--out FILE] [--filter TEXT] [--tolerance T] [--nist] [--write-meshes DIR]"
         .into()
 }
 
@@ -608,6 +610,48 @@ fn diff_scanned(old: &Scanned, new: &Scanned) -> PartDiff {
     d.removed_nist.sort();
     d.reader_changes.sort();
     d
+}
+
+/// One STEP file selected for a corpus run, with its truth file when present.
+pub(crate) struct CorpusPart {
+    /// Corpus-relative path (or NIST-relative path).
+    pub rel: String,
+    /// `generated`, `freeform`, `shop`, or `nist`.
+    pub kind: String,
+    /// Absolute file path.
+    pub path: PathBuf,
+    /// Truth JSON next to a generated part, when present.
+    pub truth: Option<PathBuf>,
+}
+
+/// Candidate STEP files of a corpus directory, in sorted order.
+pub(crate) fn corpus_parts(dir: &Path, with_nist: bool) -> Result<Vec<CorpusPart>, String> {
+    let scanned = scan(dir)?;
+    let corpus = dir.join("repo").join("corpus");
+    let nist_root = dir.join("nist");
+    let mut out = Vec::new();
+    if with_nist {
+        for rel in &scanned.summary.nist_files {
+            out.push(CorpusPart {
+                rel: rel.clone(),
+                kind: "nist".to_string(),
+                path: nist_root.join(rel),
+                truth: None,
+            });
+        }
+    } else {
+        for part in &scanned.summary.parts {
+            let path = corpus.join(&part.path);
+            let truth = path.with_extension("truth.json");
+            out.push(CorpusPart {
+                rel: part.path.clone(),
+                kind: part.kind.clone(),
+                path,
+                truth: truth.is_file().then_some(truth),
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn cmd_import(args: &[String]) -> Result<(), String> {

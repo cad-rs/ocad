@@ -643,6 +643,7 @@ dependencies = [
  "ocad-geomalgo",
  "ocad-math",
  "ocad-step",
+ "ocad-tess",
  "ocad-topo",
  "serde",
  "serde_json",

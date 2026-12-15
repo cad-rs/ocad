@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 
 use nalgebra::Point3;
 use ocad_brep::{Body, Curve3, EdgeGeometry, ExtrusionSurface, RevolutionSurface, Surface};
-use ocad_build::BodyBuilder;
+use ocad_build::{BodyBuilder, transformed_body};
 use ocad_geom::BSplineCurve;
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, VertexId};
@@ -753,14 +753,112 @@ impl MappedFile {
         t: &Tolerances,
     ) -> Result<Vec<Body>, BrepError> {
         let mut bodies = Vec::new();
-        for item in self.definition_shape_items(definition).unwrap_or(&[]) {
-            if self.solids.iter().any(|solid| solid.id == *item) {
-                bodies.push(solid_body(self, *item, t)?);
-            } else if self.shell_models.iter().any(|model| model.id == *item) {
-                bodies.push(shell_model_body(self, *item, t)?);
+        for item in self.connected_definition_items(definition) {
+            if self.solids.iter().any(|solid| solid.id == item) {
+                bodies.push(solid_body(self, item, t)?);
+            } else if self.shell_models.iter().any(|model| model.id == item) {
+                bodies.push(shell_model_body(self, item, t)?);
             }
         }
         Ok(bodies)
+    }
+
+    /// Builds every body of the file in world coordinates, walking the
+    /// assembly occurrence tree from its root definitions and applying each
+    /// occurrence placement on the way down. Files without assembly
+    /// products fall back to every solid and shell model in record order.
+    pub fn instantiated_bodies(&self, t: &Tolerances) -> Result<Vec<Body>, BrepError> {
+        let mut out = Vec::new();
+        if self.assembly.occurrences.is_empty() {
+            if !self.assembly.products.is_empty() {
+                let mut seen = Vec::new();
+                for product in &self.assembly.products {
+                    if seen.contains(&product.definition) {
+                        continue;
+                    }
+                    seen.push(product.definition);
+                    let local = self.definition_bodies(product.definition, t)?;
+                    out.extend(local);
+                }
+            } else {
+                for solid in &self.solids {
+                    out.push(solid_body(self, solid.id, t)?);
+                }
+                for model in &self.shell_models {
+                    out.push(shell_model_body(self, model.id, t)?);
+                }
+            }
+            return Ok(out);
+        }
+        let mut roots = Vec::new();
+        if let Some(root) = self.assembly_root() {
+            roots.push(root);
+        } else {
+            let children: Vec<u64> = self
+                .assembly
+                .occurrences
+                .iter()
+                .map(|o| o.child_definition)
+                .collect();
+            for occ in &self.assembly.occurrences {
+                if !children.contains(&occ.parent_definition)
+                    && !roots.contains(&occ.parent_definition)
+                {
+                    roots.push(occ.parent_definition);
+                }
+            }
+            roots.sort_unstable();
+        }
+        let mut stack = Vec::new();
+        for root in roots {
+            self.walk_definition(root, None, t, &mut out, &mut stack)?;
+        }
+        Ok(out)
+    }
+
+    fn walk_definition(
+        &self,
+        definition: u64,
+        transform: Option<ocad_math::Rigid3>,
+        t: &Tolerances,
+        out: &mut Vec<Body>,
+        stack: &mut Vec<u64>,
+    ) -> Result<(), BrepError> {
+        if stack.contains(&definition) {
+            return Err(BrepError::Rejected {
+                entity: "assembly",
+                reason: "cyclic occurrence hierarchy".into(),
+            });
+        }
+        stack.push(definition);
+        for body in self.definition_bodies(definition, t)? {
+            out.push(match transform {
+                Some(tr) => transformed_body(&body, &tr),
+                None => body,
+            });
+        }
+        for occurrence in self.occurrences_of(definition) {
+            let child = self.occurrence_transform(occurrence).map(|r| r.to_math());
+            let combined = compose_rigid(transform.as_ref(), child.as_ref());
+            self.walk_definition(occurrence.child_definition, combined, t, out, stack)?;
+        }
+        stack.pop();
+        Ok(())
+    }
+}
+
+fn compose_rigid(
+    outer: Option<&ocad_math::Rigid3>,
+    inner: Option<&ocad_math::Rigid3>,
+) -> Option<ocad_math::Rigid3> {
+    match (outer, inner) {
+        (None, None) => None,
+        (Some(o), None) => Some(*o),
+        (None, Some(i)) => Some(*i),
+        (Some(o), Some(i)) => Some(ocad_math::Rigid3::new(
+            o.rotation * i.rotation,
+            o.translation + o.rotation * i.translation,
+        )),
     }
 }
 

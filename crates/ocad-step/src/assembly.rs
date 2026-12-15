@@ -168,6 +168,9 @@ pub struct AssemblyModel {
     /// Shape-representation items (`SHAPE_REPRESENTATION` and subtypes),
     /// keyed by representation id — the geometry anchors for the walkers.
     pub rep_items: BTreeMap<u64, Vec<u64>>,
+    /// Simple shape-representation relationships joining two representations
+    /// (the product representation to the representation holding the solid).
+    pub rep_links: Vec<(u64, u64)>,
 }
 
 impl MappedFile {
@@ -232,13 +235,44 @@ impl MappedFile {
         self.assembly.rep_items.get(&rep).map(Vec::as_slice)
     }
 
+    pub(crate) fn connected_definition_items(&self, definition: u64) -> Vec<u64> {
+        let Some(rep) = self
+            .product_of_definition(definition)
+            .and_then(|p| p.shape_rep)
+        else {
+            return Vec::new();
+        };
+        let mut queue = vec![rep];
+        let mut seen = Vec::new();
+        let mut items = Vec::new();
+        while let Some(id) = queue.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            if let Some(list) = self.assembly.rep_items.get(&id) {
+                for &item in list {
+                    if !items.contains(&item) {
+                        items.push(item);
+                    }
+                }
+            }
+            for &(a, b) in &self.assembly.rep_links {
+                if a == id && !seen.contains(&b) {
+                    queue.push(b);
+                } else if b == id && !seen.contains(&a) {
+                    queue.push(a);
+                }
+            }
+        }
+        items
+    }
+
     /// Solid entity ids directly carried by a definition's shape
     /// representation, in item order.
     pub fn definition_solids(&self, definition: u64) -> Vec<u64> {
-        self.definition_shape_items(definition)
-            .unwrap_or(&[])
-            .iter()
-            .copied()
+        self.connected_definition_items(definition)
+            .into_iter()
             .filter(|item| self.solids.iter().any(|solid| solid.id == *item))
             .collect()
     }
@@ -246,10 +280,8 @@ impl MappedFile {
     /// Shell-model entity ids directly carried by a definition's shape
     /// representation, in item order.
     pub fn definition_shell_models(&self, definition: u64) -> Vec<u64> {
-        self.definition_shape_items(definition)
-            .unwrap_or(&[])
-            .iter()
-            .copied()
+        self.connected_definition_items(definition)
+            .into_iter()
             .filter(|item| self.shell_models.iter().any(|model| model.id == *item))
             .collect()
     }
@@ -283,11 +315,9 @@ impl MappedFile {
         }
         let mut bounds: Option<(Point3<f64>, Point3<f64>)> = None;
         if let Some(product) = self.product_of_definition(definition) {
-            if let Some(rep) = product.shape_rep {
-                if let Some(items) = self.assembly.rep_items.get(&rep) {
-                    for &item in items {
-                        self.accumulate_item_bounds(item, &mut bounds);
-                    }
+            if product.shape_rep.is_some() {
+                for item in self.connected_definition_items(definition) {
+                    self.accumulate_item_bounds(item, &mut bounds);
                 }
             }
         }
@@ -476,6 +506,13 @@ pub(crate) fn extract_assembly(
             // (definition: PDS, used_representation: rep).
             if let (Ok(pds), Ok(rep)) = (ref_id(params.first()), ref_id(params.get(1))) {
                 sdr_pairs.push((pds, rep));
+            }
+        } else if simple
+            && (entity.keyword == "shape_representation_relationship"
+                || entity.keyword == "representation_relationship")
+        {
+            if let (Ok(rep1), Ok(rep2)) = (ref_id(params.get(2)), ref_id(params.get(3))) {
+                assembly.rep_links.push((rep1, rep2));
             }
         } else if simple && entity.keyword == "next_assembly_usage_occurrence" {
             // (id, name, description, relating (parent), related (child),
