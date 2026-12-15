@@ -785,7 +785,17 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                 }
             };
             let mut params = vec![sat(geometry.range.0), sat(geometry.range.1)];
-            params.extend(edge_cuts.get(&(side, edge)).cloned().unwrap_or_default());
+            // Cut params ride the edge's declared range (the reference's
+            // split-edge construction keeps pave params in the edge
+            // range): a degenerated edge's zero range absorbs them all.
+            let (rlo, rhi) = (geometry.range.0, geometry.range.1);
+            params.extend(
+                edge_cuts
+                    .get(&(side, edge))
+                    .into_iter()
+                    .flatten()
+                    .map(|x| x.clamp(rlo, rhi)),
+            );
             params.sort_by(|x, y| x.total_cmp(y));
             dedup_params(&mut params, t);
             for pair in params.windows(2) {
@@ -1216,14 +1226,22 @@ fn trim_section(
         SectionCurve::Spline(sp) => {
             // The march sections carry chord-length domains; the window
             // is the carrier's own domain, cut at the breaks (the same
-            // interval shape as the line arm).
+            // interval shape as the line arm) plus the membership
+            // signature's bisected transitions: the march's stop points
+            // sit off the face boundary (~1e-2 in this corpus), so the
+            // boundary-pair refinement alone misses the true crossings
+            // and the membership predicate decides where the curve
+            // leaves the faces.
             let (lo, hi) = sp.domain();
             if hi <= lo {
                 return Ok(pieces);
             }
             let mut params = vec![lo];
             params.extend(cuts.iter().copied().filter(|p| *p > lo && *p < hi));
+            params.extend(membership_signature_cuts(sp, a, b, section, t));
             params.push(hi);
+            params.sort_by(|x, y| x.total_cmp(y));
+            dedup_params(&mut params, t);
             for pair in params.windows(2) {
                 let mid = (pair[0] + pair[1]) / 2.0;
                 if inside_every(mid) {
@@ -1282,6 +1300,107 @@ fn trim_section(
         }
     }
     Ok(pieces)
+}
+
+/// The membership signature's cut parameters for one spline section:
+/// a span-scaled sample scan of the bordering faces' membership along
+/// the whole carrier domain, with a bisection at every inside/outside
+/// transition refining the crossing to the linear tolerance. The trim
+/// boundary the pair-intersection fast path cannot reach (its stop
+/// points sit off the boundary) shows up here as an ordinary sign
+/// change of the predicate.
+fn membership_signature_cuts(
+    sp: &ocad_geom::BSplineCurve,
+    a: &Body,
+    b: &Body,
+    section: &SectionData,
+    t: &Tolerances,
+) -> Vec<f64> {
+    let (lo, hi) = sp.domain();
+    if hi <= lo {
+        return Vec::new();
+    }
+    let spans = sp.knots().len().saturating_sub(1);
+    let n = (spans * 16).clamp(64, 1024);
+    // The bordering faces' swept-domain machinery is query-independent;
+    // built once per face here, the signature scan's ~1e3 membership
+    // probes only pay the per-query cost.
+    let mut domains: Vec<Option<ocad_topoalgo::SweptFaceDomain>> = Vec::new();
+    for (side, face) in &section.faces {
+        let body = side.body(a, b);
+        let swept = body.face(*face).ok().and_then(|geometry| {
+            matches!(
+                geometry.surface,
+                ocad_brep::Surface::Extrusion(_) | ocad_brep::Surface::Revolution(_)
+            )
+            .then(|| ocad_topoalgo::SweptFaceDomain::new(body, *face).ok())
+            .flatten()
+        });
+        domains.push(swept);
+    }
+    let inside = |param: f64, domains: &[Option<ocad_topoalgo::SweptFaceDomain>]| -> Option<bool> {
+        let p = sp.point(param).ok()?;
+        for (i, (side, face)) in section.faces.iter().enumerate() {
+            let body = side.body(a, b);
+            let hit = match &domains[i] {
+                Some(domain) => {
+                    let (u, v) =
+                        ocad_topoalgo::surface_to_uv(&body.face(*face).ok()?.surface, p).ok()?;
+                    !matches!(
+                        domain.classify(u, v, t),
+                        Ok(ocad_topoalgo::DomainSide::Outside)
+                    )
+                }
+                None => inside_face(body, *face, p, t),
+            };
+            if !hit {
+                return Some(false);
+            }
+        }
+        Some(true)
+    };
+    let mut cuts = Vec::new();
+    let mut prev = lo;
+    let mut prev_inside = inside(lo, &domains);
+    for k in 1..=n {
+        let param = lo + (hi - lo) * k as f64 / n as f64;
+        let Some(current_inside) = inside(param, &domains) else {
+            // An unevaluable sample cannot witness a transition; restart
+            // the comparison from the next evaluable sample.
+            prev = param;
+            prev_inside = None;
+            continue;
+        };
+        if prev_inside == Some(current_inside) || prev_inside.is_none() {
+            prev = param;
+            prev_inside = Some(current_inside);
+            continue;
+        }
+        // Transition between prev (last evaluable state) and param:
+        // bisect on the membership predicate to the tolerance.
+        let mut outside = if prev_inside == Some(false) {
+            (prev, param)
+        } else {
+            (param, prev)
+        };
+        let mut mid = (outside.0 + outside.1) / 2.0;
+        while sp
+            .point(outside.1)
+            .is_ok_and(|q| sp.point(mid).is_ok_and(|m| (m - q).norm() > t.linear))
+        {
+            let inside_mid = inside(mid, &domains);
+            if inside_mid == Some(true) {
+                outside.1 = mid;
+            } else {
+                outside.0 = mid;
+            }
+            mid = (outside.0 + outside.1) / 2.0;
+        }
+        cuts.push(mid);
+        prev = param;
+        prev_inside = Some(current_inside);
+    }
+    cuts
 }
 
 fn corners_of(min: Point3<f64>, max: Point3<f64>) -> Vec<Point3<f64>> {
@@ -2372,7 +2491,21 @@ fn classify_regions(
             if pieces.is_empty() {
                 continue;
             }
-            let cycles = wire_walk(&format!("{side:?} face {face:?}"), &pieces)?;
+            let cycles = {
+                for (i, p) in pieces.iter().enumerate() {
+                    crate::trace!(
+                        "walk",
+                        "piece[{i}] idx {} ends {:?} uv ({:.4},{:.4})-({:.4},{:.4})",
+                        p.piece,
+                        p.ends,
+                        p.uv.0.0,
+                        p.uv.0.1,
+                        p.uv.1.0,
+                        p.uv.1.1
+                    );
+                }
+                wire_walk(&format!("{side:?} face {face:?}"), &pieces)?
+            };
             let mut cycles = with_areas(own, face, split, &cycles, &pieces)?;
             normalize_face_cycles(&mut cycles, t);
             crate::trace!(
@@ -2528,6 +2661,16 @@ fn face_uv_pieces(
     let mut pieces = Vec::new();
     let mut loop_ranges: Vec<(usize, usize)> = Vec::new();
     let mut assigned: BTreeMap<usize, f64> = BTreeMap::new();
+    // A full-turn revolution face's ring carries two copies of the seam
+    // meridian (one edge, two uses) plus a closed rim circle: per-vertex
+    // uv propagation would fold both copies onto one u branch and collapse
+    // the whole ring onto the seam line. The reference resolves this with
+    // per-copy pcurves; the swept faces answer the same through loop-order
+    // uv continuation: every use's uv is whole-period shifted off the
+    // previous use's end, and a full-turn piece's far end unwraps along
+    // the edge itself.
+    let revolution = matches!(surface, Surface::Revolution(_));
+    let mut cursor_u: Option<f64> = None;
     let loops = own.topo().face_loops(face).ok_or(BoolError::Missing)?;
     for uses in loops.iter() {
         let mut loop_pieces: Vec<UvPiece> = Vec::new();
@@ -2547,11 +2690,41 @@ fn face_uv_pieces(
                     to_uv_raw(split.point(piece.ends.0))?,
                     to_uv_raw(split.point(piece.ends.1))?,
                 );
-                let (from, to, uv_from, uv_to) = if use_.sense.is_forward() {
+                let (from, to, mut uv_from, mut uv_to) = if use_.sense.is_forward() {
                     (piece.ends.0, piece.ends.1, uv0, uv1)
                 } else {
                     (piece.ends.1, piece.ends.0, uv1, uv0)
                 };
+                if revolution {
+                    if let Some(cursor) = cursor_u {
+                        shift_uv_branch(&mut uv_from, cursor);
+                    }
+                    // The seam vertices' raw u carries ± whole-period noise
+                    // (the stored 3D sits at atan2's branch cut): a
+                    // non-turning piece's far end takes the branch nearest
+                    // its near end.
+                    {
+                        let mut u = uv_to.0;
+                        while u - uv_from.0 > std::f64::consts::PI {
+                            u -= std::f64::consts::TAU;
+                        }
+                        while uv_from.0 - u > std::f64::consts::PI {
+                            u += std::f64::consts::TAU;
+                        }
+                        uv_to.0 = u;
+                    }
+                    let closed_turn = piece.ends.0 == piece.ends.1
+                        && matches!(&piece.curve, Curve3::Circle(_))
+                        && piece.range.1 - piece.range.0 >= std::f64::consts::PI;
+                    if closed_turn {
+                        if let Some(far) =
+                            unwrap_uv_along(&surface, &piece.curve, piece.range, uv_from)
+                        {
+                            uv_to = far;
+                        }
+                    }
+                    cursor_u = Some(uv_to.0);
+                }
                 let dir = uv_dir_straight(uv_from, uv_to, t);
                 loop_pieces.push(UvPiece {
                     piece: index,
@@ -2583,6 +2756,19 @@ fn face_uv_pieces(
             .count()
     );
     let sections_start = pieces.len();
+    // The rings' unwrapped u window (mean endpoint), the anchor the
+    // section pieces shift into on a revolution face.
+    let ring_u_center = if revolution && sections_start > 0 {
+        let mut total = 0.0;
+        let mut count = 0usize;
+        for piece in &pieces[..sections_start] {
+            total += piece.uv.0.0 + piece.uv.1.0;
+            count += 2;
+        }
+        (count > 0).then_some(total / count as f64)
+    } else {
+        None
+    };
     for (index, piece) in split.sections.iter().enumerate() {
         if !piece
             .faces
@@ -2591,11 +2777,24 @@ fn face_uv_pieces(
         {
             continue;
         }
-        let (uv0, uv1) = (
+        let (mut uv0, mut uv1) = (
             to_uv_raw(split.point(piece.ends_v.0))?,
             to_uv_raw(split.point(piece.ends_v.1))?,
         );
         let curve = split.piece_curve(index);
+        if revolution {
+            // The near end joins the ring's unwrapped window; the far end
+            // unwraps along the section itself — a seam-crossing section
+            // keeps its true span (per-endpoint shifts would fold one of
+            // its ends onto the wrong branch).
+            if let Some(center) = ring_u_center {
+                shift_uv_branch(&mut uv0, center);
+            }
+            match unwrap_uv_along(&surface, &curve, piece.range, uv0) {
+                Some(far) => uv1 = far,
+                None => shift_uv_branch(&mut uv1, uv0.0),
+            }
+        }
         let dir = uv_dir_of_curve(&surface, &curve, piece.range, uv0, uv1, t)?;
         pieces.push(UvPiece {
             piece: index,
@@ -2632,6 +2831,45 @@ fn face_uv_pieces(
         }
     }
     Ok(pieces)
+}
+
+/// Shifts one uv pair's u by whole periods onto the branch nearest
+/// `target` (the loop-order continuation rule).
+fn shift_uv_branch(uv: &mut (f64, f64), target: f64) {
+    let turns = ((target - uv.0) / std::f64::consts::TAU).round();
+    if turns.abs() > 1.0e-9 {
+        uv.0 += turns * std::f64::consts::TAU;
+    }
+}
+
+/// The far end of one full-turn uv piece: samples the edge in raw
+/// parameter order and unwraps sample-to-sample from the near end's
+/// branch, so the end carries the turn count the edge actually traveled
+/// (the closed rim circle of a full-turn revolution ring ends one period
+/// from its start, seam samples included).
+fn unwrap_uv_along(
+    surface: &Surface,
+    curve: &Curve3,
+    range: (f64, f64),
+    uv_from: (f64, f64),
+) -> Option<(f64, f64)> {
+    const SAMPLES: usize = 32;
+    let mut last = uv_from;
+    for k in 1..=SAMPLES {
+        let step = k as f64 / SAMPLES as f64;
+        let tt = range.0 + (range.1 - range.0) * step;
+        let p = curve.point(tt).ok()?;
+        let (raw_u, v) = ocad_topoalgo::surface_to_uv(surface, p).ok()?;
+        let mut u = raw_u;
+        while u - last.0 > std::f64::consts::PI {
+            u -= std::f64::consts::TAU;
+        }
+        while last.0 - u > std::f64::consts::PI {
+            u += std::f64::consts::TAU;
+        }
+        last = (u, v);
+    }
+    Some(last)
 }
 
 /// One ring's uv winding check: arcs first (their own 3D midpoints fix

@@ -4291,3 +4291,105 @@ reader 边域饱和、swept 面域成员(整环链解绕 + 绕数法)、定向�
   的带环 swept 面臂(无线 Revolution 已有 Gauss 自然面积; 带环需
   区域积分); ③bcut 全链复用同机。
 - 件4 链(2 级闭合边、锥对闭式层)维持排序。
+
+## 62. swept 面成员链重写、成员签名裁剪与 Revolution 行走 uv (2026-12-15, intss 延续片 I29 / 布尔容量片 3)
+
+**本片定位**: bug32701 专片第二轮。实证三堵墙的根因并各落一层:
+①成员采样签名裁剪(§61.1 方案落地); ③缝分裂 swept 面的域成员链
+与行走 uv 重写; ②边域饱和的消费端补全(edge_cuts 夹边声明域)。
+bug32701 从 "wire walk stuck (chain 1 of 7)" 推进到 "截面 piece 端点
+孤立" 的新墙 — 截面端点在 march 窗口内停步、不落任何操作边, 行走
+无法经其闭合。全扫 tally 不变, bool 套件与 HEAD 逐案相同。
+
+### 62.1 参考溯源 (规则 6, 本片新增出处)
+
+- **BuilderFace 全程 2D pcurve 行走**: BOPAlgo_BuilderFace.cxx
+  (PerformLoops→WireSplitter→PerformAreas; TKBO/BOPAlgo); 行走选边
+  = 最小顺时针 2D 转角 (BOPAlgo_WireSplitter_1.cxx:584-599), 环闭合
+  判据在 2D (同拓扑顶点重访须 |Δu|,|Δv| 均在 2×UVResolution×容差
+  内, :447-465); 无 pcurve 的边被跳过 (HasCurveOnSurface, :141)。
+- **缝分裂面的两份子午线拷贝各自带 pcurve**: 缝边拆分片段经
+  BOPTools_AlgoTools3D::DoSplitSEAMOnFace (AlgoTools3D.cxx:58-232)
+  复制 pcurve 并 ±U/VPeriod 平移 — 两份拷贝的 u 分支由**存储的
+  pcurve** 区分, 非几何投影; 我们无 pcurve 管线下的对应物 = 环序
+  整周期连续性 (62.2)。
+- **极点退化边不入常规环**: PerformShapesToAvoid 保留退化边
+  (BuilderFace.cxx:200-207), WireSplitter 不建纯退化边环
+  (WireSplitter_1.cxx:437-444), IsInside 选分类点跳过退化边
+  (BuilderFace.cxx:864-868)。
+- **每面缓存 2D 多边形**: IntTools_FClass2d::Init 一次离散每环
+  (FClass2d.cxx:77+), Perform 分类查询; 周期面 (含 SurfaceOfRevolution)
+  分类窗加宽整周期 (:588-599), RecadreOnPeriodic 折回 (:666-676)。
+- **COMMON(face, solid) 维度规则**: BOPAlgo_BOP::CheckData — COMMON
+  允许任意维组合 (BOP.cxx:144-151), 结果 = face 侧的 IN 分片,
+  solid 面不出现在结果 (boolean_operations.md 780-781, Case 15);
+  分片对 solid 的分类 = BRepClass3d_SolidClassifier
+  (IntTools_Context.cxx:312-323), face 分类 = 投影 + FClass2d
+  (:594-643)。face 结果不参与体积恒等。
+
+### 62.2 域成员链重写 (③ 域侧: ocad-topoalgo/domain.rs)
+
+- **旧链两处缺陷 (实证)**: 链采样无视 `use.sense` — 两条反向边按
+  升序采样, 环变自交蝴蝶结, 绕数恒 0 → Extrusion 面 (bug32701t)
+  内部点全 Outside; 极点分支 `fresh=true; continue` 后 fresh 永不
+  复位 — pole 之后所有样本走 raw 分支 → 全周期 Revolution 面
+  (bug32701s) 环塌缩到 u=0 线, 内部点全 Outside。
+- **新链**: 逐 use 按遍历方向采样 (反向 use 降序), 每 use 整周期
+  平移与前 use 末端连续 (最近分支), 极点样本断分支传播 (pole 后
+  一样本重新锚定); 查询点按整周期折回解绕窗口再算绕数
+  (= RecadreOnPeriodic 语义)。探针验证: s0 内部 49/49 IN,
+  t0 内部 IN/外部 OUT/边界 ON 全对。
+- **SweptFaceDomain** (FClass2d Init/Perform 形状): 每面一次构建
+  (遍历序 uv 链 + 边界 3D 折线), 查询只付 world 投影 + 折线距离 +
+  绕数。成员签名扫描 (~1e3 查询) 经此缓存, bug32701 单案从 60s+
+  (超时杀) 降回 12s。point_in_domain 一次性调用内部自建。
+
+### 62.3 成员签名裁剪 (①: ocad-modeling/boolean.rs)
+
+- `membership_signature_cuts`: 沿样条截面域定点采样 (spans×16,
+  clamp 64..1024) 探测 `inside_faces`, 变号处二分到距离门出切割参数;
+  与边界断快路径 (breaks) 合并后按区间中点成员保留 — §61.1 定案
+  形状。bcommon 实测: 六条截面均全程在两面内 (march 窗口内停步),
+  签名无变号 → 每条 kept 1 (全域 piece) — 裁剪机制正确, 端点
+  问题在 march 层 (62.5)。
+- 面谓词经 SweptFaceDomain 缓存; 解析面维持 inside_face 原路。
+
+### 62.4 Revolution 行走 uv (③ 行走侧) + 边域饱和补全 (②)
+
+- `face_uv_pieces` 增 Revolution 臂: 环 piece 逐 use 顶点端点
+  (raw) + 游标整周期平移 + 非回转 piece 远端按近端分支折回
+  (缝上顶点 raw u 带 ±整周期噪声) + **闭合整圈圆片**远端沿边
+  采样解绕 (`unwrap_uv_along`: 逐样本最近分支, 缝样本含在内);
+  截面 piece 近端并入环窗口、远端沿截面解绕 (跨缝截面保真跨度)。
+  圆柱面维持原两段 seam_fix 机制不动 (全扫零回归)。
+- stage-2 边段表: edge_cuts 参数夹入**边声明 range**
+  (MakeSplitEdge 的 pave 参数语义; 退化边零程吸收全部切割,
+  消费端饱和 §61.3 的延伸)。bool 套件对照扫逐案一致。
+
+### 62.5 bug32701 新墙与下片排序
+
+现态: bcommon 卡 "wire walk stuck: node 13, chain 1 of 11" —
+六条截面 piece 的端点是 march 窗口停点 (距边界 ~0.012, §61.1),
+不在任何操作边上 → 无 edge_cuts 共享顶点, 行走无法经截面闭合。
+剩余墙排序:
+1. **march 停步规则**: 行走应跑到面的真实边界穿越处 (参考的
+   section 曲线由 pave 钉在边界; 本仓 march 停在窗口内)。方向:
+   march 层 (ocad-geomalgo/param_surface.rs) 停步条件改为
+   面成员出域, 或截面端点向边界延伸的参考机制溯源。
+2. 截面端点落边 → edge_cuts 共享 → 行走闭合 (62.4 机制已备)。
+3. classify 的 face 操作体臂 (s 无 solid): COMMON(face, solid)
+   只留 face 侧 IN 分片 (62.1 维度规则), region_kept 的
+   own=face 臂 + 体积恒等跳过 + rebuild 单面结果路径。
+4. checkprops 面积的带环 swept 面臂 (④, 未动)。
+5. bcut 全链复用同机。
+
+### 62.6 验证
+
+- 全扫 88 passed, 32 failed, 91 skipped (command=4, data=87),
+  失败集合与 sliceV 逐案一致 (temp/intss_sweep_sliceW2.log)。
+- topoalgo 36 / modeling 25 / geomalgo 84 / brep 5 lib 全绿;
+  bool 套件 4/8 失败集合与 HEAD 逐案一致 (文件级备份 + checkout
+  对照扫, temp/bool_base_w2.txt vs bool_mine_w2.txt)。
+- fmt (rustfmt --edition 2024) + clippy 两 crate all-targets
+  (`-D warnings -A missing_docs`) 通过。
+- 探针 (tests/tmp32701.rs, 已删): 面种类/环/predicate 判定 dump。

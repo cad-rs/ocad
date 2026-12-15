@@ -487,127 +487,15 @@ pub fn point_in_domain(
     // periodic u axis splits a face's ring into per-edge copies of the
     // same seam curve (both meridians of a full-turn revolution sample
     // onto u≈0 raw), so only a loop-order chain unwrapped by whole
-    // periods, anchored at the query-nearest sample, keeps the region's
-    // real extent.
+    // periods keeps the region's real extent. The per-face machinery is
+    // query-independent: built here once for one-off callers, cached by
+    // hot callers through [`SweptFaceDomain`].
     if matches!(
         geometry.surface,
         Surface::Extrusion(_) | Surface::Revolution(_)
     ) {
-        let period = match geometry.surface {
-            Surface::Revolution(_) => Some(std::f64::consts::TAU),
-            _ => None,
-        };
-        for uses in loops {
-            // Boundary proximity first (metric-honest 3D distance).
-            for use_ in &uses.uses {
-                let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
-                let dist = edge_uv_distance(
-                    &geometry.surface,
-                    &edge_geometry.curve,
-                    edge_geometry.range,
-                    u,
-                    v,
-                    t,
-                )?;
-                if dist <= t.linear {
-                    return Ok(DomainSide::OnBoundary);
-                }
-            }
-            // The loop-order uv chain; pole samples (a revolution basis
-            // touching its axis) carry the flag — their own u is
-            // undefined, so they break the period propagation instead of
-            // dragging both meridian copies onto one branch.
-            let mut chain: Vec<(f64, f64, bool)> = Vec::new();
-            for use_ in &uses.uses {
-                let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
-                for k in 0..=32 {
-                    let tt = edge_geometry.range.0
-                        + (edge_geometry.range.1 - edge_geometry.range.0) * k as f64 / 32.0;
-                    let Ok(sp) = edge_geometry.curve.point(tt) else {
-                        continue;
-                    };
-                    let (pu, pv) = surface_to_uv(&geometry.surface, sp)?;
-                    let pole = match &geometry.surface {
-                        Surface::Revolution(s) => {
-                            let d = sp - s.origin;
-                            let axial = d.dot(&s.dir);
-                            (d - s.dir * axial).norm() <= 1.0e-9 * s.v_domain().1.abs().max(1.0)
-                        }
-                        _ => false,
-                    };
-                    chain.push((pu, pv, pole));
-                }
-            }
-            if chain.is_empty() {
-                continue;
-            }
-            let anchor = chain
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    let da = (a.0 - u).abs();
-                    let db = (b.0 - u).abs();
-                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            let mut unwrapped: Vec<(f64, f64)> = Vec::with_capacity(chain.len());
-            let mut fresh = true;
-            for k in 0..chain.len() {
-                let (mut pu, pv, pole) = chain[(anchor + k) % chain.len()];
-                if pole || fresh {
-                    // A pole (or a chain start) has no branch contract:
-                    // the raw image, and the next samples inherit no
-                    // period shift from before it.
-                    fresh = true;
-                    unwrapped.push((pu, pv));
-                    continue;
-                }
-                if let Some(p) = period {
-                    if let Some(last) = unwrapped.last() {
-                        while pu - last.0 > std::f64::consts::PI {
-                            pu -= p;
-                        }
-                        while last.0 - pu > std::f64::consts::PI {
-                            pu += p;
-                        }
-                    }
-                }
-                fresh = false;
-                unwrapped.push((pu, pv));
-            }
-            // The winding number: the signed uv-angle sum around the
-            // query. The ray-parity count degenerates on these regions
-            // (a pole face's boundary passes the axis point twice, the
-            // query can sit exactly under a sampled anchor), while the
-            // angle sum only wants the chain's turn around the point.
-            let mut total = 0.0f64;
-            let mut pairs: Vec<((f64, f64), (f64, f64))> =
-                unwrapped.windows(2).map(|w| (w[0], w[1])).collect();
-            if let (Some(last), Some(first)) = (unwrapped.last(), unwrapped.first()) {
-                pairs.push((*last, *first));
-            }
-            for (pair_a, pair_b) in &pairs {
-                let (qu, qv) = *pair_a;
-                let (pu, pv) = *pair_b;
-                let a0 = ocad_math::deterministic::atan2(qv - v, qu - u);
-                let a1 = ocad_math::deterministic::atan2(pv - v, pu - u);
-                let mut d = a1 - a0;
-                while d > std::f64::consts::PI {
-                    d -= std::f64::consts::TAU;
-                }
-                while d < -std::f64::consts::PI {
-                    d += std::f64::consts::TAU;
-                }
-                total += d;
-            }
-            crossings += (total.abs() > std::f64::consts::PI) as usize;
-        }
-        return Ok(if crossings % 2 == 1 {
-            DomainSide::Inside
-        } else {
-            DomainSide::Outside
-        });
+        let domain = SweptFaceDomain::new(body, face)?;
+        return domain.classify(u, v, t);
     }
     for uses in loops {
         for use_ in &uses.uses {
@@ -639,6 +527,196 @@ pub fn point_in_domain(
         Ok(DomainSide::Inside)
     } else {
         Ok(DomainSide::Outside)
+    }
+}
+
+/// The query-independent membership machinery of one swept face, in the
+/// reference classifier's own shape: the boundary 2D discretization is
+/// built once per face and every point test runs against it. Two tables:
+/// each loop's traversal-order uv chain (per-use whole-period unwrapping,
+/// pole samples breaking the branch propagation) and each boundary edge's
+/// 3D sample polyline (the metric-honest boundary distance).
+pub struct SweptFaceDomain {
+    surface: Surface,
+    period: Option<f64>,
+    chains: Vec<Vec<(f64, f64, bool)>>,
+    boundaries: Vec<Vec<Point3<f64>>>,
+}
+
+impl SweptFaceDomain {
+    /// Builds the tables for one swept (extrusion / revolution) face.
+    pub fn new(body: &Body, face: FaceId) -> Result<Self, DomainError> {
+        let geometry = body.face(face).map_err(|_| DomainError::Missing)?;
+        let surface = geometry.surface.clone();
+        if !matches!(surface, Surface::Extrusion(_) | Surface::Revolution(_)) {
+            return Err(DomainError::Unsupported);
+        }
+        let period = match surface {
+            Surface::Revolution(_) => Some(std::f64::consts::TAU),
+            _ => None,
+        };
+        let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
+        let mut chains = Vec::with_capacity(loops.len());
+        let mut boundaries = Vec::with_capacity(loops.len());
+        for uses in loops {
+            // The loop-order uv chain, walked in each use's traversal
+            // sense (a reversed use descends its edge's range) and
+            // unwrapped per use: each use's samples take the whole-period
+            // branch nearest the previous use's end, so the two copies of
+            // a seam-split ring keep their distinct u branches and the
+            // chain closes around the face's real uv window.
+            let mut chain: Vec<(f64, f64, bool)> = Vec::new();
+            let mut polyline: Vec<Point3<f64>> = Vec::new();
+            for use_ in &uses.uses {
+                let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+                let forward = use_.sense.is_forward();
+                let mut use_chain: Vec<(f64, f64, bool)> = Vec::new();
+                const SAMPLES: usize = 32;
+                for k in 0..=SAMPLES {
+                    let step = k as f64 / SAMPLES as f64;
+                    let step = if forward { step } else { 1.0 - step };
+                    let tt = edge_geometry.range.0
+                        + (edge_geometry.range.1 - edge_geometry.range.0) * step;
+                    let Ok(sp) = edge_geometry.curve.point(tt) else {
+                        continue;
+                    };
+                    polyline.push(sp);
+                    let (pu, pv) = surface_to_uv(&surface, sp)?;
+                    let pole = match &surface {
+                        Surface::Revolution(s) => {
+                            let d = sp - s.origin;
+                            let axial = d.dot(&s.dir);
+                            (d - s.dir * axial).norm() <= 1.0e-9 * s.v_domain().1.abs().max(1.0)
+                        }
+                        _ => false,
+                    };
+                    use_chain.push((pu, pv, pole));
+                }
+                // Whole-period shift of the whole use so its first
+                // evaluable sample continues the chain (nearest branch to
+                // the previous use's end; a chain start takes the raw
+                // branch).
+                if let (Some(p), Some(last)) = (period, chain.last()) {
+                    if let Some((first_pu, _, _)) = use_chain.first() {
+                        let turns = ((last.0 - first_pu) / p).round();
+                        let shift = turns * p;
+                        if shift.abs() > 1.0e-9 {
+                            for sample in use_chain.iter_mut() {
+                                sample.0 += shift;
+                            }
+                        }
+                    }
+                }
+                chain.extend(use_chain);
+            }
+            chains.push(chain);
+            boundaries.push(polyline);
+        }
+        Ok(Self {
+            surface,
+            period,
+            chains,
+            boundaries,
+        })
+    }
+
+    /// The face's domain side at the surface point `(u, v)`.
+    pub fn classify(&self, u: f64, v: f64, t: &Tolerances) -> Result<DomainSide, DomainError> {
+        // Boundary proximity first: the metric-honest 3D distance from the
+        // query's world image to each boundary edge's sampled polyline.
+        let world = uv_to_surface_point(&self.surface, u, v)?;
+        for polyline in &self.boundaries {
+            let mut best = f64::INFINITY;
+            let mut prev: Option<Point3<f64>> = None;
+            for p in polyline {
+                best = best.min((p - world).norm());
+                if let Some(q) = prev {
+                    let ab = p - q;
+                    let s = ((world - q).dot(&ab) / ab.norm_squared().max(1.0e-30)).clamp(0.0, 1.0);
+                    best = best.min((q + ab * s - world).norm());
+                }
+                prev = Some(*p);
+            }
+            if best <= t.linear {
+                return Ok(DomainSide::OnBoundary);
+            }
+        }
+        // The winding number per loop: the signed uv-angle sum around the
+        // query. The ray-parity count degenerates on these regions (a pole
+        // face's boundary passes the axis point twice), while the angle sum
+        // only wants the chain's turn around the point.
+        let mut crossings = 0usize;
+        for chain in &self.chains {
+            let mut unwrapped: Vec<(f64, f64)> = Vec::with_capacity(chain.len());
+            let mut fresh = true;
+            for &(mut pu, pv, pole) in chain {
+                if pole {
+                    // A pole's own u is undefined (the basis touches the
+                    // axis): the raw image, and the next sample starts a
+                    // fresh branch.
+                    fresh = true;
+                    unwrapped.push((pu, pv));
+                    continue;
+                }
+                if fresh {
+                    // The first sample after a break anchors its branch;
+                    // unwrapping resumes from here.
+                    fresh = false;
+                    unwrapped.push((pu, pv));
+                    continue;
+                }
+                if let Some(p) = self.period {
+                    if let Some(last) = unwrapped.last() {
+                        while pu - last.0 > std::f64::consts::PI {
+                            pu -= p;
+                        }
+                        while last.0 - pu > std::f64::consts::PI {
+                            pu += p;
+                        }
+                    }
+                }
+                unwrapped.push((pu, pv));
+            }
+            if unwrapped.is_empty() {
+                continue;
+            }
+            // The query folds into the unwrapped ring's u window by whole
+            // periods (the reference's periodic reframe): the winding only
+            // means anything when the point and the ring live in one
+            // window.
+            let mut query_u = u;
+            if let Some(p) = self.period {
+                let u_min = unwrapped.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+                let turns = ((query_u - u_min) / p).floor();
+                query_u -= turns * p;
+            }
+            let mut total = 0.0f64;
+            let mut pairs: Vec<((f64, f64), (f64, f64))> =
+                unwrapped.windows(2).map(|w| (w[0], w[1])).collect();
+            if let (Some(last), Some(first)) = (unwrapped.last(), unwrapped.first()) {
+                pairs.push((*last, *first));
+            }
+            for (pair_a, pair_b) in &pairs {
+                let (qu, qv) = *pair_a;
+                let (pu, pv) = *pair_b;
+                let a0 = ocad_math::deterministic::atan2(qv - v, qu - query_u);
+                let a1 = ocad_math::deterministic::atan2(pv - v, pu - query_u);
+                let mut d = a1 - a0;
+                while d > std::f64::consts::PI {
+                    d -= std::f64::consts::TAU;
+                }
+                while d < -std::f64::consts::PI {
+                    d += std::f64::consts::TAU;
+                }
+                total += d;
+            }
+            crossings += (total.abs() > std::f64::consts::PI) as usize;
+        }
+        Ok(if crossings % 2 == 1 {
+            DomainSide::Inside
+        } else {
+            DomainSide::Outside
+        })
     }
 }
 
