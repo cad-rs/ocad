@@ -9,6 +9,7 @@ description = "Repository tooling driver, invoked as `cargo xtask <command>`."
 
 [dependencies]
 flate2 = "1"
+sha2 = "0.10"
 ocad-step = { path = "../crates/ocad-step" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

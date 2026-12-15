@@ -8,6 +8,10 @@
 //! - `align-props`: the corpus digit-alignment driver (measurement, not a gate).
 //! - `ssi-corpus`: fetch and inspect the external SSI corpus (read-only data).
 //! - `bool-corpus`: fetch, catalog and diff the external boolean corpus snapshots.
+//! - `step-corpus`: fetch, catalog and diff the STEP import/tessellation corpus snapshots.
+//! - `conformance`: fetch, catalog and diff the kernel-neutral conformance suite snapshots.
+//! - `bench-corpus`: fetch, catalog and diff the shared B-rep benchmark case snapshots.
+//! - `bool-bench`: fetch, catalog and diff the boolean benchmark datasets and baseline.
 //!
 //! The DRAW test tool runs standalone as its own private crate
 //! (`cargo run -p ocad-draw -- ...`), not as an xtask subcommand: it grew a
@@ -17,7 +21,11 @@
 mod align_nbshapes;
 mod align_props;
 mod audit_step;
+mod bench_corpus;
+mod bool_bench;
 mod bool_corpus;
+mod conformance;
+mod corpus_common;
 mod gen_pf_tests;
 mod probe_ext;
 mod probe_intss;
@@ -25,6 +33,7 @@ mod probe_nurbs;
 mod ref_topology;
 mod ssi_corpus;
 mod ssi_score;
+mod step_corpus;
 
 use std::collections::BTreeMap;
 use std::process::{Command, ExitCode};
@@ -275,9 +284,25 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             bool_corpus::run(&rest)
         }
+        Some("step-corpus") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            step_corpus::run(&rest)
+        }
+        Some("conformance") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            conformance::run(&rest)
+        }
+        Some("bench-corpus") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            bench_corpus::run(&rest)
+        }
+        Some("bool-bench") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            bool_bench::run(&rest)
+        }
         _ => {
             eprintln!(
-                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|ssi-corpus|bool-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
+                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|ssi-corpus|bool-corpus|step-corpus|conformance|bench-corpus|bool-bench>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
             );
             return ExitCode::from(2);
         }

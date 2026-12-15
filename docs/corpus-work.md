@@ -1,6 +1,6 @@
 # 外部语料与 SSI/布尔基准：工作规划与记录
 
-> 版本 0.2 草案 · 2026-12-15 · 状态: 讨论中
+> 版本 0.4 草案 · 2026-12-15 · 状态: 讨论中
 >
 > 依据: `docs/requirements.md` 5.6/5.7, `AGENTS.md` 规则 3/6/7, `docs/tech-selection.md` §33 (2026-12-14 的语料核对).
 > 本文档是这条工作线的规划与记录入口: 计划、xtask 口径、验收和每次实跑的结果都记在这里; 算法设计与 provenance 仍归 tech-selection.
@@ -66,6 +66,10 @@
 | W-5.0 | 布尔语料快照、目录与差分工具 | `cargo xtask bool-corpus {fetch,report,diff}`; 归一化 TSV + summary | — | 完成 (2026-12-15) |
 | W-5.1 | 布尔语料 runner/评分 | 记录导入 + 按调用运行我们的布尔并对照闭式体积; 先解析面 | W-5.0; B-rep 记录读取 (W-3 前置) | 待开始 |
 | W-5.2 | brep-bench 布尔选案 | 抓取 37 个 md 案例并映射到合成几何/真值 | W-5.1 | 待开始 |
+| W-6.0 | STEP 语料工具 | `cargo xtask step-corpus {fetch,report,diff,import}`; step-conformance + NIST 快照/目录/差分 + 我们的 STEP 导入诊断 | — | 工具完成 (2026-12-15); import 基线段已跑; 细分评分待 tess |
+| W-6.1 | 跨内核一致性套件跟踪工具 | `cargo xtask conformance {fetch,report,diff}`; 版本/内核注册表/family 目录/差分 | — | 完成 (2026-12-15); adapter 待开始 |
+| W-6.2 | brep-bench 全量目录工具 | `cargo xtask bench-corpus {fetch,report,diff}`; 612 案 frontmatter 解析/分组/差分 | — | 完成 (2026-12-15) |
+| W-6.3 | Workpiece 布尔基准数据集工具 | `cargo xtask bool-bench {fetch,report,diff,fetch-data}`; 690 数据集清单 + baseline + 下载校验 | — | 完成 (2026-12-15) |
 
 ## 5. W-1: SSI corpus 详细设计
 
@@ -365,3 +369,105 @@ $G --unit nlib.knots --goldens --goldens-dir /tmp/base
 scripts/fetch-ssi-corpus.sh
 cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 ```
+
+## 12. 其他竞品与外部权威测试语料调研 (2026-12-15)
+
+**范围与方法**: 对 `docs/competitor-survey.md` 中除 SolidCore/scx/OCCT 外的竞品与外部的公开基准, 核对仓库树、README/许可、案例/真值格式与规模; 源码只读, 未运行其 runner/评分脚本. 本地缓存/探针在 `temp/corpus-survey/` (git 忽略); 准确数字以各仓库当时 main 为准. 本轮是**语料候选与优先级调研**, 尚未接入 xtask.
+
+### 12.1 候选总表
+
+| 语料 | 规模与内容 | 真值与判定 | 许可 | 对 ocad 的工具化适配 |
+|---|---|---|---|---|
+| **brep-conformance** (Springcraft) `springcraft-ai/brep-conformance` | suite 版本 `3.0.2`; **5,169 cases**; 构造 (box/cylinder/cone/torus/slab/extrude/revolve/loft/sweep/screw) + 布尔 + 圆角倒角 + offset/shell/thicken/draft/move/delete + STEP 读写/sew + 质量/距离/截面/射线/网格/检查等; 注册 9 个内核/adapter (OCCT 8.0.2、SolidCraft 0.51.2、springrep 2.3.0、cadrs 0.2.11、cad-kernel/geomsolver 0.39.0、arris 0.14.0、anvil-brep 0.2.0、kentron 0.24.1、next.BREP 0.39.0); 可选 NIST 33 文件 | **无内核输出真值**: 闭式体积/面积/矩 + 契约条款逐点判定; 每案按 1e-7 / 1e-6 / 1e-5 / 1e-3 mm 分档; 可 `--seed` 重抽, case id 带 family 版本 | MIT OR Apache-2.0 (adapter 各自仓库; NIST 公开领域, fetch 不入库) | **最权威的跨内核一致基准**; 通过 stdin/stdout 逐行 JSON 的 adapter 协议驱动, 官方结果 JSON/HTML 可解析为目录+diff; 需私有 adapter (按 `protocol/` 的 `Kernel` 面)。现在即可 pin repo/version 跟踪, 内核操作面成熟后接 adapter |
+| **step-conformance** `dan335/step-conformance` | **27 个 STEP 部件 × 4 个容差 = 108 格**: 19 个生成部件 + `freeform_panel` (精确 truth JSON) + 7 个真实 shop 部件 (含 Fusion 无 pcurve 导出、inch/mm、NURBS、900 孔大件); `corpus/` 4.4 MB; 结果对比 OCCT/ogeom/solidcraft/truck/brepkit | 文件自带事实 (面数/顶点/包围盒/单位/装配放置) + 与真表面双向距离 ≤ 4×tol (0.0125/0.05/0.1/0.5 mm) + 60 s 超时; 生成/自由曲面有精确形状, shop 部件以 OCCT 0.001 mm 网格为参考 (已注明局限) | 代码 MIT OR Apache-2.0; `corpus/` **CC0** | **最易准备且最贴合 STEP 导入+细分**: 小、许可干净、独立真值文件齐全; xtask 可 pin+manifest+解析 truth/结果, 直接出 catalog/摘要; 后续 runner 只接我们的 STEP 导入与网格 |
+| **brep-bench** `bmander/brep-bench` | pin `fd392175` 的 tsv: **598 案 / 23 组**: swept 96、offset 63、edit 53、shell 51、tangent 51、fillet 46、chamfer 41、boolean 37、thicken 24、geometry 20、draft/scale/sweep 15 each、nurbs 13、singular 12、parts 10、primitives 8、loft/spline 7、cnc 5、feature 4、integration 3、fill 2; 574 settled; 572 带闭式 volume/area; 覆盖 17 个内核的公开榜 | 每案 markdown 的 TOML frontmatter 给闭式体积/面积 (exact 公式) 与集合描述; 无闭式者由两独立内核一致 1e-8 才 settled; 判分相对 1e-6; 结果须写 STEP 测体 | MIT OR Apache-2.0 (个别 integration 案另有 origin) | 我们已有其 tsv 元数据与布尔 37 案的目录; 扩展为通用 `bench-corpus`: 拉取全部 markdown (约 3.9 MB) + 解析 frontmatter → catalog; 后续要按文字描述写构造器, 先做解析几何/布尔子集 |
+| **NIST MBE PMI STEP** | 档案 33 个 STEP (AP203 geometry only / AP203 with PMI / AP242); zip 约 14 MB, SHA-256 `8fa78429…`; `validation.json` 记录各文件导出器自报的体积/面积 | 无独立几何真值; 用于 STEP 导入/装配/单位/PMI 互操作; 被 brep-conformance、Workpiece、geop、BRL-CAD 共用 | 美国政府作品/公开领域 (NIST 要求致谢, 无使用限制) | 小且干净; 用 manifest+sha256 拉取 (brep-conformance 的 `nist/fetch.py` 已有镜像与校验规则, 可自己写等价规格); 适合作为 STEP 导入/装配/PMI 的第一批真实文件 |
+| **Workpiece boolean benchmark** `geop-cad/Workpiece` | `bench/boolean`: **1,917 案** (README; `baseline.tsv` 1,902 行): 闭式图元/布尔 289、coincident/tangent/nearmiss/chain/random/features 329、brep-* 236、step 280、step-conformance 108、step-import 675; `datasets.tsv` 690 行约 270 MB (NIST zip、step-conformance、FreeCAD 345、KiCad 297, 全部 sha256+url) | 闭式体积/面积 1e-6; 无闭式用代数恒等式 (`|A∪B|=|A|+|B|-|A∩B|` 等); STEP 导入需有效闭合体 | 代码 MIT OR Apache-2.0; **数据许可混合**: NIST 公开领域, step-conformance CC0, FreeCAD-library CC-BY 3.0, KiCad packages3D CC-BY-SA 4.0 (带例外) | `datasets.tsv` 是现成的“manifest+sha256”模板, 可复用以拉取公共 STEP; 其 case/expected 在 Rust 源里 (`cases.rs`/`brepbench_expected.rs`), 可抽取成目录; 自有 runner 绑 Workpiece API 不可直接用; 适合做 STEP 导入压力与布尔闭式选案 |
+| **NVIDIA usd-brep TestFiles/occt_breps** | 29 个 `.brep` 文件 (120 KB 于 cadrs `tests/data/usd_brep`, 原生路径 Apache-2.0); 期望的 face/solid 数、体积/面积见 `usd_brep_files.rs` (有闭式标注, 其余手工/回归值) | 部分闭式 (box/cone/cylinder/sphere/torus), 其余为已核对回归值; 覆盖面/极/稀疏/不一致 pcurve/双圈周期面/缝 | Apache-2.0 (NVIDIA CORPORATION & AFFILIATES) | 体量小、许可好; 可 pin usd-brep 固定 commit 取子集, 直接做 B-rep 读取器与分析/查询/求交的真值; SolidCore goldens 的 `$upstream_file` 也依赖同一仓库 |
+| **MFCAD** `hducg/MFCAD` | **15,488 STEP + 15,488 `.face_truth` 标签**; 仓库约 190 MB (GitHub 盘), 展开约 1.16 GB; scx 只用其中 481 个 (37 MB) | 无几何/体积真值, 仅面级加工特征标签; 适合 STEP 解析鲁棒性与特征识别 | MIT | 体量大; 可按子集/sparse 拉取; 对内核几何验收价值低于上面几项, 但作为真实 STEP + 标签库可放后期 |
+| **FreeCAD-library / KiCad packages3D** | Workpiece 已钉版本采样: FreeCAD **345** 个 (CC-BY 3.0), KiCad **297** 个 (CC-BY-SA 4.0 带例外); 两库还有更多文件 | 仅导入/水密/网格化, 无精确几何真值 | 见左 (CC-BY/CC-BY-SA; KiCad 例外条款需逐字核对) | 真实导出器多样性强; 复用 Workpiece `datasets.tsv` 的 sha256 清单; 许可上只作外部只读数据, 署名且不随发布物分发 |
+| **cadrs 测试夹具** `netrondev/cadrs` | MIT OR Apache-2.0; `tests/data` 86 文件 11.6 MB (53 `.body` 原生二进制、31 `.brep` 含 usd-brep、1 STEP); `fixtures/` 46 `.cadrs` (7.3 MB); `scenarios/` 527 `.ron`; 50+ 内核测试含 brep-conformance 归约案与移植的 springrep 案 | 期望值嵌在 Rust 测试里 (体积/面积/面边数等); 非独立权威语料 | MIT OR Apache-2.0 | 可作为“有许可的对手夹具集”抽取成输入案例 (尤其 `.brep`/`.cadrs` 需转换); 不是第一优先级 |
+| **springrep 夹具** `springcraft-ai/springrep` | MIT OR Apache-2.0; 21 个 STEP (2.2 MB) + 87 个 Rust 测试; fixture NOTICE 说明全部由贡献者按 ISO 10303-42 实体逐条脚本生成, 无外部 CAD 文件; 含 seam/pole/退化 pcurve/触碰 void 等对抗件 | 测试断言 (几何/拓扑/质量) 与闭式; 无独立外部真值文件 | MIT OR Apache-2.0 | 小而干净的对抗 STEP 用例, 可 pin 取 `tests/fixtures/` 与对应断言做回归; 与 brep-conformance 互补 |
+| **geop 公共 STEP 语料配方** `geop-cad/geop` | `ops/geop-ops-step/scripts/fetch_corpus.sh` 拉取 NIST + OCCT/CadQuery/build123d 少量文件 + FreeCAD 每目录首个 <1.5 MB 文件, 共 **361** 个; 自报 322 有效导入 | 无真值, 只验证导入有效/失败原因归并 | geop MIT OR Apache-2.0; 数据来自 NIST/FreeCAD/CadQuery/build123d/OCCT (OCCT 文件 LGPL, 排除) | 作为“如何配公开 STEP 语料”的现成清单参考; 我们可改用 step-conformance + Workpiece manifest 取得更干净许可 |
+| **Manifold / truck** | Manifold (Apache-2.0): 47 个网格 fixture (STL/OBJ/GLB) 与测试生成场景; truck (Apache-2.0): 无静态几何语料, 测试在 Rust 内构造 | 网格流形性/布尔性质, 或 Rust 断言 | Apache-2.0 | Manifold 只与细分/网格互操作相关 (不是精确 B-rep 真值); truck 只作行为参照; 低优先级 |
+
+### 12.2 许可/范围上直接排除的
+
+- **brepkit** (AGPL-3.0-only 或商业授权): 测试夹具含 98 个 STEP, 仓库内未见独立数据许可 → 按 5.7 排除; 只读参考不取数据.
+- **popkern / kentron** (AGPL-3.0): 分别有 33 个测试 STEP 等 → 排除.
+- **SolveSpace** (GPL-3.0): `test/` 主要是 252 个 `.slvs` 约束/草图求解用例 + 界面请求用例, 与内核几何目标不同, 且许可排除.
+- **SISL / GoTools** (AGPL-3.0): 仓库只有编译示例/少量测试程序, 无独立外部语料; 排除.
+- **IRIT**: 免费仅限非商业用途 (官网许可声明); 无公开可再分发的权威语料; 排除.
+- **BRL-CAD** (整体 LGPL-2.1, 按文件部分 BSD/公开领域): `regress/` 432 个条目多为 CSG/光线/图像回归, `db/` 含模型与 NIST 文件; 需逐文件核对许可且不是精确 B-rep 真值套件; 低优先级只读参考. (NIST 文件可单独按公开领域使用.)
+- **ABC 数据集、CADEvolve/Parasolid 参考、STEP Tools 样本**: 已在 `requirements.md` 5.6/5.2 标明暂不可用/搁置; 本轮不改变结论.
+- **OCCT DRAW 套件 + a-betenev 数据集**: 已是需求 4.13 的既定基础套件 (脚本 LGPL/数据集无明确许可, 只外部运行); 不在本轮新增候选中.
+
+### 12.3 建议的准备顺序 (与 bool-corpus 同形: pin → fetch/verify → catalog/report → diff)
+
+1. **先做 step-conformance (+ NIST PMI)**: 许可最干净 (CC0/公开领域), 体量最小, truth.json 直接可判; 直接服务 WP0.4/WP1 的 STEP 导入、细分与装配; 一个 `cargo xtask step-corpus` 即可覆盖 fetch/verify/catalog/diff, runner 接现有 `ocad-step` + `ocad-tess`.
+2. **并行跟踪 brep-conformance**: 作为最终跨内核验收的主基准; 先 pin suite commit/version + `kernels.json` + 生成 case 目录/报告结构, 后续在私有工具里实现 JSON-line adapter; 不把 suite/数据复制进发布物.
+3. **扩展 `brep-bench` 语料工具**: 现有布尔目录已覆盖 37/598; 补齐 598 案 frontmatter 解析与分组目录, 作为解析几何/布尔/偏移/圆角各阶段按组选案与公开成绩对照.
+4. **按里程碑取用**: Workpiece 的 `datasets.tsv` (STEP 导入压力、许可已标), usd-brep `occt_breps` (B-rep 读取/查询), springrep fixtures (对抗 STEP), MFCAD 子集 (解析鲁棒性/特征标签); FreeCAD/KiCad 只作外部只读压力.
+5. **排除项不投入**: AGPL/GPL/非商业项目的数据不纳入工具链; 需要其机制时只按现有规则读文档/论文.
+
+**发现**: brep-conformance 的注册表与 brep-bench 的 runner 还列出一批未进入 `docs/competitor-survey.md` 基线名录的内核 (anvil-brep/anvilcad、arris、geomsolver(名为 cad-kernel)、kentron、next.BREP、ogeom、Aetheris 等); 后续可补名录, 但它们的测试数据多数未独立公开或许可更杂, 先以两个基准 (brep-conformance、brep-bench) 的公共协议与成绩为参照.
+
+
+## 13. 外部语料工具链: step-corpus / conformance / bench-corpus (2026-12-15)
+
+**落地范围**: 按 §12.3 的顺序先做了三套上游快照工具 (只读数据, 不执行上游 runner/脚本):
+
+| 命令 | 默认目录 | 上游与当前 pin (2026-12-15) | 输出 |
+|---|---|---|---|
+| `cargo xtask step-corpus {fetch,report,diff,import}` | `temp/corpus/step/` | `dan335/step-conformance` @ `3f6d18bc32aa636210e1fd6b1081dfe1ebe3e869`; 可选 NIST 档案 (SHA-256 `8fa78429e6d8d9b0d7681d223b6aa9ec98c3772185c55b1a0e3679b21c181911`) | `report/{summary.json,parts.tsv,nist_files.tsv}` |
+| `cargo xtask conformance {fetch,report,diff}` | `temp/corpus/conformance/` | `springcraft-ai/brep-conformance` @ `0c56dd4ee6cf23b417f9788f2c275a0fb65a8067` | `report/{summary.json,kernels.tsv,families.tsv}` |
+| `cargo xtask bench-corpus {fetch,report,diff}` | `temp/corpus/bench/` | `bmander/brep-bench` @ `9ea876141a21d450d3aa15a82e8f1dbaf7657fb8` | `report/{summary.json,cases.tsv}` |
+| `cargo xtask bool-bench {fetch,report,diff,fetch-data}` | `temp/corpus/boolbench/` | `geop-cad/Workpiece` @ `50d6dd01f3382ec3c794f80d285311369a7e6e35` | `report/{summary.json,datasets.tsv,baseline_cases.tsv}`; 下载数据在 `data/` |
+
+共同约定 (与 `bool-corpus`、`ssi-corpus` 一致):
+
+- 数据只在 `temp/corpus/` (git 忽略), 不入库、不进发布物; 上游脚本 (如 `generate/`, `adapters/`, `run.sh`, `nist/fetch.py`) 只随快照保存作 provenance, **不执行**.
+- `fetch` 使用稀疏、blobless git checkout, 核对已有 checkout 的 origin 与工作树干净, 校验 HEAD 等于解析后的 commit, 把完整 commit 写进 `snapshot.json`; `report` 再核对 HEAD 与 `snapshot.json` 一致.
+- 更新流程 (每次上游变化):
+  1. 保留旧快照: `cp -R temp/corpus/<name> temp/corpus/<name>-prev` (或先 `report` 存档); step 的 NIST 档案也可直接复用/重下 (校验 sha).
+  2. `fetch --rev main` (或指定新 commit); step 需要 NIST 时加 `--nist` (依赖本机 `curl` 与 `unzip`, 下载后按 sha 校验并解出 33 个 `.stp`).
+  3. `report` 看最新计数/目录; `diff --old <prev> --new <current> --out FILE` 看增删/字段/版本/注册表/reader 变化.
+- 不默认进 `cargo xtask ci` (需要网络与外部数据); 手动或后续夜间任务执行.
+
+### 13.1 step-corpus (STEP 导入/细分语料 + NIST)
+
+- 当前快照: `parts_total=27` (`generated=19`, `freeform=1`, `shop=7`), `with_truth=20` (19 生成 + freeform 真值 `truth.json`), 总 3,847,898 bytes; `results/RESULTS.md` 识别出 7 个读者 (`brepkit, ogeom, opencascade, solidcraft, solidcraft-cadmpeg, truck, truck-master`); NIST 33 个 STEP 文件 (SHA-256 如上).
+- `parts.tsv` 每行: 路径、类型 (`generated/freeform/shop`)、字节数、sha256、是否有 truth、`truth_path`、`truth_sha256`、`truth_solids`、`truth_keys`; `nist_files.tsv` 列出 33 个相对路径.
+- `truth.json` 结构: 生成件为 `solids[]` (原点/轴/母线轮廓等), freeform 为 `freeform`/`solids`; 评分时按上游规则: 文件事实 + 与真表面双向距离 ≤ 4×tol (0.0125/0.05/0.1/0.5 mm), shop 部件以 OCCT 0.001 mm 网格为参考 (局限已在 §12 记录).
+- 用途: 直接作为 W-6.0 runner 的输入清单: 先接我们已有的 `ocad-step` 导入与 `ocad-tess` 细分, 生成与上游 `OUT/<stem>.bin` 兼容的网格/误差表, 再与 `RESULTS.md`/truth 对比; `diff` 跟进上游新增部件/truth/读者.
+- **import 诊断 (`step-corpus import`, 2026-12-15 初测)**: 用现有 `ocad-step` 的 `Driver`/`GeometryMapper`/`solid_body` 对 27 部件跑解析/映射/建体, 写 `report/import.tsv`:
+  - 结果: parsed **27/27**, mapped **27/27**, `solid_body` 成功 13 个 solid, 失败 17 个 (总 solid 视部件 0..5 个); 主要失败原因: (a) `face domain machinery does not support this surface/edge kind` (cone_point/cylinder_nurbs/dome/dome_nurbs/grooved_shaft/torus_ring*/lego/rail_guide 等), (b) `edge range ... is outside the curve domain` (door_handle_guide/freeform_panel/hinge_jig/sled_base), (c) `record loop is missing` (cone_point_vertex); `bowl_01.step` 映射 0 个 `MANIFOLD_SOLID_BREP` (仅 shell/曲面模型, 待确认 STEP 实体类型); 这些是当前 STEP→B-rep 桥 (WP1.6 最小子集) 的真实缺口, 不是评分 (上游评分还要求网格化). 后续修复优先看 face domain (曲面/边类型支持) 与 pcurve/curve range 投影, 再补 tess 后跑官方 108 格.
+
+### 13.2 conformance (跨内核一致性套件跟踪)
+
+- 当前快照: `suite=3.0.2`, `contract=3.0.2`, `protocol=2.0.1`, `results_format=1`; `family_blocks=433`, `family_cases=5050`, `extra_cases=86` (TRANSFORMS 40 + STRETCHES 30 + TRANSFORM_LIMITS 16), `base_cases=5136`, `nist_cases=33`, `cases_with_nist=5169` (与官方站点 5,169 一致); 注册内核 9 个; NIST `validation.json` 33 个文件中 15 个带自报 volume/area.
+- `kernels.tsv`: 内核/版本/许可/源仓库/adapter 仓库与 commit; `families.tsv`: family 名/kind (family/feature/numbered)/version/count; `summary.json` 含完整 family 列表与 NIST 文件清单.
+- 用途: 这是最终验收面的跟踪器, **不是当前 runner**: 上游通过 JSON-line adapter 驱动 (协议版本写在 `protocol/Cargo.toml`); 待核心建模面具备后写私有 adapter (规则 5.7/6: 不把 suite 代码/数据复制进发布物), 并按 `--family` 选择先跑解析几何/布尔/STEP 子集; `diff` 负责监测 suite/协议/内核注册表/family 计数变化.
+
+### 13.3 bench-corpus (brep-bench 全量目录)
+
+- 当前快照: 612 案 (23 类); `settled=595`, `unsettled=17`; 595 案带 volume/area, 7 案带 centroid/inertia; 总 1,028,770 bytes; 分类: swept 98, offset 64, edit 53, shell 51, tangent 51, fillet 49, chamfer 43, boolean 38, thicken 24, geometry 20, draft/scale/sweep 15, nurbs 13, singular 12, parts/primitives 10/8, loft/spline 7, cnc 5, feature 4, fill 2, integration 8 等.
+- `cases.tsv`: id/category/settled/tags/volume/volume_exact/area/area_exact/centroid/inertia/tolerance/origin/title/bytes/sha256; 所有值从各案 Markdown frontmatter 解析, 不依赖任何内核输出.
+- 实测 `diff` (pin `fd392175` → `9ea87614`): 597 → 612 案 (settled 573 → 595), added 15 (含 `boolean/diamond-plug-square-bore`、`integration/nist-ctc-01..05` 等), changed 11 (多为 `settled` 从未定变已定并给出闭式), 分类计数变化 boolean 37→38 等. 这验证了上游更新可被自动捕获.
+- 用途: 现有 `bool-corpus` 的布尔 37/598 元数据只是 scx 快照; 后续按 `cases.tsv` 的 `category`/`settled`/`volume` 选案, 先驱动闭式解析几何/布尔, 再扩展构造器; 不把上游 markdown 当可执行脚本.
+
+### 13.4 bool-bench (Workpiece 布尔基准与公共 STEP 数据集)
+
+- 当前快照: `datasets.tsv` 690 条 (sets: freecad 24, freecad-more 321, kicad 13, kicad-more 284, nist 1, step-conformance 47), 全部 sha256 合法; `baseline.tsv` 1,902 案, 结果 `pass=1881, refused=18, wrong=3`, 按 case 顶层分组 31 组.
+- `report/{summary.json,datasets.tsv,baseline_cases.tsv}`: datasets 含 set/file/sha256/url; baseline 含 case/grade; summary 含 sets/hosts/分组统计.
+- `fetch-data [--set SET]... [--out DIR]`: 按 manifest 用 `curl` 下载到 `temp/corpus/boolbench/data/<set>/<file>`, 已存在且 sha 匹配则跳过, 下载后逐文件校验 sha256, `.zip` 自动 `unzip`; 实测 `--set step-conformance` 47 文件 4.3 MB 全部校验通过. 许可提醒: NIST 公开领域/需致谢, step-conformance CC0, FreeCAD CC-BY 3.0, KiCad CC-BY-SA 4.0 (带例外); 只作外部只读数据.
+- `diff` 比较数据集条目的增删/sha/url 变化与 baseline case 的增删/grade 变化; 上游更新时直接捕获.
+
+### 13.5 快速决策提示
+
+- **要推进 STEP 导入/细分**: 用 `step-corpus`, 先 `fetch --nist` + `report`; `parts.tsv` 的 27 部件与 truth 文件是现成验收表; 必要时 `diff` 看上游变化.
+- **要判断"离主流内核还差多少"**: 用 `conformance`; 先跟踪版本/注册表/family 目录; 写 adapter 后以 `--family` 跑子集, 不一次全绿.
+- **要挑建模操作的真值与回归案**: 用 `bench-corpus`; 以 `cases.tsv` 过滤 `settled=true` 且有闭式的类别; 配合 `bool-corpus` 的解析面真值子集 (200 条 tracked + 11 条 untracked) 先用小集.
+- **要拉公共 STEP 做导入/布尔压力**: 用 `bool-bench`; 先 `fetch-data --set step-conformance --set nist` 或 `--set freecad --set kicad` (注意许可/体积), baseline 与数据集变化用 `diff` 看.
+- **许可边界**: 只读上游公开数据; AGPL/GPL/非商业项目 (brepkit/popkern/kentron/SolveSpace/SISL/GoTools/IRIT 等) 不接入; NIST 公开领域需致谢; FreeCAD/KiCad 后续按各自 CC-BY/CC-BY-SA 条款另行处理.
+- **下一步工作项**: W-6.0 runner (我们的 STEP+细分跑 step-corpus 并出评分表), W-6.1 私有 adapter 骨架 + 报告解析, W-6.2 按 category 的构造器/真值驱动; 均先不阻塞当前内核切片, 等相应能力落地后按 §13.5 顺序推进.
