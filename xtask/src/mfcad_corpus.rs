@@ -170,7 +170,7 @@ fn scan(dir: &Path) -> Result<Scanned, String> {
     let mut step_by_group = BTreeMap::new();
     for e in &entries {
         if e.path.starts_with("dataset/step/") && e.path.to_ascii_lowercase().ends_with(".step") {
-            let group = e.path.split('/').take(3).collect::<Vec<_>>().join("/");
+            let group = e.path.split('/').take(2).collect::<Vec<_>>().join("/");
             *step_by_group.entry(group).or_default() += 1;
         }
     }
