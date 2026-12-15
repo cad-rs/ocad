@@ -767,31 +767,38 @@ pub(crate) fn uv_on(surface: &Surface, p: nalgebra::Point3<f64>) -> Option<(f64,
                 }
             }
             let (mut u, mut v) = best.1;
-            for _ in 0..16 {
+            for _ in 0..24 {
                 let (Ok(q), Ok(su), Ok(sv)) =
                     (s.point(u, v), s.u_derivative(u, v), s.v_derivative(u, v))
                 else {
                     return None;
                 };
                 let r = q - p;
-                if r.norm() < 1.0e-12 {
+                if r.norm() < 1.0e-13 * (1.0 + p.coords.norm()) {
                     break;
                 }
                 let a11 = su.dot(&su);
                 let a12 = su.dot(&sv);
                 let a22 = sv.dot(&sv);
                 let det = a11 * a22 - a12 * a12;
-                if det.abs() < 1.0e-30 {
+                let (du, dv) = if det.abs() > 1.0e-30 {
+                    let b1 = -r.dot(&su);
+                    let b2 = -r.dot(&sv);
+                    ((b1 * a22 - b2 * a12) / det, (b2 * a11 - b1 * a12) / det)
+                } else if a11 >= a22 && a11 > 1.0e-30 {
+                    (-r.dot(&su) / a11, 0.0)
+                } else if a22 > 1.0e-30 {
+                    (0.0, -r.dot(&sv) / a22)
+                } else {
                     break;
-                }
-                let b1 = -r.dot(&su);
-                let b2 = -r.dot(&sv);
-                let du = (b1 * a22 - b2 * a12) / det;
-                let dv = (b2 * a11 - b1 * a12) / det;
-                u += du;
-                v += dv;
+                };
+                u = (u + du).clamp(u0, u1);
+                v = (v + dv).clamp(v0, v1);
             }
-            if (u0..=u1).contains(&u) && (v0..=v1).contains(&v) {
+            let Ok(q) = s.point(u, v) else {
+                return None;
+            };
+            if (q - p).norm() <= 1.0e-6 * (1.0 + p.coords.norm()) {
                 Some((u, v))
             } else {
                 None

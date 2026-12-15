@@ -1506,6 +1506,107 @@ fn refine_start(joint: &Joint<'_>, x: &mut [f64; 4], tol: f64) -> bool {
 /// level set leaves the carrier there), so it never joins — two arcs
 /// meeting only through a geometric domain wrap stay separate pieces,
 /// exactly like the reference's separate boundary-terminated lines.
+fn point_segment_distance(p: Point3<f64>, a: Point3<f64>, b: Point3<f64>) -> f64 {
+    let ab = b - a;
+    let denom = ab.norm_squared();
+    if denom <= 1.0e-300 {
+        return (p - a).norm();
+    }
+    let t = ((p - a).dot(&ab) / denom).clamp(0.0, 1.0);
+    (p - (a + ab * t)).norm()
+}
+
+fn point_polyline_distance(p: Point3<f64>, poly: &[Point3<f64>]) -> f64 {
+    let mut best = f64::INFINITY;
+    for seg in poly.windows(2) {
+        best = best.min(point_segment_distance(p, seg[0], seg[1]));
+    }
+    best
+}
+
+fn polyline_length(poly: &[Point3<f64>]) -> f64 {
+    poly.windows(2).map(|seg| (seg[1] - seg[0]).norm()).sum()
+}
+
+fn boundary_sides(ps: &dyn ParamSurface, win: &Window) -> Vec<Vec<Point3<f64>>> {
+    let ((u0, u1), (v0, v1)) = *win;
+    const SAMPLES: usize = 129;
+    let mut sides = Vec::new();
+    let mut sample = |a: [f64; 2], b: [f64; 2]| {
+        let pts: Vec<Point3<f64>> = (0..=SAMPLES)
+            .filter_map(|k| {
+                let t = k as f64 / SAMPLES as f64;
+                ps.point(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+                    .ok()
+            })
+            .collect();
+        if pts.len() == SAMPLES + 1 {
+            sides.push(pts);
+        }
+    };
+    if u0.is_finite() && v0.is_finite() && v1.is_finite() && u0 != u1 {
+        sample([u0, v0], [u0, v1]);
+    }
+    if u1.is_finite() && v0.is_finite() && v1.is_finite() && u0 != u1 {
+        sample([u1, v0], [u1, v1]);
+    }
+    if v0.is_finite() && u0.is_finite() && u1.is_finite() && v0 != v1 {
+        sample([u0, v0], [u1, v0]);
+    }
+    if v1.is_finite() && u0.is_finite() && u1.is_finite() && v0 != v1 {
+        sample([u0, v1], [u1, v1]);
+    }
+    sides
+}
+
+/// A pair of parametric carriers whose intersection has no interior
+/// crossing (two patches meeting along a shared boundary) yields the
+/// 3D-coincident boundary curve: sample each natural window side and
+/// match whole sides whose every sample lies on the other side's polyline.
+fn coincident_boundary_curves(
+    a: &dyn ParamSurface,
+    b: &dyn ParamSurface,
+    win_a: &Window,
+    win_b: &Window,
+    extent: f64,
+) -> Vec<crate::surface_surface::SectionCurve> {
+    let tol = 1.0e-6 * extent.max(1.0);
+    let sides_a = boundary_sides(a, win_a);
+    let sides_b = boundary_sides(b, win_b);
+    let side_matches = |p: &[Point3<f64>], q: &[Point3<f64>]| -> bool {
+        polyline_length(p) > tol
+            && polyline_length(q) > tol
+            && p.iter().all(|pt| point_polyline_distance(*pt, q) <= tol)
+    };
+    let mut found: Vec<Vec<Point3<f64>>> = Vec::new();
+    let poly_close = |p: &[Point3<f64>], q: &[Point3<f64>]| -> bool {
+        let stride = (p.len() / 16).max(1);
+        p.iter()
+            .step_by(stride)
+            .all(|pt| point_polyline_distance(*pt, q) <= tol * 4.0)
+    };
+    for p in &sides_a {
+        if sides_b.iter().any(|q| side_matches(p, q)) {
+            let duplicate = found.iter().any(|f| poly_close(p, f) || poly_close(f, p));
+            if !duplicate {
+                found.push(p.clone());
+            }
+        }
+    }
+    for q in &sides_b {
+        if sides_a.iter().any(|p| side_matches(q, p)) {
+            let duplicate = found.iter().any(|f| poly_close(q, f) || poly_close(f, q));
+            if !duplicate {
+                found.push(q.clone());
+            }
+        }
+    }
+    found
+        .iter()
+        .filter_map(|points| polyline_to_spline(points))
+        .collect()
+}
+
 /// One produced walked piece before the spline filter.
 struct WalkSegment {
     points: Vec<Point3<f64>>,
@@ -2022,7 +2123,11 @@ fn march_param_pair_impl(
         }
     }
     if seeds.is_empty() {
-        return Ok(SurfacePairResult::Empty);
+        let curves = coincident_boundary_curves(a, b, &win_a, &win_b, extent);
+        if curves.is_empty() {
+            return Ok(SurfacePairResult::Empty);
+        }
+        return Ok(SurfacePairResult::Curves(curves));
     }
 
     // -- Walk. The per-parameter step budgets evolve under the deflection
@@ -2768,6 +2873,12 @@ fn march_param_pair_impl(
         }
     }
 
+    if lines.is_empty() {
+        let curves = coincident_boundary_curves(a, b, &win_a, &win_b, extent);
+        if !curves.is_empty() {
+            return Ok(SurfacePairResult::Curves(curves));
+        }
+    }
     stitch(&mut lines, &mut ends, extent * 5.0e-4);
     Ok(finish(lines))
 }

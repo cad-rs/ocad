@@ -3296,3 +3296,53 @@ temp/intss-truth/bug333.json (14 条弧长度)。
 **验证**: ocad-geomalgo 81 + ocad-draw lib 134 全绿；本片 crate clippy
 通过。共享工作树其他会话文件未触碰。
 
+
+## 49. 共享边界退化面求交补片与样条曲面逆参数修复 (2026-12-15, intss 延续片 I16)
+
+**本片定位**: 处理相邻面/共享边界造成的 4D 网格无种子问题 (bug25890)，
+并把 `uv_on` 的 Spline 逆参数边界奇点修正；bug25890 几何已对齐参考
+(单曲线长度 5.03636174 vs 参考 5.03636174)，但参考 `-2d` 报告容差
+1.536e-7 (默认近似/pcurve 噪声) 而实际 1.87e-11，按 §44 口径归入
+参考容差噪声钉，不伪造容差；全扫 tally 保持
+**78 passed, 29 failed, 104 skipped (command=17, data=87)**，无回归。
+
+**参考出处 (出处只记本节)**:
+- `GeometryTest_CurveCommands.cxx` `intersection` 使用 `GeomInt_IntSS`
+  (L1582+, L1622-1628)；曲面共享自然边界且法向不连续/无内部穿越时，
+  参考解析/边界算法仍返回该公共边界曲线 (bug25890 单曲线长度
+  5.03636；probe temp/intss-truth/bug25890.json)。
+- 参考 `bopcurves` 的 `-2d` 容差报告含 3D-vs-pcurve 近似分量 (§44)，
+  对精确公共边界样条 ocad 实测残差 1.87e-11，远小于参考 1.536e-7。
+
+**落地**:
+- `param_surface.rs`: 新增 `point_segment_distance` /
+  `point_polyline_distance` / `polyline_length` / `boundary_sides` /
+  `coincident_boundary_curves`: 在 4D mesh 无种子 (或走线为空) 时，对
+  两个 ParamSurface 的有限窗口四条边各取 129 采样点，整边互测点到
+  对侧折线距离 (容差 1e-6·extent)，匹配的整条自然边界转为 chord 参数
+  `SectionCurve::Spline` (去重时兼容反向同一曲线)。修复 bug25890 由
+  build_mesh 三角共享边无严格符号穿越导致的无结果。
+- `intersect.rs` `uv_on` Spline 分支:
+  * 网格种子改为在求解循环内对 u/v 做 domain clamp，避免边界点投影
+    收敛到 -1e-17 出域而返回 None (此前 clip 把 5.036 长曲线切成 11 片
+    并让 residual 检查失准)；
+  * 迭代次数 16→24、收敛阈 1e-13 相对、最终校验点到曲面距离
+    ≤1e-6(1+|p|) 才返回；(u=0 退化边 Sv=0 导致 2x2 正规方程 det=0 时，
+    退化为沿较大导数分量的 1D Gauss-Newton 步，使角点附近仍可反演。
+  修复后 `bopcurves f1 f2 -2d` 单曲线、长度 5.03636174、残差 1.87e-11。
+- `probe-intss` 增 bug25890 chain specimen (共 37)，采集
+  temp/intss-truth/bug25890.json。
+
+**其余结果案诊断**:
+- bug25952_1/2 的公共/极小交线 (参考长度 .00068655 闭合小环，位于
+  surface1 角点 u=1,v=0 附近，参考完整 s1×s2 的 `intersect` 返回空，
+  trimv s2 [0.2499994,1] 后才出 1 条，bopcurves faces 出 1 条)；它是
+  角点附近近切触小环，非自然边界整边重合，boundary fallback 不命中，
+  需局部角点/近切触自适应种子 (后续片)。
+- 剩余 29 失败: 容差噪声 26 (原 25 + bug25890)、bug25952_1/2 2、
+  bug32701 1。census 17 未动。
+
+**验证**: ocad-draw lib 134、ocad-geomalgo 81 全绿；本片 crate
+all-targets clippy 通过；全扫 78/29/104 (command=17,data=87)。
+共享工作树其他会话文件未触碰。
+
