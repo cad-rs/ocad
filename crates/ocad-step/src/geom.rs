@@ -25,6 +25,11 @@
 //! flat reference records only; the B-rep model belongs to ocad-brep and is
 //! not built here.
 //!
+//! File units are resolved before geometry mapping: length values are
+//! converted to millimetres and plane angles to radians according to the
+//! representation context, and the stated distance uncertainty is exposed in
+//! millimetres on [`MappedFile`].
+//!
 //! The mapper never fails on content: an entity that cannot be mapped is
 //! counted under [`MappedFile::unsupported`] with a reason in
 //! [`MappedFile::skip_reasons`] and resolution continues, so audits on real
@@ -41,6 +46,7 @@ use ocad_geom::{
 use crate::assembly::AssemblyModel;
 use crate::error::StepError;
 use crate::parser::{Entity, EntitySink, Param};
+use crate::units::FileUnits;
 
 /// A mapped cartesian point (2D inside pcurve definitions, 3D otherwise).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -413,6 +419,12 @@ pub struct MappedFile {
     pub loops: Vec<LoopRecord>,
     /// `VERTEX_LOOP` records.
     pub vertex_loops: Vec<VertexLoopRecord>,
+    /// Length and plane-angle factors the geometry values were converted
+    /// with (target units: millimetres and radians).
+    pub units: FileUnits,
+    /// Largest distance uncertainty stated by the file, converted to
+    /// millimetres, when present.
+    pub uncertainty_mm: Option<f64>,
     /// Assembly facts (products, occurrences, placements), extracted at
     /// finalize; see [`crate::assembly`].
     pub assembly: AssemblyModel,
@@ -491,6 +503,8 @@ pub struct GeometryMapper {
     failed: BTreeSet<u64>,
     /// Reference-cycle detection during resolution.
     in_progress: BTreeSet<u64>,
+    /// File unit factors resolved before geometry mapping.
+    units: FileUnits,
 }
 
 impl GeometryMapper {
@@ -501,6 +515,10 @@ impl GeometryMapper {
     /// Resolves every instance in id order and records topology structure.
     /// Content problems are counted, never fatal.
     pub fn finalize(mut self) -> Result<MappedFile, StepError> {
+        let extracted = crate::units::extract(&self.instances);
+        self.units = extracted.units;
+        self.file.units = extracted.units;
+        self.file.uncertainty_mm = extracted.uncertainty_mm;
         let ids: Vec<u64> = self.instances.keys().copied().collect();
         for id in ids {
             let _ = self.resolve(id)?;
@@ -650,12 +668,17 @@ impl GeometryMapper {
     fn map_point(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let coords = list(params.get(1))?;
         let point = match coords.len() {
+            // 2D points are pcurve parameters, not lengths (the reference
+            // leaves them in the surface's own parameter space).
             2 => MappedPoint::P2(Point2::new(num(&coords[0])?, num(&coords[1])?)),
-            3 => MappedPoint::P3(Point3::new(
-                num(&coords[0])?,
-                num(&coords[1])?,
-                num(&coords[2])?,
-            )),
+            3 => {
+                let f = self.units.length_to_mm;
+                MappedPoint::P3(Point3::new(
+                    num(&coords[0])? * f,
+                    num(&coords[1])? * f,
+                    num(&coords[2])? * f,
+                ))
+            }
             _ => return Err(Skip::Bad("point with unsupported dimension")),
         };
         self.built.insert(id, Built::Point(point));
@@ -693,6 +716,7 @@ impl GeometryMapper {
         if !magnitude.is_finite() || magnitude < 0.0 {
             return Err(Skip::Bad("negative vector magnitude"));
         }
+        let magnitude = magnitude * self.units.length_to_mm;
         let direction = match self.resolved_direction(orientation)? {
             Some(d) => d,
             None => return Err(Skip::UnsupportedGeometry),
@@ -763,7 +787,7 @@ impl GeometryMapper {
 
     fn map_circle(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let position = ref_id(params.get(1))?;
-        let radius = arg_num(params, 2)?;
+        let radius = arg_num(params, 2)? * self.units.length_to_mm;
         let frame = self.frame_of(position)?;
         let circle = Circle3::try_new(frame.origin, frame.x, frame.y, radius)
             .map_err(|_| Skip::Bad("circle did not validate"))?;
@@ -784,7 +808,7 @@ impl GeometryMapper {
 
     fn map_cylinder(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let position = ref_id(params.get(1))?;
-        let radius = arg_num(params, 2)?;
+        let radius = arg_num(params, 2)? * self.units.length_to_mm;
         let frame = self.frame_of(position)?;
         let cylinder = Cylinder::try_new(frame.origin, frame.z, frame.x, frame.y, radius)
             .map_err(|_| Skip::Bad("cylinder did not validate"))?;
@@ -795,13 +819,16 @@ impl GeometryMapper {
 
     fn map_cone(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let position = ref_id(params.get(1))?;
-        let radius = arg_num(params, 2)?;
-        let semi_angle = arg_num(params, 3)?;
+        let radius = arg_num(params, 2)? * self.units.length_to_mm;
+        let raw_semi_angle = arg_num(params, 3)?;
+        if !raw_semi_angle.is_finite() {
+            return Err(Skip::Bad("cone semi angle is not finite"));
+        }
         let frame = self.frame_of(position)?;
         // The comparison implementation clamps near-zero and negative file
         // angles to its angular precision (the degraded near-cylinder IS the
         // OCCT reader output); the upper bound stays strict.
-        let semi_angle = semi_angle.max(1e-12);
+        let semi_angle = (raw_semi_angle * self.units.angle_to_rad).max(1e-12);
         if !(semi_angle > 0.0 && semi_angle < std::f64::consts::FRAC_PI_2) {
             return Err(Skip::Bad("cone semi angle outside (0, pi/2)"));
         }
@@ -817,7 +844,7 @@ impl GeometryMapper {
 
     fn map_sphere(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let position = ref_id(params.get(1))?;
-        let radius = arg_num(params, 2)?;
+        let radius = arg_num(params, 2)? * self.units.length_to_mm;
         let frame = self.frame_of(position)?;
         let sphere = Sphere::try_new(frame.origin, frame.x, frame.y, frame.z, radius)
             .map_err(|_| Skip::Bad("sphere did not validate"))?;
@@ -828,8 +855,8 @@ impl GeometryMapper {
 
     fn map_torus(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let position = ref_id(params.get(1))?;
-        let major = arg_num(params, 2)?;
-        let minor = arg_num(params, 3)?;
+        let major = arg_num(params, 2)? * self.units.length_to_mm;
+        let minor = arg_num(params, 3)? * self.units.length_to_mm;
         let frame = self.frame_of(position)?;
         let torus = Torus::try_new(frame.origin, frame.x, frame.y, frame.z, major, minor)
             .map_err(|_| Skip::Bad("torus did not validate"))?;
@@ -1986,6 +2013,206 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let file = parse_text(text).unwrap();
         assert_eq!(file.total(), 1);
         assert!(file.unsupported.is_empty());
+    }
+
+    #[test]
+    fn units_scale_mapped_geometry_into_mm_and_radians() {
+        let file = run(&[
+            Entity {
+                id: 1,
+                keyword: "length_unit&named_unit&si_unit".into(),
+                params: vec![
+                    Param::Derived,
+                    Param::Enumeration("milli".into()),
+                    Param::Enumeration("metre".into()),
+                ],
+            },
+            Entity {
+                id: 2,
+                keyword: "named_unit&plane_angle_unit&si_unit".into(),
+                params: vec![
+                    Param::Derived,
+                    Param::Unset,
+                    Param::Enumeration("radian".into()),
+                ],
+            },
+            Entity {
+                id: 3,
+                keyword: "length_measure_with_unit".into(),
+                params: vec![Param::Typed("length_measure".into(), Box::new(r(25.4))), rr(1)],
+            },
+            Entity {
+                id: 4,
+                keyword: "conversion_based_unit&length_unit&named_unit".into(),
+                params: vec![Param::Str("INCH".into()), rr(3), Param::Derived],
+            },
+            Entity {
+                id: 5,
+                keyword: "uncertainty_measure_with_unit".into(),
+                params: vec![
+                    Param::Typed("length_measure".into(), Box::new(r(1e-6))),
+                    rr(4),
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                ],
+            },
+            Entity {
+                id: 6,
+                keyword: "geometric_representation_context&global_uncertainty_assigned_context&global_unit_assigned_context&representation_context".into(),
+                params: vec![
+                    Param::Int(3),
+                    Param::List(vec![rr(5)]),
+                    Param::List(vec![rr(4), rr(2)]),
+                    Param::Str("".into()),
+                    Param::Str("3D".into()),
+                ],
+            },
+            pt(10, 1.0, 2.0, 3.0),
+            Entity {
+                id: 11,
+                keyword: "cartesian_point".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::List(vec![r(1.0), r(2.0)]),
+                ],
+            },
+            dir(12, 0.0, 0.0, 1.0),
+            dir(13, 1.0, 0.0, 0.0),
+            placement(14, 10, 12, 13),
+            Entity {
+                id: 15,
+                keyword: "circle".into(),
+                params: vec![Param::Str("".into()), rr(14), r(0.5)],
+            },
+            Entity {
+                id: 16,
+                keyword: "vector".into(),
+                params: vec![Param::Str("".into()), rr(13), r(2.0)],
+            },
+            pt(20, 0.0, 0.0, 0.0),
+            pt(21, 1.0, 0.0, 0.0),
+            pt(22, 2.0, 0.0, 0.0),
+            pt(23, 3.0, 0.0, 0.0),
+            Entity {
+                id: 24,
+                keyword: "b_spline_curve_with_knots".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    i(3),
+                    Param::List(vec![rr(20), rr(21), rr(22), rr(23)]),
+                    Param::Enumeration("unspecified".into()),
+                    Param::Enumeration("f".into()),
+                    Param::Enumeration("f".into()),
+                    Param::List(vec![i(4), i(4)]),
+                    Param::List(vec![r(0.0), r(1.0)]),
+                    Param::Enumeration("unspecified".into()),
+                ],
+            },
+        ])
+        .unwrap();
+        assert!((file.units.length_to_mm - 25.4).abs() < 1e-12);
+        assert!((file.units.angle_to_rad - 1.0).abs() < 1e-12);
+        assert!((file.uncertainty_mm.unwrap() - 25.4e-6).abs() < 1e-12);
+        let Some(MappedPoint::P3(scaled)) = file.model.point(10) else {
+            panic!("expected 3D point");
+        };
+        assert!((*scaled - Point3::new(25.4, 50.8, 76.2)).norm() < 1e-12);
+        // 2D pcurve points are parameter values, not lengths.
+        assert_eq!(
+            file.model.point(11),
+            Some(&MappedPoint::P2(Point2::new(1.0, 2.0)))
+        );
+        assert!((file.model.vector(16).unwrap().magnitude - 50.8).abs() < 1e-12);
+        let MappedCurve::Circle(circle) = file.model.curve(15).unwrap() else {
+            panic!("expected circle");
+        };
+        assert!((circle.center() - Point3::new(25.4, 50.8, 76.2)).norm() < 1e-12);
+        assert!((circle.radius() - 12.7).abs() < 1e-12);
+        let MappedCurve::Spline(spline) = file.model.curve(24).unwrap() else {
+            panic!("expected spline");
+        };
+        assert_eq!(spline.domain(), (0.0, 1.0));
+        assert!((spline.controls()[3].x - 76.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn parsed_inch_context_scales_geometry() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n\
+#3=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1);\n\
+#4=( CONVERSION_BASED_UNIT('INCH',#3) LENGTH_UNIT() NAMED_UNIT(#2) );\n\
+#5=( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );\n\
+#6=( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );\n\
+#7=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#4,'distance_accuracy_value','');\n\
+#8=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#7)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#4,#5,#6)) REPRESENTATION_CONTEXT('','3D') );\n\
+#9=CARTESIAN_POINT('',(1.,2.,3.));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!((file.units.length_to_mm - 25.4).abs() < 1e-12);
+        assert!((file.units.angle_to_rad - 1.0).abs() < 1e-12);
+        assert!((file.uncertainty_mm.unwrap() - 25.4e-6).abs() < 1e-12);
+        let Some(MappedPoint::P3(point)) = file.model.point(9) else {
+            panic!("expected 3D point");
+        };
+        assert!((*point - Point3::new(25.4, 50.8, 76.2)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn degree_angle_unit_scales_cone_semi_angle() {
+        let file = run(&[
+            Entity {
+                id: 1,
+                keyword: "named_unit&plane_angle_unit&si_unit".into(),
+                params: vec![
+                    Param::Derived,
+                    Param::Unset,
+                    Param::Enumeration("radian".into()),
+                ],
+            },
+            Entity {
+                id: 2,
+                keyword: "plane_angle_measure_with_unit".into(),
+                params: vec![
+                    Param::Typed(
+                        "plane_angle_measure".into(),
+                        Box::new(r(std::f64::consts::PI / 180.0)),
+                    ),
+                    rr(1),
+                ],
+            },
+            Entity {
+                id: 3,
+                keyword: "conversion_based_unit&named_unit&plane_angle_unit".into(),
+                params: vec![Param::Str("DEGREE".into()), rr(2), Param::Derived],
+            },
+            Entity {
+                id: 4,
+                keyword: "geometric_representation_context&global_unit_assigned_context&representation_context".into(),
+                params: vec![
+                    Param::Int(3),
+                    Param::List(vec![rr(3)]),
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                ],
+            },
+            pt(5, 0.0, 0.0, 0.0),
+            dir(6, 0.0, 0.0, 1.0),
+            dir(7, 1.0, 0.0, 0.0),
+            placement(8, 5, 6, 7),
+            Entity {
+                id: 9,
+                keyword: "conical_surface".into(),
+                params: vec![Param::Str("".into()), rr(8), r(1.0), r(45.0)],
+            },
+        ])
+        .unwrap();
+        assert!((file.units.angle_to_rad - std::f64::consts::PI / 180.0).abs() < 1e-12);
+        let MappedSurface::Cone(cone) = file.model.surface(9).unwrap() else {
+            panic!("expected cone");
+        };
+        assert!((cone.semi_angle() - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+        assert!((cone.apex() - Point3::new(0.0, 0.0, -1.0)).norm() < 1e-12);
     }
 
     #[test]

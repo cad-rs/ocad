@@ -18,6 +18,7 @@ pub mod geom;
 pub mod lexer;
 pub mod parser;
 pub mod stats;
+pub mod units;
 
 pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3};
 pub use brep::{BrepError, solid_body};
@@ -31,3 +32,4 @@ pub use geom::{
 pub use lexer::{Lexer, Token};
 pub use parser::{Driver, Entity, EntitySink, Param};
 pub use stats::CountingSink;
+pub use units::FileUnits;

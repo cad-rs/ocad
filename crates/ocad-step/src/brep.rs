@@ -30,9 +30,10 @@ use crate::geom::{
     EdgeCurveRecord, MappedCurve, MappedFile, MappedPoint, MappedSurface, VertexLoopRecord,
 };
 
-/// Largest vertex-to-curve gap accepted at import (model file units). The
-/// reference reader raises vertex tolerances to the projected gap; this cap
-/// keeps a misassociated curve from being silently accepted.
+/// Largest vertex-to-curve gap accepted at import (internal millimetres
+/// after unit conversion). The reference reader raises vertex tolerances to
+/// the projected gap; this cap keeps a misassociated curve from being
+/// silently accepted.
 const MAX_VERTEX_GAP: f64 = 1e-2;
 
 /// Loader failures, all typed.
@@ -258,18 +259,22 @@ fn assemble_edge(
 
 /// Adds a non-degenerate edge, using strict validation for exact endpoints
 /// and the unchecked append (with the measured tolerance) for a bounded
-/// endpoint gap.
+/// endpoint gap. `precision` is the tolerance floor derived from the
+/// caller's strict tolerance and the file's stated uncertainty.
 fn add_edge_with_gap(
     builder: &mut BodyBuilder,
     edge: EdgeAssembly,
     start: VertexId,
     end: VertexId,
     t: &Tolerances,
+    precision: f64,
 ) -> Result<EdgeId, BrepError> {
-    let result = if edge.gap <= t.linear {
+    let result = if edge.gap <= t.linear && precision <= t.linear {
         builder.add_edge(edge.curve, edge.range, start, end, t)
+    } else if edge.gap <= precision && precision > t.linear {
+        builder.add_edge_unchecked(edge.curve, edge.range, start, end, precision)
     } else if edge.gap.is_finite() && edge.gap <= MAX_VERTEX_GAP {
-        let tolerance = edge.gap * 1.000001;
+        let tolerance = (edge.gap * 1.000001).max(precision);
         builder.add_edge_unchecked(edge.curve, edge.range, start, end, tolerance)
     } else {
         return Err(BrepError::Rejected {
@@ -360,6 +365,7 @@ pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Bo
         vertex_map.insert(vp.id, builder.add_vertex(*p));
     }
     // Edges: parameter ranges come from the projected end vertices.
+    let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
     let mut edge_map: BTreeMap<u64, EdgeId> = BTreeMap::new();
     let mut edge_topo_agrees: BTreeMap<u64, bool> = BTreeMap::new();
     let edge_curves: Vec<&EdgeCurveRecord> = edge_ids
@@ -381,7 +387,7 @@ pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Bo
         } else {
             assembled.start_vertex == ec.start
         };
-        let id = add_edge_with_gap(&mut builder, assembled, start, end, t)?;
+        let id = add_edge_with_gap(&mut builder, assembled, start, end, t, precision)?;
         edge_map.insert(ec.id, id);
         edge_topo_agrees.insert(ec.id, topo_agrees);
     }
