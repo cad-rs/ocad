@@ -324,7 +324,7 @@ pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyM
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use nalgebra::Point3;
+    use nalgebra::{Point2, Point3};
     use ocad_brep::{Curve3, Surface};
     use ocad_build::BodyBuilder;
     use ocad_geom::{Circle3, Cylinder, Line3};
@@ -414,6 +414,78 @@ mod tests {
         );
         let face = b.add_face(plane, true, vec![loop_], &tols()).unwrap();
         (b.build(), face)
+    }
+
+    #[test]
+    fn pcurve_for_use_selects_the_branch_matching_the_loop_sense() {
+        let (mut body, face) = unit_square_face();
+        let edge = ocad_topo::EdgeId(0);
+        let branch = |y: f64| {
+            ocad_geom::Curve2::Line(
+                ocad_geom::Line2::try_new(Point2::new(0.0, y), nalgebra::Vector2::new(1.0, 0.0))
+                    .unwrap(),
+            )
+        };
+        body.add_face_pcurve(
+            face,
+            ocad_brep::Pcurve {
+                edge,
+                curve: branch(0.0),
+                range: (0.0, 2.0),
+                sense: Some(Sense::Forward),
+            },
+        )
+        .unwrap();
+        body.add_face_pcurve(
+            face,
+            ocad_brep::Pcurve {
+                edge,
+                curve: branch(1.0),
+                range: (0.0, 2.0),
+                sense: Some(Sense::Reversed),
+            },
+        )
+        .unwrap();
+        let forward = body
+            .edge_parameter_to_uv_for_use(face, edge, Sense::Forward, 1.0)
+            .unwrap();
+        let reversed = body
+            .edge_parameter_to_uv_for_use(face, edge, Sense::Reversed, 1.0)
+            .unwrap();
+        assert_eq!(forward, Point2::new(1.0, 0.0));
+        assert_eq!(reversed, Point2::new(1.0, 1.0));
+        assert!(
+            body.edge_parameter_to_uv_for_use(face, edge, Sense::Reversed, 0.5)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn trimmed_two_dimensional_pcurve_is_consumed_at_edge_parameters() {
+        let (mut body, face) = unit_square_face();
+        let edge = ocad_topo::EdgeId(0);
+        let line = ocad_geom::Line2::try_new(Point2::origin(), nalgebra::Vector2::x()).unwrap();
+        let trimmed = ocad_geom::Curve2::Trimmed(Box::new(ocad_geom::TrimmedCurve2 {
+            basis: ocad_geom::Curve2::Line(line),
+            u1: 0.0,
+            u2: 2.0,
+            sense: true,
+        }));
+        body.add_face_pcurve(
+            face,
+            ocad_brep::Pcurve {
+                edge,
+                curve: trimmed,
+                range: (0.0, 2.0),
+                sense: None,
+            },
+        )
+        .unwrap();
+        let uv = body.edge_parameter_to_uv(face, edge, 1.0).unwrap();
+        assert!((uv.x - 1.0).abs() < 1e-12 && uv.y.abs() < 1e-12);
+        let mesh = tessellate_body(&body, &TessellationParams::new(0.1, 0.5)).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        assert_eq!(mesh.triangles.len(), 2);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use nalgebra::{Point2, Point3};
 use ocad_geom::{
     BSplineCurve, BSplineSurface, Circle3, Curve2, CurveKind, GeomError, Line3, ParamCurve3,
 };
-use ocad_topo::{EdgeId, FaceId, ShellId, SolidId, Topology, VertexId};
+use ocad_topo::{EdgeId, FaceId, Sense, ShellId, SolidId, Topology, VertexId};
 
 /// The curve carried by one edge, in its own parametrization: [`Line3`] by
 /// arc length, [`Circle3`] by angle, the conics by their own angles
@@ -676,6 +676,17 @@ pub struct Pcurve {
     pub curve: Curve2,
     /// Valid parameter range on `curve` (`(start, end)`).
     pub range: (f64, f64),
+    /// Traversal orientation this branch belongs to; `None` applies to either
+    /// direction (ordinary edges), while a seam edge carries one pcurve per
+    /// loop-use direction.
+    pub sense: Option<Sense>,
+}
+
+fn pcurve_uv(pcurve: &Pcurve, t: f64) -> Option<Point2<f64>> {
+    let lo = pcurve.range.0.min(pcurve.range.1);
+    let hi = pcurve.range.0.max(pcurve.range.1);
+    let tt = if hi > lo { t.clamp(lo, hi) } else { t };
+    Some(pcurve.curve.point(tt))
 }
 
 /// Geometry bound to one face.
@@ -909,14 +920,44 @@ impl Body {
             .flat_map(move |f| f.pcurves.iter().filter(move |p| p.edge == edge))
     }
 
+    /// The parameter-space curve of `edge` on `face` for one loop-use
+    /// direction: an oriented branch when present, otherwise the single
+    /// unoriented curve.
+    pub fn face_pcurve_for_use(&self, face: FaceId, edge: EdgeId, sense: Sense) -> Option<&Pcurve> {
+        let pcurves = self.faces.get(face.0 as usize)?;
+        let mut general: Vec<&Pcurve> = Vec::new();
+        for p in pcurves.pcurves.iter().filter(|p| p.edge == edge) {
+            match p.sense {
+                Some(s) if s == sense => return Some(p),
+                None => general.push(p),
+                _ => {}
+            }
+        }
+        if general.len() == 1 {
+            general.first().copied()
+        } else {
+            None
+        }
+    }
+
     /// Maps an edge parameter to the face's parameter space through the
     /// attached pcurve, when one exists (M-03).
     pub fn edge_parameter_to_uv(&self, face: FaceId, edge: EdgeId, t: f64) -> Option<Point2<f64>> {
         let pcurve = self.face_pcurve(face, edge)?;
-        let lo = pcurve.range.0.min(pcurve.range.1);
-        let hi = pcurve.range.0.max(pcurve.range.1);
-        let tt = if hi > lo { t.clamp(lo, hi) } else { t };
-        Some(pcurve.curve.point(tt))
+        pcurve_uv(pcurve, t)
+    }
+
+    /// Maps an edge parameter to face parameters through the pcurve branch
+    /// for one loop-use direction (M-03).
+    pub fn edge_parameter_to_uv_for_use(
+        &self,
+        face: FaceId,
+        edge: EdgeId,
+        sense: Sense,
+        t: f64,
+    ) -> Option<Point2<f64>> {
+        let pcurve = self.face_pcurve_for_use(face, edge, sense)?;
+        pcurve_uv(pcurve, t)
     }
 
     /// Sets the rectangular UV restriction carried beside a face.

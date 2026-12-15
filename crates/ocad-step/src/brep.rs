@@ -22,12 +22,12 @@
 
 use std::collections::BTreeMap;
 
-use nalgebra::Point3;
+use nalgebra::{Point2, Point3, Vector2, Vector4};
 use ocad_brep::{
     Body, Curve3, EdgeGeometry, ExtrusionSurface, RevolutionSurface, Surface, TrimmedCurve3,
 };
 use ocad_build::{BodyBuilder, transformed_body};
-use ocad_geom::{BSplineCurve, Curve2};
+use ocad_geom::{BSplineCurve, Circle2, Curve2, Ellipse2, TrimmedCurve2};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, VertexId};
 
@@ -443,6 +443,211 @@ fn pcurves_for_edge(file: &MappedFile, face_surface: u64, edge_curve_id: u64) ->
     out
 }
 
+fn pcurve_unit_factors(file: &MappedFile, surface_id: u64) -> (f64, f64) {
+    let length = file.units.length_to_mm;
+    let angle = file.units.angle_to_rad;
+    match file.model.surface(surface_id) {
+        Some(MappedSurface::Plane(_)) => (length, length),
+        Some(MappedSurface::Cylinder(_)) => (angle, length),
+        Some(MappedSurface::Cone(cone)) => {
+            let cos = cone.semi_angle().cos();
+            let v = if cos.abs() > 1e-12 {
+                length / cos
+            } else {
+                length
+            };
+            (angle, v)
+        }
+        Some(MappedSurface::Sphere(_) | MappedSurface::Torus(_)) => (angle, angle),
+        Some(MappedSurface::Revolution { .. }) => (angle, 1.0),
+        Some(MappedSurface::Spline(_) | MappedSurface::Extrusion { .. }) | None => (1.0, 1.0),
+    }
+}
+
+fn scale_point2(p: Point2<f64>, uf: f64, vf: f64) -> Point2<f64> {
+    Point2::new(p.x * uf, p.y * vf)
+}
+
+fn scale_vector2(v: Vector2<f64>, uf: f64, vf: f64) -> Vector2<f64> {
+    Vector2::new(v.x * uf, v.y * vf)
+}
+
+fn scale_conic2(
+    center: Point2<f64>,
+    x_dir: Vector2<f64>,
+    y_dir: Vector2<f64>,
+    rx: f64,
+    ry: f64,
+    uf: f64,
+    vf: f64,
+) -> Option<Curve2> {
+    let center = scale_point2(center, uf, vf);
+    let vx = scale_vector2(x_dir * rx, uf, vf);
+    let vy = scale_vector2(y_dir * ry, uf, vf);
+    let nx = vx.norm();
+    let ny = vy.norm();
+    if !nx.is_finite() || !ny.is_finite() || nx <= 1e-14 || ny <= 1e-14 {
+        return None;
+    }
+    let ortho = vx.dot(&vy);
+    if ortho.abs() > 1e-9 * nx * ny {
+        return None;
+    }
+    Ellipse2::try_new(center, vx / nx, Some(vy / ny), nx, ny)
+        .ok()
+        .map(Curve2::Ellipse)
+}
+
+fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<Curve2> {
+    if (uf - 1.0).abs() <= 1e-12 && (vf - 1.0).abs() <= 1e-12 {
+        return Some(curve.clone());
+    }
+    match curve {
+        Curve2::Line(line) => {
+            let lo = range.0.min(range.1);
+            let hi = range.0.max(range.1);
+            if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+                return None;
+            }
+            let p0 = scale_point2(line.point(lo), uf, vf);
+            let p1 = scale_point2(line.point(hi), uf, vf);
+            let controls = vec![
+                Vector4::new(p0.x, p0.y, 0.0, 1.0),
+                Vector4::new(p1.x, p1.y, 0.0, 1.0),
+            ];
+            BSplineCurve::try_new(1, vec![lo, lo, hi, hi], controls)
+                .ok()
+                .map(Curve2::Spline)
+        }
+        Curve2::Circle(circle) => {
+            if (uf - vf).abs() <= 1e-12 * uf.abs().max(vf.abs()).max(1.0) {
+                let center = scale_point2(circle.center(), uf, vf);
+                Circle2::try_new(
+                    center,
+                    circle.x_dir(),
+                    Some(circle.y_dir()),
+                    circle.radius() * uf,
+                )
+                .ok()
+                .map(Curve2::Circle)
+            } else {
+                scale_conic2(
+                    circle.center(),
+                    circle.x_dir(),
+                    circle.y_dir(),
+                    circle.radius(),
+                    circle.radius(),
+                    uf,
+                    vf,
+                )
+            }
+        }
+        Curve2::Ellipse(ellipse) => {
+            if (uf - vf).abs() <= 1e-12 * uf.abs().max(vf.abs()).max(1.0) {
+                let center = scale_point2(ellipse.center(), uf, vf);
+                Ellipse2::try_new(
+                    center,
+                    ellipse.x_dir(),
+                    Some(ellipse.y_dir()),
+                    ellipse.major_radius() * uf,
+                    ellipse.minor_radius() * uf,
+                )
+                .ok()
+                .map(Curve2::Ellipse)
+            } else {
+                scale_conic2(
+                    ellipse.center(),
+                    ellipse.x_dir(),
+                    ellipse.y_dir(),
+                    ellipse.major_radius(),
+                    ellipse.minor_radius(),
+                    uf,
+                    vf,
+                )
+            }
+        }
+        Curve2::Spline(spline) => {
+            let controls: Vec<Vector4<f64>> = spline
+                .controls()
+                .iter()
+                .map(|c| Vector4::new(c.x * uf, c.y * vf, c.z, c.w))
+                .collect();
+            BSplineCurve::try_new(spline.degree(), spline.knots().to_vec(), controls)
+                .ok()
+                .map(Curve2::Spline)
+        }
+        Curve2::Trimmed(trimmed) => {
+            let lo = trimmed.u1.min(trimmed.u2);
+            let hi = trimmed.u1.max(trimmed.u2);
+            let basis = scale_pcurve(&trimmed.basis, uf, vf, (lo, hi))?;
+            Some(Curve2::Trimmed(Box::new(TrimmedCurve2 {
+                basis,
+                u1: trimmed.u1,
+                u2: trimmed.u2,
+                sense: trimmed.sense,
+            })))
+        }
+        Curve2::Parabola(_) | Curve2::Hyperbola(_) | Curve2::Offset(_) => Some(curve.clone()),
+    }
+}
+
+fn seam_line(curve: &Curve2, range: (f64, f64)) -> Option<(Point2<f64>, Vector2<f64>)> {
+    match curve {
+        Curve2::Line(line) => Some((line.origin(), line.derivative())),
+        Curve2::Spline(spline) => {
+            let (u0, u1) = spline.domain();
+            let a = spline.point(u0).ok()?;
+            let b = spline.point(u1).ok()?;
+            chord_line(Point2::new(a.x, a.y), Point2::new(b.x, b.y))
+        }
+        Curve2::Trimmed(trimmed) => {
+            let lo = trimmed.u1.min(trimmed.u2);
+            let hi = trimmed.u1.max(trimmed.u2);
+            chord_line(curve.point(lo), curve.point(hi))
+        }
+        Curve2::Offset(_) => {
+            let lo = range.0.min(range.1);
+            let hi = range.0.max(range.1);
+            if !lo.is_finite() || !hi.is_finite() {
+                return None;
+            }
+            chord_line(curve.point(lo), curve.point(hi))
+        }
+        Curve2::Circle(_) | Curve2::Ellipse(_) | Curve2::Parabola(_) | Curve2::Hyperbola(_) => None,
+    }
+}
+
+fn chord_line(start: Point2<f64>, end: Point2<f64>) -> Option<(Point2<f64>, Vector2<f64>)> {
+    let delta = end - start;
+    let norm = delta.norm();
+    if !norm.is_finite() || norm <= 1e-14 {
+        return None;
+    }
+    Some((start, delta / norm))
+}
+
+/// Picks which of two seam pcurves runs on the forward edge side, using the
+/// same direction/location rule as the reference seam selection.
+fn select_forward_seam(c1: &Curve2, c2: &Curve2, range: (f64, f64)) -> Option<usize> {
+    let (p1, dir) = seam_line(c1, range)?;
+    let (p2, _) = seam_line(c2, range)?;
+    let u_pos = dir.x > 0.0;
+    let u_neg = dir.x < 0.0;
+    let v_pos = !u_pos && !u_neg && dir.y > 0.0;
+    let v_neg = !u_pos && !u_neg && dir.y < 0.0;
+    if v_pos {
+        Some(if p1.x > p2.x { 1 } else { 2 })
+    } else if v_neg {
+        Some(if p1.x > p2.x { 2 } else { 1 })
+    } else if u_pos {
+        Some(if p1.y < p2.y { 1 } else { 2 })
+    } else if u_neg {
+        Some(if p1.y < p2.y { 2 } else { 1 })
+    } else {
+        None
+    }
+}
+
 /// A shell reference resolved through any oriented-shell wrappers.
 #[derive(Debug, Clone, Copy)]
 struct ResolvedShell {
@@ -568,6 +773,7 @@ fn build_shells_body(
     // Edges: parameter ranges come from the projected end vertices.
     let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
     let mut edge_map: BTreeMap<u64, EdgeId> = BTreeMap::new();
+    let mut edge_element_of: BTreeMap<EdgeId, u64> = BTreeMap::new();
     let mut edge_topo_agrees: BTreeMap<u64, bool> = BTreeMap::new();
     let edge_curves: Vec<&EdgeCurveRecord> = edge_ids
         .iter()
@@ -590,6 +796,7 @@ fn build_shells_body(
         };
         let id = add_edge_with_gap(&mut builder, assembled, start, end, t, precision)?;
         edge_map.insert(ec.id, id);
+        edge_element_of.insert(id, ec.id);
         edge_topo_agrees.insert(ec.id, topo_agrees);
     }
     // Vertex loops become a single degenerated edge at the loop vertex.
@@ -768,42 +975,111 @@ fn build_shells_body(
                     reason: format!("face {}: {e}", face.id),
                 }
             })?;
+        let final_loops = loops.clone();
         let final_face = oriented
             .add_face(built_geometry.surface, built_geometry.sense, loops, t)
             .map_err(|e| BrepError::Rejected {
                 entity: "face",
                 reason: e.to_string(),
             })?;
-        let mut seen_pcurve_edges: Vec<u64> = Vec::new();
-        for bound_id in &face.bounds {
-            let Some(bound) = file.bounds.iter().find(|b| b.id == *bound_id) else {
-                continue;
-            };
-            let Some(loop_record) = file.loops.iter().find(|l| l.id == bound.bound) else {
-                continue;
-            };
-            for oriented_id in &loop_record.edges {
-                let Some(oriented_edge) = file.oriented_edges.iter().find(|x| x.id == *oriented_id)
-                else {
+        let factors = pcurve_unit_factors(file, face.surface);
+        let mut seen_uses: Vec<(u64, Sense)> = Vec::new();
+        let mut ambiguous: Vec<u64> = Vec::new();
+        for lp in &final_loops {
+            for use_ in &lp.uses {
+                let Some(&element) = edge_element_of.get(&use_.edge) else {
                     continue;
                 };
-                if seen_pcurve_edges.contains(&oriented_edge.element) {
+                if seen_uses.contains(&(element, use_.sense)) {
                     continue;
                 }
-                seen_pcurve_edges.push(oriented_edge.element);
-                let Some(edge_id) = edge_map.get(&oriented_edge.element).copied() else {
+                seen_uses.push((element, use_.sense));
+                if ambiguous.contains(&element) {
+                    continue;
+                }
+                let Ok(edge_geometry) = built.edge(use_.edge) else {
                     continue;
                 };
-                let Ok(edge_geometry) = built.edge(edge_id) else {
-                    continue;
+                let curves = match pcurves_for_edge(file, face.surface, element)
+                    .into_iter()
+                    .map(|curve| scale_pcurve(&curve, factors.0, factors.1, edge_geometry.range))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    Some(curves) => curves,
+                    None => continue,
                 };
-                for curve2 in pcurves_for_edge(file, face.surface, oriented_edge.element) {
-                    oriented
-                        .add_face_pcurve(final_face, edge_id, curve2, edge_geometry.range)
-                        .map_err(|e| BrepError::Rejected {
-                            entity: "pcurve",
-                            reason: e.to_string(),
-                        })?;
+                match curves.len() {
+                    0 => {}
+                    1 => {
+                        oriented
+                            .add_face_pcurve_with_sense(
+                                final_face,
+                                use_.edge,
+                                curves[0].clone(),
+                                edge_geometry.range,
+                                None,
+                            )
+                            .map_err(|e| BrepError::Rejected {
+                                entity: "pcurve",
+                                reason: e.to_string(),
+                            })?;
+                    }
+                    2 => {
+                        if let Some(forward) =
+                            select_forward_seam(&curves[0], &curves[1], edge_geometry.range)
+                        {
+                            let pick = if use_.sense.is_forward() {
+                                forward - 1
+                            } else {
+                                1 - (forward - 1)
+                            };
+                            oriented
+                                .add_face_pcurve_with_sense(
+                                    final_face,
+                                    use_.edge,
+                                    curves[pick].clone(),
+                                    edge_geometry.range,
+                                    Some(use_.sense),
+                                )
+                                .map_err(|e| BrepError::Rejected {
+                                    entity: "pcurve",
+                                    reason: e.to_string(),
+                                })?;
+                        } else {
+                            ambiguous.push(element);
+                            for curve2 in curves {
+                                oriented
+                                    .add_face_pcurve_with_sense(
+                                        final_face,
+                                        use_.edge,
+                                        curve2,
+                                        edge_geometry.range,
+                                        None,
+                                    )
+                                    .map_err(|e| BrepError::Rejected {
+                                        entity: "pcurve",
+                                        reason: e.to_string(),
+                                    })?;
+                            }
+                        }
+                    }
+                    _ => {
+                        ambiguous.push(element);
+                        for curve2 in curves {
+                            oriented
+                                .add_face_pcurve_with_sense(
+                                    final_face,
+                                    use_.edge,
+                                    curve2,
+                                    edge_geometry.range,
+                                    None,
+                                )
+                                .map_err(|e| BrepError::Rejected {
+                                    entity: "pcurve",
+                                    reason: e.to_string(),
+                                })?;
+                        }
+                    }
                 }
             }
         }
@@ -1335,28 +1611,95 @@ ENDSEC;\nEND-ISO-10303-21;\n",
 #43=LINE('',#40,#42);\n\
 #44=DEFINITIONAL_REPRESENTATION('',(#43),$);\n\
 #45=PCURVE('',#33,#44);\n\
-#46=SURFACE_CURVE('',#18,(#45),.PCURVE_S1.);\n\
+#60=CARTESIAN_POINT('',(0.,1.));\n\
+#61=DIRECTION('',(1.,0.));\n\
+#62=VECTOR('',#61,1.);\n\
+#63=LINE('',#60,#62);\n\
+#64=DEFINITIONAL_REPRESENTATION('',(#63),$);\n\
+#65=PCURVE('',#33,#64);\n\
+#46=SURFACE_CURVE('',#18,(#45,#65),.PCURVE_S1.);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
         let file = parse_text(text);
         // Rebuild the edge 22 geometry as a SURFACE_CURVE alias by adding a
         // duplicate edge entity that references #46.
         let mut amended = text.replace(
             "#22=EDGE_CURVE('',#5,#6,#18,.T.);",
-            "#47=SURFACE_CURVE('',#18,(#45),.PCURVE_S1.);\n#22=EDGE_CURVE('',#5,#6,#47,.T.);",
+            "#47=SURFACE_CURVE('',#18,(#45,#65),.PCURVE_S1.);\n#22=EDGE_CURVE('',#5,#6,#47,.T.);",
         );
         let _ = file;
-        amended = amended.replace("#46=SURFACE_CURVE('',#18,(#45),.PCURVE_S1.);\n", "");
+        amended = amended.replace("#46=SURFACE_CURVE('',#18,(#45,#65),.PCURVE_S1.);\n", "");
         let file = parse_text(&amended);
         let body = solid_body(&file, 36, &Tolerances::spike()).unwrap();
         let face = FaceId(0);
         let edge = ocad_topo::EdgeId(0);
         assert_eq!(body.face_pcurves(face, edge).count(), 1);
+        let pcurve = body.face_pcurve(face, edge).unwrap();
+        assert_eq!(pcurve.sense, Some(Sense::Forward));
         let uv = body.edge_parameter_to_uv(face, edge, 0.25).unwrap();
         assert!((uv.x - 0.25).abs() < 1e-12 && uv.y.abs() < 1e-12);
+        let uv_use = body
+            .edge_parameter_to_uv_for_use(face, edge, Sense::Forward, 0.25)
+            .unwrap();
+        assert!((uv_use.x - 0.25).abs() < 1e-12 && uv_use.y.abs() < 1e-12);
         let mesh =
             ocad_tess::tessellate_body(&body, &ocad_tess::TessellationParams::new(0.05, 0.5))
                 .unwrap();
         assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
         assert_eq!(mesh.faces[0].count, 2);
+    }
+
+    #[test]
+    fn seam_pcurve_branch_selection_follows_direction_and_location() {
+        use ocad_geom::{Curve2, Line2};
+        let vertical = |x: f64, dy: f64| {
+            Curve2::Line(Line2::try_new(Point2::new(x, 0.0), Vector2::new(0.0, dy)).unwrap())
+        };
+        let a = vertical(0.0, 1.0);
+        let b = vertical(6.0, 1.0);
+        assert_eq!(select_forward_seam(&a, &b, (0.0, 1.0)), Some(2));
+        let down_a = vertical(0.0, -1.0);
+        let down_b = vertical(6.0, -1.0);
+        assert_eq!(select_forward_seam(&down_a, &down_b, (0.0, 1.0)), Some(1));
+        let horizontal = |y: f64| {
+            Curve2::Line(Line2::try_new(Point2::new(0.0, y), Vector2::new(1.0, 0.0)).unwrap())
+        };
+        let h_a = horizontal(0.0);
+        let h_b = horizontal(6.0);
+        assert_eq!(select_forward_seam(&h_a, &h_b, (0.0, 1.0)), Some(1));
+    }
+
+    #[test]
+    fn pcurve_unit_scaling_follows_the_surface_parameterization() {
+        use ocad_geom::Line2;
+        let line =
+            Curve2::Line(Line2::try_new(Point2::new(1.0, 2.0), Vector2::new(1.0, 0.0)).unwrap());
+        let scaled = scale_pcurve(&line, 2.0, 3.0, (0.0, 2.0)).unwrap();
+        let q0 = scaled.point(0.0);
+        let q2 = scaled.point(2.0);
+        assert!((q0.x - 2.0).abs() < 1e-12 && (q0.y - 6.0).abs() < 1e-12);
+        assert!((q2.x - 6.0).abs() < 1e-12 && (q2.y - 6.0).abs() < 1e-12);
+        // The transformed line still walks the same parameter values.
+        let q1 = scaled.point(1.0);
+        assert!((q1.x - 4.0).abs() < 1e-12 && (q1.y - 6.0).abs() < 1e-12);
+
+        let circle = Curve2::Circle(
+            Circle2::try_new(Point2::new(1.0, 1.0), Vector2::new(1.0, 0.0), None, 2.0).unwrap(),
+        );
+        let scaled = scale_pcurve(&circle, 3.0, 3.0, (0.0, 1.0)).unwrap();
+        let Curve2::Circle(c) = scaled else {
+            panic!("uniform plane scaling keeps a circle");
+        };
+        assert!((c.center().x - 3.0).abs() < 1e-12 && (c.radius() - 6.0).abs() < 1e-12);
+
+        // Anisotropic scaling of an axis-aligned circle becomes an ellipse.
+        let scaled = scale_pcurve(&circle, 2.0, 4.0, (0.0, 1.0)).unwrap();
+        match scaled {
+            Curve2::Ellipse(e) => {
+                assert!((e.center().x - 2.0).abs() < 1e-12);
+                assert!((e.major_radius() - 4.0).abs() < 1e-12);
+                assert!((e.minor_radius() - 8.0).abs() < 1e-12);
+            }
+            other => panic!("expected ellipse, got {other:?}"),
+        }
     }
 }

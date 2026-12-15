@@ -223,8 +223,34 @@ impl BodyBuilder {
         {
             return Err(BuildError::MissingPrerequisite);
         }
+        self.add_face_pcurve_with_sense(face, edge, curve, range, None)
+    }
+
+    /// Attaches a parameter-space curve to one edge of a face for one loop
+    /// use direction (`sense = None` applies to either direction).
+    pub fn add_face_pcurve_with_sense(
+        &mut self,
+        face: FaceId,
+        edge: EdgeId,
+        curve: ocad_geom::Curve2,
+        range: (f64, f64),
+        sense: Option<ocad_topo::Sense>,
+    ) -> Result<(), BuildError> {
+        if (face.0 as usize) >= self.body.topo().len_faces()
+            || (edge.0 as usize) >= self.body.topo().len_edges()
+        {
+            return Err(BuildError::MissingPrerequisite);
+        }
         self.body
-            .add_face_pcurve(face, ocad_brep::Pcurve { edge, curve, range })
+            .add_face_pcurve(
+                face,
+                ocad_brep::Pcurve {
+                    edge,
+                    curve,
+                    range,
+                    sense,
+                },
+            )
             .map_err(|_| BuildError::MissingPrerequisite)
     }
 
@@ -562,6 +588,7 @@ pub fn transformed_body(body: &Body, t: &ocad_math::Rigid3) -> Body {
                     edge: pcurve.edge,
                     curve: pcurve.curve.clone(),
                     range: pcurve.range,
+                    sense: pcurve.sense,
                 },
             );
         }

@@ -495,11 +495,7 @@ pub(crate) fn mesh_face(
             has_edge = true;
             let n = samples.parameters.len();
             let forward = use_.sense.is_forward();
-            let mut pcurves = body.face_pcurves(face, use_.edge);
-            let pcurve = match pcurves.next() {
-                Some(first) if pcurves.next().is_none() => Some(first),
-                _ => None,
-            };
+            let pcurve = body.face_pcurve_for_use(face, use_.edge, use_.sense);
             for step in 0..n {
                 let idx = if forward { step } else { n - 1 - step };
                 let gid = samples.gids[idx];
