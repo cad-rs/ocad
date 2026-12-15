@@ -470,6 +470,21 @@ pub(crate) struct UvCache {
 /// projection hint), unwrapped along periodic axes so a boundary continues
 /// across a seam, and deduplicated where consecutive samples meet. Also
 /// returns the poles of degenerated edge uses with their global vertices.
+/// Emits one face-debugging line when `OCAD_FACE_DEBUG` is set (walk and
+/// triangulation diagnostics for the corpus boundary cases; quiet otherwise).
+fn face_debug(face: FaceId, what: &str) {
+    if std::env::var("OCAD_FACE_DEBUG").is_ok() {
+        eprintln!("FACE{} {what}", face.0);
+    }
+}
+
+/// Emits a context-free face-debugging line when `OCAD_FACE_DEBUG` is set.
+fn debug_line(what: &str) {
+    if std::env::var("OCAD_FACE_DEBUG").is_ok() {
+        eprintln!("DBG {what}");
+    }
+}
+
 pub(crate) type WalkedFace = (Vec<Vec<FaceNode>>, Vec<(u32, Point3<f64>)>);
 
 pub(crate) fn walk_face_loops(
@@ -686,6 +701,17 @@ pub(crate) fn mesh_face(
                     }
                 }
             }
+            face_debug(
+                face,
+                &format!(
+                    "loop ok={ok} w_u={w_u} w_v={w_v} nodes={} first=({:.4},{:.4}) last=({:.4},{:.4})",
+                    nodes.len(),
+                    first.x,
+                    first.y,
+                    last.x,
+                    last.y
+                ),
+            );
             if ok && (w_u != 0 || w_v != 0) {
                 if w_u != 0 && w_v == 0 && w_u.abs() == 1 {
                     winding.push(WindingLoop {
@@ -767,6 +793,7 @@ pub(crate) fn mesh_face(
     }
     if !winding.is_empty() {
         if !boundaries.is_empty() {
+            debug_line("winding+regular mix rejected");
             return Err(TessError::UnsupportedSurface);
         }
         let boundary = if winding.len() == 1 {
