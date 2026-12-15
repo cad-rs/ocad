@@ -1421,6 +1421,202 @@ mod tests {
     }
 
     #[test]
+    fn cone_sector_through_positive_y_meshes() {
+        // The NIST thread flanks: a cone sector whose boundary generatrices
+        // meet at the apex. The apex sample's angle is undefined; the walk
+        // must keep the sector's UV polygon on one sheet instead of turning
+        // it into a fake full turn.
+        let mut b = BodyBuilder::new();
+        let apex = b.add_vertex(Point3::origin());
+        let va = b.add_vertex(Point3::new(6.0, 0.0, 6.0));
+        let vb = b.add_vertex(Point3::new(-6.0, 0.0, 6.0));
+        let arc = Circle3::try_new(
+            Point3::new(0.0, 0.0, 6.0),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            6.0,
+        )
+        .unwrap();
+        let e_arc = b
+            .add_edge(
+                Curve3::Circle(arc),
+                (0.0, std::f64::consts::PI),
+                va,
+                vb,
+                &tols(),
+            )
+            .unwrap();
+        let line_a = ocad_geom::Line3::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::new(1.0, 0.0, 1.0).normalize(),
+        )
+        .unwrap();
+        let e_la = b
+            .add_edge(
+                Curve3::Line(line_a),
+                (0.0, 6.0 * std::f64::consts::SQRT_2),
+                apex,
+                va,
+                &tols(),
+            )
+            .unwrap();
+        let line_b = ocad_geom::Line3::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::new(-1.0, 0.0, 1.0).normalize(),
+        )
+        .unwrap();
+        let e_lb = b
+            .add_edge(
+                Curve3::Line(line_b),
+                (0.0, 6.0 * std::f64::consts::SQRT_2),
+                apex,
+                vb,
+                &tols(),
+            )
+            .unwrap();
+        let cone = ocad_geom::Cone::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::z(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            std::f64::consts::FRAC_PI_4,
+        )
+        .unwrap();
+        let face = b
+            .add_face(
+                Surface::Cone(cone),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: e_arc,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: e_lb,
+                            sense: Sense::Reversed,
+                        },
+                        EdgeUse {
+                            edge: e_la,
+                            sense: Sense::Forward,
+                        },
+                    ],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let body = b.build();
+        let params = TessellationParams::new(0.05, 0.5);
+        let mesh = tessellate_body(&body, &params).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        let area = area_of(&mesh, face);
+        // Slant sector from the apex to v = 6: (theta/2) * r * slant.
+        let exact = 0.5 * std::f64::consts::PI * 6.0 * (6.0 * std::f64::consts::SQRT_2);
+        assert!(
+            (area - exact).abs() / exact < 0.02,
+            "area {area} exact {exact}"
+        );
+    }
+
+    #[test]
+    fn cone_sector_through_negative_y_meshes() {
+        // The NIST thread flanks: a cone sector whose boundary generatrices
+        // meet at the apex. The apex sample's angle is undefined; the walk
+        // must keep the sector's UV polygon on one sheet instead of turning
+        // it into a fake full turn.
+        let mut b = BodyBuilder::new();
+        let apex = b.add_vertex(Point3::origin());
+        let va = b.add_vertex(Point3::new(6.0, 0.0, 6.0));
+        let vb = b.add_vertex(Point3::new(-6.0, 0.0, 6.0));
+        let arc = Circle3::try_new(
+            Point3::new(0.0, 0.0, 6.0),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::new(0.0, -1.0, 0.0),
+            6.0,
+        )
+        .unwrap();
+        let e_arc = b
+            .add_edge(
+                Curve3::Circle(arc),
+                (0.0, std::f64::consts::PI),
+                va,
+                vb,
+                &tols(),
+            )
+            .unwrap();
+        let line_a = ocad_geom::Line3::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::new(1.0, 0.0, 1.0).normalize(),
+        )
+        .unwrap();
+        let e_la = b
+            .add_edge(
+                Curve3::Line(line_a),
+                (0.0, 6.0 * std::f64::consts::SQRT_2),
+                apex,
+                va,
+                &tols(),
+            )
+            .unwrap();
+        let line_b = ocad_geom::Line3::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::new(-1.0, 0.0, 1.0).normalize(),
+        )
+        .unwrap();
+        let e_lb = b
+            .add_edge(
+                Curve3::Line(line_b),
+                (0.0, 6.0 * std::f64::consts::SQRT_2),
+                apex,
+                vb,
+                &tols(),
+            )
+            .unwrap();
+        let cone = ocad_geom::Cone::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::z(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            std::f64::consts::FRAC_PI_4,
+        )
+        .unwrap();
+        let face = b
+            .add_face(
+                Surface::Cone(cone),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: e_arc,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: e_lb,
+                            sense: Sense::Reversed,
+                        },
+                        EdgeUse {
+                            edge: e_la,
+                            sense: Sense::Forward,
+                        },
+                    ],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let body = b.build();
+        let params = TessellationParams::new(0.05, 0.5);
+        let mesh = tessellate_body(&body, &params).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        let area = area_of(&mesh, face);
+        // Slant sector from the apex to v = 6: (theta/2) * r * slant.
+        let exact = 0.5 * std::f64::consts::PI * 6.0 * (6.0 * std::f64::consts::SQRT_2);
+        assert!(
+            (area - exact).abs() / exact < 0.02,
+            "area {area} exact {exact}"
+        );
+    }
+
+    #[test]
     fn torus_half_band_winding_loops_mesh() {
         let mut b = BodyBuilder::new();
         let v0 = b.add_vertex(Point3::new(25.0, 0.0, 0.0));

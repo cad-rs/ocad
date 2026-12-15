@@ -538,6 +538,68 @@ pub(crate) fn walk_face_loops(
                     uv_raw.0 = unwrap_axis(uv_raw.0, prev.x, u_period);
                     uv_raw.1 = unwrap_axis(uv_raw.1, prev.y, v_period);
                 }
+                // At a cone apex the angle is undefined (atan2 at zero
+                // radius). The reference's pole parameter decides it from the
+                // edge's own geometry: the angle of a point a hair beside the
+                // pole along the tangent toward the run's neighboring sample.
+                // A pole the run departs from (its first sample) takes the
+                // whole-period image that keeps the loop's angular cluster
+                // tight; a pole the run arrives at (its last sample) continues
+                // the run's own branch. The previous sample's angle is the
+                // fallback.
+                if uv_raw.0.is_finite() && uv_raw.1.is_finite() && eval.at_angular_pole(pos) {
+                    let neighbor_step = if step + 1 < n { step + 1 } else { step - 1 };
+                    let neighbor_idx = if forward {
+                        neighbor_step
+                    } else {
+                        n - 1 - neighbor_step
+                    };
+                    let toward = samples.parameters[neighbor_idx];
+                    let tangent = edge_geom
+                        .curve
+                        .derivative(samples.parameters[idx])
+                        .ok()
+                        .map(|d| d * (toward - samples.parameters[idx]).signum());
+                    let mut decided = false;
+                    if let Some(tangent) = tangent
+                        && tangent.norm() > 1e-14
+                    {
+                        let beside = pos + tangent.normalize() * 1e-3;
+                        if let Ok((beside_u, _)) = eval.project(beside, None) {
+                            if step == 0 && !nodes.is_empty() {
+                                // Departing: pick the image nearest the loop's
+                                // existing angles so the sector stays one
+                                // sheet.
+                                let period = u_period.unwrap_or(std::f64::consts::TAU);
+                                let base = prev_uv.map_or(beside_u, |prev| prev.x);
+                                let k0 = ((base - beside_u) / period).round() as i64;
+                                let mut best = beside_u + k0 as f64 * period;
+                                let mut best_distance = f64::INFINITY;
+                                for k in k0 - 1..=k0 + 1 {
+                                    let candidate = beside_u + k as f64 * period;
+                                    let distance = nodes
+                                        .iter()
+                                        .map(|node| (candidate - node.uv.x).abs())
+                                        .fold(f64::INFINITY, f64::min);
+                                    if distance < best_distance {
+                                        best_distance = distance;
+                                        best = candidate;
+                                    }
+                                }
+                                uv_raw.0 = best;
+                            } else {
+                                uv_raw.0 = match prev_uv {
+                                    Some(prev) => unwrap_axis(beside_u, prev.x, u_period),
+                                    None => beside_u,
+                                };
+                            }
+                            decided = true;
+                        }
+                    }
+                    if !decided && let Some(prev) = prev_uv {
+                        uv_raw.0 = prev.x;
+                    }
+                }
                 let uv = Vector2::new(uv_raw.0, uv_raw.1);
                 if let Some(last) = nodes.last() {
                     if last.gid == gid && uv_close(last.uv, uv) {
@@ -638,18 +700,18 @@ pub(crate) fn mesh_face(
                 }
                 return Err(TessError::Triangulation);
             }
-            if !ok {
-                return Err(TessError::Triangulation);
-            }
+            // A loop whose endpoints sit on different period images is a
+            // pole-touching sector (the reference's one-sheet rule: only a
+            // whole-period drift makes a winding loop); the triangulation
+            // closes the polygon across the corner.
         }
         if nodes.len() < 3 {
             return Err(TessError::Triangulation);
         }
-        if closes {
-            regular.push(nodes);
-        } else {
-            return Err(TessError::Triangulation);
-        }
+        // A pole-touching sector's loop is a closed region without being
+        // point-closed (its corners sit on different period images); the
+        // triangulation closes the polygon across the corner.
+        regular.push(nodes);
     }
     // A vertex window with no loops is a rectangular parameter restriction.
     if regular.is_empty() && winding.is_empty() {
