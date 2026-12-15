@@ -2885,6 +2885,15 @@ fn march_param_pair_impl(
             let fine_b = build_mesh(b, &mesh_b, nu_b * 3, nv_b * 3);
             let fine = interfere(&fine_a, &fine_b, Some((&points, radius)));
             raw.extend(fine);
+        } else {
+            // The coarse pass saw nothing: a grazing crossing may hide
+            // under the linear mesh's chord error (the reference's
+            // IntPolyh refines adaptively), so one global finer pass
+            // runs before the pair is declared empty. Only pairs the
+            // coarse pass missed pay for this.
+            let fine_a = build_mesh(a, &mesh_a, nu_a * 3, nv_a * 3);
+            let fine_b = build_mesh(b, &mesh_b, nu_b * 3, nv_b * 3);
+            raw = interfere(&fine_a, &fine_b, None);
         }
 
         seeds.clear();
