@@ -1861,7 +1861,11 @@ fn anchor_ring_at_seam(
             .ok_or(TessError::Triangulation)
     };
     let (_, gap) = nearest(&ring)?;
-    let ring = if gap <= 1e-5 * (1.0 + u_s.abs()) {
+    // A sample within the walk's endpoint drift of the meridian anchors the
+    // ring (the whole ring shifts onto it — uv only, the 3D points stay).
+    // Cutting in that gray zone would plant a sliver next to an existing
+    // sample; beyond it the meridian truly falls in a sample gap.
+    let ring = if gap <= 1e-5 * (2.0 + 2.0 * pu) {
         ring
     } else {
         // The meridian's image inside the ring's one-period span falls
@@ -1903,13 +1907,29 @@ fn anchor_ring_at_seam(
         im
     }));
     let mut out = doubled[k..k + ring.len()].to_vec();
-    let shift = u_s - out[0].uv.x;
+    // The doubled chain repeats the walk's closure point: its end sample and
+    // its shifted start sample are the same physical vertex (up to the walk's
+    // endpoint drift). The rotated circuit crosses that joint whenever the
+    // anchor is not the chain's own start, and the pair's leftover drift
+    // becomes a sliver constraint, so keep the closure point once — the
+    // reference's re-root rule.
+    let mut kept: Vec<FaceNode> = Vec::with_capacity(out.len());
+    for node in out.drain(..) {
+        if let Some(last) = kept.last() {
+            let drift = (last.uv - node.uv).norm();
+            if last.gid == node.gid && drift <= 1e-5 * (2.0 + last.uv.norm() + node.uv.norm()) {
+                continue;
+            }
+        }
+        kept.push(node);
+    }
+    let shift = u_s - kept[0].uv.x;
     if shift != 0.0 {
-        for n in &mut out {
+        for n in &mut kept {
             n.uv.x += shift;
         }
     }
-    Ok(out)
+    Ok(kept)
 }
 
 #[cfg(test)]
@@ -1951,5 +1971,50 @@ mod tests {
         orient_regular_loops(&mut loops);
         assert!(polygon_signed_area(&loops[0]) > 0.0);
         assert!(polygon_signed_area(&loops[1]) < 0.0);
+    }
+
+    #[test]
+    fn rotated_circuit_drops_the_closure_duplicate() {
+        // A rising ring whose closure point drifts past the uv_close
+        // tolerance (real walks drift up to the classification bound): the
+        // rotated circuit crosses the doubled chain's joint, and the leftover
+        // drift must not survive as a sliver constraint.
+        let tau = std::f64::consts::TAU;
+        let cyl = ocad_geom::Cylinder::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::z(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            1.0,
+        )
+        .unwrap();
+        let surface = Surface::Cylinder(cyl);
+        let eval = SurfaceEval::new(&surface);
+        let mut pool = VertexPool::new();
+        let drift = -8.0e-5;
+        let mut ring = Vec::new();
+        for i in 0..=16usize {
+            let u = -tau + 2.0e-4 + tau * i as f64 / 16.0 + if i == 16 { drift } else { 0.0 };
+            ring.push(FaceNode {
+                uv: Vector2::new(u, 5.0),
+                gid: if i == 0 || i == 16 { 7 } else { i as u32 },
+                pos: Point3::new(u.cos(), u.sin(), 5.0),
+                source: None,
+                normal: None,
+            });
+        }
+        let rotated = anchor_ring_at_seam(ring, 0.0, tau, &eval, &mut pool).unwrap();
+        assert_eq!(rotated.len(), 16);
+        assert!((rotated[0].uv.x - 0.0).abs() < 1e-12);
+        for pair in rotated.windows(2) {
+            assert!(
+                pair[0].gid != pair[1].gid,
+                "consecutive nodes share a vertex: {} and {}",
+                pair[0].uv,
+                pair[1].uv
+            );
+        }
+        let tail = 15.0 * tau / 16.0;
+        assert!((rotated[rotated.len() - 1].uv.x - tail).abs() < 1e-3);
     }
 }
