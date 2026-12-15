@@ -1054,9 +1054,26 @@ impl GeometryMapper {
                 if vector.magnitude < 1e-12 {
                     return Err(Skip::Bad("line direction vector has zero magnitude"));
                 }
-                let line = Line2::try_new(origin, direction)
-                    .map_err(|_| Skip::Bad("2D line did not validate"))?;
-                self.built.insert(id, Built::Curve2(Curve2::Line(line)));
+                // A non-unit vector magnitude scales the parameter: p(t)
+                // walks origin + unit_dir * magnitude * t, like the 3D
+                // branch. The arc-length line carrier cannot hold that, so
+                // such a line becomes its degree-1 segment over the unit
+                // range (the same shape scale_pcurve builds for lines).
+                if (vector.magnitude - 1.0).abs() <= 1e-12 {
+                    let line = Line2::try_new(origin, direction)
+                        .map_err(|_| Skip::Bad("2D line did not validate"))?;
+                    self.built.insert(id, Built::Curve2(Curve2::Line(line)));
+                    return Ok(());
+                }
+                let end = origin + direction * vector.magnitude;
+                let controls = vec![
+                    nalgebra::Vector4::new(origin.x, origin.y, 0.0, 1.0),
+                    nalgebra::Vector4::new(end.x, end.y, 0.0, 1.0),
+                ];
+                let segment = BSplineCurve::try_new(1, vec![0.0, 0.0, 1.0, 1.0], controls)
+                    .map_err(|_| Skip::Bad("2D line segment did not validate"))?;
+                self.built
+                    .insert(id, Built::Curve2(Curve2::Spline(segment)));
                 Ok(())
             }
             MappedPoint::P3(origin) => {
@@ -2442,12 +2459,19 @@ mod tests {
         assert_eq!(frame.origin, Point2::new(1.0, 2.0));
         assert!((frame.x - Vector2::new(0.0, -1.0)).norm() < 1e-12);
         assert!((frame.y - Vector2::new(1.0, 0.0)).norm() < 1e-12);
-        let Some(Curve2::Line(line)) = file.model.curve2d(4) else {
-            panic!("expected 2D line");
+        // The vector magnitude 3 scales the parameter, so the line is its
+        // degree-1 segment over the unit range: p(t) = (1,2) + (0,-6) t.
+        let Some(Curve2::Spline(line)) = file.model.curve2d(4) else {
+            panic!("expected 2D line segment");
         };
-        assert_eq!(line.origin(), Point2::new(1.0, 2.0));
-        assert!((line.derivative() - Vector2::new(0.0, -1.0)).norm() < 1e-12);
-        assert_eq!(line.point(3.0), Point2::new(1.0, -1.0));
+        let p = |t: f64| {
+            let q = line.point(t).unwrap();
+            Point2::new(q.x, q.y)
+        };
+        assert_eq!(p(0.0), Point2::new(1.0, 2.0));
+        assert_eq!(p(1.0), Point2::new(1.0, -1.0));
+        let q = p(1.0 / 3.0);
+        assert!((q.x - 1.0).abs() < 1e-12 && (q.y - 1.0).abs() < 1e-12);
         let Some(Curve2::Circle(circle)) = file.model.curve2d(6) else {
             panic!("expected 2D circle");
         };
@@ -3887,6 +3911,9 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let Some(Curve2::Trimmed(trim2)) = file.model.curve2d(13) else {
             panic!("2D trimmed curve did not map");
         };
-        assert!((trim2.u1 - 1.0).abs() < 1e-12 && (trim2.u2 - 4.0).abs() < 1e-12);
+        // Raw trim parameters survive on the segment basis (factor 1); the
+        // parameter alignment of trimmed line pcurves over unit-range
+        // segments stays a recorded gap.
+        assert!((trim2.u1 - 0.5).abs() < 1e-12 && (trim2.u2 - 2.0).abs() < 1e-12);
     }
 }

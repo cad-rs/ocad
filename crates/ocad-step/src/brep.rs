@@ -493,6 +493,25 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
     if (uf - 1.0).abs() <= 1e-12 && (vf - 1.0).abs() <= 1e-12 {
         return Some(curve.clone());
     }
+    // A degree-1 two-pole segment (a line whose magnitude the carrier could
+    // not hold) re-knots onto the edge's own range, so its parameters line
+    // up with the edge after the axis scale.
+    if let Curve2::Spline(spline) = curve {
+        if spline.degree() == 1 && spline.controls().len() == 2 {
+            let lo = range.0.min(range.1);
+            let hi = range.0.max(range.1);
+            if lo.is_finite() && hi.is_finite() && hi > lo {
+                let poles: Vec<Vector4<f64>> = spline
+                    .controls()
+                    .iter()
+                    .map(|c| Vector4::new(c.x * uf, c.y * vf, 0.0, c.w))
+                    .collect();
+                return BSplineCurve::try_new(1, vec![lo, lo, hi, hi], poles)
+                    .ok()
+                    .map(Curve2::Spline);
+            }
+        }
+    }
     match curve {
         Curve2::Line(line) => {
             let lo = range.0.min(range.1);
@@ -1693,5 +1712,315 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             }
             other => panic!("expected ellipse, got {other:?}"),
         }
+    }
+
+    // A one-inch-radius, two-inch-tall cylinder whose plane angle unit is
+    // DEGREE: the seam edge carries two seam pcurves (u = 0 and u = 360
+    // degrees), the rims and caps carry circle pcurves, every length is
+    // authored in inches. The whole chain runs on file text only: parse,
+    // build, then consume the pcurves in tessellation.
+    const CYLINDER_INCH_DEGREE_SEAM: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n\
+#3=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1);\n\
+#4=( CONVERSION_BASED_UNIT('INCH',#3) LENGTH_UNIT() NAMED_UNIT(#2) );\n\
+#5=( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );\n\
+#6=( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );\n\
+#7=DIMENSIONAL_EXPONENTS(0.,0.,0.,0.,0.,0.,0.);\n\
+#8=PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.017453292519943295),#5);\n\
+#9=( CONVERSION_BASED_UNIT('DEGREE',#8) NAMED_UNIT(#7) PLANE_ANGLE_UNIT() );\n\
+#10=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(3.937007874015748E-9),#4,'distance_accuracy_value','confusion accuracy');\n\
+#11=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#10)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#4,#9,#6)) REPRESENTATION_CONTEXT('','3D') );\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=DIRECTION('',(0.,0.,1.));\n\
+#22=DIRECTION('',(1.,0.,0.));\n\
+#23=AXIS2_PLACEMENT_3D('',#20,#21,#22);\n\
+#24=CARTESIAN_POINT('',(0.,0.,2.));\n\
+#25=AXIS2_PLACEMENT_3D('',#24,#21,#22);\n\
+#26=CIRCLE('',#23,1.);\n\
+#27=CIRCLE('',#25,1.);\n\
+#28=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#29=VERTEX_POINT('',#28);\n\
+#30=CARTESIAN_POINT('',(1.,0.,2.));\n\
+#31=VERTEX_POINT('',#30);\n\
+#32=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#33=VECTOR('',#21,2.);\n\
+#34=LINE('',#32,#33);\n\
+#36=EDGE_CURVE('',#29,#31,#34,.T.);\n\
+#37=EDGE_CURVE('',#29,#29,#26,.T.);\n\
+#38=EDGE_CURVE('',#31,#31,#27,.T.);\n\
+#39=ORIENTED_EDGE('',*,*,#37,.T.);\n\
+#40=ORIENTED_EDGE('',*,*,#36,.T.);\n\
+#41=ORIENTED_EDGE('',*,*,#38,.F.);\n\
+#42=ORIENTED_EDGE('',*,*,#36,.F.);\n\
+#43=EDGE_LOOP('',(#39,#40,#41,#42));\n\
+#44=FACE_OUTER_BOUND('',#43,.T.);\n\
+#45=CYLINDRICAL_SURFACE('',#23,1.);\n\
+#46=ADVANCED_FACE('',(#44),#45,.T.);\n\
+#47=ORIENTED_EDGE('',*,*,#37,.F.);\n\
+#48=EDGE_LOOP('',(#47));\n\
+#49=FACE_OUTER_BOUND('',#48,.T.);\n\
+#50=PLANE('',#23);\n\
+#51=ADVANCED_FACE('',(#49),#50,.T.);\n\
+#52=ORIENTED_EDGE('',*,*,#38,.T.);\n\
+#53=EDGE_LOOP('',(#52));\n\
+#54=FACE_OUTER_BOUND('',#53,.T.);\n\
+#55=PLANE('',#25);\n\
+#56=ADVANCED_FACE('',(#54),#55,.T.);\n\
+#57=CLOSED_SHELL('',(#46,#51,#56));\n\
+#58=MANIFOLD_SOLID_BREP('',#57);\n\
+#60=CARTESIAN_POINT('',(0.,0.));\n\
+#61=DIRECTION('',(0.,1.));\n\
+#62=VECTOR('',#61,2.);\n\
+#63=LINE('',#60,#62);\n\
+#64=DEFINITIONAL_REPRESENTATION('',(#63),#68);\n\
+#65=CARTESIAN_POINT('',(360.,0.));\n\
+#66=LINE('',#65,#62);\n\
+#67=DEFINITIONAL_REPRESENTATION('',(#66),#68);\n\
+#68=( GEOMETRIC_REPRESENTATION_CONTEXT(2) GLOBAL_UNIT_ASSIGNED_CONTEXT((#4,#9)) REPRESENTATION_CONTEXT('','2D SPACE') );\n\
+#69=PCURVE('',#45,#64);\n\
+#70=PCURVE('',#45,#67);\n\
+#71=SURFACE_CURVE('',#34,(#69,#70),.PCURVE_S1.);\n\
+#80=CARTESIAN_POINT('',(0.,0.));\n\
+#81=DIRECTION('',(1.,0.));\n\
+#82=AXIS2_PLACEMENT_2D('',#80,#81);\n\
+#83=CIRCLE('',#82,1.);\n\
+#84=DEFINITIONAL_REPRESENTATION('',(#83),#68);\n\
+#85=PCURVE('',#50,#84);\n\
+#86=SURFACE_CURVE('',#26,(#85),.PCURVE_S1.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn an_inch_degree_cylinder_consumes_seam_pcurves_end_to_end() {
+        // The seam edge rides its surface curve, so the two seam pcurves are
+        // reachable from the file text alone.
+        let text = CYLINDER_INCH_DEGREE_SEAM
+            .replace(
+                "#36=EDGE_CURVE('',#29,#31,#34,.T.);\n",
+                "#36=EDGE_CURVE('',#29,#31,#71,.T.);\n",
+            )
+            .replace(
+                "#37=EDGE_CURVE('',#29,#29,#26,.T.);\n",
+                "#37=EDGE_CURVE('',#29,#29,#86,.T.);\n",
+            );
+        let file = parse_text(&text);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert!((file.units.length_to_mm - 25.4).abs() < 1e-9);
+        let angle = file.units.angle_to_rad;
+        assert!((angle - std::f64::consts::PI / 180.0).abs() < 1e-12);
+
+        let body = solid_body(&file, 58, &Tolerances::spike()).unwrap();
+        assert_eq!(body.topo().len_faces(), 3);
+        let (bottom, side) = {
+            let mut bottom = None;
+            let mut side = None;
+            for fi in 0..body.topo().len_faces() {
+                let id = FaceId(fi as u32);
+                let geometry = body.face(id).unwrap();
+                match geometry.surface {
+                    Surface::Cylinder(_) => side = Some(id),
+                    Surface::Plane(_)
+                        if geometry.surface.point(0.0, 0.0).unwrap().z.abs() < 1e-9 =>
+                    {
+                        bottom = Some(id);
+                    }
+                    _ => {}
+                }
+            }
+            (bottom.unwrap(), side.unwrap())
+        };
+        // The seam edge is the side face's only use with distinct ends.
+        let seam = body
+            .topo()
+            .face_loops(side)
+            .unwrap()
+            .iter()
+            .flat_map(|lp| &lp.uses)
+            .map(|u| u.edge)
+            .find(|&e| {
+                let geometry = body.edge(e).unwrap();
+                !geometry.degenerated && body.topo().edge_start(e) != body.topo().edge_end(e)
+            })
+            .unwrap();
+
+        // Both seam branches attached: the Forward use rides u = 0, the
+        // Reversed use rides u = 2 pi (360 degrees scaled), v in millimetres.
+        let geometry = body.edge(seam).unwrap();
+        let mid = 0.5 * (geometry.range.0 + geometry.range.1);
+        let forward = body
+            .edge_parameter_to_uv_for_use(side, seam, Sense::Forward, mid)
+            .unwrap();
+        let reversed = body
+            .edge_parameter_to_uv_for_use(side, seam, Sense::Reversed, mid)
+            .unwrap();
+        let tau = std::f64::consts::TAU;
+        assert!(
+            ((reversed.x - forward.x).abs() - tau).abs() < 1e-9,
+            "reversed seam uv {reversed:?} vs forward {forward:?}"
+        );
+        assert!(
+            (forward.y - 25.4).abs() < 1e-9,
+            "forward seam v {forward:?}"
+        );
+        assert!(
+            (reversed.y - 25.4).abs() < 1e-9,
+            "reversed seam v {reversed:?}"
+        );
+
+        // The cap's circle pcurve is present and scaled to millimetres.
+        let bottom_rim = {
+            let loops = body.topo().face_loops(bottom).unwrap();
+            loops[0].uses[0].edge
+        };
+        let uv = body
+            .edge_parameter_to_uv_for_use(
+                bottom,
+                bottom_rim,
+                Sense::Forward,
+                std::f64::consts::FRAC_PI_2,
+            )
+            .unwrap();
+        assert!(
+            (uv.x - 0.0).abs() < 1e-9 && (uv.y - 25.4).abs() < 1e-9,
+            "bottom rim uv {uv:?}"
+        );
+
+        // The full chain: tessellation consumes the pcurve UVs, stays on the
+        // cylinder, and the solid area matches the closed form.
+        let mesh = ocad_tess::tessellate_body(&body, &ocad_tess::TessellationParams::new(0.1, 0.5))
+            .unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        for v in &mesh.vertices {
+            let r = (v[0] * v[0] + v[1] * v[1]).sqrt();
+            assert!((r - 25.4).abs() < 0.2, "vertex radius {r} at {v:?}");
+            assert!((-1e-9..=50.8 + 1e-9).contains(&v[2]), "vertex z {v:?}");
+        }
+        let mut area = 0.0;
+        for tri in &mesh.triangles {
+            let p: Vec<nalgebra::Point3<f64>> = tri
+                .iter()
+                .map(|&i| nalgebra::Point3::from(mesh.vertices[i as usize]))
+                .collect();
+            area += 0.5 * (p[1] - p[0]).cross(&(p[2] - p[0])).norm();
+        }
+        let exact = tau * 25.4 * 50.8 + 2.0 * std::f64::consts::PI * 25.4 * 25.4;
+        assert!(
+            (area - exact).abs() / exact < 0.02,
+            "area {area} vs exact {exact}"
+        );
+    }
+
+    #[test]
+    fn a_trimmed_two_d_pcurve_scales_its_trim_values() {
+        // The bottom cap's pcurve is a TRIMMED_CURVE of the cap circle with
+        // parameter trims 0 and 360 degrees; the trim values must land in
+        // radians (0..tau) after the file's plane-angle scaling.
+        let text = CYLINDER_INCH_DEGREE_SEAM
+            .replace(
+                "#36=EDGE_CURVE('',#29,#31,#34,.T.);\n",
+                "#36=EDGE_CURVE('',#29,#31,#71,.T.);\n",
+            )
+            .replace(
+                "#37=EDGE_CURVE('',#29,#29,#26,.T.);\n",
+                "#37=EDGE_CURVE('',#29,#29,#86,.T.);\n",
+            )
+            .replace(
+                "#84=DEFINITIONAL_REPRESENTATION('',(#83),#68);\n",
+                "#87=TRIMMED_CURVE('',#83,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(360.)),.T.,.PARAMETER.);\n#84=DEFINITIONAL_REPRESENTATION('',(#87),#68);\n",
+            );
+        let file = parse_text(&text);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let body = solid_body(&file, 58, &Tolerances::spike()).unwrap();
+        let bottom = (0..body.topo().len_faces())
+            .map(|fi| FaceId(fi as u32))
+            .find(|&id| {
+                matches!(body.face(id).unwrap().surface, Surface::Plane(_))
+                    && body
+                        .face(id)
+                        .unwrap()
+                        .surface
+                        .point(0.0, 0.0)
+                        .unwrap()
+                        .z
+                        .abs()
+                        < 1e-9
+            })
+            .unwrap();
+        let rim = body.topo().face_loops(bottom).unwrap()[0].uses[0].edge;
+        let pcurve = body.face_pcurve(bottom, rim).unwrap();
+        let Curve2::Trimmed(trimmed) = &pcurve.curve else {
+            panic!("expected a trimmed pcurve, got {:?}", pcurve.curve);
+        };
+        assert!((trimmed.u1 - 0.0).abs() < 1e-9);
+        assert!(
+            (trimmed.u2 - std::f64::consts::TAU).abs() < 1e-6,
+            "u2 {}",
+            trimmed.u2
+        );
+        // Half the rim sits at (-R, 0) in the cap's parameter plane.
+        let uv = body
+            .edge_parameter_to_uv_for_use(bottom, rim, Sense::Forward, std::f64::consts::PI)
+            .unwrap();
+        assert!(
+            (uv.x + 25.4).abs() < 1e-9 && uv.y.abs() < 1e-9,
+            "rim uv at pi {uv:?}"
+        );
+        let mesh = ocad_tess::tessellate_body(&body, &ocad_tess::TessellationParams::new(0.1, 0.5))
+            .unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+    }
+
+    #[test]
+    fn a_same_sense_false_seam_stays_aligned_with_its_pcurves() {
+        // EDGE_CURVE same_sense = .F. on the seam: the topology keeps its
+        // vertices and the pcurve UVs must keep v = 0 at the bottom vertex.
+        let text = CYLINDER_INCH_DEGREE_SEAM.replace(
+            "#36=EDGE_CURVE('',#29,#31,#34,.T.);\n",
+            "#36=EDGE_CURVE('',#29,#31,#71,.F.);\n",
+        );
+        let file = parse_text(&text);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let body = solid_body(&file, 58, &Tolerances::spike()).unwrap();
+        let side = (0..body.topo().len_faces())
+            .map(|fi| FaceId(fi as u32))
+            .find(|&id| matches!(body.face(id).unwrap().surface, Surface::Cylinder(_)))
+            .unwrap();
+        let seam = body
+            .topo()
+            .face_loops(side)
+            .unwrap()
+            .iter()
+            .flat_map(|lp| &lp.uses)
+            .map(|u| u.edge)
+            .find(|&e| body.topo().edge_start(e) != body.topo().edge_end(e))
+            .unwrap();
+        let geometry = body.edge(seam).unwrap();
+        eprintln!(
+            "DBG range {:?} p0 {:?} p1 {:?}",
+            geometry.range,
+            geometry.curve.point(geometry.range.0),
+            geometry.curve.point(geometry.range.1)
+        );
+        let pc = body.face_pcurve(side, seam).unwrap();
+        eprintln!(
+            "DBG pcurve range {:?} c0 {:?} c1 {:?}",
+            pc.range,
+            pc.curve.point(pc.range.0),
+            pc.curve.point(pc.range.1)
+        );
+        // Parameter 0 still sits at the bottom vertex.
+        let p0 = geometry.curve.point(geometry.range.0).unwrap();
+        assert!((p0.x - 25.4).abs() < 1e-9 && p0.y.abs() < 1e-9 && p0.z.abs() < 1e-9);
+        let uv0 = body
+            .edge_parameter_to_uv_for_use(side, seam, Sense::Forward, geometry.range.0)
+            .unwrap();
+        assert!(uv0.y.abs() < 1e-9, "uv at the bottom vertex {uv0:?}");
+        let uv1 = body
+            .edge_parameter_to_uv_for_use(side, seam, Sense::Forward, geometry.range.1)
+            .unwrap();
+        assert!((uv1.y - 50.8).abs() < 1e-9, "uv at the top vertex {uv1:?}");
+        let mesh = ocad_tess::tessellate_body(&body, &ocad_tess::TessellationParams::new(0.1, 0.5))
+            .unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
     }
 }
