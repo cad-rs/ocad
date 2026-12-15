@@ -39,7 +39,7 @@ macro_rules! specimen {
     };
 }
 
-const SPECIMENS: [Specimen; 40] = [
+const SPECIMENS: [Specimen; 41] = [
     specimen! {
         name: "bug139",
         a: "OCC139-1.draw",
@@ -853,6 +853,29 @@ restore /Users/alex/works/opencascade-dataset-7.9.0/brep/bug29910_f2.brep f2
 set log [bopcurves f1 f2 -2d]
 puts "TRUTH:bop.log:[join [split $log "\n"] " | "]"
 bsection result f1 f2
+puts "TRUTH:nbshapes:[join [split [nbshapes result] "\n"] " | "]"
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug30082",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+cylinder s1 -106.471129473161 -64.3442185874231 -19.25 1 0 0 0 0 -1 0.25
+cylinder s2 -124.971129473161 -67.0942185874231 -20.5 0 0 1 1 0 -0 3
+set n [intersect res s1 s2 1.0e-4]
+puts "TRUTH:count:[llength $n]"
+foreach c [lsort $n] {
+  mkedge e_$c $c
+  baddobjects e_$c
+}
+bfillds
+bbuild result
 puts "TRUTH:nbshapes:[join [split [nbshapes result] "\n"] " | "]"
 "#,
         ),

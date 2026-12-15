@@ -3161,6 +3161,11 @@ fn march_param_pair_impl(
                     });
                     if crossed {
                         closed = true;
+                        // Close the loop exactly at the seed point: the
+                        // crossing step stops near it, and the stored
+                        // curve's two ends must meet (the reference's
+                        // closed WLine).
+                        record_walk_endpoint(sink, sink_m, pa, seed_metric, extent * 1.0e-5);
                         break; // closed the loop
                     }
                 }

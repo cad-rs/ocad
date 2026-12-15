@@ -212,11 +212,14 @@ pub struct Session {
     /// `bopcommon`/`bopfuse`/`bopcut`/`boptuc` consume it.
     pub bop_pair: Option<(String, String)>,
     /// The cumulative BOP object/tool lists (`baddobjects`/`baddtools`
-    /// append, `bclearobjects`/`bcleartools` drop). Names resolve at
-    /// consumption time; a missing name is the reference's null-shape
-    /// entry.
-    pub bop_objects: Vec<String>,
+    /// append, `bclearobjects`/`bcleartools` drop). Objects are snapshotted
+    /// when added (the reference stores shape handles, so reusing a DRAW
+    /// variable name keeps the earlier shape); a missing name appends a
+    /// null entry.
+    pub bop_objects: Vec<Option<Body>>,
     pub bop_tools: Vec<String>,
+    /// The object snapshot `bfillds` prepared for the partition builders.
+    pub bop_partition: Option<Vec<Body>>,
     /// The direct children of a restored compound shape, in file order:
     /// the reference `explode name` without a type letter stores these as
     /// `name_1..`. The flat body arena cannot keep the mixed-type compound
@@ -251,6 +254,7 @@ impl Session {
             bop_pair: None,
             bop_objects: Vec::new(),
             bop_tools: Vec::new(),
+            bop_partition: None,
             shape_children: HashMap::new(),
         }
     }

@@ -578,6 +578,19 @@ impl Registry {
                     bind: None,
                     handler: boptest::bcleartools,
                 },
+                // The partition pair (the reference's BOPTest partition
+                // command library): the edge partition prepared by the
+                // filler and built into the named result shape.
+                Command {
+                    name: "bfillds",
+                    bind: None,
+                    handler: boptest::bfillds,
+                },
+                Command {
+                    name: "bbuild",
+                    bind: Some(Bind::Arg),
+                    handler: boptest::bbuild,
+                },
                 // The bare face-face section probe (the reference's
                 // BOPTest boolean command library).
                 Command {

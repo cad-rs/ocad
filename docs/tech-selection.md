@@ -3618,3 +3618,93 @@ census 清掉 `bopargcheck 1`，`Error: 1` 定位见下（非缺命令）。
 `xtask` all-targets clippy (`-D warnings -A missing_docs`) 全通过。
 共享工作树中并发会话提交 `f137ebf` (ocad-brep/build/step/tess) 未触碰、
 未纳入本片。
+
+## 53. Edge-only `bfillds`/`bbuild`、对象快照与闭合线端点收尾 (2026-12-15, intss 延续片 I20)
+
+**本片定位**: 清 census `bfillds 11`：按 rcad-draw 的 DRAW 命令面实现
+edge-only 的 `bfillds`/`bbuild`，修正 `baddobjects` 的对象快照语义，
+并让 4D 行走闭环在种子点精确闭合。全扫
+`82 passed, 27 failed, 102 skipped (command=15, data=87)` →
+**85 passed, 35 failed, 91 skipped (command=4, data=87)**；转绿 3 案
+(`bug29972_1`、`bug29972_2`、`bug30082_2`)，其余 8 个原 census skip 案
+按预期进入 failed 并暴露既有几何/容差差异；原有 27 失败集合完全不变。
+census 剩: settolerance 1, clknots 1, binrestore 1, Error:1。
+
+**调研记录**:
+- 余项 census 的纯几何/参考口径排查:
+  * `bug25950` (`clknots`/`compound`): s1 为半径 3 球面、s2 为同球面 x 轴
+    放大 2 倍的椭球 (brep 有理二次周期样条)；数学交线为 x=0 平面内半径 3
+    的整圆 (长 6π≈18.8496)。ocad 返回两条经线半圆 (各长 3π)，与数学真值
+    一致；参考 `DRAWEXE-8.0.2` 在该数据集上 `intersect` 抛
+    `Geom_BSplineSurface::PeriodicNormalization: Uparameter is too great
+    number` 异常 (语料期望 3 条曲线、`result` 长 37.721 与 TODO 记录的
+    参考 18.853 本身口径混乱)。按 `bug30703` 先例记录为参考/脚本口径
+    不一致，不为此改引擎；`clknots`/`compound` 亦暂不单独落地。
+  * 11 个 `bfillds` 案的参考/我们曲线计数 (DRAWEXE 8.0.2 与
+    `temp/intss-diag` 对比): `bug29972_1/2` 2 vs 2、`bug30082_2` 4 vs 4
+    一致；`bug23176` 参考 4 (长曲线 1280.99 + 闭合环 642.11/639.96 +
+    两端点间 1.076 短弧) vs 我们 3 (缺 1.076 短弧)；`bug24429` 参考 8
+    vs 我们 2 (缺一侧环)；`bug29972_3` 语料期望 6 vs 我们 4；
+    `bug29807_i5002` 参考 2 条闭合环 (端点 p0==p1) vs 我们 2 条中一条
+    端点差 2e-5、另一条差 ~1e-9；`bug23948_1` 参考容差口径期望 1e-6
+    而 ours 3.32e-10 (§44 参考近似噪声)；`bug29994`、`bug567_1/2`
+    语料期望计数 (1 / 10 / 1) 与现输出不符。
+- `baddobjects` 语义: OCCT `BOPTest_ObjCommands.cxx` L173-189 把
+  `DBRep::Get(a[i])` 得到的 `TopoDS_Shape` 句柄追加进
+  `BOPTest_Objects::Shapes()`，因此脚本里 `mkedge ee res_$ic;
+  baddobjects ee` 复用变量名仍保留每条不同的边；ocad 旧实现存名字、
+  bfillds 时解析，会全部指到最后一条边。已改为 `baddobjects` 时快照
+  `Body` (`Vec<Option<Body>>`，缺名仍入 null 项)。
+- `bfillds`/`bbuild` 命令面/守卫文案参考 rcad-draw
+  `bop_consumer.rs` L73-178 (`bfillds`: args>1 报错帮助、空对象
+  `No objects to process\n`、`-t` 计时与 unrecognised key
+  `Warning: invalid key\n`；`bbuild`: `Prepare PaveFiller first\n`、
+  `Result is a null shape\n`、`Tps: %7.2lf` 行)。rcad 的完整实现依赖
+  `PaveFiller`/`Builder` 引擎；ocad 本片只做 edge-only 分区消费层
+  (记录分歧：bfillds 仅快照对象，求交/焊接在 bbuild 完成；非边对象
+  不处理；未实现 `bbop`/`bapibuild` 等)。
+- 闭环收尾: reference 的闭合 WLine 两端点精确重合 (`bug29807_i5002`
+  probe 实测 p0==p1)；ocad 4D 行走 `crossed` 收尾缺 §46 在隐式行走上
+  已补的种子点落位，导致 `bug29807_i5002` res_2 端点差 ~1e-9 (res_1
+  另差 2e-5 属另一端点提前停，留后续)。
+
+**落地**:
+- `ocad-draw/src/session.rs`: `bop_objects: Vec<Option<Body>>` (加入时
+  快照，缺名 null)，新增 `bop_partition: Option<Vec<Body>>` (bfillds 准备
+  给 bbuild 的对象快照)。
+- `ocad-draw/src/boptest.rs`:
+  * `baddobjects` 追加 `session.shape(name)` 快照；`boplist_round_trips`
+    单测更新并钉住变量名复用保留两形状。
+  * `bfillds [-t]`: 守卫/文案如上；收集快照对象存 `bop_partition`。
+  * `bbuild result [-t]`: 从 `bop_partition` 收集每条边的 curve/range/
+    端点/容忍度；按 `ocad_kernel::precision::LINEAR` (1e-7) 焊接重合
+    端点 (与 mkedge 顶点容差口径一致)，边容忍度取输入容忍度与两端
+    焊接位移的较大值；以 `BodyBuilder` 建立裸边/顶点体并存入 `result`；
+    空结果输出 `Result is a null shape\n`。新增单测
+    `bfillds_bbuild_weld_reused_edge_variables` 覆盖 `ee` 复用焊接与守卫。
+  * `registry.rs`: 注册 `bfillds` (bind None) 与 `bbuild` (bind Arg)。
+- `ocad-geomalgo/src/param_surface.rs`: `march_param_pair_impl` 的
+  `crossed` 闭环收尾调用 `record_walk_endpoint(..., pa, seed_metric,
+  extent*1e-5)`，把闭环端点精确落到种子点 (对齐 §46 隐式闭环与参考
+  闭合线端点重合)。
+- `xtask/src/probe_intss.rs`: 增 `bug30082` chain specimen (共 41)，
+  采 `temp/intss-truth/bug30082.json` (参考 count4；nbshapes 3 vertex /
+  4 edge / compound1)。
+
+**语料实证**:
+- 转绿 3 案:
+  * `bug29972_1` / `bug29972_2`: 2 曲线端点焊接成 2 边 2 顶点，
+    `checknbshapes -edge 2` 与 `checksection -r 0` 通过。
+  * `bug30082_2`: 4 曲线端点焊成 3 顶点 4 边，`checksection -r0`、
+    `checkmaxtol -min_tol 2e-7`、`checknbshapes -edge 4 -vertex 3` 全过。
+- 原 census skip 转 failed 8 案 (暴露既有差异): `bug23176` (edge 3 vs 4)、
+  `bug23948_1` (容差 3.32e-10 vs 期望 1e-6)、`bug24429` (edge 2 vs 8)、
+  `bug29807_i5002` (vertex 3 vs 2)、`bug29972_3` (4 vs 期望 6 曲线)、
+  `bug29994` (计数不符)、`bug567_1` (5 vs 期望 10)、(bug567_2 0 vs 1)。
+- 全扫 tally `85 passed, 35 failed, 91 skipped (command=4, data=87)`；
+  原 27 失败不变；census 剩 4 项。
+
+**验证**: ocad-geom 73、ocad-geomalgo 82、ocad-draw lib 137 (新增 1 例)
+全绿；`pin_intss_truth`/`pin_26509_chain` 绿；`ocad-draw`/`ocad-geomalgo`/
+`xtask` all-targets clippy (`-D warnings -A missing_docs`) 全通过。
+共享工作树并发提交 (f137ebf/bbd2db9/eb2c07e 等) 未触碰、未纳入本片。

@@ -1,11 +1,11 @@
 //! The DRAW BOPTest command face for the intersection line: the cumulative
 //! object/tool lists (`baddobjects`, `bclearobjects`, `bcleartools`), the
-//! wire rebuild, and the bare face-face section probe (`bopcurves`), in the
-//! reference output contract. The lists are session state consumed by the
-//! boolean pipeline entry points; `bopcurves` runs the surface-surface
-//! engine on the two faces' carriers and stores the section curves `c_1..`,
-//! printing the `Tolerance Reached=` and count lines the corpus regexps
-//! ride on.
+//! edge-only partition pair (`bfillds`, `bbuild`), the wire rebuild, and the
+//! bare face-face section probe (`bopcurves`), in the reference output
+//! contract. The lists are session state snapshotted at add time; `bopcurves`
+//! runs the surface-surface engine on the two faces' carriers and stores the
+//! section curves `c_1..`, printing the `Tolerance Reached=` and count lines
+//! the corpus regexps ride on.
 
 use crate::bodies::t;
 use crate::session::{CarrierSurface, Session};
@@ -18,8 +18,143 @@ pub fn baddobjects(session: &mut Session, args: &[String]) -> Result<String, Str
     if args.is_empty() {
         return Err(String::new());
     }
-    session.bop_objects.extend(args.iter().cloned());
+    let snapshot: Vec<Option<ocad_brep::Body>> =
+        args.iter().map(|name| session.shape(name)).collect();
+    session.bop_objects.extend(snapshot);
     Ok(String::new())
+}
+
+/// The optional trailing `-t` key of `bfillds`/`bbuild`: returns
+/// `(show_time, invalid_key)`.
+fn timer_flag(tail: &[String]) -> (bool, bool) {
+    match tail.last() {
+        Some(tok) if tok == "-t" => (true, false),
+        Some(_) => (false, true),
+        None => (false, false),
+    }
+}
+
+fn push_elapsed(msg: &mut String, started: std::time::Instant) {
+    msg.push_str(&format!("  Tps: {:7.2}\n", started.elapsed().as_secs_f64()));
+}
+
+/// `bfillds [-t]`: prepares the partition snapshot from the object list.
+/// The edge-only partition supports the corpus section-edge consumers;
+/// the intersection/sewing work lands in `bbuild` (a recorded divergence
+/// from the reference's eager filler — docs/tech-selection.md §53).
+pub fn bfillds(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() > 1 {
+        return Err(String::new());
+    }
+    if session.bop_objects.is_empty() {
+        return Ok("No objects to process\n".to_string());
+    }
+    let (show_time, invalid_key) = timer_flag(args);
+    let mut msg = String::new();
+    if invalid_key {
+        msg.push_str("Warning: invalid key\n");
+    }
+    let started = std::time::Instant::now();
+    let prepared: Vec<ocad_brep::Body> = session.bop_objects.iter().flatten().cloned().collect();
+    session.bop_partition = Some(prepared);
+    if show_time {
+        push_elapsed(&mut msg, started);
+    }
+    Ok(msg)
+}
+
+/// `bbuild result [-t]`: builds the edge partition (General Fuse over the
+/// snapshotted objects): every edge keeps its curve, endpoints within the
+/// linear confusion share a vertex, and the edge tolerance covers the weld
+/// displacement.
+pub fn bbuild(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(String::new());
+    }
+    let name = args[0].clone();
+    let (show_time, invalid_key) = timer_flag(&args[1..]);
+    let mut msg = String::new();
+    if invalid_key {
+        msg.push_str("Warning: invalid key\n");
+    }
+    let Some(partition) = session.bop_partition.as_ref() else {
+        msg.push_str("Prepare PaveFiller first\n");
+        return Ok(msg);
+    };
+    let started = std::time::Instant::now();
+    struct Piece {
+        curve: ocad_brep::Curve3,
+        range: (f64, f64),
+        tolerance: f64,
+        start: nalgebra::Point3<f64>,
+        end: nalgebra::Point3<f64>,
+    }
+    let mut pieces = Vec::new();
+    for body in partition {
+        let topo = body.topo();
+        for k in 0..topo.len_edges() as u32 {
+            let edge = ocad_topo::EdgeId(k);
+            let Ok(geometry) = body.edge(edge) else {
+                continue;
+            };
+            if geometry.degenerated {
+                continue;
+            }
+            let (t0, t1) = geometry.range;
+            let (Ok(start), Ok(end)) = (geometry.curve.point(t0), geometry.curve.point(t1)) else {
+                continue;
+            };
+            pieces.push(Piece {
+                curve: geometry.curve.clone(),
+                range: (t0, t1),
+                tolerance: geometry.tolerance,
+                start,
+                end,
+            });
+        }
+    }
+    if pieces.is_empty() {
+        if show_time {
+            push_elapsed(&mut msg, started);
+        }
+        msg.push_str("Result is a null shape\n");
+        return Ok(msg);
+    }
+    let weld = ocad_kernel::precision::LINEAR;
+    let mut builder = BodyBuilder::new();
+    let mut vertices: Vec<(nalgebra::Point3<f64>, ocad_topo::VertexId)> = Vec::new();
+    let resolve = |builder: &mut BodyBuilder,
+                   vertices: &mut Vec<(nalgebra::Point3<f64>, ocad_topo::VertexId)>,
+                   point: nalgebra::Point3<f64>|
+     -> (ocad_topo::VertexId, f64) {
+        let mut best: Option<(ocad_topo::VertexId, f64)> = None;
+        for (q, v) in vertices.iter() {
+            let d = (*q - point).norm();
+            if d <= weld && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((*v, d));
+            }
+        }
+        if let Some(found) = best {
+            return found;
+        }
+        let v = builder.add_vertex(point);
+        vertices.push((point, v));
+        (v, 0.0)
+    };
+    for piece in pieces {
+        let (vs, ds) = resolve(&mut builder, &mut vertices, piece.start);
+        let (ve, de) = resolve(&mut builder, &mut vertices, piece.end);
+        let tolerance = piece.tolerance.max(ds).max(de);
+        builder
+            .add_edge_unchecked(piece.curve, piece.range, vs, ve, tolerance)
+            .map_err(|e| format!("bbuild: {e}"))?;
+    }
+    let body = builder.build();
+    session.set_shape(&name, body);
+    if show_time {
+        push_elapsed(&mut msg, started);
+    }
+    Ok(msg)
 }
 
 /// `bclearobjects`: drop every object.
@@ -490,15 +625,76 @@ mod tests {
     #[test]
     fn bop_list_round_trips() {
         let mut s = Session::new();
+        s.set_shape("a", crate::bodies::box_body([0.0; 3], [1.0, 1.0, 1.0]));
+        s.set_shape("b", crate::bodies::box_body([2.0; 3], [3.0, 3.0, 3.0]));
         baddobjects(&mut s, &["a".into(), "ghost".into()]).unwrap();
         baddobjects(&mut s, &["b".into()]).unwrap();
-        assert_eq!(s.bop_objects, vec!["a", "ghost", "b"]);
+        assert_eq!(s.bop_objects.len(), 3);
+        assert!(s.bop_objects[0].is_some());
+        assert!(s.bop_objects[1].is_none());
+        assert!(s.bop_objects[2].is_some());
         bclearobjects(&mut s, &[]).unwrap();
         assert!(s.bop_objects.is_empty());
         bcleartools(&mut s, &[]).unwrap();
         // The wrong-arity guards error like the reference's PrintHelp+1.
         assert!(bclearobjects(&mut s, &["x".into()]).is_err());
         assert!(baddobjects(&mut s, &[]).is_err());
+
+        // The object list snapshots the shape when added: reusing the DRAW
+        // variable name (`mkedge ee ...; baddobjects ee`) keeps both edges.
+        let mut s = Session::new();
+        s.set_shape("e", crate::bodies::box_body([0.0; 3], [1.0, 1.0, 1.0]));
+        baddobjects(&mut s, &["e".into()]).unwrap();
+        s.set_shape("e", crate::bodies::box_body([5.0; 3], [6.0, 6.0, 6.0]));
+        baddobjects(&mut s, &["e".into()]).unwrap();
+        assert_eq!(s.bop_objects.len(), 2);
+        let first = s.bop_objects[0]
+            .as_ref()
+            .and_then(|b| b.point(ocad_topo::VertexId(0)).ok())
+            .expect("first snapshot point");
+        let second = s.bop_objects[1]
+            .as_ref()
+            .and_then(|b| b.point(ocad_topo::VertexId(0)).ok())
+            .expect("second snapshot point");
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn bfillds_bbuild_weld_reused_edge_variables() {
+        use nalgebra::{Point3, Vector3};
+        use ocad_brep::Curve3;
+        let mut s = Session::new();
+        let line = |origin: Point3<f64>, dir: Vector3<f64>| {
+            Curve3::Line(ocad_geom::Line3::try_new(origin, dir).unwrap())
+        };
+        s.set_curve(
+            "c1",
+            line(Point3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 0.0, 0.0)),
+        );
+        s.set_curve(
+            "c2",
+            line(Point3::new(1.0, 0.0, 0.0), Vector3::new(-1.0, 0.0, 0.0)),
+        );
+        crate::shapes::mkedge(&mut s, &["e".into(), "c1".into(), "0".into(), "1".into()]).unwrap();
+        baddobjects(&mut s, &["e".into()]).unwrap();
+        crate::shapes::mkedge(&mut s, &["e".into(), "c2".into(), "0".into(), "1".into()]).unwrap();
+        baddobjects(&mut s, &["e".into()]).unwrap();
+        assert_eq!(bfillds(&mut s, &[]).unwrap(), "");
+        assert_eq!(bbuild(&mut s, &["r".into()]).unwrap(), "");
+        let body = s.shape("r").expect("result stored");
+        assert_eq!(body.topo().len_edges(), 2);
+        assert_eq!(body.topo().len_vertices(), 2);
+        // Contract guards.
+        let mut t = Session::new();
+        assert_eq!(bfillds(&mut t, &[]).unwrap(), "No objects to process\n");
+        assert_eq!(
+            bbuild(&mut t, &["r".into()]).unwrap(),
+            "Prepare PaveFiller first\n"
+        );
+        assert_eq!(
+            bfillds(&mut s, &["-x".into()]).unwrap(),
+            "Warning: invalid key\n"
+        );
     }
 
     /// The face-face probe on two stacked cylinders' side faces: the
