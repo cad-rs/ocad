@@ -444,7 +444,7 @@ impl CdtBuilder {
     }
 }
 
-fn uv_close(a: Vec2, b: Vec2) -> bool {
+pub(crate) fn uv_close(a: Vec2, b: Vec2) -> bool {
     (a - b).norm() <= 1e-7 * (1.0 + a.norm().max(b.norm()))
 }
 
@@ -455,23 +455,35 @@ fn unwrap_axis(raw: f64, previous: f64, period: Option<f64>) -> f64 {
     }
 }
 
-/// Meshes one face of `body`.
-pub(crate) fn mesh_face(
+/// Cached parameter-plane projections of boundary samples. Keyed by face,
+/// edge and the sample parameter's exact bits, holding the raw (pre-unwrapped)
+/// projection: a sample keeps the projection it first got, so uncross rounds
+/// and the final meshing pass pay only for the samples the refinement added.
+#[derive(Default)]
+pub(crate) struct UvCache {
+    raw: std::collections::HashMap<(u32, u32, u64), Vec2>,
+}
+
+/// Walks a face's boundary loops in the surface parameter plane: every loop
+/// use's edge samples, placed by their pcurve when the face carries one and
+/// projected onto the surface otherwise (with the previous node as the
+/// projection hint), unwrapped along periodic axes so a boundary continues
+/// across a seam, and deduplicated where consecutive samples meet. Also
+/// returns the poles of degenerated edge uses with their global vertices.
+pub(crate) type WalkedFace = (Vec<Vec<FaceNode>>, Vec<(u32, Point3<f64>)>);
+
+pub(crate) fn walk_face_loops(
     body: &Body,
     face: FaceId,
     edge_samples: &[EdgeSamples],
-    pool: &mut VertexPool,
-    params: &TessellationParams,
-) -> Result<FaceMeshResult, TessError> {
+    pool: &VertexPool,
+    cache: &mut UvCache,
+) -> Result<WalkedFace, TessError> {
     let geometry = body.face(face).map_err(|_| TessError::Missing)?;
     let eval = SurfaceEval::new(&geometry.surface);
-    if matches!(geometry.surface, Surface::Offset(_)) {
-        return Err(TessError::UnsupportedSurface);
-    }
     let topo_loops = body.topo().face_loops(face).ok_or(TessError::Missing)?;
     let (u_period, v_period) = eval.periods();
-    let mut regular: Vec<Vec<FaceNode>> = Vec::new();
-    let mut winding: Vec<WindingLoop> = Vec::new();
+    let mut loops: Vec<Vec<FaceNode>> = Vec::new();
     let mut poles: Vec<(u32, Point3<f64>)> = Vec::new();
     for loop_data in topo_loops {
         let mut nodes: Vec<FaceNode> = Vec::new();
@@ -510,7 +522,17 @@ pub(crate) fn mesh_face(
                 });
                 let mut uv_raw = match pcurve_uv {
                     Some((u, v)) if u.is_finite() && v.is_finite() => (u, v),
-                    _ => eval.project(pos, prev_uv.map(|u| (u.x, u.y)))?,
+                    _ => {
+                        let key = (face.0, use_.edge.0, samples.parameters[idx].to_bits());
+                        match cache.raw.get(&key) {
+                            Some(&uv) => (uv.x, uv.y),
+                            None => {
+                                let uv = eval.project(pos, prev_uv.map(|u| (u.x, u.y)))?;
+                                cache.raw.insert(key, Vec2::new(uv.0, uv.1));
+                                uv
+                            }
+                        }
+                    }
                 };
                 if let Some(prev) = prev_uv {
                     uv_raw.0 = unwrap_axis(uv_raw.0, prev.x, u_period);
@@ -533,9 +555,32 @@ pub(crate) fn mesh_face(
                 prev_uv = Some(uv);
             }
         }
-        if !has_edge || nodes.is_empty() {
-            continue;
+        if has_edge && !nodes.is_empty() {
+            loops.push(nodes);
         }
+    }
+    Ok((loops, poles))
+}
+
+/// Meshes one face of `body`.
+pub(crate) fn mesh_face(
+    body: &Body,
+    face: FaceId,
+    edge_samples: &[EdgeSamples],
+    pool: &mut VertexPool,
+    params: &TessellationParams,
+    uv_cache: &mut UvCache,
+) -> Result<FaceMeshResult, TessError> {
+    let geometry = body.face(face).map_err(|_| TessError::Missing)?;
+    let eval = SurfaceEval::new(&geometry.surface);
+    if matches!(geometry.surface, Surface::Offset(_)) {
+        return Err(TessError::UnsupportedSurface);
+    }
+    let (walked, poles) = walk_face_loops(body, face, edge_samples, pool, uv_cache)?;
+    let (u_period, v_period) = eval.periods();
+    let mut regular: Vec<Vec<FaceNode>> = Vec::new();
+    let mut winding: Vec<WindingLoop> = Vec::new();
+    for mut nodes in walked {
         if nodes.len() < 2 {
             continue;
         }
@@ -698,7 +743,7 @@ pub(crate) fn mesh_face(
                 UncrossOutcome::Clean(nodes) => loops.push(nodes),
                 UncrossOutcome::Split(a, b) => {
                     if splits_left == 0 {
-                        return Err(TessError::Triangulation);
+                        return Err(TessError::CrossedBoundary);
                     }
                     splits_left -= 1;
                     work.push(a);
@@ -811,7 +856,7 @@ pub(crate) fn mesh_face(
     })
 }
 
-fn segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+pub(crate) fn segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
     let o1 = orient(a, b, c);
     let o2 = orient(a, b, d);
     let o3 = orient(c, d, a);
@@ -819,7 +864,39 @@ fn segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
     (o1 > 0.0 && o2 < 0.0 || o1 < 0.0 && o2 > 0.0) && (o3 > 0.0 && o4 < 0.0 || o3 < 0.0 && o4 > 0.0)
 }
 
-enum UncrossOutcome {
+fn find_first_crossing(nodes: &[FaceNode]) -> Option<(usize, usize, Vec2)> {
+    let n = nodes.len();
+    if n < 4 {
+        return None;
+    }
+    for i in 0..n {
+        let a = nodes[i].uv;
+        let b = nodes[(i + 1) % n].uv;
+        let (a_lo_x, a_hi_x) = (a.x.min(b.x), a.x.max(b.x));
+        let (a_lo_y, a_hi_y) = (a.y.min(b.y), a.y.max(b.y));
+        for j in (i + 1)..n {
+            if j == i || (j + 1) % n == i || j == (i + 1) % n {
+                continue;
+            }
+            let c = nodes[j].uv;
+            let d = nodes[(j + 1) % n].uv;
+            if c.x.max(d.x) < a_lo_x
+                || c.x.min(d.x) > a_hi_x
+                || c.y.max(d.y) < a_lo_y
+                || c.y.min(d.y) > a_hi_y
+            {
+                continue;
+            }
+            if segments_cross(a, b, c, d) {
+                let uv = segment_intersection(a, b, c, d).map_or((a + b) * 0.5, |(_, _, p)| p);
+                return Some((i, j, uv));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) enum UncrossOutcome {
     Clean(Vec<FaceNode>),
     Split(Vec<FaceNode>, Vec<FaceNode>),
 }
@@ -885,45 +962,13 @@ fn split_crossed_loop(
     Ok((first, second))
 }
 
-fn find_first_crossing(nodes: &[FaceNode]) -> Option<(usize, usize, Vec2)> {
-    let n = nodes.len();
-    if n < 4 {
-        return None;
-    }
-    for i in 0..n {
-        let a = nodes[i].uv;
-        let b = nodes[(i + 1) % n].uv;
-        let (a_lo_x, a_hi_x) = (a.x.min(b.x), a.x.max(b.x));
-        let (a_lo_y, a_hi_y) = (a.y.min(b.y), a.y.max(b.y));
-        for j in (i + 1)..n {
-            if j == i || (j + 1) % n == i || j == (i + 1) % n {
-                continue;
-            }
-            let c = nodes[j].uv;
-            let d = nodes[(j + 1) % n].uv;
-            if c.x.max(d.x) < a_lo_x
-                || c.x.min(d.x) > a_hi_x
-                || c.y.max(d.y) < a_lo_y
-                || c.y.min(d.y) > a_hi_y
-            {
-                continue;
-            }
-            if segments_cross(a, b, c, d) {
-                let uv = segment_intersection(a, b, c, d).map_or((a + b) * 0.5, |(_, _, p)| p);
-                return Some((i, j, uv));
-            }
-        }
-    }
-    None
-}
-
 /// Splits curved boundary chords that cross another chord of the same loop
 /// in parameter space. Two branches of the curve can come closer than the
 /// deflection-limited chord sag; the chords then cross although the curve
 /// does not. If subdivision cannot separate the chords (a real self-touch
 /// or self-crossing of the boundary curve), the loop is split into the two
 /// simple loops at the crossing point.
-fn uncross_loop(
+pub(crate) fn uncross_loop(
     body: &Body,
     eval: &SurfaceEval<'_>,
     nodes: &mut Vec<FaceNode>,
@@ -1158,7 +1203,7 @@ fn sample_uv_subdivide(
     Ok(())
 }
 
-fn point_segment_distance(p: Point3<f64>, a: Point3<f64>, b: Point3<f64>) -> f64 {
+pub(crate) fn point_segment_distance(p: Point3<f64>, a: Point3<f64>, b: Point3<f64>) -> f64 {
     let ab = b - a;
     let len2 = ab.norm_squared();
     if len2 <= 1e-30 {

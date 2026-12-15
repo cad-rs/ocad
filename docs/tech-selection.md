@@ -8,6 +8,7 @@
 >
 > 依赖的版本和许可是 2026-12-11 按 crates.io 登记信息核对的快照; 用时再查当日值.
 >
+> **0.25 变更**: 细分共享边细化两阶段化 (2026-12-15): 按 7 家实现 (OCCT 8.0.2 BRepMesh / springrep / brepkit / popkern / solidcore / fornjot / Workpiece) 的结构普查重写 `tessellate_body` 相位序: 边采样一次进共享表 → **面网格化前**跑全局 uncross 预循环 (逐面参数域交叉检测 + 弦中点细分共享表, `sag_bound` 弦偏差闭式界 + edge tolerance 双守卫, ≤32 轮无进展即停) → 每面**只网格化一次** (边界节点固定). 删除 0.24 的 8 轮全局重画回写 (0.24 的性能回退根因: face 0 refine 占每轮 92%, 重画无意义; 普查证实七家无一面网格化后重画). 新增 `ocad-tess::sag` (直线 0 / 圆锥矢高 / 样条控制点凸包经节点插入取跨度, 权重非正或跨域则无界) 与 `ocad-tess::uncross` 预循环; `walk_face_loops` 从 `mesh_face` 提取共享, UV 投影按 (face, edge, 参数比特) 跨轮缓存 (对齐 brepkit per-face UV 缓存/springrep memo 思想, 实测 freeform_panel 5 面 pcurve=0, 投影 85µs/节点). 开放环回绕弦伪影修复 (检测弹出闭合重复点/开环不加回绕弦, cylinder_placed 曾被误细分 2×). 保留面内 uncross_loop+拆环兜底 (实测 freeform_panel face 1 靠它出网格, 优于参考的拒绝/跳面). 效果: freeform_panel 0.0125 release **6.35s→1.49s** (拆环仍兜底), 27×4 语料 **108/108** 无评分回归 (dome_nurbs/torus_ring_nurbs/cylinder_placed 三角数回到基线±0.4%), 单测 32 (新增 sag 9 例 + 折叠 pcurve e2e + 手造 X 交叉拆环). 出处/分歧/后续差距入 TS-23 与 §55.
 > **0.24 变更**: uncross 边细化回写全局共享边表 (2026-12-15): `tessellate_body` 改为最多 8 轮全局 pass, 将面网格中 `uncross_loop` 按同源边细分出的 `source: Some((edge,t))` 新点回写 `edge_parameters`, 去重排序后重建共享边采样与全部面, 使共享边折线/相邻面使用同一全局顶点 (共形); `uncross_loop` 细分加 `edge.tolerance.max(1e-7)` 弦端点距离 guard 防止真实自交/近接处无限二分 (对齐 springrep `uncross` 的 `resolved` 守卫). freeform_panel 4 档仍全过 (最大双向 0.01256/0.05064/0.11461/0.49503 mm, 0.0125 档 114,902 三角), 27×4 108/108; 代价是 freeform 0.0125 细分 release ~6.2 s (多轮全量重画). 对拍/出处入 TS-23.
 > **0.23 变更**: T-05 边线分类 (2026-12-15): `ocad-tess` 新增 `EdgeClass { Boundary, Seam, Smooth, Sharp }` 并作为 `EdgePolyline.class` 输出: 单面单次使用为 Boundary, 单面两次(周期面 seam)为 Seam, 两面各一次且边 1/4,1/2,3/4 处两面外向法向叉积 ≤1e-6 且同向为 Smooth 否则 Sharp, >2 面/非流形为 Sharp, 退化极点边归 Smooth (不画成边界); 单测 `edge_classes_cover_boundary_seam_smooth_and_sharp` 覆盖四类; 主语料 0.1 mm 27/27 与四档结果不受影响.
 > **0.22 变更**: 面上曲线方向与单位 (2026-12-15): `ocad-brep::Pcurve` 增 `sense: Option<Sense>` 记录 loop use 方向分支 (普通边 `None`), 新增 `Body::face_pcurve_for_use`/`edge_parameter_to_uv_for_use` (M-03 方向语义) 与 `BodyBuilder::add_face_pcurve_with_sense`, `transformed_body` 保留该方向; STEP 建体改按最终定向 loop uses 附 pcurve, 双 pcurve seam 按参考 `SelectForwardSeam` 方向/位置规则把 forward 分支配给 Forward use、另一支配给 Reversed use (无法判定或 >2 份时退化为无方向并保留投影回退); pcurve 附着按面曲面类型施加参考 `GeomConvert_Units::DegreeToRadian` 单位/参数缩放 (plane ×length, cylinder u×angle/v×length, cone u×angle/v×length/cos(semi_angle), sphere/torus u,v×angle, revolution u×angle, spline/extrusion 不变; 线按范围转一次分段保参数值, spline 极点缩放, 均匀缩放保留 circle/ellipse, 各向异性正交轴转 ellipse, 非正交轴跳过回退投影); `ocad-tess` 按 loop use 方向直接消费 seam pcurves 与 2D `TRIMMED_CURVE` pcurve. as1 252 pcurves 全附着、53 面细分 0 错; 主语料 0.1 mm 27/27 通过, `bowl_01` seam 改走 pcurve; 单测 ocad-step 62 + ocad-tess 21. 对拍/出处入 TS-24.
@@ -3794,3 +3795,44 @@ census 剩: settolerance 1, clknots 1, binrestore 1, Error:1。
 crate clippy 被并发会话未提交的 ocad-tess/face.rs lint 挡，非本片文件)。
 共享工作树并发提交 b0fd7de (ocad-brep/build/step/tess) 未触碰、未纳入
 本片。
+
+## 55. 细分共享边细化: 七实现结构普查与两阶段化 (2026-12-15, WP1.6)
+
+背景: 0.24 的"8 轮全局重画回写"使 freeform_panel 0.0125 细分从 ~1.5 s 涨到 ~6.2 s。按规则 6 先做结构普查再改: 本地快照 `temp/face-window-survey/repos` 的七家实现 + OCCT 8.0.2 源 (`~/works/OCCT`), 逐家核对"共享边何时/如何二次细分、UV 交叉怎么处理、面是否重画"。
+
+### 55.1 普查结论 (出处为 file:line)
+
+| 实现 | 共享边二次细分的时机与轮数上限 | UV 交叉处置 | 面网格化期间边界 | 残余自交 |
+|---|---|---|---|---|
+| OCCT 8.0.2 | 面前: `splitByDeflection2d` 对每邻面 UV 偏差细分公共多边形 (`BRepMesh_CurveTessellator.cxx:157-189`, 深 10); healer ≤5 轮按 deflection/3 重离散问题边 (`BRepMesh_ModelHealer.cxx:173-212`) | FaceChecker 段段求交 + bbox 树, 忽略 <5° 近切 (`BRepMesh_FaceChecker.cxx:26,141-158`) | Frontier 链接严格固定, deflection control 跳过 (`BRepMesh_DelaunayDeflectionControlMeshAlgo.hxx:299-304`) | 标 Failure 跳面 (`BRepMesh_FaceDiscret.cxx:102-105`) |
+| springrep | 面前: `fit_faces` ≤24 轮 (`mod.rs:905`) + `uncross` ≤32 轮细分共享采样 (`mod.rs:524-620`), `resolved` = 弦端距 > edge tol 且 `sag_bound` > tol (`mod.rs:220`) | `crossing_segments` 逐面 UV 扫描 + 弦内点测试 (`mod.rs:762`); UV 按 (coedge, ts 比特) memo (`topo/mod.rs:690`) | 边界固定 | 留给面拒绝 |
+| brepkit | 面前: `split_crossing_spline_chords` ≤8 轮 (`solid.rs:482-907,1525`) | UV 缓存 (WordHashMap 按点比特) + 投影区间剪枝成对扫描 | 共享链只读; 交叉面先网格化并向共享链前递 Steiner 点 (`solid.rs:1776-1931`) | CDT 铸造交叉点 + `cover_by_winding` (`planar.rs:1073`) |
+| popkern | ≤8 轮 encroachment: 面网格当检查器, 只重查被细化边邻面, 未变面网格缓存复用 (`encroachment.rs:58-147`, `face_pass.rs:103-106` "面网格是其自身边采样的纯函数") | 环解缠/捏点重吸附; 真交叉环降级网格+裁剪回退 (`boundary_first_slit.rs`, `trim_clip.rs`) | 冻结采样 | 声明拒绝 |
+| solidcore | 面规划前 `untangle` ≤16 轮 + 焊接 ≤8 轮 (`mod.rs:1688-1854,2004-2060`); 细分在交叉点精确参数而非中点 (`tangle.rs:54-68`) | 扫描线 + 驻点检测 | `keep_constraint_edges`, 约束边永不拆 (`cdt.rs:5-6,143-165`) | 宽容填充 + 命名缺陷 |
+| fornjot | 无 | 无 (UV 交叉/近点 panic) | — | panic (反例) |
+| Workpiece | 仅网格文件导入, 非 B-rep 细分器 | — | — | — |
+
+七家一致的结构: **边采样一次进共享表 → 有界的共享采样预加密循环 (全部在面网格化之前) → 每面只网格化一次, 边界节点固定**。无一家在面网格化后重画, 无一家在面 CDT 上做边界手术。0.24 的重画回写是无参考自创 (规则 6 的现行反例), 本片删除。
+
+### 55.2 本片采纳 (机制 → 出处)
+
+- 相位序: `Sampling` (参数表 + 采样 + 顶点池) 贯穿; `uncross::refine_shared_samples` 预循环 ≤32 轮, 每轮逐面检测→标记→按守卫细分共享表→无进展即停 (springrep `uncross` 形态)。
+- `sag::sag_bound` 移植 (springrep `mod.rs:220`): 直线 0 / 圆锥弧矢高 (< 半轮) / 样条控制点凸包 (经 `ocad-geom::bspl_ops::insert_knots` 取跨度控制点, Piegl & Tiller 2.2/5.2); 权重非正、跨域、Trimmed 递归至非样条载体、Parabola/Hyperbola/Offset 无闭式界 → ∞ (只多几轮, 弦端距守卫兜底)。
+- UV 投影跨轮缓存: 键 (face, edge, 参数比特), 先到先得 (brepkit per-face UV 缓存 `solid.rs:491,635-643` 同思想; springrep memo 按 (coedge, 全部 ts 比特) 记忆化是另一极端)。实测 freeform_panel 5 面 pcurve 附着数 0, 投影 ~85µs/节点, 缓存是预循环可负担的前提。**有意分歧**: 首投影永远保留 (同一 t 不因邻域变化重投影), 输出仍确定。
+- 检测扫描: bbox 剪枝成对扫描 (复用 `segments_cross` 严格判据); 闭环弹出重复尾点、开环不加回绕弦、跨 use 弦不列 (拆不动单边且是 unwrap 伪影) — cylinder_placed 世界体曾因开环回绕弦被误细分 2×, 修复后回到基线。
+- 保留面内 `uncross_loop` + 拆环兜底 (**对参考的有意分歧**): springrep 拒绝、OCCT 跳面, 本仓拆环。实测 freeform_panel face 1 的残余交叉靠拆环出网格 (拒绝则该面失败, 语料倒退); 风险已知: 多重交叉的 trace 拆环后 CDT 约束恢复失败 (`insert_segment` "face boundaries cross") → `Triangulation`, 真实单交叉数据正常。残余交叉轮次上限改抛类型化 `TessError::CrossedBoundary` (原 `Triangulation`)。
+- 预循环后网格化恰一次: 删除 0.24 的 `MAX_SHARED_REFINEMENT_PASSES`/`merge_refinements`/回写收集; 共形由构造保证 (共享表冻结后才画)。
+
+### 55.3 验证
+
+- freeform_panel 0.0125 release: 6.35 s → **1.49 s** (0 错误, 113,399 三角; 拆环仍兜底); 主语料 27×4 **108/108** 无评分回归, dome_nurbs / torus_ring_nurbs / cylinder_placed 的三角数回到基线 ±0.4% (此前被回绕弦伪影各多细分 40-100%)。
+- 单测 32: 新增 `sag` 9 例 (矢高等值/跨节点凸包/无界情形/Trimmed 递归) + 折叠 pcurve e2e (精确交叉 → 轮次细分共享边 → 面拒绝, `CrossedBoundary`) + 手造 X 交叉 `uncross_loop` 拆红单测。
+
+### 55.4 后续差距 (记录, 未做)
+
+- `fit_faces` 面感知边采样 (springrep `mod.rs:905`; OCCT `splitByDeflection2d`): 边界弦在每邻面 UV 域的曲面偏差/法向转角预加密 — 直边在扭曲曲面上的边界转角质量缺口。
+- `drop_unresolved` (springrep `mod.rs:560`): 极点/脱面采样两侧同删保共形。
+- `crossing_segments` 的弦内点检测 (springrep `mod.rs:753-758` 尾段): 弓出参数域的粗弦。
+- `split_shared_chords` 后处理 (springrep `mod.rs:1078`): 拆环产生的 T 形缝就地劈分。
+- solidcore 的交叉点精确参数插入 (优于盲中点, `tangle.rs:54-68`) 与 popkern 的检查器复用 (未变面网格缓存)。
+- UV memo 通用化 (springrep `topo/mod.rs:690`: 按输入比特+ts 比特键控, 周期多圈稠密扫描)。

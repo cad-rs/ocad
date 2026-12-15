@@ -16,12 +16,16 @@ mod edge;
 mod face;
 mod mapping;
 mod predicates;
+mod sag;
+mod uncross;
+
+use std::collections::BTreeMap;
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::Body;
 use ocad_topo::{EdgeId, FaceId, VertexId};
 
-use crate::face::EdgeSamples;
+use crate::face::{EdgeSamples, UvCache};
 use crate::mapping::SurfaceEval;
 
 /// Tessellation limits.
@@ -66,6 +70,11 @@ pub enum TessError {
     /// The face boundary could not be assembled or triangulated.
     #[error("face boundary could not be triangulated")]
     Triangulation,
+    /// The face boundary still crosses itself in the parameter plane after
+    /// the refinement rounds; the face is refused while the rest of the body
+    /// is still meshed.
+    #[error("face boundary crosses itself in the parameter plane")]
+    CrossedBoundary,
     /// Refinement exceeded its deterministic work limit.
     #[error("tessellation refinement limit reached")]
     RefinementLimit,
@@ -181,7 +190,6 @@ fn validate(params: &TessellationParams) -> Result<(), TessError> {
 }
 
 const SMOOTH_NORMAL_TOLERANCE: f64 = 1e-6;
-const MAX_SHARED_REFINEMENT_PASSES: usize = 8;
 
 fn outward_normal_at(body: &Body, face: FaceId, p: Point3<f64>) -> Option<Vector3<f64>> {
     let geometry = body.face(face).ok()?;
@@ -240,123 +248,113 @@ fn same_edge_parameter(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-12 * (1.0 + a.abs() + b.abs())
 }
 
-fn merge_refinements(
-    edge_parameters: &mut [Vec<f64>],
-    requested: impl IntoIterator<Item = (usize, f64)>,
-) -> bool {
-    let mut added = false;
-    for (edge, t) in requested {
-        let Some(ts) = edge_parameters.get_mut(edge) else {
-            continue;
-        };
-        if ts.len() < 2 || ts.iter().any(|&x| same_edge_parameter(x, t)) {
-            continue;
-        }
-        ts.push(t);
-        added = true;
-    }
-    if added {
-        for ts in edge_parameters {
-            ts.sort_by(f64::total_cmp);
-        }
-    }
-    added
+/// One tessellation run's shared edge sampling: the authoritative parameter
+/// table, the samples derived from it, and the vertex pool the faces add
+/// their interior nodes to. Every incident face consumes the same samples,
+/// so adjacent faces stay conformal by construction.
+pub(crate) struct Sampling {
+    /// Curve parameters per non-degenerated edge, ascending.
+    pub(crate) parameters: Vec<Vec<f64>>,
+    /// Samples built from `parameters`, one entry per edge.
+    pub(crate) samples: Vec<EdgeSamples>,
+    /// Global vertices: body vertices, then edge samples, then face nodes.
+    pub(crate) pool: VertexPool,
+    /// Global vertex of every topology vertex.
+    vertex_gids: Vec<u32>,
+    /// Faces using each edge, once per loop use.
+    edge_uses: Vec<Vec<FaceId>>,
+    /// Cached parameter-plane projections of boundary samples.
+    pub(crate) uv_cache: UvCache,
 }
 
-/// Tessellates every face and edge of `body`.
-///
-/// Per-face failures are collected in [`BodyMesh::errors`]; the rest of the
-/// body is still meshed. Fatal parameter or topology errors return `Err`.
-pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyMesh, TessError> {
-    validate(params)?;
-    let edge_count = body.topo().len_edges();
-    let mut edge_parameters: Vec<Vec<f64>> = Vec::with_capacity(edge_count);
-    for i in 0..edge_count {
-        let geometry = body
-            .edge(EdgeId(i as u32))
-            .map_err(|_| TessError::Missing)?;
-        if geometry.degenerated {
-            edge_parameters.push(Vec::new());
-        } else {
-            edge_parameters.push(edge::sample_parameters(
-                &geometry.curve,
-                geometry.range,
-                params,
-            )?);
+impl Sampling {
+    fn new(body: &Body, params: &TessellationParams) -> Result<Self, TessError> {
+        let vertex_count = body.topo().len_vertices();
+        let edge_count = body.topo().len_edges();
+        let face_count = body.topo().len_faces();
+        let mut pool = VertexPool::new();
+        let mut vertex_gids = Vec::with_capacity(vertex_count);
+        for i in 0..vertex_count {
+            let p = body
+                .point(VertexId(i as u32))
+                .map_err(|_| TessError::Missing)?;
+            vertex_gids.push(pool.add(p));
         }
-    }
-    // Uncross may subdivide a shared edge; write those samples back into the
-    // shared edge table and remesh until every face agrees on the boundary.
-    for _ in 0..MAX_SHARED_REFINEMENT_PASSES {
-        let (mesh, requested) = tessellate_pass(body, params, &edge_parameters)?;
-        if !merge_refinements(&mut edge_parameters, requested) {
-            return Ok(mesh);
-        }
-    }
-    let (mesh, _) = tessellate_pass(body, params, &edge_parameters)?;
-    Ok(mesh)
-}
-
-fn tessellate_pass(
-    body: &Body,
-    params: &TessellationParams,
-    edge_parameters: &[Vec<f64>],
-) -> Result<(BodyMesh, Vec<(usize, f64)>), TessError> {
-    let vertex_count = body.topo().len_vertices();
-    let mut pool = VertexPool::new();
-    let mut vertex_gids = Vec::with_capacity(vertex_count);
-    for i in 0..vertex_count {
-        let p = body
-            .point(VertexId(i as u32))
-            .map_err(|_| TessError::Missing)?;
-        vertex_gids.push(pool.add(p));
-    }
-    let edge_count = body.topo().len_edges();
-    let face_count = body.topo().len_faces();
-    let mut edge_uses: Vec<Vec<FaceId>> = vec![Vec::new(); edge_count];
-    for fi in 0..face_count {
-        let face = FaceId(fi as u32);
-        for lp in body.topo().face_loops(face).unwrap_or(&[]) {
-            for use_ in &lp.uses {
-                if let Some(list) = edge_uses.get_mut(use_.edge.0 as usize) {
-                    list.push(face);
+        let mut edge_uses: Vec<Vec<FaceId>> = vec![Vec::new(); edge_count];
+        for fi in 0..face_count {
+            let face = FaceId(fi as u32);
+            for lp in body.topo().face_loops(face).unwrap_or(&[]) {
+                for use_ in &lp.uses {
+                    if let Some(list) = edge_uses.get_mut(use_.edge.0 as usize) {
+                        list.push(face);
+                    }
                 }
             }
         }
+        let mut parameters = Vec::with_capacity(edge_count);
+        for i in 0..edge_count {
+            let geometry = body
+                .edge(EdgeId(i as u32))
+                .map_err(|_| TessError::Missing)?;
+            if geometry.degenerated {
+                parameters.push(Vec::new());
+            } else {
+                parameters.push(edge::sample_parameters(
+                    &geometry.curve,
+                    geometry.range,
+                    params,
+                )?);
+            }
+        }
+        let mut sampling = Self {
+            parameters,
+            samples: Vec::with_capacity(edge_count),
+            pool,
+            vertex_gids,
+            edge_uses,
+            uv_cache: UvCache::default(),
+        };
+        for i in 0..edge_count {
+            sampling.build_edge(body, i)?;
+        }
+        Ok(sampling)
     }
-    let mut edge_samples: Vec<EdgeSamples> = Vec::with_capacity(edge_count);
-    let mut edges: Vec<EdgePolyline> = Vec::with_capacity(edge_count);
-    for (i, uses) in edge_uses.iter().enumerate() {
+
+    /// Rebuilds edge `i`'s samples from the parameter table, keeping the
+    /// global vertex of every sample the table already had.
+    fn build_edge(&mut self, body: &Body, i: usize) -> Result<(), TessError> {
         let edge_id = EdgeId(i as u32);
         let geometry = body.edge(edge_id).map_err(|_| TessError::Missing)?;
         let start_v = body.topo().edge_start(edge_id).ok_or(TessError::Missing)?;
         let end_v = body.topo().edge_end(edge_id).ok_or(TessError::Missing)?;
-        let start_gid = vertex_gids
+        let start_gid = self
+            .vertex_gids
             .get(start_v.0 as usize)
             .copied()
             .ok_or(TessError::Missing)?;
-        let end_gid = vertex_gids
+        let end_gid = self
+            .vertex_gids
             .get(end_v.0 as usize)
             .copied()
             .ok_or(TessError::Missing)?;
         if geometry.degenerated {
-            edge_samples.push(EdgeSamples {
-                parameters: vec![0.0],
-                gids: vec![start_gid],
-            });
-            let p = pool
-                .points
-                .get(start_gid as usize)
-                .copied()
-                .ok_or(TessError::Missing)?;
-            edges.push(EdgePolyline {
-                edge: edge_id,
-                points: vec![to_array(p)],
-                class: classify_edge(body, edge_id, uses),
-            });
-            continue;
+            if self.samples.len() <= i {
+                self.samples.push(EdgeSamples {
+                    parameters: vec![0.0],
+                    gids: vec![start_gid],
+                });
+            } else {
+                self.samples[i] = EdgeSamples {
+                    parameters: vec![0.0],
+                    gids: vec![start_gid],
+                };
+            }
+            return Ok(());
         }
-        let ts = edge_parameters.get(i).cloned().ok_or(TessError::Missing)?;
+        let old = self.samples.get(i);
+        let old = old.map(|s| (s.parameters.as_slice(), s.gids.as_slice()));
+        let mut old_at = 0usize;
+        let ts = self.parameters[i].clone();
         let n = ts.len();
         let mut gids = Vec::with_capacity(n);
         for (k, &t) in ts.iter().enumerate() {
@@ -365,55 +363,136 @@ fn tessellate_pass(
             } else if n >= 2 && k == n - 1 {
                 end_gid
             } else {
-                let p = geometry.curve.point(t).map_err(|_| TessError::Evaluation)?;
-                pool.add(p)
+                let mut kept = None;
+                if let Some((old_ts, old_gids)) = old {
+                    while old_at < old_ts.len() && old_ts[old_at] < t {
+                        old_at += 1;
+                    }
+                    if old_at < old_ts.len() && old_ts[old_at] == t {
+                        kept = Some(old_gids[old_at]);
+                        old_at += 1;
+                    }
+                }
+                match kept {
+                    Some(g) => g,
+                    None => {
+                        let p = geometry.curve.point(t).map_err(|_| TessError::Evaluation)?;
+                        self.pool.add(p)
+                    }
+                }
             };
             gids.push(gid);
         }
-        let points: Vec<[f64; 3]> = gids
-            .iter()
-            .map(|&g| {
-                pool.points
-                    .get(g as usize)
-                    .map(|&p| to_array(p))
-                    .ok_or(TessError::Missing)
-            })
-            .collect::<Result<_, _>>()?;
-        let class = classify_edge(body, edge_id, uses);
-        edges.push(EdgePolyline {
-            edge: edge_id,
-            points,
-            class,
-        });
-        edge_samples.push(EdgeSamples {
-            parameters: ts,
-            gids,
-        });
+        if self.samples.len() <= i {
+            self.samples.push(EdgeSamples {
+                parameters: ts,
+                gids,
+            });
+        } else {
+            self.samples[i] = EdgeSamples {
+                parameters: ts,
+                gids,
+            };
+        }
+        Ok(())
     }
+
+    /// Inserts refined chord midpoints into the parameter table and rebuilds
+    /// the touched edges' samples. Returns false when nothing changed.
+    fn insert_refinements(
+        &mut self,
+        body: &Body,
+        insertions: &[(usize, f64)],
+    ) -> Result<bool, TessError> {
+        let mut by_edge: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+        for (edge, t) in insertions {
+            by_edge.entry(*edge).or_default().push(*t);
+        }
+        let mut touched: Vec<usize> = Vec::new();
+        for (edge, mut mids) in by_edge {
+            mids.sort_by(f64::total_cmp);
+            let Some(ts) = self.parameters.get_mut(edge) else {
+                continue;
+            };
+            let mut changed = false;
+            for t in mids {
+                let pos = ts.partition_point(|&x| x < t);
+                if pos < ts.len() && same_edge_parameter(ts[pos], t) {
+                    continue;
+                }
+                if pos > 0 && same_edge_parameter(ts[pos - 1], t) {
+                    continue;
+                }
+                ts.insert(pos, t);
+                changed = true;
+            }
+            if changed {
+                touched.push(edge);
+            }
+        }
+        let added = !touched.is_empty();
+        for edge in touched {
+            self.build_edge(body, edge)?;
+        }
+        Ok(added)
+    }
+
+    /// The edge polylines of the final mesh.
+    fn polylines(&self, body: &Body) -> Result<Vec<EdgePolyline>, TessError> {
+        let mut edges = Vec::with_capacity(self.samples.len());
+        for (i, samples) in self.samples.iter().enumerate() {
+            let edge_id = EdgeId(i as u32);
+            let points = samples
+                .gids
+                .iter()
+                .map(|&g| {
+                    self.pool
+                        .points
+                        .get(g as usize)
+                        .map(|&p| to_array(p))
+                        .ok_or(TessError::Missing)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let uses = self.edge_uses.get(i).map(|v| &v[..]).unwrap_or(&[]);
+            edges.push(EdgePolyline {
+                edge: edge_id,
+                points,
+                class: classify_edge(body, edge_id, uses),
+            });
+        }
+        Ok(edges)
+    }
+}
+
+/// Tessellates every face and edge of `body`.
+///
+/// Edges are sampled once into a shared table; boundary crossings in the
+/// faces' parameter planes refine that table before any face meshes, so each
+/// face meshes exactly once on the same frozen samples. Per-face failures
+/// are collected in [`BodyMesh::errors`]; the rest of the body is still
+/// meshed. Fatal parameter or topology errors return `Err`.
+pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyMesh, TessError> {
+    validate(params)?;
+    let mut sampling = Sampling::new(body, params)?;
+    uncross::refine_shared_samples(body, &mut sampling)?;
+    let face_count = body.topo().len_faces();
     let mut mesh = BodyMesh {
-        edges,
+        edges: sampling.polylines(body)?,
         ..BodyMesh::default()
     };
-    let mut requested: Vec<(usize, f64)> = Vec::new();
     for fi in 0..face_count {
         let face_id = FaceId(fi as u32);
         let start = mesh.triangles.len();
-        let outcome = face::mesh_face(body, face_id, &edge_samples, &mut pool, params);
+        let outcome = face::mesh_face(
+            body,
+            face_id,
+            &sampling.samples,
+            &mut sampling.pool,
+            params,
+            &mut sampling.uv_cache,
+        );
         match outcome {
             Ok(result) => {
-                for node in &result.nodes {
-                    let Some((edge, t)) = node.source else {
-                        continue;
-                    };
-                    let Some(ts) = edge_samples.get(edge as usize) else {
-                        continue;
-                    };
-                    if ts.parameters.len() >= 2
-                        && !ts.parameters.iter().any(|&x| same_edge_parameter(x, t))
-                    {
-                        requested.push((edge as usize, t));
-                    }
-                }
                 let geometry = body.face(face_id).map_err(|_| TessError::Missing)?;
                 let eval = SurfaceEval::new(&geometry.surface);
                 let sense = geometry.sense;
@@ -457,14 +536,15 @@ fn tessellate_pass(
             count: mesh.triangles.len() - start,
         });
     }
-    mesh.vertices = pool.points.into_iter().map(to_array).collect();
-    Ok((mesh, requested))
+    mesh.vertices = sampling.pool.points.into_iter().map(to_array).collect();
+    Ok(mesh)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::face::{FaceNode, UncrossOutcome};
     use nalgebra::{Point2, Point3};
     use ocad_brep::{Curve3, Surface};
     use ocad_build::BodyBuilder;
@@ -1518,5 +1598,192 @@ mod tests {
             "no upward normal in {:?}",
             &mesh.normals[..mesh.normals.len().min(3)]
         );
+    }
+
+    /// A planar face whose top edge carries a pcurve whose parameter-plane
+    /// image wanders back over its own outgoing branch: an arch out, a jump
+    /// back, and a return that genuinely crosses the arch. No amount of
+    /// halving parts the branches, so the shared-sample rounds refine the
+    /// edge until the guards stop them and the face is then refused. This is
+    /// the shape of folded pcurve data the refinement exists for; the
+    /// converging variant (a fold the halving can part) is covered by the
+    /// corpus's freeform panel at all four tolerances.
+    fn crossed_pcurve_body() -> (Body, ocad_topo::EdgeId) {
+        let surface = Surface::Plane(
+            ocad_geom::Plane::try_new(
+                Point3::origin(),
+                nalgebra::Vector3::x(),
+                nalgebra::Vector3::y(),
+            )
+            .unwrap(),
+        );
+        // The carrier stays subdividable: a shallow circular arc in the
+        // plane, chord 6, radius 8.
+        let center_y = (8.0f64 * 8.0 - 3.0 * 3.0).sqrt();
+        let arc = Curve3::Circle(
+            ocad_geom::Circle3::try_new(
+                Point3::new(3.0, center_y, 0.0),
+                nalgebra::Vector3::x(),
+                nalgebra::Vector3::y(),
+                8.0,
+            )
+            .unwrap(),
+        );
+        let t_start = (-center_y).atan2(-3.0);
+        let t_end = (-center_y).atan2(3.0);
+        // The pcurve is evaluated at the edge's own parameters, so its knot
+        // vector spans the arc's angular range, and its image starts and
+        // ends at the face's corner UVs. A degree-one trace is its own
+        // control polygon: the crossing below is exact, not a sampling
+        // artifact.
+        let step = (t_end - t_start) / 4.0;
+        let trace = |controls: [nalgebra::Vector4<f64>; 5]| {
+            ocad_geom::Curve2::Spline(
+                ocad_geom::BSplineCurve::try_new(
+                    1,
+                    vec![
+                        t_start,
+                        t_start,
+                        t_start + step,
+                        t_start + 2.0 * step,
+                        t_start + 3.0 * step,
+                        t_end,
+                        t_end,
+                    ],
+                    controls.to_vec(),
+                )
+                .unwrap(),
+            )
+        };
+        let v4 = |x: f64, y: f64| nalgebra::Vector4::new(x, y, 0.0, 1.0);
+        let mut b = BodyBuilder::new();
+        let v0 = b.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(6.0, 0.0, 0.0));
+        let top = b.add_edge(arc, (t_start, t_end), v0, v1, &tols()).unwrap();
+        let bottom = b
+            .add_edge(
+                Curve3::Line(
+                    Line3::try_new(Point3::new(6.0, 0.0, 0.0), -nalgebra::Vector3::x()).unwrap(),
+                ),
+                (0.0, 6.0),
+                v1,
+                v0,
+                &tols(),
+            )
+            .unwrap();
+        let face = b
+            .add_face(
+                surface,
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: top,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: bottom,
+                            sense: Sense::Forward,
+                        },
+                    ],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        // Out along an arch dipping to 0.3, a jump back, and a return that
+        // crosses the arch's span: the branches part only by splitting.
+        b.add_face_pcurve(
+            face,
+            top,
+            trace([
+                v4(0.0, 0.0),
+                v4(2.0, 1.0),
+                v4(1.9, 0.8),
+                v4(-1.0, 0.6),
+                v4(6.0, 0.0),
+            ]),
+            (t_start, t_end),
+        )
+        .unwrap();
+        (b.build(), top)
+    }
+
+    #[test]
+    fn a_truly_crossing_pcurve_refines_the_shared_edge_then_the_face_refuses() {
+        let (body, top) = crossed_pcurve_body();
+        // Deflection 0.1 samples the arc at exactly the trace's knots, so
+        // the coarse boundary already shows the crossing.
+        let params = TessellationParams::new(0.1, 0.5);
+        let initial = body
+            .edge(top)
+            .map(|g| {
+                edge::sample_parameters(&g.curve, g.range, &params)
+                    .unwrap()
+                    .len()
+            })
+            .unwrap();
+        let mesh = tessellate_body(&body, &params).unwrap();
+        assert_eq!(mesh.errors.len(), 1, "{:?}", mesh.errors);
+        assert_eq!(mesh.errors[0].face, FaceId(0));
+        assert_eq!(mesh.errors[0].reason, TessError::CrossedBoundary);
+        // The rounds refined the shared edge before the face was refused:
+        // every incident face would have consumed the same samples.
+        let refined = mesh
+            .edges
+            .iter()
+            .find(|e| e.edge == top)
+            .map(|e| e.points.len())
+            .unwrap();
+        assert!(
+            refined > initial,
+            "top edge not refined: {refined} <= initial {initial}"
+        );
+    }
+
+    #[test]
+    fn a_boundary_still_crossing_after_the_rounds_is_split() {
+        // A planar body with one straight edge; the loop below is hand-built
+        // and its third chord crosses the first: a genuine boundary crossing
+        // that halving cannot part.
+        let mut b = BodyBuilder::new();
+        let va = b.add_vertex(Point3::origin());
+        let vb = b.add_vertex(Point3::new(6.0, 0.0, 0.0));
+        b.add_edge(
+            Curve3::Line(Line3::try_new(Point3::origin(), nalgebra::Vector3::x()).unwrap()),
+            (0.0, 6.0),
+            va,
+            vb,
+            &tols(),
+        )
+        .unwrap();
+        let body = b.build();
+        let surface = Surface::Plane(
+            ocad_geom::Plane::try_new(
+                Point3::origin(),
+                nalgebra::Vector3::x(),
+                nalgebra::Vector3::y(),
+            )
+            .unwrap(),
+        );
+        let eval = SurfaceEval::new(&surface);
+        let mk = |x: f64, y: f64, t: f64| FaceNode {
+            uv: nalgebra::Vector2::new(x, y),
+            gid: 0,
+            pos: Point3::new(x, y, 0.0),
+            source: Some((0, t)),
+            normal: None,
+        };
+        let mut pool = VertexPool::new();
+        let mut nodes = vec![
+            mk(0.0, 0.0, 0.0),
+            mk(4.0, 1.0, 0.25),
+            mk(4.0, 2.0, 0.5),
+            mk(1.0, 0.1, 0.75),
+        ];
+        let outcome = face::uncross_loop(&body, &eval, &mut nodes, &mut pool)
+            .expect("a hand-built crossing loop still splits");
+        assert!(matches!(outcome, UncrossOutcome::Split(_, _)));
+        // The rounds subdivided the crossing chords before splitting.
+        assert!(nodes.len() > 4, "nodes {}", nodes.len());
     }
 }
