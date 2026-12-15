@@ -712,6 +712,14 @@ pub(crate) fn mesh_face(
                     last.y
                 ),
             );
+            if std::env::var("OCAD_FACE_DEBUG").is_ok() {
+                let v_lo = nodes.iter().map(|n| n.uv.y).fold(f64::INFINITY, f64::min);
+                let v_hi = nodes
+                    .iter()
+                    .map(|n| n.uv.y)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                face_debug(face, &format!("loop v range {v_lo:.4}..{v_hi:.4}"));
+            }
             if ok && (w_u != 0 || w_v != 0) {
                 if w_u != 0 && w_v == 0 && w_u.abs() == 1 {
                     winding.push(WindingLoop {
@@ -792,64 +800,81 @@ pub(crate) fn mesh_face(
         boundaries.push(Boundary { nodes });
     }
     if !winding.is_empty() {
-        if winding.len() == 1 && boundaries.len() == 1 && poles.is_empty() {
+        if winding.len() <= 2 && !boundaries.is_empty() && poles.is_empty() {
             // A band with holes (the reference's one-sheet rule, part
-            // three): the winding loop spans one whole period, so its bbox
-            // is the band rectangle; the hole joins it on the same sheet.
-            let loop_nodes = &winding[0].nodes;
-            let tau = std::f64::consts::TAU;
-            let u_lo = loop_nodes
-                .iter()
-                .map(|n| n.uv.x)
-                .fold(f64::INFINITY, f64::min);
-            let v_lo = loop_nodes
-                .iter()
-                .map(|n| n.uv.y)
-                .fold(f64::INFINITY, f64::min);
-            let v_hi = loop_nodes
-                .iter()
-                .map(|n| n.uv.y)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let hole = &mut boundaries[0];
-            let h_lo = hole
-                .nodes
-                .iter()
-                .map(|n| n.uv.x)
-                .fold(f64::INFINITY, f64::min);
-            let shift = ((u_lo - h_lo) / tau).round() * tau;
-            for n in hole.nodes.iter_mut() {
-                n.uv.x += shift;
-            }
-            let corners = [
-                Vector2::new(u_lo, v_lo),
-                Vector2::new(u_lo + tau, v_lo),
-                Vector2::new(u_lo + tau, v_hi),
-                Vector2::new(u_lo, v_hi),
-            ];
-            let mut nodes = Vec::new();
-            for i in 0..4 {
-                let start = corners[i];
-                let end = corners[(i + 1) % 4];
-                let sampled = sample_uv_segment(&eval, start, end, params)?;
-                let count = sampled.len();
-                for (k, uv) in sampled.into_iter().enumerate() {
-                    if i > 0 && k == 0 {
-                        continue;
+            // three): one winding loop spans a whole period, so its bbox is
+            // the band rectangle; two winding loops are the seam-split
+            // circuit pair assembled as one band. Each regular hole joins
+            // them on the same sheet by whole-period shifts.
+            let band = if winding.len() == 1 {
+                let loop_nodes = &winding[0].nodes;
+                let tau = u_period.ok_or(TessError::UnsupportedSurface)?;
+                let u_lo = loop_nodes
+                    .iter()
+                    .map(|n| n.uv.x)
+                    .fold(f64::INFINITY, f64::min);
+                let v_lo = loop_nodes
+                    .iter()
+                    .map(|n| n.uv.y)
+                    .fold(f64::INFINITY, f64::min);
+                let v_hi = loop_nodes
+                    .iter()
+                    .map(|n| n.uv.y)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let corners = [
+                    Vector2::new(u_lo, v_lo),
+                    Vector2::new(u_lo + tau, v_lo),
+                    Vector2::new(u_lo + tau, v_hi),
+                    Vector2::new(u_lo, v_hi),
+                ];
+                let mut nodes = Vec::new();
+                for i in 0..4 {
+                    let start = corners[i];
+                    let end = corners[(i + 1) % 4];
+                    let sampled = sample_uv_segment(&eval, start, end, params)?;
+                    let count = sampled.len();
+                    for (k, uv) in sampled.into_iter().enumerate() {
+                        if i > 0 && k == 0 {
+                            continue;
+                        }
+                        if i == 3 && k == count - 1 {
+                            continue;
+                        }
+                        let pos = eval.point(uv.x, uv.y)?;
+                        nodes.push(FaceNode {
+                            uv,
+                            gid: pool.add(pos),
+                            pos,
+                            source: None,
+                            normal: None,
+                        });
                     }
-                    if i == 3 && k == count - 1 {
-                        continue;
-                    }
-                    let pos = eval.point(uv.x, uv.y)?;
-                    nodes.push(FaceNode {
-                        uv,
-                        gid: pool.add(pos),
-                        pos,
-                        source: None,
-                        normal: None,
-                    });
+                }
+                nodes
+            } else {
+                build_band_boundary(
+                    &winding,
+                    &geometry.surface,
+                    &eval,
+                    geometry.sense,
+                    pool,
+                    params,
+                )?
+            };
+            let u_lo = band.iter().map(|n| n.uv.x).fold(f64::INFINITY, f64::min);
+            let period = u_period.ok_or(TessError::UnsupportedSurface)?;
+            for hole in &mut boundaries {
+                let h_lo = hole
+                    .nodes
+                    .iter()
+                    .map(|n| n.uv.x)
+                    .fold(f64::INFINITY, f64::min);
+                let shift = ((u_lo - h_lo) / period).round() * period;
+                for n in hole.nodes.iter_mut() {
+                    n.uv.x += shift;
                 }
             }
-            boundaries.push(Boundary { nodes });
+            boundaries.push(Boundary { nodes: band });
         } else if boundaries.is_empty() {
             let boundary = if winding.len() == 1 {
                 build_cap_boundary(
@@ -1590,7 +1615,7 @@ fn build_band_boundary(
     }
     let v_low = sided[li].2;
     let v_up_raw = sided[ui].2;
-    let v_up = if let Some(pv) = v_period {
+    if let Some(pv) = v_period {
         let mut k = ((v_low - v_up_raw) / pv).ceil() as i64;
         if v_up_raw + k as f64 * pv <= v_low + 1e-12 {
             k += 1;
@@ -1599,24 +1624,46 @@ fn build_band_boundary(
         for n in &mut upper_path {
             n.uv.y += shift;
         }
-        v_up_raw + shift
-    } else if v_up_raw > v_low {
-        v_up_raw
-    } else {
+    } else if v_up_raw <= v_low {
         return Err(TessError::Triangulation);
-    };
-    // Align the upper path's start u into the lower path's period window.
-    let u_l = lower_path[0].uv.x;
-    let u_u_raw = upper_path[0].uv.x;
-    let k_u = ((u_l - u_u_raw) / pu).ceil() as i64;
-    let shift_u = k_u as f64 * pu;
-    for n in &mut upper_path {
-        n.uv.x += shift_u;
     }
-    let u_u = upper_path[0].uv.x;
-    let u_l_end = lower_path[lower_path.len() - 1].uv.x;
+    // Align the upper path into the lower path's period window. Each sample
+    // moves by whole periods onto its window image: a winding loop's samples
+    // cover the window exactly once, so a pair whose walks start apart — or
+    // whose upper path steps across v levels at the surface's profile seam —
+    // still lands on one sheet. The imaged path then wraps once where it
+    // crosses the window edge; re-rooting there leaves one continuous run
+    // from the window's right edge to its left, with the loop's closing
+    // point (once per side of the wrap) kept once.
+    let u_l = lower_path[0].uv.x;
+    for n in &mut upper_path {
+        let q = (n.uv.x - u_l) / pu;
+        let k = if (q - q.round()).abs() < 1e-6 {
+            q.round() as i64
+        } else {
+            q.floor() as i64
+        };
+        n.uv.x -= k as f64 * pu;
+    }
+    if let Some(i) = upper_path
+        .windows(2)
+        .position(|w| (w[1].uv.x - w[0].uv.x).abs() > 0.5 * pu)
+    {
+        let mut rerolled = upper_path[i + 1..].to_vec();
+        rerolled.extend_from_slice(&upper_path[..=i]);
+        upper_path = rerolled;
+        let j = upper_path.len() - i - 2;
+        if upper_path[j].gid == upper_path[j + 1].gid
+            && uv_close(upper_path[j].uv, upper_path[j + 1].uv)
+        {
+            upper_path.remove(j + 1);
+        }
+    }
+    if upper_path[0].uv.x > upper_path[upper_path.len() - 1].uv.x {
+        upper_path.reverse();
+    }
     let seam_start = Vector2::new(u_l, v_low);
-    let seam_end = Vector2::new(u_u, v_up);
+    let seam_end = Vector2::new(upper_path[0].uv.x, upper_path[0].uv.y);
     let seam_uvs = sample_uv_segment(eval, seam_start, seam_end, params)?;
     let mut seam_gids = Vec::with_capacity(seam_uvs.len());
     let mut seam_pos = Vec::with_capacity(seam_uvs.len());
@@ -1636,16 +1683,15 @@ fn build_band_boundary(
     let mut out = Vec::new();
     // Bottom path, from u_l to u_l + pu.
     out.extend(lower_path.iter().cloned());
-    let _ = u_l_end;
-    // Right seam (the left seam shifted by one period in u).
+    // Right seam (the left seam shifted by one period in u). Its top corner
+    // is the left corner's point one period over: the same physical point,
+    // so the corner keeps its true position however the imaging placed the
+    // samples.
     for i in 1..seam_uvs.len() {
         let uv = Vector2::new(seam_uvs[i].x + pu, seam_uvs[i].y);
         let last = i + 1 == seam_uvs.len();
         let (gid, pos) = if last {
-            (
-                upper_path[upper_path.len() - 1].gid,
-                upper_path[upper_path.len() - 1].pos,
-            )
+            (upper_path[0].gid, upper_path[0].pos)
         } else {
             (seam_gids[i], seam_pos[i])
         };

@@ -2095,4 +2095,430 @@ mod tests {
         // The rounds subdivided the crossing chords before splitting.
         assert!(nodes.len() > 4, "nodes {}", nodes.len());
     }
+
+    /// A cylindrical-wall arc edge from parameter angle `from` to `to`. The
+    /// y-mirrored frame flips the walk direction the reference's negative-y
+    /// fixtures exercise.
+    #[allow(clippy::too_many_arguments)]
+    fn wall_arc_edge(
+        b: &mut BodyBuilder,
+        center: Point3<f64>,
+        radius: f64,
+        flip_y: bool,
+        from: f64,
+        to: f64,
+        va: ocad_topo::VertexId,
+        vb: ocad_topo::VertexId,
+    ) -> ocad_topo::EdgeId {
+        let y = if flip_y {
+            -nalgebra::Vector3::y()
+        } else {
+            nalgebra::Vector3::y()
+        };
+        let circle = Circle3::try_new(center, nalgebra::Vector3::x(), y, radius).unwrap();
+        b.add_edge(Curve3::Circle(circle), (from, to), va, vb, &tols())
+            .unwrap()
+    }
+
+    /// A wall generatrix edge from z=`z0` to z=`z1` at parameter angle `u`.
+    #[allow(clippy::too_many_arguments)]
+    fn wall_line_edge(
+        b: &mut BodyBuilder,
+        radius: f64,
+        flip_y: bool,
+        u: f64,
+        z0: f64,
+        z1: f64,
+        va: ocad_topo::VertexId,
+        vb: ocad_topo::VertexId,
+    ) -> ocad_topo::EdgeId {
+        let y = if flip_y { -1.0 } else { 1.0 };
+        let p0 = Point3::new(radius * u.cos(), y * radius * u.sin(), z0);
+        let p1 = Point3::new(radius * u.cos(), y * radius * u.sin(), z1);
+        let line = Line3::try_new(p0, (p1 - p0).normalize()).unwrap();
+        b.add_edge(Curve3::Line(line), (0.0, (z1 - z0).abs()), va, vb, &tols())
+            .unwrap()
+    }
+
+    /// A vertex on the cylinder wall at parameter angle `u`, height `z`.
+    fn wall_vertex(
+        b: &mut BodyBuilder,
+        radius: f64,
+        flip_y: bool,
+        u: f64,
+        z: f64,
+    ) -> ocad_topo::VertexId {
+        let y = if flip_y { -1.0 } else { 1.0 };
+        b.add_vertex(Point3::new(radius * u.cos(), y * radius * u.sin(), z))
+    }
+
+    /// Builds a cylindrical band face (radius `r`, z from 0 to `h`) whose two
+    /// boundary loops each wind one whole period: the bottom loop walked
+    /// forward from the bottom circle's phase `bottom_at`, the top loop walked
+    /// forward or reversed from `top_at` — the seam-split circuit pair of the
+    /// NIST thread parts, including the phase-offset pairing where the two
+    /// loops start half a turn apart. An optional rectangular wall hole
+    /// centered at (`hole_u`, `hole_v`) with half-sizes (`hole_du`, `hole_dv`)
+    /// makes the face a band pair with a hole. Returns the body, the face and
+    /// the exact wall area.
+    #[allow(clippy::type_complexity)]
+    fn band_pair_body(
+        r: f64,
+        h: f64,
+        flip_y: bool,
+        bottom_at: f64,
+        top_at: f64,
+        top_forward: bool,
+        hole: Option<(f64, f64, f64, f64)>,
+    ) -> (Body, ocad_topo::FaceId, f64) {
+        let tau = std::f64::consts::TAU;
+        let mut b = BodyBuilder::new();
+        let vb0 = wall_vertex(&mut b, r, flip_y, bottom_at, 0.0);
+        let bottom = wall_arc_edge(
+            &mut b,
+            Point3::origin(),
+            r,
+            flip_y,
+            bottom_at,
+            bottom_at + tau,
+            vb0,
+            vb0,
+        );
+        let vc0 = wall_vertex(&mut b, r, flip_y, top_at, h);
+        let top = wall_arc_edge(
+            &mut b,
+            Point3::new(0.0, 0.0, h),
+            r,
+            flip_y,
+            top_at,
+            top_at + tau,
+            vc0,
+            vc0,
+        );
+        let mut loops = vec![
+            Loop {
+                uses: vec![EdgeUse {
+                    edge: bottom,
+                    sense: Sense::Forward,
+                }],
+            },
+            Loop {
+                uses: vec![EdgeUse {
+                    edge: top,
+                    sense: if top_forward {
+                        Sense::Forward
+                    } else {
+                        Sense::Reversed
+                    },
+                }],
+            },
+        ];
+        let mut exact = tau * r * h;
+        if let Some((u0, v0, du, dv)) = hole {
+            let ha = wall_vertex(&mut b, r, flip_y, u0 - du, v0 - dv);
+            let hb = wall_vertex(&mut b, r, flip_y, u0 + du, v0 - dv);
+            let hc = wall_vertex(&mut b, r, flip_y, u0 + du, v0 + dv);
+            let hd = wall_vertex(&mut b, r, flip_y, u0 - du, v0 + dv);
+            let arc_lo = wall_arc_edge(
+                &mut b,
+                Point3::new(0.0, 0.0, v0 - dv),
+                r,
+                flip_y,
+                u0 - du,
+                u0 + du,
+                ha,
+                hb,
+            );
+            let arc_hi = wall_arc_edge(
+                &mut b,
+                Point3::new(0.0, 0.0, v0 + dv),
+                r,
+                flip_y,
+                u0 - du,
+                u0 + du,
+                hd,
+                hc,
+            );
+            let line_lo = wall_line_edge(&mut b, r, flip_y, u0 + du, v0 - dv, v0 + dv, hb, hc);
+            let line_hi = wall_line_edge(&mut b, r, flip_y, u0 - du, v0 - dv, v0 + dv, ha, hd);
+            loops.push(Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: arc_lo,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: line_lo,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: arc_hi,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: line_hi,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            });
+            exact -= 2.0 * du * r * (2.0 * dv);
+        }
+        let frame_y = if flip_y {
+            -nalgebra::Vector3::y()
+        } else {
+            nalgebra::Vector3::y()
+        };
+        let cyl = Cylinder::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::z(),
+            nalgebra::Vector3::x(),
+            frame_y,
+            r,
+        )
+        .unwrap();
+        let face = b
+            .add_face(Surface::Cylinder(cyl), true, loops, &tols())
+            .unwrap();
+        let body = b.build();
+        (body, face, exact)
+    }
+
+    fn assert_band_pair_meshes(
+        flip_y: bool,
+        bottom_at: f64,
+        top_at: f64,
+        top_forward: bool,
+        hole: Option<(f64, f64, f64, f64)>,
+    ) {
+        let (body, face, exact) =
+            band_pair_body(6.0, 10.0, flip_y, bottom_at, top_at, top_forward, hole);
+        let mesh = tessellate_body(&body, &TessellationParams::new(0.05, 0.5)).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        let area = area_of(&mesh, face);
+        assert!(
+            (area - exact).abs() / exact < 0.02,
+            "area {area} exact {exact}"
+        );
+    }
+
+    #[test]
+    fn opposite_winding_band_pair_meshes() {
+        // The NIST seam-split circuit pair: both loops start at the seam
+        // split, the top loop wound against the bottom one.
+        assert_band_pair_meshes(
+            false,
+            std::f64::consts::PI,
+            std::f64::consts::PI,
+            false,
+            None,
+        );
+    }
+
+    #[test]
+    fn opposite_winding_band_pair_meshes_mirrored() {
+        assert_band_pair_meshes(
+            true,
+            std::f64::consts::PI,
+            std::f64::consts::PI,
+            false,
+            None,
+        );
+    }
+
+    #[test]
+    fn phase_offset_band_pair_meshes() {
+        // The stc_06 pairing: the loops' walks start half a turn apart, so no
+        // whole-period shift puts the upper set inside the lower's window; the
+        // window's phase comes from the lower loop and the upper samples are
+        // re-imaged into it.
+        assert_band_pair_meshes(
+            false,
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI + std::f64::consts::FRAC_PI_2,
+            false,
+            None,
+        );
+    }
+
+    #[test]
+    fn phase_offset_band_pair_meshes_mirrored() {
+        assert_band_pair_meshes(
+            true,
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI + std::f64::consts::FRAC_PI_2,
+            false,
+            None,
+        );
+    }
+
+    #[test]
+    fn opposite_winding_band_pair_with_hole_meshes() {
+        // The ftc_10 pairing: the band pair carries a regular closed hole.
+        assert_band_pair_meshes(
+            false,
+            std::f64::consts::PI,
+            std::f64::consts::PI,
+            false,
+            Some((2.0 * std::f64::consts::PI, 5.0, 0.4, 2.0)),
+        );
+    }
+
+    #[test]
+    fn same_winding_band_pair_with_hole_meshes() {
+        // The stc_10 pairing: both loops wind the same way.
+        assert_band_pair_meshes(
+            false,
+            0.0,
+            0.0,
+            true,
+            Some((std::f64::consts::PI, 5.0, 0.4, 2.0)),
+        );
+    }
+
+    #[test]
+    fn same_winding_band_pair_with_hole_meshes_mirrored() {
+        assert_band_pair_meshes(
+            true,
+            0.0,
+            0.0,
+            true,
+            Some((std::f64::consts::PI, 5.0, 0.4, 2.0)),
+        );
+    }
+
+    /// Builds the stc_06 thread-tooth wall: a cylindrical band whose lower
+    /// loop is a full circle at z=0 and whose upper loop winds one whole
+    /// period while stepping across two z levels (two partial circles joined
+    /// by wall generatrices), its walk starting half a turn off the lower
+    /// loop's phase. Returns the body, the face and the exact wall area.
+    fn stepped_band_pair_body(r: f64, flip_y: bool) -> (Body, ocad_topo::FaceId, f64) {
+        let tau = std::f64::consts::TAU;
+        let bottom_at = std::f64::consts::FRAC_PI_2;
+        let v1 = 12.7_f64;
+        let v2 = 38.1_f64;
+        let g1 = 1.445_f64;
+        let g2 = tau - g1;
+        let mut b = BodyBuilder::new();
+        let vb0 = wall_vertex(&mut b, r, flip_y, bottom_at, 0.0);
+        let bottom = wall_arc_edge(
+            &mut b,
+            Point3::origin(),
+            r,
+            flip_y,
+            bottom_at,
+            bottom_at + tau,
+            vb0,
+            vb0,
+        );
+        let a_a0 = wall_vertex(&mut b, r, flip_y, g1, v1);
+        let a_a1 = wall_vertex(&mut b, r, flip_y, g2, v1);
+        let a_b0 = wall_vertex(&mut b, r, flip_y, -g1, v2);
+        let a_b1 = wall_vertex(&mut b, r, flip_y, g1, v2);
+        let arc_a = wall_arc_edge(
+            &mut b,
+            Point3::new(0.0, 0.0, v1),
+            r,
+            flip_y,
+            g1,
+            g2,
+            a_a0,
+            a_a1,
+        );
+        let gen_a = wall_line_edge(&mut b, r, flip_y, g1, v1, v2, a_a0, a_b1);
+        let arc_b = wall_arc_edge(
+            &mut b,
+            Point3::new(0.0, 0.0, v2),
+            r,
+            flip_y,
+            -g1,
+            g1,
+            a_b0,
+            a_b1,
+        );
+        let gen_b = wall_line_edge(&mut b, r, flip_y, -g1, v2, v1, a_b0, a_a1);
+        let face = b
+            .add_face(
+                Surface::Cylinder(
+                    Cylinder::try_new(
+                        Point3::origin(),
+                        nalgebra::Vector3::z(),
+                        nalgebra::Vector3::x(),
+                        if flip_y {
+                            -nalgebra::Vector3::y()
+                        } else {
+                            nalgebra::Vector3::y()
+                        },
+                        r,
+                    )
+                    .unwrap(),
+                ),
+                true,
+                vec![
+                    Loop {
+                        uses: vec![EdgeUse {
+                            edge: bottom,
+                            sense: Sense::Forward,
+                        }],
+                    },
+                    Loop {
+                        uses: vec![
+                            EdgeUse {
+                                edge: arc_a,
+                                sense: Sense::Reversed,
+                            },
+                            EdgeUse {
+                                edge: gen_a,
+                                sense: Sense::Forward,
+                            },
+                            EdgeUse {
+                                edge: arc_b,
+                                sense: Sense::Reversed,
+                            },
+                            EdgeUse {
+                                edge: gen_b,
+                                sense: Sense::Forward,
+                            },
+                        ],
+                    },
+                ],
+                &tols(),
+            )
+            .unwrap();
+        let body = b.build();
+        // Window [pi/2, pi/2 + 2*pi]: the raw -g1 generatrix images to
+        // tau - g1, and the raw g1 run below pi/2 images one period up, so
+        // the wall rises to v1, then to v2, then back down to v1.
+        let window_lo = bottom_at;
+        let up_to_v2 = tau - g1;
+        let down_at = g1 + tau;
+        let exact = r
+            * ((up_to_v2 - window_lo) * v1
+                + (down_at - up_to_v2) * v2
+                + (window_lo + tau - down_at) * v1);
+        (body, face, exact)
+    }
+
+    #[test]
+    fn stepped_winding_band_pair_meshes() {
+        let (body, face, exact) = stepped_band_pair_body(6.0, false);
+        let mesh = tessellate_body(&body, &TessellationParams::new(0.05, 0.5)).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        let area = area_of(&mesh, face);
+        assert!(
+            (area - exact).abs() / exact < 0.02,
+            "area {area} exact {exact}"
+        );
+    }
+
+    #[test]
+    fn stepped_winding_band_pair_meshes_mirrored() {
+        let (body, face, exact) = stepped_band_pair_body(6.0, true);
+        let mesh = tessellate_body(&body, &TessellationParams::new(0.05, 0.5)).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        let area = area_of(&mesh, face);
+        assert!(
+            (area - exact).abs() / exact < 0.02,
+            "area {area} exact {exact}"
+        );
+    }
 }
