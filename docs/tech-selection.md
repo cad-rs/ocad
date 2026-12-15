@@ -3936,3 +3936,39 @@ bug24429 的切触极小深度 (1.25e-4 vs 4.1e-4)、4D 核方向夹角、逐轴
 **验证**: 全扫 88 passed, 32 failed, 91 skipped (command=4, data=87)
 与 I22 完全一致 (temp/intss_sweep_sliceP.log); ocad-geomalgo 84、
 ocad-draw lib 137、pin 全绿; 本片无代码改动 (排查实验已完整还原)。
+
+## 57. bug567 家族排查记录 (2026-12-15, intss 延续片 I24, 未完待续)
+
+**本片定位**: bug567_2 (trimmed 窗口 0 曲线) 的诊断; 修复未完成, 记录
+发现供下片继续。全扫 88/32/91 不变。
+
+**曲面身份 (解析核对, 出场记本节)**: OCC567a.draw = `DrawTrSurf_Surface
+7 ...` = 参考 GeomTools_SurfaceSet 的 kind 7 = **SurfaceOfRevolution**
+(表: 1 Plane/2 Cylinder/3 Cone/4 Sphere/5 Torus/6 LinearExtrusion/
+7 Revolution/8 Bezier/9 BSpline/10 Rectangular/11 Offset; 与本仓
+brep_reader 的表一致, 无解析 bug)。其轴 = 过 (2.15, 5.825, -16.3)
+方向 (0,0,-1); 母线 = kind 2 圆 (心 (0.496, 5.825, -17.724), 轴
+(0,1,0), R=0.29996, 圆平面含旋转轴) → 旋转结果为**环面** (中心圆
+半径 ≈2.183, 管半径 0.3, 圆平面 z=-17.724)。OCC567b = kind 2
+Cylinder (R=0.29996, 轴 (0,1,0) 过圆心) — 其横截面恰为该圆: 两面
+共享基圆 (b 的横截面 = a 的母线)。参考 GeomTools 记录格式: Ax3/Ax2
+读 P+A+VX+AY (12 数) + R — 本仓 read_frame3 同形, 解析一致。
+
+**bug567_1 (未裁剪)**: 我们 12 曲线 vs 参考 9, 语料期望 10 (Linux
+TODO 声明 9)。曲线过 xdistcs 2e-7 (几何自洽); 结构 = y≈4.45 平面
+矩形回路 + 两支圆弧链。参考 9 条覆盖的管角范围与我们的差异未及核对。
+
+**bug567_2 (trimmed v=[0, 2π/13])**: 参考 1 条 (长 0.426, y=4.44999,
+z=-17.868, x 1.94→2.36; probe temp/intss-truth/bug567_trim.json)。
+我们 0 条。诊断链: 路由 = 两面都转解析 (Revolution→Torus 类转换后的
+解析梯子) → draw 回退 march_param_pair; 干涉原始命中 0 (bbox 重叠
+=0) — **细窗口三角网格完全失效**: 同一对在未裁剪窗 (v pitch 0.42)
+raw=202, 在裁剪窗 (v pitch 0.032) raw=0; raw 命中分布证实交集弧在
+裁剪窗内有原始命中点 (a-v/b-v 均 <2π/13 的命中 3 处) 但网格法未及。
+疑点: 15×15 固定密度在小窗的三角形尺寸/桶哈希尺度与近共面
+tri-tri 判定的交互; 下片应以单元测试固定 build_mesh 输出后修
+干涉的细窗鲁棒性 (候选: 干涉在小窗改用未裁剪网格 + 窗口过滤, 或
+tri-tri 的近共面分支补强)。
+
+**验证**: 全扫 88/32/91 不变 (探针为 env 门控, 已完整还原);
+ocad-geomalgo 84、ocad-draw lib 137、pin 全绿。
