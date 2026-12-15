@@ -4002,3 +4002,107 @@ ocad-geomalgo 84、ocad-draw lib 137、pin 全绿。
 失败集合与 I24 完全一致 (temp/intss_sweep_sliceR.log);
 ocad-geomalgo 84、ocad-draw lib 137、pin 全绿。本片无代码改动
 (实验已完整还原; bug567_trim specimen 的 xdistcs 证据行随片提交)。
+
+## 59. bug567_1 定案与 bug29994 病理: 逐条对齐、平台门控 TODO 与隐式×参数行走的三层缺口 (2026-12-15, intss 延续片 I26)
+
+**本片定位**: handoff-s 排序前两项的真实几何缺口案的排查收尾。
+bug567_1 定案不追; bug29994 病理完整定位、修复留待专片。
+全扫 tally 不变。探针代码 (probe-intss 的 bug567/bug29994 chain
+扩展) 随片提交; 真值 JSON 为本地工件 (temp/ 不入库)。
+
+### 59.1 bug567_1: 纯碎化, 平台门控参考不稳定镜像 (不追)
+
+**参考逐条真值** (probe bug567 chain 扩展采集, count.full=9,
+每条端点+长度已入 temp/intss-truth/bug567.json 的 full.res_* facts;
+另采 rs.nbshapes = 9 边 8 顶点): 结构 = 两个闭合"管圆"回路
+(各长 2.273/2.274) + 两条 y=4.45 平面横弧 (z=-18.0239 与
+z=-17.4240, 各 1.885) + 四条 hi 支连接弧 (0.515/0.526)。
+
+**对齐判定 — 纯碎化, 无缺支** (按长度/端点逐条对齐):
+- 8 条 1:1 对齐: 顶/底横弧 ×2、hi 连接弧 ×4、右环短弧 (T_R→M_R_lo,
+  0.515) 与左环 hi 支两条。
+- 差异全在两回路的分段数: 我们左环 3 段 (0.515+0.526+1.232=2.273)
+  vs 参考 1 条闭合 res_4 (2.274); 右环我们 3 段
+  (0.515+0.526+1.232=2.273) vs 参考 2 段 (0.515 + 长弧 1.758=2.273)。
+  长度恒等式证实几何全覆盖, 只多分段。
+
+**判绿不可达的定案证据**: 语料案 (bug567_1) 的 GoodNbCurves=10、
+checknbshapes rs -edge 14, 六条 TODO 全部标注 Linux/Windows 平台
+(`TODO ?OCC30012 Linux` 等) — 本仓 corpus 分类器镜像参考 log
+checker 的平台门, macOS 上全部不适用, 即本案只能以**全干净**
+(10 曲线 + rs 14 边 + 无其余 bad word) 通过。而参考自身
+(DRAWEXE 8.0.2, 本机) 实测 **9 曲线 + rs 9 边 8 顶点**: 两条
+Error 行 (count 9、edge 9) 在 macOS 均无 TODO 覆盖 —
+**参考自己在本机也挂本案**; Linux 冻结 9 曲线/8 边, Windows 冻结
+11 曲线/15 边, 案头即记录 8/9/10/11 跨平台漂移 (pin_intss_truth
+的 bug567 行 note 早已记录)。10/14 组合是某历史 master 二进制的
+冻结巧合, 当前任何平台参考都产不出 — 追 10/14 = 镜像不可达的
+冻结巧合, 按 §56/§58 先例定案**平台门控参考不稳定镜像, 不追**。
+失败分档从"真实几何缺口 2 案"改为: 镜像 3 案
+(bug29972_3, bug567_2, bug567_1) + 真实缺口 1 案 (bug29994)。
+
+### 59.2 bug29994: 参考走 IntPolyh 网格梯级; 真交集是一条"发卡"
+
+**参考路由** (规则 6 溯源): DRAW `intersect` → GeomInt_IntSS →
+IntPatch_Intersection; IntSurf_Quadric 只收 Plane/Cylinder/Cone/
+Sphere (SetValue 的 default 抛 ConstructionError), **torus 不是
+quadric** → (torus, bspline) 走 IntPatch_PrPrmIntersection →
+IntPolyh 网格干涉梯级 — 参考的 1 条 0.7054 是网格链, 不是行走。
+GeomInt_IntSS 的 Deflection=0.1 (bspline×bspline 才除 10) —
+本仓 march_imp_param 的 fleche=0.1 与参考同源, 不是偏差来源。
+
+**真交集形状** (本片核心发现): s2 (rational bspline blade,
+u∈[0,1] 非周期, v∈[0.000617, 0.004270] 极小域) 与 torus
+(R=27.009, r=0.25) 的隐式函数 F(u,v) 在 s2 域内呈**一条连续负带**
+(v 宽 ~4e-4, 横贯全部 u, 在 u≈0.95 收敛成尖点, u=0 端开口)。
+水平集 = 负带两条边 = **一条发卡曲线**: 下边 (junction0
+(210.846, -12.756, 81.2309) → 尖点) + 尖点 + 上边 (→ junction1
+(210.537, -13.096, 81.2313)), 总长 0.7054 = 参考那条。
+参考弧内部采样点 (probe mid.0.2..0.8 facts) 反投影 UV 序列
+(0.396,0.00220)→(0.895,0.00236)→(0.459,0.00250) 证实其越过尖点
+走完整条发卡; 5 点 F 实测 ≤3.6e-9。判绿条件 = count=1 ∧
+length ∈ 0.7054±1e-3 (无 TODO 可依赖)。
+
+**我们的病理** (OCAD_WALK_DEBUG 白盒, 临时迹已撤):
+- 种子不缺: 33×33 扫描 58 个种子, 变号带横贯 u∈[0,0.83] —
+  §41 的"近切触无变号"模式**不适用于本案**。
+- 行走折线干净: 两线顶点 F ∈ [-3.3e-15, 2.4e-7], 全程在水平集上。
+- 缺口 1 (计数): 种子 1 (下边 u=0.463) 的折线长 0.991 (发卡 0.705
+  + 0.286 折返重走超额) 且**未盖到 junction1 端**, 种子 4
+  (junction1 处) 距折线 > line_hit 半径 (wu·2e-3) 未被丢弃,
+  生成第二条 (上边 junction1→u≈0.888, 长 0.317, F 全程干净)。
+  两条 = count 2 → Error。折返重走/端点管理 = 行走层
+  (隐式×参数梯级) 的切触尖点跨越与止步管理缺口, I22 的切触停步
+  只落在 param×param 4D 行走, 未覆盖本梯级。
+- 缺口 2 (长度): 即便 count 收敛, 折线 0.991 vs 真值 0.705 —
+  行走须恰好覆盖发卡一次 (两 u=0 端硬停 + 尖点一次跨越)。
+- 缺口 3 (样条过冲, 独立缺陷): 过点插值
+  interpolate_curve_chord 在 1503 顶点、u/v 参数化极端各向异性
+  (v 速度 ~数百/u 速度 ~0.35) 下, 段间样条摆动离面达 F=-0.03
+  (3D ~0.06, 折线顶点本身干净) — 样条插值层对极端各向异性
+  参数化无鲁棒性保证。不阻塞判绿 (案只 gate count+length),
+  但属真实几何保真缺陷, 记录待修。
+
+**修复方向 (留待专片)**: 隐式×参数梯级的 (a) 切触尖点一次跨越 +
+折返识别 (参考 TestArretPassage 语义在本梯级的对应物),
+(b) 端点硬停后 line_hit 半径对端点的覆盖 (或种子折线端延伸),
+(c) interpolate_curve_chord 的过冲抑制 (分段拟合/加密采样)。
+88 绿案回归风险集中在行走层, 不宜本片尾段冒进。
+
+### 59.3 bug32701 与 census 余项 (确认维持)
+
+- bug32701: 语料案是完整布尔链 (bopcurves -2d edge-face ×2 +
+  bcommon + checkprops -s 19899.6 + bcut + checkprops -s 32252.5);
+  本仓失败于 boolean slice 不支持 Extrusion(14 次样条)×edge 的
+  edge-face 对 — 建模容量缺口, 非求交线问题, 维持分档 (专档
+  ocad-modeling 布尔容量)。
+- census 余项 (settolerance/clknots/binrestore): handoff-s 已记录
+  口径, 无新事实, 维持。
+
+**验证**: 全扫 88 passed, 32 failed, 91 skipped (command=4,
+data=87), 失败集合与 I25 完全一致 (temp/intss_sweep_sliceS.log);
+ocad-geomalgo 84、ocad-draw lib 137、pin_intss_truth/
+pin_26509_chain 全绿; 单案 bug567_1 复跑分类不变;
+clippy -p xtask all-targets (`-D warnings -A missing_docs`) 通过。
+本片代码改动仅 xtask/src/probe_intss.rs (两个 specimen 的 chain
+真值扩展)。

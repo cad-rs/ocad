@@ -940,7 +940,21 @@ restore /Users/alex/works/opencascade-dataset-7.9.0/geom/bug29994_s2.draw s2
 set n [intersect res s1 s2 1.0e-4]
 puts "TRUTH:count:[llength $n]"
 foreach c [lsort $n] {
-  puts "TRUTH:$c:[string map {"\n" " "} [length $c 1e-4]]"
+  bounds $c a b
+  set aa [dval a]; set bb [dval b]
+  cvalue $c $aa x0 y0 z0
+  cvalue $c $bb x1 y1 z1
+  puts "TRUTH:$c:[dval aa] [dval bb] p0=[dval x0] [dval y0] [dval z0] p1=[dval x1] [dval y1] [dval z1] len=[string map {"\n" " "} [length $c 1e-4]]"
+}
+# Sample the reference's arc interior (mid and quarter points) for the
+# uv-side localization of the middle stretch.
+set c [lindex [lsort $n] 0]
+bounds $c a b
+set aa [dval a]; set bb [dval b]
+foreach t [list 0.2 0.35 0.5 0.65 0.8] {
+  set tt [expr {$aa + ($bb - $aa) * $t}]
+  cvalue $c $tt sx sy sz
+  puts "TRUTH:mid.$t:[dval sx] [dval sy] [dval sz]"
 }
 "#,
         ),
@@ -958,6 +972,17 @@ restore /Users/alex/works/opencascade-dataset-7.9.0/geom/OCC567a.draw s1
 restore /Users/alex/works/opencascade-dataset-7.9.0/geom/OCC567b.draw s2
 set n [intersect res s1 s2]
 puts "TRUTH:count.full:[llength $n]"
+foreach c [lsort $n] {
+  bounds $c a b
+  set aa [dval a]; set bb [dval b]
+  cvalue $c $aa x0 y0 z0
+  cvalue $c $bb x1 y1 z1
+  puts "TRUTH:full.$c:[dval aa] [dval bb] p0=[dval x0] [dval y0] [dval z0] p1=[dval x1] [dval y1] [dval z1] len=[string map {"\n" " "} [length $c 1e-4]]"
+}
+foreach c [lsort $n] { mkedge e_$c $c; baddobjects e_$c }
+bfillds
+bbuild rs
+puts "TRUTH:rs.nbshapes:[join [split [nbshapes rs] "\n"] " | "]"
 trim s1x s1 0 2*pi 0 2*pi/13
 trim s2x s2 0 2*pi 0 2*pi/13
 set m [intersect resx s1x s2x]
