@@ -448,6 +448,15 @@ pub fn trim(session: &mut Session, args: &[String]) -> Result<String, String> {
         let (u1, u2) = if usense { (u1, u2) } else { (u2, u1) };
         let (v1, v2) = if vsense { (v1, v2) } else { (v2, v1) };
         let mut carrier = session.surface(&args[1]).expect("checked above");
+        let (v1, v2) = match &carrier.surface {
+            ocad_brep::Surface::Cone(c) => {
+                // The cone carrier's axial `v` maps from the command-level
+                // `V` as `v_zero + cos(semi_angle) * V`.
+                let scale = ocad_math::deterministic::cos(c.semi_angle());
+                (c.v_zero() + scale * v1, c.v_zero() + scale * v2)
+            }
+            _ => (v1, v2),
+        };
         carrier.window = Some((u1, u2, v1, v2));
         session.set_surface(name, carrier);
         return Ok(String::new());

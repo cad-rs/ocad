@@ -50,7 +50,30 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
 
     fn u_period(&self) -> Option<f64> {
         match self.surface {
-            ocad_brep::Surface::Revolution(_) => Some(std::f64::consts::TAU),
+            ocad_brep::Surface::Revolution(_)
+            | ocad_brep::Surface::Cone(_)
+            | ocad_brep::Surface::Cylinder(_)
+            | ocad_brep::Surface::Torus(_) => Some(std::f64::consts::TAU),
+            _ => None,
+        }
+    }
+
+    fn v_period(&self) -> Option<f64> {
+        match self.surface {
+            ocad_brep::Surface::Torus(_) => Some(std::f64::consts::TAU),
+            _ => None,
+        }
+    }
+
+    fn mesh_counts(&self) -> Option<(usize, usize)> {
+        match self.surface {
+            ocad_brep::Surface::Revolution(_)
+            | ocad_brep::Surface::Extrusion(_)
+            | ocad_brep::Surface::Cone(_)
+            | ocad_brep::Surface::Cylinder(_)
+            | ocad_brep::Surface::Torus(_) => Some((15, 15)),
+            ocad_brep::Surface::Spline(s) => Some(spline_mesh_counts(s)),
+            ocad_brep::Surface::Offset(_) => Some((10, 10)),
             _ => None,
         }
     }
@@ -58,9 +81,13 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
     fn window_near(&self, target: nalgebra::Point3<f64>, scale: f64) -> ((f64, f64), (f64, f64)) {
         // The ruled axis of an extrusion clips against the work box: the
         // projection parameters of `target` onto the ruling lines (the
-        // reference's infinite-domain trimming intent).
+        // reference's infinite-domain trimming intent). A finite trimmed
+        // axis stays as it is.
         if let ocad_brep::Surface::Extrusion(e) = self.surface {
-            let (u, _) = self.win;
+            let (u, v) = self.win;
+            if v.0.is_finite() && v.1.is_finite() {
+                return self.win;
+            }
             let mut lo = f64::INFINITY;
             let mut hi = f64::NEG_INFINITY;
             for k in 0..=8 {
@@ -74,6 +101,34 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
             if lo.is_finite() && hi.is_finite() {
                 return (u, (lo - scale, hi + scale));
             }
+        }
+        if let ocad_brep::Surface::Cone(c) = self.surface {
+            let (u, v) = self.win;
+            if v.0.is_finite() && v.1.is_finite() {
+                return self.win;
+            }
+            let axis = c.axis();
+            let rel = target - c.apex();
+            let a_c = rel.dot(&axis);
+            let r_c = (rel - axis * a_c).norm();
+            let tan_abs = ocad_math::deterministic::tan(c.semi_angle()).abs();
+            let axial = (a_c - scale, a_c + scale);
+            if tan_abs > 1.0e-30 {
+                let v_rad = (r_c + scale) / tan_abs;
+                let (lo, hi) = (axial.0.max(-v_rad), axial.1.min(v_rad));
+                if lo <= hi {
+                    return (u, (lo, hi));
+                }
+            }
+            return (u, axial);
+        }
+        if let ocad_brep::Surface::Cylinder(c) = self.surface {
+            let (u, v) = self.win;
+            if v.0.is_finite() && v.1.is_finite() {
+                return self.win;
+            }
+            let a = (target - c.origin()).dot(&c.axis());
+            return (u, (a - scale, a + scale));
         }
         self.win
     }
@@ -107,6 +162,51 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
     }
 }
 
+/// The seed-mesh sample counts of a B-spline carrier: the knot-span ×
+/// degree ladder with the minimum grid raise (the reference's adaptive
+/// sampling counts; deflection pruning is not applied, the dense grid is
+/// kept).
+fn spline_mesh_counts(s: &ocad_geom::BSplineSurface) -> (usize, usize) {
+    let distinct = |knots: &[f64]| -> usize {
+        let mut n = 0usize;
+        let mut last: Option<f64> = None;
+        for &k in knots {
+            if last != Some(k) {
+                n += 1;
+                last = Some(k);
+            }
+        }
+        n.max(1)
+    };
+    let ku = distinct(s.knots_u());
+    let kv = distinct(s.knots_v());
+    let mut nbsu = 1 + (ku - 1) * s.degree_u();
+    let mut nbsv = 1 + (kv - 1) * s.degree_v();
+    let (umin, vmin) = (10usize, 10usize);
+    if nbsu < umin || nbsv < vmin {
+        if nbsu < nbsv {
+            let a_nb = (((nbsv * umin) as f64) / nbsu as f64) as usize;
+            let a_nb = a_nb.min(30);
+            if a_nb > nbsv {
+                nbsv = a_nb;
+            }
+        } else {
+            let a_nb = (((nbsu * vmin) as f64) / nbsv as f64) as usize;
+            let a_nb = a_nb.min(30);
+            if a_nb > nbsu {
+                nbsu = a_nb;
+            }
+        }
+    }
+    if nbsu < umin {
+        nbsu = umin;
+    }
+    if nbsv < vmin {
+        nbsv = vmin;
+    }
+    (nbsu.clamp(10, 50), nbsv.clamp(10, 50))
+}
+
 /// The midpoint of a window axis, with unbounded axes standing at 0.
 fn finite_mid(lo: f64, hi: f64) -> f64 {
     if lo.is_finite() && hi.is_finite() {
@@ -134,8 +234,72 @@ fn surface_point(
         ocad_brep::Surface::Revolution(s) => s.point(u, v).map_err(|_| GeomError::OutOfDomain),
         ocad_brep::Surface::Extrusion(s) => s.point(u, v).map_err(|_| GeomError::OutOfDomain),
         ocad_brep::Surface::Spline(s) => s.point(u, v),
+        ocad_brep::Surface::Cone(s) => Ok(s.point(u, v)),
+        ocad_brep::Surface::Cylinder(s) => Ok(s.point(u, v)),
+        ocad_brep::Surface::Torus(s) => Ok(s.point(u, v)),
+        ocad_brep::Surface::Offset(s) => s.point(u, v).map_err(|_| GeomError::OutOfDomain),
         _ => Err(GeomError::OutOfDomain),
     }
+}
+
+/// The derivative normal of an offset surface: its basis normal turned by
+/// the chain rule (`N' = (W' - N (N·W')) / |W|`, `W = Bu × Bv`), with the
+/// normal derivative read from central differences of the basis first
+/// derivatives (the carried spline exposes first derivatives only).
+fn offset_derivatives(
+    s: &ocad_brep::OffsetSurface,
+    u: f64,
+    v: f64,
+) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), GeomError> {
+    let (bu, bv) = surface_derivatives(&s.basis, u, v)?;
+    let w = bu.cross(&bv);
+    let wlen = w.norm();
+    if wlen <= 1.0e-30 {
+        return Err(GeomError::OutOfDomain);
+    }
+    let n = w / wlen;
+    let (u0, u1, v0, v1) = s.basis.uv_bounds();
+    let finite_span = |lo: f64, hi: f64| -> f64 {
+        if lo.is_finite() && hi.is_finite() {
+            (hi - lo).abs().max(1.0e-6)
+        } else {
+            1.0
+        }
+    };
+    let (du_span, dv_span) = (finite_span(u0, u1), finite_span(v0, v1));
+    let hu = 1.0e-5 * du_span;
+    let hv = 1.0e-5 * dv_span;
+    let w_at = |uu: f64, vv: f64| -> Result<nalgebra::Vector3<f64>, GeomError> {
+        let (a, b) = surface_derivatives(&s.basis, uu, vv)?;
+        Ok(a.cross(&b))
+    };
+    let der = |base: f64,
+               lo: f64,
+               hi: f64,
+               h: f64,
+               eval: &dyn Fn(f64) -> Result<nalgebra::Vector3<f64>, GeomError>|
+     -> Result<nalgebra::Vector3<f64>, GeomError> {
+        if base - h >= lo && base + h <= hi {
+            let a = eval(base - h)?;
+            let b = eval(base + h)?;
+            Ok((b - a) / (2.0 * h))
+        } else if base + h <= hi {
+            let a = eval(base)?;
+            let b = eval(base + h)?;
+            Ok((b - a) / h)
+        } else if base - h >= lo {
+            let a = eval(base - h)?;
+            let b = eval(base)?;
+            Ok((b - a) / h)
+        } else {
+            Err(GeomError::OutOfDomain)
+        }
+    };
+    let wu = der(u, u0, u1, hu, &|uu| w_at(uu, v))?;
+    let wv = der(v, v0, v1, hv, &|vv| w_at(u, vv))?;
+    let nu = (wu - n * n.dot(&wu)) / wlen;
+    let nv = (wv - n * n.dot(&wv)) / wlen;
+    Ok((bu + nu * s.distance, bv + nv * s.distance))
 }
 
 fn surface_derivatives(
@@ -158,6 +322,35 @@ fn surface_derivatives(
             let dv = s.v_derivative(u, v)?;
             Ok((du, dv))
         }
+        ocad_brep::Surface::Cone(s) => {
+            use ocad_math::deterministic::{cos, sin};
+            let cu = cos(u);
+            let su = sin(u);
+            let radial = s.x_dir() * cu + s.y_dir() * su;
+            let tangent = s.y_dir() * cu - s.x_dir() * su;
+            let t = ocad_math::deterministic::tan(s.semi_angle());
+            Ok((tangent * (v * t), s.axis() + radial * t))
+        }
+        ocad_brep::Surface::Cylinder(s) => {
+            use ocad_math::deterministic::{cos, sin};
+            let cu = cos(u);
+            let su = sin(u);
+            let tangent = s.y_dir() * cu - s.x_dir() * su;
+            Ok((tangent * s.radius(), s.axis()))
+        }
+        ocad_brep::Surface::Torus(s) => {
+            use ocad_math::deterministic::{cos, sin};
+            let (cu, su) = (cos(u), sin(u));
+            let (cv, sv) = (cos(v), sin(v));
+            let radial = s.x_dir() * cu + s.y_dir() * su;
+            let tangent = s.y_dir() * cu - s.x_dir() * su;
+            let ring = s.major_radius() + s.minor_radius() * cv;
+            Ok((
+                tangent * ring,
+                radial * (-s.minor_radius() * sv) + s.z_dir() * (s.minor_radius() * cv),
+            ))
+        }
+        ocad_brep::Surface::Offset(s) => offset_derivatives(s, u, v),
         _ => Err(GeomError::OutOfDomain),
     }
 }
@@ -173,6 +366,21 @@ fn swept_port(
         ocad_brep::Surface::Revolution(s) => ((0.0, std::f64::consts::TAU), s.v_domain()),
         ocad_brep::Surface::Extrusion(s) => (s.u_domain(), (f64::NEG_INFINITY, f64::INFINITY)),
         ocad_brep::Surface::Spline(s) => s.domain(),
+        ocad_brep::Surface::Cone(_) => (
+            (0.0, std::f64::consts::TAU),
+            (f64::NEG_INFINITY, f64::INFINITY),
+        ),
+        ocad_brep::Surface::Cylinder(_) => (
+            (0.0, std::f64::consts::TAU),
+            (f64::NEG_INFINITY, f64::INFINITY),
+        ),
+        ocad_brep::Surface::Torus(_) => {
+            ((0.0, std::f64::consts::TAU), (0.0, std::f64::consts::TAU))
+        }
+        ocad_brep::Surface::Offset(s) => match s.domain() {
+            Ok(domain) => domain,
+            Err(_) => return None,
+        },
         _ => return None,
     };
     // Intersect the trim window axis by axis (finite bounds only).
@@ -201,13 +409,37 @@ pub fn pair_result(
     b: &CarrierSurface,
     tol: f64,
 ) -> Result<ocad_geomalgo::SurfacePairResult, String> {
+    pair_result_with_start(a, b, tol, None)
+}
+
+/// The pair dispatch with the reference's start-point quadruple form: the
+/// parametric pair walk starts from the solved seed instead of the mesh
+/// sweeps (the analytic arms ignore the hint).
+pub fn pair_result_with_start(
+    a: &CarrierSurface,
+    b: &CarrierSurface,
+    tol: f64,
+    start: Option<[f64; 4]>,
+) -> Result<ocad_geomalgo::SurfacePairResult, String> {
     let mut tolerances = Tolerances::spike();
     tolerances.linear = tol.max(1.0e-12);
     let (oa, ob) = (a.surface.analytic(), b.surface.analytic());
     match (oa, ob) {
-        (Some(x), Some(y)) => {
-            ocad_geomalgo::intersect_analytic(&x, &y, &tolerances).map_err(|e| e.to_string())
-        }
+        (Some(x), Some(y)) => match ocad_geomalgo::intersect_analytic(&x, &y, &tolerances) {
+            Ok(result) => Ok(result),
+            Err(e) => match (
+                swept_port(&a.surface, a.window),
+                swept_port(&b.surface, b.window),
+            ) {
+                (Some(pa), Some(pb)) => match start {
+                    Some(seed) => ocad_geomalgo::march_param_pair_from(&pa, &pb, &tolerances, seed)
+                        .map_err(|_| e.to_string()),
+                    None => ocad_geomalgo::march_param_pair(&pa, &pb, &tolerances)
+                        .map_err(|_| e.to_string()),
+                },
+                _ => Err(e.to_string()),
+            },
+        },
         (Some(x), None) => match swept_port(&b.surface, b.window) {
             Some(port) => {
                 ocad_geomalgo::march_imp_param(&x, &port, &tolerances).map_err(|e| e.to_string())
@@ -224,9 +456,12 @@ pub fn pair_result(
             swept_port(&a.surface, a.window),
             swept_port(&b.surface, b.window),
         ) {
-            (Some(pa), Some(pb)) => {
-                ocad_geomalgo::march_param_pair(&pa, &pb, &tolerances).map_err(|e| e.to_string())
-            }
+            (Some(pa), Some(pb)) => match start {
+                Some(seed) => ocad_geomalgo::march_param_pair_from(&pa, &pb, &tolerances, seed)
+                    .map_err(|e| e.to_string()),
+                None => ocad_geomalgo::march_param_pair(&pa, &pb, &tolerances)
+                    .map_err(|e| e.to_string()),
+            },
             _ => Err("no intersection engine for this pair".to_string()),
         },
     }
@@ -319,51 +554,117 @@ pub(crate) fn uv_on(surface: &Surface, p: nalgebra::Point3<f64>) -> Option<(f64,
             Some((u, v0))
         }
         Surface::Revolution(s) => {
-            // The profile parameter where the profile meets the axial half
-            // plane through p, then the rotation angle from that profile
-            // point to p.
+            // Invert the revolution in two steps: the profile parameter
+            // whose point shares p's axial coordinate and axis distance
+            // (a coarse scan plus a 2D Newton on S(u, v) = p), seeded in v
+            // by the cylindrical (axial, radial) match and in u by the
+            // azimuth from that profile point to p. An unbounded profile
+            // (a line, or a trimmed line in disguise) solves the axial
+            // match directly.
             let rel = p - s.origin;
-            let ax = rel.dot(&s.dir);
-            let radial = rel - s.dir * ax;
-            if radial.norm() < 1.0e-12 {
-                return None;
-            }
-            let e = radial / radial.norm();
-            let e_perp = s.dir.cross(&e);
-            let prof = |v: f64| -> Option<nalgebra::Point3<f64>> { s.basis.point(v).ok() };
+            let axial_p = rel.dot(&s.dir);
+            let radial_p = rel - s.dir * axial_p;
+            let r_p = radial_p.norm();
             let (v0, v1) = s.v_domain();
-            let mut v = v0.clamp(-1.0e4, 1.0e4);
-            let (lo, hi) = if v1.is_finite() {
-                (v0, v1)
+            let bounded = v0.is_finite() && v1.is_finite();
+            let mut v = if bounded {
+                let n = 64usize;
+                let mut best = (f64::INFINITY, v0);
+                for k in 0..=n {
+                    let v = v0 + (v1 - v0) * k as f64 / n as f64;
+                    let Ok(q) = s.basis.point(v) else {
+                        continue;
+                    };
+                    let qrel = q - s.origin;
+                    let aq = qrel.dot(&s.dir);
+                    let rq = (qrel - s.dir * aq).norm();
+                    let d = (aq - axial_p) * (aq - axial_p) + (rq - r_p) * (rq - r_p);
+                    if d < best.0 {
+                        best = (d, v);
+                    }
+                }
+                best.1
+            } else if let ocad_brep::Curve3::Line(line) = &s.basis {
+                let o = line.origin() - s.origin;
+                let d = line.derivative();
+                let a0 = o.dot(&s.dir);
+                let da = d.dot(&s.dir);
+                if da.abs() > 1.0e-12 {
+                    (axial_p - a0) / da
+                } else {
+                    // Profile perpendicular to the axis: solve the radial
+                    // distance along the line; prefer the outward root.
+                    let op = o - s.dir * a0;
+                    let dp = d - s.dir * da;
+                    let qa = dp.norm_squared();
+                    if qa <= 1.0e-30 {
+                        return None;
+                    }
+                    let qb = 2.0 * op.dot(&dp);
+                    let qc = op.norm_squared() - r_p * r_p;
+                    let disc = (qb * qb - 4.0 * qa * qc).max(0.0).sqrt();
+                    let r1 = (-qb + disc) / (2.0 * qa);
+                    let r2 = (-qb - disc) / (2.0 * qa);
+                    let p1 = op + dp * r1;
+                    let p2 = op + dp * r2;
+                    if p1.dot(&radial_p) >= p2.dot(&radial_p) {
+                        r1
+                    } else {
+                        r2
+                    }
+                }
             } else {
-                (-1.0e4, 1.0e4)
+                return None;
             };
-            v = v.clamp(lo, hi);
-            for _ in 0..12 {
-                let q = prof(v)?;
-                let g = (q - s.origin).dot(&e_perp);
-                let dg = profile_dot_derivative(&s.basis, v, e_perp)?;
-                if dg.abs() < 1.0e-30 {
-                    break;
-                }
-                let step = -g / dg;
-                v += step.clamp(-0.5 * (hi - lo).max(1.0), 0.5 * (hi - lo).max(1.0));
-                v = v.clamp(lo, hi);
-                if g.abs() < 1.0e-11 * (1.0 + radial.norm()) {
-                    break;
-                }
-            }
-            let q = prof(v)?;
+            let Ok(q) = s.basis.point(v) else {
+                return None;
+            };
             let qrel = q - s.origin;
-            let qax = qrel.dot(&s.dir);
-            let qradial = qrel - s.dir * qax;
-            if qradial.norm() < 1.0e-12 {
+            let qperp = qrel - s.dir * qrel.dot(&s.dir);
+            let mut u = if r_p > 1.0e-12 && qperp.norm() > 1.0e-12 {
+                let sin_u = qperp.cross(&radial_p).dot(&s.dir) / (qperp.norm() * r_p);
+                let cos_u = qperp.dot(&radial_p) / (qperp.norm() * r_p);
+                atan2(sin_u, cos_u)
+            } else {
+                0.0
+            };
+            for _ in 0..24 {
+                let Ok(qv) = s.point(u, v) else {
+                    return None;
+                };
+                let r = qv - p;
+                if r.norm() < 1.0e-11 * (1.0 + p.coords.norm()) {
+                    break;
+                }
+                let (Ok(su), Ok(sv)) = (s.u_derivative(u, v), s.v_derivative(u, v)) else {
+                    return None;
+                };
+                let a11 = su.dot(&su);
+                let a12 = su.dot(&sv);
+                let a22 = sv.dot(&sv);
+                let det = a11 * a22 - a12 * a12;
+                if det.abs() < 1.0e-30 {
+                    break;
+                }
+                let b1 = -r.dot(&su);
+                let b2 = -r.dot(&sv);
+                let du = (b1 * a22 - b2 * a12) / det;
+                let dv = (b2 * a11 - b1 * a12) / det;
+                let v_lim = 0.25 * (v1 - v0).abs().max(1.0);
+                u += du.clamp(-0.5, 0.5);
+                v = if bounded {
+                    (v + dv.clamp(-v_lim, v_lim)).clamp(v0, v1)
+                } else {
+                    v + dv.clamp(-1.0e6, 1.0e6)
+                };
+            }
+            let Ok(qv) = s.point(u, v) else {
+                return None;
+            };
+            if (qv - p).norm() > 1.0e-6 * (1.0 + p.coords.norm()) {
                 return None;
             }
-            let qe = qradial / qradial.norm();
-            let sin_u = qe.cross(&e).dot(&s.dir);
-            let cos_u = qe.dot(&e);
-            Some((atan2(sin_u, cos_u), v))
+            Some((u, v))
         }
         Surface::Spline(s) => {
             // Grid seed over the natural domain, then damped 2x2 Newton on
@@ -443,12 +744,6 @@ fn profile_seed(
         }
     }
     (best.0 < f64::INFINITY).then_some(best.1)
-}
-
-/// The derivative of `basis.point(t) . m` (the 1D Newton direction for the
-/// profile-plane incidence solve).
-fn profile_dot_derivative(basis: &Curve3, t: f64, m: nalgebra::Vector3<f64>) -> Option<f64> {
-    basis.derivative(t).ok().map(|d| d.dot(&m))
 }
 
 /// The curve parameter whose point is nearest `target`: a coarse sample
@@ -675,37 +970,40 @@ fn line_range_in_box(
 }
 
 /// A finite search range for an open curve: a geometric ladder of sample
-/// parameters (both signs), the admitted extremes padded outward.
+/// parameters (both signs), the admitted extremes widened by one ladder
+/// step (the next sample is outside the box, so the bracket covers the
+/// crossing).
 fn open_range_in_box(
     point: impl Fn(f64) -> Option<nalgebra::Point3<f64>>,
     box_lo: nalgebra::Point3<f64>,
     box_hi: nalgebra::Point3<f64>,
 ) -> (f64, f64) {
-    let outside = |p: &nalgebra::Point3<f64>| -> bool {
-        (0..3).all(|k| p[k] < box_lo[k] - 1.0 || p[k] > box_hi[k] + 1.0)
+    let inside = |p: &nalgebra::Point3<f64>| -> bool {
+        (0..3).all(|k| p[k] >= box_lo[k] - 1.0 && p[k] <= box_hi[k] + 1.0)
     };
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
-    let mut any = false;
     for k in 0..=96 {
         let mag = 2.0f64.powf(k as f64 / 4.0 - 12.0);
         for t in [mag, -mag] {
             if let Some(p) = point(t) {
-                if !outside(&p) {
-                    any = true;
+                if inside(&p) {
                     lo = lo.min(t);
                     hi = hi.max(t);
                 }
             }
         }
     }
-    if !any {
+    if !(lo.is_finite() && hi.is_finite()) {
         // Nothing inside on the ladder: a degenerate admit range; the
         // sampling run will drop every piece.
-        (0.0, 0.0)
-    } else {
-        ((lo - 1.0).max(-1.0e6), (hi + 1.0).min(1.0e6))
+        return (0.0, 0.0);
     }
+    let step = 2.0f64.powf(0.25);
+    let lo = if lo < 0.0 { lo * step } else { lo / step };
+    let hi = if hi > 0.0 { hi * step } else { hi / step };
+    let pad = 1.0e-12 * (1.0 + lo.abs().max(hi.abs()));
+    ((lo - pad).max(-1.0e6), (hi + pad).min(1.0e6))
 }
 
 /// Splits each section curve by both face windows: the admitted parameter
@@ -841,6 +1139,35 @@ pub(crate) fn clip_to_windows(
     out
 }
 
+/// The sampled deviation of the clipped pieces from their two parametric
+/// carriers: each sample projects onto the carrier through the surface
+/// inverse and measures the residual of the reconstruction.
+pub(crate) fn parametric_deviation_ranged(
+    pieces: &[ClipPiece],
+    a: &CarrierSurface,
+    b: &CarrierSurface,
+) -> f64 {
+    let mut reached = 0.0f64;
+    let mut measured = 0usize;
+    for piece in pieces {
+        for k in 0..=8 {
+            let t = piece.first + (piece.last - piece.first) * (k as f64 / 8.0);
+            let Some(p) = section_point(&piece.curve, t) else {
+                continue;
+            };
+            for carrier in [a, b] {
+                if let Some((u, v)) = uv_on(&carrier.surface, p) {
+                    if let Ok(q) = carrier.surface.point(u, v) {
+                        reached = reached.max((q - p).norm());
+                        measured += 1;
+                    }
+                }
+            }
+        }
+    }
+    if measured == 0 { 1.0e-7 } else { reached }
+}
+
 /// The stored carrier curve of one clipped piece (the basis curve with its
 /// admitted range as the accessible window).
 pub(crate) fn as_piece_curve(piece: &ClipPiece) -> Curve3 {
@@ -853,26 +1180,61 @@ pub(crate) fn as_piece_curve(piece: &ClipPiece) -> Curve3 {
 }
 
 pub fn intersect(session: &mut Session, args: &[String]) -> Result<String, String> {
-    // The reference's arity ladder: 4/5 words (bare + optional
-    // tolerance), 8/9 (starting point), 12/13 (windows). The window and
-    // starting-point forms only refine the search; the engine runs the
-    // bare pair and the extras are accepted and ignored.
-    if !matches!(args.len(), 3 | 4 | 7 | 8 | 11 | 12) {
+    // The reference's arity ladder (n = args.len() + 1): 4/5 (bare plus
+    // optional tolerance), 8/9 (start point quadruple), 12/13 (two UV
+    // windows), 16/17 (start point and windows).
+    let n = args.len() + 1;
+    if !matches!(n, 4 | 5 | 8 | 9 | 12 | 13 | 16 | 17) {
         return Err("Syntax error: wrong number of arguments".to_string());
     }
     let (result, first, second) = (args[0].clone(), args[1].clone(), args[2].clone());
-    let Some(carrier1) = session.surface(&first) else {
+    let Some(mut carrier1) = session.surface(&first) else {
         return Err(format!("{first} is not a surface"));
     };
-    let Some(carrier2) = session.surface(&second) else {
+    let Some(mut carrier2) = session.surface(&second) else {
         return Err(format!("{second} is not a surface"));
     };
-    let tol = if args.len() == 4 {
-        crate::session::real(session, &args[3])?
+    let tol = if matches!(n, 5 | 9 | 13 | 17) {
+        crate::session::real(session, &args[args.len() - 1])?
     } else {
         1.0e-7
     };
-    match pair_result(&carrier1, &carrier2, tol) {
+    let start = if matches!(n, 8 | 9 | 16 | 17) {
+        Some([
+            crate::session::real(session, &args[3])?,
+            crate::session::real(session, &args[4])?,
+            crate::session::real(session, &args[5])?,
+            crate::session::real(session, &args[6])?,
+        ])
+    } else {
+        None
+    };
+    if matches!(n, 12 | 13 | 16 | 17) {
+        let base = if matches!(n, 16 | 17) { 7 } else { 3 };
+        let mut uv = [0.0f64; 8];
+        for (k, slot) in uv.iter_mut().enumerate() {
+            *slot = crate::session::real(session, &args[base + k])?;
+        }
+        carrier1.window = Some((uv[0], uv[1], uv[2], uv[3]));
+        carrier2.window = Some((uv[4], uv[5], uv[6], uv[7]));
+    }
+    // Analytic section curves are restricted to the carriers' finite
+    // windows here (the parametric walk already respects its windows):
+    // the reference's line constructor splits each analytic line at the
+    // surface bounds and keeps the admitted parts.
+    let has_window = carrier1.window.is_some() || carrier2.window.is_some();
+    let to_stored = |curves: Vec<ocad_geomalgo::SectionCurve>| -> Vec<Curve3> {
+        let analytic = curves
+            .iter()
+            .any(|c| !matches!(c, ocad_geomalgo::SectionCurve::Spline(_)));
+        if has_window && analytic {
+            let pieces = clip_to_windows(&curves, &carrier1, &carrier2);
+            pieces.iter().map(as_piece_curve).collect()
+        } else {
+            curves.into_iter().map(as_curve).collect()
+        }
+    };
+    match pair_result_with_start(&carrier1, &carrier2, tol, start) {
         Ok(ocad_geomalgo::SurfacePairResult::Points(points)) if !points.is_empty() => {
             let mut names = Vec::with_capacity(points.len());
             for (k, point) in points.into_iter().enumerate() {
@@ -883,14 +1245,15 @@ pub fn intersect(session: &mut Session, args: &[String]) -> Result<String, Strin
             Ok(names.join(" "))
         }
         Ok(ocad_geomalgo::SurfacePairResult::Mixed { curves, points }) => {
-            let mut names = Vec::with_capacity(curves.len() + points.len());
-            if curves.len() == 1 {
-                session.set_curve(&result, as_curve(curves.into_iter().next().unwrap()));
+            let stored = to_stored(curves);
+            let mut names = Vec::with_capacity(stored.len() + points.len());
+            if stored.len() == 1 {
+                session.set_curve(&result, stored.into_iter().next().unwrap());
                 names.push(result.clone());
             } else {
-                for (k, curve) in curves.into_iter().enumerate() {
+                for (k, curve) in stored.into_iter().enumerate() {
                     let name = format!("{result}_{}", k + 1);
-                    session.set_curve(&name, as_curve(curve));
+                    session.set_curve(&name, curve);
                     names.push(name);
                 }
             }
@@ -902,14 +1265,18 @@ pub fn intersect(session: &mut Session, args: &[String]) -> Result<String, Strin
             Ok(names.join(" "))
         }
         Ok(ocad_geomalgo::SurfacePairResult::Curves(curves)) if !curves.is_empty() => {
-            let mut names = Vec::with_capacity(curves.len());
-            if curves.len() == 1 {
-                session.set_curve(&result, as_curve(curves.into_iter().next().unwrap()));
+            let stored = to_stored(curves);
+            if stored.is_empty() {
+                return Ok(String::new());
+            }
+            let mut names = Vec::with_capacity(stored.len());
+            if stored.len() == 1 {
+                session.set_curve(&result, stored.into_iter().next().unwrap());
                 names.push(result);
             } else {
-                for (k, curve) in curves.into_iter().enumerate() {
+                for (k, curve) in stored.into_iter().enumerate() {
                     let name = format!("{result}_{}", k + 1);
-                    session.set_curve(&name, as_curve(curve));
+                    session.set_curve(&name, curve);
                     names.push(name);
                 }
             }
@@ -1297,6 +1664,32 @@ mod tests {
                 || (start.y - 10.0 * 6.5_f64.sin()).abs() < 1.0e-6,
             "arc start off the window rims"
         );
+    }
+
+    /// A revolution of an unbounded line profile (a plane/cone-like
+    /// carrier) still answers a finite profile parameter for points on it.
+    #[test]
+    fn revolution_inverse_handles_an_unbounded_profile_line() {
+        use ocad_brep::{Curve3, RevolutionSurface};
+        let line = ocad_geom::Line3::try_new(
+            nalgebra::Point3::origin(),
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let surface = Surface::Revolution(RevolutionSurface {
+            basis: Curve3::Line(line),
+            origin: nalgebra::Point3::origin(),
+            dir: nalgebra::Vector3::new(0.0, 0.0, 1.0),
+        });
+        for p in [
+            nalgebra::Point3::new(2.0, 0.0, 0.0),
+            nalgebra::Point3::new(0.0, 3.0, 0.0),
+            nalgebra::Point3::new(-1.0, 1.0, 0.0),
+        ] {
+            let (u, v) = uv_on(&surface, p).expect("line profile projects");
+            let q = surface.point(u, v).unwrap();
+            assert!((q - p).norm() < 1e-7, "{p:?} -> uv=({u},{v}) -> {q:?}");
+        }
     }
 
     fn pl_analytic() -> ocad_geom::AnalyticSurface {

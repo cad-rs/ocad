@@ -400,9 +400,11 @@ fn anasurface(session: &mut Session, args: &[String], kind: AnaKind) -> Result<S
             // `p2 / tan` step down the axis.
             let ang = p1 * std::f64::consts::PI / 180.0;
             let radius = p2.unwrap_or(0.0);
-            let apex = origin - axis * (radius / ang.tan());
+            let v_zero = radius / ang.tan();
+            let apex = origin - axis * v_zero;
             let c = ocad_geom::Cone::try_new(apex, axis, x_dir, y_dir, ang)
-                .map_err(|e| format!("cone: {e}"))?;
+                .map_err(|e| format!("cone: {e}"))?
+                .with_v_zero(v_zero);
             Surface::Cone(c)
         }
         AnaKind::Torus => {

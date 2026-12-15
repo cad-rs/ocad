@@ -70,6 +70,12 @@ pub trait ParamSurface {
     fn is_spline(&self) -> bool {
         false
     }
+    /// Explicit seed-mesh sample counts `(u, v)` for this carrier (the
+    /// reference's surface-type sampling ladder); `None` falls back to the
+    /// span-proportional density.
+    fn mesh_counts(&self) -> Option<(usize, usize)> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -118,6 +124,17 @@ fn clipped_windows(a: &dyn ParamSurface, b: &dyn ParamSurface, box_: &WorkBox) -
         ((u_lo, u_hi), (v_lo, v_hi))
     };
     (clip(a), clip(b))
+}
+
+/// The walking windows used by the parametric-parametric tier: the same
+/// natural bounds the reference's joint walker receives, without the
+/// periodic one-period widening — a periodic surface is walked over one
+/// period and its seam ends the line (the reference's separate pieces).
+fn bounded_windows(a: &dyn ParamSurface, b: &dyn ParamSurface, box_: &WorkBox) -> (Window, Window) {
+    (
+        a.window_near(box_.center, box_.extent),
+        b.window_near(box_.center, box_.extent),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +327,28 @@ pub fn march_imp_param(
             }
         }
     }
+    // Boundary zeros: a boundary point already on the level set (the
+    // intersection curve runs along the window border) seeds a border
+    // walk; the sign-crossing scan above misses it because the function
+    // has the same sign on both sides of the border.
+    let mut boundary_zero = |u: f64, v: f64| {
+        if let Some((f, ..)) = level(&view, ps, u, v) {
+            if f.abs() <= tol_seed {
+                let mut m = [u, v];
+                if level_correct(&view, ps, &mut m, &win, tol_seed) {
+                    push_seed(m);
+                }
+            }
+        }
+    };
+    for &u in &us {
+        boundary_zero(u, win.1.0);
+        boundary_zero(u, win.1.1);
+    }
+    for &v in &vs {
+        boundary_zero(win.0.0, v);
+        boundary_zero(win.0.1, v);
+    }
     if seeds.is_empty() {
         return Ok(SurfacePairResult::Empty);
     }
@@ -490,8 +529,18 @@ pub fn march_imp_param(
                     uv[1] + direction * step * prev_d2d[1],
                 ];
                 let (fold_u, fold_v) = (fold(0, &mut cand), fold(1, &mut cand));
-                let cadre_u = ps.u_period().is_none() && (cand[0] <= win.0.0 || cand[0] >= win.0.1);
-                let cadre_v = ps.v_period().is_none() && (cand[1] <= win.1.0 || cand[1] >= win.1.1);
+                // A prediction reaching the border by a step that merely
+                // stays on it (the level set runs along the window edge)
+                // is not a frame exit: only a step crossing beyond the
+                // border ends the walk there (the reference snaps points
+                // within the parameter rounding unit of the border and
+                // continues along it).
+                let eps_u = ocad_kernel::precision::eps_of((win.0.1 - win.0.0).abs());
+                let eps_v = ocad_kernel::precision::eps_of((win.1.1 - win.1.0).abs());
+                let cadre_u = ps.u_period().is_none()
+                    && (cand[0] < win.0.0 - eps_u || cand[0] > win.0.1 + eps_u);
+                let cadre_v = ps.v_period().is_none()
+                    && (cand[1] < win.1.0 - eps_v || cand[1] > win.1.1 + eps_v);
                 cand[0] = cand[0].clamp(win.0.0, win.0.1);
                 cand[1] = cand[1].clamp(win.1.0, win.1.1);
                 if !level_correct(&view, ps, &mut cand, &win, tol_f) {
@@ -569,9 +618,8 @@ pub fn march_imp_param(
                     }
                 }
                 if status == Deflect::Stop {
-                    // The 2D-confusion rest: mark the end. A window-pinned
-                    // last point is a hard end for splicing.
-                    sink.push(p);
+                    // The step was rejected: the line ends at the last
+                    // accepted point (the reference's ArretSurPoint precedents).
                     break;
                 }
                 if status == Deflect::StepTooBig {
@@ -612,7 +660,6 @@ pub fn march_imp_param(
                         nb_division += 1;
                         let (tu, tv) = resolutions(&uv);
                         if step * prev_d2d[0].abs() < tu && step * prev_d2d[1].abs() < tv {
-                            sink.push(p);
                             break;
                         }
                         continue;
@@ -642,10 +689,18 @@ pub fn march_imp_param(
                     // The confused-point crawl: the next step rides the
                     // realized displacement (1.5x), bounded by the window.
                     step = grow(du, dv);
+                } else if sag > fleche * fleche {
+                    // The sagitta overshot the budget: reject the step and
+                    // retry smaller from the same point.
+                    step /= 2.0;
+                    let (tu, tv) = resolutions(&uv);
+                    if step * prev_d2d[0].abs() < tu && step * prev_d2d[1].abs() < tv {
+                        break;
+                    }
+                    status_prev = Deflect::StepTooBig;
+                    continue;
                 } else if sag <= 0.25 * fleche * fleche {
                     step = grow(du, dv);
-                } else if sag > fleche * fleche {
-                    step = (step / 2.0).min(grow(du, dv) * 0.5);
                 } else {
                     step = step.min(grow(du, dv));
                 }
@@ -721,14 +776,15 @@ pub fn march_imp_param(
         }
         backward.reverse();
         backward.append(&mut forward);
-        // Hygiene: collapse near-duplicate consecutive points, then trim
+        // Hygiene: collapse near-duplicate consecutive points (3D confusion
+        // distance — parameter spans are not geometric scales), then trim
         // the retrace at the first return to the start (the implicit tier's
         // closed-loop post-processing).
         let mut line: Vec<Point3<f64>> = Vec::with_capacity(backward.len());
         for p in &backward {
             if line
                 .last()
-                .is_none_or(|q| (q - *p).norm() > (wu + wv) * 1.0e-5)
+                .is_none_or(|q| (q - *p).norm() > ocad_kernel::precision::LINEAR)
             {
                 line.push(*p);
             }
@@ -1079,7 +1135,7 @@ impl<'a> Joint<'a> {
             for (a, &i) in free.iter().enumerate() {
                 x[i] += delta[a];
             }
-            // Clamp non-periodic axes to their windows; wrap periodic ones.
+            // Clamp the parameters to their windows.
             self.clamp(x);
         }
         self.eval(x)
@@ -1090,23 +1146,15 @@ impl<'a> Joint<'a> {
         let clamp_axis = |lo: f64, hi: f64, v: &mut f64| {
             *v = v.clamp(lo.min(hi), hi.max(lo));
         };
-        if self.a.u_period().is_none() {
-            clamp_axis(self.win_a.0.0, self.win_a.0.1, &mut x[0]);
-        }
-        if self.a.v_period().is_none() {
-            clamp_axis(self.win_a.1.0, self.win_a.1.1, &mut x[1]);
-        }
-        if self.b.u_period().is_none() {
-            clamp_axis(self.win_b.0.0, self.win_b.0.1, &mut x[2]);
-        }
-        if self.b.v_period().is_none() {
-            clamp_axis(self.win_b.1.0, self.win_b.1.1, &mut x[3]);
-        }
+        clamp_axis(self.win_a.0.0, self.win_a.0.1, &mut x[0]);
+        clamp_axis(self.win_a.1.0, self.win_a.1.1, &mut x[1]);
+        clamp_axis(self.win_b.0.0, self.win_b.0.1, &mut x[2]);
+        clamp_axis(self.win_b.1.0, self.win_b.1.1, &mut x[3]);
     }
 
-    /// Pins the prediction's window-border overflows: clamps each
-    /// non-periodic axis and reports the (axis, value) pair when the
-    /// prediction actually wanted to leave the window there.
+    /// Pins the prediction's window-border overflows: clamps each axis
+    /// and reports the (axis, value) pair when the prediction actually
+    /// wanted to leave the window there.
     fn border_pin(&self, x_pred: &mut [f64; 4]) -> Option<(usize, f64)> {
         let mut pinned = None;
         let want = *x_pred;
@@ -1118,6 +1166,112 @@ impl<'a> Joint<'a> {
         }
         pinned
     }
+}
+
+/// Solves an approximate parameter quadruple onto the surface pair: the
+/// least-norm Newton step on the 3D coincidence residual (the reference's
+/// start-point solve for the underdetermined pair system), with an active
+/// set for parameters sitting on a window bound (a bound parameter is
+/// frozen while the remaining system is solved in the least-squares sense).
+fn refine_start(joint: &Joint<'_>, x: &mut [f64; 4], tol: f64) -> bool {
+    for _ in 0..40 {
+        let Some((pa, pb, d)) = joint.eval(x) else {
+            return false;
+        };
+        let r3 = pa - pb;
+        if r3.norm() <= tol {
+            return true;
+        }
+        let cols = [d[0], d[1], -d[2], -d[3]];
+        let rhs_vec = Vector3::new(-r3.x, -r3.y, -r3.z);
+        let mut frozen = [false; 4];
+        let mut candidate = *x;
+        for _ in 0..5 {
+            let free: Vec<usize> = (0..4).filter(|&k| !frozen[k]).collect();
+            if free.is_empty() {
+                return false;
+            }
+            let mut delta = [0.0f64; 4];
+            if free.len() == 4 {
+                // Underdetermined: the minimum-norm step.
+                let mut gram = [[0.0f64; 3]; 3];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        gram[i][j] = cols.iter().map(|c| c[i] * c[j]).sum();
+                    }
+                }
+                let Some(y) = solve(&gram, &[rhs_vec.x, rhs_vec.y, rhs_vec.z]) else {
+                    return false;
+                };
+                let y = Vector3::new(y[0], y[1], y[2]);
+                for k in 0..4 {
+                    delta[k] = cols[k].dot(&y);
+                }
+            } else {
+                // Bound parameters frozen: square/overdetermined least
+                // squares over the free columns.
+                let n = free.len();
+                let mut jtj = [[0.0f64; 4]; 4];
+                let mut jtr = [0.0f64; 4];
+                for (a, &i) in free.iter().enumerate() {
+                    for (b, &j) in free.iter().enumerate() {
+                        jtj[a][b] = cols[i].dot(&cols[j]);
+                    }
+                    jtr[a] = cols[i].dot(&rhs_vec);
+                }
+                let sol = if n == 3 {
+                    solve(&sub3(&jtj), &[jtr[0], jtr[1], jtr[2]]).map(|v| [v[0], v[1], v[2], 0.0])
+                } else if n == 2 {
+                    let det = jtj[0][0] * jtj[1][1] - jtj[0][1] * jtj[1][0];
+                    if det.abs() <= 1.0e-30 {
+                        None
+                    } else {
+                        Some([
+                            (jtj[1][1] * jtr[0] - jtj[0][1] * jtr[1]) / det,
+                            (jtj[0][0] * jtr[1] - jtj[1][0] * jtr[0]) / det,
+                            0.0,
+                            0.0,
+                        ])
+                    }
+                } else if n == 1 {
+                    let d0 = jtj[0][0];
+                    if d0.abs() <= 1.0e-30 {
+                        None
+                    } else {
+                        Some([jtr[0] / d0, 0.0, 0.0, 0.0])
+                    }
+                } else {
+                    None
+                };
+                let Some(sol) = sol else {
+                    return false;
+                };
+                for (a, &i) in free.iter().enumerate() {
+                    delta[i] = sol[a];
+                }
+            }
+            let mut raw = *x;
+            for k in 0..4 {
+                raw[k] += delta[k];
+            }
+            candidate = raw;
+            joint.clamp(&mut candidate);
+            let mut violated = false;
+            for k in 0..4 {
+                if !frozen[k] && (candidate[k] - raw[k]).abs() > 0.0 {
+                    frozen[k] = true;
+                    violated = true;
+                }
+            }
+            if !violated {
+                break;
+            }
+        }
+        *x = candidate;
+    }
+    joint
+        .eval(x)
+        .is_some_and(|(pa, pb, _)| (pa - pb).norm() <= tol)
 }
 
 /// Stitches walked polylines whose endpoints touch: a resumed fragment
@@ -1302,6 +1456,9 @@ fn solve<const N: usize>(m: &[[f64; N]; N], rhs: &[f64; N]) -> Option<[f64; N]> 
 /// ladder: revolution/extrusion 15×15, splines knots×degree, clamped to
 /// [6, 50]).
 fn mesh_density(ps: &dyn ParamSurface) -> (usize, usize) {
+    if let Some(counts) = ps.mesh_counts() {
+        return (counts.0.max(2), counts.1.max(2));
+    }
     let ((u0, u1), (v0, v1)) = ps.window();
     let span = |lo: f64, hi: f64| -> f64 {
         if hi.is_finite() && lo.is_finite() {
@@ -1323,8 +1480,45 @@ pub fn march_param_pair(
     b: &dyn ParamSurface,
     t: &Tolerances,
 ) -> Result<SurfacePairResult, crate::IntersectError> {
+    march_param_pair_impl(a, b, t, None)
+}
+
+/// The walk started from an approximate intersection parameter quadruple
+/// (the reference's start-point form): the seed is solved onto the pair
+/// and only the branch through it is marched.
+pub fn march_param_pair_from(
+    a: &dyn ParamSurface,
+    b: &dyn ParamSurface,
+    t: &Tolerances,
+    start: [f64; 4],
+) -> Result<SurfacePairResult, crate::IntersectError> {
+    march_param_pair_impl(a, b, t, Some(start))
+}
+
+fn march_param_pair_impl(
+    a: &dyn ParamSurface,
+    b: &dyn ParamSurface,
+    t: &Tolerances,
+    forced_seed: Option<[f64; 4]>,
+) -> Result<SurfacePairResult, crate::IntersectError> {
     let box_ = work_box(a, b, None);
-    let (win_a, win_b) = clipped_windows(a, b, &box_);
+    let (win_a, win_b) = bounded_windows(a, b, &box_);
+    // The seed-mesh windows: the carrier's own natural window where it is
+    // finite (so a periodic axis is sampled over one period, not the walk's
+    // widened copy); infinite axes keep the work-box-clipped window.
+    let mesh_window = |ps: &dyn ParamSurface, walked: &Window| -> Window {
+        let base = ps.window();
+        let pick = |base: (f64, f64), walked: (f64, f64)| -> (f64, f64) {
+            if base.0.is_finite() && base.1.is_finite() {
+                base
+            } else {
+                walked
+            }
+        };
+        (pick(base.0, walked.0), pick(base.1, walked.1))
+    };
+    let mesh_a = mesh_window(a, &win_a);
+    let mesh_b = mesh_window(b, &win_b);
     let extent = box_.extent;
     let tol = t.linear.max(1.0e-10 * extent);
     let joint = Joint {
@@ -1334,128 +1528,138 @@ pub fn march_param_pair(
         win_b: &win_b,
     };
 
-    // -- Seeds: triangle interference between the two evaluation meshes,
-    // two passes: pass 1 over the coarse meshes, pass 2 at 3× density
-    // restricted to the pass-1 crossing neighborhoods.
-    let (nu_a, nv_a) = mesh_density(a);
-    let (nu_b, nv_b) = mesh_density(b);
+    let mut seeds: Vec<[f64; 4]> = Vec::new();
+    if let Some(start) = forced_seed {
+        let mut x = start;
+        let ok = refine_start(&joint, &mut x, tol);
+        if ok {
+            seeds.push(x);
+        }
+    } else {
+        // -- Seeds: triangle interference between the two evaluation meshes,
+        // two passes: pass 1 over the coarse meshes, pass 2 at 3× density
+        // restricted to the pass-1 crossing neighborhoods.
+        let (nu_a, nv_a) = mesh_density(a);
+        let (nu_b, nv_b) = mesh_density(b);
 
-    // One interference pass: bucket-hash the second mesh, sweep the first,
-    // collect raw crossing points with both sides' (u, v). The hash cell
-    // derives from the second mesh's own triangle scale — the work-box
-    // extent can dwarf the scene and would degenerate the buckets into
-    // all-pairs tests.
-    let interfere = |tris_a: &[MeshTri],
-                     tris_b: &[MeshTri],
-                     near: Option<(&[Point3<f64>], f64)>|
-     -> Vec<(Point3<f64>, [f64; 2], [f64; 2])> {
-        let mut mean = 0.0f64;
-        for tri in tris_b {
-            let (lo, hi) = tri.bbox();
-            mean += (hi - lo).norm();
-        }
-        let cell = (mean / tris_b.len().max(1) as f64 * 1.5).max(1.0e-9);
-        let key = |p: Point3<f64>| -> (i64, i64, i64) {
-            (
-                (p.x / cell).floor() as i64,
-                (p.y / cell).floor() as i64,
-                (p.z / cell).floor() as i64,
-            )
-        };
-        // BTree, not hash: the sweep order (and with it the walk order
-        // and the piece assembly) must be deterministic run to run.
-        let mut buckets: std::collections::BTreeMap<(i64, i64, i64), Vec<usize>> =
-            std::collections::BTreeMap::new();
-        for (idx, tri) in tris_b.iter().enumerate() {
-            let (lo, hi) = tri.bbox();
-            let (k0, k1) = (key(lo), key(hi));
-            for x in k0.0..=k1.0 {
-                for y in k0.1..=k1.1 {
-                    for z in k0.2..=k1.2 {
-                        buckets.entry((x, y, z)).or_default().push(idx);
-                    }
-                }
+        // One interference pass: bucket-hash the second mesh, sweep the first,
+        // collect raw crossing points with both sides' (u, v). The hash cell
+        // derives from the second mesh's own triangle scale — the work-box
+        // extent can dwarf the scene and would degenerate the buckets into
+        // all-pairs tests.
+        let interfere = |tris_a: &[MeshTri],
+                         tris_b: &[MeshTri],
+                         near: Option<(&[Point3<f64>], f64)>|
+         -> Vec<(Point3<f64>, [f64; 2], [f64; 2])> {
+            let mut mean = 0.0f64;
+            for tri in tris_b {
+                let (lo, hi) = tri.bbox();
+                mean += (hi - lo).norm();
             }
-        }
-        let mut out = Vec::new();
-        for tri in tris_a {
-            let (lo, hi) = tri.bbox();
-            if let Some((points, radius)) = near {
-                let center = Point3::from((lo.coords + hi.coords) * 0.5);
-                if !points.iter().any(|q| (q - center).norm() < radius) {
-                    continue;
-                }
-            }
-            let (k0, k1) = (key(lo), key(hi));
-            let mut cands: Vec<usize> = Vec::new();
-            for x in k0.0..=k1.0 {
-                for y in k0.1..=k1.1 {
-                    for z in k0.2..=k1.2 {
-                        if let Some(list) = buckets.get(&(x, y, z)) {
-                            cands.extend_from_slice(list);
+            let cell = (mean / tris_b.len().max(1) as f64 * 1.5).max(1.0e-9);
+            let key = |p: Point3<f64>| -> (i64, i64, i64) {
+                (
+                    (p.x / cell).floor() as i64,
+                    (p.y / cell).floor() as i64,
+                    (p.z / cell).floor() as i64,
+                )
+            };
+            // BTree, not hash: the sweep order (and with it the walk order
+            // and the piece assembly) must be deterministic run to run.
+            let mut buckets: std::collections::BTreeMap<(i64, i64, i64), Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for (idx, tri) in tris_b.iter().enumerate() {
+                let (lo, hi) = tri.bbox();
+                let (k0, k1) = (key(lo), key(hi));
+                for x in k0.0..=k1.0 {
+                    for y in k0.1..=k1.1 {
+                        for z in k0.2..=k1.2 {
+                            buckets.entry((x, y, z)).or_default().push(idx);
                         }
                     }
                 }
             }
-            cands.sort_unstable();
-            cands.dedup();
-            for &bi in &cands {
-                let other = &tris_b[bi];
-                let Some((point, uv_a, uv_b)) = tri_tri_pair(tri, other) else {
+            let mut out = Vec::new();
+            for tri in tris_a {
+                let (lo, hi) = tri.bbox();
+                if let Some((points, radius)) = near {
+                    let center = Point3::from((lo.coords + hi.coords) * 0.5);
+                    if !points.iter().any(|q| (q - center).norm() < radius) {
+                        continue;
+                    }
+                }
+                let (k0, k1) = (key(lo), key(hi));
+                let mut cands: Vec<usize> = Vec::new();
+                for x in k0.0..=k1.0 {
+                    for y in k0.1..=k1.1 {
+                        for z in k0.2..=k1.2 {
+                            if let Some(list) = buckets.get(&(x, y, z)) {
+                                cands.extend_from_slice(list);
+                            }
+                        }
+                    }
+                }
+                cands.sort_unstable();
+                cands.dedup();
+                for &bi in &cands {
+                    let other = &tris_b[bi];
+                    let Some((point, uv_a, uv_b)) = tri_tri_pair(tri, other) else {
+                        continue;
+                    };
+                    out.push((point, uv_a, uv_b));
+                }
+            }
+            out
+        };
+
+        let tris_a = build_mesh(a, &mesh_a, nu_a, nv_a);
+        let tris_b = build_mesh(b, &mesh_b, nu_b, nv_b);
+        let mut raw = interfere(&tris_a, &tris_b, None);
+        if !raw.is_empty() {
+            // The refinement pass: 3× density, triangles only interfere near
+            // the coarse crossings. The neighborhood radius follows the
+            // coarse mesh's own triangle scale.
+            let mut mean = 0.0f64;
+            for tri in &tris_b {
+                let (lo, hi) = tri.bbox();
+                mean += (hi - lo).norm();
+            }
+            let radius = mean / tris_b.len().max(1) as f64 * 3.0;
+            let points: Vec<Point3<f64>> = raw.iter().map(|(p, _, _)| *p).collect();
+            let fine_a = build_mesh(a, &mesh_a, nu_a * 3, nv_a * 3);
+            let fine_b = build_mesh(b, &mesh_b, nu_b * 3, nv_b * 3);
+            let fine = interfere(&fine_a, &fine_b, Some((&points, radius)));
+            raw.extend(fine);
+        }
+
+        seeds.clear();
+        for (_point, uva, uvb) in &raw {
+            let mut x = [uva[0], uva[1], uvb[0], uvb[1]];
+            // Refine the seed onto the pair (a few coincidence Newtons).
+            let Some((pa, _pb, d)) = joint.eval(&x) else {
+                continue;
+            };
+            let tangent = {
+                let n1 = d[0].cross(&d[1]);
+                let n2 = d[2].cross(&d[3]);
+                // The reference's tangency gate: parallel surface normals mean
+                // a tangent touch, not a transversal crossing — no walking
+                // seed there.
+                let (n1, n2) = (n1 / n1.norm().max(1.0e-30), n2 / n2.norm().max(1.0e-30));
+                if n1.dot(&n2).abs() > 1.0 - 1.0e-9 {
                     continue;
-                };
-                out.push((point, uv_a, uv_b));
+                }
+                let c = n1.cross(&n2);
+                if c.norm_squared() <= 1.0e-30 {
+                    continue;
+                }
+                c.normalize()
+            };
+            let pred = pa;
+            let corrected = joint.correct(&mut x, &tangent, &pred, tol, None);
+            if corrected {
+                seeds.push(x);
             }
-        }
-        out
-    };
-
-    let tris_a = build_mesh(a, &win_a, nu_a, nv_a);
-    let tris_b = build_mesh(b, &win_b, nu_b, nv_b);
-    let mut raw = interfere(&tris_a, &tris_b, None);
-    if !raw.is_empty() {
-        // The refinement pass: 3× density, triangles only interfere near
-        // the coarse crossings. The neighborhood radius follows the
-        // coarse mesh's own triangle scale.
-        let mut mean = 0.0f64;
-        for tri in &tris_b {
-            let (lo, hi) = tri.bbox();
-            mean += (hi - lo).norm();
-        }
-        let radius = mean / tris_b.len().max(1) as f64 * 3.0;
-        let points: Vec<Point3<f64>> = raw.iter().map(|(p, _, _)| *p).collect();
-        let fine_a = build_mesh(a, &win_a, nu_a * 3, nv_a * 3);
-        let fine_b = build_mesh(b, &win_b, nu_b * 3, nv_b * 3);
-        let fine = interfere(&fine_a, &fine_b, Some((&points, radius)));
-        raw.extend(fine);
-    }
-
-    let mut seeds: Vec<[f64; 4]> = Vec::new();
-    for (_point, uva, uvb) in &raw {
-        let mut x = [uva[0], uva[1], uvb[0], uvb[1]];
-        // Refine the seed onto the pair (a few coincidence Newtons).
-        let Some((pa, _, d)) = joint.eval(&x) else {
-            continue;
-        };
-        let tangent = {
-            let n1 = d[0].cross(&d[1]);
-            let n2 = d[2].cross(&d[3]);
-            // The reference's tangency gate: parallel surface normals mean
-            // a tangent touch, not a transversal crossing — no walking
-            // seed there.
-            let (n1, n2) = (n1 / n1.norm().max(1.0e-30), n2 / n2.norm().max(1.0e-30));
-            if n1.dot(&n2).abs() > 1.0 - 1.0e-9 {
-                continue;
-            }
-            let c = n1.cross(&n2);
-            if c.norm_squared() <= 1.0e-30 {
-                continue;
-            }
-            c.normalize()
-        };
-        let pred = pa;
-        if joint.correct(&mut x, &tangent, &pred, tol, None) {
-            seeds.push(x);
         }
     }
     if seeds.is_empty() {
@@ -1533,6 +1737,7 @@ pub fn march_param_pair(
             } else {
                 &mut backward
             };
+            sink.push(pa);
             let mut x = *seed;
             let seed_params = *seed;
             let mut pasuv = [pas_base(0), pas_base(1), pas_base(2), pas_base(3)];
@@ -1542,7 +1747,6 @@ pub fn march_param_pair(
             // The per-parameter resolutions (the reference's Reso: the
             // parameter delta that moves the 3D point by the tolerance).
             let mut step_reso = [tol * 1.0e4; 4];
-            let mut absorbed = 0usize;
             let mut prev_dir = None::<[f64; 4]>;
             // The state at the last committed point: the tangent (3D + the
             // per-surface uv velocity pairs) the deflection gates compare
@@ -1551,7 +1755,6 @@ pub fn march_param_pair(
             let mut ok_streak = 0usize;
             let mut confondu = 0usize;
             let mut inflexion_cooldown = 0usize;
-            let mut wraps = [0usize; 4];
             // The no-append stall breaker (the reference's
             // LevelOfIterWithoutAppend): retries that keep refusing the
             // point end the walk instead of spinning.
@@ -1575,22 +1778,15 @@ pub fn march_param_pair(
                     break; // tangency
                 }
                 tangent.normalize_mut();
-                // The 4D velocity: the least-norm solution of J·v = T,
-                // v = Jᵀ (J Jᵀ)⁻¹ T over the signed Jacobian columns.
+                // The 4D velocity: the kernel of the pair's Jacobian (the
+                // reference's per-surface intersection directions), so
+                // both surfaces carry the same 3D velocity along the
+                // tangent. The least-norm right-inverse step (J·v = T) is
+                // orthogonal to the section tangent and only moves through
+                // the Newton correction; it stalls where the two surfaces'
+                // parameter scales differ (the wrong-direction step).
                 let cols = [d[0], d[1], -d[2], -d[3]];
-                let mut gram = [[0.0f64; 3]; 3];
-                for i in 0..3 {
-                    for j in 0..3 {
-                        gram[i][j] = cols.iter().map(|c| c[i] * c[j]).sum();
-                    }
-                }
-                let Some(y) = solve(&gram, &[tangent.x, tangent.y, tangent.z]) else {
-                    break;
-                };
-                let mut vel = [0.0f64; 4];
-                for k in 0..4 {
-                    vel[k] = cols[k].dot(&Vector3::new(y[0], y[1], y[2]));
-                }
+                let mut vel = kernel_tangent(&cols);
                 if let Some(pv) = prev_dir {
                     let dot: f64 = pv.iter().zip(&vel).map(|(u, v)| u * v).sum();
                     if dot < 0.0 {
@@ -1665,6 +1861,32 @@ pub fn march_param_pair(
                 let n2_cand = d_cand[2].cross(&d_cand[3]);
                 let mut tangent_cand = n1_cand.cross(&n2_cand);
                 if tangent_cand.norm_squared() <= 1.0e-30 {
+                    // A degenerate tangent at a window border is the
+                    // carrier's own edge (a singular parameter point): the
+                    // border point is the curve's endpoint, which ends the
+                    // line hard.
+                    let border = (0..4).any(|k| {
+                        let (lo, hi) = windows[k];
+                        let span = (hi - lo).abs();
+                        span.is_finite()
+                            && ((cand[k] - lo).abs() <= span * 1.0e-9
+                                || (cand[k] - hi).abs() <= span * 1.0e-9)
+                    });
+                    if border {
+                        if let Some((pa_now, _, _)) = joint.eval(&cand) {
+                            if sink
+                                .last()
+                                .is_none_or(|q| (q - pa_now).norm() > extent * 1.0e-5)
+                            {
+                                sink.push(pa_now);
+                            }
+                        }
+                        if direction > 0.0 {
+                            tail_hard = true;
+                        } else {
+                            head_hard = true;
+                        }
+                    }
                     break;
                 }
                 tangent_cand.normalize_mut();
@@ -1889,49 +2111,6 @@ pub fn march_param_pair(
                     walk_hi[k] = walk_hi[k].max(cand[k]);
                 }
                 prev_pt = pa_now;
-                // Periodic wrap: fold the parameter back into the primary
-                // period and keep walking (the seam is invisible to the
-                // evaluation; the loop closes geometrically). A second wrap
-                // of the same axis means the walk is spiralling around the
-                // period, not closing a loop — the line ends at the seam
-                // (the reference's own walks arrive at the period bounds).
-                let periods = [a.u_period(), a.v_period(), b.u_period(), b.v_period()];
-                for (k, period) in periods.into_iter().enumerate() {
-                    if let Some(p) = period {
-                        let (lo, hi) = match k {
-                            0 => win_a.0,
-                            1 => win_a.1,
-                            2 => win_b.0,
-                            _ => win_b.1,
-                        };
-                        // The fold belongs to a window that IS one natural
-                        // period; a trimmed sub-window (trimv) is an
-                        // ordinary border — the cadre stop ends the walk.
-                        if ((hi - lo) - p).abs() > p * 1.0e-9 {
-                            continue;
-                        }
-                        let mut wrapped = false;
-                        while x[k] >= hi {
-                            x[k] -= p;
-                            wrapped = true;
-                        }
-                        while x[k] < lo {
-                            x[k] += p;
-                            wrapped = true;
-                        }
-                        if wrapped {
-                            if wraps[k] > 0 {
-                                if direction > 0.0 {
-                                    tail_hard = true;
-                                } else {
-                                    head_hard = true;
-                                }
-                                break;
-                            }
-                            wraps[k] += 1;
-                        }
-                    }
-                }
                 if (tail_hard && direction > 0.0) || (head_hard && direction < 0.0) {
                     break;
                 }
@@ -1943,18 +2122,9 @@ pub fn march_param_pair(
                 // parameter planes — the loop closed geometrically. The
                 // deltas fold across periodic axes.
                 if sink.len() > 8 {
-                    let periods = [a.u_period(), a.v_period(), b.u_period(), b.v_period()];
-                    let folded = |a_value: f64, b_value: f64, axis: usize| {
-                        let mut d = a_value - b_value;
-                        if let Some(p) = periods[axis] {
-                            d -= p * (d / p).round();
-                        }
-                        d
-                    };
                     let crossed = [0usize, 2].iter().all(|&s| {
-                        (folded(seed_params[s], x_prev[s], s) * folded(seed_params[s], x[s], s)
-                            + folded(seed_params[s + 1], x_prev[s + 1], s + 1)
-                                * folded(seed_params[s + 1], x[s + 1], s + 1))
+                        (seed_params[s] - x_prev[s]) * (seed_params[s] - x[s])
+                            + (seed_params[s + 1] - x_prev[s + 1]) * (seed_params[s + 1] - x[s + 1])
                             < 0.0
                     });
                     if crossed {
@@ -1963,19 +2133,17 @@ pub fn march_param_pair(
                     }
                 }
                 // The cadre stop (the reference's Arrive): a walk resting
-                // pinned on a non-periodic window border leaves the
-                // carrier beyond it — the line ends there, hard for
+                // pinned on a window border leaves the carrier beyond it —
+                // the landing point joins the line and the end is hard for
                 // splicing.
-                let pins = [a.u_period(), a.v_period(), b.u_period(), b.v_period()];
+                let mut on_border = false;
                 for k in 0..4 {
-                    if pins[k].is_some() {
-                        continue;
-                    }
                     let (lo, hi) = windows[k];
                     let span = (hi - lo).abs();
                     if span.is_finite()
                         && ((x[k] - lo).abs() < span * 1.0e-9 || (x[k] - hi).abs() < span * 1.0e-9)
                     {
+                        on_border = true;
                         if direction > 0.0 {
                             tail_hard = true;
                         } else {
@@ -1984,26 +2152,16 @@ pub fn march_param_pair(
                         break;
                     }
                 }
+                if on_border
+                    && sink
+                        .last()
+                        .is_none_or(|q| (q - pa_now).norm() > extent * 1.0e-5)
+                {
+                    sink.push(pa_now);
+                }
                 if tail_hard && direction > 0.0 || head_hard && direction < 0.0 {
                     break;
                 }
-                // Merge/absorb: points already covered by a walked line are
-                // absorbed (not pushed) but the walk continues — a resuming
-                // seed must cross covered territory to reach the gap it was
-                // seeded for. A run of consecutive absorbed points means
-                // this walk only retraces covered ground and stops.
-                if lines.iter().enumerate().any(|(k, line)| {
-                    let (lo, hi) = boxes[k];
-                    near_bbox(&lo, &hi, pa_now, extent * 4.0e-3 * 4.0)
-                        && near_polyline(line, pa_now, extent * 4.0e-3)
-                }) {
-                    absorbed += 1;
-                    if absorbed > 12 {
-                        break;
-                    }
-                    continue;
-                }
-                absorbed = 0;
                 stalled = 0;
                 sink.push(pa_now);
                 // The line-span calibration (the reference's
@@ -2016,6 +2174,22 @@ pub fn march_param_pair(
                         let line_span = walk_hi[k] - walk_lo[k];
                         pas_init[k] = pas_init[k]
                             .max((2.0 * PAS_MAX * line_span.max(0.01 * window_span)).min(10.0));
+                    }
+                }
+            }
+            if sink.len() <= 1 {
+                let seed_border = (0..4).any(|k| {
+                    let (lo, hi) = windows[k];
+                    let span = (hi - lo).abs();
+                    span.is_finite()
+                        && ((seed[k] - lo).abs() < span * 1.0e-9
+                            || (seed[k] - hi).abs() < span * 1.0e-9)
+                });
+                if seed_border {
+                    if direction > 0.0 {
+                        tail_hard = true;
+                    } else {
+                        head_hard = true;
                     }
                 }
             }
@@ -2178,6 +2352,12 @@ mod tests {
             for curve in &curves {
                 let sample = sample_polyline(curve);
                 assert!(sample.len() >= 4);
+                let zmin = sample.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+                let zmax = sample.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+                assert!(
+                    (zmin + 10.0).abs() < 1.0e-4 && (zmax - 10.0).abs() < 1.0e-4,
+                    "the ruling lands on the window borders: z [{zmin}, {zmax}]"
+                );
                 for p in &sample {
                     let da = (point![p.x, p.y, 0.0] - point![0.0, 0.0, 0.0]).norm();
                     let db = (point![p.x, p.y, 0.0] - point![3.0, 0.0, 0.0]).norm();
@@ -2186,6 +2366,39 @@ mod tests {
                     assert!((p.y.abs() - h).abs() < 1.0e-3, "off the lens: y {p:?}");
                 }
             }
+        }
+    }
+
+    /// The forced-start form walks from one solved seed: one lens ruling,
+    /// endpoints included in the walked span.
+    #[test]
+    fn forced_start_traces_a_single_lens_ruling() {
+        let a = ExtrusionCircle {
+            center: point![0.0, 0.0, 0.0],
+            r: 2.0,
+            v_window: (-10.0, 10.0),
+        };
+        let b = ExtrusionCircle {
+            center: point![3.0, 0.0, 0.0],
+            r: 2.0,
+            v_window: (-10.0, 10.0),
+        };
+        let h = 1.75f64.sqrt();
+        let ua = h.atan2(1.5);
+        let ub = h.atan2(-1.5);
+        let r = march_param_pair_from(&a, &b, &Tolerances::spike(), [ua, 0.0, ub, 0.0]).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected one curve from the forced start, got {r:?}");
+        };
+        assert_eq!(curves.len(), 1, "the forced start traces one line");
+        let sample = sample_polyline(&curves[0]);
+        let zmin = sample.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+        let zmax = sample.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+        assert!((zmin + 10.0).abs() < 1.0e-4 && (zmax - 10.0).abs() < 1.0e-4);
+        for p in &sample {
+            let da = (point![p.x, p.y, 0.0] - point![0.0, 0.0, 0.0]).norm();
+            let db = (point![p.x, p.y, 0.0] - point![3.0, 0.0, 0.0]).norm();
+            assert!((da - 2.0).abs() < 1.0e-3 && (db - 2.0).abs() < 1.0e-3);
         }
     }
 

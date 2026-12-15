@@ -147,6 +147,9 @@ pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, Strin
                 .collect();
             ocad_geomalgo::section_deviation_ranged(&ranged, &a, &b)
         }
+        _ if !pieces.is_empty() => {
+            crate::intersect::parametric_deviation_ranged(&pieces, &carrier1, &carrier2)
+        }
         _ => app_tol,
     };
     let mut out = format!(

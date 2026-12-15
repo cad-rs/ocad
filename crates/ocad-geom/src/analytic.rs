@@ -355,6 +355,9 @@ pub struct Cone {
     x_dir: Vector3<f64>,
     y_dir: Vector3<f64>,
     semi_angle: f64,
+    /// This carrier's axial parameter at the reference's `V = 0` ring
+    /// (the frame location the cone record was built from).
+    v_zero: f64,
 }
 
 impl Cone {
@@ -381,7 +384,22 @@ impl Cone {
             x_dir,
             y_dir,
             semi_angle,
+            v_zero: 0.0,
         })
+    }
+
+    /// Sets this carrier's axial parameter at the frame location's ring
+    /// (the reference record's zero-height ring), so reference `V`
+    /// parameters map to this carrier's axial `v` as
+    /// `v_zero + cos(semi_angle) * V`.
+    pub fn with_v_zero(mut self, v_zero: f64) -> Self {
+        self.v_zero = v_zero;
+        self
+    }
+
+    /// The carrier's axial parameter of the zero-height ring.
+    pub fn v_zero(&self) -> f64 {
+        self.v_zero
     }
 
     /// Position at `(u, v)` in the surface's own parameters.
@@ -423,6 +441,7 @@ impl Cone {
             x_dir: t.apply_vector(self.x_dir),
             y_dir: t.apply_vector(self.y_dir),
             semi_angle: self.semi_angle,
+            v_zero: self.v_zero,
         }
     }
 }

@@ -120,6 +120,20 @@ pub fn intersect_analytic(
         | (AnalyticSurface::Sphere(sp), AnalyticSurface::Cone(c)) => {
             Ok(cone_sphere_coaxial(c, sp, t))
         }
+        (AnalyticSurface::Cone(c1), AnalyticSurface::Cone(c2)) => match cone_cone(c1, c2, t) {
+            Some(result) => Ok(result),
+            None => march_pair(a, b, t),
+        },
+        (AnalyticSurface::Cylinder(c), AnalyticSurface::Torus(tor))
+        | (AnalyticSurface::Torus(tor), AnalyticSurface::Cylinder(c)) => {
+            match cylinder_torus(c, tor, t) {
+                Some(result) => Ok(result),
+                None => Err(IntersectError::UnsupportedPair {
+                    a: "cylinder",
+                    b: "torus",
+                }),
+            }
+        }
         (x, y) if carries_implicit(x) && carries_implicit(y) => march_pair(a, b, t),
         (x, y) => Err(IntersectError::UnsupportedPair {
             a: kind_name(x),
@@ -441,12 +455,13 @@ fn plane_cone(p: &Plane, c: &Cone, tol: &Tolerances) -> SurfacePairResult {
     let root = (((m11 - m22) * 0.5) * ((m11 - m22) * 0.5) + m12 * m12).sqrt();
     let (l1, l2) = (half + root, half - root);
     if disc > 0.0 {
-        // Hyperbola: the transverse axis is the eigendirection whose
-        // eigenvalue shares f0's sign; one real branch per nappe.
+        // Hyperbola: `l_major u^2 + l_minor v^2 = -f0`; the transverse
+        // axis is the eigendirection whose eigenvalue has the opposite
+        // sign to f0, and each branch sits on one side of the center.
         let (l_major, l_minor) = if f0.signum() == l1.signum() && l1 != 0.0 {
-            (l1, l2)
-        } else {
             (l2, l1)
+        } else {
+            (l1, l2)
         };
         if l_major == 0.0 || f0 == 0.0 {
             return SurfacePairResult::Empty;
@@ -460,7 +475,7 @@ fn plane_cone(p: &Plane, c: &Cone, tol: &Tolerances) -> SurfacePairResult {
         let mut curves = Vec::new();
         if let (Ok(h1), Ok(h2)) = (
             ocad_geom::Hyperbola3::try_new(center, x3, y3, major_r, minor_r),
-            ocad_geom::Hyperbola3::try_new(center, x3, -y3, major_r, minor_r),
+            ocad_geom::Hyperbola3::try_new(center, -x3, -y3, major_r, minor_r),
         ) {
             curves.push(SectionCurve::Hyperbola(h1));
             curves.push(SectionCurve::Hyperbola(h2));
@@ -491,6 +506,40 @@ fn plane_cone(p: &Plane, c: &Cone, tol: &Tolerances) -> SurfacePairResult {
 /// Each root is a circle at that height, and a root at the apex (the
 /// sphere passing through it) degenerates to the contact point. Off-axis
 /// centers and tilted axes are the walking tier's general quartic.
+/// Two parallel-axis equal-angle cones: subtracting the implicit forms
+/// gives a plane through the axis midpoint, and the plane-cone section is
+/// the exact conic of the pair (the coaxial case's circle included).
+fn cone_cone(c1: &Cone, c2: &Cone, t: &Tolerances) -> Option<SurfacePairResult> {
+    let a1 = c1.axis();
+    let a2 = c2.axis();
+    if a1.cross(&a2).norm() > t.angular {
+        return None;
+    }
+    if (c1.semi_angle().abs() - c2.semi_angle().abs()).abs() > t.angular {
+        return None;
+    }
+    let d = c2.apex() - c1.apex();
+    if d.norm() <= t.linear {
+        return Some(SurfacePairResult::Same);
+    }
+    let dp = d.dot(&a1);
+    let dperp = d - a1 * dp;
+    let c = ocad_math::deterministic::cos(c1.semi_angle());
+    let s = ocad_math::deterministic::sin(c1.semi_angle());
+    let (c2s, s2s) = (c * c, s * s);
+    let n = dperp * c2s - a1 * (dp * s2s);
+    let nn = n.norm();
+    if nn <= 1.0e-300 {
+        return None;
+    }
+    let rhs = (c2s * dperp.norm_squared() - dp * dp * s2s) * 0.5;
+    let p0 = c1.apex() + n * (rhs / (nn * nn));
+    let nhat = n / nn;
+    let (ux, vy) = in_plane_frame(nhat);
+    let plane = Plane::try_new(p0, ux, vy).ok()?;
+    Some(plane_cone(&plane, c1, t))
+}
+
 fn cone_sphere_coaxial(c: &Cone, sp: &Sphere, t: &Tolerances) -> SurfacePairResult {
     let axis = c.axis();
     let parallel = sp.z_dir().cross(&axis).norm() >= t.angular;
@@ -1099,6 +1148,51 @@ fn cylinder_cylinder_skew_tangent(
 /// Deterministic in-plane orthonormal frame for a unit normal: cross with
 /// the basis vector of the smallest component, so the helper is never
 /// near-parallel to `n`.
+/// Coaxial cylinder and torus: the reference's analytic arm — the radius
+/// band bounds (`R_maj ± R_min`) decide empty/same, and the ring of the
+/// cylinder cuts the tube at one or two axial offsets `±sqrt(R_min^2 -
+/// (R_cyl - R_maj)^2)`.
+fn cylinder_torus(
+    c: &Cylinder,
+    tor: &ocad_geom::Torus,
+    t: &Tolerances,
+) -> Option<SurfacePairResult> {
+    if tor.minor_radius() >= tor.major_radius() {
+        return None;
+    }
+    if tor.z_dir().cross(&c.axis()).norm() > t.angular {
+        return None;
+    }
+    let d = c.origin() - tor.center();
+    let axis_part = tor.z_dir() * d.dot(&tor.z_dir());
+    if (d - axis_part).norm() > t.linear {
+        return None;
+    }
+    let rc = c.radius();
+    let r_maj = tor.major_radius();
+    let r_min = tor.minor_radius();
+    if rc + t.linear < r_maj - r_min || rc - t.linear > r_maj + r_min {
+        return Some(SurfacePairResult::Empty);
+    }
+    let dist = (r_min * r_min - (rc - r_maj) * (rc - r_maj)).abs().sqrt();
+    let mut curves = Vec::new();
+    let offsets: &[f64] = if dist > t.linear && rc > r_maj - r_min && rc < r_maj + r_min {
+        &[dist, -dist]
+    } else {
+        &[dist]
+    };
+    for &dz in offsets {
+        let center = tor.center() + tor.z_dir() * dz;
+        if let Ok(circle) = Circle3::try_new(center, tor.x_dir(), tor.y_dir(), rc) {
+            curves.push(SectionCurve::Circle(circle));
+        }
+    }
+    match curves.len() {
+        0 => Some(SurfacePairResult::Empty),
+        _ => Some(SurfacePairResult::Curves(curves)),
+    }
+}
+
 fn in_plane_frame(n: Vector3<f64>) -> (Vector3<f64>, Vector3<f64>) {
     let ax = n.x.abs();
     let ay = n.y.abs();
@@ -1931,8 +2025,8 @@ mod plane_cone_cases {
         for curve in &curves {
             assert!(matches!(curve, SectionCurve::Hyperbola(_)));
         }
-        // The two branches mirror across the conjugate axis: a point on
-        // one at +u maps to the other's mirrored point.
+        // The two branches sit on opposite sides of the center: the pair
+        // is centrally symmetric.
         let SectionCurve::Hyperbola(h1) = &curves[0] else {
             unreachable!()
         };
@@ -1940,9 +2034,9 @@ mod plane_cone_cases {
             unreachable!()
         };
         let p1 = h1.point(1.1_f64);
-        let p2 = h2.point(-1.1_f64);
-        assert!((p1 - p2).norm() < 1.0e-9);
-        let _ = Vector3::new(0.0, 0.0, 1.0);
+        let p2 = h2.point(1.1_f64);
+        let mirror = h1.center() + (h1.center() - p1);
+        assert!((p2 - mirror).norm() < 1.0e-9);
     }
 
     #[test]
@@ -2269,5 +2363,86 @@ mod int_quad_quad_pins {
             }
         }
         assert!(checked >= 8, "membership sampled on both carriers");
+    }
+
+    /// Two equal coaxial cones with offset apices meet on the bisector
+    /// plane: one circle (the cone-cone arm reduces to plane-cone).
+    #[test]
+    fn coaxial_equal_cones_intersect_in_a_circle() {
+        let x = nalgebra::Vector3::new(1.0, 0.0, 0.0);
+        let y = nalgebra::Vector3::new(0.0, 1.0, 0.0);
+        let z = nalgebra::Vector3::new(0.0, 0.0, 1.0);
+        let c1 = ocad_geom::Cone::try_new(Point3::origin(), z, x, y, std::f64::consts::FRAC_PI_4)
+            .unwrap();
+        let c2 = ocad_geom::Cone::try_new(
+            Point3::new(0.0, 0.0, 2.0),
+            z,
+            x,
+            y,
+            std::f64::consts::FRAC_PI_4,
+        )
+        .unwrap();
+        let r = intersect_analytic(
+            &AnalyticSurface::Cone(c1),
+            &AnalyticSurface::Cone(c2),
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected the bisector circle, got {r:?}");
+        };
+        let [SectionCurve::Circle(circle)] = curves.as_slice() else {
+            panic!("expected one circle, got {curves:?}");
+        };
+        assert!((circle.center() - Point3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
+        assert!((circle.radius() - 1.0).abs() < 1e-12);
+    }
+
+    /// A coaxial cylinder crossing a ring torus in its tube band: two
+    /// circles at the symmetric axial offsets from the torus center.
+    #[test]
+    fn coaxial_cylinder_torus_gives_symmetric_circles() {
+        let x = nalgebra::Vector3::new(1.0, 0.0, 0.0);
+        let y = nalgebra::Vector3::new(0.0, 1.0, 0.0);
+        let z = nalgebra::Vector3::new(0.0, 0.0, 1.0);
+        let torus = ocad_geom::Torus::try_new(Point3::origin(), x, y, z, 3.0, 1.0).unwrap();
+        let cyl = Cylinder::try_new(Point3::origin(), z, x, y, 2.5).unwrap();
+        let r = intersect_analytic(
+            &AnalyticSurface::Cylinder(cyl),
+            &AnalyticSurface::Torus(torus.clone()),
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected two circles, got {r:?}");
+        };
+        assert_eq!(curves.len(), 2);
+        let dz = (1.0f64 - (0.5f64).powi(2)).sqrt();
+        let mut zs = Vec::new();
+        for curve in &curves {
+            let SectionCurve::Circle(circle) = curve else {
+                panic!("expected a circle, got {curve:?}");
+            };
+            assert!((circle.radius() - 2.5).abs() < 1e-12);
+            zs.push(circle.center().z);
+            for k in 0..8 {
+                let p = circle.point(std::f64::consts::TAU * k as f64 / 8.0);
+                let rho = (p.x * p.x + p.y * p.y).sqrt();
+                let torus_res = ((rho - 3.0).powi(2) + p.z * p.z - 1.0).abs();
+                assert!(torus_res < 1e-9, "off torus: {p:?}");
+            }
+        }
+        zs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!((zs[0] + dz).abs() < 1e-12 && (zs[1] - dz).abs() < 1e-12);
+        // Offset axes fall out of the analytic arm to the walking tier.
+        let off = Cylinder::try_new(Point3::new(1.0, 0.0, 0.0), z, x, y, 2.5).unwrap();
+        assert!(matches!(
+            intersect_analytic(
+                &AnalyticSurface::Cylinder(off),
+                &AnalyticSurface::Torus(torus),
+                &Tolerances::spike(),
+            ),
+            Err(crate::IntersectError::UnsupportedPair { .. })
+        ));
     }
 }

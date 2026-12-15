@@ -39,7 +39,7 @@ macro_rules! specimen {
     };
 }
 
-const SPECIMENS: [Specimen; 14] = [
+const SPECIMENS: [Specimen; 22] = [
     specimen! {
         name: "bug139",
         a: "OCC139-1.draw",
@@ -89,14 +89,6 @@ const SPECIMENS: [Specimen; 14] = [
         surfaces: ("s1", "s2"),
     },
     specimen! {
-        name: "bug565",
-        a: "OCC565a.draw",
-        b: "OCC565b.draw",
-        tol: None,
-        prefix: "",
-        surfaces: ("s1", "s2"),
-    },
-    specimen! {
         name: "bug567",
         a: "OCC567a.draw",
         b: "OCC567b.draw",
@@ -132,6 +124,22 @@ const SPECIMENS: [Specimen; 14] = [
         name: "bug27079",
         a: "bug27079_s1.draw",
         b: "bug27079_s2.draw",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
+    },
+    specimen! {
+        name: "bug25898",
+        a: "bug25898_x001_1.draw",
+        b: "bug25898_x001_2.draw",
+        tol: None,
+        prefix: "",
+        surfaces: ("s1", "s2"),
+    },
+    specimen! {
+        name: "bug27079_2",
+        a: "bug27079_s3.draw",
+        b: "bug27079_s4.draw",
         tol: None,
         prefix: "",
         surfaces: ("s1", "s2"),
@@ -237,6 +245,262 @@ foreach k {1 2 3 4 5 6} {
   set m [lprops result 1e-4]
   puts "TRUTH:$tag.mass_result:[string map {\n "; " } $m]"
   puts "TRUTH:$tag.tolerance_result:[line1 {tolerance result}]"
+}
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug24676",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+set dir /Users/alex/works/opencascade-dataset-7.9.0/brep
+restore [file join $dir bug24676_b2.brep] b2
+for {set i 1} {$i <= 6} {incr i} {
+  foreach v [directory c_*] { unset $v }
+  restore [file join $dir bug24676_b1_${i}.brep] b1_$i
+  set log [bopcurves b1_$i b2]
+  puts "TRUTH:i${i}.log:[join [split $log "\n"] " | "]"
+  if {[regexp {Tolerance Reached=+([-0-9.+eE]+)\n+([-0-9.+eE]+)} $log full Toler NbCurv]} {
+    puts "TRUTH:i${i}.toler:$Toler"
+    puts "TRUTH:i${i}.nb:$NbCurv"
+    for {set k 1} {$k <= $NbCurv} {incr k} {
+      if {[catch {
+        bounds c_$k u1 u2
+        set a [dval u1]; set b [dval u2]
+        cvalue c_$k $a ax ay az
+        cvalue c_$k $b bx by bz
+        set w [string map {"\n" " "} [whatis c_$k]]
+        set lm [string map {"\n" " "} [length c_$k 1e-4]]
+        cvalue c_$k [expr {0.5*($a+$b)}] mx my mz
+        puts "TRUTH:i${i}.c$k:${w}|bounds=$a $b|start=[dval ax] [dval ay] [dval az]|end=[dval bx] [dval by] [dval bz]|mid=[dval mx] [dval my] [dval mz]|len=$lm"
+      } emsg]} { puts "TRUTH:i${i}.c$k:err $emsg" }
+    }
+  } else { puts "TRUTH:i${i}.regexp:failed" }
+}
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug25820",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+set dir /Users/alex/works/opencascade-dataset-7.9.0/brep
+foreach {tag tf of} {
+  c1 OCC25820-Translation_1.brep b2_2
+  c2 OCC25820-Translation_2.brep b2_4
+  c3 OCC25820-Translation_3.brep b2_3
+} {
+  foreach v [directory c_*] { unset $v }
+  restore [file join $dir OCC25820-Revolution_5.brep] b1
+  explode b1 f
+  copy b1_4 b1
+  restore [file join $dir $tf] b2
+  explode b2 f
+  copy $of b2
+  set log [bopcurves b1 b2]
+  puts "TRUTH:${tag}.log:[join [split $log "\n"] " | "]"
+  if {[regexp {Tolerance Reached=+([-0-9.+eE]+)\n+([-0-9.+eE]+)} $log full Toler NbCurv]} {
+    puts "TRUTH:${tag}.toler:$Toler"
+    puts "TRUTH:${tag}.nb:$NbCurv"
+    for {set k 1} {$k <= $NbCurv} {incr k} {
+      if {[catch {
+        bounds c_$k u1 u2
+        set a [dval u1]; set b [dval u2]
+        cvalue c_$k $a ax ay az
+        cvalue c_$k $b bx by bz
+        set w [string map {"\n" " "} [whatis c_$k]]
+        set lm [string map {"\n" " "} [length c_$k 1e-4]]
+        cvalue c_$k [expr {0.5*($a+$b)}] mx my mz
+        puts "TRUTH:${tag}.c$k:${w}|bounds=$a $b|start=[dval ax] [dval ay] [dval az]|end=[dval bx] [dval by] [dval bz]|mid=[dval mx] [dval my] [dval mz]|len=$lm"
+      } emsg]} { puts "TRUTH:${tag}.c$k:err $emsg" }
+    }
+  } else { puts "TRUTH:${tag}.regexp:failed" }
+}
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug32701",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+set dir /Users/alex/works/opencascade-dataset-7.9.0/brep
+restore [file join $dir bug32701s.brep] s
+restore [file join $dir bug32701t.brep] t
+explode t f
+foreach fn {t_3 t_4} {
+  foreach v [directory c_*] { unset $v }
+  set log [bopcurves s $fn -2d]
+  puts "TRUTH:${fn}.log:[join [split $log "\n"] " | "]"
+  if {[regexp {Tolerance Reached=+([-0-9.+eE]+)\n+([-0-9.+eE]+)} $log full Toler NbCurv]} {
+    puts "TRUTH:${fn}.toler:$Toler"
+    puts "TRUTH:${fn}.nb:$NbCurv"
+    for {set k 1} {$k <= $NbCurv} {incr k} {
+      if {[catch {
+        bounds c_$k u1 u2
+        set a [dval u1]; set b [dval u2]
+        cvalue c_$k $a ax ay az
+        cvalue c_$k $b bx by bz
+        set w [string map {"\n" " "} [whatis c_$k]]
+        set lm [string map {"\n" " "} [length c_$k 1e-4]]
+        cvalue c_$k [expr {0.5*($a+$b)}] mx my mz
+        puts "TRUTH:${fn}.c$k:${w}|bounds=$a $b|start=[dval ax] [dval ay] [dval az]|end=[dval bx] [dval by] [dval bz]|mid=[dval mx] [dval my] [dval mz]|len=$lm"
+      } emsg]} { puts "TRUTH:${fn}.c$k:err $emsg" }
+    }
+  } else { puts "TRUTH:${fn}.regexp:failed" }
+}
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug32849",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+set dir /Users/alex/works/opencascade-dataset-7.9.0/brep
+restore [file join $dir bug32849_s1] s1
+restore [file join $dir bug32849_s2] s2
+mkface f1 s1
+mkface f2 s2
+foreach v [directory c_*] { unset $v }
+set log [bopcurves f1 f2 -2d]
+puts "TRUTH:log:[join [split $log "\n"] " | "]"
+if {[regexp {Tolerance Reached=+([-0-9.+eE]+)\n+([-0-9.+eE]+)} $log full Toler NbCurv]} {
+  puts "TRUTH:toler:$Toler"
+  puts "TRUTH:nb:$NbCurv"
+  for {set k 1} {$k <= $NbCurv} {incr k} {
+    if {[catch {
+      bounds c_$k u1 u2
+      set a [dval u1]; set b [dval u2]
+      cvalue c_$k $a ax ay az
+      cvalue c_$k $b bx by bz
+      set w [string map {"\n" " "} [whatis c_$k]]
+      set lm [string map {"\n" " "} [length c_$k 1e-4]]
+      cvalue c_$k [expr {0.5*($a+$b)}] mx my mz
+      puts "TRUTH:c$k:${w}|bounds=$a $b|start=[dval ax] [dval ay] [dval az]|end=[dval bx] [dval by] [dval bz]|mid=[dval mx] [dval my] [dval mz]|len=$lm"
+    } emsg]} { puts "TRUTH:c$k:err $emsg" }
+  }
+} else { puts "TRUTH:regexp:failed" }
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug565",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+set dir /Users/alex/works/opencascade-dataset-7.9.0/geom
+restore [file join $dir OCC565a.draw] s1
+restore [file join $dir OCC565b.draw] s2
+trim s1x s1 0 2*pi 0 2.8
+trim s2x s2 0 2*pi 0 2.8
+if {[catch {intersect result s1x s2x} msg2]} {
+  puts "TRUTH:res.failed:$msg2"
+} else {
+  puts "TRUTH:res.log:[join [split $msg2 "\n"] " | "]"
+  foreach c [lsort [directory result*]] {
+    if {[catch {
+      bounds $c u1 u2
+      set a [dval u1]; set b [dval u2]
+      cvalue $c $a ax ay az
+      cvalue $c $b bx by bz
+      set w [string map {"\n" " "} [whatis $c]]
+      set lm [string map {"\n" " "} [length $c 1e-4]]
+      cvalue $c [expr {0.5*($a+$b)}] mx my mz
+      puts "TRUTH:res.$c:${w}|bounds=$a $b|start=[dval ax] [dval ay] [dval az]|end=[dval bx] [dval by] [dval bz]|mid=[dval mx] [dval my] [dval mz]|len=$lm"
+      catch { puts "TRUTH:dump.$c:[string range [string map {"\n" "; "} [dump $c]] 0 400]" }
+    } emsg]} { puts "TRUTH:res.$c:err $emsg" }
+  }
+}
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug431",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+set dir /Users/alex/works/opencascade-dataset-7.9.0/geom
+restore [file join $dir OCC431a.draw] su1
+restore [file join $dir OCC431b.draw] su2
+if {[catch {intersect result su1 su2} msg]} {
+  puts "TRUTH:failed:$msg"
+} else {
+  puts "TRUTH:log:[join [split $msg "\n"] " | "]"
+  foreach c [lsort [directory result*]] {
+    if {[catch {
+      bounds $c u1 u2
+      set a [dval u1]; set b [dval u2]
+      cvalue $c $a ax ay az
+      cvalue $c $b bx by bz
+      set w [string map {"\n" " "} [whatis $c]]
+      set lm [string map {"\n" " "} [length $c 1e-4]]
+      cvalue $c [expr {0.5*($a+$b)}] mx my mz
+      puts "TRUTH:$c:${w}|bounds=$a $b|start=[dval ax] [dval ay] [dval az]|end=[dval bx] [dval by] [dval bz]|mid=[dval mx] [dval my] [dval mz]|len=$lm"
+    } emsg]} { puts "TRUTH:$c:err $emsg" }
+  }
+}
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug271",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+set dir /Users/alex/works/opencascade-dataset-7.9.0/brep
+restore [file join $dir OCC271a.rle] su1
+restore [file join $dir OCC271b.rle] su2
+set U1 2.315721254379057e-16
+set U2 0.01131870392278708
+set V1 226.9760100729095
+set V2 203.7283534809051
+if {[catch {intersect result su1 su2 $U1 $V1 $U2 $V2} msg]} {
+  puts "TRUTH:failed:$msg"
+} else {
+  puts "TRUTH:log:[join [split $msg "\n"] " | "]"
+  foreach c [lsort [directory result*]] {
+    if {[catch {
+      bounds $c u1 u2
+      set a [dval u1]; set b [dval u2]
+      cvalue $c $a ax ay az
+      cvalue $c $b bx by bz
+      set w [string map {"\n" " "} [whatis $c]]
+      set lm [string map {"\n" " "} [length $c 1e-4]]
+      cvalue $c [expr {0.5*($a+$b)}] mx my mz
+      puts "TRUTH:$c:${w}|bounds=$a $b|start=[dval ax] [dval ay] [dval az]|end=[dval bx] [dval by] [dval bz]|mid=[dval mx] [dval my] [dval mz]|len=$lm"
+    } emsg]} { puts "TRUTH:$c:err $emsg" }
+  }
 }
 "#,
         ),

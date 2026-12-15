@@ -1086,7 +1086,7 @@ impl BSplineSurface {
             }
             poles.push(Vector4::new(h.x / h.w, h.y / h.w, h.z / h.w, h.w));
         }
-        BSplineCurve::try_new(self.degree_u, self.knots_u.clone(), poles)
+        BSplineCurve::try_new(self.degree_v, self.knots_v.clone(), poles)
     }
 
     /// The exact iso curve at fixed `v = v0` (the reference's v-iso).
@@ -1105,7 +1105,7 @@ impl BSplineSurface {
             }
             poles.push(Vector4::new(h.x / h.w, h.y / h.w, h.z / h.w, h.w));
         }
-        BSplineCurve::try_new(self.degree_v, self.knots_v.clone(), poles)
+        BSplineCurve::try_new(self.degree_u, self.knots_u.clone(), poles)
     }
 
     /// The reference's `MovePole(row, col, dp)` (1-based; row indexes U,
@@ -1180,14 +1180,22 @@ impl BSplineSurface {
     }
 
     /// The homogeneous double collapse at `(u, v)` (the point, without the
-    /// domain re-check — callers validated the window).
+    /// domain re-check — callers validated the window). The u collapse
+    /// lifts the raw controls; the v collapse then sums the lifted rows
+    /// with plain basis values (lifting them twice would weight the row
+    /// sums again).
     fn homogeneous(&self, u: f64, v: f64, ku: usize, kv: usize) -> Vector4<f64> {
         let mut row = Vec::with_capacity(self.n_v);
         for j in 0..self.n_v {
             let cells = &self.controls[j * self.n_u..(j + 1) * self.n_u];
             row.push(homogeneous_at(self.degree_u, &self.knots_u, cells, u, ku));
         }
-        homogeneous_at(self.degree_v, &self.knots_v, &row, v, kv)
+        let values = basis_funs(self.degree_v, &self.knots_v, v, kv);
+        let mut h = Vector4::zeros();
+        for (offset, &b) in values.iter().enumerate() {
+            h += b * row[kv - self.degree_v + offset];
+        }
+        h
     }
 
     /// The surface under a rigid transform: control positions move, weights
@@ -1783,6 +1791,67 @@ mod tests {
             let got = v_iso.point(u).unwrap();
             let want = s.point(u, 0.25).unwrap();
             assert!((got - want).norm() < 1e-12, "u={u}: {got:?} vs {want:?}");
+        }
+    }
+
+    /// Rational quadratic patch with weights varying in both directions:
+    /// point and first derivatives against finite differences (the
+    /// homogeneous row collapse must not re-lift already-homogeneous rows).
+    #[test]
+    fn rational_quadratic_surface_derivatives_match_finite_differences() {
+        let mut controls = Vec::new();
+        for j in 0..2usize {
+            for i in 0..3usize {
+                let w = 1.0 + 0.5 * i as f64 + 0.25 * j as f64;
+                controls.push(Vector4::new(
+                    i as f64,
+                    j as f64,
+                    (i * i + j) as f64 * 0.25,
+                    w,
+                ));
+            }
+        }
+        let s = BSplineSurface::try_new(
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        let h = 1e-7;
+        for k in 1..9 {
+            for m in 1..9 {
+                let (u, v) = (k as f64 / 10.0, m as f64 / 10.0);
+                let du = s.u_derivative(u, v).unwrap();
+                let want_u = (s.point(u + h, v).unwrap() - s.point(u - h, v).unwrap()) / (2.0 * h);
+                assert!(
+                    (du - want_u).norm() < 1e-4,
+                    "u={u} v={v}: {du:?} vs {want_u:?}"
+                );
+                let dv = s.v_derivative(u, v).unwrap();
+                let want_v = (s.point(u, v + h).unwrap() - s.point(u, v - h).unwrap()) / (2.0 * h);
+                assert!(
+                    (dv - want_v).norm() < 1e-4,
+                    "u={u} v={v}: {dv:?} vs {want_v:?}"
+                );
+            }
+        }
+        let u_iso = s.iso_curve_u(0.4).unwrap();
+        for k in 0..=4 {
+            let v = k as f64 / 4.0;
+            assert!(
+                (u_iso.point(v).unwrap() - s.point(0.4, v).unwrap()).norm() < 1e-12,
+                "u-iso drifted at v={v}"
+            );
+        }
+        let v_iso = s.iso_curve_v(0.6).unwrap();
+        for k in 0..=4 {
+            let u = k as f64 / 4.0;
+            assert!(
+                (v_iso.point(u).unwrap() - s.point(u, 0.6).unwrap()).norm() < 1e-12,
+                "v-iso drifted at u={u}"
+            );
         }
     }
 

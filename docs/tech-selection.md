@@ -2679,3 +2679,106 @@ Circle + 参数界 2π 断言通过)。
 **探针**: probe-intss 链 specimen 增逐曲线 facts (whatis/bounds/起终点/
 中点/length), 用于比对参考分片形态 (26509 case1 = 1 全环 + 2 条 3.3e-6
 微弧, case3 = 两段 940.96, case5 = 1375.93+505.99)。
+
+## 41. 行走层空结果、周期缝与解析臂补全 (2026-12-15, intss 延续片 I8)
+
+**本片定位**: 清空结果/漏走桶 + bug27079 两案的曲率/周期问题 + 锥/环面
+解析补全 + 样条有理导数根因。**语料**: `45 passed, 61 failed, 105 skipped
+(command=18, data=87)` → **57 passed, 49 failed, 105 skipped
+(command=18, data=87)**，净增 12 案且无回归: bug20524、bug24676、
+bug25820_1/2/3、bug27079_1/2、bug271、bug32849、bug429、bug431、bug565。
+bug27079 两案 (平面×样条 6.887/6.887、柱面×环面 4.284/4.284) 与参考
+checklength 门 (1% 相对) 齐平；bug25898 由 1 条整段变参考的 2 条半段
+(y=±10→原点，各长 10)。
+
+**修复与出处**:
+
+- **隐式×参数行走 (`march_imp_param`) 的空结果/早停** (出处: IntWalk_
+  IWalking.gxx TestDeflection/Cadrage/ArretSurPointPrecedents; 及
+  IntImp_ZerImpFunc/IntImp_Int2S):
+  - 卫生去重阈值从 `(wu+wv)·1e-5` 换成 3D 混淆距离 `precision::LINEAR`
+    (参数跨度不是几何尺度 — bug25820 三案空结果的根因)。
+  - 补边界零点种子 (参考边界搜索): 窗口边上已落在零集的点也发种子
+    (bug24676 边界等值线)。
+  - cadre 判据由 `<=/>=` 改为严格越界 + 参数舍入单位 `eps_of(span)`:
+    沿窗界走的步不再被当成出框，只有真正跨出才停 (参考 Cadrage 贴边
+    滑行语义)；同时去掉截断分支的多余 push，挠度超界改为拒步重试，
+    步塌缩到分辨率才收线。
+- **revolution 逆参数 (`uv_on`) 重写** (bug32701): 原 profile-plane
+  1D Newton 在 p 的方位角恰与 profile 平面重合时退化，改为
+  (轴向, 径向) 64 点粗扫 + 2D 阻尼 Newton `S(u,v)=p` 残差门。无界 profile
+   (直线或 Trimmed 直线) 不再直接返回 None: 线 profile 轴向匹配直接解
+  `v`，垂直于轴的 profile 解径向二次式；有限 profile 仍扫描。恢复
+  bopcurves 对子午面盘/回转面的投影与面窗口推导 (bug23948 两案中的
+  可跑案恢复 2 曲线；另一案仍败于后续未实现命令，按原 skip)。
+- **样条有理曲面张量齐次塌缩根因** (bug27079_1/2, bug429, bug20524):
+  `BSplineSurface::homogeneous` 在 v 方向把已齐次的行再乘权重 (重复
+  齐次化) — 改为 v 方向普通加权和；同时修 `iso_curve_u/v` 的
+  `BSplineCurve::try_new` 度数/节点配对。此前 u/v 导数与有限差分不符，
+  行走在拐点前原地打转/提前终止。
+- **参数×参数行走的周期缝与到站** (出处: IntPatch_PrmPrmIntersection
+  的 Perform/AdjustOnPeriodic 与 PW.Perform 的边界约束):
+  - 去掉 `clipped_windows` 对周期轴的一周期加宽：参考 PW 在 adaptor 的
+    自然域 `[First, Last]` 内走，周期缝是边界，`AdjustOnPeriodic` 只负责
+    把落在 0/period 的端点归类，不把线绕缝接起来。改 `bounded_windows`
+    后 bug27079_2 (柱面×环面非共轴) 按参考输出两条 4.2844 弧；同时
+    `Joint::clamp` 把全部四轴钳到窗界。
+  - 去掉每步逐点吸收 (旧实现把与已走线 3D 距离 < extent·4e-3 的点丢掉
+    并在连续 12 点后停走): 参考只在 (a) 种子起点用 IsPointOnLine
+    (Deflection=0.1) 裁重复种子，(b) 整线走完后按端点/中点判重复
+    (AddWLine/DublicateOfLinesProcessing)，不做逐点吸收。旧吸收在两条
+    交叉弧/相交分支上把第二条弧截断 (bug27079_2 只出 1 条部分弧)。
+  - 到站点入线: 预测钳到窗界且经过矫正后，把边界落点 push 进 polyline
+    再硬终止 (参考 Perform/PutToBoundary 的边界端点)；种子点本身入线
+    (两条方向各自以种子开头，拼接去重)；种子在边界且越界方向首步即
+    零位移时也把该端标 hard (bug25898 的两半段在原点共享顶点、到
+    v=0 奇异边界时切线为零 → 边界端点接受并标 hard，不再被 stitch
+    合成一条 20 长曲线)。
+  - 闭合判据仍为双参数面的 2D 穿越测试，去掉周期折叠分支。
+- **柱面/环面端口与解析臂** (出处: IntAna_QuadQuadGeo 的 cyl-torus
+  共轴分支; IntPatch_Intersection 的 TreatAsBiParametric 分流):
+  - `SurfacePort` 增 Cylinder/Torus (点、导数、周期 u / 环面 v 周期、
+    网格计数 15×15、无限轴向工作框投影 `window_near`)，无界环面与
+    柱面可进参数行走。
+  - `cylinder_torus` 只解共轴圆 (轴平行、轴距 ≤ tol、半径在管带内:
+    `dz=√(r_min²−(r_c−R_maj)²)` 的 1/2 圆)；非共轴返回
+    `UnsupportedPair`，由 `pair_result_with_start` 回落到参数×参数行走
+    (对应参考将 major>minor 环面×非同轴柱面转 BiParametric 的路径)。
+  - `cone_cone` 解析臂只解同轴/平行轴等半角锥对: 化为等距中垂平面后
+    复用 `plane_cone`；不等角/不平行回落隐式×隐式行走 (参考走
+    IntAna_IntQuadQuad 一般二次型分支，此处按已用锥例的形状简化，
+    属有意分歧)。修 `plane_cone` 双曲线两支: 特征值选择按 `f0` 与
+    `λ1` 同号取 `(λ2,λ1)`，两支方向轴取反 (原两支方向/特征值错位)。
+  - 锥参数映射: 参考圆锥参数 `P = Loc + V cosα Dir + (R+V sinα) radial`
+    与 ocad `P = apex + v axis + v tanα radial` 的差为
+    `v = v_zero + cosα·V`, `v_zero = R/tanα`；在 DRAW `cone`/`trim`
+    解码与面求交入口记录 `v_zero` 并转换 V 窗口 (bug565 无限锥裁剪)。
+    `open_range_in_box` 的盒内谓词与一档步进展开同步修正。
+- **偏置面与样条网格** (bug431, bug32849):
+  - `SurfacePort` 增 Offset: 点走基面偏置求值；法向链式法则
+    `(Bu,Bv) += dist · (W' − N(N·W'))/|W|`，`W=Bu×Bv`；因基面样条只暴露
+    一阶导，`W'` 以有限差分读 (参考 Geom_OffsetSurface::D1 用基面二阶导，
+    此处属已记录的分歧 — 仅对支持 Sp 输入且 1e-5 跨度步长足够)。
+  - Spline 种子网格计数按参考 Adaptive/BSplSample 思路: 不同节点数 ×
+    度数阶梯，最小 10 抬高并钳 [10,50] (旧 span 比例网格太粗，漏走
+    bug32849); `bopcurves` 的达到容差用 `parametric_deviation_ranged`
+    (非解析载体采样偏置 + 投影残差)。
+- **起始点形式** (bug271): `march_param_pair_from` 强制种子，`refine_start`
+  用 active-set 最小二乘 Newton (边界参数冻结、自由参数正规方程求解)；
+  求解 `S(u1,v1)=S(u2,v2)` 的欠定系统，输出单条曲线。
+
+**bug32701 残余**: bopcurves 已得 1 条短弧 (uv_on 修复)，但语料后段
+`bcommon cc s t` 的 boolean slice 仍报 “edge-face pair with Extrusion”
+(ocad-modeling 布尔管线几何支持缺口，非求交引擎；留给布尔切片)。
+
+**探针**: probe-intss 增 bug25898、bug27079_2 specimen，并清理重复的
+原始 bug565 specimen (保留裁剪链 chain，实测参考 trimmed `result` 单
+曲线长 5.0211); temp/intss-truth 新捕获 bug25898 (2 曲线各 10)、
+bug27079_2 (2 曲线各 4.28442755) 供 pin。pin_intss_truth ROWS 增
+bug25898/bug27079/bug27079_2 三行 (真值覆盖与计数断言通过)。
+
+**随库单测**: ocad-geom 72 (新增 rational quadratic surface 导数有限
+差分 + iso 一致); ocad-geomalgo 76 (新增 coaxial cone-cone circle、
+coaxial cylinder-torus 双圆+非共轴回落、forced-start 单母线、窗口边界
+到站断言); ocad-draw lib 132 (新增无界线 revolution 逆投影); pin_intss_truth
+/ pin_26509_chain 全绿。

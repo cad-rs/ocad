@@ -753,10 +753,13 @@ pub(crate) fn read_surface_of_kind(tokens: &mut Tokens, kind: i64) -> Result<Sur
             let r = tokens.real()?;
             let ang = tokens.real()?;
             // The frame location sits on the reference ring of radius `r`:
-            // the apex is `r / tan(ang)` DOWN the axis from it.
-            let apex = frame.origin - frame.axis * (r / ang.tan());
+            // the apex is `r / tan(ang)` DOWN the axis from it, and that
+            // offset is this carrier's axial parameter at the ring.
+            let v_zero = r / ang.tan();
+            let apex = frame.origin - frame.axis * v_zero;
             let cone = ocad_geom::Cone::try_new(apex, frame.axis, frame.x_dir, frame.y_dir, ang)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+                .with_v_zero(v_zero);
             Ok(Surface::Cone(cone))
         }
         4 => {
