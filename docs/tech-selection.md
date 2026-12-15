@@ -3973,3 +3973,32 @@ tri-tri 的近共面分支补强)。
 
 **验证**: 全扫 88/32/91 不变 (探针为 env 门控, 已完整还原);
 ocad-geomalgo 84、ocad-draw lib 137、pin 全绿。
+
+## 58. bug567_2 定案: 参考 trim 未被尊重的缺陷镜像 (2026-12-15, intss 延续片 I25)
+
+**本片定位**: bug567_2 (trimmed 窗口) 定案为**参考缺陷镜像 (不追)**,
+修正 §57 的"细窗干涉失效"中间诊断。
+
+**定案证据** (probe bug567_trim 补充 xdistcs, truth 已更新):
+- 两面均为 kind 7 Revolution (见 §57), 各自的 trimmed 带 (母线参数
+  [0, 2π/13] 的管角扇区) 在空间上**不相交**: a 带 y ∈ [4.469, 7.181],
+  b 带 y ∈ [1.719, 4.431], 间隔 0.038 — 本仓 trimmed 交集 0 曲线是
+  **正确答案**。
+- 参考的 trimmed 结果 1 条 (y=4.44999, z=-17.868, 长 0.426) 恰位于该
+  间隔内, 经 DRAWEXE-8.0.2 自身 xdistcs 验证: 对 s1/s2/s1x/s2x 四面
+  最大偏差 2.38e-8 — 曲线在**未裁剪**面上真实存在, 即参考的
+  trimmed intersect 对该对**未尊重 trim 窗口** (OCC567 的原始缺陷
+  "Can not intersect two Rectangular Trimmed Surfaces" 本身; 语料的
+  GoodNbCurves=1 冻结了该缺陷行为)。
+- 按 §44/§51/§56 先例不追: 不为镜像参考的 trim-忽略行为而放弃本仓的
+  正确 trimmed 语义。中间诊断 "细窗干涉失效" (§57) 撤销 — 干涉在
+  窗内无命中是因为**窗内确无交集**。
+- 试改 seed-mesh 窗口统一为调用窗的实验 (mesh_window 放弃自然窗)
+  引发 16 案回归 (bug429/431/23176/24429/24418_2/27780/27079_2/
+  29807_i1002-i5002 等), 已完整还原 — 种子网格覆盖自然全域、行走
+  受 trim 约束的现行语义保持 (种子搜索全域是特性: 窗外弧可喂行走)。
+
+**验证**: 全扫 88 passed, 32 failed, 91 skipped (command=4, data=87),
+失败集合与 I24 完全一致 (temp/intss_sweep_sliceR.log);
+ocad-geomalgo 84、ocad-draw lib 137、pin 全绿。本片无代码改动
+(实验已完整还原; bug567_trim specimen 的 xdistcs 证据行随片提交)。

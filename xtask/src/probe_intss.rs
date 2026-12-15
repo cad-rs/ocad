@@ -980,6 +980,10 @@ trim s1x s1 0 2*pi 0 2*pi/13
 trim s2x s2 0 2*pi 0 2*pi/13
 set n [intersect res s1x s2x]
 puts "TRUTH:count:[llength $n]"
+catch {puts "TRUTH:xd.s1:[join [split [xdistcs res s1 0 1 100 2.0e-7] "\n"] " | "]"}
+catch {puts "TRUTH:xd.s2:[join [split [xdistcs res s2 0 1 100 2.0e-7] "\n"] " | "]"}
+catch {puts "TRUTH:xd.s1x:[join [split [xdistcs res s1x 0 1 100 2.0e-7] "\n"] " | "]"}
+catch {puts "TRUTH:xd.s2x:[join [split [xdistcs res s2x 0 1 100 2.0e-7] "\n"] " | "]"}
 foreach c [lsort $n] {
   bounds $c a b
   set aa [dval a]; set bb [dval b]
