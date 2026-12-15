@@ -46,7 +46,7 @@ use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
 
 use ocad_geom::{
     BSplineCurve, BSplineSurface, Circle2, Circle3, Cone, Curve2, Cylinder, Ellipse2, Ellipse3,
-    GeomError, Line2, Line3, Plane, Sphere, Torus,
+    GeomError, Line2, Line3, Plane, Sphere, Torus, TrimmedCurve2,
 };
 
 use crate::assembly::AssemblyModel;
@@ -221,6 +221,19 @@ pub enum MappedCurve {
     Ellipse(Ellipse3),
     /// (Rational) B-spline curve, clamped.
     Spline(BSplineCurve),
+    /// `TRIMMED_CURVE`: a basis curve restricted to `[u1, u2]` in the
+    /// basis curve's own parameterization; `sense=false` marks traversal
+    /// against increasing basis parameter.
+    Trimmed {
+        /// Mapped basis curve.
+        basis: Box<MappedCurve>,
+        /// Window start in basis parameters.
+        u1: f64,
+        /// Window end in basis parameters.
+        u2: f64,
+        /// Whether traversal follows increasing basis parameter.
+        sense: bool,
+    },
 }
 
 /// A mapped surface: the five analytic surfaces or a (rational) clamped
@@ -806,6 +819,8 @@ impl GeometryMapper {
             self.map_spline_curve(id, &params, has("rational_b_spline_curve"))
         } else if has("b_spline_surface_with_knots") {
             self.map_spline_surface(id, &params, has("rational_b_spline_surface"))
+        } else if has("trimmed_curve") && simple {
+            self.map_trimmed_curve(id, &params)
         } else if is_unsupported_geometry(&groups) {
             Err(Skip::UnsupportedGeometry)
         } else if has("advanced_face") || has("face_surface") {
@@ -1601,6 +1616,193 @@ impl GeometryMapper {
         Ok(())
     }
 
+    fn map_trimmed_curve(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let basis_id = ref_id(params.get(1))?;
+        let trim1 = params.get(2).ok_or(Skip::Bad("trimmed curve trim1"))?;
+        let trim2 = params.get(3).ok_or(Skip::Bad("trimmed curve trim2"))?;
+        let sense = boolean(params.get(4)).unwrap_or(true);
+        let master = match params.get(5) {
+            Some(Param::Enumeration(v)) => v.as_str(),
+            _ => "unspecified",
+        };
+        self.resolve(basis_id)
+            .map_err(|_| Skip::Bad("trimmed curve basis resolution"))?;
+        let basis3 = match self.built.get(&basis_id) {
+            Some(Built::Curve(c)) => Some(c.clone()),
+            _ => None,
+        };
+        let basis2 = match self.built.get(&basis_id) {
+            Some(Built::Curve2(c)) => Some(c.clone()),
+            _ => None,
+        };
+        if let Some(basis) = basis3 {
+            let (factor, shift) = self.mapped_trim_factor(basis_id, &basis);
+            let t1 = self.trim_value(trim1, master, factor, shift, |pt| match pt {
+                MappedPoint::P3(p) => project_mapped_curve3(&basis, p),
+                _ => None,
+            })?;
+            let t2 = self.trim_value(trim2, master, factor, shift, |pt| match pt {
+                MappedPoint::P3(p) => project_mapped_curve3(&basis, p),
+                _ => None,
+            })?;
+            let period = match &basis {
+                MappedCurve::Circle(_) | MappedCurve::Ellipse(_) => Some(std::f64::consts::TAU),
+                _ => None,
+            };
+            let (u1, u2, sense_out) = normalize_trim(t1, t2, sense, period);
+            self.built.insert(
+                id,
+                Built::Curve(MappedCurve::Trimmed {
+                    basis: Box::new(basis),
+                    u1,
+                    u2,
+                    sense: sense_out,
+                }),
+            );
+            Ok(())
+        } else if let Some(basis) = basis2 {
+            let (factor, shift) = self.curve2_trim_factor(basis_id, &basis);
+            let t1 = self.trim_value(trim1, master, factor, shift, |pt| match pt {
+                MappedPoint::P2(p) => project_curve2(&basis, p),
+                _ => None,
+            })?;
+            let t2 = self.trim_value(trim2, master, factor, shift, |pt| match pt {
+                MappedPoint::P2(p) => project_curve2(&basis, p),
+                _ => None,
+            })?;
+            let period = match &basis {
+                Curve2::Circle(_) | Curve2::Ellipse(_) => Some(std::f64::consts::TAU),
+                _ => None,
+            };
+            let (u1, u2, sense_out) = normalize_trim(t1, t2, sense, period);
+            self.built.insert(
+                id,
+                Built::Curve2(Curve2::Trimmed(Box::new(TrimmedCurve2 {
+                    basis,
+                    u1,
+                    u2,
+                    sense: sense_out,
+                }))),
+            );
+            Ok(())
+        } else {
+            Err(Skip::Bad("trimmed curve basis is not a curve"))
+        }
+    }
+
+    fn trim_value(
+        &mut self,
+        select: &Param,
+        master: &str,
+        factor: f64,
+        shift: f64,
+        project: impl Fn(MappedPoint) -> Option<f64>,
+    ) -> Result<f64, Skip> {
+        let items = match select {
+            Param::List(items) => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        let mut param_value = None;
+        let mut point_ref = None;
+        for item in items {
+            match item {
+                Param::Typed(k, inner) if k == "parameter_value" => {
+                    if param_value.is_none() {
+                        param_value = Some(num(inner)?);
+                    }
+                }
+                Param::Reference(pid) if point_ref.is_none() => {
+                    point_ref = Some(*pid);
+                }
+                _ => {}
+            }
+        }
+        let prefer_param = match master {
+            "parameter" => param_value.is_some() || point_ref.is_none(),
+            "cartesian" => point_ref.is_some(),
+            _ => param_value.is_some(),
+        };
+        if prefer_param {
+            if let Some(v) = param_value {
+                return Ok(shift + factor * v);
+            }
+        }
+        if let Some(pid) = point_ref {
+            let point = self.point_of(pid)?;
+            if let Some(t) = project(point) {
+                return Ok(t);
+            }
+            return Err(Skip::Bad("trim point projection failed"));
+        }
+        if let Some(v) = param_value {
+            return Ok(shift + factor * v);
+        }
+        Err(Skip::Bad("trim selection carries no value"))
+    }
+
+    fn mapped_trim_factor(&mut self, basis_id: u64, basis: &MappedCurve) -> (f64, f64) {
+        match basis {
+            MappedCurve::Line(_, magnitude) => (*magnitude, 0.0),
+            MappedCurve::Circle(_) => (self.units.angle_to_rad, 0.0),
+            MappedCurve::Ellipse(_) => (self.units.angle_to_rad, self.ellipse_shift(basis_id)),
+            MappedCurve::Spline(_) => (1.0, 0.0),
+            MappedCurve::Trimmed { basis, .. } => self.mapped_trim_factor(basis_id, basis),
+        }
+    }
+
+    fn curve2_trim_factor(&mut self, basis_id: u64, basis: &Curve2) -> (f64, f64) {
+        match basis {
+            Curve2::Line(_) => (self.line2_magnitude(basis_id), 0.0),
+            Curve2::Circle(_) => (self.units.angle_to_rad, 0.0),
+            Curve2::Ellipse(_) => (self.units.angle_to_rad, self.ellipse_shift(basis_id)),
+            _ => (1.0, 0.0),
+        }
+    }
+
+    fn line2_magnitude(&mut self, line_id: u64) -> f64 {
+        let Some(entity) = self.instances.get(&line_id).cloned() else {
+            return 1.0;
+        };
+        let Some(vector_ref) = entity.params.get(2).and_then(|p| match p {
+            Param::Reference(r) => Some(*r),
+            _ => None,
+        }) else {
+            return 1.0;
+        };
+        match self.vector_of(vector_ref) {
+            Ok(v) => v.magnitude.max(1e-12),
+            Err(_) => 1.0,
+        }
+    }
+
+    fn ellipse_shift(&self, ellipse_id: u64) -> f64 {
+        let Some(entity) = self.instances.get(&ellipse_id) else {
+            return 0.0;
+        };
+        if !entity.keyword.split('&').any(|g| g == "ellipse") {
+            return 0.0;
+        }
+        let Some(axis1) = entity.params.get(2).and_then(|p| match p {
+            Param::Real(v) => Some(*v),
+            Param::Int(v) => Some(*v as f64),
+            _ => None,
+        }) else {
+            return 0.0;
+        };
+        let Some(axis2) = entity.params.get(3).and_then(|p| match p {
+            Param::Real(v) => Some(*v),
+            Param::Int(v) => Some(*v as f64),
+            _ => None,
+        }) else {
+            return 0.0;
+        };
+        if axis1 < axis2 {
+            0.5 * std::f64::consts::PI
+        } else {
+            0.0
+        }
+    }
+
     fn record_pcurve(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let basis_surface = ref_id(params.get(1))?;
         let representation = ref_id(params.get(2))?;
@@ -1671,6 +1873,153 @@ impl EntitySink for GeometryMapper {
     }
 }
 
+/// Evaluates a mapped 3D curve at `t`, when the carrier supports it. The
+/// trimmed wrapper evaluates its basis at the same basis parameter (the
+/// window restricts the caller's domain).
+pub(crate) fn mapped_curve_point(curve: &MappedCurve, t: f64) -> Option<Point3<f64>> {
+    match curve {
+        MappedCurve::Line(line, _) => Some(line.point(t)),
+        MappedCurve::Circle(circle) => Some(circle.point(t)),
+        MappedCurve::Ellipse(ellipse) => Some(ellipse.point(t)),
+        MappedCurve::Spline(spline) => spline.point(t).ok(),
+        MappedCurve::Trimmed { basis, .. } => mapped_curve_point(basis, t),
+    }
+}
+
+fn normalize_trim(t1: f64, t2: f64, sense: bool, period: Option<f64>) -> (f64, f64, bool) {
+    if let Some(p) = period {
+        if sense {
+            let mut b = t2;
+            while b <= t1 + 1e-12 {
+                b += p;
+            }
+            (t1, b, true)
+        } else {
+            let mut b = t1;
+            while b <= t2 + 1e-12 {
+                b += p;
+            }
+            (t2, b, false)
+        }
+    } else if t1 <= t2 {
+        (t1, t2, sense)
+    } else {
+        (t2, t1, !sense)
+    }
+}
+
+fn project_mapped_curve3(curve: &MappedCurve, p: Point3<f64>) -> Option<f64> {
+    match curve {
+        MappedCurve::Line(line, _) => Some((p - line.origin()).dot(&line.derivative())),
+        MappedCurve::Circle(circle) => {
+            let v = p - circle.center();
+            Some(
+                ocad_math::deterministic::atan2(v.dot(&circle.y_dir()), v.dot(&circle.x_dir()))
+                    .rem_euclid(std::f64::consts::TAU),
+            )
+        }
+        MappedCurve::Ellipse(ellipse) => {
+            ocad_geom::project::curve_closest_point(ellipse, (0.0, std::f64::consts::TAU), p)
+                .ok()
+                .map(|(t, _)| t)
+        }
+        MappedCurve::Spline(spline) => {
+            ocad_geom::project::curve_closest_point(spline, spline.domain(), p)
+                .ok()
+                .map(|(t, _)| t)
+        }
+        MappedCurve::Trimmed { basis, u1, u2, .. } => {
+            let lo = u1.min(*u2);
+            let hi = u1.max(*u2);
+            project_mapped_curve3(basis, p).map(|t| t.clamp(lo, hi))
+        }
+    }
+}
+
+fn project_curve2(curve: &Curve2, p: nalgebra::Point2<f64>) -> Option<f64> {
+    match curve {
+        Curve2::Line(line) => Some((p - line.origin()).dot(&line.derivative())),
+        Curve2::Circle(circle) => {
+            let v = p - circle.center();
+            Some(
+                ocad_math::deterministic::atan2(v.dot(&circle.y_dir()), v.dot(&circle.x_dir()))
+                    .rem_euclid(std::f64::consts::TAU),
+            )
+        }
+        Curve2::Ellipse(ellipse) => minimize_2d_parameter(0.0, std::f64::consts::TAU, |u| {
+            let q = ellipse.point(u);
+            (q - p).norm_squared()
+        }),
+        Curve2::Spline(spline) => {
+            let (t0, t1) = spline.domain();
+            minimize_2d_parameter(t0, t1, |u| {
+                spline
+                    .point(u)
+                    .map(|q| (nalgebra::Point2::new(q.x, q.y) - p).norm_squared())
+                    .unwrap_or(f64::INFINITY)
+            })
+        }
+        Curve2::Trimmed(trimmed) => {
+            let lo = trimmed.u1.min(trimmed.u2);
+            let hi = trimmed.u1.max(trimmed.u2);
+            project_curve2(&trimmed.basis, p).map(|t| t.clamp(lo, hi))
+        }
+        Curve2::Parabola(_) | Curve2::Hyperbola(_) | Curve2::Offset(_) => None,
+    }
+}
+
+fn minimize_2d_parameter(lo: f64, hi: f64, cost: impl Fn(f64) -> f64) -> Option<f64> {
+    if hi <= lo || !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    const SAMPLES: usize = 128;
+    let mut best_t = lo;
+    let mut best_c = f64::INFINITY;
+    let mut best_i = 0usize;
+    let mut values = Vec::with_capacity(SAMPLES + 1);
+    for i in 0..=SAMPLES {
+        let t = lo + (hi - lo) * i as f64 / SAMPLES as f64;
+        values.push(t);
+        let c = cost(t);
+        if c < best_c {
+            best_c = c;
+            best_i = i;
+            best_t = t;
+        }
+    }
+    let mut a = if best_i == 0 { lo } else { values[best_i - 1] };
+    let mut b = if best_i == SAMPLES {
+        hi
+    } else {
+        values[best_i + 1]
+    };
+    let phi = (5.0_f64.sqrt() - 1.0) / 2.0;
+    let mut c = b - phi * (b - a);
+    let mut d = a + phi * (b - a);
+    let mut fc = cost(c);
+    let mut fd = cost(d);
+    for _ in 0..50 {
+        if (b - a).abs() <= 1e-13 * (hi - lo).max(1.0) {
+            break;
+        }
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - phi * (b - a);
+            fc = cost(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + phi * (b - a);
+            fd = cost(d);
+        }
+    }
+    let t = 0.5 * (a + b);
+    Some(if cost(t) <= best_c { t } else { best_t })
+}
+
 /// Recognized geometry forms this slice does not convert (counted, not
 /// mapped): other B-spline variants, other conics, swept-surface subtypes,
 /// replicas, offsets, and trimmed curves.
@@ -1686,7 +2035,6 @@ fn is_unsupported_geometry(groups: &[&str]) -> bool {
         || has("bezier_surface")
         || has("hyperbola")
         || has("parabola")
-        || has("trimmed_curve")
         || has("composite_curve")
         || has("offset_curve_3d")
         || has("swept_surface")
@@ -3397,6 +3745,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 MappedCurve::Line(_, _) => line_curves += 1,
                 MappedCurve::Circle(_) => circle_curves += 1,
                 MappedCurve::Ellipse(_) => {}
+                MappedCurve::Trimmed { .. } => {}
                 MappedCurve::Spline(c) => {
                     spline_curves += 1;
                     let (t0, t1) = c.domain();
@@ -3500,5 +3849,44 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         } else {
             panic!("expected an assembly root");
         }
+    }
+    #[test]
+    fn trimmed_curve_parameter_cartesian_and_two_d_forms_map() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(1.,0.,0.));\n\
+#3=VECTOR('',#2,2.);\n\
+#4=LINE('',#1,#3);\n\
+#5=TRIMMED_CURVE('',#4,(PARAMETER_VALUE(1.)),(PARAMETER_VALUE(4.)),.T.,.PARAMETER.);\n\
+#6=CARTESIAN_POINT('',(3.,0.,0.));\n\
+#7=CARTESIAN_POINT('',(7.,0.,0.));\n\
+#8=TRIMMED_CURVE('',#4,(#6),(#7),.T.,.CARTESIAN.);\n\
+#9=CARTESIAN_POINT('',(0.,0.));\n\
+#10=DIRECTION('',(1.,0.));\n\
+#11=VECTOR('',#10,2.);\n\
+#12=LINE('',#9,#11);\n\
+#13=TRIMMED_CURVE('',#12,(PARAMETER_VALUE(0.5)),(PARAMETER_VALUE(2.)),.T.,.PARAMETER.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let Some(MappedCurve::Trimmed {
+            basis,
+            u1,
+            u2,
+            sense,
+        }) = file.model.curve(5)
+        else {
+            panic!("parameter trimmed curve did not map");
+        };
+        assert!(matches!(basis.as_ref(), MappedCurve::Line(_, m) if (*m - 2.0).abs() < 1e-12));
+        assert!((*u1 - 2.0).abs() < 1e-12 && (*u2 - 8.0).abs() < 1e-12 && *sense);
+        let Some(MappedCurve::Trimmed { u1: c1, u2: c2, .. }) = file.model.curve(8) else {
+            panic!("cartesian trimmed curve did not map");
+        };
+        assert!((*c1 - 3.0).abs() < 1e-12 && (*c2 - 7.0).abs() < 1e-12);
+        let Some(Curve2::Trimmed(trim2)) = file.model.curve2d(13) else {
+            panic!("2D trimmed curve did not map");
+        };
+        assert!((trim2.u1 - 1.0).abs() < 1e-12 && (trim2.u2 - 4.0).abs() < 1e-12);
     }
 }

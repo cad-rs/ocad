@@ -210,6 +210,24 @@ impl BodyBuilder {
         Ok(self.body.add_face(loops, surface, sense, tolerances.linear))
     }
 
+    /// Attaches a parameter-space curve to one edge of a face (M-03).
+    pub fn add_face_pcurve(
+        &mut self,
+        face: FaceId,
+        edge: EdgeId,
+        curve: ocad_geom::Curve2,
+        range: (f64, f64),
+    ) -> Result<(), BuildError> {
+        if (face.0 as usize) >= self.body.topo().len_faces()
+            || (edge.0 as usize) >= self.body.topo().len_edges()
+        {
+            return Err(BuildError::MissingPrerequisite);
+        }
+        self.body
+            .add_face_pcurve(face, ocad_brep::Pcurve { edge, curve, range })
+            .map_err(|_| BuildError::MissingPrerequisite)
+    }
+
     /// Adds a shell over already-added faces.
     pub fn add_shell(
         &mut self,
@@ -531,12 +549,22 @@ pub fn transformed_body(body: &Body, t: &ocad_math::Rigid3) -> Body {
         let Ok(geometry) = body.face(face) else {
             continue;
         };
-        out.add_face(
+        let face_id = out.add_face(
             loops,
             geometry.surface.transformed(t),
             geometry.sense,
             geometry.tolerance,
         );
+        for pcurve in &geometry.pcurves {
+            let _ = out.add_face_pcurve(
+                face_id,
+                ocad_brep::Pcurve {
+                    edge: pcurve.edge,
+                    curve: pcurve.curve.clone(),
+                    range: pcurve.range,
+                },
+            );
+        }
     }
     for i in 0..topo.len_shells() {
         let shell = ShellId(i as u32);

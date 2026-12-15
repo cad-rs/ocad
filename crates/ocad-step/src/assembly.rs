@@ -660,6 +660,22 @@ fn mapped_curve_samples(curve: &MappedCurve) -> Vec<Point3<f64>> {
                 .filter_map(|t| spline.point(t).ok())
                 .collect()
         }
+        MappedCurve::Trimmed {
+            basis,
+            u1,
+            u2,
+            sense,
+        } => {
+            let mid = 0.5 * (u1 + u2);
+            let mut pts: Vec<Point3<f64>> = [*u1, mid, *u2]
+                .into_iter()
+                .filter_map(|t| crate::geom::mapped_curve_point(basis, t))
+                .collect();
+            if !*sense {
+                pts.reverse();
+            }
+            pts
+        }
     }
 }
 

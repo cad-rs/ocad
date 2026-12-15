@@ -23,9 +23,11 @@
 use std::collections::BTreeMap;
 
 use nalgebra::Point3;
-use ocad_brep::{Body, Curve3, EdgeGeometry, ExtrusionSurface, RevolutionSurface, Surface};
+use ocad_brep::{
+    Body, Curve3, EdgeGeometry, ExtrusionSurface, RevolutionSurface, Surface, TrimmedCurve3,
+};
 use ocad_build::{BodyBuilder, transformed_body};
-use ocad_geom::BSplineCurve;
+use ocad_geom::{BSplineCurve, Curve2};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, VertexId};
 
@@ -262,6 +264,35 @@ fn assemble_edge(
                 (Curve3::Spline(s.clone()), (t0, t1), sv, ev)
             }
         }
+        Some(MappedCurve::Trimmed {
+            basis,
+            u1,
+            u2,
+            sense,
+        }) => {
+            let (mut t0, mut t1) = match (
+                project_mapped_curve(basis, p0),
+                project_mapped_curve(basis, p1),
+            ) {
+                (Some(a), Some(b)) => (a, b),
+                _ => return Err(BrepError::Unmapped("edge curve")),
+            };
+            let mut sv = forward_start;
+            let mut ev = forward_end;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+                std::mem::swap(&mut sv, &mut ev);
+            }
+            let basis_curve =
+                mapped_curve_to_curve3(basis).ok_or(BrepError::Unmapped("edge curve"))?;
+            let curve = Curve3::Trimmed(Box::new(TrimmedCurve3 {
+                basis: basis_curve,
+                u1: *u1,
+                u2: *u2,
+                sense: *sense,
+            }));
+            (curve, (t0, t1), sv, ev)
+        }
         None => return Err(BrepError::Unmapped("edge curve")),
     };
     let start_point = vertex_position(file, start_vertex)?;
@@ -319,7 +350,97 @@ fn mapped_curve_to_curve3(curve: &MappedCurve) -> Option<Curve3> {
         MappedCurve::Circle(circle) => Some(Curve3::Circle(circle.clone())),
         MappedCurve::Ellipse(ellipse) => Some(Curve3::Ellipse(ellipse.clone())),
         MappedCurve::Spline(spline) => Some(Curve3::Spline(spline.clone())),
+        MappedCurve::Trimmed {
+            basis,
+            u1,
+            u2,
+            sense,
+        } => Some(Curve3::Trimmed(Box::new(TrimmedCurve3 {
+            basis: mapped_curve_to_curve3(basis)?,
+            u1: *u1,
+            u2: *u2,
+            sense: *sense,
+        }))),
     }
+}
+
+/// Internal parameter of the closest point of `p` on a mapped curve.
+fn project_mapped_curve(curve: &MappedCurve, p: Point3<f64>) -> Option<f64> {
+    match curve {
+        MappedCurve::Line(line, _) => Some((p - line.origin()).dot(&line.derivative())),
+        MappedCurve::Circle(circle) => {
+            let v = p - circle.center();
+            Some(
+                ocad_math::deterministic::atan2(v.dot(&circle.y_dir()), v.dot(&circle.x_dir()))
+                    .rem_euclid(std::f64::consts::TAU),
+            )
+        }
+        MappedCurve::Ellipse(ellipse) => {
+            ocad_geom::project::curve_closest_point(ellipse, (0.0, std::f64::consts::TAU), p)
+                .ok()
+                .map(|(t, _)| t)
+        }
+        MappedCurve::Spline(spline) => {
+            ocad_geom::project::curve_closest_point(spline, spline.domain(), p)
+                .ok()
+                .map(|(t, _)| t)
+        }
+        MappedCurve::Trimmed { basis, u1, u2, .. } => {
+            let lo = u1.min(*u2);
+            let hi = u1.max(*u2);
+            project_mapped_curve(basis, p).map(|t| t.clamp(lo, hi))
+        }
+    }
+}
+
+/// Parameter-space curves of one STEP edge on `face_surface`, following the
+/// edge curve's surface-curve association chain. Multiple pcurves on the same
+/// surface (seams) are returned in file order.
+fn pcurves_for_edge(file: &MappedFile, face_surface: u64, edge_curve_id: u64) -> Vec<Curve2> {
+    let Some(edge_curve) = file.edge_curves.iter().find(|e| e.id == edge_curve_id) else {
+        return Vec::new();
+    };
+    let curve_entity = edge_curve.curve;
+    let mut pcurve_ids: Vec<u64> = Vec::new();
+    if let Some(surface_curve) = file.surface_curves.iter().find(|sc| sc.id == curve_entity) {
+        for associated in &surface_curve.associated {
+            if file
+                .pcurves
+                .iter()
+                .any(|p| p.id == *associated && p.basis_surface == face_surface)
+            {
+                pcurve_ids.push(*associated);
+            }
+        }
+    }
+    if file
+        .pcurves
+        .iter()
+        .any(|p| p.id == curve_entity && p.basis_surface == face_surface)
+    {
+        pcurve_ids.push(curve_entity);
+    }
+    let mut out = Vec::new();
+    for id in pcurve_ids {
+        let Some(record) = file.pcurves.iter().find(|p| p.id == id) else {
+            continue;
+        };
+        let Some(rep) = file
+            .definitional_representations
+            .iter()
+            .find(|r| r.id == record.representation)
+        else {
+            continue;
+        };
+        let Some(item) = rep.items.first() else {
+            continue;
+        };
+        let Some(curve) = file.model.curve2d(*item) else {
+            continue;
+        };
+        out.push(curve.clone());
+    }
+    out
 }
 
 /// A shell reference resolved through any oriented-shell wrappers.
@@ -647,12 +768,45 @@ fn build_shells_body(
                     reason: format!("face {}: {e}", face.id),
                 }
             })?;
-        oriented
+        let final_face = oriented
             .add_face(built_geometry.surface, built_geometry.sense, loops, t)
             .map_err(|e| BrepError::Rejected {
                 entity: "face",
                 reason: e.to_string(),
             })?;
+        let mut seen_pcurve_edges: Vec<u64> = Vec::new();
+        for bound_id in &face.bounds {
+            let Some(bound) = file.bounds.iter().find(|b| b.id == *bound_id) else {
+                continue;
+            };
+            let Some(loop_record) = file.loops.iter().find(|l| l.id == bound.bound) else {
+                continue;
+            };
+            for oriented_id in &loop_record.edges {
+                let Some(oriented_edge) = file.oriented_edges.iter().find(|x| x.id == *oriented_id)
+                else {
+                    continue;
+                };
+                if seen_pcurve_edges.contains(&oriented_edge.element) {
+                    continue;
+                }
+                seen_pcurve_edges.push(oriented_edge.element);
+                let Some(edge_id) = edge_map.get(&oriented_edge.element).copied() else {
+                    continue;
+                };
+                let Ok(edge_geometry) = built.edge(edge_id) else {
+                    continue;
+                };
+                for curve2 in pcurves_for_edge(file, face.surface, oriented_edge.element) {
+                    oriented
+                        .add_face_pcurve(final_face, edge_id, curve2, edge_geometry.range)
+                        .map_err(|e| BrepError::Rejected {
+                            entity: "pcurve",
+                            reason: e.to_string(),
+                        })?;
+                }
+            }
+        }
     }
     let mut shell_ids = Vec::with_capacity(shells.len());
     for (spec, face_ids_in_shell) in shells.iter().zip(&shell_face_ids) {
@@ -1135,5 +1289,74 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert!((assembled.range.0 - 1.0 / 6.0).abs() < 1e-5);
         assert!((assembled.range.1 - 5.0 / 6.0).abs() < 1e-5);
         assert!(assembled.gap < 1e-9);
+    }
+    #[test]
+    fn pcurve_attaches_to_its_face_edge_and_maps_parameters() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#3=CARTESIAN_POINT('',(1.,1.,0.));\n\
+#4=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#5=VERTEX_POINT('',#1);\n\
+#6=VERTEX_POINT('',#2);\n\
+#7=VERTEX_POINT('',#3);\n\
+#8=VERTEX_POINT('',#4);\n\
+#9=DIRECTION('',(0.,0.,1.));\n\
+#10=DIRECTION('',(1.,0.,0.));\n\
+#11=DIRECTION('',(0.,1.,0.));\n\
+#12=DIRECTION('',(-1.,0.,0.));\n\
+#13=DIRECTION('',(0.,-1.,0.));\n\
+#14=VECTOR('',#10,1.);\n\
+#15=VECTOR('',#11,1.);\n\
+#16=VECTOR('',#12,1.);\n\
+#17=VECTOR('',#13,1.);\n\
+#18=LINE('',#1,#14);\n\
+#19=LINE('',#2,#15);\n\
+#20=LINE('',#3,#16);\n\
+#21=LINE('',#4,#17);\n\
+#22=EDGE_CURVE('',#5,#6,#18,.T.);\n\
+#23=EDGE_CURVE('',#6,#7,#19,.T.);\n\
+#24=EDGE_CURVE('',#7,#8,#20,.T.);\n\
+#25=EDGE_CURVE('',#8,#5,#21,.T.);\n\
+#26=ORIENTED_EDGE('',*,*,#22,.T.);\n\
+#27=ORIENTED_EDGE('',*,*,#23,.T.);\n\
+#28=ORIENTED_EDGE('',*,*,#24,.T.);\n\
+#29=ORIENTED_EDGE('',*,*,#25,.T.);\n\
+#30=EDGE_LOOP('',(#26,#27,#28,#29));\n\
+#31=FACE_OUTER_BOUND('',#30,.T.);\n\
+#32=AXIS2_PLACEMENT_3D('',#1,#9,#10);\n\
+#33=PLANE('',#32);\n\
+#34=ADVANCED_FACE('',(#31),#33,.T.);\n\
+#35=CLOSED_SHELL('',(#34));\n\
+#36=MANIFOLD_SOLID_BREP('',#35);\n\
+#40=CARTESIAN_POINT('',(0.,0.));\n\
+#41=DIRECTION('',(1.,0.));\n\
+#42=VECTOR('',#41,1.);\n\
+#43=LINE('',#40,#42);\n\
+#44=DEFINITIONAL_REPRESENTATION('',(#43),$);\n\
+#45=PCURVE('',#33,#44);\n\
+#46=SURFACE_CURVE('',#18,(#45),.PCURVE_S1.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        // Rebuild the edge 22 geometry as a SURFACE_CURVE alias by adding a
+        // duplicate edge entity that references #46.
+        let mut amended = text.replace(
+            "#22=EDGE_CURVE('',#5,#6,#18,.T.);",
+            "#47=SURFACE_CURVE('',#18,(#45),.PCURVE_S1.);\n#22=EDGE_CURVE('',#5,#6,#47,.T.);",
+        );
+        let _ = file;
+        amended = amended.replace("#46=SURFACE_CURVE('',#18,(#45),.PCURVE_S1.);\n", "");
+        let file = parse_text(&amended);
+        let body = solid_body(&file, 36, &Tolerances::spike()).unwrap();
+        let face = FaceId(0);
+        let edge = ocad_topo::EdgeId(0);
+        assert_eq!(body.face_pcurves(face, edge).count(), 1);
+        let uv = body.edge_parameter_to_uv(face, edge, 0.25).unwrap();
+        assert!((uv.x - 0.25).abs() < 1e-12 && uv.y.abs() < 1e-12);
+        let mesh =
+            ocad_tess::tessellate_body(&body, &ocad_tess::TessellationParams::new(0.05, 0.5))
+                .unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        assert_eq!(mesh.faces[0].count, 2);
     }
 }

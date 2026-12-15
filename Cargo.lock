@@ -390,6 +390,7 @@ dependencies = [
  "ocad-build",
  "ocad-geom",
  "ocad-math",
+ "ocad-tess",
  "ocad-topo",
  "ocad-topoalgo",
  "thiserror",

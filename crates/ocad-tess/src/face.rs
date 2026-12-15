@@ -495,11 +495,27 @@ pub(crate) fn mesh_face(
             has_edge = true;
             let n = samples.parameters.len();
             let forward = use_.sense.is_forward();
+            let mut pcurves = body.face_pcurves(face, use_.edge);
+            let pcurve = match pcurves.next() {
+                Some(first) if pcurves.next().is_none() => Some(first),
+                _ => None,
+            };
             for step in 0..n {
                 let idx = if forward { step } else { n - 1 - step };
                 let gid = samples.gids[idx];
                 let pos = *pool.points.get(gid as usize).ok_or(TessError::Missing)?;
-                let mut uv_raw = eval.project(pos, prev_uv.map(|u| (u.x, u.y)))?;
+                let pcurve_uv = pcurve.map(|pc| {
+                    let t = samples.parameters[idx];
+                    let lo = pc.range.0.min(pc.range.1);
+                    let hi = pc.range.0.max(pc.range.1);
+                    let tt = if hi > lo { t.clamp(lo, hi) } else { t };
+                    let q = pc.curve.point(tt);
+                    (q.x, q.y)
+                });
+                let mut uv_raw = match pcurve_uv {
+                    Some((u, v)) if u.is_finite() && v.is_finite() => (u, v),
+                    _ => eval.project(pos, prev_uv.map(|u| (u.x, u.y)))?,
+                };
                 if let Some(prev) = prev_uv {
                     uv_raw.0 = unwrap_axis(uv_raw.0, prev.x, u_period);
                     uv_raw.1 = unwrap_axis(uv_raw.1, prev.y, v_period);

@@ -11,8 +11,10 @@
 //! Kernel crate: pure computation (chapter 6, rule 4). Bodies are immutable
 //! values (rule 13): operations build and return new ones.
 
-use nalgebra::Point3;
-use ocad_geom::{BSplineCurve, BSplineSurface, Circle3, CurveKind, GeomError, Line3, ParamCurve3};
+use nalgebra::{Point2, Point3};
+use ocad_geom::{
+    BSplineCurve, BSplineSurface, Circle3, Curve2, CurveKind, GeomError, Line3, ParamCurve3,
+};
 use ocad_topo::{EdgeId, FaceId, ShellId, SolidId, Topology, VertexId};
 
 /// The curve carried by one edge, in its own parametrization: [`Line3`] by
@@ -662,6 +664,20 @@ pub struct EdgeGeometry {
     pub degenerated: bool,
 }
 
+/// A face-edge parameter-space curve (pcurve): the edge's two-dimensional
+/// image on one face's surface parameterization. `range` is the curve's valid
+/// parameter window; it normally matches the edge's range in the same
+/// parameterization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pcurve {
+    /// The edge this 2D curve belongs to.
+    pub edge: EdgeId,
+    /// Parameter-space curve.
+    pub curve: Curve2,
+    /// Valid parameter range on `curve` (`(start, end)`).
+    pub range: (f64, f64),
+}
+
 /// Geometry bound to one face.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FaceGeometry {
@@ -677,6 +693,8 @@ pub struct FaceGeometry {
     /// a trimmed surface carrier (`(u1, u2, v1, v2)`); `None` for faces
     /// whose domain comes from their loops.
     pub window: Option<(f64, f64, f64, f64)>,
+    /// Per-edge parameter-space curves attached to this face.
+    pub pcurves: Vec<Pcurve>,
 }
 
 /// One solid body: topology plus geometry.
@@ -854,8 +872,51 @@ impl Body {
             sense,
             tolerance,
             window: None,
+            pcurves: Vec::new(),
         });
         id
+    }
+
+    /// Attaches a parameter-space curve to one edge of `face`.
+    pub fn add_face_pcurve(&mut self, face: FaceId, pcurve: Pcurve) -> Result<(), BodyError> {
+        let entry = self
+            .faces
+            .get_mut(face.0 as usize)
+            .ok_or(BodyError::Missing)?;
+        let edge_ok = (pcurve.edge.0 as usize) < self.edges.len();
+        if !edge_ok {
+            return Err(BodyError::Missing);
+        }
+        entry.pcurves.push(pcurve);
+        Ok(())
+    }
+
+    /// The parameter-space curve of `edge` on `face`, preferring the first
+    /// attached pcurve.
+    pub fn face_pcurve(&self, face: FaceId, edge: EdgeId) -> Option<&Pcurve> {
+        self.faces
+            .get(face.0 as usize)?
+            .pcurves
+            .iter()
+            .find(|p| p.edge == edge)
+    }
+
+    /// All parameter-space curves of `edge` on `face`.
+    pub fn face_pcurves(&self, face: FaceId, edge: EdgeId) -> impl Iterator<Item = &Pcurve> {
+        self.faces
+            .get(face.0 as usize)
+            .into_iter()
+            .flat_map(move |f| f.pcurves.iter().filter(move |p| p.edge == edge))
+    }
+
+    /// Maps an edge parameter to the face's parameter space through the
+    /// attached pcurve, when one exists (M-03).
+    pub fn edge_parameter_to_uv(&self, face: FaceId, edge: EdgeId, t: f64) -> Option<Point2<f64>> {
+        let pcurve = self.face_pcurve(face, edge)?;
+        let lo = pcurve.range.0.min(pcurve.range.1);
+        let hi = pcurve.range.0.max(pcurve.range.1);
+        let tt = if hi > lo { t.clamp(lo, hi) } else { t };
+        Some(pcurve.curve.point(tt))
     }
 
     /// Sets the rectangular UV restriction carried beside a face.
