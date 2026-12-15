@@ -181,6 +181,19 @@ fn validate(params: &TessellationParams) -> Result<(), TessError> {
 }
 
 const SMOOTH_NORMAL_TOLERANCE: f64 = 1e-6;
+const MAX_SHARED_REFINEMENT_PASSES: usize = 8;
+
+fn outward_normal_at(body: &Body, face: FaceId, p: Point3<f64>) -> Option<Vector3<f64>> {
+    let geometry = body.face(face).ok()?;
+    let eval = SurfaceEval::new(&geometry.surface);
+    let (u, v) = eval.project(p, None).ok()?;
+    let n = body.face_outward_normal(face, eval.normal(u, v).ok()?);
+    let norm = n.norm();
+    if !(n.x.is_finite() && n.y.is_finite() && n.z.is_finite()) || norm <= 1e-14 {
+        return None;
+    }
+    Some(n / norm)
+}
 
 fn classify_edge(body: &Body, edge_id: EdgeId, uses: &[FaceId]) -> EdgeClass {
     let Ok(geometry) = body.edge(edge_id) else {
@@ -210,31 +223,44 @@ fn classify_edge(body: &Body, edge_id: EdgeId, uses: &[FaceId]) -> EdgeClass {
         let Ok(p) = geometry.curve.point(t) else {
             return EdgeClass::Sharp;
         };
-        let mut normals = [Vector3::zeros(); 2];
-        for (slot, &face) in distinct.iter().enumerate() {
-            let Ok(face_geometry) = body.face(face) else {
-                return EdgeClass::Sharp;
-            };
-            let eval = SurfaceEval::new(&face_geometry.surface);
-            let Ok((u, v)) = eval.project(p, None) else {
-                return EdgeClass::Sharp;
-            };
-            let Ok(n) = eval.normal(u, v) else {
-                return EdgeClass::Sharp;
-            };
-            let n = body.face_outward_normal(face, n);
-            if !(n.x.is_finite() && n.y.is_finite() && n.z.is_finite()) || n.norm() <= 1e-14 {
-                return EdgeClass::Sharp;
-            }
-            normals[slot] = n.normalize();
-        }
-        let cross = normals[0].cross(&normals[1]).norm();
-        let dot = normals[0].dot(&normals[1]);
-        if cross > SMOOTH_NORMAL_TOLERANCE || dot <= 0.0 {
+        let Some(n0) = outward_normal_at(body, distinct[0], p) else {
+            return EdgeClass::Sharp;
+        };
+        let Some(n1) = outward_normal_at(body, distinct[1], p) else {
+            return EdgeClass::Sharp;
+        };
+        if n0.cross(&n1).norm() > SMOOTH_NORMAL_TOLERANCE || n0.dot(&n1) <= 0.0 {
             return EdgeClass::Sharp;
         }
     }
     EdgeClass::Smooth
+}
+
+fn same_edge_parameter(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-12 * (1.0 + a.abs() + b.abs())
+}
+
+fn merge_refinements(
+    edge_parameters: &mut [Vec<f64>],
+    requested: impl IntoIterator<Item = (usize, f64)>,
+) -> bool {
+    let mut added = false;
+    for (edge, t) in requested {
+        let Some(ts) = edge_parameters.get_mut(edge) else {
+            continue;
+        };
+        if ts.len() < 2 || ts.iter().any(|&x| same_edge_parameter(x, t)) {
+            continue;
+        }
+        ts.push(t);
+        added = true;
+    }
+    if added {
+        for ts in edge_parameters {
+            ts.sort_by(f64::total_cmp);
+        }
+    }
+    added
 }
 
 /// Tessellates every face and edge of `body`.
@@ -246,8 +272,9 @@ pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyM
     let edge_count = body.topo().len_edges();
     let mut edge_parameters: Vec<Vec<f64>> = Vec::with_capacity(edge_count);
     for i in 0..edge_count {
-        let edge_id = EdgeId(i as u32);
-        let geometry = body.edge(edge_id).map_err(|_| TessError::Missing)?;
+        let geometry = body
+            .edge(EdgeId(i as u32))
+            .map_err(|_| TessError::Missing)?;
         if geometry.degenerated {
             edge_parameters.push(Vec::new());
         } else {
@@ -258,27 +285,12 @@ pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyM
             )?);
         }
     }
-    for _ in 0..8 {
+    // Uncross may subdivide a shared edge; write those samples back into the
+    // shared edge table and remesh until every face agrees on the boundary.
+    for _ in 0..MAX_SHARED_REFINEMENT_PASSES {
         let (mesh, requested) = tessellate_pass(body, params, &edge_parameters)?;
-        let mut added = false;
-        for (edge, t) in requested {
-            let Some(ts) = edge_parameters.get_mut(edge) else {
-                continue;
-            };
-            if ts.is_empty() {
-                continue;
-            }
-            let close = |x: f64| (x - t).abs() <= 1e-12 * (1.0 + x.abs() + t.abs());
-            if !ts.iter().any(|&x| close(x)) {
-                ts.push(t);
-                added = true;
-            }
-        }
-        if !added {
+        if !merge_refinements(&mut edge_parameters, requested) {
             return Ok(mesh);
-        }
-        for ts in &mut edge_parameters {
-            ts.sort_by(f64::total_cmp);
         }
     }
     let (mesh, _) = tessellate_pass(body, params, &edge_parameters)?;
@@ -396,11 +408,9 @@ fn tessellate_pass(
                     let Some(ts) = edge_samples.get(edge as usize) else {
                         continue;
                     };
-                    let known = ts
-                        .parameters
-                        .iter()
-                        .any(|&x| (x - t).abs() <= 1e-12 * (1.0 + x.abs() + t.abs()));
-                    if !known && ts.parameters.len() >= 2 {
+                    if ts.parameters.len() >= 2
+                        && !ts.parameters.iter().any(|&x| same_edge_parameter(x, t))
+                    {
                         requested.push((edge as usize, t));
                     }
                 }
@@ -408,46 +418,27 @@ fn tessellate_pass(
                 let eval = SurfaceEval::new(&geometry.surface);
                 let sense = geometry.sense;
                 for tri in result.triangles {
-                    let Some(n0) = result.nodes.get(tri[0] as usize) else {
-                        continue;
-                    };
-                    let Some(n1) = result.nodes.get(tri[1] as usize) else {
-                        continue;
-                    };
-                    let Some(n2) = result.nodes.get(tri[2] as usize) else {
+                    let (Some(n0), Some(n1), Some(n2)) = (
+                        result.nodes.get(tri[0] as usize),
+                        result.nodes.get(tri[1] as usize),
+                        result.nodes.get(tri[2] as usize),
+                    ) else {
                         continue;
                     };
                     let geom = (n1.pos - n0.pos).cross(&(n2.pos - n0.pos));
-                    let geom_n = {
-                        let len = geom.norm();
-                        if len > 1e-30 {
-                            geom / len
-                        } else {
-                            Vector3::new(0.0, 0.0, 1.0)
-                        }
+                    let len = geom.norm();
+                    let geom_n = if len > 1e-30 {
+                        geom / len
+                    } else {
+                        Vector3::new(0.0, 0.0, 1.0)
                     };
                     let mut corner = [[0.0f64; 3]; 3];
                     for (slot, node) in [n0, n1, n2].iter().enumerate() {
                         let n = match node.normal {
-                            Some(n) => {
-                                if sense {
-                                    n
-                                } else {
-                                    -n
-                                }
-                            }
-                            None => match eval.normal(node.uv.x, node.uv.y) {
-                                Ok(n) => {
-                                    if sense {
-                                        n
-                                    } else {
-                                        -n
-                                    }
-                                }
-                                Err(_) => geom_n,
-                            },
+                            Some(n) => n,
+                            None => eval.normal(node.uv.x, node.uv.y).unwrap_or(geom_n),
                         };
-                        corner[slot] = to_array(Point3::from(n));
+                        corner[slot] = to_array(Point3::from(if sense { n } else { -n }));
                     }
                     mesh.triangles.push([n0.gid, n1.gid, n2.gid]);
                     mesh.normals.push(corner);

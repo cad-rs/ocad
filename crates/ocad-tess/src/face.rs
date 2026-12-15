@@ -689,13 +689,13 @@ pub(crate) fn mesh_face(
         };
         boundaries.push(Boundary { nodes: boundary });
     }
-    let mut uncrossed: Vec<Boundary> = Vec::new();
+    let mut loops: Vec<Vec<FaceNode>> = boundaries.into_iter().map(|b| b.nodes).collect();
     {
-        let mut work: Vec<Vec<FaceNode>> = boundaries.into_iter().map(|b| b.nodes).collect();
+        let mut work = std::mem::take(&mut loops);
         let mut splits_left = 64usize;
         while let Some(mut loop_nodes) = work.pop() {
             match uncross_loop(body, &eval, &mut loop_nodes, pool)? {
-                UncrossOutcome::Clean(nodes) => uncrossed.push(Boundary { nodes }),
+                UncrossOutcome::Clean(nodes) => loops.push(nodes),
                 UncrossOutcome::Split(a, b) => {
                     if splits_left == 0 {
                         return Err(TessError::Triangulation);
@@ -707,12 +707,8 @@ pub(crate) fn mesh_face(
             }
         }
     }
-    let mut boundaries: Vec<Boundary> = uncrossed;
-    {
-        let mut loops: Vec<Vec<FaceNode>> = boundaries.into_iter().map(|b| b.nodes).collect();
-        orient_regular_loops(&mut loops);
-        boundaries = loops.into_iter().map(|nodes| Boundary { nodes }).collect();
-    }
+    orient_regular_loops(&mut loops);
+    let boundaries: Vec<Boundary> = loops.into_iter().map(|nodes| Boundary { nodes }).collect();
     // Parameter-space scale for the constrained triangulation.
     let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
     let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -984,6 +980,8 @@ fn uncross_loop(
                 if e0 == e1 && (t0 - t1).abs() > 1e-14 {
                     let tm = 0.5 * (t0 + t1);
                     let geometry = body.edge(EdgeId(e0)).map_err(|_| TessError::Missing)?;
+                    // Halving cannot part a chord already within the edge
+                    // tolerance; stop there instead of chasing a self-touch.
                     let within = geometry.tolerance.max(1e-7);
                     if (node.pos - next.pos).norm() <= within {
                         continue;

@@ -9,6 +9,8 @@
 use nalgebra::Point3;
 use serde::Deserialize;
 
+use crate::mesh_metrics::point_segment_distance2;
+
 const SAG: f64 = 0.0005;
 const LONGEST: f64 = 1.0;
 const SAMPLE_AROUND: usize = 256;
@@ -117,13 +119,12 @@ impl Cap {
         };
         let mut y_bins = vec![Vec::new(); n_bins];
         if n_bins > 0 {
+            let bin_of = |y: f64| {
+                (((y - lo[1]) / bin_h).floor() as isize).clamp(0, n_bins as isize - 1) as usize
+            };
             for (k, &(a, b)) in segments.iter().enumerate() {
-                let y0 = a[1].min(b[1]);
-                let y1 = a[1].max(b[1]);
-                let j0 = (((y0 - lo[1]) / bin_h).floor() as isize).clamp(0, n_bins as isize - 1)
-                    as usize;
-                let j1 = (((y1 - lo[1]) / bin_h).floor() as isize).clamp(0, n_bins as isize - 1)
-                    as usize;
+                let j0 = bin_of(a[1].min(b[1]));
+                let j1 = bin_of(a[1].max(b[1]));
                 for bin in &mut y_bins[j0..=j1] {
                     bin.push(k);
                 }
@@ -346,19 +347,6 @@ fn box_distance2(q: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> f64 {
     dx * dx + dy * dy
 }
 
-fn point_segment_distance2(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
-    let dx = b[0] - a[0];
-    let dy = b[1] - a[1];
-    let len2 = dx * dx + dy * dy;
-    if len2 <= 1e-30 {
-        return ((p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2)).sqrt();
-    }
-    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
-    let x = a[0] + t * dx;
-    let y = a[1] + t * dy;
-    ((p[0] - x).powi(2) + (p[1] - y).powi(2)).sqrt()
-}
-
 /// A freeform part ready to measure: walls and floors as one fine triangle mesh,
 /// and flat caps.
 #[derive(Debug)]
@@ -380,20 +368,7 @@ impl<'de> Deserialize<'de> for Freeform {
 
 impl Freeform {
     fn build(f: FreeformFile) -> Result<Self, String> {
-        for (i, s) in f.surfaces.iter().enumerate() {
-            s.validate().map_err(|e| format!("surface {i}: {e}"))?;
-        }
-        for band in &f.bands {
-            if band.surface >= f.surfaces.len() {
-                return Err(format!("band surface {} out of range", band.surface));
-            }
-            if let Level::Graph(g) = band.from {
-                check_graph(&f, g)?;
-            }
-            if let Level::Graph(g) = band.to {
-                check_graph(&f, g)?;
-            }
-        }
+        f.validate()?;
         let mut grids = Vec::new();
         let mut walls: Vec<Vec<Vec<P3>>> = Vec::new();
         for band in &f.bands {
@@ -405,10 +380,6 @@ impl Freeform {
             walls.push(columns);
         }
         for floor in &f.floors {
-            if floor.within >= walls.len() {
-                return Err(format!("floor within band {} out of range", floor.within));
-            }
-            check_graph(&f, floor.graph)?;
             let rim = &walls[floor.within];
             let graph = &f.graphs[floor.graph];
             let center = [floor.center[0], floor.center[1]];
@@ -433,9 +404,7 @@ impl Freeform {
         for cap in &f.caps {
             let mut segments = Vec::new();
             for rim in &cap.rims {
-                let Some(wall) = walls.get(rim.band) else {
-                    return Err(format!("cap rim band {} out of range", rim.band));
-                };
+                let wall = &walls[rim.band];
                 let ring: Vec<[f64; 2]> = wall
                     .iter()
                     .map(|c| match rim.end {
@@ -496,6 +465,39 @@ fn check_graph(f: &FreeformFile, graph: usize) -> Result<(), String> {
 }
 
 impl FreeformFile {
+    fn validate(&self) -> Result<(), String> {
+        for (i, surface) in self.surfaces.iter().enumerate() {
+            surface
+                .validate()
+                .map_err(|e| format!("surface {i}: {e}"))?;
+        }
+        for band in &self.bands {
+            if band.surface >= self.surfaces.len() {
+                return Err(format!("band surface {} out of range", band.surface));
+            }
+            if let Level::Graph(g) = band.from {
+                check_graph(self, g)?;
+            }
+            if let Level::Graph(g) = band.to {
+                check_graph(self, g)?;
+            }
+        }
+        for floor in &self.floors {
+            if floor.within >= self.bands.len() {
+                return Err(format!("floor within band {} out of range", floor.within));
+            }
+            check_graph(self, floor.graph)?;
+        }
+        for cap in &self.caps {
+            for rim in &cap.rims {
+                if rim.band >= self.bands.len() {
+                    return Err(format!("cap rim band {} out of range", rim.band));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn column(&self, band: &Band, u: f64, rows: usize) -> Vec<P3> {
         let s = &self.surfaces[band.surface];
         let from = self.crossing(s, u, band.from);

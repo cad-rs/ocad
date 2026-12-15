@@ -20,7 +20,7 @@
 //! [`ocad_build::transformed_body`]; this module reads file coordinates
 //! only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Point2, Point3, Vector2, Vector4};
 use ocad_brep::{
@@ -396,49 +396,40 @@ fn project_mapped_curve(curve: &MappedCurve, p: Point3<f64>) -> Option<f64> {
 /// Parameter-space curves of one STEP edge on `face_surface`, following the
 /// edge curve's surface-curve association chain. Multiple pcurves on the same
 /// surface (seams) are returned in file order.
+fn pcurve_curve(file: &MappedFile, id: u64) -> Option<Curve2> {
+    let record = file.pcurves.iter().find(|p| p.id == id)?;
+    let rep = file
+        .definitional_representations
+        .iter()
+        .find(|r| r.id == record.representation)?;
+    let item = rep.items.first()?;
+    file.model.curve2d(*item).cloned()
+}
+
 fn pcurves_for_edge(file: &MappedFile, face_surface: u64, edge_curve_id: u64) -> Vec<Curve2> {
     let Some(edge_curve) = file.edge_curves.iter().find(|e| e.id == edge_curve_id) else {
         return Vec::new();
     };
     let curve_entity = edge_curve.curve;
-    let mut pcurve_ids: Vec<u64> = Vec::new();
+    let matches = |id: u64| {
+        file.pcurves
+            .iter()
+            .any(|p| p.id == id && p.basis_surface == face_surface)
+    };
+    let mut out = Vec::new();
     if let Some(surface_curve) = file.surface_curves.iter().find(|sc| sc.id == curve_entity) {
-        for associated in &surface_curve.associated {
-            if file
-                .pcurves
-                .iter()
-                .any(|p| p.id == *associated && p.basis_surface == face_surface)
-            {
-                pcurve_ids.push(*associated);
+        for &associated in &surface_curve.associated {
+            if matches(associated) {
+                if let Some(curve) = pcurve_curve(file, associated) {
+                    out.push(curve);
+                }
             }
         }
     }
-    if file
-        .pcurves
-        .iter()
-        .any(|p| p.id == curve_entity && p.basis_surface == face_surface)
-    {
-        pcurve_ids.push(curve_entity);
-    }
-    let mut out = Vec::new();
-    for id in pcurve_ids {
-        let Some(record) = file.pcurves.iter().find(|p| p.id == id) else {
-            continue;
-        };
-        let Some(rep) = file
-            .definitional_representations
-            .iter()
-            .find(|r| r.id == record.representation)
-        else {
-            continue;
-        };
-        let Some(item) = rep.items.first() else {
-            continue;
-        };
-        let Some(curve) = file.model.curve2d(*item) else {
-            continue;
-        };
-        out.push(curve.clone());
+    if matches(curve_entity) {
+        if let Some(curve) = pcurve_curve(file, curve_entity) {
+            out.push(curve);
+        }
     }
     out
 }
@@ -509,6 +500,8 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
             if !lo.is_finite() || !hi.is_finite() || hi <= lo {
                 return None;
             }
+            // A degree-1 span over the valid range keeps point(t) unchanged
+            // under a non-uniform axis scale.
             let p0 = scale_point2(line.point(lo), uf, vf);
             let p1 = scale_point2(line.point(hi), uf, vf);
             let controls = vec![
@@ -589,6 +582,99 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
         }
         Curve2::Parabola(_) | Curve2::Hyperbola(_) | Curve2::Offset(_) => Some(curve.clone()),
     }
+}
+
+fn attach_pcurve(
+    oriented: &mut BodyBuilder,
+    final_face: FaceId,
+    edge: EdgeId,
+    curve: Curve2,
+    range: (f64, f64),
+    sense: Option<Sense>,
+) -> Result<(), BrepError> {
+    oriented
+        .add_face_pcurve_with_sense(final_face, edge, curve, range, sense)
+        .map_err(|e| BrepError::Rejected {
+            entity: "pcurve",
+            reason: e.to_string(),
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_face_pcurves(
+    file: &MappedFile,
+    face_surface: u64,
+    built: &Body,
+    oriented: &mut BodyBuilder,
+    final_face: FaceId,
+    final_loops: &[Loop],
+    edge_element_of: &BTreeMap<EdgeId, u64>,
+) -> Result<(), BrepError> {
+    let factors = pcurve_unit_factors(file, face_surface);
+    let mut seen = BTreeSet::new();
+    let mut ambiguous = BTreeSet::new();
+    for lp in final_loops {
+        for use_ in &lp.uses {
+            let Some(&element) = edge_element_of.get(&use_.edge) else {
+                continue;
+            };
+            if !seen.insert((element, use_.sense.is_forward())) || ambiguous.contains(&element) {
+                continue;
+            }
+            let Ok(edge_geometry) = built.edge(use_.edge) else {
+                continue;
+            };
+            let range = edge_geometry.range;
+            let Some(curves) = pcurves_for_edge(file, face_surface, element)
+                .into_iter()
+                .map(|curve| scale_pcurve(&curve, factors.0, factors.1, range))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            match curves.len() {
+                0 => {}
+                1 => {
+                    let Some(curve) = curves.into_iter().next() else {
+                        continue;
+                    };
+                    attach_pcurve(oriented, final_face, use_.edge, curve, range, None)?;
+                }
+                2 => {
+                    if let Some(forward) = select_forward_seam(&curves[0], &curves[1], range) {
+                        let pick = if use_.sense.is_forward() {
+                            forward - 1
+                        } else {
+                            2 - forward
+                        };
+                        let Some(curve) = curves.into_iter().nth(pick) else {
+                            continue;
+                        };
+                        attach_pcurve(
+                            oriented,
+                            final_face,
+                            use_.edge,
+                            curve,
+                            range,
+                            Some(use_.sense),
+                        )?;
+                    } else {
+                        ambiguous.insert(element);
+                        for curve in curves {
+                            attach_pcurve(oriented, final_face, use_.edge, curve, range, None)?;
+                        }
+                    }
+                }
+                _ => {
+                    ambiguous.insert(element);
+                    for curve in curves {
+                        attach_pcurve(oriented, final_face, use_.edge, curve, range, None)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn seam_line(curve: &Curve2, range: (f64, f64)) -> Option<(Point2<f64>, Vector2<f64>)> {
@@ -982,107 +1068,15 @@ fn build_shells_body(
                 entity: "face",
                 reason: e.to_string(),
             })?;
-        let factors = pcurve_unit_factors(file, face.surface);
-        let mut seen_uses: Vec<(u64, Sense)> = Vec::new();
-        let mut ambiguous: Vec<u64> = Vec::new();
-        for lp in &final_loops {
-            for use_ in &lp.uses {
-                let Some(&element) = edge_element_of.get(&use_.edge) else {
-                    continue;
-                };
-                if seen_uses.contains(&(element, use_.sense)) {
-                    continue;
-                }
-                seen_uses.push((element, use_.sense));
-                if ambiguous.contains(&element) {
-                    continue;
-                }
-                let Ok(edge_geometry) = built.edge(use_.edge) else {
-                    continue;
-                };
-                let curves = match pcurves_for_edge(file, face.surface, element)
-                    .into_iter()
-                    .map(|curve| scale_pcurve(&curve, factors.0, factors.1, edge_geometry.range))
-                    .collect::<Option<Vec<_>>>()
-                {
-                    Some(curves) => curves,
-                    None => continue,
-                };
-                match curves.len() {
-                    0 => {}
-                    1 => {
-                        oriented
-                            .add_face_pcurve_with_sense(
-                                final_face,
-                                use_.edge,
-                                curves[0].clone(),
-                                edge_geometry.range,
-                                None,
-                            )
-                            .map_err(|e| BrepError::Rejected {
-                                entity: "pcurve",
-                                reason: e.to_string(),
-                            })?;
-                    }
-                    2 => {
-                        if let Some(forward) =
-                            select_forward_seam(&curves[0], &curves[1], edge_geometry.range)
-                        {
-                            let pick = if use_.sense.is_forward() {
-                                forward - 1
-                            } else {
-                                1 - (forward - 1)
-                            };
-                            oriented
-                                .add_face_pcurve_with_sense(
-                                    final_face,
-                                    use_.edge,
-                                    curves[pick].clone(),
-                                    edge_geometry.range,
-                                    Some(use_.sense),
-                                )
-                                .map_err(|e| BrepError::Rejected {
-                                    entity: "pcurve",
-                                    reason: e.to_string(),
-                                })?;
-                        } else {
-                            ambiguous.push(element);
-                            for curve2 in curves {
-                                oriented
-                                    .add_face_pcurve_with_sense(
-                                        final_face,
-                                        use_.edge,
-                                        curve2,
-                                        edge_geometry.range,
-                                        None,
-                                    )
-                                    .map_err(|e| BrepError::Rejected {
-                                        entity: "pcurve",
-                                        reason: e.to_string(),
-                                    })?;
-                            }
-                        }
-                    }
-                    _ => {
-                        ambiguous.push(element);
-                        for curve2 in curves {
-                            oriented
-                                .add_face_pcurve_with_sense(
-                                    final_face,
-                                    use_.edge,
-                                    curve2,
-                                    edge_geometry.range,
-                                    None,
-                                )
-                                .map_err(|e| BrepError::Rejected {
-                                    entity: "pcurve",
-                                    reason: e.to_string(),
-                                })?;
-                        }
-                    }
-                }
-            }
-        }
+        attach_face_pcurves(
+            file,
+            face.surface,
+            &built,
+            &mut oriented,
+            final_face,
+            &final_loops,
+            &edge_element_of,
+        )?;
     }
     let mut shell_ids = Vec::with_capacity(shells.len());
     for (spec, face_ids_in_shell) in shells.iter().zip(&shell_face_ids) {
@@ -1619,14 +1613,12 @@ ENDSEC;\nEND-ISO-10303-21;\n",
 #65=PCURVE('',#33,#64);\n\
 #46=SURFACE_CURVE('',#18,(#45,#65),.PCURVE_S1.);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
-        let file = parse_text(text);
         // Rebuild the edge 22 geometry as a SURFACE_CURVE alias by adding a
         // duplicate edge entity that references #46.
         let mut amended = text.replace(
             "#22=EDGE_CURVE('',#5,#6,#18,.T.);",
             "#47=SURFACE_CURVE('',#18,(#45,#65),.PCURVE_S1.);\n#22=EDGE_CURVE('',#5,#6,#47,.T.);",
         );
-        let _ = file;
         amended = amended.replace("#46=SURFACE_CURVE('',#18,(#45,#65),.PCURVE_S1.);\n", "");
         let file = parse_text(&amended);
         let body = solid_body(&file, 36, &Tolerances::spike()).unwrap();

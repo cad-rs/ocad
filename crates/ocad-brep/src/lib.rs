@@ -682,11 +682,11 @@ pub struct Pcurve {
     pub sense: Option<Sense>,
 }
 
-fn pcurve_uv(pcurve: &Pcurve, t: f64) -> Option<Point2<f64>> {
+fn pcurve_uv(pcurve: &Pcurve, t: f64) -> Point2<f64> {
     let lo = pcurve.range.0.min(pcurve.range.1);
     let hi = pcurve.range.0.max(pcurve.range.1);
     let tt = if hi > lo { t.clamp(lo, hi) } else { t };
-    Some(pcurve.curve.point(tt))
+    pcurve.curve.point(tt)
 }
 
 /// Geometry bound to one face.
@@ -925,26 +925,24 @@ impl Body {
     /// unoriented curve.
     pub fn face_pcurve_for_use(&self, face: FaceId, edge: EdgeId, sense: Sense) -> Option<&Pcurve> {
         let pcurves = self.faces.get(face.0 as usize)?;
-        let mut general: Vec<&Pcurve> = Vec::new();
+        let mut general = None;
+        let mut ambiguous = false;
         for p in pcurves.pcurves.iter().filter(|p| p.edge == edge) {
             match p.sense {
                 Some(s) if s == sense => return Some(p),
-                None => general.push(p),
+                None if general.is_none() => general = Some(p),
+                None => ambiguous = true,
                 _ => {}
             }
         }
-        if general.len() == 1 {
-            general.first().copied()
-        } else {
-            None
-        }
+        if ambiguous { None } else { general }
     }
 
     /// Maps an edge parameter to the face's parameter space through the
     /// attached pcurve, when one exists (M-03).
     pub fn edge_parameter_to_uv(&self, face: FaceId, edge: EdgeId, t: f64) -> Option<Point2<f64>> {
         let pcurve = self.face_pcurve(face, edge)?;
-        pcurve_uv(pcurve, t)
+        Some(pcurve_uv(pcurve, t))
     }
 
     /// Maps an edge parameter to face parameters through the pcurve branch
@@ -957,7 +955,7 @@ impl Body {
         t: f64,
     ) -> Option<Point2<f64>> {
         let pcurve = self.face_pcurve_for_use(face, edge, sense)?;
-        pcurve_uv(pcurve, t)
+        Some(pcurve_uv(pcurve, t))
     }
 
     /// Sets the rectangular UV restriction carried beside a face.

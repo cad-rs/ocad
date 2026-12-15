@@ -218,11 +218,6 @@ impl BodyBuilder {
         curve: ocad_geom::Curve2,
         range: (f64, f64),
     ) -> Result<(), BuildError> {
-        if (face.0 as usize) >= self.body.topo().len_faces()
-            || (edge.0 as usize) >= self.body.topo().len_edges()
-        {
-            return Err(BuildError::MissingPrerequisite);
-        }
         self.add_face_pcurve_with_sense(face, edge, curve, range, None)
     }
 
@@ -582,15 +577,7 @@ pub fn transformed_body(body: &Body, t: &ocad_math::Rigid3) -> Body {
             geometry.tolerance,
         );
         for pcurve in &geometry.pcurves {
-            let _ = out.add_face_pcurve(
-                face_id,
-                ocad_brep::Pcurve {
-                    edge: pcurve.edge,
-                    curve: pcurve.curve.clone(),
-                    range: pcurve.range,
-                    sense: pcurve.sense,
-                },
-            );
+            let _ = out.add_face_pcurve(face_id, pcurve.clone());
         }
     }
     for i in 0..topo.len_shells() {
