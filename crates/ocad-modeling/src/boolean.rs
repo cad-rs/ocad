@@ -4005,11 +4005,18 @@ fn face_uv_window(body: &Body, face: FaceId, t: &Tolerances) -> Option<(f64, f64
             None => Some((u, u, v, v)),
         };
     };
+    // A seam-crossing ring edge's raw u samples fold at atan2's branch
+    // cut (the full-turn rim's last sample reads u~0 next to 3pi/2),
+    // truncating the bbox - the reference's UVBounds answers from the
+    // stored pcurves, which carry the wrapped coordinates; without
+    // pcurves the wrap extends the axis to its natural full range.
+    let mut u_wraps = false;
     for uses in loops {
         for use_ in &uses.uses {
             let Ok(edge) = body.edge(use_.edge) else {
                 continue;
             };
+            let mut prev_u: Option<f64> = None;
             for s in [0.0, 0.25, 0.5, 0.75, 1.0] {
                 let param = edge.range.0 + s * (edge.range.1 - edge.range.0);
                 let Ok(p) = edge.curve.point(param) else {
@@ -4018,6 +4025,12 @@ fn face_uv_window(body: &Body, face: FaceId, t: &Tolerances) -> Option<(f64, f64
                 let Ok((u, v)) = ocad_topoalgo::surface_to_uv(&geometry.surface, p) else {
                     return None;
                 };
+                if let Some(pu) = prev_u {
+                    if (u - pu).abs() > std::f64::consts::PI {
+                        u_wraps = true;
+                    }
+                }
+                prev_u = Some(u);
                 grow(u, v);
             }
         }
@@ -4056,6 +4069,12 @@ fn face_uv_window(body: &Body, face: FaceId, t: &Tolerances) -> Option<(f64, f64
     if natural.1.0.is_finite() && natural.1.1.is_finite() {
         wv0 = wv0.max(natural.1.0);
         wv1 = wv1.min(natural.1.1);
+    }
+    if u_wraps && natural.0.0.is_finite() && natural.0.1.is_finite() {
+        // The seam wrap restores the axis's full natural range (the
+        // reference's full-period face bounds).
+        wu0 = natural.0.0;
+        wu1 = natural.0.1;
     }
     if wu0 >= wu1 || wv0 >= wv1 {
         return None;

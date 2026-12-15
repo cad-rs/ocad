@@ -4449,3 +4449,23 @@ edge-dist 诊断, 已撤) 截面端点在两面曲面上、域内, 但距所有�
   IntImp_ZerParFunc.gxx:319-327)。全扫零回归 (sliceY 与 X3 逐案
   一致); bug32701 本轮未解锁 (卡点 chain 3 of 9, 断头顶点 14/16,
   缺口对 s∩t2 / s∩平面盖 march Empty — 归因入 handoff-t)。
+
+### 62.10 面窗口的缝回绕恢复 (同片第五轮)
+
+- face_uv_window 的环采样在 atan2 分支截断处丢失回绕: 全周期
+  Revolution 面的顶圆样本 (0, π/2, π, 3π/2, 2π→0) 使 u bbox 截到
+  [0, 3π/2] — 行走窗口错误截断 (bug32701 的截面断头顶点 14 =
+  u_a 4.7113 = 恰是该窗口边!)。修复: 检测同边相邻采样的 u 跳变
+  (> π) 即回绕, 回绕轴扩展到自然全域 — 参考的 UVBounds 经存储
+  pcurve 天然携带回绕坐标 (BRepTools::UVBounds), 无 pcurve 管线
+  下的等价物。修复后所有 bcommon 对的 s0 窗口恢复 [0, 2π]。
+- 同轮溯源 (规则 6, 参考真值): 参考 DRAWEXE 实测 s∩t1..t4 各
+  1 条截面 (t2 容差 8.6e-10) — s∩t2 存在, 本仓 Empty 是真缺口;
+  s∩t5/t6 (平面盖, z≈±1400) 与 s0 (z≤12.2) 不相交, Empty 正确。
+- **回归教训 (本轮)**: 种子接受门放宽 (tol×1e3, 参考
+  IntPatch_Intersection.cxx 88-99 的 TolTang [1e-8, 0.5] 语义) 与
+  阻尼比值截断牛顿的联动使 bug271 翻红 — 对照扫归因后整体回退,
+  仅保留缝回绕修复 (sliceZ2/b1 集合逐案一致)。种子门与求解器
+  改动需单独落片并过 cone-seam + bug271 双哨兵。
+- 验证: 全扫 88/32/91 与 X3 逐案一致 (temp/intss_sweep_b1.log);
+  geomalgo 84 全绿; bool 套件与 HEAD 逐案一致。
