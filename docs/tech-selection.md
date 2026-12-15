@@ -3904,3 +3904,35 @@ crate clippy 被并发会话未提交的 ocad-tess/face.rs lint 挡，非本片�
 `pin_intss_truth`/`pin_26509_chain` 绿；`ocad-geomalgo`/`ocad-draw`
 all-targets clippy (`-D warnings -A missing_docs`) 通过。共享工作树
 并发提交 a01d619 (ocad-tess) 与未提交 ocad-step 改动未触碰、未纳入。
+
+## 56. bug29972_3 分档修正与噪声钉补记 (2026-12-15, intss 延续片 I23)
+
+**本片定位**: 重新分档 `bug29972_3`。I22 的切触机制已把其曲线计数修至
+6=参考 (弧长 38.381/17.487/20.894 ×2 与参考 38.3812/17.4868/20.8944
+一致)，语料仅余 `checksection rs -r 4` 的截面断言失败:
+语料要求截面保持 **≥2 个 alone 顶点且两两相距 ≤3e-6**——即复刻参考
+"weird gap" 的已知缺陷 (OCC29972 的标题即该缝隙; 语料以
+"The result is possible to better than on MASTER version" 显式禁止
+截面闭合)。我们的截面: 6 曲线成两条闭合链 (每支 3 弧经切触区精确
+链接)，alone=0——几何上完整且 xdistcs 6e-7 全过，仅缺参考的数值
+噪声缝隙。按 §44/§51 先例分档为**参考缺陷镜像 (不追)**: 不人为在
+重拆切点处制造 1-3e-6 错位来复刻参考停步不对称。
+
+**排查记录** (度量信号无判别力, 勿重复): bug27079_2 与 bug29972_3/
+bug24429 的切触极小深度 (1.25e-4 vs 4.1e-4)、4D 核方向夹角、逐轴
+速度符号、原始切向点积在触点处均无差异; 缝隙宽度窗口 (1e-7 焊接门
+至 3e-6 distmini 门) 与停步步长量级不匹配, 无法在不伪造数值噪声的
+前提下命中。
+
+**噪声钉补记**: `bug23948_1` (TolReached 3.32e-10 vs 期望 1e-6)
+按 §44 参考近似噪声钉记录——报告容差为参考自身近似过程的误差量,
+精确实现不通过放大报告容差命中 (§44 决定)。
+
+**失败分档 (32 案)**: 容差参考噪声 26 (§44) + bug23948_1 (噪声钉,
+本节) + bug29972_3 (参考缺陷镜像, 本节) + bug32701 (ocad-modeling)
++ bug567_1 (5 vs 9/10, 真实缺口) + bug567_2 (trimmed 0 vs 1, 真实
+缺口) + bug29994 (计数, 真实缺口)。
+
+**验证**: 全扫 88 passed, 32 failed, 91 skipped (command=4, data=87)
+与 I22 完全一致 (temp/intss_sweep_sliceP.log); ocad-geomalgo 84、
+ocad-draw lib 137、pin 全绿; 本片无代码改动 (排查实验已完整还原)。
