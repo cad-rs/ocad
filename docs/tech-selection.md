@@ -3262,3 +3262,37 @@ specimen (共 35)，`OCCT_SRC_ROOT=~/works/OCCT cargo xtask probe-intss`
 census 清掉 OCC20766 1 项，失败数不变 (skip→pass 不改变未通过案数)。
 ocad-draw lib 134 例全绿；clippy 本 crate all-targets 通过。
 
+
+## 48. 解析未裁剪对的切触分片与闭环切触/缝协同拆分 (2026-12-15, intss 延续片 I15)
+
+**本片定位**: 修 `bug333` (torus×torus 参考 14 弧，ocad 6→7 长弧)。
+
+**参考形态 (出处只记本节)**: `intersect` 走 `GeomInt_IntSS` /
+`IntPatch` 解析支，`GeomInt_IntSS_1.cxx` `IntersectCurveAndBoundary`
+(L203 起，L1443-1445) 按表面参数边界/缝切分；torus×torus 参考曲线
+(probe bug333 truth, temp/intss-truth/bug333.json) 14 条弧的端点恰好是
+torus 参数缝 `v=0` (y=-146) 与切触顶点 `y=-144/-148` (两同轴 torus
+minor 极值 y=±2 处法向平行) — 参考在切触顶点与缝处都拆片。ocad 4D
+行走的切触分片门 `split_tangencies` 原仅对 cylinder×cylinder 开启，且
+§47 的 closed-at-border 闭环在按 seed 拆完后就 `continue` 跳过了切触
+分片，导致 torus×torus 一条闭环 (A-B-F) 被拆成错误 seed 弧。
+
+**落地**:
+- `surface_surface.rs` `march_pair_win`: `split_tangencies = both_cylinders
+  || (win_a.is_none() && win_b.is_none())` — 未裁剪解析对 (直接 `intersect`
+  曲面) 开启切触分片；bopcurves 的 face window 对保持原行为 (bug27227
+  c_5 命名顺序不受影响)。
+- `param_surface.rs` 抽出 `tangent_split_ranges` 供普通线与
+  closed-at-border 子片共用；闭环在 border 拆段前先检查切触切点：若线内
+  已有切触切点 (>1 range) 直接用切触切点拆成 A-B / B-F / F-A，不再按
+  seed 多切一刀；无切触切点的闭环 (bug24418_2) 才按 seed 拆两段。
+- 结果: bug333 14 曲线计数通过且无重叠/表面距离门通过；bug24418_2、
+  bug27227、bug24772 保持绿；全扫 `77/30/104 (command=17,data=87)` →
+  **78 passed, 29 failed, 104 skipped (command=17, data=87)**，无回归。
+
+**探针**: `probe-intss` 增 bug333 chain specimen (共 36)，采集
+temp/intss-truth/bug333.json (14 条弧长度)。
+
+**验证**: ocad-geomalgo 81 + ocad-draw lib 134 全绿；本片 crate clippy
+通过。共享工作树其他会话文件未触碰。
+

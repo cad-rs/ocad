@@ -922,6 +922,7 @@ fn march_pair_win(
         (a, b),
         (AnalyticSurface::Cylinder(_), AnalyticSurface::Cylinder(_))
     );
+    let split_tangencies = both_cylinders || (win_a.is_none() && win_b.is_none());
     let split_windows = |s: &AnalyticSurface, win: Option<(f64, f64, f64, f64)>| {
         quasi_plane_cone_windows(s, win, t.linear)
     };
@@ -941,7 +942,7 @@ fn march_pair_win(
         for wb in &list_b {
             let pa = AnalyticPort::windowed(a, *wa);
             let pb = AnalyticPort::windowed(b, *wb);
-            let result = if both_cylinders {
+            let result = if split_tangencies {
                 crate::param_surface::march_param_pair_split(&pa, &pb, t)?
             } else {
                 crate::param_surface::march_param_pair(&pa, &pb, t)?

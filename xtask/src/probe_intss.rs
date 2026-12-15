@@ -39,7 +39,7 @@ macro_rules! specimen {
     };
 }
 
-const SPECIMENS: [Specimen; 35] = [
+const SPECIMENS: [Specimen; 36] = [
     specimen! {
         name: "bug139",
         a: "OCC139-1.draw",
@@ -767,6 +767,25 @@ if {[catch {set n [intersect result plane c]} msg]} {
   puts "TRUTH:status:ERR $msg"
 } else {
   puts "TRUTH:status:OK [join $n " | "]"
+}
+"#,
+        ),
+    },
+    Specimen {
+        name: "bug333",
+        a: "",
+        b: "",
+        tol: None,
+        prefix: "",
+        surfaces: ("", ""),
+        chain: Some(
+            r#"
+restore /Users/alex/works/opencascade-dataset-7.9.0/geom/OCC333a.draw s1
+restore /Users/alex/works/opencascade-dataset-7.9.0/geom/OCC333b.draw s2
+set n [intersect result s1 s2]
+puts "TRUTH:names:[join $n " | "]"
+foreach c [lsort $n] {
+  puts "TRUTH:$c.len:[string map {"\n" " "} [length $c 1e-4]]"
 }
 "#,
         ),

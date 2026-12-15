@@ -1506,6 +1506,54 @@ fn refine_start(joint: &Joint<'_>, x: &mut [f64; 4], tol: f64) -> bool {
 /// level set leaves the carrier there), so it never joins — two arcs
 /// meeting only through a geometric domain wrap stay separate pieces,
 /// exactly like the reference's separate boundary-terminated lines.
+/// One produced walked piece before the spline filter.
+struct WalkSegment {
+    points: Vec<Point3<f64>>,
+    ends: (bool, bool),
+    single: bool,
+}
+
+/// The inclusive sub-ranges of a walked line after splitting at its deep
+/// tangent minima (the normalized normal cross product below the tangent
+/// gate). Without splitting the whole line is one range.
+fn tangent_split_ranges(line_m: &[f64], line_len: usize, split: bool) -> Vec<(usize, usize)> {
+    if line_len < 2 {
+        return Vec::new();
+    }
+    let last = line_len - 1;
+    let mut cuts = Vec::new();
+    if split && line_len > 6 && line_m.len() == line_len {
+        let mut i = 1usize;
+        while i + 1 < line_m.len() {
+            if line_m[i] < 1.0e-2 {
+                let mut best = i;
+                let mut j = i;
+                while j + 1 < line_m.len() && line_m[j + 1] < 1.0e-2 {
+                    j += 1;
+                    if line_m[j] < line_m[best] {
+                        best = j;
+                    }
+                }
+                if best > 2 && best + 2 < line_len {
+                    cuts.push(best);
+                }
+                i = j;
+            }
+            i += 1;
+        }
+    }
+    let mut split_at = Vec::with_capacity(cuts.len() + 2);
+    split_at.push(0);
+    split_at.extend(cuts);
+    if split_at.last().copied() != Some(last) {
+        split_at.push(last);
+    }
+    split_at
+        .windows(2)
+        .filter_map(|pair| (pair[1] > pair[0]).then_some((pair[0], pair[1])))
+        .collect()
+}
+
 fn stitch(lines: &mut Vec<Vec<Point3<f64>>>, ends: &mut Vec<(bool, bool)>, floor: f64) {
     // Resumed fragments end one absorption radius short of the stalled
     // branch they resume, so the reach exceeds the point spacing.
@@ -2639,79 +2687,75 @@ fn march_param_pair_impl(
                 .first()
                 .zip(line_m.last())
                 .is_some_and(|(a, b)| a.max(*b) > 1.0e-2);
+        let last_idx = line.len() - 1;
+        let mut segments: Vec<WalkSegment> = Vec::new();
+        let mut border_split = false;
         if closed_at_border {
-            let mut seed_idx = None;
-            let mut best = f64::INFINITY;
-            for (idx, p) in line.iter().enumerate().skip(1).take(line.len() - 2) {
-                let d = (*p - pa).norm();
-                if d < best {
-                    best = d;
-                    seed_idx = Some(idx);
+            border_split = true;
+            let ranges = tangent_split_ranges(&line_m, line.len(), split_tangencies);
+            if ranges.len() > 1 {
+                for (s, e) in ranges {
+                    segments.push(WalkSegment {
+                        points: line[s..=e].to_vec(),
+                        ends: (true, true),
+                        single: false,
+                    });
                 }
-            }
-            if let Some(idx) = seed_idx.filter(|_| best <= extent * 1.0e-3) {
-                for (lo, hi) in [(0usize, idx), (idx, line.len() - 1)] {
-                    if hi <= lo {
-                        continue;
-                    }
-                    let piece = line[lo..=hi].to_vec();
-                    let (plo, phi) = polyline_bbox(&piece);
-                    let is_micro = piece.len() >= 8
-                        && piece.iter().all(|p| p.iter().all(|c| c.is_finite()))
-                        && (phi - plo).norm() < extent * 2.0e-3;
-                    if polyline_to_spline(&piece).is_some() && !is_micro {
-                        boxes.push(polyline_bbox(&piece));
-                        lines.push(piece);
-                        ends.push((true, true));
+            } else {
+                let mut seed_idx = None;
+                let mut best = f64::INFINITY;
+                for (idx, p) in line.iter().enumerate().skip(1).take(line.len() - 2) {
+                    let d = (*p - pa).norm();
+                    if d < best {
+                        best = d;
+                        seed_idx = Some(idx);
                     }
                 }
-                continue;
-            }
-        }
-        // A closed line smaller than one seed-cell diagonal is a numerical
-        // tangent touch circling in place, not a section curve. (The
-        // loop's own closure is the walk's crossing test; the assembled
-        // line keeps its walked extent.)
-        let mut split_at: Vec<usize> = Vec::new();
-        if split_tangencies && line.len() > 6 {
-            // Exact tangent nodes show as deep local minima of the
-            // normalized normal cross product along the line.
-            let mut i = 1usize;
-            while i + 1 < line_m.len() {
-                if line_m[i] < 1.0e-2 {
-                    let mut best = i;
-                    let mut j = i;
-                    while j + 1 < line_m.len() && line_m[j + 1] < 1.0e-2 {
-                        j += 1;
-                        if line_m[j] < line_m[best] {
-                            best = j;
+                if let Some(idx) = seed_idx.filter(|_| best <= extent * 1.0e-3) {
+                    for (lo, hi) in [(0usize, idx), (idx, line.len() - 1)] {
+                        if hi <= lo {
+                            continue;
+                        }
+                        let piece = line[lo..=hi].to_vec();
+                        let piece_m = line_m[lo..=hi].to_vec();
+                        let piece_ranges =
+                            tangent_split_ranges(&piece_m, piece.len(), split_tangencies);
+                        let single = piece_ranges.len() == 1;
+                        for (s, e) in piece_ranges {
+                            segments.push(WalkSegment {
+                                points: piece[s..=e].to_vec(),
+                                ends: (true, true),
+                                single,
+                            });
                         }
                     }
-                    if best > 2 && best + 2 < line.len() {
-                        split_at.push(best);
-                    }
-                    i = j;
+                } else {
+                    border_split = false;
                 }
-                i += 1;
             }
         }
-        if split_at.is_empty() {
-            split_at.push(0);
-        } else {
-            split_at.insert(0, 0);
-        }
-        let last_idx = line.len() - 1;
-        if split_at.last().copied() != Some(last_idx) {
-            split_at.push(last_idx);
-        }
-        for pair in split_at.windows(2) {
-            let (s, e) = (pair[0], pair[1]);
-            if e <= s {
-                continue;
+        if !border_split {
+            // A closed line smaller than one seed-cell diagonal is a
+            // numerical tangent touch circling in place, not a section
+            // curve. (The loop's own closure is the walk's crossing
+            // test; the assembled line keeps its walked extent.)
+            let ranges = tangent_split_ranges(&line_m, line.len(), split_tangencies);
+            let single = ranges.len() == 1;
+            for (s, e) in ranges {
+                segments.push(WalkSegment {
+                    points: line[s..=e].to_vec(),
+                    ends: (
+                        if s == 0 { head_hard } else { true },
+                        if e == last_idx { tail_hard } else { true },
+                    ),
+                    single,
+                });
             }
-            let piece = line[s..=e].to_vec();
+        }
+        for segment in segments {
+            let piece = segment.points;
             let (lo, hi) = polyline_bbox(&piece);
-            let is_micro = split_at.len() <= 2
+            let is_micro = segment.single
                 && piece.len() >= 8
                 && piece.iter().all(|p| p.iter().all(|c| c.is_finite()))
                 && (hi - lo).norm() < extent * 2.0e-3;
@@ -2719,10 +2763,7 @@ fn march_param_pair_impl(
             if splined && !is_micro {
                 boxes.push(polyline_bbox(&piece));
                 lines.push(piece);
-                ends.push((
-                    if s == 0 { head_hard } else { true },
-                    if e == last_idx { tail_hard } else { true },
-                ));
+                ends.push(segment.ends);
             }
         }
     }
