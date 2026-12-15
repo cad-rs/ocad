@@ -573,9 +573,6 @@ pub(crate) fn mesh_face(
 ) -> Result<FaceMeshResult, TessError> {
     let geometry = body.face(face).map_err(|_| TessError::Missing)?;
     let eval = SurfaceEval::new(&geometry.surface);
-    if matches!(geometry.surface, Surface::Offset(_)) {
-        return Err(TessError::UnsupportedSurface);
-    }
     let (walked, poles) = walk_face_loops(body, face, edge_samples, pool, uv_cache)?;
     let (u_period, v_period) = eval.periods();
     let mut regular: Vec<Vec<FaceNode>> = Vec::new();

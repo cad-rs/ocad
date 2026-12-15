@@ -79,7 +79,9 @@ impl<'a> SurfaceEval<'a> {
                 };
                 (period, None)
             }
-            Surface::Offset(_) => (None, None),
+            // The offset carrier keeps its basis's parameterization, so the
+            // periodic axes are the basis's.
+            Surface::Offset(s) => SurfaceEval::new(&s.basis).periods(),
         }
     }
 
@@ -143,7 +145,9 @@ impl<'a> SurfaceEval<'a> {
             }
             Surface::Revolution(s) => s.point(u, v).map_err(|_| TessError::Evaluation),
             Surface::Extrusion(s) => s.point(u, v).map_err(|_| TessError::Evaluation),
-            Surface::Offset(_) => Err(TessError::UnsupportedSurface),
+            // The offset carrier evaluates through its basis (position =
+            // basis point plus the offset along the basis normal).
+            Surface::Offset(s) => s.point(u, v).map_err(|_| TessError::Evaluation),
         }
     }
 
@@ -215,7 +219,12 @@ impl<'a> SurfaceEval<'a> {
                     Ok(n / len)
                 }
             }
-            Surface::Offset(_) => Err(TessError::UnsupportedSurface),
+            // An offset surface's normal is its basis's, flipped for a
+            // negative distance.
+            Surface::Offset(s) => {
+                let n = SurfaceEval::new(&s.basis).normal(u, v)?;
+                Ok(if s.distance < 0.0 { -n } else { n })
+            }
         }
     }
 
@@ -373,7 +382,19 @@ impl<'a> SurfaceEval<'a> {
                 let v = (p - c).dot(&dir);
                 Ok((u, v))
             }
-            Surface::Offset(_) => Err(TessError::UnsupportedSurface),
+            // Projection onto the offset carrier: project onto the basis and
+            // correct the sample back along the basis normal, twice. The
+            // offset keeps the basis parameterization, so this lands on the
+            // same `(u, v)`.
+            Surface::Offset(s) => {
+                let basis = SurfaceEval::new(&s.basis);
+                let mut uv = basis.project(p, hint)?;
+                for _ in 0..2 {
+                    let n = basis.normal(uv.0, uv.1)?;
+                    uv = basis.project(p - s.distance * n, Some(uv))?;
+                }
+                Ok(uv)
+            }
         }
     }
 

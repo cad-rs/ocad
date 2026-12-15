@@ -11,9 +11,11 @@
 //! kept, matching the reference factor object's constructor defaults.
 //!
 //! A file with several `GLOBAL_UNIT_ASSIGNED_CONTEXT` records resolves with
-//! the last context's units, the same flat pre-pass shape as the comparison
-//! implementation; per-representation unit scoping belongs to the assembly
-//! mapping and is not needed by the single-context corpus.
+//! the context of the shape representation that carries the B-rep records
+//! (solids or shell models), matching the reference reader's
+//! per-representation units; the last context's units are the fallback for
+//! files whose representations name no B-rep items (the flat pre-pass shape
+//! of the comparison implementation, which the single-context corpus needs).
 
 use std::collections::BTreeMap;
 
@@ -219,17 +221,39 @@ fn unit_factor(entities: &BTreeMap<u64, Entity>, id: u64, depth: usize) -> Optio
     None
 }
 
+/// Whether the entity is a shape representation (items plus a context), not
+/// a representation *context* whose keyword also carries the suffix.
+fn is_shape_rep(keyword: &str) -> bool {
+    keyword
+        .split('&')
+        .any(|group| group.ends_with("shape_representation"))
+        && !keyword
+            .split('&')
+            .any(|group| group.ends_with("representation_context"))
+}
+
+/// Whether the item entity is a B-rep record a solid or shell model is built
+/// from.
+fn is_brep_item(keyword: &str) -> bool {
+    keyword == "manifold_solid_brep"
+        || keyword == "brep_with_voids"
+        || keyword == "faceted_brep"
+        || keyword.ends_with("shell")
+}
+
 /// Extracts file units and the largest stated distance uncertainty.
 pub(crate) fn extract(instances: &BTreeMap<u64, Entity>) -> ExtractedUnits {
-    let mut contexts: Vec<Vec<u64>> = Vec::new();
+    // Contexts in file order: (entity id, unit references).
+    let mut contexts: Vec<(u64, Vec<u64>)> = Vec::new();
     for entity in instances.values() {
-        let units = group_params(
+        let Some(slice) = group_params(
             &entity.keyword,
             &entity.params,
             "global_unit_assigned_context",
-        )
-        .and_then(|slice| slice.first())
-        .and_then(|param| match param {
+        ) else {
+            continue;
+        };
+        let units = slice.first().and_then(|param| match param {
             Param::List(items) => Some(
                 items
                     .iter()
@@ -244,28 +268,60 @@ pub(crate) fn extract(instances: &BTreeMap<u64, Entity>) -> ExtractedUnits {
         if let Some(units) = units
             && !units.is_empty()
         {
-            contexts.push(units);
+            contexts.push((entity.id, units));
         }
     }
+    // The context of the shape representation carrying the B-rep records
+    // decides (the reference reads units per representation); without one,
+    // the last context in file order.
+    let mut preferred: Option<u64> = None;
+    'reps: for entity in instances.values() {
+        if !is_shape_rep(&entity.keyword) {
+            continue;
+        }
+        let items = match entity.params.get(1) {
+            Some(Param::List(items)) => items,
+            _ => continue,
+        };
+        let context = match entity.params.get(2) {
+            Some(Param::Reference(id)) => *id,
+            _ => continue,
+        };
+        for item in items {
+            let Param::Reference(id) = item else {
+                continue;
+            };
+            if instances
+                .get(id)
+                .is_some_and(|record| is_brep_item(&record.keyword))
+            {
+                preferred = Some(context);
+                break 'reps;
+            }
+        }
+    }
+    let selected = contexts
+        .iter()
+        .rev()
+        .find(|(id, _)| preferred.is_some_and(|picked| picked == *id))
+        .or_else(|| contexts.last());
     let mut units = FileUnits::default();
-    if !contexts.is_empty() {
-        for context_units in contexts {
-            let mut length_to_mm = 1.0;
-            let mut angle_to_rad = std::f64::consts::PI / 180.0;
-            for unit_id in context_units {
-                if let Some((facet, factor)) = unit_factor(instances, unit_id, 0) {
-                    match facet {
-                        Facet::Length => length_to_mm = factor,
-                        Facet::PlaneAngle => angle_to_rad = factor,
-                        _ => {}
-                    }
+    if let Some((_, context_units)) = selected {
+        let mut length_to_mm = 1.0;
+        let mut angle_to_rad = std::f64::consts::PI / 180.0;
+        for unit_id in context_units {
+            if let Some((facet, factor)) = unit_factor(instances, *unit_id, 0) {
+                match facet {
+                    Facet::Length => length_to_mm = factor,
+                    Facet::PlaneAngle => angle_to_rad = factor,
+                    _ => {}
                 }
             }
-            units = FileUnits {
-                length_to_mm,
-                angle_to_rad,
-            };
         }
+        units = FileUnits {
+            length_to_mm,
+            angle_to_rad,
+        };
     }
     let mut uncertainty_mm: Option<f64> = None;
     for entity in instances.values() {
@@ -441,7 +497,11 @@ mod tests {
             },
         );
         let extracted = extract(&instances);
-        assert!((extracted.units.length_to_mm - 25.4).abs() < 1e-12);
+        assert!(
+            (extracted.units.length_to_mm - 25.4).abs() < 1e-12,
+            "got {:?}",
+            extracted.units
+        );
         assert!((extracted.units.angle_to_rad - std::f64::consts::PI / 180.0).abs() < 1e-12);
         let uncertainty = extracted.uncertainty_mm.unwrap();
         assert!((uncertainty - 25.4e-6).abs() < 1e-12);
@@ -460,5 +520,130 @@ mod tests {
             }
         );
         assert_eq!(extracted.uncertainty_mm, None);
+    }
+
+    /// A context entity (degree angle implied) plus its length unit
+    /// records. A unitary `length_factor` is the millimetre; anything else is
+    /// an inch conversion over a centi-metre base (2.54 cm = 25.4 mm).
+    fn unit_context(
+        id: u64,
+        length_id: u64,
+        length_factor: f64,
+    ) -> ((u64, Entity), Vec<(u64, Entity)>) {
+        let length_units: Vec<(u64, Entity)> = if (length_factor - 1.0).abs() < 1e-12 {
+            vec![si_unit(length_id, "length", Some("milli"), "metre")]
+        } else {
+            vec![
+                si_unit(length_id, "length", Some("centi"), "metre"),
+                entity(
+                    length_id + 100,
+                    "length_measure_with_unit",
+                    vec![
+                        // The centi-metre base makes the measure a tenth of
+                        // the millimetre factor (2.54 cm = 25.4 mm).
+                        Param::Typed(
+                            "length_measure".into(),
+                            Box::new(Param::Real(length_factor / 10.0)),
+                        ),
+                        Param::Reference(length_id),
+                    ],
+                ),
+                entity(
+                    length_id + 101,
+                    "conversion_based_unit&length_unit&named_unit",
+                    vec![
+                        Param::Str("INCH".into()),
+                        Param::Reference(length_id + 100),
+                        Param::Derived,
+                    ],
+                ),
+            ]
+        };
+        let context = entity(
+            id,
+            "geometric_representation_context&global_unit_assigned_context&representation_context",
+            vec![
+                Param::Int(3),
+                Param::List(
+                    length_units
+                        .iter()
+                        .map(|(unit_id, _)| Param::Reference(*unit_id))
+                        .collect(),
+                ),
+                Param::Str("".into()),
+                Param::Str("3D".into()),
+            ],
+        )
+        .1;
+        ((id, context), length_units)
+    }
+
+    #[test]
+    fn the_brep_representation_context_wins_over_a_later_context() {
+        // The NIST geometry-only files declare the solid in an inch context
+        // (over a centi-metre base) first and a millimetre context second;
+        // the solid's representation must decide, not the file order.
+        let mut instances = BTreeMap::new();
+        let ((ctx_a, ctx_a_entity), units_a) = unit_context(42, 38, 25.4);
+        let ((ctx_b, ctx_b_entity), units_b) = unit_context(73, 69, 1.0);
+        for (id, record) in units_a.into_iter().chain(units_b) {
+            instances.insert(id, record);
+        }
+        instances.insert(ctx_a, ctx_a_entity);
+        instances.insert(ctx_b, ctx_b_entity);
+        let shell = entity(7819, "closed_shell", vec![Param::Str("".into())]).1;
+        let solid = entity(
+            7820,
+            "manifold_solid_brep",
+            vec![Param::Str("Solid1".into()), Param::Reference(7819)],
+        )
+        .1;
+        let rep = entity(
+            7830,
+            "advanced_brep_shape_representation",
+            vec![
+                Param::Str("ABSR".into()),
+                Param::List(vec![Param::Reference(7820)]),
+                Param::Reference(42),
+            ],
+        )
+        .1;
+        for (id, record) in [(7819, shell), (7820, solid), (7830, rep)] {
+            instances.insert(id, record);
+        }
+        let extracted = extract(&instances);
+        assert!(
+            (extracted.units.length_to_mm - 25.4).abs() < 1e-12,
+            "got {:?}",
+            extracted.units
+        );
+    }
+
+    #[test]
+    fn without_a_brep_item_the_last_context_still_wins() {
+        let mut instances = BTreeMap::new();
+        let ((ctx_a, ctx_a_entity), units_a) = unit_context(42, 38, 25.4);
+        let ((ctx_b, ctx_b_entity), units_b) = unit_context(73, 69, 1.0);
+        for (id, record) in units_a.into_iter().chain(units_b) {
+            instances.insert(id, record);
+        }
+        instances.insert(ctx_a, ctx_a_entity);
+        instances.insert(ctx_b, ctx_b_entity);
+        let point = entity(43, "cartesian_point", vec![]).1;
+        let rep = entity(
+            47,
+            "shape_representation",
+            vec![
+                Param::Str("".into()),
+                Param::List(vec![Param::Reference(43)]),
+                Param::Reference(42),
+            ],
+        )
+        .1;
+        for (id, record) in [(43, point), (47, rep)] {
+            instances.insert(id, record);
+        }
+        let extracted = extract(&instances);
+        assert!((extracted.units.length_to_mm - 1.0).abs() < 1e-12);
     }
 }

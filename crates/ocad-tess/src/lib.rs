@@ -1308,6 +1308,119 @@ mod tests {
     }
 
     #[test]
+    fn an_offset_cylinder_band_meshes_at_the_offset_radius() {
+        // The offset carrier keeps its basis's parameterization: a band on
+        // a cylinder offset by +2 meshes at radius 12, its UV corners being
+        // the basis's.
+        let mut b = BodyBuilder::new();
+        let v0 = b.add_vertex(Point3::new(12.0, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(0.0, 12.0, 0.0));
+        let v2 = b.add_vertex(Point3::new(0.0, 12.0, 5.0));
+        let v3 = b.add_vertex(Point3::new(12.0, 0.0, 5.0));
+        let arc_b = Circle3::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            12.0,
+        )
+        .unwrap();
+        let e_b = b
+            .add_edge(
+                Curve3::Circle(arc_b),
+                (0.0, std::f64::consts::FRAC_PI_2),
+                v0,
+                v1,
+                &tols(),
+            )
+            .unwrap();
+        let arc_t = Circle3::try_new(
+            Point3::new(0.0, 0.0, 5.0),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            12.0,
+        )
+        .unwrap();
+        let e_t = b
+            .add_edge(
+                Curve3::Circle(arc_t),
+                (0.0, std::f64::consts::FRAC_PI_2),
+                v3,
+                v2,
+                &tols(),
+            )
+            .unwrap();
+        let seam0 =
+            ocad_geom::Line3::try_new(Point3::new(12.0, 0.0, 0.0), nalgebra::Vector3::z()).unwrap();
+        let e_0 = b
+            .add_edge(Curve3::Line(seam0), (0.0, 5.0), v0, v3, &tols())
+            .unwrap();
+        let seam1 =
+            ocad_geom::Line3::try_new(Point3::new(0.0, 12.0, 0.0), nalgebra::Vector3::z()).unwrap();
+        let e_1 = b
+            .add_edge(Curve3::Line(seam1), (0.0, 5.0), v1, v2, &tols())
+            .unwrap();
+        let cylinder = ocad_geom::Cylinder::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::z(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            10.0,
+        )
+        .unwrap();
+        let surface = Surface::Offset(Box::new(ocad_brep::OffsetSurface {
+            basis: Surface::Cylinder(cylinder),
+            distance: 2.0,
+        }));
+        let face = b
+            .add_face(
+                surface,
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: e_b,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: e_1,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: e_t,
+                            sense: Sense::Reversed,
+                        },
+                        EdgeUse {
+                            edge: e_0,
+                            sense: Sense::Reversed,
+                        },
+                    ],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let body = b.build();
+        let params = TessellationParams::new(0.05, 0.5);
+        let mesh = tessellate_body(&body, &params).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        let area = area_of(&mesh, face);
+        let exact = std::f64::consts::FRAC_PI_2 * 12.0 * 5.0;
+        assert!(
+            (area - exact).abs() / exact < 0.02,
+            "area {area} exact {exact}"
+        );
+        let face_triangles =
+            &mesh.triangles[mesh.faces[0].start..mesh.faces[0].start + mesh.faces[0].count];
+        for p in face_triangles
+            .iter()
+            .flat_map(|t| t.iter())
+            .map(|&i| mesh.vertices[i as usize])
+        {
+            let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            assert!((r - 12.0).abs() < 0.05, "vertex radius {r}");
+        }
+    }
+
+    #[test]
     fn torus_half_band_winding_loops_mesh() {
         let mut b = BodyBuilder::new();
         let v0 = b.add_vertex(Point3::new(25.0, 0.0, 0.0));
