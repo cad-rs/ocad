@@ -15,9 +15,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use crate::corpus_common::{ensure_checkout, file_sha256, repo_root, short, verify_head};
+use crate::corpus_common::{
+    RepoSnapshot, ensure_checkout, file_sha256, read_repo_snapshot, repo_root, short, take_value,
+    verify_head, write_json, write_repo_snapshot,
+};
 
 const DEFAULT_DIR: &str = "temp/corpus/boolbench";
 const REPO_URL: &str = "https://github.com/geop-cad/Workpiece.git";
@@ -50,45 +53,21 @@ fn default_dir() -> PathBuf {
     repo_root().join(DEFAULT_DIR)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct Snapshot {
-    schema: u32,
-    repo_url: String,
-    repo_rev: String,
-}
-
 fn cmd_fetch(args: &[String]) -> Result<(), String> {
     let mut dir = default_dir();
     let mut rev = REPO_PIN.to_string();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                dir = PathBuf::from(args.get(i).ok_or("--dir needs a value")?);
-            }
-            "--rev" => {
-                i += 1;
-                rev = args.get(i).ok_or("--rev needs a value")?.clone();
-            }
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--rev" => rev = take_value(args, &mut i, "--rev")?,
             other => return Err(format!("unknown fetch argument {other}")),
         }
         i += 1;
     }
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let patterns: Vec<String> = REPO_PATHS.iter().map(|p| (*p).to_string()).collect();
     let commit = ensure_checkout(&dir.join("repo"), REPO_URL, &rev, &patterns)?;
-    let snapshot = Snapshot {
-        schema: 1,
-        repo_url: REPO_URL.to_string(),
-        repo_rev: commit.clone(),
-    };
-    let path = dir.join("snapshot.json");
-    fs::write(
-        &path,
-        serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    write_repo_snapshot(&dir, REPO_URL, &commit)?;
     println!(
         "bool-bench fetched: repo {} in {}",
         short(&commit),
@@ -113,11 +92,9 @@ struct BaselineEntry {
 
 #[derive(Serialize)]
 struct Summary {
-    schema: u32,
     repo_rev: String,
     dataset_entries: usize,
     dataset_sets: BTreeMap<String, usize>,
-    dataset_hosts: BTreeMap<String, usize>,
     dataset_bad_sha: Vec<String>,
     baseline_cases: usize,
     baseline_grades: BTreeMap<String, usize>,
@@ -125,26 +102,20 @@ struct Summary {
 }
 
 struct Scanned {
-    snapshot: Snapshot,
+    snapshot: RepoSnapshot,
     summary: Summary,
     datasets: Vec<DatasetEntry>,
     baseline: Vec<BaselineEntry>,
 }
 
-fn read_snapshot(dir: &Path) -> Result<Snapshot, String> {
-    let path = dir.join("snapshot.json");
-    let text = fs::read_to_string(&path).map_err(|e| {
-        format!(
-            "cannot read {}: {e}; run `cargo xtask bool-bench fetch --dir {}` first",
-            path.display(),
+fn read_snapshot(dir: &Path) -> Result<RepoSnapshot, String> {
+    let snapshot = read_repo_snapshot(
+        dir,
+        &format!(
+            "run `cargo xtask bool-bench fetch --dir {}` first",
             dir.display()
-        )
-    })?;
-    let snapshot: Snapshot =
-        serde_json::from_str(&text).map_err(|e| format!("bad {}: {e}", path.display()))?;
-    if snapshot.schema != 1 {
-        return Err(format!("unsupported snapshot schema in {}", path.display()));
-    }
+        ),
+    )?;
     verify_head(&dir.join("repo"), &snapshot.repo_rev)?;
     Ok(snapshot)
 }
@@ -207,12 +178,9 @@ fn scan(dir: &Path) -> Result<Scanned, String> {
     let datasets = read_manifest(&root.join("datasets.tsv"))?;
     let baseline = read_baseline(&root.join("baseline.tsv"))?;
     let mut dataset_sets = BTreeMap::new();
-    let mut dataset_hosts = BTreeMap::new();
     let mut dataset_bad_sha = Vec::new();
     for d in &datasets {
         *dataset_sets.entry(d.set.clone()).or_default() += 1;
-        let host = d.url.split('/').nth(2).unwrap_or("").to_string();
-        *dataset_hosts.entry(host).or_default() += 1;
         if d.sha256.len() != 64 || !d.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
             dataset_bad_sha.push(format!("{}/{}", d.set, d.file));
         }
@@ -225,11 +193,9 @@ fn scan(dir: &Path) -> Result<Scanned, String> {
         *baseline_groups.entry(group).or_default() += 1;
     }
     let summary = Summary {
-        schema: 1,
         repo_rev: snapshot.repo_rev.clone(),
         dataset_entries: datasets.len(),
         dataset_sets,
-        dataset_hosts,
         dataset_bad_sha,
         baseline_cases: baseline.len(),
         baseline_grades,
@@ -249,28 +215,16 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                dir = PathBuf::from(args.get(i).ok_or("--dir needs a value")?);
-            }
-            "--out" => {
-                i += 1;
-                out = Some(PathBuf::from(args.get(i).ok_or("--out needs a value")?));
-            }
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             other => return Err(format!("unknown report argument {other}")),
         }
         i += 1;
     }
     let out_dir = out.unwrap_or_else(|| dir.join("report"));
     let scanned = scan(&dir)?;
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let summary_path = out_dir.join("summary.json");
-    fs::write(
-        &summary_path,
-        serde_json::to_string_pretty(&scanned.summary).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| format!("cannot write {}: {e}", summary_path.display()))?;
+    write_json(&summary_path, &scanned.summary)?;
     write_datasets_tsv(&out_dir.join("datasets.tsv"), &scanned.datasets)?;
     write_baseline_tsv(&out_dir.join("baseline_cases.tsv"), &scanned.baseline)?;
     let s = &scanned.summary;
@@ -325,18 +279,9 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--old" => {
-                i += 1;
-                old_dir = Some(PathBuf::from(args.get(i).ok_or("--old needs a value")?));
-            }
-            "--new" => {
-                i += 1;
-                new_dir = Some(PathBuf::from(args.get(i).ok_or("--new needs a value")?));
-            }
-            "--out" => {
-                i += 1;
-                out = Some(PathBuf::from(args.get(i).ok_or("--out needs a value")?));
-            }
+            "--old" => old_dir = Some(PathBuf::from(take_value(args, &mut i, "--old")?)),
+            "--new" => new_dir = Some(PathBuf::from(take_value(args, &mut i, "--new")?)),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             other => return Err(format!("unknown diff argument {other}")),
         }
         i += 1;
@@ -459,11 +404,7 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
             "baseline_removed": bl_removed,
             "baseline_changed": bl_changed,
         });
-        fs::write(
-            &out,
-            serde_json::to_string_pretty(&json).map_err(|e| e.to_string())? + "\n",
-        )
-        .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+        write_json(&out, &json)?;
         println!("wrote {}", out.display());
     }
     Ok(())

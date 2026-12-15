@@ -14,9 +14,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use crate::corpus_common::{ensure_metadata_checkout, file_sha256, git, repo_root, short};
+use crate::corpus_common::{
+    RepoSnapshot, diff_maps, ensure_metadata_checkout, file_sha256, git, read_repo_snapshot,
+    repo_root, short, take_value, write_json, write_repo_snapshot,
+};
 
 const DEFAULT_DIR: &str = "temp/corpus/mfcad";
 const REPO_URL: &str = "https://github.com/hducg/MFCAD.git";
@@ -48,39 +51,18 @@ fn default_dir() -> PathBuf {
     repo_root().join(DEFAULT_DIR)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct Snapshot {
-    schema: u32,
-    repo_url: String,
-    repo_rev: String,
-}
-
 fn cmd_fetch(args: &[String]) -> Result<(), String> {
     let mut dir = default_dir();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                dir = PathBuf::from(args.get(i).ok_or("--dir needs a value")?);
-            }
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
             other => return Err(format!("unknown fetch argument {other}")),
         }
         i += 1;
     }
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let commit = ensure_metadata_checkout(&dir.join("repo"), REPO_URL, REPO_PIN)?;
-    let snapshot = Snapshot {
-        schema: 1,
-        repo_url: REPO_URL.to_string(),
-        repo_rev: commit.clone(),
-    };
-    let path = dir.join("snapshot.json");
-    fs::write(
-        &path,
-        serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    write_repo_snapshot(&dir, REPO_URL, &commit)?;
     println!(
         "mfcad-corpus fetched: tree {} in {}",
         short(&commit),
@@ -95,20 +77,14 @@ struct TreeEntry {
     blob: String,
 }
 
-fn read_snapshot(dir: &Path) -> Result<Snapshot, String> {
-    let path = dir.join("snapshot.json");
-    let text = fs::read_to_string(&path).map_err(|e| {
-        format!(
-            "cannot read {}: {e}; run `cargo xtask mfcad-corpus fetch --dir {}` first",
-            path.display(),
+fn read_snapshot(dir: &Path) -> Result<RepoSnapshot, String> {
+    let snapshot = read_repo_snapshot(
+        dir,
+        &format!(
+            "run `cargo xtask mfcad-corpus fetch --dir {}` first",
             dir.display()
-        )
-    })?;
-    let snapshot: Snapshot =
-        serde_json::from_str(&text).map_err(|e| format!("bad {}: {e}", path.display()))?;
-    if snapshot.schema != 1 {
-        return Err(format!("unsupported snapshot schema in {}", path.display()));
-    }
+        ),
+    )?;
     let fetch_head = git(&dir.join("repo"), &["rev-parse", "FETCH_HEAD"])?;
     if fetch_head != snapshot.repo_rev {
         return Err(format!(
@@ -141,17 +117,15 @@ fn tree_entries(dir: &Path, rev: &str) -> Result<Vec<TreeEntry>, String> {
 
 #[derive(Serialize)]
 struct Summary {
-    schema: u32,
     repo_rev: String,
     files_total: usize,
     step_files: usize,
     face_truth_files: usize,
     other_files: usize,
-    step_by_group: BTreeMap<String, usize>,
 }
 
 struct Scanned {
-    snapshot: Snapshot,
+    snapshot: RepoSnapshot,
     summary: Summary,
     entries: Vec<TreeEntry>,
 }
@@ -167,21 +141,12 @@ fn scan(dir: &Path) -> Result<Scanned, String> {
         .iter()
         .filter(|e| e.path.to_ascii_lowercase().ends_with(".face_truth"))
         .count();
-    let mut step_by_group = BTreeMap::new();
-    for e in &entries {
-        if e.path.starts_with("dataset/step/") && e.path.to_ascii_lowercase().ends_with(".step") {
-            let group = e.path.split('/').take(2).collect::<Vec<_>>().join("/");
-            *step_by_group.entry(group).or_default() += 1;
-        }
-    }
     let summary = Summary {
-        schema: 1,
         repo_rev: snapshot.repo_rev.clone(),
         files_total: entries.len(),
         step_files,
         face_truth_files,
         other_files: entries.len() - step_files - face_truth_files,
-        step_by_group,
     };
     Ok(Scanned {
         snapshot,
@@ -196,28 +161,16 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                dir = PathBuf::from(args.get(i).ok_or("--dir needs a value")?);
-            }
-            "--out" => {
-                i += 1;
-                out = Some(PathBuf::from(args.get(i).ok_or("--out needs a value")?));
-            }
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             other => return Err(format!("unknown report argument {other}")),
         }
         i += 1;
     }
     let out_dir = out.unwrap_or_else(|| dir.join("report"));
     let scanned = scan(&dir)?;
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let summary_path = out_dir.join("summary.json");
-    fs::write(
-        &summary_path,
-        serde_json::to_string_pretty(&scanned.summary).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| format!("cannot write {}: {e}", summary_path.display()))?;
+    write_json(&summary_path, &scanned.summary)?;
     write_files_tsv(&out_dir.join("files.tsv"), &scanned.entries)?;
     println!(
         "mfcad-corpus snapshot: tree {}",
@@ -249,18 +202,9 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--old" => {
-                i += 1;
-                old_dir = Some(PathBuf::from(args.get(i).ok_or("--old needs a value")?));
-            }
-            "--new" => {
-                i += 1;
-                new_dir = Some(PathBuf::from(args.get(i).ok_or("--new needs a value")?));
-            }
-            "--out" => {
-                i += 1;
-                out = Some(PathBuf::from(args.get(i).ok_or("--out needs a value")?));
-            }
+            "--old" => old_dir = Some(PathBuf::from(take_value(args, &mut i, "--old")?)),
+            "--new" => new_dir = Some(PathBuf::from(take_value(args, &mut i, "--new")?)),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             other => return Err(format!("unknown diff argument {other}")),
         }
         i += 1;
@@ -279,24 +223,10 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
         .iter()
         .map(|e| (e.path.as_str(), e.blob.as_str()))
         .collect();
-    let mut added = Vec::new();
-    let mut removed = Vec::new();
-    let mut changed = Vec::new();
-    for (path, blob) in &old_map {
-        match new_map.get(path) {
-            None => removed.push((*path).to_string()),
-            Some(b) if b != blob => changed.push((*path).to_string()),
-            _ => {}
-        }
-    }
-    for path in new_map.keys() {
-        if !old_map.contains_key(path) {
-            added.push((*path).to_string());
-        }
-    }
-    added.sort();
-    removed.sort();
-    changed.sort();
+    let d = diff_maps(&old_map, &new_map);
+    let added: Vec<String> = d.added.into_iter().map(str::to_owned).collect();
+    let removed: Vec<String> = d.removed.into_iter().map(str::to_owned).collect();
+    let changed: Vec<String> = d.changed.into_iter().map(str::to_owned).collect();
     println!(
         "mfcad-corpus diff: tree {} -> {}",
         short(&old.snapshot.repo_rev),
@@ -339,11 +269,7 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
             "removed": removed,
             "changed": changed,
         });
-        fs::write(
-            &out,
-            serde_json::to_string_pretty(&json).map_err(|e| e.to_string())? + "\n",
-        )
-        .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+        write_json(&out, &json)?;
         println!("wrote {}", out.display());
     }
     Ok(())
@@ -357,26 +283,14 @@ fn cmd_extract(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                dir = PathBuf::from(args.get(i).ok_or("--dir needs a value")?);
-            }
-            "--filter" => {
-                i += 1;
-                filter = Some(args.get(i).ok_or("--filter needs a value")?.clone());
-            }
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
             "--limit" => {
-                i += 1;
-                limit = args
-                    .get(i)
-                    .ok_or("--limit needs a value")?
+                limit = take_value(args, &mut i, "--limit")?
                     .parse()
                     .map_err(|_| "--limit needs a number")?;
             }
-            "--out" => {
-                i += 1;
-                out = Some(PathBuf::from(args.get(i).ok_or("--out needs a value")?));
-            }
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             other => return Err(format!("unknown extract argument {other}")),
         }
         i += 1;

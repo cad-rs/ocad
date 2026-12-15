@@ -12,10 +12,13 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
-use crate::corpus_common::{ensure_checkout, repo_root, short, verify_head};
+use crate::corpus_common::{
+    RepoSnapshot, ensure_checkout, read_json, read_repo_snapshot, repo_root, short, take_value,
+    verify_head, write_json, write_repo_snapshot,
+};
 
 const DEFAULT_DIR: &str = "temp/corpus/conformance";
 const REPO_URL: &str = "https://github.com/springcraft-ai/brep-conformance.git";
@@ -61,45 +64,21 @@ fn default_dir() -> PathBuf {
     repo_root().join(DEFAULT_DIR)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct Snapshot {
-    schema: u32,
-    repo_url: String,
-    repo_rev: String,
-}
-
 fn cmd_fetch(args: &[String]) -> Result<(), String> {
     let mut dir = default_dir();
     let mut rev = REPO_PIN.to_string();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                dir = PathBuf::from(args.get(i).ok_or("--dir needs a value")?);
-            }
-            "--rev" => {
-                i += 1;
-                rev = args.get(i).ok_or("--rev needs a value")?.clone();
-            }
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--rev" => rev = take_value(args, &mut i, "--rev")?,
             other => return Err(format!("unknown fetch argument {other}")),
         }
         i += 1;
     }
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let patterns: Vec<String> = REPO_PATHS.iter().map(|p| (*p).to_string()).collect();
     let commit = ensure_checkout(&dir.join("repo"), REPO_URL, &rev, &patterns)?;
-    let snapshot = Snapshot {
-        schema: 1,
-        repo_url: REPO_URL.to_string(),
-        repo_rev: commit.clone(),
-    };
-    let path = dir.join("snapshot.json");
-    fs::write(
-        &path,
-        serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    write_repo_snapshot(&dir, REPO_URL, &commit)?;
     println!(
         "conformance fetched: repo {} in {}",
         short(&commit),
@@ -130,7 +109,6 @@ struct FamilyInfo {
 
 #[derive(Serialize)]
 struct Summary {
-    schema: u32,
     repo_rev: String,
     suite_version: String,
     contract_version: String,
@@ -150,24 +128,18 @@ struct Summary {
 }
 
 struct Scanned {
-    snapshot: Snapshot,
+    snapshot: RepoSnapshot,
     summary: Summary,
 }
 
-fn read_snapshot(dir: &Path) -> Result<Snapshot, String> {
-    let path = dir.join("snapshot.json");
-    let text = fs::read_to_string(&path).map_err(|e| {
-        format!(
-            "cannot read {}: {e}; run `cargo xtask conformance fetch --dir {}` first",
-            path.display(),
+fn read_snapshot(dir: &Path) -> Result<RepoSnapshot, String> {
+    let snapshot = read_repo_snapshot(
+        dir,
+        &format!(
+            "run `cargo xtask conformance fetch --dir {}` first",
             dir.display()
-        )
-    })?;
-    let snapshot: Snapshot =
-        serde_json::from_str(&text).map_err(|e| format!("bad {}: {e}", path.display()))?;
-    if snapshot.schema != 1 {
-        return Err(format!("unsupported snapshot schema in {}", path.display()));
-    }
+        ),
+    )?;
     verify_head(&dir.join("repo"), &snapshot.repo_rev)?;
     Ok(snapshot)
 }
@@ -200,7 +172,6 @@ fn scan(dir: &Path) -> Result<Scanned, String> {
     let (nist_files, nist_with_volume) = parse_nist(&repo.join("nist").join("validation.json"))?;
     let nist_cases = nist_files.len();
     let summary = Summary {
-        schema: 1,
         repo_rev: snapshot.repo_rev.clone(),
         suite_version,
         contract_version,
@@ -279,9 +250,7 @@ fn extract_num_const(text: &str, name: &str) -> Option<u64> {
 }
 
 fn parse_kernels(path: &Path) -> Result<Vec<KernelEntry>, String> {
-    let text = read_text(path)?;
-    let value: Value =
-        serde_json::from_str(&text).map_err(|e| format!("bad {}: {e}", path.display()))?;
+    let value: Value = read_json(path, "expected a kernels JSON file")?;
     let list = value
         .get("kernels")
         .and_then(Value::as_array)
@@ -391,9 +360,7 @@ fn parse_nist(path: &Path) -> Result<(Vec<String>, usize), String> {
     if !path.is_file() {
         return Ok((Vec::new(), 0));
     }
-    let text = read_text(path)?;
-    let value: Value =
-        serde_json::from_str(&text).map_err(|e| format!("bad {}: {e}", path.display()))?;
+    let value: Value = read_json(path, "expected a validation JSON file")?;
     let Some(map) = value.as_object() else {
         return Err(format!("{} is not an object", path.display()));
     };
@@ -412,28 +379,16 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                dir = PathBuf::from(args.get(i).ok_or("--dir needs a value")?);
-            }
-            "--out" => {
-                i += 1;
-                out = Some(PathBuf::from(args.get(i).ok_or("--out needs a value")?));
-            }
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             other => return Err(format!("unknown report argument {other}")),
         }
         i += 1;
     }
     let out_dir = out.unwrap_or_else(|| dir.join("report"));
     let scanned = scan(&dir)?;
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let summary_path = out_dir.join("summary.json");
-    fs::write(
-        &summary_path,
-        serde_json::to_string_pretty(&scanned.summary).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| format!("cannot write {}: {e}", summary_path.display()))?;
+    write_json(&summary_path, &scanned.summary)?;
     write_kernels_tsv(&out_dir.join("kernels.tsv"), &scanned.summary.kernels)?;
     write_families_tsv(&out_dir.join("families.tsv"), &scanned.summary.families)?;
     let s = &scanned.summary;
@@ -498,18 +453,9 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--old" => {
-                i += 1;
-                old_dir = Some(PathBuf::from(args.get(i).ok_or("--old needs a value")?));
-            }
-            "--new" => {
-                i += 1;
-                new_dir = Some(PathBuf::from(args.get(i).ok_or("--new needs a value")?));
-            }
-            "--out" => {
-                i += 1;
-                out = Some(PathBuf::from(args.get(i).ok_or("--out needs a value")?));
-            }
+            "--old" => old_dir = Some(PathBuf::from(take_value(args, &mut i, "--old")?)),
+            "--new" => new_dir = Some(PathBuf::from(take_value(args, &mut i, "--new")?)),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             other => return Err(format!("unknown diff argument {other}")),
         }
         i += 1;
@@ -684,11 +630,7 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
             "nist_added": nist_added,
             "nist_removed": nist_removed,
         });
-        fs::write(
-            &out,
-            serde_json::to_string_pretty(&json).map_err(|e| e.to_string())? + "\n",
-        )
-        .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+        write_json(&out, &json)?;
         println!("wrote {}", out.display());
     }
     Ok(())

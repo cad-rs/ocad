@@ -12,11 +12,14 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::corpus_common::{
+    ensure_checkout, read_json, repo_root, short, take_value, verify_head, write_json,
+};
 
 const DEFAULT_DIR: &str = "temp/corpus/bool";
 const CASES_URL: &str = "https://github.com/tangency-labs/solidcore.git";
@@ -57,13 +60,6 @@ fn usage() -> String {
         .into()
 }
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf()
-}
-
 fn default_dir() -> PathBuf {
     repo_root().join(DEFAULT_DIR)
 }
@@ -74,10 +70,7 @@ fn default_dir() -> PathBuf {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Snapshot {
-    schema: u32,
-    cases_url: String,
     cases_rev: String,
-    tracking_url: String,
     tracking_rev: String,
 }
 
@@ -88,23 +81,13 @@ fn cmd_fetch(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                dir = PathBuf::from(args.get(i).ok_or("--dir needs a value")?);
-            }
-            "--cases-rev" => {
-                i += 1;
-                cases_rev = args.get(i).ok_or("--cases-rev needs a value")?.clone();
-            }
-            "--tracking-rev" => {
-                i += 1;
-                tracking_rev = args.get(i).ok_or("--tracking-rev needs a value")?.clone();
-            }
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--cases-rev" => cases_rev = take_value(args, &mut i, "--cases-rev")?,
+            "--tracking-rev" => tracking_rev = take_value(args, &mut i, "--tracking-rev")?,
             other => return Err(format!("unknown fetch argument {other}")),
         }
         i += 1;
     }
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let cases_commit = ensure_checkout(
         &dir.join("cases"),
         CASES_URL,
@@ -119,18 +102,10 @@ fn cmd_fetch(args: &[String]) -> Result<(), String> {
         &tracking_patterns,
     )?;
     let snapshot = Snapshot {
-        schema: 1,
-        cases_url: CASES_URL.to_string(),
         cases_rev: cases_commit.clone(),
-        tracking_url: TRACKING_URL.to_string(),
         tracking_rev: tracking_commit.clone(),
     };
-    let snapshot_path = dir.join("snapshot.json");
-    fs::write(
-        &snapshot_path,
-        serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| format!("cannot write {}: {e}", snapshot_path.display()))?;
+    write_json(&dir.join("snapshot.json"), &snapshot)?;
     println!(
         "bool-corpus fetched: cases {} tracking {} in {}",
         short(&cases_commit),
@@ -138,131 +113,6 @@ fn cmd_fetch(args: &[String]) -> Result<(), String> {
         dir.display()
     );
     Ok(())
-}
-
-fn short(rev: &str) -> &str {
-    &rev[..rev.len().min(12)]
-}
-
-fn ensure_checkout(
-    dest: &Path,
-    url: &str,
-    rev: &str,
-    sparse_patterns: &[String],
-) -> Result<String, String> {
-    if dest.join(".git").is_dir() {
-        let origin = git(dest, &["remote", "get-url", "origin"])?;
-        if !same_origin(&origin, url) {
-            return Err(format!(
-                "{} has origin {origin:?}, expected {url:?}; remove it and re-run",
-                dest.display()
-            ));
-        }
-        if git(dest, &["rev-parse", "HEAD"]).is_ok() {
-            let status = git(dest, &["status", "--porcelain", "--untracked-files=all"])?;
-            if !status.is_empty() {
-                return Err(format!(
-                    "{} has local changes; remove it and re-run",
-                    dest.display()
-                ));
-            }
-        }
-    } else {
-        if dest.exists() {
-            return Err(format!(
-                "{} exists and is not a git checkout; remove it and re-run",
-                dest.display()
-            ));
-        }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-        let output = Command::new("git")
-            .args(["init", "--quiet"])
-            .arg(dest)
-            .output()
-            .map_err(|e| format!("failed to run git init: {e}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "git init failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        git(dest, &["remote", "add", "origin", url])?;
-    }
-    git(dest, &["config", "core.sparseCheckout", "true"])?;
-    git(dest, &["config", "core.sparseCheckoutCone", "false"])?;
-    let info_dir = dest.join(".git").join("info");
-    fs::create_dir_all(&info_dir)
-        .map_err(|e| format!("cannot create {}: {e}", info_dir.display()))?;
-    fs::write(
-        info_dir.join("sparse-checkout"),
-        format!("{}\n", sparse_patterns.join("\n")),
-    )
-    .map_err(|e| format!("cannot write sparse-checkout: {e}"))?;
-    git(
-        dest,
-        &[
-            "fetch",
-            "--quiet",
-            "--depth",
-            "1",
-            "--filter=blob:none",
-            "origin",
-            rev,
-        ],
-    )?;
-    let commit = git(dest, &["rev-parse", "FETCH_HEAD"])?;
-    git(
-        dest,
-        &[
-            "-c",
-            "advice.detachedHead=false",
-            "checkout",
-            "--quiet",
-            "--detach",
-            "--force",
-            "FETCH_HEAD",
-        ],
-    )?;
-    let head = git(dest, &["rev-parse", "HEAD"])?;
-    if head != commit {
-        return Err(format!(
-            "checkout mismatch in {}: HEAD is {head}, expected {commit}",
-            dest.display()
-        ));
-    }
-    Ok(commit)
-}
-
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    } else {
-        Err(format!(
-            "git {} in {} failed: {}",
-            args.join(" "),
-            dir.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
-}
-
-fn same_origin(origin: &str, expected: &str) -> bool {
-    let clean = |s: &str| {
-        s.trim()
-            .trim_end_matches('/')
-            .trim_end_matches(".git")
-            .to_ascii_lowercase()
-    };
-    clean(origin) == clean(expected)
 }
 
 // ---------------------------------------------------------------------------
@@ -393,14 +243,8 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                dir = PathBuf::from(args.get(i).ok_or("--dir needs a value")?);
-            }
-            "--out" => {
-                i += 1;
-                out = Some(PathBuf::from(args.get(i).ok_or("--out needs a value")?));
-            }
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             other => return Err(format!("unknown report argument {other}")),
         }
         i += 1;
@@ -411,21 +255,14 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
     let pin_tests_summary = summarize(&scanned.pin_tests);
     let bench_summary = summarize_bench(&scanned.bench);
     let report = ReportOut {
-        schema: 1,
         snapshot: scanned.snapshot.clone(),
         rig: rig_summary,
         pin_tests: pin_tests_summary,
         bench: bench_summary,
         drift: scanned.drift,
     };
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let report_json = out_dir.join("summary.json");
-    fs::write(
-        &report_json,
-        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| format!("cannot write {}: {e}", report_json.display()))?;
+    write_json(&report_json, &report)?;
     write_cases_tsv(&out_dir.join("rig_cases.tsv"), &scanned.rig.cases)?;
     write_calls_tsv(&out_dir.join("rig_calls.tsv"), &scanned.rig.calls)?;
     write_calls_tsv(
@@ -450,7 +287,6 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
 
 #[derive(Serialize)]
 struct ReportOut {
-    schema: u32,
     snapshot: Snapshot,
     rig: CorpusSummary,
     pin_tests: CorpusSummary,
@@ -734,16 +570,13 @@ fn esc(s: &str) -> String {
 }
 
 fn scan_snapshot(dir: &Path) -> Result<Scanned, String> {
-    let snapshot_path = dir.join("snapshot.json");
-    let text = fs::read_to_string(&snapshot_path).map_err(|e| {
-        format!(
-            "cannot read {}: {e}; run `cargo xtask bool-corpus fetch --dir {}` first",
-            snapshot_path.display(),
+    let snapshot: Snapshot = read_json(
+        &dir.join("snapshot.json"),
+        &format!(
+            "run `cargo xtask bool-corpus fetch --dir {}` first",
             dir.display()
-        )
-    })?;
-    let snapshot: Snapshot =
-        serde_json::from_str(&text).map_err(|e| format!("bad {}: {e}", snapshot_path.display()))?;
+        ),
+    )?;
     verify_head(&dir.join("cases"), &snapshot.cases_rev)?;
     verify_head(&dir.join("tracking"), &snapshot.tracking_rev)?;
     let mut cache = HashMap::new();
@@ -786,22 +619,6 @@ fn scan_snapshot(dir: &Path) -> Result<Scanned, String> {
         bench,
         drift,
     })
-}
-
-fn verify_head(dest: &Path, expected: &str) -> Result<(), String> {
-    let head = git(dest, &["rev-parse", "HEAD"]).map_err(|e| {
-        format!(
-            "{} is not a fetched snapshot ({e}); run `cargo xtask bool-corpus fetch`",
-            dest.display()
-        )
-    })?;
-    if head != expected {
-        return Err(format!(
-            "snapshot mismatch in {}: HEAD is {head}, snapshot.json says {expected}; re-run `cargo xtask bool-corpus fetch`",
-            dest.display()
-        ));
-    }
-    Ok(())
 }
 
 fn attach_outcomes(
@@ -1249,18 +1066,9 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--old" => {
-                i += 1;
-                old_dir = Some(PathBuf::from(args.get(i).ok_or("--old needs a value")?));
-            }
-            "--new" => {
-                i += 1;
-                new_dir = Some(PathBuf::from(args.get(i).ok_or("--new needs a value")?));
-            }
-            "--out" => {
-                i += 1;
-                out = Some(PathBuf::from(args.get(i).ok_or("--out needs a value")?));
-            }
+            "--old" => old_dir = Some(PathBuf::from(take_value(args, &mut i, "--old")?)),
+            "--new" => new_dir = Some(PathBuf::from(take_value(args, &mut i, "--new")?)),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             other => return Err(format!("unknown diff argument {other}")),
         }
         i += 1;
@@ -1300,22 +1108,13 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     }
     if let Some(out) = out {
         let report = DiffOut {
-            schema: 1,
             old_snapshot: old.snapshot,
             new_snapshot: new.snapshot,
             rig,
             pin_tests,
             bench,
         };
-        if let Some(parent) = out.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-        fs::write(
-            &out,
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())? + "\n",
-        )
-        .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+        write_json(&out, &report)?;
         println!("wrote {}", out.display());
     }
     Ok(())
@@ -1323,7 +1122,6 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
 
 #[derive(Serialize)]
 struct DiffOut {
-    schema: u32,
     old_snapshot: Snapshot,
     new_snapshot: Snapshot,
     rig: CorpusDiff,

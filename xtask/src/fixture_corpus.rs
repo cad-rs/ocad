@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::corpus_common::{
-    ensure_checkout, file_sha256, rel_path, repo_root, short, verify_head, walk_files,
+    diff_maps, ensure_checkout, file_sha256, read_json, rel_path, repo_root, short, take_value,
+    verify_head, walk_files, write_json,
 };
 
 const DEFAULT_DIR: &str = "temp/corpus/fixtures";
@@ -65,7 +66,6 @@ fn default_dir() -> PathBuf {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Snapshot {
-    schema: u32,
     usd_rev: String,
     spring_rev: String,
     cadrs_rev: String,
@@ -84,10 +84,7 @@ fn cmd_fetch(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                dir = PathBuf::from(args.get(i).ok_or("--dir needs a value")?);
-            }
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
             other => return Err(format!("unknown fetch argument {other}")),
         }
         i += 1;
@@ -102,17 +99,11 @@ fn cmd_fetch(args: &[String]) -> Result<(), String> {
     )?;
     fetch_repo(&dir.join("cadrs"), CADRS_URL, &cadrs_rev, CADRS_PATHS)?;
     let snapshot = Snapshot {
-        schema: 1,
         usd_rev: usd_rev.clone(),
         spring_rev: spring_rev.clone(),
         cadrs_rev: cadrs_rev.clone(),
     };
-    let path = dir.join("snapshot.json");
-    fs::write(
-        &path,
-        serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    write_json(&dir.join("snapshot.json"), &snapshot)?;
     println!(
         "fixture-corpus fetched: usd {} springrep {} cadrs {} in {}",
         short(&usd_rev),
@@ -146,7 +137,6 @@ struct ExpectedEntry {
 
 #[derive(Serialize)]
 struct Summary {
-    schema: u32,
     usd_rev: String,
     spring_rev: String,
     cadrs_rev: String,
@@ -167,19 +157,13 @@ struct Scanned {
 }
 
 fn read_snapshot(dir: &Path) -> Result<Snapshot, String> {
-    let path = dir.join("snapshot.json");
-    let text = fs::read_to_string(&path).map_err(|e| {
-        format!(
-            "cannot read {}: {e}; run `cargo xtask fixture-corpus fetch --dir {}` first",
-            path.display(),
+    let snapshot: Snapshot = read_json(
+        &dir.join("snapshot.json"),
+        &format!(
+            "run `cargo xtask fixture-corpus fetch --dir {}` first",
             dir.display()
-        )
-    })?;
-    let snapshot: Snapshot =
-        serde_json::from_str(&text).map_err(|e| format!("bad {}: {e}", path.display()))?;
-    if snapshot.schema != 1 {
-        return Err(format!("unsupported snapshot schema in {}", path.display()));
-    }
+        ),
+    )?;
     verify_head(&dir.join("usd"), &snapshot.usd_rev)?;
     verify_head(&dir.join("springrep"), &snapshot.spring_rev)?;
     verify_head(&dir.join("cadrs"), &snapshot.cadrs_rev)?;
@@ -257,7 +241,6 @@ fn scan(dir: &Path) -> Result<Scanned, String> {
         *cadrs_groups.entry(group).or_default() += 1;
     }
     let summary = Summary {
-        schema: 1,
         usd_rev: snapshot.usd_rev.clone(),
         spring_rev: snapshot.spring_rev.clone(),
         cadrs_rev: snapshot.cadrs_rev.clone(),
@@ -376,10 +359,7 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                dir = PathBuf::from(args.get(i).ok_or("--dir needs a value")?);
-            }
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
             "--out" => {
                 i += 1;
                 out = Some(PathBuf::from(args.get(i).ok_or("--out needs a value")?));
@@ -390,14 +370,8 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
     }
     let out_dir = out.unwrap_or_else(|| dir.join("report"));
     let scanned = scan(&dir)?;
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
     let summary_path = out_dir.join("summary.json");
-    fs::write(
-        &summary_path,
-        serde_json::to_string_pretty(&scanned.summary).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| format!("cannot write {}: {e}", summary_path.display()))?;
+    write_json(&summary_path, &scanned.summary)?;
     write_usd_tsv(&out_dir.join("usd_breps.tsv"), &scanned.summary)?;
     write_spring_tsv(&out_dir.join("springrep_fixtures.tsv"), &scanned.summary)?;
     write_cadrs_tsv(&out_dir.join("cadrs_fixtures.tsv"), &scanned.summary)?;
@@ -503,18 +477,9 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--old" => {
-                i += 1;
-                old_dir = Some(PathBuf::from(args.get(i).ok_or("--old needs a value")?));
-            }
-            "--new" => {
-                i += 1;
-                new_dir = Some(PathBuf::from(args.get(i).ok_or("--new needs a value")?));
-            }
-            "--out" => {
-                i += 1;
-                out = Some(PathBuf::from(args.get(i).ok_or("--out needs a value")?));
-            }
+            "--old" => old_dir = Some(PathBuf::from(take_value(args, &mut i, "--old")?)),
+            "--new" => new_dir = Some(PathBuf::from(take_value(args, &mut i, "--new")?)),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             other => return Err(format!("unknown diff argument {other}")),
         }
         i += 1;
@@ -523,33 +488,17 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     let new_dir = new_dir.ok_or("diff needs --new DIR")?;
     let old = scan(&old_dir)?;
     let new = scan(&new_dir)?;
-    let mut usd_added = Vec::new();
-    let mut usd_removed = Vec::new();
-    let mut usd_changed = Vec::new();
-    let old_usd: BTreeMap<&str, &FileInfo> = old
-        .summary
-        .usd_files
-        .iter()
-        .map(|f| (f.path.as_str(), f))
-        .collect();
-    let new_usd: BTreeMap<&str, &FileInfo> = new
-        .summary
-        .usd_files
-        .iter()
-        .map(|f| (f.path.as_str(), f))
-        .collect();
-    for (path, a) in &old_usd {
-        match new_usd.get(path) {
-            None => usd_removed.push((*path).to_string()),
-            Some(b) if a.sha256 != b.sha256 => usd_changed.push((*path).to_string()),
-            _ => {}
-        }
-    }
-    for path in new_usd.keys() {
-        if !old_usd.contains_key(path) {
-            usd_added.push((*path).to_string());
-        }
-    }
+    let sha_map = |files: &[FileInfo]| -> BTreeMap<String, String> {
+        files
+            .iter()
+            .map(|f| (f.path.clone(), f.sha256.clone()))
+            .collect()
+    };
+    let usd = diff_maps(
+        &sha_map(&old.summary.usd_files),
+        &sha_map(&new.summary.usd_files),
+    );
+    let (mut usd_added, mut usd_removed, mut usd_changed) = (usd.added, usd.removed, usd.changed);
     let mut exp_added = Vec::new();
     let mut exp_removed = Vec::new();
     let mut exp_changed = Vec::new();
@@ -577,60 +526,17 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
             exp_added.push((*name).to_string());
         }
     }
-    let mut sp_added = Vec::new();
-    let mut sp_removed = Vec::new();
-    let mut sp_changed = Vec::new();
-    let old_sp: BTreeMap<&str, &FileInfo> = old
-        .summary
-        .spring_files
-        .iter()
-        .map(|f| (f.path.as_str(), f))
-        .collect();
-    let new_sp: BTreeMap<&str, &FileInfo> = new
-        .summary
-        .spring_files
-        .iter()
-        .map(|f| (f.path.as_str(), f))
-        .collect();
-    for (path, a) in &old_sp {
-        match new_sp.get(path) {
-            None => sp_removed.push((*path).to_string()),
-            Some(b) if a.sha256 != b.sha256 => sp_changed.push((*path).to_string()),
-            _ => {}
-        }
-    }
-    for path in new_sp.keys() {
-        if !old_sp.contains_key(path) {
-            sp_added.push((*path).to_string());
-        }
-    }
-    let mut cadrs_added = Vec::new();
-    let mut cadrs_removed = Vec::new();
-    let mut cadrs_changed = Vec::new();
-    let old_cadrs: BTreeMap<&str, &FileInfo> = old
-        .summary
-        .cadrs_files
-        .iter()
-        .map(|f| (f.path.as_str(), f))
-        .collect();
-    let new_cadrs: BTreeMap<&str, &FileInfo> = new
-        .summary
-        .cadrs_files
-        .iter()
-        .map(|f| (f.path.as_str(), f))
-        .collect();
-    for (path, a) in &old_cadrs {
-        match new_cadrs.get(path) {
-            None => cadrs_removed.push((*path).to_string()),
-            Some(b) if a.sha256 != b.sha256 => cadrs_changed.push((*path).to_string()),
-            _ => {}
-        }
-    }
-    for path in new_cadrs.keys() {
-        if !old_cadrs.contains_key(path) {
-            cadrs_added.push((*path).to_string());
-        }
-    }
+    let sp = diff_maps(
+        &sha_map(&old.summary.spring_files),
+        &sha_map(&new.summary.spring_files),
+    );
+    let (mut sp_added, mut sp_removed, mut sp_changed) = (sp.added, sp.removed, sp.changed);
+    let cadrs = diff_maps(
+        &sha_map(&old.summary.cadrs_files),
+        &sha_map(&new.summary.cadrs_files),
+    );
+    let (mut cadrs_added, mut cadrs_removed, mut cadrs_changed) =
+        (cadrs.added, cadrs.removed, cadrs.changed);
     for list in [
         &mut usd_added,
         &mut usd_removed,
@@ -699,11 +605,7 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
             "cadrs_removed": cadrs_removed,
             "cadrs_changed": cadrs_changed,
         });
-        fs::write(
-            &out,
-            serde_json::to_string_pretty(&json).map_err(|e| e.to_string())? + "\n",
-        )
-        .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+        write_json(&out, &json)?;
         println!("wrote {}", out.display());
     }
     Ok(())
