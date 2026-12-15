@@ -91,17 +91,23 @@ impl<'a> SurfaceEval<'a> {
         matches!(self.surface, Surface::Plane(_))
     }
 
-    /// Whether `pos` sits at a cone apex: the angular coordinate is
-    /// undefined there (`atan2` at zero radius) and any angle evaluates to
-    /// the same position.
+    /// Whether `pos` sits at a revolution pole (a cone apex or a sphere
+    /// pole): the angular coordinate is undefined there (`atan2` at zero
+    /// radius) and any angle evaluates to the same position.
     pub(crate) fn at_angular_pole(&self, pos: Point3<f64>) -> bool {
-        let Surface::Cone(s) = self.surface else {
-            return false;
+        let (origin, axis, scale) = match self.surface {
+            Surface::Cone(s) => {
+                let d = pos - s.apex();
+                let along = d.dot(&s.axis());
+                return (d - along * s.axis()).norm() <= 1e-9 * (1.0 + along.abs());
+            }
+            Surface::Sphere(s) => (s.center(), s.z_dir(), 1.0 + s.radius()),
+            _ => return false,
         };
-        let d = pos - s.apex();
-        let along = d.dot(&s.axis());
-        let radial = d - along * s.axis();
-        radial.norm() <= 1e-9 * (1.0 + along.abs())
+        let d = pos - origin;
+        let along = d.dot(&axis);
+        let radial = d - along * axis;
+        radial.norm() <= 1e-9 * scale
     }
 
     fn wrap_axis(u: f64, closed: bool, lo: f64, hi: f64) -> f64 {

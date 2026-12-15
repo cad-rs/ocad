@@ -851,29 +851,29 @@ pub(crate) fn mesh_face(
             }
             boundaries.push(Boundary { nodes });
         } else if boundaries.is_empty() {
-        let boundary = if winding.len() == 1 {
-            build_cap_boundary(
-                &winding[0],
-                &poles,
-                &geometry.surface,
-                &eval,
-                geometry.sense,
-                pool,
-                params,
-            )?
-        } else if winding.len() == 2 {
-            build_band_boundary(
-                &winding,
-                &geometry.surface,
-                &eval,
-                geometry.sense,
-                pool,
-                params,
-            )?
-        } else {
-            return Err(TessError::UnsupportedSurface);
-        };
-        boundaries.push(Boundary { nodes: boundary });
+            let boundary = if winding.len() == 1 {
+                build_cap_boundary(
+                    &winding[0],
+                    &poles,
+                    &geometry.surface,
+                    &eval,
+                    geometry.sense,
+                    pool,
+                    params,
+                )?
+            } else if winding.len() == 2 {
+                build_band_boundary(
+                    &winding,
+                    &geometry.surface,
+                    &eval,
+                    geometry.sense,
+                    pool,
+                    params,
+                )?
+            } else {
+                return Err(TessError::UnsupportedSurface);
+            };
+            boundaries.push(Boundary { nodes: boundary });
         } else {
             debug_line("winding+regular mix rejected");
             return Err(TessError::UnsupportedSurface);
