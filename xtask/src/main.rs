@@ -13,6 +13,8 @@
 //! - `bench-corpus`: fetch, catalog and diff the shared B-rep benchmark case snapshots.
 //! - `bool-bench`: fetch, catalog and diff the boolean benchmark datasets and baseline.
 //! - `fixture-corpus`: fetch, catalog and diff the small BRep/STEP fixture snapshots.
+//! - `mfcad-corpus`: metadata catalog and subset extract for the MFCAD label corpus.
+//! - `mesh-corpus`: fetch, catalog and diff the mesh fixture snapshots.
 //!
 //! The DRAW test tool runs standalone as its own private crate
 //! (`cargo run -p ocad-draw -- ...`), not as an xtask subcommand: it grew a
@@ -29,6 +31,8 @@ mod conformance;
 mod corpus_common;
 mod fixture_corpus;
 mod gen_pf_tests;
+mod mesh_corpus;
+mod mfcad_corpus;
 mod probe_ext;
 mod probe_intss;
 mod probe_nurbs;
@@ -306,9 +310,17 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             fixture_corpus::run(&rest)
         }
+        Some("mfcad-corpus") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            mfcad_corpus::run(&rest)
+        }
+        Some("mesh-corpus") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            mesh_corpus::run(&rest)
+        }
         _ => {
             eprintln!(
-                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|ssi-corpus|bool-corpus|step-corpus|conformance|bench-corpus|bool-bench|fixture-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
+                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|ssi-corpus|bool-corpus|step-corpus|conformance|bench-corpus|bool-bench|fixture-corpus|mfcad-corpus|mesh-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
             );
             return ExitCode::from(2);
         }

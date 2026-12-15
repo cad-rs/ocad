@@ -198,3 +198,53 @@ pub fn rel_path(root: &Path, path: &Path) -> String {
         .to_string_lossy()
         .replace('\\', "/")
 }
+
+/// Fetch `rev` as a metadata-only (trees, no blobs) partial clone. No files
+/// are checked out; use `git ls-tree`/`git show` against the returned commit.
+pub fn ensure_metadata_checkout(dest: &Path, url: &str, rev: &str) -> Result<String, String> {
+    if dest.join(".git").is_dir() {
+        let origin = git(dest, &["remote", "get-url", "origin"])?;
+        if !same_origin(&origin, url) {
+            return Err(format!(
+                "{} has origin {origin:?}, expected {url:?}; remove it and re-run",
+                dest.display()
+            ));
+        }
+    } else {
+        if dest.exists() {
+            return Err(format!(
+                "{} exists and is not a git checkout; remove it and re-run",
+                dest.display()
+            ));
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let output = Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(dest)
+            .output()
+            .map_err(|e| format!("failed to run git init: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "git init failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        git(dest, &["remote", "add", "origin", url])?;
+    }
+    git(
+        dest,
+        &[
+            "fetch",
+            "--quiet",
+            "--depth",
+            "1",
+            "--filter=blob:none",
+            "origin",
+            rev,
+        ],
+    )?;
+    git(dest, &["rev-parse", "FETCH_HEAD"])
+}

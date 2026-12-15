@@ -29,7 +29,9 @@ const SPRING_PATHS: &[&str] = &["/tests/fixtures/", "/LICENSE-APACHE", "/LICENSE
 const CADRS_URL: &str = "https://github.com/netrondev/cadrs.git";
 const CADRS_PIN: &str = "ab8ddd640ee37b10dc2685bfc239caee9fea5825";
 const CADRS_PATHS: &[&str] = &[
-    "/crates/cadrs_kernel/tests/usd_brep_files.rs",
+    "/crates/cadrs_kernel/tests/",
+    "/fixtures/",
+    "/scenarios/",
     "/LICENSE-APACHE",
     "/LICENSE-MIT",
 ];
@@ -155,6 +157,8 @@ struct Summary {
     spring_files: Vec<FileInfo>,
     spring_step_count: usize,
     spring_notice_count: usize,
+    cadrs_files: Vec<FileInfo>,
+    cadrs_groups: BTreeMap<String, usize>,
 }
 
 struct Scanned {
@@ -228,6 +232,30 @@ fn scan(dir: &Path) -> Result<Scanned, String> {
         .iter()
         .filter(|f| f.path.to_ascii_lowercase().contains("notice"))
         .count();
+    let mut cadrs_files = Vec::new();
+    for (prefix, sub) in [
+        (
+            "tests",
+            dir.join("cadrs")
+                .join("crates")
+                .join("cadrs_kernel")
+                .join("tests"),
+        ),
+        ("fixtures", dir.join("cadrs").join("fixtures")),
+        ("scenarios", dir.join("cadrs").join("scenarios")),
+    ] {
+        let mut files = file_infos(&sub, None)?;
+        for f in &mut files {
+            f.path = format!("{prefix}/{}", f.path);
+        }
+        cadrs_files.extend(files);
+    }
+    cadrs_files.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut cadrs_groups = BTreeMap::new();
+    for f in &cadrs_files {
+        let group = f.path.split('/').next().unwrap_or("").to_string();
+        *cadrs_groups.entry(group).or_default() += 1;
+    }
     let summary = Summary {
         schema: 1,
         usd_rev: snapshot.usd_rev.clone(),
@@ -240,6 +268,8 @@ fn scan(dir: &Path) -> Result<Scanned, String> {
         spring_files,
         spring_step_count,
         spring_notice_count,
+        cadrs_files,
+        cadrs_groups,
     };
     Ok(Scanned { snapshot, summary })
 }
@@ -370,6 +400,7 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
     .map_err(|e| format!("cannot write {}: {e}", summary_path.display()))?;
     write_usd_tsv(&out_dir.join("usd_breps.tsv"), &scanned.summary)?;
     write_spring_tsv(&out_dir.join("springrep_fixtures.tsv"), &scanned.summary)?;
+    write_cadrs_tsv(&out_dir.join("cadrs_fixtures.tsv"), &scanned.summary)?;
     let s = &scanned.summary;
     println!(
         "fixture-corpus snapshot: usd {} springrep {} cadrs {}",
@@ -395,6 +426,15 @@ fn cmd_report(args: &[String]) -> Result<(), String> {
         s.spring_files.len(),
         s.spring_step_count,
         s.spring_notice_count
+    );
+    println!(
+        "cadrs fixtures: files={} groups={}",
+        s.cadrs_files.len(),
+        s.cadrs_groups
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
     );
     println!("wrote {}", summary_path.display());
     Ok(())
@@ -426,6 +466,14 @@ fn write_usd_tsv(path: &Path, s: &Summary) -> Result<(), String> {
             exp.map(|e| format!("{:?}", e.area)).unwrap_or_default(),
             exp.is_some()
         );
+    }
+    fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn write_cadrs_tsv(path: &Path, s: &Summary) -> Result<(), String> {
+    let mut out = String::from("path\tbytes\tsha256\n");
+    for f in &s.cadrs_files {
+        let _ = writeln!(out, "{}\t{}\t{}", f.path, f.bytes, f.sha256);
     }
     fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
@@ -556,6 +604,33 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
             sp_added.push((*path).to_string());
         }
     }
+    let mut cadrs_added = Vec::new();
+    let mut cadrs_removed = Vec::new();
+    let mut cadrs_changed = Vec::new();
+    let old_cadrs: BTreeMap<&str, &FileInfo> = old
+        .summary
+        .cadrs_files
+        .iter()
+        .map(|f| (f.path.as_str(), f))
+        .collect();
+    let new_cadrs: BTreeMap<&str, &FileInfo> = new
+        .summary
+        .cadrs_files
+        .iter()
+        .map(|f| (f.path.as_str(), f))
+        .collect();
+    for (path, a) in &old_cadrs {
+        match new_cadrs.get(path) {
+            None => cadrs_removed.push((*path).to_string()),
+            Some(b) if a.sha256 != b.sha256 => cadrs_changed.push((*path).to_string()),
+            _ => {}
+        }
+    }
+    for path in new_cadrs.keys() {
+        if !old_cadrs.contains_key(path) {
+            cadrs_added.push((*path).to_string());
+        }
+    }
     for list in [
         &mut usd_added,
         &mut usd_removed,
@@ -566,6 +641,9 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
         &mut sp_added,
         &mut sp_removed,
         &mut sp_changed,
+        &mut cadrs_added,
+        &mut cadrs_removed,
+        &mut cadrs_changed,
     ] {
         list.sort();
     }
@@ -588,6 +666,9 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
         ("springrep added", &sp_added),
         ("springrep removed", &sp_removed),
         ("springrep changed", &sp_changed),
+        ("cadrs added", &cadrs_added),
+        ("cadrs removed", &cadrs_removed),
+        ("cadrs changed", &cadrs_changed),
     ] {
         if !list.is_empty() {
             println!("{label} ({}): {}", list.len(), list.join(", "));
@@ -614,6 +695,9 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
             "springrep_added": sp_added,
             "springrep_removed": sp_removed,
             "springrep_changed": sp_changed,
+            "cadrs_added": cadrs_added,
+            "cadrs_removed": cadrs_removed,
+            "cadrs_changed": cadrs_changed,
         });
         fs::write(
             &out,
