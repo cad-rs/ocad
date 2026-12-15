@@ -296,3 +296,27 @@
 
 > *调研记录（2026-12-15）。所有源码核对均为只读；rcad-step 的照搬授权按用户本次会话指令记录，实际搬入代码时在提交信息与 `docs/tech-selection.md` TS-24 中逐项注明来源文件与行号。*
 
+
+---
+
+## 6. 细分（Tessellation，2026-12-15）
+
+**调研问题**：`ocad-tess` 如何按 OCCT 的行为口径把 B-rep 面/边细分为渲染网格与边折线，同时保持自制 CDT（TS-23）与确定性（5.3）？核对范围：OCCT 8.0.2 `TKMesh/BRepMesh` 与 `GCPnts_TangentialDeflection`（只读行为参照）；本地快照 `temp/face-window-survey/repos` 中的 springrep、SolidCore、brepkit、popkern、Workpiece、cadrs 的细分实现（只读）。
+
+| 实现 | 总体流程 | 边与周期/缝线/极点 | 面三角化与加密 | 可借鉴点与许可 |
+|---|---|---|---|---|
+| **OCCT 8.0.2**（LGPL，行为真值，只读） | `BRepMesh_Context` 六阶段：ModelBuilder → EdgeDiscret → ModelHealer → PreProcessor → FaceDiscret → PostProcessor；每面独立网格化，最终挂到面 `Poly_Triangulation` | `BRepMesh_CurveTessellator` 用 `GCPnts_TangentialDeflection`（弦高+角度+最小点数，圆/椭圆最少点阈值 4），共享边折线；`BRepMesh_BaseMeshAlgo` 从 pcurve 注册边界节点与固定约束，缝边同位置 pcurve 标 `INTERNAL`；`BRepMesh_DefaultRangeSplitter` 按曲面参数范围/长度算 UV 网格尺度；`BRepMesh_ModelPreProcessor` 对 Cone 缝边补切点 | `BRepMesh_Delaun`（Watson 增量 Delaunay，另有 Delabella 实现）在 UV 平面建约束 Delaunay；`BRepMesh_DelaunayNodeInsertionMeshAlgo` 插入内部节点（含参数域 seed 网格），`BRepMesh_DelaunayDeflectionControlMeshAlgo::optimizeMesh` 按三角形质心法向偏差/边中点偏差/角度偏差迭代插点，最多 11 轮；`BRepMesh_GeomTool::CellsCount` 按曲面类型给单元数 | 行为基线：边先离散、UV 约束三角化、按弦高+法向角度自适应插点、周期面尺度与缝/极点特判。`src/ModelingAlgorithms/TKMesh/BRepMesh/{BRepMesh_GeomTool.cxx,BRepMesh_CurveTessellator.cxx,BRepMesh_DefaultRangeSplitter.cxx,BRepMesh_BaseMeshAlgo.cxx,BRepMesh_DelaunayNodeInsertionMeshAlgo.hxx,BRepMesh_DelaunayDeflectionControlMeshAlgo.hxx,BRepMesh_ModelPreProcessor.cxx}`、`src/ModelingData/TKGeomBase/GCPnts/GCPnts_TangentialDeflection.cxx` |
+| **springrep**（MIT OR Apache-2.0） | `src/mesh/mod.rs::tessellate` 全局共享边采样（顶点→边→面），每面在参数平面做约束 Delaunay 并加密 | `edge_params`：Line 两端点、Circle 解析弦高步长、其余按 knot 分段自适应细分 + `coarsen`；`one_sheet` 把周期面边界按整周期平移到同一展开；`snap_repeats` 合并同 3D 点的舍入重复 UV；`uncross` 对 UV 弦交叉处细分曲线段；极点用 `pole` 方向处理 | `mesh/cdt.rs` 自制 CDT：包围盒四角、点插入+Lawson 翻转、约束边用 Sloan 交叉翻转恢复；`face.rs` 按曲面物理度量算 `(scale.x,scale.y)`，插入边界后从左边界段分类内部三角形，再按质心/边中点/法向转角/形状（收缩率）加密，失败回退质心/外心；`predicates.rs` 精确 orient（Shewchuk 过滤 + 精确展开）与 in_circle | 与 TS-23 最贴近的自研实现：无第三方 CDT；`ocad-tess` 的 CDT 骨架、边界跨交拆分、周期 unwrap、极点处理与加密策略参考其结构并改写为 ocad 自有类型/错误/投影（未逐行照搬，按 MIT OR Apache-2.0 记录出处与署名） |
+| **SolidCore**（Apache-2.0） | `solidcore-tess` 两面路径：display `plan` 逐面 UV 参数化 + CPU/GPU 求值；mesh 路径 `mesh()` 逐面约束 Delaunay + 晶格 seed + Ruppert shaping | 每条边只采样一次并共享（plan 产出参数与三角形，邻面共享边界顶点）；`pole.rs` 专门合并极点节点；`ring.rs` 处理整圈/闭合面 | 使用第三方 `spade 2.15` 做 CDT（非自制），`mesher/cdt.rs` 缩放 UV 后插入边界/细化；`spec.rs` 有 Ruppert 最小角塑形（≤30°）与 chord/尺寸约束；支持平面紧凑模式 | 工程形态可借鉴：边共享、极点规则、mesh/display 分层、饱和时带统计失败；但 CDT 依赖 spade，而 TS-23 要求自制 CDT，故只作参照未移植 |
+| **brepkit**（AGPL-3.0，只读不取） | `crates/operations/src/tessellate/`：边采样 → 平面面 `planar.rs` CDT/shared with holes → 非平面 `nonplanar.rs` 专用条带/球/环面/CDT → `solid.rs` 汇总焊接 | `edge_sampling.rs` 解析圆范围/弦高分段；`solid.rs` 预计算每条边共享折线（引 Stöger & Kurka 2003）；`mesh_ops.rs` 去重、拆夹点弦、焊接边界 | 曲面按类型分派：圆柱条带、纬度带、球三角、环面带、一般非平面 CDT；`polygon_self_crosses`、`cover_by_winding` 处理自交/绕数 | 仅作算法形态参考（自交/绕数/共享边/极点分派）；AGPL 代码不取用 |
+| **popkern**（开源） | `crates/popkern-mesh`：boundary-first 方案，边/边界首插入，周期面展开（atlas/unwrap），三角化后 3D 倾斜/曲率加密 | `boundary_first_*`：unwrap、环条件、缝/极点/锥顶开发；`tessellate_edge_tests`、`closed_edge_sampling`、`pinched_wall_watertight` 等测试覆盖窄缝/极点和闭合边采样 | `boundary_first_cdt_insert.rs`、`trim*.rs`、`trim_clip.rs`（裁剪）、`tilt_refine.rs` + `surface_delaunay_flip`（3D Delaunay flips/倾角优化）、`facet_angle_bound.rs` | 外部边界优先、周期面展开和窄缝/夹点测试覆盖值得作为后续鲁棒性用例参考；未取源码 |
+| **Workpiece**（MIT/Apache-2.0） | 本快照 `ops/step/src/mesh.rs` 只做 STL/3MF 网格文件导入（三角面成面），不是 B-rep 细分器 | — | — | 细分层面无可借鉴实现 |
+| **cadrs**（MIT OR Apache-2.0） | 未逐行核对；本地源码显示 STEP/渲染链路自研，`cadrs_fea/mesh.rs` 面向 FEA，非本次核心 | — | — | 后续需要时再读 |
+
+### 行业收敛与对 ocad-tess 的结论
+
+1. **共同骨架是“边共享→参数域约束三角化→弦高/角度加密”**：OCCT、springrep、SolidCore、brepkit、popkern 都先按弦高+角度离散边并尽量让相邻面共享边折线，再在各面 UV 域构造带边界约束的三角网，最后按曲面偏差/法向转角插内部点。差别在能否处理周期无缝边、极点、窄缝自交。
+2. **UV 度量与参数化尺度是性能关键**：springrep 用曲面物理导数/曲率算各轴缩放；OCCT 用 `DefaultRangeSplitter` 的弧长/分辨率算 delta 与 cells；本仓首版按 bbox 归一化导致圆锥沟槽面在 0.05 mm 下被过度细分（~3000 三角/面），改成按平均 |dS/du|、|dS/dv| 做物理尺度后同面降到 67 三角（实测见 TS-23 进展）。
+3. **周期面与窄缝需要专门工程处理**：无 seam 的全周面在 UV 域表现为“绕行环”，需拆成矩形/带并补人工 seam；极点按曲面类型（Sphere/Revolution/Spline 退化行）用自然极点或显式 vertex loop；小于弦高步长的凹缝（freeform_panel 凹弯处拟合环实际自交/近接 0.0004 mm）不能靠单纯加密解决，springrep 先 `uncross` 细分、仍不收敛则把边界拆成简单环，本仓采用同一思路（细分若干轮后仍交则按交点拆成两个简单环）。
+4. **许可处置**：OCCT 只读行为参照（不复制代码/注释，规则 7）；springrep 为 MIT OR Apache-2.0，ocad-tess 的 CDT/加密结构参考其实现后改写，署名与差异记入 TS-23；SolidCore/brepkit/popkern 仅作设计对照，AGPL（brepkit）只读不取代码；TS-23 继续坚持自制 CDT，不引入第三方三角化库。
+5. **后续差距（记录给下一片）**：T-05 边线分类（边界/光滑/锐边/缝边）尚未在 `ocad-tess` 输出；T-02/T-03/T-04 原型缓存/LOD/按需批量、T-07 多线程、T-08 轮廓线待做；当前边折线在面内局部 uncross 拆分新点未回写共享边表（freeform 凹缝会局部加密），后续应把 uncross 升级为全局边采样表细化以保持严格共形；pcurve 尚未直接用于面域（当前靠 3D 点到曲面投影反演）。

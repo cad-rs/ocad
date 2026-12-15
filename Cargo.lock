@@ -398,6 +398,15 @@ dependencies = [
 [[package]]
 name = "ocad-tess"
 version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "ocad-brep",
+ "ocad-build",
+ "ocad-geom",
+ "ocad-math",
+ "ocad-topo",
+ "thiserror",
+]
 
 [[package]]
 name = "ocad-topo"

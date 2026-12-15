@@ -6,5 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 description = "Tessellation: rendering meshes and edge polylines from the B-rep."
 
+[dependencies]
+ocad-brep = { path = "../ocad-brep" }
+ocad-geom = { path = "../ocad-geom" }
+ocad-math = { path = "../ocad-math" }
+ocad-topo = { path = "../ocad-topo" }
+nalgebra.workspace = true
+thiserror.workspace = true
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+ocad-build = { path = "../ocad-build" }
