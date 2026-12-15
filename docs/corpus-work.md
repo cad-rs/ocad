@@ -446,8 +446,8 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 - `parts.tsv` 每行: 路径、类型 (`generated/freeform/shop`)、字节数、sha256、是否有 truth、`truth_path`、`truth_sha256`、`truth_solids`、`truth_keys`; `nist_files.tsv` 列出 33 个相对路径.
 - `truth.json` 结构: 生成件为 `solids[]` (原点/轴/母线轮廓等), freeform 为 `freeform`/`solids`; 评分时按上游规则: 文件事实 + 与真表面双向距离 ≤ 4×tol (0.0125/0.05/0.1/0.5 mm), shop 部件以 OCCT 0.001 mm 网格为参考 (局限已在 §12 记录).
 - 用途: 直接作为 W-6.0 runner 的输入清单: 先接我们已有的 `ocad-step` 导入与 `ocad-tess` 细分, 生成与上游 `OUT/<stem>.bin` 兼容的网格/误差表, 再与 `RESULTS.md`/truth 对比; `diff` 跟进上游新增部件/truth/读者.
-- **import 诊断 (`step-corpus import`, 2026-12-15 初测)**: 用现有 `ocad-step` 的 `Driver`/`GeometryMapper`/`solid_body` 对 27 部件跑解析/映射/建体, 写 `report/import.tsv`:
-  - 结果: parsed **27/27**, mapped **27/27**, `solid_body` 成功 13 个 solid, 失败 17 个 (总 solid 视部件 0..5 个); 主要失败原因: (a) `face domain machinery does not support this surface/edge kind` (cone_point/cylinder_nurbs/dome/dome_nurbs/grooved_shaft/torus_ring*/lego/rail_guide 等), (b) `edge range ... is outside the curve domain` (door_handle_guide/freeform_panel/hinge_jig/sled_base), (c) `record loop is missing` (cone_point_vertex); `bowl_01.step` 映射 0 个 `MANIFOLD_SOLID_BREP` (仅 shell/曲面模型, 待确认 STEP 实体类型); 这些是当前 STEP→B-rep 桥 (WP1.6 最小子集) 的真实缺口, 不是评分 (上游评分还要求网格化). 后续修复优先看 face domain (曲面/边类型支持) 与 pcurve/curve range 投影, 再补 tess 后跑官方 108 格.
+- **import 诊断 (`step-corpus import`, 2026-12-15 更新)**: 用现有 `ocad-step` 的 `Driver`/`GeometryMapper`/`solid_body` 对 27 部件跑解析/映射/建体, 写 `report/import.tsv`:
+  - 结果: parsed **27/27**, mapped **27/27**, `MANIFOLD_SOLID_BREP` 建体 **30/30 solid 成功, 0 失败** (5 个部件的多实体、大件 110/910 面均含在内); `bowl_01.step` 仍映射 0 个 `MANIFOLD_SOLID_BREP` (仅 1 个 `SHELL_BASED_SURFACE_MODEL`, 尚未建为片体, 不计入上面 30 个 solid). 初测三桶已清: (a) face domain 桶 (`cone_point`/`cylinder_nurbs`/`dome*`/`grooved_shaft`/`torus_ring*`/`lego*`/`rail_guide`) — 环定向扩到圆锥, 球/环面/样条面保持源环遍历, 圆锥/圆柱面上的样条边用采样 uv 面积回退; (b) edge range 桶 (`door_handle_guide`/`freeform_panel`/`hinge_jig`/`sled_base`) — 按 `EDGE_CURVE.same_sense` 取曲线正向起止顶点, 边范围用顶点在曲线上的投影(含样条数值投影), 端点火差在限内时抬升边容差 (freeform_panel 的样条边端点间隙约 4.6e-6 文件单位); (c) `record loop is missing` (`cone_point_vertex`) — 映射 `VERTEX_LOOP` 并为锥顶生成一条退化边闭环. 这些仍是 STEP→B-rep 桥 (WP1.6 最小子集) 的建体诊断, 不是评分 (上游评分还要求网格化); 后续补单位换算 (inch 文件仍按原值)、pcurve/seam、壳模型建体、名称颜色与 tess 评分.
 
 ### 13.2 conformance (跨内核一致性套件跟踪)
 
@@ -501,7 +501,7 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 |---|---|---|---|
 | `bool-corpus` | 完成 (fetch/report/diff) | rig 394 tracked 布尔调用 + 116 boolean_tagged; pin_tests 1,327; brep-bench 布尔元数据 | `cargo xtask bool-corpus ...` |
 | `ssi-corpus` | 初版 (fetch/list/run/score; 生产代码稳定后重跑) | 119 案 | `cargo xtask ssi-corpus ...` |
-| `step-corpus` | 完成 (fetch/report/diff/import 诊断) | 27 STEP 部件 (20 truth) + NIST 33; import: 27/27 解析映射, 13 solid 建体成功/17 失败 | `cargo xtask step-corpus ...` |
+| `step-corpus` | 完成 (fetch/report/diff/import 诊断) | 27 STEP 部件 (20 truth) + NIST 33; import: 27/27 解析映射, 30/30 solid 建体成功 (bowl_01 为壳模型未列 solid) | `cargo xtask step-corpus ...` |
 | `conformance` | 完成跟踪 (fetch/report/diff; adapter 待内核能力) | suite 3.0.2, 5,169 cases, 9 内核 | `cargo xtask conformance ...` |
 | `bench-corpus` | 完成 (fetch/report/diff) | 612 案 / 23 类; 595 settled | `cargo xtask bench-corpus ...` |
 | `bool-bench` | 完成 (fetch/report/diff/fetch-data) | 690 数据集条目, 1,902 baseline 案 | `cargo xtask bool-bench ...` |

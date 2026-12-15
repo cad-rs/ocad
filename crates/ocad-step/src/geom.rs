@@ -375,6 +375,16 @@ pub struct LoopRecord {
     pub edges: Vec<u64>,
 }
 
+/// Structure record for `VERTEX_LOOP` (a face bound collapsed to one vertex,
+/// such as a cone apex).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VertexLoopRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced vertex (`VERTEX_POINT`).
+    pub vertex: u64,
+}
+
 /// Everything mapped from one file: geometry values, topology structure
 /// records, keyword counts, and unmappable-entity counts.
 #[derive(Debug, Default, Clone)]
@@ -401,6 +411,8 @@ pub struct MappedFile {
     pub bounds: Vec<BoundRecord>,
     /// `EDGE_LOOP` records.
     pub loops: Vec<LoopRecord>,
+    /// `VERTEX_LOOP` records.
+    pub vertex_loops: Vec<VertexLoopRecord>,
     /// Assembly facts (products, occurrences, placements), extracted at
     /// finalize; see [`crate::assembly`].
     pub assembly: AssemblyModel,
@@ -625,6 +637,8 @@ impl GeometryMapper {
             self.record_bound(id, &params, false)
         } else if has("edge_loop") && simple {
             self.record_loop(id, &params)
+        } else if has("vertex_loop") && simple {
+            self.record_vertex_loop(id, &params)
         } else {
             // Products, units, styles, shape representations, ...: no
             // geometry, memoized so repeated references stay cheap.
@@ -1151,6 +1165,13 @@ impl GeometryMapper {
             .map(|p| ref_id(Some(p)))
             .collect::<Result<Vec<u64>, _>>()?;
         self.file.loops.push(LoopRecord { id, edges });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_vertex_loop(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let vertex = ref_id(params.get(1))?;
+        self.file.vertex_loops.push(VertexLoopRecord { id, vertex });
         self.built.insert(id, Built::Other);
         Ok(())
     }
@@ -1891,6 +1912,29 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
         assert_eq!(file.solids, vec![SolidRecord { id: 18, shell: 17 }]);
         assert_eq!(file.total(), 18);
         assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+    }
+
+    #[test]
+    fn vertex_loop_record_is_extracted() {
+        let file = run(&[
+            pt(1, 0.0, 0.0, 1.0),
+            Entity {
+                id: 2,
+                keyword: "vertex_point".into(),
+                params: vec![Param::Str("".into()), rr(1)],
+            },
+            Entity {
+                id: 3,
+                keyword: "vertex_loop".into(),
+                params: vec![Param::Str("".into()), rr(2)],
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            file.vertex_loops,
+            vec![VertexLoopRecord { id: 3, vertex: 2 }]
+        );
+        assert!(file.unsupported.is_empty());
     }
 
     /// Streams a small Part 21 text through the real parser into the mapper.

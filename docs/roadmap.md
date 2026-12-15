@@ -6,6 +6,8 @@
 >
 > 不排日历: 按 M0 的实测吞吐排期 (需求第 9 章: "按实测吞吐排期, 不按愿望排期"), 阶段之间的相对大小在 M0 末校准. ★ 标记已知最难的工作 (风险表里的高、中高风险项), 排期时优先留缓冲.
 >
+> **0.11 变更**: STEP 来源层级更新 (2026-12-15): 按用户指令, STEP 能力与 OCCT 兼容作为明确需求 (行为对标, OCCT 只读真值); rcad-step 为作者自写代码 (MIT OR Apache-2.0), 可按授权照搬/移植, 取代 §10 原“只读参照”处置; 调研入 `docs/competitor-survey.md` §5 与 `docs/tech-selection.md` TS-24.
+>
 > **0.10 变更**: WP0.5 首片落地 (2026-12-11): OCCT IntPatch/BOPAlgo + rcad-pro + SolveSpace/springrep/cadrs/Workpiece/CGAL/Manifold/truck/geop 十源只读调研 (结论入 tech-selection TS-19/TS-20), 布尔最小切片五段流水线 (求交→分割→分类→重建→校验) 落地 ocad-geomalgo/ocad-topoalgo/ocad-modeling + ocad-topo/ocad-brep/ocad-build 最小关联表: 操作数体积经散度定理逐位对上闭式精确值 (plate 530575.222 = 180·20·150 − 6·π·5²·20, rod 5000π), fuse/cut/common 三算子 + G-01 类型保持断言进真实文件探针 (`OCAD_BOOL_PROBE`, as1 pe-203). 遗留: 圆柱面跨缝半圆 (section wrap 段) 的域内判定仍误拒一例, Case A 探针未全绿; Case B (fuse plate×bracket) 未开跑. 单元测试 91 个全绿, cargo xtask ci 全绿.
 >
 > **0.9 变更**: WP0.11 数据模型抽查落地 (2026-12-11): `cargo xtask audit-step` 工具化 OCCT DRAWEXE 对照, 336 文件全量跑通 (我方 335 解析成功 — 1 个故意损坏文件按 K-08 快速失败; 全指标一致 122, 可解释差异 213 — 缝边/退化拓扑/去重语义). 顺带修复 lexer 字符串转义的 5 类语料驱动缺陷 (成对反斜杠/未知转义字面回退/NUL 跳过/缺终止符 X2/三位数组与 X4), 字符串结束约定对齐 OCCT lex. WP0.11 的验收口径 (实体计数 vs 形状计数) 留待定问题 19.
@@ -393,7 +395,7 @@
 | `tools/dev-host` | 约 1.29 万行 | Proprietary (自有) | 0/14 引用 OCCT 源码; 多数模块是 sketch 会话 (草图不在本项目范围) | 留在 rcad-pro | 留在 rcad-pro |
 | `rcad/libs/rcad-draw` | 约 3.11 万行 | MIT OR Apache-2.0, **含 OCCT 翻译** | 62/64 个文件引用 OCCT 的 .cxx/.hxx, 逐行 verbatim 标记 | **不复制**, 只读参照 (TS-45): 命令清单、parse.rules 处理、检查语义笔记是 DT-03/DT-04 规格的底稿 | 参照, 不入仓 |
 | `libs/rcad-mesh-wire` | 单文件 | Proprietary (自有) | 0 引用 OCCT 源码; 零依赖的二进制网格线格式 (ODSHM v1) | 候选: T-06 的跨 wasm 边界格式, M0 评估 | `ocad-tess` 输出格式 |
-| `rcad/libs/rcad-step` | 约 2.31 万行 | MIT OR Apache-2.0, **OCCT 对齐** | shape_healing.rs 逐行对照 STEPControl_ActorRead.cxx (L1931-1947 等), 70 处 TKDESTEP 类名锚点; rcad-step-io 称它为 TKDESTEP 引擎 | **不复制**, 只读参照 (TS-45 同档); STEP 读写仍按原计划自研 | 参照 |
+| `rcad/libs/rcad-step` | 约 2.31 万行 | MIT OR Apache-2.0, **OCCT 对齐** | shape_healing.rs 逐行对照 STEPControl_ActorRead.cxx (L1931-1947 等), 70 处 TKDESTEP 类名锚点; rcad-step-io 称它为 TKDESTEP 引擎 | **2026-12-15 用户指令更新**: 该 crate 为作者自写代码, 可照搬/移植作为 `ocad-step` 的直接底稿 (OCCT 仍为行为兼容真值, 只读不抄); 移植须遵守规则 7 并在 TS-24 记录出处 | `ocad-step` 移植底稿 |
 | SolidCore 的 STEP | solidcore-step / solidcore-step-export / solidcore-cadir | Apache-2.0 | 公开仓库 main 在维护 (2026-12-11 核对); 原创 Part 21 解析 + 实体映射 + 校验, 未发布到 crates.io | 参照实现; 与内核无关的部分可按 5.7 移植 (记录 + 署名) | `ocad-step` 的底稿 |
 
 两条红线: (1) rcad 的 OCCT 移植内核 (rcad-kernel/rcad-brep/rcad-tess/rcad-algo 等, 约 187 万行) 一行不进本项目; (2) 凡引用 OCCT 源码的文件不搬, 甄别方法: 按是否引用 .cxx/.hxx 判, 逐文件过, 规则同 5.7.

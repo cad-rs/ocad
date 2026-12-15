@@ -670,6 +670,9 @@ pub fn loop_uv_signed_area(
     let mut cursor: Option<f64> = None;
     for use_ in uses {
         let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+        if edge_geometry.degenerated {
+            continue;
+        }
         let (p0, p1) = traversal_endpoints(
             &edge_geometry.curve,
             edge_geometry.range,
@@ -710,6 +713,71 @@ pub fn loop_uv_signed_area(
         };
         twice_area += u0 * v1 - u1 * v0;
         cursor = Some(u1);
+    }
+    Ok(twice_area / 2.0)
+}
+
+/// Sampled signed uv area of one loop: walks each edge in traversal order,
+/// maps the samples onto the surface parameters, unwraps periodic
+/// coordinates across the seam, and accumulates the shoelace sum. Used as
+/// the fallback when a loop carries an edge kind (splines) the exact
+/// rectangle walk does not cover; the sign matches the exact branch.
+fn loop_uv_signed_area_sampled(
+    body: &Body,
+    face: FaceId,
+    loop_index: usize,
+) -> Result<f64, DomainError> {
+    let geometry = body.face(face).map_err(|_| DomainError::Missing)?;
+    let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
+    let uses: &[EdgeUse] = loops
+        .get(loop_index)
+        .map(|l| l.uses.as_slice())
+        .ok_or(DomainError::Missing)?;
+    let (u_period, v_period) = match &geometry.surface {
+        Surface::Plane(_) => (None, None),
+        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) => {
+            (Some(std::f64::consts::TAU), None)
+        }
+        Surface::Torus(_) => (Some(std::f64::consts::TAU), Some(std::f64::consts::TAU)),
+        _ => return Err(DomainError::Unsupported),
+    };
+    let unwrap = |raw: f64, previous: f64, period: Option<f64>| -> f64 {
+        match period {
+            Some(p) => raw + ((previous - raw) / p).round() * p,
+            None => raw,
+        }
+    };
+    const SAMPLES: usize = 64;
+    let mut previous: Option<(f64, f64)> = None;
+    let mut twice_area = 0.0;
+    for use_ in uses {
+        let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+        if edge_geometry.degenerated {
+            continue;
+        }
+        let (t0, t1) = edge_geometry.range;
+        let (start, end) = if use_.sense.is_forward() {
+            (t0, t1)
+        } else {
+            (t1, t0)
+        };
+        for step in 0..=SAMPLES {
+            let s = step as f64 / SAMPLES as f64;
+            let t = start + (end - start) * s;
+            let p = edge_geometry
+                .curve
+                .point(t)
+                .map_err(|_| DomainError::Missing)?;
+            let (raw_u, raw_v) = surface_to_uv(&geometry.surface, p)?;
+            let (u, v) = match previous {
+                Some((pu, pv)) => (unwrap(raw_u, pu, u_period), unwrap(raw_v, pv, v_period)),
+                None => (raw_u, raw_v),
+            };
+            if let Some((pu, pv)) = previous {
+                twice_area += pu * v - u * pv;
+            }
+            previous = Some((u, v));
+        }
     }
     Ok(twice_area / 2.0)
 }
@@ -797,20 +865,25 @@ pub fn orient_face_loops(
                 let n_out = body.face_outward_normal(face, s.normal());
                 planar_loop_area_along(body, face, loop_index, n_out)? > 0.0
             }
-            Surface::Cylinder(_) => {
-                let n_param = geometry
-                    .surface
-                    .parametrization_normal()
-                    .map_err(|_| DomainError::Unsupported)?;
-                let outward = body.face_outward_normal(face, n_param);
-                let flip = if outward.dot(&n_param) >= 0.0 {
-                    1.0
-                } else {
-                    -1.0
+            Surface::Cylinder(_) | Surface::Cone(_) => {
+                let flip = if geometry.sense { 1.0 } else { -1.0 };
+                let area = match loop_uv_signed_area(body, face, loop_index) {
+                    Ok(area) => area,
+                    Err(DomainError::Unsupported) => {
+                        loop_uv_signed_area_sampled(body, face, loop_index)?
+                    }
+                    Err(e) => return Err(e),
                 };
-                flip * loop_uv_signed_area(body, face, loop_index)? > 0.0
+                flip * area > 0.0
             }
-            _ => return Err(DomainError::Unsupported),
+            // Closed/surface-domain faces without a planar signed area have
+            // no per-loop winding to compare against: keep the source
+            // traversal, which already encodes the face's region together
+            // with the face sense.
+            _ => {
+                out.push(uses.clone());
+                continue;
+            }
         };
         let wants_positive = *want_outer;
         if positive == wants_positive {
@@ -837,7 +910,7 @@ pub fn orient_face_loops(
 mod tests {
     use super::*;
     use ocad_build::BodyBuilder;
-    use ocad_geom::{Circle3, Cylinder, Line3};
+    use ocad_geom::{Circle3, Cylinder, Line3, Sphere};
     use ocad_topo::Loop;
     use ocad_topo::Sense;
 
@@ -1046,5 +1119,61 @@ mod tests {
             point_in_domain(&body, face, 3.0 * pi / 2.0, 10.0, &t).unwrap(),
             DomainSide::OnBoundary
         );
+    }
+
+    #[test]
+    fn sampled_uv_area_agrees_with_the_exact_wall_walk() {
+        let (body, face) = seam_wrapping_half_wall();
+        let exact = loop_uv_signed_area(&body, face, 0).unwrap();
+        let sampled = loop_uv_signed_area_sampled(&body, face, 0).unwrap();
+        assert!((exact - sampled).abs() < 1e-2 * exact.abs().max(1.0));
+        assert_eq!(exact.signum(), sampled.signum());
+    }
+
+    #[test]
+    fn sphere_face_keeps_its_source_loop_traversal() {
+        let mut b = BodyBuilder::new();
+        let seam = b.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let circle = Circle3::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let edge = b
+            .add_edge(
+                Curve3::Circle(circle),
+                (0.0, std::f64::consts::TAU),
+                seam,
+                seam,
+                &tols(),
+            )
+            .unwrap();
+        let sphere = Sphere::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        let face = b
+            .add_face(
+                Surface::Sphere(sphere),
+                true,
+                vec![Loop {
+                    uses: vec![EdgeUse {
+                        edge,
+                        sense: Sense::Forward,
+                    }],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let body = b.build();
+        let oriented = orient_face_loops(&body, face, &[true]).unwrap();
+        assert_eq!(oriented.len(), 1);
+        assert_eq!(oriented[0].uses[0].sense, Sense::Forward);
     }
 }

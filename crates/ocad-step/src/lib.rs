@@ -26,7 +26,7 @@ pub use geom::{
     AxisFrame, BoundRecord, EdgeCurveRecord, FaceRecord, GeometryMapper, LoopRecord, MappedCurve,
     MappedDirection, MappedFile, MappedModel, MappedPoint, MappedSurface, MappedVector,
     OrientedEdgeRecord, PcurveRecord, ShellRecord, SolidRecord, SurfaceCurveRecord,
-    VertexPointRecord,
+    VertexLoopRecord, VertexPointRecord,
 };
 pub use lexer::{Lexer, Token};
 pub use parser::{Driver, Entity, EntitySink, Param};
