@@ -6,7 +6,7 @@
 //!   cargo xtask step-corpus fetch [--dir DIR] [--rev REV] [--nist]
 //!   cargo xtask step-corpus report [--dir DIR] [--out DIR]
 //!   cargo xtask step-corpus diff --old DIR --new DIR [--out FILE]
-//!   cargo xtask step-corpus import [--dir DIR] [--out FILE] [--filter TEXT]
+//!   cargo xtask step-corpus import [--dir DIR] [--out FILE] [--filter TEXT] [--nist]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -62,7 +62,7 @@ fn usage() -> String {
      \n  fetch  [--dir DIR] [--rev REV] [--nist]\
      \n  report [--dir DIR] [--out DIR]\
      \n  diff   --old DIR --new DIR [--out FILE]\
-     \n  import [--dir DIR] [--out FILE] [--filter TEXT]"
+     \n  import [--dir DIR] [--out FILE] [--filter TEXT] [--nist]"
         .into()
 }
 
@@ -614,33 +614,62 @@ fn cmd_import(args: &[String]) -> Result<(), String> {
     let mut dir = default_dir();
     let mut out: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
+    let mut with_nist = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
             "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
+            "--nist" => with_nist = true,
             other => return Err(format!("unknown import argument {other}")),
         }
         i += 1;
     }
-    let out_path = out.unwrap_or_else(|| dir.join("report").join("import.tsv"));
+    let out_path = out.unwrap_or_else(|| {
+        dir.join("report").join(if with_nist {
+            "import_nist.tsv"
+        } else {
+            "import.tsv"
+        })
+    });
     let scanned = scan(&dir)?;
     let corpus = dir.join("repo").join("corpus");
+    let nist_root = dir.join("nist");
+    let candidates: Vec<(String, String, PathBuf)> = if with_nist {
+        scanned
+            .summary
+            .nist_files
+            .iter()
+            .map(|rel| (rel.clone(), "nist".to_string(), nist_root.join(rel)))
+            .collect()
+    } else {
+        scanned
+            .summary
+            .parts
+            .iter()
+            .map(|part| {
+                (
+                    part.path.clone(),
+                    part.kind.clone(),
+                    corpus.join(&part.path),
+                )
+            })
+            .collect()
+    };
     let mut rows = Vec::new();
     let mut imported = 0usize;
     let mut mapped = 0usize;
     let mut bodies_built = 0usize;
     let mut body_failed = 0usize;
-    for part in &scanned.summary.parts {
+    for (part, kind, path) in &candidates {
         if let Some(filter) = &filter {
-            if !part.path.contains(filter.as_str()) {
+            if !part.contains(filter.as_str()) {
                 continue;
             }
         }
-        let path = corpus.join(&part.path);
         let (parsed, mapped_flag, counts, body_ok, body_count, body_faces, errors) =
-            import_part(&path);
+            import_part(path);
         if parsed {
             imported += 1;
         }
@@ -650,8 +679,8 @@ fn cmd_import(args: &[String]) -> Result<(), String> {
         bodies_built += body_ok;
         body_failed += body_count - body_ok;
         rows.push(ImportRow {
-            part: part.path.clone(),
-            kind: part.kind.clone(),
+            part: part.clone(),
+            kind: kind.clone(),
             parsed,
             mapped: mapped_flag,
             faces: counts.faces,

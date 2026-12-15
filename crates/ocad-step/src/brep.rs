@@ -139,7 +139,7 @@ fn project_onto_spline(curve: &BSplineCurve, p: Point3<f64>) -> f64 {
             best_t = candidate;
         }
     }
-    best_t
+    best_t.clamp(t0, t1)
 }
 
 /// One assembled edge: the curve with its vertex-projected range, the two
@@ -207,6 +207,28 @@ fn assemble_edge(
                 forward_end,
             )
         }
+        Some(MappedCurve::Ellipse(ellipse)) => {
+            let angle = |p: &Point3<f64>| {
+                let v = p - ellipse.center();
+                let cos_component = v.dot(&ellipse.x_dir()) / ellipse.major_radius();
+                let sin_component = v.dot(&ellipse.y_dir()) / ellipse.minor_radius();
+                ocad_math::deterministic::atan2(sin_component, cos_component)
+                    .rem_euclid(std::f64::consts::TAU)
+            };
+            let a0 = angle(&p0);
+            let a1 = angle(&p1);
+            let same_point = (p1 - p0).norm() <= t.linear.max(1e-12);
+            let mut delta = (a1 - a0).rem_euclid(std::f64::consts::TAU);
+            if same_point || delta <= 1e-12 {
+                delta = std::f64::consts::TAU;
+            }
+            (
+                Curve3::Ellipse(ellipse.clone()),
+                (a0, a0 + delta),
+                forward_start,
+                forward_end,
+            )
+        }
         Some(MappedCurve::Spline(s)) => {
             let (d0, d1) = s.domain();
             let closed = match (s.point(d0), s.point(d1)) {
@@ -222,8 +244,8 @@ fn assemble_edge(
                     forward_end,
                 )
             } else {
-                let mut t0 = project_onto_spline(s, p0);
-                let mut t1 = project_onto_spline(s, p1);
+                let mut t0 = project_onto_spline(s, p0).clamp(d0, d1);
+                let mut t1 = project_onto_spline(s, p1).clamp(d0, d1);
                 let mut sv = forward_start;
                 let mut ev = forward_end;
                 if t0 > t1 {
@@ -539,7 +561,7 @@ pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Bo
             ocad_topoalgo::orient_face_loops(&built, built_face, &outer_flags).map_err(|e| {
                 BrepError::Rejected {
                     entity: "face orientation",
-                    reason: e.to_string(),
+                    reason: format!("face {}: {e}", face.id),
                 }
             })?;
         oriented

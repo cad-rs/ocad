@@ -40,7 +40,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
 
 use ocad_geom::{
-    BSplineCurve, BSplineSurface, Circle3, Cone, Cylinder, GeomError, Line3, Plane, Sphere, Torus,
+    BSplineCurve, BSplineSurface, Circle3, Cone, Cylinder, Ellipse3, GeomError, Line3, Plane,
+    Sphere, Torus,
 };
 
 use crate::assembly::AssemblyModel;
@@ -167,6 +168,9 @@ pub enum MappedCurve {
     Line(Line3, f64),
     /// `CIRCLE` in its placement plane, angle in radians from the frame `x`.
     Circle(Circle3),
+    /// `ELLIPSE` in its placement plane, eccentric angle in radians from the
+    /// major-axis direction.
+    Ellipse(Ellipse3),
     /// (Rational) B-spline curve, clamped.
     Spline(BSplineCurve),
 }
@@ -617,6 +621,8 @@ impl GeometryMapper {
             self.map_line(id, &params)
         } else if has("circle") && simple {
             self.map_circle(id, &params)
+        } else if has("ellipse") && simple {
+            self.map_ellipse(id, &params)
         } else if has("plane") && simple {
             self.map_plane(id, &params)
         } else if has("cylindrical_surface") && simple {
@@ -796,6 +802,28 @@ impl GeometryMapper {
         Ok(())
     }
 
+    fn map_ellipse(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let axis1 = arg_num(params, 2)? * self.units.length_to_mm;
+        let axis2 = arg_num(params, 3)? * self.units.length_to_mm;
+        let frame = self.frame_of(position)?;
+        // The reference swaps the frame axes when the second semi-axis is
+        // larger, making the first axis the major direction (its x becomes
+        // the old -y and its y the old x, keeping the placement normal).
+        let (x_dir, y_dir, major, minor) = if axis1 >= axis2 {
+            (frame.x, frame.y, axis1, axis2)
+        } else {
+            let x = frame.x.cross(&frame.z);
+            let y = frame.z.cross(&x);
+            (x, y, axis2, axis1)
+        };
+        let ellipse = Ellipse3::try_new(frame.origin, x_dir, y_dir, major, minor)
+            .map_err(|_| Skip::Bad("ellipse did not validate"))?;
+        self.built
+            .insert(id, Built::Curve(MappedCurve::Ellipse(ellipse)));
+        Ok(())
+    }
+
     fn map_plane(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let position = ref_id(params.get(1))?;
         let frame = self.frame_of(position)?;
@@ -917,6 +945,8 @@ impl GeometryMapper {
                 out
             }
         };
+        let (knot_vector, weighted) = clamp_bspline_knots(degree, knot_vector, weighted)
+            .ok_or(Skip::Bad("curve did not validate"))?;
         let curve = BSplineCurve::try_new(degree, knot_vector, weighted)
             .map_err(|_| Skip::Bad("curve did not validate"))?;
         self.built
@@ -997,14 +1027,18 @@ impl GeometryMapper {
                 }
             }
         }
-        let surface = BSplineSurface::try_new(
+        let (knots_u, knots_v, controls) = clamp_bspline_surface_knots(
             degree_u,
             degree_v,
             expand_knots(mults_u, knots_u)?,
             expand_knots(mults_v, knots_v)?,
-            controls,
+            n_u,
+            n_v,
+            &controls,
         )
-        .map_err(|_| Skip::Bad("surface did not validate"))?;
+        .ok_or(Skip::Bad("surface did not validate"))?;
+        let surface = BSplineSurface::try_new(degree_u, degree_v, knots_u, knots_v, controls)
+            .map_err(|_| Skip::Bad("surface did not validate"))?;
         self.built
             .insert(id, Built::Surface(MappedSurface::Spline(surface)));
         Ok(())
@@ -1227,7 +1261,6 @@ fn is_unsupported_geometry(groups: &[&str]) -> bool {
         || has("uniform_surface")
         || has("quasi_uniform_surface")
         || has("bezier_surface")
-        || has("ellipse")
         || has("hyperbola")
         || has("parabola")
         || has("axis2_placement_2d")
@@ -1326,6 +1359,204 @@ fn expand_knots(mults: Vec<i64>, knots: Vec<f64>) -> Result<Vec<f64>, ParamAcces
         }
     }
     Ok(expanded)
+}
+
+/// One Boehm knot-insertion step on a flat knot vector and homogeneous
+/// poles. Unlike interior insertion, clamping needs the endpoint
+/// multiplicity to reach `degree + 1`, so the final step duplicates the
+/// boundary pole instead of refusing at multiplicity `degree`.
+fn insert_knot_copy(
+    degree: usize,
+    poles: &mut Vec<Vector4<f64>>,
+    flat: &mut Vec<f64>,
+    u: f64,
+) -> bool {
+    let p = degree;
+    let Some(last) = flat.len().checked_sub(1) else {
+        return false;
+    };
+    if last <= p || poles.len() < p + 1 {
+        return false;
+    }
+    let k = if u >= flat[last] {
+        last - 1
+    } else {
+        let mut k = 0usize;
+        while k + 1 < last && flat.get(k + 1).is_some_and(|&x| x <= u) {
+            k += 1;
+        }
+        k
+    };
+    if k < p {
+        return false;
+    }
+    let Some(window) = flat.get(k + 1 - p..=k) else {
+        return false;
+    };
+    let s = window.iter().filter(|&&x| x == u).count();
+    if s > p {
+        return false;
+    }
+    let Some(prefix) = poles.get(..=k - p) else {
+        return false;
+    };
+    let mut q = Vec::with_capacity(poles.len() + 1);
+    q.extend_from_slice(prefix);
+    for i in (k - p + 1)..=(k - s) {
+        let Some(&left_knot) = flat.get(i) else {
+            return false;
+        };
+        let Some(&right_knot) = flat.get(i + p) else {
+            return false;
+        };
+        let denom = right_knot - left_knot;
+        let alpha = if denom != 0.0 {
+            (u - left_knot) / denom
+        } else {
+            0.0
+        };
+        let Some(&left) = poles.get(i - 1) else {
+            return false;
+        };
+        let Some(&right) = poles.get(i) else {
+            return false;
+        };
+        q.push(left * (1.0 - alpha) + right * alpha);
+    }
+    let Some(suffix) = poles.get(k - s..) else {
+        return false;
+    };
+    q.extend_from_slice(suffix);
+    *poles = q;
+    flat.insert(k + 1, u);
+    true
+}
+
+/// Clamps an unclamped B-spline curve over its natural domain `[u_p, u_n]`
+/// to the same curve with clamped ends (exact knot insertion: insert the
+/// domain-end knots to multiplicity `degree + 1`, then drop the knots and
+/// poles outside the domain). Already-clamped input is returned unchanged.
+/// Controls are raw `(x, y, z, weight)` values.
+fn clamp_bspline_knots(
+    degree: usize,
+    mut flat: Vec<f64>,
+    controls: Vec<Vector4<f64>>,
+) -> Option<(Vec<f64>, Vec<Vector4<f64>>)> {
+    if flat.windows(2).any(|w| w[0] > w[1]) {
+        return None;
+    }
+    let n = controls.len();
+    if degree == 0 || n == 0 || flat.len() != n + degree + 1 {
+        return None;
+    }
+    let lo = *flat.get(degree)?;
+    let hi = *flat.get(n)?;
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+        return None;
+    }
+    let clamped_start = flat
+        .get(..=degree)
+        .is_some_and(|head| head.iter().all(|&k| k == lo));
+    let clamped_end = flat
+        .get(n..)
+        .is_some_and(|tail| tail.iter().all(|&k| k == hi));
+    if clamped_start && clamped_end {
+        return Some((flat, controls));
+    }
+    let mut poles: Vec<Vector4<f64>> = controls
+        .iter()
+        .map(|c| Vector4::new(c.w * c.x, c.w * c.y, c.w * c.z, c.w))
+        .collect();
+    let target = degree + 1;
+    for boundary in [lo, hi] {
+        let mut guard = 0usize;
+        while flat.iter().filter(|&&k| k == boundary).count() < target {
+            if guard > degree + 2 || !insert_knot_copy(degree, &mut poles, &mut flat, boundary) {
+                return None;
+            }
+            guard += 1;
+        }
+    }
+    let left = flat.iter().filter(|&&k| k < lo).count();
+    let right = flat.iter().filter(|&&k| k > hi).count();
+    let knots_end = flat.len().checked_sub(right)?;
+    let poles_end = poles.len().checked_sub(right)?;
+    if left > knots_end || left > poles_end {
+        return None;
+    }
+    let knots = flat.get(left..knots_end)?.to_vec();
+    let kept = poles.get(left..poles_end)?;
+    if knots.len() != kept.len() + degree + 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(kept.len());
+    for h in kept {
+        if !(h.w.is_finite() && h.w > 0.0) {
+            return None;
+        }
+        out.push(Vector4::new(h.x / h.w, h.y / h.w, h.z / h.w, h.w));
+    }
+    Some((knots, out))
+}
+
+/// Clamped tensor-product surface result: the two knot vectors and the
+/// row-major control grid.
+type ClampedSurface = (Vec<f64>, Vec<f64>, Vec<Vector4<f64>>);
+
+/// Clamps both parameter directions of a tensor-product B-spline surface
+/// (rows in ocad geometry order: each row is fixed v over u).
+fn clamp_bspline_surface_knots(
+    degree_u: usize,
+    degree_v: usize,
+    knots_u: Vec<f64>,
+    knots_v: Vec<f64>,
+    n_u: usize,
+    n_v: usize,
+    controls: &[Vector4<f64>],
+) -> Option<ClampedSurface> {
+    if n_u == 0 || n_v == 0 || controls.len() != n_u * n_v {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(n_v);
+    let mut new_knots_u = None;
+    for j in 0..n_v {
+        let row = controls.get(j * n_u..(j + 1) * n_u)?.to_vec();
+        let (knots, row) = clamp_bspline_knots(degree_u, knots_u.clone(), row)?;
+        if let Some(expected) = &new_knots_u {
+            if *expected != knots {
+                return None;
+            }
+        } else {
+            new_knots_u = Some(knots);
+        }
+        rows.push(row);
+    }
+    let new_n_u = rows.first()?.len();
+    let mut columns = Vec::with_capacity(new_n_u);
+    let mut new_knots_v = None;
+    for i in 0..new_n_u {
+        let column: Vec<Vector4<f64>> = rows
+            .iter()
+            .map(|row| row.get(i).copied())
+            .collect::<Option<Vec<_>>>()?;
+        let (knots, column) = clamp_bspline_knots(degree_v, knots_v.clone(), column)?;
+        if let Some(expected) = &new_knots_v {
+            if *expected != knots {
+                return None;
+            }
+        } else {
+            new_knots_v = Some(knots);
+        }
+        columns.push(column);
+    }
+    let new_n_v = columns.first()?.len();
+    let mut output = Vec::with_capacity(new_n_u * new_n_v);
+    for j in 0..new_n_v {
+        for column in &columns {
+            output.push(*column.get(j)?);
+        }
+    }
+    Some((new_knots_u?, new_knots_v?, output))
 }
 
 #[cfg(test)]
@@ -1564,6 +1795,48 @@ mod tests {
     }
 
     #[test]
+    fn ellipse_maps_axes_and_swaps_when_second_axis_is_major() {
+        let file = run(&[
+            pt(1, 1.0, 2.0, 3.0),
+            dir(2, 0.0, 0.0, 1.0),
+            dir(3, 1.0, 0.0, 0.0),
+            placement(4, 1, 2, 3),
+            Entity {
+                id: 5,
+                keyword: "ellipse".into(),
+                params: vec![Param::Str("".into()), rr(4), r(2.0), r(1.0)],
+            },
+            Entity {
+                id: 6,
+                keyword: "ellipse".into(),
+                params: vec![Param::Str("".into()), rr(4), r(1.0), r(2.0)],
+            },
+        ])
+        .unwrap();
+        let MappedCurve::Ellipse(first) = file.model.curve(5).unwrap() else {
+            panic!("expected ellipse");
+        };
+        assert_eq!(first.center(), Point3::new(1.0, 2.0, 3.0));
+        assert!((first.major_radius() - 2.0).abs() < 1e-12);
+        assert!((first.minor_radius() - 1.0).abs() < 1e-12);
+        assert!((first.point(0.0) - Point3::new(3.0, 2.0, 3.0)).norm() < 1e-12);
+        assert!(
+            (first.point(std::f64::consts::FRAC_PI_2) - Point3::new(1.0, 3.0, 3.0)).norm() < 1e-12
+        );
+        let MappedCurve::Ellipse(swapped) = file.model.curve(6).unwrap() else {
+            panic!("expected ellipse");
+        };
+        assert!((swapped.major_radius() - 2.0).abs() < 1e-12);
+        assert!((swapped.minor_radius() - 1.0).abs() < 1e-12);
+        // Second semi-axis is major: the frame x becomes old -y and y old x.
+        assert!((swapped.point(0.0) - Point3::new(1.0, 0.0, 3.0)).norm() < 1e-12);
+        assert!(
+            (swapped.point(std::f64::consts::FRAC_PI_2) - Point3::new(2.0, 2.0, 3.0)).norm()
+                < 1e-12
+        );
+    }
+
+    #[test]
     fn simple_spline_curve_maps_with_expanded_knots() {
         let controls: Vec<Entity> = (0..4).map(|k| pt(10 + k, k as f64, 0.0, 0.0)).collect();
         let curve = Entity {
@@ -1750,15 +2023,50 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
 
     #[test]
     fn unsupported_geometry_is_counted_not_fatal() {
-        let ellipse = Entity {
+        let hyperbola = Entity {
             id: 1,
-            keyword: "ellipse".into(),
+            keyword: "hyperbola".into(),
             params: vec![Param::Str("".into()), Param::Unset, r(1.0), r(0.5)],
         };
-        let file = run(&[ellipse]).unwrap();
-        assert_eq!(file.unsupported.get("ellipse"), Some(&1));
+        let file = run(&[hyperbola]).unwrap();
+        assert_eq!(file.unsupported.get("hyperbola"), Some(&1));
         assert_eq!(file.skip_reasons.get("unsupported geometry form"), Some(&1));
         assert_eq!(file.model.sizes(), (0, 0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn unclamped_spline_curve_is_clamped_without_moving_it() {
+        let file = run(&[
+            pt(1, 0.0, 0.0, 0.0),
+            pt(2, 1.0, 0.0, 0.0),
+            pt(3, 2.0, 0.0, 0.0),
+            Entity {
+                id: 4,
+                keyword: "b_spline_curve_with_knots".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    i(2),
+                    Param::List(vec![rr(1), rr(2), rr(3)]),
+                    Param::Enumeration("unspecified".into()),
+                    Param::Enumeration("f".into()),
+                    Param::Enumeration("f".into()),
+                    Param::List(vec![i(1), i(1), i(1), i(1), i(1), i(1)]),
+                    Param::List(vec![r(0.0), r(1.0), r(2.0), r(3.0), r(4.0), r(5.0)]),
+                    Param::Enumeration("unspecified".into()),
+                ],
+            },
+        ])
+        .unwrap();
+        let MappedCurve::Spline(curve) = file.model.curve(4).unwrap() else {
+            panic!("expected spline");
+        };
+        assert_eq!(curve.domain(), (2.0, 3.0));
+        assert_eq!(curve.knots().len(), 6);
+        assert!(curve.knots()[..=2].iter().all(|&k| k == 2.0));
+        assert!(curve.knots()[3..].iter().all(|&k| k == 3.0));
+        assert_eq!(curve.controls().len(), 3);
+        let p = curve.point(2.5).unwrap();
+        assert!((p - Point3::new(1.0, 0.0, 0.0)).norm() < 1e-12, "{p:?}");
     }
 
     #[test]
@@ -2342,6 +2650,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             match curve {
                 MappedCurve::Line(_, _) => line_curves += 1,
                 MappedCurve::Circle(_) => circle_curves += 1,
+                MappedCurve::Ellipse(_) => {}
                 MappedCurve::Spline(c) => {
                     spline_curves += 1;
                     let (t0, t1) = c.domain();

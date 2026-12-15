@@ -763,7 +763,13 @@ fn loop_uv_signed_area_sampled(
         };
         for step in 0..=SAMPLES {
             let s = step as f64 / SAMPLES as f64;
-            let t = start + (end - start) * s;
+            // Keep the final sample exactly on the stored end: a linear
+            // interpolation at 1.0 can round one ulp past a spline domain.
+            let t = if step == SAMPLES {
+                end
+            } else {
+                start + (end - start) * s
+            };
             let p = edge_geometry
                 .curve
                 .point(t)
