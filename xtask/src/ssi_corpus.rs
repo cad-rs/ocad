@@ -22,7 +22,7 @@ use ocad_geom::{
     AnalyticSurface, BSplineSurface, Cone, Cylinder, GeomError, Line3, Plane, Sphere, Torus,
 };
 use ocad_geomalgo::{
-    IntersectError, ParamSurface, SectionCurve, SurfacePairResult, intersect_analytic,
+    IntersectError, ParamSurface, SectionCurve, SurfacePairResult, intersect_analytic_in,
     march_imp_param, march_param_pair,
 };
 use ocad_math::Tolerances;
@@ -714,6 +714,21 @@ enum Domain {
     Nurbs,
 }
 
+impl Domain {
+    /// The `(u1, u2, v1, v2)` window in the engine's parameter
+    /// convention, `None` for the unwindowed NURBS carriers.
+    fn window(&self) -> Option<(f64, f64, f64, f64)> {
+        match self {
+            Domain::Plane { u, v }
+            | Domain::Cylinder { u, v }
+            | Domain::Cone { u, v }
+            | Domain::Sphere { u, v }
+            | Domain::Torus { u, v } => Some((u.0, u.1, v.0, v.1)),
+            Domain::Nurbs => None,
+        }
+    }
+}
+
 fn pair(a: [f64; 2]) -> (f64, f64) {
     (a[0], a[1])
 }
@@ -1093,7 +1108,9 @@ fn eval_case(path: &Path, tol: f64) -> Result<RawOutput, String> {
         angular: 1e-12,
     };
     let result = match (a.analytic.as_ref(), b.analytic.as_ref()) {
-        (Some(aa), Some(bb)) => intersect_analytic(aa, bb, &tolerances),
+        (Some(aa), Some(bb)) => {
+            intersect_analytic_in(aa, bb, &tolerances, a.domain.window(), b.domain.window())
+        }
         (Some(aa), None) => match b.param() {
             Some(pb) => march_imp_param(aa, &pb, &tolerances),
             None => {
@@ -1148,6 +1165,7 @@ fn eval_case(path: &Path, tol: f64) -> Result<RawOutput, String> {
             "coincident surfaces (region output not implemented)".into(),
         )),
         Ok(SurfacePairResult::Tangent(curves))
+        | Ok(SurfacePairResult::Regions(curves))
         | Ok(SurfacePairResult::Curves(curves))
         | Ok(SurfacePairResult::Mixed { curves, .. }) => {
             let clips: Vec<&BuiltSurface> = [&a, &b]

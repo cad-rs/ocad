@@ -17,7 +17,7 @@
 //! TS-14 root isolation) and are pending; B-spline pairs belong to the
 //! registered marching tier (G-12).
 
-use nalgebra::{Point3, Vector3};
+use nalgebra::{Point3, Vector3, Vector4};
 use ocad_geom::{AnalyticSurface, Circle3, Cone, Cylinder, Ellipse3, Line3, Plane, Sphere};
 use ocad_math::Tolerances;
 
@@ -71,6 +71,11 @@ pub enum SurfacePairResult {
         curves: Vec<SectionCurve>,
         points: Vec<Point3<f64>>,
     },
+    /// Coincident-region boundary (the windowed section callers only):
+    /// the overlap ring of the two carriers' trim windows on the shared
+    /// surface (the corpus region truth's construction shape). The
+    /// windowless boolean solve keeps the bare `Same` face-face contact.
+    Regions(Vec<SectionCurve>),
 }
 
 /// Typed rejection of a surface pair the closed-form slice does not cover.
@@ -114,7 +119,7 @@ pub fn intersect_analytic_in(
     win_a: Option<(f64, f64, f64, f64)>,
     win_b: Option<(f64, f64, f64, f64)>,
 ) -> Result<SurfacePairResult, IntersectError> {
-    match (a, b) {
+    let result = match (a, b) {
         (AnalyticSurface::Plane(p1), AnalyticSurface::Plane(p2)) => Ok(plane_plane(p1, p2, t)),
         (AnalyticSurface::Plane(p), AnalyticSurface::Cylinder(c)) => plane_cylinder(p, c, t),
         (AnalyticSurface::Cylinder(c), AnalyticSurface::Plane(p)) => plane_cylinder(p, c, t),
@@ -144,20 +149,23 @@ pub fn intersect_analytic_in(
         (AnalyticSurface::Cylinder(c1), AnalyticSurface::Cylinder(c2)) => {
             let parallel = c1.axis().cross(&c2.axis()).norm() < t.angular;
             if parallel {
-                return Ok(cylinder_cylinder_parallel(c1, c2, t));
-            }
-            if let Some(result) = cylinder_cylinder_equal_radius_ellipses(c1, c2, t) {
-                return Ok(result);
-            }
-            if let Some(point) = cylinder_cylinder_skew_tangent(c1, c2, t) {
-                return Ok(SurfacePairResult::Points(vec![point]));
-            }
-            if cylinder_cylinder_infinite_extent(c1, c2, t) {
-                return Err(IntersectError::InfiniteSectionCurve);
-            }
-            match cylinder_cylinder_general(c1, c2, t, win_a, win_b) {
-                Some(result) => Ok(result),
-                None => march_pair_win(a, b, t, win_a, win_b),
+                // Through the tail post-process: the parallel pair's
+                // Same answer carries the window-overlap region ring.
+                Ok(cylinder_cylinder_parallel(c1, c2, t))
+            } else {
+                if let Some(result) = cylinder_cylinder_equal_radius_ellipses(c1, c2, t) {
+                    return Ok(result);
+                }
+                if let Some(point) = cylinder_cylinder_skew_tangent(c1, c2, t) {
+                    return Ok(SurfacePairResult::Points(vec![point]));
+                }
+                if cylinder_cylinder_infinite_extent(c1, c2, t) {
+                    return Err(IntersectError::InfiniteSectionCurve);
+                }
+                match cylinder_cylinder_general(c1, c2, t, win_a, win_b) {
+                    Some(result) => Ok(result),
+                    None => march_pair_win(a, b, t, win_a, win_b),
+                }
             }
         }
         (AnalyticSurface::Cylinder(c), AnalyticSurface::Cone(k))
@@ -229,6 +237,235 @@ pub fn intersect_analytic_in(
             a: kind_name(x),
             b: kind_name(y),
         }),
+    };
+    // The windowed coincident-region boundary: an arm answered
+    // face-face contact and both carriers carry trim windows — the
+    // region is the window overlap ring (the corpus region truth's
+    // analytic construction); without windows the region is unbounded
+    // and the bare `Same` stands.
+    if let Ok(SurfacePairResult::Same) = result {
+        if let (Some(wa), Some(wb)) = (win_a, win_b) {
+            if let Some(boundaries) = coincident_region_boundary(a, b, wa, wb) {
+                if !boundaries.is_empty() {
+                    return Ok(SurfacePairResult::Regions(boundaries));
+                }
+            }
+        }
+    }
+    result
+}
+
+/// One circular arc (angles `a0..a1`, fixed height `vv`) as an exact
+/// rational quadratic spline: three control points with the middle
+/// weight `cos(span/2)` (splitting spans over pi). The straight-chord
+/// rim left the region boundary up to 0.3 off the cylinder surface.
+fn cylinder_rim_arc(
+    cy: &Cylinder,
+    vv: f64,
+    a0: f64,
+    a1: f64,
+) -> Vec<SectionCurve> {
+    if std::env::var_os("OCAD_SSI_DEBUG").is_some() {
+        eprintln!("rim arc vv={vv} a0={a0} a1={a1}");
+    }
+    let mut out = Vec::new();
+    let z = cy.axis().normalize();
+    let center = cy.origin() + z * vv;
+    let r = cy.radius();
+    let span_total = a1 - a0;
+    if span_total.abs() <= 1.0e-9 {
+        return out;
+    }
+    let pieces = ((span_total.abs() / std::f64::consts::FRAC_PI_2).ceil() as usize).max(1);
+    let piece = span_total / pieces as f64;
+    for k in 0..pieces {
+        let s0 = a0 + piece * k as f64;
+        let s1 = s0 + piece;
+        let half = piece / 2.0;
+        let w_mid = half.cos();
+        let mid = s0 + half;
+        let p0 = center + r * (s0.cos() * cy.x_dir() + s0.sin() * cy.y_dir());
+        let p1 = center + r * (s1.cos() * cy.x_dir() + s1.sin() * cy.y_dir());
+        let m = center + (r / w_mid) * (mid.cos() * cy.x_dir() + mid.sin() * cy.y_dir());
+        let controls = vec![
+            Vector4::new(p0.x, p0.y, p0.z, 1.0),
+            Vector4::new(m.x, m.y, m.z, w_mid),
+            Vector4::new(p1.x, p1.y, p1.z, 1.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        if let Ok(spline) = ocad_geom::BSplineCurve::try_new(2, knots, controls) {
+            out.push(SectionCurve::Spline(spline));
+        }
+    }
+    out
+}
+
+/// The coincident-region boundary ring for two carriers answering
+/// `Same`, as the overlap of their trim windows mapped to 3D. Covered:
+/// coincident planes (rect-rect clip in plane a's frame) and coaxial
+/// equal-radius cylinders (angle x height rect); `None` for the pairs
+/// this slice does not bound yet.
+fn coincident_region_boundary(
+    a: &AnalyticSurface,
+    b: &AnalyticSurface,
+    wa: (f64, f64, f64, f64),
+    wb: (f64, f64, f64, f64),
+) -> Option<Vec<SectionCurve>> {
+    if std::env::var_os("OCAD_SSI_DEBUG").is_some() {
+        eprintln!("region builder wa={wa:?} wb={wb:?}");
+    }
+    match (a, b) {
+        (AnalyticSurface::Plane(p1), AnalyticSurface::Plane(p2)) => {
+            // Plane b's window corners in plane a's frame: the offset
+            // plus the two axis images, then clip rectangle a by
+            // rectangle b's half-planes (Sutherland-Hodgman, 4 edges).
+            let d = p2.origin() - p1.origin();
+            let (e1, e2) = (p1.u_dir(), p1.v_dir());
+            let (u2o, v2o) = (d.dot(&e1), d.dot(&e2));
+            let (bu1, bu2, bv1, bv2) = wb;
+            let (du1, dv1) = (p2.u_dir().dot(&e1), p2.u_dir().dot(&e2));
+            let (dw1, dw2) = (p2.v_dir().dot(&e1), p2.v_dir().dot(&e2));
+            let corners = [
+                [
+                    u2o + bu1 * du1 + v2o + bv1 * dw1,
+                    v2o + bu1 * dv1 + bv1 * dw2,
+                ],
+                [
+                    u2o + bu2 * du1 + v2o + bv1 * dw1,
+                    v2o + bu2 * dv1 + bv1 * dw2,
+                ],
+                [
+                    u2o + bu2 * du1 + v2o + bv2 * dw1,
+                    v2o + bu2 * dv1 + bv2 * dw2,
+                ],
+                [
+                    u2o + bu1 * du1 + v2o + bv2 * dw1,
+                    v2o + bu1 * dv1 + bv2 * dw2,
+                ],
+            ];
+            // Rectangle a's four half-plane clips over the closed
+            // polygon of b's transformed corners.
+            let mut poly: Vec<[f64; 2]> = corners.to_vec();
+            let (a1, a2, b1, b2) = wa;
+            for (axis, bound, keep_greater) in [
+                (0usize, a1, true),
+                (0, a2, false),
+                (1, b1, true),
+                (1, b2, false),
+            ] {
+                let mut next = Vec::new();
+                let n = poly.len();
+                for k in 0..n {
+                    let cur = poly[k];
+                    let nxt = poly[(k + 1) % n];
+                    let inside = |q: &[f64; 2]| {
+                        if keep_greater {
+                            q[axis] >= bound
+                        } else {
+                            q[axis] <= bound
+                        }
+                    };
+                    if inside(&cur) {
+                        next.push(cur);
+                    }
+                    let dc = nxt[axis] - cur[axis];
+                    let crosses = (inside(&cur), inside(&nxt)) != (true, true)
+                        && (inside(&cur) != inside(&nxt))
+                        && dc.abs() > 1.0e-15;
+                    if crosses {
+                        let t = (bound - cur[axis]) / dc;
+                        let mut q = cur;
+                        q[0] += t * (nxt[0] - cur[0]);
+                        q[1] += t * (nxt[1] - cur[1]);
+                        next.push(q);
+                    }
+                }
+                poly = next;
+                if poly.is_empty() {
+                    return None;
+                }
+            }
+            if poly.len() < 3 {
+                return None;
+            }
+            let mut curves = Vec::new();
+            for k in 0..poly.len() {
+                let p0 = p1.point(poly[k][0], poly[k][1]);
+                let p1n = poly[(k + 1) % poly.len()];
+                let pa = p1.point(p1n[0], p1n[1]);
+                let dir = pa - p0;
+                if dir.norm() <= 1.0e-12 {
+                    continue;
+                }
+                if let Ok(line) = Line3::try_new(p0, dir.normalize()) {
+                    curves.push(SectionCurve::Line(line));
+                }
+            }
+            Some(curves)
+        }
+        (AnalyticSurface::Cylinder(c1), AnalyticSurface::Cylinder(c2)) => {
+            // Coaxial same-radius cylinders: the windows are (angle,
+            // height) rectangles in the shared parameterization. The
+            // angle intervals wrap at a turn; take the direct overlap
+            // when both sit in [0, TAU] unwrapped (the corpus cases do),
+            // else the full turn if either window covers it.
+            let same_frame = c1.origin().coords.cross(&c2.origin().coords).norm() < 1.0e-9
+                || (c1.origin() - c2.origin()).cross(&c1.axis()).norm() < 1.0e-9;
+            if !same_frame {
+                return None;
+            }
+            let (au1, au2, av1, av2) = wa;
+            let (bu1, bu2, bv1, bv2) = wb;
+            let angle_full = |lo: f64, hi: f64| hi - lo >= std::f64::consts::TAU - 1.0e-9;
+            let (alo, ahi) = if angle_full(au1, au2) {
+                (bu1, bu2)
+            } else if angle_full(bu1, bu2) {
+                (au1, au2)
+            } else {
+                (au1.max(bu1), au2.min(bu2))
+            };
+            // The axial windows live in each carrier's own frame (the
+            // runner re-bases v=0 at the case window's low end): overlap
+            // them in world-axis coordinates and map back to a's v.
+            let s = c1.axis().normalize();
+            let za = c1.origin().coords.dot(&s);
+            let zb = c2.origin().coords.dot(&s);
+            let (wlo, whi) = ((za + av1).max(zb + bv1), (za + av2).min(zb + bv2));
+            let (vlo, vhi) = (wlo - za, whi - za);
+            if ahi <= alo || vhi <= vlo {
+                return None;
+            }
+            let mut curves = Vec::new();
+            let full_turn = ahi - alo >= std::f64::consts::TAU - 1.0e-9;
+            if !full_turn {
+                // The angular window bounds: the two seam rails.
+                for &(ang, v0, v1) in &[(alo, vlo, vhi), (ahi, vlo, vhi)] {
+                    let p0 = c1.point(ang, v0);
+                    let p1n = c1.point(ang, v1);
+                    let dir = p1n - p0;
+                    if dir.norm() > 1.0e-12 {
+                        if let Ok(line) = Line3::try_new(p0, dir.normalize()) {
+                            curves.push(SectionCurve::Line(line));
+                        }
+                    }
+                }
+            }
+            for &(vv, a0, a1n) in &[(vlo, alo, ahi), (vhi, alo, ahi)] {
+                if full_turn || a1n - a0 >= std::f64::consts::TAU - 1.0e-9 {
+                    // The rim rides a full turn: the circle at height vv.
+                    let center = c1.origin() + c1.axis() * vv;
+                    if let Ok(circle) =
+                        ocad_geom::Circle3::try_new(center, c1.x_dir(), c1.y_dir(), c1.radius())
+                    {
+                        curves.push(SectionCurve::Circle(circle));
+                    }
+                } else {
+                    curves.extend(cylinder_rim_arc(c1, vv, a0, a1n));
+                }
+            }
+            Some(curves)
+        }
+        _ => None,
     }
 }
 
@@ -1570,6 +1807,7 @@ fn march_pair_win(
             };
             match result {
                 SurfacePairResult::Curves(cs) => curves.extend(cs),
+                SurfacePairResult::Regions(cs) => curves.extend(cs),
                 SurfacePairResult::Points(ps) => points.extend(ps),
                 SurfacePairResult::Mixed {
                     curves: cs,
@@ -3053,6 +3291,69 @@ mod tests {
             assert!(((p - point![2.0, 0.0, p.z]).norm() - 2.0).abs() < 1e-9);
             assert!((p.y.abs() - h).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn coincident_planes_with_windows_answer_the_overlap_ring() {
+        let t = Tolerances::spike();
+        let a = AnalyticSurface::Plane(Plane::try_new(point![0.0, 0.0, 0.0], X, Y).unwrap());
+        let b = AnalyticSurface::Plane(Plane::try_new(point![0.0, 0.0, 0.0], X, Y).unwrap());
+        let win_a = Some((-2.0, 3.0, -1.0, 4.0));
+        let win_b = Some((-1.0, 2.0, 0.0, 3.0));
+        let r = intersect_analytic_in(&a, &b, &t, win_a, win_b).unwrap();
+        let SurfacePairResult::Regions(curves) = r else {
+            panic!("expected region boundaries, got {r:?}");
+        };
+        // The overlap rect (-1..2, 0..3): four edges.
+        assert_eq!(curves.len(), 4);
+        let corners: Vec<_> = curves
+            .iter()
+            .filter_map(|c| match c {
+                SectionCurve::Line(l) => Some(l.origin()),
+                _ => None,
+            })
+            .collect();
+        for (x, y) in [(-1.0, 0.0), (2.0, 0.0), (2.0, 3.0), (-1.0, 3.0)] {
+            assert!(
+                corners
+                    .iter()
+                    .any(|p| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9),
+                "corner ({x},{y}) missing in {corners:?}"
+            );
+        }
+        // Disjoint windows: no region, the bare Same stands.
+        let r = intersect_analytic_in(&a, &b, &t, Some((-2.0, -1.0, -1.0, 0.0)), win_b).unwrap();
+        assert!(matches!(r, SurfacePairResult::Same));
+    }
+
+    #[test]
+    fn coaxial_cylinders_with_windows_answer_the_overlap_ring() {
+        let t = Tolerances::spike();
+        let a = AnalyticSurface::Cylinder(
+            Cylinder::try_new(point![0.0, 0.0, -2.0], Z, X, Y, 1.0).unwrap(),
+        );
+        let b = AnalyticSurface::Cylinder(
+            Cylinder::try_new(point![0.0, 0.0, -2.0], Z, X, Y, 1.0).unwrap(),
+        );
+        let win_a = Some((0.0, std::f64::consts::TAU, 0.0, 4.0));
+        let win_b = Some((0.0, std::f64::consts::TAU, 1.0, 3.0));
+        let r = intersect_analytic_in(&a, &b, &t, win_a, win_b).unwrap();
+        let SurfacePairResult::Regions(curves) = r else {
+            panic!("expected region boundaries, got {r:?}");
+        };
+        // The full-turn angular windows carry no angular boundary: the
+        // ring is the two height circles (window heights 1 and 3 map to
+        // z=-1 and z=+1 with the origin at z=-2).
+        assert_eq!(curves.len(), 2, "the two height circles");
+        let rims: Vec<_> = curves
+            .iter()
+            .filter_map(|c| match c {
+                SectionCurve::Circle(cc) => Some(cc.center().z),
+                _ => None,
+            })
+            .collect();
+        assert!(rims.iter().any(|z| (*z + 1.0).abs() < 1e-9));
+        assert!(rims.iter().any(|z| (*z - 1.0).abs() < 1e-9));
     }
 
     #[test]

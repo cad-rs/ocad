@@ -1163,6 +1163,14 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                         "tangential contact: faces {face_a:?} (A) and {face_b:?} (B)"
                     )));
                 }
+                ocad_geomalgo::SurfacePairResult::Regions(_) => {
+                    // The region boundary output only exists for the
+                    // windowed section callers; the windowless boolean
+                    // solve keeps the same-domain contact semantics.
+                    return Err(BoolError::DegenerateContact(format!(
+                        "coincident region: faces {face_a:?} (A) and {face_b:?} (B)"
+                    )));
+                }
                 ocad_geomalgo::SurfacePairResult::Points(_) => {
                     return Err(BoolError::DegenerateContact(format!(
                         "point contact: faces {face_a:?} (A) and {face_b:?} (B)"

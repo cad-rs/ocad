@@ -5940,3 +5940,45 @@ ssi-corpus (119 案精确真值 + 自带评分器; 工具链 `cargo xtask ssi-co
   232/0/0, bool 12/12, pin×3。测量层零改动; 语料门与 pin 噪声带未放宽。
 - 剩余 (下片): t2 长曲线穿切点的行走拆分检测只命中部分切点; march 孤立
   点输出; 重合区域表达。
+### 79.1 参考 (规则 6, 只读)
+
+- 0.61 调研 (§见上): OCCT ImpImp 对重合区域零输出 (决策点
+  `IntPatch_ImpImpIntersection.cxx:2865-2904` 只置三布尔); cadrs
+  `ssi_coincident::region_boundary` (box 侧边落在对方曲面的 run + 内边界);
+  solidcore `patches/coincide.rs` 为移植底稿 (一片落在另一片解析隐式面上
+  时, 区域边界 = 两片窗边互落在对方内的部分拼环, 参数化判定不用距离阈值);
+  语料 region 真值 = gen_cases.py 的解析构造环
+  (`rect_loop`/`sph_region`/`cyl_region`, 与实现同形验收)。
+
+### 79.2 落地
+
+- `SurfacePairResult::Regions(边界环)` 新变体: `Same` 保留给布尔层
+  (boolean.rs 的 same-domain 语义与 Regions 的退化接触拒绝对齐 —
+  Regions 只从窗口化 section 路径产生); 聚合 combiner 收入 Regions。
+- `coincident_region_boundary` (surface_surface.rs, 由
+  `intersect_analytic_in` 尾部在 `Ok(Same)` + 双窗时调用):
+  - plane/plane: b 窗角点变换到 a 帧 (origin 偏移 + 轴像) +
+    Sutherland-Hodgman 四半平面剪裁 → 环边线段;
+  - cyl/cyl: 角窗交叠 (全角 = 无角边界; 部分角 = 两缝轨) + 轴向窗
+    **世界轴坐标交叠** (runner 建柱把 v=0 重基在各自 h0 — 两帧数值直交
+    错位, c6_cyl_overlap 的错边与半环缺失根因); 部分角环边 = 精确有理
+    二次弧 `cylinder_rim_arc` (权重 cos(span/2), 跨 π 分片; 直弦曾离面
+    2.9e-1), 全角环边 = 高度圆。
+- runner: `Domain::window()` (弧度窗) 传入 `intersect_analytic_in`;
+  `Regions` 走同一 clip/resample 输出计分。
+
+### 79.3 验证
+
+- **SSI 语料**: run **118 ok / 1 deferred / 0 crash**; score
+  **PASS=80 / INCOMPLETE=22 / WRONG TOPOLOGY=16 / DEFERRED=1**
+  (i46 79/22/16/4): c6_planes_identical / c6_planes_overlap /
+  c6_cyl_overlap 三案 DEFERRED→PASS; c6_spheres_overlap WT→INCOMPLETE
+  (球-球区域待 solidcore 认证形态片); c5_cyl_quilt_seam 仍 DEFERRED
+  (NURBS quilt)。
+- 单测 +2: 重合平面窗交叠环 (四角点断言 + 不相交窗回退 Same), 共轴柱
+  全角窗双高度圆。
+- 回归零变化: ocad-geomalgo 92, intss 91/29/91 逐案一致, geometry
+  232/0/0, bool 12/12, pin×3。测量层零改动; 语料门与 pin 噪声带未放宽。
+- 剩余 (下片): 球-球/球-柱区域 (sph_region 形), c5 NURBS quilt (solidcore
+  bspline_coincide 代数分类), 拆分推广 (0.61 (一) — march 侧切触拆分 +
+  corner −0.9)。

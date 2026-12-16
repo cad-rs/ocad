@@ -601,3 +601,29 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
   (y23_t3_ex1/ex4, t6_ex4 的 isolated_points); 重合区域 (DEFERRED 4)。
 - 产物: `temp/corpus/ssi/reports/i46_final.json`; 本条目对应提交见
   tech-selection §78。
+### 2026-12-16 W-1.2c (重合区域边界输出, I47 — 0.61 调研落地清单第 2 项)
+
+- 命令: `cargo xtask ssi-corpus run --jobs 4 --timeout 120`; `score --tol
+  1e-6 --jobs 8 --report temp/corpus/ssi/reports/i47_final.json`。
+- 结果: run **118 ok / 1 deferred / 0 crash**; 评分 **PASS=80,
+  INCOMPLETE=22, WRONG TOPOLOGY=16, DEFERRED=1** (i46: 79/22/16/4)。
+- 修复 (0.61 (二) 的落地): `SurfacePairResult::Regions(边界环)` 新变体 —
+  `Same` 保留布尔层语义 (boolean.rs 消费不变, Regions 从窗口化 section
+  路径才产生); `coincident_region_boundary` 闭式构造窗口交叠环:
+  plane/plane = b 窗角点变换到 a 帧 + Sutherland-Hodgman 矩形剪裁;
+  cyl/cyl = 轴向窗在**世界轴坐标**交叠 (runner 建柱把 v=0 重基在各自 h0,
+  两帧数值直交会错位 — c6_cyl_overlap 的 0.3 离面弦与半环缺失皆源于此,
+  对拍定位) + 角窗交叠 (全角 = 高度圆, 部分角 = 精确有理二次弧
+  `cylinder_rim_arc`, 权重 cos(span/2), 弦环边曾离面 2.9e-1)。
+- runner: `Domain::window()` 把语料域窗 (弧度) 传入
+  `intersect_analytic_in`; `Regions` 曲线按普通 section 输出计分。
+- 翻绿: c6_planes_identical, c6_planes_overlap, c6_cyl_overlap
+  (DEFERRED→PASS); c6_spheres_overlap WT→INCOMPLETE (球-球区域构造留给
+  solidcore 认证形态片); c5_cyl_quilt_seam 仍 DEFERRED (NURBS quilt)。
+- 回归: ocad-geomalgo 92 (+2 region 单测), intss 91/29/91, geometry
+  232/0/0, bool 12/12, pin×3。
+- 过程教训: `cargo build -q -p xtask 2>/dev/null` 吞掉了 Point.dot 编译
+  错 — 旧二进制上探针"修复无效"白绕两轮; 严格 build (带 stderr) 后一轮
+  定位。
+- 剩余: 球-球/球-柱区域 (gen_cases sph_region 形, solidcore
+  patches/coincide.rs 认证参数反求), c5 NURBS quilt, 拆分推广 (0.61 (一))。
