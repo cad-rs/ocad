@@ -494,7 +494,11 @@ pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyM
         match outcome {
             Ok(result) => {
                 let geometry = body.face(face_id).map_err(|_| TessError::Missing)?;
-                let eval = SurfaceEval::new(&geometry.surface);
+                let eval = if result.transposed {
+                    SurfaceEval::new_transposed(&geometry.surface)
+                } else {
+                    SurfaceEval::new(&geometry.surface)
+                };
                 let sense = geometry.sense;
                 for tri in result.triangles {
                     let (Some(n0), Some(n1), Some(n2)) = (
@@ -1675,6 +1679,56 @@ mod tests {
         let area = area_of(&mesh, face);
         // Slant sector from the apex to v = 6: (theta/2) * r * slant.
         let exact = 0.5 * std::f64::consts::PI * 6.0 * (6.0 * std::f64::consts::SQRT_2);
+        assert!(
+            (area - exact).abs() / exact < 0.02,
+            "area {area} exact {exact}"
+        );
+    }
+
+    #[test]
+    fn torus_v_winding_tube_band_meshes() {
+        // The ctc_02 closed-spline band pairs wind in v: a torus tube band
+        // (two full tube circles at two main-axis angles) reproduces the
+        // v-winding pairing and runs the band machinery on the transposed
+        // view. The wall spans the main-axis arc at full tube circumference.
+        let tau = std::f64::consts::TAU;
+        let (lo, hi) = (std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+        let mut b = BodyBuilder::new();
+        let mut loops = Vec::new();
+        for angle in [lo, hi] {
+            let center = Point3::new(20.0 * angle.cos(), 20.0 * angle.sin(), 0.0);
+            let radial = nalgebra::Vector3::new(angle.cos(), angle.sin(), 0.0);
+            let circle =
+                ocad_geom::Circle3::try_new(center, radial, nalgebra::Vector3::z(), 5.0).unwrap();
+            let v = b.add_vertex(center + radial * 5.0);
+            let edge = b
+                .add_edge(Curve3::Circle(circle), (0.0, tau), v, v, &tols())
+                .unwrap();
+            loops.push(Loop {
+                uses: vec![EdgeUse {
+                    edge,
+                    sense: Sense::Forward,
+                }],
+            });
+        }
+        let torus = ocad_geom::Torus::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            nalgebra::Vector3::z(),
+            20.0,
+            5.0,
+        )
+        .unwrap();
+        let face = b
+            .add_face(Surface::Torus(torus), true, loops, &tols())
+            .unwrap();
+        let body = b.build();
+        let mesh = tessellate_body(&body, &TessellationParams::new(0.05, 0.5)).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        let area = area_of(&mesh, face);
+        // r * arc * R * full tube circumference.
+        let exact = 5.0 * (hi - lo) * 20.0 * tau;
         assert!(
             (area - exact).abs() / exact < 0.02,
             "area {area} exact {exact}"

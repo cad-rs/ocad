@@ -47,6 +47,9 @@ pub(crate) struct FaceNode {
 pub(crate) struct FaceMeshResult {
     pub(crate) nodes: Vec<FaceNode>,
     pub(crate) triangles: Vec<[u32; 3]>,
+    /// The face ran on the transposed view: the nodes' uv sit in swapped
+    /// parameters, so callers evaluating on the raw surface must transpose.
+    pub(crate) transposed: bool,
 }
 
 struct WindingLoop {
@@ -671,8 +674,11 @@ pub(crate) fn mesh_face(
     let eval = SurfaceEval::new(&geometry.surface);
     let (walked, poles) = walk_face_loops(body, face, edge_samples, pool, uv_cache)?;
     let (u_period, v_period) = eval.periods();
-    let mut regular: Vec<Vec<FaceNode>> = Vec::new();
-    let mut winding: Vec<WindingLoop> = Vec::new();
+    // Chains defer their destination until every loop is classified: a face
+    // whose boundary winds in v (a closed carrier's second axis) runs the
+    // band machinery on a transposed view, so every chain - holes included -
+    // has to transpose together.
+    let mut chains: Vec<(bool, i64, Vec<FaceNode>)> = Vec::new();
     for mut nodes in walked {
         if nodes.len() < 2 {
             continue;
@@ -760,16 +766,13 @@ pub(crate) fn mesh_face(
                 face_debug(face, &format!("loop v range {v_lo:.4}..{v_hi:.4}"));
             }
             if ok && (w_u != 0 || w_v != 0) {
-                if w_u != 0 && w_v == 0 && w_u.abs() == 1 {
-                    winding.push(WindingLoop {
-                        nodes,
-                        winding: w_u,
-                    });
+                if w_v != 0 && w_u == 0 && w_v.abs() == 1 {
+                    chains.push((true, w_v, nodes));
                     continue;
                 }
-                if w_v != 0 && w_u == 0 && w_v.abs() == 1 {
-                    // Transpose is not needed by the first slice: report it.
-                    return Err(TessError::UnsupportedSurface);
+                if w_u != 0 && w_v == 0 && w_u.abs() == 1 {
+                    chains.push((false, w_u, nodes));
+                    continue;
                 }
                 return Err(TessError::Triangulation);
             }
@@ -813,8 +816,37 @@ pub(crate) fn mesh_face(
                 }
             }
         }
-        regular.push(nodes);
+        chains.push((false, 0, nodes));
     }
+    // Materialize: a face winding in v runs everything on the transposed
+    // view (every chain swaps coordinates together, holes included); mixed
+    // u- and v-winding stays unsupported.
+    let transposed = chains.iter().any(|(is_v, _, _)| *is_v);
+    if transposed && chains.iter().any(|(is_v, w, _)| !*is_v && *w != 0) {
+        return Err(TessError::UnsupportedSurface);
+    }
+    let mut regular: Vec<Vec<FaceNode>> = Vec::new();
+    let mut winding: Vec<WindingLoop> = Vec::new();
+    for (_is_v, w, mut nodes) in chains {
+        if transposed {
+            for node in &mut nodes {
+                let (x, y) = (node.uv.x, node.uv.y);
+                node.uv.x = y;
+                node.uv.y = x;
+            }
+        }
+        if w != 0 {
+            winding.push(WindingLoop { nodes, winding: w });
+        } else {
+            regular.push(nodes);
+        }
+    }
+    let eval = if transposed {
+        SurfaceEval::new_transposed(&geometry.surface)
+    } else {
+        eval
+    };
+    let (u_period, _) = eval.periods();
     // A vertex window with no loops is a rectangular parameter restriction.
     if regular.is_empty() && winding.is_empty() {
         if let Some((u1, u2, v1, v2)) = geometry.window {
@@ -1139,6 +1171,7 @@ pub(crate) fn mesh_face(
     Ok(FaceMeshResult {
         nodes: builder.nodes,
         triangles,
+        transposed,
     })
 }
 
@@ -1717,6 +1750,11 @@ fn build_band_boundary(
         let upper_idx = sided.iter().position(|x| x.0 < 0.0);
         match (lower_idx, upper_idx) {
             (Some(l), Some(u)) if l != u => (l, u),
+            // Same-sign rings carry no winding-sign pairing: the transposed
+            // view's second axis may still be periodic while the rings sit at
+            // different heights, so fall back to the height comparison.
+            _ if sided.len() == 2 && sided[0].2 <= sided[1].2 => (0, 1),
+            _ if sided.len() == 2 => (1, 0),
             _ => return Err(TessError::Triangulation),
         }
     } else if sided.len() == 2 && sided[0].2 <= sided[1].2 {

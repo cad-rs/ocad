@@ -18,11 +18,16 @@ use crate::TessError;
 /// Position and the two first partial derivatives of a point on a spline.
 type SplineJet = (Point3<f64>, Vector3<f64>, Vector3<f64>);
 
-/// A surface together with its periodic/closed axis facts.
+/// A surface together with its periodic/closed axis facts, optionally
+/// viewed transposed: every entry point swaps the two parameters, so a face
+/// whose boundary winds in `v` can run the first-parameter band machinery
+/// on the same geometry. The transposed normal negates the swapped one to
+/// keep the surface's own orientation.
 pub(crate) struct SurfaceEval<'a> {
     surface: &'a Surface,
     closed_u: bool,
     closed_v: bool,
+    transposed: bool,
 }
 
 impl<'a> SurfaceEval<'a> {
@@ -36,16 +41,38 @@ impl<'a> SurfaceEval<'a> {
             surface,
             closed_u,
             closed_v,
+            transposed: false,
         }
+    }
+
+    /// The transposed view of `surface` (see the struct doc).
+    pub(crate) fn new_transposed(surface: &'a Surface) -> Self {
+        let mut eval = Self::new(surface);
+        eval.transposed = true;
+        eval
     }
 
     /// Natural `(u, v)` bounds.
     pub(crate) fn bounds(&self) -> (f64, f64, f64, f64) {
-        self.surface.uv_bounds()
+        let (u0, u1, v0, v1) = self.surface.uv_bounds();
+        if self.transposed {
+            (v0, v1, u0, u1)
+        } else {
+            (u0, u1, v0, v1)
+        }
     }
 
     /// Periodic span on each axis, when the axis wraps.
     pub(crate) fn periods(&self) -> (Option<f64>, Option<f64>) {
+        let (u_period, v_period) = self.periods_inner();
+        if self.transposed {
+            (v_period, u_period)
+        } else {
+            (u_period, v_period)
+        }
+    }
+
+    fn periods_inner(&self) -> (Option<f64>, Option<f64>) {
         match self.surface {
             Surface::Plane(_) => (None, None),
             Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) => {
@@ -134,6 +161,17 @@ impl<'a> SurfaceEval<'a> {
 
     /// Canonical parameter pair (wrapped/clamped into the carrier domain).
     pub(crate) fn canonical_uv(&self, u: f64, v: f64) -> (f64, f64) {
+        if self.transposed {
+            // The carrier's u-domain wraps the caller's v: wrap both, then
+            // swap back into the transposed order.
+            let (uu, vv) = self.canonical_uv_inner(v, u);
+            (vv, uu)
+        } else {
+            self.canonical_uv_inner(u, v)
+        }
+    }
+
+    fn canonical_uv_inner(&self, u: f64, v: f64) -> (f64, f64) {
         let (u0, u1, v0, v1) = self.bounds();
         let (u_period, v_period) = self.periods();
         let uu = if u0.is_finite() && u1.is_finite() {
@@ -152,6 +190,13 @@ impl<'a> SurfaceEval<'a> {
     /// Position at `(u, v)`; closed spline axes accept parameters outside
     /// their base domain by wrapping.
     pub(crate) fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, TessError> {
+        if self.transposed {
+            return self.point_inner(v, u);
+        }
+        self.point_inner(u, v)
+    }
+
+    fn point_inner(&self, u: f64, v: f64) -> Result<Point3<f64>, TessError> {
         match self.surface {
             Surface::Plane(s) => Ok(s.point(u, v)),
             Surface::Cylinder(s) => Ok(s.point(u, v)),
@@ -183,8 +228,16 @@ impl<'a> SurfaceEval<'a> {
         Ok((p, du, dv))
     }
 
-    /// Unit parametrization normal at `(u, v)`.
+    /// Unit parametrization normal at `(u, v)`; the transposed view negates
+    /// the swapped normal to keep the surface's own orientation.
     pub(crate) fn normal(&self, u: f64, v: f64) -> Result<Vector3<f64>, TessError> {
+        if self.transposed {
+            return Ok(-self.normal_inner(v, u)?);
+        }
+        self.normal_inner(u, v)
+    }
+
+    fn normal_inner(&self, u: f64, v: f64) -> Result<Vector3<f64>, TessError> {
         match self.surface {
             Surface::Plane(s) => Ok(s.normal()),
             Surface::Cylinder(s) => Ok(s.normal(u)),
@@ -248,8 +301,21 @@ impl<'a> SurfaceEval<'a> {
     }
 
     /// Inverse parameter map: the `(u, v)` of `p` on this surface, seeded by
-    /// `hint` when one is supplied.
+    /// `hint` when one is supplied; the transposed view swaps the hint and
+    /// the result.
     pub(crate) fn project(
+        &self,
+        p: Point3<f64>,
+        hint: Option<(f64, f64)>,
+    ) -> Result<(f64, f64), TessError> {
+        if self.transposed {
+            let (u, v) = self.project_inner(p, hint.map(|(u, v)| (v, u)))?;
+            return Ok((v, u));
+        }
+        self.project_inner(p, hint)
+    }
+
+    fn project_inner(
         &self,
         p: Point3<f64>,
         hint: Option<(f64, f64)>,
