@@ -2117,6 +2117,19 @@ fn unwrap_near(raw: f64, base: f64) -> f64 {
 /// faces, and both halves must claim it — excluding the boundary there
 /// would drop the piece and leave the partition unclosable. The void case
 /// (`Outside`, e.g. a piece crossing a hole in the face) still drops.
+/// The point's uv on the face, unwrapped onto the cylinder wall's own
+/// branch (the seam vertices' raw u carries ± whole-period noise).
+fn face_uv_on_branch(body: &Body, face: FaceId, point: Point3<f64>) -> Option<(f64, f64)> {
+    let geometry = body.face(face).ok()?;
+    let (u, v) = ocad_topoalgo::surface_to_uv(&geometry.surface, point).ok()?;
+    let u = if matches!(geometry.surface, Surface::Cylinder(_)) {
+        unwrap_near(u, cylinder_face_u_base(body, face))
+    } else {
+        u
+    };
+    Some((u, v))
+}
+
 fn inside_face(body: &Body, face: FaceId, point: Point3<f64>, t: &Tolerances) -> bool {
     inside_face_gate(body, face, point, t.linear)
 }
@@ -2127,10 +2140,10 @@ fn inside_face(body: &Body, face: FaceId, point: Point3<f64>, t: &Tolerances) ->
 /// (the reference's ComputeTolerance) instead of the point-coincidence
 /// tolerance.
 fn inside_face_gate(body: &Body, face: FaceId, point: Point3<f64>, gate: f64) -> bool {
-    let Ok(geometry) = body.face(face) else {
+    let Some((u, v)) = face_uv_on_branch(body, face, point) else {
         return false;
     };
-    let Ok((u, v)) = ocad_topoalgo::surface_to_uv(&geometry.surface, point) else {
+    let Ok(geometry) = body.face(face) else {
         return false;
     };
     // Off-surface rejection (the reference's IsPointInFace distance gate):
@@ -2143,13 +2156,6 @@ fn inside_face_gate(body: &Body, face: FaceId, point: Point3<f64>, gate: f64) ->
             return false;
         }
     }
-    // Only the periodic cylinder wall unwraps u; wrapping a plane's uv
-    // coordinate (arbitrary origin, unbounded range) corrupts it.
-    let u = if matches!(geometry.surface, Surface::Cylinder(_)) {
-        unwrap_near(u, cylinder_face_u_base(body, face))
-    } else {
-        u
-    };
     !matches!(
         ocad_topoalgo::point_in_domain(
             body,
@@ -2170,16 +2176,8 @@ fn inside_face_gate(body: &Body, face: FaceId, point: Point3<f64>, gate: f64) ->
 /// a piece landing on the host's own boundary would duplicate the
 /// boundary ring in the arrangement instead of splitting its interior.
 fn inside_face_strict(body: &Body, face: FaceId, point: Point3<f64>, t: &Tolerances) -> bool {
-    let Ok(geometry) = body.face(face) else {
+    let Some((u, v)) = face_uv_on_branch(body, face, point) else {
         return false;
-    };
-    let Ok((u, v)) = ocad_topoalgo::surface_to_uv(&geometry.surface, point) else {
-        return false;
-    };
-    let u = if matches!(geometry.surface, Surface::Cylinder(_)) {
-        unwrap_near(u, cylinder_face_u_base(body, face))
-    } else {
-        u
     };
     matches!(
         ocad_topoalgo::point_in_domain(body, face, u, v, t),
@@ -3157,6 +3155,26 @@ struct Region {
     cycles: Vec<Cycle>,
 }
 
+/// Whether the face's boundary carries a closed circle edge spanning the
+/// whole period — the full-period wall that the uv continuation regime
+/// and the DCEL walk serve. Read off the face's own EDGES, not the split
+/// pieces: a cut crossing the whole wall height splits the rim circles
+/// into arcs whose pieces no longer close, while the edges still do (the
+/// reference sector splitter's precondition reads its boundary edges the
+/// same way).
+fn ring_carries_full_turn(own: &Body, face: FaceId, t: &Tolerances) -> bool {
+    own.topo().face_loops(face).is_some_and(|loops| {
+        loops.iter().any(|loop_| {
+            loop_.uses.iter().any(|use_| {
+                own.edge(use_.edge).is_ok_and(|g| {
+                    matches!(g.curve, Curve3::Circle(_))
+                        && g.range.1 - g.range.0 >= std::f64::consts::TAU - t.angular
+                }) && own.topo().edge_start(use_.edge) == own.topo().edge_end(use_.edge)
+            })
+        })
+    })
+}
+
 fn classify_regions(
     op: BoolOp,
     a: &Body,
@@ -3200,32 +3218,14 @@ fn classify_regions(
             // The walk regime: faces whose boundary wraps a whole period
             // trace through the DCEL — their closed pieces must join the
             // band orbits, which the min-angle walk cannot express
-            // without tearing the rim weld. The full turn reads off the
-            // face's own EDGES, not the split pieces: a cut crossing the
-            // whole wall height splits the rim circles into arcs whose
-            // pieces no longer close, while the edges still do (the
-            // reference sector splitter's precondition reads its boundary
-            // edges the same way). Every other face keeps the reference
-            // wire splitter.
-            let full_turn_boundary = own.topo().face_loops(face).is_some_and(|loops| {
-                loops.iter().any(|loop_| {
-                    loop_.uses.iter().any(|use_| {
-                        own.edge(use_.edge).is_ok_and(|g| {
-                            matches!(g.curve, Curve3::Circle(_))
-                                && g.range.1 - g.range.0 >= std::f64::consts::TAU - t.angular
-                        }) && own.topo().edge_start(use_.edge) == own.topo().edge_end(use_.edge)
-                    })
-                })
-            });
-            // The swept faces keep the min-angle walk: their seams ride the
-            // loop-order uv continuation, and the DCEL's orbit enumeration
-            // over their doubled seams misgroups the cone sectors
-            // (bug32701's gate).
-            let full_turn_wall = full_turn_boundary
-                && matches!(
-                    own.face(face).map(|g| g.surface.clone()),
-                    Ok(Surface::Cylinder(_)) | Ok(Surface::Plane(_))
-                );
+            // without tearing the rim weld. The swept faces keep the
+            // min-angle walk: their seams ride the loop-order uv
+            // continuation, and the DCEL's orbit enumeration over their
+            // doubled seams misgroups the cone sectors (bug32701's gate).
+            let full_turn_wall = matches!(
+                own.face(face).map(|g| g.surface.clone()),
+                Ok(Surface::Cylinder(_)) | Ok(Surface::Plane(_))
+            ) && ring_carries_full_turn(own, face, t);
             let cycles = if full_turn_wall {
                 wire_walk_dcel(&format!("{side:?} face {face:?}"), &pieces)?
             } else {
@@ -3280,8 +3280,7 @@ fn classify_regions(
                                 area: cycle.area,
                             })
                             .collect(),
-                    });
-                }
+                    });                }
             }
         }
     }
@@ -3682,16 +3681,24 @@ fn unwrap_uv_along(
         let tt = t_from + (t_to - t_from) * step;
         let p = curve.point(tt).ok()?;
         let (raw_u, v) = ocad_topoalgo::surface_to_uv(surface, p).ok()?;
-        let mut u = raw_u;
-        while u - last.0 > std::f64::consts::PI {
-            u -= std::f64::consts::TAU;
-        }
-        while last.0 - u > std::f64::consts::PI {
-            u += std::f64::consts::TAU;
-        }
+        let u = last.0 + wrap_half_period(raw_u - last.0);
         last = (u, v);
     }
     Some(last)
+}
+
+/// A u difference wrapped into [−pi, pi]: the branch-nearest form of the
+/// step between two raw parameter values.
+fn wrap_half_period(du: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let mut du = du % tau;
+    if du > std::f64::consts::PI {
+        du -= tau;
+    }
+    if du < -std::f64::consts::PI {
+        du += tau;
+    }
+    du
 }
 
 /// The unit uv tangent leaving a piece's traversal start: the uv chord of
