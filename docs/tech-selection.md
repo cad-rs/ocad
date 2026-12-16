@@ -4924,3 +4924,58 @@ rebuild 出空壳时——fuse 恒证伪 (非空操作数并集不空); common �
   逐案一致。
 - 下片: wire_walk 闭件遍历 (66.3 根治点) → through 三案; 随后
   cyl_cut_box_segment 行走卡链专片 (§65.3⑥)。
+
+## 67. bool 套件 I34: wire 层 DCEL 轨道 → through 三案全绿 (2026-12-16, 布尔容量片 7 实现轮)
+
+**本片定位**: §66.3 根治点落地——bool 套件 **11 passed / 1 failed**
+(I33 终态 8/4; box_cut/common/fuse_cyl_through 三案翻绿, 体积逐位
+吻合 14.429204 / 1.570796 / 17.570796);余 1 = cyl_cut_box_segment
+(独立专片, §65.3⑥)。
+
+### 67.1 机制溯源 (规则 6, temp/face-window-survey/repos 只读)
+
+- **DCEL face trace** (brepkit wire_builder.rs:349-470
+  `build_wire_loops_dcel`): greedy min-angle walk 全局消费 used 边,
+  "an early loop can steal edges that belong to a later region and
+  grand-tour several regions as one" —— 正是本仓 rim weld 撕裂的
+  缺陷类; 替换为 successor bijection (succ(h) = twin(h) 在其起点
+  出边表中的前一项), 每半边恰属一个 face orbit。
+- **本仓分歧 (记录)**: 墙带缝边两次 use 落在同一 split piece 的两个
+  周期副本 (u 与 u+2pi), 角度相同的平行副本使旋转漏斗到错误副本
+  —— trace 跑在去重代表上 (每 (split piece, raw direction) 一个),
+  缝边在带轨道中以"一环两用"出现, 整墙往返环不再存在。
+- **OCCT 对应物**: 全周期圆柱带面 = [底圆 + 缝 + 顶圆 + 缝反] 四用
+  环 (OCCT 圆柱面恒带缝边, 其 2D pcurve 副本表示即此); 本仓的
+  loop-order cursor + 闭件沿边展开为无 pcurve 管线的对应物 (§62.2)。
+
+### 67.2 域门控 (每件机制单独过闸的落点)
+
+- **uv 层**: 环携带整圈闭件 (range span ≥ 2pi) 的面 = 完整圆柱墙 →
+  loop-order cursor 续接 (链式 ends 匹配精确续接 + 闭件 unwrap)
+  + 截面件 ring-center 锚定; 半周期墙 (seam-split 半墙) → 原
+  seam_fix (arcs-first 中点锚 + assigned 分支采纳, 原样保留)。
+- **walk 层**: 完整圆柱墙 → DCEL 轨道; 其余全部面 (平面、半墙、
+  revolution) → 原 greedy wire splitter。
+- **flag 语义** (仅圆柱墙): 闭件沿边展开把存储图像重锚到 raw 方向,
+  face_forward 必须改为 true (原 = use sense, 与存储方向脱节) ——
+  region flag → edge sense 的映射因此把 fuse-through 顶边反转;
+  revolution 面的既有行为不动 (bug32701 门控实证)。
+
+### 67.3 排掉的假修复 (白盒实证, 防复发)
+
+- **测量层 closing term**: through 链在 ff 修正后 uv 首尾重合
+  (drift 0), 项恒为零 —— 不需要; 堆叠链绕周期一周 (drift ±1 turn,
+  首尾同一 3D 点不同副本), 多边形 = 平移闭合多边形, shoelace 平移
+  不变 —— 加 wrap chord 反而翻转符号。ocad-topoalgo 恢复 HEAD 原样。
+- **DCEL 波及 revolution**: bug32701 门控实证失效, 收窄到圆柱墙。
+- **pivot 实验** (first/last circle 锚定测量游标): first 过 cut/common,
+  last 过 fuse —— 无一致规则, 废弃 (ff 修正后不需要)。
+
+### 67.4 验证与余项
+
+- bool 套件 11/1; 哨兵组全绿; lib 全绿 (modeling 25 / topoalgo 39 /
+  brep 5 / geomalgo 84 / draw 137); 全扫 F1 与 D1 失败集合逐案对比
+  (见 handoff-w 记录)。
+- 余项: cyl_cut_box_segment 行走卡链独立专片 (§65.3⑥, DCEL 后失败
+  模式从 walk stuck 变为 rim 边 1 用); 同域堆叠柱 fuse/common 的
+  体积恒等 (区域成形正确, 体积分解含负贡献面 —— 下一片白盒)。
