@@ -2819,6 +2819,13 @@ fn clip_uv_chain(
     if !run.is_empty() {
         runs.push(run);
     }
+    if closed && runs.len() >= 2 && inside[0] && inside[uv.len() - 1] {
+        // The last run continues into the first through the closing point.
+        let first = runs.remove(0);
+        if let Some(last) = runs.last_mut() {
+            last.extend(first.into_iter().skip(1));
+        }
+    }
     let mut out = Vec::new();
     for run in runs {
         let mut cleaned: Vec<Vector2<f64>> = Vec::new();
@@ -3281,6 +3288,49 @@ mod tests {
         }
         assert!(meridian, "no meridian in {curves:?}");
         assert!(latitude, "no latitude circle in {curves:?}");
+    }
+
+    #[test]
+    fn closed_curve_clipped_by_a_hole_joins_through_its_closing_point() {
+        let node = |x: f64, y: f64| FaceNode {
+            uv: Vector2::new(x, y),
+            gid: 0,
+            pos: Point3::origin(),
+            source: None,
+            normal: None,
+        };
+        let outer = vec![
+            node(-3.0, -3.0),
+            node(3.0, -3.0),
+            node(3.0, 3.0),
+            node(-3.0, 3.0),
+        ];
+        let hole = vec![
+            node(-2.0, -2.0),
+            node(-2.0, 2.0),
+            node(-0.5, 2.0),
+            node(-0.5, -2.0),
+        ];
+        let region = FaceRegion {
+            transposed: false,
+            loops: vec![outer, hole],
+        };
+        let n = 96usize;
+        let uv: Vec<Vector2<f64>> = (0..=n)
+            .map(|k| {
+                let t = TAU * k as f64 / n as f64;
+                Vector2::new(1.5 * deterministic::cos(t), 1.5 * deterministic::sin(t))
+            })
+            .collect();
+        let cancel = CancelToken::new();
+        let curves = clip_uv_chain(&region, &uv, true, &cancel).unwrap();
+        assert_eq!(curves.len(), 1, "split at the closing point: {curves:?}");
+        assert!(!curves[0].closed);
+        let inner = &curves[0].uv;
+        assert!(inner.len() > n / 2);
+        for end in [inner.first().unwrap(), inner.last().unwrap()] {
+            assert!((end.x + 0.5).abs() < 1e-6, "end not on hole: {end:?}");
+        }
     }
 
     #[test]
