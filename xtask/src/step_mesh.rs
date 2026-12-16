@@ -280,7 +280,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         score = Some(score_reference(rbvh, points, &combined));
                     }
                     if let Some(score) = score {
-                        let att = score.attribution.clone();
+                        let att = score.attribution;
                         let (m2s, s2m) = (score.mesh_to_surface, score.surface_to_mesh);
                         let ok = if truth.is_some() {
                             apply_score(&mut row, score, tol, checks)
@@ -306,7 +306,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                             if let Some(att) = att {
                                 let mut tri_face = Vec::with_capacity(combined.triangles.len());
                                 for (f, &c) in combined.face_counts.iter().enumerate() {
-                                    tri_face.extend(std::iter::repeat(f as u32).take(c as usize));
+                                    tri_face.extend(std::iter::repeat_n(f as u32, c as usize));
                                 }
                                 let nv = combined.vertices.len();
                                 let mut vtx_tri = vec![usize::MAX; nv];
@@ -1299,10 +1299,10 @@ fn score_reference(reference: &Bvh, reference_points: &[[f64; 3]], mesh: &Combin
         |i| reference_points[i],
         |p| point_mesh_distance(&bvh, p),
     );
-    let (rev_dist, rev_tri) = bvh
+    let rev_tri = bvh
         .nearest_triangle(reference_points[rev_idx])
-        .map(|(d2, t)| (d2.sqrt().min(FAR), t))
-        .unwrap_or((FAR, usize::MAX));
+        .map(|(_, t)| t)
+        .unwrap_or(usize::MAX);
     Score {
         mesh_to_surface: max_fwd,
         surface_to_mesh: max_rev,
@@ -1537,7 +1537,7 @@ impl<'a> Bvh<'a> {
                 }
             }
         }
-        Some((best, best_tri)).filter(|_| best.is_finite())
+        best.is_finite().then_some((best, best_tri))
     }
 
     fn distance_sq(&self, p: [f64; 3]) -> f64 {
