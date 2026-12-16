@@ -221,6 +221,28 @@ impl BodyBuilder {
         self.add_face_pcurve_with_sense(face, edge, curve, range, None)
     }
 
+    /// Sets the natural parameter window of an already-added face, or clears
+    /// it with `None`.
+    pub fn set_face_window(
+        &mut self,
+        face: FaceId,
+        window: Option<(f64, f64, f64, f64)>,
+    ) -> Result<(), BuildError> {
+        if (face.0 as usize) >= self.body.topo().len_faces() {
+            return Err(BuildError::MissingPrerequisite);
+        }
+        self.body
+            .set_face_window(face, window)
+            .map_err(|_| BuildError::MissingPrerequisite)
+    }
+
+    /// Sets which loops of an already-added face are outer bounds.
+    pub fn set_face_outer(&mut self, face: FaceId, outer: Vec<bool>) -> Result<(), BuildError> {
+        self.body
+            .set_face_outer(face, outer)
+            .map_err(|_| BuildError::MissingPrerequisite)
+    }
+
     /// Attaches a parameter-space curve to one edge of a face for one loop
     /// use direction (`sense = None` applies to either direction).
     pub fn add_face_pcurve_with_sense(
@@ -576,6 +598,8 @@ pub fn transformed_body(body: &Body, t: &ocad_math::Rigid3) -> Body {
             geometry.sense,
             geometry.tolerance,
         );
+        let _ = out.set_face_window(face_id, geometry.window);
+        let _ = out.set_face_outer(face_id, geometry.outer.clone());
         for pcurve in &geometry.pcurves {
             let _ = out.add_face_pcurve(face_id, pcurve.clone());
         }

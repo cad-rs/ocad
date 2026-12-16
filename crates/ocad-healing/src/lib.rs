@@ -585,6 +585,9 @@ fn rebuild_body(
         rebuilt
             .set_face_window(new_face, geometry.window)
             .map_err(|_| HealError::Rebuild("face window"))?;
+        rebuilt
+            .set_face_outer(new_face, geometry.outer.clone())
+            .map_err(|_| HealError::Rebuild("face outer bounds"))?;
         for pcurve in &geometry.pcurves {
             rebuilt
                 .add_face_pcurve(new_face, pcurve.clone())
@@ -1042,6 +1045,8 @@ pub fn sew(bodies: &[&Body], options: &HealingOptions) -> Result<SewResult, Heal
             );
             out.set_face_window(new_face, geometry.window)
                 .map_err(|_| HealError::Rebuild("sewn face window"))?;
+            out.set_face_outer(new_face, geometry.outer.clone())
+                .map_err(|_| HealError::Rebuild("sewn face outer bounds"))?;
             for pcurve in &geometry.pcurves {
                 let Some(entry) = edge_maps.get(edge_base[body_index] + pcurve.edge.0 as usize)
                 else {

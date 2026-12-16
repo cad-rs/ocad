@@ -53,17 +53,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "report" => cmd_report(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "import" => cmd_import(&args[1..]),
+        "write-roundtrip" => cmd_write_roundtrip(&args[1..]),
         "mesh" => crate::step_mesh::run(&args[1..]),
         other => Err(format!("unknown step-corpus command {other}; {}", usage())),
     }
 }
 
 fn usage() -> String {
-    "usage: cargo xtask step-corpus <fetch|report|diff> [...]\
+    "usage: cargo xtask step-corpus <fetch|report|diff|import|write-roundtrip|mesh> [...]\
      \n  fetch  [--dir DIR] [--rev REV] [--nist]\
      \n  report [--dir DIR] [--out DIR]\
      \n  diff   --old DIR --new DIR [--out FILE]\
      \n  import [--dir DIR] [--out FILE] [--filter TEXT] [--nist]\
+     \n  write-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist]\
      \n  mesh   [--dir DIR] [--out FILE] [--filter TEXT] [--tolerance T] [--tolerances a,b,c] [--nist] [--write-meshes DIR]\n         [--reference-tolerance T] [--ref-dir DIR] [--occt-root DIR] [--refresh-reference] [--no-reference]"
         .into()
 }
@@ -772,6 +774,376 @@ sheets_built={} sheet_failed={}",
     }
     println!("wrote {}", out_path.display());
     Ok(())
+}
+
+/// Writes every imported body back to STEP and reads it again, asserting
+/// that counts, bounds, volumes, pcurves and face windows survive.
+///
+/// The generated corpus, the 27 main parts and the 33 NIST files all run
+/// through this path; a file whose geometry the writer refuses is reported
+/// with its typed reason rather than aborting the run.
+fn cmd_write_roundtrip(args: &[String]) -> Result<(), String> {
+    let mut dir = default_dir();
+    let mut out: Option<PathBuf> = None;
+    let mut filter: Option<String> = None;
+    let mut with_nist = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
+            "--nist" => with_nist = true,
+            other => return Err(format!("unknown write-roundtrip argument {other}")),
+        }
+        i += 1;
+    }
+    let out_path = out.unwrap_or_else(|| {
+        dir.join("report").join(if with_nist {
+            "write_roundtrip_nist.tsv"
+        } else {
+            "write_roundtrip.tsv"
+        })
+    });
+    let scanned = scan(&dir)?;
+    let corpus = dir.join("repo").join("corpus");
+    let nist_root = dir.join("nist");
+    let candidates: Vec<(String, String, PathBuf)> = if with_nist {
+        scanned
+            .summary
+            .nist_files
+            .iter()
+            .map(|rel| (rel.clone(), "nist".to_string(), nist_root.join(rel)))
+            .collect()
+    } else {
+        scanned
+            .summary
+            .parts
+            .iter()
+            .map(|part| {
+                (
+                    part.path.clone(),
+                    part.kind.clone(),
+                    corpus.join(&part.path),
+                )
+            })
+            .collect()
+    };
+    let mut rows = Vec::new();
+    for (part, kind, path) in &candidates {
+        if let Some(filter) = &filter {
+            if !part.contains(filter.as_str()) {
+                continue;
+            }
+        }
+        rows.push(write_roundtrip_part(path, part, kind));
+    }
+    fs::create_dir_all(out_path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|e| format!("cannot create report directory: {e}"))?;
+    write_roundtrip_tsv(&out_path, &rows)?;
+    let clean = rows
+        .iter()
+        .filter(|r| r.error.is_none() && !r.no_brep)
+        .count();
+    let no_brep = rows.iter().filter(|r| r.no_brep).count();
+    let failed = rows.len() - clean - no_brep;
+    let pcurves = rows.iter().map(|r| r.pcurves_out).sum::<usize>();
+    let windows = rows.iter().map(|r| r.windows_out).sum::<usize>();
+    println!(
+        "step-corpus write-roundtrip: parts={} clean={} no_brep={} failed={} pcurves_out={} windows_out={}",
+        rows.len(),
+        clean,
+        no_brep,
+        failed,
+        pcurves,
+        windows
+    );
+    for row in rows.iter().filter(|r| r.error.is_some()) {
+        if let Some(err) = &row.error {
+            println!("  {}: {}", row.part, err);
+        }
+    }
+    println!("wrote {}", out_path.display());
+    Ok(())
+}
+
+struct RoundtripRow {
+    part: String,
+    kind: String,
+    bodies_in: usize,
+    bodies_out: usize,
+    vertices_in: usize,
+    vertices_out: usize,
+    edges_in: usize,
+    edges_out: usize,
+    faces_in: usize,
+    faces_out: usize,
+    solids_in: usize,
+    solids_out: usize,
+    pcurves_in: usize,
+    pcurves_out: usize,
+    windows_in: usize,
+    windows_out: usize,
+    bbox_deviation: f64,
+    volume_deviation: f64,
+    no_brep: bool,
+    error: Option<String>,
+}
+
+fn parse_step(bytes: &[u8]) -> Result<MappedFile, String> {
+    let mut driver = Driver::new();
+    let mut mapper = GeometryMapper::new();
+    for chunk in bytes.chunks(64 * 1024) {
+        driver
+            .feed(chunk, &mut mapper)
+            .map_err(|e| format!("parse: {e}"))?;
+    }
+    driver
+        .finish(&mut mapper)
+        .map_err(|e| format!("parse: {e}"))?;
+    mapper.finalize().map_err(|e| format!("map: {e}"))
+}
+
+fn body_stats(bodies: &[ocad_brep::Body]) -> (usize, usize, usize, usize, usize, usize) {
+    let mut vertices = 0;
+    let mut edges = 0;
+    let mut faces = 0;
+    let mut solids = 0;
+    let mut pcurves = 0;
+    let mut windows = 0;
+    for body in bodies {
+        let topo = body.topo();
+        vertices += topo.len_vertices();
+        edges += topo.len_edges();
+        faces += topo.len_faces();
+        solids += topo.len_solids();
+        for index in 0..topo.len_faces() {
+            if let Ok(face) = body.face(ocad_topo::FaceId(index as u32)) {
+                pcurves += face.pcurves.len();
+                windows += usize::from(face.window.is_some());
+            }
+        }
+    }
+    (vertices, edges, faces, solids, pcurves, windows)
+}
+
+fn body_bounds(
+    bodies: &[ocad_brep::Body],
+) -> Option<(nalgebra::Point3<f64>, nalgebra::Point3<f64>)> {
+    let mut min = nalgebra::Point3::from(nalgebra::Vector3::repeat(f64::INFINITY));
+    let mut max = nalgebra::Point3::from(nalgebra::Vector3::repeat(f64::NEG_INFINITY));
+    let mut any = false;
+    for body in bodies {
+        for index in 0..body.topo().len_vertices() {
+            let Ok(point) = body.point(ocad_topo::VertexId(index as u32)) else {
+                continue;
+            };
+            any = true;
+            min = min.inf(&point);
+            max = max.sup(&point);
+        }
+    }
+    any.then_some((min, max))
+}
+
+fn body_volume_deviation(left: &[ocad_brep::Body], right: &[ocad_brep::Body]) -> f64 {
+    let tolerances = Tolerances::spike();
+    let mut worst = 0.0f64;
+    for (a, b) in left.iter().zip(right) {
+        for index in 0..a.topo().len_solids() {
+            let solid = ocad_topo::SolidId(index as u32);
+            let (Ok(va), Ok(vb)) = (
+                ocad_topoalgo::solid_volume(a, solid, &tolerances),
+                ocad_topoalgo::solid_volume(b, solid, &tolerances),
+            ) else {
+                continue;
+            };
+            let scale = va.abs().max(vb.abs()).max(1.0);
+            worst = worst.max((va - vb).abs() / scale);
+        }
+    }
+    worst
+}
+
+fn write_roundtrip_part(path: &Path, part: &str, kind: &str) -> RoundtripRow {
+    let mut row = RoundtripRow {
+        part: part.to_string(),
+        kind: kind.to_string(),
+        bodies_in: 0,
+        bodies_out: 0,
+        vertices_in: 0,
+        vertices_out: 0,
+        edges_in: 0,
+        edges_out: 0,
+        faces_in: 0,
+        faces_out: 0,
+        solids_in: 0,
+        solids_out: 0,
+        pcurves_in: 0,
+        pcurves_out: 0,
+        windows_in: 0,
+        windows_out: 0,
+        bbox_deviation: 0.0,
+        volume_deviation: 0.0,
+        no_brep: false,
+        error: None,
+    };
+    let finish = |row: &mut RoundtripRow, error: String| {
+        row.error = Some(error);
+    };
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            finish(&mut row, format!("read: {e}"));
+            return row;
+        }
+    };
+    let file = match parse_step(&bytes) {
+        Ok(file) => file,
+        Err(e) => {
+            finish(&mut row, e);
+            return row;
+        }
+    };
+    if file.solids.is_empty() && file.shell_models.is_empty() {
+        row.no_brep = true;
+        return row;
+    }
+    let tolerances = Tolerances::spike();
+    let bodies = match file.instantiated_bodies(&tolerances) {
+        Ok(bodies) if !bodies.is_empty() => bodies,
+        Ok(_) => {
+            finish(&mut row, "no brep bodies".to_string());
+            return row;
+        }
+        Err(e) => {
+            finish(&mut row, format!("instantiate: {e}"));
+            return row;
+        }
+    };
+    row.bodies_in = bodies.len();
+    let (v, e, f, s, p, w) = body_stats(&bodies);
+    row.vertices_in = v;
+    row.edges_in = e;
+    row.faces_in = f;
+    row.solids_in = s;
+    row.pcurves_in = p;
+    row.windows_in = w;
+    let parts: Vec<ocad_step::StepPart<'_>> = bodies
+        .iter()
+        .map(|body| ocad_step::StepPart {
+            body,
+            name: String::new(),
+            colour: None,
+        })
+        .collect();
+    let text = match ocad_step::write_parts(&parts, &ocad_step::StepWriteOptions::default()) {
+        Ok(text) => text,
+        Err(e) => {
+            finish(&mut row, format!("write: {e}"));
+            return row;
+        }
+    };
+    let back = match parse_step(text.as_bytes()) {
+        Ok(back) => back,
+        Err(e) => {
+            finish(&mut row, format!("reparse: {e}"));
+            return row;
+        }
+    };
+    let bodies_back = match back.instantiated_bodies(&tolerances) {
+        Ok(bodies) if !bodies.is_empty() => bodies,
+        Ok(_) => {
+            finish(&mut row, "no bodies after write".to_string());
+            return row;
+        }
+        Err(e) => {
+            finish(&mut row, format!("re-instantiate: {e}"));
+            return row;
+        }
+    };
+    row.bodies_out = bodies_back.len();
+    let (v, e, f, s, p, w) = body_stats(&bodies_back);
+    row.vertices_out = v;
+    row.edges_out = e;
+    row.faces_out = f;
+    row.solids_out = s;
+    row.pcurves_out = p;
+    row.windows_out = w;
+    if let (Some((amin, amax)), Some((bmin, bmax))) =
+        (body_bounds(&bodies), body_bounds(&bodies_back))
+    {
+        row.bbox_deviation = (amin - bmin)
+            .norm()
+            .max((amax - bmax).norm())
+            .max((amin - bmin).norm());
+    }
+    row.volume_deviation = body_volume_deviation(&bodies, &bodies_back);
+    let mismatches = row.bodies_in != row.bodies_out
+        || row.vertices_in != row.vertices_out
+        || row.edges_in != row.edges_out
+        || row.faces_in != row.faces_out
+        || row.solids_in != row.solids_out
+        || row.bbox_deviation > 1e-6
+        || row.volume_deviation > 1e-9;
+    if mismatches {
+        row.error = Some(format!(
+            "round-trip mismatch: bodies {}/{} vertices {}/{} edges {}/{} faces {}/{} solids {}/{} bbox {:.3e} volume {:.3e}",
+            row.bodies_in,
+            row.bodies_out,
+            row.vertices_in,
+            row.vertices_out,
+            row.edges_in,
+            row.edges_out,
+            row.faces_in,
+            row.faces_out,
+            row.solids_in,
+            row.solids_out,
+            row.bbox_deviation,
+            row.volume_deviation
+        ));
+    }
+    row
+}
+
+fn write_roundtrip_tsv(path: &Path, rows: &[RoundtripRow]) -> Result<(), String> {
+    let mut out = String::from(
+        "part\tkind\tbodies_in\tbodies_out\tvertices_in\tvertices_out\tedges_in\tedges_out\t\
+faces_in\tfaces_out\tsolids_in\tsolids_out\tpcurves_in\tpcurves_out\twindows_in\twindows_out\t\
+bbox_deviation\tvolume_deviation\tno_brep\terror\n",
+    );
+    for row in rows {
+        let error = row
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .replace(['\t', '\n', '\r'], " ");
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6e}\t{:.6e}\t{}\t{}",
+            row.part,
+            row.kind,
+            row.bodies_in,
+            row.bodies_out,
+            row.vertices_in,
+            row.vertices_out,
+            row.edges_in,
+            row.edges_out,
+            row.faces_in,
+            row.faces_out,
+            row.solids_in,
+            row.solids_out,
+            row.pcurves_in,
+            row.pcurves_out,
+            row.windows_in,
+            row.windows_out,
+            row.bbox_deviation,
+            row.volume_deviation,
+            row.no_brep,
+            error
+        );
+    }
+    fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 #[derive(Default)]

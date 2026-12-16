@@ -1184,6 +1184,20 @@ fn build_shells_body(
                 entity: "face",
                 reason: e.to_string(),
             })?;
+        if let Some(window) = file.surface_window(face.surface) {
+            oriented
+                .set_face_window(final_face, Some(window))
+                .map_err(|_| BrepError::Rejected {
+                    entity: "face window",
+                    reason: "could not attach the trimmed-surface window".to_string(),
+                })?;
+        }
+        oriented
+            .set_face_outer(final_face, outer_flags.clone())
+            .map_err(|_| BrepError::Rejected {
+                entity: "face bounds",
+                reason: "outer bound flags do not match the face loops".to_string(),
+            })?;
         attach_face_pcurves(
             file,
             face.surface,

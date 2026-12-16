@@ -1465,6 +1465,11 @@ pub fn loop_uv_signed_area(
     let mut twice_area = 0.0;
     // Running unwrapped cursor (u of the previous traversal endpoint).
     let mut cursor: Option<f64> = None;
+    // First unwrapped endpoint, for the shoelace closing term: a winding
+    // loop's last endpoint sits a whole period away from the first, so the
+    // closing edge (last -> first) is not zero.
+    let mut first: Option<(f64, f64)> = None;
+    let mut last: Option<(f64, f64)> = None;
     for use_ in uses {
         let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
         if edge_geometry.degenerated {
@@ -1508,8 +1513,15 @@ pub fn loop_uv_signed_area(
             }
             (Curve3::Trimmed(_) | Curve3::Offset(_), _) => return Err(DomainError::Unsupported),
         };
+        if first.is_none() {
+            first = Some((u0, v0));
+        }
+        last = Some((u1, v1));
         twice_area += u0 * v1 - u1 * v0;
         cursor = Some(u1);
+    }
+    if let (Some((u_first, v_first)), Some((u_last, v_last))) = (first, last) {
+        twice_area += u_last * v_first - u_first * v_last;
     }
     Ok(twice_area / 2.0)
 }
@@ -1846,11 +1858,14 @@ pub fn swept_loop_density_integral(
 }
 
 pub fn planar_arc_twice_area(c: &ocad_geom::Circle3, delta: f64, n_param: &Vector3<f64>) -> f64 {
-    let turn = delta.rem_euclid(std::f64::consts::TAU);
-    let turn = if turn == 0.0 && delta.abs() > 0.0 {
+    // The turn magnitude wraps; the direction lives in `winding`, so a
+    // reversed arc must not rem_euclid to its complement (which would
+    // replace a quarter turn by three quarters).
+    let magnitude = delta.abs().rem_euclid(std::f64::consts::TAU);
+    let turn = if magnitude == 0.0 && delta.abs() > 0.0 {
         std::f64::consts::TAU
     } else {
-        turn
+        magnitude
     };
     let winding = delta.signum() * c.normal().dot(n_param).signum();
     winding * c.radius() * c.radius() * (turn - ocad_math::deterministic::sin(turn))
@@ -1919,10 +1934,14 @@ pub fn orient_face_loops(
     let mut out = Vec::with_capacity(loops.len());
     for (loop_index, (want_outer, uses)) in outer.iter().zip(loops).enumerate() {
         let positive = match &geometry.surface {
-            Surface::Plane(s) => {
-                let n_out = body.face_outward_normal(face, s.normal());
-                planar_loop_area_along(body, face, loop_index, n_out)? > 0.0
-            }
+            Surface::Plane(s) => Some(
+                planar_loop_area_along(
+                    body,
+                    face,
+                    loop_index,
+                    body.face_outward_normal(face, s.normal()),
+                )? > 0.0,
+            ),
             Surface::Cylinder(_) | Surface::Cone(_) => {
                 let flip = if geometry.sense { 1.0 } else { -1.0 };
                 let area = match loop_uv_signed_area(body, face, loop_index) {
@@ -1932,16 +1951,21 @@ pub fn orient_face_loops(
                     }
                     Err(e) => return Err(e),
                 };
-                flip * area > 0.0
+                // A latitude circle without rulings projects to a zero-area
+                // strip in the universal cover: no winding sign exists, so
+                // the source traversal is kept (which also makes this
+                // orientation pass idempotent).
+                (area.abs() > 1e-9).then_some(flip * area > 0.0)
             }
             // Closed/surface-domain faces without a planar signed area have
             // no per-loop winding to compare against: keep the source
             // traversal, which already encodes the face's region together
             // with the face sense.
-            _ => {
-                out.push(uses.clone());
-                continue;
-            }
+            _ => None,
+        };
+        let Some(positive) = positive else {
+            out.push(uses.clone());
+            continue;
         };
         let wants_positive = *want_outer;
         if positive == wants_positive {
@@ -2232,6 +2256,84 @@ mod tests {
         let body = b.build();
         let oriented = orient_face_loops(&body, face, &[true]).unwrap();
         assert_eq!(oriented.len(), 1);
+        assert_eq!(oriented[0].uses[0].sense, Sense::Forward);
+    }
+
+    #[test]
+    fn arc_segment_area_is_odd_in_the_sweep() {
+        let circle = Circle3::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            2.0,
+        )
+        .unwrap();
+        let n = Vector3::new(0.0, 0.0, 1.0);
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let forward = planar_arc_twice_area(&circle, quarter, &n);
+        let backward = planar_arc_twice_area(&circle, -quarter, &n);
+        assert_eq!(forward.signum(), 1.0);
+        assert_eq!(backward.signum(), -1.0);
+        assert!(
+            (forward + backward).abs() < 1e-12,
+            "{forward} vs {backward}"
+        );
+        // A reversed half turn has the same magnitude as a forward half turn.
+        let half = planar_arc_twice_area(&circle, std::f64::consts::PI, &n);
+        let back_half = planar_arc_twice_area(&circle, -std::f64::consts::PI, &n);
+        assert!((half + back_half).abs() < 1e-12, "{half} vs {back_half}");
+    }
+
+    #[test]
+    fn winding_latitude_loop_keeps_its_traversal() {
+        // A full circle around a cylinder is a winding loop whose uv image
+        // is a zero-area strip; orientation must keep the source traversal
+        // instead of inventing a sign.
+        let mut b = BodyBuilder::new();
+        let seam = b.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let circle = Circle3::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let edge = b
+            .add_edge(
+                Curve3::Circle(circle),
+                (0.0, std::f64::consts::TAU),
+                seam,
+                seam,
+                &tols(),
+            )
+            .unwrap();
+        let cylinder = ocad_geom::Cylinder::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let face = b
+            .add_face(
+                Surface::Cylinder(cylinder),
+                true,
+                vec![Loop {
+                    uses: vec![EdgeUse {
+                        edge,
+                        sense: Sense::Forward,
+                    }],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let body = b.build();
+        let area = loop_uv_signed_area(&body, face, 0).unwrap();
+        assert!(area.abs() < 1e-9, "winding loop area {area}");
+        let oriented = orient_face_loops(&body, face, &[true]).unwrap();
+        assert_eq!(oriented[0].uses[0].sense, Sense::Forward);
+        let oriented = orient_face_loops(&body, face, &[false]).unwrap();
         assert_eq!(oriented[0].uses[0].sense, Sense::Forward);
     }
 }

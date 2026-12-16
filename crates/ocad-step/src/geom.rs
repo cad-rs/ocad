@@ -285,6 +285,21 @@ impl MappedSurface {
     }
 }
 
+/// The file-to-kernel factors of a surface's two parameter axes, used to
+/// convert a rectangular trimmed surface's bounds.
+fn surface_param_factors(surface: &MappedSurface, units: &FileUnits) -> (f64, f64) {
+    let length = units.length_to_mm;
+    let angle = units.angle_to_rad;
+    match surface {
+        MappedSurface::Plane(_) => (length, length),
+        MappedSurface::Cylinder(_) | MappedSurface::Cone(_) => (angle, length),
+        MappedSurface::Sphere(_) | MappedSurface::Torus(_) => (angle, angle),
+        MappedSurface::Revolution { .. }
+        | MappedSurface::Spline(_)
+        | MappedSurface::Extrusion { .. } => (angle, 1.0),
+    }
+}
+
 /// All geometry built from the DATA section, keyed by entity id.
 #[derive(Debug, Default, Clone)]
 pub struct MappedModel {
@@ -297,6 +312,9 @@ pub struct MappedModel {
     curves: BTreeMap<u64, MappedCurve>,
     curves2d: BTreeMap<u64, Curve2>,
     surfaces: BTreeMap<u64, MappedSurface>,
+    /// Natural parameter windows of `RECTANGULAR_TRIMMED_SURFACE` records,
+    /// keyed by the trimmed-surface entity id.
+    surface_windows: BTreeMap<u64, (f64, f64, f64, f64)>,
 }
 
 impl MappedModel {
@@ -344,6 +362,12 @@ impl MappedModel {
     /// Surface mapped for `id`, if any.
     pub fn surface(&self, id: u64) -> Option<&MappedSurface> {
         self.surfaces.get(&id)
+    }
+
+    /// The natural parameter window recorded for a
+    /// `RECTANGULAR_TRIMMED_SURFACE`, in the basis surface's parameters.
+    pub fn surface_window(&self, id: u64) -> Option<(f64, f64, f64, f64)> {
+        self.surface_windows.get(&id).copied()
     }
 
     /// Built value counts: `(points, directions, vectors, frames, curves,
@@ -600,6 +624,12 @@ impl MappedFile {
     pub fn total(&self) -> u64 {
         self.counts.values().sum()
     }
+
+    /// The natural parameter window of a `RECTANGULAR_TRIMMED_SURFACE`
+    /// record, in the basis surface's parameters.
+    pub fn surface_window(&self, surface: u64) -> Option<(f64, f64, f64, f64)> {
+        self.model.surface_window(surface)
+    }
 }
 
 /// A built value, kept in the resolution cache. `Other` marks entities that
@@ -811,6 +841,8 @@ impl GeometryMapper {
             self.map_sphere(id, &params)
         } else if has("toroidal_surface") && simple {
             self.map_torus(id, &params)
+        } else if has("rectangular_trimmed_surface") && simple {
+            self.map_rectangular_trimmed_surface(id, &params)
         } else if has("surface_of_revolution") && simple {
             self.map_revolution(id, &params)
         } else if has("surface_of_linear_extrusion") && simple {
@@ -1165,6 +1197,24 @@ impl GeometryMapper {
         Ok(())
     }
 
+    /// A `RECTANGULAR_TRIMMED_SURFACE`: the face's surface is the basis
+    /// surface, and the bounds become its natural parameter window.
+    fn map_rectangular_trimmed_surface(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let basis = ref_id(params.get(1))?;
+        let surface = self.surface_of(basis)?;
+        let (uf, vf) = surface_param_factors(&surface, &self.units);
+        let bound = |at: usize| -> Result<f64, Skip> {
+            Ok(num(params.get(at).ok_or(Skip::Bad("trimmed surface bound"))?)? * uf)
+        };
+        let u1 = bound(2)?;
+        let u2 = bound(3)?;
+        let v1 = num(params.get(4).ok_or(Skip::Bad("trimmed surface bound"))?)? * vf;
+        let v2 = num(params.get(5).ok_or(Skip::Bad("trimmed surface bound"))?)? * vf;
+        self.file.model.surface_windows.insert(id, (u1, u2, v1, v2));
+        self.built.insert(id, Built::Surface(surface));
+        Ok(())
+    }
+
     fn map_cylinder(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let position = ref_id(params.get(1))?;
         let radius = arg_num(params, 2)? * self.units.length_to_mm;
@@ -1479,6 +1529,18 @@ impl GeometryMapper {
             Ok(Res::Ready) => match self.built.get(&id) {
                 Some(Built::Frame(f)) => Ok(*f),
                 _ => Err(Skip::Bad("referenced position is not a placement")),
+            },
+            Ok(Res::Absent) => Err(Skip::Bad("unresolved reference")),
+            Ok(Res::Cyclic) => Err(Skip::Bad("reference cycle")),
+            Err(_) => Err(Skip::Bad("resolution failed")),
+        }
+    }
+
+    fn surface_of(&mut self, id: u64) -> Result<MappedSurface, Skip> {
+        match self.resolve(id) {
+            Ok(Res::Ready) => match self.built.get(&id) {
+                Some(Built::Surface(s)) => Ok(s.clone()),
+                _ => Err(Skip::Bad("referenced entity is not a surface")),
             },
             Ok(Res::Absent) => Err(Skip::Bad("unresolved reference")),
             Ok(Res::Cyclic) => Err(Skip::Bad("reference cycle")),

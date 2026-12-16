@@ -15,8 +15,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use nalgebra::{Point3, Vector3};
+use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
 use ocad_brep::{Body, Curve3, Surface};
+use ocad_geom::Curve2;
+use ocad_math::Rigid3;
 use ocad_topo::{EdgeId, FaceId, ShellId, SolidId, VertexId};
 
 /// The STEP application protocol the writer targets.
@@ -110,6 +112,28 @@ pub struct StepPart<'a> {
     pub colour: Option<[f64; 3]>,
 }
 
+/// One assembly node: a named product, its own geometry, and the children
+/// placed inside it.
+#[derive(Debug, Clone)]
+pub struct StepProduct<'a> {
+    /// Product name.
+    pub name: String,
+    /// Geometry carried directly by this product (empty for pure assemblies).
+    pub parts: Vec<StepPart<'a>>,
+    /// Children placed in this product's frame, in occurrence order.
+    pub children: Vec<StepOccurrence<'a>>,
+}
+
+/// One child occurrence: a child product and the rigid transform that maps
+/// its frame into the parent product's frame.
+#[derive(Debug, Clone)]
+pub struct StepOccurrence<'a> {
+    /// The child product.
+    pub child: StepProduct<'a>,
+    /// Child-local frame to parent-frame transform.
+    pub transform: Rigid3,
+}
+
 /// Why a body could not be written as STEP.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WriteError {
@@ -133,7 +157,8 @@ pub enum WriteError {
 /// Writes bodies as a deterministic STEP exchange file.
 ///
 /// The default options target AP214 in millimetres; all bodies share one
-/// product. Use [`write_parts`] to attach per-body names and colours.
+/// product. Use [`write_parts`] to attach per-body names and colours and
+/// [`write_assembly`] to emit a product tree with occurrence transforms.
 pub fn write_step(bodies: &[&Body], options: &StepWriteOptions) -> Result<String, WriteError> {
     if bodies.is_empty() {
         return Err(WriteError::NoBodies);
@@ -150,6 +175,9 @@ pub fn write_step(bodies: &[&Body], options: &StepWriteOptions) -> Result<String
 }
 
 /// Writes named and coloured bodies as one deterministic STEP file.
+///
+/// The bodies share one product and one shape representation, matching the
+/// single-part shape every reference writer emits for a non-assembly file.
 pub fn write_parts(
     parts: &[StepPart<'_>],
     options: &StepWriteOptions,
@@ -157,79 +185,87 @@ pub fn write_parts(
     if parts.is_empty() {
         return Err(WriteError::NoBodies);
     }
-    let mut ctx = Context::new(options)?;
-    let mut solid_items = Vec::new();
-    let mut surface_items = Vec::new();
-    for part in parts {
-        if let Some(colour) = part.colour {
-            if colour
-                .iter()
-                .any(|c| !c.is_finite() || !(0.0..=1.0).contains(c))
-            {
-                return Err(WriteError::NonFinite("colour"));
-            }
-        }
-        let items = {
-            let mut writer = BodyWriter::new(&mut ctx.builder);
-            writer.write_body(part.body, &part.name)?
-        };
-        let mut part_items = Vec::with_capacity(items.len());
-        for (item, is_solid) in items {
-            if is_solid {
-                solid_items.push(item);
-            } else {
-                surface_items.push(item);
-            }
-            part_items.push(item);
-        }
-        if let Some(colour) = part.colour {
-            ctx.style_items(&part_items, colour)?;
-        }
-    }
-    if solid_items.is_empty() && surface_items.is_empty() {
+    let root = StepProduct {
+        name: options.product_name.clone(),
+        parts: parts.to_vec(),
+        children: Vec::new(),
+    };
+    write_assembly(&root, options)
+}
+
+/// Writes a product tree as a deterministic STEP file.
+///
+/// Every node becomes its own `PRODUCT`/`PRODUCT_DEFINITION` with a shape
+/// representation; each child occurrence carries a
+/// `NEXT_ASSEMBLY_USAGE_OCCURRENCE`, a `PRODUCT_DEFINITION_SHAPE` and an
+/// `ITEM_DEFINED_TRANSFORMATION` placement. Geometry is written once per
+/// part, in the part's own frame; occurrences carry the placement.
+pub fn write_assembly(
+    root: &StepProduct<'_>,
+    options: &StepWriteOptions,
+) -> Result<String, WriteError> {
+    let uncertainty = product_tolerance(root).max(1e-6);
+    let mut ctx = Context::new(options, uncertainty)?;
+    ctx.write_product(root, false)?;
+    if !ctx.any_geometry {
         return Err(WriteError::NoBodies);
     }
-    let representation = if !solid_items.is_empty() && surface_items.is_empty() {
-        ctx.builder.add(format!(
-            "ADVANCED_BREP_SHAPE_REPRESENTATION('',({}),#{})",
-            refs(&solid_items),
-            ctx.context
-        ))
-    } else if solid_items.is_empty() && !surface_items.is_empty() {
-        ctx.builder.add(format!(
-            "MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',({}),#{})",
-            refs(&surface_items),
-            ctx.context
-        ))
-    } else {
-        let mut all = solid_items;
-        all.extend(surface_items);
-        ctx.builder.add(format!(
-            "SHAPE_REPRESENTATION('',({}),#{})",
-            refs(&all),
-            ctx.context
-        ))
-    };
-    let shape = ctx.builder.add(format!(
-        "PRODUCT_DEFINITION_SHAPE('','',#{})",
-        ctx.definition
-    ));
-    ctx.builder.add(format!(
-        "SHAPE_DEFINITION_REPRESENTATION(#{shape},#{representation})"
-    ));
     ctx.finish()
+}
+
+/// The largest tolerance across a product subtree's bodies; written as the
+/// file's uncertainty so a reader reconstructs edges with the same limits.
+fn product_tolerance(product: &StepProduct<'_>) -> f64 {
+    let mut worst = 0.0f64;
+    for part in &product.parts {
+        let body = part.body;
+        let topo = body.topo();
+        for index in 0..topo.len_edges() {
+            if let Ok(edge) = body.edge(EdgeId(index as u32)) {
+                worst = worst.max(edge.tolerance);
+            }
+        }
+        for index in 0..topo.len_faces() {
+            if let Ok(face) = body.face(FaceId(index as u32)) {
+                worst = worst.max(face.tolerance);
+            }
+        }
+        for index in 0..topo.len_shells() {
+            if let Ok(tolerance) = body.shell_tolerance(ShellId(index as u32)) {
+                worst = worst.max(tolerance);
+            }
+        }
+    }
+    for child in &product.children {
+        worst = worst.max(product_tolerance(&child.child));
+    }
+    worst
+}
+
+/// A product node after its chain, representation and placement axes exist.
+struct WrittenProduct {
+    /// `PRODUCT_DEFINITION` id.
+    definition: u64,
+    /// Shape representation id (the child side of an occurrence).
+    representation: u64,
+    /// Identity placement axis carried by a child representation.
+    origin_axis: Option<u64>,
+    /// Product name, for the occurrence's instance name.
+    name: String,
 }
 
 /// Shared entity table, header and product/unit context.
 struct Context {
     builder: Builder,
     options: StepWriteOptions,
-    definition: u64,
+    application: u64,
     context: u64,
+    context_2d: u64,
+    any_geometry: bool,
 }
 
 impl Context {
-    fn new(options: &StepWriteOptions) -> Result<Self, WriteError> {
+    fn new(options: &StepWriteOptions, uncertainty_value: f64) -> Result<Self, WriteError> {
         validate_text(&options.file_name)?;
         validate_text(&options.product_name)?;
         validate_text(&options.timestamp)?;
@@ -246,41 +282,197 @@ impl Context {
             schema.protocol(),
             schema.protocol_year()
         ));
-        let product_context =
-            builder.add(format!("PRODUCT_CONTEXT('',#{application},'mechanical')"));
-        let product = builder.add(format!(
-            "PRODUCT('{}','{}','',(#{product_context}))",
-            escape_text(&options.product_name),
-            escape_text(&options.product_name)
-        ));
-        builder.add(format!(
-            "PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#{product}))"
-        ));
-        let formation = builder.add(format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
-        let definition_context = builder.add(format!(
-            "PRODUCT_DEFINITION_CONTEXT('part definition',#{application},'design')"
-        ));
-        let definition = builder.add(format!(
-            "PRODUCT_DEFINITION('design','',#{formation},#{definition_context})"
-        ));
         let length_unit =
             builder.add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))".into());
         let angle_unit =
             builder.add("(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))".into());
         let solid_angle =
             builder.add("(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT())".into());
+        let uncertainty_text = real(uncertainty_value)?;
         let uncertainty = builder.add(format!(
-            "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#{length_unit},'distance_accuracy_value','')"
+            "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({uncertainty_text}),#{length_unit},'distance_accuracy_value','')"
         ));
         let context = builder.add(format!(
             "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{uncertainty})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{length_unit},#{angle_unit},#{solid_angle})) REPRESENTATION_CONTEXT('',''))"
         ));
+        // The 2D context is geometric: the reference readers reject a bare
+        // parametric context as the definitional representation's context.
+        let context_2d = builder.add(
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE',''))"
+                .into(),
+        );
         Ok(Self {
             builder,
             options: options.clone(),
-            definition,
+            application,
             context,
+            context_2d,
+            any_geometry: false,
         })
+    }
+
+    /// Writes one product node and its whole subtree; returns its definition
+    /// and representation so the parent can wire an occurrence.
+    fn write_product(
+        &mut self,
+        product: &StepProduct<'_>,
+        is_child: bool,
+    ) -> Result<WrittenProduct, WriteError> {
+        let mut items = Vec::new();
+        let mut solid_items = Vec::new();
+        let mut surface_items = Vec::new();
+        for part in &product.parts {
+            if let Some(colour) = part.colour {
+                if colour
+                    .iter()
+                    .any(|c| !c.is_finite() || !(0.0..=1.0).contains(c))
+                {
+                    return Err(WriteError::NonFinite("colour"));
+                }
+            }
+            let body_items = {
+                let mut writer = BodyWriter::new(&mut self.builder, self.context_2d);
+                writer.write_body(part.body, &part.name)?
+            };
+            let mut part_items = Vec::with_capacity(body_items.len());
+            for (item, is_solid) in body_items {
+                if is_solid {
+                    solid_items.push(item);
+                } else {
+                    surface_items.push(item);
+                }
+                part_items.push(item);
+            }
+            items.extend(part_items.iter().copied());
+            if let Some(colour) = part.colour {
+                self.style_items(&part_items, colour)?;
+            }
+            self.any_geometry = true;
+        }
+        let origin_axis = if is_child {
+            let axis = self.builder.axis2(
+                Point3::origin(),
+                Vector3::new(0.0, 0.0, 1.0),
+                Vector3::new(1.0, 0.0, 0.0),
+            )?;
+            items.push(axis);
+            Some(axis)
+        } else {
+            None
+        };
+        // Children first: their definitions and representations must exist
+        // before the parent's occurrence records reference them.
+        let mut children = Vec::with_capacity(product.children.len());
+        for child in &product.children {
+            let written = self.write_product(&child.child, true)?;
+            let placement = self.placement_axis(child.transform)?;
+            children.push((written, placement));
+        }
+        let (_, definition) = self.product_chain(&product.name)?;
+        for (_, placement) in &children {
+            items.push(*placement);
+        }
+        let representation = self.representation(&items, &solid_items, &surface_items);
+        let shape = self
+            .builder
+            .add(format!("PRODUCT_DEFINITION_SHAPE('','',#{definition})"));
+        self.builder.add(format!(
+            "SHAPE_DEFINITION_REPRESENTATION(#{shape},#{representation})"
+        ));
+        for (written, placement) in children {
+            self.occurrence(definition, representation, &written, placement)?;
+        }
+        Ok(WrittenProduct {
+            definition,
+            representation,
+            origin_axis,
+            name: product.name.clone(),
+        })
+    }
+
+    fn product_chain(&mut self, name: &str) -> Result<(u64, u64), WriteError> {
+        let application = self.application;
+        let product_context = self
+            .builder
+            .add(format!("PRODUCT_CONTEXT('',#{application},'mechanical')"));
+        let product = self.builder.add(format!(
+            "PRODUCT('{}','{}','',(#{product_context}))",
+            escape_text(name),
+            escape_text(name)
+        ));
+        self.builder.add(format!(
+            "PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#{product}))"
+        ));
+        let formation = self
+            .builder
+            .add(format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
+        let definition_context = self.builder.add(format!(
+            "PRODUCT_DEFINITION_CONTEXT('part definition',#{application},'design')"
+        ));
+        let definition = self.builder.add(format!(
+            "PRODUCT_DEFINITION('design','',#{formation},#{definition_context})"
+        ));
+        Ok((product, definition))
+    }
+
+    fn representation(&mut self, items: &[u64], solids: &[u64], surfaces: &[u64]) -> u64 {
+        let keyword = if !solids.is_empty() && surfaces.is_empty() {
+            "ADVANCED_BREP_SHAPE_REPRESENTATION"
+        } else if solids.is_empty() && !surfaces.is_empty() {
+            "MANIFOLD_SURFACE_SHAPE_REPRESENTATION"
+        } else {
+            "SHAPE_REPRESENTATION"
+        };
+        let items_text = if items.is_empty() {
+            "()".to_string()
+        } else {
+            format!("({})", refs(items))
+        };
+        self.builder
+            .add(format!("{keyword}('',{items_text},#{})", self.context))
+    }
+
+    /// One occurrence: the usage record, its placement shape, the frame
+    /// transform and the context-dependent relationship.
+    fn occurrence(
+        &mut self,
+        parent: u64,
+        parent_rep: u64,
+        child: &WrittenProduct,
+        placement: u64,
+    ) -> Result<(), WriteError> {
+        let origin = child
+            .origin_axis
+            .ok_or(WriteError::Invalid("child has no origin axis"))?;
+        let nauo = self.builder.add(format!(
+            "NEXT_ASSEMBLY_USAGE_OCCURRENCE('{}','{}','',#{parent},#{},$)",
+            child.definition,
+            escape_text(&child.name),
+            child.definition
+        ));
+        let occurrence_shape = self
+            .builder
+            .add(format!("PRODUCT_DEFINITION_SHAPE('Placement','',#{nauo})"));
+        let transformation = self.builder.add(format!(
+            "ITEM_DEFINED_TRANSFORMATION('','',#{origin},#{placement})"
+        ));
+        let relationship = self.builder.add(format!(
+            "(REPRESENTATION_RELATIONSHIP('','',#{},#{parent_rep}) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{transformation}) SHAPE_REPRESENTATION_RELATIONSHIP())",
+            child.representation
+        ));
+        self.builder.add(format!(
+            "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{relationship},#{occurrence_shape})"
+        ));
+        Ok(())
+    }
+
+    /// The axis placement carrying a rigid transform: the rotation's image
+    /// of the child frame's axes at the translation.
+    fn placement_axis(&mut self, transform: Rigid3) -> Result<u64, WriteError> {
+        let origin = Point3::from(transform.translation);
+        let z = transform.rotation * Vector3::new(0.0, 0.0, 1.0);
+        let x = transform.rotation * Vector3::new(1.0, 0.0, 0.0);
+        self.builder.axis2(origin, z, x)
     }
 
     fn style_items(&mut self, items: &[u64], colour: [f64; 3]) -> Result<(), WriteError> {
@@ -348,6 +540,8 @@ impl Context {
 struct Builder {
     rows: Vec<Option<String>>,
     point_ids: BTreeMap<[u64; 3], u64>,
+    point2_ids: BTreeMap<[u64; 2], u64>,
+    direction2_ids: BTreeMap<[u64; 2], u64>,
 }
 
 impl Builder {
@@ -390,6 +584,44 @@ impl Builder {
         Ok(self.add(format!("DIRECTION('',({x},{y},{z}))")))
     }
 
+    /// A parameter-space point: exactly two coordinates (the reference
+    /// readers drop a pcurve whose control points carry three).
+    fn point2(&mut self, point: Point2<f64>) -> Result<u64, WriteError> {
+        let key = [canonical_bits(point.x), canonical_bits(point.y)];
+        if let Some(&id) = self.point2_ids.get(&key) {
+            return Ok(id);
+        }
+        let x = real(point.x)?;
+        let y = real(point.y)?;
+        let id = self.add(format!("CARTESIAN_POINT('',({x},{y}))"));
+        self.point2_ids.insert(key, id);
+        Ok(id)
+    }
+
+    fn direction2(&mut self, direction: Vector2<f64>) -> Result<u64, WriteError> {
+        let length = direction.norm();
+        if !length.is_finite() || length <= 1e-30 {
+            return Err(WriteError::NonFinite("2D direction"));
+        }
+        let d = direction / length;
+        let key = [canonical_bits(d.x), canonical_bits(d.y)];
+        if let Some(&id) = self.direction2_ids.get(&key) {
+            return Ok(id);
+        }
+        let x = real(d.x)?;
+        let y = real(d.y)?;
+        let id = self.add(format!("DIRECTION('',({x},{y}))"));
+        self.direction2_ids.insert(key, id);
+        Ok(id)
+    }
+
+    /// A 2D axis placement (the frame of a parameter-space conic).
+    fn axis2_2d(&mut self, origin: Point2<f64>, x: Vector2<f64>) -> Result<u64, WriteError> {
+        let location = self.point2(origin)?;
+        let direction = self.direction2(x)?;
+        Ok(self.add(format!("AXIS2_PLACEMENT_2D('',#{location},#{direction})")))
+    }
+
     fn vector(&mut self, direction: Vector3<f64>, magnitude: f64) -> Result<u64, WriteError> {
         let dir = self.direction(direction)?;
         let mag = real(magnitude)?;
@@ -419,6 +651,7 @@ impl Builder {
 
 struct BodyWriter<'a> {
     builder: &'a mut Builder,
+    context_2d: u64,
     vertex_ids: Vec<u64>,
     edge_ids: Vec<Option<u64>>,
     face_ids: Vec<u64>,
@@ -429,10 +662,19 @@ struct ShellEntity {
     reference: u64,
 }
 
+/// One pcurve attached to an edge: the `PCURVE` entity, the surface it
+/// belongs to and the loop-use direction it serves.
+struct PcurveEntry {
+    pcurve: u64,
+    surface: u64,
+    forward: bool,
+}
+
 impl<'a> BodyWriter<'a> {
-    fn new(builder: &'a mut Builder) -> Self {
+    fn new(builder: &'a mut Builder, context_2d: u64) -> Self {
         Self {
             builder,
+            context_2d,
             vertex_ids: Vec::new(),
             edge_ids: Vec::new(),
             face_ids: Vec::new(),
@@ -451,6 +693,16 @@ impl<'a> BodyWriter<'a> {
             let vertex = self.builder.add(format!("VERTEX_POINT('',#{location})"));
             self.vertex_ids.push(vertex);
         }
+        // Surfaces first: a pcurve references its face's surface, and an
+        // edge curve's surface-curve wrapper references its pcurves.
+        let mut surface_ids = Vec::with_capacity(topo.len_faces());
+        for index in 0..topo.len_faces() {
+            let face = body
+                .face(FaceId(index as u32))
+                .map_err(|_| WriteError::Missing("face geometry"))?;
+            surface_ids.push(self.write_face_surface(face)?);
+        }
+        let pcurves = self.write_pcurves(body, &surface_ids)?;
         self.edge_ids = Vec::with_capacity(topo.len_edges());
         for index in 0..topo.len_edges() {
             let edge_id = EdgeId(index as u32);
@@ -467,7 +719,23 @@ impl<'a> BodyWriter<'a> {
             let end = topo
                 .edge_end(edge_id)
                 .ok_or(WriteError::Missing("edge end"))?;
-            let curve = self.write_curve(&geometry.curve)?;
+            let base_curve = self.write_curve(&geometry.curve)?;
+            let curve = match pcurves.get(&edge_id) {
+                Some(entries) if !entries.is_empty() => {
+                    let refs_text = refs(&entries.iter().map(|e| e.pcurve).collect::<Vec<_>>());
+                    let keyword = if entries.len() > 1
+                        && entries.iter().all(|e| e.surface == entries[0].surface)
+                    {
+                        "SEAM_CURVE"
+                    } else {
+                        "SURFACE_CURVE"
+                    };
+                    self.builder.add(format!(
+                        "{keyword}('',#{base_curve},({refs_text}),.PCURVE_S1.)"
+                    ))
+                }
+                _ => base_curve,
+            };
             let start_id = self.vertex_ref(start)?;
             let end_id = self.vertex_ref(end)?;
             let same_sense = match (
@@ -485,8 +753,8 @@ impl<'a> BodyWriter<'a> {
             self.edge_ids.push(Some(edge));
         }
         self.face_ids = Vec::with_capacity(topo.len_faces());
-        for index in 0..topo.len_faces() {
-            let face = self.write_face(body, FaceId(index as u32))?;
+        for (index, &surface) in surface_ids.iter().enumerate() {
+            let face = self.write_face(body, FaceId(index as u32), surface)?;
             self.face_ids.push(face);
         }
         self.shell_refs.clear();
@@ -551,7 +819,211 @@ impl<'a> BodyWriter<'a> {
             .ok_or(WriteError::Missing("vertex"))
     }
 
-    fn write_face(&mut self, body: &Body, face_id: FaceId) -> Result<u64, WriteError> {
+    /// The face's surface, wrapped in a rectangular trimmed surface when the
+    /// face carries a natural parameter window.
+    fn write_face_surface(&mut self, face: &ocad_brep::FaceGeometry) -> Result<u64, WriteError> {
+        let basis = self.write_surface(&face.surface)?;
+        match face.window {
+            Some((u1, u2, v1, v2)) => {
+                let bounds = self.reals(&[u1, u2, v1, v2])?;
+                Ok(self.builder.add(format!(
+                    "RECTANGULAR_TRIMMED_SURFACE('',#{basis},{bounds},.T.,.T.)"
+                )))
+            }
+            None => Ok(basis),
+        }
+    }
+
+    /// Writes every face-edge pcurve and groups the `PCURVE` entity ids by
+    /// edge. A seam edge gets one pcurve per loop-use direction; the
+    /// canonical (forward) branch is listed first.
+    fn write_pcurves(
+        &mut self,
+        body: &Body,
+        surface_ids: &[u64],
+    ) -> Result<BTreeMap<EdgeId, Vec<PcurveEntry>>, WriteError> {
+        let mut by_edge: BTreeMap<EdgeId, Vec<PcurveEntry>> = BTreeMap::new();
+        for (index, &surface) in surface_ids.iter().enumerate() {
+            let face_id = FaceId(index as u32);
+            let face = body
+                .face(face_id)
+                .map_err(|_| WriteError::Missing("face geometry"))?;
+            let Some(loops) = body.topo().face_loops(face_id) else {
+                continue;
+            };
+            for lp in loops {
+                for use_ in &lp.uses {
+                    let Some(pcurve) = body.face_pcurve_for_use(face_id, use_.edge, use_.sense)
+                    else {
+                        continue;
+                    };
+                    let curve = self.write_pcurve_curve(pcurve, &face.surface)?;
+                    let representation = self.builder.add(format!(
+                        "DEFINITIONAL_REPRESENTATION('',(#{curve}),#{})",
+                        self.context_2d
+                    ));
+                    let entity = self
+                        .builder
+                        .add(format!("PCURVE('',#{surface},#{representation})"));
+                    let entry = PcurveEntry {
+                        pcurve: entity,
+                        surface,
+                        forward: use_.sense.is_forward(),
+                    };
+                    let entries = by_edge.entry(use_.edge).or_default();
+                    if !entries.iter().any(|e| e.pcurve == entry.pcurve) {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+        for entries in by_edge.values_mut() {
+            entries.sort_by_key(|e| !e.forward);
+        }
+        Ok(by_edge)
+    }
+
+    /// A pcurve's 2D carrier in file parameter units: the kernel parameter
+    /// values divided by the surface's parameter factors.
+    fn write_pcurve_curve(
+        &mut self,
+        pcurve: &ocad_brep::Pcurve,
+        surface: &Surface,
+    ) -> Result<u64, WriteError> {
+        let (uf, vf) = pcurve_factors(surface);
+        self.write_curve2(&pcurve.curve, (uf, vf), pcurve.range)
+    }
+
+    /// A 2D carrier. Lines are written as degree-1 B-spline segments so the
+    /// reader's linear re-base is exact for any parameter window; conics use
+    /// a 2D axis placement.
+    fn write_curve2(
+        &mut self,
+        curve: &Curve2,
+        factors: (f64, f64),
+        range: (f64, f64),
+    ) -> Result<u64, WriteError> {
+        let (uf, vf) = factors;
+        let scale = |p: Point2<f64>| Point2::new(p.x / uf, p.y / vf);
+        match curve {
+            Curve2::Line(line) => {
+                let a = line.point(range.0);
+                let b = line.point(range.1);
+                self.write_linear_segment(scale(a), scale(b), range)
+            }
+            Curve2::Circle(circle) => {
+                let center = scale(circle.center());
+                let x = circle.x_dir();
+                let y = circle.y_dir();
+                let rx = circle.radius() / uf;
+                let ry = circle.radius() / vf;
+                self.write_conic2(center, x, y, rx, ry)
+            }
+            Curve2::Ellipse(ellipse) => {
+                let center = scale(ellipse.center());
+                let x = ellipse.x_dir();
+                let y = ellipse.y_dir();
+                let rx = ellipse.major_radius() / uf;
+                let ry = ellipse.minor_radius() / vf;
+                self.write_conic2(center, x, y, rx, ry)
+            }
+            Curve2::Spline(spline) => {
+                let controls: Vec<Vector4<f64>> = spline
+                    .controls()
+                    .iter()
+                    .map(|c| Vector4::new(c.x / uf, c.y / vf, 0.0, c.w))
+                    .collect();
+                let scaled = ocad_geom::BSplineCurve::try_new(
+                    spline.degree(),
+                    spline.knots().to_vec(),
+                    controls,
+                )
+                .map_err(|_| WriteError::Invalid("scaled pcurve spline"))?;
+                self.write_bspline_curve2(&scaled)
+            }
+            Curve2::Trimmed(trimmed) => {
+                // The trimmed carrier evaluates as its basis over the same
+                // parameters, so the basis alone is the co-parameterized
+                // curve; the edge vertices carry the trim.
+                self.write_curve2(&trimmed.basis, factors, range)
+            }
+            Curve2::Parabola(_) => Err(WriteError::UnsupportedGeometry("parabola pcurve")),
+            Curve2::Hyperbola(_) => Err(WriteError::UnsupportedGeometry("hyperbola pcurve")),
+            Curve2::Offset(_) => Err(WriteError::UnsupportedGeometry("offset pcurve")),
+        }
+    }
+
+    fn write_linear_segment(
+        &mut self,
+        a: Point2<f64>,
+        b: Point2<f64>,
+        range: (f64, f64),
+    ) -> Result<u64, WriteError> {
+        let pa = self.builder.point2(a)?;
+        let pb = self.builder.point2(b)?;
+        let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+        let k0 = self.builder.real(lo)?;
+        let k1 = self.builder.real(hi)?;
+        Ok(self.builder.add(format!(
+            "B_SPLINE_CURVE_WITH_KNOTS('',1,(#{pa},#{pb}),.UNSPECIFIED.,.F.,.F.,(2,2),({k0},{k1}),.UNSPECIFIED.)"
+        )))
+    }
+
+    fn write_conic2(
+        &mut self,
+        center: Point2<f64>,
+        x: Vector2<f64>,
+        y: Vector2<f64>,
+        rx: f64,
+        ry: f64,
+    ) -> Result<u64, WriteError> {
+        // STEP conics are major/minor ordered; keep the frame on the major
+        // axis so the reader does not swap and rotate the parameterization.
+        let (x, major, minor) = if rx >= ry { (x, rx, ry) } else { (y, ry, rx) };
+        let placement = self.builder.axis2_2d(center, x)?;
+        let major = self.builder.real(major)?;
+        let minor = self.builder.real(minor)?;
+        if (rx - ry).abs() <= 1e-12 * rx.abs().max(ry.abs()).max(1.0) {
+            Ok(self.builder.add(format!("CIRCLE('',#{placement},{major})")))
+        } else {
+            Ok(self
+                .builder
+                .add(format!("ELLIPSE('',#{placement},{major},{minor})")))
+        }
+    }
+
+    fn write_bspline_curve2(&mut self, curve: &ocad_geom::BSplineCurve) -> Result<u64, WriteError> {
+        let controls = curve.controls();
+        let mut point_refs = Vec::with_capacity(controls.len());
+        for control in controls {
+            let point = self.builder.point2(Point2::new(control.x, control.y))?;
+            point_refs.push(point);
+        }
+        let controls_text = refs(&point_refs);
+        let (distinct, mults) = knot_mults(curve.knots());
+        let mults_text = ints(&mults);
+        let knots_text = self.reals(&distinct)?;
+        let rational = controls.iter().any(|c| c.w != 1.0);
+        if rational {
+            let weights = self.reals(&controls.iter().map(|c| c.w).collect::<Vec<_>>())?;
+            Ok(self.builder.add(format!(
+                "(BOUNDED_CURVE() B_SPLINE_CURVE({},({controls_text}),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS(({mults_text}),({knots_text}),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({weights})) REPRESENTATION_ITEM(''))",
+                curve.degree()
+            )))
+        } else {
+            Ok(self.builder.add(format!(
+                "B_SPLINE_CURVE_WITH_KNOTS('',{},({controls_text}),.UNSPECIFIED.,.F.,.F.,({mults_text}),({knots_text}),.UNSPECIFIED.)",
+                curve.degree()
+            )))
+        }
+    }
+
+    fn write_face(
+        &mut self,
+        body: &Body,
+        face_id: FaceId,
+        surface: u64,
+    ) -> Result<u64, WriteError> {
         let geometry = body
             .face(face_id)
             .map_err(|_| WriteError::Missing("face geometry"))?;
@@ -559,7 +1031,6 @@ impl<'a> BodyWriter<'a> {
             .topo()
             .face_loops(face_id)
             .ok_or(WriteError::Missing("face loops"))?;
-        let surface = self.write_surface(&geometry.surface)?;
         let face_sense = geometry.sense;
         let mut bounds = Vec::with_capacity(loops.len());
         for (index, lp) in loops.iter().enumerate() {
@@ -582,7 +1053,7 @@ impl<'a> BodyWriter<'a> {
             let regular_bound = !regular.is_empty();
             if regular_bound {
                 let loop_id = self.edge_loop(&regular)?;
-                let keyword = if index == 0 {
+                let keyword = if is_outer_loop(&geometry.outer, index) {
                     "FACE_OUTER_BOUND"
                 } else {
                     "FACE_BOUND"
@@ -591,7 +1062,8 @@ impl<'a> BodyWriter<'a> {
             }
             for (vertex_index, vertex) in degenerate_vertices.into_iter().enumerate() {
                 let vertex_loop = self.builder.add(format!("VERTEX_LOOP('',#{vertex})"));
-                let outer = index == 0 && !regular_bound && vertex_index == 0;
+                let outer =
+                    is_outer_loop(&geometry.outer, index) && !regular_bound && vertex_index == 0;
                 let keyword = if outer {
                     "FACE_OUTER_BOUND"
                 } else {
@@ -886,6 +1358,31 @@ fn surface_left_handed(surface: &Surface) -> bool {
         Surface::Torus(t) => t.x_dir().cross(&t.y_dir()).dot(&t.z_dir()) < 0.0,
         _ => false,
     }
+}
+
+/// The surface's parameter factors: the file pcurve coordinate is the kernel
+/// parameter divided by these, mirroring the reader's a-priori scale. A cone
+/// measures `v` along its axis in the kernel but along its generator in
+/// STEP, so `v` is scaled by `1 / cos(semi-angle)`; every other carrier
+/// shares the kernel's parameters.
+fn pcurve_factors(surface: &Surface) -> (f64, f64) {
+    match surface {
+        Surface::Cone(cone) => {
+            let cos = cone.semi_angle().cos();
+            if cos.abs() > 1e-12 {
+                (1.0, 1.0 / cos)
+            } else {
+                (1.0, 1.0)
+            }
+        }
+        _ => (1.0, 1.0),
+    }
+}
+
+/// Whether loop `index` is an outer bound; the first loop is the outer one
+/// when the face's outer table is shorter than the loop list.
+fn is_outer_loop(outer: &[bool], index: usize) -> bool {
+    outer.get(index).copied().unwrap_or(index == 0)
 }
 
 fn shell_is_closed(body: &Body, faces: impl Iterator<Item = FaceId>) -> Result<bool, WriteError> {
@@ -1307,5 +1804,252 @@ mod tests {
             write_parts(&[part], &StepWriteOptions::default()),
             Err(WriteError::NonFinite("colour"))
         );
+    }
+
+    /// A planar face with one pcurved edge (two seam branches in the file,
+    /// one attached after the reader's direction selection).
+    const PCURVE_FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#3=CARTESIAN_POINT('',(1.,1.,0.));\n\
+#4=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#5=VERTEX_POINT('',#1);\n\
+#6=VERTEX_POINT('',#2);\n\
+#7=VERTEX_POINT('',#3);\n\
+#8=VERTEX_POINT('',#4);\n\
+#9=DIRECTION('',(0.,0.,1.));\n\
+#10=DIRECTION('',(1.,0.,0.));\n\
+#11=DIRECTION('',(0.,1.,0.));\n\
+#12=DIRECTION('',(-1.,0.,0.));\n\
+#13=DIRECTION('',(0.,-1.,0.));\n\
+#14=VECTOR('',#10,1.);\n\
+#15=VECTOR('',#11,1.);\n\
+#16=VECTOR('',#12,1.);\n\
+#17=VECTOR('',#13,1.);\n\
+#18=LINE('',#1,#14);\n\
+#19=LINE('',#2,#15);\n\
+#20=LINE('',#3,#16);\n\
+#21=LINE('',#4,#17);\n\
+#47=SURFACE_CURVE('',#18,(#45,#65),.PCURVE_S1.);\n\
+#22=EDGE_CURVE('',#5,#6,#47,.T.);\n\
+#23=EDGE_CURVE('',#6,#7,#19,.T.);\n\
+#24=EDGE_CURVE('',#7,#8,#20,.T.);\n\
+#25=EDGE_CURVE('',#8,#5,#21,.T.);\n\
+#26=ORIENTED_EDGE('',*,*,#22,.T.);\n\
+#27=ORIENTED_EDGE('',*,*,#23,.T.);\n\
+#28=ORIENTED_EDGE('',*,*,#24,.T.);\n\
+#29=ORIENTED_EDGE('',*,*,#25,.T.);\n\
+#30=EDGE_LOOP('',(#26,#27,#28,#29));\n\
+#31=FACE_OUTER_BOUND('',#30,.T.);\n\
+#32=AXIS2_PLACEMENT_3D('',#1,#9,#10);\n\
+#33=PLANE('',#32);\n\
+#34=ADVANCED_FACE('',(#31),#33,.T.);\n\
+#35=CLOSED_SHELL('',(#34));\n\
+#36=MANIFOLD_SOLID_BREP('',#35);\n\
+#40=CARTESIAN_POINT('',(0.,0.));\n\
+#41=DIRECTION('',(1.,0.));\n\
+#42=VECTOR('',#41,1.);\n\
+#43=LINE('',#40,#42);\n\
+#44=DEFINITIONAL_REPRESENTATION('',(#43),$);\n\
+#45=PCURVE('',#33,#44);\n\
+#60=CARTESIAN_POINT('',(0.,1.));\n\
+#61=DIRECTION('',(1.,0.));\n\
+#62=VECTOR('',#61,1.);\n\
+#63=LINE('',#60,#62);\n\
+#64=DEFINITIONAL_REPRESENTATION('',(#63),$);\n\
+#65=PCURVE('',#33,#64);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn round_trips_pcurves_through_a_surface_curve() {
+        let body = &read_bodies(PCURVE_FIXTURE)[0];
+        let face = FaceId(0);
+        let edge = EdgeId(0);
+        assert!(body.face_pcurve(face, edge).is_some());
+        let text = write_step(&[body], &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("PCURVE("), "no PCURVE");
+        assert!(text.contains("DEFINITIONAL_REPRESENTATION("));
+        assert!(text.contains("SURFACE_CURVE("));
+        assert!(text.contains("GEOMETRIC_REPRESENTATION_CONTEXT(2)"));
+        assert!(text.contains("CARTESIAN_POINT('',(0.,0.))"));
+        let back = &read_bodies(&text)[0];
+        let pcurve = back
+            .face_pcurve(face, edge)
+            .expect("pcurve lost in round-trip");
+        let uv = pcurve.curve.point(0.25);
+        assert!((uv.x - 0.25).abs() < 1e-9, "uv {uv:?}");
+        assert!(uv.y.abs() < 1e-9, "uv {uv:?}");
+    }
+
+    #[test]
+    fn round_trips_a_face_parameter_window() {
+        let mut body = read_bodies(PCURVE_FIXTURE).pop().unwrap();
+        body.set_face_window(FaceId(0), Some((0.0, 1.0, 0.0, 1.0)))
+            .unwrap();
+        let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("RECTANGULAR_TRIMMED_SURFACE("));
+        let back = &read_bodies(&text)[0];
+        assert_eq!(
+            back.face(FaceId(0)).unwrap().window,
+            Some((0.0, 1.0, 0.0, 1.0))
+        );
+    }
+
+    #[test]
+    fn writes_cone_pcurves_with_the_generator_scale() {
+        let tols = Tolerances::spike();
+        let mut b = ocad_build::BodyBuilder::new();
+        let seam = b.add_vertex(Point3::new(1.0, 0.0, 1.0));
+        let circle = ocad_geom::Circle3::try_new(
+            Point3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let edge = b
+            .add_edge(
+                Curve3::Circle(circle),
+                (0.0, std::f64::consts::TAU),
+                seam,
+                seam,
+                &tols,
+            )
+            .unwrap();
+        let cone = ocad_geom::Cone::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            std::f64::consts::FRAC_PI_4,
+        )
+        .unwrap();
+        let face = b
+            .add_face(
+                Surface::Cone(cone),
+                true,
+                vec![ocad_topo::Loop {
+                    uses: vec![ocad_topo::EdgeUse {
+                        edge,
+                        sense: ocad_topo::Sense::Forward,
+                    }],
+                }],
+                &tols,
+            )
+            .unwrap();
+        let pcurve =
+            ocad_geom::Line2::try_new(Point2::new(0.0, 1.0), Vector2::new(1.0, 0.0)).unwrap();
+        b.add_face_pcurve(
+            face,
+            edge,
+            Curve2::Line(pcurve),
+            (0.0, std::f64::consts::TAU),
+        )
+        .unwrap();
+        b.add_shell(
+            vec![ocad_topo::FaceUse {
+                face,
+                sense: ocad_topo::Sense::Forward,
+            }],
+            &tols,
+        )
+        .unwrap();
+        let body = b.build();
+        let factors = pcurve_factors(&body.face(face).unwrap().surface);
+        assert!(
+            (factors.1 - std::f64::consts::SQRT_2).abs() < 1e-12,
+            "cone v factor {factors:?}"
+        );
+        let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        let scaled_v = real(std::f64::consts::FRAC_1_SQRT_2).unwrap();
+        assert!(
+            text.contains(&format!("CARTESIAN_POINT('',(0.,{scaled_v}))")),
+            "cone pcurve v was not scaled by cos(semi-angle):\n{text}"
+        );
+        let back = &read_bodies(&text)[0];
+        let pcurve = back
+            .face_pcurve(FaceId(0), EdgeId(0))
+            .expect("cone pcurve lost");
+        for t in [0.0, 0.5, 1.5] {
+            let uv = pcurve.curve.point(t);
+            assert!((uv.x - t).abs() < 1e-9, "u drifted at {t}: {uv:?}");
+            assert!((uv.y - 1.0).abs() < 1e-7, "v drifted at {t}: {uv:?}");
+            let on_cone = back
+                .face(FaceId(0))
+                .unwrap()
+                .surface
+                .point(uv.x, uv.y)
+                .unwrap();
+            let on_edge = back.edge(EdgeId(0)).unwrap().curve.point(t).unwrap();
+            assert!(
+                (on_cone - on_edge).norm() < 1e-7,
+                "pcurve drift at {t}: {on_cone:?} vs {on_edge:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn writes_an_assembly_tree_with_occurrence_transforms() {
+        let base = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let post = box_solid([2.0, 0.0, 0.0], 2.0, 2.0, 2.0).unwrap();
+        let root = StepProduct {
+            name: "root".to_string(),
+            parts: vec![StepPart {
+                body: &base,
+                name: "base".to_string(),
+                colour: None,
+            }],
+            children: vec![StepOccurrence {
+                child: StepProduct {
+                    name: "post".to_string(),
+                    parts: vec![StepPart {
+                        body: &post,
+                        name: "post".to_string(),
+                        colour: None,
+                    }],
+                    children: Vec::new(),
+                },
+                transform: Rigid3::new(
+                    nalgebra::Matrix3::identity(),
+                    nalgebra::Vector3::new(5.0, 0.0, 0.0),
+                ),
+            }],
+        };
+        let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE("));
+        assert!(text.contains("ITEM_DEFINED_TRANSFORMATION("));
+        assert!(text.contains("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION("));
+        assert!(text.contains("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION("));
+        let mut driver = Driver::new();
+        let mut mapper = GeometryMapper::new();
+        driver.feed(text.as_bytes(), &mut mapper).unwrap();
+        driver.finish(&mut mapper).unwrap();
+        let file = mapper.finalize().unwrap();
+        assert_eq!(file.assembly.occurrences.len(), 1);
+        let occurrence = &file.assembly.occurrences[0];
+        assert_eq!(occurrence.name, "post");
+        let transform = file
+            .occurrence_transform(occurrence)
+            .expect("occurrence placement lost");
+        assert!((transform.translation.x - 5.0).abs() < 1e-12);
+        let (min, max) = file
+            .instantiated_bounds()
+            .expect("instantiated bounds missing");
+        assert!(min.x.abs() < 1e-9 && max.x > 8.0, "bounds {min:?}..{max:?}");
+        assert_eq!(file.assembly_root(), Some(occurrence.parent_definition));
+        let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 2, "assembly instances");
+        let mut xs: Vec<f64> = bodies
+            .iter()
+            .map(|body| {
+                (0..body.topo().len_vertices())
+                    .filter_map(|index| body.point(VertexId(index as u32)).ok())
+                    .map(|p| p.x)
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!((xs[0] - 0.0).abs() < 1e-9, "base min x {}", xs[0]);
+        assert!((xs[1] - 7.0).abs() < 1e-9, "child min x {}", xs[1]);
     }
 }

@@ -706,6 +706,7 @@ dependencies = [
  "ocad-step",
  "ocad-tess",
  "ocad-topo",
+ "ocad-topoalgo",
  "rayon",
  "serde",
  "serde_json",

@@ -836,6 +836,9 @@ pub struct FaceGeometry {
     /// a trimmed surface carrier (`(u1, u2, v1, v2)`); `None` for faces
     /// whose domain comes from their loops.
     pub window: Option<(f64, f64, f64, f64)>,
+    /// Whether each loop (in `face_loops` order) is a `FACE_OUTER_BOUND`;
+    /// defaults to the first loop only, the topology's outer-loop convention.
+    pub outer: Vec<bool>,
     /// Per-edge parameter-space curves attached to this face.
     pub pcurves: Vec<Pcurve>,
 }
@@ -1010,14 +1013,32 @@ impl Body {
         tolerance: f64,
     ) -> FaceId {
         let id = self.topo.add_face(loops);
+        let outer = (0..self.topo.face_loops(id).map_or(0, |loops| loops.len()))
+            .map(|index| index == 0)
+            .collect();
         self.faces.push(FaceGeometry {
             surface,
             sense,
             tolerance,
             window: None,
+            outer,
             pcurves: Vec::new(),
         });
         id
+    }
+
+    /// Sets which loops of `face` are outer bounds, in `face_loops` order.
+    pub fn set_face_outer(&mut self, face: FaceId, outer: Vec<bool>) -> Result<(), BodyError> {
+        let loops = self.topo.face_loops(face).map_or(0, |loops| loops.len());
+        if outer.len() != loops {
+            return Err(BodyError::Missing);
+        }
+        let entry = self
+            .faces
+            .get_mut(face.0 as usize)
+            .ok_or(BodyError::Missing)?;
+        entry.outer = outer;
+        Ok(())
     }
 
     /// Attaches a parameter-space curve to one edge of `face`.

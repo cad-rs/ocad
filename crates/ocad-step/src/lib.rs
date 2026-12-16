@@ -36,4 +36,7 @@ pub use metadata::{ColourRgb, LayerRecord, MetadataModel, StyledItemRecord};
 pub use parser::{Driver, Entity, EntitySink, Param};
 pub use stats::CountingSink;
 pub use units::FileUnits;
-pub use write::{StepPart, StepSchema, StepWriteOptions, WriteError, write_parts, write_step};
+pub use write::{
+    StepOccurrence, StepPart, StepProduct, StepSchema, StepWriteOptions, WriteError,
+    write_assembly, write_parts, write_step,
+};
