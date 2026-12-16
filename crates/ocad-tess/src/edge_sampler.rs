@@ -9,8 +9,6 @@
 //! tessellation limits. Other tessellators do the same before meshing faces
 //! so both neighbouring faces share one refined polyline.
 
-use std::collections::BTreeMap;
-
 use nalgebra::Vector3;
 use ocad_brep::{Body, Curve3, Pcurve};
 use ocad_math::deterministic;
@@ -33,7 +31,12 @@ struct EdgeSide<'a> {
 }
 
 impl<'a> EdgeSide<'a> {
-    fn uv_at(&self, curve: &Curve3, t: f64) -> Option<(f64, f64)> {
+    /// The parameter-plane image of the curve at `t`. Projection is seeded by
+    /// `hint` (the previous sample's image) so the walk follows one branch
+    /// and Newton converges locally instead of searching the whole patch, and
+    /// the result is unwrapped to the image nearest the hint across a
+    /// periodic seam.
+    fn uv_at(&self, curve: &Curve3, t: f64, hint: Option<(f64, f64)>) -> Option<(f64, f64)> {
         if let Some(pcurve) = self.pcurve {
             let lo = pcurve.range.0.min(pcurve.range.1);
             let hi = pcurve.range.0.max(pcurve.range.1);
@@ -42,7 +45,21 @@ impl<'a> EdgeSide<'a> {
             (q.x.is_finite() && q.y.is_finite()).then_some((q.x, q.y))
         } else {
             let point = curve.point(t).ok()?;
-            self.eval.project(point, None).ok()
+            let (mut u, mut v) = self.eval.project(point, hint).ok()?;
+            if let Some((hu, hv)) = hint {
+                let periods = self.eval.periods();
+                if let Some(period) = periods.0
+                    && period > 0.0
+                {
+                    u += ((hu - u) / period).round() * period;
+                }
+                if let Some(period) = periods.1
+                    && period > 0.0
+                {
+                    v += ((hv - v) / period).round() * period;
+                }
+            }
+            Some((u, v))
         }
     }
 
@@ -192,19 +209,31 @@ fn fit_edge_to_faces(
     if curved.is_empty() || ts.len() < 2 {
         return Ok(ts);
     }
+    // Parameter-plane images of the samples, aligned with `ts` per side.
+    // Each projection is seeded by the previous sample's image, so the walk
+    // follows one branch and Newton converges locally; the images are kept
+    // across rounds and only the new midpoints are evaluated.
+    let mut side_uvs: Vec<Vec<Option<(f64, f64)>>> = Vec::with_capacity(curved.len());
+    for side in &curved {
+        let mut uvs = Vec::with_capacity(ts.len());
+        let mut hint: Option<(f64, f64)> = None;
+        for &t in &ts {
+            let uv = side.uv_at(curve, t, hint);
+            if uv.is_some() {
+                hint = uv;
+            }
+            uvs.push(uv);
+        }
+        side_uvs.push(uvs);
+    }
     for _ in 0..MAX_ROUNDS {
         cancel.check()?;
         if ts.len() >= MAX_SAMPLES {
             break;
         }
         let mut split = vec![false; ts.len() - 1];
-        for side in &curved {
-            let mut uv_cache: BTreeMap<u64, Option<(f64, f64)>> = BTreeMap::new();
-            let mut uv_at = |t: f64| -> Option<(f64, f64)> {
-                let key = t.to_bits();
-                *uv_cache.entry(key).or_insert_with(|| side.uv_at(curve, t))
-            };
-            let uvs: Vec<Option<(f64, f64)>> = ts.iter().map(|&t| uv_at(t)).collect();
+        for (si, side) in curved.iter().enumerate() {
+            let uvs = &side_uvs[si];
             for k in 0..ts.len() - 1 {
                 cancel.check()?;
                 let (Some(uva), Some(uvb)) = (uvs[k], uvs[k + 1]) else {
@@ -259,7 +288,27 @@ fn fit_edge_to_faces(
         if let Some(&last) = ts.last() {
             next.push(last);
         }
+        let mut next_uvs: Vec<Vec<Option<(f64, f64)>>> = Vec::with_capacity(curved.len());
+        for (si, side) in curved.iter().enumerate() {
+            let uvs = &side_uvs[si];
+            let mut built = Vec::with_capacity(next.len());
+            for k in 0..ts.len() - 1 {
+                built.push(uvs[k]);
+                if split[k] {
+                    let hint = match (uvs[k], uvs[k + 1]) {
+                        (Some(a), Some(b)) => Some((0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1))),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    built.push(side.uv_at(curve, 0.5 * (ts[k] + ts[k + 1]), hint));
+                }
+            }
+            built.push(uvs[ts.len() - 1]);
+            next_uvs.push(built);
+        }
         ts = next;
+        side_uvs = next_uvs;
     }
     Ok(ts)
 }
