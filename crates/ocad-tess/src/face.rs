@@ -1367,51 +1367,11 @@ pub(crate) fn uncross_loop(
         }
         *nodes = out;
     }
-    loop {
-        let Some((i, j, uv)) = find_first_crossing(nodes) else {
-            return Ok(UncrossOutcome::Clean(std::mem::take(nodes)));
-        };
-        let n = nodes.len();
-        let (lo, hi) = uv_bbox(nodes);
-        let span = ((hi.x - lo.x) * (hi.y - lo.y)).abs();
-        let side_area = |from: usize, to: usize| -> f64 {
-            let mut chain: Vec<FaceNode> = Vec::new();
-            let mut k = from;
-            loop {
-                chain.push(nodes[k].clone());
-                if k == to {
-                    break;
-                }
-                k = (k + 1) % n;
-            }
-            polygon_signed_area(&chain).abs()
-        };
-        let fwd = side_area(i, j);
-        let bwd = side_area(j, i);
-        let sliver = |area: f64| area <= 1e-7 * span;
-        debug_line(&format!(
-            "cross {i}->{j}: fwd={fwd:.3e} bwd={bwd:.3e} span={span:.3e}"
-        ));
-        if sliver(fwd) || sliver(bwd) {
-            // A crossing bounding a zero-area lobe is a trim corner whose
-            // two edges slip past each other by a hair: splitting it emits
-            // the lobe as a phantom fragment and leaves the main loop
-            // pinched, where the containment flood then leaks. Weld the
-            // lobe's nodes onto the crossing point and rescan.
-            let (from, to) = if sliver(fwd) { (i, j) } else { (j, i) };
-            let mut k = from;
-            loop {
-                k = (k + 1) % n;
-                nodes[k].uv = uv;
-                if k == to {
-                    break;
-                }
-            }
-            continue;
-        }
+    if let Some((i, j, uv)) = find_first_crossing(nodes) {
         let (a, b) = split_crossed_loop(nodes, i, j, uv, eval, pool)?;
         return Ok(UncrossOutcome::Split(a, b));
     }
+    Ok(UncrossOutcome::Clean(std::mem::take(nodes)))
 }
 
 fn metric_scale(
