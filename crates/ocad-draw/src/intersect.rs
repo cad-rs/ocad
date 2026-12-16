@@ -323,17 +323,25 @@ fn swept_port(
         },
         _ => return None,
     };
-    // Intersect the trim window axis by axis (finite bounds only).
-    let clip_axis = |nat: (f64, f64), trim: Option<(f64, f64)>| -> (f64, f64) {
-        match trim {
-            Some((lo, hi)) if lo.is_finite() && hi.is_finite() => (nat.0.max(lo), nat.1.min(hi)),
-            _ => nat,
-        }
-    };
+    // Intersect the trim window axis by axis (finite bounds only). A
+    // periodic axis evaluates across its seam, so a trim window within one
+    // period passes through as its own copy; only a full turn snaps to the
+    // natural range.
+    let (period_u, period_v) = (u_period_of(surface), v_period_of(surface));
+    let clip_axis =
+        |nat: (f64, f64), trim: Option<(f64, f64)>, period: Option<f64>| -> (f64, f64) {
+            match trim {
+                Some((lo, hi)) if lo.is_finite() && hi.is_finite() => match period {
+                    Some(p) if hi - lo < p - 1.0e-9 * p => (lo, hi),
+                    _ => (nat.0.max(lo), nat.1.min(hi)),
+                },
+                _ => nat,
+            }
+        };
     let win = match trim {
         Some((u1, u2, v1, v2)) => (
-            clip_axis(natural.0, Some((u1, u2))),
-            clip_axis(natural.1, Some((v1, v2))),
+            clip_axis(natural.0, Some((u1, u2)), period_u),
+            clip_axis(natural.1, Some((v1, v2)), period_v),
         ),
         None => natural,
     };
@@ -731,6 +739,7 @@ pub(crate) fn uv_on(surface: &Surface, p: nalgebra::Point3<f64>) -> Option<(f64,
                 }
             }
             let (mut u, mut v) = best.1;
+            let (u_period, v_period) = (s.u_period(), s.v_period());
             for _ in 0..24 {
                 let (Ok(q), Ok(su), Ok(sv)) =
                     (s.point(u, v), s.u_derivative(u, v), s.v_derivative(u, v))
@@ -756,8 +765,17 @@ pub(crate) fn uv_on(surface: &Surface, p: nalgebra::Point3<f64>) -> Option<(f64,
                 } else {
                     break;
                 };
-                u = (u + du).clamp(u0, u1);
-                v = (v + dv).clamp(v0, v1);
+                let next_u = if u_period.is_some() {
+                    u + du
+                } else {
+                    (u + du).clamp(u0, u1)
+                };
+                let next_v = if v_period.is_some() {
+                    v + dv
+                } else {
+                    (v + dv).clamp(v0, v1)
+                };
+                (u, v) = s.wrap_parameters(next_u, next_v);
             }
             let Ok(q) = s.point(u, v) else {
                 return None;
@@ -780,6 +798,7 @@ pub(crate) fn u_period_of(surface: &Surface) -> Option<f64> {
         | Surface::Sphere(_)
         | Surface::Torus(_)
         | Surface::Revolution(_) => Some(std::f64::consts::TAU),
+        Surface::Spline(s) => s.u_period(),
         _ => None,
     }
 }
@@ -788,6 +807,7 @@ pub(crate) fn u_period_of(surface: &Surface) -> Option<f64> {
 pub(crate) fn v_period_of(surface: &Surface) -> Option<f64> {
     match surface {
         Surface::Torus(_) => Some(std::f64::consts::TAU),
+        Surface::Spline(s) => s.v_period(),
         _ => None,
     }
 }

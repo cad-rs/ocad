@@ -214,6 +214,15 @@ fn level(view: &ImplicitView<'_>, ps: &dyn ParamSurface, u: f64, v: f64) -> Opti
 /// clamped to the window (periodic axes fold across the seam instead):
 /// `Δ = −Jᵀ(JJᵀ)⁻¹F`, the pseudo-inverse step the underdetermined level
 /// set needs.
+/// A level sample is on the surface when its residual sits within `tol`
+/// of the implicit gradient's point-distance form (`|F| <= tol * |grad F|`):
+/// the local-gradient gate keeps the solved point on the level set near
+/// where the gradient shrinks (a cone apex or a sphere pole), instead of
+/// letting a window-global residual accept a drifted point there.
+fn level_ok(f: f64, grad: &Vector3<f64>, tol: f64) -> bool {
+    f == 0.0 || f.abs() <= tol * grad.norm()
+}
+
 fn level_correct(
     view: &ImplicitView<'_>,
     ps: &dyn ParamSurface,
@@ -240,10 +249,10 @@ fn level_correct(
         }
     };
     for _ in 0..16 {
-        let Some((f, gu, gv, ..)) = level(view, ps, uv[0], uv[1]) else {
+        let Some((f, gu, gv, _, _, grad)) = level(view, ps, uv[0], uv[1]) else {
             return false;
         };
-        if f.abs() <= tol {
+        if level_ok(f, &grad, tol) {
             return true;
         }
         let denom = gu * gu + gv * gv;
@@ -257,7 +266,7 @@ fn level_correct(
         uv[0] = uv[0].clamp(win.0.0, win.0.1);
         uv[1] = uv[1].clamp(win.1.0, win.1.1);
     }
-    level(view, ps, uv[0], uv[1]).is_some_and(|(f, ..)| f.abs() <= tol)
+    level(view, ps, uv[0], uv[1]).is_some_and(|(f, _, _, _, _, grad)| level_ok(f, &grad, tol))
 }
 
 /// Bisection along a parameter-space segment between two level samples.
@@ -380,9 +389,12 @@ pub fn march_imp_param(
         return Ok(SurfacePairResult::Empty);
     }
     let extent = box_.extent;
-    // The level residual gate scales with the box (quadric values carry
-    // length-squared units; see §31's tolerance note).
-    let tol_f = 1.0e-9 * extent.max(1.0) * view_gradient_scale(&view, ps, &win);
+    // The point-distance gate the local-gradient check compares against.
+    let tol_point = 1.0e-9 * extent.max(1.0);
+    let apex = match imp {
+        AnalyticSurface::Cone(c) => Some(c.apex()),
+        _ => None,
+    };
 
     // -- Seeds. Bounds first: the four window edges (the reference's
     // boundary zero search, rectangular-window form).
@@ -415,7 +427,7 @@ pub fn march_imp_param(
     // root tolerance: a point bisected onto a sign crossing sits on the
     // level set exactly, while a near-tangential band (the implicit value
     // small but not crossing) only reaches its valley floor and fails.
-    let tol_seed = tol_f * 1.0e-3;
+    let tol_seed = tol_point * 1.0e-3;
     let mut scan = |p0: [f64; 2], p1: [f64; 2]| {
         let (Some((f0, ..)), Some((f1, ..))) = (
             level(&view, ps, p0[0], p0[1]),
@@ -456,8 +468,8 @@ pub fn march_imp_param(
     // walk; the sign-crossing scan above misses it because the function
     // has the same sign on both sides of the border.
     let mut boundary_zero = |u: f64, v: f64| {
-        if let Some((f, ..)) = level(&view, ps, u, v) {
-            if f.abs() <= tol_seed {
+        if let Some((f, _, _, _, _, grad)) = level(&view, ps, u, v) {
+            if level_ok(f, &grad, tol_seed) {
                 let mut m = [u, v];
                 if level_correct(&view, ps, &mut m, &win, tol_seed) {
                     push_seed(m);
@@ -669,7 +681,7 @@ pub fn march_imp_param(
                     && (cand[1] < win.1.0 - eps_v || cand[1] > win.1.1 + eps_v);
                 cand[0] = cand[0].clamp(win.0.0, win.0.1);
                 cand[1] = cand[1].clamp(win.1.0, win.1.1);
-                if !level_correct(&view, ps, &mut cand, &win, tol_f) {
+                if !level_correct(&view, ps, &mut cand, &win, tol_point) {
                     step *= 0.5;
                     let (tu, tv) = resolutions(&uv);
                     if step * prev_d2d[0].abs() <= tu && step * prev_d2d[1].abs() <= tv {
@@ -912,9 +924,23 @@ pub fn march_imp_param(
                     break;
                 }
             }
+            // A walk that stops at a singular point of the implicit
+            // carrier (a cone apex) lands within the walk resolution of
+            // it; pin the endpoint exactly and mark the end hard so the
+            // splicer does not join the branches meeting there.
+            let mut end_singular = false;
+            if let Some(a) = apex
+                && sink.len() > 1
+                && let Some(last) = sink.last_mut()
+                && (*last - a).norm() <= 1.0e-7 * extent.max(1.0)
+            {
+                *last = a;
+                end_singular = true;
+            }
             // A walk that rests pinned on a non-periodic window edge
             // leaves the carrier beyond it: that end is hard for splicing.
             let bound_end = hit_singular
+                || end_singular
                 || (ps.u_period().is_none() && (uv[0] <= win.0.0 || uv[0] >= win.0.1))
                 || (ps.v_period().is_none() && (uv[1] <= win.1.0 || uv[1] >= win.1.1));
             if direction > 0.0 {
@@ -991,21 +1017,6 @@ fn finish(lines: Vec<Vec<Point3<f64>>>) -> SurfacePairResult {
         0 => SurfacePairResult::Empty,
         _ => SurfacePairResult::Curves(curves),
     }
-}
-
-/// The gradient magnitude scale of the implicit form near the work box
-/// (the residual gate multiplies by it: `|g| ≤ tol_point · |∇g|` maps to a
-/// point-distance bound).
-fn view_gradient_scale(view: &ImplicitView<'_>, ps: &dyn ParamSurface, win: &Window) -> f64 {
-    let mut scale = 1.0f64;
-    for k in 0..5 {
-        let u = win.0.0 + (win.0.1 - win.0.0) * k as f64 / 4.0;
-        let v = win.1.0 + (win.1.1 - win.1.0) * k as f64 / 4.0;
-        if let Ok(p) = ps.point(u, v) {
-            scale = scale.max(view.gradient(p).norm());
-        }
-    }
-    scale
 }
 
 // ---------------------------------------------------------------------------

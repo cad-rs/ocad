@@ -907,6 +907,8 @@ pub struct BSplineSurface {
     n_u: usize,
     n_v: usize,
     controls: Vec<Vector4<f64>>,
+    u_period: Option<f64>,
+    v_period: Option<f64>,
 }
 
 impl BSplineSurface {
@@ -941,7 +943,7 @@ impl BSplineSurface {
             let column: Vec<Vector4<f64>> = (0..n_v).map(|j| controls[j * n_u + i]).collect();
             BSplineCurve::try_new(degree_v, knots_v.clone(), column)?;
         }
-        Ok(Self {
+        let mut surface = Self {
             degree_u,
             degree_v,
             knots_u,
@@ -949,7 +951,66 @@ impl BSplineSurface {
             n_u,
             n_v,
             controls,
-        })
+            u_period: None,
+            v_period: None,
+        };
+        surface.detect_periods();
+        Ok(surface)
+    }
+
+    /// Marks a geometrically closed direction as periodic over its domain
+    /// span: the two boundary rows/columns coincide along the sample sweep
+    /// (the closure test the reference NURBS kernels run on construction).
+    fn detect_periods(&mut self) {
+        const CLOSE_TOL: f64 = 1.0e-7;
+        const SAMPLES: usize = 12;
+        let ((u0, u1), (v0, v1)) = self.domain();
+        let mut closed_u = true;
+        let mut closed_v = true;
+        for k in 0..=SAMPLES {
+            let t = k as f64 / SAMPLES as f64;
+            let v = v0 + (v1 - v0) * t;
+            let u = u0 + (u1 - u0) * t;
+            if closed_u && let (Ok(a), Ok(b)) = (self.point(u0, v), self.point(u1, v)) {
+                closed_u = (a - b).norm() <= CLOSE_TOL;
+            } else {
+                closed_u = false;
+            }
+            if closed_v && let (Ok(a), Ok(b)) = (self.point(u, v0), self.point(u, v1)) {
+                closed_v = (a - b).norm() <= CLOSE_TOL;
+            } else {
+                closed_v = false;
+            }
+        }
+        self.u_period = closed_u.then_some(u1 - u0);
+        self.v_period = closed_v.then_some(v1 - v0);
+    }
+
+    /// The domain span when the `u` boundary rows coincide, else `None`.
+    pub fn u_period(&self) -> Option<f64> {
+        self.u_period
+    }
+
+    /// The domain span when the `v` boundary columns coincide, else `None`.
+    pub fn v_period(&self) -> Option<f64> {
+        self.v_period
+    }
+
+    /// Wraps each periodic axis into the surface domain; open axes pass
+    /// through unchanged (callers clamp or reject them).
+    pub fn wrap_parameters(&self, u: f64, v: f64) -> (f64, f64) {
+        let ((u0, u1), (v0, v1)) = self.domain();
+        let wrap = |x: f64, lo: f64, hi: f64, period: Option<f64>| match period {
+            Some(p) if p > 0.0 => {
+                let w = lo + (x - lo).rem_euclid(p);
+                if w >= hi { lo } else { w }
+            }
+            _ => x,
+        };
+        (
+            wrap(u, u0, u1, self.u_period),
+            wrap(v, v0, v1, self.v_period),
+        )
     }
 
     /// Control-point grid in `(x, y, z, weight)` form (positions not
@@ -1000,6 +1061,7 @@ impl BSplineSurface {
     /// Evaluates the surface point at `(u, v)` by collapsing the `u` direction
     /// first, then the `v` direction.
     pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+        let (u, v) = self.wrap_parameters(u, v);
         let ((u0, u1), (v0, v1)) = self.domain();
         if !(u0..=u1).contains(&u) || !(v0..=v1).contains(&v) {
             return Err(GeomError::OutOfDomain);
@@ -1026,6 +1088,7 @@ impl BSplineSurface {
     /// the same arm [`BSplineCurve::derivative`] runs), then the v
     /// direction collapses with plain basis values.
     pub fn u_derivative(&self, u: f64, v: f64) -> Result<Vector3<f64>, GeomError> {
+        let (u, v) = self.wrap_parameters(u, v);
         let ((u0, u1), (v0, v1)) = self.domain();
         if !(u0..=u1).contains(&u) || !(v0..=v1).contains(&v) {
             return Err(GeomError::OutOfDomain);
@@ -1051,6 +1114,7 @@ impl BSplineSurface {
 
     /// `dS/dv` — the transpose of [`BSplineSurface::u_derivative`].
     pub fn v_derivative(&self, u: f64, v: f64) -> Result<Vector3<f64>, GeomError> {
+        let (u, v) = self.wrap_parameters(u, v);
         let ((u0, u1), (v0, v1)) = self.domain();
         if !(u0..=u1).contains(&u) || !(v0..=v1).contains(&v) {
             return Err(GeomError::OutOfDomain);
@@ -1079,6 +1143,7 @@ impl BSplineSurface {
     /// u-basis values weighting the pole columns — in homogeneous form, so
     /// rational weights ride along exactly.
     pub fn iso_curve_u(&self, u0: f64) -> Result<BSplineCurve, GeomError> {
+        let (u0, _) = self.wrap_parameters(u0, 0.0);
         let (u_dom, _) = self.domain();
         if !(u_dom.0..=u_dom.1).contains(&u0) {
             return Err(GeomError::OutOfDomain);
@@ -1098,6 +1163,7 @@ impl BSplineSurface {
 
     /// The exact iso curve at fixed `v = v0` (the reference's v-iso).
     pub fn iso_curve_v(&self, v0: f64) -> Result<BSplineCurve, GeomError> {
+        let (_, v0) = self.wrap_parameters(0.0, v0);
         let (_, v_dom) = self.domain();
         if !(v_dom.0..=v_dom.1).contains(&v0) {
             return Err(GeomError::OutOfDomain);
@@ -1126,6 +1192,7 @@ impl BSplineSurface {
         pole.x += dp.x;
         pole.y += dp.y;
         pole.z += dp.z;
+        self.detect_periods();
         Ok(())
     }
 
@@ -1223,6 +1290,8 @@ impl BSplineSurface {
                     Vector4::new(p.x, p.y, p.z, c.w)
                 })
                 .collect(),
+            u_period: self.u_period,
+            v_period: self.v_period,
         }
     }
 }
@@ -2021,5 +2090,36 @@ mod tests {
         assert_eq!(moved.domain(), s.domain());
         let p = moved.point(0.25, 0.75).unwrap();
         assert!(p.z < 0.0, "{p:?}");
+    }
+
+    #[test]
+    fn closed_surface_reports_period_and_wraps_across_the_seam() {
+        use crate::analytic::{Cylinder, Plane};
+        let cylinder = Cylinder::try_new(
+            Point3::origin(),
+            Vector3::z(),
+            Vector3::x(),
+            Vector3::y(),
+            2.0,
+        )
+        .unwrap();
+        let closed = crate::convert_surface::cylinder_to_bspline(&cylinder, 0.0, 3.0).unwrap();
+        let period = std::f64::consts::TAU;
+        assert_eq!(closed.u_period(), Some(period));
+        assert_eq!(closed.v_period(), None);
+        let direct = closed.point(0.4, 1.5).unwrap();
+        let wrapped = closed.point(0.4 + period, 1.5).unwrap();
+        assert!(
+            (direct - wrapped).norm() < 1e-12,
+            "{direct:?} vs {wrapped:?}"
+        );
+        let d_direct = closed.u_derivative(0.4, 1.5).unwrap();
+        let d_wrapped = closed.u_derivative(0.4 - period, 1.5).unwrap();
+        assert!((d_direct - d_wrapped).norm() < 1e-12);
+
+        let plane = Plane::try_new(Point3::origin(), Vector3::x(), Vector3::y()).unwrap();
+        let open = crate::convert_surface::plane_to_bspline(&plane, 0.0, 1.0, 0.0, 1.0).unwrap();
+        assert_eq!(open.u_period(), None);
+        assert_eq!(open.v_period(), None);
     }
 }
