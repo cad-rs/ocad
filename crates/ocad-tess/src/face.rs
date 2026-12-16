@@ -1048,7 +1048,7 @@ pub(crate) fn mesh_face(
     builder.min_uv = Vec2::zeros();
     let mut constraints: Vec<(u32, u32)> = Vec::new();
     for boundary in &boundaries {
-        let cdt_ids = builder.insert_boundary(boundary).map_err(|e| {
+        let cdt_ids = builder.insert_boundary(boundary).inspect_err(|_| {
             face_debug(
                 face,
                 &format!(
@@ -1058,7 +1058,6 @@ pub(crate) fn mesh_face(
                     boundary.last().map(|n| n.uv.y).unwrap_or(0.0)
                 ),
             );
-            e
         })?;
         if cdt_ids.len() < 2 {
             continue;
@@ -1088,15 +1087,13 @@ pub(crate) fn mesh_face(
     }
     builder.cdt.legalize_all();
     face_debug(face, "stage classify");
-    builder.classify_inside(&constraints).map_err(|e| {
-        face_debug(face, &format!("classify_inside failed: {e}"));
-        e
-    })?;
+    builder
+        .classify_inside(&constraints)
+        .inspect_err(|e| face_debug(face, &format!("classify_inside failed: {e}")))?;
     face_debug(face, "stage refine");
-    builder.refine(&eval, pool, params).map_err(|e| {
-        face_debug(face, &format!("refine failed: {e}"));
-        e
-    })?;
+    builder
+        .refine(&eval, pool, params)
+        .inspect_err(|e| face_debug(face, &format!("refine failed: {e}")))?;
     // Collect triangles.
     let mut triangles = Vec::new();
     for t in 0..builder.cdt.tri.len() {
