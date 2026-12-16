@@ -502,13 +502,17 @@ pub(crate) fn face_uv_window(body: &ocad_brep::Body) -> (f64, f64, f64, f64) {
         };
         let eps = 1.0e-9 * p;
         if *hi - *lo >= p - eps {
-            let (nlo, nhi) = if natural.0.is_finite() && natural.1.is_finite() {
-                natural
+            // Keep the wire's periodic phase (the reference's face UV
+            // bounds are its pcurves' range), shifted to one canonical
+            // period copy starting in the natural domain.
+            let base = if natural.0.is_finite() && natural.1.is_finite() {
+                natural.0
             } else {
-                (0.0, p)
+                0.0
             };
-            *lo = nlo;
-            *hi = nhi;
+            let start = *lo - ((*lo - base) / p).floor() * p;
+            *lo = start;
+            *hi = start + p;
             return;
         }
         let mid = 0.5 * (*lo + *hi);
