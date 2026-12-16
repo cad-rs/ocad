@@ -482,6 +482,19 @@ impl Registry {
                     bind: Some(Bind::Arg),
                     handler: restore::readbrep,
                 },
+                // The write legs of the same family: one handler, the
+                // reference registers `binsave` as the binary-forced
+                // alias of `writebrep`.
+                Command {
+                    name: "writebrep",
+                    bind: Some(Bind::Arg),
+                    handler: restore::writebrep,
+                },
+                Command {
+                    name: "binsave",
+                    bind: Some(Bind::Arg),
+                    handler: restore::binsave,
+                },
                 Command {
                     name: "project",
                     bind: Some(Bind::Arg),

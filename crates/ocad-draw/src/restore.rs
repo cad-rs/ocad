@@ -79,6 +79,98 @@ pub fn restore(session: &mut Session, args: &[String]) -> Result<String, String>
     Ok(name.clone())
 }
 
+/// The reference `writebrep`/`binsave` (one DBRep handler; `binsave` is
+/// the registered binary-forced alias): option scan, then the container
+/// write through [`crate::brep_writer`]. The triangle/normals switches
+/// parse per the reference but are no-ops — the flat bodies carry no
+/// tessellation. The failure texts are the reference's ones.
+pub fn writebrep(session: &mut Session, args: &[String]) -> Result<String, String> {
+    writebrep_inner(session, args, false)
+}
+
+/// The `binsave` alias: the same scan with the binary format forced.
+pub fn binsave(session: &mut Session, args: &[String]) -> Result<String, String> {
+    writebrep_inner(session, args, true)
+}
+
+fn writebrep_inner(
+    session: &mut Session,
+    args: &[String],
+    forced_binary: bool,
+) -> Result<String, String> {
+    let mut binary = forced_binary;
+    let mut version: i64 = -1;
+    let mut shape_name: Option<String> = None;
+    let mut file_name: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let param = arg.to_ascii_lowercase();
+        let takes_switch = |_name: &str| -> bool {
+            args.get(i + 1)
+                .map(|n| n.eq_ignore_ascii_case("on") || n.eq_ignore_ascii_case("off"))
+                .unwrap_or(false)
+        };
+        if param == "-binary" {
+            binary = if takes_switch(&param) {
+                let on = args[i + 1].eq_ignore_ascii_case("on");
+                i += 1;
+                on
+            } else {
+                !binary
+            };
+        } else if param == "-version" {
+            i += 1;
+            match args.get(i).and_then(|v| v.parse::<i64>().ok()) {
+                Some(v) if v > 0 => version = v,
+                _ => return Err("Syntax error: unknown version".to_string()),
+            }
+        } else if param == "-notriangles" || param == "-triangles" {
+            // Parsed per the reference; the flat bodies carry no
+            // tessellation, so the switch has no payload to gate.
+            if takes_switch(&param) {
+                i += 1;
+            }
+        } else if param == "-nonormals" || param == "-normals" {
+            // Same: no normals carrier in the flat bodies.
+            if takes_switch(&param) {
+                i += 1;
+            }
+        } else if shape_name.is_none() {
+            shape_name = Some(arg.clone());
+        } else if file_name.is_none() {
+            file_name = Some(arg.clone());
+        } else {
+            return Err(format!("Syntax error: unknown argument '{param}'"));
+        }
+        i += 1;
+    }
+    let Some(name) = shape_name else {
+        return Err("Syntax error: wrong number of arguments".to_string());
+    };
+    let Some(file) = file_name else {
+        return Err("Syntax error: wrong number of arguments".to_string());
+    };
+    if version > 3 {
+        return Err("Syntax error: unknown format version".to_string());
+    }
+    let Some(body) = session.shape(&name) else {
+        return Err(format!("Syntax error: {name} is not a shape"));
+    };
+    let children = session.shape_children(&name).unwrap_or_default();
+    // The container version defaults to the newest this writer emits
+    // (the reference defaults to its own current — binary 4, ascii 3;
+    // the flat bodies carry no normals, so 3 covers both legs).
+    let options = crate::brep_writer::WriteOptions {
+        binary,
+        version: if version > 0 { version as u8 } else { 3 },
+    };
+    let data = crate::brep_writer::write_brep_bytes(&body, &children, options)?;
+    std::fs::write(Path::new(&file), &data)
+        .map_err(|_| format!("Cannot write to the file {file}"))?;
+    Ok(name.clone())
+}
+
 /// The reference `readbrep` (the DBRep shape-command library; `binrestore`
 /// is registered as its alias): probe the file head for the ASCII
 /// drawable marker and dispatch — the ASCII leg is the plain BRep

@@ -22,6 +22,7 @@ pub mod bodies;
 pub mod booleans;
 pub mod boptest;
 pub mod brep_reader;
+pub mod brep_writer;
 pub mod checks;
 pub mod cirtan;
 pub mod commands;

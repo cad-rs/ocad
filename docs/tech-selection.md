@@ -5776,3 +5776,71 @@ bug29807_i5001 (锥面×柱面, `binrestore bug29807_f1.bin f1`) 因无二进制
 - clippy ocad-draw all-targets `-D warnings -A missing_docs` 通过; 改动
   文件 rustfmt --edition 2024。测量层 ocad-topoalgo 零改动; 语料门与 pin
   噪声带未放宽。
+(mksweep/addsweep/buildsweep, 4 案)、`mkvolume`、viewer 族 — 均非读取器
+问题。写侧 (`writebrep`/`binsave`, moddata_3 的 bug29723/bug31946/
+bug31136_1 自建形状不依赖语料数据) 选为本片。
+
+### 76.2 参考调研 (规则 6, 只读)
+
+- 命令面: `DBRep.cxx:1625-1761` `writebrep` (选项 `-binary/-version N/
+  -noTriangles/-normals` 大小写不敏感 + on/off 尾参; `binsave` 同 handler
+  强制二进制 `:1986`; 错误文本 `Syntax error: <name> is not a shape` /
+  `unknown version` / `unknown format version` / `Cannot write to the file
+  <f>`; 回显形状名), `BRepTools.cxx:647-695` (ASCII 写 =
+  `"DBRep_DrawableShape\n"` + ShapeSet.Write + 根引用, 根引用带尾空格无换
+  行)。
+- ASCII 布局: `TopTools_ShapeSet.cxx:507-602` (版本行 `\n` 前缀、TShapes
+  表 = 标签词 Ve/Ed/Wi/Fa/Sh/So/Co + 空几何 + 空行 + 7 连写标志位 + 每 10
+  个子引用一换行的 `+n <loc> ` 引用流 + `*` 收尾), `:840-852` 子引用 =
+  方向字符 + 从尾索引 + 位置, `:36-40` 版本串 (`CASCADE Topology V1,
+  (c) Matra-Datavision` / V3, (c) Open Cascade);
+  `BRepTools_ShapeSet.cxx:580-780` 记录几何 (顶点 `tol\np\n0 0\n`, 边
+  ` tol 1 1 dg\n` + 表示行 `1 c l f l`/`2 pc s l f l`(+V2 的 4 实数 UV
+  尾行)/`3 pc pc2 C0 ...`, 面 `nat  tol s l`), 15 位有效数字
+  (`precision(15)`)。
+- 几何节: `GeomTools_SurfaceSet/CurveSet/Curve2dSet .cxx` compact 打印器
+  (kind 标签 + 每实数后随空格; 锥 = 帧 12 实数 + RefRadius `\n` +
+  SemiAngle `\n`; 修剪 = `u1 u2\n` + 基; b-spline = `rat per deg nup nvp
+  nuk nvk` + u 外 v 内极点网格 + knot/mult 对), 节计数行 `Surfaces N\n`,
+  几何节 17 位有效数字 (`precision(17)`, `:824-837`)。
+- 二进制布局: I43 读取研究的镜像 (同字段序); 版本串
+  `\nOpen CASCADE Topology V<n> (c)\n`。
+- 语料对照: temp/i42/data/bug29807_f1.brep (参考 `writebrep` 从同一 .bin
+  面写出) 逐布局比对 (节间无空行、TShapes 前一空行、记录内空行位、标志
+  位 7 连写、`0 0` 顶点表示终止符)。
+
+### 76.3 落地 (`crates/ocad-draw/src/brep_writer.rs` 新)
+
+- `fmt_g(v, prec)`: `%g` 仿写 (0 带符号、指数窗 -4..prec、尾零修剪、C++
+  两位指数 `1e-07`), `g17` 几何节 / `g15` 记录节。
+- `FlatSet` flatten: 后序 records (顶点、边+顶点子引用 [起点 F 终点 R]、
+  面按序注册曲面表、每环一个 wire record、面的 pcurve 行落到边记录
+  (单行 val 2 / 缝对 val 3 + `C0` + V2 UV 尾 = pcurve 端点)、shell/solid/
+  复合根); 几何表以采样探针键去重 (17 位采样 + 有界参数窗; 参考按身份
+  去重 — 平体无身份, 记为分歧)。
+- ASCII/二进制两套发射器共享 FlatSet; ASCII 版本串/节序/空行/数字精度
+  对齐参考样本; 二进制为读取布局镜像 (char16 度数、i32 计数、bool 字节、
+  7 标志字节、0x2A 终止、根引用 字节+i32+i32)。
+- `writebrep`/`binsave` (`restore.rs`, registry 注册别名): 选项扫描对齐
+  参考 (值消费、未知参数报错、版本 >3 报 `unknown format version`);
+  `-noTriangles/-normals` 解析但为 no-op (平体无三角化载体, 记为分歧);
+  默认版本 3 (参考二进制默认 4 依赖 normals 载体, 本写器 1..3)。
+- 已知平体分歧 (doc comment 记录): 顶点容差默认 1e-7; 标志位固定非语义
+  默认; 跨面共享 wire 每面重复写; 退化边不写 3D 表示; 周期 b-spline
+  曲面写 clamp 形 (读侧本就 clamp, roundtrip 一次后稳定)。
+
+### 76.4 验证
+
+- roundtrip 单测 4 例 (语料门控): f1 锥面 6 形态 (ASCII V1/V2/V3 + 二进制
+  V1/V2/V3) 计数/曲面/边/顶点几何探针全过; f2 柱面 2 形态; 手搭平面四边
+  形 (环/边向/pcurve); fmt_g 对参考文件实数位形。
+- bug29723: 无 writebrep (command 不可跑) → 读写三腿全通, 现停在
+  `checkprops -equal` 的测量腿 (`measurement does not support this
+  geometry` — ocad-topoalgo 测量层无 b-spline 曲面质量; 下片候选, 参考
+  `BRepGProp_Face` 的 |Du×Dv| 张量 Gauss)。
+- 全量回归: intss **91/29/91** (与 I43 逐案一致); geometry 232/0/0; bool
+  12/12; pin_intss_tolerance / pin_intss_truth / pin_26509_chain 通过;
+  单测 ocad-draw lib 144 (140+4 writer), ocad-geom 77, ocad-geomalgo 89。
+- clippy ocad-draw all-targets `-D warnings -A missing_docs` 通过; 改动
+  文件 rustfmt --edition 2024。测量层 ocad-topoalgo 零改动; 语料门与 pin
+  噪声带未放宽。
