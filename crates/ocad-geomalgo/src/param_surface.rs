@@ -269,6 +269,85 @@ fn level_correct(
     level(view, ps, uv[0], uv[1]).is_some_and(|(f, _, _, _, _, grad)| level_ok(f, &grad, tol))
 }
 
+/// Refines the critical point of the implicit level on the parametric
+/// surface (`dF/du = dF/dv = 0` — the tangency of the two carriers on a
+/// regular parameterization): Newton on the UV gradient with a finite
+/// difference Jacobian, bounded to the walk window.
+fn refine_level_critical(
+    view: &ImplicitView<'_>,
+    ps: &dyn ParamSurface,
+    seed: [f64; 2],
+    win: &Window,
+) -> Option<[f64; 2]> {
+    let grad_at = |uv: [f64; 2]| -> Option<[f64; 2]> {
+        let (_, gu, gv, _, _, _) = level(view, ps, uv[0], uv[1])?;
+        Some([gu, gv])
+    };
+    let fold = |uv: &mut [f64; 2]| {
+        let (up, vp) = (ps.u_period(), ps.v_period());
+        if let Some(p) = up {
+            let lo = win.0.0 + p;
+            let hi = win.0.1 - p;
+            while uv[0] >= hi {
+                uv[0] -= p;
+            }
+            while uv[0] < lo {
+                uv[0] += p;
+            }
+        } else {
+            uv[0] = uv[0].clamp(win.0.0, win.0.1);
+        }
+        if let Some(p) = vp {
+            let lo = win.1.0 + p;
+            let hi = win.1.1 - p;
+            while uv[1] >= hi {
+                uv[1] -= p;
+            }
+            while uv[1] < lo {
+                uv[1] += p;
+            }
+        } else {
+            uv[1] = uv[1].clamp(win.1.0, win.1.1);
+        }
+    };
+    let mut uv = seed;
+    for _ in 0..40 {
+        let [gu, gv] = grad_at(uv)?;
+        if gu * gu + gv * gv <= 1.0e-30 {
+            return Some(uv);
+        }
+        let hu = 1.0e-7 * (1.0 + uv[0].abs());
+        let hv = 1.0e-7 * (1.0 + uv[1].abs());
+        let gpu = grad_at([uv[0] + hu, uv[1]])?;
+        let gmu = grad_at([uv[0] - hu, uv[1]])?;
+        let gpv = grad_at([uv[0], uv[1] + hv])?;
+        let gmv = grad_at([uv[0], uv[1] - hv])?;
+        let j11 = (gpu[0] - gmu[0]) / (2.0 * hu);
+        let j21 = (gpu[1] - gmu[1]) / (2.0 * hu);
+        let j12 = (gpv[0] - gmv[0]) / (2.0 * hv);
+        let j22 = (gpv[1] - gmv[1]) / (2.0 * hv);
+        let det = j11 * j22 - j12 * j21;
+        if det.abs() <= 1.0e-30 {
+            return None;
+        }
+        let du = -(j22 * gu - j12 * gv) / det;
+        let dv = -(-j21 * gu + j11 * gv) / det;
+        let span_u = (win.0.1 - win.0.0).abs().max(1.0);
+        let span_v = (win.1.1 - win.1.0).abs().max(1.0);
+        uv[0] += du.clamp(-0.25 * span_u, 0.25 * span_u);
+        uv[1] += dv.clamp(-0.25 * span_v, 0.25 * span_v);
+        fold(&mut uv);
+        if du.abs() <= 1.0e-13 * (1.0 + uv[0].abs()) && dv.abs() <= 1.0e-13 * (1.0 + uv[1].abs()) {
+            return Some(uv);
+        }
+    }
+    let [gu, gv] = grad_at(uv)?;
+    if gu * gu + gv * gv <= 1.0e-16 {
+        return Some(uv);
+    }
+    None
+}
+
 /// Bisection along a parameter-space segment between two level samples.
 fn bisect_uv(
     view: &ImplicitView<'_>,
@@ -706,7 +785,25 @@ pub fn march_imp_param(
                 // TestDeflection): angle gates, the sag budget, the
                 // confused-point crawl.
                 let Some((cur_d2d, cur_d3d)) = tangent_at(&cand) else {
-                    sink.push(p);
+                    // The restricted level gradient vanished: the walk
+                    // reached a tangency (or a singular point) of the two
+                    // carriers. Refine the critical point and end the line
+                    // exactly there with a hard end, so the branches that
+                    // meet there are not spliced through a numerical gap.
+                    let refined = refine_level_critical(&view, ps, cand, &win)
+                        .filter(|uvt| {
+                            level(&view, ps, uvt[0], uvt[1]).is_some_and(|(f, _, _, _, _, grad)| {
+                                level_ok(f, &grad, tol_point.max(1.0e-9))
+                            })
+                        })
+                        .and_then(|uvt| ps.point(uvt[0], uvt[1]).ok().map(|pt| (uvt, pt)));
+                    if let Some((uvt, pt)) = refined {
+                        uv = uvt;
+                        sink.push(pt);
+                        hit_singular = true;
+                    } else {
+                        sink.push(p);
+                    }
                     break; // walked into a tangency: the line ends here
                 };
                 let mut status = Deflect::Ok;
@@ -900,14 +997,42 @@ pub fn march_imp_param(
                         break;
                     }
                 }
-                sink.push(p);
                 if cadre_u || cadre_v {
                     // The prediction crossed the frame and the solve
                     // landed pinned on it: the level set leaves the
-                    // carrier there, so the line ends at this landing.
-                    uv = cand;
+                    // carrier there. When the landing sits on a vanishing
+                    // level gradient (a tangency at the window edge), the
+                    // solve moved along the edge to the tolerance floor;
+                    // refine the critical point so the line ends on the
+                    // exact tangency instead of a boundary drift.
+                    let near_critical = level(&view, ps, cand[0], cand[1]).is_some_and(
+                        |(_, gu, gv, su, sv, grad)| {
+                            let scale =
+                                grad.norm_squared() * su.norm_squared().max(sv.norm_squared());
+                            gu * gu + gv * gv <= 1.0e-6 * scale
+                        },
+                    );
+                    let mut landing = (cand, p);
+                    if near_critical
+                        && let Some(uvt) =
+                            refine_level_critical(&view, ps, cand, &win).filter(|uvt| {
+                                level(&view, ps, uvt[0], uvt[1]).is_some_and(
+                                    |(f, _, _, _, _, grad)| {
+                                        level_ok(f, &grad, tol_point.max(1.0e-9))
+                                    },
+                                )
+                            })
+                        && let Ok(pt) = ps.point(uvt[0], uvt[1])
+                        && (pt - p).norm() <= 1.0e-3 * extent.max(1.0)
+                    {
+                        landing = (uvt, pt);
+                        hit_singular = true;
+                    }
+                    sink.push(landing.1);
+                    uv = landing.0;
                     break;
                 }
+                sink.push(p);
                 uv = cand;
                 rel[0] += du;
                 rel[1] += dv;
