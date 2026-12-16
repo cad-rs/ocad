@@ -466,12 +466,10 @@ fn face_silhouettes(
                     }
                     _ => {}
                 }
-                if let View::Parallel(d) = view {
-                    if let Some(curves) =
-                        revolution_profile_silhouette(eval, region, rev, *d, params, cancel)?
-                    {
-                        return Ok(curves);
-                    }
+                if let Some(curves) =
+                    revolution_profile_silhouette(eval, region, rev, view, params, cancel)?
+                {
+                    return Ok(curves);
                 }
             }
             _ => {}
@@ -1423,6 +1421,26 @@ fn profile_coeff(
     (coeff.c.is_finite() && coeff.a.is_finite() && coeff.b.is_finite()).then_some(coeff)
 }
 
+fn profile_coeff_perspective(
+    eval: &SurfaceEval<'_>,
+    origin: Point3<f64>,
+    axis: Vector3<f64>,
+    eye: Point3<f64>,
+    v: f64,
+) -> Option<ProfileCoeff> {
+    let n0 = eval.normal(0.0, v).ok()?;
+    let p0 = eval.point(0.0, v).ok()?;
+    let w0 = p0 - origin;
+    let e = eye - origin;
+    let n_axis = n0.dot(&axis);
+    let e_axis = e.dot(&axis);
+    let c = n0.dot(&w0) - n_axis * e_axis;
+    let a = -(n0.dot(&e) - n_axis * e_axis);
+    let b = -(axis.cross(&n0)).dot(&e);
+    let coeff = ProfileCoeff { c, a, b };
+    (coeff.c.is_finite() && coeff.a.is_finite() && coeff.b.is_finite()).then_some(coeff)
+}
+
 fn profile_perp_frame(axis: Vector3<f64>) -> (Vector3<f64>, Vector3<f64>) {
     let e1 = perpendicular(axis);
     let e2 = axis.cross(&e1);
@@ -1826,11 +1844,11 @@ fn build_meridian_chain(
     Ok(out)
 }
 
-/// Parallel-view silhouette of a revolution surface from its profile: at
-/// each profile parameter the normal dot view is
-/// `c + a cos u + b sin u`, so its zeros are two explicit branches over the
-/// profile parameter. Follows the reference revolution silhouette solver:
-/// sample the profile, add the critical profile parameters where the normal
+/// Silhouette of a revolution surface from its profile: at each profile
+/// parameter the normal dot sight is `c + a cos u + b sin u` (parallel or
+/// perspective), so its zeros are two explicit branches over the profile
+/// parameter. Follows the reference revolution silhouette solver: sample the
+/// profile, add the critical profile parameters where the normal
 /// axis/radial components vanish (narrow intervals near axis-aligned views),
 /// bisect the branch ends where `|c| = amplitude`, and refine each branch's
 /// chords to the tolerance.
@@ -1839,7 +1857,7 @@ fn revolution_profile_silhouette(
     eval: &SurfaceEval<'_>,
     region: &FaceRegion,
     rev: &ocad_brep::RevolutionSurface,
-    d: Vector3<f64>,
+    view: &View,
     params: &SilhouetteParams,
     cancel: &CancelToken,
 ) -> Result<Option<Vec<UvCurve>>, TessError> {
@@ -1851,13 +1869,6 @@ fn revolution_profile_silhouette(
     }
     let origin = rev.origin;
     let axis = rev.dir;
-    let d_norm = d.norm();
-    if d_norm <= 1e-12 {
-        return Ok(None);
-    }
-    let d = d / d_norm;
-    let da = d.dot(&axis);
-    let dn = (d - axis * da).norm();
     const PROFILE_SAMPLES: usize = 720;
     let span_v = hi.y - lo.y;
     let base_vs: Vec<f64> = (0..=PROFILE_SAMPLES)
@@ -1865,103 +1876,197 @@ fn revolution_profile_silhouette(
         .collect();
     let base_normals: Vec<Option<Vector3<f64>>> =
         base_vs.iter().map(|&v| eval.normal(0.0, v).ok()).collect();
-    if dn <= 1e-12 {
-        let values: Vec<Option<f64>> = base_normals
-            .iter()
-            .map(|normal| normal.map(|n| n.dot(&axis)))
-            .collect();
-        let finite: Vec<f64> = values.iter().flatten().copied().collect();
-        if finite.is_empty() {
-            return Ok(None);
-        }
-        if finite.iter().all(|v| v.abs() <= 1e-12) {
-            return Ok(Some(region_boundary_curves(region)));
-        }
-        let roots = profile_scalar_roots(&base_vs, &values, |v| {
-            eval.normal(0.0, v).ok().map(|n| n.dot(&axis))
-        });
-        let mut out = Vec::new();
-        for v0 in roots {
-            out.extend(profile_latitude_circle(
-                eval,
-                region,
-                origin,
-                axis,
-                v0,
-                params.tolerance,
-                cancel,
-            )?);
-        }
-        return Ok(Some(out));
-    }
-    if da.abs() <= 1e-12 {
-        let Some(e_profile) = revolution_profile_meridian(rev, lo.y, hi.y) else {
-            return Ok(None);
-        };
-        let dh_at = |v: f64| {
-            rev.basis
-                .derivative(v)
-                .ok()
-                .map(|tangent| tangent.dot(&axis))
-        };
-        let dh_values: Vec<Option<f64>> = base_vs.iter().map(|&v| dh_at(v)).collect();
-        let finite: Vec<f64> = dh_values.iter().flatten().copied().collect();
-        if finite.is_empty() {
-            return Ok(None);
-        }
-        if finite.iter().all(|value| value.abs() <= 1e-12) {
-            return Ok(Some(region_boundary_curves(region)));
-        }
-        let dh_roots = profile_scalar_roots(&base_vs, &dh_values, dh_at);
-        let mut out = Vec::new();
-        for v0 in dh_roots {
-            out.extend(profile_latitude_circle(
-                eval,
-                region,
-                origin,
-                axis,
-                v0,
-                params.tolerance,
-                cancel,
-            )?);
-        }
-        let a = e_profile.dot(&d);
-        let b = axis.cross(&e_profile).dot(&d);
-        if a.hypot(b) > 1e-14 {
-            let phi = deterministic::atan2(b, a);
-            let period = eval.periods().0.unwrap_or(TAU);
-            let closed_profile = eval
-                .periods()
-                .1
-                .is_some_and(|p| p > 0.0 && (span_v - p).abs() <= 1e-6 * p);
-            for offset in [-0.5 * PI, 0.5 * PI] {
-                let root = phi + offset;
-                let k0 = ((lo.x - root) / period).floor() as i64;
-                let k1 = ((hi.x - root) / period).ceil() as i64;
-                for k in k0..=k1 {
-                    cancel.check()?;
-                    let u = root + k as f64 * period;
-                    if u < lo.x - 1e-9 || u > hi.x + 1e-9 {
-                        continue;
-                    }
-                    let uv = build_meridian_chain(eval, u, lo.y, hi.y, params.tolerance, cancel)?;
-                    if uv.len() < 2 {
-                        continue;
-                    }
-                    let closed = closed_profile && profile_chain_closed(eval, &uv);
-                    out.extend(clip_uv_chain(region, &uv, closed, cancel)?);
-                }
+    let period = eval.periods().0.unwrap_or(TAU);
+    let closed_profile = eval
+        .periods()
+        .1
+        .is_some_and(|p| p > 0.0 && (span_v - p).abs() <= 1e-6 * p);
+    match *view {
+        View::Parallel(d) => {
+            let d_norm = d.norm();
+            if d_norm <= 1e-12 {
+                return Ok(None);
             }
+            let d = d / d_norm;
+            let da = d.dot(&axis);
+            let dn = (d - axis * da).norm();
+            if dn <= 1e-12 {
+                let values: Vec<Option<f64>> = base_normals
+                    .iter()
+                    .map(|normal| normal.map(|n| n.dot(&axis)))
+                    .collect();
+                let finite: Vec<f64> = values.iter().flatten().copied().collect();
+                if finite.is_empty() {
+                    return Ok(None);
+                }
+                if finite.iter().all(|v| v.abs() <= 1e-12) {
+                    return Ok(Some(region_boundary_curves(region)));
+                }
+                let roots = profile_scalar_roots(&base_vs, &values, |v| {
+                    eval.normal(0.0, v).ok().map(|n| n.dot(&axis))
+                });
+                let mut out = Vec::new();
+                for v0 in roots {
+                    out.extend(profile_latitude_circle(
+                        eval,
+                        region,
+                        origin,
+                        axis,
+                        v0,
+                        params.tolerance,
+                        cancel,
+                    )?);
+                }
+                return Ok(Some(out));
+            }
+            if da.abs() <= 1e-12 {
+                let Some(e_profile) = revolution_profile_meridian(rev, lo.y, hi.y) else {
+                    return Ok(None);
+                };
+                let dh_at = |v: f64| {
+                    rev.basis
+                        .derivative(v)
+                        .ok()
+                        .map(|tangent| tangent.dot(&axis))
+                };
+                let dh_values: Vec<Option<f64>> = base_vs.iter().map(|&v| dh_at(v)).collect();
+                let finite: Vec<f64> = dh_values.iter().flatten().copied().collect();
+                if finite.is_empty() {
+                    return Ok(None);
+                }
+                if finite.iter().all(|value| value.abs() <= 1e-12) {
+                    return Ok(Some(region_boundary_curves(region)));
+                }
+                let dh_roots = profile_scalar_roots(&base_vs, &dh_values, dh_at);
+                let mut out = Vec::new();
+                for v0 in dh_roots {
+                    out.extend(profile_latitude_circle(
+                        eval,
+                        region,
+                        origin,
+                        axis,
+                        v0,
+                        params.tolerance,
+                        cancel,
+                    )?);
+                }
+                let a = e_profile.dot(&d);
+                let b = axis.cross(&e_profile).dot(&d);
+                if a.hypot(b) > 1e-14 {
+                    let phi = deterministic::atan2(b, a);
+                    for offset in [-0.5 * PI, 0.5 * PI] {
+                        let root = phi + offset;
+                        let k0 = ((lo.x - root) / period).floor() as i64;
+                        let k1 = ((hi.x - root) / period).ceil() as i64;
+                        for k in k0..=k1 {
+                            cancel.check()?;
+                            let u = root + k as f64 * period;
+                            if u < lo.x - 1e-9 || u > hi.x + 1e-9 {
+                                continue;
+                            }
+                            let uv = build_meridian_chain(
+                                eval,
+                                u,
+                                lo.y,
+                                hi.y,
+                                params.tolerance,
+                                cancel,
+                            )?;
+                            if uv.len() < 2 {
+                                continue;
+                            }
+                            let closed = closed_profile && profile_chain_closed(eval, &uv);
+                            out.extend(clip_uv_chain(region, &uv, closed, cancel)?);
+                        }
+                    }
+                }
+                return Ok(Some(out));
+            }
+            let coeff_at = |v: f64| profile_coeff(eval, &axis, &d, v);
+            Ok(Some(profile_generic_curves(
+                eval,
+                region,
+                axis,
+                span_v,
+                &base_vs,
+                &base_normals,
+                &coeff_at,
+                period,
+                closed_profile,
+                params,
+                cancel,
+            )?))
         }
-        return Ok(Some(out));
+        View::Perspective(eye) => {
+            let e = eye - origin;
+            let radial = e - axis * e.dot(&axis);
+            if radial.norm() <= 1e-9 * (1.0 + e.norm()) {
+                let coeff_at = |v: f64| profile_coeff_perspective(eval, origin, axis, eye, v);
+                let values: Vec<Option<f64>> = base_vs
+                    .iter()
+                    .map(|&v| coeff_at(v).map(|co| co.c))
+                    .collect();
+                let finite: Vec<f64> = values.iter().flatten().copied().collect();
+                if finite.is_empty() {
+                    return Ok(None);
+                }
+                if finite.iter().all(|value| value.abs() <= 1e-12) {
+                    return Ok(Some(region_boundary_curves(region)));
+                }
+                let roots = profile_scalar_roots(&base_vs, &values, |v| coeff_at(v).map(|co| co.c));
+                let mut out = Vec::new();
+                for v0 in roots {
+                    out.extend(profile_latitude_circle(
+                        eval,
+                        region,
+                        origin,
+                        axis,
+                        v0,
+                        params.tolerance,
+                        cancel,
+                    )?);
+                }
+                return Ok(Some(out));
+            }
+            let coeff_at = |v: f64| profile_coeff_perspective(eval, origin, axis, eye, v);
+            Ok(Some(profile_generic_curves(
+                eval,
+                region,
+                axis,
+                span_v,
+                &base_vs,
+                &base_normals,
+                &coeff_at,
+                period,
+                closed_profile,
+                params,
+                cancel,
+            )?))
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn profile_generic_curves(
+    eval: &SurfaceEval<'_>,
+    region: &FaceRegion,
+    axis: Vector3<f64>,
+    span_v: f64,
+    base_vs: &[f64],
+    base_normals: &[Option<Vector3<f64>>],
+    coeff_at: &dyn Fn(f64) -> Option<ProfileCoeff>,
+    period: f64,
+    closed_profile: bool,
+    params: &SilhouetteParams,
+    cancel: &CancelToken,
+) -> Result<Vec<UvCurve>, TessError> {
     let (e1, e2) = profile_perp_frame(axis);
-    let mut ss = base_vs.clone();
+    let mut ss = base_vs.to_vec();
     let axis_values: Vec<Option<f64>> = base_normals
         .iter()
         .map(|normal| normal.map(|n| n.dot(&axis)))
         .collect();
-    ss.extend(profile_scalar_roots(&base_vs, &axis_values, |v| {
+    ss.extend(profile_scalar_roots(base_vs, &axis_values, |v| {
         eval.normal(0.0, v).ok().map(|n| n.dot(&axis))
     }));
     for e in [e1, e2] {
@@ -1969,19 +2074,13 @@ fn revolution_profile_silhouette(
             .iter()
             .map(|normal| normal.map(|n| n.dot(&e)))
             .collect();
-        ss.extend(profile_scalar_roots(&base_vs, &values, move |v| {
+        ss.extend(profile_scalar_roots(base_vs, &values, move |v| {
             eval.normal(0.0, v).ok().map(|n| n.dot(&e))
         }));
     }
     ss.sort_by(f64::total_cmp);
     ss.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * span_v.max(1e-300));
-    let coeff_at = |v: f64| profile_coeff(eval, &axis, &d, v);
     let inside_at = |v: f64| coeff_at(v).is_some_and(|co| co.inside());
-    let period = eval.periods().0.unwrap_or(TAU);
-    let closed_profile = eval
-        .periods()
-        .1
-        .is_some_and(|p| p > 0.0 && (span_v - p).abs() <= 1e-6 * p);
     let mut curves = Vec::new();
     for sign in [1.0_f64, -1.0_f64] {
         let mut runs: Vec<Vec<f64>> = Vec::new();
@@ -2035,7 +2134,7 @@ fn revolution_profile_silhouette(
             cancel.check()?;
             let mut uv = build_profile_run(
                 eval,
-                &coeff_at,
+                coeff_at,
                 sign,
                 period,
                 params.tolerance,
@@ -2050,7 +2149,7 @@ fn revolution_profile_silhouette(
             curves.extend(clip_uv_chain(region, &uv, closed, cancel)?);
         }
     }
-    Ok(Some(curves))
+    Ok(curves)
 }
 
 enum Traced {
@@ -2994,6 +3093,20 @@ mod tests {
                 );
             }
         }
+        let eye = Point3::new(3.0, -2.0, 1.5);
+        for v in [-1.0, 0.0, 0.7, 2.3, 4.1] {
+            let coeff = profile_coeff_perspective(&eval, Point3::origin(), axis, eye, v).unwrap();
+            for u in [-2.0, 0.3, 1.7, 4.0] {
+                let p = eval.point(u, v).unwrap();
+                let expected = eval.normal(u, v).unwrap().dot(&(p - eye));
+                let got =
+                    coeff.c + coeff.a * deterministic::cos(u) + coeff.b * deterministic::sin(u);
+                assert!(
+                    (got - expected).abs() < 1e-9,
+                    "perspective u={u} v={v}: {got} vs {expected}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3024,6 +3137,23 @@ mod tests {
                         n.dot(&direction)
                     );
                 }
+            }
+        }
+        let eye = Point3::new(8.0, 3.0, 2.0);
+        let wide = rectangle_region(-PI - 1.0, PI + 1.0, -PI - 1.0, PI + 1.0);
+        let curves = surfaces_curves(&surface, &wide, View::Perspective(eye), &params);
+        assert!(!curves.is_empty(), "no perspective torus silhouette");
+        for curve in &curves {
+            for (p, n) in curve {
+                let rho = p.x.hypot(p.y);
+                let off = ((rho - 5.0).powi(2) + p.z * p.z).sqrt() - 1.0;
+                assert!(off.abs() < 2e-4, "off torus: {p:?} off={off}");
+                let n = n.expect("torus normal");
+                assert!(
+                    n.dot(&(p - eye)).abs() < 2e-4,
+                    "not perspective silhouette: {p:?} dot={}",
+                    n.dot(&(p - eye))
+                );
             }
         }
     }
@@ -3072,6 +3202,20 @@ mod tests {
                     "not silhouette: {p:?} dot={}",
                     n.dot(&axis_view)
                 );
+            }
+        }
+        for eye in [Point3::new(6.0, 2.0, 7.0), Point3::new(0.0, 0.0, 10.0)] {
+            let curves = surfaces_curves(&surface, &region, View::Perspective(eye), &params);
+            assert!(!curves.is_empty(), "no perspective spline silhouette");
+            for curve in &curves {
+                for (p, n) in curve {
+                    let n = n.expect("spline revolution normal");
+                    assert!(
+                        n.dot(&(p - eye)).abs() < 1e-4,
+                        "not perspective silhouette: {p:?} dot={}",
+                        n.dot(&(p - eye))
+                    );
+                }
             }
         }
         // Square to the axis the profile's meridians lie edge-on at the two
