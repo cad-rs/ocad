@@ -734,13 +734,6 @@ pub(crate) fn mesh_face(
                 ),
             );
         }
-        // A degenerate boundary edge leaves consecutive samples a hair apart;
-        // the sliver segment it implies would be taken for a pinch crossing
-        // and split a phantom fragment off the chain. The walk's own
-        // consistency scale (the classification tolerance) decides what
-        // counts as the same spot.
-        let same_spot = |a: Vec2, b: Vec2| (a - b).norm() <= 1e-5 * (1.0 + a.norm().max(b.norm()));
-        nodes.dedup_by(|a, b| same_spot(a.uv, b.uv));
         if !closed {
             let drift_u = axis_drift(diff.x, first.x, last.x, u_period);
             let drift_v = axis_drift(diff.y, first.y, last.y, v_period);
@@ -1194,6 +1187,10 @@ fn find_first_crossing(nodes: &[FaceNode]) -> Option<(usize, usize, Vec2)> {
             }
             if segments_cross(a, b, c, d) {
                 let uv = segment_intersection(a, b, c, d).map_or((a + b) * 0.5, |(_, _, p)| p);
+                debug_line(&format!(
+                    "final cross: seg{i} ({:.6},{:.6})->({:.6},{:.6}) seg{j} ({:.6},{:.6})->({:.6},{:.6})",
+                    a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y
+                ));
                 return Some((i, j, uv));
             }
         }
@@ -1308,6 +1305,10 @@ pub(crate) fn uncross_loop(
                     continue;
                 }
                 if segments_cross(a, b, c, d) {
+                    debug_line(&format!(
+                        "round cross: seg{i} ({:.6},{:.6})->({:.6},{:.6}) seg{j} ({:.6},{:.6})->({:.6},{:.6})",
+                        a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y
+                    ));
                     any_cross = true;
                     split[i] = true;
                     split[j] = true;
@@ -1366,11 +1367,50 @@ pub(crate) fn uncross_loop(
         }
         *nodes = out;
     }
-    if let Some((i, j, uv)) = find_first_crossing(nodes) {
+    loop {
+        let Some((i, j, uv)) = find_first_crossing(nodes) else {
+            return Ok(UncrossOutcome::Clean(std::mem::take(nodes)));
+        };
+        let n = nodes.len();
+        let (lo, hi) = uv_bbox(nodes);
+        let span = ((hi.x - lo.x) * (hi.y - lo.y)).abs();
+        let side_area = |from: usize, to: usize| -> f64 {
+            let mut chain: Vec<FaceNode> = Vec::new();
+            let mut k = from;
+            loop {
+                chain.push(nodes[k].clone());
+                if k == to {
+                    break;
+                }
+                k = (k + 1) % n;
+            }
+            polygon_signed_area(&chain).abs()
+        };
+        let fwd = side_area(i, j);
+        let bwd = side_area(j, i);
+        let sliver = |area: f64| area <= 1e-7 * span;
+        debug_line(&format!(
+            "cross {i}->{j}: fwd={fwd:.3e} bwd={bwd:.3e} span={span:.3e}"
+        ));
+        if sliver(fwd) || sliver(bwd) {
+            // A crossing bounding a zero-area lobe is a trim corner whose
+            // two edges slip past each other by a hair: splitting it emits
+            // the lobe as a phantom fragment and leaves the main loop
+            // pinched, where the containment flood then leaks. Weld the
+            // lobe's nodes onto the crossing point and rescan.
+            let (from, to) = if sliver(fwd) { (i, j) } else { (j, i) };
+            let mut k = from;
+            loop {
+                k = (k + 1) % n;
+                nodes[k].uv = uv;
+                if k == to {
+                    break;
+                }
+            }
+            continue;
+        }
         let (a, b) = split_crossed_loop(nodes, i, j, uv, eval, pool)?;
-        Ok(UncrossOutcome::Split(a, b))
-    } else {
-        Ok(UncrossOutcome::Clean(std::mem::take(nodes)))
+        return Ok(UncrossOutcome::Split(a, b));
     }
 }
 

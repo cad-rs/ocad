@@ -1658,10 +1658,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
         assert_eq!(bodies.len(), 3);
         assert_eq!(
-            bodies
-                .iter()
-                .map(|b| b.topo().len_faces())
-                .sum::<usize>(),
+            bodies.iter().map(|b| b.topo().len_faces()).sum::<usize>(),
             3
         );
     }
