@@ -4,29 +4,57 @@
 //! are sampled once into polylines that every incident face shares; faces
 //! triangulate their boundary samples and refine the interior in the
 //! surface's parameter domain until every triangle lies within the limits
-//! (docs/requirements.md 4.7, T-01..T-06; docs/tech-selection.md TS-23).
+//! (docs/requirements.md 4.7, T-01..T-09; docs/tech-selection.md TS-23).
+//! Prototype caching, LOD selection, batched/cancellable runs and chunked
+//! flat buffers cover the assembly-facing side of the same contract;
+//! `EdgeSampler` and `PreparedTessellation` expose independent edge/face work
+//! items for caller-driven parallelism, and `silhouette_lines` extracts
+//! view-dependent face outlines. Edge sampling also refines straight or
+//! smooth chords against every incident curved face so boundary triangles
+//! follow the surface.
 //!
 //! All trigonometry goes through `ocad_math::deterministic`, so identical
 //! input and parameters produce byte-identical output on every target.
 //!
 //! See docs/requirements.md for the responsibilities of this crate.
 
+mod batch;
+mod buffers;
+mod cache;
+mod cancel;
 mod cdt;
 mod edge;
+mod edge_sampler;
 mod face;
+mod lod;
 mod mapping;
 mod predicates;
+mod prepared;
 mod sag;
+mod silhouette;
 mod uncross;
 
 use std::collections::BTreeMap;
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::Body;
-use ocad_topo::{EdgeId, FaceId, VertexId};
+use ocad_topo::{EdgeId, FaceId, Sense, VertexId};
 
 use crate::face::{EdgeSamples, UvCache};
 use crate::mapping::SurfaceEval;
+use crate::predicates::Vec2;
+
+pub use batch::{TessellationBatch, TessellationRequest, TessellationResult};
+pub use buffers::{
+    ChunkFace, ChunkPolyline, ChunkedMesh, MeshChunk, chunk_mesh, tessellate_body_chunks,
+    tessellate_body_chunks_cancellable,
+};
+pub use cache::{CacheStats, PrototypeId, TessellationCache};
+pub use cancel::CancelToken;
+pub use edge_sampler::EdgeSampler;
+pub use lod::{LodSelector, TessellationPlan};
+pub use prepared::{FaceTaskOutput, PreparedTessellation, sample_edge_parameters};
+pub use silhouette::{SilhouetteCurve, SilhouetteParams, SilhouetteView, silhouette_lines};
 
 /// Tessellation limits.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -52,9 +80,15 @@ impl TessellationParams {
 /// Tessellation failures, all typed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum TessError {
-    /// A deflection limit is not finite and positive.
-    #[error("invalid tessellation deflection: {0}")]
+    /// A tessellation parameter is invalid or not finite and positive.
+    #[error("invalid tessellation parameter: {0}")]
     InvalidParameter(&'static str),
+    /// A requested precision level does not exist in the plan.
+    #[error("precision level is out of range")]
+    InvalidLevel,
+    /// The face outputs do not match the body's faces in count or order.
+    #[error("face task outputs do not match the body's faces")]
+    InvalidTaskOutputs,
     /// A referenced topology/geometry entity is missing.
     #[error("entity has no bound geometry")]
     Missing,
@@ -78,6 +112,9 @@ pub enum TessError {
     /// Refinement exceeded its deterministic work limit.
     #[error("tessellation refinement limit reached")]
     RefinementLimit,
+    /// The caller cancelled the run through its [`CancelToken`].
+    #[error("tessellation canceled")]
+    Canceled,
 }
 
 /// Global vertex positions of the B-rep mesh.
@@ -160,7 +197,7 @@ pub struct BodyMesh {
     pub errors: Vec<FaceFailure>,
 }
 
-fn to_array(p: Point3<f64>) -> [f64; 3] {
+pub(crate) fn to_array(p: Point3<f64>) -> [f64; 3] {
     [p.x, p.y, p.z]
 }
 
@@ -179,7 +216,7 @@ impl BodyMesh {
     }
 }
 
-fn validate(params: &TessellationParams) -> Result<(), TessError> {
+pub(crate) fn validate(params: &TessellationParams) -> Result<(), TessError> {
     if !params.linear_deflection.is_finite() || params.linear_deflection <= 0.0 {
         return Err(TessError::InvalidParameter("linear deflection"));
     }
@@ -268,10 +305,43 @@ pub(crate) struct Sampling {
 }
 
 impl Sampling {
-    fn new(body: &Body, params: &TessellationParams) -> Result<Self, TessError> {
+    pub(crate) fn new(
+        body: &Body,
+        params: &TessellationParams,
+        cancel: &CancelToken,
+    ) -> Result<Self, TessError> {
+        cancel.check()?;
+        let sampler = crate::edge_sampler::EdgeSampler::new(body, params)?;
+        let parameters = sampler.sample_all(cancel)?;
+        Self::from_parameters(body, parameters, cancel)
+    }
+
+    pub(crate) fn from_parameters(
+        body: &Body,
+        parameters: Vec<Vec<f64>>,
+        cancel: &CancelToken,
+    ) -> Result<Self, TessError> {
+        cancel.check()?;
         let vertex_count = body.topo().len_vertices();
         let edge_count = body.topo().len_edges();
         let face_count = body.topo().len_faces();
+        if parameters.len() != edge_count {
+            return Err(TessError::InvalidParameter("edge parameter table"));
+        }
+        for (i, ts) in parameters.iter().enumerate() {
+            let geometry = body
+                .edge(EdgeId(i as u32))
+                .map_err(|_| TessError::Missing)?;
+            if geometry.degenerated {
+                continue;
+            }
+            if ts.len() < 2
+                || !ts.iter().all(|t| t.is_finite())
+                || ts.windows(2).any(|w| w[0] > w[1])
+            {
+                return Err(TessError::InvalidParameter("edge parameter table"));
+            }
+        }
         let mut pool = VertexPool::new();
         let mut vertex_gids = Vec::with_capacity(vertex_count);
         for i in 0..vertex_count {
@@ -291,21 +361,6 @@ impl Sampling {
                 }
             }
         }
-        let mut parameters = Vec::with_capacity(edge_count);
-        for i in 0..edge_count {
-            let geometry = body
-                .edge(EdgeId(i as u32))
-                .map_err(|_| TessError::Missing)?;
-            if geometry.degenerated {
-                parameters.push(Vec::new());
-            } else {
-                parameters.push(edge::sample_parameters(
-                    &geometry.curve,
-                    geometry.range,
-                    params,
-                )?);
-            }
-        }
         let mut sampling = Self {
             parameters,
             samples: Vec::with_capacity(edge_count),
@@ -315,14 +370,16 @@ impl Sampling {
             uv_cache: UvCache::default(),
         };
         for i in 0..edge_count {
-            sampling.build_edge(body, i)?;
+            cancel.check()?;
+            sampling.build_edge(body, i, cancel)?;
         }
         Ok(sampling)
     }
 
     /// Rebuilds edge `i`'s samples from the parameter table, keeping the
     /// global vertex of every sample the table already had.
-    fn build_edge(&mut self, body: &Body, i: usize) -> Result<(), TessError> {
+    fn build_edge(&mut self, body: &Body, i: usize, cancel: &CancelToken) -> Result<(), TessError> {
+        cancel.check()?;
         let edge_id = EdgeId(i as u32);
         let geometry = body.edge(edge_id).map_err(|_| TessError::Missing)?;
         let start_v = body.topo().edge_start(edge_id).ok_or(TessError::Missing)?;
@@ -403,6 +460,7 @@ impl Sampling {
         &mut self,
         body: &Body,
         insertions: &[(usize, f64)],
+        cancel: &CancelToken,
     ) -> Result<bool, TessError> {
         let mut by_edge: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
         for (edge, t) in insertions {
@@ -432,15 +490,16 @@ impl Sampling {
         }
         let added = !touched.is_empty();
         for edge in touched {
-            self.build_edge(body, edge)?;
+            self.build_edge(body, edge, cancel)?;
         }
         Ok(added)
     }
 
     /// The edge polylines of the final mesh.
-    fn polylines(&self, body: &Body) -> Result<Vec<EdgePolyline>, TessError> {
+    fn polylines(&self, body: &Body, cancel: &CancelToken) -> Result<Vec<EdgePolyline>, TessError> {
         let mut edges = Vec::with_capacity(self.samples.len());
         for (i, samples) in self.samples.iter().enumerate() {
+            cancel.check()?;
             let edge_id = EdgeId(i as u32);
             let points = samples
                 .gids
@@ -464,6 +523,98 @@ impl Sampling {
     }
 }
 
+/// Drops the interior samples of an imported edge with a local tolerance
+/// that one of its faces sees at the same parameter-plane point as a
+/// neighbour sample: the edge misses that face by up to its tolerance, and
+/// where it runs past a pole a stretch of it projects to one point. Both
+/// faces then share every chord, and the repeated image cannot tear a
+/// boundary. The endpoints always stay.
+fn drop_unresolved_samples(
+    body: &Body,
+    sampling: &mut Sampling,
+    params: &TessellationParams,
+    cancel: &CancelToken,
+) -> Result<(), TessError> {
+    let edge_count = body.topo().len_edges();
+    let face_count = body.topo().len_faces();
+    let mut uses: Vec<Vec<(FaceId, Sense)>> = vec![Vec::new(); edge_count];
+    for fi in 0..face_count {
+        let face = FaceId(fi as u32);
+        for lp in body.topo().face_loops(face).unwrap_or(&[]) {
+            for use_ in &lp.uses {
+                if let Some(list) = uses.get_mut(use_.edge.0 as usize) {
+                    list.push((face, use_.sense));
+                }
+            }
+        }
+    }
+    for (i, uses_for_edge) in uses.iter().enumerate() {
+        cancel.check()?;
+        let edge_id = EdgeId(i as u32);
+        let geometry = body.edge(edge_id).map_err(|_| TessError::Missing)?;
+        if geometry.degenerated || geometry.tolerance <= params.linear_deflection {
+            continue;
+        }
+        let ts = sampling.parameters[i].clone();
+        if ts.len() < 3 {
+            continue;
+        }
+        let mut images: Vec<Vec<Vec2>> = Vec::new();
+        for &(face, sense) in uses_for_edge {
+            let face_geometry = body.face(face).map_err(|_| TessError::Missing)?;
+            let eval = SurfaceEval::new(&face_geometry.surface);
+            let pcurve = body.face_pcurve_for_use(face, edge_id, sense);
+            let mut uvs = Vec::with_capacity(ts.len());
+            for &t in ts.iter() {
+                let uv = match pcurve {
+                    Some(pc) => {
+                        let lo = pc.range.0.min(pc.range.1);
+                        let hi = pc.range.0.max(pc.range.1);
+                        let tt = if hi > lo { t.clamp(lo, hi) } else { t };
+                        let q = pc.curve.point(tt);
+                        (q.x, q.y)
+                    }
+                    None => geometry
+                        .curve
+                        .point(t)
+                        .ok()
+                        .and_then(|p| eval.project(p, None).ok())
+                        .unwrap_or((f64::NAN, f64::NAN)),
+                };
+                uvs.push(Vec2::new(uv.0, uv.1));
+            }
+            images.push(uvs);
+        }
+        let keep = keep_unresolved_samples(&images, &ts);
+        if keep.len() < ts.len() {
+            sampling.parameters[i] = keep.iter().map(|&k| ts[k]).collect();
+            sampling.build_edge(body, i, cancel)?;
+        }
+    }
+    Ok(())
+}
+
+/// The sample indices of a high-tolerance edge to keep: the endpoints, and
+/// every interior sample whose parameter-plane image is not the image of
+/// the sample kept before it or of the end. A NaN image never coincides.
+fn keep_unresolved_samples(images: &[Vec<Vec2>], ts: &[f64]) -> Vec<usize> {
+    let last = ts.len() - 1;
+    let same = |a: usize, z: usize| {
+        images.iter().any(|uvs| {
+            let near = 1e-12 * (1.0 + uvs[a].x.abs() + uvs[a].y.abs());
+            (uvs[a] - uvs[z]).norm() <= near
+        })
+    };
+    let mut kept = vec![0];
+    for k in 1..last {
+        if !same(*kept.last().unwrap_or(&0), k) && !same(k, last) {
+            kept.push(k);
+        }
+    }
+    kept.push(last);
+    kept
+}
+
 /// Tessellates every face and edge of `body`.
 ///
 /// Edges are sampled once into a shared table; boundary crossings in the
@@ -472,76 +623,27 @@ impl Sampling {
 /// are collected in [`BodyMesh::errors`]; the rest of the body is still
 /// meshed. Fatal parameter or topology errors return `Err`.
 pub fn tessellate_body(body: &Body, params: &TessellationParams) -> Result<BodyMesh, TessError> {
-    validate(params)?;
-    let mut sampling = Sampling::new(body, params)?;
-    uncross::refine_shared_samples(body, &mut sampling)?;
-    let face_count = body.topo().len_faces();
-    let mut mesh = BodyMesh {
-        edges: sampling.polylines(body)?,
-        ..BodyMesh::default()
-    };
-    for fi in 0..face_count {
-        let face_id = FaceId(fi as u32);
-        let start = mesh.triangles.len();
-        let outcome = face::mesh_face(
-            body,
-            face_id,
-            &sampling.samples,
-            &mut sampling.pool,
-            params,
-            &mut sampling.uv_cache,
-        );
-        match outcome {
-            Ok(result) => {
-                let geometry = body.face(face_id).map_err(|_| TessError::Missing)?;
-                let eval = if result.transposed {
-                    SurfaceEval::new_transposed(&geometry.surface)
-                } else {
-                    SurfaceEval::new(&geometry.surface)
-                };
-                let sense = geometry.sense;
-                for tri in result.triangles {
-                    let (Some(n0), Some(n1), Some(n2)) = (
-                        result.nodes.get(tri[0] as usize),
-                        result.nodes.get(tri[1] as usize),
-                        result.nodes.get(tri[2] as usize),
-                    ) else {
-                        continue;
-                    };
-                    let geom = (n1.pos - n0.pos).cross(&(n2.pos - n0.pos));
-                    let len = geom.norm();
-                    let geom_n = if len > 1e-30 {
-                        geom / len
-                    } else {
-                        Vector3::new(0.0, 0.0, 1.0)
-                    };
-                    let mut corner = [[0.0f64; 3]; 3];
-                    for (slot, node) in [n0, n1, n2].iter().enumerate() {
-                        let n = match node.normal {
-                            Some(n) => n,
-                            None => eval.normal(node.uv.x, node.uv.y).unwrap_or(geom_n),
-                        };
-                        corner[slot] = to_array(Point3::from(if sense { n } else { -n }));
-                    }
-                    mesh.triangles.push([n0.gid, n1.gid, n2.gid]);
-                    mesh.normals.push(corner);
-                }
-            }
-            Err(reason) => {
-                mesh.errors.push(FaceFailure {
-                    face: face_id,
-                    reason,
-                });
-            }
-        }
-        mesh.faces.push(FaceTriangles {
-            face: face_id,
-            start,
-            count: mesh.triangles.len() - start,
-        });
+    tessellate_body_cancellable(body, params, &CancelToken::never())
+}
+
+/// Tessellates every face and edge of `body` under `cancel`.
+///
+/// Equivalent to [`tessellate_body`] unless `cancel` is cancelled during the
+/// run, in which case the run stops at the next poll with
+/// [`TessError::Canceled`]. No partial mesh is returned.
+pub fn tessellate_body_cancellable(
+    body: &Body,
+    params: &TessellationParams,
+    cancel: &CancelToken,
+) -> Result<BodyMesh, TessError> {
+    let prepared = PreparedTessellation::prepare(body, params, cancel)?;
+    let face_count = prepared.face_count();
+    let mut outputs = Vec::with_capacity(face_count);
+    for face_index in 0..face_count {
+        cancel.check()?;
+        outputs.push(prepared.tessellate_face(face_index, cancel));
     }
-    mesh.vertices = sampling.pool.points.into_iter().map(to_array).collect();
-    Ok(mesh)
+    prepared.finish(outputs)
 }
 
 #[cfg(test)]
@@ -2250,7 +2352,7 @@ mod tests {
         let initial = body
             .edge(top)
             .map(|g| {
-                edge::sample_parameters(&g.curve, g.range, &params)
+                edge::sample_parameters(&g.curve, g.range, &params, &CancelToken::never())
                     .unwrap()
                     .len()
             })
@@ -2306,15 +2408,16 @@ mod tests {
             source: Some((0, t)),
             normal: None,
         };
-        let mut pool = VertexPool::new();
+        let mut pool = face::FacePoints::new(&[]);
         let mut nodes = vec![
             mk(0.0, 0.0, 0.0),
             mk(4.0, 1.0, 0.25),
             mk(4.0, 2.0, 0.5),
             mk(1.0, 0.1, 0.75),
         ];
-        let outcome = face::uncross_loop(&body, &eval, &mut nodes, &mut pool)
-            .expect("a hand-built crossing loop still splits");
+        let outcome =
+            face::uncross_loop(&body, &eval, &mut nodes, &mut pool, &CancelToken::never())
+                .expect("a hand-built crossing loop still splits");
         assert!(matches!(outcome, UncrossOutcome::Split(_, _)));
         // The rounds subdivided the crossing chords before splitting.
         assert!(nodes.len() > 4, "nodes {}", nodes.len());
@@ -2776,5 +2879,1309 @@ mod tests {
             "area {area} exact {exact}"
         );
         assert_stepped_profile(&mesh, face, true);
+    }
+
+    #[test]
+    fn cancellable_tessellation_stops_at_its_next_poll_and_matches_the_plain_run() {
+        let (body, _) = unit_square_face();
+        let params = TessellationParams::new(0.1, 0.5);
+        let plain = tessellate_body(&body, &params).unwrap();
+        let live = CancelToken::new();
+        assert_eq!(
+            tessellate_body_cancellable(&body, &params, &live).unwrap(),
+            plain
+        );
+        let canceled = CancelToken::new();
+        canceled.cancel();
+        assert_eq!(
+            tessellate_body_cancellable(&body, &params, &canceled),
+            Err(TessError::Canceled)
+        );
+        let mid = CancelToken::new();
+        mid.cancel_after(5);
+        assert_eq!(
+            tessellate_body_cancellable(&body, &params, &mid),
+            Err(TessError::Canceled)
+        );
+        let probe = CancelToken::new();
+        assert_eq!(
+            tessellate_body_cancellable(&body, &params, &probe).unwrap(),
+            plain
+        );
+        let polls = probe.poll_count();
+        assert!(polls > 0);
+        for cut in 1..=polls {
+            let token = CancelToken::new();
+            token.cancel_after(cut);
+            assert_eq!(
+                tessellate_body_cancellable(&body, &params, &token),
+                Err(TessError::Canceled),
+                "cancel at poll {cut} of {polls}"
+            );
+        }
+    }
+
+    #[test]
+    fn lod_selector_picks_finest_to_coarsest_with_a_hysteresis_band() {
+        let plan = TessellationPlan::new(
+            PrototypeId::new(7),
+            [
+                TessellationParams::new(0.1, 0.5),
+                TessellationParams::new(0.0125, 0.5),
+                TessellationParams::new(0.5, 0.5),
+                TessellationParams::new(0.0125, 0.5),
+            ],
+        );
+        let deflections: Vec<f64> = plan
+            .levels()
+            .iter()
+            .map(|level| level.linear_deflection)
+            .collect();
+        assert_eq!(deflections, vec![0.0125, 0.1, 0.5]);
+        assert_eq!(plan.prototype(), PrototypeId::new(7));
+        assert_eq!(plan.level(1).map(|p| p.linear_deflection), Some(0.1));
+        assert_eq!(plan.level(3), None);
+        let selector = LodSelector::default();
+        // 0.1 mm at 5 px/mm is 0.5 px: coarsen from the finest with headroom.
+        assert_eq!(selector.select(&plan, 1.0, 5.0, 0), 1);
+        // 0.1 mm at 10 px/mm is exactly 1 px: the dead band keeps level 0.
+        assert_eq!(selector.select(&plan, 1.0, 10.0, 0), 0);
+        assert_eq!(selector.select(&plan, 1.0, 10.0, 1), 1);
+        // 0.5 mm at 1.5 px/mm is 0.75 px, inside the coarsening band.
+        assert_eq!(selector.select(&plan, 1.0, 1.5, 0), 2);
+        // Refining back needs the current error to clear the dead band.
+        assert_eq!(selector.select(&plan, 1.0, 20.0, 1), 0);
+        assert_eq!(selector.select(&plan, 1.0, 10.0, 1), 1);
+        // An instance scale multiplies the projected error.
+        assert_eq!(selector.select(&plan, 2.0, 5.0, 0), 0);
+        assert_eq!(selector.select(&plan, 1.0, 0.0, 2), 0);
+        let empty = TessellationPlan::new(PrototypeId::new(8), []);
+        assert!(empty.is_empty());
+        assert_eq!(selector.select(&empty, 1.0, 1.0, 0), 0);
+    }
+
+    #[test]
+    fn cache_shares_prototypes_across_instances_and_separates_precision_levels() {
+        let (body, _) = unit_square_face();
+        let plan = TessellationPlan::new(
+            PrototypeId::new(1),
+            [
+                TessellationParams::new(0.01, 0.5),
+                TessellationParams::new(0.2, 0.5),
+            ],
+        );
+        let mut cache = TessellationCache::new();
+        assert!(cache.is_empty());
+        let cancel = CancelToken::new();
+        let fine = cache.mesh_at_level(&plan, 0, &body, &cancel).unwrap();
+        let fine_again = cache.mesh_at_level(&plan, 0, &body, &cancel).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&fine, &fine_again));
+        assert_eq!(
+            cache.stats(),
+            CacheStats {
+                hits: 1,
+                misses: 1,
+                evictions: 0
+            }
+        );
+        assert!(cache.contains(plan.prototype(), plan.level(0).unwrap()));
+        let coarse = cache.mesh_at_level(&plan, 1, &body, &cancel).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&fine, &coarse));
+        assert_eq!(
+            cache.stats(),
+            CacheStats {
+                hits: 1,
+                misses: 2,
+                evictions: 0
+            }
+        );
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache.mesh_at_level(&plan, 2, &body, &cancel).unwrap_err(),
+            TessError::InvalidLevel
+        );
+        let looked_up = cache.get(plan.prototype(), plan.level(0).unwrap()).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&looked_up, &fine));
+        assert_eq!(
+            cache.stats(),
+            CacheStats {
+                hits: 2,
+                misses: 2,
+                evictions: 0
+            }
+        );
+        assert!(
+            cache
+                .get(PrototypeId::new(9), plan.level(0).unwrap())
+                .is_none()
+        );
+        assert_eq!(cache.remove_prototype(PrototypeId::new(1)), 2);
+        assert!(cache.is_empty());
+        let bad = TessellationParams::new(0.0, 0.5);
+        assert_eq!(
+            cache
+                .mesh(PrototypeId::new(2), &body, &bad, &cancel)
+                .unwrap_err(),
+            TessError::InvalidParameter("linear deflection")
+        );
+        let rebuilt = cache.mesh_at_level(&plan, 0, &body, &cancel).unwrap();
+        assert_eq!(cache.stats().misses, 3);
+        assert_eq!(cache.clear(), 1);
+        let rebuilt_again = cache.mesh_at_level(&plan, 0, &body, &cancel).unwrap();
+        assert_eq!(cache.stats().misses, 4);
+        assert!(!std::sync::Arc::ptr_eq(&rebuilt, &rebuilt_again));
+        assert_eq!(*rebuilt, *rebuilt_again);
+        let stored = cache
+            .insert(
+                PrototypeId::new(3),
+                &TessellationParams::new(0.2, 0.5),
+                std::sync::Arc::clone(&rebuilt_again),
+            )
+            .unwrap();
+        assert!(stored.is_none());
+        assert_eq!(
+            cache.remove(PrototypeId::new(3), &plan.level(1).copied().unwrap()),
+            Some(rebuilt_again)
+        );
+    }
+
+    #[test]
+    fn a_batch_processes_requests_in_bounded_slices_and_shares_the_cache() {
+        let (body, _) = unit_square_face();
+        let fine = TessellationParams::new(0.05, 0.5);
+        let coarse = TessellationParams::new(0.25, 0.5);
+        let mut cache = TessellationCache::new();
+        let requests = [
+            TessellationRequest {
+                prototype: PrototypeId::new(1),
+                body: &body,
+                params: fine,
+            },
+            TessellationRequest {
+                prototype: PrototypeId::new(1),
+                body: &body,
+                params: fine,
+            },
+            TessellationRequest {
+                prototype: PrototypeId::new(1),
+                body: &body,
+                params: coarse,
+            },
+            TessellationRequest {
+                prototype: PrototypeId::new(2),
+                body: &body,
+                params: fine,
+            },
+        ];
+        let mut batch = TessellationBatch::new(requests);
+        assert_eq!(batch.remaining(), 4);
+        let cancel = CancelToken::new();
+        let first = batch.step(&mut cache, 2, &cancel).unwrap();
+        assert_eq!(first.len(), 2);
+        assert!(std::sync::Arc::ptr_eq(&first[0].mesh, &first[1].mesh));
+        assert_eq!(batch.remaining(), 2);
+        assert_eq!(
+            cache.stats(),
+            CacheStats {
+                hits: 1,
+                misses: 1,
+                evictions: 0
+            }
+        );
+        let stop = CancelToken::new();
+        stop.cancel();
+        assert!(matches!(
+            batch.step(&mut cache, 1, &stop),
+            Err(TessError::Canceled)
+        ));
+        assert_eq!(batch.remaining(), 2);
+        let rest = batch.step(&mut cache, 10, &cancel).unwrap();
+        assert_eq!(rest.len(), 2);
+        assert!(batch.is_empty());
+        assert_eq!(
+            cache.stats(),
+            CacheStats {
+                hits: 1,
+                misses: 3,
+                evictions: 0
+            }
+        );
+
+        let bad = TessellationParams::new(-1.0, 0.5);
+        let mut failing = TessellationBatch::new([
+            TessellationRequest {
+                prototype: PrototypeId::new(4),
+                body: &body,
+                params: bad,
+            },
+            TessellationRequest {
+                prototype: PrototypeId::new(5),
+                body: &body,
+                params: fine,
+            },
+        ]);
+        assert_eq!(
+            failing.step(&mut cache, 2, &cancel).unwrap_err(),
+            TessError::InvalidParameter("linear deflection")
+        );
+        assert_eq!(failing.remaining(), 1);
+        assert_eq!(failing.step(&mut cache, 2, &cancel).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn chunked_mesh_keeps_flat_buffers_and_local_indices_bounded() {
+        let (body, face) = unit_square_face();
+        let params = TessellationParams::new(0.1, 0.5);
+        let mesh = tessellate_body(&body, &params).unwrap();
+        let chunked = tessellate_body_chunks(&body, &params, 1).unwrap();
+        assert!(chunked.errors.is_empty());
+        assert_eq!(chunked.max_triangles, 1);
+        assert_eq!(chunked.chunks.len(), 2);
+        assert_eq!(chunked.triangle_count(), mesh.triangles.len());
+        assert!(!chunked.is_empty());
+        let mut edges = Vec::new();
+        let mut area = 0.0;
+        for chunk in &chunked.chunks {
+            assert_eq!(chunk.triangle_count(), 1);
+            assert_eq!(chunk.positions.len(), chunk.vertex_count() * 3);
+            assert_eq!(chunk.indices.len(), chunk.triangle_count() * 3);
+            assert_eq!(chunk.normals.len(), chunk.triangle_count() * 9);
+            assert!(
+                chunk
+                    .indices
+                    .iter()
+                    .all(|&i| (i as usize) < chunk.vertex_count())
+            );
+            assert_eq!(chunk.faces.len(), 1);
+            assert_eq!(chunk.faces[0].face, face);
+            assert_eq!(chunk.faces[0].start, 0);
+            assert_eq!(chunk.faces[0].count, 1);
+            let point = |index: u32| -> Point3<f64> {
+                let at = index as usize * 3;
+                Point3::new(
+                    chunk.positions[at],
+                    chunk.positions[at + 1],
+                    chunk.positions[at + 2],
+                )
+            };
+            let a = point(chunk.indices[0]);
+            let b = point(chunk.indices[1]);
+            let c = point(chunk.indices[2]);
+            area += 0.5 * (b - a).cross(&(c - a)).norm();
+            for polyline in &chunk.polylines {
+                assert!(polyline.start + polyline.count <= chunk.polyline_points.len() / 3);
+                edges.push(polyline.edge);
+            }
+        }
+        assert!((area - 4.0).abs() < 1e-9, "area {area}");
+        assert_eq!(edges.len(), mesh.edges.len());
+        assert_eq!(
+            edges,
+            vec![
+                ocad_topo::EdgeId(0),
+                ocad_topo::EdgeId(1),
+                ocad_topo::EdgeId(2),
+                ocad_topo::EdgeId(3)
+            ]
+        );
+        let polyline_points: usize = mesh.edges.iter().map(|e| e.points.len()).sum();
+        let chunk_points: usize = chunked
+            .chunks
+            .iter()
+            .map(|chunk| chunk.polyline_points.len() / 3)
+            .sum();
+        assert_eq!(chunk_points, polyline_points);
+        for chunk in &chunked.chunks {
+            for polyline in &chunk.polylines {
+                let edge = mesh
+                    .edges
+                    .iter()
+                    .find(|edge| edge.edge == polyline.edge)
+                    .unwrap();
+                assert_eq!(polyline.count, edge.points.len());
+                assert_eq!(polyline.class, edge.class);
+                let points = &chunk.polyline_points[polyline.start * 3..];
+                for (index, expected) in edge.points.iter().enumerate() {
+                    let at = index * 3;
+                    assert_eq!(&points[at..at + 3], expected);
+                }
+            }
+        }
+        assert_eq!(chunked, tessellate_body_chunks(&body, &params, 1).unwrap());
+
+        let single = chunk_mesh(&body, &mesh, 1024).unwrap();
+        assert_eq!(single.chunks.len(), 1);
+        let chunk = &single.chunks[0];
+        assert_eq!(chunk.triangle_count(), mesh.triangles.len());
+        assert_eq!(chunk.faces.len(), 1);
+        assert_eq!(chunk.faces[0].count, mesh.triangles.len());
+        assert_eq!(chunk.polyline_points.len(), polyline_points * 3);
+        assert_eq!(chunk.polylines.len(), mesh.edges.len());
+        let flat_normals: Vec<f64> = mesh.normals.iter().flatten().flatten().copied().collect();
+        assert_eq!(chunk.normals, flat_normals);
+        assert!(matches!(
+            chunk_mesh(&body, &mesh, 0),
+            Err(TessError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            tessellate_body_chunks(&body, &params, 0),
+            Err(TessError::InvalidParameter(_))
+        ));
+    }
+
+    #[test]
+    fn chunked_mesh_assigns_each_shared_edge_to_one_chunk() {
+        let mut b = BodyBuilder::new();
+        let v0 = b.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(2.0, 0.0, 0.0));
+        let v2 = b.add_vertex(Point3::new(2.0, 2.0, 0.0));
+        let v3 = b.add_vertex(Point3::new(0.0, 2.0, 0.0));
+        let v4 = b.add_vertex(Point3::new(2.0, 0.0, 2.0));
+        let v5 = b.add_vertex(Point3::new(2.0, 2.0, 2.0));
+        let add = |b: &mut BodyBuilder,
+                   origin: Point3<f64>,
+                   dir: nalgebra::Vector3<f64>,
+                   len: f64,
+                   a,
+                   c| {
+            let line = Line3::try_new(origin, dir).unwrap();
+            b.add_edge(Curve3::Line(line), (0.0, len), a, c, &tols())
+                .unwrap()
+        };
+        let e0 = add(
+            &mut b,
+            Point3::new(0.0, 0.0, 0.0),
+            nalgebra::Vector3::x(),
+            2.0,
+            v0,
+            v1,
+        );
+        let e1 = add(
+            &mut b,
+            Point3::new(2.0, 0.0, 0.0),
+            nalgebra::Vector3::y(),
+            2.0,
+            v1,
+            v2,
+        );
+        let e2 = add(
+            &mut b,
+            Point3::new(2.0, 2.0, 0.0),
+            -nalgebra::Vector3::x(),
+            2.0,
+            v2,
+            v3,
+        );
+        let e3 = add(
+            &mut b,
+            Point3::new(0.0, 2.0, 0.0),
+            -nalgebra::Vector3::y(),
+            2.0,
+            v3,
+            v0,
+        );
+        let e4 = add(
+            &mut b,
+            Point3::new(2.0, 0.0, 0.0),
+            nalgebra::Vector3::z(),
+            2.0,
+            v1,
+            v4,
+        );
+        let e5 = add(
+            &mut b,
+            Point3::new(2.0, 0.0, 2.0),
+            nalgebra::Vector3::y(),
+            2.0,
+            v4,
+            v5,
+        );
+        let e6 = add(
+            &mut b,
+            Point3::new(2.0, 2.0, 2.0),
+            -nalgebra::Vector3::z(),
+            2.0,
+            v5,
+            v2,
+        );
+        let bottom = b
+            .add_face(
+                Surface::Plane(
+                    Plane::try_new(
+                        Point3::origin(),
+                        nalgebra::Vector3::x(),
+                        nalgebra::Vector3::y(),
+                    )
+                    .unwrap(),
+                ),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: e0,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: e1,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: e2,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: e3,
+                            sense: Sense::Forward,
+                        },
+                    ],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let side = b
+            .add_face(
+                Surface::Plane(
+                    Plane::try_new(
+                        Point3::new(2.0, 0.0, 0.0),
+                        nalgebra::Vector3::y(),
+                        nalgebra::Vector3::z(),
+                    )
+                    .unwrap(),
+                ),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: e1,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: e6,
+                            sense: Sense::Reversed,
+                        },
+                        EdgeUse {
+                            edge: e5,
+                            sense: Sense::Reversed,
+                        },
+                        EdgeUse {
+                            edge: e4,
+                            sense: Sense::Reversed,
+                        },
+                    ],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let body = b.build();
+        let params = TessellationParams::new(0.1, 0.5);
+        let mesh = tessellate_body(&body, &params).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        let chunked = chunk_mesh(&body, &mesh, 2).unwrap();
+        assert_eq!(chunked.chunks.len(), 2);
+        assert_eq!(chunked.chunks[0].faces.len(), 1);
+        assert_eq!(chunked.chunks[0].faces[0].face, bottom);
+        assert_eq!(chunked.chunks[1].faces[0].face, side);
+        let mut all_edges = Vec::new();
+        for chunk in &chunked.chunks {
+            for polyline in &chunk.polylines {
+                all_edges.push(polyline.edge);
+            }
+        }
+        all_edges.sort_by_key(|edge| edge.0);
+        all_edges.dedup();
+        assert_eq!(all_edges.len(), mesh.edges.len());
+        let shared = chunked.chunks[0]
+            .polylines
+            .iter()
+            .any(|polyline| polyline.edge == e1);
+        assert!(shared, "shared edge not in the first face's chunk");
+        assert!(
+            chunked.chunks[1]
+                .polylines
+                .iter()
+                .all(|polyline| polyline.edge != e1)
+        );
+    }
+
+    /// Adds a full cylinder side face between `z` and `z + height` at the
+    /// given center, returning its face id.
+    fn add_cylinder_side_face(
+        b: &mut BodyBuilder,
+        center: Point3<f64>,
+        radius: f64,
+        height: f64,
+    ) -> FaceId {
+        let bottom_center = center;
+        let top_center = center + nalgebra::Vector3::z() * height;
+        let v0 = b.add_vertex(bottom_center + nalgebra::Vector3::x() * radius);
+        let v1 = b.add_vertex(top_center + nalgebra::Vector3::x() * radius);
+        let bottom_circle = Circle3::try_new(
+            bottom_center,
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            radius,
+        )
+        .unwrap();
+        let top_circle = Circle3::try_new(
+            top_center,
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            radius,
+        )
+        .unwrap();
+        let bottom = b
+            .add_edge(
+                Curve3::Circle(bottom_circle),
+                (0.0, std::f64::consts::TAU),
+                v0,
+                v0,
+                &tols(),
+            )
+            .unwrap();
+        let top = b
+            .add_edge(
+                Curve3::Circle(top_circle),
+                (0.0, std::f64::consts::TAU),
+                v1,
+                v1,
+                &tols(),
+            )
+            .unwrap();
+        let cylinder = Cylinder::try_new(
+            bottom_center,
+            nalgebra::Vector3::z(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            radius,
+        )
+        .unwrap();
+        b.add_face(
+            Surface::Cylinder(cylinder),
+            true,
+            vec![
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: bottom,
+                        sense: Sense::Forward,
+                    }],
+                },
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: top,
+                        sense: Sense::Reversed,
+                    }],
+                },
+            ],
+            &tols(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn prepared_face_and_edge_work_items_match_the_serial_mesh_across_threads() {
+        let mut b = BodyBuilder::new();
+        add_cylinder_side_face(&mut b, Point3::new(-3.0, 0.0, 0.0), 2.0, 3.0);
+        add_cylinder_side_face(&mut b, Point3::new(3.0, 0.0, 0.0), 1.5, 2.0);
+        let body = b.build();
+        let params = TessellationParams::new(0.1, 0.5);
+        let serial = tessellate_body(&body, &params).unwrap();
+        assert!(serial.errors.is_empty(), "{:?}", serial.errors);
+
+        let cancel = CancelToken::new();
+        let prepared = PreparedTessellation::prepare(&body, &params, &cancel).unwrap();
+        assert_eq!(prepared.face_count(), 2);
+        let outputs = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..prepared.face_count())
+                .map(|face| {
+                    let prepared = &prepared;
+                    let cancel = &cancel;
+                    scope.spawn(move || prepared.tessellate_face(face, cancel))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(outputs.iter().all(Result::is_ok));
+        assert_eq!(outputs[0].as_ref().unwrap().face(), FaceId(0));
+        let parallel = prepared.finish(outputs).unwrap();
+        assert_eq!(parallel, serial);
+
+        let sampler = EdgeSampler::new(&body, &params).unwrap();
+        let edge_count = sampler.edge_count();
+        assert_eq!(edge_count, body.topo().len_edges());
+        let sampled = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..edge_count)
+                .map(|edge| {
+                    let sampler = &sampler;
+                    let cancel = &cancel;
+                    scope.spawn(move || sampler.sample(ocad_topo::EdgeId(edge as u32), cancel))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let table = sampled.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(
+            sample_edge_parameters(&body, ocad_topo::EdgeId(0), &params, &cancel).unwrap(),
+            table[0]
+        );
+        let prepared =
+            PreparedTessellation::prepare_with_edge_parameters(&body, &params, table, &cancel)
+                .unwrap();
+        let outputs = (0..prepared.face_count())
+            .map(|face| prepared.tessellate_face(face, &cancel))
+            .collect();
+        assert_eq!(prepared.finish(outputs).unwrap(), serial);
+
+        let prepared = PreparedTessellation::prepare(&body, &params, &cancel).unwrap();
+        let first = prepared.tessellate_face(0, &cancel).unwrap();
+        let second = prepared.tessellate_face(1, &cancel).unwrap();
+        assert_eq!(
+            prepared.finish(vec![Ok(second), Ok(first)]).unwrap_err(),
+            TessError::InvalidTaskOutputs
+        );
+        let prepared = PreparedTessellation::prepare(&body, &params, &cancel).unwrap();
+        assert_eq!(
+            prepared.finish(Vec::new()).unwrap_err(),
+            TessError::InvalidTaskOutputs
+        );
+        assert_eq!(
+            PreparedTessellation::prepare_with_edge_parameters(&body, &params, Vec::new(), &cancel)
+                .err(),
+            Some(TessError::InvalidParameter("edge parameter table"))
+        );
+        let cannot_prepare =
+            PreparedTessellation::prepare(&body, &TessellationParams::new(0.0, 0.5), &cancel);
+        assert_eq!(
+            cannot_prepare.err(),
+            Some(TessError::InvalidParameter("linear deflection"))
+        );
+    }
+
+    #[test]
+    fn cylinder_silhouette_generators_are_exact_and_clipped_to_the_side() {
+        let mut b = BodyBuilder::new();
+        let face = add_cylinder_side_face(&mut b, Point3::origin(), 2.0, 3.0);
+        let body = b.build();
+        let params = SilhouetteParams::new(0.02, 32);
+        let cancel = CancelToken::new();
+        let curves = silhouette_lines(
+            &body,
+            &SilhouetteView::Parallel([1.0, 0.0, 0.0]),
+            &params,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(curves.len(), 2, "{curves:?}");
+        let total: f64 = curves.iter().map(SilhouetteCurve::length).sum();
+        assert!((total - 6.0).abs() < 1e-6, "total length {total}");
+        for curve in &curves {
+            assert_eq!(curve.face, face);
+            assert!(!curve.closed);
+            assert_eq!(curve.points.len(), curve.uv.len());
+            for point in &curve.points {
+                assert!(point[0].abs() < 1e-6, "point {point:?}");
+                let radius = (point[0] * point[0] + point[1] * point[1]).sqrt();
+                assert!((radius - 2.0).abs() < 1e-6, "radius {radius}");
+                assert!((-1e-6..=3.0 + 1e-6).contains(&point[2]));
+            }
+        }
+        let invalid = silhouette_lines(
+            &body,
+            &SilhouetteView::Parallel([0.0, 0.0, 0.0]),
+            &params,
+            &cancel,
+        );
+        assert!(matches!(
+            invalid,
+            Err(TessError::InvalidParameter("silhouette view direction"))
+        ));
+        let stopped = CancelToken::new();
+        stopped.cancel();
+        assert!(matches!(
+            silhouette_lines(
+                &body,
+                &SilhouetteView::Parallel([1.0, 0.0, 0.0]),
+                &params,
+                &stopped
+            ),
+            Err(TessError::Canceled)
+        ));
+        let mid = CancelToken::new();
+        mid.cancel_after(5);
+        assert!(matches!(
+            silhouette_lines(
+                &body,
+                &SilhouetteView::Parallel([1.0, 0.0, 0.0]),
+                &params,
+                &mid
+            ),
+            Err(TessError::Canceled)
+        ));
+    }
+
+    #[test]
+    fn sphere_silhouette_is_the_great_circle_clipped_to_the_face() {
+        let mut b = BodyBuilder::new();
+        let v = b.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let eq = circle_edge(&mut b, Point3::origin(), 1.0, v);
+        let sphere = ocad_geom::Sphere::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            nalgebra::Vector3::z(),
+            1.0,
+        )
+        .unwrap();
+        b.add_face(
+            Surface::Sphere(sphere),
+            true,
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge: eq,
+                    sense: Sense::Forward,
+                }],
+            }],
+            &tols(),
+        )
+        .unwrap();
+        let body = b.build();
+        let params = SilhouetteParams::new(0.02, 32);
+        let cancel = CancelToken::new();
+        let curves = silhouette_lines(
+            &body,
+            &SilhouetteView::Parallel([0.0, 1.0, 0.0]),
+            &params,
+            &cancel,
+        )
+        .unwrap();
+        assert!(!curves.is_empty(), "no sphere silhouette");
+        for curve in &curves {
+            assert_eq!(curve.points.len(), curve.uv.len());
+            for point in &curve.points {
+                let norm = (point[0] * point[0] + point[1] * point[1] + point[2] * point[2]).sqrt();
+                assert!((norm - 1.0).abs() < 1e-4, "radius {norm}");
+                assert!(point[1].abs() < 1e-4, "not on the great circle: {point:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn traced_silhouette_on_a_torus_lies_on_the_surface() {
+        let mut b = BodyBuilder::new();
+        let v0 = b.add_vertex(Point3::new(25.0, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(15.0, 0.0, 0.0));
+        let outer = circle_edge(&mut b, Point3::origin(), 25.0, v0);
+        let inner = circle_edge(&mut b, Point3::origin(), 15.0, v1);
+        let torus = ocad_geom::Torus::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            nalgebra::Vector3::z(),
+            20.0,
+            5.0,
+        )
+        .unwrap();
+        b.add_face(
+            Surface::Torus(torus),
+            true,
+            vec![
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: outer,
+                        sense: Sense::Forward,
+                    }],
+                },
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: inner,
+                        sense: Sense::Reversed,
+                    }],
+                },
+            ],
+            &tols(),
+        )
+        .unwrap();
+        let body = b.build();
+        let direction = nalgebra::Vector3::new(0.3, 0.5, 1.0).normalize();
+        let params = SilhouetteParams::new(0.05, 48);
+        let cancel = CancelToken::new();
+        let curves = silhouette_lines(
+            &body,
+            &SilhouetteView::Parallel([direction.x, direction.y, direction.z]),
+            &params,
+            &cancel,
+        )
+        .unwrap();
+        assert!(!curves.is_empty(), "no torus silhouette");
+        let (major, minor) = (20.0, 5.0);
+        for curve in &curves {
+            for point in &curve.points {
+                let p = Point3::new(point[0], point[1], point[2]);
+                let rho = (p.x * p.x + p.y * p.y).sqrt();
+                let radial = Point3::new(p.x / rho, p.y / rho, 0.0);
+                let tube_center = Point3::new(radial.x * major, radial.y * major, 0.0);
+                let tube = p - tube_center;
+                let normal = tube / minor;
+                assert!(
+                    (normal.dot(&direction)).abs() < 1e-3,
+                    "normal not perpendicular: {}",
+                    normal.dot(&direction)
+                );
+                assert!(
+                    (tube.norm() - minor).abs() < 1e-3,
+                    "off torus: {}",
+                    tube.norm()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cylinder_silhouette_from_an_eye_point_keeps_the_exact_generators() {
+        let mut b = BodyBuilder::new();
+        add_cylinder_side_face(&mut b, Point3::origin(), 2.0, 3.0);
+        let body = b.build();
+        let params = SilhouetteParams::new(0.02, 32);
+        let cancel = CancelToken::new();
+        let curves = silhouette_lines(
+            &body,
+            &SilhouetteView::Perspective([5.0, 0.0, 1.5]),
+            &params,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(curves.len(), 2, "{curves:?}");
+        let total: f64 = curves.iter().map(SilhouetteCurve::length).sum();
+        assert!((total - 6.0).abs() < 1e-6, "total length {total}");
+        for curve in &curves {
+            for point in &curve.points {
+                assert!((point[0] - 0.8).abs() < 1e-6, "point {point:?}");
+                let radius = (point[0] * point[0] + point[1] * point[1]).sqrt();
+                assert!((radius - 2.0).abs() < 1e-6, "radius {radius}");
+                assert!((-1e-6..=3.0 + 1e-6).contains(&point[2]));
+            }
+        }
+        assert!(matches!(
+            silhouette_lines(
+                &body,
+                &SilhouetteView::Perspective([f64::NAN, 0.0, 0.0]),
+                &params,
+                &cancel
+            ),
+            Err(TessError::InvalidParameter("silhouette view point"))
+        ));
+        assert!(matches!(
+            silhouette_lines(
+                &body,
+                &SilhouetteView::Parallel([1.0, 0.0, 0.0]),
+                &SilhouetteParams::new(0.0, 32),
+                &cancel
+            ),
+            Err(TessError::InvalidParameter("silhouette tolerance"))
+        ));
+    }
+
+    #[test]
+    fn face_aware_edge_sampling_splits_a_straight_edge_on_a_twisted_face() {
+        // Bilinear saddle surface (u, v, 2uv): its bottom edge v=0 is a
+        // straight line, but the face normal turns along it.
+        let surface = ocad_geom::BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![
+                nalgebra::Vector4::new(0.0, 0.0, 0.0, 1.0),
+                nalgebra::Vector4::new(1.0, 0.0, 0.0, 1.0),
+                nalgebra::Vector4::new(0.0, 1.0, 0.0, 1.0),
+                nalgebra::Vector4::new(1.0, 1.0, 2.0, 1.0),
+            ],
+        )
+        .unwrap();
+        let mut b = BodyBuilder::new();
+        let v0 = b.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let v2 = b.add_vertex(Point3::new(1.0, 1.0, 2.0));
+        let v3 = b.add_vertex(Point3::new(0.0, 1.0, 0.0));
+        let add_line = |b: &mut BodyBuilder,
+                        start: Point3<f64>,
+                        dir: nalgebra::Vector3<f64>,
+                        len: f64,
+                        a: ocad_topo::VertexId,
+                        c: ocad_topo::VertexId| {
+            b.add_edge(
+                Curve3::Line(Line3::try_new(start, dir).unwrap()),
+                (0.0, len),
+                a,
+                c,
+                &tols(),
+            )
+            .unwrap()
+        };
+        let diagonal = (2.0f64 * 2.0 + 1.0).sqrt();
+        let bottom = add_line(
+            &mut b,
+            Point3::origin(),
+            nalgebra::Vector3::x(),
+            1.0,
+            v0,
+            v1,
+        );
+        let right = add_line(
+            &mut b,
+            Point3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 1.0, 2.0) / diagonal,
+            diagonal,
+            v1,
+            v2,
+        );
+        let top = add_line(
+            &mut b,
+            Point3::new(1.0, 1.0, 2.0),
+            nalgebra::Vector3::new(-1.0, 0.0, -2.0).normalize(),
+            (1.0f64 + 4.0).sqrt(),
+            v2,
+            v3,
+        );
+        let left = add_line(
+            &mut b,
+            Point3::new(0.0, 1.0, 0.0),
+            -nalgebra::Vector3::y(),
+            1.0,
+            v3,
+            v0,
+        );
+        b.add_face(
+            Surface::Spline(surface),
+            true,
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: bottom,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: right,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: top,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: left,
+                        sense: Sense::Forward,
+                    },
+                ],
+            }],
+            &tols(),
+        )
+        .unwrap();
+        let body = b.build();
+        let params = TessellationParams::new(0.1, 0.5);
+        let cancel = CancelToken::new();
+        let geometry = body.edge(bottom).unwrap();
+        let base =
+            edge::sample_parameters(&geometry.curve, geometry.range, &params, &cancel).unwrap();
+        assert_eq!(base.len(), 2);
+        let sampler = EdgeSampler::new(&body, &params).unwrap();
+        assert_eq!(sampler.edge_count(), body.topo().len_edges());
+        let fitted = sampler.sample(bottom, &cancel).unwrap();
+        assert!(
+            fitted.len() > base.len(),
+            "straight edge not refined for the face normal turn: {fitted:?}"
+        );
+        assert!(fitted.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(fitted[0], base[0]);
+        assert_eq!(*fitted.last().unwrap(), *base.last().unwrap());
+        let mesh = tessellate_body(&body, &params).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        let edge_points = mesh
+            .edges
+            .iter()
+            .find(|polyline| polyline.edge == bottom)
+            .map(|polyline| polyline.points.len())
+            .unwrap();
+        assert_eq!(edge_points, fitted.len());
+    }
+
+    #[test]
+    fn cache_budget_evicts_older_generation_deterministically() {
+        let (body, _) = unit_square_face();
+        let params = TessellationParams::new(0.1, 0.5);
+        let cancel = CancelToken::new();
+        let mut cache = TessellationCache::with_budget(1);
+        assert_eq!(cache.budget(), Some(1));
+        let first = cache
+            .mesh(PrototypeId::new(1), &body, &params, &cancel)
+            .unwrap();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.stats().evictions, 0);
+        let looked_up = cache.get(PrototypeId::new(1), &params).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&looked_up, &first));
+        let second = cache
+            .mesh(PrototypeId::new(2), &body, &params, &cancel)
+            .unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.stats().evictions, 0);
+        let _third = cache
+            .mesh(PrototypeId::new(3), &body, &params, &cancel)
+            .unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.stats().evictions, 1);
+        assert!(!cache.contains(PrototypeId::new(1), &params));
+        assert!(cache.contains(PrototypeId::new(2), &params));
+        assert!(cache.contains(PrototypeId::new(3), &params));
+        assert!(cache.bytes() > 0);
+        let promoted = cache.get(PrototypeId::new(2), &params).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&promoted, &second));
+        assert!(cache.contains(PrototypeId::new(3), &params));
+        assert!(cache.get(PrototypeId::new(1), &params).is_none());
+        let before = cache.len();
+        assert_eq!(cache.clear(), before);
+        assert!(cache.is_empty());
+        assert_eq!(cache.bytes(), 0);
+    }
+
+    #[test]
+    fn high_tolerance_edge_drops_coincident_parameter_images() {
+        let mut b = BodyBuilder::new();
+        let v0 = b.add_vertex(Point3::origin());
+        let v1 = b.add_vertex(Point3::new(2.0, 0.0, 0.0));
+        let circle = Circle3::try_new(
+            Point3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            1.0,
+        )
+        .unwrap();
+        let arc = b
+            .add_edge_unchecked(
+                Curve3::Circle(circle),
+                (-std::f64::consts::PI, 0.0),
+                v0,
+                v1,
+                1.0,
+            )
+            .unwrap();
+        let back = b
+            .add_edge(
+                Curve3::Line(
+                    Line3::try_new(Point3::new(2.0, 0.0, 0.0), -nalgebra::Vector3::x()).unwrap(),
+                ),
+                (0.0, 2.0),
+                v1,
+                v0,
+                &tols(),
+            )
+            .unwrap();
+        let plane = Surface::Plane(
+            Plane::try_new(
+                Point3::origin(),
+                nalgebra::Vector3::x(),
+                nalgebra::Vector3::y(),
+            )
+            .unwrap(),
+        );
+        let face = b
+            .add_face(
+                plane,
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: arc,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: back,
+                            sense: Sense::Forward,
+                        },
+                    ],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        // A constant pcurve image: every parameter reads one parameter-plane
+        // point, as an imported edge that runs past a pole does.
+        b.add_face_pcurve(
+            face,
+            arc,
+            ocad_geom::Curve2::Line(
+                ocad_geom::Line2::try_new(Point2::origin(), nalgebra::Vector2::x()).unwrap(),
+            ),
+            (0.0, 1e-13),
+        )
+        .unwrap();
+        let body = b.build();
+        let params = TessellationParams::new(0.1, 0.5);
+        let table = vec![
+            vec![-std::f64::consts::PI, -2.0, -1.0, -0.5, 0.0],
+            vec![0.0, 2.0],
+        ];
+        let mut sampling = Sampling::from_parameters(&body, table, &CancelToken::never()).unwrap();
+        assert_eq!(sampling.parameters[arc.0 as usize].len(), 5);
+        drop_unresolved_samples(&body, &mut sampling, &params, &CancelToken::never()).unwrap();
+        assert_eq!(
+            sampling.parameters[arc.0 as usize],
+            vec![-std::f64::consts::PI, 0.0]
+        );
+        assert_eq!(sampling.samples[arc.0 as usize].gids.len(), 2);
+    }
+
+    #[test]
+    fn a_chord_two_faces_join_is_split_at_its_midpoint() {
+        let line = |b: &mut BodyBuilder,
+                    from: Point3<f64>,
+                    to: Point3<f64>,
+                    a: ocad_topo::VertexId,
+                    c: ocad_topo::VertexId| {
+            let d = (to - from).norm();
+            let dir = (to - from) / d;
+            b.add_edge(
+                Curve3::Line(Line3::try_new(from, dir).unwrap()),
+                (0.0, d),
+                a,
+                c,
+                &tols(),
+            )
+            .unwrap()
+        };
+        let mut b = BodyBuilder::new();
+        // Two coplanar faces sharing only the vertices a and b. Each quad's
+        // Delaunay diagonal is the short a-b chord, so the two faces join the
+        // same two boundary points by an interior side of their triangles.
+        let a = b.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let bb = b.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let c = b.add_vertex(Point3::new(0.5, 2.0, 0.0));
+        let d = b.add_vertex(Point3::new(0.5, -2.0, 0.0));
+        let e = b.add_vertex(Point3::new(1.5, 2.0, 0.0));
+        let f = b.add_vertex(Point3::new(1.5, -2.0, 0.0));
+        let ac = line(
+            &mut b,
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.5, 2.0, 0.0),
+            a,
+            c,
+        );
+        let cb = line(
+            &mut b,
+            Point3::new(0.5, 2.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            c,
+            bb,
+        );
+        let bd = line(
+            &mut b,
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.5, -2.0, 0.0),
+            bb,
+            d,
+        );
+        let da = line(
+            &mut b,
+            Point3::new(0.5, -2.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+            d,
+            a,
+        );
+        let ae = line(
+            &mut b,
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.5, 2.0, 0.0),
+            a,
+            e,
+        );
+        let eb = line(
+            &mut b,
+            Point3::new(1.5, 2.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            e,
+            bb,
+        );
+        let bf = line(
+            &mut b,
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.5, -2.0, 0.0),
+            bb,
+            f,
+        );
+        let fa = line(
+            &mut b,
+            Point3::new(1.5, -2.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+            f,
+            a,
+        );
+        let plane = || {
+            Surface::Plane(
+                Plane::try_new(
+                    Point3::origin(),
+                    nalgebra::Vector3::x(),
+                    nalgebra::Vector3::y(),
+                )
+                .unwrap(),
+            )
+        };
+        let loop_of = |edges: [ocad_topo::EdgeId; 4]| Loop {
+            uses: edges
+                .iter()
+                .map(|&edge| EdgeUse {
+                    edge,
+                    sense: Sense::Forward,
+                })
+                .collect(),
+        };
+        b.add_face(plane(), true, vec![loop_of([ac, cb, bd, da])], &tols())
+            .unwrap();
+        b.add_face(plane(), true, vec![loop_of([ae, eb, bf, fa])], &tols())
+            .unwrap();
+        let body = b.build();
+        let mesh = tessellate_body(&body, &TessellationParams::new(0.1, 0.5)).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        // The two topology vertices are the first two global vertices; the
+        // repair splits the chord each face joined, so no triangle spans it.
+        assert!(
+            !mesh
+                .triangles
+                .iter()
+                .any(|t| t.contains(&0) && t.contains(&1)),
+            "the shared chord survived: {:?}",
+            mesh.triangles
+        );
+        // Two triangles per face before the split, four after.
+        assert_eq!(mesh.triangles.len(), 8);
+    }
+
+    #[test]
+    fn streaming_chunks_equal_chunk_mesh_of_the_finished_mesh() {
+        let (body, _) = unit_square_face();
+        let params = TessellationParams::new(0.1, 0.5);
+        let mesh = tessellate_body(&body, &params).unwrap();
+        for limit in [1usize, 2, 3, 8, 64] {
+            let expected = chunk_mesh(&body, &mesh, limit).unwrap();
+            let prepared =
+                PreparedTessellation::prepare(&body, &params, &CancelToken::never()).unwrap();
+            let mut outputs = Vec::with_capacity(prepared.face_count());
+            for fi in 0..prepared.face_count() {
+                outputs.push(prepared.tessellate_face(fi, &CancelToken::never()));
+            }
+            assert_eq!(
+                prepared.finish_chunks(outputs, limit).unwrap(),
+                expected,
+                "limit {limit}"
+            );
+        }
+        // A failed face keeps its error and its edge-only trailing chunk.
+        let (body, _) = crossed_pcurve_body();
+        let mesh = tessellate_body(&body, &params).unwrap();
+        assert_eq!(mesh.errors.len(), 1);
+        let expected = chunk_mesh(&body, &mesh, 8).unwrap();
+        assert_eq!(tessellate_body_chunks(&body, &params, 8).unwrap(), expected);
     }
 }

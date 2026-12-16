@@ -7,6 +7,8 @@
 //! that is itself sampled at the deflection limits. Faces with a seam edge
 //! close directly in the parameter plane.
 
+use std::collections::BTreeMap;
+
 use nalgebra::{Point3, Vector2};
 
 use ocad_brep::{Body, Surface};
@@ -14,11 +16,12 @@ use ocad_math::deterministic;
 use ocad_topo::{EdgeId, FaceId};
 
 use crate::TessError;
+use crate::TessellationParams;
+use crate::cancel::CancelToken;
 use crate::cdt::{BOX, Cdt, Located, NONE};
 use crate::mapping::SurfaceEval;
 use crate::predicates::distance3;
 use crate::predicates::{Vec2, circumcenter, orient};
-use crate::{TessellationParams, VertexPool};
 
 /// Sample parameters and global vertex ids of one edge polyline.
 #[derive(Debug, Clone, Default)]
@@ -47,9 +50,50 @@ pub(crate) struct FaceNode {
 pub(crate) struct FaceMeshResult {
     pub(crate) nodes: Vec<FaceNode>,
     pub(crate) triangles: Vec<[u32; 3]>,
+    /// Local node pairs that are boundary chords (fixed constraint edges);
+    /// an interior chord between two boundary nodes is not one of them.
+    pub(crate) boundary_edges: Vec<(u32, u32)>,
     /// The face ran on the transposed view: the nodes' uv sit in swapped
     /// parameters, so callers evaluating on the raw surface must transpose.
     pub(crate) transposed: bool,
+}
+
+/// One face task's result, including the points the face added before a
+/// failure so the sequential assembly keeps the same vertex order.
+pub(crate) struct FaceAttempt {
+    pub(crate) outcome: Result<FaceMeshResult, TessError>,
+    pub(crate) local_points: Vec<Point3<f64>>,
+}
+
+/// Per-face point pool: reads the shared topology/edge-sample base and
+/// records the face's own added points in creation order. Independent per
+/// face, so face tasks can run concurrently without sharing a mutable pool.
+pub(crate) struct FacePoints<'a> {
+    base: &'a [Point3<f64>],
+    local: Vec<Point3<f64>>,
+}
+
+impl<'a> FacePoints<'a> {
+    pub(crate) fn new(base: &'a [Point3<f64>]) -> Self {
+        Self {
+            base,
+            local: Vec::new(),
+        }
+    }
+
+    pub(crate) fn base(&self) -> &'a [Point3<f64>] {
+        self.base
+    }
+
+    pub(crate) fn add(&mut self, p: Point3<f64>) -> u32 {
+        let gid = self.base.len() + self.local.len();
+        self.local.push(p);
+        gid as u32
+    }
+
+    pub(crate) fn into_local(self) -> Vec<Point3<f64>> {
+        self.local
+    }
 }
 
 struct WindingLoop {
@@ -154,7 +198,7 @@ impl CdtBuilder {
 
     fn add_interior_point(
         &mut self,
-        pool: &mut VertexPool,
+        pool: &mut FacePoints<'_>,
         eval: &SurfaceEval<'_>,
         start_tri: u32,
         uv: Vec2,
@@ -291,8 +335,9 @@ impl CdtBuilder {
     fn refine(
         &mut self,
         eval: &SurfaceEval<'_>,
-        pool: &mut VertexPool,
+        pool: &mut FacePoints<'_>,
         params: &TessellationParams,
+        cancel: &CancelToken,
     ) -> Result<(), TessError> {
         if eval.is_plane() {
             return Ok(());
@@ -305,6 +350,9 @@ impl CdtBuilder {
         let max_points = 1_000_000usize;
         let max_pops = 120 * max_points;
         while let Some(t) = queue.pop() {
+            if pops.is_multiple_of(256) {
+                cancel.check()?;
+            }
             queued[t as usize] = false;
             pops += 1;
             if self.nodes.len() > max_points || pops > max_pops {
@@ -517,9 +565,23 @@ fn unwrap_axis(raw: f64, previous: f64, period: Option<f64>) -> f64 {
 /// edge and the sample parameter's exact bits, holding the raw (pre-unwrapped)
 /// projection: a sample keeps the projection it first got, so uncross rounds
 /// and the final meshing pass pay only for the samples the refinement added.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct UvCache {
     raw: std::collections::HashMap<(u32, u32, u64), Vec2>,
+}
+
+impl UvCache {
+    /// Splits the cached projections by face so each face task owns its
+    /// mutable cache; keys already carry the face id, so values stay exact.
+    pub(crate) fn split_by_face(&mut self, face_count: usize) -> Vec<UvCache> {
+        let mut out: Vec<UvCache> = (0..face_count).map(|_| UvCache::default()).collect();
+        for ((face, edge, bits), uv) in self.raw.drain() {
+            if let Some(cache) = out.get_mut(face as usize) {
+                cache.raw.insert((face, edge, bits), uv);
+            }
+        }
+        out
+    }
 }
 
 /// Walks a face's boundary loops in the surface parameter plane: every loop
@@ -549,9 +611,11 @@ pub(crate) fn walk_face_loops(
     body: &Body,
     face: FaceId,
     edge_samples: &[EdgeSamples],
-    pool: &VertexPool,
+    points: &[Point3<f64>],
     cache: &mut UvCache,
+    cancel: &CancelToken,
 ) -> Result<WalkedFace, TessError> {
+    cancel.check()?;
     let geometry = body.face(face).map_err(|_| TessError::Missing)?;
     let eval = SurfaceEval::new(&geometry.surface);
     let topo_loops = body.topo().face_loops(face).ok_or(TessError::Missing)?;
@@ -586,13 +650,14 @@ pub(crate) fn walk_face_loops(
         // on interior samples.
         let mut last_endpoint = false;
         for use_ in &loop_data.uses {
+            cancel.check()?;
             let edge_geom = body.edge(use_.edge).map_err(|_| TessError::Missing)?;
             let samples = edge_samples
                 .get(use_.edge.0 as usize)
                 .ok_or(TessError::Missing)?;
             if edge_geom.degenerated {
                 if let Some(&gid) = samples.gids.first() {
-                    let pos = *pool.points.get(gid as usize).ok_or(TessError::Missing)?;
+                    let pos = *points.get(gid as usize).ok_or(TessError::Missing)?;
                     poles.push((gid, pos));
                 }
                 continue;
@@ -605,9 +670,12 @@ pub(crate) fn walk_face_loops(
             let forward = use_.sense.is_forward();
             let pcurve = body.face_pcurve_for_use(face, use_.edge, use_.sense);
             for step in 0..n {
+                if step.is_multiple_of(1024) {
+                    cancel.check()?;
+                }
                 let idx = if forward { step } else { n - 1 - step };
                 let gid = samples.gids[idx];
-                let pos = *pool.points.get(gid as usize).ok_or(TessError::Missing)?;
+                let pos = *points.get(gid as usize).ok_or(TessError::Missing)?;
                 let pcurve_uv = pcurve.map(|pc| {
                     let t = samples.parameters[idx];
                     let lo = pc.range.0.min(pc.range.1);
@@ -748,18 +816,89 @@ pub(crate) fn walk_face_loops(
     Ok((loops, poles))
 }
 
-/// Meshes one face of `body`.
+/// Meshes one face of `body` against its local point pool.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn mesh_face(
     body: &Body,
     face: FaceId,
     edge_samples: &[EdgeSamples],
-    pool: &mut VertexPool,
+    base_points: &[Point3<f64>],
     params: &TessellationParams,
     uv_cache: &mut UvCache,
-) -> Result<FaceMeshResult, TessError> {
+    forced_uv: &[Vec2],
+    cancel: &CancelToken,
+) -> FaceAttempt {
+    let mut points = FacePoints::new(base_points);
+    let outcome = mesh_face_inner(
+        body,
+        face,
+        edge_samples,
+        &mut points,
+        params,
+        uv_cache,
+        forced_uv,
+        cancel,
+    );
+    FaceAttempt {
+        outcome,
+        local_points: points.into_local(),
+    }
+}
+
+/// The trimmed parameter-plane region of one face: closed boundary loops
+/// with the face's hole orientations, in the evaluation view's coordinates.
+pub(crate) struct FaceRegion {
+    /// True when the domain was built on the transposed parameter view.
+    pub(crate) transposed: bool,
+    /// Closed polygon loops: outer loops and holes.
+    pub(crate) loops: Vec<Vec<FaceNode>>,
+}
+
+impl FaceRegion {
+    /// Parameter-space bounding box of all loops, when finite.
+    pub(crate) fn bbox(&self) -> Option<(Vec2, Vec2)> {
+        let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
+        let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for loop_nodes in &self.loops {
+            let (l, h) = uv_bbox(loop_nodes);
+            lo.x = lo.x.min(l.x);
+            lo.y = lo.y.min(l.y);
+            hi.x = hi.x.max(h.x);
+            hi.y = hi.y.max(h.y);
+        }
+        (lo.x.is_finite() && hi.x.is_finite() && lo.y.is_finite() && hi.y.is_finite())
+            .then_some((lo, hi))
+    }
+
+    /// Whether `p` lies inside the region, by even-odd parity over the
+    /// oriented boundary loops (outer loops and holes alike).
+    pub(crate) fn contains(&self, p: Vec2) -> bool {
+        let mut inside = false;
+        for loop_nodes in &self.loops {
+            if point_in_polygon(p, loop_nodes) {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+}
+
+/// Builds a face's trimmed parameter-plane domain: walks the boundary
+/// loops, classifies winding loops into caps/bands, shifts holes into the
+/// outer window, uncrosses boundary chords and orients the loops.
+pub(crate) fn build_face_domain(
+    body: &Body,
+    face: FaceId,
+    edge_samples: &[EdgeSamples],
+    pool: &mut FacePoints<'_>,
+    params: &TessellationParams,
+    uv_cache: &mut UvCache,
+    cancel: &CancelToken,
+) -> Result<FaceRegion, TessError> {
+    cancel.check()?;
     let geometry = body.face(face).map_err(|_| TessError::Missing)?;
     let eval = SurfaceEval::new(&geometry.surface);
-    let (walked, poles) = walk_face_loops(body, face, edge_samples, pool, uv_cache)?;
+    let (walked, poles) = walk_face_loops(body, face, edge_samples, pool.base(), uv_cache, cancel)?;
     let (u_period, v_period) = eval.periods();
     // Chains defer their destination until every loop is classified: a face
     // whose boundary winds in v (a closed carrier's second axis) runs the
@@ -767,6 +906,7 @@ pub(crate) fn mesh_face(
     // has to transpose together.
     let mut chains: Vec<(bool, i64, Vec<FaceNode>)> = Vec::new();
     for mut nodes in walked {
+        cancel.check()?;
         if nodes.len() < 2 {
             continue;
         }
@@ -1049,7 +1189,8 @@ pub(crate) fn mesh_face(
         let mut work = std::mem::take(&mut loops);
         let mut splits_left = 64usize;
         while let Some(mut loop_nodes) = work.pop() {
-            match uncross_loop(body, &eval, &mut loop_nodes, pool)? {
+            cancel.check()?;
+            match uncross_loop(body, &eval, &mut loop_nodes, pool, cancel)? {
                 UncrossOutcome::Clean(nodes) => loops.push(nodes),
                 UncrossOutcome::Split(a, b) => {
                     if splits_left == 0 {
@@ -1078,7 +1219,30 @@ pub(crate) fn mesh_face(
             ),
         );
     }
-    let boundaries = loops;
+    Ok(FaceRegion { transposed, loops })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mesh_face_inner(
+    body: &Body,
+    face: FaceId,
+    edge_samples: &[EdgeSamples],
+    pool: &mut FacePoints<'_>,
+    params: &TessellationParams,
+    uv_cache: &mut UvCache,
+    forced_uv: &[Vec2],
+    cancel: &CancelToken,
+) -> Result<FaceMeshResult, TessError> {
+    cancel.check()?;
+    let geometry = body.face(face).map_err(|_| TessError::Missing)?;
+    let region = build_face_domain(body, face, edge_samples, pool, params, uv_cache, cancel)?;
+    let transposed = region.transposed;
+    let eval = if transposed {
+        SurfaceEval::new_transposed(&geometry.surface)
+    } else {
+        SurfaceEval::new(&geometry.surface)
+    };
+    let boundaries = region.loops;
     // Parameter-space scale for the constrained triangulation.
     let (lo, hi) = boundaries.iter().map(|b| uv_bbox(b)).fold(
         (
@@ -1126,6 +1290,18 @@ pub(crate) fn mesh_face(
             }
         }
     }
+    // Local node pairs that are boundary chords: an interior chord between
+    // two boundary nodes is not one of them, which the shared-chord repair
+    // needs to tell apart.
+    let mut boundary_edges: Vec<(u32, u32)> = Vec::new();
+    for &(a, b) in &constraints {
+        if let (Some(la), Some(lb)) = (
+            builder.local_of_cdt.get(a as usize).and_then(|x| *x),
+            builder.local_of_cdt.get(b as usize).and_then(|x| *x),
+        ) {
+            boundary_edges.push(if la < lb { (la, lb) } else { (lb, la) });
+        }
+    }
     for &(a, b) in &constraints {
         if let Err(err) = builder.cdt.insert_segment(a, b) {
             face_debug(
@@ -1146,9 +1322,14 @@ pub(crate) fn mesh_face(
     builder
         .classify_inside(&constraints)
         .inspect_err(|e| face_debug(face, &format!("classify_inside failed: {e}")))?;
+    // Forced points sit on interior chords the caller wants split; they are
+    // inserted before refinement so the triangulation keeps them.
+    for &uv in forced_uv {
+        builder.add_interior_point(pool, &eval, builder.cdt.hint(), uv);
+    }
     face_debug(face, "stage refine");
     builder
-        .refine(&eval, pool, params)
+        .refine(&eval, pool, params, cancel)
         .inspect_err(|e| face_debug(face, &format!("refine failed: {e}")))?;
     // Collect triangles.
     let mut triangles = Vec::new();
@@ -1200,11 +1381,43 @@ pub(crate) fn mesh_face(
             triangles.push([local[0], local[2], local[1]]);
         }
     }
+    let triangles = unfold_folded(triangles);
     Ok(FaceMeshResult {
         nodes: builder.nodes,
         triangles,
+        boundary_edges,
         transposed,
     })
+}
+
+/// Drops every pair of triangles on the same three points facing opposite
+/// ways. Beside a pole, whose copies along the parameter plane are one
+/// point, a point can be joined to the pole on both sides of one chord: the
+/// two triangles cover nothing and each of their edges would be used twice
+/// too often. Turning each triangle to start at its least point makes a
+/// folded pair read `a, b, c` and `a, c, b`, so a stack of open triangles
+/// finds the partner.
+fn unfold_folded(triangles: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
+    let turned = |g: [u32; 3]| {
+        let k = (0..3).min_by_key(|&k| g[k]).unwrap_or(0);
+        [g[k], g[(k + 1) % 3], g[(k + 2) % 3]]
+    };
+    let mut open: BTreeMap<[u32; 3], Vec<usize>> = BTreeMap::new();
+    let mut folded = vec![false; triangles.len()];
+    for (i, &g) in triangles.iter().enumerate() {
+        let [a, b, c] = turned(g);
+        if let Some(j) = open.get_mut(&[a, c, b]).and_then(Vec::pop) {
+            folded[i] = true;
+            folded[j] = true;
+        } else {
+            open.entry([a, b, c]).or_default().push(i);
+        }
+    }
+    triangles
+        .into_iter()
+        .zip(folded)
+        .filter_map(|(g, f)| (!f).then_some(g))
+        .collect()
 }
 
 pub(crate) fn segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
@@ -1279,7 +1492,7 @@ fn split_crossed_loop(
     j: usize,
     uv: Vec2,
     eval: &SurfaceEval<'_>,
-    pool: &mut VertexPool,
+    pool: &mut FacePoints<'_>,
 ) -> Result<(Vec<FaceNode>, Vec<FaceNode>), TessError> {
     let n = nodes.len();
     let pos = eval.point(uv.x, uv.y)?;
@@ -1327,12 +1540,14 @@ pub(crate) fn uncross_loop(
     body: &Body,
     eval: &SurfaceEval<'_>,
     nodes: &mut Vec<FaceNode>,
-    pool: &mut VertexPool,
+    pool: &mut FacePoints<'_>,
+    cancel: &CancelToken,
 ) -> Result<UncrossOutcome, TessError> {
     let max_rounds = 8usize;
     let max_nodes = nodes.len() + 4000;
     let (u_period, v_period) = eval.periods();
     for _round in 0..max_rounds {
+        cancel.check()?;
         let n = nodes.len();
         if n < 4 {
             return Ok(UncrossOutcome::Clean(std::mem::take(nodes)));
@@ -1340,6 +1555,9 @@ pub(crate) fn uncross_loop(
         let mut split = vec![false; n];
         let mut any_cross = false;
         for i in 0..n {
+            if i.is_multiple_of(64) {
+                cancel.check()?;
+            }
             let a = nodes[i].uv;
             let b = nodes[(i + 1) % n].uv;
             let (a_lo_x, a_hi_x) = (a.x.min(b.x), a.x.max(b.x));
@@ -1374,6 +1592,9 @@ pub(crate) fn uncross_loop(
         let mut changed = false;
         let mut out = Vec::with_capacity(n + n / 4);
         for i in 0..n {
+            if i.is_multiple_of(64) {
+                cancel.check()?;
+            }
             let node = nodes[i].clone();
             out.push(node.clone());
             if !split[i] {
@@ -1572,7 +1793,7 @@ fn sample_uv_subdivide(
 fn sample_rect_boundary(
     eval: &SurfaceEval<'_>,
     corners: [Vec2; 4],
-    pool: &mut VertexPool,
+    pool: &mut FacePoints<'_>,
     params: &TessellationParams,
 ) -> Result<Vec<FaceNode>, TessError> {
     let mut nodes: Vec<FaceNode> = Vec::new();
@@ -1647,7 +1868,7 @@ fn seam_nodes(
     end: Vec2,
     first: (u32, Point3<f64>),
     last: (u32, Point3<f64>),
-    pool: &mut VertexPool,
+    pool: &mut FacePoints<'_>,
     params: &TessellationParams,
 ) -> Result<(Vec<Vec2>, Vec<u32>, Vec<Point3<f64>>), TessError> {
     let uvs = sample_uv_segment(eval, start, end, params)?;
@@ -1759,7 +1980,7 @@ fn build_cap_boundary(
     surface: &Surface,
     eval: &SurfaceEval<'_>,
     face_sense: bool,
-    pool: &mut VertexPool,
+    pool: &mut FacePoints<'_>,
     params: &TessellationParams,
 ) -> Result<Vec<FaceNode>, TessError> {
     if poles.len() > 1 {
@@ -1831,7 +2052,7 @@ fn build_band_boundary(
     loops: &[WindingLoop],
     eval: &SurfaceEval<'_>,
     face_sense: bool,
-    pool: &mut VertexPool,
+    pool: &mut FacePoints<'_>,
     params: &TessellationParams,
 ) -> Result<Vec<FaceNode>, TessError> {
     let (u_period, v_period) = eval.periods();
@@ -2012,7 +2233,7 @@ fn anchor_ring_at_seam(
     u_s: f64,
     pu: f64,
     eval: &SurfaceEval<'_>,
-    pool: &mut VertexPool,
+    pool: &mut FacePoints<'_>,
 ) -> Result<Vec<FaceNode>, TessError> {
     let meridian_gap = |u: f64| {
         let q = (u - u_s) / pu;
@@ -2170,7 +2391,7 @@ mod tests {
         .unwrap();
         let surface = Surface::Cylinder(cyl);
         let eval = SurfaceEval::new(&surface);
-        let mut pool = VertexPool::new();
+        let mut pool = FacePoints::new(&[]);
         let drift = -8.0e-5;
         let mut ring = Vec::new();
         for i in 0..=16usize {
@@ -2196,5 +2417,15 @@ mod tests {
         }
         let tail = 15.0 * tau / 16.0;
         assert!((rotated[rotated.len() - 1].uv.x - tail).abs() < 1e-3);
+    }
+
+    #[test]
+    fn folded_triangle_pairs_are_dropped_and_others_stay() {
+        // A folded pair reads a, b, c and a, c, b after both are turned to
+        // start at their least point, whatever rotation it arrived in.
+        let kept = unfold_folded(vec![[0, 1, 2], [1, 0, 2], [3, 4, 5], [0, 1, 3]]);
+        assert_eq!(kept, vec![[3, 4, 5], [0, 1, 3]]);
+        // One triangle alone is not folded.
+        assert_eq!(unfold_folded(vec![[4, 5, 6]]), vec![[4, 5, 6]]);
     }
 }

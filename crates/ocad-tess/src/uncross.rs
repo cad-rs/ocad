@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 use ocad_brep::Body;
 use ocad_topo::{EdgeId, FaceId};
 
+use crate::cancel::CancelToken;
 use crate::face::{segments_cross, uv_close, walk_face_loops};
 use crate::predicates::Vec2;
 use crate::sag::sag_bound;
@@ -40,17 +41,24 @@ type MarkedChord = (usize, usize);
 /// in its parameter plane, or the guards stop the rounds. Insertions are
 /// deterministic: faces are visited in topology order and the marks are a
 /// sorted set.
-pub(crate) fn refine_shared_samples(body: &Body, sampling: &mut Sampling) -> Result<(), TessError> {
+pub(crate) fn refine_shared_samples(
+    body: &Body,
+    sampling: &mut Sampling,
+    cancel: &CancelToken,
+) -> Result<(), TessError> {
     for _ in 0..MAX_ROUNDS {
+        cancel.check()?;
         let mut marked: BTreeSet<MarkedChord> = BTreeSet::new();
         for fi in 0..body.topo().len_faces() {
-            detect_face_crossings(body, FaceId(fi as u32), sampling, &mut marked);
+            cancel.check()?;
+            detect_face_crossings(body, FaceId(fi as u32), sampling, &mut marked, cancel)?;
         }
         if marked.is_empty() {
             return Ok(());
         }
         let mut insertions: Vec<(usize, f64)> = Vec::new();
         for &(edge, k) in &marked {
+            cancel.check()?;
             let Some(ts) = sampling.parameters.get(edge) else {
                 continue;
             };
@@ -78,7 +86,7 @@ pub(crate) fn refine_shared_samples(body: &Body, sampling: &mut Sampling) -> Res
         if insertions.is_empty() {
             return Ok(());
         }
-        sampling.insert_refinements(body, &insertions)?;
+        sampling.insert_refinements(body, &insertions, cancel)?;
     }
     Ok(())
 }
@@ -92,16 +100,20 @@ fn detect_face_crossings(
     face: FaceId,
     sampling: &mut Sampling,
     marked: &mut BTreeSet<MarkedChord>,
-) {
+    cancel: &CancelToken,
+) -> Result<(), TessError> {
+    cancel.check()?;
     let walked = match walk_face_loops(
         body,
         face,
         &sampling.samples,
-        &sampling.pool,
+        &sampling.pool.points,
         &mut sampling.uv_cache,
+        cancel,
     ) {
         Ok((loops, _)) => loops,
-        Err(_) => return,
+        Err(TessError::Canceled) => return Err(TessError::Canceled),
+        Err(_) => return Ok(()),
     };
     // One entry per single-edge chord, with its loop, position and length for
     // the adjacency skip. Chords that span two edge uses are not listed:
@@ -158,6 +170,9 @@ fn detect_face_crossings(
         lo(&chords[i]).total_cmp(&lo(&chords[j]))
     });
     for (oi, &i) in order.iter().enumerate() {
+        if oi.is_multiple_of(64) && cancel.check().is_err() {
+            return Err(TessError::Canceled);
+        }
         let (a, b, mark_i, loop_i, pos_i, len_i) = chords[i];
         let hi = a.x.max(b.x);
         for &j in &order[oi + 1..] {
@@ -180,4 +195,5 @@ fn detect_face_crossings(
             }
         }
     }
+    Ok(())
 }

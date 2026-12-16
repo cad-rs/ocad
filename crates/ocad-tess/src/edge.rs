@@ -10,6 +10,7 @@ use nalgebra::Point3;
 use ocad_brep::Curve3;
 use ocad_math::deterministic;
 
+use crate::cancel::CancelToken;
 use crate::{TessError, TessellationParams};
 
 const MAX_DEPTH: usize = 28;
@@ -19,7 +20,9 @@ pub(crate) fn sample_parameters(
     curve: &Curve3,
     range: (f64, f64),
     params: &TessellationParams,
+    cancel: &CancelToken,
 ) -> Result<Vec<f64>, TessError> {
+    cancel.check()?;
     let (t0, t1) = if range.0 <= range.1 {
         range
     } else {
@@ -49,6 +52,9 @@ pub(crate) fn sample_parameters(
             }
             let mut out = Vec::with_capacity(n + 1);
             for i in 0..=n {
+                if i.is_multiple_of(1024) {
+                    cancel.check()?;
+                }
                 let t = if i == n {
                     t1
                 } else {
@@ -58,7 +64,7 @@ pub(crate) fn sample_parameters(
             }
             Ok(out)
         }
-        _ => adaptive_parameters(curve, t0, t1, params),
+        _ => adaptive_parameters(curve, t0, t1, params, cancel),
     }
 }
 
@@ -84,10 +90,12 @@ fn adaptive_parameters(
     t0: f64,
     t1: f64,
     params: &TessellationParams,
+    cancel: &CancelToken,
 ) -> Result<Vec<f64>, TessError> {
     let cuts = breakpoints(curve, t0, t1);
     let mut out = vec![t0];
     for window in cuts.windows(2) {
+        cancel.check()?;
         let a = window[0];
         let b = window[1];
         if b <= a {
@@ -97,7 +105,7 @@ fn adaptive_parameters(
         let pb = curve.point(b).map_err(|_| TessError::Evaluation)?;
         let da = curve.derivative(a).map_err(|_| TessError::Evaluation)?;
         let db = curve.derivative(b).map_err(|_| TessError::Evaluation)?;
-        subdivide(curve, a, b, pa, pb, da, db, params, 0, &mut out)?;
+        subdivide(curve, a, b, pa, pb, da, db, params, cancel, 0, &mut out)?;
         if out.last().is_none_or(|&last| last != b) {
             out.push(b);
         }
@@ -115,9 +123,11 @@ fn subdivide(
     da: nalgebra::Vector3<f64>,
     db: nalgebra::Vector3<f64>,
     params: &TessellationParams,
+    cancel: &CancelToken,
     depth: usize,
     out: &mut Vec<f64>,
 ) -> Result<(), TessError> {
+    cancel.check()?;
     let mut deviation = 0.0f64;
     for &s in &[0.25, 0.5, 0.75] {
         let t = a + (b - a) * s;
@@ -142,8 +152,8 @@ fn subdivide(
     let m = a + (b - a) * 0.5;
     let pm = curve.point(m).map_err(|_| TessError::Evaluation)?;
     let dm = curve.derivative(m).map_err(|_| TessError::Evaluation)?;
-    subdivide(curve, a, m, pa, pm, da, dm, params, depth + 1, out)?;
-    subdivide(curve, m, b, pm, pb, dm, db, params, depth + 1, out)?;
+    subdivide(curve, a, m, pa, pm, da, dm, params, cancel, depth + 1, out)?;
+    subdivide(curve, m, b, pm, pb, dm, db, params, cancel, depth + 1, out)?;
     Ok(())
 }
 
@@ -182,7 +192,8 @@ mod tests {
     #[test]
     fn line_takes_two_endpoints() {
         let curve = Curve3::Line(Line3::try_new(Point3::origin(), Vector3::x()).unwrap());
-        let ts = sample_parameters(&curve, (0.0, 5.0), &params(0.1, 0.5)).unwrap();
+        let ts = sample_parameters(&curve, (0.0, 5.0), &params(0.1, 0.5), &CancelToken::never())
+            .unwrap();
         assert_eq!(ts, vec![0.0, 5.0]);
     }
 
@@ -191,8 +202,13 @@ mod tests {
         let circle = Circle3::try_new(Point3::origin(), Vector3::x(), Vector3::y(), 10.0).unwrap();
         let curve = Curve3::Circle(circle);
         let linear = 0.05;
-        let ts =
-            sample_parameters(&curve, (0.0, std::f64::consts::TAU), &params(linear, 1.0)).unwrap();
+        let ts = sample_parameters(
+            &curve,
+            (0.0, std::f64::consts::TAU),
+            &params(linear, 1.0),
+            &CancelToken::never(),
+        )
+        .unwrap();
         assert!(ts.len() >= 4);
         for w in ts.windows(2) {
             let mid = 0.5 * (w[0] + w[1]);
@@ -219,7 +235,13 @@ mod tests {
             )
             .unwrap(),
         );
-        let ts = sample_parameters(&curve, (0.0, 1.0), &params(0.02, 0.2)).unwrap();
+        let ts = sample_parameters(
+            &curve,
+            (0.0, 1.0),
+            &params(0.02, 0.2),
+            &CancelToken::never(),
+        )
+        .unwrap();
         assert!(ts.len() > 2);
         for w in ts.windows(2) {
             let pa = curve.point(w[0]).unwrap();
