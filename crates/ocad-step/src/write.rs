@@ -674,12 +674,29 @@ struct Builder {
     direction2_ids: BTreeMap<[u64; 2], u64>,
     /// Millimetres per one file unit.
     unit_scale: f64,
+    /// Content-level dedup for pure-geometry entities (directions,
+    /// vectors, placements, analytic surfaces and curves): a row identical
+    /// to an existing one reuses that entity's id, like the reference
+    /// writers' value-keyed caches. Topology (vertex points, edge curves)
+    /// and product structure stay out of this table — their identity is
+    /// not their text.
+    dedup: BTreeMap<String, u64>,
 }
 
 impl Builder {
     fn add(&mut self, text: String) -> u64 {
         let id = self.rows.len() as u64 + 1;
         self.rows.push(Some(text));
+        id
+    }
+
+    /// Adds a pure-geometry entity, sharing an earlier identical one.
+    fn add_dedup(&mut self, text: String) -> u64 {
+        if let Some(&id) = self.dedup.get(&text) {
+            return id;
+        }
+        let id = self.add(text.clone());
+        self.dedup.insert(text, id);
         id
     }
 
@@ -723,7 +740,7 @@ impl Builder {
         let x = real(d.x)?;
         let y = real(d.y)?;
         let z = real(d.z)?;
-        Ok(self.add(format!("DIRECTION('',({x},{y},{z}))")))
+        Ok(self.add_dedup(format!("DIRECTION('',({x},{y},{z}))")))
     }
 
     /// A parameter-space point: exactly two coordinates (the reference
@@ -761,13 +778,13 @@ impl Builder {
     fn axis2_2d(&mut self, origin: Point2<f64>, x: Vector2<f64>) -> Result<u64, WriteError> {
         let location = self.point2(origin)?;
         let direction = self.direction2(x)?;
-        Ok(self.add(format!("AXIS2_PLACEMENT_2D('',#{location},#{direction})")))
+        Ok(self.add_dedup(format!("AXIS2_PLACEMENT_2D('',#{location},#{direction})")))
     }
 
     fn vector(&mut self, direction: Vector3<f64>, magnitude: f64) -> Result<u64, WriteError> {
         let dir = self.direction(direction)?;
         let mag = real(magnitude)?;
-        Ok(self.add(format!("VECTOR('',#{dir},{mag})")))
+        Ok(self.add_dedup(format!("VECTOR('',#{dir},{mag})")))
     }
 
     fn axis2(
@@ -779,7 +796,7 @@ impl Builder {
         let location = self.point(origin)?;
         let axis = self.direction(z)?;
         let ref_direction = self.direction(x)?;
-        Ok(self.add(format!(
+        Ok(self.add_dedup(format!(
             "AXIS2_PLACEMENT_3D('',#{location},#{axis},#{ref_direction})"
         )))
     }
@@ -787,7 +804,7 @@ impl Builder {
     fn axis1(&mut self, origin: Point3<f64>, axis: Vector3<f64>) -> Result<u64, WriteError> {
         let location = self.point(origin)?;
         let direction = self.direction(axis)?;
-        Ok(self.add(format!("AXIS1_PLACEMENT('',#{location},#{direction})")))
+        Ok(self.add_dedup(format!("AXIS1_PLACEMENT('',#{location},#{direction})")))
     }
 }
 
@@ -1103,7 +1120,7 @@ impl<'a> BodyWriter<'a> {
                 let focal = self.builder.real(parabola.focal() / uf)?;
                 Ok(self
                     .builder
-                    .add(format!("PARABOLA('',#{placement},{focal})")))
+                    .add_dedup(format!("PARABOLA('',#{placement},{focal})")))
             }
             Curve2::Hyperbola(hyperbola) => {
                 if (uf - vf).abs() > 1e-12 * uf.abs().max(vf.abs()).max(1.0) {
@@ -1115,7 +1132,7 @@ impl<'a> BodyWriter<'a> {
                 let imag = self.builder.real(hyperbola.minor_radius() / uf)?;
                 Ok(self
                     .builder
-                    .add(format!("HYPERBOLA('',#{placement},{semi},{imag})")))
+                    .add_dedup(format!("HYPERBOLA('',#{placement},{semi},{imag})")))
             }
             Curve2::Offset(_) => Err(WriteError::UnsupportedGeometry("offset pcurve")),
         }
@@ -1355,7 +1372,7 @@ impl<'a> BodyWriter<'a> {
                 let focal = self.builder.length_real(parabola.focal())?;
                 Ok(self
                     .builder
-                    .add(format!("PARABOLA('',#{placement},{focal})")))
+                    .add_dedup(format!("PARABOLA('',#{placement},{focal})")))
             }
             Curve3::Hyperbola(hyperbola) => {
                 let normal = hyperbola.x_dir().cross(&hyperbola.y_dir());
@@ -1366,7 +1383,7 @@ impl<'a> BodyWriter<'a> {
                 let imag = self.builder.length_real(hyperbola.minor_radius())?;
                 Ok(self
                     .builder
-                    .add(format!("HYPERBOLA('',#{placement},{semi},{imag})")))
+                    .add_dedup(format!("HYPERBOLA('',#{placement},{semi},{imag})")))
             }
             Curve3::Spline(spline) => self.write_bspline_curve(spline),
             Curve3::Trimmed(trimmed) => {
@@ -1374,7 +1391,7 @@ impl<'a> BodyWriter<'a> {
                 let parameter = trimmed_parameter_factor(&trimmed.basis, self.builder.unit_scale);
                 let u1 = self.builder.real(trimmed.u1 / parameter)?;
                 let u2 = self.builder.real(trimmed.u2 / parameter)?;
-                Ok(self.builder.add(format!(
+                Ok(self.builder.add_dedup(format!(
                     "TRIMMED_CURVE('',#{basis},(PARAMETER_VALUE({u1})),(PARAMETER_VALUE({u2})),{},.PARAMETER.)",
                     logical(trimmed.sense)
                 )))
@@ -1417,7 +1434,7 @@ impl<'a> BodyWriter<'a> {
                 let placement =
                     self.builder
                         .axis2(plane.origin(), plane.normal(), plane.u_dir())?;
-                Ok(self.builder.add(format!("PLANE('',#{placement})")))
+                Ok(self.builder.add_dedup(format!("PLANE('',#{placement})")))
             }
             Surface::Cylinder(cylinder) => {
                 let placement =
@@ -1426,7 +1443,7 @@ impl<'a> BodyWriter<'a> {
                 let radius = self.builder.length_real(cylinder.radius())?;
                 Ok(self
                     .builder
-                    .add(format!("CYLINDRICAL_SURFACE('',#{placement},{radius})")))
+                    .add_dedup(format!("CYLINDRICAL_SURFACE('',#{placement},{radius})")))
             }
             Surface::Cone(cone) => {
                 let placement = self.builder.axis2(cone.apex(), cone.axis(), cone.x_dir())?;
@@ -1434,7 +1451,7 @@ impl<'a> BodyWriter<'a> {
                 let angle = self.builder.real(cone.semi_angle())?;
                 Ok(self
                     .builder
-                    .add(format!("CONICAL_SURFACE('',#{placement},{radius},{angle})")))
+                    .add_dedup(format!("CONICAL_SURFACE('',#{placement},{radius},{angle})")))
             }
             Surface::Sphere(sphere) => {
                 let placement =
@@ -1443,7 +1460,7 @@ impl<'a> BodyWriter<'a> {
                 let radius = self.builder.length_real(sphere.radius())?;
                 Ok(self
                     .builder
-                    .add(format!("SPHERICAL_SURFACE('',#{placement},{radius})")))
+                    .add_dedup(format!("SPHERICAL_SURFACE('',#{placement},{radius})")))
             }
             Surface::Torus(torus) => {
                 let placement = self
@@ -1453,7 +1470,7 @@ impl<'a> BodyWriter<'a> {
                 let minor = self.builder.length_real(torus.minor_radius())?;
                 Ok(self
                     .builder
-                    .add(format!("TOROIDAL_SURFACE('',#{placement},{major},{minor})")))
+                    .add_dedup(format!("TOROIDAL_SURFACE('',#{placement},{major},{minor})")))
             }
             Surface::Spline(spline) => self.write_bspline_surface(spline),
             Surface::Revolution(revolution) => {
@@ -1461,12 +1478,12 @@ impl<'a> BodyWriter<'a> {
                 let axis = self.builder.axis1(revolution.origin, revolution.dir)?;
                 Ok(self
                     .builder
-                    .add(format!("SURFACE_OF_REVOLUTION('',#{basis},#{axis})")))
+                    .add_dedup(format!("SURFACE_OF_REVOLUTION('',#{basis},#{axis})")))
             }
             Surface::Extrusion(extrusion) => {
                 let basis = self.write_curve(&extrusion.basis)?;
                 let direction = self.builder.vector(extrusion.dir, 1.0)?;
-                Ok(self.builder.add(format!(
+                Ok(self.builder.add_dedup(format!(
                     "SURFACE_OF_LINEAR_EXTRUSION('',#{basis},#{direction})"
                 )))
             }
@@ -1477,7 +1494,7 @@ impl<'a> BodyWriter<'a> {
                 // reference writers emit an unset value here.
                 Ok(self
                     .builder
-                    .add(format!("OFFSET_SURFACE('',#{basis},{distance},.F.)")))
+                    .add_dedup(format!("OFFSET_SURFACE('',#{basis},{distance},.F.)")))
             }
         }
     }
@@ -2374,6 +2391,41 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             (max.z - 7.0).abs() < 1e-9,
             "stacked bounds {min:?}..{max:?}"
         );
+    }
+
+    /// Pure-geometry entities dedup by content: a box's shared directions,
+    /// placements, planes and lines collapse to their distinct rows while
+    /// topology keeps one vertex point per body vertex, and the geometry
+    /// re-reads identically.
+    #[test]
+    fn pure_geometry_entities_dedup_and_geometry_survives() {
+        let body = box_solid([0.0, 0.0, 0.0], 3.0, 2.0, 1.0).unwrap();
+        let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        // A box carries the six axis directions, six face placements and
+        // six planes — one entity each, however many faces reference them.
+        for row in [
+            "DIRECTION('',(1.0,0.,0.))",
+            "DIRECTION('',(-1.0,0.,0.))",
+            "DIRECTION('',(0.,1.0,0.))",
+            "DIRECTION('',(0.,-1.0,0.))",
+            "DIRECTION('',(0.,0.,1.0))",
+            "DIRECTION('',(0.,0.,-1.0))",
+        ] {
+            assert_eq!(text.matches(row).count(), 1, "{row}");
+        }
+        assert_eq!(text.matches("PLANE('',#").count(), 6);
+        assert_eq!(text.matches("AXIS2_PLACEMENT_3D(").count(), 6);
+        // The twelve edges have twelve distinct (origin, direction) lines.
+        assert_eq!(text.matches("LINE('',#").count(), 12);
+        // Topology keeps its identity: one vertex point per body vertex.
+        assert_eq!(
+            text.matches("VERTEX_POINT(").count(),
+            body.topo().len_vertices()
+        );
+        // The dedup did not change the geometry.
+        let bodies = read_bodies(&text);
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(sorted_points(&bodies[0]), sorted_points(&body));
     }
 
     /// A file written in a non-millimetre linear unit re-reads with the
