@@ -280,6 +280,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         score = Some(score_reference(rbvh, points, &combined));
                     }
                     if let Some(score) = score {
+                        let att = score.attribution.clone();
+                        let (m2s, s2m) = (score.mesh_to_surface, score.surface_to_mesh);
                         let ok = if truth.is_some() {
                             apply_score(&mut row, score, tol, checks)
                         } else {
@@ -293,6 +295,48 @@ pub fn run(args: &[String]) -> Result<(), String> {
                                 file_faces,
                             )
                         };
+                        if !ok {
+                            // Fail-row diagnostics: attribute the worst
+                            // samples to faces. Triangle samples map
+                            // directly; vertex samples (shared across faces
+                            // by the pool) take any incident triangle's
+                            // face.
+                            if let Some(att) = att {
+                                let mut tri_face =
+                                    Vec::with_capacity(combined.triangles.len());
+                                for (f, &c) in combined.face_counts.iter().enumerate() {
+                                    tri_face.extend(std::iter::repeat(f as u32).take(c as usize));
+                                }
+                                let nv = combined.vertices.len();
+                                let mut vtx_tri = vec![usize::MAX; nv];
+                                for (ti, tri) in combined.triangles.iter().enumerate() {
+                                    for &v in tri {
+                                        if vtx_tri[v as usize] == usize::MAX {
+                                            vtx_tri[v as usize] = ti;
+                                        }
+                                    }
+                                }
+                                let face_of = |ti: usize| -> String {
+                                    if ti == usize::MAX || ti >= tri_face.len() {
+                                        "unknown".to_string()
+                                    } else {
+                                        tri_face[ti].to_string()
+                                    }
+                                };
+                                let fwd_face = if att.fwd_sample < nv {
+                                    face_of(vtx_tri[att.fwd_sample])
+                                } else {
+                                    face_of(att.fwd_sample - nv)
+                                };
+                                let rev_face = face_of(att.rev_tri);
+                                if !row.detail.is_empty() {
+                                    row.detail.push_str("; ");
+                                }
+                                row.detail.push_str(&format!(
+                                    "worst m2s sample on face {fwd_face} (d {m2s:.4}); worst s2m point nearest our face {rev_face} (d {s2m:.4})"
+                                ));
+                            }
+                        }
                         scored += 1;
                         if ok {
                             passed += 1;
@@ -1071,6 +1115,17 @@ impl TruthSolid {
 struct Score {
     mesh_to_surface: f64,
     surface_to_mesh: f64,
+    /// Where the worst samples sit, for fail-row diagnostics: the
+    /// mesh->surface argmax (mesh sample index) and the surface->mesh argmax
+    /// (reference point with our nearest triangle). None for truth rows.
+    attribution: Option<ScoreAttribution>,
+}
+
+#[derive(Clone, Copy)]
+struct ScoreAttribution {
+    fwd_sample: usize,
+    rev_point: [f64; 3],
+    rev_tri: usize,
 }
 
 fn apply_score(row: &mut Row, score: Score, tol: f64, checks: bool) -> bool {
@@ -1135,17 +1190,41 @@ fn max_distance(
     sample: impl Fn(usize) -> [f64; 3] + Sync,
     distance: impl Fn([f64; 3]) -> f64 + Sync,
 ) -> f64 {
+    max_distance_at(count, sample, distance).0
+}
+
+/// The argmax companion: the max distance and one sample index attaining it
+/// (ties may pick any of the tied samples; the value is exact).
+fn max_distance_at(
+    count: usize,
+    sample: impl Fn(usize) -> [f64; 3] + Sync,
+    distance: impl Fn([f64; 3]) -> f64 + Sync,
+) -> (f64, usize) {
     const CHUNK: usize = 8192;
     (0..count.div_ceil(CHUNK))
         .into_par_iter()
         .map(|c| {
             let lo = c * CHUNK;
             let hi = (lo + CHUNK).min(count);
-            (lo..hi)
-                .map(|i| distance(sample(i)))
-                .fold(0.0_f64, |a, b| a.max(b))
+            (lo..hi).fold((0.0_f64, usize::MAX), |(bd, bi), i| {
+                let d = distance(sample(i));
+                if d > bd {
+                    (d, i)
+                } else {
+                    (bd, bi)
+                }
+            })
         })
-        .reduce(|| 0.0_f64, |a, b| a.max(b))
+        .reduce(
+            || (0.0_f64, usize::MAX),
+            |a, b| {
+                if b.0 > a.0 {
+                    b
+                } else {
+                    a
+                }
+            },
+        )
 }
 
 fn score_truth(
@@ -1185,6 +1264,7 @@ fn score_truth(
     Score {
         mesh_to_surface: max_fwd,
         surface_to_mesh: max_rev,
+        attribution: None,
     }
 }
 
@@ -1200,20 +1280,29 @@ fn point_mesh_distance(bvh: &Bvh, p: [f64; 3]) -> f64 {
 }
 
 fn score_reference(reference: &Bvh, reference_points: &[[f64; 3]], mesh: &Combined) -> Score {
-    let max_fwd = max_distance(
+    let (max_fwd, fwd_sample) = max_distance_at(
         mesh.vertices.len() + mesh.triangles.len(),
         |i| mesh_sample_point(mesh, i),
         |p| point_mesh_distance(reference, p),
     );
     let bvh = Bvh::build(&mesh.vertices, &mesh.triangles);
-    let max_rev = max_distance(
+    let (max_rev, rev_idx) = max_distance_at(
         reference_points.len(),
         |i| reference_points[i],
         |p| point_mesh_distance(&bvh, p),
     );
+    let (rev_dist, rev_tri) = bvh
+        .nearest_triangle(reference_points[rev_idx])
+        .map(|(d2, t)| (d2.sqrt().min(FAR), t))
+        .unwrap_or((FAR, usize::MAX));
     Score {
         mesh_to_surface: max_fwd,
         surface_to_mesh: max_rev,
+        attribution: Some(ScoreAttribution {
+            fwd_sample,
+            rev_point: reference_points[rev_idx],
+            rev_tri,
+        }),
     }
 }
 
@@ -1387,6 +1476,59 @@ impl<'a> Bvh<'a> {
             bvh.nodes = build_bvh_subtree(&mut bvh.order, &centroids, vertices, triangles);
         }
         bvh
+    }
+
+    /// Nearest stored triangle to `p`: squared distance and the triangle's
+    /// index in the caller's triangle slice.
+    fn nearest_triangle(&self, p: [f64; 3]) -> Option<(f64, usize)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best = f64::INFINITY;
+        let mut best_tri = usize::MAX;
+        let mut stack = vec![0usize];
+        while let Some(idx) = stack.pop() {
+            let Some(node) = self.nodes.get(idx) else {
+                continue;
+            };
+            match node {
+                BvhNode::Leaf {
+                    min,
+                    max,
+                    start,
+                    count,
+                } => {
+                    if aabb_point_dist_sq(*min, *max, p) >= best {
+                        continue;
+                    }
+                    for k in *start..*start + *count {
+                        let tri_idx = self.order[k];
+                        let tri = self.triangles[tri_idx];
+                        let a = vertex(self.vertices, tri[0]);
+                        let b = vertex(self.vertices, tri[1]);
+                        let c = vertex(self.vertices, tri[2]);
+                        let d = point_triangle_dist_sq(p, a, b, c);
+                        if d < best {
+                            best = d;
+                            best_tri = tri_idx;
+                        }
+                    }
+                }
+                BvhNode::Inner {
+                    min,
+                    max,
+                    left,
+                    right,
+                } => {
+                    if aabb_point_dist_sq(*min, *max, p) >= best {
+                        continue;
+                    }
+                    stack.push(*left);
+                    stack.push(*right);
+                }
+            }
+        }
+        Some((best, best_tri)).filter(|_| best.is_finite())
     }
 
     fn distance_sq(&self, p: [f64; 3]) -> f64 {
