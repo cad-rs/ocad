@@ -3916,6 +3916,25 @@ fn left_of_cycle(
     Err(BoolError::Undecidable("degenerate cycle witness".into()))
 }
 
+/// The witness 3D point of one uv piece: the mid-parameter point, except a
+/// closed full-turn circle piece. The rim's mid-parameter point sits on the
+/// rim itself, and the witness's eps offsets ride the partner's wall there
+/// — the closed-rim witness takes the circle's center instead, the one
+/// point the traversal encloses (the same construction [`left_of_cycle`]
+/// falls back to).
+fn piece_witness_point(piece: &UvPiece) -> Result<Point3<f64>, BoolError> {
+    let closed_turn = piece.ends.0 == piece.ends.1
+        && matches!(&piece.curve, Curve3::Circle(_))
+        && piece.range.1 - piece.range.0 >= std::f64::consts::PI;
+    match &piece.curve {
+        Curve3::Circle(c) if closed_turn => Ok(c.center()),
+        _ => piece
+            .curve
+            .point((piece.range.0 + piece.range.1) / 2.0)
+            .map_err(|_| BoolError::Missing),
+    }
+}
+
 /// Even-odd containment of a uv point against one cycle's piece chords.
 fn uv_even_odd(point: (f64, f64), cycle: &Cycle, pieces: &[UvPiece]) -> bool {
     let mut crossings = 0usize;
@@ -4041,11 +4060,7 @@ fn region_kept(
         let mut count = 0usize;
         for &(piece, _) in &outer.uses {
             let uv_piece = &pieces[piece];
-            let mid_param = (uv_piece.range.0 + uv_piece.range.1) / 2.0;
-            let mid3d = uv_piece
-                .curve
-                .point(mid_param)
-                .map_err(|_| BoolError::Missing)?;
+            let mid3d = piece_witness_point(uv_piece)?;
             let mid = ocad_topoalgo::surface_to_uv(&geometry.surface, mid3d)
                 .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()))?;
             let tau = std::f64::consts::TAU;
@@ -4231,17 +4246,7 @@ fn region_kept(
     let mut count = 0usize;
     for &(piece, _) in &outer.uses {
         let uv_piece = &pieces[piece];
-        let mid_param = (uv_piece.range.0 + uv_piece.range.1) / 2.0;
-        let mid3d = match &uv_piece.curve {
-            Curve3::Line(l) => l.point(mid_param),
-            Curve3::Circle(c) => c.point(mid_param),
-            Curve3::Ellipse(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) => {
-                return Err(BoolError::Missing);
-            }
-            Curve3::Trimmed(_) | Curve3::Offset(_) | Curve3::Spline(_) => {
-                return Err(BoolError::Missing);
-            }
-        };
+        let mid3d = piece_witness_point(uv_piece)?;
         let mid = ocad_topoalgo::surface_to_uv(&geometry.surface, mid3d)
             .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()))?;
         let tau = std::f64::consts::TAU;
