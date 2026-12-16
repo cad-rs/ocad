@@ -11,6 +11,7 @@
 //! See docs/requirements.md for the responsibilities of this crate.
 
 pub mod assembly;
+pub mod assembly_tree;
 pub mod brep;
 pub mod error;
 pub mod geom;
@@ -22,6 +23,7 @@ pub mod units;
 pub mod write;
 
 pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3};
+pub use assembly_tree::assembly_product_tree;
 pub use brep::{BrepError, shell_body, shell_model_body, solid_body};
 pub use error::StepError;
 pub use geom::{

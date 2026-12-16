@@ -65,7 +65,7 @@ fn usage() -> String {
      \n  report [--dir DIR] [--out DIR]\
      \n  diff   --old DIR --new DIR [--out FILE]\
      \n  import [--dir DIR] [--out FILE] [--filter TEXT] [--nist]\
-     \n  write-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist]\
+     \n  write-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--assembly] [--dump DIR]\
      \n  mesh   [--dir DIR] [--out FILE] [--filter TEXT] [--tolerance T] [--tolerances a,b,c] [--nist] [--write-meshes DIR]\n         [--reference-tolerance T] [--ref-dir DIR] [--occt-root DIR] [--refresh-reference] [--no-reference]"
         .into()
 }
@@ -787,6 +787,8 @@ fn cmd_write_roundtrip(args: &[String]) -> Result<(), String> {
     let mut out: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
     let mut with_nist = false;
+    let mut assembly_mode = false;
+    let mut dump: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -794,15 +796,18 @@ fn cmd_write_roundtrip(args: &[String]) -> Result<(), String> {
             "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
             "--nist" => with_nist = true,
+            "--assembly" => assembly_mode = true,
+            "--dump" => dump = Some(PathBuf::from(take_value(args, &mut i, "--dump")?)),
             other => return Err(format!("unknown write-roundtrip argument {other}")),
         }
         i += 1;
     }
     let out_path = out.unwrap_or_else(|| {
-        dir.join("report").join(if with_nist {
-            "write_roundtrip_nist.tsv"
-        } else {
-            "write_roundtrip.tsv"
+        dir.join("report").join(match (with_nist, assembly_mode) {
+            (true, true) => "write_roundtrip_nist_assembly.tsv",
+            (true, false) => "write_roundtrip_nist.tsv",
+            (false, true) => "write_roundtrip_assembly.tsv",
+            (false, false) => "write_roundtrip.tsv",
         })
     });
     let scanned = scan(&dir)?;
@@ -836,7 +841,13 @@ fn cmd_write_roundtrip(args: &[String]) -> Result<(), String> {
                 continue;
             }
         }
-        rows.push(write_roundtrip_part(path, part, kind));
+        rows.push(write_roundtrip_part(
+            path,
+            part,
+            kind,
+            assembly_mode,
+            dump.as_deref(),
+        ));
     }
     fs::create_dir_all(out_path.parent().unwrap_or_else(|| Path::new(".")))
         .map_err(|e| format!("cannot create report directory: {e}"))?;
@@ -858,6 +869,9 @@ fn cmd_write_roundtrip(args: &[String]) -> Result<(), String> {
         pcurves,
         windows
     );
+    for row in rows.iter().filter(|r| r.no_brep) {
+        println!("  no_brep: {}", row.part);
+    }
     for row in rows.iter().filter(|r| r.error.is_some()) {
         if let Some(err) = &row.error {
             println!("  {}: {}", row.part, err);
@@ -870,6 +884,7 @@ fn cmd_write_roundtrip(args: &[String]) -> Result<(), String> {
 struct RoundtripRow {
     part: String,
     kind: String,
+    mode: String,
     bodies_in: usize,
     bodies_out: usize,
     vertices_in: usize,
@@ -887,6 +902,11 @@ struct RoundtripRow {
     bbox_deviation: f64,
     volume_deviation: f64,
     no_brep: bool,
+    occurrences_in: usize,
+    occurrences_out: usize,
+    names_ok: bool,
+    transforms_ok: bool,
+    instances_ok: bool,
     error: Option<String>,
 }
 
@@ -965,10 +985,17 @@ fn body_volume_deviation(left: &[ocad_brep::Body], right: &[ocad_brep::Body]) ->
     worst
 }
 
-fn write_roundtrip_part(path: &Path, part: &str, kind: &str) -> RoundtripRow {
+fn write_roundtrip_part(
+    path: &Path,
+    part: &str,
+    kind: &str,
+    assembly_mode: bool,
+    dump: Option<&Path>,
+) -> RoundtripRow {
     let mut row = RoundtripRow {
         part: part.to_string(),
         kind: kind.to_string(),
+        mode: "flat".to_string(),
         bodies_in: 0,
         bodies_out: 0,
         vertices_in: 0,
@@ -986,22 +1013,24 @@ fn write_roundtrip_part(path: &Path, part: &str, kind: &str) -> RoundtripRow {
         bbox_deviation: 0.0,
         volume_deviation: 0.0,
         no_brep: false,
+        occurrences_in: 0,
+        occurrences_out: 0,
+        names_ok: true,
+        transforms_ok: true,
+        instances_ok: true,
         error: None,
-    };
-    let finish = |row: &mut RoundtripRow, error: String| {
-        row.error = Some(error);
     };
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) => {
-            finish(&mut row, format!("read: {e}"));
+            row.error = Some(format!("read: {e}"));
             return row;
         }
     };
     let file = match parse_step(&bytes) {
         Ok(file) => file,
         Err(e) => {
-            finish(&mut row, e);
+            row.error = Some(e);
             return row;
         }
     };
@@ -1013,11 +1042,11 @@ fn write_roundtrip_part(path: &Path, part: &str, kind: &str) -> RoundtripRow {
     let bodies = match file.instantiated_bodies(&tolerances) {
         Ok(bodies) if !bodies.is_empty() => bodies,
         Ok(_) => {
-            finish(&mut row, "no brep bodies".to_string());
+            row.error = Some("no brep bodies".to_string());
             return row;
         }
         Err(e) => {
-            finish(&mut row, format!("instantiate: {e}"));
+            row.error = Some(format!("instantiate: {e}"));
             return row;
         }
     };
@@ -1029,36 +1058,87 @@ fn write_roundtrip_part(path: &Path, part: &str, kind: &str) -> RoundtripRow {
     row.solids_in = s;
     row.pcurves_in = p;
     row.windows_in = w;
-    let parts: Vec<ocad_step::StepPart<'_>> = bodies
-        .iter()
-        .map(|body| ocad_step::StepPart {
-            body,
-            name: String::new(),
-            colour: None,
-        })
-        .collect();
-    let text = match ocad_step::write_parts(&parts, &ocad_step::StepWriteOptions::default()) {
-        Ok(text) => text,
-        Err(e) => {
-            finish(&mut row, format!("write: {e}"));
-            return row;
+    // The assembly path keeps the product tree: occurrences carry the
+    // placement records, shared definitions stay shared through equal share
+    // keys. Flat files (and files without a unique root) write flat.
+    let assembly_tree = if assembly_mode && !file.assembly().occurrences.is_empty() {
+        match ocad_step::assembly_product_tree(&file, &tolerances) {
+            Ok(Some(tree)) => Some(tree),
+            Ok(None) => None,
+            Err(e) => {
+                row.error = Some(format!("assembly tree: {e}"));
+                return row;
+            }
+        }
+    } else {
+        None
+    };
+    let original_facts: Vec<OccurrenceFact>;
+    let original_counts: BTreeMap<String, usize>;
+    let text = match &assembly_tree {
+        Some(tree) => {
+            row.mode = "assembly".to_string();
+            row.occurrences_in = file.assembly().occurrences.len();
+            original_facts = occurrence_facts(&file, file.assembly_root().unwrap_or(0));
+            original_counts = definition_body_counts(&file, &tolerances);
+            match ocad_step::write_assembly(tree, &ocad_step::StepWriteOptions::default()) {
+                Ok(text) => text,
+                Err(e) => {
+                    row.error = Some(format!("write assembly: {e}"));
+                    return row;
+                }
+            }
+        }
+        None => {
+            original_facts = Vec::new();
+            original_counts = BTreeMap::new();
+            let parts: Vec<ocad_step::StepPart> = bodies
+                .iter()
+                .map(|body| ocad_step::StepPart {
+                    body: body.clone(),
+                    name: String::new(),
+                    colour: None,
+                })
+                .collect();
+            match ocad_step::write_parts(&parts, &ocad_step::StepWriteOptions::default()) {
+                Ok(text) => text,
+                Err(e) => {
+                    row.error = Some(format!("write: {e}"));
+                    return row;
+                }
+            }
         }
     };
+    if let Some(dump) = dump {
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "part".to_string());
+        let dump_path = dump.join(format!("{stem}.step"));
+        if let Err(e) = fs::create_dir_all(dump) {
+            row.error = Some(format!("dump dir: {e}"));
+            return row;
+        }
+        if let Err(e) = fs::write(&dump_path, &text) {
+            row.error = Some(format!("dump: {e}"));
+            return row;
+        }
+    }
     let back = match parse_step(text.as_bytes()) {
         Ok(back) => back,
         Err(e) => {
-            finish(&mut row, format!("reparse: {e}"));
+            row.error = Some(format!("reparse: {e}"));
             return row;
         }
     };
     let bodies_back = match back.instantiated_bodies(&tolerances) {
         Ok(bodies) if !bodies.is_empty() => bodies,
         Ok(_) => {
-            finish(&mut row, "no bodies after write".to_string());
+            row.error = Some("no bodies after write".to_string());
             return row;
         }
         Err(e) => {
-            finish(&mut row, format!("re-instantiate: {e}"));
+            row.error = Some(format!("re-instantiate: {e}"));
             return row;
         }
     };
@@ -1079,16 +1159,15 @@ fn write_roundtrip_part(path: &Path, part: &str, kind: &str) -> RoundtripRow {
             .max((amin - bmin).norm());
     }
     row.volume_deviation = body_volume_deviation(&bodies, &bodies_back);
-    let mismatches = row.bodies_in != row.bodies_out
+    let mut problems: Vec<String> = Vec::new();
+    if row.bodies_in != row.bodies_out
         || row.vertices_in != row.vertices_out
         || row.edges_in != row.edges_out
         || row.faces_in != row.faces_out
         || row.solids_in != row.solids_out
-        || row.bbox_deviation > 1e-6
-        || row.volume_deviation > 1e-9;
-    if mismatches {
-        row.error = Some(format!(
-            "round-trip mismatch: bodies {}/{} vertices {}/{} edges {}/{} faces {}/{} solids {}/{} bbox {:.3e} volume {:.3e}",
+    {
+        problems.push(format!(
+            "bodies {}/{} vertices {}/{} edges {}/{} faces {}/{} solids {}/{}",
             row.bodies_in,
             row.bodies_out,
             row.vertices_in,
@@ -1098,19 +1177,170 @@ fn write_roundtrip_part(path: &Path, part: &str, kind: &str) -> RoundtripRow {
             row.faces_in,
             row.faces_out,
             row.solids_in,
-            row.solids_out,
-            row.bbox_deviation,
-            row.volume_deviation
+            row.solids_out
         ));
+    }
+    if row.bbox_deviation > 1e-6 {
+        problems.push(format!("bbox {:.3e}", row.bbox_deviation));
+    }
+    if row.volume_deviation > 1e-9 {
+        problems.push(format!("volume {:.3e}", row.volume_deviation));
+    }
+    if assembly_tree.is_some() {
+        row.occurrences_out = back.assembly().occurrences.len();
+        let back_facts = occurrence_facts(&back, back.assembly_root().unwrap_or(0));
+        let back_counts = definition_body_counts(&back, &tolerances);
+        if row.occurrences_in != row.occurrences_out {
+            problems.push(format!(
+                "occurrences {}/{}",
+                row.occurrences_in, row.occurrences_out
+            ));
+        }
+        let mut names_in: BTreeMap<&str, usize> = BTreeMap::new();
+        for fact in &original_facts {
+            *names_in.entry(fact.name.as_str()).or_insert(0) += 1;
+        }
+        let mut names_back: BTreeMap<&str, usize> = BTreeMap::new();
+        for fact in &back_facts {
+            *names_back.entry(fact.name.as_str()).or_insert(0) += 1;
+        }
+        row.names_ok = names_in == names_back;
+        if !row.names_ok {
+            problems.push(format!("names {names_in:?} vs {names_back:?}"));
+        }
+        row.transforms_ok = match_occurrence_facts(&original_facts, &back_facts, 1e-6).is_none();
+        if !row.transforms_ok {
+            problems.push("transforms mismatch".to_string());
+        }
+        row.instances_ok = row.transforms_ok && original_counts == back_counts;
+        if original_counts != back_counts {
+            problems.push(format!(
+                "definition bodies {original_counts:?} vs {back_counts:?}"
+            ));
+        }
+    }
+    if !problems.is_empty() {
+        row.error = Some(format!("round-trip mismatch: {}", problems.join("; ")));
     }
     row
 }
 
+/// One placed child subtree: occurrence label, parent-frame transform, and
+/// the transformed conservative bounds of the whole child subtree.
+struct OccurrenceFact {
+    name: String,
+    transform: ocad_math::Rigid3,
+    bounds: Option<(nalgebra::Point3<f64>, nalgebra::Point3<f64>)>,
+}
+
+/// Flattens the occurrence tree below `definition` in walk order.
+fn occurrence_facts(file: &MappedFile, definition: u64) -> Vec<OccurrenceFact> {
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    collect_facts(file, definition, &mut out, &mut stack);
+    out
+}
+
+fn collect_facts(
+    file: &MappedFile,
+    definition: u64,
+    out: &mut Vec<OccurrenceFact>,
+    stack: &mut Vec<u64>,
+) {
+    for occurrence in file.occurrences_of(definition) {
+        if stack.contains(&occurrence.child_definition) {
+            continue;
+        }
+        let transform = file
+            .occurrence_transform(occurrence)
+            .map(|r| r.to_math())
+            .unwrap_or_else(ocad_math::Rigid3::identity);
+        let bounds = file
+            .definition_bounds(occurrence.child_definition)
+            .map(|(min, max)| {
+                let assembly_transform = ocad_step::Rigid3 {
+                    rotation: transform.rotation,
+                    translation: transform.translation,
+                };
+                let (tmin, tmax) = assembly_transform.transform_bounds(&min, &max);
+                (tmin, tmax)
+            });
+        out.push(OccurrenceFact {
+            name: occurrence.name.clone(),
+            transform,
+            bounds,
+        });
+        stack.push(occurrence.child_definition);
+        collect_facts(file, occurrence.child_definition, out, stack);
+        stack.pop();
+    }
+}
+
+/// Greedily pairs each original occurrence fact with the closest written
+/// fact (equal label, transform distance, bounds distance); `None` when
+/// every original fact found a unique partner within tolerance.
+fn match_occurrence_facts(
+    original: &[OccurrenceFact],
+    written: &[OccurrenceFact],
+    tolerance: f64,
+) -> Option<String> {
+    if original.len() != written.len() {
+        return Some(format!("fact count {}/{}", original.len(), written.len()));
+    }
+    let mut used = vec![false; written.len()];
+    for fact in original {
+        let mut best: Option<(usize, f64)> = None;
+        for (index, candidate) in written.iter().enumerate() {
+            if used[index] || candidate.name != fact.name {
+                continue;
+            }
+            let dr = candidate.transform.rotation - fact.transform.rotation;
+            let dt = candidate.transform.translation - fact.transform.translation;
+            let mut distance = dr.norm() + dt.norm();
+            match (fact.bounds, candidate.bounds) {
+                (Some((amin, amax)), Some((bmin, bmax))) => {
+                    distance = distance.max((amin - bmin).norm()).max((amax - bmax).norm());
+                }
+                (None, None) => {}
+                _ => distance += f64::INFINITY,
+            }
+            if distance <= tolerance && best.is_none_or(|(_, d)| distance < d) {
+                best = Some((index, distance));
+            }
+        }
+        match best {
+            Some((index, _)) => used[index] = true,
+            None => {
+                return Some(format!(
+                    "no partner for occurrence '{}' within {tolerance}",
+                    fact.name
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Local body count per product name (definitions are keyed by label because
+/// the written file allocates fresh entity ids).
+fn definition_body_counts(file: &MappedFile, tolerances: &Tolerances) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for product in &file.assembly().products {
+        let bodies = file
+            .definition_bodies(product.definition, tolerances)
+            .unwrap_or_default()
+            .len();
+        *counts.entry(product.name.clone()).or_insert(0) += bodies;
+    }
+    counts
+}
+
 fn write_roundtrip_tsv(path: &Path, rows: &[RoundtripRow]) -> Result<(), String> {
     let mut out = String::from(
-        "part\tkind\tbodies_in\tbodies_out\tvertices_in\tvertices_out\tedges_in\tedges_out\t\
+        "part\tkind\tmode\tbodies_in\tbodies_out\tvertices_in\tvertices_out\tedges_in\tedges_out\t\
 faces_in\tfaces_out\tsolids_in\tsolids_out\tpcurves_in\tpcurves_out\twindows_in\twindows_out\t\
-bbox_deviation\tvolume_deviation\tno_brep\terror\n",
+bbox_deviation\tvolume_deviation\tno_brep\toccurrences_in\toccurrences_out\tnames_ok\t\
+transforms_ok\tinstances_ok\terror\n",
     );
     for row in rows {
         let error = row
@@ -1120,9 +1350,10 @@ bbox_deviation\tvolume_deviation\tno_brep\terror\n",
             .replace(['\t', '\n', '\r'], " ");
         let _ = writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6e}\t{:.6e}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6e}\t{:.6e}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             row.part,
             row.kind,
+            row.mode,
             row.bodies_in,
             row.bodies_out,
             row.vertices_in,
@@ -1140,6 +1371,11 @@ bbox_deviation\tvolume_deviation\tno_brep\terror\n",
             row.bbox_deviation,
             row.volume_deviation,
             row.no_brep,
+            row.occurrences_in,
+            row.occurrences_out,
+            row.names_ok,
+            row.transforms_ok,
+            row.instances_ok,
             error
         );
     }

@@ -11,6 +11,13 @@
 //! complex B-spline records, `SURFACE_CURVE`-free edge curves, vertex
 //! loops for degenerated pole edges, oriented shell wrappers for reversed
 //! shells, and the presentation chain for item colours.
+//!
+//! Assembly trees follow the reference writer's reuse contract: a child
+//! product whose [`StepProduct::share_key`] was already written keeps its
+//! single product chain and shape representation, and every occurrence
+//! adds only its own usage record, placement shape, frame transform and
+//! context-dependent relationship. Occurrence usage records get unique
+//! sequential id strings, matching the reference's uniqueness rule.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -103,33 +110,60 @@ impl Default for StepWriteOptions {
 
 /// One body with its export name and optional fill colour.
 #[derive(Debug, Clone)]
-pub struct StepPart<'a> {
+pub struct StepPart {
     /// Body to export.
-    pub body: &'a Body,
+    pub body: Body,
     /// Name written on the body's B-rep item.
     pub name: String,
     /// Optional RGB fill colour (components in `0..=1`).
     pub colour: Option<[f64; 3]>,
 }
 
+impl<'a> From<&'a Body> for StepPart {
+    fn from(body: &'a Body) -> Self {
+        Self {
+            body: body.clone(),
+            name: String::new(),
+            colour: None,
+        }
+    }
+}
+
 /// One assembly node: a named product, its own geometry, and the children
 /// placed inside it.
 #[derive(Debug, Clone)]
-pub struct StepProduct<'a> {
+pub struct StepProduct {
     /// Product name.
     pub name: String,
+    /// Identity of this node across the tree: nodes with equal keys share
+    /// one written product chain and shape representation, and every
+    /// occurrence of them only adds its placement records. `None` keeps
+    /// nodes unshared (each occurrence writes its own geometry).
+    pub share_key: Option<u64>,
     /// Geometry carried directly by this product (empty for pure assemblies).
-    pub parts: Vec<StepPart<'a>>,
+    pub parts: Vec<StepPart>,
     /// Children placed in this product's frame, in occurrence order.
-    pub children: Vec<StepOccurrence<'a>>,
+    pub children: Vec<StepOccurrence>,
+}
+
+impl StepProduct {
+    /// A single product holding `parts` with no children and no share key.
+    pub fn from_parts(name: impl Into<String>, parts: Vec<StepPart>) -> Self {
+        Self {
+            name: name.into(),
+            share_key: None,
+            parts,
+            children: Vec::new(),
+        }
+    }
 }
 
 /// One child occurrence: a child product and the rigid transform that maps
 /// its frame into the parent product's frame.
 #[derive(Debug, Clone)]
-pub struct StepOccurrence<'a> {
+pub struct StepOccurrence {
     /// The child product.
-    pub child: StepProduct<'a>,
+    pub child: StepProduct,
     /// Child-local frame to parent-frame transform.
     pub transform: Rigid3,
 }
@@ -163,14 +197,7 @@ pub fn write_step(bodies: &[&Body], options: &StepWriteOptions) -> Result<String
     if bodies.is_empty() {
         return Err(WriteError::NoBodies);
     }
-    let parts: Vec<StepPart<'_>> = bodies
-        .iter()
-        .map(|&body| StepPart {
-            body,
-            name: String::new(),
-            colour: None,
-        })
-        .collect();
+    let parts: Vec<StepPart> = bodies.iter().map(|body| StepPart::from(*body)).collect();
     write_parts(&parts, options)
 }
 
@@ -178,18 +205,11 @@ pub fn write_step(bodies: &[&Body], options: &StepWriteOptions) -> Result<String
 ///
 /// The bodies share one product and one shape representation, matching the
 /// single-part shape every reference writer emits for a non-assembly file.
-pub fn write_parts(
-    parts: &[StepPart<'_>],
-    options: &StepWriteOptions,
-) -> Result<String, WriteError> {
+pub fn write_parts(parts: &[StepPart], options: &StepWriteOptions) -> Result<String, WriteError> {
     if parts.is_empty() {
         return Err(WriteError::NoBodies);
     }
-    let root = StepProduct {
-        name: options.product_name.clone(),
-        parts: parts.to_vec(),
-        children: Vec::new(),
-    };
+    let root = StepProduct::from_parts(options.product_name.clone(), parts.to_vec());
     write_assembly(&root, options)
 }
 
@@ -199,9 +219,12 @@ pub fn write_parts(
 /// representation; each child occurrence carries a
 /// `NEXT_ASSEMBLY_USAGE_OCCURRENCE`, a `PRODUCT_DEFINITION_SHAPE` and an
 /// `ITEM_DEFINED_TRANSFORMATION` placement. Geometry is written once per
-/// part, in the part's own frame; occurrences carry the placement.
+/// part, in the part's own frame; occurrences carry the placement. Children
+/// whose [`StepProduct::share_key`] repeats reuse the already-written chain
+/// and representation, so a shared definition's geometry appears once in the
+/// file no matter how many occurrences place it.
 pub fn write_assembly(
-    root: &StepProduct<'_>,
+    root: &StepProduct,
     options: &StepWriteOptions,
 ) -> Result<String, WriteError> {
     let uncertainty = product_tolerance(root).max(1e-6);
@@ -215,10 +238,10 @@ pub fn write_assembly(
 
 /// The largest tolerance across a product subtree's bodies; written as the
 /// file's uncertainty so a reader reconstructs edges with the same limits.
-fn product_tolerance(product: &StepProduct<'_>) -> f64 {
+fn product_tolerance(product: &StepProduct) -> f64 {
     let mut worst = 0.0f64;
     for part in &product.parts {
-        let body = part.body;
+        let body = &part.body;
         let topo = body.topo();
         for index in 0..topo.len_edges() {
             if let Ok(edge) = body.edge(EdgeId(index as u32)) {
@@ -243,6 +266,7 @@ fn product_tolerance(product: &StepProduct<'_>) -> f64 {
 }
 
 /// A product node after its chain, representation and placement axes exist.
+#[derive(Debug, Clone)]
 struct WrittenProduct {
     /// `PRODUCT_DEFINITION` id.
     definition: u64,
@@ -262,6 +286,12 @@ struct Context {
     context: u64,
     context_2d: u64,
     any_geometry: bool,
+    /// Already-written products by share key: one chain, one representation,
+    /// referenced by every occurrence of the same definition.
+    written: BTreeMap<u64, WrittenProduct>,
+    /// Unique sequential occurrence id strings (the reference writer's
+    /// uniqueness rule for usage records).
+    occurrence_count: usize,
 }
 
 impl Context {
@@ -308,6 +338,8 @@ impl Context {
             context,
             context_2d,
             any_geometry: false,
+            written: BTreeMap::new(),
+            occurrence_count: 0,
         })
     }
 
@@ -315,7 +347,7 @@ impl Context {
     /// and representation so the parent can wire an occurrence.
     fn write_product(
         &mut self,
-        product: &StepProduct<'_>,
+        product: &StepProduct,
         is_child: bool,
     ) -> Result<WrittenProduct, WriteError> {
         let mut items = Vec::new();
@@ -332,7 +364,7 @@ impl Context {
             }
             let body_items = {
                 let mut writer = BodyWriter::new(&mut self.builder, self.context_2d);
-                writer.write_body(part.body, &part.name)?
+                writer.write_body(&part.body, &part.name)?
             };
             let mut part_items = Vec::with_capacity(body_items.len());
             for (item, is_solid) in body_items {
@@ -361,10 +393,23 @@ impl Context {
             None
         };
         // Children first: their definitions and representations must exist
-        // before the parent's occurrence records reference them.
+        // before the parent's occurrence records reference them. A shared
+        // child (equal share key) reuses the written chain; only the
+        // occurrence records are written per instance.
         let mut children = Vec::with_capacity(product.children.len());
         for child in &product.children {
-            let written = self.write_product(&child.child, true)?;
+            let written = match child.child.share_key {
+                Some(key) => {
+                    if let Some(shared) = self.written.get(&key) {
+                        shared.clone()
+                    } else {
+                        let fresh = self.write_product(&child.child, true)?;
+                        self.written.insert(key, fresh.clone());
+                        fresh
+                    }
+                }
+                None => self.write_product(&child.child, true)?,
+            };
             let placement = self.placement_axis(child.transform)?;
             children.push((written, placement));
         }
@@ -433,7 +478,9 @@ impl Context {
     }
 
     /// One occurrence: the usage record, its placement shape, the frame
-    /// transform and the context-dependent relationship.
+    /// transform and the context-dependent relationship. The usage record's
+    /// id string is unique per occurrence (a shared child is referenced by
+    /// several of them); the name carries the child product's label.
     fn occurrence(
         &mut self,
         parent: u64,
@@ -441,12 +488,13 @@ impl Context {
         child: &WrittenProduct,
         placement: u64,
     ) -> Result<(), WriteError> {
+        self.occurrence_count += 1;
         let origin = child
             .origin_axis
             .ok_or(WriteError::Invalid("child has no origin axis"))?;
         let nauo = self.builder.add(format!(
             "NEXT_ASSEMBLY_USAGE_OCCURRENCE('{}','{}','',#{parent},#{},$)",
-            child.definition,
+            self.occurrence_count,
             escape_text(&child.name),
             child.definition
         ));
@@ -1767,7 +1815,7 @@ mod tests {
     fn writes_part_names_and_fill_colours() {
         let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
         let part = StepPart {
-            body: &body,
+            body,
             name: "plate 'A' Ω".to_string(),
             colour: Some([0.25, 0.5, 0.75]),
         };
@@ -1796,7 +1844,7 @@ mod tests {
         assert!(write_step(&[&body], &StepWriteOptions::default()).is_err());
         let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
         let part = StepPart {
-            body: &body,
+            body,
             name: String::new(),
             colour: Some([1.5, 0.0, 0.0]),
         };
@@ -1994,16 +2042,18 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let post = box_solid([2.0, 0.0, 0.0], 2.0, 2.0, 2.0).unwrap();
         let root = StepProduct {
             name: "root".to_string(),
+            share_key: None,
             parts: vec![StepPart {
-                body: &base,
+                body: base,
                 name: "base".to_string(),
                 colour: None,
             }],
             children: vec![StepOccurrence {
                 child: StepProduct {
                     name: "post".to_string(),
+                    share_key: Some(7),
                     parts: vec![StepPart {
-                        body: &post,
+                        body: post,
                         name: "post".to_string(),
                         colour: None,
                     }],
@@ -2051,5 +2101,111 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         assert!((xs[0] - 0.0).abs() < 1e-9, "base min x {}", xs[0]);
         assert!((xs[1] - 7.0).abs() < 1e-9, "child min x {}", xs[1]);
+    }
+
+    fn parse_step_text(text: &str) -> crate::geom::MappedFile {
+        let mut driver = Driver::new();
+        let mut mapper = GeometryMapper::new();
+        driver.feed(text.as_bytes(), &mut mapper).unwrap();
+        driver.finish(&mut mapper).unwrap();
+        mapper.finalize().unwrap()
+    }
+
+    /// A definition placed twice must keep its single product chain and
+    /// geometry: the file carries one solid and two usage records, and the
+    /// re-read tree resolves both placements back to distinct transforms.
+    #[test]
+    fn writes_a_shared_child_definition_once() {
+        let bolt = cylinder_solid(1.0, 4.0).unwrap();
+        let child = StepProduct {
+            name: "bolt".to_string(),
+            share_key: Some(42),
+            parts: vec![StepPart::from(&bolt)],
+            children: Vec::new(),
+        };
+        let root = StepProduct {
+            name: "plate".to_string(),
+            share_key: Some(1),
+            parts: Vec::new(),
+            children: vec![
+                StepOccurrence {
+                    child: child.clone(),
+                    transform: Rigid3::new(
+                        nalgebra::Matrix3::identity(),
+                        nalgebra::Vector3::new(0.0, 0.0, 0.0),
+                    ),
+                },
+                StepOccurrence {
+                    child,
+                    transform: Rigid3::new(
+                        nalgebra::Matrix3::identity(),
+                        nalgebra::Vector3::new(10.0, 0.0, 0.0),
+                    ),
+                },
+            ],
+        };
+        let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
+        assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 1);
+        assert_eq!(text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), 2);
+        assert!(text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','bolt'"));
+        assert!(text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','bolt'"));
+        let file = parse_step_text(&text);
+        assert_eq!(file.assembly.occurrences.len(), 2);
+        let transforms: Vec<_> = file
+            .assembly
+            .occurrences
+            .iter()
+            .map(|o| file.occurrence_transform(o).unwrap())
+            .collect();
+        assert!((transforms[0].translation.x - 0.0).abs() < 1e-12);
+        assert!((transforms[1].translation.x - 10.0).abs() < 1e-12);
+        assert!(file.assembly_root().is_some());
+        let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 2, "both occurrences instantiate");
+        let (min, max) = file.instantiated_bounds().unwrap();
+        assert!((min.x - -1.0).abs() < 1e-9 && (max.x - 11.0).abs() < 1e-9);
+    }
+
+    /// A root with no own geometry is a pure assembly: its representation
+    /// holds only the placement axes, and the children still resolve.
+    #[test]
+    fn writes_a_pure_assembly_root() {
+        let a = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let b = box_solid([0.0, 0.0, 0.0], 2.0, 2.0, 2.0).unwrap();
+        let root = StepProduct {
+            name: "stack".to_string(),
+            share_key: None,
+            parts: Vec::new(),
+            children: vec![
+                StepOccurrence {
+                    child: StepProduct::from_parts("lower", vec![StepPart::from(&a)]),
+                    transform: Rigid3::identity(),
+                },
+                StepOccurrence {
+                    child: StepProduct::from_parts("upper", vec![StepPart::from(&b)]),
+                    transform: Rigid3::new(
+                        nalgebra::Matrix3::identity(),
+                        nalgebra::Vector3::new(0.0, 0.0, 5.0),
+                    ),
+                },
+            ],
+        };
+        let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
+        let file = parse_step_text(&text);
+        let root_def = file.assembly_root().expect("pure assembly root");
+        let product = file.product_of_definition(root_def).unwrap();
+        assert_eq!(product.name, "stack");
+        let root_rep = product.shape_rep.expect("root shape representation");
+        let items = &file.assembly.rep_items[&root_rep];
+        // Only the two placement axes, no solid item.
+        assert_eq!(items.len(), 2, "root items {items:?}");
+        assert!(file.definition_solids(root_def).is_empty());
+        let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 2);
+        let (min, max) = file.instantiated_bounds().unwrap();
+        assert!(
+            (max.z - 7.0).abs() < 1e-9,
+            "stacked bounds {min:?}..{max:?}"
+        );
     }
 }
