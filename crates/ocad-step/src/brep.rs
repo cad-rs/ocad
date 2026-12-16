@@ -1310,6 +1310,7 @@ impl MappedFile {
     pub fn instantiated_bodies(&self, t: &Tolerances) -> Result<Vec<Body>, BrepError> {
         let mut out = Vec::new();
         if self.assembly.occurrences.is_empty() {
+            let mut covered = Vec::new();
             if !self.assembly.products.is_empty() {
                 let mut seen = Vec::new();
                 for product in &self.assembly.products {
@@ -1317,20 +1318,33 @@ impl MappedFile {
                         continue;
                     }
                     seen.push(product.definition);
+                    for item in self.connected_definition_items(product.definition) {
+                        if !covered.contains(&item) {
+                            covered.push(item);
+                        }
+                    }
                     let local = self.definition_bodies(product.definition, t)?;
                     out.extend(local);
                 }
             }
             // The product chain can miss the geometry on files whose product
-            // structure is incomplete; the B-rep records are still the truth,
-            // so fall back to record order rather than reporting no shape.
-            if out.is_empty() {
-                for solid in &self.solids {
-                    out.push(solid_body(self, solid.id, t)?);
+            // structure is incomplete: shape representations only carry a
+            // subset of the records, leaving solids and shell models that no
+            // representation references at all. The B-rep records are still
+            // the truth, so append whatever the chain did not cover, in
+            // record order (a fully covered or product-less file therefore
+            // keeps its previous output).
+            for solid in &self.solids {
+                if covered.contains(&solid.id) {
+                    continue;
                 }
-                for model in &self.shell_models {
-                    out.push(shell_model_body(self, model.id, t)?);
+                out.push(solid_body(self, solid.id, t)?);
+            }
+            for model in &self.shell_models {
+                if covered.contains(&model.id) {
+                    continue;
                 }
+                out.push(shell_model_body(self, model.id, t)?);
             }
             return Ok(out);
         }
@@ -1612,6 +1626,44 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert_eq!(product.identifier, "p1");
         assert_eq!(product.name, "Part One");
         assert_eq!(product.description, "desc");
+    }
+
+    #[test]
+    fn instantiated_bodies_supplements_unreferenced_records() {
+        // The product chain only reaches the shell model in the shape
+        // representation; the void solid and the oriented shell model stand
+        // free, so they are appended in record order.
+        let file = parse_text(QUAD_SHELLS);
+        let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 3);
+        let sheets = bodies
+            .iter()
+            .filter(|b| b.topo().len_solids() == 0 && b.topo().len_shells() == 1)
+            .count();
+        let voids = bodies
+            .iter()
+            .filter(|b| b.topo().len_solids() == 1 && b.topo().len_shells() == 2)
+            .count();
+        assert_eq!(sheets, 2);
+        assert_eq!(voids, 1);
+    }
+
+    #[test]
+    fn instantiated_bodies_does_not_duplicate_covered_records() {
+        let text = QUAD_SHELLS.replace(
+            "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n",
+            "#45=SHAPE_REPRESENTATION('SR',(#38,#39,#40),$);\n",
+        );
+        let file = parse_text(&text);
+        let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(
+            bodies
+                .iter()
+                .map(|b| b.topo().len_faces())
+                .sum::<usize>(),
+            3
+        );
     }
 
     #[test]
