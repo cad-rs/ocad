@@ -155,7 +155,7 @@ pub struct RunReport {
 /// separated; `all` enables everything) formatted to stderr. Installed at
 /// the run entry points because the kernel itself holds no environment
 /// access and no I/O.
-fn install_trace_sink() {
+pub(crate) fn install_trace_sink() {
     static CHANNELS: std::sync::OnceLock<Option<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
     let _ = ocad_modeling::trace::set_sink(ocad_modeling::trace::TraceSink {

@@ -4757,3 +4757,90 @@ pin 与白盒证据存 temp/bug29994_pin_i31.log。改动仅一处: march_imp_pa
   modeling 25 / brep 5 / draw 137 全绿; fmt+clippy 过。
 - §59.2 缺口 3 (interpolate_curve_chord 样条过冲 F=-0.03) 独立待修,
   不阻塞判绿 (案只 gate count+length)。
+
+## 65. bool 基础套件 8 存量失败: 调研定案与下片设计 (2026-12-16, 布尔容量片 5 调研轮)
+
+**本片定位**: 按用户指令先调研再动手——bool 套件 8 失败(box×cyl
+through/inside/disjoint 全族)的三类病理白盒定位 + OCCT 与七家内核的
+无交/内含/多实体机制全查;**机制改动未落**(行走/uv 层的多机制耦合在
+共享树竞争下不宜冒进,boolean.rs 保持 I31 态,全扫 90/29 与 C1 逐案
+一致,sliceD1 零回归);交付物 = 下片的完整设计。附带落定: boolean
+套件入口补装 trace sink(OCAD_TRACE 通道从此在 `ocad-draw boolean`
+下可用,runner.rs/suite_boolean.rs 两处)。
+
+### 65.1 病理定位 (OCAD_TRACE 白盒实证)
+
+- **(a) 无交/内含 (empty result 类, 4 案)**: 面上无截面件时, 墙面
+  (圆柱/挤出) 的整面带状区域**在环行走中不成形**——两道机制纠缠:
+  ①seam_fix 的 arcs-first 排序把 pieces 数组打乱出环序, 其顶点分支
+  钉扎把整圈 rim 的 uv 塌到缝分支点(带状多边形弦和=0, group_cycles
+  按 area>0 分 outer 把带状环当 hole 丢弃); ②revolution 臂的
+  loop-order cursor(62.2 的"无 pcurve 管线对应物")对圆柱统一后,
+  缝顶点的 ±2π raw 噪声使 cursor 链在整圈墙上失配(半周期回绕边界
+  处 ±1 turn), 行走闭合失败。caps 的 fallback 见证点落在 rim 上
+  (uv 累积用 piece 中参数点 = rim 点 → probe OnBoundary → drop),
+  修正(闭件取圆心, left_of_cycle 同构)已验证可独立落。
+- **(b) Cut 内含刀具 (box_cut_cyl_inside, 体积已对 62.43 但空腔壁
+  丢失)**: B 侧墙带区域成形后, region_kept 的 op_keeps 表
+  (Cut, B, Inside) = true 本就保留空腔壁——被 (a) 的区域不成形
+  连带阻塞, (a) 解则 (b) 解。
+- **(c) 边用次校验 (box_cut/fuse_cyl_through)**: 体积正确
+  (14.4292/17.5708) 但 through-hole rim 的截面件与工具墙 rim 件
+  weld 未合并(单用 1+0)——同样被 (a) 连带(墙区域缺失 → rim 件
+  只有一侧用户), (a) 解则 (c) 解。
+- **(d) cyl_cut_box_segment**: 行走卡链 (node 11, chain 1 of 10) —
+  独立缺陷, 平面×柱面截断的环行走, 未深挖 (与 (a) 不同源)。
+
+### 65.2 参考机制 (OCCT + 七家, file:line 全录于调研报告)
+
+- **OCCT**: 无"无截面即报错"分支——PaveFiller 只算真实干涉,
+  **Builder 阶段 FillImagesSolids→FillIn3DParts
+  (BOPAlgo_Builder_3.cxx:60-93, 97-263) 用连通面块+代表点分类**
+  (BOPAlgo_Tools::ClassifyFaces :1622-1747, BOPTools_AlgoTools::
+  IsInternalFace :807-891 → ComputeState(point,solid) :790-803 的
+  SolidClassifier);BuildSplitSolids (:413-618) 把 IN 面以正/反两朝向
+  并入重建 → **空腔壁 = IN 面反向**, 无需截面件;BOPTools_Set 面集合
+  相等 (BOP.cxx:693-702, 757-784) 做 same-domain 取舍 (CUT 删工具块/
+  COMMON 留);**多实体结果 = compound 含 N 个未动 solid 原样
+  (BuildSolid :1097-1282 的 aMUSols 通道)**;空结果是合法 compound。
+- **七家合成** (temp/face-window-survey/repos 调研报告): keep/drop
+  统一表 `(op, side, Class) → (keep, flip)` 三家同构
+  (springrep mod.rs:3705-3734 / Workpiece cells.rs:495-560 /
+  cadrs boolean.rs:6548-6559)——`(Cut, tool面, In) → keep+flip` 使
+  空腔壁自然导出, **(b)(c) 无需特判**;(a) 的快速路径三家齐备:
+  springrep `combined_as` (mod.rs:225-268, bbox 不相遇 pass-through)
+  / brepkit `solids_provably_disjoint` (mod.rs:2748-2773, 连通分量
+  bbox 正间隙) + `handle_disjoint`;**内含专门构造**:
+  brepkit `build_contained_cut_hollow` (mod.rs:4363-4446, 拷贝工具+
+  逐面 set_reversed+挂 inner shell) / popkern `build_hollow_solid`
+  (operation_no_intersection.rs:168-184);**空结果证伪守卫**:
+  springrep `material_lost` (classify.rs:258-284) / solidcore
+  `Witnesses::EmptyRefuted` (ops/boolean.rs:437-486) / Workpiece
+  `whole` 校验 (fuse.rs:645-695);**组装**: cadrs 连通分量→shells→
+  体积符号分 outer/void→void 挂最小包含 outer (boolean.rs:7597-7840),
+  springrep sew.rs:800-960 有薄壳剔除兜底;关系判定拒绝而非猜:
+  popkern `Relation::{Apart,AInB,BInA}` + `RelationUndecided`
+  (operation_contact_sides.rs:31-133, PK-1124 教训)。
+
+### 65.3 下片设计 (I32 实现轮, 按参考最小机制)
+
+1. **无交快速路径** (解 4 案 (a) disjoint/inside 的 disjoint 侧):
+   intersect_and_split 前的 `Relation` 判定——bbox 正间隙 → Apart
+   (cut=A 克隆 / fuse=两 shell 并一 body / common=显式空错误);
+   bbox 容纳 + 探点 Inside 验证 → 内含 (popkern probe_relation 的
+   双向探点 + 矛盾即拒绝)。
+2. **内含 cut/common** (解 box_cut/common_cyl_inside): Apart/内含
+   判定命中内含 → brepkit 式空腔构造 (A 克隆 + 工具面反向挂内环) —
+   或沿用本仓 keep/drop 表的 (Cut, B, In) 路径 (65.1(b) 已证表本身
+   正确, 只差区域成形)。
+3. **整面区域成形** (65.1(a) 的根): 无截面面的墙带区域——62.2 的
+   loop-order cursor 对圆柱统一是正确方向, 但缝顶点 ±2π raw 噪声的
+   失配需先解 (候选: cursor 的 shift 以**-piece 的 raw span-为锚**
+   而非 round(target/period), 或缝顶点 uv 在池分配时归一);
+   caps 见证点圆心修正可先行独立落。
+4. **多 shell 结果**: 单 body 多 shell(两 rod 并一 shell)在体积
+   恒等下已可行(validate 逐边 2× 每壳独立闭合);真正多 solid
+   (compound) 是结构扩展, 按需后置。
+5. **空结果证伪守卫**: 每次空结果过 springrep 式 material_lost
+   (顶点深藏对方内部却得空 → 报错), 防静默丢材料。
+6. cyl_cut_box_segment 的行走卡链独立专片。

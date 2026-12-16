@@ -135,6 +135,9 @@ fn cases() -> Vec<Case> {
 }
 
 pub fn run(filter: Option<&str>) -> Result<(), String> {
+    // The suite runs from the CLI entry without the interactive runner's
+    // trace sink; install it so OCAD_TRACE channels attribute failures.
+    crate::runner::install_trace_sink();
     let filter = filter.map(str::to_string);
     let t = t();
     let mut pass = 0usize;
