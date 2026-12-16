@@ -160,6 +160,54 @@ impl<'a> PreparedTessellation<'a> {
         }
     }
 
+    /// Runs one face work item, reusing a cached face template when the
+    /// face's content key matches and the rebuilt boundary agrees (T-04).
+    pub(crate) fn tessellate_face_cached(
+        &self,
+        face_index: usize,
+        cache: &mut crate::face_cache::FaceCache,
+        cancel: &CancelToken,
+    ) -> Result<FaceTaskOutput, TessError> {
+        if face_index >= self.face_caches.len() {
+            return Err(TessError::Missing);
+        }
+        cancel.check()?;
+        let face = FaceId(face_index as u32);
+        let key = crate::face_cache::face_key(
+            self.body,
+            face,
+            &self.sampling.samples,
+            &self.sampling.pool.points,
+            &self.params,
+        );
+        let template = key.and_then(|key| cache.get(key));
+        let mut uv_cache = self
+            .face_caches
+            .get(face_index)
+            .cloned()
+            .unwrap_or_default();
+        let (attempt, built) = face::mesh_face_templated(
+            self.body,
+            face,
+            &self.sampling.samples,
+            &self.sampling.pool.points,
+            &self.params,
+            &mut uv_cache,
+            template.as_deref(),
+            cancel,
+        );
+        if template.is_some() && built.is_none() {
+            cache.record_reuse();
+        }
+        if let (Some(key), Some(template)) = (key, built) {
+            cache.insert(key, template);
+        }
+        match attempt.outcome {
+            Err(TessError::Canceled) => Err(TessError::Canceled),
+            _ => Ok(FaceTaskOutput { face, attempt }),
+        }
+    }
+
     /// Assembles the body mesh from face outputs in topology face order.
     ///
     /// The output vector must have one entry per face, in face order.

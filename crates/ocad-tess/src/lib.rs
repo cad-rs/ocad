@@ -26,6 +26,7 @@ mod cdt;
 mod edge;
 mod edge_sampler;
 mod face;
+mod face_cache;
 mod lod;
 mod mapping;
 mod predicates;
@@ -642,6 +643,24 @@ pub fn tessellate_body_cancellable(
     for face_index in 0..face_count {
         cancel.check()?;
         outputs.push(prepared.tessellate_face(face_index, cancel));
+    }
+    prepared.finish_cancellable(outputs, cancel)
+}
+
+/// Like [`tessellate_body_cancellable`], reusing face mesh templates from
+/// `cache` for faces whose inputs did not change (T-04).
+pub(crate) fn tessellate_body_with_face_cache(
+    body: &Body,
+    params: &TessellationParams,
+    cancel: &CancelToken,
+    cache: &mut face_cache::FaceCache,
+) -> Result<BodyMesh, TessError> {
+    let prepared = PreparedTessellation::prepare(body, params, cancel)?;
+    let face_count = prepared.face_count();
+    let mut outputs = Vec::with_capacity(face_count);
+    for face_index in 0..face_count {
+        cancel.check()?;
+        outputs.push(prepared.tessellate_face_cached(face_index, cache, cancel));
     }
     prepared.finish_cancellable(outputs, cancel)
 }
@@ -4453,5 +4472,46 @@ mod tests {
             "face-on extrusion has {}",
             face_on.len()
         );
+    }
+
+    #[test]
+    fn face_templates_are_reused_across_bodies_with_shifted_ids() {
+        let params = TessellationParams::new(0.05, 0.5);
+        let mut b1 = BodyBuilder::new();
+        add_cylinder_side_face(&mut b1, Point3::origin(), 2.0, 3.0);
+        let body1 = b1.build();
+        // The same cylinder with an unrelated leading vertex shifts every
+        // boundary vertex id and sample-gid number.
+        let mut b2 = BodyBuilder::new();
+        b2.add_vertex(Point3::new(50.0, 60.0, 70.0));
+        add_cylinder_side_face(&mut b2, Point3::origin(), 2.0, 3.0);
+        let body2 = b2.build();
+        let mut cache = TessellationCache::new();
+        let first = cache
+            .mesh(PrototypeId::new(1), &body1, &params, &CancelToken::never())
+            .unwrap();
+        assert_eq!(first.as_ref(), &tessellate_body(&body1, &params).unwrap());
+        assert_eq!(cache.face_cache_hits(), 0);
+        let second = cache
+            .mesh(PrototypeId::new(2), &body2, &params, &CancelToken::never())
+            .unwrap();
+        assert_eq!(cache.face_cache_hits(), 1);
+        assert_eq!(cache.face_cache_reused(), 1);
+        assert_eq!(second.as_ref(), &tessellate_body(&body2, &params).unwrap());
+        assert!(cache.bytes() > 0);
+
+        // A face whose geometry changed misses and matches the plain run.
+        let mut b3 = BodyBuilder::new();
+        add_cylinder_side_face(&mut b3, Point3::origin(), 2.5, 3.0);
+        let body3 = b3.build();
+        let third = cache
+            .mesh(PrototypeId::new(3), &body3, &params, &CancelToken::never())
+            .unwrap();
+        assert_eq!(cache.face_cache_hits(), 1);
+        assert_eq!(third.as_ref(), &tessellate_body(&body3, &params).unwrap());
+
+        cache.clear();
+        assert_eq!(cache.bytes(), 0);
+        assert!(cache.is_empty());
     }
 }

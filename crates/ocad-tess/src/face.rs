@@ -58,6 +58,31 @@ pub(crate) struct FaceMeshResult {
     pub(crate) transposed: bool,
 }
 
+/// A face mesh reduced to what can be reused on another body whose face
+/// has identical inputs: the boundary node signatures that must match before
+/// reuse, the interior nodes in insertion order, the triangles over both,
+/// and the boundary chord pairs. Local node ids are reassigned when the
+/// template is applied to the target face's own boundary nodes.
+#[derive(Debug, Clone)]
+pub(crate) struct FaceTemplate {
+    pub(crate) transposed: bool,
+    pub(crate) boundary_nodes: usize,
+    pub(crate) boundary_sig: Vec<[u64; 5]>,
+    pub(crate) boundary_edges: Vec<(u32, u32)>,
+    pub(crate) interior: Vec<FaceNode>,
+    pub(crate) triangles: Vec<[u32; 3]>,
+}
+
+fn node_signature(node: &FaceNode) -> [u64; 5] {
+    [
+        node.uv.x.to_bits(),
+        node.uv.y.to_bits(),
+        node.pos.x.to_bits(),
+        node.pos.y.to_bits(),
+        node.pos.z.to_bits(),
+    ]
+}
+
 /// One face task's result, including the points the face added before a
 /// failure so the sequential assembly keeps the same vertex order.
 pub(crate) struct FaceAttempt {
@@ -829,7 +854,7 @@ pub(crate) fn mesh_face(
     cancel: &CancelToken,
 ) -> FaceAttempt {
     let mut points = FacePoints::new(base_points);
-    let outcome = mesh_face_inner(
+    let outcome = match mesh_face_inner(
         body,
         face,
         edge_samples,
@@ -837,12 +862,57 @@ pub(crate) fn mesh_face(
         params,
         uv_cache,
         forced_uv,
+        None,
+        false,
         cancel,
-    );
+    ) {
+        Ok((result, _)) => Ok(result),
+        Err(error) => Err(error),
+    };
     FaceAttempt {
         outcome,
         local_points: points.into_local(),
     }
+}
+
+/// Meshes one face reusing `template` when its target boundary matches the
+/// template's signature, and builds a fresh template for later reuse
+/// otherwise. Returns the attempt and the template to store, if any.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mesh_face_templated(
+    body: &Body,
+    face: FaceId,
+    edge_samples: &[EdgeSamples],
+    base_points: &[Point3<f64>],
+    params: &TessellationParams,
+    uv_cache: &mut UvCache,
+    template: Option<&FaceTemplate>,
+    cancel: &CancelToken,
+) -> (FaceAttempt, Option<FaceTemplate>) {
+    let mut points = FacePoints::new(base_points);
+    let outcome = mesh_face_inner(
+        body,
+        face,
+        edge_samples,
+        &mut points,
+        params,
+        uv_cache,
+        &[],
+        template,
+        true,
+        cancel,
+    );
+    let (outcome, built) = match outcome {
+        Ok((result, template)) => (Ok(result), template),
+        Err(error) => (Err(error), None),
+    };
+    (
+        FaceAttempt {
+            outcome,
+            local_points: points.into_local(),
+        },
+        built,
+    )
 }
 
 /// The trimmed parameter-plane region of one face: closed boundary loops
@@ -1231,8 +1301,10 @@ fn mesh_face_inner(
     params: &TessellationParams,
     uv_cache: &mut UvCache,
     forced_uv: &[Vec2],
+    template: Option<&FaceTemplate>,
+    build_template: bool,
     cancel: &CancelToken,
-) -> Result<FaceMeshResult, TessError> {
+) -> Result<(FaceMeshResult, Option<FaceTemplate>), TessError> {
     cancel.check()?;
     let geometry = body.face(face).map_err(|_| TessError::Missing)?;
     let region = build_face_domain(body, face, edge_samples, pool, params, uv_cache, cancel)?;
@@ -1302,6 +1374,7 @@ fn mesh_face_inner(
             boundary_edges.push(if la < lb { (la, lb) } else { (lb, la) });
         }
     }
+    let boundary_count = builder.nodes.len();
     for &(a, b) in &constraints {
         if let Err(err) = builder.cdt.insert_segment(a, b) {
             face_debug(
@@ -1322,6 +1395,38 @@ fn mesh_face_inner(
     builder
         .classify_inside(&constraints)
         .inspect_err(|e| face_debug(face, &format!("classify_inside failed: {e}")))?;
+    // A cached template applies when the target face built the same boundary
+    // nodes (same count, same geometry, same chords): its triangulation and
+    // interior nodes are reused, with local ids reassigned to this pool.
+    if let Some(template) = template
+        && forced_uv.is_empty()
+        && template.transposed == transposed
+        && template.boundary_nodes == boundary_count
+        && template.boundary_edges == boundary_edges
+        && template.boundary_sig.len() == boundary_count
+        && builder.nodes[..boundary_count]
+            .iter()
+            .zip(&template.boundary_sig)
+            .all(|(node, sig)| node_signature(node) == *sig)
+    {
+        let mut nodes = builder.nodes;
+        for node in &template.interior {
+            let gid = pool.add(node.pos);
+            nodes.push(FaceNode {
+                gid,
+                ..node.clone()
+            });
+        }
+        return Ok((
+            FaceMeshResult {
+                nodes,
+                triangles: template.triangles.clone(),
+                boundary_edges,
+                transposed,
+            },
+            None,
+        ));
+    }
     // Forced points sit on interior chords the caller wants split; they are
     // inserted before refinement so the triangulation keeps them.
     for &uv in forced_uv {
@@ -1382,12 +1487,26 @@ fn mesh_face_inner(
         }
     }
     let triangles = unfold_folded(triangles);
-    Ok(FaceMeshResult {
-        nodes: builder.nodes,
-        triangles,
-        boundary_edges,
+    let built = (build_template && forced_uv.is_empty()).then(|| FaceTemplate {
         transposed,
-    })
+        boundary_nodes: boundary_count,
+        boundary_sig: builder.nodes[..boundary_count]
+            .iter()
+            .map(node_signature)
+            .collect(),
+        boundary_edges: boundary_edges.clone(),
+        interior: builder.nodes[boundary_count..].to_vec(),
+        triangles: triangles.clone(),
+    });
+    Ok((
+        FaceMeshResult {
+            nodes: builder.nodes,
+            triangles,
+            boundary_edges,
+            transposed,
+        },
+        built,
+    ))
 }
 
 /// Drops every pair of triangles on the same three points facing opposite

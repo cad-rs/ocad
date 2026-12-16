@@ -13,8 +13,9 @@ use std::sync::Arc;
 use ocad_brep::Body;
 
 use crate::cancel::CancelToken;
+use crate::face_cache::FaceCache;
 use crate::lod::TessellationPlan;
-use crate::{BodyMesh, TessError, TessellationParams, tessellate_body_cancellable};
+use crate::{BodyMesh, TessError, TessellationParams};
 
 /// Identifies one immutable prototype body across the tessellation cache.
 ///
@@ -109,6 +110,7 @@ pub struct TessellationCache {
     old: BTreeMap<CacheKey, CacheEntry>,
     old_bytes: usize,
     budget: Option<usize>,
+    face_cache: FaceCache,
     hits: u64,
     misses: u64,
     evictions: u64,
@@ -136,9 +138,12 @@ impl TessellationCache {
         self.budget
     }
 
-    /// Approximate bytes held by both resident generations.
+    /// Approximate bytes held by both resident body-mesh generations plus
+    /// the per-face template cache.
     pub fn bytes(&self) -> usize {
-        self.new_bytes.saturating_add(self.old_bytes)
+        self.new_bytes
+            .saturating_add(self.old_bytes)
+            .saturating_add(self.face_cache.bytes())
     }
 
     /// Number of cached prototype/precision entries.
@@ -229,7 +234,12 @@ impl TessellationCache {
             self.hits += 1;
             return Ok(mesh);
         }
-        let mesh = Arc::new(tessellate_body_cancellable(body, params, cancel)?);
+        let mesh = Arc::new(crate::tessellate_body_with_face_cache(
+            body,
+            params,
+            cancel,
+            &mut self.face_cache,
+        )?);
         let bytes = mesh_bytes(&mesh);
         self.store(
             key,
@@ -300,14 +310,26 @@ impl TessellationCache {
         before - self.len()
     }
 
-    /// Drops every entry, leaving the counters cumulative; returns how many
-    /// entries were removed.
+    /// Drops every entry of both the body-mesh generations and the per-face
+    /// template cache, leaving the counters cumulative; returns how many
+    /// body-mesh entries were removed.
     pub fn clear(&mut self) -> usize {
         let removed = self.len();
         self.new.clear();
         self.old.clear();
         self.new_bytes = 0;
         self.old_bytes = 0;
+        self.face_cache.clear();
         removed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn face_cache_hits(&self) -> u64 {
+        self.face_cache.hits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn face_cache_reused(&self) -> u64 {
+        self.face_cache.reused()
     }
 }
