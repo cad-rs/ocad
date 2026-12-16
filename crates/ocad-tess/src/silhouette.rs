@@ -467,9 +467,9 @@ fn face_silhouettes(
                     _ => {}
                 }
                 if let View::Parallel(d) = view {
-                    if let Some(curves) = revolution_profile_silhouette(
-                        eval, region, rev.origin, rev.dir, *d, params, cancel,
-                    )? {
+                    if let Some(curves) =
+                        revolution_profile_silhouette(eval, region, rev, *d, params, cancel)?
+                    {
                         return Ok(curves);
                     }
                 }
@@ -1701,6 +1701,131 @@ fn profile_latitude_circle(
     clip_uv_chain(region, &uv, closed, cancel)
 }
 
+/// The radial direction of a revolution profile lying in one meridian
+/// half-plane, when every sampled point's radial vector points the same way;
+/// `None` for a profile that turns off its meridian or crosses the axis.
+fn revolution_profile_meridian(
+    rev: &ocad_brep::RevolutionSurface,
+    v_lo: f64,
+    v_hi: f64,
+) -> Option<Vector3<f64>> {
+    const SAMPLES: usize = 33;
+    let origin = rev.origin;
+    let axis = rev.dir;
+    let mut reference: Option<Vector3<f64>> = None;
+    for i in 0..SAMPLES {
+        let v = v_lo + (v_hi - v_lo) * i as f64 / (SAMPLES - 1) as f64;
+        let point = rev.basis.point(v).ok()?;
+        let w = point - origin;
+        let h = w.dot(&axis);
+        let radial = w - axis * h;
+        let len = radial.norm();
+        if !len.is_finite() {
+            return None;
+        }
+        if len <= 1e-12 * (1.0 + w.norm()) {
+            continue;
+        }
+        let dir = radial / len;
+        match reference {
+            None => reference = Some(dir),
+            Some(e) => {
+                if e.cross(&dir).norm() > 1e-6 || e.dot(&dir) < -1e-6 {
+                    return None;
+                }
+            }
+        }
+    }
+    reference
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_meridian_segment(
+    eval: &SurfaceEval<'_>,
+    u: f64,
+    v_a: f64,
+    v_b: f64,
+    pa: Point3<f64>,
+    pb: Point3<f64>,
+    tolerance: f64,
+    depth: usize,
+    out: &mut Vec<Vector2<f64>>,
+    cancel: &CancelToken,
+) -> Result<(), TessError> {
+    if depth >= 12 {
+        return Ok(());
+    }
+    if depth == 0 {
+        cancel.check()?;
+    }
+    let v_mid = 0.5 * (v_a + v_b);
+    let Ok(pm) = eval.point(u, v_mid) else {
+        return Ok(());
+    };
+    let chord_mid = Point3::from((pa.coords + pb.coords) * 0.5);
+    if (pm - chord_mid).norm() <= tolerance {
+        return Ok(());
+    }
+    refine_meridian_segment(
+        eval,
+        u,
+        v_a,
+        v_mid,
+        pa,
+        pm,
+        tolerance,
+        depth + 1,
+        out,
+        cancel,
+    )?;
+    out.push(Vector2::new(u, v_mid));
+    refine_meridian_segment(
+        eval,
+        u,
+        v_mid,
+        v_b,
+        pm,
+        pb,
+        tolerance,
+        depth + 1,
+        out,
+        cancel,
+    )
+}
+
+fn build_meridian_chain(
+    eval: &SurfaceEval<'_>,
+    u: f64,
+    v_lo: f64,
+    v_hi: f64,
+    tolerance: f64,
+    cancel: &CancelToken,
+) -> Result<Vec<Vector2<f64>>, TessError> {
+    const SEEDS: usize = 64;
+    let mut samples: Vec<(f64, Point3<f64>)> = Vec::with_capacity(SEEDS + 1);
+    for i in 0..=SEEDS {
+        if i.is_multiple_of(16) {
+            cancel.check()?;
+        }
+        let v = v_lo + (v_hi - v_lo) * i as f64 / SEEDS as f64;
+        if let Ok(point) = eval.point(u, v) {
+            samples.push((v, point));
+        }
+    }
+    if samples.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(samples.len());
+    out.push(Vector2::new(u, samples[0].0));
+    for pair in samples.windows(2) {
+        refine_meridian_segment(
+            eval, u, pair[0].0, pair[1].0, pair[0].1, pair[1].1, tolerance, 0, &mut out, cancel,
+        )?;
+        out.push(Vector2::new(u, pair[1].0));
+    }
+    Ok(out)
+}
+
 /// Parallel-view silhouette of a revolution surface from its profile: at
 /// each profile parameter the normal dot view is
 /// `c + a cos u + b sin u`, so its zeros are two explicit branches over the
@@ -1713,8 +1838,7 @@ fn profile_latitude_circle(
 fn revolution_profile_silhouette(
     eval: &SurfaceEval<'_>,
     region: &FaceRegion,
-    origin: Point3<f64>,
-    axis: Vector3<f64>,
+    rev: &ocad_brep::RevolutionSurface,
     d: Vector3<f64>,
     params: &SilhouetteParams,
     cancel: &CancelToken,
@@ -1725,6 +1849,8 @@ fn revolution_profile_silhouette(
     if !(hi.x > lo.x && hi.y > lo.y) {
         return Ok(Some(Vec::new()));
     }
+    let origin = rev.origin;
+    let axis = rev.dir;
     let d_norm = d.norm();
     if d_norm <= 1e-12 {
         return Ok(None);
@@ -1769,7 +1895,65 @@ fn revolution_profile_silhouette(
         return Ok(Some(out));
     }
     if da.abs() <= 1e-12 {
-        return Ok(None);
+        let Some(e_profile) = revolution_profile_meridian(rev, lo.y, hi.y) else {
+            return Ok(None);
+        };
+        let dh_at = |v: f64| {
+            rev.basis
+                .derivative(v)
+                .ok()
+                .map(|tangent| tangent.dot(&axis))
+        };
+        let dh_values: Vec<Option<f64>> = base_vs.iter().map(|&v| dh_at(v)).collect();
+        let finite: Vec<f64> = dh_values.iter().flatten().copied().collect();
+        if finite.is_empty() {
+            return Ok(None);
+        }
+        if finite.iter().all(|value| value.abs() <= 1e-12) {
+            return Ok(Some(region_boundary_curves(region)));
+        }
+        let dh_roots = profile_scalar_roots(&base_vs, &dh_values, dh_at);
+        let mut out = Vec::new();
+        for v0 in dh_roots {
+            out.extend(profile_latitude_circle(
+                eval,
+                region,
+                origin,
+                axis,
+                v0,
+                params.tolerance,
+                cancel,
+            )?);
+        }
+        let a = e_profile.dot(&d);
+        let b = axis.cross(&e_profile).dot(&d);
+        if a.hypot(b) > 1e-14 {
+            let phi = deterministic::atan2(b, a);
+            let period = eval.periods().0.unwrap_or(TAU);
+            let closed_profile = eval
+                .periods()
+                .1
+                .is_some_and(|p| p > 0.0 && (span_v - p).abs() <= 1e-6 * p);
+            for offset in [-0.5 * PI, 0.5 * PI] {
+                let root = phi + offset;
+                let k0 = ((lo.x - root) / period).floor() as i64;
+                let k1 = ((hi.x - root) / period).ceil() as i64;
+                for k in k0..=k1 {
+                    cancel.check()?;
+                    let u = root + k as f64 * period;
+                    if u < lo.x - 1e-9 || u > hi.x + 1e-9 {
+                        continue;
+                    }
+                    let uv = build_meridian_chain(eval, u, lo.y, hi.y, params.tolerance, cancel)?;
+                    if uv.len() < 2 {
+                        continue;
+                    }
+                    let closed = closed_profile && profile_chain_closed(eval, &uv);
+                    out.extend(clip_uv_chain(region, &uv, closed, cancel)?);
+                }
+            }
+        }
+        return Ok(Some(out));
     }
     let (e1, e2) = profile_perp_frame(axis);
     let mut ss = base_vs.clone();
@@ -2890,6 +3074,69 @@ mod tests {
                 );
             }
         }
+        // Square to the axis the profile's meridians lie edge-on at the two
+        // parameter angles perpendicular to the view.
+        let side_view = Vector3::x();
+        let curves = surfaces_curves(&surface, &region, View::Parallel(side_view), &params);
+        assert!(!curves.is_empty(), "no side-view spline silhouette");
+        for curve in &curves {
+            for (p, n) in curve {
+                let n = n.expect("spline revolution normal");
+                assert!(
+                    n.dot(&side_view).abs() < 1e-4,
+                    "not silhouette: {p:?} dot={}",
+                    n.dot(&side_view)
+                );
+                assert!(p.x.abs() < 1e-4, "not a meridian: {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn revolution_profile_solver_finds_perpendicular_latitude_circles() {
+        use nalgebra::Vector4;
+        let params = SilhouetteParams::new(0.01, 48);
+        let controls = vec![
+            Vector4::new(4.0, 0.0, 0.0, 1.0),
+            Vector4::new(6.0, 0.0, 3.0, 1.0),
+            Vector4::new(3.0, 0.0, 1.0, 1.0),
+        ];
+        let spline =
+            ocad_geom::BSplineCurve::try_new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], controls)
+                .unwrap();
+        let surface = Surface::Revolution(
+            RevolutionSurface::try_new(Curve3::Spline(spline), Point3::origin(), Vector3::z())
+                .unwrap(),
+        );
+        let region = rectangle_region(-PI, PI, 0.0, 1.0);
+        let view = Vector3::x();
+        let curves = surfaces_curves(&surface, &region, View::Parallel(view), &params);
+        assert!(!curves.is_empty(), "no perpendicular spline silhouette");
+        let mut latitude = false;
+        let mut meridian = false;
+        for curve in &curves {
+            if curve.len() < 2 {
+                continue;
+            }
+            let on_meridian = curve.iter().all(|(p, _)| p.x.abs() < 1e-4);
+            let on_latitude = curve.len() >= 8
+                && curve.iter().all(|(p, _)| {
+                    let rho = p.x.hypot(p.y);
+                    (p.z - 1.8).abs() < 1e-3 && (rho - 4.6).abs() < 1e-3
+                });
+            for (p, n) in curve {
+                let n = n.expect("spline revolution normal");
+                assert!(
+                    n.dot(&view).abs() < 1e-4,
+                    "not silhouette: {p:?} dot={}",
+                    n.dot(&view)
+                );
+            }
+            latitude |= on_latitude;
+            meridian |= on_meridian;
+        }
+        assert!(meridian, "no meridian in {curves:?}");
+        assert!(latitude, "no latitude circle in {curves:?}");
     }
 
     #[test]
