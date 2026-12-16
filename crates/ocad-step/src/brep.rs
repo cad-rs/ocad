@@ -1521,6 +1521,17 @@ impl MappedFile {
             });
         }
         stack.push(definition);
+        // A placement that exists in the file but cannot be a rigid
+        // transform (a scaled or non-orthonormal cartesian operator) is
+        // refused here rather than placed at a silently wrong identity.
+        for occurrence in self.occurrences_of(definition) {
+            if let Some(&reason) = self.assembly.rejected_occurrences.get(&occurrence.id) {
+                return Err(BrepError::Rejected {
+                    entity: "assembly placement",
+                    reason: reason.to_string(),
+                });
+            }
+        }
         for body in self.definition_bodies(definition, t)? {
             out.push(match transform {
                 Some(tr) => transformed_body(&body, &tr),

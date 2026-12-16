@@ -755,8 +755,8 @@ impl GeometryMapper {
         for id in ids {
             let _ = self.resolve(id)?;
         }
-        crate::assembly::extract_assembly(&self.instances, &mut self.file)?;
-        crate::metadata::extract_metadata(&self.instances, &mut self.file);
+        // The built values flush before the assembly extraction: an operator
+        // placement resolves its origin and axes through the mapped model.
         for (id, built) in std::mem::take(&mut self.built) {
             match built {
                 Built::Point(p) => {
@@ -789,6 +789,8 @@ impl GeometryMapper {
                 Built::Other => {}
             }
         }
+        crate::assembly::extract_assembly(&self.instances, &mut self.file)?;
+        crate::metadata::extract_metadata(&self.instances, &mut self.file);
         Ok(self.file)
     }
 

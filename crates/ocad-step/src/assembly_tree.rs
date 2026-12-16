@@ -70,6 +70,14 @@ fn build_definition(
     let mut children = Vec::new();
     if stack.insert(definition) {
         for occurrence in file.occurrences_of(definition) {
+            // A rejected placement cannot write a trustworthy tree: refuse
+            // instead of emitting a wrong identity placement.
+            if let Some(&reason) = file.assembly().rejected_occurrences.get(&occurrence.id) {
+                return Err(BrepError::Rejected {
+                    entity: "assembly placement",
+                    reason: reason.to_string(),
+                });
+            }
             if !stack.insert(occurrence.child_definition) {
                 continue;
             }

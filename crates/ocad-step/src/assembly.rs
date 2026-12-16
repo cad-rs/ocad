@@ -26,7 +26,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use nalgebra::{Matrix3, Point3, Vector3};
 
 use crate::error::StepError;
-use crate::geom::{AxisFrame, MappedCurve, MappedFile, MappedPoint, MappedSurface, ref_id};
+use crate::geom::{
+    AxisFrame, MappedCurve, MappedDirection, MappedFile, MappedPoint, MappedSurface, ref_id,
+};
 use crate::parser::{Entity, Param};
 
 /// One product (part or assembly): `PRODUCT` through its definition chain.
@@ -50,7 +52,7 @@ pub struct ProductRecord {
 
 /// One `NEXT_ASSEMBLY_USAGE_OCCURRENCE`: a child definition used inside a
 /// parent definition, with its placement if the file carries one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OccurrenceRecord {
     /// `NAUO` entity id.
     pub id: u64,
@@ -67,16 +69,22 @@ pub struct OccurrenceRecord {
 }
 
 /// Where and how an occurrence sits inside the parent's representation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InstancePlacement {
     /// Child shape representation.
     pub child_rep: u64,
     /// Parent shape representation the child is placed into.
     pub parent_rep: u64,
     /// `ITEM_DEFINED_TRANSFORMATION` item 1 (the child-local frame).
+    /// Unused (zero) when `operator` is set.
     pub item1: u64,
     /// `ITEM_DEFINED_TRANSFORMATION` item 2 (the frame in the parent rep).
+    /// Unused (zero) when `operator` is set.
     pub item2: u64,
+    /// The transformation operator as a cartesian transformation operator
+    /// (origin plus orthonormal axes, scale 1), resolved at extraction.
+    /// `None` keeps the item-defined frame pair.
+    pub operator: Option<Rigid3>,
 }
 
 /// A rigid transform mapping child-local coordinates to parent coordinates:
@@ -111,8 +119,12 @@ impl Rigid3 {
         }
     }
 
-    /// Resolves both placement items through the mapped frames.
+    /// Resolves both placement items through the mapped frames. A placement
+    /// carrying a resolved transformation operator returns it directly.
     pub fn from_placement_ids(placement: &InstancePlacement, file: &MappedFile) -> Option<Self> {
+        if let Some(transform) = placement.operator {
+            return Some(transform);
+        }
         let item1 = file.model.frame(placement.item1)?;
         let item2 = file.model.frame(placement.item2)?;
         Some(Self::from_placements(item1, item2))
@@ -171,6 +183,14 @@ pub struct AssemblyModel {
     /// Simple shape-representation relationships joining two representations
     /// (the product representation to the representation holding the solid).
     pub rep_links: Vec<(u64, u64)>,
+    /// Occurrences whose placement transform exists in the file but cannot
+    /// be represented as a rigid transform (a scaled or non-orthonormal
+    /// cartesian transformation operator), keyed by occurrence id with the
+    /// reason. The occurrence walkers refuse these subtrees instead of
+    /// silently placing them at identity; the conservative bounds walker
+    /// skips them (no error channel there, the body paths carry the
+    /// refusal).
+    pub rejected_occurrences: BTreeMap<u64, &'static str>,
 }
 
 impl MappedFile {
@@ -322,6 +342,15 @@ impl MappedFile {
             }
         }
         for occurrence in self.occurrences_of(definition) {
+            // A rejected placement leaves no conservative box here (no
+            // error channel); the body walkers refuse the subtree instead.
+            if self
+                .assembly
+                .rejected_occurrences
+                .contains_key(&occurrence.id)
+            {
+                continue;
+            }
             let child = self.definition_bounds_guarded(occurrence.child_definition, stack);
             let (cmin, cmax) = match child {
                 Some(b) => b,
@@ -599,9 +628,15 @@ pub(crate) fn extract_assembly(
         }
     }
 
-    // Resolve operators into placements (IDT entities may be defined after
-    // the referencing relationship in file order, so this links in a pass).
+    // Resolve operators into placements (IDT entities and cartesian
+    // transformation operators may be defined after the referencing
+    // relationship in file order, so this links in a pass). An operator
+    // that cannot be a rigid transform (scaled, non-orthonormal, or with
+    // unresolvable references) is rejected: the placement stays unset and
+    // the eventual occurrence is refused by the walkers instead of being
+    // placed at a silently wrong identity.
     let mut relationship_placements: BTreeMap<u64, InstancePlacement> = BTreeMap::new();
+    let mut rejected_operators: BTreeMap<u64, &'static str> = BTreeMap::new();
     for (&relationship, &(rep1, rep2, operator)) in &relationship_operators {
         if let Some(&(item1, item2)) = transformation_items.get(&operator) {
             relationship_placements.insert(
@@ -611,8 +646,37 @@ pub(crate) fn extract_assembly(
                     parent_rep: rep2,
                     item1,
                     item2,
+                    operator: None,
                 },
             );
+            continue;
+        }
+        let Some(operator_entity) = instances.get(&operator) else {
+            continue;
+        };
+        let groups: Vec<&str> = operator_entity.keyword.split('&').collect();
+        if !groups
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case("cartesian_transformation_operator_3d"))
+        {
+            continue;
+        }
+        match parse_operator_placement(operator_entity, file) {
+            Ok(transform) => {
+                relationship_placements.insert(
+                    relationship,
+                    InstancePlacement {
+                        child_rep: rep1,
+                        parent_rep: rep2,
+                        item1: 0,
+                        item2: 0,
+                        operator: Some(transform),
+                    },
+                );
+            }
+            Err(reason) => {
+                rejected_operators.insert(relationship, reason);
+            }
         }
     }
 
@@ -624,6 +688,12 @@ pub(crate) fn extract_assembly(
         let Some(&definition) = pds_definition.get(&pds_id) else {
             continue;
         };
+        if let Some(&reason) = rejected_operators.get(&relationship) {
+            if let Some(occurrence) = assembly.occurrences.iter_mut().find(|o| o.id == definition) {
+                assembly.rejected_occurrences.insert(occurrence.id, reason);
+            }
+            continue;
+        }
         let Some(placement) = relationship_placements.get(&relationship) else {
             continue;
         };
@@ -669,6 +739,68 @@ pub(crate) fn extract_assembly(
 
     file.assembly = assembly;
     Ok(())
+}
+
+/// Resolves a `CARTESIAN_TRANSFORMATION_OPERATOR_3D` into the rigid
+/// transform that maps child coordinates into the parent's (the reference
+/// reads the operator through its transformation maker and inverts it into
+/// a location; the net semantics are `p_parent = origin + [x y z] ·
+/// p_child`). Attributes are `(name, axis1, axis2, local_origin, scale,
+/// axis3)` — the same flattened layout for the simple and the complex
+/// instance; unset axes default to x/y/z like the reference's defaults.
+/// The scale is dimensionless and must be 1: the kernel places assemblies
+/// with rigid transforms only, so a scaled operator is a rejection, not a
+/// silent identity.
+fn parse_operator_placement(entity: &Entity, file: &MappedFile) -> Result<Rigid3, &'static str> {
+    const UNIT: f64 = 1e-9;
+    let params = &entity.params;
+    let axis1 = operator_axis(params.get(1), file, Vector3::new(1.0, 0.0, 0.0))?;
+    let axis2 = operator_axis(params.get(2), file, Vector3::new(0.0, 1.0, 0.0))?;
+    let origin = match params.get(3).and_then(|p| ref_id(Some(p)).ok()) {
+        Some(id) => match file.model.point(id) {
+            Some(MappedPoint::P3(p)) => *p,
+            _ => return Err("unresolved placement operator origin"),
+        },
+        None => return Err("unresolved placement operator origin"),
+    };
+    let scale = match params.get(4) {
+        Some(Param::Real(value)) => *value,
+        Some(Param::Int(value)) => *value as f64,
+        _ => 1.0,
+    };
+    let axis3 = operator_axis(params.get(5), file, axis1.cross(&axis2))?;
+    if !scale.is_finite() || (scale - 1.0).abs() > UNIT {
+        return Err("scaled placement operator");
+    }
+    for (a, b) in [(axis1, axis2), (axis1, axis3), (axis2, axis3)] {
+        if a.norm() - 1.0 > UNIT || b.norm() - 1.0 > UNIT || a.dot(&b).abs() > UNIT {
+            return Err("non-orthonormal placement operator");
+        }
+    }
+    let rotation = Matrix3::from_columns(&[axis1, axis2, axis3]);
+    if (rotation.determinant() - 1.0).abs() > UNIT {
+        return Err("left-handed placement operator");
+    }
+    Ok(Rigid3 {
+        rotation,
+        translation: origin.coords,
+    })
+}
+
+/// The direction an operator axis slot references, or the default when the
+/// slot is unset.
+fn operator_axis(
+    slot: Option<&Param>,
+    file: &MappedFile,
+    default: Vector3<f64>,
+) -> Result<Vector3<f64>, &'static str> {
+    let Some(Param::Reference(id)) = slot else {
+        return Ok(default);
+    };
+    match file.model.direction(*id) {
+        Some(MappedDirection::D3(d)) => Ok(*d),
+        _ => Err("unresolved placement operator axis"),
+    }
 }
 
 fn mapped_curve_samples(curve: &MappedCurve) -> Vec<Point3<f64>> {
@@ -1057,6 +1189,328 @@ transformation&shape_representation_relationship"
         assert!(
             (wmax - Point3::new(11.0, 1.0, 1.0)).norm() < 1e-9,
             "{wmax:?}"
+        );
+    }
+
+    fn operator_srr(id: u64, operator: u64) -> Entity {
+        Entity {
+            id,
+            keyword: "representation_relationship&representation_relationship_with_\
+transformation&shape_representation_relationship"
+                .into(),
+            params: vec![
+                Param::Str("".into()),
+                Param::Str("".into()),
+                Param::Reference(70),
+                Param::Reference(71),
+                Param::Reference(operator),
+            ],
+        }
+    }
+
+    fn operator_entity(
+        id: u64,
+        axis1: Option<u64>,
+        axis2: Option<u64>,
+        scale: Option<f64>,
+    ) -> Entity {
+        let slot = |r: Option<u64>| match r {
+            Some(id) => Param::Reference(id),
+            None => Param::Unset,
+        };
+        let scale_slot = match scale {
+            Some(value) => Param::Real(value),
+            None => Param::Unset,
+        };
+        Entity {
+            id,
+            keyword: "cartesian_transformation_operator_3d".into(),
+            params: vec![
+                Param::Str("".into()),
+                slot(axis1),
+                slot(axis2),
+                Param::Reference(50),
+                scale_slot,
+                Param::Unset,
+            ],
+        }
+    }
+
+    fn operator_assembly(operators: &[Entity]) -> Vec<Entity> {
+        // Reverse-order link records first (the layouts that failed on real
+        // files), then the product chains and geometry. Two occurrences of
+        // one child definition; the parent rep carries a stray axis item.
+        let mut entities = vec![
+            Entity {
+                id: 90,
+                keyword: "context_dependent_shape_representation".into(),
+                params: vec![Param::Reference(91), Param::Reference(94)],
+            },
+            Entity {
+                id: 93,
+                keyword: "next_assembly_usage_occurrence".into(),
+                params: vec![
+                    Param::Str("n1".into()),
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(62),
+                    Param::Reference(82),
+                    Param::Unset,
+                ],
+            },
+            Entity {
+                id: 94,
+                keyword: "product_definition_shape".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(93),
+                ],
+            },
+            Entity {
+                id: 96,
+                keyword: "next_assembly_usage_occurrence".into(),
+                params: vec![
+                    Param::Str("n2".into()),
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(62),
+                    Param::Reference(82),
+                    Param::Unset,
+                ],
+            },
+            Entity {
+                id: 97,
+                keyword: "product_definition_shape".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(96),
+                ],
+            },
+            Entity {
+                id: 105,
+                keyword: "context_dependent_shape_representation".into(),
+                params: vec![Param::Reference(98), Param::Reference(97)],
+            },
+        ];
+        // The second relationship reuses the first operator's id slot with
+        // an offset so callers can give two operators.
+        entities.push(operator_srr(91, 92));
+        entities.push(operator_srr(98, 99));
+        entities.extend(operators.iter().cloned());
+        entities.extend([
+            Entity {
+                id: 60,
+                keyword: "product".into(),
+                params: vec![
+                    Param::Str("parent".into()),
+                    Param::Str("".into()),
+                    Param::List(vec![]),
+                ],
+            },
+            Entity {
+                id: 61,
+                keyword: "product_definition_formation".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(60),
+                ],
+            },
+            Entity {
+                id: 62,
+                keyword: "product_definition".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(61),
+                    Param::Unset,
+                ],
+            },
+            Entity {
+                id: 63,
+                keyword: "product_definition_shape".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(62),
+                ],
+            },
+            Entity {
+                id: 64,
+                keyword: "shape_definition_representation".into(),
+                params: vec![Param::Reference(63), Param::Reference(71)],
+            },
+            Entity {
+                id: 80,
+                keyword: "product".into(),
+                params: vec![
+                    Param::Str("child".into()),
+                    Param::Str("".into()),
+                    Param::List(vec![]),
+                ],
+            },
+            Entity {
+                id: 81,
+                keyword: "product_definition_formation".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(80),
+                ],
+            },
+            Entity {
+                id: 82,
+                keyword: "product_definition".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(81),
+                    Param::Unset,
+                ],
+            },
+            Entity {
+                id: 83,
+                keyword: "product_definition_shape".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(82),
+                ],
+            },
+            Entity {
+                id: 84,
+                keyword: "shape_definition_representation".into(),
+                params: vec![Param::Reference(83), Param::Reference(70)],
+            },
+            pt(100, 0.0, 0.0, 0.0),
+            pt(101, 1.0, 1.0, 1.0),
+            pt(102, 0.0, 0.0, 0.0),
+            pt(50, 10.0, 0.0, 0.0),
+            dir(52, 0.0, 0.0, 1.0),
+            dir(53, 1.0, 0.0, 0.0),
+            placement(54, 100, 52, 53),
+            Entity {
+                id: 70,
+                keyword: "shape_representation".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::List(vec![
+                        Param::Reference(101),
+                        Param::Reference(102),
+                        Param::Reference(110),
+                        Param::Reference(112),
+                    ]),
+                    Param::Unset,
+                ],
+            },
+            Entity {
+                id: 110,
+                keyword: "manifold_solid_brep".into(),
+                params: vec![Param::Str("".into()), Param::Reference(111)],
+            },
+            Entity {
+                id: 111,
+                keyword: "closed_shell".into(),
+                params: vec![Param::Str("".into()), Param::List(vec![])],
+            },
+            Entity {
+                id: 112,
+                keyword: "shell_based_surface_model".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::List(vec![Param::Reference(111)]),
+                ],
+            },
+            Entity {
+                id: 71,
+                keyword: "shape_representation".into(),
+                params: vec![Param::Str("".into()), Param::List(vec![]), Param::Unset],
+            },
+        ]);
+        entities
+    }
+
+    /// A cartesian transformation operator carries the occurrence placement:
+    /// unset axes default to x/y/z (translation only), explicit axes give a
+    /// rotation, and both occurrences of the shared child resolve.
+    #[test]
+    fn operators_carry_occurrence_placements() {
+        // n1: origin (10,0,0), default axes; n2: same origin, x axis (0,1,0),
+        // y axis (-1,0,0) (right-handed with z).
+        let mut entities = operator_assembly(&[]);
+        entities.push(dir(103, 0.0, 1.0, 0.0));
+        entities.push(dir(104, -1.0, 0.0, 0.0));
+        entities.push(operator_entity(92, None, None, None));
+        entities.push(operator_entity(99, Some(103), Some(104), None));
+        let file = parse(&entities);
+
+        assert!(file.assembly().rejected_occurrences.is_empty());
+        let transforms: Vec<_> = file
+            .assembly()
+            .occurrences
+            .iter()
+            .map(|o| file.occurrence_transform(o).expect("operator placement"))
+            .collect();
+        // n1: translation only.
+        assert!(
+            (transforms[0].rotation - Matrix3::identity()).norm() < 1e-12,
+            "default axes are identity"
+        );
+        assert!((transforms[0].translation - Vector3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        // n2: child x maps to parent y (columns are the operator axes).
+        let rotated = transforms[1].rotation * Vector3::new(1.0, 0.0, 0.0);
+        assert!(
+            (rotated - Vector3::new(0.0, 1.0, 0.0)).norm() < 1e-12,
+            "rot2 maps x to {rotated}"
+        );
+        // Conservative bounds of both placed boxes: (9,0,0)..(11,1,1).
+        let (wmin, wmax) = file.instantiated_bounds().expect("bounds");
+        assert!(
+            (wmin - Point3::new(9.0, 0.0, 0.0)).norm() < 1e-9,
+            "{wmin:?}"
+        );
+        assert!(
+            (wmax - Point3::new(11.0, 1.0, 1.0)).norm() < 1e-9,
+            "{wmax:?}"
+        );
+        // Both occurrences instantiate the shared child (its solid body and
+        // its sheet body).
+        let bodies = file
+            .instantiated_bodies(&ocad_math::Tolerances::spike())
+            .unwrap();
+        assert_eq!(bodies.len(), 4);
+    }
+
+    /// A scaled operator is rejected, not silently read as identity: the
+    /// placement stays unset, the occurrence is recorded with its reason,
+    /// and the body walkers refuse the assembly.
+    #[test]
+    fn scaled_operators_are_rejected_not_silently_identified() {
+        let operators = vec![operator_entity(92, None, None, Some(2.0))];
+        let entities = operator_assembly(&operators);
+        let file = parse(&entities);
+        let occurrence = &file.assembly().occurrences[0];
+        assert!(occurrence.placement.is_none(), "scaled operator unset");
+        assert_eq!(
+            file.assembly().rejected_occurrences.get(&occurrence.id),
+            Some(&"scaled placement operator")
+        );
+        let error = file
+            .instantiated_bodies(&ocad_math::Tolerances::spike())
+            .expect_err("scaled placement must refuse");
+        assert!(
+            error.to_string().contains("scaled placement operator"),
+            "{error}"
+        );
+        // The product-tree builder refuses the same way.
+        let error =
+            crate::assembly_tree::assembly_product_tree(&file, &ocad_math::Tolerances::spike())
+                .expect_err("scaled placement must refuse the tree");
+        assert!(
+            error.to_string().contains("scaled placement operator"),
+            "{error}"
         );
     }
 }
