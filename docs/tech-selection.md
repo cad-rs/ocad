@@ -5694,3 +5694,80 @@ bool 12/12, 哨兵全绿, pin 27 行通过.
 - 单测: ocad-geom 77, ocad-geomalgo 89 (87+2 ruled), ocad-draw lib 138.
 - clippy ocad-geom/ocad-geomalgo/ocad-draw all-targets `-D warnings
   -A missing_docs` 通过; 改动文件 rustfmt --edition 2024.
+
+## 75. intss 续片 I43: 二进制 BRep V3 读取 (binrestore/readbrep) 与 i5001 解锁 (2026-12-16, intss 延续片 I43)
+
+### 75.1 问题与目标
+
+bug29807_i5001 (锥面×柱面, `binrestore bug29807_f1.bin f1`) 因无二进制形状
+读取而 command-skip; I42 已用 ASCII 化面验证其几何 (2 环长 615.253868446,
+§74)。本片把 `BinTools/` 容器读取补齐, i5001 转绿 (90→91 passed,
+92→91 skipped, command 5→4)。
+
+### 75.2 参考调研 (规则 6, 只读)
+
+- 命令面 (自研层, 可整搬): OCCT `DBRep.cxx:1766-1824` `readbrep` —
+  探测文件头 255 字节是否 `DBRep_DrawableShape` 定 ASCII/二进制, 错误文本
+  `Error: cannot read the file '...'` / `Error: cannot read from the file
+  '...'`; `:1987` `binrestore` 是 `readbrep` 的注册别名 (一个 handler 两
+  名)。rcad-draw 的 `restore` (commands.rs:167-231) 只有 ASCII 腿, 其注释
+  明言 "no binary (`BinTools`) reader is needed" — 二进制读取在参考库缺席,
+  本片以 OCCT 为准, 命令面契约 (arity/错误文本/回显名) 搬自参考同族。
+- 容器格式 (权威): `BinTools_ShapeSet.cxx` (Read/ReadGeometry/ReadShape/
+  ReadFlagsAndSubs/ReadSubs: TShapes 表 = TopAbs 类型字节 + 每类型载荷 +
+  7 标志字节 + 到 `*` 的子引用 (方向字节+从尾索引+位置索引), 表后根引用),
+  `BinTools_LocationSet.cxx` (类型字节 1=12 double trsf, 2=幂链 i32 对到
+  0), `BinTools_CurveSet.cxx`/`Curve2dSet.cxx`/`SurfaceSet.cxx` (类型码
+  1..9/1..11; Bezier/BSpline 度数 char16、计数 i32、节点 bool 字节、 knot
+  mult i32; edge pcurve UV 尾 V2‖V3), `BinTools_IStream.cxx` (小端裸读),
+  `BinTools_FormatVersion.hxx` (V1-V4; V4 才有 normals)。交叉核对:
+  rcad-brep `bintools/` (OCCT 的 Rust 移植, 仅作字节级对照, 未照抄 — 拓扑
+  表/几何节读法在仓内以自有 `TopoRead` trait 形态落)。
+- 语料勘定: `bug29807_f1.bin` = V3, Locations 0, Curve2ds 4 (LINE),
+  Curves 4 (TRIMMED(line/circle)×2), Polygon3D 0, PolygonOnTriangulations
+  0, Surfaces 1 (RECTANGULARTRIMMED 包 CONE), Triangulations 0, TShapes 10
+  (4V+4E+WIRE+FACE, face 标记字节 1 = 无三角化索引, 根引用 indx 1 → 尾记
+  录); f2 同构 (Cylinder)。temp/i42/scripts/bin_parse_check.py 逐字节走查
+  对齐。
+
+### 75.3 落地
+
+- `crates/ocad-draw/src/brep_reader.rs`: ASCII 读取器泛化为
+  `pub(crate) trait TopoRead` (原语 real/int/boolean/point/dir/point2/
+  dir2/buffer/type_code/count/ext_char/version/uv_tail + 有效载荷
+  shape_tag/vertex_*/edge_payload/face_payload/flags/record_refs/root_ref/
+  tshapes_header/read_preamble/consume_regularity/pot_marker/
+  tri_normals_from); 所有节读取器 (locations/curve2ds/curves/surfaces/
+  polygon3d/polygon-on-triangulations/triangulations/TShapes) 改为
+  `<S: TopoRead>` 泛型, 节计数走 `count()` (文本+LF)、类型码走
+  `type_code()`、度数走 `ext_char()`、布尔走 `boolean()`, ASCII 行为不变
+  (geometry 232/0/0 逐案一致)。装配尾段抽出 `assemble_container(&Container)`
+  供 ASCII/二进制两端共用。`uv_tail` 语义: ASCII 门 `version == 2` (trait
+  默认, 与 `BRepTools_ShapeSet` 一致), 二进制门 V2‖V3 (`BinTools`
+  `==2||==3`)。
+- `crates/ocad-draw/src/bin_reader.rs` (新): `BinSource` 裸字节游标 (LE
+  real/i32/u16/字节; 节标签与计数仍是文本词), `impl TopoRead`; 顶点
+  point-representation 循环 V3 序 (kind 字节先于参数), edge 表示 1-7 循环
+  (1=3D 曲线, 2/3=pcurve(+缝副+continuity, V2/V3 四实数 UV 尾), 4=正则,
+  5=Polygon3D, 6/7=三角化多边形), face = natural 字节+tol+s+l+标记字节
+  (==2 才有三角化索引); `read_bin_brep_body_with_children(&[u8])` 复用
+  `read_shape_set` + `assemble_container`。限制 (诚实跳过): 二进制 V4
+  normals (short real) 未携带 — 显式报错不静默错位; 范围先覆盖语料的
+  V3。
+- `crates/ocad-draw/src/restore.rs` `readbrep` + `registry.rs` 注册
+  `readbrep`/`binrestore` (别名, 同 handler): 头部探测 ASCII/二进制, 错误
+  文本对齐参考, `bind: Arg` 回显名。
+- 单测 (bin_reader::tests, 语料门控): f1 = 1 面 4 边锥面 (semi-angle 7°,
+  apex 远离截面环), f2 = 1 面柱面。
+
+### 75.4 验证
+
+- bug29807_i5001: skip → **passed**; intss 全扫 **91/29/91**
+  (command=4, data=87, viewer=0), 失败集与 I42 逐案 diff 为空
+  (temp/i43/data/sweep_I43a.log vs sweep_I42c.log)。
+- pin_intss_tolerance / pin_26509_chain / pin_intss_truth 通过; geometry
+  语料 232/0/0; bool 12/12; 哨兵 bug271/bug567_2/bug32701 状态不变。
+- 单测: ocad-draw lib 140 (138+2 bin), ocad-geom 77, ocad-geomalgo 89。
+- clippy ocad-draw all-targets `-D warnings -A missing_docs` 通过; 改动
+  文件 rustfmt --edition 2024。测量层 ocad-topoalgo 零改动; 语料门与 pin
+  噪声带未放宽。

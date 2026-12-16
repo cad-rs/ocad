@@ -17,6 +17,7 @@
 //! over `list-commands` / `run` / `geometry` / `boolean`.
 
 pub mod anchors;
+pub mod bin_reader;
 pub mod bodies;
 pub mod booleans;
 pub mod boptest;

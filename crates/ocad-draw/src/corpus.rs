@@ -36,7 +36,7 @@ pub fn missing_prerequisite() -> Option<String> {
 /// corpus recipes use (environment fact of this checkout — the 7.9.0
 /// dataset tree; see the WP0.5 handoff). `None` keeps `locate_data_file`
 /// on the script-directory `data/` subfolder only.
-fn data_root() -> Option<PathBuf> {
+pub(crate) fn data_root() -> Option<PathBuf> {
     for key in ["OCCT_DATA_DIR", "CSF_TestDataPath"] {
         if let Ok(root) = std::env::var(key) {
             if !root.is_empty() {

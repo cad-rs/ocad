@@ -468,6 +468,20 @@ impl Registry {
                     bind: Some(Bind::Arg),
                     handler: restore::restore,
                 },
+                // The shape-file legs of the same family: the reference
+                // registers `binrestore` as a plain alias of `readbrep`,
+                // one handler probing the file head for the ASCII marker
+                // (the binary leg is the BinTools container reader).
+                Command {
+                    name: "readbrep",
+                    bind: Some(Bind::Arg),
+                    handler: restore::readbrep,
+                },
+                Command {
+                    name: "binrestore",
+                    bind: Some(Bind::Arg),
+                    handler: restore::readbrep,
+                },
                 Command {
                     name: "project",
                     bind: Some(Bind::Arg),

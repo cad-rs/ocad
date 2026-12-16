@@ -38,12 +38,99 @@ use ocad_math::Rigid3;
 /// inside one whitespace run ("2CN" — old writers glue the second pcurve
 /// index and the continuity word) reads as the number and leaves the
 /// rest for the next read.
+/// The primitive reads one container format shares: the ASCII word
+/// stream ([`Tokens`]) and the binary byte stream ([`BinSource`]) both
+/// answer the same field sequences per record — the reference's
+/// `BRepTools_ShapeSet` and `BinTools_ShapeSet` write the same layout,
+/// one as text and one as raw host bytes. The shared record readers are
+/// generic over this trait; the format-specific payload orderings (the
+/// vertex point-representation entry, the flag run, the sub-shape
+/// references) are trait methods too.
+pub(crate) trait TopoRead {
+    /// One real: text (ASCII) or 8 little-endian bytes (binary).
+    fn real(&mut self) -> Result<f64, String>;
+    /// One integer: text (ASCII) or 4 little-endian bytes (binary).
+    fn int(&mut self) -> Result<i64, String>;
+    /// One bool: an int (ASCII) or a byte (binary).
+    fn boolean(&mut self) -> Result<bool, String>;
+    /// Three reals.
+    fn point(&mut self) -> Result<Point3<f64>, String>;
+    /// Three reals.
+    fn dir(&mut self) -> Result<Vector3<f64>, String>;
+    /// Two reals.
+    fn point2(&mut self) -> Result<Point2<f64>, String>;
+    /// Two reals.
+    fn dir2(&mut self) -> Result<Vector2<f64>, String>;
+    /// A whitespace-delimited word (section tags).
+    fn buffer(&mut self) -> Result<String, String>;
+    /// A record's type/kind code: a text int (ASCII) or a raw byte
+    /// (binary).
+    fn type_code(&mut self) -> Result<i64, String>;
+    /// A section's record count: the text word after the section tag
+    /// (both formats), consuming the section's trailing newline in the
+    /// binary stream.
+    fn count(&mut self) -> Result<usize, String>;
+    /// The minimum format version from which triangulation records carry
+    /// a normals flag: 3 in the ASCII stream, 4 in the binary one.
+    fn tri_normals_from(&self) -> u8;
+    /// A 2-byte little-endian degree value (binary) or a text int (ASCII).
+    fn ext_char(&mut self) -> Result<u16, String>;
+    /// The format version digit (1..4).
+    fn version(&self) -> u8;
+    /// Whether pcurve records carry the four UV tail reals: format 2 in
+    /// the ASCII stream, formats 2 and 3 in the binary one.
+    fn uv_tail(&self) -> bool {
+        self.version() == 2
+    }
+    /// The `TShapes` record tag: the ASCII word form (`Ve`, `Ed`, ...)
+    /// or the binary type byte.
+    fn shape_tag(&mut self) -> Result<TopoTag, String>;
+    /// The vertex record's (tolerance, point) payload.
+    fn vertex_payload(&mut self) -> Result<(f64, Point3<f64>), String>;
+    /// The vertex record's point-representation loop (consume-only: our
+    /// records keep the tolerance and the point alone).
+    fn vertex_point_reps(&mut self) -> Result<(), String>;
+    /// The edge record's payload: (tolerance, degenerated), the 3D-curve
+    /// reference (with range), and the first pcurve reference when
+    /// present.
+    fn edge_payload(&mut self) -> Result<EdgePayload, String>;
+    /// The face record's (tolerance, surface index, location index,
+    /// natural restriction) payload.
+    fn face_payload(&mut self) -> Result<(f64, usize, usize, bool), String>;
+    /// The record's seven flag bools.
+    fn flags(&mut self) -> Result<[bool; 7], String>;
+    /// The record's sub-shape references through the terminating null.
+    fn record_refs(&mut self, count: usize) -> Result<Vec<ShapeRef>, String>;
+    /// The root shape reference after the table.
+    fn root_ref(&mut self, count: usize) -> Result<ShapeRef, String>;
+    /// The `TShapes` table header: the tag word and the record count.
+    fn tshapes_header(&mut self) -> Result<usize, String>;
+    /// The container preamble: skips the header/version lines and reads
+    /// the format version digit.
+    fn read_preamble(&mut self) -> Result<u8, String>;
+    /// The pcurve regularity token (the ASCII `C0`/`G1` words, the
+    /// binary continuity byte).
+    fn consume_regularity(&mut self) -> Result<(), String>;
+    /// The polygon-on-triangulation parameters marker: the ASCII compact
+    /// form carries the word `p` before the deflection; the binary
+    /// container has no marker.
+    fn pot_marker(&mut self) -> Result<(), String> {
+        let marker = self.buffer()?;
+        if marker != "p" {
+            return Err(format!("bad polygon parameters marker {marker}"));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Tokens<'a> {
     words: Vec<&'a str>,
     pos: usize,
     /// The character remainder of a partially consumed token, served by
     /// the next [`Tokens::word`] before any fresh token.
     pending: Option<&'a str>,
+    /// The container format version digit read by the preamble.
+    format_version: u8,
 }
 
 impl<'a> Tokens<'a> {
@@ -52,7 +139,16 @@ impl<'a> Tokens<'a> {
             words: text.split_whitespace().collect(),
             pos: 0,
             pending: None,
+            format_version: 1,
         }
+    }
+
+    /// The next word without consuming it (the record-level peeks the
+    /// token view can afford).
+    fn peek_word(&self) -> Option<String> {
+        self.pending
+            .map(String::from)
+            .or_else(|| self.words.get(self.pos).map(|w| (*w).to_string()))
     }
 
     fn word(&mut self) -> Option<&'a str> {
@@ -147,6 +243,237 @@ impl<'a> Tokens<'a> {
     }
 }
 
+impl TopoRead for Tokens<'_> {
+    fn real(&mut self) -> Result<f64, String> {
+        Tokens::real(self)
+    }
+    fn int(&mut self) -> Result<i64, String> {
+        Tokens::int(self)
+    }
+    fn boolean(&mut self) -> Result<bool, String> {
+        Tokens::boolean(self)
+    }
+    fn point(&mut self) -> Result<Point3<f64>, String> {
+        Tokens::point(self)
+    }
+    fn dir(&mut self) -> Result<Vector3<f64>, String> {
+        Tokens::dir(self)
+    }
+    fn point2(&mut self) -> Result<Point2<f64>, String> {
+        Tokens::point2(self)
+    }
+    fn dir2(&mut self) -> Result<Vector2<f64>, String> {
+        Tokens::dir2(self)
+    }
+    fn buffer(&mut self) -> Result<String, String> {
+        Tokens::buffer(self).map(String::from)
+    }
+    /// Consumes one whitespace-delimited word (the section-tag word reads
+    /// that only advance the stream).
+    fn ext_char(&mut self) -> Result<u16, String> {
+        Tokens::int(self).map(|v| v as u16)
+    }
+    fn version(&self) -> u8 {
+        self.format_version
+    }
+    fn read_preamble(&mut self) -> Result<u8, String> {
+        let version = format_version(self);
+        self.format_version = version;
+        Ok(version)
+    }
+    fn uv_tail(&self) -> bool {
+        self.format_version == 2
+    }
+    fn shape_tag(&mut self) -> Result<TopoTag, String> {
+        TopoTag::from_buffer(self.buffer()?)
+    }
+    fn vertex_payload(&mut self) -> Result<(f64, Point3<f64>), String> {
+        let tol = Tokens::real(self)?;
+        let p = Tokens::point(self)?;
+        Ok((tol, p))
+    }
+    fn vertex_point_reps(&mut self) -> Result<(), String> {
+        // The ASCII order: the parameter precedes the kind, the loop
+        // ends at a kind <= 0.
+        loop {
+            let _p1 = self.real()?;
+            let val = self.int()?;
+            if val <= 0 {
+                break;
+            }
+            match val {
+                1 => {
+                    let _c = self.int()?;
+                }
+                2 => {
+                    let _pc = self.int()?;
+                    let _s = self.int()?;
+                }
+                3 => {
+                    let _p2 = self.real()?;
+                    let _s = self.int()?;
+                }
+                other => return Err(format!("unknown vertex point kind {other}")),
+            }
+            let _l = self.int()?;
+        }
+        Ok(())
+    }
+    fn edge_payload(
+        &mut self,
+    ) -> Result<
+        (
+            f64,
+            bool,
+            Option<(usize, usize, (f64, f64))>,
+            Option<EdgePcurveRef>,
+        ),
+        String,
+    > {
+        let tol = Tokens::real(self)?;
+        let _same_parameter = Tokens::boolean(self)?;
+        let _same_range = Tokens::boolean(self)?;
+        let degenerated = Tokens::boolean(self)?;
+        let mut curve = None;
+        let mut pcurve = None;
+        loop {
+            let val = self.int()?;
+            match val {
+                1 => {
+                    let c = self.int()? as usize;
+                    let l = self.int()? as usize;
+                    let first = self.real()?;
+                    let last = self.real()?;
+                    curve = Some((c, l, (first, last)));
+                }
+                2 | 3 => {
+                    let pc = self.int()? as usize;
+                    let _pc2 = if val == 3 { Some(self.int()?) } else { None };
+                    if val == 3 {
+                        self.consume_regularity()?;
+                    }
+                    let s = self.int()? as usize;
+                    let l = self.int()? as usize;
+                    let first = self.real()?;
+                    let last = self.real()?;
+                    if self.uv_tail() {
+                        // The four UV tail reals of format 2.
+                        for _ in 0..4 {
+                            let _uv = self.real()?;
+                        }
+                    }
+                    if pcurve.is_none() {
+                        pcurve = Some((pc, s, l, (first, last)));
+                    }
+                }
+                4 => {
+                    self.consume_regularity()?;
+                    let _s = self.int()?;
+                    let _l = self.int()?;
+                    let _s2 = self.int()?;
+                    let _l2 = self.int()?;
+                }
+                5 => {
+                    let _c = self.int()?;
+                    let _l = self.int()?;
+                }
+                6 | 7 => {
+                    let _pt = self.int()?;
+                    let _pt2 = if val == 7 { Some(self.int()?) } else { None };
+                    let _t = self.int()?;
+                    let _l = self.int()?;
+                }
+                _ => break,
+            }
+        }
+        Ok((tol, degenerated, curve, pcurve))
+    }
+    fn face_payload(&mut self) -> Result<(f64, usize, usize, bool), String> {
+        let val = self.int()?;
+        if val == 0 || val == 1 {
+            let tol = self.real()?;
+            let s = self.int()? as usize;
+            let l = self.int()? as usize;
+            // The reference's two line reads after the surface pair: the
+            // record line's remainder is invisible to the token view, but
+            // the NEXT line may carry the face triangulation (`2 <index>`,
+            // old writers emit it alongside a surface). The flag run can
+            // never be the bare word `2`, so a peek is unambiguous; the
+            // index is read and discarded (no tessellation carrier).
+            if self.peek_word().as_deref() == Some("2") {
+                let _ = self.word();
+                let _triangulation = self.int()?;
+            }
+            Ok((tol, s, l, val == 1))
+        } else if val == 2 {
+            // Triangulation-only face: no carrier (§29).
+            let _s = self.int()?;
+            Ok((0.0, 0, 0, false))
+        } else {
+            Err(format!("bad face natural restriction {val}"))
+        }
+    }
+    fn flags(&mut self) -> Result<[bool; 7], String> {
+        // The flag run: seven 0/1 digits as one token.
+        let flags = self.buffer()?;
+        let mut out = [false; 7];
+        if flags.len() >= 7 {
+            for (k, slot) in out.iter_mut().enumerate() {
+                *slot = flags.as_bytes()[k] == b'1';
+            }
+        }
+        Ok(out)
+    }
+    fn record_refs(&mut self, count: usize) -> Result<Vec<ShapeRef>, String> {
+        let mut refs = Vec::new();
+        // Sub-shape references until the null marker, which the record
+        // consumes (the next record's tag follows immediately).
+        while self.peek_word().as_deref().is_some_and(|w| w != "*") {
+            refs.push(self.shape_ref(count)?);
+        }
+        if self.peek_word().as_deref() == Some("*") {
+            let _ = self.word();
+        }
+        Ok(refs)
+    }
+    fn root_ref(&mut self, count: usize) -> Result<ShapeRef, String> {
+        // The root reference sits after a blank line; the token view skips
+        // whitespace uniformly.
+        self.shape_ref(count)
+    }
+    fn tshapes_header(&mut self) -> Result<usize, String> {
+        let tag = self.buffer()?;
+        if tag != "TShapes" {
+            return Err(format!("Not a TShape table ({tag})"));
+        }
+        Ok(self.int()? as usize)
+    }
+    fn consume_regularity(&mut self) -> Result<(), String> {
+        let word = self.buffer()?;
+        let ok = match word.as_bytes() {
+            [b'C', d] => d.is_ascii_digit() || *d == b'N',
+            [b'G', d] => d.is_ascii_digit(),
+            _ => false,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("bad continuity token {word}"))
+        }
+    }
+    fn type_code(&mut self) -> Result<i64, String> {
+        self.int()
+    }
+    fn count(&mut self) -> Result<usize, String> {
+        let word = self.buffer()?;
+        word.parse()
+            .map_err(|e| format!("bad record count {word:?}: {e}"))
+    }
+    fn tri_normals_from(&self) -> u8 {
+        3
+    }
+}
+
 /// Walks the container preamble (the drawable header line and the
 /// version line) up to the first section tag and returns the format
 /// version digit: 1, 2 or 3. The version decides two payload extras:
@@ -182,11 +509,11 @@ struct Frame3 {
     y_dir: Vector3<f64>,
 }
 
-fn read_frame3(tokens: &mut Tokens) -> Result<Frame3, String> {
-    let origin = tokens.point()?;
-    let axis_raw = tokens.dir()?;
-    let x_raw = tokens.dir()?;
-    let y_stored = tokens.dir()?;
+fn read_frame3<S: TopoRead>(src: &mut S) -> Result<Frame3, String> {
+    let origin = src.point()?;
+    let axis_raw = src.dir()?;
+    let x_raw = src.dir()?;
+    let y_stored = src.dir()?;
     let norm = axis_raw.norm();
     if !norm.is_finite() || norm <= 1e-12 {
         return Err("zero axis in a frame record".to_string());
@@ -233,15 +560,15 @@ fn frame2_y_dir(x: Vector2<f64>, y_stored: Vector2<f64>) -> Vector2<f64> {
 /// `0`, first chain element applied first). Records that evaluate to the
 /// exact identity are not stored (the table indices shift — mirrored from
 /// the reference).
-pub(crate) fn read_location_set(tokens: &mut Tokens) -> Result<Vec<Rigid3>, String> {
-    let tag = tokens.buffer()?;
+pub(crate) fn read_location_set<S: TopoRead>(src: &mut S) -> Result<Vec<Rigid3>, String> {
+    let tag = src.buffer()?;
     if tag != "Locations" {
         return Err(format!("Not a location table ({tag})"));
     }
-    let count = tokens.int()?;
+    let count = src.count()?;
     let mut map: Vec<Rigid3> = Vec::new();
     for _ in 0..count {
-        let typ = tokens.int()?;
+        let typ = src.type_code()?;
         // Every record lands, at its file position: the reference's
         // identity test ("no datum chain") never fires for records the
         // writers of this dataset produce — a transform record always
@@ -257,20 +584,20 @@ pub(crate) fn read_location_set(tokens: &mut Tokens) -> Result<Vec<Rigid3>, Stri
                 let mut t = Vector3::zeros();
                 for r in 0..3 {
                     for c in 0..3 {
-                        *m.get_mut((r, c)).unwrap() = tokens.real()?;
+                        *m.get_mut((r, c)).unwrap() = src.real()?;
                     }
-                    t[r] = tokens.real()?;
+                    t[r] = src.real()?;
                 }
                 Rigid3::new(m, t)
             }
             2 => {
                 let mut acc = Rigid3::identity();
                 loop {
-                    let index = tokens.int()?;
+                    let index = src.int()?;
                     if index == 0 {
                         break;
                     }
-                    let power = tokens.int()?;
+                    let power = src.int()?;
                     let &base = map
                         .get(index as usize - 1)
                         .ok_or("location reference out of range")?;
@@ -354,15 +681,15 @@ fn powered(base: &Rigid3, power: i64) -> Rigid3 {
 // ---------------------------------------------------------------------------
 
 /// Reads the curve table: `Curves <n>` then per record [`read_curve`].
-pub(crate) fn read_curve_set(tokens: &mut Tokens) -> Result<Vec<Curve3>, String> {
-    let tag = tokens.buffer()?;
+pub(crate) fn read_curve_set<S: TopoRead>(src: &mut S) -> Result<Vec<Curve3>, String> {
+    let tag = src.buffer()?;
     if tag != "Curves" {
         return Err(format!("Not a curve table ({tag})"));
     }
-    let count = tokens.int()?;
-    let mut out = Vec::with_capacity(count as usize);
+    let count = src.count()?;
+    let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        out.push(read_curve(tokens)?);
+        out.push(read_curve(src)?);
     }
     Ok(out)
 }
@@ -371,41 +698,41 @@ pub(crate) fn read_curve_set(tokens: &mut Tokens) -> Result<Vec<Curve3>, String>
 /// hyperbola, bezier, b-spline, trimmed, offset) with the per-kind
 /// parameters following. The stored frame's y directions are rebuilt from
 /// the axis (the stored y only carries the reference's construction).
-pub(crate) fn read_curve(tokens: &mut Tokens) -> Result<Curve3, String> {
-    let kind = tokens.int()?;
+pub(crate) fn read_curve<S: TopoRead>(src: &mut S) -> Result<Curve3, String> {
+    let kind = src.type_code()?;
     match kind {
         1 => {
-            let p = tokens.point()?;
-            let d = tokens.dir()?;
+            let p = src.point()?;
+            let d = src.dir()?;
             let line = Line3::try_new(p, d).map_err(|e| e.to_string())?;
             Ok(Curve3::Line(line))
         }
         2 => {
-            let frame = read_frame3(tokens)?;
-            let r = tokens.real()?;
+            let frame = read_frame3(src)?;
+            let r = src.real()?;
             let circle = Circle3::try_new(frame.origin, frame.x_dir, frame.y_dir, r)
                 .map_err(|e| e.to_string())?;
             Ok(Curve3::Circle(circle))
         }
         3 => {
-            let frame = read_frame3(tokens)?;
-            let major = tokens.real()?;
-            let minor = tokens.real()?;
+            let frame = read_frame3(src)?;
+            let major = src.real()?;
+            let minor = src.real()?;
             let ellipse = Ellipse3::try_new(frame.origin, frame.x_dir, frame.y_dir, major, minor)
                 .map_err(|e| e.to_string())?;
             Ok(Curve3::Ellipse(ellipse))
         }
         4 => {
-            let frame = read_frame3(tokens)?;
-            let focal = tokens.real()?;
+            let frame = read_frame3(src)?;
+            let focal = src.real()?;
             let parabola = Parabola3::try_new_with_x(frame.origin, frame.axis, frame.x_dir, focal)
                 .map_err(|e| e.to_string())?;
             Ok(Curve3::Parabola(parabola))
         }
         5 => {
-            let frame = read_frame3(tokens)?;
-            let major = tokens.real()?;
-            let minor = tokens.real()?;
+            let frame = read_frame3(src)?;
+            let major = src.real()?;
+            let minor = src.real()?;
             let hyperbola =
                 Hyperbola3::try_new(frame.origin, frame.x_dir, frame.y_dir, major, minor)
                     .map_err(|e| e.to_string())?;
@@ -414,10 +741,10 @@ pub(crate) fn read_curve(tokens: &mut Tokens) -> Result<Curve3, String> {
         6 => {
             // A Bezier curve is its clamped B-spline form over [0, 1]
             // (knots at multiplicity degree + 1).
-            let rational = tokens.boolean()?;
-            let degree = tokens.int()? as usize;
+            let rational = src.boolean()?;
+            let degree = src.ext_char()? as usize;
             let count = degree + 1;
-            let poles = read_poles(tokens, count, rational)?;
+            let poles = read_poles(src, count, rational)?;
             let mut knots = vec![0.0; degree + 1];
             knots.extend(std::iter::repeat_n(1.0, degree + 1));
             BSplineCurve::try_new(degree, knots, poles)
@@ -425,16 +752,16 @@ pub(crate) fn read_curve(tokens: &mut Tokens) -> Result<Curve3, String> {
                 .map_err(|e| e.to_string())
         }
         7 => {
-            let rational = tokens.boolean()?;
-            let periodic = tokens.boolean()?;
-            let degree = tokens.int()? as usize;
-            let nbpoles = tokens.int()? as usize;
-            let nbknots = tokens.int()? as usize;
-            let poles = read_poles(tokens, nbpoles, rational)?;
+            let rational = src.boolean()?;
+            let periodic = src.boolean()?;
+            let degree = src.ext_char()? as usize;
+            let nbpoles = src.int()? as usize;
+            let nbknots = src.int()? as usize;
+            let poles = read_poles(src, nbpoles, rational)?;
             let mut knots_mults = Vec::with_capacity(nbknots);
             for _ in 0..nbknots {
-                let v = tokens.real()?;
-                let m = tokens.int()? as usize;
+                let v = src.real()?;
+                let m = src.int()? as usize;
                 knots_mults.push((v, m));
             }
             let (knots, poles) = spline_knots_and_poles(degree, periodic, &knots_mults, poles)?;
@@ -443,9 +770,9 @@ pub(crate) fn read_curve(tokens: &mut Tokens) -> Result<Curve3, String> {
                 .map_err(|e| e.to_string())
         }
         8 => {
-            let u1 = tokens.real()?;
-            let u2 = tokens.real()?;
-            let basis = read_curve(tokens)?;
+            let u1 = src.real()?;
+            let u2 = src.real()?;
+            let basis = read_curve(src)?;
             Ok(Curve3::Trimmed(Box::new(TrimmedCurve3 {
                 basis,
                 u1,
@@ -454,9 +781,9 @@ pub(crate) fn read_curve(tokens: &mut Tokens) -> Result<Curve3, String> {
             })))
         }
         9 => {
-            let offset = tokens.real()?;
-            let reference = tokens.dir()?;
-            let basis = read_curve(tokens)?;
+            let offset = src.real()?;
+            let reference = src.dir()?;
+            let basis = read_curve(src)?;
             Ok(Curve3::Offset(Box::new(ocad_brep::OffsetCurve3 {
                 basis,
                 distance: offset,
@@ -468,15 +795,15 @@ pub(crate) fn read_curve(tokens: &mut Tokens) -> Result<Curve3, String> {
 }
 
 /// `count` pole triples, each followed by a weight when rational.
-fn read_poles(
-    tokens: &mut Tokens,
+fn read_poles<S: TopoRead>(
+    src: &mut S,
     count: usize,
     rational: bool,
 ) -> Result<Vec<Vector4<f64>>, String> {
     let mut poles = Vec::with_capacity(count);
     for _ in 0..count {
-        let p = tokens.point()?;
-        let w = if rational { tokens.real()? } else { 1.0 };
+        let p = src.point()?;
+        let w = if rational { src.real()? } else { 1.0 };
         poles.push(Vector4::new(p.x, p.y, p.z, w));
     }
     Ok(poles)
@@ -545,71 +872,71 @@ fn spline_knots_and_poles(
 
 /// Reads the 2D curve table: `Curve2ds <n>` then per record
 /// [`read_curve2d`].
-pub(crate) fn read_curve2d_set(tokens: &mut Tokens) -> Result<Vec<Curve2>, String> {
-    let tag = tokens.buffer()?;
+pub(crate) fn read_curve2d_set<S: TopoRead>(src: &mut S) -> Result<Vec<Curve2>, String> {
+    let tag = src.buffer()?;
     if tag != "Curve2ds" {
         return Err(format!("Not a curve2d table ({tag})"));
     }
-    let count = tokens.int()?;
-    let mut out = Vec::with_capacity(count as usize);
+    let count = src.count()?;
+    let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        out.push(read_curve2d(tokens)?);
+        out.push(read_curve2d(src)?);
     }
     Ok(out)
 }
 
 /// One 2D curve record (the pcurve carriers; kinds `1..9` with the same
 /// tag order as the 3D set).
-pub(crate) fn read_curve2d(tokens: &mut Tokens) -> Result<Curve2, String> {
-    let kind = tokens.int()?;
+pub(crate) fn read_curve2d<S: TopoRead>(src: &mut S) -> Result<Curve2, String> {
+    let kind = src.type_code()?;
     match kind {
         1 => {
-            let p = tokens.point2()?;
-            let d = tokens.dir2()?;
+            let p = src.point2()?;
+            let d = src.dir2()?;
             let line = Line2::try_new(p, d).map_err(|e| e.to_string())?;
             Ok(Curve2::Line(line))
         }
         2 => {
-            let p = tokens.point2()?;
-            let ax = tokens.dir2()?;
-            let ay = tokens.dir2()?;
-            let r = tokens.real()?;
+            let p = src.point2()?;
+            let ax = src.dir2()?;
+            let ay = src.dir2()?;
+            let r = src.real()?;
             let circle = Circle2::try_new(p, ax, Some(frame2_y_dir(ax, ay)), r)
                 .map_err(|e| e.to_string())?;
             Ok(Curve2::Circle(circle))
         }
         3 => {
-            let p = tokens.point2()?;
-            let ax = tokens.dir2()?;
-            let ay = tokens.dir2()?;
-            let major = tokens.real()?;
-            let minor = tokens.real()?;
+            let p = src.point2()?;
+            let ax = src.dir2()?;
+            let ay = src.dir2()?;
+            let major = src.real()?;
+            let minor = src.real()?;
             let ellipse = Ellipse2::try_new(p, ax, Some(frame2_y_dir(ax, ay)), major, minor)
                 .map_err(|e| e.to_string())?;
             Ok(Curve2::Ellipse(ellipse))
         }
         4 => {
-            let p = tokens.point2()?;
-            let ax = tokens.dir2()?;
-            let focal = tokens.real()?;
+            let p = src.point2()?;
+            let ax = src.dir2()?;
+            let focal = src.real()?;
             let parabola = Parabola2::try_new(p, ax, focal).map_err(|e| e.to_string())?;
             Ok(Curve2::Parabola(parabola))
         }
         5 => {
-            let p = tokens.point2()?;
-            let ax = tokens.dir2()?;
-            let ay = tokens.dir2()?;
-            let major = tokens.real()?;
-            let minor = tokens.real()?;
+            let p = src.point2()?;
+            let ax = src.dir2()?;
+            let ay = src.dir2()?;
+            let major = src.real()?;
+            let minor = src.real()?;
             let hyperbola = Hyperbola2::try_new(p, ax, Some(frame2_y_dir(ax, ay)), major, minor)
                 .map_err(|e| e.to_string())?;
             Ok(Curve2::Hyperbola(hyperbola))
         }
         6 => {
-            let rational = tokens.boolean()?;
-            let degree = tokens.int()? as usize;
+            let rational = src.boolean()?;
+            let degree = src.ext_char()? as usize;
             let count = degree + 1;
-            let poles = read_poles2d(tokens, count, rational)?;
+            let poles = read_poles2d(src, count, rational)?;
             let mut knots = vec![0.0; degree + 1];
             knots.extend(std::iter::repeat_n(1.0, degree + 1));
             BSplineCurve::try_new(degree, knots, poles)
@@ -617,16 +944,16 @@ pub(crate) fn read_curve2d(tokens: &mut Tokens) -> Result<Curve2, String> {
                 .map_err(|e| e.to_string())
         }
         7 => {
-            let rational = tokens.boolean()?;
-            let periodic = tokens.boolean()?;
-            let degree = tokens.int()? as usize;
-            let nbpoles = tokens.int()? as usize;
-            let nbknots = tokens.int()? as usize;
-            let poles = read_poles2d(tokens, nbpoles, rational)?;
+            let rational = src.boolean()?;
+            let periodic = src.boolean()?;
+            let degree = src.ext_char()? as usize;
+            let nbpoles = src.int()? as usize;
+            let nbknots = src.int()? as usize;
+            let poles = read_poles2d(src, nbpoles, rational)?;
             let mut knots_mults = Vec::with_capacity(nbknots);
             for _ in 0..nbknots {
-                let v = tokens.real()?;
-                let m = tokens.int()? as usize;
+                let v = src.real()?;
+                let m = src.int()? as usize;
                 knots_mults.push((v, m));
             }
             let (knots, poles) = spline_knots_and_poles(degree, periodic, &knots_mults, poles)?;
@@ -635,9 +962,9 @@ pub(crate) fn read_curve2d(tokens: &mut Tokens) -> Result<Curve2, String> {
                 .map_err(|e| e.to_string())
         }
         8 => {
-            let u1 = tokens.real()?;
-            let u2 = tokens.real()?;
-            let basis = read_curve2d(tokens)?;
+            let u1 = src.real()?;
+            let u2 = src.real()?;
+            let basis = read_curve2d(src)?;
             Ok(Curve2::Trimmed(Box::new(ocad_geom::TrimmedCurve2 {
                 basis,
                 u1,
@@ -646,8 +973,8 @@ pub(crate) fn read_curve2d(tokens: &mut Tokens) -> Result<Curve2, String> {
             })))
         }
         9 => {
-            let offset = tokens.real()?;
-            let basis = read_curve2d(tokens)?;
+            let offset = src.real()?;
+            let basis = read_curve2d(src)?;
             Ok(Curve2::Offset(Box::new(ocad_geom::OffsetCurve2 {
                 basis,
                 distance: offset,
@@ -657,15 +984,15 @@ pub(crate) fn read_curve2d(tokens: &mut Tokens) -> Result<Curve2, String> {
     }
 }
 
-fn read_poles2d(
-    tokens: &mut Tokens,
+fn read_poles2d<S: TopoRead>(
+    src: &mut S,
     count: usize,
     rational: bool,
 ) -> Result<Vec<Vector4<f64>>, String> {
     let mut poles = Vec::with_capacity(count);
     for _ in 0..count {
-        let p = tokens.point2()?;
-        let w = if rational { tokens.real()? } else { 1.0 };
+        let p = src.point2()?;
+        let w = if rational { src.real()? } else { 1.0 };
         poles.push(Vector4::new(p.x, p.y, 0.0, w));
     }
     Ok(poles)
@@ -709,15 +1036,15 @@ pub fn read_carrier_surface(text: &str) -> Result<(Surface, CarrierWindow), Stri
 
 /// Reads the surface table: `Surfaces <n>` then per record
 /// [`read_surface`].
-pub(crate) fn read_surface_set(tokens: &mut Tokens) -> Result<Vec<Surface>, String> {
-    let tag = tokens.buffer()?;
+pub(crate) fn read_surface_set<S: TopoRead>(src: &mut S) -> Result<Vec<Surface>, String> {
+    let tag = src.buffer()?;
     if tag != "Surfaces" {
         return Err(format!("Not a surface table ({tag})"));
     }
-    let count = tokens.int()?;
-    let mut out = Vec::with_capacity(count as usize);
+    let count = src.count()?;
+    let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        out.push(read_surface(tokens)?);
+        out.push(read_surface(src)?);
     }
     Ok(out)
 }
@@ -725,33 +1052,33 @@ pub(crate) fn read_surface_set(tokens: &mut Tokens) -> Result<Vec<Surface>, Stri
 /// One surface record: a kind tag `1..11` (plane, cylinder, cone, sphere,
 /// torus, extrusion, revolution, bezier, b-spline, rectangular trim,
 /// offset).
-pub(crate) fn read_surface(tokens: &mut Tokens) -> Result<Surface, String> {
-    let kind = tokens.int()?;
-    read_surface_of_kind(tokens, kind)
+pub(crate) fn read_surface<S: TopoRead>(src: &mut S) -> Result<Surface, String> {
+    let kind = src.type_code()?;
+    read_surface_of_kind(src, kind)
 }
 
 /// The per-kind surface payload reader, dispatching on the record's kind
 /// tag (the reference's stream-operator table).
-pub(crate) fn read_surface_of_kind(tokens: &mut Tokens, kind: i64) -> Result<Surface, String> {
+pub(crate) fn read_surface_of_kind<S: TopoRead>(src: &mut S, kind: i64) -> Result<Surface, String> {
     match kind {
         1 => {
-            let frame = read_frame3(tokens)?;
+            let frame = read_frame3(src)?;
             let plane = ocad_geom::Plane::try_new(frame.origin, frame.x_dir, frame.y_dir)
                 .map_err(|e| e.to_string())?;
             Ok(Surface::Plane(plane))
         }
         2 => {
-            let frame = read_frame3(tokens)?;
-            let r = tokens.real()?;
+            let frame = read_frame3(src)?;
+            let r = src.real()?;
             let cylinder =
                 ocad_geom::Cylinder::try_new(frame.origin, frame.axis, frame.x_dir, frame.y_dir, r)
                     .map_err(|e| e.to_string())?;
             Ok(Surface::Cylinder(cylinder))
         }
         3 => {
-            let frame = read_frame3(tokens)?;
-            let r = tokens.real()?;
-            let ang = tokens.real()?;
+            let frame = read_frame3(src)?;
+            let r = src.real()?;
+            let ang = src.real()?;
             // The frame location sits on the reference ring of radius `r`:
             // the apex is `r / tan(ang)` DOWN the axis from it, and that
             // offset is this carrier's axial parameter at the ring.
@@ -763,17 +1090,17 @@ pub(crate) fn read_surface_of_kind(tokens: &mut Tokens, kind: i64) -> Result<Sur
             Ok(Surface::Cone(cone))
         }
         4 => {
-            let frame = read_frame3(tokens)?;
-            let r = tokens.real()?;
+            let frame = read_frame3(src)?;
+            let r = src.real()?;
             let sphere =
                 ocad_geom::Sphere::try_new(frame.origin, frame.x_dir, frame.y_dir, frame.axis, r)
                     .map_err(|e| e.to_string())?;
             Ok(Surface::Sphere(sphere))
         }
         5 => {
-            let frame = read_frame3(tokens)?;
-            let major = tokens.real()?;
-            let minor = tokens.real()?;
+            let frame = read_frame3(src)?;
+            let major = src.real()?;
+            let minor = src.real()?;
             let torus = ocad_geom::Torus::try_new(
                 frame.origin,
                 frame.x_dir,
@@ -786,8 +1113,8 @@ pub(crate) fn read_surface_of_kind(tokens: &mut Tokens, kind: i64) -> Result<Sur
             Ok(Surface::Torus(torus))
         }
         6 => {
-            let d = tokens.dir()?;
-            let basis = read_curve(tokens)?;
+            let d = src.dir()?;
+            let basis = read_curve(src)?;
             let norm = d.norm();
             if !norm.is_finite() || norm <= 1e-12 {
                 return Err("zero extrusion direction".to_string());
@@ -799,9 +1126,9 @@ pub(crate) fn read_surface_of_kind(tokens: &mut Tokens, kind: i64) -> Result<Sur
             Ok(Surface::Extrusion(extrusion))
         }
         7 => {
-            let p = tokens.point()?;
-            let d = tokens.dir()?;
-            let basis = read_curve(tokens)?;
+            let p = src.point()?;
+            let d = src.dir()?;
+            let basis = read_curve(src)?;
             let norm = d.norm();
             if !norm.is_finite() || norm <= 1e-12 {
                 return Err("zero revolution axis".to_string());
@@ -817,18 +1144,18 @@ pub(crate) fn read_surface_of_kind(tokens: &mut Tokens, kind: i64) -> Result<Sur
             // Bezier surface: poles u-major over [0, 1] in both directions;
             // our grid is row-major over v (index = j * n_u + i), so the
             // record order transposes into it.
-            let urational = tokens.boolean()?;
-            let vrational = tokens.boolean()?;
-            let udegree = tokens.int()? as usize;
-            let vdegree = tokens.int()? as usize;
+            let urational = src.boolean()?;
+            let vrational = src.boolean()?;
+            let udegree = src.ext_char()? as usize;
+            let vdegree = src.ext_char()? as usize;
             let nb_u = udegree + 1;
             let nb_v = vdegree + 1;
             let rational = urational || vrational;
             let mut grid = vec![Vector4::zeros(); nb_u * nb_v];
             for i in 0..nb_u {
                 for j in 0..nb_v {
-                    let p = tokens.point()?;
-                    let w = if rational { tokens.real()? } else { 1.0 };
+                    let p = src.point()?;
+                    let w = if rational { src.real()? } else { 1.0 };
                     grid[j * nb_u + i] = Vector4::new(p.x, p.y, p.z, w);
                 }
             }
@@ -841,36 +1168,36 @@ pub(crate) fn read_surface_of_kind(tokens: &mut Tokens, kind: i64) -> Result<Sur
             Ok(Surface::Spline(bspline))
         }
         9 => {
-            let urational = tokens.boolean()?;
-            let vrational = tokens.boolean()?;
-            let uperiodic = tokens.boolean()?;
-            let vperiodic = tokens.boolean()?;
-            let udegree = tokens.int()? as usize;
-            let vdegree = tokens.int()? as usize;
-            let nbupoles = tokens.int()? as usize;
-            let nbvpoles = tokens.int()? as usize;
-            let nbuknots = tokens.int()? as usize;
-            let nbvknots = tokens.int()? as usize;
+            let urational = src.boolean()?;
+            let vrational = src.boolean()?;
+            let uperiodic = src.boolean()?;
+            let vperiodic = src.boolean()?;
+            let udegree = src.ext_char()? as usize;
+            let vdegree = src.ext_char()? as usize;
+            let nbupoles = src.int()? as usize;
+            let nbvpoles = src.int()? as usize;
+            let nbuknots = src.int()? as usize;
+            let nbvknots = src.int()? as usize;
             let rational = urational || vrational;
             // Poles u-major; the grid is row-major over v.
             let mut grid = vec![Vector4::zeros(); nbupoles * nbvpoles];
             for i in 0..nbupoles {
                 for j in 0..nbvpoles {
-                    let p = tokens.point()?;
-                    let w = if rational { tokens.real()? } else { 1.0 };
+                    let p = src.point()?;
+                    let w = if rational { src.real()? } else { 1.0 };
                     grid[j * nbupoles + i] = Vector4::new(p.x, p.y, p.z, w);
                 }
             }
             let mut u_knots_mults = Vec::with_capacity(nbuknots);
             for _ in 0..nbuknots {
-                let v = tokens.real()?;
-                let m = tokens.int()? as usize;
+                let v = src.real()?;
+                let m = src.int()? as usize;
                 u_knots_mults.push((v, m));
             }
             let mut v_knots_mults = Vec::with_capacity(nbvknots);
             for _ in 0..nbvknots {
-                let v = tokens.real()?;
-                let m = tokens.int()? as usize;
+                let v = src.real()?;
+                let m = src.int()? as usize;
                 v_knots_mults.push((v, m));
             }
             let (knots_u, grid) = if uperiodic {
@@ -891,15 +1218,15 @@ pub(crate) fn read_surface_of_kind(tokens: &mut Tokens, kind: i64) -> Result<Sur
         10 => {
             // The rectangular trim: the face's wires carry the true
             // domain, so the basis surface alone lands (§29).
-            let _u1 = tokens.real()?;
-            let _u2 = tokens.real()?;
-            let _v1 = tokens.real()?;
-            let _v2 = tokens.real()?;
-            read_surface(tokens)
+            let _u1 = src.real()?;
+            let _u2 = src.real()?;
+            let _v1 = src.real()?;
+            let _v2 = src.real()?;
+            read_surface(src)
         }
         11 => {
-            let offset = tokens.real()?;
-            let basis = read_surface(tokens)?;
+            let offset = src.real()?;
+            let basis = read_surface(src)?;
             Ok(Surface::Offset(Box::new(ocad_brep::OffsetSurface {
                 basis,
                 distance: offset,
@@ -1025,22 +1352,22 @@ fn clamp_surface_v(
 
 /// `Polygon3D <n>`: per record `nodes hasparameters deflection`, node
 /// triples, parameters when flagged.
-fn consume_polygon3d(tokens: &mut Tokens) -> Result<(), String> {
-    let tag = tokens.buffer()?;
+fn consume_polygon3d<S: TopoRead>(src: &mut S) -> Result<(), String> {
+    let tag = src.buffer()?;
     if !tag.starts_with("Polygon3D") {
         return Err(format!("Not the Polygon3D section ({tag})"));
     }
-    let count = tokens.int()?;
+    let count = src.count()?;
     for _ in 0..count {
-        let nodes = tokens.int()? as usize;
-        let has_parameters = tokens.int()? != 0;
-        let _deflection = tokens.real()?;
+        let nodes = src.int()? as usize;
+        let has_parameters = src.boolean()?;
+        let _deflection = src.real()?;
         for _ in 0..nodes {
-            let _p = tokens.point()?;
+            let _p = src.point()?;
         }
         if has_parameters {
             for _ in 0..nodes {
-                let _t = tokens.real()?;
+                let _t = src.real()?;
             }
         }
     }
@@ -1050,28 +1377,23 @@ fn consume_polygon3d(tokens: &mut Tokens) -> Result<(), String> {
 /// `PolygonOnTriangulations <n>`: per record `nodes`, node indices, the
 /// parameters marker word, `deflection hasparameters`, parameters when
 /// flagged.
-fn consume_polygons_on_triangulation(tokens: &mut Tokens) -> Result<(), String> {
-    let tag = tokens.buffer()?;
+fn consume_polygons_on_triangulation<S: TopoRead>(src: &mut S) -> Result<(), String> {
+    let tag = src.buffer()?;
     if !tag.starts_with("PolygonOnTriangulation") {
         return Err(format!("Not the PolygonOnTriangulations section ({tag})"));
     }
-    let count = tokens.int()?;
+    let count = src.count()?;
     for _ in 0..count {
-        let nodes = tokens.int()? as usize;
+        let nodes = src.int()? as usize;
         for _ in 0..nodes {
-            let _n = tokens.int()?;
+            let _n = src.int()?;
         }
-        // The parameters marker word (always `p` in the compact form),
-        // read and checked only lightly.
-        let marker = tokens.buffer()?;
-        if marker != "p" {
-            return Err(format!("bad polygon parameters marker {marker}"));
-        }
-        let _deflection = tokens.real()?;
-        let has_parameters = tokens.int()? != 0;
+        src.pot_marker()?;
+        let _deflection = src.real()?;
+        let has_parameters = src.boolean()?;
         if has_parameters {
             for _ in 0..nodes {
-                let _t = tokens.real()?;
+                let _t = src.real()?;
             }
         }
     }
@@ -1080,38 +1402,43 @@ fn consume_polygons_on_triangulation(tokens: &mut Tokens) -> Result<(), String> 
 
 /// `Triangulations <n>`: per record `nodes triangles hasUV [hasNormals]
 /// deflection`, node triples, UV pairs, triangle indices, normal triples.
-fn consume_triangulations(tokens: &mut Tokens, version: u8) -> Result<(), String> {
-    let tag = tokens.buffer()?;
+fn consume_triangulations<S: TopoRead>(src: &mut S, version: u8) -> Result<(), String> {
+    let tag = src.buffer()?;
     if !tag.starts_with("Triangulations") {
         return Err(format!("Not the Triangulations section ({tag})"));
     }
-    let count = tokens.int()?;
+    let count = src.count()?;
     for _ in 0..count {
-        let nodes = tokens.int()? as usize;
-        let triangles = tokens.int()? as usize;
-        let has_uv = tokens.int()? != 0;
-        let has_normals = if version >= 3 {
-            tokens.int()? != 0
+        let nodes = src.int()? as usize;
+        let triangles = src.int()? as usize;
+        let has_uv = src.boolean()?;
+        let has_normals = if version >= src.tri_normals_from() {
+            src.boolean()?
         } else {
             false
         };
-        let _deflection = tokens.real()?;
+        let _deflection = src.real()?;
         for _ in 0..nodes {
-            let _p = tokens.point()?;
+            let _p = src.point()?;
         }
         if has_uv {
             for _ in 0..nodes {
-                let _uv = tokens.point2()?;
+                let _uv = src.point2()?;
             }
         }
         for _ in 0..triangles {
-            let _a = tokens.int()?;
-            let _b = tokens.int()?;
-            let _c = tokens.int()?;
+            let _a = src.int()?;
+            let _b = src.int()?;
+            let _c = src.int()?;
         }
         if has_normals {
+            // The binary V4 normals stream as short reals; our flat
+            // bodies carry no tessellation, so that leg stays unimplemented.
+            if src.tri_normals_from() >= 4 {
+                return Err("binary V4 normals are not carried".to_string());
+            }
             for _ in 0..nodes {
-                let _n = tokens.dir()?;
+                let _n = src.dir()?;
             }
         }
     }
@@ -1170,6 +1497,15 @@ pub type EdgeCurveRef = (f64, bool, Option<(usize, usize, (f64, f64))>);
 /// table index, surface location index, and the parameter range.
 pub type EdgePcurveRef = (usize, usize, usize, (f64, f64));
 
+/// The edge record's payload: (tolerance, degenerated), the 3D-curve
+/// reference (with range), and the first pcurve reference when present.
+pub type EdgePayload = (
+    f64,
+    bool,
+    Option<(usize, usize, (f64, f64))>,
+    Option<EdgePcurveRef>,
+);
+
 /// One `TShapes` record: tag, the per-kind geometry payload, the flag
 /// run, and the sub-shape references.
 #[derive(Debug)]
@@ -1195,27 +1531,21 @@ pub(crate) struct ShapeRecord {
 /// Reads the whole container after its version line: locations,
 /// curve2ds, curves, the polygon sections, surfaces, triangulations,
 /// `TShapes` records, and the root reference.
-pub(crate) fn read_shape_set(tokens: &mut Tokens) -> Result<Container, String> {
-    let version = format_version(tokens);
-    let locations = read_location_set(tokens)?;
-    let curves2d = read_curve2d_set(tokens)?;
-    let curves = read_curve_set(tokens)?;
-    consume_polygon3d(tokens)?;
-    consume_polygons_on_triangulation(tokens)?;
-    let surfaces = read_surface_set(tokens)?;
-    consume_triangulations(tokens, version)?;
-    let tag = tokens.buffer()?;
-    if tag != "TShapes" {
-        return Err(format!("Not a TShape table ({tag})"));
-    }
-    let count = tokens.int()? as usize;
+pub(crate) fn read_shape_set<S: TopoRead>(src: &mut S) -> Result<Container, String> {
+    let version = src.read_preamble()?;
+    let locations = read_location_set(src)?;
+    let curves2d = read_curve2d_set(src)?;
+    let curves = read_curve_set(src)?;
+    consume_polygon3d(src)?;
+    consume_polygons_on_triangulation(src)?;
+    let surfaces = read_surface_set(src)?;
+    consume_triangulations(src, version)?;
+    let count = src.tshapes_header()?;
     let mut records = Vec::with_capacity(count);
     for _ in 0..count {
-        records.push(read_shape_record(tokens, count, version)?);
+        records.push(read_shape_record(src, count)?);
     }
-    // The root reference sits after a blank line; the token view skips
-    // whitespace uniformly.
-    let root = read_shape_ref(tokens, count)?;
+    let root = src.root_ref(count)?;
     Ok(Container {
         locations,
         curves2d,
@@ -1242,13 +1572,11 @@ pub(crate) struct Container {
 
 /// One `TShapes` entry (tag + geometry payload + flag run + sub-shape
 /// reference list).
-pub(crate) fn read_shape_record(
-    tokens: &mut Tokens,
+pub(crate) fn read_shape_record<S: TopoRead>(
+    src: &mut S,
     count: usize,
-    version: u8,
 ) -> Result<ShapeRecord, String> {
-    let tag = tokens.buffer()?;
-    let tag = TopoTag::from_buffer(tag)?;
+    let tag = src.shape_tag()?;
     let mut record = ShapeRecord {
         tag,
         vertex: None,
@@ -1260,114 +1588,17 @@ pub(crate) fn read_shape_record(
     };
     match tag {
         TopoTag::Vertex => {
-            let tol = tokens.real()?;
-            let p = tokens.point()?;
-            // The point-representation loop: (parameter, kind) pairs,
-            // kind 0 terminates.
-            loop {
-                let _p1 = tokens.real()?;
-                let val = tokens.int()?;
-                if val <= 0 {
-                    break;
-                }
-                match val {
-                    1 => {
-                        let _c = tokens.int()?;
-                    }
-                    2 => {
-                        let _pc = tokens.int()?;
-                        let _s = tokens.int()?;
-                    }
-                    3 => {
-                        let _p2 = tokens.real()?;
-                        let _s = tokens.int()?;
-                    }
-                    _ => return Err(format!("unknown vertex point kind {val}")),
-                }
-                let _l = tokens.int()?;
-            }
+            let (tol, p) = src.vertex_payload()?;
             record.vertex = Some((tol, p));
+            src.vertex_point_reps()?;
         }
         TopoTag::Edge => {
-            let tol = tokens.real()?;
-            let same_parameter = tokens.int()?;
-            let same_range = tokens.int()?;
-            let degenerated = tokens.int()? != 0;
-            let _ = (same_parameter, same_range);
-            let mut curve = None;
-            loop {
-                let val = tokens.int()?;
-                match val {
-                    1 => {
-                        let c = tokens.int()? as usize;
-                        let l = tokens.int()? as usize;
-                        let first = tokens.real()?;
-                        let last = tokens.real()?;
-                        curve = Some((c, l, (first, last)));
-                    }
-                    2 | 3 => {
-                        let pc = tokens.int()? as usize;
-                        let _pc2 = if val == 3 { Some(tokens.int()?) } else { None };
-                        if val == 3 {
-                            consume_regularity(tokens)?;
-                        }
-                        let s = tokens.int()? as usize;
-                        let l = tokens.int()? as usize;
-                        let first = tokens.real()?;
-                        let last = tokens.real()?;
-                        if version == 2 {
-                            // The four UV tail reals of format 2.
-                            for _ in 0..4 {
-                                let _uv = tokens.real()?;
-                            }
-                        }
-                        if record.pcurve.is_none() {
-                            record.pcurve = Some((pc, s, l, (first, last)));
-                        }
-                    }
-                    4 => {
-                        consume_regularity(tokens)?;
-                        let _s = tokens.int()?;
-                        let _l = tokens.int()?;
-                        let _s2 = tokens.int()?;
-                        let _l2 = tokens.int()?;
-                    }
-                    5 => {
-                        let _c = tokens.int()?;
-                        let _l = tokens.int()?;
-                    }
-                    6 | 7 => {
-                        let _pt = tokens.int()?;
-                        let _pt2 = if val == 7 { Some(tokens.int()?) } else { None };
-                        let _t = tokens.int()?;
-                        let _l = tokens.int()?;
-                    }
-                    _ => break,
-                }
-            }
+            let (tol, degenerated, curve, pcurve) = src.edge_payload()?;
             record.edge = Some((tol, degenerated, curve));
+            record.pcurve = pcurve;
         }
         TopoTag::Face => {
-            let val = tokens.int()?;
-            if val == 0 || val == 1 {
-                let tol = tokens.real()?;
-                let s = tokens.int()? as usize;
-                let l = tokens.int()? as usize;
-                record.face = Some((tol, s, l, val == 1));
-            } else if val == 2 {
-                // Triangulation-only face: no carrier (§29).
-                let _s = tokens.int()?;
-            }
-            // The reference's two line reads after the surface pair: the
-            // record line's remainder is invisible to the token view, but
-            // the NEXT line may carry the face triangulation (`2 <index>`,
-            // old writers emit it alongside a surface). The flag run can
-            // never be the bare word `2`, so a peek is unambiguous; the
-            // index is read and discarded (no tessellation carrier).
-            if val != 2 && tokens.words.get(tokens.pos) == Some(&"2") {
-                tokens.pos += 1;
-                let _triangulation = tokens.int()?;
-            }
+            record.face = Some(src.face_payload()?);
         }
         TopoTag::Wire
         | TopoTag::Shell
@@ -1375,68 +1606,38 @@ pub(crate) fn read_shape_record(
         | TopoTag::CompSolid
         | TopoTag::Compound => {}
     }
-    // The flag run: seven 0/1 digits as one token.
-    let flags = tokens.buffer()?;
-    if flags.len() >= 7 {
-        for (k, slot) in record.flags.iter_mut().enumerate() {
-            *slot = flags.as_bytes()[k] == b'1';
-        }
-    }
-    // Sub-shape references until the null marker, which the record
-    // consumes (the next record's tag follows immediately).
-    while matches!(tokens.words.get(tokens.pos), Some(next) if *next != "*") {
-        let r = read_shape_ref(tokens, count)?;
-        record.refs.push(r);
-    }
-    if tokens.words.get(tokens.pos) == Some(&"*") {
-        tokens.pos += 1;
-    }
+    record.flags = src.flags()?;
+    record.refs = src.record_refs(count)?;
     Ok(record)
 }
 
-/// The continuity token of pcurve records: a two-character word (`C0`,
-/// `G1`, ...), consumed and unchecked — our carriers derive continuity
-/// from the shared geometry.
-fn consume_regularity(tokens: &mut Tokens) -> Result<(), String> {
-    let word = tokens.buffer()?;
-    let ok = match word.as_bytes() {
-        [b'C', d] => d.is_ascii_digit() || *d == b'N',
-        [b'G', d] => d.is_ascii_digit(),
-        _ => false,
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("bad continuity token {word}"))
+impl Tokens<'_> {
+    /// The ASCII word form of a sub-shape reference: `(orientation char,
+    /// index from the end, location)`; the null marker is an error here
+    /// (the caller peeks it).
+    fn shape_ref(&mut self, count: usize) -> Result<ShapeRef, String> {
+        let buffer = Tokens::buffer(self)?;
+        let Some(&lead) = buffer.as_bytes().first() else {
+            return Err(format!("bad shape reference {buffer}"));
+        };
+        if !matches!(lead, b'+' | b'-' | b'i' | b'e') {
+            return Err(format!("bad shape reference {buffer}"));
+        }
+        let reversed = lead == b'-';
+        let n: usize = buffer[1..]
+            .parse()
+            .map_err(|e| format!("bad reference {buffer}: {e}"))?;
+        if n == 0 || n > count {
+            return Err(format!("shape reference {n} out of range"));
+        }
+        let record = count - n + 1;
+        let location = Tokens::int(self)? as usize;
+        Ok(ShapeRef {
+            reversed,
+            record,
+            location,
+        })
     }
-}
-
-/// One reference: `(orientation char, index from the end, location)`.
-pub(crate) fn read_shape_ref(tokens: &mut Tokens, count: usize) -> Result<ShapeRef, String> {
-    let buffer = tokens.buffer()?;
-    if buffer == "*" {
-        return Err("null marker reached".to_string());
-    }
-    let Some(&lead) = buffer.as_bytes().first() else {
-        return Err(format!("bad shape reference {buffer}"));
-    };
-    if !matches!(lead, b'+' | b'-' | b'i' | b'e') {
-        return Err(format!("bad shape reference {buffer}"));
-    }
-    let reversed = lead == b'-';
-    let n: usize = buffer[1..]
-        .parse()
-        .map_err(|e| format!("bad reference {buffer}: {e}"))?;
-    if n == 0 || n > count {
-        return Err(format!("shape reference {n} out of range"));
-    }
-    let record = count - n + 1;
-    let location = tokens.int()? as usize;
-    Ok(ShapeRef {
-        reversed,
-        record,
-        location,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1465,10 +1666,19 @@ pub fn read_brep_body_with_children(
 ) -> Result<(ocad_brep::Body, Vec<ocad_brep::Body>), String> {
     let mut tokens = Tokens::new(text);
     let container = read_shape_set(&mut tokens)?;
+    assemble_container(&container)
+}
+
+/// Assembles the root shape's flat body (plus, for a compound root, one
+/// body per direct child record) from a parsed container — shared by the
+/// ASCII and the binary front ends.
+pub(crate) fn assemble_container(
+    container: &Container,
+) -> Result<(ocad_brep::Body, Vec<ocad_brep::Body>), String> {
     let root_loc = location_of(&container.locations, container.root.location);
     let build_from = |record: usize, loc: &Rigid3, flip: bool| -> Result<ocad_brep::Body, String> {
         let mut state = AssembleState {
-            container: &container,
+            container,
             builder: BodyBuilder::new(),
             memo: HashMap::new(),
             welds: Vec::new(),
@@ -1481,7 +1691,7 @@ pub fn read_brep_body_with_children(
     if let Some(root) = container.records.get(container.root.record.wrapping_sub(1)) {
         if matches!(root.tag, TopoTag::Compound | TopoTag::CompSolid) {
             for r in &root.refs {
-                let child_loc = child_location(&container, &root_loc, r.location);
+                let child_loc = child_location(container, &root_loc, r.location);
                 let mut child = build_from(r.record, &child_loc, r.reversed)?;
                 if r.reversed {
                     child.orientation = ocad_topo::Orientation::Reversed;

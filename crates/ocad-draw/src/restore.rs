@@ -79,6 +79,33 @@ pub fn restore(session: &mut Session, args: &[String]) -> Result<String, String>
     Ok(name.clone())
 }
 
+/// The reference `readbrep` (the DBRep shape-command library; `binrestore`
+/// is registered as its alias): probe the file head for the ASCII
+/// drawable marker and dispatch — the ASCII leg is the plain BRep
+/// container read, the binary leg the `BinTools/` container reader
+/// ([`crate::bin_reader`]). The failure texts are the reference's ones.
+pub fn readbrep(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 2 {
+        return Err("Syntax error: wrong number of arguments".to_string());
+    }
+    let (file, name) = (&args[0], &args[1]);
+    let data = std::fs::read(Path::new(file))
+        .map_err(|_| format!("Error: cannot read the file '{file}'"))?;
+    let (body, children) = if data.starts_with(b"DBRep_DrawableShape") {
+        let text = std::str::from_utf8(&data)
+            .map_err(|_| format!("Error: cannot read from the file '{file}'"))?;
+        crate::brep_reader::read_brep_body_with_children(text)
+    } else {
+        crate::bin_reader::read_bin_brep_body_with_children(&data)
+    }
+    .map_err(|e| format!("Error: cannot read from the file '{file}' ({e})"))?;
+    session.set_shape(name, body);
+    if !children.is_empty() {
+        session.set_shape_children(name, children);
+    }
+    Ok(name.clone())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
