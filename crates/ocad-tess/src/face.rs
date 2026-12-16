@@ -852,7 +852,13 @@ pub(crate) fn mesh_face(
     orient_regular_loops(&mut regular);
     let mut boundaries: Vec<Vec<FaceNode>> = regular;
     if !winding.is_empty() {
-        if winding.len() <= 2 && !boundaries.is_empty() && poles.is_empty() {
+        // A single winding chain that itself touches the angular pole (the
+        // cone apex on the boundary) carries the pole in its own bbox - the
+        // rectangle is the whole region, no cap machinery needed.
+        let chain_touches_pole =
+            winding.len() == 1 && winding[0].nodes.iter().any(|n| eval.at_angular_pole(n.pos));
+        if winding.len() <= 2 && poles.is_empty() && (chain_touches_pole || !boundaries.is_empty())
+        {
             // A band with holes (the reference's one-sheet rule, part
             // three): one winding loop spans a whole period, so its bbox is
             // the band rectangle; two winding loops are the seam-split
@@ -861,12 +867,57 @@ pub(crate) fn mesh_face(
             let band = if winding.len() == 1 {
                 let loop_nodes = &winding[0].nodes;
                 let tau = u_period.ok_or(TessError::UnsupportedSurface)?;
-                let (lo, hi) = uv_bbox(loop_nodes);
+                let (bbox_lo, bbox_hi) = uv_bbox(loop_nodes);
+                // A chain that touches the angular pole carries the pole on
+                // its boundary: the pole-edge spans u spuriously (it is
+                // degenerate in space - any u image evaluates to the same
+                // point), so the bbox over-covers. The rectangle's u-range
+                // comes from the densest contiguous cluster of non-pole
+                // samples - the face's true angular span.
+                let pole = |n: &FaceNode| eval.at_angular_pole(n.pos);
+                let touches = loop_nodes.iter().any(pole);
+                let (u_lo, u_hi) = if touches {
+                    let mut us: Vec<f64> = loop_nodes
+                        .iter()
+                        .filter(|n| !pole(n))
+                        .map(|n| n.uv.x)
+                        .collect();
+                    us.sort_by(|a, b| a.total_cmp(b));
+                    // Split at gaps wider than a quarter period; the densest
+                    // cluster is the region's span (the boundary spends its
+                    // samples there).
+                    let mut clusters: Vec<Vec<f64>> = vec![Vec::new()];
+                    for &u in &us {
+                        match clusters.last_mut() {
+                            Some(cluster) => {
+                                let gap = u - cluster[cluster.len() - 1];
+                                if gap > 0.25 * tau {
+                                    clusters.push(vec![u]);
+                                } else {
+                                    cluster.push(u);
+                                }
+                            }
+                            None => clusters.push(vec![u]),
+                        }
+                    }
+                    let best = clusters
+                        .iter()
+                        .max_by(|a, b| a.len().cmp(&b.len()))
+                        .ok_or(TessError::Triangulation)?;
+                    (
+                        best.first().copied().unwrap_or(bbox_lo.x),
+                        best.last().copied().unwrap_or(bbox_hi.x),
+                    )
+                } else {
+                    (bbox_lo.x, bbox_hi.x)
+                };
+                let v_lo = bbox_lo.y;
+                let v_hi = bbox_hi.y;
                 let corners = [
-                    Vector2::new(lo.x, lo.y),
-                    Vector2::new(lo.x + tau, lo.y),
-                    Vector2::new(lo.x + tau, hi.y),
-                    Vector2::new(lo.x, hi.y),
+                    Vector2::new(u_lo, v_lo),
+                    Vector2::new(u_hi, v_lo),
+                    Vector2::new(u_hi, v_hi),
+                    Vector2::new(u_lo, v_hi),
                 ];
                 sample_rect_boundary(&eval, corners, pool, params)?
             } else {
