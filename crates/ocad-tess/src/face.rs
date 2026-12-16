@@ -876,28 +876,25 @@ pub(crate) fn mesh_face(
                 // samples - the face's true angular span.
                 let pole = |n: &FaceNode| eval.at_angular_pole(n.pos);
                 let touches = loop_nodes.iter().any(pole);
-                let (u_lo, u_hi) = if touches {
-                    let mut us: Vec<f64> = loop_nodes
-                        .iter()
-                        .filter(|n| !pole(n))
-                        .map(|n| n.uv.x)
-                        .collect();
-                    us.sort_by(|a, b| a.total_cmp(b));
+                let mut us: Vec<f64> = loop_nodes
+                    .iter()
+                    .filter(|n| !pole(n))
+                    .map(|n| n.uv.x)
+                    .collect();
+                us.sort_by(|a, b| a.total_cmp(b));
+                let (u_lo, u_hi) = if touches && !us.is_empty() {
                     // Split at gaps wider than a quarter period; the densest
                     // cluster is the region's span (the boundary spends its
                     // samples there).
-                    let mut clusters: Vec<Vec<f64>> = vec![Vec::new()];
+                    let mut clusters: Vec<Vec<f64>> = Vec::new();
                     for &u in &us {
                         match clusters.last_mut() {
-                            Some(cluster) => {
-                                let gap = u - cluster[cluster.len() - 1];
-                                if gap > 0.25 * tau {
-                                    clusters.push(vec![u]);
-                                } else {
-                                    cluster.push(u);
-                                }
+                            Some(cluster)
+                                if u - cluster[cluster.len() - 1] <= 0.25 * tau =>
+                            {
+                                cluster.push(u);
                             }
-                            None => clusters.push(vec![u]),
+                            _ => clusters.push(vec![u]),
                         }
                     }
                     let best = clusters
