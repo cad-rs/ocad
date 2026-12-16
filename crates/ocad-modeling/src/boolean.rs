@@ -3192,7 +3192,26 @@ fn classify_regions(
             if pieces.is_empty() {
                 continue;
             }
-            let cycles = wire_walk(&format!("{side:?} face {face:?}"), &pieces)?;
+            // The walk regime: the full cylinder wall (its ring wraps the
+            // whole period) traces through the DCEL — its closed pieces
+            // must join the band orbits, which the min-angle walk cannot
+            // express without tearing the rim weld. Every other face keeps
+            // the reference wire splitter.
+            let full_turn_wall = !pieces.is_empty()
+                && pieces.iter().any(|p| {
+                    p.ends.0 == p.ends.1
+                        && matches!(p.curve, Curve3::Circle(_))
+                        && p.range.1 - p.range.0 >= std::f64::consts::TAU - t.angular
+                })
+                && matches!(
+                    own.face(face).map(|g| g.surface.clone()),
+                    Ok(Surface::Cylinder(_))
+                );
+            let cycles = if full_turn_wall {
+                wire_walk_dcel(&format!("{side:?} face {face:?}"), &pieces)?
+            } else {
+                wire_walk_greedy(&format!("{side:?} face {face:?}"), &pieces)?
+            };
             let mut cycles = with_areas(own, face, split, &cycles, &pieces)?;
             normalize_face_cycles(&mut cycles, t);
             crate::trace!(
@@ -3323,13 +3342,6 @@ fn face_uv_pieces(
 ) -> Result<Vec<UvPiece>, BoolError> {
     let geometry = own.face(face).map_err(|_| BoolError::Missing)?;
     let surface = geometry.surface.clone();
-    // Cylinder walls are periodic in u: unwrap every uv relative to a
-    // running cursor so a face spanning the u = 2pi seam stays connected.
-    // Cylinder walls are periodic in u. Unwrapping is done in two passes:
-    // each piece first keeps its own ends close together, then pieces are
-    // shifted by whole turns to match the uv already assigned to their
-    // shared vertices — the standard seam fix, independent of piece order.
-    let periodic = matches!(surface, Surface::Cylinder(_));
     let to_uv_raw = |p: Point3<f64>| -> Result<(f64, f64), BoolError> {
         ocad_topoalgo::surface_to_uv(&surface, p)
             .map_err(|_| BoolError::UnsupportedGeometry("uv of unsupported surface".into()))
@@ -3347,18 +3359,35 @@ fn face_uv_pieces(
     };
     let mut pieces = Vec::new();
     let mut loop_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut assigned: BTreeMap<usize, f64> = BTreeMap::new();
-    // A full-turn revolution face's ring carries two copies of the seam
-    // meridian (one edge, two uses) plus a closed rim circle: per-vertex
-    // uv propagation would fold both copies onto one u branch and collapse
-    // the whole ring onto the seam line. The reference resolves this with
-    // per-copy pcurves; the swept faces answer the same through loop-order
-    // uv continuation: every use's uv is whole-period shifted off the
-    // previous use's end, and a full-turn piece's far end unwraps along
-    // the edge itself.
-    let revolution = matches!(surface, Surface::Revolution(_));
-    let mut cursor_u: Option<f64> = None;
+    // A periodic wall's ring (the revolution face's two seam copies plus a
+    // closed rim circle, the full cylinder wall's seam plus closed rims
+    // alike): per-vertex uv propagation would fold both copies onto one u
+    // branch and collapse the whole ring onto the seam line, and a
+    // mid-point anchor pins a closed piece's two ends onto one branch (its
+    // ends are one 3D point — no anchor can express the span). The
+    // reference resolves this with per-copy pcurves; the faces without a
+    // pcurve pipeline answer the same through loop-order uv continuation:
+    // every use's uv is whole-period shifted off the previous use's end,
+    // and a full-turn piece's far end unwraps along the edge itself.
+    //
+    // The continuation regime takes the faces whose ring wraps the whole
+    // period — a ring carrying a full-turn closed piece (the revolution
+    // faces by construction). A partial-period wall (a seam-split half) is
+    // served by the arc-midpoint seam fix instead: its imprint sections
+    // belong inside the face's own uv window, which the continuation's
+    // ring-centered anchor does not know.
     let loops = own.topo().face_loops(face).ok_or(BoolError::Missing)?;
+    let full_turn_ring = pieces_of_edge.values().flatten().any(|&index| {
+        let piece = &split.edges[index - split.sections.len()];
+        piece.ends.0 == piece.ends.1
+            && piece.range.1 - piece.range.0 >= std::f64::consts::TAU - t.angular
+    });
+    let cursor_face = matches!(surface, Surface::Revolution(_))
+        || (matches!(surface, Surface::Cylinder(_)) && full_turn_ring);
+    let seam_fix_face = matches!(surface, Surface::Cylinder(_)) && !cursor_face;
+    let mut assigned: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut cursor_u: Option<f64> = None;
+    let mut cursor_vertex: Option<usize> = None;
     for uses in loops.iter() {
         let mut loop_pieces: Vec<UvPiece> = Vec::new();
         for use_ in &uses.uses {
@@ -3382,9 +3411,27 @@ fn face_uv_pieces(
                 } else {
                     (piece.ends.1, piece.ends.0, uv1, uv0)
                 };
-                if revolution {
-                    if let Some(cursor) = cursor_u {
-                        shift_uv_branch(&mut uv_from, cursor);
+                // Whether the stored image runs the edge's own raw
+                // direction; the closed-turn unwrap below re-anchors it and
+                // overrides the flag.
+                let mut face_forward_override: Option<bool> = None;
+                if cursor_face {
+                    // Chain continuation: the loop is connected, so the
+                    // piece starting at the chain's last vertex takes the
+                    // chain's uv EXACTLY — the raw u of a shared seam
+                    // vertex carries ± whole-period noise (the stored 3D
+                    // sits at atan2's branch cut), and a round()-anchored
+                    // shift re-derives the branch from the noisy raw,
+                    // which lands ±1 turn off at the half-period wrap
+                    // boundary. Only a chain restart (a piece whose start
+                    // vertex the chain never visited) falls back to the
+                    // nearest-branch shift.
+                    if let (Some(cursor), Some(vertex)) = (cursor_u, cursor_vertex) {
+                        if from == vertex {
+                            uv_from.0 = cursor;
+                        } else {
+                            shift_uv_branch(&mut uv_from, cursor);
+                        }
                     }
                     // The seam vertices' raw u carries ± whole-period noise
                     // (the stored 3D sits at atan2's branch cut): a
@@ -3403,14 +3450,29 @@ fn face_uv_pieces(
                     let closed_turn = piece.ends.0 == piece.ends.1
                         && matches!(&piece.curve, Curve3::Circle(_))
                         && piece.range.1 - piece.range.0 >= std::f64::consts::PI;
+                    let mut stored_raw_forward = use_.sense.is_forward();
                     if closed_turn {
                         if let Some(far) =
                             unwrap_uv_along(&surface, &piece.curve, piece.range, uv_from)
                         {
                             uv_to = far;
+                            // The unwrap re-anchored the stored image onto
+                            // the edge's own raw direction, so the flag must
+                            // say "stored runs the edge forward" whatever
+                            // the use's sense was — the region flags read it
+                            // to map the traversal back onto edge senses.
+                            // Scoped to the cylinder walls, where the stale
+                            // flag provably inverts the band's top edge;
+                            // the revolution faces' standing behavior stays
+                            // as carried.
+                            if matches!(surface, Surface::Cylinder(_)) {
+                                stored_raw_forward = true;
+                            }
                         }
                     }
                     cursor_u = Some(uv_to.0);
+                    cursor_vertex = Some(to);
+                    face_forward_override = Some(stored_raw_forward);
                 }
                 let dir = uv_dir_straight(uv_from, uv_to, t);
                 loop_pieces.push(UvPiece {
@@ -3420,11 +3482,13 @@ fn face_uv_pieces(
                     dir,
                     curve: piece.curve.clone(),
                     range: piece.range,
-                    face_forward: use_.sense.is_forward(),
+                    face_forward: face_forward_override.unwrap_or_else(|| use_.sense.is_forward()),
                 });
             }
         }
-        seam_fix_pieces(&mut loop_pieces, &surface, periodic, &mut assigned, t);
+        if seam_fix_face {
+            seam_fix_pieces(&mut loop_pieces, &surface, true, &mut assigned, t);
+        }
         let start = pieces.len();
         pieces.extend(loop_pieces);
         loop_ranges.push((start, pieces.len() - start));
@@ -3444,8 +3508,8 @@ fn face_uv_pieces(
     );
     let sections_start = pieces.len();
     // The rings' unwrapped u window (mean endpoint), the anchor the
-    // section pieces shift into on a revolution face.
-    let ring_u_center = if revolution && sections_start > 0 {
+    // section pieces shift into on a periodic face.
+    let ring_u_center = if cursor_face && sections_start > 0 {
         let mut total = 0.0;
         let mut count = 0usize;
         for piece in &pieces[..sections_start] {
@@ -3469,7 +3533,7 @@ fn face_uv_pieces(
             to_uv_raw(split.point(piece.ends_v.1))?,
         );
         let curve = split.piece_curve(index);
-        if revolution {
+        if cursor_face {
             // The near end joins the ring's unwrapped window; the far end
             // unwraps along the section itself — a seam-crossing section
             // keeps its true span (per-endpoint shifts would fold one of
@@ -3493,20 +3557,20 @@ fn face_uv_pieces(
             face_forward: true,
         });
     }
-    // The section pieces join the rings' vertex assignments so a wall's
-    // sections land in the same unwrapped frame as its rulings.
-    seam_fix_pieces(
-        &mut pieces[sections_start..],
-        &surface,
-        periodic,
-        &mut assigned,
-        t,
-    );
+    if seam_fix_face {
+        seam_fix_pieces(
+            &mut pieces[sections_start..],
+            &surface,
+            true,
+            &mut assigned,
+            t,
+        );
+    }
     // Normalize every ring to counter-clockwise in the face's uv frame:
     // STEP winds rings freely between faces of one solid, and a clockwise
     // ring mirrors the whole arrangement's partition - the walk then
     // traces the material regions with reversed orientation. The sign
-    // comes from the pieces' own seam-fixed uv.
+    // comes from the pieces' own loop-order uv.
     for (start, len) in loop_ranges {
         if ring_uv_area(&surface, &pieces[start..start + len]) < 0.0 {
             for piece in &mut pieces[start..start + len] {
@@ -3559,8 +3623,10 @@ fn unwrap_uv_along(
     Some(last)
 }
 
-/// One ring's uv winding check: arcs first (their own 3D midpoints fix
-/// the unwrapped frame), then rulings propagate through shared vertices.
+/// One ring's uv winding for the partial-period walls: arcs first (their
+/// own 3D midpoints fix the face's unwrapped frame — the two halves of a
+/// split wall share their seam vertices, so rulings alone cannot), then
+/// rulings propagate through shared vertices.
 fn seam_fix_pieces(
     pieces: &mut [UvPiece],
     surface: &Surface,
@@ -3695,9 +3761,10 @@ fn uv_dir_of_curve(
 /// Traces closed cycles over directed uv pieces with the reference rule:
 /// at each node take the smallest clockwise turn from the reversed
 /// incoming direction (the reference's wire splitter, clockwise-angle
-/// rule); every traced face keeps its interior on the left.
+/// rule); every traced face keeps its interior on the left. The regime
+/// for the partial-period walls, whose pieces never wrap a full period.
 #[allow(clippy::needless_range_loop)]
-fn wire_walk(label: &str, pieces: &[UvPiece]) -> Result<Vec<Vec<(usize, bool)>>, BoolError> {
+fn wire_walk_greedy(label: &str, pieces: &[UvPiece]) -> Result<Vec<Vec<(usize, bool)>>, BoolError> {
     let n = pieces.len();
     let mut used = vec![false; 2 * n];
     let ends_of = |he: usize| {
@@ -3772,7 +3839,134 @@ fn wire_walk(label: &str, pieces: &[UvPiece]) -> Result<Vec<Vec<(usize, bool)>>,
         loops.push(
             chain
                 .iter()
-                .map(|&he| (he / 2, he % 2 == 0))
+                .map(|&he| (he / 2, he.is_multiple_of(2)))
+                .collect::<Vec<(usize, bool)>>(),
+        );
+    }
+    Ok(loops)
+}
+
+/// Traces the faces of the uv subdivision as orbits of a successor
+/// bijection (the reference's DCEL face trace): the successor of a
+/// half-edge is the entry before its twin in the twin's start vertex's
+/// angle-ascending outgoing list. Every half-edge lies on exactly one
+/// orbit, so no greedy walk can steal a later region's pieces — the
+/// defect of the min-angle walk this replaces, and the defect that broke
+/// the whole-turn band's rim welding.
+///
+/// Divergence from the reference, recorded: this stack's walls carry a
+/// seam edge, whose two uses land on two period copies of the same split
+/// piece (u and u + 2pi). The copies are one logical half-edge, so the
+/// trace runs over deduplicated representatives — one per (split piece,
+/// raw direction) — which removes the parallel-copy ties that funnel a
+/// rotation into the wrong copy. A seam piece's two uses then appear in
+/// the band orbit as the one edge used twice, and the whole-wall
+/// out-and-back the copies would otherwise form never exists.
+#[allow(clippy::needless_range_loop)]
+fn wire_walk_dcel(label: &str, pieces: &[UvPiece]) -> Result<Vec<Vec<(usize, bool)>>, BoolError> {
+    let n = pieces.len();
+    let ends_of = |he: usize| {
+        let piece = &pieces[he / 2];
+        if he.is_multiple_of(2) {
+            piece.ends
+        } else {
+            (piece.ends.1, piece.ends.0)
+        }
+    };
+    let dir_of = |he: usize| {
+        let piece = &pieces[he / 2];
+        if he.is_multiple_of(2) {
+            piece.dir
+        } else {
+            (-piece.dir.0, -piece.dir.1)
+        }
+    };
+    // Whether the half-edge runs the split piece's own raw direction: the
+    // stored order matches the raw direction exactly on a forward use, and
+    // on a backward use the stored direction is the raw reverse.
+    let raw_forward = |he: usize| he.is_multiple_of(2) == pieces[he / 2].face_forward;
+    let angle_of = |d: (f64, f64)| ocad_math::deterministic::atan2(d.1, d.0);
+
+    // Logical half-edges: one representative per (split piece, raw
+    // direction). The representative is the first half-edge in the array,
+    // deterministic.
+    let mut rep_of: Vec<usize> = vec![usize::MAX; 2 * n];
+    let mut first_of_key: BTreeMap<(usize, bool), usize> = BTreeMap::new();
+    for he in 0..(2 * n) {
+        let key = (pieces[he / 2].piece, raw_forward(he));
+        let rep = *first_of_key.entry(key).or_insert(he);
+        rep_of[he] = rep;
+    }
+
+    // Outgoing representatives per vertex, ascending by departure angle
+    // (ties by half-edge index, a strict deterministic order).
+    let mut outgoing: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for he in 0..(2 * n) {
+        if rep_of[he] == he {
+            outgoing.entry(ends_of(he).0).or_default().push(he);
+        }
+    }
+    for list in outgoing.values_mut() {
+        list.sort_by(|&a, &b| {
+            angle_of(dir_of(a))
+                .partial_cmp(&angle_of(dir_of(b)))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.cmp(&b))
+        });
+    }
+    let mut position: BTreeMap<usize, usize> = BTreeMap::new();
+    for list in outgoing.values() {
+        for (index, &he) in list.iter().enumerate() {
+            position.insert(he, index);
+        }
+    }
+
+    // Successor of one representative: the entry before its twin in the
+    // twin's start vertex's list (the twin starts at this half-edge's end
+    // vertex). The predecessor wraps cyclically.
+    let successor_of = |he: usize| -> usize {
+        let twin = rep_of[he ^ 1];
+        let list = &outgoing[&ends_of(twin).0];
+        let index = position[&twin];
+        list[(index + list.len() - 1) % list.len()]
+    };
+
+    // Orbits of the successor bijection = the faces of the subdivision.
+    let mut visited = vec![false; 2 * n];
+    let mut loops = Vec::new();
+    for start in 0..(2 * n) {
+        if visited[start] || rep_of[start] != start {
+            continue;
+        }
+        let mut orbit = Vec::new();
+        let mut current = start;
+        loop {
+            visited[current] = true;
+            orbit.push(current);
+            current = successor_of(current);
+            if current == start {
+                break;
+            }
+            if visited[current] {
+                // The successor is a bijection, so reentry means degenerate
+                // node data; the orbit is discarded defensively.
+                break;
+            }
+            if orbit.len() > 2 * n {
+                return Err(BoolError::Undecidable(format!(
+                    "wire walk overrun: face {label}, {} of {} pieces",
+                    orbit.len(),
+                    n
+                )));
+            }
+        }
+        if current != start {
+            continue;
+        }
+        loops.push(
+            orbit
+                .iter()
+                .map(|&he| (he / 2, he.is_multiple_of(2)))
                 .collect::<Vec<(usize, bool)>>(),
         );
     }
@@ -3884,15 +4078,35 @@ fn normalize_face_cycles(cycles: &mut Vec<Cycle>, t: &Tolerances) {
 /// container bound the infinite face and are dropped. A cycle's mirror twin
 /// (the same pieces walked the other way) never contains it — one boundary
 /// is not a hole of itself.
+///
+/// A cycle of one closed piece alone is not a region candidate when the
+/// face carries other pieces AND the piece's uv image is degenerate — a
+/// full turn at constant v (a wall's rim or section circle: the loop
+/// bounds no uv area, the cells live on both sides of the piece, and the
+/// self-cycle would re-use the piece a third time). A closed piece whose
+/// uv image encloses real area (the hole rim of a planar face) stands.
 fn group_cycles(
     cycles: &[Cycle],
     pieces: &[UvPiece],
     surface: &Surface,
     t: &Tolerances,
 ) -> Result<Vec<Vec<Cycle>>, BoolError> {
+    let multi_piece_face = pieces.len() > 1;
+    let redundant = |cycle: &Cycle| {
+        multi_piece_face && cycle.uses.len() == 1 && {
+            let (piece, _) = cycle.uses[0];
+            let uv = &pieces[piece];
+            pieces[piece].ends.0 == pieces[piece].ends.1
+                && (uv.uv.0.1 - uv.uv.1.1).abs() <= t.linear
+                && (uv.uv.1.0 - uv.uv.0.0).abs() >= std::f64::consts::PI
+        }
+    };
     let mut outers: Vec<usize> = Vec::new();
     let mut holes: Vec<usize> = Vec::new();
     for (index, cycle) in cycles.iter().enumerate() {
+        if redundant(cycle) {
+            continue;
+        }
         if cycle.area > 0.0 {
             outers.push(index);
         } else {
@@ -4975,7 +5189,7 @@ mod wire_walk_tests {
             piece(2, 2, 1, (140.0, 0.0), (-40.0, 0.0)),
             piece(1, 1, 0, (-40.0, 0.0), (-40.0, 20.0)),
         ];
-        let loops = wire_walk("test rectangle", &pieces).unwrap();
+        let loops = wire_walk_greedy("test rectangle", &pieces).unwrap();
         assert_eq!(loops.len(), 2, "face loop + reversed twin");
         let mut uses: Vec<usize> = Vec::new();
         for loop_ in &loops {
@@ -5005,7 +5219,7 @@ mod wire_walk_tests {
             piece(6, 5, 6, (2.0, 2.0), (1.0, 2.0)),
             piece(7, 6, 2, (1.0, 2.0), (1.0, 1.0)),
         ];
-        let loops = wire_walk("test touching", &pieces).unwrap();
+        let loops = wire_walk_greedy("test touching", &pieces).unwrap();
         assert_eq!(loops.len(), 3, "rect1 + rect2 + combined exterior");
         let total: usize = loops.iter().map(|l| l.len()).sum();
         assert_eq!(total, 16, "every half-edge exactly once");
@@ -5181,7 +5395,7 @@ mod wire_walk_tests {
             piece(3, 2, 3, (1.0, 1.0), (0.0, 1.0)),
             piece(4, 3, 0, (0.0, 1.0), (0.0, 0.0)),
         ];
-        let loops = wire_walk("test closed", &pieces).unwrap();
+        let loops = wire_walk_greedy("test closed", &pieces).unwrap();
         assert_eq!(loops.len(), 4, "closed piece fwd+rev, rectangle fwd+rev");
         assert!(loops.iter().any(|l| l == &vec![(0, true)]));
         assert!(loops.iter().any(|l| l == &vec![(0, false)]));
