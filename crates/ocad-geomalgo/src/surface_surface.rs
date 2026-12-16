@@ -191,6 +191,7 @@ pub fn intersect_analytic_in(
             let walked = march_pair_win(a, b, t, win_a, win_b);
             Ok(arbitrate_ruled(ruled, walked, t))
         }
+        (AnalyticSurface::Sphere(s1), AnalyticSurface::Sphere(s2)) => Ok(sphere_sphere(s1, s2, t)),
         (AnalyticSurface::Cone(c), AnalyticSurface::Sphere(sp))
         | (AnalyticSurface::Sphere(sp), AnalyticSurface::Cone(c)) => {
             Ok(cone_sphere_coaxial(c, sp, t))
@@ -255,23 +256,20 @@ pub fn intersect_analytic_in(
     result
 }
 
-/// One circular arc (angles `a0..a1`, fixed height `vv`) as an exact
-/// rational quadratic spline: three control points with the middle
-/// weight `cos(span/2)` (splitting spans over pi). The straight-chord
-/// rim left the region boundary up to 0.3 off the cylinder surface.
-fn cylinder_rim_arc(
-    cy: &Cylinder,
-    vv: f64,
+/// One circular arc (angles `a0..a1` in the plane frame `x`/`y`)
+/// as exact rational quadratic splines: three control points per
+/// piece with the middle weight `cos(span/2)`, spans split at pi/2.
+/// The straight-chord rim left the region boundary up to 0.3 off the
+/// carrier surface.
+fn arc_spline(
+    center: Point3<f64>,
+    x: Vector3<f64>,
+    y: Vector3<f64>,
+    radius: f64,
     a0: f64,
     a1: f64,
 ) -> Vec<SectionCurve> {
-    if std::env::var_os("OCAD_SSI_DEBUG").is_some() {
-        eprintln!("rim arc vv={vv} a0={a0} a1={a1}");
-    }
     let mut out = Vec::new();
-    let z = cy.axis().normalize();
-    let center = cy.origin() + z * vv;
-    let r = cy.radius();
     let span_total = a1 - a0;
     if span_total.abs() <= 1.0e-9 {
         return out;
@@ -284,9 +282,9 @@ fn cylinder_rim_arc(
         let half = piece / 2.0;
         let w_mid = half.cos();
         let mid = s0 + half;
-        let p0 = center + r * (s0.cos() * cy.x_dir() + s0.sin() * cy.y_dir());
-        let p1 = center + r * (s1.cos() * cy.x_dir() + s1.sin() * cy.y_dir());
-        let m = center + (r / w_mid) * (mid.cos() * cy.x_dir() + mid.sin() * cy.y_dir());
+        let p0 = center + radius * (s0.cos() * x + s0.sin() * y);
+        let p1 = center + radius * (s1.cos() * x + s1.sin() * y);
+        let m = center + (radius / w_mid) * (mid.cos() * x + mid.sin() * y);
         let controls = vec![
             Vector4::new(p0.x, p0.y, p0.z, 1.0),
             Vector4::new(m.x, m.y, m.z, w_mid),
@@ -298,6 +296,12 @@ fn cylinder_rim_arc(
         }
     }
     out
+}
+
+/// One cylinder rim arc at fixed height `vv`.
+fn cylinder_rim_arc(cy: &Cylinder, vv: f64, a0: f64, a1: f64) -> Vec<SectionCurve> {
+    let center = cy.origin() + cy.axis().normalize() * vv;
+    arc_spline(center, cy.x_dir(), cy.y_dir(), cy.radius(), a0, a1)
 }
 
 /// The coincident-region boundary ring for two carriers answering
@@ -400,6 +404,50 @@ fn coincident_region_boundary(
                 if let Ok(line) = Line3::try_new(p0, dir.normalize()) {
                     curves.push(SectionCurve::Line(line));
                 }
+            }
+            Some(curves)
+        }
+        (AnalyticSurface::Sphere(s1), AnalyticSurface::Sphere(s2)) => {
+            // Same carrier (the tail Same answer only reaches here for
+            // coincident centers and radii): the window rectangles live
+            // in the shared (lon, lat) frame — the corpus patches share
+            // the frame; other orientations stay unbounded (None).
+            let (u1lo, u1hi, v1lo, v1hi) = wa;
+            let (u2lo, u2hi, v2lo, v2hi) = wb;
+            if s1.center() != s2.center()
+                || (s1.radius() - s2.radius()).abs() > 1.0e-9
+                || s1.x_dir().dot(&s2.x_dir()) < 1.0 - 1.0e-9
+                || s1.y_dir().dot(&s2.y_dir()) < 1.0 - 1.0e-9
+            {
+                return None;
+            }
+            let span_full = |lo: f64, hi: f64| hi - lo >= std::f64::consts::TAU - 1.0e-9;
+            let (ulo, uhi) = if span_full(u1lo, u1hi) {
+                (u2lo, u2hi)
+            } else if span_full(u2lo, u2hi) {
+                (u1lo, u1hi)
+            } else {
+                (u1lo.max(u2lo), u1hi.min(u2hi))
+            };
+            let (vlo, vhi) = (v1lo.max(v2lo), v1hi.min(v2hi));
+            if uhi <= ulo || vhi <= vlo {
+                return None;
+            }
+            let r = s1.radius();
+            let c = s1.center();
+            let (x, y, z) = (s1.x_dir(), s1.y_dir(), s1.z_dir());
+            let mut curves = Vec::new();
+            for &u in &[ulo, uhi] {
+                // The meridian at fixed lon: its plane frame is the
+                // radial direction at u and the polar axis.
+                let ru = u.cos() * x + u.sin() * y;
+                curves.extend(arc_spline(c, ru, z, r, vlo, vhi));
+            }
+            for &v in &[vlo, vhi] {
+                // The latitude at fixed lat: the circle radius r cos v
+                // at height r sin v.
+                let center = c + z * (r * v.sin());
+                curves.extend(arc_spline(center, x, y, r * v.cos(), ulo, uhi));
             }
             Some(curves)
         }
@@ -1991,6 +2039,58 @@ fn plane_plane(p1: &Plane, p2: &Plane, t: &Tolerances) -> SurfacePairResult {
             Ok(line) => SurfacePairResult::Curves(vec![SectionCurve::Line(line)]),
             Err(_) => SurfacePairResult::Empty,
         }
+    }
+}
+
+/// Sphere-sphere: the Apollonius radical-plane circle exactly
+/// (transversal overlap), the touch point (tangency), `Same` for the
+/// coincident carrier (the windowed region ring comes from the tail
+/// post-process), `Empty` otherwise.
+fn sphere_sphere(
+    s1: &ocad_geom::Sphere,
+    s2: &ocad_geom::Sphere,
+    t: &Tolerances,
+) -> SurfacePairResult {
+    let d = s2.center() - s1.center();
+    let dist = d.norm();
+    let (r1, r2) = (s1.radius(), s2.radius());
+    if dist <= t.linear {
+        // Coincident centers: equal radii mean the same carrier.
+        if (r1 - r2).abs() <= t.linear {
+            return SurfacePairResult::Same;
+        }
+        return SurfacePairResult::Empty;
+    }
+    if dist >= r1 + r2 - t.linear {
+        // External tangency (or separation): the touch point.
+        if dist <= r1 + r2 + t.linear {
+            let touch = s1.center() + d * (r1 / dist);
+            return SurfacePairResult::Points(vec![touch]);
+        }
+        return SurfacePairResult::Empty;
+    }
+    if dist <= (r1 - r2).abs() + t.linear {
+        // Internal tangency at one point, or strict containment.
+        if (dist - (r1 - r2).abs()).abs() <= t.linear {
+            let dir = d / dist;
+            let touch = if r1 > r2 {
+                s1.center() + dir * r1
+            } else {
+                s1.center() - dir * r1
+            };
+            return SurfacePairResult::Points(vec![touch]);
+        }
+        return SurfacePairResult::Empty;
+    }
+    // Transversal: the radical-plane circle.
+    let along = (r1 * r1 - r2 * r2 + dist * dist) / (2.0 * dist);
+    let half = (r1 * r1 - along * along).sqrt();
+    let dir = d / dist;
+    let center = s1.center() + dir * along;
+    let (x_dir, y_dir) = in_plane_frame(dir);
+    match Circle3::try_new(center, x_dir, y_dir, half) {
+        Ok(circle) => SurfacePairResult::Curves(vec![SectionCurve::Circle(circle)]),
+        Err(_) => SurfacePairResult::Empty,
     }
 }
 

@@ -627,3 +627,20 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
   定位。
 - 剩余: 球-球/球-柱区域 (gen_cases sph_region 形, solidcore
   patches/coincide.rs 认证参数反求), c5 NURBS quilt, 拆分推广 (0.61 (一))。
+
+- 命令: `cargo xtask ssi-corpus run --jobs 4 --timeout 120`; `score --tol
+  1e-6 --jobs 8 --report temp/corpus/ssi/reports/i48_final.json`。
+- 结果: run **117 ok / 2 deferred / 0 crash**; 评分 **PASS=84,
+  INCOMPLETE=19, WRONG TOPOLOGY=14, DEFERRED=2** (i47: 80/22/16/1)。
+- 修复: `sphere_sphere` 闭式臂 (Apollonius 根平面相交圆精确 / 切触点 /
+  同载体重 Same — 与 cylinder_rim_arc 泛化出的 `arc_spline` 共用), 
+  coincident_region_boundary 增 (Sphere, Sphere) 臂: 同心同半径同帧的
+  窗交叠环 = 两条经线弧 + 两条纬线弧 (弧段共享 helper)。
+- 翻绿: c3_spheres_external/internal (INCOMPLETE→PASS, 闭式切触点),
+  c6_spheres_overlap (INCOMPLETE→PASS, 区域环), c7_offset_spheres_1e-5
+  (WT→PASS)。c7_offset_spheres_1e-7 WT→DEFERRED (近重合中心 1e-7 —
+  Same 判定后区域臂的同帧门含 1e-9 中心等值, 待帧偏移窗映射)。
+- 回归: intss 91/29/91 失败集与 I43 逐案 diff 为空; geometry 232/0/0;
+  bool 12/12; pin×3; ocad-geomalgo 92。
+- 剩余: 拆分推广 (0.61 (一)), c7_offset_spheres_1e-7 (帧偏移窗映射),
+  c5 quilt, c6n 三案 (NURBS 包含认证)。

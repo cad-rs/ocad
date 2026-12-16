@@ -5982,3 +5982,34 @@ ssi-corpus (119 案精确真值 + 自带评分器; 工具链 `cargo xtask ssi-co
 - 剩余 (下片): 球-球/球-柱区域 (sph_region 形), c5 NURBS quilt (solidcore
   bspline_coincide 代数分类), 拆分推广 (0.61 (一) — march 侧切触拆分 +
   corner −0.9)。
+  SphereSphere 形态; cadrs `ssi.rs` 的闭式 sphere×sphere 同形)。
+- 区域环: solidcore `patches/coincide.rs` 的一片窗落在另一片解析隐式面
+  上时, 边界 = 两片窗边互落在对方内的部分拼环 (参数化判定); 语料
+  gen_cases `sph_region` = (lon, lat) 矩形交叠的 4 条球面弧 (两条经线 +
+  两条纬线)。
+
+### 80.2 落地
+
+- `sphere_sphere` 闭式臂 (surface_surface.rs): transversal → 根平面圆
+  (`Curves`), 外/内切触 → `Points`, 同载体重 → `Same` (走 0.61(二) 的
+  区域尾部后处理), 严格包含/分离 → `Empty`; dispatch 增 (Sphere, Sphere)。
+- `arc_spline` 泛化 (center/frame/radius 参, 从 cylinder_rim_arc 提出),
+  coincident_region_boundary 增 (Sphere, Sphere) 臂: 同心同半径同帧门
+  (中心等值 + 轴像点积), (lon, lat) 窗交叠环 = 两条经线弧 (radial×极轴
+  帧) + 两条纬线弧 (高度圆帧), 全部经 `arc_spline` 精确有理二次。
+- `cylinder_rim_arc` 收敛为 `arc_spline` 的委托。
+
+### 80.3 验证
+
+- **SSI 语料**: run 117 ok / 2 deferred / 0 crash; score
+  **PASS=84 / INCOMPLETE=19 / WRONG TOPOLOGY=14 / DEFERRED=2**
+  (i47 80/22/16/1): 翻绿 c3_spheres_external/internal (闭式切触点),
+  c6_spheres_overlap (区域环), c7_offset_spheres_1e-5;
+  c7_offset_spheres_1e-7 WT→DEFERRED (近重合中心的帧偏移窗映射留余项)。
+- 回归零变化: intss 91/29/91 失败集与 I43 diff 为空, geometry 232/0/0,
+  bool 12/12, pin×3, ocad-geomalgo 92。测量层零改动; 语料门与 pin 噪声
+  带未放宽。
+- 累计 (0.61 调研后两片): **PASS 69 → 84** (OCCT draw 语料 91 PASS 并行
+  保持), CRASH 1 → 0。
+- 剩余 (下片): 拆分推广 (0.61 (一)), c7_offset_spheres_1e-7 帧偏移,
+  c5 quilt, c6n NURBS 包含。
