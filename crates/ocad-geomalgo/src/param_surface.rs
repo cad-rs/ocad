@@ -28,6 +28,10 @@ use ocad_math::Tolerances;
 use crate::implicit::Implicit;
 use crate::surface_surface::{SectionCurve, SurfacePairResult, polyline_to_spline};
 
+/// The sine of the angle between the two carriers' normals below which
+/// their intersection is a tangent contact rather than a crossing.
+const TANGENT_SIN: f64 = 1.0e-7;
+
 /// The parametric-surface port: what an intersection site may ask of a
 /// swept carrier regardless of where it came from (the curve-port twin of
 /// [`ocad_geom::ParamCurve3`], docs/tech-selection.md §26 shape).
@@ -358,6 +362,101 @@ fn refine_level_critical(
         return Some(uv);
     }
     None
+}
+
+/// The sine of the angle between the implicit carrier's gradient and the
+/// parametric carrier's normal at `(u, v)`: zero along a tangent contact.
+fn level_normal_sine(
+    view: &ImplicitView<'_>,
+    ps: &dyn ParamSurface,
+    u: f64,
+    v: f64,
+) -> Option<f64> {
+    let (_, _, _, su, sv, grad) = level(view, ps, u, v)?;
+    let ns = su.cross(&sv);
+    let denom = grad.norm() * ns.norm();
+    if denom <= 1.0e-300 {
+        return None;
+    }
+    Some(grad.cross(&ns).norm() / denom)
+}
+
+/// The tangent-contact direction in UV at `(u, v)`: along a tangent curve
+/// the restricted level has a double zero, so the Jacobian of its UV
+/// gradient is rank one with the curve tangent as its null direction.
+/// `None` where that Jacobian is not rank one (an isolated tangency has no
+/// common-zone direction to follow).
+fn level_valley_tangent(
+    view: &ImplicitView<'_>,
+    ps: &dyn ParamSurface,
+    uv: [f64; 2],
+    win: &Window,
+    prev: Option<[f64; 2]>,
+) -> Option<[f64; 2]> {
+    let grad_at = |u: f64, v: f64| -> Option<[f64; 2]> {
+        let (_, gu, gv, _, _, _) = level(view, ps, u, v)?;
+        Some([gu, gv])
+    };
+    let span_u = (win.0.1 - win.0.0).abs().max(1.0e-6);
+    let span_v = (win.1.1 - win.1.0).abs().max(1.0e-6);
+    let hu = 1.0e-6 * span_u;
+    let hv = 1.0e-6 * span_v;
+    let (ulo, uhi) = (win.0.0.min(win.0.1), win.0.0.max(win.0.1));
+    let (vlo, vhi) = (win.1.0.min(win.1.1), win.1.0.max(win.1.1));
+    let up = uv[0] + hu;
+    let um = uv[0] - hu;
+    let vp = uv[1] + hv;
+    let vm = uv[1] - hv;
+    if up > uhi || um < ulo || vp > vhi || vm < vlo {
+        return None;
+    }
+    let gpu = grad_at(up, uv[1])?;
+    let gmu = grad_at(um, uv[1])?;
+    let gpv = grad_at(uv[0], vp)?;
+    let gmv = grad_at(uv[0], vm)?;
+    let a = (gpu[0] - gmu[0]) / (2.0 * hu);
+    let c = (gpu[1] - gmu[1]) / (2.0 * hu);
+    let b = (gpv[0] - gmv[0]) / (2.0 * hv);
+    let d = (gpv[1] - gmv[1]) / (2.0 * hv);
+    let g00 = a * a + c * c;
+    let g01 = a * b + c * d;
+    let g11 = b * b + d * d;
+    let tr = g00 + g11;
+    // Below the roundoff floor of the finite-difference gradient Jacobian
+    // the level is indistinguishable from identically zero on the carrier
+    // (a coincident patch), not a double-zero valley.
+    if tr <= 1.0e-12 {
+        return None;
+    }
+    let disc = ((g00 - g11) * (g00 - g11) + 4.0 * g01 * g01).sqrt();
+    let lam = 0.5 * (tr - disc);
+    if lam > 1.0e-6 * tr {
+        return None;
+    }
+    let t = if g01.abs() > 1.0e-300 {
+        let v1 = [lam - g11, g01];
+        let v2 = [g01, lam - g00];
+        if v1[0] * v1[0] + v1[1] * v1[1] >= v2[0] * v2[0] + v2[1] * v2[1] {
+            v1
+        } else {
+            v2
+        }
+    } else if g00 <= g11 {
+        [1.0, 0.0]
+    } else {
+        [0.0, 1.0]
+    };
+    let n = (t[0] * t[0] + t[1] * t[1]).sqrt();
+    if !n.is_finite() || n <= 1.0e-30 {
+        return None;
+    }
+    let mut t = [t[0] / n, t[1] / n];
+    if let Some(p) = prev
+        && t[0] * p[0] + t[1] * p[1] < 0.0
+    {
+        t = [-t[0], -t[1]];
+    }
+    Some(t)
 }
 
 /// Bisection along a parameter-space segment between two level samples.
@@ -969,32 +1068,43 @@ pub fn march_imp_param(
                 }
             };
             // The walking direction at `uv`: the normalized UV level
-            // tangent with its 3D image; `None` where the level set is
-            // tangent (no direction to walk along).
-            let tangent_at = |uv: &[f64; 2]| -> Option<([f64; 2], Vector3<f64>)> {
-                let (_, gu, gv, su, sv, grad) = level(&view, ps, uv[0], uv[1])?;
-                let n2g = grad.dot(&grad);
-                // The tangency test rides an epsilon-angle form: the
-                // tangent components fall below the gradient scaled by
-                // 1e-16 against the surface derivatives.
-                let eps = n2g * 1.0e-16;
-                let tg = [gv, -gu];
-                if (tg[0] * tg[0] <= eps * sv.norm_squared())
-                    && (tg[1] * tg[1] <= eps * su.norm_squared())
-                {
-                    return None;
-                }
-                let n = (tg[0] * tg[0] + tg[1] * tg[1]).sqrt();
-                if !n.is_finite() || n <= 1.0e-30 {
-                    return None;
-                }
-                let d2d = [tg[0] / n, tg[1] / n];
-                let d3d = d2d[0] * su + d2d[1] * sv;
-                Some((d2d, d3d))
-            };
-            let Some((mut prev_d2d, mut prev_d3d)) = tangent_at(seed) else {
+            // tangent with its 3D image. Along a tangent contact the level
+            // gradient vanishes and the common-zone direction comes from
+            // the level gradient's rank-one Jacobian instead; `None` leaves
+            // the caller to blind-step along its previous direction.
+            let tangent_dir =
+                |uv: &[f64; 2], prev: Option<[f64; 2]>| -> Option<([f64; 2], Vector3<f64>)> {
+                    let (_, gu, gv, su, sv, grad) = level(&view, ps, uv[0], uv[1])?;
+                    let n2g = grad.dot(&grad);
+                    let sine = level_normal_sine(&view, ps, uv[0], uv[1])?;
+                    if sine < TANGENT_SIN
+                        && let Some(d2d) = level_valley_tangent(&view, ps, *uv, &win, prev)
+                    {
+                        let d3d = d2d[0] * su + d2d[1] * sv;
+                        return Some((d2d, d3d));
+                    }
+                    // The tangency test rides an epsilon-angle form: the
+                    // tangent components fall below the gradient scaled by
+                    // 1e-16 against the surface derivatives.
+                    let eps = n2g * 1.0e-16;
+                    let tg = [gv, -gu];
+                    if (tg[0] * tg[0] <= eps * sv.norm_squared())
+                        && (tg[1] * tg[1] <= eps * su.norm_squared())
+                    {
+                        return None;
+                    }
+                    let n = (tg[0] * tg[0] + tg[1] * tg[1]).sqrt();
+                    if !n.is_finite() || n <= 1.0e-30 {
+                        return None;
+                    }
+                    let d2d = [tg[0] / n, tg[1] / n];
+                    let d3d = d2d[0] * su + d2d[1] * sv;
+                    Some((d2d, d3d))
+                };
+            let Some((mut prev_d2d, mut prev_d3d)) = tangent_dir(seed, None) else {
                 continue; // a tangency point carries no branch
             };
+            let mut blind_steps = 0usize;
             // First step: the walking budget shared over the direction's
             // parameter travel (pas · window over the tangent component),
             // with degenerate directions answered by the other axis.
@@ -1064,7 +1174,18 @@ pub fn march_imp_param(
                 // The deflection test on this step (the reference's
                 // TestDeflection): angle gates, the sag budget, the
                 // confused-point crawl.
-                let Some((cur_d2d, cur_d3d)) = tangent_at(&cand) else {
+                let heading = match tangent_dir(&cand, Some(prev_d2d)) {
+                    Some(h) => {
+                        blind_steps = 0;
+                        Some(h)
+                    }
+                    None if blind_steps < 4 && sink.len() > 1 => {
+                        blind_steps += 1;
+                        Some((prev_d2d, prev_d3d))
+                    }
+                    None => None,
+                };
+                let Some((cur_d2d, cur_d3d)) = heading else {
                     // The restricted level gradient vanished: the walk
                     // reached a tangency (or a singular point) of the two
                     // carriers. Refine the critical point and end the line
@@ -3104,6 +3225,420 @@ fn refine_tangency(joint: &Joint, x0: &[f64; 4]) -> Option<[f64; 4]> {
     (res.sqrt() <= 1.0e-11).then_some(x)
 }
 
+/// The tangency residual and its finite-difference Jacobian in the four
+/// joint parameters. Along a tangent curve the residual is zero with a
+/// one-dimensional null space (the curve's 4D parameter tangent).
+fn tangency_jacobian(joint: &Joint, x: &[f64; 4]) -> Option<([[f64; 4]; 6], [f64; 6])> {
+    let r = tangency_residual(joint, x)?;
+    let mut jac = [[0.0f64; 4]; 6];
+    for k in 0..4 {
+        let h = 1.0e-7 * (1.0 + x[k].abs());
+        let mut xp = *x;
+        let mut xm = *x;
+        xp[k] += h;
+        xm[k] -= h;
+        let rp = tangency_residual(joint, &xp)?;
+        let rm = tangency_residual(joint, &xm)?;
+        for row in 0..6 {
+            jac[row][k] = (rp[row] - rm[row]) / (2.0 * h);
+        }
+    }
+    Some((jac, r))
+}
+
+/// The 4D tangent direction of a tangent contact curve: the null vector of
+/// the tangency residual Jacobian when that Jacobian has the rank-three
+/// signature of a common-zone curve (the coincidence rows' rank plus the
+/// normal-alignment rows' transverse constraint). `None` at a transversal
+/// point or an isolated tangency without a curve direction.
+fn tangency_null_direction(joint: &Joint, x: &[f64; 4]) -> Option<[f64; 4]> {
+    let (jac, _) = tangency_jacobian(joint, x)?;
+    let mut basis: Vec<[f64; 4]> = Vec::with_capacity(3);
+    for row in jac {
+        let orig = row.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if orig <= 1.0e-30 {
+            continue;
+        }
+        let mut v = row;
+        for q in &basis {
+            let d: f64 = v.iter().zip(q.iter()).map(|(a, b)| a * b).sum();
+            for (vk, qk) in v.iter_mut().zip(q.iter()) {
+                *vk -= d * qk;
+            }
+        }
+        let n = v.iter().map(|a| a * a).sum::<f64>().sqrt();
+        if n <= 1.0e-7 * orig {
+            continue;
+        }
+        for vk in &mut v {
+            *vk /= n;
+        }
+        basis.push(v);
+        if basis.len() == 4 {
+            return None;
+        }
+    }
+    if basis.len() != 3 {
+        return None;
+    }
+    let det3 = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| -> f64 {
+        a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+            + a[2] * (b[0] * c[1] - b[1] * c[0])
+    };
+    let minor = |j: usize| -> f64 {
+        let cs: Vec<usize> = (0..4).filter(|&c| c != j).collect();
+        det3(
+            [basis[0][cs[0]], basis[0][cs[1]], basis[0][cs[2]]],
+            [basis[1][cs[0]], basis[1][cs[1]], basis[1][cs[2]]],
+            [basis[2][cs[0]], basis[2][cs[1]], basis[2][cs[2]]],
+        )
+    };
+    let mut v = [minor(0), -minor(1), minor(2), -minor(3)];
+    let n = v.iter().map(|a| a * a).sum::<f64>().sqrt();
+    if !n.is_finite() || n <= 1.0e-30 {
+        return None;
+    }
+    for vk in &mut v {
+        *vk /= n;
+    }
+    Some(v)
+}
+
+/// The 3D unit tangent along a tangent contact curve, oriented like `prev`.
+fn tangency_heading(
+    joint: &Joint,
+    x: &[f64; 4],
+    d: &[Vector3<f64>; 4],
+    prev: Option<Vector3<f64>>,
+) -> Option<Vector3<f64>> {
+    let v = tangency_null_direction(joint, x)?;
+    let mut t = d[0] * v[0] + d[1] * v[1];
+    let n = t.norm();
+    if !n.is_finite() || n <= 1.0e-30 {
+        return None;
+    }
+    t /= n;
+    if let Some(p) = prev
+        && t.dot(&p) < 0.0
+    {
+        t = -t;
+    }
+    Some(t)
+}
+
+/// Solves the normal equations of an overdetermined parameter step over
+/// the free columns of `rows` (the least-squares correction the nearly
+/// rank-deficient coincidence system needs).
+fn normal_step(rows: &[[f64; 4]], rhs: &[f64], free: &[usize]) -> Option<[f64; 4]> {
+    let n = free.len();
+    if n == 0 || n > 4 {
+        return None;
+    }
+    let mut gram = [[0.0f64; 4]; 4];
+    let mut vec = [0.0f64; 4];
+    for (a, &i) in free.iter().enumerate() {
+        for (b, &j) in free.iter().enumerate() {
+            gram[a][b] = rows.iter().map(|row| row[i] * row[j]).sum();
+        }
+        vec[a] = rows
+            .iter()
+            .zip(rhs.iter())
+            .map(|(row, rv)| row[i] * rv)
+            .sum();
+    }
+    let sol: Option<Vec<f64>> = match n {
+        4 => solve(&gram, &vec).map(|s| s.to_vec()),
+        3 => solve(&sub3(&gram), &[vec[0], vec[1], vec[2]]).map(|s| s.to_vec()),
+        2 => {
+            let det = gram[0][0] * gram[1][1] - gram[0][1] * gram[1][0];
+            if det.abs() <= 1.0e-30 {
+                None
+            } else {
+                Some(vec![
+                    (gram[1][1] * vec[0] - gram[0][1] * vec[1]) / det,
+                    (gram[0][0] * vec[1] - gram[1][0] * vec[0]) / det,
+                ])
+            }
+        }
+        1 => {
+            let d0 = gram[0][0];
+            if d0.abs() <= 1.0e-30 {
+                None
+            } else {
+                Some(vec![vec[0] / d0])
+            }
+        }
+        _ => None,
+    };
+    let sol = sol?;
+    let mut delta = [0.0f64; 4];
+    for (a, &i) in free.iter().enumerate() {
+        delta[i] = sol[a];
+    }
+    Some(delta)
+}
+
+/// The least-squares Newton correction for a point on a tangent contact
+/// curve: the coincidence rows (rank deficient where the tangent planes
+/// coincide), the normal-alignment rows pinning the transverse drift, and
+/// the pseudo-arclength row along the curve tangent (dropped when a border
+/// parameter is frozen).
+fn tangent_correct(
+    joint: &Joint<'_>,
+    x: &mut [f64; 4],
+    tangent: &Vector3<f64>,
+    pred: &Point3<f64>,
+    tol: f64,
+    frozen: Option<(usize, f64)>,
+) -> bool {
+    let gate = tol * 1.0e-3;
+    let tan_gate = 1.0e-8;
+    for _ in 0..24 {
+        let Some((pa, pb, d)) = joint.eval(x) else {
+            return false;
+        };
+        let Some(r6) = tangency_residual(joint, x) else {
+            return false;
+        };
+        let r3 = pa.coords - pb.coords;
+        let r4 = (pa - *pred).dot(tangent);
+        let cnorm = (r6[3] * r6[3] + r6[4] * r6[4] + r6[5] * r6[5]).sqrt();
+        if r3.norm() <= gate && cnorm <= tan_gate && (frozen.is_some() || r4.abs() <= gate) {
+            return true;
+        }
+        if let Some((k, value)) = frozen {
+            x[k] = value;
+        }
+        let Some((jac, _)) = tangency_jacobian(joint, x) else {
+            return false;
+        };
+        let mut rows = [[0.0f64; 4]; 7];
+        let mut res = [0.0f64; 7];
+        rows[..6].copy_from_slice(&jac);
+        res[..6].copy_from_slice(&r6);
+        let nrows = if frozen.is_none() {
+            rows[6] = [d[0].dot(tangent), d[1].dot(tangent), 0.0, 0.0];
+            res[6] = r4;
+            7
+        } else {
+            6
+        };
+        let free: Vec<usize> = (0..4)
+            .filter(|&i| frozen.is_none_or(|(k, _)| i != k))
+            .collect();
+        let neg: Vec<f64> = res[..nrows].iter().map(|v| -v).collect();
+        let Some(delta) = normal_step(&rows[..nrows], &neg, &free) else {
+            return false;
+        };
+        for k in 0..4 {
+            x[k] += delta[k];
+        }
+        joint.apply_bounds(x, None);
+    }
+    let Some((pa, pb, _)) = joint.eval(x) else {
+        return false;
+    };
+    let Some(r6) = tangency_residual(joint, x) else {
+        return false;
+    };
+    (pa - pb).norm() <= gate && (r6[3] * r6[3] + r6[4] * r6[4] + r6[5] * r6[5]).sqrt() <= tan_gate
+}
+
+/// The closest point on a mesh triangle and its interpolated parameters.
+fn closest_on_triangle(p: Point3<f64>, tri: &MeshTri) -> Option<(f64, [f64; 2])> {
+    let (a, b, c) = (tri.a, tri.b, tri.c);
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(&ap);
+    let d2 = ac.dot(&ap);
+    let (wa, wb, wc) = if d1 <= 0.0 && d2 <= 0.0 {
+        (1.0, 0.0, 0.0)
+    } else {
+        let bp = p - b;
+        let d3 = ab.dot(&bp);
+        let d4 = ac.dot(&bp);
+        if d3 >= 0.0 && d4 <= d3 {
+            (0.0, 1.0, 0.0)
+        } else {
+            let vc = d1 * d4 - d3 * d2;
+            if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+                let v = d1 / (d1 - d3);
+                (1.0 - v, v, 0.0)
+            } else {
+                let cp = p - c;
+                let d5 = ab.dot(&cp);
+                let d6 = ac.dot(&cp);
+                if d6 >= 0.0 && d5 <= d6 {
+                    (0.0, 0.0, 1.0)
+                } else {
+                    let vb = d5 * d2 - d1 * d6;
+                    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+                        let w = d2 / (d2 - d6);
+                        (1.0 - w, 0.0, w)
+                    } else {
+                        let va = d3 * d6 - d5 * d4;
+                        if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+                            let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+                            (0.0, 1.0 - w, w)
+                        } else {
+                            let den = va + vb + vc;
+                            if den.abs() <= 1.0e-30 {
+                                return None;
+                            }
+                            let v = vb / den;
+                            let w = vc / den;
+                            (1.0 - v - w, v, w)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let q = Point3::from(a.coords * wa + b.coords * wb + c.coords * wc);
+    let uv = [
+        wa * tri.ua[0] + wb * tri.ub[0] + wc * tri.uc[0],
+        wa * tri.ua[1] + wb * tri.ub[1] + wc * tri.uc[1],
+    ];
+    Some(((q - p).norm(), uv))
+}
+
+/// Solves an approximate mesh-contact point onto the tangent contact
+/// locus: coincidence and normal alignment with the pseudo-arclength row
+/// holding the along-curve position.
+fn refine_tangent_seed(joint: &Joint<'_>, x: &mut [f64; 4], tol: f64) -> bool {
+    let gate = tol * 1.0e-3;
+    for _ in 0..4 {
+        let Some((pa, _, d)) = joint.eval(x) else {
+            return false;
+        };
+        let n1 = d[0].cross(&d[1]);
+        let n2 = d[2].cross(&d[3]);
+        let (n1n, n2n) = (n1.norm(), n2.norm());
+        if n1n <= 1.0e-30 || n2n <= 1.0e-30 {
+            return false;
+        }
+        let cross = n1.cross(&n2);
+        let heading = if cross.norm() > 1.0e-12 * n1n * n2n {
+            Some(cross / cross.norm())
+        } else {
+            tangency_null_direction(joint, x).and_then(|v| {
+                let t = d[0] * v[0] + d[1] * v[1];
+                let n = t.norm();
+                (n > 1.0e-30).then(|| t / n)
+            })
+        };
+        let Some(heading) = heading else {
+            return false;
+        };
+        let pred = pa;
+        if tangent_correct(joint, x, &heading, &pred, tol, None) {
+            if let Some((pa2, pb2, _)) = joint.eval(x) {
+                return (pa2 - pb2).norm() <= gate;
+            }
+        }
+    }
+    false
+}
+
+/// Tangent-contact seeds for a pair whose meshes touch without crossing:
+/// vertices of each mesh within a fraction of the other mesh's cell scale
+/// of its triangles, each solved onto the tangent locus.
+#[allow(clippy::too_many_arguments)]
+fn tangent_contact_seeds(
+    joint: &Joint<'_>,
+    a: &dyn ParamSurface,
+    b: &dyn ParamSurface,
+    mesh_a: &Window,
+    mesh_b: &Window,
+    nu_a: usize,
+    nv_a: usize,
+    nu_b: usize,
+    nv_b: usize,
+    tris_a: &[MeshTri],
+    tris_b: &[MeshTri],
+    tol: f64,
+) -> Vec<[f64; 4]> {
+    let mean_diag = |tris: &[MeshTri]| -> f64 {
+        let sum: f64 = tris
+            .iter()
+            .map(|t| {
+                let (lo, hi) = t.bbox();
+                (hi - lo).norm()
+            })
+            .sum();
+        (sum / tris.len().max(1) as f64).max(1.0e-9)
+    };
+    let near_tol = 0.5 * mean_diag(tris_a).max(mean_diag(tris_b));
+    let grid = |ps: &dyn ParamSurface,
+                win: &Window,
+                nu: usize,
+                nv: usize|
+     -> Vec<(Point3<f64>, [f64; 2])> {
+        let mut pts = Vec::with_capacity(nu * nv);
+        let du = (nu.saturating_sub(1)).max(1) as f64;
+        let dv = (nv.saturating_sub(1)).max(1) as f64;
+        for i in 0..nu {
+            let u = win.0.0 + (win.0.1 - win.0.0) * i as f64 / du;
+            for j in 0..nv {
+                let v = win.1.0 + (win.1.1 - win.1.0) * j as f64 / dv;
+                if let Ok(p) = ps.point(u, v)
+                    && p.iter().all(|c| c.is_finite())
+                {
+                    pts.push((p, [u, v]));
+                }
+            }
+        }
+        pts
+    };
+    let va = grid(a, mesh_a, nu_a, nv_a);
+    let vb = grid(b, mesh_b, nu_b, nv_b);
+    let mut candidates: Vec<[f64; 4]> = Vec::new();
+    let mut collect = |verts: &[(Point3<f64>, [f64; 2])], tris: &[MeshTri], swap: bool| {
+        for (p, uv) in verts {
+            for tri in tris {
+                let (lo, hi) = tri.bbox();
+                if p.x < lo.x - near_tol
+                    || p.x > hi.x + near_tol
+                    || p.y < lo.y - near_tol
+                    || p.y > hi.y + near_tol
+                    || p.z < lo.z - near_tol
+                    || p.z > hi.z + near_tol
+                {
+                    continue;
+                }
+                let Some((dist, uv_other)) = closest_on_triangle(*p, tri) else {
+                    continue;
+                };
+                if dist > near_tol {
+                    continue;
+                }
+                let x = if swap {
+                    [uv_other[0], uv_other[1], uv[0], uv[1]]
+                } else {
+                    [uv[0], uv[1], uv_other[0], uv_other[1]]
+                };
+                candidates.push(x);
+            }
+        }
+    };
+    collect(&va, tris_b, false);
+    collect(&vb, tris_a, true);
+    let mut seeds = Vec::new();
+    for mut x in candidates {
+        joint.clamp(&mut x);
+        if refine_tangent_seed(joint, &mut x, tol) {
+            let duplicate = seeds
+                .iter()
+                .any(|q: &[f64; 4]| (0..4).all(|k| (q[k] - x[k]).abs() <= 1.0e-6));
+            if !duplicate {
+                seeds.push(x);
+            }
+        }
+    }
+    seeds
+}
+
 /// Records a walk endpoint: an endpoint within the dedup spacing replaces
 /// the last stored point so the exact border/tangency point survives.
 fn record_walk_endpoint(
@@ -3512,6 +4047,11 @@ fn march_param_pair_impl(
                 seeds.push(x);
             }
         }
+        if seeds.is_empty() {
+            seeds = tangent_contact_seeds(
+                &joint, a, b, &mesh_a, &mesh_b, nu_a, nv_a, nu_b, nv_b, &tris_a, &tris_b, tol,
+            );
+        }
     }
     if seeds.is_empty() {
         let curves = coincident_boundary_curves(a, b, &win_a, &win_b, extent);
@@ -3604,6 +4144,8 @@ fn march_param_pair_impl(
             }
         };
         let seed_metric = joint.eval(seed).map(|(_, _, d)| metric(&d)).unwrap_or(1.0);
+        let seed_tangent =
+            seed_metric < TANGENT_SIN && tangency_null_direction(&joint, seed).is_some();
         let mut forward: Vec<Point3<f64>> = Vec::new();
         let mut backward: Vec<Point3<f64>> = Vec::new();
         let mut forward_m: Vec<f64> = Vec::new();
@@ -3658,6 +4200,7 @@ fn march_param_pair_impl(
             // parameter delta that moves the 3D point by the tolerance).
             let mut step_reso = [tol * 1.0e4; 4];
             let mut prev_t3 = None::<Vector3<f64>>;
+            let mut blind = 0usize;
             // The state at the last committed point: the tangent (3D + the
             // per-surface uv velocity pairs) the deflection gates compare
             // against. Retries never advance it.
@@ -3686,7 +4229,23 @@ fn march_param_pair_impl(
                 let (n1n, n2n) = (n1.norm(), n2.norm());
                 let cross = n1.cross(&n2);
                 let cross_n = cross.norm();
-                let tangent = if n1n > 1.0e-30 && n2n > 1.0e-30 && cross_n > 1.0e-12 * n1n * n2n {
+                let tangent = if seed_tangent {
+                    // Tangent-contact following: the common-zone direction
+                    // is the tangency residual's null direction; when it
+                    // cannot be re-established, step straight on along the
+                    // previous tangent for a few blind steps.
+                    if let Some(t) = tangency_heading(&joint, &x, &d, prev_t3) {
+                        blind = 0;
+                        t
+                    } else if let Some(pt) = prev_t3
+                        && blind < 4
+                    {
+                        blind += 1;
+                        pt
+                    } else {
+                        break;
+                    }
+                } else if n1n > 1.0e-30 && n2n > 1.0e-30 && cross_n > 1.0e-12 * n1n * n2n {
                     let mut t = cross / cross_n;
                     if let Some(pt) = prev_t3 {
                         if t.dot(&pt) < 0.0 {
@@ -3763,7 +4322,12 @@ fn march_param_pair_impl(
                 };
                 let mut cand = x_pred;
                 let t3 = tangent * direction;
-                if !joint.correct(&mut cand, &t3, &pa_pred, tol, frozen) {
+                let corrected = if seed_tangent {
+                    tangent_correct(&joint, &mut cand, &t3, &pa_pred, tol, frozen)
+                } else {
+                    joint.correct(&mut cand, &t3, &pa_pred, tol, frozen)
+                };
+                if !corrected {
                     // The correction refused: halve every budget and retry
                     // from the same point.
                     for p in &mut pasuv {
@@ -3790,41 +4354,38 @@ fn march_param_pair_impl(
                 // the 4D kernel, both at `cand`.
                 let n1_cand = d_cand[0].cross(&d_cand[1]);
                 let n2_cand = d_cand[2].cross(&d_cand[3]);
-                let mut tangent_cand = n1_cand.cross(&n2_cand);
-                if tangent_cand.norm_squared() <= 1.0e-30 {
-                    // A degenerate tangent at a window border is the
-                    // carrier's own edge (a singular parameter point): the
-                    // border point is the curve's endpoint, which ends the
-                    // line hard.
-                    let border = (0..4).any(|k| {
-                        let (lo, hi) = windows[k];
-                        let span = (hi - lo).abs();
-                        span.is_finite()
-                            && ((cand[k] - lo).abs() <= span * 1.0e-9
-                                || (cand[k] - hi).abs() <= span * 1.0e-9)
-                    });
-                    let _ = border;
-                    x = cand;
-                    if let Some((pa_now, _, _)) = joint.eval(&cand) {
-                        record_walk_endpoint(
-                            sink,
-                            sink_m,
-                            pa_now,
-                            metric(&d_cand),
-                            extent * 1.0e-5,
-                        );
+                let tangent_cand = if seed_tangent {
+                    tangency_heading(&joint, &cand, &d_cand, Some(tangent)).unwrap_or(tangent)
+                } else {
+                    let mut tc = n1_cand.cross(&n2_cand);
+                    if tc.norm_squared() <= 1.0e-30 {
+                        // A degenerate tangent at a window border is the
+                        // carrier's own edge (a singular parameter point):
+                        // the border point is the curve's endpoint, which
+                        // ends the line hard.
+                        x = cand;
+                        if let Some((pa_now, _, _)) = joint.eval(&cand) {
+                            record_walk_endpoint(
+                                sink,
+                                sink_m,
+                                pa_now,
+                                metric(&d_cand),
+                                extent * 1.0e-5,
+                            );
+                        }
+                        if direction > 0.0 {
+                            tail_hard = true;
+                        } else {
+                            head_hard = true;
+                        }
+                        break;
                     }
-                    if direction > 0.0 {
-                        tail_hard = true;
-                    } else {
-                        head_hard = true;
+                    tc.normalize_mut();
+                    if tc.dot(&tangent) < 0.0 {
+                        tc = -tc;
                     }
-                    break;
-                }
-                tangent_cand.normalize_mut();
-                if tangent_cand.dot(&tangent) < 0.0 {
-                    tangent_cand = -tangent_cand;
-                }
+                    tc
+                };
                 let cols_cand = [d_cand[0], d_cand[1], -d_cand[2], -d_cand[3]];
                 let mut kern_cand = pair_velocity(&d_cand, &tangent_cand).unwrap_or_else(|| {
                     kernel_near(&cols_cand, vel).unwrap_or_else(|| kernel_tangent(&cols_cand))
@@ -3882,7 +4443,7 @@ fn march_param_pair_impl(
                 // a shallow dip that turns away before the contact ends the
                 // line at its turn (the near-tangent pass of a double
                 // branch).
-                {
+                if !seed_tangent {
                     let (n1n, n2n) = (n1_cand.norm(), n2_cand.norm());
                     if n1n > 1.0e-30 && n2n > 1.0e-30 {
                         let (n1u, n2u) = (n1_cand / n1n, n2_cand / n2n);
@@ -4743,6 +5304,64 @@ mod tests {
             .collect();
         let cuts = implicit_seam_cuts(&imp, &pts);
         assert_eq!(cuts, vec![16]);
+    }
+
+    /// A parabolic sheet z = u^2 over the unit square in (x, y): the
+    /// restricted level of the plane z = 0 has a double zero along u = 0,
+    /// whose tangent the valley check reports.
+    struct ParabolicSheet;
+
+    impl ParamSurface for ParabolicSheet {
+        fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+            Ok(point![u, v, u * u])
+        }
+        fn derivatives(&self, u: f64, _v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError> {
+            Ok((vector![1.0, 0.0, 2.0 * u], vector![0.0, 1.0, 0.0]))
+        }
+        fn window(&self) -> ((f64, f64), (f64, f64)) {
+            ((-1.0, 1.0), (-1.0, 1.0))
+        }
+        fn anchor(&self) -> Point3<f64> {
+            point![0.0, 0.0, 0.0]
+        }
+        fn extent_hint(&self) -> f64 {
+            2.0
+        }
+    }
+
+    /// A saddle sheet z = u * v: the restricted level of the plane z = 0
+    /// has a full-rank gradient Jacobian at the crossing.
+    struct SaddleSheet;
+
+    impl ParamSurface for SaddleSheet {
+        fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError> {
+            Ok(point![u, v, u * v])
+        }
+        fn derivatives(&self, u: f64, v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError> {
+            Ok((vector![1.0, 0.0, v], vector![0.0, 1.0, u]))
+        }
+        fn window(&self) -> ((f64, f64), (f64, f64)) {
+            ((-1.0, 1.0), (-1.0, 1.0))
+        }
+        fn anchor(&self) -> Point3<f64> {
+            point![0.0, 0.0, 0.0]
+        }
+        fn extent_hint(&self) -> f64 {
+            2.0
+        }
+    }
+
+    #[test]
+    fn level_valley_tangent_finds_the_double_zero_direction() {
+        let plane = analytic_plane_z(0.0);
+        let view = ImplicitView::of(&plane).unwrap();
+        let win = ((-1.0, 1.0), (-1.0, 1.0));
+        let sheet = ParabolicSheet;
+        let t = level_valley_tangent(&view, &sheet, [0.0, 0.25], &win, None).unwrap();
+        assert!(t[0].abs() < 1.0e-6, "tangent must run along v: {t:?}");
+        assert!((t[1].abs() - 1.0).abs() < 1.0e-6, "{t:?}");
+        assert!(level_valley_tangent(&view, &sheet, [0.0, -1.0], &win, None).is_none());
+        assert!(level_valley_tangent(&view, &SaddleSheet, [0.0, 0.0], &win, None).is_none());
     }
 
     /// A circle of radius `r` in the z = `z0` plane, extruded along +z:

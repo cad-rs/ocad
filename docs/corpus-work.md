@@ -644,3 +644,23 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
   bool 12/12; pin×3; ocad-geomalgo 92。
 - 剩余: 拆分推广 (0.61 (一)), c7_offset_spheres_1e-7 (帧偏移窗映射),
   c5 quilt, c6n 三案 (NURBS 包含认证)。
+
+### 2026-12-17 W-1.2e (切触曲线行走, I49 首件)
+
+- 命令: `cargo xtask ssi-corpus run --jobs 4 --timeout 120`; `score --tol
+  1e-6 --jobs 8 --report temp/corpus/ssi/reports/i49_final.json`。
+- 结果: run **117 ok / 2 deferred / 0 crash**; 评分 **PASS=87,
+  INCOMPLETE=19, WRONG TOPOLOGY=11, DEFERRED=2** (i48: 84/19/14/2)。
+- 修复: 切触曲线行走 (0.61 (一) 形态落地): 参数×参数 march 增切触种子
+  (网格顶点-三角最近点 + 切触 Newton 精化) 与切触跟随 (6 行切触残差
+  Jacobian 零空间切向 + 7 行最小二乘 Newton + 盲走 ≤4 步); 隐式×参数
+  march 增 metric 跟踪、水平函数 UV 梯度 Jacobian 谷线切向 + 盲走 ≤4;
+  切区守卫在谷线 Jacobian 退化时回落原梯度切向 (浅交平面族不回归)。
+- 翻绿: c2n_cylN_on_planeN, c2n_sphereN_in_cyl (WT→PASS);
+  c7_angle_planes_1e-8 (WT→PASS, 重复曲线随切区路径回落消失)。
+  c2n_quartic_contact_parabola 偏带曲线贴近精确接触线 (仍 PASS)。
+- 回归: intss 91/29/91 (失败集与 I48 逐案一致), geometry 232/0/0,
+  bool 12/12, pin 全通过, ocad-geomalgo 93 (新增谷线方向单测)。
+- 剩余: c7_sunk_cyl 缺支, c7_tiny_loop 微环 (feature_size 步控),
+  isolated-missing 解析/march 切触点, c8n/c7_angle 剩余重复去重,
+  c6n NURBS 包含区域。

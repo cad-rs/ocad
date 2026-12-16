@@ -6016,3 +6016,72 @@ ssi-corpus (119 案精确真值 + 自带评分器; 工具链 `cargo xtask ssi-co
   保持), CRASH 1 → 0。
 - 剩余 (下片): 拆分推广 (0.61 (一)), c7_offset_spheres_1e-7 帧偏移,
   c5 quilt, c6n NURBS 包含。
+
+## 81. intss 续片 I49: 切触曲线行走 (2026-12-17, intss 延续片 I49)
+
+### 81.1 参考 (规则 6, 只读)
+
+- OCCT 公共切区穿越 (`IntWalk_PWalking.cxx:1831-2385`,
+  `ExtendLineInCommonZone`; 0.61 (一) 已录): 沿上一行走方向 `previousd`
+  以 `pasuv` 步进, 约束参数求解 `Perform`, 停止门 `bStop ||=
+  !IsTangent()` + π/4 转角一致性; march 层只把切点入线, 不在切区断线。
+- cadrs `ssi_numeric.rs`: 切/横截阈值 `TANGENT_SIN=1e-7` (:33),
+  交线切向 = `n_a × n_b` (`crossing`/`tangent` :1003-1045); 法向平行处
+  步向丢失时盲走 ≤4 步再重建立 (`march` :1738-1842 的 heading None
+  分支 :1780-1783); 3 行重合秩亏的 Newton 用正规方程最小二乘
+  (`solve` :1098-1177); 种子最近点解 `meet` (:820-859); 纯切触曲线经
+  接触点链 `chain_touches` (:1979-2092) 输出而非 march.
+- 0.61 (二) 已录的重合区域形态 (solidcore 认证参数反求) 与本片无关;
+  切触曲线仍走 section 曲线输出 (语料按普通 polyline 计分).
+
+### 81.2 落地
+
+- `crates/ocad-geomalgo/src/param_surface.rs`:
+  - `TANGENT_SIN = 1e-7` 启用门; `level_normal_sine` 逐点度量隐式法向
+    与参数面法向夹角正弦 (`metric`).
+  - `level_valley_tangent`: 切触曲线处限制水平函数 F(S(u,v)) 沿曲线
+    双零, 其 UV 梯度 Jacobian 秩一, 零空间 = 曲线 UV 方向; 用 2×2
+    JᵀJ 最小特征向量提取 (非秩一/孤立切点返回 None 交给盲走).
+  - `march_imp_param`: `tangent_dir` 在 metric < TANGENT_SIN 时走谷线
+    方向; 方向不可得时沿上一 UV 方向盲走 ≤4 步再重建立, 仍不可得才落
+    原 `refine_level_critical` 终点; 横截段 (metric ≥ 阈值) 保持原
+    `(gv, −gu)` 形态不变.
+  - `march_param_pair_impl`: `tangency_jacobian` (6 行切触残差 =
+    3 行重合 + 3 行归一法向叉积的有限差 Jacobian); `tangency_null_direction`
+    Gram-Schmidt 行空间秩三时取 4D 广义叉积零空间 (曲线参数切向);
+    `tangency_heading` 取第一面导数映射的 3D 单位切向. 种子处
+    `seed_metric < TANGENT_SIN && null 存在` 置 `seed_tangent`: 整段用
+    `tangent_correct` — 7 行 (6 切触残差 + 沿切线的等弧长推进行) 正规
+    方程最小二乘 Newton (冻结边界列时去推进行), 绕过原近切 `four`
+    ArretSurPoint 停止门; 切向重建立失败时盲走 ≤4 步. 不满足该种子
+    签名的既有种子路径逐行保留.
+  - 切触种子补齐: `tangent_contact_seeds` 在网格三角干扰为空时运行 —
+    两网格顶点到对方三角形最近点 (容差 = 网格单元对角线一半) 作初值,
+    `refine_tangent_seed` 用 7 行切触 Newton 解到切触轨迹 (重合 + 法向
+    平行 + 等弧长), 解决"三角面只相切不穿越" (c2n NURBS 柱-面 / 球-柱)
+    无种子的问题.
+- 参考差异 (记录): cadrs 纯切触曲线用自适应单元接触点链而非 march,
+  本仓沿用固定密度种子网格, 故把切触跟随并入 march; 谷线方向与 7 行
+  Gauss-Newton 切触修正无直接单一参考函数 (0.61 调研与 cadrs/OCCT 上述
+  形态之外无现成实现), 由切触条件 (重合 + 法向平行) 的二阶零空间/
+  最小二乘推导; 与 OCCT 冻结 isoparametric 的 `Perform` 不同, 这里以
+  全部 4 参数最小二乘 + 等弧长推进行求解 (边界冻结时降为 3 参数).
+- 副作用: c2n_quartic_contact_parabola 原偏带曲线 (y≈−5.4e-3) 现靠近
+  精确接触线 y≈1e-4 并分成两段 (评分 cov 0.01 内 PASS,
+  max_dist_3d 1.3e-9).
+
+### 81.3 验证
+
+- **SSI 语料**: run 117 ok / 2 deferred / 0 crash; score
+  **PASS=87 / INCOMPLETE=19 / WRONG TOPOLOGY=11 / DEFERRED=2**
+  (i48 84/19/14/2): 翻绿 c2n_cylN_on_planeN、c2n_sphereN_in_cyl
+  (WT→PASS) 与 c7_angle_planes_1e-8 (WT→PASS, 切区守卫恢复旧梯度
+  切向路径后重复曲线消失); 其余 verdict 逐案不变.
+- 回归零变化: intss 91/29/91 (失败集与 I48 逐案一致), geometry
+  232/0/0, bool 12/12, pin 全通过, ocad-geomalgo 93 (新增谷线方向
+  单测); clippy geomalgo all-targets `-D warnings -A missing_docs`
+  通过; 改动文件 rustfmt --edition 2024; 语料门/pin 噪声带未放宽,
+  测量层零改动.
+- 累计 (0.61 调研后三片): **PASS 69 → 87** (OCCT draw 语料 91 PASS
+  并行保持), CRASH 1 → 0.
+- 剩余 (下片): 见 corpus-work W-1.2e.
