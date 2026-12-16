@@ -6085,3 +6085,97 @@ ssi-corpus (119 案精确真值 + 自带评分器; 工具链 `cargo xtask ssi-co
 - 累计 (0.61 调研后三片): **PASS 69 → 87** (OCCT draw 语料 91 PASS
   并行保持), CRASH 1 → 0.
 - 剩余 (下片): 见 corpus-work W-1.2e.
+
+## 82. intss 续片 I49 余下小片: 近切触双支、微环步控、孤立触点、缝线去重与隐含窗区域边界 (2026-12-17, intss 延续片 I49)
+
+### 82.1 参考 (规则 6, 只读)
+
+- 平面-柱面近切触双支: OCCT 二次曲面-二次曲面 solver 平行分支
+  (0.61 已录 `IntAna_QuadQuadGeo` 形态; 本仓 `plane_cylinder` 同形):
+  轴线平行平面时 `h² = r² - dist² > 0` 给两条母线; 切触为 `h² = 0`
+  (tgline)。本片把 `h²` 的判定从线性容差塌缩改为双精度平方距离
+  地板 (`h² > 1e-14 r²` 即保留双支), 线容差仍用于真正的切触/脱离。
+- 微环步控: 特征尺寸 (gen_cases `feature_size`, 半径 `sqrt(z0)`) 小于
+  窗口网格步长; 行走步长由限制水平函数的 UV 曲率半径封顶 (规则 6 无
+  单一参考函数: cadrs `ssi_numeric.rs` 仅固定 `size/40` 区域步长,
+  OCCT `IntWalk` 靠 pasuv/TestDeflection 收缩; 本仓在隐式×参数 tier
+  以 `∇F` 的二阶 Jacobian 算局部曲率半径 `|∇_uv F| / |tᵀH t|` 并对
+  小特征启用严格 Newton 校正/闭合落点容差收紧).
+- 孤立切触点: cadrs `ssi_numeric.rs:862-888, 1979-2092`
+  (`touch` 最近点解 + `crosses` 假 → 接触点链; 不足 4 点输出点);
+  OCCT 解析臂按切触退化为点输出 (本仓 `plane_sphere`/`sphere_sphere`
+  现形); solidcore `patches/intersect.rs` 记录 Tangent/RegionBoundary
+  来源形态 (0.61 (二) 已录).
+- 隐含窗区域边界: solidcore `patches/coincide.rs:1-14, 33-60` 的认证
+  参数反求 — 一片窗边落在另一片上时为边界, "inside" 用参数投影判定
+  而非距离阈值 (0.61 (二) 已录); 本仓落地为解析隐式面窗边采样点
+  Newton 投影到参数补片 (`project_param`), 严格在补片自然窗内 (留
+  `1e-6` 跨度边界余量) 的连续段用二分端点精化后输出, 与补片自身
+  边界曲线 (严格等值的一段已由补片边界输出) 不重复。
+
+### 82.2 落地
+
+- `crates/ocad-geomalgo/src/surface_surface.rs`:
+  - `plane_cylinder` 平行分支: `h² = r² - dist²`, `h² > 1e-14 r²` 或
+    (非近切且 `h² > 0`) → 两条精确母线; `|dist|-r <= t.linear`
+    仍走 tgline Tangent; 其余 Empty (c7_sunk_cyl ×4)。
+  - `sphere_torus` 离轴支: 球心与环面轴偏移 `s > 0` 时在径向子午面
+    用两圆 `(s,h,rs)` 与 `(R,0,r)` 外部/内部相切条件 (d = r+rs 或
+    |r-rs|, 容差 max(slack, t.linear)) → 经 `meridian_crossings`
+    取得切点 (`rho,z`) 再绕轴仅取径向方向 `radial/s` 的一点 →
+    `SurfacePairResult::Points` (c3_sphere_torus_outer)。
+- `crates/ocad-geomalgo/src/param_surface.rs`:
+  - 微环: `level_gradient_jacobian` 抽取 (梯度与二阶 Jacobian);
+    `level_curvature_radius` = 局部 UV 曲率半径, 对非切区点给出
+    `step_cap = 0.1 * radius` (种子与每 16 点刷新, `grow` 与初始步
+    封顶); `level_correct` 增 `refine_near` 标志 — 仅小特征
+    (`step_cap < 0.01·窗口`) 且梯度健康/非切区时在 `level_ok` 通过后
+    继续 Newton 到参数步收敛, 避免薄水平容差把小环接受为偏环; 闭合
+    落点容差 `min(tol_uv, 0.5·step)` 防小特征提前假闭合。
+  - 孤立触点: `isolated_level_touch` (Hessian 正定/负定 det >
+    1e-6 tr², 精化临界点且 `level_ok`) 在隐式 tier 无曲线/边界输出时
+    收集 Points (c3n_parab_apex, c3n_four_points); `isolated_pair_touch`
+    (法向近平行 + `refine_tangency` 收敛到重合且法向平行点)
+    在参数×参数 tier 无曲线时收集 Points (c3n_parab_parab_apex,
+    y23_t6_ex4_tangential_point)。
+  - 重复与边界:
+    `coincident_border_curves` 采样 257 点并丢弃闭合/周期载体映射到
+    同一几何曲线的重复窗边 (仍记录全部 found 以过滤邻边种子);
+    `drop_covered_lines` (stitch 后) 丢弃被其他行走线全覆盖的重复线
+    (c8n_cylN_seam_line, c8n_torusN_equator_seam, c2n_quartic_circle).
+  - 隐式窗区域边界: 新公共入口 `march_imp_param_in(imp, ps, t,
+    imp_window: Option<(u1,u2,v1,v2)>)` (`march_imp_param` 委托 None);
+    `implicit_window_border_curves` 四边采样 129 点, `project_param`
+    Newton 投影到参数补片, 严格内点谓词 + 40 次二分端点精化, 周期轴
+    满周期窗边按缝跳过; 调用链透传: `surface_surface::march_pair_win`,
+    `ocad-draw::intersect` (`pair_result_with_start` 用
+    `CarrierSurface::window`), runner `ssi_corpus::eval_case`
+    (`Domain::window()`)。
+
+### 82.3 验证
+
+- **SSI 语料**: run 117 ok / 2 deferred / 0 crash; score
+  **PASS=104 / INCOMPLETE=12 / WRONG TOPOLOGY=1 / DEFERRED=2**
+  (i49 首件 87/19/11/0/2): 翻绿 c3_sphere_torus_outer,
+  c3n_four_points, c3n_parab_apex, c3n_parab_parab_apex,
+  c6n_cyl_vs_nurbscyl, c6n_plane_vs_nurbsplane, c7_sunk_cyl ×4,
+  c7_tiny_loop_parab ×4, c8n_cylN_seam_line, c8n_torusN_equator_seam,
+  y23_t6_ex4_tangential_point; c6n_sphere_vs_nurbssphere 与
+  c2n_quartic_circle 保持 PASS (后者补齐重复线与精度), y23_t3_ex3
+  保持 PASS。
+- 回归零变化: intss 91/29/91 (失败集与 I48 逐案一致), geometry
+  232/0/0, bool 12/12, pin 全通过, ocad-geomalgo 93; clippy geomalgo
+  all-targets `-D warnings -A missing_docs`; 改动文件 rustfmt --edition
+  2024; 语料门/pin 噪声带未放宽, 测量层零改动。
+- 累计 (0.61 调研后四片): **PASS 69 → 104**, CRASH 1 → 0.
+- 剩余: y23 族剩余 11 案 (孤立点/曲线残缺), c4n_cusp,
+  c7_tiny_loop_sphere_1e-7, DEFERRED 2 案 (c5 quilt / 帧偏移).
+
+### 82.4 参考差异 (记录)
+
+- 隐式窗边界只用解析隐式面参数窗边 + 参数补片
+  Newton 投影, 不做 NURBS 包含的代数分类/零 Unresolved 认证门
+  (c5_cyl_quilt_seam 仍 DEFERRED; c7_offset_spheres_1e-7 帧偏移仍
+  DEFERRED); 小特征步控无单一参考函数, 曲率半径估计由 `∇F` 二阶
+  Jacobian 推导; 重复行走线去重按采样覆盖判定 (对齐 cadrs AddWLine
+  形态, 非曲线级精确重合).

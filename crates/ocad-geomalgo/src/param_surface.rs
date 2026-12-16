@@ -245,6 +245,7 @@ fn level_correct(
     uv: &mut [f64; 2],
     win: &Window,
     tol: f64,
+    refine_near: bool,
 ) -> bool {
     let fold = |axis: usize, x: &mut [f64; 2]| {
         let (period, (lo, hi)) = match axis {
@@ -265,14 +266,35 @@ fn level_correct(
         }
     };
     for _ in 0..16 {
-        let Some((f, gu, gv, _, _, grad)) = level(view, ps, uv[0], uv[1]) else {
+        let Some((f, gu, gv, su, sv, grad)) = level(view, ps, uv[0], uv[1]) else {
             return false;
         };
-        if level_ok(f, &grad, tol) {
-            return true;
-        }
         let denom = gu * gu + gv * gv;
-        if denom <= 1.0e-30 || !denom.is_finite() {
+        let ns = su.cross(&sv);
+        let sine = if grad.norm() > 1.0e-300 && ns.norm() > 1.0e-300 {
+            grad.cross(&ns).norm() / (grad.norm() * ns.norm())
+        } else {
+            1.0
+        };
+        let healthy = refine_near
+            && sine >= TANGENT_SIN
+            && denom.is_finite()
+            && denom > grad.dot(&grad) * su.norm_squared().max(sv.norm_squared()) * 1.0e-16;
+        if level_ok(f, &grad, tol) {
+            if !healthy {
+                return true;
+            }
+            let du = f * gu / denom;
+            let dv = f * gv / denom;
+            // Within the loose point tolerance, still take Newton steps
+            // while the gradient is healthy: a tiny feature is resolved at
+            // its own zero instead of accepted off the true level.
+            if du.abs() <= 1.0e-13 * (1.0 + uv[0].abs())
+                && dv.abs() <= 1.0e-13 * (1.0 + uv[1].abs())
+            {
+                return true;
+            }
+        } else if denom <= 1.0e-30 || !denom.is_finite() {
             return false;
         }
         uv[0] -= f * gu / denom;
@@ -381,18 +403,15 @@ fn level_normal_sine(
     Some(grad.cross(&ns).norm() / denom)
 }
 
-/// The tangent-contact direction in UV at `(u, v)`: along a tangent curve
-/// the restricted level has a double zero, so the Jacobian of its UV
-/// gradient is rank one with the curve tangent as its null direction.
-/// `None` where that Jacobian is not rank one (an isolated tangency has no
-/// common-zone direction to follow).
-fn level_valley_tangent(
+/// The restricted level's UV gradient and its finite-difference Jacobian
+/// (the second derivatives of `F(S(u, v))`) at an interior parameter point.
+/// `None` where the stencil leaves the walk window or evaluation fails.
+fn level_gradient_jacobian(
     view: &ImplicitView<'_>,
     ps: &dyn ParamSurface,
     uv: [f64; 2],
     win: &Window,
-    prev: Option<[f64; 2]>,
-) -> Option<[f64; 2]> {
+) -> Option<([[f64; 2]; 2], [f64; 2])> {
     let grad_at = |u: f64, v: f64| -> Option<[f64; 2]> {
         let (_, gu, gv, _, _, _) = level(view, ps, u, v)?;
         Some([gu, gv])
@@ -410,14 +429,41 @@ fn level_valley_tangent(
     if up > uhi || um < ulo || vp > vhi || vm < vlo {
         return None;
     }
+    let centre = grad_at(uv[0], uv[1])?;
     let gpu = grad_at(up, uv[1])?;
     let gmu = grad_at(um, uv[1])?;
     let gpv = grad_at(uv[0], vp)?;
     let gmv = grad_at(uv[0], vm)?;
-    let a = (gpu[0] - gmu[0]) / (2.0 * hu);
-    let c = (gpu[1] - gmu[1]) / (2.0 * hu);
-    let b = (gpv[0] - gmv[0]) / (2.0 * hv);
-    let d = (gpv[1] - gmv[1]) / (2.0 * hv);
+    let jac = [
+        [
+            (gpu[0] - gmu[0]) / (2.0 * hu),
+            (gpv[0] - gmv[0]) / (2.0 * hv),
+        ],
+        [
+            (gpu[1] - gmu[1]) / (2.0 * hu),
+            (gpv[1] - gmv[1]) / (2.0 * hv),
+        ],
+    ];
+    Some((jac, centre))
+}
+
+/// The tangent-contact direction in UV at `(u, v)`: along a tangent curve
+/// the restricted level has a double zero, so the Jacobian of its UV
+/// gradient is rank one with the curve tangent as its null direction.
+/// `None` where that Jacobian is not rank one (an isolated tangency has no
+/// common-zone direction to follow).
+fn level_valley_tangent(
+    view: &ImplicitView<'_>,
+    ps: &dyn ParamSurface,
+    uv: [f64; 2],
+    win: &Window,
+    prev: Option<[f64; 2]>,
+) -> Option<[f64; 2]> {
+    let (jac, _) = level_gradient_jacobian(view, ps, uv, win)?;
+    let a = jac[0][0];
+    let b = jac[0][1];
+    let c = jac[1][0];
+    let d = jac[1][1];
     let g00 = a * a + c * c;
     let g01 = a * b + c * d;
     let g11 = b * b + d * d;
@@ -457,6 +503,65 @@ fn level_valley_tangent(
         t = [-t[0], -t[1]];
     }
     Some(t)
+}
+
+/// The local UV curvature radius of the level curve at `uv` along `d2d`:
+/// the step cap that keeps a small feature (a tiny loop much narrower than
+/// the window) from being stepped over. `None` where the curve is straight
+/// to the stencil's precision.
+fn level_curvature_radius(
+    view: &ImplicitView<'_>,
+    ps: &dyn ParamSurface,
+    uv: [f64; 2],
+    d2d: [f64; 2],
+    win: &Window,
+) -> Option<f64> {
+    // Along a tangent contact the level has a double zero, so the
+    // curvature formula divides two vanishing quantities; no cap there.
+    if level_normal_sine(view, ps, uv[0], uv[1]).is_some_and(|s| s < TANGENT_SIN) {
+        return None;
+    }
+    let (jac, g) = level_gradient_jacobian(view, ps, uv, win)?;
+    let gnorm = (g[0] * g[0] + g[1] * g[1]).sqrt();
+    if gnorm <= 1.0e-30 {
+        return None;
+    }
+    let bend = (d2d[0] * d2d[0] * jac[0][0]
+        + d2d[0] * d2d[1] * (jac[0][1] + jac[1][0])
+        + d2d[1] * d2d[1] * jac[1][1])
+        .abs();
+    if bend <= 1.0e-30 {
+        return None;
+    }
+    Some(gnorm / bend)
+}
+
+/// An isolated touch point where the restricted level has a full-rank
+/// gradient Jacobian and the refined critical point lies on the implicit
+/// carrier: a tangent contact that collapses to one point (not a tangent
+/// curve).
+fn isolated_level_touch(
+    view: &ImplicitView<'_>,
+    ps: &dyn ParamSurface,
+    seed: [f64; 2],
+    win: &Window,
+    tol: f64,
+) -> Option<Point3<f64>> {
+    let (jac, _) = level_gradient_jacobian(view, ps, seed, win)?;
+    let tr = jac[0][0] + jac[1][1];
+    let det = jac[0][0] * jac[1][1] - jac[0][1] * jac[1][0];
+    // A definite Hessian makes the level's critical point a strict
+    // extremum (an isolated touch point), not a rank-one valley or a
+    // saddle through crossing branches.
+    if tr.abs() <= 1.0e-12 || det <= 1.0e-6 * tr * tr {
+        return None;
+    }
+    let uvt = refine_level_critical(view, ps, seed, win)?;
+    let (f, _, _, _, _, grad) = level(view, ps, uvt[0], uvt[1])?;
+    if !level_ok(f, &grad, tol.max(1.0e-9)) {
+        return None;
+    }
+    ps.point(uvt[0], uvt[1]).ok()
 }
 
 /// Bisection along a parameter-space segment between two level samples.
@@ -725,8 +830,9 @@ fn coincident_border_curves(
     }
     let mut curves = Vec::new();
     let mut found = Vec::new();
+    let mut emitted: Vec<Vec<Point3<f64>>> = Vec::new();
     for (fixed_u, value, range) in sides {
-        const SAMPLES: usize = 65;
+        const SAMPLES: usize = 257;
         let mut ok = true;
         let mut pts = Vec::with_capacity(SAMPLES);
         let mut length = 0.0f64;
@@ -755,19 +861,187 @@ fn coincident_border_curves(
         if !ok || length <= tol.max(1.0e-12) {
             continue;
         }
+        // A closed carrier's two window sides can map onto the same
+        // geometric border curve (its parameter seam): emit it once, while
+        // still recording both sides so border-adjacent seeds are pruned.
+        found.push(CoincidentBorder {
+            fixed_u,
+            value,
+            range,
+        });
+        let duplicate = emitted.iter().any(|q| {
+            let stride = (pts.len() / 16).max(1);
+            pts.iter()
+                .step_by(stride)
+                .all(|pt| point_polyline_distance(*pt, q) <= tol * 4.0)
+        });
+        if duplicate {
+            continue;
+        }
         let curve = ps
             .iso_curve_section(fixed_u, value)
             .or_else(|| polyline_to_spline(&pts));
         if let Some(curve) = curve {
+            emitted.push(pts);
             curves.push(curve);
-            found.push(CoincidentBorder {
-                fixed_u,
-                value,
-                range,
-            });
         }
     }
     (curves, found)
+}
+
+/// Position of an analytic carrier at its own `(u, v)` parameters.
+fn analytic_point(imp: &AnalyticSurface, u: f64, v: f64) -> Point3<f64> {
+    match imp {
+        AnalyticSurface::Plane(x) => x.point(u, v),
+        AnalyticSurface::Cylinder(x) => x.point(u, v),
+        AnalyticSurface::Cone(x) => x.point(u, v),
+        AnalyticSurface::Sphere(x) => x.point(u, v),
+        AnalyticSurface::Torus(x) => x.point(u, v),
+    }
+}
+
+/// Emits one polyline run of the implicit window border, skipping runs
+/// shorter than the coincidence tolerance.
+fn push_window_border_run(run: &mut Vec<Point3<f64>>, curves: &mut Vec<SectionCurve>, tol: f64) {
+    if run.len() >= 2 {
+        let length: f64 = run.windows(2).map(|w| (w[1] - w[0]).norm()).sum();
+        if length > tol * 4.0
+            && let Some(curve) = polyline_to_spline(run)
+        {
+            curves.push(curve);
+        }
+    }
+    run.clear();
+}
+
+/// The implicit carrier's window borders lying strictly inside the
+/// parametric patch: the second half of a coincident region boundary (the
+/// reference's certified parameter inverse — the point is projected onto
+/// the parametric patch and classified strictly inside its natural
+/// window; border segments shared exactly with the patch boundary stay
+/// with the patch's own border curves).
+fn implicit_window_border_curves(
+    imp: &AnalyticSurface,
+    ps: &dyn ParamSurface,
+    imp_window: (f64, f64, f64, f64),
+    tol: f64,
+) -> Vec<SectionCurve> {
+    let ((u0, u1), (v0, v1)) = ((imp_window.0, imp_window.1), (imp_window.2, imp_window.3));
+    let (ulo, uhi) = (u0.min(u1), u0.max(u1));
+    let (vlo, vhi) = (v0.min(v1), v0.max(v1));
+    if !(ulo.is_finite() && uhi.is_finite() && vlo.is_finite() && vhi.is_finite())
+        || uhi - ulo <= 0.0
+        || vhi - vlo <= 0.0
+    {
+        return Vec::new();
+    }
+    let ((pu0, pu1), (pv0, pv1)) = ps.window();
+    let (pulo, puhi) = (pu0.min(pu1), pu0.max(pu1));
+    let (pvlo, pvhi) = (pv0.min(pv1), pv0.max(pv1));
+    if !(pulo.is_finite() && puhi.is_finite() && pvlo.is_finite() && pvhi.is_finite())
+        || puhi - pulo <= 0.0
+        || pvhi - pvlo <= 0.0
+    {
+        return Vec::new();
+    }
+    let period_u = match imp {
+        AnalyticSurface::Plane(_) => None,
+        _ => Some(std::f64::consts::TAU),
+    };
+    let period_v = match imp {
+        AnalyticSurface::Torus(_) => Some(std::f64::consts::TAU),
+        _ => None,
+    };
+    let full = |span: f64, period: Option<f64>| period.is_some_and(|p| span >= p - 1.0e-9 * p);
+    let skip_u_sides = full(uhi - ulo, period_u);
+    let skip_v_sides = full(vhi - vlo, period_v);
+    let win = ((pulo, puhi), (pvlo, pvhi));
+    let margin_u = 1.0e-6 * (puhi - pulo);
+    let margin_v = 1.0e-6 * (pvhi - pvlo);
+    let center = [0.5 * (pulo + puhi), 0.5 * (pvlo + pvhi)];
+    let mut curves = Vec::new();
+    let mut side = |fixed_u: bool, fixed: f64, range: (f64, f64)| {
+        const SAMPLES: usize = 129;
+        let span = range.1 - range.0;
+        if span <= 0.0 {
+            return;
+        }
+        let at = |s: f64| if fixed_u { (fixed, s) } else { (s, fixed) };
+        let classify = |s: f64, guess: &mut [f64; 2]| -> bool {
+            let (u, v) = at(s);
+            let Some((uv, dist)) = project_param(ps, analytic_point(imp, u, v), *guess, &win)
+            else {
+                return false;
+            };
+            *guess = uv;
+            dist <= tol
+                && uv[0] > pulo + margin_u
+                && uv[0] < puhi - margin_u
+                && uv[1] > pvlo + margin_v
+                && uv[1] < pvhi - margin_v
+        };
+        let mut guess = center;
+        let mut ts: Vec<f64> = Vec::with_capacity(SAMPLES);
+        let mut flags: Vec<bool> = Vec::with_capacity(SAMPLES);
+        let mut pts: Vec<Point3<f64>> = Vec::with_capacity(SAMPLES);
+        for k in 0..SAMPLES {
+            let t = range.0 + span * k as f64 / (SAMPLES - 1) as f64;
+            let inside = classify(t, &mut guess);
+            let (u, v) = at(t);
+            ts.push(t);
+            flags.push(inside);
+            pts.push(analytic_point(imp, u, v));
+        }
+        let refine = |a: f64, b: f64, a_inside: bool, guess: &mut [f64; 2]| -> Point3<f64> {
+            let (mut lo, mut hi) = (a, b);
+            for _ in 0..40 {
+                let mid = 0.5 * (lo + hi);
+                if classify(mid, guess) == a_inside {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let mid = 0.5 * (lo + hi);
+            let (u, v) = at(mid);
+            analytic_point(imp, u, v)
+        };
+        let mut run: Vec<Point3<f64>> = Vec::new();
+        for k in 0..SAMPLES {
+            if k == 0 {
+                if flags[0] {
+                    run.push(pts[0]);
+                }
+                continue;
+            }
+            if flags[k] != flags[k - 1] {
+                let mut g = guess;
+                let p_b = refine(ts[k - 1], ts[k], flags[k - 1], &mut g);
+                if flags[k] {
+                    run.clear();
+                    run.push(p_b);
+                    run.push(pts[k]);
+                } else {
+                    run.push(p_b);
+                    push_window_border_run(&mut run, &mut curves, tol);
+                }
+            } else if flags[k] {
+                run.push(pts[k]);
+            }
+        }
+        if !run.is_empty() {
+            push_window_border_run(&mut run, &mut curves, tol);
+        }
+    };
+    if !skip_u_sides {
+        side(true, ulo, (vlo, vhi));
+        side(true, uhi, (vlo, vhi));
+    }
+    if !skip_v_sides {
+        side(false, vlo, (ulo, uhi));
+        side(false, vhi, (ulo, uhi));
+    }
+    curves
 }
 
 /// The implicit × parametric marching tier: bounds seeds (open branches),
@@ -775,7 +1049,20 @@ fn coincident_border_curves(
 pub fn march_imp_param(
     imp: &AnalyticSurface,
     ps: &dyn ParamSurface,
-    _t: &Tolerances,
+    t: &Tolerances,
+) -> Result<SurfacePairResult, crate::IntersectError> {
+    march_imp_param_in(imp, ps, t, None)
+}
+
+/// [`march_imp_param`] with an optional implicit-carrier UV window (flat
+/// `(u1, u2, v1, v2)`): window borders lying strictly inside the
+/// parametric patch are emitted as region-boundary curves when the two
+/// carriers coincide along them.
+pub fn march_imp_param_in(
+    imp: &AnalyticSurface,
+    ps: &dyn ParamSurface,
+    t: &Tolerances,
+    imp_window: Option<(f64, f64, f64, f64)>,
 ) -> Result<SurfacePairResult, crate::IntersectError> {
     let Some(view) = ImplicitView::of(imp) else {
         return Err(crate::IntersectError::UnsupportedPair {
@@ -830,6 +1117,12 @@ pub fn march_imp_param(
     // small but not crossing) only reaches its valley floor and fails.
     let tol_seed = tol_point * 1.0e-3;
     let (mut boundary_curves, coincident_borders) = coincident_border_curves(&view, ps, tol_seed);
+    if let Some(imp_window) = imp_window {
+        let window_tol = t.linear.max(1.0e-9 * extent);
+        boundary_curves.extend(implicit_window_border_curves(
+            imp, ps, imp_window, window_tol,
+        ));
+    }
     let singular = implicit_singular_points(imp);
     if !singular.is_empty() {
         let tol_pole = tol_seed.max(1.0e-9);
@@ -891,7 +1184,7 @@ pub fn march_imp_param(
         };
         if (f0 > 0.0) != (f1 > 0.0) {
             if let Some(mut m) = bisect_uv(&view, ps, p0, p1) {
-                if level_correct(&view, ps, &mut m, &win, tol_seed) {
+                if level_correct(&view, ps, &mut m, &win, tol_seed, false) {
                     push_seed(m);
                 }
             }
@@ -925,7 +1218,7 @@ pub fn march_imp_param(
         if let Some((f, _, _, _, _, grad)) = level(&view, ps, u, v) {
             if level_ok(f, &grad, tol_seed) {
                 let mut m = [u, v];
-                if level_correct(&view, ps, &mut m, &win, tol_seed) {
+                if level_correct(&view, ps, &mut m, &win, tol_seed, false) {
                     push_seed(m);
                 }
             }
@@ -972,6 +1265,7 @@ pub fn march_imp_param(
     }
 
     let mut lines: Vec<Vec<Point3<f64>>> = Vec::new();
+    let mut isolated: Vec<Point3<f64>> = Vec::new();
     // Per line: whether the head/tail end landed on a window boundary (a
     // hard end for splicing: the level set leaves the carrier there).
     let mut ends: Vec<(bool, bool)> = Vec::new();
@@ -1116,6 +1410,12 @@ pub fn march_imp_param(
             } else {
                 pas * (wu / prev_d2d[0].abs()).min(wv / prev_d2d[1].abs())
             };
+            // The local curvature radius caps the step so a feature much
+            // narrower than the window (a tiny loop) is not stepped across.
+            let mut step_cap = level_curvature_radius(&view, ps, *seed, prev_d2d, &win)
+                .map_or(f64::INFINITY, |radius| 0.1 * radius);
+            let small_feature = step_cap.is_finite() && step_cap < 0.01 * wu.max(wv);
+            step = step.min(step_cap);
             // The confused-point cycle guard: a walk sitting on its own
             // previous point ten times over is a rest, not a branch.
             let mut confused_cycles = 0i32;
@@ -1150,7 +1450,7 @@ pub fn march_imp_param(
                     && (cand[1] < win.1.0 - eps_v || cand[1] > win.1.1 + eps_v);
                 cand[0] = cand[0].clamp(win.0.0, win.0.1);
                 cand[1] = cand[1].clamp(win.1.0, win.1.1);
-                if !level_correct(&view, ps, &mut cand, &win, tol_point) {
+                if !level_correct(&view, ps, &mut cand, &win, tol_point, small_feature) {
                     step *= 0.5;
                     let (tu, tv) = resolutions(&uv);
                     if step * prev_d2d[0].abs() <= tu && step * prev_d2d[1].abs() <= tv {
@@ -1318,13 +1618,14 @@ pub fn march_imp_param(
                     let (d2x, d2y) = (cur_d2d[0].abs(), cur_d2d[1].abs());
                     let step_u = (1.5 * du).abs().min(pas * wu);
                     let step_v = (1.5 * dv).abs().min(pas * wv);
-                    if d2x < tu {
+                    let next = if d2x < tu {
                         step_v / d2y.max(1.0e-30)
                     } else if d2y < tv {
                         step_u / d2x.max(1.0e-30)
                     } else {
                         (step_u / d2x).min(step_v / d2y)
-                    }
+                    };
+                    next.min(step_cap)
                 };
                 if status == Deflect::PointConfondu {
                     // The confused-point crawl: the next step rides the
@@ -1388,10 +1689,12 @@ pub fn march_imp_param(
                     let dd1 = du_cur * du_cur + dv_cur * dv_cur;
                     let dd2 = du_prev * du_prev + dv_prev * dv_prev;
                     let scale = (tolu / tolv).clamp(1.0e-12, 1.0e12);
+                    let land_u = tolu.min(0.5 * step);
+                    let land_v = tolv.min(0.5 * step);
                     if (du_prev * du_cur + dv_prev * dv_cur * scale < 0.0
                         && dd1 <= duv
                         && dd2 <= duv)
-                        || (du_cur.abs() < tolu && dv_cur.abs() < tolv)
+                        || (du_cur.abs() < land_u && dv_cur.abs() < land_v)
                     {
                         closed = true;
                         sink.push(seed_point);
@@ -1439,6 +1742,11 @@ pub fn march_imp_param(
                 rel[1] += dv;
                 prev_d2d = cur_d2d;
                 prev_d3d = cur_d3d;
+                if sink.len() % 16 == 0
+                    && let Some(radius) = level_curvature_radius(&view, ps, cand, cur_d2d, &win)
+                {
+                    step_cap = 0.1 * radius;
+                }
                 last_p = p;
                 status_prev = status;
                 if status == Deflect::PointConfondu {
@@ -1531,14 +1839,34 @@ pub fn march_imp_param(
     }
 
     stitch(&mut lines, &mut ends, extent * 5.0e-4);
+    drop_covered_lines(&mut lines, &mut ends, extent * 1.0e-5);
+    if lines.is_empty() && boundary_curves.is_empty() {
+        // No walked branch survived: the seeds may be isolated tangent
+        // touches (a definite level extremum on the implicit carrier)
+        // rather than curves.
+        for seed in &seeds {
+            if level_normal_sine(&view, ps, seed[0], seed[1]).is_some_and(|s| s < 1.0e-5)
+                && let Some(point) = isolated_level_touch(&view, ps, *seed, &win, tol_point)
+                && isolated
+                    .iter()
+                    .all(|q| (q - point).norm() > extent * 1.0e-6)
+            {
+                isolated.push(point);
+            }
+        }
+    }
     let mut curves = boundary_curves;
     if let SurfacePairResult::Curves(walked) = finish(lines) {
         curves.extend(walked);
     }
-    Ok(if curves.is_empty() {
-        SurfacePairResult::Empty
-    } else {
-        SurfacePairResult::Curves(curves)
+    Ok(match (curves.is_empty(), isolated.is_empty()) {
+        (true, true) => SurfacePairResult::Empty,
+        (false, true) => SurfacePairResult::Curves(curves),
+        (true, false) => SurfacePairResult::Points(isolated),
+        (false, false) => SurfacePairResult::Mixed {
+            curves,
+            points: isolated,
+        },
     })
 }
 
@@ -2493,12 +2821,12 @@ fn triangle_overlap_segment(p: &MeshTri, q: &MeshTri) -> Option<[OverlapPoint; 2
 
 /// The distance from `p` to the carrier, starting the two-parameter Newton
 /// projection at `start_uv` and staying inside the walk window.
-fn project_distance(
+fn project_param(
     ps: &dyn ParamSurface,
     p: Point3<f64>,
     start_uv: [f64; 2],
     win: &Window,
-) -> Option<f64> {
+) -> Option<([f64; 2], f64)> {
     let ((u0, u1), (v0, v1)) = *win;
     let (ulo, uhi) = (u0.min(u1), u0.max(u1));
     let (vlo, vhi) = (v0.min(v1), v0.max(v1));
@@ -2529,7 +2857,16 @@ fn project_distance(
         }
     }
     let x = ps.point(u, v).ok()?;
-    Some((x - p).norm())
+    Some(([u, v], (x - p).norm()))
+}
+
+fn project_distance(
+    ps: &dyn ParamSurface,
+    p: Point3<f64>,
+    start_uv: [f64; 2],
+    win: &Window,
+) -> Option<f64> {
+    project_param(ps, p, start_uv, win).map(|(_, distance)| distance)
 }
 
 /// Builds the thin closed hairpin from a window corner to a far point on
@@ -2788,6 +3125,51 @@ fn tangent_split_ranges(line_m: &[f64], line_len: usize, split: bool) -> Vec<(us
         .windows(2)
         .filter_map(|pair| (pair[1] > pair[0]).then_some((pair[0], pair[1])))
         .collect()
+}
+
+/// Drops walked lines whose sampled points are all covered by another
+/// walked line: duplicate walks over the same geometric branch.
+fn drop_covered_lines(lines: &mut Vec<Vec<Point3<f64>>>, ends: &mut Vec<(bool, bool)>, cover: f64) {
+    if lines.len() < 2 {
+        return;
+    }
+    let indices: Vec<LineIndex> = lines.iter().map(|line| LineIndex::build(line)).collect();
+    let mut drop: Vec<usize> = Vec::new();
+    for k in 0..lines.len() {
+        if drop.contains(&k) {
+            continue;
+        }
+        let line_k = &lines[k];
+        if line_k.len() < 4 {
+            continue;
+        }
+        let stride = (line_k.len() / 128).max(1);
+        let mut checked = 0usize;
+        let mut covered = 0usize;
+        for (i, p) in line_k.iter().enumerate() {
+            if i % stride != 0 && i + 1 != line_k.len() {
+                continue;
+            }
+            checked += 1;
+            let seen = lines
+                .iter()
+                .zip(indices.iter())
+                .enumerate()
+                .any(|(j, (other, index))| {
+                    j != k && !drop.contains(&j) && index.near(other, *p, cover)
+                });
+            if seen {
+                covered += 1;
+            }
+        }
+        if checked > 0 && covered == checked {
+            drop.push(k);
+        }
+    }
+    for k in drop.into_iter().rev() {
+        lines.remove(k);
+        ends.remove(k);
+    }
 }
 
 fn stitch(lines: &mut Vec<Vec<Point3<f64>>>, ends: &mut Vec<(bool, bool)>, floor: f64) {
@@ -3244,6 +3626,34 @@ fn tangency_jacobian(joint: &Joint, x: &[f64; 4]) -> Option<([[f64; 4]; 6], [f64
         }
     }
     Some((jac, r))
+}
+
+/// An isolated tangent touch of the two parametric carriers: a seed where
+/// the normals are parallel and the exact tangency solve converges to a
+/// point on both carriers (not a common-zone curve to walk).
+fn isolated_pair_touch(joint: &Joint<'_>, seed: &[f64; 4], tol: f64) -> Option<Point3<f64>> {
+    let (_, _, d) = joint.eval(seed)?;
+    let n1 = d[0].cross(&d[1]);
+    let n2 = d[2].cross(&d[3]);
+    let denom = n1.norm() * n2.norm();
+    if denom <= 1.0e-300 {
+        return None;
+    }
+    if n1.cross(&n2).norm() / denom >= 1.0e-5 {
+        return None;
+    }
+    let tx = refine_tangency(joint, seed)?;
+    let (pa, pb, d2) = joint.eval(&tx)?;
+    if (pa - pb).norm() > tol * 1.0e-3 {
+        return None;
+    }
+    let m1 = d2[0].cross(&d2[1]);
+    let m2 = d2[2].cross(&d2[3]);
+    let mden = m1.norm() * m2.norm();
+    if mden <= 1.0e-300 || m1.cross(&m2).norm() / mden >= TANGENT_SIN {
+        return None;
+    }
+    Some(pa)
 }
 
 /// The 4D tangent direction of a tangent contact curve: the null vector of
@@ -5270,6 +5680,19 @@ fn march_param_pair_impl(
         }
     }
     stitch(&mut lines, &mut ends, extent * 5.0e-4);
+    if lines.is_empty() {
+        let mut points: Vec<Point3<f64>> = Vec::new();
+        for seed in &seeds {
+            if let Some(point) = isolated_pair_touch(&joint, seed, tol)
+                && points.iter().all(|q| (q - point).norm() > extent * 1.0e-6)
+            {
+                points.push(point);
+            }
+        }
+        if !points.is_empty() {
+            return Ok(SurfacePairResult::Points(points));
+        }
+    }
     Ok(finish(lines))
 }
 

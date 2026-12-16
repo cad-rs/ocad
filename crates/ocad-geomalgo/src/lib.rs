@@ -20,7 +20,9 @@ pub use gcc_ana::circ_2d_3_tan::{
     circle_line_line, circle_line_point, circle_point_point, line_point_point, three_circles,
     three_lines, three_points, two_circles_line, two_circles_point, two_lines_point,
 };
-pub use param_surface::{ParamSurface, march_imp_param, march_param_pair, march_param_pair_from};
+pub use param_surface::{
+    ParamSurface, march_imp_param, march_imp_param_in, march_param_pair, march_param_pair_from,
+};
 pub use surface_surface::{
     IntersectError, SectionCurve, SurfacePairResult, cylinder_cylinder_ellipse_nodes,
     implicit_value_gradient, intersect_analytic, intersect_analytic_in,

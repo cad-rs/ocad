@@ -23,7 +23,7 @@ use ocad_geom::{
 };
 use ocad_geomalgo::{
     IntersectError, ParamSurface, SectionCurve, SurfacePairResult, intersect_analytic_in,
-    march_imp_param, march_param_pair,
+    march_imp_param_in, march_param_pair,
 };
 use ocad_math::Tolerances;
 use serde::{Deserialize, Serialize};
@@ -1112,7 +1112,7 @@ fn eval_case(path: &Path, tol: f64) -> Result<RawOutput, String> {
             intersect_analytic_in(aa, bb, &tolerances, a.domain.window(), b.domain.window())
         }
         (Some(aa), None) => match b.param() {
-            Some(pb) => march_imp_param(aa, &pb, &tolerances),
+            Some(pb) => march_imp_param_in(aa, &pb, &tolerances, a.domain.window()),
             None => {
                 return Ok(RawOutput::deferred(
                     &case.id,
@@ -1122,7 +1122,7 @@ fn eval_case(path: &Path, tol: f64) -> Result<RawOutput, String> {
             }
         },
         (None, Some(bb)) => match a.param() {
-            Some(pa) => march_imp_param(bb, &pa, &tolerances),
+            Some(pa) => march_imp_param_in(bb, &pa, &tolerances, b.domain.window()),
             None => {
                 return Ok(RawOutput::deferred(
                     &case.id,

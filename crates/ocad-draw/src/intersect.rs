@@ -419,15 +419,13 @@ pub fn pair_result_with_start(
             }
         }
         (Some(x), None) => match swept_port(b) {
-            Some(port) => {
-                ocad_geomalgo::march_imp_param(&x, &port, &tolerances).map_err(|e| e.to_string())
-            }
+            Some(port) => ocad_geomalgo::march_imp_param_in(&x, &port, &tolerances, a.window)
+                .map_err(|e| e.to_string()),
             None => Err("no intersection engine for this pair".to_string()),
         },
         (None, Some(y)) => match swept_port(a) {
-            Some(port) => {
-                ocad_geomalgo::march_imp_param(&y, &port, &tolerances).map_err(|e| e.to_string())
-            }
+            Some(port) => ocad_geomalgo::march_imp_param_in(&y, &port, &tolerances, b.window)
+                .map_err(|e| e.to_string()),
             None => Err("no intersection engine for this pair".to_string()),
         },
         (None, None) => match (swept_port(a), swept_port(b)) {

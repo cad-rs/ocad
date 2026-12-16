@@ -664,3 +664,36 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 - 剩余: c7_sunk_cyl 缺支, c7_tiny_loop 微环 (feature_size 步控),
   isolated-missing 解析/march 切触点, c8n/c7_angle 剩余重复去重,
   c6n NURBS 包含区域。
+
+### 2026-12-17 W-1.2f (I49 余下小片: 近切双支/微环/孤立点/去重/隐含窗区域边界)
+
+- 命令: `cargo xtask ssi-corpus run --jobs 4 --timeout 120`; `score --tol
+  1e-6 --jobs 8 --report temp/corpus/ssi/reports/i49d_final.json`。
+- 结果: run **117 ok / 2 deferred / 0 crash**; 评分 **PASS=104,
+  INCOMPLETE=12, WRONG TOPOLOGY=1, DEFERRED=2** (i49 首件:
+  87/19/11/0/2; 本片 INACCURATE 归零, +17 PASS)。
+- 修复:
+  1. `plane_cylinder` 近切双支: `h² = r²−dist² > 1e-14 r²` 保留两母线
+     (容差不再塌缩实根) → c7_sunk_cyl ×4 PASS。
+  2. 隐式×参数微环步控: 局部 UV 曲率半径封顶步长 + 小特征严格 Newton
+     校正 + 闭合落点收紧 → c7_tiny_loop_parab ×4 PASS。
+  3. 孤立切触点: 解析 sphere×torus 离轴子午圆切点 Points; 隐式/参数
+     march 无曲线时的定号 Hessian 临界点 / 切触 Newton 点 Points →
+     c3_sphere_torus_outer, c3n_four_points, c3n_parab_apex,
+     c3n_parab_parab_apex, y23_t6_ex4_tangential_point PASS。
+  4. 重复与缝边: 闭合载体同几何窗边去重 (记录 found); stitch 后
+     `drop_covered_lines`; 边界采样 65→257 提升圆弧精度 →
+     c8n_cylN_seam_line, c8n_torusN_equator_seam PASS,
+     c2n_quartic_circle 重复线消除。
+  5. 隐含窗区域边界: `march_imp_param_in` + `implicit_window_border_curves`
+     (解析隐式面窗边投影到参数补片, 严格内点/二分端点; 满周期缝跳过),
+     runner/draw/surface_surface 透传窗 → c6n_plane_vs_nurbsplane,
+     c6n_cyl_vs_nurbscyl PASS; c6n_sphere_vs_nurbssphere 保持 PASS。
+  6. 精度稳定: c7_tiny_loop_parab ×4 含 1e-7; y23_t3_ex3
+     保持 PASS — 小特征严格 Newton 校正在种子时刻判定 (不在中途
+     切区临时开启, 避免近切奇异点附近改变分支行走)。
+- 回归: intss 91/29/91 (失败集与 I48 逐案一致), geometry 232/0/0, bool
+  12/12, pin 全通过, ocad-geomalgo 93。
+- 剩余: y23 族孤立点/曲线残缺 (fig1b/fig1g/fig1c/fig1d/t2_ex3/t2_ex5/
+  t2_ex6/t3_ex1/t3_ex4/t6_ex2/t6_ex6), c4n_cusp, c7_tiny_loop_sphere_1e-7,
+  c5_cyl_quilt_seam 与 c7_offset_spheres_1e-7 DEFERRED。

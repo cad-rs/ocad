@@ -1382,6 +1382,23 @@ fn sphere_torus(sp: &Sphere, tor: &ocad_geom::Torus, t: &Tolerances) -> Option<S
                 circle,
             )]));
         }
+        // Off-axis external/internal tangency: the sphere's and the tube's
+        // meridian circles touch at one point of the radial plane through
+        // the sphere centre (the reference's tangent-point output).
+        let meridian = (s, h, sp.radius());
+        let tube = (tor.major_radius(), 0.0, tor.minor_radius());
+        let d = (tube.0 - meridian.0).hypot(tube.1 - meridian.1);
+        let touch_tol = slack.max(t.linear);
+        let external = (d - (tube.2 + meridian.2)).abs() <= touch_tol;
+        let internal = (d - (tube.2 - meridian.2).abs()).abs() <= touch_tol;
+        if (external || internal)
+            && let Some(crossings) = meridian_crossings(meridian, tube, scale, t.linear)
+            && crossings.len() == 1
+        {
+            let (rho, z) = crossings[0];
+            let point = tor.center() + (radial / s) * rho + axis * z;
+            return Some(SurfacePairResult::Points(vec![point]));
+        }
         return None;
     }
     let crossings = meridian_crossings(
@@ -1818,11 +1835,11 @@ fn march_pair_win(
     // (the other carrier's implicit form is the level function).
     if let AnalyticSurface::Plane(_) = a {
         let port = AnalyticPort::windowed(a, win_a);
-        return crate::param_surface::march_imp_param(b, &port, t);
+        return crate::param_surface::march_imp_param_in(b, &port, t, win_b);
     }
     if let AnalyticSurface::Plane(_) = b {
         let port = AnalyticPort::windowed(b, win_b);
-        return crate::param_surface::march_imp_param(a, &port, t);
+        return crate::param_surface::march_imp_param_in(a, &port, t, win_a);
     }
     let both_cylinders = matches!(
         (a, b),
@@ -2166,22 +2183,16 @@ fn plane_cylinder(
         // foot of the perpendicular from the axis anchor to the plane is
         // omega = anchor - dist * n; rulings run from omega +/- h * axey
         // with h^2 = r^2 - dist^2 and axey = axis x n (in-plane,
-        // perpendicular to the axis). Tangent when |dist| ~= r.
+        // perpendicular to the axis). A strictly positive h^2 keeps the
+        // two rulings even when their separation falls under the linear
+        // tolerance (the squared gap has a double-precision floor).
         let dist = (cy.origin() - pl.origin()).dot(&n);
         let r = cy.radius();
-        if (dist.abs() - r).abs() <= t.linear {
-            // The shared ruling (the reference's tgline): the contact
-            // line runs along the axis through the foot point.
+        let h2 = r * r - dist * dist;
+        let near_tangent = (dist.abs() - r).abs() <= t.linear;
+        if h2 > 1.0e-14 * r * r || (!near_tangent && h2 > 0.0) {
             let omega = cy.origin() - dist * n;
-            match Line3::try_new(omega, cy.axis()) {
-                Ok(line) => Ok(SurfacePairResult::Tangent(vec![SectionCurve::Line(line)])),
-                Err(_) => Ok(SurfacePairResult::Empty),
-            }
-        } else if dist.abs() > r + t.linear {
-            Ok(SurfacePairResult::Empty)
-        } else {
-            let omega = cy.origin() - dist * n;
-            let h = (r * r - dist * dist).sqrt();
+            let h = h2.sqrt();
             let axey = cy.axis().cross(&n).normalize();
             let mut curves = Vec::new();
             for signed in [-h, h] {
@@ -2191,6 +2202,16 @@ fn plane_cylinder(
                 }
             }
             Ok(SurfacePairResult::Curves(curves))
+        } else if near_tangent {
+            // The shared ruling (the reference's tgline): the contact
+            // line runs along the axis through the foot point.
+            let omega = cy.origin() - dist * n;
+            match Line3::try_new(omega, cy.axis()) {
+                Ok(line) => Ok(SurfacePairResult::Tangent(vec![SectionCurve::Line(line)])),
+                Err(_) => Ok(SurfacePairResult::Empty),
+            }
+        } else {
+            Ok(SurfacePairResult::Empty)
         }
     } else {
         // Oblique plane: the section ellipse, exactly. The axis meets the
