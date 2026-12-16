@@ -55,7 +55,9 @@ pub use cancel::CancelToken;
 pub use edge_sampler::EdgeSampler;
 pub use lod::{LodSelector, TessellationPlan};
 pub use prepared::{FaceTaskOutput, PreparedTessellation, sample_edge_parameters};
-pub use silhouette::{SilhouetteCurve, SilhouetteParams, SilhouetteView, silhouette_lines};
+pub use silhouette::{
+    PreparedSilhouette, SilhouetteCurve, SilhouetteParams, SilhouetteView, silhouette_lines,
+};
 
 /// Tessellation limits.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -4935,5 +4937,50 @@ mod tests {
                 assert!((len - 1.0).abs() < 1e-9, "normal not unit: {corner:?}");
             }
         }
+    }
+
+    #[test]
+    fn prepared_silhouette_face_work_items_match_the_serial_curves() {
+        let mut b = BodyBuilder::new();
+        add_cylinder_side_face(&mut b, Point3::new(-3.0, 0.0, 0.0), 2.0, 3.0);
+        add_cylinder_side_face(&mut b, Point3::new(3.0, 0.0, 0.0), 1.5, 2.0);
+        let body = b.build();
+        let view = SilhouetteView::Parallel([1.0, 0.0, 0.0]);
+        let params = SilhouetteParams::new(0.05, 32);
+        let cancel = CancelToken::new();
+        let serial = silhouette_lines(&body, &view, &params, &cancel).unwrap();
+        assert!(!serial.is_empty(), "no silhouette curves");
+        let prepared = PreparedSilhouette::prepare(&body, &view, &params, &cancel).unwrap();
+        assert_eq!(prepared.face_count(), 2);
+        assert!(matches!(
+            prepared.silhouette_face(prepared.face_count(), &cancel),
+            Err(TessError::Missing)
+        ));
+        let outputs: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..prepared.face_count())
+                .map(|face| {
+                    let prepared = &prepared;
+                    let cancel = &cancel;
+                    scope.spawn(move || prepared.silhouette_face(face, cancel).unwrap())
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        let parallel = prepared.finish(outputs).unwrap();
+        assert_eq!(parallel, serial);
+        let prepared = PreparedSilhouette::prepare(&body, &view, &params, &cancel).unwrap();
+        assert!(matches!(
+            prepared.finish(Vec::new()),
+            Err(TessError::InvalidTaskOutputs)
+        ));
+        let prepared = PreparedSilhouette::prepare(&body, &view, &params, &cancel).unwrap();
+        cancel.cancel();
+        assert!(matches!(
+            prepared.silhouette_face(0, &cancel),
+            Err(TessError::Canceled)
+        ));
     }
 }

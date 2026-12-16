@@ -14,10 +14,11 @@ use std::collections::BTreeMap;
 
 use nalgebra::{Point3, Vector2, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
+use ocad_geom::{Circle3, Ellipse3};
 use ocad_topo::FaceId;
 
 use crate::cancel::CancelToken;
-use crate::face::{self, FacePoints, FaceRegion};
+use crate::face::{self, FacePoints, FaceRegion, UvCache};
 use crate::mapping::SurfaceEval;
 use crate::{Sampling, TessError, TessellationParams};
 use ocad_math::deterministic;
@@ -144,47 +145,90 @@ fn parse_view(view: &SilhouetteView) -> Result<View, TessError> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct UvCurve {
     uv: Vec<Vector2<f64>>,
     closed: bool,
 }
 
-/// Extracts view-dependent silhouette curves from every face of `body`.
+/// A silhouette computation prepared through shared edge sampling and
+/// boundary uncrossing, ready for independent per-face work items.
 ///
-/// The returned curves are ordered by face and within each face by curve
-/// discovery order, which is deterministic.
-pub fn silhouette_lines(
-    body: &Body,
-    view: &SilhouetteView,
-    params: &SilhouetteParams,
-    cancel: &CancelToken,
-) -> Result<Vec<SilhouetteCurve>, TessError> {
-    if !params.tolerance.is_finite() || params.tolerance <= 0.0 {
-        return Err(TessError::InvalidParameter("silhouette tolerance"));
-    }
-    if params.grid < 2 {
-        return Err(TessError::InvalidParameter("silhouette grid"));
-    }
-    let parsed_view = parse_view(view)?;
-    cancel.check()?;
-    let boundary_params = TessellationParams::new(params.tolerance, 0.5);
-    let mut sampling = Sampling::new(body, &boundary_params, cancel)?;
-    crate::uncross::refine_shared_samples(body, &mut sampling, cancel)?;
-    crate::drop_unresolved_samples(body, &mut sampling, &boundary_params, cancel)?;
-    let face_count = body.topo().len_faces();
-    let caches = sampling.uv_cache.split_by_face(face_count);
-    let mut out = Vec::new();
-    for fi in 0..face_count {
+/// The kernel itself does not spawn threads. Callers may run
+/// [`PreparedSilhouette::silhouette_face`] for the face indices in any order
+/// on any executor (for example `std::thread::scope` or rayon), then call
+/// [`PreparedSilhouette::finish`] with the outputs in face order. Output is
+/// deterministic and identical to the serial path.
+pub struct PreparedSilhouette<'a> {
+    body: &'a Body,
+    view: View,
+    params: SilhouetteParams,
+    sampling: Sampling,
+    face_caches: Vec<UvCache>,
+}
+
+impl<'a> PreparedSilhouette<'a> {
+    /// Samples every edge, uncrosses shared boundary chords, and prepares
+    /// the per-face silhouette work items.
+    pub fn prepare(
+        body: &'a Body,
+        view: &SilhouetteView,
+        params: &SilhouetteParams,
+        cancel: &CancelToken,
+    ) -> Result<Self, TessError> {
+        if !params.tolerance.is_finite() || params.tolerance <= 0.0 {
+            return Err(TessError::InvalidParameter("silhouette tolerance"));
+        }
+        if params.grid < 2 {
+            return Err(TessError::InvalidParameter("silhouette grid"));
+        }
+        let parsed_view = parse_view(view)?;
         cancel.check()?;
-        let face = FaceId(fi as u32);
-        let geometry = body.face(face).map_err(|_| TessError::Missing)?;
-        let mut points = FacePoints::new(&sampling.pool.points);
-        let mut cache = caches.get(fi).cloned().unwrap_or_default();
-        let region = match face::build_face_domain(
+        let boundary_params = TessellationParams::new(params.tolerance, 0.5);
+        let mut sampling = Sampling::new(body, &boundary_params, cancel)?;
+        crate::uncross::refine_shared_samples(body, &mut sampling, cancel)?;
+        crate::drop_unresolved_samples(body, &mut sampling, &boundary_params, cancel)?;
+        let face_count = body.topo().len_faces();
+        let face_caches = sampling.uv_cache.split_by_face(face_count);
+        Ok(Self {
             body,
+            view: parsed_view,
+            params: *params,
+            sampling,
+            face_caches,
+        })
+    }
+
+    /// Number of face work items; indices run `0..face_count()`.
+    pub fn face_count(&self) -> usize {
+        self.face_caches.len()
+    }
+
+    /// Runs one face's silhouette work item against the frozen shared
+    /// samples. Faces whose trimmed domain cannot be built return no curves;
+    /// cancellation returns [`TessError::Canceled`].
+    pub fn silhouette_face(
+        &self,
+        face_index: usize,
+        cancel: &CancelToken,
+    ) -> Result<Vec<SilhouetteCurve>, TessError> {
+        if face_index >= self.face_caches.len() {
+            return Err(TessError::Missing);
+        }
+        cancel.check()?;
+        let face = FaceId(face_index as u32);
+        let geometry = self.body.face(face).map_err(|_| TessError::Missing)?;
+        let boundary_params = TessellationParams::new(self.params.tolerance, 0.5);
+        let mut points = FacePoints::new(&self.sampling.pool.points);
+        let mut cache = self
+            .face_caches
+            .get(face_index)
+            .cloned()
+            .unwrap_or_default();
+        let region = match face::build_face_domain(
+            self.body,
             face,
-            &sampling.samples,
+            &self.sampling.samples,
             &mut points,
             &boundary_params,
             &mut cache,
@@ -192,10 +236,10 @@ pub fn silhouette_lines(
         ) {
             Ok(region) => region,
             Err(TessError::Canceled) => return Err(TessError::Canceled),
-            Err(_) => continue,
+            Err(_) => return Ok(Vec::new()),
         };
         if region.loops.is_empty() {
-            continue;
+            return Ok(Vec::new());
         }
         let transposed = region.transposed;
         let eval = if transposed {
@@ -208,11 +252,12 @@ pub fn silhouette_lines(
             &eval,
             &region,
             transposed,
-            &parsed_view,
-            params,
+            &self.view,
+            &self.params,
             cancel,
         )?;
         let curves = merge_seam_curves(&eval, &region, curves, cancel)?;
+        let mut out = Vec::new();
         for curve in curves {
             cancel.check()?;
             let mut curve_points = Vec::with_capacity(curve.uv.len());
@@ -242,8 +287,60 @@ pub fn silhouette_lines(
                 closed: curve.closed,
             });
         }
+        Ok(out)
     }
-    Ok(out)
+
+    /// Assembles the body's silhouette curves from per-face outputs in
+    /// topology face order. The vector must have one entry per face, in face
+    /// order.
+    pub fn finish(
+        self,
+        outputs: Vec<Vec<SilhouetteCurve>>,
+    ) -> Result<Vec<SilhouetteCurve>, TessError> {
+        self.finish_cancellable(outputs, &CancelToken::never())
+    }
+
+    /// Cancellable form of [`PreparedSilhouette::finish`].
+    pub fn finish_cancellable(
+        self,
+        outputs: Vec<Vec<SilhouetteCurve>>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<SilhouetteCurve>, TessError> {
+        if outputs.len() != self.face_caches.len() {
+            return Err(TessError::InvalidTaskOutputs);
+        }
+        let mut out = Vec::new();
+        for (index, curves) in outputs.into_iter().enumerate() {
+            cancel.check()?;
+            let face = FaceId(index as u32);
+            for curve in curves {
+                if curve.face != face {
+                    return Err(TessError::InvalidTaskOutputs);
+                }
+                out.push(curve);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Extracts view-dependent silhouette curves from every face of `body`.
+///
+/// The returned curves are ordered by face and within each face by curve
+/// discovery order, which is deterministic.
+pub fn silhouette_lines(
+    body: &Body,
+    view: &SilhouetteView,
+    params: &SilhouetteParams,
+    cancel: &CancelToken,
+) -> Result<Vec<SilhouetteCurve>, TessError> {
+    let prepared = PreparedSilhouette::prepare(body, view, params, cancel)?;
+    let mut outputs = Vec::with_capacity(prepared.face_count());
+    for face_index in 0..prepared.face_count() {
+        cancel.check()?;
+        outputs.push(prepared.silhouette_face(face_index, cancel)?);
+    }
+    prepared.finish_cancellable(outputs, cancel)
 }
 
 enum Special {
@@ -285,14 +382,26 @@ fn face_silhouettes(
                 };
             }
             Surface::Sphere(sphere) => {
-                if let Some(curves) = sphere_silhouette(eval, region, sphere, view, params, cancel)?
-                {
-                    return Ok(curves);
-                }
+                let curves = sphere_silhouette(
+                    eval,
+                    region,
+                    sphere.center(),
+                    sphere.radius(),
+                    view,
+                    params,
+                    cancel,
+                )?;
+                return Ok(curves);
             }
             Surface::Torus(torus) => {
+                let geometry = TorusGeom {
+                    center: torus.center(),
+                    axis: torus.z_dir(),
+                    major: torus.major_radius(),
+                    minor: torus.minor_radius(),
+                };
                 if let Some(curves) =
-                    torus_axis_silhouette(eval, region, torus, view, params, cancel)?
+                    torus_silhouette(eval, region, &geometry, view, params, cancel)?
                 {
                     return Ok(curves);
                 }
@@ -305,21 +414,58 @@ fn face_silhouettes(
                         Vec::new()
                     });
                 }
-                Curve3::Circle(circle) if circle.normal().dot(&ext.dir).abs() >= 1.0 - 1e-9 => {
+                Curve3::Circle(circle) => {
+                    if let Some(curves) =
+                        extrusion_conic_generators(eval, region, ext, circle.into(), view, cancel)?
+                    {
+                        return Ok(curves);
+                    }
+                }
+                Curve3::Ellipse(ellipse) => {
+                    if let Some(curves) =
+                        extrusion_conic_generators(eval, region, ext, ellipse.into(), view, cancel)?
+                    {
+                        return Ok(curves);
+                    }
+                }
+                _ => {}
+            },
+            Surface::Revolution(rev) => {
+                if revolution_line_is_quadric(rev) {
                     return match generators(eval, region, view, cancel)? {
                         Special::None => Ok(Vec::new()),
                         Special::Whole => Ok(region_boundary_curves(region)),
                         Special::Curves(curves) => Ok(curves),
                     };
                 }
-                _ => {}
-            },
-            Surface::Revolution(rev) if revolution_line_is_quadric(rev) => {
-                return match generators(eval, region, view, cancel)? {
-                    Special::None => Ok(Vec::new()),
-                    Special::Whole => Ok(region_boundary_curves(region)),
-                    Special::Curves(curves) => Ok(curves),
-                };
+                match &rev.basis {
+                    Curve3::Circle(circle) => {
+                        if let Some(shape) = revolution_circle_analytic(rev, circle) {
+                            match shape {
+                                RevolutionAnalytic::Sphere { center, radius } => {
+                                    return sphere_silhouette(
+                                        eval, region, center, radius, view, params, cancel,
+                                    );
+                                }
+                                RevolutionAnalytic::Torus(torus) => {
+                                    if let Some(curves) = torus_silhouette(
+                                        eval, region, &torus, view, params, cancel,
+                                    )? {
+                                        return Ok(curves);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Curve3::Ellipse(ellipse) => {
+                        if let Some(spheroid) = revolution_ellipse_analytic(rev, ellipse) {
+                            return spheroid_silhouette(
+                                eval, region, &spheroid, view, params, cancel,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -577,6 +723,30 @@ fn sample_uv_circle(
     cancel: &CancelToken,
 ) -> Result<Vec<Vector2<f64>>, TessError> {
     let n = circle_sample_count(radius, TAU, tolerance);
+    sample_uv_closed(
+        eval,
+        region,
+        n,
+        |t| center + (x * deterministic::cos(t) + y * deterministic::sin(t)) * radius,
+        cancel,
+    )
+}
+
+/// Samples a closed 3D curve at `sample_count` equal parameter steps and
+/// returns its continuous parameter-plane image: projections are seeded with
+/// the previous point, periodic axes unwrapped, and the chain shifted into
+/// the face region's window.
+fn sample_uv_closed<F>(
+    eval: &SurfaceEval<'_>,
+    region: &FaceRegion,
+    sample_count: usize,
+    point_at: F,
+    cancel: &CancelToken,
+) -> Result<Vec<Vector2<f64>>, TessError>
+where
+    F: Fn(f64) -> Point3<f64>,
+{
+    let n = sample_count.max(1);
     let (u_period, v_period) = eval.periods();
     let mut uvs = Vec::with_capacity(n + 1);
     let mut prev: Option<Vector2<f64>> = None;
@@ -585,7 +755,7 @@ fn sample_uv_circle(
             cancel.check()?;
         }
         let t = TAU * k as f64 / n as f64;
-        let p = center + (x * deterministic::cos(t) + y * deterministic::sin(t)) * radius;
+        let p = point_at(t);
         let (u, v) = eval.project(p, prev.map(|q| (q.x, q.y)))?;
         let uv = if let Some(q) = prev {
             let mut uu = u;
@@ -644,92 +814,562 @@ fn align_uv_chain(uvs: &mut [Vector2<f64>], eval: &SurfaceEval<'_>, region: &Fac
 fn sphere_silhouette(
     eval: &SurfaceEval<'_>,
     region: &FaceRegion,
-    sphere: &ocad_geom::Sphere,
+    center: Point3<f64>,
+    radius: f64,
     view: &View,
     params: &SilhouetteParams,
     cancel: &CancelToken,
-) -> Result<Option<Vec<UvCurve>>, TessError> {
-    let radius = sphere.radius();
-    let (center, circle_radius, x, y) = match view {
+) -> Result<Vec<UvCurve>, TessError> {
+    let (circle_center, circle_radius, x, y) = match view {
         View::Parallel(d) => {
             let x = perpendicular(*d);
             let y = d.cross(&x);
-            (sphere.center(), radius, x, y)
+            (center, radius, x, y)
         }
         View::Perspective(eye) => {
-            let w = *eye - sphere.center();
+            let w = *eye - center;
             let dist = w.norm();
             if dist <= radius * (1.0 + 1e-12) {
-                return Ok(Some(Vec::new()));
+                return Ok(Vec::new());
             }
             let wn = w / dist;
             let x = perpendicular(wn);
             let y = wn.cross(&x);
-            let center = sphere.center() + wn * (radius * radius / dist);
-            let circle_radius = radius * (dist * dist - radius * radius).sqrt() / dist;
-            (center, circle_radius, x, y)
+            let c = Point3::from(center.coords + wn * (radius * radius / dist));
+            let r = radius * (dist * dist - radius * radius).sqrt() / dist;
+            (c, r, x, y)
         }
     };
-    let uv = sample_uv_circle(
+    if !circle_radius.is_finite() || circle_radius <= 1e-12 {
+        return Ok(Vec::new());
+    }
+    circle_contour(
         eval,
-        center,
+        region,
+        circle_center,
         x,
         y,
         circle_radius,
-        region,
         params.tolerance,
         cancel,
-    )?;
-    let curves = clip_uv_chain(region, &uv, true, cancel)?;
-    Ok(Some(curves))
+    )
 }
 
-fn shifted_in_range(value: f64, lo: f64, hi: f64, period: f64) -> Option<f64> {
-    let k = ((lo - value) / period).ceil();
-    let shifted = value + k * period;
-    (shifted <= hi + 1e-9).then_some(shifted)
-}
-
-fn torus_axis_silhouette(
-    _eval: &SurfaceEval<'_>,
+#[allow(clippy::too_many_arguments)]
+fn circle_contour(
+    eval: &SurfaceEval<'_>,
     region: &FaceRegion,
-    torus: &ocad_geom::Torus,
+    center: Point3<f64>,
+    x: Vector3<f64>,
+    y: Vector3<f64>,
+    radius: f64,
+    tolerance: f64,
+    cancel: &CancelToken,
+) -> Result<Vec<UvCurve>, TessError> {
+    let uv = sample_uv_circle(eval, center, x, y, radius, region, tolerance, cancel)?;
+    clip_uv_chain(region, &uv, true, cancel)
+}
+
+struct TorusGeom {
+    center: Point3<f64>,
+    axis: Vector3<f64>,
+    major: f64,
+    minor: f64,
+}
+
+fn torus_frame(axis: Vector3<f64>) -> (Vector3<f64>, Vector3<f64>) {
+    let x = perpendicular(axis);
+    let y = axis.cross(&x).normalize();
+    (x, y)
+}
+
+/// Exact contours of a torus for views aligned with its axis: along the
+/// axis the two equators, square to it the two latitude circles and two
+/// meridians, and from an eye on the axis the circles where
+/// `major cos v - h sin v + minor = 0`. Any other direction is left to the
+/// tracer.
+fn torus_silhouette(
+    eval: &SurfaceEval<'_>,
+    region: &FaceRegion,
+    torus: &TorusGeom,
     view: &View,
     params: &SilhouetteParams,
     cancel: &CancelToken,
 ) -> Result<Option<Vec<UvCurve>>, TessError> {
-    let View::Parallel(d) = view else {
-        return Ok(None);
-    };
-    if d.dot(&torus.z_dir()).abs() < 1.0 - ANGULAR_EPS {
+    if !torus.minor.is_finite() || torus.minor <= 0.0 || !torus.major.is_finite() {
         return Ok(None);
     }
+    let tolerance = params.tolerance;
+    match view {
+        View::Parallel(d) => {
+            let axial = d.dot(&torus.axis).abs();
+            let mut out = Vec::new();
+            if axial >= 1.0 - ANGULAR_EPS {
+                let (x, y) = torus_frame(torus.axis);
+                for radius in [torus.major + torus.minor, (torus.major - torus.minor).abs()] {
+                    if radius > 1e-12 {
+                        out.extend(circle_contour(
+                            eval,
+                            region,
+                            torus.center,
+                            x,
+                            y,
+                            radius,
+                            tolerance,
+                            cancel,
+                        )?);
+                    }
+                }
+                Ok(Some(out))
+            } else if axial <= ANGULAR_EPS {
+                let radial = torus.axis.cross(d);
+                let norm = radial.norm();
+                if norm <= 1e-12 {
+                    return Ok(None);
+                }
+                let radial = radial / norm;
+                let (x, y) = torus_frame(torus.axis);
+                for sign in [1.0, -1.0] {
+                    let cap_center = torus.center + torus.axis * (sign * torus.minor);
+                    if torus.major > 1e-12 {
+                        out.extend(circle_contour(
+                            eval,
+                            region,
+                            cap_center,
+                            x,
+                            y,
+                            torus.major,
+                            tolerance,
+                            cancel,
+                        )?);
+                    }
+                    let meridian_center = torus.center + radial * (sign * torus.major);
+                    out.extend(circle_contour(
+                        eval,
+                        region,
+                        meridian_center,
+                        radial,
+                        torus.axis,
+                        torus.minor,
+                        tolerance,
+                        cancel,
+                    )?);
+                }
+                Ok(Some(out))
+            } else {
+                Ok(None)
+            }
+        }
+        View::Perspective(eye) => {
+            let w = *eye - torus.center;
+            let h = w.dot(&torus.axis);
+            let radial = w - torus.axis * h;
+            if radial.norm() > 1e-9 * (1.0 + w.norm()) {
+                return Ok(None);
+            }
+            let amplitude = torus.major.hypot(h);
+            if amplitude <= 1e-14 {
+                return Ok(Some(Vec::new()));
+            }
+            let ratio = -torus.minor / amplitude;
+            if ratio.abs() > 1.0 + 1e-12 {
+                return Ok(Some(Vec::new()));
+            }
+            let phi = deterministic::atan2(-h, torus.major);
+            let alpha = deterministic::acos(ratio.clamp(-1.0, 1.0));
+            let mut roots = vec![phi + alpha];
+            if alpha > ANGULAR_EPS && PI - alpha > ANGULAR_EPS {
+                roots.push(phi - alpha);
+            }
+            let (x, y) = torus_frame(torus.axis);
+            let mut out = Vec::new();
+            for v in roots {
+                let ring = torus.major + torus.minor * deterministic::cos(v);
+                let radius = ring.abs();
+                if radius <= 1e-12 {
+                    continue;
+                }
+                let center = torus.center + torus.axis * (torus.minor * deterministic::sin(v));
+                out.extend(circle_contour(
+                    eval, region, center, x, y, radius, tolerance, cancel,
+                )?);
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+enum RevolutionAnalytic {
+    Sphere { center: Point3<f64>, radius: f64 },
+    Torus(TorusGeom),
+}
+
+fn axis_in_plane(
+    origin: Point3<f64>,
+    axis: Vector3<f64>,
+    center: Point3<f64>,
+    normal: Vector3<f64>,
+) -> bool {
+    let w = center - origin;
+    normal.dot(&axis).abs() <= ANGULAR_EPS && normal.dot(&w).abs() <= ANGULAR_EPS * (1.0 + w.norm())
+}
+
+/// A circle profile whose plane holds the revolution axis sweeps a torus
+/// (or a sphere when its centre sits on the axis).
+fn revolution_circle_analytic(
+    rev: &ocad_brep::RevolutionSurface,
+    circle: &Circle3,
+) -> Option<RevolutionAnalytic> {
+    let center = circle.center();
+    if !axis_in_plane(rev.origin, rev.dir, center, circle.normal()) {
+        return None;
+    }
+    let w = center - rev.origin;
+    let h = w.dot(&rev.dir);
+    let axis_center = Point3::from(rev.origin.coords + rev.dir * h);
+    let major = (center - axis_center).norm();
+    if major <= 1e-9 * (1.0 + circle.radius() + w.norm()) {
+        Some(RevolutionAnalytic::Sphere {
+            center,
+            radius: circle.radius(),
+        })
+    } else {
+        Some(RevolutionAnalytic::Torus(TorusGeom {
+            center: axis_center,
+            axis: rev.dir,
+            major,
+            minor: circle.radius(),
+        }))
+    }
+}
+
+struct Spheroid {
+    center: Point3<f64>,
+    axis: Vector3<f64>,
+    radial: f64,
+    axial: f64,
+}
+
+/// An ellipse profile whose plane holds the revolution axis, centred on it
+/// and with one principal axis along it sweeps a spheroid.
+fn revolution_ellipse_analytic(
+    rev: &ocad_brep::RevolutionSurface,
+    ellipse: &Ellipse3,
+) -> Option<Spheroid> {
+    let center = ellipse.center();
+    if !axis_in_plane(rev.origin, rev.dir, center, ellipse.normal()) {
+        return None;
+    }
+    let w = center - rev.origin;
+    let h = w.dot(&rev.dir);
+    let axis_center = Point3::from(rev.origin.coords + rev.dir * h);
+    if (center - axis_center).norm() > 1e-9 * (1.0 + w.norm() + ellipse.major_radius()) {
+        return None;
+    }
+    let ax = ellipse.x_dir().dot(&rev.dir).abs();
+    let ay = ellipse.y_dir().dot(&rev.dir).abs();
+    let (radial, axial) = if (ax - 1.0).abs() <= ANGULAR_EPS {
+        (ellipse.minor_radius(), ellipse.major_radius())
+    } else if (ay - 1.0).abs() <= ANGULAR_EPS {
+        (ellipse.major_radius(), ellipse.minor_radius())
+    } else {
+        return None;
+    };
+    if !radial.is_finite() || !axial.is_finite() || radial <= 0.0 || axial <= 0.0 {
+        return None;
+    }
+    Some(Spheroid {
+        center,
+        axis: rev.dir,
+        radial,
+        axial,
+    })
+}
+
+fn spheroid_a(spheroid: &Spheroid, v: Vector3<f64>) -> Vector3<f64> {
+    let along = v.dot(&spheroid.axis);
+    let perp = v - spheroid.axis * along;
+    spheroid.axis * (along / (spheroid.axial * spheroid.axial))
+        + perp / (spheroid.radial * spheroid.radial)
+}
+
+struct SectionEllipse {
+    center: Point3<f64>,
+    u: Vector3<f64>,
+    v: Vector3<f64>,
+}
+
+impl SectionEllipse {
+    fn point(&self, t: f64) -> Point3<f64> {
+        Point3::from(
+            self.center.coords + self.u * deterministic::cos(t) + self.v * deterministic::sin(t),
+        )
+    }
+}
+
+fn section_ellipse(
+    spheroid: &Spheroid,
+    center: Point3<f64>,
+    normal: Vector3<f64>,
+    rhs: f64,
+) -> Option<SectionEllipse> {
+    if normal.norm() <= 1e-300 || !rhs.is_finite() || rhs <= 1e-30 {
+        return None;
+    }
+    let u = perpendicular(normal);
+    let v = normal.cross(&u);
+    let norm = v.norm();
+    if norm <= 1e-12 {
+        return None;
+    }
+    let v = v / norm;
+    let q00 = u.dot(&spheroid_a(spheroid, u));
+    let q01 = u.dot(&spheroid_a(spheroid, v));
+    let q11 = v.dot(&spheroid_a(spheroid, v));
+    if !q00.is_finite() || !q11.is_finite() || q00 <= 0.0 || q11 <= 0.0 {
+        return None;
+    }
+    let l11 = q00.sqrt();
+    let l21 = q01 / l11;
+    let rem = q11 - l21 * l21;
+    if !rem.is_finite() || rem <= 0.0 {
+        return None;
+    }
+    let l22 = rem.sqrt();
+    let scale = rhs.sqrt();
+    let u_coef = u * (scale / l11);
+    let v_coef = v * (scale / l22) - u * (scale * l21 / (l11 * l22));
+    Some(SectionEllipse {
+        center,
+        u: u_coef,
+        v: v_coef,
+    })
+}
+
+/// The spheroid's contour is the plane section of its quadric:
+/// `(A d) . (p - c) = 0` in parallel view and `(A e) . (p - c) = 1` from an
+/// eye point, where `A` is the ellipsoid's inverse-squares matrix.
+fn spheroid_silhouette(
+    eval: &SurfaceEval<'_>,
+    region: &FaceRegion,
+    spheroid: &Spheroid,
+    view: &View,
+    params: &SilhouetteParams,
+    cancel: &CancelToken,
+) -> Result<Vec<UvCurve>, TessError> {
+    let (plane_center, normal, rhs) = match view {
+        View::Parallel(d) => (spheroid.center, spheroid_a(spheroid, *d), 1.0),
+        View::Perspective(eye) => {
+            let w = *eye - spheroid.center;
+            let m = spheroid_a(spheroid, w);
+            let s = w.dot(&m);
+            if !s.is_finite() || s <= 1.0 {
+                return Ok(Vec::new());
+            }
+            let rhs = 1.0 - 1.0 / s;
+            if !rhs.is_finite() || rhs <= 0.0 {
+                return Ok(Vec::new());
+            }
+            let center = Point3::from(spheroid.center.coords + w / s);
+            (center, m, rhs)
+        }
+    };
+    let Some(ellipse) = section_ellipse(spheroid, plane_center, normal, rhs) else {
+        return Ok(Vec::new());
+    };
+    let bound = (ellipse.u.norm_squared() + ellipse.v.norm_squared()).sqrt();
+    if !bound.is_finite() || bound <= 1e-12 {
+        return Ok(Vec::new());
+    }
+    let n = circle_sample_count(bound, TAU, params.tolerance);
+    let uv = sample_uv_closed(eval, region, n, |t| ellipse.point(t), cancel)?;
+    clip_uv_chain(region, &uv, true, cancel)
+}
+
+enum ConicProfile<'a> {
+    Circle(&'a Circle3),
+    Ellipse(&'a Ellipse3),
+}
+
+impl<'a> From<&'a Circle3> for ConicProfile<'a> {
+    fn from(circle: &'a Circle3) -> Self {
+        ConicProfile::Circle(circle)
+    }
+}
+
+impl<'a> From<&'a Ellipse3> for ConicProfile<'a> {
+    fn from(ellipse: &'a Ellipse3) -> Self {
+        ConicProfile::Ellipse(ellipse)
+    }
+}
+
+impl ConicProfile<'_> {
+    fn point(&self, u: f64) -> Point3<f64> {
+        match self {
+            ConicProfile::Circle(circle) => circle.point(u),
+            ConicProfile::Ellipse(ellipse) => ellipse.point(u),
+        }
+    }
+
+    fn derivative(&self, u: f64) -> Vector3<f64> {
+        match self {
+            ConicProfile::Circle(circle) => circle.derivative(u),
+            ConicProfile::Ellipse(ellipse) => ellipse.derivative(u),
+        }
+    }
+
+    fn size(&self) -> f64 {
+        match self {
+            ConicProfile::Circle(circle) => circle.radius(),
+            ConicProfile::Ellipse(ellipse) => ellipse.major_radius().max(ellipse.minor_radius()),
+        }
+    }
+
+    /// Coefficients `(a, b)` of the profile tangent's dot with `w`:
+    /// `b cos u - a sin u`.
+    fn tangent_coefficients(&self, w: &Vector3<f64>) -> (f64, f64) {
+        match self {
+            ConicProfile::Circle(circle) => {
+                let r = circle.radius();
+                (r * circle.x_dir().dot(w), r * circle.y_dir().dot(w))
+            }
+            ConicProfile::Ellipse(ellipse) => (
+                ellipse.major_radius() * ellipse.x_dir().dot(w),
+                ellipse.minor_radius() * ellipse.y_dir().dot(w),
+            ),
+        }
+    }
+}
+
+/// Roots of the perspective silhouette condition over one profile period,
+/// or `None` when every profile point lies on the silhouette.
+fn perspective_conic_roots(
+    profile: &ConicProfile<'_>,
+    dir: Vector3<f64>,
+    eye: Point3<f64>,
+) -> Option<Vec<f64>> {
+    const SAMPLES: usize = 720;
+    let f = |u: f64| -> f64 {
+        let p = profile.point(u);
+        let t = profile.derivative(u);
+        t.cross(&dir).dot(&(p - eye))
+    };
+    let mut values = Vec::with_capacity(SAMPLES);
+    let mut max_deriv = 0.0f64;
+    let mut max_dist = 0.0f64;
+    for i in 0..SAMPLES {
+        let u = TAU * i as f64 / SAMPLES as f64;
+        let p = profile.point(u);
+        max_deriv = max_deriv.max(profile.derivative(u).norm());
+        max_dist = max_dist.max((p - eye).norm());
+        values.push(f(u));
+    }
+    let max_value = values.iter().fold(0.0f64, |m, &v| m.max(v.abs()));
+    let scale = (max_deriv * max_dist).max(1e-300);
+    if max_value <= 1e-12 * scale {
+        return None;
+    }
+    let positive = |x: f64| x >= 0.0;
+    let mut roots: Vec<f64> = Vec::new();
+    for i in 0..SAMPLES {
+        let j = (i + 1) % SAMPLES;
+        let a = values[i];
+        let b = values[j];
+        if !(a.is_finite() && b.is_finite()) || positive(a) == positive(b) {
+            continue;
+        }
+        let mut lo = TAU * i as f64 / SAMPLES as f64;
+        let mut hi = TAU * (i + 1) as f64 / SAMPLES as f64;
+        let mut left = a;
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            let fm = f(mid);
+            if !fm.is_finite() {
+                break;
+            }
+            if positive(fm) == positive(left) {
+                lo = mid;
+                left = fm;
+            } else {
+                hi = mid;
+            }
+        }
+        let root = (0.5 * (lo + hi)).rem_euclid(TAU);
+        if roots
+            .iter()
+            .all(|q| (*q - root).abs() > 1e-9 * TAU && ((*q - root).abs() - TAU).abs() > 1e-9 * TAU)
+        {
+            roots.push(root);
+        }
+    }
+    Some(roots)
+}
+
+/// Generators of an extrusion with a conic profile. The normal along a
+/// generator is `profile'(u) x dir`, so the parallel condition is
+/// `profile'(u) . (dir x d) = 0`, exact `A cos u + B sin u = 0` for circles
+/// and ellipses; from an eye point the condition is
+/// `(profile'(u) x dir) . (profile(u) - eye) = 0`, a degree-two trig
+/// polynomial solved on a dense grid with bisection.
+fn extrusion_conic_generators(
+    eval: &SurfaceEval<'_>,
+    region: &FaceRegion,
+    ext: &ocad_brep::ExtrusionSurface,
+    profile: ConicProfile<'_>,
+    view: &View,
+    cancel: &CancelToken,
+) -> Result<Option<Vec<UvCurve>>, TessError> {
     let Some((lo, hi)) = region.bbox() else {
         return Ok(Some(Vec::new()));
     };
-    let candidates = [
-        (0.0, torus.major_radius() + torus.minor_radius()),
-        (PI, (torus.major_radius() - torus.minor_radius()).abs()),
-    ];
-    let mut sampled = false;
-    let mut out = Vec::new();
-    for (base_v, radius) in candidates {
-        let Some(v_param) = shifted_in_range(base_v, lo.y, hi.y, TAU) else {
+    if hi.x <= lo.x || hi.y <= lo.y {
+        return Ok(Some(Vec::new()));
+    }
+    let period = eval.periods().0.unwrap_or(TAU);
+    let dir = ext.dir;
+    let roots: Vec<f64> = match view {
+        View::Parallel(d) => {
+            let w = dir.cross(d);
+            if w.norm() <= 1e-12 {
+                return Ok(Some(region_boundary_curves(region)));
+            }
+            let (a, b) = profile.tangent_coefficients(&w);
+            if a.hypot(b) <= 1e-12 * profile.size() * w.norm() {
+                return Ok(Some(region_boundary_curves(region)));
+            }
+            let base = deterministic::atan2(b, a);
+            vec![base, base + PI]
+        }
+        View::Perspective(eye) => match perspective_conic_roots(&profile, dir, *eye) {
+            Some(roots) => roots,
+            None => return Ok(Some(region_boundary_curves(region))),
+        },
+    };
+    let mut curves = Vec::new();
+    let mut seen: Vec<f64> = Vec::new();
+    for root in roots {
+        let r = root.rem_euclid(TAU);
+        if seen
+            .iter()
+            .any(|q| (q - r).abs() <= 1e-9 * TAU || ((q - r).abs() - TAU).abs() <= 1e-9 * TAU)
+        {
             continue;
-        };
-        sampled = true;
-        let span = hi.x - lo.x;
-        let n = circle_sample_count(radius, span, params.tolerance);
-        let uv: Vec<Vector2<f64>> = (0..=n)
-            .map(|k| Vector2::new(lo.x + span * k as f64 / n as f64, v_param))
-            .collect();
-        out.extend(clip_uv_chain(region, &uv, false, cancel)?);
+        }
+        seen.push(r);
+        let k0 = ((lo.x - r) / period).floor() as i64;
+        let k1 = ((hi.x - r) / period).ceil() as i64;
+        for k in k0..=k1 {
+            cancel.check()?;
+            let u = r + k as f64 * period;
+            if u < lo.x - 1e-9 || u > hi.x + 1e-9 {
+                continue;
+            }
+            let a_uv = Vector2::new(u, lo.y);
+            let b_uv = Vector2::new(u, hi.y);
+            curves.extend(clip_line_segment(region, a_uv, b_uv, cancel)?);
+        }
     }
-    if sampled && !out.is_empty() {
-        Ok(Some(out))
-    } else {
-        Ok(None)
-    }
+    Ok(Some(curves))
 }
 
 enum Traced {
@@ -1184,8 +1824,15 @@ fn merge_seam_curves(
     };
     let (u_period, v_period) = eval.periods();
     let span = |a: f64, b: f64| (b - a).max(0.0);
-    let u_seam = u_period.filter(|&p| p > 0.0 && (span(lo.x, hi.x) - p).abs() <= 1e-6 * p);
-    let v_seam = v_period.filter(|&p| p > 0.0 && (span(lo.y, hi.y) - p).abs() <= 1e-6 * p);
+    let full_period = |width: f64, p: f64| -> bool {
+        if !p.is_finite() || p <= 0.0 || width < p - 1e-6 * p {
+            return false;
+        }
+        let k = (width / p).round();
+        k >= 1.0 && (width - k * p).abs() <= 1e-6 * p
+    };
+    let u_seam = u_period.filter(|&p| full_period(span(lo.x, hi.x), p));
+    let v_seam = v_period.filter(|&p| full_period(span(lo.y, hi.y), p));
     if u_seam.is_none() && v_seam.is_none() {
         return Ok(curves);
     }
@@ -1408,4 +2055,267 @@ fn clip_uv_chain(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::face::FaceNode;
+    use ocad_brep::RevolutionSurface;
+
+    type CurveSamples = Vec<Vec<(Point3<f64>, Option<Vector3<f64>>)>>;
+
+    fn rectangle_region(u0: f64, u1: f64, v0: f64, v1: f64) -> FaceRegion {
+        let node = |x: f64, y: f64| FaceNode {
+            uv: Vector2::new(x, y),
+            gid: 0,
+            pos: Point3::origin(),
+            source: None,
+            normal: None,
+        };
+        FaceRegion {
+            transposed: false,
+            loops: vec![vec![node(u0, v0), node(u1, v0), node(u1, v1), node(u0, v1)]],
+        }
+    }
+
+    fn surfaces_curves(
+        surface: &Surface,
+        region: &FaceRegion,
+        view: View,
+        params: &SilhouetteParams,
+    ) -> CurveSamples {
+        let eval = SurfaceEval::new(surface);
+        let cancel = CancelToken::new();
+        let curves =
+            face_silhouettes(surface, &eval, region, false, &view, params, &cancel).unwrap();
+        curves
+            .into_iter()
+            .map(|curve| {
+                curve
+                    .uv
+                    .iter()
+                    .map(|uv| {
+                        (
+                            eval.point(uv.x, uv.y).unwrap(),
+                            eval.normal(uv.x, uv.y).ok(),
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn full_region() -> FaceRegion {
+        rectangle_region(-4.0, TAU + 4.0, -4.0, TAU + 4.0)
+    }
+
+    #[test]
+    fn revolution_circle_profile_uses_sphere_and_torus_analytic_silhouettes() {
+        let params = SilhouetteParams::new(0.02, 32);
+        let region = full_region();
+        // A circle centred on the axis sweeps a sphere of radius 2.
+        let sphere_circle =
+            Circle3::try_new(Point3::origin(), Vector3::x(), Vector3::z(), 2.0).unwrap();
+        let sphere_rev = Surface::Revolution(
+            RevolutionSurface::try_new(
+                Curve3::Circle(sphere_circle),
+                Point3::origin(),
+                Vector3::z(),
+            )
+            .unwrap(),
+        );
+        let view = View::Parallel(Vector3::y());
+        let curves = surfaces_curves(&sphere_rev, &region, view, &params);
+        assert!(!curves.is_empty(), "no revolution-sphere silhouette");
+        for curve in &curves {
+            for (p, _) in curve {
+                assert!((p.coords.norm() - 2.0).abs() < 1e-6, "off sphere: {p:?}");
+                assert!(p.y.abs() < 1e-6, "not the great circle: {p:?}");
+                let radial = p.coords / 2.0;
+                assert!(
+                    radial.dot(&Vector3::y()).abs() < 1e-6,
+                    "not silhouette: {p:?}"
+                );
+            }
+        }
+
+        // A circle of radius 1 centred at distance 5 sweeps a torus R=5, r=1.
+        let torus_circle =
+            Circle3::try_new(Point3::new(5.0, 0.0, 0.0), Vector3::x(), Vector3::z(), 1.0).unwrap();
+        let torus_rev = Surface::Revolution(
+            RevolutionSurface::try_new(
+                Curve3::Circle(torus_circle),
+                Point3::origin(),
+                Vector3::z(),
+            )
+            .unwrap(),
+        );
+        let axis_view = View::Parallel(Vector3::z());
+        let curves = surfaces_curves(&torus_rev, &region, axis_view, &params);
+        let mut radii: Vec<f64> = curves
+            .iter()
+            .map(|curve| {
+                let mut radius: Option<f64> = None;
+                for (p, n) in curve {
+                    assert!(p.z.abs() < 1e-6, "axis equator not flat: {p:?}");
+                    let rho = p.x.hypot(p.y);
+                    if let Some(expected) = radius {
+                        assert!((rho - expected).abs() < 1e-4, "not a circle: {p:?}");
+                    } else {
+                        radius = Some(rho);
+                    }
+                    let n = n.expect("torus normal");
+                    assert!(n.dot(&Vector3::z()).abs() < 1e-5, "not silhouette: {p:?}");
+                }
+                radius.unwrap()
+            })
+            .collect();
+        radii.sort_by(f64::total_cmp);
+        assert_eq!(radii.len(), 2, "equators: {radii:?}");
+        assert!((radii[0] - 4.0).abs() < 1e-5 && (radii[1] - 6.0).abs() < 1e-5);
+
+        // Square to the axis: two latitude circles and two meridians.
+        let side_view = View::Parallel(Vector3::x());
+        let curves = surfaces_curves(&torus_rev, &region, side_view, &params);
+        assert_eq!(curves.len(), 4, "side-on torus curves: {}", curves.len());
+        for curve in &curves {
+            for (p, n) in curve {
+                let rho = p.x.hypot(p.y);
+                let off = ((rho - 5.0).powi(2) + p.z * p.z).sqrt() - 1.0;
+                assert!(off.abs() < 1e-5, "off torus: {p:?} off={off}");
+                let n = n.expect("torus normal");
+                assert!(n.dot(&Vector3::x()).abs() < 1e-5, "not silhouette: {p:?}");
+            }
+        }
+
+        // From an eye on the axis the two contour circles are where the
+        // profile normal faces the eye.
+        let eye = Point3::new(0.0, 0.0, 10.0);
+        let curves = surfaces_curves(&torus_rev, &region, View::Perspective(eye), &params);
+        assert!(!curves.is_empty(), "no perspective torus silhouette");
+        for curve in &curves {
+            for (p, n) in curve {
+                let rho = p.x.hypot(p.y);
+                let off = ((rho - 5.0).powi(2) + p.z * p.z).sqrt() - 1.0;
+                assert!(off.abs() < 1e-5, "off torus: {p:?} off={off}");
+                let n = n.expect("torus normal");
+                assert!(n.dot(&(p - eye)).abs() < 1e-4, "not silhouette: {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn revolution_ellipse_profile_uses_spheroid_plane_sections() {
+        let params = SilhouetteParams::new(0.01, 32);
+        let ellipse =
+            Ellipse3::try_new(Point3::origin(), Vector3::x(), Vector3::z(), 3.0, 2.0).unwrap();
+        let surface = Surface::Revolution(
+            RevolutionSurface::try_new(Curve3::Ellipse(ellipse), Point3::origin(), Vector3::z())
+                .unwrap(),
+        );
+        let region = full_region();
+        let on_ellipsoid =
+            |p: Point3<f64>| p.x * p.x / 9.0 + p.y * p.y / 9.0 + p.z * p.z / 4.0 - 1.0;
+        let normal = |p: Point3<f64>| Vector3::new(p.x / 9.0, p.y / 9.0, p.z / 4.0);
+        let axis_view = View::Parallel(Vector3::z());
+        let curves = surfaces_curves(&surface, &region, axis_view, &params);
+        assert!(!curves.is_empty(), "no spheroid silhouette");
+        for curve in &curves {
+            for (p, _) in curve {
+                assert!(on_ellipsoid(*p).abs() < 1e-6, "off spheroid: {p:?}");
+                assert!(p.z.abs() < 1e-6, "axis view not the equator: {p:?}");
+                assert!((p.x * p.x + p.y * p.y).sqrt() - 3.0 < 1e-5);
+            }
+        }
+        let d = Vector3::new(1.0, 0.0, 1.0).normalize();
+        let curves = surfaces_curves(&surface, &region, View::Parallel(d), &params);
+        assert!(!curves.is_empty(), "no oblique spheroid silhouette");
+        for curve in &curves {
+            for (p, _) in curve {
+                assert!(on_ellipsoid(*p).abs() < 1e-6, "off spheroid: {p:?}");
+                assert!(normal(*p).dot(&d).abs() < 1e-6, "not silhouette: {p:?}");
+            }
+        }
+        let eye = Point3::new(0.0, 0.0, 10.0);
+        let curves = surfaces_curves(&surface, &region, View::Perspective(eye), &params);
+        assert!(!curves.is_empty(), "no perspective spheroid silhouette");
+        for curve in &curves {
+            for (p, _) in curve {
+                assert!(on_ellipsoid(*p).abs() < 1e-6, "off spheroid: {p:?}");
+                assert!(
+                    normal(*p).dot(&(*p - eye)).abs() < 1e-5,
+                    "not silhouette: {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oblique_extrusion_conic_generators_are_solved_analytically() {
+        let params = SilhouetteParams::new(0.02, 32);
+        let circle = Circle3::try_new(Point3::origin(), Vector3::x(), Vector3::y(), 2.0).unwrap();
+        let dir = Vector3::new(0.0, 1.0, 0.5).normalize();
+        let ext = ocad_brep::ExtrusionSurface::try_new(Curve3::Circle(circle), dir).unwrap();
+        let surface = Surface::Extrusion(ext);
+        let region = rectangle_region(-0.5, TAU - 0.5, -2.0, 3.0);
+        let view_dir = Vector3::x();
+        let curves = surfaces_curves(&surface, &region, View::Parallel(view_dir), &params);
+        assert_eq!(curves.len(), 2, "oblique generators: {}", curves.len());
+        for curve in &curves {
+            assert_eq!(curve.len(), 2, "generator clipped into one segment");
+            for (p, n) in curve {
+                let n = n.expect("extrusion normal");
+                assert!(n.dot(&view_dir).abs() < 1e-6, "not silhouette: {p:?}");
+                let v = p.z / dir.z;
+                let c = p.coords - dir * v;
+                assert!(c.z.abs() < 1e-6, "off profile plane: {p:?}");
+                assert!((c.x.hypot(c.y) - 2.0).abs() < 1e-5, "off extrusion: {p:?}");
+            }
+        }
+        let eye = Point3::new(5.0, 0.0, 2.0);
+        let curves = surfaces_curves(&surface, &region, View::Perspective(eye), &params);
+        assert!(!curves.is_empty(), "no perspective extrusion silhouette");
+        for curve in &curves {
+            for (p, n) in curve {
+                let n = n.expect("extrusion normal");
+                assert!(n.dot(&(*p - eye)).abs() < 1e-4, "not silhouette: {p:?}");
+            }
+        }
+        // Looking along the extrusion direction leaves normals square to the view.
+        let along_view = View::Parallel(dir);
+        let curves = surfaces_curves(&surface, &region, along_view, &params);
+        assert_eq!(curves.len(), 1, "whole extrusion boundary expected");
+        assert_eq!(curves[0].len(), 5, "closed rectangle chain");
+    }
+
+    #[test]
+    fn seam_merge_joins_across_a_multi_period_window() {
+        let circle = Circle3::try_new(Point3::origin(), Vector3::x(), Vector3::y(), 1.0).unwrap();
+        let ext =
+            ocad_brep::ExtrusionSurface::try_new(Curve3::Circle(circle), Vector3::z()).unwrap();
+        let surface = Surface::Extrusion(ext);
+        let eval = SurfaceEval::new(&surface);
+        let region = rectangle_region(0.0, 2.0 * TAU, 0.0, 1.0);
+        let cancel = CancelToken::new();
+        let curves = vec![
+            UvCurve {
+                uv: vec![Vector2::new(1.0, 0.2), Vector2::new(0.0, 0.4)],
+                closed: false,
+            },
+            UvCurve {
+                uv: vec![Vector2::new(2.0 * TAU, 0.4), Vector2::new(3.0, 0.7)],
+                closed: false,
+            },
+        ];
+        let merged = merge_seam_curves(&eval, &region, curves, &cancel).unwrap();
+        assert_eq!(merged.len(), 1, "curves did not merge: {merged:?}");
+        let uv = &merged[0].uv;
+        assert_eq!(uv.len(), 3);
+        assert!((uv[0] - Vector2::new(1.0, 0.2)).norm() < 1e-12);
+        assert!((uv[1] - Vector2::new(0.0, 0.4)).norm() < 1e-12);
+        let expected = Vector2::new(3.0 - 2.0 * TAU, 0.7);
+        assert!((uv[2] - expected).norm() < 1e-9, "third point {:?}", uv[2]);
+    }
 }

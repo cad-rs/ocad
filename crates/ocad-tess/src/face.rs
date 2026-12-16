@@ -1243,7 +1243,7 @@ pub(crate) fn build_face_domain(
     } else {
         eval
     };
-    let (u_period, _) = eval.periods();
+    let (u_period, v_period) = eval.periods();
     // A vertex window with no loops is a rectangular parameter restriction.
     if regular.is_empty() && winding.is_empty() {
         if let Some((u1, u2, v1, v2)) = geometry.window {
@@ -1330,11 +1330,7 @@ pub(crate) fn build_face_domain(
             } else {
                 build_band_boundary(&winding, &eval, geometry.sense, pool, params)?
             };
-            let u_lo = uv_bbox(&band).0.x;
-            let period = u_period.ok_or(TessError::UnsupportedSurface)?;
-            for hole in &mut boundaries {
-                shift_loop_into_window(hole, u_lo, u_lo + period, period);
-            }
+            u_period.ok_or(TessError::UnsupportedSurface)?;
             boundaries.push(band);
         } else if boundaries.is_empty() {
             let boundary = if winding.len() == 1 {
@@ -1372,30 +1368,13 @@ pub(crate) fn build_face_domain(
         };
         dump("pre", &loops);
     }
-    // Hole loops walk in their own period images; on a u-periodic surface a
+    // Hole loops walk in their own period images; on a periodic surface a
     // hole may sit a whole period away from the loop that bounds it, where
     // the triangulation sees no containment and the fill covers the physical
-    // opening. Shift every smaller loop wholly inside the outermost loop's
-    // window so the classification sees the nesting it must cut by. Whole
+    // opening. Lay every smaller loop on the largest loop's sheet by whole
+    // periods so the classification sees the nesting it must cut by. Whole
     // periods are the same physical sheet, so nothing moves in space.
-    if let Some(period) = u_period {
-        if loops.len() > 1 {
-            let areas: Vec<f64> = loops.iter().map(|l| polygon_signed_area(l).abs()).collect();
-            let outer = areas
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, _)| i)
-                .ok_or(TessError::Triangulation)?;
-            let u_lo = uv_bbox(&loops[outer]).0.x;
-            let u_hi = uv_bbox(&loops[outer]).1.x;
-            for (k, loop_nodes) in loops.iter_mut().enumerate() {
-                if k != outer {
-                    shift_loop_into_window(loop_nodes, u_lo, u_hi, period);
-                }
-            }
-        }
-    }
+    harmonize_loops(&mut loops, u_period, v_period);
     {
         let mut work = std::mem::take(&mut loops);
         let mut splits_left = 64usize;
@@ -2577,6 +2556,67 @@ fn lift_chain(path: &[FaceNode], pu: f64) -> Vec<FaceNode> {
     out
 }
 
+/// Lays every smaller loop in the largest loop's parameter-plane sheet:
+/// whole-period shifts on both periodic axes move the loop's midpoint
+/// inside the outer polygon, choosing the smallest such shift. This is the
+/// reference's one-sheet rule for holes seeded in other period images.
+fn harmonize_loops(loops: &mut [Vec<FaceNode>], u_period: Option<f64>, v_period: Option<f64>) {
+    if loops.len() < 2 || (u_period.is_none() && v_period.is_none()) {
+        return;
+    }
+    let area = |nodes: &[FaceNode]| polygon_signed_area(nodes).abs();
+    let Some(outer) = (0..loops.len())
+        .filter(|&i| !loops[i].is_empty())
+        .max_by(|&a, &b| area(&loops[a]).total_cmp(&area(&loops[b])))
+    else {
+        return;
+    };
+    let steps = |period: Option<f64>| -> Vec<f64> {
+        match period {
+            Some(p) if p > 0.0 && p.is_finite() => (-3..=3).map(|k| k as f64 * p).collect(),
+            _ => vec![0.0],
+        }
+    };
+    let u_steps = steps(u_period);
+    let v_steps = steps(v_period);
+    let outer_ring = loops[outer].clone();
+    let outer_lo = uv_bbox(&outer_ring).0.x;
+    let outer_hi = uv_bbox(&outer_ring).1.x;
+    let u_fallback = u_period.filter(|&p| p > 0.0 && p.is_finite());
+    for (index, nodes) in loops.iter_mut().enumerate() {
+        if index == outer || nodes.is_empty() {
+            continue;
+        }
+        let count = nodes.len() as f64;
+        let mid = nodes.iter().fold(Vec2::zeros(), |sum, node| sum + node.uv) * (1.0 / count);
+        if point_in_polygon(mid, &outer_ring) {
+            continue;
+        }
+        let mut best: Option<Vec2> = None;
+        for &du in &u_steps {
+            for &dv in &v_steps {
+                if du == 0.0 && dv == 0.0 {
+                    continue;
+                }
+                let shift = Vec2::new(du, dv);
+                if best.is_some_and(|b| shift.norm() >= b.norm()) {
+                    continue;
+                }
+                if point_in_polygon(mid + shift, &outer_ring) {
+                    best = Some(shift);
+                }
+            }
+        }
+        if let Some(shift) = best {
+            for node in nodes.iter_mut() {
+                node.uv += shift;
+            }
+        } else if let Some(period) = u_fallback {
+            shift_loop_into_window(nodes, outer_lo, outer_hi, period);
+        }
+    }
+}
+
 /// Shifts a loop by whole periods so it sits wholly inside the window
 /// `[u_lo, u_hi]`: the smallest placement whose left end clears the window's
 /// left edge (the reference ceils the span after the seam and refuses a hole
@@ -2814,6 +2854,33 @@ mod tests {
         assert_eq!(kept, vec![[3, 4, 5], [0, 1, 3]]);
         // One triangle alone is not folded.
         assert_eq!(unfold_folded(vec![[4, 5, 6]]), vec![[4, 5, 6]]);
+    }
+
+    #[test]
+    fn harmonized_hole_shifts_on_both_periodic_axes_into_the_outer_loop() {
+        let mk = |x: f64, y: f64| FaceNode {
+            uv: Vector2::new(x, y),
+            gid: 0,
+            pos: Point3::new(x, y, 0.0),
+            source: None,
+            normal: None,
+        };
+        let outer = vec![mk(0.0, 0.0), mk(10.0, 0.0), mk(10.0, 10.0), mk(0.0, 10.0)];
+        let inside = vec![mk(2.0, 2.0), mk(4.0, 2.0), mk(3.0, 4.0)];
+        let displaced = vec![mk(20.5, -7.5), mk(21.5, -7.5), mk(21.0, -6.5)];
+        let mut loops = vec![outer, inside, displaced];
+        harmonize_loops(&mut loops, Some(10.0), Some(10.0));
+        assert_eq!(loops[1][0].uv, Vector2::new(2.0, 2.0));
+        for (k, expected) in [
+            Vector2::new(0.5, 2.5),
+            Vector2::new(1.5, 2.5),
+            Vector2::new(1.0, 3.5),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(loops[2][k].uv, *expected);
+        }
     }
 
     #[test]
