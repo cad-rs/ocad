@@ -78,6 +78,48 @@ impl StepSchema {
     }
 }
 
+/// The linear unit the written file measures in. Kernel values are
+/// millimetres; the writer divides every length by [`Self::mm_per_unit`]
+/// and describes the unit in the representation context the same way the
+/// reference writer does (SI prefixes for metric units, a
+/// conversion-based unit over the millimetre for INCH and FOOT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StepLengthUnit {
+    /// Millimetre (the kernel unit; values pass through unchanged).
+    #[default]
+    Millimetre,
+    /// Centimetre.
+    Centimetre,
+    /// Metre.
+    Metre,
+    /// Inch (25.4 mm).
+    Inch,
+    /// Foot (304.8 mm).
+    Foot,
+}
+
+impl StepLengthUnit {
+    /// Millimetres per one file unit.
+    pub const fn mm_per_unit(self) -> f64 {
+        match self {
+            Self::Millimetre => 1.0,
+            Self::Centimetre => 10.0,
+            Self::Metre => 1000.0,
+            Self::Inch => 25.4,
+            Self::Foot => 304.8,
+        }
+    }
+
+    /// The `CONVERSION_BASED_UNIT` name; empty for the SI forms.
+    pub const fn conversion_name(self) -> &'static str {
+        match self {
+            Self::Inch => "INCH",
+            Self::Foot => "FOOT",
+            _ => "",
+        }
+    }
+}
+
 /// Write options for a STEP file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepWriteOptions {
@@ -93,6 +135,9 @@ pub struct StepWriteOptions {
     pub author: String,
     /// `FILE_NAME` organization.
     pub organization: String,
+    /// The linear unit the file measures in (kernel values are always
+    /// millimetres).
+    pub length_unit: StepLengthUnit,
 }
 
 impl Default for StepWriteOptions {
@@ -104,6 +149,7 @@ impl Default for StepWriteOptions {
             timestamp: "1970-01-01T00:00:00".to_string(),
             author: String::new(),
             organization: String::new(),
+            length_unit: StepLengthUnit::Millimetre,
         }
     }
 }
@@ -301,7 +347,11 @@ impl Context {
         validate_text(&options.timestamp)?;
         validate_text(&options.author)?;
         validate_text(&options.organization)?;
-        let mut builder = Builder::default();
+        let unit = options.length_unit;
+        let mut builder = Builder {
+            unit_scale: unit.mm_per_unit(),
+            ..Builder::default()
+        };
         let schema = options.schema;
         let application = builder.add(format!(
             "APPLICATION_CONTEXT('{}')",
@@ -312,13 +362,42 @@ impl Context {
             schema.protocol(),
             schema.protocol_year()
         ));
-        let length_unit =
+        // The millimetre SI unit is always present: it anchors the
+        // conversion-based unit for non-metric choices, and is the length
+        // unit itself for the metric ones.
+        let si_millimetre =
             builder.add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))".into());
+        let length_unit = match unit {
+            StepLengthUnit::Millimetre => si_millimetre,
+            StepLengthUnit::Centimetre => {
+                builder.add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.))".into())
+            }
+            StepLengthUnit::Metre => {
+                builder.add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.METRE.))".into())
+            }
+            StepLengthUnit::Inch | StepLengthUnit::Foot => {
+                // The reference's conversion chain: dimensional exponents of
+                // length, the scale measure over the millimetre, then the
+                // named complex unit.
+                // The unit definition itself: millimetres per file unit,
+                // not a scaled value.
+                let scale = builder.real(unit.mm_per_unit())?;
+                let measure = builder.add(format!(
+                    "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({scale}),#{si_millimetre})"
+                ));
+                let exponents = builder.add("DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.)".into());
+                builder.add(format!(
+                    "(CONVERSION_BASED_UNIT('{}',#{measure}) LENGTH_UNIT() NAMED_UNIT(#{exponents}))",
+                    unit.conversion_name()
+                ))
+            }
+        };
         let angle_unit =
             builder.add("(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))".into());
         let solid_angle =
             builder.add("(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT())".into());
-        let uncertainty_text = real(uncertainty_value)?;
+        // The uncertainty measures the same linear unit as the geometry.
+        let uncertainty_text = builder.length_real(uncertainty_value)?;
         let uncertainty = builder.add(format!(
             "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({uncertainty_text}),#{length_unit},'distance_accuracy_value','')"
         ));
@@ -583,13 +662,18 @@ impl Context {
     }
 }
 
-/// Deterministic entity table: every allocation takes the next id.
+/// Deterministic entity table: every allocation takes the next id. Length
+/// values pass through [`Self::point`] and [`Self::length_real`], which
+/// divide by the linear unit's millimetres-per-unit (1 for the default
+/// millimetre file, so those paths are byte-stable).
 #[derive(Default)]
 struct Builder {
     rows: Vec<Option<String>>,
     point_ids: BTreeMap<[u64; 3], u64>,
     point2_ids: BTreeMap<[u64; 2], u64>,
     direction2_ids: BTreeMap<[u64; 2], u64>,
+    /// Millimetres per one file unit.
+    unit_scale: f64,
 }
 
 impl Builder {
@@ -603,7 +687,17 @@ impl Builder {
         real(value)
     }
 
+    /// Formats a kernel (millimetre) length in the file's unit.
+    fn length_real(&self, value: f64) -> Result<String, WriteError> {
+        real(value / self.unit_scale)
+    }
+
     fn point(&mut self, point: Point3<f64>) -> Result<u64, WriteError> {
+        let point = Point3::new(
+            point.x / self.unit_scale,
+            point.y / self.unit_scale,
+            point.z / self.unit_scale,
+        );
         let key = [
             canonical_bits(point.x),
             canonical_bits(point.y),
@@ -938,7 +1032,7 @@ impl<'a> BodyWriter<'a> {
         pcurve: &ocad_brep::Pcurve,
         surface: &Surface,
     ) -> Result<u64, WriteError> {
-        let (uf, vf) = pcurve_factors(surface);
+        let (uf, vf) = pcurve_factors(surface, self.builder.unit_scale);
         self.write_curve2(&pcurve.curve, (uf, vf), pcurve.range)
     }
 
@@ -1237,7 +1331,7 @@ impl<'a> BodyWriter<'a> {
                 let placement =
                     self.builder
                         .axis2(circle.center(), circle.normal(), circle.x_dir())?;
-                let radius = self.builder.real(circle.radius())?;
+                let radius = self.builder.length_real(circle.radius())?;
                 Ok(self
                     .builder
                     .add(format!("CIRCLE('',#{placement},{radius})")))
@@ -1246,8 +1340,8 @@ impl<'a> BodyWriter<'a> {
                 let placement =
                     self.builder
                         .axis2(ellipse.center(), ellipse.normal(), ellipse.x_dir())?;
-                let axis1 = self.builder.real(ellipse.major_radius())?;
-                let axis2 = self.builder.real(ellipse.minor_radius())?;
+                let axis1 = self.builder.length_real(ellipse.major_radius())?;
+                let axis2 = self.builder.length_real(ellipse.minor_radius())?;
                 Ok(self
                     .builder
                     .add(format!("ELLIPSE('',#{placement},{axis1},{axis2})")))
@@ -1258,7 +1352,7 @@ impl<'a> BodyWriter<'a> {
                 let placement =
                     self.builder
                         .axis2(parabola.vertex(), parabola.normal(), parabola.x_dir())?;
-                let focal = self.builder.real(parabola.focal())?;
+                let focal = self.builder.length_real(parabola.focal())?;
                 Ok(self
                     .builder
                     .add(format!("PARABOLA('',#{placement},{focal})")))
@@ -1268,8 +1362,8 @@ impl<'a> BodyWriter<'a> {
                 let placement =
                     self.builder
                         .axis2(hyperbola.center(), normal, hyperbola.x_dir())?;
-                let semi = self.builder.real(hyperbola.major_radius())?;
-                let imag = self.builder.real(hyperbola.minor_radius())?;
+                let semi = self.builder.length_real(hyperbola.major_radius())?;
+                let imag = self.builder.length_real(hyperbola.minor_radius())?;
                 Ok(self
                     .builder
                     .add(format!("HYPERBOLA('',#{placement},{semi},{imag})")))
@@ -1277,8 +1371,9 @@ impl<'a> BodyWriter<'a> {
             Curve3::Spline(spline) => self.write_bspline_curve(spline),
             Curve3::Trimmed(trimmed) => {
                 let basis = self.write_curve(&trimmed.basis)?;
-                let u1 = self.builder.real(trimmed.u1)?;
-                let u2 = self.builder.real(trimmed.u2)?;
+                let parameter = trimmed_parameter_factor(&trimmed.basis, self.builder.unit_scale);
+                let u1 = self.builder.real(trimmed.u1 / parameter)?;
+                let u2 = self.builder.real(trimmed.u2 / parameter)?;
                 Ok(self.builder.add(format!(
                     "TRIMMED_CURVE('',#{basis},(PARAMETER_VALUE({u1})),(PARAMETER_VALUE({u2})),{},.PARAMETER.)",
                     logical(trimmed.sense)
@@ -1328,14 +1423,14 @@ impl<'a> BodyWriter<'a> {
                 let placement =
                     self.builder
                         .axis2(cylinder.origin(), cylinder.axis(), cylinder.x_dir())?;
-                let radius = self.builder.real(cylinder.radius())?;
+                let radius = self.builder.length_real(cylinder.radius())?;
                 Ok(self
                     .builder
                     .add(format!("CYLINDRICAL_SURFACE('',#{placement},{radius})")))
             }
             Surface::Cone(cone) => {
                 let placement = self.builder.axis2(cone.apex(), cone.axis(), cone.x_dir())?;
-                let radius = self.builder.real(0.0)?;
+                let radius = self.builder.length_real(0.0)?;
                 let angle = self.builder.real(cone.semi_angle())?;
                 Ok(self
                     .builder
@@ -1345,7 +1440,7 @@ impl<'a> BodyWriter<'a> {
                 let placement =
                     self.builder
                         .axis2(sphere.center(), sphere.z_dir(), sphere.x_dir())?;
-                let radius = self.builder.real(sphere.radius())?;
+                let radius = self.builder.length_real(sphere.radius())?;
                 Ok(self
                     .builder
                     .add(format!("SPHERICAL_SURFACE('',#{placement},{radius})")))
@@ -1354,8 +1449,8 @@ impl<'a> BodyWriter<'a> {
                 let placement = self
                     .builder
                     .axis2(torus.center(), torus.z_dir(), torus.x_dir())?;
-                let major = self.builder.real(torus.major_radius())?;
-                let minor = self.builder.real(torus.minor_radius())?;
+                let major = self.builder.length_real(torus.major_radius())?;
+                let minor = self.builder.length_real(torus.minor_radius())?;
                 Ok(self
                     .builder
                     .add(format!("TOROIDAL_SURFACE('',#{placement},{major},{minor})")))
@@ -1377,7 +1472,7 @@ impl<'a> BodyWriter<'a> {
             }
             Surface::Offset(offset) => {
                 let basis = self.write_surface(&offset.basis)?;
-                let distance = self.builder.real(offset.distance)?;
+                let distance = self.builder.length_real(offset.distance)?;
                 // The flag says nothing the geometry does not carry; the
                 // reference writers emit an unset value here.
                 Ok(self
@@ -1465,21 +1560,37 @@ fn surface_left_handed(surface: &Surface) -> bool {
 /// The surface's parameter factors: the file pcurve coordinate is the kernel
 /// parameter divided by these, mirroring the reader's a-priori scale. A cone
 /// measures `v` along its axis in the kernel but along its generator in
-/// STEP, so `v` is scaled by `1 / cos(semi-angle)`; an offset shares its
-/// basis's parameterization and recurses into it; every other carrier
-/// shares the kernel's parameters.
-fn pcurve_factors(surface: &Surface) -> (f64, f64) {
+/// STEP, so `v` is scaled by `unit_scale / cos(semi-angle)`; a plane's two
+/// axes are lengths and scale with the linear unit, a cylinder's `v` is a
+/// length, and the angular or knot parameters of the other carriers stay
+/// as they are; an offset shares its basis's parameterization and recurses
+/// into it.
+fn pcurve_factors(surface: &Surface, unit_scale: f64) -> (f64, f64) {
     match surface {
         Surface::Cone(cone) => {
             let cos = cone.semi_angle().cos();
             if cos.abs() > 1e-12 {
-                (1.0, 1.0 / cos)
+                (1.0, unit_scale / cos)
             } else {
-                (1.0, 1.0)
+                (1.0, unit_scale)
             }
         }
-        Surface::Offset(offset) => pcurve_factors(&offset.basis),
+        Surface::Plane(_) => (unit_scale, unit_scale),
+        Surface::Cylinder(_) => (1.0, unit_scale),
+        Surface::Offset(offset) => pcurve_factors(&offset.basis, unit_scale),
         _ => (1.0, 1.0),
+    }
+}
+
+/// The factor a trimmed curve's parameter values divide by for the file: a
+/// line's or parabola's parameter is a length (the reference scales those
+/// with the unit), a trimmed wrapper keeps its basis's scale, and every
+/// other carrier's parameter is dimensionless.
+fn trimmed_parameter_factor(basis: &Curve3, unit_scale: f64) -> f64 {
+    match basis {
+        Curve3::Line(_) | Curve3::Parabola(_) => unit_scale,
+        Curve3::Trimmed(trimmed) => trimmed_parameter_factor(&trimmed.basis, unit_scale),
+        _ => 1.0,
     }
 }
 
@@ -2059,7 +2170,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         )
         .unwrap();
         let body = b.build();
-        let factors = pcurve_factors(&body.face(face).unwrap().surface);
+        let factors = pcurve_factors(&body.face(face).unwrap().surface, 1.0);
         assert!(
             (factors.1 - std::f64::consts::SQRT_2).abs() < 1e-12,
             "cone v factor {factors:?}"
@@ -2263,5 +2374,101 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             (max.z - 7.0).abs() < 1e-9,
             "stacked bounds {min:?}..{max:?}"
         );
+    }
+
+    /// A file written in a non-millimetre linear unit re-reads with the
+    /// matching length factor and the same millimetre geometry: the unit
+    /// description, the divided coordinate values, and the reader's unit
+    /// conversion close the loop for every choice.
+    #[test]
+    fn length_units_round_trip_through_the_reader() {
+        let body = box_solid([0.0, 0.0, 0.0], 50.8, 25.4, 12.7).unwrap();
+        let expected_points = sorted_points(&body);
+        for (unit, marker) in [
+            (StepLengthUnit::Inch, "CONVERSION_BASED_UNIT('INCH',#"),
+            (StepLengthUnit::Foot, "CONVERSION_BASED_UNIT('FOOT',#"),
+            (StepLengthUnit::Metre, "SI_UNIT($,.METRE.)"),
+            (StepLengthUnit::Centimetre, "SI_UNIT(.CENTI.,.METRE.)"),
+        ] {
+            let options = StepWriteOptions {
+                length_unit: unit,
+                ..StepWriteOptions::default()
+            };
+            let text = write_step(&[&body], &options).unwrap();
+            assert!(text.contains(marker), "{unit:?}: missing {marker}:\n{text}");
+            let file = parse_step_text(&text);
+            let factor = file.units.length_to_mm;
+            assert!(
+                (factor - unit.mm_per_unit()).abs() < 1e-9,
+                "{unit:?}: length_to_mm {factor}"
+            );
+            let bodies = file
+                .instantiated_bodies(&Tolerances::spike())
+                .expect("bodies re-read");
+            assert_eq!(bodies.len(), 1, "{unit:?}");
+            assert_eq!(sorted_points(&bodies[0]), expected_points, "{unit:?}");
+        }
+    }
+
+    /// An inch-unit write of a body read from an inch file keeps the file's
+    /// own unit end to end: the seam pcurve, the line parameters and the
+    /// uncertainty all stay in inches and re-read to the same geometry.
+    #[test]
+    fn an_inch_body_rewrites_in_inches_and_closes() {
+        // The seam edge must ride its surface curve for the pcurves to be
+        // reachable from the file text (the same rewrites the seam test in
+        // the brep bridge makes).
+        let fixture = crate::brep::tests::CYLINDER_INCH_DEGREE_SEAM
+            .replace(
+                "#36=EDGE_CURVE('',#29,#31,#34,.T.);\n",
+                "#36=EDGE_CURVE('',#29,#31,#71,.T.);\n",
+            )
+            .replace(
+                "#37=EDGE_CURVE('',#29,#29,#26,.T.);\n",
+                "#37=EDGE_CURVE('',#29,#29,#86,.T.);\n",
+            );
+        let file = parse_step_text(&fixture);
+        let body = crate::brep::solid_body(&file, 58, &Tolerances::spike()).unwrap();
+        let expected_points = sorted_points(&body);
+        let options = StepWriteOptions {
+            length_unit: StepLengthUnit::Inch,
+            ..StepWriteOptions::default()
+        };
+        let text = write_step(&[&body], &options).unwrap();
+        assert!(text.contains("CONVERSION_BASED_UNIT('INCH',#"));
+        let back = parse_step_text(&text);
+        assert!((back.units.length_to_mm - 25.4).abs() < 1e-9);
+        assert!(back.unsupported.is_empty(), "{:?}", back.unsupported);
+        let bodies = back.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(sorted_points(&bodies[0]), expected_points);
+        // A seam pcurve still resolves its parameter space in the file's
+        // unit: the seam v at mid-height is 1 inch.
+        let side = (0..bodies[0].topo().len_faces())
+            .map(|fi| FaceId(fi as u32))
+            .find(|id| matches!(bodies[0].face(*id).unwrap().surface, Surface::Cylinder(_)))
+            .unwrap();
+        let seam = bodies[0]
+            .topo()
+            .face_loops(side)
+            .unwrap()
+            .iter()
+            .flat_map(|lp| &lp.uses)
+            .map(|u| u.edge)
+            .find(|&e| {
+                let geometry = bodies[0].edge(e).unwrap();
+                !geometry.degenerated
+                    && bodies[0].topo().edge_start(e) != bodies[0].topo().edge_end(e)
+            })
+            .unwrap();
+        let geometry = bodies[0].edge(seam).unwrap();
+        let mid = 0.5 * (geometry.range.0 + geometry.range.1);
+        // The attached pcurve resolves in the body's kernel space: the seam
+        // v at mid-height is 25.4 mm (the file's own inch value round-trips
+        // through the unit conversion).
+        let uv = bodies[0]
+            .edge_parameter_to_uv_for_use(side, seam, ocad_topo::Sense::Forward, mid)
+            .unwrap();
+        assert!((uv.y - 25.4).abs() < 1e-9, "seam v {uv:?}");
     }
 }

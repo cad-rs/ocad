@@ -1568,7 +1568,7 @@ pub type LoadedEdgeGeometry = EdgeGeometry;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::geom::GeometryMapper;
     use crate::parser::Driver;
@@ -2204,7 +2204,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     // degrees), the rims and caps carry circle pcurves, every length is
     // authored in inches. The whole chain runs on file text only: parse,
     // build, then consume the pcurves in tessellation.
-    const CYLINDER_INCH_DEGREE_SEAM: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+    pub(crate) const CYLINDER_INCH_DEGREE_SEAM: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
 #2=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n\
 #3=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1);\n\
