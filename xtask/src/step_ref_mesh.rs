@@ -2,6 +2,16 @@
 //! reference tool's mesh at a fine tolerance, cache it in the
 //! step-conformance binary mesh format, and parse its ASCII shape dump.
 //!
+//! The reference tool's mesher coarsens a face's interior to twice its
+//! tolerance by default, and only controls surface deflection on swept and
+//! spline faces; a face whose tolerance reaches ~0.1 model units is then
+//! meshed an order of magnitude coarser than the requested deflection. The
+//! invocation therefore forces the face deflection to the requested value
+//! and enables surface deflection control on every surface type, so the
+//! reference mesh honors the tolerance it is named for. The cache name
+//! carries a suffix so a cache built under the old invocation is never
+//! mistaken for one built under this rule.
+//!
 //! The invocation knowledge reuses the DRAW environment helper from
 //! `audit_step`; provenance and the tolerance convention live in
 //! `docs/tech-selection.md`, TS-24.
@@ -29,7 +39,7 @@ pub(crate) fn load_or_build(
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or_else(|| format!("bad part stem {}", part.display()))?;
-    let cache = cache_dir.join(format!("{stem}-{tolerance}.bin"));
+    let cache = cache_dir.join(format!("{stem}-{tolerance}-strict.bin"));
     if !refresh && cache.is_file() {
         if let Ok(mesh) = read_mesh_bin(&cache) {
             return Ok(mesh);
@@ -64,6 +74,26 @@ impl Drop for RunDir {
     }
 }
 
+fn tcl_path(p: &Path) -> Result<String, String> {
+    let text = p.to_string_lossy().replace('\\', "/");
+    if text.contains('}') || text.contains('\n') || text.contains('\r') {
+        return Err(format!(
+            "path cannot be quoted in the run script: {}",
+            p.display()
+        ));
+    }
+    Ok(format!("{{{text}}}"))
+}
+
+fn reference_script(part: &Path, tolerance: f64, brep: &Path) -> Result<String, String> {
+    Ok(format!(
+        "pload ALL\nstepread {} st *\ntpcompound res\nincmesh res {} -force_face_def 1 -surf_def_all 1\nwritebrep res {} -triangles 1\nputs REF_DONE\nexit\n",
+        tcl_path(part)?,
+        tolerance,
+        tcl_path(brep)?
+    ))
+}
+
 fn build_reference(
     part: &Path,
     occt_root: Option<&Path>,
@@ -83,22 +113,7 @@ fn build_reference(
     let script_path = run_dir.join("run.tcl");
     let brep_path = run_dir.join("shape.brep");
     let log_path = run_dir.join("log.txt");
-    let tcl_path = |p: &Path| -> Result<String, String> {
-        let text = p.to_string_lossy().replace('\\', "/");
-        if text.contains('}') || text.contains('\n') || text.contains('\r') {
-            return Err(format!(
-                "path cannot be quoted in the run script: {}",
-                p.display()
-            ));
-        }
-        Ok(format!("{{{text}}}"))
-    };
-    let script = format!(
-        "pload ALL\nstepread {} st *\ntpcompound res\nincmesh res {}\nwritebrep res {} -triangles 1\nputs REF_DONE\nexit\n",
-        tcl_path(part)?,
-        tolerance,
-        tcl_path(&brep_path)?
-    );
+    let script = reference_script(part, tolerance, &brep_path)?;
     fs::write(&script_path, script)
         .map_err(|e| format!("cannot write {}: {e}", script_path.display()))?;
     let log_file = fs::File::create(&log_path)
@@ -276,6 +291,18 @@ fn parse_brep(path: &Path) -> Result<MeshBin, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_script_forces_the_requested_deflection_on_every_face() {
+        let script =
+            reference_script(Path::new("/tmp/a.stp"), 0.001, Path::new("/tmp/b.brep")).unwrap();
+        assert!(script.contains("stepread {/tmp/a.stp} st *"));
+        assert!(script.contains("incmesh res 0.001 -force_face_def 1 -surf_def_all 1"));
+        assert!(script.contains("writebrep res {/tmp/b.brep} -triangles 1"));
+        assert!(
+            reference_script(Path::new("/tmp/a}.stp"), 0.001, Path::new("/tmp/b.brep")).is_err()
+        );
+    }
 
     #[test]
     fn parses_triangulations_with_uv_and_triangles() {

@@ -300,10 +300,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                             // samples to faces. Triangle samples map
                             // directly; vertex samples (shared across faces
                             // by the pool) take any incident triangle's
-                            // face.
+                            // face. The label names the body and its own
+                            // face id, because a file with free-root bodies
+                            // prepends faces that shift the merged index.
                             if let Some(att) = att {
-                                let mut tri_face =
-                                    Vec::with_capacity(combined.triangles.len());
+                                let mut tri_face = Vec::with_capacity(combined.triangles.len());
                                 for (f, &c) in combined.face_counts.iter().enumerate() {
                                     tri_face.extend(std::iter::repeat(f as u32).take(c as usize));
                                 }
@@ -320,7 +321,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
                                     if ti == usize::MAX || ti >= tri_face.len() {
                                         "unknown".to_string()
                                     } else {
-                                        tri_face[ti].to_string()
+                                        match combined.face_labels.get(tri_face[ti] as usize) {
+                                            Some(&(body, face)) => {
+                                                format!("body {body} face {face}")
+                                            }
+                                            None => tri_face[ti].to_string(),
+                                        }
                                     }
                                 };
                                 let fwd_face = if att.fwd_sample < nv {
@@ -333,10 +339,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                                     row.detail.push_str("; ");
                                 }
                                 row.detail.push_str(&format!(
-                                    "worst m2s sample on face {fwd_face} at ({:.2},{:.2},{:.2}) (d {m2s:.4}); worst s2m point nearest our face {rev_face} (d {s2m:.4})",
+                                    "worst m2s sample on {fwd_face} at ({:.2},{:.2},{:.2}) (d {m2s:.4}); worst s2m point at ({:.2},{:.2},{:.2}) nearest our {rev_face} (d {s2m:.4})",
                                     att.fwd_point[0],
                                     att.fwd_point[1],
-                                    att.fwd_point[2]
+                                    att.fwd_point[2],
+                                    att.rev_point[0],
+                                    att.rev_point[1],
+                                    att.rev_point[2]
                                 ));
                             }
                         }
@@ -431,6 +440,8 @@ struct Combined {
     vertices: Vec<[f64; 3]>,
     triangles: Vec<[u32; 3]>,
     face_counts: Vec<u64>,
+    /// `(body index, face id)` of each entry in `face_counts`.
+    face_labels: Vec<(usize, u32)>,
     topo_vertices: Vec<[f64; 3]>,
     errors: Vec<String>,
 }
@@ -484,6 +495,7 @@ fn merge_body_mesh(out: &mut Combined, mesh: &BodyMesh, bi: usize) {
             count += 1;
         }
         out.face_counts.push(count);
+        out.face_labels.push((bi, face.face.0));
     }
     for err in &mesh.errors {
         out.errors
@@ -1212,21 +1224,13 @@ fn max_distance_at(
             let hi = (lo + CHUNK).min(count);
             (lo..hi).fold((0.0_f64, usize::MAX), |(bd, bi), i| {
                 let d = distance(sample(i));
-                if d > bd {
-                    (d, i)
-                } else {
-                    (bd, bi)
-                }
+                if d > bd { (d, i) } else { (bd, bi) }
             })
         })
         .reduce(
             || (0.0_f64, usize::MAX),
             |a, b| {
-                if b.0 > a.0 {
-                    b
-                } else {
-                    a
-                }
+                if b.0 > a.0 { b } else { a }
             },
         )
 }
