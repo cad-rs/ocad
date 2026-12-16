@@ -1,24 +1,30 @@
 //! Healing chain: defect analysis (H-01), sewing (H-02), tolerance repair
-//! (H-03), structured reports (H-08) and post-repair validation (H-10).
+//! (H-03), small-feature removal (H-04), orientation repair (H-05),
+//! structured reports (H-08), the one-shot heal pipeline (H-09) and
+//! post-repair validation (H-10).
 //!
-//! The first slice works on [`ocad_brep::Body`] values: analysis reports
+//! All passes work on [`ocad_brep::Body`] values: analysis reports
 //! free/non-manifold edges, edge orientation pairing, endpoint gaps, short
 //! edges, small faces, coincident vertices and inverted solids; sewing
 //! clusters vertices and coincident edges within a tolerance, builds the
 //! connected shells and wraps closed shells into solids; tolerance repair
 //! recomputes edge, face and shell tolerances from the measured endpoint,
-//! boundary and pcurve deviations. Repairs never mutate their input.
+//! boundary (including spline and offset carriers) and pcurve deviations;
+//! orientation repair propagates consistent loop winding across shared
+//! edges and turns closed shells outward; small-feature removal collapses
+//! short edges and drops faces whose boundary emptied with them. Repairs
+//! never mutate their input.
 //!
 //! See docs/requirements.md 4.3 for the full healing catalogue; deeper
-//! repairs (small-face merging, trimming rebuilds, gap fitting, feature
-//! removal) build on this slice.
+//! repairs (trim/pcurve rebuilds, strip-face merging, feature removal)
+//! build on this slice.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::Point3;
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_math::Tolerances;
-use ocad_topo::{EdgeId, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
+use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
 /// Thresholds and tolerances for healing passes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -169,6 +175,22 @@ pub enum HealAction {
         /// Largest deviation accepted while clamping vertices.
         max_deviation: f64,
     },
+    /// Faces and shells were re-oriented (H-05).
+    OrientationRepaired {
+        /// Faces whose loops were reversed and sense toggled.
+        flipped_faces: usize,
+        /// Shells re-oriented as a whole for their solid's outward side.
+        flipped_shells: usize,
+    },
+    /// Short edges were collapsed and small faces removed (H-04).
+    SmallFeaturesRemoved {
+        /// Edges dropped by vertex collapse.
+        collapsed_edges: usize,
+        /// Faces dropped with them.
+        removed_faces: usize,
+        /// Vertex pairs merged.
+        merged_vertices: usize,
+    },
 }
 
 /// Structured healing report (H-08): findings, actions, residual findings
@@ -200,6 +222,33 @@ pub struct SewResult {
     /// Sewn body (inputs unchanged).
     pub body: Body,
     /// Findings and actions.
+    pub report: HealingReport,
+}
+
+/// A body after orientation repair plus its report.
+#[derive(Debug, Clone)]
+pub struct OrientationRepair {
+    /// Repaired body (input unchanged).
+    pub body: Body,
+    /// Findings and actions.
+    pub report: HealingReport,
+}
+
+/// A body after small-feature removal plus its report.
+#[derive(Debug, Clone)]
+pub struct SmallRepair {
+    /// Repaired body (input unchanged).
+    pub body: Body,
+    /// Findings and actions.
+    pub report: HealingReport,
+}
+
+/// A body after the one-shot heal pipeline plus its report (H-09).
+#[derive(Debug, Clone)]
+pub struct HealResult {
+    /// Healed body (input unchanged).
+    pub body: Body,
+    /// Findings and actions across every step.
     pub report: HealingReport,
 }
 
@@ -355,8 +404,118 @@ fn surface_distance(surface: &Surface, point: Point3<f64>) -> Option<f64> {
             let on_surface = surface.point(u, v).ok()?;
             Some((on_surface - point).norm())
         }
-        Surface::Spline(_) | Surface::Offset(_) => None,
+        Surface::Spline(_) | Surface::Offset(_) => {
+            let (_, on_surface) = closest_on_surface(surface, point)?;
+            Some((on_surface - point).norm())
+        }
     }
+}
+
+/// Closest point on a spline or offset carrier: a coarse parameter grid
+/// finds the basin, Gauss-Newton with backtracking refines it. The
+/// analytic `surface_to_uv` table has no inverse for these carriers.
+fn closest_on_surface(surface: &Surface, point: Point3<f64>) -> Option<((f64, f64), Point3<f64>)> {
+    match surface {
+        Surface::Spline(spline) => {
+            let ((u0, u1), (v0, v1)) = spline.domain();
+            project_on_grid(surface, point, (u0, u1), (v0, v1))
+        }
+        Surface::Offset(offset) => match &offset.basis {
+            Surface::Spline(basis) => {
+                let ((u0, u1), (v0, v1)) = basis.domain();
+                project_on_grid(surface, point, (u0, u1), (v0, v1))
+            }
+            // The analytic normal field is shared with the offset, so the
+            // basis foot carries the closest offset point.
+            _ => {
+                let (u, v) = ocad_topoalgo::surface_to_uv(&offset.basis, point).ok()?;
+                let on_surface = surface.point(u, v).ok()?;
+                Some(((u, v), on_surface))
+            }
+        },
+        _ => None,
+    }
+}
+
+fn project_on_grid(
+    surface: &Surface,
+    point: Point3<f64>,
+    domain_u: (f64, f64),
+    domain_v: (f64, f64),
+) -> Option<((f64, f64), Point3<f64>)> {
+    if !(domain_u.0.is_finite()
+        && domain_u.1.is_finite()
+        && domain_v.0.is_finite()
+        && domain_v.1.is_finite())
+    {
+        return None;
+    }
+    const GRID: usize = 8;
+    let sample = |u: f64, v: f64| -> Option<f64> {
+        let q = surface.point(u, v).ok()?;
+        let d = (q - point).norm_squared();
+        d.is_finite().then_some(d)
+    };
+    let mut best = (domain_u.0, domain_v.0, f64::INFINITY);
+    for iu in 0..=GRID {
+        let u = domain_u.0 + (domain_u.1 - domain_u.0) * iu as f64 / GRID as f64;
+        for iv in 0..=GRID {
+            let v = domain_v.0 + (domain_v.1 - domain_v.0) * iv as f64 / GRID as f64;
+            if let Some(d) = sample(u, v) {
+                if d < best.2 {
+                    best = (u, v, d);
+                }
+            }
+        }
+    }
+    if !best.2.is_finite() {
+        return None;
+    }
+    let (mut u, mut v) = (best.0, best.1);
+    let mut current = best.2;
+    for _ in 0..64 {
+        let q = surface.point(u, v).ok()?;
+        let (du, dv) = surface.derivatives(u, v).ok()?;
+        let r = q - point;
+        let a = du.dot(&du);
+        let b = du.dot(&dv);
+        let c = dv.dot(&dv);
+        let gu = du.dot(&r);
+        let gv = dv.dot(&r);
+        let det = a * c - b * b;
+        let (step_u, step_v) = if det.abs() > 1e-18 * (a * c).max(1e-30) {
+            ((-gu * c + gv * b) / det, (-gv * a + gu * b) / det)
+        } else {
+            let scale = a.max(c).max(1e-30);
+            (-gu / scale, -gv / scale)
+        };
+        // Backtracking line search on the squared distance.
+        let mut alpha = 1.0;
+        let mut accepted = None;
+        for _ in 0..12 {
+            let next_u = (u + alpha * step_u).clamp(domain_u.0, domain_u.1);
+            let next_v = (v + alpha * step_v).clamp(domain_v.0, domain_v.1);
+            if let Some(d) = sample(next_u, next_v) {
+                if d < current {
+                    accepted = Some((next_u, next_v, d));
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        let Some((next_u, next_v, next_d)) = accepted else {
+            break;
+        };
+        let moved = (next_u - u).abs() + (next_v - v).abs();
+        u = next_u;
+        v = next_v;
+        current = next_d;
+        if moved < 1e-13 || current <= 1e-30 {
+            break;
+        }
+    }
+    let on_surface = surface.point(u, v).ok()?;
+    Some(((u, v), on_surface))
 }
 
 fn face_boundary_gap(body: &Body, face: FaceId) -> Option<f64> {
@@ -530,6 +689,7 @@ fn rebuild_body(
     edge_tolerances: &[f64],
     face_tolerances: &[f64],
     shell_tolerances: &[f64],
+    flips: &[bool],
 ) -> Result<Body, HealError> {
     let topo = body.topo();
     let mut rebuilt = Body::new();
@@ -581,7 +741,29 @@ fn rebuild_body(
             .get(index)
             .copied()
             .ok_or(HealError::Rebuild("face tolerance table"))?;
-        let new_face = rebuilt.add_face(loops, geometry.surface.clone(), geometry.sense, tolerance);
+        let flipped = flips.get(index).copied().unwrap_or(false);
+        let (loops, sense) = if flipped {
+            (
+                loops
+                    .into_iter()
+                    .map(|lp| Loop {
+                        uses: lp
+                            .uses
+                            .into_iter()
+                            .rev()
+                            .map(|use_| EdgeUse {
+                                edge: use_.edge,
+                                sense: use_.sense.flipped(),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                !geometry.sense,
+            )
+        } else {
+            (loops, geometry.sense)
+        };
+        let new_face = rebuilt.add_face(loops, geometry.surface.clone(), sense, tolerance);
         rebuilt
             .set_face_window(new_face, geometry.window)
             .map_err(|_| HealError::Rebuild("face window"))?;
@@ -589,8 +771,12 @@ fn rebuild_body(
             .set_face_outer(new_face, geometry.outer.clone())
             .map_err(|_| HealError::Rebuild("face outer bounds"))?;
         for pcurve in &geometry.pcurves {
+            let mut pcurve = pcurve.clone();
+            if flipped {
+                pcurve.sense = pcurve.sense.map(|sense| sense.flipped());
+            }
             rebuilt
-                .add_face_pcurve(new_face, pcurve.clone())
+                .add_face_pcurve(new_face, pcurve)
                 .map_err(|_| HealError::Rebuild("face pcurve"))?;
         }
     }
@@ -705,7 +891,13 @@ pub fn repair_tolerances(
         }
         *slot = tolerance;
     }
-    let rebuilt = rebuild_body(body, &edge_tolerances, &face_tolerances, &shell_tolerances)?;
+    let rebuilt = rebuild_body(
+        body,
+        &edge_tolerances,
+        &face_tolerances,
+        &shell_tolerances,
+        &[],
+    )?;
     let before = analyze(body, options);
     let after = analyze(&rebuilt, options);
     let report = HealingReport {
@@ -722,6 +914,434 @@ pub fn repair_tolerances(
     Ok(ToleranceRepair {
         body: rebuilt,
         report,
+    })
+}
+
+/// Signed volume contribution of one shell when the listed faces are flipped.
+fn shell_volume(body: &Body, faces: &[FaceUse], flips: &[bool], t: &Tolerances) -> Option<f64> {
+    let mut total = 0.0f64;
+    for use_ in faces {
+        let value = ocad_topoalgo::face_volume(
+            body,
+            &FaceUse {
+                face: use_.face,
+                sense: Sense::Forward,
+            },
+            t,
+        )
+        .ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        let flipped = flips.get(use_.face.0 as usize).copied().unwrap_or(false);
+        total += if flipped { -value } else { value };
+    }
+    Some(total)
+}
+
+/// Repairs face and shell orientation (H-05): faces sharing an edge must
+/// traverse it in opposite directions, and closed shells must face outwards
+/// (outer shells) or inwards (void shells). The input is never mutated.
+pub fn repair_orientation(
+    body: &Body,
+    options: &HealingOptions,
+) -> Result<OrientationRepair, HealError> {
+    validate_options(options)?;
+    let t = options.tolerances;
+    let topo = body.topo();
+    let defects = analyze(body, options).defects;
+    let mut flips = vec![false; topo.len_faces()];
+    // Face adjacency over manifold edges: `same` means both uses run the
+    // same way, so exactly one of the two faces must flip.
+    let mut edge_uses: BTreeMap<EdgeId, Vec<(usize, Sense)>> = BTreeMap::new();
+    for face_index in 0..topo.len_faces() {
+        let face = FaceId(face_index as u32);
+        let Some(loops) = topo.face_loops(face) else {
+            continue;
+        };
+        for lp in loops {
+            for use_ in &lp.uses {
+                edge_uses
+                    .entry(use_.edge)
+                    .or_default()
+                    .push((face_index, use_.sense));
+            }
+        }
+    }
+    let mut adjacency: Vec<Vec<(usize, bool)>> = vec![Vec::new(); topo.len_faces()];
+    for uses in edge_uses.values() {
+        if uses.len() != 2 {
+            continue;
+        }
+        let (a, sense_a) = uses[0];
+        let (b, sense_b) = uses[1];
+        if a == b {
+            continue;
+        }
+        let same = sense_a == sense_b;
+        adjacency[a].push((b, same));
+        adjacency[b].push((a, same));
+    }
+    let mut visited = vec![false; topo.len_faces()];
+    for seed in 0..topo.len_faces() {
+        if visited[seed] {
+            continue;
+        }
+        visited[seed] = true;
+        let mut queue = vec![seed];
+        while let Some(current) = queue.pop() {
+            for &(next, same) in &adjacency[current] {
+                if visited[next] {
+                    continue;
+                }
+                visited[next] = true;
+                flips[next] = flips[current] ^ same;
+                queue.push(next);
+            }
+        }
+    }
+    // Closed shells: the outer shell must contribute positive volume and a
+    // void shell negative; flip the whole shell when the seeded component
+    // landed the other way.
+    let mut roles: BTreeMap<ShellId, bool> = BTreeMap::new();
+    for solid_index in 0..topo.len_solids() {
+        let solid = SolidId(solid_index as u32);
+        let Ok(data) = body.solid(solid) else {
+            continue;
+        };
+        roles.entry(data.shell).or_insert(true);
+        for &void in &data.voids {
+            roles.entry(void).or_insert(false);
+        }
+    }
+    let mut flipped_shells = 0usize;
+    for (shell, want_positive) in roles {
+        let Some(faces) = topo.shell_faces(shell) else {
+            continue;
+        };
+        let Some(volume) = shell_volume(body, faces, &flips, &t) else {
+            continue;
+        };
+        if (volume > 0.0) != want_positive {
+            for use_ in faces {
+                flips[use_.face.0 as usize] ^= true;
+            }
+            flipped_shells += 1;
+        }
+    }
+    let flipped_faces = flips.iter().filter(|&&flip| flip).count();
+    let edge_tolerances: Vec<f64> = (0..topo.len_edges())
+        .map(|index| {
+            body.edge(EdgeId(index as u32))
+                .map(|geometry| geometry.tolerance)
+                .unwrap_or(t.linear)
+        })
+        .collect();
+    let face_tolerances: Vec<f64> = (0..topo.len_faces())
+        .map(|index| {
+            body.face(FaceId(index as u32))
+                .map(|geometry| geometry.tolerance)
+                .unwrap_or(t.linear)
+        })
+        .collect();
+    let shell_tolerances: Vec<f64> = (0..topo.len_shells())
+        .map(|index| {
+            body.shell_tolerance(ShellId(index as u32))
+                .unwrap_or(t.linear)
+        })
+        .collect();
+    let rebuilt = rebuild_body(
+        body,
+        &edge_tolerances,
+        &face_tolerances,
+        &shell_tolerances,
+        &flips,
+    )?;
+    let residual = analyze(&rebuilt, options).defects;
+    let actions = if flipped_faces > 0 {
+        vec![HealAction::OrientationRepaired {
+            flipped_faces,
+            flipped_shells,
+        }]
+    } else {
+        Vec::new()
+    };
+    Ok(OrientationRepair {
+        body: rebuilt,
+        report: HealingReport {
+            defects,
+            actions,
+            residual,
+            max_deviation: 0.0,
+        },
+    })
+}
+
+/// Removes small features (H-04): collapses edges shorter than
+/// `short_edge_length` by merging their endpoint vertices, drops the
+/// collapsed edges from every loop, and drops faces whose boundary emptied
+/// with them. The input is never mutated.
+pub fn remove_small_features(
+    body: &Body,
+    options: &HealingOptions,
+) -> Result<SmallRepair, HealError> {
+    validate_options(options)?;
+    let t = options.tolerances;
+    let topo = body.topo();
+    let defects = analyze(body, options).defects;
+    let mut dropped_edge = vec![false; topo.len_edges()];
+    let mut dsu = Dsu::new(topo.len_vertices());
+    let mut merged_vertices = 0usize;
+    let mut max_deviation = 0.0f64;
+    for (index, dropped) in dropped_edge.iter_mut().enumerate() {
+        let edge = EdgeId(index as u32);
+        let geometry = body
+            .edge(edge)
+            .map_err(|_| HealError::Missing("edge geometry"))?;
+        if geometry.degenerated {
+            continue;
+        }
+        let Some(length) = edge_length(geometry) else {
+            continue;
+        };
+        if length > options.short_edge_length {
+            continue;
+        }
+        let start = topo
+            .edge_start(edge)
+            .ok_or(HealError::Missing("edge start"))?;
+        let end = topo.edge_end(edge).ok_or(HealError::Missing("edge end"))?;
+        let p_start = body
+            .point(start)
+            .map_err(|_| HealError::Missing("vertex point"))?;
+        let p_end = body
+            .point(end)
+            .map_err(|_| HealError::Missing("vertex point"))?;
+        let gap = (p_start - p_end).norm();
+        if gap > options.max_tolerance {
+            continue;
+        }
+        if dsu.find(start.0 as usize) != dsu.find(end.0 as usize) {
+            dsu.union(start.0 as usize, end.0 as usize);
+            merged_vertices += 1;
+        }
+        *dropped = true;
+        max_deviation = max_deviation.max(gap);
+    }
+    if !dropped_edge.iter().any(|&dropped| dropped) {
+        let residual = analyze(body, options).defects;
+        return Ok(SmallRepair {
+            body: body.clone(),
+            report: HealingReport {
+                defects,
+                actions: Vec::new(),
+                residual,
+                max_deviation: 0.0,
+            },
+        });
+    }
+    let mut out = Body::new();
+    let mut vertex_map = vec![VertexId(0); topo.len_vertices()];
+    let mut root_vertices: BTreeMap<usize, VertexId> = BTreeMap::new();
+    for (index, slot) in vertex_map.iter_mut().enumerate() {
+        let root = dsu.find(index);
+        let mapped = if let Some(&existing) = root_vertices.get(&root) {
+            existing
+        } else {
+            let point = body
+                .point(VertexId(root as u32))
+                .map_err(|_| HealError::Missing("vertex point"))?;
+            let id = out.add_vertex(point);
+            root_vertices.insert(root, id);
+            id
+        };
+        *slot = mapped;
+    }
+    let mut edge_map: Vec<Option<EdgeId>> = vec![None; topo.len_edges()];
+    for (index, &dropped) in dropped_edge.iter().enumerate() {
+        if dropped {
+            continue;
+        }
+        let edge = EdgeId(index as u32);
+        let geometry = body
+            .edge(edge)
+            .map_err(|_| HealError::Missing("edge geometry"))?;
+        let start_old = topo
+            .edge_start(edge)
+            .ok_or(HealError::Missing("edge start"))?;
+        let end_old = topo.edge_end(edge).ok_or(HealError::Missing("edge end"))?;
+        let start = vertex_map[start_old.0 as usize];
+        let end = vertex_map[end_old.0 as usize];
+        if geometry.degenerated {
+            let id = out
+                .add_degenerated_edge(start, geometry.tolerance)
+                .ok_or(HealError::Rebuild("degenerated edge"))?;
+            edge_map[index] = Some(id);
+            continue;
+        }
+        let p0 = geometry.curve.point(geometry.range.0).ok();
+        let p1 = geometry.curve.point(geometry.range.1).ok();
+        let q0 = out
+            .point(start)
+            .map_err(|_| HealError::Missing("vertex point"))?;
+        let q1 = out
+            .point(end)
+            .map_err(|_| HealError::Missing("vertex point"))?;
+        let gap = match (p0, p1) {
+            (Some(p0), Some(p1)) => (p0 - q0)
+                .norm()
+                .max((p1 - q1).norm())
+                .min((p0 - q1).norm().max((p1 - q0).norm())),
+            _ => 0.0,
+        };
+        if gap > options.max_tolerance {
+            return Err(HealError::ToleranceTooLarge {
+                tolerance: gap,
+                limit: options.max_tolerance,
+            });
+        }
+        max_deviation = max_deviation.max(gap);
+        let id = out
+            .add_edge(
+                start,
+                end,
+                geometry.curve.clone(),
+                geometry.range,
+                geometry.tolerance.max(gap).max(t.linear),
+            )
+            .ok_or(HealError::Rebuild("edge"))?;
+        edge_map[index] = Some(id);
+    }
+    let mut face_map: Vec<Option<FaceId>> = vec![None; topo.len_faces()];
+    let mut removed_faces = 0usize;
+    for (index, face_slot) in face_map.iter_mut().enumerate() {
+        let face = FaceId(index as u32);
+        let geometry = body
+            .face(face)
+            .map_err(|_| HealError::Missing("face geometry"))?;
+        let source_loops = topo
+            .face_loops(face)
+            .ok_or(HealError::Missing("face loops"))?;
+        let mut loops = Vec::with_capacity(source_loops.len());
+        let mut outer = Vec::with_capacity(source_loops.len());
+        for (loop_index, lp) in source_loops.iter().enumerate() {
+            let mut uses = Vec::with_capacity(lp.uses.len());
+            for use_ in &lp.uses {
+                if let Some(new_edge) = edge_map.get(use_.edge.0 as usize).copied().flatten() {
+                    uses.push(EdgeUse {
+                        edge: new_edge,
+                        sense: use_.sense,
+                    });
+                }
+            }
+            if !uses.is_empty() {
+                loops.push(Loop { uses });
+                outer.push(
+                    geometry
+                        .outer
+                        .get(loop_index)
+                        .copied()
+                        .unwrap_or(loop_index == 0),
+                );
+            }
+        }
+        if loops.is_empty() {
+            removed_faces += 1;
+            continue;
+        }
+        let new_face = out.add_face(
+            loops,
+            geometry.surface.clone(),
+            geometry.sense,
+            geometry.tolerance,
+        );
+        out.set_face_window(new_face, geometry.window)
+            .map_err(|_| HealError::Rebuild("face window"))?;
+        out.set_face_outer(new_face, outer)
+            .map_err(|_| HealError::Rebuild("face outer bounds"))?;
+        for pcurve in &geometry.pcurves {
+            if let Some(new_edge) = edge_map.get(pcurve.edge.0 as usize).copied().flatten() {
+                let mut mapped = pcurve.clone();
+                mapped.edge = new_edge;
+                out.add_face_pcurve(new_face, mapped)
+                    .map_err(|_| HealError::Rebuild("face pcurve"))?;
+            }
+        }
+        *face_slot = Some(new_face);
+    }
+    for index in 0..topo.len_shells() {
+        let shell = ShellId(index as u32);
+        let faces = topo
+            .shell_faces(shell)
+            .ok_or(HealError::Missing("shell faces"))?;
+        let mut mapped = Vec::new();
+        for use_ in faces {
+            if let Some(new_face) = face_map.get(use_.face.0 as usize).copied().flatten() {
+                mapped.push(FaceUse {
+                    face: new_face,
+                    sense: use_.sense,
+                });
+            }
+        }
+        let tolerance = body.shell_tolerance(shell).unwrap_or(t.linear);
+        out.add_shell(mapped, tolerance);
+    }
+    for index in 0..topo.len_solids() {
+        let solid = SolidId(index as u32);
+        let data = body.solid(solid).map_err(|_| HealError::Missing("solid"))?;
+        out.add_solid_with_voids(data.shell, data.voids)
+            .ok_or(HealError::Rebuild("solid"))?;
+    }
+    out.orientation = body.orientation;
+    let collapsed_edges = dropped_edge.iter().filter(|&&dropped| dropped).count();
+    let residual = analyze(&out, options).defects;
+    Ok(SmallRepair {
+        body: out,
+        report: HealingReport {
+            defects,
+            actions: vec![HealAction::SmallFeaturesRemoved {
+                collapsed_edges,
+                removed_faces,
+                merged_vertices,
+            }],
+            residual,
+            max_deviation,
+        },
+    })
+}
+
+/// One-shot heal pipeline (H-09): orientation repair, small-feature removal
+/// and tolerance recomputation, in that order, with a combined report.
+pub fn heal(body: &Body, options: &HealingOptions) -> Result<HealResult, HealError> {
+    validate_options(options)?;
+    let defects = analyze(body, options).defects;
+    let mut actions = Vec::new();
+    let mut max_deviation = 0.0f64;
+    let oriented = repair_orientation(body, options)?;
+    actions.extend(oriented.report.actions);
+    max_deviation = max_deviation.max(oriented.report.max_deviation);
+    let small = remove_small_features(&oriented.body, options)?;
+    actions.extend(small.report.actions);
+    max_deviation = max_deviation.max(small.report.max_deviation);
+    let tolerances = repair_tolerances(&small.body, options);
+    let final_body = match tolerances {
+        Ok(repair) => {
+            actions.extend(repair.report.actions);
+            max_deviation = max_deviation.max(repair.report.max_deviation);
+            repair.body
+        }
+        Err(HealError::ToleranceTooLarge { .. }) => small.body,
+        Err(error) => return Err(error),
+    };
+    let residual = analyze(&final_body, options).defects;
+    Ok(HealResult {
+        body: final_body,
+        report: HealingReport {
+            defects,
+            actions,
+            residual,
+            max_deviation,
+        },
     })
 }
 
@@ -1303,6 +1923,310 @@ mod tests {
                 .iter()
                 .any(|defect| matches!(defect, Defect::SmallFace { .. }))
         );
+    }
+
+    #[test]
+    fn spline_and_offset_faces_report_their_boundary_gaps() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let t = Tolerances::spike();
+        let build = |surface: Surface| -> Body {
+            let corners = unit_square();
+            let mut body = Body::new();
+            let mut vertices = Vec::with_capacity(4);
+            for &corner in &corners {
+                vertices.push(body.add_vertex(corner));
+            }
+            let mut uses = Vec::with_capacity(4);
+            for index in 0..4 {
+                let from = corners[index];
+                let to = corners[(index + 1) % 4];
+                let delta = to - from;
+                let length = delta.norm();
+                let line = Line3::try_new(from, delta / length).unwrap();
+                let edge = body
+                    .add_edge(
+                        vertices[index],
+                        vertices[(index + 1) % 4],
+                        Curve3::Line(line),
+                        (0.0, length),
+                        t.linear,
+                    )
+                    .unwrap();
+                uses.push(EdgeUse {
+                    edge,
+                    sense: Sense::Forward,
+                });
+            }
+            body.add_face(vec![Loop { uses }], surface, true, t.linear);
+            body
+        };
+        let shift = 2.0e-3;
+        let spline_at = |z: f64| {
+            let controls = vec![
+                nalgebra::Vector4::new(0.0, 0.0, z, 1.0),
+                nalgebra::Vector4::new(1.0, 0.0, z, 1.0),
+                nalgebra::Vector4::new(0.0, 1.0, z, 1.0),
+                nalgebra::Vector4::new(1.0, 1.0, z, 1.0),
+            ];
+            ocad_geom::BSplineSurface::try_new(
+                1,
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+                controls,
+            )
+            .unwrap()
+        };
+        let spline_body = build(Surface::Spline(spline_at(shift)));
+        let analysis = analyze(&spline_body, &options);
+        let gap = analysis
+            .defects
+            .iter()
+            .find_map(|defect| match defect {
+                Defect::FaceBoundaryGap { gap, .. } => Some(*gap),
+                _ => None,
+            })
+            .expect("spline boundary gap missing");
+        assert!((gap - shift).abs() < 1e-6, "spline gap {gap}");
+
+        let offset_body = build(Surface::Offset(Box::new(ocad_brep::OffsetSurface {
+            basis: Surface::Spline(spline_at(0.0)),
+            distance: shift,
+        })));
+        let analysis = analyze(&offset_body, &options);
+        let gap = analysis
+            .defects
+            .iter()
+            .find_map(|defect| match defect {
+                Defect::FaceBoundaryGap { gap, .. } => Some(*gap),
+                _ => None,
+            })
+            .expect("offset boundary gap missing");
+        assert!((gap - shift).abs() < 1e-6, "offset gap {gap}");
+    }
+
+    #[test]
+    fn orientation_repair_fixes_inverted_solids_and_mismatched_uses() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let t = Tolerances::spike();
+        let faces = cube_faces();
+        let bodies: Vec<Body> = faces
+            .into_iter()
+            .map(|corners| quad_sheet(corners, Vector3::zeros(), None))
+            .collect();
+        let refs: Vec<&Body> = bodies.iter().collect();
+        let sewn = sew(&refs, &options).unwrap();
+        let cube = sewn.body;
+        let face_count = cube.topo().len_faces();
+        let edge_tol = vec![t.linear; cube.topo().len_edges()];
+        let face_tol = vec![t.linear; face_count];
+        let shell_tol = vec![t.linear; cube.topo().len_shells()];
+
+        // Inverted solid: every face reversed -> volume negative.
+        let inverted = rebuild_body(
+            &cube,
+            &edge_tol,
+            &face_tol,
+            &shell_tol,
+            &vec![true; face_count],
+        )
+        .unwrap();
+        let volume = ocad_topoalgo::solid_volume(&inverted, SolidId(0), &t).unwrap();
+        assert!((volume + 8.0).abs() < 1e-9, "inverted volume {volume}");
+        assert!(
+            analyze(&inverted, &options)
+                .defects
+                .iter()
+                .any(|defect| matches!(defect, Defect::InvertedSolid { .. }))
+        );
+        let repaired = repair_orientation(&inverted, &options).unwrap();
+        let volume = ocad_topoalgo::solid_volume(&repaired.body, SolidId(0), &t).unwrap();
+        assert!((volume - 8.0).abs() < 1e-9, "repaired volume {volume}");
+        assert!(analyze(&repaired.body, &options).is_valid());
+        assert!(repaired.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::OrientationRepaired {
+                flipped_faces: 6,
+                ..
+            }
+        )));
+
+        // One face flipped: edge uses agree on its four edges, so the
+        // repair flips that face back and restores the volume.
+        let mut flips = vec![false; face_count];
+        flips[0] = true;
+        let mismatched = rebuild_body(&cube, &edge_tol, &face_tol, &shell_tol, &flips).unwrap();
+        assert!(
+            analyze(&mismatched, &options)
+                .defects
+                .iter()
+                .any(|defect| matches!(defect, Defect::UnmatchedEdgeOrientation { .. }))
+        );
+        let repaired = repair_orientation(&mismatched, &options).unwrap();
+        let volume = ocad_topoalgo::solid_volume(&repaired.body, SolidId(0), &t).unwrap();
+        assert!((volume - 8.0).abs() < 1e-9, "repaired volume {volume}");
+        let residual = analyze(&repaired.body, &options);
+        assert!(
+            !residual
+                .defects
+                .iter()
+                .any(|defect| matches!(defect, Defect::UnmatchedEdgeOrientation { .. })),
+            "{:?}",
+            residual.defects
+        );
+    }
+
+    #[test]
+    fn small_feature_removal_collapses_short_edges_and_drops_emptied_faces() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let t = Tolerances::spike();
+        let build = |corners: &[Point3<f64>]| -> Body {
+            let mut body = Body::new();
+            let mut vertices = Vec::with_capacity(corners.len());
+            for &corner in corners {
+                vertices.push(body.add_vertex(corner));
+            }
+            let mut uses = Vec::with_capacity(corners.len());
+            for index in 0..corners.len() {
+                let from = corners[index];
+                let to = corners[(index + 1) % corners.len()];
+                let delta = to - from;
+                let length = delta.norm();
+                let line = Line3::try_new(from, delta / length).unwrap();
+                let edge = body
+                    .add_edge(
+                        vertices[index],
+                        vertices[(index + 1) % corners.len()],
+                        Curve3::Line(line),
+                        (0.0, length),
+                        t.linear,
+                    )
+                    .unwrap();
+                uses.push(EdgeUse {
+                    edge,
+                    sense: Sense::Forward,
+                });
+            }
+            let plane = Plane::try_new(
+                corners[0],
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap();
+            let face = body.add_face(vec![Loop { uses }], Surface::Plane(plane), true, t.linear);
+            body.add_shell(
+                vec![FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                }],
+                t.linear,
+            );
+            body
+        };
+        let pentagon = build(&[
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0 + 1.0e-8, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        ]);
+        let repair = remove_small_features(&pentagon, &options).unwrap();
+        assert_eq!(repair.body.topo().len_edges(), 4);
+        assert_eq!(repair.body.topo().len_vertices(), 4);
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        let loops = repair.body.topo().face_loops(FaceId(0)).unwrap();
+        assert_eq!(loops[0].uses.len(), 4);
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::SmallFeaturesRemoved {
+                collapsed_edges: 1,
+                removed_faces: 0,
+                merged_vertices: 1,
+            }
+        )));
+        let residual = analyze(&repair.body, &options);
+        assert!(
+            !residual
+                .defects
+                .iter()
+                .any(|defect| matches!(defect, Defect::ShortEdge { .. })),
+            "{:?}",
+            residual.defects
+        );
+
+        let tiny = build(&[
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0e-8, 0.0, 0.0),
+            Point3::new(1.0e-8, 1.0e-8, 0.0),
+            Point3::new(0.0, 1.0e-8, 0.0),
+        ]);
+        let repair = remove_small_features(&tiny, &options).unwrap();
+        assert_eq!(repair.body.topo().len_edges(), 0);
+        assert_eq!(repair.body.topo().len_faces(), 0);
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::SmallFeaturesRemoved {
+                collapsed_edges: 4,
+                removed_faces: 1,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn one_shot_heal_repairs_orientation_and_tolerances() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let t = Tolerances::spike();
+        let faces = cube_faces();
+        let bodies: Vec<Body> = faces
+            .into_iter()
+            .map(|corners| quad_sheet(corners, Vector3::zeros(), None))
+            .collect();
+        let refs: Vec<&Body> = bodies.iter().collect();
+        let sewn = sew(&refs, &options).unwrap();
+        let cube = sewn.body;
+        let inverted = rebuild_body(
+            &cube,
+            &vec![t.linear; cube.topo().len_edges()],
+            &vec![t.linear; cube.topo().len_faces()],
+            &vec![t.linear; cube.topo().len_shells()],
+            &vec![true; cube.topo().len_faces()],
+        )
+        .unwrap();
+        let healed = heal(&inverted, &options).unwrap();
+        let volume = ocad_topoalgo::solid_volume(&healed.body, SolidId(0), &t).unwrap();
+        assert!((volume - 8.0).abs() < 1e-9, "healed volume {volume}");
+        assert!(
+            healed
+                .report
+                .actions
+                .iter()
+                .any(|action| matches!(action, HealAction::OrientationRepaired { .. }))
+        );
+        assert!(
+            healed
+                .report
+                .actions
+                .iter()
+                .any(|action| matches!(action, HealAction::TolerancesRecomputed { .. }))
+        );
+        assert!(analyze(&healed.body, &options).is_valid());
+
+        // A body with a small boundary gap gets its tolerances raised.
+        let gapped = quad_sheet(
+            unit_square(),
+            Vector3::new(0.0, 0.0, 2.0e-3),
+            Some((1, Vector3::new(0.0, 0.0, 5.0e-4))),
+        );
+        let healed = heal(&gapped, &options).unwrap();
+        assert!(
+            !healed
+                .report
+                .residual
+                .iter()
+                .any(|defect| matches!(defect, Defect::FaceBoundaryGap { .. }))
+        );
+        assert!(healed.report.max_deviation >= 2.0e-3);
     }
 
     #[test]
