@@ -32,7 +32,8 @@ use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, VertexId};
 
 use crate::geom::{
-    EdgeCurveRecord, MappedCurve, MappedFile, MappedPoint, MappedSurface, VertexLoopRecord,
+    BoundRecord, EdgeCurveRecord, FaceRecord, LoopRecord, MappedCurve, MappedFile, MappedPoint,
+    MappedSurface, OrientedEdgeRecord, ShellRecord, VertexLoopRecord, VertexPointRecord,
 };
 
 /// Largest vertex-to-curve gap accepted at import (internal millimetres
@@ -857,6 +858,34 @@ fn resolve_shell(file: &MappedFile, id: u64) -> Result<ResolvedShell, BrepError>
     }
 }
 
+/// Id-keyed views over the flat record lists, so shell assembly and body
+/// building stop rescanning them linearly per lookup.
+struct RecordIndex<'a> {
+    shells: BTreeMap<u64, &'a ShellRecord>,
+    faces: BTreeMap<u64, &'a FaceRecord>,
+    bounds: BTreeMap<u64, &'a BoundRecord>,
+    loops: BTreeMap<u64, &'a LoopRecord>,
+    vertex_loops: BTreeMap<u64, &'a VertexLoopRecord>,
+    oriented_edges: BTreeMap<u64, &'a OrientedEdgeRecord>,
+    vertex_points: BTreeMap<u64, &'a VertexPointRecord>,
+    edge_curves: BTreeMap<u64, &'a EdgeCurveRecord>,
+}
+
+impl<'a> RecordIndex<'a> {
+    fn new(file: &'a MappedFile) -> Self {
+        Self {
+            shells: file.shells.iter().map(|r| (r.id, r)).collect(),
+            faces: file.faces.iter().map(|r| (r.id, r)).collect(),
+            bounds: file.bounds.iter().map(|r| (r.id, r)).collect(),
+            loops: file.loops.iter().map(|r| (r.id, r)).collect(),
+            vertex_loops: file.vertex_loops.iter().map(|r| (r.id, r)).collect(),
+            oriented_edges: file.oriented_edges.iter().map(|r| (r.id, r)).collect(),
+            vertex_points: file.vertex_points.iter().map(|r| (r.id, r)).collect(),
+            edge_curves: file.edge_curves.iter().map(|r| (r.id, r)).collect(),
+        }
+    }
+}
+
 /// Builds one body from a set of resolved shells. When `solid_voids` is
 /// given, shells[0] is the outer shell, the listed shell indices are its
 /// void shells, and a solid wraps them; otherwise the result is a sheet
@@ -870,21 +899,20 @@ fn build_shells_body(
     if shells.is_empty() {
         return Err(BrepError::Missing("shell"));
     }
+    let records = RecordIndex::new(file);
     let mut faces: Vec<&crate::geom::FaceRecord> = Vec::new();
     let mut face_index: BTreeMap<u64, usize> = BTreeMap::new();
     let mut shell_face_ids: Vec<Vec<u64>> = Vec::with_capacity(shells.len());
     for spec in shells {
-        let shell = file
+        let shell = records
             .shells
-            .iter()
-            .find(|s| s.id == spec.id)
+            .get(&spec.id)
             .ok_or(BrepError::Missing("shell"))?;
         for face_id in &shell.faces {
             if !face_index.contains_key(face_id) {
-                let face = file
+                let face = records
                     .faces
-                    .iter()
-                    .find(|f| f.id == *face_id)
+                    .get(face_id)
                     .ok_or(BrepError::Missing("face"))?;
                 face_index.insert(*face_id, faces.len());
                 faces.push(face);
@@ -892,27 +920,24 @@ fn build_shells_body(
         }
         shell_face_ids.push(shell.faces.clone());
     }
-    let bound_of = |id: u64| file.bounds.iter().find(|b| b.id == id);
-    let loop_of = |id: u64| file.loops.iter().find(|l| l.id == id);
-    let vertex_loop_of = |id: u64| file.vertex_loops.iter().find(|l| l.id == id);
     let mut edge_ids: Vec<u64> = Vec::new();
     let mut vertex_ids: Vec<u64> = Vec::new();
     let mut vertex_loop_ids: Vec<u64> = Vec::new();
     for face in &faces {
         for bound_id in &face.bounds {
-            let Some(bound) = bound_of(*bound_id) else {
+            let Some(bound) = records.bounds.get(bound_id) else {
                 return Err(BrepError::Missing("bound"));
             };
-            if let Some(loop_record) = loop_of(bound.bound) {
+            if let Some(loop_record) = records.loops.get(&bound.bound) {
                 for oe in &loop_record.edges {
-                    let Some(oriented) = file.oriented_edges.iter().find(|x| x.id == *oe) else {
+                    let Some(oriented) = records.oriented_edges.get(oe) else {
                         return Err(BrepError::Missing("oriented edge"));
                     };
                     if !edge_ids.contains(&oriented.element) {
                         edge_ids.push(oriented.element);
                     }
                 }
-            } else if let Some(vertex_loop) = vertex_loop_of(bound.bound) {
+            } else if let Some(vertex_loop) = records.vertex_loops.get(&bound.bound) {
                 if !vertex_loop_ids.contains(&vertex_loop.id) {
                     vertex_loop_ids.push(vertex_loop.id);
                 }
@@ -937,10 +962,9 @@ fn build_shells_body(
     // Vertices.
     let mut vertex_map: BTreeMap<u64, VertexId> = BTreeMap::new();
     for vid in &vertex_ids {
-        let vp = file
+        let vp = records
             .vertex_points
-            .iter()
-            .find(|v| v.id == *vid)
+            .get(vid)
             .ok_or(BrepError::Missing("vertex"))?;
         let Some(MappedPoint::P3(p)) = file.model.point(vp.point) else {
             return Err(BrepError::Unmapped("vertex point"));
@@ -954,7 +978,7 @@ fn build_shells_body(
     let mut edge_topo_agrees: BTreeMap<u64, bool> = BTreeMap::new();
     let edge_curves: Vec<&EdgeCurveRecord> = edge_ids
         .iter()
-        .filter_map(|id| file.edge_curves.iter().find(|e| e.id == *id))
+        .filter_map(|id| records.edge_curves.get(id).copied())
         .collect();
     for ec in &edge_curves {
         let assembled = assemble_edge(file, ec, t)?;
@@ -979,8 +1003,10 @@ fn build_shells_body(
     // Vertex loops become a single degenerated edge at the loop vertex.
     let mut degenerate_edges: BTreeMap<u64, EdgeId> = BTreeMap::new();
     for loop_id in &vertex_loop_ids {
-        let vertex_loop: &VertexLoopRecord =
-            vertex_loop_of(*loop_id).ok_or(BrepError::Missing("vertex loop"))?;
+        let vertex_loop: &VertexLoopRecord = records
+            .vertex_loops
+            .get(loop_id)
+            .ok_or(BrepError::Missing("vertex loop"))?;
         let vertex = vertex_map
             .get(&vertex_loop.vertex)
             .copied()
@@ -1135,15 +1161,14 @@ fn build_shells_body(
         }
     }
     // The built body's faces sit in `faces` order.
-    for (index, face) in faces.iter().enumerate() {
-        let built_face = FaceId(index as u32);
+    for (face_slot, face) in faces.iter().enumerate() {
+        let built_face = FaceId(face_slot as u32);
         let Some(built_geometry) = built.face(built_face).ok().cloned() else {
             continue;
         };
         let mut outer_flags = Vec::new();
         for bound_id in &face.bounds {
-            let bound = file.bounds.iter().find(|b| b.id == *bound_id);
-            outer_flags.push(bound.is_some_and(|b| b.outer));
+            outer_flags.push(records.bounds.get(bound_id).is_some_and(|b| b.outer));
         }
         let loops =
             ocad_topoalgo::orient_face_loops(&built, built_face, &outer_flags).map_err(|e| {

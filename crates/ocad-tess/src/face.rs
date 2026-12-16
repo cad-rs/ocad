@@ -57,10 +57,6 @@ struct WindingLoop {
     winding: i64,
 }
 
-struct Boundary {
-    nodes: Vec<FaceNode>,
-}
-
 struct CdtBuilder {
     cdt: Cdt,
     nodes: Vec<FaceNode>,
@@ -120,7 +116,6 @@ impl CdtBuilder {
     }
 
     fn insert_boundary(&mut self, nodes: &[FaceNode]) -> Result<Vec<u32>, TessError> {
-        let mut row = Vec::with_capacity(nodes.len());
         let mut cdt_ids = Vec::with_capacity(nodes.len());
         for node in nodes {
             let q = self.to_scaled(node.uv);
@@ -133,7 +128,6 @@ impl CdtBuilder {
                     if let Some(slot) = self.local_of_cdt.get_mut(v as usize) {
                         *slot = Some(local);
                     }
-                    row.push(local);
                     cdt_ids.push(v);
                 }
                 Err(existing)
@@ -144,12 +138,10 @@ impl CdtBuilder {
                             .and_then(|x| *x)
                             .is_some() =>
                 {
-                    let local = self
-                        .local_of_cdt
+                    self.local_of_cdt
                         .get(existing as usize)
                         .and_then(|x| *x)
                         .ok_or(TessError::Triangulation)?;
-                    row.push(local);
                     cdt_ids.push(existing);
                 }
                 Err(_) => {
@@ -157,7 +149,6 @@ impl CdtBuilder {
                 }
             }
         }
-        let _ = row;
         Ok(cdt_ids)
     }
 
@@ -269,10 +260,9 @@ impl CdtBuilder {
         }
         while let Some(t) = stack.pop() {
             for k in 0..3 {
-                let Some(tri) = self.cdt.tri.get(t as usize) else {
+                if self.cdt.tri.get(t as usize).is_none() {
                     continue;
-                };
-                let _ = tri;
+                }
                 let nbr = self.cdt.nbr.get(t as usize).map_or(NONE, |r| r[k]);
                 let fixed = self.cdt.fixed.get(t as usize).is_none_or(|r| r[k]);
                 if nbr != NONE && !fixed && !self.inside[nbr as usize] {
@@ -445,6 +435,42 @@ impl CdtBuilder {
         }
         Ok(())
     }
+}
+
+/// The whole-period drift of one uv axis between a chain's endpoints, or
+/// `Err` when the axis drifts without the period to explain it.
+fn axis_drift(raw: f64, first: f64, last: f64, period: Option<f64>) -> Result<i64, ()> {
+    let tol = 1e-5 * (1.0 + first.abs() + last.abs());
+    match period {
+        Some(p) => {
+            let k = (raw / p).round();
+            if (raw - k * p).abs() > tol {
+                Err(())
+            } else {
+                Ok(k as i64)
+            }
+        }
+        None => {
+            if raw.abs() > tol {
+                Err(())
+            } else {
+                Ok(0)
+            }
+        }
+    }
+}
+
+/// The uv bounding box of a node run.
+fn uv_bbox(nodes: &[FaceNode]) -> (Vec2, Vec2) {
+    let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
+    let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for node in nodes {
+        lo.x = lo.x.min(node.uv.x);
+        lo.y = lo.y.min(node.uv.y);
+        hi.x = hi.x.max(node.uv.x);
+        hi.y = hi.y.max(node.uv.y);
+    }
+    (lo, hi)
 }
 
 pub(crate) fn uv_close(a: Vec2, b: Vec2) -> bool {
@@ -690,15 +716,7 @@ pub(crate) fn mesh_face(
         let closed = uv_close(first, last);
         if closed {
             nodes.pop();
-            let lo = nodes
-                .iter()
-                .fold(Vector2::new(f64::INFINITY, f64::INFINITY), |a, n| {
-                    Vector2::new(a.x.min(n.uv.x), a.y.min(n.uv.y))
-                });
-            let hi = nodes.iter().fold(
-                Vector2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-                |a, n| Vector2::new(a.x.max(n.uv.x), a.y.max(n.uv.y)),
-            );
+            let (lo, hi) = uv_bbox(&nodes);
             face_debug(
                 face,
                 &format!(
@@ -711,41 +729,12 @@ pub(crate) fn mesh_face(
                 ),
             );
         }
-        let closes = closed;
-        let mut w_u = 0i64;
-        let mut w_v = 0i64;
-        if !closes {
-            let mut ok = true;
-            match u_period {
-                Some(p) => {
-                    let k = (diff.x / p).round();
-                    if (diff.x - k * p).abs() > 1e-5 * (1.0 + first.x.abs() + last.x.abs()) {
-                        ok = false;
-                    } else {
-                        w_u = k as i64;
-                    }
-                }
-                None => {
-                    if diff.x.abs() > 1e-5 * (1.0 + first.x.abs() + last.x.abs()) {
-                        ok = false;
-                    }
-                }
-            }
-            match v_period {
-                Some(p) => {
-                    let k = (diff.y / p).round();
-                    if (diff.y - k * p).abs() > 1e-5 * (1.0 + first.y.abs() + last.y.abs()) {
-                        ok = false;
-                    } else {
-                        w_v = k as i64;
-                    }
-                }
-                None => {
-                    if diff.y.abs() > 1e-5 * (1.0 + first.y.abs() + last.y.abs()) {
-                        ok = false;
-                    }
-                }
-            }
+        if !closed {
+            let drift_u = axis_drift(diff.x, first.x, last.x, u_period);
+            let drift_v = axis_drift(diff.y, first.y, last.y, v_period);
+            let ok = drift_u.is_ok() && drift_v.is_ok();
+            let w_u = drift_u.unwrap_or(0);
+            let w_v = drift_v.unwrap_or(0);
             face_debug(
                 face,
                 &format!(
@@ -758,12 +747,8 @@ pub(crate) fn mesh_face(
                 ),
             );
             if std::env::var("OCAD_FACE_DEBUG").is_ok() {
-                let v_lo = nodes.iter().map(|n| n.uv.y).fold(f64::INFINITY, f64::min);
-                let v_hi = nodes
-                    .iter()
-                    .map(|n| n.uv.y)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                face_debug(face, &format!("loop v range {v_lo:.4}..{v_hi:.4}"));
+                let (lo, hi) = uv_bbox(&nodes);
+                face_debug(face, &format!("loop v range {:.4}..{:.4}", lo.y, hi.y));
             }
             if ok && (w_u != 0 || w_v != 0) {
                 if w_v != 0 && w_u == 0 && w_v.abs() == 1 {
@@ -796,7 +781,7 @@ pub(crate) fn mesh_face(
         // negative when it is flipped. Re-lift the tail past the half-period
         // jump when the sign disagrees.
         if let Some(p) = u_period {
-            if !closes && nodes.len() > 2 {
+            if !closed && nodes.len() > 2 {
                 let d = (nodes[0].pos - nodes[nodes.len() - 1].pos).norm();
                 if d <= 1e-9 {
                     let want_positive = geometry.sense;
@@ -857,37 +842,7 @@ pub(crate) fn mesh_face(
                     Vector2::new(u2, v2),
                     Vector2::new(u1, v2),
                 ];
-                let mut nodes = Vec::new();
-                for i in 0..4 {
-                    let start = corners[i];
-                    let end = corners[(i + 1) % 4];
-                    let sampled = sample_uv_segment(&eval, start, end, params)?;
-                    let count = sampled.len();
-                    for (k, uv) in sampled.into_iter().enumerate() {
-                        if i > 0 && k == 0 {
-                            continue;
-                        }
-                        if i == 3 && k == count - 1 {
-                            continue;
-                        }
-                        let pos = eval.point(uv.x, uv.y)?;
-                        let gid = if uv_close(uv, Vector2::new(u1, v1)) {
-                            nodes
-                                .first()
-                                .map_or_else(|| pool.add(pos), |n: &FaceNode| n.gid)
-                        } else {
-                            pool.add(pos)
-                        };
-                        nodes.push(FaceNode {
-                            uv,
-                            gid,
-                            pos,
-                            source: None,
-                            normal: None,
-                        });
-                    }
-                }
-                regular.push(nodes);
+                regular.push(sample_rect_boundary(&eval, corners, pool, params)?);
             }
         }
     }
@@ -895,10 +850,7 @@ pub(crate) fn mesh_face(
         return Err(TessError::Triangulation);
     }
     orient_regular_loops(&mut regular);
-    let mut boundaries: Vec<Boundary> = Vec::new();
-    for nodes in regular {
-        boundaries.push(Boundary { nodes });
-    }
+    let mut boundaries: Vec<Vec<FaceNode>> = regular;
     if !winding.is_empty() {
         if winding.len() <= 2 && !boundaries.is_empty() && poles.is_empty() {
             // A band with holes (the reference's one-sheet rule, part
@@ -909,64 +861,23 @@ pub(crate) fn mesh_face(
             let band = if winding.len() == 1 {
                 let loop_nodes = &winding[0].nodes;
                 let tau = u_period.ok_or(TessError::UnsupportedSurface)?;
-                let u_lo = loop_nodes
-                    .iter()
-                    .map(|n| n.uv.x)
-                    .fold(f64::INFINITY, f64::min);
-                let v_lo = loop_nodes
-                    .iter()
-                    .map(|n| n.uv.y)
-                    .fold(f64::INFINITY, f64::min);
-                let v_hi = loop_nodes
-                    .iter()
-                    .map(|n| n.uv.y)
-                    .fold(f64::NEG_INFINITY, f64::max);
+                let (lo, hi) = uv_bbox(loop_nodes);
                 let corners = [
-                    Vector2::new(u_lo, v_lo),
-                    Vector2::new(u_lo + tau, v_lo),
-                    Vector2::new(u_lo + tau, v_hi),
-                    Vector2::new(u_lo, v_hi),
+                    Vector2::new(lo.x, lo.y),
+                    Vector2::new(lo.x + tau, lo.y),
+                    Vector2::new(lo.x + tau, hi.y),
+                    Vector2::new(lo.x, hi.y),
                 ];
-                let mut nodes = Vec::new();
-                for i in 0..4 {
-                    let start = corners[i];
-                    let end = corners[(i + 1) % 4];
-                    let sampled = sample_uv_segment(&eval, start, end, params)?;
-                    let count = sampled.len();
-                    for (k, uv) in sampled.into_iter().enumerate() {
-                        if i > 0 && k == 0 {
-                            continue;
-                        }
-                        if i == 3 && k == count - 1 {
-                            continue;
-                        }
-                        let pos = eval.point(uv.x, uv.y)?;
-                        nodes.push(FaceNode {
-                            uv,
-                            gid: pool.add(pos),
-                            pos,
-                            source: None,
-                            normal: None,
-                        });
-                    }
-                }
-                nodes
+                sample_rect_boundary(&eval, corners, pool, params)?
             } else {
-                build_band_boundary(
-                    &winding,
-                    &geometry.surface,
-                    &eval,
-                    geometry.sense,
-                    pool,
-                    params,
-                )?
+                build_band_boundary(&winding, &eval, geometry.sense, pool, params)?
             };
-            let u_lo = band.iter().map(|n| n.uv.x).fold(f64::INFINITY, f64::min);
+            let u_lo = uv_bbox(&band).0.x;
             let period = u_period.ok_or(TessError::UnsupportedSurface)?;
             for hole in &mut boundaries {
-                shift_loop_into_window(&mut hole.nodes, u_lo, u_lo + period, period);
+                shift_loop_into_window(hole, u_lo, u_lo + period, period);
             }
-            boundaries.push(Boundary { nodes: band });
+            boundaries.push(band);
         } else if boundaries.is_empty() {
             let boundary = if winding.len() == 1 {
                 build_cap_boundary(
@@ -979,24 +890,17 @@ pub(crate) fn mesh_face(
                     params,
                 )?
             } else if winding.len() == 2 {
-                build_band_boundary(
-                    &winding,
-                    &geometry.surface,
-                    &eval,
-                    geometry.sense,
-                    pool,
-                    params,
-                )?
+                build_band_boundary(&winding, &eval, geometry.sense, pool, params)?
             } else {
                 return Err(TessError::UnsupportedSurface);
             };
-            boundaries.push(Boundary { nodes: boundary });
+            boundaries.push(boundary);
         } else {
             debug_line("winding+regular mix rejected");
             return Err(TessError::UnsupportedSurface);
         }
     }
-    let mut loops: Vec<Vec<FaceNode>> = boundaries.into_iter().map(|b| b.nodes).collect();
+    let mut loops = std::mem::take(&mut boundaries);
     // Hole loops walk in their own period images; on a u-periodic surface a
     // hole may sit a whole period away from the loop that bounds it, where
     // the triangulation sees no containment and the fill covers the physical
@@ -1012,14 +916,8 @@ pub(crate) fn mesh_face(
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .map(|(i, _)| i)
                 .ok_or(TessError::Triangulation)?;
-            let u_lo = loops[outer]
-                .iter()
-                .map(|n| n.uv.x)
-                .fold(f64::INFINITY, f64::min);
-            let u_hi = loops[outer]
-                .iter()
-                .map(|n| n.uv.x)
-                .fold(f64::NEG_INFINITY, f64::max);
+            let u_lo = uv_bbox(&loops[outer]).0.x;
+            let u_hi = uv_bbox(&loops[outer]).1.x;
             for (k, loop_nodes) in loops.iter_mut().enumerate() {
                 if k != outer {
                     shift_loop_into_window(loop_nodes, u_lo, u_hi, period);
@@ -1052,37 +950,27 @@ pub(crate) fn mesh_face(
                 "cdt loop nodes={} area={:.4} x[{:.4},{:.4}] y[{:.4},{:.4}]",
                 loop_nodes.len(),
                 polygon_signed_area(loop_nodes),
-                loop_nodes
-                    .iter()
-                    .map(|n| n.uv.x)
-                    .fold(f64::INFINITY, f64::min),
-                loop_nodes
-                    .iter()
-                    .map(|n| n.uv.x)
-                    .fold(f64::NEG_INFINITY, f64::max),
-                loop_nodes
-                    .iter()
-                    .map(|n| n.uv.y)
-                    .fold(f64::INFINITY, f64::min),
-                loop_nodes
-                    .iter()
-                    .map(|n| n.uv.y)
-                    .fold(f64::NEG_INFINITY, f64::max)
+                uv_bbox(loop_nodes).0.x,
+                uv_bbox(loop_nodes).1.x,
+                uv_bbox(loop_nodes).0.y,
+                uv_bbox(loop_nodes).1.y
             ),
         );
     }
-    let boundaries: Vec<Boundary> = loops.into_iter().map(|nodes| Boundary { nodes }).collect();
+    let boundaries = loops;
     // Parameter-space scale for the constrained triangulation.
-    let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
-    let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for boundary in &boundaries {
-        for node in &boundary.nodes {
-            lo.x = lo.x.min(node.uv.x);
-            lo.y = lo.y.min(node.uv.y);
-            hi.x = hi.x.max(node.uv.x);
-            hi.y = hi.y.max(node.uv.y);
-        }
-    }
+    let (lo, hi) = boundaries.iter().map(|b| uv_bbox(b)).fold(
+        (
+            Vec2::new(f64::INFINITY, f64::INFINITY),
+            Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        ),
+        |(alo, ahi), (blo, bhi)| {
+            (
+                Vec2::new(alo.x.min(blo.x), alo.y.min(blo.y)),
+                Vec2::new(ahi.x.max(bhi.x), ahi.y.max(bhi.y)),
+            )
+        },
+    );
     if !(lo.x.is_finite() && hi.x.is_finite() && lo.y.is_finite() && hi.y.is_finite()) {
         return Err(TessError::Triangulation);
     }
@@ -1093,11 +981,9 @@ pub(crate) fn mesh_face(
     let scaled_hi = Vec2::new(hi.x * scale.x, hi.y * scale.y);
     let mut builder = CdtBuilder::new(scaled_lo, scaled_hi, scale, Vec2::zeros());
     builder.min_uv = Vec2::zeros();
-    let _ = span_u;
-    let _ = span_v;
     let mut constraints: Vec<(u32, u32)> = Vec::new();
     for boundary in &boundaries {
-        let cdt_ids = builder.insert_boundary(&boundary.nodes)?;
+        let cdt_ids = builder.insert_boundary(boundary)?;
         if cdt_ids.len() < 2 {
             continue;
         }
@@ -1388,10 +1274,15 @@ pub(crate) fn uncross_loop(
     }
 }
 
-fn metric_scale(eval: &SurfaceEval<'_>, boundaries: &[Boundary], span_u: f64, span_v: f64) -> Vec2 {
+fn metric_scale(
+    eval: &SurfaceEval<'_>,
+    boundaries: &[Vec<FaceNode>],
+    span_u: f64,
+    span_v: f64,
+) -> Vec2 {
     let all: Vec<Vec2> = boundaries
         .iter()
-        .flat_map(|b| b.nodes.iter().map(|n| n.uv))
+        .flat_map(|b| b.iter().map(|n| n.uv))
         .collect();
     if all.is_empty() {
         return Vec2::new(1.0, 1.0);
@@ -1522,6 +1413,46 @@ fn sample_uv_subdivide(
     Ok(())
 }
 
+/// Samples one closed rectangle ring in uv: shared corners kept once, the
+/// repeated closing sample dropped, a numerically-duplicated closing corner
+/// snapped onto the first node.
+fn sample_rect_boundary(
+    eval: &SurfaceEval<'_>,
+    corners: [Vec2; 4],
+    pool: &mut VertexPool,
+    params: &TessellationParams,
+) -> Result<Vec<FaceNode>, TessError> {
+    let mut nodes: Vec<FaceNode> = Vec::new();
+    for i in 0..4 {
+        let start = corners[i];
+        let end = corners[(i + 1) % 4];
+        let sampled = sample_uv_segment(eval, start, end, params)?;
+        let count = sampled.len();
+        for (k, uv) in sampled.into_iter().enumerate() {
+            if i > 0 && k == 0 {
+                continue;
+            }
+            if i == 3 && k == count - 1 {
+                continue;
+            }
+            let pos = eval.point(uv.x, uv.y)?;
+            let gid = if !nodes.is_empty() && uv_close(uv, corners[0]) {
+                nodes[0].gid
+            } else {
+                pool.add(pos)
+            };
+            nodes.push(FaceNode {
+                uv,
+                gid,
+                pos,
+                source: None,
+                normal: None,
+            });
+        }
+    }
+    Ok(nodes)
+}
+
 pub(crate) fn point_segment_distance(p: Point3<f64>, a: Point3<f64>, b: Point3<f64>) -> f64 {
     let ab = b - a;
     let len2 = ab.norm_squared();
@@ -1554,31 +1485,59 @@ fn normalize_loop_path(loop_: &WindingLoop) -> Vec<FaceNode> {
     path
 }
 
+/// Samples one seam run in uv with its two end samples bound to the
+/// boundary nodes it connects.
+#[allow(clippy::type_complexity)]
+fn seam_nodes(
+    eval: &SurfaceEval<'_>,
+    start: Vec2,
+    end: Vec2,
+    first: (u32, Point3<f64>),
+    last: (u32, Point3<f64>),
+    pool: &mut VertexPool,
+    params: &TessellationParams,
+) -> Result<(Vec<Vec2>, Vec<u32>, Vec<Point3<f64>>), TessError> {
+    let uvs = sample_uv_segment(eval, start, end, params)?;
+    let mut gids = Vec::with_capacity(uvs.len());
+    let mut pos = Vec::with_capacity(uvs.len());
+    for (i, uv) in uvs.iter().enumerate() {
+        if i == 0 {
+            gids.push(first.0);
+            pos.push(first.1);
+        } else if i == uvs.len() - 1 {
+            gids.push(last.0);
+            pos.push(last.1);
+        } else {
+            let p = eval.point(uv.x, uv.y)?;
+            gids.push(pool.add(p));
+            pos.push(p);
+        }
+    }
+    Ok((uvs, gids, pos))
+}
+
 fn cap_pole_v(
     surface: &Surface,
     eval: &SurfaceEval<'_>,
     boundary_v: f64,
     side_in: f64,
     explicit_pole: Option<(u32, Point3<f64>)>,
-) -> Result<(f64, u32, Point3<f64>), TessError> {
-    if let Some((gid, pos)) = explicit_pole {
+) -> Result<(f64, Point3<f64>), TessError> {
+    if let Some((_, pos)) = explicit_pole {
         let (_, v) = eval.project(pos, None)?;
-        return Ok((v, gid, pos));
+        return Ok((v, pos));
     }
     let (u0, u1, v0, v1) = eval.bounds();
-    let _ = (u0, u1);
     match surface {
         Surface::Sphere(_) => {
             let v = if side_in > 0.0 { v1 } else { v0 };
-            let u_mid = 0.0;
-            let pos = eval.point(u_mid, v)?;
-            let gid = 0; // replaced by caller
-            Ok((v, gid, pos))
+            let pos = eval.point(0.0, v)?;
+            Ok((v, pos))
         }
         Surface::Cone(_) => {
             if (boundary_v > 0.0 && side_in < 0.0) || (boundary_v < 0.0 && side_in > 0.0) {
                 let pos = eval.point(0.0, 0.0)?;
-                Ok((0.0, 0, pos))
+                Ok((0.0, pos))
             } else {
                 Err(TessError::UnsupportedSurface)
             }
@@ -1589,7 +1548,7 @@ fn cap_pole_v(
             for v in candidates {
                 let p = eval.point(0.0, v)?;
                 if v == v0 || v == v1 || (v - b0).abs() < 1e-12 || (v - b1).abs() < 1e-12 {
-                    return Ok((v, 0, p));
+                    return Ok((v, p));
                 }
             }
             Err(TessError::UnsupportedSurface)
@@ -1627,14 +1586,14 @@ fn cap_pole_v(
                 if singular[idx] {
                     let v = v_bounds[idx];
                     let pos = eval.point(0.0, v)?;
-                    return Ok((v, 0, pos));
+                    return Ok((v, pos));
                 }
             }
             // An explicit degenerate row may not be the only cap form; fall back to the
             // natural bound in the region's direction.
             let v = if side_in > 0.0 { v1 } else { v0 };
             let pos = eval.point(0.0, v)?;
-            Ok((v, 0, pos))
+            Ok((v, pos))
         }
         _ => Err(TessError::UnsupportedSurface),
     }
@@ -1663,33 +1622,22 @@ fn build_cap_boundary(
     let v_boundary = path[0].uv.y;
     let orientation = if face_sense { 1.0 } else { -1.0 };
     let side_in = orientation * (loop_.winding.signum() as f64);
-    let (v_pole, pole_gid_hint, pole_pos) =
-        cap_pole_v(surface, eval, v_boundary, side_in, explicit)?;
-    let pole_gid = if pole_gid_hint != 0 {
-        pole_gid_hint
-    } else if let Some((gid, _)) = explicit {
-        gid
-    } else {
-        pool.add(pole_pos)
+    let (v_pole, pole_pos) = cap_pole_v(surface, eval, v_boundary, side_in, explicit)?;
+    let pole_gid = match explicit {
+        Some((gid, _)) => gid,
+        None => pool.add(pole_pos),
     };
     let seam_start = Vector2::new(u_start, v_boundary);
     let seam_end = Vector2::new(u_start, v_pole);
-    let seam_uvs = sample_uv_segment(eval, seam_start, seam_end, params)?;
-    let mut seam_gids = Vec::with_capacity(seam_uvs.len());
-    let mut seam_pos = Vec::with_capacity(seam_uvs.len());
-    for (i, uv) in seam_uvs.iter().enumerate() {
-        if i == 0 {
-            seam_gids.push(path[0].gid);
-            seam_pos.push(path[0].pos);
-        } else if i == seam_uvs.len() - 1 {
-            seam_gids.push(pole_gid);
-            seam_pos.push(pole_pos);
-        } else {
-            let pos = eval.point(uv.x, uv.y)?;
-            seam_gids.push(pool.add(pos));
-            seam_pos.push(pos);
-        }
-    }
+    let (seam_uvs, seam_gids, seam_pos) = seam_nodes(
+        eval,
+        seam_start,
+        seam_end,
+        (path[0].gid, path[0].pos),
+        (pole_gid, pole_pos),
+        pool,
+        params,
+    )?;
     let mut out = path;
     let period_u = u_end - u_start;
     for i in 1..seam_uvs.len() {
@@ -1728,13 +1676,11 @@ fn build_cap_boundary(
 #[allow(clippy::too_many_arguments)]
 fn build_band_boundary(
     loops: &[WindingLoop],
-    surface: &Surface,
     eval: &SurfaceEval<'_>,
     face_sense: bool,
     pool: &mut VertexPool,
     params: &TessellationParams,
 ) -> Result<Vec<FaceNode>, TessError> {
-    let _ = surface;
     let (u_period, v_period) = eval.periods();
     let pu = u_period.ok_or(TessError::UnsupportedSurface)?;
     let orientation = if face_sense { 1.0 } else { -1.0 };
@@ -1799,22 +1745,15 @@ fn build_band_boundary(
     let u_s = lower[0].uv.x;
     let seam_start = Vector2::new(u_s, lower[0].uv.y);
     let seam_end = Vector2::new(u_s, upper[0].uv.y);
-    let seam_uvs = sample_uv_segment(eval, seam_start, seam_end, params)?;
-    let mut seam_gids = Vec::with_capacity(seam_uvs.len());
-    let mut seam_pos = Vec::with_capacity(seam_uvs.len());
-    for (i, uv) in seam_uvs.iter().enumerate() {
-        if i == 0 {
-            seam_gids.push(lower[0].gid);
-            seam_pos.push(lower[0].pos);
-        } else if i == seam_uvs.len() - 1 {
-            seam_gids.push(upper[0].gid);
-            seam_pos.push(upper[0].pos);
-        } else {
-            let pos = eval.point(uv.x, uv.y)?;
-            seam_gids.push(pool.add(pos));
-            seam_pos.push(pos);
-        }
-    }
+    let (seam_uvs, seam_gids, seam_pos) = seam_nodes(
+        eval,
+        seam_start,
+        seam_end,
+        (lower[0].gid, lower[0].pos),
+        (upper[0].gid, upper[0].pos),
+        pool,
+        params,
+    )?;
     let mut out = Vec::new();
     // Lower ring, one full turn from the seam to its period image.
     out.extend(lower);
