@@ -30,8 +30,8 @@ pub(crate) struct SurfaceEval<'a> {
     transposed: bool,
     /// Characteristic first-derivative scale of a spline carrier per
     /// parameter unit (pole-hull diagonal over each domain span): a partial
-    /// derivative below a small fraction of it is the rounding residue of a
-    /// collapsed parameter direction (a pole edge or apex), not a tangent.
+    /// derivative below a small fraction of it belongs to a collapsed
+    /// parameter direction (a pole edge or apex), not to a tangent.
     spline_scale: Option<(f64, f64)>,
 }
 
@@ -50,7 +50,7 @@ impl<'a> SurfaceEval<'a> {
                     if c.w.abs() <= 1e-12 {
                         continue;
                     }
-                    let p = c.xyz() / c.w;
+                    let p = c.xyz();
                     for k in 0..3 {
                         lo[k] = lo[k].min(p[k]);
                         hi[k] = hi[k].max(p[k]);
@@ -958,5 +958,39 @@ mod tests {
             .project(p, Some((0.25, 0.75)))
             .unwrap();
         assert!((u - 0.3).abs() < 1e-9 && (v - 0.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn collapsed_pole_edge_has_no_normal_and_a_clean_nearby_limit() {
+        let apex = Point3::new(100.0, 200.0, 300.0);
+        let c = |p: Point3<f64>| nalgebra::Vector4::new(p.x, p.y, p.z, 1.0);
+        let surface = Surface::Spline(
+            BSplineSurface::try_new(
+                2,
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![
+                    c(apex),
+                    c(Point3::new(100.5, 200.0, 300.0)),
+                    c(Point3::new(101.0, 200.0, 300.0)),
+                    c(apex),
+                    c(Point3::new(100.5, 201.0, 298.0)),
+                    c(Point3::new(100.5, 201.5, 298.0)),
+                    c(apex),
+                    c(Point3::new(100.0, 202.0, 296.0)),
+                    c(Point3::new(100.0, 202.5, 295.0)),
+                ],
+            )
+            .unwrap(),
+        );
+        let eval = SurfaceEval::new(&surface);
+        assert!(eval.normal(0.0, 0.6).is_err());
+        let near = eval.normal(1.0e-5, 0.6).unwrap();
+        let farther = eval.normal(1.0e-3, 0.6).unwrap();
+        assert!(
+            (near - farther).norm() < 0.05,
+            "near-pole normal turned: {near:?} vs {farther:?}"
+        );
     }
 }

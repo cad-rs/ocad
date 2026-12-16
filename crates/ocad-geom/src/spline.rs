@@ -773,6 +773,30 @@ fn homogeneous_controls(controls: &[Vector4<f64>]) -> Vec<Vector4<f64>> {
     controls.iter().map(homogeneous).collect()
 }
 
+/// Homogeneous lift relative to `origin`: `(w*(x-ox), w*(y-oy), w*(z-oz), w)`.
+/// Deriving in this frame keeps a collapsed control line's zero partial
+/// exact instead of leaving the rounding residue of cancelling absolute
+/// coordinates.
+fn centered_homogeneous(c: &Vector4<f64>, origin: Point3<f64>) -> Vector4<f64> {
+    Vector4::new(
+        c.w * (c.x - origin.x),
+        c.w * (c.y - origin.y),
+        c.w * (c.z - origin.z),
+        c.w,
+    )
+}
+
+/// Window offset holding the largest basis value; ties keep the first.
+fn basis_peak(basis: &[f64]) -> usize {
+    let mut best = 0;
+    for (index, &value) in basis.iter().enumerate().skip(1) {
+        if value > basis[best] {
+            best = index;
+        }
+    }
+    best
+}
+
 /// The inverse of [`homogeneous_controls`].
 fn unhomogeneous_controls(homogeneous: &[Vector4<f64>]) -> Vec<Vector4<f64>> {
     homogeneous
@@ -869,6 +893,7 @@ fn derivative_at(
     controls: &[Vector4<f64>],
     t: f64,
     k: usize,
+    origin: Point3<f64>,
 ) -> Vector4<f64> {
     let sub = basis_funs(degree - 1, knots, t, k);
     let p = degree as f64;
@@ -891,7 +916,7 @@ fn derivative_at(
     }
     let mut d = Vector4::zeros();
     for (j, &dn) in d_weights.iter().enumerate() {
-        d += dn * homogeneous(&controls[k - degree + j]);
+        d += dn * centered_homogeneous(&controls[k - degree + j], origin);
     }
     d
 }
@@ -1095,19 +1120,28 @@ impl BSplineSurface {
         }
         let ku = span(&self.knots_u, self.n_u, self.degree_u, u);
         let kv = span(&self.knots_v, self.n_v, self.degree_v, v);
+        let basis_u = basis_funs(self.degree_u, &self.knots_u, u, ku);
+        let basis_v = basis_funs(self.degree_v, &self.knots_v, v, kv);
+        let origin = self.window_origin(&basis_u, ku, &basis_v, kv);
         let mut row = Vec::with_capacity(self.n_v);
         for j in 0..self.n_v {
             let cells = &self.controls[j * self.n_u..(j + 1) * self.n_u];
-            row.push(derivative_at(self.degree_u, &self.knots_u, cells, u, ku));
+            row.push(derivative_at(
+                self.degree_u,
+                &self.knots_u,
+                cells,
+                u,
+                ku,
+                origin,
+            ));
         }
         // The row entries carry the derivative IN HOMOGENEOUS form already
         // (the w slot holds W_u): a plain basis sum, no further lift.
-        let values = basis_funs(self.degree_v, &self.knots_v, v, kv);
         let mut a_u = Vector4::zeros();
-        for (offset, &b) in values.iter().enumerate() {
+        for (offset, &b) in basis_v.iter().enumerate() {
             a_u += b * row[kv - self.degree_v + offset];
         }
-        let a = self.homogeneous(u, v, ku, kv);
+        let a = self.homogeneous_centered(u, v, ku, kv, origin);
         let s = a.xyz() / a.w;
         Ok((a_u.xyz() - s * a_u.w) / a.w)
     }
@@ -1121,19 +1155,28 @@ impl BSplineSurface {
         }
         let ku = span(&self.knots_u, self.n_u, self.degree_u, u);
         let kv = span(&self.knots_v, self.n_v, self.degree_v, v);
+        let basis_u = basis_funs(self.degree_u, &self.knots_u, u, ku);
+        let basis_v = basis_funs(self.degree_v, &self.knots_v, v, kv);
+        let origin = self.window_origin(&basis_u, ku, &basis_v, kv);
         let mut column = Vec::with_capacity(self.n_u);
         for i in 0..self.n_u {
             let cells: Vec<Vector4<f64>> = (0..self.n_v)
                 .map(|j| self.controls[j * self.n_u + i])
                 .collect();
-            column.push(derivative_at(self.degree_v, &self.knots_v, &cells, v, kv));
+            column.push(derivative_at(
+                self.degree_v,
+                &self.knots_v,
+                &cells,
+                v,
+                kv,
+                origin,
+            ));
         }
-        let values = basis_funs(self.degree_u, &self.knots_u, u, ku);
         let mut a_v = Vector4::zeros();
-        for (offset, &b) in values.iter().enumerate() {
+        for (offset, &b) in basis_u.iter().enumerate() {
             a_v += b * column[ku - self.degree_u + offset];
         }
-        let a = self.homogeneous(u, v, ku, kv);
+        let a = self.homogeneous_centered(u, v, ku, kv, origin);
         let s = a.xyz() / a.w;
         Ok((a_v.xyz() - s * a_v.w) / a.w)
     }
@@ -1253,23 +1296,45 @@ impl BSplineSurface {
         Ok(())
     }
 
-    /// The homogeneous double collapse at `(u, v)` (the point, without the
-    /// domain re-check — callers validated the window). The u collapse
-    /// lifts the raw controls; the v collapse then sums the lifted rows
-    /// with plain basis values (lifting them twice would weight the row
-    /// sums again).
-    fn homogeneous(&self, u: f64, v: f64, ku: usize, kv: usize) -> Vector4<f64> {
+    /// The homogeneous double collapse in the frame centred at `origin`:
+    /// the tensor basis sum with each lifted control shifted by the origin.
+    fn homogeneous_centered(
+        &self,
+        u: f64,
+        v: f64,
+        ku: usize,
+        kv: usize,
+        origin: Point3<f64>,
+    ) -> Vector4<f64> {
+        let basis_u = basis_funs(self.degree_u, &self.knots_u, u, ku);
         let mut row = Vec::with_capacity(self.n_v);
         for j in 0..self.n_v {
             let cells = &self.controls[j * self.n_u..(j + 1) * self.n_u];
-            row.push(homogeneous_at(self.degree_u, &self.knots_u, cells, u, ku));
+            let mut h = Vector4::zeros();
+            for (offset, &b) in basis_u.iter().enumerate() {
+                h += b * centered_homogeneous(&cells[ku - self.degree_u + offset], origin);
+            }
+            row.push(h);
         }
-        let values = basis_funs(self.degree_v, &self.knots_v, v, kv);
+        let basis_v = basis_funs(self.degree_v, &self.knots_v, v, kv);
         let mut h = Vector4::zeros();
-        for (offset, &b) in values.iter().enumerate() {
+        for (offset, &b) in basis_v.iter().enumerate() {
             h += b * row[kv - self.degree_v + offset];
         }
         h
+    }
+
+    /// A control position inside the active window, picked at the largest
+    /// basis values so the clamped ends land on the boundary control. The
+    /// derivative frame is centred there: at a collapsed boundary line the
+    /// active boundary controls share that origin, so their partial
+    /// vanishes exactly instead of being the rounding residue of a huge
+    /// coordinate sum.
+    fn window_origin(&self, basis_u: &[f64], ku: usize, basis_v: &[f64], kv: usize) -> Point3<f64> {
+        let i = ku - self.degree_u + basis_peak(basis_u);
+        let j = kv - self.degree_v + basis_peak(basis_v);
+        let c = &self.controls[j * self.n_u + i];
+        Point3::new(c.x, c.y, c.z)
     }
 
     /// The surface under a rigid transform: control positions move, weights
@@ -2090,6 +2155,64 @@ mod tests {
         assert_eq!(moved.domain(), s.domain());
         let p = moved.point(0.25, 0.75).unwrap();
         assert!(p.z < 0.0, "{p:?}");
+    }
+
+    #[test]
+    fn collapsed_pole_edge_keeps_an_exact_zero_partial_and_clean_nearby_direction() {
+        // A quadratic patch whose u = 0 control column collapses to one
+        // far-from-origin apex: the v partial is mathematically zero along
+        // that line and grows linearly in u. Centring the derivative frame
+        // keeps it exactly zero on the pole and accurate at tiny u instead
+        // of letting absolute-coordinate cancellation rotate its direction.
+        let apex = Point3::new(100.0, 200.0, 300.0);
+        let rows = [
+            [
+                apex,
+                Point3::new(100.5, 200.0, 300.0),
+                Point3::new(101.0, 200.0, 300.0),
+            ],
+            [
+                apex,
+                Point3::new(100.5, 201.0, 298.0),
+                Point3::new(100.5, 201.5, 298.0),
+            ],
+            [
+                apex,
+                Point3::new(100.0, 202.0, 296.0),
+                Point3::new(100.0, 202.5, 295.0),
+            ],
+        ];
+        let mut controls = Vec::new();
+        for (j, row) in rows.iter().enumerate() {
+            for (i, p) in row.iter().enumerate() {
+                let w = 1.0 + 0.5 * j as f64 + 0.25 * i as f64;
+                controls.push(Vector4::new(p.x, p.y, p.z, w));
+            }
+        }
+        let s = BSplineSurface::try_new(
+            2,
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        for k in 1..10 {
+            let v = k as f64 / 10.0;
+            assert_eq!(s.v_derivative(0.0, v).unwrap(), Vector3::zeros());
+            assert!(s.u_derivative(0.0, v).unwrap().norm() > 1.0);
+            let tiny = s.v_derivative(1.0e-13, v).unwrap();
+            let tenth = s.v_derivative(1.0e-12, v).unwrap();
+            assert!(tiny.norm() > 0.0);
+            assert!(
+                ((tiny * 10.0) - tenth).norm() <= 1.0e-6 * tenth.norm(),
+                "near-pole partial not linear: {tiny:?} vs {tenth:?}"
+            );
+            assert!(
+                (tiny.normalize() - tenth.normalize()).norm() < 1.0e-9,
+                "near-pole direction noisy: {tiny:?} vs {tenth:?}"
+            );
+        }
     }
 
     #[test]
