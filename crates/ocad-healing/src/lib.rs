@@ -31,6 +31,9 @@ use ocad_geom::{BSplineCurve, Curve2};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
+mod same_domain;
+pub use same_domain::{SameDomainRepair, unify_same_domain};
+
 /// Thresholds and tolerances for healing passes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HealingOptions {
@@ -228,6 +231,13 @@ pub enum HealAction {
         /// Largest vertex move.
         max_move: f64,
     },
+    /// Adjacent same-domain faces were merged (H-11).
+    SameDomainUnified {
+        /// Faces removed by merging.
+        faces_merged: usize,
+        /// Shared internal edges removed with them.
+        edges_removed: usize,
+    },
 }
 
 /// Structured healing report (H-08): findings, actions, residual findings
@@ -332,7 +342,7 @@ pub enum HealError {
     Rebuild(&'static str),
 }
 
-fn validate_options(options: &HealingOptions) -> Result<(), HealError> {
+pub(crate) fn validate_options(options: &HealingOptions) -> Result<(), HealError> {
     let t = options.tolerances;
     if !(t.linear.is_finite() && t.linear > 0.0 && t.angular.is_finite() && t.angular > 0.0) {
         return Err(HealError::InvalidOption("tolerances"));
@@ -2212,7 +2222,10 @@ fn merge_strip_faces(
 /// Projects a 3D point onto a carrier surface and returns its `(u, v)`
 /// parameters: the analytic table for the analytic kinds, the torus closed
 /// form, and the closest-point search for spline and offset carriers.
-fn project_point_to_surface(surface: &Surface, point: Point3<f64>) -> Option<(f64, f64)> {
+pub(crate) fn project_point_to_surface(
+    surface: &Surface,
+    point: Point3<f64>,
+) -> Option<(f64, f64)> {
     match surface {
         Surface::Torus(torus) => {
             let delta = point - torus.center();
@@ -2256,7 +2269,7 @@ fn surface_point_near(surface: &Surface, u: f64, v: f64) -> Option<Point3<f64>> 
 
 /// The period of the carrier's `u` parameter, or `0` when it is not
 /// periodic.
-fn u_period(surface: &Surface) -> f64 {
+pub(crate) fn u_period(surface: &Surface) -> f64 {
     match surface {
         Surface::Cylinder(_)
         | Surface::Cone(_)
@@ -2277,7 +2290,7 @@ fn u_period(surface: &Surface) -> f64 {
 }
 
 /// Unwraps `current` to the representative nearest `previous`.
-fn unwrap_u(previous: f64, current: f64, period: f64) -> f64 {
+pub(crate) fn unwrap_u(previous: f64, current: f64, period: f64) -> f64 {
     if period <= 0.0 {
         return current;
     }
@@ -2414,14 +2427,14 @@ fn pcurve_fit_deviation(
     worst
 }
 
-struct FittedPcurve {
-    curve: Curve2,
-    deviation: f64,
+pub(crate) struct FittedPcurve {
+    pub(crate) curve: Curve2,
+    pub(crate) deviation: f64,
 }
 
 /// Fits one pcurve to the 3D edge by projecting uniformly spaced samples
 /// and refining the sample count until the worst deviation meets `target`.
-fn fit_edge_pcurve(
+pub(crate) fn fit_edge_pcurve(
     edge: &ocad_brep::EdgeGeometry,
     surface: &Surface,
     target: f64,
@@ -2826,7 +2839,10 @@ pub fn heal(body: &Body, options: &HealingOptions) -> Result<HealResult, HealErr
     let small = remove_small_features(&oriented.body, options)?;
     actions.extend(small.report.actions);
     max_deviation = max_deviation.max(small.report.max_deviation);
-    let gaps = close_gaps(&small.body, options)?;
+    let unified = unify_same_domain(&small.body, options)?;
+    actions.extend(unified.report.actions);
+    max_deviation = max_deviation.max(unified.report.max_deviation);
+    let gaps = close_gaps(&unified.body, options)?;
     actions.extend(gaps.report.actions);
     max_deviation = max_deviation.max(gaps.report.max_deviation);
     let pcurves = rebuild_pcurves(&gaps.body, options)?;
