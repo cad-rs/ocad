@@ -19,8 +19,8 @@ use crate::face::{self, FaceAttempt, UvCache};
 use crate::mapping::SurfaceEval;
 use crate::predicates::Vec2;
 use crate::{
-    BodyMesh, ChunkedMesh, FaceFailure, FaceTriangles, Sampling, TessError, TessellationParams,
-    to_array, validate,
+    BodyMesh, ChunkedMesh, FaceCopy, FaceFailure, FaceTriangles, Sampling, TessError,
+    TessellationParams, to_array, validate,
 };
 
 /// One face task's opaque output, handed back to
@@ -205,6 +205,61 @@ impl<'a> PreparedTessellation<'a> {
         match attempt.outcome {
             Err(TessError::Canceled) => Err(TessError::Canceled),
             _ => Ok(FaceTaskOutput { face, attempt }),
+        }
+    }
+
+    /// Meshes `copy.face` by moving the mesh of `copy.source` from `source`
+    /// (that face's output) with `copy.transform` (T-02, T-04).
+    ///
+    /// Falls back to meshing `copy.face` normally when the source failed or
+    /// when the copy's boundary does not correspond to the moved source
+    /// boundary. Returns [`TessError::InvalidFaceCopy`] when `copy` does not
+    /// refer to this body's faces or `source` is not the source face's
+    /// output.
+    pub fn tessellate_copied_face(
+        &self,
+        copy: FaceCopy,
+        source: &FaceTaskOutput,
+        cancel: &CancelToken,
+    ) -> Result<FaceTaskOutput, TessError> {
+        cancel.check()?;
+        let face_index = copy.face.0 as usize;
+        if face_index >= self.face_caches.len()
+            || copy.face == copy.source
+            || source.face != copy.source
+            || !crate::rigid_is_finite(&copy.transform)
+        {
+            return Err(TessError::InvalidFaceCopy);
+        }
+        let face = copy.face;
+        let source_result = match &source.attempt.outcome {
+            Ok(result) => result,
+            Err(TessError::Canceled) => return Err(TessError::Canceled),
+            Err(_) => return self.tessellate_face_forced(face_index, &[], cancel),
+        };
+        let mut uv_cache = self
+            .face_caches
+            .get(face_index)
+            .cloned()
+            .unwrap_or_default();
+        let moved = face::moved_face_attempt(
+            self.body,
+            face,
+            &self.sampling.samples,
+            &self.sampling.pool.points,
+            &self.params,
+            &mut uv_cache,
+            copy.source,
+            source_result,
+            &copy.transform,
+            cancel,
+        )?;
+        match moved {
+            Some(attempt) => match attempt.outcome {
+                Err(TessError::Canceled) => Err(TessError::Canceled),
+                _ => Ok(FaceTaskOutput { face, attempt }),
+            },
+            None => self.tessellate_face_forced(face_index, &[], cancel),
         }
     }
 

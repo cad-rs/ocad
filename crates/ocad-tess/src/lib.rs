@@ -90,6 +90,9 @@ pub enum TessError {
     /// The face outputs do not match the body's faces in count or order.
     #[error("face task outputs do not match the body's faces")]
     InvalidTaskOutputs,
+    /// A face copy relation is invalid: duplicate, self, out-of-range or cyclic.
+    #[error("face copy relation is invalid")]
+    InvalidFaceCopy,
     /// A referenced topology/geometry entity is missing.
     #[error("entity has no bound geometry")]
     Missing,
@@ -663,6 +666,103 @@ pub(crate) fn tessellate_body_with_face_cache(
         outputs.push(prepared.tessellate_face_cached(face_index, cache, cancel));
     }
     prepared.finish_cancellable(outputs, cancel)
+}
+
+/// A face that is a rigid copy of another face of the same body (T-02, T-04).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FaceCopy {
+    /// The copy face whose mesh is derived from the source's.
+    pub face: FaceId,
+    /// The source face, meshed normally (or by its own source) first.
+    pub source: FaceId,
+    /// Rigid motion taking source points onto the copy face.
+    pub transform: ocad_math::Rigid3,
+}
+
+pub(crate) fn rigid_is_finite(transform: &ocad_math::Rigid3) -> bool {
+    transform.rotation.iter().all(|v| v.is_finite())
+        && transform.translation.iter().all(|v| v.is_finite())
+}
+
+/// Tessellates `body`, deriving each face named in `copies` from its source
+/// face's mesh moved by the copy's rigid transform (T-02, T-04).
+///
+/// Invalid relations (duplicate copy faces, self copies, out-of-range faces,
+/// non-finite transforms or cyclic sources) return
+/// [`TessError::InvalidFaceCopy`]. A copy whose source failed or whose
+/// boundary does not match the moved source boundary is meshed normally.
+pub fn tessellate_body_with_copies(
+    body: &Body,
+    params: &TessellationParams,
+    copies: &[FaceCopy],
+) -> Result<BodyMesh, TessError> {
+    tessellate_body_with_copies_cancellable(body, params, copies, &CancelToken::never())
+}
+
+/// Cancellable form of [`tessellate_body_with_copies`].
+pub fn tessellate_body_with_copies_cancellable(
+    body: &Body,
+    params: &TessellationParams,
+    copies: &[FaceCopy],
+    cancel: &CancelToken,
+) -> Result<BodyMesh, TessError> {
+    validate(params)?;
+    cancel.check()?;
+    let prepared = PreparedTessellation::prepare(body, params, cancel)?;
+    let face_count = prepared.face_count();
+    let mut copy_of: BTreeMap<usize, FaceCopy> = BTreeMap::new();
+    for &copy in copies {
+        let fi = copy.face.0 as usize;
+        let si = copy.source.0 as usize;
+        if fi >= face_count
+            || si >= face_count
+            || fi == si
+            || !rigid_is_finite(&copy.transform)
+            || copy_of.contains_key(&fi)
+        {
+            return Err(TessError::InvalidFaceCopy);
+        }
+        copy_of.insert(fi, copy);
+    }
+    let mut outputs: Vec<Option<Result<FaceTaskOutput, TessError>>> =
+        (0..face_count).map(|_| None).collect();
+    for (fi, slot) in outputs.iter_mut().enumerate() {
+        if copy_of.contains_key(&fi) {
+            continue;
+        }
+        cancel.check()?;
+        *slot = Some(prepared.tessellate_face(fi, cancel));
+    }
+    let mut pending: Vec<FaceCopy> = copies.to_vec();
+    while !pending.is_empty() {
+        cancel.check()?;
+        let mut deferred = Vec::new();
+        let mut progressed = false;
+        for copy in pending {
+            let fi = copy.face.0 as usize;
+            let si = copy.source.0 as usize;
+            let Some(source_slot) = outputs.get(si).and_then(|slot| slot.as_ref()) else {
+                deferred.push(copy);
+                continue;
+            };
+            let produced = match source_slot {
+                Ok(source_output) => prepared.tessellate_copied_face(copy, source_output, cancel),
+                Err(TessError::Canceled) => return Err(TessError::Canceled),
+                Err(error) => Err(error.clone()),
+            };
+            outputs[fi] = Some(produced);
+            progressed = true;
+        }
+        if !progressed {
+            return Err(TessError::InvalidFaceCopy);
+        }
+        pending = deferred;
+    }
+    let mut final_outputs = Vec::with_capacity(face_count);
+    for slot in outputs {
+        final_outputs.push(slot.ok_or(TessError::InvalidFaceCopy)?);
+    }
+    prepared.finish_cancellable(final_outputs, cancel)
 }
 
 #[cfg(test)]
@@ -4513,5 +4613,270 @@ mod tests {
         cache.clear();
         assert_eq!(cache.bytes(), 0);
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn rigid_face_copies_move_the_source_mesh() {
+        let params = TessellationParams::new(0.1, 0.5);
+        let mut b = BodyBuilder::new();
+        let source = add_cylinder_side_face(&mut b, Point3::origin(), 2.0, 3.0);
+        let copy = add_cylinder_side_face(&mut b, Point3::new(10.0, 0.0, 0.0), 2.0, 3.0);
+        let body = b.build();
+        let transform = ocad_math::Rigid3::new(
+            nalgebra::Matrix3::identity(),
+            nalgebra::Vector3::new(10.0, 0.0, 0.0),
+        );
+        let plain = tessellate_body(&body, &params).unwrap();
+        let reuses_before =
+            crate::face::MOVED_FACE_REUSES.load(std::sync::atomic::Ordering::Relaxed);
+        let moved = tessellate_body_with_copies(
+            &body,
+            &params,
+            &[FaceCopy {
+                face: copy,
+                source,
+                transform,
+            }],
+        )
+        .unwrap();
+        assert!(
+            crate::face::MOVED_FACE_REUSES.load(std::sync::atomic::Ordering::Relaxed)
+                > reuses_before
+        );
+        assert!(moved.errors.is_empty(), "{:?}", moved.errors);
+        let count = plain.face_triangle_count(source);
+        assert!(count > 0);
+        assert_eq!(moved.face_triangle_count(source), count);
+        assert_eq!(moved.face_triangle_count(copy), count);
+        let span = |mesh: &BodyMesh, face: FaceId| -> (usize, usize) {
+            let entry = mesh.faces.iter().find(|f| f.face == face).unwrap();
+            (entry.start, entry.count)
+        };
+        let (source_start, source_count) = span(&moved, source);
+        let (copy_start, copy_count) = span(&moved, copy);
+        assert_eq!(source_count, count);
+        assert_eq!(copy_count, count);
+        for k in 0..count {
+            for corner in 0..3 {
+                for axis in 0..3 {
+                    assert!(
+                        (moved.normals[source_start + k][corner][axis]
+                            - moved.normals[copy_start + k][corner][axis])
+                            .abs()
+                            < 1e-12,
+                        "normal mismatch at triangle {k} corner {corner}"
+                    );
+                }
+                let ps = moved.vertices[moved.triangles[source_start + k][corner] as usize];
+                let pc = moved.vertices[moved.triangles[copy_start + k][corner] as usize];
+                assert!((pc[0] - ps[0] - 10.0).abs() < 1e-6);
+                assert!((pc[1] - ps[1]).abs() < 1e-6);
+                assert!((pc[2] - ps[2]).abs() < 1e-6);
+            }
+        }
+        // A wrong transform falls back to normal meshing.
+        let wrong = tessellate_body_with_copies(
+            &body,
+            &params,
+            &[FaceCopy {
+                face: copy,
+                source,
+                transform: ocad_math::Rigid3::new(
+                    nalgebra::Matrix3::identity(),
+                    nalgebra::Vector3::new(11.0, 0.0, 0.0),
+                ),
+            }],
+        )
+        .unwrap();
+        assert_eq!(wrong, plain);
+    }
+
+    #[test]
+    fn face_copies_rotate_with_the_transform() {
+        let add_square = |b: &mut BodyBuilder,
+                          corners: [Point3<f64>; 4],
+                          u: nalgebra::Vector3<f64>,
+                          v: nalgebra::Vector3<f64>|
+         -> FaceId {
+            let verts: Vec<_> = corners.iter().map(|&p| b.add_vertex(p)).collect();
+            let mut edges = Vec::new();
+            for i in 0..4 {
+                let from = corners[i];
+                let to = corners[(i + 1) % 4];
+                let d = (to - from).norm();
+                let dir = (to - from) / d;
+                edges.push(
+                    b.add_edge(
+                        Curve3::Line(Line3::try_new(from, dir).unwrap()),
+                        (0.0, d),
+                        verts[i],
+                        verts[(i + 1) % 4],
+                        &tols(),
+                    )
+                    .unwrap(),
+                );
+            }
+            let loop_ = Loop {
+                uses: edges
+                    .iter()
+                    .map(|&edge| EdgeUse {
+                        edge,
+                        sense: Sense::Forward,
+                    })
+                    .collect(),
+            };
+            b.add_face(
+                Surface::Plane(Plane::try_new(Point3::origin(), u, v).unwrap()),
+                true,
+                vec![loop_],
+                &tols(),
+            )
+            .unwrap()
+        };
+        let mut b = BodyBuilder::new();
+        let source = add_square(
+            &mut b,
+            [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(2.0, 0.0, 0.0),
+                Point3::new(2.0, 2.0, 0.0),
+                Point3::new(0.0, 2.0, 0.0),
+            ],
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+        );
+        let copy = add_square(
+            &mut b,
+            [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, -2.0),
+                Point3::new(0.0, 2.0, -2.0),
+                Point3::new(0.0, 2.0, 0.0),
+            ],
+            -nalgebra::Vector3::z(),
+            nalgebra::Vector3::y(),
+        );
+        let body = b.build();
+        // +90 degrees about y: x -> -z, z -> x.
+        let transform = ocad_math::Rigid3::new(
+            nalgebra::Matrix3::new(0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0),
+            nalgebra::Vector3::zeros(),
+        );
+        let params = TessellationParams::new(0.1, 0.5);
+        let mesh = tessellate_body_with_copies(
+            &body,
+            &params,
+            &[FaceCopy {
+                face: copy,
+                source,
+                transform,
+            }],
+        )
+        .unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        assert_eq!(mesh.face_triangle_count(copy), 2);
+        let entry = mesh.faces.iter().find(|f| f.face == copy).unwrap();
+        let mut area = 0.0;
+        for tri in &mesh.triangles[entry.start..entry.start + entry.count] {
+            let p: Vec<Point3<f64>> = tri
+                .iter()
+                .map(|&i| Point3::from(mesh.vertices[i as usize]))
+                .collect();
+            area += 0.5 * (p[1] - p[0]).cross(&(p[2] - p[0])).norm();
+            for corner in &p {
+                assert!(corner.x.abs() < 1e-9, "copy vertex off x=0: {corner:?}");
+            }
+        }
+        assert!((area - 4.0).abs() < 1e-9, "area {area}");
+        let index = entry.start;
+        for normal in &mesh.normals[index] {
+            assert!((normal[0] - 1.0).abs() < 1e-9, "normal {normal:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_face_copy_relations_are_rejected() {
+        let params = TessellationParams::new(0.1, 0.5);
+        let mut b = BodyBuilder::new();
+        let a = add_cylinder_side_face(&mut b, Point3::origin(), 2.0, 3.0);
+        let c = add_cylinder_side_face(&mut b, Point3::new(10.0, 0.0, 0.0), 2.0, 3.0);
+        let body = b.build();
+        let t = ocad_math::Rigid3::new(
+            nalgebra::Matrix3::identity(),
+            nalgebra::Vector3::new(10.0, 0.0, 0.0),
+        );
+        let bad = [
+            vec![FaceCopy {
+                face: a,
+                source: a,
+                transform: t,
+            }],
+            vec![
+                FaceCopy {
+                    face: c,
+                    source: a,
+                    transform: t,
+                },
+                FaceCopy {
+                    face: c,
+                    source: a,
+                    transform: t,
+                },
+            ],
+            vec![FaceCopy {
+                face: ocad_topo::FaceId(7),
+                source: a,
+                transform: t,
+            }],
+            vec![
+                FaceCopy {
+                    face: a,
+                    source: c,
+                    transform: t,
+                },
+                FaceCopy {
+                    face: c,
+                    source: a,
+                    transform: t,
+                },
+            ],
+        ];
+        for copies in bad {
+            assert_eq!(
+                tessellate_body_with_copies(&body, &params, &copies),
+                Err(TessError::InvalidFaceCopy)
+            );
+        }
+        let mut nan = t;
+        nan.translation.x = f64::NAN;
+        assert_eq!(
+            tessellate_body_with_copies(
+                &body,
+                &params,
+                &[FaceCopy {
+                    face: c,
+                    source: a,
+                    transform: nan,
+                }],
+            ),
+            Err(TessError::InvalidFaceCopy)
+        );
+        let prepared =
+            PreparedTessellation::prepare(&body, &params, &CancelToken::never()).unwrap();
+        let source_output = prepared
+            .tessellate_face(a.0 as usize, &CancelToken::never())
+            .unwrap();
+        assert!(matches!(
+            prepared.tessellate_copied_face(
+                FaceCopy {
+                    face: a,
+                    source: c,
+                    transform: t,
+                },
+                &source_output,
+                &CancelToken::never(),
+            ),
+            Err(TessError::InvalidFaceCopy)
+        ));
     }
 }

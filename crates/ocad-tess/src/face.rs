@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use nalgebra::{Point3, Vector2};
 
 use ocad_brep::{Body, Surface};
+use ocad_math::Rigid3;
 use ocad_math::deterministic;
 use ocad_topo::{EdgeId, FaceId};
 
@@ -50,6 +51,9 @@ pub(crate) struct FaceNode {
 pub(crate) struct FaceMeshResult {
     pub(crate) nodes: Vec<FaceNode>,
     pub(crate) triangles: Vec<[u32; 3]>,
+    /// Number of leading nodes that are boundary nodes (the ones inserted
+    /// before any interior point).
+    pub(crate) boundary_nodes: usize,
     /// Local node pairs that are boundary chords (fixed constraint edges);
     /// an interior chord between two boundary nodes is not one of them.
     pub(crate) boundary_edges: Vec<(u32, u32)>,
@@ -72,6 +76,10 @@ pub(crate) struct FaceTemplate {
     pub(crate) interior: Vec<FaceNode>,
     pub(crate) triangles: Vec<[u32; 3]>,
 }
+
+#[cfg(test)]
+pub(crate) static MOVED_FACE_REUSES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 fn node_signature(node: &FaceNode) -> [u64; 5] {
     [
@@ -1316,65 +1324,8 @@ fn mesh_face_inner(
     };
     let boundaries = region.loops;
     // Parameter-space scale for the constrained triangulation.
-    let (lo, hi) = boundaries.iter().map(|b| uv_bbox(b)).fold(
-        (
-            Vec2::new(f64::INFINITY, f64::INFINITY),
-            Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-        ),
-        |(alo, ahi), (blo, bhi)| {
-            (
-                Vec2::new(alo.x.min(blo.x), alo.y.min(blo.y)),
-                Vec2::new(ahi.x.max(bhi.x), ahi.y.max(bhi.y)),
-            )
-        },
-    );
-    if !(lo.x.is_finite() && hi.x.is_finite() && lo.y.is_finite() && hi.y.is_finite()) {
-        return Err(TessError::Triangulation);
-    }
-    let span_u = (hi.x - lo.x).max(1e-9);
-    let span_v = (hi.y - lo.y).max(1e-9);
-    let scale = metric_scale(&eval, &boundaries, span_u, span_v);
-    let scaled_lo = Vec2::new(lo.x * scale.x, lo.y * scale.y);
-    let scaled_hi = Vec2::new(hi.x * scale.x, hi.y * scale.y);
-    let mut builder = CdtBuilder::new(scaled_lo, scaled_hi, scale, Vec2::zeros());
-    builder.min_uv = Vec2::zeros();
-    let mut constraints: Vec<(u32, u32)> = Vec::new();
-    for boundary in &boundaries {
-        let cdt_ids = builder.insert_boundary(boundary).inspect_err(|_| {
-            face_debug(
-                face,
-                &format!(
-                    "insert_boundary failed: nodes={} last=({:.6},{:.6})",
-                    boundary.len(),
-                    boundary.last().map(|n| n.uv.x).unwrap_or(0.0),
-                    boundary.last().map(|n| n.uv.y).unwrap_or(0.0)
-                ),
-            );
-        })?;
-        if cdt_ids.len() < 2 {
-            continue;
-        }
-        for i in 0..cdt_ids.len() {
-            let a = cdt_ids[i];
-            let b = cdt_ids[(i + 1) % cdt_ids.len()];
-            if a != b {
-                constraints.push((a, b));
-            }
-        }
-    }
-    // Local node pairs that are boundary chords: an interior chord between
-    // two boundary nodes is not one of them, which the shared-chord repair
-    // needs to tell apart.
-    let mut boundary_edges: Vec<(u32, u32)> = Vec::new();
-    for &(a, b) in &constraints {
-        if let (Some(la), Some(lb)) = (
-            builder.local_of_cdt.get(a as usize).and_then(|x| *x),
-            builder.local_of_cdt.get(b as usize).and_then(|x| *x),
-        ) {
-            boundary_edges.push(if la < lb { (la, lb) } else { (lb, la) });
-        }
-    }
-    let boundary_count = builder.nodes.len();
+    let (mut builder, constraints, boundary_edges, boundary_count) =
+        build_boundary_cdt(face, &boundaries, &eval)?;
     for &(a, b) in &constraints {
         if let Err(err) = builder.cdt.insert_segment(a, b) {
             face_debug(
@@ -1421,6 +1372,7 @@ fn mesh_face_inner(
             FaceMeshResult {
                 nodes,
                 triangles: template.triangles.clone(),
+                boundary_nodes: boundary_count,
                 boundary_edges,
                 transposed,
             },
@@ -1502,11 +1454,194 @@ fn mesh_face_inner(
         FaceMeshResult {
             nodes: builder.nodes,
             triangles,
+            boundary_nodes: boundary_count,
             boundary_edges,
             transposed,
         },
         built,
     ))
+}
+
+/// Inserts every boundary loop into a fresh CDT builder and returns the
+/// builder, its constraint pairs, the boundary chord pairs, and the number
+/// of boundary nodes. The chord pairs are the local node pairs of fixed
+/// constraint edges: an interior chord between two boundary nodes is not
+/// one of them, which the shared-chord repair needs to tell apart.
+type BoundaryStage = (CdtBuilder, Vec<(u32, u32)>, Vec<(u32, u32)>, usize);
+
+fn build_boundary_cdt(
+    face: FaceId,
+    boundaries: &[Vec<FaceNode>],
+    eval: &SurfaceEval<'_>,
+) -> Result<BoundaryStage, TessError> {
+    let (lo, hi) = boundaries.iter().map(|b| uv_bbox(b)).fold(
+        (
+            Vec2::new(f64::INFINITY, f64::INFINITY),
+            Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        ),
+        |(alo, ahi), (blo, bhi)| {
+            (
+                Vec2::new(alo.x.min(blo.x), alo.y.min(blo.y)),
+                Vec2::new(ahi.x.max(bhi.x), ahi.y.max(bhi.y)),
+            )
+        },
+    );
+    if !(lo.x.is_finite() && hi.x.is_finite() && lo.y.is_finite() && hi.y.is_finite()) {
+        return Err(TessError::Triangulation);
+    }
+    let span_u = (hi.x - lo.x).max(1e-9);
+    let span_v = (hi.y - lo.y).max(1e-9);
+    let scale = metric_scale(eval, boundaries, span_u, span_v);
+    let scaled_lo = Vec2::new(lo.x * scale.x, lo.y * scale.y);
+    let scaled_hi = Vec2::new(hi.x * scale.x, hi.y * scale.y);
+    let mut builder = CdtBuilder::new(scaled_lo, scaled_hi, scale, Vec2::zeros());
+    builder.min_uv = Vec2::zeros();
+    let mut constraints: Vec<(u32, u32)> = Vec::new();
+    for boundary in boundaries {
+        let cdt_ids = builder.insert_boundary(boundary).inspect_err(|_| {
+            face_debug(
+                face,
+                &format!(
+                    "insert_boundary failed: nodes={} last=({:.6},{:.6})",
+                    boundary.len(),
+                    boundary.last().map(|n| n.uv.x).unwrap_or(0.0),
+                    boundary.last().map(|n| n.uv.y).unwrap_or(0.0)
+                ),
+            );
+        })?;
+        if cdt_ids.len() < 2 {
+            continue;
+        }
+        for i in 0..cdt_ids.len() {
+            let a = cdt_ids[i];
+            let b = cdt_ids[(i + 1) % cdt_ids.len()];
+            if a != b {
+                constraints.push((a, b));
+            }
+        }
+    }
+    let mut boundary_edges: Vec<(u32, u32)> = Vec::new();
+    for &(a, b) in &constraints {
+        if let (Some(la), Some(lb)) = (
+            builder.local_of_cdt.get(a as usize).and_then(|x| *x),
+            builder.local_of_cdt.get(b as usize).and_then(|x| *x),
+        ) {
+            boundary_edges.push(if la < lb { (la, lb) } else { (lb, la) });
+        }
+    }
+    let boundary_count = builder.nodes.len();
+    Ok((builder, constraints, boundary_edges, boundary_count))
+}
+
+/// Builds `face`'s mesh by moving `source`'s mesh of `source_face` with
+/// `transform`, when the target boundary corresponds node for node to the
+/// transformed source boundary; `None` asks the caller to mesh the face
+/// normally.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moved_face_attempt(
+    body: &Body,
+    face: FaceId,
+    edge_samples: &[EdgeSamples],
+    base_points: &[Point3<f64>],
+    params: &TessellationParams,
+    uv_cache: &mut UvCache,
+    source_face: FaceId,
+    source: &FaceMeshResult,
+    transform: &Rigid3,
+    cancel: &CancelToken,
+) -> Result<Option<FaceAttempt>, TessError> {
+    cancel.check()?;
+    let (Ok(geometry), Ok(source_geometry)) = (body.face(face), body.face(source_face)) else {
+        return Ok(None);
+    };
+    let mut points = FacePoints::new(base_points);
+    let region = match build_face_domain(
+        body,
+        face,
+        edge_samples,
+        &mut points,
+        params,
+        uv_cache,
+        cancel,
+    ) {
+        Ok(region) => region,
+        Err(TessError::Canceled) => return Err(TessError::Canceled),
+        Err(_) => return Ok(None),
+    };
+    let transposed = region.transposed;
+    let eval = if transposed {
+        SurfaceEval::new_transposed(&geometry.surface)
+    } else {
+        SurfaceEval::new(&geometry.surface)
+    };
+    let boundaries = region.loops;
+    let (builder, _constraints, boundary_edges, boundary_count) =
+        match build_boundary_cdt(face, &boundaries, &eval) {
+            Ok(stage) => stage,
+            Err(TessError::Canceled) => return Err(TessError::Canceled),
+            Err(_) => return Ok(None),
+        };
+    if boundary_count != source.boundary_nodes
+        || source.boundary_nodes > source.nodes.len()
+        || boundary_edges != source.boundary_edges
+    {
+        return Ok(None);
+    }
+    let source_boundary = &source.nodes[..source.boundary_nodes];
+    let mut scale = 0.0f64;
+    for node in &builder.nodes[..boundary_count] {
+        scale = scale.max(node.pos.coords.norm());
+    }
+    for node in source_boundary {
+        scale = scale.max(transform.apply_point(node.pos).coords.norm());
+    }
+    let tol = 50.0 * geometry.tolerance.max(1e-7) + 1e-7 * scale;
+    for (target, source_node) in builder.nodes[..boundary_count].iter().zip(source_boundary) {
+        if (target.pos - transform.apply_point(source_node.pos)).norm() > tol {
+            return Ok(None);
+        }
+    }
+    let source_eval = if source.transposed {
+        SurfaceEval::new_transposed(&source_geometry.surface)
+    } else {
+        SurfaceEval::new(&source_geometry.surface)
+    };
+    let flip = geometry.sense != source_geometry.sense;
+    let mut nodes = builder.nodes;
+    for node in &source.nodes[source.boundary_nodes..] {
+        let pos = transform.apply_point(node.pos);
+        let param_normal = match node.normal {
+            Some(normal) => normal,
+            None => match source_eval.normal(node.uv.x, node.uv.y) {
+                Ok(normal) => normal,
+                Err(_) => return Ok(None),
+            },
+        };
+        let mut normal = transform.apply_vector(param_normal);
+        if flip {
+            normal = -normal;
+        }
+        let gid = points.add(pos);
+        nodes.push(FaceNode {
+            uv: Vector2::zeros(),
+            gid,
+            pos,
+            source: None,
+            normal: Some(normal),
+        });
+    }
+    #[cfg(test)]
+    MOVED_FACE_REUSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(Some(FaceAttempt {
+        outcome: Ok(FaceMeshResult {
+            nodes,
+            triangles: source.triangles.clone(),
+            boundary_nodes: boundary_count,
+            boundary_edges,
+            transposed,
+        }),
+        local_points: points.into_local(),
+    }))
 }
 
 /// Drops every pair of triangles on the same three points facing opposite
