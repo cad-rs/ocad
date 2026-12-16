@@ -85,8 +85,409 @@ impl Side {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Stage 0: the no-intersection dispatch. Operands whose boundaries cross
+// nowhere need no section work: a positive bounding gap proves them apart,
+// a nesting box plus agreeing probes on both sides proves the containment.
+// The dispatch serves only what is proved or doubly witnessed; anything
+// less falls through to the section pipeline below untouched — a refused
+// reading never becomes a guessed result.
+// ---------------------------------------------------------------------------
+
+/// How two operands lie when their boundaries cross nowhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Relation {
+    /// The interiors are disjoint.
+    Apart,
+    /// A lies inside B.
+    AInB,
+    /// B lies inside A.
+    BInA,
+}
+
+/// Probe verdicts of one operand's boundary points against the other.
+#[derive(Debug, Default, Clone, Copy)]
+struct ProbeTally {
+    inside: usize,
+    outside: usize,
+    boundary: usize,
+}
+
+/// Stage 0: settle the operation from the operands' spatial relation, or
+/// leave the whole pipeline to the section stages (`Ok(None)`).
+fn relation_dispatch(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Option<Body>, BoolError> {
+    // The dispatch's arms address whole bodies (clone, merge); a multi-solid
+    // operand is outside the single-body contract.
+    if a.solid_faces(SolidId(0)).is_err() || b.solid_faces(SolidId(0)).is_err() {
+        return Ok(None);
+    }
+    let (Some(bounds_a), Some(bounds_b)) = (operand_bounds(a), operand_bounds(b)) else {
+        return Ok(None);
+    };
+    // A positive gap on some axis is a proof: the operands are apart, the
+    // operation serves from the relation table directly.
+    if aabbs_clear_gap(bounds_a, bounds_b, t.linear) {
+        crate::trace!("relation", "bbox gap proves the operands apart");
+        return serve_relation(op, Relation::Apart, a, b, t);
+    }
+    // A nesting box is the cheap containment gate; the probes decide, and
+    // a probe reading that contradicts the nesting refuses the dispatch.
+    let nest_a_in_b = aabb_encloses(bounds_a, bounds_b, t.linear);
+    let nest_b_in_a = aabb_encloses(bounds_b, bounds_a, t.linear);
+    if !(nest_a_in_b || nest_b_in_a) {
+        return Ok(None);
+    }
+    let Some(rel) = probe_relation(a, b, t) else {
+        return Ok(None);
+    };
+    let consistent = match rel {
+        Relation::Apart => false,
+        Relation::AInB => nest_a_in_b,
+        Relation::BInA => nest_b_in_a,
+    };
+    if !consistent {
+        crate::trace!("relation", "probe reading {rel:?} contradicts the nesting; refusing");
+        return Ok(None);
+    }
+    crate::trace!("relation", "probes settle the operands {rel:?}");
+    serve_relation(op, rel, a, b, t)
+}
+
+/// The relation table for a settled relation. An empty result is a legal
+/// outcome here (the reference's no-intersection arms serve it directly);
+/// the pipeline's empty-result rejection governs rebuilt shells only.
+fn serve_relation(
+    op: BoolOp,
+    rel: Relation,
+    a: &Body,
+    b: &Body,
+    t: &Tolerances,
+) -> Result<Option<Body>, BoolError> {
+    let body = match (op, rel) {
+        (BoolOp::Cut, Relation::Apart) => a.clone(),
+        (BoolOp::Fuse, Relation::Apart) => merged_disjoint(a, b, t)?,
+        (BoolOp::Common, Relation::Apart) => Body::new(),
+        (BoolOp::Cut, Relation::AInB) => Body::new(),
+        (BoolOp::Fuse, Relation::AInB) => b.clone(),
+        (BoolOp::Common, Relation::AInB) => a.clone(),
+        // The tool lies fully inside A: the cut is A with the tool's skin
+        // mirrored into it as the cavity wall — no section work exists,
+        // the reference's contained-cut construction.
+        (BoolOp::Cut, Relation::BInA) => contained_cut_hollow(a, b, t)?,
+        (BoolOp::Fuse, Relation::BInA) => a.clone(),
+        (BoolOp::Common, Relation::BInA) => b.clone(),
+    };
+    // Non-empty fast-path results are exact copies or closed merges; the
+    // closure caliber still runs as the honest guard.
+    if body.solid_faces(SolidId(0)).is_ok() {
+        validate(&body, t, false)?;
+    }
+    Ok(Some(body))
+}
+
+/// The body's exact bounding box over the plane/cylinder operand family:
+/// line edges bound by their samples, circle edges by the full arc's
+/// extent box. Any other curve or a wireless face refuses the dispatch
+/// (`None`) — the box is the proof's premise, so it may not over-cut.
+fn operand_bounds(body: &Body) -> Option<(Point3<f64>, Point3<f64>)> {
+    let mut bounds: Option<(Point3<f64>, Point3<f64>)> = None;
+    for face in faces_of(body) {
+        let loops = body.topo().face_loops(face)?;
+        if loops.is_empty() {
+            return None;
+        }
+        for uses in loops {
+            for use_ in &uses.uses {
+                let geometry = body.edge(use_.edge).ok()?;
+                let face_bounds = edge_geometry_bounds(&geometry.curve)?;
+                bounds = Some(match bounds {
+                    Some((min, max)) => (min.inf(&face_bounds.0), max.sup(&face_bounds.1)),
+                    None => face_bounds,
+                });
+            }
+        }
+    }
+    bounds
+}
+
+/// Bounds of one edge's carried geometry: a line by its endpoint samples,
+/// a circle by the full arc's extent (an over-approximation of a partial
+/// arc, which keeps the containment gate conservative). Any other curve
+/// kind refuses.
+fn edge_geometry_bounds(curve: &Curve3) -> Option<(Point3<f64>, Point3<f64>)> {
+    match curve {
+        Curve3::Line(l) => {
+            let (a, b) = (l.point(0.0), l.point(1.0));
+            Some((a.inf(&b), a.sup(&b)))
+        }
+        Curve3::Circle(c) => {
+            let center = c.center();
+            // |cos u * u_dir + sin u * v_dir| peaks at sqrt(ux^2 + vx^2)
+            // per axis, so the extent is exact for any axis.
+            let extent = |axis: &Vector3<f64>| {
+                let ux = c.x_dir().dot(axis);
+                let vx = c.y_dir().dot(axis);
+                (ux * ux + vx * vx).sqrt() * c.radius()
+            };
+            let (dx, dy, dz) = (
+                extent(&Vector3::new(1.0, 0.0, 0.0)),
+                extent(&Vector3::new(0.0, 1.0, 0.0)),
+                extent(&Vector3::new(0.0, 0.0, 1.0)),
+            );
+            Some((
+                Point3::new(center.x - dx, center.y - dy, center.z - dz),
+                Point3::new(center.x + dx, center.y + dy, center.z + dz),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Whether two boxes clear by more than `margin` on some axis — a real
+/// positive gap, not a touch.
+fn aabbs_clear_gap(
+    a: (Point3<f64>, Point3<f64>),
+    b: (Point3<f64>, Point3<f64>),
+    margin: f64,
+) -> bool {
+    b.0.x - a.1.x > margin
+        || a.0.x - b.1.x > margin
+        || b.0.y - a.1.y > margin
+        || a.0.y - b.1.y > margin
+        || b.0.z - a.1.z > margin
+        || a.0.z - b.1.z > margin
+}
+
+/// Whether `inner`'s box sits inside `outer`'s within `margin` on every
+/// axis.
+fn aabb_encloses(
+    inner: (Point3<f64>, Point3<f64>),
+    outer: (Point3<f64>, Point3<f64>),
+    margin: f64,
+) -> bool {
+    inner.0.x >= outer.0.x - margin
+        && inner.0.y >= outer.0.y - margin
+        && inner.0.z >= outer.0.z - margin
+        && inner.1.x <= outer.1.x + margin
+        && inner.1.y <= outer.1.y + margin
+        && inner.1.z <= outer.1.z + margin
+}
+
+/// The containment probes of one body: face-interior points first (the
+/// window centers that actually land on the body's own boundary — a
+/// center off the trim is not a boundary point and is skipped), then the
+/// vertices. The reference's ordering: the seam and vertex samples are
+/// the likeliest to sit on a touch, so the interior witnesses answer
+/// first.
+fn probe_points(body: &Body, t: &Tolerances) -> Option<Vec<Point3<f64>>> {
+    let mut probes = Vec::new();
+    for face in faces_of(body) {
+        let Some(win) = face_uv_window(body, face, t) else {
+            continue;
+        };
+        let geometry = body.face(face).ok()?;
+        let Ok(point) = ocad_topoalgo::uv_to_surface_point(&geometry.surface, (win.0 + win.1) / 2.0, (win.2 + win.3) / 2.0) else {
+            continue;
+        };
+        // A probe is a boundary point of its own body; a window center
+        // that landed off the trim is not one and says nothing.
+        if matches!(
+            classify_point(body, SolidId(0), point, t),
+            Ok(PointClass::OnBoundary)
+        ) {
+            probes.push(point);
+        }
+    }
+    for vertex in vertices_of(body) {
+        probes.push(vertex_point(body, vertex).ok()?);
+    }
+    Some(probes)
+}
+
+/// Classify one body's probes against the other. A classification failure
+/// (unsupported face kind, exhausted rays) refuses the dispatch.
+fn probe_tally(probes: &[Point3<f64>], other: &Body, t: &Tolerances) -> Option<ProbeTally> {
+    // The probe budget keeps a wide body from flooding the classifier;
+    // the suite operands settle within a handful.
+    let mut tally = ProbeTally::default();
+    for &p in probes.iter().take(48) {
+        match classify_point(other, SolidId(0), p, t) {
+            Ok(PointClass::Inside) => tally.inside += 1,
+            Ok(PointClass::Outside) => tally.outside += 1,
+            Ok(PointClass::OnBoundary) => tally.boundary += 1,
+            Err(_) => return None,
+        }
+    }
+    Some(tally)
+}
+
+/// The relation the probes decide: one side's witnesses strictly inside
+/// the other with none outside, and the reverse witnesses strictly
+/// outside with none inside. Any boundary probe means the boundaries
+/// meet — contact belongs to the section pipeline, not this dispatch.
+/// Disagreement or no decisive probes refuse (return `None`) rather than
+/// guess.
+fn probe_relation(a: &Body, b: &Body, t: &Tolerances) -> Option<Relation> {
+    let ta = probe_tally(&probe_points(a, t)?, b, t)?;
+    let tb = probe_tally(&probe_points(b, t)?, a, t)?;
+    crate::trace!(
+        "relation",
+        "probes a->b in {} out {} on {}; b->a in {} out {} on {}",
+        ta.inside,
+        ta.outside,
+        ta.boundary,
+        tb.inside,
+        tb.outside,
+        tb.boundary
+    );
+    if ta.boundary > 0 || tb.boundary > 0 {
+        return None;
+    }
+    match (
+        ta.inside > 0,
+        ta.outside > 0,
+        tb.inside > 0,
+        tb.outside > 0,
+    ) {
+        // A's witnesses outside B, B's inside A: B lies in A.
+        (false, true, true, false) => Some(Relation::BInA),
+        // A's witnesses inside B, B's outside A: A lies in B.
+        (true, false, false, true) => Some(Relation::AInB),
+        _ => None,
+    }
+}
+
+/// Two provably disjoint bodies fuse into one body over one shell: both
+/// operands' faces copied with their ids remapped, the shell carries the
+/// coarser of the two tolerances. The single-shell form keeps the volume
+/// identity (the solid measures its shell's faces, and two closed
+/// components sum).
+fn merged_disjoint(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError> {
+    let mut body = Body::new();
+    let mut uses = append_operand(&mut body, a, false)?;
+    uses.extend(append_operand(&mut body, b, false)?);
+    let shell = body.add_shell(uses, operand_shell_tolerance(a, b)?);
+    body.add_solid(shell)
+        .ok_or_else(|| BoolError::InvalidResult("merged solid rejected".into()))?;
+    Ok(body)
+}
+
+/// The coarser of the two operands' solid shell tolerances (a copy or a
+/// merge inherits the coarser of the shells it carries).
+fn operand_shell_tolerance(a: &Body, b: &Body) -> Result<f64, BoolError> {
+    let of = |body: &Body| -> Result<f64, BoolError> {
+        let solid = body.solid(SolidId(0)).map_err(|_| BoolError::Missing)?;
+        body.shell_tolerance(solid.shell).map_err(|_| BoolError::Missing)
+    };
+    Ok(of(a)?.max(of(b)?))
+}
+
+/// A cut whose tool lies fully inside A: A with the tool's skin mirrored
+/// into it as the cavity wall. A's faces copy as they are; the tool's
+/// faces copy with every loop traversal reversed (the material side turns
+/// into the void — the same orientation the rebuild gives the cut's kept
+/// tool-side regions). One shell carries both closed components, so the
+/// volume identity reads A minus the tool directly.
+fn contained_cut_hollow(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError> {
+    let mut body = Body::new();
+    let mut uses = append_operand(&mut body, a, false)?;
+    uses.extend(append_operand(&mut body, b, true)?);
+    let shell = body.add_shell(uses, operand_shell_tolerance(a, b)?);
+    body.add_solid(shell)
+        .ok_or_else(|| BoolError::InvalidResult("hollow solid rejected".into()))?;
+    Ok(body)
+}
+
+/// Copy `src`'s solid into `dst` with every id remapped, returning the
+/// copied face uses in source order. `invert` mirrors the material side:
+/// every edge use flips and each loop's traversal reverses (the cavity
+/// wall's orientation — the removed tool walls the hole it left).
+fn append_operand(
+    dst: &mut Body,
+    src: &Body,
+    invert: bool,
+) -> Result<Vec<ocad_topo::FaceUse>, BoolError> {
+    let face_uses: Vec<ocad_topo::FaceUse> = src
+        .solid_faces(SolidId(0))
+        .map_err(|_| BoolError::Missing)?
+        .to_vec();
+    let mut vertex_map = Vec::with_capacity(src.topo().len_vertices());
+    for index in 0..src.topo().len_vertices() {
+        let point = src.point(VertexId(index as u32)).map_err(|_| BoolError::Missing)?;
+        vertex_map.push(dst.add_vertex(point));
+    }
+    let mut edge_map = Vec::with_capacity(src.topo().len_edges());
+    for index in 0..src.topo().len_edges() {
+        let edge = ocad_topo::EdgeId(index as u32);
+        let geometry = src.edge(edge).map_err(|_| BoolError::Missing)?;
+        let start = vertex_map[src.topo().edge_start(edge).ok_or(BoolError::Missing)?.0 as usize];
+        let end = vertex_map[src.topo().edge_end(edge).ok_or(BoolError::Missing)?.0 as usize];
+        let copied = if geometry.degenerated {
+            dst.add_degenerated_edge(end, geometry.tolerance)
+        } else {
+            dst.add_edge(start, end, geometry.curve.clone(), geometry.range, geometry.tolerance)
+        };
+        edge_map.push(copied.ok_or(BoolError::Missing)?);
+    }
+    let mut uses = Vec::with_capacity(face_uses.len());
+    for face_use in &face_uses {
+        let geometry = src.face(face_use.face).map_err(|_| BoolError::Missing)?;
+        let loops: Vec<Loop> = src
+            .topo()
+            .face_loops(face_use.face)
+            .ok_or(BoolError::Missing)?
+            .iter()
+            .map(|loop_| {
+                let mut uses: Vec<EdgeUse> = loop_
+                    .uses
+                    .iter()
+                    .map(|use_| EdgeUse {
+                        edge: edge_map[use_.edge.0 as usize],
+                        sense: if invert {
+                            use_.sense.flipped()
+                        } else {
+                            use_.sense
+                        },
+                    })
+                    .collect();
+                if invert {
+                    uses.reverse();
+                }
+                Loop { uses }
+            })
+            .collect();
+        let face = dst.add_face(loops, geometry.surface.clone(), geometry.sense, geometry.tolerance);
+        for pcurve in &geometry.pcurves {
+            dst.add_face_pcurve(
+                face,
+                ocad_brep::Pcurve {
+                    edge: edge_map[pcurve.edge.0 as usize],
+                    curve: pcurve.curve.clone(),
+                    range: pcurve.range,
+                    sense: pcurve.sense,
+                },
+            )
+            .map_err(|_| BoolError::Missing)?;
+        }
+        if let Some(window) = geometry.window {
+            dst.set_face_window(face, Some(window))
+                .map_err(|_| BoolError::Missing)?;
+        }
+        uses.push(ocad_topo::FaceUse {
+            face,
+            sense: face_use.sense,
+        });
+    }
+    Ok(uses)
+}
+
 /// Boolean entry point: returns a new solid, inputs untouched.
 pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError> {
+    // Stage 0 — the no-intersection dispatch: apart or contained operands
+    // never reach the section work.
+    if let Some(body) = relation_dispatch(op, a, b, t)? {
+        return Ok(body);
+    }
     // Stages 1+2 — intersect and split: exact section curves between the
     // operands, trimmed into pieces; then one global vertex pool and one
     // global piece table. Fused so the piece numbering is fixed at
