@@ -196,6 +196,374 @@ pub fn uv_to_surface_point(surface: &Surface, u: f64, v: f64) -> Result<Point3<f
     }
 }
 
+/// The carrier-surface minimum distance of a swept (extrusion /
+/// revolution) face carrier: the projection foot's world distance.
+/// `surface_to_uv` minimizes exactly the squared point-carrier residual
+/// for both kinds (the perpendicular residual for the extrusion, the
+/// meridian-plane residual for the revolution), so the foot's distance
+/// is the carrier minimum. The reference classifier's boundary gate
+/// runs the same project-then-measure shape over the face's own
+/// adaptor.
+pub fn swept_surface_distance(surface: &Surface, p: Point3<f64>) -> Result<f64, DomainError> {
+    let (u, v) = surface_to_uv(surface, p)?;
+    let foot = uv_to_surface_point(surface, u, v)?;
+    Ok((p - foot).norm())
+}
+
+/// The hit-level grazing gate: a crossing whose surface normal is
+/// nearly perpendicular to the ray is tangential — the crossing count
+/// is unstable there, and the direction ladder discards such a ray and
+/// retries the next direction (the reference tangent gates are absolute
+/// sine thresholds, e.g. the reference kernels' 1e-6 angular point
+/// tolerance).
+fn hit_grazes(
+    surface: &Surface,
+    u: f64,
+    v: f64,
+    direction: Vector3<f64>,
+) -> Result<bool, DomainError> {
+    const TANGENT_SIN: f64 = 1.0e-6;
+    let (du, dv) = surface
+        .derivatives(u, v)
+        .map_err(|_| DomainError::Missing)?;
+    let n = du.cross(&dv);
+    let norm = n.norm();
+    if norm <= 1.0e-300 {
+        // Degenerate frame at the hit: the point sits on a surface
+        // singularity — the ray is unreliable there.
+        return Err(DomainError::Unsupported);
+    }
+    Ok((n.dot(&direction) / norm).abs() < TANGENT_SIN)
+}
+
+/// One ray-carrier meeting of a swept surface, as the hit's `(u, v)` (u
+/// on the raw periodic branch, v the along-carrier parameter).
+///
+/// The ray-vs-carrier reduction follows the reference classifier's
+/// per-face intersector in its dimension-reduced shape: the extrusion
+/// carrier intersects the ray wherever its basis curve's perpendicular
+/// projection crosses the ray's own (both live in the plane
+/// perpendicular to the sweep direction), the revolution carrier
+/// wherever the ray's (ring-radius, axial-height) profile crosses the
+/// meridian curve in its half-plane. Transversal hits bracket through a
+/// fixed scan and narrow by bisection on the exact side function;
+/// grazing configurations (the reduced curve within tolerance of the
+/// reduced ray line, or a hit at the axis where the angle is
+/// undefined) report the ray unreliable and the caller retries another
+/// direction. Whether a hit lies in the *face's* trimmed domain is the
+/// caller's check.
+pub fn swept_ray_carrier_hits(
+    surface: &Surface,
+    origin: Point3<f64>,
+    direction: Vector3<f64>,
+    t: &Tolerances,
+) -> Result<Vec<(f64, f64)>, DomainError> {
+    match surface {
+        Surface::Extrusion(s) => {
+            // A ruling-parallel ray never crosses the ruled wall
+            // transversally (an exit goes through other faces — the
+            // analytic cylinder wall's axis-parallel convention).
+            let d_perp = direction - s.dir * direction.dot(&s.dir);
+            let d_norm = d_perp.norm();
+            if d_norm <= t.angular {
+                return Ok(Vec::new());
+            }
+            let n = s.dir.cross(&d_perp);
+            // |side| = d_norm * the curve-point-to-ray-line distance in
+            // the perpendicular plane, so the grazing gate scales with
+            // d_norm.
+            let side = |u: f64| -> Result<f64, DomainError> {
+                let b = s.basis.point(u).map_err(|_| DomainError::Missing)?;
+                let w = b - origin - s.dir * (b - origin).dot(&s.dir);
+                Ok(w.dot(&n))
+            };
+            let (u0, u1) = s.u_domain();
+            let samples = match &s.basis {
+                Curve3::Spline(sp) => (sp.knots().len().saturating_sub(1) * 4).clamp(16, 256),
+                _ => 64,
+            };
+            let graze = d_norm * t.linear;
+            let mut prev_u = u0;
+            let mut prev_f = side(u0)?;
+            let mut hits = Vec::new();
+            for k in 1..=samples {
+                let u = u0 + (u1 - u0) * k as f64 / samples as f64;
+                let f = side(u)?;
+                if (prev_f > 0.0) != (f > 0.0) {
+                    // Transversal bracket: bisect the side function.
+                    let (mut a, mut fa) = (prev_u, prev_f);
+                    let mut b = u;
+                    for _ in 0..40 {
+                        let m = 0.5 * (a + b);
+                        let fm = side(m)?;
+                        if (fa > 0.0) != (fm > 0.0) {
+                            b = m;
+                        } else {
+                            a = m;
+                            fa = fm;
+                        }
+                    }
+                    let u_star = 0.5 * (a + b);
+                    let b_pt = s.basis.point(u_star).map_err(|_| DomainError::Missing)?;
+                    let w = b_pt - origin - s.dir * (b_pt - origin).dot(&s.dir);
+                    let s_star = w.dot(&d_perp) / (d_norm * d_norm);
+                    if s_star > t.linear {
+                        let q = origin + s_star * direction;
+                        let v = (q - b_pt).dot(&s.dir);
+                        if hit_grazes(surface, u_star, v, direction)? {
+                            return Err(DomainError::Unsupported);
+                        }
+                        hits.push((u_star, v));
+                    }
+                } else if prev_f.abs().min(f.abs()) < graze {
+                    // A same-sign sample at grazing distance of the ray
+                    // line: the graze is genuine geometry ahead of the
+                    // origin (the scan starts past the origin) — discard
+                    // the ray, as the reference does for tangent
+                    // transitions.
+                    return Err(DomainError::Unsupported);
+                }
+                prev_u = u;
+                prev_f = f;
+            }
+            Ok(hits)
+        }
+        Surface::Revolution(s) => {
+            // Meridian polyline in the (ring-radius, axial-height)
+            // half-plane: the carrier in that plane is exactly the
+            // meridian curve, the ray's image is its own profile.
+            const MERIDIAN: usize = 64;
+            const SCAN: usize = 128;
+            let (v0, v1) = s.v_domain();
+            let mut mer = Vec::with_capacity(MERIDIAN);
+            for k in 0..MERIDIAN {
+                let v = v0 + (v1 - v0) * k as f64 / (MERIDIAN - 1) as f64;
+                let b = s.basis.point(v).map_err(|_| DomainError::Missing)?;
+                let d = b - s.origin;
+                let z = d.dot(&s.dir);
+                let rho = (d - s.dir * z).norm();
+                mer.push((v, rho, z));
+            }
+            // The scan range: the profile enters the meridian's own
+            // (rho, z) box — an exact analytic narrowing (the axial
+            // coordinate is linear in the ray parameter, the squared
+            // ring radius a quadratic), padded past the polyline's chord
+            // sagitta so a genuine hit at the box boundary stays in
+            // range.
+            let (rho_max, z_min, z_max) = mer.iter().fold(
+                (0.0f64, f64::INFINITY, f64::NEG_INFINITY),
+                |(r, zlo, zhi), m| (r.max(m.1), zlo.min(m.2), zhi.max(m.2)),
+            );
+            let pad = 0.01 * rho_max.max(z_max - z_min).max(v1 - v0).max(1.0);
+            let (rho_max, z_min, z_max) = (rho_max + pad, z_min - pad, z_max + pad);
+            let d0 = origin - s.origin;
+            let z0 = d0.dot(&s.dir);
+            let zd = direction.dot(&s.dir);
+            let (mut s_lo, mut s_hi) = (t.linear, f64::INFINITY);
+            if zd.abs() > 1.0e-15 {
+                let (t1, t2) = ((z_min - z0) / zd, (z_max - z0) / zd);
+                s_lo = s_lo.max(t1.min(t2));
+                s_hi = s_hi.min(t1.max(t2));
+            } else if z0 < z_min || z0 > z_max {
+                return Ok(Vec::new());
+            }
+            let radial0 = d0 - s.dir * z0;
+            let radiald = direction - s.dir * zd;
+            let qa = radiald.norm_squared();
+            let qb = 2.0 * radial0.dot(&radiald);
+            let qc = radial0.norm_squared() - rho_max * rho_max;
+            if qa > 1.0e-30 {
+                let disc = qb * qb - 4.0 * qa * qc;
+                if disc < 0.0 {
+                    if qc > 0.0 {
+                        return Ok(Vec::new());
+                    }
+                } else {
+                    let root = disc.sqrt();
+                    let (r1, r2) = ((-qb - root) / (2.0 * qa), (-qb + root) / (2.0 * qa));
+                    s_lo = s_lo.max(r1.min(r2));
+                    s_hi = s_hi.min(r1.max(r2));
+                }
+            } else if qc > 0.0 {
+                return Ok(Vec::new());
+            }
+            if s_hi <= s_lo {
+                return Ok(Vec::new());
+            }
+            // The signed side of the profile against the nearest meridian
+            // polyline segment (the polyline brackets; the exact side
+            // below decides), with the polyline's own distance for the
+            // grazing gate.
+            let profile = |s_star: f64| -> (f64, f64) {
+                let d = origin + s_star * direction - s.origin;
+                let z = d.dot(&s.dir);
+                let rho = (d - s.dir * z).norm();
+                (rho, z)
+            };
+            let nearest_vertex = |rho: f64, z: f64| -> usize {
+                let mut best = (f64::INFINITY, 0usize);
+                for (k, m) in mer.iter().enumerate() {
+                    let d2 = (rho - m.1) * (rho - m.1) + (z - m.2) * (z - m.2);
+                    if d2 < best.0 {
+                        best = (d2, k);
+                    }
+                }
+                best.1
+            };
+            let side = |s_star: f64| -> (f64, f64) {
+                let (rho, z) = profile(s_star);
+                let mut best = (f64::INFINITY, 0usize, 0.0f64);
+                for k in 0..MERIDIAN - 1 {
+                    let vr = mer[k + 1].1 - mer[k].1;
+                    let vz = mer[k + 1].2 - mer[k].2;
+                    let dr = rho - mer[k].1;
+                    let dz = z - mer[k].2;
+                    let len2 = vr * vr + vz * vz;
+                    let frac = if len2 > 0.0 {
+                        ((dr * vr + dz * vz) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let pr = mer[k].1 + frac * vr;
+                    let pz = mer[k].2 + frac * vz;
+                    let d2 = (rho - pr) * (rho - pr) + (z - pz) * (z - pz);
+                    if d2 < best.0 {
+                        best = (d2, k, vr * dz - vz * dr);
+                    }
+                }
+                (best.2, best.0)
+            };
+            // The exact side at one ray parameter: the profile point's
+            // exact meridian foot (local refinement around the nearest
+            // sample), signed against the meridian's own tangent.
+            let exact_side = |s_star: f64| -> Result<f64, DomainError> {
+                let (rho_q, z_q) = profile(s_star);
+                let k = nearest_vertex(rho_q, z_q);
+                let dv = (v1 - v0) / (MERIDIAN - 1) as f64;
+                let (mut a, mut b) = ((mer[k].0 - 1.5 * dv).max(v0), (mer[k].0 + 1.5 * dv).min(v1));
+                let residual = |v: f64| -> Result<f64, DomainError> {
+                    let b_pt = s.basis.point(v).map_err(|_| DomainError::Missing)?;
+                    let d = b_pt - s.origin;
+                    let z = d.dot(&s.dir);
+                    let r = (d - s.dir * z).norm();
+                    Ok((r - rho_q) * (r - rho_q) + (z - z_q) * (z - z_q))
+                };
+                for _ in 0..24 {
+                    let m1 = a + (b - a) / 3.0;
+                    let m2 = b - (b - a) / 3.0;
+                    if residual(m1)? <= residual(m2)? {
+                        b = m2;
+                    } else {
+                        a = m1;
+                    }
+                }
+                let v_star = 0.5 * (a + b);
+                let b_pt = s.basis.point(v_star).map_err(|_| DomainError::Missing)?;
+                let d_b = b_pt - s.origin;
+                let z_b = d_b.dot(&s.dir);
+                let radial_b = d_b - s.dir * z_b;
+                if radial_b.norm() <= 1.0e-12 * rho_q.max(1.0) {
+                    // The foot sits at the axis: the angle is undefined
+                    // there — the ray is unreliable.
+                    return Err(DomainError::Unsupported);
+                }
+                let t_w = s
+                    .basis
+                    .derivative(v_star)
+                    .map_err(|_| DomainError::Missing)?;
+                let z_p = t_w.dot(&s.dir);
+                let radial_t = t_w - s.dir * z_p;
+                let rho_p = radial_t.dot(&(radial_b / radial_b.norm()));
+                // cross2((rho', z'), (rho_q - rho_m, z_q - z_m)).
+                Ok(rho_p * (z_q - z_b) - z_p * (rho_q - radial_b.norm()))
+            };
+            let mut prev_s = s_lo;
+            let (mut prev_f, mut prev_d2) = side(s_lo);
+            let mut hits = Vec::new();
+            for k in 1..=SCAN {
+                let s_star = s_lo + (s_hi - s_lo) * k as f64 / SCAN as f64;
+                let (f, d2) = side(s_star);
+                if (prev_f > 0.0) != (f > 0.0) {
+                    // The polyline bracketed a crossing: bisect the
+                    // exact side inside the bracket — the polyline's
+                    // chord sagitta would leave the root off by its own
+                    // scale.
+                    let (mut a, mut fa) = (prev_s, exact_side(prev_s)?);
+                    let mut b = s_star;
+                    let fb = exact_side(b)?;
+                    if (fa > 0.0) != (fb > 0.0) {
+                        for _ in 0..40 {
+                            let m = 0.5 * (a + b);
+                            let fm = exact_side(m)?;
+                            if (fa > 0.0) != (fm > 0.0) {
+                                b = m;
+                            } else {
+                                a = m;
+                                fa = fm;
+                            }
+                        }
+                        let s_hit = 0.5 * (a + b);
+                        let q = origin + s_hit * direction;
+                        let d_q = q - s.origin;
+                        let z_q = d_q.dot(&s.dir);
+                        let radial_q = d_q - s.dir * z_q;
+                        if radial_q.norm() <= 1.0e-9 * s.v_domain().1.abs().max(1.0) {
+                            // A hit at the axis: u undefined — the ray is
+                            // unreliable.
+                            return Err(DomainError::Unsupported);
+                        }
+                        let (rho_q, _) = profile(s_hit);
+                        let k = nearest_vertex(rho_q, z_q);
+                        let dv = (v1 - v0) / (MERIDIAN - 1) as f64;
+                        let (mut a2, mut b2) =
+                            ((mer[k].0 - 1.5 * dv).max(v0), (mer[k].0 + 1.5 * dv).min(v1));
+                        let residual = |v: f64| -> Result<f64, DomainError> {
+                            let b_pt = s.basis.point(v).map_err(|_| DomainError::Missing)?;
+                            let d = b_pt - s.origin;
+                            let z = d.dot(&s.dir);
+                            let r = (d - s.dir * z).norm();
+                            Ok((r - rho_q) * (r - rho_q) + (z - z_q) * (z - z_q))
+                        };
+                        for _ in 0..24 {
+                            let m1 = a2 + (b2 - a2) / 3.0;
+                            let m2 = b2 - (b2 - a2) / 3.0;
+                            if residual(m1)? <= residual(m2)? {
+                                b2 = m2;
+                            } else {
+                                a2 = m1;
+                            }
+                        }
+                        let v_star = 0.5 * (a2 + b2);
+                        let b_pt = s.basis.point(v_star).map_err(|_| DomainError::Missing)?;
+                        let d_b = b_pt - s.origin;
+                        let z_b = d_b.dot(&s.dir);
+                        let radial_b = d_b - s.dir * z_b;
+                        let scale = (radial_b.norm() * radial_q.norm()).max(1.0e-30);
+                        let cos = (radial_b.dot(&radial_q) / scale).clamp(-1.0, 1.0);
+                        let sin = (s.dir.dot(&radial_b.cross(&radial_q)) / scale).clamp(-1.0, 1.0);
+                        let u_star = ocad_math::deterministic::atan2(sin, cos)
+                            .rem_euclid(std::f64::consts::TAU);
+                        if hit_grazes(surface, u_star, v_star, direction)? {
+                            return Err(DomainError::Unsupported);
+                        }
+                        hits.push((u_star, v_star));
+                    }
+                } else if prev_d2.min(d2) < t.linear * t.linear {
+                    // A same-sign sample at grazing distance of the
+                    // profile polyline: the ray runs within tolerance of
+                    // the carrier — discard the ray.
+                    return Err(DomainError::Unsupported);
+                }
+                prev_s = s_star;
+                prev_f = f;
+                prev_d2 = d2;
+            }
+            Ok(hits)
+        }
+        _ => Err(DomainError::Unsupported),
+    }
+}
+
 /// Shortest signed difference of two angles in (-pi, pi].
 fn angle_diff(a: f64, b: f64) -> f64 {
     let d = (a - b).rem_euclid(std::f64::consts::TAU);
@@ -511,10 +879,7 @@ pub fn point_in_domain(
     // periods keeps the region's real extent. The per-face machinery is
     // query-independent: built here once for one-off callers, cached by
     // hot callers through [`SweptFaceDomain`].
-    if matches!(
-        geometry.surface,
-        Surface::Extrusion(_) | Surface::Revolution(_)
-    ) {
+    if SweptFaceDomain::carries(&geometry.surface, body, face) {
         let domain = SweptFaceDomain::new(body, face)?;
         return domain.classify(u, v, t);
     }
@@ -565,15 +930,44 @@ pub struct SweptFaceDomain {
 }
 
 impl SweptFaceDomain {
-    /// Builds the tables for one swept (extrusion / revolution) face.
+    /// Whether the face's membership runs on the chain tables: the swept
+    /// carriers always, and a plane whose ring carries edges outside the
+    /// analytic uv arms (a spline rim — the reference classifies such
+    /// rings through sampled uv polylines too, while the analytic
+    /// Line/Circle arms keep their exact paths).
+    fn carries(surface: &Surface, body: &Body, face: FaceId) -> bool {
+        match surface {
+            Surface::Extrusion(_) | Surface::Revolution(_) => true,
+            Surface::Plane(_) => body.topo().face_loops(face).is_some_and(|loops| {
+                loops.iter().any(|uses| {
+                    uses.uses.iter().any(|use_| {
+                        body.edge(use_.edge)
+                            .is_ok_and(|g| !matches!(g.curve, Curve3::Line(_) | Curve3::Circle(_)))
+                    })
+                })
+            }),
+            _ => false,
+        }
+    }
+
+    /// Builds the tables for one swept (extrusion / revolution) face, or
+    /// one plane face whose ring rides the chain tables (spline rim).
     pub fn new(body: &Body, face: FaceId) -> Result<Self, DomainError> {
         let geometry = body.face(face).map_err(|_| DomainError::Missing)?;
         let surface = geometry.surface.clone();
-        if !matches!(surface, Surface::Extrusion(_) | Surface::Revolution(_)) {
+        if !Self::carries(&surface, body, face) {
             return Err(DomainError::Unsupported);
         }
-        let period = match surface {
+        // The periodic u axis: a revolution always turns the full circle;
+        // an extrusion is periodic exactly when its basis curve is closed
+        // (the rim-circle wall — the uv chain must unwrap whole periods
+        // across the seam or the winding collapses).
+        let period = match &surface {
             Surface::Revolution(_) => Some(std::f64::consts::TAU),
+            Surface::Extrusion(s) => match &s.basis {
+                Curve3::Circle(_) => Some(std::f64::consts::TAU),
+                _ => None,
+            },
             _ => None,
         };
         let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
@@ -925,6 +1319,10 @@ pub fn count_ray_crossing(
             const SAMPLES: usize = 32;
             let period = match surface {
                 Surface::Revolution(_) => Some(std::f64::consts::TAU),
+                Surface::Extrusion(s) => match &s.basis {
+                    Curve3::Circle(_) => Some(std::f64::consts::TAU),
+                    _ => None,
+                },
                 _ => None,
             };
             // Raw samples first, then rotate to the query-nearest anchor
@@ -1192,6 +1590,261 @@ fn loop_uv_signed_area_sampled(
 /// traversal's raw parameter advance `delta` and the arc normal's
 /// projection onto the surface parameter normal `n_param`. Pure: callers
 /// derive `delta` from whatever encodes the traversal direction.
+/// The whole-period branch of `x` nearest to `anchor` (the walk's
+/// periodic-axis unwrapping rule).
+fn nearest_uv_branch(x: f64, anchor: f64, period: Option<f64>) -> f64 {
+    match period {
+        None => x,
+        Some(p) => x + ((anchor - x) / p).round() * p,
+    }
+}
+
+/// The cumulative antiderivative of one metric density over its
+/// parameter's domain: a fixed trapezoid table with linear lookup, and
+/// whole-period extension on a periodic axis (the density is periodic,
+/// so each period adds the same total).
+struct DensityTable {
+    x0: f64,
+    dx: f64,
+    cumulative: Vec<f64>,
+    period: Option<f64>,
+}
+
+impl DensityTable {
+    fn build(
+        x0: f64,
+        x1: f64,
+        period: Option<f64>,
+        density: &dyn Fn(f64) -> Result<f64, DomainError>,
+    ) -> Result<Self, DomainError> {
+        const N: usize = 256;
+        let dx = (x1 - x0) / N as f64;
+        let mut cumulative = Vec::with_capacity(N + 1);
+        cumulative.push(0.0);
+        let mut acc = 0.0;
+        let mut prev = density(x0)?;
+        for k in 1..=N {
+            let x = x0 + dx * k as f64;
+            let cur = density(x)?;
+            acc += (prev + cur) * 0.5 * dx;
+            cumulative.push(acc);
+            prev = cur;
+        }
+        Ok(Self {
+            x0,
+            dx,
+            cumulative,
+            period,
+        })
+    }
+
+    /// The antiderivative at `x`, unwrapped (whole periods accumulate).
+    fn at(&self, x: f64) -> f64 {
+        let last = self.cumulative.len().saturating_sub(1);
+        let bounded = |y: f64| -> f64 {
+            let steps = (self.cumulative.len() - 1) as f64;
+            let pos = ((y - self.x0) / self.dx).clamp(0.0, steps - 1.0e-9);
+            let i = pos.floor() as usize;
+            let frac = pos - i as f64;
+            self.cumulative[i] + frac * (self.cumulative[i + 1] - self.cumulative[i])
+        };
+        match self.period {
+            None => bounded(x),
+            Some(p) => {
+                let folded = x - self.x0;
+                let periods = folded.div_euclid(p);
+                bounded(self.x0 + folded - periods * p) + periods * self.cumulative[last]
+            }
+        }
+    }
+}
+
+/// One loop's contribution to a swept face's area: the boundary integral
+/// of the carrier's metric-density antiderivative along the loop's uv
+/// image (Green's theorem — the carrier's area element depends on one
+/// parameter alone). The extrusion carrier's element is `|C'(u) x D|`
+/// (u alone); the revolution carrier's, with a planar profile, is
+/// `rho(v) * |M'(v)|` (v alone — an azimuthal profile component would
+/// make the density ride the rotation angle too, and the slice rejects
+/// that case). Rulings and latitude rims answer in closed form; other
+/// piece kinds integrate sampled.
+#[allow(clippy::too_many_lines)]
+pub fn swept_loop_density_integral(
+    body: &Body,
+    face: FaceId,
+    loop_index: usize,
+) -> Result<f64, DomainError> {
+    let geometry = body.face(face).map_err(|_| DomainError::Missing)?;
+    let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
+    let uses: &[EdgeUse] = loops
+        .get(loop_index)
+        .map(|l| l.uses.as_slice())
+        .ok_or(DomainError::Missing)?;
+    let surface = geometry.surface.clone();
+    // `density_rides_u`: whether the density's parameter is u (extrusion)
+    // or v (revolution); the walk integrates it against the other
+    // parameter's differential.
+    let (table, density_rides_u) = match &surface {
+        Surface::Extrusion(s) => {
+            let (u0, u1) = s.u_domain();
+            let period = match &s.basis {
+                Curve3::Circle(_) => Some(std::f64::consts::TAU),
+                _ => None,
+            };
+            let dir = s.dir;
+            let density = |u: f64| -> Result<f64, DomainError> {
+                let c = s.basis.derivative(u).map_err(|_| DomainError::Missing)?;
+                Ok(c.cross(&dir).norm())
+            };
+            (DensityTable::build(u0, u1, period, &density)?, true)
+        }
+        Surface::Revolution(s) => {
+            let (v0, v1) = s.v_domain();
+            // Planar-profile guard: the density rides v alone only while
+            // the profile's tangent carries no azimuthal component.
+            const GUARD: usize = 32;
+            for k in 0..=GUARD {
+                let v = v0 + (v1 - v0) * k as f64 / GUARD as f64;
+                let b = s.basis.point(v).map_err(|_| DomainError::Missing)? - s.origin;
+                let axial = b.dot(&s.dir);
+                let radial = b - s.dir * axial;
+                let rho = radial.norm();
+                if rho <= 1.0e-12 * (v1 - v0).abs().max(1.0) {
+                    continue;
+                }
+                let e_theta = s.dir.cross(&(radial / rho));
+                let m = s.basis.derivative(v).map_err(|_| DomainError::Missing)?;
+                if m.dot(&e_theta).abs() > 1.0e-6 * m.norm().max(1.0e-30) {
+                    return Err(DomainError::Unsupported);
+                }
+            }
+            let density = |v: f64| -> Result<f64, DomainError> {
+                let b = s.basis.point(v).map_err(|_| DomainError::Missing)? - s.origin;
+                let axial = b.dot(&s.dir);
+                let radial = b - s.dir * axial;
+                let rho = radial.norm();
+                let m = s.basis.derivative(v).map_err(|_| DomainError::Missing)?;
+                let mz = m.dot(&s.dir);
+                let mr = (m - s.dir * mz).norm();
+                Ok(rho * (mr * mr + mz * mz).sqrt())
+            };
+            (DensityTable::build(v0, v1, None, &density)?, false)
+        }
+        _ => return Err(DomainError::Unsupported),
+    };
+    // The u axis is the periodic one for both carriers (a revolution
+    // always turns; an extrusion is periodic over a closed basis).
+    let u_period = match &surface {
+        Surface::Revolution(_) => Some(std::f64::consts::TAU),
+        Surface::Extrusion(s) => match &s.basis {
+            Curve3::Circle(_) => Some(std::f64::consts::TAU),
+            _ => None,
+        },
+        _ => None,
+    };
+    let tau = std::f64::consts::TAU;
+    let wrapped_delta = |a: f64, b: f64| -> f64 {
+        let mut d = (a - b + std::f64::consts::PI).rem_euclid(tau) - std::f64::consts::PI;
+        if d <= -std::f64::consts::PI {
+            d += tau;
+        }
+        d
+    };
+    let mut integral = 0.0;
+    let mut cursor: Option<f64> = None;
+    for use_ in uses {
+        let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+        if edge_geometry.degenerated {
+            continue;
+        }
+        let forward = use_.sense.is_forward();
+        let (pa, pb) = traversal_endpoints(&edge_geometry.curve, edge_geometry.range, forward)?;
+        let (ura, va) = surface_to_uv(&surface, pa)?;
+        let (urb, vb) = surface_to_uv(&surface, pb)?;
+        // The unwrapped u pair: a circle's advance follows its parameter
+        // span signed by the winding around the carrier axis (the
+        // cylinder walk's rule); other pieces take the nearest branches.
+        let (ua, ub) = match (&edge_geometry.curve, cursor) {
+            (Curve3::Circle(c), _) => {
+                let axis = match &surface {
+                    Surface::Extrusion(s) => s.dir,
+                    Surface::Revolution(s) => s.dir,
+                    _ => return Err(DomainError::Unsupported),
+                };
+                let winding = c.normal().dot(&axis).signum();
+                let span = if forward {
+                    edge_geometry.range.1 - edge_geometry.range.0
+                } else {
+                    edge_geometry.range.0 - edge_geometry.range.1
+                };
+                let start = match cursor {
+                    Some(cur) => nearest_uv_branch(ura, cur, u_period),
+                    None => ura,
+                };
+                (start, start + span * winding)
+            }
+            (_, cur) => {
+                let a = match cur {
+                    Some(c) => nearest_uv_branch(ura, c, u_period),
+                    None => ura,
+                };
+                (a, nearest_uv_branch(urb, a, u_period))
+            }
+        };
+        cursor = Some(ub);
+        // Closed forms where the piece's uv image is exact; sampled
+        // otherwise.
+        let contribution = match (&surface, &edge_geometry.curve) {
+            // A ruling on the extrusion wall: u holds, v moves.
+            (Surface::Extrusion(_), Curve3::Line(_))
+                if wrapped_delta(ura, urb).abs() <= tau * 1.0e-9 =>
+            {
+                table.at(ua) * (vb - va)
+            }
+            // A latitude rim on the revolution wall: v holds, u moves.
+            (Surface::Revolution(_), Curve3::Circle(_))
+                if (va - vb).abs() <= 1.0e-9 * (1.0 + va.abs().max(vb.abs())) =>
+            {
+                table.at(va) * (ub - ua)
+            }
+            _ => {
+                const SAMPLES: usize = 32;
+                let mut acc = 0.0;
+                let mut prev: Option<(f64, f64)> = None;
+                for k in 0..=SAMPLES {
+                    let step = k as f64 / SAMPLES as f64;
+                    let tt = if forward {
+                        edge_geometry.range.0
+                            + (edge_geometry.range.1 - edge_geometry.range.0) * step
+                    } else {
+                        edge_geometry.range.1
+                            - (edge_geometry.range.1 - edge_geometry.range.0) * step
+                    };
+                    let Ok(p) = edge_geometry.curve.point(tt) else {
+                        continue;
+                    };
+                    let (raw_u, v) = surface_to_uv(&surface, p)?;
+                    let u = match prev {
+                        Some((pu, _)) => nearest_uv_branch(raw_u, pu, u_period),
+                        None => ua,
+                    };
+                    if let Some((pu, pv)) = prev {
+                        acc += if density_rides_u {
+                            table.at(pu) * (v - pv)
+                        } else {
+                            table.at(pv) * (u - pu)
+                        };
+                    }
+                    prev = Some((u, v));
+                }
+                acc
+            }
+        };
+        integral += contribution;
+    }
+    Ok(integral)
+}
+
 pub fn planar_arc_twice_area(c: &ocad_geom::Circle3, delta: f64, n_param: &Vector3<f64>) -> f64 {
     let turn = delta.rem_euclid(std::f64::consts::TAU);
     let turn = if turn == 0.0 && delta.abs() > 0.0 {

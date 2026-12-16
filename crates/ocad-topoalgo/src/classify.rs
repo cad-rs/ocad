@@ -10,7 +10,10 @@ use ocad_brep::Body;
 use ocad_math::Tolerances;
 use ocad_topo::SolidId;
 
-use crate::domain::{DomainError, DomainSide, point_in_domain, surface_to_uv};
+use crate::domain::{
+    DomainError, DomainSide, SweptFaceDomain, point_in_domain, surface_to_uv,
+    swept_ray_carrier_hits, swept_surface_distance,
+};
 
 /// Classification result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +42,8 @@ pub enum ClassifyError {
 }
 
 /// Distance from a point to a supported surface (plane: signed plane
-/// offset; cylinder: radial distance minus radius).
+/// offset; cylinder: radial distance minus radius; swept carriers: the
+/// projection foot's distance — the carrier minimum, unsigned).
 fn surface_distance(surface: &ocad_brep::Surface, p: Point3<f64>) -> Result<f64, ClassifyError> {
     match surface {
         ocad_brep::Surface::Plane(s) => Ok((p - s.origin()).dot(&s.normal())),
@@ -48,6 +52,9 @@ fn surface_distance(surface: &ocad_brep::Surface, p: Point3<f64>) -> Result<f64,
             let along = d.dot(&s.axis());
             let radial = (d - along * s.axis()).norm();
             Ok(radial - s.radius())
+        }
+        ocad_brep::Surface::Extrusion(_) | ocad_brep::Surface::Revolution(_) => {
+            swept_surface_distance(surface, p).map_err(domain_map)
         }
         _ => Err(ClassifyError::Unsupported),
     }
@@ -64,6 +71,7 @@ fn ray_face_crossings(
     origin: Point3<f64>,
     direction: Vector3<f64>,
     t: &Tolerances,
+    swept: Option<&SweptFaceDomain>,
 ) -> Result<Result<usize, ()>, ClassifyError> {
     let geometry = body.face(face).map_err(|_| ClassifyError::Missing)?;
     let domain_of = |q: Point3<f64>| -> Result<Result<DomainSide, ()>, ClassifyError> {
@@ -128,6 +136,32 @@ fn ray_face_crossings(
             }
             Ok(Ok(count))
         }
+        ocad_brep::Surface::Extrusion(_) | ocad_brep::Surface::Revolution(_) => {
+            // The swept carrier's hits come from the reduced-plane
+            // crossing machinery; each hit's uv-domain side comes from
+            // the per-face cached member tables (the reference counts a
+            // crossing only when the intersection point's own uv state
+            // is IN, retries the ray on OUT-of-face ON states, and
+            // discards tangent transitions).
+            let domain = swept.ok_or(ClassifyError::Missing)?;
+            let hits = match swept_ray_carrier_hits(&geometry.surface, origin, direction, t) {
+                Ok(hits) => hits,
+                Err(DomainError::Unsupported) => return Ok(Err(())),
+                Err(e) => return Err(domain_map(e)),
+            };
+            let mut count = 0usize;
+            for (u, v) in hits {
+                match domain.classify(u, v, t) {
+                    Ok(DomainSide::Inside) => count += 1,
+                    Ok(DomainSide::Outside) => {}
+                    Ok(DomainSide::OnBoundary) | Err(DomainError::Unsupported) => {
+                        return Ok(Err(()));
+                    }
+                    Err(DomainError::Missing) => return Err(ClassifyError::Missing),
+                }
+            }
+            Ok(Ok(count))
+        }
         _ => Err(ClassifyError::Unsupported),
     }
 }
@@ -179,7 +213,22 @@ pub fn classify_point(
             }
         }
     }
-    // Ray parity ladder: unit directions, deterministic order.
+    // Ray parity ladder: unit directions, deterministic order. The swept
+    // faces' member tables build once per query (every direction reuses
+    // them); the analytic arms don't carry one.
+    let swept_domains: Vec<Option<SweptFaceDomain>> = faces
+        .iter()
+        .map(|use_| {
+            let geometry = body.face(use_.face).map_err(|_| ClassifyError::Missing)?;
+            let swept = match geometry.surface {
+                ocad_brep::Surface::Extrusion(_) | ocad_brep::Surface::Revolution(_) => {
+                    Some(SweptFaceDomain::new(body, use_.face).map_err(domain_map)?)
+                }
+                _ => None,
+            };
+            Ok(swept)
+        })
+        .collect::<Result<Vec<_>, ClassifyError>>()?;
     let directions = [
         vector![1.0, 0.0, 0.0],
         vector![0.0, 1.0, 0.0],
@@ -195,13 +244,14 @@ pub fn classify_point(
         let dir = dir.normalize();
         let mut parity = 0usize;
         let mut clean = true;
-        for use_ in faces {
-            match ray_face_crossings(body, use_.face, p, dir, t)? {
-                Ok(count) => parity += count,
-                Err(()) => {
+        for (index, use_) in faces.iter().enumerate() {
+            match ray_face_crossings(body, use_.face, p, dir, t, swept_domains[index].as_ref()) {
+                Ok(Ok(count)) => parity += count,
+                Ok(Err(())) => {
                     clean = false;
                     break;
                 }
+                Err(e) => return Err(e),
             }
         }
         if clean {
@@ -224,7 +274,7 @@ mod tests {
     use ocad_geom::{Line3, Plane};
     use ocad_topo::{EdgeUse, Loop, Sense};
 
-    fn tols() -> Tolerances {
+    pub(crate) fn tols() -> Tolerances {
         Tolerances::spike()
     }
 
@@ -876,5 +926,312 @@ mod tests {
             let class = classify_point(&body, solid, p, &t).expect("classify");
             assert_eq!(class, PointClass::Inside, "at {p:?}");
         }
+    }
+
+    /// A capped cylinder whose wall is a *revolution* carrier (the
+    /// meridian ruling revolved a full turn) — same geometry as
+    /// [`capped_cylinder`], different surface kind, the swept classify
+    /// arms' minimal solid.
+    pub(crate) fn revolution_cylinder() -> (Body, SolidId) {
+        swept_wall_solid(WallKind::RevolutionCylinder)
+    }
+
+    /// A cone frustum: a slanted meridian revolved a full turn, planar
+    /// caps of different radii.
+    fn revolution_frustum() -> (Body, SolidId) {
+        swept_wall_solid(WallKind::RevolutionFrustum)
+    }
+
+    /// A capped cylinder whose wall is an *extrusion* carrier (the rim
+    /// circle extruded along the axis).
+    pub(crate) fn extrusion_cylinder() -> (Body, SolidId) {
+        swept_wall_solid(WallKind::ExtrusionCylinder)
+    }
+
+    #[derive(Clone, Copy)]
+    enum WallKind {
+        RevolutionCylinder,
+        RevolutionFrustum,
+        ExtrusionCylinder,
+    }
+
+    /// A trimmed line over `[u1, u2]` in the line's own parametrization.
+    fn trimmed_line(line: Line3, u1: f64, u2: f64) -> Curve3 {
+        Curve3::Trimmed(Box::new(ocad_brep::TrimmedCurve3 {
+            basis: Curve3::Line(line),
+            u1,
+            u2,
+            sense: true,
+        }))
+    }
+
+    /// One swept-wall solid, built the way the loaded bodies carry
+    /// seam-split walls: two half-wall faces (bottom half rim, ruling,
+    /// top half rim reversed, ruling back) plus two planar full-circle
+    /// caps. A single full-turn wall loop (both rims forward) would not
+    /// bound the band-shaped uv region and would mislead any
+    /// cycle-winding membership.
+    fn swept_wall_solid(kind: WallKind) -> (Body, SolidId) {
+        let t = tols();
+        let (r0, r1, z0, z1) = match kind {
+            WallKind::RevolutionCylinder | WallKind::ExtrusionCylinder => (1.0, 1.0, -1.0, 2.0),
+            WallKind::RevolutionFrustum => (2.0, 1.0, -1.0, 2.0),
+        };
+        let h = z1 - z0;
+        let mut b = BodyBuilder::new();
+        let a0 = b.add_vertex(Point3::new(r0, 0.0, z0));
+        let b0 = b.add_vertex(Point3::new(-r0, 0.0, z0));
+        let a1 = b.add_vertex(Point3::new(r1, 0.0, z1));
+        let b1 = b.add_vertex(Point3::new(-r1, 0.0, z1));
+        let circle = |r: f64, z: f64| {
+            ocad_geom::Circle3::try_new(
+                Point3::new(0.0, 0.0, z),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                r,
+            )
+            .unwrap()
+        };
+        let axis = Vector3::new(0.0, 0.0, 1.0);
+        let mut half = |c: ocad_geom::Circle3, range: (f64, f64), from, to| {
+            b.add_edge(Curve3::Circle(c), range, from, to, &t).unwrap()
+        };
+        let cb1 = half(circle(r0, z0), (0.0, std::f64::consts::PI), a0, b0);
+        let cb2 = half(
+            circle(r0, z0),
+            (std::f64::consts::PI, std::f64::consts::TAU),
+            b0,
+            a0,
+        );
+        let ct1 = half(circle(r1, z1), (0.0, std::f64::consts::PI), a1, b1);
+        let ct2 = half(
+            circle(r1, z1),
+            (std::f64::consts::PI, std::f64::consts::TAU),
+            b1,
+            a1,
+        );
+        let mut ruling = |from: ocad_topo::VertexId, to: ocad_topo::VertexId, x: f64| {
+            let p0 = Point3::new(x, 0.0, z0);
+            let p1 = Point3::new(x * r1 / r0, 0.0, z1);
+            let len = (p1 - p0).norm();
+            b.add_edge(
+                Curve3::Line(Line3::try_new(p0, (p1 - p0).normalize()).unwrap()),
+                (0.0, len),
+                from,
+                to,
+                &t,
+            )
+            .unwrap()
+        };
+        let ra = ruling(a0, a1, r0);
+        let rb = ruling(b0, b1, -r0);
+        let wall_surface = match kind {
+            WallKind::RevolutionCylinder => {
+                // The meridian rides a trimmed line: a swept surface's
+                // bounded basis (a raw line's own domain is unbounded).
+                let meridian =
+                    Line3::try_new(Point3::new(r0, 0.0, z0), Vector3::new(0.0, 0.0, 1.0)).unwrap();
+                Surface::Revolution(
+                    ocad_brep::RevolutionSurface::try_new(
+                        trimmed_line(meridian, 0.0, h),
+                        Point3::origin(),
+                        axis,
+                    )
+                    .unwrap(),
+                )
+            }
+            WallKind::RevolutionFrustum => {
+                let pa = Point3::new(r0, 0.0, z0);
+                let pb = Point3::new(r1, 0.0, z1);
+                let meridian = Line3::try_new(pa, (pb - pa).normalize()).unwrap();
+                Surface::Revolution(
+                    ocad_brep::RevolutionSurface::try_new(
+                        trimmed_line(meridian, 0.0, (pb - pa).norm()),
+                        Point3::origin(),
+                        axis,
+                    )
+                    .unwrap(),
+                )
+            }
+            WallKind::ExtrusionCylinder => {
+                let rim = ocad_geom::Circle3::try_new(
+                    Point3::new(0.0, 0.0, z0),
+                    Vector3::new(1.0, 0.0, 0.0),
+                    Vector3::new(0.0, 1.0, 0.0),
+                    r0,
+                )
+                .unwrap();
+                Surface::Extrusion(
+                    ocad_brep::ExtrusionSurface::try_new(Curve3::Circle(rim), axis).unwrap(),
+                )
+            }
+        };
+        let mut wall = |uses: Vec<EdgeUse>| {
+            b.add_face(wall_surface.clone(), true, vec![Loop { uses }], &t)
+                .unwrap()
+        };
+        let f0 = wall(vec![
+            EdgeUse {
+                edge: cb1,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: rb,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: ct1,
+                sense: Sense::Reversed,
+            },
+            EdgeUse {
+                edge: ra,
+                sense: Sense::Reversed,
+            },
+        ]);
+        let f1 = wall(vec![
+            EdgeUse {
+                edge: cb2,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: ra,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: ct2,
+                sense: Sense::Reversed,
+            },
+            EdgeUse {
+                edge: rb,
+                sense: Sense::Reversed,
+            },
+        ]);
+        let e_bottom_full = b
+            .add_edge(
+                Curve3::Circle(circle(r0, z0)),
+                (0.0, std::f64::consts::TAU),
+                a0,
+                a0,
+                &t,
+            )
+            .unwrap();
+        let e_top_full = b
+            .add_edge(
+                Curve3::Circle(circle(r1, z1)),
+                (0.0, std::f64::consts::TAU),
+                a1,
+                a1,
+                &t,
+            )
+            .unwrap();
+        let mut disc = |edge, z: f64, sense| {
+            b.add_face(
+                Surface::Plane(
+                    Plane::try_new(
+                        Point3::new(0.0, 0.0, z),
+                        Vector3::new(1.0, 0.0, 0.0),
+                        Vector3::new(0.0, 1.0, 0.0),
+                    )
+                    .unwrap(),
+                ),
+                sense,
+                vec![Loop {
+                    uses: vec![EdgeUse {
+                        edge,
+                        sense: Sense::Forward,
+                    }],
+                }],
+                &t,
+            )
+            .unwrap()
+        };
+        let f_bottom = disc(e_bottom_full, z0, false);
+        let f_top = disc(e_top_full, z1, true);
+        let solid = b
+            .add_shell(
+                [f0, f1, f_bottom, f_top]
+                    .into_iter()
+                    .map(|f| ocad_topo::FaceUse {
+                        face: f,
+                        sense: Sense::Forward,
+                    })
+                    .collect(),
+                &t,
+            )
+            .unwrap();
+        let solid = b.add_solid(solid).unwrap();
+        (b.build(), solid)
+    }
+
+    #[test]
+    fn revolution_wall_classes() {
+        let (body, solid) = revolution_cylinder();
+        let t = tols();
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(0.5, 0.0, 0.5), &t).unwrap(),
+            PointClass::Inside
+        );
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(1.5, 0.0, 0.5), &t).unwrap(),
+            PointClass::Outside
+        );
+        // On the wall and just off it, at angles away from the seam.
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(0.0, 1.0, 0.5), &t).unwrap(),
+            PointClass::OnBoundary
+        );
+        let above = classify_point(&body, solid, Point3::new(0.0, 1.0 + 1e-8, 0.5), &t);
+        assert!(above.is_ok(), "wall-adjacent query must not error");
+        // On the caps.
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(0.5, 0.0, -1.0), &t).unwrap(),
+            PointClass::OnBoundary
+        );
+    }
+
+    #[test]
+    fn revolution_frustum_classes() {
+        let (body, solid) = revolution_frustum();
+        let t = tols();
+        // Inside the frustum (radius at z=0.5 runs 2..1, midpoint 1.5).
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(0.5, 0.5, 0.5), &t).unwrap(),
+            PointClass::Inside
+        );
+        // Outside past the slanted wall (radius 1.5 at z=0.5, point at 1.4).
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(1.9, 0.0, 0.5), &t).unwrap(),
+            PointClass::Outside
+        );
+        // On the slanted wall: radius 1.5 at z=0.5.
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(-1.5, 0.0, 0.5), &t).unwrap(),
+            PointClass::OnBoundary
+        );
+    }
+
+    #[test]
+    fn extrusion_wall_classes() {
+        let (body, solid) = extrusion_cylinder();
+        let t = tols();
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(0.5, 0.0, 0.5), &t).unwrap(),
+            PointClass::Inside
+        );
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(1.5, 0.0, 0.5), &t).unwrap(),
+            PointClass::Outside
+        );
+        // On the wall at the -y side (the far half of the rim, where the
+        // seam-adjacent branch mapping matters).
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(0.0, -1.0, 0.5), &t).unwrap(),
+            PointClass::OnBoundary
+        );
+        // Inside near the seam ruling.
+        assert_eq!(
+            classify_point(&body, solid, Point3::new(0.5, 0.0, 1.9), &t).unwrap(),
+            PointClass::Inside
+        );
     }
 }

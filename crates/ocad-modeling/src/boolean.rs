@@ -100,15 +100,23 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
     // orientation is region-interior-left; the shell may come out globally
     // inverted, in which case the exact volume measures negative and the
     // shell is rebuilt with every loop reversed.
+    let mixed_sheet_result = matches!(op, BoolOp::Common | BoolOp::Cut)
+        && a.solid_faces(SolidId(0)).is_err() != b.solid_faces(SolidId(0)).is_err();
     let body = rebuild(op, a, b, &split, &regions, t, false)?;
     // The volume identity steers the shell-inversion retry; the swept
     // faces' volume integrals are not carried yet, so a result touching
     // a non-analytic face keeps the walk's own orientation (recorded
     // divergence: no exact-volume identity on the swept subset yet).
-    let volume = match ocad_topoalgo::solid_volume(&body, SolidId(0), t) {
-        Ok(v) => v,
-        Err(ocad_topoalgo::MeasureError::Unsupported) => f64::NAN,
-        Err(ocad_topoalgo::MeasureError::Missing) => return Err(BoolError::Missing),
+    // A sheet result (the reference's face-operand rule) leaves the
+    // identity entirely: a trimmed face piece measures no volume.
+    let volume = if mixed_sheet_result {
+        f64::NAN
+    } else {
+        match ocad_topoalgo::solid_volume(&body, SolidId(0), t) {
+            Ok(v) => v,
+            Err(ocad_topoalgo::MeasureError::Unsupported) => f64::NAN,
+            Err(ocad_topoalgo::MeasureError::Missing) => return Err(BoolError::Missing),
+        }
     };
     // Stage-5 instrument: the divergence identity is checked as a sum of
     // per-face contributions, so a mismatch points at its face directly.
@@ -166,11 +174,12 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
         let body = rebuild(op, a, b, &split, &regions, t, true)?;
         // Stage 5 — validate: closed shell, consistent edge use, positive
         // exact volume.
-        validate(&body, t)?;
+        validate(&body, t, false)?;
         return Ok(body);
     }
-    // Stage 5 — validate: closed shell, consistent edge use.
-    validate(&body, t)?;
+    // Stage 5 — validate: closed shell, consistent edge use (a sheet
+    // result's boundary edges ride once).
+    validate(&body, t, mixed_sheet_result)?;
     Ok(body)
 }
 
@@ -494,6 +503,10 @@ struct EdgePiece {
 struct Split {
     points: Vec<Point3<f64>>,
     section_curves: Vec<SectionCurve>,
+    /// Each section curve's reached tolerance (the interpolation
+    /// deflection scale its endpoints ride at), aligned with
+    /// `section_curves`.
+    section_reached: Vec<f64>,
     sections: Vec<SectionPiece>,
     edges: Vec<EdgePiece>,
 }
@@ -755,6 +768,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
     // edge-face hit points lying on the curve.
     let mut pieces: Vec<SectionPiece> = Vec::new();
     let mut section_curves: Vec<SectionCurve> = Vec::new();
+    let mut section_reached: Vec<f64> = Vec::new();
     for (index, section) in section_data.iter().enumerate() {
         let mut breaks = section_boundary_breaks(section, a, b, t)?;
         for (side, edge, param) in &edge_hits {
@@ -819,6 +833,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
         );
         if !trimmed.is_empty() {
             section_curves.push(section.curve.clone());
+            section_reached.push(section.reached);
             // Re-index into the compacted curve table.
             let curve_index = section_curves.len() - 1;
             // The reference's PutToBoundary: a march line's end within the
@@ -902,6 +917,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
         }
     }
     split.section_curves = section_curves;
+    split.section_reached = section_reached;
     for mut piece in pieces {
         let end0 = split.vertex(piece.ends.0, t);
         let end1 = split.vertex(piece.ends.1, t);
@@ -2686,8 +2702,27 @@ fn classify_regions(
     split: &Split,
     t: &Tolerances,
 ) -> Result<Vec<Region>, BoolError> {
+    // The reference's dimension rule for a face operand against a solid
+    // (COMMON keeps the face's IN pieces, CUT the OUT pieces): the
+    // result is a sheet of face-side pieces only — the solid's own faces
+    // never contribute regions, so its side is not walked at all.
+    let mixed_sheet_side = if matches!(op, BoolOp::Common | BoolOp::Cut) {
+        let a_sheet = a.solid_faces(SolidId(0)).is_err();
+        let b_sheet = b.solid_faces(SolidId(0)).is_err();
+        match (a_sheet, b_sheet) {
+            (true, false) => Some(Side::A),
+            (false, true) => Some(Side::B),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut regions = Vec::new();
+    let solid_side_to_skip = mixed_sheet_side.map(Side::other);
     for side in [Side::A, Side::B] {
+        if solid_side_to_skip == Some(side) {
+            continue;
+        }
         let own = side.body(a, b);
         let other = side.other().body(a, b);
         for face in faces_of(own) {
@@ -3539,20 +3574,6 @@ fn region_kept(
         return Ok(false);
     };
     let geometry = own.face(face).map_err(|_| BoolError::Missing)?;
-    // Material-side offsets must move *off* the face's surface. A plane's
-    // offset direction is its normal; a cylinder wall's is the true radial
-    // at the sample - the parametrization normal is the axis, and sliding
-    // along it never leaves the wall. Computed per sample below.
-    // Region decision: the material side of any region on this face is
-    // the face's inward side (the operand's interior) - deterministic, no
-    // own-operand classification needed. The only question is whether the
-    // OTHER operand occupies that side, answered per outer-cycle piece:
-    // sample just inside each piece (left of the traversal) at its uv
-    // midpoint, offset inward past the eps shell, and classify against the
-    // other operand. Pieces lying on the other operand's boundary (section
-    // curves) degenerate there, so the walk continues to the next piece;
-    // a region bounded solely by intersection curves (a removed disc)
-    // falls through all of them into the uv-centroid fallback.
     // Deep enough to clear the classifier's boundary-tolerance regime
     // (1e-9: probes at 1e-8 sit in its rim-retry degeneracies), shallow
     // enough to stay well inside the region.
@@ -3571,6 +3592,101 @@ fn region_kept(
             }
         })
     };
+    // The sheet operand's arm (the face-operand dimension rule): a face
+    // holds no material side of its own, so there is no own-operand
+    // probe — the region survives where the other (solid) operand's
+    // material side answers the operation's keep table at an on-surface
+    // witness just inside the region boundary. Pieces riding the other
+    // operand's boundary yield no witness and hand the decision to the
+    // next piece or the centroid fallback.
+    if matches!(op, BoolOp::Common | BoolOp::Cut) && own.solid_faces(SolidId(0)).is_err() {
+        let mut sheet_decision: Option<bool> = None;
+        for &(piece, forward) in &outer.uses {
+            let uv_piece = &pieces[piece];
+            let (a, b) = if forward {
+                (uv_piece.uv.0, uv_piece.uv.1)
+            } else {
+                (uv_piece.uv.1, uv_piece.uv.0)
+            };
+            let mid_uv = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+            let d = (b.0 - a.0, b.1 - a.1);
+            let n = (d.0 * d.0 + d.1 * d.1).sqrt();
+            if n <= t.linear {
+                continue;
+            }
+            let sample_uv = (mid_uv.0 - d.1 / n * hug, mid_uv.1 + d.0 / n * hug);
+            let witness =
+                ocad_topoalgo::uv_to_surface_point(&geometry.surface, sample_uv.0, sample_uv.1)
+                    .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()))?;
+            match state(other, witness)? {
+                PointClass::OnBoundary => continue,
+                other_state => {
+                    sheet_decision = Some(op_keeps(op, side, other_state));
+                }
+            }
+            break;
+        }
+        if let Some(decision) = sheet_decision {
+            crate::trace!(
+                "kept",
+                "sheet {side:?} {face:?}: witness decided {decision}"
+            );
+            return Ok(decision);
+        }
+        // Centroid fallback: the region's parametric midpoints, the same
+        // witness the solid flow falls back to, classified against the
+        // other operand directly (no material side to find on a sheet).
+        let mut uv_sum = (0.0, 0.0);
+        let mut count = 0usize;
+        for &(piece, _) in &outer.uses {
+            let uv_piece = &pieces[piece];
+            let mid_param = (uv_piece.range.0 + uv_piece.range.1) / 2.0;
+            let mid3d = uv_piece
+                .curve
+                .point(mid_param)
+                .map_err(|_| BoolError::Missing)?;
+            let mid = ocad_topoalgo::surface_to_uv(&geometry.surface, mid3d)
+                .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()))?;
+            let tau = std::f64::consts::TAU;
+            let mut du = (mid.0 - uv_piece.uv.0.0).rem_euclid(tau);
+            if du > std::f64::consts::PI {
+                du -= tau;
+            }
+            uv_sum.0 += uv_piece.uv.0.0 + du;
+            uv_sum.1 += mid.1;
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(false);
+        }
+        let witness_uv = (uv_sum.0 / count as f64, uv_sum.1 / count as f64);
+        let witness =
+            ocad_topoalgo::uv_to_surface_point(&geometry.surface, witness_uv.0, witness_uv.1)
+                .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()))?;
+        let decision = match state(other, witness)? {
+            PointClass::OnBoundary => false,
+            other_state => op_keeps(op, side, other_state),
+        };
+        crate::trace!(
+            "kept",
+            "sheet {side:?} {face:?}: fallback decided {decision}"
+        );
+        return Ok(decision);
+    }
+    // Material-side offsets must move *off* the face's surface. A plane's
+    // offset direction is its normal; a cylinder wall's is the true radial
+    // at the sample - the parametrization normal is the axis, and sliding
+    // along it never leaves the wall. Computed per sample below.
+    // Region decision: the material side of any region on this face is
+    // the face's inward side (the operand's interior) - deterministic, no
+    // own-operand classification needed. The only question is whether the
+    // OTHER operand occupies that side, answered per outer-cycle piece:
+    // sample just inside each piece (left of the traversal) at its uv
+    // midpoint, offset inward past the eps shell, and classify against the
+    // other operand. Pieces lying on the other operand's boundary (section
+    // curves) degenerate there, so the walk continues to the next piece;
+    // a region bounded solely by intersection curves (a removed disc)
+    // falls through all of them into the uv-centroid fallback.
     let offset_for = |p: &Point3<f64>| -> Result<Vector3<f64>, BoolError> {
         match (&geometry.surface, own.face(face)) {
             (Surface::Plane(s), _) => Ok(own.face_outward_normal(face, s.normal())),
@@ -3911,8 +4027,29 @@ fn rebuild(
                         let (id, weld_flip) = match merged {
                             Some((id, weld_flip)) => (id, weld_flip),
                             None => {
+                                // The section piece's endpoints land on the
+                                // shared vertex pool at the section's own
+                                // reached scale (pole-touching ends sit at
+                                // 1e-5 level) — the built edge carries that
+                                // honest tolerance, as the reference's
+                                // built edges do.
+                                let piece_t = if piece < split.sections.len() {
+                                    let mut pt = *t;
+                                    pt.linear = t
+                                        .linear
+                                        .max(split.section_reached[split.sections[piece].section]);
+                                    pt
+                                } else {
+                                    *t
+                                };
                                 let id = builder
-                                    .add_edge(curve, range, vertex_ids[v0], vertex_ids[v1], t)
+                                    .add_edge(
+                                        curve.clone(),
+                                        range,
+                                        vertex_ids[v0],
+                                        vertex_ids[v1],
+                                        &piece_t,
+                                    )
                                     .map_err(|e| {
                                         BoolError::InvalidResult(format!(
                                             "piece edge rejected: {e}"
@@ -3974,7 +4111,7 @@ fn rebuild(
 // Stage 5: validate
 // ---------------------------------------------------------------------------
 
-fn validate(body: &Body, _t: &Tolerances) -> Result<(), BoolError> {
+fn validate(body: &Body, _t: &Tolerances, sheet_result: bool) -> Result<(), BoolError> {
     let solid = SolidId(0);
     let faces = body.solid_faces(solid).map_err(|_| BoolError::Missing)?;
     if faces.is_empty() {
@@ -3996,12 +4133,21 @@ fn validate(body: &Body, _t: &Tolerances) -> Result<(), BoolError> {
     // would-be opposite users) — so directions are counted, reported, but
     // only the use total gates; the divergence identity in stage 5 stays
     // the exact closure guard.
+    //
+    // A sheet result (the reference's face-operand rule) is an open
+    // shell: boundary edges ride once, region-separating seams twice.
     for (edge, entries) in &uses {
-        if entries.len() != 2 {
+        let ok = if sheet_result {
+            (1..=2).contains(&entries.len())
+        } else {
+            entries.len() == 2
+        };
+        if !ok {
             let forward = entries.iter().filter(|(_, f)| *f).count();
             let backward = entries.len() - forward;
             return Err(BoolError::InvalidResult(format!(
-                "edge {edge:?} used {forward}+{backward} times, expected 2 uses: {entries:?}"
+                "edge {edge:?} used {forward}+{backward} times, expected {} uses: {entries:?}",
+                if sheet_result { "1..2" } else { "2" }
             )));
         }
     }

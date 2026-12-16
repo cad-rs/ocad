@@ -19,6 +19,7 @@ pub use classify::{ClassifyError, PointClass, classify_point};
 pub use domain::{
     DomainError, DomainSide, SweptFaceDomain, angle_in_range, count_ray_crossing, edge_uv_distance,
     orient_face_loops, planar_arc_twice_area, point_in_domain, surface_param_spans, surface_to_uv,
+    swept_loop_density_integral, swept_ray_carrier_hits, swept_surface_distance,
     uv_to_surface_point,
 };
 pub use engine::{

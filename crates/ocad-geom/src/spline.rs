@@ -757,6 +757,13 @@ pub(crate) fn basis_funs(degree: usize, knots: &[f64], t: f64, k: usize) -> Vec<
         }
         n[j] = saved;
     }
+    // The exact clamped domain end: every span left of k is zero-width at
+    // the final knot, the half-open recursion collapses to all zeros, and
+    // the basis there is the last one (the curve closes onto its final
+    // control point).
+    if n.iter().all(|&v| v == 0.0) {
+        n[degree] = 1.0;
+    }
     n
 }
 

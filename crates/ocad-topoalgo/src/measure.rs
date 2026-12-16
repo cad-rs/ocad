@@ -248,6 +248,21 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
     if loops.is_empty() {
         return natural_area(&geometry.surface);
     }
+    // The swept carriers: the boundary integral of the metric density's
+    // antiderivative over each loop's uv image (the uv-area pre-pass
+    // below only serves the analytic scalings, which the swept density
+    // walk replaces).
+    if matches!(
+        geometry.surface,
+        Surface::Extrusion(_) | Surface::Revolution(_)
+    ) {
+        let mut total = 0.0;
+        for loop_index in 0..loops.len() {
+            total += crate::domain::swept_loop_density_integral(body, use_.face, loop_index)
+                .map_err(domain_map)?;
+        }
+        return Ok(total.abs());
+    }
     let mut uv_area = 0.0;
     for loop_index in 0..loops.len() {
         uv_area += loop_uv_signed_area(body, use_.face, loop_index).map_err(domain_map)?;
@@ -262,6 +277,24 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
             let (v0, v1) = cone_v_bounds(body, use_.face, s)?;
             let k = s.semi_angle().tan();
             Ok(k * (1.0 + k * k).sqrt() * uv_area.abs() * (v0 + v1) / 2.0)
+        }
+        // The swept carriers: the boundary integral of the metric
+        // density's antiderivative over each loop's uv image.
+        Surface::Extrusion(_) | Surface::Revolution(_) => {
+            let mut total = 0.0;
+            for loop_index in 0..loops.len() {
+                total += crate::domain::swept_loop_density_integral(body, use_.face, loop_index)
+                    .map_err(|e| {
+                        if std::env::var("OCAD_AREA_DEBUG").is_ok() {
+                            eprintln!(
+                                "swept area face {:?} loop {loop_index} err {e:?}",
+                                use_.face
+                            );
+                        }
+                        domain_map(e)
+                    })?;
+            }
+            Ok(total.abs())
         }
         _ => Err(MeasureError::Unsupported),
     }

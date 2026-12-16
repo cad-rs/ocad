@@ -4537,3 +4537,173 @@ edge-dist 诊断, 已撤) 截面端点在两面曲面上、域内, 但距所有�
   B 侧区域不进 region_kept — 两者配合 bcommon 才能走完。
 - 验证: 全扫 89/31 与 A3 逐案一致 (sliceA4); 哨兵 bug271/bug567_2
   绿; bool 套件一致; modeling 25 全绿; clippy 过。
+
+## 63. classify 的 swept 臂、face 操作体维度规则与带环 swept 面积臂 (2026-12-16, intss 延续片 I30 / 布尔容量片 4)
+
+**本片定位**: bug32701 专片第三轮——§62.13 的双件齐落,案从 "classify 阶段
+新墙" 一步推进到**全绿** (bopcurves×2 + bcommon + bcut + checkprops
+-s 19899.6/-s 32252.5 全过)。中途实证并修掉三处底层缺陷 (闭合 basis
+Extrusion 的周期轴、spline 环边平面的域分类缺口、样条域端求值 NaN)。
+全扫 tally **89 passed, 30 failed, 92 skipped (command=5, data=87)**,
+失败集合与 A4 基线逐案 diff = 仅移出 bug32701,零新增零回归
+(temp/intss_sweep_sliceB1.log 为新基线)。
+
+### 63.1 参考溯源 (规则 6, 七实现普查 + OCCT)
+
+- **OCCT 点-实体分类栈** (ray-任意面): BRepClass3d_SClassifier::Perform
+  (TKTopAlgo/BRepClass3d/BRepClass3d_SClassifier.cxx:203-460) 逐面
+  IntCurvesFace_Intersector::Perform(:397, 线段参数窗
+  addW=max(10·Tol, 0.01·Par) 延长 :384-395),交点按
+  State(i) 的 uv 域态计数:TopAbs_IN 计、TopAbs_ON 整线作废重跑
+  (isFaultyLine,:475-480)、Tangent transition 忽略 (:456-462);最近
+  穿越点决定翻转 (:465-473);射线近平行时走点-面距离 + uv 分类
+  (:404-434)。
+- **七实现普查** (点-实体分类与 ray×扫掠面, temp/face-window-survey/repos):
+  - **springrep** (src/rays.rs + src/boolean/csi.rs): ray parity + 9 个
+    固定无理方向梯级 (rays.rs:563-597, on_edge/起点近旁/|n·d|<TANGENT
+    任一即换向 :590-594);Extrusion/Revolution **解析降维** —
+    line_extrusion (csi.rs:873-938, 母线方向⊥平面内 h(u)=n·(C(u)−o)
+    零点 + t=(C(u)−o)·across/|across|² 回射线参数) 与 line_revolution
+    (csi.rs:946-1006, 轮廓→(z, ρ²) 环族,斜射线解 v 的分段多项式,
+    水平射线先 z=z0 等高环再二次双根);piece_roots (csi.rs:771-858,
+    分段多项式插值→驻点切分→每段至多一根区间二分) 的零漏根结构;
+    hit 边界仍计数但打 on_edge 标记换向 (rays.rs:695-718)。
+  - **cadrs** (crates/cadrs_kernel/src/native/classify.rs): 5 固定+
+    golden-angle 螺旋方向、两票一致早退、全 bad 用最近面法线侧兜底
+    (:2134-2231);hit 级掠射门 |n·d|<tol::ANGULAR_POINT=1e-6
+    (:2173-2177,tol.rs:147);Extrusion 臂降维 m=d×dir (:714-744) 与
+    本片同构;uv 门 in_face + periodic_candidates ±2πk 周期像枚举
+    (:1634-1745);共享边交点每面各记一次 (:1604-1606)。
+  - **brepkit** (crates/algo/src/classifier/ray_cast.rs): 逐面型臂
+    (Extrusion 臂 :3275-3464 垂直降维 + FlatBox 包盒剪枝 + 区间弦长
+    剪枝 + 落线叶的前后符号结算: 反号计 1、同号切触 → suspicious),
+    3 方向投票 + suspicious 位 + 冲突换向重投 (:981-1147)。
+  - **solidcore** (crates/solidcore-kernel/src/query/brep.rs): 边界
+    求解先行 + ray fire 回溯 sector 定 region (:1629-1760, ±x±y±z
+    梯级 :909-912);SurfOfExtrusion/Revolution 无解析线交 (细分树+
+    Newton,p8.rs:1946-1952),但**点投影 drop_point_fast 解析降维**
+    (surf_of_extrusion/p1.rs:1548-1680 投回轮廓平面;surf_of_revolution/
+    p3.rs:605-730 摆回子午面) ——本片 swept_surface_distance 的同构。
+  - **popkern** (crates/popkern-bool/src/classify.rs): 6 故意非轴对齐
+    方向投票 3 票早退 (:294-411);无扫掠原生类型 (NURBS 化 + 网格/
+    Newton + 符号间隙扫描补漏);跨面 t 排序 10×tol 去重防共享边双计
+    (classify_ray.rs:460-478)。
+  - **Workpiece** (lib/boolean/src/query.rs): 6 固定方向首可信即定
+    (:232-244);全 NURBS Bézier clipping;|n·d|<1e-4 → 整 ray 不可信
+    (:526-528)、近边 → None (:531-553)。
+  - **fornjot**: 无 3D 分类;仅 2D parity 的顶点配对计数退化语义
+    (polygon.rs:117-179) 可借鉴。
+- **本片采纳**: 方向梯级+on_boundary/切触换向 = springrep/OCCT 语义;
+  hit 法向门 1e-6 = cadrs ANGULAR_POINT 量级;Extrusion 降维法线式
+  = springrep line_extrusion/cadrs 同构;Revolution (ρ,z) 子午半平面
+  降维 = springrep line_revolution 一般形 + solidcore drop_point_fast
+  的投影面;**分歧** (记录): 未抄 springrep 的 piece_roots 驻点切分
+  与 brepkit 的区间弦长剪枝 (扫描 64/128 采样 + 符号变号二分与 §60
+  implicit_polling_hits 的既有风险级一致,密集交点轮廓记后续);
+  投票制 (popkern 3 票/brepkit suspicious) 未采纳 (现有 Err-换向梯级
+  已过全部哨兵);cadrs 最近面兜底未采纳 (Undecidable 上抛保持诚实)。
+
+### 63.2 classify 的 swept 臂 (①: ocad-topoalgo/classify.rs + domain.rs)
+
+- **swept_surface_distance** (domain.rs): 载体最小距离 = 投影足点
+  距离 (surface_to_uv 的残差最小化对两类载体恰为最小化点-载体残差;
+  solidcore drop_point_fast 的降维投影语义)。
+- **swept_ray_carrier_hits** (domain.rs): Extrusion 臂 = ⊥母线方向
+  平面内的基线投影 × 射线投影线的符号函数零点 (f(u)=w·(dir×d_perp),
+  |f|=|d_perp|×点线距),64 采样 (样条按节点段×4 clamp 16..256,
+  implicit_polling_hits 同款) + 变号二分 + 同号端点掠射门
+  (|f|<|d_perp|·t.linear 且 ahead → 整 ray 作废);母线平行射线 0 穿越
+  (Cylinder 臂的轴平行约定)。
+- **Revolution 臂**: 子午线折线 (64 采样) 在 (ρ,z) 半平面;扫描窗 =
+  轮廓进子午盒的解析收窄 (z 线性 + ρ² 二次精确解,盒 pad=1% 尺度
+  盖弦矢高);折线侧函数变号括出后**在精确侧函数上二分** (局部三分
+  v* + 子午切向叉积,折线弦差不再污染根);命中点 u 由子午足径向
+  (surface_to_uv 的 atan2 约定),ρ≈轴 → 整 ray 作废;**hit 法向门**
+  |n·d|<1e-6 → 作废 (hit_grazes,cadrs ANGULAR_POINT 量级)。
+- **classify_point**: 每查询一次预构建 swept 面的 SweptFaceDomain
+  (9 方向复用);ray_face_crossings 增 swept 臂 — hits 经
+  domain.classify:Inside 计、Outside 跳、OnBoundary/Unsupported →
+  整 ray 换向 (OCCT TopAbs_ON 语义)。
+- **两处底层缺陷修正 (全扫零回归实证)**:
+  1. **闭合 basis Extrusion 的周期轴** (SweptFaceDomain::new +
+     count_ray_crossing 的 swept 臂): Extrusion 一律 period=None 使
+     圆弧 basis 挤出墙 (u 轴周期!) 的链跨缝不解卷、绕数塌缩 —
+     实证: 半墙对的两面把同一穿越各判 Inside/窗口外,f1 的链被
+     raw 缠绕污染成 [−π, 6.08] 乱窗。修法 = basis 为 Circle 时
+     period=TAU (cadrs periodic_candidates/springrep 周期 u 语义)。
+  2. **spline 环边平面的域分类缺口**: faces 5/6 (spline rim 的
+     平面) 在 edge_uv_distance 无 Plane×Spline 臂 → Unsupported →
+     射线全方向误标 graze → 梯级耗尽。修法 = SweptFaceDomain::carries
+     放宽:平面环带非 Line/Circle 边时走链分类 (参考同类:cadrs
+     in_face 环采样多边形/springrep trim polyline);解析臂保持原路
+     (零回归)。
+- **样条域端求值 NaN 修复** (ocad-geom/spline.rs basis_funs): 夹持
+  端点 knot (t=域末) 处 A2.2 递归全零 → point=NaN → 建边端点校验
+  失败 ("edge range is outside the curve domain" 的真因)。修法 =
+  全零时恢复末基 (端点=末控制点);geomalgo 84 全绿。
+
+### 63.3 face 操作体维度规则 (②: ocad-modeling/boolean.rs)
+
+- 出处 = §62.1 (BOPAlgo_BOP::CheckData 任意维组合 + face 侧 IN 分片,
+  boolean_operations.md 780-781 Case 15);案实证 = bug32701 的
+  a_sheet=true (s 为片体) / b_sheet=false (t 为实体)。
+- **classify_regions**: Common|Cut 且恰一片体 → 片体侧走环分组,
+  **实体侧整体不走** (mixed_sheet_side.map(Side::other) 跳过——
+  首轮实现把 skip 条件写反成跳片体侧,实证 side=B 的 own 分类
+  Missing 后纠正)。
+- **region_kept 片体臂**: 片体无材料侧 → 无 own 分类;逐件 on-surface
+  witness (hug 偏移) 对**实体**分类,op_keeps 表定夺 (Common:
+  Inside 留;Cut: Outside 留),OnBoundary → 换件;centroid fallback
+  用通用 piece_curve.point (样条截面件可求值,沿用旧 match 的
+  Spline→Missing 是本片踩坑点)。真实案全为样条截面件 → 全走
+  fallback 定夺。
+- **rebuild**: 单片结果路径 (shell 开放);截面件建边容差 =
+  max(t.linear, section_reached[piece]) (端点贴共享顶点池在
+  reached 尺度——极点端 6.25e-5,真值 Toler≤3e-5 同级;Split 增
+  section_reached 表随 section_curves 对齐入池)。
+- **validate**: 片体分支边用次 1..=2 (边界边 1 次/区域分隔缝 2 次);
+  **体积恒等跳过** (mixed_sheet_result → volume=NAN,不触发
+  flip_all 重建;§62.1 "face 结果不参与体积恒等")。
+
+### 63.4 带环 swept 面积臂 (③④: ocad-topoalgo/measure.rs + domain.rs)
+
+- face_area 的 Extrusion/Revolution 臂:**Green 边界积分** — 载体
+  面积元只依赖一个参数 (Extrusion: |C'(u)×D| 仅 u;Revolution 平面
+  剖面: ρ(v)·|M'(v)| 仅 v),面积 = 密度原函数沿环 uv 像对另一参数
+  微分的线积分,环走环符号承接孔洞反号。
+- 密度原函数 = 域上 256 点梯度和表 + 线性查值,周期轴整周期延拓;
+  母线素线/纬圆闭式 (G(u0)·Δv / H(v)·Δu,winding 定 Δu),其余件
+  32 采样走环;Revolution 加**平面剖面守卫** (剖面切向方位角分量
+  >1e-6 相对 → Unsupported 诚实拒绝,该降维不成立)。
+- face_area 结构修正: swept 臂**跳过** loop_uv_signed_area 预计算
+  (它不支持 swept,先行的 Unsupported 是本轮卡点);无线环 Revolution
+  维持 natural_area 高斯张量积。
+- 结果: checkprops cc = 19899.6 / cct = 32252.5 (参考真值,1% 相对
+  门内) 双双过。
+
+### 63.5 验证 (本片全量)
+
+- 全扫 **89 passed, 30 failed, 92 skipped (command=5, data=87)**,
+  失败集合与 A4 逐案 diff = 仅移出 bug32701
+  (temp/intss_sweep_sliceB1.log,新基线)。
+- 哨兵组: geomalgo 84 全绿 (含 quasi_cylindrical_cone_loops_close_
+  on_the_seam);bug271 单案 1 passed (data=2 skip 同基线);bug567_2
+  单案 1 passed;bool 12 案 4/8 失败集合与 bool_base_w2 逐案一致
+  (temp/bool_mine_t1.txt)。
+- lib: topoalgo 39 (36+3 新 swept 分类测试: revolution 墙/锥台/
+  extrusion 墙的内外/边界/缝邻域) / modeling 25 / brep 5 /
+  geomalgo 84 / draw 137 全绿;fmt + clippy (topoalgo/modeling/geom,
+  all-targets -D warnings -A missing_docs) 过。
+
+### 63.6 剩余墙与下片排序
+
+1. bug32701 案内 census 余项 (口径已记录 §59.3);intss 失败集 30 案
+   维持 (bug29994 专片 = §59.2 切触尖点跨越+折返,动前 pin 折线输出;
+   bug567_1/29972_3 镜像不追)。
+2. bool 基础套件 8 存量失败 (与基线逐案相同,box×cyl
+   through/inside/disjoint,未深挖)。
+3. pcurve 顺手项 (§59/62 记录): restore 挂 .brep Curve2ds 到 face,
+   缝分支/行走 uv 换文件真值,62.2/62.4 启发式链的终极替换件。
+4. 本片记录的分歧后续: springrep piece_roots 驻点切分与 brepkit
+   区间剪枝 (密集交点轮廓)、popkern 跨面 t 去重 (共享边双计)、
+   投票制与最近面兜底 (诚实 Undecidable 上抛维持)。
