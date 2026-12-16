@@ -4844,3 +4844,83 @@ through/inside/disjoint 全族)的三类病理白盒定位 + OCCT 与七家内�
 5. **空结果证伪守卫**: 每次空结果过 springrep 式 material_lost
    (顶点深藏对方内部却得空 → 报错), 防静默丢材料。
 6. cyl_cut_box_segment 的行走卡链独立专片。
+
+## 66. bool 套件实现轮 I33: 无交/内含派发落地 + 空结果守卫 (2026-12-16, 布尔容量片 6 实现轮)
+
+**本片定位**: §65.3 的 ①②④ 落地 (机制各自单独过 bool 套件 + 哨兵组);
+③ 的 caps 见证点圆心修正 (③a) 落地, 整面区域成形 (③b cursor 对圆柱
+统一) 白盒推进到墙带成形后**回退保留** (walk 层闭环未过, 见 66.3);
+bool 套件 **8 passed / 4 failed** (基线 4/8: cyl_cut/fuse_cyl_disjoint、
+box_common/cut_cyl_inside 四案翻绿, box_cut_cyl_inside 体积逐位吻合
+62.429204)。全扫 90/29 与 D1 逐案 diff 零回归 (E1/E2/E3 三轮)。
+
+### 66.1 无交派发 (stage 0, §65.3①②, commit 8fc6fb9)
+
+- `relation_dispatch` 在 intersect_and_split 之前: bbox 正间隙
+  (`aabbs_clear_gap`, brepkit `aabbs_clear_gap` operations/boolean/
+  mod.rs:2715-2731 同构, margin = t.linear, 逐面精确盒 = 线边端点采样
+  ∪ 圆边全弧 extent 盒 `center ± R·sqrt((u·e)²+(v·e)²)`) → Apart;
+  bbox 嵌套 + **双向探点** (面内点 = uv window 中心且过自身 OnBoundary
+  校验在前, 顶点在后; popkern probe_relation
+  operation_relation_probes.rs:87-133 的序) 一致 → AInB/BInA。
+- 派发表: Apart: cut=A 克隆 / fuse=两操作数 append 进一 body 单壳
+  (单壳双闭合分量 = 体积恒等式) / common=显式空; AInB: cut=空 /
+  fuse=B / common=A; BInA: cut=**空腔构造** (A 原样 + 工具面环遍历
+  反转拷入 = rebuild 的 Cut B 侧朝向, brepkit
+  build_contained_cut_hollow operations/boolean/mod.rs:4363-4446 +
+  popkern build_hollow_solid operation_no_intersection.rs:168-184
+  同构) / fuse=A / common=B。
+- 拒绝而非猜 (PK-1124): 探点与嵌套矛盾 / 任一 OnBoundary 探点 /
+  分类失败 / 撑不起精确盒的曲线种类 → Ok(None) 落回截面管线。
+  非空快路径结果仍过 validate (闭合 caliber)。
+- 教训实录: 探点首版把 (a 出 b 外, b 入 a 内) 误标 AInB —— 一致性
+  门 (AInB 必须嵌套 a⊂b) 拦住了错误派发, "矛盾即拒绝"结构自身
+  兑现了价值。
+
+### 66.2 空结果证伪守卫 (stage 4.5, §65.3④, commit 本轮)
+
+`material_lost` (springrep not_lost boolean/mod.rs:245-253 同构):
+rebuild 出空壳时——fuse 恒证伪 (非空操作数并集不空); common 任一
+操作数探点 Inside 对方即证伪; cut 的 A 侧探点 Outside 工具即证伪;
+探点分类失败则不拦 (维持原 "empty result" 错误)。stage-0 的显式空
+是证明过的, 不经过此门。
+
+### 66.3 ③a caps 见证点圆心修正 (commit 830790d) + ③b 回退实录
+
+- **③a (已落)**: region_kept 两条 fallback 质心链 (实体流 + sheet 臂)
+  对闭件全圈圆 (ends 相等 ∧ Circle ∧ span≥π) 取 `Circle::center`
+  (left_of_cycle 的闭件 fallback 同构) —— rim 中参数点 = rim 点,
+  其 ±eps 探点骑在对方壁上 → OnBoundary → 区域误弃。
+- **③b (回退, diff 存 temp/handoff/i33_cursor_unification_diff.patch)**:
+  三步推进均白盒实证:
+  1. cursor 统一到圆柱 (seam_fix 撤除): **墙带区域成形** (through 案
+     B 侧主带 2π uv 面积首次成形并被保留) —— 65.1(a) 的根确认:
+     seam_fix 中点锚把闭件两端钉到同一分支 (端点是同一个 3D 点,
+     锚不出 span), unwrap_uv_along 的沿边采样是唯一能恢复整圈的
+     机制。
+  2. 但截面件获得真 span 后, **闭件自环成为区域候选**: 墙面 disc
+     件的 piece-loop 探点 (uv 竖向 hug = z 方向 1e-6) 逃出对方平面
+     的 OnBoundary 检测 → (Cut, B, In) 误保 → 体积 +π/6; whole-wall
+     自环同型。
+  3. 链式续接 (ends 匹配 → 精确 uv 续接, 消 ±2π 噪声的 round 锚失配)
+     + 退化闭件自环抑制 (v-span 0 的整圈 uv 压平环) 后: 体积恢复,
+     但**主带环只走缝对** ([(seam up),(seam down)], 截面件不在 uses
+     里, 2π 面积来自修正项) → rebuild 的带面缺两条 rim 边 → edge
+     1+0/0+1。**根治点在 wire_walk 的闭件遍历**: 带环必须
+     [sec@v1 → seam → sec@v3 反 → seam 反] 四件闭环, 即 walk 在
+     闭件端点处要沿闭件绕行而不是把闭件结成自环; 同域堆叠柱三案
+     (modeling same_domain_tests) 依赖同一机制 (半墙 2 的整墙环
+     因缝顶点 ±2π 噪声失配而成为唯一候选)。
+- 结论: ③b 是 walk 层机制 (闭合件的环内遍历), 不是 uv 层修丁;
+  按"单件过闸不许堆叠"纪律回退, 下片从 wire_walk 闭件遍历起手
+  (§65.3③ 的"cursor 改为逐 use 的 span 累计"候选即其 uv 侧配套)。
+
+### 66.4 验证与余项
+
+- bool 套件 8/4 (余 4 = through 三案 + cyl_cut_box_segment, 全部
+  与 66.3 的 walk 层闭环或其独立专片对应); 哨兵组 cone-seam/
+  bug271/bug567_2/bug32701 全绿; lib 全绿 (modeling 25/topoalgo 39/
+  brep 5/geomalgo 84/draw 137); 全扫 E1/E2/E3 三轮与 D1 失败集合
+  逐案一致。
+- 下片: wire_walk 闭件遍历 (66.3 根治点) → through 三案; 随后
+  cyl_cut_box_segment 行走卡链专片 (§65.3⑥)。
