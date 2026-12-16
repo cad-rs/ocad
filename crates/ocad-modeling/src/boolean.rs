@@ -3280,7 +3280,8 @@ fn classify_regions(
                                 area: cycle.area,
                             })
                             .collect(),
-                    });                }
+                    });
+                }
             }
         }
     }
