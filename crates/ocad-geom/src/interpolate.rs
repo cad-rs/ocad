@@ -59,7 +59,176 @@ pub fn interpolate_curve_chord(
         .iter()
         .map(|&l| domain.0 + span_ * (l / total))
         .collect();
+    // A cubic spline with clamped end tangents: the walked polyline's
+    // vertices cluster near the ends (the walk shrinks its steps), and the
+    // unconstrained averaged-knot interpolation swings inside the tiny end
+    // spans. The clamped scheme is the reference repositories' shape
+    // (springrep `interpolate_held`, cadrs `interpolate` with end `d0`/`d1`,
+    // solidcore's Hermite): the end derivative follows the polyline's
+    // local end tangent at the chord-length speed.
+    if n >= 4 {
+        if let Some(curve) = interpolate_clamped(points, &params, total, span_) {
+            return Ok(curve);
+        }
+    }
     interpolate_with_params(points, &params)
+}
+
+/// Cubic B-spline through `points` at chord-length `params` with clamped
+/// end tangents: multiplicity one at every interior parameter, four at the
+/// ends, and two derivative rows holding the polyline's end direction at
+/// the chord-length speed.
+fn interpolate_clamped(
+    points: &[Vector4<f64>],
+    params: &[f64],
+    total: f64,
+    span_: f64,
+) -> Option<BSplineCurve> {
+    const DEGREE: usize = 3;
+    const WIDTH: usize = 3;
+    // Coincident neighbours would give zero-length knot spans.
+    let eps = 1.0e-12 * total.abs();
+    let mut keep: Vec<usize> = Vec::with_capacity(points.len());
+    for i in 0..points.len() {
+        if keep
+            .last()
+            .is_none_or(|&j| (points[i] - points[j]).norm() > eps)
+        {
+            keep.push(i);
+        }
+    }
+    if keep.len() < 4 {
+        return None;
+    }
+    let n = keep.len();
+    let n_ctrl = n + 2;
+    let size = n_ctrl;
+    let mut knots = Vec::with_capacity(n_ctrl + DEGREE + 1);
+    for _ in 0..=DEGREE {
+        knots.push(params[keep[0]]);
+    }
+    for &i in &keep[1..n - 1] {
+        knots.push(params[i]);
+    }
+    for _ in 0..=DEGREE {
+        knots.push(params[keep[n - 1]]);
+    }
+    if knots.len() != n_ctrl + DEGREE + 1 {
+        return None;
+    }
+    // The outgoing end tangents: a local least-squares quadratic through
+    // the points within 1% of the parameter span from each end (at least
+    // the four nearest points). The reference repositories hold the exact
+    // surface-normal tangents, which the polyline fit does not see; a
+    // chord direction is biased by half the end span's turn and noisy on
+    // clustered ends.
+    let speed = total / span_;
+    let unit_xyz = |d: Vector4<f64>| -> Option<Vector4<f64>> {
+        let norm = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
+        (norm > 0.0 && norm.is_finite())
+            .then(|| Vector4::new(d.x / norm, d.y / norm, d.z / norm, 0.0))
+    };
+    let d0 = unit_xyz(end_tangent(points, params, &keep, true))? * speed;
+    let d1 = unit_xyz(end_tangent(points, params, &keep, false))? * speed;
+
+    let mut matrix = vec![vec![0.0f64; 2 * WIDTH + 1]; size];
+    let mut rhs = vec![Vector4::<f64>::zeros(); size];
+    let mut put = |r: usize, c: usize, value: f64| {
+        let idx = c + WIDTH - r;
+        matrix[r][idx] += value;
+    };
+    // Row 0: the first point is the first control point.
+    put(0, 0, 1.0);
+    rhs[0] = points[keep[0]];
+    // Row 1: the start derivative.
+    let h0 = knots[DEGREE + 1] - knots[1];
+    if !h0.is_finite() || h0 <= 0.0 {
+        return None;
+    }
+    put(1, 0, -(DEGREE as f64) / h0);
+    put(1, 1, DEGREE as f64 / h0);
+    rhs[1] = d0;
+    // Interior interpolation rows.
+    for i in 1..(n - 1) {
+        let t = params[keep[i]];
+        let k = span(&knots, n_ctrl, DEGREE, t);
+        let table = basis_funs(DEGREE, &knots, t, k);
+        for (offset, &value) in table.iter().enumerate() {
+            put(1 + i, k - DEGREE + offset, value);
+        }
+        rhs[1 + i] = points[keep[i]];
+    }
+    // Row n: the end derivative; row n+1: the last point.
+    let h_last = knots[(n_ctrl - 2) + DEGREE + 1] - knots[(n_ctrl - 2) + 1];
+    if !h_last.is_finite() || h_last <= 0.0 {
+        return None;
+    }
+    put(n, n_ctrl - 2, -(DEGREE as f64) / h_last);
+    put(n, n_ctrl - 1, DEGREE as f64 / h_last);
+    rhs[n] = d1;
+    put(n + 1, n_ctrl - 1, 1.0);
+    rhs[n + 1] = points[keep[n - 1]];
+
+    let controls = solve_banded(&mut matrix, &mut rhs, WIDTH);
+    if !controls.iter().all(|q| q.iter().all(|v| v.is_finite())) {
+        return None;
+    }
+    BSplineCurve::try_new(DEGREE, knots, controls).ok()
+}
+
+/// Derivative at the first or last kept point of the local least-squares
+/// quadratic through the points within 1% of the parameter span (at least
+/// the four nearest points), with respect to the parameter.
+fn end_tangent(
+    points: &[Vector4<f64>],
+    params: &[f64],
+    keep: &[usize],
+    at_start: bool,
+) -> Vector4<f64> {
+    let n = keep.len();
+    let end = if at_start { 0 } else { n - 1 };
+    let t_end = params[keep[end]];
+    let window = 0.01 * (params[keep[n - 1]] - params[keep[0]]).abs();
+    let mut idx: Vec<usize> = (0..n)
+        .filter(|&k| (params[keep[k]] - t_end).abs() <= window)
+        .collect();
+    if idx.len() < 4 {
+        idx = if at_start {
+            (0..n.min(4)).collect()
+        } else {
+            (n.saturating_sub(4)..n).collect()
+        };
+    }
+    let h = idx
+        .iter()
+        .map(|&k| (params[keep[k]] - t_end).abs())
+        .fold(0.0f64, f64::max);
+    if !h.is_finite() || h <= 0.0 {
+        return Vector4::zeros();
+    }
+    let (mut s1, mut s2, mut s3, mut s4) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut b0, mut b1, mut b2) = (Vector4::zeros(), Vector4::zeros(), Vector4::zeros());
+    for &k in &idx {
+        let u = (params[keep[k]] - t_end) / h;
+        let p = points[keep[k]];
+        s1 += u;
+        s2 += u * u;
+        s3 += u * u * u;
+        s4 += u * u * u * u;
+        b0 += p;
+        b1 += p * u;
+        b2 += p * (u * u);
+    }
+    let m = idx.len() as f64;
+    // Normal equations [[m, s1, s2], [s1, s2, s3], [s2, s3, s4]] * c = b;
+    // Cramer's rule for the linear coefficient c1, whose value is the
+    // derivative with respect to the parameter at the end divided by h.
+    let det = m * (s2 * s4 - s3 * s3) - s1 * (s1 * s4 - s3 * s2) + s2 * (s1 * s3 - s2 * s2);
+    if !det.is_finite() || det.abs() <= 0.0 {
+        return Vector4::zeros();
+    }
+    let num = b1 * (m * s4 - s2 * s2) + b0 * (s3 * s2 - s1 * s4) + b2 * (s1 * s2 - m * s3);
+    num / (det * h)
 }
 
 fn validate(points: &[Vector4<f64>], domain: (f64, f64)) -> Result<(), GeomError> {
@@ -296,6 +465,59 @@ mod tests {
             worst = worst.max(((got.x * got.x + got.y * got.y).sqrt() - radius).abs());
         }
         assert!(worst < 1e-4, "circle deviation {worst}");
+    }
+
+    /// Clustered, slightly noisy end points (the walk shrinks its steps
+    /// near a stop): the clamped end tangents keep the spline's length on
+    /// the polyline, where the unconstrained averaged-knot interpolation
+    /// swings inside the tiny end spans (i2005 read 2.8630 vs 2.8627).
+    #[test]
+    fn clamped_ends_keep_the_walked_length() {
+        let radius = 23.0f64;
+        let total_len = 2.862665f64;
+        let n = 258usize;
+        let shrink = [
+            0.00565, 0.00424, 0.000795, 0.000596, 1.4e-5, 5.2e-6, 9.7e-7, 4.3e-7,
+        ];
+        let uniform_count = n - 1 - shrink.len();
+        let uniform = total_len / 250.0;
+        let base_len = uniform_count as f64 * uniform;
+        let scale = (total_len - base_len) / shrink.iter().sum::<f64>();
+        let mut steps: Vec<f64> = vec![uniform; uniform_count];
+        steps.extend(shrink.iter().map(|s| s * scale));
+        let mut angle = 0.0f64;
+        let mut points: Vec<Vector4<f64>> = Vec::with_capacity(n);
+        for (k, &step) in std::iter::once(&0.0).chain(steps.iter()).enumerate() {
+            if k > 0 {
+                angle += step / radius;
+            }
+            let mut y = radius * (1.0 - angle.cos());
+            if k >= n - 6 {
+                y += if k % 2 == 0 { 1.0e-8 } else { -1.0e-8 };
+            }
+            points.push(v4(radius * angle.sin(), y, 0.0));
+        }
+        let mut total = 0.0f64;
+        let mut prev = points[0];
+        for p in &points {
+            total += (p - prev).norm();
+            prev = *p;
+        }
+        let curve = interpolate_curve_chord(&points, (0.0, total)).unwrap();
+        let mut sampled = 0.0f64;
+        let mut last = curve.point(0.0).unwrap();
+        let samples = 20000usize;
+        for k in 1..=samples {
+            let t = total * k as f64 / samples as f64;
+            let p = curve.point(t).unwrap();
+            sampled += (p - last).norm();
+            last = p;
+        }
+        let excess = (sampled - total).abs();
+        assert!(
+            excess < 1.0e-5,
+            "clamped spline length drifted by {excess} (polyline {total}, curve {sampled})"
+        );
     }
 
     #[test]

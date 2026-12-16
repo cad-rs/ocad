@@ -5508,3 +5508,89 @@ bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin �
 - 单测: ocad-geom 76, ocad-geomalgo 87, ocad-draw lib 138.
 - clippy ocad-geom/ocad-geomalgo/ocad-draw all-targets `-D warnings
   -A missing_docs` 通过; 改动文件 rustfmt --edition 2024.
+
+## 73. intss 续片 I41: 行走折线拟合的端切向钳制与弧长保真 (2026-12-16, intss 延续片 I41)
+
+**本片定位**: handoff-ac 余量 1 落地: `polyline_to_spline` 的弧长/表示保真
+(bug29807_i2005 c_2, 参考 2.8626650137). 行走折线本身与参考一致
+(2.862664998), 过冲来自平均节点插值在末端聚簇+噪声点处的振荡; 改用参考
+实现共同的端切向钳制三次插值后, c_2 长 2.862951 -> 2.862665005, c_1 长
+3.477595376 -> 3.477589809 (参考 3.477589807). intss 全扫保持 **90 passed,
+29 failed, 92 skipped** (command=5, data=87, viewer=0), 失败集逐案不变;
+geometry 232/0/0, bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门
+与 pin 未放宽.
+
+### 73.1 参考形状 (规则 6 溯源)
+
+- **问题定位**: i2005 的 c_2 行走折线 258 点, 折线长 2.862664998 (参考
+  2.862665014), 但 `interpolate_curve_chord` 的 A9.1-A9.3 平均节点插值输出
+  2.862951(+2.86e-4). 末端步长由 0.011 缩到 4.3e-7, 末端点有 ~1e-8 级扰动
+  (转角随步长缩小反增), 平均节点把最后几个节点推近聚簇区, 插值样条在末端
+  span 248-252 振荡. 过冲集中在末端, 几何点仍在两曲面上.
+- **OCCT `GeomInt_WLApprox`**:
+  - `ApproxInt_Approx.gxx` L184-430 / L538-751: 弦长参数化
+    (`Approx_ChordLength`), 对 WLine 点做 B 样条**近似** (非逐点插值),
+    次数 4..8 (`IntTools_FaceFace.cxx` `ApproxParameters` L2736, iDegMin=4,
+    iDegMax=8), 近似容差 `appTol/1.5` (bopcurves appTol=1e-7 ->
+    `myTol3d=6.67e-8`), 每 ~30 点一个节点段 (`myNbPntMax=30`,
+    `ApproxInt_KnotTools::BuildKnots`), 默认端点约束
+    `AppParCurves_TangencyPoint` (`Approx_ComputeLine.gxx` L744-745), 端点
+    切向来自 `ApproxInt_MultiLineTool::Tangency` (两曲面法向叉积).
+- **springrep** `src/geom/intersection.rs` L700-800 与 `src/geom/bspline.rs`
+  `interpolate_held` L605-676: 弦长参数 + 内部参数单重节点、端点四重夹紧的
+  三次 B 样条插值, 端点/接缝导数被"held"到曲面法向叉积给出的切向 (按弦速
+  缩放), 按 [1/4,1/2,3/4] 处的曲面偏差自适应细分 span.
+- **cadrs** `crates/cadrs_kernel/src/native/ssi.rs` `fit_curve_led` L3345+
+  与 `nurbs.rs` `NurbsCurve::interpolate` L801-847: 弦长参数 (尖角用向心),
+  三次插值, 可选端点导数 `d0`/`d1` (来自曲面法向 lead 方向, 按弦速缩放) 以
+  附加导数行进入线性系统; 另以 `thinned` L3578+ 删去容差内的冗余点.
+- **solidcore** `crates/solidcore-ssi/src/curves.rs` L5-23: 三次 Hermite 插值
+  通过采点, 切向取两曲面法向叉积 (跨近切向时退回邻点方向), 再按偏差细分.
+- **共同形状/分歧**: 参考实现都钳制端点切向 (clamped/Hermite), 而不是自由端
+  的 A9.2 平均节点插值; 切向方向来自曲面法向叉积. 我方 `polyline_to_spline`
+  只收到折线点 (不传曲面), 因此用末端局部二次最小二乘估计切向方向, 导数幅值
+  取弦长速度 `dt=ds` (domain 为 (0, total) 时即 1); 未实现 OCCT 的最小二乘
+  近似与 knot 细分, 也未做基于曲面偏差的自适应 span 细分, 以端点钳制达到
+  参考弧长.
+
+### 73.2 落地
+
+- **crates/ocad-geom/src/interpolate.rs**:
+  - `interpolate_curve_chord` 对 n>=4 调 `interpolate_clamped`:
+    - 先去除相邻重合点 (阈值 1e-12*total), 保持 >=4 点;
+    - 节点向量 `[t0×4, t1..t_{n-2}, t_{n-1}×4]` (n+2 控制点);
+    - 线性系统行序: 起点 Q0 插值, 起点导数, 内部点 t1..t_{n-2} 插值 (A2.2
+      基函数), 终点导数, 终点插值; 复用 `solve_banded` (半带宽 3, 无主元);
+    - 端点切向 `end_tangent`: 取末端 1% 参数跨度内 (至少 4 个最近点) 的
+      局部二次最小二乘, 求端点处导数; 归一化后乘以弦长速度 `total/span_`;
+    - 失败 (点数不足/节点退化/非有限系数) 回退 `interpolate_with_params`
+      (A9.1-A9.3).
+  - 单测 ocad-geom 76 -> 77: 新增 `clamped_ends_keep_the_walked_length`
+    (半径 23 圆弧, 前段 0.011 均匀步长 + 末段 i2005 同型缩步聚簇 + 末端
+    1e-8 交替扰动; 折线长与样条长之差 < 1e-5, 旧平均节点约 1.7e-3).
+  - 效果: i2005 c_2 长 2.862951478 -> 2.862665005 (参考 2.862665014, 差
+    9e-9); c_1 长 3.477595376 -> 3.477589809 (参考 3.477589807, 差 2.6e-9);
+    c_2 曲面偏差不变 (s1 6.4e-15, s2 8.1e-13).
+- **未改**: `interpolate_curve` (均匀参数, pcurve 构造器/restore/project 用)
+  保持 A9.1-A9.3; `polyline_to_spline` 的采样上限/筛选不变.
+
+### 73.3 余量
+
+- OCCT `GeomInt_WLApprox` 的最小二乘近似 (degree 4-8, tol 1e-7/1.5, 每 ~30
+  点 knot 段) 与 springrep/solidcore 的按曲面偏差自适应 span 细分尚未实现;
+  当前全点插值+端切向钳制已对齐 i2005 参考弧长. 后续若遇稀疏/噪声更重的
+  行走段再引入按曲面偏差的拟合/细化.
+- 镜像 2 案 (bug29972_3/bug567_1) 维持 §58/§59 不追; bug29994 过冲不动;
+  27 容差红案仍是 checkreal 噪声红; 语料门/pin 未放宽; 测量层 ocad-topoalgo
+  零改动.
+
+### 73.4 验证
+
+- intss 全扫 **90/29/92** (command=5, data=87, viewer=0), 失败集与 I39a 逐案
+  一致 (temp/i41/data/sweep_I41_final.log).
+- pin_intss_tolerance 通过 (27 行, 含 bug26509_1=3 / _6=1); pin_26509_chain /
+  pin_intss_truth 通过.
+- geometry 语料 232/0/0; bool 12/12; 哨兵 bug271/bug567_2/bug32701 全绿.
+- 单测: ocad-geom 77 (76+1 clamped ends), ocad-geomalgo 87, ocad-draw lib 138.
+- clippy ocad-geom/ocad-geomalgo/ocad-draw all-targets `-D warnings
+  -A missing_docs` 通过; 改动文件 rustfmt --edition 2024.
