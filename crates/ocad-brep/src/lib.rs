@@ -428,6 +428,18 @@ impl Surface {
         v: f64,
     ) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), BodyError> {
         match self {
+            Surface::Plane(s) => Ok((s.u_dir(), s.v_dir())),
+            Surface::Sphere(s) => {
+                use ocad_math::deterministic::{cos, sin};
+                let (cu, su) = (cos(u), sin(u));
+                let (cv, sv) = (cos(v), sin(v));
+                let radial = s.x_dir() * cu + s.y_dir() * su;
+                let tangent = s.y_dir() * cu - s.x_dir() * su;
+                Ok((
+                    tangent * (s.radius() * cv),
+                    radial * (-s.radius() * sv) + s.z_dir() * (s.radius() * cv),
+                ))
+            }
             Surface::Revolution(s) => {
                 let du = s.u_derivative(u, v).map_err(|_| BodyError::Evaluation)?;
                 let dv = s.v_derivative(u, v).map_err(|_| BodyError::Evaluation)?;
@@ -471,7 +483,6 @@ impl Surface {
                 ))
             }
             Surface::Offset(s) => offset_surface_derivatives(s, u, v),
-            _ => Err(BodyError::Evaluation),
         }
     }
 }
@@ -553,7 +564,7 @@ impl OffsetSurface {
     /// basis normal (the reference's `P = B + d * N` shape).
     pub fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, BodyError> {
         let base = self.basis.point(u, v)?;
-        let (du, dv) = basis_derivatives(&self.basis, u, v)?;
+        let (du, dv) = self.basis.derivatives(u, v)?;
         let n = du.cross(&dv);
         let len = n.norm();
         if len <= 1e-12 {
@@ -569,12 +580,11 @@ impl OffsetSurface {
         self.basis.point(u, v)
     }
 
-    /// The offset's domain: the basis domain.
+    /// The offset's domain: the basis domain (planes unbounded, quadrics of
+    /// revolution one and half turns, splines their knot domain).
     pub fn domain(&self) -> Result<UvDomain, BodyError> {
-        match &self.basis {
-            Surface::Spline(s) => Ok(s.domain()),
-            _ => Err(BodyError::Unsupported),
-        }
+        let (u0, u1, v0, v1) = self.basis.uv_bounds();
+        Ok(((u0, u1), (v0, v1)))
     }
 
     /// The surface under a rigid transform: the basis moves as a surface,
@@ -589,24 +599,6 @@ impl OffsetSurface {
 
 /// A `(u, v)` parameter window (the surface bounds shape).
 pub type UvDomain = ((f64, f64), (f64, f64));
-
-/// First derivatives of the carried basis kinds the offset slice needs
-/// (only the B-spline basis carries them — the corpus offset target is
-/// always a converted patch).
-fn basis_derivatives(
-    basis: &Surface,
-    u: f64,
-    v: f64,
-) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), BodyError> {
-    match basis {
-        Surface::Spline(s) => {
-            let du = s.u_derivative(u, v).map_err(|_| BodyError::Evaluation)?;
-            let dv = s.v_derivative(u, v).map_err(|_| BodyError::Evaluation)?;
-            Ok((du, dv))
-        }
-        _ => Err(BodyError::Unsupported),
-    }
-}
 
 /// A surface of revolution (the reference's surface of revolution): the basis curve
 /// revolved by the angle `u` around the axis through `origin` along `dir`,
@@ -1316,5 +1308,100 @@ mod compound_tests {
             .unwrap(),
         );
         assert!(spline.value(4.0).is_err());
+    }
+
+    /// Plane and sphere partials (the arms the offset carrier needs for
+    /// analytic bases): exact closed forms checked against central
+    /// differences of the position functions.
+    #[test]
+    fn plane_and_sphere_derivatives_match_their_positions() {
+        let plane = Surface::Plane(
+            ocad_geom::Plane::try_new(
+                Point3::new(1.0, 2.0, 3.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let (du, dv) = plane.derivatives(2.0, -1.0).unwrap();
+        assert_eq!(du, Vector3::new(1.0, 0.0, 0.0));
+        assert_eq!(dv, Vector3::new(0.0, 1.0, 0.0));
+
+        let radius = 2.5;
+        let sphere = Surface::Sphere(
+            ocad_geom::Sphere::try_new(
+                Point3::origin(),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                Vector3::new(0.0, 0.0, 1.0),
+                radius,
+            )
+            .unwrap(),
+        );
+        for (u, v) in [(0.3, 0.4), (1.0, -0.2)] {
+            let (du, dv) = sphere.derivatives(u, v).unwrap();
+            let h = 1e-6;
+            let (du_fd, dv_fd) = {
+                let p1 = sphere.point(u + h, v).unwrap();
+                let p0 = sphere.point(u - h, v).unwrap();
+                let q1 = sphere.point(u, v + h).unwrap();
+                let q0 = sphere.point(u, v - h).unwrap();
+                ((p1 - p0) / (2.0 * h), (q1 - q0) / (2.0 * h))
+            };
+            assert!(
+                (du - du_fd).norm() < 1e-5,
+                "du at ({u},{v}): {du} vs {du_fd}"
+            );
+            assert!(
+                (dv - dv_fd).norm() < 1e-5,
+                "dv at ({u},{v}): {dv} vs {dv_fd}"
+            );
+        }
+    }
+
+    /// An offset evaluates over analytic bases too: `P = B + d * N` with
+    /// the basis's own parametrization normal, and the domain is the
+    /// basis's domain.
+    #[test]
+    fn offset_points_follow_analytic_basis_normals() {
+        let cylinder = Surface::Cylinder(
+            ocad_geom::Cylinder::try_new(
+                Point3::origin(),
+                Vector3::new(0.0, 0.0, 1.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                1.0,
+            )
+            .unwrap(),
+        );
+        let offset = Surface::Offset(Box::new(OffsetSurface {
+            basis: cylinder,
+            distance: 0.5,
+        }));
+        let p = offset.point(0.0, 3.0).unwrap();
+        assert!(
+            (p - Point3::new(1.5, 0.0, 3.0)).norm() < 1e-12,
+            "offset cylinder point {p}"
+        );
+        let (u0, u1, _, _) = offset.uv_bounds();
+        assert!((u0 - 0.0).abs() < 1e-12 && (u1 - std::f64::consts::TAU).abs() < 1e-12);
+
+        let plane = Surface::Plane(
+            ocad_geom::Plane::try_new(
+                Point3::origin(),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let offset = Surface::Offset(Box::new(OffsetSurface {
+            basis: plane,
+            distance: 2.0,
+        }));
+        let p = offset.point(4.0, -1.0).unwrap();
+        assert!(
+            (p - Point3::new(4.0, -1.0, 2.0)).norm() < 1e-12,
+            "offset plane point {p}"
+        );
     }
 }

@@ -1329,7 +1329,15 @@ impl<'a> BodyWriter<'a> {
                     "SURFACE_OF_LINEAR_EXTRUSION('',#{basis},#{direction})"
                 )))
             }
-            Surface::Offset(_) => Err(WriteError::UnsupportedGeometry("offset surface")),
+            Surface::Offset(offset) => {
+                let basis = self.write_surface(&offset.basis)?;
+                let distance = self.builder.real(offset.distance)?;
+                // The flag says nothing the geometry does not carry; the
+                // reference writers emit an unset value here.
+                Ok(self
+                    .builder
+                    .add(format!("OFFSET_SURFACE('',#{basis},{distance},.F.)")))
+            }
         }
     }
 
@@ -1411,7 +1419,8 @@ fn surface_left_handed(surface: &Surface) -> bool {
 /// The surface's parameter factors: the file pcurve coordinate is the kernel
 /// parameter divided by these, mirroring the reader's a-priori scale. A cone
 /// measures `v` along its axis in the kernel but along its generator in
-/// STEP, so `v` is scaled by `1 / cos(semi-angle)`; every other carrier
+/// STEP, so `v` is scaled by `1 / cos(semi-angle)`; an offset shares its
+/// basis's parameterization and recurses into it; every other carrier
 /// shares the kernel's parameters.
 fn pcurve_factors(surface: &Surface) -> (f64, f64) {
     match surface {
@@ -1423,6 +1432,7 @@ fn pcurve_factors(surface: &Surface) -> (f64, f64) {
                 (1.0, 1.0)
             }
         }
+        Surface::Offset(offset) => pcurve_factors(&offset.basis),
         _ => (1.0, 1.0),
     }
 }

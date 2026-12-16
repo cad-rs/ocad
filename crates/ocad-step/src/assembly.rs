@@ -358,50 +358,7 @@ impl MappedFile {
         let Some(record) = self.faces.iter().find(|f| f.id == face) else {
             return;
         };
-        if let Some(surface) = self.model.surface(record.surface) {
-            match surface {
-                MappedSurface::Plane(p) => include(bounds, p.point(0.0, 0.0)),
-                MappedSurface::Cylinder(c) => {
-                    include(bounds, c.point(0.0, 0.0));
-                    include(bounds, c.point(std::f64::consts::PI, 0.0));
-                }
-                MappedSurface::Cone(c) => {
-                    include(bounds, c.point(0.0, 0.0));
-                    include(bounds, c.point(std::f64::consts::PI, 0.0));
-                }
-                MappedSurface::Sphere(s) => {
-                    include(bounds, s.point(0.0, 0.0));
-                    include(bounds, s.point(0.0, std::f64::consts::FRAC_PI_2));
-                }
-                MappedSurface::Torus(t) => {
-                    include(bounds, t.point(0.0, 0.0));
-                    include(bounds, t.point(std::f64::consts::PI, 0.0));
-                }
-                MappedSurface::Spline(s) => {
-                    for control in s.controls() {
-                        include(bounds, Point3::new(control.x, control.y, control.z));
-                    }
-                }
-                MappedSurface::Revolution { basis, axis } => {
-                    include(bounds, axis.origin);
-                    if let Some(curve) = self.model.curve(*basis) {
-                        for p in mapped_curve_samples(curve) {
-                            for angle in [0.0, std::f64::consts::FRAC_PI_2] {
-                                include(bounds, rotate_about_axis(p, axis.origin, axis.dir, angle));
-                            }
-                        }
-                    }
-                }
-                MappedSurface::Extrusion { basis, direction } => {
-                    if let Some(curve) = self.model.curve(*basis) {
-                        for p in mapped_curve_samples(curve) {
-                            include(bounds, p);
-                            include(bounds, p + *direction);
-                        }
-                    }
-                }
-            }
-        }
+        self.accumulate_surface_bounds(record.surface, bounds, 8);
         for bound in &record.bounds {
             let Some(bound_record) = self.bounds.iter().find(|b| b.id == *bound) else {
                 continue;
@@ -429,6 +386,70 @@ impl MappedFile {
                     include(bounds, l.point(0.0));
                 }
             }
+        }
+    }
+
+    /// Conservative samples of one surface entity, recursing through offset
+    /// carriers: an offset moves every sample by at most `|distance|`
+    /// along a unit normal, so the basis's box grows by that much.
+    fn accumulate_surface_bounds(
+        &self,
+        surface_id: u64,
+        bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+        depth: usize,
+    ) {
+        let Some(surface) = self.model.surface(surface_id) else {
+            return;
+        };
+        match surface {
+            MappedSurface::Plane(p) => include(bounds, p.point(0.0, 0.0)),
+            MappedSurface::Cylinder(c) => {
+                include(bounds, c.point(0.0, 0.0));
+                include(bounds, c.point(std::f64::consts::PI, 0.0));
+            }
+            MappedSurface::Cone(c) => {
+                include(bounds, c.point(0.0, 0.0));
+                include(bounds, c.point(std::f64::consts::PI, 0.0));
+            }
+            MappedSurface::Sphere(s) => {
+                include(bounds, s.point(0.0, 0.0));
+                include(bounds, s.point(0.0, std::f64::consts::FRAC_PI_2));
+            }
+            MappedSurface::Torus(t) => {
+                include(bounds, t.point(0.0, 0.0));
+                include(bounds, t.point(std::f64::consts::PI, 0.0));
+            }
+            MappedSurface::Spline(s) => {
+                for control in s.controls() {
+                    include(bounds, Point3::new(control.x, control.y, control.z));
+                }
+            }
+            MappedSurface::Revolution { basis, axis } => {
+                include(bounds, axis.origin);
+                if let Some(curve) = self.model.curve(*basis) {
+                    for p in mapped_curve_samples(curve) {
+                        for angle in [0.0, std::f64::consts::FRAC_PI_2] {
+                            include(bounds, rotate_about_axis(p, axis.origin, axis.dir, angle));
+                        }
+                    }
+                }
+            }
+            MappedSurface::Extrusion { basis, direction } => {
+                if let Some(curve) = self.model.curve(*basis) {
+                    for p in mapped_curve_samples(curve) {
+                        include(bounds, p);
+                        include(bounds, p + *direction);
+                    }
+                }
+            }
+            MappedSurface::Offset { basis, distance } if depth > 0 => {
+                let grow = distance.abs();
+                if let Some((min, max)) = *bounds {
+                    *bounds = Some((min - Vector3::repeat(grow), max + Vector3::repeat(grow)));
+                }
+                self.accumulate_surface_bounds(*basis, bounds, depth - 1);
+            }
+            MappedSurface::Offset { .. } => {}
         }
     }
 }

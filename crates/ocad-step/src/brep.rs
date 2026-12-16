@@ -24,7 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Point2, Point3, Vector2, Vector4};
 use ocad_brep::{
-    Body, Curve3, EdgeGeometry, ExtrusionSurface, RevolutionSurface, Surface, TrimmedCurve3,
+    Body, Curve3, EdgeGeometry, ExtrusionSurface, OffsetSurface, RevolutionSurface, Surface,
+    TrimmedCurve3,
 };
 use ocad_build::{BodyBuilder, transformed_body};
 use ocad_geom::{BSplineCurve, Circle2, Curve2, Ellipse2, TrimmedCurve2};
@@ -435,7 +436,77 @@ fn pcurves_for_edge(file: &MappedFile, face_surface: u64, edge_curve_id: u64) ->
     out
 }
 
+/// Converts one mapped surface into its kernel value, recursing through
+/// offset carriers (an offset over any supported basis keeps the offset
+/// record, like the reference reader; `visited` cuts malformed cycles).
+fn kernel_surface(
+    file: &MappedFile,
+    surface_id: u64,
+    visited: &mut Vec<u64>,
+) -> Result<Surface, BrepError> {
+    let surface = file
+        .model
+        .surface(surface_id)
+        .ok_or(BrepError::Unmapped("face surface"))?;
+    match surface {
+        MappedSurface::Plane(p) => Ok(Surface::Plane(p.clone())),
+        MappedSurface::Cylinder(c) => Ok(Surface::Cylinder(c.clone())),
+        MappedSurface::Cone(c) => Ok(Surface::Cone(c.clone())),
+        MappedSurface::Sphere(s) => Ok(Surface::Sphere(s.clone())),
+        MappedSurface::Torus(s) => Ok(Surface::Torus(s.clone())),
+        MappedSurface::Spline(s) => Ok(Surface::Spline(s.clone())),
+        MappedSurface::Revolution { basis, axis } => {
+            let basis_curve = file
+                .model
+                .curve(*basis)
+                .and_then(mapped_curve_to_curve3)
+                .ok_or(BrepError::Unmapped("surface basis curve"))?;
+            let surface =
+                RevolutionSurface::try_new(basis_curve, axis.origin, axis.dir).map_err(|_| {
+                    BrepError::Rejected {
+                        entity: "surface",
+                        reason: "revolution surface did not validate".into(),
+                    }
+                })?;
+            Ok(Surface::Revolution(surface))
+        }
+        MappedSurface::Extrusion { basis, direction } => {
+            let basis_curve = file
+                .model
+                .curve(*basis)
+                .and_then(mapped_curve_to_curve3)
+                .ok_or(BrepError::Unmapped("surface basis curve"))?;
+            let surface = ExtrusionSurface::try_new(basis_curve, *direction).map_err(|_| {
+                BrepError::Rejected {
+                    entity: "surface",
+                    reason: "extrusion surface did not validate".into(),
+                }
+            })?;
+            Ok(Surface::Extrusion(surface))
+        }
+        MappedSurface::Offset { basis, distance } => {
+            if visited.contains(&surface_id) {
+                return Err(BrepError::Rejected {
+                    entity: "surface",
+                    reason: "offset basis cycle".into(),
+                });
+            }
+            visited.push(surface_id);
+            let basis_surface = kernel_surface(file, *basis, visited)?;
+            visited.pop();
+            Ok(Surface::Offset(Box::new(OffsetSurface {
+                basis: basis_surface,
+                distance: *distance,
+            })))
+        }
+    }
+}
+
 fn pcurve_unit_factors(file: &MappedFile, surface_id: u64) -> (f64, f64) {
+    pcurve_unit_factors_guarded(file, surface_id, 8)
+}
+
+fn pcurve_unit_factors_guarded(file: &MappedFile, surface_id: u64, depth: usize) -> (f64, f64) {
     let length = file.units.length_to_mm;
     let angle = file.units.angle_to_rad;
     match file.model.surface(surface_id) {
@@ -452,7 +523,17 @@ fn pcurve_unit_factors(file: &MappedFile, surface_id: u64) -> (f64, f64) {
         }
         Some(MappedSurface::Sphere(_) | MappedSurface::Torus(_)) => (angle, angle),
         Some(MappedSurface::Revolution { .. }) => (angle, 1.0),
-        Some(MappedSurface::Spline(_) | MappedSurface::Extrusion { .. }) | None => (1.0, 1.0),
+        // An offset shares its basis's parameterization, so the pcurve
+        // factors are the basis's (the reference walks the same chain).
+        Some(MappedSurface::Offset { basis, .. }) if depth > 0 => {
+            pcurve_unit_factors_guarded(file, *basis, depth - 1)
+        }
+        Some(
+            MappedSurface::Spline(_)
+            | MappedSurface::Extrusion { .. }
+            | MappedSurface::Offset { .. },
+        )
+        | None => (1.0, 1.0),
     }
 }
 
@@ -1021,42 +1102,7 @@ fn build_shells_body(
     }
     // Faces: bounds (with role and orientation) over oriented edge loops.
     for face in &faces {
-        let surface = match file.model.surface(face.surface) {
-            Some(MappedSurface::Plane(p)) => Surface::Plane(p.clone()),
-            Some(MappedSurface::Cylinder(c)) => Surface::Cylinder(c.clone()),
-            Some(MappedSurface::Cone(c)) => Surface::Cone(c.clone()),
-            Some(MappedSurface::Sphere(s)) => Surface::Sphere(s.clone()),
-            Some(MappedSurface::Torus(s)) => Surface::Torus(s.clone()),
-            Some(MappedSurface::Spline(s)) => Surface::Spline(s.clone()),
-            Some(MappedSurface::Revolution { basis, axis }) => {
-                let basis_curve = file
-                    .model
-                    .curve(*basis)
-                    .and_then(mapped_curve_to_curve3)
-                    .ok_or(BrepError::Unmapped("surface basis curve"))?;
-                let surface = RevolutionSurface::try_new(basis_curve, axis.origin, axis.dir)
-                    .map_err(|_| BrepError::Rejected {
-                        entity: "surface",
-                        reason: "revolution surface did not validate".into(),
-                    })?;
-                Surface::Revolution(surface)
-            }
-            Some(MappedSurface::Extrusion { basis, direction }) => {
-                let basis_curve = file
-                    .model
-                    .curve(*basis)
-                    .and_then(mapped_curve_to_curve3)
-                    .ok_or(BrepError::Unmapped("surface basis curve"))?;
-                let surface = ExtrusionSurface::try_new(basis_curve, *direction).map_err(|_| {
-                    BrepError::Rejected {
-                        entity: "surface",
-                        reason: "extrusion surface did not validate".into(),
-                    }
-                })?;
-                Surface::Extrusion(surface)
-            }
-            None => return Err(BrepError::Unmapped("face surface")),
-        };
+        let surface = kernel_surface(file, face.surface, &mut Vec::new())?;
         let mut loops = Vec::new();
         for bound_id in &face.bounds {
             let bound = file
@@ -2264,6 +2310,136 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             (area - exact).abs() / exact < 0.02,
             "area {area} vs exact {exact}"
         );
+    }
+
+    /// An `OFFSET_SURFACE` maps with its distance in millimetres and its
+    /// basis resolved (nested offsets recurse), the face carries the offset
+    /// into the kernel, and the `self_intersect` flag stays unread.
+    #[test]
+    fn offset_surfaces_map_with_unit_distances_and_nested_bases() {
+        let text = CYLINDER_INCH_DEGREE_SEAM
+            .replace(
+                "#46=ADVANCED_FACE('',(#44),#45,.T.);\n",
+                "#90=OFFSET_SURFACE('',#45,0.5,.F.);\n\
+#91=OFFSET_SURFACE('',#90,1.,.T.);\n\
+#46=ADVANCED_FACE('',(#44),#91,.T.);\n",
+            )
+            .replace("#69=PCURVE('',#45,#64);\n", "#69=PCURVE('',#91,#64);\n")
+            .replace("#70=PCURVE('',#45,#67);\n", "#70=PCURVE('',#91,#67);\n");
+        let file = parse_text(&text);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        // Both offsets mapped, distances converted from inches, flags dropped.
+        match file.model.surface(90) {
+            Some(MappedSurface::Offset { basis, distance }) => {
+                assert_eq!(*basis, 45);
+                assert!((distance - 12.7).abs() < 1e-9, "distance {distance}");
+            }
+            other => panic!("expected mapped offset, got {other:?}"),
+        }
+        match file.model.surface(91) {
+            Some(MappedSurface::Offset { basis, distance }) => {
+                assert_eq!(*basis, 90);
+                assert!((distance - 25.4).abs() < 1e-9, "distance {distance}");
+            }
+            other => panic!("expected mapped nested offset, got {other:?}"),
+        }
+
+        let body = solid_body(&file, 58, &Tolerances::spike()).unwrap();
+        assert_eq!(body.topo().len_faces(), 3);
+        let side = (0..body.topo().len_faces())
+            .map(|fi| FaceId(fi as u32))
+            .find(|id| matches!(body.face(*id).unwrap().surface, Surface::Offset(_)))
+            .expect("offset side face");
+        let surface = body.face(side).unwrap().surface.clone();
+        let Surface::Offset(offset) = &surface else {
+            unreachable!("checked above")
+        };
+        // Nested: cylinder 25.4 + 12.7 + 25.4 along the outward normal.
+        let p = surface.point(0.0, 0.0).unwrap();
+        assert!((p.x - 63.5).abs() < 1e-9, "offset sample {p}");
+        assert!((offset.distance - 25.4).abs() < 1e-9);
+        // The outer offset's basis is the inner offset over the cylinder.
+        let Surface::Offset(inner) = &offset.basis else {
+            panic!("nested basis should resolve to the inner offset");
+        };
+        assert!((inner.distance - 12.7).abs() < 1e-9);
+        let Surface::Cylinder(basis) = &inner.basis else {
+            panic!("inner basis should resolve to the cylinder");
+        };
+        assert!((basis.radius() - 25.4).abs() < 1e-9);
+    }
+
+    /// A body whose face rides an offset surface writes the
+    /// `OFFSET_SURFACE` record over its basis and reads back to the same
+    /// geometry: distance, basis, pcurve carriers and samples agree.
+    #[test]
+    fn an_offset_surface_face_writes_and_round_trips() {
+        let text = CYLINDER_INCH_DEGREE_SEAM
+            .replace(
+                "#46=ADVANCED_FACE('',(#44),#45,.T.);\n",
+                "#90=OFFSET_SURFACE('',#45,0.5,.F.);\n#46=ADVANCED_FACE('',(#44),#90,.T.);\n",
+            )
+            .replace("#69=PCURVE('',#45,#64);\n", "#69=PCURVE('',#90,#64);\n")
+            .replace("#70=PCURVE('',#45,#67);\n", "#70=PCURVE('',#90,#67);\n");
+        let file = parse_text(&text);
+        let body = solid_body(&file, 58, &Tolerances::spike()).unwrap();
+        let original_side = (0..body.topo().len_faces())
+            .map(|fi| FaceId(fi as u32))
+            .find(|id| matches!(body.face(*id).unwrap().surface, Surface::Offset(_)))
+            .expect("offset side face");
+        // Facts captured before the body moves into the writer.
+        let original = body.face(original_side).unwrap().surface.clone();
+        let Surface::Offset(expected) = &original else {
+            panic!("original side must be an offset");
+        };
+        let expected_distance = expected.distance;
+        let Surface::Cylinder(expected_basis) = &expected.basis else {
+            panic!("original basis must be a cylinder");
+        };
+
+        let part = crate::write::StepPart {
+            body,
+            name: String::new(),
+            colour: None,
+        };
+        let out =
+            crate::write::write_parts(&[part], &crate::write::StepWriteOptions::default()).unwrap();
+        assert!(
+            out.contains("OFFSET_SURFACE('"),
+            "writer dropped the offset:\n{out}"
+        );
+
+        let back = parse_text(&out);
+        assert!(
+            back.unsupported.is_empty(),
+            "own output must re-read cleanly: {:?}",
+            back.unsupported
+        );
+        let solid = back.solids[0].id;
+        let body_back = solid_body(&back, solid, &Tolerances::spike()).unwrap();
+        assert_eq!(body_back.topo().len_faces(), 3);
+        let side_back = (0..body_back.topo().len_faces())
+            .map(|fi| FaceId(fi as u32))
+            .find(|id| matches!(body_back.face(*id).unwrap().surface, Surface::Offset(_)))
+            .expect("offset side face after roundtrip");
+        let back_surface = body_back.face(side_back).unwrap().surface.clone();
+        let Surface::Offset(actual) = &back_surface else {
+            panic!("roundtrip side must stay an offset");
+        };
+        assert!((expected_distance - actual.distance).abs() < 1e-9);
+        let Surface::Cylinder(actual_basis) = &actual.basis else {
+            panic!("roundtrip basis must stay a cylinder");
+        };
+        assert!((expected_basis.radius() - actual_basis.radius()).abs() < 1e-9);
+        assert!((expected_basis.origin() - actual_basis.origin()).norm() < 1e-9);
+        for (u, v) in [(0.0, 0.0), (1.3, 12.7), (std::f64::consts::PI, 25.4)] {
+            let pa = original.point(u, v).unwrap();
+            let pb = back_surface.point(u, v).unwrap();
+            assert!(
+                (pa - pb).norm() < 1e-9,
+                "offset sample ({u},{v}): {pa} vs {pb}"
+            );
+        }
     }
 
     #[test]

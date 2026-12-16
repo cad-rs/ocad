@@ -236,8 +236,8 @@ pub enum MappedCurve {
     },
 }
 
-/// A mapped surface: the five analytic surfaces or a (rational) clamped
-/// B-spline surface.
+/// A mapped surface: the five analytic surfaces, a (rational) clamped
+/// B-spline surface, a swept surface, or an offset over its basis surface.
 #[derive(Debug, Clone)]
 pub enum MappedSurface {
     /// `PLANE`.
@@ -267,6 +267,16 @@ pub enum MappedSurface {
         /// Unit extrusion direction.
         direction: Vector3<f64>,
     },
+    /// `OFFSET_SURFACE`: the basis surface pushed by `distance` along its
+    /// own parametrization normal (in millimetres). The `self_intersect`
+    /// flag stays unread — it describes nothing the offset geometry does
+    /// not already carry (the reference reader drops it the same way).
+    Offset {
+        /// Referenced basis surface entity.
+        basis: u64,
+        /// Offset distance (length units already applied).
+        distance: f64,
+    },
 }
 
 impl MappedSurface {
@@ -280,14 +290,21 @@ impl MappedSurface {
             MappedSurface::Torus(s) => Some(ocad_geom::AnalyticSurface::Torus(s.clone())),
             MappedSurface::Spline(_)
             | MappedSurface::Revolution { .. }
-            | MappedSurface::Extrusion { .. } => None,
+            | MappedSurface::Extrusion { .. }
+            | MappedSurface::Offset { .. } => None,
         }
     }
 }
 
 /// The file-to-kernel factors of a surface's two parameter axes, used to
-/// convert a rectangular trimmed surface's bounds.
-fn surface_param_factors(surface: &MappedSurface, units: &FileUnits) -> (f64, f64) {
+/// convert a rectangular trimmed surface's bounds. An offset shares its
+/// basis's parameterization, so the factors recurse into the basis.
+fn surface_param_factors(
+    surface: &MappedSurface,
+    model: &MappedModel,
+    units: &FileUnits,
+    depth: usize,
+) -> (f64, f64) {
     let length = units.length_to_mm;
     let angle = units.angle_to_rad;
     match surface {
@@ -297,6 +314,12 @@ fn surface_param_factors(surface: &MappedSurface, units: &FileUnits) -> (f64, f6
         MappedSurface::Revolution { .. }
         | MappedSurface::Spline(_)
         | MappedSurface::Extrusion { .. } => (angle, 1.0),
+        MappedSurface::Offset { basis, .. } => match model.surface(*basis) {
+            Some(basis_surface) if depth > 0 => {
+                surface_param_factors(basis_surface, model, units, depth - 1)
+            }
+            _ => (angle, 1.0),
+        },
     }
 }
 
@@ -847,6 +870,8 @@ impl GeometryMapper {
             self.map_revolution(id, &params)
         } else if has("surface_of_linear_extrusion") && simple {
             self.map_extrusion(id, &params)
+        } else if has("offset_surface") && simple {
+            self.map_offset_surface(id, &params)
         } else if has("b_spline_curve_with_knots") {
             self.map_spline_curve(id, &params, has("rational_b_spline_curve"))
         } else if has("b_spline_surface_with_knots") {
@@ -1202,7 +1227,7 @@ impl GeometryMapper {
     fn map_rectangular_trimmed_surface(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let basis = ref_id(params.get(1))?;
         let surface = self.surface_of(basis)?;
-        let (uf, vf) = surface_param_factors(&surface, &self.units);
+        let (uf, vf) = surface_param_factors(&surface, &self.file.model, &self.units, 8);
         let bound = |at: usize| -> Result<f64, Skip> {
             Ok(num(params.get(at).ok_or(Skip::Bad("trimmed surface bound"))?)? * uf)
         };
@@ -1307,6 +1332,27 @@ impl GeometryMapper {
         self.built.insert(
             id,
             Built::Surface(MappedSurface::Extrusion { basis, direction }),
+        );
+        Ok(())
+    }
+
+    /// An `OFFSET_SURFACE(name, basis, distance, self_intersect)`: the
+    /// basis maps first (forward references resolved through `resolve`,
+    /// nested offsets recurse the same way), the distance converts from
+    /// the file's length unit. The flag is not carried (see
+    /// [`MappedSurface::Offset`]).
+    fn map_offset_surface(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let basis = ref_id(params.get(1))?;
+        // Force the basis through the mapper so a late-defined or
+        // unmappable basis is reported here, at its reference site.
+        self.surface_of(basis)?;
+        let distance = arg_num(params, 2)? * self.units.length_to_mm;
+        if !distance.is_finite() {
+            return Err(Skip::Bad("offset distance is not finite"));
+        }
+        self.built.insert(
+            id,
+            Built::Surface(MappedSurface::Offset { basis, distance }),
         );
         Ok(())
     }
