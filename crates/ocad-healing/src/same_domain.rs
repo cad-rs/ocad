@@ -5,7 +5,8 @@
 //! path with one pcurve branch per loop direction, and faces closing a whole
 //! spherical or toroidal surface rebuild one seam-bounded fundamental loop;
 //! then edges meeting at a redundant valence-two vertex are merged into one
-//! collinear line or co-circular arc.
+//! collinear line, co-circular or co-elliptical arc, or a shared spline
+//! carrier.
 //!
 //! Every merge candidate is checked against the surface geometry and the
 //! outward normals at the shared edge before the faces are grouped. A group
@@ -17,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nalgebra::{Point2, Point3, Vector2, Vector3};
+use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
 use ocad_brep::{Body, Curve3, EdgeGeometry, Pcurve, Surface};
 use ocad_geom::{Circle2, Curve2, Ellipse2, Hyperbola2, Line2, Parabola2};
 use ocad_math::Tolerances;
@@ -1106,6 +1107,41 @@ fn edge_pair_at(
             angular,
             t.linear,
         ),
+        (Curve3::Ellipse(ellipse), Curve3::Ellipse(_)) => merged_ellipse_spec(
+            ellipse,
+            g1,
+            g2,
+            p_v,
+            p_far1,
+            p_far2,
+            far1,
+            far2,
+            v_at_end1,
+            e2_v_at_start,
+            tv1,
+            tv2,
+            sgn1,
+            allowed,
+            angular,
+            t.linear,
+        ),
+        (Curve3::Spline(spline), Curve3::Spline(_)) => merged_spline_spec(
+            spline,
+            g1,
+            g2,
+            p_v,
+            p_far1,
+            p_far2,
+            far1,
+            far2,
+            v_at_end1,
+            e2_v_at_start,
+            tv1,
+            tv2,
+            sgn1,
+            allowed,
+            t.linear,
+        ),
         _ => None,
     };
     Ok(spec.map(|spec| EdgePair {
@@ -1292,6 +1328,201 @@ fn merged_circle_spec(
     let deviation = gap.max(endpoint_gap);
     Some(MergedEdgeSpec {
         curve: Curve3::Circle(circle.clone()),
+        range,
+        start,
+        end,
+        tolerance: g1.tolerance.max(g2.tolerance).max(linear).max(deviation),
+        deviation,
+    })
+}
+
+fn ellipse_angle(ellipse: &ocad_geom::Ellipse3, point: Point3<f64>) -> f64 {
+    let rel = point - ellipse.center();
+    let cos_component = rel.dot(&ellipse.x_dir()) / ellipse.major_radius();
+    let sin_component = rel.dot(&ellipse.y_dir()) / ellipse.minor_radius();
+    ocad_math::deterministic::atan2(sin_component, cos_component)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merged_ellipse_spec(
+    ellipse: &ocad_geom::Ellipse3,
+    g1: &EdgeGeometry,
+    g2: &EdgeGeometry,
+    p_v: Point3<f64>,
+    p_far1: Point3<f64>,
+    p_far2: Point3<f64>,
+    far1: VertexId,
+    far2: VertexId,
+    v_at_end1: bool,
+    e2_v_at_start: bool,
+    tv1: f64,
+    tv2: f64,
+    sgn1: f64,
+    allowed: f64,
+    angular: f64,
+    linear: f64,
+) -> Option<MergedEdgeSpec> {
+    let Curve3::Ellipse(ellipse2) = &g2.curve else {
+        return None;
+    };
+    let axes_match = ellipse.x_dir().dot(&ellipse2.x_dir()).abs() >= 1.0 - angular
+        && ellipse.y_dir().dot(&ellipse2.y_dir()).abs() >= 1.0 - angular
+        && ellipse.normal().dot(&ellipse2.normal()).abs() >= 1.0 - angular;
+    let g1_t_far = if v_at_end1 { g1.range.0 } else { g1.range.1 };
+    let g2_t_far = if e2_v_at_start {
+        g2.range.1
+    } else {
+        g2.range.0
+    };
+    let p_g2_v = g2.curve.point(tv2).ok()?;
+    let p_g2_far = g2.curve.point(g2_t_far).ok()?;
+    let raw_v = ellipse_angle(ellipse, p_v);
+    let raw_far = ellipse_angle(ellipse, p_far2);
+    let gaps = [
+        (ellipse.point(tv1) - p_v).norm(),
+        (ellipse.point(g1_t_far) - p_far1).norm(),
+        (p_g2_v - p_v).norm(),
+        (p_g2_far - p_far2).norm(),
+        (ellipse2.center() - ellipse.center()).norm(),
+        (ellipse2.major_radius() - ellipse.major_radius()).abs(),
+        (ellipse2.minor_radius() - ellipse.minor_radius()).abs(),
+        (ellipse.point(raw_v) - p_v).norm(),
+        (ellipse.point(raw_far) - p_far2).norm(),
+    ];
+    let gap = gaps.iter().copied().fold(0.0f64, f64::max);
+    if !axes_match || !gap.is_finite() || gap > allowed {
+        return None;
+    }
+    let tau = std::f64::consts::TAU;
+    let delta = if sgn1 > 0.0 {
+        (raw_far - tv1).rem_euclid(tau)
+    } else {
+        -((tv1 - raw_far).rem_euclid(tau))
+    };
+    if delta.abs() <= 1.0e-12 {
+        return None;
+    }
+    let span2 = g2.range.1 - g2.range.0;
+    if (delta.abs() - span2).abs() > angular {
+        return None;
+    }
+    let t_far2 = tv1 + delta;
+    let mut range = if v_at_end1 {
+        (g1.range.0, t_far2)
+    } else {
+        (t_far2, g1.range.1)
+    };
+    let mut span = range.1 - range.0;
+    if span > tau {
+        if span - tau <= angular {
+            range.1 = range.0 + tau;
+            span = tau;
+        } else {
+            return None;
+        }
+    }
+    if span <= 0.0 {
+        return None;
+    }
+    let (start, end) = if v_at_end1 {
+        (far1, far2)
+    } else {
+        (far2, far1)
+    };
+    if start == end && (span - tau).abs() > angular {
+        return None;
+    }
+    if start != end && (p_far1 - p_far2).norm() <= allowed {
+        return None;
+    }
+    let p_start = if start == far1 { p_far1 } else { p_far2 };
+    let p_end = if end == far1 { p_far1 } else { p_far2 };
+    let endpoint_gap = (ellipse.point(range.0) - p_start)
+        .norm()
+        .max((ellipse.point(range.1) - p_end).norm());
+    if !endpoint_gap.is_finite() || endpoint_gap > allowed {
+        return None;
+    }
+    let deviation = gap.max(endpoint_gap);
+    Some(MergedEdgeSpec {
+        curve: Curve3::Ellipse(ellipse.clone()),
+        range,
+        start,
+        end,
+        tolerance: g1.tolerance.max(g2.tolerance).max(linear).max(deviation),
+        deviation,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merged_spline_spec(
+    spline: &ocad_geom::BSplineCurve,
+    g1: &EdgeGeometry,
+    g2: &EdgeGeometry,
+    p_v: Point3<f64>,
+    p_far1: Point3<f64>,
+    p_far2: Point3<f64>,
+    far1: VertexId,
+    far2: VertexId,
+    v_at_end1: bool,
+    e2_v_at_start: bool,
+    tv1: f64,
+    tv2: f64,
+    sgn1: f64,
+    allowed: f64,
+    linear: f64,
+) -> Option<MergedEdgeSpec> {
+    let Curve3::Spline(spline2) = &g2.curve else {
+        return None;
+    };
+    if spline != spline2 {
+        return None;
+    }
+    let parameter_tolerance = 1.0e-8 * (1.0 + tv1.abs().max(tv2.abs()));
+    if (tv1 - tv2).abs() > parameter_tolerance {
+        return None;
+    }
+    let g1_t_far = if v_at_end1 { g1.range.0 } else { g1.range.1 };
+    let g2_t_far = if e2_v_at_start {
+        g2.range.1
+    } else {
+        g2.range.0
+    };
+    let p_g2_v = g2.curve.point(tv2).ok()?;
+    let p_g2_far = g2.curve.point(g2_t_far).ok()?;
+    let gaps = [
+        (spline.point(tv1).ok()? - p_v).norm(),
+        (spline.point(g1_t_far).ok()? - p_far1).norm(),
+        (spline.point(g2_t_far).ok()? - p_far2).norm(),
+        (p_g2_v - p_v).norm(),
+        (p_g2_far - p_far2).norm(),
+    ];
+    let gap = gaps.iter().copied().fold(0.0f64, f64::max);
+    if !gap.is_finite() || gap > allowed {
+        return None;
+    }
+    if (g2_t_far - tv1) * sgn1 <= 0.0 || (g1_t_far - tv1) * sgn1 >= 0.0 {
+        return None;
+    }
+    let (range, start, end) = if v_at_end1 {
+        ((g1_t_far, g2_t_far), far1, far2)
+    } else {
+        ((g2_t_far, g1_t_far), far2, far1)
+    };
+    if !(range.0.is_finite() && range.1.is_finite() && range.1 > range.0) {
+        return None;
+    }
+    let p_start = if start == far1 { p_far1 } else { p_far2 };
+    let p_end = if end == far1 { p_far1 } else { p_far2 };
+    let endpoint_gap = (spline.point(range.0).ok()? - p_start)
+        .norm()
+        .max((spline.point(range.1).ok()? - p_end).norm());
+    if !endpoint_gap.is_finite() || endpoint_gap > allowed {
+        return None;
+    }
+    let deviation = gap.max(endpoint_gap);
+    Some(MergedEdgeSpec {
+        curve: Curve3::Spline(spline.clone()),
         range,
         start,
         end,
@@ -1662,6 +1893,24 @@ pub(crate) fn build_face_pcurve(
             } else {
                 None
             }
+        }
+        (Surface::Plane(plane), Curve3::Spline(spline)) => {
+            let controls: Vec<Vector4<f64>> = spline
+                .controls()
+                .iter()
+                .map(|control| {
+                    let rel = Point3::new(control.x, control.y, control.z) - plane.origin();
+                    Vector4::new(
+                        rel.dot(&plane.u_dir()),
+                        rel.dot(&plane.v_dir()),
+                        0.0,
+                        control.w,
+                    )
+                })
+                .collect();
+            ocad_geom::BSplineCurve::try_new(spline.degree(), spline.knots().to_vec(), controls)
+                .ok()
+                .map(Curve2::Spline)
         }
         (Surface::Plane(_), Curve3::Hyperbola(hyperbola)) => {
             let center = project_point_to_surface(surface, hyperbola.center())?;
@@ -2881,9 +3130,11 @@ fn periodic_seam_plan(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use nalgebra::{Vector2, Vector3};
+    use nalgebra::{Vector2, Vector3, Vector4};
     use ocad_brep::Curve3;
-    use ocad_geom::{Circle3, Cone, Curve2, Cylinder, Line2, Line3, Plane, Sphere, Torus};
+    use ocad_geom::{
+        BSplineCurve, Circle3, Cone, Curve2, Cylinder, Ellipse3, Line2, Line3, Plane, Sphere, Torus,
+    };
     use ocad_math::Tolerances;
 
     fn plane_z0() -> Plane {
@@ -4377,6 +4628,348 @@ mod tests {
         .unwrap();
         let expected = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 2.0;
         assert!((volume - expected).abs() < 1.0e-9, "volume {volume}");
+    }
+
+    #[test]
+    fn ellipse_arcs_merge_on_shared_ellipse_and_rebuild_plane_pcurve() {
+        let t = Tolerances::spike();
+        let pi = std::f64::consts::PI;
+        let tau = std::f64::consts::TAU;
+        let ellipse = Ellipse3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            2.0,
+            1.0,
+        )
+        .unwrap();
+        let rotated = Ellipse3::try_new(
+            Point3::origin(),
+            Vector3::new(-1.0, 0.0, 0.0),
+            Vector3::new(0.0, -1.0, 0.0),
+            2.0,
+            1.0,
+        )
+        .unwrap();
+        let mut body = Body::new();
+        let v0 = body.add_vertex(ellipse.point(0.0));
+        let v1 = body.add_vertex(ellipse.point(pi));
+        let upper = body
+            .add_edge(
+                v0,
+                v1,
+                Curve3::Ellipse(ellipse.clone()),
+                (0.0, pi),
+                t.linear,
+            )
+            .unwrap();
+        let lower = body
+            .add_edge(
+                v1,
+                v0,
+                Curve3::Ellipse(rotated.clone()),
+                (0.0, pi),
+                t.linear,
+            )
+            .unwrap();
+        let face = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: upper,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: lower,
+                        sense: Sense::Forward,
+                    },
+                ],
+            }],
+            Surface::Plane(plane_z0()),
+            true,
+            t.linear,
+        );
+        body.add_face_pcurve(
+            face,
+            Pcurve {
+                edge: upper,
+                curve: Curve2::Ellipse(
+                    Ellipse2::try_new(
+                        Point2::origin(),
+                        Vector2::new(1.0, 0.0),
+                        Some(Vector2::new(0.0, 1.0)),
+                        2.0,
+                        1.0,
+                    )
+                    .unwrap(),
+                ),
+                range: (0.0, pi),
+                sense: None,
+            },
+        )
+        .unwrap();
+        body.add_shell(
+            vec![FaceUse {
+                face,
+                sense: Sense::Forward,
+            }],
+            t.linear,
+        );
+        let options = HealingOptions::new(t);
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        assert_eq!(repair.body.topo().len_edges(), 1);
+        assert_eq!(repair.body.topo().len_vertices(), 1);
+        let edge = EdgeId(0);
+        let geometry = repair.body.edge(edge).unwrap();
+        assert!(matches!(geometry.curve, Curve3::Ellipse(_)));
+        assert_eq!(
+            repair.body.topo().edge_start(edge),
+            repair.body.topo().edge_end(edge)
+        );
+        let span = geometry.range.1 - geometry.range.0;
+        assert!((span - tau).abs() < 1.0e-9, "span {span}");
+        let face_geometry = repair.body.face(face).unwrap();
+        assert_eq!(face_geometry.pcurves.len(), 1);
+        let pcurve = &face_geometry.pcurves[0];
+        assert!(matches!(pcurve.curve, Curve2::Ellipse(_)));
+        assert!((pcurve.range.1 - pcurve.range.0 - tau).abs() < 1.0e-9);
+        for step in 0..=8 {
+            let parameter = pcurve.range.0 + (pcurve.range.1 - pcurve.range.0) * step as f64 / 8.0;
+            let uv = pcurve.curve.point(parameter);
+            let on_surface = face_geometry.surface.point(uv.x, uv.y).unwrap();
+            let on_edge = geometry.curve.point(parameter).unwrap();
+            assert!(
+                (on_surface - on_edge).norm() < 1.0e-9,
+                "ellipse pcurve deviation at {parameter}"
+            );
+        }
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::RedundantEdgesMerged {
+                edges_merged: 1,
+                vertices_removed: 1,
+            }
+        )));
+
+        // Two quarter arcs on a half ellipse merge with the diameter kept.
+        let mut half = Body::new();
+        let h0 = half.add_vertex(ellipse.point(0.0));
+        let h1 = half.add_vertex(ellipse.point(std::f64::consts::FRAC_PI_2));
+        let h2 = half.add_vertex(ellipse.point(pi));
+        let arc_a = half
+            .add_edge(
+                h0,
+                h1,
+                Curve3::Ellipse(ellipse.clone()),
+                (0.0, std::f64::consts::FRAC_PI_2),
+                t.linear,
+            )
+            .unwrap();
+        let arc_b = half
+            .add_edge(
+                h1,
+                h2,
+                Curve3::Ellipse(ellipse.clone()),
+                (std::f64::consts::FRAC_PI_2, pi),
+                t.linear,
+            )
+            .unwrap();
+        let chord = add_line_edge(&mut half, h2, h0, ellipse.point(pi), ellipse.point(0.0), &t);
+        let half_face = half.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: arc_a,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: arc_b,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: chord,
+                        sense: Sense::Forward,
+                    },
+                ],
+            }],
+            Surface::Plane(plane_z0()),
+            true,
+            t.linear,
+        );
+        half.add_shell(
+            vec![FaceUse {
+                face: half_face,
+                sense: Sense::Forward,
+            }],
+            t.linear,
+        );
+        let half_repair = unify_same_domain(&half, &options).unwrap();
+        assert_eq!(half_repair.body.topo().len_faces(), 1);
+        assert_eq!(half_repair.body.topo().len_edges(), 2);
+        assert_eq!(half_repair.body.topo().len_vertices(), 2);
+        let arc = (0..2u32)
+            .map(EdgeId)
+            .find(|&candidate| {
+                matches!(
+                    half_repair.body.edge(candidate).unwrap().curve,
+                    Curve3::Ellipse(_)
+                )
+            })
+            .unwrap();
+        let arc_geometry = half_repair.body.edge(arc).unwrap();
+        assert!((arc_geometry.range.1 - arc_geometry.range.0 - pi).abs() < 1.0e-9);
+        let arc_start = half_repair
+            .body
+            .point(half_repair.body.topo().edge_start(arc).unwrap())
+            .unwrap();
+        let arc_end = half_repair
+            .body
+            .point(half_repair.body.topo().edge_end(arc).unwrap())
+            .unwrap();
+        assert!((arc_start - ellipse.point(0.0)).norm() < 1.0e-9);
+        assert!((arc_end - ellipse.point(pi)).norm() < 1.0e-9);
+        assert!(half_repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::RedundantEdgesMerged {
+                edges_merged: 1,
+                vertices_removed: 1,
+            }
+        )));
+    }
+
+    #[test]
+    fn spline_edges_on_one_carrier_merge_and_rebuild_plane_pcurve() {
+        let t = Tolerances::spike();
+        let spline = BSplineCurve::try_new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![
+                Vector4::new(0.0, 0.0, 0.0, 1.0),
+                Vector4::new(1.0, 1.0, 0.0, 1.0),
+                Vector4::new(2.0, -1.0, 0.0, 1.0),
+                Vector4::new(3.0, 0.0, 0.0, 1.0),
+            ],
+        )
+        .unwrap();
+        let p0 = spline.point(0.0).unwrap();
+        let pm = spline.point(0.5).unwrap();
+        let p2 = spline.point(1.0).unwrap();
+        let mut body = Body::new();
+        let v0 = body.add_vertex(p0);
+        let vm = body.add_vertex(pm);
+        let v2 = body.add_vertex(p2);
+        let first = body
+            .add_edge(v0, vm, Curve3::Spline(spline.clone()), (0.0, 0.5), t.linear)
+            .unwrap();
+        let second = body
+            .add_edge(vm, v2, Curve3::Spline(spline.clone()), (0.5, 1.0), t.linear)
+            .unwrap();
+        let chord = add_line_edge(&mut body, v2, v0, p2, p0, &t);
+        let face = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: first,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: second,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: chord,
+                        sense: Sense::Forward,
+                    },
+                ],
+            }],
+            Surface::Plane(plane_z0()),
+            true,
+            t.linear,
+        );
+        let controls: Vec<Vector4<f64>> = spline
+            .controls()
+            .iter()
+            .map(|control| Vector4::new(control.x, control.y, 0.0, control.w))
+            .collect();
+        let planar =
+            BSplineCurve::try_new(spline.degree(), spline.knots().to_vec(), controls).unwrap();
+        body.add_face_pcurve(
+            face,
+            Pcurve {
+                edge: first,
+                curve: Curve2::Spline(planar),
+                range: (0.0, 0.5),
+                sense: None,
+            },
+        )
+        .unwrap();
+        body.add_shell(
+            vec![FaceUse {
+                face,
+                sense: Sense::Forward,
+            }],
+            t.linear,
+        );
+        let options = HealingOptions::new(t);
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        assert_eq!(repair.body.topo().len_edges(), 2);
+        assert_eq!(repair.body.topo().len_vertices(), 2);
+        let edge = (0..2u32)
+            .map(EdgeId)
+            .find(|&candidate| {
+                matches!(
+                    repair.body.edge(candidate).unwrap().curve,
+                    Curve3::Spline(_)
+                )
+            })
+            .unwrap();
+        let geometry = repair.body.edge(edge).unwrap();
+        assert!((geometry.range.1 - geometry.range.0 - 1.0).abs() < 1.0e-9);
+        let start = repair
+            .body
+            .point(repair.body.topo().edge_start(edge).unwrap())
+            .unwrap();
+        let end = repair
+            .body
+            .point(repair.body.topo().edge_end(edge).unwrap())
+            .unwrap();
+        assert!((start - p0).norm() < 1.0e-9);
+        assert!((end - p2).norm() < 1.0e-9);
+        let face_geometry = repair.body.face(face).unwrap();
+        assert_eq!(face_geometry.pcurves.len(), 1);
+        let pcurve = &face_geometry.pcurves[0];
+        let pcurve_spline = match &pcurve.curve {
+            Curve2::Spline(spline) => spline,
+            other => {
+                assert!(
+                    matches!(other, Curve2::Spline(_)),
+                    "expected planar spline pcurve, got {other:?}"
+                );
+                return;
+            }
+        };
+        assert_eq!(pcurve_spline.degree(), spline.degree());
+        assert_eq!(pcurve_spline.knots(), spline.knots());
+        assert!((pcurve.range.1 - pcurve.range.0 - 1.0).abs() < 1.0e-9);
+        for step in 0..=8 {
+            let parameter = pcurve.range.0 + (pcurve.range.1 - pcurve.range.0) * step as f64 / 8.0;
+            let uv = pcurve.curve.point(parameter);
+            let on_surface = face_geometry.surface.point(uv.x, uv.y).unwrap();
+            let on_edge = geometry.curve.point(parameter).unwrap();
+            assert!(
+                (on_surface - on_edge).norm() < 1.0e-9,
+                "spline pcurve deviation at {parameter}"
+            );
+        }
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::RedundantEdgesMerged {
+                edges_merged: 1,
+                vertices_removed: 1,
+            }
+        )));
     }
 
     fn split_square() -> Body {
