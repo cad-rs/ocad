@@ -12,15 +12,16 @@
 //! the measured endpoint, boundary (including spline and offset carriers)
 //! and pcurve deviations; orientation repair propagates consistent loop
 //! winding across shared edges and turns closed shells outward;
-//! small-feature removal collapses short edges and drops faces whose
-//! boundary emptied with them; gap closing moves vertices onto the mean of
-//! their incident edge endpoints; pcurve rebuild projects the 3D edge onto
-//! the face surface and fits a B-spline co-parameterized with the edge.
-//! Repairs never mutate their input.
+//! small-feature removal collapses short edges, removes point-sized spot
+//! faces and merges strip/sliver faces into their neighbours (the two
+//! near-coincident long edges become one shared edge); gap closing moves
+//! vertices onto the mean of their incident edge endpoints; pcurve rebuild
+//! projects the 3D edge onto the face surface and fits a B-spline
+//! co-parameterized with the edge. Repairs never mutate their input.
 //!
 //! See docs/requirements.md 4.3 for the full healing catalogue; deeper
-//! repairs (strip-face merging, degenerate-edge trimming, feature removal)
-//! build on this slice.
+//! repairs (degenerate-edge trimming, feature removal, geometry
+//! normalization) build on this slice.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -202,6 +203,13 @@ pub enum HealAction {
         /// Faces dropped with them.
         removed_faces: usize,
         /// Vertex pairs merged.
+        merged_vertices: usize,
+    },
+    /// Strip/sliver faces were merged into their neighbours (H-04).
+    StripFacesMerged {
+        /// Strip faces removed by merging.
+        faces: usize,
+        /// Vertex pairs merged into one vertex.
         merged_vertices: usize,
     },
     /// Face pcurves were rebuilt from their 3D edge curves (H-06).
@@ -1226,14 +1234,29 @@ pub fn remove_small_features(
         max_deviation = max_deviation.max(gap);
     }
     if !dropped_edge.iter().any(|&dropped| dropped) {
-        let residual = analyze(body, options).defects;
+        let reduced = reduce_small_faces(body, options)?;
+        let mut actions = Vec::new();
+        if reduced.spot_faces > 0 {
+            actions.push(HealAction::SmallFeaturesRemoved {
+                collapsed_edges: reduced.spot_edges,
+                removed_faces: reduced.spot_faces,
+                merged_vertices: reduced.spot_vertices,
+            });
+        }
+        if reduced.strip_faces > 0 {
+            actions.push(HealAction::StripFacesMerged {
+                faces: reduced.strip_faces,
+                merged_vertices: reduced.strip_vertices,
+            });
+        }
+        let residual = analyze(&reduced.body, options).defects;
         return Ok(SmallRepair {
-            body: body.clone(),
+            body: reduced.body,
             report: HealingReport {
                 defects,
-                actions: Vec::new(),
+                actions,
                 residual,
-                max_deviation: 0.0,
+                max_deviation: reduced.max_deviation,
             },
         });
     }
@@ -1390,21 +1413,800 @@ pub fn remove_small_features(
             .ok_or(HealError::Rebuild("solid"))?;
     }
     out.orientation = body.orientation;
-    let collapsed_edges = dropped_edge.iter().filter(|&&dropped| dropped).count();
-    let residual = analyze(&out, options).defects;
+    let reduced = reduce_small_faces(&out, options)?;
+    max_deviation = max_deviation.max(reduced.max_deviation);
+    let collapsed_edges =
+        dropped_edge.iter().filter(|&&dropped| dropped).count() + reduced.spot_edges;
+    let residual = analyze(&reduced.body, options).defects;
+    let mut actions = vec![HealAction::SmallFeaturesRemoved {
+        collapsed_edges,
+        removed_faces: removed_faces + reduced.spot_faces,
+        merged_vertices: merged_vertices + reduced.spot_vertices,
+    }];
+    if reduced.strip_faces > 0 {
+        actions.push(HealAction::StripFacesMerged {
+            faces: reduced.strip_faces,
+            merged_vertices: reduced.strip_vertices,
+        });
+    }
     Ok(SmallRepair {
-        body: out,
+        body: reduced.body,
         report: HealingReport {
             defects,
-            actions: vec![HealAction::SmallFeaturesRemoved {
-                collapsed_edges,
-                removed_faces,
-                merged_vertices,
-            }],
+            actions,
             residual,
             max_deviation,
         },
     })
+}
+
+struct SmallFaceReduction {
+    body: Body,
+    spot_faces: usize,
+    spot_edges: usize,
+    spot_vertices: usize,
+    strip_faces: usize,
+    strip_vertices: usize,
+    max_deviation: f64,
+}
+
+fn spot_plans(body: &Body, options: &HealingOptions) -> Vec<FaceId> {
+    let topo = body.topo();
+    let t = options.tolerances;
+    let mut plans = Vec::new();
+    for face_index in 0..topo.len_faces() {
+        let face = FaceId(face_index as u32);
+        let Some(loops) = topo.face_loops(face) else {
+            continue;
+        };
+        let face_tolerance = t.linear.max(
+            body.face(face)
+                .map(|geometry| geometry.tolerance)
+                .unwrap_or(0.0),
+        );
+        let mut vertices: Vec<VertexId> = Vec::new();
+        let mut edges: Vec<EdgeId> = Vec::new();
+        for lp in loops {
+            for use_ in &lp.uses {
+                for vertex in [topo.edge_start(use_.edge), topo.edge_end(use_.edge)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !vertices.contains(&vertex) {
+                        vertices.push(vertex);
+                    }
+                }
+                if !edges.contains(&use_.edge) {
+                    edges.push(use_.edge);
+                }
+            }
+        }
+        if vertices.is_empty() {
+            continue;
+        }
+        let Ok(points): Result<Vec<Point3<f64>>, _> =
+            vertices.iter().map(|vertex| body.point(*vertex)).collect()
+        else {
+            continue;
+        };
+        let mut lo = points[0];
+        let mut hi = points[0];
+        for point in &points {
+            lo = lo.inf(point);
+            hi = hi.sup(point);
+        }
+        let extent = (hi - lo).max();
+        if extent > face_tolerance {
+            continue;
+        }
+        let mut spot = true;
+        for &edge in &edges {
+            let Ok(geometry) = body.edge(edge) else {
+                spot = false;
+                break;
+            };
+            if geometry.degenerated {
+                continue;
+            }
+            let (r0, r1) = geometry.range;
+            let (Ok(p0), Ok(p1), Ok(mid)) = (
+                geometry.curve.point(r0),
+                geometry.curve.point(r1),
+                geometry.curve.point(0.5 * (r0 + r1)),
+            ) else {
+                spot = false;
+                break;
+            };
+            let tolerance = face_tolerance.max(geometry.tolerance);
+            if (mid - p0).norm() > tolerance || (mid - p1).norm() > tolerance {
+                spot = false;
+                break;
+            }
+        }
+        if spot {
+            plans.push(face);
+        }
+    }
+    plans
+}
+
+/// Removes one spot (degenerate point-sized) face: merges all its vertices
+/// into one vertex at their mean and drops the face with its edges.
+fn remove_spot_face(
+    body: &Body,
+    face: FaceId,
+    options: &HealingOptions,
+) -> Option<(Body, usize, usize, usize)> {
+    let topo = body.topo();
+    let t = options.tolerances;
+    let loops = topo.face_loops(face)?;
+    let mut vertices: Vec<VertexId> = Vec::new();
+    let mut face_edges: Vec<EdgeId> = Vec::new();
+    for lp in loops {
+        for use_ in &lp.uses {
+            for vertex in [topo.edge_start(use_.edge), topo.edge_end(use_.edge)]
+                .into_iter()
+                .flatten()
+            {
+                if !vertices.contains(&vertex) {
+                    vertices.push(vertex);
+                }
+            }
+            if !face_edges.contains(&use_.edge) {
+                face_edges.push(use_.edge);
+            }
+        }
+    }
+    if vertices.is_empty() {
+        return None;
+    }
+    for face_index in 0..topo.len_faces() {
+        let other = FaceId(face_index as u32);
+        if other == face {
+            continue;
+        }
+        let other_loops = topo.face_loops(other)?;
+        for lp in other_loops {
+            for use_ in &lp.uses {
+                if face_edges.contains(&use_.edge) {
+                    return None;
+                }
+            }
+        }
+    }
+    let points: Vec<Point3<f64>> = vertices
+        .iter()
+        .map(|vertex| body.point(*vertex).ok())
+        .collect::<Option<_>>()?;
+    let mut sum = nalgebra::Vector3::zeros();
+    for point in &points {
+        sum += point.coords;
+    }
+    let mean = Point3::from(sum / points.len() as f64);
+    let face_tolerance = t.linear.max(
+        body.face(face)
+            .map(|geometry| geometry.tolerance)
+            .unwrap_or(0.0),
+    );
+    let max_deviation = points
+        .iter()
+        .map(|point| (*point - mean).norm())
+        .fold(0.0f64, f64::max);
+    if max_deviation > face_tolerance {
+        return None;
+    }
+    let mut dsu = Dsu::new(topo.len_vertices());
+    let mut merged_vertices = 0usize;
+    let first = vertices[0].0 as usize;
+    for vertex in vertices.iter().skip(1) {
+        let index = vertex.0 as usize;
+        if dsu.find(first) != dsu.find(index) {
+            dsu.union(first, index);
+            merged_vertices += 1;
+        }
+    }
+    let mut kept_faces: Vec<(FaceId, Vec<Loop>)> = Vec::new();
+    for face_index in 0..topo.len_faces() {
+        let other = FaceId(face_index as u32);
+        if other == face {
+            continue;
+        }
+        kept_faces.push((other, topo.face_loops(other)?.to_vec()));
+    }
+    let mut referenced: BTreeSet<EdgeId> = BTreeSet::new();
+    for (_, loops) in &kept_faces {
+        for lp in loops {
+            for use_ in &lp.uses {
+                referenced.insert(use_.edge);
+            }
+        }
+    }
+    let mut used_vertices: BTreeSet<VertexId> = BTreeSet::new();
+    for edge in &referenced {
+        if let Some(start) = topo.edge_start(*edge) {
+            used_vertices.insert(start);
+        }
+        if let Some(end) = topo.edge_end(*edge) {
+            used_vertices.insert(end);
+        }
+    }
+    let mut sums: BTreeMap<usize, (nalgebra::Vector3<f64>, usize)> = BTreeMap::new();
+    for index in 0..topo.len_vertices() {
+        let root = dsu.find(index);
+        let point = body.point(VertexId(index as u32)).ok()?;
+        let entry = sums.entry(root).or_insert((nalgebra::Vector3::zeros(), 0));
+        entry.0 += point.coords;
+        entry.1 += 1;
+    }
+    let spot_root = dsu.find(first);
+    let mut out = Body::new();
+    let mut cluster_vertex: BTreeMap<usize, VertexId> = BTreeMap::new();
+    for index in 0..topo.len_vertices() {
+        let vertex = VertexId(index as u32);
+        if !used_vertices.contains(&vertex) {
+            continue;
+        }
+        let root = dsu.find(index);
+        if cluster_vertex.contains_key(&root) {
+            continue;
+        }
+        let point = if root == spot_root {
+            mean
+        } else {
+            let (sum, count) = sums.get(&root)?;
+            Point3::from(*sum / *count as f64)
+        };
+        cluster_vertex.insert(root, out.add_vertex(point));
+    }
+    let mut vertex_map = vec![None; topo.len_vertices()];
+    for (index, slot) in vertex_map.iter_mut().enumerate() {
+        let root = dsu.find(index);
+        *slot = cluster_vertex.get(&root).copied();
+    }
+    let mut edge_map: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
+    for edge in &referenced {
+        let geometry = body.edge(*edge).ok()?;
+        let start_old = topo.edge_start(*edge)?;
+        let end_old = topo.edge_end(*edge)?;
+        let start = vertex_map[start_old.0 as usize]?;
+        let end = vertex_map[end_old.0 as usize]?;
+        if geometry.degenerated {
+            let id = out.add_degenerated_edge(start, geometry.tolerance)?;
+            edge_map.insert(*edge, id);
+        } else {
+            let p0 = geometry.curve.point(geometry.range.0).ok();
+            let p1 = geometry.curve.point(geometry.range.1).ok();
+            let q0 = out.point(start).ok()?;
+            let q1 = out.point(end).ok()?;
+            let gap = match (p0, p1) {
+                (Some(p0), Some(p1)) => (p0 - q0)
+                    .norm()
+                    .max((p1 - q1).norm())
+                    .min((p0 - q1).norm().max((p1 - q0).norm())),
+                _ => 0.0,
+            };
+            if gap > options.max_tolerance {
+                return None;
+            }
+            let id = out.add_edge(
+                start,
+                end,
+                geometry.curve.clone(),
+                geometry.range,
+                geometry.tolerance.max(gap),
+            )?;
+            edge_map.insert(*edge, id);
+        }
+    }
+    let mut face_map: Vec<Option<FaceId>> = vec![None; topo.len_faces()];
+    for (old_face, loops) in &kept_faces {
+        let geometry = body.face(*old_face).ok()?;
+        let mut mapped_loops = Vec::with_capacity(loops.len());
+        for lp in loops {
+            let mut uses = Vec::with_capacity(lp.uses.len());
+            for use_ in &lp.uses {
+                uses.push(EdgeUse {
+                    edge: *edge_map.get(&use_.edge)?,
+                    sense: use_.sense,
+                });
+            }
+            mapped_loops.push(Loop { uses });
+        }
+        let new_face = out.add_face(
+            mapped_loops,
+            geometry.surface.clone(),
+            geometry.sense,
+            geometry.tolerance,
+        );
+        out.set_face_window(new_face, geometry.window).ok()?;
+        out.set_face_outer(new_face, geometry.outer.clone()).ok()?;
+        for pcurve in &geometry.pcurves {
+            if let Some(&new_edge) = edge_map.get(&pcurve.edge) {
+                let mut mapped = pcurve.clone();
+                mapped.edge = new_edge;
+                out.add_face_pcurve(new_face, mapped).ok()?;
+            }
+        }
+        face_map[old_face.0 as usize] = Some(new_face);
+    }
+    for index in 0..topo.len_shells() {
+        let shell = ShellId(index as u32);
+        let faces = topo.shell_faces(shell)?;
+        let mut mapped = Vec::new();
+        for use_ in faces {
+            if let Some(new_face) = face_map[use_.face.0 as usize] {
+                mapped.push(FaceUse {
+                    face: new_face,
+                    sense: use_.sense,
+                });
+            }
+        }
+        let shell_tolerance = body.shell_tolerance(shell).unwrap_or(t.linear);
+        out.add_shell(mapped, shell_tolerance);
+    }
+    for index in 0..topo.len_solids() {
+        let solid = SolidId(index as u32);
+        let data = body.solid(solid).ok()?;
+        out.add_solid_with_voids(data.shell, data.voids)?;
+    }
+    out.orientation = body.orientation;
+    let dropped_edges = face_edges
+        .iter()
+        .filter(|edge| !referenced.contains(edge))
+        .count();
+    Some((out, 1, dropped_edges, merged_vertices))
+}
+
+fn reduce_small_faces(
+    body: &Body,
+    options: &HealingOptions,
+) -> Result<SmallFaceReduction, HealError> {
+    let mut current = body.clone();
+    let mut spot_faces = 0usize;
+    let mut spot_edges = 0usize;
+    let mut spot_vertices = 0usize;
+    for _ in 0..64 {
+        let plans = spot_plans(&current, options);
+        let mut progressed = false;
+        for face in plans {
+            if let Some((next, faces, edges, vertices)) = remove_spot_face(&current, face, options)
+            {
+                current = next;
+                spot_faces += faces;
+                spot_edges += edges;
+                spot_vertices += vertices;
+                progressed = true;
+                break;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    let (after_strip, strip_faces, strip_vertices, max_deviation) =
+        merge_strip_faces(&current, options)?;
+    Ok(SmallFaceReduction {
+        body: after_strip,
+        spot_faces,
+        spot_edges,
+        spot_vertices,
+        strip_faces,
+        strip_vertices,
+        max_deviation,
+    })
+}
+
+/// Closest point of a 3D curve over a parameter range: a uniform sweep
+/// picks the basin and a ternary search refines it.
+fn closest_param_on_curve3(
+    curve: &Curve3,
+    domain: (f64, f64),
+    point: Point3<f64>,
+) -> Option<(f64, f64)> {
+    let (lo, hi) = domain;
+    if !(lo.is_finite() && hi.is_finite()) || hi <= lo {
+        return None;
+    }
+    const SAMPLES: usize = 32;
+    let mut best_t = lo;
+    let mut best_d = f64::INFINITY;
+    for step in 0..=SAMPLES {
+        let t = lo + (hi - lo) * step as f64 / SAMPLES as f64;
+        let p = curve.point(t).ok()?;
+        let d = (p - point).norm_squared();
+        if d < best_d {
+            best_d = d;
+            best_t = t;
+        }
+    }
+    let pitch = (hi - lo) / SAMPLES as f64;
+    let mut a = (best_t - pitch).max(lo);
+    let mut b = (best_t + pitch).min(hi);
+    for _ in 0..60 {
+        let m1 = a + (b - a) / 3.0;
+        let m2 = b - (b - a) / 3.0;
+        let d1 = (curve.point(m1).ok()? - point).norm_squared();
+        let d2 = (curve.point(m2).ok()? - point).norm_squared();
+        if d1 <= d2 {
+            b = m2;
+        } else {
+            a = m1;
+        }
+    }
+    let t = 0.5 * (a + b);
+    let p = curve.point(t).ok()?;
+    Some((t, (p - point).norm()))
+}
+
+/// Whether every sampled point of `from` projects onto `to` within
+/// tolerance (the strip check: the two long edges are near-coincident).
+fn curves_cover_along(
+    from: &ocad_brep::EdgeGeometry,
+    to: &ocad_brep::EdgeGeometry,
+    tolerance: f64,
+) -> bool {
+    const SAMPLES: usize = 10;
+    let (f0, f1) = from.range;
+    let (t0, t1) = to.range;
+    if !(f0.is_finite() && f1.is_finite() && t0.is_finite() && t1.is_finite())
+        || f1 <= f0
+        || t1 <= t0
+    {
+        return false;
+    }
+    for step in 0..=SAMPLES {
+        let fraction = step as f64 / SAMPLES as f64;
+        let parameter = f0 + (f1 - f0) * fraction;
+        let Ok(point) = from.curve.point(parameter) else {
+            return false;
+        };
+        let Some((_, distance)) = closest_param_on_curve3(&to.curve, (t0, t1), point) else {
+            return false;
+        };
+        if distance > tolerance {
+            return false;
+        }
+    }
+    true
+}
+
+struct StripPlan {
+    face: FaceId,
+    first: EdgeId,
+    second: EdgeId,
+    straight: bool,
+}
+
+fn strip_plans(body: &Body, options: &HealingOptions) -> Vec<StripPlan> {
+    let topo = body.topo();
+    let t = options.tolerances;
+    let mut plans = Vec::new();
+    for face_index in 0..topo.len_faces() {
+        let face = FaceId(face_index as u32);
+        let Some(loops) = topo.face_loops(face) else {
+            continue;
+        };
+        let mut counts: BTreeMap<EdgeId, usize> = BTreeMap::new();
+        let mut order: Vec<EdgeId> = Vec::new();
+        for lp in loops {
+            for use_ in &lp.uses {
+                if !counts.contains_key(&use_.edge) {
+                    order.push(use_.edge);
+                }
+                *counts.entry(use_.edge).or_insert(0) += 1;
+            }
+        }
+        let mut long_edges = Vec::new();
+        for edge in order {
+            if counts.get(&edge).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let Ok(geometry) = body.edge(edge) else {
+                continue;
+            };
+            if geometry.degenerated {
+                continue;
+            }
+            let (t0, t1) = geometry.range;
+            let (Ok(p0), Ok(p1), Ok(mid)) = (
+                geometry.curve.point(t0),
+                geometry.curve.point(t1),
+                geometry.curve.point(0.5 * (t0 + t1)),
+            ) else {
+                continue;
+            };
+            let tolerance = t.linear.max(geometry.tolerance);
+            if (mid - p0).norm() <= tolerance && (mid - p1).norm() <= tolerance {
+                continue;
+            }
+            long_edges.push(edge);
+        }
+        if long_edges.len() != 2 {
+            continue;
+        }
+        let (first, second) = (long_edges[0], long_edges[1]);
+        let (Ok(g1), Ok(g2)) = (body.edge(first), body.edge(second)) else {
+            continue;
+        };
+        let tolerance = t.linear.max(g1.tolerance).max(g2.tolerance);
+        if !curves_cover_along(g1, g2, tolerance) || !curves_cover_along(g2, g1, tolerance) {
+            continue;
+        }
+        let (Some(s1), Some(e1), Some(s2), Some(e2)) = (
+            topo.edge_start(first),
+            topo.edge_end(first),
+            topo.edge_start(second),
+            topo.edge_end(second),
+        ) else {
+            continue;
+        };
+        let (Ok(ps1), Ok(pe1), Ok(ps2), Ok(pe2)) = (
+            body.point(s1),
+            body.point(e1),
+            body.point(s2),
+            body.point(e2),
+        ) else {
+            continue;
+        };
+        let straight_dev = (ps1 - ps2).norm().max((pe1 - pe2).norm());
+        let crossed_dev = (ps1 - pe2).norm().max((pe1 - ps2).norm());
+        let (straight, dev) = if straight_dev <= crossed_dev {
+            (true, straight_dev)
+        } else {
+            (false, crossed_dev)
+        };
+        if dev > tolerance {
+            continue;
+        }
+        plans.push(StripPlan {
+            face,
+            first,
+            second,
+            straight,
+        });
+    }
+    plans
+}
+
+/// Merges one strip/sliver face into its neighbours: the two long edges are
+/// replaced by one shared edge carrying the first edge's curve, their paired
+/// endpoint vertices are merged, and the strip face (with any unreferenced
+/// short edges) is dropped. Returns `None` when the merge would be unsafe.
+fn merge_strip_face(
+    body: &Body,
+    plan: &StripPlan,
+    options: &HealingOptions,
+) -> Option<(Body, f64, usize)> {
+    let topo = body.topo();
+    let t = options.tolerances;
+    let first = body.edge(plan.first).ok()?;
+    let second = body.edge(plan.second).ok()?;
+    let tolerance = t.linear.max(first.tolerance).max(second.tolerance);
+    let s1 = topo.edge_start(plan.first)?;
+    let e1 = topo.edge_end(plan.first)?;
+    let s2 = topo.edge_start(plan.second)?;
+    let e2 = topo.edge_end(plan.second)?;
+    let (pair_a, pair_b) = if plan.straight {
+        ((s1, s2), (e1, e2))
+    } else {
+        ((s1, e2), (e1, s2))
+    };
+    for face_index in 0..topo.len_faces() {
+        if face_index as u32 == plan.face.0 {
+            continue;
+        }
+        let Some(loops) = topo.face_loops(FaceId(face_index as u32)) else {
+            continue;
+        };
+        let mut has_first = false;
+        let mut has_second = false;
+        for lp in loops {
+            for use_ in &lp.uses {
+                has_first |= use_.edge == plan.first;
+                has_second |= use_.edge == plan.second;
+            }
+        }
+        if has_first && has_second {
+            return None;
+        }
+    }
+    let mut dsu = Dsu::new(topo.len_vertices());
+    let mut pair_deviation = 0.0f64;
+    let mut merged_vertices = 0usize;
+    for (a, b) in [pair_a, pair_b] {
+        if a == b {
+            continue;
+        }
+        let pa = body.point(a).ok()?;
+        let pb = body.point(b).ok()?;
+        let dev = (pa - pb).norm();
+        if dev > tolerance {
+            return None;
+        }
+        if dsu.find(a.0 as usize) != dsu.find(b.0 as usize) {
+            dsu.union(a.0 as usize, b.0 as usize);
+            merged_vertices += 1;
+            pair_deviation = pair_deviation.max(dev);
+        }
+    }
+    let mut sums: BTreeMap<usize, (nalgebra::Vector3<f64>, usize)> = BTreeMap::new();
+    for index in 0..topo.len_vertices() {
+        let root = dsu.find(index);
+        let point = body.point(VertexId(index as u32)).ok()?;
+        let entry = sums.entry(root).or_insert((nalgebra::Vector3::zeros(), 0));
+        entry.0 += point.coords;
+        entry.1 += 1;
+    }
+    let mut out = Body::new();
+    let mut cluster_vertex: BTreeMap<usize, VertexId> = BTreeMap::new();
+    for (root, (sum, count)) in &sums {
+        let point = Point3::from(*sum / *count as f64);
+        cluster_vertex.insert(*root, out.add_vertex(point));
+    }
+    let mut vertex_map = Vec::with_capacity(topo.len_vertices());
+    for index in 0..topo.len_vertices() {
+        let root = dsu.find(index);
+        vertex_map.push(*cluster_vertex.get(&root)?);
+    }
+    let mut kept_faces: Vec<(FaceId, Vec<Loop>)> = Vec::with_capacity(topo.len_faces());
+    for face_index in 0..topo.len_faces() {
+        let face = FaceId(face_index as u32);
+        if face == plan.face {
+            continue;
+        }
+        let loops = topo.face_loops(face)?;
+        let mut mapped_loops = Vec::with_capacity(loops.len());
+        for lp in loops {
+            let mut uses = Vec::with_capacity(lp.uses.len());
+            for use_ in &lp.uses {
+                let (edge, sense) = if use_.edge == plan.first {
+                    (plan.first, use_.sense)
+                } else if use_.edge == plan.second {
+                    (
+                        plan.first,
+                        if plan.straight {
+                            use_.sense
+                        } else {
+                            use_.sense.flipped()
+                        },
+                    )
+                } else {
+                    (use_.edge, use_.sense)
+                };
+                uses.push(EdgeUse { edge, sense });
+            }
+            mapped_loops.push(Loop { uses });
+        }
+        kept_faces.push((face, mapped_loops));
+    }
+    let mut referenced: BTreeSet<EdgeId> = BTreeSet::new();
+    for (_, loops) in &kept_faces {
+        for lp in loops {
+            for use_ in &lp.uses {
+                referenced.insert(use_.edge);
+            }
+        }
+    }
+    let shared_start = vertex_map[s1.0 as usize];
+    let shared_end = vertex_map[e1.0 as usize];
+    let shared_tolerance = first.tolerance.max(second.tolerance).max(pair_deviation);
+    let shared = out.add_edge(
+        shared_start,
+        shared_end,
+        first.curve.clone(),
+        first.range,
+        shared_tolerance,
+    )?;
+    let mut edge_map: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
+    edge_map.insert(plan.first, shared);
+    for index in 0..topo.len_edges() {
+        let edge = EdgeId(index as u32);
+        if edge == plan.first || edge == plan.second || !referenced.contains(&edge) {
+            continue;
+        }
+        let geometry = body.edge(edge).ok()?;
+        let start_old = topo.edge_start(edge)?;
+        let end_old = topo.edge_end(edge)?;
+        let start = vertex_map[start_old.0 as usize];
+        let end = vertex_map[end_old.0 as usize];
+        if geometry.degenerated {
+            let id = out.add_degenerated_edge(start, geometry.tolerance)?;
+            edge_map.insert(edge, id);
+        } else {
+            let id = out.add_edge(
+                start,
+                end,
+                geometry.curve.clone(),
+                geometry.range,
+                geometry.tolerance,
+            )?;
+            edge_map.insert(edge, id);
+        }
+    }
+    let mut face_map: Vec<Option<FaceId>> = vec![None; topo.len_faces()];
+    for (old_face, loops) in &kept_faces {
+        let geometry = body.face(*old_face).ok()?;
+        let mut mapped_loops = Vec::with_capacity(loops.len());
+        for lp in loops {
+            let mut uses = Vec::with_capacity(lp.uses.len());
+            for use_ in &lp.uses {
+                uses.push(EdgeUse {
+                    edge: *edge_map.get(&use_.edge)?,
+                    sense: use_.sense,
+                });
+            }
+            mapped_loops.push(Loop { uses });
+        }
+        let new_face = out.add_face(
+            mapped_loops,
+            geometry.surface.clone(),
+            geometry.sense,
+            geometry.tolerance,
+        );
+        out.set_face_window(new_face, geometry.window).ok()?;
+        out.set_face_outer(new_face, geometry.outer.clone()).ok()?;
+        for pcurve in &geometry.pcurves {
+            if pcurve.edge == plan.second {
+                continue;
+            }
+            if let Some(&new_edge) = edge_map.get(&pcurve.edge) {
+                let mut mapped = pcurve.clone();
+                mapped.edge = new_edge;
+                out.add_face_pcurve(new_face, mapped).ok()?;
+            }
+        }
+        face_map[old_face.0 as usize] = Some(new_face);
+    }
+    for index in 0..topo.len_shells() {
+        let shell = ShellId(index as u32);
+        let faces = topo.shell_faces(shell)?;
+        let mut mapped = Vec::new();
+        for use_ in faces {
+            if let Some(new_face) = face_map[use_.face.0 as usize] {
+                mapped.push(FaceUse {
+                    face: new_face,
+                    sense: use_.sense,
+                });
+            }
+        }
+        let shell_tolerance = body.shell_tolerance(shell).unwrap_or(t.linear);
+        out.add_shell(mapped, shell_tolerance);
+    }
+    for index in 0..topo.len_solids() {
+        let solid = SolidId(index as u32);
+        let data = body.solid(solid).ok()?;
+        out.add_solid_with_voids(data.shell, data.voids)?;
+    }
+    out.orientation = body.orientation;
+    Some((out, pair_deviation, merged_vertices))
+}
+
+fn merge_strip_faces(
+    body: &Body,
+    options: &HealingOptions,
+) -> Result<(Body, usize, usize, f64), HealError> {
+    let mut current = body.clone();
+    let mut merged_faces = 0usize;
+    let mut merged_vertices = 0usize;
+    let mut max_deviation = 0.0f64;
+    for _ in 0..64 {
+        let plans = strip_plans(&current, options);
+        let mut progressed = false;
+        for plan in plans {
+            if let Some((next, deviation, merged)) = merge_strip_face(&current, &plan, options) {
+                current = next;
+                merged_faces += 1;
+                merged_vertices += merged;
+                max_deviation = max_deviation.max(deviation);
+                progressed = true;
+                break;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    Ok((current, merged_faces, merged_vertices, max_deviation))
 }
 
 /// Projects a 3D point onto a carrier surface and returns its `(u, v)`
@@ -3410,5 +4212,376 @@ mod tests {
                 }
             }
         }
+    }
+    /// Two planar squares on either side of a thin strip face (width
+    /// `epsilon`); the strip's long edges are `e1` (at y = 0) and `e2`
+    /// (at y = epsilon).
+    fn strip_fixture(epsilon: f64) -> Body {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let a = body.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let b = body.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let a2 = body.add_vertex(Point3::new(0.0, epsilon, 0.0));
+        let b2 = body.add_vertex(Point3::new(1.0, epsilon, 0.0));
+        let c = body.add_vertex(Point3::new(1.0, -1.0, 0.0));
+        let d = body.add_vertex(Point3::new(0.0, -1.0, 0.0));
+        let c2 = body.add_vertex(Point3::new(1.0, 1.0 + epsilon, 0.0));
+        let d2 = body.add_vertex(Point3::new(0.0, 1.0 + epsilon, 0.0));
+        let mut edge = |from: Point3<f64>, to: Point3<f64>, start: VertexId, end: VertexId| {
+            let delta = to - from;
+            let length = delta.norm();
+            let line = Line3::try_new(from, delta / length).unwrap();
+            body.add_edge(start, end, Curve3::Line(line), (0.0, length), t.linear)
+                .unwrap()
+        };
+        let e1 = edge(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0), a, b);
+        let e2 = edge(
+            Point3::new(0.0, epsilon, 0.0),
+            Point3::new(1.0, epsilon, 0.0),
+            a2,
+            b2,
+        );
+        let short_b = edge(
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, epsilon, 0.0),
+            b,
+            b2,
+        );
+        let short_a = edge(
+            Point3::new(0.0, epsilon, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+            a2,
+            a,
+        );
+        let dc = edge(
+            Point3::new(0.0, -1.0, 0.0),
+            Point3::new(1.0, -1.0, 0.0),
+            d,
+            c,
+        );
+        let cb = edge(
+            Point3::new(1.0, -1.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            c,
+            b,
+        );
+        let ad = edge(
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, -1.0, 0.0),
+            a,
+            d,
+        );
+        let b2c2 = edge(
+            Point3::new(1.0, epsilon, 0.0),
+            Point3::new(1.0, 1.0 + epsilon, 0.0),
+            b2,
+            c2,
+        );
+        let c2d2 = edge(
+            Point3::new(1.0, 1.0 + epsilon, 0.0),
+            Point3::new(0.0, 1.0 + epsilon, 0.0),
+            c2,
+            d2,
+        );
+        let d2a2 = edge(
+            Point3::new(0.0, 1.0 + epsilon, 0.0),
+            Point3::new(0.0, epsilon, 0.0),
+            d2,
+            a2,
+        );
+        let plane = Plane::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let mut face = |uses: Vec<EdgeUse>| {
+            body.add_face(
+                vec![Loop { uses }],
+                Surface::Plane(plane.clone()),
+                true,
+                t.linear,
+            )
+        };
+        let lower = face(vec![
+            EdgeUse {
+                edge: dc,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: cb,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: e1,
+                sense: Sense::Reversed,
+            },
+            EdgeUse {
+                edge: ad,
+                sense: Sense::Forward,
+            },
+        ]);
+        let upper = face(vec![
+            EdgeUse {
+                edge: e2,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: b2c2,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: c2d2,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: d2a2,
+                sense: Sense::Forward,
+            },
+        ]);
+        let strip = face(vec![
+            EdgeUse {
+                edge: e1,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: short_b,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: e2,
+                sense: Sense::Reversed,
+            },
+            EdgeUse {
+                edge: short_a,
+                sense: Sense::Forward,
+            },
+        ]);
+        body.add_shell(
+            vec![
+                FaceUse {
+                    face: lower,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: upper,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: strip,
+                    sense: Sense::Forward,
+                },
+            ],
+            t.linear,
+        );
+        body
+    }
+
+    #[test]
+    fn strip_face_merge_joins_neighbours_after_short_collapse() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let body = strip_fixture(5.0e-10);
+        let repair = remove_small_features(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 2);
+        assert_eq!(repair.body.topo().len_edges(), 7);
+        assert_eq!(repair.body.topo().len_vertices(), 6);
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::SmallFeaturesRemoved {
+                collapsed_edges: 2,
+                removed_faces: 0,
+                merged_vertices: 2,
+            }
+        )));
+        assert!(
+            repair
+                .report
+                .actions
+                .iter()
+                .any(|action| matches!(action, HealAction::StripFacesMerged { faces: 1, .. }))
+        );
+        let residual = analyze(&repair.body, &options);
+        assert!(
+            !residual
+                .defects
+                .iter()
+                .any(|defect| matches!(defect, Defect::UnmatchedEdgeOrientation { .. })),
+            "{:?}",
+            residual.defects
+        );
+        // The shared edge has two uses (it is no longer a free boundary).
+        let shared_free = residual
+            .defects
+            .iter()
+            .filter(|defect| matches!(defect, Defect::FreeEdge { .. }))
+            .count();
+        assert_eq!(shared_free, 6, "{:?}", residual.defects);
+    }
+
+    #[test]
+    fn strip_face_merge_works_before_short_edge_collapse() {
+        let options = HealingOptions {
+            short_edge_length: 0.0,
+            ..HealingOptions::new(Tolerances::spike())
+        };
+        let body = strip_fixture(5.0e-10);
+        let repair = remove_small_features(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 2);
+        assert_eq!(repair.body.topo().len_edges(), 7);
+        assert_eq!(repair.body.topo().len_vertices(), 6);
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::StripFacesMerged {
+                faces: 1,
+                merged_vertices: 2,
+            }
+        )));
+        assert!(
+            !repair
+                .report
+                .actions
+                .iter()
+                .any(|action| matches!(action, HealAction::SmallFeaturesRemoved { .. }))
+        );
+        let residual = analyze(&repair.body, &options);
+        assert!(
+            !residual
+                .defects
+                .iter()
+                .any(|defect| matches!(defect, Defect::UnmatchedEdgeOrientation { .. })),
+            "{:?}",
+            residual.defects
+        );
+        // The merged endpoints sit at the midpoints of the paired vertices.
+        let mut ys: Vec<f64> = (0..repair.body.topo().len_vertices())
+            .filter_map(|index| repair.body.point(VertexId(index as u32)).ok().map(|p| p.y))
+            .filter(|y| y.abs() < 0.5)
+            .collect();
+        ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(ys.len(), 2);
+        assert!((ys[0] - 2.5e-10).abs() < 1e-12, "{ys:?}");
+        assert!((ys[1] - 2.5e-10).abs() < 1e-12, "{ys:?}");
+    }
+
+    #[test]
+    fn small_feature_removal_leaves_plain_sheets_alone() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let sheet = quad_sheet(unit_square(), Vector3::zeros(), None);
+        let repair = remove_small_features(&sheet, &options).unwrap();
+        assert!(repair.report.actions.is_empty());
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        assert_eq!(repair.body.topo().len_edges(), 4);
+    }
+
+    #[test]
+    fn spot_face_removal_merges_its_vertices_and_drops_the_face() {
+        let t = Tolerances::spike();
+        let options = HealingOptions {
+            short_edge_length: 0.0,
+            ..HealingOptions::new(t)
+        };
+        let sheet = quad_sheet(unit_square(), Vector3::zeros(), None);
+        // Copy the sheet into a fresh body and add an isolated point-sized
+        // triangular face near (2, 2, 0).
+        let mut body = Body::new();
+        for index in 0..sheet.topo().len_vertices() {
+            body.add_vertex(sheet.point(VertexId(index as u32)).unwrap());
+        }
+        for index in 0..sheet.topo().len_edges() {
+            let edge = EdgeId(index as u32);
+            let geometry = sheet.edge(edge).unwrap();
+            body.add_edge(
+                sheet.topo().edge_start(edge).unwrap(),
+                sheet.topo().edge_end(edge).unwrap(),
+                geometry.curve.clone(),
+                geometry.range,
+                geometry.tolerance,
+            )
+            .unwrap();
+        }
+        let face = sheet.face(FaceId(0)).unwrap();
+        let sheet_face = body.add_face(
+            sheet.topo().face_loops(FaceId(0)).unwrap().to_vec(),
+            face.surface.clone(),
+            face.sense,
+            face.tolerance,
+        );
+        let spot_point = |dx: f64, dy: f64| Point3::new(2.0 + dx, 2.0 + dy, 0.0);
+        let corners = [
+            spot_point(0.0, 0.0),
+            spot_point(5.0e-10, 0.0),
+            spot_point(0.0, 5.0e-10),
+        ];
+        let spot_vertices: Vec<VertexId> = corners
+            .iter()
+            .map(|point| body.add_vertex(*point))
+            .collect();
+        let mut spot_uses = Vec::new();
+        for index in 0..3 {
+            let from = corners[index];
+            let to = corners[(index + 1) % 3];
+            let delta = to - from;
+            let length = delta.norm();
+            let line = Line3::try_new(from, delta / length).unwrap();
+            let edge = body
+                .add_edge(
+                    spot_vertices[index],
+                    spot_vertices[(index + 1) % 3],
+                    Curve3::Line(line),
+                    (0.0, length),
+                    t.linear,
+                )
+                .unwrap();
+            spot_uses.push(EdgeUse {
+                edge,
+                sense: Sense::Forward,
+            });
+        }
+        let spot_plane = Plane::try_new(
+            Point3::new(2.0, 2.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let spot_face = body.add_face(
+            vec![Loop { uses: spot_uses }],
+            Surface::Plane(spot_plane),
+            true,
+            t.linear,
+        );
+        body.add_shell(
+            vec![
+                FaceUse {
+                    face: sheet_face,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: spot_face,
+                    sense: Sense::Forward,
+                },
+            ],
+            t.linear,
+        );
+        let repair = remove_small_features(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        assert_eq!(repair.body.topo().len_edges(), 4);
+        assert_eq!(repair.body.topo().len_vertices(), 4);
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::SmallFeaturesRemoved {
+                collapsed_edges: 3,
+                removed_faces: 1,
+                merged_vertices: 2,
+            }
+        )));
+        let residual = analyze(&repair.body, &options);
+        assert!(
+            !residual
+                .defects
+                .iter()
+                .any(|defect| matches!(defect, Defect::SmallFace { .. })),
+            "{:?}",
+            residual.defects
+        );
     }
 }
