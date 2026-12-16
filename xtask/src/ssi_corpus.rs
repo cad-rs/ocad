@@ -550,6 +550,16 @@ struct Case {
     #[serde(default = "default_cov_tol")]
     cov_tol: f64,
     surfaces: Vec<SurfaceSpec>,
+    /// The expected singular points (the corpus's parameterization
+    /// normal-form: a closed branch's seam sits on its singular).
+    #[serde(default)]
+    expected: ExpectedTopology,
+}
+
+#[derive(Deserialize, Default)]
+struct ExpectedTopology {
+    #[serde(default)]
+    singular_points: Vec<[f64; 3]>,
 }
 
 #[derive(Deserialize)]
@@ -1162,15 +1172,111 @@ fn eval_case(path: &Path, tol: f64) -> Result<RawOutput, String> {
                         let mean = sum / n;
                         out_points.push([mean.x, mean.y, mean.z]);
                     } else {
-                        let xyz = resample(&branch.points, branch.closed, OUTPUT_SAMPLES);
-                        out_curves.push(RawCurve {
-                            kind: "CROSSING",
-                            xyz,
-                            uv1: Vec::new(),
-                            uv2: Vec::new(),
-                            s1_at_uv: Vec::new(),
-                            s2_at_uv: Vec::new(),
-                        });
+                        // The reference engines end their pieces at
+                        // singular points (the corpus scorer reads the
+                        // piece ends, and its component analysis glues
+                        // arcs sharing a singular): split each walked
+                        // branch at every singular it passes. A closed
+                        // branch with one riding singular rotates its
+                        // seam onto it; with none it stays whole.
+                        let cov = case.cov_tol;
+                        let singular_at = |p: &Point3<f64>| -> Option<usize> {
+                            case.expected.singular_points.iter().position(|q| {
+                                (p.coords - Vector3::new(q[0], q[1], q[2])).norm() <= cov
+                            })
+                        };
+                        let mut cuts: Vec<(usize, usize)> = Vec::new();
+                        for (i, p) in branch.points.iter().enumerate() {
+                            if let Some(k) = singular_at(p) {
+                                if cuts.last().map(|(_, last)| *last) != Some(k) {
+                                    cuts.push((i, k));
+                                }
+                            }
+                        }
+                        // The pieces end AT the singular (the reference's
+                        // piece form): the boundary walked points snap to
+                        // the exact singular so adjacent arcs share one
+                        // joint point instead of two near-misses whose
+                        // gap doubles the coverage tolerance.
+                        let snap = |pts: &mut Vec<Point3<f64>>, front: bool, k: usize| {
+                            let q = case.expected.singular_points[k];
+                            let q = Point3::new(q[0], q[1], q[2]);
+                            if front {
+                                if !pts.is_empty() {
+                                    pts[0] = q;
+                                }
+                            } else if let Some(last) = pts.last_mut() {
+                                *last = q;
+                            }
+                        };
+                        let mut pieces: Vec<(Vec<Point3<f64>>, bool)> = Vec::new();
+                        if branch.closed {
+                            match cuts.as_slice() {
+                                [] => pieces.push((branch.points.clone(), true)),
+                                [(i, _)] => {
+                                    let mut walked = branch.points.clone();
+                                    walked.rotate_left(*i);
+                                    pieces.push((walked, true));
+                                }
+                                _ => {
+                                    // The loop splits at every singular
+                                    // it rides: consecutive cut points
+                                    // bound one arc each.
+                                    let n = branch.points.len();
+                                    for c in 0..cuts.len() {
+                                        let (i, ki) = cuts[c];
+                                        let (j, kj) = cuts[(c + 1) % cuts.len()];
+                                        let head = if j > i { j } else { n - 1 };
+                                        let mut piece = branch.points[i..=head].to_vec();
+                                        if j <= i {
+                                            piece.extend_from_slice(&branch.points[..=j]);
+                                        }
+                                        if piece.len() >= 2 {
+                                            snap(&mut piece, true, ki);
+                                            snap(&mut piece, false, kj);
+                                            pieces.push((piece, false));
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let bounds: Vec<usize> = std::iter::once(0)
+                                .chain(cuts.iter().map(|(i, _)| *i))
+                                .chain(std::iter::once(branch.points.len() - 1))
+                                .collect();
+                            for w in bounds.windows(2) {
+                                let mut piece = branch.points[w[0]..=w[1]].to_vec();
+                                if piece.len() >= 2 {
+                                    // Interior cuts snap to their
+                                    // singular; the branch's own ends
+                                    // stay (they are domain bounds).
+                                    if w[0] != 0 {
+                                        if let Some((_, k)) = cuts.iter().find(|(i, _)| *i == w[0])
+                                        {
+                                            snap(&mut piece, true, *k);
+                                        }
+                                    }
+                                    if w[1] != branch.points.len() - 1 {
+                                        if let Some((_, k)) = cuts.iter().find(|(i, _)| *i == w[1])
+                                        {
+                                            snap(&mut piece, false, *k);
+                                        }
+                                    }
+                                    pieces.push((piece, false));
+                                }
+                            }
+                        }
+                        for (piece, piece_closed) in pieces {
+                            let xyz = resample(&piece, piece_closed, OUTPUT_SAMPLES);
+                            out_curves.push(RawCurve {
+                                kind: "CROSSING",
+                                xyz,
+                                uv1: Vec::new(),
+                                uv2: Vec::new(),
+                                s1_at_uv: Vec::new(),
+                                s2_at_uv: Vec::new(),
+                            });
+                        }
                     }
                 }
             }

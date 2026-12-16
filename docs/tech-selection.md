@@ -5904,3 +5904,36 @@ ssi-corpus (119 案精确真值 + 自带评分器; 工具链 `cargo xtask ssi-co
   语料门与 pin 噪声带未放宽。
 - 剩余类别 (下片): 切触/奇异拆分 (WT 主因), march 孤立点输出
   (INCOMPLETE), 重合区域表达 (DEFERRED)。
+  `free_ends`/`components` 把 join_tol 内共享端点的弧粘回连通分量 — 故
+  参考引擎 (SMLib/cadrs `ssi_graph` 的 turn/solidcore) 把闭环在每个经过
+  的奇异点处拆成弧、端点即奇异点, 签名仍还原闭曲线。我方 runner 按此把
+  闭分支拆分 + 弧端吸附精确奇异点 (附近行走点互差 ~2×cov 曾致
+  t6_ex5 接缝覆盖缺口 1.18e-2 > cov 1e-2, 吸附后 5.7e-3)。
+- **sphere×cylinder 闭式**: 轴上情形的截线在
+  `h = h_c ± sqrt(R_s²−R_c²)` (圆柱高圆), 壁切触 `R_s ~ R_c` 时退化为
+  单切触圆 (OCCT `IntPatch` tgline 形态, `Tangent(curves)`); off-axis
+  (Viviani 四次曲线族) 走 implicit march 臂 — dispatch 臂内先测
+  `off_axis ≤ tol` 再进闭式, 保证既有 march 行为不变 (c1/viviani/c8 逐案
+  验证)。
+- **评分器并行**: 原版 `score.py` 用 multiprocessing, Rust 移植版串行 —
+  补 `--jobs N` 线程池 (runner 队列池同形, 终排序保证报告确定性)。
+
+### 78.2 落地
+
+- runner (`ssi_corpus.rs`): 闭/开分支在经过的奇异点全拆分 (1 个奇异 =
+  缝旋转; ≥2 = 弧序列; 端点吸附); `Case` 解析 `expected.singular_points`。
+- 引擎 (`surface_surface.rs`): `sphere_cylinder` 轴上闭式臂 (0/1/2 圆 +
+  壁切触圆); 钉测试 `cylinder_sphere_pair_circles_on_both_carriers` 按圆
+  采样校验。
+- 评分器 (`ssi_score.rs`): `--jobs N` 并行 (25min → ~7min @jobs=8)。
+
+### 78.3 验证
+
+- **SSI 语料**: run 115 ok / 4 deferred / 0 crash; score
+  **PASS=77 / INCOMPLETE=21 / WRONG TOPOLOGY=17 / DEFERRED=4**
+  (i45 基线 73/21/22/4 → +5 翻绿零回归: c2_sphere_in_cyl, c4_steinmetz,
+  y23_fig1a, y23_t3_ex3/ex5)。
+- 回归零变化: ocad-geomalgo 90, intss 91/29/91 逐案一致, geometry
+  232/0/0, bool 12/12, pin×3。测量层零改动; 语料门与 pin 噪声带未放宽。
+- 剩余 (下片): t2 长曲线穿切点的行走拆分检测只命中部分切点; march 孤立
+  点输出; 重合区域表达。

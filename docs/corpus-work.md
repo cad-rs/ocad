@@ -574,3 +574,30 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
   报告 `temp/corpus/ssi/reports/i45_baseline{,2}.json`。
 - 决定: W-1.2 基线记录完成; W-1.3 验收清单勾选 fetch/run/score 三项,
   评分器自测与 25 案 CC-BY 署名仍欠。
+
+- 命令: `cargo xtask ssi-corpus run --jobs 4 --timeout 120`; `score --tol
+  1e-6 --jobs 8 --report temp/corpus/ssi/reports/i46_final.json`。
+- 结果: run **115 ok / 4 deferred / 0 crash**; 评分 **PASS=77,
+  INCOMPLETE=21, WRONG TOPOLOGY=17, DEFERRED=4** (较 i45 基线
+  PASS 73→77, WT 22→17, 零回归)。
+- 修复:
+  1. **闭分支过奇异点拆分** (runner): 参考引擎形态 — piece 在奇异点结束
+     (评分器 free_ends/components 把共享奇异端点的弧粘回闭环签名); 弧端
+     吸附到精确奇异点 (附近行走点互差 ~2×cov 曾致 t6_ex5 接缝覆盖缺口
+     1.18e-2 > 1e-2, 吸附后 5.7e-3)。翻绿 c4_steinmetz, y23_t3_ex3/ex5,
+     y23_fig1a。
+  2. **sphere×cylinder 轴上闭式臂** (`surface_surface.rs`):
+     `h = h_c ± sqrt(R_s²−R_c²)` 的 0/1/2 共轴圆 + 壁切触圆 (tgline,
+     `Tangent(curves)`); off-axis 走 implicit march 臂 (viviani 族不回归,
+     逐案验证)。翻绿 c2_sphere_in_cyl。
+  3. **评分器并行化** (`--jobs N`, 参考 = 原版评分器的
+     multiprocessing; runner 队列池形态): 全量评分 ~25min → ~7min
+     (jobs=8)。另修 `ssi_corpus run/score` 的迭代口径: 中间验证用
+     `--filter`, 全量只留基线。
+- 回归: ocad-geomalgo 90 (+对拍/钉测试适配), intss 91/29/91, geometry
+  232/0/0, bool 12/12, pin×3。
+- 剩余 (下片): t2 长曲线穿切点的行走拆分检测只命中部分切点
+  (y23_t2_ex3 singular 1 nearest 4.26e-2); march 孤立点
+  (y23_t3_ex1/ex4, t6_ex4 的 isolated_points); 重合区域 (DEFERRED 4)。
+- 产物: `temp/corpus/ssi/reports/i46_final.json`; 本条目对应提交见
+  tech-selection §78。

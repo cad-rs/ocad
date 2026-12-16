@@ -11,7 +11,6 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use nalgebra::{Point3, Vector3};
 use serde::{Deserialize, Serialize};
@@ -31,9 +30,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut report: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
     let mut progress = false;
+    let mut jobs = 4usize;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--jobs" => {
+                i += 1;
+                jobs = args
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .filter(|v| *v > 0)
+                    .ok_or("--jobs needs a positive number")?;
+            }
             "--corpus-dir" => {
                 i += 1;
                 corpus_dir =
@@ -89,28 +97,45 @@ pub fn run(args: &[String]) -> Result<(), String> {
         files.retain(|(id, _)| glob_match(filter, id));
     }
 
-    let mut scores = Vec::new();
-    for (id, path) in &files {
-        if progress {
-            eprint!("scoring {id} ... ");
-            let _ = std::io::stderr().flush();
+    // The worker pool: scoring one case is pure (case + raw -> Score),
+    // so the files distribute over threads and the report order is
+    // restored by the final sort (the reference scorer's
+    // multiprocessing pool shape).
+    let queue: std::sync::Mutex<std::collections::VecDeque<(String, PathBuf)>> =
+        std::sync::Mutex::new(files.into_iter().collect());
+    let collected: std::sync::Mutex<Vec<CaseScore>> = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| {
+                loop {
+                    let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some((id, path)) = next else {
+                        break;
+                    };
+                    let raw_path = raw_dir.join(format!("{id}.json"));
+                    let score = score_file(&path, &raw_path, tol);
+                    if progress {
+                        let mut line = std::io::stderr().lock();
+                        let _ = writeln!(line, "scored {}", score.id);
+                    }
+                    if collected.lock().map(|mut all| all.push(score)).is_err() {
+                        break;
+                    }
+                }
+            });
         }
-        let started = Instant::now();
-        let raw_path = raw_dir.join(format!("{id}.json"));
-        let score = score_file(path, &raw_path, tol);
-        if progress {
-            eprintln!("{:.2}s", started.elapsed().as_secs_f64());
-        }
+    });
+    let mut scores = collected.into_inner().unwrap_or_default();
+    scores.sort_by(|a, b| a.id.cmp(&b.id));
+    for score in &scores {
         println!(
             "{}\t{}\t{}",
             score.id,
             score.verdict,
             score.flags.join("; ")
         );
-        let _ = std::io::stdout().flush();
-        scores.push(score);
     }
-    scores.sort_by(|a, b| a.id.cmp(&b.id));
+    let _ = std::io::stdout().flush();
 
     let mut summary: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_pair: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();

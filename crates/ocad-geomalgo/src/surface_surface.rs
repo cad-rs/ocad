@@ -120,6 +120,20 @@ pub fn intersect_analytic_in(
         (AnalyticSurface::Cylinder(c), AnalyticSurface::Plane(p)) => plane_cylinder(p, c, t),
         (AnalyticSurface::Plane(p), AnalyticSurface::Sphere(s)) => Ok(plane_sphere(p, s, t)),
         (AnalyticSurface::Sphere(s), AnalyticSurface::Plane(p)) => Ok(plane_sphere(p, s, t)),
+        (AnalyticSurface::Sphere(s), AnalyticSurface::Cylinder(c))
+        | (AnalyticSurface::Cylinder(c), AnalyticSurface::Sphere(s)) => {
+            // The closed form covers the center-on-axis sphere; the
+            // general off-axis pair rides the implicit march (the
+            // viviani-class quartic).
+            let axis = c.axis().normalize();
+            let delta = s.center() - c.origin();
+            let off_axis = (delta - delta.dot(&axis) * axis).norm();
+            if off_axis <= t.linear {
+                sphere_cylinder(s, c, t)
+            } else {
+                march_pair_win(a, b, t, win_a, win_b)
+            }
+        }
         (AnalyticSurface::Plane(p), AnalyticSurface::Cone(c)) => Ok(plane_cone(p, c, t)),
         (AnalyticSurface::Cone(c), AnalyticSurface::Plane(p)) => Ok(plane_cone(p, c, t)),
         (AnalyticSurface::Plane(p), AnalyticSurface::Torus(tr))
@@ -1740,6 +1754,48 @@ fn plane_plane(p1: &Plane, p2: &Plane, t: &Tolerances) -> SurfacePairResult {
             Err(_) => SurfacePairResult::Empty,
         }
     }
+}
+
+/// Sphere-cylinder, the center-on-axis closed form (the dispatch arm
+/// rejects off-axis centers to the march tier first): the height
+/// circles sit at `h = h_c +- sqrt(R_s^2 - R_c^2)`; wall tangency
+/// (`R_s ~ R_c`) rides one tangent circle (the reference's tgline).
+fn sphere_cylinder(
+    s: &ocad_geom::Sphere,
+    cy: &Cylinder,
+    t: &Tolerances,
+) -> Result<SurfacePairResult, IntersectError> {
+    let a = cy.axis().normalize();
+    let delta = s.center() - cy.origin();
+    let h_c = delta.dot(&a);
+    let (r_s, r_c) = (s.radius(), cy.radius());
+    let discriminant = r_s * r_s - r_c * r_c;
+    if discriminant <= t.linear * t.linear {
+        // Wall tangency: the equator circle of the sphere rides the
+        // cylinder.
+        let (x_dir, y_dir) = in_plane_frame(a);
+        let center = s.center();
+        return match Circle3::try_new(center, x_dir, y_dir, r_s) {
+            Ok(circle) => Ok(SurfacePairResult::Tangent(vec![SectionCurve::Circle(
+                circle,
+            )])),
+            Err(_) => Ok(SurfacePairResult::Empty),
+        };
+    }
+    let h = discriminant.sqrt();
+    let (x_dir, y_dir) = in_plane_frame(a);
+    let mut curves = Vec::new();
+    let base = cy.origin() + a * h_c;
+    for signed in [-h, h] {
+        let center = base + a * signed;
+        if let Ok(circle) = Circle3::try_new(center, x_dir, y_dir, r_c) {
+            curves.push(SectionCurve::Circle(circle));
+        }
+    }
+    if curves.is_empty() {
+        return Ok(SurfacePairResult::Empty);
+    }
+    Ok(SurfacePairResult::Curves(curves))
 }
 
 /// Plane-cylinder with the axis perpendicular to the plane (a section
@@ -4235,11 +4291,11 @@ mod int_quad_quad_pins {
         }
     }
 
-    /// The general cylinder-sphere pair (the walking tier): at least one
-    /// real curve, every sample on both carriers (the reference's general
-    /// quadric-quadric smoke case).
+    /// The coaxial cylinder-sphere pair (the closed-form ladder): the
+    /// two exact height circles, every sample on both carriers (the
+    /// reference's quadric-quadric smoke case).
     #[test]
-    fn cylinder_sphere_pair_marches_real_curves() {
+    fn cylinder_sphere_pair_circles_on_both_carriers() {
         let t = Tolerances::spike();
         let a = z_cylinder((0.0, 0.0, 0.0), 3.0);
         let b = AnalyticSurface::Sphere(
@@ -4261,14 +4317,22 @@ mod int_quad_quad_pins {
         let ib = ImplicitOf::of(&b).unwrap();
         let mut checked = 0usize;
         for curve in &curves {
-            if let SectionCurve::Spline(s) = curve {
-                let (lo, hi) = s.domain();
-                for k in 0..=16 {
-                    let p = s.point(lo + (hi - lo) * (k as f64 / 16.0)).unwrap();
-                    checked += 1;
-                    assert!(ia.value(p).abs() < 2.0e-2, "off cylinder: {}", ia.value(p));
-                    assert!(ib.value(p).abs() < 2.0e-2, "off sphere: {}", ib.value(p));
+            let samples: Vec<_> = match curve {
+                SectionCurve::Spline(s) => {
+                    let (lo, hi) = s.domain();
+                    (0..=16)
+                        .filter_map(|k| s.point(lo + (hi - lo) * (k as f64 / 16.0)).ok())
+                        .collect()
                 }
+                SectionCurve::Circle(c) => (0..16)
+                    .map(|k| c.point(std::f64::consts::TAU * k as f64 / 16.0))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for p in samples {
+                checked += 1;
+                assert!(ia.value(p).abs() < 2.0e-2, "off cylinder: {}", ia.value(p));
+                assert!(ib.value(p).abs() < 2.0e-2, "off sphere: {}", ib.value(p));
             }
         }
         assert!(checked >= 8, "membership sampled on both carriers");
