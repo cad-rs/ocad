@@ -1439,14 +1439,12 @@ pub fn loop_uv_signed_area(
             let (u0, v0) = surface_to_uv(&geometry.surface, p0)?;
             let (u1, v1) = surface_to_uv(&geometry.surface, p1)?;
             twice_area += u0 * v1 - u1 * v0;
-            if let Curve3::Circle(c) = &edge_geometry.curve {
-                let delta = if use_.sense.is_forward() {
-                    edge_geometry.range.1 - edge_geometry.range.0
-                } else {
-                    edge_geometry.range.0 - edge_geometry.range.1
-                };
-                twice_area += planar_arc_twice_area(c, delta, &plane.normal());
-            }
+            let delta = if use_.sense.is_forward() {
+                edge_geometry.range.1 - edge_geometry.range.0
+            } else {
+                edge_geometry.range.0 - edge_geometry.range.1
+            };
+            twice_area += planar_arc_correction(&edge_geometry.curve, delta, &plane.normal());
         }
         return Ok(twice_area / 2.0);
     }
@@ -1871,6 +1869,61 @@ pub fn planar_arc_twice_area(c: &ocad_geom::Circle3, delta: f64, n_param: &Vecto
     winding * c.radius() * c.radius() * (turn - ocad_math::deterministic::sin(turn))
 }
 
+/// Signed twice-area between an ellipse arc and its chord: the eccentric
+/// sweep `delta` times the semi-axis rectangle, minus the sine of the sweep,
+/// with the plane winding of the ellipse normal. A full turn gives the
+/// ellipse's `2 pi a b`.
+fn planar_ellipse_arc_twice_area(
+    ellipse: &ocad_geom::Ellipse3,
+    delta: f64,
+    n_param: &Vector3<f64>,
+) -> f64 {
+    let winding = ellipse.normal().dot(n_param).signum();
+    winding
+        * ellipse.major_radius()
+        * ellipse.minor_radius()
+        * (delta - ocad_math::deterministic::sin(delta))
+}
+
+/// Signed twice-area between a parabola arc and its chord: `-delta^3/(12 f)`
+/// in the focal parameterization `P(u) = V + u^2/(4f) X + u Y`, with the
+/// plane winding of the parabola normal.
+fn planar_parabola_arc_twice_area(
+    parabola: &ocad_geom::Parabola3,
+    delta: f64,
+    n_param: &Vector3<f64>,
+) -> f64 {
+    let winding = parabola.normal().dot(n_param).signum();
+    -winding * delta * delta * delta / (12.0 * parabola.focal())
+}
+
+/// Signed twice-area between a hyperbola arc and its chord: the hyperbolic
+/// sweep `delta` times the semi-axis rectangle, minus `sinh(delta)`, with the
+/// plane winding of the hyperbola normal.
+fn planar_hyperbola_arc_twice_area(
+    hyperbola: &ocad_geom::Hyperbola3,
+    delta: f64,
+    n_param: &Vector3<f64>,
+) -> f64 {
+    let normal = hyperbola.x_dir().cross(&hyperbola.y_dir());
+    let winding = normal.dot(n_param).signum();
+    winding
+        * hyperbola.major_radius()
+        * hyperbola.minor_radius()
+        * (delta - ocad_math::deterministic::sinh(delta))
+}
+
+/// Exact arc-minus-chord area correction of one planar edge curve.
+fn planar_arc_correction(curve: &Curve3, delta: f64, n_param: &Vector3<f64>) -> f64 {
+    match curve {
+        Curve3::Circle(circle) => planar_arc_twice_area(circle, delta, n_param),
+        Curve3::Ellipse(ellipse) => planar_ellipse_arc_twice_area(ellipse, delta, n_param),
+        Curve3::Parabola(parabola) => planar_parabola_arc_twice_area(parabola, delta, n_param),
+        Curve3::Hyperbola(hyperbola) => planar_hyperbola_arc_twice_area(hyperbola, delta, n_param),
+        _ => 0.0,
+    }
+}
+
 /// Traversal endpoints of one edge use in world space.
 fn traversal_endpoints(
     curve: &Curve3,
@@ -1883,8 +1936,9 @@ fn traversal_endpoints(
 }
 
 /// Signed planar loop area along the unit normal `n`: shoelace over
-/// traversal chords plus exact circular-segment corrections, for a loop
-/// lying in a plane whose normal is `n`.
+/// traversal chords plus exact arc-segment corrections for circles,
+/// ellipses, parabolas and hyperbolas, for a loop lying in a plane whose
+/// normal is `n`.
 pub fn planar_loop_area_along(
     body: &Body,
     face: FaceId,
@@ -1905,14 +1959,12 @@ pub fn planar_loop_area_along(
             use_.sense.is_forward(),
         )?;
         twice_area += p0.coords.cross(&p1.coords).dot(&n);
-        if let Curve3::Circle(c) = &edge_geometry.curve {
-            let delta = if use_.sense.is_forward() {
-                edge_geometry.range.1 - edge_geometry.range.0
-            } else {
-                edge_geometry.range.0 - edge_geometry.range.1
-            };
-            twice_area += planar_arc_twice_area(c, delta, &n);
-        }
+        let delta = if use_.sense.is_forward() {
+            edge_geometry.range.1 - edge_geometry.range.0
+        } else {
+            edge_geometry.range.0 - edge_geometry.range.1
+        };
+        twice_area += planar_arc_correction(&edge_geometry.curve, delta, &n);
     }
     Ok(twice_area / 2.0)
 }
@@ -1992,7 +2044,8 @@ pub fn orient_face_loops(
 mod tests {
     use super::*;
     use ocad_build::BodyBuilder;
-    use ocad_geom::{Circle3, Cylinder, Line3, Sphere};
+    use ocad_geom::{Circle3, Cylinder, Ellipse3, Hyperbola3, Line3, Parabola3, Plane, Sphere};
+    use ocad_topo::FaceUse;
     use ocad_topo::Loop;
     use ocad_topo::Sense;
 
@@ -2335,5 +2388,270 @@ mod tests {
         assert_eq!(oriented[0].uses[0].sense, Sense::Forward);
         let oriented = orient_face_loops(&body, face, &[false]).unwrap();
         assert_eq!(oriented[0].uses[0].sense, Sense::Forward);
+    }
+
+    fn plane_z0_surface() -> Surface {
+        Surface::Plane(
+            Plane::try_new(
+                Point3::origin(),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn chord_edge(
+        b: &mut BodyBuilder,
+        from: ocad_topo::VertexId,
+        to: ocad_topo::VertexId,
+        p0: Point3<f64>,
+        p1: Point3<f64>,
+    ) -> ocad_topo::EdgeId {
+        let delta = p1 - p0;
+        let length = delta.norm();
+        let line = Line3::try_new(p0, delta / length).unwrap();
+        b.add_edge(Curve3::Line(line), (0.0, length), from, to, &tols())
+            .unwrap()
+    }
+
+    #[test]
+    fn planar_conic_loops_use_exact_arc_corrections() {
+        let tau = std::f64::consts::TAU;
+        let pi = std::f64::consts::PI;
+        let n = Vector3::new(0.0, 0.0, 1.0);
+
+        // Offset ellipse disk: area pi a b, independent of the center.
+        let ellipse = Ellipse3::try_new(
+            Point3::new(1.0, 2.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(-1.0, 0.0, 0.0),
+            3.0,
+            1.0,
+        )
+        .unwrap();
+        let mut b = BodyBuilder::new();
+        let v = b.add_vertex(ellipse.point(0.0));
+        let disk_edge = b
+            .add_edge(Curve3::Ellipse(ellipse.clone()), (0.0, tau), v, v, &tols())
+            .unwrap();
+        let face = b
+            .add_face(
+                plane_z0_surface(),
+                true,
+                vec![Loop {
+                    uses: vec![EdgeUse {
+                        edge: disk_edge,
+                        sense: Sense::Forward,
+                    }],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let body = b.build();
+        let signed = loop_uv_signed_area(&body, face, 0).unwrap();
+        assert!((signed - 3.0 * pi).abs() < 1e-12, "ellipse disk {signed}");
+        let area = crate::measure::face_area(
+            &body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &tols(),
+        )
+        .unwrap();
+        assert!((area - 3.0 * pi).abs() < 1e-12, "ellipse face area {area}");
+        let oriented = orient_face_loops(&body, face, &[true]).unwrap();
+        assert_eq!(oriented[0].uses[0].sense, Sense::Forward);
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let forward = planar_ellipse_arc_twice_area(&ellipse, quarter, &n);
+        let backward = planar_ellipse_arc_twice_area(&ellipse, -quarter, &n);
+        let flipped = planar_ellipse_arc_twice_area(&ellipse, quarter, &(-n));
+        assert!((forward + backward).abs() < 1e-12);
+        assert!((forward + flipped).abs() < 1e-12);
+
+        // Half ellipse bounded by its major axis: area pi a b / 2.
+        let half_ellipse = Ellipse3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            3.0,
+            1.0,
+        )
+        .unwrap();
+        let mut hb = BodyBuilder::new();
+        let h0 = hb.add_vertex(half_ellipse.point(0.0));
+        let h1 = hb.add_vertex(half_ellipse.point(pi));
+        let arc = hb
+            .add_edge(
+                Curve3::Ellipse(half_ellipse.clone()),
+                (0.0, pi),
+                h0,
+                h1,
+                &tols(),
+            )
+            .unwrap();
+        let chord = chord_edge(
+            &mut hb,
+            h1,
+            h0,
+            half_ellipse.point(pi),
+            half_ellipse.point(0.0),
+        );
+        let half_face = hb
+            .add_face(
+                plane_z0_surface(),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: arc,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: chord,
+                            sense: Sense::Forward,
+                        },
+                    ],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let half_body = hb.build();
+        let area = crate::measure::face_area(
+            &half_body,
+            &FaceUse {
+                face: half_face,
+                sense: Sense::Forward,
+            },
+            &tols(),
+        )
+        .unwrap();
+        assert!((area - 1.5 * pi).abs() < 1e-12, "half ellipse area {area}");
+
+        // Parabola arc from u = 0 to 2 against its chord: area 1/3.
+        let parabola = Parabola3::try_new(Point3::origin(), n, 1.0).unwrap();
+        let mut pb = BodyBuilder::new();
+        let p0 = pb.add_vertex(parabola.point(0.0));
+        let p1 = pb.add_vertex(parabola.point(2.0));
+        let p_arc = pb
+            .add_edge(
+                Curve3::Parabola(parabola.clone()),
+                (0.0, 2.0),
+                p0,
+                p1,
+                &tols(),
+            )
+            .unwrap();
+        let p_chord = chord_edge(&mut pb, p1, p0, parabola.point(2.0), parabola.point(0.0));
+        let p_face = pb
+            .add_face(
+                plane_z0_surface(),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: p_arc,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: p_chord,
+                            sense: Sense::Forward,
+                        },
+                    ],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let p_body = pb.build();
+        let signed = loop_uv_signed_area(&p_body, p_face, 0).unwrap();
+        assert!(
+            (signed + 1.0 / 3.0).abs() < 1e-12,
+            "parabola signed {signed}"
+        );
+        let area = crate::measure::face_area(
+            &p_body,
+            &FaceUse {
+                face: p_face,
+                sense: Sense::Forward,
+            },
+            &tols(),
+        )
+        .unwrap();
+        assert!((area - 1.0 / 3.0).abs() < 1e-12, "parabola area {area}");
+        let oriented = orient_face_loops(&p_body, p_face, &[true]).unwrap();
+        assert_eq!(oriented[0].uses[0].sense, Sense::Reversed);
+
+        // Hyperbola arc from u = 0 to 1 against its chord:
+        // area a b (sinh(1) - 1) / 2.
+        let hyperbola = Hyperbola3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            2.0,
+            1.0,
+        )
+        .unwrap();
+        let mut hb = BodyBuilder::new();
+        let hv0 = hb.add_vertex(hyperbola.point(0.0));
+        let hv1 = hb.add_vertex(hyperbola.point(1.0));
+        let h_arc = hb
+            .add_edge(
+                Curve3::Hyperbola(hyperbola.clone()),
+                (0.0, 1.0),
+                hv0,
+                hv1,
+                &tols(),
+            )
+            .unwrap();
+        let h_chord = chord_edge(
+            &mut hb,
+            hv1,
+            hv0,
+            hyperbola.point(1.0),
+            hyperbola.point(0.0),
+        );
+        let h_face = hb
+            .add_face(
+                plane_z0_surface(),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: h_arc,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: h_chord,
+                            sense: Sense::Forward,
+                        },
+                    ],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let h_body = hb.build();
+        let signed = loop_uv_signed_area(&h_body, h_face, 0).unwrap();
+        let expected = 1.0 - ocad_math::deterministic::sinh(1.0);
+        assert!(
+            (signed - expected).abs() < 1e-12,
+            "hyperbola signed {signed} expected {expected}"
+        );
+        let area = crate::measure::face_area(
+            &h_body,
+            &FaceUse {
+                face: h_face,
+                sense: Sense::Forward,
+            },
+            &tols(),
+        )
+        .unwrap();
+        assert!(
+            (area + expected).abs() < 1e-12,
+            "hyperbola area {area} expected {}",
+            -expected
+        );
+        let oriented = orient_face_loops(&h_body, h_face, &[true]).unwrap();
+        assert_eq!(oriented[0].uses[0].sense, Sense::Reversed);
     }
 }
