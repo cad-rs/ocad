@@ -1,16 +1,18 @@
 //! Same-domain face and edge unification (H-11): adjacent faces lying on
 //! one surface are merged into a single face, cancelling the shared
-//! interior edges and rebuilding the boundary loops and pcurves; then edges
-//! meeting at a redundant valence-two vertex are merged into one collinear
-//! line or co-circular arc.
+//! interior edges and rebuilding the boundary loops and pcurves; a merged
+//! face that winds around a periodic direction keeps or rebuilds a seam
+//! path with one pcurve branch per loop direction; then edges meeting at a
+//! redundant valence-two vertex are merged into one collinear line or
+//! co-circular arc.
 //!
 //! Every merge candidate is checked against the surface geometry and the
 //! outward normals at the shared edge before the faces are grouped. A group
-//! containing seam/duplicated edges, degenerated edges, a UV window or a
-//! non-manifold boundary is left untouched; a partial merge is never
-//! committed. Edge merges require the two edges to carry the same faces, lie
-//! on one line or circle, continue tangentially through the vertex and have
-//! a valid pcurve on every face that carried one.
+//! containing degenerated edges, a UV window, a non-manifold boundary or a
+//! periodic winding without a valid seam path is left untouched; a partial
+//! merge is never committed. Edge merges require the two edges to carry the
+//! same faces, lie on one line or circle, continue tangentially through the
+//! vertex and have a valid pcurve on every face that carried one.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,16 +95,34 @@ struct MergedGroup {
     internal_edges: BTreeSet<EdgeId>,
 }
 
+struct CycleMeasure {
+    outer: bool,
+    wraps: bool,
+    winding: i64,
+    total_u: f64,
+    samples: Vec<Point2<f64>>,
+}
+
+struct PeriodicSeamPlan {
+    loops: Vec<Loop>,
+    outer: Vec<bool>,
+    pcurves: Vec<Pcurve>,
+    kept_edges: BTreeSet<EdgeId>,
+    max_deviation: f64,
+}
+
 /// Merges adjacent faces lying on the same underlying surface (H-11).
 ///
 /// Two faces are same-domain when they share an edge, carry geometrically
 /// equivalent surfaces and have the same outward normal along that edge.
 /// Merging removes the shared interior edges, reassembles the remaining
 /// boundary into loops, classifies outer loops against holes, and keeps or
-/// rebuilds the pcurves on the merged surface. Faces with seam edges,
-/// degenerated edges, a rectangular UV window or non-manifold boundaries
-/// are left as they are; a group is merged only when its result is
-/// topologically valid.
+/// rebuilds the pcurves on the merged surface. A merged face winding around
+/// a periodic analytic surface reconstructs a seam path through internal or
+/// existing seam edges and attaches one pcurve branch per loop direction.
+/// Faces with degenerated edges, a rectangular UV window or non-manifold
+/// boundaries are left as they are; a group is merged only when its result
+/// is topologically valid.
 pub fn unify_same_domain(
     body: &Body,
     options: &HealingOptions,
@@ -144,17 +164,28 @@ pub fn unify_same_domain(
             if geometry.window.is_some() {
                 eligible = false;
             }
-            let mut seen_edges: BTreeSet<EdgeId> = BTreeSet::new();
-            for lp in loops {
+            let periodic = u_period(&geometry.surface) > 0.0;
+            let mut loop_edges: BTreeMap<EdgeId, Vec<(usize, Sense)>> = BTreeMap::new();
+            for (loop_index, lp) in loops.iter().enumerate() {
                 for use_ in &lp.uses {
-                    if !seen_edges.insert(use_.edge) {
-                        eligible = false;
-                    }
+                    loop_edges
+                        .entry(use_.edge)
+                        .or_default()
+                        .push((loop_index, use_.sense));
                     if body.edge(use_.edge).is_err()
                         || body.edge(use_.edge).is_ok_and(|edge| edge.degenerated)
                     {
                         eligible = false;
                     }
+                }
+            }
+            for uses in loop_edges.values() {
+                match uses.as_slice() {
+                    [_] => {}
+                    [(first_loop, first_sense), (second_loop, second_sense)]
+                        if periodic && first_loop == second_loop && first_sense != second_sense => {
+                    }
+                    _ => eligible = false,
                 }
             }
         }
@@ -246,7 +277,7 @@ pub fn unify_same_domain(
     let mut faces_merged = 0usize;
     let mut max_deviation = recognized_deviation;
     for members in &groups {
-        let Some(group) = merge_group(body, members, options)? else {
+        let Some(group) = merge_group(body, members, &edge_uses, options)? else {
             continue;
         };
         faces_merged += group.members.len() - 1;
@@ -491,6 +522,7 @@ pub fn unify_same_domain(
 fn merge_group(
     body: &Body,
     members: &[FaceId],
+    edge_uses: &BTreeMap<EdgeId, Vec<(FaceId, Sense)>>,
     options: &HealingOptions,
 ) -> Result<Option<MergedGroup>, HealError> {
     let t = options.tolerances;
@@ -534,14 +566,22 @@ fn merge_group(
     }
 
     let mut internal: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut member_seams: BTreeSet<EdgeId> = BTreeSet::new();
     for (&edge, uses) in &counts {
         match uses.len() {
             1 => {}
             2 => {
-                if uses[0].0 == uses[1].0 || uses[0].1 == uses[1].1 {
-                    return Ok(None);
+                if uses[0].0 == uses[1].0 {
+                    if uses[0].1 == uses[1].1 {
+                        return Ok(None);
+                    }
+                    member_seams.insert(edge);
+                } else {
+                    if uses[0].1 == uses[1].1 {
+                        return Ok(None);
+                    }
+                    internal.insert(edge);
                 }
-                internal.insert(edge);
             }
             _ => return Ok(None),
         }
@@ -551,7 +591,10 @@ fn merge_group(
     }
 
     let surviving: Vec<usize> = (0..records.len())
-        .filter(|index| !internal.contains(&records[*index].edge))
+        .filter(|index| {
+            let edge = records[*index].edge;
+            !internal.contains(&edge) && !member_seams.contains(&edge)
+        })
         .collect();
     if surviving.is_empty() {
         return Ok(None);
@@ -648,42 +691,77 @@ fn merge_group(
     }
     cycles.sort_by_key(|cycle| cycle.iter().copied().min().unwrap_or(usize::MAX));
 
-    let mut loops = Vec::with_capacity(cycles.len());
-    let mut outer_flags = Vec::with_capacity(cycles.len());
+    let mut measures = Vec::with_capacity(cycles.len());
     for cycle in &cycles {
-        let uses = cycle
-            .iter()
-            .map(|&index| EdgeUse {
-                edge: records[index].edge,
-                sense: records[index].sense,
-            })
-            .collect();
-        loops.push(Loop { uses });
         let source_outer = cycle.iter().any(|&index| records[index].outer);
-        let (classified, wraps_period) = loop_outer_flag(
+        measures.push(measure_cycle(
             body,
             &rep_surface,
             rep_geometry.sense,
             cycle,
             &records,
             source_outer,
-        );
-        if wraps_period {
+        ));
+    }
+    let wrapping: Vec<usize> = measures
+        .iter()
+        .enumerate()
+        .filter_map(|(index, measure)| measure.wraps.then_some(index))
+        .collect();
+    let (loops, outer_flags, seam_pcurves, seam_deviation, internal_edges) = if wrapping.is_empty()
+    {
+        let mut loops = Vec::with_capacity(cycles.len());
+        let mut outer_flags = Vec::with_capacity(cycles.len());
+        for (cycle, measure) in cycles.iter().zip(&measures) {
+            let uses = cycle
+                .iter()
+                .map(|&index| EdgeUse {
+                    edge: records[index].edge,
+                    sense: records[index].sense,
+                })
+                .collect();
+            loops.push(Loop { uses });
+            outer_flags.push(measure.outer);
+        }
+        if !outer_flags.iter().any(|&outer| outer) {
+            if let Some(first) = outer_flags.first_mut() {
+                *first = true;
+            }
+        }
+        (loops, outer_flags, Vec::new(), 0.0f64, internal)
+    } else {
+        let Some(plan) = periodic_seam_plan(
+            body,
+            &rep_surface,
+            &cycles,
+            &records,
+            &ends,
+            &measures,
+            &internal,
+            &member_seams,
+            edge_uses,
+            options,
+        ) else {
             // A boundary loop winding around a periodic direction needs a
-            // seam edge, which the merged face no longer has: leave the
-            // group unmerged rather than build a non-representable domain.
+            // reconstructed seam; leave the group unmerged when no valid
+            // seam path exists.
             return Ok(None);
+        };
+        let mut remaining = internal.clone();
+        for edge in &plan.kept_edges {
+            remaining.remove(edge);
         }
-        outer_flags.push(classified);
-    }
-    if !outer_flags.iter().any(|&outer| outer) {
-        if let Some(first) = outer_flags.first_mut() {
-            *first = true;
-        }
-    }
+        (
+            plan.loops,
+            plan.outer,
+            plan.pcurves,
+            plan.max_deviation,
+            remaining,
+        )
+    };
 
-    let mut pcurves: Vec<Pcurve> = Vec::new();
-    let mut max_deviation = 0.0f64;
+    let mut pcurves: Vec<Pcurve> = seam_pcurves;
+    let mut max_deviation = seam_deviation;
     for &index in &surviving {
         let record = &records[index];
         let geometry = body
@@ -732,7 +810,7 @@ fn merge_group(
             pcurves,
             max_deviation,
         },
-        internal_edges: internal,
+        internal_edges,
     }))
 }
 
@@ -1644,23 +1722,29 @@ fn outward_normal_at(body: &Body, face: FaceId, point: Point3<f64>) -> Option<Ve
     Some(body.face_outward_normal(face, normal / length))
 }
 
-fn loop_outer_flag(
+fn measure_cycle(
     body: &Body,
     surface: &Surface,
     sense: bool,
     cycle: &[usize],
     records: &[SourceUse],
     fallback: bool,
-) -> (bool, bool) {
+) -> CycleMeasure {
     let period = u_period(surface);
     let mut previous_u: Option<f64> = None;
     let mut first_u: Option<f64> = None;
-    let mut points: Vec<Point2<f64>> = Vec::new();
+    let mut samples: Vec<Point2<f64>> = Vec::new();
     let mut total_u = 0.0f64;
     for &index in cycle {
         let record = &records[index];
         let Ok(edge) = body.edge(record.edge) else {
-            return (fallback, false);
+            return CycleMeasure {
+                outer: fallback,
+                wraps: false,
+                winding: 0,
+                total_u: 0.0,
+                samples,
+            };
         };
         let (t0, t1) = edge.range;
         const SAMPLES: usize = 4;
@@ -1672,10 +1756,22 @@ fn loop_outer_flag(
                 t1 + (t0 - t1) * fraction
             };
             let Ok(point) = edge.curve.point(t) else {
-                return (fallback, false);
+                return CycleMeasure {
+                    outer: fallback,
+                    wraps: false,
+                    winding: 0,
+                    total_u: 0.0,
+                    samples,
+                };
             };
             let Some((u_raw, v)) = project_point_to_surface(surface, point) else {
-                return (fallback, false);
+                return CycleMeasure {
+                    outer: fallback,
+                    wraps: false,
+                    winding: 0,
+                    total_u: 0.0,
+                    samples,
+                };
             };
             let u = match previous_u {
                 Some(previous) => {
@@ -1689,31 +1785,566 @@ fn loop_outer_flag(
                 }
             };
             previous_u = Some(u);
-            points.push(Point2::new(u, v));
+            samples.push(Point2::new(u, v));
         }
     }
-    if points.len() < 3 {
-        return (fallback, false);
+    if samples.len() < 3 {
+        return CycleMeasure {
+            outer: fallback,
+            wraps: false,
+            winding: 0,
+            total_u,
+            samples,
+        };
     }
-    let mut wraps_period = false;
+    let mut wraps = false;
     if period > 0.0 {
         if let (Some(previous), Some(first)) = (previous_u, first_u) {
             total_u += unwrap_u(previous, first, period) - previous;
         }
-        wraps_period = total_u.abs() > 0.5 * period;
+        wraps = total_u.abs() > 0.5 * period;
     }
+    let winding = if wraps {
+        (total_u / period).round() as i64
+    } else {
+        0
+    };
     let mut area = 0.0f64;
-    for index in 0..points.len() {
-        let a = points[index];
-        let b = points[(index + 1) % points.len()];
+    for index in 0..samples.len() {
+        let a = samples[index];
+        let b = samples[(index + 1) % samples.len()];
         area += a.x * b.y - b.x * a.y;
     }
     area *= 0.5;
     if !area.is_finite() || area.abs() <= 1.0e-12 {
-        return (fallback, wraps_period);
+        return CycleMeasure {
+            outer: fallback,
+            wraps,
+            winding,
+            total_u,
+            samples,
+        };
     }
     let outer = if sense { area > 0.0 } else { area < 0.0 };
-    (outer, wraps_period)
+    CycleMeasure {
+        outer,
+        wraps,
+        winding,
+        total_u,
+        samples,
+    }
+}
+
+fn wrap_abs_diff(a: f64, b: f64, period: f64) -> f64 {
+    if period <= 0.0 {
+        return (a - b).abs();
+    }
+    let d = (a - b).rem_euclid(period);
+    d.min(period - d)
+}
+
+/// Projects samples of `geometry` onto `surface` and verifies they lie on
+/// one constant-u line; returns the line's u and the (u, v) samples.
+fn edge_iso_u_line(
+    geometry: &EdgeGeometry,
+    surface: &Surface,
+    period: f64,
+    tolerance: f64,
+) -> Option<(f64, Vec<Point2<f64>>)> {
+    if geometry.degenerated || period <= 0.0 {
+        return None;
+    }
+    let (t0, t1) = geometry.range;
+    if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+        return None;
+    }
+    let mut previous: Option<f64> = None;
+    let mut reference: Option<f64> = None;
+    let mut samples = Vec::with_capacity(9);
+    for step in 0..=8 {
+        let fraction = step as f64 / 8.0;
+        let t = t0 + (t1 - t0) * fraction;
+        let point = geometry.curve.point(t).ok()?;
+        let (u_raw, v) = project_point_to_surface(surface, point)?;
+        let u = match previous {
+            Some(prev) => unwrap_u(prev, u_raw, period),
+            None => u_raw,
+        };
+        let base_u = *reference.get_or_insert(u);
+        let on_line = surface.point(base_u, v).ok()?;
+        if (on_line - point).norm() > tolerance {
+            return None;
+        }
+        previous = Some(u);
+        samples.push(Point2::new(u, v));
+    }
+    Some((reference?, samples))
+}
+
+fn edge_is_iso_u(body: &Body, surface: &Surface, edge: EdgeId, period: f64) -> bool {
+    let Ok(geometry) = body.edge(edge) else {
+        return false;
+    };
+    if geometry.degenerated || period <= 0.0 {
+        return false;
+    }
+    let (t0, t1) = geometry.range;
+    if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+        return false;
+    }
+    let mut previous: Option<f64> = None;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for step in 0..=4 {
+        let fraction = step as f64 / 4.0;
+        let t = t0 + (t1 - t0) * fraction;
+        let Ok(point) = geometry.curve.point(t) else {
+            return false;
+        };
+        let Some((u_raw, _)) = project_point_to_surface(surface, point) else {
+            return false;
+        };
+        let u = match previous {
+            Some(prev) => unwrap_u(prev, u_raw, period),
+            None => u_raw,
+        };
+        previous = Some(u);
+        lo = lo.min(u);
+        hi = hi.max(u);
+    }
+    hi - lo <= 1.0e-6
+}
+
+fn linear_uv_curve(start: Point2<f64>, end: Point2<f64>, range: (f64, f64)) -> Option<Curve2> {
+    let span = range.1 - range.0;
+    if !(span.is_finite() && span > 0.0) {
+        return None;
+    }
+    let delta = end - start;
+    let length = delta.norm();
+    if length <= 1.0e-15 {
+        return None;
+    }
+    if (length - span).abs() <= 1.0e-9 * span.max(1.0) {
+        let direction = delta / length;
+        let origin = start - direction * range.0;
+        if let Ok(line) = Line2::try_new(origin, direction) {
+            return Some(Curve2::Line(line));
+        }
+    }
+    crate::interpolate_pcurve(&[range.0, range.1], &[(start.x, start.y), (end.x, end.y)])
+}
+
+fn cycle_position(
+    cycle: &[usize],
+    ends: &BTreeMap<usize, (VertexId, VertexId)>,
+    vertex: VertexId,
+) -> Option<usize> {
+    cycle
+        .iter()
+        .position(|index| ends.get(index).is_some_and(|(from, _)| *from == vertex))
+}
+
+fn cycle_adjacent_iso_u(
+    body: &Body,
+    surface: &Surface,
+    period: f64,
+    cycle: &[usize],
+    position: usize,
+    records: &[SourceUse],
+) -> bool {
+    if cycle.is_empty() {
+        return true;
+    }
+    let len = cycle.len();
+    let leaving = records[cycle[position % len]].edge;
+    let arriving = records[cycle[(position + len - 1) % len]].edge;
+    edge_is_iso_u(body, surface, leaving, period) || edge_is_iso_u(body, surface, arriving, period)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn periodic_seam_plan(
+    body: &Body,
+    surface: &Surface,
+    cycles: &[Vec<usize>],
+    records: &[SourceUse],
+    ends: &BTreeMap<usize, (VertexId, VertexId)>,
+    measures: &[CycleMeasure],
+    internal: &BTreeSet<EdgeId>,
+    member_seams: &BTreeSet<EdgeId>,
+    edge_uses: &BTreeMap<EdgeId, Vec<(FaceId, Sense)>>,
+    options: &HealingOptions,
+) -> Option<PeriodicSeamPlan> {
+    let t = options.tolerances;
+    let period = u_period(surface);
+    if !period.is_finite() || period <= 0.0 {
+        return None;
+    }
+    if !matches!(
+        surface,
+        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_)
+    ) {
+        return None;
+    }
+    let wrapping: Vec<usize> = measures
+        .iter()
+        .enumerate()
+        .filter_map(|(index, measure)| measure.wraps.then_some(index))
+        .collect();
+    if wrapping.len() != 2 {
+        return None;
+    }
+    let (first, second) = (wrapping[0], wrapping[1]);
+    let (m1, m2) = (measures.get(first)?, measures.get(second)?);
+    if m1.winding.abs() != 1 || m2.winding.abs() != 1 || m1.winding + m2.winding != 0 {
+        return None;
+    }
+    if (m1.total_u - m1.winding as f64 * period).abs() > 0.05 * period
+        || (m2.total_u - m2.winding as f64 * period).abs() > 0.05 * period
+    {
+        return None;
+    }
+    let (p_index, n_index) = if m1.winding == 1 {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let cycle_vertices = |cycle: &[usize]| -> Option<BTreeMap<VertexId, Point2<f64>>> {
+        let mut map: BTreeMap<VertexId, Point2<f64>> = BTreeMap::new();
+        for &index in cycle {
+            let (from, to) = ends.get(&index)?;
+            for vertex in [*from, *to] {
+                if map.contains_key(&vertex) {
+                    continue;
+                }
+                let point = body.point(vertex).ok()?;
+                let (u, v) = project_point_to_surface(surface, point)?;
+                map.insert(vertex, Point2::new(u, v));
+            }
+        }
+        Some(map)
+    };
+    let p_vertices = cycle_vertices(cycles.get(p_index)?)?;
+    let n_vertices = cycle_vertices(cycles.get(n_index)?)?;
+    let mut hole_vertices: BTreeSet<VertexId> = BTreeSet::new();
+    let mut hole_spans: Vec<(f64, f64)> = Vec::new();
+    for (index, (cycle, measure)) in cycles.iter().zip(measures).enumerate() {
+        if index == p_index || index == n_index {
+            continue;
+        }
+        if measure.wraps {
+            return None;
+        }
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for sample in &measure.samples {
+            lo = lo.min(sample.x);
+            hi = hi.max(sample.x);
+        }
+        if !(lo.is_finite() && hi.is_finite()) {
+            return None;
+        }
+        if hi - lo >= period - 1.0e-9 * period {
+            return None;
+        }
+        hole_spans.push((lo, hi));
+        for &rec_index in cycle {
+            let (from, to) = ends.get(&rec_index)?;
+            hole_vertices.insert(*from);
+            hole_vertices.insert(*to);
+        }
+    }
+    let eps = 1.0e-9 * period;
+    let clear = |u: f64| -> bool {
+        hole_spans.iter().all(|&(lo, hi)| {
+            let center = 0.5 * (lo + hi);
+            let w = unwrap_u(center, u, period);
+            !(w > lo + eps && w < hi - eps)
+        })
+    };
+    let angle_tol = 1.0e-6f64;
+
+    struct SeamEdge {
+        edge: EdgeId,
+        u: f64,
+        start: VertexId,
+        end: VertexId,
+    }
+    let candidate_edges: BTreeSet<EdgeId> = internal
+        .iter()
+        .chain(member_seams.iter())
+        .copied()
+        .collect();
+    let mut seam_edges: Vec<SeamEdge> = Vec::new();
+    for &edge in &candidate_edges {
+        let Some(global) = edge_uses.get(&edge) else {
+            continue;
+        };
+        if global.len() != 2 {
+            continue;
+        }
+        let Ok(geometry) = body.edge(edge) else {
+            continue;
+        };
+        if geometry.degenerated {
+            continue;
+        }
+        let tolerance = 4.0 * t.linear.max(geometry.tolerance).max(1.0e-9);
+        let Some((u_ref, _)) = edge_iso_u_line(geometry, surface, period, tolerance) else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (body.topo().edge_start(edge), body.topo().edge_end(edge))
+        else {
+            continue;
+        };
+        if start == end {
+            continue;
+        }
+        seam_edges.push(SeamEdge {
+            edge,
+            u: u_ref,
+            start,
+            end,
+        });
+    }
+    seam_edges.sort_by_key(|item| item.edge);
+
+    struct SeamChoice {
+        path: Vec<(EdgeId, VertexId, VertexId)>,
+        p_pos: usize,
+        n_pos: usize,
+        u_start: f64,
+    }
+    let mut tried: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut chosen: Option<SeamChoice> = None;
+    for candidate in &seam_edges {
+        if tried.contains(&candidate.edge) {
+            continue;
+        }
+        let mut group_edges: Vec<&SeamEdge> = Vec::new();
+        for other in &seam_edges {
+            if wrap_abs_diff(other.u, candidate.u, period) <= angle_tol {
+                group_edges.push(other);
+                tried.insert(other.edge);
+            }
+        }
+        let mut adjacency: BTreeMap<VertexId, Vec<(EdgeId, VertexId)>> = BTreeMap::new();
+        for item in &group_edges {
+            adjacency
+                .entry(item.start)
+                .or_default()
+                .push((item.edge, item.end));
+            adjacency
+                .entry(item.end)
+                .or_default()
+                .push((item.edge, item.start));
+        }
+        for list in adjacency.values_mut() {
+            list.sort_by_key(|(edge, _)| *edge);
+        }
+        for (&start_vertex, start_uv) in &p_vertices {
+            if !clear(start_uv.x) {
+                continue;
+            }
+            let Some(p_pos) = cycle_position(&cycles[p_index], ends, start_vertex) else {
+                continue;
+            };
+            if cycle_adjacent_iso_u(body, surface, period, &cycles[p_index], p_pos, records) {
+                continue;
+            }
+            let mut visited: BTreeSet<VertexId> = BTreeSet::new();
+            let mut parent: BTreeMap<VertexId, (VertexId, EdgeId)> = BTreeMap::new();
+            let mut queue: Vec<VertexId> = vec![start_vertex];
+            visited.insert(start_vertex);
+            let mut reach: Option<VertexId> = None;
+            let mut head = 0usize;
+            while head < queue.len() {
+                let at = queue[head];
+                head += 1;
+                if at != start_vertex && n_vertices.contains_key(&at) {
+                    reach = Some(at);
+                    break;
+                }
+                if let Some(neighbors) = adjacency.get(&at) {
+                    for &(edge, next) in neighbors {
+                        if visited.insert(next) {
+                            parent.insert(next, (at, edge));
+                            queue.push(next);
+                        }
+                    }
+                }
+            }
+            let Some(end_vertex) = reach else {
+                continue;
+            };
+            let Some(n_pos) = cycle_position(&cycles[n_index], ends, end_vertex) else {
+                continue;
+            };
+            if cycle_adjacent_iso_u(body, surface, period, &cycles[n_index], n_pos, records) {
+                continue;
+            }
+            let Some(end_uv) = n_vertices.get(&end_vertex) else {
+                continue;
+            };
+            if wrap_abs_diff(end_uv.x, start_uv.x, period) > angle_tol {
+                continue;
+            }
+            let mut path: Vec<(EdgeId, VertexId, VertexId)> = Vec::new();
+            let mut current = end_vertex;
+            let mut path_ok = true;
+            while current != start_vertex {
+                let Some(&(prev, edge)) = parent.get(&current) else {
+                    path_ok = false;
+                    break;
+                };
+                path.push((edge, prev, current));
+                current = prev;
+            }
+            if !path_ok {
+                continue;
+            }
+            path.reverse();
+            if path.is_empty() {
+                continue;
+            }
+            let mut intermediate_ok = true;
+            for &(_, from, to) in &path {
+                for vertex in [from, to] {
+                    if vertex == start_vertex || vertex == end_vertex {
+                        continue;
+                    }
+                    if p_vertices.contains_key(&vertex)
+                        || n_vertices.contains_key(&vertex)
+                        || hole_vertices.contains(&vertex)
+                    {
+                        intermediate_ok = false;
+                        break;
+                    }
+                }
+                if !intermediate_ok {
+                    break;
+                }
+            }
+            if !intermediate_ok {
+                continue;
+            }
+            chosen = Some(SeamChoice {
+                path,
+                p_pos,
+                n_pos,
+                u_start: start_uv.x,
+            });
+            break;
+        }
+        if chosen.is_some() {
+            break;
+        }
+    }
+    let SeamChoice {
+        path,
+        p_pos,
+        n_pos,
+        u_start,
+    } = chosen?;
+    let u_after = u_start + period;
+
+    let mut seam_pcurves: Vec<Pcurve> = Vec::new();
+    let mut path_senses: Vec<Sense> = Vec::with_capacity(path.len());
+    let mut max_deviation = 0.0f64;
+    let mut kept_edges: BTreeSet<EdgeId> = BTreeSet::new();
+    for &(edge, from_vertex, to_vertex) in &path {
+        let geometry = body.edge(edge).ok()?;
+        let (t0, t1) = geometry.range;
+        let p0 = geometry.curve.point(t0).ok()?;
+        let p1 = geometry.curve.point(t1).ok()?;
+        let (_, v0) = project_point_to_surface(surface, p0)?;
+        let (_, v1) = project_point_to_surface(surface, p1)?;
+        let range = (t0, t1);
+        let curve_at = linear_uv_curve(Point2::new(u_start, v0), Point2::new(u_start, v1), range)?;
+        let curve_after =
+            linear_uv_curve(Point2::new(u_after, v0), Point2::new(u_after, v1), range)?;
+        let allowed = t.linear.max(geometry.tolerance);
+        let deviation = pcurve_fit_deviation(&curve_at, geometry, surface, 8);
+        let deviation_after = pcurve_fit_deviation(&curve_after, geometry, surface, 8);
+        if !deviation.is_finite()
+            || deviation > allowed
+            || !deviation_after.is_finite()
+            || deviation_after > allowed
+        {
+            return None;
+        }
+        max_deviation = max_deviation.max(deviation.max(deviation_after));
+        let edge_start = body.topo().edge_start(edge)?;
+        let edge_end = body.topo().edge_end(edge)?;
+        let sense = if edge_start == from_vertex && edge_end == to_vertex {
+            Sense::Forward
+        } else if edge_end == from_vertex && edge_start == to_vertex {
+            Sense::Reversed
+        } else {
+            return None;
+        };
+        seam_pcurves.push(Pcurve {
+            edge,
+            curve: curve_after,
+            range,
+            sense: Some(sense),
+        });
+        seam_pcurves.push(Pcurve {
+            edge,
+            curve: curve_at,
+            range,
+            sense: Some(sense.flipped()),
+        });
+        path_senses.push(sense);
+        kept_edges.insert(edge);
+    }
+
+    let rotate_cycle = |cycle: &[usize], position: usize| -> Vec<EdgeUse> {
+        (0..cycle.len())
+            .map(|offset| {
+                let index = cycle[(position + offset) % cycle.len()];
+                EdgeUse {
+                    edge: records[index].edge,
+                    sense: records[index].sense,
+                }
+            })
+            .collect()
+    };
+    let mut loop_uses = rotate_cycle(&cycles[p_index], p_pos);
+    for (index, &(edge, _, _)) in path.iter().enumerate() {
+        loop_uses.push(EdgeUse {
+            edge,
+            sense: path_senses[index],
+        });
+    }
+    loop_uses.extend(rotate_cycle(&cycles[n_index], n_pos));
+    for (index, &(edge, _, _)) in path.iter().enumerate().rev() {
+        loop_uses.push(EdgeUse {
+            edge,
+            sense: path_senses[index].flipped(),
+        });
+    }
+    let mut loops = vec![Loop { uses: loop_uses }];
+    let mut outer = vec![true];
+    for (index, cycle) in cycles.iter().enumerate() {
+        if index == p_index || index == n_index {
+            continue;
+        }
+        let uses = cycle
+            .iter()
+            .map(|&record| EdgeUse {
+                edge: records[record].edge,
+                sense: records[record].sense,
+            })
+            .collect();
+        loops.push(Loop { uses });
+        outer.push(false);
+    }
+    Some(PeriodicSeamPlan {
+        loops,
+        outer,
+        pcurves: seam_pcurves,
+        kept_edges,
+        max_deviation,
+    })
 }
 
 #[cfg(test)]
@@ -1722,7 +2353,7 @@ mod tests {
     use super::*;
     use nalgebra::{Vector2, Vector3};
     use ocad_brep::Curve3;
-    use ocad_geom::{Circle3, Curve2, Cylinder, Line2, Line3, Plane};
+    use ocad_geom::{Circle3, Cone, Curve2, Cylinder, Line2, Line3, Plane};
     use ocad_math::Tolerances;
 
     fn plane_z0() -> Plane {
@@ -2298,6 +2929,561 @@ mod tests {
         .unwrap();
         assert!(
             (area - 2.0 * std::f64::consts::PI).abs() < 1.0e-9,
+            "area {area}"
+        );
+    }
+
+    fn full_cylinder_halves() -> Body {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let pi = std::f64::consts::PI;
+        let tau = std::f64::consts::TAU;
+        let v00 = body.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let v10 = body.add_vertex(Point3::new(-1.0, 0.0, 0.0));
+        let v01 = body.add_vertex(Point3::new(1.0, 0.0, 2.0));
+        let v11 = body.add_vertex(Point3::new(-1.0, 0.0, 2.0));
+        let bottom_circle = Circle3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let top_circle = Circle3::try_new(
+            Point3::new(0.0, 0.0, 2.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let arc =
+            |body: &mut Body, circle: &Circle3, range: (f64, f64), from: VertexId, to: VertexId| {
+                body.add_edge(from, to, Curve3::Circle(circle.clone()), range, t.linear)
+                    .unwrap()
+            };
+        let bottom_a = arc(&mut body, &bottom_circle, (0.0, pi), v00, v10);
+        let bottom_b = arc(&mut body, &bottom_circle, (pi, tau), v10, v00);
+        let top_a = arc(&mut body, &top_circle, (0.0, pi), v01, v11);
+        let top_b = arc(&mut body, &top_circle, (pi, tau), v11, v01);
+        let gen0 = add_line_edge(
+            &mut body,
+            v00,
+            v01,
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 2.0),
+            &t,
+        );
+        let gen_pi = add_line_edge(
+            &mut body,
+            v10,
+            v11,
+            Point3::new(-1.0, 0.0, 0.0),
+            Point3::new(-1.0, 0.0, 2.0),
+            &t,
+        );
+        let cylinder = Cylinder::try_new(
+            Point3::origin(),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let face_a = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: bottom_a,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: gen_pi,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: top_a,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: gen0,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            Surface::Cylinder(cylinder.clone()),
+            true,
+            t.linear,
+        );
+        let face_b = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: bottom_b,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: gen0,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: top_b,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: gen_pi,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            Surface::Cylinder(cylinder),
+            true,
+            t.linear,
+        );
+        body.add_shell(
+            vec![
+                FaceUse {
+                    face: face_a,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: face_b,
+                    sense: Sense::Forward,
+                },
+            ],
+            t.linear,
+        );
+        body
+    }
+
+    #[test]
+    fn full_cylinder_halves_merge_with_a_reconstructed_seam() {
+        let body = full_cylinder_halves();
+        let options = HealingOptions::new(Tolerances::spike());
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        assert_eq!(repair.body.topo().len_edges(), 3);
+        assert_eq!(repair.body.topo().len_vertices(), 2);
+        let face = FaceId(0);
+        let loops = repair.body.topo().face_loops(face).unwrap();
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].uses.len(), 4);
+        let seam = loops[0]
+            .uses
+            .iter()
+            .find(|use_| matches!(repair.body.edge(use_.edge).unwrap().curve, Curve3::Line(_)))
+            .map(|use_| use_.edge)
+            .unwrap();
+        let seam_uses: Vec<Sense> = loops[0]
+            .uses
+            .iter()
+            .filter(|use_| use_.edge == seam)
+            .map(|use_| use_.sense)
+            .collect();
+        assert_eq!(seam_uses.len(), 2);
+        assert_ne!(seam_uses[0], seam_uses[1]);
+        let branches: Vec<&Pcurve> = repair.body.face_pcurves(face, seam).collect();
+        assert_eq!(branches.len(), 2);
+        assert!(branches.iter().any(|p| p.sense == Some(Sense::Forward)));
+        assert!(branches.iter().any(|p| p.sense == Some(Sense::Reversed)));
+        let tau = std::f64::consts::TAU;
+        let geometry = repair.body.edge(seam).unwrap();
+        let mid = 0.5 * (geometry.range.0 + geometry.range.1);
+        let forward = repair
+            .body
+            .edge_parameter_to_uv_for_use(face, seam, Sense::Forward, mid)
+            .unwrap();
+        let reversed = repair
+            .body
+            .edge_parameter_to_uv_for_use(face, seam, Sense::Reversed, mid)
+            .unwrap();
+        assert!(
+            ((forward.x - reversed.x).abs() - tau).abs() < 1.0e-9,
+            "seam branches {forward:?} {reversed:?}"
+        );
+        assert!((forward.y - 1.0).abs() < 1.0e-9);
+        assert!((reversed.y - 1.0).abs() < 1.0e-9);
+        let surface = &repair.body.face(face).unwrap().surface;
+        for branch in &branches {
+            for step in 0..=4 {
+                let t = branch.range.0 + (branch.range.1 - branch.range.0) * step as f64 / 4.0;
+                let uv = branch.curve.point(t);
+                let on_surface = surface.point(uv.x, uv.y).unwrap();
+                let on_edge = geometry.curve.point(t).unwrap();
+                assert!(
+                    (on_surface - on_edge).norm() < 1.0e-9,
+                    "seam pcurve deviation at {t}: {uv:?}"
+                );
+            }
+        }
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::SameDomainUnified {
+                faces_merged: 1,
+                edges_removed: 1,
+            }
+        )));
+        let area = ocad_topoalgo::face_area(
+            &repair.body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        assert!(
+            (area - 2.0 * std::f64::consts::PI * 2.0).abs() < 1.0e-9,
+            "area {area}"
+        );
+    }
+
+    fn full_cone_halves() -> Body {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let pi = std::f64::consts::PI;
+        let tau = std::f64::consts::TAU;
+        let angle = std::f64::consts::FRAC_PI_4;
+        let v00 = body.add_vertex(Point3::new(1.0, 0.0, 1.0));
+        let v10 = body.add_vertex(Point3::new(-1.0, 0.0, 1.0));
+        let v01 = body.add_vertex(Point3::new(3.0, 0.0, 3.0));
+        let v11 = body.add_vertex(Point3::new(-3.0, 0.0, 3.0));
+        let bottom_circle = Circle3::try_new(
+            Point3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let top_circle = Circle3::try_new(
+            Point3::new(0.0, 0.0, 3.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            3.0,
+        )
+        .unwrap();
+        let arc =
+            |body: &mut Body, circle: &Circle3, range: (f64, f64), from: VertexId, to: VertexId| {
+                body.add_edge(from, to, Curve3::Circle(circle.clone()), range, t.linear)
+                    .unwrap()
+            };
+        let bottom_a = arc(&mut body, &bottom_circle, (0.0, pi), v00, v10);
+        let bottom_b = arc(&mut body, &bottom_circle, (pi, tau), v10, v00);
+        let top_a = arc(&mut body, &top_circle, (0.0, pi), v01, v11);
+        let top_b = arc(&mut body, &top_circle, (pi, tau), v11, v01);
+        let gen0 = add_line_edge(
+            &mut body,
+            v00,
+            v01,
+            Point3::new(1.0, 0.0, 1.0),
+            Point3::new(3.0, 0.0, 3.0),
+            &t,
+        );
+        let gen_pi = add_line_edge(
+            &mut body,
+            v10,
+            v11,
+            Point3::new(-1.0, 0.0, 1.0),
+            Point3::new(-3.0, 0.0, 3.0),
+            &t,
+        );
+        let cone = Cone::try_new(
+            Point3::origin(),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            angle,
+        )
+        .unwrap();
+        let face_a = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: bottom_a,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: gen_pi,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: top_a,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: gen0,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            Surface::Cone(cone.clone()),
+            true,
+            t.linear,
+        );
+        let face_b = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: bottom_b,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: gen0,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: top_b,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: gen_pi,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            Surface::Cone(cone),
+            true,
+            t.linear,
+        );
+        body.add_shell(
+            vec![
+                FaceUse {
+                    face: face_a,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: face_b,
+                    sense: Sense::Forward,
+                },
+            ],
+            t.linear,
+        );
+        body
+    }
+
+    #[test]
+    fn full_cone_halves_merge_with_a_reconstructed_seam() {
+        let body = full_cone_halves();
+        let options = HealingOptions::new(Tolerances::spike());
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        assert_eq!(repair.body.topo().len_edges(), 3);
+        assert_eq!(repair.body.topo().len_vertices(), 2);
+        let face = FaceId(0);
+        let seam = repair
+            .body
+            .topo()
+            .face_loops(face)
+            .unwrap()
+            .iter()
+            .flat_map(|lp| &lp.uses)
+            .map(|use_| use_.edge)
+            .find(|&edge| matches!(repair.body.edge(edge).unwrap().curve, Curve3::Line(_)))
+            .unwrap();
+        let branches: Vec<&Pcurve> = repair.body.face_pcurves(face, seam).collect();
+        assert_eq!(branches.len(), 2);
+        let geometry = repair.body.edge(seam).unwrap();
+        let surface = &repair.body.face(face).unwrap().surface;
+        for branch in &branches {
+            assert!(
+                matches!(branch.curve, Curve2::Spline(_)),
+                "cone seam pcurve stays a linear spline: {:?}",
+                branch.curve
+            );
+            for step in 0..=4 {
+                let t = branch.range.0 + (branch.range.1 - branch.range.0) * step as f64 / 4.0;
+                let uv = branch.curve.point(t);
+                let on_surface = surface.point(uv.x, uv.y).unwrap();
+                let on_edge = geometry.curve.point(t).unwrap();
+                assert!(
+                    (on_surface - on_edge).norm() < 1.0e-9,
+                    "cone seam pcurve deviation at {t}: {uv:?}"
+                );
+            }
+        }
+        let area = ocad_topoalgo::face_area(
+            &repair.body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        let expected = 8.0 * std::f64::consts::PI * 2.0f64.sqrt();
+        assert!((area - expected).abs() < 1.0e-9, "area {area}");
+    }
+
+    fn stacked_full_cylinder_bands() -> Body {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let tau = std::f64::consts::TAU;
+        let v0 = body.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let v1 = body.add_vertex(Point3::new(1.0, 0.0, 1.0));
+        let v2 = body.add_vertex(Point3::new(1.0, 0.0, 2.0));
+        let ring = |z: f64| {
+            Circle3::try_new(
+                Point3::new(0.0, 0.0, z),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                1.0,
+            )
+            .unwrap()
+        };
+        let bottom = body
+            .add_edge(v0, v0, Curve3::Circle(ring(0.0)), (0.0, tau), t.linear)
+            .unwrap();
+        let middle = body
+            .add_edge(v1, v1, Curve3::Circle(ring(1.0)), (0.0, tau), t.linear)
+            .unwrap();
+        let top = body
+            .add_edge(v2, v2, Curve3::Circle(ring(2.0)), (0.0, tau), t.linear)
+            .unwrap();
+        let seam_a = add_line_edge(
+            &mut body,
+            v0,
+            v1,
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 1.0),
+            &t,
+        );
+        let seam_b = add_line_edge(
+            &mut body,
+            v1,
+            v2,
+            Point3::new(1.0, 0.0, 1.0),
+            Point3::new(1.0, 0.0, 2.0),
+            &t,
+        );
+        let cylinder = Cylinder::try_new(
+            Point3::origin(),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let face_a = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: bottom,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: seam_a,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: middle,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: seam_a,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            Surface::Cylinder(cylinder.clone()),
+            true,
+            t.linear,
+        );
+        let face_b = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: middle,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: seam_b,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: top,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: seam_b,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            Surface::Cylinder(cylinder),
+            true,
+            t.linear,
+        );
+        body.add_shell(
+            vec![
+                FaceUse {
+                    face: face_a,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: face_b,
+                    sense: Sense::Forward,
+                },
+            ],
+            t.linear,
+        );
+        body
+    }
+
+    #[test]
+    fn stacked_seamed_cylinder_bands_merge_and_join_their_seams() {
+        let body = stacked_full_cylinder_bands();
+        let options = HealingOptions::new(Tolerances::spike());
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        assert_eq!(repair.body.topo().len_edges(), 4);
+        assert_eq!(repair.body.topo().len_vertices(), 3);
+        let face = FaceId(0);
+        let loops = repair.body.topo().face_loops(face).unwrap();
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].uses.len(), 6);
+        let mut seam_edges: BTreeSet<EdgeId> = BTreeSet::new();
+        for use_ in &loops[0].uses {
+            let geometry = repair.body.edge(use_.edge).unwrap();
+            if matches!(geometry.curve, Curve3::Line(_)) {
+                seam_edges.insert(use_.edge);
+            }
+        }
+        assert_eq!(seam_edges.len(), 2);
+        let tau = std::f64::consts::TAU;
+        for &seam in &seam_edges {
+            assert_eq!(repair.body.face_pcurves(face, seam).count(), 2);
+            let geometry = repair.body.edge(seam).unwrap();
+            let mid = 0.5 * (geometry.range.0 + geometry.range.1);
+            let forward = repair
+                .body
+                .edge_parameter_to_uv_for_use(face, seam, Sense::Forward, mid)
+                .unwrap();
+            let reversed = repair
+                .body
+                .edge_parameter_to_uv_for_use(face, seam, Sense::Reversed, mid)
+                .unwrap();
+            assert!(
+                ((forward.x - reversed.x).abs() - tau).abs() < 1.0e-9,
+                "seam branches {forward:?} {reversed:?}"
+            );
+        }
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::SameDomainUnified {
+                faces_merged: 1,
+                edges_removed: 1,
+            }
+        )));
+        let area = ocad_topoalgo::face_area(
+            &repair.body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        assert!(
+            (area - 4.0 * std::f64::consts::PI).abs() < 1.0e-9,
             "area {area}"
         );
     }
