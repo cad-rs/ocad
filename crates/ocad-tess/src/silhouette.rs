@@ -171,6 +171,7 @@ pub fn silhouette_lines(
     let boundary_params = TessellationParams::new(params.tolerance, 0.5);
     let mut sampling = Sampling::new(body, &boundary_params, cancel)?;
     crate::uncross::refine_shared_samples(body, &mut sampling, cancel)?;
+    crate::drop_unresolved_samples(body, &mut sampling, &boundary_params, cancel)?;
     let face_count = body.topo().len_faces();
     let caches = sampling.uv_cache.split_by_face(face_count);
     let mut out = Vec::new();

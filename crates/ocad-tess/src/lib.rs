@@ -643,7 +643,7 @@ pub fn tessellate_body_cancellable(
         cancel.check()?;
         outputs.push(prepared.tessellate_face(face_index, cancel));
     }
-    prepared.finish(outputs)
+    prepared.finish_cancellable(outputs, cancel)
 }
 
 #[cfg(test)]
@@ -4156,6 +4156,9 @@ mod tests {
         );
         // Two triangles per face before the split, four after.
         assert_eq!(mesh.triangles.len(), 8);
+        // The streaming path runs the same repair before splitting chunks.
+        let chunked = tessellate_body_chunks(&body, &TessellationParams::new(0.1, 0.5), 3).unwrap();
+        assert_eq!(chunked, chunk_mesh(&body, &mesh, 3).unwrap());
     }
 
     #[test]

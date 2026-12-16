@@ -165,7 +165,16 @@ impl<'a> PreparedTessellation<'a> {
     /// The output vector must have one entry per face, in face order.
     pub fn finish(
         self,
+        outputs: Vec<Result<FaceTaskOutput, TessError>>,
+    ) -> Result<BodyMesh, TessError> {
+        self.finish_cancellable(outputs, &CancelToken::never())
+    }
+
+    /// Cancellable form of [`PreparedTessellation::finish`].
+    pub fn finish_cancellable(
+        self,
         mut outputs: Vec<Result<FaceTaskOutput, TessError>>,
+        cancel: &CancelToken,
     ) -> Result<BodyMesh, TessError> {
         let face_count = self.face_caches.len();
         if outputs.len() != face_count {
@@ -185,8 +194,8 @@ impl<'a> PreparedTessellation<'a> {
         // the affected faces again, as the reference does.
         let splits = shared_chord_splits(self.body, self.base_count, &outputs);
         for (face_index, uvs) in splits {
-            outputs[face_index] =
-                self.tessellate_face_forced(face_index, &uvs, &CancelToken::never());
+            cancel.check()?;
+            outputs[face_index] = Ok(self.tessellate_face_forced(face_index, &uvs, cancel)?);
         }
         let PreparedTessellation {
             body,
@@ -195,10 +204,11 @@ impl<'a> PreparedTessellation<'a> {
             ..
         } = self;
         let mut mesh = BodyMesh {
-            edges: sampling.polylines(body, &CancelToken::never())?,
+            edges: sampling.polylines(body, cancel)?,
             ..BodyMesh::default()
         };
         for (face_index, output) in outputs.into_iter().enumerate() {
+            cancel.check()?;
             let face = FaceId(face_index as u32);
             let task = match output {
                 Ok(task) if task.face == face => task,
@@ -273,8 +283,18 @@ impl<'a> PreparedTessellation<'a> {
     /// [`PreparedTessellation::finish`]; `max_triangles` must be positive.
     pub fn finish_chunks(
         self,
+        outputs: Vec<Result<FaceTaskOutput, TessError>>,
+        max_triangles: usize,
+    ) -> Result<ChunkedMesh, TessError> {
+        self.finish_chunks_cancellable(outputs, max_triangles, &CancelToken::never())
+    }
+
+    /// Cancellable form of [`PreparedTessellation::finish_chunks`].
+    pub fn finish_chunks_cancellable(
+        self,
         mut outputs: Vec<Result<FaceTaskOutput, TessError>>,
         max_triangles: usize,
+        cancel: &CancelToken,
     ) -> Result<ChunkedMesh, TessError> {
         if max_triangles == 0 {
             return Err(TessError::InvalidParameter("chunk triangle limit"));
@@ -293,8 +313,8 @@ impl<'a> PreparedTessellation<'a> {
         }
         let splits = shared_chord_splits(self.body, self.base_count, &outputs);
         for (face_index, uvs) in splits {
-            outputs[face_index] =
-                self.tessellate_face_forced(face_index, &uvs, &CancelToken::never());
+            cancel.check()?;
+            outputs[face_index] = Ok(self.tessellate_face_forced(face_index, &uvs, cancel)?);
         }
         let PreparedTessellation {
             body,
@@ -302,11 +322,12 @@ impl<'a> PreparedTessellation<'a> {
             base_count,
             ..
         } = self;
-        let polylines = sampling.polylines(body, &CancelToken::never())?;
+        let polylines = sampling.polylines(body, cancel)?;
         let mut sink = crate::buffers::ChunkSink::new(max_triangles, face_count);
         let mut errors = Vec::new();
         let mut offset = 0usize;
         for (face_index, output) in outputs.into_iter().enumerate() {
+            cancel.check()?;
             let face = FaceId(face_index as u32);
             let task = match output {
                 Ok(task) if task.face == face => task,

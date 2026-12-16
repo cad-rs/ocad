@@ -338,5 +338,5 @@ pub fn tessellate_body_chunks_cancellable(
         cancel.check()?;
         outputs.push(prepared.tessellate_face(face_index, cancel));
     }
-    prepared.finish_chunks(outputs, max_triangles)
+    prepared.finish_chunks_cancellable(outputs, max_triangles, cancel)
 }
