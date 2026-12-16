@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use nalgebra::{Point3, Vector2, Vector3};
-use ocad_brep::{Body, Surface};
+use ocad_brep::{Body, Curve3, Surface};
 use ocad_topo::FaceId;
 
 use crate::cancel::CancelToken;
@@ -296,6 +296,30 @@ fn face_silhouettes(
                     return Ok(curves);
                 }
             }
+            Surface::Extrusion(ext) => match &ext.basis {
+                Curve3::Line(_) => {
+                    return Ok(if planar_extrusion_edge_on(eval, region, view) {
+                        region_boundary_curves(region)
+                    } else {
+                        Vec::new()
+                    });
+                }
+                Curve3::Circle(circle) if circle.normal().dot(&ext.dir).abs() >= 1.0 - 1e-9 => {
+                    return match generators(eval, region, view, cancel)? {
+                        Special::None => Ok(Vec::new()),
+                        Special::Whole => Ok(region_boundary_curves(region)),
+                        Special::Curves(curves) => Ok(curves),
+                    };
+                }
+                _ => {}
+            },
+            Surface::Revolution(rev) if revolution_line_is_quadric(rev) => {
+                return match generators(eval, region, view, cancel)? {
+                    Special::None => Ok(Vec::new()),
+                    Special::Whole => Ok(region_boundary_curves(region)),
+                    Special::Curves(curves) => Ok(curves),
+                };
+            }
             _ => {}
         }
     }
@@ -305,6 +329,55 @@ fn face_silhouettes(
         Traced::Whole => Ok(region_boundary_curves(region)),
         Traced::Curves(curves) => Ok(curves),
     }
+}
+
+/// Whether the view lies in a plane produced by extruding a line: the face
+/// is seen edge-on, so its whole boundary is the silhouette.
+fn planar_extrusion_edge_on(eval: &SurfaceEval<'_>, region: &FaceRegion, view: &View) -> bool {
+    let Some((lo, hi)) = region.bbox() else {
+        return false;
+    };
+    let center = Vector2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y));
+    let point = eval
+        .point(center.x, center.y)
+        .or_else(|_| eval.point(0.0, 0.0));
+    let normal = eval
+        .normal(center.x, center.y)
+        .or_else(|_| eval.normal(0.0, 0.0));
+    let (Ok(point), Ok(normal)) = (point, normal) else {
+        return false;
+    };
+    match view {
+        View::Parallel(d) => normal.dot(d).abs() <= ANGULAR_EPS,
+        View::Perspective(eye) => {
+            let w = point - eye;
+            normal.dot(&w).abs() <= 1e-9 * (1.0 + w.norm())
+        }
+    }
+}
+
+/// Whether a line-profile revolution surface is a cone or cylinder: the
+/// profile line is parallel to the axis or meets it. Their normal is
+/// constant along every generator and their sight dot is sinusoidal in the
+/// revolution angle, which the generator root solver fits exactly.
+fn revolution_line_is_quadric(rev: &ocad_brep::RevolutionSurface) -> bool {
+    let Curve3::Line(line) = &rev.basis else {
+        return false;
+    };
+    let axis = rev.dir;
+    let d = line.derivative();
+    let len = d.norm();
+    if len <= 1e-12 {
+        return false;
+    }
+    let d = d / len;
+    if d.cross(&axis).norm() <= 1e-9 {
+        return true;
+    }
+    let w = line.origin() - rev.origin;
+    let w_perp = w - w.dot(&axis) * axis;
+    let w_away = w_perp - w_perp.dot(&d) * d;
+    w_away.norm() <= 1e-9 * (1.0 + w.norm())
 }
 
 fn region_boundary_curves(region: &FaceRegion) -> Vec<UvCurve> {

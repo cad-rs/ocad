@@ -4248,4 +4248,207 @@ mod tests {
         // as two pieces before the merge; the other stays inside.
         assert_eq!(curves.len(), 2, "curves: {}", curves.len());
     }
+
+    #[test]
+    fn silhouettes_of_revolution_and_extrusion_surfaces_use_their_analytic_paths() {
+        let params = SilhouetteParams::new(0.05, 32);
+        let cancel = CancelToken::new();
+        let view = SilhouetteView::Parallel([1.0, 0.0, 0.0]);
+
+        // A cylinder represented as a line-profile revolution yields the
+        // exact generators rather than a traced contour.
+        let mut b = BodyBuilder::new();
+        let radius = 2.0;
+        let height = 3.0;
+        let v0 = b.add_vertex(Point3::new(radius, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(radius, 0.0, height));
+        let bottom = circle_edge(&mut b, Point3::origin(), radius, v0);
+        let top = circle_edge(&mut b, Point3::new(0.0, 0.0, height), radius, v1);
+        let basis = Curve3::Line(
+            Line3::try_new(Point3::new(radius, 0.0, 0.0), nalgebra::Vector3::z()).unwrap(),
+        );
+        let rev =
+            ocad_brep::RevolutionSurface::try_new(basis, Point3::origin(), nalgebra::Vector3::z())
+                .unwrap();
+        b.add_face(
+            Surface::Revolution(rev),
+            true,
+            vec![
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: bottom,
+                        sense: Sense::Forward,
+                    }],
+                },
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: top,
+                        sense: Sense::Reversed,
+                    }],
+                },
+            ],
+            &tols(),
+        )
+        .unwrap();
+        let body = b.build();
+        let curves = silhouette_lines(&body, &view, &params, &cancel).unwrap();
+        assert_eq!(curves.len(), 2, "generators: {}", curves.len());
+        for curve in &curves {
+            assert_eq!(curve.points.len(), 2);
+            for p in &curve.points {
+                assert!(p[0].abs() < 1e-6, "generator not at x=0: {p:?}");
+                assert!((p[1].abs() - radius).abs() < 1e-6, "not at radius: {p:?}");
+                assert!(
+                    (-1e-6..=height + 1e-6).contains(&p[2]),
+                    "out of range: {p:?}"
+                );
+            }
+        }
+
+        // An extrusion of a circle along its axis is a cylinder too.
+        let mut b = BodyBuilder::new();
+        let v0 = b.add_vertex(Point3::new(radius, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(radius, 0.0, height));
+        let bottom = circle_edge(&mut b, Point3::origin(), radius, v0);
+        let top = circle_edge(&mut b, Point3::new(0.0, 0.0, height), radius, v1);
+        let circle = ocad_geom::Circle3::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            radius,
+        )
+        .unwrap();
+        let ext =
+            ocad_brep::ExtrusionSurface::try_new(Curve3::Circle(circle), nalgebra::Vector3::z())
+                .unwrap();
+        b.add_face(
+            Surface::Extrusion(ext),
+            true,
+            vec![
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: bottom,
+                        sense: Sense::Forward,
+                    }],
+                },
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: top,
+                        sense: Sense::Reversed,
+                    }],
+                },
+            ],
+            &tols(),
+        )
+        .unwrap();
+        let body = b.build();
+        let curves = silhouette_lines(&body, &view, &params, &cancel).unwrap();
+        assert_eq!(curves.len(), 2, "extrusion generators: {}", curves.len());
+        for curve in &curves {
+            for p in &curve.points {
+                assert!(p[0].abs() < 1e-6, "generator not at x=0: {p:?}");
+                assert!((p[1].abs() - radius).abs() < 1e-6, "not at radius: {p:?}");
+            }
+        }
+
+        // A planar extrusion is a plane: edge-on views show its boundary,
+        // face-on views none.
+        let mut b = BodyBuilder::new();
+        let v0 = b.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(2.0, 0.0, 0.0));
+        let v2 = b.add_vertex(Point3::new(2.0, 3.0, 0.0));
+        let v3 = b.add_vertex(Point3::new(0.0, 3.0, 0.0));
+        let add = |b: &mut BodyBuilder,
+                   from: Point3<f64>,
+                   to: Point3<f64>,
+                   a: ocad_topo::VertexId,
+                   c: ocad_topo::VertexId| {
+            let d = (to - from).norm();
+            let dir = (to - from) / d;
+            b.add_edge(
+                Curve3::Line(Line3::try_new(from, dir).unwrap()),
+                (0.0, d),
+                a,
+                c,
+                &tols(),
+            )
+            .unwrap()
+        };
+        let e0 = add(
+            &mut b,
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            v0,
+            v1,
+        );
+        let e1 = add(
+            &mut b,
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(2.0, 3.0, 0.0),
+            v1,
+            v2,
+        );
+        let e2 = add(
+            &mut b,
+            Point3::new(2.0, 3.0, 0.0),
+            Point3::new(0.0, 3.0, 0.0),
+            v2,
+            v3,
+        );
+        let e3 = add(
+            &mut b,
+            Point3::new(0.0, 3.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+            v3,
+            v0,
+        );
+        let basis = Curve3::Line(Line3::try_new(Point3::origin(), nalgebra::Vector3::x()).unwrap());
+        let ext = ocad_brep::ExtrusionSurface::try_new(basis, nalgebra::Vector3::y()).unwrap();
+        b.add_face(
+            Surface::Extrusion(ext),
+            true,
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: e0,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: e1,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: e2,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: e3,
+                        sense: Sense::Forward,
+                    },
+                ],
+            }],
+            &tols(),
+        )
+        .unwrap();
+        let body = b.build();
+        let edge_on = silhouette_lines(&body, &view, &params, &cancel).unwrap();
+        assert!(!edge_on.is_empty(), "edge-on extrusion has no silhouette");
+        for curve in &edge_on {
+            for p in &curve.points {
+                assert!(p[2].abs() < 1e-9, "boundary off the plane: {p:?}");
+            }
+        }
+        let face_on = silhouette_lines(
+            &body,
+            &SilhouetteView::Parallel([0.0, 0.0, 1.0]),
+            &params,
+            &cancel,
+        )
+        .unwrap();
+        assert!(
+            face_on.is_empty(),
+            "face-on extrusion has {}",
+            face_on.len()
+        );
+    }
 }
