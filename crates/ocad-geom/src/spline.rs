@@ -347,6 +347,76 @@ impl BSplineCurve {
         self.insert_knots_pairs(&[(u, target_mult)])
     }
 
+    /// The exact piece of this clamped curve between `u1` and `u2`
+    /// (`u1 < u2`), clamped at both ends with the same degree and control
+    /// weights (the reference's segment constructor: insert each interior
+    /// end to multiplicity `degree`, then keep the pole block between the
+    /// two end control points and re-clamp the piece).
+    pub fn segment(&self, u1: f64, u2: f64) -> Result<Self, GeomError> {
+        let (dom0, dom1) = self.domain();
+        let span = dom1 - dom0;
+        if !u1.is_finite() || !u2.is_finite() || u1 >= u2 {
+            return Err(GeomError::DegenerateDomain);
+        }
+        let snap = 1.0e-9 * span;
+        if u1 < dom0 - snap || u2 > dom1 + snap {
+            return Err(GeomError::OutOfDomain);
+        }
+        let snap_to_knot = |t: f64| -> f64 {
+            let mut best = t;
+            let mut best_d = snap;
+            for &k in &self.knots {
+                let d = (k - t).abs();
+                if d <= best_d && k >= dom0 && k <= dom1 {
+                    best_d = d;
+                    best = k;
+                }
+            }
+            best
+        };
+        let (a, b) = (
+            snap_to_knot(u1).clamp(dom0, dom1),
+            snap_to_knot(u2).clamp(dom0, dom1),
+        );
+        if a >= b {
+            return Err(GeomError::DegenerateDomain);
+        }
+        let p = self.degree;
+        let mut refined = self.clone();
+        let pairs: Vec<(f64, i32)> = [a, b]
+            .iter()
+            .filter(|&&t| t > dom0 + snap && t < dom1 - snap)
+            .map(|&t| (t, p as i32))
+            .collect();
+        if !pairs.is_empty() {
+            refined.insert_knots_pairs(&pairs)?;
+        }
+        let knots = refined.knots();
+        let count = |t: f64| knots.iter().filter(|&&k| k == t).count();
+        let first_a = knots
+            .iter()
+            .position(|&k| k == a)
+            .ok_or(GeomError::InvalidKnots)?;
+        let first_b = knots
+            .iter()
+            .position(|&k| k == b)
+            .ok_or(GeomError::InvalidKnots)?;
+        let from = first_a + count(a) - 1 - p;
+        let to = first_b - 1;
+        if from > to || to >= refined.controls.len() {
+            return Err(GeomError::CountsMismatch);
+        }
+        let controls = refined.controls[from..=to].to_vec();
+        let mut new_knots = Vec::with_capacity(controls.len() + p + 1);
+        new_knots.extend(std::iter::repeat_n(a, p + 1));
+        new_knots.extend(knots.iter().copied().filter(|&k| k > a && k < b));
+        new_knots.extend(std::iter::repeat_n(b, p + 1));
+        if new_knots.len() != controls.len() + p + 1 {
+            return Err(GeomError::CountsMismatch);
+        }
+        Self::try_new(p, new_knots, controls)
+    }
+
     /// The reference's knot removal: reduce the multiplicity of the
     /// compact knot `index` (1-based) to `mult`, rejecting when the
     /// anti-Boor deviation exceeds `tol`. Returns true when the carrier is
@@ -2244,5 +2314,31 @@ mod tests {
         let open = crate::convert_surface::plane_to_bspline(&plane, 0.0, 1.0, 0.0, 1.0).unwrap();
         assert_eq!(open.u_period(), None);
         assert_eq!(open.v_period(), None);
+    }
+
+    #[test]
+    fn segment_pieces_match_the_rational_curve_and_keep_weights() {
+        let curve = rational_three_segment();
+        for (a, b) in [(0.5, 3.5), (1.0, 4.0), (0.3, 1.7), (0.0, 4.0)] {
+            let piece = curve.segment(a, b).unwrap();
+            assert_eq!(piece.degree(), curve.degree());
+            assert_eq!(piece.domain(), (a, b));
+            for k in 0..=24 {
+                let t = a + (b - a) * k as f64 / 24.0;
+                let p = curve.point(t).unwrap();
+                let q = piece.point(t).unwrap();
+                assert!(
+                    (p - q).norm() < 1e-12,
+                    "segment ({a},{b}) at {t}: {p:?} vs {q:?}"
+                );
+            }
+            let lo = piece.point(a).unwrap();
+            let hi = piece.point(b).unwrap();
+            assert!((lo - curve.point(a).unwrap()).norm() < 1e-13);
+            assert!((hi - curve.point(b).unwrap()).norm() < 1e-13);
+        }
+        assert!(curve.segment(2.0, 2.0).is_err());
+        assert!(curve.segment(3.0, 1.0).is_err());
+        assert!(curve.segment(-1.0, 2.0).is_err());
     }
 }

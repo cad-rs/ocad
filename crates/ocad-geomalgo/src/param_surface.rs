@@ -455,6 +455,119 @@ fn implicit_seam_cuts(imp: &AnalyticSurface, line: &[Point3<f64>]) -> Vec<usize>
     cuts
 }
 
+/// The implicit carrier's parameterization singular points (the sphere
+/// poles and the cone apex — the reference's singular-pole special points).
+fn implicit_singular_points(imp: &AnalyticSurface) -> Vec<Point3<f64>> {
+    match imp {
+        AnalyticSurface::Sphere(s) => vec![
+            s.center() + s.z_dir() * s.radius(),
+            s.center() - s.z_dir() * s.radius(),
+        ],
+        AnalyticSurface::Cone(c) => vec![c.apex()],
+        _ => Vec::new(),
+    }
+}
+
+fn section_curve_point(curve: &SectionCurve, t: f64) -> Option<Point3<f64>> {
+    match curve {
+        SectionCurve::Line(l) => Some(l.point(t)),
+        SectionCurve::Circle(c) => Some(c.point(t)),
+        SectionCurve::Ellipse(e) => Some(e.point(t)),
+        SectionCurve::Parabola(p) => Some(p.point(t)),
+        SectionCurve::Hyperbola(h) => Some(h.point(t)),
+        SectionCurve::Spline(s) => s.point(t).ok(),
+    }
+}
+
+/// Splits a section curve at any of `points` lying on it (a singular point
+/// of the other carrier decomposes the line there, the reference's
+/// special-point split). Only clamped splines are split exactly, through
+/// the curve's segment constructor; other curve kinds are kept whole.
+fn split_curve_at_singular_points(
+    curve: SectionCurve,
+    points: &[Point3<f64>],
+    tol: f64,
+) -> Vec<SectionCurve> {
+    if points.is_empty() {
+        return vec![curve];
+    }
+    let SectionCurve::Spline(bspline) = &curve else {
+        return vec![curve];
+    };
+    let (lo, hi) = bspline.domain();
+    let span = hi - lo;
+    if !(span.is_finite() && span > 0.0) {
+        return vec![curve];
+    }
+    const SAMPLES: usize = 512;
+    let step = span / SAMPLES as f64;
+    let d2 = |t: f64, pole: Point3<f64>| -> f64 {
+        section_curve_point(&curve, t).map_or(f64::INFINITY, |p| (p - pole).norm_squared())
+    };
+    let mut cuts: Vec<f64> = Vec::new();
+    for &pole in points {
+        let mut idx = 0usize;
+        let mut best = f64::INFINITY;
+        for k in 0..=SAMPLES {
+            let v = d2(lo + step * k as f64, pole);
+            if v < best {
+                best = v;
+                idx = k;
+            }
+        }
+        if best > tol * tol {
+            continue;
+        }
+        let mut a = lo + step * (idx.saturating_sub(1)) as f64;
+        let mut b = lo + step * (idx + 1).min(SAMPLES) as f64;
+        // Golden-section minimum of the squared distance in the bracket.
+        let phi = 0.5 * (5.0f64.sqrt() - 1.0);
+        let (mut c, mut d) = (b - phi * (b - a), a + phi * (b - a));
+        let (mut fc, mut fd) = (d2(c, pole), d2(d, pole));
+        for _ in 0..96 {
+            if b - a <= 1.0e-14 * span.max(1.0) {
+                break;
+            }
+            if fc < fd {
+                b = d;
+                d = c;
+                fd = fc;
+                c = b - phi * (b - a);
+                fc = d2(c, pole);
+            } else {
+                a = c;
+                c = d;
+                fc = fd;
+                d = a + phi * (b - a);
+                fd = d2(d, pole);
+            }
+        }
+        let t = 0.5 * (a + b);
+        let margin = 1.0e-6 * span;
+        if d2(t, pole) <= tol * tol && t > lo + margin && t < hi - margin {
+            cuts.push(t);
+        }
+    }
+    if cuts.is_empty() {
+        return vec![curve];
+    }
+    cuts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    cuts.dedup_by(|x, y| (*x - *y).abs() <= 1.0e-9 * span);
+    let mut bounds = vec![lo];
+    bounds.extend(cuts);
+    bounds.push(hi);
+    let mut out = Vec::new();
+    for pair in bounds.windows(2) {
+        if pair[1] - pair[0] <= 1.0e-12 * span {
+            continue;
+        }
+        if let Ok(piece) = bspline.segment(pair[0], pair[1]) {
+            out.push(SectionCurve::Spline(piece));
+        }
+    }
+    if out.is_empty() { vec![curve] } else { out }
+}
+
 /// One window border that lies on the implicit surface (a tangent
 /// intersection along a face border): its carrier parameter axis, the fixed
 /// value, and the span along the other parameter.
@@ -612,7 +725,15 @@ pub fn march_imp_param(
     // level set exactly, while a near-tangential band (the implicit value
     // small but not crossing) only reaches its valley floor and fails.
     let tol_seed = tol_point * 1.0e-3;
-    let (boundary_curves, coincident_borders) = coincident_border_curves(&view, ps, tol_seed);
+    let (mut boundary_curves, coincident_borders) = coincident_border_curves(&view, ps, tol_seed);
+    let singular = implicit_singular_points(imp);
+    if !singular.is_empty() {
+        let tol_pole = tol_seed.max(1.0e-9);
+        boundary_curves = boundary_curves
+            .into_iter()
+            .flat_map(|curve| split_curve_at_singular_points(curve, &singular, tol_pole))
+            .collect();
+    }
     let nat = ps.window();
     let near_coincident_border = |seed: [f64; 2]| -> bool {
         coincident_borders.iter().any(|b| {

@@ -344,8 +344,9 @@ fn swept_port(
         |nat: (f64, f64), trim: Option<(f64, f64)>, period: Option<f64>| -> (f64, f64) {
             match trim {
                 Some((lo, hi)) if lo.is_finite() && hi.is_finite() => match period {
-                    Some(p) if hi - lo < p - 1.0e-9 * p => (lo, hi),
-                    _ => (nat.0.max(lo), nat.1.min(hi)),
+                    Some(p) if hi - lo >= p - 1.0e-9 * p => nat,
+                    Some(_) => (lo, hi),
+                    None => (nat.0.max(lo), nat.1.min(hi)),
                 },
                 _ => nat,
             }
@@ -1020,25 +1021,19 @@ fn open_range_in_box(
     ((lo - pad).max(-1.0e6), (hi + pad).min(1.0e6))
 }
 
-/// The parameter values along the curve where each carrier-window
-/// boundary is crossed: dense samples unwrap the periodic axis copies and
-/// bisect the scalar boundary functions, so narrow admitted arcs between
-/// close crossings are not skipped by predicate-only sampling.
-fn collect_boundary_cuts(
+/// The parameter values along the curve where one coordinate crosses a
+/// periodic copy of `base`: dense samples unwind the periodic axis copies
+/// and bisect the scalar boundary function.
+fn collect_boundary_value_cuts(
     samples: &[f64],
     values: &[f64],
     axis: usize,
     surface: &Surface,
-    window: (f64, f64, f64, f64),
+    base: f64,
     curve: &ocad_geomalgo::SectionCurve,
     cuts: &mut Vec<f64>,
 ) {
-    let (wlo, whi) = if axis == 0 {
-        (window.0, window.1)
-    } else {
-        (window.2, window.3)
-    };
-    if !wlo.is_finite() || !whi.is_finite() || samples.len() != values.len() || samples.len() < 2 {
+    if !base.is_finite() || samples.len() != values.len() || samples.len() < 2 {
         return;
     }
     let period = if axis == 0 {
@@ -1046,11 +1041,6 @@ fn collect_boundary_cuts(
     } else {
         v_period_of(surface)
     };
-    if let Some(p) = period {
-        if whi - wlo >= p - 1.0e-9 * p {
-            return;
-        }
-    }
     let mut vals = values.to_vec();
     if let Some(p) = period {
         for k in 1..vals.len() {
@@ -1068,20 +1058,18 @@ fn collect_boundary_cuts(
             (lo.min(v), hi.max(v))
         });
     let mut bounds: Vec<f64> = Vec::new();
-    for base in [wlo, whi] {
-        match period {
-            Some(p) => {
-                let m0 = ((min_v - base) / p).floor() as i64 - 1;
-                let m1 = ((max_v - base) / p).ceil() as i64 + 1;
-                for m in m0..=m1 {
-                    let b = base + m as f64 * p;
-                    if b >= min_v - p && b <= max_v + p {
-                        bounds.push(b);
-                    }
+    match period {
+        Some(p) => {
+            let m0 = ((min_v - base) / p).floor() as i64 - 1;
+            let m1 = ((max_v - base) / p).ceil() as i64 + 1;
+            for m in m0..=m1 {
+                let b = base + m as f64 * p;
+                if b >= min_v - p && b <= max_v + p {
+                    bounds.push(b);
                 }
             }
-            None => bounds.push(base),
         }
+        None => bounds.push(base),
     }
     for bound in bounds {
         for k in 0..(vals.len() - 1) {
@@ -1113,6 +1101,111 @@ fn collect_boundary_cuts(
     }
 }
 
+/// The parameter values along the curve where each carrier-window
+/// boundary is crossed: dense samples unwrap the periodic axis copies and
+/// bisect the scalar boundary functions, so narrow admitted arcs between
+/// close crossings are not skipped by predicate-only sampling.
+fn collect_boundary_cuts(
+    samples: &[f64],
+    values: &[f64],
+    axis: usize,
+    surface: &Surface,
+    window: (f64, f64, f64, f64),
+    curve: &ocad_geomalgo::SectionCurve,
+    cuts: &mut Vec<f64>,
+) {
+    let (wlo, whi) = if axis == 0 {
+        (window.0, window.1)
+    } else {
+        (window.2, window.3)
+    };
+    if !wlo.is_finite() || !whi.is_finite() || samples.len() != values.len() || samples.len() < 2 {
+        return;
+    }
+    let period = if axis == 0 {
+        u_period_of(surface)
+    } else {
+        v_period_of(surface)
+    };
+    if let Some(p) = period {
+        if whi - wlo >= p - 1.0e-9 * p {
+            return;
+        }
+    }
+    collect_boundary_value_cuts(samples, values, axis, surface, wlo, curve, cuts);
+    if whi != wlo {
+        collect_boundary_value_cuts(samples, values, axis, surface, whi, curve, cuts);
+    }
+}
+
+/// The analytic carrier's parameterization singular points (sphere poles,
+/// cone apex) — the reference's singular-pole special points.
+fn analytic_singular_points(surface: &Surface) -> Vec<nalgebra::Point3<f64>> {
+    match surface {
+        Surface::Sphere(s) => vec![
+            s.center() + s.z_dir() * s.radius(),
+            s.center() - s.z_dir() * s.radius(),
+        ],
+        Surface::Cone(c) => vec![c.apex()],
+        _ => Vec::new(),
+    }
+}
+
+/// The parameter on a periodic section curve closest to `target` when the
+/// point lies on the curve within `tol`.
+fn periodic_curve_parameter_near(
+    curve: &ocad_geomalgo::SectionCurve,
+    target: nalgebra::Point3<f64>,
+    tol: f64,
+) -> Option<f64> {
+    use std::f64::consts::TAU;
+    const SAMPLES: usize = 512;
+    let step = TAU / SAMPLES as f64;
+    let d2 =
+        |t: f64| section_point(curve, t).map_or(f64::INFINITY, |p| (p - target).norm_squared());
+    let mut best_k = 0usize;
+    let mut best = f64::INFINITY;
+    for k in 0..=SAMPLES {
+        let v = d2(step * k as f64);
+        if v < best {
+            best = v;
+            best_k = k;
+        }
+    }
+    if best > tol * tol {
+        return None;
+    }
+    let mut a = step * best_k.saturating_sub(1) as f64;
+    let mut b = step * (best_k + 1).min(SAMPLES) as f64;
+    let phi = 0.5 * (5.0f64.sqrt() - 1.0);
+    let (mut c, mut d) = (b - phi * (b - a), a + phi * (b - a));
+    let (mut fc, mut fd) = (d2(c), d2(d));
+    for _ in 0..96 {
+        if b - a <= 1.0e-14 {
+            break;
+        }
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - phi * (b - a);
+            fc = d2(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + phi * (b - a);
+            fd = d2(d);
+        }
+    }
+    let t = 0.5 * (a + b);
+    if d2(t) <= tol * tol {
+        Some(if t >= TAU - 1.0e-12 { 0.0 } else { t })
+    } else {
+        None
+    }
+}
+
 /// The admitted parameter runs of a periodic analytic section curve in one
 /// base period `[0, TAU]`.
 fn periodic_admitted_intervals(
@@ -1127,6 +1220,17 @@ fn periodic_admitted_intervals(
     const SCAN: usize = 2048;
     let samples: Vec<f64> = (0..=SCAN).map(|k| TAU * k as f64 / SCAN as f64).collect();
     let mut cuts = vec![0.0, TAU];
+    let mut seg_cuts: Vec<f64> = Vec::new();
+    let singular_targets: Vec<nalgebra::Point3<f64>> = [a, b]
+        .iter()
+        .flat_map(|carrier| analytic_singular_points(&carrier.surface))
+        .collect();
+    for target in singular_targets {
+        let tol = 1.0e-8 * (1.0 + target.coords.norm());
+        if let Some(t) = periodic_curve_parameter_near(curve, target, tol) {
+            seg_cuts.push(t);
+        }
+    }
     for (carrier, window) in [(a, window_a), (b, window_b)] {
         let mut u_vals = Vec::with_capacity(samples.len());
         let mut v_vals = Vec::with_capacity(samples.len());
@@ -1164,6 +1268,65 @@ fn periodic_admitted_intervals(
             curve,
             &mut cuts,
         );
+        let (u_period, v_period) = (u_period_of(&carrier.surface), v_period_of(&carrier.surface));
+        let wrap_distance = |x: f64, b: f64, period: Option<f64>| -> f64 {
+            match period {
+                Some(p) => (x - b - ((x - b) / p).round() * p).abs(),
+                None => (x - b).abs(),
+            }
+        };
+        let on_border = |vals: &[f64], range: (f64, f64), period: Option<f64>| -> bool {
+            if !range.0.is_finite() || !range.1.is_finite() || vals.is_empty() {
+                return false;
+            }
+            let eps = 1.0e-7;
+            let near_lo = vals
+                .iter()
+                .all(|&x| wrap_distance(x, range.0, period) <= eps * (1.0 + range.0.abs()));
+            let near_hi = vals
+                .iter()
+                .all(|&x| wrap_distance(x, range.1, period) <= eps * (1.0 + range.1.abs()));
+            near_lo || near_hi
+        };
+        let full_period = |range: (f64, f64), period: Option<f64>| -> bool {
+            match period {
+                Some(p) => {
+                    range.0.is_finite()
+                        && range.1.is_finite()
+                        && range.1 - range.0 >= p - 1.0e-9 * p
+                }
+                None => false,
+            }
+        };
+        // A curve running along a window border with the other axis
+        // spanning a full period is split at the boundary edge's seam
+        // vertex (the reference's boundary-edge split).
+        if on_border(&u_vals, (window.0, window.1), u_period)
+            && full_period((window.2, window.3), v_period)
+        {
+            collect_boundary_value_cuts(
+                &samples,
+                &v_vals,
+                1,
+                &carrier.surface,
+                window.2,
+                curve,
+                &mut seg_cuts,
+            );
+        }
+        if on_border(&v_vals, (window.2, window.3), v_period)
+            && full_period((window.0, window.1), u_period)
+        {
+            collect_boundary_value_cuts(
+                &samples,
+                &u_vals,
+                0,
+                &carrier.surface,
+                window.0,
+                curve,
+                &mut seg_cuts,
+            );
+        }
     }
     cuts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
     let mut uniq: Vec<f64> = Vec::new();
@@ -1216,6 +1379,41 @@ fn periodic_admitted_intervals(
             }
             intervals = split;
         }
+    }
+    if !seg_cuts.is_empty() {
+        seg_cuts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        seg_cuts.dedup_by(|x, y| (*x - *y).abs() <= 1.0e-10);
+        let mut split: Vec<(f64, f64)> = Vec::new();
+        for (t0, t1) in intervals {
+            let mut pts = vec![t0];
+            for &c in &seg_cuts {
+                if c > t0 + 1.0e-10 && c < t1 - 1.0e-10 {
+                    pts.push(c);
+                }
+            }
+            pts.push(t1);
+            pts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            for pair in pts.windows(2) {
+                if pair[1] - pair[0] > 1.0e-13 {
+                    split.push((pair[0], pair[1]));
+                }
+            }
+        }
+        let cut_at_seam = seg_cuts
+            .iter()
+            .any(|&c| c <= 1.0e-10 || (TAU - c).abs() <= 1.0e-10);
+        if !cut_at_seam && split.len() >= 2 {
+            let first = split[0];
+            let last = split[split.len() - 1];
+            if first.0 <= 1.0e-10 && (last.1 - TAU).abs() <= 1.0e-10 {
+                let merged = (last.0, TAU + first.1);
+                let mut out = Vec::with_capacity(split.len() - 1);
+                out.push(merged);
+                out.extend(split[1..split.len() - 1].iter().copied());
+                split = out;
+            }
+        }
+        intervals = split;
     }
     intervals
 }

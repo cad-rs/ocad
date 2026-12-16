@@ -827,11 +827,8 @@ impl crate::param_surface::ParamSurface for AnalyticPort<'_> {
     }
 
     fn window(&self) -> ((f64, f64), (f64, f64)) {
-        if let Some(win) = self.win {
-            return win;
-        }
         const TAU: f64 = std::f64::consts::TAU;
-        match self.surface {
+        let natural = match self.surface {
             AnalyticSurface::Plane(_) => (
                 (f64::NEG_INFINITY, f64::INFINITY),
                 (f64::NEG_INFINITY, f64::INFINITY),
@@ -844,7 +841,37 @@ impl crate::param_surface::ParamSurface for AnalyticPort<'_> {
                 (-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2),
             ),
             AnalyticSurface::Torus(_) => ((0.0, TAU), (0.0, TAU)),
-        }
+        };
+        let Some(win) = self.win else {
+            return natural;
+        };
+        let period_u = match self.surface {
+            AnalyticSurface::Plane(_) => None,
+            _ => Some(TAU),
+        };
+        let period_v = match self.surface {
+            AnalyticSurface::Torus(_) => Some(TAU),
+            _ => None,
+        };
+        let canonical = |range: (f64, f64), nat: (f64, f64), period: Option<f64>| match period {
+            Some(p)
+                if range.0.is_finite()
+                    && range.1.is_finite()
+                    && range.1 - range.0 >= p - 1.0e-9 * p =>
+            {
+                if nat.0.is_finite() && nat.1.is_finite() && (nat.1 - nat.0 - p).abs() <= 1.0e-9 * p
+                {
+                    nat
+                } else {
+                    (0.0, p)
+                }
+            }
+            _ => range,
+        };
+        (
+            canonical(win.0, natural.0, period_u),
+            canonical(win.1, natural.1, period_v),
+        )
     }
 
     fn u_period(&self) -> Option<f64> {

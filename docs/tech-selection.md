@@ -5321,3 +5321,97 @@ pin_intss_tolerance 27 行通过。geometry 语料 232/0/0, bool 12/12, 哨兵�
   `-D warnings -A missing_docs` 通过; 改动文件 `rustfmt --edition 2024`.
 - 探针工件: temp/i38/scripts/* 与 temp/i38/data/sweep_I38{a,b,c}.log,
   geometry_I38.log (本地不入库).
+
+## 71. intss 续片 I39: 奇异点/缝顶点拆弧与曲线精确分段 (2026-12-16, intss 延续片 I39)
+
+**本片定位**: handoff-aa 余量 "参考极点/缝拆弧口径" 落地: bug26684_1/_2
+的曲线分段对齐参考 (3 弧 / 2 半圆), pin 的参考曲线数从 None 收紧为
+Some(3)/Some(2); intss 全扫仍 **90 passed, 29 failed, 92 skipped**
+(temp/i39/data/sweep_I39a.log), 失败集与 sliceH1/I37c/I38c 逐案一致.
+geometry 232/0/0, bool 12/12, 哨兵全绿.
+
+### 71.1 参考形状 (规则 6 溯源)
+
+- **B 样条精确分段**:
+  - OCCT `Geom_BSplineCurve::Segment` (Geom_BSplineCurve.cxx L527-711):
+    把区间两端在内部时插入到重数 `Degree`, 保留两端控制点之间的极块,
+    再把新首尾重数置为 `Degree+1` 夹紧.
+  - springrep `src/geom/bspline.rs` `BSpline::segment` L902-940:
+    同样的两阶段 (插入到 `p` 重 / 取极块 / 重写夹紧节点), 并记录端点
+    贴合已有节点的容差规则.
+- **奇异点与边界拆弧**:
+  - OCCT `IntPatch_ImpPrmIntersection.cxx` L3064 `DetectOfBoundaryAchievement`
+    与 L3283-3310 (点名 bug26684_2): WLine 沿面边界运行时在边界到达点/ seam
+    顶点分解; `IntPatch_SpecialPoints::AddSingularPole` 把球极点/锥顶作为
+    特殊点拆分行; 参考的 `BRepTools::UVBounds` 取面 pcurve 实际范围
+    (TuyoPipe torus 面 v=[π,3π], 非规范 [0,2π]).
+  - 规则 6 旁证: brepkit `analytic_intersection.rs` / cadrs `ssi_numeric.rs`
+    (见 §70.2) 的精确 iso/圆表示与边界种子; 本次分段布局按 OCCT Segment +
+    IntPatch 特殊点形状实现, 分歧仅在拆弧处保留我方整段有理 iso 曲线
+    (再按特殊点精确 segment).
+- **面窗口周期相位**: OCCT `BRepTools::UVBounds` 返回 wire pcurve 参数范围;
+  `TopoDS_Face` 的周期轴窗口不总是自然域 [0,2π].
+
+### 71.2 落地
+
+- **crates/ocad-geom/src/spline.rs**:
+  - `BSplineCurve::segment(u1, u2)`: 校验域与 `u1<u2`, 端点贴合已有节点
+    (容差 `1e-9*span`), 内部端以 `insert_knots_pairs` 插到重数 `degree`,
+    按 `first_a + count(a) - 1 - degree .. first_b - 1` 截取有理极块
+    (权重原样保留), 重建两端 `degree+1` 夹紧节点. 单测
+    `segment_pieces_match_the_rational_curve_and_keep_weights` (ocad-geom
+    75 -> 76).
+- **crates/ocad-geomalgo/src/param_surface.rs**:
+  - `implicit_singular_points` (sphere 两极、cone apex) 与
+    `split_curve_at_singular_points` (512 采样 + 黄金分割求最近参数 + 精确
+    `BSplineCurve::segment`); `march_imp_param` 对 `coincident_border_curves`
+    产出的边界曲线按隐式奇异点拆分.
+  - 效果 bug26684_2: 1 闭合 iso 曲线 -> 2 条半圆, 长
+    62.831853071795422 / 62.831853071796026 (参考 62.8318530717959 /
+    62.8318530717955), 容差 2.2169e-13 (参考 4.578e-13).
+- **crates/ocad-draw/src/boptest.rs**:
+  - `face_uv_window` 的满周期周期轴保留 wire 相位并平移到自然域内的一个
+    规范周期拷贝 (TuyoPipe torus 窗口 v=[π,3π], 样条管面 [-2π,0] 规范为
+    [~0,2π]), 与参考 UVBounds 的 pcurve 相位一致; 拆分后由
+    `swept_port::clip_axis` 将满周期 trim 吸附回自然域.
+- **crates/ocad-draw/src/intersect.rs**:
+  - `collect_boundary_cuts` 抽为 `collect_boundary_value_cuts`; 新增
+    `analytic_singular_points` + `periodic_curve_parameter_near`; 在
+    `periodic_admitted_intervals` 中:
+    - 将两解析载体的奇异点 (sphere poles/cone apex) 落到周期曲线参数成为
+      分段切点;
+    - 曲线沿窗口某轴边界且另一轴窗口覆盖满周期时, 在另一轴窗口起点的
+      边界边 seam 顶点切分 (参考边界到达/边端点拆弧);
+    - 已允许区间在分段切点处拆分, 并在参数 seam 不是切点时合并环绕首尾
+      为一段 (避免把周期参数 0/2π 当切点拆开).
+  - 效果 bug26684_1: 1 整圆 -> 3 弧, 长 62.831853071795862 /
+    31.415926535897924 / 31.415926535897931 (参考 62.831853 / 31.415927 /
+    31.415927), 切点 = (0,20,0) torus face v=π seam + 球两极 (0,0,±20),
+    容差 3.6948e-14.
+- **回归与修复**: 首轮 I39 改动后 pin 报 bug29807_i1001 曲线数 2->1.
+  原因: `face_uv_window` 保留相位后 cone 面窗口为 [π,3π], 而
+  `AnalyticPort::window()` 原样返回该窗口给种子网格 (`mesh_window`),
+  与 `window_near` 规范化的自然窗口 (0,2π) 不一致, 网格种子落在行走窗口
+  外丢一支. 修 `AnalyticPort::window()` 对满周期周期轴同样规范化到自然
+  域 (与 `swept_port` 一致), i1001 恢复 2 曲线; 全扫失败集与基线一致.
+- **pin 收紧**: `pin_intss_tolerance.rs` bug26684_1 reference_count None
+  -> Some(3), bug26684_2 None -> Some(2); 余下 None 仅 bug26509_1/_6.
+
+### 71.3 余量
+
+- bug26509_1/_6 计数 (参考整环+微弧/单整环 vs 我方参数缝 2 段, 总长一致):
+  维持 §69.4 记录; 涉及 bopcurves face-face 与 `intersect` 未裁剪面的
+  缝拆口径差异, 需单独调研再动.
+- 镜像 2 案 (bug29972_3/bug567_1) 维持 §58/§59 不追; bug29994 过冲不动.
+- 27 容差红案仍为 checkreal 噪声红, 语料门与 pin 未放宽.
+- 插值样条自身弧长与参考表示差 (i2005 ~3e-4) 仍留 `polyline_to_spline`.
+
+### 71.4 验证
+
+- intss 全扫 **90/29/92** (command=5,data=87,viewer=0), 失败集与
+  sliceH1/I37c/I38c 逐案一致 (temp/i39/data/sweep_I39a.log); pin_intss_tolerance
+  通过 (含收紧后的 bug26684_1=3 / bug26684_2=2 计数断言).
+- geometry 语料 232/0/0; bool 12/12; 哨兵 bug271/bug567_2/bug32701 全绿.
+- 单测: ocad-geom 76 (75+1 segment), ocad-geomalgo 87, ocad-draw lib 138.
+- clippy ocad-geom/ocad-geomalgo/ocad-draw all-targets `-D warnings
+  -A missing_docs` 通过; 改动文件 rustfmt --edition 2024.
