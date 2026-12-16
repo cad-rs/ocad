@@ -4184,4 +4184,68 @@ mod tests {
         let expected = chunk_mesh(&body, &mesh, 8).unwrap();
         assert_eq!(tessellate_body_chunks(&body, &params, 8).unwrap(), expected);
     }
+
+    #[test]
+    fn silhouette_pieces_split_by_a_periodic_seam_merge_back_into_one_curve() {
+        let mut b = BodyBuilder::new();
+        let v0 = b.add_vertex(Point3::new(25.0, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(15.0, 0.0, 0.0));
+        let outer = circle_edge(&mut b, Point3::origin(), 25.0, v0);
+        let inner = circle_edge(&mut b, Point3::origin(), 15.0, v1);
+        let torus = ocad_geom::Torus::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            nalgebra::Vector3::z(),
+            20.0,
+            5.0,
+        )
+        .unwrap();
+        b.add_face(
+            Surface::Torus(torus),
+            true,
+            vec![
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: outer,
+                        sense: Sense::Forward,
+                    }],
+                },
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: inner,
+                        sense: Sense::Reversed,
+                    }],
+                },
+            ],
+            &tols(),
+        )
+        .unwrap();
+        let body = b.build();
+        let params = SilhouetteParams::new(0.05, 48);
+        let view = nalgebra::Vector3::new(1.0, 0.3, 0.2);
+        let curves = silhouette_lines(
+            &body,
+            &SilhouetteView::Parallel([view.x, view.y, view.z]),
+            &params,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert!(!curves.is_empty(), "no torus silhouette");
+        for curve in &curves {
+            for p in &curve.points {
+                let rho = (p[0] * p[0] + p[1] * p[1]).sqrt();
+                let off = ((rho - 20.0).powi(2) + p[2] * p[2]).sqrt() - 5.0;
+                assert!(off.abs() < 1e-5, "point off the torus: {p:?} off={off}");
+                let u = p[1].atan2(p[0]);
+                let normal =
+                    nalgebra::Vector3::new((rho - 20.0) * u.cos(), (rho - 20.0) * u.sin(), p[2]);
+                let g = normal.dot(&view) / 5.0;
+                assert!(g.abs() < 1e-3, "not on the silhouette: g={g} at {p:?}");
+            }
+        }
+        // One arc touches the inner equator across the seam and came back
+        // as two pieces before the merge; the other stays inside.
+        assert_eq!(curves.len(), 2, "curves: {}", curves.len());
+    }
 }

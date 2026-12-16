@@ -144,6 +144,7 @@ fn parse_view(view: &SilhouetteView) -> Result<View, TessError> {
     }
 }
 
+#[derive(Clone)]
 struct UvCurve {
     uv: Vec<Vector2<f64>>,
     closed: bool,
@@ -210,6 +211,7 @@ pub fn silhouette_lines(
             params,
             cancel,
         )?;
+        let curves = merge_seam_curves(&eval, &region, curves, cancel)?;
         for curve in curves {
             cancel.check()?;
             let mut curve_points = Vec::with_capacity(curve.uv.len());
@@ -1090,6 +1092,167 @@ impl<'a, 'b> Tracer<'a, 'b> {
         }
         Some((q, self.g(q)))
     }
+}
+
+/// Joins the pieces a periodic seam split. A face's window spanning one
+/// full period along a periodic axis identifies its two sides: a silhouette
+/// crossing the seam leaves the domain on one side and re-enters on the
+/// other at the same point, and the matching ends are joined across the
+/// period (a chain whose two ends then meet closes).
+fn merge_seam_curves(
+    eval: &SurfaceEval<'_>,
+    region: &FaceRegion,
+    curves: Vec<UvCurve>,
+    cancel: &CancelToken,
+) -> Result<Vec<UvCurve>, TessError> {
+    let Some((lo, hi)) = region.bbox() else {
+        return Ok(curves);
+    };
+    let (u_period, v_period) = eval.periods();
+    let span = |a: f64, b: f64| (b - a).max(0.0);
+    let u_seam = u_period.filter(|&p| p > 0.0 && (span(lo.x, hi.x) - p).abs() <= 1e-6 * p);
+    let v_seam = v_period.filter(|&p| p > 0.0 && (span(lo.y, hi.y) - p).abs() <= 1e-6 * p);
+    if u_seam.is_none() && v_seam.is_none() {
+        return Ok(curves);
+    }
+    let eps_u = u_seam.map_or_else(|| 1e-6 * span(lo.x, hi.x).max(1.0), |p| 1e-6 * p);
+    let eps_v = v_seam.map_or_else(|| 1e-6 * span(lo.y, hi.y).max(1.0), |p| 1e-6 * p);
+    let on_seam = |p: Vector2<f64>| -> bool {
+        let u_end =
+            u_seam.is_some_and(|_| (p.x - lo.x).abs() <= eps_u || (p.x - hi.x).abs() <= eps_u);
+        let v_end =
+            v_seam.is_some_and(|_| (p.y - lo.y).abs() <= eps_v || (p.y - hi.y).abs() <= eps_v);
+        u_end || v_end
+    };
+    // The shift that lands `b` on `a`'s sheet when both are the same seam
+    // point on opposite sides; `None` otherwise.
+    let seam_shift = |a: Vector2<f64>, b: Vector2<f64>| -> Option<Vector2<f64>> {
+        if !on_seam(a) || !on_seam(b) {
+            return None;
+        }
+        let pa = eval.point(a.x, a.y).ok()?;
+        let pb = eval.point(b.x, b.y).ok()?;
+        let join_tol = 1e-7 * (1.0 + pa.coords.norm().max(pb.coords.norm()));
+        if (pa - pb).norm() > join_tol {
+            return None;
+        }
+        let mut shift = Vector2::zeros();
+        let mut crossed = false;
+        match u_seam {
+            Some(p) => {
+                let k = ((a.x - b.x) / p).round();
+                if ((a.x - b.x) - k * p).abs() > eps_u {
+                    return None;
+                }
+                crossed |= k != 0.0;
+                shift.x = k * p;
+            }
+            None => {
+                if (a.x - b.x).abs() > eps_u {
+                    return None;
+                }
+            }
+        }
+        match v_seam {
+            Some(p) => {
+                let k = ((a.y - b.y) / p).round();
+                if ((a.y - b.y) - k * p).abs() > eps_v {
+                    return None;
+                }
+                crossed |= k != 0.0;
+                shift.y = k * p;
+            }
+            None => {
+                if (a.y - b.y).abs() > eps_v {
+                    return None;
+                }
+            }
+        }
+        crossed.then_some(shift)
+    };
+    let mut used = vec![false; curves.len()];
+    let mut out: Vec<UvCurve> = Vec::new();
+    for (index, curve) in curves.iter().enumerate() {
+        if curve.closed {
+            used[index] = true;
+            out.push(curve.clone());
+        }
+    }
+    for start in 0..curves.len() {
+        if used[start] {
+            continue;
+        }
+        cancel.check()?;
+        used[start] = true;
+        let mut chain = curves[start].uv.clone();
+        loop {
+            cancel.check()?;
+            let mut changed = false;
+            if let Some(&tail) = chain.last() {
+                for index in 0..curves.len() {
+                    if used[index] || curves[index].closed {
+                        continue;
+                    }
+                    let other = &curves[index].uv;
+                    let (Some(&c0), Some(&c1)) = (other.first(), other.last()) else {
+                        continue;
+                    };
+                    if let Some(shift) = seam_shift(tail, c0) {
+                        used[index] = true;
+                        chain.extend(other[1..].iter().map(|&p| p + shift));
+                        changed = true;
+                        break;
+                    }
+                    if let Some(shift) = seam_shift(tail, c1) {
+                        used[index] = true;
+                        chain.extend(other[..other.len() - 1].iter().rev().map(|&p| p + shift));
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if changed {
+                continue;
+            }
+            let head = chain[0];
+            for index in 0..curves.len() {
+                if used[index] || curves[index].closed {
+                    continue;
+                }
+                let other = &curves[index].uv;
+                let (Some(&c0), Some(&c1)) = (other.first(), other.last()) else {
+                    continue;
+                };
+                if let Some(shift) = seam_shift(head, c1) {
+                    used[index] = true;
+                    let mut prefix: Vec<Vector2<f64>> = other[..other.len() - 1]
+                        .iter()
+                        .map(|&p| p + shift)
+                        .collect();
+                    prefix.extend_from_slice(&chain);
+                    chain = prefix;
+                    changed = true;
+                    break;
+                }
+                if let Some(shift) = seam_shift(head, c0) {
+                    used[index] = true;
+                    let mut prefix: Vec<Vector2<f64>> =
+                        other[1..].iter().rev().map(|&p| p + shift).collect();
+                    prefix.extend_from_slice(&chain);
+                    chain = prefix;
+                    changed = true;
+                    break;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let closed =
+            chain.len() >= 2 && seam_shift(chain[0], *chain.last().unwrap_or(&chain[0])).is_some();
+        out.push(UvCurve { uv: chain, closed });
+    }
+    Ok(out)
 }
 
 fn clip_uv_chain(
