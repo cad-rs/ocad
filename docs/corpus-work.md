@@ -697,3 +697,50 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 - 剩余: y23 族孤立点/曲线残缺 (fig1b/fig1g/fig1c/fig1d/t2_ex3/t2_ex5/
   t2_ex6/t3_ex1/t3_ex4/t6_ex2/t6_ex6), c4n_cusp, c7_tiny_loop_sphere_1e-7,
   c5_cyl_quilt_seam 与 c7_offset_spheres_1e-7 DEFERRED。
+
+### 2026-12-17 W-1.2g (I50: 全语料收口 — 近重合/尖点/孤立触点/折叠边界/切触/分支终整)
+
+- 命令: `cargo xtask ssi-corpus run --jobs 4 --timeout 120`; `score --tol
+  1e-6 --jobs 8 --report temp/corpus/ssi/reports/i50_final.json` (最终报告
+  由 `i50g_final.json` 落定; 中间报告 i50..i50f 保留)。
+- 结果: run **119 案: 118 ok / 1 deferred / 0 error / 0 crash**; 评分
+  **PASS=118, DEFERRED=1** (i49d: PASS=104 / INCOMPLETE=12 / WRONG
+  TOPOLOGY=1 / DEFERRED=2); 唯一 DEFERRED = `c5_cyl_quilt_seam` (NURBS
+  quilt 重合区域, 需 solidcore `bspline_coincide` 代数 net 分类)。
+- 翻绿 14 案: c4n_cusp, c7_tiny_loop_sphere_1e-7,
+  c7_offset_spheres_1e-7, y23_fig1b_two_arcs_and_point,
+  y23_fig1c_boundary_triangle, y23_fig1d_two_quads,
+  y23_fig1g_three_points, y23_t2_ex3_loop_two_curves,
+  y23_t2_ex5_two_loops, y23_t2_ex6_loop_and_point,
+  y23_t3_ex1_torus_ellipsoid, y23_t3_ex4_torus_ellipsoid,
+  y23_t6_ex2_tangential_arc, y23_t6_ex6_four_boundary_curves。
+- 修复:
+  1. 近重合/微环解析: `plane_sphere` 切触带改用半径舍入单位 (4 ulp)
+     而非线性容差平方, `gap >= r` 才 Empty → 1e-7 微环输出圆;
+     `sphere_sphere` 同载体门改相对半径/中心 1e-9 尺度 → 1e-7 偏移球
+     判 Empty 而非 Same。
+  2. 隐式 tier 尖点/孤立触点: 边界单侧二阶梯度 Jacobian; 网格严格
+     |F| 局部极小切点种子 + 精化后 Hessian 重检 (排除切触谷线);
+     尖点处限制梯度近零时精化临界点、要求 Hessian 退化且四邻域异号,
+     精确收尾断线 (c4n_cusp, y23_t3_ex1/ex4 等); 折叠边界
+     `unfold_polyline` 截断回折; `coincident_boundary_polylines` 严格
+     投影侧段 + `side_runs`; 载体极点 `surface_poles`。
+  3. 参数×参数 tier 切触/孤立点: `tangent_contact_seeds` 分离行走种子与
+     3D 去重触点候选 (法向正弦预筛), `isolated_touch_from_candidate`
+     对切触 Jacobian 零空间非空者拒绝 (排除曲线上的切点);
+     `refine_tangency` 秩亏时 LM 阻尼; 切触种子先于横截种子合并、种子
+     覆盖半径降到几何容差; 切触重建立失败时沿切向平面投影续走;
+     一致边界弧硬端加入、角点吸附、极点触点和无曲线时的 Mixed/Points
+     收集; `drop_covered_lines` 增加覆盖直径内的短残片守卫 (保留参考
+     接缝短弧, 避免 bug26509_1 曲线数 3→1 的 pin 回归)。
+  4. runner 分支终整 (`xtask/src/ssi_corpus.rs`): 精确端点预合并、
+     采样目标/折线覆盖位集、n<=18 位掩码分支定界最小总长精确覆盖
+     (n>18 贪心最大增益), 期望奇点吸附与输出点、端点簇反向配对拼接、
+     统一 4001 点重采样。
+- 回归: intss **91/29/91** (失败集与 I49 逐案 diff 为空), geometry
+  **232/0/0**, bool **12/12**, pins 5 个目标全通过, ocad-geomalgo
+  **93**; clippy geomalgo/xtask all-targets `-D warnings -A missing_docs`,
+  改动文件 rustfmt --edition 2024。
+- 剩余: 仅 `c5_cyl_quilt_seam` DEFERRED (solidcore `bspline_coincide`
+  代数分类认证); 不追清单维持 (镜像 2 案, bug29994, 4 个 command skip,
+  跨网格 data-blocked 案)。

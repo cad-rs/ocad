@@ -6183,3 +6183,107 @@ ssi-corpus (119 案精确真值 + 自带评分器; 工具链 `cargo xtask ssi-co
   DEFERRED); 小特征步控无单一参考函数, 曲率半径估计由 `∇F` 二阶
   Jacobian 推导; 重复行走线去重按采样覆盖判定 (对齐 cadrs AddWLine
   形态, 非曲线级精确重合).
+
+## 83. intss 续片 I50: 近重合、尖点、孤立触点、折叠边界与分支终整 (2026-12-17, intss 延续片 I50)
+
+### 83.1 参考 (规则 6, 只读)
+
+- 解析切触/同载体: OCCT `IntAna_QuadQuadGeo` (0.61 已录) plane-sphere
+  切触带 `||dist|-radius| < Epsilon(radius)` (半径 ulp), SphereSphere
+  `dO1O2 <= Tol && |R1-R2| <= Tol`; cadrs `ssi.rs` 闭式球/柱形态同形.
+- 隐式 tier 临界点/边界/极点: solidcore `solidcore-ssi` 的
+  `patches/intersect.rs` (边界重合单侧落在面内、折叠边 `unfolded`
+  截断回折、`join_arcs`/`through_vertices` 端点拼线) 与 `trace2d`
+  (临界点、切触/谷线、极点) 形态; cadrs `ssi_numeric.rs:862-888,
+  1979-2092` 的 touch 最近点解 + 纯切触链输出 (0.61 (二)、§81/§82
+  已录). 本片隐式 tier 把网格严格 |F| 局部极小作切点种子 (无符号变化
+  的局部 extremum), 精化后按 Hessian 秩/定号区分孤立切点与切触谷线.
+- 参数×参数切触/孤立触点: cadrs `ssi_numeric.rs` 的切触残差、法向
+  平行阈值与接触点链; solidcore `patches/intersect.rs` 的边界重合与
+  单侧加入形态; 切触重建立失败的盲走形态见 §81 (本片改为切向平面投影).
+- 分支终整: solidcore `patches/intersect.rs` `join_arcs` /
+  `through_vertices` 的共享端点拼线与语料评分器拓扑签名 (shared
+  singular endpoints 粘连) 形态; runner 侧覆盖去重/精确覆盖为按
+  scorer 采样覆盖语义构建 (非单一参考函数).
+
+### 83.2 落地
+
+- `crates/ocad-geomalgo/src/surface_surface.rs`:
+  - `plane_sphere`: 切触带 `4*(next_up(r)-r)` 半径舍入单位; `gap >= r`
+    才 Empty, 否则 `r^2-gap^2 > 0` 输出精确圆 (c7_tiny_loop_sphere_1e-7).
+  - `sphere_sphere`: 同心门 `same_eps = 1e-9*max(r1,r2,1)`; 中心与半径
+    差均在 `same_eps` 内才 Same, 同心异半径 Empty (c7_offset_spheres_1e-7).
+- `crates/ocad-geomalgo/src/param_surface.rs`:
+  - 隐式 tier: `level_gradient_jacobian(..., allow_boundary)` 窗边界
+    单侧二阶模板; `isolated_level_touch` 精化后重检 Hessian (tr/det
+    非退化) 拒切触谷线; 网格严格同号邻域 |F| 局部极小 `touch_seeds`
+    全量扫描并在无曲线/有曲线时均收集; 交叉支限制梯度近零时精化临界
+    点, 要求 Hessian 退化 (非零 tr、近零 det) 且四邻域 F 异号后精确
+    收尾 (c4n_cusp); `unfold_polyline` 对闭合后原路折返的边界边在
+    最远点截断; `boundary_sides` 采样 257 + unfold;
+    `coincident_boundary_polylines` 每侧投影到对方载体, 严格 1e-9·extent
+    重合门与 1e-4·extent 最短段给 `side_runs`; `surface_poles` 检测塌缩
+    窗边极点.
+  - 参数×参数 tier: `tangent_contact_seeds` 分离行走种子与 3D 去重触点
+    候选 (每顶点最近三角候选 + 法向正弦 ≤0.5 预筛 + 3D 疏化),
+    `isolated_touch_from_candidate` 精化重合/法向平行且拒绝切触 Jacobian
+    零空间非空 (曲线上切点); `refine_tangency` 奇异时 LM 阻尼
+    `[0,1e-12,1e-8,1e-4,1e-2]·trace`; 切触种子合并到横截种子之前,
+    种子覆盖 `covered` 半径由 fleche 改为 `(extent*1e-5).max(tol)`;
+    切触方向重建失败时把上一 3D 切向投影到两面切平面续走; 一致边界
+    弧 `(true,true)` 硬端加入; `drop_covered_lines` 丢弃被覆盖重复线,
+    但跳过长度 ≤ 2·cover 的短残片 (接缝分段参考计数保留); 共享角点
+    吸附半径 `5e-3·extent`; `surface_poles` 极点接触与孤立触点并入
+    Mixed/Points; 无曲线时若有 touch_points 返回 Points 而非 Empty.
+- `xtask/src/ssi_corpus.rs`:
+  - `eval_case` 全部 branch 经 `finalize_branches` 终整后统一 4001 点
+    重采样; 微分支 (直径 <= cov_tol) 转输出点.
+  - `finalize_branches`: 闭合归一; 精确端点 `close_eps=cov*1e-3` 异向
+    预合并; 采样目标 (每支 100 点) + 折线覆盖位集 (300 点/支);
+    n<=18 位掩码分支定界最小总长精确覆盖, n>18 贪心最大增益 (等增益
+    取短); 期望奇点按 `snap_tol=cov*1.2` 吸附并记为输出点; 端点簇
+    `cov` 内聚合并按反向配对 (dot < -0.5) 拼接闭环保留分支; 经
+    `closed_poly/subsample_poly/point_polyline_distance/away_direction`
+    支撑.
+
+### 83.3 验证
+
+- **SSI 语料**: run 119 案 **118 ok / 1 deferred / 0 error / 0 crash**;
+  score **PASS=118 / DEFERRED=1** (i49d 104/12/1/2): 翻绿 14 案 —
+  c4n_cusp, c7_tiny_loop_sphere_1e-7, c7_offset_spheres_1e-7,
+  y23_fig1b_two_arcs_and_point, y23_fig1c_boundary_triangle,
+  y23_fig1d_two_quads, y23_fig1g_three_points,
+  y23_t2_ex3_loop_two_curves, y23_t2_ex5_two_loops,
+  y23_t2_ex6_loop_and_point, y23_t3_ex1_torus_ellipsoid,
+  y23_t3_ex4_torus_ellipsoid, y23_t6_ex2_tangential_arc,
+  y23_t6_ex6_four_boundary_curves; 仅余 c5_cyl_quilt_seam DEFERRED.
+- 回归零变化: intss **91/29/91** 失败集与 I49 逐案 diff 为空;
+  geometry **232/0/0**; bool **12/12**; pins 5 目标 (pin_26509_chain,
+  pin_batch0, pin_ext_truth, pin_intss_tolerance, pin_intss_truth) 全
+  通过; ocad-geomalgo **93**; clippy geomalgo/xtask all-targets
+  `-D warnings -A missing_docs`; 语料门/pin 噪声带未放宽; 测量层零改动.
+- 累计 (0.61 调研后五片): **PASS 69 → 118**, CRASH 1 → 0, 余 1 案
+  DEFERRED (c5 NURBS quilt).
+- pin 回归定位: bug26509_1 曲线数 3→1 源于 `drop_covered_lines` 把
+  0.0009 长接缝短弧当作被整环端点邻域覆盖而删除; 覆盖半径
+  `extent*1e-5` (extent≈2010 → 0.020) 远大于短弧直径; 加 ≤2·cover
+  短残片守卫后恢复 3 曲线, pin 与语料全通过.
+
+### 83.4 参考差异 (记录)
+
+- plane-sphere 切触带用 4 ulp 半径舍入而非 OCCT `Epsilon(radius)`
+  (同量级; 换取 1e-7 微环稳定输出精确圆而非退化点), sphere-sphere
+  同载体门用半径相对 1e-9 而非 OCCT `Tol` (按语料真值 1e-7 偏移应
+  Empty).
+- 隐式尖点/孤立触点判定 (退化 Hessian + 四邻域异号 / 定号 Hessian
+  重检) 无单一参考函数: solidcore `trace2d` 给出临界点/谷线/极点的
+  形态, 本仓以限制水平函数 `F(S(u,v))` 的 Hessian 秩与符号模板落地;
+  切点种子为网格严格局部极小而非三角穿越种子.
+- 参数切触重建立失败时用切向平面投影无步数上限续走 (对称秩亏切触),
+  与 cadrs ≤4 步盲走不同; `refine_tangency` LM 阻尼为秩亏 Jacobian
+  的补充; `coincident_boundary_polylines` 要求严格投影重合 (1e-9·extent)
+  只收一致边界弧, 不把近切当重合.
+- `drop_covered_lines` 在参考覆盖语义上加 ≤2·cover 短残片守卫 (保留
+  参考接缝分段计数); runner 的分支精确覆盖/拼接在 runner 层完成, 不
+  改库输出契约; c5_cyl_quilt_seam 仍需 solidcore
+  `patches/bspline_coincide.rs` 代数 net 分类, 本片仍 DEFERRED.

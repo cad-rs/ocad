@@ -123,8 +123,8 @@ pub fn intersect_analytic_in(
         (AnalyticSurface::Plane(p1), AnalyticSurface::Plane(p2)) => Ok(plane_plane(p1, p2, t)),
         (AnalyticSurface::Plane(p), AnalyticSurface::Cylinder(c)) => plane_cylinder(p, c, t),
         (AnalyticSurface::Cylinder(c), AnalyticSurface::Plane(p)) => plane_cylinder(p, c, t),
-        (AnalyticSurface::Plane(p), AnalyticSurface::Sphere(s)) => Ok(plane_sphere(p, s, t)),
-        (AnalyticSurface::Sphere(s), AnalyticSurface::Plane(p)) => Ok(plane_sphere(p, s, t)),
+        (AnalyticSurface::Plane(p), AnalyticSurface::Sphere(s)) => Ok(plane_sphere(p, s)),
+        (AnalyticSurface::Sphere(s), AnalyticSurface::Plane(p)) => Ok(plane_sphere(p, s)),
         (AnalyticSurface::Sphere(s), AnalyticSurface::Cylinder(c))
         | (AnalyticSurface::Cylinder(c), AnalyticSurface::Sphere(s)) => {
             // The closed form covers the center-on-axis sphere; the
@@ -1941,19 +1941,24 @@ fn kind_name(s: &AnalyticSurface) -> &'static str {
 }
 
 /// Plane-sphere: the exact section circle when the plane cuts the sphere,
-/// the touch at tangency, `Empty` when the plane misses.
-fn plane_sphere(pl: &Plane, s: &ocad_geom::Sphere, t: &Tolerances) -> SurfacePairResult {
+/// the touch at tangency, `Empty` when the plane misses. The tangency band
+/// is the radius' rounding unit rather than the caller's linear tolerance,
+/// so a tiny loop whose squared radius sits far below `tol^2` still reports
+/// its circle.
+fn plane_sphere(pl: &Plane, s: &ocad_geom::Sphere) -> SurfacePairResult {
     let n = pl.normal();
+    let r = s.radius();
     let gap = (s.center() - pl.origin()).dot(&n);
-    let r_section2 = s.radius() * s.radius() - gap * gap;
-    if r_section2 < -t.linear * t.linear {
-        return SurfacePairResult::Empty;
-    }
-    if r_section2 <= t.linear * t.linear {
+    let rounding = 4.0 * (r.next_up() - r);
+    if (gap.abs() - r).abs() <= rounding {
         // The tangency degenerates to the touch point (the reference's
         // section-point output).
         return SurfacePairResult::Points(vec![s.center() - gap * n]);
     }
+    if gap.abs() >= r {
+        return SurfacePairResult::Empty;
+    }
+    let r_section2 = r * r - gap * gap;
     let center = s.center() - gap * n;
     let (x_dir, y_dir) = in_plane_frame(n);
     match Circle3::try_new(center, x_dir, y_dir, r_section2.sqrt()) {
@@ -2071,9 +2076,14 @@ fn sphere_sphere(
     let d = s2.center() - s1.center();
     let dist = d.norm();
     let (r1, r2) = (s1.radius(), s2.radius());
-    if dist <= t.linear {
-        // Coincident centers: equal radii mean the same carrier.
-        if (r1 - r2).abs() <= t.linear {
+    // Coincident centers: equal radii mean the same carrier. The equality
+    // gate is the carrier's rounding scale, not the caller's linear
+    // tolerance, so concentric spheres whose radii differ below the
+    // linear tolerance still report their (empty) separation rather than
+    // the same carrier.
+    let same_eps = 1.0e-9 * r1.abs().max(r2.abs()).max(1.0);
+    if dist <= same_eps {
+        if (r1 - r2).abs() <= same_eps {
             return SurfacePairResult::Same;
         }
         return SurfacePairResult::Empty;

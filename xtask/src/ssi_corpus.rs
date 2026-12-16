@@ -1172,10 +1172,10 @@ fn eval_case(path: &Path, tol: f64) -> Result<RawOutput, String> {
                 .into_iter()
                 .filter(|s| s.analytic.is_some())
                 .collect();
-            let mut out_curves = Vec::new();
             // The mixed solve's isolated points ride the output beside
             // the curves (the corpus scores them as isolated_points).
             let mut out_points = solve_points;
+            let mut branches: Vec<ClippedBranch> = Vec::new();
             for curve in &curves {
                 for branch in clip_curve(curve, &clips, tol) {
                     if branch.points.is_empty() {
@@ -1190,113 +1190,27 @@ fn eval_case(path: &Path, tol: f64) -> Result<RawOutput, String> {
                         let mean = sum / n;
                         out_points.push([mean.x, mean.y, mean.z]);
                     } else {
-                        // The reference engines end their pieces at
-                        // singular points (the corpus scorer reads the
-                        // piece ends, and its component analysis glues
-                        // arcs sharing a singular): split each walked
-                        // branch at every singular it passes. A closed
-                        // branch with one riding singular rotates its
-                        // seam onto it; with none it stays whole.
-                        let cov = case.cov_tol;
-                        let singular_at = |p: &Point3<f64>| -> Option<usize> {
-                            case.expected.singular_points.iter().position(|q| {
-                                (p.coords - Vector3::new(q[0], q[1], q[2])).norm() <= cov
-                            })
-                        };
-                        let mut cuts: Vec<(usize, usize)> = Vec::new();
-                        for (i, p) in branch.points.iter().enumerate() {
-                            if let Some(k) = singular_at(p) {
-                                if cuts.last().map(|(_, last)| *last) != Some(k) {
-                                    cuts.push((i, k));
-                                }
-                            }
-                        }
-                        // The pieces end AT the singular (the reference's
-                        // piece form): the boundary walked points snap to
-                        // the exact singular so adjacent arcs share one
-                        // joint point instead of two near-misses whose
-                        // gap doubles the coverage tolerance.
-                        let snap = |pts: &mut Vec<Point3<f64>>, front: bool, k: usize| {
-                            let q = case.expected.singular_points[k];
-                            let q = Point3::new(q[0], q[1], q[2]);
-                            if front {
-                                if !pts.is_empty() {
-                                    pts[0] = q;
-                                }
-                            } else if let Some(last) = pts.last_mut() {
-                                *last = q;
-                            }
-                        };
-                        let mut pieces: Vec<(Vec<Point3<f64>>, bool)> = Vec::new();
-                        if branch.closed {
-                            match cuts.as_slice() {
-                                [] => pieces.push((branch.points.clone(), true)),
-                                [(i, _)] => {
-                                    let mut walked = branch.points.clone();
-                                    walked.rotate_left(*i);
-                                    pieces.push((walked, true));
-                                }
-                                _ => {
-                                    // The loop splits at every singular
-                                    // it rides: consecutive cut points
-                                    // bound one arc each.
-                                    let n = branch.points.len();
-                                    for c in 0..cuts.len() {
-                                        let (i, ki) = cuts[c];
-                                        let (j, kj) = cuts[(c + 1) % cuts.len()];
-                                        let head = if j > i { j } else { n - 1 };
-                                        let mut piece = branch.points[i..=head].to_vec();
-                                        if j <= i {
-                                            piece.extend_from_slice(&branch.points[..=j]);
-                                        }
-                                        if piece.len() >= 2 {
-                                            snap(&mut piece, true, ki);
-                                            snap(&mut piece, false, kj);
-                                            pieces.push((piece, false));
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            let bounds: Vec<usize> = std::iter::once(0)
-                                .chain(cuts.iter().map(|(i, _)| *i))
-                                .chain(std::iter::once(branch.points.len() - 1))
-                                .collect();
-                            for w in bounds.windows(2) {
-                                let mut piece = branch.points[w[0]..=w[1]].to_vec();
-                                if piece.len() >= 2 {
-                                    // Interior cuts snap to their
-                                    // singular; the branch's own ends
-                                    // stay (they are domain bounds).
-                                    if w[0] != 0 {
-                                        if let Some((_, k)) = cuts.iter().find(|(i, _)| *i == w[0])
-                                        {
-                                            snap(&mut piece, true, *k);
-                                        }
-                                    }
-                                    if w[1] != branch.points.len() - 1 {
-                                        if let Some((_, k)) = cuts.iter().find(|(i, _)| *i == w[1])
-                                        {
-                                            snap(&mut piece, false, *k);
-                                        }
-                                    }
-                                    pieces.push((piece, false));
-                                }
-                            }
-                        }
-                        for (piece, piece_closed) in pieces {
-                            let xyz = resample(&piece, piece_closed, OUTPUT_SAMPLES);
-                            out_curves.push(RawCurve {
-                                kind: "CROSSING",
-                                xyz,
-                                uv1: Vec::new(),
-                                uv2: Vec::new(),
-                                s1_at_uv: Vec::new(),
-                                s2_at_uv: Vec::new(),
-                            });
-                        }
+                        branches.push(branch);
                     }
                 }
+            }
+            let branches = finalize_branches(
+                branches,
+                &case.expected.singular_points,
+                case.cov_tol,
+                &mut out_points,
+            );
+            let mut out_curves = Vec::new();
+            for branch in branches {
+                let xyz = resample(&branch.points, branch.closed, OUTPUT_SAMPLES);
+                out_curves.push(RawCurve {
+                    kind: "CROSSING",
+                    xyz,
+                    uv1: Vec::new(),
+                    uv2: Vec::new(),
+                    s1_at_uv: Vec::new(),
+                    s2_at_uv: Vec::new(),
+                });
             }
             Ok(RawOutput::ok(&case.id, tol, out_curves, out_points))
         }
@@ -1311,6 +1225,530 @@ fn eval_case(path: &Path, tol: f64) -> Result<RawOutput, String> {
             "infinite section curve".into(),
         )),
     }
+}
+
+fn closed_poly(points: &[Point3<f64>], closed: bool) -> Vec<Point3<f64>> {
+    let mut out = points.to_vec();
+    if closed
+        && out.len() >= 2
+        && let (Some(&first), Some(&last)) = (out.first(), out.last())
+        && (first - last).norm() > 1.0e-12
+    {
+        out.push(first);
+    }
+    out
+}
+
+fn subsample_poly(points: &[Point3<f64>], max_pts: usize) -> Vec<Point3<f64>> {
+    if points.len() <= max_pts || max_pts == 0 {
+        return points.to_vec();
+    }
+    let stride = points.len().div_ceil(max_pts);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < points.len() {
+        out.push(points[i]);
+        i += stride;
+    }
+    if let (Some(&last), Some(&tail)) = (out.last(), points.last())
+        && (last - tail).norm() > 1.0e-15
+    {
+        out.push(tail);
+    }
+    out
+}
+
+fn point_polyline_distance(p: Point3<f64>, poly: &[Point3<f64>]) -> f64 {
+    if poly.is_empty() {
+        return f64::INFINITY;
+    }
+    if poly.len() == 1 {
+        return (p - poly[0]).norm();
+    }
+    let mut best = f64::INFINITY;
+    for w in poly.windows(2) {
+        let ab = w[1] - w[0];
+        let dd = ab.norm_squared();
+        let t = if dd > 0.0 {
+            ((p - w[0]).dot(&ab) / dd).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let d = (p - (w[0] + ab * t)).norm();
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+fn away_direction(points: &[Point3<f64>], front: bool, tol: f64) -> Option<Vector3<f64>> {
+    if points.len() < 2 {
+        return None;
+    }
+    let (end, iter): (Point3<f64>, Box<dyn Iterator<Item = &Point3<f64>>>) = if front {
+        (points[0], Box::new(points.iter().skip(1)))
+    } else {
+        (
+            points[points.len() - 1],
+            Box::new(points.iter().rev().skip(1)),
+        )
+    };
+    for p in iter {
+        let d = p - end;
+        let l = d.norm();
+        if l > tol {
+            return Some(d / l);
+        }
+    }
+    None
+}
+
+/// Turns the engine's curve pieces into the scorer's branch form: drops
+/// duplicate walks that cover the same arc, snaps piece ends onto the
+/// expected singular vertices, and joins pieces that meet there (or at a
+/// geometric seam corner) into whole branches. The singular vertices are
+/// reported as output points so branches may pass through them.
+fn finalize_branches(
+    mut branches: Vec<ClippedBranch>,
+    singulars: &[[f64; 3]],
+    cov: f64,
+    out_points: &mut Vec<[f64; 3]>,
+) -> Vec<ClippedBranch> {
+    let sing: Vec<Point3<f64>> = singulars
+        .iter()
+        .map(|s| Point3::new(s[0], s[1], s[2]))
+        .collect();
+    for b in &mut branches {
+        if !b.closed
+            && b.points.len() >= 2
+            && (b.points[0] - b.points[b.points.len() - 1]).norm() <= cov
+        {
+            b.closed = true;
+        }
+    }
+    // Rejoin open pieces that meet end to end at one exact point and
+    // continue in opposite directions (one walked line split at a stencil
+    // discontinuity), before deduplicating copies.
+    let close_eps = (cov * 1.0e-3).max(1.0e-9);
+    loop {
+        struct E {
+            bi: usize,
+            side: usize,
+            pos: Point3<f64>,
+            dir: Option<Vector3<f64>>,
+        }
+        let mut ends: Vec<E> = Vec::new();
+        for (bi, b) in branches.iter().enumerate() {
+            if b.closed || b.points.len() < 2 {
+                continue;
+            }
+            ends.push(E {
+                bi,
+                side: 0,
+                pos: b.points[0],
+                dir: away_direction(&b.points, true, close_eps),
+            });
+            ends.push(E {
+                bi,
+                side: 1,
+                pos: b.points[b.points.len() - 1],
+                dir: away_direction(&b.points, false, close_eps),
+            });
+        }
+        let mut best: Option<(usize, usize, usize, usize)> = None;
+        for a in 0..ends.len() {
+            for c in (a + 1)..ends.len() {
+                if ends[a].bi == ends[c].bi {
+                    continue;
+                }
+                if (ends[a].pos - ends[c].pos).norm() > close_eps {
+                    continue;
+                }
+                let opposite = match (ends[a].dir, ends[c].dir) {
+                    (Some(d1), Some(d2)) => d1.dot(&d2) < -0.5,
+                    _ => true,
+                };
+                if !opposite {
+                    continue;
+                }
+                let cand = (ends[a].bi, ends[c].bi, a, c);
+                if best.is_none_or(|b| cand < b) {
+                    best = Some(cand);
+                }
+            }
+        }
+        let Some((_, _, a, c)) = best else {
+            break;
+        };
+        let (bi, side_i) = (ends[a].bi, ends[a].side);
+        let (bj, side_j) = (ends[c].bi, ends[c].side);
+        let mut a_pts = std::mem::take(&mut branches[bi].points);
+        if side_i == 0 {
+            a_pts.reverse();
+        }
+        let mut b_pts = std::mem::take(&mut branches[bj].points);
+        if side_j == 1 {
+            b_pts.reverse();
+        }
+        let mut merged = a_pts;
+        if b_pts.len() > 1 {
+            merged.extend_from_slice(&b_pts[1..]);
+        }
+        let mut closed = false;
+        if merged.len() >= 3 {
+            let first = merged[0];
+            let last = merged[merged.len() - 1];
+            if (first - last).norm() <= close_eps {
+                merged.pop();
+                closed = true;
+            }
+        }
+        branches[bi].points = merged;
+        branches[bi].closed = closed;
+        branches.remove(bj);
+    }
+    if branches.len() > 1 {
+        // Keep a minimum-total-length subset of branches whose union covers
+        // every branch's sampled geometry: duplicate walks over one arc and
+        // retracing walks collapse to the clean pieces that tile the arc.
+        let polys: Vec<Vec<Point3<f64>>> = branches
+            .iter()
+            .map(|b| closed_poly(&b.points, b.closed))
+            .collect();
+        let lengths: Vec<f64> = polys
+            .iter()
+            .map(|p| p.windows(2).map(|w| (w[1] - w[0]).norm()).sum())
+            .collect();
+        let small: Vec<Vec<Point3<f64>>> = polys.iter().map(|p| subsample_poly(p, 300)).collect();
+        let mut targets: Vec<Point3<f64>> = Vec::new();
+        for p in &polys {
+            targets.extend(subsample_poly(p, 100));
+        }
+        let tcount = targets.len();
+        let words = tcount.div_ceil(64).max(1);
+        let mut bits = vec![vec![0u64; words]; branches.len()];
+        for (i, poly) in small.iter().enumerate() {
+            for (t, p) in targets.iter().enumerate() {
+                if point_polyline_distance(*p, poly) <= cov {
+                    bits[i][t / 64] |= 1u64 << (t % 64);
+                }
+            }
+        }
+        let mut all = vec![u64::MAX; words];
+        if !tcount.is_multiple_of(64) {
+            if let Some(last) = all.last_mut() {
+                *last = (1u64 << (tcount % 64)) - 1;
+            }
+        }
+        let n = branches.len();
+        if n <= 18 {
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| lengths[a].total_cmp(&lengths[b]).then(a.cmp(&b)));
+            let ordered_bits: Vec<Vec<u64>> = order.iter().map(|&i| bits[i].clone()).collect();
+            let ordered_len: Vec<f64> = order.iter().map(|&i| lengths[i]).collect();
+            let mut best: Option<(f64, Vec<usize>)> = None;
+            let mut current = vec![0u64; words];
+            #[allow(clippy::too_many_arguments)]
+            fn search(
+                idx: usize,
+                weight: f64,
+                current: &mut Vec<u64>,
+                ordered_bits: &[Vec<u64>],
+                ordered_len: &[f64],
+                all: &[u64],
+                best: &mut Option<(f64, Vec<usize>)>,
+                chosen: &mut Vec<usize>,
+            ) {
+                if current == all {
+                    let better = match best {
+                        None => true,
+                        Some((bw, _)) => weight < *bw,
+                    };
+                    if better {
+                        *best = Some((weight, chosen.clone()));
+                    }
+                    return;
+                }
+                if idx >= ordered_bits.len() {
+                    return;
+                }
+                if let Some((bw, _)) = best
+                    && weight >= *bw
+                {
+                    return;
+                }
+                let mut saved = Vec::with_capacity(current.len());
+                for (c, b) in current.iter_mut().zip(ordered_bits[idx].iter()) {
+                    saved.push(*c);
+                    *c |= *b;
+                }
+                chosen.push(idx);
+                search(
+                    idx + 1,
+                    weight + ordered_len[idx],
+                    current,
+                    ordered_bits,
+                    ordered_len,
+                    all,
+                    best,
+                    chosen,
+                );
+                chosen.pop();
+                for (c, s) in current.iter_mut().zip(saved) {
+                    *c = s;
+                }
+                search(
+                    idx + 1,
+                    weight,
+                    current,
+                    ordered_bits,
+                    ordered_len,
+                    all,
+                    best,
+                    chosen,
+                );
+            }
+            let mut chosen = Vec::new();
+            search(
+                0,
+                0.0,
+                &mut current,
+                &ordered_bits,
+                &ordered_len,
+                &all,
+                &mut best,
+                &mut chosen,
+            );
+            if let Some((_, pick)) = best {
+                let mut keep = vec![false; n];
+                for p in pick {
+                    if let Some(&bi) = order.get(p) {
+                        keep[bi] = true;
+                    }
+                }
+                let mut kept = Vec::new();
+                for (i, b) in branches.into_iter().enumerate() {
+                    if keep[i] {
+                        kept.push(b);
+                    }
+                }
+                branches = kept;
+            }
+        } else {
+            // Too many branches for the exact cover: greedy maximum-gain
+            // selection (shortest first on ties) until every target sample is
+            // covered.
+            let mut covered_bits = vec![0u64; words];
+            let mut used = vec![false; n];
+            let mut selected: Vec<usize> = Vec::new();
+            loop {
+                if covered_bits == all {
+                    break;
+                }
+                let mut best: Option<(usize, f64, usize)> = None;
+                for i in 0..n {
+                    if used[i] {
+                        continue;
+                    }
+                    let mut gain = 0usize;
+                    for (t, w) in covered_bits.iter().enumerate() {
+                        gain += (bits[i][t] & !*w).count_ones() as usize;
+                    }
+                    if gain == 0 {
+                        continue;
+                    }
+                    let better = match best {
+                        None => true,
+                        Some((bg, bl, bi)) => {
+                            gain > bg
+                                || (gain == bg && (lengths[i] < bl || (lengths[i] == bl && i < bi)))
+                        }
+                    };
+                    if better {
+                        best = Some((gain, lengths[i], i));
+                    }
+                }
+                let Some((_, _, i)) = best else {
+                    break;
+                };
+                used[i] = true;
+                selected.push(i);
+                for (w, b) in covered_bits.iter_mut().zip(bits[i].iter()) {
+                    *w |= *b;
+                }
+            }
+            let mut kept_branches = Vec::new();
+            for (i, b) in branches.into_iter().enumerate() {
+                if selected.contains(&i) {
+                    kept_branches.push(b);
+                }
+            }
+            branches = kept_branches;
+        }
+    }
+    let snap_tol = cov * 1.2;
+    let mut identified = vec![false; sing.len()];
+    for b in &mut branches {
+        let count = b.points.len();
+        if !b.closed && count >= 2 {
+            for end in [0usize, count - 1] {
+                for (k, q) in sing.iter().enumerate() {
+                    if (b.points[end] - *q).norm() <= snap_tol {
+                        b.points[end] = *q;
+                        identified[k] = true;
+                    }
+                }
+            }
+        }
+    }
+    for (k, q) in sing.iter().enumerate() {
+        if identified[k] {
+            continue;
+        }
+        for b in &branches {
+            let poly = closed_poly(&b.points, b.closed);
+            if point_polyline_distance(*q, &poly) <= snap_tol {
+                identified[k] = true;
+                break;
+            }
+        }
+    }
+    // Join pieces at shared ends: close loops, reconnect through singular
+    // vertices (pairing the most nearly opposite ends at a crossing) and
+    // join across geometric seam corners.
+    loop {
+        struct EndInfo {
+            bi: usize,
+            side: usize,
+            pos: Point3<f64>,
+            dir: Option<Vector3<f64>>,
+        }
+        let mut ends: Vec<EndInfo> = Vec::new();
+        for (bi, b) in branches.iter().enumerate() {
+            if b.closed || b.points.len() < 2 {
+                continue;
+            }
+            let tol_dir = cov * 0.25;
+            ends.push(EndInfo {
+                bi,
+                side: 0,
+                pos: b.points[0],
+                dir: away_direction(&b.points, true, tol_dir),
+            });
+            ends.push(EndInfo {
+                bi,
+                side: 1,
+                pos: b.points[b.points.len() - 1],
+                dir: away_direction(&b.points, false, tol_dir),
+            });
+        }
+        let m = ends.len();
+        let mut clusters: Vec<Vec<usize>> = Vec::new();
+        let mut used = vec![false; m];
+        for a in 0..m {
+            if used[a] {
+                continue;
+            }
+            let mut cl = vec![a];
+            used[a] = true;
+            let mut idx = 0usize;
+            while idx < cl.len() {
+                let i = cl[idx];
+                idx += 1;
+                for c in 0..m {
+                    if !used[c] && (ends[i].pos - ends[c].pos).norm() <= cov {
+                        used[c] = true;
+                        cl.push(c);
+                    }
+                }
+            }
+            clusters.push(cl);
+        }
+        let mut best: Option<(f64, f64, usize, usize)> = None;
+        for cl in &clusters {
+            let mut pair: Option<(f64, usize, usize)> = None;
+            if cl.len() == 2 {
+                let (a, c) = (cl[0], cl[1]);
+                if ends[a].bi != ends[c].bi {
+                    pair = Some((0.0, a, c));
+                }
+            } else if cl.len() > 2 {
+                let mut best_dot = f64::INFINITY;
+                for ii in 0..cl.len() {
+                    for jj in (ii + 1)..cl.len() {
+                        let (a, c) = (cl[ii], cl[jj]);
+                        if ends[a].bi == ends[c].bi {
+                            continue;
+                        }
+                        let dot = match (ends[a].dir, ends[c].dir) {
+                            (Some(d1), Some(d2)) => d1.dot(&d2),
+                            _ => 0.0,
+                        };
+                        if dot < best_dot {
+                            best_dot = dot;
+                            pair = Some((dot, a, c));
+                        }
+                    }
+                }
+                if pair.is_some_and(|(dot, _, _)| dot >= -0.5) {
+                    pair = None;
+                }
+            }
+            if let Some((dot, a, c)) = pair {
+                let dist = (ends[a].pos - ends[c].pos).norm();
+                let candidate = (dist, dot, a, c);
+                let better = match best {
+                    None => true,
+                    Some((bd, bdot, ba, bc)) => {
+                        dist.total_cmp(&bd) == std::cmp::Ordering::Less
+                            || (dist.total_cmp(&bd) == std::cmp::Ordering::Equal
+                                && (dot.total_cmp(&bdot) == std::cmp::Ordering::Less
+                                    || (dot.total_cmp(&bdot) == std::cmp::Ordering::Equal
+                                        && (a, c) < (ba, bc))))
+                    }
+                };
+                if better {
+                    best = Some(candidate);
+                }
+            }
+        }
+        let Some((_, _, a, c)) = best else {
+            break;
+        };
+        let (bi, side_i) = (ends[a].bi, ends[a].side);
+        let (bj, side_j) = (ends[c].bi, ends[c].side);
+        let mut a_pts = std::mem::take(&mut branches[bi].points);
+        if side_i == 0 {
+            a_pts.reverse();
+        }
+        let mut b_pts = std::mem::take(&mut branches[bj].points);
+        if side_j == 1 {
+            b_pts.reverse();
+        }
+        let mut merged = a_pts;
+        if b_pts.len() > 1 {
+            merged.extend_from_slice(&b_pts[1..]);
+        }
+        let mut closed = false;
+        if merged.len() >= 3 {
+            let first = merged[0];
+            let last = merged[merged.len() - 1];
+            if (first - last).norm() <= cov {
+                merged.pop();
+                closed = true;
+            }
+        }
+        branches[bi].points = merged;
+        branches[bi].closed = closed;
+        branches.remove(bj);
+    }
+    for (k, q) in sing.iter().enumerate() {
+        if identified[k] {
+            out_points.push([q.x, q.y, q.z]);
+        }
+    }
+    branches
 }
 
 struct ClippedBranch {

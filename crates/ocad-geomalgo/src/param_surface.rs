@@ -404,13 +404,16 @@ fn level_normal_sine(
 }
 
 /// The restricted level's UV gradient and its finite-difference Jacobian
-/// (the second derivatives of `F(S(u, v))`) at an interior parameter point.
-/// `None` where the stencil leaves the walk window or evaluation fails.
+/// (the second derivatives of `F(S(u, v))`). `None` where the stencil leaves
+/// the walk window or evaluation fails; `allow_boundary` falls back to a
+/// one-sided stencil at the window edge (a closed seam's critical point sits
+/// on the parameter boundary).
 fn level_gradient_jacobian(
     view: &ImplicitView<'_>,
     ps: &dyn ParamSurface,
     uv: [f64; 2],
     win: &Window,
+    allow_boundary: bool,
 ) -> Option<([[f64; 2]; 2], [f64; 2])> {
     let grad_at = |u: f64, v: f64| -> Option<[f64; 2]> {
         let (_, gu, gv, _, _, _) = level(view, ps, u, v)?;
@@ -422,28 +425,46 @@ fn level_gradient_jacobian(
     let hv = 1.0e-6 * span_v;
     let (ulo, uhi) = (win.0.0.min(win.0.1), win.0.0.max(win.0.1));
     let (vlo, vhi) = (win.1.0.min(win.1.1), win.1.0.max(win.1.1));
-    let up = uv[0] + hu;
-    let um = uv[0] - hu;
-    let vp = uv[1] + hv;
-    let vm = uv[1] - hv;
-    if up > uhi || um < ulo || vp > vhi || vm < vlo {
-        return None;
-    }
     let centre = grad_at(uv[0], uv[1])?;
-    let gpu = grad_at(up, uv[1])?;
-    let gmu = grad_at(um, uv[1])?;
-    let gpv = grad_at(uv[0], vp)?;
-    let gmv = grad_at(uv[0], vm)?;
-    let jac = [
-        [
-            (gpu[0] - gmu[0]) / (2.0 * hu),
-            (gpv[0] - gmv[0]) / (2.0 * hv),
-        ],
-        [
-            (gpu[1] - gmu[1]) / (2.0 * hu),
-            (gpv[1] - gmv[1]) / (2.0 * hv),
-        ],
-    ];
+    let column = |axis: usize, h: f64, lo: f64, hi: f64| -> Option<[f64; 2]> {
+        let x = uv[axis];
+        let at = |delta: f64| -> Option<[f64; 2]> {
+            let p = if axis == 0 {
+                [x + delta, uv[1]]
+            } else {
+                [uv[0], x + delta]
+            };
+            grad_at(p[0], p[1])
+        };
+        if x - h >= lo && x + h <= hi {
+            let gm = at(-h)?;
+            let gp = at(h)?;
+            return Some([(gp[0] - gm[0]) / (2.0 * h), (gp[1] - gm[1]) / (2.0 * h)]);
+        }
+        if !allow_boundary {
+            return None;
+        }
+        if x + 2.0 * h <= hi {
+            let g1 = at(h)?;
+            let g2 = at(2.0 * h)?;
+            return Some([
+                (-3.0 * centre[0] + 4.0 * g1[0] - g2[0]) / (2.0 * h),
+                (-3.0 * centre[1] + 4.0 * g1[1] - g2[1]) / (2.0 * h),
+            ]);
+        }
+        if x - 2.0 * h >= lo {
+            let g1 = at(-h)?;
+            let g2 = at(-2.0 * h)?;
+            return Some([
+                (3.0 * centre[0] - 4.0 * g1[0] + g2[0]) / (2.0 * h),
+                (3.0 * centre[1] - 4.0 * g1[1] + g2[1]) / (2.0 * h),
+            ]);
+        }
+        None
+    };
+    let col_u = column(0, hu, ulo, uhi)?;
+    let col_v = column(1, hv, vlo, vhi)?;
+    let jac = [[col_u[0], col_v[0]], [col_u[1], col_v[1]]];
     Some((jac, centre))
 }
 
@@ -459,7 +480,7 @@ fn level_valley_tangent(
     win: &Window,
     prev: Option<[f64; 2]>,
 ) -> Option<[f64; 2]> {
-    let (jac, _) = level_gradient_jacobian(view, ps, uv, win)?;
+    let (jac, _) = level_gradient_jacobian(view, ps, uv, win, false)?;
     let a = jac[0][0];
     let b = jac[0][1];
     let c = jac[1][0];
@@ -521,7 +542,7 @@ fn level_curvature_radius(
     if level_normal_sine(view, ps, uv[0], uv[1]).is_some_and(|s| s < TANGENT_SIN) {
         return None;
     }
-    let (jac, g) = level_gradient_jacobian(view, ps, uv, win)?;
+    let (jac, g) = level_gradient_jacobian(view, ps, uv, win, false)?;
     let gnorm = (g[0] * g[0] + g[1] * g[1]).sqrt();
     if gnorm <= 1.0e-30 {
         return None;
@@ -547,7 +568,7 @@ fn isolated_level_touch(
     win: &Window,
     tol: f64,
 ) -> Option<Point3<f64>> {
-    let (jac, _) = level_gradient_jacobian(view, ps, seed, win)?;
+    let (jac, _) = level_gradient_jacobian(view, ps, seed, win, true)?;
     let tr = jac[0][0] + jac[1][1];
     let det = jac[0][0] * jac[1][1] - jac[0][1] * jac[1][0];
     // A definite Hessian makes the level's critical point a strict
@@ -559,6 +580,15 @@ fn isolated_level_touch(
     let uvt = refine_level_critical(view, ps, seed, win)?;
     let (f, _, _, _, _, grad) = level(view, ps, uvt[0], uvt[1])?;
     if !level_ok(f, &grad, tol.max(1.0e-9)) {
+        return None;
+    }
+    // Recheck the Hessian at the refined point: on a tangent contact curve
+    // (a double-zero valley) the critical refinement lands on the valley
+    // where the Hessian is rank one, not at an isolated extremum.
+    let (jac, _) = level_gradient_jacobian(view, ps, uvt, win, true)?;
+    let tr = jac[0][0] + jac[1][1];
+    let det = jac[0][0] * jac[1][1] - jac[0][1] * jac[1][0];
+    if tr.abs() <= 1.0e-7 || det <= 1.0e-6 * tr * tr {
         return None;
     }
     ps.point(uvt[0], uvt[1]).ok()
@@ -1232,7 +1262,76 @@ pub fn march_imp_param_in(
         boundary_zero(win.0.0, v);
         boundary_zero(win.0.1, v);
     }
-    if seeds.is_empty() && boundary_curves.is_empty() {
+    // Critical-point candidates for isolated contacts: a grid node whose
+    // level value is a strict local minimum of |F| among same-sign
+    // neighbours marks an extremum of the restricted level touching zero
+    // (a tangency point); the sign-change scan above gives it no seed.
+    let mut touch_seeds: Vec<[f64; 2]> = Vec::new();
+    let mut grid_f: Vec<Option<f64>> = vec![None; nu * nv];
+    for (iu, &u) in us.iter().enumerate() {
+        for (iv, &v) in vs.iter().enumerate() {
+            grid_f[iu * nv + iv] = level(&view, ps, u, v).map(|(f, ..)| f);
+        }
+    }
+    for iu in 0..nu {
+        for iv in 0..nv {
+            let Some(f) = grid_f[iu * nv + iv] else {
+                continue;
+            };
+            let sign = if f > 0.0 {
+                1i32
+            } else if f < 0.0 {
+                -1i32
+            } else {
+                0i32
+            };
+            let mut local = true;
+            let mut neighbours = 0usize;
+            let mut neighbour_sign = 0i32;
+            'neighbours: for du in -1i32..=1 {
+                for dv in -1i32..=1 {
+                    if du == 0 && dv == 0 {
+                        continue;
+                    }
+                    let (ju, jv) = (iu as i32 + du, iv as i32 + dv);
+                    if ju < 0 || jv < 0 || ju >= nu as i32 || jv >= nv as i32 {
+                        continue;
+                    }
+                    let Some(g) = grid_f[ju as usize * nv + jv as usize] else {
+                        continue;
+                    };
+                    let g_sign = if g > 0.0 {
+                        1i32
+                    } else if g < 0.0 {
+                        -1i32
+                    } else {
+                        0i32
+                    };
+                    if sign == 0 {
+                        if g_sign == 0 || (neighbour_sign != 0 && g_sign != neighbour_sign) {
+                            local = false;
+                            break 'neighbours;
+                        }
+                        neighbour_sign = g_sign;
+                    } else if g_sign != sign {
+                        local = false;
+                        break 'neighbours;
+                    }
+                    let weaker = g.abs() < f.abs()
+                        || (g.abs() == f.abs() && (ju as usize, jv as usize) < (iu, iv));
+                    if weaker {
+                        local = false;
+                        break 'neighbours;
+                    }
+                    neighbours += 1;
+                }
+            }
+            if local && neighbours > 0 && (sign != 0 || neighbour_sign != 0) {
+                touch_seeds.push([us[iu], vs[iv]]);
+            }
+        }
+    }
+    if seeds.is_empty() && boundary_curves.is_empty() && touch_seeds.is_empty() {
         return Ok(SurfacePairResult::Empty);
     }
     // -- Walk both directions from every unused seed. The step control is
@@ -1467,6 +1566,60 @@ pub fn march_imp_param_in(
                     sink.push(p);
                     hit_singular = true;
                     break;
+                }
+                // A near-vanishing restricted gradient on a crossing branch
+                // means the walk is entering the point tolerance band around
+                // a degenerate critical point (a cusp or node of the level
+                // set). Refine the critical point and end the line exactly
+                // there so the loose level gate cannot carry the walk across
+                // the band onto the other branch.
+                if let Some((_, gu, gv, su, sv, grad)) = level(&view, ps, cand[0], cand[1]) {
+                    let g2 = gu * gu + gv * gv;
+                    let scale = grad.norm() * su.norm().max(sv.norm()).max(1.0e-300);
+                    let near_critical = scale > 0.0
+                        && g2.sqrt() < 1.0e-3 * scale
+                        && level_normal_sine(&view, ps, cand[0], cand[1])
+                            .is_some_and(|s| s >= TANGENT_SIN);
+                    if near_critical
+                        && let Some(uvt) = refine_level_critical(&view, ps, cand, &win)
+                        && level(&view, ps, uvt[0], uvt[1]).is_some_and(|(f, _, _, _, _, grad)| {
+                            level_ok(f, &grad, tol_point.max(1.0e-9))
+                        })
+                        && level_gradient_jacobian(&view, ps, uvt, &win, true).is_some_and(
+                            |(jac, _)| {
+                                let tr = jac[0][0] + jac[1][1];
+                                let det = jac[0][0] * jac[1][1] - jac[0][1] * jac[1][0];
+                                tr.abs() > 1.0e-12 && det.abs() <= 1.0e-6 * tr * tr
+                            },
+                        )
+                        && {
+                            // A degenerate extremum of a crossing level set
+                            // (a cusp) has both signs around it; a tangent
+                            // contact valley keeps one sign throughout.
+                            let h = 1.0e-3 * wu.max(wv);
+                            let mut pos = false;
+                            let mut neg = false;
+                            for d in [[h, 0.0], [-h, 0.0], [0.0, h], [0.0, -h]] {
+                                let q = [uvt[0] + d[0], uvt[1] + d[1]];
+                                if let Some((f, ..)) = level(&view, ps, q[0], q[1]) {
+                                    if f > 0.0 {
+                                        pos = true;
+                                    }
+                                    if f < 0.0 {
+                                        neg = true;
+                                    }
+                                }
+                            }
+                            pos && neg
+                        }
+                        && let Ok(pt) = ps.point(uvt[0], uvt[1])
+                        && (pt - p).norm() <= 1.0e-3 * extent.max(1.0)
+                    {
+                        sink.push(pt);
+                        uv = uvt;
+                        hit_singular = true;
+                        break;
+                    }
                 }
                 let chord = p - last_p;
                 let norme = chord.norm_squared();
@@ -1853,6 +2006,15 @@ pub fn march_imp_param_in(
             {
                 isolated.push(point);
             }
+        }
+    }
+    for seed in &touch_seeds {
+        if let Some(point) = isolated_level_touch(&view, ps, *seed, &win, tol_point)
+            && isolated
+                .iter()
+                .all(|q| (q - point).norm() > extent * 1.0e-6)
+        {
+            isolated.push(point);
         }
     }
     let mut curves = boundary_curves;
@@ -2488,9 +2650,115 @@ fn polyline_length(poly: &[Point3<f64>]) -> f64 {
     poly.windows(2).map(|seg| (seg[1] - seg[0]).norm()).sum()
 }
 
+/// Truncates a closed polyline that runs out along itself and retraces its
+/// way back (a folded patch edge whose parameter edge doubles back, the
+/// reference's unfolded arc) at its farthest point from the start. `link`
+/// is the closed-end and retrace tolerance in 3D.
+fn unfold_polyline(points: Vec<Point3<f64>>, link: f64) -> Vec<Point3<f64>> {
+    let n = points.len();
+    if n < 5 {
+        return points;
+    }
+    let start = points[0];
+    let end = points[n - 1];
+    if (start - end).norm() > link {
+        return points;
+    }
+    let mut far = 0usize;
+    let mut far_d = -1.0f64;
+    for (i, p) in points.iter().enumerate() {
+        let d = (p - start).norm_squared();
+        if d > far_d {
+            far_d = d;
+            far = i;
+        }
+    }
+    if far == 0 || far + 1 >= n {
+        return points;
+    }
+    let out = &points[..=far];
+    let back: Vec<Point3<f64>> = points[far..].iter().rev().copied().collect();
+    let length = |w: &[Point3<f64>]| -> f64 { w.windows(2).map(|s| (s[1] - s[0]).norm()).sum() };
+    let size = length(out);
+    if size <= 1.0e-300 {
+        return points;
+    }
+    let along = |path: &[Point3<f64>], f: f64| -> Point3<f64> {
+        let mut left = f * length(path);
+        for s in path.windows(2) {
+            let step = (s[1] - s[0]).norm();
+            if left <= step && step > 0.0 {
+                let r = left / step;
+                return s[0] + (s[1] - s[0]) * r;
+            }
+            left -= step;
+        }
+        path.last().copied().unwrap_or(start)
+    };
+    let tol = link.max(1.0e-3 * size);
+    let retraces = [0.25, 0.5, 0.75]
+        .iter()
+        .all(|&f| (along(out, f) - along(&back, f)).norm() <= tol);
+    if retraces {
+        points[..=far].to_vec()
+    } else {
+        points
+    }
+}
+
+/// Collapsed window edges (poles) of a parametric carrier: a boundary side
+/// whose sampled points all collapse onto one 3D point (a sphere's pole, a
+/// cone apex or a triangle patch's corner). Those points carry no regular
+/// surface normal and are outside the stepping machinery.
+fn surface_poles(ps: &dyn ParamSurface, win: &Window, extent: f64) -> Vec<Point3<f64>> {
+    let ((u0, u1), (v0, v1)) = *win;
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()) {
+        return Vec::new();
+    }
+    let collapse_tol = (extent * 1.0e-7).max(1.0e-12);
+    let mut poles: Vec<Point3<f64>> = Vec::new();
+    let mut sample = |a: [f64; 2], b: [f64; 2]| {
+        const SAMPLES: usize = 9;
+        let mut pts = Vec::with_capacity(SAMPLES);
+        for k in 0..SAMPLES {
+            let t = k as f64 / (SAMPLES - 1) as f64;
+            let Ok(p) = ps.point(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t) else {
+                return;
+            };
+            if !p.iter().all(|c| c.is_finite()) {
+                return;
+            }
+            pts.push(p);
+        }
+        let first = pts[0];
+        if pts.iter().all(|p| (*p - first).norm() <= collapse_tol) {
+            let mut sum = Vector3::new(0.0, 0.0, 0.0);
+            for p in &pts {
+                sum += p.coords;
+            }
+            let mean = Point3::from(sum / SAMPLES as f64);
+            if poles
+                .iter()
+                .all(|q| (*q - mean).norm() > collapse_tol * 4.0)
+            {
+                poles.push(mean);
+            }
+        }
+    };
+    if u0 != u1 {
+        sample([u0, v0], [u0, v1]);
+        sample([u1, v0], [u1, v1]);
+    }
+    if v0 != v1 {
+        sample([u0, v0], [u1, v0]);
+        sample([u0, v1], [u1, v1]);
+    }
+    poles
+}
+
 fn boundary_sides(ps: &dyn ParamSurface, win: &Window) -> Vec<Vec<Point3<f64>>> {
     let ((u0, u1), (v0, v1)) = *win;
-    const SAMPLES: usize = 129;
+    const SAMPLES: usize = 257;
     let mut sides = Vec::new();
     let mut sample = |a: [f64; 2], b: [f64; 2]| {
         let pts: Vec<Point3<f64>> = (0..=SAMPLES)
@@ -2501,7 +2769,9 @@ fn boundary_sides(ps: &dyn ParamSurface, win: &Window) -> Vec<Vec<Point3<f64>>> 
             })
             .collect();
         if pts.len() == SAMPLES + 1 {
-            sides.push(pts);
+            let length = polyline_length(&pts);
+            let unfolded = unfold_polyline(pts, 1.0e-7 * length.max(1.0e-30));
+            sides.push(unfolded);
         }
     };
     if u0.is_finite() && v0.is_finite() && v1.is_finite() && u0 != u1 {
@@ -2523,13 +2793,13 @@ fn boundary_sides(ps: &dyn ParamSurface, win: &Window) -> Vec<Vec<Point3<f64>>> 
 /// crossing (two patches meeting along a shared boundary) yields the
 /// 3D-coincident boundary curve: sample each natural window side and
 /// match whole sides whose every sample lies on the other side's polyline.
-fn coincident_boundary_curves(
+fn coincident_boundary_polylines(
     a: &dyn ParamSurface,
     b: &dyn ParamSurface,
     win_a: &Window,
     win_b: &Window,
     extent: f64,
-) -> Vec<crate::surface_surface::SectionCurve> {
+) -> Vec<Vec<Point3<f64>>> {
     let tol = 1.0e-6 * extent.max(1.0);
     let sides_a = boundary_sides(a, win_a);
     let sides_b = boundary_sides(b, win_b);
@@ -2561,7 +2831,73 @@ fn coincident_boundary_curves(
             }
         }
     }
+    // A patch side can also lie on the other carrier's interior (an ordinary
+    // curve of the other surface rather than a boundary of it): project each
+    // side onto the other carrier and keep the runs that land on it.
+    let side_runs = |from: &dyn ParamSurface,
+                     from_win: &Window,
+                     onto: &dyn ParamSurface,
+                     onto_win: &Window|
+     -> Vec<Vec<Point3<f64>>> {
+        let mut runs = Vec::new();
+        // Only an exact coincidence (surface-evaluation rounding) counts:
+        // a boundary grazing the other carrier near a high-order contact
+        // lies within the loose boundary tolerance without being on it.
+        let side_tol = 1.0e-9 * extent.max(1.0);
+        let min_run = 1.0e-4 * extent.max(1.0);
+        let center = [
+            0.5 * (onto_win.0.0 + onto_win.0.1),
+            0.5 * (onto_win.1.0 + onto_win.1.1),
+        ];
+        for side in boundary_sides(from, from_win) {
+            if polyline_length(&side) <= min_run {
+                continue;
+            }
+            let mut run: Vec<Point3<f64>> = Vec::new();
+            let mut start_uv = center;
+            for p in side {
+                match project_param(onto, p, start_uv, onto_win) {
+                    Some((uv, dist)) if dist <= side_tol => {
+                        start_uv = uv;
+                        run.push(p);
+                    }
+                    _ => {
+                        if run.len() >= 2 && polyline_length(&run) > min_run {
+                            runs.push(std::mem::take(&mut run));
+                        } else {
+                            run.clear();
+                        }
+                    }
+                }
+            }
+            if run.len() >= 2 && polyline_length(&run) > min_run {
+                runs.push(run);
+            }
+        }
+        runs
+    };
+    for run in side_runs(a, win_a, b, win_b)
+        .into_iter()
+        .chain(side_runs(b, win_b, a, win_a))
+    {
+        let duplicate = found
+            .iter()
+            .any(|f| poly_close(&run, f) || poly_close(f, &run));
+        if !duplicate {
+            found.push(run);
+        }
+    }
     found
+}
+
+fn coincident_boundary_curves(
+    a: &dyn ParamSurface,
+    b: &dyn ParamSurface,
+    win_a: &Window,
+    win_b: &Window,
+    extent: f64,
+) -> Vec<crate::surface_surface::SectionCurve> {
+    coincident_boundary_polylines(a, b, win_a, win_b, extent)
         .iter()
         .filter_map(|points| polyline_to_spline(points))
         .collect()
@@ -3140,7 +3476,10 @@ fn drop_covered_lines(lines: &mut Vec<Vec<Point3<f64>>>, ends: &mut Vec<(bool, b
             continue;
         }
         let line_k = &lines[k];
-        if line_k.len() < 4 {
+        if line_k.len() < 4 || polyline_length(line_k) <= 2.0 * cover {
+            // A sliver shorter than the coverage diameter is covered by an
+            // endpoint neighborhood alone; the reference keeps those seam
+            // slivers as separate section pieces.
             continue;
         }
         let stride = (line_k.len() / 128).max(1);
@@ -3555,7 +3894,7 @@ fn refine_tangency(joint: &Joint, x0: &[f64; 4]) -> Option<[f64; 4]> {
     let norm2 = |r: &[f64; 6]| r.iter().map(|v| v * v).sum::<f64>();
     let mut r = tangency_residual(joint, &x)?;
     let mut res = norm2(&r);
-    for _ in 0..24 {
+    for _ in 0..64 {
         if res.sqrt() <= 1.0e-13 {
             return Some(x);
         }
@@ -3580,7 +3919,23 @@ fn refine_tangency(joint: &Joint, x0: &[f64; 4]) -> Option<[f64; 4]> {
             }
             rhs[a] = -(0..6).map(|row| jac[row][a] * r[row]).sum::<f64>();
         }
-        let delta = solve(&gram, &rhs)?;
+        // Degenerate tangency loci (a rank-deficient residual Jacobian, as
+        // at a polynomial isolated touch) make the normal equations
+        // singular; fall back to Levenberg-Marquardt damping.
+        let trace = (0..4).map(|i| gram[i][i]).sum::<f64>();
+        let mut delta = None;
+        for lambda in [0.0, 1.0e-12, 1.0e-8, 1.0e-4, 1.0e-2] {
+            let mut damped = gram;
+            let add = lambda * trace.max(1.0e-30);
+            for (i, row) in damped.iter_mut().enumerate() {
+                row[i] += add;
+            }
+            if let Some(d) = solve(&damped, &rhs) {
+                delta = Some(d);
+                break;
+            }
+        }
+        let delta = delta?;
         let mut alpha = 1.0;
         let mut accepted = false;
         for _ in 0..8 {
@@ -3968,7 +4323,7 @@ fn tangent_contact_seeds(
     tris_a: &[MeshTri],
     tris_b: &[MeshTri],
     tol: f64,
-) -> Vec<[f64; 4]> {
+) -> (Vec<[f64; 4]>, Vec<Point3<f64>>) {
     let mean_diag = |tris: &[MeshTri]| -> f64 {
         let sum: f64 = tris
             .iter()
@@ -4006,6 +4361,7 @@ fn tangent_contact_seeds(
     let mut candidates: Vec<[f64; 4]> = Vec::new();
     let mut collect = |verts: &[(Point3<f64>, [f64; 2])], tris: &[MeshTri], swap: bool| {
         for (p, uv) in verts {
+            let mut best: Option<(f64, [f64; 2])> = None;
             for tri in tris {
                 let (lo, hi) = tri.bbox();
                 if p.x < lo.x - near_tol
@@ -4020,9 +4376,11 @@ fn tangent_contact_seeds(
                 let Some((dist, uv_other)) = closest_on_triangle(*p, tri) else {
                     continue;
                 };
-                if dist > near_tol {
-                    continue;
+                if dist <= near_tol && best.is_none_or(|(d, _)| dist < d) {
+                    best = Some((dist, uv_other));
                 }
+            }
+            if let Some((_, uv_other)) = best {
                 let x = if swap {
                     [uv_other[0], uv_other[1], uv[0], uv[1]]
                 } else {
@@ -4034,19 +4392,110 @@ fn tangent_contact_seeds(
     };
     collect(&va, tris_b, false);
     collect(&vb, tris_a, true);
-    let mut seeds = Vec::new();
+    // Pre-filter and thin the raw candidates before the expensive tangency
+    // solve: a mesh-contact candidate can only lie on a tangent contact if
+    // the two carriers' normals are already nearly parallel there, and
+    // neighbouring vertices of one contact patch yield the same solve.
+    let mut thinned: Vec<([f64; 4], Point3<f64>)> = Vec::new();
+    let mut touch_cands: Vec<([f64; 4], Point3<f64>)> = Vec::new();
     for mut x in candidates {
         joint.clamp(&mut x);
-        if refine_tangent_seed(joint, &mut x, tol) {
-            let duplicate = seeds
+        let Some((pa, _, d)) = joint.eval(&x) else {
+            continue;
+        };
+        let n1 = d[0].cross(&d[1]);
+        let n2 = d[2].cross(&d[3]);
+        let (n1n, n2n) = (n1.norm(), n2.norm());
+        if !touch_cands
+            .iter()
+            .any(|(_, qp)| (*qp - pa).norm() <= near_tol * 0.4)
+        {
+            touch_cands.push((x, pa));
+        }
+        if n1n <= 1.0e-30 || n2n <= 1.0e-30 {
+            continue;
+        }
+        if n1.cross(&n2).norm() > 0.5 * n1n * n2n {
+            continue;
+        }
+        let duplicate = thinned.iter().any(|(q, qp)| {
+            (0..4).all(|k| (q[k] - x[k]).abs() <= 1.0e-6) || (*qp - pa).norm() <= near_tol * 0.5
+        });
+        if !duplicate {
+            thinned.push((x, pa));
+        }
+    }
+    let mut touches: Vec<Point3<f64>> = Vec::new();
+    for (x, _) in &touch_cands {
+        if let Some(point) = isolated_touch_from_candidate(joint, x, tol)
+            && touches
                 .iter()
-                .any(|q: &[f64; 4]| (0..4).all(|k| (q[k] - x[k]).abs() <= 1.0e-6));
+                .all(|q| (*q - point).norm() > near_tol * 0.25)
+        {
+            touches.push(point);
+        }
+    }
+    let mut seeds: Vec<[f64; 4]> = Vec::new();
+    let mut seed_pts: Vec<Point3<f64>> = Vec::new();
+    for (mut x, _) in thinned {
+        if refine_tangent_seed(joint, &mut x, tol)
+            && let Some((pa, _, _)) = joint.eval(&x)
+        {
+            let duplicate = seeds.iter().zip(seed_pts.iter()).any(|(q, qp)| {
+                (0..4).all(|k| (q[k] - x[k]).abs() <= 1.0e-6)
+                    || (*qp - pa).norm() <= near_tol * 0.25
+            });
             if !duplicate {
                 seeds.push(x);
+                seed_pts.push(pa);
             }
         }
     }
-    seeds
+    (seeds, touches)
+}
+
+/// Solves a mesh-contact candidate onto the tangency locus and accepts it
+/// only when the solution is an isolated touch (no tangent curve passes
+/// through it): coincident points, parallel normals and a rank-four
+/// tangency Jacobian inside both carriers' windows.
+fn isolated_touch_from_candidate(
+    joint: &Joint<'_>,
+    seed: &[f64; 4],
+    tol: f64,
+) -> Option<Point3<f64>> {
+    let tx = refine_tangency(joint, seed)?;
+    let inside = (0..4).all(|k| {
+        let (lo, hi) = match k {
+            0 => joint.win_a.0,
+            1 => joint.win_a.1,
+            2 => joint.win_b.0,
+            _ => joint.win_b.1,
+        };
+        let (lo, hi) = (lo.min(hi), lo.max(hi));
+        let pad = 1.0e-9 * (hi - lo).abs().max(1.0);
+        tx[k] >= lo - pad && tx[k] <= hi + pad
+    });
+    if !inside {
+        return None;
+    }
+    let (pa, pb, d) = joint.eval(&tx)?;
+    if (pa - pb).norm() > tol * 1.0e-3 {
+        return None;
+    }
+    let n1 = d[0].cross(&d[1]);
+    let n2 = d[2].cross(&d[3]);
+    let denom = n1.norm() * n2.norm();
+    if denom <= 1.0e-300 || n1.cross(&n2).norm() / denom >= TANGENT_SIN {
+        return None;
+    }
+    // A tangent contact curve also satisfies coincidence and parallel
+    // normals at every point; its tangency Jacobian keeps the curve's null
+    // direction. Only a rank-deficient solve without a curve direction is
+    // an isolated touch.
+    if tangency_null_direction(joint, &tx).is_some() {
+        return None;
+    }
+    Some(pa)
 }
 
 /// Records a walk endpoint: an endpoint within the dedup spacing replaces
@@ -4310,6 +4759,7 @@ fn march_param_pair_impl(
     };
 
     let mut seeds: Vec<[f64; 4]> = Vec::new();
+    let mut touch_points: Vec<Point3<f64>> = Vec::new();
     if let Some(start) = forced_seed {
         let mut x = start;
         let ok = refine_start(&joint, &mut x, tol * 1.0e-3);
@@ -4457,10 +4907,30 @@ fn march_param_pair_impl(
                 seeds.push(x);
             }
         }
-        if seeds.is_empty() {
-            seeds = tangent_contact_seeds(
-                &joint, a, b, &mesh_a, &mesh_b, nu_a, nv_a, nu_b, nv_b, &tris_a, &tris_b, tol,
-            );
+        // Tangent contacts are seeded beside the crossing seeds, ahead of
+        // them: a tangent curve (or an isolated touch) between two patches
+        // whose meshes otherwise cross can leave no triangle-interference
+        // seed along it, and a near-tangent crossing seed would walk only a
+        // stretch of the curve and prune the true tangent seeds behind it.
+        let (tangent_seeds, tangent_touches) = tangent_contact_seeds(
+            &joint, a, b, &mesh_a, &mesh_b, nu_a, nv_a, nu_b, nv_b, &tris_a, &tris_b, tol,
+        );
+        for point in tangent_touches {
+            if touch_points
+                .iter()
+                .all(|q| (*q - point).norm() > extent * 1.0e-6)
+            {
+                touch_points.push(point);
+            }
+        }
+        let crossing = std::mem::take(&mut seeds);
+        for x in tangent_seeds.into_iter().chain(crossing) {
+            if seeds
+                .iter()
+                .all(|q| (0..4).any(|k| (q[k] - x[k]).abs() > 1.0e-6))
+            {
+                seeds.push(x);
+            }
         }
     }
     if seeds.is_empty() {
@@ -4470,6 +4940,9 @@ fn march_param_pair_impl(
         }
         if let Some(curve) = near_contact_corner_curve(a, b, &win_a, &win_b, tol) {
             return Ok(SurfacePairResult::Curves(vec![curve]));
+        }
+        if !touch_points.is_empty() {
+            return Ok(SurfacePairResult::Points(touch_points));
         }
         return Ok(SurfacePairResult::Empty);
     }
@@ -4538,9 +5011,12 @@ fn march_param_pair_impl(
             continue;
         };
         // The seed prune (the reference's IsPointOnLine over the walked
-        // lines with the deflection as the tolerance): a seed on walked
-        // territory is covered, no new walk.
-        if covered(&lines, &indices, pa, fleche) {
+        // lines): a seed on walked territory is covered, no new walk. The
+        // floor stays at the geometric tolerance — the line's own point
+        // spacing supplies the reach, so a seed beyond a walk's end is not
+        // swallowed by the deflection budget.
+        let seed_cover = (extent * 1.0e-5).max(tol);
+        if covered(&lines, &indices, pa, seed_cover) {
             continue;
         }
         let metric = |d: &[Vector3<f64>; 4]| -> f64 {
@@ -4610,7 +5086,6 @@ fn march_param_pair_impl(
             // parameter delta that moves the 3D point by the tolerance).
             let mut step_reso = [tol * 1.0e4; 4];
             let mut prev_t3 = None::<Vector3<f64>>;
-            let mut blind = 0usize;
             // The state at the last committed point: the tangent (3D + the
             // per-surface uv velocity pairs) the deflection gates compare
             // against. Retries never advance it.
@@ -4641,17 +5116,26 @@ fn march_param_pair_impl(
                 let cross_n = cross.norm();
                 let tangent = if seed_tangent {
                     // Tangent-contact following: the common-zone direction
-                    // is the tangency residual's null direction; when it
-                    // cannot be re-established, step straight on along the
-                    // previous tangent for a few blind steps.
+                    // is the tangency residual's null direction; when that
+                    // direction cannot be re-established (the tangency
+                    // Jacobian drops rank along a symmetric contact), step
+                    // straight on along the previous tangent projected into
+                    // the current tangent planes.
                     if let Some(t) = tangency_heading(&joint, &x, &d, prev_t3) {
-                        blind = 0;
                         t
-                    } else if let Some(pt) = prev_t3
-                        && blind < 4
-                    {
-                        blind += 1;
-                        pt
+                    } else if let Some(pt) = prev_t3 {
+                        let mut t = pt;
+                        if n1n > 1.0e-30 {
+                            t -= n1 * (t.dot(&n1) / (n1n * n1n));
+                        }
+                        if n2n > 1.0e-30 {
+                            t -= n2 * (t.dot(&n2) / (n2n * n2n));
+                        }
+                        let l = t.norm();
+                        if l <= 1.0e-12 {
+                            break;
+                        }
+                        t / l
                     } else {
                         break;
                     }
@@ -5679,19 +6163,145 @@ fn march_param_pair_impl(
             }
         }
     }
+    // Shared patch-boundary arcs are part of the intersection whether or
+    // not interior curves also exist (the reference's boundary-coincidence
+    // arcs beside the traced pieces). Their ends are hard: a boundary arc
+    // meeting a transversal branch at a patch corner keeps the corner as a
+    // curve endpoint instead of being spliced through it.
+    for side in coincident_boundary_polylines(a, b, &win_a, &win_b, extent) {
+        if polyline_to_spline(&side).is_some() {
+            boxes.push(polyline_bbox(&side));
+            indices.push(LineIndex::build(&side));
+            lines.push(side);
+            ends.push((true, true));
+        }
+    }
     stitch(&mut lines, &mut ends, extent * 5.0e-4);
-    if lines.is_empty() {
-        let mut points: Vec<Point3<f64>> = Vec::new();
-        for seed in &seeds {
-            if let Some(point) = isolated_pair_touch(&joint, seed, tol)
-                && points.iter().all(|q| (q - point).norm() > extent * 1.0e-6)
-            {
-                points.push(point);
+    drop_covered_lines(&mut lines, &mut ends, extent * 1.0e-5);
+    boxes.clear();
+    indices.clear();
+    for line in &lines {
+        boxes.push(polyline_bbox(line));
+        indices.push(LineIndex::build(line));
+    }
+    // Snap curve ends that stopped just short of a shared patch corner onto
+    // the exact corner: near a singular corner the walk's deflection gate
+    // ends a few steps early, and the branches meeting there must share the
+    // exact vertex.
+    let corner_tol = 1.0e-6 * extent.max(1.0);
+    let mut corners: Vec<Point3<f64>> = Vec::new();
+    let corners_of = |ps: &dyn ParamSurface, win: &Window| -> Vec<Point3<f64>> {
+        let mut out = Vec::new();
+        for u in [win.0.0, win.0.1] {
+            for v in [win.1.0, win.1.1] {
+                if let Ok(p) = ps.point(u, v) {
+                    out.push(p);
+                }
             }
         }
-        if !points.is_empty() {
-            return Ok(SurfacePairResult::Points(points));
+        out
+    };
+    let ca = corners_of(a, &win_a);
+    let cb = corners_of(b, &win_b);
+    for p in &ca {
+        if cb.iter().any(|q| (*q - *p).norm() <= corner_tol)
+            && corners.iter().all(|c| (*c - *p).norm() > corner_tol)
+        {
+            corners.push(*p);
         }
+    }
+    for q in &cb {
+        if ca.iter().any(|p| (*p - *q).norm() <= corner_tol)
+            && corners.iter().all(|c| (*c - *q).norm() > corner_tol)
+        {
+            corners.push(*q);
+        }
+    }
+    let snap_radius = extent * 5.0e-3;
+    let snap_end = |p: &mut Point3<f64>| {
+        let mut best = snap_radius;
+        let mut target = None;
+        for c in &corners {
+            let d = (*c - *p).norm();
+            if d < best {
+                best = d;
+                target = Some(*c);
+            }
+        }
+        if let Some(c) = target {
+            *p = c;
+        }
+    };
+    for line in &mut lines {
+        let n = line.len();
+        if n > 0 {
+            snap_end(&mut line[0]);
+            if n > 1 {
+                snap_end(&mut line[n - 1]);
+            }
+        }
+    }
+    // Collapsed-edge poles lying on the other carrier are isolated contact
+    // points when no walked branch ends there (the reference's pole rule: a
+    // pole on the other surface where no arc ends touches it alone).
+    let pole_tol = (extent * 1.0e-7).max(tol * 1.0e-3);
+    let on_tol = tol.max(extent * 1.0e-7);
+    let poles_a = surface_poles(a, &win_a, extent);
+    let poles_b = surface_poles(b, &win_b, extent);
+    for (pole, other, other_win, other_poles) in [
+        (&poles_a, b, &win_b, &poles_b),
+        (&poles_b, a, &win_a, &poles_a),
+    ] {
+        let center = [
+            0.5 * (other_win.0.0 + other_win.0.1),
+            0.5 * (other_win.1.0 + other_win.1.1),
+        ];
+        for p in pole.iter() {
+            let shared = other_poles.iter().any(|q| (*q - *p).norm() <= on_tol);
+            let projected =
+                project_param(other, *p, center, other_win).is_some_and(|(_, dist)| dist <= on_tol);
+            if (shared || projected)
+                && touch_points
+                    .iter()
+                    .all(|q| (*q - *p).norm() > pole_tol * 100.0)
+            {
+                touch_points.push(*p);
+            }
+        }
+    }
+    // Isolated tangent touches ride beside the curves (a rank-four tangency
+    // seed or a mesh-contact point that leaves no branch to walk).
+    let mut isolated: Vec<Point3<f64>> = Vec::new();
+    let mut add_isolated = |point: Point3<f64>| {
+        let on_line = lines
+            .iter()
+            .zip(indices.iter())
+            .any(|(line, index)| index.near(line, point, (extent * 1.0e-3).max(tol)));
+        if !on_line
+            && isolated
+                .iter()
+                .all(|q| (*q - point).norm() > extent * 1.0e-6)
+        {
+            isolated.push(point);
+        }
+    };
+    for point in &touch_points {
+        add_isolated(*point);
+    }
+    for seed in &seeds {
+        if let Some(point) = isolated_pair_touch(&joint, seed, tol) {
+            add_isolated(point);
+        }
+    }
+    if !isolated.is_empty() {
+        return Ok(match finish(lines) {
+            SurfacePairResult::Empty => SurfacePairResult::Points(isolated),
+            SurfacePairResult::Curves(curves) => SurfacePairResult::Mixed {
+                curves,
+                points: isolated,
+            },
+            other => other,
+        });
     }
     Ok(finish(lines))
 }
