@@ -4492,3 +4492,23 @@ edge-dist 诊断, 已撤) 截面端点在两面曲面上、域内, 但距所有�
   1-3 单位处面内软停, 未达 s0 边界; piece7|8 在 v_a≈98.59 处被
   成员判定切成两段 (端点差 0.041 不接, 离面门对 march 折线噪声
   的敏感性)。下片: 截面端点延伸到边界 pave + 网络顶点合并。
+
+### 62.12 成员判定的 reached 门 (同片第七轮)
+
+- 62.11 后的诊断 (piece dump + kept ranges 实测): 截面 kept 区间在
+  v_a≈98.59 有 0.041 的洞、下端在 v_a≈1.02 被切 — 签名采样点落在
+  march 插值样条上, 偏离真面挠度级 (bulge 区最大), 而 62.6 的离面
+  门是 t.linear=1e-9 → 真实截面上的噪声误杀。参考对应物 =
+  BOPTools_AlgoTools2D 的 ComputeTolerance (按曲线-面实际偏差重算
+  容差)。落地: SectionData.reached = 沿截面 17 采样对两面投影的
+  最大偏差; inside_face/inside_faces 增 gate 参数, 三个截面派生
+  调用点 (trim 的 inside_every、签名、host_inside) 门 = 
+  max(t.linear, reached); edge_face_hits (精确边点) 维持 t.linear。
+  domain winding 的线性容差同随 gate。
+- 现态: bug32701 仍 chain 3 of 11 (98.59 洞未消 — 说明该洞的成因
+  不是/不只是离面门, 需下片对 98.5-98.7 区间做逐样本双面判定
+  插桩定位哪侧翻转)。作为 ComputeTolerance 形状的加固落地:
+  全扫 89/31 与 A1 逐案一致 (sliceA3), 哨兵 bug271/bug567_2 绿,
+  bool 套件一致, modeling 25 全绿。
+- 剩余墙 (不变): 三条 iso-u 竖档下端离极点 1-3 单位软停 + t_2/t_5
+  竖档 98.59 洞 — 下片先插桩"哪侧在 98.59 翻转"再定修法。

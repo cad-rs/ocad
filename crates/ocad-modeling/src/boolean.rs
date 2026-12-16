@@ -325,6 +325,53 @@ fn face_pcurves(
 /// different face pairs — transversal pairs and the same-domain imprint
 /// alike, with either parametrization — and the section table dedups by
 /// curve equality, so the parametrizations must agree first.
+/// The curve's actual maximum deviation from its bordering faces'
+/// surfaces (the reference's ComputeTolerance shape): sample the curve,
+/// project each sample onto every bordering face, and take the largest
+/// miss. March-interpolated sections sit deflection-scale off the true
+/// intersection, so membership probes on them gate at this distance.
+fn section_reached(curve: &SectionCurve, faces: &[(Side, FaceId)], a: &Body, b: &Body) -> f64 {
+    let sample = |param: f64| -> Option<Point3<f64>> {
+        match curve {
+            SectionCurve::Line(l) => Some(l.point(param)),
+            SectionCurve::Circle(c) => Some(c.point(param)),
+            SectionCurve::Ellipse(e) => Some(e.point(param)),
+            SectionCurve::Parabola(p) => Some(p.point(param)),
+            SectionCurve::Hyperbola(h) => Some(h.point(param)),
+            SectionCurve::Spline(s) => s.point(param).ok(),
+        }
+    };
+    // Closed-form sections (the analytic ladder's lines and circles, the
+    // conics) are exact: only march-interpolated splines deviate.
+    let (lo, hi) = match curve {
+        SectionCurve::Line(_)
+        | SectionCurve::Circle(_)
+        | SectionCurve::Ellipse(_)
+        | SectionCurve::Parabola(_)
+        | SectionCurve::Hyperbola(_) => return 0.0,
+        SectionCurve::Spline(s) => s.domain(),
+    };
+    let mut reached = 0.0f64;
+    for k in 0..=16 {
+        let param = lo + (hi - lo) * k as f64 / 16.0;
+        let Some(p) = sample(param) else {
+            continue;
+        };
+        for (side, face) in faces {
+            let body = side.body(a, b);
+            let Ok(geometry) = body.face(*face) else {
+                continue;
+            };
+            if let Ok((u, v)) = ocad_topoalgo::surface_to_uv(&geometry.surface, p) {
+                if let Ok(foot) = ocad_topoalgo::uv_to_surface_point(&geometry.surface, u, v) {
+                    reached = reached.max((foot - p).norm());
+                }
+            }
+        }
+    }
+    reached
+}
+
 fn canonical_section(curve: SectionCurve) -> SectionCurve {
     match curve {
         SectionCurve::Line(l) => {
@@ -376,6 +423,13 @@ struct SectionData {
     /// curve exists), so pieces must lie STRICTLY inside the host face —
     /// a piece riding the host's boundary would double the boundary ring.
     same_domain: bool,
+    /// The curve's actual maximum deviation from its bordering faces'
+    /// surfaces (the reached tolerance, the reference's ComputeTolerance):
+    /// the march interpolates walked points, so the interpolation sits
+    /// deflection-scale off the true intersection, and every membership
+    /// probe on the curve must gate at this distance, not at the
+    /// point-coincidence tolerance.
+    reached: f64,
 }
 
 /// One trimmed piece of a section curve, inside every bordering face.
@@ -540,6 +594,15 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                         .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?
                 }
             };
+            if crate::trace::channel_enabled("split") {
+                let tag = match &result {
+                    ocad_geomalgo::SurfacePairResult::Empty => "Empty".to_string(),
+                    ocad_geomalgo::SurfacePairResult::Same => "Same".to_string(),
+                    ocad_geomalgo::SurfacePairResult::Curves(cs) => format!("Curves {}", cs.len()),
+                    _ => "Other".to_string(),
+                };
+                crate::trace!("split", "pair {face_a:?}x{face_b:?}: {tag}");
+            }
             match result {
                 ocad_geomalgo::SurfacePairResult::Empty => {}
                 ocad_geomalgo::SurfacePairResult::Same => {
@@ -597,6 +660,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                                         curve: section_curve,
                                         faces: vec![(Side::A, face_a), (Side::B, face_b)],
                                         same_domain: true,
+                                        reached: 0.0,
                                     });
                                 }
                             }
@@ -625,11 +689,24 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                                     existing.faces.push(pair);
                                 }
                             }
+                            existing.reached = existing.reached.max(section_reached(
+                                &existing.curve,
+                                &existing.faces,
+                                a,
+                                b,
+                            ));
                         } else {
+                            let reached = section_reached(
+                                &curve,
+                                &[(Side::A, face_a), (Side::B, face_b)],
+                                a,
+                                b,
+                            );
                             section_data.push(SectionData {
                                 curve,
                                 faces: vec![(Side::A, face_a), (Side::B, face_b)],
                                 same_domain: false,
+                                reached,
                             });
                         }
                     }
@@ -692,10 +769,11 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
             };
             let host_inside = |side: Side, face: ocad_topo::FaceId| {
                 let body = side.body(a, b);
+                let gate = t.linear.max(section.reached);
                 if section.same_domain {
                     inside_face_strict(body, face, mid, t)
                 } else {
-                    inside_face(body, face, mid, t)
+                    inside_face_gate(body, face, mid, gate)
                 }
             };
             piece.faces = section
@@ -1224,8 +1302,10 @@ fn trim_section(
         .collect();
     cuts.sort_by(|x, y| x.total_cmp(y));
     dedup_params(&mut cuts, t);
+    // Curve-derived probes gate at the section's reached tolerance.
+    let gate = t.linear.max(section.reached);
     let inside_every =
-        |param: f64| -> bool { inside_faces(a, b, &section.faces, point_at(param), t) };
+        |param: f64| -> bool { inside_faces_gate(a, b, &section.faces, point_at(param), gate) };
     match curve {
         SectionCurve::Ellipse(_) | SectionCurve::Parabola(_) | SectionCurve::Hyperbola(_) => {
             // The closed-form conic sections carry no boolean trim window
@@ -1404,7 +1484,7 @@ fn membership_signature_cuts(
                         Ok(ocad_topoalgo::DomainSide::Outside)
                     )
                 }
-                None => inside_face(body, *face, p, t),
+                None => inside_face_gate(body, *face, p, t.linear.max(section.reached)),
             };
             if !hit {
                 return Some(false);
@@ -1469,20 +1549,22 @@ fn corners_of(min: Point3<f64>, max: Point3<f64>) -> Vec<Point3<f64>> {
 }
 
 /// The point lies inside at least one bordering face of *each* operand
-/// side (a section piece sits on one half of a split wall, not on all).
-fn inside_faces(
+/// side (a section piece sits on one half of a split wall, not on all),
+/// gating at a caller-supplied off-surface distance (the section's
+/// reached tolerance for curve-derived probes).
+fn inside_faces_gate(
     a: &Body,
     b: &Body,
     faces: &[(Side, FaceId)],
     point: Point3<f64>,
-    t: &Tolerances,
+    gate: f64,
 ) -> bool {
     for side in [Side::A, Side::B] {
         let own = side.body(a, b);
         let hit = faces
             .iter()
             .filter(|(s, _)| *s == side)
-            .any(|(_, face)| inside_face(own, *face, point, t));
+            .any(|(_, face)| inside_face_gate(own, *face, point, gate));
         if !hit {
             return false;
         }
@@ -1540,6 +1622,15 @@ fn unwrap_near(raw: f64, base: f64) -> f64 {
 /// would drop the piece and leave the partition unclosable. The void case
 /// (`Outside`, e.g. a piece crossing a hole in the face) still drops.
 fn inside_face(body: &Body, face: FaceId, point: Point3<f64>, t: &Tolerances) -> bool {
+    inside_face_gate(body, face, point, t.linear)
+}
+
+/// [`inside_face`] at a caller-supplied off-surface gate: points derived
+/// from a march-interpolated section sit deflection-scale off the true
+/// surfaces, so their membership gates at the curve's reached tolerance
+/// (the reference's ComputeTolerance) instead of the point-coincidence
+/// tolerance.
+fn inside_face_gate(body: &Body, face: FaceId, point: Point3<f64>, gate: f64) -> bool {
     let Ok(geometry) = body.face(face) else {
         return false;
     };
@@ -1552,7 +1643,7 @@ fn inside_face(body: &Body, face: FaceId, point: Point3<f64>, t: &Tolerances) ->
     // but sits far off the surface - without the gate such a point reads
     // Inside and the section's true boundary crossings never bisect.
     if let Ok(foot) = ocad_topoalgo::uv_to_surface_point(&geometry.surface, u, v) {
-        if (foot - point).norm() > t.linear {
+        if (foot - point).norm() > gate {
             return false;
         }
     }
@@ -1564,7 +1655,16 @@ fn inside_face(body: &Body, face: FaceId, point: Point3<f64>, t: &Tolerances) ->
         u
     };
     !matches!(
-        ocad_topoalgo::point_in_domain(body, face, u, v, t),
+        ocad_topoalgo::point_in_domain(
+            body,
+            face,
+            u,
+            v,
+            &Tolerances {
+                linear: gate,
+                angular: 0.0,
+            },
+        ),
         Ok(ocad_topoalgo::DomainSide::Outside)
     )
 }
@@ -2577,7 +2677,21 @@ fn classify_regions(
             if pieces.is_empty() {
                 continue;
             }
-            let cycles = wire_walk(&format!("{side:?} face {face:?}"), &pieces)?;
+            let cycles = {
+                for (i, p) in pieces.iter().enumerate() {
+                    crate::trace!(
+                        "walk",
+                        "piece[{i}] idx {} ends {:?} uv ({:.4},{:.4})-({:.4},{:.4})",
+                        p.piece,
+                        p.ends,
+                        p.uv.0.0,
+                        p.uv.0.1,
+                        p.uv.1.0,
+                        p.uv.1.1
+                    );
+                }
+                wire_walk(&format!("{side:?} face {face:?}"), &pieces)?
+            };
             let mut cycles = with_areas(own, face, split, &cycles, &pieces)?;
             normalize_face_cycles(&mut cycles, t);
             crate::trace!(
