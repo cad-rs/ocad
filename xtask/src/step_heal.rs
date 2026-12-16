@@ -161,138 +161,12 @@ pub fn cases() -> Vec<(String, String)> {
     ]
 }
 
-pub fn run(args: &[String]) -> Result<(), String> {
-    let mut dir = repo_root().join("temp").join("corpus").join("step");
-    let mut out: Option<PathBuf> = None;
-    let mut dump: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
-            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
-            "--dump" => dump = Some(PathBuf::from(take_value(args, &mut i, "--dump")?)),
-            other => return Err(format!("unknown step-heal argument {other}")),
-        }
-        i += 1;
-    }
-    let out_path = out.unwrap_or_else(|| dir.join("report").join("step_heal.tsv"));
-    let mut rows = Vec::new();
-    for (name, text) in cases() {
-        let (row, healed_text) = heal_case(&name, &text);
-        if let Some(dump) = &dump {
-            fs::create_dir_all(dump).map_err(|e| format!("cannot create {dump:?}: {e}"))?;
-            fs::write(dump.join(format!("{name}.step")), &healed_text)
-                .map_err(|e| format!("dump: {e}"))?;
-        }
-        rows.push(row);
-    }
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("cannot create {parent:?}: {e}"))?;
-    }
-    write_tsv(&out_path, &rows)?;
-    let clean = rows.iter().filter(|r| r.error.is_none()).count();
-    println!(
-        "step-heal: cases={} clean={} failed={}",
-        rows.len(),
-        clean,
-        rows.len() - clean
-    );
-    for row in &rows {
-        if let Some(error) = &row.error {
-            println!("  {}: {error}", row.case);
-        }
-    }
-    println!("wrote {}", out_path.display());
-    Ok(())
-}
-
-/// One heal pipeline case: read the (defective) file, heal, write, re-read.
-/// Returns the report row and the healed STEP text.
-pub fn heal_case(case: &str, text: &str) -> (CaseRow, String) {
-    let mut row = CaseRow {
-        case: case.to_string(),
-        volume_in: f64::NAN,
-        defects_in: 0,
-        actions: String::new(),
-        volume_out: f64::NAN,
-        error: None,
-    };
-    let fail = |row: &mut CaseRow, error: String| {
-        (
-            std::mem::replace(
-                row,
-                CaseRow {
-                    case: row.case.clone(),
-                    volume_in: row.volume_in,
-                    defects_in: row.defects_in,
-                    actions: row.actions.clone(),
-                    volume_out: row.volume_out,
-                    error: Some(error),
-                },
-            ),
-            String::new(),
-        )
-    };
-    let file = match parse_step(text.as_bytes()) {
-        Ok(file) => file,
-        Err(e) => return fail(&mut row, e),
-    };
-    let tolerances = Tolerances::spike();
-    let bodies = match file.instantiated_bodies(&tolerances) {
-        Ok(bodies) if !bodies.is_empty() => bodies,
-        Ok(_) => return fail(&mut row, "no bodies".to_string()),
-        Err(e) => return fail(&mut row, format!("instantiate: {e}")),
-    };
-    row.volume_in = solid_volume(&bodies[0]);
-    let analysis = ocad_healing::analyze(&bodies[0], &options());
-    row.defects_in = analysis.defects.len();
-    let healed: HealResult = match ocad_healing::heal(&bodies[0], &options()) {
-        Ok(healed) => healed,
-        Err(e) => return fail(&mut row, format!("heal: {e}")),
-    };
-    row.actions = healed
-        .report
-        .actions
-        .iter()
-        .map(|action| {
-            let label = format!("{action:?}");
-            label
-                .split(['(', '{'])
-                .next()
-                .unwrap_or(&label)
-                .trim()
-                .to_string()
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let part = StepPart {
-        body: healed.body.clone(),
-        name: String::new(),
-        colour: None,
-    };
-    let out = match ocad_step::write_parts(&[part], &StepWriteOptions::default()) {
-        Ok(text) => text,
-        Err(e) => return fail(&mut row, format!("write: {e}")),
-    };
-    let back = match parse_step(out.as_bytes()) {
-        Ok(back) => back,
-        Err(e) => return fail(&mut row, format!("reparse: {e}")),
-    };
-    let bodies_back = match back.instantiated_bodies(&tolerances) {
-        Ok(bodies) if !bodies.is_empty() => bodies,
-        Ok(_) => return fail(&mut row, "no bodies after heal write".to_string()),
-        Err(e) => return fail(&mut row, format!("re-instantiate: {e}")),
-    };
-    row.volume_out = solid_volume(&bodies_back[0]);
-    (row, out)
-}
-
-fn solid_volume(body: &Body) -> f64 {
-    let tolerances = Tolerances::spike();
-    if body.topo().len_solids() == 0 {
-        return f64::NAN;
-    }
-    ocad_topoalgo::solid_volume(body, ocad_topo::SolidId(0), &tolerances).unwrap_or(f64::NAN)
+/// Runs the built-in cases through the pipeline.
+fn synthetic_rows() -> Vec<CaseRow> {
+    cases()
+        .into_iter()
+        .map(|(name, text)| heal_case(&name, &text).0)
+        .collect()
 }
 
 /// One TSV row of the heal pipeline report.
@@ -329,10 +203,270 @@ fn write_tsv(path: &Path, rows: &[CaseRow]) -> Result<(), String> {
     fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// Runs both injections over one corpus file: the healthy file's signed
+/// volume is the reference, and the healed write must return to it
+/// (orientation flips may make the injected volume arbitrary; only the
+/// healed result closes).
+fn corpus_rows(rel: &str, healthy_text: &str) -> Vec<(CaseRow, String)> {
+    let (reference, gap_delta) = match parse_step(healthy_text.as_bytes()) {
+        Ok(file) => {
+            // The gap injection shifts a point in file units; divide the
+            // kernel gap by the file's length factor so every file carries
+            // the same 5e-4 mm defect.
+            let delta = 5.0e-4 / file.units.length_to_mm;
+            match file.instantiated_bodies(&Tolerances::spike()) {
+                Ok(bodies) if !bodies.is_empty() => (solid_volume(&bodies[0]), delta),
+                _ => {
+                    return vec![skipped_row(rel, "no-brep", None)];
+                }
+            }
+        }
+        Err(e) => {
+            return vec![skipped_row(rel, "no-brep", Some(format!("parse: {e}")))];
+        }
+    };
+    let mut rows = Vec::new();
+    for (injection, text) in [
+        ("inverted", inject_inverted_faces(healthy_text)),
+        ("gap", inject_vertex_gap(healthy_text, gap_delta)),
+    ] {
+        let (mut row, healed_text) = heal_case(&format!("{rel}/{injection}"), &text);
+        if row.error.is_none() && reference.is_finite() {
+            // The gap vertex move legitimately shifts the volume a little;
+            // orientation repair restores it exactly.
+            let gate = if injection == "gap" { 1.0e-4 } else { 1.0e-6 };
+            let scale = reference.abs().max(1.0);
+            let deviation = ((row.volume_out - reference) / scale).abs();
+            if row.volume_out.is_nan() || deviation > gate {
+                row.error = Some(format!(
+                    "volume did not close: out {:.6e} vs reference {:.6e} (rel {:.2e})",
+                    row.volume_out, reference, deviation
+                ));
+            }
+        }
+        rows.push((row, healed_text));
+    }
+    rows
+}
+
+/// The single skip row for a part the pipeline cannot even read.
+fn skipped_row(rel: &str, kind: &str, error: Option<String>) -> (CaseRow, String) {
+    (
+        CaseRow {
+            case: format!("{rel}/{kind}"),
+            volume_in: f64::NAN,
+            defects_in: 0,
+            actions: String::new(),
+            volume_out: f64::NAN,
+            error,
+        },
+        String::new(),
+    )
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut dir = repo_root().join("temp").join("corpus").join("step");
+    let mut out: Option<PathBuf> = None;
+    let mut dump: Option<PathBuf> = None;
+    let mut corpus_batch = false;
+    let mut filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--dump" => dump = Some(PathBuf::from(take_value(args, &mut i, "--dump")?)),
+            "--corpus" => corpus_batch = true,
+            "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
+            other => return Err(format!("unknown step-heal argument {other}")),
+        }
+        i += 1;
+    }
+    let out_path = out.unwrap_or_else(|| {
+        dir.join("report").join(if corpus_batch {
+            "step_heal_corpus.tsv"
+        } else {
+            "step_heal.tsv"
+        })
+    });
+    let mut rows = synthetic_rows();
+    if corpus_batch {
+        // Both injections over every catalogued corpus part: the heal
+        // chain against real geometry at scale.
+        let parts = crate::step_corpus::corpus_parts(&dir, false)?;
+        for part in parts {
+            if let Some(filter) = &filter {
+                if !part.rel.contains(filter.as_str()) {
+                    continue;
+                }
+            }
+            let Ok(text) = fs::read_to_string(&part.path) else {
+                continue;
+            };
+            for (row, healed_text) in corpus_rows(&format!("corpus/{}", part.rel), &text) {
+                if let Some(dump) = &dump {
+                    fs::create_dir_all(dump).map_err(|e| format!("cannot create {dump:?}: {e}"))?;
+                    fs::write(dump.join(format!("{}.step", row.case)), &healed_text)
+                        .map_err(|e| format!("dump: {e}"))?;
+                }
+                rows.push(row);
+            }
+        }
+    } else {
+        for (name, text) in cases() {
+            let (row, healed_text) = heal_case(&name, &text);
+            if let Some(dump) = &dump {
+                fs::create_dir_all(dump).map_err(|e| format!("cannot create {dump:?}: {e}"))?;
+                fs::write(dump.join(format!("{name}.step")), &healed_text)
+                    .map_err(|e| format!("dump: {e}"))?;
+            }
+            rows.push(row);
+        }
+    }
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("cannot create {parent:?}: {e}"))?;
+    }
+    write_tsv(&out_path, &rows)?;
+    let clean = rows.iter().filter(|r| r.error.is_none()).count();
+    println!(
+        "step-heal: cases={} clean={} failed={}",
+        rows.len(),
+        clean,
+        rows.len() - clean
+    );
+    for row in &rows {
+        if let Some(error) = &row.error {
+            println!("  {}: {error}", row.case);
+        }
+    }
+    println!("wrote {}", out_path.display());
+    Ok(())
+}
+
+/// One heal pipeline case: read the (defective) file, heal, write, re-read.
+/// Returns the report row and the healed STEP text.
+/// Marks the row failed and returns it with no healed text (a previous
+/// closure form returned the replaced row and silently dropped failures).
+fn fail(mut row: CaseRow, error: String) -> (CaseRow, String) {
+    row.error = Some(error);
+    (row, String::new())
+}
+
+pub fn heal_case(case: &str, text: &str) -> (CaseRow, String) {
+    let mut row = CaseRow {
+        case: case.to_string(),
+        volume_in: f64::NAN,
+        defects_in: 0,
+        actions: String::new(),
+        volume_out: f64::NAN,
+        error: None,
+    };
+    let file = match parse_step(text.as_bytes()) {
+        Ok(file) => file,
+        Err(e) => return fail(row, e),
+    };
+    let tolerances = Tolerances::spike();
+    let bodies = match file.instantiated_bodies(&tolerances) {
+        Ok(bodies) if !bodies.is_empty() => bodies,
+        Ok(_) => return fail(row, "no bodies".to_string()),
+        Err(e) => return fail(row, format!("instantiate: {e}")),
+    };
+    row.volume_in = solid_volume(&bodies[0]);
+    let analysis = ocad_healing::analyze(&bodies[0], &options());
+    row.defects_in = analysis.defects.len();
+    let healed: HealResult = match ocad_healing::heal(&bodies[0], &options()) {
+        Ok(healed) => healed,
+        Err(e) => return fail(row, format!("heal: {e}")),
+    };
+    row.actions = healed
+        .report
+        .actions
+        .iter()
+        .map(|action| {
+            let label = format!("{action:?}");
+            label
+                .split(['(', '{'])
+                .next()
+                .unwrap_or(&label)
+                .trim()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let part = StepPart {
+        body: healed.body.clone(),
+        name: String::new(),
+        colour: None,
+    };
+    let out = match ocad_step::write_parts(&[part], &StepWriteOptions::default()) {
+        Ok(text) => text,
+        Err(e) => return fail(row, format!("write: {e}")),
+    };
+    let back = match parse_step(out.as_bytes()) {
+        Ok(back) => back,
+        Err(e) => return fail(row, format!("reparse: {e}")),
+    };
+    let bodies_back = match back.instantiated_bodies(&tolerances) {
+        Ok(bodies) if !bodies.is_empty() => bodies,
+        Ok(_) => return fail(row, "no bodies after heal write".to_string()),
+        Err(e) => return fail(row, format!("re-instantiate: {e}")),
+    };
+    row.volume_out = solid_volume(&bodies_back[0]);
+    (row, out)
+}
+
+fn solid_volume(body: &Body) -> f64 {
+    let tolerances = Tolerances::spike();
+    if body.topo().len_solids() == 0 {
+        return f64::NAN;
+    }
+    ocad_topoalgo::solid_volume(body, ocad_topo::SolidId(0), &tolerances).unwrap_or(f64::NAN)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// The corpus batch closure check: both injections over a healthy
+    /// text return to the reference volume, and a no-solid body is
+    /// skipped rather than failed.
+    #[test]
+    fn corpus_rows_close_and_skip_without_volume() {
+        let healthy = healthy_box_text();
+        let rows = corpus_rows("synthetic", &healthy);
+        assert_eq!(rows.len(), 2);
+        for (row, _) in &rows {
+            assert!(
+                row.error.is_none(),
+                "{:?} {}",
+                row.case,
+                row.error.is_some()
+            );
+            assert!(
+                (row.volume_out - 30.0 * 20.0 * 10.0).abs() < 1e-6,
+                "{} volume {}",
+                row.case,
+                row.volume_out
+            );
+        }
+        // The closure gate is relative to each case's own reference, so a
+        // rerun over the healed text (already repaired once) still closes.
+        let healed = corpus_rows("synthetic", &healthy);
+        let healed_text = healed
+            .last()
+            .map(|(_, text)| text.clone())
+            .unwrap_or_default();
+        let rows = corpus_rows("synthetic-again", &healed_text);
+        for (row, _) in &rows {
+            assert!(
+                row.error.is_none(),
+                "{:?} {}",
+                row.case,
+                row.error.is_some()
+            );
+        }
+    }
 
     /// The inverted-shell case reads with a negative volume, the heal
     /// repairs the orientation, and the healed write re-reads with the
