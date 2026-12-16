@@ -142,6 +142,10 @@ struct CdtBuilder {
     min_uv: Vec2,
     inside: Vec<bool>,
     normals: Vec<Option<nalgebra::Vector3<f64>>>,
+    /// How far the surface strays from each interior side's midpoint,
+    /// keyed by the side's CDT endpoints, lower first: side deviation is
+    /// symmetric in its endpoints and does not change as the CDT evolves.
+    side_strays: std::collections::HashMap<(u32, u32), f64>,
 }
 
 impl CdtBuilder {
@@ -154,6 +158,7 @@ impl CdtBuilder {
             min_uv,
             inside: Vec::new(),
             normals: Vec::new(),
+            side_strays: std::collections::HashMap::new(),
         }
     }
 
@@ -501,12 +506,23 @@ impl CdtBuilder {
                     continue;
                 }
                 let mid = (uvs[k] + uvs[j]) * 0.5;
-                let mid_pos = match eval.point(mid.x, mid.y) {
-                    Ok(p) => p,
-                    Err(_) => continue,
+                let key = if tri[k] < tri[j] {
+                    (tri[k], tri[j])
+                } else {
+                    (tri[j], tri[k])
                 };
-                let chord_mid = Point3::from((poss[k].coords + poss[j].coords) * 0.5);
-                let dev = distance3(mid_pos, chord_mid);
+                let dev = match self.side_strays.get(&key) {
+                    Some(&dev) => dev,
+                    None => {
+                        let Ok(mid_pos) = eval.point(mid.x, mid.y) else {
+                            continue;
+                        };
+                        let chord_mid = Point3::from((poss[k].coords + poss[j].coords) * 0.5);
+                        let dev = distance3(mid_pos, chord_mid);
+                        self.side_strays.insert(key, dev);
+                        dev
+                    }
+                };
                 let mut score = dev / params.linear_deflection;
                 if let (Some(n_k), Some(n_j)) = (normals[k], normals[j]) {
                     // The normal turn is taken across the step between the

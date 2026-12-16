@@ -466,6 +466,13 @@ fn face_silhouettes(
                     }
                     _ => {}
                 }
+                if let View::Parallel(d) = view {
+                    if let Some(curves) = revolution_profile_silhouette(
+                        eval, region, rev.origin, rev.dir, *d, params, cancel,
+                    )? {
+                        return Ok(curves);
+                    }
+                }
             }
             _ => {}
         }
@@ -1367,6 +1374,496 @@ fn extrusion_conic_generators(
             let a_uv = Vector2::new(u, lo.y);
             let b_uv = Vector2::new(u, hi.y);
             curves.extend(clip_line_segment(region, a_uv, b_uv, cancel)?);
+        }
+    }
+    Ok(Some(curves))
+}
+
+/// The normal dot-view coefficients around the revolution axis at one
+/// profile parameter: `g(u) = normal(u, v) . d = c + a cos u + b sin u`.
+#[derive(Clone, Copy)]
+struct ProfileCoeff {
+    c: f64,
+    a: f64,
+    b: f64,
+}
+
+impl ProfileCoeff {
+    fn amplitude(&self) -> f64 {
+        self.a.hypot(self.b)
+    }
+
+    fn inside(&self) -> bool {
+        let r = self.amplitude();
+        r > 1e-14 && (-self.c / r).abs() <= 1.0
+    }
+
+    fn branch_u(&self, sign: f64) -> Option<f64> {
+        let r = self.amplitude();
+        if !r.is_finite() || r <= 1e-14 {
+            return None;
+        }
+        let ratio = (-self.c / r).clamp(-1.0, 1.0);
+        Some(deterministic::atan2(self.b, self.a) + sign * deterministic::acos(ratio))
+    }
+}
+
+fn profile_coeff(
+    eval: &SurfaceEval<'_>,
+    axis: &Vector3<f64>,
+    d: &Vector3<f64>,
+    v: f64,
+) -> Option<ProfileCoeff> {
+    let n = eval.normal(0.0, v).ok()?;
+    let da = d.dot(axis);
+    let c = n.dot(axis) * da;
+    let a = n.dot(d) - c;
+    let b = n.cross(d).dot(axis);
+    let coeff = ProfileCoeff { c, a, b };
+    (coeff.c.is_finite() && coeff.a.is_finite() && coeff.b.is_finite()).then_some(coeff)
+}
+
+fn profile_perp_frame(axis: Vector3<f64>) -> (Vector3<f64>, Vector3<f64>) {
+    let e1 = perpendicular(axis);
+    let e2 = axis.cross(&e1);
+    (e1, e2)
+}
+
+fn profile_scalar_roots<F>(base_vs: &[f64], values: &[Option<f64>], mut value_at: F) -> Vec<f64>
+where
+    F: FnMut(f64) -> Option<f64>,
+{
+    let finite: Vec<f64> = values.iter().flatten().copied().collect();
+    if finite.is_empty() {
+        return Vec::new();
+    }
+    let scale = finite.iter().fold(0.0f64, |m, &v| m.max(v.abs()));
+    let zero = |v: f64| v.abs() <= 1e-12 * scale.max(1e-300);
+    if finite.iter().all(|&v| zero(v)) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (i, &v) in base_vs.iter().enumerate() {
+        if let Some(val) = values.get(i).copied().flatten() {
+            if zero(val) {
+                out.push(v);
+            }
+        }
+    }
+    for i in 0..base_vs.len().saturating_sub(1) {
+        let (Some(a), Some(b)) = (
+            values.get(i).copied().flatten(),
+            values.get(i + 1).copied().flatten(),
+        ) else {
+            continue;
+        };
+        if zero(a) || zero(b) || a.signum() == b.signum() {
+            continue;
+        }
+        let mut lo = base_vs[i];
+        let mut hi = base_vs[i + 1];
+        let mut flo = a;
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            let Some(fm) = value_at(mid) else {
+                break;
+            };
+            if fm.signum() == flo.signum() && !zero(fm) {
+                lo = mid;
+                flo = fm;
+            } else {
+                hi = mid;
+            }
+        }
+        out.push(0.5 * (lo + hi));
+    }
+    let span =
+        (base_vs.last().copied().unwrap_or(0.0) - base_vs.first().copied().unwrap_or(0.0)).abs();
+    out.sort_by(f64::total_cmp);
+    out.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * span.max(1e-300));
+    out
+}
+
+fn profile_edge(a: f64, b: f64, inside_at: &dyn Fn(f64) -> bool) -> Option<f64> {
+    let ia = inside_at(a);
+    let ib = inside_at(b);
+    if ia == ib {
+        return None;
+    }
+    let (mut lo, mut hi) = if ia { (a, b) } else { (b, a) };
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if inside_at(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(0.5 * (lo + hi))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_profile_segment(
+    eval: &SurfaceEval<'_>,
+    coeff_at: &dyn Fn(f64) -> Option<ProfileCoeff>,
+    sign: f64,
+    period: f64,
+    tolerance: f64,
+    a: (f64, f64),
+    b: (f64, f64),
+    pa: Point3<f64>,
+    pb: Point3<f64>,
+    depth: usize,
+    out: &mut Vec<Vector2<f64>>,
+    cancel: &CancelToken,
+) -> Result<(), TessError> {
+    if depth >= 12 {
+        return Ok(());
+    }
+    if depth == 0 {
+        cancel.check()?;
+    }
+    let v_mid = 0.5 * (a.0 + b.0);
+    let Some(co) = coeff_at(v_mid) else {
+        return Ok(());
+    };
+    if !co.inside() {
+        return Ok(());
+    }
+    let Some(raw) = co.branch_u(sign) else {
+        return Ok(());
+    };
+    let target = 0.5 * (a.1 + b.1);
+    let u_mid = raw + period * ((target - raw) / period).round();
+    let Ok(pm) = eval.point(u_mid, v_mid) else {
+        return Ok(());
+    };
+    let chord_mid = Point3::from((pa.coords + pb.coords) * 0.5);
+    if (pm - chord_mid).norm() <= tolerance {
+        return Ok(());
+    }
+    refine_profile_segment(
+        eval,
+        coeff_at,
+        sign,
+        period,
+        tolerance,
+        a,
+        (v_mid, u_mid),
+        pa,
+        pm,
+        depth + 1,
+        out,
+        cancel,
+    )?;
+    out.push(Vector2::new(u_mid, v_mid));
+    refine_profile_segment(
+        eval,
+        coeff_at,
+        sign,
+        period,
+        tolerance,
+        (v_mid, u_mid),
+        b,
+        pm,
+        pb,
+        depth + 1,
+        out,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_profile_run(
+    eval: &SurfaceEval<'_>,
+    coeff_at: &dyn Fn(f64) -> Option<ProfileCoeff>,
+    sign: f64,
+    period: f64,
+    tolerance: f64,
+    run_vs: &[f64],
+    cancel: &CancelToken,
+) -> Result<Vec<Vector2<f64>>, TessError> {
+    let mut points: Vec<(f64, f64)> = Vec::with_capacity(run_vs.len());
+    let mut last_u: Option<f64> = None;
+    for (index, &v) in run_vs.iter().enumerate() {
+        if index.is_multiple_of(128) {
+            cancel.check()?;
+        }
+        let Some(co) = coeff_at(v) else {
+            continue;
+        };
+        let Some(raw) = co.branch_u(sign) else {
+            continue;
+        };
+        let u = match last_u {
+            Some(previous) => {
+                let delta = raw - previous;
+                previous + delta - period * (delta / period).round()
+            }
+            None => raw,
+        };
+        last_u = Some(u);
+        if points
+            .last()
+            .is_some_and(|last| (last.0 - v).abs() <= 1e-14 && (last.1 - u).abs() <= 1e-12)
+        {
+            continue;
+        }
+        points.push((v, u));
+    }
+    if points.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(points.len());
+    let (mut prev_v, mut prev_u) = points[0];
+    let Ok(mut prev_pos) = eval.point(prev_u, prev_v) else {
+        return Ok(Vec::new());
+    };
+    out.push(Vector2::new(prev_u, prev_v));
+    for &(v, u) in &points[1..] {
+        let Ok(pos) = eval.point(u, v) else {
+            continue;
+        };
+        refine_profile_segment(
+            eval,
+            coeff_at,
+            sign,
+            period,
+            tolerance,
+            (prev_v, prev_u),
+            (v, u),
+            prev_pos,
+            pos,
+            0,
+            &mut out,
+            cancel,
+        )?;
+        out.push(Vector2::new(u, v));
+        prev_v = v;
+        prev_u = u;
+        prev_pos = pos;
+    }
+    Ok(out)
+}
+
+fn profile_chain_closed(eval: &SurfaceEval<'_>, uv: &[Vector2<f64>]) -> bool {
+    if uv.len() < 3 {
+        return false;
+    }
+    let (Some(first), Some(last)) = (uv.first(), uv.last()) else {
+        return false;
+    };
+    let (Ok(p0), Ok(p1)) = (eval.point(first.x, first.y), eval.point(last.x, last.y)) else {
+        return false;
+    };
+    let scale = 1.0 + p0.coords.norm().max(p1.coords.norm());
+    (p0 - p1).norm() <= 1e-6 * scale
+}
+
+#[allow(clippy::too_many_arguments)]
+fn profile_latitude_circle(
+    eval: &SurfaceEval<'_>,
+    region: &FaceRegion,
+    origin: Point3<f64>,
+    axis: Vector3<f64>,
+    v: f64,
+    tolerance: f64,
+    cancel: &CancelToken,
+) -> Result<Vec<UvCurve>, TessError> {
+    let Some((lo, hi)) = region.bbox() else {
+        return Ok(Vec::new());
+    };
+    let Ok(p) = eval.point(0.0, v) else {
+        return Ok(Vec::new());
+    };
+    let w = p - origin;
+    let radial = w - axis * w.dot(&axis);
+    let radius = radial.norm();
+    if !radius.is_finite() || radius <= 1e-12 {
+        return Ok(Vec::new());
+    }
+    let span = hi.x - lo.x;
+    if span <= 0.0 {
+        return Ok(Vec::new());
+    }
+    let n = circle_sample_count(radius, span, tolerance);
+    let mut uv = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        if k.is_multiple_of(256) {
+            cancel.check()?;
+        }
+        uv.push(Vector2::new(lo.x + span * k as f64 / n as f64, v));
+    }
+    let closed = eval
+        .periods()
+        .0
+        .is_some_and(|p| p > 0.0 && (span - p).abs() <= 1e-6 * p);
+    clip_uv_chain(region, &uv, closed, cancel)
+}
+
+/// Parallel-view silhouette of a revolution surface from its profile: at
+/// each profile parameter the normal dot view is
+/// `c + a cos u + b sin u`, so its zeros are two explicit branches over the
+/// profile parameter. Follows the reference revolution silhouette solver:
+/// sample the profile, add the critical profile parameters where the normal
+/// axis/radial components vanish (narrow intervals near axis-aligned views),
+/// bisect the branch ends where `|c| = amplitude`, and refine each branch's
+/// chords to the tolerance.
+#[allow(clippy::too_many_arguments)]
+fn revolution_profile_silhouette(
+    eval: &SurfaceEval<'_>,
+    region: &FaceRegion,
+    origin: Point3<f64>,
+    axis: Vector3<f64>,
+    d: Vector3<f64>,
+    params: &SilhouetteParams,
+    cancel: &CancelToken,
+) -> Result<Option<Vec<UvCurve>>, TessError> {
+    let Some((lo, hi)) = region.bbox() else {
+        return Ok(Some(Vec::new()));
+    };
+    if !(hi.x > lo.x && hi.y > lo.y) {
+        return Ok(Some(Vec::new()));
+    }
+    let d_norm = d.norm();
+    if d_norm <= 1e-12 {
+        return Ok(None);
+    }
+    let d = d / d_norm;
+    let da = d.dot(&axis);
+    let dn = (d - axis * da).norm();
+    const PROFILE_SAMPLES: usize = 720;
+    let span_v = hi.y - lo.y;
+    let base_vs: Vec<f64> = (0..=PROFILE_SAMPLES)
+        .map(|i| lo.y + span_v * i as f64 / PROFILE_SAMPLES as f64)
+        .collect();
+    let base_normals: Vec<Option<Vector3<f64>>> =
+        base_vs.iter().map(|&v| eval.normal(0.0, v).ok()).collect();
+    if dn <= 1e-12 {
+        let values: Vec<Option<f64>> = base_normals
+            .iter()
+            .map(|normal| normal.map(|n| n.dot(&axis)))
+            .collect();
+        let finite: Vec<f64> = values.iter().flatten().copied().collect();
+        if finite.is_empty() {
+            return Ok(None);
+        }
+        if finite.iter().all(|v| v.abs() <= 1e-12) {
+            return Ok(Some(region_boundary_curves(region)));
+        }
+        let roots = profile_scalar_roots(&base_vs, &values, |v| {
+            eval.normal(0.0, v).ok().map(|n| n.dot(&axis))
+        });
+        let mut out = Vec::new();
+        for v0 in roots {
+            out.extend(profile_latitude_circle(
+                eval,
+                region,
+                origin,
+                axis,
+                v0,
+                params.tolerance,
+                cancel,
+            )?);
+        }
+        return Ok(Some(out));
+    }
+    if da.abs() <= 1e-12 {
+        return Ok(None);
+    }
+    let (e1, e2) = profile_perp_frame(axis);
+    let mut ss = base_vs.clone();
+    let axis_values: Vec<Option<f64>> = base_normals
+        .iter()
+        .map(|normal| normal.map(|n| n.dot(&axis)))
+        .collect();
+    ss.extend(profile_scalar_roots(&base_vs, &axis_values, |v| {
+        eval.normal(0.0, v).ok().map(|n| n.dot(&axis))
+    }));
+    for e in [e1, e2] {
+        let values: Vec<Option<f64>> = base_normals
+            .iter()
+            .map(|normal| normal.map(|n| n.dot(&e)))
+            .collect();
+        ss.extend(profile_scalar_roots(&base_vs, &values, move |v| {
+            eval.normal(0.0, v).ok().map(|n| n.dot(&e))
+        }));
+    }
+    ss.sort_by(f64::total_cmp);
+    ss.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * span_v.max(1e-300));
+    let coeff_at = |v: f64| profile_coeff(eval, &axis, &d, v);
+    let inside_at = |v: f64| coeff_at(v).is_some_and(|co| co.inside());
+    let period = eval.periods().0.unwrap_or(TAU);
+    let closed_profile = eval
+        .periods()
+        .1
+        .is_some_and(|p| p > 0.0 && (span_v - p).abs() <= 1e-6 * p);
+    let mut curves = Vec::new();
+    for sign in [1.0_f64, -1.0_f64] {
+        let mut runs: Vec<Vec<f64>> = Vec::new();
+        let mut run: Vec<f64> = Vec::new();
+        let mut prev_v: Option<f64> = None;
+        let mut prev_inside = false;
+        for &v in &ss {
+            cancel.check()?;
+            let inside = inside_at(v);
+            if inside {
+                if !prev_inside {
+                    let start = match prev_v {
+                        Some(previous) => profile_edge(previous, v, &inside_at).unwrap_or(v),
+                        None => v,
+                    };
+                    run.clear();
+                    run.push(start);
+                    if (v - start).abs() > 1e-14 * span_v.max(1.0) {
+                        run.push(v);
+                    }
+                } else {
+                    run.push(v);
+                }
+                prev_inside = true;
+            } else {
+                if prev_inside {
+                    if let Some(previous) = prev_v {
+                        if let Some(edge) = profile_edge(previous, v, &inside_at) {
+                            if run
+                                .last()
+                                .is_none_or(|last| (last - edge).abs() > 1e-14 * span_v.max(1.0))
+                            {
+                                run.push(edge);
+                            }
+                        }
+                    }
+                    if run.len() >= 2 {
+                        runs.push(std::mem::take(&mut run));
+                    } else {
+                        run.clear();
+                    }
+                }
+                prev_inside = false;
+            }
+            prev_v = Some(v);
+        }
+        if prev_inside && run.len() >= 2 {
+            runs.push(run);
+        }
+        for run_vs in runs {
+            cancel.check()?;
+            let mut uv = build_profile_run(
+                eval,
+                &coeff_at,
+                sign,
+                period,
+                params.tolerance,
+                &run_vs,
+                cancel,
+            )?;
+            if uv.len() < 2 {
+                continue;
+            }
+            align_uv_chain(&mut uv, eval, region);
+            let closed = closed_profile && profile_chain_closed(eval, &uv);
+            curves.extend(clip_uv_chain(region, &uv, closed, cancel)?);
         }
     }
     Ok(Some(curves))
@@ -2288,6 +2785,111 @@ mod tests {
         let curves = surfaces_curves(&surface, &region, along_view, &params);
         assert_eq!(curves.len(), 1, "whole extrusion boundary expected");
         assert_eq!(curves[0].len(), 5, "closed rectangle chain");
+    }
+
+    #[test]
+    fn revolution_normal_dot_view_is_sinusoidal_around_the_axis() {
+        let circle =
+            Circle3::try_new(Point3::new(5.0, 0.0, 0.0), Vector3::x(), Vector3::z(), 1.0).unwrap();
+        let surface = Surface::Revolution(
+            RevolutionSurface::try_new(Curve3::Circle(circle), Point3::origin(), Vector3::z())
+                .unwrap(),
+        );
+        let eval = SurfaceEval::new(&surface);
+        let axis = Vector3::z();
+        let d = Vector3::new(1.0, 0.3, 0.2).normalize();
+        for v in [-1.0, 0.0, 0.7, 2.3, 4.1] {
+            let coeff = profile_coeff(&eval, &axis, &d, v).unwrap();
+            for u in [-2.0, 0.3, 1.7, 4.0] {
+                let expected = eval.normal(u, v).unwrap().dot(&d);
+                let got =
+                    coeff.c + coeff.a * deterministic::cos(u) + coeff.b * deterministic::sin(u);
+                assert!(
+                    (got - expected).abs() < 1e-9,
+                    "u={u} v={v}: {got} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn revolution_profile_solver_handles_oblique_and_near_axis_torus_views() {
+        let params = SilhouetteParams::new(0.02, 48);
+        let circle =
+            Circle3::try_new(Point3::new(5.0, 0.0, 0.0), Vector3::x(), Vector3::z(), 1.0).unwrap();
+        let surface = Surface::Revolution(
+            RevolutionSurface::try_new(Curve3::Circle(circle), Point3::origin(), Vector3::z())
+                .unwrap(),
+        );
+        let region = rectangle_region(-PI, PI, -PI, PI);
+        for direction in [
+            Vector3::new(1.0, 0.3, 0.2).normalize(),
+            Vector3::new(0.0002, 0.0, 1.0).normalize(),
+        ] {
+            let curves = surfaces_curves(&surface, &region, View::Parallel(direction), &params);
+            assert!(!curves.is_empty(), "no silhouette for {direction:?}");
+            for curve in &curves {
+                for (p, n) in curve {
+                    let rho = p.x.hypot(p.y);
+                    let off = ((rho - 5.0).powi(2) + p.z * p.z).sqrt() - 1.0;
+                    assert!(off.abs() < 2e-4, "off torus: {p:?} off={off}");
+                    let n = n.expect("torus normal");
+                    assert!(
+                        n.dot(&direction).abs() < 2e-4,
+                        "not silhouette: {p:?} dot={}",
+                        n.dot(&direction)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn revolution_profile_solver_handles_a_spline_profile() {
+        use nalgebra::Vector4;
+        let params = SilhouetteParams::new(0.01, 48);
+        let controls = vec![
+            Vector4::new(4.0, 0.0, 0.0, 1.0),
+            Vector4::new(6.0, 0.0, 2.0, 1.0),
+            Vector4::new(3.0, 0.0, 5.0, 1.0),
+        ];
+        let spline =
+            ocad_geom::BSplineCurve::try_new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], controls)
+                .unwrap();
+        let surface = Surface::Revolution(
+            RevolutionSurface::try_new(Curve3::Spline(spline), Point3::origin(), Vector3::z())
+                .unwrap(),
+        );
+        let region = rectangle_region(-PI, PI, 0.0, 1.0);
+        let direction = Vector3::new(1.0, 0.4, 0.3).normalize();
+        let curves = surfaces_curves(&surface, &region, View::Parallel(direction), &params);
+        assert!(!curves.is_empty(), "no spline profile silhouette");
+        for curve in &curves {
+            assert!(curve.len() >= 2);
+            for (p, n) in curve {
+                let n = n.expect("spline revolution normal");
+                assert!(
+                    n.dot(&direction).abs() < 1e-4,
+                    "not silhouette: {p:?} dot={}",
+                    n.dot(&direction)
+                );
+            }
+        }
+        // Viewed along the revolution axis the contour is the latitude
+        // circle where the profile's radius turns.
+        let axis_view = Vector3::z();
+        let curves = surfaces_curves(&surface, &region, View::Parallel(axis_view), &params);
+        assert!(!curves.is_empty(), "no axis-view spline silhouette");
+        for curve in &curves {
+            for (p, n) in curve {
+                let n = n.expect("spline revolution normal");
+                assert!(
+                    n.dot(&axis_view).abs() < 1e-4,
+                    "not silhouette: {p:?} dot={}",
+                    n.dot(&axis_view)
+                );
+            }
+        }
     }
 
     #[test]
