@@ -5601,3 +5601,94 @@ geometry 232/0/0, bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, �
 - 单测: ocad-geom 77 (76+1 clamped ends), ocad-geomalgo 87, ocad-draw lib 138.
 - clippy ocad-geom/ocad-geomalgo/ocad-draw all-targets `-D warnings
   -A missing_docs` 通过; 改动文件 rustfmt --edition 2024.
+
+## 74. intss 续片 I42: 二次曲面直纹图求解与行走漏环补齐 (2026-12-16, intss 延续片 I42)
+
+**本片定位**: bug29807_i5001 (cone face × cylinder face) 的缺失环: 参考
+`intersect` 给 2 个整环, 我方行走在 `1.0e-4` 容差下只找到 1 个 (远顶点锥面的
+工作盒过大, 种子网格漏掉小环); ASCII 化面探针上参考为 2 环 (各长
+615.2538684). 按规则 6 引入参考的二次曲面直纹图求解 (OCCT
+`IntPatch_ImpImpIntersection` 的 `IntCyCo`/`IntCoCo` 与 cadrs
+`ssi_graph.rs` `ruled`/`Graph`), 并在行走结果已覆盖全部解析环时保留行走分段
+(参考缝分段口径). intss 全扫保持 **90 passed, 29 failed, 92 skipped**
+(command=5, data=87, viewer=0), 失败集与 I39a..I41 逐案一致; geometry 232/0/0,
+bool 12/12, 哨兵全绿, pin 27 行通过.
+
+### 74.1 参考形状 (规则 6 溯源)
+
+- **OCCT `IntPatch_ImpImpIntersection.cxx`**: 二次曲面×二次曲面走解析阶
+  (`case 23/32: Cylinder/Cone -> IntCyCo` L2680, `case 33: Cone/Cone ->
+  IntCoCo` L2709; `IntCyCo` L8374+ 对柱/锥的直纹参数化求二阶交点).
+- **cadrs `crates/cadrs_kernel/src/native/ssi_graph.rs`** L1-100, L629-778:
+  `ruled(a, ua, b, bb)` 把柱/锥/圆拉挤面的直纹按角度 `θ` 参数化为
+  `B(θ) + h·D(θ)`, 把另一二次曲面写成 `xᵀMx + 2l·x + k = 0`, 沿直纹得
+  `α h² + 2β h + γ = 0`, 判别式 `disc = β² - αγ` 的根为两分支汇合的
+  turns, 每个 `disc > 0` 段形成闭环; `Graph`/`polylines` 在节点处闭环;
+  `α` 常号非零/切触退化时放弃回退数值引擎.
+- **我方落地与分歧**:
+  - 用我方 `Cone`/`Cylinder` 参数化 (锥 `P = apex + v·axis + v·tan α·(cos u x + sin u y)`,
+    柱 `P = origin + r·(cos u x + sin u y) + v·axis`) 直接取自 `v` 为 ruling
+    参数 `h`; 锥/柱/球二次型 `M x = c x - z(z·x)` 统一.
+  - 判别式用无消去几何式 (`cone: c(s|z×(q×d)|² - c|q_p×d_p|²)`,
+    `cylinder: |d_p|²r² - |q_p×d_p|²`, `sphere: |d|²R² - |q×d|²`): 朴素
+    `β² - αγ` 在远顶点锥的 turn 附近消去 5 位有效数字, 采样点偏离曲面达
+    5e-4; 无消去式把点残差降到 ~1e-9.
+  - 非主导根用根积 `γ/(α h₁)`; turn 段两端用余弦映射加密 (分支在 turn 处
+    以平方根速度离开), 每支 2048 点; 环样条走无上限的
+    `interpolate_curve_chord` (2048 步行样本上限会把近 turn 的加密点削掉,
+    残差回到 5e-7).
+  - **与行走 arbitration**: 参考对二次曲面走解析阶; 我方既有 corpus 的
+    4 片/2 片分段是行走的缝切分结果 (如 bug23176 参考 4 条、bug29807_i5002
+    2 条). 因此先运行解析直纹图, 再运行行走: 行走曲线覆盖全部解析环
+    (采样 16 点, 带宽 `max(1e-4·scale, 10·tol)`) 时保留行走结果 (及分段),
+    漏环 (如 i5001 只找到 1 环) 或行走无曲线时改用解析环并保留行走的孤立
+    点. 分歧记录: 这是补漏仲裁, 不是参考的严格分段复刻.
+  - **退化回退**: 近 90° 锥 (准平面), `α` 变号或过小 (直纹平行另一轴),
+    `base` 恒落在另一二次曲面上 (锥顶在另一面上, 常数根 `h=0`, 如
+    bug29807_i3002/3004/3005 的 f2 锥顶落在半径 10 的柱面上) → 返回 `None`
+    回退行走 (这些案靠行走保持原结果).
+
+### 74.2 落地
+
+- **crates/ocad-geomalgo/src/surface_surface.rs**:
+  - `QuadricForm` (kind/axis/c/s/r²/origin/k + 无消去 `discriminant`),
+    `ruling`, `ruled_quadric_section`, `sample_ruling_branch`,
+    `ruling_loop_spline`, `arbitrate_ruled`, `sample_curve_points`,
+    `distance_to_curve`.
+  - `intersect_analytic_in` 的 `(Cylinder, Cone)/(Cone, Cylinder)` (非共轴,
+    非准平面) 与 `(Cone, Cone)` (`cone_cone` 未命中后) 走
+    `ruled_quadric_section` + 行走 `arbitrate_ruled`.
+  - 单测 ocad-geomalgo 87 -> 89: `ruled_cone_cone_sections_both_loops`
+    (bug29807_i5002 同型锥×锥: 2 环, 长 1.29339267/2.87315587, 残差
+    <1e-7) 与 `ruled_cone_cylinder_sections_both_loops` (i5001 同型浅锥×
+    偏柱: 2 环, 长 615.25387, 残差 <1e-7, 锥/柱两序均验).
+  - **效果** (i5001 ASCII 化面探针, `restore` 替代 `binrestore`):
+    `intersect ... 1e-4` 由 1 环变 2 环, 长 615.253868446/615.253868445
+    (参考 615.253868441/615.253868441); `xdistcs` 最大距离 ~9e-12;
+    完整检查 `checksection -r 0` / `checkmaxtol` /
+    `checknbshapes result -edge 2 -vertex 2` 全过.
+  - **未解锁**: bug29807_i5001 在 corpus 仍因 `binrestore` (二进制 BRep V3
+    读取) 跳过; 本轮未实现二进制 BRep 读取器 (46 个语料案跨网格使用
+    binrestore/readbrep, 留作独立切片). 本片机制已用 ASCII 化面等价验证.
+
+### 74.3 余量
+
+- 二进制 BRep V3 读取 (`binrestore`/`readbrep` 别名) 及
+  `settolerance`/`clknots`/`compound` 等命令面: bug29807_i5001 解锁需
+  binrestore; 其余 4 个 command-skip intss 案调查结论: bug25950 参考自身
+  抛 Standard_OutOfRange, bug27431 参考 8.0.1/8.0.2 返回 7 曲线而语料期望
+  4 (版本陈旧), bug30703 参考同样 `invalid command name "Error:"` (脚本
+  bug), bug32701 需 compound 但 bcut 面积错 (ocad-modeling 域), 暂不追.
+- 镜像 2 案 (bug29972_3/bug567_1) 维持 §58/§59 不追; bug29994 过冲不动;
+  27 容差红案仍是 checkreal 噪声红; 语料门/pin 未放宽; 测量层
+  ocad-topoalgo 零改动.
+
+### 74.4 验证
+
+- intss 全扫 **90/29/92** (command=5, data=87, viewer=0), 失败集与 I39a/I41
+  逐案一致 (temp/i42/data/sweep_I42c.log); pin_intss_tolerance 27 行通过;
+  pin_26509_chain / pin_intss_truth 通过.
+- geometry 语料 232/0/0; bool 12/12; 哨兵 bug271/bug567_2/bug32701 全绿.
+- 单测: ocad-geom 77, ocad-geomalgo 89 (87+2 ruled), ocad-draw lib 138.
+- clippy ocad-geom/ocad-geomalgo/ocad-draw all-targets `-D warnings
+  -A missing_docs` 通过; 改动文件 rustfmt --edition 2024.

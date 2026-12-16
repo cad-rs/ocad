@@ -151,7 +151,20 @@ pub fn intersect_analytic_in(
                     return Ok(result);
                 }
             }
-            march_pair_win(a, b, t, win_a, win_b)
+            // The general quartic: the ruling reduction over the cone's
+            // angle finds every closed loop without a seed mesh (the
+            // reference's ruled graph); the walker's result is kept when it
+            // already covers the loops (its seam segmentation is the
+            // reference's piece layout).
+            let ruled = if quasi {
+                None
+            } else {
+                let cone = AnalyticSurface::Cone(k.clone());
+                let cylinder = AnalyticSurface::Cylinder(c.clone());
+                ruled_quadric_section(&cone, &cylinder, t)
+            };
+            let walked = march_pair_win(a, b, t, win_a, win_b);
+            Ok(arbitrate_ruled(ruled, walked, t))
         }
         (AnalyticSurface::Cone(c), AnalyticSurface::Sphere(sp))
         | (AnalyticSurface::Sphere(sp), AnalyticSurface::Cone(c)) => {
@@ -166,7 +179,13 @@ pub fn intersect_analytic_in(
         }
         (AnalyticSurface::Cone(c1), AnalyticSurface::Cone(c2)) => match cone_cone(c1, c2, t) {
             Some(result) => Ok(result),
-            None => march_pair_win(a, b, t, win_a, win_b),
+            None => {
+                // The general quartic: the ruling reduction over the first
+                // cone's angle (the reference's ruled graph).
+                let ruled = ruled_quadric_section(a, b, t);
+                let walked = march_pair_win(a, b, t, win_a, win_b);
+                Ok(arbitrate_ruled(ruled, walked, t))
+            }
         },
         (AnalyticSurface::Cylinder(c), AnalyticSurface::Torus(tor))
         | (AnalyticSurface::Torus(tor), AnalyticSurface::Cylinder(c)) => {
@@ -585,6 +604,457 @@ fn cone_sphere_coaxial(c: &Cone, sp: &Sphere, t: &Tolerances) -> SurfacePairResu
         (_, 0) => SurfacePairResult::Curves(curves),
         _ => SurfacePairResult::Mixed { curves, points },
     }
+}
+
+/// The quadric form `(x - origin)^T M (x - origin) + k = 0` of the analytic
+/// quadric kinds, with `M x = c x - axis (axis . x)` (a cone's squashed
+/// isotropic form, a cylinder's axial projection, a sphere's identity).
+struct QuadricForm {
+    kind: QuadricKind,
+    axis: Vector3<f64>,
+    /// `cos^2(semi-angle)` for a cone, 1 otherwise.
+    c: f64,
+    /// `sin^2(semi-angle)` for a cone, 0 otherwise.
+    s: f64,
+    /// The squared radius of a cylinder or sphere, 0 for a cone.
+    r2: f64,
+    origin: Point3<f64>,
+    k: f64,
+}
+
+#[derive(Copy, Clone)]
+enum QuadricKind {
+    Cone,
+    Cylinder,
+    Sphere,
+}
+
+impl QuadricForm {
+    fn of(surface: &AnalyticSurface) -> Option<Self> {
+        match surface {
+            AnalyticSurface::Cylinder(cy) => {
+                let r2 = cy.radius() * cy.radius();
+                Some(Self {
+                    kind: QuadricKind::Cylinder,
+                    axis: cy.axis(),
+                    c: 1.0,
+                    s: 0.0,
+                    r2,
+                    origin: cy.origin(),
+                    k: -r2,
+                })
+            }
+            AnalyticSurface::Cone(cone) => {
+                let ca = ocad_math::deterministic::cos(cone.semi_angle());
+                let sa = ocad_math::deterministic::sin(cone.semi_angle());
+                Some(Self {
+                    kind: QuadricKind::Cone,
+                    axis: cone.axis(),
+                    c: ca * ca,
+                    s: sa * sa,
+                    r2: 0.0,
+                    origin: cone.apex(),
+                    k: 0.0,
+                })
+            }
+            AnalyticSurface::Sphere(sp) => {
+                let r2 = sp.radius() * sp.radius();
+                Some(Self {
+                    kind: QuadricKind::Sphere,
+                    axis: Vector3::zeros(),
+                    c: 1.0,
+                    s: 0.0,
+                    r2,
+                    origin: sp.center(),
+                    k: -r2,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn apply(&self, x: Vector3<f64>) -> Vector3<f64> {
+        x * self.c - self.axis * self.axis.dot(&x)
+    }
+
+    /// The ruling quadratic's discriminant `beta^2 - alpha gamma`, in the
+    /// cancellation-free geometric form (the distance of the ruling line
+    /// from the quadric's axis/center against the radius/opening):
+    /// a cone `cos^2 a (sin^2 a |z x (q x d)|^2 - cos^2 a |q_p x d_p|^2)`,
+    /// a cylinder `|d_p|^2 r^2 - |q_p x d_p|^2`, a sphere
+    /// `|d|^2 R^2 - |q x d|^2`. The naive `beta^2 - alpha gamma` cancels
+    /// five digits near a turn (large apex offsets), leaving the sampled
+    /// points off the surfaces there.
+    fn discriminant(&self, q: Vector3<f64>, d: Vector3<f64>) -> f64 {
+        match self.kind {
+            QuadricKind::Cone => {
+                let zqd = self.axis.cross(&q.cross(&d));
+                let qp = q - self.axis * self.axis.dot(&q);
+                let dp = d - self.axis * self.axis.dot(&d);
+                let qpxdp = qp.cross(&dp);
+                self.c * (self.s * zqd.norm_squared() - self.c * qpxdp.norm_squared())
+            }
+            QuadricKind::Cylinder => {
+                let qp = q - self.axis * self.axis.dot(&q);
+                let dp = d - self.axis * self.axis.dot(&d);
+                dp.norm_squared() * self.r2 - qp.cross(&dp).norm_squared()
+            }
+            QuadricKind::Sphere => d.norm_squared() * self.r2 - q.cross(&d).norm_squared(),
+        }
+    }
+}
+
+/// The ruling of a ruled analytic carrier at angle `u`: its base point and
+/// direction, with `h` the carrier's own axial parameter (`v`).
+fn ruling(surface: &AnalyticSurface, u: f64) -> Option<(Point3<f64>, Vector3<f64>)> {
+    use ocad_math::deterministic::{cos, sin};
+    match surface {
+        AnalyticSurface::Cylinder(cy) => {
+            let e = cy.x_dir() * cos(u) + cy.y_dir() * sin(u);
+            Some((cy.origin() + e * cy.radius(), cy.axis()))
+        }
+        AnalyticSurface::Cone(cone) => {
+            let e = cone.x_dir() * cos(u) + cone.y_dir() * sin(u);
+            let t = ocad_math::deterministic::tan(cone.semi_angle());
+            Some((cone.apex(), cone.axis() + e * t))
+        }
+        _ => None,
+    }
+}
+
+/// The ruled-graph reduction for two quadrics (the reference's
+/// `IntPatch_ImpImpIntersection` cone/cone and cone/cylinder solvers and
+/// cadrs' `ruled` graph): parameterize the first carrier's rulings
+/// `B(u) + h D(u)`, substitute into the second quadric and solve the
+/// quadratic in `h`. The discriminant's roots are the turns where the two
+/// branches meet; each positive stretch yields one closed loop, and a
+/// discriminant positive over the whole period yields the two branches as
+/// separate closed loops. `None` where the reduction degenerates (a ruling
+/// parallel to the other axis, a near-plane cone, a tangency) so the
+/// caller keeps the marching tier.
+fn ruled_quadric_section(
+    a: &AnalyticSurface,
+    b: &AnalyticSurface,
+    tol: &Tolerances,
+) -> Option<SurfacePairResult> {
+    const TAU: f64 = std::f64::consts::TAU;
+    let quad = QuadricForm::of(b)?;
+    let near_plane = |s: &AnalyticSurface| -> bool {
+        matches!(
+            s,
+            AnalyticSurface::Cone(c)
+                if (std::f64::consts::FRAC_PI_2 - c.semi_angle().abs()).abs() < tol.linear.max(1.0e-6)
+        )
+    };
+    if near_plane(a) || near_plane(b) {
+        return None;
+    }
+    if !matches!(a, AnalyticSurface::Cylinder(_) | AnalyticSurface::Cone(_)) {
+        return None;
+    }
+    // Gate on a constant-sign, non-vanishing ruling coefficient: where a
+    // ruling runs along one of the second quadric's asymptotes the
+    // quadratic degenerates and the branches change over there. A base
+    // point lying on the quadric for every ruling (a cone whose apex sits
+    // on the other surface) leaves a constant root h = 0, and the two
+    // branches swap through that node: not a smooth ruled graph.
+    let mut sign = 0.0f64;
+    let mut alpha_min = f64::INFINITY;
+    let mut base_value_max = 0.0f64;
+    let mut base_scale_max = 0.0f64;
+    for k in 0..32 {
+        let u = TAU * (k as f64) / 32.0;
+        let (base, dir) = ruling(a, u)?;
+        let dn2 = dir.norm_squared();
+        if dn2 <= 1.0e-24 || !dn2.is_finite() {
+            return None;
+        }
+        let al = dir.dot(&quad.apply(dir)) / dn2;
+        if !al.is_finite() || al == 0.0 {
+            return None;
+        }
+        if k > 0 && (al > 0.0) != (sign > 0.0) {
+            return None;
+        }
+        sign = al;
+        alpha_min = alpha_min.min(al.abs());
+        let base_q = base - quad.origin;
+        let ga = base_q.dot(&quad.apply(base_q)) + quad.k;
+        base_value_max = base_value_max.max(ga.abs());
+        base_scale_max = base_scale_max.max(base_q.norm_squared().max(quad.k.abs()));
+    }
+    if alpha_min < 1.0e-12 || base_value_max <= 1.0e-12 * base_scale_max.max(1.0e-300) {
+        return None;
+    }
+    let delta = |u: f64| -> Option<f64> {
+        let (base, dir) = ruling(a, u)?;
+        let base_q = base - quad.origin;
+        Some(quad.discriminant(base_q, dir))
+    };
+    // The discriminant's roots on one period: dense scan plus bisection.
+    const SCAN: usize = 1024;
+    let mut roots: Vec<f64> = Vec::new();
+    let mut prev_u = 0.0f64;
+    let mut prev_d = delta(0.0)?;
+    for k in 1..=SCAN {
+        let u = TAU * (k as f64) / (SCAN as f64);
+        let d = if k == SCAN { prev_d } else { delta(u)? };
+        if prev_d * d < 0.0 {
+            let (mut lo, mut hi) = (prev_u, u);
+            let mut f_lo = prev_d;
+            for _ in 0..80 {
+                let mid = 0.5 * (lo + hi);
+                let fm = delta(mid)?;
+                if f_lo * fm <= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    f_lo = fm;
+                }
+            }
+            roots.push(0.5 * (lo + hi));
+        }
+        prev_u = u;
+        prev_d = d;
+    }
+    let mut curves: Vec<SectionCurve> = Vec::new();
+    if roots.is_empty() {
+        if delta(0.0)? <= 0.0 {
+            return None;
+        }
+        // No turns: each branch wraps the angle once as a closed loop.
+        for branch in [1.0f64, -1.0] {
+            let pts = sample_ruling_branch(a, &quad, 0.0, TAU, branch, 2048)?;
+            curves.push(ruling_loop_spline(&pts)?);
+        }
+    } else {
+        for k in 0..roots.len() {
+            let t0 = roots[k];
+            let t1 = if k + 1 < roots.len() {
+                roots[k + 1]
+            } else {
+                roots[0] + TAU
+            };
+            if delta(0.5 * (t0 + t1))? <= 0.0 {
+                continue;
+            }
+            let plus = sample_ruling_branch(a, &quad, t0, t1, 1.0, 2048)?;
+            let minus = sample_ruling_branch(a, &quad, t0, t1, -1.0, 2048)?;
+            let mut pts = plus;
+            // The two branches meet at the turns: the reverse branch
+            // closes the loop back onto its first point.
+            pts.extend(minus.into_iter().rev().skip(1));
+            if let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied()) {
+                if (first - last).norm() > 1.0e-12 * (1.0 + first.coords.norm()) {
+                    pts.push(first);
+                }
+            }
+            if pts.len() < 4 {
+                continue;
+            }
+            curves.push(ruling_loop_spline(&pts)?);
+        }
+    }
+    if curves.is_empty() {
+        return None;
+    }
+    Some(SurfacePairResult::Curves(curves))
+}
+
+/// The ruled graph and the walked result combined: the walked result is
+/// kept when it already covers every curve the ruled graph finds (its
+/// seam segmentation is the reference's piece layout), and the ruled
+/// graph answers when the walker missed a loop its seed mesh did not see.
+fn arbitrate_ruled(
+    ruled: Option<SurfacePairResult>,
+    walked: Result<SurfacePairResult, IntersectError>,
+    t: &Tolerances,
+) -> SurfacePairResult {
+    let Some(ruled) = ruled else {
+        return walked.unwrap_or(SurfacePairResult::Empty);
+    };
+    let ruled_curves: Vec<SectionCurve> = match &ruled {
+        SurfacePairResult::Curves(cs) => cs.clone(),
+        SurfacePairResult::Mixed { curves, .. } => curves.clone(),
+        _ => Vec::new(),
+    };
+    if ruled_curves.is_empty() {
+        return walked.unwrap_or(ruled);
+    }
+    let Ok(walked) = walked else {
+        return ruled;
+    };
+    let walked_curves: Vec<SectionCurve> = match &walked {
+        SurfacePairResult::Curves(cs) => cs.clone(),
+        SurfacePairResult::Mixed { curves, .. } => curves.clone(),
+        _ => Vec::new(),
+    };
+    if walked_curves.is_empty() {
+        // The walker found nothing (or only contact points): the ruled
+        // curves are the section; keep any isolated points beside them.
+        return match walked {
+            SurfacePairResult::Points(points) if !points.is_empty() => SurfacePairResult::Mixed {
+                curves: ruled_curves,
+                points,
+            },
+            _ => ruled,
+        };
+    }
+    let scale = ruled_curves
+        .iter()
+        .flat_map(|c| sample_curve_points(c, 16))
+        .map(|p| p.coords.norm())
+        .fold(1.0f64, f64::max);
+    let band = (1.0e-4 * scale).max(10.0 * t.linear);
+    let covered = ruled_curves.iter().all(|rc| {
+        sample_curve_points(rc, 16).iter().all(|&p| {
+            walked_curves
+                .iter()
+                .any(|wc| distance_to_curve(wc, p) <= band)
+        })
+    });
+    if covered {
+        return walked;
+    }
+    // The walker missed a loop: the ruled graph answers, keeping any
+    // isolated walker contact points beside it.
+    match walked {
+        SurfacePairResult::Mixed { points, .. } if !points.is_empty() => SurfacePairResult::Mixed {
+            curves: ruled_curves,
+            points,
+        },
+        _ => ruled,
+    }
+}
+
+/// Samples a section curve uniformly over its traversal (the coverage
+/// probe; the infinite line kind is measured by its own distance).
+fn sample_curve_points(curve: &SectionCurve, n: usize) -> Vec<Point3<f64>> {
+    use std::f64::consts::TAU;
+    let n = n.max(2);
+    match curve {
+        SectionCurve::Circle(c) => (0..n)
+            .map(|k| c.point(TAU * k as f64 / (n - 1) as f64))
+            .collect(),
+        SectionCurve::Ellipse(e) => (0..n)
+            .map(|k| e.point(TAU * k as f64 / (n - 1) as f64))
+            .collect(),
+        SectionCurve::Parabola(par) => (0..n)
+            .map(|k| par.point(-8.0 + 16.0 * k as f64 / (n - 1) as f64))
+            .collect(),
+        SectionCurve::Hyperbola(hyp) => (0..n)
+            .map(|k| hyp.point(-4.0 + 8.0 * k as f64 / (n - 1) as f64))
+            .collect(),
+        SectionCurve::Spline(s) => {
+            let (lo, hi) = s.domain();
+            (0..n)
+                .map(|k| {
+                    let t = lo + (hi - lo) * k as f64 / (n - 1) as f64;
+                    s.point(t).unwrap_or(Point3::origin())
+                })
+                .collect()
+        }
+        SectionCurve::Line(_) => Vec::new(),
+    }
+}
+
+/// The distance from a point to a section curve (the infinite line kind
+/// by its perpendicular distance, the bounded kinds by the sampled
+/// segment distance).
+fn distance_to_curve(curve: &SectionCurve, p: Point3<f64>) -> f64 {
+    match curve {
+        SectionCurve::Line(l) => {
+            let d = l.derivative();
+            let w = p - l.origin();
+            (w - d * w.dot(&d)).norm()
+        }
+        _ => {
+            let pts = sample_curve_points(curve, 129);
+            pts.windows(2)
+                .map(|seg| {
+                    let ab = seg[1] - seg[0];
+                    let len2 = ab.norm_squared();
+                    let s = if len2 > 0.0 {
+                        ((p - seg[0]).dot(&ab) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (seg[0] + ab * s - p).norm()
+                })
+                .fold(f64::INFINITY, f64::min)
+        }
+    }
+}
+
+/// The ruling-solver loop as a spline: chord-length clamped interpolation
+/// of every sampled point. The analytic sampler already chose its count
+/// for the tight turns, so the walked-polyline sample cap (which would
+/// thin the near-turn spans) is not applied.
+fn ruling_loop_spline(points: &[Point3<f64>]) -> Option<SectionCurve> {
+    if points.len() < 4 {
+        return None;
+    }
+    let mut total = 0.0;
+    let mut prev = points[0];
+    for p in points {
+        total += (p - prev).norm();
+        prev = *p;
+    }
+    if total <= 1.0e-12 {
+        return None;
+    }
+    let samples: Vec<nalgebra::Vector4<f64>> = points
+        .iter()
+        .map(|p| nalgebra::Vector4::new(p.x, p.y, p.z, 1.0))
+        .collect();
+    let spline = ocad_geom::interpolate::interpolate_curve_chord(&samples, (0.0, total)).ok()?;
+    Some(SectionCurve::Spline(spline))
+}
+
+/// Samples one branch of the ruling quadratic over `[t0, t1]` at `n + 1`
+/// points, clustered toward both ends (the cosine map) where the branch
+/// leaves a turn with a square-root parameter speed. The non-leading root
+/// comes from the roots' product, keeping the small root accurate when
+/// the direct difference cancels.
+fn sample_ruling_branch(
+    a: &AnalyticSurface,
+    quad: &QuadricForm,
+    t0: f64,
+    t1: f64,
+    branch: f64,
+    n: usize,
+) -> Option<Vec<Point3<f64>>> {
+    let mut pts = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let xi = i as f64 / n as f64;
+        let s = 0.5 * (1.0 - ocad_math::deterministic::cos(std::f64::consts::PI * xi));
+        let u = t0 + (t1 - t0) * s;
+        let (base, dir) = ruling(a, u)?;
+        let base_q = base - quad.origin;
+        let md = quad.apply(dir);
+        let al = dir.dot(&md);
+        if al == 0.0 || !al.is_finite() {
+            return None;
+        }
+        let be = base_q.dot(&md);
+        let ga = base_q.dot(&quad.apply(base_q)) + quad.k;
+        let disc = quad.discriminant(base_q, dir).max(0.0);
+        let sq = disc.sqrt();
+        let h_plus = (-be + sq) / al;
+        let h = if branch > 0.0 {
+            h_plus
+        } else if h_plus != 0.0 {
+            ga / (al * h_plus)
+        } else {
+            (-be - sq) / al
+        };
+        let p = base + dir * h;
+        if !p.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        pts.push(p);
+    }
+    Some(pts)
 }
 
 /// The sphere-torus closed-form ladder: the meridian circle when a sphere
@@ -2286,7 +2756,12 @@ fn in_plane_frame(n: Vector3<f64>) -> (Vector3<f64>, Vector3<f64>) {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::excessive_precision
+)]
 mod tests {
     use super::*;
     use nalgebra::{point, vector};
@@ -2610,6 +3085,143 @@ mod tests {
         assert!((zs[1].0 - across).abs() < 1e-12);
         assert!((zs[0].1 - 2.84375).abs() < 1e-12);
         assert!((zs[1].1 - 2.84375).abs() < 1e-12);
+    }
+
+    fn draw_cone(
+        origin: [f64; 3],
+        axis: Vector3<f64>,
+        x_dir: Vector3<f64>,
+        semi_deg: f64,
+        radius: f64,
+    ) -> AnalyticSurface {
+        let ang = semi_deg * std::f64::consts::PI / 180.0;
+        let v0 = radius / ang.tan();
+        let apex = point![origin[0], origin[1], origin[2]] - axis * v0;
+        AnalyticSurface::Cone(
+            Cone::try_new(apex, axis, x_dir, axis.cross(&x_dir), ang)
+                .unwrap()
+                .with_v_zero(v0),
+        )
+    }
+
+    /// A closed spline section's sampled length and its worst radial
+    /// residual on the two analytic carriers.
+    fn spline_length_and_residuals(
+        curve: &SectionCurve,
+        a: &AnalyticSurface,
+        b: &AnalyticSurface,
+    ) -> (f64, f64) {
+        let SectionCurve::Spline(spline) = curve else {
+            panic!("expected a spline, got {curve:?}");
+        };
+        let (lo, hi) = spline.domain();
+        let samples = 4096usize;
+        let mut len = 0.0;
+        let first = spline.point(lo).unwrap();
+        let mut prev = first;
+        let mut worst = 0.0f64;
+        for k in 1..=samples {
+            let t = lo + (hi - lo) * k as f64 / samples as f64;
+            let p = spline.point(t).unwrap();
+            len += (p - prev).norm();
+            prev = p;
+            for s in [a, b] {
+                let residual = match s {
+                    AnalyticSurface::Cone(c) => {
+                        let rel = p - c.apex();
+                        let axial = c.axis().dot(&rel);
+                        let radial = (rel - c.axis() * axial).norm();
+                        (radial - axial.abs() * c.semi_angle().tan().abs()).abs()
+                    }
+                    AnalyticSurface::Cylinder(c) => {
+                        let rel = p - c.origin();
+                        let axial = c.axis().dot(&rel);
+                        let radial = (rel - c.axis() * axial).norm();
+                        (radial - c.radius()).abs()
+                    }
+                    _ => panic!("unexpected carrier {s:?}"),
+                };
+                worst = worst.max(residual);
+            }
+        }
+        let close = (first - prev).norm();
+        assert!(close < 1.0e-6, "loop not closed: gap {close}");
+        (len, worst)
+    }
+
+    /// Two parallel-axis cones of different openings (the reference's
+    /// cone/cone quartic): the ruling reduction finds both closed loops,
+    /// where a coarse seed mesh can miss one.
+    #[test]
+    fn ruled_cone_cone_sections_both_loops() {
+        let c1 = draw_cone(
+            [11.4307383137554, 3.49999999999979, -89.7537975119388],
+            Z,
+            X,
+            80.000725670142287,
+            9.45659107381736,
+        );
+        let c2 = draw_cone(
+            [-3.6479413426839, -11.578679656441, -89.9782110643133],
+            Z,
+            Y,
+            5.0,
+            0.250951325477062,
+        );
+        let r = intersect_analytic(&c1, &c2, &tols()).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected two loops, got {r:?}");
+        };
+        assert_eq!(curves.len(), 2);
+        let mut lengths = Vec::new();
+        for curve in &curves {
+            let (len, worst) = spline_length_and_residuals(curve, &c1, &c2);
+            assert!(worst < 1.0e-7, "loop leaves a cone by {worst}");
+            lengths.push(len);
+        }
+        lengths.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!((lengths[0] - 1.29339267).abs() < 1.0e-4, "{lengths:?}");
+        assert!((lengths[1] - 2.87315587).abs() < 1.0e-4, "{lengths:?}");
+    }
+
+    /// A shallow cone and an offset cylinder: the ruling reduction over the
+    /// cone's angle finds both closed loops (the far-apex frame made the
+    /// seed box's mesh miss one), in either argument order.
+    #[test]
+    fn ruled_cone_cylinder_sections_both_loops() {
+        let cone = draw_cone(
+            [320.17855390753601, 4365.6832614985851, 2.0],
+            Z,
+            X,
+            7.0,
+            4365.0,
+        );
+        let cylinder = AnalyticSurface::Cylinder(
+            Cylinder::try_new(
+                point![120.7, -50.0, 103.15],
+                Y,
+                vector![0.0, 0.0, -1.0],
+                vector![-1.0, 0.0, 0.0],
+                97.5,
+            )
+            .unwrap(),
+        );
+        // The solver itself, in both ruling orders: the dispatch uses the
+        // cone's rulings; the cylinder's must find the same two loops.
+        for (a, b) in [(&cone, &cylinder), (&cylinder, &cone)] {
+            let Some(ruled) = ruled_quadric_section(a, b, &tols()) else {
+                panic!("ruled graph bailed on a regular pair");
+            };
+            let SurfacePairResult::Curves(curves) = ruled else {
+                panic!("expected two loops, got {ruled:?}");
+            };
+            assert_eq!(curves.len(), 2);
+            for curve in &curves {
+                let (len, worst) = spline_length_and_residuals(curve, &cone, &cylinder);
+                assert!(worst < 1.0e-7, "loop leaves a carrier by {worst}");
+                assert!((len - 615.25387).abs() < 1.0e-3, "loop length {len}");
+            }
+        }
     }
 }
 
