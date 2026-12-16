@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Point2, Point3, Vector2, Vector3};
 use ocad_brep::{Body, Curve3, EdgeGeometry, Pcurve, Surface};
-use ocad_geom::{Circle2, Curve2, Line2};
+use ocad_geom::{Circle2, Curve2, Ellipse2, Hyperbola2, Line2, Parabola2};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
@@ -1512,6 +1512,69 @@ pub(crate) fn build_face_pcurve(
                 )
                 .ok()
                 .map(Curve2::Circle)
+            } else {
+                None
+            }
+        }
+        (Surface::Plane(_), Curve3::Ellipse(ellipse)) => {
+            let center = project_point_to_surface(surface, ellipse.center())?;
+            let cx = project_point_to_surface(surface, ellipse.center() + ellipse.x_dir())?;
+            let cy = project_point_to_surface(surface, ellipse.center() + ellipse.y_dir())?;
+            let x2 = Vector2::new(cx.0 - center.0, cx.1 - center.1);
+            let y2 = Vector2::new(cy.0 - center.0, cy.1 - center.1);
+            let orthonormal = (x2.norm() - 1.0).abs() <= 1.0e-9
+                && (y2.norm() - 1.0).abs() <= 1.0e-9
+                && x2.dot(&y2).abs() <= 1.0e-9;
+            if orthonormal {
+                Ellipse2::try_new(
+                    Point2::new(center.0, center.1),
+                    x2,
+                    Some(y2),
+                    ellipse.major_radius(),
+                    ellipse.minor_radius(),
+                )
+                .ok()
+                .map(Curve2::Ellipse)
+            } else {
+                None
+            }
+        }
+        (Surface::Plane(_), Curve3::Parabola(parabola)) => {
+            let vertex = project_point_to_surface(surface, parabola.vertex())?;
+            let vx = project_point_to_surface(surface, parabola.vertex() + parabola.x_dir())?;
+            let vy = project_point_to_surface(surface, parabola.vertex() + parabola.y_dir())?;
+            let x2 = Vector2::new(vx.0 - vertex.0, vx.1 - vertex.1);
+            let y2 = Vector2::new(vy.0 - vertex.0, vy.1 - vertex.1);
+            let orthonormal = (x2.norm() - 1.0).abs() <= 1.0e-9
+                && (y2.norm() - 1.0).abs() <= 1.0e-9
+                && x2.dot(&y2).abs() <= 1.0e-9;
+            if orthonormal {
+                Parabola2::try_new_with_y(Point2::new(vertex.0, vertex.1), x2, y2, parabola.focal())
+                    .ok()
+                    .map(Curve2::Parabola)
+            } else {
+                None
+            }
+        }
+        (Surface::Plane(_), Curve3::Hyperbola(hyperbola)) => {
+            let center = project_point_to_surface(surface, hyperbola.center())?;
+            let cx = project_point_to_surface(surface, hyperbola.center() + hyperbola.x_dir())?;
+            let cy = project_point_to_surface(surface, hyperbola.center() + hyperbola.y_dir())?;
+            let x2 = Vector2::new(cx.0 - center.0, cx.1 - center.1);
+            let y2 = Vector2::new(cy.0 - center.0, cy.1 - center.1);
+            let orthonormal = (x2.norm() - 1.0).abs() <= 1.0e-9
+                && (y2.norm() - 1.0).abs() <= 1.0e-9
+                && x2.dot(&y2).abs() <= 1.0e-9;
+            if orthonormal {
+                Hyperbola2::try_new(
+                    Point2::new(center.0, center.1),
+                    x2,
+                    Some(y2),
+                    hyperbola.major_radius(),
+                    hyperbola.minor_radius(),
+                )
+                .ok()
+                .map(Curve2::Hyperbola)
             } else {
                 None
             }
