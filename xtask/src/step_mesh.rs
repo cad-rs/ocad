@@ -264,6 +264,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         && row.faces_mesh >= row.faces_file
                         && row.vertices_reached;
                     let mut score = None;
+                    let mut reference_faces = 0usize;
                     if let Some(truth) = &truth {
                         score = Some(score_truth(
                             truth,
@@ -272,13 +273,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
                             freeform_bvh.as_ref(),
                             freeform_samples.as_deref(),
                         ));
-                    } else if let (Some(rbvh), Some(points)) =
-                        (ref_bvh.as_ref(), ref_points.as_deref())
+                    } else if let (Some(rbvh), Some(points), Some(reference)) =
+                        (ref_bvh.as_ref(), ref_points.as_deref(), ref_mesh.as_ref())
                     {
+                        reference_faces = reference.face_counts.len();
                         score = Some(score_reference(rbvh, points, &combined));
                     }
                     if let Some(score) = score {
-                        let ok = apply_score(&mut row, score, tol, checks);
+                        let ok = if truth.is_some() {
+                            apply_score(&mut row, score, tol, checks)
+                        } else {
+                            let file_faces = row.faces_file;
+                            apply_score_reference(
+                                &mut row,
+                                score,
+                                tol,
+                                checks,
+                                reference_faces,
+                                file_faces,
+                            )
+                        };
                         scored += 1;
                         if ok {
                             passed += 1;
@@ -1063,6 +1077,36 @@ fn apply_score(row: &mut Row, score: Score, tol: f64, checks: bool) -> bool {
     row.max_mesh_surface = score.mesh_to_surface;
     row.max_surface_mesh = score.surface_to_mesh;
     let pass = checks && score.mesh_to_surface <= 4.0 * tol && score.surface_to_mesh <= 4.0 * tol;
+    row.pass = Some(pass);
+    row.status = if pass { "pass" } else { "fail" }.into();
+    pass
+}
+
+/// Reference-scored pass/fail. The reference tool can transfer fewer shapes
+/// than the file declares (root selection drops shape records that no
+/// product structure reaches), so when its face count falls below the
+/// file's, the mesh->surface direction would only measure the faces the
+/// reference itself dropped; those rows are judged by surface->mesh plus
+/// the structural checks instead, with the shortfall noted in the detail.
+fn apply_score_reference(
+    row: &mut Row,
+    score: Score,
+    tol: f64,
+    checks: bool,
+    reference_faces: usize,
+    file_faces: usize,
+) -> bool {
+    row.max_mesh_surface = score.mesh_to_surface;
+    row.max_surface_mesh = score.surface_to_mesh;
+    let complete = reference_faces >= file_faces;
+    let distances_ok = score.surface_to_mesh <= 4.0 * tol
+        && (!complete || score.mesh_to_surface <= 4.0 * tol);
+    let pass = checks && distances_ok;
+    if !complete && row.detail.is_empty() {
+        row.detail = format!(
+            "reference incomplete: {reference_faces} faces < file {file_faces} faces; mesh->surface not judged"
+        );
+    }
     row.pass = Some(pass);
     row.status = if pass { "pass" } else { "fail" }.into();
     pass
