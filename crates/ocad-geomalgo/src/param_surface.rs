@@ -879,6 +879,7 @@ pub fn march_imp_param(
     // Cached bounding boxes per line (cheap reject for the duplicate
     // checks, which otherwise rescan every walked point per step).
     let mut boxes: Vec<(Point3<f64>, Point3<f64>)> = Vec::new();
+    let mut indices: Vec<LineIndex> = Vec::new();
     for seed in &seeds {
         if near_coincident_border(*seed) {
             continue;
@@ -901,7 +902,7 @@ pub fn march_imp_param(
                 continue;
             }
         }
-        if line_hit(&lines, &boxes, seed_point, wu.max(wv) * 2.0e-3) {
+        if lines_hit(&lines, &indices, seed_point, wu.max(wv) * 2.0e-3) {
             continue;
         }
         let mut forward = Vec::new();
@@ -1377,6 +1378,7 @@ pub fn march_imp_param(
         if cuts.is_empty() {
             if polyline_to_spline(&line).is_some() {
                 boxes.push(polyline_bbox(&line));
+                indices.push(LineIndex::build(&line));
                 ends.push((head_hard, tail_hard));
                 lines.push(line);
             }
@@ -1398,6 +1400,7 @@ pub fn march_imp_param(
                 };
                 if polyline_to_spline(&piece).is_some() {
                     boxes.push(polyline_bbox(&piece));
+                    indices.push(LineIndex::build(&piece));
                     ends.push(piece_ends);
                     lines.push(piece);
                 }
@@ -2769,21 +2772,7 @@ fn near_bbox(lo: &Point3<f64>, hi: &Point3<f64>, p: Point3<f64>, radius: f64) ->
     true
 }
 
-/// Whether `p` touches any walked line (the duplicate-seed and merge
-/// tests): a bounding-box reject first, then the segment walk with the
-/// adaptive reach.
-fn line_hit(
-    lines: &[Vec<Point3<f64>>],
-    boxes: &[(Point3<f64>, Point3<f64>)],
-    p: Point3<f64>,
-    floor: f64,
-) -> bool {
-    lines.iter().enumerate().any(|(k, line)| {
-        let (lo, hi) = boxes[k];
-        near_bbox(&lo, &hi, p, floor * 4.0) && near_polyline(line, p, floor)
-    })
-}
-
+#[cfg(test)]
 fn near_polyline(line: &[Point3<f64>], p: Point3<f64>, floor_radius: f64) -> bool {
     let radius = floor_radius.max(0.75 * mean_spacing(line));
     let r2 = radius * radius;
@@ -2793,6 +2782,156 @@ fn near_polyline(line: &[Point3<f64>], p: Point3<f64>, floor_radius: f64) -> boo
         let t = (ab.dot(&ap) / ab.norm_squared()).clamp(0.0, 1.0);
         (seg[0] + ab * t - p).norm_squared() <= r2
     })
+}
+
+/// The segment spatial hash over one finished walked polyline (the
+/// corpus scorer's `PolySet` shape): segments bucketed by their bbox
+/// cells, the query scans only the cells the reach ball touches. The
+/// boolean parity with the naive bbox + full polyline scan is exact —
+/// the same segments, the same point-segment tests, a different visit
+/// order (the near-tangent seed farms made the naive per-seed full scans
+/// quadratic in the walked length).
+struct LineIndex {
+    /// The polyline's bbox (the cheap reject the naive path used).
+    lo: Point3<f64>,
+    hi: Point3<f64>,
+    cell: f64,
+    buckets: std::collections::BTreeMap<(i64, i64, i64), Vec<usize>>,
+    /// Total segment length over indexed segments (the mean-spacing
+    /// reach input).
+    length_sum: f64,
+    segments: usize,
+}
+
+impl LineIndex {
+    fn build(line: &[Point3<f64>]) -> Self {
+        let (lo, hi) = polyline_bbox(line);
+        let mut length_sum = 0.0;
+        for seg in line.windows(2) {
+            length_sum += (seg[1] - seg[0]).norm();
+        }
+        let segments = line.len().saturating_sub(1);
+        let spacing = if segments > 0 {
+            length_sum / segments as f64
+        } else {
+            0.0
+        };
+        // The reach never exceeds max(floor, 0.75 * spacing); a cell of
+        // twice the mean spacing keeps the usual query at one bucket,
+        // with the bbox-span insertion covering the outliers.
+        let cell = (spacing * 2.0).max(1.0e-12);
+        let key = |p: Point3<f64>| -> (i64, i64, i64) {
+            (
+                (p.x / cell).floor() as i64,
+                (p.y / cell).floor() as i64,
+                (p.z / cell).floor() as i64,
+            )
+        };
+        let mut buckets: std::collections::BTreeMap<(i64, i64, i64), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (i, seg) in line.windows(2).enumerate() {
+            let k0 = key(Point3::new(
+                seg[0].x.min(seg[1].x),
+                seg[0].y.min(seg[1].y),
+                seg[0].z.min(seg[1].z),
+            ));
+            let k1 = key(Point3::new(
+                seg[0].x.max(seg[1].x),
+                seg[0].y.max(seg[1].y),
+                seg[0].z.max(seg[1].z),
+            ));
+            for x in k0.0..=k1.0 {
+                for y in k0.1..=k1.1 {
+                    for z in k0.2..=k1.2 {
+                        buckets.entry((x, y, z)).or_default().push(i);
+                    }
+                }
+            }
+        }
+        LineIndex {
+            lo,
+            hi,
+            cell,
+            buckets,
+            length_sum,
+            segments,
+        }
+    }
+
+    fn spacing(&self) -> f64 {
+        if self.segments > 0 {
+            self.length_sum / self.segments as f64
+        } else {
+            0.0
+        }
+    }
+
+    /// The bbox reject plus the cell-hash segment scan: the same accept
+    /// set as `near_bbox` + `near_polyline` over the same line (the bbox
+    /// gate runs at the naive `floor * 4.0`, the scan at the naive
+    /// `max(floor, 0.75 * spacing)` reach).
+    fn near(&self, line: &[Point3<f64>], p: Point3<f64>, floor: f64) -> bool {
+        if !near_bbox(&self.lo, &self.hi, p, floor * 4.0) {
+            return false;
+        }
+        let radius = floor.max(0.75 * self.spacing());
+        let radius2 = radius * radius;
+        let span = (radius / self.cell).ceil() as i64 + 1;
+        // A reach far above the cell scale degenerates the neighborhood
+        // below the naive scan (span^3 cells versus a linear sweep); the
+        // corpus scorer falls back the same way.
+        if ((2 * span + 1) as usize)
+            .checked_pow(3)
+            .map(|cells| cells >= self.segments)
+            .unwrap_or(true)
+        {
+            for seg in line.windows(2) {
+                let ab = seg[1] - seg[0];
+                let ap = p - seg[0];
+                let t = (ab.dot(&ap) / ab.norm_squared()).clamp(0.0, 1.0);
+                if (seg[0] + ab * t - p).norm_squared() <= radius2 {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let key = |c: f64| (c / self.cell).floor() as i64;
+        let (px, py, pz) = (key(p.x), key(p.y), key(p.z));
+        for dx in -span..=span {
+            for dy in -span..=span {
+                for dz in -span..=span {
+                    let Some(list) = self.buckets.get(&(px + dx, py + dy, pz + dz)) else {
+                        continue;
+                    };
+                    for &i in list {
+                        let a = line[i];
+                        let b = line[i + 1];
+                        let ab = b - a;
+                        let ap = p - a;
+                        let t = (ab.dot(&ap) / ab.norm_squared()).clamp(0.0, 1.0);
+                        if (a + ab * t - p).norm_squared() <= radius2 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Whether `p` touches any walked line (the duplicate-seed and merge
+/// tests), over the per-line segment hashes.
+fn lines_hit(
+    lines: &[Vec<Point3<f64>>],
+    indices: &[LineIndex],
+    p: Point3<f64>,
+    floor: f64,
+) -> bool {
+    lines
+        .iter()
+        .zip(indices.iter())
+        .any(|(line, index)| index.near(line, p, floor))
 }
 
 /// The top-left 3×3 block of a 4×4 system.
@@ -3430,15 +3569,16 @@ fn march_param_pair_impl(
     // Cached bounding boxes per line (cheap reject for the duplicate
     // checks, which otherwise rescan every walked point per step).
     let mut boxes: Vec<(Point3<f64>, Point3<f64>)> = Vec::new();
+    let mut indices: Vec<LineIndex> = Vec::new();
     let covered = |lines: &Vec<Vec<Point3<f64>>>,
-                   boxes: &[(Point3<f64>, Point3<f64>)],
+                   indices: &[LineIndex],
                    p: Point3<f64>,
                    floor: f64|
      -> bool {
-        lines.iter().enumerate().any(|(k, line)| {
-            let (lo, hi) = boxes[k];
-            near_bbox(&lo, &hi, p, floor * 4.0) && near_polyline(line, p, floor)
-        })
+        lines
+            .iter()
+            .zip(indices.iter())
+            .any(|(line, index)| index.near(line, p, floor))
     };
     for seed in &seeds {
         if step_budget == 0 {
@@ -3450,7 +3590,7 @@ fn march_param_pair_impl(
         // The seed prune (the reference's IsPointOnLine over the walked
         // lines with the deflection as the tolerance): a seed on walked
         // territory is covered, no new walk.
-        if covered(&lines, &boxes, pa, fleche) {
+        if covered(&lines, &indices, pa, fleche) {
             continue;
         }
         let metric = |d: &[Vector3<f64>; 4]| -> f64 {
@@ -4365,6 +4505,7 @@ fn march_param_pair_impl(
             let splined = polyline_to_spline(&piece).is_some();
             if splined && !is_micro {
                 boxes.push(polyline_bbox(&piece));
+                indices.push(LineIndex::build(&piece));
                 lines.push(piece);
                 ends.push(segment.ends);
                 whole_m.push(unsplitted.then(|| line_m.clone()));
@@ -4415,12 +4556,14 @@ fn march_param_pair_impl(
             ends[k] = replacement[0].ends;
             whole_m[k] = None;
             boxes[k] = polyline_bbox(&lines[k]);
+            indices[k] = LineIndex::build(&lines[k]);
             for (offset, seg) in replacement[1..].iter().enumerate() {
                 let at = k + 1 + offset;
                 lines.insert(at, seg.points.clone());
                 ends.insert(at, seg.ends);
                 whole_m.insert(at, None);
                 boxes.insert(at, polyline_bbox(&seg.points));
+                indices.insert(at, LineIndex::build(&seg.points));
             }
         }
     }
@@ -4445,26 +4588,19 @@ fn march_param_pair_impl(
                     continue;
                 }
                 checked += 1;
-                let seen = lines.iter().enumerate().any(|(j, other)| {
-                    j != k
-                        && !drop.contains(&j)
-                        && near_bbox(&boxes[j].0, &boxes[j].1, *p, cover * 4.0)
-                        && near_polyline(other, *p, cover)
-                });
+                let seen =
+                    lines
+                        .iter()
+                        .zip(indices.iter())
+                        .enumerate()
+                        .any(|(j, (other, index))| {
+                            j != k && !drop.contains(&j) && index.near(other, *p, cover)
+                        });
                 if seen {
                     covered_pts += 1;
                 }
             }
             if checked > 0 && covered_pts == checked && line_k.len() >= 8 {
-                // TEMP-DEBUG (remove): dedup decision trace.
-                if std::env::var("OCAD_WALK_DEBUG").is_ok() {
-                    eprintln!(
-                        "DEDUP drop[{k}] n={} x0={:.3} x1={:.3}",
-                        line_k.len(),
-                        line_k.first().map(|p| p.x).unwrap_or(f64::NAN),
-                        line_k.last().map(|p| p.x).unwrap_or(f64::NAN)
-                    );
-                }
                 drop.push(k);
             }
         }
@@ -4473,6 +4609,7 @@ fn march_param_pair_impl(
             ends.remove(k);
             whole_m.remove(k);
             boxes.remove(k);
+            indices.remove(k);
         }
     }
 
@@ -4521,6 +4658,7 @@ fn march_param_pair_impl(
                 if !face_face || !is_micro {
                     if polyline_to_spline(&piece).is_some() {
                         boxes.push((lo, hi));
+                        indices.push(LineIndex::build(&piece));
                         lines.push(piece);
                         ends.push((true, true));
                     }
@@ -4533,6 +4671,8 @@ fn march_param_pair_impl(
                     if polyline_to_spline(&left).is_some() && polyline_to_spline(&right).is_some() {
                         boxes.push(polyline_bbox(&left));
                         boxes.push(polyline_bbox(&right));
+                        indices.push(LineIndex::build(&left));
+                        indices.push(LineIndex::build(&right));
                         lines.push(left);
                         lines.push(right);
                         ends.push((true, true));
@@ -4557,8 +4697,10 @@ fn march_param_pair_impl(
                     };
                     lines[k].extend(tail);
                     boxes[k] = polyline_bbox(&lines[k]);
+                    indices[k] = LineIndex::build(&lines[k]);
                 } else if polyline_to_spline(&piece).is_some() {
                     boxes.push((lo, hi));
+                    indices.push(LineIndex::build(&piece));
                     lines.push(piece);
                     ends.push((true, true));
                 }
@@ -4925,6 +5067,40 @@ mod tests {
     /// two near-tangent branches. One branch's walk stalls at the branch
     /// touch ~1.076 before closing; the loop-gap completion bridge walks
     /// the gap through the angular seam as its own hard-ended piece.
+    #[test]
+    fn line_index_parity_with_naive_scan() {
+        let mut line = Vec::new();
+        let mut x = 0.123456789f64;
+        for _i in 0..600 {
+            x = x * 1.7 + 0.31;
+            let y = (x * 12.9898).sin() * 3.0;
+            let z = (x * 78.233).cos() * 0.5;
+            line.push(Point3::new(x.fract() * 40.0, y, z));
+        }
+        let index = LineIndex::build(&line);
+        let mut pr = 0.987654321f64;
+        let mut checked = 0usize;
+        for k in 0..4000 {
+            pr = pr * 1.13 + 0.7;
+            let p = Point3::new(
+                pr.fract() * 42.0 - 1.0,
+                (pr * 3.7).sin() * 3.2,
+                (pr * 9.1).cos() * 0.6,
+            );
+            let floor = 1.0e-4 * (1.0 + (k % 7) as f64 * 12.0);
+            let naive = near_bbox(
+                &polyline_bbox(&line).0,
+                &polyline_bbox(&line).1,
+                p,
+                floor * 4.0,
+            ) && near_polyline(&line, p, floor);
+            let hashed = index.near(&line, p, floor);
+            assert_eq!(naive, hashed, "parity break at k={k} floor={floor}");
+            checked += naive as usize;
+        }
+        assert!(checked > 10, "probe never hits the line");
+    }
+
     #[test]
     fn near_tangent_cylinder_cone_branch_gets_the_gap_arc() {
         let axis = vector![-0.93969262078590854, 0.34202014332566877, 0.0];

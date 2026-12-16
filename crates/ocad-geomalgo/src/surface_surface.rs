@@ -54,8 +54,11 @@ pub enum SurfacePairResult {
     /// face-on-face contact, not as curve intersection.
     Same,
     /// Tangential touch without transversal crossing (tangent line,
-    /// tangent cylinder). Contact topology, not a section curve.
-    Tangent,
+    /// tangent cylinder): the tangency curve itself (the reference's
+    /// tgline output — cylinder-on-plane rides one ruling, externally
+    /// touching cylinders share one). The boolean layer drops it (the
+    /// contact has no measure); the section-output layers keep it.
+    Tangent(Vec<SectionCurve>),
     /// Transversal intersection: one or more exact curves.
     Curves(Vec<SectionCurve>),
     /// Isolated contact points (the reference's section-point outputs: a
@@ -1561,8 +1564,9 @@ fn march_pair_win(
                     curves.extend(cs);
                     points.extend(ps);
                 }
-                SurfacePairResult::Empty | SurfacePairResult::Same | SurfacePairResult::Tangent => {
-                }
+                SurfacePairResult::Empty
+                | SurfacePairResult::Same
+                | SurfacePairResult::Tangent(_) => {}
             }
         }
     }
@@ -1629,7 +1633,9 @@ fn plane_sphere(pl: &Plane, s: &ocad_geom::Sphere, t: &Tolerances) -> SurfacePai
         return SurfacePairResult::Empty;
     }
     if r_section2 <= t.linear * t.linear {
-        return SurfacePairResult::Tangent;
+        // The tangency degenerates to the touch point (the reference's
+        // section-point output).
+        return SurfacePairResult::Points(vec![s.center() - gap * n]);
     }
     let center = s.center() - gap * n;
     let (x_dir, y_dir) = in_plane_frame(n);
@@ -1770,7 +1776,13 @@ fn plane_cylinder(
         let dist = (cy.origin() - pl.origin()).dot(&n);
         let r = cy.radius();
         if (dist.abs() - r).abs() <= t.linear {
-            Ok(SurfacePairResult::Tangent)
+            // The shared ruling (the reference's tgline): the contact
+            // line runs along the axis through the foot point.
+            let omega = cy.origin() - dist * n;
+            match Line3::try_new(omega, cy.axis()) {
+                Ok(line) => Ok(SurfacePairResult::Tangent(vec![SectionCurve::Line(line)])),
+                Err(_) => Ok(SurfacePairResult::Empty),
+            }
         } else if dist.abs() > r + t.linear {
             Ok(SurfacePairResult::Empty)
         } else {
@@ -1835,7 +1847,13 @@ fn cylinder_cylinder_parallel(c1: &Cylinder, c2: &Cylinder, t: &Tolerances) -> S
     } else if dist > r1 + r2 + t.linear || dist < (r1 - r2).abs() - t.linear {
         SurfacePairResult::Empty
     } else if t.within(dist, r1 + r2) || t.within(dist, (r1 - r2).abs()) {
-        SurfacePairResult::Tangent
+        // The shared ruling (the reference's tgline): the contact line
+        // runs along the axes through the touch point.
+        let touch = c1.origin() + perp * (r1 / dist);
+        match Line3::try_new(touch, a1) {
+            Ok(line) => SurfacePairResult::Tangent(vec![SectionCurve::Line(line)]),
+            Err(_) => SurfacePairResult::Empty,
+        }
     } else {
         // Two rulings through the lens: intersect the cross-plane circles.
         // 2D circle-circle with centers o1 = 0, o2 = perp.
@@ -2988,10 +3006,12 @@ mod tests {
         let inside = Cylinder::try_new(point![0.5, 0.0, 0.0], Z, X, Y, 1.0).unwrap();
         let far = Cylinder::try_new(point![10.0, 0.0, 0.0], Z, X, Y, 2.0).unwrap();
         let a = AnalyticSurface::Cylinder(c1);
-        assert_eq!(
-            intersect_analytic(&a, &AnalyticSurface::Cylinder(touching), &tols()).unwrap(),
-            SurfacePairResult::Tangent
-        );
+        let touch_result =
+            intersect_analytic(&a, &AnalyticSurface::Cylinder(touching), &tols()).unwrap();
+        let SurfacePairResult::Tangent(curves) = touch_result else {
+            panic!("expected tangency curves, got {touch_result:?}");
+        };
+        assert_eq!(curves.len(), 1, "one shared ruling");
         assert_eq!(
             intersect_analytic(&a, &AnalyticSurface::Cylinder(inside), &tols()).unwrap(),
             SurfacePairResult::Empty
@@ -4107,7 +4127,7 @@ mod int_quad_quad_pins {
         let b = z_cylinder((2.0 - 1.0e-9, 0.0, 0.0), 1.0);
         let r = intersect_analytic(&a, &b, &t).unwrap();
         assert!(
-            matches!(r, SurfacePairResult::Tangent),
+            matches!(r, SurfacePairResult::Tangent(_)),
             "near-tangent pair: {r:?}"
         );
     }

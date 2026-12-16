@@ -529,3 +529,48 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 
 **P2/P3 语料覆盖**: P2 (Workpiece 基准、usd-brep、springrep、cadrs 夹具) 与 P3 (FreeCAD/KiCad 经 bool-bench 清单、MFCAD 元数据/子集、Manifold 网格夹具) 均已工具化; truck 无静态夹具、geop 配方由 NIST/bool-bench 覆盖, 不单列工具.
 **仍待内核能力的下游项**: W-6.0 的网格评分 (等 `ocad-tess` 实现; 目前只做 import 诊断), W-6.1 conformance adapter, W-6.2 bench 构造器; ABC/CADEvolve/商业数据继续搁置. 所有工具不默认进 `cargo xtask ci`, 上游更新用 §13 的 `fetch --rev main` → `report` → `diff` 手动循环.
+
+- 命令: `cargo xtask ssi-corpus run --jobs 4 --timeout 120`; `cargo xtask
+  ssi-corpus score --tol 1e-6 --report temp/corpus/ssi/reports/i45_baseline2.json`.
+- 结果: run 外壳 **119 案: 115 ok, 4 deferred, 0 error, 0 crash**
+  (W-1.1 为 114/4/1 CRASH); 评分 **PASS=72, INCOMPLETE=21,
+  WRONG TOPOLOGY=22, DEFERRED=4** (SolidCore 自报 solidcore-ssi 118/119,
+  生产引擎 78/119, 见 §3 语料表)。
+- 引擎修复 (本片, ocad-geomalgo):
+  1. **near_tangent 种子群 O(n²) 挂死**: `y23_fig1e_loops_touching` 采样定
+     位 — 行走不闭合时每候选种子的 covered/line_hit 全折线扫描平方爆炸。
+     修 = `LineIndex` 分段空间哈希 (参考 = 语料评分器自身的
+     `PolySet`: bbox 桶插入 + 邻域查询; 布尔语义与朴素扫描逐位一致, 对拍
+     测试钉住; 修复中抓出反向段桶插入必须 min/max 的真 bug)。附带修好
+     近切锥×柱案的分支数回归 (7→4)。
+  2. **runner 丢弃孤立点**: `Points(_)`/`Mixed{points}` 直接落空输出 —
+     "isolated point not found (nearest inf)" 的直接来源; 现在进
+     `out.points` 计分。
+  3. **Tangent 升级携带切触曲线** (OCCT `IntPatch` tgline 语义): 柱-平面
+     共享素线、柱-柱公切素线、球-平面切点 (Points)。分层: boolean 层仍报
+     退化接触, draw 层仍丢弃 (intss 91/29/91 逐案一致已验证), runner 输出
+     计分。
+- 翻绿: c2_cyl_cyl_external, c2_cyl_on_plane (WT→PASS),
+  c3_sphere_on_plane (INCOMPLETE→PASS); c7_tiny_loop_sphere_1e-7
+  WT→INCOMPLETE (同噪带重分类)。
+- W-1.1 三观察复核: NURBS 碎片化 (c1n 族 33-46 支) → **已消除** (c1n
+  基本全 PASS); 闭环端点间隙 6.7e-3 → **已消除** (c1_cone_plane_ellipse
+  PASS); 平面-锥/环面/柱-柱行走不完整 → **部分消除** (cone×plane 4/4
+  PASS, torus×plane 3/3 PASS)。
+- 剩余失败类别 (下片优先级):
+  1. **切触/奇异点拆分** (WT 22 案主因: singular-not-split 10,
+     signature-mismatch 19): `march_param_pair_split` 的精确切点拆分目前
+     只覆盖柱-柱; 参考 OCCT `IntPatch_LineConstructor` 的切线分段与
+     cadrs `ssi_graph` 的 turn 拆分形态。
+  2. **孤立点未命中** (INCOMPLETE 21 案): march/解析臂不给切触点输出
+     (torus×ellipsoid 等 y23 案的 isolated_points)。
+  3. **重合区域输出** (DEFERRED 4 案): `Same` 分支无区域表达, 需单独设计。
+- 回归: ocad-geomalgo 90 单测 (+对拍), intss 91/29/91 与 I44 逐案一致,
+  geometry 232/0/0, bool 12/12, pin×3 — 全部零变化。
+- 产物: `xtask/src/ssi_corpus.rs` (Points/Mixed/Tangent 管道),
+  `crates/ocad-geomalgo/src/param_surface.rs` (LineIndex),
+  `crates/ocad-geomalgo/src/surface_surface.rs` (Tangent 曲线),
+  `crates/ocad-modeling/src/boolean.rs` (消费端适配);
+  报告 `temp/corpus/ssi/reports/i45_baseline{,2}.json`。
+- 决定: W-1.2 基线记录完成; W-1.3 验收清单勾选 fetch/run/score 三项,
+  评分器自测与 25 案 CC-BY 署名仍欠。

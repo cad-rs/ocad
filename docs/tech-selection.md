@@ -5848,3 +5848,55 @@ bug31136_1 自建形状不依赖语料数据) 选为本片。
 - clippy ocad-draw all-targets `-D warnings -A missing_docs` 通过; 改动
   文件 rustfmt --edition 2024。测量层 ocad-topoalgo 零改动; 语料门与 pin
   噪声带未放宽。
+### 77.1 起点
+
+用户指出求交验证除 OCCT draw 语料外还有 solidcore 的 SSI 语料 — 即 jyviko
+ssi-corpus (119 案精确真值 + 自带评分器; 工具链 `cargo xtask ssi-corpus`
+已于 W-1.0/W-1.1 落地, corpus-work §5/§9; W-1.1 跑过一次后按指示暂缓)。
+引擎经 47a95cb 与 I40-I44 后复跑基线。
+
+### 77.2 参考 (规则 6, 只读)
+
+- 语料本体: jyviko/ssi-corpus pin `b04c8a6` (MIT OR Apache-2.0; 25 案
+  CC-BY, Yang/Jia/Yan 2023): 类型化曲面 (plane/cylinder/cone/sphere/
+  torus/nurbs) + 修剪盒, `expected` = 精确分支 (每支 4001 点, closed/kind)
+  + 孤立点 19 + 奇异点 39 + 重合区 7; `truth` 8 种精确曲面距离函数。
+- 评分器: `scoring/score.py` (verdict 序 CRASH>ERROR>INCOMPLETE>
+  WRONG TOPOLOGY>INACCURATE>PASS; cov_tol 1e-3 / ill_cond 放宽 / join_tol;
+  PolySet 分段空间哈希, components/free_ends/signature 拓扑签名; 奇异点 =
+  曲线端点须落在奇异点上) + `ssi_geom.py` truth_distance。ocad 侧
+  `xtask/src/ssi_score.rs` 已按行为重写。
+- **本片新增参考借用**: 评分器 `PolySet` 的分段空间哈希 (cell 网格 + 邻域
+  查询 + 超越 cell 尺度时的粗扫回退) — 用作行走剪枝的索引形态 (在仓内
+  以自有 `LineIndex` 落地, 未复制代码)。
+- 命令面: OCCT `IntPatch` 的 tgline — 切触是正式输出线 (ImpImp 各解的
+  `tgline`), 与本仓 `Tangent` 的"仅接触拓扑"语义对照。
+
+### 77.3 落地
+
+1. **`LineIndex` 分段哈希** (`param_surface.rs`): 行走折线的增量空间索引
+   (bbox 桶插入含 min/max 修正、邻域查询、span³ 退化回退线性扫), 替换
+   `covered`/`line_hit`/切触去重三处的全折线扫描; 布尔语义与朴素扫描
+   逐位一致 (4000 点对拍测试钉住)。顺带移除遗留 TEMP-DEBUG 块。
+2. **Tangent 携带切触曲线** (`surface_surface.rs`): `Tangent(Vec<
+   SectionCurve>)` — 柱-平面共享素线、柱-柱公切素线、球-平面切点
+   (Points); boolean 层 `Tangent(_)` 仍报退化接触 (语义不变), runner 输出
+   计分。
+3. **runner 孤立点管道** (`ssi_corpus.rs`): `Points`/`Mixed.points` 进
+   `out.points`; `Tangent` 曲线走同一 clip/resample 输出。
+
+### 77.4 验证
+
+- run: **119 案 115 ok / 4 deferred / 0 error / 0 crash** (W-1.1 114/4/1;
+  fig1e 80s 完成不再挂死, t2 相切族 45s 内)。
+- score: **PASS=72 / INCOMPLETE=21 / WRONG TOPOLOGY=22 / DEFERRED=4**
+  (对照 SolidCore 自报 solidcore-ssi 118/119、生产引擎 78/119);
+  W-1.1 三观察 (NURBS 碎片化、闭环端点间隙、解析行走不完整) 前两项已消
+  除、第三项部分消除 (cone×plane 4/4, torus×plane 3/3 PASS)。
+- 翻绿: c2_cyl_cyl_external / c2_cyl_on_plane (切触线), c3_sphere_on_plane
+  (切触点)。
+- 回归零变化: ocad-geomalgo 90 (+1 对拍), intss 91/29/91 逐案一致,
+  geometry 232/0/0, bool 12/12, pin×3。测量层 ocad-topoalgo 零改动;
+  语料门与 pin 噪声带未放宽。
+- 剩余类别 (下片): 切触/奇异拆分 (WT 主因), march 孤立点输出
+  (INCOMPLETE), 重合区域表达 (DEFERRED)。

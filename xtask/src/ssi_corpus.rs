@@ -1116,24 +1116,38 @@ fn eval_case(path: &Path, tol: f64) -> Result<RawOutput, String> {
         },
     };
 
+    // The mixed solve's isolated points ride the output beside the
+    // curves (the corpus scores them as isolated_points).
+    let solve_points: Vec<[f64; 3]> = match &result {
+        Ok(SurfacePairResult::Mixed { points, .. }) | Ok(SurfacePairResult::Points(points)) => {
+            points.iter().map(|p| [p.x, p.y, p.z]).collect()
+        }
+        _ => Vec::new(),
+    };
     match result {
-        Ok(SurfacePairResult::Empty)
-        | Ok(SurfacePairResult::Tangent)
-        | Ok(SurfacePairResult::Points(_)) => {
-            Ok(RawOutput::ok(&case.id, tol, Vec::new(), Vec::new()))
+        Ok(SurfacePairResult::Empty) => Ok(RawOutput::ok(&case.id, tol, Vec::new(), Vec::new())),
+        Ok(SurfacePairResult::Points(_)) => {
+            // The isolated contact points are real output: the corpus
+            // scores them against `expected.isolated_points` (a touch
+            // collapses its whole branch onto one point).
+            Ok(RawOutput::ok(&case.id, tol, Vec::new(), solve_points))
         }
         Ok(SurfacePairResult::Same) => Ok(RawOutput::deferred(
             &case.id,
             tol,
             "coincident surfaces (region output not implemented)".into(),
         )),
-        Ok(SurfacePairResult::Curves(curves)) | Ok(SurfacePairResult::Mixed { curves, .. }) => {
+        Ok(SurfacePairResult::Tangent(curves))
+        | Ok(SurfacePairResult::Curves(curves))
+        | Ok(SurfacePairResult::Mixed { curves, .. }) => {
             let clips: Vec<&BuiltSurface> = [&a, &b]
                 .into_iter()
                 .filter(|s| s.analytic.is_some())
                 .collect();
             let mut out_curves = Vec::new();
-            let mut out_points = Vec::new();
+            // The mixed solve's isolated points ride the output beside
+            // the curves (the corpus scores them as isolated_points).
+            let mut out_points = solve_points;
             for curve in &curves {
                 for branch in clip_curve(curve, &clips, tol) {
                     if branch.points.is_empty() {

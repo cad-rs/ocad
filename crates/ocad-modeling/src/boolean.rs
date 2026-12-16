@@ -1158,7 +1158,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                         }
                     }
                 }
-                ocad_geomalgo::SurfacePairResult::Tangent => {
+                ocad_geomalgo::SurfacePairResult::Tangent(_) => {
                     return Err(BoolError::DegenerateContact(format!(
                         "tangential contact: faces {face_a:?} (A) and {face_b:?} (B)"
                     )));
