@@ -783,7 +783,36 @@ pub(crate) fn mesh_face(
         }
         // A pole-touching sector's loop is a closed region without being
         // point-closed (its corners sit on different period images); the
-        // triangulation closes the polygon across the corner.
+        // triangulation closes the polygon across the corner. When the walk
+        // starts and ends on the same physical vertex — a closed boundary
+        // edge through a pole — the chain bounds two candidate half-sheets
+        // and the lift picked one arbitrarily at the half-period jump. The
+        // face's own orientation decides: the region lies left of the
+        // traversal seen from the face normal, so the polygon must run
+        // positive when the face agrees with the parametrization normal and
+        // negative when it is flipped. Re-lift the tail past the half-period
+        // jump when the sign disagrees.
+        if let Some(p) = u_period {
+            if !closes && nodes.len() > 2 {
+                let d = (nodes[0].pos - nodes[nodes.len() - 1].pos).norm();
+                if d <= 1e-9 {
+                    let want_positive = geometry.sense;
+                    if (polygon_signed_area(&nodes) > 0.0) != want_positive {
+                        let jump = (1..nodes.len()).find(|&i| {
+                            let step = (nodes[i].uv.x - nodes[i - 1].uv.x).abs();
+                            step > 0.1 * p && step < 0.9 * p
+                        });
+                        if let Some(j) = jump {
+                            let step = nodes[j].uv.x - nodes[j - 1].uv.x;
+                            let shift = if step > 0.0 { -p } else { p };
+                            for node in &mut nodes[j..] {
+                                node.uv.x += shift;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         regular.push(nodes);
     }
     // A vertex window with no loops is a rectangular parameter restriction.
