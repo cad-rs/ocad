@@ -2028,6 +2028,111 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_bspline_sheet_with_a_collapsed_pole_edge_meshes_without_chasing_noise_normals() {
+        // A quadratic patch whose u = 0 control column collapses to one
+        // point far from the origin: along that pole edge the v partial
+        // derivative is zero, so the surface normal there is only the
+        // rounding residue of the derivative formula. The reference's face
+        // mesher skips degenerate triangles and drops the angular check
+        // where no normal exists; without both guards refinement splits
+        // toward the pole corner until the deterministic work limit.
+        let apex = Point3::new(100.0, 200.0, 300.0);
+        let e0 = Point3::new(101.0, 200.0, 300.0);
+        let e1 = Point3::new(100.0, 202.0, 296.0);
+        let mid0 = Point3::new(100.5, 200.0, 300.0);
+        let mid1 = Point3::new(100.0, 201.0, 298.0);
+        let uv_mid = Point3::new(100.5, 201.0, 298.0);
+        let bulge = Point3::new(100.25, 200.5, 299.0);
+        let c = |p: Point3<f64>| nalgebra::Vector4::new(p.x, p.y, p.z, 1.0);
+        let surf = ocad_geom::BSplineSurface::try_new(
+            2,
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                c(apex),
+                c(mid0),
+                c(e0),
+                c(apex),
+                c(bulge),
+                c(uv_mid),
+                c(apex),
+                c(mid1),
+                c(e1),
+            ],
+        )
+        .unwrap();
+        let mut b = BodyBuilder::new();
+        let va = b.add_vertex(apex);
+        let v0 = b.add_vertex(e0);
+        let v1 = b.add_vertex(e1);
+        let line = |b: &mut BodyBuilder, from: Point3<f64>, to: Point3<f64>, a, c| {
+            let d = (to - from).norm();
+            let dir = (to - from) / d;
+            b.add_edge(
+                Curve3::Line(Line3::try_new(from, dir).unwrap()),
+                (0.0, d),
+                a,
+                c,
+                &tols(),
+            )
+            .unwrap()
+        };
+        let e_bottom = line(&mut b, apex, e0, va, v0);
+        let e_side = line(&mut b, e0, e1, v0, v1);
+        let e_top = line(&mut b, e1, apex, v1, va);
+        let e_pole = b.add_degenerated_edge(va, &tols()).unwrap();
+        let face = b
+            .add_face(
+                Surface::Spline(surf),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: e_bottom,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: e_side,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: e_top,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: e_pole,
+                            sense: Sense::Forward,
+                        },
+                    ],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let body = b.build();
+        let mesh = tessellate_body(&body, &TessellationParams::new(0.02, 0.4)).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        let entry = mesh.faces.iter().find(|f| f.face == face).unwrap();
+        assert!(
+            entry.count > 0 && entry.count <= 200,
+            "triangle count {}",
+            entry.count
+        );
+        let mut smallest = f64::INFINITY;
+        for tri in &mesh.triangles[entry.start..entry.start + entry.count] {
+            for k in 0..3 {
+                let a = Point3::from(mesh.vertices[tri[k] as usize]);
+                let d = Point3::from(mesh.vertices[tri[(k + 1) % 3] as usize]);
+                smallest = smallest.min((a - d).norm());
+            }
+        }
+        assert!(
+            smallest > 1e-3,
+            "refinement chased the pole corner down to a {smallest} mm edge"
+        );
+    }
+
     /// A planar face whose top edge carries a pcurve whose parameter-plane
     /// image wanders back over its own outgoing branch: an arch out, a jump
     /// back, and a return that genuinely crosses the arch. No amount of

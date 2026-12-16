@@ -28,6 +28,11 @@ pub(crate) struct SurfaceEval<'a> {
     closed_u: bool,
     closed_v: bool,
     transposed: bool,
+    /// Characteristic first-derivative scale of a spline carrier per
+    /// parameter unit (pole-hull diagonal over each domain span): a partial
+    /// derivative below a small fraction of it is the rounding residue of a
+    /// collapsed parameter direction (a pole edge or apex), not a tangent.
+    spline_scale: Option<(f64, f64)>,
 }
 
 impl<'a> SurfaceEval<'a> {
@@ -37,11 +42,34 @@ impl<'a> SurfaceEval<'a> {
             Surface::Spline(s) => (columns_equal(s), rows_equal(s)),
             _ => (false, false),
         };
+        let spline_scale = match surface {
+            Surface::Spline(s) => {
+                let mut lo = nalgebra::Vector3::repeat(f64::INFINITY);
+                let mut hi = nalgebra::Vector3::repeat(f64::NEG_INFINITY);
+                for c in s.controls() {
+                    if c.w.abs() <= 1e-12 {
+                        continue;
+                    }
+                    let p = c.xyz() / c.w;
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p[k]);
+                        hi[k] = hi[k].max(p[k]);
+                    }
+                }
+                let diag = (hi - lo).norm();
+                let ((u0, u1), (v0, v1)) = s.domain();
+                let su = diag / (u1 - u0).max(1e-12);
+                let sv = diag / (v1 - v0).max(1e-12);
+                (diag.is_finite() && diag > 0.0).then_some((su, sv))
+            }
+            _ => None,
+        };
         Self {
             surface,
             closed_u,
             closed_v,
             transposed: false,
+            spline_scale,
         }
     }
 
@@ -262,6 +290,11 @@ impl<'a> SurfaceEval<'a> {
                 let (u, v) = self.canonical_uv(u, v);
                 let du = s.u_derivative(u, v).map_err(|_| TessError::Evaluation)?;
                 let dv = s.v_derivative(u, v).map_err(|_| TessError::Evaluation)?;
+                if let Some((su, sv)) = self.spline_scale {
+                    if du.norm() <= 1e-9 * su || dv.norm() <= 1e-9 * sv {
+                        return Err(TessError::Evaluation);
+                    }
+                }
                 let n = du.cross(&dv);
                 let len = n.norm();
                 if len <= 1e-14 {

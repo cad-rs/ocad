@@ -197,7 +197,7 @@ impl CdtBuilder {
             .fold(f64::INFINITY, f64::min);
         let area2 = orient(pts[0], pts[1], pts[2]).abs();
         let height = if longest > 0.0 { area2 / longest } else { 0.0 };
-        if nearest < 1e-3 * longest || height < 1e-3 * longest {
+        if !(longest > 0.0 && height > 0.0) || nearest < 1e-3 * longest || height < 1e-3 * longest {
             return None;
         }
         let v = match self.cdt.insert_at(q, loc) {
@@ -348,6 +348,26 @@ impl CdtBuilder {
             ) else {
                 continue;
             };
+            // Degenerate triangles carry no deflection to refine: a collapsed
+            // pole fan or a numerically zero-area sliver would only feed the
+            // angular test rounding-noise normals and split forever. The
+            // reference's face mesher likewise skips triangles with a tiny
+            // three-dimensional link or zero parameter-plane area, and scores
+            // normals only where one exists.
+            if (p0 - p1).norm_squared() <= 1e-12
+                || (p1 - p2).norm_squared() <= 1e-12
+                || (p2 - p0).norm_squared() <= 1e-12
+            {
+                continue;
+            }
+            let scaled = [
+                self.to_scaled(uv0),
+                self.to_scaled(uv1),
+                self.to_scaled(uv2),
+            ];
+            if orient(scaled[0], scaled[1], scaled[2]).abs() <= 1e-9 {
+                continue;
+            }
             let mut worst_score = 0.0f64;
             let mut worst_uv = (uv0 + uv1 + uv2) / 3.0;
             // Sides.
