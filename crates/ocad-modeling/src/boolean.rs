@@ -115,7 +115,12 @@ struct ProbeTally {
 
 /// Stage 0: settle the operation from the operands' spatial relation, or
 /// leave the whole pipeline to the section stages (`Ok(None)`).
-fn relation_dispatch(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Option<Body>, BoolError> {
+fn relation_dispatch(
+    op: BoolOp,
+    a: &Body,
+    b: &Body,
+    t: &Tolerances,
+) -> Result<Option<Body>, BoolError> {
     // The dispatch's arms address whole bodies (clone, merge); a multi-solid
     // operand is outside the single-body contract.
     if a.solid_faces(SolidId(0)).is_err() || b.solid_faces(SolidId(0)).is_err() {
@@ -146,7 +151,10 @@ fn relation_dispatch(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<O
         Relation::BInA => nest_b_in_a,
     };
     if !consistent {
-        crate::trace!("relation", "probe reading {rel:?} contradicts the nesting; refusing");
+        crate::trace!(
+            "relation",
+            "probe reading {rel:?} contradicts the nesting; refusing"
+        );
         return Ok(None);
     }
     crate::trace!("relation", "probes settle the operands {rel:?}");
@@ -165,7 +173,7 @@ fn serve_relation(
 ) -> Result<Option<Body>, BoolError> {
     let body = match (op, rel) {
         (BoolOp::Cut, Relation::Apart) => a.clone(),
-        (BoolOp::Fuse, Relation::Apart) => merged_disjoint(a, b, t)?,
+        (BoolOp::Fuse, Relation::Apart) => merged_disjoint(a, b)?,
         (BoolOp::Common, Relation::Apart) => Body::new(),
         (BoolOp::Cut, Relation::AInB) => Body::new(),
         (BoolOp::Fuse, Relation::AInB) => b.clone(),
@@ -173,7 +181,7 @@ fn serve_relation(
         // The tool lies fully inside A: the cut is A with the tool's skin
         // mirrored into it as the cavity wall — no section work exists,
         // the reference's contained-cut construction.
-        (BoolOp::Cut, Relation::BInA) => contained_cut_hollow(a, b, t)?,
+        (BoolOp::Cut, Relation::BInA) => contained_cut_hollow(a, b)?,
         (BoolOp::Fuse, Relation::BInA) => a.clone(),
         (BoolOp::Common, Relation::BInA) => b.clone(),
     };
@@ -286,7 +294,11 @@ fn probe_points(body: &Body, t: &Tolerances) -> Option<Vec<Point3<f64>>> {
             continue;
         };
         let geometry = body.face(face).ok()?;
-        let Ok(point) = ocad_topoalgo::uv_to_surface_point(&geometry.surface, (win.0 + win.1) / 2.0, (win.2 + win.3) / 2.0) else {
+        let Ok(point) = ocad_topoalgo::uv_to_surface_point(
+            &geometry.surface,
+            (win.0 + win.1) / 2.0,
+            (win.2 + win.3) / 2.0,
+        ) else {
             continue;
         };
         // A probe is a boundary point of its own body; a window center
@@ -343,12 +355,7 @@ fn probe_relation(a: &Body, b: &Body, t: &Tolerances) -> Option<Relation> {
     if ta.boundary > 0 || tb.boundary > 0 {
         return None;
     }
-    match (
-        ta.inside > 0,
-        ta.outside > 0,
-        tb.inside > 0,
-        tb.outside > 0,
-    ) {
+    match (ta.inside > 0, ta.outside > 0, tb.inside > 0, tb.outside > 0) {
         // A's witnesses outside B, B's inside A: B lies in A.
         (false, true, true, false) => Some(Relation::BInA),
         // A's witnesses inside B, B's outside A: A lies in B.
@@ -357,12 +364,37 @@ fn probe_relation(a: &Body, b: &Body, t: &Tolerances) -> Option<Relation> {
     }
 }
 
+/// The empty-result falsification guard: an empty rebuilt result is legal
+/// only where the operation's keep set holds no witness material. A
+/// witness point of one operand classifying into the keep set refutes
+/// the empty answer — the intersection stage missed material, and the
+/// silent empty becomes a typed loss instead.
+fn material_lost(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> bool {
+    let inside = |inner: &Body, outer: &Body| {
+        probe_tally(&probe_points(inner, t).unwrap_or_default(), outer, t)
+            .is_some_and(|tally| tally.inside > 0)
+    };
+    match op {
+        // A union of non-empty operands is never empty.
+        BoolOp::Fuse => true,
+        BoolOp::Common => {
+            // Either operand's witnesses inside the other refute it.
+            inside(a, b) || inside(b, a)
+        }
+        BoolOp::Cut => {
+            // A's witnesses outside the tool refute it: the cut keeps them.
+            probe_tally(&probe_points(a, t).unwrap_or_default(), b, t)
+                .is_some_and(|tally| tally.outside > 0)
+        }
+    }
+}
+
 /// Two provably disjoint bodies fuse into one body over one shell: both
 /// operands' faces copied with their ids remapped, the shell carries the
 /// coarser of the two tolerances. The single-shell form keeps the volume
 /// identity (the solid measures its shell's faces, and two closed
 /// components sum).
-fn merged_disjoint(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError> {
+fn merged_disjoint(a: &Body, b: &Body) -> Result<Body, BoolError> {
     let mut body = Body::new();
     let mut uses = append_operand(&mut body, a, false)?;
     uses.extend(append_operand(&mut body, b, false)?);
@@ -377,7 +409,8 @@ fn merged_disjoint(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError
 fn operand_shell_tolerance(a: &Body, b: &Body) -> Result<f64, BoolError> {
     let of = |body: &Body| -> Result<f64, BoolError> {
         let solid = body.solid(SolidId(0)).map_err(|_| BoolError::Missing)?;
-        body.shell_tolerance(solid.shell).map_err(|_| BoolError::Missing)
+        body.shell_tolerance(solid.shell)
+            .map_err(|_| BoolError::Missing)
     };
     Ok(of(a)?.max(of(b)?))
 }
@@ -388,7 +421,7 @@ fn operand_shell_tolerance(a: &Body, b: &Body) -> Result<f64, BoolError> {
 /// into the void — the same orientation the rebuild gives the cut's kept
 /// tool-side regions). One shell carries both closed components, so the
 /// volume identity reads A minus the tool directly.
-fn contained_cut_hollow(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError> {
+fn contained_cut_hollow(a: &Body, b: &Body) -> Result<Body, BoolError> {
     let mut body = Body::new();
     let mut uses = append_operand(&mut body, a, false)?;
     uses.extend(append_operand(&mut body, b, true)?);
@@ -413,7 +446,9 @@ fn append_operand(
         .to_vec();
     let mut vertex_map = Vec::with_capacity(src.topo().len_vertices());
     for index in 0..src.topo().len_vertices() {
-        let point = src.point(VertexId(index as u32)).map_err(|_| BoolError::Missing)?;
+        let point = src
+            .point(VertexId(index as u32))
+            .map_err(|_| BoolError::Missing)?;
         vertex_map.push(dst.add_vertex(point));
     }
     let mut edge_map = Vec::with_capacity(src.topo().len_edges());
@@ -425,7 +460,13 @@ fn append_operand(
         let copied = if geometry.degenerated {
             dst.add_degenerated_edge(end, geometry.tolerance)
         } else {
-            dst.add_edge(start, end, geometry.curve.clone(), geometry.range, geometry.tolerance)
+            dst.add_edge(
+                start,
+                end,
+                geometry.curve.clone(),
+                geometry.range,
+                geometry.tolerance,
+            )
         };
         edge_map.push(copied.ok_or(BoolError::Missing)?);
     }
@@ -456,7 +497,12 @@ fn append_operand(
                 Loop { uses }
             })
             .collect();
-        let face = dst.add_face(loops, geometry.surface.clone(), geometry.sense, geometry.tolerance);
+        let face = dst.add_face(
+            loops,
+            geometry.surface.clone(),
+            geometry.sense,
+            geometry.tolerance,
+        );
         for pcurve in &geometry.pcurves {
             dst.add_face_pcurve(
                 face,
@@ -504,6 +550,21 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
     let mixed_sheet_result = matches!(op, BoolOp::Common | BoolOp::Cut)
         && a.solid_faces(SolidId(0)).is_err() != b.solid_faces(SolidId(0)).is_err();
     let body = rebuild(op, a, b, &split, &regions, t, false)?;
+    // Stage 4.5 — the empty-result falsification guard: an empty rebuilt
+    // shell is refuted when witnesses place material in the operation's
+    // keep set (the reference's material-lost check): the intersection
+    // stage missed it, and the loss surfaces as a typed error instead of
+    // a silent empty. The stage-0 dispatch's empties are proved, not
+    // rebuilt, and never reach this.
+    if body
+        .solid_faces(SolidId(0))
+        .is_ok_and(|faces| faces.is_empty())
+        && material_lost(op, a, b, t)
+    {
+        return Err(BoolError::InvalidResult(
+            "empty result loses material the witnesses place in the keep set".into(),
+        ));
+    }
     // The volume identity steers the shell-inversion retry; the swept
     // faces' volume integrals are not carried yet, so a result touching
     // a non-analytic face keeps the walk's own orientation (recorded
