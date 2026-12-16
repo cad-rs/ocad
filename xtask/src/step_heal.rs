@@ -1,0 +1,391 @@
+//! STEP heal pipeline driver: reads a body, runs the healing chain
+//! (`ocad_healing::heal`), writes the healed body back, re-reads it, and
+//! checks the repair survived the round trip.
+//!
+//! The defect cases are built by injecting file-level defects into the
+//! written STEP text of a healthy box, mirroring the reference readers'
+//! optional shape-processing hook: transfer first, then a repair pass over
+//! the transferred shape before it reaches the application.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ocad_brep::Body;
+use ocad_healing::{HealResult, HealingOptions};
+use ocad_math::Tolerances;
+use ocad_step::{Driver, GeometryMapper, StepPart, StepWriteOptions};
+
+use crate::corpus_common::{repo_root, take_value};
+
+/// Tolerances the heal pipeline runs with (the corpus spike profile).
+fn options() -> HealingOptions {
+    HealingOptions::new(Tolerances::spike())
+}
+
+fn parse_step(bytes: &[u8]) -> Result<ocad_step::MappedFile, String> {
+    let mut driver = Driver::new();
+    let mut mapper = GeometryMapper::new();
+    for chunk in bytes.chunks(64 * 1024) {
+        driver
+            .feed(chunk, &mut mapper)
+            .map_err(|e| format!("parse: {e}"))?;
+    }
+    driver
+        .finish(&mut mapper)
+        .map_err(|e| format!("parse: {e}"))?;
+    mapper.finalize().map_err(|e| format!("map: {e}"))
+}
+
+/// The written STEP text of a healthy box, the base for defect injection.
+pub fn healthy_box_text() -> String {
+    let body = ocad_build::prim::box_solid([0.0, 0.0, 0.0], 30.0, 20.0, 10.0).unwrap();
+    let part = StepPart {
+        body,
+        name: String::new(),
+        colour: None,
+    };
+    ocad_step::write_parts(&[part], &StepWriteOptions::default()).unwrap()
+}
+
+/// Flips every advanced face's same-sense flag: the shell's faces read
+/// inside out and the solid's signed volume goes negative.
+pub fn inject_inverted_faces(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            if line.contains("ADVANCED_FACE") && line.trim_end().ends_with(".T.);") {
+                let cut = line.trim_end().len() - 5;
+                format!("{}.F.);", &line[..cut])
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Detaches the first vertex point from its curves: the vertex gets a
+/// private point entity shifted by `delta`, so its edges' curves end a
+/// real gap away and the healer must pull them together.
+pub fn inject_vertex_gap(text: &str, delta: f64) -> String {
+    fn entity_id(line: &str) -> Option<u64> {
+        let rest = line.trim_start().strip_prefix('#')?;
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    }
+    fn point_coords(line: &str) -> Option<(f64, f64, f64)> {
+        // The coordinate list is the last parenthesized group on the line
+        // (the name slot carries its own parens); its close is the first
+        // paren after the open, because the entity's own close follows it.
+        let open = line.rfind('(')?;
+        let close = open + line[open..].find(')')?;
+        let body = &line[open + 1..close];
+        let mut parts = body.split(',').map(str::trim);
+        let x: f64 = parts.next()?.parse().ok()?;
+        let y: f64 = parts.next()?.parse().ok()?;
+        let z: f64 = parts.next()?.parse().ok()?;
+        Some((x, y, z))
+    }
+    let points: std::collections::BTreeMap<u64, (f64, f64, f64)> = text
+        .lines()
+        .filter(|l| l.contains("CARTESIAN_POINT('',("))
+        .filter_map(|l| entity_id(l).zip(point_coords(l)))
+        .collect();
+    let mut max_id = text.lines().filter_map(entity_id).max().unwrap_or(0);
+    let mut done = false;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if done || !line.contains("VERTEX_POINT('',#") {
+            out.push(line.to_string());
+            continue;
+        }
+        let Some(vertex_id) = entity_id(line) else {
+            out.push(line.to_string());
+            continue;
+        };
+        // The point reference is the last '#' on the line (the first one
+        // starts the entity's own id).
+        let Some(reference) = line
+            .rfind('#')
+            .and_then(|at| {
+                line[at + 1..]
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .map(str::to_string)
+            })
+            .and_then(|digits| digits.parse::<u64>().ok())
+        else {
+            out.push(line.to_string());
+            continue;
+        };
+        let Some((x, y, z)) = points.get(&reference).copied() else {
+            out.push(line.to_string());
+            continue;
+        };
+        max_id += 1;
+        let new_point = max_id;
+        out.push(format!(
+            "#{new_point}=CARTESIAN_POINT('',({x},{y},{}));",
+            real(z + delta)
+        ));
+        out.push(format!("#{vertex_id}=VERTEX_POINT('',#{new_point});"));
+        done = true;
+    }
+    out.join("\n")
+}
+
+/// Formats a float the way the writer does (shortest with a decimal point).
+fn real(value: f64) -> String {
+    if value == 0.0 {
+        return "0.".to_string();
+    }
+    let mut shortest = format!("{value}");
+    if !shortest.contains('.') && !shortest.contains('E') && !shortest.contains('e') {
+        shortest.push_str(".0");
+    }
+    shortest
+}
+
+/// The built-in defect cases: (name, injected text, expected action).
+pub fn cases() -> Vec<(String, String)> {
+    let healthy = healthy_box_text();
+    vec![
+        (
+            "inverted-shell".to_string(),
+            inject_inverted_faces(&healthy),
+        ),
+        (
+            "vertex-gap".to_string(),
+            inject_vertex_gap(&healthy, 5.0e-4),
+        ),
+    ]
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut dir = repo_root().join("temp").join("corpus").join("step");
+    let mut out: Option<PathBuf> = None;
+    let mut dump: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--dump" => dump = Some(PathBuf::from(take_value(args, &mut i, "--dump")?)),
+            other => return Err(format!("unknown step-heal argument {other}")),
+        }
+        i += 1;
+    }
+    let out_path = out.unwrap_or_else(|| dir.join("report").join("step_heal.tsv"));
+    let mut rows = Vec::new();
+    for (name, text) in cases() {
+        let (row, healed_text) = heal_case(&name, &text);
+        if let Some(dump) = &dump {
+            fs::create_dir_all(dump).map_err(|e| format!("cannot create {dump:?}: {e}"))?;
+            fs::write(dump.join(format!("{name}.step")), &healed_text)
+                .map_err(|e| format!("dump: {e}"))?;
+        }
+        rows.push(row);
+    }
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("cannot create {parent:?}: {e}"))?;
+    }
+    write_tsv(&out_path, &rows)?;
+    let clean = rows.iter().filter(|r| r.error.is_none()).count();
+    println!(
+        "step-heal: cases={} clean={} failed={}",
+        rows.len(),
+        clean,
+        rows.len() - clean
+    );
+    for row in &rows {
+        if let Some(error) = &row.error {
+            println!("  {}: {error}", row.case);
+        }
+    }
+    println!("wrote {}", out_path.display());
+    Ok(())
+}
+
+/// One heal pipeline case: read the (defective) file, heal, write, re-read.
+/// Returns the report row and the healed STEP text.
+pub fn heal_case(case: &str, text: &str) -> (CaseRow, String) {
+    let mut row = CaseRow {
+        case: case.to_string(),
+        volume_in: f64::NAN,
+        defects_in: 0,
+        actions: String::new(),
+        volume_out: f64::NAN,
+        error: None,
+    };
+    let fail = |row: &mut CaseRow, error: String| {
+        (
+            std::mem::replace(
+                row,
+                CaseRow {
+                    case: row.case.clone(),
+                    volume_in: row.volume_in,
+                    defects_in: row.defects_in,
+                    actions: row.actions.clone(),
+                    volume_out: row.volume_out,
+                    error: Some(error),
+                },
+            ),
+            String::new(),
+        )
+    };
+    let file = match parse_step(text.as_bytes()) {
+        Ok(file) => file,
+        Err(e) => return fail(&mut row, e),
+    };
+    let tolerances = Tolerances::spike();
+    let bodies = match file.instantiated_bodies(&tolerances) {
+        Ok(bodies) if !bodies.is_empty() => bodies,
+        Ok(_) => return fail(&mut row, "no bodies".to_string()),
+        Err(e) => return fail(&mut row, format!("instantiate: {e}")),
+    };
+    row.volume_in = solid_volume(&bodies[0]);
+    let analysis = ocad_healing::analyze(&bodies[0], &options());
+    row.defects_in = analysis.defects.len();
+    let healed: HealResult = match ocad_healing::heal(&bodies[0], &options()) {
+        Ok(healed) => healed,
+        Err(e) => return fail(&mut row, format!("heal: {e}")),
+    };
+    row.actions = healed
+        .report
+        .actions
+        .iter()
+        .map(|action| {
+            let label = format!("{action:?}");
+            label
+                .split(['(', '{'])
+                .next()
+                .unwrap_or(&label)
+                .trim()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let part = StepPart {
+        body: healed.body.clone(),
+        name: String::new(),
+        colour: None,
+    };
+    let out = match ocad_step::write_parts(&[part], &StepWriteOptions::default()) {
+        Ok(text) => text,
+        Err(e) => return fail(&mut row, format!("write: {e}")),
+    };
+    let back = match parse_step(out.as_bytes()) {
+        Ok(back) => back,
+        Err(e) => return fail(&mut row, format!("reparse: {e}")),
+    };
+    let bodies_back = match back.instantiated_bodies(&tolerances) {
+        Ok(bodies) if !bodies.is_empty() => bodies,
+        Ok(_) => return fail(&mut row, "no bodies after heal write".to_string()),
+        Err(e) => return fail(&mut row, format!("re-instantiate: {e}")),
+    };
+    row.volume_out = solid_volume(&bodies_back[0]);
+    (row, out)
+}
+
+fn solid_volume(body: &Body) -> f64 {
+    let tolerances = Tolerances::spike();
+    if body.topo().len_solids() == 0 {
+        return f64::NAN;
+    }
+    ocad_topoalgo::solid_volume(body, ocad_topo::SolidId(0), &tolerances).unwrap_or(f64::NAN)
+}
+
+/// One TSV row of the heal pipeline report.
+#[derive(Debug, Clone)]
+pub struct CaseRow {
+    /// Case name.
+    pub case: String,
+    /// Signed volume of the body as read (millimetres cubed).
+    pub volume_in: f64,
+    /// Defects the analyzer found before healing.
+    pub defects_in: usize,
+    /// Comma-separated heal action names.
+    pub actions: String,
+    /// Signed volume of the body re-read after the healed write.
+    pub volume_out: f64,
+    /// Pipeline failure, if any.
+    pub error: Option<String>,
+}
+
+fn write_tsv(path: &Path, rows: &[CaseRow]) -> Result<(), String> {
+    let mut out = String::from("case\tvolume_in\tdefects_in\tactions\tvolume_out\terror\n");
+    for row in rows {
+        let error = row
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .replace(['\t', '\n', '\r'], " ");
+        let _ = writeln!(
+            out,
+            "{}\t{:.6e}\t{}\t{}\t{:.6e}\t{}",
+            row.case, row.volume_in, row.defects_in, row.actions, row.volume_out, error
+        );
+    }
+    fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// The inverted-shell case reads with a negative volume, the heal
+    /// repairs the orientation, and the healed write re-reads with the
+    /// box's positive volume back.
+    #[test]
+    fn inverted_shell_heals_and_round_trips() {
+        let healthy = healthy_box_text();
+        let healthy_volume = heal_case("healthy", &healthy).0;
+        assert!(
+            (healthy_volume.volume_in - 30.0 * 20.0 * 10.0).abs() < 1e-6,
+            "healthy volume {}",
+            healthy_volume.volume_in
+        );
+        let (row, _) = heal_case(
+            "inverted-shell",
+            &inject_inverted_faces(&healthy_box_text()),
+        );
+        assert!(row.error.is_none(), "{:?}", row.error);
+        assert!(
+            row.volume_in < 0.0,
+            "injected defect must read negative: {}",
+            row.volume_in
+        );
+        assert!(
+            row.actions.contains("OrientationRepaired"),
+            "actions {}",
+            row.actions
+        );
+        assert!(
+            (row.volume_out - 30.0 * 20.0 * 10.0).abs() < 1e-6,
+            "healed volume {}",
+            row.volume_out
+        );
+    }
+
+    /// The detached-vertex case carries a real gap; the healer closes it
+    /// and the healed write re-reads at the box volume with no error.
+    #[test]
+    fn vertex_gap_closes_and_round_trips() {
+        let (row, _) = heal_case(
+            "vertex-gap",
+            &inject_vertex_gap(&healthy_box_text(), 5.0e-4),
+        );
+        assert!(row.error.is_none(), "{:?}", row.error);
+        assert!(
+            row.actions.contains("GapsClosed") || row.actions.contains("ToleranceRecomputed"),
+            "actions {}",
+            row.actions
+        );
+        assert!(
+            (row.volume_out - 30.0 * 20.0 * 10.0).abs() < 1e-3,
+            "healed volume {}",
+            row.volume_out
+        );
+    }
+}

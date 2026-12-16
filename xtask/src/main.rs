@@ -43,6 +43,7 @@ mod ssi_corpus;
 mod ssi_score;
 mod step_corpus;
 mod step_freeform;
+mod step_heal;
 mod step_mesh;
 mod step_ref_mesh;
 
@@ -299,6 +300,10 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             step_corpus::run(&rest)
         }
+        Some("step-heal") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            step_heal::run(&rest)
+        }
         Some("conformance") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             conformance::run(&rest)
@@ -325,7 +330,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|ssi-corpus|bool-corpus|step-corpus|conformance|bench-corpus|bool-bench|fixture-corpus|mfcad-corpus|mesh-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
+                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|ssi-corpus|bool-corpus|step-corpus|step-heal|conformance|bench-corpus|bool-bench|fixture-corpus|mfcad-corpus|mesh-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
             );
             return ExitCode::from(2);
         }

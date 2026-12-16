@@ -702,6 +702,7 @@ dependencies = [
  "ocad-draw",
  "ocad-geom",
  "ocad-geomalgo",
+ "ocad-healing",
  "ocad-math",
  "ocad-step",
  "ocad-tess",

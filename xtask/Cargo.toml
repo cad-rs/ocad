@@ -24,3 +24,4 @@ nalgebra.workspace = true
 ocad-topo = { path = "../crates/ocad-topo" }
 ocad-topoalgo = { path = "../crates/ocad-topoalgo" }
 ocad-tess = { path = "../crates/ocad-tess" }
+ocad-healing = { path = "../crates/ocad-healing" }
