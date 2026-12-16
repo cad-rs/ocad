@@ -238,6 +238,13 @@ pub enum HealAction {
         /// Shared internal edges removed with them.
         edges_removed: usize,
     },
+    /// Edges meeting at a redundant valence-two vertex were merged (H-11).
+    RedundantEdgesMerged {
+        /// Edges removed by merging their pairs into one.
+        edges_merged: usize,
+        /// Vertices dissolved with them.
+        vertices_removed: usize,
+    },
 }
 
 /// Structured healing report (H-08): findings, actions, residual findings
@@ -2400,7 +2407,7 @@ fn interpolate_pcurve(parameters: &[f64], points: &[(f64, f64)]) -> Option<Curve
 
 /// Largest distance between the fitted 2D curve lifted through the surface
 /// and the 3D edge over the edge range.
-fn pcurve_fit_deviation(
+pub(crate) fn pcurve_fit_deviation(
     curve: &Curve2,
     edge: &ocad_brep::EdgeGeometry,
     surface: &Surface,

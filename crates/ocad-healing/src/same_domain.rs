@@ -1,23 +1,28 @@
-//! Same-domain face merging (H-11): adjacent faces lying on one surface
-//! are merged into a single face, cancelling the shared interior edges and
-//! rebuilding the boundary loops and pcurves.
+//! Same-domain face and edge unification (H-11): adjacent faces lying on
+//! one surface are merged into a single face, cancelling the shared
+//! interior edges and rebuilding the boundary loops and pcurves; then edges
+//! meeting at a redundant valence-two vertex are merged into one collinear
+//! line or co-circular arc.
 //!
 //! Every merge candidate is checked against the surface geometry and the
 //! outward normals at the shared edge before the faces are grouped. A group
 //! containing seam/duplicated edges, degenerated edges, a UV window or a
 //! non-manifold boundary is left untouched; a partial merge is never
-//! committed.
+//! committed. Edge merges require the two edges to carry the same faces, lie
+//! on one line or circle, continue tangentially through the vertex and have
+//! a valid pcurve on every face that carried one.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nalgebra::{Point2, Point3, Vector3};
-use ocad_brep::{Body, Pcurve, Surface};
+use nalgebra::{Point2, Point3, Vector2, Vector3};
+use ocad_brep::{Body, Curve3, EdgeGeometry, FaceGeometry, Pcurve, Surface};
+use ocad_geom::{Circle2, Curve2, Line2};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
 use crate::{
     HealAction, HealError, HealingOptions, HealingReport, analyze, fit_edge_pcurve,
-    project_point_to_surface, u_period, unwrap_u, validate_options,
+    pcurve_fit_deviation, project_point_to_surface, u_period, unwrap_u, validate_options,
 };
 
 /// A body after same-domain face merging plus its report (H-11).
@@ -445,15 +450,22 @@ pub fn unify_same_domain(
     }
     out.orientation = body.orientation;
 
+    let (out, edge_stats) = merge_redundant_edges(&out, options)?;
+    max_deviation = max_deviation.max(edge_stats.max_deviation);
     let residual = analyze(&out, options).defects;
-    let actions = if faces_merged > 0 || !removed_edges.is_empty() {
-        vec![HealAction::SameDomainUnified {
+    let mut actions = Vec::new();
+    if faces_merged > 0 || !removed_edges.is_empty() {
+        actions.push(HealAction::SameDomainUnified {
             faces_merged,
             edges_removed: removed_edges.len(),
-        }]
-    } else {
-        Vec::new()
-    };
+        });
+    }
+    if edge_stats.edges_merged > 0 {
+        actions.push(HealAction::RedundantEdgesMerged {
+            edges_merged: edge_stats.edges_merged,
+            vertices_removed: edge_stats.vertices_removed,
+        });
+    }
     Ok(SameDomainRepair {
         body: out,
         report: HealingReport {
@@ -711,6 +723,796 @@ fn merge_group(
         },
         internal_edges: internal,
     }))
+}
+
+struct EdgeMergeStats {
+    edges_merged: usize,
+    vertices_removed: usize,
+    max_deviation: f64,
+}
+
+struct MergedEdgeSpec {
+    curve: Curve3,
+    range: (f64, f64),
+    start: VertexId,
+    end: VertexId,
+    tolerance: f64,
+    deviation: f64,
+}
+
+struct EdgePair {
+    vertex: VertexId,
+    first: EdgeId,
+    second: EdgeId,
+    spec: MergedEdgeSpec,
+}
+
+struct FaceUpdate {
+    loops: Vec<Loop>,
+    new_pcurve: Option<(Curve2, f64)>,
+}
+
+fn edge_face_uses(body: &Body) -> BTreeMap<EdgeId, Vec<(FaceId, Sense)>> {
+    let topo = body.topo();
+    let mut uses: BTreeMap<EdgeId, Vec<(FaceId, Sense)>> = BTreeMap::new();
+    for face_index in 0..topo.len_faces() {
+        let face = FaceId(face_index as u32);
+        let Some(loops) = topo.face_loops(face) else {
+            continue;
+        };
+        for lp in loops {
+            for use_ in &lp.uses {
+                uses.entry(use_.edge).or_default().push((face, use_.sense));
+            }
+        }
+    }
+    uses
+}
+
+fn oriented_use_ends(
+    body: &Body,
+    edge: EdgeId,
+    sense: Sense,
+) -> Result<(VertexId, VertexId), HealError> {
+    let topo = body.topo();
+    let start = topo
+        .edge_start(edge)
+        .ok_or(HealError::Missing("edge start"))?;
+    let end = topo.edge_end(edge).ok_or(HealError::Missing("edge end"))?;
+    Ok(if sense.is_forward() {
+        (start, end)
+    } else {
+        (end, start)
+    })
+}
+
+fn merge_redundant_edges(
+    body: &Body,
+    options: &HealingOptions,
+) -> Result<(Body, EdgeMergeStats), HealError> {
+    let mut current = body.clone();
+    let mut stats = EdgeMergeStats {
+        edges_merged: 0,
+        vertices_removed: 0,
+        max_deviation: 0.0,
+    };
+    loop {
+        let uses = edge_face_uses(&current);
+        let vertex_count = current.topo().len_vertices();
+        let mut progressed = false;
+        for index in 0..vertex_count {
+            let vertex = VertexId(index as u32);
+            let Some(pair) = edge_pair_at(&current, vertex, &uses, options)? else {
+                continue;
+            };
+            if let Some((next, deviation)) = apply_edge_pair(&current, &pair, &uses, options)? {
+                current = next;
+                stats.edges_merged += 1;
+                stats.vertices_removed += 1;
+                if deviation.is_finite() {
+                    stats.max_deviation = stats.max_deviation.max(deviation);
+                }
+                progressed = true;
+                break;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    Ok((current, stats))
+}
+
+fn edge_pair_at(
+    body: &Body,
+    vertex: VertexId,
+    uses: &BTreeMap<EdgeId, Vec<(FaceId, Sense)>>,
+    options: &HealingOptions,
+) -> Result<Option<EdgePair>, HealError> {
+    let topo = body.topo();
+    let Some(incident) = topo.vertex_edges(vertex) else {
+        return Ok(None);
+    };
+    if incident.len() != 2 {
+        return Ok(None);
+    }
+    let (mut e1, mut e2) = (incident[0], incident[1]);
+    if e1 == e2 {
+        return Ok(None);
+    }
+    if e1 > e2 {
+        std::mem::swap(&mut e1, &mut e2);
+    }
+    let g1 = body
+        .edge(e1)
+        .map_err(|_| HealError::Missing("edge geometry"))?;
+    let g2 = body
+        .edge(e2)
+        .map_err(|_| HealError::Missing("edge geometry"))?;
+    if g1.degenerated || g2.degenerated {
+        return Ok(None);
+    }
+    if g1.range.1 <= g1.range.0 || g2.range.1 <= g2.range.0 {
+        return Ok(None);
+    }
+    let (s1, t1) = (
+        topo.edge_start(e1)
+            .ok_or(HealError::Missing("edge start"))?,
+        topo.edge_end(e1).ok_or(HealError::Missing("edge end"))?,
+    );
+    let (s2, t2) = (
+        topo.edge_start(e2)
+            .ok_or(HealError::Missing("edge start"))?,
+        topo.edge_end(e2).ok_or(HealError::Missing("edge end"))?,
+    );
+    if s1 == t1 || s2 == t2 {
+        return Ok(None);
+    }
+    let v_at_end1 = if t1 == vertex {
+        true
+    } else if s1 == vertex {
+        false
+    } else {
+        return Ok(None);
+    };
+    let e2_v_at_start = if s2 == vertex {
+        true
+    } else if t2 == vertex {
+        false
+    } else {
+        return Ok(None);
+    };
+    let far1 = if v_at_end1 { s1 } else { t1 };
+    let far2 = if e2_v_at_start { t2 } else { s2 };
+
+    let (Some(u1), Some(u2)) = (uses.get(&e1), uses.get(&e2)) else {
+        return Ok(None);
+    };
+    if u1.is_empty() || u1.len() > 2 || u1.len() != u2.len() {
+        return Ok(None);
+    }
+    let mut faces1: Vec<FaceId> = u1.iter().map(|(face, _)| *face).collect();
+    let mut faces2: Vec<FaceId> = u2.iter().map(|(face, _)| *face).collect();
+    faces1.sort_by_key(|face| face.0);
+    faces2.sort_by_key(|face| face.0);
+    if faces1.windows(2).any(|pair| pair[0] == pair[1])
+        || faces2.windows(2).any(|pair| pair[0] == pair[1])
+        || faces1 != faces2
+    {
+        return Ok(None);
+    }
+    for &face in &faces1 {
+        let geometry = body
+            .face(face)
+            .map_err(|_| HealError::Missing("face geometry"))?;
+        if geometry
+            .pcurves
+            .iter()
+            .any(|pcurve| (pcurve.edge == e1 || pcurve.edge == e2) && pcurve.sense.is_some())
+        {
+            return Ok(None);
+        }
+    }
+
+    let t = options.tolerances;
+    let allowed = t.linear.max(g1.tolerance).max(g2.tolerance);
+    let angular = t.angular.max(1.0e-9);
+    let cos_min = 1.0 - angular;
+    let p_v = body
+        .point(vertex)
+        .map_err(|_| HealError::Missing("vertex point"))?;
+    let p_far1 = body
+        .point(far1)
+        .map_err(|_| HealError::Missing("vertex point"))?;
+    let p_far2 = body
+        .point(far2)
+        .map_err(|_| HealError::Missing("vertex point"))?;
+    let tv1 = if v_at_end1 { g1.range.1 } else { g1.range.0 };
+    let tv2 = if e2_v_at_start {
+        g2.range.0
+    } else {
+        g2.range.1
+    };
+    let tangent1 = g1
+        .curve
+        .derivative(tv1)
+        .map_err(|_| HealError::Missing("edge derivative"))?
+        * if v_at_end1 { 1.0 } else { -1.0 };
+    let tangent2 = g2
+        .curve
+        .derivative(tv2)
+        .map_err(|_| HealError::Missing("edge derivative"))?
+        * if e2_v_at_start { 1.0 } else { -1.0 };
+    let n1 = tangent1.norm();
+    let n2 = tangent2.norm();
+    if !(n1.is_finite() && n2.is_finite() && n1 > 1.0e-12 && n2 > 1.0e-12) {
+        return Ok(None);
+    }
+    if tangent1.dot(&tangent2) / (n1 * n2) < cos_min {
+        return Ok(None);
+    }
+    let sgn1 = if v_at_end1 { 1.0 } else { -1.0 };
+    let spec = match (&g1.curve, &g2.curve) {
+        (Curve3::Line(line), Curve3::Line(_)) => merged_line_spec(
+            line,
+            g1,
+            g2,
+            p_v,
+            p_far1,
+            p_far2,
+            far1,
+            far2,
+            v_at_end1,
+            e2_v_at_start,
+            tv1,
+            tv2,
+            sgn1,
+            allowed,
+            t.linear,
+        ),
+        (Curve3::Circle(circle), Curve3::Circle(_)) => merged_circle_spec(
+            circle,
+            g1,
+            g2,
+            p_v,
+            p_far1,
+            p_far2,
+            far1,
+            far2,
+            v_at_end1,
+            e2_v_at_start,
+            tv1,
+            tv2,
+            sgn1,
+            allowed,
+            angular,
+            t.linear,
+        ),
+        _ => None,
+    };
+    Ok(spec.map(|spec| EdgePair {
+        vertex,
+        first: e1,
+        second: e2,
+        spec,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merged_line_spec(
+    line: &ocad_geom::Line3,
+    g1: &EdgeGeometry,
+    g2: &EdgeGeometry,
+    p_v: Point3<f64>,
+    p_far1: Point3<f64>,
+    p_far2: Point3<f64>,
+    far1: VertexId,
+    far2: VertexId,
+    v_at_end1: bool,
+    e2_v_at_start: bool,
+    tv1: f64,
+    tv2: f64,
+    sgn1: f64,
+    allowed: f64,
+    linear: f64,
+) -> Option<MergedEdgeSpec> {
+    let direction = line.derivative();
+    let t_far2 = (p_far2 - line.origin()).dot(&direction);
+    let g1_t_far = if v_at_end1 { g1.range.0 } else { g1.range.1 };
+    let g2_t_far = if e2_v_at_start {
+        g2.range.1
+    } else {
+        g2.range.0
+    };
+    let p_g2_v = g2.curve.point(tv2).ok()?;
+    let p_g2_far = g2.curve.point(g2_t_far).ok()?;
+    let gaps = [
+        (line.point(tv1) - p_v).norm(),
+        (line.point(g1_t_far) - p_far1).norm(),
+        (line.point(t_far2) - p_far2).norm(),
+        (p_g2_v - p_v).norm(),
+        (p_g2_far - p_far2).norm(),
+    ];
+    let gap = gaps.iter().copied().fold(0.0f64, f64::max);
+    if !gap.is_finite() || gap > allowed {
+        return None;
+    }
+    if (t_far2 - tv1) * sgn1 <= 0.0 {
+        return None;
+    }
+    let (range, start, end) = if v_at_end1 {
+        ((g1.range.0, t_far2), far1, far2)
+    } else {
+        ((t_far2, g1.range.1), far2, far1)
+    };
+    if start == end || range.1 <= range.0 {
+        return None;
+    }
+    let p_start = if start == far1 { p_far1 } else { p_far2 };
+    let p_end = if end == far1 { p_far1 } else { p_far2 };
+    let endpoint_gap = (line.point(range.0) - p_start)
+        .norm()
+        .max((line.point(range.1) - p_end).norm());
+    if !endpoint_gap.is_finite() || endpoint_gap > allowed {
+        return None;
+    }
+    let deviation = gap.max(endpoint_gap);
+    Some(MergedEdgeSpec {
+        curve: Curve3::Line(line.clone()),
+        range,
+        start,
+        end,
+        tolerance: g1.tolerance.max(g2.tolerance).max(linear).max(deviation),
+        deviation,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merged_circle_spec(
+    circle: &ocad_geom::Circle3,
+    g1: &EdgeGeometry,
+    g2: &EdgeGeometry,
+    p_v: Point3<f64>,
+    p_far1: Point3<f64>,
+    p_far2: Point3<f64>,
+    far1: VertexId,
+    far2: VertexId,
+    v_at_end1: bool,
+    e2_v_at_start: bool,
+    tv1: f64,
+    tv2: f64,
+    sgn1: f64,
+    allowed: f64,
+    angular: f64,
+    linear: f64,
+) -> Option<MergedEdgeSpec> {
+    let Curve3::Circle(circle2) = &g2.curve else {
+        return None;
+    };
+    if (circle2.center() - circle.center()).norm() > allowed
+        || (circle2.radius() - circle.radius()).abs() > allowed
+        || circle.normal().dot(&circle2.normal()).abs() < 1.0 - angular
+    {
+        return None;
+    }
+    let g1_t_far = if v_at_end1 { g1.range.0 } else { g1.range.1 };
+    let g2_t_far = if e2_v_at_start {
+        g2.range.1
+    } else {
+        g2.range.0
+    };
+    let p_g2_v = g2.curve.point(tv2).ok()?;
+    let p_g2_far = g2.curve.point(g2_t_far).ok()?;
+    let radial_v = (p_v - circle.center()).norm();
+    let radial_far = (p_far2 - circle.center()).norm();
+    let gaps = [
+        (circle.point(tv1) - p_v).norm(),
+        (circle.point(g1_t_far) - p_far1).norm(),
+        (p_g2_v - p_v).norm(),
+        (p_g2_far - p_far2).norm(),
+        (circle2.center() - circle.center()).norm(),
+        (circle2.radius() - circle.radius()).abs(),
+        (radial_v - circle.radius()).abs(),
+        (radial_far - circle.radius()).abs(),
+    ];
+    let gap = gaps.iter().copied().fold(0.0f64, f64::max);
+    if !gap.is_finite() || gap > allowed {
+        return None;
+    }
+    let rel = p_far2 - circle.center();
+    let raw = ocad_math::deterministic::atan2(rel.dot(&circle.y_dir()), rel.dot(&circle.x_dir()));
+    let tau = std::f64::consts::TAU;
+    let delta = if sgn1 > 0.0 {
+        (raw - tv1).rem_euclid(tau)
+    } else {
+        -((tv1 - raw).rem_euclid(tau))
+    };
+    if delta.abs() <= 1.0e-12 {
+        return None;
+    }
+    let span2 = g2.range.1 - g2.range.0;
+    if (delta.abs() - span2).abs() > angular {
+        return None;
+    }
+    let t_far2 = tv1 + delta;
+    let mut range = if v_at_end1 {
+        (g1.range.0, t_far2)
+    } else {
+        (t_far2, g1.range.1)
+    };
+    let mut span = range.1 - range.0;
+    if span > tau {
+        if span - tau <= angular {
+            range.1 = range.0 + tau;
+            span = tau;
+        } else {
+            return None;
+        }
+    }
+    if span <= 0.0 {
+        return None;
+    }
+    let (start, end) = if v_at_end1 {
+        (far1, far2)
+    } else {
+        (far2, far1)
+    };
+    if start == end && (span - tau).abs() > angular {
+        return None;
+    }
+    if start != end && (p_far1 - p_far2).norm() <= allowed {
+        return None;
+    }
+    let p_start = if start == far1 { p_far1 } else { p_far2 };
+    let p_end = if end == far1 { p_far1 } else { p_far2 };
+    let endpoint_gap = (circle.point(range.0) - p_start)
+        .norm()
+        .max((circle.point(range.1) - p_end).norm());
+    if !endpoint_gap.is_finite() || endpoint_gap > allowed {
+        return None;
+    }
+    let deviation = gap.max(endpoint_gap);
+    Some(MergedEdgeSpec {
+        curve: Curve3::Circle(circle.clone()),
+        range,
+        start,
+        end,
+        tolerance: g1.tolerance.max(g2.tolerance).max(linear).max(deviation),
+        deviation,
+    })
+}
+
+fn apply_edge_pair(
+    body: &Body,
+    pair: &EdgePair,
+    uses: &BTreeMap<EdgeId, Vec<(FaceId, Sense)>>,
+    options: &HealingOptions,
+) -> Result<Option<(Body, f64)>, HealError> {
+    let topo = body.topo();
+    let (e1, e2) = (pair.first, pair.second);
+    let Some(edge_uses) = uses.get(&e1) else {
+        return Ok(None);
+    };
+    let faces: Vec<FaceId> = edge_uses.iter().map(|(face, _)| *face).collect();
+    let merged_geometry = EdgeGeometry {
+        curve: pair.spec.curve.clone(),
+        range: pair.spec.range,
+        tolerance: pair.spec.tolerance,
+        degenerated: false,
+    };
+    let mut updates: BTreeMap<FaceId, FaceUpdate> = BTreeMap::new();
+    let mut total_deviation = pair.spec.deviation;
+    for &face in &faces {
+        let geometry = body
+            .face(face)
+            .map_err(|_| HealError::Missing("face geometry"))?;
+        let loops = topo
+            .face_loops(face)
+            .ok_or(HealError::Missing("face loops"))?;
+        let mut new_loops = Vec::with_capacity(loops.len());
+        let mut found_e1 = false;
+        let mut found_e2 = false;
+        for lp in loops {
+            let n = lp.uses.len();
+            let i1 = lp.uses.iter().position(|use_| use_.edge == e1);
+            let i2 = lp.uses.iter().position(|use_| use_.edge == e2);
+            let (Some(i1), Some(i2)) = (i1, i2) else {
+                new_loops.push(lp.clone());
+                continue;
+            };
+            if found_e1 || found_e2 || n < 2 {
+                return Ok(None);
+            }
+            found_e1 = true;
+            found_e2 = true;
+            let use1 = lp.uses[i1];
+            let use2 = lp.uses[i2];
+            let (start1, end1) = oriented_use_ends(body, e1, use1.sense)?;
+            let (start2, end2) = oriented_use_ends(body, e2, use2.sense)?;
+            let vertex = pair.vertex;
+            let (first_pos, second_pos) =
+                if end1 == vertex && start2 == vertex && (i1 + 1) % n == i2 {
+                    (i1, i2)
+                } else if end2 == vertex && start1 == vertex && (i2 + 1) % n == i1 {
+                    (i2, i1)
+                } else {
+                    return Ok(None);
+                };
+            let mut uses_new = lp.uses.clone();
+            uses_new[first_pos] = EdgeUse {
+                edge: e1,
+                sense: use1.sense,
+            };
+            uses_new.remove(second_pos);
+            new_loops.push(Loop { uses: uses_new });
+        }
+        if !found_e1 || !found_e2 {
+            return Ok(None);
+        }
+        let had_pcurve = geometry
+            .pcurves
+            .iter()
+            .any(|pcurve| pcurve.edge == e1 || pcurve.edge == e2);
+        let new_pcurve = if had_pcurve {
+            let Some((curve, deviation)) = build_face_pcurve(geometry, &merged_geometry, options)
+            else {
+                return Ok(None);
+            };
+            total_deviation = total_deviation.max(deviation);
+            Some((curve, deviation))
+        } else {
+            None
+        };
+        updates.insert(
+            face,
+            FaceUpdate {
+                loops: new_loops,
+                new_pcurve,
+            },
+        );
+    }
+
+    let mut out = Body::new();
+    let mut vertex_map: Vec<Option<VertexId>> = vec![None; topo.len_vertices()];
+    for (index, slot) in vertex_map.iter_mut().enumerate() {
+        let vertex = VertexId(index as u32);
+        if vertex == pair.vertex {
+            continue;
+        }
+        let point = body
+            .point(vertex)
+            .map_err(|_| HealError::Missing("vertex point"))?;
+        *slot = Some(out.add_vertex(point));
+    }
+    let mut edge_map: Vec<Option<EdgeId>> = vec![None; topo.len_edges()];
+    for (index, slot) in edge_map.iter_mut().enumerate() {
+        let edge = EdgeId(index as u32);
+        if edge == e2 {
+            continue;
+        }
+        let geometry = body
+            .edge(edge)
+            .map_err(|_| HealError::Missing("edge geometry"))?;
+        if edge == e1 {
+            let start = vertex_map
+                .get(pair.spec.start.0 as usize)
+                .copied()
+                .flatten()
+                .ok_or(HealError::Rebuild("vertex map"))?;
+            let end = vertex_map
+                .get(pair.spec.end.0 as usize)
+                .copied()
+                .flatten()
+                .ok_or(HealError::Rebuild("vertex map"))?;
+            let new_edge = out
+                .add_edge(
+                    start,
+                    end,
+                    pair.spec.curve.clone(),
+                    pair.spec.range,
+                    pair.spec.tolerance,
+                )
+                .ok_or(HealError::Rebuild("merged edge"))?;
+            *slot = Some(new_edge);
+            continue;
+        }
+        let start_old = topo
+            .edge_start(edge)
+            .ok_or(HealError::Missing("edge start"))?;
+        let end_old = topo.edge_end(edge).ok_or(HealError::Missing("edge end"))?;
+        let start = vertex_map
+            .get(start_old.0 as usize)
+            .copied()
+            .flatten()
+            .ok_or(HealError::Rebuild("vertex map"))?;
+        let end = vertex_map
+            .get(end_old.0 as usize)
+            .copied()
+            .flatten()
+            .ok_or(HealError::Rebuild("vertex map"))?;
+        let new_edge = if geometry.degenerated {
+            out.add_degenerated_edge(start, geometry.tolerance)
+                .ok_or(HealError::Rebuild("degenerated edge"))?
+        } else {
+            out.add_edge(
+                start,
+                end,
+                geometry.curve.clone(),
+                geometry.range,
+                geometry.tolerance,
+            )
+            .ok_or(HealError::Rebuild("edge"))?
+        };
+        *slot = Some(new_edge);
+    }
+
+    for face_index in 0..topo.len_faces() {
+        let face = FaceId(face_index as u32);
+        let geometry = body
+            .face(face)
+            .map_err(|_| HealError::Missing("face geometry"))?;
+        let old_loops = topo
+            .face_loops(face)
+            .ok_or(HealError::Missing("face loops"))?;
+        let (loops, pcurves) = if let Some(update) = updates.get(&face) {
+            let mut mapped_loops = Vec::with_capacity(update.loops.len());
+            for lp in &update.loops {
+                let mut uses = Vec::with_capacity(lp.uses.len());
+                for use_ in &lp.uses {
+                    let new_edge = edge_map
+                        .get(use_.edge.0 as usize)
+                        .copied()
+                        .flatten()
+                        .ok_or(HealError::Rebuild("edge map"))?;
+                    uses.push(EdgeUse {
+                        edge: new_edge,
+                        sense: use_.sense,
+                    });
+                }
+                mapped_loops.push(Loop { uses });
+            }
+            let mut pcurves = Vec::new();
+            for pcurve in &geometry.pcurves {
+                if pcurve.edge == e1 || pcurve.edge == e2 {
+                    continue;
+                }
+                if let Some(new_edge) = edge_map.get(pcurve.edge.0 as usize).copied().flatten() {
+                    let mut mapped = pcurve.clone();
+                    mapped.edge = new_edge;
+                    pcurves.push(mapped);
+                }
+            }
+            if let Some((curve, _)) = &update.new_pcurve {
+                let new_edge = edge_map
+                    .get(e1.0 as usize)
+                    .copied()
+                    .flatten()
+                    .ok_or(HealError::Rebuild("merged edge map"))?;
+                pcurves.push(Pcurve {
+                    edge: new_edge,
+                    curve: curve.clone(),
+                    range: pair.spec.range,
+                    sense: None,
+                });
+            }
+            (mapped_loops, pcurves)
+        } else {
+            let mut mapped_loops = Vec::with_capacity(old_loops.len());
+            for lp in old_loops {
+                let mut uses = Vec::with_capacity(lp.uses.len());
+                for use_ in &lp.uses {
+                    let new_edge = edge_map
+                        .get(use_.edge.0 as usize)
+                        .copied()
+                        .flatten()
+                        .ok_or(HealError::Rebuild("edge map"))?;
+                    uses.push(EdgeUse {
+                        edge: new_edge,
+                        sense: use_.sense,
+                    });
+                }
+                mapped_loops.push(Loop { uses });
+            }
+            let mut pcurves = Vec::new();
+            for pcurve in &geometry.pcurves {
+                if let Some(new_edge) = edge_map.get(pcurve.edge.0 as usize).copied().flatten() {
+                    let mut mapped = pcurve.clone();
+                    mapped.edge = new_edge;
+                    pcurves.push(mapped);
+                }
+            }
+            (mapped_loops, pcurves)
+        };
+        let new_face = out.add_face(
+            loops,
+            geometry.surface.clone(),
+            geometry.sense,
+            geometry.tolerance,
+        );
+        out.set_face_window(new_face, geometry.window)
+            .map_err(|_| HealError::Rebuild("face window"))?;
+        out.set_face_outer(new_face, geometry.outer.clone())
+            .map_err(|_| HealError::Rebuild("face outer bounds"))?;
+        for pcurve in pcurves {
+            out.add_face_pcurve(new_face, pcurve)
+                .map_err(|_| HealError::Rebuild("face pcurve"))?;
+        }
+    }
+    for shell_index in 0..topo.len_shells() {
+        let shell = ShellId(shell_index as u32);
+        let faces = topo
+            .shell_faces(shell)
+            .ok_or(HealError::Missing("shell faces"))?;
+        let tolerance = body
+            .shell_tolerance(shell)
+            .unwrap_or(options.tolerances.linear);
+        out.add_shell(faces.to_vec(), tolerance);
+    }
+    for solid_index in 0..topo.len_solids() {
+        let solid = SolidId(solid_index as u32);
+        let data = body.solid(solid).map_err(|_| HealError::Missing("solid"))?;
+        out.add_solid_with_voids(data.shell, data.voids)
+            .ok_or(HealError::Rebuild("solid"))?;
+    }
+    out.orientation = body.orientation;
+    Ok(Some((out, total_deviation)))
+}
+
+fn build_face_pcurve(
+    geometry: &FaceGeometry,
+    merged: &EdgeGeometry,
+    options: &HealingOptions,
+) -> Option<(Curve2, f64)> {
+    let t = options.tolerances;
+    let allowed = t.linear.max(merged.tolerance).max(geometry.tolerance);
+    let analytic = match (&geometry.surface, &merged.curve) {
+        (Surface::Plane(_), Curve3::Line(line)) => {
+            let a = project_point_to_surface(&geometry.surface, line.point(0.0))?;
+            let b = project_point_to_surface(&geometry.surface, line.point(1.0))?;
+            let d = Vector2::new(b.0 - a.0, b.1 - a.1);
+            if (d.norm() - 1.0).abs() <= 1.0e-9 {
+                Line2::try_new(Point2::new(a.0, a.1), d)
+                    .ok()
+                    .map(Curve2::Line)
+            } else {
+                None
+            }
+        }
+        (Surface::Plane(_), Curve3::Circle(circle)) => {
+            let center = project_point_to_surface(&geometry.surface, circle.center())?;
+            let cx = project_point_to_surface(&geometry.surface, circle.center() + circle.x_dir())?;
+            let cy = project_point_to_surface(&geometry.surface, circle.center() + circle.y_dir())?;
+            let x2 = Vector2::new(cx.0 - center.0, cx.1 - center.1);
+            let y2 = Vector2::new(cy.0 - center.0, cy.1 - center.1);
+            let orthonormal = (x2.norm() - 1.0).abs() <= 1.0e-9
+                && (y2.norm() - 1.0).abs() <= 1.0e-9
+                && x2.dot(&y2).abs() <= 1.0e-9;
+            if orthonormal {
+                Circle2::try_new(
+                    Point2::new(center.0, center.1),
+                    x2,
+                    Some(y2),
+                    circle.radius(),
+                )
+                .ok()
+                .map(Curve2::Circle)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some(curve) = analytic {
+        let deviation = pcurve_fit_deviation(&curve, merged, &geometry.surface, 8);
+        if deviation.is_finite() && deviation <= allowed {
+            return Some((curve, deviation));
+        }
+    }
+    let fit = fit_edge_pcurve(merged, &geometry.surface, t.linear)?;
+    if !fit.deviation.is_finite() || fit.deviation > allowed {
+        return None;
+    }
+    Some((fit.curve, fit.deviation))
 }
 
 fn surfaces_same_domain(a: &Surface, b: &Surface, tol: &Tolerances) -> bool {
@@ -1015,8 +1817,8 @@ mod tests {
         let options = HealingOptions::new(Tolerances::spike());
         let repair = unify_same_domain(&body, &options).unwrap();
         assert_eq!(repair.body.topo().len_faces(), 1);
-        assert_eq!(repair.body.topo().len_edges(), 6);
-        assert_eq!(repair.body.topo().len_vertices(), 6);
+        assert_eq!(repair.body.topo().len_edges(), 4);
+        assert_eq!(repair.body.topo().len_vertices(), 4);
         let face = FaceId(0);
         let geometry = repair.body.face(face).unwrap();
         assert_eq!(geometry.surface, Surface::Plane(plane_z0()));
@@ -1025,12 +1827,19 @@ mod tests {
         assert_eq!(geometry.pcurves.len(), 1);
         let loops = repair.body.topo().face_loops(face).unwrap();
         assert_eq!(loops.len(), 1);
-        assert_eq!(loops[0].uses.len(), 6);
+        assert_eq!(loops[0].uses.len(), 4);
         assert!(repair.report.actions.iter().any(|action| matches!(
             action,
             HealAction::SameDomainUnified {
                 faces_merged: 1,
                 edges_removed: 1,
+            }
+        )));
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::RedundantEdgesMerged {
+                edges_merged: 2,
+                vertices_removed: 2,
             }
         )));
         assert!(
@@ -1376,20 +2185,27 @@ mod tests {
         let options = HealingOptions::new(Tolerances::spike());
         let repair = unify_same_domain(&body, &options).unwrap();
         assert_eq!(repair.body.topo().len_faces(), 1);
-        assert_eq!(repair.body.topo().len_edges(), 6);
-        assert_eq!(repair.body.topo().len_vertices(), 6);
+        assert_eq!(repair.body.topo().len_edges(), 4);
+        assert_eq!(repair.body.topo().len_vertices(), 4);
         let face = FaceId(0);
         let geometry = repair.body.face(face).unwrap();
         assert_eq!(geometry.outer, vec![true]);
         assert_eq!(geometry.pcurves.len(), 1);
         let loops = repair.body.topo().face_loops(face).unwrap();
         assert_eq!(loops.len(), 1);
-        assert_eq!(loops[0].uses.len(), 6);
+        assert_eq!(loops[0].uses.len(), 4);
         assert!(repair.report.actions.iter().any(|action| matches!(
             action,
             HealAction::SameDomainUnified {
                 faces_merged: 1,
                 edges_removed: 1,
+            }
+        )));
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::RedundantEdgesMerged {
+                edges_merged: 2,
+                vertices_removed: 2,
             }
         )));
         let area = ocad_topoalgo::face_area(
@@ -1405,6 +2221,432 @@ mod tests {
             (area - 2.0 * std::f64::consts::PI).abs() < 1.0e-9,
             "area {area}"
         );
+    }
+
+    fn split_square() -> Body {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let p00 = body.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let p10 = body.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let p20 = body.add_vertex(Point3::new(2.0, 0.0, 0.0));
+        let p21 = body.add_vertex(Point3::new(2.0, 1.0, 0.0));
+        let p01 = body.add_vertex(Point3::new(0.0, 1.0, 0.0));
+        let bottom_a = add_line_edge(
+            &mut body,
+            p00,
+            p10,
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            &t,
+        );
+        let bottom_b = add_line_edge(
+            &mut body,
+            p10,
+            p20,
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            &t,
+        );
+        let right = add_line_edge(
+            &mut body,
+            p20,
+            p21,
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(2.0, 1.0, 0.0),
+            &t,
+        );
+        let top = add_line_edge(
+            &mut body,
+            p21,
+            p01,
+            Point3::new(2.0, 1.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+            &t,
+        );
+        let left = add_line_edge(
+            &mut body,
+            p01,
+            p00,
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+            &t,
+        );
+        let face = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: bottom_a,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: bottom_b,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: right,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: top,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: left,
+                        sense: Sense::Forward,
+                    },
+                ],
+            }],
+            Surface::Plane(plane_z0()),
+            true,
+            t.linear,
+        );
+        body.add_face_pcurve(
+            face,
+            Pcurve {
+                edge: bottom_a,
+                curve: Curve2::Line(
+                    Line2::try_new(Point2::new(0.0, 0.0), Vector2::new(1.0, 0.0)).unwrap(),
+                ),
+                range: (0.0, 1.0),
+                sense: None,
+            },
+        )
+        .unwrap();
+        body.add_shell(
+            vec![FaceUse {
+                face,
+                sense: Sense::Forward,
+            }],
+            t.linear,
+        );
+        body
+    }
+
+    #[test]
+    fn collinear_split_edges_merge_through_a_redundant_vertex() {
+        let body = split_square();
+        let options = HealingOptions::new(Tolerances::spike());
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        assert_eq!(repair.body.topo().len_edges(), 4);
+        assert_eq!(repair.body.topo().len_vertices(), 4);
+        let face = FaceId(0);
+        let geometry = repair.body.face(face).unwrap();
+        assert_eq!(geometry.pcurves.len(), 1);
+        let pcurve = &geometry.pcurves[0];
+        assert!(matches!(pcurve.curve, Curve2::Line(_)));
+        assert!((pcurve.range.0 - 0.0).abs() < 1.0e-12);
+        assert!((pcurve.range.1 - 2.0).abs() < 1.0e-12);
+        let loops = repair.body.topo().face_loops(face).unwrap();
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].uses.len(), 4);
+        assert!(
+            !repair
+                .report
+                .actions
+                .iter()
+                .any(|action| matches!(action, HealAction::SameDomainUnified { .. }))
+        );
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::RedundantEdgesMerged {
+                edges_merged: 1,
+                vertices_removed: 1,
+            }
+        )));
+        let merged = body_merged_bottom_edge(&repair.body, face);
+        let start = repair.body.topo().edge_start(merged).unwrap();
+        let end = repair.body.topo().edge_end(merged).unwrap();
+        assert!((repair.body.point(start).unwrap() - Point3::new(0.0, 0.0, 0.0)).norm() < 1.0e-12);
+        assert!((repair.body.point(end).unwrap() - Point3::new(2.0, 0.0, 0.0)).norm() < 1.0e-12);
+        let area = ocad_topoalgo::face_area(
+            &repair.body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        assert!((area - 2.0).abs() < 1.0e-9, "area {area}");
+    }
+
+    fn body_merged_bottom_edge(body: &Body, face: FaceId) -> EdgeId {
+        let loops = body.topo().face_loops(face).unwrap();
+        loops[0]
+            .uses
+            .iter()
+            .map(|use_| use_.edge)
+            .find(|&edge| {
+                let start = body.topo().edge_start(edge).unwrap();
+                let end = body.topo().edge_end(edge).unwrap();
+                let a = body.point(start).unwrap();
+                let b = body.point(end).unwrap();
+                (a.y.abs() < 1.0e-12 && b.y.abs() < 1.0e-12 && a.x.abs() < 1.0e-12)
+                    || (a.y.abs() < 1.0e-12 && b.y.abs() < 1.0e-12 && b.x - a.x > 1.5)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn co_circular_arcs_merge_into_a_closed_circle_and_a_semicircle() {
+        let t = Tolerances::spike();
+        let circle = Circle3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let mut body = Body::new();
+        let v0 = body.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let v1 = body.add_vertex(Point3::new(-1.0, 0.0, 0.0));
+        let upper = body
+            .add_edge(
+                v0,
+                v1,
+                Curve3::Circle(circle.clone()),
+                (0.0, std::f64::consts::PI),
+                t.linear,
+            )
+            .unwrap();
+        // The second arc carries the same geometric circle through a
+        // quarter-turned frame: its parameters differ from the first arc's.
+        let rotated = Circle3::try_new(
+            Point3::origin(),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(-1.0, 0.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let lower = body
+            .add_edge(
+                v1,
+                v0,
+                Curve3::Circle(rotated),
+                (std::f64::consts::FRAC_PI_2, 1.5 * std::f64::consts::PI),
+                t.linear,
+            )
+            .unwrap();
+        let face = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: upper,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: lower,
+                        sense: Sense::Forward,
+                    },
+                ],
+            }],
+            Surface::Plane(plane_z0()),
+            true,
+            t.linear,
+        );
+        body.add_face_pcurve(
+            face,
+            Pcurve {
+                edge: upper,
+                curve: Curve2::Circle(
+                    Circle2::try_new(
+                        Point2::origin(),
+                        Vector2::new(1.0, 0.0),
+                        Some(Vector2::new(0.0, 1.0)),
+                        1.0,
+                    )
+                    .unwrap(),
+                ),
+                range: (0.0, std::f64::consts::PI),
+                sense: None,
+            },
+        )
+        .unwrap();
+        body.add_shell(
+            vec![FaceUse {
+                face,
+                sense: Sense::Forward,
+            }],
+            t.linear,
+        );
+        let options = HealingOptions::new(t);
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        assert_eq!(repair.body.topo().len_edges(), 1);
+        assert_eq!(repair.body.topo().len_vertices(), 1);
+        let edge = EdgeId(0);
+        let geometry = repair.body.edge(edge).unwrap();
+        assert!(matches!(geometry.curve, Curve3::Circle(_)));
+        assert_eq!(
+            repair.body.topo().edge_start(edge),
+            repair.body.topo().edge_end(edge)
+        );
+        let span = geometry.range.1 - geometry.range.0;
+        assert!((span - std::f64::consts::TAU).abs() < 1.0e-9, "span {span}");
+        let face_geometry = repair.body.face(face).unwrap();
+        assert_eq!(face_geometry.pcurves.len(), 1);
+        assert!(matches!(face_geometry.pcurves[0].curve, Curve2::Circle(_)));
+        assert!(
+            (face_geometry.pcurves[0].range.1
+                - face_geometry.pcurves[0].range.0
+                - std::f64::consts::TAU)
+                .abs()
+                < 1.0e-9
+        );
+        let loops = repair.body.topo().face_loops(face).unwrap();
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].uses.len(), 1);
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::RedundantEdgesMerged {
+                edges_merged: 1,
+                vertices_removed: 1,
+            }
+        )));
+        let area = ocad_topoalgo::face_area(
+            &repair.body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        assert!((area - std::f64::consts::PI).abs() < 1.0e-9, "area {area}");
+
+        // Two quarter arcs on a half-disk merge with the diameter edge kept.
+        let mut half = Body::new();
+        let h0 = half.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let h1 = half.add_vertex(Point3::new(0.0, 1.0, 0.0));
+        let h2 = half.add_vertex(Point3::new(-1.0, 0.0, 0.0));
+        let arc_a = half
+            .add_edge(
+                h0,
+                h1,
+                Curve3::Circle(circle.clone()),
+                (0.0, std::f64::consts::FRAC_PI_2),
+                t.linear,
+            )
+            .unwrap();
+        let arc_b = half
+            .add_edge(
+                h1,
+                h2,
+                Curve3::Circle(circle),
+                (std::f64::consts::FRAC_PI_2, std::f64::consts::PI),
+                t.linear,
+            )
+            .unwrap();
+        let diameter = add_line_edge(
+            &mut half,
+            h2,
+            h0,
+            Point3::new(-1.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            &t,
+        );
+        let half_face = half.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: arc_a,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: arc_b,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: diameter,
+                        sense: Sense::Forward,
+                    },
+                ],
+            }],
+            Surface::Plane(plane_z0()),
+            true,
+            t.linear,
+        );
+        half.add_shell(
+            vec![FaceUse {
+                face: half_face,
+                sense: Sense::Forward,
+            }],
+            t.linear,
+        );
+        let repair = unify_same_domain(&half, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        assert_eq!(repair.body.topo().len_edges(), 2);
+        assert_eq!(repair.body.topo().len_vertices(), 2);
+        let loops = repair.body.topo().face_loops(half_face).unwrap();
+        assert_eq!(loops[0].uses.len(), 2);
+        let area = ocad_topoalgo::face_area(
+            &repair.body,
+            &FaceUse {
+                face: half_face,
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        assert!(
+            (area - 0.5 * std::f64::consts::PI).abs() < 1.0e-9,
+            "area {area}"
+        );
+    }
+
+    #[test]
+    fn perpendicular_corner_edges_stay_unmerged() {
+        let mut body = Body::new();
+        let t = Tolerances::spike();
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        ];
+        let vertices: Vec<VertexId> = corners
+            .iter()
+            .map(|&point| body.add_vertex(point))
+            .collect();
+        let mut edges = Vec::new();
+        for index in 0..4 {
+            let next = (index + 1) % 4;
+            edges.push(add_line_edge(
+                &mut body,
+                vertices[index],
+                vertices[next],
+                corners[index],
+                corners[next],
+                &t,
+            ));
+        }
+        let face = body.add_face(
+            vec![Loop {
+                uses: edges
+                    .iter()
+                    .map(|&edge| EdgeUse {
+                        edge,
+                        sense: Sense::Forward,
+                    })
+                    .collect(),
+            }],
+            Surface::Plane(plane_z0()),
+            true,
+            t.linear,
+        );
+        body.add_shell(
+            vec![FaceUse {
+                face,
+                sense: Sense::Forward,
+            }],
+            t.linear,
+        );
+        let options = HealingOptions::new(t);
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_edges(), 4);
+        assert_eq!(repair.body.topo().len_vertices(), 4);
+        assert!(repair.report.actions.is_empty());
     }
 
     #[test]
