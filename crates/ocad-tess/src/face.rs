@@ -261,6 +261,10 @@ impl CdtBuilder {
             }
             Located::Vertex(_) | Located::Blocked => return None,
         };
+        let split_side = match loc {
+            Located::OnEdge(_, k) => Some(k),
+            _ => None,
+        };
         // Reject crowded insertions that would make slivers in the scaled plane.
         let tri = *self.cdt.tri.get(target_tri as usize)?;
         let pts = tri.map(|v| self.cdt.at(v));
@@ -277,11 +281,30 @@ impl CdtBuilder {
         if !(longest > 0.0 && height > 0.0) || nearest < 1e-3 * longest || height < 1e-3 * longest {
             return None;
         }
+        let pos = eval.point(uv.x, uv.y).ok()?;
+        // Reject a point on the line of any side in space: it would make a
+        // flat triangle that no flip can mend (a pole's narrowing spline
+        // face past the stretch the scaled plane sees).
+        if let (Some(pa), Some(pb), Some(pc)) = (
+            self.node_pos(tri[0]),
+            self.node_pos(tri[1]),
+            self.node_pos(tri[2]),
+        ) {
+            for (side_index, (a, b)) in [(pa, pb), (pb, pc), (pc, pa)].into_iter().enumerate() {
+                if split_side == Some(side_index) {
+                    continue;
+                }
+                let edge = b - a;
+                let len = edge.norm();
+                if len > 0.0 && edge.cross(&(pos - a)).norm() <= 1e-7 * len {
+                    return None;
+                }
+            }
+        }
         let v = match self.cdt.insert_at(q, loc) {
             Ok(v) => v,
             Err(_) => return None,
         };
-        let pos = eval.point(uv.x, uv.y).ok()?;
         let gid = pool.add(pos);
         let local = self.nodes.len() as u32;
         self.nodes.push(FaceNode {
@@ -451,6 +474,25 @@ impl CdtBuilder {
             }
             let mut worst_score = 0.0f64;
             let mut worst_uv = (uv0 + uv1 + uv2) / 3.0;
+            let normals = [
+                self.cached_normal(eval, tri[0]),
+                self.cached_normal(eval, tri[1]),
+                self.cached_normal(eval, tri[2]),
+            ];
+            // A triangle across which the surface turns more than a right
+            // angle stands for none of it, however small the face: a ball
+            // narrower than the deflection would otherwise become triangles
+            // from pole to pole that fold flat.
+            for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
+                if let (Some(ni), Some(nj)) = (normals[i], normals[j])
+                    && ni.dot(&nj) < 0.0
+                {
+                    worst_score = 2.0;
+                    worst_uv = (uv0 + uv1 + uv2) / 3.0;
+                }
+            }
+            let uvs = [uv0, uv1, uv2];
+            let poss = [p0, p1, p2];
             // Sides.
             for k in 0..3 {
                 let j = (k + 1) % 3;
@@ -458,8 +500,6 @@ impl CdtBuilder {
                 if fixed {
                     continue;
                 }
-                let uvs = [uv0, uv1, uv2];
-                let poss = [p0, p1, p2];
                 let mid = (uvs[k] + uvs[j]) * 0.5;
                 let mid_pos = match eval.point(mid.x, mid.y) {
                     Ok(p) => p,
@@ -468,11 +508,18 @@ impl CdtBuilder {
                 let chord_mid = Point3::from((poss[k].coords + poss[j].coords) * 0.5);
                 let dev = distance3(mid_pos, chord_mid);
                 let mut score = dev / params.linear_deflection;
-                let side_len = distance3(poss[k], poss[j]);
-                if side_len > params.linear_deflection * 1e-6 {
-                    let n_k = self.cached_normal(eval, tri[k]);
-                    let n_j = self.cached_normal(eval, tri[j]);
-                    if let (Some(n_k), Some(n_j)) = (n_k, n_j) {
+                if let (Some(n_k), Some(n_j)) = (normals[k], normals[j]) {
+                    // The normal turn is taken across the step between the
+                    // corners: a step no longer than the deflection cannot
+                    // stray from the triangle by more, whatever the turn.
+                    let diff = n_j - n_k;
+                    let diff_len = diff.norm();
+                    let across = if diff_len > 1e-300 {
+                        ((poss[j] - poss[k]).dot(&diff) / diff_len).abs()
+                    } else {
+                        0.0
+                    };
+                    if across > params.linear_deflection {
                         let d = n_k.dot(&n_j).clamp(-1.0, 1.0);
                         let angle = deterministic::acos(d);
                         score = score.max(angle / params.angular_deflection);
@@ -488,16 +535,7 @@ impl CdtBuilder {
             if let Ok(c_pos) = eval.point(cuv.x, cuv.y) {
                 let centroid = Point3::from((p0.coords + p1.coords + p2.coords) / 3.0);
                 let dev = distance3(c_pos, centroid);
-                let mut score = dev / params.linear_deflection;
-                let na = self.cached_normal(eval, tri[0]);
-                let nb = self.cached_normal(eval, tri[1]);
-                let nc = self.cached_normal(eval, tri[2]);
-                if let (Some(na), Some(nb), Some(nc)) = (na, nb, nc) {
-                    let turn = deterministic::acos((na.dot(&nb)).clamp(-1.0, 1.0))
-                        .max(deterministic::acos((nb.dot(&nc)).clamp(-1.0, 1.0)))
-                        .max(deterministic::acos((nc.dot(&na)).clamp(-1.0, 1.0)));
-                    score = score.max(turn / params.angular_deflection);
-                }
+                let score = dev / params.linear_deflection;
                 if score > worst_score {
                     worst_score = score;
                     worst_uv = cuv;
@@ -543,7 +581,74 @@ impl CdtBuilder {
                 }
             }
         }
+        self.unflatten();
         Ok(())
+    }
+
+    /// A triangle's height over its longest side in space, and that side.
+    fn triangle_height3(&self, tri: [u32; 3]) -> (f64, usize) {
+        let p = tri.map(|v| {
+            self.node_pos(v)
+                .unwrap_or_else(|| Point3::new(0.0, 0.0, 0.0))
+        });
+        let side = |k: usize| (p[k] - p[(k + 1) % 3]).norm();
+        let k = (0..3)
+            .max_by(|&a, &b| side(a).total_cmp(&side(b)))
+            .unwrap_or(0);
+        let area2 = (p[1] - p[0]).cross(&(p[2] - p[0])).norm();
+        (area2 / side(k).max(1e-300), k)
+    }
+
+    /// Flips the longest side of each triangle that is flat in space, within
+    /// the linear tolerance, where the flip leaves both triangles taller. On
+    /// a face far narrower one way than the other the scaled plane stretches
+    /// the narrow way, so a triangle well shaped there can still have a corner
+    /// within the linear tolerance of its opposite side in space.
+    fn unflatten(&mut self) {
+        for _ in 0..4 {
+            let mut flipped = false;
+            for t in 0..self.cdt.tri.len() as u32 {
+                let c = match self.cdt.tri.get(t as usize) {
+                    Some(&c) => c,
+                    None => continue,
+                };
+                if c.iter().any(|&v| v < BOX)
+                    || !self.inside.get(t as usize).copied().unwrap_or(false)
+                {
+                    continue;
+                }
+                let (h, k) = self.triangle_height3(c);
+                if h > 1e-7 {
+                    continue;
+                }
+                let u = self.cdt.nbr.get(t as usize).map_or(NONE, |r| r[k]);
+                let fixed = self.cdt.fixed.get(t as usize).is_none_or(|r| r[k]);
+                if u == NONE || fixed || !self.inside.get(u as usize).copied().unwrap_or(false) {
+                    continue;
+                }
+                let Some(d) = self.cdt.tri.get(u as usize).copied() else {
+                    continue;
+                };
+                if d.iter().any(|&v| v < BOX) {
+                    continue;
+                }
+                let before = h.min(self.triangle_height3(d).0);
+                let (a, b, x) = (c[k], c[(k + 1) % 3], c[(k + 2) % 3]);
+                let Some(&y) = d.iter().find(|&&v| v != a && v != b) else {
+                    continue;
+                };
+                let after = self
+                    .triangle_height3([x, a, y])
+                    .0
+                    .min(self.triangle_height3([y, b, x]).0);
+                if after > before && self.cdt.flip(t, k).is_some() {
+                    flipped = true;
+                }
+            }
+            if !flipped {
+                break;
+            }
+        }
     }
 }
 
@@ -843,10 +948,38 @@ pub(crate) fn walk_face_loops(
             }
         }
         if has_edge && !nodes.is_empty() {
+            snap_repeated_uv(&mut nodes);
             loops.push(nodes);
         }
     }
     Ok((loops, poles))
+}
+
+/// Snaps the parameter-plane images of a loop's same-vertex nodes that agree
+/// to within rounding of the loop's box diagonal to the first image. A loop
+/// that revisits a vertex (a pinched boundary) can see it a rounding step
+/// apart along its two runs, which the crossing detector would otherwise
+/// read as a sliver segment.
+fn snap_repeated_uv(nodes: &mut [FaceNode]) {
+    if nodes.len() < 2 {
+        return;
+    }
+    let (lo, hi) = uv_bbox(nodes);
+    let span = hi - lo;
+    let span = if span.x.is_finite() && span.y.is_finite() {
+        span.norm()
+    } else {
+        1.0
+    };
+    let near = 1e-9 * span;
+    let mut seen: BTreeMap<u32, Vec<Vec2>> = BTreeMap::new();
+    for node in nodes.iter_mut() {
+        let images = seen.entry(node.gid).or_default();
+        match images.iter().find(|q| (**q - node.uv).norm() <= near) {
+            Some(&q) => node.uv = q,
+            None => images.push(node.uv),
+        }
+    }
 }
 
 /// Meshes one face of `body` against its local point pool.
@@ -2681,5 +2814,27 @@ mod tests {
         assert_eq!(kept, vec![[3, 4, 5], [0, 1, 3]]);
         // One triangle alone is not folded.
         assert_eq!(unfold_folded(vec![[4, 5, 6]]), vec![[4, 5, 6]]);
+    }
+
+    #[test]
+    fn repeated_same_vertex_images_snap_to_the_first_within_rounding() {
+        let mk = |x: f64, y: f64, gid: u32| FaceNode {
+            uv: Vector2::new(x, y),
+            gid,
+            pos: Point3::new(x, y, 0.0),
+            source: None,
+            normal: None,
+        };
+        let mut nodes = vec![
+            mk(0.0, 0.0, 1),
+            mk(2.0, 0.0, 2),
+            mk(1e-10, 0.0, 1),
+            mk(1.5, 0.0, 1),
+        ];
+        snap_repeated_uv(&mut nodes);
+        assert_eq!(nodes[2].uv, nodes[0].uv);
+        // A second visit far from the first keeps its own image.
+        assert_eq!(nodes[3].uv, Vector2::new(1.5, 0.0));
+        assert_eq!(nodes[1].uv, Vector2::new(2.0, 0.0));
     }
 }

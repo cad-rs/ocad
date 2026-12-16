@@ -4879,4 +4879,61 @@ mod tests {
             Err(TessError::InvalidFaceCopy)
         ));
     }
+
+    #[test]
+    fn a_ball_smaller_than_the_deflection_stays_coarse_without_folding() {
+        let radius = 1.0;
+        let mut b = BodyBuilder::new();
+        let v = b.add_vertex(Point3::new(radius, 0.0, 0.0));
+        let eq = circle_edge(&mut b, Point3::origin(), radius, v);
+        let sphere = ocad_geom::Sphere::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            nalgebra::Vector3::z(),
+            radius,
+        )
+        .unwrap();
+        let face = b
+            .add_face(
+                Surface::Sphere(sphere),
+                true,
+                vec![Loop {
+                    uses: vec![EdgeUse {
+                        edge: eq,
+                        sense: Sense::Forward,
+                    }],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let body = b.build();
+        let mesh = tessellate_body(&body, &TessellationParams::new(5.0, 0.5)).unwrap();
+        assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+        let count = mesh.face_triangle_count(face);
+        assert!(
+            count > 0 && count <= 64,
+            "ball over-refined: {count} triangles"
+        );
+        let entry = mesh.faces.iter().find(|f| f.face == face).unwrap();
+        for tri in &mesh.triangles[entry.start..entry.start + entry.count] {
+            let p: Vec<Point3<f64>> = tri
+                .iter()
+                .map(|&i| Point3::from(mesh.vertices[i as usize]))
+                .collect();
+            let area = 0.5 * (p[1] - p[0]).cross(&(p[2] - p[0])).norm();
+            assert!(area > 0.0, "folded triangle {tri:?}");
+            for q in &p {
+                let r = q.coords.norm();
+                assert!((r - radius).abs() < 1e-3, "vertex off the ball: {q:?}");
+            }
+        }
+        for normal in &mesh.normals[entry.start..entry.start + entry.count] {
+            for corner in normal {
+                let len =
+                    (corner[0] * corner[0] + corner[1] * corner[1] + corner[2] * corner[2]).sqrt();
+                assert!((len - 1.0).abs() < 1e-9, "normal not unit: {corner:?}");
+            }
+        }
+    }
 }
