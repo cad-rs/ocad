@@ -5189,3 +5189,135 @@ length), 记入下一片: spline length 换自适应积分 (参考 GCPnts_Abscis
 - 探针工件: temp/i37/scripts/{ref_cases,ours_cases,compare}.py 与
   temp/i37/data/{ref_801,ref_802,ours_after}.json (本地工件, 不入库;
   复跑 `uv run temp/i37/scripts/ref_cases.py <DRAWEXE> temp/i37/data/ref_802.json`).
+
+## 70. intss 存量失败 I38: Torus×Sphere 闭式臂、隐式×参数窗口边界重合曲线与自适应 Gauss 弧长 (2026-12-16, intss 延续片 I38)
+
+**本片定位**: handoff-z 余量 1/2/3 落地: bug26684_1/_2 几何覆盖对齐参考,
+length 命令换参考形状的 Gauss 求积并修偶数阶求积 bug。intss 全扫保持
+**90 passed, 29 failed, 92 skipped (command=5, data=87)** (temp/i38/data/sweep_I38c.log),
+失败集合与 sliceH1/I37c 逐案一致; 27 容差红案仍是 checkreal 噪声红,
+pin_intss_tolerance 27 行通过。geometry 语料 232/0/0, bool 12/12, 哨兵全绿。
+
+### 70.1 机制 A: Sphere×Torus 闭式臂 (规则 6 溯源)
+
+- **参考形状**:
+  - brepkit `crates/math/src/analytic_intersection.rs` `exact_sphere_torus`
+    L3341-3384 / `meridian_crossings` L3091-3124 / `circles_about_axis`
+    L3172: 球心在 torus 轴线上时, 子午半平面两圆交点扫出至多两圆; 球心在
+    核心圆上且球半径=管径 (stray <= 64 eps scale 且 <= linear) 时交线为
+    穿过球心的子午整圆.
+  - cadrs `crates/cadrs_kernel/src/native/ssi.rs` `ball_in_tube`
+    L733-780: 同一 ball-in-tube 切触分支, 返回 sphere.center 为心、
+    axis×radial 为法向的整圆.
+  - OCCT `IntPatch_Intersection.cxx` L1148-1168 的 cone/torus 路由:
+    球心落 torus 轴线时走 Geom-Geom, 否则 torus×sphere 交 bi-parametric;
+    本机两案球心均在核心圆 (偏离轴线 500), 参考走参数类路径并在球极点拆弧.
+- **落地** (crates/ocad-geomalgo/src/surface_surface.rs):
+  - `sphere_torus`: 球心偏离轴线时只认精确的 ball-in-tube 切触圆
+    (`stray = hypot(|radial|-major, axial) + |sphere.r-minor|` <=
+    `min(64*EPSILON*scale, t.linear)`), 返回 `SectionCurve::Circle`;
+    球心在轴线 (radial <= 1e-9*scale) 时由 `meridian_crossings` 求子午
+    半平面 (rho, z) 圆交点, 每点扫出绕轴圆; 其余非同轴/非切触情形返回
+    `None` 交回既有 `march_pair_win` (未知分支不改变原行为).
+  - `intersect_analytic_in` 对 `(Sphere, Torus)` 双向接入该臂.
+- **单测**: `sphere_on_core_circle_with_tube_radius_gives_the_meridian_circle`,
+  `coaxial_sphere_torus_gives_two_circles` (ocad-geomalgo 84 -> 87).
+- **效果**: bug26684_1 由 9 段总长 71.32 变为 1 个整圆, 长
+  125.66370614359172 (= 参考 3 弧 31.4159+62.8319+31.4159 之和);
+  报告容差 2.84e-15 (参考 5.865e-9 / 1.4878e-7). 语料首检 OK,
+  第二检仍参考噪声红. 记录分歧: 参考在球极点/环缝拆 3 弧, 我方整圆
+  1 条 (pin count 仍 None).
+
+### 70.2 机制 B: 隐式×参数窗口边界重合曲线与混合载体的解析量测
+
+- **参考/问题**: bug26684_2 为周期有理样条管面×球面, 交线是球心所在
+  核心圆截面的子午圆, 恰好落在样条面自然窗口边界 v=0.5; 球与管面沿该
+  边界切触, 样条近似使隐式值在边界仅 ~1e-12 噪声, 内部隐式行走沿噪声
+  零集碎片化 (4 段总长 78.55). OCCT `IntPatch_ImpPrmIntersection.cxx`
+  对沿面边界的 WLine 有边界分解 (`DetectOfBoundaryAchievement` L3064,
+  L3283-3310 注释点名 bug26684_2 的球极点/边界处理); cadrs
+  `crates/cadrs_kernel/src/native/ssi_numeric.rs` 用边界种子
+  (`boundary_seeds` L822) 与切触链 (`chain_touches` L1979); brepkit
+  `analytic_intersection.rs` 对边界重合/封闭圆采用精确圆与 NURBS 表示.
+- **落地** (crates/ocad-geomalgo/src/param_surface.rs,
+  crates/ocad-draw/src/intersect.rs):
+  - `ParamSurface` 增默认 `iso_curve_section(fixed_u, value) -> Option<SectionCurve>`;
+    draw 层 `SurfacePort` 对 `Surface::Spline` 调
+    `BSplineSurface::iso_curve_u/v`, 张量积有理 iso 曲线权重精确保留.
+  - `march_imp_param` 增 `coincident_border_curves`: 对自然窗口
+    `ps.window()` 的四条有限边界各取 65 点, 全部满足
+    `level_ok(|F| <= tol_seed*|grad F|)` 且 3D 长度非退化时, 优先用
+    `iso_curve_section` (否则 65 点 `polyline_to_spline`) 产出边界曲线;
+    满周期周期轴只产一次, 避免 u=0/u=2pi 重复.
+  - 种子行走跳过落在重合边界上的种子 (固定轴与另一轴均按周期折回最近
+    拷贝, 容差 1e-4 轴跨度); 边界曲线与行走结果合并; 无种子但有边界
+    曲线不再提前返回 Empty.
+  - draw 层 `parametric_deviation_ranged`: 解析载体改用与解析层
+    `section_deviation_ranged` 相同的 `|F|/|grad F|` 一阶点距, 非解析
+    载体保留 `uv_on` 重建残差; 消除了球极点 `asin` 反演在样条-球面
+    混合量测中 6.66e-7 的虚高 (几何真距 ~1e-14).
+- **单测**: `implicit_plane_on_a_window_border_emits_the_border_curve`
+  (ExtrusionCircle 顶边界与 plane z=1 重合, 断言 1 条且无重复片).
+- **效果**: bug26684_2 4 段 78.55 -> 1 条闭合有理 iso 曲线, 长
+  125.66370614359144 (参考 2 半圆和 125.6637061435917); 报告容差
+  2.13e-13 (参考 4.578e-13; 旧 9.696e-8). 语料首检 OK, 第二检仍参考
+  噪声红; pin count 仍 None. 记录分歧: 参考在球极点拆 2 半圆, 我方
+  整 iso 曲线 1 条.
+- **回归与修复**: I38a 全扫首次 89/30, 唯一新增红案 bug26576_4
+  (旋转面整周期 u 缝被误发边界曲线, 且对侧周期拷贝种子未跳过, 产生
+  c_1/c_3 完全重合的 3 条曲线). `near_coincident_border` 对固定轴 seed
+  按周期折回最近拷贝后该案回绿, 最终失败集与基线逐案一致.
+- **余项**: 参考的极点/缝拆弧口径未追; 我方 keep 整曲线由 draw 窗口裁剪.
+
+### 70.3 机制 C: length 命令自适应 Gauss 求积与偶数阶求积修复
+
+- **参考形状**:
+  - OCCT Draw `GeomliteTest_CurveCommands.cxx` `length` L2320-2331:
+    可选第二参数 Tol 缺省 `Precision::Confusion()`=1e-7, 调
+    `GCPnts_AbscissaPoint::Length(AC, Tol)`.
+  - `CPnts_AbscissaPoint.cxx` `Length` L170-200 按曲线类型定 Gauss 阶:
+    line 2 / parabola 5 / BSpline `min(24, 2*NbPoles-1)` / 其余 10;
+    `math_GaussSingleIntegration.cxx` L70-100 区间倍增至相邻估计差
+    <= Tol (13 次上限).
+- **落地** (crates/ocad-draw/src/curves.rs, crates/ocad-math/src/gauss_integration.rs):
+  - `length` 解析可选第二参数 Tol (缺省 `ocad_kernel::precision::LINEAR`);
+    `bounded_length`/`bounded_length2` 换 `ocad_math::gauss_integration::integrate`,
+    新增 `length_gauss_order3/2` 阶数表 (Trimmed 递归 basis; Spline
+    `min(24, 2*controls-1)`; line2/parabola5/其余10); analytic line/circle
+    仍走精确闭式.
+  - 发现并修复 `ocad_math::gauss_integration::integrate_order` 偶数阶 bug:
+    `ind1` 原为 `(order + 1).div_ceil(2)` (偶数阶多算一次奇数中心节点,
+    order24 把重复半表首项加作中心), 改为 `order.div_ceil(2)` 与参考
+    `(Order + 1) / 2` 一致; 增常量与 x^6 偶数阶测试. 该模块仅 draw
+    length 调用, 未动 ocad-topoalgo 量测.
+- **单测**: `spline_length_uses_the_adaptive_gauss_caliber`.
+- **效果**: bug23948_1 c_1 55.9795 -> 55.9018 (密采样 55.9017,
+  参考 55.9017); bug29807_i2005 c_2 2.863031 -> 2.862951 (密采样
+  2.86291, 参考 2.862665; 残差 ~3e-4 来自我方密节点插值样条自身弧长
+  与参考曲线表示差, 非求积器所致, 该案不检查 length); bug26684_1/_2
+  length 125.66370614359 对齐参考.
+
+### 70.4 余量与维持决定
+
+- **bug26509_1/_6 计数**: 参考整环+2 微弧 / 单整环 vs 我方参数缝 2 段
+  (总长一致), 维持 §69.4 "参考缝碎片口径" 记录, 不改.
+- **镜像 2 案** (bug29972_3, bug567_1): 维持 §58/§59 不追;
+  bug29994 样条过冲 §59.2 未动.
+- **容差族 27 案**: checkreal 噪声门口径不变, corpus 门不放宽;
+  pin_intss_tolerance 27 行保持通过; bug26684_1/_2 的参考带上限与
+  count=None 保持不动.
+- **未追余量**: bug26684 参考极点/缝拆弧口径; 插值样条自身弧长与参考
+  表示差 (i2005 ~3e-4) 未动 `polyline_to_spline`.
+
+### 70.5 验证
+
+- intss 全扫 **90/29/92** (command=5, data=87, viewer=0), 失败集与
+  sliceH1/I37c 逐案一致 (temp/i38/data/sweep_I38c.log; 中间
+  I38a=89/30 的 bug26576_4 回归已按 70.2 修复, I38b 回 90/29).
+- 哨兵: bug271 / bug567_2 / bug32701 单案全绿; geomalgo 87 (84+3);
+  ocad-math 46; ocad-draw lib 138; bool 12/12; pin_intss_tolerance
+  1 passed; geometry 语料 232/0/0.
+- clippy: ocad-math/ocad-geomalgo/ocad-draw all-targets
+  `-D warnings -A missing_docs` 通过; 改动文件 `rustfmt --edition 2024`.
+- 探针工件: temp/i38/scripts/* 与 temp/i38/data/sweep_I38{a,b,c}.log,
+  geometry_I38.log (本地不入库).

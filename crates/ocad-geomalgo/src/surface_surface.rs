@@ -157,6 +157,13 @@ pub fn intersect_analytic_in(
         | (AnalyticSurface::Sphere(sp), AnalyticSurface::Cone(c)) => {
             Ok(cone_sphere_coaxial(c, sp, t))
         }
+        (AnalyticSurface::Sphere(sp), AnalyticSurface::Torus(tor))
+        | (AnalyticSurface::Torus(tor), AnalyticSurface::Sphere(sp)) => {
+            match sphere_torus(sp, tor, t) {
+                Some(result) => Ok(result),
+                None => march_pair_win(a, b, t, win_a, win_b),
+            }
+        }
         (AnalyticSurface::Cone(c1), AnalyticSurface::Cone(c2)) => match cone_cone(c1, c2, t) {
             Some(result) => Ok(result),
             None => march_pair_win(a, b, t, win_a, win_b),
@@ -578,6 +585,90 @@ fn cone_sphere_coaxial(c: &Cone, sp: &Sphere, t: &Tolerances) -> SurfacePairResu
         (_, 0) => SurfacePairResult::Curves(curves),
         _ => SurfacePairResult::Mixed { curves, points },
     }
+}
+
+/// The sphere-torus closed-form ladder: the meridian circle when a sphere
+/// of the tube's radius sits on the torus core circle, and the circles
+/// about the axis when the sphere center lies on the torus axis. Anything
+/// else defers to the marching tier (`None`).
+fn sphere_torus(sp: &Sphere, tor: &ocad_geom::Torus, t: &Tolerances) -> Option<SurfacePairResult> {
+    let axis = tor.z_dir();
+    let offset = sp.center() - tor.center();
+    let scale = tor.major_radius() + tor.minor_radius() + sp.radius() + offset.norm();
+    let h = offset.dot(&axis);
+    let radial = offset - axis * h;
+    let s = radial.norm();
+    if s > 1.0e-9 * scale {
+        // A sphere centred on the core circle at the tube's radius touches
+        // the tube along the meridian circle through its centre alone.
+        let slack = 64.0 * f64::EPSILON * scale;
+        let stray = (s - tor.major_radius()).hypot(h) + (sp.radius() - tor.minor_radius()).abs();
+        if stray <= slack.min(t.linear) {
+            let x_dir = radial / s;
+            let circle = Circle3::try_new(sp.center(), x_dir, axis, sp.radius()).ok()?;
+            return Some(SurfacePairResult::Curves(vec![SectionCurve::Circle(
+                circle,
+            )]));
+        }
+        return None;
+    }
+    let crossings = meridian_crossings(
+        (0.0, h, sp.radius()),
+        (tor.major_radius(), 0.0, tor.minor_radius()),
+        scale,
+        t.linear,
+    )?;
+    let mut curves = Vec::new();
+    for (rho, z) in crossings {
+        if let Ok(circle) = Circle3::try_new(tor.center() + axis * z, tor.x_dir(), tor.y_dir(), rho)
+        {
+            curves.push(SectionCurve::Circle(circle));
+        }
+    }
+    Some(if curves.is_empty() {
+        SurfacePairResult::Empty
+    } else {
+        SurfacePairResult::Curves(curves)
+    })
+}
+
+/// Circle-circle crossings in a meridian half-plane `(rho, z)`: each
+/// circle is `(center_rho, center_z, radius)`. `None` for coincident
+/// centers or a crossing at or beyond the axis (`rho <= 0`).
+fn meridian_crossings(
+    first: (f64, f64, f64),
+    second: (f64, f64, f64),
+    scale: f64,
+    linear: f64,
+) -> Option<Vec<(f64, f64)>> {
+    let ((x1, z1, r1), (x2, z2, r2)) = (first, second);
+    let (dx, dz) = (x2 - x1, z2 - z1);
+    let dist = dx.hypot(dz);
+    let slack = 1.0e-9 * scale;
+    if dist < slack {
+        return None;
+    }
+    let rounding = 8.0 * f64::EPSILON * (x1.abs() + x2.abs() + z1.abs() + z2.abs() + r1 + r2);
+    if dist > r1 + r2 + rounding || dist < (r1 - r2).abs() - rounding {
+        return Some(Vec::new());
+    }
+    let along = (r1 * r1 - r2 * r2 + dist * dist) / (2.0 * dist);
+    let across = (r1 * r1 - along * along).max(0.0).sqrt();
+    let (ux, uz) = (dx / dist, dz / dist);
+    let sides: &[f64] = if 2.0 * across <= linear {
+        &[0.0]
+    } else {
+        &[1.0, -1.0]
+    };
+    let mut crossings = Vec::with_capacity(sides.len());
+    for side in sides {
+        let rho = x1 + along * ux - side * across * uz;
+        if rho <= slack {
+            return None;
+        }
+        crossings.push((rho, z1 + along * uz + side * across * ux));
+    }
+    Some(crossings)
 }
 
 /// The unit eigenvector of the symmetric 2x2 form [[a, b], [b, c]] for the
@@ -2407,6 +2498,91 @@ mod tests {
             intersect_analytic(&a, &AnalyticSurface::Cylinder(far), &tols()).unwrap(),
             SurfacePairResult::Empty
         );
+    }
+
+    /// A sphere of the tube's radius centred on the torus core circle
+    /// touches the tube along the meridian circle through its centre.
+    #[test]
+    fn sphere_on_core_circle_with_tube_radius_gives_the_meridian_circle() {
+        let x = nalgebra::Vector3::new(0.0, -1.0, 0.0);
+        let y = nalgebra::Vector3::new(1.0, 0.0, 0.0);
+        let z = nalgebra::Vector3::new(0.0, 0.0, -1.0);
+        let torus =
+            ocad_geom::Torus::try_new(point![0.0, 500.0, 0.0], x, y, z, 500.0, 20.0).unwrap();
+        let sphere = Sphere::try_new(point![0.0, 0.0, 0.0], X, Y, Z, 20.0).unwrap();
+        let r = intersect_analytic(
+            &AnalyticSurface::Sphere(sphere.clone()),
+            &AnalyticSurface::Torus(torus.clone()),
+            &tols(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(ref curves) = r else {
+            panic!("expected one circle, got {r:?}");
+        };
+        assert_eq!(curves.len(), 1);
+        let SectionCurve::Circle(circle) = &curves[0] else {
+            panic!("expected a circle, got {:?}", curves[0]);
+        };
+        assert!((circle.center() - point![0.0, 0.0, 0.0]).norm() < 1e-12);
+        assert!((circle.radius() - 20.0).abs() < 1e-12);
+        assert!(circle.normal().y.abs() < 1e-12 && circle.normal().z.abs() < 1e-12);
+        for k in 0..16 {
+            let p = circle.point(std::f64::consts::TAU * k as f64 / 16.0);
+            let rel = p - torus.center();
+            let axial = rel.dot(&torus.z_dir());
+            let ring = rel - torus.z_dir() * axial;
+            let rho = ring.norm();
+            let torus_res =
+                (rho - torus.major_radius()).powi(2) + axial * axial - torus.minor_radius().powi(2);
+            assert!(torus_res.abs() < 1e-9, "off torus: {p:?}");
+            assert!(((p - sphere.center()).norm() - sphere.radius()).abs() < 1e-12);
+        }
+        // The swapped argument order answers the same circle.
+        let swapped = intersect_analytic(
+            &AnalyticSurface::Torus(torus),
+            &AnalyticSurface::Sphere(sphere),
+            &tols(),
+        )
+        .unwrap();
+        assert_eq!(swapped, r);
+    }
+
+    /// A sphere centred on the torus axis cuts the tube in the two circles
+    /// of the meridian circle-circle crossings.
+    #[test]
+    fn coaxial_sphere_torus_gives_two_circles() {
+        let torus = ocad_geom::Torus::try_new(point![0.0, 0.0, 0.0], X, Y, Z, 4.0, 1.5).unwrap();
+        let sphere = Sphere::try_new(point![0.0, 0.0, 0.0], X, Y, Z, 3.0).unwrap();
+        let r = intersect_analytic(
+            &AnalyticSurface::Sphere(sphere),
+            &AnalyticSurface::Torus(torus.clone()),
+            &tols(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected two circles, got {r:?}");
+        };
+        assert_eq!(curves.len(), 2);
+        let mut zs = Vec::new();
+        for curve in &curves {
+            let SectionCurve::Circle(circle) = curve else {
+                panic!("expected a circle, got {curve:?}");
+            };
+            assert!(circle.normal().z.abs() > 1.0 - 1e-12);
+            zs.push((circle.center().z, circle.radius()));
+            for k in 0..16 {
+                let p = circle.point(std::f64::consts::TAU * k as f64 / 16.0);
+                let rho = p.x.hypot(p.y);
+                assert!(((rho - 4.0).powi(2) + p.z * p.z - 1.5_f64.powi(2)).abs() < 1e-9);
+                assert!((rho * rho + p.z * p.z - 9.0).abs() < 1e-9);
+            }
+        }
+        zs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let across = (9.0 - 2.84375_f64.powi(2)).sqrt();
+        assert!((zs[0].0 + across).abs() < 1e-12);
+        assert!((zs[1].0 - across).abs() < 1e-12);
+        assert!((zs[0].1 - 2.84375).abs() < 1e-12);
+        assert!((zs[1].1 - 2.84375).abs() < 1e-12);
     }
 }
 

@@ -173,12 +173,17 @@ pub fn length(session: &mut Session, args: &[String]) -> Result<String, String> 
     if args.is_empty() {
         return Err("Syntax error".to_string());
     }
+    let tol = if args.len() == 2 {
+        real(session, &args[1])?
+    } else {
+        ocad_kernel::precision::LINEAR
+    };
     if let Some(v) = session.carrier3(&args[0]) {
-        let l = bounded_length(&v)?;
+        let l = bounded_length(&v, tol)?;
         return Ok(format!("The length {} is {}\n", args[0], occt_double_17(l)));
     }
     if let Some(v) = session.carrier2(&args[0]) {
-        let l = bounded_length2(&v)?;
+        let l = bounded_length2(&v, tol)?;
         return Ok(format!("The length {} is {}\n", args[0], occt_double_17(l)));
     }
     Ok(format!("{}is not a curve\n", args[0]))
@@ -209,7 +214,7 @@ fn analytic_length2(curve: &Curve2, span: f64) -> Option<f64> {
 
 /// Arc length over the carrier's window: analytic lines integrate their
 /// arc-length parameter exactly, circles `r * sweep`, splines numerically.
-fn bounded_length(v: &crate::session::Carrier3) -> Result<f64, String> {
+fn bounded_length(v: &crate::session::Carrier3, tol: f64) -> Result<f64, String> {
     let (u0, u1) = v.domain;
     // An OPEN carrier over its natural (unbounded) domain has no finite
     // length; the trimmed window does.
@@ -218,25 +223,22 @@ fn bounded_length(v: &crate::session::Carrier3) -> Result<f64, String> {
     }
     let (from, to) = (u0 + v.shift, u1 + v.shift);
     // The exact caliber runs through trimmed carriers too: `trim c 0 pi`
-    // leaves a Trimmed(Circle) whose Simpson arm would otherwise smear the
+    // leaves a Trimmed(Circle) whose numeric arm would otherwise smear the
     // constant speed with sin/cos rounding noise and land one ulp off the
     // closed form (the corpus constants carry the exact digits).
     if let Some(length) = analytic_length3(&v.curve, u1 - u0) {
         return Ok(length);
     }
-    // Everything else (conics, splines, offsets): one numeric caliber over
-    // the carrier's own derivative — the Trimmed arm flips the derivative
-    // sign, the Offset arm evaluates the offset speed, both are what the
-    // integrand needs.
-    Ok(simpson(
-        &|u: f64| v.curve.derivative(u).map(|d| d.norm()).unwrap_or(0.0),
-        from,
-        to,
-        512,
-    ))
+    // Everything else (conics, splines, offsets): adaptive Gauss-Legendre
+    // over the speed, order from the curve kind (the reference's abscissa
+    // quadrature shape: doubling subdivision until the estimate is stable
+    // within `tol`).
+    let order = length_gauss_order3(&v.curve);
+    let mut speed = |u: f64| Some(v.curve.derivative(u).map(|d| d.norm()).unwrap_or(0.0));
+    Ok(ocad_math::gauss_integration::integrate(&mut speed, from, to, order, tol).unwrap_or(0.0))
 }
 
-fn bounded_length2(v: &crate::session::Carrier2) -> Result<f64, String> {
+fn bounded_length2(v: &crate::session::Carrier2, tol: f64) -> Result<f64, String> {
     let (u0, u1) = v.domain;
     if v.shift == 0.0 && !u0.is_finite() {
         return Err("length of an unbounded carrier".to_string());
@@ -245,25 +247,41 @@ fn bounded_length2(v: &crate::session::Carrier2) -> Result<f64, String> {
     if let Some(length) = analytic_length2(&v.curve, u1 - u0) {
         return Ok(length);
     }
-    Ok(simpson(
-        &|u: f64| v.curve.derivative(u).norm(),
-        from,
-        to,
-        512,
-    ))
+    let order = length_gauss_order2(&v.curve);
+    let mut speed = |u: f64| Some(v.curve.derivative(u).norm());
+    Ok(ocad_math::gauss_integration::integrate(&mut speed, from, to, order, tol).unwrap_or(0.0))
 }
 
-/// Composite Simpson over `[a, b]` — the single numeric arc-length
-/// caliber for every non-algebraic carrier (conics, splines, offsets).
-fn simpson(f: &dyn Fn(f64) -> f64, a: f64, b: f64, steps: usize) -> f64 {
-    let steps = steps.max(2) - steps.max(2) % 2;
-    let h = (b - a) / steps as f64;
-    let mut sum = f(a) + f(b);
-    for i in 1..steps {
-        let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
-        sum += weight * f(a + i as f64 * h);
+/// The reference's Gauss order ladder per curve kind: lines 2, parabolas 5,
+/// splines `min(24, 2*nbPoles - 1)`, everything else 10.
+fn length_gauss_order3(curve: &Curve3) -> usize {
+    match curve {
+        Curve3::Line(_) => 2,
+        Curve3::Parabola(_) => 5,
+        Curve3::Spline(s) => s
+            .controls()
+            .len()
+            .saturating_mul(2)
+            .saturating_sub(1)
+            .clamp(1, 24),
+        Curve3::Trimmed(t) => length_gauss_order3(&t.basis),
+        _ => 10,
     }
-    sum * h / 3.0
+}
+
+fn length_gauss_order2(curve: &Curve2) -> usize {
+    match curve {
+        Curve2::Line(_) => 2,
+        Curve2::Parabola(_) => 5,
+        Curve2::Spline(s) => s
+            .controls()
+            .len()
+            .saturating_mul(2)
+            .saturating_sub(1)
+            .clamp(1, 24),
+        Curve2::Trimmed(t) => length_gauss_order2(&t.basis),
+        _ => 10,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1974,8 +1992,32 @@ mod length_tests {
             domain: (0.0, std::f64::consts::PI),
             shift: 0.0,
         };
-        let length = bounded_length(&carrier).unwrap();
+        let length = bounded_length(&carrier, ocad_kernel::precision::LINEAR).unwrap();
         assert_eq!(length.to_bits(), (20.0 * std::f64::consts::PI).to_bits());
+    }
+
+    /// A non-analytic carrier integrates its speed through the adaptive
+    /// Gauss ladder; a straight cubic B-spline has its exact chord length.
+    #[test]
+    fn spline_length_uses_the_adaptive_gauss_caliber() {
+        use nalgebra::Vector4;
+        let controls: Vec<Vector4<f64>> = [0.0, 2.0, 7.0, 10.0]
+            .iter()
+            .map(|&x| Vector4::new(x, 0.0, 0.0, 1.0))
+            .collect();
+        let spline = ocad_geom::BSplineCurve::try_new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            controls,
+        )
+        .unwrap();
+        let carrier = Carrier3 {
+            curve: Curve3::Spline(spline),
+            domain: (0.0, 1.0),
+            shift: 0.0,
+        };
+        let length = bounded_length(&carrier, ocad_kernel::precision::LINEAR).unwrap();
+        assert!((length - 10.0).abs() < 1e-9, "spline length {length}");
     }
 
     /// The reversed trim runs the same closed form through |span|.
@@ -1998,7 +2040,7 @@ mod length_tests {
             domain: (0.0, std::f64::consts::TAU),
             shift: 0.0,
         };
-        let length = bounded_length(&carrier).unwrap();
+        let length = bounded_length(&carrier, ocad_kernel::precision::LINEAR).unwrap();
         assert_eq!(length.to_bits(), std::f64::consts::TAU.to_bits());
     }
 }

@@ -103,6 +103,18 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
         }
     }
 
+    fn iso_curve_section(&self, fixed_u: bool, value: f64) -> Option<ocad_geomalgo::SectionCurve> {
+        let ocad_brep::Surface::Spline(s) = self.surface else {
+            return None;
+        };
+        let curve = if fixed_u {
+            s.iso_curve_u(value).ok()?
+        } else {
+            s.iso_curve_v(value).ok()?
+        };
+        Some(ocad_geomalgo::SectionCurve::Spline(curve))
+    }
+
     fn window_near(&self, target: nalgebra::Point3<f64>, scale: f64) -> ((f64, f64), (f64, f64)) {
         // The ruled axis of an extrusion clips against the work box: the
         // projection parameters of `target` onto the ruling lines (the
@@ -1339,14 +1351,16 @@ pub(crate) fn clip_to_windows(
     out
 }
 
-/// The sampled deviation of the clipped pieces from their two parametric
-/// carriers: each sample projects onto the carrier through the surface
-/// inverse and measures the residual of the reconstruction.
+/// The sampled deviation of the clipped pieces from their two carriers:
+/// analytic carriers use the first-order point-distance form (`|F|/|grad|`,
+/// the analytic tier's metric), and non-analytic carriers project onto the
+/// surface through the inverse and measure the reconstruction residual.
 pub(crate) fn parametric_deviation_ranged(
     pieces: &[ClipPiece],
     a: &CarrierSurface,
     b: &CarrierSurface,
 ) -> f64 {
+    let analytic = [a.surface.analytic(), b.surface.analytic()];
     let mut reached = 0.0f64;
     let mut measured = 0usize;
     for piece in pieces {
@@ -1355,8 +1369,16 @@ pub(crate) fn parametric_deviation_ranged(
             let Some(p) = section_point(&piece.curve, t) else {
                 continue;
             };
-            for carrier in [a, b] {
-                if let Some((u, v)) = uv_on(&carrier.surface, p) {
+            for (i, carrier) in [a, b].iter().enumerate() {
+                if let Some(surface) = &analytic[i] {
+                    if let Some((f, grad)) = ocad_geomalgo::implicit_value_gradient(surface, p) {
+                        let g = grad.norm();
+                        if g > 1.0e-30 {
+                            reached = reached.max(f.abs() / g);
+                            measured += 1;
+                        }
+                    }
+                } else if let Some((u, v)) = uv_on(&carrier.surface, p) {
                     if let Ok(q) = carrier.surface.point(u, v) {
                         reached = reached.max((q - p).norm());
                         measured += 1;

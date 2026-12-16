@@ -26,7 +26,7 @@ use ocad_kernel::precision;
 use ocad_math::Tolerances;
 
 use crate::implicit::Implicit;
-use crate::surface_surface::{SurfacePairResult, polyline_to_spline};
+use crate::surface_surface::{SectionCurve, SurfacePairResult, polyline_to_spline};
 
 /// The parametric-surface port: what an intersection site may ask of a
 /// swept carrier regardless of where it came from (the curve-port twin of
@@ -95,6 +95,13 @@ pub trait ParamSurface {
     /// ladder. Defaults to the seed-mesh counts.
     fn offset_mesh_counts(&self) -> Option<(usize, usize)> {
         self.mesh_counts()
+    }
+    /// The exact curve at fixed `u = value` (`fixed_u`) or `v = value`,
+    /// when the carrier expresses it (the B-spline surface's tensor-product
+    /// iso curve, rational weights included). The implicit tier emits it
+    /// for a window border that lies on the implicit surface.
+    fn iso_curve_section(&self, _fixed_u: bool, _value: f64) -> Option<SectionCurve> {
+        None
     }
 }
 
@@ -448,6 +455,104 @@ fn implicit_seam_cuts(imp: &AnalyticSurface, line: &[Point3<f64>]) -> Vec<usize>
     cuts
 }
 
+/// One window border that lies on the implicit surface (a tangent
+/// intersection along a face border): its carrier parameter axis, the fixed
+/// value, and the span along the other parameter.
+#[derive(Clone, Copy)]
+struct CoincidentBorder {
+    fixed_u: bool,
+    value: f64,
+    range: (f64, f64),
+}
+
+/// Finds the natural-window borders whose every sample sits on the
+/// implicit level set, and emits each as its carrier's exact iso curve
+/// (falling back to a densely sampled spline when the carrier has no exact
+/// iso). A full-period periodic border is emitted once.
+fn coincident_border_curves(
+    view: &ImplicitView<'_>,
+    ps: &dyn ParamSurface,
+    tol: f64,
+) -> (
+    Vec<crate::surface_surface::SectionCurve>,
+    Vec<CoincidentBorder>,
+) {
+    let nat = ps.window();
+    let (u_period, v_period) = (ps.u_period(), ps.v_period());
+    let full_period = |range: (f64, f64), period: Option<f64>| -> bool {
+        match period {
+            Some(p) => {
+                range.0.is_finite()
+                    && range.1.is_finite()
+                    && (range.1 - range.0 - p).abs() <= 1.0e-9 * p.max(1.0)
+            }
+            None => false,
+        }
+    };
+    let u_full = full_period(nat.0, u_period);
+    let v_full = full_period(nat.1, v_period);
+    let mut sides: Vec<(bool, f64, (f64, f64))> = Vec::new();
+    if nat.0.0.is_finite() && nat.0.1.is_finite() && nat.1.0.is_finite() && nat.1.1.is_finite() {
+        if nat.1.1 > nat.1.0 {
+            sides.push((true, nat.0.0, nat.1));
+            if !u_full {
+                sides.push((true, nat.0.1, nat.1));
+            }
+        }
+        if nat.0.1 > nat.0.0 {
+            sides.push((false, nat.1.0, nat.0));
+            if !v_full {
+                sides.push((false, nat.1.1, nat.0));
+            }
+        }
+    }
+    let mut curves = Vec::new();
+    let mut found = Vec::new();
+    for (fixed_u, value, range) in sides {
+        const SAMPLES: usize = 65;
+        let mut ok = true;
+        let mut pts = Vec::with_capacity(SAMPLES);
+        let mut length = 0.0f64;
+        let mut prev: Option<Point3<f64>> = None;
+        for k in 0..SAMPLES {
+            let t = range.0 + (range.1 - range.0) * k as f64 / (SAMPLES - 1) as f64;
+            let (u, v) = if fixed_u { (value, t) } else { (t, value) };
+            let Some((f, _, _, _, _, grad)) = level(view, ps, u, v) else {
+                ok = false;
+                break;
+            };
+            if !level_ok(f, &grad, tol) {
+                ok = false;
+                break;
+            }
+            let Ok(p) = ps.point(u, v) else {
+                ok = false;
+                break;
+            };
+            if let Some(q) = prev {
+                length += (p - q).norm();
+            }
+            prev = Some(p);
+            pts.push(p);
+        }
+        if !ok || length <= tol.max(1.0e-12) {
+            continue;
+        }
+        let curve = ps
+            .iso_curve_section(fixed_u, value)
+            .or_else(|| polyline_to_spline(&pts));
+        if let Some(curve) = curve {
+            curves.push(curve);
+            found.push(CoincidentBorder {
+                fixed_u,
+                value,
+                range,
+            });
+        }
+    }
+    (curves, found)
+}
+
 /// The implicit × parametric marching tier: bounds seeds (open branches),
 /// interior grid seeds (closed loops), and the UV level-set walk.
 pub fn march_imp_param(
@@ -507,6 +612,51 @@ pub fn march_imp_param(
     // level set exactly, while a near-tangential band (the implicit value
     // small but not crossing) only reaches its valley floor and fails.
     let tol_seed = tol_point * 1.0e-3;
+    let (boundary_curves, coincident_borders) = coincident_border_curves(&view, ps, tol_seed);
+    let nat = ps.window();
+    let near_coincident_border = |seed: [f64; 2]| -> bool {
+        coincident_borders.iter().any(|b| {
+            let (fixed, other) = if b.fixed_u {
+                (seed[0], seed[1])
+            } else {
+                (seed[1], seed[0])
+            };
+            let (fixed_span, other_span) = if b.fixed_u {
+                (nat.0.1 - nat.0.0, nat.1.1 - nat.1.0)
+            } else {
+                (nat.1.1 - nat.1.0, nat.0.1 - nat.0.0)
+            };
+            let tol_fixed = 1.0e-4 * fixed_span.abs().max(1.0e-12);
+            let fixed_period = if b.fixed_u {
+                ps.u_period()
+            } else {
+                ps.v_period()
+            };
+            let mut f = fixed;
+            if let Some(p) = fixed_period {
+                f += ((b.value - f) / p).round() * p;
+            }
+            if (f - b.value).abs() > tol_fixed {
+                return false;
+            }
+            let tol_other = 1.0e-4 * other_span.abs().max(1.0e-12);
+            let period = if b.fixed_u {
+                ps.v_period()
+            } else {
+                ps.u_period()
+            };
+            let mut o = other;
+            if let Some(p) = period {
+                while o < b.range.0 {
+                    o += p;
+                }
+                while o >= b.range.0 + p {
+                    o -= p;
+                }
+            }
+            o >= b.range.0 - tol_other && o <= b.range.1 + tol_other
+        })
+    };
     let mut scan = |p0: [f64; 2], p1: [f64; 2]| {
         let (Some((f0, ..)), Some((f1, ..))) = (
             level(&view, ps, p0[0], p0[1]),
@@ -564,7 +714,7 @@ pub fn march_imp_param(
         boundary_zero(win.0.0, v);
         boundary_zero(win.0.1, v);
     }
-    if seeds.is_empty() {
+    if seeds.is_empty() && boundary_curves.is_empty() {
         return Ok(SurfacePairResult::Empty);
     }
     // -- Walk both directions from every unused seed. The step control is
@@ -604,6 +754,9 @@ pub fn march_imp_param(
     // checks, which otherwise rescan every walked point per step).
     let mut boxes: Vec<(Point3<f64>, Point3<f64>)> = Vec::new();
     for seed in &seeds {
+        if near_coincident_border(*seed) {
+            continue;
+        }
         // The duplicate-seed test rides the adaptive polyline reach; the
         // floor follows the walk's step budget (the dedup radius follows
         // the walking point spacing, so a distinct branch closer than one
@@ -1128,7 +1281,15 @@ pub fn march_imp_param(
     }
 
     stitch(&mut lines, &mut ends, extent * 5.0e-4);
-    Ok(finish(lines))
+    let mut curves = boundary_curves;
+    if let SurfacePairResult::Curves(walked) = finish(lines) {
+        curves.extend(walked);
+    }
+    Ok(if curves.is_empty() {
+        SurfacePairResult::Empty
+    } else {
+        SurfacePairResult::Curves(curves)
+    })
 }
 
 /// The walked polylines' shared epilogue: stitch touching fragments, then
@@ -4311,6 +4472,31 @@ mod tests {
             panic!("expected curves for the swapped pair");
         };
         assert_eq!(other.len(), 1);
+    }
+
+    /// A plane lying on a window border of the parametric carrier: the
+    /// whole border is the intersection and is emitted once as one curve
+    /// (the tangent border case), without duplicate walked fragments.
+    #[test]
+    fn implicit_plane_on_a_window_border_emits_the_border_curve() {
+        let extr = ExtrusionCircle {
+            center: point![0.0, 0.0, 0.0],
+            r: 2.0,
+            v_window: (0.0, 1.0),
+        };
+        let plane = analytic_plane_z(1.0);
+        let r = march_imp_param(&plane, &extr, &Tolerances::spike()).unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected one border curve, got {r:?}");
+        };
+        assert_eq!(curves.len(), 1, "one border curve, no duplicates");
+        let sample = sample_polyline(&curves[0]);
+        assert!(sample.len() >= 8);
+        for p in &sample {
+            assert!((p.z - 1.0).abs() < 1e-6, "off the plane: {p:?}");
+            let radial = p.x.hypot(p.y);
+            assert!((radial - 2.0).abs() < 1e-2, "off the border: {p:?}");
+        }
     }
 
     /// Two extruded circles = two parallel-axis cylinders: the exact

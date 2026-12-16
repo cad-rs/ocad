@@ -24,7 +24,7 @@ pub fn integrate_order(
     let mut total = 0.0;
 
     let ind = order / 2;
-    let ind1 = (order + 1).div_ceil(2);
+    let ind1 = order.div_ceil(2);
     if ind1 > ind {
         // Odd order: the central node.
         total += f.value(xm)? * gauss_w[ind1 - 1];
@@ -77,10 +77,14 @@ mod tests {
         let v = integrate_order(&mut f, -1.0, 1.0, 3).unwrap();
         assert!((v - 0.4).abs() < 1e-14, "{v}");
 
-        // x^6 needs order 4.
+        // x^6 needs order 4 (an even order: the symmetric half sum has
+        // no central node).
         let mut f = |x: f64| Some(x.powi(6));
         let v = integrate_order(&mut f, -1.0, 1.0, 4).unwrap();
         assert!((v - 2.0 / 7.0).abs() < 1e-13, "{v}");
+        let mut constant = |_x: f64| Some(1.0);
+        let v = integrate_order(&mut constant, 0.0, 55.0, 24).unwrap();
+        assert!((v - 55.0).abs() < 1e-12, "{v}");
     }
 
     #[test]
