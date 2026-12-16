@@ -1,28 +1,32 @@
 //! Healing chain: defect analysis (H-01), sewing (H-02), tolerance repair
-//! (H-03), small-feature removal (H-04), orientation repair (H-05),
-//! structured reports (H-08), the one-shot heal pipeline (H-09) and
-//! post-repair validation (H-10).
+//! (H-03), small-feature removal (H-04), orientation repair (H-05), pcurve
+//! rebuild (H-06), gap closing (H-07), structured reports (H-08), the
+//! one-shot heal pipeline (H-09) and post-repair validation (H-10).
 //!
 //! All passes work on [`ocad_brep::Body`] values: analysis reports
 //! free/non-manifold edges, edge orientation pairing, endpoint gaps, short
-//! edges, small faces, coincident vertices and inverted solids; sewing
-//! clusters vertices and coincident edges within a tolerance, builds the
-//! connected shells and wraps closed shells into solids; tolerance repair
-//! recomputes edge, face and shell tolerances from the measured endpoint,
-//! boundary (including spline and offset carriers) and pcurve deviations;
-//! orientation repair propagates consistent loop winding across shared
-//! edges and turns closed shells outward; small-feature removal collapses
-//! short edges and drops faces whose boundary emptied with them. Repairs
-//! never mutate their input.
+//! edges, small faces, pcurve deviations, coincident vertices and inverted
+//! solids; sewing clusters vertices and coincident edges within a
+//! tolerance, builds the connected shells and wraps closed shells into
+//! solids; tolerance repair recomputes edge, face and shell tolerances from
+//! the measured endpoint, boundary (including spline and offset carriers)
+//! and pcurve deviations; orientation repair propagates consistent loop
+//! winding across shared edges and turns closed shells outward;
+//! small-feature removal collapses short edges and drops faces whose
+//! boundary emptied with them; gap closing moves vertices onto the mean of
+//! their incident edge endpoints; pcurve rebuild projects the 3D edge onto
+//! the face surface and fits a B-spline co-parameterized with the edge.
+//! Repairs never mutate their input.
 //!
 //! See docs/requirements.md 4.3 for the full healing catalogue; deeper
-//! repairs (trim/pcurve rebuilds, strip-face merging, feature removal)
+//! repairs (strip-face merging, degenerate-edge trimming, feature removal)
 //! build on this slice.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nalgebra::Point3;
+use nalgebra::{DMatrix, DVector, Point3, Vector4};
 use ocad_brep::{Body, Curve3, Surface};
+use ocad_geom::{BSplineCurve, Curve2};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
@@ -88,6 +92,15 @@ pub enum Defect {
         /// The face.
         face: FaceId,
         /// Measured largest boundary deviation.
+        gap: f64,
+    },
+    /// A face pcurve misses its 3D edge beyond tolerance.
+    PcurveDeviation {
+        /// The face.
+        face: FaceId,
+        /// The edge the pcurve belongs to.
+        edge: EdgeId,
+        /// Measured largest deviation.
         gap: f64,
     },
     /// Edge shorter than the configured short-edge limit.
@@ -191,6 +204,22 @@ pub enum HealAction {
         /// Vertex pairs merged.
         merged_vertices: usize,
     },
+    /// Face pcurves were rebuilt from their 3D edge curves (H-06).
+    PcurvesRebuilt {
+        /// Pcurves rebuilt or added.
+        rebuilt: usize,
+        /// Existing pcurves dropped because they deviated.
+        dropped: usize,
+        /// Largest deviation of a rebuilt pcurve from its 3D edge.
+        max_deviation: f64,
+    },
+    /// Vertices were moved to close edge endpoint gaps (H-07).
+    GapsClosed {
+        /// Vertices moved.
+        moved_vertices: usize,
+        /// Largest vertex move.
+        max_move: f64,
+    },
 }
 
 /// Structured healing report (H-08): findings, actions, residual findings
@@ -237,6 +266,24 @@ pub struct OrientationRepair {
 /// A body after small-feature removal plus its report.
 #[derive(Debug, Clone)]
 pub struct SmallRepair {
+    /// Repaired body (input unchanged).
+    pub body: Body,
+    /// Findings and actions.
+    pub report: HealingReport,
+}
+
+/// A body after pcurve rebuild plus its report.
+#[derive(Debug, Clone)]
+pub struct PcurveRepair {
+    /// Repaired body (input unchanged).
+    pub body: Body,
+    /// Findings and actions.
+    pub report: HealingReport,
+}
+
+/// A body after gap closing plus its report.
+#[derive(Debug, Clone)]
+pub struct GapRepair {
     /// Repaired body (input unchanged).
     pub body: Body,
     /// Findings and actions.
@@ -562,6 +609,40 @@ fn pcurve_deviation(body: &Body, face: FaceId) -> Option<f64> {
     max_gap
 }
 
+/// Largest deviation of one pcurve from its 3D edge, sampled over the edge
+/// range at the edge parameters the tessellator consumes.
+fn pcurve_edge_deviation(
+    edge: &ocad_brep::EdgeGeometry,
+    surface: &Surface,
+    pcurve: &ocad_brep::Pcurve,
+) -> f64 {
+    const SAMPLES: usize = 8;
+    let (t0, t1) = edge.range;
+    let (lo, hi) = (
+        pcurve.range.0.min(pcurve.range.1),
+        pcurve.range.0.max(pcurve.range.1),
+    );
+    let mut worst = 0.0f64;
+    for step in 0..=SAMPLES {
+        let fraction = step as f64 / SAMPLES as f64;
+        let t = t0 + (t1 - t0) * fraction;
+        let Ok(on_edge) = edge.curve.point(t) else {
+            return f64::INFINITY;
+        };
+        let tt = if hi > lo { t.clamp(lo, hi) } else { t };
+        let uv = pcurve.curve.point(tt);
+        let Some(on_surface) = surface_point_near(surface, uv.x, uv.y) else {
+            return f64::INFINITY;
+        };
+        let gap = (on_surface - on_edge).norm();
+        if !gap.is_finite() {
+            return f64::INFINITY;
+        }
+        worst = worst.max(gap);
+    }
+    worst
+}
+
 fn coincident_vertices(body: &Body, tolerance: f64) -> Vec<Defect> {
     if !(tolerance.is_finite() && tolerance > 0.0) {
         return Vec::new();
@@ -659,6 +740,22 @@ pub fn analyze(body: &Body, options: &HealingOptions) -> HealingAnalysis {
         ) {
             if area.is_finite() && area <= options.small_face_area {
                 defects.push(Defect::SmallFace { face, area });
+            }
+        }
+        for pcurve in &geometry.pcurves {
+            let Ok(edge) = body.edge(pcurve.edge) else {
+                continue;
+            };
+            if edge.degenerated {
+                continue;
+            }
+            let gap = pcurve_edge_deviation(edge, &geometry.surface, pcurve);
+            if gap > t.linear.max(geometry.tolerance) {
+                defects.push(Defect::PcurveDeviation {
+                    face,
+                    edge: pcurve.edge,
+                    gap,
+                });
             }
         }
     }
@@ -1310,8 +1407,612 @@ pub fn remove_small_features(
     })
 }
 
-/// One-shot heal pipeline (H-09): orientation repair, small-feature removal
-/// and tolerance recomputation, in that order, with a combined report.
+/// Projects a 3D point onto a carrier surface and returns its `(u, v)`
+/// parameters: the analytic table for the analytic kinds, the torus closed
+/// form, and the closest-point search for spline and offset carriers.
+fn project_point_to_surface(surface: &Surface, point: Point3<f64>) -> Option<(f64, f64)> {
+    match surface {
+        Surface::Torus(torus) => {
+            let delta = point - torus.center();
+            let x = delta.dot(&torus.x_dir());
+            let y = delta.dot(&torus.y_dir());
+            let z = delta.dot(&torus.z_dir());
+            let radius = x.hypot(y);
+            let u = ocad_math::deterministic::atan2(y, x);
+            let v = ocad_math::deterministic::atan2(z, radius - torus.major_radius());
+            Some((u, v))
+        }
+        Surface::Spline(_) | Surface::Offset(_) => {
+            closest_on_surface(surface, point).map(|(uv, _)| uv)
+        }
+        _ => ocad_topoalgo::surface_to_uv(surface, point).ok(),
+    }
+}
+
+/// Evaluates a carrier at a pcurve parameter, tolerating a parameter that
+/// sits a rounding step outside a finite domain: the exact evaluation runs
+/// first, then the parameter is clamped only within a tiny slack.
+fn surface_point_near(surface: &Surface, u: f64, v: f64) -> Option<Point3<f64>> {
+    if let Ok(point) = surface.point(u, v) {
+        return Some(point);
+    }
+    let (u0, u1, v0, v1) = surface.uv_bounds();
+    let clamp = |value: f64, lo: f64, hi: f64| -> Option<f64> {
+        if !(lo.is_finite() && hi.is_finite()) {
+            return None;
+        }
+        let slack = 1e-9 * (1.0 + (hi - lo).abs());
+        if value < lo - slack || value > hi + slack {
+            return None;
+        }
+        Some(value.clamp(lo, hi))
+    };
+    let u = clamp(u, u0, u1)?;
+    let v = clamp(v, v0, v1)?;
+    surface.point(u, v).ok()
+}
+
+/// The period of the carrier's `u` parameter, or `0` when it is not
+/// periodic.
+fn u_period(surface: &Surface) -> f64 {
+    match surface {
+        Surface::Cylinder(_)
+        | Surface::Cone(_)
+        | Surface::Sphere(_)
+        | Surface::Torus(_)
+        | Surface::Revolution(_) => std::f64::consts::TAU,
+        Surface::Extrusion(extrusion) => {
+            let (lo, hi) = extrusion.u_domain();
+            let span = hi - lo;
+            if (span - std::f64::consts::TAU).abs() <= 1e-9 * std::f64::consts::TAU {
+                std::f64::consts::TAU
+            } else {
+                0.0
+            }
+        }
+        _ => 0.0,
+    }
+}
+
+/// Unwraps `current` to the representative nearest `previous`.
+fn unwrap_u(previous: f64, current: f64, period: f64) -> f64 {
+    if period <= 0.0 {
+        return current;
+    }
+    let mut value = current;
+    while value - previous > 0.5 * period {
+        value -= period;
+    }
+    while previous - value > 0.5 * period {
+        value += period;
+    }
+    value
+}
+
+/// B-spline knot span for `t` (the clamped-end convention places the last
+/// parameter on the last span).
+fn find_span(control_count: usize, degree: usize, t: f64, knots: &[f64]) -> usize {
+    if t >= knots[control_count] {
+        return control_count - 1;
+    }
+    if t <= knots[degree] {
+        return degree;
+    }
+    let mut low = degree;
+    let mut high = control_count;
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if t < knots[mid] {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    low
+}
+
+/// The `degree + 1` nonzero B-spline basis values at span `span`.
+fn basis_funs(span: usize, degree: usize, t: f64, knots: &[f64]) -> Vec<f64> {
+    let mut values = vec![0.0; degree + 1];
+    let mut left = vec![0.0; degree + 1];
+    let mut right = vec![0.0; degree + 1];
+    values[0] = 1.0;
+    for j in 1..=degree {
+        left[j] = t - knots[span + 1 - j];
+        right[j] = knots[span + j] - t;
+        let mut saved = 0.0;
+        for r in 0..j {
+            let denominator = right[r + 1] + left[j - r];
+            let temp = if denominator.abs() > 1e-30 {
+                values[r] / denominator
+            } else {
+                0.0
+            };
+            values[r] = saved + right[r + 1] * temp;
+            saved = left[j - r] * temp;
+        }
+        values[j] = saved;
+    }
+    values
+}
+
+/// Interpolates a clamped B-spline (degree up to three) through `points`
+/// at `parameters`, so the curve shares the edge's parameterization.
+fn interpolate_pcurve(parameters: &[f64], points: &[(f64, f64)]) -> Option<Curve2> {
+    let count = parameters.len();
+    if count < 2 || count != points.len() {
+        return None;
+    }
+    let degree = 3.min(count - 1);
+    let mut knots = Vec::with_capacity(count + degree + 1);
+    knots.extend(std::iter::repeat_n(parameters[0], degree + 1));
+    let interior = count - degree - 1;
+    for j in 1..=interior {
+        let sum: f64 = parameters[j..j + degree].iter().sum();
+        let knot = sum / degree as f64;
+        if knot < *knots.last().unwrap_or(&parameters[0]) {
+            return None;
+        }
+        knots.push(knot);
+    }
+    knots.extend(std::iter::repeat_n(parameters[count - 1], degree + 1));
+    let mut matrix = DMatrix::<f64>::zeros(count, count);
+    for (row, &t) in parameters.iter().enumerate() {
+        let span = find_span(count, degree, t, &knots);
+        let values = basis_funs(span, degree, t, &knots);
+        for (r, &value) in values.iter().enumerate() {
+            let col = span - degree + r;
+            if col < count {
+                matrix[(row, col)] = value;
+            }
+        }
+    }
+    let lu = matrix.lu();
+    let rhs_u = DVector::from_iterator(count, points.iter().map(|p| p.0));
+    let rhs_v = DVector::from_iterator(count, points.iter().map(|p| p.1));
+    let cu = lu.solve(&rhs_u)?;
+    let cv = lu.solve(&rhs_v)?;
+    if !cu.iter().all(|v| v.is_finite()) || !cv.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let controls: Vec<Vector4<f64>> = (0..count)
+        .map(|index| Vector4::new(cu[index], cv[index], 0.0, 1.0))
+        .collect();
+    BSplineCurve::try_new(degree, knots, controls)
+        .ok()
+        .map(Curve2::Spline)
+}
+
+/// Largest distance between the fitted 2D curve lifted through the surface
+/// and the 3D edge over the edge range.
+fn pcurve_fit_deviation(
+    curve: &Curve2,
+    edge: &ocad_brep::EdgeGeometry,
+    surface: &Surface,
+    samples: usize,
+) -> f64 {
+    let (t0, t1) = edge.range;
+    let mut worst = 0.0f64;
+    for step in 0..=samples {
+        let fraction = step as f64 / samples as f64;
+        let t = t0 + (t1 - t0) * fraction;
+        let Ok(on_edge) = edge.curve.point(t) else {
+            return f64::INFINITY;
+        };
+        let uv = curve.point(t);
+        let Some(on_surface) = surface_point_near(surface, uv.x, uv.y) else {
+            return f64::INFINITY;
+        };
+        let gap = (on_surface - on_edge).norm();
+        if !gap.is_finite() {
+            return f64::INFINITY;
+        }
+        worst = worst.max(gap);
+    }
+    worst
+}
+
+struct FittedPcurve {
+    curve: Curve2,
+    deviation: f64,
+}
+
+/// Fits one pcurve to the 3D edge by projecting uniformly spaced samples
+/// and refining the sample count until the worst deviation meets `target`.
+fn fit_edge_pcurve(
+    edge: &ocad_brep::EdgeGeometry,
+    surface: &Surface,
+    target: f64,
+) -> Option<FittedPcurve> {
+    let (t0, t1) = edge.range;
+    if !(t0.is_finite() && t1.is_finite()) || t1 <= t0 {
+        return None;
+    }
+    let period = u_period(surface);
+    let mut samples = 16usize;
+    let mut best: Option<FittedPcurve> = None;
+    for _ in 0..4 {
+        let count = samples;
+        let mut parameters = Vec::with_capacity(count + 1);
+        let mut points = Vec::with_capacity(count + 1);
+        let mut previous_u: Option<f64> = None;
+        let mut failed = false;
+        for step in 0..=count {
+            let fraction = step as f64 / count as f64;
+            let t = t0 + (t1 - t0) * fraction;
+            let Ok(point) = edge.curve.point(t) else {
+                failed = true;
+                break;
+            };
+            let Some((u_raw, v)) = project_point_to_surface(surface, point) else {
+                failed = true;
+                break;
+            };
+            let u = match previous_u {
+                Some(previous) => unwrap_u(previous, u_raw, period),
+                None => u_raw,
+            };
+            previous_u = Some(u);
+            parameters.push(t);
+            points.push((u, v));
+        }
+        if failed || parameters.len() < 2 {
+            return best;
+        }
+        let Some(curve) = interpolate_pcurve(&parameters, &points) else {
+            return best;
+        };
+        let deviation = pcurve_fit_deviation(&curve, edge, surface, 2 * count);
+        if !deviation.is_finite() {
+            return best;
+        }
+        let improved = best
+            .as_ref()
+            .is_none_or(|current| deviation < current.deviation);
+        if improved {
+            best = Some(FittedPcurve {
+                curve: curve.clone(),
+                deviation,
+            });
+        }
+        if deviation <= target || !improved {
+            return best;
+        }
+        samples *= 2;
+    }
+    best
+}
+
+/// Rebuilds face pcurves (H-06): for every loop edge of every face, a
+/// missing pcurve or one whose surface evaluation deviates from its 3D
+/// edge beyond tolerance is replaced by a B-spline fitted through projected
+/// edge samples and co-parameterized with the edge. Existing pcurves that
+/// agree with their edges are kept; degenerate pole edges carry none.
+pub fn rebuild_pcurves(body: &Body, options: &HealingOptions) -> Result<PcurveRepair, HealError> {
+    validate_options(options)?;
+    let t = options.tolerances;
+    let topo = body.topo();
+    let defects = analyze(body, options).defects;
+    let mut face_pcurves: Vec<Vec<ocad_brep::Pcurve>> = Vec::with_capacity(topo.len_faces());
+    let mut rebuilt = 0usize;
+    let mut dropped = 0usize;
+    let mut max_deviation = 0.0f64;
+    for face_index in 0..topo.len_faces() {
+        let face = FaceId(face_index as u32);
+        let geometry = body
+            .face(face)
+            .map_err(|_| HealError::Missing("face geometry"))?;
+        let mut used_edges: Vec<EdgeId> = Vec::new();
+        if let Some(loops) = topo.face_loops(face) {
+            for lp in loops {
+                for use_ in &lp.uses {
+                    if !used_edges.contains(&use_.edge) {
+                        used_edges.push(use_.edge);
+                    }
+                }
+            }
+        }
+        let mut pcurves: Vec<ocad_brep::Pcurve> = Vec::new();
+        for &edge in &used_edges {
+            let edge_geometry = body
+                .edge(edge)
+                .map_err(|_| HealError::Missing("edge geometry"))?;
+            let existing: Vec<&ocad_brep::Pcurve> = geometry
+                .pcurves
+                .iter()
+                .filter(|pcurve| pcurve.edge == edge)
+                .collect();
+            if edge_geometry.degenerated {
+                pcurves.extend(existing.into_iter().cloned());
+                continue;
+            }
+            let tolerance = t.linear.max(edge_geometry.tolerance);
+            let existing_ok = !existing.is_empty()
+                && existing.iter().all(|pcurve| {
+                    pcurve_edge_deviation(edge_geometry, &geometry.surface, pcurve) <= tolerance
+                });
+            if existing_ok {
+                pcurves.extend(existing.into_iter().cloned());
+                continue;
+            }
+            let Some(fit) = fit_edge_pcurve(edge_geometry, &geometry.surface, t.linear) else {
+                pcurves.extend(existing.into_iter().cloned());
+                continue;
+            };
+            dropped += existing.len();
+            rebuilt += 1;
+            max_deviation = max_deviation.max(fit.deviation);
+            pcurves.push(ocad_brep::Pcurve {
+                edge,
+                curve: fit.curve,
+                range: edge_geometry.range,
+                sense: None,
+            });
+        }
+        for pcurve in &geometry.pcurves {
+            if !used_edges.contains(&pcurve.edge) {
+                pcurves.push(pcurve.clone());
+            }
+        }
+        face_pcurves.push(pcurves);
+    }
+    let mut out = Body::new();
+    for index in 0..topo.len_vertices() {
+        let point = body
+            .point(VertexId(index as u32))
+            .map_err(|_| HealError::Missing("vertex point"))?;
+        out.add_vertex(point);
+    }
+    for index in 0..topo.len_edges() {
+        let edge = EdgeId(index as u32);
+        let geometry = body
+            .edge(edge)
+            .map_err(|_| HealError::Missing("edge geometry"))?;
+        let start = topo
+            .edge_start(edge)
+            .ok_or(HealError::Missing("edge start"))?;
+        let end = topo.edge_end(edge).ok_or(HealError::Missing("edge end"))?;
+        if geometry.degenerated {
+            out.add_degenerated_edge(start, geometry.tolerance)
+                .ok_or(HealError::Rebuild("degenerated edge"))?;
+        } else {
+            out.add_edge(
+                start,
+                end,
+                geometry.curve.clone(),
+                geometry.range,
+                geometry.tolerance,
+            )
+            .ok_or(HealError::Rebuild("edge"))?;
+        }
+    }
+    for (index, pcurves) in face_pcurves.iter().enumerate() {
+        let face = FaceId(index as u32);
+        let geometry = body
+            .face(face)
+            .map_err(|_| HealError::Missing("face geometry"))?;
+        let loops = topo
+            .face_loops(face)
+            .ok_or(HealError::Missing("face loops"))?
+            .to_vec();
+        let new_face = out.add_face(
+            loops,
+            geometry.surface.clone(),
+            geometry.sense,
+            geometry.tolerance,
+        );
+        out.set_face_window(new_face, geometry.window)
+            .map_err(|_| HealError::Rebuild("face window"))?;
+        out.set_face_outer(new_face, geometry.outer.clone())
+            .map_err(|_| HealError::Rebuild("face outer bounds"))?;
+        for pcurve in pcurves {
+            out.add_face_pcurve(new_face, pcurve.clone())
+                .map_err(|_| HealError::Rebuild("face pcurve"))?;
+        }
+    }
+    for index in 0..topo.len_shells() {
+        let shell = ShellId(index as u32);
+        let faces = topo
+            .shell_faces(shell)
+            .ok_or(HealError::Missing("shell faces"))?
+            .to_vec();
+        let tolerance = body.shell_tolerance(shell).unwrap_or(t.linear);
+        out.add_shell(faces, tolerance);
+    }
+    for index in 0..topo.len_solids() {
+        let solid = SolidId(index as u32);
+        let data = body.solid(solid).map_err(|_| HealError::Missing("solid"))?;
+        out.add_solid_with_voids(data.shell, data.voids)
+            .ok_or(HealError::Rebuild("solid"))?;
+    }
+    out.orientation = body.orientation;
+    let residual = analyze(&out, options).defects;
+    let actions = if rebuilt > 0 {
+        vec![HealAction::PcurvesRebuilt {
+            rebuilt,
+            dropped,
+            max_deviation,
+        }]
+    } else {
+        Vec::new()
+    };
+    Ok(PcurveRepair {
+        body: out,
+        report: HealingReport {
+            defects,
+            actions,
+            residual,
+            max_deviation,
+        },
+    })
+}
+
+/// Closes edge endpoint gaps by moving vertices onto the mean of their
+/// incident edge endpoints (H-07), bounded by `max_tolerance` and a quarter
+/// of the shortest incident edge so topology cannot collapse.
+pub fn close_gaps(body: &Body, options: &HealingOptions) -> Result<GapRepair, HealError> {
+    validate_options(options)?;
+    let t = options.tolerances;
+    let topo = body.topo();
+    let defects = analyze(body, options).defects;
+    let mut targets: Vec<Vec<Point3<f64>>> = vec![Vec::new(); topo.len_vertices()];
+    let mut shortest: Vec<f64> = vec![f64::INFINITY; topo.len_vertices()];
+    for index in 0..topo.len_edges() {
+        let edge = EdgeId(index as u32);
+        let geometry = body
+            .edge(edge)
+            .map_err(|_| HealError::Missing("edge geometry"))?;
+        if geometry.degenerated {
+            continue;
+        }
+        let start = topo
+            .edge_start(edge)
+            .ok_or(HealError::Missing("edge start"))?;
+        let end = topo.edge_end(edge).ok_or(HealError::Missing("edge end"))?;
+        let Ok(p0) = geometry.curve.point(geometry.range.0) else {
+            continue;
+        };
+        let Ok(p1) = geometry.curve.point(geometry.range.1) else {
+            continue;
+        };
+        let ps = body
+            .point(start)
+            .map_err(|_| HealError::Missing("vertex point"))?;
+        let pe = body
+            .point(end)
+            .map_err(|_| HealError::Missing("vertex point"))?;
+        let forward = (p0 - ps).norm() + (p1 - pe).norm();
+        let reversed = (p0 - pe).norm() + (p1 - ps).norm();
+        if forward <= reversed {
+            targets[start.0 as usize].push(p0);
+            targets[end.0 as usize].push(p1);
+        } else {
+            targets[start.0 as usize].push(p1);
+            targets[end.0 as usize].push(p0);
+        }
+        if let Some(length) = edge_length(geometry) {
+            shortest[start.0 as usize] = shortest[start.0 as usize].min(length);
+            shortest[end.0 as usize] = shortest[end.0 as usize].min(length);
+        }
+    }
+    let mut moved_vertices = 0usize;
+    let mut max_move = 0.0f64;
+    let mut points = Vec::with_capacity(topo.len_vertices());
+    for index in 0..topo.len_vertices() {
+        let current = body
+            .point(VertexId(index as u32))
+            .map_err(|_| HealError::Missing("vertex point"))?;
+        let incident = &targets[index];
+        if incident.is_empty() {
+            points.push(current);
+            continue;
+        }
+        let mut sum = nalgebra::Vector3::zeros();
+        for &point in incident {
+            sum += point.coords;
+        }
+        let mean = Point3::from(sum / incident.len() as f64);
+        let distance = (mean - current).norm();
+        let limit = options.max_tolerance.min(0.25 * shortest[index].max(0.0));
+        let threshold = t.linear * 1e-3;
+        if distance > threshold && distance <= limit {
+            points.push(mean);
+            moved_vertices += 1;
+            max_move = max_move.max(distance);
+        } else {
+            points.push(current);
+        }
+    }
+    let mut out = Body::new();
+    for point in points {
+        out.add_vertex(point);
+    }
+    for index in 0..topo.len_edges() {
+        let edge = EdgeId(index as u32);
+        let geometry = body
+            .edge(edge)
+            .map_err(|_| HealError::Missing("edge geometry"))?;
+        let start = topo
+            .edge_start(edge)
+            .ok_or(HealError::Missing("edge start"))?;
+        let end = topo.edge_end(edge).ok_or(HealError::Missing("edge end"))?;
+        if geometry.degenerated {
+            out.add_degenerated_edge(start, geometry.tolerance)
+                .ok_or(HealError::Rebuild("degenerated edge"))?;
+        } else {
+            out.add_edge(
+                start,
+                end,
+                geometry.curve.clone(),
+                geometry.range,
+                geometry.tolerance,
+            )
+            .ok_or(HealError::Rebuild("edge"))?;
+        }
+    }
+    for index in 0..topo.len_faces() {
+        let face = FaceId(index as u32);
+        let geometry = body
+            .face(face)
+            .map_err(|_| HealError::Missing("face geometry"))?;
+        let loops = topo
+            .face_loops(face)
+            .ok_or(HealError::Missing("face loops"))?
+            .to_vec();
+        let new_face = out.add_face(
+            loops,
+            geometry.surface.clone(),
+            geometry.sense,
+            geometry.tolerance,
+        );
+        out.set_face_window(new_face, geometry.window)
+            .map_err(|_| HealError::Rebuild("face window"))?;
+        out.set_face_outer(new_face, geometry.outer.clone())
+            .map_err(|_| HealError::Rebuild("face outer bounds"))?;
+        for pcurve in &geometry.pcurves {
+            out.add_face_pcurve(new_face, pcurve.clone())
+                .map_err(|_| HealError::Rebuild("face pcurve"))?;
+        }
+    }
+    for index in 0..topo.len_shells() {
+        let shell = ShellId(index as u32);
+        let faces = topo
+            .shell_faces(shell)
+            .ok_or(HealError::Missing("shell faces"))?
+            .to_vec();
+        let tolerance = body.shell_tolerance(shell).unwrap_or(t.linear);
+        out.add_shell(faces, tolerance);
+    }
+    for index in 0..topo.len_solids() {
+        let solid = SolidId(index as u32);
+        let data = body.solid(solid).map_err(|_| HealError::Missing("solid"))?;
+        out.add_solid_with_voids(data.shell, data.voids)
+            .ok_or(HealError::Rebuild("solid"))?;
+    }
+    out.orientation = body.orientation;
+    let residual = analyze(&out, options).defects;
+    let actions = if moved_vertices > 0 {
+        vec![HealAction::GapsClosed {
+            moved_vertices,
+            max_move,
+        }]
+    } else {
+        Vec::new()
+    };
+    Ok(GapRepair {
+        body: out,
+        report: HealingReport {
+            defects,
+            actions,
+            residual,
+            max_deviation: max_move,
+        },
+    })
+}
+
+/// One-shot heal pipeline (H-09): orientation repair, small-feature removal,
+/// gap closing, pcurve rebuild and tolerance recomputation, in that order,
+/// with a combined report.
 pub fn heal(body: &Body, options: &HealingOptions) -> Result<HealResult, HealError> {
     validate_options(options)?;
     let defects = analyze(body, options).defects;
@@ -1323,14 +2024,20 @@ pub fn heal(body: &Body, options: &HealingOptions) -> Result<HealResult, HealErr
     let small = remove_small_features(&oriented.body, options)?;
     actions.extend(small.report.actions);
     max_deviation = max_deviation.max(small.report.max_deviation);
-    let tolerances = repair_tolerances(&small.body, options);
+    let gaps = close_gaps(&small.body, options)?;
+    actions.extend(gaps.report.actions);
+    max_deviation = max_deviation.max(gaps.report.max_deviation);
+    let pcurves = rebuild_pcurves(&gaps.body, options)?;
+    actions.extend(pcurves.report.actions);
+    max_deviation = max_deviation.max(pcurves.report.max_deviation);
+    let tolerances = repair_tolerances(&pcurves.body, options);
     let final_body = match tolerances {
         Ok(repair) => {
             actions.extend(repair.report.actions);
             max_deviation = max_deviation.max(repair.report.max_deviation);
             repair.body
         }
-        Err(HealError::ToleranceTooLarge { .. }) => small.body,
+        Err(HealError::ToleranceTooLarge { .. }) => pcurves.body,
         Err(error) => return Err(error),
     };
     let residual = analyze(&final_body, options).defects;
@@ -2362,5 +3069,346 @@ mod tests {
             p(2., 2., 2.0 + 1.0e-4),
             p(0., 2., 2.0 + 1.0e-4),
         ]
+    }
+    #[test]
+    fn pcurve_rebuild_adds_missing_replaces_deviant_and_keeps_valid() {
+        let options = HealingOptions::new(Tolerances::spike());
+        // A clean planar sheet carries no pcurves; rebuild adds one per edge.
+        let clean = quad_sheet(unit_square(), Vector3::zeros(), None);
+        let repair = rebuild_pcurves(&clean, &options).unwrap();
+        assert_eq!(repair.body.face(FaceId(0)).unwrap().pcurves.len(), 4);
+        assert!(
+            repair
+                .report
+                .actions
+                .iter()
+                .any(|action| matches!(action, HealAction::PcurvesRebuilt { rebuilt: 4, .. }))
+        );
+        let residual = analyze(&repair.body, &options);
+        assert!(
+            !residual
+                .defects
+                .iter()
+                .any(|defect| matches!(defect, Defect::PcurveDeviation { .. })),
+            "{:?}",
+            residual.defects
+        );
+        // The rebuilt curve is co-parameterized with the edge: at the edge
+        // parameter the uv lifts back onto the 3D edge.
+        let edge = EdgeId(0);
+        let geometry = repair.body.edge(edge).unwrap();
+        let pcurve = repair.body.face_pcurve(FaceId(0), edge).unwrap();
+        let surface = &repair.body.face(FaceId(0)).unwrap().surface;
+        for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let t = geometry.range.0 + (geometry.range.1 - geometry.range.0) * fraction;
+            let uv = pcurve.curve.point(t);
+            let on_surface = surface_point_near(surface, uv.x, uv.y).unwrap();
+            let on_edge = geometry.curve.point(t).unwrap();
+            assert!(
+                (on_surface - on_edge).norm() < 1e-9,
+                "pcurve drift at {t}: {on_surface:?} vs {on_edge:?}"
+            );
+        }
+        // A second pass keeps every rebuilt pcurve.
+        let again = rebuild_pcurves(&repair.body, &options).unwrap();
+        assert!(again.report.actions.is_empty());
+        assert_eq!(again.body.face(FaceId(0)).unwrap().pcurves.len(), 4);
+
+        // A deviant pcurve is reported and replaced.
+        let mut deviant = Body::new();
+        for index in 0..clean.topo().len_vertices() {
+            deviant.add_vertex(clean.point(VertexId(index as u32)).unwrap());
+        }
+        for index in 0..clean.topo().len_edges() {
+            let edge = EdgeId(index as u32);
+            let geometry = clean.edge(edge).unwrap();
+            deviant
+                .add_edge(
+                    clean.topo().edge_start(edge).unwrap(),
+                    clean.topo().edge_end(edge).unwrap(),
+                    geometry.curve.clone(),
+                    geometry.range,
+                    geometry.tolerance,
+                )
+                .unwrap();
+        }
+        let face = FaceId(0);
+        let loops = clean.topo().face_loops(face).unwrap().to_vec();
+        let face_geometry = clean.face(face).unwrap();
+        let new_face = deviant.add_face(
+            loops,
+            face_geometry.surface.clone(),
+            face_geometry.sense,
+            face_geometry.tolerance,
+        );
+        let bogus = ocad_geom::Line2::try_new(
+            nalgebra::Point2::new(0.0, 5.0),
+            nalgebra::Vector2::new(1.0, 0.0),
+        )
+        .unwrap();
+        deviant
+            .add_face_pcurve(
+                new_face,
+                ocad_brep::Pcurve {
+                    edge: EdgeId(0),
+                    curve: Curve2::Line(bogus),
+                    range: deviant.edge(EdgeId(0)).unwrap().range,
+                    sense: None,
+                },
+            )
+            .unwrap();
+        let _ = new_face;
+        for index in 0..clean.topo().len_shells() {
+            let shell = ShellId(index as u32);
+            let faces = clean.topo().shell_faces(shell).unwrap().to_vec();
+            deviant.add_shell(faces, clean.shell_tolerance(shell).unwrap_or(0.0));
+        }
+        let reported = analyze(&deviant, &options);
+        assert!(
+            reported.defects.iter().any(|defect| matches!(
+                defect,
+                Defect::PcurveDeviation {
+                    face: FaceId(0),
+                    edge: EdgeId(0),
+                    ..
+                }
+            )),
+            "{:?}",
+            reported.defects
+        );
+        let repair = rebuild_pcurves(&deviant, &options).unwrap();
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::PcurvesRebuilt {
+                rebuilt: 4,
+                dropped: 1,
+                ..
+            }
+        )));
+        assert_eq!(repair.body.face(FaceId(0)).unwrap().pcurves.len(), 4);
+        let residual = analyze(&repair.body, &options);
+        assert!(
+            !residual
+                .defects
+                .iter()
+                .any(|defect| matches!(defect, Defect::PcurveDeviation { .. })),
+            "{:?}",
+            residual.defects
+        );
+    }
+
+    #[test]
+    fn pcurve_rebuild_unwraps_a_closed_latitude_across_the_cylinder_seam() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let seam = body.add_vertex(Point3::new(2.0, 0.0, 0.0));
+        let circle = ocad_geom::Circle3::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            2.0,
+        )
+        .unwrap();
+        let edge = body
+            .add_edge(
+                seam,
+                seam,
+                Curve3::Circle(circle),
+                (0.0, std::f64::consts::TAU),
+                t.linear,
+            )
+            .unwrap();
+        let cylinder = ocad_geom::Cylinder::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            2.0,
+        )
+        .unwrap();
+        let face = body.add_face(
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge,
+                    sense: Sense::Forward,
+                }],
+            }],
+            Surface::Cylinder(cylinder),
+            true,
+            t.linear,
+        );
+        body.add_shell(
+            vec![FaceUse {
+                face,
+                sense: Sense::Forward,
+            }],
+            t.linear,
+        );
+        let repair = rebuild_pcurves(&body, &options).unwrap();
+        let pcurve = repair
+            .body
+            .face_pcurve(face, edge)
+            .expect("closed latitude pcurve missing");
+        let tau = std::f64::consts::TAU;
+        let start = pcurve.curve.point(0.0);
+        let mid = pcurve.curve.point(std::f64::consts::PI);
+        let end = pcurve.curve.point(tau);
+        assert!((start.x - 0.0).abs() < 1e-6, "{start:?}");
+        assert!((start.y).abs() < 1e-9, "{start:?}");
+        assert!((mid.x - std::f64::consts::PI).abs() < 1e-6, "{mid:?}");
+        assert!((end.x - tau).abs() < 1e-6, "{end:?}");
+    }
+
+    #[test]
+    fn gap_closing_moves_vertices_within_the_tolerance_budget() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let jitter = Vector3::new(0.0, 0.0, 5.0e-4);
+        let jittered = quad_sheet(unit_square(), Vector3::zeros(), Some((1, jitter)));
+        assert!(
+            analyze(&jittered, &options)
+                .defects
+                .iter()
+                .any(|defect| matches!(defect, Defect::EdgeGap { .. }))
+        );
+        let repair = close_gaps(&jittered, &options).unwrap();
+        let moved = repair.body.point(VertexId(1)).unwrap();
+        assert!(
+            (moved - Point3::new(1.0, 0.0, 0.0)).norm() < 1e-12,
+            "moved vertex {moved:?}"
+        );
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::GapsClosed {
+                moved_vertices: 1,
+                ..
+            }
+        )));
+        assert!(
+            !analyze(&repair.body, &options)
+                .defects
+                .iter()
+                .any(|defect| matches!(defect, Defect::EdgeGap { .. }))
+        );
+
+        // A gap larger than the budget is left untouched for tolerance
+        // repair instead of dragging the vertex.
+        let far = quad_sheet(
+            unit_square(),
+            Vector3::zeros(),
+            Some((1, Vector3::new(0.0, 0.0, 5.0))),
+        );
+        let repair = close_gaps(&far, &options).unwrap();
+        assert!(repair.report.actions.is_empty());
+        assert_eq!(
+            repair.body.point(VertexId(1)).unwrap(),
+            Point3::new(1.0, 0.0, 5.0)
+        );
+    }
+
+    #[test]
+    fn pcurve_rebuild_projects_spline_and_offset_carriers() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let t = Tolerances::spike();
+        let shift = 2.0e-3;
+        let spline_at = |z: f64| {
+            let controls = vec![
+                nalgebra::Vector4::new(0.0, 0.0, z, 1.0),
+                nalgebra::Vector4::new(1.0, 0.0, z, 1.0),
+                nalgebra::Vector4::new(0.0, 1.0, z, 1.0),
+                nalgebra::Vector4::new(1.0, 1.0, z, 1.0),
+            ];
+            ocad_geom::BSplineSurface::try_new(
+                1,
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+                controls,
+            )
+            .unwrap()
+        };
+        let surfaces = [
+            ("spline", Surface::Spline(spline_at(shift))),
+            (
+                "offset",
+                Surface::Offset(Box::new(ocad_brep::OffsetSurface {
+                    basis: Surface::Spline(spline_at(0.0)),
+                    distance: shift,
+                })),
+            ),
+        ];
+        let corners = [
+            Point3::new(0.0, 0.0, shift),
+            Point3::new(1.0, 0.0, shift),
+            Point3::new(1.0, 1.0, shift),
+            Point3::new(0.0, 1.0, shift),
+        ];
+        for (name, surface) in surfaces {
+            let mut body = Body::new();
+            let mut vertices = Vec::with_capacity(4);
+            for &corner in &corners {
+                vertices.push(body.add_vertex(corner));
+            }
+            let mut uses = Vec::with_capacity(4);
+            for index in 0..4 {
+                let from = corners[index];
+                let to = corners[(index + 1) % 4];
+                let delta = to - from;
+                let length = delta.norm();
+                let line = Line3::try_new(from, delta / length).unwrap();
+                let edge = body
+                    .add_edge(
+                        vertices[index],
+                        vertices[(index + 1) % 4],
+                        Curve3::Line(line),
+                        (0.0, length),
+                        t.linear,
+                    )
+                    .unwrap();
+                uses.push(EdgeUse {
+                    edge,
+                    sense: Sense::Forward,
+                });
+            }
+            let face = body.add_face(vec![Loop { uses }], surface.clone(), true, t.linear);
+            body.add_shell(
+                vec![FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                }],
+                t.linear,
+            );
+            let repair = rebuild_pcurves(&body, &options).unwrap();
+            assert_eq!(
+                repair.body.face(face).unwrap().pcurves.len(),
+                4,
+                "{name}: pcurves"
+            );
+            let residual = analyze(&repair.body, &options);
+            assert!(
+                !residual
+                    .defects
+                    .iter()
+                    .any(|defect| matches!(defect, Defect::PcurveDeviation { .. })),
+                "{name}: {:?}",
+                residual.defects
+            );
+            for edge_index in 0..4 {
+                let edge = EdgeId(edge_index);
+                let geometry = repair.body.edge(edge).unwrap();
+                let pcurve = repair.body.face_pcurve(face, edge).unwrap();
+                for fraction in [0.0, 0.5, 1.0] {
+                    let parameter =
+                        geometry.range.0 + (geometry.range.1 - geometry.range.0) * fraction;
+                    let uv = pcurve.curve.point(parameter);
+                    let on_surface = surface_point_near(&surface, uv.x, uv.y).unwrap();
+                    let on_edge = geometry.curve.point(parameter).unwrap();
+                    assert!(
+                        (on_surface - on_edge).norm() < 1e-6,
+                        "{name}: drift at {fraction}: {on_surface:?} vs {on_edge:?}"
+                    );
+                }
+            }
+        }
     }
 }
