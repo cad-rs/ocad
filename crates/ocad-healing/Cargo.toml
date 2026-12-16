@@ -6,5 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 description = "Healing: defect analysis and repair."
 
+[dependencies]
+nalgebra.workspace = true
+ocad-brep = { path = "../ocad-brep" }
+ocad-math = { path = "../ocad-math" }
+ocad-topo = { path = "../ocad-topo" }
+ocad-topoalgo = { path = "../ocad-topoalgo" }
+thiserror.workspace = true
+
+[dev-dependencies]
+ocad-geom = { path = "../ocad-geom" }
+
 [lints]
 workspace = true
