@@ -4707,3 +4707,52 @@ Extrusion 的周期轴、spline 环边平面的域分类缺口、样条域端求
 4. 本片记录的分歧后续: springrep piece_roots 驻点切分与 brepkit
    区间剪枝 (密集交点轮廓)、popkern 跨面 t 去重 (共享边双计)、
    投票制与最近面兜底 (诚实 Undecidable 上抛维持)。
+
+## 64. bug29994 专片: 行走闭环的各向异性缩放点积与可达门 (2026-12-16, intss 延续片 I31)
+
+**本片定位**: §59.2 的修复方向 (a)+(b) 一并落定——案从 count 2 / 折返
+重走 0.991 一步到 **count 1 ∧ length 0.7054**(与参考真值逐位吻合),
+pin 与白盒证据存 temp/bug29994_pin_i31.log。改动仅一处: march_imp_param
+闭环检测的 straddle 臂补上参考 TestArretPassage 的两个门。
+全扫 **90 passed, 29 failed, 92 skipped**,失败集合与 B1 逐案 diff =
+仅移出 bug29994 (temp/intss_sweep_sliceC1.log 新基线)。
+
+### 64.1 参考溯源 (规则 6)
+
+- IntWalk_IWalking::TestArretPassage
+  (TKGeomAlgo/IntWalk/IntWalk_IWalking.gxx:593-700, OPEN 线的停步/
+  标记): straddle 臂 = `(Du*Dup) + (Dv*Dvp*tolu/tolv) <= 0` **带
+  DD1/DD2 <= DDD 可达门** (:655-681,DDD = 本步 uv 弦长平方;缩放点积
+  把 v 位移按 tolu/tolv 加权——参数分辨率尺度的度量);近臂 =
+  |Du|<10·tolu ∧ |Dv|<10·tolv (:644-653);wd2 (pending 种子) 被穿越
+  即标记已处理 (不再自生线),wd1 (已处理种子) 被到达即 Arrive 停步。
+- 本仓既有闭环检测 (§51 引入的 rel 连续位移形式) 只搬了符号翻转臂,
+  缩放点积与可达门缺位。
+
+### 64.2 白盒实证 (OCAD_WALK_DEBUG 临时迹, 已撤)
+
+- **尖点跨越本来是对的**: 线1 backward 在尖点 u≈0.9575 处 step 塌到
+  8.9e-8 但 v 分量仍远大于 v 分辨率 (3.3e-12) → 步塌停步不触发
+  (要求双分量同时低于分辨率), 行走以 v 爬行绕过尖点 onto 上边
+  ——§59.2 缺口 1 的"切触尖点一次跨越"**无需新机制**。
+- **折返的真因 = 闭环误触发**: 上边下行经过种子 u 坐标附近时
+  (另一条腿, v 距 2.8e-4), rel 的 u 分量符号翻转 → 纯点积判为
+  自种子穿越 → closed → 折返重走 0.286。参考的两个门在此几何下:
+  缩放点积 = −2.5e-7 + 880·9e-8 > 0 (拒绝); 可达门 DD1 = 2.3e-6 >
+  DDD = 1e-6 (拒绝)。
+- 修后: 线1 = 0.1678 (junction0 硬停) + 0.5376 (尖点跨越 → 上边 →
+  junction1 u=0 边界硬停) = **0.7054**; line_hit 消化全部其余种子
+  (含 junction1 的 0.0064 种子), count 1, checknbshapes 1 edge /
+  2 vertex 全对。
+
+### 64.3 落地与验证
+
+- march_imp_param 闭环 straddle 臂: `du_prev*du_cur +
+  dv_prev*dv_cur*(tolu/tolv).clamp(1e-12,1e12) < 0 && dd1 <= duv &&
+  dd2 <= duv`(近臂维持 1× 分辨率不动,较参考的 10× 更紧,零回归)。
+- 验证: bug29994 单案全绿 (count 1, 0.7054±1e-3 内); 全扫 90/29
+  集合对比仅移出本案; 哨兵 bug271/bug567_2/bug32701 绿; bool 4/8
+  逐案一致 (temp/bool_mine_t2.txt); geomalgo 84 / topoalgo 39 /
+  modeling 25 / brep 5 / draw 137 全绿; fmt+clippy 过。
+- §59.2 缺口 3 (interpolate_curve_chord 样条过冲 F=-0.03) 独立待修,
+  不阻塞判绿 (案只 gate count+length)。

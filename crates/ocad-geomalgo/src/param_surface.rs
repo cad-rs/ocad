@@ -846,6 +846,17 @@ pub fn march_imp_param(
                 // modular fold would fake at the half period. The old 3D
                 // proximity test (dist < 2 fleche after 8 points) mis-fired
                 // on every slow walk.
+                //
+                // The straddle arm carries the reference's reach gates
+                // (TestArretPassage's DD1/DD2 <= DDD) and its
+                // anisotropy-scaled dot (Dv*Dvp scaled by tolu/tolv): the
+                // seed must lie within this step's own span AND count as
+                // crossed at the parameters' own resolution scales. A
+                // plain dot fakes a closure on a hairpin's second leg —
+                // its u runs back under the walk's cumulative
+                // displacement while a whole leg-width away in v, which
+                // the scaled dot weighs at the v resolution and rejects
+                // (bug29994's 0.286 of retrace).
                 if sink.len() > 8 {
                     let rel_cur = [rel[0] + du, rel[1] + dv];
                     // The seed's lattice copies (periodic axes wrap by the
@@ -864,7 +875,12 @@ pub fn march_imp_param(
                     let (du_prev, dv_prev) = (rel[0] - k0 * p0, rel[1] - k1 * p1);
                     let (du_cur, dv_cur) = (rel_cur[0] - k0 * p0, rel_cur[1] - k1 * p1);
                     let (tolu, tolv) = resolutions(&uv);
-                    if du_prev * du_cur + dv_prev * dv_cur < 0.0
+                    let dd1 = du_cur * du_cur + dv_cur * dv_cur;
+                    let dd2 = du_prev * du_prev + dv_prev * dv_prev;
+                    let scale = (tolu / tolv).clamp(1.0e-12, 1.0e12);
+                    if (du_prev * du_cur + dv_prev * dv_cur * scale < 0.0
+                        && dd1 <= duv
+                        && dd2 <= duv)
                         || (du_cur.abs() < tolu && dv_cur.abs() < tolv)
                     {
                         closed = true;
