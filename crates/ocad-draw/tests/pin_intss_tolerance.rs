@@ -18,8 +18,7 @@ struct Row {
     /// bopcurves calls (reference 8.0.1 and 8.0.2 replay identically).
     band: f64,
     /// Reference result curve count; `None` for rows with a recorded
-    /// residual count divergence (docs/tech-selection.md §69/§71; currently
-    /// bug26509_1 and bug26509_6).
+    /// residual count divergence (docs/tech-selection.md §69/§71/§72).
     reference_count: Option<usize>,
 }
 
@@ -46,7 +45,7 @@ const ROWS: [Row; 27] = [
         case: "bug26509_1",
         vars: &["Toler"],
         band: 3.6450895771934056e-7,
-        reference_count: None,
+        reference_count: Some(3),
     },
     Row {
         case: "bug26509_2",
@@ -76,7 +75,7 @@ const ROWS: [Row; 27] = [
         case: "bug26509_6",
         vars: &["Toler"],
         band: 3.645041811522317e-7,
-        reference_count: None,
+        reference_count: Some(1),
     },
     Row {
         case: "bug26684_1",

@@ -140,6 +140,7 @@ pub fn bsection(session: &mut Session, args: &[String]) -> Result<String, String
         crate::session::CarrierSurface {
             surface: geometry.surface.clone(),
             window: Some(crate::boptest::face_uv_window(body)),
+            face_window: true,
         }
     };
     let carrier1 = face_surface(&a_s1);

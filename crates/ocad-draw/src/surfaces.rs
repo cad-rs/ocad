@@ -40,6 +40,7 @@ pub fn revsurf(session: &mut Session, args: &[String]) -> Result<String, String>
         CarrierSurface {
             surface: Surface::Revolution(axis),
             window: None,
+            face_window: false,
         },
     );
     Ok(String::new())
@@ -300,6 +301,7 @@ pub fn plane(session: &mut Session, args: &[String]) -> Result<String, String> {
         CarrierSurface {
             surface: Surface::Plane(built),
             window: None,
+            face_window: false,
         },
     );
     Ok(String::new())
@@ -331,6 +333,7 @@ pub fn occ20766_plane(session: &mut Session, args: &[String]) -> Result<String, 
         CarrierSurface {
             surface: Surface::Plane(plane),
             window: None,
+            face_window: false,
         },
     );
     Ok(String::new())
@@ -460,6 +463,7 @@ fn anasurface(session: &mut Session, args: &[String], kind: AnaKind) -> Result<S
         CarrierSurface {
             surface,
             window: None,
+            face_window: false,
         },
     );
     Ok(String::new())
@@ -512,6 +516,7 @@ fn incdegree(session: &mut Session, args: &[String], dir: DegreeDir) -> Result<S
         CarrierSurface {
             surface: Surface::Spline(s),
             window: carrier.window,
+            face_window: carrier.face_window,
         },
     );
     Ok(String::new())
@@ -556,6 +561,7 @@ pub fn movep(session: &mut Session, args: &[String]) -> Result<String, String> {
         CarrierSurface {
             surface: Surface::Spline(s),
             window: carrier.window,
+            face_window: carrier.face_window,
         },
     );
     Ok(String::new())

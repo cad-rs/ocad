@@ -268,6 +268,7 @@ pub fn mksurface(session: &mut Session, args: &[String]) -> Result<String, Strin
         CarrierSurface {
             surface: geometry.surface,
             window: None,
+            face_window: false,
         },
     );
     Ok(String::new())
@@ -376,6 +377,7 @@ fn trim_surface(
         CarrierSurface {
             surface: carrier.surface,
             window: Some(window),
+            face_window: false,
         },
     );
     Ok(String::new())
@@ -534,6 +536,7 @@ pub fn extsurf(session: &mut Session, args: &[String]) -> Result<String, String>
         CarrierSurface {
             surface: Surface::Extrusion(extrusion),
             window: None,
+            face_window: false,
         },
     );
     Ok(String::new())

@@ -8,6 +8,7 @@
 >
 > 依赖的版本和许可是 2026-12-11 按 crates.io 登记信息核对的快照; 用时再查当日值.
 >
+> **0.40 变更**: ocad-tess 收口片: 共享内弦修复 / 高容差边采样去重 / 轮廓鞍点 / 流式分块 (2026-12-16): 四片均先查多家开源实现再落地 (规则 6)。**(a) 共享内弦非流形修复 (`crates/ocad-tess/src/face.rs`, `prepared.rs`)**: 出处 springrep `src/mesh/mod.rs:1050-1076` (`unfold`: 同三点、方向相反的折叠三角对剔除) 与 `:1078-1117` (`split_shared_chords`: 跨面同一对边界点的内部边使用数 >2 时在面内插中点重切) + `src/mesh/face.rs:701-714` (`split_chord`: 周期面取对端最近像的中点), cadrs `crates/cadrs_kernel/src/native/tess.rs:2624-2712` (`split_shared_sides`: 同一机制按面重网格)。落地: `face::unfold_folded` 在每个面收集三角后剔除镜像折叠对 (每三角形归一到最小局部点起读, 栈配对); `FaceMeshResult` 新增 `boundary_edges` (约束边局部点对), `prepared::shared_chord_splits` 统计全局 gid 边 (两端均为 base 边界点) 跨面使用 >2 的非边界弦, 用周期感知 `facing` 取最近像中点作为强制内点, `PreparedTessellation::finish`/`finish_chunks` 对受影响面各重网格一次 (`mesh_face` 增 `forced_uv` 经 `CdtBuilder::add_interior_point` 的 sliver 守卫插入)。分歧: 与两家参考同样只做一轮; 共享点身份用本仓全局 gid 而非坐标指纹; 周期中点取最近周期像。**(b) 高容差边采样去重 (`lib.rs`, `edge_sampler.rs`)**: 出处 springrep `src/mesh/mod.rs:584-632` (`drop_unresolved`: 局部容差大于线偏置的导入边, 任一面参数像与上一保留样本或终点重合 (相对 1e-12) 的中间样本剔除, 两面共用缩减后的表, 在 uncross 之后) 与 cadrs `crates/cadrs_kernel/src/native/tess.rs:261` (`gap = tol.max(1e-7).max(0.01*chord)` 的 3D 邻近样本间隔剔除, 防节点堆积/端点偏移/单精度不可辨的小卷曲产生零面积 sliver)。落地: `drop_unresolved_samples` (pcurve 或投影取各 loop use 参数像, NaN 不相等; `PreparedTessellation::prepare*` 在 uncross 后调用) 与 `edge_sampler::drop_bunched_samples` (末端/相邻 3D 距离 ≤ gap 的中间样本剔除, 端点恒保留, floor 1e-7 对齐 `uncross::RESOLVED_FLOOR`)。分歧: 利用本仓 loop use 的 pcurve 分支 (`face_pcurve_for_use`) 而非参考的 coedge_uvs。**(c) 轮廓线鞍点 (`silhouette.rs`)**: 出处 cadrs `crates/cadrs_kernel/src/native/silhouette.rs:584-692` 与 `:681-718` (`saddle`: 对 g=n·sight 做有限差分 Newton 解 ∇g=0; 四交点网格单元若鞍点 |g|<1e-8 判为轮廓真实交叉并在鞍点汇合四条网格边, 否则用鞍点 g 符号配对)。落地: `SilhouetteGrid::saddle` (12 轮 Newton, 限制在单元扩展半格, 奇异梯度返回 None), 四交点单元优先鞍点判交叉并用合成 key 记录鞍点坐标, 其余沿用原中心符号配对。**(d) T-06 流式分块 (`buffers.rs`, `prepared.rs`)**: `buffers::ChunkSink` 抽出 chunk 累积/局部顶点重映射, `chunk_mesh` 与新 `PreparedTessellation::finish_chunks(outputs, max_triangles)` 共用; `tessellate_body_chunks*` 改为 prepare → 面任务 → `finish_chunks`, 不再先构造完整 `BodyMesh` (峰值少一份三角/法向/顶点缓冲); 折线归属 (首个邻接面所在 chunk 或尾部 edge-only chunk)、面跨块范围与 `chunk_mesh` 逐位一致 (新测对流)。**(e) 验证**: `cargo test -p ocad-tess` **68 passed / 0 failed** (原 63 + 5: 折叠对单测/高容差边去重集成/共享弦切分集成/采样间隔单测/流式分块对流), 0 ignored; fmt/clippy `-D warnings`/doc 通过; `cargo test -p ocad-step --lib` 79 passed / 2 ignored; 27×4 主语料 `--no-reference` 20 个带真值件 **80/80 通过** 且与 sliceJ 逐位一致 (`temp/corpus/step/report/mesh_4tol_sliceK.tsv`; 28 行无真值 shop 件未计分, 其中 9 行三角数小幅下降——`drop_bunched_samples` 去掉堆积样本, 如 bowl_01 152969→152954/37405→37390/18443→18428/4733→4718; NIST 未复跑; 全量 `cargo xtask ci` 未跑, 并发会话脏文件在)。剩余缺口: 轮廓跨周期 seam 闭链合并、Revolution/Extrusion 解析轮廓特解、逐面内容指纹缓存/`moved_mesh` 刚性副本复用、E-08 隐藏线消除。
 > **0.39 变更**: STEP 写出首片 + 修复链首片 (2026-12-16): 两片均按先调研后落地 (规则 6), 代码 `ef44704` (STEP writer) 与 `b071dd9` (healing chain)。**(a) STEP 写出 (`crates/ocad-step/src/write.rs`)**: 参考调研 (只读机制, 5.7): solidcore `crates/solidcore-step-export/src/lib.rs:1290-1475` 的 AP 产品链/单位上下文/`ADVANCED_BREP_SHAPE_REPRESENTATION`/样式链与最短往返实数格式、同文件 `:1397-1413` 的 `STYLED_ITEM` 颜色链和 `:320-356` 的共享 `CARTESIAN_POINT` 缓存; springrep `src/step/write.rs` + `src/step/part21.rs` 的 Part 21 实数/字符串写法与零件面命名; brepkit `crates/io/src/step/writer.rs` 的 AP203 产品结构与 B-rep 写出形状。落地: `StepSchema` (Ap203/Ap214 默认/Ap242) + `StepWriteOptions` (固定时间戳保证确定性) + `StepPart` (名称/填充色) + `write_step`/`write_parts`; 输出毫米/弧度 SI 单位上下文、产品/定义/形状表示链、实体/含空腔实体/片体 `SHELL_BASED_SURFACE_MODEL`、`ORIENTED_CLOSED_SHELL` 反向壳、解析五面 + B 样条曲线/曲面 (含 rational 复杂实例) + 回转/拉伸曲面 + 线/圆/椭圆/样条/裁剪曲线、退化极边转 `VERTEX_LOOP`、实体 id 按插入序确定、最短往返实数 + 字符串转义 (`''`, `\\`, `\X2\...\X0\`); 不支持的载体 (抛物线/双曲线/偏移曲线/偏移曲面) 返回 typed `WriteError::UnsupportedGeometry` 而非近似。与参考的差异记录: 本 writer 从 `ocad-brep::Body` 直接导出 (不建中性 STEP 模型层); 首片未写 pcurves (读回时由投影补齐) 与装配 occurrence/变换结构 (F-02 装配结构留下一片); 左右手解析载体框架通过 STEP 右手系 placement 表达, 读回后参数化镜像由测试按镜像参数比对。测试: 5 个单测 (盒/圆柱/圆锥/球四类基元往返含体积、有理 B 样条片体往返、AP203/214/242 schema 与确定性、名称/颜色展示链、空/非法输入拒绝); 额外探针 (生成语料 dome/torus_ring/washer/cylinder/cone_point_vertex/cylinder_nurbs/dome_nurbs/bowl_01 与 NIST `nist_ctc_01_asme1_rd.stp`) 全部写回再读顶点/边/面/壳/实体计数与包围盒一致。**(b) 修复链首片 (`crates/ocad-healing/src/lib.rs`)**: 参考调研: springrep `src/sew.rs` 的 `Piece`/`Span`/`sew` (按容差沿共享边把面片缝成壳, 闭合即实体) 与 `src/step/heal.rs` (顶点移到约束、边按两面交线重拟合、失败退化为容差, `MAX_MOVE`/`MOVE_PER_GAP` 上限); brepkit `crates/heal/src/` 的 analysis/fix/upgrade 三层划分 (`analysis/shell.rs`、`analysis/wire.rs` 的间隙与小边检测、`fix/shell.rs`/`fix/wire.rs`、`reshape.rs` 的原子替换追踪); solidcore 的 healing/stitching 范围定位。落地 (H-01/H-02/H-03/H-08/H-10 首片): `HealingOptions` + `Defect` 结构化诊断 (自由边、非流形边、边方向未配对、边端点间隙、面边界间隙、短边、小面、重合顶点、反向实体) + `analyze`/`validate`; `sew` 对多体顶点按 `sew_tolerance` 空间哈希并查集焊接、端点同簇且采样曲线在容差内重合的边合并 (含反向参数化)、重建面/邻接壳、所有非退化边恰两次且反向的闭合壳自动 `add_solid`; `repair_tolerances` 按端点间隙/面边界到曲面距离/pcurve 与三维边偏差重算边、面、壳容差并超 `max_tolerance` 拒绝, 通过公开 `Body` API 重建 (输入不变, 保留 pcurve/window/空洞/方向); `HealingReport` 记录发现/动作/残余/最大偏差。首片边界 (明确记录): `ocad-brep::Body` 目前无独立顶点容差字段, 容差修复覆盖边/面/壳; 面边界偏差用解析/回转/拉伸/圆环投影 (样条/偏移面跳过), pcurve 一致性已测; 缝合在边参数化改变时丢弃 pcurve 并计数; 未做 H-04..H-07 小面短边/方向/剪裁/间隙拟合与 H-11..H-13 规范化/自交/去特征。测试: 4 个单测 (分析检测自由边/间隙/短边/小面, 容差修复覆盖偏差并保持拓扑、超限拒绝, 6 面缝成闭合实体体积 8 与开口 5 面残 4 自由边, 容差内小间隙缝合成实体)。**(c) 验证**: 独立 worktree (基于 `a7ac71c`, 与提交内容一致) `cargo xtask ci` 全过: rustfmt + clippy -D warnings + layers + workspace **609 测试/54 test bin** (ocad-step 79, 含新增 5; ocad-healing 4) + ocad-draw geometry 36/36。临时探针工件在 `temp/handoff/wp1.7-heal-handoff-a.md` 记录可复跑。
 > **0.38 变更**: NIST 剩余缺口第十轮: 奇异点法向的干净解——B 样条曲面求导中心化控制网 (2026-12-16): 交接 K 建议 1 落地, 修复 e2 body 2 face 378 极角残余微三角。**(a) 病根 (白盒实测)**: e2 body 2 face 378 (8×5 非有理 B 样条) 的 u=0 控制列五点重合, 整条极边坍缩为一点, v 偏导在极边数学为 0; 但旧求导公式直接对绝对控制坐标加权求和 (`dn * w*P`), 坐标 ~350 mm 量级相消后留下 ~1e-13 的舍入残差: 精确解析在 u=1.2366e-13, v=0.999999532 处真值 |dv|≈5.49e-13 (方向随 u 线性→−z), double 公式算出 ~7.10e-13 且方向错成 (−0.095,−0.212,−0.973), 相邻位点法向在角偏置 0.5 处乱跳; 上一片的 `1e-9×控制包络尺度` 阈值只在极边附近一条极窄带内拒绝, 更外面噪声法向仍驱动 refine, 留下 0.0125 档 face 380 (合并面索引; body 2 FaceId 378) 最小边 2.33e-5 mm、57 个 1 mm 内顶点、28 条 <1e-3 mm 微边。**(b) 先调研后动手 (规则 6 溯源)**: OCCT `BSplSLib.cxx:855-970` (`D1`) 走 `BSplCLib.cxx:1206+` (`Bohm`) 的差分极点构造 (相邻极点相减 / 节点距) 再 `RationalDerivative` (`BSplSLib.cxx:87-300`); springrep `src/geom/nurbs.rs:1509-1567` (`d1`) 仍是绝对齐次和, 但它用控制点判定坍缩 iso-line (`line_is_point`:1679-1712, `surface.rs:281-375` 的法向极限与 `surface.rs:443+` 的 pole 判定) 绕开求导噪声; solidcore `crates/solidcore-kernel/src/eval/collapse.rs:1-50` 明确在 iso-line 控制点上做 de Boor 坍缩分类、"never from derivatives at the point", 并用 `gamma/UNIT` 舍入界; brepkit `crates/math/src/nurbs/surface.rs:448-760` 走齐次商公式 + `normal` 交叉积近零扰动重试; Workpiece `core/src/world/topo/nurbs/surface.rs:145-160` 在极点用参数内两点外推法向; popkern `geometry/surface_helpers.rs:218-230` 对奇异法向方程做单方向退化步; cadrs/fornjot 无自研 NURBS 求导内核。七实现均未用中心化控制网, 分歧记录: 我们选择在求导算术源头消去相消误差 (数学语义不变, 正常点导数等价), 而 tess 层保留 `1e-9×尺度` 守卫作为坍缩方向/真零偏导的兜底与交叉积下限保护。**(c) 落地** (`crates/ocad-geom/src/spline.rs` + `crates/ocad-tess/src/mapping.rs`): 新增 `centered_homogeneous(c, origin) = (w*(P−origin), w)` 与 `basis_peak`; `BSplineSurface::window_origin` 在活动窗口按 u/v 基函数最大值选控点 (钳制端点必落边界控点: u=0 取 i=0, u=1 取 i=n−1), 求导在 `origin` 中心化齐次坐标下做: 每行/列 `derivative_at(..., origin)` 与 `homogeneous_centered` 点塌缩同帧, 商法则 `(A'_c − (S−origin)·W')/W`; 坍缩极边上偏导精确为 0 (有理权重逐点变化时也精确, 因为坐标差先做 `w*(P−origin)`), 近极边小数 u 下方向恢复为精确极限; 正常点偏导保持数学语义 (现有有限差分单测全过)。同时修正 `mapping.rs` `spline_scale` 的有效控制点读数: `controls` 存的是未预乘权重的位置 (`c.xyz()`), 原实现多除了一次 `c.w` (仅对非单位权重有理面有偏差, e2 权重为 1 不受影响)。单测: geom `collapsed_pole_edge_keeps_an_exact_zero_partial_and_clean_nearby_direction` (权重随 i/j 变化的坍缩列: v 偏导精确零, 1e-13 与 1e-12 处线性且方向一致); tess mapping `collapsed_pole_edge_has_no_normal_and_a_clean_nearby_limit` (极边 normal Err, 1e-5/1e-3 极限一致); 夹具 `a_bspline_sheet_with_a_collapsed_pole_edge_meshes_without_chasing_noise_normals` 保持通过。**(d) 数字**: e2 四档全绿 (0.0125 0.031327/0.034499, 0.05 0.049445/0.052297, 0.1 0.098088/0.102738, 0.5 0.490576/0.507644; 顶点 327763→327558, 三角 654370→653960); face 380 @0.0125: 三角 376→288, 近极角最小边 2.33e-5→1.95e-3 mm, <1e-3 mm 微边 28→0, <1e-2 mm 68→4, 1 mm 内顶点 57→13, 最近非极点顶点 2.45e-4→0.231 mm (不再追角); ftc_07 四档全绿 (0.0125 0.011938/0.012903, 0.05 0.046642/0.049585, 0.1 0.086163/0.097820, 0.5 0.270062/0.323467)。回归 (verify worktree @ d99018b, 提交后重建): CI gate 全过 (fmt/clippy -D/layers/**workspace 595 测试/54 test bin** (+2), tess 50 测试 (+1), ocad-draw geometry 36/36); 27×4 主语料 **108/108** (mesh_4tol_verifyW.tsv; 16 行微调: freeform_panel 三角 109192→109096 / 31094→30920 / 17262→17118 / 5332→5386, dome_nurbs / torus_ring_nurbs / sled_base 三角与距离小幅变化, 最紧 s2m 0.012962 sled_base@0.0125 阈 0.05); NIST 逐文件全量 **132 行 = pass 128 / fail 0 / no_brep 4** (mesh_nist_4tol_verifyW.tsv; 46 行三角数/距离微调, 状态逐行不变; 最紧 0.0125 档 s2m 0.0345 e2 / 阈 0.05, 0.05 档 s2m 0.0594 ctc_02_ap203)。**教训**: 解析导数的舍入噪声足以在坍缩奇点附近伪造方向, 阈值守卫只能拦截不能修正; 求导必须在能消去相消的坐标帧里做 (中心化控制网), 守卫留作真零判定。
 > **0.37 变更**: NIST 剩余缺口第九轮: 参考网格口径修正 + 退化三角形/奇异法向守卫 (2026-12-16): 交接 K 剩余 fail 清零, ftc_07 补评; 一修在评分器参考生成, 一修在细分引擎。**(a) rc 两行粗档的真实病灶是参考网格超差而非采样密度** (交接 K 建议 3 的 "浅锥弦差采样" 归因被白盒证伪): 逐样本核对 (节点 uv→曲面精确距离 sdev=0, 参考网格解剖) 暴露参考工具两处默认行为——(1) 面内细分偏置取 `max(DeflectionInterior, 2×MaxFaceTolerance)` (OCCT `BRepMesh_Deflection.cxx:126-156`, `std::max(2. * MaxFaceTolerance, ...)`:149), rc 两张 lip 3 次 B 样条面 (容差 0.0924) 因此实际按 ~0.185 mm 磨出, 参考三角的质心/边中点离精确曲面 0.10–0.12, 而我们的网格节点精确贴在曲面 (sdev=0) → 双向 m2s/s2m 0.22/0.16 超阈, 且 0.0125 档更密反而更差 (更多样点撞上参考粗三角); (2) 解析面默认不做表面偏置控制 (`BRepMesh_MeshAlgoFactory.cxx:60-115` (`GetAlgo`): Plane/Cylinder/Cone/Sphere/Torus 在 `EnableControlSurfaceDeflectionAllSurfaces=false` 时只走 NodeInsertion/Base), 而 `BRepMesh_CylinderRangeSplitter.cxx:37-76` (`GenerateSurfaceNodes`) 的 v 向内部点计数被注释掉 (`nbV` 恒 0: 57-66, → 内部点循环不执行) → rc 的 R=6 圆柱 fillet 参考网格无内部点, 只剩边界顶点 (离圆柱 0.037, 来自边曲线容差) 之间 320 mm 长 0.14 mm 宽的条带三角, 0.0125 档 s2m 0.0502 压线超阈 0.05。修法 = 参考调用加参考工具自带的严格开关 (`incmesh ... -force_face_def 1 -surf_def_all 1`, 出处: OCCT `Draw/TKTopTest/MeshTest/MeshTest.cxx:109-126` 选项解析与 1743-1751 选项 help (`incrementalmesh`): `-force_face_def` 禁面容差参与面偏置, `-surf_def_all` 全曲面类型开表面偏置控制; `xtask/src/step_ref_mesh.rs`) 并给缓存名加 `-strict` 后缀避免旧缓存静默复用; 参考体积随之增大 (rc 参考 24 MB / 0.90M 三角 → 231 MB / 9.5M 三角; e2 97 MB / 3.9M 三角)。同片评分器工具修: fail 行归因改标 `body B face F` 并补报最坏 s2m 点坐标——此前报的是合并面索引, 文件带自由根 body 时其面排在实体前使索引偏 1 (交接 K 的 "face 334=锥面" 实为 body 0 的 FaceId 333 lip 右半面, "face 333" 为 FaceId 332 lip 左半面)。**(b) 退化三角形与奇异法向守卫** (e2@0.0125 refine 级联与 ftc_07@0.0125 sheet 磨死同一病根): e2 body 2 face 378 (8×5 非有理 B 样条) 的 u=0 控制列五点重合 → 整条极边坍缩到一点, v 偏导在极边数学为 0, 求导公式的舍入残差 (~1e-13) 被当作切向 → 极边上法向随末位比特乱跳 (同一角点两侧实测 (−0.23,−0.51,−0.83) vs (0,0,−1), 夹角 0.597 > 角偏置 0.5) → refine 在 u≈1.2e-13 的极角上永不收敛 (1M 节点/4.2M pop 打满); ftc_07 两张自由根 sheet 同形 (旧码 0.05 档 4.0M 顶点, 0.0125 档 1.5 h 未收敛). 修法按参考面内细分器的守卫形状 (`BRepMesh_DelaunayDeflectionControlMeshAlgo.hxx:206-294` `splitTriangleGeometry` → `computeTriangleGeometry`: `checkTriangleForDegenerativityAndGetLinks` 3D link² ≤ 1e-12 (:256)、`checkTriangleArea2d` 面积 ≤ 1e-9 (:276)、`computeNormal` 守卫 (:282); `checkLinkEndsForAngularDeviation` (:351-368) 法向估计失败即不施角向约束): 计分前跳过退化三角形 (3D 边长² ≤ 1e-12, 缩放参数平面面积 ≤ 1e-9), `add_interior_point` 拒绝退化目标 (sliver 判据补 longest/height > 0), `SurfaceEval` 对 B 样条在偏导 ≤ 1e-9 × 控制包络尺度 (控制点包围盒对角线 / 参数域跨度) 时判无法向. 夹具 `a_bspline_sheet_with_a_collapsed_pole_edge_meshes_without_chasing_noise_normals` (远点 apex 的坍缩极边二次片: 仅退化守卫时 263 三角含 1e-6 级微边, 两守卫齐备 141 三角最小边 0.019 mm). 数字: rc 四档全绿 (0.05 0.0499/0.0589, 0.0125 0.0148/0.0324); e2 四档全绿 (0.0125 0.0313/0.0345, 0.05 0.0494/0.0523, 0.1 0.0981/0.1027, 0.5 0.4906/0.5076); ftc_07 四档全绿 (0.0125 0.0119/0.0129, 0.05 0.0466/0.0496, 0.1 0.0862/0.0978, 0.5 0.2701/0.3235); e2@0.0125 细分 2.8 s (旧 22 s 失败), ftc_07@0.0125 0.18 s (旧 1.5 h 被杀), ftc_07@0.05 顶点 4,000,000→10,584. 回归 (verify worktree @ 0050546): tess 49 测试 (+1); 27×4 主语料 108/108 (freeform_panel 三角数 113399→109192 / 35693→31094 / 21379→17262 / 9446→5332, 0.1 档 0.0937/0.0991 略降, 余全不变; shop 件参考更新后数值不变); NIST 全量逐文件汇总 **pass 128 / fail 0 / no_brep 4 / 132 行** (mesh_nist_4tol_verifyV.tsv; 对 verifyU 131 行: 7 行 fail→pass 零 pass→fail — rc@0.0125/0.05, ctc_02_e2@0.0125, 以及 0.0125 精档残余 ctc_02_ap203 / ctc_04_e1 / ctc_05_ap203 / ctc_05_rd 四行全由严格参考复绿 (0.0597→0.0166 / 0.0647→0.0122 / 0.0677→0.0122 / 0.1637→0.0117, 证明同属参考粗化而非网格精度), ftc_07@0.0125 补评新增通过 (0.0119/0.0129); 过件最紧裕量 0.0125 档 s2m 0.0345 / 阈 0.05, ctc_04_rd 4 行按参考不完整口径照旧只判 s2m); CI gate 全过 (fmt/clippy -D/layers/workspace 593 测试/ocad-draw geometry 36/36; 附清掉上轮遗留的 `ocad-modeling/boolean.rs:3280` fmt 漂移与归因片 4 个 clippy lint). **基建注记**: 旧 `<stem>-<tol>.bin` 参考缓存全部过期 (新名 `-strict`), 参考缓存总体积增到 1.2 GB (39 个 `-strict` 文件, 含 shop 7 件); 交接 K 建议 2 (e2 refine 级联) 与建议 3 (ftc_07 sheet 密度上限) 由同一退化守卫解决, 无需面积/容差上限策略; 奇异点法向仍由退化守卫兜底, 未改 ocad-geom 求导噪声底 (该文件当时属并发 WIP).
@@ -5414,5 +5415,95 @@ geometry 232/0/0, bool 12/12, 哨兵全绿.
   通过 (含收紧后的 bug26684_1=3 / bug26684_2=2 计数断言).
 - geometry 语料 232/0/0; bool 12/12; 哨兵 bug271/bug567_2/bug32701 全绿.
 - 单测: ocad-geom 76 (75+1 segment), ocad-geomalgo 87, ocad-draw lib 138.
+- clippy ocad-geom/ocad-geomalgo/ocad-draw all-targets `-D warnings
+  -A missing_docs` 通过; 改动文件 rustfmt --edition 2024.
+
+## 72. intss 续片 I40: 拉伸面周期缝与 face-face 闭环节段对齐 (2026-12-16, intss 延续片 I40)
+
+**本片定位**: handoff-ab 首件落地: bug26509_1/_6 的参考曲线数对齐并收紧进
+pin (`pin_intss_tolerance.rs` 最后两个 None -> Some(3)/Some(1)); intss 全扫
+保持 **90 passed, 29 failed, 92 skipped** (command=5, data=87, viewer=0),
+失败集与 temp/i40/data/sweep_I40_final.log / I39a 逐案一致; geometry 232/0/0,
+bool 12/12, 哨兵全绿. 测量层 ocad-topoalgo 零改动, 语料门与 pin 未放宽.
+
+### 72.1 参考形状 (规则 6 溯源)
+
+- **OCCT 拉伸面周期**: `Geom_SurfaceOfLinearExtrusion::IsUPeriodic` 直接返回
+  basis curve 的周期性 (8.0 头文件 L160-165); 因而圆柱/圆拉伸面的 u 满周期
+  窗口 [0,2π], 参数缝是内部而非面边界. 我方原 `u_period_of`/`SurfacePort::u_period`
+  未认 `Extrusion`, `face_uv_window` 以采样 bbox 得 p2_1 窗口 [0, 6.185]
+  (2π - 2π/64), 行走把闭环切在缝上.
+- **bopcurves face-face vs intersect**: `bopcurves`
+  (`BOPTest_BOPCommands.cxx` L638) 只调 `IntTools_FaceFace::PrepareLines3D(false)`,
+  不做 `IntTools_Tools::SplitCurve`; 曲线数来自 `Perform` 的
+  `myLConstruct.NbParts()` (`IntTools_FaceFace.cxx` L930-1120 解析曲线,
+  L1229+ WLApprox; `IntPatch_LineConstructor::Perform` L1433+ 按 WLine 顶点
+  与域 `Classify` 拆段). `intersect` (`GeometryTest_CurveCommands.cxx` L1582+)
+  走 `GeomInt_IntSS` 的曲面自然域 (或 `trimu/trimv` 的 trim 域), 缝是边界.
+  参考 bug26509_1 = 3 条 (整环 1881.9207633 + 2×3.312e-6 缝微弧): 闭环
+  gap 在第一个 face (p1_2) 的 u 缝, WLine 在第一个面的域边界拆段;
+  bug26509_6 = 1 条整环: gap 在第二个 face (p2_1) 的 u 缝, 参考不拆.
+- **开源实现对照**:
+  - solidcore `crates/solidcore-ssi/src/patches/intersect.rs` `join_arcs`
+    L1651-1810: 首尾相接的 arc 合成曲线, 闭合链标 `closed` 并去掉重复首点;
+    `crates/solidcore-ssi/src/curves.rs` L13-23: 缝处拆 UV 曲线但 3D 截面
+    曲线保持整环. 我方取该 join-arcs 口径合并第二个 face 缝上的 gap.
+  - brepkit `crates/operations/src/section.rs` `gap_to_others` L27-106:
+    "a contact along the seam itself comes back as two curves, one at each
+    of its sides: the curve at the other side is the same one" — 缝两侧是
+    同一曲线的判别, 支持把微弧认作同环而非独立截面.
+  - cadrs `crates/cadrs_kernel/src/native/ssi_coincident.rs` L540-660:
+    闭合链按环上 box side 切段, 与我方按 face 域边界拆段同形.
+  - 分歧 (记录): 参考的 gap 幅值 ~3e-6, 我方行走 gap ~1e-3; 参考第二个 face
+  缝上并入整环, 我方同口径; 第一个 face 缝上的 gap 按参考拆成两段微弧
+  (由 `BridgeRequest::seam_on_first` 按 gap 所在 carrier 区分).
+
+### 72.2 落地
+
+- **crates/ocad-draw/src/intersect.rs**:
+  - `curve_period(&Curve3)` (Circle/Ellipse/Trimmed/Offset 取 2π), `u_period_of`
+    与 `SurfacePort::u_period` 认 `Surface::Extrusion` 的周期 basis; Spline 在
+    行走口保持 bounded (§69.2 不变). `face_uv_window` 的 p2_1 u 窗口因而由
+    [0, 6.185] 规范为 [0, 2π].
+  - `swept_port` 改为吃 `&CarrierSurface`, `SurfacePort` 增 `face_window` 并实现
+    `ParamSurface::is_face_window`.
+- **crates/ocad-draw/src/session.rs**: `CarrierSurface` 增 `face_window: bool`
+  (face-face 的 face UV 域 vs surface trim). `boptest.rs`/`booleans.rs` 的
+  `face_surface` 置 true; `shapes.rs` (`mksurface`/trimu/trimv/`extsurf`)、
+  `restore.rs`、`convert.rs`、`surfaces.rs`、`extrema/tests.rs`、
+  `pin_intss_truth.rs` 与单测构造置 false; `surfaces.rs` 的 spline 转换传播
+  `carrier.face_window`.
+- **crates/ocad-geomalgo/src/param_surface.rs**:
+  - `march_param_pair_impl` 记录 `head_seam/tail_seam` (到达的 border 轴满周期
+    且周期) 与 `head_seam_first/tail_seam_first` (carrier a/b).
+  - `closed_at_border` 条件加 `!(head_seam && tail_seam && a.is_face_window()
+    && b.is_face_window())`: face-face 满周期缝上的闭环不再拆.
+  - `BridgeRequest` 增 `seam_on_first`; bridge loop 对 face-face 微 gap:
+    第一个 carrier 的缝 -> 中点拆成 2 微弧 (参考 _1 的 3 条); 第二个 carrier
+    的缝 -> 反向接回环线成整环 (参考 _6 的 1 条); 非 face-face 的 bridge
+    保持原推送 (bug23176 等 4 边不变).
+  - 效果: bug26509_1 = 3 条 (整环 1881.9198 + 0.000876 + 0.000052), 容差
+    2.5955e-9; bug26509_6 = 1 条 (整环 1881.9197), 容差 4.7712e-8; 均在参考
+    噪声带 3.645e-7 内.
+- **pin**: `pin_intss_tolerance.rs` bug26509_1 reference_count None -> Some(3),
+  bug26509_6 None -> Some(1); 27 行全部有参考计数断言.
+
+### 72.3 余量
+
+- polyline_to_spline / 参考 GeomInt_WLApprox 近似保真 (bug29807_i2005 c_2
+  length 2.862951 vs 参考 2.862665) 留次件, 会改大量截线输出, 需单独全扫 +
+  pin + 27 容差案.
+- 镜像 2 案 (bug29972_3/bug567_1) 维持 §58/§59 不追; bug29994 过冲不动;
+  27 容差红案仍是 checkreal 噪声红; 语料门/pin 未放宽; 测量层 ocad-topoalgo
+  零改动.
+
+### 72.4 验证
+
+- intss 全扫 **90/29/92** (command=5, data=87, viewer=0), 失败集与 I39a 逐案
+  一致 (temp/i40/data/sweep_I40_final.log).
+- pin_intss_tolerance 通过 (bug26509_1=3, bug26509_6=1); pin_26509_chain /
+  pin_intss_truth 通过.
+- geometry 语料 232/0/0; bool 12/12; 哨兵 bug271/bug567_2/bug32701 全绿.
+- 单测: ocad-geom 76, ocad-geomalgo 87, ocad-draw lib 138.
 - clippy ocad-geom/ocad-geomalgo/ocad-draw all-targets `-D warnings
   -A missing_docs` 通过; 改动文件 rustfmt --edition 2024.

@@ -55,7 +55,14 @@ pub fn restore(session: &mut Session, args: &[String]) -> Result<String, String>
         "DrawTrSurf_Surface" | "DrawTrSurf_BSplineSurface" => {
             let (surface, window) = crate::brep_reader::read_carrier_surface(&text)
                 .map_err(|e| format!("Error: cannot read from the file '{file}' ({e})"))?;
-            session.set_surface(name, CarrierSurface { surface, window });
+            session.set_surface(
+                name,
+                CarrierSurface {
+                    surface,
+                    window,
+                    face_window: false,
+                },
+            );
         }
         // The shape container: a full topology body (the reference's
         // DBRep_DrawableShape fallback).

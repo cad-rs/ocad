@@ -27,6 +27,8 @@ struct SurfacePort<'a> {
     win: ((f64, f64), (f64, f64)),
     /// Whether the caller handed a trim window in (a face boundary).
     caller_window: bool,
+    /// Whether the window is a face's UV domain (the face-face path).
+    face_window: bool,
 }
 
 impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
@@ -40,6 +42,10 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
 
     fn has_caller_window(&self) -> bool {
         self.caller_window
+    }
+
+    fn is_face_window(&self) -> bool {
+        self.face_window
     }
 
     fn is_singular(&self, u: f64, v: f64) -> bool {
@@ -72,6 +78,9 @@ impl<'a> ocad_geomalgo::ParamSurface for SurfacePort<'a> {
             | ocad_brep::Surface::Cone(_)
             | ocad_brep::Surface::Cylinder(_)
             | ocad_brep::Surface::Torus(_) => Some(std::f64::consts::TAU),
+            // A prism of a periodic basis curve wraps in u; the spline
+            // surface stays bounded here (docs/tech-selection.md §69.2).
+            ocad_brep::Surface::Extrusion(e) => curve_period(&e.basis),
             _ => None,
         }
     }
@@ -308,10 +317,9 @@ pub(crate) fn surface_derivatives(
 
 /// The port view of one carrier: `None` for kinds the parametric tier
 /// does not carry (offset surfaces and other future variants).
-fn swept_port(
-    surface: &ocad_brep::Surface,
-    trim: Option<(f64, f64, f64, f64)>,
-) -> Option<SurfacePort<'_>> {
+fn swept_port(carrier: &CarrierSurface) -> Option<SurfacePort<'_>> {
+    let surface = &carrier.surface;
+    let trim = carrier.window;
     let caller_window = trim.is_some();
     // The natural window per carried kind.
     let natural: ((f64, f64), (f64, f64)) = match surface {
@@ -362,6 +370,7 @@ fn swept_port(
         surface,
         win,
         caller_window,
+        face_window: carrier.face_window,
     })
 }
 
@@ -396,10 +405,7 @@ pub fn pair_result_with_start(
                 Err(ocad_geomalgo::IntersectError::InfiniteSectionCurve) => {
                     Err("No intersections found!\n".to_string())
                 }
-                Err(e) => match (
-                    swept_port(&a.surface, a.window),
-                    swept_port(&b.surface, b.window),
-                ) {
+                Err(e) => match (swept_port(a), swept_port(b)) {
                     (Some(pa), Some(pb)) => match start {
                         Some(seed) => {
                             ocad_geomalgo::march_param_pair_from(&pa, &pb, &tolerances, seed)
@@ -412,22 +418,19 @@ pub fn pair_result_with_start(
                 },
             }
         }
-        (Some(x), None) => match swept_port(&b.surface, b.window) {
+        (Some(x), None) => match swept_port(b) {
             Some(port) => {
                 ocad_geomalgo::march_imp_param(&x, &port, &tolerances).map_err(|e| e.to_string())
             }
             None => Err("no intersection engine for this pair".to_string()),
         },
-        (None, Some(y)) => match swept_port(&a.surface, a.window) {
+        (None, Some(y)) => match swept_port(a) {
             Some(port) => {
                 ocad_geomalgo::march_imp_param(&y, &port, &tolerances).map_err(|e| e.to_string())
             }
             None => Err("no intersection engine for this pair".to_string()),
         },
-        (None, None) => match (
-            swept_port(&a.surface, a.window),
-            swept_port(&b.surface, b.window),
-        ) {
+        (None, None) => match (swept_port(a), swept_port(b)) {
             (Some(pa), Some(pb)) => match start {
                 Some(seed) => ocad_geomalgo::march_param_pair_from(&pa, &pb, &tolerances, seed)
                     .map_err(|e| e.to_string()),
@@ -811,7 +814,19 @@ pub(crate) fn u_period_of(surface: &Surface) -> Option<f64> {
         | Surface::Sphere(_)
         | Surface::Torus(_)
         | Surface::Revolution(_) => Some(std::f64::consts::TAU),
+        Surface::Extrusion(e) => curve_period(&e.basis),
         Surface::Spline(s) => s.u_period(),
+        _ => None,
+    }
+}
+
+/// The period of a carrier curve: the conics wrap, the open kinds do not.
+fn curve_period(curve: &ocad_brep::Curve3) -> Option<f64> {
+    use std::f64::consts::TAU;
+    match curve {
+        ocad_brep::Curve3::Circle(_) | ocad_brep::Curve3::Ellipse(_) => Some(TAU),
+        ocad_brep::Curve3::Trimmed(t) => curve_period(&t.basis),
+        ocad_brep::Curve3::Offset(o) => curve_period(&o.basis),
         _ => None,
     }
 }
@@ -1742,6 +1757,7 @@ mod tests {
                     .unwrap(),
                 ),
                 window: None,
+                face_window: false,
             },
         );
         s.set_surface(
@@ -1758,6 +1774,7 @@ mod tests {
                     .unwrap(),
                 ),
                 window: None,
+                face_window: false,
             },
         );
         let out = intersect(&mut s, &["r".into(), "c1".into(), "c2".into()]).unwrap();
@@ -1793,6 +1810,7 @@ mod tests {
                     .unwrap(),
                 ),
                 window: None,
+                face_window: false,
             },
         );
         s.set_surface(
@@ -1809,6 +1827,7 @@ mod tests {
                     .unwrap(),
                 ),
                 window: None,
+                face_window: false,
             },
         );
         // The reference contract: the empty pair is silent - the command
@@ -1835,6 +1854,7 @@ mod tests {
                     .unwrap(),
                 ),
                 window: None,
+                face_window: false,
             },
         );
         let axis = nalgebra::Vector3::new(0.0, 0.0, 1.0);
@@ -1856,6 +1876,7 @@ mod tests {
                     .unwrap(),
                 ),
                 window: None,
+                face_window: false,
             },
         );
         let out = intersect(&mut s, &["r".into(), "pl".into(), "c".into()]).unwrap();
@@ -1879,6 +1900,7 @@ mod tests {
         Cs {
             surface: Surface::Cylinder(Cylinder::try_new(origin, axis, x, y, 10.0).unwrap()),
             window: Some(window),
+            face_window: false,
         }
     }
 
@@ -1952,6 +1974,7 @@ mod tests {
         let b = Cs {
             surface: Surface::Cone(Cone::try_new(apex, axis, x, y, semi).unwrap()),
             window: Some((0.0, std::f64::consts::TAU, 0.0, 10.5)),
+            face_window: false,
         };
         let tolerances = Tolerances::spike();
         let Ok(ocad_geomalgo::SurfacePairResult::Curves(curves)) =
@@ -2017,6 +2040,7 @@ mod tests {
         let b = Cs {
             surface: Surface::Cone(Cone::try_new(apex, axis, x, y, semi).unwrap()),
             window: Some((0.0, std::f64::consts::TAU, 0.0, 10.5)),
+            face_window: false,
         };
         let tolerances = Tolerances::spike();
         let Ok(ocad_geomalgo::SurfacePairResult::Curves(curves)) =
@@ -2059,6 +2083,7 @@ mod tests {
                     .unwrap(),
                 ),
                 window: None,
+                face_window: false,
             },
         );
         let a = cyl_carrier(

@@ -45,6 +45,7 @@ pub fn convert(session: &mut Session, args: &[String]) -> Result<String, String>
             crate::session::CarrierSurface {
                 surface: ocad_brep::Surface::Spline(converted),
                 window: None,
+                face_window: false,
             },
         );
         return Ok(String::new());

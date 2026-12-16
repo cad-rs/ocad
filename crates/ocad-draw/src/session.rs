@@ -116,6 +116,11 @@ pub enum Var {
 pub struct CarrierSurface {
     pub surface: Surface,
     pub window: Option<(f64, f64, f64, f64)>,
+    /// Whether the window is a face's UV domain (the `bopcurves` /
+    /// `bsection` face-face path) rather than a surface trim. A face
+    /// domain's full-period seam is interior; a surface trim's is a
+    /// boundary (docs/tech-selection.md §72).
+    pub face_window: bool,
 }
 
 impl CarrierSurface {

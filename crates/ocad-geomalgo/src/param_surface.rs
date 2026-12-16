@@ -83,6 +83,11 @@ pub trait ParamSurface {
     fn has_caller_window(&self) -> bool {
         false
     }
+    /// Whether the window is a face's UV domain (the face-face path), so a
+    /// full-period seam is interior rather than a face boundary.
+    fn is_face_window(&self) -> bool {
+        false
+    }
     /// Explicit seed-mesh sample counts `(u, v)` for this carrier (the
     /// reference's surface-type sampling ladder); `None` falls back to the
     /// span-proportional density.
@@ -2615,6 +2620,9 @@ struct BridgeRequest {
     from_x: [f64; 4],
     from_pt: Point3<f64>,
     to_pt: Point3<f64>,
+    /// Whether the gap is at the first carrier's periodic seam (the
+    /// reference splits the loop there) rather than the second's.
+    seam_on_first: bool,
 }
 
 /// The inclusive sub-ranges of a walked line after splitting at its deep
@@ -3468,6 +3476,13 @@ fn march_param_pair_impl(
         let mut tail_hard = false;
         let mut head_border = false;
         let mut tail_border = false;
+        // Whether the border reached is a periodic seam of a full-period
+        // window (interior to the trimmed face domain) rather than a real
+        // face boundary.
+        let mut head_seam = false;
+        let mut tail_seam = false;
+        let mut head_seam_first = false;
+        let mut tail_seam_first = false;
         // The exit parameters per direction (the loop-gap completion
         // starts a bridge walk from one stop toward the other).
         let mut head_x = None::<[f64; 4]>;
@@ -3880,12 +3895,26 @@ fn march_param_pair_impl(
                                         metric(&d_end),
                                         extent * 1.0e-5,
                                     );
+                                    let seam_border = match k {
+                                        0 => a.u_period(),
+                                        1 => a.v_period(),
+                                        2 => b.u_period(),
+                                        _ => b.v_period(),
+                                    }
+                                    .is_some_and(|p| {
+                                        let (lo, hi) = windows[k];
+                                        hi - lo >= p - 1.0e-9 * p
+                                    });
                                     if direction > 0.0 {
                                         tail_hard = true;
                                         tail_border = true;
+                                        tail_seam = seam_border;
+                                        tail_seam_first = seam_border && k < 2;
                                     } else {
                                         head_hard = true;
                                         head_border = true;
+                                        head_seam = seam_border;
+                                        head_seam_first = seam_border && k < 2;
                                     }
                                     break;
                                 }
@@ -4071,12 +4100,23 @@ fn march_param_pair_impl(
                         && ((x[k] - lo).abs() < span * 1.0e-9 || (x[k] - hi).abs() < span * 1.0e-9)
                     {
                         on_border = true;
+                        let seam_border = match k {
+                            0 => a.u_period(),
+                            1 => a.v_period(),
+                            2 => b.u_period(),
+                            _ => b.v_period(),
+                        }
+                        .is_some_and(|p| hi - lo >= p - 1.0e-9 * p);
                         if direction > 0.0 {
                             tail_hard = true;
                             tail_border = true;
+                            tail_seam = seam_border;
+                            tail_seam_first = seam_border && k < 2;
                         } else {
                             head_hard = true;
                             head_border = true;
+                            head_seam = seam_border;
+                            head_seam_first = seam_border && k < 2;
                         }
                         break;
                     }
@@ -4199,6 +4239,10 @@ fn march_param_pair_impl(
         };
         let closed_at_border = head_border
             && tail_border
+            // A loop closed across a full-period seam is one curve on a
+            // face-face pair (the reference's face-face domain); a surface
+            // trim keeps the seam as a boundary.
+            && !(head_seam && tail_seam && a.is_face_window() && b.is_face_window())
             && finite_natural(a)
             && finite_natural(b)
             && line.len() > 4
@@ -4293,6 +4337,8 @@ fn march_param_pair_impl(
                             from_x: if head_border { hx } else { tx },
                             from_pt: if head_border { first } else { last },
                             to_pt: if head_border { last } else { first },
+                            seam_on_first: (head_seam && head_seam_first)
+                                || (tail_seam && tail_seam_first),
                         });
                     }
                 }
@@ -4465,7 +4511,53 @@ fn march_param_pair_impl(
                 direction,
             ) {
                 let (lo, hi) = polyline_bbox(&piece);
-                if polyline_to_spline(&piece).is_some() {
+                let face_face = a.is_face_window() && b.is_face_window();
+                // A micro bridge is the face-face seam-closed loop's
+                // numerical gap, not a reference re-seeded piece.
+                let is_micro = face_face
+                    && piece.len() >= 8
+                    && piece.iter().all(|p| p.iter().all(|c| c.is_finite()))
+                    && (hi - lo).norm() < extent * 2.0e-3;
+                if !face_face || !is_micro {
+                    if polyline_to_spline(&piece).is_some() {
+                        boxes.push((lo, hi));
+                        lines.push(piece);
+                        ends.push((true, true));
+                    }
+                } else if req.seam_on_first {
+                    // The reference splits the loop at the first face's
+                    // seam: the gap becomes two micro arcs beside the loop.
+                    let mid = piece.len() / 2;
+                    let left = piece[..=mid].to_vec();
+                    let right = piece[mid..].to_vec();
+                    if polyline_to_spline(&left).is_some() && polyline_to_spline(&right).is_some() {
+                        boxes.push(polyline_bbox(&left));
+                        boxes.push(polyline_bbox(&right));
+                        lines.push(left);
+                        lines.push(right);
+                        ends.push((true, true));
+                        ends.push((true, true));
+                    }
+                } else if let Some(k) = lines.iter().position(|line| {
+                    let m = extent * 1.0e-5;
+                    (line.last().is_some_and(|p| (p - piece[0]).norm() <= m))
+                        || (line.first().is_some_and(|p| (p - piece[0]).norm() <= m))
+                }) {
+                    // The second face's seam is interior: the gap closes
+                    // the loop into one curve.
+                    let starts_at_tail = lines[k]
+                        .last()
+                        .is_some_and(|p| (p - piece[0]).norm() <= extent * 1.0e-5);
+                    let tail = if starts_at_tail {
+                        piece[1..].to_vec()
+                    } else {
+                        let mut r = piece.clone();
+                        r.reverse();
+                        r[1..].to_vec()
+                    };
+                    lines[k].extend(tail);
+                    boxes[k] = polyline_bbox(&lines[k]);
+                } else if polyline_to_spline(&piece).is_some() {
                     boxes.push((lo, hi));
                     lines.push(piece);
                     ends.push((true, true));

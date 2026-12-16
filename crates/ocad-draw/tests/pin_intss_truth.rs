@@ -249,6 +249,7 @@ fn engine_counts_match_the_reference_truth() {
         let carrier = |s: ocad_brep::Surface| CarrierSurface {
             surface: s,
             window: None,
+            face_window: false,
         };
         let r = ocad_draw::intersect::pair_result(&carrier(sa), &carrier(sb), 1.0e-7);
         let Ok(SurfacePairResult::Curves(curves)) = r else {

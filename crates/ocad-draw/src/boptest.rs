@@ -235,6 +235,7 @@ pub fn bopcurves(session: &mut Session, args: &[String]) -> Result<String, Strin
         CarrierSurface {
             surface: geometry.surface.clone(),
             window: Some(face_uv_window(body)),
+            face_window: true,
         }
     };
     let carrier1 = face_surface(&f1);

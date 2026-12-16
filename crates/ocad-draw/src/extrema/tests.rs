@@ -187,6 +187,7 @@ fn xdistcs_reports_the_reference_contract() {
                 .unwrap(),
             ),
             window: None,
+            face_window: false,
         },
     );
     let out = xdistcs(
