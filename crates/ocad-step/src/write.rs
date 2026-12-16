@@ -995,8 +995,34 @@ impl<'a> BodyWriter<'a> {
                 // curve; the edge vertices carry the trim.
                 self.write_curve2(&trimmed.basis, factors, range)
             }
-            Curve2::Parabola(_) => Err(WriteError::UnsupportedGeometry("parabola pcurve")),
-            Curve2::Hyperbola(_) => Err(WriteError::UnsupportedGeometry("hyperbola pcurve")),
+            // Conic pcurves stay exact under a uniform axis scale (vertex /
+            // center and focal / radii scale, the parabola's length
+            // parameter and the hyperbola's dimensionless angle keep their
+            // meaning); an anisotropic scale is not the same conic, so it
+            // stays an honest refusal.
+            Curve2::Parabola(parabola) => {
+                if (uf - vf).abs() > 1e-12 * uf.abs().max(vf.abs()).max(1.0) {
+                    return Err(WriteError::UnsupportedGeometry("parabola pcurve scale"));
+                }
+                let vertex = scale(parabola.vertex());
+                let placement = self.builder.axis2_2d(vertex, parabola.x_dir())?;
+                let focal = self.builder.real(parabola.focal() / uf)?;
+                Ok(self
+                    .builder
+                    .add(format!("PARABOLA('',#{placement},{focal})")))
+            }
+            Curve2::Hyperbola(hyperbola) => {
+                if (uf - vf).abs() > 1e-12 * uf.abs().max(vf.abs()).max(1.0) {
+                    return Err(WriteError::UnsupportedGeometry("hyperbola pcurve scale"));
+                }
+                let center = scale(hyperbola.center());
+                let placement = self.builder.axis2_2d(center, hyperbola.x_dir())?;
+                let semi = self.builder.real(hyperbola.major_radius() / uf)?;
+                let imag = self.builder.real(hyperbola.minor_radius() / uf)?;
+                Ok(self
+                    .builder
+                    .add(format!("HYPERBOLA('',#{placement},{semi},{imag})")))
+            }
             Curve2::Offset(_) => Err(WriteError::UnsupportedGeometry("offset pcurve")),
         }
     }
@@ -1226,8 +1252,28 @@ impl<'a> BodyWriter<'a> {
                     .builder
                     .add(format!("ELLIPSE('',#{placement},{axis1},{axis2})")))
             }
-            Curve3::Parabola(_) => Err(WriteError::UnsupportedGeometry("parabola")),
-            Curve3::Hyperbola(_) => Err(WriteError::UnsupportedGeometry("hyperbola")),
+            Curve3::Parabola(parabola) => {
+                // The placement origin is the vertex, z the plane normal,
+                // x the focal axis (the reference writes the same frame).
+                let placement =
+                    self.builder
+                        .axis2(parabola.vertex(), parabola.normal(), parabola.x_dir())?;
+                let focal = self.builder.real(parabola.focal())?;
+                Ok(self
+                    .builder
+                    .add(format!("PARABOLA('',#{placement},{focal})")))
+            }
+            Curve3::Hyperbola(hyperbola) => {
+                let normal = hyperbola.x_dir().cross(&hyperbola.y_dir());
+                let placement =
+                    self.builder
+                        .axis2(hyperbola.center(), normal, hyperbola.x_dir())?;
+                let semi = self.builder.real(hyperbola.major_radius())?;
+                let imag = self.builder.real(hyperbola.minor_radius())?;
+                Ok(self
+                    .builder
+                    .add(format!("HYPERBOLA('',#{placement},{semi},{imag})")))
+            }
             Curve3::Spline(spline) => self.write_bspline_curve(spline),
             Curve3::Trimmed(trimmed) => {
                 let basis = self.write_curve(&trimmed.basis)?;

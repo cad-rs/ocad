@@ -46,7 +46,8 @@ use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
 
 use ocad_geom::{
     BSplineCurve, BSplineSurface, Circle2, Circle3, Cone, Curve2, Cylinder, Ellipse2, Ellipse3,
-    GeomError, Line2, Line3, Plane, Sphere, Torus, TrimmedCurve2,
+    GeomError, Hyperbola2, Hyperbola3, Line2, Line3, Parabola2, Parabola3, Plane, Sphere, Torus,
+    TrimmedCurve2,
 };
 
 use crate::assembly::AssemblyModel;
@@ -219,6 +220,16 @@ pub enum MappedCurve {
     /// `ELLIPSE` in its placement plane, eccentric angle in radians from the
     /// major-axis direction.
     Ellipse(Ellipse3),
+    /// `PARABOLA` in its placement plane. The focal-form parametrization is
+    /// `P(u) = vertex + (u²/(4·focal))·x + u·y`; the parameter is a length
+    /// (millimetres after unit conversion), the focal length and vertex
+    /// are converted, the placement frame is kept as mapped.
+    Parabola(Parabola3),
+    /// `HYPERBOLA` in its placement plane. The parametrization is
+    /// `P(u) = center + semi_axis·cosh(u)·x + semi_imag_axis·sinh(u)·y`;
+    /// the parameter is a dimensionless hyperbolic angle, the semi axes
+    /// are converted to millimetres.
+    Hyperbola(Hyperbola3),
     /// (Rational) B-spline curve, clamped.
     Spline(BSplineCurve),
     /// `TRIMMED_CURVE`: a basis curve restricted to `[u1, u2]` in the
@@ -854,6 +865,10 @@ impl GeometryMapper {
             self.map_circle(id, &params)
         } else if has("ellipse") && simple {
             self.map_ellipse(id, &params)
+        } else if has("parabola") && simple {
+            self.map_parabola(id, &params)
+        } else if has("hyperbola") && simple {
+            self.map_hyperbola(id, &params)
         } else if has("plane") && simple {
             self.map_plane(id, &params)
         } else if has("cylindrical_surface") && simple {
@@ -1207,6 +1222,67 @@ impl GeometryMapper {
                     .map_err(|_| Skip::Bad("ellipse did not validate"))?;
                 self.built
                     .insert(id, Built::Curve(MappedCurve::Ellipse(ellipse)));
+            }
+        }
+        Ok(())
+    }
+
+    /// A `PARABOLA(name, position, focal_dist)`: the placement origin is
+    /// the vertex, the frame `x` the focal axis (the curve opens toward
+    /// +x), the frame `z` the plane normal. The focal length carries the
+    /// length unit in 3D; a 2D placement keeps the raw value (pcurve
+    /// parameters stay in the surface's own space, like the reference's
+    /// 2D conic reads).
+    fn map_parabola(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let raw_focal = arg_num(params, 2)?;
+        if !(raw_focal.is_finite() && raw_focal > 0.0) {
+            return Err(Skip::Bad("parabola focal distance is not positive"));
+        }
+        match self.placement_of(position)? {
+            Placement::Frame2(frame) => {
+                let parabola = Parabola2::try_new(frame.origin, frame.x, raw_focal)
+                    .map_err(|_| Skip::Bad("2D parabola did not validate"))?;
+                self.built
+                    .insert(id, Built::Curve2(Curve2::Parabola(parabola)));
+            }
+            Placement::Frame3(frame) => {
+                let focal = raw_focal * self.units.length_to_mm;
+                let parabola = Parabola3::try_new_with_x(frame.origin, frame.z, frame.x, focal)
+                    .map_err(|_| Skip::Bad("parabola did not validate"))?;
+                self.built
+                    .insert(id, Built::Curve(MappedCurve::Parabola(parabola)));
+            }
+        }
+        Ok(())
+    }
+
+    /// A `HYPERBOLA(name, position, semi_axis, semi_imag_axis)`: the
+    /// placement origin is the center, the frame `x` the transverse axis,
+    /// the frame `y` the conjugate axis; both semi axes carry the length
+    /// unit in 3D and stay raw in 2D.
+    fn map_hyperbola(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let raw_semi = arg_num(params, 2)?;
+        let raw_imag = arg_num(params, 3)?;
+        if !(raw_semi.is_finite() && raw_semi > 0.0) || !(raw_imag.is_finite() && raw_imag > 0.0) {
+            return Err(Skip::Bad("hyperbola semi axes are not positive"));
+        }
+        match self.placement_of(position)? {
+            Placement::Frame2(frame) => {
+                let hyperbola =
+                    Hyperbola2::try_new(frame.origin, frame.x, Some(frame.y), raw_semi, raw_imag)
+                        .map_err(|_| Skip::Bad("2D hyperbola did not validate"))?;
+                self.built
+                    .insert(id, Built::Curve2(Curve2::Hyperbola(hyperbola)));
+            }
+            Placement::Frame3(frame) => {
+                let semi = raw_semi * self.units.length_to_mm;
+                let imag = raw_imag * self.units.length_to_mm;
+                let hyperbola = Hyperbola3::try_new(frame.origin, frame.x, frame.y, semi, imag)
+                    .map_err(|_| Skip::Bad("hyperbola did not validate"))?;
+                self.built
+                    .insert(id, Built::Curve(MappedCurve::Hyperbola(hyperbola)));
             }
         }
         Ok(())
@@ -1870,6 +1946,10 @@ impl GeometryMapper {
             MappedCurve::Line(_, magnitude) => (*magnitude, 0.0),
             MappedCurve::Circle(_) => (self.units.angle_to_rad, 0.0),
             MappedCurve::Ellipse(_) => (self.units.angle_to_rad, self.ellipse_shift(basis_id)),
+            // A parabola's parameter is a file length (the focal converts
+            // with it); a hyperbola's is a dimensionless hyperbolic angle.
+            MappedCurve::Parabola(_) => (self.units.length_to_mm, 0.0),
+            MappedCurve::Hyperbola(_) => (1.0, 0.0),
             MappedCurve::Spline(_) => (1.0, 0.0),
             MappedCurve::Trimmed { basis, .. } => self.mapped_trim_factor(basis_id, basis),
         }
@@ -1880,6 +1960,11 @@ impl GeometryMapper {
             Curve2::Line(_) => (self.line2_magnitude(basis_id), 0.0),
             Curve2::Circle(_) => (self.units.angle_to_rad, 0.0),
             Curve2::Ellipse(_) => (self.units.angle_to_rad, self.ellipse_shift(basis_id)),
+            // The 2D conic records stay in the surface's own space: the
+            // parabola parameter is a file length, the hyperbolic angle
+            // dimensionless.
+            Curve2::Parabola(_) => (self.units.length_to_mm, 0.0),
+            Curve2::Hyperbola(_) => (1.0, 0.0),
             _ => (1.0, 0.0),
         }
     }
@@ -2006,6 +2091,8 @@ pub(crate) fn mapped_curve_point(curve: &MappedCurve, t: f64) -> Option<Point3<f
         MappedCurve::Line(line, _) => Some(line.point(t)),
         MappedCurve::Circle(circle) => Some(circle.point(t)),
         MappedCurve::Ellipse(ellipse) => Some(ellipse.point(t)),
+        MappedCurve::Parabola(parabola) => Some(parabola.point(t)),
+        MappedCurve::Hyperbola(hyperbola) => Some(hyperbola.point(t)),
         MappedCurve::Spline(spline) => spline.point(t).ok(),
         MappedCurve::Trimmed { basis, .. } => mapped_curve_point(basis, t),
     }
@@ -2053,6 +2140,18 @@ fn project_mapped_curve3(curve: &MappedCurve, p: Point3<f64>) -> Option<f64> {
                 .ok()
                 .map(|(t, _)| t)
         }
+        // Unbounded conics: closest parameter over a practical window (see
+        // `project_curve2` for the window sizes).
+        MappedCurve::Parabola(parabola) => {
+            ocad_geom::project::curve_closest_point(parabola, (-1.0e3, 1.0e3), p)
+                .ok()
+                .map(|(t, _)| t)
+        }
+        MappedCurve::Hyperbola(hyperbola) => {
+            ocad_geom::project::curve_closest_point(hyperbola, (-8.0, 8.0), p)
+                .ok()
+                .map(|(t, _)| t)
+        }
         MappedCurve::Trimmed { basis, u1, u2, .. } => {
             let lo = u1.min(*u2);
             let hi = u1.max(*u2);
@@ -2089,7 +2188,18 @@ fn project_curve2(curve: &Curve2, p: nalgebra::Point2<f64>) -> Option<f64> {
             let hi = trimmed.u1.max(trimmed.u2);
             project_curve2(&trimmed.basis, p).map(|t| t.clamp(lo, hi))
         }
-        Curve2::Parabola(_) | Curve2::Hyperbola(_) | Curve2::Offset(_) => None,
+        // Unbounded conics: closest parameter over a practical window (the
+        // parabola parameter is a length, the hyperbolic angle dimensionless
+        // with cosh(8) ~ 1.5e3 radii out).
+        Curve2::Parabola(parabola) => minimize_2d_parameter(-1.0e3, 1.0e3, |u| {
+            let q = parabola.point(u);
+            (q - p).norm_squared()
+        }),
+        Curve2::Hyperbola(hyperbola) => minimize_2d_parameter(-8.0, 8.0, |u| {
+            let q = hyperbola.point(u);
+            (q - p).norm_squared()
+        }),
+        Curve2::Offset(_) => None,
     }
 }
 
@@ -2146,8 +2256,8 @@ fn minimize_2d_parameter(lo: f64, hi: f64, cost: impl Fn(f64) -> f64) -> Option<
 }
 
 /// Recognized geometry forms this slice does not convert (counted, not
-/// mapped): other B-spline variants, other conics, swept-surface subtypes,
-/// replicas, offsets, and trimmed curves.
+/// mapped): other B-spline variants, swept-surface subtypes, replicas,
+/// and trimmed curves.
 fn is_unsupported_geometry(groups: &[&str]) -> bool {
     let has = |name: &str| groups.contains(&name);
     has("b_spline_curve")
@@ -2158,8 +2268,6 @@ fn is_unsupported_geometry(groups: &[&str]) -> bool {
         || has("uniform_surface")
         || has("quasi_uniform_surface")
         || has("bezier_surface")
-        || has("hyperbola")
-        || has("parabola")
         || has("composite_curve")
         || has("offset_curve_3d")
         || has("swept_surface")
@@ -3189,15 +3297,68 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
 
     #[test]
     fn unsupported_geometry_is_counted_not_fatal() {
-        let hyperbola = Entity {
+        let offset_curve = Entity {
             id: 1,
-            keyword: "hyperbola".into(),
-            params: vec![Param::Str("".into()), Param::Unset, r(1.0), r(0.5)],
+            keyword: "offset_curve_3d".into(),
+            params: vec![
+                Param::Str("".into()),
+                Param::Unset,
+                Param::Unset,
+                r(1.0),
+                Param::Unset,
+            ],
         };
-        let file = run(&[hyperbola]).unwrap();
-        assert_eq!(file.unsupported.get("hyperbola"), Some(&1));
+        let file = run(&[offset_curve]).unwrap();
+        assert_eq!(file.unsupported.get("offset_curve_3d"), Some(&1));
         assert_eq!(file.skip_reasons.get("unsupported geometry form"), Some(&1));
         assert_eq!(file.model.sizes(), (0, 0, 0, 0, 0, 0));
+    }
+
+    /// `PARABOLA` and `HYPERBOLA` map through their placements: the 3D
+    /// branch converts the focal/semi axes to millimetres, the 2D branch
+    /// keeps raw values in the surface's own space, and the conic
+    /// parametrizations are the focal / cosh-sinh forms.
+    #[test]
+    fn parabola_and_hyperbola_map_through_placements() {
+        let file = run(&[
+            pt(1, 10.0, 0.0, 0.0),
+            dir(2, 0.0, 0.0, 1.0),
+            dir(3, 1.0, 0.0, 0.0),
+            placement(4, 1, 2, 3),
+            Entity {
+                id: 5,
+                keyword: "parabola".into(),
+                params: vec![Param::Str("".into()), rr(4), r(2.0)],
+            },
+            Entity {
+                id: 6,
+                keyword: "hyperbola".into(),
+                params: vec![Param::Str("".into()), rr(4), r(3.0), r(1.0)],
+            },
+        ])
+        .unwrap();
+        let MappedCurve::Parabola(parabola) = file.model.curve(5).unwrap() else {
+            panic!("expected a mapped parabola");
+        };
+        assert_eq!(parabola.vertex(), nalgebra::Point3::new(10.0, 0.0, 0.0));
+        assert_eq!(parabola.x_dir(), nalgebra::Vector3::new(1.0, 0.0, 0.0));
+        assert!((parabola.focal() - 2.0).abs() < 1e-12);
+        // Focal form: P(u) = V + u^2/(4f) X + u Y — at u = 4 the vertex
+        // offset along the focal axis is u^2/(4f) = 2 and the Y offset is u.
+        let p = parabola.point(4.0);
+        assert!(
+            (p.x - 12.0).abs() < 1e-12 && (p.y - 4.0).abs() < 1e-12,
+            "{p}"
+        );
+        let MappedCurve::Hyperbola(hyperbola) = file.model.curve(6).unwrap() else {
+            panic!("expected a mapped hyperbola");
+        };
+        let q = hyperbola.point(0.0);
+        assert!((q.x - 13.0).abs() < 1e-12, "transverse vertex {q}");
+        // sinh is the invertible component: u = asinh(y / r).
+        let back = hyperbola.point(2.0_f64.asinh());
+        assert!((back.y - 2.0).abs() < 1e-12, "{back}");
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
     }
 
     #[test]
@@ -3877,6 +4038,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 MappedCurve::Line(_, _) => line_curves += 1,
                 MappedCurve::Circle(_) => circle_curves += 1,
                 MappedCurve::Ellipse(_) => {}
+                MappedCurve::Parabola(_) | MappedCurve::Hyperbola(_) => {}
                 MappedCurve::Trimmed { .. } => {}
                 MappedCurve::Spline(c) => {
                     spline_curves += 1;

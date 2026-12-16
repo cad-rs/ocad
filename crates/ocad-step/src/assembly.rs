@@ -678,6 +678,22 @@ fn mapped_curve_samples(curve: &MappedCurve) -> Vec<Point3<f64>> {
         MappedCurve::Ellipse(ellipse) => {
             vec![ellipse.point(0.0), ellipse.point(std::f64::consts::PI)]
         }
+        // Unbounded conics: coarse samples (the walker stays conservative
+        // through the face's own vertex points).
+        MappedCurve::Parabola(parabola) => {
+            vec![
+                parabola.point(-1.0),
+                parabola.point(0.0),
+                parabola.point(1.0),
+            ]
+        }
+        MappedCurve::Hyperbola(hyperbola) => {
+            vec![
+                hyperbola.point(-2.0),
+                hyperbola.point(0.0),
+                hyperbola.point(2.0),
+            ]
+        }
         MappedCurve::Spline(spline) => {
             let (t0, t1) = spline.domain();
             [t0, (t0 + t1) / 2.0, t1]

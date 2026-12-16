@@ -28,7 +28,7 @@ use ocad_brep::{
     TrimmedCurve3,
 };
 use ocad_build::{BodyBuilder, transformed_body};
-use ocad_geom::{BSplineCurve, Circle2, Curve2, Ellipse2, TrimmedCurve2};
+use ocad_geom::{BSplineCurve, Circle2, Curve2, Ellipse2, Hyperbola2, Parabola2, TrimmedCurve2};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, VertexId};
 
@@ -266,6 +266,33 @@ fn assemble_edge(
                 (Curve3::Spline(s.clone()), (t0, t1), sv, ev)
             }
         }
+        // Unbounded conics: the Y component inverts the parametrization in
+        // closed form (a parabola's parameter is its Y offset; sinh is the
+        // invertible hyperbola component), so the vertex parameters are
+        // exact like the circle/ellipse angles.
+        Some(MappedCurve::Parabola(parabola)) => {
+            let at = |p: &Point3<f64>| (p - parabola.vertex()).dot(&parabola.y_dir());
+            let (t0, t1) = (at(&p0), at(&p1));
+            let (t0, t1, sv, ev) = if t0 <= t1 {
+                (t0, t1, forward_start, forward_end)
+            } else {
+                (t1, t0, forward_end, forward_start)
+            };
+            (Curve3::Parabola(parabola.clone()), (t0, t1), sv, ev)
+        }
+        Some(MappedCurve::Hyperbola(hyperbola)) => {
+            let at = |p: &Point3<f64>| {
+                ((p - hyperbola.center()).dot(&hyperbola.y_dir()) / hyperbola.minor_radius())
+                    .asinh()
+            };
+            let (t0, t1) = (at(&p0), at(&p1));
+            let (t0, t1, sv, ev) = if t0 <= t1 {
+                (t0, t1, forward_start, forward_end)
+            } else {
+                (t1, t0, forward_end, forward_start)
+            };
+            (Curve3::Hyperbola(hyperbola.clone()), (t0, t1), sv, ev)
+        }
         Some(MappedCurve::Trimmed {
             basis,
             u1,
@@ -351,6 +378,8 @@ fn mapped_curve_to_curve3(curve: &MappedCurve) -> Option<Curve3> {
         MappedCurve::Line(line, _) => Some(Curve3::Line(line.clone())),
         MappedCurve::Circle(circle) => Some(Curve3::Circle(circle.clone())),
         MappedCurve::Ellipse(ellipse) => Some(Curve3::Ellipse(ellipse.clone())),
+        MappedCurve::Parabola(parabola) => Some(Curve3::Parabola(parabola.clone())),
+        MappedCurve::Hyperbola(hyperbola) => Some(Curve3::Hyperbola(hyperbola.clone())),
         MappedCurve::Spline(spline) => Some(Curve3::Spline(spline.clone())),
         MappedCurve::Trimmed {
             basis,
@@ -379,6 +408,19 @@ fn project_mapped_curve(curve: &MappedCurve, p: Point3<f64>) -> Option<f64> {
         }
         MappedCurve::Ellipse(ellipse) => {
             ocad_geom::project::curve_closest_point(ellipse, (0.0, std::f64::consts::TAU), p)
+                .ok()
+                .map(|(t, _)| t)
+        }
+        // Unbounded conics: closest parameter over a practical window (the
+        // parabola parameter is a length, the hyperbolic angle dimensionless
+        // with cosh(8) ~ 1.5e3 radii out).
+        MappedCurve::Parabola(parabola) => {
+            ocad_geom::project::curve_closest_point(parabola, (-1.0e3, 1.0e3), p)
+                .ok()
+                .map(|(t, _)| t)
+        }
+        MappedCurve::Hyperbola(hyperbola) => {
+            ocad_geom::project::curve_closest_point(hyperbola, (-8.0, 8.0), p)
                 .ok()
                 .map(|(t, _)| t)
         }
@@ -753,7 +795,37 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
                 sense: trimmed.sense,
             })))
         }
-        Curve2::Parabola(_) | Curve2::Hyperbola(_) | Curve2::Offset(_) => Some(curve.clone()),
+        // A uniform axis scale moves a parabola's vertex and focal and a
+        // hyperbola's center and radii with the parameters unchanged (the
+        // parabola parameter is a length, the hyperbolic angle
+        // dimensionless). An anisotropic scale is not the same conic: no
+        // attachment (the caller falls back to projection).
+        Curve2::Parabola(parabola)
+            if (uf - vf).abs() <= 1e-12 * uf.abs().max(vf.abs()).max(1.0) =>
+        {
+            Parabola2::try_new(
+                scale_point2(parabola.vertex(), uf, vf),
+                parabola.x_dir(),
+                parabola.focal() * uf,
+            )
+            .ok()
+            .map(Curve2::Parabola)
+        }
+        Curve2::Hyperbola(hyperbola)
+            if (uf - vf).abs() <= 1e-12 * uf.abs().max(vf.abs()).max(1.0) =>
+        {
+            Hyperbola2::try_new(
+                scale_point2(hyperbola.center(), uf, vf),
+                hyperbola.x_dir(),
+                Some(hyperbola.y_dir()),
+                hyperbola.major_radius() * uf,
+                hyperbola.minor_radius() * uf,
+            )
+            .ok()
+            .map(Curve2::Hyperbola)
+        }
+        Curve2::Parabola(_) | Curve2::Hyperbola(_) => None,
+        Curve2::Offset(_) => Some(curve.clone()),
     }
 }
 
@@ -2554,5 +2626,264 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let mesh = ocad_tess::tessellate_body(&body, &ocad_tess::TessellationParams::new(0.1, 0.5))
             .unwrap();
         assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+    }
+
+    /// A sheet face bounded by a conic edge (parabola, and the hyperbola
+    /// twin) reads with the closed-form edge range, writes its conic
+    /// record back, and the round trip reproduces the edge geometry and
+    /// the attached pcurve samples.
+    #[test]
+    fn conic_edges_read_write_and_round_trip() {
+        let cases: Vec<(&str, String, ocad_geom::Curve2)> = vec![
+            {
+                let conic3 = ocad_geom::Parabola3::try_new(
+                    nalgebra::Point3::origin(),
+                    nalgebra::Vector3::new(0.0, 0.0, 1.0),
+                    1.0,
+                )
+                .unwrap();
+                // Trims -2..2 (the parameter is the Y offset).
+                let a = conic3.point(-2.0);
+                let b = conic3.point(2.0);
+                let text = format!(
+                    "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=PARABOLA('',#4,1.);\n\
+#7=CARTESIAN_POINT('',({:?},{:?},0.));\n\
+#8=VERTEX_POINT('',#7);\n\
+#9=CARTESIAN_POINT('',({:?},{:?},0.));\n\
+#10=VERTEX_POINT('',#9);\n\
+#11=CARTESIAN_POINT('',({:?},{:?},0.));\n\
+#12=DIRECTION('',(0.,1.,0.));\n\
+#13=VECTOR('',#12,4.);\n\
+#14=LINE('',#11,#13);\n\
+#15=EDGE_CURVE('',#8,#10,#31,.T.);\n\
+#16=EDGE_CURVE('',#10,#8,#14,.T.);\n\
+#17=ORIENTED_EDGE('',*,*,#15,.T.);\n\
+#18=ORIENTED_EDGE('',*,*,#16,.T.);\n\
+#19=EDGE_LOOP('',(#17,#18));\n\
+#20=FACE_OUTER_BOUND('',#19,.T.);\n\
+#21=ADVANCED_FACE('',(#20),#5,.T.);\n\
+#22=OPEN_SHELL('',(#21));\n\
+#23=SHELL_BASED_SURFACE_MODEL('',(#22));\n\
+#24=AXIS2_PLACEMENT_2D('',#25,#26);\n\
+#25=CARTESIAN_POINT('',(0.,0.));\n\
+#26=DIRECTION('',(1.,0.));\n\
+#27=PARABOLA('',#24,1.);\n\
+#28=DEFINITIONAL_REPRESENTATION('',(#27),#29);\n\
+#30=PCURVE('',#5,#28);\n\
+#31=SURFACE_CURVE('',#6,(#30),.PCURVE_S1.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+                    a.x, a.y, b.x, b.y, a.x, a.y
+                );
+                (
+                    "parabola",
+                    text,
+                    ocad_geom::Curve2::Parabola(
+                        ocad_geom::Parabola2::try_new(
+                            nalgebra::Point2::origin(),
+                            nalgebra::Vector2::new(1.0, 0.0),
+                            1.0,
+                        )
+                        .unwrap(),
+                    ),
+                )
+            },
+            {
+                let conic3 = ocad_geom::Hyperbola3::try_new(
+                    nalgebra::Point3::origin(),
+                    nalgebra::Vector3::new(1.0, 0.0, 0.0),
+                    nalgebra::Vector3::new(0.0, 1.0, 0.0),
+                    1.0,
+                    1.0,
+                )
+                .unwrap();
+                // Trims -1..1 in hyperbolic angle.
+                let a = conic3.point(-1.0);
+                let b = conic3.point(1.0);
+                let text = format!(
+                    "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=HYPERBOLA('',#4,1.,1.);\n\
+#7=CARTESIAN_POINT('',({:?},{:?},0.));\n\
+#8=VERTEX_POINT('',#7);\n\
+#9=CARTESIAN_POINT('',({:?},{:?},0.));\n\
+#10=VERTEX_POINT('',#9);\n\
+#11=CARTESIAN_POINT('',({:?},{:?},0.));\n\
+#12=DIRECTION('',(0.,1.,0.));\n\
+#13=VECTOR('',#12,{:?});\n\
+#14=LINE('',#11,#13);\n\
+#15=EDGE_CURVE('',#8,#10,#31,.T.);\n\
+#16=EDGE_CURVE('',#10,#8,#14,.T.);\n\
+#17=ORIENTED_EDGE('',*,*,#15,.T.);\n\
+#18=ORIENTED_EDGE('',*,*,#16,.T.);\n\
+#19=EDGE_LOOP('',(#17,#18));\n\
+#20=FACE_OUTER_BOUND('',#19,.T.);\n\
+#21=ADVANCED_FACE('',(#20),#5,.T.);\n\
+#22=OPEN_SHELL('',(#21));\n\
+#23=SHELL_BASED_SURFACE_MODEL('',(#22));\n\
+#24=AXIS2_PLACEMENT_2D('',#25,#26);\n\
+#25=CARTESIAN_POINT('',(0.,0.));\n\
+#26=DIRECTION('',(1.,0.));\n\
+#27=HYPERBOLA('',#24,1.,1.);\n\
+#28=DEFINITIONAL_REPRESENTATION('',(#27),#29);\n\
+#30=PCURVE('',#5,#28);\n\
+#31=SURFACE_CURVE('',#6,(#30),.PCURVE_S1.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+                    a.x,
+                    a.y,
+                    b.x,
+                    b.y,
+                    a.x,
+                    a.y,
+                    b.y - a.y
+                );
+                (
+                    "hyperbola",
+                    text,
+                    ocad_geom::Curve2::Hyperbola(
+                        ocad_geom::Hyperbola2::try_new(
+                            nalgebra::Point2::origin(),
+                            nalgebra::Vector2::new(1.0, 0.0),
+                            Some(nalgebra::Vector2::new(0.0, 1.0)),
+                            1.0,
+                            1.0,
+                        )
+                        .unwrap(),
+                    ),
+                )
+            },
+        ];
+        for (name, text, expected_pcurve) in cases {
+            let file = parse_text(&text);
+            assert!(
+                file.unsupported.is_empty(),
+                "{name}: unsupported {:?}",
+                file.unsupported
+            );
+            let body = shell_body(&file, 22, &Tolerances::spike()).unwrap();
+            assert_eq!(body.topo().len_faces(), 1, "{name}");
+            let face = FaceId(0);
+            let conic_edge = body
+                .topo()
+                .face_loops(face)
+                .unwrap()
+                .iter()
+                .flat_map(|lp| &lp.uses)
+                .map(|u| u.edge)
+                .find(|&e| {
+                    matches!(
+                        body.edge(e).unwrap().curve,
+                        Curve3::Parabola(_) | Curve3::Hyperbola(_)
+                    )
+                })
+                .unwrap_or_else(|| panic!("{name}: conic edge missing"));
+            let geometry = body.edge(conic_edge).unwrap();
+            // The closed-form inverse lands the range ends on the vertices.
+            for t in [geometry.range.0, geometry.range.1] {
+                let p = geometry.curve.point(t).unwrap();
+                let distance = (0..body.topo().len_vertices())
+                    .filter_map(|vi| body.point(ocad_topo::VertexId(vi as u32)).ok())
+                    .map(|v| (v - p).norm())
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    distance < 1e-9,
+                    "{name}: range end {t} at {p} misses a vertex by {distance}"
+                );
+            }
+            // Facts captured before the body moves into the writer.
+            let edge_range = geometry.range;
+            let edge_samples: Vec<nalgebra::Point3<f64>> = (0..=8)
+                .map(|s| {
+                    let t = edge_range.0 + (edge_range.1 - edge_range.0) * s as f64 / 8.0;
+                    nalgebra::Point3::from(geometry.curve.point(t).unwrap())
+                })
+                .collect();
+            // The pcurve attached through the SURFACE_CURVE keeps the same
+            // conic carrier over the same parameters.
+            let pcurve = body.face_pcurve(face, conic_edge).unwrap();
+            let matches_carrier = match (&pcurve.curve, &expected_pcurve) {
+                (Curve2::Parabola(a), ocad_geom::Curve2::Parabola(b)) => {
+                    (a.focal() - b.focal()).abs() < 1e-12
+                        && (a.vertex() - b.vertex()).norm() < 1e-12
+                }
+                (Curve2::Hyperbola(a), ocad_geom::Curve2::Hyperbola(b)) => {
+                    (a.major_radius() - b.major_radius()).abs() < 1e-12
+                        && (a.minor_radius() - b.minor_radius()).abs() < 1e-12
+                        && (a.center() - b.center()).norm() < 1e-12
+                }
+                _ => false,
+            };
+            assert!(matches_carrier, "{name}: pcurve carrier mismatch");
+            assert!(
+                (pcurve.range.0 - edge_range.0).abs() < 1e-9
+                    && (pcurve.range.1 - edge_range.1).abs() < 1e-9,
+                "{name}: pcurve range {:?} vs edge {:?}",
+                pcurve.range,
+                edge_range
+            );
+
+            // Write and read back: the conic record survives.
+            let out = crate::write::write_parts(
+                &[crate::write::StepPart {
+                    body,
+                    name: String::new(),
+                    colour: None,
+                }],
+                &crate::write::StepWriteOptions::default(),
+            )
+            .unwrap();
+            let wanted = match expected_pcurve {
+                ocad_geom::Curve2::Parabola(_) => "PARABOLA('',#",
+                _ => "HYPERBOLA('',#",
+            };
+            assert!(
+                out.contains(wanted),
+                "{name}: writer dropped the conic:\n{out}"
+            );
+            let back = parse_text(&out);
+            assert!(
+                back.unsupported.is_empty(),
+                "{name}: own output re-read with {:?}",
+                back.unsupported
+            );
+            let model = back.shell_models[0].id;
+            let body_back = shell_model_body(&back, model, &Tolerances::spike()).unwrap();
+            let conic_back = body_back
+                .topo()
+                .face_loops(FaceId(0))
+                .unwrap()
+                .iter()
+                .flat_map(|lp| &lp.uses)
+                .map(|u| u.edge)
+                .find(|&e| {
+                    matches!(
+                        body_back.edge(e).unwrap().curve,
+                        Curve3::Parabola(_) | Curve3::Hyperbola(_)
+                    )
+                })
+                .unwrap_or_else(|| panic!("{name}: conic edge lost in roundtrip"));
+            let geometry_back = body_back.edge(conic_back).unwrap();
+            assert!(
+                (geometry_back.range.0 - edge_range.0).abs() < 1e-9
+                    && (geometry_back.range.1 - edge_range.1).abs() < 1e-9,
+                "{name}: range {:?} vs {:?}",
+                geometry_back.range,
+                edge_range
+            );
+            for (s, pa) in edge_samples.iter().enumerate() {
+                let t = edge_range.0 + (edge_range.1 - edge_range.0) * s as f64 / 8.0;
+                let pb = geometry_back.curve.point(t).unwrap();
+                assert!((pa - pb).norm() < 1e-9, "{name}: sample {t}: {pa} vs {pb}");
+            }
+        }
     }
 }
