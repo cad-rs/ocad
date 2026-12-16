@@ -18,10 +18,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use nalgebra::{Point3, Vector3};
-use rayon::prelude::*;
 use ocad_math::Tolerances;
 use ocad_step::{Driver, GeometryMapper, MappedFile};
 use ocad_tess::{BodyMesh, TessellationParams, tessellate_body};
+use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::corpus_common::{repo_root, take_value};
@@ -1111,9 +1111,11 @@ fn score_truth(
     freeform_bvh: Option<&Bvh>,
     freeform_samples: Option<&[Point3<f64>]>,
 ) -> Score {
-    let max_fwd = max_distance(mesh.vertices.len() + mesh.triangles.len(), |i| {
-        mesh_sample_point(mesh, i)
-    }, |p| truth.distance(Point3::new(p[0], p[1], p[2]), freeform_bvh));
+    let max_fwd = max_distance(
+        mesh.vertices.len() + mesh.triangles.len(),
+        |i| mesh_sample_point(mesh, i),
+        |p| truth.distance(Point3::new(p[0], p[1], p[2]), freeform_bvh),
+    );
     let bvh = Bvh::build(&mesh.vertices, &mesh.triangles);
     let mut samples = Vec::new();
     for solid in &truth.solids {
@@ -1125,13 +1127,17 @@ fn score_truth(
     if let Some(fs) = freeform_samples {
         samples.extend_from_slice(fs);
     }
-    let max_rev = max_distance(samples.len(), |i| {
-        let p = samples[i];
-        [p.x, p.y, p.z]
-    }, |p| {
-        let d2 = bvh.distance_sq(p);
-        if d2.is_finite() { d2.sqrt() } else { 0.0 }
-    });
+    let max_rev = max_distance(
+        samples.len(),
+        |i| {
+            let p = samples[i];
+            [p.x, p.y, p.z]
+        },
+        |p| {
+            let d2 = bvh.distance_sq(p);
+            if d2.is_finite() { d2.sqrt() } else { 0.0 }
+        },
+    );
     Score {
         mesh_to_surface: max_fwd,
         surface_to_mesh: max_rev,
@@ -1150,13 +1156,17 @@ fn point_mesh_distance(bvh: &Bvh, p: [f64; 3]) -> f64 {
 }
 
 fn score_reference(reference: &Bvh, reference_points: &[[f64; 3]], mesh: &Combined) -> Score {
-    let max_fwd = max_distance(mesh.vertices.len() + mesh.triangles.len(), |i| {
-        mesh_sample_point(mesh, i)
-    }, |p| point_mesh_distance(reference, p));
+    let max_fwd = max_distance(
+        mesh.vertices.len() + mesh.triangles.len(),
+        |i| mesh_sample_point(mesh, i),
+        |p| point_mesh_distance(reference, p),
+    );
     let bvh = Bvh::build(&mesh.vertices, &mesh.triangles);
-    let max_rev = max_distance(reference_points.len(), |i| reference_points[i], |p| {
-        point_mesh_distance(&bvh, p)
-    });
+    let max_rev = max_distance(
+        reference_points.len(),
+        |i| reference_points[i],
+        |p| point_mesh_distance(&bvh, p),
+    );
     Score {
         mesh_to_surface: max_fwd,
         surface_to_mesh: max_rev,
