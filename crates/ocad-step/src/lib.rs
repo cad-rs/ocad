@@ -1,12 +1,12 @@
-//! STEP reader (TS-24): an incremental ISO 10303-21 lexer, a streaming
-//! parser that hands entities to an [`EntitySink`], a geometry mapper that
-//! resolves them into [`ocad_geom`] values, unit/uncertainty factors,
-//! assembly structure, presentation metadata, and the topology-to-B-rep
-//! body bridge.
+//! STEP reader and writer (TS-24): an incremental ISO 10303-21 lexer, a
+//! streaming parser that hands entities to an [`EntitySink`], a geometry
+//! mapper that resolves them into [`ocad_geom`] values, unit/uncertainty
+//! factors, assembly structure, presentation metadata, the topology-to-B-rep
+//! body bridge, and the deterministic body writer (`write`).
 //!
 //! Kernel crate: pure computation (chapter 6, rule 4) — the caller feeds byte
 //! chunks and pulls entities; there is no file I/O here. Layer 3 (EXPRESS
-//! schema-driven entity definitions) and the writer remain future work.
+//! schema-driven entity definitions) remains future work.
 //!
 //! See docs/requirements.md for the responsibilities of this crate.
 
@@ -19,6 +19,7 @@ pub mod metadata;
 pub mod parser;
 pub mod stats;
 pub mod units;
+pub mod write;
 
 pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3};
 pub use brep::{BrepError, shell_body, shell_model_body, solid_body};
@@ -35,3 +36,4 @@ pub use metadata::{ColourRgb, LayerRecord, MetadataModel, StyledItemRecord};
 pub use parser::{Driver, Entity, EntitySink, Param};
 pub use stats::CountingSink;
 pub use units::FileUnits;
+pub use write::{StepPart, StepSchema, StepWriteOptions, WriteError, write_parts, write_step};
