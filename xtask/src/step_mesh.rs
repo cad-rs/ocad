@@ -333,7 +333,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                                     row.detail.push_str("; ");
                                 }
                                 row.detail.push_str(&format!(
-                                    "worst m2s sample on face {fwd_face} (d {m2s:.4}); worst s2m point nearest our face {rev_face} (d {s2m:.4})"
+                                    "worst m2s sample on face {fwd_face} at ({:.2},{:.2},{:.2}) (d {m2s:.4}); worst s2m point nearest our face {rev_face} (d {s2m:.4})",
+                                    att.fwd_point[0],
+                                    att.fwd_point[1],
+                                    att.fwd_point[2]
                                 ));
                             }
                         }
@@ -1124,6 +1127,7 @@ struct Score {
 #[derive(Clone, Copy)]
 struct ScoreAttribution {
     fwd_sample: usize,
+    fwd_point: [f64; 3],
     rev_point: [f64; 3],
     rev_tri: usize,
 }
@@ -1300,6 +1304,7 @@ fn score_reference(reference: &Bvh, reference_points: &[[f64; 3]], mesh: &Combin
         surface_to_mesh: max_rev,
         attribution: Some(ScoreAttribution {
             fwd_sample,
+            fwd_point: mesh_sample_point(mesh, fwd_sample),
             rev_point: reference_points[rev_idx],
             rev_tri,
         }),
