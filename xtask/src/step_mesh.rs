@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use nalgebra::{Point3, Vector3};
+use rayon::prelude::*;
 use ocad_math::Tolerances;
 use ocad_step::{Driver, GeometryMapper, MappedFile};
 use ocad_tess::{BodyMesh, TessellationParams, tessellate_body};
@@ -1067,23 +1068,40 @@ fn apply_score(row: &mut Row, score: Score, tol: f64, checks: bool) -> bool {
     pass
 }
 
-fn mesh_sample_points(mesh: &Combined) -> impl Iterator<Item = [f64; 3]> + '_ {
-    mesh.vertices
-        .iter()
-        .copied()
-        .chain(mesh.triangles.iter().filter_map(move |tri| {
-            let a = mesh.vertices.get(tri[0] as usize)?;
-            let b = mesh.vertices.get(tri[1] as usize)?;
-            let c = mesh.vertices.get(tri[2] as usize)?;
-            Some(triangle_centroid(*a, *b, *c))
-        }))
+fn mesh_sample_point(mesh: &Combined, i: usize) -> [f64; 3] {
+    let nv = mesh.vertices.len();
+    if i < nv {
+        return mesh.vertices[i];
+    }
+    let tri = mesh.triangles[i - nv];
+    triangle_centroid(
+        vertex(&mesh.vertices, tri[0]),
+        vertex(&mesh.vertices, tri[1]),
+        vertex(&mesh.vertices, tri[2]),
+    )
 }
 
+/// The max over `count` independent sample points of `distance`, swept in
+/// rayon chunks — the reference repos' bulk-query shape (brepkit
+/// `pairs.par_iter().map(refine)`, popkern `par_iter().map()`): the queries
+/// are independent and `f64::max` is exact, so the chunked reduction is
+/// bit-identical to the sequential fold.
 fn max_distance(
-    points: impl Iterator<Item = [f64; 3]>,
-    mut distance: impl FnMut([f64; 3]) -> f64,
+    count: usize,
+    sample: impl Fn(usize) -> [f64; 3] + Sync,
+    distance: impl Fn([f64; 3]) -> f64 + Sync,
 ) -> f64 {
-    points.map(&mut distance).fold(0.0, f64::max)
+    const CHUNK: usize = 8192;
+    (0..count.div_ceil(CHUNK))
+        .into_par_iter()
+        .map(|c| {
+            let lo = c * CHUNK;
+            let hi = (lo + CHUNK).min(count);
+            (lo..hi)
+                .map(|i| distance(sample(i)))
+                .fold(0.0_f64, |a, b| a.max(b))
+        })
+        .reduce(|| 0.0_f64, |a, b| a.max(b))
 }
 
 fn score_truth(
@@ -1093,9 +1111,9 @@ fn score_truth(
     freeform_bvh: Option<&Bvh>,
     freeform_samples: Option<&[Point3<f64>]>,
 ) -> Score {
-    let max_fwd = max_distance(mesh_sample_points(mesh), |p| {
-        truth.distance(Point3::new(p[0], p[1], p[2]), freeform_bvh)
-    });
+    let max_fwd = max_distance(mesh.vertices.len() + mesh.triangles.len(), |i| {
+        mesh_sample_point(mesh, i)
+    }, |p| truth.distance(Point3::new(p[0], p[1], p[2]), freeform_bvh));
     let bvh = Bvh::build(&mesh.vertices, &mesh.triangles);
     let mut samples = Vec::new();
     for solid in &truth.solids {
@@ -1107,7 +1125,10 @@ fn score_truth(
     if let Some(fs) = freeform_samples {
         samples.extend_from_slice(fs);
     }
-    let max_rev = max_distance(samples.into_iter().map(|p| [p.x, p.y, p.z]), |p| {
+    let max_rev = max_distance(samples.len(), |i| {
+        let p = samples[i];
+        [p.x, p.y, p.z]
+    }, |p| {
         let d2 = bvh.distance_sq(p);
         if d2.is_finite() { d2.sqrt() } else { 0.0 }
     });
@@ -1129,11 +1150,11 @@ fn point_mesh_distance(bvh: &Bvh, p: [f64; 3]) -> f64 {
 }
 
 fn score_reference(reference: &Bvh, reference_points: &[[f64; 3]], mesh: &Combined) -> Score {
-    let max_fwd = max_distance(mesh_sample_points(mesh), |p| {
-        point_mesh_distance(reference, p)
-    });
+    let max_fwd = max_distance(mesh.vertices.len() + mesh.triangles.len(), |i| {
+        mesh_sample_point(mesh, i)
+    }, |p| point_mesh_distance(reference, p));
     let bvh = Bvh::build(&mesh.vertices, &mesh.triangles);
-    let max_rev = max_distance(reference_points.iter().copied(), |p| {
+    let max_rev = max_distance(reference_points.len(), |i| reference_points[i], |p| {
         point_mesh_distance(&bvh, p)
     });
     Score {
@@ -1204,18 +1225,23 @@ fn centroid_of(vertices: &[[f64; 3]], tri: [u32; 3]) -> [f64; 3] {
     )
 }
 
-fn build_bvh_node(
+/// Above this triangle count the two build halves run in `rayon::join` (the
+/// cadrs boolean-recursion shape); below it the recursion stays in-thread.
+const BVH_PAR_THRESHOLD: usize = 4096;
+
+/// Builds one subtree over a contiguous slice of the global primitive order,
+/// returning its nodes (root at index 0, leaf `start` relative to `order`).
+/// Splicing into the parent shifts child indices and leaf starts, so the
+/// final layout matches the sequential DFS build exactly.
+fn build_bvh_subtree(
     order: &mut [usize],
     centroids: &[[f64; 3]],
     vertices: &[[f64; 3]],
     triangles: &[[u32; 3]],
-    nodes: &mut Vec<BvhNode>,
-    start: usize,
-    end: usize,
-) -> usize {
+) -> Vec<BvhNode> {
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
-    for &idx in &order[start..end] {
+    for &idx in order.iter() {
         for &corner in &triangles[idx] {
             let p = vertex(vertices, corner);
             for k in 0..3 {
@@ -1224,15 +1250,13 @@ fn build_bvh_node(
             }
         }
     }
-    let idx = nodes.len();
-    nodes.push(BvhNode::Leaf {
-        min,
-        max,
-        start,
-        count: end - start,
-    });
-    if end - start <= 8 {
-        return idx;
+    if order.len() <= 8 {
+        return vec![BvhNode::Leaf {
+            min,
+            max,
+            start: 0,
+            count: order.len(),
+        }];
     }
     let ext = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
     let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
@@ -1242,21 +1266,55 @@ fn build_bvh_node(
     } else {
         2
     };
-    let mid = start + (end - start) / 2;
-    order[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
+    let mid = order.len() / 2;
+    order.select_nth_unstable_by(mid, |&a, &b| {
         centroids[a][axis]
             .total_cmp(&centroids[b][axis])
             .then(a.cmp(&b))
     });
-    let left = build_bvh_node(order, centroids, vertices, triangles, nodes, start, mid);
-    let right = build_bvh_node(order, centroids, vertices, triangles, nodes, mid, end);
-    nodes[idx] = BvhNode::Inner {
+    let (mut lnodes, mut rnodes) = if order.len() > BVH_PAR_THRESHOLD {
+        let (l_order, r_order) = order.split_at_mut(mid);
+        let (l, r) = rayon::join(
+            || build_bvh_subtree(l_order, centroids, vertices, triangles),
+            || build_bvh_subtree(r_order, centroids, vertices, triangles),
+        );
+        (l, r)
+    } else {
+        (
+            build_bvh_subtree(&mut order[..mid], centroids, vertices, triangles),
+            build_bvh_subtree(&mut order[mid..], centroids, vertices, triangles),
+        )
+    };
+    // The left slice shares the parent's base; the right slice starts at
+    // `mid`. Child indices shift into this subtree's own layout.
+    for node in &mut lnodes {
+        if let BvhNode::Inner { left, right, .. } = node {
+            *left += 1;
+            *right += 1;
+        }
+    }
+    let rbase = 1 + lnodes.len();
+    for node in &mut rnodes {
+        match node {
+            BvhNode::Inner { left, right, .. } => {
+                *left += rbase;
+                *right += rbase;
+            }
+            BvhNode::Leaf { start, .. } => {
+                *start += mid;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(1 + lnodes.len() + rnodes.len());
+    out.push(BvhNode::Inner {
         min,
         max,
-        left,
-        right,
-    };
-    idx
+        left: 1,
+        right: rbase,
+    });
+    out.extend(lnodes);
+    out.extend(rnodes);
+    out
 }
 
 impl<'a> Bvh<'a> {
@@ -1272,16 +1330,7 @@ impl<'a> Bvh<'a> {
                 .iter()
                 .map(|&tri| centroid_of(vertices, tri))
                 .collect();
-            let n = triangles.len();
-            build_bvh_node(
-                &mut bvh.order,
-                &centroids,
-                vertices,
-                triangles,
-                &mut bvh.nodes,
-                0,
-                n,
-            );
+            bvh.nodes = build_bvh_subtree(&mut bvh.order, &centroids, vertices, triangles);
         }
         bvh
     }
