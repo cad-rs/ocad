@@ -308,6 +308,10 @@ impl CdtBuilder {
             queued[t as usize] = false;
             pops += 1;
             if self.nodes.len() > max_points || pops > max_pops {
+                debug_line(&format!(
+                    "refine limit: nodes={} cap={max_points} pops={pops} pop_cap={max_pops}",
+                    self.nodes.len()
+                ));
                 return Err(TessError::RefinementLimit);
             }
             let Some(tri) = self.cdt.tri.get(t as usize).copied() else {
@@ -557,6 +561,10 @@ pub(crate) fn walk_face_loops(
         let mut nodes: Vec<FaceNode> = Vec::new();
         let mut prev_uv: Option<Vec2> = None;
         let mut has_edge = false;
+        // Whether the chain's last emitted node was an edge's endpoint
+        // sample: the gap-merge below only fires at edge junctions, never
+        // on interior samples.
+        let mut last_endpoint = false;
         for use_ in &loop_data.uses {
             let edge_geom = body.edge(use_.edge).map_err(|_| TessError::Missing)?;
             let samples = edge_samples
@@ -669,12 +677,40 @@ pub(crate) fn walk_face_loops(
                     }
                 }
                 let uv = Vector2::new(uv_raw.0, uv_raw.1);
+                let at_use_end = step == n - 1;
+                let mut merged_into_last = false;
                 if let Some(last) = nodes.last() {
                     if last.gid == gid && uv_close(last.uv, uv) {
-                        prev_uv = Some(last.uv);
-                        continue;
+                        merged_into_last = true;
+                    } else if step == 0
+                        && last_endpoint
+                        && (last.uv - uv).norm() <= 1e-4 * (1.0 + last.uv.norm().max(uv.norm()))
+                    {
+                        // A shared corner vertex whose two incident edge
+                        // curves disagree with each other by a modeling-noise
+                        // hair (the import already tolerates vertex gaps an
+                        // order of magnitude wider): keeping both endpoint
+                        // samples leaves a sliver segment that the
+                        // uncrossing reads as a self-crossing and splits a
+                        // phantom fragment off the chain. The reference's
+                        // wire repair merges the junction into one point.
+                        merged_into_last = true;
+                        face_debug(
+                            face,
+                            &format!(
+                                "corner gap merged: uv ({:.6},{:.6}) vs ({:.6},{:.6})",
+                                last.uv.x, last.uv.y, uv.x, uv.y
+                            ),
+                        );
                     }
                 }
+                if merged_into_last {
+                    if let Some(last) = nodes.last() {
+                        prev_uv = Some(last.uv);
+                    }
+                    continue;
+                }
+                last_endpoint = at_use_end;
                 nodes.push(FaceNode {
                     uv,
                     gid,
