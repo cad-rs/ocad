@@ -3,24 +3,26 @@
 //! interior edges and rebuilding the boundary loops and pcurves; a merged
 //! face that winds around a periodic direction keeps or rebuilds a seam
 //! path with one pcurve branch per loop direction, and faces closing a whole
-//! spherical or toroidal surface rebuild one seam-bounded fundamental loop;
-//! then edges meeting at a redundant valence-two vertex are merged into one
-//! collinear line, co-circular or co-elliptical arc, or a shared spline
-//! carrier.
+//! spherical or toroidal surface rebuild one seam-bounded fundamental loop —
+//! two hemispheres that only share equator rings synthesize the missing
+//! meridian seam and keep their pole loops; then edges meeting at a
+//! redundant valence-two vertex are merged into one collinear line,
+//! co-circular or co-elliptical arc, or a shared spline carrier.
 //!
 //! Every merge candidate is checked against the surface geometry and the
 //! outward normals at the shared edge before the faces are grouped. A group
-//! containing degenerated edges, a UV window, a non-manifold boundary or a
-//! periodic winding without a valid seam path is left untouched; a partial
-//! merge is never committed. Edge merges require the two edges to carry the
-//! same faces, lie on one line or circle, continue tangentially through the
-//! vertex and have a valid pcurve on every face that carried one.
+//! containing degenerated edges other than sphere pole loops, a UV window,
+//! a non-manifold boundary or a periodic winding without a valid seam path
+//! is left untouched; a partial merge is never committed. Edge merges
+//! require the two edges to carry the same faces, lie on one line or
+//! circle, continue tangentially through the vertex and have a valid pcurve
+//! on every face that carried one.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
 use ocad_brep::{Body, Curve3, EdgeGeometry, Pcurve, Surface};
-use ocad_geom::{Circle2, Curve2, Ellipse2, Hyperbola2, Line2, Parabola2};
+use ocad_geom::{Circle2, Circle3, Curve2, Ellipse2, Hyperbola2, Line2, Parabola2};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
@@ -88,6 +90,43 @@ struct MergedFace {
     outer: Vec<bool>,
     pcurves: Vec<Pcurve>,
     max_deviation: f64,
+    /// Topology synthesized by the plan (the whole-sphere meridian seam):
+    /// ids live beyond the source body's ranges and resolve during the
+    /// rebuild.
+    new_vertices: Vec<(VertexId, Point3<f64>)>,
+    new_edges: Vec<NewEdgeSpec>,
+}
+
+/// One edge a plan synthesized: geometry plus the endpoints (either source
+/// vertices reused from pole loops, or ids from the same synthesized batch).
+struct NewEdgeSpec {
+    edge: EdgeId,
+    start: VertexId,
+    end: VertexId,
+    curve: Curve3,
+    range: (f64, f64),
+    tolerance: f64,
+}
+
+/// Allocates ids beyond the source body's ranges for topology a plan
+/// synthesizes; the rebuild turns them into real ids through the maps.
+struct SyntheticIds {
+    vertex: u32,
+    edge: u32,
+}
+
+impl SyntheticIds {
+    fn take_vertex(&mut self) -> VertexId {
+        let id = VertexId(self.vertex);
+        self.vertex += 1;
+        id
+    }
+
+    fn take_edge(&mut self) -> EdgeId {
+        let id = EdgeId(self.edge);
+        self.edge += 1;
+        id
+    }
 }
 
 struct MergedGroup {
@@ -111,6 +150,8 @@ struct PeriodicSeamPlan {
     pcurves: Vec<Pcurve>,
     kept_edges: BTreeSet<EdgeId>,
     max_deviation: f64,
+    new_vertices: Vec<(VertexId, Point3<f64>)>,
+    new_edges: Vec<NewEdgeSpec>,
 }
 
 /// Merges adjacent faces lying on the same underlying surface (H-11).
@@ -123,9 +164,11 @@ struct PeriodicSeamPlan {
 /// a periodic analytic surface reconstructs a seam path through internal or
 /// existing seam edges and attaches one pcurve branch per loop direction; a
 /// group closing a whole sphere or torus rebuilds a single seam-bounded
-/// fundamental loop instead of an empty boundary. Faces with degenerated
-/// edges, a rectangular UV window or non-manifold boundaries are left as
-/// they are; a group is merged only when its result is topologically valid.
+/// fundamental loop instead of an empty boundary — hemispheres that only
+/// share equator rings get a synthesized meridian seam with reused pole
+/// vertices. Faces with degenerated edges other than sphere pole loops, a
+/// rectangular UV window or non-manifold boundaries are left as they are; a
+/// group is merged only when its result is topologically valid.
 pub fn unify_same_domain(
     body: &Body,
     options: &HealingOptions,
@@ -175,8 +218,14 @@ pub fn unify_same_domain(
                         .entry(use_.edge)
                         .or_default()
                         .push((loop_index, use_.sense));
-                    if body.edge(use_.edge).is_err()
-                        || body.edge(use_.edge).is_ok_and(|edge| edge.degenerated)
+                    let Ok(edge_geometry) = body.edge(use_.edge) else {
+                        eligible = false;
+                        continue;
+                    };
+                    // A degenerated edge only joins a group as a sphere pole
+                    // loop; any other collapse keeps the face out.
+                    if edge_geometry.degenerated
+                        && !sphere_pole_vertex(body, use_.edge, &geometry.surface, t)
                     {
                         eligible = false;
                     }
@@ -279,8 +328,12 @@ pub fn unify_same_domain(
     let mut removed_edges: BTreeSet<EdgeId> = BTreeSet::new();
     let mut faces_merged = 0usize;
     let mut max_deviation = recognized_deviation;
+    let mut synthetic = SyntheticIds {
+        vertex: topo.len_vertices() as u32,
+        edge: topo.len_edges() as u32,
+    };
     for members in &groups {
-        let Some(group) = merge_group(body, members, &edge_uses, options)? else {
+        let Some(group) = merge_group(body, members, &edge_uses, &mut synthetic, options)? else {
             continue;
         };
         faces_merged += group.members.len() - 1;
@@ -325,6 +378,11 @@ pub fn unify_same_domain(
 
     let mut used_vertices: BTreeSet<VertexId> = BTreeSet::new();
     for &edge in &used_edges {
+        // Plan-synthesized edges carry no source topology; their endpoints
+        // come from the plans below.
+        if edge.0 as usize >= topo.len_edges() {
+            continue;
+        }
         let start = topo
             .edge_start(edge)
             .ok_or(HealError::Missing("edge start"))?;
@@ -341,8 +399,19 @@ pub fn unify_same_domain(
             .map_err(|_| HealError::Missing("vertex point"))?;
         vertex_map.insert(vertex, out.add_vertex(point));
     }
+    for merged in merged_at.values() {
+        for &(vertex, point) in &merged.new_vertices {
+            if vertex_map.contains_key(&vertex) {
+                continue;
+            }
+            vertex_map.insert(vertex, out.add_vertex(point));
+        }
+    }
     let mut edge_map: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
     for &edge in &used_edges {
+        if edge.0 as usize >= topo.len_edges() {
+            continue;
+        }
         let geometry = body
             .edge(edge)
             .map_err(|_| HealError::Missing("edge geometry"))?;
@@ -370,6 +439,20 @@ pub fn unify_same_domain(
             .ok_or(HealError::Rebuild("edge"))?
         };
         edge_map.insert(edge, new_edge);
+    }
+    for merged in merged_at.values() {
+        for spec in &merged.new_edges {
+            let start = *vertex_map
+                .get(&spec.start)
+                .ok_or(HealError::Rebuild("synthesized edge start"))?;
+            let end = *vertex_map
+                .get(&spec.end)
+                .ok_or(HealError::Rebuild("synthesized edge end"))?;
+            let new_edge = out
+                .add_edge(start, end, spec.curve.clone(), spec.range, spec.tolerance)
+                .ok_or(HealError::Rebuild("synthesized edge"))?;
+            edge_map.insert(spec.edge, new_edge);
+        }
     }
 
     let mut face_map: Vec<Option<FaceId>> = vec![None; face_count];
@@ -526,6 +609,7 @@ fn merge_group(
     body: &Body,
     members: &[FaceId],
     edge_uses: &BTreeMap<EdgeId, Vec<(FaceId, Sense)>>,
+    synthetic: &mut SyntheticIds,
     options: &HealingOptions,
 ) -> Result<Option<MergedGroup>, HealError> {
     let t = options.tolerances;
@@ -599,13 +683,24 @@ fn merge_group(
             !internal.contains(&edge) && !member_seams.contains(&edge)
         })
         .collect();
-    if surviving.is_empty() {
+    let surviving_poles: Vec<EdgeId> = surviving
+        .iter()
+        .filter(|&index| {
+            body.edge(records[*index].edge)
+                .is_ok_and(|geometry| geometry.degenerated)
+        })
+        .map(|&index| records[index].edge)
+        .collect();
+    let survivors_are_poles = !surviving.is_empty() && surviving_poles.len() == surviving.len();
+    if surviving.is_empty() || survivors_are_poles {
         let Some(plan) = closed_surface_plan(
             body,
             &rep_surface,
             &internal,
             &member_seams,
+            &surviving_poles,
             edge_uses,
+            synthetic,
             options,
         ) else {
             return Ok(None);
@@ -625,9 +720,16 @@ fn merge_group(
                 outer: plan.outer,
                 pcurves: plan.pcurves,
                 max_deviation: plan.max_deviation,
+                new_vertices: plan.new_vertices,
+                new_edges: plan.new_edges,
             },
             internal_edges: remaining,
         }));
+    }
+    // A boundary mixing pole loops with real edges never chains into valid
+    // cycles; leave the group alone.
+    if !surviving_poles.is_empty() {
+        return Ok(None);
     }
 
     let mut ends: BTreeMap<usize, (VertexId, VertexId)> = BTreeMap::new();
@@ -839,6 +941,8 @@ fn merge_group(
             outer: outer_flags,
             pcurves,
             max_deviation,
+            new_vertices: Vec::new(),
+            new_edges: Vec::new(),
         },
         internal_edges,
     }))
@@ -2246,29 +2350,271 @@ fn cycle_adjacent_iso_u(
     edge_is_iso_u(body, surface, leaving, period) || edge_is_iso_u(body, surface, arriving, period)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn closed_surface_plan(
     body: &Body,
     surface: &Surface,
     internal: &BTreeSet<EdgeId>,
     member_seams: &BTreeSet<EdgeId>,
+    pole_edges: &[EdgeId],
     edge_uses: &BTreeMap<EdgeId, Vec<(FaceId, Sense)>>,
+    synthetic: &mut SyntheticIds,
     options: &HealingOptions,
 ) -> Option<PeriodicSeamPlan> {
     match surface {
         Surface::Sphere(_) => {
-            if !member_seams.is_empty() {
-                return None;
+            if member_seams.is_empty() && pole_edges.is_empty() {
+                if let Some(plan) = closed_sphere_plan(body, surface, internal, edge_uses, options)
+                {
+                    return Some(plan);
+                }
             }
-            closed_sphere_plan(body, surface, internal, edge_uses, options)
+            closed_sphere_cap_plan(
+                body, surface, internal, pole_edges, edge_uses, synthetic, options,
+            )
         }
         Surface::Torus(_) => {
-            if member_seams.is_empty() {
+            if member_seams.is_empty() || !pole_edges.is_empty() {
                 return None;
             }
             closed_torus_plan(body, surface, internal, member_seams, edge_uses, options)
         }
         _ => None,
     }
+}
+
+/// Whether the edge is degenerated onto one of the sphere's poles: such
+/// pole loops may join a merge group (they survive into the whole-sphere
+/// plan); any other degenerated edge keeps its face out of every group.
+fn sphere_pole_vertex(body: &Body, edge: EdgeId, surface: &Surface, t: Tolerances) -> bool {
+    let Surface::Sphere(sphere) = surface else {
+        return false;
+    };
+    let Some(vertex) = body.topo().edge_start(edge) else {
+        return false;
+    };
+    let Ok(point) = body.point(vertex) else {
+        return false;
+    };
+    let Ok(geometry) = body.edge(edge) else {
+        return false;
+    };
+    let allowed = t.linear.max(geometry.tolerance).max(1.0e-9);
+    let poles = sphere.z_dir() * sphere.radius();
+    let center = sphere.center();
+    (point - (center + poles)).norm() <= allowed || (point - (center - poles)).norm() <= allowed
+}
+
+/// The unwrapped u span an edge covers on the surface plus its latitude
+/// band: samples the curve, unwrapping each projection onto the branch
+/// nearest the previous sample.
+fn edge_u_span(geometry: &EdgeGeometry, surface: &Surface, period: f64) -> Option<(f64, f64, f64)> {
+    if geometry.degenerated || period <= 0.0 {
+        return None;
+    }
+    let (t0, t1) = geometry.range;
+    if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+        return None;
+    }
+    const SAMPLES: usize = 16;
+    let mut previous: Option<f64> = None;
+    let mut first_u = 0.0;
+    let mut last_u = 0.0;
+    let (mut v_lo, mut v_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for step in 0..=SAMPLES {
+        let fraction = step as f64 / SAMPLES as f64;
+        let t = t0 + (t1 - t0) * fraction;
+        let point = geometry.curve.point(t).ok()?;
+        let (u_raw, v) = project_point_to_surface(surface, point)?;
+        let u = match previous {
+            Some(before) => unwrap_u(before, u_raw, period),
+            None => u_raw,
+        };
+        if previous.is_none() {
+            first_u = u;
+        }
+        last_u = u;
+        previous = Some(u);
+        v_lo = v_lo.min(v);
+        v_hi = v_hi.max(v);
+    }
+    Some((last_u - first_u, v_lo, v_hi))
+}
+
+/// Whole-sphere merge for hemispherical faces that only share equator
+/// rings: no group edge runs pole to pole, so the fundamental loop cannot
+/// reuse an existing seam. The plan synthesizes one meridian edge between
+/// the poles (reusing pole-loop vertices where present), keeps the input
+/// pole loops, and drops the shared ring. The reference kernel refuses
+/// this shape outright and leaves the halves split; the reference sweep
+/// kernel's STEP importer instead manufactures exactly this seam for a
+/// sphere bounded by pole loops only, and its general merge path
+/// manufactures fresh iso-u seams the same way.
+fn closed_sphere_cap_plan(
+    body: &Body,
+    surface: &Surface,
+    internal: &BTreeSet<EdgeId>,
+    pole_edges: &[EdgeId],
+    edge_uses: &BTreeMap<EdgeId, Vec<(FaceId, Sense)>>,
+    synthetic: &mut SyntheticIds,
+    options: &HealingOptions,
+) -> Option<PeriodicSeamPlan> {
+    let Surface::Sphere(sphere) = surface else {
+        return None;
+    };
+    let period = u_period(surface);
+    if !period.is_finite() || period <= 0.0 {
+        return None;
+    }
+    let t = options.tolerances;
+    // Exactly one shared ring must close the full turn in u; several rings
+    // (banded spheres) or a partial arc leave the union short of the whole
+    // surface.
+    if internal.len() != 1 {
+        return None;
+    }
+    let ring = *internal.iter().next()?;
+    let ring_geometry = body.edge(ring).ok()?;
+    if ring_geometry.degenerated {
+        return None;
+    }
+    let (span, v_lo, v_hi) = edge_u_span(ring_geometry, surface, period)?;
+    let ring_allowed = t.linear.max(ring_geometry.tolerance).max(1.0e-9);
+    let angular = ring_allowed / sphere.radius();
+    let v_mean = 0.5 * (v_lo + v_hi);
+    // The ring stays at one latitude away from the poles and covers the
+    // whole turn (a tolerance for the sampled unwrap).
+    if v_hi - v_lo > angular
+        || 0.5 * std::f64::consts::PI - v_mean.abs() <= angular
+        || (span - period).abs() > 0.05 * period
+    {
+        return None;
+    }
+    let center = sphere.center();
+    let radius = sphere.radius();
+    let z = sphere.z_dir();
+    let north_point = center + z * radius;
+    let south_point = center - z * radius;
+    let mut north_vertex = None;
+    let mut south_vertex = None;
+    let mut pole_loops = Vec::with_capacity(pole_edges.len());
+    for &edge in pole_edges {
+        let geometry = body.edge(edge).ok()?;
+        if !geometry.degenerated {
+            return None;
+        }
+        // A pole belongs to one loop use across the body.
+        if edge_uses.get(&edge).is_none_or(|uses| uses.len() != 1) {
+            return None;
+        }
+        let vertex = body.topo().edge_start(edge)?;
+        let Ok(point) = body.point(vertex) else {
+            return None;
+        };
+        let pole_allowed = t.linear.max(geometry.tolerance).max(1.0e-9);
+        if (point - north_point).norm() <= pole_allowed {
+            north_vertex.get_or_insert(vertex);
+        } else if (point - south_point).norm() <= pole_allowed {
+            south_vertex.get_or_insert(vertex);
+        } else {
+            return None;
+        }
+        pole_loops.push(Loop {
+            uses: vec![EdgeUse {
+                edge,
+                sense: Sense::Forward,
+            }],
+        });
+    }
+    let mut new_vertices = Vec::new();
+    let south = match south_vertex {
+        Some(vertex) => vertex,
+        None => {
+            let vertex = synthetic.take_vertex();
+            new_vertices.push((vertex, south_point));
+            vertex
+        }
+    };
+    let north = match north_vertex {
+        Some(vertex) => vertex,
+        None => {
+            let vertex = synthetic.take_vertex();
+            new_vertices.push((vertex, north_point));
+            vertex
+        }
+    };
+    let seam = synthetic.take_edge();
+    let meridian = Curve3::Circle(Circle3::try_new(center, sphere.x_dir(), z, radius).ok()?);
+    let range = (-0.5 * std::f64::consts::PI, 0.5 * std::f64::consts::PI);
+    let tolerance = t.linear.max(1.0e-9);
+    let (_, v_south) = project_point_to_surface(surface, south_point)?;
+    let (_, v_north) = project_point_to_surface(surface, north_point)?;
+    let curve_forward =
+        linear_uv_curve(Point2::new(0.0, v_south), Point2::new(0.0, v_north), range)?;
+    let curve_reversed = linear_uv_curve(
+        Point2::new(period, v_south),
+        Point2::new(period, v_north),
+        range,
+    )?;
+    let seam_geometry = EdgeGeometry {
+        curve: meridian.clone(),
+        range,
+        tolerance,
+        degenerated: false,
+    };
+    let deviation_forward = pcurve_fit_deviation(&curve_forward, &seam_geometry, surface, 8);
+    let deviation_reversed = pcurve_fit_deviation(&curve_reversed, &seam_geometry, surface, 8);
+    if !deviation_forward.is_finite()
+        || deviation_forward > tolerance
+        || !deviation_reversed.is_finite()
+        || deviation_reversed > tolerance
+    {
+        return None;
+    }
+    let mut loops = vec![Loop {
+        uses: vec![
+            EdgeUse {
+                edge: seam,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: seam,
+                sense: Sense::Reversed,
+            },
+        ],
+    }];
+    loops.extend(pole_loops);
+    let mut outer = vec![true];
+    outer.extend(std::iter::repeat_n(false, loops.len() - 1));
+    Some(PeriodicSeamPlan {
+        loops,
+        outer,
+        pcurves: vec![
+            Pcurve {
+                edge: seam,
+                curve: curve_forward,
+                range,
+                sense: Some(Sense::Forward),
+            },
+            Pcurve {
+                edge: seam,
+                curve: curve_reversed,
+                range,
+                sense: Some(Sense::Reversed),
+            },
+        ],
+        kept_edges: BTreeSet::new(),
+        max_deviation: deviation_forward.max(deviation_reversed),
+        new_vertices,
+        new_edges: vec![NewEdgeSpec {
+            edge: seam,
+            start: south,
+            end: north,
+            curve: meridian,
+            range,
+            tolerance,
+        }],
+    })
 }
 
 fn closed_sphere_plan(
@@ -2392,6 +2738,8 @@ fn closed_sphere_plan(
             pcurves,
             kept_edges,
             max_deviation: deviation_forward.max(deviation_reversed),
+            new_vertices: Vec::new(),
+            new_edges: Vec::new(),
         });
     }
     None
@@ -2735,6 +3083,8 @@ fn closed_torus_plan(
             pcurves,
             kept_edges,
             max_deviation,
+            new_vertices: Vec::new(),
+            new_edges: Vec::new(),
         });
     }
     None
@@ -3123,6 +3473,8 @@ fn periodic_seam_plan(
         pcurves: seam_pcurves,
         kept_edges,
         max_deviation,
+        new_vertices: Vec::new(),
+        new_edges: Vec::new(),
     })
 }
 
@@ -4411,6 +4763,454 @@ mod tests {
                 );
             }
         }
+        assert!(analyze(&repair.body, &options).is_valid());
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::SameDomainUnified {
+                faces_merged: 1,
+                edges_removed: 1,
+            }
+        )));
+        let volume = ocad_topoalgo::face_volume(
+            &repair.body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        let expected = 4.0 * std::f64::consts::PI / 3.0;
+        assert!((volume - expected).abs() < 1.0e-9, "volume {volume}");
+    }
+
+    fn sphere_equator_caps_with_poles() -> Body {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let tau = std::f64::consts::TAU;
+        let equator_vertex = body.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let equator = Circle3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let equator_edge = body
+            .add_edge(
+                equator_vertex,
+                equator_vertex,
+                Curve3::Circle(equator),
+                (0.0, tau),
+                t.linear,
+            )
+            .unwrap();
+        let north = body.add_vertex(Point3::new(0.0, 0.0, 1.0));
+        let south = body.add_vertex(Point3::new(0.0, 0.0, -1.0));
+        let pole_north = body.add_degenerated_edge(north, t.linear).unwrap();
+        let pole_south = body.add_degenerated_edge(south, t.linear).unwrap();
+        let sphere = Sphere::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        let face_north = body.add_face(
+            vec![
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: equator_edge,
+                        sense: Sense::Forward,
+                    }],
+                },
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: pole_north,
+                        sense: Sense::Forward,
+                    }],
+                },
+            ],
+            Surface::Sphere(sphere.clone()),
+            true,
+            t.linear,
+        );
+        let face_south = body.add_face(
+            vec![
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: equator_edge,
+                        sense: Sense::Reversed,
+                    }],
+                },
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: pole_south,
+                        sense: Sense::Forward,
+                    }],
+                },
+            ],
+            Surface::Sphere(sphere),
+            true,
+            t.linear,
+        );
+        body.add_shell(
+            vec![
+                FaceUse {
+                    face: face_north,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: face_south,
+                    sense: Sense::Forward,
+                },
+            ],
+            t.linear,
+        );
+        body
+    }
+
+    #[test]
+    fn sphere_equator_caps_with_pole_loops_merge_into_a_seam_bounded_ball() {
+        let body = sphere_equator_caps_with_poles();
+        let options = HealingOptions::new(Tolerances::spike());
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        // The synthesized seam plus the two kept pole loops.
+        assert_eq!(repair.body.topo().len_edges(), 3);
+        assert_eq!(repair.body.topo().len_vertices(), 2);
+        let face = FaceId(0);
+        let loops = repair.body.topo().face_loops(face).unwrap();
+        assert_eq!(loops.len(), 3);
+        assert_eq!(loops[0].uses.len(), 2);
+        let seam = loops[0].uses[0].edge;
+        assert_eq!(loops[0].uses[1].edge, seam);
+        assert_ne!(loops[0].uses[0].sense, loops[0].uses[1].sense);
+        for pole_loop in &loops[1..] {
+            assert_eq!(pole_loop.uses.len(), 1);
+            let geometry = repair.body.edge(pole_loop.uses[0].edge).unwrap();
+            assert!(geometry.degenerated);
+            assert_ne!(pole_loop.uses[0].edge, seam);
+        }
+        let branches: Vec<&Pcurve> = repair.body.face_pcurves(face, seam).collect();
+        assert_eq!(branches.len(), 2);
+        let tau = std::f64::consts::TAU;
+        let geometry = repair.body.edge(seam).unwrap();
+        let mid = 0.5 * (geometry.range.0 + geometry.range.1);
+        let forward = repair
+            .body
+            .edge_parameter_to_uv_for_use(face, seam, Sense::Forward, mid)
+            .unwrap();
+        let reversed = repair
+            .body
+            .edge_parameter_to_uv_for_use(face, seam, Sense::Reversed, mid)
+            .unwrap();
+        assert!(
+            ((forward.x - reversed.x).abs() - tau).abs() < 1.0e-9,
+            "seam branches {forward:?} {reversed:?}"
+        );
+        assert!((forward.y - reversed.y).abs() < 1.0e-9);
+        let surface = &repair.body.face(face).unwrap().surface;
+        for branch in &branches {
+            for step in 0..=4 {
+                let t = branch.range.0 + (branch.range.1 - branch.range.0) * step as f64 / 4.0;
+                let uv = branch.curve.point(t);
+                let on_surface = surface.point(uv.x, uv.y).unwrap();
+                let on_edge = geometry.curve.point(t).unwrap();
+                assert!(
+                    (on_surface - on_edge).norm() < 1.0e-9,
+                    "sphere seam pcurve deviation at {t}: {uv:?}"
+                );
+            }
+        }
+        assert!(analyze(&repair.body, &options).is_valid());
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::SameDomainUnified {
+                faces_merged: 1,
+                edges_removed: 1,
+            }
+        )));
+        let volume = ocad_topoalgo::face_volume(
+            &repair.body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        let expected = 4.0 * std::f64::consts::PI / 3.0;
+        assert!((volume - expected).abs() < 1.0e-9, "volume {volume}");
+    }
+
+    fn sphere_equator_caps_with_own_seams() -> Body {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let tau = std::f64::consts::TAU;
+        let pi = std::f64::consts::PI;
+        let equator_vertex = body.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let north = body.add_vertex(Point3::new(0.0, 0.0, 1.0));
+        let south = body.add_vertex(Point3::new(0.0, 0.0, -1.0));
+        let equator = Circle3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let equator_edge = body
+            .add_edge(
+                equator_vertex,
+                equator_vertex,
+                Curve3::Circle(equator),
+                (0.0, tau),
+                t.linear,
+            )
+            .unwrap();
+        // Each cap carries its own quarter meridian seam (equator to pole),
+        // used twice inside the face's single wire like a swept half-ball.
+        let meridian = Circle3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        let seam_north = body
+            .add_edge(
+                equator_vertex,
+                north,
+                Curve3::Circle(meridian.clone()),
+                (0.0, 0.5 * pi),
+                t.linear,
+            )
+            .unwrap();
+        let seam_south = body
+            .add_edge(
+                south,
+                equator_vertex,
+                Curve3::Circle(meridian),
+                (-0.5 * pi, 0.0),
+                t.linear,
+            )
+            .unwrap();
+        let pole_north = body.add_degenerated_edge(north, t.linear).unwrap();
+        let pole_south = body.add_degenerated_edge(south, t.linear).unwrap();
+        let sphere = Sphere::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        let face_north = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: seam_north,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: pole_north,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: seam_north,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: equator_edge,
+                        sense: Sense::Forward,
+                    },
+                ],
+            }],
+            Surface::Sphere(sphere.clone()),
+            true,
+            t.linear,
+        );
+        let face_south = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: seam_south,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: pole_south,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: seam_south,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: equator_edge,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            Surface::Sphere(sphere),
+            true,
+            t.linear,
+        );
+        body.add_shell(
+            vec![
+                FaceUse {
+                    face: face_north,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: face_south,
+                    sense: Sense::Forward,
+                },
+            ],
+            t.linear,
+        );
+        body
+    }
+
+    #[test]
+    fn sphere_equator_caps_with_own_seams_and_poles_merge() {
+        let body = sphere_equator_caps_with_own_seams();
+        let options = HealingOptions::new(Tolerances::spike());
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        // The own quarter meridians and the shared equator all vanish; only
+        // the synthesized seam and the two pole edges survive.
+        assert_eq!(repair.body.topo().len_edges(), 3);
+        assert_eq!(repair.body.topo().len_vertices(), 2);
+        let face = FaceId(0);
+        let loops = repair.body.topo().face_loops(face).unwrap();
+        assert_eq!(loops.len(), 3);
+        assert_eq!(loops[0].uses.len(), 2);
+        assert_eq!(loops[0].uses[0].edge, loops[0].uses[1].edge);
+        for pole_loop in &loops[1..] {
+            assert_eq!(pole_loop.uses.len(), 1);
+            assert!(
+                repair
+                    .body
+                    .edge(pole_loop.uses[0].edge)
+                    .unwrap()
+                    .degenerated
+            );
+        }
+        assert!(analyze(&repair.body, &options).is_valid());
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::SameDomainUnified {
+                faces_merged: 1,
+                edges_removed: 1,
+            }
+        )));
+        let volume = ocad_topoalgo::face_volume(
+            &repair.body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        let expected = 4.0 * std::f64::consts::PI / 3.0;
+        assert!((volume - expected).abs() < 1.0e-9, "volume {volume}");
+    }
+
+    fn sphere_equator_caps_without_poles() -> Body {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let tau = std::f64::consts::TAU;
+        let equator_vertex = body.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let equator = Circle3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let equator_edge = body
+            .add_edge(
+                equator_vertex,
+                equator_vertex,
+                Curve3::Circle(equator),
+                (0.0, tau),
+                t.linear,
+            )
+            .unwrap();
+        let sphere = Sphere::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        let face_north = body.add_face(
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge: equator_edge,
+                    sense: Sense::Forward,
+                }],
+            }],
+            Surface::Sphere(sphere.clone()),
+            true,
+            t.linear,
+        );
+        let face_south = body.add_face(
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge: equator_edge,
+                    sense: Sense::Reversed,
+                }],
+            }],
+            Surface::Sphere(sphere),
+            true,
+            t.linear,
+        );
+        body.add_shell(
+            vec![
+                FaceUse {
+                    face: face_north,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: face_south,
+                    sense: Sense::Forward,
+                },
+            ],
+            t.linear,
+        );
+        body
+    }
+
+    #[test]
+    fn sphere_equator_caps_without_poles_synthesize_seam_and_poles() {
+        let body = sphere_equator_caps_without_poles();
+        let options = HealingOptions::new(Tolerances::spike());
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        assert_eq!(repair.body.topo().len_edges(), 1);
+        // Both pole vertices come from the synthesized seam.
+        assert_eq!(repair.body.topo().len_vertices(), 2);
+        let face = FaceId(0);
+        let loops = repair.body.topo().face_loops(face).unwrap();
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].uses.len(), 2);
+        let seam = loops[0].uses[0].edge;
+        assert_eq!(loops[0].uses[1].edge, seam);
+        let topo = repair.body.topo();
+        let start = topo.edge_start(seam).unwrap();
+        let end = topo.edge_end(seam).unwrap();
+        assert!(
+            (repair.body.point(start).unwrap() - Point3::new(0.0, 0.0, -1.0)).norm() < 1.0e-9,
+            "seam starts at the south pole"
+        );
+        assert!(
+            (repair.body.point(end).unwrap() - Point3::new(0.0, 0.0, 1.0)).norm() < 1.0e-9,
+            "seam ends at the north pole"
+        );
         assert!(analyze(&repair.body, &options).is_valid());
         assert!(repair.report.actions.iter().any(|action| matches!(
             action,

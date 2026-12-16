@@ -2221,6 +2221,156 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn round_trips_a_seam_bounded_whole_sphere_with_pole_loops() {
+        // The shape the whole-sphere heal merge emits: one meridian seam
+        // with two period-apart pcurve branches plus one degenerate pole
+        // loop per pole.
+        let tols = Tolerances::spike();
+        let mut b = ocad_build::BodyBuilder::new();
+        let south = b.add_vertex(Point3::new(0.0, 0.0, -1.0));
+        let north = b.add_vertex(Point3::new(0.0, 0.0, 1.0));
+        let meridian = ocad_geom::Circle3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        let seam = b
+            .add_edge(
+                Curve3::Circle(meridian),
+                (-0.5 * std::f64::consts::PI, 0.5 * std::f64::consts::PI),
+                south,
+                north,
+                &tols,
+            )
+            .unwrap();
+        let pole_north = b.add_degenerated_edge(north, &tols).unwrap();
+        let pole_south = b.add_degenerated_edge(south, &tols).unwrap();
+        let sphere = ocad_geom::Sphere::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        let face = b
+            .add_face(
+                Surface::Sphere(sphere),
+                true,
+                vec![
+                    Loop {
+                        uses: vec![
+                            ocad_topo::EdgeUse {
+                                edge: seam,
+                                sense: ocad_topo::Sense::Forward,
+                            },
+                            ocad_topo::EdgeUse {
+                                edge: seam,
+                                sense: ocad_topo::Sense::Reversed,
+                            },
+                        ],
+                    },
+                    Loop {
+                        uses: vec![ocad_topo::EdgeUse {
+                            edge: pole_north,
+                            sense: ocad_topo::Sense::Forward,
+                        }],
+                    },
+                    Loop {
+                        uses: vec![ocad_topo::EdgeUse {
+                            edge: pole_south,
+                            sense: ocad_topo::Sense::Forward,
+                        }],
+                    },
+                ],
+                &tols,
+            )
+            .unwrap();
+        b.set_face_outer(face, vec![true, false, false]).unwrap();
+        let half_pi = 0.5 * std::f64::consts::PI;
+        let tau = std::f64::consts::TAU;
+        // The line parameter is the edge parameter: origin at t = 0, unit
+        // rise, so v(t) = t on both branches; the reversed branch sits a
+        // whole turn away in u.
+        let up = Curve2::Line(
+            ocad_geom::Line2::try_new(Point2::new(0.0, 0.0), Vector2::new(0.0, 1.0)).unwrap(),
+        );
+        let down = Curve2::Line(
+            ocad_geom::Line2::try_new(Point2::new(tau, 0.0), Vector2::new(0.0, 1.0)).unwrap(),
+        );
+        let seam_range = (-half_pi, half_pi);
+        b.add_face_pcurve_with_sense(
+            face,
+            seam,
+            up.clone(),
+            seam_range,
+            Some(ocad_topo::Sense::Forward),
+        )
+        .unwrap();
+        b.add_face_pcurve_with_sense(
+            face,
+            seam,
+            down.clone(),
+            seam_range,
+            Some(ocad_topo::Sense::Reversed),
+        )
+        .unwrap();
+        b.add_shell(
+            vec![ocad_topo::FaceUse {
+                face,
+                sense: ocad_topo::Sense::Forward,
+            }],
+            &tols,
+        )
+        .unwrap();
+        let body = b.build();
+        let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("SEAM_CURVE("), "no seam curve:\n{text}");
+        assert!(
+            text.contains("VERTEX_LOOP("),
+            "no pole vertex loops:\n{text}"
+        );
+        let back = &read_bodies(&text)[0];
+        assert_eq!(back.topo().len_faces(), 1);
+        assert_eq!(back.topo().len_edges(), 3);
+        assert_eq!(back.topo().len_vertices(), 2);
+        let loops = back.topo().face_loops(FaceId(0)).unwrap();
+        assert_eq!(loops.len(), 3);
+        assert_eq!(loops[0].uses.len(), 2);
+        let back_seam = loops[0].uses[0].edge;
+        let branches: Vec<_> = back.face_pcurves(FaceId(0), back_seam).collect();
+        assert_eq!(branches.len(), 2, "seam lost a pcurve branch");
+        // Each branch stays at one longitude; the two longitudes differ by a
+        // whole turn. The reader may re-base the parameter window, so both
+        // evaluations ride the branch's own range.
+        let u: Vec<f64> = branches
+            .iter()
+            .map(|p| {
+                let lo = p.range.0.min(p.range.1);
+                let hi = p.range.0.max(p.range.1);
+                let a = p.curve.point(lo);
+                let b = p.curve.point(hi);
+                assert!((a.x - b.x).abs() < 1e-9, "branch drifts in u: {a:?} {b:?}");
+                assert!(
+                    ((a.y + half_pi).abs() < 1e-9 && (b.y - half_pi).abs() < 1e-9)
+                        || ((b.y + half_pi).abs() < 1e-9 && (a.y - half_pi).abs() < 1e-9),
+                    "branch v must span the poles: {a:?} {b:?}"
+                );
+                a.x
+            })
+            .collect();
+        assert!(
+            ((u[0] - u[1]).abs() - tau).abs() < 1e-9,
+            "branch u must differ by a whole turn: {u:?}"
+        );
+        for pole_loop in &loops[1..] {
+            assert!(back.edge(pole_loop.uses[0].edge).unwrap().degenerated);
+        }
+    }
+
+    #[test]
     fn writes_an_assembly_tree_with_occurrence_transforms() {
         let base = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
         let post = box_solid([2.0, 0.0, 0.0], 2.0, 2.0, 2.0).unwrap();
