@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Point2, Point3, Vector2, Vector3};
-use ocad_brep::{Body, Curve3, EdgeGeometry, FaceGeometry, Pcurve, Surface};
+use ocad_brep::{Body, Curve3, EdgeGeometry, Pcurve, Surface};
 use ocad_geom::{Circle2, Curve2, Line2};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
@@ -109,8 +109,13 @@ pub fn unify_same_domain(
 ) -> Result<SameDomainRepair, HealError> {
     validate_options(options)?;
     let t = options.tolerances;
-    let topo = body.topo();
     let defects = analyze(body, options).defects;
+    let recognized = crate::recognize::recognize_analytic(body, options)?;
+    let recognized_surfaces = recognized.surfaces;
+    let recognized_curves = recognized.curves;
+    let recognized_deviation = recognized.max_deviation;
+    let body = &recognized.body;
+    let topo = body.topo();
     let face_count = topo.len_faces();
 
     let mut shell_uses: Vec<Vec<(ShellId, Sense)>> = vec![Vec::new(); face_count];
@@ -239,7 +244,7 @@ pub fn unify_same_domain(
     let mut group_rep: Vec<Option<FaceId>> = vec![None; face_count];
     let mut removed_edges: BTreeSet<EdgeId> = BTreeSet::new();
     let mut faces_merged = 0usize;
-    let mut max_deviation = 0.0f64;
+    let mut max_deviation = recognized_deviation;
     for members in &groups {
         let Some(group) = merge_group(body, members, options)? else {
             continue;
@@ -464,6 +469,12 @@ pub fn unify_same_domain(
         actions.push(HealAction::RedundantEdgesMerged {
             edges_merged: edge_stats.edges_merged,
             vertices_removed: edge_stats.vertices_removed,
+        });
+    }
+    if recognized_surfaces > 0 || recognized_curves > 0 {
+        actions.push(HealAction::AnalyticRecognized {
+            surfaces: recognized_surfaces,
+            curves: recognized_curves,
         });
     }
     Ok(SameDomainRepair {
@@ -1254,8 +1265,12 @@ fn apply_edge_pair(
             .iter()
             .any(|pcurve| pcurve.edge == e1 || pcurve.edge == e2);
         let new_pcurve = if had_pcurve {
-            let Some((curve, deviation)) = build_face_pcurve(geometry, &merged_geometry, options)
-            else {
+            let Some((curve, deviation)) = build_face_pcurve(
+                &geometry.surface,
+                geometry.tolerance,
+                &merged_geometry,
+                options,
+            ) else {
                 return Ok(None);
             };
             total_deviation = total_deviation.max(deviation);
@@ -1458,17 +1473,18 @@ fn apply_edge_pair(
     Ok(Some((out, total_deviation)))
 }
 
-fn build_face_pcurve(
-    geometry: &FaceGeometry,
+pub(crate) fn build_face_pcurve(
+    surface: &Surface,
+    face_tolerance: f64,
     merged: &EdgeGeometry,
     options: &HealingOptions,
 ) -> Option<(Curve2, f64)> {
     let t = options.tolerances;
-    let allowed = t.linear.max(merged.tolerance).max(geometry.tolerance);
-    let analytic = match (&geometry.surface, &merged.curve) {
+    let allowed = t.linear.max(merged.tolerance).max(face_tolerance);
+    let analytic = match (surface, &merged.curve) {
         (Surface::Plane(_), Curve3::Line(line)) => {
-            let a = project_point_to_surface(&geometry.surface, line.point(0.0))?;
-            let b = project_point_to_surface(&geometry.surface, line.point(1.0))?;
+            let a = project_point_to_surface(surface, line.point(0.0))?;
+            let b = project_point_to_surface(surface, line.point(1.0))?;
             let d = Vector2::new(b.0 - a.0, b.1 - a.1);
             if (d.norm() - 1.0).abs() <= 1.0e-9 {
                 Line2::try_new(Point2::new(a.0, a.1), d)
@@ -1479,9 +1495,9 @@ fn build_face_pcurve(
             }
         }
         (Surface::Plane(_), Curve3::Circle(circle)) => {
-            let center = project_point_to_surface(&geometry.surface, circle.center())?;
-            let cx = project_point_to_surface(&geometry.surface, circle.center() + circle.x_dir())?;
-            let cy = project_point_to_surface(&geometry.surface, circle.center() + circle.y_dir())?;
+            let center = project_point_to_surface(surface, circle.center())?;
+            let cx = project_point_to_surface(surface, circle.center() + circle.x_dir())?;
+            let cy = project_point_to_surface(surface, circle.center() + circle.y_dir())?;
             let x2 = Vector2::new(cx.0 - center.0, cx.1 - center.1);
             let y2 = Vector2::new(cy.0 - center.0, cy.1 - center.1);
             let orthonormal = (x2.norm() - 1.0).abs() <= 1.0e-9
@@ -1503,12 +1519,12 @@ fn build_face_pcurve(
         _ => None,
     };
     if let Some(curve) = analytic {
-        let deviation = pcurve_fit_deviation(&curve, merged, &geometry.surface, 8);
+        let deviation = pcurve_fit_deviation(&curve, merged, surface, 8);
         if deviation.is_finite() && deviation <= allowed {
             return Some((curve, deviation));
         }
     }
-    let fit = fit_edge_pcurve(merged, &geometry.surface, t.linear)?;
+    let fit = fit_edge_pcurve(merged, surface, t.linear)?;
     if !fit.deviation.is_finite() || fit.deviation > allowed {
         return None;
     }

@@ -31,6 +31,7 @@ use ocad_geom::{BSplineCurve, Curve2};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
+mod recognize;
 mod same_domain;
 pub use same_domain::{SameDomainRepair, unify_same_domain};
 
@@ -244,6 +245,14 @@ pub enum HealAction {
         edges_merged: usize,
         /// Vertices dissolved with them.
         vertices_removed: usize,
+    },
+    /// Recognizable B-spline faces and edges were converted to analytic
+    /// carriers (H-11).
+    AnalyticRecognized {
+        /// Faces whose spline surface was replaced by an analytic one.
+        surfaces: usize,
+        /// Edges whose spline curve was replaced by an analytic one.
+        curves: usize,
     },
 }
 
