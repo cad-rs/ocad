@@ -4979,3 +4979,50 @@ rebuild 出空壳时——fuse 恒证伪 (非空操作数并集不空); common �
 - 余项: cyl_cut_box_segment 行走卡链独立专片 (§65.3⑥, DCEL 后失败
   模式从 walk stuck 变为 rim 边 1 用); 同域堆叠柱 fuse/common 的
   体积恒等 (区域成形正确, 体积分解含负贡献面 —— 下一片白盒)。
+
+## 68. bool 套件 I36: cyl_cut_box_segment → 12/12 全绿 (2026-12-16, 布尔容量片 8 实现轮)
+
+**本片定位**: 最后一案 cyl_cut_box_segment (rod × 平行于轴的切平面)
+落地——bool 套件 **12 passed / 0 failed 全绿** (cyl_cut_box_segment
+体积逐位吻合 5.054816)。
+
+### 68.1 机制 (参考溯源: brepkit special_cases.rs:3889
+split_periodic_face_into_sectors + wire_builder.rs VertexEntry 切线角)
+
+- **门控改读原始边**: 完整圆柱墙的判定从"环含未分裂整圈闭件"改为
+  "面的**原始边**闭环且 range 跨 ≥ 2pi"——贯穿全高度的切平面把 rim
+  圆**切成弧段**,piece 级检测落空; brepkit 的 sector 前置条件同样
+  读边界边 (2 closed circles + seam Lines)。uv 层 (cursor regime)
+  与 walk 层 (DCEL regime) 两处门控同改。
+- **方向感知弧展开**: `unwrap_uv_along` 按遍历方向采样 (back use 从
+  range.1 反向); 正向展开反向弧返回错误腿的远端 (弧塌缩到自身起点,
+  链式游标 runaway)。**闭件 (整圈) 恒正向展开**——其跨度 = 环的
+  winding, 由环归一化定号, 与 use sense 无关。
+- **DCEL 出边排序改顶点切线**: UvPiece.dir 从端到端弦改为
+  `piece_uv_tangent` (遍历起点处的微小步长 uv 弦) ——绕半周期的大
+  弧的弦横跨分支割线, 旋转序读到错方向; cap 的 pac-man/segment
+  两单元因此漏斗成 8 用混环。seam_fix 重算时同样用切线。
+  (uv_dir_of_curve 的截面件方向保持原状。)
+- **region_kept 见证点改曲上中参数点**: 弧的 uv 端点中点 = 弦中点,
+  会骑在另一操作数的边界面上 (rod 的 240° 大弧的弦中点 = (0.5, 0)
+  正在切平面上), hug 探针落在错误侧 → 材料探针误判。u 对齐的回绕
+  **仅周期面**——平面的 uv 本来就是诚实的 (rod cap 的 180° 半弧
+  端点中点 = 圆心 = 理想见证点, 回绕会把 −20 卷成 −1.15 使 witness
+  落到 (18.85, 20, 100) 盘外, fuse 臂误判 Outside 而保留)。
+- **walk 门控按面种收窄**: Cylinder | Plane 进 DCEL; swept 面
+  (revolution) 保持 min-angle walk——其缝边骑 loop-order uv 续接,
+  DCEL 对其双缝的轨道枚举错误分组锥扇区 (bug32701 门控实证)。
+
+### 68.2 排掉的方向假修复
+
+- 全部圆弧恒正向展开: 通过 case 但把 through-fuse 的顶缘闭件
+  (BACK 用) 展开成 −2π 跨度, 带面多边形撕裂 → 体积回到 14.95。
+  正确形式 = 闭件恒正向 + 开口弧按遍历方向。
+- 切线无面种门控全局替换: greedy 面的弦序是 bug32701 的既证均衡。
+
+### 68.3 验证
+
+- bool 套件 **12/0 全绿**; 哨兵组全绿; lib 全绿; 全扫 G1 与 D1
+  失败集合逐案对比 (handoff-x 记录)。
+- 后续: compound 多 solid 结构 (§65.3④); 29 存量 intss 失败维持
+  既有分片计划。

@@ -3197,15 +3197,34 @@ fn classify_regions(
             // must join the band orbits, which the min-angle walk cannot
             // express without tearing the rim weld. Every other face keeps
             // the reference wire splitter.
-            let full_turn_wall = !pieces.is_empty()
-                && pieces.iter().any(|p| {
-                    p.ends.0 == p.ends.1
-                        && matches!(p.curve, Curve3::Circle(_))
-                        && p.range.1 - p.range.0 >= std::f64::consts::TAU - t.angular
+            // The walk regime: faces whose boundary wraps a whole period
+            // trace through the DCEL — their closed pieces must join the
+            // band orbits, which the min-angle walk cannot express
+            // without tearing the rim weld. The full turn reads off the
+            // face's own EDGES, not the split pieces: a cut crossing the
+            // whole wall height splits the rim circles into arcs whose
+            // pieces no longer close, while the edges still do (the
+            // reference sector splitter's precondition reads its boundary
+            // edges the same way). Every other face keeps the reference
+            // wire splitter.
+            let full_turn_boundary = own.topo().face_loops(face).is_some_and(|loops| {
+                loops.iter().any(|loop_| {
+                    loop_.uses.iter().any(|use_| {
+                        own.edge(use_.edge).is_ok_and(|g| {
+                            matches!(g.curve, Curve3::Circle(_))
+                                && g.range.1 - g.range.0 >= std::f64::consts::TAU - t.angular
+                        }) && own.topo().edge_start(use_.edge) == own.topo().edge_end(use_.edge)
+                    })
                 })
+            });
+            // The swept faces keep the min-angle walk: their seams ride the
+            // loop-order uv continuation, and the DCEL's orbit enumeration
+            // over their doubled seams misgroups the cone sectors
+            // (bug32701's gate).
+            let full_turn_wall = full_turn_boundary
                 && matches!(
                     own.face(face).map(|g| g.surface.clone()),
-                    Ok(Surface::Cylinder(_))
+                    Ok(Surface::Cylinder(_)) | Ok(Surface::Plane(_))
                 );
             let cycles = if full_turn_wall {
                 wire_walk_dcel(&format!("{side:?} face {face:?}"), &pieces)?
@@ -3377,10 +3396,20 @@ fn face_uv_pieces(
     // belong inside the face's own uv window, which the continuation's
     // ring-centered anchor does not know.
     let loops = own.topo().face_loops(face).ok_or(BoolError::Missing)?;
-    let full_turn_ring = pieces_of_edge.values().flatten().any(|&index| {
-        let piece = &split.edges[index - split.sections.len()];
-        piece.ends.0 == piece.ends.1
-            && piece.range.1 - piece.range.0 >= std::f64::consts::TAU - t.angular
+    // The continuation regime reads the face's own EDGES, not the split
+    // pieces: a wall plane crossing the whole height cuts the rim circles
+    // into arcs whose pieces no longer close, while the edges still do —
+    // and the loop-order continuation handles the wrap through the shared
+    // arc vertices naturally.
+    let full_turn_ring = own.topo().face_loops(face).is_some_and(|loops| {
+        loops.iter().any(|loop_| {
+            loop_.uses.iter().any(|use_| {
+                own.edge(use_.edge).is_ok_and(|g| {
+                    matches!(g.curve, Curve3::Circle(_))
+                        && g.range.1 - g.range.0 >= std::f64::consts::TAU - t.angular
+                }) && own.topo().edge_start(use_.edge) == own.topo().edge_end(use_.edge)
+            })
+        })
     });
     let cursor_face = matches!(surface, Surface::Revolution(_))
         || (matches!(surface, Surface::Cylinder(_)) && full_turn_ring);
@@ -3451,10 +3480,35 @@ fn face_uv_pieces(
                         && matches!(&piece.curve, Curve3::Circle(_))
                         && piece.range.1 - piece.range.0 >= std::f64::consts::PI;
                     let mut stored_raw_forward = use_.sense.is_forward();
-                    if closed_turn {
-                        if let Some(far) =
-                            unwrap_uv_along(&surface, &piece.curve, piece.range, uv_from)
-                        {
+                    // Every circle piece on a cylinder wall unwraps along
+                    // its own edge: an arc cut by rulings can wrap half the
+                    // period, its raw end sits on the far branch, and the
+                    // nearest-branch rule would fold the true span onto the
+                    // chord across the branch cut — the sector orbit's uv
+                    // then tears and the rotational order reads garbage.
+                    // The unwrap carries the true span (and with it the
+                    // piece's true chord direction). The closed-turn arm
+                    // alone is the revolution faces' standing form.
+                    let unwrap_arc = !closed_turn
+                        && matches!(surface, Surface::Cylinder(_))
+                        && matches!(&piece.curve, Curve3::Circle(_));
+                    // A closed full-turn piece unwraps FORWARD from its own
+                    // range whatever the loop's use sense — its span is the
+                    // ring's winding, which the ring normalization signs
+                    // later. An open arc unwraps along its TRAVERSAL leg:
+                    // unwrapping a backward-traversed arc forward-from-
+                    // range.0 returns the far end of the wrong leg (the arc
+                    // collapses onto its own start and the chain's cursor
+                    // runs away down the loop).
+                    if closed_turn || unwrap_arc {
+                        let unwrap_forward = closed_turn || use_.sense.is_forward();
+                        if let Some(far) = unwrap_uv_along(
+                            &surface,
+                            &piece.curve,
+                            piece.range,
+                            uv_from,
+                            unwrap_forward,
+                        ) {
                             uv_to = far;
                             // The unwrap re-anchored the stored image onto
                             // the edge's own raw direction, so the flag must
@@ -3465,7 +3519,7 @@ fn face_uv_pieces(
                             // flag provably inverts the band's top edge;
                             // the revolution faces' standing behavior stays
                             // as carried.
-                            if matches!(surface, Surface::Cylinder(_)) {
+                            if matches!(surface, Surface::Cylinder(_)) && closed_turn {
                                 stored_raw_forward = true;
                             }
                         }
@@ -3474,7 +3528,14 @@ fn face_uv_pieces(
                     cursor_vertex = Some(to);
                     face_forward_override = Some(stored_raw_forward);
                 }
-                let dir = uv_dir_straight(uv_from, uv_to, t);
+                let dir = piece_uv_tangent(
+                    &surface,
+                    &piece.curve,
+                    piece.range,
+                    face_forward_override.unwrap_or_else(|| use_.sense.is_forward()),
+                    t,
+                )
+                .unwrap_or_else(|| uv_dir_straight(uv_from, uv_to, t));
                 loop_pieces.push(UvPiece {
                     piece: index,
                     ends: (from, to),
@@ -3541,7 +3602,7 @@ fn face_uv_pieces(
             if let Some(center) = ring_u_center {
                 shift_uv_branch(&mut uv0, center);
             }
-            match unwrap_uv_along(&surface, &curve, piece.range, uv0) {
+            match unwrap_uv_along(&surface, &curve, piece.range, uv0, true) {
                 Some(far) => uv1 = far,
                 None => shift_uv_branch(&mut uv1, uv0.0),
             }
@@ -3603,12 +3664,22 @@ fn unwrap_uv_along(
     curve: &Curve3,
     range: (f64, f64),
     uv_from: (f64, f64),
+    forward: bool,
 ) -> Option<(f64, f64)> {
     const SAMPLES: usize = 32;
+    // Sample in the TRAVERSAL direction: a backward use runs the edge from
+    // its range end to its start, and unwrapping it forward-from-range.0
+    // returns the far end of the wrong leg (the arc collapses onto its own
+    // start and the chain's cursor runs away down the loop).
+    let (t_from, t_to) = if forward {
+        (range.0, range.1)
+    } else {
+        (range.1, range.0)
+    };
     let mut last = uv_from;
     for k in 1..=SAMPLES {
         let step = k as f64 / SAMPLES as f64;
-        let tt = range.0 + (range.1 - range.0) * step;
+        let tt = t_from + (t_to - t_from) * step;
         let p = curve.point(tt).ok()?;
         let (raw_u, v) = ocad_topoalgo::surface_to_uv(surface, p).ok()?;
         let mut u = raw_u;
@@ -3621,6 +3692,47 @@ fn unwrap_uv_along(
         last = (u, v);
     }
     Some(last)
+}
+
+/// The unit uv tangent leaving a piece's traversal start: the uv chord of
+/// a tiny step along the traversal direction. The end-to-end chord of an
+/// arc that wraps half the period points across the branch cut and cannot
+/// order a rotation — the reference wire builder's vertex entries carry
+/// the tangent angle at the vertex for exactly this reason. The direction
+/// is frame-invariant under whole-period shifts, so the raw branch serves.
+fn piece_uv_tangent(
+    surface: &Surface,
+    curve: &Curve3,
+    range: (f64, f64),
+    forward: bool,
+    t: &Tolerances,
+) -> Option<(f64, f64)> {
+    if span_is_zero(range) {
+        return None;
+    }
+    let (t_from, t_to) = if forward {
+        (range.0, range.1)
+    } else {
+        (range.1, range.0)
+    };
+    let p0 = curve.point(t_from).ok()?;
+    let p1 = curve.point(t_from + (t_to - t_from) * 1.0e-3).ok()?;
+    let uv0 = ocad_topoalgo::surface_to_uv(surface, p0).ok()?;
+    let uv1 = ocad_topoalgo::surface_to_uv(surface, p1).ok()?;
+    let tau = std::f64::consts::TAU;
+    let mut du = (uv1.0 - uv0.0) % tau;
+    if du > std::f64::consts::PI {
+        du -= tau;
+    }
+    if du < -std::f64::consts::PI {
+        du += tau;
+    }
+    Some(uv_dir_straight(uv0, (uv0.0 + du, uv1.1), t))
+}
+
+/// Whether a param range carries no traversal (a degenerated edge).
+fn span_is_zero(range: (f64, f64)) -> bool {
+    (range.1 - range.0).abs() <= 1.0e-12
 }
 
 /// One ring's uv winding for the partial-period walls: arcs first (their
@@ -3679,10 +3791,12 @@ fn seam_fix_pieces(
         assigned.entry(piece.ends.0).or_insert(u0);
         assigned.entry(piece.ends.1).or_insert(u1);
         // The direction must agree with the *fixed* uv: pieces whose raw
-        // image crossed the seam had their chord computed on wrapped
+        // image crossed the seam had their direction computed on wrapped
         // coordinates and point backwards otherwise, which reorders every
-        // turn they take in the wire walk.
-        piece.dir = uv_dir_straight(piece.uv.0, piece.uv.1, t);
+        // turn they take in the wire walk. The tangent (not the chord) —
+        // the whole-period arcs' chords point across the branch.
+        piece.dir = piece_uv_tangent(surface, &piece.curve, piece.range, piece.face_forward, t)
+            .unwrap_or_else(|| uv_dir_straight(piece.uv.0, piece.uv.1, t));
     }
 }
 
@@ -4303,12 +4417,38 @@ fn region_kept(
             } else {
                 (uv_piece.uv.1, uv_piece.uv.0)
             };
-            let mid_uv = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
             let d = (b.0 - a.0, b.1 - a.1);
             let n = (d.0 * d.0 + d.1 * d.1).sqrt();
             if n <= t.linear {
                 continue;
             }
+            // The on-curve mid-parameter witness (see the solid flow).
+            let mid_param = (uv_piece.range.0 + uv_piece.range.1) / 2.0;
+            let mid_uv = match uv_piece
+                .curve
+                .point(mid_param)
+                .ok()
+                .and_then(|p| ocad_topoalgo::surface_to_uv(&geometry.surface, p).ok())
+            {
+                Some(raw) => {
+                    let mid_x = match &geometry.surface {
+                        Surface::Cylinder(_) | Surface::Revolution(_) => {
+                            let tau = std::f64::consts::TAU;
+                            let mut du = (raw.0 - a.0) % tau;
+                            if du > std::f64::consts::PI {
+                                du -= tau;
+                            }
+                            if du < -std::f64::consts::PI {
+                                du += tau;
+                            }
+                            a.0 + du
+                        }
+                        _ => raw.0,
+                    };
+                    (mid_x, raw.1)
+                }
+                None => ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0),
+            };
             let sample_uv = (mid_uv.0 - d.1 / n * hug, mid_uv.1 + d.0 / n * hug);
             let witness =
                 ocad_topoalgo::uv_to_surface_point(&geometry.surface, sample_uv.0, sample_uv.1)
@@ -4416,12 +4556,43 @@ fn region_kept(
         } else {
             (uv_piece.uv.1, uv_piece.uv.0)
         };
-        let mid_uv = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
         let d = (b.0 - a.0, b.1 - a.1);
         let n = (d.0 * d.0 + d.1 * d.1).sqrt();
         if n <= t.linear {
             continue;
         }
+        // The witness sits ON the piece: the mid-parameter curve point. The
+        // uv-endpoint midpoint of an arc wrapping half the period is its
+        // chord's middle, which can ride the other operand's boundary plane
+        // (a wall plane cutting a cap through its chord) and answer a
+        // location-dependent probe. The u alignment wraps only on the
+        // periodic surfaces — a plane's uv is already honest.
+        let mid_param = (uv_piece.range.0 + uv_piece.range.1) / 2.0;
+        let mid_uv = match uv_piece
+            .curve
+            .point(mid_param)
+            .ok()
+            .and_then(|p| ocad_topoalgo::surface_to_uv(&geometry.surface, p).ok())
+        {
+            Some(raw) => {
+                let mid_x = match &geometry.surface {
+                    Surface::Cylinder(_) | Surface::Revolution(_) => {
+                        let tau = std::f64::consts::TAU;
+                        let mut du = (raw.0 - a.0) % tau;
+                        if du > std::f64::consts::PI {
+                            du -= tau;
+                        }
+                        if du < -std::f64::consts::PI {
+                            du += tau;
+                        }
+                        a.0 + du
+                    }
+                    _ => raw.0,
+                };
+                (mid_x, raw.1)
+            }
+            None => ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0),
+        };
         let sample_uv = (mid_uv.0 - d.1 / n * hug, mid_uv.1 + d.0 / n * hug);
         let sample =
             ocad_topoalgo::uv_to_surface_point(&geometry.surface, sample_uv.0, sample_uv.1)
