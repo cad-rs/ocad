@@ -251,6 +251,7 @@ impl CdtBuilder {
                 continue;
             }
             let Some((t, _)) = self.cdt.find_edge(a, b) else {
+                debug_line(&format!("classify: constraint {a}->{b} missing"));
                 return Err(TessError::Triangulation);
             };
             if !self.inside[t as usize] {
@@ -275,6 +276,10 @@ impl CdtBuilder {
             if is_inside {
                 if let Some(tri) = self.cdt.tri.get(t) {
                     if tri.iter().any(|&v| v < BOX) {
+                        debug_line(&format!(
+                            "classify: inside triangle {t} touches box {:?}",
+                            *tri
+                        ));
                         return Err(TessError::Triangulation);
                     }
                 }
@@ -729,6 +734,13 @@ pub(crate) fn mesh_face(
                 ),
             );
         }
+        // A degenerate boundary edge leaves consecutive samples a hair apart;
+        // the sliver segment it implies would be taken for a pinch crossing
+        // and split a phantom fragment off the chain. The walk's own
+        // consistency scale (the classification tolerance) decides what
+        // counts as the same spot.
+        let same_spot = |a: Vec2, b: Vec2| (a - b).norm() <= 1e-5 * (1.0 + a.norm().max(b.norm()));
+        nodes.dedup_by(|a, b| same_spot(a.uv, b.uv));
         if !closed {
             let drift_u = axis_drift(diff.x, first.x, last.x, u_period);
             let drift_v = axis_drift(diff.y, first.y, last.y, v_period);
@@ -889,9 +901,7 @@ pub(crate) fn mesh_face(
                     let mut clusters: Vec<Vec<f64>> = Vec::new();
                     for &u in &us {
                         match clusters.last_mut() {
-                            Some(cluster)
-                                if u - cluster[cluster.len() - 1] <= 0.25 * tau =>
-                            {
+                            Some(cluster) if u - cluster[cluster.len() - 1] <= 0.25 * tau => {
                                 cluster.push(u);
                             }
                             _ => clusters.push(vec![u]),
@@ -949,6 +959,19 @@ pub(crate) fn mesh_face(
         }
     }
     let mut loops = std::mem::take(&mut boundaries);
+    {
+        let dump = |tag: &str, ls: &[Vec<FaceNode>]| {
+            for (k, l) in ls.iter().enumerate() {
+                let pts: String = l
+                    .iter()
+                    .map(|n| format!("({:.4},{:.4})", n.uv.x, n.uv.y))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                debug_line(&format!("loops {tag}[{k}] nodes={} {pts}", l.len()));
+            }
+        };
+        dump("pre", &loops);
+    }
     // Hole loops walk in their own period images; on a u-periodic surface a
     // hole may sit a whole period away from the loop that bounds it, where
     // the triangulation sees no containment and the fill covers the physical
@@ -984,6 +1007,7 @@ pub(crate) fn mesh_face(
                         return Err(TessError::CrossedBoundary);
                     }
                     splits_left -= 1;
+                    debug_line(&format!("uncross split: a={} b={}", a.len(), b.len()));
                     work.push(a);
                     work.push(b);
                 }
@@ -1031,7 +1055,18 @@ pub(crate) fn mesh_face(
     builder.min_uv = Vec2::zeros();
     let mut constraints: Vec<(u32, u32)> = Vec::new();
     for boundary in &boundaries {
-        let cdt_ids = builder.insert_boundary(boundary)?;
+        let cdt_ids = builder.insert_boundary(boundary).map_err(|e| {
+            face_debug(
+                face,
+                &format!(
+                    "insert_boundary failed: nodes={} last=({:.6},{:.6})",
+                    boundary.len(),
+                    boundary.last().map(|n| n.uv.x).unwrap_or(0.0),
+                    boundary.last().map(|n| n.uv.y).unwrap_or(0.0)
+                ),
+            );
+            e
+        })?;
         if cdt_ids.len() < 2 {
             continue;
         }
@@ -1044,14 +1079,31 @@ pub(crate) fn mesh_face(
         }
     }
     for &(a, b) in &constraints {
-        builder
-            .cdt
-            .insert_segment(a, b)
-            .map_err(|_| TessError::Triangulation)?;
+        if let Err(err) = builder.cdt.insert_segment(a, b) {
+            face_debug(
+                face,
+                &format!(
+                    "insert_segment {a}->{b} failed: {err} uv_a=({:.6},{:.6}) uv_b=({:.6},{:.6})",
+                    builder.to_uv(builder.cdt.p[a as usize]).x,
+                    builder.to_uv(builder.cdt.p[a as usize]).y,
+                    builder.to_uv(builder.cdt.p[b as usize]).x,
+                    builder.to_uv(builder.cdt.p[b as usize]).y
+                ),
+            );
+            return Err(TessError::Triangulation);
+        }
     }
     builder.cdt.legalize_all();
-    builder.classify_inside(&constraints)?;
-    builder.refine(&eval, pool, params)?;
+    face_debug(face, "stage classify");
+    builder.classify_inside(&constraints).map_err(|e| {
+        face_debug(face, &format!("classify_inside failed: {e}"));
+        e
+    })?;
+    face_debug(face, "stage refine");
+    builder.refine(&eval, pool, params).map_err(|e| {
+        face_debug(face, &format!("refine failed: {e}"));
+        e
+    })?;
     // Collect triangles.
     let mut triangles = Vec::new();
     for t in 0..builder.cdt.tri.len() {

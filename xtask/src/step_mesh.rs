@@ -1099,8 +1099,8 @@ fn apply_score_reference(
     row.max_mesh_surface = score.mesh_to_surface;
     row.max_surface_mesh = score.surface_to_mesh;
     let complete = reference_faces >= file_faces;
-    let distances_ok = score.surface_to_mesh <= 4.0 * tol
-        && (!complete || score.mesh_to_surface <= 4.0 * tol);
+    let distances_ok =
+        score.surface_to_mesh <= 4.0 * tol && (!complete || score.mesh_to_surface <= 4.0 * tol);
     let pass = checks && distances_ok;
     if !complete && row.detail.is_empty() {
         row.detail = format!(
