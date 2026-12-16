@@ -4512,3 +4512,25 @@ edge-dist 诊断, 已撤) 截面端点在两面曲面上、域内, 但距所有�
   bool 套件一致, modeling 25 全绿。
 - 剩余墙 (不变): 三条 iso-u 竖档下端离极点 1-3 单位软停 + t_2/t_5
   竖档 98.59 洞 — 下片先插桩"哪侧在 98.59 翻转"再定修法。
+
+### 62.13 reached 门下限与 classify 新墙 (同片第八轮)
+
+- SIGDUMP 双面判定实测: 98.59 洞区间双面 winding 全 in=true, 翻转
+  来自**离面门**: B 侧投影偏差 1.12e-9 (窄尖峰, 邻点仅 1e-10,
+  reached 的 128 采样测不到) > 门 max(1e-9, reached=3.3e-11)。
+  修复: reached 加**行走容差下限** 1e-10 × 两面 union bbox 对角
+  (= march 收敛容差 t.linear.max(1e-10·extent) 的同一 extent 尺度)
+  — 曲线点只在行走容差内保证贴对, 门不应紧于它。
+- 效果: 98.59 洞闭合, 近极点段恢复 — **网络闭环, 行走闭合**,
+  bcommon 推进到 classify 阶段新墙: region_kept 的
+  `classification at (0,3e-6,1e-5) face FaceId(0)` — classify.rs 的
+  surface_distance/ray_face_crossings 只有 Plane/Cylinder 臂, 对
+  Extrusion/Revolution 操作体整体 Unsupported。
+- 下片主件: **classify 的 swept 臂 + face 操作体维度规则**:
+  (a) surface_distance/ray_face_crossings 增 Extrusion/Revolution
+  臂 (ray-surface 走通用求交或参数化牛顿; 参考
+  IntTools_Context::ComputeState 的 ray 与任意面求交);
+  (b) COMMON(face, solid) 维度规则 (62.1): 只留 face 侧 IN 分片,
+  B 侧区域不进 region_kept — 两者配合 bcommon 才能走完。
+- 验证: 全扫 89/31 与 A3 逐案一致 (sliceA4); 哨兵 bug271/bug567_2
+  绿; bool 套件一致; modeling 25 全绿; clippy 过。

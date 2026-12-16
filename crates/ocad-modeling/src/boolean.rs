@@ -330,7 +330,13 @@ fn face_pcurves(
 /// project each sample onto every bordering face, and take the largest
 /// miss. March-interpolated sections sit deflection-scale off the true
 /// intersection, so membership probes on them gate at this distance.
-fn section_reached(curve: &SectionCurve, faces: &[(Side, FaceId)], a: &Body, b: &Body) -> f64 {
+fn section_reached(
+    curve: &SectionCurve,
+    faces: &[(Side, FaceId)],
+    a: &Body,
+    b: &Body,
+    t: &Tolerances,
+) -> f64 {
     let sample = |param: f64| -> Option<Point3<f64>> {
         match curve {
             SectionCurve::Line(l) => Some(l.point(param)),
@@ -352,8 +358,11 @@ fn section_reached(curve: &SectionCurve, faces: &[(Side, FaceId)], a: &Body, b: 
         SectionCurve::Spline(s) => s.domain(),
     };
     let mut reached = 0.0f64;
-    for k in 0..=16 {
-        let param = lo + (hi - lo) * k as f64 / 16.0;
+    // Dense: the deviation varies along the curve (curvature regions
+    // peak locally), and a sparse scan misses the peaks that the
+    // membership probes then trip over.
+    for k in 0..=128 {
+        let param = lo + (hi - lo) * k as f64 / 128.0;
         let Some(p) = sample(param) else {
             continue;
         };
@@ -369,7 +378,23 @@ fn section_reached(curve: &SectionCurve, faces: &[(Side, FaceId)], a: &Body, b: 
             }
         }
     }
-    reached
+    // The floor scales with the pair's own size (the march's convergence
+    // tolerance is t.linear.max(1e-10 * extent)): walked points are only
+    // on-pair within that, and narrow local projection bumps (a wall's
+    // profile wiggle) sit between any fixed-rate samples - the measured
+    // max alone under-reports. The union bbox diagonal is the same
+    // extent scale the march derives its tolerance from.
+    let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (side, face) in faces {
+        let body = side.body(a, b);
+        if let Some((bmin, bmax)) = face_bounds(body, *face, t) {
+            lo = lo.inf(&bmin);
+            hi = hi.sup(&bmax);
+        }
+    }
+    let extent = (hi - lo).norm();
+    reached.max(1.0e-10 * extent)
 }
 
 fn canonical_section(curve: SectionCurve) -> SectionCurve {
@@ -594,15 +619,6 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                         .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?
                 }
             };
-            if crate::trace::channel_enabled("split") {
-                let tag = match &result {
-                    ocad_geomalgo::SurfacePairResult::Empty => "Empty".to_string(),
-                    ocad_geomalgo::SurfacePairResult::Same => "Same".to_string(),
-                    ocad_geomalgo::SurfacePairResult::Curves(cs) => format!("Curves {}", cs.len()),
-                    _ => "Other".to_string(),
-                };
-                crate::trace!("split", "pair {face_a:?}x{face_b:?}: {tag}");
-            }
             match result {
                 ocad_geomalgo::SurfacePairResult::Empty => {}
                 ocad_geomalgo::SurfacePairResult::Same => {
@@ -694,6 +710,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                                 &existing.faces,
                                 a,
                                 b,
+                                t,
                             ));
                         } else {
                             let reached = section_reached(
@@ -701,6 +718,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                                 &[(Side::A, face_a), (Side::B, face_b)],
                                 a,
                                 b,
+                                t,
                             );
                             section_data.push(SectionData {
                                 curve,
@@ -1475,7 +1493,7 @@ fn membership_signature_cuts(
                     // too (the projection's foot must carry the point;
                     // see `inside_face`).
                     if let Ok(foot) = ocad_topoalgo::uv_to_surface_point(surface, u, v) {
-                        if (foot - p).norm() > t.linear {
+                        if (foot - p).norm() > t.linear.max(section.reached) {
                             return Some(false);
                         }
                     }
@@ -2677,21 +2695,7 @@ fn classify_regions(
             if pieces.is_empty() {
                 continue;
             }
-            let cycles = {
-                for (i, p) in pieces.iter().enumerate() {
-                    crate::trace!(
-                        "walk",
-                        "piece[{i}] idx {} ends {:?} uv ({:.4},{:.4})-({:.4},{:.4})",
-                        p.piece,
-                        p.ends,
-                        p.uv.0.0,
-                        p.uv.0.1,
-                        p.uv.1.0,
-                        p.uv.1.1
-                    );
-                }
-                wire_walk(&format!("{side:?} face {face:?}"), &pieces)?
-            };
+            let cycles = wire_walk(&format!("{side:?} face {face:?}"), &pieces)?;
             let mut cycles = with_areas(own, face, split, &cycles, &pieces)?;
             normalize_face_cycles(&mut cycles, t);
             crate::trace!(
