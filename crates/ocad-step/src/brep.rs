@@ -1066,6 +1066,28 @@ impl<'a> RecordIndex<'a> {
     }
 }
 
+/// Adds a face, falling back to the unchecked append when the loop's edges
+/// do not chain: a STEP wire may list disconnected edges, and the reference
+/// adds each edge to the wire without a connectivity check.
+fn add_face_best_effort(
+    builder: &mut BodyBuilder,
+    surface: Surface,
+    sense: bool,
+    loops: Vec<Loop>,
+    t: &Tolerances,
+) -> Result<FaceId, BrepError> {
+    match builder.add_face(surface.clone(), sense, loops.clone(), t) {
+        Ok(face) => Ok(face),
+        Err(ocad_build::BuildError::LoopNotConnected { .. }) => {
+            Ok(builder.add_face_unchecked(surface, sense, loops, t))
+        }
+        Err(e) => Err(BrepError::Rejected {
+            entity: "face",
+            reason: e.to_string(),
+        }),
+    }
+}
+
 /// Builds one body from a set of resolved shells. When `solid_voids` is
 /// given, shells[0] is the outer shell, the listed shell indices are its
 /// void shells, and a solid wraps them; otherwise the result is a sheet
@@ -1105,8 +1127,11 @@ fn build_shells_body(
     let mut vertex_loop_ids: Vec<u64> = Vec::new();
     for face in &faces {
         for bound_id in &face.bounds {
+            // A bound record missing from the file drops just that wire
+            // (the reference adds each wire it can translate and keeps the
+            // face); the face is then built from its remaining bounds.
             let Some(bound) = records.bounds.get(bound_id) else {
-                return Err(BrepError::Missing("bound"));
+                continue;
             };
             if let Some(loop_record) = records.loops.get(&bound.bound) {
                 for oe in &loop_record.edges {
@@ -1204,11 +1229,9 @@ fn build_shells_body(
         let surface = kernel_surface(file, face.surface, &mut Vec::new())?;
         let mut loops = Vec::new();
         for bound_id in &face.bounds {
-            let bound = file
-                .bounds
-                .iter()
-                .find(|b| b.id == *bound_id)
-                .ok_or(BrepError::Missing("bound"))?;
+            let Some(bound) = file.bounds.iter().find(|b| b.id == *bound_id) else {
+                continue;
+            };
             let mut uses = Vec::new();
             if let Some(&edge) = degenerate_edges.get(&bound.bound) {
                 uses.push(EdgeUse {
@@ -1257,12 +1280,7 @@ fn build_shells_body(
             }
             loops.push(Loop { uses });
         }
-        builder
-            .add_face(surface, face.same_sense, loops, t)
-            .map_err(|e| BrepError::Rejected {
-                entity: "face",
-                reason: e.to_string(),
-            })?;
+        add_face_best_effort(&mut builder, surface, face.same_sense, loops, t)?;
     }
     // Rebuild with the role-oriented loops (outer CCW, holes CW).
     let mut oriented = BodyBuilder::new();
@@ -1313,7 +1331,9 @@ fn build_shells_body(
         };
         let mut outer_flags = Vec::new();
         for bound_id in &face.bounds {
-            outer_flags.push(records.bounds.get(bound_id).is_some_and(|b| b.outer));
+            if let Some(bound) = records.bounds.get(bound_id) {
+                outer_flags.push(bound.outer);
+            }
         }
         let loops =
             ocad_topoalgo::orient_face_loops(&built, built_face, &outer_flags).map_err(|e| {
@@ -1323,12 +1343,13 @@ fn build_shells_body(
                 }
             })?;
         let final_loops = loops.clone();
-        let final_face = oriented
-            .add_face(built_geometry.surface, built_geometry.sense, loops, t)
-            .map_err(|e| BrepError::Rejected {
-                entity: "face",
-                reason: e.to_string(),
-            })?;
+        let final_face = add_face_best_effort(
+            &mut oriented,
+            built_geometry.surface,
+            built_geometry.sense,
+            loops,
+            t,
+        )?;
         if let Some(window) = file.surface_window(face.surface) {
             oriented
                 .set_face_window(final_face, Some(window))
@@ -1454,9 +1475,20 @@ impl MappedFile {
         let mut bodies = Vec::new();
         for item in self.connected_definition_items(definition) {
             if self.solids.iter().any(|solid| solid.id == item) {
-                bodies.push(solid_body(self, item, t)?);
+                // A solid whose records reference missing entities is dropped
+                // like the reference transfer drops the failed shape, while
+                // the remaining solids still build.
+                match solid_body(self, item, t) {
+                    Ok(body) => bodies.push(body),
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
             } else if self.shell_models.iter().any(|model| model.id == item) {
-                bodies.push(shell_model_body(self, item, t)?);
+                match shell_model_body(self, item, t) {
+                    Ok(body) => bodies.push(body),
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(bodies)
@@ -1497,13 +1529,21 @@ impl MappedFile {
                 if covered.contains(&solid.id) {
                     continue;
                 }
-                out.push(solid_body(self, solid.id, t)?);
+                match solid_body(self, solid.id, t) {
+                    Ok(body) => out.push(body),
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
             }
             for model in &self.shell_models {
                 if covered.contains(&model.id) {
                     continue;
                 }
-                out.push(shell_model_body(self, model.id, t)?);
+                match shell_model_body(self, model.id, t) {
+                    Ok(body) => out.push(body),
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
             }
             return Ok(out);
         }
@@ -1898,6 +1938,76 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             bodies.iter().map(|b| b.topo().len_faces()).sum::<usize>(),
             3
         );
+    }
+
+    /// A face whose loop edges do not chain is kept (the reference adds each
+    /// translated edge to the wire without a connectivity check).
+    #[test]
+    fn disconnected_face_loop_is_accepted() {
+        let text = QUAD_SHELLS.replace(
+            "#30=EDGE_LOOP('',(#26,#27,#28,#29));\n",
+            "#30=EDGE_LOOP('',(#26,#28));\n",
+        );
+        let file = parse_text(&text);
+        let body = shell_model_body(&file, 38, &Tolerances::spike()).unwrap();
+        assert_eq!(body.topo().len_faces(), 1);
+        let loops = body.topo().face_loops(FaceId(0)).unwrap();
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].uses.len(), 2);
+    }
+
+    /// A face bound missing from the file drops just that wire: the face is
+    /// still built from its remaining bounds (an empty bound list leaves a
+    /// loop-less face).
+    #[test]
+    fn missing_face_bound_is_skipped() {
+        let text = QUAD_SHELLS.replace(
+            "#34=ADVANCED_FACE('',(#31),#33,.T.);\n",
+            "#34=ADVANCED_FACE('',(#31,#999),#33,.T.);\n",
+        );
+        let file = parse_text(&text);
+        let body = shell_model_body(&file, 38, &Tolerances::spike()).unwrap();
+        assert_eq!(body.topo().len_faces(), 1);
+        assert_eq!(body.topo().face_loops(FaceId(0)).unwrap().len(), 1);
+
+        let text = QUAD_SHELLS.replace(
+            "#34=ADVANCED_FACE('',(#31),#33,.T.);\n",
+            "#34=ADVANCED_FACE('',(#999),#33,.T.);\n",
+        );
+        let file = parse_text(&text);
+        let body = shell_model_body(&file, 38, &Tolerances::spike()).unwrap();
+        assert_eq!(body.topo().len_faces(), 1);
+        assert!(body.topo().face_loops(FaceId(0)).unwrap().is_empty());
+    }
+
+    /// A solid whose records reference a missing vertex is dropped while
+    /// the remaining bodies still build (the reference drops the failed
+    /// shape and keeps the rest).
+    #[test]
+    fn solid_referencing_a_missing_vertex_is_skipped() {
+        let text = QUAD_SHELLS
+            .replace(
+                "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n",
+                "#45=SHAPE_REPRESENTATION('SR',(#38,#76),$);\n",
+            )
+            .replace(
+                "ENDSEC;\nEND-ISO-10303-21;\n",
+                "#70=EDGE_CURVE('',#5,#888,#18,.T.);\n\
+#71=ORIENTED_EDGE('',*,*,#70,.T.);\n\
+#72=EDGE_LOOP('',(#71));\n\
+#73=FACE_BOUND('',#72,.T.);\n\
+#74=ADVANCED_FACE('',(#73),#33,.T.);\n\
+#75=CLOSED_SHELL('',(#74));\n\
+#76=MANIFOLD_SOLID_BREP('',#75);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+            );
+        let file = parse_text(&text);
+        assert!(matches!(
+            solid_body(&file, 76, &Tolerances::spike()),
+            Err(BrepError::Missing(_))
+        ));
+        let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 3, "good bodies survive, bad solid skipped");
     }
 
     #[test]

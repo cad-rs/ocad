@@ -210,6 +210,19 @@ impl BodyBuilder {
         Ok(self.body.add_face(loops, surface, sense, tolerances.linear))
     }
 
+    /// Adds a face without the loop-connectivity check: a STEP edge loop may
+    /// list edges whose traversal ends do not chain (the reference adds each
+    /// edge to the wire without a connectivity check and keeps the face).
+    pub fn add_face_unchecked(
+        &mut self,
+        surface: Surface,
+        sense: bool,
+        loops: Vec<Loop>,
+        tolerances: &Tolerances,
+    ) -> FaceId {
+        self.body.add_face(loops, surface, sense, tolerances.linear)
+    }
+
     /// Attaches a parameter-space curve to one edge of a face (M-03).
     pub fn add_face_pcurve(
         &mut self,
