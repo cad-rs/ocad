@@ -357,6 +357,17 @@ pub fn unify_same_domain(
         })
         .collect();
 
+    let mut face_edges: BTreeSet<EdgeId> = BTreeSet::new();
+    for index in 0..face_count {
+        let face = FaceId(index as u32);
+        if let Some(loops) = topo.face_loops(face) {
+            for lp in loops {
+                for use_ in &lp.uses {
+                    face_edges.insert(use_.edge);
+                }
+            }
+        }
+    }
     let mut used_edges: BTreeSet<EdgeId> = BTreeSet::new();
     for index in 0..face_count {
         let face = FaceId(index as u32);
@@ -379,6 +390,14 @@ pub fn unify_same_domain(
             }
         }
     }
+    // Edges no face references (loose wireframe geometry carried in the
+    // same body) survive the face rebuild untouched.
+    for index in 0..topo.len_edges() {
+        let edge = EdgeId(index as u32);
+        if !face_edges.contains(&edge) {
+            used_edges.insert(edge);
+        }
+    }
 
     let mut used_vertices: BTreeSet<VertexId> = BTreeSet::new();
     for &edge in &used_edges {
@@ -393,6 +412,24 @@ pub fn unify_same_domain(
         let end = topo.edge_end(edge).ok_or(HealError::Missing("edge end"))?;
         used_vertices.insert(start);
         used_vertices.insert(end);
+    }
+    // Isolated vertices (loose point geometry) have no edge to pull them
+    // into the rebuild; keep them explicitly.
+    let mut edge_endpoints: BTreeSet<VertexId> = BTreeSet::new();
+    for index in 0..topo.len_edges() {
+        let edge = EdgeId(index as u32);
+        if let Some(start) = topo.edge_start(edge) {
+            edge_endpoints.insert(start);
+        }
+        if let Some(end) = topo.edge_end(edge) {
+            edge_endpoints.insert(end);
+        }
+    }
+    for index in 0..topo.len_vertices() {
+        let vertex = VertexId(index as u32);
+        if !edge_endpoints.contains(&vertex) {
+            used_vertices.insert(vertex);
+        }
     }
 
     let mut out = Body::new();

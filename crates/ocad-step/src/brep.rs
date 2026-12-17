@@ -23,10 +23,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nalgebra::{Point2, Point3, Vector2, Vector4};
+use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
 use ocad_brep::{
-    Body, Curve3, EdgeGeometry, ExtrusionSurface, OffsetSurface, RevolutionSurface, Surface,
-    TrimmedCurve3,
+    Body, Curve3, EdgeGeometry, ExtrusionSurface, OffsetSurface, Pcurve, RevolutionSurface,
+    Surface, TrimmedCurve3,
 };
 use ocad_build::{BodyBuilder, transformed_body};
 use ocad_geom::{
@@ -1419,6 +1419,706 @@ fn build_shells_body(
     Ok(oriented.build())
 }
 
+/// One face assembled while building a loose geometric-set body, kept so
+/// the face can be orientation-normalized and its pcurves reattached after
+/// the body is rebuilt.
+struct LooseFaceInfo {
+    face_id: FaceId,
+    outer: Vec<bool>,
+    pcurves: Vec<PendingLoosePcurve>,
+}
+
+/// A parameter-space curve waiting to be attached to a loose face.
+struct PendingLoosePcurve {
+    edge: EdgeId,
+    curve: Curve2,
+    range: (f64, f64),
+    sense: Option<Sense>,
+}
+
+/// Vertices of one loose geometric set, welded by position within the
+/// tolerance (the reference builder welds curve ends and point items into
+/// shared vertices when they coincide).
+struct LooseVertices {
+    points: Vec<Point3<f64>>,
+    tolerance: f64,
+}
+
+impl LooseVertices {
+    fn new(tolerance: f64) -> Self {
+        Self {
+            points: Vec::new(),
+            tolerance,
+        }
+    }
+
+    fn vertex(&mut self, builder: &mut BodyBuilder, point: Point3<f64>) -> VertexId {
+        if let Some(index) = self
+            .points
+            .iter()
+            .position(|q| (*q - point).norm() <= self.tolerance)
+        {
+            return VertexId(index as u32);
+        }
+        let id = builder.add_vertex(point);
+        self.points.push(point);
+        id
+    }
+}
+
+/// The curve, ascending parameter range and traversal-sense fact of one
+/// geometric-set curve item. Unbounded carriers (raw lines, parabolas and
+/// hyperbolas) have no edge and are skipped, matching the reference
+/// bounded-curve transfer.
+fn loose_curve_geometry(mapped: &MappedCurve) -> Option<(Curve3, (f64, f64), bool)> {
+    match mapped {
+        MappedCurve::Line(_, _) | MappedCurve::Parabola(_) | MappedCurve::Hyperbola(_) => None,
+        MappedCurve::Circle(_) | MappedCurve::Ellipse(_) => {
+            let curve = mapped_curve_to_curve3(mapped)?;
+            Some((curve, (0.0, std::f64::consts::TAU), true))
+        }
+        MappedCurve::Spline(spline) => {
+            let (t0, t1) = spline.domain();
+            if !t1.is_finite() || !t0.is_finite() || t1 <= t0 {
+                return None;
+            }
+            let curve = mapped_curve_to_curve3(mapped)?;
+            Some((curve, (t0, t1), true))
+        }
+        MappedCurve::Trimmed {
+            basis,
+            u1,
+            u2,
+            sense,
+        } => {
+            let (mut lo, mut hi, forward) = if u1 <= u2 {
+                (*u1, *u2, *sense)
+            } else {
+                (*u2, *u1, !*sense)
+            };
+            // A trim value may sit a rounding step outside a clamped basis
+            // domain; the reference clamps non-periodic trims to the basis
+            // domain rather than rejecting the curve.
+            if let MappedCurve::Spline(spline) = basis.as_ref() {
+                let (d0, d1) = spline.domain();
+                lo = lo.max(d0);
+                hi = hi.min(d1);
+            }
+            if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+                return None;
+            }
+            let curve = mapped_curve_to_curve3(mapped)?;
+            Some((curve, (lo, hi), forward))
+        }
+    }
+}
+
+/// Adds one loose edge over `curve` between its range endpoints, welding
+/// the endpoints into the set's vertex table.
+fn add_loose_edge(
+    builder: &mut BodyBuilder,
+    vertices: &mut LooseVertices,
+    curve: Curve3,
+    range: (f64, f64),
+    precision: f64,
+) -> Result<EdgeId, BrepError> {
+    let p0 = curve
+        .point(range.0)
+        .map_err(|_| BrepError::Unmapped("edge curve"))?;
+    let p1 = curve
+        .point(range.1)
+        .map_err(|_| BrepError::Unmapped("edge curve"))?;
+    let start = vertices.vertex(builder, p0);
+    let end = if (p1 - p0).norm() <= vertices.tolerance {
+        start
+    } else {
+        vertices.vertex(builder, p1)
+    };
+    let start_point = builder
+        .peek()
+        .point(start)
+        .map_err(|_| BrepError::Missing("vertex"))?;
+    let end_point = builder
+        .peek()
+        .point(end)
+        .map_err(|_| BrepError::Missing("vertex"))?;
+    let gap = (p0 - start_point).norm().max((p1 - end_point).norm());
+    let tolerance = (gap * 1.000001).max(precision);
+    builder
+        .add_edge_unchecked(curve, range, start, end, tolerance)
+        .map_err(|e| BrepError::Rejected {
+            entity: "edge",
+            reason: e.to_string(),
+        })
+}
+
+/// Flattens one composite-boundary curve (or plain composite curve) into
+/// its leaf `(parent curve, same_sense)` pairs.
+fn collect_loose_boundary_segments(
+    file: &MappedFile,
+    boundary_id: u64,
+    out: &mut Vec<(u64, bool)>,
+) {
+    if let Some(composite) = file.composite_curves.iter().find(|c| c.id == boundary_id) {
+        for &segment_id in &composite.segments {
+            let Some(segment) = file.composite_segments.iter().find(|s| s.id == segment_id) else {
+                continue;
+            };
+            collect_loose_curve_segments(file, segment.parent_curve, segment.same_sense, 1, out);
+        }
+    }
+}
+
+fn collect_loose_curve_segments(
+    file: &MappedFile,
+    curve_id: u64,
+    same_sense: bool,
+    depth: usize,
+    out: &mut Vec<(u64, bool)>,
+) {
+    if depth > 8 {
+        return;
+    }
+    if let Some(composite) = file.composite_curves.iter().find(|c| c.id == curve_id) {
+        for &segment_id in &composite.segments {
+            let Some(segment) = file.composite_segments.iter().find(|s| s.id == segment_id) else {
+                continue;
+            };
+            let sense = if same_sense {
+                segment.same_sense
+            } else {
+                !segment.same_sense
+            };
+            collect_loose_curve_segments(file, segment.parent_curve, sense, depth + 1, out);
+        }
+    } else {
+        out.push((curve_id, same_sense));
+    }
+}
+
+/// Pcurve 2D curves associated with one composite segment's parent curve on
+/// `surface_id`.
+fn loose_segment_pcurves(file: &MappedFile, parent: u64, surface_id: u64) -> Vec<(u64, Curve2)> {
+    let mut ids = Vec::new();
+    if let Some(surface_curve) = file.surface_curves.iter().find(|sc| sc.id == parent) {
+        for &associated in &surface_curve.associated {
+            if file
+                .pcurves
+                .iter()
+                .any(|p| p.id == associated && p.basis_surface == surface_id)
+                && !ids.contains(&associated)
+            {
+                ids.push(associated);
+            }
+        }
+    }
+    if file
+        .pcurves
+        .iter()
+        .any(|p| p.id == parent && p.basis_surface == surface_id)
+        && !ids.contains(&parent)
+    {
+        ids.push(parent);
+    }
+    ids.into_iter()
+        .filter_map(|id| pcurve_curve(file, id).map(|curve| (id, curve)))
+        .collect()
+}
+
+/// Rough magnitude of a loop's enclosed area, used only to pick the outer
+/// boundary when the file's boundary-curve subtype carries no outer mark.
+fn loose_loop_area(body: &Body, lp: &Loop) -> f64 {
+    let mut points: Vec<Point3<f64>> = Vec::new();
+    for use_ in &lp.uses {
+        let Ok(geometry) = body.edge(use_.edge) else {
+            continue;
+        };
+        let (t0, t1) = geometry.range;
+        if !t0.is_finite() || !t1.is_finite() || (t1 - t0).abs() <= 0.0 {
+            continue;
+        }
+        const SAMPLES: usize = 8;
+        for step in 0..=SAMPLES {
+            let frac = step as f64 / SAMPLES as f64;
+            let t = if use_.sense.is_forward() {
+                t0 + (t1 - t0) * frac
+            } else {
+                t1 - (t1 - t0) * frac
+            };
+            if let Ok(point) = geometry.curve.point(t) {
+                points.push(point);
+            }
+        }
+    }
+    if points.len() < 3 {
+        return 0.0;
+    }
+    let count = points.len() as f64;
+    let center = points
+        .iter()
+        .fold(Vector3::zeros(), |acc, p| acc + p.coords)
+        / count;
+    let mut twice = Vector3::zeros();
+    for index in 0..points.len() {
+        let a = points[index].coords - center;
+        let b = points[(index + 1) % points.len()].coords - center;
+        twice += a.cross(&b);
+    }
+    twice.norm() * 0.5
+}
+
+/// Builds a face over a surface's full natural patch (or the rectangular
+/// window of a trimmed surface carrier) as a four-edge boundary loop.
+fn add_natural_spline_face(
+    spline: &ocad_geom::BSplineSurface,
+    window: Option<(f64, f64, f64, f64)>,
+    t: &Tolerances,
+    precision: f64,
+    builder: &mut BodyBuilder,
+    vertices: &mut LooseVertices,
+    face_infos: &mut Vec<LooseFaceInfo>,
+) -> Result<(), BrepError> {
+    let ((u0, u1), (v0, v1)) = spline.domain();
+    let (u_lo, u_hi, v_lo, v_hi) = match window {
+        Some((a, b, c, d)) => (
+            a.min(b).max(u0),
+            a.max(b).min(u1),
+            c.min(d).max(v0),
+            c.max(d).min(v1),
+        ),
+        None => (u0, u1, v0, v1),
+    };
+    if u_hi <= u_lo || v_hi <= v_lo {
+        return Ok(());
+    }
+    let bottom = spline
+        .iso_curve_v(v_lo)
+        .map_err(|_| BrepError::Unmapped("surface"))?;
+    let right = spline
+        .iso_curve_u(u_hi)
+        .map_err(|_| BrepError::Unmapped("surface"))?;
+    let top = spline
+        .iso_curve_v(v_hi)
+        .map_err(|_| BrepError::Unmapped("surface"))?;
+    let left = spline
+        .iso_curve_u(u_lo)
+        .map_err(|_| BrepError::Unmapped("surface"))?;
+    let wrap = |iso: BSplineCurve, lo: f64, hi: f64| -> (Curve3, (f64, f64)) {
+        let (d0, d1) = iso.domain();
+        let tolerance = 1e-9 * (1.0 + d0.abs().max(d1.abs()));
+        if (lo - d0).abs() <= tolerance && (hi - d1).abs() <= tolerance {
+            (Curve3::Spline(iso), (d0, d1))
+        } else {
+            (
+                Curve3::Trimmed(Box::new(TrimmedCurve3 {
+                    basis: Curve3::Spline(iso),
+                    u1: lo,
+                    u2: hi,
+                    sense: true,
+                })),
+                (lo, hi),
+            )
+        }
+    };
+    let (bottom_curve, bottom_range) = wrap(bottom, u_lo, u_hi);
+    let (right_curve, right_range) = wrap(right, v_lo, v_hi);
+    let (top_curve, top_range) = wrap(top, u_lo, u_hi);
+    let (left_curve, left_range) = wrap(left, v_lo, v_hi);
+    let bottom_edge = add_loose_edge(builder, vertices, bottom_curve, bottom_range, precision)?;
+    let right_edge = add_loose_edge(builder, vertices, right_curve, right_range, precision)?;
+    let top_edge = add_loose_edge(builder, vertices, top_curve, top_range, precision)?;
+    let left_edge = add_loose_edge(builder, vertices, left_curve, left_range, precision)?;
+    let uses = vec![
+        EdgeUse {
+            edge: bottom_edge,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: right_edge,
+            sense: Sense::Forward,
+        },
+        EdgeUse {
+            edge: top_edge,
+            sense: Sense::Reversed,
+        },
+        EdgeUse {
+            edge: left_edge,
+            sense: Sense::Reversed,
+        },
+    ];
+    let face_id = add_face_best_effort(
+        builder,
+        Surface::Spline(spline.clone()),
+        true,
+        vec![Loop { uses }],
+        t,
+    )?;
+    if let Some(w) = window {
+        builder
+            .set_face_window(face_id, Some(w))
+            .map_err(|e| BrepError::Rejected {
+                entity: "face window",
+                reason: e.to_string(),
+            })?;
+    }
+    face_infos.push(LooseFaceInfo {
+        face_id,
+        outer: vec![true],
+        pcurves: Vec::new(),
+    });
+    Ok(())
+}
+
+/// Builds one loose face from a `CURVE_BOUNDED_SURFACE` record: the basis
+/// surface, its composite boundary loops and the segment pcurves.
+fn add_curve_bounded_face(
+    file: &MappedFile,
+    record: &crate::geom::CurveBoundedSurfaceRecord,
+    t: &Tolerances,
+    precision: f64,
+    builder: &mut BodyBuilder,
+    vertices: &mut LooseVertices,
+    face_infos: &mut Vec<LooseFaceInfo>,
+) -> Result<(), BrepError> {
+    let surface = kernel_surface(file, record.basis_surface, &mut Vec::new())?;
+    let window = file.surface_window(record.basis_surface);
+    let factors = pcurve_unit_factors(file, record.basis_surface);
+    let mut loops = Vec::new();
+    let mut outer_marks = Vec::new();
+    let mut pcurves = Vec::new();
+    for &boundary_id in &record.boundaries {
+        let Some(composite) = file.composite_curves.iter().find(|c| c.id == boundary_id) else {
+            continue;
+        };
+        let mut segments = Vec::new();
+        collect_loose_boundary_segments(file, boundary_id, &mut segments);
+        let mut uses = Vec::new();
+        for (parent, same_sense) in segments {
+            let Some(mapped) = file.model.curve(parent) else {
+                continue;
+            };
+            let Some((curve, range, curve_forward)) = loose_curve_geometry(mapped) else {
+                continue;
+            };
+            let edge = add_loose_edge(builder, vertices, curve, range, precision)?;
+            let forward = if same_sense {
+                curve_forward
+            } else {
+                !curve_forward
+            };
+            uses.push(EdgeUse {
+                edge,
+                sense: Sense::from_bool(forward),
+            });
+            for (_, pcurve) in loose_segment_pcurves(file, parent, record.basis_surface) {
+                if let Some(scaled) = scale_pcurve(&pcurve, factors.0, factors.1, range) {
+                    pcurves.push(PendingLoosePcurve {
+                        edge,
+                        curve: scaled,
+                        range,
+                        sense: None,
+                    });
+                }
+            }
+        }
+        if uses.is_empty() {
+            continue;
+        }
+        loops.push(Loop { uses });
+        outer_marks.push(composite.outer);
+    }
+    if loops.is_empty() {
+        if record.implicit_outer {
+            if let Surface::Spline(spline) = &surface {
+                add_natural_spline_face(
+                    spline, window, t, precision, builder, vertices, face_infos,
+                )?;
+            }
+        }
+        return Ok(());
+    }
+    let mut outer = outer_marks;
+    if !outer.iter().any(|&is_outer| is_outer) {
+        if outer.len() == 1 {
+            outer[0] = true;
+        } else {
+            let body = builder.peek();
+            let mut best = 0;
+            let mut best_area = -1.0;
+            for (index, lp) in loops.iter().enumerate() {
+                let area = loose_loop_area(body, lp);
+                if area > best_area {
+                    best_area = area;
+                    best = index;
+                }
+            }
+            outer[best] = true;
+        }
+    }
+    let face_id = add_face_best_effort(builder, surface, true, loops, t)?;
+    if let Some(w) = window {
+        builder
+            .set_face_window(face_id, Some(w))
+            .map_err(|e| BrepError::Rejected {
+                entity: "face window",
+                reason: e.to_string(),
+            })?;
+    }
+    face_infos.push(LooseFaceInfo {
+        face_id,
+        outer,
+        pcurves,
+    });
+    Ok(())
+}
+
+/// Adds one geometric-set element (recursively for nested sets): points,
+/// curves (direct, trimmed, spline, polyline, composite), bounded surfaces
+/// and curve-bounded surfaces.
+#[allow(clippy::too_many_arguments)]
+fn add_loose_element(
+    file: &MappedFile,
+    element: u64,
+    t: &Tolerances,
+    precision: f64,
+    builder: &mut BodyBuilder,
+    vertices: &mut LooseVertices,
+    face_infos: &mut Vec<LooseFaceInfo>,
+    depth: usize,
+) -> Result<(), BrepError> {
+    if depth > 8 {
+        return Ok(());
+    }
+    if let Some(set) = file.geometric_sets.iter().find(|s| s.id == element) {
+        for &item in &set.elements {
+            add_loose_element(
+                file,
+                item,
+                t,
+                precision,
+                builder,
+                vertices,
+                face_infos,
+                depth + 1,
+            )?;
+        }
+        return Ok(());
+    }
+    if let Some(polyline) = file.polylines.iter().find(|p| p.id == element) {
+        for pair in polyline.points.windows(2) {
+            let (Some(MappedPoint::P3(a)), Some(MappedPoint::P3(b))) =
+                (file.model.point(pair[0]), file.model.point(pair[1]))
+            else {
+                continue;
+            };
+            let delta = b - a;
+            let length = delta.norm();
+            if !length.is_finite() || length <= vertices.tolerance {
+                continue;
+            }
+            let Ok(line) = Line3::try_new(*a, delta / length) else {
+                continue;
+            };
+            add_loose_edge(
+                builder,
+                vertices,
+                Curve3::Line(line),
+                (0.0, length),
+                precision,
+            )?;
+        }
+        return Ok(());
+    }
+    if let Some(record) = file.curve_bounded_surfaces.iter().find(|c| c.id == element) {
+        add_curve_bounded_face(file, record, t, precision, builder, vertices, face_infos)?;
+        return Ok(());
+    }
+    if file.composite_curves.iter().any(|c| c.id == element) {
+        let mut segments = Vec::new();
+        collect_loose_boundary_segments(file, element, &mut segments);
+        for (parent, _) in segments {
+            let Some(mapped) = file.model.curve(parent) else {
+                continue;
+            };
+            let Some((curve, range, _)) = loose_curve_geometry(mapped) else {
+                continue;
+            };
+            add_loose_edge(builder, vertices, curve, range, precision)?;
+        }
+        return Ok(());
+    }
+    if let Some(curve) = file.model.curve(element) {
+        if let Some((curve3, range, _)) = loose_curve_geometry(curve) {
+            add_loose_edge(builder, vertices, curve3, range, precision)?;
+        }
+        return Ok(());
+    }
+    if let Some(surface) = file.model.surface(element) {
+        if let MappedSurface::Spline(spline) = surface.clone() {
+            let window = file.surface_window(element);
+            add_natural_spline_face(&spline, window, t, precision, builder, vertices, face_infos)?;
+        }
+        return Ok(());
+    }
+    if let Some(MappedPoint::P3(point)) = file.model.point(element) {
+        let _ = vertices.vertex(builder, *point);
+    }
+    Ok(())
+}
+
+/// Builds one loose body from a `GEOMETRIC_CURVE_SET` / `GEOMETRIC_SET`:
+/// curves become edges, points vertices and bounded/curve-bounded surfaces
+/// faces, all welded in one body without shells or solids. A set with no
+/// convertible element yields `None`.
+fn geometric_set_body(
+    file: &MappedFile,
+    set_id: u64,
+    t: &Tolerances,
+) -> Result<Option<Body>, BrepError> {
+    let set = file
+        .geometric_sets
+        .iter()
+        .find(|s| s.id == set_id)
+        .ok_or(BrepError::Missing("geometric set"))?;
+    let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
+    let weld = t.linear.max(1e-6);
+    let mut builder = BodyBuilder::new();
+    let mut vertices = LooseVertices::new(weld);
+    let mut face_infos: Vec<LooseFaceInfo> = Vec::new();
+    for &element in &set.elements {
+        add_loose_element(
+            file,
+            element,
+            t,
+            precision,
+            &mut builder,
+            &mut vertices,
+            &mut face_infos,
+            0,
+        )?;
+    }
+    if face_infos.is_empty() {
+        let body = builder.build();
+        if body.topo().len_vertices() == 0
+            && body.topo().len_edges() == 0
+            && body.topo().len_faces() == 0
+        {
+            return Ok(None);
+        }
+        return Ok(Some(body));
+    }
+    let mut built = builder.build();
+    for info in &face_infos {
+        for pending in &info.pcurves {
+            built
+                .add_face_pcurve(
+                    info.face_id,
+                    Pcurve {
+                        edge: pending.edge,
+                        curve: pending.curve.clone(),
+                        range: pending.range,
+                        sense: pending.sense,
+                    },
+                )
+                .map_err(|_| BrepError::Rejected {
+                    entity: "pcurve",
+                    reason: "loose face pcurve edge is missing".to_string(),
+                })?;
+        }
+    }
+    let mut oriented = BodyBuilder::new();
+    let topo = built.topo();
+    for index in 0..topo.len_vertices() {
+        let point = built
+            .point(VertexId(index as u32))
+            .map_err(|_| BrepError::Missing("vertex"))?;
+        oriented.add_vertex(point);
+    }
+    for index in 0..topo.len_edges() {
+        let edge = EdgeId(index as u32);
+        let geometry = built
+            .edge(edge)
+            .map_err(|_| BrepError::Missing("edge"))?
+            .clone();
+        let (start, end) = (
+            topo.edge_start(edge)
+                .ok_or(BrepError::Missing("edge start"))?,
+            topo.edge_end(edge).ok_or(BrepError::Missing("edge end"))?,
+        );
+        if geometry.degenerated {
+            let edge_tolerance = Tolerances {
+                linear: geometry.tolerance,
+                angular: t.angular,
+            };
+            oriented
+                .add_degenerated_edge(start, &edge_tolerance)
+                .map_err(|e| BrepError::Rejected {
+                    entity: "degenerated edge",
+                    reason: e.to_string(),
+                })?;
+        } else {
+            oriented
+                .add_edge_unchecked(
+                    geometry.curve,
+                    geometry.range,
+                    start,
+                    end,
+                    geometry.tolerance,
+                )
+                .map_err(|e| BrepError::Rejected {
+                    entity: "edge",
+                    reason: e.to_string(),
+                })?;
+        }
+    }
+    for (slot, info) in face_infos.iter().enumerate() {
+        let face_id = FaceId(slot as u32);
+        let geometry = built
+            .face(face_id)
+            .map_err(|_| BrepError::Missing("face"))?
+            .clone();
+        let loops = match ocad_topoalgo::orient_face_loops(&built, face_id, &info.outer) {
+            Ok(loops) => loops,
+            Err(_) => built
+                .topo()
+                .face_loops(face_id)
+                .map(|loops| loops.to_vec())
+                .unwrap_or_default(),
+        };
+        let final_face =
+            add_face_best_effort(&mut oriented, geometry.surface, geometry.sense, loops, t)?;
+        if let Some(window) = geometry.window {
+            oriented
+                .set_face_window(final_face, Some(window))
+                .map_err(|_| BrepError::Rejected {
+                    entity: "face window",
+                    reason: "could not attach the trimmed-surface window".to_string(),
+                })?;
+        }
+        oriented
+            .set_face_outer(final_face, info.outer.clone())
+            .map_err(|_| BrepError::Rejected {
+                entity: "face bounds",
+                reason: "outer bound flags do not match the face loops".to_string(),
+            })?;
+        for pending in &info.pcurves {
+            oriented
+                .add_face_pcurve_with_sense(
+                    final_face,
+                    pending.edge,
+                    pending.curve.clone(),
+                    pending.range,
+                    pending.sense,
+                )
+                .map_err(|e| BrepError::Rejected {
+                    entity: "pcurve",
+                    reason: e.to_string(),
+                })?;
+        }
+    }
+    Ok(Some(oriented.build()))
+}
+
 /// Builds one oriented solid body from a `MANIFOLD_SOLID_BREP` or
 /// `BREP_WITH_VOIDS` record (outer shell plus any void shells).
 pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Body, BrepError> {
@@ -1489,6 +2189,13 @@ impl MappedFile {
                     Err(BrepError::Missing(_)) => {}
                     Err(e) => return Err(e),
                 }
+            } else if self.geometric_sets.iter().any(|set| set.id == item) {
+                match geometric_set_body(self, item, t) {
+                    Ok(Some(body)) => bodies.push(body),
+                    Ok(None) => {}
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(bodies)
@@ -1541,6 +2248,17 @@ impl MappedFile {
                 }
                 match shell_model_body(self, model.id, t) {
                     Ok(body) => out.push(body),
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for set in &self.geometric_sets {
+                if covered.contains(&set.id) {
+                    continue;
+                }
+                match geometric_set_body(self, set.id, t) {
+                    Ok(Some(body)) => out.push(body),
+                    Ok(None) => {}
                     Err(BrepError::Missing(_)) => {}
                     Err(e) => return Err(e),
                 }
@@ -1646,6 +2364,139 @@ pub(crate) mod tests {
         driver.feed(text.as_bytes(), &mut mapper).unwrap();
         driver.finish(&mut mapper).unwrap();
         mapper.finalize().unwrap()
+    }
+
+    fn loose_body_from_text(text: &str, set_id: u64) -> Body {
+        let file = parse_text(text);
+        geometric_set_body(&file, set_id, &Tolerances::spike())
+            .unwrap()
+            .expect("loose body")
+    }
+
+    fn roundtrip_loose(body: &Body) -> Body {
+        let text = crate::write::write_step(&[body], &crate::write::StepWriteOptions::default())
+            .expect("write loose body");
+        let file = parse_text(&text);
+        let bodies = file
+            .instantiated_bodies(&Tolerances::spike())
+            .expect("instantiate loose body");
+        assert_eq!(bodies.len(), 1, "one loose body after re-read");
+        bodies.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn geometric_curve_set_builds_welded_edges_and_points() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(1.,0.,0.));\n\
+#3=VECTOR('',#2,1.);\n\
+#4=LINE('',#1,#3);\n\
+#5=TRIMMED_CURVE('',#4,(0.),(2.),.T.,.PARAMETER.);\n\
+#6=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#7=CARTESIAN_POINT('',(2.,3.,0.));\n\
+#8=CARTESIAN_POINT('',(4.,3.,0.));\n\
+#9=POLYLINE('',(#6,#7,#8));\n\
+#10=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#11=GEOMETRIC_CURVE_SET('',(#5,#9,#10));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let body = loose_body_from_text(text, 11);
+        let topo = body.topo();
+        assert_eq!(topo.len_vertices(), 5);
+        assert_eq!(topo.len_edges(), 3);
+        assert_eq!(topo.len_faces(), 0);
+        let points: Vec<Point3<f64>> = (0..topo.len_vertices())
+            .map(|i| body.point(VertexId(i as u32)).unwrap())
+            .collect();
+        assert!(
+            points
+                .iter()
+                .any(|p| (p - Point3::new(10.0, 0.0, 0.0)).norm() <= 1e-9)
+        );
+        let back = roundtrip_loose(&body);
+        assert_eq!(back.topo().len_vertices(), 5);
+        assert_eq!(back.topo().len_edges(), 3);
+        assert_eq!(back.topo().len_faces(), 0);
+    }
+
+    #[test]
+    fn curve_bounded_surface_builds_a_four_edge_face() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#7=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#8=DIRECTION('',(1.,0.,0.));\n\
+#9=VECTOR('',#8,1.);\n\
+#10=LINE('',#6,#9);\n\
+#11=TRIMMED_CURVE('',#10,(0.),(1.),.T.,.PARAMETER.);\n\
+#12=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#13=CARTESIAN_POINT('',(1.,1.,0.));\n\
+#14=DIRECTION('',(0.,1.,0.));\n\
+#15=VECTOR('',#14,1.);\n\
+#16=LINE('',#12,#15);\n\
+#17=TRIMMED_CURVE('',#16,(0.),(1.),.T.,.PARAMETER.);\n\
+#18=CARTESIAN_POINT('',(1.,1.,0.));\n\
+#19=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#20=DIRECTION('',(-1.,0.,0.));\n\
+#21=VECTOR('',#20,1.);\n\
+#22=LINE('',#18,#21);\n\
+#23=TRIMMED_CURVE('',#22,(0.),(1.),.T.,.PARAMETER.);\n\
+#24=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#25=DIRECTION('',(0.,-1.,0.));\n\
+#26=VECTOR('',#25,1.);\n\
+#27=LINE('',#24,#26);\n\
+#28=TRIMMED_CURVE('',#27,(0.),(1.),.T.,.PARAMETER.);\n\
+#29=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#11);\n\
+#30=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#17);\n\
+#31=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#23);\n\
+#32=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#28);\n\
+#33=OUTER_BOUNDARY_CURVE('',(#29,#30,#31,#32),.F.);\n\
+#34=CURVE_BOUNDED_SURFACE('',#5,(#33),.F.);\n\
+#35=GEOMETRIC_SET('',(#34));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let body = loose_body_from_text(text, 35);
+        let topo = body.topo();
+        assert_eq!(topo.len_vertices(), 4);
+        assert_eq!(topo.len_edges(), 4);
+        assert_eq!(topo.len_faces(), 1);
+        let face = body.face(FaceId(0)).unwrap();
+        assert!(matches!(face.surface, Surface::Plane(_)));
+        let loops = topo.face_loops(FaceId(0)).unwrap();
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].uses.len(), 4);
+        assert_eq!(face.outer, vec![true]);
+        let back = roundtrip_loose(&body);
+        assert_eq!(back.topo().len_vertices(), 4);
+        assert_eq!(back.topo().len_edges(), 4);
+        assert_eq!(back.topo().len_faces(), 1);
+    }
+
+    #[test]
+    fn natural_bounded_spline_surface_builds_a_face() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#3=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#4=CARTESIAN_POINT('',(1.,1.,0.));\n\
+#5=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#1,#2),(#3,#4)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);\n\
+#6=GEOMETRIC_SET('',(#5));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let body = loose_body_from_text(text, 6);
+        let topo = body.topo();
+        assert_eq!(topo.len_vertices(), 4);
+        assert_eq!(topo.len_edges(), 4);
+        assert_eq!(topo.len_faces(), 1);
+        assert!(matches!(
+            body.face(FaceId(0)).unwrap().surface,
+            Surface::Spline(_)
+        ));
+        let back = roundtrip_loose(&body);
+        assert_eq!(back.topo().len_vertices(), 4);
+        assert_eq!(back.topo().len_edges(), 4);
+        assert_eq!(back.topo().len_faces(), 1);
     }
 
     #[test]

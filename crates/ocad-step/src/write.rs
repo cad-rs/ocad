@@ -19,7 +19,7 @@
 //! context-dependent relationship. Occurrence usage records get unique
 //! sequential id strings, matching the reference's uniqueness rule.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
@@ -848,6 +848,9 @@ impl<'a> BodyWriter<'a> {
 
     fn write_body(&mut self, body: &Body, name: &str) -> Result<Vec<(u64, bool)>, WriteError> {
         let topo = body.topo();
+        if topo.len_solids() == 0 && topo.len_shells() == 0 {
+            return self.write_loose_body(body);
+        }
         self.vertex_ids = Vec::with_capacity(topo.len_vertices());
         for index in 0..topo.len_vertices() {
             let point = body
@@ -981,6 +984,179 @@ impl<'a> BodyWriter<'a> {
             .get(vertex.0 as usize)
             .copied()
             .ok_or(WriteError::Missing("vertex"))
+    }
+
+    /// Writes a shell- and solid-free body (loose geometric-set geometry):
+    /// bounded faces become `CURVE_BOUNDED_SURFACE` items, free edges
+    /// trimmed curves and isolated vertices points inside one
+    /// `GEOMETRIC_SET` / `GEOMETRIC_CURVE_SET`.
+    fn write_loose_body(&mut self, body: &Body) -> Result<Vec<(u64, bool)>, WriteError> {
+        let topo = body.topo();
+        let mut items = Vec::new();
+        let mut face_edges: BTreeSet<EdgeId> = BTreeSet::new();
+        for face_index in 0..topo.len_faces() {
+            let face_id = FaceId(face_index as u32);
+            let face = body
+                .face(face_id)
+                .map_err(|_| WriteError::Missing("face geometry"))?;
+            let surface = self.write_face_surface(face)?;
+            let loops = body
+                .topo()
+                .face_loops(face_id)
+                .ok_or(WriteError::Missing("face loops"))?;
+            let mut boundaries = Vec::with_capacity(loops.len());
+            for (loop_index, lp) in loops.iter().enumerate() {
+                let mut segments = Vec::with_capacity(lp.uses.len());
+                for use_ in &lp.uses {
+                    face_edges.insert(use_.edge);
+                    let geometry = body
+                        .edge(use_.edge)
+                        .map_err(|_| WriteError::Missing("edge geometry"))?;
+                    if geometry.degenerated {
+                        continue;
+                    }
+                    let curve = self.write_loose_curve_item(&geometry.curve, geometry.range)?;
+                    let pcurve_refs = match body.face_pcurve_for_use(face_id, use_.edge, use_.sense)
+                    {
+                        Some(pcurve) => {
+                            let curve2 = self.write_pcurve_curve(pcurve, &face.surface)?;
+                            let representation = self.builder.add(format!(
+                                "DEFINITIONAL_REPRESENTATION('',(#{curve2}),#{})",
+                                self.context_2d
+                            ));
+                            vec![
+                                self.builder
+                                    .add(format!("PCURVE('',#{surface},#{representation})")),
+                            ]
+                        }
+                        None => Vec::new(),
+                    };
+                    let parent_curve = if pcurve_refs.is_empty() {
+                        curve
+                    } else {
+                        self.builder.add(format!(
+                            "SURFACE_CURVE('',#{curve},({}),.PCURVE_S1.)",
+                            refs(&pcurve_refs)
+                        ))
+                    };
+                    let start = body
+                        .topo()
+                        .edge_start(use_.edge)
+                        .ok_or(WriteError::Missing("edge start"))?;
+                    let end = body
+                        .topo()
+                        .edge_end(use_.edge)
+                        .ok_or(WriteError::Missing("edge end"))?;
+                    let edge_same_sense = match (
+                        geometry.curve.point(geometry.range.0),
+                        body.point(start),
+                        body.point(end),
+                    ) {
+                        (Ok(q), Ok(ps), Ok(pe)) => (q - ps).norm() <= (q - pe).norm(),
+                        _ => true,
+                    };
+                    let segment_sense = if use_.sense.is_forward() {
+                        edge_same_sense
+                    } else {
+                        !edge_same_sense
+                    };
+                    let segment = self.builder.add(format!(
+                        "COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,{},#{parent_curve})",
+                        logical(segment_sense)
+                    ));
+                    segments.push(segment);
+                }
+                if segments.is_empty() {
+                    continue;
+                }
+                let keyword = if is_outer_loop(&face.outer, loop_index) {
+                    "OUTER_BOUNDARY_CURVE"
+                } else {
+                    "BOUNDARY_CURVE"
+                };
+                boundaries.push(
+                    self.builder
+                        .add(format!("{keyword}('',({}),.F.)", refs(&segments))),
+                );
+            }
+            if boundaries.is_empty() {
+                if matches!(face.surface, Surface::Spline(_)) && face.window.is_none() {
+                    items.push(surface);
+                } else {
+                    return Err(WriteError::Invalid("loose face has no boundary"));
+                }
+            } else {
+                let item = self.builder.add(format!(
+                    "CURVE_BOUNDED_SURFACE('',#{surface},({}),.F.)",
+                    refs(&boundaries)
+                ));
+                items.push(item);
+            }
+        }
+        for edge_index in 0..topo.len_edges() {
+            let edge_id = EdgeId(edge_index as u32);
+            if face_edges.contains(&edge_id) {
+                continue;
+            }
+            let geometry = body
+                .edge(edge_id)
+                .map_err(|_| WriteError::Missing("edge geometry"))?;
+            if geometry.degenerated {
+                continue;
+            }
+            let curve = self.write_loose_curve_item(&geometry.curve, geometry.range)?;
+            items.push(curve);
+        }
+        let mut used_vertices: BTreeSet<VertexId> = BTreeSet::new();
+        for edge_index in 0..topo.len_edges() {
+            let edge_id = EdgeId(edge_index as u32);
+            if let (Some(start), Some(end)) = (topo.edge_start(edge_id), topo.edge_end(edge_id)) {
+                used_vertices.insert(start);
+                used_vertices.insert(end);
+            }
+        }
+        for vertex_index in 0..topo.len_vertices() {
+            let vertex = VertexId(vertex_index as u32);
+            if used_vertices.contains(&vertex) {
+                continue;
+            }
+            let point = body
+                .point(vertex)
+                .map_err(|_| WriteError::Missing("vertex point"))?;
+            items.push(self.builder.point(point)?);
+        }
+        if items.is_empty() {
+            return Err(WriteError::Invalid("body has no solid or shell"));
+        }
+        let keyword = if topo.len_faces() > 0 {
+            "GEOMETRIC_SET"
+        } else {
+            "GEOMETRIC_CURVE_SET"
+        };
+        let id = self
+            .builder
+            .add(format!("{keyword}('',({}))", refs(&items)));
+        Ok(vec![(id, false)])
+    }
+
+    /// Writes one loose edge's carrier as a trimmed curve over the unwrapped
+    /// basis (the reader rebuilds the edge from the trimmed segment).
+    fn write_loose_curve_item(
+        &mut self,
+        curve: &Curve3,
+        range: (f64, f64),
+    ) -> Result<u64, WriteError> {
+        let mut basis = curve;
+        while let Curve3::Trimmed(trimmed) = basis {
+            basis = &trimmed.basis;
+        }
+        let base = self.write_curve(basis)?;
+        let factor = trimmed_parameter_factor(basis, self.builder.unit_scale);
+        let u1 = self.builder.real(range.0 / factor)?;
+        let u2 = self.builder.real(range.1 / factor)?;
+        Ok(self.builder.add(format!(
+            "TRIMMED_CURVE('',#{base},(PARAMETER_VALUE({u1})),(PARAMETER_VALUE({u2})),.T.,.PARAMETER.)"
+        )))
     }
 
     /// The face's surface, wrapped in a rectangular trimmed surface when the

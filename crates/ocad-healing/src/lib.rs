@@ -5039,4 +5039,33 @@ mod tests {
         };
         assert!((geometry.range.1 - geometry.range.0 - 1.0).abs() < 1e-9);
     }
+    #[test]
+    fn same_domain_rebuild_keeps_loose_edges_and_isolated_vertices() {
+        let t = Tolerances::spike();
+        let options = HealingOptions::new(t);
+        let mut body = quad_sheet(unit_square(), Vector3::zeros(), None);
+        let a = body.add_vertex(Point3::new(3.0, 0.0, 0.0));
+        let b = body.add_vertex(Point3::new(4.0, 0.0, 0.0));
+        let _ = body.add_vertex(Point3::new(5.0, 1.0, 0.0));
+        let line = Line3::try_new(Point3::new(3.0, 0.0, 0.0), Vector3::new(1.0, 0.0, 0.0)).unwrap();
+        body.add_edge(a, b, Curve3::Line(line), (0.0, 1.0), t.linear)
+            .unwrap();
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        assert_eq!(repair.body.topo().len_edges(), 5);
+        assert_eq!(repair.body.topo().len_vertices(), 7);
+        let points: Vec<Point3<f64>> = (0..repair.body.topo().len_vertices())
+            .map(|index| {
+                repair
+                    .body
+                    .point(ocad_topo::VertexId(index as u32))
+                    .unwrap()
+            })
+            .collect();
+        assert!(
+            points
+                .iter()
+                .any(|point| (point - Point3::new(5.0, 1.0, 0.0)).norm() <= 1e-12)
+        );
+    }
 }

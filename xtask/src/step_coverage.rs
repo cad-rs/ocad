@@ -51,6 +51,15 @@ const READ: &[&str] = &[
     "surface_of_revolution",
     "surface_of_linear_extrusion",
     "offset_surface",
+    "polyline",
+    "composite_curve",
+    "composite_curve_segment",
+    "curve_bounded_surface",
+    "boundary_curve",
+    "outer_boundary_curve",
+    "inner_boundary_curve",
+    "geometric_set",
+    "geometric_curve_set",
     // Topology.
     "advanced_face",
     "face_surface",
@@ -115,8 +124,6 @@ const READ: &[&str] = &[
 
 /// Known gaps: geometry or structure is lost when these are present.
 const GAP: &[&str] = &[
-    "composite_curve",
-    "composite_curve_segment",
     "swept_surface",
     "offset_curve_3d",
     "curve_replica",
@@ -130,12 +137,6 @@ const GAP: &[&str] = &[
     "poly_loop",
     "faceted_brep",
     // Constructive/wireframe geometry the mapper does not build yet.
-    "curve_bounded_surface",
-    "polyline",
-    "geometric_curve_set",
-    "geometric_set",
-    "outer_boundary_curve",
-    "boundary_curve",
     "edge_based_wireframe_model",
     "boolean_result",
     "circular_closed_profile",
@@ -355,6 +356,12 @@ const WRITE: &[&str] = &[
     "surface_of_linear_extrusion",
     "offset_surface",
     "rectangular_trimmed_surface",
+    "composite_curve_segment",
+    "curve_bounded_surface",
+    "boundary_curve",
+    "outer_boundary_curve",
+    "geometric_set",
+    "geometric_curve_set",
     "advanced_face",
     "face_bound",
     "face_outer_bound",
@@ -562,6 +569,7 @@ fn family_of(keyword: &str) -> &'static str {
         "geometric_curve_set",
         "geometric_set",
         "outer_boundary_curve",
+        "inner_boundary_curve",
         "boundary_curve",
         "boolean_result",
         "circular_closed_profile",
@@ -951,7 +959,7 @@ mod tests {
             classify("degenerate_toroidal_surface"),
             (Status::Read, "geometry")
         );
-        assert_eq!(classify("composite_curve"), (Status::Gap, "geometry"));
+        assert_eq!(classify("composite_curve"), (Status::Read, "geometry"));
         assert_eq!(classify("mapped_item"), (Status::Gap, "assembly"));
         assert_eq!(classify("approval"), (Status::Ignore, "management"));
         assert_eq!(

@@ -1079,13 +1079,17 @@ fn write_roundtrip_part(
             return row;
         }
     };
-    if file.solids.is_empty() && file.shell_models.is_empty() {
+    if file.solids.is_empty() && file.shell_models.is_empty() && file.geometric_sets.is_empty() {
         row.no_brep = true;
         return row;
     }
     let tolerances = Tolerances::spike();
     let bodies = match file.instantiated_bodies(&tolerances) {
         Ok(bodies) if !bodies.is_empty() => bodies,
+        Ok(_) if file.solids.is_empty() && file.shell_models.is_empty() => {
+            row.no_brep = true;
+            return row;
+        }
         Ok(_) => {
             row.error = Some("no brep bodies".to_string());
             return row;

@@ -598,6 +598,65 @@ pub struct VertexLoopRecord {
     pub vertex: u64,
 }
 
+/// Structure record for `POLYLINE`: an ordered chain of 3D points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolylineRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced `CARTESIAN_POINT` entities along the chain.
+    pub points: Vec<u64>,
+}
+
+/// Structure record for `COMPOSITE_CURVE_SEGMENT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompositeSegmentRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced parent curve (a curve, surface curve or pcurve).
+    pub parent_curve: u64,
+    /// Whether the segment runs along the parent curve's own sense.
+    pub same_sense: bool,
+}
+
+/// Structure record for `COMPOSITE_CURVE`, its boundary-curve subtypes and
+/// `COMPOSITE_CURVE_ON_SURFACE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositeCurveRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced `COMPOSITE_CURVE_SEGMENT` entities in path order.
+    pub segments: Vec<u64>,
+    /// Whether this record is a surface-boundary subtype (a boundary of a
+    /// curve-bounded surface).
+    pub boundary: bool,
+    /// Whether this boundary is explicitly marked as the outer one.
+    pub outer: bool,
+}
+
+/// Structure record for `CURVE_BOUNDED_SURFACE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurveBoundedSurfaceRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced basis surface.
+    pub basis_surface: u64,
+    /// Referenced boundary curves.
+    pub boundaries: Vec<u64>,
+    /// Whether an implicit natural outer bound should be added.
+    pub implicit_outer: bool,
+}
+
+/// Structure record for `GEOMETRIC_SET` / `GEOMETRIC_CURVE_SET`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeometricSetRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced point, curve or surface entities.
+    pub elements: Vec<u64>,
+    /// Whether the record is a `GEOMETRIC_CURVE_SET`.
+    pub curve_set: bool,
+}
+
 /// Everything mapped from one file: geometry values, topology structure
 /// records, keyword counts, and unmappable-entity counts.
 #[derive(Debug, Default, Clone)]
@@ -632,6 +691,16 @@ pub struct MappedFile {
     pub loops: Vec<LoopRecord>,
     /// `VERTEX_LOOP` records.
     pub vertex_loops: Vec<VertexLoopRecord>,
+    /// `POLYLINE` records.
+    pub polylines: Vec<PolylineRecord>,
+    /// `COMPOSITE_CURVE_SEGMENT` records.
+    pub composite_segments: Vec<CompositeSegmentRecord>,
+    /// `COMPOSITE_CURVE` / boundary-curve records.
+    pub composite_curves: Vec<CompositeCurveRecord>,
+    /// `CURVE_BOUNDED_SURFACE` records.
+    pub curve_bounded_surfaces: Vec<CurveBoundedSurfaceRecord>,
+    /// `GEOMETRIC_SET` / `GEOMETRIC_CURVE_SET` records.
+    pub geometric_sets: Vec<GeometricSetRecord>,
     /// Length and plane-angle factors the geometry values were converted
     /// with (target units: millimetres and radians).
     pub units: FileUnits,
@@ -917,6 +986,27 @@ impl GeometryMapper {
             )
         } else if has("trimmed_curve") && simple {
             self.map_trimmed_curve(id, &params)
+        } else if has("polyline") && simple {
+            self.record_polyline(id, &params)
+        } else if has("composite_curve_segment") && simple {
+            self.record_composite_segment(id, &params)
+        } else if simple
+            && (has("composite_curve")
+                || has("boundary_curve")
+                || has("outer_boundary_curve")
+                || has("inner_boundary_curve")
+                || has("composite_curve_on_surface"))
+        {
+            self.record_composite_curve(
+                id,
+                &params,
+                has("boundary_curve") || has("outer_boundary_curve") || has("inner_boundary_curve"),
+                has("outer_boundary_curve"),
+            )
+        } else if has("curve_bounded_surface") && simple {
+            self.record_curve_bounded_surface(id, &params)
+        } else if (has("geometric_set") || has("geometric_curve_set")) && simple {
+            self.record_geometric_set(id, &params, has("geometric_curve_set"))
         } else if is_unsupported_geometry(&groups) {
             Err(Skip::UnsupportedGeometry)
         } else if has("advanced_face") || has("face_surface") {
@@ -957,6 +1047,90 @@ impl GeometryMapper {
             self.built.insert(id, Built::Other);
             Ok(())
         }
+    }
+
+    fn record_polyline(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let points = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        self.file.polylines.push(PolylineRecord { id, points });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_composite_segment(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        // (transition, same_sense, parent_curve)
+        let same_sense = boolean(params.get(1))?;
+        let parent_curve = ref_id(params.get(2))?;
+        self.file.composite_segments.push(CompositeSegmentRecord {
+            id,
+            parent_curve,
+            same_sense,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_composite_curve(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        boundary: bool,
+        outer: bool,
+    ) -> Result<(), Skip> {
+        // (name, segments, self_intersect)
+        let segments = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        self.file.composite_curves.push(CompositeCurveRecord {
+            id,
+            segments,
+            boundary,
+            outer,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_curve_bounded_surface(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        // (name, basis_surface, boundaries, implicit_outer)
+        let basis_surface = ref_id(params.get(1))?;
+        let boundaries = list(params.get(2))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        let implicit_outer = boolean(params.get(3))?;
+        self.file
+            .curve_bounded_surfaces
+            .push(CurveBoundedSurfaceRecord {
+                id,
+                basis_surface,
+                boundaries,
+                implicit_outer,
+            });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_geometric_set(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        curve_set: bool,
+    ) -> Result<(), Skip> {
+        let elements = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        self.file.geometric_sets.push(GeometricSetRecord {
+            id,
+            elements,
+            curve_set,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
     }
 
     fn map_point(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
@@ -2100,6 +2274,19 @@ impl GeometryMapper {
                         param_value = Some(num(inner)?);
                     }
                 }
+                // Some writers emit the parameter branch of the select as a
+                // bare real (the schema's defined-type value) instead of the
+                // typed `PARAMETER_VALUE(...)` form; both mean the same.
+                Param::Real(value) => {
+                    if param_value.is_none() {
+                        param_value = Some(*value);
+                    }
+                }
+                Param::Int(value) => {
+                    if param_value.is_none() {
+                        param_value = Some(*value as f64);
+                    }
+                }
                 Param::Reference(pid) if point_ref.is_none() => {
                     point_ref = Some(*pid);
                 }
@@ -2453,7 +2640,6 @@ fn is_unsupported_geometry(groups: &[&str]) -> bool {
     // quasi-uniform, uniform and bezier map above).
     has("b_spline_curve")
         || has("b_spline_surface")
-        || has("composite_curve")
         || has("offset_curve_3d")
         || has("swept_surface")
         || has("curve_replica")
@@ -4398,6 +4584,89 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             panic!("expected an assembly root");
         }
     }
+    #[test]
+    fn geometric_set_records_and_bare_real_trims_map() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#7=POLYLINE('',(#1,#6));\n\
+#8=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.F.,#7);\n\
+#9=OUTER_BOUNDARY_CURVE('',(#8),.F.);\n\
+#10=CURVE_BOUNDED_SURFACE('',#5,(#9),.F.);\n\
+#11=GEOMETRIC_SET('',(#10,#7));\n\
+#12=GEOMETRIC_CURVE_SET('cs',(#6));\n\
+#13=DIRECTION('',(1.,0.,0.));\n\
+#14=VECTOR('',#13,2.);\n\
+#15=LINE('',#1,#14);\n\
+#16=TRIMMED_CURVE('',#15,(1.),(3.),.T.,.PARAMETER.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(
+            file.polylines,
+            vec![PolylineRecord {
+                id: 7,
+                points: vec![1, 6],
+            }]
+        );
+        assert_eq!(
+            file.composite_segments,
+            vec![CompositeSegmentRecord {
+                id: 8,
+                parent_curve: 7,
+                same_sense: false,
+            }]
+        );
+        assert_eq!(
+            file.composite_curves,
+            vec![CompositeCurveRecord {
+                id: 9,
+                segments: vec![8],
+                boundary: true,
+                outer: true,
+            }]
+        );
+        assert_eq!(
+            file.curve_bounded_surfaces,
+            vec![CurveBoundedSurfaceRecord {
+                id: 10,
+                basis_surface: 5,
+                boundaries: vec![9],
+                implicit_outer: false,
+            }]
+        );
+        assert_eq!(
+            file.geometric_sets,
+            vec![
+                GeometricSetRecord {
+                    id: 11,
+                    elements: vec![10, 7],
+                    curve_set: false,
+                },
+                GeometricSetRecord {
+                    id: 12,
+                    elements: vec![6],
+                    curve_set: true,
+                },
+            ]
+        );
+        let Some(MappedCurve::Trimmed {
+            basis,
+            u1,
+            u2,
+            sense,
+        }) = file.model.curve(16)
+        else {
+            panic!("bare-real trimmed curve did not map");
+        };
+        assert!(matches!(basis.as_ref(), MappedCurve::Line(_, m) if (*m - 2.0).abs() < 1e-12));
+        assert!((*u1 - 2.0).abs() < 1e-12 && (*u2 - 6.0).abs() < 1e-12 && *sense);
+    }
+
     #[test]
     fn trimmed_curve_parameter_cartesian_and_two_d_forms_map() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
