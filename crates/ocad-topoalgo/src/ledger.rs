@@ -256,6 +256,11 @@ impl EdgeSegment {
         &self.extra_cuts
     }
 
+    /// The pending interior cuts, mutably (the same-surface vertex rewrite).
+    pub(crate) fn extra_cuts_mut(&mut self) -> &mut [EdgeCut] {
+        &mut self.extra_cuts
+    }
+
     /// Whether interior cuts are pending (the update trigger).
     pub fn is_to_update(&self) -> bool {
         !self.extra_cuts.is_empty()
@@ -1233,6 +1238,17 @@ impl SplitTable {
         &self.groups[id.0 as usize]
     }
 
+    /// The number of common groups.
+    pub fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+
+    /// Sets the group tolerance (monotonic: the tolerance only grows).
+    pub fn set_group_tolerance(&mut self, id: GroupId, tolerance: f64) {
+        let group = &mut self.groups[id.0 as usize];
+        group.tolerance = group.tolerance.max(tolerance);
+    }
+
     /// The representative segment of `id`'s group, or `id` itself.
     pub fn real_segment(&self, id: SegmentId) -> SegmentId {
         match self.group_of(id) {
@@ -1323,6 +1339,39 @@ impl SplitTable {
     /// has no successor).
     pub fn resolve_same_surface(&self, row: RowId) -> RowId {
         self.has_same_surface(row).unwrap_or(row)
+    }
+
+    /// Rewrites every segment's endpoint and pending-cut vertices through
+    /// the same-surface chain (the reference's update-pave-blocks pass
+    /// after each phase that can move the chain targets).
+    pub fn update_segments_with_sd_vertices(&mut self) {
+        let mut updates: Vec<(usize, RowId, RowId, Vec<RowId>)> = Vec::new();
+        for (i, seg) in self.segments.iter().enumerate() {
+            let v1 = self.resolve_same_surface(seg.first.vertex);
+            let v2 = self.resolve_same_surface(seg.last.vertex);
+            let extra: Vec<RowId> = seg
+                .extra_cuts()
+                .iter()
+                .map(|c| self.resolve_same_surface(c.vertex))
+                .collect();
+            let extra_changed = seg
+                .extra_cuts()
+                .iter()
+                .zip(extra.iter())
+                .any(|(c, &v)| c.vertex != v);
+            if v1 != seg.first.vertex || v2 != seg.last.vertex || extra_changed {
+                updates.push((i, v1, v2, extra));
+            }
+        }
+        for (i, v1, v2, extra) in updates {
+            let seg = &mut self.segments[i];
+            seg.first.vertex = v1;
+            seg.last.vertex = v2;
+            let cuts = seg.extra_cuts_mut();
+            for (cut, v) in cuts.iter_mut().zip(extra) {
+                cut.vertex = v;
+            }
+        }
     }
 
     // -- contacts --------------------------------------------------------
@@ -1458,11 +1507,13 @@ impl SplitTable {
     }
 
     /// Moves a vertex row onto `p` with tolerance `tolerance` (the fused
-    /// position of a unified vertex) and rebuilds its bounds.
+    /// position of a unified vertex) and rebuilds its bounds. The fused
+    /// tolerance replaces the row's own (the bounding vertex of the
+    /// component's shapes).
     pub fn set_vertex_point(&mut self, row: RowId, p: Point3<f64>, tolerance: f64) {
         if let Some(r) = self.rows.get_mut(row.0 as usize) {
             r.bounds = Bounds::around_point(p, tolerance + 1.0e-7);
-            r.tolerance = r.tolerance.max(tolerance);
+            r.tolerance = tolerance;
         }
     }
 

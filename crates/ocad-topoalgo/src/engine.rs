@@ -236,9 +236,12 @@ impl SplitEngine {
         let mut report = RunReport::default();
         for &phase in Phase::ALL.iter() {
             match phase {
-                Phase::Vv | Phase::Ve | Phase::Ee | Phase::Vf | Phase::Ef => {
-                    crate::phases::run_phase(self, phase)
-                }
+                Phase::Vv
+                | Phase::Ve
+                | Phase::Ee
+                | Phase::Vf
+                | Phase::Ef
+                | Phase::RepeatIntersection => crate::phases::run_phase(self, phase),
                 _ => self.phase_stub(phase)?,
             }
             report.summaries.push((phase, self.summary()));
@@ -273,10 +276,9 @@ impl SplitEngine {
                         counts.n_new_v += 1;
                     }
                     if vertices.len() < 20 {
-                        let b = row.bounds;
                         vertices.push(SummaryVertex {
-                            point: b.min,
-                            tolerance: b.gap,
+                            point: row.bounds.min,
+                            tolerance: row.tolerance,
                         });
                     }
                 }

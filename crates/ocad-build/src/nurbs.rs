@@ -48,12 +48,16 @@ pub fn nurbs_convert_body(body: &Body, tolerances: &Tolerances) -> Result<Body, 
         let geometry = body
             .edge(edge)
             .map_err(|_| BuildError::MissingPrerequisite)?;
+        let shape_tolerances = Tolerances {
+            linear: geometry.tolerance,
+            ..*tolerances
+        };
         if geometry.degenerated {
-            out.add_degenerated_edge(start, tolerances)?;
+            out.add_degenerated_edge(start, &shape_tolerances)?;
             continue;
         }
         let curve = convert_edge_curve(&geometry.curve, geometry.range)?;
-        out.add_edge(curve, geometry.range, start, end, tolerances)?;
+        out.add_edge(curve, geometry.range, start, end, &shape_tolerances)?;
     }
     for i in 0..topo.len_faces() {
         let face = FaceId(i as u32);
@@ -62,7 +66,11 @@ pub fn nurbs_convert_body(body: &Body, tolerances: &Tolerances) -> Result<Body, 
             .face(face)
             .map_err(|_| BuildError::MissingPrerequisite)?;
         let surface = convert_face_surface(body, face, &geometry.surface, tolerances.linear)?;
-        out.add_face(surface, geometry.sense, loops, tolerances)?;
+        let shape_tolerances = Tolerances {
+            linear: geometry.tolerance,
+            ..*tolerances
+        };
+        out.add_face(surface, geometry.sense, loops, &shape_tolerances)?;
     }
     for i in 0..topo.len_shells() {
         let shell = ocad_topo::ShellId(i as u32);

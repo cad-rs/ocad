@@ -12,7 +12,9 @@
 //!
 //! Kernel crate: pure computation (chapter 6, rule 4).
 
-use crate::ledger::{RowId, RowKind, SplitTable};
+use std::collections::BTreeSet;
+
+use crate::ledger::{Bounds, RowId, RowKind, SplitTable};
 
 /// One axis overlap test with both gaps included: the boxes (plus gaps)
 /// must share the axis interval.
@@ -20,12 +22,16 @@ fn axis_overlap(a_min: f64, a_max: f64, a_gap: f64, b_min: f64, b_max: f64, b_ga
     a_min - a_gap <= b_max + b_gap && b_min - b_gap <= a_max + a_gap
 }
 
-/// Whether two rows' boxes (gap included) interfere.
-fn boxes_interfere(table: &SplitTable, a: RowId, b: RowId) -> bool {
-    let (ba, bb) = (table.bounds_of(a), table.bounds_of(b));
+/// Whether two boxes (gap included) interfere.
+fn bounds_interfere(ba: &Bounds, bb: &Bounds) -> bool {
     axis_overlap(ba.min.x, ba.max.x, ba.gap, bb.min.x, bb.max.x, bb.gap)
         && axis_overlap(ba.min.y, ba.max.y, ba.gap, bb.min.y, bb.max.y, bb.gap)
         && axis_overlap(ba.min.z, ba.max.z, ba.gap, bb.min.z, bb.max.z, bb.gap)
+}
+
+/// Whether two rows' boxes (gap included) interfere.
+fn boxes_interfere(table: &SplitTable, a: RowId, b: RowId) -> bool {
+    bounds_interfere(&table.bounds_of(a), &table.bounds_of(b))
 }
 
 /// The box-interference test for one row pair, usable outside the source
@@ -95,4 +101,73 @@ pub fn scan(table: &SplitTable, k1: RowKind, k2: RowKind) -> Vec<(RowId, RowId)>
     }
     pairs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     pairs
+}
+
+/// The extra interfering pairs of the repeat-intersection pass: the
+/// tolerance-increased source vertices, boxed through their same-surface
+/// targets, re-scanned against every source vertex, edge, and face of the
+/// other operand. The type-specific pair lists are sorted by row id.
+pub(crate) struct ExtraPairs {
+    /// Vertex/vertex pairs.
+    pub vv: Vec<(RowId, RowId)>,
+    /// Vertex/edge pairs.
+    pub ve: Vec<(RowId, RowId)>,
+    /// Vertex/face pairs.
+    pub vf: Vec<(RowId, RowId)>,
+}
+
+pub(crate) fn extra_pairs(table: &SplitTable, increased: &BTreeSet<RowId>) -> ExtraPairs {
+    let rows: Vec<RowId> = (0..table.nb_source())
+        .map(|i| RowId(i as u32))
+        .filter(|&r| {
+            matches!(
+                table.row(r).kind,
+                RowKind::Vertex | RowKind::Edge | RowKind::Face
+            )
+        })
+        .collect();
+    let box_of = |r: RowId| -> Bounds {
+        if table.row(r).kind == RowKind::Vertex && increased.contains(&r) {
+            let sd = table.resolve_same_surface(r);
+            table.bounds_of(sd)
+        } else {
+            table.bounds_of(r)
+        }
+    };
+    let mut seen: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut out = ExtraPairs {
+        vv: Vec::new(),
+        ve: Vec::new(),
+        vf: Vec::new(),
+    };
+    for &i in increased {
+        let bi = box_of(i);
+        let operand = table.row(i).operand;
+        for &j in &rows {
+            if table.row(j).operand == operand {
+                continue;
+            }
+            if is_subshape_pair(table, i, j) {
+                continue;
+            }
+            if !bounds_interfere(&bi, &box_of(j)) {
+                continue;
+            }
+            let key = if i.0 < j.0 { (i.0, j.0) } else { (j.0, i.0) };
+            if !seen.insert(key) {
+                continue;
+            }
+            let pair = (RowId(key.0), RowId(key.1));
+            match table.row(j).kind {
+                RowKind::Vertex => out.vv.push(pair),
+                RowKind::Edge => out.ve.push(pair),
+                RowKind::Face => out.vf.push(pair),
+                _ => {}
+            }
+        }
+    }
+    out.vv.sort();
+    out.ve.sort();
+    out.vf.sort();
+    out
 }

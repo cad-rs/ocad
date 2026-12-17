@@ -33,10 +33,11 @@ use nalgebra::{Matrix3, Rotation3, Vector3};
 use ocad_brep::Body;
 use ocad_build::{prim, transformed_body};
 use ocad_math::Rigid3;
-use ocad_math::Tolerances;
 use ocad_topoalgo::{Phase, SplitEngine, SplitTolerance};
 
-const TOL: Tolerances = Tolerances::spike();
+/// The reference primitives' vertex tolerance (their builder's linear
+/// confusion).
+const VERTEX_TOL: f64 = 1.0e-7;
 
 /// The transform entries of a pattern shape.
 #[derive(Debug, Clone, Copy)]
@@ -1632,6 +1633,7 @@ const COVERED: &[Phase] = &[
     Phase::Ve,
     Phase::Ee,
     Phase::Vf,
+    Phase::RepeatIntersection,
 ];
 
 /// The edge/face station compares every analytic case; the spline
@@ -1652,6 +1654,7 @@ const EF_COVERED: &[Phase] = &[
     Phase::Ee,
     Phase::Vf,
     Phase::Ef,
+    Phase::RepeatIntersection,
 ];
 
 /// The stages whose counts are geometry-blind: table load and the
@@ -1746,10 +1749,13 @@ fn compare_expect(
                 diffs.push(format!("vertex {i}.{name}: ours {got} vs ref {want}"));
             }
         }
-        // The row tolerance stays table-level until the tolerance events
-        // land (the recorded divergence, §27.2); the reference's
-        // per-vertex value is not compared yet.
-        let _ = (rv.3, gv.tolerance);
+        let tol_scale = rv.3.abs().max(1.0);
+        if (gv.tolerance - rv.3).abs() > 1.0e-12 * tol_scale {
+            diffs.push(format!(
+                "vertex {i}.tol: ours {} vs ref {}",
+                gv.tolerance, rv.3
+            ));
+        }
     }
     for &(op, ord, want) in se.edge_pb {
         let row = entity_row(&engine.table, op, ord, 1);
@@ -1879,7 +1885,7 @@ fn staged_cases_match_the_reference_at_covered_stages() {
                 &a,
                 &b,
                 SplitTolerance {
-                    vertex: TOL.linear,
+                    vertex: VERTEX_TOL,
                     fuzzy: 0.0,
                 },
             )

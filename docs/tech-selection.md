@@ -6410,3 +6410,103 @@ ocad-build 22 (prim 构造契约测试含新帧/sense 断言); ocad-step 97
 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36); draw geometry
 **232/0/0**; draw intss **91/29/91** 失败集与 I49 逐案 diff 为空; bool
 **12/12**.
+
+### 27.11 容差事件线与有界重复求交: 逐点容差、同域重融合与 extra-pair 重扫 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 只读回源)**:
+
+- OCCT `BOPAlgo_PaveFiller.cxx` `RepeatIntersection` (L359-425): 收集
+  **源顶点** i 满足 `myIncreasedSS` 含 i 或其同域链尾 `HasShapeSD(i)` 含于
+  increased 集; 空集直接返回; `myIterator->IntersectExt(extraMap)` 扩充
+  配对表; 然后 `PerformVV` → `UpdatePaveBlocksWithSDVertices` →
+  `PerformVE` → 同上 → `PerformVF` → 同上 → `UpdateInterfsWithSDVertices`;
+  各相位只跑一次, 无迭代 — 有界性的来源.
+- `BOPDS_Iterator.cxx` `IntersectExt` (L363-462): 树只含源 V/E/F
+  (`IsInterfering` 且非 SOLID); 增容集合内顶点的树盒 = 其同域链尾的
+  盒 (`HasShapeSD(i, nVSD)` 解到链尾), 其余形状用自身盒; 过滤同操作数
+  (rank 相等) 与父子子形状对; 仅写 VV/VE/VF 三类 extra 列表 (类型索引
+  0/1/3 < 4; EE extra 列表留空).
+- `BOPAlgo_PaveFiller_10.cxx` `UpdateVertex` (L105-160): 默认 destructive
+  模式走第一分支 — 同域链解析到行尾 `nVNew`, 仅当目标容差 < 新容差时
+  原地抬容差 + 重建盒 (gap = tol + Confusion) + `myIncreasedSS.Add(nV)`
+  (记**传入参数**而非解析结果); 非 destructive 分支 (旧源顶点无 SD →
+  建新行 + AddShapeSD + avoid-extension) 本片不携带 (所有调用方均为默认
+  destructive, 参考 77 案同).
+- `BOPAlgo_PaveFiller_1.cxx` `MakeSDVertices` + `BOPTools_AlgoTools::MakeVertex`
+  + `BRepLib::BoundingVertex` (L3029): aLV 形状列表构造 = 首个携带 SD 的
+  成员只选择存活目标行 (不追加目标形状), 之后每个携带 SD 的成员追加其
+  SD 目标形状, 每个成员都追加自身形状; 融合: 1 成员恒等, 2 成员最小包围
+  球 (同半径时 d < Epsilon 取首成员 — P041 近似重合角的路径, 半径不等
+  分支的 r_small 曾误用 r_big 已修), >2 成员按点排序求均值 + 覆盖半径
+  max(dist+tol); 存活目标行容差直接赋值 (非单调 max), 盒重置为融合点.
+- `BOPAlgo_PaveFiller_3.cxx` `PerformEE` / `PerformNewVertices` /
+  `TreatNewVertices` + `BOPAlgo_PaveFiller_5.cxx` `PerformEF`: **CPB 容差
+  与候选顶点形自身容差分离**: EE `MakeNewVertex(e1,t1,e2,t2)` 容差 =
+  max(tolE1,tolE2) + 0.5*dist(p1,p2), CPB 容差 = max(该值, 解析
+  line/circle 半窗 bump), 顶点形容差保持未 bump; EF `MakeNewVertex(edge,
+  param, face)` 容差 = tolE+tolF+DTolerance(1e-12), `UpdateVertex(aVnew,
+  max(tolE,tolF))`, CPB 容差再 max line/plane 半窗 bump; 聚类判据用 CPB
+  容差, 融合行容差用链内**顶点形自身容差**的 bounding vertex; 重复屏
+  (100*(CPB容差+顶点容差)^2) 也用 bump 后 CPB 容差.
+- `BOPAlgo_PaveFiller_3.cxx` `UpdateVerticesOfCB` (L959-995): 按 CB 代表
+  段 (`PaveBlock1`) 去重; 组容差 > 0 时把该段两端顶点抬到组容差 (经
+  UpdateVertex, 入 increased 集); PerformEE/PerformEF 都在
+  `PerformCommonBlocks` 之后、`PerformNewVertices` 之前调用.
+- `BOPAlgo_PaveFiller_4.cxx` `TreatVerticesEE` / `_5.cxx` `ForceInterfVF`:
+  `UpdateVertex` 传原顶点行 (非解析目标) — increased 集登记按原行.
+- 默认构造容差与逐点容差: `BRepPrim_Builder` 面/边/顶点一律
+  `Precision::Confusion()=1e-7` + 角度 `Precision::Angular()=1e-12`;
+  `BOPDS_DS::prepareVertices` 盒 gap = 顶点容差 + max(fuzzy,
+  Confusion)*0.5; 参考相位 dump 的顶点表 tol = 行自身顶点容差. 调研
+  rcad-pro 活动 `libs/` 未见容差事件/重复求交移植 (其 PaveFiller 端口在
+  temp worktree 且按既有记录有缺口), 本片按引擎层权威 OCCT 原文落地.
+
+**落地**:
+
+1. 构造/表容差对齐: `ocad-build/src/prim.rs` `TOL` 改参考构造容差
+   (linear 1e-7, angular 1e-12) — 参考图元边/面容差实为 1e-7,
+   原 spike 1e-9 使 EF 新顶点容差 (2.00001e-7) 与生长量级失真;
+   `nurbs.rs` 逐边/逐面按源几何 tolerance 构造 (转换孪生不变量: 同几何
+   同容差; 壳体容差原已保留); `pf_staged.rs` `SplitTolerance.vertex =
+   1e-7` (参考顶点容差), `engine.rs` 摘要顶点容差改读 `row.tolerance`
+   (原取盒 gap), `compare_expect` 启用参考逐点容差对照 (|diff| ≤
+   1e-12·max(|ref|,1), 与坐标同口径).
+2. 容差事件: `ledger.rs` `set_vertex_point` 直接覆盖融合容差 + 重建盒,
+   `update_segments_with_sd_vertices` 把段端点与待切断点重写经同域链,
+   `group_count`/`set_group_tolerance` 供 CB 用; `phases.rs`
+   `update_vertex` 增长时 `mark_increased(参数行)`; `phase_vf` /
+   `force_vf` / `force_interf_ve` 改传原顶点行登记; `Cpb` 拆
+   `tolerance` (聚类/重复屏, 含解析 bump) 与 `vertex_tolerance` (未
+   bump 的顶点形容差, 融合行取它做 bounding vertex); `bounding_vertex`
+   二球分支修 r_small 并保持 2 球/多球规则; `make_sd_vertices` 形状列
+   表按 MakeSDVertices aLV 序构造 (含 SD 目标形状的追加规则);
+   `update_vertices_of_cb` 落地并在 EE/EF 的组构建后调用 (组容差为 0
+   时 no-op, ComputeToleranceOfCB 第 4 站接入).
+3. 有界重复求交: `vv_core`/`ve_core`/`vf_core` 抽出显式配对核;
+   `pairscan::extra_pairs` 实现增容顶点经 SD 目标盒对源 V/E/F 的
+   extra 配对扫描 (跨操作数/父子过滤/去重/分类 VV·VE·VF); 
+   `phase_repeat_intersection` 收集增容源顶点 (直接或 SD 链尾), 空集
+   返回; 单轮 VV→VE→VF, 各步之间经 `update_segments_with_sd_vertices`
+   回写段端点/断点, 末尾 `update_interfs_with_sd_vertices` 把五类接触
+   的 new_vertex 经同域链重解; 引擎 run 分派 RepeatIntersection 落地
+   (ForceEe/ForceEf/Ff 仍 stub 待下站).
+4. 门禁: `pf_staged.rs` `COVERED` 与 `EF_COVERED` 同加
+   `RepeatIntersection`; 77/77 零 DIFF, 逐点容差列生效 (参考全 77 案
+   覆盖站容差落在 1e-7 / 2.00001e-7 的 1e-12 带内). P041/P050 (样条案,
+   几何盲站) 是参考中唯一在 RepeatIntersection 改变顶点位姿/容差的两案
+   (~1e-17 级重融合移动, 1e-12 坐标带内不可辨), 机制由新增单测钉住.
+
+**分歧/挂账**: 非 destructive UpdateVertex 分支未携带 (默认路径已覆盖
+全部调用方); ComputeToleranceOfCB 组容差计算留第 4 站, 当前 CB 容差为
+0 故 UpdateVerticesOfCB 实际 no-op (调用点与 API 就位);
+`set_vertex_point` 盒重置为融合点盒 (参考在旧盒上 Add(点), 差异 ≤ 融合
+容差, 77 案无配对变化); 顶点容差还原 `a_mv_tol` 属 MakeBlocks 局部表
+(§27.5), 随 slice 4 build_face_zones 落地.
+
+**验证**: `pf_staged` **77/77 零 DIFF (RepeatIntersection 站入
+COVERED/EF_COVERED + 逐点容差列比对)**; 新增单测 2: 自然容差增长触发
+RepeatIntersection 重跑 VF (薄板×盒: VF 4→8, 四角容差 2e-7→4.5e-7,
+其余计数与段数不变), 增容同域顶点经 extra VV 重融合 (P041 近似重合角
+对: 目标点移到三球均值, 容差覆盖增长球); ocad-topoalgo 44 lib +
+pf_ref_smoke 2 + pf_spline_twin 5; ocad-build 22 (含 4 nurbs 参考真值);
+`cargo xtask ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36).

@@ -27,8 +27,12 @@ use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, VertexId};
 
 use crate::{BodyBuilder, BuildError};
 
-/// The build tolerance of the reference constructions.
-const TOL: Tolerances = Tolerances::spike();
+/// The build tolerance of the reference constructions (the reference
+/// primitive builder's confusion 1e-7 and angular precision 1e-12).
+const TOL: Tolerances = Tolerances {
+    linear: 1.0e-7,
+    angular: 1.0e-12,
+};
 
 /// Full-turn parameter span of a closed circular edge.
 const TAU: f64 = std::f64::consts::TAU;

@@ -63,6 +63,7 @@ pub(crate) fn run_phase(engine: &mut crate::engine::SplitEngine, phase: crate::e
         crate::engine::Phase::Ee => phase_ee(table),
         crate::engine::Phase::Vf => phase_vf(engine),
         crate::engine::Phase::Ef => phase_ef(engine),
+        crate::engine::Phase::RepeatIntersection => phase_repeat_intersection(engine),
         _ => {}
     }
 }
@@ -208,7 +209,7 @@ fn bounding_vertex(members: &[(Point3<f64>, f64)]) -> (Point3<f64>, f64) {
         let (p_big, r_big, p_small, r_small) = if ra >= rb {
             (pa, ra, pb, rb)
         } else {
-            (pb, rb, pa, rb)
+            (pb, rb, pa, ra)
         };
         let d = pdist(p_big, p_small);
         let dr = r_big - r_small;
@@ -248,8 +249,10 @@ fn make_sd_vertices(table: &mut SplitTable, members: &[RowId], add_interfs: bool
     if members.is_empty() {
         return;
     }
-    // The fused shape: own spheres plus every same-surface target except
-    // the first one found (that row survives and absorbs).
+    // The fused shape: the first member carrying a same-surface target
+    // selects that row (it survives and absorbs); every later member with
+    // a target contributes the target's sphere as well, and every member
+    // contributes its own sphere.
     let mut target: Option<RowId> = None;
     let mut shapes: Vec<(Point3<f64>, f64)> = Vec::new();
     for &m in members {
@@ -257,10 +260,9 @@ fn make_sd_vertices(table: &mut SplitTable, members: &[RowId], add_interfs: bool
         if sd != m {
             match target {
                 None => target = Some(sd),
-                Some(t) if t != sd => {
+                Some(_) => {
                     shapes.push((table.vertex_point(sd), table.tolerance_of(sd)));
                 }
-                Some(_) => {}
             }
         }
         shapes.push((table.vertex_point(m), table.tolerance_of(m)));
@@ -293,11 +295,36 @@ fn make_sd_vertices(table: &mut SplitTable, members: &[RowId], add_interfs: bool
 
 /// The vertex update of the reference's destructive mode: resolve the
 /// same-surface chain and grow that row in place; no new row is appended
-/// here. Answers the row the consumers must reference.
+/// here. A grown vertex marks the argument row in the increased set (the
+/// repeat-intersection trigger, §27.5). Answers the row the consumers
+/// must reference.
 fn update_vertex(table: &mut SplitTable, row: RowId, new_tolerance: f64) -> RowId {
     let target = table.resolve_same_surface(row);
-    table.grow_vertex_tolerance(target, new_tolerance);
+    if table.grow_vertex_tolerance(target, new_tolerance) {
+        table.mark_increased(row);
+    }
     target
+}
+
+/// Grows the endpoint vertices of every common group whose tolerance is
+/// positive to the group tolerance (the reference's UpdateVerticesOfCB).
+fn update_vertices_of_cb(table: &mut SplitTable) {
+    let count = table.group_count();
+    for gid in 0..count {
+        let group = table.group(crate::ledger::GroupId(gid as u32));
+        let tol = group.tolerance;
+        if tol <= 0.0 {
+            continue;
+        }
+        let Some(rep) = group.representative() else {
+            continue;
+        };
+        let (v1, v2) = table.segment(rep).indices();
+        update_vertex(table, v1, tol);
+        if v2 != v1 {
+            update_vertex(table, v2, tol);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -639,7 +666,7 @@ fn force_interf_ve(
     ) else {
         return false;
     };
-    let nvx = update_vertex(table, sd, dist + tol_e);
+    let nvx = update_vertex(table, row, dist + tol_e);
     let is_new = table.is_new_row(nvx);
     table.contacts_ve_mut().push(ContactVe {
         vertex: row,
@@ -665,8 +692,14 @@ fn force_interf_ve(
 /// component (no contact records — the phase's fusion runs with records
 /// off), and pool initialization for every vertex that acquired a target.
 fn phase_vv(table: &mut SplitTable) {
-    let fuzzy = table.tolerance().fuzzy;
     let pairs = pairscan::scan(table, RowKind::Vertex, RowKind::Vertex);
+    vv_core(table, pairs);
+}
+
+/// The vertex/vertex core over an explicit pair list (the initial scan
+/// and the repeat-intersection extra pairs share it).
+fn vv_core(table: &mut SplitTable, pairs: Vec<(RowId, RowId)>) {
+    let fuzzy = table.tolerance().fuzzy;
     let mut links: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     let connect = |links: &mut BTreeMap<u32, BTreeSet<u32>>, a: RowId, b: RowId| {
         links.entry(a.0).or_default().insert(b.0);
@@ -734,8 +767,14 @@ fn phase_vv(table: &mut SplitTable) {
 /// Vertex/edge (§27.3): the phase-head shrunk fill, the fenced pair
 /// grouping, the shared VE pass, and the split.
 fn phase_ve(table: &mut SplitTable) {
-    let fuzzy = table.tolerance().fuzzy;
     let pairs = pairscan::scan(table, RowKind::Vertex, RowKind::Edge);
+    ve_core(table, pairs);
+}
+
+/// The vertex/edge core over an explicit pair list (the initial scan and
+/// the repeat-intersection extra pairs share it).
+fn ve_core(table: &mut SplitTable, pairs: Vec<(RowId, RowId)>) {
+    let fuzzy = table.tolerance().fuzzy;
     fill_shrunk_data(table, &pairs, fuzzy);
     let mut by_edge: BTreeMap<RowId, Vec<RowId>> = BTreeMap::new();
     for (a, b) in pairs {
@@ -856,8 +895,7 @@ fn phase_ee(table: &mut SplitTable) {
         }
     }
     perform_common_blocks(table, &cb_links);
-    // Group-tolerance vertex growth needs the tolerance events (slice 3);
-    // the groups carry zero tolerance here, so the pass is a no-op.
+    update_vertices_of_cb(table);
     perform_new_vertices(table, &mut cpbs, fuzzy);
     for cpb in &cpbs {
         modified.remove(&table.segment(cpb.s1).original_edge);
@@ -918,8 +956,14 @@ fn compute_vf(
 /// face's IN-vertex bookkeeping. The EE-fused vertices then get their
 /// forced pass against the faces (the reference's TreatVerticesEE).
 fn phase_vf(engine: &mut crate::engine::SplitEngine) {
-    let fuzzy = engine.table.tolerance().fuzzy;
     let pairs = pairscan::scan(&engine.table, RowKind::Vertex, RowKind::Face);
+    vf_core(engine, pairs);
+}
+
+/// The vertex/face core over an explicit pair list (the initial scan and
+/// the repeat-intersection extra pairs share it).
+fn vf_core(engine: &mut crate::engine::SplitEngine, pairs: Vec<(RowId, RowId)>) {
+    let fuzzy = engine.table.tolerance().fuzzy;
     let mut targets: BTreeMap<RowId, Vec<RowId>> = BTreeMap::new();
     for (a, b) in pairs {
         let (v, f) = if engine.table.row(a).kind == RowKind::Vertex {
@@ -965,12 +1009,97 @@ fn phase_vf(engine: &mut crate::engine::SplitEngine) {
                 new_vertex: None,
             });
             engine.table.add_interference(row, f);
+            // The update arm grows the row in place (destructive mode).
+            update_vertex(&mut engine.table, row, dist + tol_f);
         }
-        // The update arm grows the row in place (destructive mode).
-        update_vertex(&mut engine.table, sdv, dist + tol_f);
         engine.table.sides_mut(f).vertices_in.insert(sdv);
     }
     treat_vertices_ee(engine, fuzzy);
+}
+
+/// The bounded repeat intersection (§27.5): source vertices whose
+/// tolerance grew (directly or through their same-surface target) get
+/// their boxes re-scanned, and the extra pairs run one vertex/vertex,
+/// vertex/edge, and vertex/face pass — no iteration, so the pass is
+/// bounded. The segment endpoints are rewritten through the same-surface
+/// chain between the passes (the reference's update-pave-blocks step) and
+/// the contacts' new-vertex indices are re-resolved at the end.
+fn phase_repeat_intersection(engine: &mut crate::engine::SplitEngine) {
+    let extra_sources: BTreeSet<RowId> = {
+        let table = &engine.table;
+        let mut set = BTreeSet::new();
+        for i in 0..table.nb_source() as u32 {
+            let row = RowId(i);
+            if table.row(row).kind != RowKind::Vertex {
+                continue;
+            }
+            if table.is_increased(row) {
+                set.insert(row);
+                continue;
+            }
+            let sd = table.resolve_same_surface(row);
+            if sd != row && table.is_increased(sd) {
+                set.insert(row);
+            }
+        }
+        set
+    };
+    if extra_sources.is_empty() {
+        return;
+    }
+    let extra = pairscan::extra_pairs(&engine.table, &extra_sources);
+    vv_core(&mut engine.table, extra.vv);
+    engine.table.update_segments_with_sd_vertices();
+    ve_core(&mut engine.table, extra.ve);
+    engine.table.update_segments_with_sd_vertices();
+    vf_core(engine, extra.vf);
+    engine.table.update_segments_with_sd_vertices();
+    update_interfs_with_sd_vertices(&mut engine.table);
+}
+
+/// Rewrites each contact's new-vertex index through the same-surface
+/// chain (the reference's update-interferences step).
+fn update_interfs_with_sd_vertices(table: &mut SplitTable) {
+    let vv: Vec<Option<RowId>> = table
+        .contacts_vv()
+        .iter()
+        .map(|c| c.new_vertex.map(|v| table.resolve_same_surface(v)))
+        .collect();
+    for (c, nv) in table.contacts_vv_mut().iter_mut().zip(vv) {
+        c.new_vertex = nv;
+    }
+    let ve: Vec<Option<RowId>> = table
+        .contacts_ve()
+        .iter()
+        .map(|c| c.new_vertex.map(|v| table.resolve_same_surface(v)))
+        .collect();
+    for (c, nv) in table.contacts_ve_mut().iter_mut().zip(ve) {
+        c.new_vertex = nv;
+    }
+    let ee: Vec<Option<RowId>> = table
+        .contacts_ee()
+        .iter()
+        .map(|c| c.new_vertex.map(|v| table.resolve_same_surface(v)))
+        .collect();
+    for (c, nv) in table.contacts_ee_mut().iter_mut().zip(ee) {
+        c.new_vertex = nv;
+    }
+    let vf: Vec<Option<RowId>> = table
+        .contacts_vf()
+        .iter()
+        .map(|c| c.new_vertex.map(|v| table.resolve_same_surface(v)))
+        .collect();
+    for (c, nv) in table.contacts_vf_mut().iter_mut().zip(vf) {
+        c.new_vertex = nv;
+    }
+    let ef: Vec<Option<RowId>> = table
+        .contacts_ef()
+        .iter()
+        .map(|c| c.new_vertex.map(|v| table.resolve_same_surface(v)))
+        .collect();
+    for (c, nv) in table.contacts_ef_mut().iter_mut().zip(ef) {
+        c.new_vertex = nv;
+    }
 }
 
 /// The EE-fused vertices' forced pass against the faces (the reference's
@@ -1065,7 +1194,13 @@ struct CommonPrt {
 /// contacts (the reference's EE/EF switch).
 struct Cpb {
     point: Point3<f64>,
+    /// The pave-block couple's tolerance: clustering radius and the
+    /// duplicate screen, carrying the analytical mix bump.
     tolerance: f64,
+    /// The candidate vertex shape's own tolerance (the unbumped
+    /// construction sphere; the fused row takes the bounding vertex of
+    /// these).
+    vertex_tolerance: f64,
     s1: SegmentId,
     s2: SegmentId,
     contact: usize,
@@ -1777,7 +1912,7 @@ fn force_vf(engine: &mut crate::engine::SplitEngine, row: RowId, face: RowId, fu
         new_vertex: None,
     });
     engine.table.add_interference(row, face);
-    let nvx = update_vertex(&mut engine.table, sdv, dist + tol_f);
+    let nvx = update_vertex(&mut engine.table, row, dist + tol_f);
     engine.table.sides_mut(face).vertices_in.insert(nvx);
     true
 }
@@ -2028,7 +2163,8 @@ fn phase_ef(engine: &mut crate::engine::SplitEngine) {
                         .unwrap_or(Point3::origin());
                     let tol_e = engine.table.tolerance_of(cand.edge);
                     let tol_f = engine.table.tolerance_of(cand.face);
-                    let mut tol_new = (tol_e + tol_f + 1.0e-12).max(tol_e.max(tol_f));
+                    let vertex_tolerance = (tol_e + tol_f + 1.0e-12).max(tol_e.max(tol_f));
+                    let mut tol_new = vertex_tolerance;
                     if cand.line_plane {
                         tol_new = tol_new.max(0.5 * (window.1 - window.0));
                     }
@@ -2057,6 +2193,7 @@ fn phase_ef(engine: &mut crate::engine::SplitEngine) {
                     cpbs.push(Cpb {
                         point: pnew,
                         tolerance: tol_new,
+                        vertex_tolerance,
                         s1: cand.seg,
                         s2: cand.seg,
                         contact: engine.table.contacts_ef().len() - 1,
@@ -2075,7 +2212,7 @@ fn phase_ef(engine: &mut crate::engine::SplitEngine) {
         };
         engine.table.group_append_faces(gid, faces);
     }
-    // Group tolerance arrives with the tolerance events (slice 4 hook).
+    update_vertices_of_cb(&mut engine.table);
     perform_new_vertices(&mut engine.table, &mut cpbs, fuzzy);
     rebuild_face_info_in(engine, &touched);
 }
@@ -2232,7 +2369,8 @@ fn vertex_arm(
         return false;
     };
     let pnew = Point3::from((p1.coords + p2.coords) * 0.5);
-    let mut tol_new = table.tolerance_of(e1).max(table.tolerance_of(e2)) + 0.5 * pdist(p1, p2);
+    let vertex_tolerance = table.tolerance_of(e1).max(table.tolerance_of(e2)) + 0.5 * pdist(p1, p2);
+    let mut tol_new = vertex_tolerance;
     if is_v_exists {
         if pdist(p1, p2) > INTERSECTION {
             return false;
@@ -2281,6 +2419,7 @@ fn vertex_arm(
     cpbs.push(Cpb {
         point: pnew,
         tolerance: tol_new,
+        vertex_tolerance,
         s1,
         s2,
         contact: contact_index,
@@ -2384,7 +2523,7 @@ fn perform_new_vertices(table: &mut SplitTable, cpbs: &mut [Cpb], fuzzy: f64) {
     for chain in &chains {
         let spheres: Vec<(Point3<f64>, f64)> = chain
             .iter()
-            .map(|&i| (cpbs[i].point, cpbs[i].tolerance))
+            .map(|&i| (cpbs[i].point, cpbs[i].vertex_tolerance))
             .collect();
         let (p, tol) = bounding_vertex(&spheres);
         let row = table.push_vertex(p, tol);
@@ -2413,5 +2552,124 @@ fn perform_new_vertices(table: &mut SplitTable, cpbs: &mut [Cpb], fuzzy: f64) {
     let modified = intersect_ve(table, &targets, false, fuzzy);
     if !modified.is_empty() {
         split_pave_blocks(table, &modified, false, fuzzy);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::engine::{Phase, SplitEngine};
+    use crate::ledger::SplitTolerance;
+    use ocad_build::prim;
+    use ocad_math::Rigid3;
+
+    fn load(a: &ocad_brep::Body, b: &ocad_brep::Body) -> SplitEngine {
+        SplitEngine::load(
+            a,
+            b,
+            SplitTolerance {
+                vertex: 1.0e-7,
+                fuzzy: 0.0,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn repeat_intersection_reruns_vertex_face_on_grown_vertices() {
+        // A thin slab spans x in [1 - 2.5e-7, 1]; the small box's left face
+        // sits at x = 1 + 1e-7, so its four corners project into the
+        // slab's near face at distance 1e-7 and grow their tolerance to
+        // 2e-7 in the vertex/face phase. The second slab face sits 3.5e-7
+        // away: outside the initial band (3e-7) but inside the grown one
+        // (4e-7), so the bounded repeat pass records the four extra
+        // vertex/face contacts and nothing else changes.
+        let a = prim::box_solid([1.0 - 2.5e-7, -1.0, -1.0], 2.5e-7, 3.0, 3.0).unwrap();
+        let b = prim::box_solid([1.0 + 1.0e-7, 0.5, 0.5], 0.5, 0.5, 0.5).unwrap();
+        let mut at_ef = load(&a, &b);
+        at_ef.stop_after = Some(Phase::Ef);
+        let ef_summary = at_ef.run().unwrap().summaries.last().unwrap().1.clone();
+        assert_eq!(ef_summary.n_vf, 4);
+        let mut at_repeat = load(&a, &b);
+        at_repeat.stop_after = Some(Phase::RepeatIntersection);
+        let repeat_summary = at_repeat.run().unwrap().summaries.last().unwrap().1.clone();
+        assert_eq!(repeat_summary.n_vf, 8);
+        assert_eq!(repeat_summary.n_vv, ef_summary.n_vv);
+        assert_eq!(repeat_summary.n_ve, ef_summary.n_ve);
+        assert_eq!(repeat_summary.n_ee, ef_summary.n_ee);
+        assert_eq!(repeat_summary.n_ef, ef_summary.n_ef);
+        assert_eq!(repeat_summary.n_segments, ef_summary.n_segments);
+        let grown = repeat_summary
+            .vertices
+            .iter()
+            .filter(|v| (v.tolerance - 4.5e-7).abs() < 1.0e-12)
+            .count();
+        assert_eq!(grown, 4, "the four corners grew to dist + face tolerance");
+    }
+
+    #[test]
+    fn repeat_intersection_re_fuses_increased_same_surface_vertices() {
+        // Two boxes with one rotated by 45 degrees share four corner
+        // pairs fused by the vertex/vertex phase into new rows. Growing
+        // one fused row's tolerance and marking it increased makes the
+        // repeat pass re-fuse its two source vertices together with the
+        // surviving target row: the point moves to the three-sphere mean
+        // and the tolerance covers the grown sphere.
+        let side = std::f64::consts::FRAC_1_SQRT_2;
+        let s1 = prim::box_solid([0.0; 3], side, side, 1.0).unwrap();
+        let rot: nalgebra::Matrix3<f64> = nalgebra::Rotation3::from_axis_angle(
+            &nalgebra::Unit::new_normalize(nalgebra::Vector3::new(0.0, 0.0, 1.0)),
+            45.0f64.to_radians(),
+        )
+        .into_inner();
+        let a = ocad_build::transformed_body(&s1, &Rigid3::new(rot, nalgebra::Vector3::zeros()));
+        let b = prim::box_solid([0.0; 3], 1.0, 1.0, 1.0).unwrap();
+        let mut engine = load(&a, &b);
+        engine.stop_after = Some(Phase::Ef);
+        let _ = engine.run().unwrap();
+        let pair = (0..engine.table.nb_source())
+            .map(|i| RowId(i as u32))
+            .filter(|&r| engine.table.row(r).kind == RowKind::Vertex)
+            .find_map(|row| {
+                let sd = engine.table.resolve_same_surface(row);
+                if sd == row {
+                    return None;
+                }
+                let p = engine.table.vertex_point(row);
+                (0..engine.table.nb_source())
+                    .map(|j| RowId(j as u32))
+                    .filter(|&other| other != row)
+                    .find_map(|other| {
+                        if engine.table.row(other).kind != RowKind::Vertex
+                            || engine.table.resolve_same_surface(other) != sd
+                        {
+                            return None;
+                        }
+                        let q = engine.table.vertex_point(other);
+                        if (p - q).norm() > 0.0 {
+                            Some((row, other, sd))
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .expect("a fused corner pair with distinct points");
+        let (row, other, target) = pair;
+        let grown = 1.1e-6;
+        update_vertex(&mut engine.table, target, grown);
+        assert!(engine.table.is_increased(target));
+        let pa = engine.table.vertex_point(row);
+        let pb = engine.table.vertex_point(other);
+        let old_target = engine.table.vertex_point(target);
+        phase_repeat_intersection(&mut engine);
+        let new_target = engine.table.vertex_point(target);
+        let expected = Point3::from((pa.coords + old_target.coords + pb.coords) / 3.0);
+        assert!(
+            (new_target - expected).norm() < 1.0e-20,
+            "three-sphere mean: got {new_target:?}, expected {expected:?}"
+        );
+        assert!((new_target - old_target).norm() > 0.0);
+        assert!(engine.table.tolerance_of(target) >= grown);
     }
 }
