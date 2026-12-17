@@ -1054,6 +1054,26 @@ impl Body {
         Ok(())
     }
 
+    /// Replaces the parameter-space curves attached to `face`. Every row's
+    /// edge must exist on the body.
+    pub fn set_face_pcurves(
+        &mut self,
+        face: FaceId,
+        pcurves: Vec<Pcurve>,
+    ) -> Result<(), BodyError> {
+        let entry = self
+            .faces
+            .get_mut(face.0 as usize)
+            .ok_or(BodyError::Missing)?;
+        for pcurve in &pcurves {
+            if (pcurve.edge.0 as usize) >= self.edges.len() {
+                return Err(BodyError::Missing);
+            }
+        }
+        entry.pcurves = pcurves;
+        Ok(())
+    }
+
     /// The parameter-space curve of `edge` on `face`, preferring the first
     /// attached pcurve.
     pub fn face_pcurve(&self, face: FaceId, edge: EdgeId) -> Option<&Pcurve> {

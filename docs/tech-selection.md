@@ -7559,3 +7559,79 @@ ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
 最差偏差/容差 0.851); ocad-topoalgo **77 lib** (pcurves 10 +
 process_de 6 + projection 10 + 其它 51); clippy 全绿; `cargo xtask
 ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
+
+### 27.25 Pcurve 输出写回与周期面放置对齐 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 只读)**:
+
+- OCCT `BOPAlgo_PaveFiller_7.cxx`: Prepare L916-931
+  `BRep_Builder::UpdateEdge(E, C2D, F, aTolE)` 与 MakePCurves 后循环
+  L773-799 `UpdateEdge(E, newPC, F, newTol)` 将像就地写回 DS 副本边;
+  seam 闭边由 `BOPTools_AlgoTools2D_1::UpdateClosedPCurve` L163-299
+  以 `CurveOnClosedSurface` 存两条像, `BRep_Tool::CurveOnSurface` 按
+  边朝向读取 (FORWARD→PCurve1, REVERSED→PCurve2; 探针
+  `temp/wp0.5-seam/scripts/seam_probe.cpp` 实测原始柱/球 seam 边:
+  FORWARD 分支在 u=2π, REVERSED 分支在 u=0).
+- `BOPTools_AlgoTools2D.cxx` L247-400 `AdjustPCurveOnSurf`:
+  取像中间参数处 `(u2,v2)`; 周期 u 先以 PConfusion 吸附近界
+  (`UMin`, `UMin+period`), 调 `GeomInt::AdjustPeriodic(u2, UMin,
+  UMax, period, u2, du, 0)`; `du==0` 时柱面特例: `dFi =
+  MaxToleranceEdge(face)/radius`, 下限 PConfusion, 按 `UMin-u2 > dFi` /
+  `u2-UMax > dFi` 平移 ±period; 周期 v 按 `[VMin,VMax]±PConfusion`
+  取侧, 且窗宽 < period 时若原位更近窗心则撤销平移; 当窗宽
+  `> 2*PConfusion + period` 且点落在 `[UMin+Δ+period,
+  UMax-Δ-period]` 之外时用 `BRepClass_FaceClassifier(F, (u,v), Δ)`
+  复核, OUT 则再移一个周期 (v 同形); 最后按 `(du,dv)` 平移像.
+- `GeomInt.cxx` L21-49 `AdjustPeriodic`: `theOffset = trunc(dp/period)
+  * period`, `theNewPar = thePar + theOffset` (向零截断).
+- `GeomAdaptor_Surface::UResolution` / `_VResolution` (§27.22 已录) 与
+  `BRepAdaptor_Surface(F, true)` 的面 UV 窗 (`BRepTools::UVBounds`) 为
+  上述窗口与容差的输入.
+- rcad-pro 结构参考: `pave_filler.rs` `update_edge_pcurve_shared_with_
+  surface`/`closed_surface_pcurves`, `algo_tools_2d.rs`
+  `adjust_pcurve_on_surf` (忠实移植上述算法); 本实现按 ocad `Body`
+  `Pcurve` 行模型与拆分表写回接口原创重写.
+- 其它开源对照: openNURBS 以同一 `ON_BRepEdge` 上的两个 trim 各自携带
+  2D 曲线区分 seam 两侧; 本实现导出 `Body` 时把带 twin 的 seam 像写成
+  `sense: Some(Forward)` / `Some(Reversed)` 两行, 由既有
+  `Body::face_pcurve_for_use` (M-03) 按环使用方向取对应分支.
+
+**落地**:
+
+1. `ocad-brep`: `Body::set_face_pcurves(face, Vec<Pcurve>)` (校验边存在,
+   整体替换该面 2D 行).
+2. `engine.rs`: `SplitEngine::operand_with_pcurves(operand) -> Option<Body>`
+   — 克隆操作数体, 将拆分表中挂在源边行上的像写回对应面: 表像替换该
+   (面,边) 既有行; 带 twin 的 seam 像经 `pcurve_branch` 写为
+   Forward/Reversed 两行 (高侧/低侧分支); 无表像的对保留原有行; 拆分
+   边/截面边行上的像留在拆分表 (体尚无这些边).
+3. `pcurves.rs`: `adjust_pcurve_on_face(engine, face, image, range)`
+   忠实实现 `AdjustPCurveOnSurf`; 辅助 `adjust_periodic` (向零截断),
+   `max_tolerance_edge` (面 `sub_rows` 边行最大容差), `face_side_outside`
+   (以 `ocad_math::Tolerances::spike()` 的 1e-9 = PConfusion 调
+   `point_in_domain`); `run_prepare`/`attach`/`adjust_existing_pcurve`
+   改用之 (保留 `projection::adjust_to_window` 作为投影模块的通用工具).
+4. `pcurves.rs` 单测 +4 (共 14): `adjust_periodic` 向零截断三态; 平面
+   像写回体后逐参数与表像/曲面抬升一致; 手工挂 seam 像+twin 后导出体
+   两向行与 `pcurve_branch`/`edge_parameter_to_uv_for_use` 一致且两分支
+   抬升同位; 未入表存储行导出时原样保留.
+
+**分歧/挂账**:
+
+- 面窗取显式 `FaceGeometry.window`, 缺省用载体自然窗 (`uv_bounds`),
+  未从环采样重建 `BRepTools::UVBounds` 式实际 UV 界; 分类器用 ocad
+  `point_in_domain` (PConfusion 线性容差), 整周期面上周期包裹点多判
+  Inside, 分类器分支仅在现代码窗宽超过一周时起作用.
+- 保留参考的 `AdjustPeriodic` 截断 quirk: 同时把修正后的 `u2` 与
+  `du` 传入后续分类器候选点 `u = u2 + du`; 仅当窗宽 > 2Δ+period 才
+  影响平移量.
+- `operand_with_pcurves` 只写回源边行的像; 拆分边/截面边/退化分片边
+  的像仍在拆分表, 等待结果边重建 (builder/loop wiring) 持有; seam 边
+  被交线切分后其像挂在分片行, 不改写到原始边 (原边全区间无法表示片
+  段参数).
+- 写回是按需非破坏导出, 拆分表仍是权威数据源; 未接入输出体构建.
+
+**验证**: `pf_staged` **77/77 零 DIFF** (pcurve 契约 974/974, 最差
+偏差/容差 0.851); ocad-topoalgo **81 lib** (pcurves 14 + process_de 6
++ projection 10 + 其它 51); clippy 全绿; `cargo xtask ci` 全绿
+(rustfmt/clippy/layers/workspace tests/几何恒等 36/36).

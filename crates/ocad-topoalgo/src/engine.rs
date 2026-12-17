@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 
 use nalgebra::Point3;
-use ocad_brep::Body;
+use ocad_brep::{Body, Pcurve};
 
 use crate::ledger::{LedgerError, RowId, RowKind, SegmentId, SplitTable, SplitTolerance};
 
@@ -272,6 +272,76 @@ impl SplitEngine {
     fn phase_stub(&mut self, phase: Phase) -> Result<(), LedgerError> {
         let _ = phase;
         Ok(())
+    }
+
+    /// A copy of one operand carrying the split table's pcurves on its
+    /// source faces. Only images attached to source edge rows are
+    /// materialized: a table image replaces the body's existing rows for
+    /// the edge-face pair; a seam image with a twin becomes two oriented
+    /// rows (the FORWARD use reads the high-side branch, the REVERSED use
+    /// the low-side branch); pairs without a table image keep the body's
+    /// rows. Images on split and section edge rows stay in the split
+    /// table, since the body has no such edges before a rebuild.
+    pub fn operand_with_pcurves(&self, operand: usize) -> Option<Body> {
+        let body = self.bodies.get(operand)?;
+        let table = &self.table;
+        let mut updates: Vec<(ocad_topo::FaceId, Vec<Pcurve>)> = Vec::new();
+        for i in 0..table.nb_source() {
+            let frow = RowId(i as u32);
+            if table.row(frow).kind != RowKind::Face || table.row(frow).operand as usize != operand
+            {
+                continue;
+            }
+            let face_id = ocad_topo::FaceId(table.row(frow).source);
+            let mut rows: Vec<Pcurve> = body.face(face_id).ok()?.pcurves.clone();
+            let mut touched = false;
+            for entry in table.pcurves().iter().filter(|p| p.face == frow) {
+                let erow = table.row(entry.edge);
+                if erow.operand as usize != operand {
+                    continue;
+                }
+                let edge_id = ocad_topo::EdgeId(erow.source);
+                rows.retain(|p| p.edge != edge_id);
+                if entry.twin.is_some() {
+                    let forward = table
+                        .pcurve_branch(entry.edge, frow, ocad_topo::Sense::Forward)
+                        .unwrap_or(&entry.curve)
+                        .clone();
+                    let reversed = table
+                        .pcurve_branch(entry.edge, frow, ocad_topo::Sense::Reversed)
+                        .unwrap_or(&entry.curve)
+                        .clone();
+                    rows.push(Pcurve {
+                        edge: edge_id,
+                        curve: forward,
+                        range: entry.range,
+                        sense: Some(ocad_topo::Sense::Forward),
+                    });
+                    rows.push(Pcurve {
+                        edge: edge_id,
+                        curve: reversed,
+                        range: entry.range,
+                        sense: Some(ocad_topo::Sense::Reversed),
+                    });
+                } else {
+                    rows.push(Pcurve {
+                        edge: edge_id,
+                        curve: entry.curve.clone(),
+                        range: entry.range,
+                        sense: None,
+                    });
+                }
+                touched = true;
+            }
+            if touched {
+                updates.push((face_id, rows));
+            }
+        }
+        let mut out = body.clone();
+        for (face, rows) in updates {
+            out.set_face_pcurves(face, rows).ok()?;
+        }
+        Some(out)
     }
 
     /// The current table summary.

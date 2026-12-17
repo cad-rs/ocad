@@ -11,9 +11,12 @@ use nalgebra::Vector4;
 use ocad_brep::{Curve3, Surface};
 use ocad_geom::{Curve2, ParamCurve2, TrimmedCurve2};
 
+use crate::domain::{DomainSide, point_in_domain};
 use crate::engine::SplitEngine;
 use crate::ledger::{NO_EDGE, RowId, RowKind, SegmentId, SplitTable};
-use crate::projection::{adjust_to_window, fit_target, image_deviation, project_curve};
+use crate::projection::{
+    fit_target, image_deviation, project_curve, surface_periods, translate_curve2,
+};
 use crate::shrink::P_CONFUSION;
 
 /// The real-space margin added to a vertex tolerance grown to a
@@ -74,7 +77,6 @@ pub(crate) fn run_prepare(engine: &mut SplitEngine) {
         if !matches!(surface, Surface::Plane(_)) {
             continue;
         }
-        let window = face_window(engine, face);
         let sub = engine.table.row(face).sub_rows.clone();
         for r in sub {
             if engine.table.row(r).kind != RowKind::Edge || engine.table.row(r).flag.is_some() {
@@ -96,7 +98,7 @@ pub(crate) fn run_prepare(engine: &mut SplitEngine) {
             else {
                 continue;
             };
-            let placed = adjust_to_window(&surface, &image.curve, range, window);
+            let placed = adjust_pcurve_on_face(engine, face, &image.curve, range);
             attachments.push(PreparedImage {
                 edge: r,
                 face,
@@ -438,6 +440,159 @@ fn copy_deviation_ok(deviation: f64, edge_tolerance: f64) -> bool {
     !(deviation > 10.0 * edge_tolerance && deviation > 0.1)
 }
 
+/// The reference's periodic parameter adjustment: shift `par` by whole
+/// periods so it lands inside `[par_min, par_max]`; answers the new
+/// parameter and the applied offset. Truncation toward zero matches the
+/// reference's integer-part conversion.
+fn adjust_periodic(par: f64, par_min: f64, par_max: f64, period: f64, eps: f64) -> (f64, f64) {
+    let b_min = par_min - par > eps;
+    let b_max = par - par_max > eps;
+    if b_min || b_max {
+        let dp = if b_min { par_max - par } else { par_min - par };
+        let count = (dp / period).trunc();
+        let offset = count * period;
+        return (par + offset, offset);
+    }
+    (par, 0.0)
+}
+
+/// The largest tolerance among the face's boundary edge rows.
+fn max_tolerance_edge(engine: &SplitEngine, face: RowId) -> f64 {
+    let mut tol = 0.0f64;
+    for &r in &engine.table.row(face).sub_rows {
+        if engine.table.row(r).kind == RowKind::Edge {
+            tol = tol.max(engine.table.tolerance_of(r));
+        }
+    }
+    tol
+}
+
+/// Whether the face's own domain classifies the parameter point as
+/// outside (the reference's face-classifier check).
+fn face_side_outside(engine: &SplitEngine, face: RowId, u: f64, v: f64) -> bool {
+    let row = engine.table.row(face);
+    let Some(body) = engine.bodies.get(row.operand as usize) else {
+        return false;
+    };
+    matches!(
+        point_in_domain(
+            body,
+            ocad_topo::FaceId(row.source),
+            u,
+            v,
+            &ocad_math::Tolerances::spike(),
+        ),
+        Ok(DomainSide::Outside)
+    )
+}
+
+/// Places a 2D image on the face's periodic frame (the reference's
+/// `AdjustPCurveOnSurf`): the image midpoint is shifted by whole periods
+/// into the face window (explicit window or the carrier's natural
+/// window); a cylinder midpoint just outside the window beyond a
+/// tolerance-derived angular step moves one period; on a narrower
+/// periodic axis the nearer window side wins; and when the window spans
+/// more than a period, the face classifier decides a further period move
+/// when the adjusted point falls outside the face's domain.
+fn adjust_pcurve_on_face(
+    engine: &SplitEngine,
+    face: RowId,
+    image: &Curve2,
+    range: (f64, f64),
+) -> Curve2 {
+    let Some(surface) = face_carrier(engine, face) else {
+        return image.clone();
+    };
+    let (period_u, period_v) = surface_periods(&surface);
+    if period_u <= 0.0 && period_v <= 0.0 {
+        return image.clone();
+    }
+    let (u_min, u_max, v_min, v_max) =
+        face_window(engine, face).unwrap_or_else(|| surface.uv_bounds());
+    let mid = 0.5 * (range.0 + range.1);
+    let Ok(point) = image.value(mid) else {
+        return image.clone();
+    };
+    let delta = P_CONFUSION;
+    let (mut u2, v2) = (point.x, point.y);
+    let mut du = 0.0f64;
+    if period_u > 0.0 && u_min.is_finite() && u_max.is_finite() {
+        if (u2 - u_min).abs() < delta {
+            u2 = u_min;
+        } else if (u2 - u_min - period_u).abs() < delta {
+            u2 = u_min + period_u;
+        }
+        let (new_u2, offset) = adjust_periodic(u2, u_min, u_max, period_u, 0.0);
+        u2 = new_u2;
+        du = offset;
+        if du == 0.0
+            && let Surface::Cylinder(cylinder) = &surface
+        {
+            let radius = cylinder.radius();
+            let mut d_fi = max_tolerance_edge(engine, face) / radius;
+            if d_fi < delta {
+                d_fi = delta;
+            }
+            let mincond = u_min - u2 > d_fi;
+            let maxcond = u2 - u_max > d_fi;
+            if mincond || maxcond {
+                du = if mincond { period_u } else { -period_u };
+            }
+        }
+    }
+    let mut dv = 0.0f64;
+    if period_v > 0.0 && v_min.is_finite() && v_max.is_finite() {
+        let mincond = v_min - v2 > delta;
+        let maxcond = v2 - v_max > delta;
+        if mincond || maxcond {
+            dv = if mincond { period_v } else { -period_v };
+        }
+        if (v_max - v_min < period_v) && dv != 0.0 {
+            let vm = v2;
+            let vr = v2 + dv;
+            let vmid = 0.5 * (v_min + v_max);
+            if (vm - vmid).abs() < (vr - vmid).abs() {
+                dv = 0.0;
+            }
+        }
+    }
+    {
+        let u = u2 + du;
+        let v = v2 + dv;
+        if period_u > 0.0
+            && u_min.is_finite()
+            && u_max.is_finite()
+            && (u_max - u_min - 2.0 * delta) > period_u
+            && (u > u_min + delta + period_u || u < u_max - delta - period_u)
+            && face_side_outside(engine, face, u, v)
+        {
+            du += if u > u_min + delta + period_u {
+                -period_u
+            } else {
+                period_u
+            };
+        }
+        let u = u2 + du;
+        if period_v > 0.0
+            && v_min.is_finite()
+            && v_max.is_finite()
+            && (v_max - v_min - 2.0 * delta) > period_v
+            && (v > v_min + delta + period_v || v < v_max - delta - period_v)
+            && face_side_outside(engine, face, u, v)
+        {
+            dv += if v > v_min + delta + period_v {
+                -period_v
+            } else {
+                period_v
+            };
+        }
+    }
+    if du == 0.0 && dv == 0.0 {
+        return image.clone();
+    }
+    translate_curve2(image, du, dv).unwrap_or_else(|| image.clone())
+}
+
 /// The carrier of a face row.
 fn face_carrier(engine: &SplitEngine, face: RowId) -> Option<Surface> {
     let row = engine.table.row(face);
@@ -524,11 +679,10 @@ fn attach(engine: &mut SplitEngine, request: &PcurveRequest) {
         ensure_seam_twin(engine, edge, face);
         return;
     }
-    let window = face_window(engine, face);
     let Some(image) = project_curve(&surface, &curve, range, fit_target(edge_tolerance)) else {
         return;
     };
-    let placed = adjust_to_window(&surface, &image.curve, range, window);
+    let placed = adjust_pcurve_on_face(engine, face, &image.curve, range);
     engine.table.grow_edge_tolerance(edge, image.tolerance);
     engine
         .table
@@ -549,16 +703,11 @@ fn adjust_existing_pcurve(engine: &mut SplitEngine, edge: RowId, face: RowId) {
     let Some(surface) = face_carrier(engine, face) else {
         return;
     };
-    let (period_u, period_v) = crate::projection::surface_periods(&surface);
+    let (period_u, period_v) = surface_periods(&surface);
     if period_u <= 0.0 && period_v <= 0.0 {
         return;
     }
-    let placed = adjust_to_window(
-        &surface,
-        &existing.curve,
-        existing.range,
-        face_window(engine, face),
-    );
+    let placed = adjust_pcurve_on_face(engine, face, &existing.curve, existing.range);
     if placed != existing.curve {
         let tolerance = engine.table.tolerance_of(edge);
         engine
@@ -1302,5 +1451,133 @@ mod tests {
         let twin = entry.twin.as_ref().unwrap();
         let dev_twin = image_deviation(&surface, curve, range, twin, 32).unwrap();
         assert!(dev < 1.0e-9 && dev_twin < 1.0e-9, "{dev:e} {dev_twin:e}");
+    }
+
+    #[test]
+    fn adjust_periodic_follows_the_truncation_rule() {
+        let tau = std::f64::consts::TAU;
+        let (u, off) = adjust_periodic(-0.1, 0.0, tau, tau, 0.0);
+        assert!((off - tau).abs() < 1.0e-12 && (u - (tau - 0.1)).abs() < 1.0e-12);
+        let (u, off) = adjust_periodic(3.0 * std::f64::consts::PI, 0.0, tau, tau, 0.0);
+        assert!((off + tau).abs() < 1.0e-12 && (u - std::f64::consts::PI).abs() < 1.0e-12);
+        let (u, off) = adjust_periodic(1.0, 0.0, tau, tau, 0.0);
+        assert_eq!((u, off), (1.0, 0.0));
+    }
+
+    #[test]
+    fn operand_with_pcurves_writes_plane_images_onto_the_body() {
+        let (a, b) = rotated_boxes();
+        let engine = run_to(&a, &b, Phase::MakePcurves);
+        let body = engine.operand_with_pcurves(0).unwrap();
+        let table = &engine.table;
+        let mut checked = 0usize;
+        for entry in table.pcurves() {
+            let frow = table.row(entry.face);
+            let erow = table.row(entry.edge);
+            if frow.operand != 0 || erow.operand != 0 || entry.twin.is_some() {
+                continue;
+            }
+            let fid = FaceId(frow.source);
+            let eid = EdgeId(erow.source);
+            let got = body.face_pcurve(fid, eid).expect("exported row");
+            assert_eq!(got.range, entry.range);
+            assert_eq!(got.sense, None);
+            let surface = engine.bodies[0].face(fid).unwrap().surface.clone();
+            for t in [
+                entry.range.0,
+                0.5 * (entry.range.0 + entry.range.1),
+                entry.range.1,
+            ] {
+                let a = entry.curve.value(t).unwrap();
+                let b = got.curve.value(t).unwrap();
+                assert!((a - b).norm() < 1.0e-12, "{a:?} vs {b:?}");
+                let pa = surface.point(a.x, a.y).unwrap();
+                let pb = surface.point(b.x, b.y).unwrap();
+                assert!((pa - pb).norm() < 1.0e-12);
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "plane images exported");
+    }
+
+    #[test]
+    fn operand_with_pcurves_writes_seam_branches_with_sense() {
+        let (cyl, face_id, seam_id, _) = cylinder_wall_seams();
+        let far = prim::box_solid([5.0, 0.0, 0.0], 0.2, 0.2, 0.2).unwrap();
+        let mut engine = SplitEngine::load(
+            &cyl,
+            &far,
+            SplitTolerance {
+                vertex: VERTEX_TOL,
+                fuzzy: 0.0,
+            },
+        )
+        .unwrap();
+        let face = engine.table.face_row(0, face_id);
+        let seam = engine.table.edge_row(0, seam_id);
+        let line = Curve2::Line(
+            ocad_geom::Line2::try_new(
+                nalgebra::Point2::new(0.0, 0.0),
+                nalgebra::Vector2::new(0.0, 1.0),
+            )
+            .unwrap(),
+        );
+        engine
+            .table
+            .attach_pcurve(seam, face, line, VERTEX_TOL, (0.0, 2.0));
+        ensure_seam_twin(&mut engine, seam, face);
+        let entry = engine.table.pcurve_of(seam, face).unwrap().clone();
+        let body = engine.operand_with_pcurves(0).unwrap();
+        let rows: Vec<Pcurve> = body.face_pcurves(face_id, seam_id).cloned().collect();
+        assert_eq!(rows.len(), 2, "two oriented seam rows");
+        let forward = body
+            .face_pcurve_for_use(face_id, seam_id, ocad_topo::Sense::Forward)
+            .expect("forward branch");
+        let reversed = body
+            .face_pcurve_for_use(face_id, seam_id, ocad_topo::Sense::Reversed)
+            .expect("reversed branch");
+        assert_eq!(forward.sense, Some(ocad_topo::Sense::Forward));
+        assert_eq!(reversed.sense, Some(ocad_topo::Sense::Reversed));
+        let mid = 0.5 * (entry.range.0 + entry.range.1);
+        let high = engine
+            .table
+            .pcurve_branch(seam, face, ocad_topo::Sense::Forward)
+            .unwrap()
+            .value(mid)
+            .unwrap();
+        let low = engine
+            .table
+            .pcurve_branch(seam, face, ocad_topo::Sense::Reversed)
+            .unwrap()
+            .value(mid)
+            .unwrap();
+        assert!((forward.curve.value(mid).unwrap() - high).norm() < 1.0e-12);
+        assert!((reversed.curve.value(mid).unwrap() - low).norm() < 1.0e-12);
+        let uv_f = body
+            .edge_parameter_to_uv_for_use(face_id, seam_id, ocad_topo::Sense::Forward, mid)
+            .unwrap();
+        let uv_r = body
+            .edge_parameter_to_uv_for_use(face_id, seam_id, ocad_topo::Sense::Reversed, mid)
+            .unwrap();
+        assert!((uv_f - high).norm() < 1.0e-12 && (uv_r - low).norm() < 1.0e-12);
+        let surface = face_carrier(&engine, face).unwrap();
+        let pf = surface.point(uv_f.x, uv_f.y).unwrap();
+        let pr = surface.point(uv_r.x, uv_r.y).unwrap();
+        assert!((pf - pr).norm() < 1.0e-9);
+    }
+
+    #[test]
+    fn operand_with_pcurves_keeps_unbooked_stored_rows() {
+        let stored = box_with_pcurves();
+        let far = prim::box_solid([5.0, 0.0, 0.0], 0.2, 0.2, 0.2).unwrap();
+        let engine = run_to(&stored, &far, Phase::ProcessDe);
+        let body = engine.operand_with_pcurves(0).unwrap();
+        for f in 0..stored.topo().len_faces() {
+            let fid = FaceId(f as u32);
+            let before: Vec<Pcurve> = stored.face(fid).unwrap().pcurves.clone();
+            let after: Vec<Pcurve> = body.face(fid).unwrap().pcurves.clone();
+            assert_eq!(before.len(), after.len());
+            assert!(after.iter().all(|p| matches!(p.curve, Curve2::Spline(_))));
+        }
     }
 }
