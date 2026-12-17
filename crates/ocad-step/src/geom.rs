@@ -50,6 +50,7 @@ use ocad_geom::{
     TrimmedCurve2,
 };
 
+use crate::annotation::AnnotationModel;
 use crate::assembly::AssemblyModel;
 use crate::error::StepError;
 use crate::metadata::MetadataModel;
@@ -758,6 +759,9 @@ pub struct MappedFile {
     /// Semantic PMI (dimensions, geometric tolerances, datums, annotation
     /// planes), extracted at finalize; see [`crate::pmi`].
     pub pmi: PmiModel,
+    /// Annotation and drawing presentation records, extracted at finalize;
+    /// see [`crate::annotation`].
+    pub annotations: AnnotationModel,
     /// DATA-section entity count per (lowercase) keyword, complex instances
     /// under their `&`-joined keyword.
     pub counts: BTreeMap<String, u64>,
@@ -906,6 +910,7 @@ impl GeometryMapper {
         crate::assembly::extract_assembly(&self.instances, &mut self.file)?;
         crate::metadata::extract_metadata(&self.instances, &mut self.file);
         crate::pmi::extract_pmi(&self.instances, &mut self.file);
+        crate::annotation::extract_annotation(&self.instances, &mut self.file);
         Ok(self.file)
     }
 

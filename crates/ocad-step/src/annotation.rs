@@ -1,0 +1,1243 @@
+//! Annotation and drawing presentation records: draughting models, views,
+//! callouts, annotation occurrences, text, symbols, leader lines and
+//! associative links.
+//!
+//! The extraction follows the presentation chains the reference readers use:
+//! views resolve from `CAMERA_MODEL_D3` through `VIEW_VOLUME` and
+//! `PLANAR_BOX`; callouts decompose into annotation occurrences and their
+//! styled items; text literals and composite text keep placement, alignment,
+//! path and optional planar extent; symbols resolve their definition and
+//! target placement; leader lines keep their point chains.
+
+use std::collections::BTreeMap;
+
+use crate::geom::MappedFile;
+use crate::parser::{Entity, Param};
+
+/// One draughting model or representation carrying annotation presentation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DraughtingModelRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Model name.
+    pub name: Option<String>,
+    /// Item references in model order.
+    pub items: Vec<u64>,
+    /// Representation context reference.
+    pub context: Option<u64>,
+}
+
+/// One geometric view definition over a draughting model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelViewRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// View name.
+    pub name: Option<String>,
+    /// View description.
+    pub description: Option<String>,
+    /// Camera model reference.
+    pub camera: Option<u64>,
+    /// Draughting model reference.
+    pub model: Option<u64>,
+    /// Whether the view is the default model geometric view.
+    pub is_default: bool,
+}
+
+/// One camera model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraModelRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Camera name.
+    pub name: Option<String>,
+    /// View reference system placement reference.
+    pub reference_system: Option<u64>,
+    /// View volume reference.
+    pub view_volume: Option<u64>,
+}
+
+/// One view volume.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewVolumeRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Projection type token (`PARALLEL` / `CENTRAL`).
+    pub projection: Option<String>,
+    /// Projection point reference.
+    pub projection_point: Option<u64>,
+    /// View plane distance.
+    pub view_plane_distance: Option<f64>,
+    /// Front clipping plane distance.
+    pub front_distance: Option<f64>,
+    /// Whether front plane clipping is active.
+    pub front_clipping: bool,
+    /// Back clipping plane distance.
+    pub back_distance: Option<f64>,
+    /// Whether back plane clipping is active.
+    pub back_clipping: bool,
+    /// Whether side clipping is active.
+    pub sides_clipping: bool,
+    /// View window planar box reference.
+    pub view_window: Option<u64>,
+}
+
+/// One planar box record (view window or annotation extent carrier).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanarBoxRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Box name.
+    pub name: Option<String>,
+    /// Width in model units.
+    pub width: Option<f64>,
+    /// Height in model units.
+    pub height: Option<f64>,
+    /// Placement reference.
+    pub placement: Option<u64>,
+}
+
+/// The callout subtype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalloutKind {
+    /// Plain `DRAUGHTING_CALLOUT`.
+    Draughting,
+    /// Leader-directed callout.
+    LeaderDirected,
+    /// Dimension-curve-directed callout.
+    DimensionCurveDirected,
+    /// Structured dimension callout.
+    StructuredDimension,
+}
+
+/// One draughting callout: name, kind and content element references.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalloutRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Callout name.
+    pub name: Option<String>,
+    /// Callout subtype.
+    pub kind: CalloutKind,
+    /// Content element references.
+    pub contents: Vec<u64>,
+}
+
+/// One callout relationship between two callouts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalloutRelationshipRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Relationship name.
+    pub name: Option<String>,
+    /// Relationship description.
+    pub description: Option<String>,
+    /// Relating callout reference.
+    pub relating: Option<u64>,
+    /// Related callout reference.
+    pub related: Option<u64>,
+    /// Whether the record is a `DIMENSION_CALLOUT_RELATIONSHIP`.
+    pub dimension: bool,
+}
+
+/// The annotation occurrence subtype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OccurrenceKind {
+    /// Plain annotation occurrence.
+    Annotation,
+    /// Text occurrence.
+    Text,
+    /// Curve occurrence.
+    Curve,
+    /// Symbol occurrence.
+    Symbol,
+    /// Placeholder occurrence.
+    Placeholder,
+    /// Placeholder occurrence carrying leader lines.
+    PlaceholderWithLeaderLine,
+    /// Tessellated annotation occurrence.
+    Tessellated,
+}
+
+/// One annotation occurrence and its styled item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationOccurrenceRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Occurrence name.
+    pub name: Option<String>,
+    /// Occurrence subtype.
+    pub kind: OccurrenceKind,
+    /// Presentation style assignment references.
+    pub styles: Vec<u64>,
+    /// Styled item reference (curve, text literal, symbol or tessellated set).
+    pub item: Option<u64>,
+    /// Leader line references of placeholder occurrences.
+    pub leaders: Vec<u64>,
+    /// Other directly referenced items (terminator symbols etc.).
+    pub related: Vec<u64>,
+    /// Terminator, curve or placeholder role token.
+    pub role: Option<String>,
+    /// Placeholder scale value, when present.
+    pub scale: Option<f64>,
+}
+
+/// One text literal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationTextRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Text literal name.
+    pub name: Option<String>,
+    /// Literal text content.
+    pub literal: String,
+    /// Placement reference.
+    pub placement: Option<u64>,
+    /// Alignment description.
+    pub alignment: Option<String>,
+    /// Text path token (`RIGHT` / `LEFT` / `UP` / `DOWN`).
+    pub path: Option<String>,
+    /// Font reference.
+    pub font: Option<u64>,
+    /// Planar extent `(width, height)` in model units, when present.
+    pub extent: Option<(f64, f64)>,
+}
+
+/// One composite text grouping text literals.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompositeTextRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Composite text name.
+    pub name: Option<String>,
+    /// Text item references.
+    pub texts: Vec<u64>,
+    /// Planar extent `(width, height)` in model units, when present.
+    pub extent: Option<(f64, f64)>,
+}
+
+/// The annotation symbol subtype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolKind {
+    /// `DEFINED_SYMBOL` with a definition and target.
+    Defined,
+    /// Pre-defined symbol name.
+    PreDefined,
+    /// Pre-defined marker name.
+    PreDefinedMarker,
+    /// Pre-defined point marker symbol.
+    PreDefinedPointMarker,
+    /// Pre-defined dimension symbol.
+    PreDefinedDimension,
+    /// Pre-defined terminator symbol.
+    PreDefinedTerminator,
+}
+
+/// One annotation symbol definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationSymbolRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Symbol name or pre-defined token.
+    pub name: Option<String>,
+    /// Symbol subtype.
+    pub kind: SymbolKind,
+    /// Symbol definition reference.
+    pub definition: Option<u64>,
+    /// Symbol target reference.
+    pub target: Option<u64>,
+}
+
+/// One symbol target placement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SymbolTargetRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Target name.
+    pub name: Option<String>,
+    /// Placement reference.
+    pub placement: Option<u64>,
+    /// Target width factor.
+    pub size_x: Option<f64>,
+    /// Target height factor.
+    pub size_y: Option<f64>,
+}
+
+/// One symbol colour record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolColourRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Referenced colour entity.
+    pub colour: u64,
+}
+
+/// One symbol style record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolStyleRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Style name.
+    pub name: Option<String>,
+    /// Referenced symbol colour record.
+    pub colour: Option<u64>,
+}
+
+/// The leader line subtype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaderKind {
+    /// `ANNOTATION_TO_MODEL_LEADER_LINE`.
+    AnnotationToModel,
+    /// `AUXILIARY_LEADER_LINE`.
+    Auxiliary,
+}
+
+/// One leader line point chain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeaderLineRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Leader name.
+    pub name: Option<String>,
+    /// Leader subtype.
+    pub kind: LeaderKind,
+    /// Point references in path order.
+    pub points: Vec<u64>,
+    /// Optional target reference.
+    pub target: Option<u64>,
+}
+
+/// The annotation association subtype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssociationKind {
+    /// `ANNOTATION_OCCURRENCE_ASSOCIATIVITY`.
+    OccurrenceAssociativity,
+    /// `DIMENSION_TEXT_ASSOCIATIVITY`.
+    DimensionText,
+}
+
+/// One annotation association record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationAssociationRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Association subtype.
+    pub kind: AssociationKind,
+    /// Association name.
+    pub name: Option<String>,
+    /// Association description.
+    pub description: Option<String>,
+    /// Relating item reference.
+    pub relating: Option<u64>,
+    /// Related item reference.
+    pub related: Option<u64>,
+    /// Literal text carried by dimension-text associativity.
+    pub literal: Option<String>,
+    /// Placement reference carried by dimension-text associativity.
+    pub placement: Option<u64>,
+    /// Alignment description carried by dimension-text associativity.
+    pub alignment: Option<String>,
+    /// Text path token carried by dimension-text associativity.
+    pub path: Option<String>,
+    /// Font reference carried by dimension-text associativity.
+    pub font: Option<u64>,
+    /// Additional references (representation map, curve).
+    pub references: Vec<u64>,
+}
+
+/// One pre-defined font record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationFontRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Font name.
+    pub name: Option<String>,
+    /// Whether this is a text font (curve font otherwise).
+    pub text: bool,
+}
+
+/// One drawing definition record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawingDefinitionRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Drawing identifier or name.
+    pub name: Option<String>,
+    /// Drawing description.
+    pub description: Option<String>,
+}
+
+/// One drawing revision record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawingRevisionRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Revision label.
+    pub name: Option<String>,
+    /// Drawing definition reference.
+    pub definition: Option<u64>,
+    /// Revision description.
+    pub description: Option<String>,
+}
+
+/// One drawing sheet revision record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawingSheetRevisionRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Sheet revision name.
+    pub name: Option<String>,
+    /// Sheet item references.
+    pub items: Vec<u64>,
+    /// Carried reference.
+    pub reference: Option<u64>,
+    /// Sheet revision description.
+    pub description: Option<String>,
+}
+
+/// One drawing sheet revision usage record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawingSheetRevisionUsageRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Sheet reference.
+    pub sheet: Option<u64>,
+    /// Revision reference.
+    pub revision: Option<u64>,
+    /// Usage identifier.
+    pub identifier: Option<String>,
+}
+
+/// One draughting title record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DraughtingTitleRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Title item references.
+    pub items: Vec<u64>,
+    /// Language identifier.
+    pub language: Option<String>,
+    /// Title contents.
+    pub contents: Option<String>,
+}
+
+/// All annotation and drawing presentation records extracted from one file.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AnnotationModel {
+    /// Draughting models in entity-id order.
+    pub models: Vec<DraughtingModelRecord>,
+    /// Model geometric views in entity-id order.
+    pub views: Vec<ModelViewRecord>,
+    /// Camera models in entity-id order.
+    pub cameras: Vec<CameraModelRecord>,
+    /// View volumes in entity-id order.
+    pub view_volumes: Vec<ViewVolumeRecord>,
+    /// Planar boxes in entity-id order.
+    pub planar_boxes: Vec<PlanarBoxRecord>,
+    /// Callouts in entity-id order.
+    pub callouts: Vec<CalloutRecord>,
+    /// Callout relationships in entity-id order.
+    pub callout_relationships: Vec<CalloutRelationshipRecord>,
+    /// Annotation occurrences in entity-id order.
+    pub occurrences: Vec<AnnotationOccurrenceRecord>,
+    /// Text literals in entity-id order.
+    pub texts: Vec<AnnotationTextRecord>,
+    /// Composite text records in entity-id order.
+    pub composite_texts: Vec<CompositeTextRecord>,
+    /// Symbols in entity-id order.
+    pub symbols: Vec<AnnotationSymbolRecord>,
+    /// Symbol targets in entity-id order.
+    pub symbol_targets: Vec<SymbolTargetRecord>,
+    /// Symbol colours in entity-id order.
+    pub symbol_colours: Vec<SymbolColourRecord>,
+    /// Symbol styles in entity-id order.
+    pub symbol_styles: Vec<SymbolStyleRecord>,
+    /// Leader lines in entity-id order.
+    pub leaders: Vec<LeaderLineRecord>,
+    /// Annotation associations in entity-id order.
+    pub associations: Vec<AnnotationAssociationRecord>,
+    /// Pre-defined font records in entity-id order.
+    pub fonts: Vec<AnnotationFontRecord>,
+    /// Drawing definitions in entity-id order.
+    pub drawing_definitions: Vec<DrawingDefinitionRecord>,
+    /// Drawing revisions in entity-id order.
+    pub drawing_revisions: Vec<DrawingRevisionRecord>,
+    /// Drawing sheet revisions in entity-id order.
+    pub drawing_sheet_revisions: Vec<DrawingSheetRevisionRecord>,
+    /// Drawing sheet revision usages in entity-id order.
+    pub drawing_sheet_revision_usages: Vec<DrawingSheetRevisionUsageRecord>,
+    /// Draughting titles in entity-id order.
+    pub draughting_titles: Vec<DraughtingTitleRecord>,
+}
+
+impl MappedFile {
+    /// Annotation and drawing presentation records for this file.
+    pub fn annotations(&self) -> &AnnotationModel {
+        &self.annotations
+    }
+}
+
+fn has_group(entity: &Entity, group: &str) -> bool {
+    entity.keyword.split('&').any(|item| item == group)
+}
+
+fn string_param(param: Option<&Param>) -> Option<String> {
+    match param {
+        Some(Param::Str(value)) if !value.trim().is_empty() => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn raw_string_param(param: Option<&Param>) -> Option<String> {
+    match param {
+        Some(Param::Str(value)) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn first_string(params: &[Param]) -> Option<String> {
+    params.iter().find_map(|param| match param {
+        Param::Str(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
+        _ => None,
+    })
+}
+
+fn number_param(param: Option<&Param>) -> Option<f64> {
+    match param {
+        Some(Param::Real(value)) => Some(*value),
+        Some(Param::Int(value)) => Some(*value as f64),
+        Some(Param::Typed(_, inner)) => number_param(Some(inner)),
+        _ => None,
+    }
+}
+
+fn reference_param(param: Option<&Param>) -> Option<u64> {
+    match param {
+        Some(Param::Reference(id)) => Some(*id),
+        _ => None,
+    }
+}
+
+fn enumeration_param(param: Option<&Param>) -> Option<String> {
+    match param {
+        Some(Param::Enumeration(value)) => Some(value.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+fn boolean_param(param: Option<&Param>) -> bool {
+    matches!(param, Some(Param::Enumeration(value)) if value == "t")
+}
+
+fn split_item_list_deep(param: Option<&Param>) -> Vec<u64> {
+    fn walk(param: &Param, out: &mut Vec<u64>) {
+        match param {
+            Param::Reference(id) => out.push(*id),
+            Param::List(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            Param::Typed(_, inner) => walk(inner, out),
+            _ => {}
+        }
+    }
+    match param {
+        Some(Param::List(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                walk(item, &mut out);
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn top_level_references(params: &[Param]) -> Vec<u64> {
+    params
+        .iter()
+        .filter_map(|param| match param {
+            Param::Reference(id) => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn first_list_index(params: &[Param]) -> Option<usize> {
+    params
+        .iter()
+        .position(|param| matches!(param, Param::List(_)))
+}
+
+fn first_list_refs(params: &[Param]) -> Vec<u64> {
+    first_list_index(params)
+        .map(|index| split_item_list_deep(params.get(index)))
+        .unwrap_or_default()
+}
+
+fn first_direct_enumeration(params: &[Param]) -> Option<String> {
+    params.iter().find_map(|param| match param {
+        Param::Enumeration(value) => Some(value.to_ascii_uppercase()),
+        _ => None,
+    })
+}
+
+fn planar_extent(instances: &BTreeMap<u64, Entity>, id: Option<u64>) -> Option<(f64, f64)> {
+    let entity = instances.get(&id?)?;
+    if entity.keyword != "planar_extent" {
+        return None;
+    }
+    Some((
+        number_param(entity.params.get(1))?,
+        number_param(entity.params.get(2))?,
+    ))
+}
+
+fn parse_callout(entity: &Entity) -> Option<CalloutRecord> {
+    let simple = !entity.keyword.contains('&');
+    if simple {
+        let kind = match entity.keyword.as_str() {
+            "draughting_callout" => CalloutKind::Draughting,
+            "leader_directed_callout" => CalloutKind::LeaderDirected,
+            "dimension_curve_directed_callout" => CalloutKind::DimensionCurveDirected,
+            "structured_dimension_callout" => CalloutKind::StructuredDimension,
+            _ => return None,
+        };
+        let name = string_param(entity.params.first());
+        let contents = split_item_list_deep(entity.params.get(1));
+        return Some(CalloutRecord {
+            entity_id: entity.id,
+            name,
+            kind,
+            contents,
+        });
+    }
+    if !has_group(entity, "draughting_callout") {
+        return None;
+    }
+    let kind = if has_group(entity, "leader_directed_callout") {
+        CalloutKind::LeaderDirected
+    } else if has_group(entity, "structured_dimension_callout") {
+        CalloutKind::StructuredDimension
+    } else if has_group(entity, "dimension_curve_directed_callout")
+        || has_group(entity, "linear_dimension")
+        || has_group(entity, "angular_dimension")
+    {
+        CalloutKind::DimensionCurveDirected
+    } else {
+        CalloutKind::Draughting
+    };
+    let name = first_string(&entity.params);
+    let contents = first_list_refs(&entity.params);
+    Some(CalloutRecord {
+        entity_id: entity.id,
+        name,
+        kind,
+        contents,
+    })
+}
+
+fn parse_occurrence(entity: &Entity, kind: OccurrenceKind) -> AnnotationOccurrenceRecord {
+    let simple = !entity.keyword.contains('&');
+    let mut styles = Vec::new();
+    let mut item = None;
+    let mut leaders = Vec::new();
+    let mut related = Vec::new();
+    let mut role = None;
+    let mut scale = None;
+    let name;
+    if simple {
+        name = string_param(entity.params.first());
+        styles = split_item_list_deep(entity.params.get(1));
+        item = reference_param(entity.params.get(2));
+        if matches!(
+            kind,
+            OccurrenceKind::Placeholder | OccurrenceKind::PlaceholderWithLeaderLine
+        ) {
+            role = enumeration_param(entity.params.get(3));
+            scale = number_param(entity.params.get(4));
+            if kind == OccurrenceKind::PlaceholderWithLeaderLine {
+                leaders = split_item_list_deep(entity.params.get(5));
+            }
+        } else if let Some(token) = first_direct_enumeration(&entity.params) {
+            role = Some(token);
+        }
+        for &id in &top_level_references(&entity.params) {
+            if Some(id) != item {
+                related.push(id);
+            }
+        }
+    } else {
+        name = first_string(&entity.params);
+        if let Some(index) = first_list_index(&entity.params) {
+            styles = split_item_list_deep(entity.params.get(index));
+            if let Some(found) = entity.params[index + 1..]
+                .iter()
+                .find_map(|param| match param {
+                    Param::Reference(id) => Some(*id),
+                    _ => None,
+                })
+            {
+                item = Some(found);
+            }
+        }
+        if has_group(entity, "dimension_curve") {
+            role = Some("DIMENSION_CURVE".to_string());
+        } else if has_group(entity, "projection_curve") {
+            role = Some("PROJECTION_CURVE".to_string());
+        } else if has_group(entity, "leader_curve") {
+            role = Some("LEADER_CURVE".to_string());
+        } else if has_group(entity, "leader_terminator") {
+            role = Some("LEADER_TERMINATOR".to_string());
+        } else {
+            role = first_direct_enumeration(&entity.params);
+        }
+        for id in top_level_references(&entity.params) {
+            if Some(id) != item {
+                related.push(id);
+            }
+        }
+    }
+    AnnotationOccurrenceRecord {
+        entity_id: entity.id,
+        name,
+        kind,
+        styles,
+        item,
+        leaders,
+        related,
+        role,
+        scale,
+    }
+}
+
+fn parse_text(
+    entity: &Entity,
+    instances: &BTreeMap<u64, Entity>,
+    with_extent: bool,
+) -> AnnotationTextRecord {
+    let params = &entity.params;
+    let name = string_param(params.first());
+    let literal = raw_string_param(params.get(1)).unwrap_or_default();
+    let placement = reference_param(params.get(2));
+    let alignment = raw_string_param(params.get(3)).filter(|value| !value.is_empty());
+    let path = enumeration_param(params.get(4));
+    let font = reference_param(params.get(5));
+    let extent = if with_extent {
+        planar_extent(instances, reference_param(params.get(6)))
+    } else {
+        None
+    };
+    AnnotationTextRecord {
+        entity_id: entity.id,
+        name,
+        literal,
+        placement,
+        alignment,
+        path,
+        font,
+        extent,
+    }
+}
+
+fn parse_symbol(entity: &Entity) -> Option<AnnotationSymbolRecord> {
+    let (kind, name, definition, target) = match entity.keyword.as_str() {
+        "defined_symbol" => (
+            SymbolKind::Defined,
+            string_param(entity.params.first()),
+            reference_param(entity.params.get(1)),
+            reference_param(entity.params.get(2)),
+        ),
+        "pre_defined_symbol" => (
+            SymbolKind::PreDefined,
+            string_param(entity.params.first()),
+            None,
+            None,
+        ),
+        "pre_defined_marker" => (
+            SymbolKind::PreDefinedMarker,
+            string_param(entity.params.first()),
+            None,
+            None,
+        ),
+        "pre_defined_point_marker_symbol" => (
+            SymbolKind::PreDefinedPointMarker,
+            string_param(entity.params.first()),
+            None,
+            None,
+        ),
+        "pre_defined_dimension_symbol" => (
+            SymbolKind::PreDefinedDimension,
+            string_param(entity.params.first()),
+            None,
+            None,
+        ),
+        "pre_defined_terminator_symbol" => (
+            SymbolKind::PreDefinedTerminator,
+            string_param(entity.params.first()),
+            None,
+            None,
+        ),
+        _ => return None,
+    };
+    Some(AnnotationSymbolRecord {
+        entity_id: entity.id,
+        name,
+        kind,
+        definition,
+        target,
+    })
+}
+
+fn parse_leader(entity: &Entity) -> Option<LeaderLineRecord> {
+    let (kind, points_index, target_index) = match entity.keyword.as_str() {
+        "annotation_to_model_leader_line" => (LeaderKind::AnnotationToModel, 1, None),
+        "auxiliary_leader_line" => (LeaderKind::Auxiliary, 1, Some(2)),
+        _ => return None,
+    };
+    let points = split_item_list_deep(entity.params.get(points_index));
+    let target = target_index.and_then(|index| reference_param(entity.params.get(index)));
+    Some(LeaderLineRecord {
+        entity_id: entity.id,
+        name: string_param(entity.params.first()),
+        kind,
+        points,
+        target,
+    })
+}
+
+fn parse_association(entity: &Entity) -> Option<AnnotationAssociationRecord> {
+    match entity.keyword.as_str() {
+        "annotation_occurrence_associativity" => Some(AnnotationAssociationRecord {
+            entity_id: entity.id,
+            kind: AssociationKind::OccurrenceAssociativity,
+            name: string_param(entity.params.first()),
+            description: string_param(entity.params.get(1)),
+            relating: reference_param(entity.params.get(2)),
+            related: reference_param(entity.params.get(3)),
+            literal: None,
+            placement: None,
+            alignment: None,
+            path: None,
+            font: None,
+            references: Vec::new(),
+        }),
+        "dimension_text_associativity" => Some(AnnotationAssociationRecord {
+            entity_id: entity.id,
+            kind: AssociationKind::DimensionText,
+            name: string_param(entity.params.first()),
+            description: None,
+            relating: None,
+            related: None,
+            literal: raw_string_param(entity.params.get(1)),
+            placement: reference_param(entity.params.get(2)),
+            alignment: raw_string_param(entity.params.get(3)).filter(|value| !value.is_empty()),
+            path: enumeration_param(entity.params.get(4)),
+            font: reference_param(entity.params.get(5)),
+            references: top_level_references(&entity.params)
+                .into_iter()
+                .skip(1)
+                .collect(),
+        }),
+        _ => None,
+    }
+}
+
+fn parse_draughting_model(entity: &Entity) -> Option<DraughtingModelRecord> {
+    let simple = !entity.keyword.contains('&');
+    if simple && entity.keyword != "draughting_model" {
+        return None;
+    }
+    if !simple && !has_group(entity, "draughting_model") {
+        return None;
+    }
+    let name = first_string(&entity.params);
+    let items = first_list_refs(&entity.params);
+    let context = top_level_references(&entity.params).last().copied();
+    Some(DraughtingModelRecord {
+        entity_id: entity.id,
+        name,
+        items,
+        context,
+    })
+}
+
+fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
+    let mut out = AnnotationModel::default();
+    for entity in instances.values() {
+        let id = entity.id;
+        if let Some(record) = parse_draughting_model(entity) {
+            out.models.push(record);
+        } else if entity.keyword == "model_geometric_view"
+            || entity.keyword == "default_model_geometric_view"
+        {
+            out.views.push(ModelViewRecord {
+                entity_id: id,
+                name: string_param(entity.params.first()),
+                description: string_param(entity.params.get(1)),
+                camera: reference_param(entity.params.get(2)),
+                model: reference_param(entity.params.get(3)),
+                is_default: entity.keyword == "default_model_geometric_view",
+            });
+        } else if entity.keyword == "camera_model_d3" {
+            out.cameras.push(CameraModelRecord {
+                entity_id: id,
+                name: string_param(entity.params.first()),
+                reference_system: reference_param(entity.params.get(1)),
+                view_volume: reference_param(entity.params.get(2)),
+            });
+        } else if entity.keyword == "view_volume" {
+            out.view_volumes.push(ViewVolumeRecord {
+                entity_id: id,
+                projection: enumeration_param(entity.params.first()),
+                projection_point: reference_param(entity.params.get(1)),
+                view_plane_distance: number_param(entity.params.get(2)),
+                front_distance: number_param(entity.params.get(3)),
+                front_clipping: boolean_param(entity.params.get(4)),
+                back_distance: number_param(entity.params.get(5)),
+                back_clipping: boolean_param(entity.params.get(6)),
+                sides_clipping: boolean_param(entity.params.get(7)),
+                view_window: reference_param(entity.params.get(8)),
+            });
+        } else if entity.keyword == "planar_box" {
+            out.planar_boxes.push(PlanarBoxRecord {
+                entity_id: id,
+                name: string_param(entity.params.first()),
+                width: number_param(entity.params.get(1)),
+                height: number_param(entity.params.get(2)),
+                placement: reference_param(entity.params.get(3)),
+            });
+        } else if let Some(callout) = parse_callout(entity) {
+            out.callouts.push(callout);
+        } else if entity.keyword == "draughting_callout_relationship"
+            || entity.keyword == "dimension_callout_relationship"
+        {
+            out.callout_relationships.push(CalloutRelationshipRecord {
+                entity_id: id,
+                name: string_param(entity.params.first()),
+                description: string_param(entity.params.get(1)),
+                relating: reference_param(entity.params.get(2)),
+                related: reference_param(entity.params.get(3)),
+                dimension: entity.keyword == "dimension_callout_relationship",
+            });
+        } else if let Some(kind) = simple_occurrence_kind(entity) {
+            out.occurrences.push(parse_occurrence(entity, kind));
+        } else if entity.keyword == "text_literal" {
+            out.texts.push(parse_text(entity, instances, false));
+        } else if entity.keyword == "text_literal_with_extent" {
+            out.texts.push(parse_text(entity, instances, true));
+        } else if entity.keyword == "composite_text"
+            || entity.keyword == "composite_text_with_extent"
+        {
+            out.composite_texts.push(CompositeTextRecord {
+                entity_id: id,
+                name: string_param(entity.params.first()),
+                texts: split_item_list_deep(entity.params.get(1)),
+                extent: if entity.keyword == "composite_text_with_extent" {
+                    planar_extent(instances, reference_param(entity.params.get(2)))
+                } else {
+                    None
+                },
+            });
+        } else if let Some(symbol) = parse_symbol(entity) {
+            out.symbols.push(symbol);
+        } else if entity.keyword == "symbol_target" {
+            out.symbol_targets.push(SymbolTargetRecord {
+                entity_id: id,
+                name: string_param(entity.params.first()),
+                placement: reference_param(entity.params.get(1)),
+                size_x: number_param(entity.params.get(2)),
+                size_y: number_param(entity.params.get(3)),
+            });
+        } else if entity.keyword == "symbol_colour" {
+            if let Some(colour) = reference_param(entity.params.first()) {
+                out.symbol_colours.push(SymbolColourRecord {
+                    entity_id: id,
+                    colour,
+                });
+            }
+        } else if entity.keyword == "symbol_style" {
+            out.symbol_styles.push(SymbolStyleRecord {
+                entity_id: id,
+                name: string_param(entity.params.first()),
+                colour: reference_param(entity.params.get(1)),
+            });
+        } else if let Some(leader) = parse_leader(entity) {
+            out.leaders.push(leader);
+        } else if let Some(association) = parse_association(entity) {
+            out.associations.push(association);
+        } else if entity.keyword == "draughting_pre_defined_curve_font"
+            || entity.keyword == "draughting_pre_defined_text_font"
+        {
+            out.fonts.push(AnnotationFontRecord {
+                entity_id: id,
+                name: string_param(entity.params.first()),
+                text: entity.keyword == "draughting_pre_defined_text_font",
+            });
+        } else if entity.keyword == "drawing_definition" {
+            out.drawing_definitions.push(DrawingDefinitionRecord {
+                entity_id: id,
+                name: string_param(entity.params.first()),
+                description: string_param(entity.params.get(1)),
+            });
+        } else if entity.keyword == "drawing_revision" {
+            out.drawing_revisions.push(DrawingRevisionRecord {
+                entity_id: id,
+                name: string_param(entity.params.first()),
+                definition: reference_param(entity.params.get(1)),
+                description: string_param(entity.params.get(2)),
+            });
+        } else if entity.keyword == "drawing_sheet_revision" {
+            out.drawing_sheet_revisions
+                .push(DrawingSheetRevisionRecord {
+                    entity_id: id,
+                    name: string_param(entity.params.first()),
+                    items: split_item_list_deep(entity.params.get(1)),
+                    reference: reference_param(entity.params.get(2)),
+                    description: string_param(entity.params.get(3)),
+                });
+        } else if entity.keyword == "drawing_sheet_revision_usage" {
+            out.drawing_sheet_revision_usages
+                .push(DrawingSheetRevisionUsageRecord {
+                    entity_id: id,
+                    sheet: reference_param(entity.params.first()),
+                    revision: reference_param(entity.params.get(1)),
+                    identifier: string_param(entity.params.get(2)),
+                });
+        } else if entity.keyword == "draughting_title" {
+            out.draughting_titles.push(DraughtingTitleRecord {
+                entity_id: id,
+                items: split_item_list_deep(entity.params.first()),
+                language: string_param(entity.params.get(1)),
+                contents: raw_string_param(entity.params.get(2)),
+            });
+        }
+    }
+    out
+}
+
+fn simple_occurrence_kind(entity: &Entity) -> Option<OccurrenceKind> {
+    if !entity.keyword.contains('&') {
+        return match entity.keyword.as_str() {
+            "annotation_occurrence" | "draughting_annotation_occurrence" => {
+                Some(OccurrenceKind::Annotation)
+            }
+            "annotation_text_occurrence" => Some(OccurrenceKind::Text),
+            "annotation_curve_occurrence" => Some(OccurrenceKind::Curve),
+            "annotation_symbol_occurrence" => Some(OccurrenceKind::Symbol),
+            "annotation_placeholder_occurrence" => Some(OccurrenceKind::Placeholder),
+            "annotation_placeholder_occurrence_with_leader_line" => {
+                Some(OccurrenceKind::PlaceholderWithLeaderLine)
+            }
+            "tessellated_annotation_occurrence" => Some(OccurrenceKind::Tessellated),
+            _ => None,
+        };
+    }
+    if !has_group(entity, "annotation_occurrence") {
+        return None;
+    }
+    if has_group(entity, "annotation_text_occurrence") {
+        Some(OccurrenceKind::Text)
+    } else if has_group(entity, "annotation_symbol_occurrence") {
+        Some(OccurrenceKind::Symbol)
+    } else if has_group(entity, "annotation_curve_occurrence") {
+        Some(OccurrenceKind::Curve)
+    } else {
+        Some(OccurrenceKind::Annotation)
+    }
+}
+
+/// Extracts annotation presentation records from the buffered instances.
+pub(crate) fn extract_annotation(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+    let annotation = extract_model(instances);
+    file.annotations = annotation;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::geom::GeometryMapper;
+    use crate::parser::Driver;
+
+    fn parse_text(text: &str) -> MappedFile {
+        let mut driver = Driver::new();
+        let mut mapper = GeometryMapper::new();
+        driver.feed(text.as_bytes(), &mut mapper).unwrap();
+        driver.finish(&mut mapper).unwrap();
+        mapper.finalize().unwrap()
+    }
+
+    #[test]
+    fn models_views_callouts_texts_symbols_and_leaders_extract() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#10=DRAUGHTING_MODEL('MBD',(#11,#12),#4);\n\
+#11=DRAUGHTING_CALLOUT('callout',(#13));\n\
+#12=GEOMETRIC_SET('',());\n\
+#13=ANNOTATION_PLACEHOLDER_OCCURRENCE_WITH_LEADER_LINE('ph',(#14),#12,.GPS_DATA.,2.5,(#15));\n\
+#14=PRESENTATION_STYLE_ASSIGNMENT(());\n\
+#15=ANNOTATION_TO_MODEL_LEADER_LINE('lead',(#1,#1));\n\
+#16=PLANAR_BOX('box',100.,50.,#4);\n\
+#17=VIEW_VOLUME(.PARALLEL.,#1,123.,0.,.F.,0.,.F.,.F.,#16);\n\
+#18=CAMERA_MODEL_D3('cam',#4,#17);\n\
+#19=MODEL_GEOMETRIC_VIEW('view','desc',#18,#10);\n\
+#20=DEFAULT_MODEL_GEOMETRIC_VIEW('default','',#18,#10,'','',#21,*);\n\
+#21=TEXT_LITERAL('text','TOP',#4,'baseline left',.RIGHT.,#22);\n\
+#22=DRAUGHTING_PRE_DEFINED_TEXT_FONT('ISO');\n\
+#23=PLANAR_EXTENT(' ',12.,4.);\n\
+#24=TEXT_LITERAL_WITH_EXTENT('text2','LEFT',#4,'baseline left',.RIGHT.,#22,#23);\n\
+#25=COMPOSITE_TEXT('ct',(#21,#24));\n\
+#26=COMPOSITE_TEXT_WITH_EXTENT('ct2',(#21),#23);\n\
+#27=PRE_DEFINED_TERMINATOR_SYMBOL('filled arrow');\n\
+#28=SYMBOL_TARGET('',#4,1.,0.5);\n\
+#29=DEFINED_SYMBOL('sym',#27,#28);\n\
+#30=SYMBOL_COLOUR(#32);\n\
+#31=SYMBOL_STYLE('black',#30);\n\
+#32=COLOUR_RGB('',0.,0.,0.);\n\
+#33=DRAUGHTING_CALLOUT('other',());\n\
+#34=DRAUGHTING_CALLOUT_RELATIONSHIP('rel','',#11,#33);\n\
+#35=DIMENSION_CALLOUT_RELATIONSHIP('primary','',#11,#33);\n\
+#36=AUXILIARY_LEADER_LINE('aux',(#1,#1),#33);\n\
+#37=DRAUGHTING_PRE_DEFINED_CURVE_FONT('continuous');\n\
+#38=ANNOTATION_OCCURRENCE_ASSOCIATIVITY('assoc','desc',#13,#12);\n\
+#39=DIMENSION_TEXT_ASSOCIATIVITY('dt','40.0',#4,'baseline left',.RIGHT.,#22,#33,#11);\n\
+#40=DRAWING_DEFINITION('PROD1','TYPE');\n\
+#41=DRAWING_REVISION('A',#40,'');\n\
+#42=DRAUGHTING_TITLE((#41),'English','Default Title');\n\
+#43=DRAWING_SHEET_REVISION('*DRAFT',(#41),#40,'');\n\
+#44=DRAWING_SHEET_REVISION_USAGE(#43,#41,'1');\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let annotation = file.annotations();
+        assert_eq!(annotation.models.len(), 1);
+        assert_eq!(annotation.models[0].name.as_deref(), Some("MBD"));
+        assert_eq!(annotation.models[0].items, vec![11, 12]);
+        assert_eq!(annotation.models[0].context, Some(4));
+
+        assert_eq!(annotation.views.len(), 2);
+        assert!(annotation.views[0].description.is_some());
+        assert!(!annotation.views[0].is_default);
+        assert!(annotation.views[1].is_default);
+        assert_eq!(annotation.cameras.len(), 1);
+        assert_eq!(annotation.cameras[0].view_volume, Some(17));
+        assert_eq!(annotation.view_volumes.len(), 1);
+        let volume = &annotation.view_volumes[0];
+        assert_eq!(volume.projection.as_deref(), Some("PARALLEL"));
+        assert!((volume.view_plane_distance.unwrap() - 123.0).abs() < 1e-9);
+        assert!(!volume.front_clipping && !volume.sides_clipping);
+        assert_eq!(annotation.planar_boxes.len(), 1);
+        assert!((annotation.planar_boxes[0].width.unwrap() - 100.0).abs() < 1e-9);
+
+        assert_eq!(annotation.callouts.len(), 2);
+        assert_eq!(annotation.callouts[0].contents, vec![13]);
+        assert_eq!(annotation.callout_relationships.len(), 2);
+        assert!(annotation.callout_relationships[1].dimension);
+
+        assert_eq!(annotation.occurrences.len(), 1);
+        let occurrence = &annotation.occurrences[0];
+        assert_eq!(occurrence.kind, OccurrenceKind::PlaceholderWithLeaderLine);
+        assert_eq!(occurrence.styles, vec![14]);
+        assert_eq!(occurrence.item, Some(12));
+        assert_eq!(occurrence.leaders, vec![15]);
+        assert_eq!(occurrence.role.as_deref(), Some("GPS_DATA"));
+        assert!((occurrence.scale.unwrap() - 2.5).abs() < 1e-9);
+
+        assert_eq!(annotation.texts.len(), 2);
+        assert_eq!(annotation.texts[0].literal, "TOP");
+        assert_eq!(annotation.texts[0].path.as_deref(), Some("RIGHT"));
+        assert_eq!(annotation.texts[1].extent, Some((12.0, 4.0)));
+        assert_eq!(annotation.composite_texts.len(), 2);
+        assert_eq!(annotation.composite_texts[0].texts, vec![21, 24]);
+        assert_eq!(annotation.composite_texts[1].extent, Some((12.0, 4.0)));
+
+        assert_eq!(annotation.symbols.len(), 2);
+        assert_eq!(annotation.symbols[0].kind, SymbolKind::PreDefinedTerminator);
+        assert_eq!(annotation.symbols[1].kind, SymbolKind::Defined);
+        assert_eq!(annotation.symbols[1].target, Some(28));
+        assert_eq!(annotation.symbol_targets.len(), 1);
+        assert_eq!(annotation.symbol_colours.len(), 1);
+        assert_eq!(annotation.symbol_styles.len(), 1);
+
+        assert_eq!(annotation.leaders.len(), 2);
+        assert_eq!(annotation.leaders[0].kind, LeaderKind::AnnotationToModel);
+        assert_eq!(annotation.leaders[0].points, vec![1, 1]);
+        assert_eq!(annotation.leaders[1].kind, LeaderKind::Auxiliary);
+        assert_eq!(annotation.leaders[1].target, Some(33));
+        assert_eq!(annotation.associations.len(), 2);
+        assert_eq!(annotation.associations[1].literal.as_deref(), Some("40.0"));
+        assert_eq!(annotation.fonts.len(), 2);
+        assert!(annotation.fonts[0].text);
+        assert!(!annotation.fonts[1].text);
+        assert_eq!(annotation.drawing_definitions.len(), 1);
+        assert_eq!(
+            annotation.drawing_definitions[0].description.as_deref(),
+            Some("TYPE")
+        );
+        assert_eq!(annotation.drawing_revisions[0].definition, Some(40));
+        assert_eq!(
+            annotation.draughting_titles[0].contents.as_deref(),
+            Some("Default Title")
+        );
+        assert_eq!(annotation.drawing_sheet_revisions[0].items, vec![41]);
+        assert_eq!(
+            annotation.drawing_sheet_revision_usages[0]
+                .identifier
+                .as_deref(),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn complex_annotations_decompose_styled_items_and_terminators() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(1.,0.,0.));\n\
+#3=AXIS2_PLACEMENT_2D('',#1,#2);\n\
+#4=PRESENTATION_STYLE_ASSIGNMENT(());\n\
+#5=TEXT_LITERAL('t','TXT',#3,'left',.RIGHT.,#6);\n\
+#6=DRAUGHTING_PRE_DEFINED_TEXT_FONT('ISO');\n\
+#10=( ANNOTATION_OCCURRENCE() ANNOTATION_TEXT_OCCURRENCE() DRAUGHTING_ANNOTATION_OCCURRENCE() REPRESENTATION_ITEM('note') STYLED_ITEM((#4),#5) );\n\
+#11=PRE_DEFINED_TERMINATOR_SYMBOL('arrow');\n\
+#12=SYMBOL_TARGET('',#3,1.,1.);\n\
+#13=DEFINED_SYMBOL('sym',#11,#12);\n\
+#14=ANNOTATION_CURVE_OCCURRENCE('curve',(#4),#5);\n\
+#15=( ANNOTATION_OCCURRENCE() ANNOTATION_SYMBOL_OCCURRENCE() DIMENSION_CURVE_TERMINATOR(.ORIGIN.) DRAUGHTING_ANNOTATION_OCCURRENCE() GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('arrow') STYLED_ITEM((#4),#13) TERMINATOR_SYMBOL(#14) );\n\
+#16=( DIMENSION_CURVE_DIRECTED_CALLOUT() DRAUGHTING_CALLOUT((#10,#15)) DRAUGHTING_ELEMENTS() GEOMETRIC_REPRESENTATION_ITEM() LINEAR_DIMENSION() REPRESENTATION_ITEM('dim') );\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let annotation = file.annotations();
+        let text_occ = annotation
+            .occurrences
+            .iter()
+            .find(|occ| occ.entity_id == 10)
+            .unwrap();
+        assert_eq!(text_occ.kind, OccurrenceKind::Text);
+        assert_eq!(text_occ.name.as_deref(), Some("note"));
+        assert_eq!(text_occ.styles, vec![4]);
+        assert_eq!(text_occ.item, Some(5));
+
+        let symbol_occ = annotation
+            .occurrences
+            .iter()
+            .find(|occ| occ.entity_id == 15)
+            .unwrap();
+        assert_eq!(symbol_occ.kind, OccurrenceKind::Symbol);
+        assert_eq!(symbol_occ.item, Some(13));
+        assert_eq!(symbol_occ.related, vec![14]);
+        assert_eq!(symbol_occ.role.as_deref(), Some("ORIGIN"));
+
+        let callout = annotation
+            .callouts
+            .iter()
+            .find(|callout| callout.entity_id == 16)
+            .unwrap();
+        assert_eq!(callout.kind, CalloutKind::DimensionCurveDirected);
+        assert_eq!(callout.name.as_deref(), Some("dim"));
+        assert_eq!(callout.contents, vec![10, 15]);
+    }
+}

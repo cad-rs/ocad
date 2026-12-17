@@ -10,6 +10,7 @@
 //!
 //! See docs/requirements.md for the responsibilities of this crate.
 
+pub mod annotation;
 pub mod assembly;
 pub mod assembly_tree;
 pub mod brep;
@@ -23,6 +24,15 @@ pub mod stats;
 pub mod units;
 pub mod write;
 
+pub use annotation::{
+    AnnotationAssociationRecord, AnnotationFontRecord, AnnotationModel, AnnotationOccurrenceRecord,
+    AnnotationSymbolRecord, AnnotationTextRecord, AssociationKind, CalloutKind, CalloutRecord,
+    CalloutRelationshipRecord, CameraModelRecord, CompositeTextRecord, DraughtingModelRecord,
+    DraughtingTitleRecord, DrawingDefinitionRecord, DrawingRevisionRecord,
+    DrawingSheetRevisionRecord, DrawingSheetRevisionUsageRecord, LeaderKind, LeaderLineRecord,
+    ModelViewRecord, OccurrenceKind, PlanarBoxRecord, SymbolColourRecord, SymbolKind,
+    SymbolStyleRecord, SymbolTargetRecord, ViewVolumeRecord,
+};
 pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3};
 pub use assembly_tree::assembly_product_tree;
 pub use brep::{BrepError, shell_body, shell_model_body, solid_body};

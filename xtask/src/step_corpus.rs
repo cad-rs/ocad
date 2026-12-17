@@ -60,6 +60,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "diff" => cmd_diff(&args[1..]),
         "import" => cmd_import(&args[1..]),
         "pmi" => cmd_pmi(&args[1..]),
+        "annotation" => cmd_annotation(&args[1..]),
         "write-roundtrip" => cmd_write_roundtrip(&args[1..]),
         "mesh" => crate::step_mesh::run(&args[1..]),
         "coverage" => crate::step_coverage::run(&args[1..]),
@@ -68,12 +69,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask step-corpus <fetch|report|diff|import|pmi|write-roundtrip|mesh> [...]\
+    "usage: cargo xtask step-corpus <fetch|report|diff|import|pmi|annotation|write-roundtrip|mesh> [...]\
      \n  fetch  [--dir DIR] [--rev REV] [--nist]\
      \n  report [--dir DIR] [--out DIR]\
      \n  diff   --old DIR --new DIR [--out FILE]\
      \n  import [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]\
      \n  pmi    [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]\
+     \n  annotation [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]\
      \n  write-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR] [--assembly] [--dump DIR]\
      \n  mesh   [--dir DIR] [--out FILE] [--filter TEXT] [--tolerance T] [--tolerances a,b,c] [--nist] [--write-meshes DIR]\n         [--reference-tolerance T] [--ref-dir DIR] [--occt-root DIR] [--refresh-reference] [--no-reference]"
         .into()
@@ -974,6 +976,116 @@ struct PmiRow {
     targets: usize,
     annotation_planes: usize,
     error: Option<String>,
+}
+
+/// Summarizes annotation presentation records extracted from each corpus
+/// file: callouts, occurrences, text, symbols, leaders, views and models.
+fn cmd_annotation(args: &[String]) -> Result<(), String> {
+    let mut dir = default_dir();
+    let mut out: Option<PathBuf> = None;
+    let mut filter: Option<String> = None;
+    let mut with_nist = false;
+    let mut with_occt = false;
+    let mut occt_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
+            "--nist" => with_nist = true,
+            "--occt" => with_occt = true,
+            "--occt-dir" => occt_dir = Some(PathBuf::from(take_value(args, &mut i, "--occt-dir")?)),
+            other => return Err(format!("unknown annotation argument {other}")),
+        }
+        i += 1;
+    }
+    let source = corpus_source(with_nist, with_occt, occt_dir)?;
+    let out_path = out.unwrap_or_else(|| {
+        dir.join("report").join(match &source {
+            CorpusSource::Nist => "annotation_nist.tsv",
+            CorpusSource::Occt(_) => "annotation_occt.tsv",
+            CorpusSource::Repo => "annotation.tsv",
+        })
+    });
+    let candidates: Vec<(String, String, PathBuf)> = corpus_parts(&dir, &source)?
+        .into_iter()
+        .map(|part| (part.rel, part.kind, part.path))
+        .collect();
+    let mut text = String::from(
+        "part\tkind\tmodels\tviews\tcameras\tcallouts\toccurrences\ttexts\tcomposite_texts\tsymbols\tleaders\tassociations\tdrawings\terrors\n",
+    );
+    let mut totals = [0usize; 11];
+    let mut errors = 0usize;
+    let mut parts = 0usize;
+    for (part, kind, path) in &candidates {
+        if let Some(filter) = &filter {
+            if !part.contains(filter.as_str()) {
+                continue;
+            }
+        }
+        parts += 1;
+        let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        match parse_step(&bytes) {
+            Ok(file) => {
+                let annotation = file.annotations();
+                let values = [
+                    annotation.models.len(),
+                    annotation.views.len(),
+                    annotation.cameras.len(),
+                    annotation.callouts.len(),
+                    annotation.occurrences.len(),
+                    annotation.texts.len(),
+                    annotation.composite_texts.len(),
+                    annotation.symbols.len(),
+                    annotation.leaders.len(),
+                    annotation.associations.len(),
+                    annotation.drawing_definitions.len()
+                        + annotation.drawing_revisions.len()
+                        + annotation.drawing_sheet_revisions.len()
+                        + annotation.drawing_sheet_revision_usages.len()
+                        + annotation.draughting_titles.len(),
+                ];
+                for (total, value) in totals.iter_mut().zip(values) {
+                    *total += value;
+                }
+                let _ = write!(text, "{part}\t{kind}");
+                for value in values {
+                    let _ = write!(text, "\t{value}");
+                }
+                text.push_str("\t\n");
+            }
+            Err(error) => {
+                errors += 1;
+                let error = error.replace(['\t', '\n', '\r'], " ");
+                let _ = writeln!(
+                    text,
+                    "{part}\t{kind}\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t{error}"
+                );
+            }
+        }
+    }
+    fs::create_dir_all(out_path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|e| format!("cannot create report directory: {e}"))?;
+    fs::write(&out_path, text).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+    println!(
+        "step-corpus annotation: parts={} models={} views={} cameras={} callouts={} occurrences={} texts={} composite_texts={} symbols={} leaders={} associations={} drawings={} errors={}",
+        parts,
+        totals[0],
+        totals[1],
+        totals[2],
+        totals[3],
+        totals[4],
+        totals[5],
+        totals[6],
+        totals[7],
+        totals[8],
+        totals[9],
+        totals[10],
+        errors
+    );
+    println!("wrote {}", out_path.display());
+    Ok(())
 }
 
 /// Writes every imported body back to STEP and reads it again, asserting
