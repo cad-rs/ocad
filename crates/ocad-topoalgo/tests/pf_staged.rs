@@ -1772,25 +1772,18 @@ fn compare_expect(
             diffs.push(format!("e{op}.{ord} nPB: ours {got} vs ref {want}"));
         }
     }
-    for &(op, ord, pb_in, pb_on, pb_sc, _nav, v_in, v_on) in se.face_info {
+    for &(op, ord, pb_in, pb_on, pb_sc, nav, v_in, v_on) in se.face_info {
         let row = entity_row(&engine.table, op, ord, 2);
-        let got = engine
-            .table
-            .sides_of(row)
-            .map(|s| {
-                [
-                    s.blocks_in.len(),
-                    s.blocks_on.len(),
-                    s.blocks_sc.len(),
-                    s.vertices_in.len(),
-                    s.vertices_on.len(),
-                ]
-            })
-            .unwrap_or([0, 0, 0, 0, 0]);
-        let want = [pb_in, pb_on, pb_sc, v_in, v_on];
+        let got = summary
+            .faces
+            .iter()
+            .find(|f| f.face == row)
+            .map(|f| [f.pb_in, f.pb_on, f.pb_sc, f.n_alone_v, f.n_v_in, f.n_v_on])
+            .unwrap_or([0, 0, 0, 0, 0, 0]);
+        let want = [pb_in, pb_on, pb_sc, nav, v_in, v_on];
         if got != want {
             diffs.push(format!(
-                "{stage}: face f{op}.{ord} books ours {got:?} vs ref pbIn={pb_in} pbOn={pb_on} pbSc={pb_sc} nVIn={v_in} nVOn={v_on}"
+                "{stage}: face f{op}.{ord} books ours {got:?} vs ref pbIn={pb_in} pbOn={pb_on} pbSc={pb_sc} nAV={nav} nVIn={v_in} nVOn={v_on}"
             ));
         }
     }

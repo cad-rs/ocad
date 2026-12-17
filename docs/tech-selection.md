@@ -6924,3 +6924,33 @@ wire, 通常无直接顶点), 我们的 IN 顶点由 VF/EF 接触推动, 与参�
 ocad-topoalgo 48 lib + pf_ref_smoke 2 + pf_spline_twin 5 + pf_staged 1;
 clippy `-D warnings -A missing_docs` 全绿; `cargo xtask ci` 全绿
 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
+
+### 27.17 面册 nAV (AloneVertices) 统计与门禁补齐 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 只读)**:
+
+- OCCT `BOPDS_DS::AloneVertices` (BOPDS_DS.cxx L1028-1060): 需
+  `HasFaceInfo`; 把 `PaveBlocksIn()` 与 `PaveBlocksSc()` 中每个 PB 的
+  两端点 `nV1/nV2` 放入 fence 集; 遍历 `VerticesIn()` 与
+  `VerticesSc()`, 未出现在 fence 集的顶点逐个收入结果 (即面册 IN/SC
+  顶点中不属于任何 IN/SC 段的"孤立顶点"); 参考快照 face_info 的 `nAV`
+  即该表长度.
+
+**落地**:
+
+1. `engine.rs` `summary()` 面册统计: 对每个源面行, 从 `FaceSides` 的
+   `blocks_in ∪ blocks_sc` 取各段端点 (经 `resolve_same_surface` 解析
+   同域链) 并 fence; 再把 `vertices_in ∪ vertices_sc` 解析后不在 fence
+   的顶点计数写入 `SummaryFace.n_alone_v` (此前恒 0).
+2. `tests/pf_staged.rs` `compare_expect`: 面册比较读 `summary.faces`
+   并新增 `nAV` 字段 (现门禁断言 pbIn/pbOn/pbSc/nAV/nVIn/nVOn 全六项).
+
+**分歧/挂账**: 参考取 PB 索引 (经各相位 update 已解析同域); 我们对段
+端点再做 `resolve_same_surface`, 当前覆盖阶段完全一致. `blocks_sc` /
+`vertices_sc` 在 MakeBlocks 之前为空, 本实现已对 SC 集合同步生效;
+后续 MakeBlocks 填充 SC 时沿用同一统计.
+
+**验证**: `pf_staged` **77/77 零 DIFF** (face_info 六字段硬门禁, KNOWN
+0 条); ocad-topoalgo 48 lib + pf_ref_smoke 2 + pf_spline_twin 5 +
+pf_staged 1; clippy `-D warnings -A missing_docs` 全绿; `cargo xtask ci`
+全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).

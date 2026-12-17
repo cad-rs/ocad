@@ -328,22 +328,41 @@ impl SplitEngine {
                 continue;
             }
             let rid = RowId(i as u32);
-            let (pb_in, pb_on, pb_sc, n_v_in, n_v_on) = match t.sides_of(rid) {
-                Some(s) => (
-                    s.blocks_in.len(),
-                    s.blocks_on.len(),
-                    s.blocks_sc.len(),
-                    s.vertices_in.len(),
-                    s.vertices_on.len(),
-                ),
-                None => (0, 0, 0, 0, 0),
+            let (pb_in, pb_on, pb_sc, n_alone_v, n_v_in, n_v_on) = match t.sides_of(rid) {
+                Some(s) => {
+                    // The reference's AloneVertices: IN/SC vertices that
+                    // are not endpoints of any IN/SC pave block.
+                    let mut block_verts: BTreeSet<RowId> = BTreeSet::new();
+                    for &sid in s.blocks_in.iter().chain(s.blocks_sc.iter()) {
+                        let seg = t.segment(sid);
+                        let (v1, v2) = seg.indices();
+                        block_verts.insert(t.resolve_same_surface(v1));
+                        block_verts.insert(t.resolve_same_surface(v2));
+                    }
+                    let mut alone: BTreeSet<RowId> = BTreeSet::new();
+                    for &v in s.vertices_in.iter().chain(s.vertices_sc.iter()) {
+                        let v = t.resolve_same_surface(v);
+                        if !block_verts.contains(&v) {
+                            alone.insert(v);
+                        }
+                    }
+                    (
+                        s.blocks_in.len(),
+                        s.blocks_on.len(),
+                        s.blocks_sc.len(),
+                        alone.len(),
+                        s.vertices_in.len(),
+                        s.vertices_on.len(),
+                    )
+                }
+                None => (0, 0, 0, 0, 0, 0),
             };
             faces.push(SummaryFace {
                 face: rid,
                 pb_in,
                 pb_on,
                 pb_sc,
-                n_alone_v: 0,
+                n_alone_v,
                 n_v_in,
                 n_v_on,
             });
