@@ -48,6 +48,34 @@ const BOX: Layout = Layout {
     ],
     faces: &[(2, 0), (12, 1), (22, 2), (26, 3), (30, 4), (32, 5)],
 };
+const PRISM: Layout = Layout {
+    size: 34,
+    vertices: &[
+        (5, 0),
+        (6, 1),
+        (8, 2),
+        (9, 3),
+        (15, 4),
+        (16, 5),
+        (22, 6),
+        (23, 7),
+    ],
+    edges: &[
+        (4, 0),
+        (7, 1),
+        (10, 2),
+        (11, 3),
+        (14, 4),
+        (17, 5),
+        (18, 6),
+        (21, 7),
+        (24, 8),
+        (25, 9),
+        (28, 10),
+        (29, 11),
+    ],
+    faces: &[(2, 0), (12, 1), (19, 2), (26, 3), (30, 4), (32, 5)],
+};
 const REV: Layout = Layout {
     size: 13,
     vertices: &[(5, 0), (7, 1)],
@@ -63,7 +91,8 @@ const SPH: Layout = Layout {
 
 fn layout(kind: &str) -> Result<&'static Layout, String> {
     match kind {
-        "BOX" | "PRISM" => Ok(&BOX),
+        "BOX" => Ok(&BOX),
+        "PRISM" => Ok(&PRISM),
         "CYLINDER" | "CONE" => Ok(&REV),
         "SPHERE" => Ok(&SPH),
         other => Err(format!("unknown operand kind {other}")),
@@ -173,11 +202,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let s2 = pat["shape2"].as_str().ok_or("shape2 missing")?.to_string();
         let l1 = layout(&s1)?;
         let l2 = layout(&s2)?;
-        // The pattern table's spline flag: mirrored from pf_staged.rs's
-        // PATS by name; the generator cannot see it, so the emitted
-        // value is a placeholder the test overrides.
         out.push_str(&format!("    CaseExpect {{ id: \"{id}\", stages: &[\n"));
         for entry in pat["stages"]["_files"].as_array().ok_or("stages missing")? {
+            // The driver-injected compact init entry carries no vertex
+            // table; the full per-stage dump that follows is the schema
+            // the test compares against.
+            if entry["file"]
+                .as_str()
+                .is_some_and(|f| f.starts_with("_init_direct"))
+            {
+                continue;
+            }
             let data = &entry["data"];
             let Some(stage) = data["stage"].as_str() else {
                 continue;

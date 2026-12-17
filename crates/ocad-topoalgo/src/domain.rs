@@ -43,6 +43,24 @@ pub enum DomainSide {
     OnBoundary,
 }
 
+/// A planar patch surface viewed as its exact plane: affine rectangular
+/// B-spline patches converted from planar faces share the plane's own
+/// parameterization, so every analytic plane rule applies verbatim.
+fn planar_surface_view(surface: &Surface) -> Option<Surface> {
+    match surface {
+        Surface::Spline(s) => s.planar_view().map(Surface::Plane),
+        _ => None,
+    }
+}
+
+/// A straight spline edge viewed as its exact line (degree-one conversion).
+fn straight_curve_view(curve: &Curve3, range: (f64, f64)) -> Option<Curve3> {
+    match curve {
+        Curve3::Spline(s) => s.line_view(range).map(Curve3::Line),
+        _ => None,
+    }
+}
+
 /// Maps a world point to face (u, v) parameters for the supported surfaces.
 pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), DomainError> {
     match surface {
@@ -118,6 +136,11 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
             let u = ocad_math::deterministic::atan2(sin, cos).rem_euclid(std::f64::consts::TAU);
             Ok((u, v))
         }
+        Surface::Spline(s) => {
+            let pl = s.planar_view().ok_or(DomainError::Unsupported)?;
+            let d = p - pl.origin();
+            Ok((d.dot(&pl.u_dir()), d.dot(&pl.v_dir())))
+        }
         _ => Err(DomainError::Unsupported),
     }
 }
@@ -192,6 +215,7 @@ pub fn uv_to_surface_point(surface: &Surface, u: f64, v: f64) -> Result<Point3<f
         Surface::Sphere(s) => Ok(s.point(u, v)),
         Surface::Extrusion(s) => s.point(u, v).map_err(|_| DomainError::Missing),
         Surface::Revolution(s) => s.point(u, v).map_err(|_| DomainError::Missing),
+        Surface::Spline(s) => s.point(u, v).map_err(|_| DomainError::Missing),
         _ => Err(DomainError::Unsupported),
     }
 }
@@ -638,6 +662,10 @@ pub fn edge_uv_distance(
     v: f64,
     t: &Tolerances,
 ) -> Result<f64, DomainError> {
+    let owned_surface = planar_surface_view(surface);
+    let surface = owned_surface.as_ref().unwrap_or(surface);
+    let owned_curve = straight_curve_view(curve, range);
+    let curve = owned_curve.as_ref().unwrap_or(curve);
     match (surface, curve) {
         (Surface::Plane(_), Curve3::Line(_)) => {
             let ((u0, v0), (u1, v1)) = edge_uv_endpoints(surface, curve, range)?;
@@ -1271,6 +1299,10 @@ pub fn count_ray_crossing(
     v: f64,
     t: &Tolerances,
 ) -> Result<usize, DomainError> {
+    let owned_surface = planar_surface_view(surface);
+    let surface = owned_surface.as_ref().unwrap_or(surface);
+    let owned_curve = straight_curve_view(curve, range);
+    let curve = owned_curve.as_ref().unwrap_or(curve);
     // The piece's uv endpoints (for planes these are exact; for cylinder
     // walls the u values are wrapped angles, compared with angle_diff).
     let (a, b) = {

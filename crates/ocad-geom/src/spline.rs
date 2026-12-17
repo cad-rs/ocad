@@ -991,6 +991,71 @@ fn derivative_at(
     d
 }
 
+impl BSplineCurve {
+    /// The straight carrier of a degree-one two-pole spline over its own
+    /// domain: the exact line whose arc-length parameterization the
+    /// conversion preserves (`point(t)` agrees with the line over the
+    /// whole domain). Rational or non-linear poles answer `None`.
+    pub fn line_view(&self, _range: (f64, f64)) -> Option<crate::Line3> {
+        if self.degree != 1 || self.controls.len() != 2 {
+            return None;
+        }
+        let (p0, p1) = (self.controls[0], self.controls[1]);
+        if p0.w <= 0.0 || p1.w <= 0.0 {
+            return None;
+        }
+        let a = Point3::new(p0.x, p0.y, p0.z);
+        let b = Point3::new(p1.x, p1.y, p1.z);
+        let delta = b - a;
+        let chord = delta.norm();
+        if !chord.is_finite() || chord <= 1.0e-12 {
+            return None;
+        }
+        let (d0, d1) = self.domain();
+        if ((d1 - d0) - chord).abs() > 1.0e-9 * chord.max(1.0) {
+            return None;
+        }
+        let unit = delta / chord;
+        crate::Line3::try_new(a - unit * d0, unit).ok()
+    }
+}
+
+impl BSplineSurface {
+    /// The plane with the surface's own parameterization when this patch
+    /// is an affine rectangle: degree one in both directions, four
+    /// positive-weight corners forming a parallelogram with orthonormal
+    /// axes (the exact image of a planar face conversion). The returned
+    /// plane's `point(u, v)` equals the surface's over its domain.
+    pub fn planar_view(&self) -> Option<crate::Plane> {
+        if self.degree_u != 1 || self.degree_v != 1 || self.n_u != 2 || self.n_v != 2 {
+            return None;
+        }
+        if self.controls.len() != 4 || self.controls.iter().any(|c| c.w <= 0.0) {
+            return None;
+        }
+        let corner = |idx: usize| {
+            let c = self.controls[idx];
+            Point3::new(c.x, c.y, c.z)
+        };
+        let (p00, p10, p01, p11) = (corner(0), corner(1), corner(2), corner(3));
+        let ((u0, u1), (v0, v1)) = self.domain();
+        if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite())
+            || u1 <= u0
+            || v1 <= v0
+        {
+            return None;
+        }
+        let x = (p10 - p00) / (u1 - u0);
+        let y = (p01 - p00) / (v1 - v0);
+        let scale = x.norm().max(y.norm()).max(1.0);
+        if ((p11 - p10) - (p01 - p00)).norm() > 1.0e-9 * scale {
+            return None;
+        }
+        let origin = p00 - x * u0 - y * v0;
+        crate::Plane::try_new(origin, x, y).ok()
+    }
+}
+
 /// A clamped tensor-product B-spline surface; controls form an `n_u * n_v`
 /// grid in row-major order (`index = j * n_u + i`).
 #[derive(Debug, Clone, PartialEq)]

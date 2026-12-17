@@ -2106,6 +2106,20 @@ pub(crate) fn curve_extent_box(curve: &Curve3, range: (f64, f64)) -> Result<Boun
         }
         return Ok(bounds);
     }
+    if let Curve3::Spline(s) = curve {
+        // A spline's convex-hull box over its Euclidean poles is the
+        // reference's own curve extent; a converted straight edge
+        // (degree one, two poles) collapses to its exact endpoint box.
+        if s.controls().iter().all(|c| c.w > 0.0) {
+            let mut poles = Bounds::void();
+            for c in s.controls() {
+                poles.add_point(Point3::new(c.x, c.y, c.z));
+            }
+            if !poles.is_void() {
+                return Ok(poles);
+            }
+        }
+    }
     if !matches!(curve, Curve3::Line(_)) {
         // Non-analytic carriers: uniform samples plus the half-chord
         // margin of the largest sample gap.

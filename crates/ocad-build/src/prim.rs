@@ -1,5 +1,5 @@
-//! Reference-faithful primitive solids (O-101: box, cylinder, cone
-//! frustum, sphere). The sub-shape registration order (vertices, edges,
+//! Reference-faithful primitive solids (O-101: box, prism, cylinder,
+//! cone frustum, sphere). The sub-shape registration order (vertices, edges,
 //! faces), the wire edge orders, and the edge endpoints follow the
 //! reference primitive builders exactly; they are pinned by the collected
 //! phase reference (crates/ocad-topoalgo/tests/pavefiller_ref, whose
@@ -242,6 +242,194 @@ pub fn box_solid(origin: [f64; 3], w: f64, d: f64, h: f64) -> Result<Body, Build
     finish_solid(b, &[f_xmin, f_xmax, f_ymin, f_ymax, f_zmin, f_zmax])
 }
 
+/// Builds the extruded rectangle `[0, w] x [0, d] x [0, h]` with the
+/// topology order of the reference prism construction (corresponds to
+/// `BRepPrimAPI_MakePrism` of the rectangle face at z = 0 along +z).
+///
+/// Registration order: vertices pair each corner bottom-then-top in
+/// profile order `(0,0), (w,0), (w,d), (0,d)`; edges follow the reference
+/// discovery walk (vertical, bottom and top perimeter edges alternating
+/// per side); faces are `y=0, x=w, y=d, x=0, z=0, z=h` with the reference
+/// plane frames and the reference face-orientation facts (the five
+/// inward-normal faces carry reversed same-sense, the top face carries
+/// the forward one).
+pub fn prism_solid(w: f64, d: f64, h: f64) -> Result<Body, BuildError> {
+    if !(w > 0.0 && d > 0.0 && h > 0.0) {
+        return Err(BuildError::InvalidPrimitive {
+            reason: "prism needs positive w, d, h",
+        });
+    }
+    let mut b = BodyBuilder::new();
+    let v0 = b.add_vertex(Point3::new(0.0, 0.0, 0.0));
+    let v1 = b.add_vertex(Point3::new(0.0, 0.0, h));
+    let v2 = b.add_vertex(Point3::new(w, 0.0, 0.0));
+    let v3 = b.add_vertex(Point3::new(w, 0.0, h));
+    let v4 = b.add_vertex(Point3::new(w, d, 0.0));
+    let v5 = b.add_vertex(Point3::new(w, d, h));
+    let v6 = b.add_vertex(Point3::new(0.0, d, 0.0));
+    let v7 = b.add_vertex(Point3::new(0.0, d, h));
+    let e0 = line_edge(
+        &mut b,
+        Point3::new(0.0, 0.0, h),
+        Point3::new(0.0, 0.0, 0.0),
+        v1,
+        v0,
+    )?;
+    let e1 = line_edge(
+        &mut b,
+        Point3::new(w, 0.0, h),
+        Point3::new(w, 0.0, 0.0),
+        v3,
+        v2,
+    )?;
+    let e2 = line_edge(
+        &mut b,
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(w, 0.0, 0.0),
+        v0,
+        v2,
+    )?;
+    let e3 = line_edge(
+        &mut b,
+        Point3::new(0.0, 0.0, h),
+        Point3::new(w, 0.0, h),
+        v1,
+        v3,
+    )?;
+    let e4 = line_edge(&mut b, Point3::new(w, d, h), Point3::new(w, d, 0.0), v5, v4)?;
+    let e5 = line_edge(
+        &mut b,
+        Point3::new(w, 0.0, 0.0),
+        Point3::new(w, d, 0.0),
+        v2,
+        v4,
+    )?;
+    let e6 = line_edge(&mut b, Point3::new(w, 0.0, h), Point3::new(w, d, h), v3, v5)?;
+    let e7 = line_edge(
+        &mut b,
+        Point3::new(0.0, d, h),
+        Point3::new(0.0, d, 0.0),
+        v7,
+        v6,
+    )?;
+    let e8 = line_edge(
+        &mut b,
+        Point3::new(w, d, 0.0),
+        Point3::new(0.0, d, 0.0),
+        v4,
+        v6,
+    )?;
+    let e9 = line_edge(&mut b, Point3::new(w, d, h), Point3::new(0.0, d, h), v5, v7)?;
+    let e10 = line_edge(
+        &mut b,
+        Point3::new(0.0, d, 0.0),
+        Point3::new(0.0, 0.0, 0.0),
+        v6,
+        v0,
+    )?;
+    let e11 = line_edge(
+        &mut b,
+        Point3::new(0.0, d, h),
+        Point3::new(0.0, 0.0, h),
+        v7,
+        v1,
+    )?;
+    let f0 = prism_face(
+        &mut b,
+        Point3::new(0.0, 0.0, 0.0),
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.0, 0.0, 1.0),
+        true,
+        vec![
+            used(e2, Sense::Forward),
+            used(e1, Sense::Reversed),
+            used(e3, Sense::Reversed),
+            used(e0, Sense::Forward),
+        ],
+    )?;
+    let f1 = prism_face(
+        &mut b,
+        Point3::new(w, 0.0, 0.0),
+        Vector3::new(0.0, 0.0, 1.0),
+        Vector3::new(0.0, 1.0, 0.0),
+        false,
+        vec![
+            used(e5, Sense::Forward),
+            used(e4, Sense::Reversed),
+            used(e6, Sense::Reversed),
+            used(e1, Sense::Forward),
+        ],
+    )?;
+    let f2 = prism_face(
+        &mut b,
+        Point3::new(w, d, 0.0),
+        Vector3::new(0.0, 0.0, -1.0),
+        Vector3::new(-1.0, 0.0, 0.0),
+        true,
+        vec![
+            used(e8, Sense::Forward),
+            used(e7, Sense::Reversed),
+            used(e9, Sense::Reversed),
+            used(e4, Sense::Forward),
+        ],
+    )?;
+    let f3 = prism_face(
+        &mut b,
+        Point3::new(0.0, d, 0.0),
+        Vector3::new(0.0, -1.0, 0.0),
+        Vector3::new(0.0, 0.0, -1.0),
+        false,
+        vec![
+            used(e10, Sense::Forward),
+            used(e0, Sense::Reversed),
+            used(e11, Sense::Reversed),
+            used(e7, Sense::Forward),
+        ],
+    )?;
+    let f4 = prism_face(
+        &mut b,
+        Point3::new(w * 0.5, d * 0.5, 0.0),
+        Vector3::new(0.0, 1.0, 0.0),
+        Vector3::new(1.0, 0.0, 0.0),
+        true,
+        vec![
+            used(e10, Sense::Reversed),
+            used(e8, Sense::Reversed),
+            used(e5, Sense::Reversed),
+            used(e2, Sense::Reversed),
+        ],
+    )?;
+    let f5 = prism_face(
+        &mut b,
+        Point3::new(w * 0.5, d * 0.5, h),
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.0, 1.0, 0.0),
+        true,
+        vec![
+            used(e3, Sense::Forward),
+            used(e6, Sense::Forward),
+            used(e9, Sense::Forward),
+            used(e11, Sense::Forward),
+        ],
+    )?;
+    finish_solid(b, &[f0, f1, f2, f3, f4, f5])
+}
+
+/// One planar face with an explicit surface frame and same-sense fact.
+fn prism_face(
+    b: &mut BodyBuilder,
+    origin: Point3<f64>,
+    u: Vector3<f64>,
+    v: Vector3<f64>,
+    sense: bool,
+    uses: Vec<EdgeUse>,
+) -> Result<FaceId, BuildError> {
+    let plane = Plane::try_new(origin, u, v).map_err(|_| BuildError::InvalidPrimitive {
+        reason: "degenerate plane frame",
+    })?;
+    b.add_face(Surface::Plane(plane), sense, vec![Loop { uses }], &TOL)
+}
+
 /// Builds the revolution solid of `radius` and `height` about the z axis
 /// (cylinder when both radii are `radius`; the reference's one-axis
 /// assembly: lateral wall, two planar caps, the seam meridian, 2
@@ -467,6 +655,26 @@ mod tests {
     }
 
     #[test]
+    fn prism_registers_the_reference_subshape_counts() {
+        let prism = prism_solid(1.0, 1.0, 1.0).unwrap();
+        let topo = prism.topo();
+        assert_eq!(topo.len_vertices(), 8);
+        assert_eq!(topo.len_edges(), 12);
+        assert_eq!(topo.len_faces(), 6);
+        assert_eq!(topo.len_shells(), 1);
+        assert_eq!(topo.len_solids(), 1);
+        // Face order is y-min, x-max, y-max, x-min, z-min, z-max: face 1
+        // lies on x = 1 and the first face's frame is the reference
+        // convention mapped through the shared plane-frame table.
+        let f1 = prism.face(ocad_topo::FaceId(1)).unwrap();
+        let Surface::Plane(p1) = &f1.surface else {
+            panic!("prism face 1 should be planar");
+        };
+        let o = p1.origin();
+        assert_eq!((o.x, o.y, o.z), (1.0, 0.0, 0.0));
+    }
+
+    #[test]
     fn revolved_solids_register_the_reference_subshape_counts() {
         let cyl = cylinder_solid(1.0, 2.0).unwrap();
         assert_eq!(cyl.topo().len_vertices(), 2);
@@ -493,6 +701,8 @@ mod tests {
         assert!(cone_solid(1.0, 1.0, 2.0).is_err());
         assert!(cone_solid(1.0, 0.0, 2.0).is_err());
         assert!(sphere_solid(0.0).is_err());
+        assert!(prism_solid(0.0, 1.0, 1.0).is_err());
+        assert!(prism_solid(1.0, 1.0, -1.0).is_err());
     }
 
     #[test]

@@ -7637,3 +7637,110 @@ ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
 偏差/容差 0.851); ocad-topoalgo **81 lib** (pcurves 14 + process_de 6
 + projection 10 + 其它 51); clippy 全绿; `cargo xtask ci` 全绿
 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
+
+
+### 27.26 样条转换平面 FF、棱柱夹具与 77/77 全相位收口 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 只读)**:
+
+- 模式驱动语义来自参考的上游驱动与 rcad-pro 历史: `has_nurbs1` 在几何变换
+  之后转换 shape1、`has_nurbs2` 转换 shape2 (`BRepBuilderAPI_NurbsConvert`
+  整形体转换, 对应 rcad-pro `nurbs_convert_body`); 几何级 (`geo_level`)
+  只在形状带 origin/变换或有 nurbs 标志时构造带 origin/变换的两体, 标志级
+  (`flag_level`) 用不带 origin 的构造再对 s2 施加 position 变换后转换. 本片
+  按此重建 48 个 `spline` 案的夹具 (此前旧夹具漏 shape1 origin 并误加默认
+  平移), 使 Init 起与参考完全拓扑真.
+- 参考 FF 对平面 × 平面样条补片 (`IntPatch_Intersection` 的解析隐式面 ×
+  参数样条面路径, 探针/参考 P040/P041/P051/P054 对照):
+  - 非平行平面: 两平面交线按两面矩形参数域裁剪为 **1** 条截面线 (即使交线
+    落在边界上而解析平面-平面路径会剔除, 样条路径仍保留);
+  - 平行相异平面: 0 条;
+  - 重合平面: 取 **转换面** 的边界边线段, 逐条按另一面的参数矩形裁剪, 非空
+    段各出 1 条曲线 (P041 菱形×立方体仅一条边界落入另一面得 1; P051 同形
+    盒 4 边全在边界得 4; P054 薄旋转盒与单位盒重合面得 2); 解析平面-平面
+    路径的同侧边界剔除 quirk 不适用于此路径.
+- 样条/直线精确视图: 转换后的平面面片是双一次 2×2 有理 B 样条, 转换后的
+  直边是一次 2 极 B 样条, 均保留原曲面/曲线的弧长参数化:
+  - 参考曲线包络 `curve_extent_box`: 样条取欧氏极点凸包 (一次直线退化为
+    精确端点盒), 不再用采样半弦长导致边盒膨胀;
+  - `ocad-geom`: `BSplineCurve::line_view(range)` (次数 1、2 正权极点、弦长
+    与样条域跨度一致 -> 精确 `Line3`, 锚点 `a - unit*d0` 使 `point(t)` 与
+    样条全参数一致); `BSplineSurface::planar_view()` (u/v 次数 1、2×2 正权
+    极点、有限域、平行四边形残差 -> 精确 `Plane`, 原点 `p00 - x*u0 - y*v0`
+    保持 UV 参数化).
+  - `domain.rs`/`ef.rs`: 平面样条面经 `planar_view` 归约为 `Plane`, 一次样
+    条边经 `line_view` 归约为 `Line`, 复用既有解析域/EF 分支; `domain.rs`
+    的 `surface_to_uv`/`uv_to_surface_point` 增加样条平面/求值分支.
+  - `phases.rs`: `linear_of` 委托 `line_view`; `intersect_segments` 补
+    `(Line,Spline)`/`(Spline,Line)` 交叉臂 (一次样条走直线-直线, 二次有理
+    样条走既有 `intersect_spline_rational_line`) — 修复样条转换边 EE 为 0.
+- 棱柱拓扑 (OCCT `BRepPrimAPI_MakePrism` 对 z=0 单位正方形面沿 +z 拉伸,
+  探针 `temp/wp0.5-prism/scripts/prism_probe.cpp`):
+  - DS 块大小 34; 顶点偏移 `[5,6,8,9,15,16,22,23]`, 边偏移
+    `[4,7,10,11,14,17,18,21,24,25,28,29]`, 面偏移
+    `[2,12,19,26,30,32]` (与此前借用的 BOX 布局不同: 面 3 `19↔22`, 边 2
+    `10↔9`、边 6 `18↔19`, 导致旧期望表 P029 缺面 2/边 2,6 且 EF/EE 对错位);
+  - 拓扑序: 顶点按轮廓角点 `(0,0),(w,0),(w,d),(0,d)` 底/顶成对; 边按参考
+    发现序 (每角竖边 + 底/顶环边); 面序 `y-min, x-max, y-max, x-min, z-min,
+    z-max`;
+  - BOPDS 子形状 DFS 次序: 面 0 新边 0,1,2,3, 其中边 0 先登记底顶点
+    `(0,0,0)` 再顶顶点 `(0,0,1)` (棱柱竖边顶点登记为近端先、远端后, 与盒
+    的"参数远端先"相反); 面 1 新边 4 登记顶点 `(1,1,0),(1,1,1)`; 面 2 新边
+    7 登记 `(0,1,0),(0,1,1)`; 面 3/4/5 无新顶点.
+- rcad-pro 结构参考: 模式表/驱动布局 (`has_nurbs1/2`, 几何级与标志级构造)
+  以及 PaveFiller 相位组织; OCCT 为 FF 平面样条与棱柱拓扑/DS 偏移的权威
+  来源. 本片未引入新的外部库实现, 继续以 ocad 模型原创落地.
+
+**落地**:
+
+1. `ocad-geom/src/spline.rs`: `BSplineCurve::line_view`,
+   `BSplineSurface::planar_view`.
+2. `ocad-topoalgo/src/{domain,ef,phases,ledger}.rs`: 样条平面/直线规范化
+   与平面域/EF/EE 交叉臂; `curve_extent_box` 样条欧氏极点盒.
+3. `ocad-topoalgo/src/ff.rs`: `face_plane_view`; `clip_line_to_domain` /
+   `clip_segment_to_domain`; `coplanar_boundary_curves` (转换面边界限制);
+   `spline_planar_curves` (平行相异空/重合边界限制/横截单线段); `run_ff`
+   样条分支只对双平面视图走该路径, 容差 `max(tol1,tol2,5e-6)` 与
+   `max(tol_f1,tol_f2)`, 非平面样条面空 contact; `raw_face_domain` 把平面
+   样条面归约为解析平面域; `add_plane_curve_bounds`/`all_lines` 识别一次
+   样条直线.
+4. `ocad-build/src/prim.rs`: `prism_solid(w,d,h)` — 参考棱柱的顶点/边/面
+   注册序、拓扑发现序与场/边方向; 面平面框架沿用盒约定 (经既有
+   `box_plane_map` 映射后域坐标与参考平面一致, 避免平面-平面同侧边界
+   分类 quirk 偏差); 单测 +1 (计数/面序/非法参数).
+5. `xtask/src/gen_pf_tests.rs`: 新增 `PRISM` DS 布局; 生成器跳过驱动注入的
+   `_init_direct` 紧凑条目 (无顶点表, 避免遮蔽完整 Init 期望); 重新生成
+   `pf_stage_expect.rs` (含全部 Init 顶点表与 P029 完整 6 面/12 边).
+6. `pf_staged.rs`: 夹具按恢复的参考模式表重建 (精确 origin/变换/逐操作数
+   帧转换); 删除 `EF_WHITELIST`/`EF_COVERED`/`GEOMETRY_BLIND`/`spline`
+   分叉与 P029 仅总数特例, 单一 `COVERED` 含全部 15 相位 (Init 到
+   ProcessDe), 77 案全字段比较; pcurve 契约测试扩到全部 77 案
+   (2930/2930 面册对, 最差偏差/容差 0.851).
+
+**分歧/挂账**:
+
+- 样条 FF 只覆盖仿射矩形平面样条面片 (`planar_view` 可判定的双一次 2×2
+  补片); 非平面样条面 (圆柱/锥/球/一般样条转换面) 仍空 contact, 待后续
+  片实现真正的参数样条 FF 求解.
+- 重合平面样条路径固定取转换面的边界边; 两面都转换时取 f2 的边界 (参考
+  按隐式/参数面角色选参数面, 三相既有引擎路径更细); 两侧均解析时仍走原
+  解析平面-平面分支.
+- 棱柱竖边曲线参数方向取顶→底 (为使拆分表 DFS 行序与参考顶点表一致),
+  与参考边适配器的底→顶参数方向相反; 几何轨迹、交点与拓扑对选一致. 棱柱
+  面平面框架采用内核盒约定而非参考曲面自然框架, 由 `box_plane_map` 还原
+  参考域坐标; 该约定与面法向符号相关的下游 (pcurve 投影) 保持几何不变.
+- `planar_view` 要求控制点正权且角点构成平行四边形; 有理权重非 1 时仍按
+  控制点取平面 (转换后的平面面片权重为 1); 样条面非双一次或 2×2 之外返回
+  `None` (走空 contact 回退).
+- `curve_extent_box` 样条极点盒只对正权样条启用; 权重非正时退回原采样
+  盒; 与参考曲线包络的区间端误差由样条凸包性质保证.
+- 棱柱 DS 布局偏移由 `prism_probe.cpp` 实测硬编码在 `gen_pf_tests.rs`;
+  新增原始体类型需同法补布局与夹具.
+- pcurve 契约现覆盖样条转换案 (2930 对) 但投影仍只依赖 `planar_view`/
+  `line_view` 的平面/直线视图, 真正非平面样条面投影未覆盖.
+
+**验证**: `pf_staged` **77/77 全 15 相位零 DIFF** (含 48 个样条案与 P029
+棱柱全字段; pcurve 契约 2930/2930, 最差偏差/容差 0.851); ocad-topoalgo
+81 lib; ocad-build 19 lib (含新增 `prism_solid` 单测); clippy 全绿;
+`cargo xtask ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等
+36/36).

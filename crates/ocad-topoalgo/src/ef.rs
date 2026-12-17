@@ -47,6 +47,18 @@ pub fn edge_face_parts(
     surface: &Surface,
     domain: &Domain<'_>,
 ) -> Vec<EfPart> {
+    // A planar patch surface and a degree-one converted edge carry their
+    // analytic plane/line verbatim; dispatch through those arms.
+    let planar = match surface {
+        Surface::Spline(s) => s.planar_view().map(Surface::Plane),
+        _ => None,
+    };
+    let surface = planar.as_ref().unwrap_or(surface);
+    let straight = match curve {
+        Curve3::Spline(s) => s.line_view(range).map(Curve3::Line),
+        _ => None,
+    };
+    let curve = straight.as_ref().unwrap_or(curve);
     match (curve, surface) {
         (Curve3::Line(line), Surface::Plane(plane)) => line_plane(line, range, tol, plane, domain),
         (Curve3::Line(line), Surface::Cylinder(cyl)) => {
