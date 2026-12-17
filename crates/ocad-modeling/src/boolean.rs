@@ -1025,6 +1025,19 @@ impl Split {
         }
     }
 
+    /// Number of section pieces (the first `section_count()` pieces).
+    pub(crate) fn section_count(&self) -> usize {
+        self.sections.len()
+    }
+
+    /// Reached tolerance of one section piece.
+    pub(crate) fn section_tolerance(&self, piece: usize) -> f64 {
+        self.section_reached
+            .get(self.sections[piece].section)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
     /// Finds or inserts a vertex at `p` (linear scan; pools are small).
     fn vertex(&mut self, p: Point3<f64>, t: &Tolerances) -> usize {
         for (id, existing) in self.points.iter().enumerate() {

@@ -30,9 +30,6 @@ use crate::shrink::CONFUSION;
 struct Domain {
     surface: ocad_brep::Surface,
     kind: SurfaceKind,
-    /// Plane faces: the reference plane frame mapped from this plane's
-    /// own (u, v) axes, as the matrix rows for reference u and v.
-    plane_ref: Option<((f64, f64), (f64, f64))>,
     u0: f64,
     u1: f64,
     v0: f64,
@@ -42,14 +39,6 @@ struct Domain {
 
 impl Domain {
     fn uv_of_point(&self, p: Point3<f64>) -> Option<(f64, f64)> {
-        if let Some(((au, bu), (av, bv))) = self.plane_ref
-            && let ocad_brep::Surface::Plane(pl) = &self.surface
-        {
-            let d = p - pl.origin();
-            let a = d.dot(&pl.u_dir());
-            let b = d.dot(&pl.v_dir());
-            return Some((au * a + bu * b, av * a + bv * b));
-        }
         let (mut u, v) = surface_to_uv(&self.surface, p).ok()?;
         if !self.u_periodic
             && matches!(
@@ -77,6 +66,98 @@ impl Domain {
             }
         }
         Some((u, v))
+    }
+}
+
+/// Parametric view of a B-rep surface face for the marching tiers.
+struct FfPort<'a> {
+    surface: &'a ocad_brep::Surface,
+    win: ((f64, f64), (f64, f64)),
+    caller_window: bool,
+}
+
+impl<'a> FfPort<'a> {
+    fn new(surface: &'a ocad_brep::Surface, dom: &Domain) -> Self {
+        Self {
+            surface,
+            win: ((dom.u0, dom.u1), (dom.v0, dom.v1)),
+            caller_window: true,
+        }
+    }
+}
+
+impl ocad_geomalgo::ParamSurface for FfPort<'_> {
+    fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, ocad_geom::GeomError> {
+        self.surface
+            .point(u, v)
+            .map_err(|_| ocad_geom::GeomError::OutOfDomain)
+    }
+
+    fn derivatives(
+        &self,
+        u: f64,
+        v: f64,
+    ) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), ocad_geom::GeomError> {
+        self.surface
+            .derivatives(u, v)
+            .map_err(|_| ocad_geom::GeomError::OutOfDomain)
+    }
+
+    fn window(&self) -> ((f64, f64), (f64, f64)) {
+        self.win
+    }
+
+    fn anchor(&self) -> Point3<f64> {
+        let mid = |(lo, hi): (f64, f64)| {
+            if lo.is_finite() && hi.is_finite() {
+                0.5 * (lo + hi)
+            } else {
+                0.0
+            }
+        };
+        let u = mid(self.win.0);
+        let v = mid(self.win.1);
+        self.surface.point(u, v).unwrap_or(Point3::origin())
+    }
+
+    fn extent_hint(&self) -> f64 {
+        let anchor = self.anchor();
+        let ((u0, u1), (v0, v1)) = self.win;
+        let at = |t: f64, lo: f64, hi: f64| {
+            if lo.is_finite() && hi.is_finite() {
+                lo + (hi - lo) * t
+            } else {
+                0.0
+            }
+        };
+        let mut reach = 1.0f64;
+        for i in 0..=4 {
+            for j in 0..=4 {
+                if let Ok(p) = self
+                    .surface
+                    .point(at(i as f64 / 4.0, u0, u1), at(j as f64 / 4.0, v0, v1))
+                {
+                    reach = reach.max((p - anchor).norm());
+                }
+            }
+        }
+        reach
+    }
+
+    fn is_spline(&self) -> bool {
+        matches!(self.surface, ocad_brep::Surface::Spline(_))
+    }
+
+    fn has_caller_window(&self) -> bool {
+        self.caller_window
+    }
+
+    fn is_face_window(&self) -> bool {
+        true
+    }
+
+    fn mesh_counts(&self) -> Option<(usize, usize)> {
+        Some((15, 15))
     }
 }
 
@@ -176,20 +257,6 @@ fn add_plane_curve_bounds(
     true
 }
 
-/// The reference plane-frame map for a rectangular primitive face
-/// (`prim` box face ordinal); the rows express the reference plane axes
-/// in this kernel's plane axes.
-fn box_plane_map(ordinal: u32) -> ((f64, f64), (f64, f64)) {
-    match ordinal {
-        0 => ((1.0, 0.0), (0.0, -1.0)),
-        1 => ((0.0, 1.0), (-1.0, 0.0)),
-        2 => ((0.0, 1.0), (1.0, 0.0)),
-        3 => ((1.0, 0.0), (0.0, 1.0)),
-        4 => ((0.0, 1.0), (1.0, 0.0)),
-        _ => ((1.0, 0.0), (0.0, 1.0)),
-    }
-}
-
 /// The raw parameter domain of a face (before the reference solver's
 /// domain adjustments).
 fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
@@ -200,7 +267,9 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
     let canonical_surface = plane_view(&geo.surface)
         .map(ocad_brep::Surface::Plane)
         .unwrap_or_else(|| geo.surface.clone());
-    let _ = canonical_surface.analytic_primitive()?;
+    if !matches!(canonical_surface, ocad_brep::Surface::Spline(_)) {
+        let _ = canonical_surface.analytic_primitive()?;
+    }
     let kind = kind_of_brep(&canonical_surface);
     let loops = body.topo().face_loops(fid)?;
     let mut uses: Vec<&ocad_topo::EdgeUse> = loops.iter().flat_map(|l| l.uses.iter()).collect();
@@ -220,12 +289,8 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 f64::INFINITY,
                 f64::NEG_INFINITY,
             );
-            let mut all_lines = true;
             for u in &uses {
                 let eg = body.edge(u.edge).ok()?;
-                if line_view(&eg.curve).is_none() {
-                    all_lines = false;
-                }
                 if !add_plane_curve_bounds(&pl, &eg.curve, eg.range, &mut bb) {
                     return None;
                 }
@@ -233,37 +298,13 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
             if !bb.0.is_finite() {
                 return None;
             }
-            let ordinal = engine.table.row(face_row).source;
-            let plane_ref = all_lines.then(|| box_plane_map(ordinal));
-            // Express the rectangle in the reference plane frame.
-            let (mut u0, mut u1, mut v0, mut v1) = bb;
-            if let Some(((au, bu), (av, bv))) = plane_ref {
-                let corners = [(bb.0, bb.2), (bb.0, bb.3), (bb.1, bb.2), (bb.1, bb.3)];
-                let mut ru0 = f64::INFINITY;
-                let mut ru1 = f64::NEG_INFINITY;
-                let mut rv0 = f64::INFINITY;
-                let mut rv1 = f64::NEG_INFINITY;
-                for (a, b) in corners {
-                    let uu = au * a + bu * b;
-                    let vv = av * a + bv * b;
-                    ru0 = ru0.min(uu);
-                    ru1 = ru1.max(uu);
-                    rv0 = rv0.min(vv);
-                    rv1 = rv1.max(vv);
-                }
-                u0 = ru0;
-                u1 = ru1;
-                v0 = rv0;
-                v1 = rv1;
-            }
             Some(Domain {
                 surface: canonical_surface.clone(),
                 kind,
-                plane_ref,
-                u0,
-                u1,
-                v0,
-                v1,
+                u0: bb.0,
+                u1: bb.1,
+                v0: bb.2,
+                v1: bb.3,
                 u_periodic: false,
             })
         }
@@ -290,7 +331,6 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
             Some(Domain {
                 surface: geo.surface.clone(),
                 kind,
-                plane_ref: None,
                 u0: 0.0,
                 u1: TAU,
                 v0: vmin,
@@ -376,7 +416,6 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
             Some(Domain {
                 surface: geo.surface.clone(),
                 kind,
-                plane_ref: None,
                 u0,
                 u1,
                 v0,
@@ -1167,6 +1206,76 @@ fn coplanar_boundary_curves(
     curves
 }
 
+/// General non-planar spline pair: intersection via the parametric
+/// marching tier, clipped to the two face domains.
+fn spline_section_curves(
+    engine: &SplitEngine,
+    f1: RowId,
+    f2: RowId,
+    surface1: &ocad_brep::Surface,
+    surface2: &ocad_brep::Surface,
+    fuzzy: f64,
+) -> Vec<SectionCurve> {
+    let tol1 = engine.table.tolerance_of(f1);
+    let tol2 = engine.table.tolerance_of(f2);
+    let tol_f1 = tol1 + fuzzy * 0.5;
+    let tol_f2 = tol2 + fuzzy * 0.5;
+    let my_tol = tol_f1 + tol_f2;
+    let curve_tol = tol1.max(tol2);
+    let tang_tol = tol_f1.max(tol_f2);
+    let (Some(d1), Some(d2)) = (raw_face_domain(engine, f1), raw_face_domain(engine, f2)) else {
+        return Vec::new();
+    };
+    let port1 = FfPort::new(surface1, &d1);
+    let port2 = FfPort::new(surface2, &d2);
+    let tols = Tolerances {
+        linear: my_tol,
+        angular: 1.0e-12,
+    };
+    let primitive = |surface: &ocad_brep::Surface| {
+        surface
+            .analytic_primitive()
+            .or_else(|| plane_view(surface).map(AnalyticSurface::Plane))
+    };
+    let a1 = primitive(surface1);
+    let a2 = primitive(surface2);
+    let result = match (a1, a2) {
+        (Some(p1), Some(p2)) => ocad_geomalgo::intersect_analytic(&p1, &p2, &tols),
+        (Some(p1), None) => ocad_geomalgo::march_imp_param(&p1, &port2, &tols),
+        (None, Some(p2)) => ocad_geomalgo::march_imp_param(&p2, &port1, &tols),
+        (None, None) => ocad_geomalgo::march_param_pair(&port1, &port2, &tols),
+    };
+    let source_curves: Vec<ocad_geomalgo::SectionCurve> = match result {
+        Ok(ocad_geomalgo::SurfacePairResult::Curves(cs)) => cs,
+        Ok(ocad_geomalgo::SurfacePairResult::Mixed { curves, .. }) => curves,
+        Ok(ocad_geomalgo::SurfacePairResult::Tangent(cs)) => cs,
+        _ => Vec::new(),
+    };
+    let world = pair_world_box(engine, f1, f2);
+    let eps_uv = 1.0e-7f64.max(my_tol * 0.5);
+    let mut curves = Vec::new();
+    for sc in &source_curves {
+        let Some(fc) = ff_curve_of(sc) else {
+            continue;
+        };
+        let pieces = clip_curve(&fc, &d1, &d2, world, eps_uv, my_tol.max(1.0e-9), &[]);
+        let curve3 = fc.to_curve3();
+        for (a, b) in pieces {
+            if b - a <= 1.0e-12 {
+                continue;
+            }
+            curves.push(SectionCurve {
+                curve: curve3.clone(),
+                t_range: (a, b),
+                tolerance: curve_tol,
+                tang_tolerance: tang_tol,
+                segments: Vec::new(),
+            });
+        }
+    }
+    curves
+}
+
 /// Section curves of a plane pair with at least one planar spline patch:
 /// transverse planes give the clipped intersection segment, coincident
 /// planes give the converted face's boundary restrictions, and parallel
@@ -1299,7 +1408,11 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
         if matches!(surface1, ocad_brep::Surface::Spline(_))
             || matches!(surface2, ocad_brep::Surface::Spline(_))
         {
-            let curves = planar_spline_section_curves(engine, f1, f2, &surface1, &surface2, fuzzy);
+            let curves = if plane_view(&surface1).is_some() && plane_view(&surface2).is_some() {
+                planar_spline_section_curves(engine, f1, f2, &surface1, &surface2, fuzzy)
+            } else {
+                spline_section_curves(engine, f1, f2, &surface1, &surface2, fuzzy)
+            };
             record_ff_curves(engine, f1, f2, &mut contact, curves);
             engine.table.contacts_ff_mut().push(contact);
             continue;

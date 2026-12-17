@@ -666,12 +666,62 @@ impl Registry {
                     bind: Some(Bind::Arg),
                     handler: topology::prism,
                 },
+                Command {
+                    name: "vertex",
+                    bind: Some(Bind::Arg),
+                    handler: topology::vertex,
+                },
+                Command {
+                    name: "edge",
+                    bind: Some(Bind::Arg),
+                    handler: topology::edge,
+                },
+                Command {
+                    name: "polyline",
+                    bind: Some(Bind::Arg),
+                    handler: topology::polyline,
+                },
+                Command {
+                    name: "compound",
+                    bind: None,
+                    handler: topology::compound,
+                },
+                Command {
+                    name: "shape",
+                    bind: None,
+                    handler: topology::shape,
+                },
+                Command {
+                    name: "bopaddpcs",
+                    bind: Some(Bind::Arg),
+                    handler: topology::bopaddpcs,
+                },
+                Command {
+                    name: "btolx",
+                    bind: Some(Bind::Arg),
+                    handler: topology::tolerance_noop,
+                },
+                Command {
+                    name: "fsameparameter",
+                    bind: None,
+                    handler: topology::tolerance_noop,
+                },
+                Command {
+                    name: "updatetolerance",
+                    bind: None,
+                    handler: topology::tolerance_noop,
+                },
                 // The section operation (the reference's BOP command
                 // library): the intersection curves as an edge body.
                 Command {
                     name: "bsection",
                     bind: Some(Bind::Arg),
                     handler: booleans::bsection,
+                },
+                Command {
+                    name: "bopsection",
+                    bind: Some(Bind::Arg),
+                    handler: booleans::bopsection,
                 },
                 // The transform mirror (the reference's transform command
                 // family, improper half).

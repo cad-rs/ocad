@@ -193,9 +193,71 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
             Ok((u, v))
         }
         Surface::Spline(s) => {
-            let pl = s.planar_view().ok_or(DomainError::Unsupported)?;
-            let d = p - pl.origin();
-            Ok((d.dot(&pl.u_dir()), d.dot(&pl.v_dir())))
+            if let Some(pl) = s.planar_view() {
+                let d = p - pl.origin();
+                return Ok((d.dot(&pl.u_dir()), d.dot(&pl.v_dir())));
+            }
+            let ((u0, u1), (v0, v1)) = s.domain();
+            if !(u0.is_finite()
+                && u1.is_finite()
+                && v0.is_finite()
+                && v1.is_finite()
+                && u1 > u0
+                && v1 > v0)
+            {
+                return Err(DomainError::Unsupported);
+            }
+            let grid = 8usize;
+            let mut best = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+            let mut best_dist = f64::INFINITY;
+            for i in 0..=grid {
+                let u = u0 + (u1 - u0) * (i as f64) / (grid as f64);
+                for j in 0..=grid {
+                    let v = v0 + (v1 - v0) * (j as f64) / (grid as f64);
+                    let Ok(q) = s.point(u, v) else {
+                        continue;
+                    };
+                    let dist = (q - p).norm_squared();
+                    if dist < best_dist {
+                        best_dist = dist;
+                        best = (u, v);
+                    }
+                }
+            }
+            if !best_dist.is_finite() {
+                return Err(DomainError::Unsupported);
+            }
+            let mut u = best.0;
+            let mut v = best.1;
+            for _ in 0..32 {
+                let Ok(q) = s.point(u, v) else {
+                    break;
+                };
+                let r = p - q;
+                if r.norm() <= 1.0e-12 * (1.0 + p.coords.norm()) {
+                    break;
+                }
+                let (Ok(du), Ok(dv)) = (s.u_derivative(u, v), s.v_derivative(u, v)) else {
+                    break;
+                };
+                let g00 = du.dot(&du);
+                let g01 = du.dot(&dv);
+                let g11 = dv.dot(&dv);
+                let rhs0 = du.dot(&r);
+                let rhs1 = dv.dot(&r);
+                let det = g00 * g11 - g01 * g01;
+                if det.abs() <= 1.0e-30 {
+                    break;
+                }
+                let step_u = (g11 * rhs0 - g01 * rhs1) / det;
+                let step_v = (g00 * rhs1 - g01 * rhs0) / det;
+                u = (u - step_u).clamp(u0, u1);
+                v = (v - step_v).clamp(v0, v1);
+                if step_u.abs() + step_v.abs() <= 1.0e-14 {
+                    break;
+                }
+            }
+            Ok((u, v))
         }
         _ => Err(DomainError::Unsupported),
     }

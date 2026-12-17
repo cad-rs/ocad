@@ -816,6 +816,23 @@ impl SplitTable {
                 &mut seen_f,
             )?;
         }
+        // Faces outside any shell (face-only sheet bodies from `explode`).
+        for (fi, seen) in seen_f.iter_mut().enumerate() {
+            if *seen {
+                continue;
+            }
+            *seen = true;
+            self.register_face(
+                operand,
+                body,
+                fi,
+                &face_bounds,
+                &vertex_bounds,
+                &edge_bounds,
+                &mut seen_v,
+                &mut seen_e,
+            )?;
+        }
         Ok(())
     }
 
@@ -847,96 +864,16 @@ impl SplitTable {
                 continue;
             }
             seen_f[fi] = true;
-            let geo = body.face(FaceId(fi as u32))?;
-            let face_row = self.push_row(
-                RowKind::Face,
+            self.register_face(
                 operand,
-                fi as u32,
-                face_bounds[fi],
-                geo.tolerance,
-            );
-            self.lookup[operand as usize].face[fi] = face_row;
-            // The wire walk: each use's edge, then the edge's vertices.
-            // The uses visit in ascending edge ordinal — the reference's
-            // per-face new-edge registration order (its primitive wires
-            // list their edges canonically; the stored loop here is a
-            // connected traversal whose listing may rotate the cycle, so
-            // the walk order comes from the ordinals instead). The face's
-            // flattening dedupes the shared sub-shapes into the
-            // deterministic row-id order (the bucketed map of §27.2).
-            let mut flat: std::collections::BTreeSet<RowId> = std::collections::BTreeSet::new();
-            let loops = topo
-                .face_loops(FaceId(fi as u32))
-                .ok_or(LedgerError::Missing)?;
-            let mut ordered_uses: Vec<&ocad_topo::EdgeUse> =
-                loops.iter().flat_map(|uses| uses.uses.iter()).collect();
-            ordered_uses.sort_by_key(|use_| use_.edge.0);
-            for use_ in ordered_uses {
-                let ei = use_.edge.0 as usize;
-                let erow = if seen_e[ei] {
-                    self.lookup[operand as usize].edge[ei]
-                } else {
-                    seen_e[ei] = true;
-                    let geo_e = body.edge(use_.edge)?;
-                    let erow = self.push_row(
-                        RowKind::Edge,
-                        operand,
-                        ei as u32,
-                        edge_bounds[ei],
-                        geo_e.tolerance,
-                    );
-                    self.lookup[operand as usize].edge[ei] = erow;
-                    self.rows[erow.0 as usize].curve = Some(geo_e.curve.clone());
-                    self.rows[erow.0 as usize].edge_range = Some(geo_e.range);
-                    if geo_e.degenerated {
-                        self.rows[erow.0 as usize].flag = Some(erow);
-                    }
-                    let v0 = topo.edge_start(use_.edge).ok_or(LedgerError::Missing)?;
-                    let v1 = topo.edge_end(use_.edge).ok_or(LedgerError::Missing)?;
-                    // The children register in the reference's add
-                    // order: the far (parameter-max) endpoint first,
-                    // the near endpoint second. A closed edge
-                    // registers its single vertex once.
-                    let mut rows: Vec<RowId> = Vec::with_capacity(2);
-                    for vi in [v1, v0] {
-                        let vrow = if seen_v[vi.0 as usize] {
-                            self.lookup[operand as usize].vertex[vi.0 as usize]
-                        } else {
-                            seen_v[vi.0 as usize] = true;
-                            let vrow = self.push_row(
-                                RowKind::Vertex,
-                                operand,
-                                vi.0,
-                                vertex_bounds[vi.0 as usize],
-                                self.tolerance.vertex,
-                            );
-                            self.lookup[operand as usize].vertex[vi.0 as usize] = vrow;
-                            vrow
-                        };
-                        rows.push(vrow);
-                    }
-                    let mut edge_sub = vec![rows[1]];
-                    if v1 != v0 {
-                        edge_sub.push(rows[0]);
-                    }
-                    self.rows[erow.0 as usize].sub_rows = edge_sub;
-                    erow
-                };
-                flat.insert(erow);
-                flat.extend(self.rows[erow.0 as usize].sub_rows.iter().copied());
-            }
-            let sub_rows: Vec<RowId> = flat.into_iter().collect();
-            // The degenerate-edge marker rides the face row (the
-            // reference's prepareFaces rule); it lands after the face's
-            // edges exist.
-            for erow in sub_rows.iter() {
-                if self.rows[erow.0 as usize].kind == RowKind::Edge
-                    && self.rows[erow.0 as usize].flag.is_some()
-                {
-                    self.rows[erow.0 as usize].flag = Some(face_row);
-                }
-            }
-            self.rows[face_row.0 as usize].sub_rows = sub_rows;
+                body,
+                fi,
+                face_bounds,
+                vertex_bounds,
+                edge_bounds,
+                seen_v,
+                seen_e,
+            )?;
         }
         // The shell flattening over the registered rows: the face rows
         // plus each face's edge+vertex subs.
@@ -948,6 +885,99 @@ impl SplitTable {
         }
         self.rows[shell_row.0 as usize].sub_rows = shell_sub;
         Ok(())
+    }
+
+    /// Registers one face row and its wire's edge/vertex rows, flattening
+    /// the face's sub-shapes in deterministic row order.
+    #[allow(clippy::too_many_arguments)]
+    fn register_face(
+        &mut self,
+        operand: u8,
+        body: &Body,
+        fi: usize,
+        face_bounds: &[Bounds],
+        vertex_bounds: &[Bounds],
+        edge_bounds: &[Bounds],
+        seen_v: &mut [bool],
+        seen_e: &mut [bool],
+    ) -> Result<RowId, LedgerError> {
+        let topo = body.topo();
+        let geo = body.face(FaceId(fi as u32))?;
+        let face_row = self.push_row(
+            RowKind::Face,
+            operand,
+            fi as u32,
+            face_bounds[fi],
+            geo.tolerance,
+        );
+        self.lookup[operand as usize].face[fi] = face_row;
+        let mut flat: std::collections::BTreeSet<RowId> = std::collections::BTreeSet::new();
+        let loops = topo
+            .face_loops(FaceId(fi as u32))
+            .ok_or(LedgerError::Missing)?;
+        let mut ordered_uses: Vec<&ocad_topo::EdgeUse> =
+            loops.iter().flat_map(|uses| uses.uses.iter()).collect();
+        ordered_uses.sort_by_key(|use_| use_.edge.0);
+        for use_ in ordered_uses {
+            let ei = use_.edge.0 as usize;
+            let erow = if seen_e[ei] {
+                self.lookup[operand as usize].edge[ei]
+            } else {
+                seen_e[ei] = true;
+                let geo_e = body.edge(use_.edge)?;
+                let erow = self.push_row(
+                    RowKind::Edge,
+                    operand,
+                    ei as u32,
+                    edge_bounds[ei],
+                    geo_e.tolerance,
+                );
+                self.lookup[operand as usize].edge[ei] = erow;
+                self.rows[erow.0 as usize].curve = Some(geo_e.curve.clone());
+                self.rows[erow.0 as usize].edge_range = Some(geo_e.range);
+                if geo_e.degenerated {
+                    self.rows[erow.0 as usize].flag = Some(erow);
+                }
+                let v0 = topo.edge_start(use_.edge).ok_or(LedgerError::Missing)?;
+                let v1 = topo.edge_end(use_.edge).ok_or(LedgerError::Missing)?;
+                let mut rows: Vec<RowId> = Vec::with_capacity(2);
+                for vi in [v1, v0] {
+                    let vrow = if seen_v[vi.0 as usize] {
+                        self.lookup[operand as usize].vertex[vi.0 as usize]
+                    } else {
+                        seen_v[vi.0 as usize] = true;
+                        let vrow = self.push_row(
+                            RowKind::Vertex,
+                            operand,
+                            vi.0,
+                            vertex_bounds[vi.0 as usize],
+                            self.tolerance.vertex,
+                        );
+                        self.lookup[operand as usize].vertex[vi.0 as usize] = vrow;
+                        vrow
+                    };
+                    rows.push(vrow);
+                }
+                let mut edge_sub = vec![rows[1]];
+                if v1 != v0 {
+                    edge_sub.push(rows[0]);
+                }
+                self.rows[erow.0 as usize].sub_rows = edge_sub;
+                erow
+            };
+            flat.insert(erow);
+            flat.extend(self.rows[erow.0 as usize].sub_rows.iter().copied());
+        }
+        let sub_rows: Vec<RowId> = flat.into_iter().collect();
+        for erow in sub_rows.iter() {
+            if self.rows[erow.0 as usize].kind == RowKind::Edge
+                && self.rows[erow.0 as usize].flag.is_some()
+            {
+                self.rows[erow.0 as usize].flag = Some(face_row);
+            }
+        }
+        self.rows[face_row.0 as usize].sub_rows = sub_rows;
+        Ok(face_row)
     }
 
     fn push_row(

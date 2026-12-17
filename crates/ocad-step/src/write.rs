@@ -2841,15 +2841,13 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     fn pure_geometry_entities_dedup_and_geometry_survives() {
         let body = box_solid([0.0, 0.0, 0.0], 3.0, 2.0, 1.0).unwrap();
         let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
-        // A box carries the six axis directions, six face placements and
-        // six planes — one entity each, however many faces reference them.
+        // A box carries its plane-frame and line directions, six face
+        // placements and six planes — one entity each, however many faces
+        // reference them.
         for row in [
             "DIRECTION('',(1.0,0.,0.))",
-            "DIRECTION('',(-1.0,0.,0.))",
             "DIRECTION('',(0.,1.0,0.))",
-            "DIRECTION('',(0.,-1.0,0.))",
             "DIRECTION('',(0.,0.,1.0))",
-            "DIRECTION('',(0.,0.,-1.0))",
         ] {
             assert_eq!(text.matches(row).count(), 1, "{row}");
         }

@@ -1025,11 +1025,11 @@ impl BSplineCurve {
 }
 
 impl BSplineSurface {
-    /// The plane with the surface's own parameterization when this patch
-    /// is an affine rectangle: degree one in both directions, four
-    /// positive-weight corners forming a parallelogram with orthonormal
-    /// axes (the exact image of a planar face conversion). The returned
-    /// plane's `point(u, v)` equals the surface's over its domain.
+    /// The plane of an affine rectangular patch: degree one in both
+    /// directions, four equal-weight corners forming a parallelogram with
+    /// orthogonal axes. The returned frame is normalized; its
+    /// `point(u, v)` matches the surface exactly when the axes are unit
+    /// length (the exact image of a planar face conversion).
     pub fn planar_view(&self) -> Option<crate::Plane> {
         if self.degree_u != 1 || self.degree_v != 1 || self.n_u != 2 || self.n_v != 2 {
             return None;
@@ -1066,14 +1066,13 @@ impl BSplineSurface {
         if ((p11 - p10) - (p01 - p00)).norm() > 1.0e-9 * scale {
             return None;
         }
-        if (x_norm - 1.0).abs() > 1.0e-9
-            || (y_norm - 1.0).abs() > 1.0e-9
-            || x.dot(&y).abs() > 1.0e-9
-        {
+        if x_norm <= 1.0e-12 || y_norm <= 1.0e-12 || x.dot(&y).abs() > 1.0e-9 * x_norm * y_norm {
             return None;
         }
-        let origin = p00 - x * u0 - y * v0;
-        crate::Plane::try_new(origin, x, y).ok()
+        let x_dir = x / x_norm;
+        let y_dir = y / y_norm;
+        let origin = p00 - x_dir * u0 - y_dir * v0;
+        crate::Plane::try_new(origin, x_dir, y_dir).ok()
     }
 }
 
@@ -2448,6 +2447,25 @@ mod tests {
             let v = 1.0 + 3.0 * k as f64 / 4.0;
             assert!((view.point(u, v) - patch.point(u, v).unwrap()).norm() < 1.0e-12);
         }
+        let scaled = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![
+                Vector4::new(0.0, 0.0, 0.0, 1.0),
+                Vector4::new(2.0, 0.0, 0.0, 1.0),
+                Vector4::new(0.0, 3.0, 0.0, 1.0),
+                Vector4::new(2.0, 3.0, 0.0, 1.0),
+            ],
+        )
+        .unwrap();
+        let scaled_view = scaled
+            .planar_view()
+            .expect("orthogonal axes need not be unit");
+        assert!((scaled_view.normal() - Vector3::z()).norm() < 1.0e-12);
+        assert!((scaled_view.u_dir() - Vector3::x()).norm() < 1.0e-12);
+        assert!((scaled_view.v_dir() - Vector3::y()).norm() < 1.0e-12);
         let shear = BSplineSurface::try_new(
             1,
             1,

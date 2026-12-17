@@ -82,7 +82,8 @@ fn circle_edge(
 }
 
 /// One planar face with a right-handed frame, same-sense flag, and a
-/// single loop.
+/// single loop. The frame is expressed in the reference primitive plane
+/// orientation for this face ordinal.
 fn planar_face(
     b: &mut BodyBuilder,
     origin: Point3<f64>,
@@ -91,10 +92,27 @@ fn planar_face(
     sense: bool,
     uses: Vec<EdgeUse>,
 ) -> Result<FaceId, BuildError> {
-    let plane = Plane::try_new(origin, u, v).map_err(|_| BuildError::InvalidPrimitive {
+    let ordinal = b.peek().topo().len_faces();
+    let ((au, bu), (av, bv)) = match ordinal {
+        0 => ((1.0, 0.0), (0.0, -1.0)),
+        1 => ((0.0, 1.0), (-1.0, 0.0)),
+        2 => ((0.0, 1.0), (1.0, 0.0)),
+        3 => ((1.0, 0.0), (0.0, 1.0)),
+        4 => ((0.0, 1.0), (1.0, 0.0)),
+        _ => ((1.0, 0.0), (0.0, 1.0)),
+    };
+    let u_ref = u * au + v * bu;
+    let v_ref = u * av + v * bv;
+    let flipped = au * bv - bu * av < 0.0;
+    let plane = Plane::try_new(origin, u_ref, v_ref).map_err(|_| BuildError::InvalidPrimitive {
         reason: "degenerate plane frame",
     })?;
-    b.add_face(Surface::Plane(plane), sense, vec![Loop { uses }], &TOL)
+    b.add_face(
+        Surface::Plane(plane),
+        sense != flipped,
+        vec![Loop { uses }],
+        &TOL,
+    )
 }
 
 /// One use of `edge` in a face loop.

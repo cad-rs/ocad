@@ -8065,3 +8065,93 @@ pending; 冒烟最终体计数一致); `cargo test -p ocad-modeling --lib`:
 (77/77 全阶段); `cargo test -p ocad-topoalgo --test pf_staged` 2 passed;
 `cargo test -p ocad-draw --test pin_intss_tolerance` ok; `cargo xtask ci`
 绿; DRAW 网格结果见 `temp/draw-b-simple/v21`.
+
+## 86. DRAW 命令面补全、图元平面框架对齐与 bopsection/spline 接口 (2026-12-18)
+
+### 86.1 参考 (规则 6, 只读)
+
+- DRAW 命令面 (rcad-draw 同源实现, rocct `libs/rocct-draw/src/{topology,booleans}.rs`):
+  `vertex`/`edge`/`wire`/`polyline`/`compound`/`shape`/`add` 的构造与绑定语义,
+  `prism` 对 edge/wire 基的扫掠和平面侧壁/共享竖直边拓扑,
+  `bopsection` 消费 `bop` 保存的二元组并返回交线边体.
+- OCCT `TopoDS_Builder::Add` 兼容表、`BRepBuilderAPI_MakePolygon` 开放线框、
+  `BRepPrimAPI_MakePrism` 对平面多边形的平面侧壁与竖直边共享;
+  `BRep_Builder::Add` 的容器语义.
+- OCCT 曲面求交: 样条面参与的面-面交线走 parameter×implicit /
+  parameter×parameter marching (对应 `IntPatch`/`IntAna` 形态), 交线再按两面
+  UV 域裁剪; 本仓 `ocad-geomalgo` 已有 marching tier 与 `ParamSurface` trait.
+- 参考平面帧: 图元盒面/棱柱面在参考实现中为固定平面轴方向; 本仓图元
+  `planar_face` 此前用循环边方向建面再在 FF 以按面序号的 `box_plane_map`
+  置换还原, 该置换对恢复文件任意平面无效. 本次改为在 `ocad-build/prim.rs`
+  构造时直接生成参考平面帧 (同置换 + sense 翻转), FF 删除 `plane_ref` 逻辑,
+  恢复文件保留自身平面帧.
+- 平面拟合: `mkplane` 平面法向原先由 64 步幂迭代求协方差最小特征向量;
+  细长/各向异性轮廓下移位谱比接近 1, 迭代未收敛产生 ~1e-4 法向倾角,
+  导致棱柱面/交线错位 (E6 类布尔空结果). 改用对称 3x3 特征分解
+  (`nalgebra::Matrix3::symmetric_eigen`, 与 `ocad-healing` 现有识别同型).
+
+### 86.2 落地
+
+1. `crates/ocad-draw/src/registry.rs` / `topology.rs` / `booleans.rs`:
+   - 新注册并实现 `vertex`, `edge`, `polyline`, `compound`, `shape`,
+     `bopaddpcs`, `btolx`, `fsameparameter`, `updatetolerance`,
+     `bopsection`; `vertex` 支持坐标/点载体/边参数形式, `edge` 由两顶点建
+     共享顶点直线边, `polyline` 建开放折线体, `compound` 合并多体,
+     `shape` 建空体容器.
+   - `merge_bodies`: 扁平化合并保留顶点/边/面/环/pcurve/壳体/实体与容差;
+     `add` 支持 wire→face 原路径之外的容器添加 (反转 wire 通过
+     `reverse_loop` 正确反转遍历序与边方向).
+   - `prism`: 基体为 line-边时侧壁建 `Surface::Plane` (参考棱柱面表全平面),
+     竖直边每顶点共享一份 (顶点/边/面计数与参考棱柱一致); 反转基面循环
+     同时反转环序与边方向; 新增 wire/edge 基扫掠成面 (`prism_wire_base`).
+   - `mkplane`: `fit_plane` 改用 `symmetric_eigen`; 修复 E6/H4/H5 等
+     `vertex`+`mkplane`+`prism` 组合的布尔空结果.
+   - `bopsection result`: 读取 `bop` 二元组, 产出交线边体 (无面/壳/实体).
+2. `crates/ocad-modeling/src/builder.rs` / `boolean.rs`:
+   - 新增 `section_with_builder`: 运行 SplitEngine 生成 split sections (或
+     无 split 时退用 table section_curves), 按几何覆盖去重 (采样点最近点
+     距离 + 双向覆盖, 兼容不同参数化/整圆弧+分片); 追加同域面重叠区域边界
+     裁剪: 对 `same_domain_carrier` 的面配对, 逐边用 `point_in_domain` 采样
+     二分裁剪到对方面域, 双侧汇总去重后焊接成边体.
+   - `Split` 增 `section_count`/`section_tolerance` 读取接口.
+3. `crates/ocad-topoalgo/src/{ff,domain,ledger}.rs`:
+   - `surface_to_uv` 支持一般样条面: 8×8 采样初值 + Gauss-Newton 迭代
+     (2×2 正规方程) 求逆投影; 平面样条仍走 `planar_view` 直接解.
+   - `ff`: 删除 `box_plane_map`/`plane_ref`; `raw_face_domain` 允许非平面
+     Spline 走通用边采样域分支; 样条面配对先走原平面样条闭式, 否则走新增
+     `spline_section_curves` (FfPort 实现 `ParamSurface`, 平面样条归约为
+     解析平面, 解析面×样条走 `march_imp_param`, 样条×样条走
+     `march_param_pair`, 再按两面 UV 域裁剪成表 section 曲线).
+   - `ledger`: 独立 face-only 体 (如 `explode f` 结果) 也注册 Face 行及其
+     wire 边/顶点子树 (抽 `register_face` 复用); 修复 face-only 操作数在
+     FF 无配对/无交线的问题.
+4. `crates/ocad-geom/src/spline.rs`: `planar_view` 接受正交但非单位长度的
+   仿射矩形样条片 (返回单位化平面框架), 覆盖恢复文件中的缩放 Bezier 片面.
+5. 单测: draw +1 (`vertex_edge_polyline_prism_and_compound`, 覆盖命令/共享
+   竖直边/体积面积/edge 基扫掠/compound), booleans +1
+   (`bopsection_returns_common_boundary`); geom `planar_view` 测试补非单位
+   正交矩形片.
+
+### 86.3 分歧/挂账
+
+- `bopsection`: 48 案中 **25 pass / 10 fail / 13 data-skip** (原 0/0/48),
+  失败 10 案为交线长度偏差 (A2/A4/A8/A9/B2/B6/B7/C3/C5/D3), 残因主要是
+  解析面边的 ON/内部面块未纳入 / 切向与同域重叠边界的进一步细分;
+  `C2/C7/D7/E1/F1` 等样条/同域案已转绿.
+- `bcommon_simple` 80 pass/0 fail/3 command-skip (原 40/0/43);
+  `bcut_simple` 68/0/42; `bfuse_simple` 75/1/26, 唯一失败 L1 是
+  `maxtolerance` 输出列索引导致的容差规则文本判定 (槽位格式遗留), 非几何结果.
+- `prism_wire_base` 多边线框基目前每边生成独立面 (未按共享边缝合成单壳);
+  `compound`/`add` 为扁平体合并, 不保留 compound 类型标签; `shape` 空体
+  不带类型标签; `bopaddpcs`/`btolx`/`fsameparameter`/`updatetolerance`
+  为几何惰性占位 (pcurves 由建模侧按需合成).
+- 样条 marching 为数值求解, 依赖粗网格初值; C2 等样条-平面/样条-样条案
+  交线通过域裁剪与覆盖去重; 一般非平面样条的 pcurve 合成仍走现有路径.
+
+- ocad-step 写侧去重单测的平面方向期望按参考盒面帧调整为 +x/+y/+z 三方向 (旧内核盒面帧的负向轴不再产生); 几何回读断言不变.
+
+**验证**: `cargo test -p ocad-draw --lib` 146 passed;
+`cargo test -p ocad-topoalgo --test pf_staged` 2 passed (77/77 零 DIFF);
+`cargo test -p ocad-modeling --test builder_staged` 3 passed (77/77 全阶段);
+`cargo xtask ci` 绿; DRAW 网格: `bcommon_simple` 80/0/3,
+`bfuse_simple` 75/1/26, `bcut_simple` 68/0/42, `bopsection` 25/10/13.

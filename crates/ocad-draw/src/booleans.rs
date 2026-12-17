@@ -107,6 +107,25 @@ pub fn boptuc(session: &mut Session, args: &[String]) -> Result<String, String> 
     bopsmt(session, args, ocad_modeling::BoolOp::Cut, true)
 }
 
+/// `bopsection result`: the section curves of the operands stored by `bop`.
+pub fn bopsection(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Ok(" use bopsection r\n".to_string());
+    }
+    let Some((first, second)) = session.bop_pair.clone() else {
+        return Ok(" prepare PaveFiller first\n".to_string());
+    };
+    let Some(a) = session.shape(&first) else {
+        return Ok(" null shapes are not allowed \n".to_string());
+    };
+    let Some(b) = session.shape(&second) else {
+        return Ok(" null shapes are not allowed \n".to_string());
+    };
+    let result = ocad_modeling::section_with_builder(&a, &b, &t()).map_err(|e| format!("{e}"))?;
+    session.set_shape(&args[0], result);
+    Ok(String::new())
+}
+
 // ---------------------------------------------------------------------------
 // bsection
 // ---------------------------------------------------------------------------
@@ -233,6 +252,68 @@ mod tests {
         assert!((mass("f") - 1875.0).abs() < 1e-9, "{}", mass("f"));
         assert!((mass("k") - 875.0).abs() < 1e-9, "{}", mass("k"));
         assert!((mass("m") - 125.0).abs() < 1e-9, "{}", mass("m"));
+    }
+
+    #[test]
+    fn bopsection_returns_the_common_boundary() {
+        let mut s = Session::new();
+        box_cmd(
+            &mut s,
+            &[
+                "b".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "10".into(),
+                "10".into(),
+                "10".into(),
+            ],
+        )
+        .unwrap();
+        box_cmd(
+            &mut s,
+            &[
+                "c".into(),
+                "0".into(),
+                "0".into(),
+                "5".into(),
+                "10".into(),
+                "10".into(),
+                "10".into(),
+            ],
+        )
+        .unwrap();
+        bop(&mut s, &["b".into(), "c".into()]).unwrap();
+        bopsection(&mut s, &["sec".into()]).unwrap();
+        let body = s.shape("sec").unwrap();
+        assert_eq!(body.topo().len_faces(), 0);
+        assert!(body.topo().len_edges() >= 4);
+        let mut length = 0.0;
+        for k in 0..body.topo().len_edges() as u32 {
+            let geometry = body.edge(ocad_topo::EdgeId(k)).unwrap();
+            let (a, b) = geometry.range;
+            let n = 32usize;
+            let h = (b - a) / n as f64;
+            let mut sum = 0.0;
+            for i in 0..=n {
+                let t = a + h * i as f64;
+                let speed = geometry
+                    .curve
+                    .derivative(t)
+                    .map(|d| d.norm())
+                    .unwrap_or(0.0);
+                let w = if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                sum += w * speed;
+            }
+            length += sum * h / 3.0;
+        }
+        assert!(length > 0.0 && length.is_finite(), "{length}");
     }
 
     #[test]
