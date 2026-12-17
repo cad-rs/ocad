@@ -193,7 +193,27 @@ fn meridian_circle_image(
     let hand = sign(a_r * b_z - a_z * b_r);
     let phase = ocad_math::deterministic::atan2(a_z, a_r);
     let u0 = ocad_math::deterministic::atan2(radial.dot(&y), radial.dot(&x)).rem_euclid(TAU);
-    straight_image(Vector2::new(u0, phase), Vector2::new(0.0, hand), range)
+    let mut image = straight_image(Vector2::new(u0, phase), Vector2::new(0.0, hand), range)?;
+    if matches!(surface, Surface::Sphere(_)) {
+        let mid_param = 0.5 * (range.0 + range.1);
+        if let Ok(mid) = image.value(mid_param) {
+            let k = (mid.y / TAU).round();
+            if k != 0.0
+                && let Some(moved) = translate_curve2(&image, 0.0, -k * TAU)
+            {
+                image = moved;
+            }
+        }
+        let (_, _, v0, v1) = surface.uv_bounds();
+        for t in [range.0, mid_param, range.1] {
+            if let Ok(p) = image.value(t)
+                && (p.y < v0 - 1.0e-9 || p.y > v1 + 1.0e-9)
+            {
+                return None;
+            }
+        }
+    }
+    Some(image)
 }
 
 /// A line on a plane: the orthogonal projection of both the anchor and

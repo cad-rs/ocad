@@ -45,14 +45,24 @@ pub enum ClassifyError {
 /// offset; cylinder: radial distance minus radius; swept carriers: the
 /// projection foot's distance — the carrier minimum, unsigned).
 fn surface_distance(surface: &ocad_brep::Surface, p: Point3<f64>) -> Result<f64, ClassifyError> {
+    if let Some(plane) = crate::domain::plane_view(surface) {
+        return Ok((p - plane.origin()).dot(&plane.normal()));
+    }
     match surface {
-        ocad_brep::Surface::Plane(s) => Ok((p - s.origin()).dot(&s.normal())),
         ocad_brep::Surface::Cylinder(s) => {
             let d = p - s.origin();
             let along = d.dot(&s.axis());
             let radial = (d - along * s.axis()).norm();
             Ok(radial - s.radius())
         }
+        ocad_brep::Surface::Cone(s) => {
+            let d = p - s.apex();
+            let v = d.dot(&s.axis());
+            let radial = (d - v * s.axis()).norm();
+            let angle = s.semi_angle().abs();
+            Ok(radial * angle.cos() - v.abs() * angle.sin())
+        }
+        ocad_brep::Surface::Sphere(s) => Ok((p - s.center()).norm() - s.radius()),
         ocad_brep::Surface::Extrusion(_) | ocad_brep::Surface::Revolution(_) => {
             swept_surface_distance(surface, p).map_err(domain_map)
         }
@@ -82,24 +92,96 @@ fn ray_face_crossings(
             Err(DomainError::Missing) => Err(ClassifyError::Missing),
         }
     };
+    if let Some(s) = crate::domain::plane_view(&geometry.surface) {
+        let denom = direction.dot(&s.normal());
+        if denom.abs() <= t.angular {
+            // Parallel ray: no crossing (the query point is not on the
+            // plane — boundary proximity was decided earlier).
+            return Ok(Ok(0));
+        }
+        let s_star = (s.origin() - origin).dot(&s.normal()) / denom;
+        if s_star <= t.linear {
+            return Ok(Ok(0));
+        }
+        let q = origin + s_star * direction;
+        return match domain_of(q)? {
+            Ok(DomainSide::Inside) => Ok(Ok(1)),
+            Ok(DomainSide::Outside) => Ok(Ok(0)),
+            Ok(DomainSide::OnBoundary) | Err(()) => Ok(Err(())),
+        };
+    }
     match &geometry.surface {
-        ocad_brep::Surface::Plane(s) => {
-            let denom = direction.dot(&s.normal());
-            if denom.abs() <= t.angular {
-                // Parallel ray: no crossing (the query point is not on the
-                // plane — boundary proximity was decided earlier).
+        ocad_brep::Surface::Cone(s) => {
+            let axis = s.axis();
+            let w = origin - s.apex();
+            let va = w.dot(&axis);
+            let da = direction.dot(&axis);
+            let wp = w - va * axis;
+            let dp = direction - da * axis;
+            let tan = s.semi_angle().tan();
+            let tt = tan * tan;
+            let a = dp.norm_squared() - tt * da * da;
+            let b = 2.0 * (wp.dot(&dp) - tt * va * da);
+            let c = wp.norm_squared() - tt * va * va;
+            let mut roots: Vec<f64> = Vec::new();
+            if a.abs() <= 1.0e-14 {
+                if b.abs() > 1.0e-14 {
+                    roots.push(-c / b);
+                }
+            } else {
+                let disc = b * b - 4.0 * a * c;
+                let scale = (b * b + (4.0 * a * c).abs()).max(1.0);
+                if disc < -1.0e-12 * scale {
+                    return Ok(Ok(0));
+                }
+                if disc.abs() <= 1.0e-12 * scale {
+                    return Ok(Err(()));
+                }
+                let root = disc.sqrt();
+                roots.push((-b - root) / (2.0 * a));
+                roots.push((-b + root) / (2.0 * a));
+            }
+            let mut count = 0usize;
+            for s_star in roots {
+                if s_star <= t.linear {
+                    continue;
+                }
+                let q = origin + s_star * direction;
+                match domain_of(q)? {
+                    Ok(DomainSide::Inside) => count += 1,
+                    Ok(DomainSide::Outside) => {}
+                    Ok(DomainSide::OnBoundary) | Err(()) => return Ok(Err(())),
+                }
+            }
+            Ok(Ok(count))
+        }
+        ocad_brep::Surface::Sphere(s) => {
+            let w = origin - s.center();
+            let a = direction.norm_squared();
+            let b = 2.0 * w.dot(&direction);
+            let c = w.norm_squared() - s.radius() * s.radius();
+            let disc = b * b - 4.0 * a * c;
+            let scale = (b * b + (4.0 * a * c).abs()).max(1.0);
+            if disc < -1.0e-12 * scale {
                 return Ok(Ok(0));
             }
-            let s_star = (s.origin() - origin).dot(&s.normal()) / denom;
-            if s_star <= t.linear {
-                return Ok(Ok(0));
+            if disc.abs() <= 1.0e-12 * scale {
+                return Ok(Err(()));
             }
-            let q = origin + s_star * direction;
-            match domain_of(q)? {
-                Ok(DomainSide::Inside) => Ok(Ok(1)),
-                Ok(DomainSide::Outside) => Ok(Ok(0)),
-                Ok(DomainSide::OnBoundary) | Err(()) => Ok(Err(())),
+            let root = disc.sqrt();
+            let mut count = 0usize;
+            for s_star in [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)] {
+                if s_star <= t.linear {
+                    continue;
+                }
+                let q = origin + s_star * direction;
+                match domain_of(q)? {
+                    Ok(DomainSide::Inside) => count += 1,
+                    Ok(DomainSide::Outside) => {}
+                    Ok(DomainSide::OnBoundary) | Err(()) => return Ok(Err(())),
+                }
             }
+            Ok(Ok(count))
         }
         ocad_brep::Surface::Cylinder(s) => {
             // |(origin + s*dir - anchor) - ((...).axis)| = R: quadratic in s.

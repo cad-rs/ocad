@@ -40,14 +40,17 @@ const OPS: [(&str, BoolOp); 3] = [
     ("COMMON", BoolOp::Common),
 ];
 
-/// Result topology assertions cover the empty-result prefix; the solid-image
-/// and final-body stages are pending builder reconstruction.
+/// Result topology assertions cover the empty-result prefix through the
+/// general-fuse split solids; the final boolean BuildShape stages are pending.
 const RESULT_COVERED_STAGES: &[&str] = &[
     "after_FillImagesVertices",
     "after_FillImagesEdges",
     "after_BuildResultWire",
     "after_FillImagesFaces",
     "after_BuildResultShell",
+    "after_FillImagesSolids",
+    "after_BuildResultCompSolid",
+    "after_FillImagesCompounds",
 ];
 
 /// The transform entries of a pattern shape.

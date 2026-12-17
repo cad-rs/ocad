@@ -7847,3 +7847,90 @@ ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
 **验证**: `cargo test -p ocad-modeling --test builder_staged`: 3 测试
 全绿 (77/77 案、2310 条冻结 DS 全等; 结果前五站 1155 条全等; s06..s10
 1155 条 pending 中 54 条已匹配); clippy 全绿; `cargo xtask ci` 全绿.
+
+### 27.28 布尔 Builder General Fuse 分割像重建 (s06–s08 收口) (2026-12-17, Builder 对齐二片)
+
+**参考 (规则 6, 只读)**:
+
+- rocct 代码库 (硬盘 checkout `48aec99`) 作为 Builder 机制主参照:
+  `libs/rocct-algo/src/bop/algo/builder.rs` 的 `fill_images_solids` /
+  `fill_in_3d_parts` / `build_draft_solid` / `classify_faces` /
+  `build_split_solids` / `fill_internal_shapes`;
+  `libs/rocct-algo/src/bop/algo/builder_solid.rs` 的
+  `BuilderSolid::perform_shapes_to_avoid` / `perform_loops` /
+  `orient_faces_on_shell` / `perform_areas`;
+  `libs/rocct-algo/src/bop/algo/shell_splitter.rs` 的
+  `make_connexity_blocks` / `make_shells` / `refine_shell`.
+- OCCT 对应语义 (只读参照, 不复制代码/标识符): `BOPAlgo_Builder_3` 的
+  FillIn3DParts/BuildDraftSolid/BuildSplitSolids/FillInternalShapes,
+  `BOPAlgo_BuilderSolid` 的壳分组与壳→实体区域分类, 以及
+  `BOPAlgo_ShellSplitter` 的连通块/支边拆壳. 关键规则: 每个源实体的
+  draft solid 由自身面像 + 其他操作数中落在其内的内部面(双朝向)组成;
+  分割实体按面集合去重 (same-domain); s06..s08 为与布尔操作无关的
+  General Fuse 像, s09/s10 才做操作选形.
+- 仓内参考: 旧五段布尔流水线的 pcurve 面排列/区域分类/同域面处理
+  (`crates/ocad-modeling/src/boolean.rs`), `ocad-topoalgo::classify`
+  的射线奇偶与解析面距离.
+
+**落地**:
+
+1. `ocad-topoalgo/src/classify.rs`: `surface_distance` 先归约平面/平面
+   样条 (`domain::plane_view`), 新增圆柱/圆锥/球面解析距离; 射线求交
+   新增平面样条、圆锥二次方程与球面二次方程 (判别式相对尺度容差,
+   切线退化为 Undecidable), 使 Builder 的内部面分类覆盖 Cylinder /
+   Cone / Sphere / 平面样条.
+2. `ocad-topoalgo/src/projection.rs`: 球面经线圆的直线 pcurve 像把
+   v 分支平移回球面 `uv_bounds` 窗口内, 越界返回 None 走拟合回退,
+   修复球面缝边 pcurve 的 v 分支偏移.
+3. `ocad-modeling/src/boolean.rs`:
+   - `SplitTable` → `Split` 转换 (`table_split::split_from_engine`):
+     顶点/边片/截面片/面 pcurve 映射, 含内部拆分边行的参数化映射
+     (`PiecePcurve::param_range`, 用端点顶点行匹配, 回退 3D 曲线最近点
+     参数映射; 修复旋转圆柱源边参数与内部边行曲线参数相差相位/平移).
+   - pcurve-backed 面排列: 周期缝分支节点, 过渡切线/曲率 tie-break,
+     缝副本对齐, 区域归一化与整周期窗口归位 (`floor` 加 1e-9 数值容差,
+     避免 -1e-16 噪声把整环平移一个周期而脱离截面片).
+   - 区域内部见证点: 将环面 uv 边界展成折线, 用水平扫描线取严格位于
+     环内/洞外的 uv 点 (`region_interior_uv`), 供内部面分类使用; 取代
+     贴边 1e-6 采样导致的边界误判.
+   - `all_regions` 暴露未分类的 General Fuse 区域集合与每个区域的内部
+     采样点.
+4. `ocad-modeling/src/builder.rs` (`build_general_fuse`):
+   - 顶点/边焊接: 按边片几何采样量化键焊接边, 处理闭合片的翻转方向;
+     退化边单独建退化边.
+   - 面像/同域焊接: 由区域 loop 生成面像, 按边集合跨操作数配对同域
+     面, 用共享边方向差判定朝向; 代表面只建一次.
+   - 内部面: 对每个侧(source solid)把另一操作数落在其内部的面对以
+     正反两朝向加入 occurrence, 用区域内部采样点 `classify_point` 判定.
+   - 壳/实体组装: 按边配对相反半边, 以内向向量点积贪心配对 (禁止同一
+     面自配), 邻接连通分量成壳, 面集合忽略朝向去重, 每壳建一实体.
+   - `build_with_history_stage_by_stage`: s01..s05 空结果, s06..s08
+     输出 General Fuse 结果拓扑计数.
+5. `crates/ocad-modeling/tests/builder_staged.rs`: `RESULT_COVERED_STAGES`
+   扩到 `after_FillImagesSolids` / `after_BuildResultCompSolid` /
+   `after_FillImagesCompounds`; 77 案 × 3 操作 × 3 站 = 693 条结果检查
+   与参考全等, s09/s10 462 条保持 pending; 删除临时探针测试/filter.
+
+**分歧/挂账**:
+
+- 壳组装当前用基于内向向量点积的贪心半边配对, 尚未完整移植参考
+  `BOPAlgo_BuilderSolid::PerformLoops` 的连通块/支边拆壳
+  (`split_block`/`refine_shell`); 77 案 s06..s08 计数全等, 但非流形
+  支边/复杂壳仍需后续以 shell_splitter 语义替换后做全量验证.
+- 内部面判定采用区域内部采样点直接 `classify_point`; 参考先走边-面
+  夹角法 (`IsInternalFace`), 再以面内点 ComputeState 回退. 当前覆盖
+  77 案, 切触/退化边角拓扑仍可能分歧.
+- 同域面焊接按焊接后的边集合分组 (跨操作数), 没有额外检查曲面参数域
+  相同; 目前由拆分表保证同域, 但边集相同而曲面不同的极端情形缺乏防护.
+- `Split` 转换的 pcurve 参数映射以拆分边行端点顶点匹配为主, 最近点参数
+  映射为回退; 非解析 pcurve 行若重参数化可能需要更一般映射.
+- `ocad-topoalgo::classify` 的圆锥距离用 `|v|` 对称化, 双锥/锥顶外的
+  精确有符号距离语义仍待与参考对账; 球/锥射线切线按 Undecidable 处理.
+- s09 `after_PrepareHistory` 与 s10 `after_PostTreat` 的最终布尔
+  `BuildShape`/`BuildRC` 结果尚未实现, 462 条检查 pending; 按阶段纪律
+  待 s06..s08 全绿后单独实现与门禁.
+
+**验证**: `cargo test -p ocad-modeling --test builder_staged`: 3 passed
+(77/77 案; 2310 条冻结 DS 全等; 693 条 s06..s08 结果检查全等; 462 条
+s09/s10 pending); `cargo test -p ocad-modeling --lib`: 25 passed;
+clipboard/clippy 与 `cargo xtask ci` 结果见提交说明.
