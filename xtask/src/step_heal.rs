@@ -15,6 +15,7 @@ use ocad_brep::Body;
 use ocad_healing::{HealResult, HealingOptions};
 use ocad_math::Tolerances;
 use ocad_step::{Driver, GeometryMapper, StepPart, StepWriteOptions};
+use rayon::prelude::*;
 
 use crate::corpus_common::{repo_root, take_value};
 
@@ -225,12 +226,14 @@ fn corpus_rows(rel: &str, healthy_text: &str) -> Vec<(CaseRow, String)> {
             return vec![skipped_row(rel, "no-brep", Some(format!("parse: {e}")))];
         }
     };
+    let inverted_text = inject_inverted_faces(healthy_text);
+    let gap_text = inject_vertex_gap(healthy_text, gap_delta);
+    let (inverted_case, gap_case) = rayon::join(
+        || heal_case(&format!("{rel}/inverted"), &inverted_text),
+        || heal_case(&format!("{rel}/gap"), &gap_text),
+    );
     let mut rows = Vec::new();
-    for (injection, text) in [
-        ("inverted", inject_inverted_faces(healthy_text)),
-        ("gap", inject_vertex_gap(healthy_text, gap_delta)),
-    ] {
-        let (mut row, healed_text) = heal_case(&format!("{rel}/{injection}"), &text);
+    for (injection, (mut row, healed_text)) in [("inverted", inverted_case), ("gap", gap_case)] {
         if row.error.is_none() && reference.is_finite() {
             // The gap vertex move legitimately shifts the volume a little;
             // orientation repair restores it exactly. The comparison is on
@@ -305,34 +308,53 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let batch_started = std::time::Instant::now();
     if corpus_batch {
         // Both injections over every catalogued corpus part: the heal
-        // chain against real geometry at scale.
+        // chain against real geometry at scale. Parts run in parallel and
+        // the collected rows are ordered back into catalog order, so the
+        // report stays deterministic.
         let source = crate::step_corpus::corpus_source(false, with_occt, occt_dir)?;
         let parts = crate::step_corpus::corpus_parts(&dir, &source)?;
-        for (case_index, part) in parts.iter().enumerate() {
-            if let Some(filter) = &filter {
-                if !part.rel.contains(filter.as_str()) {
-                    continue;
+        let keep_text = dump.is_some();
+        let mut results: Vec<(usize, Vec<CaseRow>, Vec<String>)> = parts
+            .par_iter()
+            .enumerate()
+            .filter(|(_, part)| {
+                filter
+                    .as_ref()
+                    .is_none_or(|filter| part.rel.contains(filter.as_str()))
+            })
+            .map(|(case_index, part)| {
+                let case_started = std::time::Instant::now();
+                let Ok(text) = fs::read_to_string(&part.path) else {
+                    return (case_index, Vec::new(), Vec::new());
+                };
+                let mut part_rows = Vec::new();
+                let mut part_texts = Vec::new();
+                for (row, healed_text) in corpus_rows(&format!("corpus/{}", part.rel), &text) {
+                    if keep_text {
+                        part_texts.push(healed_text);
+                    }
+                    part_rows.push(row);
                 }
-            }
-            let case_started = std::time::Instant::now();
-            let Ok(text) = fs::read_to_string(&part.path) else {
-                continue;
-            };
-            for (row, healed_text) in corpus_rows(&format!("corpus/{}", part.rel), &text) {
-                if let Some(dump) = &dump {
-                    fs::create_dir_all(dump).map_err(|e| format!("cannot create {dump:?}: {e}"))?;
+                eprintln!(
+                    "heal {}/{} {} {:.1}s",
+                    case_index + 1,
+                    parts.len(),
+                    part.rel,
+                    case_started.elapsed().as_secs_f64()
+                );
+                (case_index, part_rows, part_texts)
+            })
+            .collect();
+        results.sort_by_key(|(case_index, ..)| *case_index);
+        for (_, part_rows, part_texts) in results {
+            if let Some(dump) = &dump {
+                fs::create_dir_all(dump).map_err(|e| format!("cannot create {dump:?}: {e}"))?;
+                for (row, healed_text) in part_rows.iter().zip(part_texts) {
                     fs::write(dump.join(format!("{}.step", row.case)), &healed_text)
                         .map_err(|e| format!("dump: {e}"))?;
                 }
-                rows.push(row);
             }
-            eprintln!(
-                "heal {}/{} {} {:.1}s",
-                case_index + 1,
-                parts.len(),
-                part.rel,
-                case_started.elapsed().as_secs_f64()
-            );
+            rows.extend(part_rows);
         }
     } else {
         for (name, text) in cases() {
@@ -395,12 +417,11 @@ pub fn heal_case(case: &str, text: &str) -> (CaseRow, String) {
         Err(e) => return fail(row, format!("instantiate: {e}")),
     };
     row.volume_in = solid_volume(&bodies[0]);
-    let analysis = ocad_healing::analyze(&bodies[0], &options());
-    row.defects_in = analysis.defects.len();
     let healed: HealResult = match ocad_healing::heal(&bodies[0], &options()) {
         Ok(healed) => healed,
         Err(e) => return fail(row, format!("heal: {e}")),
     };
+    row.defects_in = healed.report.defects.len();
     row.actions = healed
         .report
         .actions
