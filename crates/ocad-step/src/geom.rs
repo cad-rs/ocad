@@ -893,6 +893,22 @@ impl GeometryMapper {
             self.map_spline_curve(id, &params, has("rational_b_spline_curve"))
         } else if has("b_spline_surface_with_knots") {
             self.map_spline_surface(id, &params, has("rational_b_spline_surface"))
+        } else if has("quasi_uniform_curve") || has("bezier_curve") {
+            self.map_implicit_spline_curve(
+                id,
+                &params,
+                has("rational_b_spline_curve"),
+                has("quasi_uniform_curve"),
+                has("bezier_curve"),
+            )
+        } else if has("quasi_uniform_surface") || has("bezier_surface") {
+            self.map_implicit_spline_surface(
+                id,
+                &params,
+                has("rational_b_spline_surface"),
+                has("quasi_uniform_surface"),
+                has("bezier_surface"),
+            )
         } else if has("trimmed_curve") && simple {
             self.map_trimmed_curve(id, &params)
         } else if is_unsupported_geometry(&groups) {
@@ -1457,6 +1473,21 @@ impl GeometryMapper {
         let points = list(params.get(points_at))?;
         let mults = mult_list(&params[mults_at])?;
         let knots = knot_list(&params[knots_at])?;
+        let weights = weights_at.and_then(|at| params.get(at));
+        self.build_spline_curve(id, degree, points, mults, knots, weights)
+    }
+
+    /// The shared B-spline curve builder: validates the knot vector against
+    /// the control count, applies weights, and records the mapped curve.
+    fn build_spline_curve(
+        &mut self,
+        id: u64,
+        degree: usize,
+        points: &[Param],
+        mults: Vec<i64>,
+        knots: Vec<f64>,
+        weights: Option<&Param>,
+    ) -> Result<(), Skip> {
         if degree == 0 {
             return Err(Skip::Bad("curve degree 0"));
         }
@@ -1482,10 +1513,10 @@ impl GeometryMapper {
                 }
             }
         }
-        let weighted: Vec<Vector4<f64>> = match weights_at {
+        let weighted: Vec<Vector4<f64>> = match weights {
             None => controls,
             Some(weights_at) => {
-                let weights = list(params.get(weights_at))?;
+                let weights = list(Some(weights_at))?;
                 if weights.len() != controls.len() {
                     return Err(Skip::Bad("curve weight count"));
                 }
@@ -1542,6 +1573,34 @@ impl GeometryMapper {
         let mults_v = mult_list(&params[mults_at.1])?;
         let knots_u = knot_list(&params[knots_at.0])?;
         let knots_v = knot_list(&params[knots_at.1])?;
+        let weight_rows = weights_at.and_then(|at| params.get(at));
+        self.build_spline_surface(
+            id,
+            degree_u,
+            degree_v,
+            rows,
+            mults_u,
+            mults_v,
+            knots_u,
+            knots_v,
+            weight_rows,
+        )
+    }
+
+    /// The shared B-spline surface builder (see `build_spline_curve`).
+    #[allow(clippy::too_many_arguments)]
+    fn build_spline_surface(
+        &mut self,
+        id: u64,
+        degree_u: usize,
+        degree_v: usize,
+        rows: &[Param],
+        mults_u: Vec<i64>,
+        mults_v: Vec<i64>,
+        knots_u: Vec<f64>,
+        knots_v: Vec<f64>,
+        weight_rows: Option<&Param>,
+    ) -> Result<(), Skip> {
         if degree_u == 0 || degree_v == 0 {
             return Err(Skip::Bad("surface degree 0"));
         }
@@ -1568,8 +1627,8 @@ impl GeometryMapper {
                 }
             }
         }
-        if let Some(weights_at) = weights_at {
-            let weight_rows = list(params.get(weights_at))?;
+        if let Some(weight_rows_param) = weight_rows {
+            let weight_rows = list(Some(weight_rows_param))?;
             if weight_rows.len() != n_u {
                 return Err(Skip::Bad("surface weight row count"));
             }
@@ -1598,6 +1657,118 @@ impl GeometryMapper {
         self.built
             .insert(id, Built::Surface(MappedSurface::Spline(surface)));
         Ok(())
+    }
+
+    /// `QUASI_UNIFORM_CURVE`, `UNIFORM_CURVE`, `BEZIER_CURVE` (+ optional
+    /// `RATIONAL_B_SPLINE_CURVE` complex group): B-spline subtypes whose
+    /// knots are implied by the degree and the control count, so the
+    /// multiplicities and knot values are synthesized here. Layouts are
+    /// normalized by dropping the `name` slots (simple instances lead with
+    /// one; complex instances may carry one at either end).
+    fn map_implicit_spline_curve(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        rational: bool,
+        quasi: bool,
+        bezier: bool,
+    ) -> Result<(), Skip> {
+        let params = strip_name_slots(params);
+        let expected = if rational { 6 } else { 5 };
+        if params.len() != expected {
+            return Err(Skip::Bad("curve parameter count"));
+        }
+        let degree = num(&params[0])? as usize;
+        let points = list(params.get(1))?;
+        let n = points.len();
+        let (mults, knots) = if bezier {
+            if n != degree + 1 {
+                return Err(Skip::Bad("bezier control count"));
+            }
+            (vec![degree as i64 + 1, degree as i64 + 1], vec![0.0, 1.0])
+        } else if quasi {
+            // n - degree + 1 knots one apart, degree + 1 at the two ends.
+            if n <= degree {
+                return Err(Skip::Bad("curve degree above control count"));
+            }
+            let nb_knots = n - degree + 1;
+            let mut mults = vec![1i64; nb_knots];
+            mults[0] = degree as i64 + 1;
+            mults[nb_knots - 1] = degree as i64 + 1;
+            let knots = (0..nb_knots).map(|k| k as f64).collect();
+            (mults, knots)
+        } else {
+            // n + degree + 1 knots one apart, multiplicity 1 each.
+            let nb_knots = n + degree + 1;
+            let mults = vec![1i64; nb_knots];
+            let knots = (0..nb_knots).map(|k| k as f64).collect();
+            (mults, knots)
+        };
+        let weights = if rational { Some(&params[5]) } else { None };
+        self.build_spline_curve(id, degree, points, mults, knots, weights)
+    }
+
+    /// `QUASI_UNIFORM_SURFACE`, `UNIFORM_SURFACE`, `BEZIER_SURFACE` (+ the
+    /// rational complex group): the curve rule per direction (see
+    /// `map_implicit_spline_curve`).
+    fn map_implicit_spline_surface(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        rational: bool,
+        quasi: bool,
+        bezier: bool,
+    ) -> Result<(), Skip> {
+        let params = strip_name_slots(params);
+        let expected = if rational { 8 } else { 7 };
+        if params.len() != expected {
+            return Err(Skip::Bad("surface parameter count"));
+        }
+        let degree_u = num(&params[0])? as usize;
+        let degree_v = num(&params[1])? as usize;
+        let rows = list(params.get(2))?;
+        let n_u = rows.len();
+        let n_v = match rows.first() {
+            Some(row) => list(Some(row))?.len(),
+            None => return Err(Skip::Bad("surface without control rows")),
+        };
+        let rule = |degree: usize, count: usize| -> Result<(Vec<i64>, Vec<f64>), Skip> {
+            if bezier {
+                if count != degree + 1 {
+                    return Err(Skip::Bad("bezier control count"));
+                }
+                Ok((vec![degree as i64 + 1, degree as i64 + 1], vec![0.0, 1.0]))
+            } else if quasi {
+                if count <= degree {
+                    return Err(Skip::Bad("surface degree above control count"));
+                }
+                let nb_knots = count - degree + 1;
+                let mut mults = vec![1i64; nb_knots];
+                mults[0] = degree as i64 + 1;
+                mults[nb_knots - 1] = degree as i64 + 1;
+                let knots = (0..nb_knots).map(|k| k as f64).collect();
+                Ok((mults, knots))
+            } else {
+                let nb_knots = count + degree + 1;
+                let mults = vec![1i64; nb_knots];
+                let knots = (0..nb_knots).map(|k| k as f64).collect();
+                Ok((mults, knots))
+            }
+        };
+        let (mults_u, knots_u) = rule(degree_u, n_u)?;
+        let (mults_v, knots_v) = rule(degree_v, n_v)?;
+        let weight_rows = if rational { Some(&params[7]) } else { None };
+        self.build_spline_surface(
+            id,
+            degree_u,
+            degree_v,
+            rows,
+            mults_u,
+            mults_v,
+            knots_u,
+            knots_v,
+            weight_rows,
+        )
     }
 
     fn point_of(&mut self, id: u64) -> Result<MappedPoint, Skip> {
@@ -2262,20 +2433,38 @@ fn minimize_2d_parameter(lo: f64, hi: f64, cost: impl Fn(f64) -> f64) -> Option<
 /// and trimmed curves.
 fn is_unsupported_geometry(groups: &[&str]) -> bool {
     let has = |name: &str| groups.contains(&name);
+    // Bare `b_spline_curve` / `b_spline_surface` stay unsupported: the
+    // abstract groups carry no knots of their own. `uniform_curve` /
+    // `uniform_surface` stay unsupported for now too: their implied
+    // multiplicity-1 ends are unclamped, and the clamp path below
+    // degenerates on unclamped inputs (its trimming over-counts), so
+    // mapping them would silently bend the geometry; they return with
+    // the clamp fix.
     has("b_spline_curve")
-        || has("uniform_curve")
-        || has("quasi_uniform_curve")
-        || has("bezier_curve")
         || has("b_spline_surface")
+        || has("uniform_curve")
         || has("uniform_surface")
-        || has("quasi_uniform_surface")
-        || has("bezier_surface")
         || has("composite_curve")
         || has("offset_curve_3d")
         || has("swept_surface")
         || has("curve_replica")
         || has("surface_replica")
         || has("degenerate_pcurve")
+}
+
+/// Drops the `name` slots a record may carry around the schema
+/// attributes: a leading string parameter and a trailing string parameter
+/// (complex instances concatenate every group verbatim, and writers
+/// disagree on where the inherited `name` lands).
+fn strip_name_slots(params: &[Param]) -> &[Param] {
+    let mut s = params;
+    if matches!(s.first(), Some(Param::Str(_))) {
+        s = &s[1..];
+    }
+    if matches!(s.last(), Some(Param::Str(_))) {
+        s = &s[..s.len() - 1];
+    }
+    s
 }
 
 pub(crate) fn list(p: Option<&Param>) -> Result<&[Param], ParamAccess> {
@@ -4187,5 +4376,84 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         // parameter alignment of trimmed line pcurves over unit-range
         // segments stays a recorded gap.
         assert!((trim2.u1 - 0.5).abs() < 1e-12 && (trim2.u2 - 2.0).abs() < 1e-12);
+    }
+
+    /// A quadratic quasi-uniform curve with four control points is the
+    /// same B-spline as its explicit `B_SPLINE_CURVE_WITH_KNOTS` twin
+    /// (knots 0,1,2 with end multiplicity 3), with or without the name
+    /// slots a complex instance may carry.
+    #[test]
+    fn quasi_uniform_curve_matches_explicit_knots() {
+        let body = |record: &str| {
+            let text = format!(
+                "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#10=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#11=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#12=CARTESIAN_POINT('',(2.,1.,0.));\n\
+#13=CARTESIAN_POINT('',(3.,1.,0.));\n{record}\nENDSEC;\nEND-ISO-10303-21;\n"
+            );
+            let mut driver = Driver::new();
+            let mut mapper = GeometryMapper::new();
+            driver.feed(text.as_bytes(), &mut mapper).unwrap();
+            driver.finish(&mut mapper).unwrap();
+            let file = mapper.finalize().unwrap();
+            assert!(
+                file.unsupported.is_empty(),
+                "unsupported: {:?}",
+                file.unsupported
+            );
+            match file.model.curve(100).expect("curve mapped") {
+                MappedCurve::Spline(s) => s.clone(),
+                other => panic!("expected a spline, got {other:?}"),
+            }
+        };
+        let quasi =
+            body("#100=QUASI_UNIFORM_CURVE('cv',2,(#10,#11,#12,#13),.UNSPECIFIED.,.F.,.U.);");
+        let quasi_complex = body(
+            "#100=(BOUNDED_CURVE()B_SPLINE_CURVE('cv',2,(#10,#11,#12,#13),.UNSPECIFIED.,.F.,.U.)\
+CURVE()GEOMETRIC_REPRESENTATION_ITEM()QUASI_UNIFORM_CURVE()REPRESENTATION_ITEM(''));",
+        );
+        let explicit = body(
+            "#100=B_SPLINE_CURVE_WITH_KNOTS('cv',2,(#10,#11,#12,#13),.UNSPECIFIED.,.F.,.U.,\
+(3,1,3),(0.,1.,2.),.UNSPECIFIED.);",
+        );
+        for t in [0.0, 0.5, 1.0, 1.5, 2.0] {
+            let a = quasi.point(t).unwrap();
+            let b = quasi_complex.point(t).unwrap();
+            let c = explicit.point(t).unwrap();
+            assert!(
+                (a - b).norm() < 1e-12 && (a - c).norm() < 1e-12,
+                "mismatch at {t}"
+            );
+        }
+        let domain = quasi.domain();
+        assert!((domain.0 - 0.0).abs() < 1e-12 && (domain.1 - 2.0).abs() < 1e-12);
+    }
+
+    /// A plain `UNIFORM_CURVE` stays unsupported until the clamp path can
+    /// handle unclamped (multiplicity-1 end) knot vectors without
+    /// degenerating; mapping it now would silently bend the geometry.
+    #[test]
+    fn uniform_curve_stays_unsupported_for_now() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#10=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#11=CARTESIAN_POINT('',(1.,1.,0.));\n\
+#12=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#13=CARTESIAN_POINT('',(3.,1.,0.));\n\
+#100=(BOUNDED_CURVE()B_SPLINE_CURVE('cv',3,(#10,#11,#12,#13),.UNSPECIFIED.,.F.,.U.)\
+CURVE()GEOMETRIC_REPRESENTATION_ITEM()UNIFORM_CURVE()RATIONAL_B_SPLINE_CURVE(\
+(1.0,3.0,3.0,1.0))REPRESENTATION_ITEM(''));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let mut driver = Driver::new();
+        let mut mapper = GeometryMapper::new();
+        driver.feed(text.as_bytes(), &mut mapper).unwrap();
+        driver.finish(&mut mapper).unwrap();
+        let file = mapper.finalize().unwrap();
+        assert!(
+            file.unsupported.keys().any(|k| k.contains("uniform_curve")),
+            "uniform_curve must stay unsupported: {:?}",
+            file.unsupported
+        );
+        assert!(file.model.curve(100).is_none());
     }
 }
