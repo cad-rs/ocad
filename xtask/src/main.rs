@@ -30,6 +30,7 @@ mod bool_corpus;
 mod conformance;
 mod corpus_common;
 mod fixture_corpus;
+mod gen_builder_tests;
 mod gen_pf_tests;
 mod mesh_bin;
 mod mesh_corpus;
@@ -277,6 +278,10 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             gen_pf_tests::run(&rest)
         }
+        Some("gen-builder-tests") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            gen_builder_tests::run(&rest)
+        }
         Some("align-props") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             align_props::cmd_align_props(&rest)
@@ -331,7 +336,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|ssi-corpus|bool-corpus|step-corpus|step-heal|conformance|bench-corpus|bool-bench|fixture-corpus|mfcad-corpus|mesh-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
+                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|gen-builder-tests|ssi-corpus|bool-corpus|step-corpus|step-heal|conformance|bench-corpus|bool-bench|fixture-corpus|mfcad-corpus|mesh-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
             );
             return ExitCode::from(2);
         }

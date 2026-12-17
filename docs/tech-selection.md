@@ -7765,3 +7765,85 @@ ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
 81 lib; ocad-geom 80 lib (视图单测 +2); ocad-build 19 lib (含新增
 `prism_solid` 单测); clippy 全绿; `cargo xtask ci` 全绿
 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
+
+
+### 27.27 布尔 Builder 分阶段测试脚手架与 77 模式冻结 DS 门禁 (2026-12-17, Builder 对齐首片)
+
+**参考 (规则 6, 只读)**:
+
+- OCCT 8.0.2 `BOPAlgo_BOP::PerformInternal1` 的十阶段 Builder 管线:
+  `after_FillImagesVertices`, `after_FillImagesEdges`, `after_BuildResultWire`,
+  `after_FillImagesFaces`, `after_BuildResultShell`, `after_FillImagesSolids`,
+  `after_BuildResultCompSolid`, `after_FillImagesCompounds`,
+  `after_PrepareHistory`, `after_PostTreat`; 每阶段 `DUMP_STAGE` 同时落
+  `dump_ds_snapshot` (冻结的 PaveFiller DS 摘要) 与 `dump_builder_result`
+  (唯一 TShape 计数的结果 BRep V/E/F/Shell/Solid/Comp/CompSolid/total).
+  采集协议: 临时向本机 OCCT 8.0.2 源码 (`83f9abe947`) 的 `BOPAlgo_BOP.cxx`
+  插入十个 `DUMP_STAGE` 并引入 `pipeline_dump.h`, 只重编 TKBO Release; 驱动
+  按全 81 模式表的几何级/标志级构造、逐形状变换序列与逐操作数
+  nurbsconvert 语义跑 FUSE/CUT/COMMON; 采集后源码已还原并重编干净 TKBO.
+  结果: 跳过 4 个 `has_brep` 模式得 **77 模式 × 3 操作 × 10 阶段 = 2310
+  条**完整快照 (无 `_error`).
+- 与旧参考与 PaveFiller 对账: 旧 rcad-pro `db5f058d7:tests/
+  builder_stage_ref.json` 的 25 模式 750 条与本文件对应 750 条逐字段全等
+  (证明全 77 采集协议与旧采集一致); 新参考的冻结 DS 六字段 (nV/nE/nF/
+  nPB/nIC/interf.FF) 与本仓 `pavefiller_ref/pf_ref.json` 的
+  `after_MakePCurves`/`after_ProcessDE` 77 案 × 3 操作逐案全等.
+- rocct 代码库 (硬盘 checkout `~/.cargo/git/checkouts/rocct-c946132cd2baedb1/
+  48aec99`) 的对应实现/测试 (只读参照): `libs/rocct-algo/src/bop/algo/
+  builder.rs` 的 `StageSnapshot` 与 `Builder::build_with_history_stage_by_
+  stage` (单一路径, 生产入口委托它); `libs/rocct-algo/tests/
+  builder_stage_{tests,smoke}.rs`; `tools/gen_builder_tests.py`;
+  `docs/builder-stage-tests.md`. 分阶段协议 = PaveFiller 跑完后 Builder
+  十阶段各抓一次 DS 计数与结果计数, `builder_stage_smoke` 只锁阶段序/
+  字段填充/结果累计单调.
+- 阶段语义核对: 对实体操作数, `BuildResult(VERTEX/EDGE/WIRE/FACE/SHELL)`
+  只枚举参数表中同类型形状, 故 s01..s05 的结果计数恒为 0 (77 案全验证);
+  s06..s08 (`FillImagesSolids`/`CompSolid`/`Compounds`) 的结果为 General
+  Fuse 的分割实体/壳/面像; s09/s10 为布尔 `BuildShape` 后的最终结果.
+  DS 在 Builder 全程冻结, 其冻结值等于 PaveFiller 末阶段摘要.
+
+**落地**:
+
+1. `crates/ocad-modeling/tests/builder_ref/builder_stage_ref.json` +
+   `MANIFEST.md`: 全 77 模式 × 3 操作 × 10 阶段参考事实 (2310 条) 的
+   紧凑投影 (`data.ds.{counts,interf,curves,split}` + `result.brep`),
+   裁剪了 Builder 断言不需要的顶点/面册/边册/交互对明细; 采集驱动为
+   `temp/` 下的临时脚本 (不入仓).
+2. `crates/ocad-modeling/src/builder.rs`: `STAGE_ORDER` (参考阶段名接口
+   字面量), `StageSnapshot` (stage/stage_name + DS 6 字段 + 结果 5 字段),
+   `Builder::new(&SplitEngine, BoolOp, Tolerances)` 与
+   `build_with_history_stage_by_stage()`; DS 计数取 `SplitEngine::summary`
+   并对十阶段冻结输出; 本片结果体重建阶段尚未接线, 结果计数保持空体
+   (与参考 s01..s05 一致, s06..s10 记为挂账).
+3. `xtask/src/gen_builder_tests.rs` (+ `cargo xtask gen-builder-tests`):
+   从参考 JSON 生成静态期望表 `crates/ocad-modeling/tests/
+   builder_stage_expect.rs` (CASES → OPS → stages: n_v/n_e/n_f/n_pb/
+   n_ic/n_if + brep_v/e/f/shell/solid).
+4. `crates/ocad-modeling/tests/builder_staged.rs`: 77 个与 `pf_staged`
+   同源的图元夹具 (含逐操作数 nurbsconvert), 每案跑满 PaveFiller 后按
+   FUSE/CUT/COMMON 调 `Builder` 逐阶段断言: 阶段名与顺序、十阶段冻结 DS
+   六字段全等 (2310 条)、结果计数门禁覆盖前五站 (`after_FillImagesVertices`
+   .. `after_BuildResultShell`, 空结果前缀, 1155 条); 结果 s06..s10 的
+   1155 条检查打印 pending/已匹配统计 (当前 54 条匹配) 不阻塞; 另含阶段
+   序契约测试与同形两箱冒烟测试 (阶段序/DS 非零且冻结/结果累计单调).
+
+**分歧/挂账**:
+
+- Builder 结果重建阶段 (s06..s10: `FillImagesSolids` 起的分割面/壳/实体
+  像与最终布尔结果) 尚未实现; `build_with_history_stage_by_stage` 现返回
+  空 `Body`, 结果计数全 0; 测试门禁只覆盖 s01..s05, 1155 条结果检查以
+  pending 打印 (后续切片按阶段接线并扩大 `RESULT_COVERED_STAGES`).
+- Builder API 直接接收已跑完的 `SplitEngine` (ocad 两个体固定为一对,
+  没有参考的 `set_arguments`/`set_tools`/`myImages` 容器); 结果计数由
+  `Body` 拓扑长度直接读出, 没有历史/图像容器.
+- 参考 s06..s08 结果计数是 General Fuse 像 (与布尔操作无关), s09/s10 才
+  按操作选形; 本仓旧 `ocad-modeling::boolean` 五段流水线与该 Builder 尚
+  未接线, 维持独立路径.
+- 采集参考仅在阶段字段层面入库 (DS 计数/结果 BRep 计数); 完整逐阶段 DS
+  dump (含顶点表/面册) 留在临时目录; 需要更细粒度对账时可从本协议重新
+  采集. 4 个 `has_brep` 模式不在参考集 (与 `pf_staged` 77 案一致).
+
+**验证**: `cargo test -p ocad-modeling --test builder_staged`: 3 测试
+全绿 (77/77 案、2310 条冻结 DS 全等; 结果前五站 1155 条全等; s06..s10
+1155 条 pending 中 54 条已匹配); clippy 全绿; `cargo xtask ci` 全绿.

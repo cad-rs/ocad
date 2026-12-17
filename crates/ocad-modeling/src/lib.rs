@@ -8,8 +8,10 @@
 //! keeps analytic types analytic (G-01).
 
 pub mod boolean;
+pub mod builder;
 pub mod pcurve;
 pub mod port;
 pub mod trace;
 
 pub use boolean::{BoolError, BoolOp, boolean};
+pub use builder::{Builder, STAGE_ORDER, StageSnapshot};
