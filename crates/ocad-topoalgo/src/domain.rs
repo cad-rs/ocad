@@ -1994,11 +1994,24 @@ pub fn planar_arc_twice_area(c: &ocad_geom::Circle3, delta: f64, n_param: &Vecto
     // The turn magnitude wraps; the direction lives in `winding`, so a
     // reversed arc must not rem_euclid to its complement (which would
     // replace a quarter turn by three quarters).
-    let magnitude = delta.abs().rem_euclid(std::f64::consts::TAU);
-    let turn = if magnitude == 0.0 && delta.abs() > 0.0 {
-        std::f64::consts::TAU
+    let magnitude = delta.abs();
+    // A computed magnitude a rounding step away from a whole-turn multiple
+    // is a whole-turn arc whose unwrapped range picked up one floating
+    // error (a closed edge's range read back from a rewritten placement);
+    // snap it so the arc keeps its full sweep instead of collapsing to a
+    // sliver.
+    let turns = (magnitude / std::f64::consts::TAU).round();
+    let turn = if turns >= 1.0
+        && (magnitude - turns * std::f64::consts::TAU).abs() <= magnitude.max(1.0) * 1e-9
+    {
+        turns * std::f64::consts::TAU
     } else {
-        magnitude
+        let wrapped = magnitude.rem_euclid(std::f64::consts::TAU);
+        if wrapped == 0.0 && magnitude > 0.0 {
+            std::f64::consts::TAU
+        } else {
+            wrapped
+        }
     };
     let winding = delta.signum() * c.normal().dot(n_param).signum();
     winding * c.radius() * c.radius() * (turn - ocad_math::deterministic::sin(turn))
@@ -2470,6 +2483,36 @@ mod tests {
         let half = planar_arc_twice_area(&circle, std::f64::consts::PI, &n);
         let back_half = planar_arc_twice_area(&circle, -std::f64::consts::PI, &n);
         assert!((half + back_half).abs() < 1e-12, "{half} vs {back_half}");
+    }
+
+    #[test]
+    fn whole_turn_arc_survives_a_rounding_step() {
+        // A closed edge's unwrapped range read back from a rewritten
+        // placement lands its sweep one rounding step above or below a
+        // whole turn; the arc keeps the full disk either way instead of
+        // collapsing to a sliver.
+        let circle = Circle3::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            3.0,
+        )
+        .unwrap();
+        let n = Vector3::new(0.0, 0.0, 1.0);
+        let tau = std::f64::consts::TAU;
+        let full = planar_arc_twice_area(&circle, tau, &n);
+        let expected = 9.0 * tau;
+        assert!((full - expected).abs() < 1e-9, "{full} vs {expected}");
+        let above = planar_arc_twice_area(&circle, tau * (1.0 + 1e-13), &n);
+        let below = planar_arc_twice_area(&circle, tau * (1.0 - 1e-13), &n);
+        assert!((above - expected).abs() < 1e-6, "{above} vs {expected}");
+        assert!((below - expected).abs() < 1e-6, "{below} vs {expected}");
+        // A genuine near-full arc (not a rounding artifact) stays put.
+        let near_full = planar_arc_twice_area(&circle, tau * 0.99999999, &n);
+        assert!(
+            (near_full - expected).abs() < 1e-2,
+            "{near_full} vs {expected}"
+        );
     }
 
     #[test]

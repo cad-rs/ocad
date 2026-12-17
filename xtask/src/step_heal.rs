@@ -233,10 +233,15 @@ fn corpus_rows(rel: &str, healthy_text: &str) -> Vec<(CaseRow, String)> {
         let (mut row, healed_text) = heal_case(&format!("{rel}/{injection}"), &text);
         if row.error.is_none() && reference.is_finite() {
             // The gap vertex move legitimately shifts the volume a little;
-            // orientation repair restores it exactly.
+            // orientation repair restores it exactly. The comparison is on
+            // magnitudes: a source shell that reads inverted keeps its
+            // negative reference, while the healer canonicalizes every
+            // repaired shell to outward, so the healed sign is the
+            // convention's choice, not a defect (the magnitude must still
+            // return to the source's exactly).
             let gate = if injection == "gap" { 1.0e-4 } else { 1.0e-6 };
             let scale = reference.abs().max(1.0);
-            let deviation = ((row.volume_out - reference) / scale).abs();
+            let deviation = ((row.volume_out.abs() - reference.abs()) / scale).abs();
             if row.volume_out.is_nan() || deviation > gate {
                 row.error = Some(format!(
                     "volume did not close: out {:.6e} vs reference {:.6e} (rel {:.2e})",
@@ -290,10 +295,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err("--occt needs --corpus; single-file healing keeps --dir/--out".to_string());
     }
     let out_path = out.unwrap_or_else(|| {
-        dir.join("report").join(if corpus_batch {
-            "step_heal_corpus.tsv"
-        } else {
-            "step_heal.tsv"
+        dir.join("report").join(match (corpus_batch, with_occt) {
+            (true, true) => "step_heal_corpus_occt.tsv",
+            (true, false) => "step_heal_corpus.tsv",
+            (false, _) => "step_heal.tsv",
         })
     });
     let mut rows = synthetic_rows();
@@ -482,6 +487,26 @@ mod tests {
                 "{:?} {}",
                 row.case,
                 row.error.is_some()
+            );
+        }
+    }
+
+    /// A source whose shell itself reads inverted keeps its negative
+    /// reference while the healer canonicalizes the repaired shells to
+    /// outward; the closure check compares magnitudes, so both injections
+    /// still close instead of flagging a sign flip as a defect.
+    #[test]
+    fn inverted_source_closes_on_magnitude() {
+        let inverted_source = inject_inverted_faces(&healthy_box_text());
+        let rows = corpus_rows("inverted-source", &inverted_source);
+        assert_eq!(rows.len(), 2);
+        for (row, _) in &rows {
+            assert!(row.error.is_none(), "{:?} {:?}", row.case, row.error);
+            assert!(
+                (row.volume_out.abs() - 30.0 * 20.0 * 10.0).abs() < 1e-6,
+                "{} healed volume {}",
+                row.case,
+                row.volume_out
             );
         }
     }

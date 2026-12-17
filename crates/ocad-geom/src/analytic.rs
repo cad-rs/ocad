@@ -541,8 +541,10 @@ pub struct Torus {
 
 impl Torus {
     /// Builds a torus from its center, an orthonormal frame (`z_dir` the
-    /// axis of revolution), and the two radii; `major_radius` must exceed
-    /// `minor_radius`.
+    /// axis of revolution), and the two radii. `major_radius` may be zero
+    /// (horn torus) or fall below `minor_radius` (self-intersecting
+    /// spindle torus): the parametrization stays well defined either way,
+    /// so only `minor_radius` must stay positive and both finite.
     pub fn try_new(
         center: Point3<f64>,
         x_dir: Vector3<f64>,
@@ -553,7 +555,7 @@ impl Torus {
     ) -> Result<Self, GeomError> {
         if !major_radius.is_finite()
             || !minor_radius.is_finite()
-            || major_radius <= minor_radius
+            || major_radius < 0.0
             || minor_radius <= 0.0
         {
             return Err(GeomError::InvalidRadius);
@@ -754,6 +756,36 @@ mod tests {
         let s = Torus::try_new(ORIGIN, X, Y, Z, 5.0, 1.0).unwrap();
         assert_eq!(s.point(0.0, 0.0), Point3::new(6.0, 0.0, 0.0));
         assert!((s.normal(0.0, 0.0) - X).norm() < 1e-12);
+    }
+
+    #[test]
+    fn spindle_and_horn_tori_stay_valid() {
+        // A spindle torus (major below minor): the tube crosses its own
+        // axis; the parametrization keeps evaluating exactly.
+        let spindle = Torus::try_new(ORIGIN, X, Y, Z, 2.0, 5.0).unwrap();
+        assert_eq!(spindle.point(0.0, 0.0), Point3::new(7.0, 0.0, 0.0));
+        // The inner sheet point wraps past the axis (ring radius goes
+        // negative without wrapping the angle).
+        let inner = spindle.point(0.0, std::f64::consts::PI);
+        assert!(
+            (inner - Point3::new(-3.0, 0.0, 0.0)).norm() < 1e-12,
+            "{inner:?}"
+        );
+        let apex_normal = spindle.normal(0.0, std::f64::consts::PI);
+        // The tube normal at the inner wrap points back toward the axis.
+        assert!((apex_normal - Vector3::new(-1.0, 0.0, 0.0)).norm() < 1e-12);
+        // A horn torus (zero major radius) is accepted too.
+        let horn = Torus::try_new(ORIGIN, X, Y, Z, 0.0, 3.0).unwrap();
+        assert_eq!(horn.point(0.0, 0.0), Point3::new(3.0, 0.0, 0.0));
+        // The degenerate rejects stay: negative radii and a zero tube.
+        assert_eq!(
+            Torus::try_new(ORIGIN, X, Y, Z, -2.0, 5.0).map(|_| ()),
+            Err(GeomError::InvalidRadius)
+        );
+        assert_eq!(
+            Torus::try_new(ORIGIN, X, Y, Z, 2.0, 0.0).map(|_| ()),
+            Err(GeomError::InvalidRadius)
+        );
     }
 
     #[test]

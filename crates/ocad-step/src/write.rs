@@ -1738,7 +1738,7 @@ fn validate_text(value: &str) -> Result<(), WriteError> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::geom::GeometryMapper;
@@ -1965,6 +1965,110 @@ mod tests {
         assert_bodies_close(&body, &bodies[0]);
         assert_eq!(bodies[0].topo().len_shells(), 1);
         assert_eq!(bodies[0].topo().len_solids(), 0);
+    }
+
+    #[test]
+    fn round_trips_a_spindle_torus_sheet() {
+        // A self-intersecting torus (major below minor, like the corpus
+        // files that carry one): the band between two tube circles writes
+        // plain radii and reads back to the same parametrization.
+        let torus = Surface::Torus(
+            ocad_geom::Torus::try_new(
+                Point3::origin(),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                Vector3::new(0.0, 0.0, 1.0),
+                2.3,
+                5.1,
+            )
+            .unwrap(),
+        );
+        let tube_circle = |builder: &mut ocad_build::BodyBuilder, u: f64| {
+            let radial = Vector3::new(u.cos(), u.sin(), 0.0);
+            let center = nalgebra::Point3::from(radial * 2.3);
+            let circle =
+                ocad_geom::Circle3::try_new(center, radial, Vector3::new(0.0, 0.0, 1.0), 5.1)
+                    .unwrap();
+            let vertex = builder.add_vertex(center + radial * 5.1);
+            builder
+                .add_edge(
+                    Curve3::Circle(circle),
+                    (0.0, std::f64::consts::TAU),
+                    vertex,
+                    vertex,
+                    &Tolerances::spike(),
+                )
+                .unwrap()
+        };
+        let mut builder = ocad_build::BodyBuilder::new();
+        let first = tube_circle(&mut builder, 0.0);
+        let second = tube_circle(&mut builder, std::f64::consts::FRAC_PI_2);
+        let face = builder
+            .add_face(
+                torus.clone(),
+                true,
+                vec![
+                    Loop {
+                        uses: vec![ocad_topo::EdgeUse {
+                            edge: second,
+                            sense: ocad_topo::Sense::Forward,
+                        }],
+                    },
+                    Loop {
+                        uses: vec![ocad_topo::EdgeUse {
+                            edge: first,
+                            sense: ocad_topo::Sense::Reversed,
+                        }],
+                    },
+                ],
+                &Tolerances::spike(),
+            )
+            .unwrap();
+        builder
+            .add_shell(
+                vec![ocad_topo::FaceUse {
+                    face,
+                    sense: ocad_topo::Sense::Forward,
+                }],
+                &Tolerances::spike(),
+            )
+            .unwrap();
+        let body = builder.build();
+        let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("TOROIDAL_SURFACE('',#"), "text:\n{text}");
+        let bodies = read_bodies(&text);
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].topo().len_faces(), 1);
+        assert_eq!(bodies[0].topo().len_edges(), 2);
+        for index in 0..bodies[0].topo().len_edges() {
+            let geometry = bodies[0].edge(EdgeId(index as u32)).unwrap();
+            let Curve3::Circle(circle) = &geometry.curve else {
+                panic!("expected a circle edge, got {:?}", geometry.curve);
+            };
+            assert!((circle.radius() - 5.1).abs() < 1e-9);
+            assert!(
+                (geometry.range.1 - geometry.range.0 - std::f64::consts::TAU).abs() < 1e-9,
+                "closed tube circle range {:?}",
+                geometry.range
+            );
+        }
+        let Surface::Torus(back) = &bodies[0].face(face).unwrap().surface else {
+            panic!("expected a torus face");
+        };
+        assert!((back.major_radius() - 2.3).abs() < 1e-9);
+        assert!((back.minor_radius() - 5.1).abs() < 1e-9);
+        // Sample both faces along the band: the round trip lands on the
+        // same surface points.
+        for &u in &[0.0, 0.4, 1.2] {
+            for &v in &[0.3, 2.0, 4.4] {
+                let expected = torus.point(u, v).unwrap();
+                let got = back.point(u, v);
+                assert!(
+                    (expected - got).norm() < 1e-9,
+                    "({u},{v}): {expected:?} vs {got:?}"
+                );
+            }
+        }
     }
 
     #[test]

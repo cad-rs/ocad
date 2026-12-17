@@ -881,6 +881,12 @@ impl GeometryMapper {
             self.map_sphere(id, &params)
         } else if has("toroidal_surface") && simple {
             self.map_torus(id, &params)
+        } else if has("degenerate_toroidal_surface") && simple {
+            // The degenerate subtype shares the torus layout plus a
+            // trailing sheet-selection flag; the flag only labels which
+            // sheet of a self-intersecting torus the loops trim, the
+            // parametric surface is the same, so the same mapping applies.
+            self.map_torus(id, &params)
         } else if has("rectangular_trimmed_surface") && simple {
             self.map_rectangular_trimmed_surface(id, &params)
         } else if has("surface_of_revolution") && simple {
@@ -1383,8 +1389,12 @@ impl GeometryMapper {
 
     fn map_torus(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let position = ref_id(params.get(1))?;
-        let major = arg_num(params, 2)? * self.units.length_to_mm;
-        let minor = arg_num(params, 3)? * self.units.length_to_mm;
+        // Some writers push a spindle torus through a negative major radius
+        // (outside the schema's positive-measure rule); the reference maps
+        // both radii through their absolute value, so the sign never
+        // reaches the kernel.
+        let major = arg_num(params, 2)?.abs() * self.units.length_to_mm;
+        let minor = arg_num(params, 3)?.abs() * self.units.length_to_mm;
         let frame = self.frame_of(position)?;
         let torus = Torus::try_new(frame.origin, frame.x, frame.y, frame.z, major, minor)
             .map_err(|_| Skip::Bad("torus did not validate"))?;
@@ -3259,6 +3269,57 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             panic!("expected torus");
         };
         assert_eq!(torus.point(0.0, 0.0), Point3::new(7.0, 2.0, 3.0));
+    }
+
+    #[test]
+    fn degenerate_torus_and_negative_major_map_as_tori() {
+        let file = run(&[
+            pt(1, 1.0, 2.0, 3.0),
+            dir(2, 0.0, 0.0, 1.0),
+            dir(3, 1.0, 0.0, 0.0),
+            placement(4, 1, 2, 3),
+            // The degenerate subtype carries a trailing sheet-selection
+            // flag; the parametric surface maps like a plain torus.
+            Entity {
+                id: 5,
+                keyword: "degenerate_toroidal_surface".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    rr(4),
+                    r(2.3),
+                    r(5.1),
+                    Param::Enumeration("true".into()),
+                ],
+            },
+            // A spindle torus written with a negative major radius (outside
+            // the schema's positive-measure rule) maps through the absolute
+            // value.
+            Entity {
+                id: 6,
+                keyword: "toroidal_surface".into(),
+                params: vec![Param::Str("".into()), rr(4), r(-0.5), r(2.0)],
+            },
+        ])
+        .unwrap();
+        let MappedSurface::Torus(degenerate) = file.model.surface(5).unwrap() else {
+            panic!("expected degenerate torus");
+        };
+        assert!((degenerate.major_radius() - 2.3).abs() < 1e-12);
+        assert!((degenerate.minor_radius() - 5.1).abs() < 1e-12);
+        let outer = degenerate.point(0.0, 0.0);
+        assert!(
+            (outer - Point3::new(8.4, 2.0, 3.0)).norm() < 1e-12,
+            "{outer:?}"
+        );
+        let MappedSurface::Torus(spindle) = file.model.surface(6).unwrap() else {
+            panic!("expected spindle torus");
+        };
+        assert!((spindle.major_radius() - 0.5).abs() < 1e-12);
+        let wrapped = spindle.point(0.0, 0.0);
+        assert!(
+            (wrapped - Point3::new(3.5, 2.0, 3.0)).norm() < 1e-12,
+            "{wrapped:?}"
+        );
     }
 
     #[test]
