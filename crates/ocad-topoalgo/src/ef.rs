@@ -55,6 +55,62 @@ pub fn edge_face_parts(
     let surface = planar.as_ref().unwrap_or(surface);
     let straight = canonical_curve(curve);
     let curve = straight.as_ref().unwrap_or(curve);
+    if let Surface::Extrusion(ext) = surface {
+        if let Some(plane) = ext.as_plane_geometric() {
+            let surface_orig = surface;
+            let adapter = |lu: f64, lv: f64| -> bool {
+                let p = plane.point(lu, lv);
+                match crate::domain::surface_to_uv(surface_orig, p) {
+                    Ok((ue, ve)) => domain(ue, ve),
+                    Err(_) => false,
+                }
+            };
+            match curve {
+                Curve3::Line(line) => {
+                    return line_plane(line, range, tol, &plane, &adapter);
+                }
+                Curve3::Circle(circle) => {
+                    return circle_plane(circle, range, tol, &plane, &adapter);
+                }
+                _ => {}
+            }
+        }
+        if let Some(cyl) = ext.as_cylinder() {
+            let cyl_surface = Surface::Cylinder(cyl.clone());
+            match curve {
+                Curve3::Line(line) => {
+                    return line_quadric(line, range, tol, &Quadric::Cylinder(cyl), &{
+                        let surface_orig = surface;
+                        |lu: f64, lv: f64| -> bool {
+                            match crate::domain::surface_to_uv(
+                                surface_orig,
+                                surface_orig.point(lu, lv).unwrap_or_default(),
+                            ) {
+                                Ok((ue, ve)) => domain(ue, ve),
+                                Err(_) => false,
+                            }
+                        }
+                    });
+                }
+                Curve3::Circle(circle) => {
+                    let _ = cyl_surface;
+                    return circle_quadric(circle, range, tol, &Quadric::Cylinder(cyl), &{
+                        let surface_orig = surface;
+                        |lu: f64, lv: f64| -> bool {
+                            match crate::domain::surface_to_uv(
+                                surface_orig,
+                                surface_orig.point(lu, lv).unwrap_or_default(),
+                            ) {
+                                Ok((ue, ve)) => domain(ue, ve),
+                                Err(_) => false,
+                            }
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
     match (curve, surface) {
         (Curve3::Line(line), Surface::Plane(plane)) => line_plane(line, range, tol, plane, domain),
         (Curve3::Line(line), Surface::Cylinder(cyl)) => {
@@ -77,6 +133,10 @@ pub fn edge_face_parts(
         }
         (Curve3::Circle(circle), Surface::Sphere(sph)) => {
             circle_quadric(circle, range, tol, &Quadric::Sphere(sph.clone()), domain)
+        }
+        (Curve3::Line(line), Surface::Torus(torus)) => line_torus(line, range, tol, torus, domain),
+        (Curve3::Circle(circle), Surface::Torus(torus)) => {
+            circle_torus(circle, range, tol, torus, domain)
         }
         _ => Vec::new(),
     }
@@ -141,7 +201,7 @@ fn line_plane(
         // Both ends in the band: the window lies in the plane.
         return vec![EfPart::Ride { window: range }];
     }
-    let t = range.0 - dis / direc;
+    let t = -dis / direc;
     if t < range.0 - 1e-12 || t > range.1 + 1e-12 {
         return Vec::new();
     }
@@ -235,8 +295,10 @@ fn line_quadric(
     domain: &Domain,
 ) -> Vec<EfPart> {
     let d = line.derivative();
-    let whole_on = quadric.value(&line.point(range.0)).abs() <= tol
-        && quadric.value(&line.point(range.1)).abs() <= tol
+    let span = range.1 - range.0;
+    let whole_on = [0.0, 0.25, 0.5, 0.75, 1.0]
+        .iter()
+        .all(|&frac| quadric.value(&line.point(range.0 + frac * span)).abs() <= tol)
         && quadric_sight(quadric, line, range, domain);
     if whole_on {
         return vec![EfPart::Ride { window: range }];
@@ -356,6 +418,153 @@ fn surface_gradient(quadric: &Quadric, p: &Point3<f64>) -> Vector3<f64> {
             }
         }
     }
+}
+
+/// The torus implicit squared-tube value and outward gradient.
+fn torus_value_gradient(torus: &ocad_geom::Torus, p: &Point3<f64>) -> (f64, Vector3<f64>) {
+    let d = p - torus.center();
+    let x = d.dot(&torus.x_dir());
+    let y = d.dot(&torus.y_dir());
+    let z = d.dot(&torus.z_dir());
+    let rho = x.hypot(y);
+    let dr = rho - torus.major_radius();
+    let value = dr * dr + z * z - torus.minor_radius() * torus.minor_radius();
+    let radial = if rho > 1.0e-14 {
+        (x * torus.x_dir() + y * torus.y_dir()) / rho
+    } else {
+        torus.x_dir()
+    };
+    let grad = radial * dr + torus.z_dir() * z;
+    (value, grad)
+}
+
+/// Line vs torus: the quartic of the line parameter substituted into the
+/// torus implicit (the same reduced quartic the solid classifier uses);
+/// crossing points inside the window and face domain become point parts.
+fn line_torus(
+    line: &Line3,
+    range: (f64, f64),
+    tol: f64,
+    torus: &ocad_geom::Torus,
+    domain: &Domain,
+) -> Vec<EfPart> {
+    let o = line.origin() - torus.center();
+    let dir = line.derivative();
+    let xdir = torus.x_dir();
+    let ydir = torus.y_dir();
+    let zdir = torus.z_dir();
+    let (ox, oy, oz) = (o.dot(&xdir), o.dot(&ydir), o.dot(&zdir));
+    let (dx, dy, dz) = (dir.dot(&xdir), dir.dot(&ydir), dir.dot(&zdir));
+    let major = torus.major_radius();
+    let minor = torus.minor_radius();
+    let q2 = dir.norm_squared();
+    let q1 = 2.0 * (ox * dx + oy * dy + oz * dz);
+    let q0 = ox * ox + oy * oy + oz * oz + major * major - minor * minor;
+    let wa = dx * dx + dy * dy;
+    let wb = 2.0 * (ox * dx + oy * dy);
+    let wc = ox * ox + oy * oy;
+    let f4 = q2 * q2;
+    let f3 = 2.0 * q2 * q1;
+    let f2 = q1 * q1 + 2.0 * q2 * q0 - 4.0 * major * major * wa;
+    let f1 = 2.0 * q1 * q0 - 4.0 * major * major * wb;
+    let f0 = q0 * q0 - 4.0 * major * major * wc;
+    let sol =
+        ocad_math::direct_polynomial_roots::DirectPolynomialRoots::quartic(f4, f3, f2, f1, f0);
+    if !sol.is_done() || sol.infinite_roots() {
+        return Vec::new();
+    }
+    let mut roots: Vec<f64> = sol.roots().to_vec();
+    roots.sort_by(f64::total_cmp);
+    roots.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-7);
+    let surface = Surface::Torus(torus.clone());
+    let mut out = Vec::new();
+    for t in roots {
+        if t < range.0 - 1.0e-12 || t > range.1 + 1.0e-12 {
+            continue;
+        }
+        let p = line.point(t);
+        let Ok((u, v)) = crate::domain::surface_to_uv(&surface, p) else {
+            continue;
+        };
+        if !domain(u, v) {
+            continue;
+        }
+        let (_, grad) = torus_value_gradient(torus, &p);
+        let slope = dir.dot(&grad).abs();
+        out.push(EfPart::Point {
+            t,
+            window: crossing_window(t, slope, tol),
+        });
+    }
+    out
+}
+
+/// Circle vs torus: sample the circle parameter over the window, bracket
+/// sign changes of the torus implicit and refine each root by bisection;
+/// a sample whose value sits inside the tolerance band reports a tangent
+/// contact.
+fn circle_torus(
+    circle: &Circle3,
+    range: (f64, f64),
+    tol: f64,
+    torus: &ocad_geom::Torus,
+    domain: &Domain,
+) -> Vec<EfPart> {
+    let surface = Surface::Torus(torus.clone());
+    const STEPS: usize = 256;
+    let span = range.1 - range.0;
+    let value = |t: f64| -> f64 { torus_value_gradient(torus, &circle.point(t)).0 };
+    let mut roots: Vec<(f64, bool)> = Vec::new();
+    let mut prev_t = range.0;
+    let mut prev_v = value(prev_t);
+    let band = 4.0 * torus.minor_radius().max(1.0) * tol;
+    for i in 1..=STEPS {
+        let t = range.0 + span * i as f64 / STEPS as f64;
+        let v = value(t);
+        if prev_v.abs() <= band && prev_v * v <= 0.0 {
+            roots.push((prev_t, true));
+        } else if prev_v * v < 0.0 {
+            let (mut a, mut b) = (prev_t, t);
+            let (mut va, mut vb) = (prev_v, v);
+            for _ in 0..80 {
+                let m = 0.5 * (a + b);
+                let vm = value(m);
+                if vm == 0.0 {
+                    a = m;
+                    b = m;
+                    break;
+                }
+                if (va < 0.0) == (vm < 0.0) {
+                    a = m;
+                    va = vm;
+                } else {
+                    b = m;
+                    vb = vm;
+                }
+            }
+            let _ = vb;
+            roots.push((0.5 * (a + b), false));
+        }
+        prev_t = t;
+        prev_v = v;
+    }
+    let mut out = Vec::new();
+    for (t, _) in roots {
+        let p = circle.point(t);
+        let Ok((u, v)) = crate::domain::surface_to_uv(&surface, p) else {
+            continue;
+        };
+        if !domain(u, v) {
+            continue;
+        }
+        let (_, grad) = torus_value_gradient(torus, &p);
+        let slope = circle.derivative(t).dot(&grad).abs();
+        out.push(EfPart::Point {
+            t,
+            window: crossing_window(t, slope, tol),
+        });
+    }
+    out
 }
 
 /// Circle vs plane: coplanar rides over the whole window, otherwise the

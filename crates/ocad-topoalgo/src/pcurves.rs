@@ -626,6 +626,12 @@ fn attach(engine: &mut SplitEngine, request: &PcurveRequest) {
         boundary,
         section,
     } = *request;
+    // Degenerate pole edges carry their own horizontal pole image built
+    // by the degenerate-edge phase; projecting the collapsed placeholder
+    // curve would attach a spurious image first.
+    if engine.table.row(edge).flag.is_some() {
+        return;
+    }
     if engine.table.pcurve_of(edge, face).is_some() {
         adjust_existing_pcurve(engine, edge, face);
         ensure_seam_twin(engine, edge, face);

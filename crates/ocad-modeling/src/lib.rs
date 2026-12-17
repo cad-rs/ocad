@@ -14,4 +14,4 @@ pub mod port;
 pub mod trace;
 
 pub use boolean::{BoolError, BoolOp, boolean};
-pub use builder::{Builder, STAGE_ORDER, StageSnapshot};
+pub use builder::{Builder, STAGE_ORDER, StageSnapshot, boolean_with_builder};

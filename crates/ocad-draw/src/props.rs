@@ -189,15 +189,25 @@ fn props(session: &mut Session, family: Prop, args: &[String]) -> Result<String,
 
 fn measure(family: Prop, shape: &ocad_brep::Body, skip_shared: bool) -> Result<f64, String> {
     let t = t();
-    let solid = ocad_topo::SolidId(0);
     // A body without a solid (the wire-only form of a section result)
     // answers its bare edges, one occurrence each.
     if shape.topo().len_solids() == 0 {
+        let topo = shape.topo();
+        if family == Prop::Area {
+            let mut total = 0.0;
+            for k in 0..topo.len_faces() as u32 {
+                let face = ocad_topo::FaceUse {
+                    face: ocad_topo::FaceId(k),
+                    sense: ocad_topo::Sense::Forward,
+                };
+                total += ocad_topoalgo::face_area(shape, &face, &t).map_err(|e| e.to_string())?;
+            }
+            return Ok(total);
+        }
         if family != Prop::Length {
             return Ok(0.0);
         }
         let mut total = 0.0;
-        let topo = shape.topo();
         let mut seen = std::collections::BTreeSet::new();
         for k in 0..topo.len_edges() as u32 {
             let edge = ocad_topo::EdgeId(k);
@@ -227,13 +237,20 @@ fn measure(family: Prop, shape: &ocad_brep::Body, skip_shared: bool) -> Result<f
         }
         return Ok(total);
     }
-    let value = match (family, skip_shared) {
-        (Prop::Length, true) => ocad_topoalgo::solid_length_shared(shape, solid, &t),
-        (Prop::Length, false) => ocad_topoalgo::solid_length(shape, solid, &t),
-        (Prop::Area, _) => ocad_topoalgo::solid_area(shape, solid, &t),
-        (Prop::Volume, _) => ocad_topoalgo::solid_volume(shape, solid, &t),
-    };
-    value.map_err(|e| format!("{e}"))
+    let solids = shape.topo().len_solids();
+    let mut total = 0.0;
+    for index in 0..solids {
+        let solid = ocad_topo::SolidId(index as u32);
+        let value = match (family, skip_shared) {
+            (Prop::Length, true) => ocad_topoalgo::solid_length_shared(shape, solid, &t),
+            (Prop::Length, false) => ocad_topoalgo::solid_length(shape, solid, &t),
+            (Prop::Area, _) => ocad_topoalgo::solid_area(shape, solid, &t),
+            (Prop::Volume, _) => ocad_topoalgo::solid_volume(shape, solid, &t),
+        }
+        .map_err(|e| format!("{e}"))?;
+        total += value;
+    }
+    Ok(total)
 }
 
 // ---------------------------------------------------------------------------

@@ -37,7 +37,8 @@ fn direct(
     let Some(b) = session.shape(&args[2]) else {
         return Err("null shapes are not allowed".to_string());
     };
-    let result = ocad_modeling::boolean(op, &a, &b, &t()).map_err(|e| format!("{e}"))?;
+    let result =
+        ocad_modeling::boolean_with_builder(op, &a, &b, &t()).map_err(|e| format!("{e}"))?;
     session.set_shape(&args[0], result);
     Ok(String::new())
 }
@@ -83,7 +84,8 @@ pub fn bopsmt(
     let Some(b) = session.shape(&b_name) else {
         return Ok(" null shapes are not allowed \n".to_string());
     };
-    let result = ocad_modeling::boolean(op, &a, &b, &t()).map_err(|e| format!("{e}"))?;
+    let result =
+        ocad_modeling::boolean_with_builder(op, &a, &b, &t()).map_err(|e| format!("{e}"))?;
     session.set_shape(&args[0], result);
     Ok(String::new())
 }

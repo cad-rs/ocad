@@ -49,6 +49,7 @@ pub(crate) fn plane_view(surface: &Surface) -> Option<Plane> {
     match surface {
         Surface::Plane(plane) => Some(plane.clone()),
         Surface::Spline(spline) => spline.planar_view(),
+        Surface::Extrusion(extrusion) => extrusion.as_plane(),
         _ => None,
     }
 }
@@ -67,6 +68,9 @@ pub(crate) fn line_view(curve: &Curve3) -> Option<Line3> {
 pub(crate) fn canonical_surface(surface: &Surface) -> Option<Surface> {
     match surface {
         Surface::Spline(_) => plane_view(surface).map(Surface::Plane),
+        Surface::Extrusion(s) => plane_view(surface)
+            .map(Surface::Plane)
+            .or_else(|| s.as_cylinder().map(Surface::Cylinder)),
         _ => None,
     }
 }
@@ -113,7 +117,41 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
             );
             Ok((longitude.rem_euclid(std::f64::consts::TAU), latitude))
         }
+        Surface::Torus(s) => {
+            let d = p - s.center();
+            let x = d.dot(&s.x_dir());
+            let y = d.dot(&s.y_dir());
+            let z = d.dot(&s.z_dir());
+            let u = ocad_math::deterministic::atan2(y, x).rem_euclid(std::f64::consts::TAU);
+            let v = ocad_math::deterministic::atan2(z, x.hypot(y) - s.major_radius())
+                .rem_euclid(std::f64::consts::TAU);
+            Ok((u, v))
+        }
         Surface::Extrusion(s) => {
+            if let Some(plane) = s.as_plane() {
+                let d = p - plane.origin();
+                return Ok((d.dot(&plane.u_dir()), d.dot(&plane.v_dir())));
+            }
+            if let Curve3::Line(line) = &s.basis {
+                let tangent = line.derivative();
+                let dlen = tangent.norm();
+                if dlen <= 1.0e-12 {
+                    return Err(DomainError::Unsupported);
+                }
+                let d = tangent / dlen;
+                let e = s.dir;
+                let de = d.dot(&e);
+                let denom = 1.0 - de * de;
+                if denom <= 1.0e-12 {
+                    return Err(DomainError::Unsupported);
+                }
+                let w = p - line.point(0.0);
+                let b1 = d.dot(&w);
+                let b2 = e.dot(&w);
+                let u = (b1 - de * b2) / denom;
+                let v = (b2 - de * b1) / denom;
+                return Ok((u / dlen, v));
+            }
             // u: the perpendicular projection of p onto the basis curve
             // (sampled bracket + ternary refinement over the basis
             // domain); v: the along-direction component of the residual
@@ -216,6 +254,7 @@ pub fn surface_param_spans(surface: &Surface) -> (f64, f64) {
             let (u0, u1) = s.u_domain();
             (u1 - u0, f64::INFINITY)
         }
+        Surface::Torus(_) => (std::f64::consts::TAU, std::f64::consts::TAU),
         Surface::Spline(s) => {
             let ((u0, u1), (v0, v1)) = s.domain();
             (u1 - u0, v1 - v0)
@@ -231,6 +270,7 @@ pub fn uv_to_surface_point(surface: &Surface, u: f64, v: f64) -> Result<Point3<f
         Surface::Cylinder(s) => Ok(s.point(u, v)),
         Surface::Cone(s) => Ok(s.point(u, v)),
         Surface::Sphere(s) => Ok(s.point(u, v)),
+        Surface::Torus(s) => Ok(s.point(u, v)),
         Surface::Extrusion(s) => s.point(u, v).map_err(|_| DomainError::Missing),
         Surface::Revolution(s) => s.point(u, v).map_err(|_| DomainError::Missing),
         Surface::Spline(s) => s.point(u, v).map_err(|_| DomainError::Missing),
@@ -746,7 +786,7 @@ pub fn edge_uv_distance(
             }
             let (lo, hi) = if v0 <= v1 { (v0, v1) } else { (v1, v0) };
             let dv = (v.clamp(lo, hi) - v).abs();
-            let radius = v.abs() * s.semi_angle().tan();
+            let radius = v.abs() * s.semi_angle().tan().abs();
             let du = angle_diff(u, ue).abs() * radius.max(t.linear);
             Ok((du * du + dv * dv).sqrt())
         }
@@ -774,7 +814,7 @@ pub fn edge_uv_distance(
             }
             let (_, vc) = surface_to_uv(surface, c.center())?;
             let dv = v - vc;
-            let scale = vc.abs() * s.semi_angle().tan();
+            let scale = vc.abs() * s.semi_angle().tan().abs();
             let (start_u, sweep) = arc_extent(s.axis(), c, range);
             let rel = (u - start_u).rem_euclid(tau);
             let dang = if sweep >= 0.0 {
@@ -935,40 +975,97 @@ fn point_arc_distance(
 }
 
 /// Classifies `(u, v)` against one face's loops (even-odd).
-/// The exact v window of a seam-split full-turn revolution wall (the
-/// reference's rectangle domain): `Some((v_lo, v_hi))` when the face's
-/// carrier is an analytic revolution wall and some edge is used twice in
-/// its loops (the seam ring), `None` otherwise. The window comes from the
-/// loop edges' own uv endpoints (rim centers and seam endpoints), exact
-/// by construction.
-fn wall_v_window(body: &Body, face: FaceId, surface: &Surface) -> Option<(f64, f64)> {
-    if !matches!(
-        surface,
-        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_)
-    ) {
+/// The exact v window of a full-turn revolution wall: `Some((v_lo,
+/// v_hi))` when the face is one untrimmed seam-split turn (the seam edge
+/// repeated across the full v extent, with only latitude rims at the two
+/// extremes and degenerated pole edges). A trimmed wall that happens to
+/// traverse part of its seam twice is not a full turn and stays on the
+/// loop parity path.
+fn wall_v_window(
+    body: &Body,
+    face: FaceId,
+    surface: &Surface,
+    t: &Tolerances,
+) -> Option<(f64, f64)> {
+    let axis = match surface {
+        Surface::Cylinder(s) => s.axis(),
+        Surface::Cone(s) => s.axis(),
+        Surface::Sphere(s) => s.z_dir(),
+        _ => return None,
+    };
+    let loops = body.topo().face_loops(face)?;
+    if loops.len() != 1 {
         return None;
     }
-    let topo = body.topo();
-    let loops = topo.face_loops(face)?;
-    let mut twice = false;
-    let mut seen = std::collections::BTreeSet::new();
+    let uses = &loops[0].uses;
+    let mut counts: std::collections::BTreeMap<ocad_topo::EdgeId, usize> =
+        std::collections::BTreeMap::new();
+    let mut spans: std::collections::BTreeMap<ocad_topo::EdgeId, (f64, f64)> =
+        std::collections::BTreeMap::new();
     let mut v_lo = f64::INFINITY;
     let mut v_hi = f64::NEG_INFINITY;
-    for uses in loops {
-        for use_ in &uses.uses {
-            if !seen.insert(use_.edge) {
-                twice = true;
+    for use_ in uses {
+        *counts.entry(use_.edge).or_default() += 1;
+        let geo = body.edge(use_.edge).ok()?;
+        let mut e_lo = f64::INFINITY;
+        let mut e_hi = f64::NEG_INFINITY;
+        for t_end in [geo.range.0, geo.range.1] {
+            let p = geo.curve.point(t_end).ok()?;
+            let (_, v) = surface_to_uv(surface, p).ok()?;
+            e_lo = e_lo.min(v);
+            e_hi = e_hi.max(v);
+        }
+        spans.insert(use_.edge, (e_lo, e_hi));
+        v_lo = v_lo.min(e_lo);
+        v_hi = v_hi.max(e_hi);
+    }
+    let full = |v0: f64, v1: f64| (v0 - v_lo).abs() <= t.linear && (v1 - v_hi).abs() <= t.linear;
+    let at_extreme = |v0: f64, v1: f64| {
+        ((v0 - v_lo).abs() <= t.linear && (v1 - v_lo).abs() <= t.linear)
+            || ((v0 - v_hi).abs() <= t.linear && (v1 - v_hi).abs() <= t.linear)
+    };
+    let mut seam = false;
+    for use_ in uses {
+        let geo = body.edge(use_.edge).ok()?;
+        let (e_lo, e_hi) = *spans.get(&use_.edge)?;
+        let repeated = counts.get(&use_.edge).copied().unwrap_or(0) > 1;
+        if repeated {
+            if !full(e_lo, e_hi) {
+                return None;
             }
-            let geo = body.edge(use_.edge).ok()?;
-            for t_end in [geo.range.0, geo.range.1] {
-                let p = geo.curve.point(t_end).ok()?;
-                let (_, v) = surface_to_uv(surface, p).ok()?;
-                v_lo = v_lo.min(v);
-                v_hi = v_hi.max(v);
+            seam = true;
+            continue;
+        }
+        if geo.degenerated && at_extreme(e_lo, e_hi) {
+            continue;
+        }
+        match &geo.curve {
+            Curve3::Circle(c)
+                if c.normal().dot(&axis).abs() >= 1.0 - t.angular && at_extreme(e_lo, e_hi) =>
+            {
+                continue;
             }
+            _ => return None,
         }
     }
-    if twice { Some((v_lo, v_hi)) } else { None }
+    seam.then_some((v_lo, v_hi))
+}
+
+/// Whether the face's single wire is the untrimmed torus seam wire (two
+/// closed seam circles traversed once each way).
+fn full_torus_wire(body: &Body, face: FaceId) -> bool {
+    let Some(loops) = body.topo().face_loops(face) else {
+        return false;
+    };
+    if loops.len() != 1 || loops[0].uses.len() != 4 {
+        return false;
+    }
+    let mut counts: std::collections::BTreeMap<ocad_topo::EdgeId, usize> =
+        std::collections::BTreeMap::new();
+    for use_ in &loops[0].uses {
+        *counts.entry(use_.edge).or_default() += 1;
+    }
+    counts.len() == 2 && counts.values().all(|&c| c == 2)
 }
 
 pub fn point_in_domain(
@@ -979,6 +1076,11 @@ pub fn point_in_domain(
     t: &Tolerances,
 ) -> Result<DomainSide, DomainError> {
     let geometry = body.face(face).map_err(|_| DomainError::Missing)?;
+    // A full torus face has no trimmed boundary (its seam loop retraces);
+    // every surface point belongs to the face.
+    if matches!(geometry.surface, Surface::Torus(_)) && full_torus_wire(body, face) {
+        return Ok(DomainSide::Inside);
+    }
     let mut crossings = 0usize;
     let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
     // The analytic revolution wall whose ring traverses an edge twice (a
@@ -989,7 +1091,7 @@ pub fn point_in_domain(
     // count here (a sphere wall's ring is two meridians and two poles),
     // and the sampled chain winding is noise at the poles (the raw
     // longitude there is atan2 garbage).
-    if let Some((v_lo, v_hi)) = wall_v_window(body, face, &geometry.surface) {
+    if let Some((v_lo, v_hi)) = wall_v_window(body, face, &geometry.surface, t) {
         let (v0, v1) = if v_lo <= v_hi {
             (v_lo, v_hi)
         } else {
@@ -1068,7 +1170,9 @@ pub fn point_in_domain(
 /// 3D sample polyline (the metric-honest boundary distance).
 pub struct SweptFaceDomain {
     surface: Surface,
-    period: Option<f64>,
+    sense: bool,
+    period_u: Option<f64>,
+    period_v: Option<f64>,
     chains: Vec<Vec<(f64, f64, bool)>>,
     boundaries: Vec<Vec<Point3<f64>>>,
 }
@@ -1081,6 +1185,7 @@ impl SweptFaceDomain {
     /// Line/Circle arms keep their exact paths).
     fn carries(surface: &Surface, body: &Body, face: FaceId) -> bool {
         match surface {
+            Surface::Extrusion(_) if plane_view(surface).is_some() => false,
             Surface::Extrusion(_) | Surface::Revolution(_) => true,
             // The sphere wall's ring is two meridian halves and two poles:
             // no latitude rims exist to enclose the uv region, so the
@@ -1088,6 +1193,7 @@ impl SweptFaceDomain {
             // machinery (the reference classifier's shape) owns the
             // membership.
             Surface::Sphere(_) => true,
+            Surface::Torus(_) => true,
             Surface::Plane(_) => body.topo().face_loops(face).is_some_and(|loops| {
                 loops.iter().any(|uses| {
                     uses.uses.iter().any(|use_| {
@@ -1108,17 +1214,20 @@ impl SweptFaceDomain {
         if !Self::carries(&surface, body, face) {
             return Err(DomainError::Unsupported);
         }
-        // The periodic u axis: a revolution always turns the full circle;
-        // an extrusion is periodic exactly when its basis curve is closed
-        // (the rim-circle wall — the uv chain must unwrap whole periods
-        // across the seam or the winding collapses).
-        let period = match &surface {
-            Surface::Revolution(_) | Surface::Sphere(_) => Some(std::f64::consts::TAU),
-            Surface::Extrusion(s) => match &s.basis {
-                Curve3::Circle(_) => Some(std::f64::consts::TAU),
-                _ => None,
-            },
-            _ => None,
+        // The periodic axes: a revolution turns the full u circle, an
+        // extrusion is u-periodic exactly when its basis curve is closed
+        // (the rim-circle wall), and a torus is periodic in both angles.
+        let (period_u, period_v) = match &surface {
+            Surface::Revolution(_) | Surface::Sphere(_) => (Some(std::f64::consts::TAU), None),
+            Surface::Extrusion(s) => (
+                match &s.basis {
+                    Curve3::Circle(_) => Some(std::f64::consts::TAU),
+                    _ => None,
+                },
+                None,
+            ),
+            Surface::Torus(_) => (Some(std::f64::consts::TAU), Some(std::f64::consts::TAU)),
+            _ => (None, None),
         };
         let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
         let mut chains = Vec::with_capacity(loops.len());
@@ -1133,8 +1242,18 @@ impl SweptFaceDomain {
             let mut chain: Vec<(f64, f64, bool)> = Vec::new();
             let mut polyline: Vec<Point3<f64>> = Vec::new();
             let mut walked: Vec<ocad_topo::EdgeId> = Vec::new();
+            let mut edge_counts: std::collections::BTreeMap<ocad_topo::EdgeId, usize> =
+                std::collections::BTreeMap::new();
             for use_ in &uses.uses {
+                *edge_counts.entry(use_.edge).or_default() += 1;
+            }
+            for use_ in &uses.uses {
+                let is_seam_cut = edge_counts.get(&use_.edge).copied().unwrap_or(0) > 1;
                 let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+                if edge_geometry.degenerated {
+                    walked.push(use_.edge);
+                    continue;
+                }
                 let forward = use_.sense.is_forward();
                 let mut use_chain: Vec<(f64, f64, bool)> = Vec::new();
 
@@ -1147,7 +1266,9 @@ impl SweptFaceDomain {
                     let Ok(sp) = edge_geometry.curve.point(tt) else {
                         continue;
                     };
-                    polyline.push(sp);
+                    if !is_seam_cut {
+                        polyline.push(sp);
+                    }
                     let (pu, pv) = surface_to_uv(&surface, sp)?;
                     let pole = match &surface {
                         Surface::Revolution(s) => {
@@ -1170,21 +1291,31 @@ impl SweptFaceDomain {
                 // 0 and the period; the nearest-branch walk pins the use
                 // to one side). Pole samples carry the running branch.
                 let mut branched: Vec<(f64, f64, bool)> = Vec::with_capacity(use_chain.len());
-                let mut cur: Option<f64> = None;
-                for &(mut pu, pv, pole) in &use_chain {
+                let mut cur_u: Option<f64> = None;
+                let mut cur_v: Option<f64> = None;
+                for &(mut pu, mut pv, pole) in &use_chain {
+                    if let (Some(last), Some(p)) = (cur_v, period_v) {
+                        while pv - last > p / 2.0 {
+                            pv -= p;
+                        }
+                        while last - pv > p / 2.0 {
+                            pv += p;
+                        }
+                    }
                     if pole {
-                        branched.push((cur.unwrap_or(pu), pv, true));
+                        branched.push((cur_u.unwrap_or(pu), pv, true));
                         continue;
                     }
-                    if let (Some(last), Some(p)) = (cur, period) {
-                        while pu - last > std::f64::consts::PI {
+                    if let (Some(last), Some(p)) = (cur_u, period_u) {
+                        while pu - last > p / 2.0 {
                             pu -= p;
                         }
-                        while last - pu > std::f64::consts::PI {
+                        while last - pu > p / 2.0 {
                             pu += p;
                         }
                     }
-                    cur = Some(pu);
+                    cur_u = Some(pu);
+                    cur_v = Some(pv);
                     branched.push((pu, pv, false));
                 }
                 // Whole-period shift of the whole use so its first
@@ -1202,8 +1333,19 @@ impl SweptFaceDomain {
                     .find(|s| !s.2)
                     .map(|s| s.0)
                     .or_else(|| branched.first().map(|s| s.0));
-                if let (Some(p), Some(last), Some(first_pu)) = (period, chain.last(), first_pu) {
-                    let mut turns = ((last.0 - first_pu) / p).round();
+                if let (Some(p), Some(last), Some(first_pu)) = (period_u, chain.last(), first_pu) {
+                    let frac = (last.0 - first_pu) / p;
+                    let mut turns = frac.round();
+                    if last.2 && (frac - frac.floor() - 0.5).abs() <= 1.0e-6 {
+                        // Half-turn tie at a pole: keep the loop's positive
+                        // orientation (top boundary runs decreasing u, bottom
+                        // boundary increasing u).
+                        turns = if last.1 >= 0.0 {
+                            frac.floor()
+                        } else {
+                            frac.ceil()
+                        };
+                    }
                     if pole_anchored && walked.contains(&use_.edge) {
                         turns += 1.0;
                     }
@@ -1211,6 +1353,19 @@ impl SweptFaceDomain {
                     if shift.abs() > 1.0e-9 {
                         for sample in branched.iter_mut() {
                             sample.0 += shift;
+                        }
+                    }
+                }
+                let first_pv = branched
+                    .iter()
+                    .find(|s| !s.2)
+                    .map(|s| s.1)
+                    .or_else(|| branched.first().map(|s| s.1));
+                if let (Some(p), Some(last), Some(first_pv)) = (period_v, chain.last(), first_pv) {
+                    let shift = ((last.1 - first_pv) / p).round() * p;
+                    if shift.abs() > 1.0e-9 {
+                        for sample in branched.iter_mut() {
+                            sample.1 += shift;
                         }
                     }
                 }
@@ -1223,7 +1378,9 @@ impl SweptFaceDomain {
         }
         Ok(Self {
             surface,
-            period,
+            sense: geometry.sense,
+            period_u,
+            period_v,
             chains,
             boundaries,
         })
@@ -1250,6 +1407,9 @@ impl SweptFaceDomain {
                 return Ok(DomainSide::OnBoundary);
             }
         }
+        if let Surface::Sphere(sphere) = &self.surface {
+            return Ok(self.classify_sphere(sphere, world));
+        }
         // The winding number per loop: the signed uv-angle sum around the
         // query. The ray-parity count degenerates on these regions (a pole
         // face's boundary passes the axis point twice), while the angle sum
@@ -1269,10 +1429,40 @@ impl SweptFaceDomain {
             // means anything when the point and the ring live in one
             // window.
             let mut query_u = u;
-            if let Some(p) = self.period {
+            if let Some(p) = self.period_u {
                 let u_min = unwrapped.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+                let u_max = unwrapped
+                    .iter()
+                    .map(|s| s.0)
+                    .fold(f64::NEG_INFINITY, f64::max);
                 let turns = ((query_u - u_min) / p).floor();
                 query_u -= turns * p;
+                if u_max - u_min >= p - 1.0e-6 {
+                    let edge = 1.0e-9 * p;
+                    if query_u - u_min <= edge {
+                        query_u = u_min + edge;
+                    } else if u_max - query_u <= edge {
+                        query_u = u_max - edge;
+                    }
+                }
+            }
+            let mut query_v = v;
+            if let Some(p) = self.period_v {
+                let v_min = unwrapped.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+                let v_max = unwrapped
+                    .iter()
+                    .map(|s| s.1)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let turns = ((query_v - v_min) / p).floor();
+                query_v -= turns * p;
+                if v_max - v_min >= p - 1.0e-6 {
+                    let edge = 1.0e-9 * p;
+                    if query_v - v_min <= edge {
+                        query_v = v_min + edge;
+                    } else if v_max - query_v <= edge {
+                        query_v = v_max - edge;
+                    }
+                }
             }
             let mut total = 0.0f64;
             let mut pairs: Vec<((f64, f64), (f64, f64))> =
@@ -1283,8 +1473,8 @@ impl SweptFaceDomain {
             for (pair_a, pair_b) in &pairs {
                 let (qu, qv) = *pair_a;
                 let (pu, pv) = *pair_b;
-                let a0 = ocad_math::deterministic::atan2(qv - v, qu - query_u);
-                let a1 = ocad_math::deterministic::atan2(pv - v, pu - query_u);
+                let a0 = ocad_math::deterministic::atan2(qv - query_v, qu - query_u);
+                let a1 = ocad_math::deterministic::atan2(pv - query_v, pu - query_u);
                 let mut d = a1 - a0;
                 while d > std::f64::consts::PI {
                     d -= std::f64::consts::TAU;
@@ -1301,6 +1491,137 @@ impl SweptFaceDomain {
         } else {
             DomainSide::Outside
         })
+    }
+}
+
+impl SweptFaceDomain {
+    /// Sphere membership from the 3D boundary loops: the seam-split
+    /// periodic chains lose branch continuity at poles when the body keeps
+    /// no pcurves, while the 3D boundary curves themselves are closed and
+    /// branch-free. Each loop is projected stereographically from a pole
+    /// away from the boundary; its oriented winding decides the loop's
+    /// left side, and the face interior lies to the left of all its loops.
+    fn classify_sphere(&self, sphere: &ocad_geom::Sphere, query: Point3<f64>) -> DomainSide {
+        let center = sphere.center();
+        let radius = sphere.radius();
+        let q = (query - center) / radius;
+        let face_normal = if self.sense { q } else { -q };
+        let candidates = [
+            -q,
+            sphere.x_dir(),
+            -sphere.x_dir(),
+            sphere.y_dir(),
+            -sphere.y_dir(),
+            sphere.z_dir(),
+            -sphere.z_dir(),
+        ];
+        let mut pole = -q;
+        let mut best_margin = f64::NEG_INFINITY;
+        for candidate in candidates {
+            let len = candidate.norm();
+            if len <= 1.0e-12 {
+                continue;
+            }
+            let s = candidate / len;
+            if s.dot(&q) > 0.9 || 1.0 - q.dot(&s) <= 0.1 {
+                continue;
+            }
+            let mut margin = 2.0f64;
+            for polyline in &self.boundaries {
+                for p in polyline {
+                    let pr = (p - center) / radius;
+                    margin = margin.min(1.0 - pr.dot(&s));
+                }
+            }
+            if margin > best_margin {
+                best_margin = margin;
+                pole = s;
+            }
+        }
+        let helper = if pole.x.abs() < 0.9 {
+            Vector3::x()
+        } else {
+            Vector3::y()
+        };
+        let e1 = pole.cross(&helper);
+        let e1 = match e1.try_normalize(1.0e-12) {
+            Some(v) => v,
+            None => return DomainSide::Outside,
+        };
+        let e2 = pole.cross(&e1);
+        let project = |p_rel: Vector3<f64>| -> Option<(f64, f64)> {
+            let denom = 1.0 - p_rel.dot(&pole);
+            (denom > 1.0e-12).then(|| (p_rel.dot(&e1) / denom, p_rel.dot(&e2) / denom))
+        };
+        let tangent_helper = if face_normal.x.abs() < 0.9 {
+            Vector3::x()
+        } else {
+            Vector3::y()
+        };
+        let Some(t1) = face_normal.cross(&tangent_helper).try_normalize(1.0e-12) else {
+            return DomainSide::Outside;
+        };
+        let t2 = face_normal.cross(&t1);
+        let denom_q = 1.0 - q.dot(&pole);
+        let df = |v: Vector3<f64>| -> (f64, f64) {
+            let inv = denom_q * denom_q;
+            let scale = denom_q;
+            (
+                ((v.dot(&e1)) * scale + q.dot(&e1) * v.dot(&pole)) / inv,
+                ((v.dot(&e2)) * scale + q.dot(&e2) * v.dot(&pole)) / inv,
+            )
+        };
+        let d1 = df(t1);
+        let d2 = df(t2);
+        let orient = d1.0 * d2.1 - d1.1 * d2.0;
+        if orient.abs() <= 1.0e-14 {
+            return DomainSide::Outside;
+        }
+        let Some(q_plane) = project(q) else {
+            return DomainSide::Outside;
+        };
+        for polyline in &self.boundaries {
+            let points: Vec<(f64, f64)> = polyline
+                .iter()
+                .filter_map(|p| project((p - center) / radius))
+                .collect();
+            if points.len() < 2 {
+                continue;
+            }
+            let mut area2 = 0.0f64;
+            let mut total = 0.0f64;
+            for i in 0..points.len() {
+                let a = points[i];
+                let b = points[(i + 1) % points.len()];
+                area2 += a.0 * b.1 - b.0 * a.1;
+                let a0 = ocad_math::deterministic::atan2(a.1 - q_plane.1, a.0 - q_plane.0);
+                let a1 = ocad_math::deterministic::atan2(b.1 - q_plane.1, b.0 - q_plane.0);
+                let mut d = a1 - a0;
+                while d > std::f64::consts::PI {
+                    d -= std::f64::consts::TAU;
+                }
+                while d < -std::f64::consts::PI {
+                    d += std::f64::consts::TAU;
+                }
+                total += d;
+            }
+            if area2.abs() <= 1.0e-14 {
+                continue;
+            }
+            let winding = (total / std::f64::consts::TAU).round();
+            let area_sign = area2.signum();
+            let interior = winding * area_sign > 0.5;
+            let plane_left = if area_sign > 0.0 { interior } else { !interior };
+            let sphere_left = if orient > 0.0 {
+                plane_left
+            } else {
+                !plane_left
+            };
+            if !sphere_left {
+                return DomainSide::Outside;
+            }
+        }
+        DomainSide::Inside
     }
 }
 
@@ -1346,8 +1667,8 @@ pub fn count_ray_crossing(
                 let a1 = ocad_math::deterministic::atan2(b.1 - vc, b.0 - uc);
                 let mut span = (a1 - a0) * winding;
                 span = span.rem_euclid(tau);
-                if span == 0.0 {
-                    span = tau; // full circle
+                if span == 0.0 || (span - tau).abs() <= t.angular {
+                    span = tau; // full circle (endpoints coincide within tolerance)
                 }
                 let dv = v - vc;
                 if dv.abs() > r - t.linear {
@@ -1370,7 +1691,7 @@ pub fn count_ray_crossing(
                         let ac = ocad_math::deterministic::atan2(cand - vc, du_r);
                         let mut off = (ac - a0) * winding;
                         off = off.rem_euclid(tau);
-                        let on_start = off <= t.angular;
+                        let on_start = off <= t.angular || (tau - off) <= t.angular;
                         let in_span = off < span - t.angular;
                         if (on_start || in_span) && cand > v + t.linear {
                             count_r += 1;
@@ -1388,7 +1709,7 @@ pub fn count_ray_crossing(
                     // branch's straddle rule: the traversal start counts,
                     // the end does not, so a vertex shared with the next
                     // piece is counted exactly once.
-                    let on_start = off <= t.angular;
+                    let on_start = off <= t.angular || (tau - off) <= t.angular;
                     let in_span = off < span - t.angular;
                     if (on_start || in_span) && cand > u + t.linear {
                         count += 1;
@@ -1396,8 +1717,10 @@ pub fn count_ray_crossing(
                 }
                 return Ok(count);
             }
-            // Line piece: half-open straddle rule.
-            if (a.1 > v) != (b.1 > v) {
+            // Line piece: half-open straddle rule with the tolerance band
+            // absorbing endpoint roundoff at a ray lying on a vertex level.
+            let h = v + t.linear.max(1.0e-12);
+            if (a.1 > h) != (b.1 > h) {
                 let s = (v - a.1) / (b.1 - a.1);
                 let u_hit = a.0 + s * (b.0 - a.0);
                 if u_hit > u { Ok(1) } else { Ok(0) }
@@ -1573,6 +1896,7 @@ fn surface_param_normal(surface: &Surface) -> Vector3<f64> {
         Surface::Cylinder(s) => s.x_dir().cross(&s.y_dir()),
         Surface::Cone(s) => s.x_dir().cross(&s.y_dir()),
         Surface::Sphere(s) => s.x_dir().cross(&s.y_dir()),
+        Surface::Torus(s) => s.z_dir(),
         _ => Vector3::new(0.0, 0.0, 1.0),
     }
 }
@@ -1612,7 +1936,7 @@ pub fn loop_uv_signed_area(
         .map(|l| l.uses.as_slice())
         .ok_or(DomainError::Missing)?;
     // Plane branch: plain wrapped coordinates are exact (orthonormal uv).
-    if let Surface::Plane(plane) = &geometry.surface {
+    if let Some(plane) = plane_view(&geometry.surface) {
         let mut twice_area = 0.0;
         for use_ in uses {
             let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
@@ -1721,7 +2045,7 @@ pub fn loop_uv_signed_area(
 /// coordinates across the seam, and accumulates the shoelace sum. Used as
 /// the fallback when a loop carries an edge kind (splines) the exact
 /// rectangle walk does not cover; the sign matches the exact branch.
-fn loop_uv_signed_area_sampled(
+pub(crate) fn loop_uv_signed_area_sampled(
     body: &Body,
     face: FaceId,
     loop_index: usize,

@@ -7999,3 +7999,62 @@ clippy 全绿; `cargo xtask ci` 全绿.
 pending; 冒烟最终体计数一致); `cargo test -p ocad-modeling --lib`:
 25 passed; `cargo test -p ocad-topoalgo --lib`: 82 passed; clippy 全绿;
 `cargo xtask ci` 全绿.
+
+## 85. DRAW 布尔语料收口: Builder 接入、球/锥/环曲面域与薄片布尔 (2026-12-18)
+
+### 85.1 参考 (规则 6, 只读)
+
+- OCCT DRAW 布尔命令与语料: `bop*` / `b*` 调 BOP 两阶段流程, 最终
+  builder 阶段以 `BOPAlgo_BuilderSolid` / `BOPAlgo_BuildShape` 语义选择
+  并重建结果; 实体面分类器按参考 `BRepClass_FaceClassifier` 的 2D 环链
+  绕数/边界距离形状实现 (球面带在无 pcurve 时以 3D 边界定向绕数判定).
+- 几何引擎层: 参考的二次曲面/环面解析交线闭式与 `line-torus` /
+  `circle-torus` 数值支路; 环面三角档/周期缝的 pcurve 分支处理参照
+  参考实现的 seam 双分支约定.
+- DRAW 命令面: 从 `rcad-draw` 的 Rust 实现取 `mkface` 窗口/线框形式与
+  `BRepBuilderAPI_MakeFace` 行为; 锥体单侧面+端盖拓扑为参考
+  `BRepPrim_MakeCone` 形态, 球心置位按 placement plane 刚体变换.
+
+### 85.2 落地
+
+1. `crates/ocad-draw/src/booleans.rs` / `suite_boolean.rs`: DRAW 直接布尔
+   (`bcommon`/`bfuse`/`bcut`) 与 staged `bop*` 统一走
+   `ocad_modeling::boolean_with_builder`; 无实体薄片操作回退旧流水线.
+2. `crates/ocad-modeling/src/builder.rs` / `boolean.rs`:
+   - General Fuse 壳/单元: 壳朝向采样改几何曲面法向; `wall_v_window` 收
+     紧为完整矩形壁判定; 支持 void shell 归属并保留 `CellData.voids`;
+     同域面按载体比较焊接.
+   - `all_regions`: 添加节段面内冗余曲线去重 (边界片优先/细分优先/同
+     段低位优先), 对共面重复 section 与细分不一致的段先按全局顶点拆分
+     再焊边; 混合侧 section 边禁止同侧配对, 修复切触薄片/球面半壳归属.
+   - pcurve 映射: 以源边行映射所有拆分片, 校验表 pcurve 的 3D 曲线上映
+     射, 不匹配时由综合投影补齐; 周期环面环片 v 分支按环序对齐并把
+     section 平移到同一 UV 窗口.
+   - 球面域: `SweptFaceDomain::classify_sphere` 用 3D 闭边界在球面上的
+     定向绕数 (立体投影 + 环左/右侧) 判定, 绕开周期缝分支丢失.
+   - 薄片/面体布尔: 单面体保持 face-only, 共面薄片间按内/外判定保留,
+     `validate` 与测量支持无实体面体; 结果壳体不含退化边连接.
+3. 测量与几何体: `Body::solid_all_faces` 汇总外/空腔壳; 环面面面积/体积
+   用边界 Green 积分 (整环面退化为闭式); 圆锥面面积用边界积分; 修正球/
+   锥/环面域与 `ef.rs` 环面交线支路; `mkface` 支持矩形窗口与 wire 形式.
+4. DRAW 图元/变换: 锥体改为单侧壁+端盖拓扑 (`cone_body` /
+   `apex_cone_body`), 箱体面顺序按参考, `psphere` 支持 placement plane,
+   `prism` 支持 SemiInf 近似并修正面朝向/退化边, `props` 支持 face-only
+   面积与空腔壳测量.
+
+### 85.3 分歧/挂账
+
+- DRAW 七网格最终结果: `bcommon`/`bfuse`/`bcut`/`bopcommon`/`bopcut`/
+  `boptuc` 全绿; `bopfuse_simple` 372 passed / 1 failed (`ZP6` 三环面并),
+  `ZP6` 为已知 TODO 案, 残因是 torus-torus 周期缝两侧小区域的 UV 环粘合
+  仍缺跨缝合并 (当前拆出的区域少一半内部小片), 与几何引擎测量无关.
+- `mkface` 窗口形式当前仅平面; wire 形式复制边环并把平面环定向到面法向.
+- 薄片布尔仅覆盖共面单面体 (hollow/sheet face-face) 的 Common/Cut/Fuse
+  基本语义; 非共面薄片与曲面薄片尚未展开.
+- 环面面测量对边界含反向重复 seam 的整环面使用闭式; 裁剪环面使用边界
+  积分, 若边界 pcurve 分支缺失仍依赖最近周期分支.
+
+**验证**: `cargo test -p ocad-modeling --test builder_staged` 3 passed
+(77/77 全阶段); `cargo test -p ocad-topoalgo --test pf_staged` 2 passed;
+`cargo test -p ocad-draw --test pin_intss_tolerance` ok; `cargo xtask ci`
+绿; DRAW 网格结果见 `temp/draw-b-simple/v21`.

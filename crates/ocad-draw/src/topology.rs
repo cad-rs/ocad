@@ -41,7 +41,7 @@ fn traversal_end(topo: &ocad_topo::Topology, use_: &EdgeUse) -> Option<VertexId>
 /// The reference stores the wire's use order at construction; the ocad
 /// wire body keeps bare edges, so the order is re-derived here (the same
 /// sewing rule the reference's wire builder applies).
-fn sew_loop(body: &Body) -> Result<Loop, String> {
+pub(crate) fn sew_loop(body: &Body) -> Result<Loop, String> {
     let topo = body.topo();
     let n = topo.len_edges();
     if n == 0 {
@@ -87,7 +87,10 @@ fn sew_loop(body: &Body) -> Result<Loop, String> {
 
 /// Copies a body's vertices and edges into a fresh builder (the geometry
 /// and ranges as stored; ids remap one-to-one because the copy is whole).
-fn copy_vertices_and_edges(builder: &mut BodyBuilder, body: &Body) -> Result<(), String> {
+pub(crate) fn copy_vertices_and_edges(
+    builder: &mut BodyBuilder,
+    body: &Body,
+) -> Result<(), String> {
     let topo = body.topo();
     for k in 0..topo.len_vertices() as u32 {
         let p = body
@@ -227,7 +230,7 @@ fn loop_samples(body: &Body, loop_: &Loop, per_edge: usize) -> Option<Vec<Point3
 
 /// The signed area vector of the loop (Green's theorem over the polygon
 /// through the samples): `0.5 * sum(p_i x p_{i+1})`, ring closed.
-fn loop_area_vector(body: &Body, loop_: &Loop) -> Vector3<f64> {
+pub(crate) fn loop_area_vector(body: &Body, loop_: &Loop) -> Vector3<f64> {
     let mut points = Vec::new();
     for use_ in &loop_.uses {
         let Ok(geometry) = body.edge(use_.edge) else {
@@ -396,6 +399,14 @@ pub fn add(session: &mut Session, args: &[String]) -> Result<String, String> {
     Ok(String::new())
 }
 
+/// Reverses one loop's traversal in place.
+fn reverse_loop(uses: &mut [EdgeUse]) {
+    uses.reverse();
+    for use_ in uses.iter_mut() {
+        use_.sense = use_.sense.flipped();
+    }
+}
+
 /// OCCT `prism result base dx dy dz [Copy | Inf | Seminf]` — the linear
 /// sweep of a face into a solid: one wall face per boundary edge, then the
 /// base face and its translated twin as the caps (walls first, caps last,
@@ -408,20 +419,37 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
         return Err("Syntax error".to_string());
     };
     let v = triple_at(session, args, 2)?;
-    // The trailing selector: only the copy form is carried (an infinite
-    // prism has no bounded ocad carrier form yet).
+    // The trailing selector: Copy is the finite prism; SemiInf extends
+    // along the direction without a far cap (approximated by a bounded
+    // sweep long past any practical operand extent); Inf stays refused.
+    let mut semi_infinite = false;
     if let Some(flag) = args.get(5) {
         let key = flag.as_bytes().first().copied().unwrap_or(0);
-        if matches!(key, b'i' | b'I' | b's' | b'S') {
-            return Err("prism: the infinite forms are not supported".to_string());
+        match key {
+            b's' | b'S' => semi_infinite = true,
+            b'i' | b'I' => return Err("prism: the infinite forms are not supported".to_string()),
+            _ => {}
         }
     }
     if !single_face(&base) {
         return Err("Syntax error".to_string());
     }
-    let direction = Vector3::new(v[0], v[1], v[2]);
+    let mut direction = Vector3::new(v[0], v[1], v[2]);
     if !direction.norm().is_finite() || direction.norm() <= 0.0 {
         return Err("prism: null direction".to_string());
+    }
+    if semi_infinite {
+        let topo = base.topo();
+        let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for k in 0..topo.len_vertices() as u32 {
+            if let Ok(p) = base.point(VertexId(k)) {
+                lo = lo.inf(&p);
+                hi = hi.sup(&p);
+            }
+        }
+        let extent = (hi - lo).norm();
+        direction *= 1.0e3 * extent.max(1.0);
     }
     let shift = Rigid3::new(Matrix3::identity(), direction);
     let t = t();
@@ -450,6 +478,42 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
                 .collect(),
         })
         .collect();
+    let unit = direction / direction.norm();
+    let base_plane = match &geometry.surface {
+        Surface::Plane(pl) => Some(pl.clone()),
+        _ => match geometry.surface.analytic_primitive() {
+            Some(ocad_geom::AnalyticSurface::Plane(pl)) => Some(pl),
+            _ => None,
+        },
+    };
+    let base_outward = base_plane.as_ref().and_then(|pl| {
+        let n = pl.normal();
+        let n = if geometry.sense { n } else { -n };
+        (unit.dot(&n).abs() > 1.0e-9).then_some(n)
+    });
+    let mut base_loops = composed.clone();
+    if let Some(n_out) = base_outward {
+        let outward_base = if unit.dot(&n_out) < 0.0 {
+            n_out
+        } else {
+            -n_out
+        };
+        let plane_normal = base_plane.as_ref().map(|pl| pl.normal()).unwrap_or(n_out);
+        let target_sign = if plane_normal.dot(&outward_base) > 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let mut current_sign = if geometry.sense { 1.0 } else { -1.0 };
+        if flip_uses {
+            current_sign = -current_sign;
+        }
+        if current_sign != target_sign {
+            for lp in &mut base_loops {
+                reverse_loop(&mut lp.uses);
+            }
+        }
+    }
 
     let mut builder = BodyBuilder::new();
     // Vertices: the base ring first, then their translated twins (ids
@@ -507,17 +571,19 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
 
     // The walls: one face per distinct boundary edge (in loop order), the
     // extrusion surface of the edge's curve along the sweep direction.
-    let unit = direction / direction.norm();
     let travel = direction.norm();
     let mut seen = std::collections::BTreeSet::new();
     let mut wall_faces = Vec::new();
-    for loop_ in &composed {
+    for loop_ in &base_loops {
         for use_ in &loop_.uses {
             if !seen.insert(use_.edge) {
                 continue;
             }
             let k = use_.edge.0;
             let g = &base_e[k as usize].1;
+            if g.degenerated {
+                continue;
+            }
             let start = topo.edge_start(use_.edge).expect("edge endpoints");
             let end = topo.edge_end(use_.edge).expect("edge endpoints");
             let (p_start, p_end) = (
@@ -558,7 +624,7 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
             // ring).
             let profile_edge = base_e[k as usize].0;
             let twin_edge = top_e[k as usize];
-            let uses = if use_.sense.is_forward() {
+            let mut uses = if use_.sense.is_forward() {
                 vec![
                     EdgeUse {
                         edge: profile_edge,
@@ -600,8 +666,36 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
             let surface = Surface::Extrusion(
                 ExtrusionSurface::try_new(g.curve.clone(), direction).map_err(|e| e.to_string())?,
             );
+            let (mut uses, wall_sense) = if base_outward.is_some() {
+                let range = g.range;
+                let mid = 0.5 * (range.0 + range.1);
+                let raw_t = g.curve.derivative(mid).map_err(|e| e.to_string())?;
+                let t_loop = if use_.sense.is_forward() {
+                    raw_t
+                } else {
+                    -raw_t
+                };
+                let desired = unit.cross(&t_loop).normalize();
+                let param_normal = g
+                    .curve
+                    .derivative(mid)
+                    .map_err(|e| e.to_string())?
+                    .cross(&unit)
+                    .normalize();
+                reverse_loop(&mut uses);
+                (uses, param_normal.dot(&desired) > 0.0)
+            } else {
+                (uses, true)
+            };
             let face = builder
-                .add_face(surface, true, vec![Loop { uses }], &t)
+                .add_face(
+                    surface,
+                    wall_sense,
+                    vec![Loop {
+                        uses: std::mem::take(&mut uses),
+                    }],
+                    &t,
+                )
                 .map_err(|e| e.to_string())?;
             wall_faces.push(face);
         }
@@ -610,22 +704,51 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
     // The caps: the base face and its translated twin (base edges on the
     // bottom, twin edges on the top). The sense follows the sweep: the
     // outward side of the twin cap is along the direction.
-    let bottom_sense = geometry.sense;
-    let top_sense = geometry.sense;
-    let bottom_loops = composed.clone();
-    let top_loops: Vec<Loop> = composed
-        .iter()
-        .map(|l| Loop {
-            uses: l
-                .uses
+    let (bottom_sense, top_sense, bottom_loops, top_loops) = if let Some(n_out) = base_outward {
+        let outward_base = if unit.dot(&n_out) < 0.0 {
+            n_out
+        } else {
+            -n_out
+        };
+        let plane_normal = base_plane.as_ref().map(|pl| pl.normal()).unwrap_or(n_out);
+        let bottom_sense = plane_normal.dot(&outward_base) > 0.0;
+        let top_sense = !bottom_sense;
+        let top_loops: Vec<Loop> = base_loops
+            .iter()
+            .map(|l| {
+                let mut uses: Vec<EdgeUse> = l
+                    .uses
+                    .iter()
+                    .map(|u| EdgeUse {
+                        edge: top_e[u.edge.0 as usize],
+                        sense: u.sense,
+                    })
+                    .collect();
+                reverse_loop(&mut uses);
+                Loop { uses }
+            })
+            .collect();
+        (bottom_sense, top_sense, base_loops.clone(), top_loops)
+    } else {
+        (
+            geometry.sense,
+            geometry.sense,
+            base_loops.clone(),
+            base_loops
                 .iter()
-                .map(|u| EdgeUse {
-                    edge: top_e[u.edge.0 as usize],
-                    sense: u.sense,
+                .map(|l| Loop {
+                    uses: l
+                        .uses
+                        .iter()
+                        .map(|u| EdgeUse {
+                            edge: top_e[u.edge.0 as usize],
+                            sense: u.sense,
+                        })
+                        .collect(),
                 })
                 .collect(),
-        })
-        .collect();
+        )
+    };
     let cap_bottom = builder
         .add_face(geometry.surface.clone(), bottom_sense, bottom_loops, &t)
         .map_err(|e| e.to_string())?;

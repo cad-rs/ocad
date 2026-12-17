@@ -216,24 +216,96 @@ pub fn mkface(session: &mut Session, args: &[String]) -> Result<String, String> 
     let Some(surf) = session.surface(&args[1]) else {
         return Err(format!("{} is not a surface", args[1]));
     };
-    if args.len() != 2 {
-        return Err("mkface: only the natural face form is carried".to_string());
-    }
-    session.set_shape(&args[0], build_face_body(surf));
+    let body = match args.len() {
+        2 => build_face_body(surf),
+        3 | 4 => {
+            let Some(wire) = session.shape(&args[2]) else {
+                return Err(format!("{} is not a shape", args[2]));
+            };
+            if wire.topo().len_faces() != 0 || wire.topo().len_edges() == 0 {
+                return Err("mkface: wire form needs an edge-only wire".to_string());
+            }
+            let loop_ = crate::topology::sew_loop(&wire)?;
+            let mut loop_ = loop_;
+            if let Surface::Plane(plane) = &surf.surface {
+                let area = crate::topology::loop_area_vector(&wire, &loop_);
+                if area.dot(&plane.normal()) < 0.0 {
+                    loop_.uses.reverse();
+                    for use_ in &mut loop_.uses {
+                        use_.sense = use_.sense.flipped();
+                    }
+                }
+            }
+            let mut builder = BodyBuilder::new();
+            crate::topology::copy_vertices_and_edges(&mut builder, &wire)?;
+            builder
+                .add_face(surf.surface, true, vec![loop_], &t())
+                .map_err(|e| format!("mkface: {e}"))?;
+            builder.build()
+        }
+        6 => {
+            let u1 = crate::session::real(session, &args[2])?;
+            let u2 = crate::session::real(session, &args[3])?;
+            let v1 = crate::session::real(session, &args[4])?;
+            let v2 = crate::session::real(session, &args[5])?;
+            let (u_lo, u_hi) = if u1 <= u2 { (u1, u2) } else { (u2, u1) };
+            let (v_lo, v_hi) = if v1 <= v2 { (v1, v2) } else { (v2, v1) };
+            let Surface::Plane(plane) = &surf.surface else {
+                return Err("mkface: the windowed form is carried for planes".to_string());
+            };
+            let corners = [
+                plane.point(u_lo, v_lo),
+                plane.point(u_hi, v_lo),
+                plane.point(u_hi, v_hi),
+                plane.point(u_lo, v_hi),
+            ];
+            let mut builder = BodyBuilder::new();
+            let verts: Vec<_> = corners.iter().map(|&p| builder.add_vertex(p)).collect();
+            let mut uses = Vec::with_capacity(4);
+            for k in 0..4 {
+                let p0 = corners[k];
+                let p1 = corners[(k + 1) % 4];
+                let dir = p1 - p0;
+                let len = dir.norm();
+                if len <= 1.0e-12 {
+                    continue;
+                }
+                let line =
+                    ocad_geom::Line3::try_new(p0, dir / len).map_err(|e| format!("mkface: {e}"))?;
+                let edge = builder
+                    .add_edge_unchecked(
+                        Curve3::Line(line),
+                        (0.0, len),
+                        verts[k],
+                        verts[(k + 1) % 4],
+                        t().linear,
+                    )
+                    .map_err(|e| format!("mkface: {e}"))?;
+                uses.push(ocad_topo::EdgeUse {
+                    edge,
+                    sense: ocad_topo::Sense::Forward,
+                });
+            }
+            builder
+                .add_face(surf.surface, true, vec![ocad_topo::Loop { uses }], &t())
+                .map_err(|e| format!("mkface: {e}"))?;
+            builder.build()
+        }
+        _ => return Err("mkface: wrong argument count".to_string()),
+    };
+    session.set_shape(&args[0], body);
     Ok(String::new())
 }
 
 /// The one-natural-face body (the OCCT natural-face builder arm): a
-/// faceless-loop body wrapped by the shared shell/solid finisher. A trim
-/// window carried by the source surface stays on the face as its
-/// rectangular domain restriction.
+/// face-only body carrying any trim window from the source carrier.
 fn build_face_body(surf: CarrierSurface) -> Body {
     let window = surf.window;
     let mut builder = BodyBuilder::new();
     let face = builder
         .add_face(surf.surface, true, vec![], &t())
         .expect("a natural face always builds");
-    let mut body = crate::bodies::finish(builder, vec![face]);
+    let mut body = builder.build();
     let _ = body.set_face_window(face, window);
     body
 }

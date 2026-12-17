@@ -158,7 +158,7 @@ pub fn run(filter: Option<&str>) -> Result<(), String> {
             ocad_modeling::BoolOp::Cut => "cut",
             ocad_modeling::BoolOp::Common => "common",
         };
-        match ocad_modeling::boolean(op, &a, &b, &t) {
+        match ocad_modeling::boolean_with_builder(op, &a, &b, &t) {
             Ok(result) => {
                 let actual =
                     ocad_topoalgo::solid_volume(&result, SolidId(0), &t).unwrap_or(f64::NAN);

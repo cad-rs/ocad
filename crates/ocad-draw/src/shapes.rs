@@ -552,17 +552,31 @@ pub fn psphere(session: &mut Session, args: &[String]) -> Result<String, String>
     // `psphere name [plane] R ...`: the placement-variable form carries
     // the frame in a DRAW variable; our slice keeps the default frame
     // and reads the radius after it.
-    let radius_slot = if args.len() >= 3 && args[1].parse::<f64>().is_err() {
-        // A variable name, not a number: the placement-variable form.
-        2
+    let plane_name = if args.len() >= 3 && args[1].parse::<f64>().is_err() {
+        Some(args[1].as_str())
     } else {
-        1
+        None
     };
+    let radius_slot = if plane_name.is_some() { 2 } else { 1 };
     let r = crate::session::real(session, &args[radius_slot]).unwrap_or(0.0);
     if !r.is_finite() || r <= 0.0 {
         return Err("psphere: radius must be positive".to_string());
     }
-    let body = crate::bodies::sphere_body(r)?;
+    let base = crate::bodies::sphere_body(r)?;
+    let body = if let Some(name) = plane_name {
+        let Some(carrier) = session.surface(name) else {
+            return Err("psphere: unknown placement plane".to_string());
+        };
+        let Surface::Plane(plane) = carrier.surface else {
+            return Err("psphere: placement must be a plane".to_string());
+        };
+        let rotation =
+            nalgebra::Matrix3::from_columns(&[plane.u_dir(), plane.v_dir(), plane.normal()]);
+        let rigid = ocad_math::Rigid3::new(rotation, plane.origin().coords);
+        ocad_build::transformed_body(&base, &rigid)
+    } else {
+        base
+    };
     session.set_shape(&args[0], body);
     Ok(String::new())
 }

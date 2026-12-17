@@ -14,7 +14,10 @@ use ocad_brep::{Body, Curve3, Surface};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeUse, FaceUse, SolidId};
 
-use crate::domain::{DomainError, loop_uv_signed_area, planar_loop_area_along, surface_to_uv};
+use crate::domain::{
+    DomainError, loop_uv_signed_area, loop_uv_signed_area_sampled, planar_loop_area_along,
+    surface_to_uv,
+};
 
 /// Measurement failures, all typed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -34,6 +37,20 @@ fn domain_map(e: DomainError) -> MeasureError {
     }
 }
 
+fn signed_uv_area(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    loop_index: usize,
+) -> Result<f64, MeasureError> {
+    match loop_uv_signed_area(body, face, loop_index) {
+        Ok(area) => Ok(area),
+        Err(DomainError::Unsupported) => {
+            loop_uv_signed_area_sampled(body, face, loop_index).map_err(domain_map)
+        }
+        Err(e) => Err(domain_map(e)),
+    }
+}
+
 /// Signed volume contribution of one face of the shell (E-04): the exact
 /// divergence integral `(1/3) * integral p . n_out dA` over that face.
 /// The sum over the shell is [`solid_volume`]; callers instrument
@@ -44,32 +61,35 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
         .topo()
         .face_loops(use_.face)
         .ok_or(MeasureError::Missing)?;
+    if let Some(s) = crate::domain::plane_view(&geometry.surface) {
+        // p . n_out is constant over a plane: the face integral is
+        // (offset of the plane along n_out) times the signed area.
+        let n = s.normal();
+        let n_out = body.face_outward_normal(use_.face, n);
+        let offset = n_out.dot(&s.origin().coords);
+        let mut area = 0.0;
+        for loop_index in 0..loops.len() {
+            area +=
+                planar_loop_area_along(body, use_.face, loop_index, n_out).map_err(domain_map)?;
+        }
+        return Ok(offset * area / 3.0);
+    }
+    if let Some(cyl) = match &geometry.surface {
+        Surface::Cylinder(s) => Some(s.clone()),
+        Surface::Extrusion(e) => e.as_cylinder(),
+        _ => None,
+    } {
+        // p . n_out = +/- R on the lateral surface (the anchor is on the
+        // axis), with the sign carried by the loop orientation:
+        // orient_face_loops already ran the loops to the outward frame, so
+        // the integral is exactly R^2 times the oriented uv area.
+        let mut uv_area = 0.0;
+        for loop_index in 0..loops.len() {
+            uv_area += signed_uv_area(body, use_.face, loop_index)?;
+        }
+        return Ok(cyl.radius() * cyl.radius() * uv_area / 3.0);
+    }
     match &geometry.surface {
-        Surface::Plane(s) => {
-            // p . n_out is constant over a plane: the face integral is
-            // (offset of the plane along n_out) times the signed area.
-            let n = s.normal();
-            let n_out = body.face_outward_normal(use_.face, n);
-            let offset = n_out.dot(&s.origin().coords);
-            let mut area = 0.0;
-            for loop_index in 0..loops.len() {
-                area += planar_loop_area_along(body, use_.face, loop_index, n_out)
-                    .map_err(domain_map)?;
-            }
-            Ok(offset * area / 3.0)
-        }
-        Surface::Cylinder(s) => {
-            // p . n_out = +/- R on the lateral surface (the anchor is
-            // on the axis), with the sign carried by the loop
-            // orientation: orient_face_loops already ran the loops to
-            // the outward frame, so the integral is exactly R^2 times
-            // the oriented uv area (hole walls enter negative).
-            let mut uv_area = 0.0;
-            for loop_index in 0..loops.len() {
-                uv_area += loop_uv_signed_area(body, use_.face, loop_index).map_err(domain_map)?;
-            }
-            Ok(s.radius() * s.radius() * uv_area / 3.0)
-        }
         Surface::Cone(s) => {
             // The lateral frustum wall, apex A, v the axial distance from
             // A: n_out dA = sense * v * k (r(u) - k a) du dv, k =
@@ -104,14 +124,25 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
             Ok(sense * r * r * r * 4.0 * std::f64::consts::PI / 3.0)
         }
         Surface::Torus(s) => {
-            // The crown integral over the natural bounds:
-            //   p . (Du x Dv) = r (R + r cos v) (R cos v + r),
-            // and over [0, 2 pi]^2 the v integral is 3 pi R r while u
-            // adds 2 pi: one third closes to the identity 2 pi^2 R r^2.
-            let sense = if geometry.sense { 1.0 } else { -1.0 };
             let big = s.major_radius();
             let small = s.minor_radius();
-            Ok(sense * 2.0 * std::f64::consts::PI * std::f64::consts::PI * big * small * small)
+            if torus_loops_cancel(loops) {
+                let sense = if geometry.sense { 1.0 } else { -1.0 };
+                return Ok(sense
+                    * 2.0
+                    * std::f64::consts::PI
+                    * std::f64::consts::PI
+                    * big
+                    * small
+                    * small);
+            }
+            let surface = Surface::Torus(s.clone());
+            let pot = |v: f64| {
+                -(small / 3.0)
+                    * ((big * big + small * small) * v.sin()
+                        + big * small * (1.5 * v + 0.25 * (2.0 * v).sin()))
+            };
+            torus_loop_integral(body, &surface, loops, &pot)
         }
         _ => Err(MeasureError::Unsupported),
     }
@@ -222,7 +253,9 @@ fn cone_v_bounds(
 /// Exact signed volume of the solid bounded by one shell. Positive iff the
 /// faces are oriented outwards.
 pub fn solid_volume(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, MeasureError> {
-    let faces = body.solid_faces(solid).map_err(|_| MeasureError::Missing)?;
+    let faces = body
+        .solid_all_faces(solid)
+        .map_err(|_| MeasureError::Missing)?;
     faces.iter().map(|use_| face_volume(body, use_, t)).sum()
 }
 
@@ -248,6 +281,13 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
     if loops.is_empty() {
         return natural_area(&geometry.surface);
     }
+    if crate::domain::plane_view(&geometry.surface).is_some() {
+        let mut area = 0.0;
+        for loop_index in 0..loops.len() {
+            area += signed_uv_area(body, use_.face, loop_index)?;
+        }
+        return Ok(area.abs());
+    }
     // The swept carriers: the boundary integral of the metric density's
     // antiderivative over each loop's uv image (the uv-area pre-pass
     // below only serves the analytic scalings, which the swept density
@@ -263,20 +303,74 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
         }
         return Ok(total.abs());
     }
+    if let Surface::Sphere(s) = &geometry.surface {
+        return sphere_face_area(body, use_.face, s);
+    }
     let mut uv_area = 0.0;
     for loop_index in 0..loops.len() {
-        uv_area += loop_uv_signed_area(body, use_.face, loop_index).map_err(domain_map)?;
+        uv_area += signed_uv_area(body, use_.face, loop_index)?;
     }
     match &geometry.surface {
         Surface::Plane(_) => Ok(uv_area.abs()),
         Surface::Cylinder(s) => Ok(s.radius() * uv_area.abs()),
-        // The lateral wall's dA = v k sqrt(1 + k^2) du dv; the loop uv area
-        // is the (u-window) x (v-window) rectangle, so the area scales it
-        // by k sqrt(1 + k^2) times the window's mid-v.
+        // The lateral wall's dA = |v| |k| sqrt(1 + k^2) du dv over the
+        // trimmed uv domain: Green's theorem along the boundary loops with
+        // F(v) = |k| sqrt(1 + k^2) v |v| / 2, F'(v) = |v| |k| sqrt(1 + k^2).
         Surface::Cone(s) => {
-            let (v0, v1) = cone_v_bounds(body, use_.face, s)?;
-            let k = s.semi_angle().tan();
-            Ok(k * (1.0 + k * k).sqrt() * uv_area.abs() * (v0 + v1) / 2.0)
+            let tau = std::f64::consts::TAU;
+            let k = s.semi_angle().tan().abs();
+            let scale = k * (1.0 + k * k).sqrt();
+            let surface = Surface::Cone(s.clone());
+            let mut total = 0.0;
+            for loop_ in loops {
+                let uses = &loop_.uses;
+                let mut prev: Option<(f64, f64)> = None;
+                for use_ in uses {
+                    let edge_geometry = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+                    if edge_geometry.degenerated {
+                        continue;
+                    }
+                    let (t0, t1) = edge_geometry.range;
+                    let (start, end) = if use_.sense.is_forward() {
+                        (t0, t1)
+                    } else {
+                        (t1, t0)
+                    };
+                    const STEPS: usize = 64;
+                    for step in 0..=STEPS {
+                        let param = if step == STEPS {
+                            end
+                        } else {
+                            start + (end - start) * step as f64 / STEPS as f64
+                        };
+                        let p = edge_geometry
+                            .curve
+                            .point(param)
+                            .map_err(|_| MeasureError::Missing)?;
+                        let (raw_u, raw_v) = surface_to_uv(&surface, p).map_err(domain_map)?;
+                        match prev {
+                            None => prev = Some((raw_u, raw_v)),
+                            Some((pu, pv)) => {
+                                let u = raw_u + ((pu - raw_u) / tau).round() * tau;
+                                let pot = |vv: f64| 0.5 * scale * vv * vv.abs();
+                                total += 0.5 * (pot(pv) + pot(raw_v)) * (u - pu);
+                                prev = Some((u, raw_v));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(total.abs())
+        }
+        Surface::Torus(s) => {
+            let big = s.major_radius();
+            let small = s.minor_radius();
+            if torus_loops_cancel(loops) {
+                return Ok(4.0 * std::f64::consts::PI * std::f64::consts::PI * big * small);
+            }
+            let surface = Surface::Torus(s.clone());
+            let pot = |v: f64| -small * (big * v + small * v.sin());
+            Ok(torus_loop_integral(body, &surface, loops, &pot)?.abs())
         }
         // The swept carriers: the boundary integral of the metric
         // density's antiderivative over each loop's uv image.
@@ -297,6 +391,116 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
             Ok(total.abs())
         }
         _ => Err(MeasureError::Unsupported),
+    }
+}
+
+/// Area of one spherical face by the solid-angle line integral
+/// (`a` is a reference direction chosen away from the loop; the result is
+/// the face area modulo the full-sphere solid angle `4 pi`).
+fn sphere_face_area(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    sphere: &ocad_geom::Sphere,
+) -> Result<f64, MeasureError> {
+    let geometry = body.face(face).map_err(|_| MeasureError::Missing)?;
+    let orientation = if geometry.sense { 1.0 } else { -1.0 };
+    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
+    let radius = sphere.radius();
+    let center = sphere.center();
+    let local = |p: nalgebra::Point3<f64>| -> nalgebra::Vector3<f64> { p.coords - center.coords };
+    let unit = |p: nalgebra::Point3<f64>| -> nalgebra::Vector3<f64> { local(p) / radius };
+    let mut edges = Vec::new();
+    for uses in loops.iter() {
+        for use_ in &uses.uses {
+            let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            let (t0, t1) = edge.range;
+            let (start, end) = if use_.sense.is_forward() {
+                (t0, t1)
+            } else {
+                (t1, t0)
+            };
+            edges.push((&edge.curve, start, end));
+        }
+    }
+    if edges.is_empty() {
+        return Ok(4.0 * std::f64::consts::PI * radius * radius);
+    }
+    // Reference directions for the solid-angle field; pick the one whose
+    // antipode sits farthest from every boundary sample.
+    let candidates: [(f64, f64, f64); 13] = [
+        (1.0, 0.0, 0.0),
+        (-1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.0, -1.0, 0.0),
+        (0.0, 0.0, 1.0),
+        (0.0, 0.0, -1.0),
+        (0.5773502691896258, 0.5773502691896258, 0.5773502691896258),
+        (-0.5773502691896258, 0.5773502691896258, 0.5773502691896258),
+        (0.5773502691896258, -0.5773502691896258, 0.5773502691896258),
+        (0.5773502691896258, 0.5773502691896258, -0.5773502691896258),
+        (-0.5773502691896258, -0.5773502691896258, 0.5773502691896258),
+        (-0.5773502691896258, 0.5773502691896258, -0.5773502691896258),
+        (0.5773502691896258, -0.5773502691896258, -0.5773502691896258),
+    ];
+    let mut samples = Vec::new();
+    for &(curve, start, end) in &edges {
+        for step in 0..=8 {
+            let t = start + (end - start) * step as f64 / 8.0;
+            if let Ok(p) = curve.point(t) {
+                samples.push(unit(p));
+            }
+        }
+    }
+    let mut best_a = nalgebra::Vector3::new(1.0, 0.0, 0.0);
+    let mut best_margin = -1.0f64;
+    for (x, y, z) in candidates {
+        let a = nalgebra::Vector3::new(x, y, z);
+        let margin = samples
+            .iter()
+            .map(|q| 1.0 + q.dot(&a))
+            .fold(f64::INFINITY, f64::min);
+        if margin > best_margin {
+            best_margin = margin;
+            best_a = a;
+        }
+    }
+    const STEPS: usize = 128;
+    let mut total: f64 = 0.0;
+    for &(curve, start, end) in &edges {
+        let mut integral = 0.0;
+        for step in 0..=STEPS {
+            let t = start + (end - start) * step as f64 / STEPS as f64;
+            let weight = if step == 0 || step == STEPS {
+                1.0
+            } else if step % 2 == 0 {
+                2.0
+            } else {
+                4.0
+            };
+            let p = curve.point(t).map_err(|_| MeasureError::Missing)?;
+            let dp = curve.derivative(t).map_err(|_| MeasureError::Missing)?;
+            let q = unit(p);
+            // Unit-sphere solid-angle form times R^2:
+            // ((p x dp) . a) / (1 + (p/R) . a) * (dt / R? no: p x dp is R^2 q x dq)
+            // q x dq scales as 1/R^2 of p x dp, so with unit q this is
+            // ((p x dp) . a) / (R^2 (1 + q . a)) * R^2 = ((p x dp) . a)/(1 + q . a).
+            let numerator = local(p).cross(&dp).dot(&best_a);
+            let denom = 1.0 + q.dot(&best_a);
+            if denom.abs() > 1.0e-12 {
+                integral += weight * numerator / denom;
+            }
+        }
+        total += integral * (end - start) / (3.0 * STEPS as f64);
+    }
+    let sphere_area = 4.0 * std::f64::consts::PI * radius * radius;
+    let area = (orientation * total).rem_euclid(sphere_area);
+    if area.abs() <= 1.0e-9 * sphere_area && total.abs() <= 1.0e-9 * sphere_area {
+        Ok(sphere_area)
+    } else {
+        Ok(area)
     }
 }
 
@@ -332,9 +536,87 @@ fn natural_area(surface: &Surface) -> Result<f64, MeasureError> {
     Ok(total * half_u * half_v)
 }
 
+/// Whether every edge of these loops is traversed equally in both
+/// directions (the untrimmed periodic seam ring of a whole torus face).
+fn torus_loops_cancel(loops: &[ocad_topo::Loop]) -> bool {
+    let mut balance: std::collections::BTreeMap<ocad_topo::EdgeId, i32> =
+        std::collections::BTreeMap::new();
+    let mut any = false;
+    for loop_ in loops {
+        for use_ in &loop_.uses {
+            any = true;
+            let entry = balance.entry(use_.edge).or_insert(0);
+            *entry += if use_.sense.is_forward() { 1 } else { -1 };
+        }
+    }
+    any && balance.values().all(|&v| v == 0)
+}
+
+/// Green boundary integral of a torus carrier's density antiderivative
+/// along all face loops, in traversal order; the loop closure is included
+/// with the nearest whole-period branch.
+fn torus_loop_integral(
+    body: &Body,
+    surface: &Surface,
+    loops: &[ocad_topo::Loop],
+    pot: &dyn Fn(f64) -> f64,
+) -> Result<f64, MeasureError> {
+    let tau = std::f64::consts::TAU;
+    let mut total = 0.0;
+    for loop_ in loops {
+        let mut prev: Option<(f64, f64)> = None;
+        let mut start: Option<(f64, f64)> = None;
+        for use_ in &loop_.uses {
+            let edge_geometry = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            if edge_geometry.degenerated {
+                continue;
+            }
+            let (t0, t1) = edge_geometry.range;
+            let (start_p, end_p) = if use_.sense.is_forward() {
+                (t0, t1)
+            } else {
+                (t1, t0)
+            };
+            const STEPS: usize = 64;
+            for step in 0..=STEPS {
+                let param = if step == STEPS {
+                    end_p
+                } else {
+                    start_p + (end_p - start_p) * step as f64 / STEPS as f64
+                };
+                let p = edge_geometry
+                    .curve
+                    .point(param)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (raw_u, raw_v) = surface_to_uv(surface, p).map_err(domain_map)?;
+                match prev {
+                    None => {
+                        prev = Some((raw_u, raw_v));
+                        start = Some((raw_u, raw_v));
+                    }
+                    Some((pu, pv)) => {
+                        let u = raw_u + ((pu - raw_u) / tau).round() * tau;
+                        let v = raw_v + ((pv - raw_v) / tau).round() * tau;
+                        total += 0.5 * (pot(pv) + pot(v)) * (u - pu);
+                        prev = Some((u, v));
+                    }
+                }
+            }
+        }
+        if let (Some((pu, pv)), Some((su, sv))) = (prev, start) {
+            let u = su + ((pu - su) / tau).round() * tau;
+            let v = sv + ((pv - sv) / tau).round() * tau;
+            total += 0.5 * (pot(pv) + pot(v)) * (u - pu);
+        }
+    }
+    Ok(total)
+}
+
 /// Exact boundary area of one solid (the `sprops` mass).
 pub fn solid_area(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, MeasureError> {
-    let faces = body.solid_faces(solid).map_err(|_| MeasureError::Missing)?;
+    let faces = body
+        .solid_all_faces(solid)
+        .map_err(|_| MeasureError::Missing)?;
     faces.iter().map(|use_| face_area(body, use_, t)).sum()
 }
 
@@ -344,7 +626,9 @@ pub fn solid_area(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, Me
 /// caliber. The `skip_shared` caliber (each edge once) is
 /// [`solid_length_shared`].
 pub fn solid_length(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, MeasureError> {
-    let faces = body.solid_faces(solid).map_err(|_| MeasureError::Missing)?;
+    let faces = body
+        .solid_all_faces(solid)
+        .map_err(|_| MeasureError::Missing)?;
     let mut total = 0.0;
     for use_ in faces {
         let loops = body
@@ -367,7 +651,9 @@ pub fn solid_length_shared(
     solid: SolidId,
     _t: &Tolerances,
 ) -> Result<f64, MeasureError> {
-    let faces = body.solid_faces(solid).map_err(|_| MeasureError::Missing)?;
+    let faces = body
+        .solid_all_faces(solid)
+        .map_err(|_| MeasureError::Missing)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut total = 0.0;
     for use_ in faces {

@@ -36,6 +36,7 @@ pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String>
     // asserts on).
     let mut origin = [0.0f64; 3];
     let mut sizes = [0.0f64; 3];
+    let mut max_corner: Option<[f64; 3]> = None;
     let mut numeric_origin = false;
     let mut preview_flag = false;
     let mut i = 1usize;
@@ -54,17 +55,12 @@ pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String>
             origin = triple_at(args, i + 1, session)?;
             i += 4;
         } else if flag == "-max" {
-            let hi = triple_at(args, i + 1, session)?;
-            for (k, slot) in sizes.iter_mut().enumerate() {
-                *slot = (hi[k] - origin[k]).abs();
-            }
+            max_corner = Some(triple_at(args, i + 1, session)?);
             numeric_origin = true;
             i += 4;
         } else if flag == "-size" {
             let given = triple_at(args, i + 1, session)?;
-            for (k, slot) in sizes.iter_mut().enumerate() {
-                *slot = given[k].abs();
-            }
+            sizes = given;
             i += 4;
         } else if flag == "-preview" {
             preview_flag = true;
@@ -83,13 +79,13 @@ pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String>
                 6 => {
                     for (k, slot) in sizes.iter_mut().enumerate() {
                         origin[k] = try_real(session, &args[i + k]).unwrap_or(0.0);
-                        *slot = try_real(session, &args[i + 3 + k]).unwrap_or(0.0).abs();
+                        *slot = try_real(session, &args[i + 3 + k]).unwrap_or(0.0);
                     }
                     numeric_origin = true;
                 }
                 3 => {
                     for (k, slot) in sizes.iter_mut().enumerate() {
-                        *slot = try_real(session, &args[i + k]).unwrap_or(0.0).abs();
+                        *slot = try_real(session, &args[i + k]).unwrap_or(0.0);
                     }
                 }
                 _ => return Err("Syntax error".to_string()),
@@ -98,29 +94,41 @@ pub fn box_cmd(session: &mut Session, args: &[String]) -> Result<String, String>
         }
     }
     let _ = numeric_origin;
+    // A `-max` corner forms a min/max box with the current `-min` corner.
+    if let Some(corner) = max_corner {
+        for k in 0..3 {
+            let a = origin[k];
+            let b = corner[k];
+            origin[k] = a.min(b);
+            sizes[k] = (a - b).abs();
+        }
+    }
     // OCCT 0031336: a `-preview` box with zero extents creates the
     // lower-dimension shape the extents span — all zero: a vertex; one
     // extent: an edge; two: a planar rectangle. The reference interpreter's
     // ground truth stores the drawable (isdraw = 1) with the reduced shape.
-    let zero_count = sizes.iter().filter(|&&s| s <= 0.0).count();
+    let mut lo = [0.0f64; 3];
+    let mut hi = [0.0f64; 3];
+    for k in 0..3 {
+        let p = origin[k];
+        let q = origin[k] + sizes[k];
+        lo[k] = p.min(q);
+        hi[k] = p.max(q);
+    }
+    let span = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    let zero_count = span.iter().filter(|&&s| s <= 0.0).count();
     if zero_count > 0 {
         if !preview_flag {
             return Err("degenerate box: a size is not positive".to_string());
         }
         let body = match zero_count {
-            3 => vertex_body(origin, &t()),
-            2 => edge_body(origin, sizes, &t()),
-            _ => rectangle_body(origin, sizes, &t()),
+            3 => vertex_body(lo, &t()),
+            2 => edge_body(lo, span, &t()),
+            _ => rectangle_body(lo, span, &t()),
         };
         session.set_shape(name, body);
         return Ok(String::new());
     }
-    let lo = origin;
-    let hi = [
-        origin[0] + sizes[0],
-        origin[1] + sizes[1],
-        origin[2] + sizes[2],
-    ];
     let body: Body = box_body(lo, hi);
     session.set_shape(name, body);
     Ok(String::new())

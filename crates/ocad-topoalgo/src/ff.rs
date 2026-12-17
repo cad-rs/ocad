@@ -50,7 +50,33 @@ impl Domain {
             let b = d.dot(&pl.v_dir());
             return Some((au * a + bu * b, av * a + bv * b));
         }
-        surface_to_uv(&self.surface, p).ok()
+        let (mut u, v) = surface_to_uv(&self.surface, p).ok()?;
+        if !self.u_periodic
+            && matches!(
+                self.surface,
+                ocad_brep::Surface::Cylinder(_)
+                    | ocad_brep::Surface::Cone(_)
+                    | ocad_brep::Surface::Sphere(_)
+                    | ocad_brep::Surface::Torus(_)
+            )
+            && (u < self.u0 - 1.0e-9 || u > self.u1 + 1.0e-9)
+        {
+            let mid = 0.5 * (self.u0 + self.u1);
+            let mut best: Option<f64> = None;
+            for turns in -2..=2 {
+                let cand = u + f64::from(turns) * TAU;
+                if cand >= self.u0 - 1.0e-9
+                    && cand <= self.u1 + 1.0e-9
+                    && best.is_none_or(|b| (cand - mid).abs() < (b - mid).abs())
+                {
+                    best = Some(cand);
+                }
+            }
+            if let Some(cand) = best {
+                u = cand;
+            }
+        }
+        Some((u, v))
     }
 }
 
@@ -174,7 +200,7 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
     let canonical_surface = plane_view(&geo.surface)
         .map(ocad_brep::Surface::Plane)
         .unwrap_or_else(|| geo.surface.clone());
-    let _ = canonical_surface.analytic()?;
+    let _ = canonical_surface.analytic_primitive()?;
     let kind = kind_of_brep(&canonical_surface);
     let loops = body.topo().face_loops(fid)?;
     let mut uses: Vec<&ocad_topo::EdgeUse> = loops.iter().flat_map(|l| l.uses.iter()).collect();
@@ -273,6 +299,16 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
             })
         }
         _ => {
+            let u_periodic_surface = matches!(
+                geo.surface,
+                ocad_brep::Surface::Cylinder(_)
+                    | ocad_brep::Surface::Cone(_)
+                    | ocad_brep::Surface::Sphere(_)
+                    | ocad_brep::Surface::Torus(_)
+            );
+            let mut us: Vec<f64> = Vec::new();
+            let mut vmin = f64::INFINITY;
+            let mut vmax = f64::NEG_INFINITY;
             let mut bb = (
                 f64::INFINITY,
                 f64::NEG_INFINITY,
@@ -285,23 +321,66 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                     let t = eg.range.0 + (eg.range.1 - eg.range.0) * (i as f64) / 32.0;
                     let p = eg.curve.point(t).ok()?;
                     let (uu, vv) = surface_to_uv(&geo.surface, p).ok()?;
-                    bb.0 = bb.0.min(uu);
-                    bb.1 = bb.1.max(uu);
-                    bb.2 = bb.2.min(vv);
-                    bb.3 = bb.3.max(vv);
+                    if u_periodic_surface {
+                        us.push(uu);
+                        vmin = vmin.min(vv);
+                        vmax = vmax.max(vv);
+                    } else {
+                        bb.0 = bb.0.min(uu);
+                        bb.1 = bb.1.max(uu);
+                        bb.2 = bb.2.min(vv);
+                        bb.3 = bb.3.max(vv);
+                    }
                 }
             }
-            if !bb.0.is_finite() {
-                return None;
-            }
+            let (u0, u1, v0, v1) = if u_periodic_surface {
+                if us.is_empty() || !vmin.is_finite() {
+                    return None;
+                }
+                us.sort_by(f64::total_cmp);
+                us.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-12);
+                if us.len() == 1 {
+                    (us[0], us[0], vmin, vmax)
+                } else {
+                    let mut best_gap = -1.0;
+                    let mut best_i = 0usize;
+                    for i in 0..us.len() {
+                        let next = if i + 1 < us.len() {
+                            us[i + 1]
+                        } else {
+                            us[0] + TAU
+                        };
+                        let gap = next - us[i];
+                        if gap > best_gap {
+                            best_gap = gap;
+                            best_i = i;
+                        }
+                    }
+                    if best_gap < TAU / 4.0 {
+                        (0.0, TAU, vmin, vmax)
+                    } else {
+                        let start = us[(best_i + 1) % us.len()];
+                        let mut end = us[best_i];
+                        if end < start {
+                            end += TAU;
+                        }
+                        (start, end, vmin, vmax)
+                    }
+                }
+            } else {
+                if !bb.0.is_finite() {
+                    return None;
+                }
+                (bb.0, bb.1, bb.2, bb.3)
+            };
             Some(Domain {
                 surface: geo.surface.clone(),
                 kind,
                 plane_ref: None,
-                u0: bb.0,
-                u1: bb.1,
-                v0: bb.2,
-                v1: bb.3,
+                u0,
+                u1,
+                v0,
+                v1,
                 u_periodic: false,
             })
         }
@@ -1225,11 +1304,11 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
             engine.table.contacts_ff_mut().push(contact);
             continue;
         }
-        let Some(a1) = surface1.analytic() else {
+        let Some(a1) = surface1.analytic_primitive() else {
             engine.table.contacts_ff_mut().push(contact);
             continue;
         };
-        let Some(a2) = surface2.analytic() else {
+        let Some(a2) = surface2.analytic_primitive() else {
             engine.table.contacts_ff_mut().push(contact);
             continue;
         };

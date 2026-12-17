@@ -548,9 +548,11 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
     // orientation is region-interior-left; the shell may come out globally
     // inverted, in which case the exact volume measures negative and the
     // shell is rebuilt with every loop reversed.
-    let mixed_sheet_result = matches!(op, BoolOp::Common | BoolOp::Cut)
-        && a.solid_faces(SolidId(0)).is_err() != b.solid_faces(SolidId(0)).is_err();
-    let body = rebuild(op, a, b, &split, &regions, t, false)?;
+    let a_sheet = a.solid_faces(SolidId(0)).is_err();
+    let b_sheet = b.solid_faces(SolidId(0)).is_err();
+    let mixed_sheet_result =
+        (matches!(op, BoolOp::Common | BoolOp::Cut) && a_sheet != b_sheet) || (a_sheet && b_sheet);
+    let body = rebuild(op, a, b, &split, &regions, t, false, mixed_sheet_result)?;
     // Stage 4.5 — the empty-result falsification guard: an empty rebuilt
     // shell is refuted when witnesses place material in the operation's
     // keep set (the reference's material-lost check): the intersection
@@ -634,7 +636,7 @@ pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, B
         }
     }
     if volume < -t.linear {
-        let body = rebuild(op, a, b, &split, &regions, t, true)?;
+        let body = rebuild(op, a, b, &split, &regions, t, true, mixed_sheet_result)?;
         // Stage 5 — validate: closed shell, consistent edge use, positive
         // exact volume.
         validate(&body, t, false)?;
@@ -1064,7 +1066,10 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                 .clone();
             let window_a = face_uv_window(a, face_a, t);
             let window_b = face_uv_window(b, face_b, t);
-            let result = match (surface_a.analytic(), surface_b.analytic()) {
+            let result = match (
+                surface_a.analytic_primitive(),
+                surface_b.analytic_primitive(),
+            ) {
                 // The exact analytic ladder stays windowless (its
                 // sections are whole curves the stage trims afterwards;
                 // the windows steer only the marching tiers).
@@ -1123,7 +1128,10 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                     // lines and circles); sphere and torus contacts keep
                     // the rejection until their carriers exist.
                     let same_domain = matches!(
-                        (surface_a.analytic(), surface_b.analytic()),
+                        (
+                            surface_a.analytic_primitive(),
+                            surface_b.analytic_primitive()
+                        ),
                         (
                             Some(ocad_geom::AnalyticSurface::Plane(_)),
                             Some(ocad_geom::AnalyticSurface::Plane(_))
@@ -3228,6 +3236,21 @@ pub(crate) fn geometric_surface_normal(
             let d = point - s.center();
             (d.norm() > 1.0e-14).then(|| d.normalize())
         }
+        Surface::Torus(s) => {
+            let d = point - s.center();
+            let x = d.dot(&s.x_dir());
+            let y = d.dot(&s.y_dir());
+            let z = d.dot(&s.z_dir());
+            let rho = x.hypot(y);
+            if rho <= 1.0e-14 {
+                return None;
+            }
+            let radial = (x * s.x_dir() + y * s.y_dir()) / rho;
+            Some(
+                radial * ((rho - s.major_radius()) / s.minor_radius())
+                    + s.z_dir() * (z / s.minor_radius()),
+            )
+        }
         _ => None,
     }
 }
@@ -3315,13 +3338,21 @@ fn collect_regions(
                 .map_err(|_| BoolError::Missing)?
                 .surface
                 .clone();
-            for group in group_cycles(&cycles, &pieces, &surface, t)? {
+            let groups = group_cycles(&cycles, &pieces, &surface, t)?;
+            for group in groups {
+                let sample_uv = region_interior_uv(&group, &pieces, &surface);
+                if let Some((u, v)) = sample_uv
+                    && ocad_topoalgo::point_in_domain(own, face, u, v, t)
+                        == Ok(ocad_topoalgo::DomainSide::Outside)
+                {
+                    continue;
+                }
                 let keep = match op {
                     Some(op) => region_kept(op, own, other, side, face, &group, &pieces, t)?,
                     None => true,
                 };
                 if keep {
-                    let sample = region_interior_uv(&group, &pieces, &surface)
+                    let sample = sample_uv
                         .and_then(|(u, v)| ocad_topoalgo::uv_to_surface_point(&surface, u, v).ok())
                         .unwrap_or_else(Point3::origin);
                     // Cycle uses carry this face's uv-array indexes; the
@@ -3580,6 +3611,175 @@ fn face_uv_pieces(
     split: &Split,
     t: &Tolerances,
 ) -> Result<Vec<UvPiece>, BoolError> {
+    let pieces = face_uv_pieces_raw(own, side, face, split, t)?;
+    let pieces = drop_redundant_sections(pieces, split, t);
+    Ok(drop_boundary_duplicate_sections(pieces, split))
+}
+
+/// Drops section pieces whose geometry duplicates another piece of the
+/// same face. The split table can hold the same intersection curve from
+/// several coincident face pairs, split at different vertices; keeping
+/// both copies breaks the arrangement's DCEL. Boundary pieces win over
+/// sections, a finer section partition wins over a coarser one, and
+/// exact duplicates keep the lower piece index.
+fn drop_redundant_sections(pieces: Vec<UvPiece>, split: &Split, t: &Tolerances) -> Vec<UvPiece> {
+    let ns = split.sections.len();
+    if !pieces.iter().any(|p| p.piece < ns) {
+        return pieces;
+    }
+    let tol = (t.linear.max(1.0e-9) * 10.0).max(1.0e-7);
+    let span = |p: &UvPiece| (p.range.1 - p.range.0).abs();
+    let samples = |p: &UvPiece| -> Vec<Point3<f64>> {
+        let (lo, hi) = if p.range.0 <= p.range.1 {
+            (p.range.0, p.range.1)
+        } else {
+            (p.range.1, p.range.0)
+        };
+        (0..=8)
+            .filter_map(|k| {
+                let param = lo + (hi - lo) * k as f64 / 8.0;
+                p.curve.point(param).ok()
+            })
+            .collect()
+    };
+    let covers = |candidate: &UvPiece, p: Point3<f64>| -> bool {
+        let (lo, hi) = if candidate.range.0 <= candidate.range.1 {
+            (candidate.range.0, candidate.range.1)
+        } else {
+            (candidate.range.1, candidate.range.0)
+        };
+        ocad_geom::project::curve_closest_point(&candidate.curve, (lo, hi), p)
+            .is_ok_and(|(_, dist)| dist <= tol)
+    };
+    let sample_sets: Vec<Vec<Point3<f64>>> = pieces.iter().map(samples).collect();
+    let piece_covers = |i: usize, j: usize| -> bool {
+        !sample_sets[i].is_empty() && sample_sets[i].iter().all(|&p| covers(&pieces[j], p))
+    };
+    let mut drop = vec![false; pieces.len()];
+    for ci in 0..pieces.len() {
+        if pieces[ci].piece >= ns {
+            continue;
+        }
+        let samples_i = &sample_sets[ci];
+        if samples_i.is_empty() {
+            continue;
+        }
+        let boundary_cover = samples_i.iter().all(|&p| {
+            pieces
+                .iter()
+                .enumerate()
+                .any(|(j, candidate)| pieces[j].piece >= ns && covers(candidate, p))
+        });
+        if boundary_cover {
+            drop[ci] = true;
+            continue;
+        }
+        let mut all_covered = true;
+        let mut coverers: Vec<usize> = Vec::new();
+        for &p in samples_i {
+            let mut found = None;
+            for (j, candidate) in pieces.iter().enumerate() {
+                if j == ci || pieces[j].piece >= ns || drop[j] {
+                    continue;
+                }
+                if covers(candidate, p) {
+                    found = Some(j);
+                    break;
+                }
+            }
+            match found {
+                Some(j) => {
+                    if !coverers.contains(&j) {
+                        coverers.push(j);
+                    }
+                }
+                None => {
+                    all_covered = false;
+                    break;
+                }
+            }
+        }
+        if all_covered && !coverers.is_empty() {
+            let span_i = span(&pieces[ci]);
+            let finest = coverers
+                .iter()
+                .map(|&j| span(&pieces[j]))
+                .fold(0.0f64, f64::max);
+            if finest < span_i - tol {
+                drop[ci] = true;
+                continue;
+            }
+            for &j in &coverers {
+                if (span(&pieces[j]) - span_i).abs() <= tol
+                    && piece_covers(ci, j)
+                    && piece_covers(j, ci)
+                    && (pieces[j].piece < pieces[ci].piece
+                        || (pieces[j].piece == pieces[ci].piece && j < ci))
+                {
+                    drop[ci] = true;
+                    break;
+                }
+            }
+        }
+    }
+    pieces
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !drop[*i])
+        .map(|(_, p)| p)
+        .collect()
+}
+
+/// A section piece that retraces an existing boundary edge piece of the
+/// same face (the section curve ran along a face boundary edge, e.g. a
+/// sphere seam meridian when a tangent section coincides with it) adds a
+/// duplicate edge to the arrangement; keep only the boundary edge.
+fn drop_boundary_duplicate_sections(pieces: Vec<UvPiece>, split: &Split) -> Vec<UvPiece> {
+    let mid_point =
+        |p: &UvPiece| -> Option<Point3<f64>> { p.curve.point(0.5 * (p.range.0 + p.range.1)).ok() };
+    type EdgePieceKey = (
+        (usize, usize),
+        std::mem::Discriminant<Curve3>,
+        Option<Point3<f64>>,
+    );
+    let edge_pieces: Vec<EdgePieceKey> = pieces
+        .iter()
+        .filter(|p| p.piece >= split.sections.len())
+        .map(|p| (p.ends, std::mem::discriminant(&p.curve), mid_point(p)))
+        .collect();
+    if edge_pieces.is_empty() {
+        return pieces;
+    }
+    pieces
+        .into_iter()
+        .filter(|p| {
+            if p.piece < split.sections.len() {
+                let disc = std::mem::discriminant(&p.curve);
+                let mid = mid_point(p);
+                let duplicate = edge_pieces.iter().any(|(ends, edge_disc, edge_mid)| {
+                    (*ends == p.ends || (ends.0 == p.ends.1 && ends.1 == p.ends.0))
+                        && *edge_disc == disc
+                        && match (edge_mid, mid) {
+                            (Some(a), Some(b)) => (*a - b).norm() <= 1.0e-8,
+                            _ => false,
+                        }
+                });
+                if duplicate {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+fn face_uv_pieces_raw(
+    own: &Body,
+    side: Side,
+    face: FaceId,
+    split: &Split,
+    t: &Tolerances,
+) -> Result<Vec<UvPiece>, BoolError> {
     let geometry = own.face(face).map_err(|_| BoolError::Missing)?;
     let surface = geometry.surface.clone();
     let to_uv_raw = |p: Point3<f64>| -> Result<(f64, f64), BoolError> {
@@ -3606,7 +3806,7 @@ fn face_uv_pieces(
     {
         let mut ok = true;
         let loops = own.topo().face_loops(face).ok_or(BoolError::Missing)?;
-        let (period_u, _) = ocad_topoalgo::projection::surface_periods(&surface);
+        let (period_u, period_v) = ocad_topoalgo::projection::surface_periods(&surface);
         for uses in loops.iter() {
             let mut loop_pieces = Vec::new();
             for use_ in &uses.uses {
@@ -3641,6 +3841,31 @@ fn face_uv_pieces(
                 break;
             }
             if period_u > 0.0 && loop_pieces.len() > 1 {
+                let mut winding = 0.0;
+                for piece in &loop_pieces {
+                    let degenerate = piece.ends.0 == piece.ends.1
+                        && (piece.range.1 - piece.range.0).abs() <= 1.0e-14;
+                    if !degenerate {
+                        winding += piece.uv.1.0 - piece.uv.0.0;
+                    }
+                }
+                for piece in &mut loop_pieces {
+                    let degenerate = piece.ends.0 == piece.ends.1
+                        && (piece.range.1 - piece.range.0).abs() <= 1.0e-14;
+                    if !degenerate {
+                        continue;
+                    }
+                    let delta = piece.uv.1.0 - piece.uv.0.0;
+                    if delta.abs() <= 1.0e-14 {
+                        continue;
+                    }
+                    if (winding - delta).abs() < (winding + delta).abs() - 1.0e-12 {
+                        reverse_uv_piece(piece);
+                        winding -= delta;
+                    } else {
+                        winding += delta;
+                    }
+                }
                 for i in 1..loop_pieces.len() {
                     let prev_u = loop_pieces[i - 1].uv.1.0;
                     let cur_u = loop_pieces[i].uv.0.0;
@@ -3649,6 +3874,72 @@ fn face_uv_pieces(
                         let shift = turns * period_u;
                         loop_pieces[i].uv.0.0 += shift;
                         loop_pieces[i].uv.1.0 += shift;
+                    }
+                }
+                // Pole-edge UV runs: the degenerate boundary pieces at a
+                // periodic surface's pole have ambiguous longitude; place
+                // each run of them to connect the adjacent seam copies so
+                // the face loop closes in UV.
+                let is_pole_degenerate = |p: &UvPiece| -> bool {
+                    if p.piece < split.sections.len() {
+                        return false;
+                    }
+                    let ep = &split.edges[p.piece - split.sections.len()];
+                    own.edge(ep.edge).is_ok_and(|g| g.degenerated)
+                };
+                let n = loop_pieces.len();
+                if n > 1 && loop_pieces.iter().any(is_pole_degenerate) {
+                    let mut starts = Vec::new();
+                    for i in 0..n {
+                        if is_pole_degenerate(&loop_pieces[i])
+                            && !is_pole_degenerate(&loop_pieces[(i + n - 1) % n])
+                        {
+                            starts.push(i);
+                        }
+                    }
+                    for start in starts {
+                        let prev_idx = (start + n - 1) % n;
+                        let prev_u = loop_pieces[prev_idx].uv.1.0;
+                        let mut run = Vec::new();
+                        let mut idx = start;
+                        while is_pole_degenerate(&loop_pieces[idx]) && run.len() < n {
+                            run.push(idx);
+                            idx = (idx + 1) % n;
+                        }
+                        if run.len() >= n {
+                            continue;
+                        }
+                        let next_idx = idx;
+                        let next_u = loop_pieces[next_idx].uv.0.0;
+                        let widths: Vec<f64> = run
+                            .iter()
+                            .map(|&i| (loop_pieces[i].uv.1.0 - loop_pieces[i].uv.0.0).abs())
+                            .collect();
+                        let total_width: f64 = widths.iter().sum();
+                        if total_width <= 1.0e-12 {
+                            continue;
+                        }
+                        let mut delta = next_u - prev_u;
+                        if delta.abs() <= 1.0e-9 {
+                            let stored: f64 = run
+                                .iter()
+                                .map(|&i| loop_pieces[i].uv.1.0 - loop_pieces[i].uv.0.0)
+                                .sum();
+                            delta = stored;
+                        }
+                        let mut cumulative = 0.0;
+                        for (k, &pi) in run.iter().enumerate() {
+                            let w = widths[k];
+                            let u0 = prev_u + delta * (cumulative / total_width);
+                            cumulative += w;
+                            let u1 = prev_u + delta * (cumulative / total_width);
+                            loop_pieces[pi].uv.0.0 = u0;
+                            loop_pieces[pi].uv.1.0 = u1;
+                            let straight =
+                                uv_dir_straight(loop_pieces[pi].uv.0, loop_pieces[pi].uv.1, t);
+                            loop_pieces[pi].dir = straight;
+                            loop_pieces[pi].dir_to = straight;
+                        }
                     }
                 }
                 let min_u = loop_pieces
@@ -3664,12 +3955,26 @@ fn face_uv_pieces(
                     }
                 }
             }
+            if period_v > 0.0 && loop_pieces.len() > 1 {
+                let mut last_v: Option<f64> = None;
+                for p in loop_pieces.iter_mut() {
+                    if let Some(prev) = last_v {
+                        let turns = ((prev - p.uv.0.1) / period_v).round();
+                        if turns != 0.0 {
+                            let shift = turns * period_v;
+                            p.uv.0.1 += shift;
+                            p.uv.1.1 += shift;
+                        }
+                    }
+                    last_v = Some(p.uv.1.1);
+                }
+            }
             let start = pieces.len();
             pieces.extend(loop_pieces);
             loop_ranges.push((start, pieces.len() - start));
         }
         if ok {
-            let sections_start = pieces.len();
+            let mut sections: Vec<UvPiece> = Vec::new();
             for (index, piece) in split.sections.iter().enumerate() {
                 if !piece
                     .faces
@@ -3679,26 +3984,47 @@ fn face_uv_pieces(
                     continue;
                 }
                 match pcurve_uv_piece(split, index, side, face, true, None) {
-                    Some(up) => pieces.push(up),
+                    Some(up) => sections.push(up),
                     None => {
                         ok = false;
                         break;
                     }
                 }
             }
-            let _ = sections_start;
+            if ok && period_v > 0.0 && !sections.is_empty() && !loop_ranges.is_empty() {
+                let mut loop_lo = f64::INFINITY;
+                let mut loop_hi = f64::NEG_INFINITY;
+                for &(start, len) in &loop_ranges {
+                    for p in &pieces[start..start + len] {
+                        loop_lo = loop_lo.min(p.uv.0.1).min(p.uv.1.1);
+                        loop_hi = loop_hi.max(p.uv.0.1).max(p.uv.1.1);
+                    }
+                }
+                let mut sec_lo = f64::INFINITY;
+                let mut sec_hi = f64::NEG_INFINITY;
+                for p in &sections {
+                    sec_lo = sec_lo.min(p.uv.0.1).min(p.uv.1.1);
+                    sec_hi = sec_hi.max(p.uv.0.1).max(p.uv.1.1);
+                }
+                if loop_lo.is_finite() && sec_lo.is_finite() {
+                    let loop_center = 0.5 * (loop_lo + loop_hi);
+                    let sec_center = 0.5 * (sec_lo + sec_hi);
+                    let turns = ((loop_center - sec_center) / period_v).round();
+                    let shift = turns * period_v;
+                    if shift.abs() > 1.0e-9 {
+                        for p in sections.iter_mut() {
+                            p.uv.0.1 += shift;
+                            p.uv.1.1 += shift;
+                        }
+                    }
+                }
+            }
+            pieces.extend(sections);
         }
         if ok {
             for (start, len) in loop_ranges {
                 if ring_uv_area(&surface, &pieces[start..start + len]) < 0.0 {
-                    for piece in &mut pieces[start..start + len] {
-                        let (d0, d1) = (piece.dir, piece.dir_to);
-                        piece.ends = (piece.ends.1, piece.ends.0);
-                        piece.uv = (piece.uv.1, piece.uv.0);
-                        piece.dir = (-d1.0, -d1.1);
-                        piece.dir_to = (-d0.0, -d0.1);
-                        piece.face_forward = !piece.face_forward;
-                    }
+                    reverse_loop_pieces(&mut pieces[start..start + len]);
                 }
             }
             return Ok(pieces);
@@ -3969,14 +4295,7 @@ fn face_uv_pieces(
     // comes from the pieces' own loop-order uv.
     for (start, len) in loop_ranges {
         if ring_uv_area(&surface, &pieces[start..start + len]) < 0.0 {
-            for piece in &mut pieces[start..start + len] {
-                let (d0, d1) = (piece.dir, piece.dir_to);
-                piece.ends = (piece.ends.1, piece.ends.0);
-                piece.uv = (piece.uv.1, piece.uv.0);
-                piece.dir = (-d1.0, -d1.1);
-                piece.dir_to = (-d0.0, -d0.1);
-                piece.face_forward = !piece.face_forward;
-            }
+            reverse_loop_pieces(&mut pieces[start..start + len]);
         }
     }
     Ok(pieces)
@@ -4181,6 +4500,23 @@ fn seam_fix_pieces(
 /// corrections, all in the built (traversal) direction. The correction's
 /// delta is the raw parameter advance of that direction (`face_forward`),
 /// not the stored uv order.
+fn reverse_uv_piece(piece: &mut UvPiece) {
+    let (d0, d1) = (piece.dir, piece.dir_to);
+    piece.ends = (piece.ends.1, piece.ends.0);
+    piece.uv = (piece.uv.1, piece.uv.0);
+    piece.dir = (-d1.0, -d1.1);
+    piece.dir_to = (-d0.0, -d0.1);
+    piece.face_forward = !piece.face_forward;
+    piece.curvature = -piece.curvature;
+}
+
+fn reverse_loop_pieces(pieces: &mut [UvPiece]) {
+    pieces.reverse();
+    for piece in pieces.iter_mut() {
+        reverse_uv_piece(piece);
+    }
+}
+
 fn ring_uv_area(surface: &Surface, pieces: &[UvPiece]) -> f64 {
     let mut twice = 0.0;
     for piece in pieces {
@@ -4398,12 +4734,11 @@ fn wire_walk_dcel(
             if !branch_nodes || period <= 0.0 {
                 return 0;
             }
-            let tol = 1.0e-9 * period;
-            let mut phase = value.rem_euclid(period);
-            if phase <= tol || period - phase <= tol {
-                phase = 0.0;
-            }
-            ((value - phase) / period).round() as i64
+            // Quantize the unwrapped coordinate on a fine period grid:
+            // copies one turn apart stay distinct, while same-position
+            // endpoints within roundoff merge; at a singular pole, copies
+            // at genuinely different longitudes also stay distinct.
+            ((value / period) * 1.0e6).round() as i64
         };
         let bu = branch_of(uv.0, periods.0);
         let bv = branch_of(uv.1, periods.1);
@@ -4557,17 +4892,18 @@ fn with_areas(
         let mut twice = 0.0;
         for &(piece, forward) in cycle {
             let uv_piece = &pieces[piece];
-            let (a, b) = if forward {
-                (uv_piece.uv.0, uv_piece.uv.1)
-            } else {
-                (uv_piece.uv.1, uv_piece.uv.0)
-            };
-            twice += a.0 * b.1 - b.0 * a.1;
-            // Arc correction on planes: the uv image of a 3D circle is a
-            // circular arc whose chord misses the exact segment area.
-            // Cylinder-wall latitude arcs are straight in uv: no
-            // correction (the same rule the measurement crate uses).
             if let (Surface::Plane(plane), Curve3::Circle(c)) = (&surface, &uv_piece.curve) {
+                let (a, b) = if forward {
+                    (uv_piece.uv.0, uv_piece.uv.1)
+                } else {
+                    (uv_piece.uv.1, uv_piece.uv.0)
+                };
+                twice += a.0 * b.1 - b.0 * a.1;
+                // Arc correction on planes: the uv image of a 3D circle is a
+                // circular arc whose chord misses the exact segment area.
+                // Cylinder-wall latitude arcs are straight in uv: no
+                // correction (the same rule the measurement crate uses).
+                //
                 // The correction runs along the traversal's *raw* parameter
                 // direction: the walk flag is frame-relative (pieces of
                 // backward parent uses are stored along the loop, not along
@@ -4580,6 +4916,15 @@ fn with_areas(
                     span.0 - span.1
                 };
                 twice += ocad_topoalgo::planar_arc_twice_area(c, delta, &plane.normal());
+            } else {
+                let mut poly = piece_uv_polyline(uv_piece, &surface);
+                if !forward {
+                    poly.reverse();
+                }
+                for pair in poly.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    twice += a.0 * b.1 - b.0 * a.1;
+                }
             }
         }
         out.push(Cycle {
@@ -4641,10 +4986,30 @@ fn normalize_face_cycles(cycles: &mut Vec<Cycle>, t: &Tolerances) {
     }
 }
 
+/// Whether a surface point sits at a spherical pole where the longitude
+/// parameter is degenerate.
+fn on_sphere_pole(surface: &Surface, p: Point3<f64>) -> bool {
+    let Surface::Sphere(s) = surface else {
+        return false;
+    };
+    let d = p - s.center();
+    let polar = d.dot(&s.z_dir()).abs();
+    let radial = d.norm();
+    radial > 1.0e-14 && (polar - radial).abs() <= 1.0e-9 * radial.max(s.radius())
+}
+
 /// Samples one uv piece as a polyline in the piece's stored uv orientation.
 fn piece_uv_polyline(uv_piece: &UvPiece, surface: &Surface) -> Vec<(f64, f64)> {
     let (a, b) = (uv_piece.uv.0, uv_piece.uv.1);
-    let (period_u, _) = ocad_topoalgo::projection::surface_periods(surface);
+    let (raw_a, raw_b) = if uv_piece.face_forward {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    if uv_piece.ends.0 == uv_piece.ends.1 && matches!(uv_piece.curve, Curve3::Line(_)) {
+        return vec![a, b];
+    }
+    let (period_u, period_v) = ocad_topoalgo::projection::surface_periods(surface);
     let range = uv_piece.range;
     let span = range.1 - range.0;
     if span.abs() <= 1.0e-14 {
@@ -4656,30 +5021,58 @@ fn piece_uv_polyline(uv_piece: &UvPiece, surface: &Surface) -> Vec<(f64, f64)> {
         _ => 16usize,
     };
     let mut points = Vec::with_capacity(samples + 1);
+    let mut prev_u = raw_a.0;
+    let mut prev_v = raw_a.1;
     for k in 0..=samples {
-        let param = range.0 + span * k as f64 / samples as f64;
+        let frac = k as f64 / samples as f64;
+        let param = range.0 + span * frac;
         let Some(p) = uv_piece.curve.point(param).ok() else {
             return vec![a, b];
         };
-        let Some((u, v)) = ocad_topoalgo::surface_to_uv(surface, p).ok() else {
+        if on_sphere_pole(surface, p) {
+            let uv = if k == 0 {
+                raw_a
+            } else if k == samples {
+                raw_b
+            } else {
+                (
+                    raw_a.0 + (raw_b.0 - raw_a.0) * frac,
+                    raw_a.1 + (raw_b.1 - raw_a.1) * frac,
+                )
+            };
+            prev_u = uv.0;
+            prev_v = uv.1;
+            points.push(uv);
+            continue;
+        }
+        let Some((mut u, mut v)) = ocad_topoalgo::surface_to_uv(surface, p).ok() else {
             return vec![a, b];
         };
+        if period_u > 0.0 {
+            u += ((prev_u - u) / period_u).round() * period_u;
+        }
+        if period_v > 0.0 {
+            v += ((prev_v - v) / period_v).round() * period_v;
+        }
+        prev_u = u;
+        prev_v = v;
         points.push((u, v));
     }
     if !uv_piece.face_forward {
         points.reverse();
     }
-    if period_u > 0.0 && points.len() > 1 {
-        for i in 1..points.len() {
-            let prev = points[i - 1].0;
-            let mut u = points[i].0;
-            let turns = ((prev - u) / period_u).round();
-            u += turns * period_u;
-            points[i].0 = u;
+    if points.len() > 1 {
+        if period_u > 0.0 {
+            let shift = ((a.0 - points[0].0) / period_u).round() * period_u;
+            for p in &mut points {
+                p.0 += shift;
+            }
         }
-        let shift = ((a.0 - points[0].0) / period_u).round() * period_u;
-        for p in &mut points {
-            p.0 += shift;
+        if period_v > 0.0 {
+            let shift = ((a.1 - points[0].1) / period_v).round() * period_v;
+            for p in &mut points {
+                p.1 += shift;
+            }
         }
     }
     points
@@ -4833,16 +5226,16 @@ fn group_cycles(
                         if radius > t.linear {
                             (sample.0 - center.0).hypot(sample.1 - center.1) < radius
                         } else {
-                            uv_even_odd(sample, &cycles[outer], pieces)
+                            uv_even_odd(sample, &cycles[outer], pieces, surface)
                         }
                     } else {
-                        uv_even_odd(sample, &cycles[outer], pieces)
+                        uv_even_odd(sample, &cycles[outer], pieces, surface)
                     }
                 } else {
-                    uv_even_odd(sample, &cycles[outer], pieces)
+                    uv_even_odd(sample, &cycles[outer], pieces, surface)
                 }
             } else {
-                uv_even_odd(sample, &cycles[outer], pieces)
+                uv_even_odd(sample, &cycles[outer], pieces, surface)
             };
             if contained {
                 let area = cycles[outer].area;
@@ -4888,22 +5281,117 @@ fn left_of_cycle(
     if cycle.uses.is_empty() {
         return Err(BoolError::Undecidable("empty cycle".into()));
     }
-    for &(piece, forward) in &cycle.uses {
-        let uv_piece = &pieces[piece];
+    // The witness rides the actual piece mid-image (a curved arc's chord
+    // midpoint falls inside the arc and misclassifies the cycle side),
+    // nudged to the left of the traversal tangent.
+    let chord_witness = |uv_piece: &UvPiece, forward: bool| -> Option<(f64, f64)> {
         let (a, b) = if forward {
             (uv_piece.uv.0, uv_piece.uv.1)
         } else {
             (uv_piece.uv.1, uv_piece.uv.0)
         };
-        let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
         let d = (b.0 - a.0, b.1 - a.1);
-        let n = (d.0 * d.0 + d.1 * d.1).sqrt();
-        if n <= t.linear {
+        let n = d.0.hypot(d.1);
+        if n <= 1.0e-12 {
+            return None;
+        }
+        let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        let left = (-d.1 / n, d.0 / n);
+        Some((mid.0 + left.0 * 1.0e-6, mid.1 + left.1 * 1.0e-6))
+    };
+    for &(piece_index, forward) in &cycle.uses {
+        let Some(uv_piece) = pieces.get(piece_index) else {
+            continue;
+        };
+        if span_is_zero(uv_piece.range) {
+            if let Some(w) = chord_witness(uv_piece, forward) {
+                return Ok(w);
+            }
             continue;
         }
-        // Left normal of the traversal direction.
-        let left = (-d.1 / n, d.0 / n);
-        return Ok((mid.0 + left.0 * 1e-6, mid.1 + left.1 * 1e-6));
+        let (start_param, end_param) = if uv_piece.face_forward {
+            (uv_piece.range.0, uv_piece.range.1)
+        } else {
+            (uv_piece.range.1, uv_piece.range.0)
+        };
+        let (t_from, t_to) = if forward {
+            (start_param, end_param)
+        } else {
+            (end_param, start_param)
+        };
+        let span = t_to - t_from;
+        let tm = 0.5 * (t_from + t_to);
+        let Some(p_mid) = uv_piece.curve.point(tm).ok() else {
+            continue;
+        };
+        let Some((mut u_mid, mut v_mid)) = ocad_topoalgo::surface_to_uv(surface, p_mid).ok() else {
+            continue;
+        };
+        let poly = {
+            let mut poly = piece_uv_polyline(uv_piece, surface);
+            if !forward {
+                poly.reverse();
+            }
+            poly
+        };
+        let anchor = poly
+            .get(poly.len() / 2)
+            .copied()
+            .or_else(|| poly.first().copied())
+            .or(Some(if forward {
+                uv_piece.uv.0
+            } else {
+                uv_piece.uv.1
+            }))
+            .unwrap_or((u_mid, v_mid));
+        let (period_u, period_v) = ocad_topoalgo::projection::surface_periods(surface);
+        if period_u > 0.0 {
+            u_mid += ((anchor.0 - u_mid) / period_u).round() * period_u;
+        }
+        if period_v > 0.0 {
+            v_mid += ((anchor.1 - v_mid) / period_v).round() * period_v;
+        }
+        let dt = span * 1.0e-4;
+        let tangent = (|| -> Option<(f64, f64)> {
+            let pa = uv_piece.curve.point(tm - dt).ok()?;
+            let pb = uv_piece.curve.point(tm + dt).ok()?;
+            let (mut ua, mut va) = ocad_topoalgo::surface_to_uv(surface, pa).ok()?;
+            let (mut ub, mut vb) = ocad_topoalgo::surface_to_uv(surface, pb).ok()?;
+            if period_u > 0.0 {
+                ua += ((u_mid - ua) / period_u).round() * period_u;
+                ub += ((u_mid - ub) / period_u).round() * period_u;
+            }
+            if period_v > 0.0 {
+                va += ((v_mid - va) / period_v).round() * period_v;
+                vb += ((v_mid - vb) / period_v).round() * period_v;
+            }
+            let du = ub - ua;
+            let dv = vb - va;
+            let len = du.hypot(dv);
+            (len > 1.0e-14).then_some((du / len, dv / len))
+        })();
+        if let Some((du, dv)) = tangent {
+            let left = (-dv, du);
+            return Ok((u_mid + left.0 * 1.0e-6, v_mid + left.1 * 1.0e-6));
+        }
+        if let Some(w) = chord_witness(uv_piece, forward) {
+            return Ok(w);
+        }
+    }
+    let polygon = cycle_uv_polygon(cycle, pieces, surface);
+    if polygon.len() >= 3 {
+        for i in 0..polygon.len() {
+            let a = polygon[i];
+            let b = polygon[(i + 1) % polygon.len()];
+            let d = (b.0 - a.0, b.1 - a.1);
+            let n = (d.0 * d.0 + d.1 * d.1).sqrt();
+            if n <= t.linear {
+                continue;
+            }
+            let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+            let left = (-d.1 / n, d.0 / n);
+            return Ok((mid.0 + left.0 * 1e-6, mid.1 + left.1 * 1e-6));
+        }
     }
     for &(piece, _) in &cycle.uses {
         if let Curve3::Circle(c) = &pieces[piece].curve {
@@ -4912,8 +5400,6 @@ fn left_of_cycle(
             if cycle.area >= 0.0 {
                 return Ok(center);
             }
-            // A negative full-circle cycle is traversed clockwise; its
-            // left side is outside the disc, so sample just outside the rim.
             let uv = &pieces[piece].uv;
             let point = uv.0;
             let rx = point.0 - center.0;
@@ -4948,16 +5434,16 @@ fn piece_witness_point(piece: &UvPiece) -> Result<Point3<f64>, BoolError> {
     }
 }
 
-/// Even-odd containment of a uv point against one cycle's piece chords.
-fn uv_even_odd(point: (f64, f64), cycle: &Cycle, pieces: &[UvPiece]) -> bool {
+/// Even-odd containment of a uv point against one cycle's sampled uv polygon.
+fn uv_even_odd(point: (f64, f64), cycle: &Cycle, pieces: &[UvPiece], surface: &Surface) -> bool {
+    let polygon = cycle_uv_polygon(cycle, pieces, surface);
+    if polygon.len() < 3 {
+        return false;
+    }
     let mut crossings = 0usize;
-    for &(piece, forward) in &cycle.uses {
-        let uv_piece = &pieces[piece];
-        let (a, b) = if forward {
-            (uv_piece.uv.0, uv_piece.uv.1)
-        } else {
-            (uv_piece.uv.1, uv_piece.uv.0)
-        };
+    for i in 0..polygon.len() {
+        let a = polygon[i];
+        let b = polygon[(i + 1) % polygon.len()];
         if (a.1 > point.1) != (b.1 > point.1) {
             let s = (point.1 - a.1) / (b.1 - a.1);
             let u_hit = a.0 + s * (b.0 - a.0);
@@ -4967,6 +5453,43 @@ fn uv_even_odd(point: (f64, f64), cycle: &Cycle, pieces: &[UvPiece]) -> bool {
         }
     }
     crossings % 2 == 1
+}
+
+/// Whether a point on a sheet operand's carrier lies inside one of its
+/// faces' trimmed domains.
+fn sheet_contains_point(body: &Body, p: Point3<f64>, t: &Tolerances) -> Result<bool, BoolError> {
+    let tol = (t.linear.max(1.0e-9) * 100.0).max(1.0e-7);
+    for face in faces_of(body) {
+        let geometry = body.face(face).map_err(|_| BoolError::Missing)?;
+        let Ok((u, v)) = ocad_topoalgo::surface_to_uv(&geometry.surface, p) else {
+            continue;
+        };
+        let Ok(q) = geometry.surface.point(u, v) else {
+            continue;
+        };
+        if (q - p).norm() > tol {
+            continue;
+        }
+        let loops = body.topo().face_loops(face);
+        if loops.is_none_or(|loops| loops.is_empty()) {
+            if let Some((u0, u1, v0, v1)) = geometry.window {
+                if u >= u0 - tol && u <= u1 + tol && v >= v0 - tol && v <= v1 + tol {
+                    return Ok(true);
+                }
+                continue;
+            }
+            return Ok(true);
+        }
+        match ocad_topoalgo::point_in_domain(body, face, u, v, t) {
+            Ok(ocad_topoalgo::DomainSide::Inside) | Ok(ocad_topoalgo::DomainSide::OnBoundary) => {
+                return Ok(true);
+            }
+            Ok(ocad_topoalgo::DomainSide::Outside) => {}
+            Err(ocad_topoalgo::DomainError::Missing) => return Err(BoolError::Missing),
+            Err(_) => {}
+        }
+    }
+    Ok(false)
 }
 
 /// The operation's keep table for one region boundary: does the result
@@ -5032,7 +5555,26 @@ fn region_kept(
     // witness just inside the region boundary. Pieces riding the other
     // operand's boundary yield no witness and hand the decision to the
     // next piece or the centroid fallback.
-    if matches!(op, BoolOp::Common | BoolOp::Cut) && own.solid_faces(SolidId(0)).is_err() {
+    let own_sheet = own.solid_faces(SolidId(0)).is_err();
+    let other_sheet = other.solid_faces(SolidId(0)).is_err();
+    if own_sheet && other_sheet && matches!(op, BoolOp::Common | BoolOp::Cut | BoolOp::Fuse) {
+        let witness_uv = left_of_cycle(outer, pieces, &geometry.surface, t)?;
+        let witness =
+            ocad_topoalgo::uv_to_surface_point(&geometry.surface, witness_uv.0, witness_uv.1)
+                .map_err(|_| BoolError::UnsupportedGeometry("sheet witness uv".into()))?;
+        let inside_other = sheet_contains_point(other, witness, t)?;
+        let keep = match op {
+            BoolOp::Common => side == Side::A && inside_other,
+            BoolOp::Cut => side == Side::A && !inside_other,
+            BoolOp::Fuse => !inside_other,
+        };
+        crate::trace!(
+            "kept",
+            "sheet-sheet {side:?} {face:?}: inside_other {inside_other} -> {keep}"
+        );
+        return Ok(keep);
+    }
+    if matches!(op, BoolOp::Common | BoolOp::Cut) && own_sheet {
         let mut sheet_decision: Option<bool> = None;
         for &(piece, forward) in &outer.uses {
             let uv_piece = &pieces[piece];
@@ -5156,7 +5698,7 @@ fn region_kept(
             // table the frame. The analytic kinds keep their carriers
             // (widening the arm changed standing classification
             // behavior in the corpus).
-            (Surface::Extrusion(_) | Surface::Revolution(_), _) => {
+            (Surface::Extrusion(_) | Surface::Revolution(_) | Surface::Torus(_), _) => {
                 let (u, v) = ocad_topoalgo::surface_to_uv(&geometry.surface, *p)
                     .map_err(|_| BoolError::UnsupportedGeometry("uv of face".into()))?;
                 let (du, dv) = geometry
@@ -5373,6 +5915,7 @@ fn region_kept(
 // Stage 4: rebuild
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild(
     op: BoolOp,
     a: &Body,
@@ -5381,6 +5924,7 @@ fn rebuild(
     regions: &[Region],
     t: &Tolerances,
     flip_all: bool,
+    sheet_result: bool,
 ) -> Result<Body, BoolError> {
     let mut builder = BodyBuilder::new();
     // Pool index -> result vertex id, collected at add time: the mapping
@@ -5565,6 +6109,9 @@ fn rebuild(
             })?;
         out_faces.push(face);
     }
+    if sheet_result {
+        return Ok(builder.build());
+    }
     let shell = builder
         .add_shell(
             out_faces
@@ -5588,19 +6135,21 @@ fn rebuild(
 // ---------------------------------------------------------------------------
 
 fn validate(body: &Body, _t: &Tolerances, sheet_result: bool) -> Result<(), BoolError> {
-    let solid = SolidId(0);
-    let faces = body.solid_faces(solid).map_err(|_| BoolError::Missing)?;
+    let faces: Vec<FaceId> = match body.solid_faces(SolidId(0)) {
+        Ok(uses) => uses.iter().map(|use_| use_.face).collect(),
+        Err(_) => faces_of(body),
+    };
     if faces.is_empty() {
         return Err(BoolError::InvalidResult("empty result".into()));
     }
     // Every edge exactly once per direction: a closed, consistently
     // oriented shell.
     let mut uses: BTreeMap<ocad_topo::EdgeId, Vec<(ocad_topo::FaceId, bool)>> = BTreeMap::new();
-    for face_use in faces {
-        for use_ in body.topo().iter_face_edge_uses(face_use.face) {
+    for face in faces {
+        for use_ in body.topo().iter_face_edge_uses(face) {
             uses.entry(use_.edge)
                 .or_default()
-                .push((face_use.face, use_.sense.is_forward()));
+                .push((face, use_.sense.is_forward()));
         }
     }
     // Every edge exactly twice: a closed shell. Same-domain welds add the
@@ -6541,7 +7090,8 @@ mod staged_tests {
         }
 
         // ---- after_rebuild ----
-        let result = rebuild(BoolOp::Common, &a, &b, &split, &regions, &t, false).expect("rebuild");
+        let result =
+            rebuild(BoolOp::Common, &a, &b, &split, &regions, &t, false, false).expect("rebuild");
         assert_eq!(result.topo().len_faces(), 6, "result faces");
         // Hand-verified divergence contributions (1/3) offset * area per
         // face, region order: A top +2, A y=2 +4/3, B bottom -1, B y=0.5
@@ -7489,9 +8039,8 @@ mod table_split {
                 let src = table.original_edge_of(*row);
                 row_to_pieces_any.entry(src).or_default().push(i);
             }
-            for (i, row) in edge_piece_rows.iter().enumerate() {
-                let src = table.original_edge_of(*row);
-                row_to_pieces_any.entry(src).or_default().push(ns + i);
+            for (i, row) in edge_piece_orig.iter().enumerate() {
+                row_to_pieces_any.entry(*row).or_default().push(ns + i);
             }
             for entry in table.pcurves() {
                 let Some(face_row) = table
@@ -7515,6 +8064,14 @@ mod table_split {
                     .cloned()
                     .unwrap_or_default();
                 for idx in indices {
+                    let piece_belongs = if idx < ns {
+                        split.sections[idx].faces.iter().any(|(s, _)| *s == side)
+                    } else {
+                        split.edges[idx - ns].side == side
+                    };
+                    if !piece_belongs {
+                        continue;
+                    }
                     let (curve3, piece_range) = piece_geom(&split, idx);
                     let param_range = map_piece_param_range(
                         table,
@@ -7525,6 +8082,36 @@ mod table_split {
                         &curve3,
                         piece_range,
                     );
+                    // A shared split row can be parameterized on the other
+                    // operand's curve; reject a table pcurve whose midpoint does
+                    // not image the piece's actual 3D curve (synthesis projects
+                    // the piece instead).
+                    let surface = engine
+                        .bodies
+                        .get(fr.operand as usize)
+                        .and_then(|body| body.face(face_id).ok())
+                        .map(|g| g.surface.clone());
+                    let valid = surface.as_ref().is_none_or(|surface| {
+                        let tol = table.tolerance_of(entry.edge).max(t.linear).max(1.0e-9) * 50.0;
+                        (0..=4).all(|k| {
+                            let f = k as f64 / 4.0;
+                            let tp = piece_range.0 + f * (piece_range.1 - piece_range.0);
+                            let Some(p3) = curve3.point(tp).ok() else {
+                                return false;
+                            };
+                            let tq = param_range.0 + f * (param_range.1 - param_range.0);
+                            let Some(uv) = entry.curve.value(tq).ok() else {
+                                return false;
+                            };
+                            surface
+                                .point(uv.x, uv.y)
+                                .ok()
+                                .is_some_and(|p| (p - p3).norm() <= tol)
+                        })
+                    });
+                    if !valid {
+                        continue;
+                    }
                     split
                         .pcurves
                         .entry((idx, side, face_id))
@@ -7568,7 +8155,10 @@ mod table_split {
                 for lp in body.topo().face_loops(face_id).into_iter().flatten() {
                     for use_ in &lp.uses {
                         let srow = table.edge_row(operand, use_.edge);
-                        let Some(indices) = row_to_pieces_any.get(&srow) else {
+                        let Some(indices) = row_to_pieces
+                            .get(&srow)
+                            .or_else(|| row_to_pieces_any.get(&srow))
+                        else {
                             continue;
                         };
                         let seam = use_count.get(&use_.edge).copied().unwrap_or(0) >= 2;
@@ -7577,14 +8167,67 @@ mod table_split {
                                 continue;
                             }
                             let (curve3, range) = piece_geom(&split, idx);
+                            if body.edge(use_.edge).is_ok_and(|g| g.degenerated) {
+                                let (e0, _) = split.piece_ends(idx);
+                                let point = split.point(e0);
+                                if let Ok((_, v)) =
+                                    ocad_topoalgo::surface_to_uv(&geo.surface, point)
+                                    && let Ok(line) = ocad_geom::Line2::try_new(
+                                        nalgebra::Point2::new(0.0, v),
+                                        nalgebra::Vector2::new(1.0, 0.0),
+                                    )
+                                {
+                                    let span = (range.1 - range.0).abs();
+                                    let range_pc = if span <= 1.0e-14 {
+                                        (0.0, std::f64::consts::TAU)
+                                    } else {
+                                        range
+                                    };
+                                    split.pcurves.entry((idx, side, face_id)).or_insert(
+                                        PiecePcurve {
+                                            curve: Curve2::Line(line),
+                                            twin: None,
+                                            range: range_pc,
+                                            param_range: range_pc,
+                                        },
+                                    );
+                                }
+                                continue;
+                            }
                             let target =
                                 ocad_topoalgo::projection::fit_target(table.tolerance_of(srow));
-                            let Some(image) = ocad_topoalgo::projection::project_curve(
+                            let projected = ocad_topoalgo::projection::project_curve(
                                 &geo.surface,
                                 &curve3,
                                 range,
                                 target,
-                            ) else {
+                            );
+                            let Some(image) = projected else {
+                                let (period_u, _) =
+                                    ocad_topoalgo::projection::surface_periods(&geo.surface);
+                                if period_u > 0.0 && {
+                                    let (e0, e1) = split.piece_ends(idx);
+                                    e0 == e1 && (range.1 - range.0).abs() <= 1.0e-14
+                                } {
+                                    let (e0, _) = split.piece_ends(idx);
+                                    let point = split.point(e0);
+                                    if let Ok((_, v)) =
+                                        ocad_topoalgo::surface_to_uv(&geo.surface, point)
+                                        && let Ok(line) = ocad_geom::Line2::try_new(
+                                            nalgebra::Point2::new(0.0, v),
+                                            nalgebra::Vector2::new(1.0, 0.0),
+                                        )
+                                    {
+                                        split.pcurves.entry((idx, side, face_id)).or_insert(
+                                            PiecePcurve {
+                                                curve: Curve2::Line(line),
+                                                twin: None,
+                                                range: (0.0, period_u),
+                                                param_range: (0.0, period_u),
+                                            },
+                                        );
+                                    }
+                                }
                                 continue;
                             };
                             let (period_u, period_v) =

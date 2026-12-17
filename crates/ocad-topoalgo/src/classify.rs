@@ -63,6 +63,13 @@ fn surface_distance(surface: &ocad_brep::Surface, p: Point3<f64>) -> Result<f64,
             Ok(radial * angle.cos() - v.abs() * angle.sin())
         }
         ocad_brep::Surface::Sphere(s) => Ok((p - s.center()).norm() - s.radius()),
+        ocad_brep::Surface::Torus(s) => {
+            let d = p - s.center();
+            let z = d.dot(&s.z_dir());
+            let rho = d.dot(&s.x_dir()).hypot(d.dot(&s.y_dir()));
+            let dr = rho - s.major_radius();
+            Ok((dr * dr + z * z).sqrt() - s.minor_radius())
+        }
         ocad_brep::Surface::Extrusion(_) | ocad_brep::Surface::Revolution(_) => {
             swept_surface_distance(surface, p).map_err(domain_map)
         }
@@ -86,13 +93,25 @@ fn ray_face_crossings(
     let geometry = body.face(face).map_err(|_| ClassifyError::Missing)?;
     let domain_of = |q: Point3<f64>| -> Result<Result<DomainSide, ()>, ClassifyError> {
         let (u, v) = surface_to_uv(&geometry.surface, q).map_err(|_| ClassifyError::Unsupported)?;
+        if let Some(domain) = swept {
+            return match domain.classify(u, v, t) {
+                Ok(side) => Ok(Ok(side)),
+                Err(DomainError::Unsupported) => Ok(Err(())),
+                Err(DomainError::Missing) => Err(ClassifyError::Missing),
+            };
+        }
         match point_in_domain(body, face, u, v, t) {
             Ok(side) => Ok(Ok(side)),
             Err(DomainError::Unsupported) => Ok(Err(())),
             Err(DomainError::Missing) => Err(ClassifyError::Missing),
         }
     };
-    if let Some(s) = crate::domain::plane_view(&geometry.surface) {
+    let plane_surface =
+        crate::domain::plane_view(&geometry.surface).or_else(|| match &geometry.surface {
+            ocad_brep::Surface::Extrusion(ext) => ext.as_plane_geometric(),
+            _ => None,
+        });
+    if let Some(s) = plane_surface {
         let denom = direction.dot(&s.normal());
         if denom.abs() <= t.angular {
             // Parallel ray: no crossing (the query point is not on the
@@ -175,7 +194,8 @@ fn ray_face_crossings(
                     continue;
                 }
                 let q = origin + s_star * direction;
-                match domain_of(q)? {
+                let side = domain_of(q)?;
+                match side {
                     Ok(DomainSide::Inside) => count += 1,
                     Ok(DomainSide::Outside) => {}
                     Ok(DomainSide::OnBoundary) | Err(()) => return Ok(Err(())),
@@ -206,6 +226,60 @@ fn ray_face_crossings(
             let root = disc.sqrt();
             let mut count = 0;
             for s_star in [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)] {
+                if s_star <= t.linear {
+                    continue;
+                }
+                let q = origin + s_star * direction;
+                match domain_of(q)? {
+                    Ok(DomainSide::Inside) => count += 1,
+                    Ok(DomainSide::Outside) => {}
+                    Ok(DomainSide::OnBoundary) | Err(()) => return Ok(Err(())),
+                }
+            }
+            Ok(Ok(count))
+        }
+        ocad_brep::Surface::Torus(s) => {
+            let o = origin - s.center();
+            let xdir = s.x_dir();
+            let ydir = s.y_dir();
+            let zdir = s.z_dir();
+            let (ox, oy, oz) = (o.dot(&xdir), o.dot(&ydir), o.dot(&zdir));
+            let (dx, dy, dz) = (
+                direction.dot(&xdir),
+                direction.dot(&ydir),
+                direction.dot(&zdir),
+            );
+            let major = s.major_radius();
+            let minor = s.minor_radius();
+            let a = direction.norm_squared();
+            let q2 = a;
+            let q1 = 2.0 * (ox * dx + oy * dy + oz * dz);
+            let q0 = ox * ox + oy * oy + oz * oz + major * major - minor * minor;
+            let wa = dx * dx + dy * dy;
+            let wb = 2.0 * (ox * dx + oy * dy);
+            let wc = ox * ox + oy * oy;
+            let f4 = q2 * q2;
+            let f3 = 2.0 * q2 * q1;
+            let f2 = q1 * q1 + 2.0 * q2 * q0 - 4.0 * major * major * wa;
+            let f1 = 2.0 * q1 * q0 - 4.0 * major * major * wb;
+            let f0 = q0 * q0 - 4.0 * major * major * wc;
+            let sol = ocad_math::direct_polynomial_roots::DirectPolynomialRoots::quartic(
+                f4, f3, f2, f1, f0,
+            );
+            if !sol.is_done() || sol.infinite_roots() {
+                return Ok(Err(()));
+            }
+            let mut roots: Vec<f64> = sol.roots().to_vec();
+            roots.sort_by(f64::total_cmp);
+            let mut count = 0usize;
+            let mut prev: Option<f64> = None;
+            for s_star in roots {
+                if let Some(pv) = prev
+                    && (s_star - pv).abs() <= 1.0e-7
+                {
+                    return Ok(Err(()));
+                }
+                prev = Some(s_star);
                 if s_star <= t.linear {
                     continue;
                 }
@@ -268,14 +342,14 @@ pub fn classify_point(
     t: &Tolerances,
 ) -> Result<PointClass, ClassifyError> {
     let faces = body
-        .solid_faces(solid)
+        .solid_all_faces(solid)
         .map_err(|_| ClassifyError::Missing)?;
     // Boundary proximity: on a face surface and inside its domain, or on
     // an edge (domain boundary detection covers edges through their uv
     // images; an explicit edge-distance pass catches edge neighborhoods
     // outside any face's uv reach, which cannot happen for closed shells
     // but stays honest for open inputs).
-    for use_ in faces {
+    for use_ in &faces {
         let geometry = body.face(use_.face).map_err(|_| ClassifyError::Missing)?;
         let dist = surface_distance(&geometry.surface, p)?;
         if dist.abs() <= t.linear {
@@ -303,7 +377,15 @@ pub fn classify_point(
         .map(|use_| {
             let geometry = body.face(use_.face).map_err(|_| ClassifyError::Missing)?;
             let swept = match geometry.surface {
-                ocad_brep::Surface::Extrusion(_) | ocad_brep::Surface::Revolution(_) => {
+                ocad_brep::Surface::Extrusion(_)
+                    if crate::domain::plane_view(&geometry.surface).is_none() =>
+                {
+                    Some(SweptFaceDomain::new(body, use_.face).map_err(domain_map)?)
+                }
+                ocad_brep::Surface::Revolution(_) => {
+                    Some(SweptFaceDomain::new(body, use_.face).map_err(domain_map)?)
+                }
+                ocad_brep::Surface::Torus(_) => {
                     Some(SweptFaceDomain::new(body, use_.face).map_err(domain_map)?)
                 }
                 _ => None,
@@ -328,7 +410,9 @@ pub fn classify_point(
         let mut clean = true;
         for (index, use_) in faces.iter().enumerate() {
             match ray_face_crossings(body, use_.face, p, dir, t, swept_domains[index].as_ref()) {
-                Ok(Ok(count)) => parity += count,
+                Ok(Ok(count)) => {
+                    parity += count;
+                }
                 Ok(Err(())) => {
                     clean = false;
                     break;

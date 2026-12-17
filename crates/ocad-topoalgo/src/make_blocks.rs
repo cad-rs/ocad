@@ -209,7 +209,7 @@ fn face_surface(engine: &SplitEngine, face: RowId) -> Option<Surface> {
 /// The surface normal at the projection of `p`.
 fn surface_normal_at(surface: &Surface, p: Point3<f64>) -> Option<Vector3<f64>> {
     let (u, v) = surface_to_uv(surface, p).ok()?;
-    let analytic: AnalyticSurface = surface.analytic()?;
+    let analytic: AnalyticSurface = surface.analytic_primitive()?;
     Some(analytic.evaluate(u, v).normal)
 }
 

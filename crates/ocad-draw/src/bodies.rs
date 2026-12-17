@@ -73,12 +73,12 @@ pub fn box_body(lo: [f64; 3], hi: [f64; 3]) -> Body {
     }
     // (corners in CCW loop order seen from outside, outward normal)
     let faces: [([usize; 4], [f64; 3]); 6] = [
-        ([3, 2, 1, 0], [0.0, 0.0, -1.0]),
-        ([4, 5, 6, 7], [0.0, 0.0, 1.0]),
-        ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
-        ([2, 3, 7, 6], [0.0, 1.0, 0.0]),
         ([0, 4, 7, 3], [-1.0, 0.0, 0.0]),
         ([1, 2, 6, 5], [1.0, 0.0, 0.0]),
+        ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
+        ([2, 3, 7, 6], [0.0, 1.0, 0.0]),
+        ([3, 2, 1, 0], [0.0, 0.0, -1.0]),
+        ([4, 5, 6, 7], [0.0, 0.0, 1.0]),
     ];
     let mut out_faces = Vec::new();
     for (order, outward) in faces {
@@ -318,8 +318,7 @@ fn apex_cone_body(cx: f64, cy: f64, r1: f64, z0: f64, z1: f64) -> Result<Body, S
     let height = z1 - z0;
     let semi_angle = (r1 / height).atan();
     let mut b = BodyBuilder::new();
-    let a0 = b.add_vertex(Point3::new(cx + r1, cy, z0));
-    let b0 = b.add_vertex(Point3::new(cx - r1, cy, z0));
+    let base = b.add_vertex(Point3::new(cx + r1, cy, z0));
     let apex = b.add_vertex(Point3::new(cx, cy, z1));
     let circle = Circle3::try_new(
         Point3::new(cx, cy, z0),
@@ -328,48 +327,31 @@ fn apex_cone_body(cx: f64, cy: f64, r1: f64, z0: f64, z1: f64) -> Result<Body, S
         r1,
     )
     .map_err(|e| format!("cone circle: {e}"))?;
-    let ab1 = b
-        .add_edge(
-            Curve3::Circle(circle.clone()),
-            (0.0, std::f64::consts::PI),
-            a0,
-            b0,
-            &t,
-        )
-        .map_err(|e| format!("cone rim: {e}"))?;
-    let ab2 = b
+    let bottom = b
         .add_edge(
             Curve3::Circle(circle),
-            (std::f64::consts::PI, std::f64::consts::TAU),
-            b0,
-            a0,
+            (0.0, std::f64::consts::TAU),
+            base,
+            base,
             &t,
         )
         .map_err(|e| format!("cone rim: {e}"))?;
-    let ruling = |from: Point3<f64>, to: Point3<f64>| {
-        let dir = Vector3::new(to.x - from.x, to.y - from.y, to.z - from.z);
-        let len = dir.norm();
-        (
-            Curve3::Line(Line3::try_new(from, dir / len).unwrap()),
-            (0.0, len),
+    let seam_dir = Vector3::new(-r1, 0.0, height);
+    let seam_len = seam_dir.norm();
+    let seam = b
+        .add_edge(
+            Curve3::Line(
+                Line3::try_new(Point3::new(cx + r1, cy, z0), seam_dir / seam_len).unwrap(),
+            ),
+            (0.0, seam_len),
+            base,
+            apex,
+            &t,
         )
-    };
-    let apex_point = Point3::new(cx, cy, z1);
-    let (ra_curve, ra_range) = ruling(Point3::new(cx + r1, cy, z0), apex_point);
-    let (rb_curve, rb_range) = ruling(Point3::new(cx - r1, cy, z0), apex_point);
-    let ra = b
-        .add_edge(ra_curve, ra_range, a0, apex, &t)
         .map_err(|e| format!("cone ruling: {e}"))?;
-    let rb = b
-        .add_edge(rb_curve, rb_range, b0, apex, &t)
-        .map_err(|e| format!("cone ruling: {e}"))?;
-    // The degenerated top rim (the pole edge at the apex).
-    let at = b
+    let apex_edge = b
         .add_degenerated_edge(apex, &t)
         .map_err(|e| format!("cone apex rim: {e}"))?;
-    // The axis points DOWN from the apex: the wall then spans positive v
-    // and the parametrization keeps the untwisted form the measurement
-    // and domain walks rely on.
     let surf = Surface::Cone(
         ocad_geom::Cone::try_new(
             Point3::new(cx, cy, z1),
@@ -380,62 +362,35 @@ fn apex_cone_body(cx: f64, cy: f64, r1: f64, z0: f64, z1: f64) -> Result<Body, S
         )
         .map_err(|e| format!("cone surface: {e}"))?,
     );
-    let half1 = vec![
-        EdgeUse {
-            edge: ab1,
-            sense: Sense::Forward,
-        },
-        EdgeUse {
-            edge: rb,
-            sense: Sense::Forward,
-        },
-        EdgeUse {
-            edge: at,
-            sense: Sense::Reversed,
-        },
-        EdgeUse {
-            edge: ra,
-            sense: Sense::Reversed,
-        },
-    ];
-    let half2 = vec![
-        EdgeUse {
-            edge: ab2,
-            sense: Sense::Forward,
-        },
-        EdgeUse {
-            edge: ra,
-            sense: Sense::Forward,
-        },
-        EdgeUse {
-            edge: at,
-            sense: Sense::Forward,
-        },
-        EdgeUse {
-            edge: rb,
-            sense: Sense::Reversed,
-        },
-    ];
-    let mut out_faces = Vec::new();
-    for loop_ in [half1, half2] {
-        out_faces.push(
-            b.add_face(surf.clone(), true, vec![Loop { uses: loop_ }], &t)
-                .map_err(|e| format!("cone wall: {e}"))?,
-        );
-    }
-    // The bottom cap only: the apex is a point, there is no top face.
-    let cap0 = vec![
-        EdgeUse {
-            edge: ab2,
-            sense: Sense::Reversed,
-        },
-        EdgeUse {
-            edge: ab1,
-            sense: Sense::Reversed,
-        },
-    ];
-    out_faces.push(
-        b.add_face(
+    let wall = b
+        .add_face(
+            surf,
+            true,
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: bottom,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: seam,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: apex_edge,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: seam,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            &t,
+        )
+        .map_err(|e| format!("cone wall: {e}"))?;
+    let cap = b
+        .add_face(
             Surface::Plane(
                 Plane::try_new(
                     Point3::new(cx, cy, z0),
@@ -445,12 +400,16 @@ fn apex_cone_body(cx: f64, cy: f64, r1: f64, z0: f64, z1: f64) -> Result<Body, S
                 .map_err(|e| format!("cone cap: {e}"))?,
             ),
             false,
-            vec![Loop { uses: cap0 }],
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge: bottom,
+                    sense: Sense::Reversed,
+                }],
+            }],
             &t,
         )
-        .map_err(|e| format!("cone cap: {e}"))?,
-    );
-    Ok(finish(b, out_faces))
+        .map_err(|e| format!("cone cap: {e}"))?;
+    Ok(finish(b, vec![wall, cap]))
 }
 
 /// The torus u-wedge (the `ptorus name R1 R2 angle` form): the lateral
@@ -746,16 +705,12 @@ pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result
     }
     let t = t();
     let height = z1 - z0;
-    // Apex where the radius collapses to zero: at z0 the wall radius is r1,
-    // so the apex sits below (r1 > r2) or above (r1 < r2) the frustum.
     let delta_r = r2 - r1;
     let apex_z = z0 - r1 * height / delta_r;
-    let semi_angle = (delta_r.abs() / height).atan();
+    let semi_angle = (delta_r / height).atan();
     let mut b = BodyBuilder::new();
-    let a0 = b.add_vertex(Point3::new(cx + r1, cy, z0));
-    let b0 = b.add_vertex(Point3::new(cx - r1, cy, z0));
-    let a1 = b.add_vertex(Point3::new(cx + r2, cy, z1));
-    let b1v = b.add_vertex(Point3::new(cx - r2, cy, z1));
+    let base = b.add_vertex(Point3::new(cx + r1, cy, z0));
+    let top = b.add_vertex(Point3::new(cx + r2, cy, z1));
     let circle = |z: f64, r: f64| {
         Circle3::try_new(
             Point3::new(cx, cy, z),
@@ -765,56 +720,37 @@ pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result
         )
         .unwrap()
     };
-    let (cb0, ct0) = (circle(z0, r1), circle(z1, r2));
-    let ab1 = b
+    let bottom = b
         .add_edge(
-            Curve3::Circle(cb0.clone()),
-            (0.0, std::f64::consts::PI),
-            a0,
-            b0,
+            Curve3::Circle(circle(z0, r1)),
+            (0.0, std::f64::consts::TAU),
+            base,
+            base,
             &t,
         )
         .unwrap();
-    let ab2 = b
+    let top_edge = b
         .add_edge(
-            Curve3::Circle(cb0),
-            (std::f64::consts::PI, std::f64::consts::TAU),
-            b0,
-            a0,
+            Curve3::Circle(circle(z1, r2)),
+            (0.0, std::f64::consts::TAU),
+            top,
+            top,
             &t,
         )
         .unwrap();
-    let at1 = b
+    let seam_dir = Vector3::new(r2 - r1, 0.0, height);
+    let seam_len = seam_dir.norm();
+    let seam = b
         .add_edge(
-            Curve3::Circle(ct0.clone()),
-            (0.0, std::f64::consts::PI),
-            a1,
-            b1v,
+            Curve3::Line(
+                Line3::try_new(Point3::new(cx + r1, cy, z0), seam_dir / seam_len).unwrap(),
+            ),
+            (0.0, seam_len),
+            base,
+            top,
             &t,
         )
         .unwrap();
-    let at2 = b
-        .add_edge(
-            Curve3::Circle(ct0),
-            (std::f64::consts::PI, std::f64::consts::TAU),
-            b1v,
-            a1,
-            &t,
-        )
-        .unwrap();
-    let ruling = |from: Point3<f64>, to: Point3<f64>| {
-        let dir = Vector3::new(to.x - from.x, to.y - from.y, to.z - from.z);
-        let len = dir.norm();
-        (
-            Curve3::Line(Line3::try_new(from, dir / len).unwrap()),
-            (0.0, len),
-        )
-    };
-    let (ra_curve, ra_range) = ruling(Point3::new(cx + r1, cy, z0), Point3::new(cx + r2, cy, z1));
-    let (rb_curve, rb_range) = ruling(Point3::new(cx - r1, cy, z0), Point3::new(cx - r2, cy, z1));
-    let ra = b.add_edge(ra_curve, ra_range, a0, a1, &t).unwrap();
-    let rb = b.add_edge(rb_curve, rb_range, b0, b1v, &t).unwrap();
-
     let surf = Surface::Cone(
         ocad_geom::Cone::try_new(
             Point3::new(cx, cy, apex_z),
@@ -825,90 +761,35 @@ pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result
         )
         .map_err(|e| format!("cone surface: {e}"))?,
     );
-    let half1 = vec![
-        EdgeUse {
-            edge: ab1,
-            sense: Sense::Forward,
-        },
-        EdgeUse {
-            edge: rb,
-            sense: Sense::Forward,
-        },
-        EdgeUse {
-            edge: at1,
-            sense: Sense::Reversed,
-        },
-        EdgeUse {
-            edge: ra,
-            sense: Sense::Reversed,
-        },
-    ];
-    let half2 = vec![
-        EdgeUse {
-            edge: ab2,
-            sense: Sense::Forward,
-        },
-        EdgeUse {
-            edge: ra,
-            sense: Sense::Forward,
-        },
-        EdgeUse {
-            edge: at2,
-            sense: Sense::Reversed,
-        },
-        EdgeUse {
-            edge: rb,
-            sense: Sense::Reversed,
-        },
-    ];
-    let mut out_faces = Vec::new();
-    for loop_ in [half1, half2] {
-        out_faces.push(
-            b.add_face(surf.clone(), true, vec![Loop { uses: loop_ }], &t)
-                .unwrap(),
-        );
-    }
-    // The caps reuse the walls' half arcs (the loaded form); the bottom cap
-    // faces -z and its ring runs clockwise (sense=false), the top faces +z
-    // with sense=true — same winding contract as [`cylinder_body`].
-    let cap0 = vec![
-        EdgeUse {
-            edge: ab2,
-            sense: Sense::Reversed,
-        },
-        EdgeUse {
-            edge: ab1,
-            sense: Sense::Reversed,
-        },
-    ];
-    let cap1 = vec![
-        EdgeUse {
-            edge: at1,
-            sense: Sense::Forward,
-        },
-        EdgeUse {
-            edge: at2,
-            sense: Sense::Forward,
-        },
-    ];
-    out_faces.push(
-        b.add_face(
-            Surface::Plane(
-                Plane::try_new(
-                    Point3::new(cx, cy, z0),
-                    Vector3::new(1.0, 0.0, 0.0),
-                    Vector3::new(0.0, 1.0, 0.0),
-                )
-                .unwrap(),
-            ),
-            false,
-            vec![Loop { uses: cap0 }],
+    let wall = b
+        .add_face(
+            surf,
+            true,
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: bottom,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: seam,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: top_edge,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: seam,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
             &t,
         )
-        .unwrap(),
-    );
-    out_faces.push(
-        b.add_face(
+        .map_err(|e| format!("cone wall: {e}"))?;
+    let top_cap = b
+        .add_face(
             Surface::Plane(
                 Plane::try_new(
                     Point3::new(cx, cy, z1),
@@ -918,12 +799,36 @@ pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result
                 .unwrap(),
             ),
             true,
-            vec![Loop { uses: cap1 }],
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge: top_edge,
+                    sense: Sense::Forward,
+                }],
+            }],
             &t,
         )
-        .unwrap(),
-    );
-    Ok(finish(b, out_faces))
+        .map_err(|e| format!("cone top cap: {e}"))?;
+    let bottom_cap = b
+        .add_face(
+            Surface::Plane(
+                Plane::try_new(
+                    Point3::new(cx, cy, z0),
+                    Vector3::new(1.0, 0.0, 0.0),
+                    Vector3::new(0.0, 1.0, 0.0),
+                )
+                .unwrap(),
+            ),
+            false,
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge: bottom,
+                    sense: Sense::Reversed,
+                }],
+            }],
+            &t,
+        )
+        .map_err(|e| format!("cone bottom cap: {e}"))?;
+    Ok(finish(b, vec![wall, top_cap, bottom_cap]))
 }
 
 /// Conical frustum on an arbitrary right-handed frame: the base ring sits

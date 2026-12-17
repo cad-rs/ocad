@@ -305,11 +305,27 @@ impl Surface {
             Surface::Cone(s) => Some(ocad_geom::AnalyticSurface::Cone(s.clone())),
             Surface::Sphere(s) => Some(ocad_geom::AnalyticSurface::Sphere(s.clone())),
             Surface::Torus(s) => Some(ocad_geom::AnalyticSurface::Torus(s.clone())),
-            Surface::Spline(_)
+            Surface::Extrusion(_)
+            | Surface::Spline(_)
             | Surface::Revolution(_)
-            | Surface::Extrusion(_)
             | Surface::Offset(_) => None,
         }
+    }
+
+    /// The analytic primitive equal to this carrier, including an
+    /// extrusion whose basis and direction close to a plane or a right
+    /// circular cylinder. The surface-surface and split-table paths use
+    /// this closed form; the DRAW intersection probe keeps [`Self::analytic`]
+    /// so an extrusion stays in its swept parameterization there.
+    pub fn analytic_primitive(&self) -> Option<ocad_geom::AnalyticSurface> {
+        if let Surface::Extrusion(s) = self {
+            return s
+                .as_plane()
+                .or_else(|| s.as_plane_geometric())
+                .map(ocad_geom::AnalyticSurface::Plane)
+                .or_else(|| s.as_cylinder().map(ocad_geom::AnalyticSurface::Cylinder));
+        }
+        self.analytic()
     }
 
     /// The surface under a rigid transform (same variant, K-06).
@@ -746,6 +762,68 @@ impl ExtrusionSurface {
         self.basis.second_derivative(u)
     }
 
+    /// The geometric plane spanned by a straight-line basis and the
+    /// extrusion direction, in an orthonormal frame (the parameterization
+    /// differs from the extrusion's oblique `(u, v)` unless the two
+    /// directions are perpendicular).
+    pub fn as_plane_geometric(&self) -> Option<ocad_geom::Plane> {
+        let Curve3::Line(line) = &self.basis else {
+            return None;
+        };
+        let direction = line.derivative();
+        let d = direction.norm();
+        if d <= 1.0e-12 {
+            return None;
+        }
+        let u_dir = direction / d;
+        let normal = u_dir.cross(&self.dir);
+        let nlen = normal.norm();
+        if nlen <= 1.0e-9 {
+            return None;
+        }
+        let normal = normal / nlen;
+        let v_dir = normal.cross(&u_dir);
+        ocad_geom::Plane::try_new(line.point(0.0), u_dir, v_dir).ok()
+    }
+
+    /// The equivalent plane when the basis is a straight line and the
+    /// extrusion direction is perpendicular to it (the parameterization
+    /// matches exactly).
+    pub fn as_plane(&self) -> Option<ocad_geom::Plane> {
+        let Curve3::Line(line) = &self.basis else {
+            return None;
+        };
+        let direction = line.derivative();
+        let len = direction.norm();
+        if len <= 1.0e-12 {
+            return None;
+        }
+        let u_dir = direction / len;
+        if u_dir.dot(&self.dir).abs() > 1.0e-9 {
+            return None;
+        }
+        ocad_geom::Plane::try_new(line.point(0.0), u_dir, self.dir).ok()
+    }
+
+    /// The equivalent right circular cylinder when the basis is a circle
+    /// and the extrusion direction is parallel to its plane normal.
+    pub fn as_cylinder(&self) -> Option<ocad_geom::Cylinder> {
+        let Curve3::Circle(circle) = &self.basis else {
+            return None;
+        };
+        if circle.normal().cross(&self.dir).norm() > 1.0e-9 {
+            return None;
+        }
+        ocad_geom::Cylinder::try_new(
+            circle.center(),
+            self.dir,
+            circle.x_dir(),
+            circle.y_dir(),
+            circle.radius(),
+        )
+        .ok()
+    }
+
     /// The surface under a rigid transform: the basis curve moves as a
     /// curve, the direction moves as a vector.
     pub fn transformed(&self, t: &ocad_math::Rigid3) -> Self {
@@ -925,6 +1003,23 @@ impl Body {
     pub fn solid_faces(&self, solid: SolidId) -> Result<&[ocad_topo::FaceUse], BodyError> {
         let shell = self.solid(solid)?.shell;
         self.topo.shell_faces(shell).ok_or(BodyError::Missing)
+    }
+
+    /// Faces of the solid's outer shell followed by all void shell faces.
+    /// Volume and area calibers sum these; the void shells enter with the
+    /// orientation their faces carry (inward relative to the removed
+    /// material), so signed volume contributions subtract.
+    pub fn solid_all_faces(&self, solid: SolidId) -> Result<Vec<ocad_topo::FaceUse>, BodyError> {
+        let data = self.solid(solid)?;
+        let mut faces = self
+            .topo
+            .shell_faces(data.shell)
+            .ok_or(BodyError::Missing)?
+            .to_vec();
+        for shell in data.voids {
+            faces.extend_from_slice(self.topo.shell_faces(shell).ok_or(BodyError::Missing)?);
+        }
+        Ok(faces)
     }
 
     /// Point on an edge at parameter `t`.

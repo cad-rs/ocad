@@ -983,12 +983,18 @@ impl SplitTable {
             let topo = body.topo();
             for vi in 0..topo.len_vertices() {
                 let vrow = self.lookup[operand as usize].vertex[vi];
+                if vrow.0 == u32::MAX {
+                    continue;
+                }
                 let incident = topo
                     .vertex_edges(VertexId(vi as u32))
                     .ok_or(LedgerError::Missing)?
                     .to_vec();
                 for eid in incident {
                     let erow = self.lookup[operand as usize].edge[eid.0 as usize];
+                    if erow.0 == u32::MAX {
+                        continue;
+                    }
                     let list = &mut self.vertex_edges[vrow.0 as usize];
                     if !list.contains(&erow) {
                         list.push(erow);

@@ -14,7 +14,7 @@ use ocad_brep::{Body, Curve3, Surface};
 use ocad_build::BodyBuilder;
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId};
-use ocad_topoalgo::{PointClass, SplitEngine, classify_point, surface_to_uv};
+use ocad_topoalgo::{PointClass, SplitEngine, SplitTolerance, classify_point, surface_to_uv};
 
 use crate::boolean::{BoolError, BoolOp, Side, all_regions, split_table_to_split};
 
@@ -126,6 +126,34 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// Runs the reference two-stage boolean pipeline over two solid bodies:
+/// the split engine phases refine the intersection table, then the staged
+/// builder selects and reconstructs the result body.
+pub fn boolean_with_builder(
+    op: BoolOp,
+    a: &Body,
+    b: &Body,
+    t: &Tolerances,
+) -> Result<Body, BoolError> {
+    if a.topo().len_solids() == 0 || b.topo().len_solids() == 0 {
+        return crate::boolean::boolean(op, a, b, t);
+    }
+    let mut engine = SplitEngine::load(
+        a,
+        b,
+        SplitTolerance {
+            vertex: 1.0e-7,
+            fuzzy: 0.0,
+        },
+    )
+    .map_err(|e| BoolError::InvalidResult(format!("split table rejected: {e}")))?;
+    engine
+        .run()
+        .map_err(|e| BoolError::InvalidResult(format!("split engine rejected: {e}")))?;
+    let (body, _stages) = Builder::new(&engine, op, *t).build_with_history_stage_by_stage()?;
+    Ok(body)
+}
+
 /// The result's topology counts `(vertices, edges, faces, shells, solids)`.
 fn topology_counts(body: &Body) -> (usize, usize, usize, usize, usize) {
     let topo = body.topo();
@@ -164,6 +192,7 @@ struct EdgeDef {
     p0: usize,
     p1: usize,
     degenerate: bool,
+    section: bool,
 }
 
 /// One welded face definition in the general-fuse builder coordinates.
@@ -171,12 +200,14 @@ struct FaceDef {
     surface: Surface,
     sense: bool,
     loops: Vec<Vec<(EdgeId, bool)>>,
+    sample: Point3<f64>,
 }
 
 /// One split solid cell present in the source operands' image sets.
 struct CellData {
     key: Vec<FaceId>,
     faces: Vec<(FaceId, bool)>,
+    voids: Vec<Vec<(FaceId, bool)>>,
     sides: BTreeSet<Side>,
 }
 
@@ -226,17 +257,103 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         }
     }
 
-    // Weld pieces into result edges. A piece maps to (edge, flipped).
-    let mut piece_edges: BTreeMap<usize, (EdgeId, bool)> = BTreeMap::new();
-    let mut edge_keys: BTreeMap<EdgeKey, (EdgeId, (usize, usize))> = BTreeMap::new();
-    let mut degenerate_edges: BTreeSet<EdgeId> = BTreeSet::new();
-    let mut edge_defs: BTreeMap<EdgeId, EdgeDef> = BTreeMap::new();
+    // Split every used piece at the global vertices lying inside its
+    // span, then weld the sub-pieces into result edges. Coincident split
+    // rows can otherwise carry overlapping edges with different
+    // intermediate vertices; subdividing at the shared vertices makes the
+    // welded graph consistent.
+    struct SubPiece {
+        curve: Curve3,
+        range: (f64, f64),
+        p0: usize,
+        p1: usize,
+        degenerate: bool,
+        section: bool,
+    }
+    let mut sub_pieces: Vec<SubPiece> = Vec::new();
+    let mut piece_subs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for &piece in &used_pieces {
         let (p0, p1) = split.piece_ends(piece);
         let curve = split.piece_curve(piece);
         let range = split.piece_range(piece);
         let q0 = split.point(p0);
-        let degenerate = p0 == p1 && (range.1 - range.0).abs() <= 1.0e-12;
+        let degenerate =
+            p0 == p1 && ((range.1 - range.0).abs() <= 1.0e-12 || matches!(curve, Curve3::Line(_)));
+        let section = piece < split.sections.len();
+        let mut cuts: Vec<(f64, usize)> = Vec::new();
+        if !degenerate && (range.1 - range.0).abs() > 1.0e-12 {
+            let lo = range.0.min(range.1);
+            let hi = range.0.max(range.1);
+            let span = hi - lo;
+            let tol = (t.linear.max(1.0e-7) * 10.0).max(1.0e-6);
+            for (vid, &pt) in split.points.iter().enumerate() {
+                if vid == p0 || vid == p1 {
+                    continue;
+                }
+                if let Ok((param, dist)) =
+                    ocad_geom::project::curve_closest_point(&curve, (lo, hi), pt)
+                    && dist <= tol
+                    && param > lo + span * 1.0e-9
+                    && param < hi - span * 1.0e-9
+                {
+                    cuts.push((param, vid));
+                }
+            }
+            cuts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            cuts.dedup_by(|a, b| (a.0 - b.0).abs() <= span * 1.0e-9);
+        }
+        let mut chain: Vec<(f64, usize)> = Vec::with_capacity(cuts.len() + 2);
+        chain.push((range.0, p0));
+        for (param, vid) in cuts {
+            chain.push((param, vid));
+        }
+        chain.push((range.1, p1));
+        let subs = piece_subs.entry(piece).or_default();
+        if chain.len() <= 2 {
+            let idx = sub_pieces.len();
+            sub_pieces.push(SubPiece {
+                curve,
+                range,
+                p0,
+                p1,
+                degenerate,
+                section,
+            });
+            subs.push(idx);
+        } else {
+            for pair in chain.windows(2) {
+                let (t0, v0) = pair[0];
+                let (t1, v1) = pair[1];
+                if (t1 - t0).abs() <= 1.0e-12 {
+                    continue;
+                }
+                let idx = sub_pieces.len();
+                sub_pieces.push(SubPiece {
+                    curve: curve.clone(),
+                    range: (t0, t1),
+                    p0: v0,
+                    p1: v1,
+                    degenerate: false,
+                    section,
+                });
+                subs.push(idx);
+            }
+        }
+        let _ = q0;
+    }
+
+    // Weld sub-pieces into result edges. A sub-piece maps to (edge, flipped).
+    let mut sub_edges: Vec<(EdgeId, bool)> = vec![(EdgeId(0), false); sub_pieces.len()];
+    let mut edge_keys: BTreeMap<EdgeKey, (EdgeId, (usize, usize))> = BTreeMap::new();
+    let mut degenerate_edges: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut edge_defs: BTreeMap<EdgeId, EdgeDef> = BTreeMap::new();
+    for (si, sp) in sub_pieces.iter().enumerate() {
+        let p0 = sp.p0;
+        let p1 = sp.p1;
+        let curve = &sp.curve;
+        let range = sp.range;
+        let degenerate = sp.degenerate;
+        let q0 = split.point(p0);
         let key: EdgeKey = if degenerate {
             vec![quantize(q0)]
         } else {
@@ -258,8 +375,6 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 if p0 != p1 && m0 != m1 {
                     flip = p0 != m0;
                 } else {
-                    // Closed piece: compare a point near the range start
-                    // against the master edge stored in the builder body.
                     let span = range.1 - range.0;
                     let near = range.0 + 0.1 * span;
                     if let Ok(p) = curve.point(near)
@@ -278,7 +393,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                     }
                 }
             }
-            piece_edges.insert(piece, (edge, flip));
+            sub_edges[si] = (edge, flip);
             continue;
         }
         let edge = if degenerate {
@@ -306,10 +421,11 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 p0,
                 p1,
                 degenerate,
+                section: sp.section,
             },
         );
         edge_keys.insert(key, (edge, (p0, p1)));
-        piece_edges.insert(piece, (edge, false));
+        sub_edges[si] = (edge, false);
     }
 
     // Build raw face image descriptors.
@@ -322,14 +438,27 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         for cycle in &region.cycles {
             let mut uses = Vec::new();
             for &(piece, raw_forward) in &cycle.uses {
-                let &(edge, flip) = piece_edges.get(&piece).ok_or(BoolError::Missing)?;
-                let forward = raw_forward ^ flip;
-                uses.push(EdgeUse {
-                    edge,
-                    sense: Sense::from_bool(forward),
-                });
-                if !degenerate_edges.contains(&edge) {
-                    edges_used.insert(edge);
+                let subs = piece_subs.get(&piece).ok_or(BoolError::Missing)?;
+                let mut push_sub = |si: usize| -> Result<(), BoolError> {
+                    let (edge, flip) = sub_edges.get(si).copied().ok_or(BoolError::Missing)?;
+                    let forward = raw_forward ^ flip;
+                    uses.push(EdgeUse {
+                        edge,
+                        sense: Sense::from_bool(forward),
+                    });
+                    if !degenerate_edges.contains(&edge) {
+                        edges_used.insert(edge);
+                    }
+                    Ok(())
+                };
+                if raw_forward {
+                    for &si in subs {
+                        push_sub(si)?;
+                    }
+                } else {
+                    for &si in subs.iter().rev() {
+                        push_sub(si)?;
+                    }
                 }
             }
             loops.push(Loop { uses });
@@ -355,11 +484,13 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
     for (_, group) in by_edge_set {
         let mut local_reps: Vec<usize> = Vec::new();
         for &i in &group {
-            // A same-side image cannot weld with an earlier same-side one.
-            let existing = local_reps
-                .iter()
-                .copied()
-                .find(|&r| images[r].side != images[i].side);
+            // A same-side image cannot weld with an earlier same-side one,
+            // and coincident edge sets on different carriers are distinct
+            // faces (a disk and its spherical cap share a rim).
+            let existing = local_reps.iter().copied().find(|&r| {
+                images[r].side != images[i].side
+                    && same_domain_carrier(&images[r].surface, &images[i].surface, t)
+            });
             match existing {
                 Some(r) => {
                     let flip = face_orientation_differs(&images[r], &images[i]);
@@ -417,13 +548,28 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                     surface: img.surface.clone(),
                     sense: img.sense,
                     loops,
+                    sample: img.sample,
                 },
             )
         })
         .collect();
 
     // Build split solids per source operand: pair oriented face
-    // occurrences into closed shells by edge adjacency.
+    // occurrences into closed shells by edge adjacency, then attach
+    // inverted (cavity) shells to their containing cell boundary.
+    struct ShellRec {
+        faces: Vec<(FaceId, bool)>,
+        key: Vec<u32>,
+        extent: f64,
+        point: Point3<f64>,
+        normal: Vector3<f64>,
+    }
+    let face_geometry = builder.peek().clone();
+    let section_edges: BTreeSet<EdgeId> = edge_defs
+        .iter()
+        .filter(|(_, def)| def.section)
+        .map(|(&edge, _)| edge)
+        .collect();
     let mut cells_map: BTreeMap<Vec<u32>, CellData> = BTreeMap::new();
     for side in [Side::A, Side::B] {
         let own_body = &engine.bodies[side as usize];
@@ -432,8 +578,24 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             Side::B => Side::A,
         };
         let mut occurrences: BTreeSet<(FaceId, bool)> = BTreeSet::new();
+        let mut occurrence_sides: BTreeMap<(FaceId, bool), BTreeSet<Side>> = BTreeMap::new();
         for img in mapped.iter().filter(|img| img.side == side) {
             occurrences.insert((img.face, img.flip));
+            occurrence_sides
+                .entry((img.face, img.flip))
+                .or_default()
+                .insert(side);
+            // A face image may be mapped to a welded representative shared
+            // with the other side; record both sides for that occurrence.
+            if mapped
+                .iter()
+                .any(|m| m.side == other_side && m.face == img.face && m.flip == img.flip)
+            {
+                occurrence_sides
+                    .entry((img.face, img.flip))
+                    .or_default()
+                    .insert(other_side);
+            }
         }
         // Internal faces: images of the other operand inside this solid.
         for img in mapped.iter().filter(|img| img.side == other_side) {
@@ -441,27 +603,154 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             if cls == Ok(PointClass::Inside) {
                 occurrences.insert((img.face, false));
                 occurrences.insert((img.face, true));
+                occurrence_sides
+                    .entry((img.face, false))
+                    .or_default()
+                    .insert(other_side);
+                occurrence_sides
+                    .entry((img.face, true))
+                    .or_default()
+                    .insert(other_side);
             }
         }
-        let shells = assemble_shells(&occurrences, &rep_faces, builder.peek());
+        let shells = assemble_shells(
+            &occurrences,
+            &rep_faces,
+            builder.peek(),
+            &section_edges,
+            Some(&occurrence_sides),
+        );
+        let point_in_faces = |faces: &[(FaceId, bool)], p: Point3<f64>| -> bool {
+            let mut tmp = face_geometry.clone();
+            let uses: Vec<FaceUse> = faces
+                .iter()
+                .map(|(face, _)| FaceUse {
+                    face: *face,
+                    sense: Sense::Forward,
+                })
+                .collect();
+            let shell = tmp.add_shell(uses, t.linear);
+            if tmp.add_solid(shell).is_none() {
+                return false;
+            }
+            matches!(
+                classify_point(&tmp, SolidId(0), p, t),
+                Ok(PointClass::Inside)
+            )
+        };
+        let mut positives: Vec<ShellRec> = Vec::new();
+        let mut negatives: Vec<ShellRec> = Vec::new();
         for shell in shells {
-            let mut key_u32: Vec<u32> = shell.iter().map(|(f, _fl)| f.0).collect();
-            key_u32.sort();
-            key_u32.dedup();
-            if key_u32.is_empty() {
+            if shell.is_empty() {
                 continue;
             }
-            let key: Vec<FaceId> = key_u32.iter().map(|v| FaceId(*v)).collect();
-            let entry = cells_map.entry(key_u32).or_insert_with(|| CellData {
-                key,
-                faces: shell.clone(),
-                sides: BTreeSet::new(),
-            });
+            let mut key_u32: Vec<u32> = shell.iter().map(|(f, _)| f.0).collect();
+            key_u32.sort();
+            key_u32.dedup();
+            let Some(&(first_face, first_flip)) = shell.first() else {
+                continue;
+            };
+            let Some(def) = rep_faces.get(&first_face) else {
+                continue;
+            };
+            let sample = def.sample;
+            let normal = (|| -> Option<Vector3<f64>> {
+                let n = if let Some(n) =
+                    crate::boolean::geometric_surface_normal(&def.surface, sample)
+                {
+                    n
+                } else {
+                    let (u, v) = ocad_topoalgo::surface_to_uv(&def.surface, sample).ok()?;
+                    let (du, dv) = def.surface.derivatives(u, v).ok()?;
+                    du.cross(&dv)
+                };
+                let len = n.norm();
+                if len <= 1.0e-14 {
+                    return None;
+                }
+                let sign = if def.sense ^ first_flip { 1.0 } else { -1.0 };
+                Some(n / len * sign)
+            })()
+            .unwrap_or(Vector3::new(0.0, 0.0, 1.0));
+            let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+            let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for &(face, _) in &shell {
+                if let Some(d) = rep_faces.get(&face) {
+                    for lp in &d.loops {
+                        for &(edge, _) in lp {
+                            if let Ok(eg) = face_geometry.edge(edge) {
+                                for &param in
+                                    &[eg.range.0, 0.5 * (eg.range.0 + eg.range.1), eg.range.1]
+                                {
+                                    if let Ok(p) = eg.curve.point(param) {
+                                        lo = lo.inf(&p);
+                                        hi = hi.sup(&p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let extent = (hi - lo).norm();
+            let eps = (extent * 1.0e-3).max(t.linear * 100.0);
+            let p_out = sample + eps * normal;
+            let inward = point_in_faces(&shell, p_out);
+            let rec = ShellRec {
+                faces: shell,
+                key: key_u32,
+                extent,
+                point: sample,
+                normal,
+            };
+            if inward {
+                negatives.push(rec);
+            } else {
+                positives.push(rec);
+            }
+        }
+        for pos in &positives {
+            let key: Vec<FaceId> = pos.key.iter().map(|v| FaceId(*v)).collect();
+            let entry = cells_map
+                .entry(pos.key.clone())
+                .or_insert_with(|| CellData {
+                    key,
+                    faces: pos.faces.clone(),
+                    voids: Vec::new(),
+                    sides: BTreeSet::new(),
+                });
             entry.sides.insert(side);
+        }
+        for neg in &negatives {
+            let eps = (neg.extent * 1.0e-3).max(t.linear * 100.0);
+            let p_in = neg.point + eps * neg.normal;
+            let mut best: Option<usize> = None;
+            for (i, pos) in positives.iter().enumerate() {
+                if pos.key == neg.key {
+                    continue;
+                }
+                if best.is_some_and(|b| positives[b].extent <= pos.extent) {
+                    continue;
+                }
+                if point_in_faces(&pos.faces, p_in) {
+                    best = Some(i);
+                }
+            }
+            if let Some(i) = best {
+                let pos = &positives[i];
+                if let Some(entry) = cells_map.get_mut(&pos.key) {
+                    entry.voids.push(neg.faces.clone());
+                    for &(face, _) in &neg.faces {
+                        if !entry.key.contains(&face) {
+                            entry.key.push(face);
+                        }
+                    }
+                    entry.key.sort_by_key(|f| f.0);
+                }
+            }
         }
     }
     let cells: Vec<CellData> = cells_map.into_values().collect();
-
     // Create the general-fuse shells and one solid per cell image.
     for cell in &cells {
         let faces: Vec<FaceUse> = cell
@@ -491,8 +780,9 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
 /// Builds the final boolean result body from the general-fuse cells: FUSE
 /// keeps the exterior faces of the union, CUT and COMMON keep selected cells.
 fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<Body, BoolError> {
-    let mut shell_groups: Vec<Vec<(FaceId, bool)>> = Vec::new();
-    let mut selected_faces: BTreeSet<FaceId> = BTreeSet::new();
+    type FaceList = Vec<(FaceId, bool)>;
+    let mut shell_groups: Vec<(FaceList, Vec<FaceList>)> = Vec::new();
+    let mut selected_faces: BTreeMap<FaceId, bool> = BTreeMap::new();
     match op {
         BoolOp::Fuse => {
             let mut cell_counts: BTreeMap<FaceId, usize> = BTreeMap::new();
@@ -503,13 +793,19 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
             }
             let mut occurrences: BTreeSet<(FaceId, bool)> = BTreeSet::new();
             for cell in &fuse.cells {
-                for &(face, flip) in &cell.faces {
+                for &(face, flip) in cell.faces.iter().chain(cell.voids.iter().flatten()) {
                     if cell_counts.get(&face) == Some(&1) {
                         occurrences.insert((face, flip));
                     }
                 }
             }
-            let components = assemble_shells(&occurrences, &fuse.faces, &fuse.body);
+            let components = assemble_shells(
+                &occurrences,
+                &fuse.faces,
+                &fuse.body,
+                &BTreeSet::new(),
+                None,
+            );
             for component in components {
                 let mut seen = BTreeSet::new();
                 let shell: Vec<(FaceId, bool)> = component
@@ -519,10 +815,10 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
                 if shell.is_empty() {
                     continue;
                 }
-                for &(face, _) in &shell {
-                    selected_faces.insert(face);
+                for &(face, flip) in &shell {
+                    selected_faces.entry(face).or_insert(flip);
                 }
-                shell_groups.push(shell);
+                shell_groups.push((shell, Vec::new()));
             }
         }
         BoolOp::Cut | BoolOp::Common => {
@@ -537,22 +833,12 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
                 if !keep {
                     continue;
                 }
-                let shell: Vec<(FaceId, bool)> = cell
-                    .key
-                    .iter()
-                    .map(|face| {
-                        let flip = cell
-                            .faces
-                            .iter()
-                            .find(|(f, _)| f == face)
-                            .is_some_and(|(_, flip)| *flip);
-                        (*face, flip)
-                    })
-                    .collect();
-                for &(face, _) in &shell {
-                    selected_faces.insert(face);
+                let outer = cell.faces.clone();
+                let voids = cell.voids.clone();
+                for &(face, flip) in outer.iter().chain(voids.iter().flatten()) {
+                    selected_faces.entry(face).or_insert(flip);
                 }
-                shell_groups.push(shell);
+                shell_groups.push((outer, voids));
             }
         }
     }
@@ -560,7 +846,7 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
         return Ok(BodyBuilder::new().build());
     }
     let mut old_edges: BTreeSet<EdgeId> = BTreeSet::new();
-    for face in &selected_faces {
+    for face in selected_faces.keys() {
         let Some(def) = fuse.faces.get(face) else {
             continue;
         };
@@ -605,14 +891,19 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
         new_edges.insert(edge, built);
     }
     let mut new_faces: BTreeMap<FaceId, FaceId> = BTreeMap::new();
-    for &face in &selected_faces {
+    for (&face, &flip) in &selected_faces {
         let Some(def) = fuse.faces.get(&face) else {
             continue;
         };
         let mut loops = Vec::with_capacity(def.loops.len());
         for lp in &def.loops {
-            let mut uses = Vec::with_capacity(lp.len());
-            for &(edge, dir) in lp {
+            let entries: Vec<(EdgeId, bool)> = if flip {
+                lp.iter().rev().map(|&(edge, dir)| (edge, !dir)).collect()
+            } else {
+                lp.clone()
+            };
+            let mut uses = Vec::with_capacity(entries.len());
+            for (edge, dir) in entries {
                 let Some(&mapped) = new_edges.get(&edge) else {
                     continue;
                 };
@@ -623,39 +914,102 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
             }
             loops.push(Loop { uses });
         }
-        let built = builder.add_face_unchecked(def.surface.clone(), def.sense, loops, t);
+        let built = builder.add_face_unchecked(def.surface.clone(), def.sense ^ flip, loops, t);
         new_faces.insert(face, built);
     }
-    for shell in shell_groups {
-        let mut seen = BTreeSet::new();
-        let mut faces = Vec::with_capacity(shell.len());
-        for (face, flip) in shell {
-            if !seen.insert(face) {
-                continue;
+    for (shell, voids) in shell_groups {
+        let build_shell = |builder: &mut BodyBuilder,
+                           list: &[(FaceId, bool)]|
+         -> Result<Option<ocad_topo::ShellId>, BoolError> {
+            let mut seen = BTreeSet::new();
+            let mut faces = Vec::with_capacity(list.len());
+            for &(face, _) in list {
+                if !seen.insert(face) {
+                    continue;
+                }
+                let Some(&mapped) = new_faces.get(&face) else {
+                    continue;
+                };
+                faces.push(FaceUse {
+                    face: mapped,
+                    sense: Sense::Forward,
+                });
             }
-            let Some(&mapped) = new_faces.get(&face) else {
-                continue;
-            };
-            faces.push(FaceUse {
-                face: mapped,
-                sense: if flip {
-                    Sense::Reversed
-                } else {
-                    Sense::Forward
-                },
-            });
-        }
-        if faces.is_empty() {
+            if faces.is_empty() {
+                return Ok(None);
+            }
+            builder
+                .add_shell(faces, t)
+                .map(Some)
+                .map_err(|e| BoolError::InvalidResult(format!("result shell rejected: {e}")))
+        };
+        let Some(shell_id) = build_shell(&mut builder, &shell)? else {
             continue;
+        };
+        let mut void_ids = Vec::new();
+        for v in &voids {
+            if let Some(id) = build_shell(&mut builder, v)? {
+                void_ids.push(id);
+            }
         }
-        let shell_id = builder
-            .add_shell(faces, t)
-            .map_err(|e| BoolError::InvalidResult(format!("result shell rejected: {e}")))?;
         builder
-            .add_solid(shell_id)
+            .add_solid_with_voids(shell_id, void_ids)
             .map_err(|e| BoolError::InvalidResult(format!("result solid rejected: {e}")))?;
     }
     Ok(builder.build())
+}
+
+/// Whether two carriers define the same geometric surface for the
+/// purpose of same-domain face welding.
+fn same_domain_carrier(a: &Surface, b: &Surface, t: &Tolerances) -> bool {
+    let tol = t.linear.max(1.0e-7);
+    let plane_of = |s: &Surface| -> Option<ocad_geom::Plane> {
+        match s {
+            Surface::Plane(p) => Some(p.clone()),
+            Surface::Spline(sp) => sp.planar_view(),
+            Surface::Extrusion(e) => e.as_plane(),
+            _ => None,
+        }
+    };
+    if let (Some(pa), Some(pb)) = (plane_of(a), plane_of(b)) {
+        let n = pa.normal();
+        if n.cross(&pb.normal()).norm() > 1.0e-7 {
+            return false;
+        }
+        return (pb.origin() - pa.origin()).dot(&n).abs() <= tol;
+    }
+    let cyl_of = |s: &Surface| -> Option<ocad_geom::Cylinder> {
+        match s {
+            Surface::Cylinder(c) => Some(c.clone()),
+            Surface::Extrusion(e) => e.as_cylinder(),
+            _ => None,
+        }
+    };
+    if let (Some(ca), Some(cb)) = (cyl_of(a), cyl_of(b)) {
+        if (ca.radius() - cb.radius()).abs() > tol || ca.axis().cross(&cb.axis()).norm() > 1.0e-7 {
+            return false;
+        }
+        let d = cb.origin() - ca.origin();
+        return (d - ca.axis() * d.dot(&ca.axis())).norm() <= tol;
+    }
+    match (a, b) {
+        (Surface::Sphere(sa), Surface::Sphere(sb)) => {
+            (sa.center() - sb.center()).norm() <= tol && (sa.radius() - sb.radius()).abs() <= tol
+        }
+        (Surface::Cone(ca), Surface::Cone(cb)) => {
+            (ca.apex() - cb.apex()).norm() <= tol
+                && ca.axis().cross(&cb.axis()).norm() <= 1.0e-7
+                && ca.axis().dot(&cb.axis()) > 0.0
+                && (ca.semi_angle() - cb.semi_angle()).abs() <= 1.0e-9
+        }
+        (Surface::Torus(ta), Surface::Torus(tb)) => {
+            (ta.center() - tb.center()).norm() <= tol
+                && ta.z_dir().cross(&tb.z_dir()).norm() <= 1.0e-7
+                && (ta.major_radius() - tb.major_radius()).abs() <= tol
+                && (ta.minor_radius() - tb.minor_radius()).abs() <= tol
+        }
+        _ => false,
+    }
 }
 
 /// Whether two same-domain face images traverse their shared edge in
@@ -685,18 +1039,19 @@ struct OccurrenceUse {
     occ: usize,
     edge: EdgeId,
     dir: bool,
+    normal: Vector3<f64>,
     inward: Vector3<f64>,
 }
 
-/// Computes the in-face direction leaving the edge for an oriented face
-/// use: the outward face normal crossed with the traversal direction.
-fn edge_inward(
+/// Computes the face's outward normal and the in-face direction leaving
+/// the edge for one oriented boundary use.
+fn edge_frame(
     edge_geom: &ocad_brep::EdgeGeometry,
     surface: &Surface,
     sense: bool,
     flip: bool,
     dir: bool,
-) -> Option<Vector3<f64>> {
+) -> Option<(Vector3<f64>, Vector3<f64>)> {
     let (lo, hi) = edge_geom.range;
     let mid = 0.5 * (lo + hi);
     let point = edge_geom.curve.point(mid).ok()?;
@@ -736,7 +1091,7 @@ fn edge_inward(
     if inorm <= 1.0e-14 {
         return None;
     }
-    Some(inward / inorm)
+    Some((normal, inward / inorm))
 }
 
 /// Groups oriented face occurrences into closed shells by matching edge
@@ -746,6 +1101,8 @@ fn assemble_shells(
     occurrences: &BTreeSet<(FaceId, bool)>,
     faces: &BTreeMap<FaceId, FaceDef>,
     body: &Body,
+    section_edges: &BTreeSet<EdgeId>,
+    occurrence_sides: Option<&BTreeMap<(FaceId, bool), BTreeSet<Side>>>,
 ) -> Vec<Vec<(FaceId, bool)>> {
     let occs: Vec<(FaceId, bool)> = occurrences.iter().copied().collect();
     if occs.is_empty() {
@@ -758,18 +1115,22 @@ fn assemble_shells(
         };
         for lp in &def.loops {
             for &(edge, dir) in lp {
+                if body.edge(edge).is_ok_and(|g| g.degenerated) {
+                    continue;
+                }
                 let dir_actual = dir ^ flip;
-                let inward = body
+                let (normal, inward) = body
                     .edge(edge)
                     .ok()
                     .and_then(|edge_geom| {
-                        edge_inward(edge_geom, &def.surface, def.sense, flip, dir_actual)
+                        edge_frame(edge_geom, &def.surface, def.sense, flip, dir_actual)
                     })
-                    .unwrap_or_else(Vector3::zeros);
+                    .unwrap_or_else(|| (Vector3::zeros(), Vector3::zeros()));
                 uses.push(OccurrenceUse {
                     occ: oi,
                     edge,
                     dir: dir_actual,
+                    normal,
                     inward,
                 });
             }
@@ -781,7 +1142,18 @@ fn assemble_shells(
     }
     let mut paired = vec![false; uses.len()];
     let mut adjacency: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); occs.len()];
-    for (_, list) in by_edge {
+    for (edge, list) in by_edge {
+        let mixed_sides = section_edges.contains(&edge)
+            && occurrence_sides.is_some_and(|sides| {
+                let mut all: BTreeSet<Side> = BTreeSet::new();
+                for &ui in &list {
+                    let key = occs[uses[ui].occ];
+                    if let Some(set) = sides.get(&key) {
+                        all.extend(set.iter().copied());
+                    }
+                }
+                all.len() > 1
+            });
         let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
         for &a in &list {
             for &b in &list {
@@ -791,7 +1163,32 @@ fn assemble_shells(
                 if occs[uses[a].occ].0 == occs[uses[b].occ].0 {
                     continue;
                 }
-                let score = uses[a].inward.dot(&uses[b].inward);
+                if mixed_sides && let Some(sides) = occurrence_sides {
+                    let key_a = (occs[uses[a].occ].0, occs[uses[a].occ].1);
+                    let key_b = (occs[uses[b].occ].0, occs[uses[b].occ].1);
+                    if let (Some(sa), Some(sb)) = (sides.get(&key_a), sides.get(&key_b))
+                        && sa.len() == 1
+                        && sb.len() == 1
+                        && sa == sb
+                    {
+                        continue;
+                    }
+                }
+                let ua = &uses[a];
+                let ub = &uses[b];
+                // The two faces bound a common cell wedge only when each
+                // face's interior ray lies in the other's material
+                // half-space and the planes are not coplanar continuations.
+                let normal_dot = ua.normal.dot(&ub.normal);
+                let parallel = normal_dot.abs() >= 1.0 - 1.0e-9;
+                let tangent = parallel && ua.inward.dot(&ub.inward) > 1.0 - 1.0e-9;
+                let wedge_ok = ua.normal.dot(&ub.inward) <= 1.0e-6
+                    && ub.normal.dot(&ua.inward) <= 1.0e-6
+                    && (!parallel || tangent);
+                let mut score = ua.inward.dot(&ub.inward);
+                if wedge_ok {
+                    score += 10.0;
+                }
                 pairs.push((score, a, b));
             }
         }
