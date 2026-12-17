@@ -297,17 +297,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
         })
     });
     let mut rows = synthetic_rows();
+    let batch_started = std::time::Instant::now();
     if corpus_batch {
         // Both injections over every catalogued corpus part: the heal
         // chain against real geometry at scale.
         let source = crate::step_corpus::corpus_source(false, with_occt, occt_dir)?;
         let parts = crate::step_corpus::corpus_parts(&dir, &source)?;
-        for part in parts {
+        for (case_index, part) in parts.iter().enumerate() {
             if let Some(filter) = &filter {
                 if !part.rel.contains(filter.as_str()) {
                     continue;
                 }
             }
+            let case_started = std::time::Instant::now();
             let Ok(text) = fs::read_to_string(&part.path) else {
                 continue;
             };
@@ -319,6 +321,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 }
                 rows.push(row);
             }
+            eprintln!(
+                "heal {}/{} {} {:.1}s",
+                case_index + 1,
+                parts.len(),
+                part.rel,
+                case_started.elapsed().as_secs_f64()
+            );
         }
     } else {
         for (name, text) in cases() {
@@ -337,10 +346,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     write_tsv(&out_path, &rows)?;
     let clean = rows.iter().filter(|r| r.error.is_none()).count();
     println!(
-        "step-heal: cases={} clean={} failed={}",
+        "step-heal: cases={} clean={} failed={} batch={:.1}s",
         rows.len(),
         clean,
-        rows.len() - clean
+        rows.len() - clean,
+        batch_started.elapsed().as_secs_f64()
     );
     for row in &rows {
         if let Some(error) = &row.error {
