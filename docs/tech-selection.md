@@ -6788,3 +6788,94 @@ MakeSplitEdges / MakePCurves 内的后续 ComputeToleranceOfCB 调用
 保持); ocad-topoalgo 47 lib (+1 ComputeToleranceOfCB 测试) + pf_ref_smoke
 2 + pf_spline_twin 5 + pf_staged 1; clippy `-D warnings -A missing_docs`
 全绿; `cargo xtask ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
+
+### 27.15 切边相位: 段池判定、公共块代表与截段边行 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 只读)**:
+
+- OCCT `BOPAlgo_PaveFiller.cxx` `PerformInternal` (L300-330):
+  `PerformFF` → `UpdateBlocksWithSharedVertices` (L3961, 非破坏模式才运行;
+  默认 `myNonDestructive=false`, PaveFiller.cxx L61) → `RefineFaceInfoIn`
+  (BOPDS_DS.cxx L995: 从 IN 段集移除同时在 ON 的段) → `MakeSplitEdges`
+  → `UpdatePaveBlocksWithSDVertices` → `MakeBlocks`.
+- OCCT `BOPAlgo_PaveFiller_7.cxx` `MakeSplitEdges` (L371-508) 与
+  `BOPAlgo_SplitEdge` (L64-177):
+  1) 头部 `UpdateCommonBlocksWithSDVertices` (PaveFiller_10.cxx L173-221;
+     非破坏模式直接 `UpdatePaveBlocksWithSDVertices`); 2) 遍历源边段池,
+     跳过 `ShapeInfo.HasFlag()` 退化边; 公共块用 `aMCB` fence 只处理首次
+     遇到的 PB; 取 PB 两端点; 3) `bToSplit` 默认真: 若两端点**全旧**,
+     在 `!myNonDestructive` 下: 有 CB 时在 CB 成员中找"原边段池恰 1 段"
+     的 PB, 找到则 `bToSplit=false`, `SetRealPaveBlock` (提到 CB 首),
+     `SetEdge(nE)` (写入 CB 全部 PB 的 edge), `ComputeToleranceOfCB` 并
+     `UpdateEdgeTolerance(nE, tol)`; 找不到仍切; 无 CB 且当前边段池恰 1
+     段则 `bToSplit=false`, `PB.SetEdge(nE)`; 任一端点为**新顶点**时即使
+     单段/在 CB 内也切; 4) 切分时: 有 CB 取 `aCB->PaveBlock1()` 的原边/
+     端点/区间, 否则用当前 PB; `BOPAlgo_SplitEdge::Perform` 先
+     `myTol = ComputeToleranceOfCB(myCB)` (无 CB 为 0), 调
+     `BOPTools_AlgoTools::MakeSplitEdge` (BOPTools_AlgoTools_2.cxx
+     L138-180: 复制原边形状, 按 `p1<p2` 定端点方向, `Range=min/max`)
+     建新边, 盒由 `BRepBndLib::Add` 加 gap `Confusion`; 5) 新边追加
+     `BOPDS_ShapeInfo` (子形状 = `Pave1`, `Pave2`); 有 CB 则
+     `UpdateEdgeTolerance(nSp, myTol)` + `aCB->SetEdge(nSp)` (CB 全部
+     PB edge 指新边), 否则 `PB.SetEdge(nSp)`.
+- `BOPAlgo_PaveFiller_10.cxx` `UpdateEdgeTolerance` (L63-101): 边容差
+  只增 (`BRep_Builder::UpdateEdge`) + 重建边盒 + 对边子形状顶点逐个
+  `UpdateVertex(nV, tol)`; `UpdateVertex` (L105-126) 破坏模式解析 SD 链
+  尾、容差大于现状才抬并计入 increased; `BOPDS_CommonBlock::
+  SetRealPaveBlock` (L114-126) 把选中 PB 提到列表首, `SetEdge`
+  (L195-204) 遍历全部成员 PB 设 edge.
+- 快照对照 (77 案): `after_MakeSplitEdges` 相对 `after_PerformFF` 只有
+  nE/nNewE 与 `edge_pb` 新边条目 (nPB=0) 变化; nV/nNewV/nF/nPB/interf/
+  curves/vertices/face_info 全不变.
+- 多源调研: rcad-pro 活动 `libs/` 无 PaveFiller 切边相位移植; 继续以
+  OCCT 原文为准.
+
+**落地**:
+
+1. `ledger.rs`: `set_group_representative(gid, member)` 把成员提到组首
+   (对齐 SetRealPaveBlock); `push_split_edge(curve, range, v_start,
+   v_end, tol)` 追加新边行 (`is_new_row` 真), 盒取 `curve_extent_box`
+   gap=tol+1e-7, 存 curve/edge_range/sub_rows (同端点去重), 同时追加
+   `vertex_edges` 空槽保持行号索引对齐; `grow_edge_tolerance(row, tol)`
+   只增并扩盒 gap.
+2. `engine.rs`: `Phase::MakeSplitEdges` 分派 `run_phase`; 摘要
+   `counts.n_new_e` 统计 `RowKind::Edge` 且 `is_new_row` 的新行 (此前恒为
+   0).
+3. `phases.rs` `phase_make_split_edges`:
+   - 头部 `update_segments_with_sd_vertices` (对齐破坏模式
+     UpdateCommonBlocksWithSDVertices);
+   - 遍历源边段池 (行序), 跳退化边, CB `seen_groups` fence; 全旧端点
+     分支: CB 找段池恰 1 段的成员 → 记 `skipped_cb`, 否则进切分; 无 CB
+     且源边段池 1 段 → 记 `bind_source`; 其它 (含新顶点) 进切分;
+   - 切分动作有 CB 取组代表段 (PaveBlock1) 的原边/端点/区间, 否则取当前
+     段; 新边区间取 min/max、端点按参数低高排序, 初始容差复制原边容差;
+     CB 动作按 §27.14 helper 现算 CB 容差, 再 `UpdateEdgeTolerance` 语义
+     抬新边容差并传播到新边子顶点 (update_vertex), 组内全部成员段
+     `segment.edge=Some(new_row)`; 非 CB 动作当前段 `edge=Some(new_row)`;
+   - `skipped_cb`: 提代表段到组首, 全部成员段 `edge=Some(chosen_edge)`,
+     §27.14 helper 算容差后 `grow_edge_tolerance_and_vertices`;
+   - `bind_source`: `segment.edge=Some(源边)`.
+   - `grow_edge_tolerance_and_vertices` 对齐 UpdateEdgeTolerance (抬边
+     容差 + 对其顶点子形状逐个 `update_vertex`).
+4. 门禁: `COVERED` 与 `EF_COVERED` 加 `Phase::MakeSplitEdges`; 77 案
+   nE/nNewE/edge_pb 全部对齐.
+5. 单测 `phases::tests::make_split_edges_emits_rows_and_binds_every_
+   segment`: 两相交盒; 断言 nNewE>0、nE_after = nE_before + nNewE、
+   nV/nNewV/nPB/FF/EE/EF 不变; 新边行均有 curve/edge_range/sub_rows 且
+   区间有序; 所有源边段池成员 `segment.edge` 指向存在的 Edge 行.
+
+**分歧/挂账**: `UpdateBlocksWithSharedVertices` 因默认破坏模式本就早退,
+未单独移植; `RefineFaceInfoIn` (IN 去 ON) 未落 (face books 仍 KNOWN
+打印, 当前 77 案快照 face_info 在切边相位无变化); 新边几何以克隆完整
+`Curve3` + 排序区间表示, 不做参考边形状的顶点朝向/Edge TShape 拷贝, 子
+形状顶点按参数低高排序; 新边/更新边盒 gap 取容差+1e-7 近似参考
+`BRepBndLib::Add` + Confusion, 快照未比边容差/边盒, 后续 MakeBlocks/
+MakePCurves 若需精确边容差需复核; 切边后、MakeBlocks 前的
+`UpdatePaveBlocksWithSDVertices` 留待 MakeBlocks 切片; 新边行段池为空
+(edge_pb nPB=0) 与原边段池保持原状 (对齐参考).
+
+**验证**: `pf_staged` **77/77 零 DIFF (MakeSplitEdges 入
+COVERED/EF_COVERED)**; ocad-topoalgo 48 lib (+1 切边测试) +
+pf_ref_smoke 2 + pf_spline_twin 5 + pf_staged 1; clippy
+`-D warnings -A missing_docs` 全绿; `cargo xtask ci` 全绿 (rustfmt/clippy/
+layers/workspace tests/几何恒等 36/36).

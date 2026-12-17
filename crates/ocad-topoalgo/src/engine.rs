@@ -251,7 +251,8 @@ impl SplitEngine {
                 | Phase::RepeatIntersection
                 | Phase::ForceEe
                 | Phase::ForceEf
-                | Phase::Ff => crate::phases::run_phase(self, phase),
+                | Phase::Ff
+                | Phase::MakeSplitEdges => crate::phases::run_phase(self, phase),
                 _ => self.phase_stub(phase)?,
             }
             report.summaries.push((phase, self.summary()));
@@ -292,7 +293,12 @@ impl SplitEngine {
                         });
                     }
                 }
-                RowKind::Edge => counts.n_e += 1,
+                RowKind::Edge => {
+                    counts.n_e += 1;
+                    if t.is_new_row(RowId(i as u32)) {
+                        counts.n_new_e += 1;
+                    }
+                }
                 RowKind::Face => counts.n_f += 1,
                 _ => {}
             }

@@ -67,6 +67,7 @@ pub(crate) fn run_phase(engine: &mut crate::engine::SplitEngine, phase: crate::e
         crate::engine::Phase::ForceEe => phase_force_ee(engine),
         crate::engine::Phase::ForceEf => phase_force_ef(engine),
         crate::engine::Phase::Ff => crate::ff::run_ff(engine),
+        crate::engine::Phase::MakeSplitEdges => phase_make_split_edges(engine),
         _ => {}
     }
 }
@@ -3120,6 +3121,199 @@ fn perform_new_vertices(table: &mut SplitTable, cpbs: &mut [Cpb], fuzzy: f64) {
     }
 }
 
+/// A split-edge action collected during the table scan: either a single
+/// pave block or a common block's representative block.
+struct SplitAction {
+    original_edge: RowId,
+    segment: SegmentId,
+    group: Option<GroupId>,
+    paves: (RowId, RowId),
+    range: (f64, f64),
+    curve: Curve3,
+}
+
+/// Emits the split edges of the segment pools (the reference's
+/// MakeSplitEdges, §27.3): degenerated edges and common groups with a
+/// single-block edge are left in place (the representative block moves
+/// to its front and the edge tolerance grows), single-block edges with
+/// old endpoints stay bound to their source edge, and every other block
+/// (or a group's representative) becomes a new edge row over its
+/// parameter range.
+fn phase_make_split_edges(engine: &mut crate::engine::SplitEngine) {
+    engine.table.update_segments_with_sd_vertices();
+    let mut seen_groups: BTreeSet<GroupId> = BTreeSet::new();
+    let mut actions: Vec<SplitAction> = Vec::new();
+    let mut skipped_cb: Vec<(GroupId, SegmentId, RowId)> = Vec::new();
+    let mut bind_source: Vec<(SegmentId, RowId)> = Vec::new();
+    {
+        let table = &engine.table;
+        for i in 0..table.nb_source() {
+            let edge = RowId(i as u32);
+            if table.row(edge).kind != RowKind::Edge || table.row(edge).flag.is_some() {
+                continue;
+            }
+            let pool = table.segments_of(edge).to_vec();
+            for sid in pool {
+                let seg = table.segment(sid);
+                let orig = seg.original_edge;
+                if table.row(orig).flag.is_some() {
+                    continue;
+                }
+                let gid = table.group_of(sid);
+                if let Some(g) = gid
+                    && !seen_groups.insert(g)
+                {
+                    continue;
+                }
+                let (v1, v2) = seg.indices();
+                let both_old = !table.is_new_row(v1) && !table.is_new_row(v2);
+                if both_old {
+                    if let Some(g) = gid {
+                        let mut chosen = None;
+                        for &m in table.group(g).members() {
+                            let me = table.segment(m).original_edge;
+                            if table.segments_of(me).len() == 1 {
+                                chosen = Some((m, me));
+                                break;
+                            }
+                        }
+                        if let Some((m, me)) = chosen {
+                            skipped_cb.push((g, m, me));
+                            continue;
+                        }
+                    } else if table.segments_of(orig).len() == 1 {
+                        bind_source.push((sid, orig));
+                        continue;
+                    }
+                }
+                let (pb_sid, paves, range, pb_orig) = match gid {
+                    Some(g) => {
+                        let rep = table.group(g).representative().unwrap_or(sid);
+                        let rseg = table.segment(rep);
+                        let r1 = rseg.first;
+                        let r2 = rseg.last;
+                        (
+                            rep,
+                            (r1.vertex, r2.vertex),
+                            (r1.parameter, r2.parameter),
+                            rseg.original_edge,
+                        )
+                    }
+                    None => {
+                        let r1 = seg.first;
+                        let r2 = seg.last;
+                        (
+                            sid,
+                            (r1.vertex, r2.vertex),
+                            (r1.parameter, r2.parameter),
+                            orig,
+                        )
+                    }
+                };
+                let Some(curve) = table.edge_curve(pb_orig).cloned() else {
+                    continue;
+                };
+                actions.push(SplitAction {
+                    original_edge: pb_orig,
+                    segment: pb_sid,
+                    group: gid,
+                    paves,
+                    range,
+                    curve,
+                });
+            }
+        }
+    }
+    for (sid, orig) in bind_source {
+        engine.table.segment_mut(sid).edge = Some(orig);
+    }
+    // Skipped common blocks move their single-block member to the front
+    // and grow its edge/vertex tolerances.
+    for (gid, member, edge) in skipped_cb {
+        engine.table.set_group_representative(gid, member);
+        let members = engine.table.group(gid).members().to_vec();
+        let tol = {
+            let table = &engine.table;
+            let bodies = &engine.bodies;
+            compute_tolerance_of_cb(table, gid, &|f| {
+                let row = table.row(f);
+                bodies
+                    .get(row.operand as usize)?
+                    .face(ocad_topo::FaceId(row.source))
+                    .ok()
+                    .map(|g| g.surface.clone())
+            })
+        };
+        for &m in &members {
+            engine.table.segment_mut(m).edge = Some(edge);
+        }
+        grow_edge_tolerance_and_vertices(&mut engine.table, edge, tol);
+    }
+    // Emit the split edges over the collected actions.
+    for act in actions {
+        let cb_tol = act.group.map(|gid| {
+            let table = &engine.table;
+            let bodies = &engine.bodies;
+            compute_tolerance_of_cb(table, gid, &|f| {
+                let row = table.row(f);
+                bodies
+                    .get(row.operand as usize)?
+                    .face(ocad_topo::FaceId(row.source))
+                    .ok()
+                    .map(|g| g.surface.clone())
+            })
+        });
+        let initial_tol = engine.table.tolerance_of(act.original_edge);
+        let low_high = if act.range.0 <= act.range.1 {
+            (act.paves.0, act.paves.1)
+        } else {
+            (act.paves.1, act.paves.0)
+        };
+        let range = if act.range.0 <= act.range.1 {
+            act.range
+        } else {
+            (act.range.1, act.range.0)
+        };
+        let Ok(new_row) =
+            engine
+                .table
+                .push_split_edge(act.curve, range, low_high.0, low_high.1, initial_tol)
+        else {
+            continue;
+        };
+        if let Some(tol) = cb_tol {
+            grow_edge_tolerance_and_vertices(&mut engine.table, new_row, tol);
+        }
+        match act.group {
+            Some(gid) => {
+                let members = engine.table.group(gid).members().to_vec();
+                for m in members {
+                    engine.table.segment_mut(m).edge = Some(new_row);
+                }
+            }
+            None => {
+                engine.table.segment_mut(act.segment).edge = Some(new_row);
+            }
+        }
+    }
+}
+
+/// Grows an edge row's tolerance and propagates it to its vertex
+/// sub-shapes (the reference's UpdateEdgeTolerance).
+fn grow_edge_tolerance_and_vertices(table: &mut SplitTable, edge: RowId, tol: f64) {
+    table.grow_edge_tolerance(edge, tol);
+    let verts: Vec<RowId> = table
+        .row(edge)
+        .sub_rows
+        .iter()
+        .copied()
+        .filter(|&r| table.row(r).kind == RowKind::Vertex)
+        .collect();
+    for v in verts {
+        update_vertex(table, v, tol);
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -3407,6 +3601,60 @@ mod tests {
                 (engine.table.tolerance_of(v) - tol_edge).abs() < 1.0e-12,
                 "both representative endpoints grow to the group tolerance"
             );
+        }
+    }
+
+    #[test]
+    fn make_split_edges_emits_rows_and_binds_every_segment() {
+        // Two overlapping boxes intersect through all three axes: the
+        // split-edge phase emits one new edge row per split block, keeps
+        // the segment/interference counts, and leaves every pooled
+        // segment bound to an existing edge row.
+        let a = prim::box_solid([0.0; 3], 1.0, 1.0, 1.0).unwrap();
+        let b = prim::box_solid([0.5, 0.25, 0.75], 1.0, 1.0, 1.0).unwrap();
+        let mut at_ff = load(&a, &b);
+        at_ff.stop_after = Some(Phase::Ff);
+        let before = at_ff.run().unwrap().summaries.last().unwrap().1.clone();
+        let mut at_split = load(&a, &b);
+        at_split.stop_after = Some(Phase::MakeSplitEdges);
+        let report = at_split.run().unwrap();
+        let after = report.summaries.last().unwrap().1.clone();
+        assert!(after.counts.n_new_e > 0);
+        assert_eq!(after.counts.n_e, before.counts.n_e + after.counts.n_new_e);
+        assert_eq!(after.counts.n_v, before.counts.n_v);
+        assert_eq!(after.counts.n_new_v, before.counts.n_new_v);
+        assert_eq!(after.n_segments, before.n_segments);
+        assert_eq!(after.n_ff, before.n_ff);
+        assert_eq!(after.n_ee, before.n_ee);
+        assert_eq!(after.n_ef, before.n_ef);
+        let new_edges: Vec<RowId> = (at_split.table.nb_source() as u32
+            ..at_split.table.nb_rows() as u32)
+            .map(RowId)
+            .filter(|&r| {
+                at_split.table.row(r).kind == RowKind::Edge && at_split.table.is_new_row(r)
+            })
+            .collect();
+        assert_eq!(new_edges.len(), after.counts.n_new_e);
+        for &e in &new_edges {
+            let row = at_split.table.row(e);
+            assert!(row.curve.is_some() && row.edge_range.is_some());
+            assert!(!row.sub_rows.is_empty());
+            let (t0, t1) = row.edge_range.unwrap();
+            assert!(t0 <= t1);
+        }
+        for i in 0..at_split.table.nb_source() {
+            let edge = RowId(i as u32);
+            if at_split.table.row(edge).kind != RowKind::Edge {
+                continue;
+            }
+            for &sid in at_split.table.segments_of(edge) {
+                let bound = at_split
+                    .table
+                    .segment(sid)
+                    .edge
+                    .expect("every pooled segment carries a split or source edge");
+                assert_eq!(at_split.table.row(bound).kind, RowKind::Edge);
+            }
         }
     }
 

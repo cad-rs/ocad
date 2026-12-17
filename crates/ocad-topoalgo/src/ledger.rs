@@ -1228,6 +1228,18 @@ impl SplitTable {
         }
     }
 
+    /// Moves a group member to the front (the representative slot), the
+    /// reference's SetRealPaveBlock reordering.
+    pub fn set_group_representative(&mut self, id: GroupId, member: SegmentId) {
+        let members = &mut self.groups[id.0 as usize].members;
+        if let Some(pos) = members.iter().position(|m| *m == member)
+            && pos > 0
+        {
+            let m = members.remove(pos);
+            members.insert(0, m);
+        }
+    }
+
     /// The group of a segment, if any.
     pub fn group_of(&self, id: SegmentId) -> Option<GroupId> {
         self.segment_group.get(id.0 as usize).copied().flatten()
@@ -1568,6 +1580,47 @@ impl SplitTable {
         let id = self.push_row(RowKind::Vertex, u8::MAX, u32::MAX, bounds, tolerance);
         self.vertex_edges.push(Vec::new());
         id
+    }
+
+    /// Appends a split edge row: the original edge's curve clipped to
+    /// `range` with the two endpoint vertices (the reference's split edge
+    /// shape). New edge rows keep the vertex-edge map aligned for later
+    /// vertex rows.
+    pub fn push_split_edge(
+        &mut self,
+        curve: Curve3,
+        range: (f64, f64),
+        v_start: RowId,
+        v_end: RowId,
+        tolerance: f64,
+    ) -> Result<RowId, LedgerError> {
+        let mut bounds = curve_extent_box(&curve, range)?;
+        bounds.set_gap(tolerance + 1.0e-7);
+        let id = self.push_row(RowKind::Edge, u8::MAX, u32::MAX, bounds, tolerance);
+        self.vertex_edges.push(Vec::new());
+        let row = &mut self.rows[id.0 as usize];
+        row.curve = Some(curve);
+        row.edge_range = Some(range);
+        row.sub_rows = if v_start == v_end {
+            vec![v_start]
+        } else {
+            vec![v_start, v_end]
+        };
+        Ok(id)
+    }
+
+    /// Grows an edge row's tolerance (only upward) and widens its box
+    /// gap. Answers whether the tolerance grew.
+    pub fn grow_edge_tolerance(&mut self, row: RowId, new_tolerance: f64) -> bool {
+        let Some(r) = self.rows.get_mut(row.0 as usize) else {
+            return false;
+        };
+        let grew = new_tolerance > r.tolerance;
+        if grew {
+            r.tolerance = new_tolerance;
+            r.bounds.set_gap(r.bounds.gap.max(new_tolerance + 1.0e-7));
+        }
+        grew
     }
 
     /// Moves a vertex row onto `p` with tolerance `tolerance` (the fused
