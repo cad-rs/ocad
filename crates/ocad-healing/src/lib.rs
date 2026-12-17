@@ -3321,12 +3321,12 @@ pub fn sew(bodies: &[&Body], options: &HealingOptions) -> Result<SewResult, Heal
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use nalgebra::Vector3;
+    use nalgebra::{Vector3, Vector4};
     use ocad_brep::Curve3;
-    use ocad_geom::{Line3, Plane};
+    use ocad_geom::{Circle3, Cone, Line3, Plane, Sphere, interpolate::interpolate_curve_chord};
     use ocad_topo::EdgeUse;
 
     fn quad_sheet(
@@ -4615,5 +4615,428 @@ mod tests {
             "{:?}",
             residual.defects
         );
+    }
+
+    // The next five tests port the reference's own GoogleTest scenarios
+    // (its healing gtest suite, 2025-2026): the repeated-heal stability
+    // regression, the bowtie-wire termination guard, the degenerated
+    // pole-edge same-parameter invariant, the near-pole latitude
+    // projection, and the disjoint-sheets split-wire crash regression.
+
+    /// Healing the same healthy body repeatedly must not multiply (or
+    /// lose) sub-shapes: five rounds keep the sewn cube's counts bit
+    /// for bit (the reference's RepeatedPerformDoesNotMultiplyEdges).
+    #[test]
+    fn repeated_heal_keeps_a_healthy_body_unchanged() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let faces = cube_faces();
+        let sheets: Vec<Body> = faces
+            .into_iter()
+            .map(|corners| quad_sheet(corners, Vector3::zeros(), None))
+            .collect();
+        let refs: Vec<&Body> = sheets.iter().collect();
+        let cube = sew(&refs, &options).unwrap().body;
+        let (faces0, edges0, vertices0) = (
+            cube.topo().len_faces(),
+            cube.topo().len_edges(),
+            cube.topo().len_vertices(),
+        );
+        assert_eq!((faces0, edges0, vertices0), (6, 12, 8));
+        let mut current = cube;
+        for iteration in 0..5 {
+            let healed = heal(&current, &options).unwrap();
+            assert_eq!(
+                healed.body.topo().len_faces(),
+                faces0,
+                "faces at iteration {iteration}"
+            );
+            assert_eq!(
+                healed.body.topo().len_edges(),
+                edges0,
+                "edges at iteration {iteration}"
+            );
+            assert_eq!(
+                healed.body.topo().len_vertices(),
+                vertices0,
+                "vertices at iteration {iteration}"
+            );
+            current = healed.body;
+        }
+    }
+
+    /// A wire that crosses itself (the bowtie quad the reference heals as
+    /// a prism cap) must flow through the chain without hanging or
+    /// crashing, and nothing may be dropped: the sheet keeps its one face.
+    #[test]
+    fn heal_terminates_on_a_self_intersecting_wire_sheet() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let t = Tolerances::spike();
+        // The bowtie order makes the corner-difference frame non
+        // orthogonal, so the plane frame is built explicitly.
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        ];
+        let plane = Plane::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let mut body = Body::new();
+        let vertices: Vec<_> = corners
+            .iter()
+            .map(|corner| body.add_vertex(*corner))
+            .collect();
+        let mut uses = Vec::with_capacity(4);
+        for index in 0..4 {
+            let from = corners[index];
+            let to = corners[(index + 1) % 4];
+            let delta = to - from;
+            let length = delta.norm();
+            let line = Line3::try_new(from, delta / length).unwrap();
+            let edge = body
+                .add_edge(
+                    vertices[index],
+                    vertices[(index + 1) % 4],
+                    Curve3::Line(line),
+                    (0.0, length),
+                    t.linear,
+                )
+                .unwrap();
+            uses.push(EdgeUse {
+                edge,
+                sense: Sense::Forward,
+            });
+        }
+        let face = body.add_face(vec![Loop { uses }], Surface::Plane(plane), true, t.linear);
+        body.add_shell(
+            vec![FaceUse {
+                face,
+                sense: Sense::Forward,
+            }],
+            t.linear,
+        );
+        let healed = heal(&body, &options).unwrap();
+        assert_eq!(healed.body.topo().len_faces(), 1);
+        assert_eq!(healed.body.topo().len_edges(), 4);
+        assert_eq!(healed.body.topo().len_vertices(), 4);
+    }
+
+    /// A healed sphere keeps its pole edges degenerated (no geometry, one
+    /// vertex carrying both ends) and the face's crown volume exact: the
+    /// reference's degenerated-edge same-parameter invariant in our terms.
+    #[test]
+    fn sphere_heal_keeps_pole_edges_degenerated_and_volume_exact() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let t = Tolerances::spike();
+        let sphere = Sphere::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            1.0,
+        )
+        .unwrap();
+        let mut b = Body::new();
+        let north = b.add_vertex(Point3::new(0.0, 0.0, 1.0));
+        let south = b.add_vertex(Point3::new(0.0, 0.0, -1.0));
+        let e_north = b
+            .add_degenerated_edge(north, t.linear)
+            .expect("north pole edge");
+        let e_south = b
+            .add_degenerated_edge(south, t.linear)
+            .expect("south pole edge");
+        let meridian_a = Circle3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let meridian_b = Circle3::try_new(
+            Point3::origin(),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(-1.0, 0.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let seam_up = b
+            .add_edge(
+                south,
+                north,
+                Curve3::Circle(meridian_a),
+                (0.0, std::f64::consts::PI),
+                t.linear,
+            )
+            .unwrap();
+        let seam_down = b
+            .add_edge(
+                north,
+                south,
+                Curve3::Circle(meridian_b),
+                (0.0, std::f64::consts::PI),
+                t.linear,
+            )
+            .unwrap();
+        let face = b.add_face(
+            vec![
+                Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: seam_up,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: seam_down,
+                            sense: Sense::Reversed,
+                        },
+                    ],
+                },
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: e_north,
+                        sense: Sense::Forward,
+                    }],
+                },
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: e_south,
+                        sense: Sense::Forward,
+                    }],
+                },
+            ],
+            Surface::Sphere(sphere),
+            true,
+            t.linear,
+        );
+        b.add_shell(
+            vec![FaceUse {
+                face,
+                sense: Sense::Forward,
+            }],
+            t.linear,
+        );
+        let healed = heal(&b, &options).unwrap();
+        let body = &healed.body;
+        assert_eq!(body.topo().len_faces(), 1);
+        assert_eq!(body.topo().len_edges(), 4);
+        assert_eq!(body.topo().len_vertices(), 2);
+        for index in 0..body.topo().len_edges() {
+            let geometry = body.edge(EdgeId(index as u32)).unwrap();
+            if geometry.degenerated {
+                let (t0, t1) = geometry.range;
+                assert_eq!(t0, t1, "degenerated edge {index} keeps a zero range");
+                let point = geometry.curve.point(t0).unwrap();
+                assert!(
+                    ((point.z - 1.0).abs() < 1e-9 || (point.z + 1.0).abs() < 1e-9),
+                    "degenerated edge {index} sits on a pole: {point:?}"
+                );
+            }
+        }
+        let volume = ocad_topoalgo::face_volume(
+            body,
+            &FaceUse {
+                face: FaceId(0),
+                sense: Sense::Forward,
+            },
+            &t,
+        )
+        .unwrap();
+        assert!(
+            (volume - 4.0 * std::f64::consts::PI / 3.0).abs() < 1e-9,
+            "{volume}"
+        );
+    }
+
+    /// A latitude circle one degree from the pole still gains a pcurve
+    /// whose samples land on the sphere (the reference's
+    /// NearPoleOnSphere projection regression).
+    #[test]
+    fn pcurve_rebuild_fits_a_latitude_near_the_sphere_pole() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let t = Tolerances::spike();
+        let radius = 10.0;
+        let sphere = Sphere::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            radius,
+        )
+        .unwrap();
+        let latitude = std::f64::consts::FRAC_PI_2 - 0.01;
+        let center = Point3::new(0.0, 0.0, radius * latitude.sin());
+        let circle = Circle3::try_new(
+            center,
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            radius * latitude.cos(),
+        )
+        .unwrap();
+        let mut b = Body::new();
+        let vertex = b.add_vertex(Point3::new(circle.radius(), 0.0, center.z));
+        let edge = b
+            .add_edge(
+                vertex,
+                vertex,
+                Curve3::Circle(circle.clone()),
+                (0.0, std::f64::consts::TAU),
+                t.linear,
+            )
+            .unwrap();
+        let face = b.add_face(
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge,
+                    sense: Sense::Forward,
+                }],
+            }],
+            Surface::Sphere(sphere.clone()),
+            true,
+            t.linear,
+        );
+        b.add_shell(
+            vec![FaceUse {
+                face,
+                sense: Sense::Forward,
+            }],
+            t.linear,
+        );
+        let repair = rebuild_pcurves(&b, &options).unwrap();
+        assert!(
+            repair
+                .report
+                .actions
+                .iter()
+                .any(|action| matches!(action, HealAction::PcurvesRebuilt { rebuilt: 1, .. })),
+            "actions {:?}",
+            repair.report.actions
+        );
+        for step in 0..=8 {
+            let angle = std::f64::consts::TAU * step as f64 / 8.0;
+            let on_edge = circle.point(angle);
+            for pcurve in repair.body.face_pcurves(face, edge) {
+                let uv = pcurve.curve.point(angle);
+                let on_surface = repair
+                    .body
+                    .face(face)
+                    .unwrap()
+                    .surface
+                    .point(uv.x, uv.y)
+                    .unwrap();
+                assert!(
+                    (on_edge - on_surface).norm() < 1e-6,
+                    "sample {angle}: {on_edge:?} vs {on_surface:?}"
+                );
+            }
+        }
+    }
+
+    /// Sewing two disjoint sheets must not crash or weld anything: both
+    /// sheets survive apart with all their free edges (the reference's
+    /// TwoDisjointFaces split-wire crash regression).
+    #[test]
+    fn sew_keeps_disjoint_sheets_apart() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let offset = Vector3::new(5.0, 5.0, 0.0);
+        let first = quad_sheet(unit_square(), Vector3::zeros(), None);
+        let second = quad_sheet(
+            unit_square().map(|corner| corner + offset),
+            Vector3::zeros(),
+            None,
+        );
+        let sewn = sew(&[&first, &second], &options).unwrap();
+        assert_eq!(sewn.body.topo().len_faces(), 2);
+        assert_eq!(sewn.body.topo().len_shells(), 2);
+        assert_eq!(sewn.body.topo().len_edges(), 8);
+        assert_eq!(sewn.body.topo().len_vertices(), 8);
+    }
+
+    /// A periodic cone face bounded by a single closed interpolated wire
+    /// (no seam edge) flows through the chain and heals to a valid face:
+    /// the reference's NoCrashOnPeriodicConicalSingleWire pair.
+    #[test]
+    fn periodic_cone_face_with_one_closed_spline_wire_heals_valid() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let t = Tolerances::spike();
+        // The reference's tilted cone: apex (0, 4, -9.1), axis (0, 0.09, -1),
+        // semi-angle 0.35 rad, sampled at axial height 0.5.
+        let apex = Point3::new(0.0, 4.0, -9.1);
+        let axis = Vector3::new(0.0, 0.09, -1.0).normalize();
+        let seed = Vector3::new(1.0, 0.0, 0.0);
+        let x_dir = (seed - axis * seed.dot(&axis)).normalize();
+        let y_dir = axis.cross(&x_dir);
+        let cone = Cone::try_new(apex, axis, x_dir, y_dir, 0.35).unwrap();
+        let samples: Vec<Vector4<f64>> = (0..8)
+            .map(|i| {
+                let u = std::f64::consts::TAU * i as f64 / 8.0;
+                let p = cone.point(u, 0.5);
+                Vector4::new(p.x, p.y, p.z, 1.0)
+            })
+            .collect();
+        // Close the wire: repeat the first sample so the interpolated
+        // clamped spline starts and ends at the same point.
+        let mut closed = samples.clone();
+        closed.push(samples[0]);
+        let spline = interpolate_curve_chord(&closed, (0.0, 1.0)).unwrap();
+        let start = spline.point(0.0).unwrap();
+        let end = spline.point(1.0).unwrap();
+        assert!(
+            (start - end).norm() < 1e-9,
+            "closed wire endpoints {start:?} vs {end:?}"
+        );
+        let mut b = Body::new();
+        let vertex = b.add_vertex(start);
+        let edge = b
+            .add_edge(
+                vertex,
+                vertex,
+                Curve3::Spline(spline.clone()),
+                (0.0, 1.0),
+                t.linear,
+            )
+            .unwrap();
+        let face = b.add_face(
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge,
+                    sense: Sense::Forward,
+                }],
+            }],
+            Surface::Cone(cone.clone()),
+            true,
+            t.linear,
+        );
+        b.add_shell(
+            vec![FaceUse {
+                face,
+                sense: Sense::Forward,
+            }],
+            t.linear,
+        );
+        let healed = heal(&b, &options).unwrap();
+        assert_eq!(healed.body.topo().len_faces(), 1);
+        // The sheet's one closed boundary edge is a free edge by
+        // construction; no other defect may survive the heal.
+        let residual = analyze(&healed.body, &options);
+        assert!(
+            residual
+                .defects
+                .iter()
+                .all(|defect| matches!(defect, Defect::FreeEdge { .. })),
+            "{:?}",
+            residual.defects
+        );
+        // The wire keeps its interpolated-spline carrier (the fit's
+        // deviation from the exact cone is an interpolation artifact, not
+        // a defect) and its closed range.
+        let geometry = healed.body.edge(EdgeId(0)).unwrap();
+        let Curve3::Spline(_) = &geometry.curve else {
+            panic!("the closed wire keeps its spline carrier");
+        };
+        assert!((geometry.range.1 - geometry.range.0 - 1.0).abs() < 1e-9);
     }
 }

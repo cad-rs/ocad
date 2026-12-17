@@ -3937,7 +3937,7 @@ fn periodic_seam_plan(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use nalgebra::{Vector2, Vector3, Vector4};
@@ -7459,5 +7459,341 @@ mod tests {
         let repair = unify_same_domain(&opposite, &options).unwrap();
         assert_eq!(repair.body.topo().len_faces(), 2);
         assert!(repair.report.actions.is_empty());
+    }
+
+    // The next two tests port the reference's own GoogleTest scenarios
+    // (its healing gtest suite, 2025-2026): a shell whose one group
+    // carries an edge that cannot be re-fit must not abort the unrelated
+    // groups, and four converted-spline cylinder quadrants recognize
+    // back to the analytic carrier and unify into one face.
+
+    /// Two cylinder halves whose second generatrix sits far off the
+    /// carrier (the fit's deviation gate must reject the group) share a
+    /// body with an unrelated planar pair: the planar pair still merges
+    /// and nothing aborts (the reference's MissingPCurve robustness
+    /// invariant, adapted to our fit-gate rejection path).
+    #[test]
+    fn failed_group_does_not_abort_the_unrelated_groups() {
+        let t = Tolerances::spike();
+        let options = HealingOptions::new(t);
+        let mut body = Body::new();
+        let pi = std::f64::consts::PI;
+        let tau = std::f64::consts::TAU;
+        // Cylinder halves (R=1, z 0..2) with the second generatrix pushed
+        // out to radius 3: its samples cannot re-fit on the carrier.
+        let v00 = body.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let v10 = body.add_vertex(Point3::new(-3.0, 0.0, 0.0));
+        let v01 = body.add_vertex(Point3::new(1.0, 0.0, 2.0));
+        let v11 = body.add_vertex(Point3::new(-3.0, 0.0, 2.0));
+        let bottom_circle = Circle3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let top_circle = Circle3::try_new(
+            Point3::new(0.0, 0.0, 2.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let arc =
+            |body: &mut Body, circle: &Circle3, range: (f64, f64), from: VertexId, to: VertexId| {
+                body.add_edge(from, to, Curve3::Circle(circle.clone()), range, t.linear)
+                    .unwrap()
+            };
+        let bottom_a = arc(&mut body, &bottom_circle, (0.0, pi), v00, v10);
+        let bottom_b = arc(&mut body, &bottom_circle, (pi, tau), v10, v00);
+        let top_a = arc(&mut body, &top_circle, (0.0, pi), v01, v11);
+        let top_b = arc(&mut body, &top_circle, (pi, tau), v11, v01);
+        let gen0 = add_line_edge(
+            &mut body,
+            v00,
+            v01,
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 2.0),
+            &t,
+        );
+        let gen_off = add_line_edge(
+            &mut body,
+            v10,
+            v11,
+            Point3::new(-3.0, 0.0, 0.0),
+            Point3::new(-3.0, 0.0, 2.0),
+            &t,
+        );
+        let cylinder = Cylinder::try_new(
+            Point3::origin(),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let mut face_uses = Vec::new();
+        for (bottom, top, first_gen, second_gen) in [
+            (bottom_a, top_a, gen0, gen_off),
+            (bottom_b, top_b, gen_off, gen0),
+        ] {
+            let face = body.add_face(
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: bottom,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: second_gen,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: top,
+                            sense: Sense::Reversed,
+                        },
+                        EdgeUse {
+                            edge: first_gen,
+                            sense: Sense::Reversed,
+                        },
+                    ],
+                }],
+                Surface::Cylinder(cylinder.clone()),
+                true,
+                t.linear,
+            );
+            face_uses.push(FaceUse {
+                face,
+                sense: Sense::Forward,
+            });
+        }
+        // The unrelated planar pair: two unit squares sharing the x=1
+        // edge, both on the z=0 plane.
+        let plane = Plane::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let p00 = body.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let p10 = body.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let p11 = body.add_vertex(Point3::new(1.0, 1.0, 0.0));
+        let p01 = body.add_vertex(Point3::new(0.0, 1.0, 0.0));
+        let q10 = body.add_vertex(Point3::new(2.0, 0.0, 0.0));
+        let q11 = body.add_vertex(Point3::new(2.0, 1.0, 0.0));
+        let quad =
+            |body: &mut Body, corners: [(VertexId, Point3<f64>); 4], reversed: Option<usize>| {
+                let mut uses = Vec::with_capacity(4);
+                for index in 0..4 {
+                    let (from, from_point) = corners[index];
+                    let (_, to_point) = corners[(index + 1) % 4];
+                    let edge = add_line_edge(
+                        body,
+                        from,
+                        corners[(index + 1) % 4].0,
+                        from_point,
+                        to_point,
+                        &t,
+                    );
+                    let sense = if reversed == Some(index) {
+                        Sense::Reversed
+                    } else {
+                        Sense::Forward
+                    };
+                    uses.push(EdgeUse { edge, sense });
+                }
+                body.add_face(
+                    vec![Loop { uses }],
+                    Surface::Plane(plane.clone()),
+                    true,
+                    t.linear,
+                )
+            };
+        let left = quad(
+            &mut body,
+            [
+                (p00, Point3::new(0.0, 0.0, 0.0)),
+                (p10, Point3::new(1.0, 0.0, 0.0)),
+                (p11, Point3::new(1.0, 1.0, 0.0)),
+                (p01, Point3::new(0.0, 1.0, 0.0)),
+            ],
+            // The shared edge enters one loop reversed so the pair winds
+            // consistently around the union.
+            Some(1),
+        );
+        let right = quad(
+            &mut body,
+            [
+                (p11, Point3::new(1.0, 1.0, 0.0)),
+                (q11, Point3::new(2.0, 1.0, 0.0)),
+                (q10, Point3::new(2.0, 0.0, 0.0)),
+                (p10, Point3::new(1.0, 0.0, 0.0)),
+            ],
+            None,
+        );
+        face_uses.push(FaceUse {
+            face: left,
+            sense: Sense::Forward,
+        });
+        face_uses.push(FaceUse {
+            face: right,
+            sense: Sense::Forward,
+        });
+        body.add_shell(face_uses, t.linear);
+
+        let repair = unify_same_domain(&body, &options).unwrap();
+        // The planar pair merges; the cylinder group stays split because
+        // its off-carrier edge cannot supply a valid seam.
+        assert_eq!(repair.body.topo().len_faces(), 3);
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::SameDomainUnified {
+                faces_merged: 1,
+                edges_removed: 1,
+            }
+        )));
+    }
+
+    /// Four cylinder quadrant patches carried by one converted spline
+    /// surface recognize back to the analytic cylinder and unify into a
+    /// single seam-bounded face (the reference's sewn cylinder
+    /// recognition scenario, with our convert-then-recognize pre-pass).
+    #[test]
+    fn converted_spline_cylinder_quadrants_recognize_and_unify() {
+        let t = Tolerances::spike();
+        let options = HealingOptions::new(t);
+        let cylinder = Cylinder::try_new(
+            Point3::origin(),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let carrier = Surface::Spline(
+            ocad_geom::convert_surface::cylinder_to_bspline(&cylinder, -1.0, 1.0).unwrap(),
+        );
+        let quadrant = |k: usize| std::f64::consts::FRAC_PI_2 * k as f64;
+        let mut body = Body::new();
+        let ring = |body: &mut Body, z: f64| {
+            let circle = Circle3::try_new(
+                Point3::new(0.0, 0.0, z),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                1.0,
+            )
+            .unwrap();
+            let vertices: Vec<VertexId> = (0..4)
+                .map(|k| {
+                    let theta = quadrant(k);
+                    body.add_vertex(Point3::new(theta.cos(), theta.sin(), z))
+                })
+                .collect();
+            let mut edges = Vec::new();
+            for k in 0..4 {
+                let theta = quadrant(k);
+                let next = quadrant((k + 1) % 4);
+                let from = vertices[k];
+                let to = vertices[(k + 1) % 4];
+                let edge = if k == 3 {
+                    // The last arc crosses the carrier's seam at 2 pi;
+                    // its unwrapped range runs past one turn.
+                    body.add_edge(
+                        from,
+                        to,
+                        Curve3::Circle(circle.clone()),
+                        (theta, next + std::f64::consts::TAU),
+                        t.linear,
+                    )
+                } else {
+                    body.add_edge(
+                        from,
+                        to,
+                        Curve3::Circle(circle.clone()),
+                        (theta, next),
+                        t.linear,
+                    )
+                };
+                edges.push(edge.unwrap());
+            }
+            (vertices, edges)
+        };
+        let (bottom_vertices, bottom) = ring(&mut body, -1.0);
+        let (top_vertices, top) = ring(&mut body, 1.0);
+        let mut gens = Vec::new();
+        for k in 0..4 {
+            let theta = quadrant(k);
+            gens.push(add_line_edge(
+                &mut body,
+                bottom_vertices[k],
+                top_vertices[k],
+                Point3::new(theta.cos(), theta.sin(), -1.0),
+                Point3::new(theta.cos(), theta.sin(), 1.0),
+                &t,
+            ));
+        }
+        let mut face_uses = Vec::new();
+        for k in 0..4 {
+            let next = (k + 1) % 4;
+            let face = body.add_face(
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: bottom[k],
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: gens[next],
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: top[k],
+                            sense: Sense::Reversed,
+                        },
+                        EdgeUse {
+                            edge: gens[k],
+                            sense: Sense::Reversed,
+                        },
+                    ],
+                }],
+                carrier.clone(),
+                true,
+                t.linear,
+            );
+            face_uses.push(FaceUse {
+                face,
+                sense: Sense::Forward,
+            });
+        }
+        body.add_shell(face_uses, t.linear);
+
+        let repair = unify_same_domain(&body, &options).unwrap();
+        // Recognition converts all four spline carriers back to the
+        // analytic cylinder before the same-domain groups form.
+        assert!(
+            repair
+                .report
+                .actions
+                .iter()
+                .any(|action| matches!(action, HealAction::AnalyticRecognized { surfaces: 4, .. })),
+            "actions {:?}",
+            repair.report.actions
+        );
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        let Surface::Cylinder(found) = repair.body.face(FaceId(0)).unwrap().surface.clone() else {
+            panic!("unified face must carry the analytic cylinder");
+        };
+        assert!((found.radius() - 1.0).abs() < 1e-9, "{:?}", found.radius());
+        // The open sheet's rim stays a set of free edges; nothing else
+        // may be reported.
+        let residual = analyze(&repair.body, &options);
+        assert!(
+            residual
+                .defects
+                .iter()
+                .all(|defect| matches!(defect, crate::Defect::FreeEdge { .. })),
+            "{:?}",
+            residual.defects
+        );
     }
 }
