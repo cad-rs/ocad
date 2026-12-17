@@ -53,9 +53,11 @@ pub use mapping::{
 pub use metadata::{ColourRgb, LayerRecord, MetadataModel, StyledItemRecord};
 pub use parser::{Driver, Entity, EntitySink, Param};
 pub use pmi::{
-    MaterialRequirement, PmiAnnotationPlane, PmiAttachment, PmiDatum, PmiDatumReference,
-    PmiDatumTarget, PmiDimension, PmiFrame, PmiGeometricTolerance, PmiModel, ToleranceKind,
-    ZoneDefinition, ZoneShape,
+    AngularSelection, MaterialRequirement, PmiAnnotationPlane, PmiAttachment, PmiCharacterizedItem,
+    PmiDatum, PmiDatumReference, PmiDatumTarget, PmiDimension, PmiFrame, PmiGeometricTolerance,
+    PmiGeometricToleranceRelationship, PmiItemUsage, PmiLimitsAndFits, PmiMeasureQualification,
+    PmiModel, PmiQualifier, PmiShapeAspect, PmiShapeAspectRelationship, PmiValueRange,
+    ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 pub use stats::CountingSink;
 pub use units::FileUnits;

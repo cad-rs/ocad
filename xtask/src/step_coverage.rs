@@ -168,6 +168,18 @@ const READ: &[&str] = &[
     "geometric_item_specific_usage",
     "shape_aspect",
     "shape_aspect_relationship",
+    "shape_aspect_deriving_relationship",
+    "composite_shape_aspect",
+    "composite_group_shape_aspect",
+    "all_around_shape_aspect",
+    "angular_size",
+    "angular_location",
+    "limits_and_fits",
+    "measure_qualification",
+    "value_range",
+    "geometric_tolerance_relationship",
+    "characterized_item_within_representation",
+    "item_identified_representation_usage",
     "datum",
     "datum_feature",
     "datum_reference",
@@ -285,12 +297,7 @@ const GAP: &[&str] = &[
     "imported_reference_element",
     "shape_defining_relationship",
     "shape_aspect_associativity",
-    "shape_aspect_deriving_relationship",
-    "composite_group_shape_aspect",
     "product_definition_formation_relationship",
-    // PMI links and values.
-    "characterized_item_within_representation",
-    "item_identified_representation_usage",
     // Analysis (FEA) records.
     "node",
     "node_set",
@@ -310,12 +317,6 @@ const GAP: &[&str] = &[
     "mass_measure_with_unit",
     "result_linear_static_analysis_sub_step",
     "data_environment",
-    // AP242 semantic PMI aspects.
-    "composite_shape_aspect",
-    "all_around_shape_aspect",
-    "limits_and_fits",
-    "angular_location",
-    "angular_size",
     // Drawing view structure and leaders.
     // AP242 location features.
     "apll_point",
@@ -551,8 +552,6 @@ const PREFIX_RULES: &[(&str, Status, &str)] = &[
     ("dimensional_location", Status::Gap, "pmi"),
     ("datum", Status::Gap, "pmi"),
     ("plus_minus_", Status::Gap, "pmi"),
-    ("measure_qualification", Status::Gap, "pmi"),
-    ("value_range", Status::Gap, "pmi"),
     ("tolerance_zone", Status::Gap, "pmi"),
     ("annotation_", Status::Gap, "annotation"),
     ("draughting_", Status::Gap, "annotation"),
@@ -830,6 +829,9 @@ fn family_of(keyword: &str) -> &'static str {
         "feature_for_datum_target_relationship",
         "shape_aspect",
         "shape_aspect_relationship",
+        "geometric_tolerance_relationship",
+        "measure_qualification",
+        "value_range",
     ];
     const FEATURE: &[&str] = &[
         "feature_component_definition",
@@ -1244,7 +1246,13 @@ representation_item&rational_b_spline_curve&representation_item",
             classify("drawing_unknown_record"),
             (Status::Gap, "annotation")
         );
-        assert_eq!(classify("all_around_shape_aspect"), (Status::Gap, "pmi"));
+        assert_eq!(classify("all_around_shape_aspect"), (Status::Read, "pmi"));
+        assert_eq!(classify("value_range"), (Status::Read, "pmi"));
+        assert_eq!(classify("measure_qualification"), (Status::Read, "pmi"));
+        assert_eq!(
+            classify("shape_aspect_deriving_relationship"),
+            (Status::Read, "feature")
+        );
     }
 
     #[test]

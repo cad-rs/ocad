@@ -55,6 +55,10 @@ pub struct PmiDimension {
     pub name: Option<String>,
     /// Whether the characteristic is a `DIMENSIONAL_LOCATION`.
     pub is_location: bool,
+    /// Whether the characteristic is an angular size or location.
+    pub is_angular: bool,
+    /// Angular selection token (`EQUAL` / `LARGE` / `SMALL`), when present.
+    pub angle_selection: Option<AngularSelection>,
     /// Nominal value in millimetres.
     pub nominal_mm: Option<f64>,
     /// Upper deviation magnitude in millimetres from plus/minus tolerance.
@@ -65,8 +69,179 @@ pub struct PmiDimension {
     pub upper_limit_mm: Option<f64>,
     /// Lower absolute limit in millimetres, when written.
     pub lower_limit_mm: Option<f64>,
+    /// Nominal value in degrees for an angular dimension.
+    pub nominal_deg: Option<f64>,
+    /// Upper deviation magnitude in degrees from plus/minus tolerance.
+    pub upper_deviation_deg: Option<f64>,
+    /// Lower deviation magnitude in degrees from plus/minus tolerance.
+    pub lower_deviation_deg: Option<f64>,
+    /// Upper absolute limit in degrees, when written.
+    pub upper_limit_deg: Option<f64>,
+    /// Lower absolute limit in degrees, when written.
+    pub lower_limit_deg: Option<f64>,
+    /// Attached `LIMITS_AND_FITS` record id, when the tolerance range uses one.
+    pub limits_and_fits: Option<u64>,
     /// Attachment anchors in referenced shape-aspect order.
     pub attachments: Vec<PmiAttachment>,
+}
+
+/// Angular dimension selection token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AngularSelection {
+    /// Equal-angle selection.
+    Equal,
+    /// Large-angle selection.
+    Large,
+    /// Small-angle selection.
+    Small,
+}
+
+/// Shape-aspect subtype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeAspectKind {
+    /// Plain `SHAPE_ASPECT`.
+    ShapeAspect,
+    /// `COMPOSITE_SHAPE_ASPECT`.
+    Composite,
+    /// `COMPOSITE_GROUP_SHAPE_ASPECT`.
+    CompositeGroup,
+    /// `ALL_AROUND_SHAPE_ASPECT`.
+    AllAround,
+    /// `DATUM_FEATURE`.
+    DatumFeature,
+}
+
+/// One limits-and-fits tolerance class record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmiLimitsAndFits {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Written form-variance field.
+    pub form_variance: Option<String>,
+    /// Written zone-variance field.
+    pub zone_variance: Option<String>,
+    /// Written grade field.
+    pub grade: Option<String>,
+    /// Written source field.
+    pub source: Option<String>,
+}
+
+/// One value-range compound representation item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmiValueRange {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Item name.
+    pub name: Option<String>,
+    /// Referenced element items in written order.
+    pub items: Vec<u64>,
+}
+
+/// One value qualifier referenced by a measure qualification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmiQualifier {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Upper-cased entity keyword.
+    pub kind: String,
+    /// First textual or numeric value, as written.
+    pub text: Option<String>,
+}
+
+/// One measure qualification record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmiMeasureQualification {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Qualification name.
+    pub name: Option<String>,
+    /// Qualification description.
+    pub description: Option<String>,
+    /// Referenced qualified measure.
+    pub qualified_measure: Option<u64>,
+    /// Resolved qualifier records.
+    pub qualifiers: Vec<PmiQualifier>,
+}
+
+/// One shape aspect record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmiShapeAspect {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Shape-aspect subtype.
+    pub kind: ShapeAspectKind,
+    /// Aspect name.
+    pub name: Option<String>,
+    /// Aspect description.
+    pub description: Option<String>,
+    /// Owning product-definition shape.
+    pub of_shape: Option<u64>,
+    /// Product-definitional flag, when present.
+    pub product_definitional: Option<bool>,
+}
+
+/// One shape-aspect relationship record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmiShapeAspectRelationship {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Whether this is a `SHAPE_ASPECT_DERIVING_RELATIONSHIP`.
+    pub deriving: bool,
+    /// Relationship name.
+    pub name: Option<String>,
+    /// Relationship description.
+    pub description: Option<String>,
+    /// Relating shape aspect.
+    pub relating: Option<u64>,
+    /// Related shape aspect.
+    pub related: Option<u64>,
+}
+
+/// One geometric-tolerance relationship record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmiGeometricToleranceRelationship {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Relationship name.
+    pub name: Option<String>,
+    /// Relationship description.
+    pub description: Option<String>,
+    /// Relating geometric tolerance.
+    pub relating: Option<u64>,
+    /// Related geometric tolerance.
+    pub related: Option<u64>,
+}
+
+/// One item-identified representation usage record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmiItemUsage {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Usage name.
+    pub name: Option<String>,
+    /// Usage description.
+    pub description: Option<String>,
+    /// Definition select reference (shape aspect, tolerance or other item).
+    pub definition: Option<u64>,
+    /// Representation the items are identified in.
+    pub used_representation: Option<u64>,
+    /// Identified representation item references in written order.
+    pub identified_items: Vec<u64>,
+}
+
+/// One characterized item within a representation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmiCharacterizedItem {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Item name.
+    pub name: Option<String>,
+    /// Item description.
+    pub description: Option<String>,
+    /// Characterized item reference (callout or annotation occurrence).
+    pub item: Option<u64>,
+    /// Representation carrying the item.
+    pub representation: Option<u64>,
 }
 
 /// Geometric tolerance kind.
@@ -248,6 +423,22 @@ pub struct PmiModel {
     pub datums: Vec<PmiDatum>,
     /// Annotation-plane associations in association order.
     pub annotation_planes: Vec<PmiAnnotationPlane>,
+    /// Limits-and-fits tolerance class records in entity-id order.
+    pub limits_and_fits: Vec<PmiLimitsAndFits>,
+    /// Measure qualifications in entity-id order.
+    pub measure_qualifications: Vec<PmiMeasureQualification>,
+    /// Value-range compound items in entity-id order.
+    pub value_ranges: Vec<PmiValueRange>,
+    /// Shape aspects in entity-id order.
+    pub shape_aspects: Vec<PmiShapeAspect>,
+    /// Shape-aspect relationships in entity-id order.
+    pub shape_aspect_relationships: Vec<PmiShapeAspectRelationship>,
+    /// Geometric-tolerance relationships in entity-id order.
+    pub geometric_tolerance_relationships: Vec<PmiGeometricToleranceRelationship>,
+    /// Item-identified representation usages in entity-id order.
+    pub item_usages: Vec<PmiItemUsage>,
+    /// Characterized items within representations in entity-id order.
+    pub characterized_items: Vec<PmiCharacterizedItem>,
 }
 
 impl MappedFile {
@@ -296,6 +487,13 @@ fn group_arity(group: &str) -> Option<usize> {
         | "geometric_representation_item" => 0,
         "measure_with_unit" => 2,
         "representation_item" | "qualified_representation_item" => 1,
+        "shape_aspect" => 4,
+        "composite_shape_aspect"
+        | "composite_group_shape_aspect"
+        | "all_around_shape_aspect"
+        | "continuos_shape_aspect"
+        | "datum_feature"
+        | "shape_aspect_deriving_relationship" => 0,
         _ => return None,
     })
 }
@@ -472,14 +670,30 @@ fn measure_record_mm(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<f64> {
 /// Resolve a measure record id to an angle in degrees.
 fn measure_record_deg(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<f64> {
     let entity = entities.get(&id)?;
-    if entity.keyword.contains('&') {
-        let slice = group_slice(entity, "measure_with_unit")?;
-        angle_measure_params(entities, slice)
+    let (slice, named_angle) = if entity.keyword.contains('&') {
+        let named_angle = entity
+            .keyword
+            .split('&')
+            .any(|group| group == "plane_angle_measure_with_unit");
+        (group_slice(entity, "measure_with_unit")?, named_angle)
     } else if entity.keyword.ends_with("measure_with_unit") {
-        angle_measure_params(entities, &entity.params)
+        (
+            entity.params.as_slice(),
+            entity.keyword == "plane_angle_measure_with_unit",
+        )
     } else {
-        None
+        return None;
+    };
+    if !named_angle {
+        let unit = match slice.get(1) {
+            Some(Param::Reference(unit)) => *unit,
+            _ => return None,
+        };
+        if !matches!(unit_factor(entities, unit, 0), Some((Facet::PlaneAngle, _))) {
+            return None;
+        }
     }
+    angle_measure_params(entities, slice)
 }
 
 /// A measure representation item's name and millimetre value.
@@ -525,6 +739,88 @@ fn measure_param_mm(
         Param::Reference(id) => measure_record_mm(entities, *id),
         other => number(other).map(|value| value * fallback_length),
     }
+}
+
+/// Resolve a measure parameter to degrees, requiring a plane-angle measure.
+fn measure_param_deg(
+    entities: &BTreeMap<u64, Entity>,
+    fallback_angle_to_rad: f64,
+    param: Option<&Param>,
+) -> Option<f64> {
+    match param? {
+        Param::Reference(id) => measure_record_deg(entities, *id),
+        other => {
+            number(other).map(|value| value * fallback_angle_to_rad * 180.0 / std::f64::consts::PI)
+        }
+    }
+}
+
+/// A measure representation item's name and plane-angle value in degrees.
+fn measure_item_value_deg(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<(String, f64)> {
+    let entity = entities.get(&id)?;
+    if entity.keyword.contains('&') {
+        let name = group_slice(entity, "representation_item")
+            .and_then(|slice| slice.first())
+            .and_then(|param| match param {
+                Param::Str(value) => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let named_angle = entity
+            .keyword
+            .split('&')
+            .any(|group| group == "plane_angle_measure_with_unit");
+        let named_length = entity
+            .keyword
+            .split('&')
+            .any(|group| group == "length_measure_with_unit");
+        if named_length && !named_angle {
+            return None;
+        }
+        let slice = group_slice(entity, "measure_with_unit")?;
+        if !named_angle {
+            let unit = match slice.get(1) {
+                Some(Param::Reference(unit)) => *unit,
+                _ => return None,
+            };
+            if !matches!(unit_factor(entities, unit, 0), Some((Facet::PlaneAngle, _))) {
+                return None;
+            }
+        }
+        let value = angle_measure_params(entities, slice)?;
+        return Some((name, value));
+    }
+    if entity.keyword == "measure_representation_item" {
+        let name = match entity.params.first() {
+            Some(Param::Str(value)) => value.clone(),
+            _ => String::new(),
+        };
+        let value = number(entity.params.get(1)?)?;
+        let unit = match entity.params.get(2) {
+            Some(Param::Reference(unit)) => *unit,
+            _ => return None,
+        };
+        if !matches!(unit_factor(entities, unit, 0), Some((Facet::PlaneAngle, _))) {
+            return None;
+        }
+        let factor = angle_factor(entities, unit);
+        return Some((name, value * factor * 180.0 / std::f64::consts::PI));
+    }
+    if entity.keyword.ends_with("measure_with_unit") {
+        let named_angle = entity.keyword == "plane_angle_measure_with_unit";
+        if !named_angle {
+            let unit = match entity.params.get(1) {
+                Some(Param::Reference(unit)) => *unit,
+                _ => return None,
+            };
+            if !matches!(unit_factor(entities, unit, 0), Some((Facet::PlaneAngle, _))) {
+                return None;
+            }
+        }
+        let value = angle_measure_params(entities, &entity.params)?;
+        return Some((String::new(), value));
+    }
+    None
 }
 
 fn tolerance_kind(entity: &Entity) -> Option<ToleranceKind> {
@@ -818,6 +1114,118 @@ fn plane_frame(
 }
 
 #[derive(Clone, Copy, Default)]
+struct DimensionTolerance {
+    lower_mm: Option<f64>,
+    upper_mm: Option<f64>,
+    lower_deg: Option<f64>,
+    upper_deg: Option<f64>,
+    limits_and_fits: Option<u64>,
+}
+
+fn boolean_at(params: &[Param], index: usize) -> Option<bool> {
+    match params.get(index) {
+        Some(Param::Enumeration(token)) if token == "t" => Some(true),
+        Some(Param::Enumeration(token)) if token == "f" => Some(false),
+        _ => None,
+    }
+}
+
+fn angular_selection_at(params: &[Param], index: usize) -> Option<AngularSelection> {
+    match params.get(index) {
+        Some(Param::Enumeration(token)) => match token.to_ascii_uppercase().as_str() {
+            "EQUAL" => Some(AngularSelection::Equal),
+            "LARGE" => Some(AngularSelection::Large),
+            "SMALL" => Some(AngularSelection::Small),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn expand_value_range_items(instances: &BTreeMap<u64, Entity>, items: Vec<u64>) -> Vec<u64> {
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(entity) = instances.get(&item)
+            && entity.keyword == "value_range"
+            && let Some(element) = entity.params.get(1)
+        {
+            out.extend(references_of(element));
+            continue;
+        }
+        out.push(item);
+    }
+    out
+}
+
+fn parse_shape_aspect(entity: &Entity) -> Option<PmiShapeAspect> {
+    let simple = !entity.keyword.contains('&');
+    let (kind, params) = if simple {
+        let kind = match entity.keyword.as_str() {
+            "shape_aspect" => ShapeAspectKind::ShapeAspect,
+            "composite_shape_aspect" => ShapeAspectKind::Composite,
+            "composite_group_shape_aspect" => ShapeAspectKind::CompositeGroup,
+            "all_around_shape_aspect" => ShapeAspectKind::AllAround,
+            "datum_feature" => ShapeAspectKind::DatumFeature,
+            _ => return None,
+        };
+        (kind, entity.params.as_slice())
+    } else {
+        let kind = if has_group(entity, "composite_group_shape_aspect") {
+            ShapeAspectKind::CompositeGroup
+        } else if has_group(entity, "composite_shape_aspect") {
+            ShapeAspectKind::Composite
+        } else if has_group(entity, "all_around_shape_aspect") {
+            ShapeAspectKind::AllAround
+        } else if has_group(entity, "datum_feature") {
+            ShapeAspectKind::DatumFeature
+        } else if has_group(entity, "shape_aspect") {
+            ShapeAspectKind::ShapeAspect
+        } else {
+            return None;
+        };
+        (kind, group_slice(entity, "shape_aspect")?)
+    };
+    Some(PmiShapeAspect {
+        entity_id: entity.id,
+        kind,
+        name: string_at(params, 0),
+        description: string_at(params, 1),
+        of_shape: params.get(2).and_then(reference),
+        product_definitional: boolean_at(params, 3),
+    })
+}
+
+fn parse_shape_aspect_relationship(entity: &Entity) -> Option<PmiShapeAspectRelationship> {
+    let simple = !entity.keyword.contains('&');
+    let deriving = if simple {
+        entity.keyword == "shape_aspect_deriving_relationship"
+    } else {
+        has_group(entity, "shape_aspect_deriving_relationship")
+    };
+    let relation = if simple {
+        entity.keyword == "shape_aspect_relationship" || deriving
+    } else {
+        has_group(entity, "shape_aspect_relationship")
+    };
+    if !relation {
+        return None;
+    }
+    let params = if simple {
+        entity.params.as_slice()
+    } else {
+        group_slice(entity, "shape_aspect_relationship")?
+    };
+    Some(PmiShapeAspectRelationship {
+        entity_id: entity.id,
+        deriving,
+        name: string_at(params, 0),
+        description: string_at(params, 1),
+        relating: params.get(2).and_then(reference),
+        related: params.get(3).and_then(reference),
+    })
+}
+
+#[derive(Clone, Copy, Default)]
 struct TargetParameters {
     length_mm: Option<f64>,
     width_mm: Option<f64>,
@@ -827,7 +1235,7 @@ struct TargetParameters {
 fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
     let mut gisu_by_aspect: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut dcr_by_characteristic: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut plus_minus: BTreeMap<u64, (Option<f64>, Option<f64>)> = BTreeMap::new();
+    let mut plus_minus: BTreeMap<u64, DimensionTolerance> = BTreeMap::new();
     let mut feature_by_datum: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut target_feature_aspect: BTreeMap<u64, u64> = BTreeMap::new();
     let mut repr_by_property: BTreeMap<u64, u64> = BTreeMap::new();
@@ -864,20 +1272,21 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
             let Some(value_entity) = instances.get(&value_id) else {
                 continue;
             };
-            if value_entity.keyword != "tolerance_value" {
-                continue;
+            let entry = plus_minus.entry(characteristic).or_default();
+            if value_entity.keyword == "tolerance_value" {
+                let lower = value_entity.params.first();
+                let upper = value_entity.params.get(1);
+                entry.lower_mm =
+                    measure_param_mm(instances, file.units.length_to_mm, lower).map(f64::abs);
+                entry.upper_mm =
+                    measure_param_mm(instances, file.units.length_to_mm, upper).map(f64::abs);
+                entry.lower_deg =
+                    measure_param_deg(instances, file.units.angle_to_rad, lower).map(f64::abs);
+                entry.upper_deg =
+                    measure_param_deg(instances, file.units.angle_to_rad, upper).map(f64::abs);
+            } else if value_entity.keyword == "limits_and_fits" {
+                entry.limits_and_fits = Some(value_id);
             }
-            let lower = measure_param_mm(
-                instances,
-                file.units.length_to_mm,
-                value_entity.params.first(),
-            );
-            let upper = measure_param_mm(
-                instances,
-                file.units.length_to_mm,
-                value_entity.params.get(1),
-            );
-            plus_minus.insert(characteristic, (lower, upper));
         } else if simple_keyword(entity, "shape_aspect_relationship")
             || simple_keyword(entity, "shape_aspect_deriving_relationship")
         {
@@ -968,12 +1377,16 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
     let mut out = PmiModel::default();
 
     for (&id, entity) in instances {
+        let is_angular =
+            simple_keyword(entity, "angular_size") || simple_keyword(entity, "angular_location");
         let is_size = simple_keyword(entity, "dimensional_size")
             || simple_keyword(entity, "dimensional_size_with_path")
-            || simple_keyword(entity, "dimensional_size_with_datum_feature");
+            || simple_keyword(entity, "dimensional_size_with_datum_feature")
+            || simple_keyword(entity, "angular_size");
         let is_location = simple_keyword(entity, "dimensional_location")
             || simple_keyword(entity, "dimensional_location_with_path")
-            || simple_keyword(entity, "directed_dimensional_location");
+            || simple_keyword(entity, "directed_dimensional_location")
+            || simple_keyword(entity, "angular_location");
         if !is_size && !is_location {
             continue;
         }
@@ -996,45 +1409,83 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
                 .collect()
         };
         let name = first_string(&entity.params);
-        let mut nominal = None;
-        let mut upper_limit = None;
-        let mut lower_limit = None;
+        let angle_selection = if simple_keyword(entity, "angular_size") {
+            angular_selection_at(&entity.params, 2)
+        } else if simple_keyword(entity, "angular_location") {
+            angular_selection_at(&entity.params, 4)
+        } else {
+            None
+        };
+        let mut nominal_mm = None;
+        let mut upper_limit_mm = None;
+        let mut lower_limit_mm = None;
+        let mut nominal_deg = None;
+        let mut upper_limit_deg = None;
+        let mut lower_limit_deg = None;
         if let Some(representation_id) = dcr_by_characteristic.get(&id).copied()
             && let Some(representation) = instances.get(&representation_id)
             && representation.keyword == "shape_dimension_representation"
         {
-            for item in representation_items(representation) {
-                let Some((item_name, value_mm)) = measure_item_value_mm(instances, item) else {
-                    continue;
-                };
-                let lowered = item_name.to_ascii_lowercase();
-                if lowered.contains("upper") || lowered.contains("maximum") {
-                    upper_limit = Some(value_mm);
-                } else if lowered.contains("lower") || lowered.contains("minimum") {
-                    lower_limit = Some(value_mm);
-                } else if nominal.is_none() {
-                    nominal = Some(value_mm);
+            let items = expand_value_range_items(instances, representation_items(representation));
+            for item in items {
+                if is_angular {
+                    let Some((item_name, value)) = measure_item_value_deg(instances, item) else {
+                        continue;
+                    };
+                    let lowered = item_name.to_ascii_lowercase();
+                    if lowered.contains("upper") || lowered.contains("maximum") {
+                        upper_limit_deg = Some(value);
+                    } else if lowered.contains("lower") || lowered.contains("minimum") {
+                        lower_limit_deg = Some(value);
+                    } else if nominal_deg.is_none() {
+                        nominal_deg = Some(value);
+                    }
+                } else {
+                    let Some((item_name, value_mm)) = measure_item_value_mm(instances, item) else {
+                        continue;
+                    };
+                    let lowered = item_name.to_ascii_lowercase();
+                    if lowered.contains("upper") || lowered.contains("maximum") {
+                        upper_limit_mm = Some(value_mm);
+                    } else if lowered.contains("lower") || lowered.contains("minimum") {
+                        lower_limit_mm = Some(value_mm);
+                    } else if nominal_mm.is_none() {
+                        nominal_mm = Some(value_mm);
+                    }
                 }
             }
         }
-        let Some(nominal) = nominal else {
+        if nominal_mm.is_none()
+            && nominal_deg.is_none()
+            && upper_limit_mm.is_none()
+            && lower_limit_mm.is_none()
+            && upper_limit_deg.is_none()
+            && lower_limit_deg.is_none()
+        {
             continue;
-        };
+        }
         let attachments = aspects
             .iter()
             .filter_map(|aspect| attachment_anchor(instances, file, &gisu_by_aspect, *aspect))
             .collect();
-        let (upper_deviation_mm, lower_deviation_mm) =
-            plus_minus.get(&id).copied().unwrap_or((None, None));
+        let tolerance = plus_minus.get(&id).copied().unwrap_or_default();
         out.dimensions.push(PmiDimension {
             entity_id: id,
             name,
             is_location,
-            nominal_mm: Some(nominal),
-            upper_deviation_mm,
-            lower_deviation_mm,
-            upper_limit_mm: upper_limit,
-            lower_limit_mm: lower_limit,
+            is_angular,
+            angle_selection,
+            nominal_mm,
+            upper_deviation_mm: tolerance.upper_mm,
+            lower_deviation_mm: tolerance.lower_mm,
+            upper_limit_mm,
+            lower_limit_mm,
+            nominal_deg,
+            upper_deviation_deg: tolerance.upper_deg,
+            lower_deviation_deg: tolerance.lower_deg,
+            upper_limit_deg,
+            lower_limit_deg,
+            limits_and_fits: tolerance.limits_and_fits,
             attachments,
         });
     }
@@ -1125,6 +1576,85 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
             attachments,
             targets,
         });
+    }
+
+    for entity in instances.values() {
+        let id = entity.id;
+        if simple_keyword(entity, "limits_and_fits") {
+            out.limits_and_fits.push(PmiLimitsAndFits {
+                entity_id: id,
+                form_variance: string_at(&entity.params, 0),
+                zone_variance: string_at(&entity.params, 1),
+                grade: string_at(&entity.params, 2),
+                source: string_at(&entity.params, 3),
+            });
+        } else if simple_keyword(entity, "value_range") {
+            out.value_ranges.push(PmiValueRange {
+                entity_id: id,
+                name: string_at(&entity.params, 0),
+                items: entity.params.get(1).map(references_of).unwrap_or_default(),
+            });
+        } else if simple_keyword(entity, "measure_qualification") {
+            let qualifier_ids = entity.params.get(3).map(references_of).unwrap_or_default();
+            let qualifiers = qualifier_ids
+                .into_iter()
+                .filter_map(|qualifier_id| {
+                    let qualifier = instances.get(&qualifier_id)?;
+                    let text = qualifier.params.first().and_then(|param| match param {
+                        Param::Str(value) => Some(value.clone()),
+                        Param::Int(value) => Some(value.to_string()),
+                        Param::Real(value) => Some(value.to_string()),
+                        _ => None,
+                    });
+                    Some(PmiQualifier {
+                        entity_id: qualifier_id,
+                        kind: qualifier.keyword.to_ascii_uppercase(),
+                        text,
+                    })
+                })
+                .collect();
+            out.measure_qualifications.push(PmiMeasureQualification {
+                entity_id: id,
+                name: string_at(&entity.params, 0),
+                description: string_at(&entity.params, 1),
+                qualified_measure: entity.params.get(2).and_then(reference),
+                qualifiers,
+            });
+        } else if simple_keyword(entity, "geometric_tolerance_relationship") {
+            out.geometric_tolerance_relationships
+                .push(PmiGeometricToleranceRelationship {
+                    entity_id: id,
+                    name: string_at(&entity.params, 0),
+                    description: string_at(&entity.params, 1),
+                    relating: entity.params.get(2).and_then(reference),
+                    related: entity.params.get(3).and_then(reference),
+                });
+        } else if simple_keyword(entity, "item_identified_representation_usage") {
+            out.item_usages.push(PmiItemUsage {
+                entity_id: id,
+                name: string_at(&entity.params, 0),
+                description: string_at(&entity.params, 1),
+                definition: entity
+                    .params
+                    .get(2)
+                    .map(references_of)
+                    .and_then(|refs| refs.first().copied()),
+                used_representation: entity.params.get(3).and_then(reference),
+                identified_items: entity.params.get(4).map(references_of).unwrap_or_default(),
+            });
+        } else if simple_keyword(entity, "characterized_item_within_representation") {
+            out.characterized_items.push(PmiCharacterizedItem {
+                entity_id: id,
+                name: string_at(&entity.params, 0),
+                description: string_at(&entity.params, 1),
+                item: entity.params.get(2).and_then(reference),
+                representation: entity.params.get(3).and_then(reference),
+            });
+        } else if let Some(aspect) = parse_shape_aspect(entity) {
+            out.shape_aspects.push(aspect);
+        } else if let Some(relationship) = parse_shape_aspect_relationship(entity) {
+            out.shape_aspect_relationships.push(relationship);
+        }
     }
 
     for entity in instances.values() {
@@ -1333,5 +1863,182 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let axis = target.axis.unwrap();
         assert!((axis.origin - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-12);
         assert!((axis.normal - Vector3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn angular_dimensions_limits_fits_and_residual_pmi_records_extract() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.017453292519943295),#2);\n\
+#4=( CONVERSION_BASED_UNIT('DEGREE',#3) NAMED_UNIT(*) PLANE_ANGLE_UNIT() );\n\
+#10=SHAPE_ASPECT('','',#4,.F.);\n\
+#11=ANGULAR_LOCATION('angle',$,#10,#10,.LARGE.);\n\
+#12=( MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(60.0),#4) PLANE_ANGLE_MEASURE_WITH_UNIT() REPRESENTATION_ITEM('nominal value') );\n\
+#13=SHAPE_DIMENSION_REPRESENTATION('',(#12),#4);\n\
+#14=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#11,#13);\n\
+#15=( MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(-0.5),#4) PLANE_ANGLE_MEASURE_WITH_UNIT() REPRESENTATION_ITEM('') );\n\
+#16=( MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.5),#4) PLANE_ANGLE_MEASURE_WITH_UNIT() REPRESENTATION_ITEM('') );\n\
+#17=TOLERANCE_VALUE(#15,#16);\n\
+#18=PLUS_MINUS_TOLERANCE(#17,#11);\n\
+#20=SHAPE_ASPECT('D16','',#10,.T.);\n\
+#21=DIMENSIONAL_SIZE(#20,'diametral size dimension');\n\
+#22=( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(LENGTH_MEASURE(0.95),#1) REPRESENTATION_ITEM('lower limit') );\n\
+#23=( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(LENGTH_MEASURE(1.05),#1) REPRESENTATION_ITEM('upper limit') );\n\
+#24=VALUE_RANGE('D16',SET_REPRESENTATION_ITEM((#22,#23)));\n\
+#25=SHAPE_DIMENSION_REPRESENTATION('D16',(#24),#1);\n\
+#26=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#21,#25);\n\
+#27=DIMENSIONAL_SIZE(#20,'diameter');\n\
+#28=LIMITS_AND_FITS('G6','hole','','');\n\
+#29=( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(LENGTH_MEASURE(12.0),#1) REPRESENTATION_ITEM('nominal value') );\n\
+#30=SHAPE_DIMENSION_REPRESENTATION('D17',(#29),#1);\n\
+#31=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#27,#30);\n\
+#32=PLUS_MINUS_TOLERANCE(#28,#27);\n\
+#33=VALUE_FORMAT_TYPE_QUALIFIER('NR2 0.2');\n\
+#34=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+#35=MEASURE_QUALIFICATION('q','desc',#34,(#33));\n\
+#36=( GEOMETRIC_TOLERANCE('a','',#34,#10) FLATNESS_TOLERANCE() );\n\
+#37=( GEOMETRIC_TOLERANCE('b','',#34,#10) FLATNESS_TOLERANCE() );\n\
+#38=GEOMETRIC_TOLERANCE_RELATIONSHIP('composite','',#36,#37);\n\
+#40=SHAPE_REPRESENTATION('',(),#1);\n\
+#41=DRAUGHTING_CALLOUT('callout',());\n\
+#42=ITEM_IDENTIFIED_REPRESENTATION_USAGE('comp','desc',#10,#40,SET_REPRESENTATION_ITEM((#33,#34)));\n\
+#43=CHARACTERIZED_ITEM_WITHIN_REPRESENTATION('ci','desc',#41,#40);\n\
+#44=COMPOSITE_SHAPE_ASPECT('csa','composite',#10,.T.);\n\
+#45=COMPOSITE_GROUP_SHAPE_ASPECT('cgsa','group',#10,.F.);\n\
+#46=ALL_AROUND_SHAPE_ASPECT('all','around',#10,.T.);\n\
+#47=DATUM_FEATURE('df','feature',#10,.T.);\n\
+#48=( COMPOSITE_GROUP_SHAPE_ASPECT() COMPOSITE_SHAPE_ASPECT() DATUM_FEATURE() SHAPE_ASPECT('complex','composite',#10,.T.) );\n\
+#49=SHAPE_ASPECT_DERIVING_RELATIONSHIP('derived','desc',#10,#44);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let pmi = file.pmi();
+
+        let angular = pmi
+            .dimensions
+            .iter()
+            .find(|dimension| dimension.entity_id == 11)
+            .unwrap();
+        assert!(angular.is_location);
+        assert!(angular.is_angular);
+        assert_eq!(angular.angle_selection, Some(AngularSelection::Large));
+        assert!(angular.nominal_mm.is_none());
+        assert!((angular.nominal_deg.unwrap() - 60.0).abs() < 1e-9);
+        assert!((angular.upper_deviation_deg.unwrap() - 0.5).abs() < 1e-9);
+        assert!((angular.lower_deviation_deg.unwrap() - 0.5).abs() < 1e-9);
+
+        let range = pmi
+            .dimensions
+            .iter()
+            .find(|dimension| dimension.entity_id == 21)
+            .unwrap();
+        assert!(!range.is_angular);
+        assert!(range.nominal_mm.is_none());
+        assert!((range.lower_limit_mm.unwrap() - 0.95).abs() < 1e-9);
+        assert!((range.upper_limit_mm.unwrap() - 1.05).abs() < 1e-9);
+        assert_eq!(pmi.value_ranges.len(), 1);
+        assert_eq!(pmi.value_ranges[0].entity_id, 24);
+        assert_eq!(pmi.value_ranges[0].name.as_deref(), Some("D16"));
+        assert_eq!(pmi.value_ranges[0].items, vec![22, 23]);
+
+        let fitted = pmi
+            .dimensions
+            .iter()
+            .find(|dimension| dimension.entity_id == 27)
+            .unwrap();
+        assert!((fitted.nominal_mm.unwrap() - 12.0).abs() < 1e-9);
+        assert_eq!(fitted.limits_and_fits, Some(28));
+        assert_eq!(pmi.limits_and_fits.len(), 1);
+        let limits = &pmi.limits_and_fits[0];
+        assert_eq!(limits.entity_id, 28);
+        assert_eq!(limits.form_variance.as_deref(), Some("G6"));
+        assert_eq!(limits.zone_variance.as_deref(), Some("hole"));
+        assert!(limits.grade.is_none());
+        assert!(limits.source.is_none());
+
+        assert_eq!(pmi.measure_qualifications.len(), 1);
+        let qualification = &pmi.measure_qualifications[0];
+        assert_eq!(qualification.entity_id, 35);
+        assert_eq!(qualification.name.as_deref(), Some("q"));
+        assert_eq!(qualification.description.as_deref(), Some("desc"));
+        assert_eq!(qualification.qualified_measure, Some(34));
+        assert_eq!(qualification.qualifiers.len(), 1);
+        assert_eq!(
+            qualification.qualifiers[0].kind,
+            "VALUE_FORMAT_TYPE_QUALIFIER"
+        );
+        assert_eq!(qualification.qualifiers[0].text.as_deref(), Some("NR2 0.2"));
+
+        assert_eq!(pmi.geometric_tolerance_relationships.len(), 1);
+        let relation = &pmi.geometric_tolerance_relationships[0];
+        assert_eq!(relation.entity_id, 38);
+        assert_eq!(relation.name.as_deref(), Some("composite"));
+        assert_eq!(relation.relating, Some(36));
+        assert_eq!(relation.related, Some(37));
+
+        assert_eq!(pmi.item_usages.len(), 1);
+        let usage = &pmi.item_usages[0];
+        assert_eq!(usage.entity_id, 42);
+        assert_eq!(usage.definition, Some(10));
+        assert_eq!(usage.used_representation, Some(40));
+        assert_eq!(usage.identified_items, vec![33, 34]);
+
+        assert_eq!(pmi.characterized_items.len(), 1);
+        let item = &pmi.characterized_items[0];
+        assert_eq!(item.entity_id, 43);
+        assert_eq!(item.name.as_deref(), Some("ci"));
+        assert_eq!(item.description.as_deref(), Some("desc"));
+        assert_eq!(item.item, Some(41));
+        assert_eq!(item.representation, Some(40));
+
+        let complex = pmi
+            .shape_aspects
+            .iter()
+            .find(|aspect| aspect.entity_id == 48)
+            .unwrap();
+        assert_eq!(complex.kind, ShapeAspectKind::CompositeGroup);
+        assert_eq!(complex.name.as_deref(), Some("complex"));
+        assert_eq!(complex.description.as_deref(), Some("composite"));
+        assert_eq!(complex.of_shape, Some(10));
+        assert_eq!(complex.product_definitional, Some(true));
+        assert_eq!(
+            pmi.shape_aspects
+                .iter()
+                .find(|aspect| aspect.entity_id == 44)
+                .unwrap()
+                .kind,
+            ShapeAspectKind::Composite
+        );
+        let grouped = pmi
+            .shape_aspects
+            .iter()
+            .find(|aspect| aspect.entity_id == 45)
+            .unwrap();
+        assert_eq!(grouped.kind, ShapeAspectKind::CompositeGroup);
+        assert_eq!(grouped.product_definitional, Some(false));
+        assert_eq!(
+            pmi.shape_aspects
+                .iter()
+                .find(|aspect| aspect.entity_id == 46)
+                .unwrap()
+                .kind,
+            ShapeAspectKind::AllAround
+        );
+        assert_eq!(
+            pmi.shape_aspects
+                .iter()
+                .find(|aspect| aspect.entity_id == 47)
+                .unwrap()
+                .kind,
+            ShapeAspectKind::DatumFeature
+        );
+
+        assert_eq!(pmi.shape_aspect_relationships.len(), 1);
+        let derived = &pmi.shape_aspect_relationships[0];
+        assert_eq!(derived.entity_id, 49);
+        assert!(derived.deriving);
+        assert_eq!(derived.name.as_deref(), Some("derived"));
+        assert_eq!(derived.relating, Some(10));
+        assert_eq!(derived.related, Some(44));
     }
 }

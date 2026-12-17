@@ -841,8 +841,8 @@ sheets_built={} sheet_failed={}",
 }
 
 /// Summarizes semantic PMI records extracted from each corpus file:
-/// dimensions, geometric tolerances, datums (with target datums) and
-/// annotation-plane associations.
+/// dimensions, geometric tolerances, datums (with target datums),
+/// annotation-plane associations and the residual GD&T link/aspect records.
 fn cmd_pmi(args: &[String]) -> Result<(), String> {
     let mut dir = default_dir();
     let mut out: Option<PathBuf> = None;
@@ -881,6 +881,14 @@ fn cmd_pmi(args: &[String]) -> Result<(), String> {
     let mut datums = 0usize;
     let mut targets = 0usize;
     let mut planes = 0usize;
+    let mut shape_aspects = 0usize;
+    let mut shape_aspect_relationships = 0usize;
+    let mut limits_and_fits = 0usize;
+    let mut measure_qualifications = 0usize;
+    let mut value_ranges = 0usize;
+    let mut tolerance_relationships = 0usize;
+    let mut item_usages = 0usize;
+    let mut characterized_items = 0usize;
     let mut errors = 0usize;
     for (part, kind, path) in &candidates {
         if let Some(filter) = &filter {
@@ -898,6 +906,14 @@ fn cmd_pmi(args: &[String]) -> Result<(), String> {
                 datums += pmi.datums.len();
                 targets += target_count;
                 planes += pmi.annotation_planes.len();
+                shape_aspects += pmi.shape_aspects.len();
+                shape_aspect_relationships += pmi.shape_aspect_relationships.len();
+                limits_and_fits += pmi.limits_and_fits.len();
+                measure_qualifications += pmi.measure_qualifications.len();
+                value_ranges += pmi.value_ranges.len();
+                tolerance_relationships += pmi.geometric_tolerance_relationships.len();
+                item_usages += pmi.item_usages.len();
+                characterized_items += pmi.characterized_items.len();
                 PmiRow {
                     part: part.clone(),
                     kind: kind.clone(),
@@ -906,6 +922,14 @@ fn cmd_pmi(args: &[String]) -> Result<(), String> {
                     datums: pmi.datums.len(),
                     targets: target_count,
                     annotation_planes: pmi.annotation_planes.len(),
+                    shape_aspects: pmi.shape_aspects.len(),
+                    shape_aspect_relationships: pmi.shape_aspect_relationships.len(),
+                    limits_and_fits: pmi.limits_and_fits.len(),
+                    measure_qualifications: pmi.measure_qualifications.len(),
+                    value_ranges: pmi.value_ranges.len(),
+                    tolerance_relationships: pmi.geometric_tolerance_relationships.len(),
+                    item_usages: pmi.item_usages.len(),
+                    characterized_items: pmi.characterized_items.len(),
                     error: None,
                 }
             }
@@ -919,6 +943,14 @@ fn cmd_pmi(args: &[String]) -> Result<(), String> {
                     datums: 0,
                     targets: 0,
                     annotation_planes: 0,
+                    shape_aspects: 0,
+                    shape_aspect_relationships: 0,
+                    limits_and_fits: 0,
+                    measure_qualifications: 0,
+                    value_ranges: 0,
+                    tolerance_relationships: 0,
+                    item_usages: 0,
+                    characterized_items: 0,
                     error: Some(e),
                 }
             }
@@ -928,7 +960,7 @@ fn cmd_pmi(args: &[String]) -> Result<(), String> {
     fs::create_dir_all(out_path.parent().unwrap_or_else(|| Path::new(".")))
         .map_err(|e| format!("cannot create report directory: {e}"))?;
     let mut text = String::from(
-        "part\tkind\tdimensions\ttolerances\tdatums\ttarget_datums\tannotation_planes\terror\n",
+        "part\tkind\tdimensions\ttolerances\tdatums\ttarget_datums\tannotation_planes\tshape_aspects\tshape_aspect_relationships\tlimits_and_fits\tmeasure_qualifications\tvalue_ranges\ttolerance_relationships\titem_usages\tcharacterized_items\terror\n",
     );
     for row in &rows {
         let error = row
@@ -938,7 +970,7 @@ fn cmd_pmi(args: &[String]) -> Result<(), String> {
             .replace(['\t', '\n', '\r'], " ");
         let _ = writeln!(
             text,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             row.part,
             row.kind,
             row.dimensions,
@@ -946,18 +978,34 @@ fn cmd_pmi(args: &[String]) -> Result<(), String> {
             row.datums,
             row.targets,
             row.annotation_planes,
+            row.shape_aspects,
+            row.shape_aspect_relationships,
+            row.limits_and_fits,
+            row.measure_qualifications,
+            row.value_ranges,
+            row.tolerance_relationships,
+            row.item_usages,
+            row.characterized_items,
             error
         );
     }
     fs::write(&out_path, text).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
     println!(
-        "step-corpus pmi: parts={} dimensions={} tolerances={} datums={} target_datums={} annotation_planes={} errors={}",
+        "step-corpus pmi: parts={} dimensions={} tolerances={} datums={} target_datums={} annotation_planes={} shape_aspects={} shape_aspect_relationships={} limits_and_fits={} measure_qualifications={} value_ranges={} tolerance_relationships={} item_usages={} characterized_items={} errors={}",
         rows.len(),
         dimensions,
         tolerances,
         datums,
         targets,
         planes,
+        shape_aspects,
+        shape_aspect_relationships,
+        limits_and_fits,
+        measure_qualifications,
+        value_ranges,
+        tolerance_relationships,
+        item_usages,
+        characterized_items,
         errors
     );
     for row in &rows {
@@ -977,6 +1025,14 @@ struct PmiRow {
     datums: usize,
     targets: usize,
     annotation_planes: usize,
+    shape_aspects: usize,
+    shape_aspect_relationships: usize,
+    limits_and_fits: usize,
+    measure_qualifications: usize,
+    value_ranges: usize,
+    tolerance_relationships: usize,
+    item_usages: usize,
+    characterized_items: usize,
     error: Option<String>,
 }
 
