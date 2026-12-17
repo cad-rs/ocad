@@ -1772,7 +1772,7 @@ fn compare_expect(
             diffs.push(format!("e{op}.{ord} nPB: ours {got} vs ref {want}"));
         }
     }
-    for &(op, ord, pb_in, pb_on, _pb_sc, _nav, v_in, v_on) in se.face_info {
+    for &(op, ord, pb_in, pb_on, pb_sc, _nav, v_in, v_on) in se.face_info {
         let row = entity_row(&engine.table, op, ord, 2);
         let got = engine
             .table
@@ -1781,17 +1781,17 @@ fn compare_expect(
                 [
                     s.blocks_in.len(),
                     s.blocks_on.len(),
+                    s.blocks_sc.len(),
                     s.vertices_in.len(),
                     s.vertices_on.len(),
                 ]
             })
-            .unwrap_or([0, 0, 0, 0]);
-        let want = [pb_in, pb_on, v_in, v_on];
+            .unwrap_or([0, 0, 0, 0, 0]);
+        let want = [pb_in, pb_on, pb_sc, v_in, v_on];
         if got != want {
-            println!(
-                "  KNOWN {} {} f{op}.{ord} books ours {got:?} vs ref pbIn={pb_in} pbOn={pb_on} nVIn={v_in} nVOn={v_on}",
-                pat.id, stage
-            );
+            diffs.push(format!(
+                "{stage}: face f{op}.{ord} books ours {got:?} vs ref pbIn={pb_in} pbOn={pb_on} pbSc={pb_sc} nVIn={v_in} nVOn={v_on}"
+            ));
         }
     }
     let mut got_ef: Vec<(usize, usize, usize, usize)> = engine

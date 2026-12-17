@@ -6880,3 +6880,47 @@ COVERED/EF_COVERED)**; ocad-topoalgo 48 lib (+1 切边测试) +
 pf_ref_smoke 2 + pf_spline_twin 5 + pf_staged 1; clippy
 `-D warnings -A missing_docs` 全绿; `cargo xtask ci` 全绿 (rustfmt/clippy/
 layers/workspace tests/几何恒等 36/36).
+
+### 27.16 面册 ON 初建完备化与面册字段门禁收紧 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 只读)**:
+
+- OCCT `BOPDS_DS.cxx`: `ChangeFaceInfo` (L726-733) 首次触面懒调
+  `InitFaceInfo` (L738-747 = `InitFaceInfoIn` + `UpdateFaceInfoOn`);
+  `UpdateFaceInfoOn` (L792-807) 清空后调 `FaceInfoOn` (L811-833):
+  1) 遍历 `ShapeInfo(face).SubShapes()`; 2) 对 Edge 子形状取
+     `PaveBlocks(edge)` 每段端点 `nV1/nV2` 入 ON 顶点集、
+     `RealPaveBlock(aPB)` 入 ON 段集; 3) 对 Vertex 子形状经
+     `GetSameDomainIndex` (同域链) 入 ON 顶点集.
+- 调用时机: `PerformVF` (`BOPAlgo_PaveFiller_4.cxx` L199) 与
+  `PerformEF` (PaveFiller_5 L188/237/384) 在首次触面时创建面册(此时
+  VV/VE/EE 已将池切分并重写同域顶点); `PerformVF` L294-296 把 VF 顶点
+  入 IN; `PerformFF` (PaveFiller_6 L297-313) 对全部 FF fence 面与已存
+  面册面统一 `UpdateFaceInfoOn` + `UpdateFaceInfoIn` 重建.
+- 原实现 (`SplitTable::init_sides_slot`) 仅从面 `sub_rows` 的 Edge 行
+  段池端点收集 ON, 未做 `resolve_same_surface`, 且忽略 `sub_rows` 中的
+  Vertex 行, 造成 `pf_staged` 60 条 KNOWN 面册偏差 (P003/P004/P009/
+  P010/P016/P017/P018/P021/P028 的 VF..ForceEF 阶段 nVOn 少 1-2/面).
+
+**落地**:
+
+1. `ledger.rs` `init_sides_slot`: 按面 `sub_rows` 行类型分派 — Edge 行
+   段池每段首尾端点经 `resolve_same_surface` 入 `vertices_on`,
+   `real_segment(sid)` 入 `blocks_on`; Vertex 行经 `resolve_same_surface`
+   入 `vertices_on`; 其余忽略.
+2. `tests/pf_staged.rs` `compare_expect`: 面册字段由 KNOWN 打印改为
+   硬差异入 `diffs`; 比较 pbIn/pbOn/pbSc/nVIn/nVOn (此前忽略 pbSc);
+   差异文案带阶段名. 77 案当前覆盖阶段 pbSc 全为 0 且与参考一致.
+   KNOWN 打印 60 条 → 0 条.
+
+**分歧/挂账**: `nAV` (AloneVertices) 未实现: 参考
+`BOPDS_DS::AloneVertices` 由 IN/SC 段端点与孤立顶点统计, 摘要
+`SummaryFace.n_alone_v` 仍恒 0, 待 MakeBlocks 产生 Sc 集合后一并接入;
+`InitFaceInfoIn` 参考只扫 `TopoDS_Iterator(face)` 一层子形状 (面一层为
+wire, 通常无直接顶点), 我们的 IN 顶点由 VF/EF 接触推动, 与参考一致;
+`update_face_info` 的 Sc 填充与 `post_treat_ff` 等仍随 MakeBlocks 切片.
+
+**验证**: `pf_staged` **77/77 零 DIFF** (面册 5 字段硬门禁, KNOWN 0 条);
+ocad-topoalgo 48 lib + pf_ref_smoke 2 + pf_spline_twin 5 + pf_staged 1;
+clippy `-D warnings -A missing_docs` 全绿; `cargo xtask ci` 全绿
+(rustfmt/clippy/layers/workspace tests/几何恒等 36/36).

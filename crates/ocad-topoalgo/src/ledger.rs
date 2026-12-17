@@ -1354,13 +1354,23 @@ impl SplitTable {
         };
         let sub = self.rows[face.0 as usize].sub_rows.clone();
         for r in sub {
-            if self.rows[r.0 as usize].kind == RowKind::Edge {
-                for &sid in self.segments_of(r) {
-                    let seg = self.segment(sid);
-                    sides.vertices_on.insert(seg.first.vertex);
-                    sides.vertices_on.insert(seg.last.vertex);
-                    sides.blocks_on.insert(self.real_segment(sid));
+            match self.rows[r.0 as usize].kind {
+                RowKind::Edge => {
+                    for &sid in self.segments_of(r) {
+                        let seg = self.segment(sid);
+                        sides
+                            .vertices_on
+                            .insert(self.resolve_same_surface(seg.first.vertex));
+                        sides
+                            .vertices_on
+                            .insert(self.resolve_same_surface(seg.last.vertex));
+                        sides.blocks_on.insert(self.real_segment(sid));
+                    }
                 }
+                RowKind::Vertex => {
+                    sides.vertices_on.insert(self.resolve_same_surface(r));
+                }
+                _ => {}
             }
         }
         let slot = self.sides.len();
