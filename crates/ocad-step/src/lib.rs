@@ -18,6 +18,7 @@ pub mod error;
 pub mod fea;
 pub mod feature;
 pub mod geom;
+pub mod kinematics;
 pub mod lexer;
 pub mod mapping;
 pub mod metadata;
@@ -73,6 +74,14 @@ pub use geom::{
     MappedSurface, MappedVector, OrientedEdgeRecord, OrientedShellRecord, PcurveRecord,
     ShellModelRecord, ShellRecord, SolidRecord, SurfaceCurveRecord, VertexLoopRecord,
     VertexPointRecord, WireframeRepresentationKind, WireframeRepresentationRecord,
+};
+pub use kinematics::{
+    ContextDependentKinematicLinkRecord, KinematicJointRecord, KinematicLinkAssociationRecord,
+    KinematicLinkRecord, KinematicLinkRepresentationRecord, KinematicPairRecord,
+    KinematicPairValueRecord, KinematicPropertyMechanismRecord, KinematicPropertyRecord,
+    KinematicPropertyRepresentationRecord, KinematicTopologyKind, KinematicTopologyStructureRecord,
+    KinematicsModel, MechanismRepresentationRecord, MechanismStateRepresentationRecord,
+    PairRepresentationRelationshipRecord, RotationAboutDirectionRecord,
 };
 pub use lexer::{Lexer, Token};
 pub use mapping::{
