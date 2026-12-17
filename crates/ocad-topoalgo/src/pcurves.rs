@@ -7,7 +7,8 @@
 
 use std::collections::BTreeSet;
 
-use ocad_brep::Surface;
+use nalgebra::Vector4;
+use ocad_brep::{Curve3, Surface};
 use ocad_geom::{Curve2, ParamCurve2, TrimmedCurve2};
 
 use crate::engine::SplitEngine;
@@ -123,6 +124,9 @@ struct PcurveRequest {
     edge: RowId,
     face: RowId,
     segment: Option<SegmentId>,
+    /// A boundary (ON book) request: a common-group member's image may
+    /// be copied in place of a projection.
+    boundary: bool,
     /// A section-edge request: the end vertices are re-checked against
     /// the attached image.
     section: bool,
@@ -164,6 +168,7 @@ fn collect_requests(engine: &SplitEngine) -> Vec<PcurveRequest> {
                 edge,
                 face,
                 segment: Some(sid),
+                boundary: on_boundary,
                 section: false,
             });
         }
@@ -181,6 +186,7 @@ fn collect_requests(engine: &SplitEngine) -> Vec<PcurveRequest> {
                             edge,
                             face,
                             segment: Some(sid),
+                            boundary: false,
                             section: true,
                         });
                     }
@@ -242,8 +248,20 @@ fn input_image(
 
 /// The image a common-group member already carries on the face's
 /// carrier: the group's geometry is one, so the member's pcurve
-/// transfers to this edge.
-fn copy_source(engine: &SplitEngine, segment: Option<SegmentId>, face: RowId) -> Option<Curve2> {
+/// transfers to this edge. The image is parameterized in the original
+/// edge's parameter over the member block's range; `edge` names the
+/// member's original edge for the direction comparison.
+struct CopySource {
+    curve: Curve2,
+    range: (f64, f64),
+    edge: RowId,
+}
+
+fn copy_source(
+    engine: &SplitEngine,
+    segment: Option<SegmentId>,
+    face: RowId,
+) -> Option<CopySource> {
     let table = &engine.table;
     let sid = segment?;
     let group = table.group_of(sid)?;
@@ -254,15 +272,170 @@ fn copy_source(engine: &SplitEngine, segment: Option<SegmentId>, face: RowId) ->
         if member == sid {
             continue;
         }
-        let edge = table.segment(member).edge?;
+        let segment = table.segment(member);
+        let Some(edge) = segment.edge else {
+            continue;
+        };
+        let (a, b) = segment.range();
+        let range = (a.min(b), a.max(b));
+        let original = segment.original_edge;
+        if original == NO_EDGE || table.row(original).operand >= 2 {
+            continue;
+        }
         if let Some(attached) = table.pcurve_of(edge, face) {
-            return Some(attached.curve.clone());
+            return Some(CopySource {
+                curve: attached.curve.clone(),
+                range,
+                edge: original,
+            });
+        }
+        if let Some(attached) = table.pcurve_of(original, face) {
+            return Some(CopySource {
+                curve: attached.curve.clone(),
+                range,
+                edge: original,
+            });
         }
         if let Some(image) = input_image(engine, edge, face, Some(member)) {
-            return Some(image);
+            return Some(CopySource {
+                curve: image,
+                range,
+                edge: original,
+            });
         }
     }
     None
+}
+
+/// Whether the destination and source 3D edges run in opposite
+/// directions: sample points along the destination and compare the
+/// tangent with the source tangent at the projected foot.
+fn edges_reverse(dst: &Curve3, dst_range: (f64, f64), src: &Curve3, src_range: (f64, f64)) -> bool {
+    let (lo, hi) = (dst_range.0.min(dst_range.1), dst_range.0.max(dst_range.1));
+    let src_range = (src_range.0.min(src_range.1), src_range.0.max(src_range.1));
+    if hi - lo <= P_CONFUSION {
+        return false;
+    }
+    const STEPS: usize = 11;
+    let dt = (hi - lo) / STEPS as f64;
+    for i in 1..STEPS {
+        let t = lo + i as f64 * dt;
+        let (Ok(p), Ok(d)) = (dst.point(t), dst.derivative(t)) else {
+            continue;
+        };
+        if d.norm() <= 1.0e-12 {
+            continue;
+        }
+        let Ok((s_t, _)) = ocad_geom::project::curve_closest_point(src, src_range, p) else {
+            continue;
+        };
+        let Ok(sd) = src.derivative(s_t) else {
+            continue;
+        };
+        if sd.norm() <= 1.0e-12 {
+            continue;
+        }
+        return d.dot(&sd) < 0.0;
+    }
+    false
+}
+
+/// Re-parameterizes `curve` from `src` onto `dst`, reversing the
+/// traversal when requested: equal parameter spans keep the carrier in
+/// closed form (a line translate/flip, a circle/ellipse frame rotation
+/// or reflection), every other case is sampled and interpolated onto the
+/// destination range.
+fn rebase_oriented(
+    curve: &Curve2,
+    src: (f64, f64),
+    dst: (f64, f64),
+    reverse: bool,
+) -> Option<Curve2> {
+    let (s0, s1) = (src.0.min(src.1), src.0.max(src.1));
+    let (d0, d1) = (dst.0.min(dst.1), dst.0.max(dst.1));
+    if d1 <= d0 || s1 <= s0 {
+        return None;
+    }
+    if !reverse && (s0 - d0).abs() <= P_CONFUSION && (s1 - d1).abs() <= P_CONFUSION {
+        return Some(curve.clone());
+    }
+    let equal_span = ((s1 - s0) - (d1 - d0)).abs() <= P_CONFUSION;
+    if equal_span {
+        // t_src = t_dst + c (or c - t_dst when reversed).
+        let c = if reverse { s1 + d0 } else { s0 - d0 };
+        let (sin_c, cos_c) = (
+            ocad_math::deterministic::sin(c),
+            ocad_math::deterministic::cos(c),
+        );
+        match curve {
+            Curve2::Line(line) => {
+                let origin = line.point(c);
+                let dir = line.derivative();
+                let dir = if reverse { -dir } else { dir };
+                return ocad_geom::Line2::try_new(origin, dir)
+                    .ok()
+                    .map(Curve2::Line);
+            }
+            Curve2::Circle(circle) => {
+                let x = circle.x_dir();
+                let y = circle.y_dir();
+                let nx = cos_c * x + sin_c * y;
+                let ny = if reverse {
+                    sin_c * x - cos_c * y
+                } else {
+                    -sin_c * x + cos_c * y
+                };
+                return ocad_geom::Circle2::try_new(circle.center(), nx, Some(ny), circle.radius())
+                    .ok()
+                    .map(Curve2::Circle);
+            }
+            Curve2::Ellipse(ellipse) => {
+                let x = ellipse.x_dir();
+                let y = ellipse.y_dir();
+                let nx = cos_c * x + sin_c * y;
+                let ny = if reverse {
+                    sin_c * x - cos_c * y
+                } else {
+                    -sin_c * x + cos_c * y
+                };
+                return ocad_geom::Ellipse2::try_new(
+                    ellipse.center(),
+                    nx,
+                    Some(ny),
+                    ellipse.major_radius(),
+                    ellipse.minor_radius(),
+                )
+                .ok()
+                .map(Curve2::Ellipse);
+            }
+            _ => {}
+        }
+    }
+    let map = |t: f64| -> f64 {
+        let frac = (t - d0) / (d1 - d0);
+        if reverse {
+            s1 - frac * (s1 - s0)
+        } else {
+            s0 + frac * (s1 - s0)
+        }
+    };
+    const SAMPLES: usize = 33;
+    let mut points = Vec::with_capacity(SAMPLES);
+    for i in 0..SAMPLES {
+        let t = d0 + (d1 - d0) * i as f64 / (SAMPLES - 1) as f64;
+        let p = curve.value(map(t)).ok()?;
+        points.push(Vector4::new(p.x, p.y, 0.0, 1.0));
+    }
+    ocad_geom::interpolate::interpolate_curve(&points, (d0, d1))
+        .ok()
+        .map(Curve2::Spline)
+}
+
+/// The reference copy guard: a copied image whose lifted deviation
+/// exceeds ten edge tolerances and a tenth of a unit is rejected in
+/// favour of a fresh projection.
+fn copy_deviation_ok(deviation: f64, edge_tolerance: f64) -> bool {
+    !(deviation > 10.0 * edge_tolerance && deviation > 0.1)
 }
 
 /// The carrier of a face row.
@@ -283,10 +456,11 @@ fn face_window(engine: &SplitEngine, face: RowId) -> Option<(f64, f64, f64, f64)
         .and_then(|g| g.window)
 }
 
-/// Attaches one pcurve. An attached or input-stored image is kept (the
-/// reference only re-checks it); a common-group member's image is copied
-/// onto a boundary block when it fits the edge; everything else is
-/// projected onto the carrier and placed in the face's parameter window.
+/// Attaches one pcurve. An attached image is re-placed on a periodic
+/// face; an input-stored image is inherited; a common-group member's
+/// image is copied onto a boundary block when it fits the edge; everything
+/// else is projected onto the carrier and placed in the face's parameter
+/// window. A seam edge on a periodic face also gets its twin placement.
 /// The edge tolerance never drops below the image deviation, and a
 /// section edge's end vertices grow to the lifted endpoint gaps.
 fn attach(engine: &mut SplitEngine, request: &PcurveRequest) {
@@ -294,9 +468,12 @@ fn attach(engine: &mut SplitEngine, request: &PcurveRequest) {
         edge,
         face,
         segment,
+        boundary,
         section,
     } = *request;
     if engine.table.pcurve_of(edge, face).is_some() {
+        adjust_existing_pcurve(engine, edge, face);
+        ensure_seam_twin(engine, edge, face);
         if section {
             update_vertices(engine, edge, face);
         }
@@ -308,6 +485,7 @@ fn attach(engine: &mut SplitEngine, request: &PcurveRequest) {
         engine
             .table
             .attach_pcurve(edge, face, image, tolerance, range);
+        ensure_seam_twin(engine, edge, face);
         if section {
             update_vertices(engine, edge, face);
         }
@@ -324,9 +502,15 @@ fn attach(engine: &mut SplitEngine, request: &PcurveRequest) {
     };
     let edge_tolerance = engine.table.tolerance_of(edge);
     if !section
-        && let Some(image) = copy_source(engine, segment, face)
+        && boundary
+        && let Some(src) = copy_source(engine, segment, face)
+        && let Some(src_curve) = engine.table.edge_curve(src.edge).cloned()
+        && let Some(src_edge_range) = engine.table.row(src.edge).edge_range
+        && let reverse = edges_reverse(&curve, range, &src_curve, src_edge_range)
+        && let Some(image) = rebase_oriented(&src.curve, src.range, range, reverse)
         && let Some(deviation) =
             image_deviation(&surface, &curve, range, &image, COPY_CHECK_SAMPLES)
+        && copy_deviation_ok(deviation * DEVIATION_MARGIN, edge_tolerance)
     {
         let tolerance = edge_tolerance.max(deviation * DEVIATION_MARGIN);
         engine.table.grow_edge_tolerance(edge, tolerance);
@@ -337,6 +521,7 @@ fn attach(engine: &mut SplitEngine, request: &PcurveRequest) {
         engine
             .table
             .attach_pcurve(edge, face, image, tolerance, range);
+        ensure_seam_twin(engine, edge, face);
         return;
     }
     let window = face_window(engine, face);
@@ -348,8 +533,115 @@ fn attach(engine: &mut SplitEngine, request: &PcurveRequest) {
     engine
         .table
         .attach_pcurve(edge, face, placed, image.tolerance, range);
+    ensure_seam_twin(engine, edge, face);
     if section {
         update_vertices(engine, edge, face);
+    }
+}
+
+/// Re-places an already attached image on a periodic face: the same
+/// placement rule the projection path uses, applied to stored or earlier
+/// images; a changed curve replaces the entry with the edge's tolerance.
+fn adjust_existing_pcurve(engine: &mut SplitEngine, edge: RowId, face: RowId) {
+    let Some(existing) = engine.table.pcurve_of(edge, face).cloned() else {
+        return;
+    };
+    let Some(surface) = face_carrier(engine, face) else {
+        return;
+    };
+    let (period_u, period_v) = crate::projection::surface_periods(&surface);
+    if period_u <= 0.0 && period_v <= 0.0 {
+        return;
+    }
+    let placed = adjust_to_window(
+        &surface,
+        &existing.curve,
+        existing.range,
+        face_window(engine, face),
+    );
+    if placed != existing.curve {
+        let tolerance = engine.table.tolerance_of(edge);
+        engine
+            .table
+            .attach_pcurve(edge, face, placed, tolerance, existing.range);
+    }
+}
+
+/// Whether the edge row is a closed seam of the face: its boundary
+/// traversal visits the source edge twice.
+fn is_seam_edge(engine: &SplitEngine, edge: RowId, face: RowId) -> bool {
+    let table = &engine.table;
+    let source = table.original_edge_of(edge);
+    let frow = table.row(face);
+    let erow = table.row(source);
+    if frow.operand != erow.operand || erow.operand >= 2 {
+        return false;
+    }
+    let Some(body) = engine.bodies.get(erow.operand as usize) else {
+        return false;
+    };
+    let Some(loops) = body.topo().face_loops(ocad_topo::FaceId(frow.source)) else {
+        return false;
+    };
+    let edge_id = ocad_topo::EdgeId(erow.source);
+    let mut count = 0usize;
+    for lp in loops {
+        for use_ in &lp.uses {
+            if use_.edge == edge_id {
+                count += 1;
+            }
+        }
+    }
+    count >= 2
+}
+
+/// Adds the twin placement of a closed edge on a periodic face: the
+/// primary image shifted by one period toward the opposite side of the
+/// face's frame. The shift axis is the one the seam does not run along
+/// (the image tangent's smaller component selects the periodic axis).
+fn ensure_seam_twin(engine: &mut SplitEngine, edge: RowId, face: RowId) {
+    let Some(entry) = engine.table.pcurve_of(edge, face).cloned() else {
+        return;
+    };
+    if entry.twin.is_some() || !is_seam_edge(engine, edge, face) {
+        return;
+    }
+    let Some(surface) = face_carrier(engine, face) else {
+        return;
+    };
+    let (period_u, period_v) = crate::projection::surface_periods(&surface);
+    if period_u <= 0.0 && period_v <= 0.0 {
+        return;
+    }
+    let (lo, hi) = (
+        entry.range.0.min(entry.range.1),
+        entry.range.0.max(entry.range.1),
+    );
+    let mid = 0.5 * (lo + hi);
+    let (Ok(m), Ok(d)) = (entry.curve.value(mid), entry.curve.d1(mid)) else {
+        return;
+    };
+    let shift_u = period_u > 0.0 && (period_v <= 0.0 || d.x.abs() <= d.y.abs());
+    let (u0, u1, v0, v1) = face_window(engine, face).unwrap_or_else(|| surface.uv_bounds());
+    let (period, value, bounds) = if shift_u {
+        (period_u, m.x, (u0, u1))
+    } else {
+        (period_v, m.y, (v0, v1))
+    };
+    if period <= 0.0 {
+        return;
+    }
+    let delta = if bounds.0.is_finite() && bounds.1.is_finite() {
+        let center = 0.5 * (bounds.0 + bounds.1);
+        if value <= center { period } else { -period }
+    } else if value < 0.0 {
+        period
+    } else {
+        -period
+    };
+    let (du, dv) = if shift_u { (delta, 0.0) } else { (0.0, delta) };
+    if let Some(twin) = crate::projection::translate_curve2(&entry.curve, du, dv) {
+        engine.table.set_pcurve_twin(edge, face, twin);
     }
 }
 
@@ -821,5 +1113,194 @@ mod tests {
         );
         let pole = table.edge_row(0, EdgeId(0));
         assert!(table.pcurve_of(pole, sphere_face).is_none());
+    }
+
+    /// The cylinder wall's seam edge and a non-seam boundary edge of it.
+    fn cylinder_wall_seams() -> (Body, FaceId, EdgeId, EdgeId) {
+        let cyl = prim::cylinder_solid(1.0, 2.0).unwrap();
+        let face_id = (0..cyl.topo().len_faces())
+            .map(|i| FaceId(i as u32))
+            .find(|f| matches!(cyl.face(*f).unwrap().surface, Surface::Cylinder(_)))
+            .unwrap();
+        let loops = cyl.topo().face_loops(face_id).unwrap();
+        let uses: Vec<EdgeId> = loops
+            .iter()
+            .flat_map(|l| l.uses.iter())
+            .map(|u| u.edge)
+            .collect();
+        let seam = uses
+            .iter()
+            .copied()
+            .find(|e| uses.iter().filter(|x| *x == e).count() >= 2)
+            .unwrap();
+        let other = uses.iter().copied().find(|e| *e != seam).unwrap();
+        (cyl, face_id, seam, other)
+    }
+
+    #[test]
+    fn seam_twin_is_the_opposite_branch_of_the_periodic_frame() {
+        let (cyl, face_id, seam_id, other_id) = cylinder_wall_seams();
+        let far = prim::box_solid([5.0, 0.0, 0.0], 0.2, 0.2, 0.2).unwrap();
+        let mut engine = SplitEngine::load(
+            &cyl,
+            &far,
+            SplitTolerance {
+                vertex: VERTEX_TOL,
+                fuzzy: 0.0,
+            },
+        )
+        .unwrap();
+        let face = engine.table.face_row(0, face_id);
+        let seam = engine.table.edge_row(0, seam_id);
+        let other = engine.table.edge_row(0, other_id);
+        let line = Curve2::Line(
+            ocad_geom::Line2::try_new(
+                nalgebra::Point2::new(0.0, 0.0),
+                nalgebra::Vector2::new(0.0, 1.0),
+            )
+            .unwrap(),
+        );
+        engine
+            .table
+            .attach_pcurve(seam, face, line.clone(), VERTEX_TOL, (0.0, 2.0));
+        assert!(is_seam_edge(&engine, seam, face));
+        assert!(!is_seam_edge(&engine, other, face));
+        ensure_seam_twin(&mut engine, seam, face);
+        let entry = engine.table.pcurve_of(seam, face).unwrap();
+        let twin = entry.twin.clone().expect("seam twin");
+        let m0 = entry.curve.value(1.0).unwrap();
+        let m1 = twin.value(1.0).unwrap();
+        assert!(
+            (m1.x - m0.x - std::f64::consts::TAU).abs() < 1.0e-9,
+            "{m0:?} {m1:?}"
+        );
+        assert!((m1.y - m0.y).abs() < 1.0e-12);
+        let forward = engine
+            .table
+            .pcurve_branch(seam, face, ocad_topo::Sense::Forward)
+            .unwrap();
+        let reversed = engine
+            .table
+            .pcurve_branch(seam, face, ocad_topo::Sense::Reversed)
+            .unwrap();
+        assert_eq!(forward, &twin);
+        assert_eq!(reversed, &entry.curve);
+        let surface = face_carrier(&engine, face).unwrap();
+        for t in [0.2, 1.0, 1.8] {
+            let a = surface.point(m0.x, t).unwrap();
+            let b = surface.point(m1.x, t).unwrap();
+            assert!((a - b).norm() < 1.0e-12, "branch lift at t={t}");
+        }
+    }
+
+    #[test]
+    fn existing_periodic_image_moves_into_the_face_window() {
+        let (cyl, face_id, seam_id, _) = cylinder_wall_seams();
+        let far = prim::box_solid([5.0, 0.0, 0.0], 0.2, 0.2, 0.2).unwrap();
+        let mut engine = SplitEngine::load(
+            &cyl,
+            &far,
+            SplitTolerance {
+                vertex: VERTEX_TOL,
+                fuzzy: 0.0,
+            },
+        )
+        .unwrap();
+        let face = engine.table.face_row(0, face_id);
+        let seam = engine.table.edge_row(0, seam_id);
+        let line = Curve2::Line(
+            ocad_geom::Line2::try_new(
+                nalgebra::Point2::new(3.0 * std::f64::consts::PI, 0.0),
+                nalgebra::Vector2::new(0.0, 1.0),
+            )
+            .unwrap(),
+        );
+        engine
+            .table
+            .attach_pcurve(seam, face, line, VERTEX_TOL, (0.0, 2.0));
+        adjust_existing_pcurve(&mut engine, seam, face);
+        let entry = engine.table.pcurve_of(seam, face).unwrap();
+        let mid = entry.curve.value(1.0).unwrap();
+        assert!((mid.x - std::f64::consts::PI).abs() < 1.0e-9, "{mid:?}");
+    }
+
+    #[test]
+    fn rebase_oriented_keeps_endpoints_and_handles_reversal() {
+        let line = Curve2::Line(
+            ocad_geom::Line2::try_new(
+                nalgebra::Point2::new(1.0, 2.0),
+                nalgebra::Vector2::new(1.0, 1.0),
+            )
+            .unwrap(),
+        );
+        let moved = rebase_oriented(&line, (0.0, 2.0), (5.0, 7.0), false).unwrap();
+        assert!((moved.value(5.0).unwrap() - line.value(0.0).unwrap()).norm() < 1.0e-12);
+        assert!((moved.value(7.0).unwrap() - line.value(2.0).unwrap()).norm() < 1.0e-12);
+        let flipped = rebase_oriented(&line, (0.0, 2.0), (5.0, 7.0), true).unwrap();
+        assert!((flipped.value(5.0).unwrap() - line.value(2.0).unwrap()).norm() < 1.0e-12);
+        assert!((flipped.value(7.0).unwrap() - line.value(0.0).unwrap()).norm() < 1.0e-12);
+
+        let circle = Curve2::Circle(
+            ocad_geom::Circle2::try_new(
+                nalgebra::Point2::new(0.0, 0.0),
+                nalgebra::Vector2::new(1.0, 0.0),
+                None,
+                2.0,
+            )
+            .unwrap(),
+        );
+        let reversed = rebase_oriented(
+            &circle,
+            (0.0, std::f64::consts::TAU),
+            (0.0, std::f64::consts::TAU),
+            true,
+        )
+        .unwrap();
+        for t in [0.3, 1.7, 4.2] {
+            let got = reversed.value(t).unwrap();
+            let want = circle.value(std::f64::consts::TAU - t).unwrap();
+            assert!((got - want).norm() < 1.0e-9, "t={t}: {got:?} vs {want:?}");
+        }
+        let stretched = rebase_oriented(&line, (0.0, 2.0), (0.0, 1.0), false).unwrap();
+        assert!((stretched.value(0.0).unwrap() - line.value(0.0).unwrap()).norm() < 1.0e-9);
+        assert!((stretched.value(1.0).unwrap() - line.value(2.0).unwrap()).norm() < 1.0e-9);
+        assert!((stretched.value(0.5).unwrap() - line.value(1.0).unwrap()).norm() < 1.0e-9);
+    }
+
+    #[test]
+    fn copy_deviation_guard_follows_the_reference_thresholds() {
+        assert!(!copy_deviation_ok(1.0, VERTEX_TOL));
+        assert!(copy_deviation_ok(0.05, VERTEX_TOL));
+        assert!(copy_deviation_ok(5.0e-7, VERTEX_TOL));
+        assert!(copy_deviation_ok(2.0e-6, VERTEX_TOL));
+        assert!(!copy_deviation_ok(0.2, 1.0e-3));
+    }
+
+    #[test]
+    fn make_pcurves_places_the_seam_twin_on_an_intersected_cylinder() {
+        let (cyl, face_id, seam_id, _) = cylinder_wall_seams();
+        let bx = prim::box_solid([0.5, -0.5, 0.5], 0.5, 1.0, 0.5).unwrap();
+        let engine = run_to(&cyl, &bx, Phase::MakePcurves);
+        let table = &engine.table;
+        let face = table.face_row(0, face_id);
+        let seam = table.edge_row(0, seam_id);
+        let original = table.original_edge_of(seam);
+        let entry = table
+            .pcurve_of(seam, face)
+            .or_else(|| {
+                table
+                    .pcurves()
+                    .iter()
+                    .find(|p| p.face == face && table.original_edge_of(p.edge) == original)
+            })
+            .expect("the seam edge is booked on its wall face");
+        assert!(entry.twin.is_some(), "seam image carries its twin");
+        let curve = table.edge_curve(entry.edge).unwrap();
+        let range = table.row(entry.edge).edge_range.unwrap();
+        let surface = face_carrier(&engine, face).unwrap();
+        let dev = image_deviation(&surface, curve, range, &entry.curve, 32).unwrap();
+        let twin = entry.twin.as_ref().unwrap();
+        let dev_twin = image_deviation(&surface, curve, range, twin, 32).unwrap();
+        assert!(dev < 1.0e-9 && dev_twin < 1.0e-9, "{dev:e} {dev_twin:e}");
     }
 }

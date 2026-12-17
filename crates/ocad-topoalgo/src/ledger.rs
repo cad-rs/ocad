@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::Point3;
 use ocad_brep::{Body, Curve3, Surface};
-use ocad_geom::Curve2;
+use ocad_geom::{Curve2, ParamCurve2};
 use ocad_topo::{EdgeId, FaceId, ShellId, SolidId, VertexId};
 
 /// Errors of the split table.
@@ -553,6 +553,9 @@ pub struct FacePcurve {
     pub face: RowId,
     /// The 2D image, evaluated at the edge row's own parameter.
     pub curve: Curve2,
+    /// The other placement of a closed edge on a periodic face (the
+    /// seam's second side), translated by one period along the seam axis.
+    pub twin: Option<Curve2>,
     /// The image parameter range: the edge row's range, or the face
     /// parameter window of a degenerate pole edge.
     pub range: (f64, f64),
@@ -1864,6 +1867,7 @@ impl SplitTable {
             edge,
             face,
             curve,
+            twin: None,
             range,
             tolerance,
         };
@@ -1874,6 +1878,69 @@ impl SplitTable {
                 self.pcurve_index.insert(key, self.pcurves.len() - 1);
             }
         }
+    }
+
+    /// Sets the second placement of a closed edge's image.
+    pub fn set_pcurve_twin(&mut self, edge: RowId, face: RowId, twin: Curve2) {
+        if let Some(&i) = self.pcurve_index.get(&(edge.0, face.0)) {
+            self.pcurves[i].twin = Some(twin);
+        }
+    }
+
+    /// The branch of an edge's image selected by the traversal sense:
+    /// when a twin placement exists, the FORWARD use reads the branch on
+    /// the high side of the periodic frame and the REVERSED use the low
+    /// side (the reference primitive's closed-edge read convention); an
+    /// ordinary image serves both senses.
+    pub fn pcurve_branch(
+        &self,
+        edge: RowId,
+        face: RowId,
+        sense: ocad_topo::Sense,
+    ) -> Option<&Curve2> {
+        let entry = self.pcurve_of(edge, face)?;
+        let Some(twin) = &entry.twin else {
+            return Some(&entry.curve);
+        };
+        let (lo, hi) = (
+            entry.range.0.min(entry.range.1),
+            entry.range.0.max(entry.range.1),
+        );
+        let mid = 0.5 * (lo + hi);
+        let (Ok(a), Ok(b)) = (entry.curve.value(mid), twin.value(mid)) else {
+            return Some(&entry.curve);
+        };
+        let twin_is_high = if (b.x - a.x).abs() >= (b.y - a.y).abs() {
+            b.x >= a.x
+        } else {
+            b.y >= a.y
+        };
+        let want_twin = sense.is_forward() == twin_is_high;
+        if want_twin {
+            Some(twin)
+        } else {
+            Some(&entry.curve)
+        }
+    }
+
+    /// The source edge row behind an edge row: the row itself for a
+    /// source edge, the original edge recorded by the segment for a
+    /// split edge row, and the row itself when no segment points at it.
+    pub fn original_edge_of(&self, edge: RowId) -> RowId {
+        if self.rows[edge.0 as usize].operand < 2 {
+            return edge;
+        }
+        self.segments
+            .iter()
+            .find(|seg| seg.edge == Some(edge))
+            .map(|seg| {
+                if seg.original_edge == NO_EDGE {
+                    edge
+                } else {
+                    seg.original_edge
+                }
+            })
+            .unwrap_or(edge)
     }
 
     /// Drops the pcurves of every edge row in `edges`.

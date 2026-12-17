@@ -7469,3 +7469,92 @@ tests/几何恒等 36/36).
 `after_Prepare` 全等); ocad-topoalgo **72 lib** (pcurves 5 +
 process_de 6 + projection 10 + 其它 51); clippy 全绿; `cargo xtask
 ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
+
+### 27.24 MakePCurves 精度补全: 公共块复制对齐、周期既有像调整与 seam 双分支 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 只读)**:
+
+- `BOPAlgo_PaveFiller_7.cxx` L238-293 `BOPAlgo_MPC::Perform`:
+  - 无像: 若有公共块来源则 `AttachExistingPCurve`, 否则
+    `BuildPCurveForEdgeOnFace`;
+  - 已有像且曲面周期: `BOPTools_AlgoTools2D::AdjustPCurveOnSurf`
+    (`BOPTools_AlgoTools2D.cxx` L247-400), 仅当新像不同于旧像时以
+    `myNewTol = 边容差` 写回, 否则置空不更新;
+  - 截面请求 (`myFlag`) 时调用 `UpdateVertices`; 循环后
+    `BRep_Builder::UpdateEdge(E, newC2d, F, tol)`.
+  - L634-699: 公共块复制来源仅用于 ON 块 (IN 块走无条件投影路径),
+    成员 >=2 且其原始边在面上已有像时取该成员块参数区间.
+- `BOPTools_AlgoTools2D_1.cxx` L44-160 `AttachExistingPCurve`:
+  `IsSplitToReverse` 相反方向时反转移除曲线并交换参数界;
+  `Geom2d_TrimmedCurve` 裁剪到来源块区间 + `GeomLib::SameRange`
+  重参数化到目标边区; `IntTools_Tools::ComputeTolerance` 测抬升最大
+  距离 (乘 1.00001 裕量); `(tolSP > 10*边容差) && (tolSP > 0.1)` 时
+  拒绝复制回退投影; 否则临时边 SameParameter/SameRange, 更新目标边
+  容差并将端点顶点抬到新容差. L163-299 `UpdateClosedPCurve`: 来源边
+  在面上为 seam (IsClosed 且面内出现 2 次) 时, 取来源边两条 2D 像在
+  中间参数处的差作平移向量, 生成第二条像并按切向点积排序两分支,
+  以双像形式写入.
+- 闭面双分支读法: `BRep_Tool::CurveOnSurface` 对 FORWARD 朝向边返回
+  PCurve1、REVERSED 返回 PCurve2; 探针 `temp/wp0.5-seam/scripts/
+  seam_probe.cpp` 实测柱/球原始体 seam 边: FORWARD 分支在 u=2π (高侧),
+  REVERSED 分支在 u=0 (低侧), 两分支范围均等于边区范围.
+- rcad-pro 结构参考: `pave_filler.rs` `cb_pcurve_source` /
+  `copy_pcurve` / `closed_surface_pcurves` / `build_pcurve_mpc` 与
+  `algo_tools_2d.rs` `adjust_pcurve_on_surf`; `rcad-kernel` 的
+  `reverse_curve2d` / `same_range_2d` / `translate_curve2d` 给出 2D
+  曲线反转/重参数化/平移语义; 本实现按 ocad `Curve2` 载体移植 (等
+  跨度闭式 + 变跨度采样插值), 不复制代码.
+- 其它开源对照: openNURBS 将 seam 边的两侧表示为同一 `ON_BrepEdge`
+  挂接的两个 trim, 每个 trim 持自己的 2D 曲线 (按面侧各一份); 本实现
+  在拆分表面 `FacePcurve` 上以 `twin` 记录第二放置并以 `sense` 选择
+  分支, 等价于"每面侧一份 2D 像"的通用 B-rep 约定.
+
+**落地**:
+
+1. `ledger.rs`: `FacePcurve.twin: Option<Curve2>` (周期面上闭边第二
+   放置); `set_pcurve_twin`; `pcurve_branch(edge, face, sense)` (有
+   twin 时 FORWARD 取高侧分支, REVERSED 取低侧, 依探针约定; 普通像
+   两向共用); `original_edge_of` (拆分段/分片退化边回溯原始边, 无
+   原始标记返回自身).
+2. `projection.rs`: 公开 `translate_curve2` (2D 像平移).
+3. `pcurves.rs`:
+   - `PcurveRequest.boundary` 区分 ON/IN: 仅 ON 块查公共块复制来源,
+     IN 块始终投影;
+   - `CopySource` (曲线按原始边参数化、区间为成员块参数区间, 带来源
+     原始边行); `edges_reverse` (沿目标边 11 点切向投影比较判定反向);
+     `rebase_oriented` (等跨度闭式: 直线平移/翻转, 圆/椭圆框架旋转/
+     反射; 同区间同向直通保留原载体; 其余 33 点采样 + A9.1 插值到
+     目标边区); `copy_deviation_ok` 复刻 `(tol > 10*edge_tol) &&
+     (tol > 0.1)` 拒绝阈值; 复制被拒时回退投影, 接受时抬边与端点
+     容差;
+   - `adjust_existing_pcurve`: 周期面既有像按 `adjust_to_window` 重新
+     放置, 变化时以边容差替换表项 (MPC else 分支);
+   - `is_seam_edge` (面环遍历同一源边两次) 与 `ensure_seam_twin`:
+     按像切向较小分量选周期轴、按面窗中心决定 ±周期平移生成 twin;
+     每次挂像后调用.
+4. `pcurves.rs` 单测 +5 (共 10): seam twin 为另一分支/选向/两分支
+   抬升一致与非 seam 检测; 既有周期像从 3π 移入窗口至 π; 复制重定位
+   直线平移/翻转/变跨度与圆反转; 复制拒绝阈值; 交叠柱面端到端
+   MakePcurves 后 seam 像带 twin 且双像抬升 <1e-9.
+
+**分歧/挂账**:
+
+- twin 平移向量由面窗/自然窗与 seam 切向推导, 不读取来源边存储的
+  两条 2D 像差值; 对整周期/矩形裁剪面等价于 ±周期平移; 仅 u 或 v
+  周期轴单轴平移, 两轴周期面 (环面) 按切向选轴.
+- `pcurve_branch` 的 FORWARD=高侧约定来自原始体探针; 未按具体面的
+  环流向/面朝向推导侧别 (暂无下游消费方).
+- `rebase_oriented` 仅等跨度保留直线/圆/椭圆闭式, 变跨度或样条走
+  采样插值 (参考以 `SameRange` 转 BSpline 重参数化).
+- 复制来源读取成员已挂像/原始边已挂像/输入体存储像 (均为原始边参数
+  函数, 区间取成员块范围); 参考读原始边区间的存储像再裁剪, 在本模型
+  参数化约定下等价.
+- `adjust_existing_pcurve` 仍用 `adjust_to_window` 而非完整面分类器
+  复核 (§27.21 已记).
+- twin 仅存拆分表, 未写回 `Body` 的 `Pcurve` 行 (`sense: Some`) —
+  输出侧接线留待后续.
+
+**验证**: `pf_staged` **77/77 零 DIFF** (pcurve 契约 974/974 面册对,
+最差偏差/容差 0.851); ocad-topoalgo **77 lib** (pcurves 10 +
+process_de 6 + projection 10 + 其它 51); clippy 全绿; `cargo xtask
+ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).

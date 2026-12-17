@@ -478,7 +478,7 @@ pub fn project_curve(
 
 /// The image translated by `(du, dv)`; carriers that cannot move answer
 /// `None`.
-fn translated(image: &Curve2, du: f64, dv: f64) -> Option<Curve2> {
+pub fn translate_curve2(image: &Curve2, du: f64, dv: f64) -> Option<Curve2> {
     let shift = Vector2::new(du, dv);
     match image {
         Curve2::Line(l) => Line2::try_new(l.origin() + shift, l.derivative())
@@ -555,7 +555,7 @@ pub fn adjust_to_window(
     if du == 0.0 && dv == 0.0 {
         return image.clone();
     }
-    translated(image, du, dv).unwrap_or_else(|| image.clone())
+    translate_curve2(image, du, dv).unwrap_or_else(|| image.clone())
 }
 
 #[cfg(test)]
