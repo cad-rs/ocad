@@ -6708,3 +6708,83 @@ pf_spline_twin 5; ocad-build 22; `cargo xtask ci` 全绿
 `cargo clippy -p ocad-topoalgo --all-targets -- -D warnings -A missing_docs`
 全绿; ocad-topoalgo 46 lib + pf_ref_smoke 2 + pf_spline_twin 5 + pf_staged 1;
 `cargo xtask ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
+
+### 27.14 公共块容差: 首段采样距离与宿主面偏差 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 只读)**:
+
+- OCCT `BOPAlgo_Tools.cxx` `ComputeToleranceOfCB` (L248-356):
+  1) 组首 `aPBR = theCB->PaveBlock1()`, 取 `OriginalEdge()` 的
+     `BRep_Tool::Tolerance` 作初值 `aTolMax`; `aLPB.Extent()<2 &&
+     aLFI.IsEmpty()` 直接返回; 2) 沿 `aPBR->Range(aT1,aT2)` 取 **11 个内部
+     采样点**: `aDt=(aT2-aT1)/12`, `aT = aT1 + i*aDt` (i=1..11, 不含端点),
+     点取 `aC3D->D0(aT)` (代表 PB 原边 3D 曲线); 3) 对其余每个成员 PB:
+     `aTol = BRep_Tool::Tolerance(其他原边)`, `aCtx->ProjPC(aE)`
+     (`IntTools_Context.cxx` L269-286: `GeomAPI_ProjectPointOnCurve::
+     Init(BRep_Tool::Curve(aE,f,l), f,l)` 限定在原边参数域), 11 个采样点
+     投影, `NbPoints()>0` 时 `aTolMax = max(aTolMax, aTol +
+     LowerDistance())`; 4) 对 CB 的每个 face: `aTol =
+     BRep_Tool::Tolerance(face)`, `aCtx->ProjPS(aF)`
+     (L247-265: 以 surface + `IntTools_Context::UVBounds(face)` 的 UV 矩形
+     + 1e-12 初始化 `GeomAPI_ProjectPointOnSurf`, `Extrema_ExtFlag_MIN`),
+     11 点投影, `NbPoints()>0` 时 `max(aTol + LowerDistance())`.
+- OCCT `BOPAlgo_Tools.cxx` `PerformCommonBlocks` 两个重载 (L107-187,
+  L191-244): 合并/追加 faces 与 PB 后 `ComputeToleranceOfCB` 并
+  `aCB->SetTolerance(aTolCB)` (`BOPDS_CommonBlock::SetTolerance` 直接赋值,
+  非只增). 调用点: `PerformEE` (`BOPAlgo_PaveFiller_3.cxx` L561) →
+  `UpdateVerticesOfCB` (L563); `PerformEF` (`BOPAlgo_PaveFiller_5.cxx`
+  L576) → `UpdateVerticesOfCB` (L577); `ForceInterfEE` (PaveFiller_3
+  L1332) 与 `ForceInterfEF` (PaveFiller_5 L1197) 只重算 CB 容差, 不调
+  UpdateVerticesOfCB. `UpdateVerticesOfCB` (PaveFiller_3 L959-1000):
+  以 `CB->PaveBlock1()` 为 fence 去重, 组容差 >0 时对 `Pave1/Pave2`
+  顶点调 `UpdateVertex`.
+- 多源调研: rcad-pro 活动 `libs/` 无 PaveFiller 公共块容差移植; 继续以
+  OCCT 原文为准.
+
+**落地**:
+
+1. `phases.rs` `compute_tolerance_of_cb(table, gid, face_surface)`:
+   - 代表段 = `group.representative()` (最小原始边序号在前, 27.11 组序);
+     `tol_max = tolerance_of(rep_edge)`; 成员 <2 且 faces 空即返回;
+   - 代表段 `range()` 在原始边曲线上取 11 个内部采样点 (i/12 偏移);
+   - 成员 >1: 对其余成员取原边 `edge_curve` 与 `edge_range`, 每个采样点
+     走 `ocad_geom::project::curve_closest_point(curve, range, p)` 得
+     `(t,dist)`, 更新 `max(tol_edge + dist)`; 单成员无 faces 的早退与
+     只增语义对齐;
+   - faces: 经闭包从 `engine.bodies` 取面 surface; 每个采样点用
+     `domain::surface_to_uv` + `uv_to_surface_point` 求足点距离, 更新
+     `max(tol_face + dist)`.
+2. `phases.rs` `recompute_group_tolerances(engine)`: 遍历全部存活组 (空槽
+   无代表跳过), 以不可变借用计算后写回; `ledger.rs`
+   `set_group_tolerance` 改为直接赋值 (对齐参考 `SetTolerance`, 不再只增).
+3. 接线:
+   - `phase_ee` `perform_common_blocks`: 每建成一组后计算 (faces 空,
+     仅边臂) 并写入, 随后 `update_vertices_of_cb` 按新组容差生长代表段
+     两端顶点 (对齐 PerformEE);
+   - `phase_ef`: 骑面段并入组并追加 faces 后先
+     `recompute_group_tolerances`, 再 `update_vertices_of_cb` (对齐
+     PerformEF);
+   - `phase_force_ee` 合并命中组后、`phase_force_ef` 追加骑面 faces 后
+     各调 `recompute_group_tolerances` (对齐 ForceInterfEE/EF 重算但不
+     生长顶点).
+4. 测试: `phases::tests::common_block_tolerance_covers_member_edges_and_
+   host_faces`: 单位盒沿 z 抬 `gap=0.01`; 取 z=0 水平边与其对应边/面:
+   单成员无 faces 返回原边容差; 加宿主面后组容差 ≈ faceTol+gap 且
+   `update_vertices_of_cb` 把代表段两端顶点抬到该容差; 双成员无 faces
+   组容差 ≈ edgeTol+gap 且两端顶点同样生长.
+
+**分歧/挂账**: 面投影用解析逆 (全局最近点) 而非参考"以面 UVBounds 矩形
+限定的曲面极值" (ProjPS); 对 prim 解析面且采样点落面矩形内时距离一致,
+若采样点投影落出面 UV 矩形, 参考会取矩形边界最近点而本实现仍取全局
+最近点, 留待样条/STEP 面切片补齐; 成员边投影走 `curve_closest_point`
+(直线闭式/其他采样+Newton) 对参考 `GeomAPI_ProjectPointOnCurve` 极值,
+解析库内一致; 组代表按最小原始边行号排序而非参考 PerformCommonBlocks
+连通分量内 PB 顺序, 采样路径可能微差; `post_treat_ff` / MakeBlocks /
+MakeSplitEdges / MakePCurves 内的后续 ComputeToleranceOfCB 调用
+(PaveFiller_6 L1633/7 L135/L453) 随对应相位落地; `UpdateEdgeTolerance` 与
+`a_mv_tol` 容差还原属后续切片.
+
+**验证**: `pf_staged` **77/77 零 DIFF** (无新相位门禁扩展, 全部已覆盖阶段
+保持); ocad-topoalgo 47 lib (+1 ComputeToleranceOfCB 测试) + pf_ref_smoke
+2 + pf_spline_twin 5 + pf_staged 1; clippy `-D warnings -A missing_docs`
+全绿; `cargo xtask ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).

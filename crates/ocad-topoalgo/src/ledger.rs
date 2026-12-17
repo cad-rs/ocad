@@ -1307,10 +1307,10 @@ impl SplitTable {
         Some(gid)
     }
 
-    /// Sets the group tolerance (monotonic: the tolerance only grows).
+    /// Sets the recomputed group tolerance (the common-block tolerance
+    /// the tolerance-event phases compute, §27.5).
     pub fn set_group_tolerance(&mut self, id: GroupId, tolerance: f64) {
-        let group = &mut self.groups[id.0 as usize];
-        group.tolerance = group.tolerance.max(tolerance);
+        self.groups[id.0 as usize].tolerance = tolerance;
     }
 
     /// The representative segment of `id`'s group, or `id` itself.

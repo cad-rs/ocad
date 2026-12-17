@@ -23,8 +23,8 @@ use ocad_brep::Curve3;
 use ocad_geom::{Circle3, Line3};
 
 use crate::ledger::{
-    ContactEe, ContactVe, ContactVf, ContactVv, EdgeCut, RowId, RowKind, SegmentId, SplitTable,
-    curve_extent_box,
+    ContactEe, ContactVe, ContactVf, ContactVv, EdgeCut, GroupId, RowId, RowKind, SegmentId,
+    SplitTable, curve_extent_box,
 };
 use crate::pairscan;
 use crate::shrink::{self, ShrunkRange};
@@ -307,6 +307,100 @@ fn update_vertex(table: &mut SplitTable, row: RowId, new_tolerance: f64) -> RowI
         table.mark_increased(row);
     }
     target
+}
+
+/// The common-block tolerance (the reference's ComputeToleranceOfCB,
+/// §27.5): the representative original edge's tolerance grown by the
+/// largest sampled distance, over the representative block's 11 interior
+/// samples, to each member edge's curve and each shared face's surface.
+fn compute_tolerance_of_cb<F>(table: &SplitTable, gid: GroupId, face_surface: &F) -> f64
+where
+    F: Fn(RowId) -> Option<ocad_brep::Surface>,
+{
+    let group = table.group(gid);
+    let Some(rep) = group.representative() else {
+        return 0.0;
+    };
+    let rep_edge = table.segment(rep).original_edge;
+    let mut tol_max = table.tolerance_of(rep_edge);
+    let members = group.members().to_vec();
+    let faces = group.faces.clone();
+    if members.len() < 2 && faces.is_empty() {
+        return tol_max;
+    }
+    let Some(rep_curve) = table.edge_curve(rep_edge).cloned() else {
+        return tol_max;
+    };
+    let (t1, t2) = table.segment(rep).range();
+    let samples: Vec<f64> = (1..=11)
+        .map(|i| t1 + (t2 - t1) * (i as f64) / 12.0)
+        .collect();
+    let points: Vec<Point3<f64>> = samples
+        .iter()
+        .filter_map(|&t| rep_curve.point(t).ok())
+        .collect();
+    if members.len() > 1 {
+        for &m in &members {
+            if m == rep {
+                continue;
+            }
+            let edge = table.segment(m).original_edge;
+            let tol = table.tolerance_of(edge);
+            let Some(curve) = table.edge_curve(edge) else {
+                continue;
+            };
+            let range = table.row(edge).edge_range.unwrap_or((0.0, 0.0));
+            for &p in &points {
+                if let Ok((_, dist)) = ocad_geom::project::curve_closest_point(curve, range, p) {
+                    tol_max = tol_max.max(tol + dist);
+                }
+            }
+        }
+    }
+    for &f in &faces {
+        let tol = table.tolerance_of(f);
+        let Some(surface) = face_surface(f) else {
+            continue;
+        };
+        for &p in &points {
+            let Ok((u, v)) = crate::domain::surface_to_uv(&surface, p) else {
+                continue;
+            };
+            let Ok(foot) = crate::domain::uv_to_surface_point(&surface, u, v) else {
+                continue;
+            };
+            tol_max = tol_max.max(tol + pdist(foot, p));
+        }
+    }
+    tol_max
+}
+
+/// Recomputes every live group's tolerance (the reference's
+/// PerformCommonBlocks tail after adding members and shared faces).
+fn recompute_group_tolerances(engine: &mut crate::engine::SplitEngine) {
+    let mut updates: Vec<(GroupId, f64)> = Vec::new();
+    {
+        let table = &engine.table;
+        let bodies = &engine.bodies;
+        for g in 0..table.group_count() {
+            let gid = GroupId(g as u32);
+            if table.group(gid).representative().is_none() {
+                continue;
+            }
+            let tol = compute_tolerance_of_cb(table, gid, &|f| {
+                let row = table.row(f);
+                bodies
+                    .get(row.operand as usize)?
+                    .face(ocad_topo::FaceId(row.source))
+                    .ok()
+                    .map(|g| g.surface.clone())
+            });
+            updates.push((gid, tol));
+        }
+    }
+    for (gid, tol) in updates {
+        engine.table.set_group_tolerance(gid, tol);
+    }
 }
 
 /// Grows the endpoint vertices of every common group whose tolerance is
@@ -2218,6 +2312,7 @@ fn phase_ef(engine: &mut crate::engine::SplitEngine) {
         };
         engine.table.group_append_faces(gid, faces);
     }
+    recompute_group_tolerances(engine);
     update_vertices_of_cb(&mut engine.table);
     perform_new_vertices(&mut engine.table, &mut cpbs, fuzzy);
     rebuild_face_info_in(engine, &touched);
@@ -2494,6 +2589,7 @@ fn phase_force_ee(engine: &mut crate::engine::SplitEngine) {
         table.add_interference(hit.e1, hit.e2);
         table.merge_into_group(&[hit.pb1, hit.pb2]);
     }
+    recompute_group_tolerances(engine);
 }
 
 /// Forced edge/face (§27.3): once the vertices have grown and unified,
@@ -2752,6 +2848,7 @@ fn phase_force_ef(engine: &mut crate::engine::SplitEngine) {
         };
         engine.table.group_append_faces(gid, &[cand.face]);
     }
+    recompute_group_tolerances(engine);
 }
 
 // ---------------------------------------------------------------------------
@@ -2931,6 +3028,10 @@ fn perform_common_blocks(table: &mut SplitTable, links: &BTreeMap<SegmentId, BTr
         let mut gid = None;
         for m in members {
             gid = Some(table.add_group_member(gid, m));
+        }
+        if let Some(gid) = gid {
+            let tol = compute_tolerance_of_cb(table, gid, &|_| None);
+            table.set_group_tolerance(gid, tol);
         }
     }
 }
@@ -3191,6 +3292,120 @@ mod tests {
             assert!(
                 !at_force.table.group(g1).faces.is_empty(),
                 "the merged group keeps the shared faces"
+            );
+        }
+    }
+
+    #[test]
+    fn common_block_tolerance_covers_member_edges_and_host_faces() {
+        // A is the unit box at the origin; B is the same box lifted by
+        // gap along z. A horizontal edge at z = 0 and B's z = gap face
+        // sit exactly gap apart, so the common-block tolerance grows to
+        // the edge/face tolerance plus the gap.
+        let gap = 0.01;
+        let a = prim::box_solid([0.0; 3], 1.0, 1.0, 1.0).unwrap();
+        let b0 = prim::box_solid([0.0; 3], 1.0, 1.0, 1.0).unwrap();
+        let b = ocad_build::transformed_body(
+            &b0,
+            &Rigid3::new(nalgebra::Matrix3::identity(), Vector3::new(0.0, 0.0, gap)),
+        );
+        let choose_edge = |engine: &SplitEngine| -> u32 {
+            for i in 0..engine.table.nb_source() {
+                let r = RowId(i as u32);
+                let row = engine.table.row(r);
+                if row.kind != RowKind::Edge || row.operand != 0 {
+                    continue;
+                }
+                let (Some(curve), Some((t0, t1))) = (engine.table.edge_curve(r), row.edge_range)
+                else {
+                    continue;
+                };
+                let (Ok(p0), Ok(p1)) = (curve.point(t0), curve.point(t1)) else {
+                    continue;
+                };
+                let horizontal = (p0.z.abs() < 1.0e-12 && p1.z.abs() < 1.0e-12)
+                    || ((p0.z - 1.0).abs() < 1.0e-12 && (p1.z - 1.0).abs() < 1.0e-12);
+                if horizontal && p0.z.abs() < 1.0e-12 && (p0 - p1).norm() > 0.5 {
+                    return row.source;
+                }
+            }
+            panic!("a horizontal box edge at z = 0");
+        };
+
+        // Face arm: one member and B's z = gap face.
+        let mut engine = load(&a, &b);
+        let src = choose_edge(&engine);
+        let e_a = engine.table.edge_row(0, ocad_topo::EdgeId(src));
+        let e_b = engine.table.edge_row(1, ocad_topo::EdgeId(src));
+        engine.table.init_segments(e_a);
+        engine.table.init_segments(e_b);
+        let sa = engine.table.segments_of(e_a)[0];
+        let face_b = (0..engine.table.nb_source())
+            .map(|i| RowId(i as u32))
+            .find(|&r| {
+                let row = engine.table.row(r);
+                if row.kind != RowKind::Face || row.operand != 1 {
+                    return false;
+                }
+                let Ok(geo) = engine.bodies[1].face(ocad_topo::FaceId(row.source)) else {
+                    return false;
+                };
+                match &geo.surface {
+                    ocad_brep::Surface::Plane(pl) => {
+                        pl.normal().z.abs() > 0.99 && (pl.origin().z - gap).abs() < 1.0e-12
+                    }
+                    _ => false,
+                }
+            })
+            .expect("B's face at z = gap");
+        let gid = engine.table.add_group_member(None, sa);
+        recompute_group_tolerances(&mut engine);
+        let tol_edge_only = engine.table.group(gid).tolerance;
+        assert!(
+            (tol_edge_only - engine.table.tolerance_of(e_a)).abs() < 1.0e-15,
+            "a lone member without faces keeps the edge tolerance"
+        );
+        engine.table.group_append_faces(gid, &[face_b]);
+        recompute_group_tolerances(&mut engine);
+        let tol_face = engine.table.group(gid).tolerance;
+        let expected_face = engine.table.tolerance_of(face_b) + gap;
+        assert!(
+            (tol_face - expected_face).abs() < 1.0e-9,
+            "face term: got {tol_face}, expected {expected_face}"
+        );
+        let (v1, v2) = engine.table.segment(sa).indices();
+        update_vertices_of_cb(&mut engine.table);
+        for v in [v1, v2] {
+            assert!(
+                (engine.table.tolerance_of(v) - tol_face).abs() < 1.0e-12,
+                "the representative endpoint grows to the group tolerance"
+            );
+        }
+
+        // Edge arm: two members and no faces.
+        let mut engine = load(&a, &b);
+        let src = choose_edge(&engine);
+        let e_a = engine.table.edge_row(0, ocad_topo::EdgeId(src));
+        let e_b = engine.table.edge_row(1, ocad_topo::EdgeId(src));
+        engine.table.init_segments(e_a);
+        engine.table.init_segments(e_b);
+        let sa = engine.table.segments_of(e_a)[0];
+        let sb = engine.table.segments_of(e_b)[0];
+        let gid = engine.table.add_group_member(None, sa);
+        engine.table.add_group_member(Some(gid), sb);
+        recompute_group_tolerances(&mut engine);
+        let tol_edge = engine.table.group(gid).tolerance;
+        let expected_edge = engine.table.tolerance_of(e_b) + gap;
+        assert!(
+            (tol_edge - expected_edge).abs() < 1.0e-9,
+            "edge term: got {tol_edge}, expected {expected_edge}"
+        );
+        let (v1, v2) = engine.table.segment(sa).indices();
+        update_vertices_of_cb(&mut engine.table);
+        for v in [v1, v2] {
+            assert!(
+                (engine.table.tolerance_of(v) - tol_edge).abs() < 1.0e-12,
+                "both representative endpoints grow to the group tolerance"
             );
         }
     }
