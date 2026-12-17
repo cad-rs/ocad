@@ -37,7 +37,7 @@ cargo run -q -r -p xtask -- step-heal --corpus --occt --dir <语料目录>   # r
 | 门 | 结果 |
 |---|---|
 | OCCT import | bodies **699** built / 1 failed; sheets 597 / 0 failed |
-| OCCT write-roundtrip (flat) | **299 clean + 35 no_brep + 2 failed** (计 336 件; 剩余 bug32314 损坏解析 + trj5_s1-in-214 体积) |
+| OCCT write-roundtrip (flat) | **300 clean + 35 no_brep + 1 failed** (计 336 件; 剩余唯一: bug32314 损坏解析拒收) |
 | OCCT write-roundtrip (`--assembly` 树写模式) | **298 clean + 35 no_brep + 3 failed** (bug32314 + trj4_s1-ai-214 + bug31292 bounds 表示差) |
 | OCCT step-heal (release) | 636 例 **606 clean / 30 failed** (volume 幅值失配 ×29 + parse ×1) |
 | 主库 flat / NIST flat / assembly / import / heal 56 例 | 27/27 · 32+1 no_brep · 27 clean · 0 failed · 56/56 |
@@ -120,7 +120,7 @@ OCCT flat 剩余 5 条: `bug31292.stp` (record vertex missing) · `bug33665.step
 8. **Feature/History (AP242)** — constructive geometry / feature components
 9. **FEA / Kinematics** — 语料稀疏, 按 schema 补齐
 10. **heal 幅值保真 ×29** — 反向源件修复后 |out|≠|ref|
-11. **噪声尾** — 0.83 修 3 条 (loop 不连接 trj3_s1-al-214 / record missing bug31292 bug33665); 剩余 flat 2 条: parse 拒绝 (`bug32314_corrupted` — 字节损坏, 拒收保留) / 体积漂移 (`trj5_s1-in-214`, flat 写回单面环向分支; assembly 树写模式已 clean); assembly 附加 2 条: trj4_s1-ai-214 畸形产品链、bug31292 bounds 表示差 (bounds-from-bodies 片)
+11. **噪声尾** — 0.83 修 3 条 (loop 不连接 trj3_s1-al-214 / record missing bug31292 bug33665) + 0.84 修体积漂移 (`trj5_s1-in-214`, 圆柱面环首母线 u 展开); 剩余 flat 1 条: parse 拒绝 (`bug32314_corrupted` — 多处字节损坏, 拒收保留); assembly 附加 2 条: trj4_s1-ai-214 畸形产品链、bug31292 bounds 表示差 (bounds-from-bodies 片)
 
 ## 6. 与开源参考的成熟度对照
 

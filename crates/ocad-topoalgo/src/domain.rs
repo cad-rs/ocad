@@ -1614,7 +1614,7 @@ pub fn loop_uv_signed_area(
             use_.sense.is_forward(),
         )?;
         let (raw0, v0) = surface_to_uv(&geometry.surface, p0)?;
-        let (raw1, v1) = surface_to_uv(&geometry.surface, p1)?;
+        let (_, v1) = surface_to_uv(&geometry.surface, p1)?;
         let (u0, u1) = match (&edge_geometry.curve, cursor) {
             (Curve3::Circle(_), _) => {
                 // u advance comes from the parameter span, signed by the
@@ -1639,7 +1639,14 @@ pub fn loop_uv_signed_area(
                 // Ruling: both ends share the cursor's unwrapped u.
                 (c_cursor, c_cursor)
             }
-            (Curve3::Line(_), None) => (raw0, raw1),
+            (Curve3::Line(_), None) => {
+                // A ruling's endpoints share one u modulo the period; the
+                // wrapped values can land on opposite sides of the seam
+                // (2pi - eps vs 0) and a raw (raw0, raw1) pair would inject
+                // a spurious full turn into the shoelace. Keep the start's
+                // representative for both ends.
+                (raw0, raw0)
+            }
             (Curve3::Spline(_), _) => return Err(DomainError::Unsupported),
             (Curve3::Ellipse(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_), _) => {
                 return Err(DomainError::Unsupported);
@@ -2566,6 +2573,107 @@ mod tests {
         assert_eq!(oriented[0].uses[0].sense, Sense::Forward);
         let oriented = orient_face_loops(&body, face, &[false]).unwrap();
         assert_eq!(oriented[0].uses[0].sense, Sense::Forward);
+    }
+
+    /// A loop that starts on a cylinder ruling must not pick up a turn
+    /// from the ruling's wrapped endpoints: the two endpoints share one u
+    /// modulo the period, so numeric noise straddling the seam (2pi - eps
+    /// vs 0) must keep the same unwrapped representative at both ends.
+    #[test]
+    fn ruling_at_loop_start_keeps_one_unwrapped_u() {
+        let t = tols();
+        let mut b = BodyBuilder::new();
+        let v0 = b.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(1.0, 0.0, 1.0));
+        let v2 = b.add_vertex(Point3::new(-1.0, 0.0, 1.0));
+        let v3 = b.add_vertex(Point3::new(-1.0, 0.0, 0.0));
+        let start = Point3::new(1.0, -1.0e-16, 0.0);
+        let end = Point3::new(1.0, 0.0, 1.0);
+        let delta = end - start;
+        let length = delta.norm();
+        let line = Line3::try_new(start, delta / length).unwrap();
+        let l1 = b
+            .add_edge(Curve3::Line(line), (0.0, length), v0, v1, &t)
+            .unwrap();
+        let top = Circle3::try_new(
+            Point3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let a1 = b
+            .add_edge(Curve3::Circle(top), (0.0, std::f64::consts::PI), v1, v2, &t)
+            .unwrap();
+        let l2 = b
+            .add_edge(
+                Curve3::Line(
+                    Line3::try_new(Point3::new(-1.0, 0.0, 1.0), Vector3::new(0.0, 0.0, -1.0))
+                        .unwrap(),
+                ),
+                (0.0, 1.0),
+                v2,
+                v3,
+                &t,
+            )
+            .unwrap();
+        let bottom = Circle3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let a0 = b
+            .add_edge(
+                Curve3::Circle(bottom),
+                (std::f64::consts::PI, std::f64::consts::TAU),
+                v3,
+                v0,
+                &t,
+            )
+            .unwrap();
+        let cylinder = ocad_geom::Cylinder::try_new(
+            Point3::origin(),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let face = b
+            .add_face(
+                Surface::Cylinder(cylinder),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: l1,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: a1,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: l2,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: a0,
+                            sense: Sense::Forward,
+                        },
+                    ],
+                }],
+                &t,
+            )
+            .unwrap();
+        let body = b.build();
+        let area = loop_uv_signed_area(&body, face, 0).unwrap();
+        assert!(
+            (area + std::f64::consts::PI).abs() < 1.0e-9,
+            "ruling-start cylinder band area {area}"
+        );
     }
 
     fn plane_z0_surface() -> Surface {
