@@ -461,6 +461,7 @@ dependencies = [
  "ocad-brep",
  "ocad-build",
  "ocad-geom",
+ "ocad-geomalgo",
  "ocad-math",
  "ocad-topo",
  "serde_json",

@@ -1636,6 +1636,7 @@ const COVERED: &[Phase] = &[
     Phase::RepeatIntersection,
     Phase::ForceEe,
     Phase::ForceEf,
+    Phase::Ff,
 ];
 
 /// The edge/face station compares every analytic case; the spline
@@ -1659,6 +1660,7 @@ const EF_COVERED: &[Phase] = &[
     Phase::RepeatIntersection,
     Phase::ForceEe,
     Phase::ForceEf,
+    Phase::Ff,
 ];
 
 /// The stages whose counts are geometry-blind: table load and the

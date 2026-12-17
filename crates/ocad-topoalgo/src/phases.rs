@@ -66,6 +66,7 @@ pub(crate) fn run_phase(engine: &mut crate::engine::SplitEngine, phase: crate::e
         crate::engine::Phase::RepeatIntersection => phase_repeat_intersection(engine),
         crate::engine::Phase::ForceEe => phase_force_ee(engine),
         crate::engine::Phase::ForceEf => phase_force_ef(engine),
+        crate::engine::Phase::Ff => crate::ff::run_ff(engine),
         _ => {}
     }
 }

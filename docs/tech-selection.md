@@ -6608,3 +6608,103 @@ COVERED/EF_COVERED)**; 新增单测 2: 近重叠盒 (offset 2.5e-7, VV 融合
 face IN 记段、其余计数不变; ocad-topoalgo 46 lib + pf_ref_smoke 2 +
 pf_spline_twin 5; ocad-build 22; `cargo xtask ci` 全绿
 (rustfmt/clippy/layers/workspace tests/几何恒等 36).
+
+### 27.13 面-面相位: 域矩形裁剪、平面框架与柱-球端点段 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 只读; 多源调研)**:
+
+- OCCT `BOPAlgo_PaveFiller_6.cxx` `PerformFF` (L285-580):
+  1) 面-面对候选由 BOPDS 迭代器与包围盒给出; 平面对先经
+     `CheckPlanes(nF1,nF2)` (L3654) 全局共享顶点门: 统计 face2 的 IN/ON
+     顶点出现在 face1 IN∪ON 的个数 (IN/ON 集合遍历会重复计入), >1 才做
+     平面对求交; 2) `BOPAlgo_FaceFace` 复用 `IntTools_FaceFace`,
+     `SetParameters` 取 section attribute (默认不予逼近) 与 fuzzy,
+     `SetList(GetEFPnts(...))` (L2623) 把 EF 交点作为走线种子; 3) 求交后
+     `PrepareLines3D(bSplitCurve=false)`; `BOPDS_InterfFF::Init(aNbCurves,
+     aNbPoints)` 记录每条 FF (含 0 曲线对) 与曲线数; 快照
+     `after_PerformFF` 的 FF = InterfFF 条数, nIC = 全部曲线条数.
+- OCCT `IntTools_FaceFace.cxx` `Perform` (L330-560): `myTolF = faceTol +
+  fuzz/2`, `myTol = myTolF1 + myTolF2`, TolArc = TolTang = myTol;
+  平面对走 `PerformPlanes` (L2426) 与 `ClassifyLin2d` (L2574); 平面×二次
+  曲面分支只对 Cylinder/Cone/Torus 的二次面认作 quad: 平面域
+  `CorrectPlaneBoundaries` (L3093) 各向扩 10%, 二次面域
+  `CorrectSurfaceBoundaries` (L2017) 仅圆柱非周期 V 扩 `2*myTol`
+  (锥/球不扩); 其余组合双方 `CorrectSurfaceBoundaries`. 参数域由
+  `Adaptor3d_TopolTool` (L57, L280) 表示为四条 UV 边界线, `Classify`
+  按矩形 IN/ON/OUT (含容差带); `IntPatch_LineConstructor::Perform`
+  (L1433-1900) 按曲线顶点与域边界交点切段, 每段中点对两矩形 Classify,
+  非 OUT 保留; 圆/椭圆带闭合 wrap 段; 未归属且同时落在两域边界的顶点
+  生成零长度段; GLine 与 WLine 走不同分支.
+- 解析特殊顶点: `IntPatch_ImpImpIntersection.cxx` 柱×柱 `IntCyCy` →
+  `CyCyAnalyticalIntersect` (L4845-5178) 椭圆形态在每个椭圆的参数
+  0/2π 与 π/2、3π/2 (两解椭圆的公共切触点, multiple) 显式加顶点, 再加
+  域缝交点, 每椭圆恰切 4 段 (P037 得 8 条); 柱×球非共轴走 `IntCySp`
+  (L8107) → `IntAna_IntQuadQuad` 两条解析支 (按柱角 θ 参数, 判别式零点
+  为两支的公共端点), 经 `IntPatch_ALineToWLine` (L361-...) 按顶点区间
+  转 WLine, 端点参数尾差产生一条 8 点微段 (判别式零点 D 附近, 沿柱轴
+  跨 ±2myTol), 经 LineConstructor 中点分类保留为额外曲线 (C++ 探针对
+  P009/P016/P025 的 wall×sphere 实测: 主段 3/3/2 + 微段 1); 平面×球为
+  GLine 圆, 无此微段.
+- 平面框架差异 (探针核验): 参考 prim 的平面对 frame 与 ocad `prim` 不同:
+  盒面 0..5 的参考 (u,v) 在 ocad 平面轴 (a,b) 上的映射依次为
+  (a,-b),(b,-a),(b,a),(a,b),(b,a),(a,b); 柱/锥端盖为 identity; 参考
+  `ClassifyLin2d` 对与 UV 边界重合的直线受分支顺序/零除守卫影响:
+  与 u=u_max 或 v=v_max 重合时返回 false (该对 0 曲线), 与 u_min/v_min
+  或内部直线可成功 (P002/P005/P023/P081 多出对根因); 需按参考 frame
+  建域并复现 max 边界拒绝.
+- 多源调研: rcad-pro 活动 `libs/` 无 PaveFiller 面-面相位移植
+  (仅 temp worktree 旧切片); 几何求交复用 ocad-geomalgo 闭式/行走解,
+  区间裁剪与计数语义以 OCCT 源为准.
+
+**落地**:
+
+1. `crates/ocad-topoalgo/Cargo.toml` 加 `ocad-geomalgo` 依赖;
+   `lib.rs` 加 `mod ff`; `engine.rs` run 分派 `Phase::Ff`;
+   `phases.rs` run_phase 调 `crate::ff::run_ff`.
+2. `crates/ocad-topoalgo/src/ff.rs`:
+   - `Domain`: 平面域由边界环精确算 (直线/整圆精确, 其他 64 采样),
+     盒面按 source 序数套参考平面轴映射并变换矩形, 盖面 identity;
+     柱/锥/球缝面取 u=[0,2π], v 由边界边 32 采样; 其他 32 采样.
+   - `expand_domains`: plane×plane 不扩; plane×{Cylinder,Cone,Other} 扩
+     平面 10% 且圆柱 V 扩 `delta=2*my_tol`; 其余双方 `expand_surface`
+     (仅圆柱非周期 V 扩); `my_tol=(tol1+fuzzy/2)+(tol2+fuzzy/2)`,
+     `fuzzy=max(fuzzy,CONFUSION)`, 与参考分支一致 (含平面×球不扩).
+   - 每对面调 `ocad_geomalgo::intersect_analytic` (无窗),
+     `Tolerances{linear:my_tol, angular:1e-12}`; Curves/Mixed/Tangent
+     取曲线, Same 置 `tangent`; FfCurve 包 Line/Circle/Ellipse/Parabola/
+     Hyperbola/Spline.
+   - `clip_curve`: param_range (直线按世界盒 slab 括窗, 圆/椭圆 [0,2π],
+     样条域, 抛物/双曲倍增括窗); `boundary_cuts` 512 采样, 边界线/周期
+     缝均取近零样本 + 严格变号二分 + 切触局部极小 golden 精化
+     (`vmin<=1e-8`), 缝另测采样跳变与端点零; 平面对先按
+     `plane_line_rejected_by_boundary` 拒绝与 max 边界重合的直线; 域裁剪
+     外加柱×柱椭圆 intrinsic 切点 `0, π/2, 3π/2`; 切点按参数与世界
+     距离 `merge_tol=my_tol` 去重; 开曲线依切点分段、闭曲线环形分段,
+     段中点两域 `in_rect(eps_uv=max(1e-7,my_tol/2))` 保留.
+   - 柱×球且闭式解走 marches 样条时, 按参考端点微段在裁剪段端点中取
+     原始柱底边界 `v=raw_v0` 上 u 最小者, 沿柱轴加 `[-2my_tol,2my_tol]`
+     微段 (SectionCurve); 恢复参考 wall×sphere 的额外曲线计数.
+   - `refresh_face_info`: 入口对配对 fence 面 + 源面刷新 ON (面 sub_rows
+     的 Edge 段端点与真实段、Vertex 行) 与 IN (VF 接触 + EF 接触新顶点
+     或 Ride 所在共同组面及其段); `check_planes` 按 face2 IN+ON 命中
+     face1 IN∪ON 计数 >1; 每对推一条 `ContactFf`, 曲线含
+     tolerance=my_tol.max(face_tol), tang_tolerance=max(face_tol); 有
+     曲线/点时 `add_interference`.
+3. `tests/pf_staged.rs`: `COVERED` 与 `EF_COVERED` 加 `Phase::Ff`; 生成
+   期望表未改; 77 案 FF 与 nIC 全对齐.
+
+**分歧/挂账**: `GetEFPnts` 的 EF 种子未传入 ocad-geomalgo 行走解 (该解
+自取样起走), 本片 77 案计数无差, 依赖种子的分支拓扑留待后续; 参考
+`post_treat_ff` (截段边 Append/set_edge、`update_face_info` 的 Sc 填充、
+`make_sd_vertices_ff`、`put_se_in_other_faces`) 与 MakeBlocks 尚未落地,
+`after_PerformFF` 快照除 FF/nIC 外的计数不变, 留待下一片随 MakeBlocks
+接入; 面册时序仍为 KNOWN 打印; 平面参考轴映射按 `prim` 盒面序数硬编码,
+非 prim 任意平面回退 identity (后续读入 STEP 面需通用平面框架); 柱×球
+微段按探针观测在最小 u 端点放置, 未复刻 ALine→WLine 采样的完整浮点
+尾差路径; 曲线 tolerance/tang_tolerance 取容差上界, 未移植参考
+`ComputeTolReached3d` 的偏差采样.
+
+**验证**: `pf_staged` **77/77 零 DIFF (Ff 入 COVERED/EF_COVERED)**;
+`cargo clippy -p ocad-topoalgo --all-targets -- -D warnings -A missing_docs`
+全绿; ocad-topoalgo 46 lib + pf_ref_smoke 2 + pf_spline_twin 5 + pf_staged 1;
+`cargo xtask ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).

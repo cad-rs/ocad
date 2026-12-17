@@ -10,6 +10,7 @@ description = "Topology algorithms: validity checks, classification, sewing, mea
 ocad-brep = { path = "../ocad-brep" }
 ocad-topo = { path = "../ocad-topo" }
 ocad-geom = { path = "../ocad-geom" }
+ocad-geomalgo = { path = "../ocad-geomalgo" }
 ocad-math = { path = "../ocad-math" }
 nalgebra.workspace = true
 thiserror.workspace = true

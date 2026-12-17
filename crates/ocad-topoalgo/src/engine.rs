@@ -250,7 +250,8 @@ impl SplitEngine {
                 | Phase::Ef
                 | Phase::RepeatIntersection
                 | Phase::ForceEe
-                | Phase::ForceEf => crate::phases::run_phase(self, phase),
+                | Phase::ForceEf
+                | Phase::Ff => crate::phases::run_phase(self, phase),
                 _ => self.phase_stub(phase)?,
             }
             report.summaries.push((phase, self.summary()));
