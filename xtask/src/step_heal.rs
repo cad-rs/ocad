@@ -269,6 +269,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut out: Option<PathBuf> = None;
     let mut dump: Option<PathBuf> = None;
     let mut corpus_batch = false;
+    let mut with_occt = false;
+    let mut occt_dir: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -278,9 +280,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--dump" => dump = Some(PathBuf::from(take_value(args, &mut i, "--dump")?)),
             "--corpus" => corpus_batch = true,
             "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
+            "--occt" => with_occt = true,
+            "--occt-dir" => occt_dir = Some(PathBuf::from(take_value(args, &mut i, "--occt-dir")?)),
             other => return Err(format!("unknown step-heal argument {other}")),
         }
         i += 1;
+    }
+    if with_occt && !corpus_batch {
+        return Err("--occt needs --corpus; single-file healing keeps --dir/--out".to_string());
     }
     let out_path = out.unwrap_or_else(|| {
         dir.join("report").join(if corpus_batch {
@@ -293,7 +300,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if corpus_batch {
         // Both injections over every catalogued corpus part: the heal
         // chain against real geometry at scale.
-        let parts = crate::step_corpus::corpus_parts(&dir, false)?;
+        let source = crate::step_corpus::corpus_source(false, with_occt, occt_dir)?;
+        let parts = crate::step_corpus::corpus_parts(&dir, &source)?;
         for part in parts {
             if let Some(filter) = &filter {
                 if !part.rel.contains(filter.as_str()) {

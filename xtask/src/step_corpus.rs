@@ -1,12 +1,14 @@
 //! STEP corpus tracking driver: fetches pinned read-only snapshots of the
 //! step-conformance parts and (optionally) the NIST PMI STEP archive, builds a
-//! normalized catalog, and compares two snapshots.
+//! normalized catalog, and compares two snapshots. The run commands can
+//! also point straight at a local OCCT test-dataset directory (`--occt`)
+//! without copying anything into the corpus tree.
 //!
 //! Invocation:
 //!   cargo xtask step-corpus fetch [--dir DIR] [--rev REV] [--nist]
 //!   cargo xtask step-corpus report [--dir DIR] [--out DIR]
 //!   cargo xtask step-corpus diff --old DIR --new DIR [--out FILE]
-//!   cargo xtask step-corpus import [--dir DIR] [--out FILE] [--filter TEXT] [--nist]
+//!   cargo xtask step-corpus import [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -43,6 +45,10 @@ const NIST_SOURCES: &[&str] = &[
     "https://cdn.springcraft.ai/brep-conformance/nist/NIST-PMI-STEP-Files-8fa78429e6d8.zip",
     "https://www.nist.gov/system/files/documents/noindex/2024/06/19/NIST-PMI-STEP-Files.zip",
 ];
+/// The local OCCT test-dataset checkout the run commands point at with
+/// `--occt` (the same database the probe drivers use); files are read in
+/// place, never copied into the corpus tree.
+const OCCT_DATASET_STEP_DIR: &str = "/Users/alex/works/opencascade-dataset-7.9.0/step";
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
@@ -64,8 +70,8 @@ fn usage() -> String {
      \n  fetch  [--dir DIR] [--rev REV] [--nist]\
      \n  report [--dir DIR] [--out DIR]\
      \n  diff   --old DIR --new DIR [--out FILE]\
-     \n  import [--dir DIR] [--out FILE] [--filter TEXT] [--nist]\
-     \n  write-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--assembly] [--dump DIR]\
+     \n  import [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]\
+     \n  write-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR] [--assembly] [--dump DIR]\
      \n  mesh   [--dir DIR] [--out FILE] [--filter TEXT] [--tolerance T] [--tolerances a,b,c] [--nist] [--write-meshes DIR]\n         [--reference-tolerance T] [--ref-dir DIR] [--occt-root DIR] [--refresh-reference] [--no-reference]"
         .into()
 }
@@ -614,6 +620,16 @@ fn diff_scanned(old: &Scanned, new: &Scanned) -> PartDiff {
     d
 }
 
+/// Which file set a run command enumerates.
+pub(crate) enum CorpusSource {
+    /// The step-conformance repo parts under `<dir>/repo/corpus`.
+    Repo,
+    /// The NIST PMI archive files under `<dir>/nist`.
+    Nist,
+    /// The local OCCT test dataset, read in place from its own root.
+    Occt(PathBuf),
+}
+
 /// One STEP file selected for a corpus run, with its truth file when present.
 pub(crate) struct CorpusPart {
     /// Corpus-relative path (or NIST-relative path).
@@ -627,33 +643,89 @@ pub(crate) struct CorpusPart {
 }
 
 /// Candidate STEP files of a corpus directory, in sorted order.
-pub(crate) fn corpus_parts(dir: &Path, with_nist: bool) -> Result<Vec<CorpusPart>, String> {
-    let scanned = scan(dir)?;
-    let corpus = dir.join("repo").join("corpus");
-    let nist_root = dir.join("nist");
+/// Candidate STEP files of a corpus directory, in sorted order.
+pub(crate) fn corpus_parts(dir: &Path, source: &CorpusSource) -> Result<Vec<CorpusPart>, String> {
     let mut out = Vec::new();
-    if with_nist {
-        for rel in &scanned.summary.nist_files {
-            out.push(CorpusPart {
-                rel: rel.clone(),
-                kind: "nist".to_string(),
-                path: nist_root.join(rel),
-                truth: None,
-            });
+    match source {
+        CorpusSource::Occt(root) => {
+            let mut files = Vec::new();
+            walk_files(root, &mut files)?;
+            for path in files {
+                let is_step = path.extension().is_some_and(|ext| {
+                    let ext = ext.to_ascii_lowercase();
+                    ext == "step" || ext == "stp"
+                });
+                if !is_step {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(|_| format!("{} is outside {}", path.display(), root.display()))?
+                    .to_string_lossy()
+                    .to_string();
+                out.push(CorpusPart {
+                    rel,
+                    kind: "occt".to_string(),
+                    path,
+                    truth: None,
+                });
+            }
         }
-    } else {
-        for part in &scanned.summary.parts {
-            let path = corpus.join(&part.path);
-            let truth = path.with_extension("truth.json");
-            out.push(CorpusPart {
-                rel: part.path.clone(),
-                kind: part.kind.clone(),
-                path,
-                truth: truth.is_file().then_some(truth),
-            });
+        CorpusSource::Nist => {
+            let scanned = scan(dir)?;
+            let nist_root = dir.join("nist");
+            for rel in &scanned.summary.nist_files {
+                out.push(CorpusPart {
+                    rel: rel.clone(),
+                    kind: "nist".to_string(),
+                    path: nist_root.join(rel),
+                    truth: None,
+                });
+            }
+        }
+        CorpusSource::Repo => {
+            let scanned = scan(dir)?;
+            let corpus = dir.join("repo").join("corpus");
+            for part in &scanned.summary.parts {
+                let path = corpus.join(&part.path);
+                let truth = path.with_extension("truth.json");
+                out.push(CorpusPart {
+                    rel: part.path.clone(),
+                    kind: part.kind.clone(),
+                    path,
+                    truth: truth.is_file().then_some(truth),
+                });
+            }
         }
     }
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok(out)
+}
+
+/// Resolves the run source from the `--nist` / `--occt` / `--occt-dir`
+/// flags; the two non-default sources are mutually exclusive.
+pub(crate) fn corpus_source(
+    with_nist: bool,
+    with_occt: bool,
+    occt_dir: Option<PathBuf>,
+) -> Result<CorpusSource, String> {
+    if with_nist && with_occt {
+        return Err("--nist and --occt pick different sources; pass one".to_string());
+    }
+    if with_occt {
+        let root = occt_dir.unwrap_or_else(|| PathBuf::from(OCCT_DATASET_STEP_DIR));
+        if !root.is_dir() {
+            return Err(format!(
+                "OCCT dataset step dir not found at {}; download the opencascade test database or pass --occt-dir DIR",
+                root.display()
+            ));
+        }
+        return Ok(CorpusSource::Occt(root));
+    }
+    if with_nist {
+        return Ok(CorpusSource::Nist);
+    }
+    Ok(CorpusSource::Repo)
 }
 
 fn cmd_import(args: &[String]) -> Result<(), String> {
@@ -661,6 +733,8 @@ fn cmd_import(args: &[String]) -> Result<(), String> {
     let mut out: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
     let mut with_nist = false;
+    let mut with_occt = false;
+    let mut occt_dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -668,41 +742,24 @@ fn cmd_import(args: &[String]) -> Result<(), String> {
             "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
             "--nist" => with_nist = true,
+            "--occt" => with_occt = true,
+            "--occt-dir" => occt_dir = Some(PathBuf::from(take_value(args, &mut i, "--occt-dir")?)),
             other => return Err(format!("unknown import argument {other}")),
         }
         i += 1;
     }
+    let source = corpus_source(with_nist, with_occt, occt_dir)?;
     let out_path = out.unwrap_or_else(|| {
-        dir.join("report").join(if with_nist {
-            "import_nist.tsv"
-        } else {
-            "import.tsv"
+        dir.join("report").join(match &source {
+            CorpusSource::Nist => "import_nist.tsv",
+            CorpusSource::Occt(_) => "import_occt.tsv",
+            CorpusSource::Repo => "import.tsv",
         })
     });
-    let scanned = scan(&dir)?;
-    let corpus = dir.join("repo").join("corpus");
-    let nist_root = dir.join("nist");
-    let candidates: Vec<(String, String, PathBuf)> = if with_nist {
-        scanned
-            .summary
-            .nist_files
-            .iter()
-            .map(|rel| (rel.clone(), "nist".to_string(), nist_root.join(rel)))
-            .collect()
-    } else {
-        scanned
-            .summary
-            .parts
-            .iter()
-            .map(|part| {
-                (
-                    part.path.clone(),
-                    part.kind.clone(),
-                    corpus.join(&part.path),
-                )
-            })
-            .collect()
-    };
+    let candidates: Vec<(String, String, PathBuf)> = corpus_parts(&dir, &source)?
+        .into_iter()
+        .map(|part| (part.rel, part.kind, part.path))
+        .collect();
     let mut rows = Vec::new();
     let mut imported = 0usize;
     let mut mapped = 0usize;
@@ -787,6 +844,8 @@ fn cmd_write_roundtrip(args: &[String]) -> Result<(), String> {
     let mut out: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
     let mut with_nist = false;
+    let mut with_occt = false;
+    let mut occt_dir: Option<PathBuf> = None;
     let mut assembly_mode = false;
     let mut dump: Option<PathBuf> = None;
     let mut i = 0;
@@ -796,44 +855,29 @@ fn cmd_write_roundtrip(args: &[String]) -> Result<(), String> {
             "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
             "--nist" => with_nist = true,
+            "--occt" => with_occt = true,
+            "--occt-dir" => occt_dir = Some(PathBuf::from(take_value(args, &mut i, "--occt-dir")?)),
             "--assembly" => assembly_mode = true,
             "--dump" => dump = Some(PathBuf::from(take_value(args, &mut i, "--dump")?)),
             other => return Err(format!("unknown write-roundtrip argument {other}")),
         }
         i += 1;
     }
+    let source = corpus_source(with_nist, with_occt, occt_dir)?;
     let out_path = out.unwrap_or_else(|| {
-        dir.join("report").join(match (with_nist, assembly_mode) {
-            (true, true) => "write_roundtrip_nist_assembly.tsv",
-            (true, false) => "write_roundtrip_nist.tsv",
-            (false, true) => "write_roundtrip_assembly.tsv",
-            (false, false) => "write_roundtrip.tsv",
+        dir.join("report").join(match (&source, assembly_mode) {
+            (CorpusSource::Nist, true) => "write_roundtrip_nist_assembly.tsv",
+            (CorpusSource::Nist, false) => "write_roundtrip_nist.tsv",
+            (CorpusSource::Occt(_), true) => "write_roundtrip_occt_assembly.tsv",
+            (CorpusSource::Occt(_), false) => "write_roundtrip_occt.tsv",
+            (_, true) => "write_roundtrip_assembly.tsv",
+            (_, false) => "write_roundtrip.tsv",
         })
     });
-    let scanned = scan(&dir)?;
-    let corpus = dir.join("repo").join("corpus");
-    let nist_root = dir.join("nist");
-    let candidates: Vec<(String, String, PathBuf)> = if with_nist {
-        scanned
-            .summary
-            .nist_files
-            .iter()
-            .map(|rel| (rel.clone(), "nist".to_string(), nist_root.join(rel)))
-            .collect()
-    } else {
-        scanned
-            .summary
-            .parts
-            .iter()
-            .map(|part| {
-                (
-                    part.path.clone(),
-                    part.kind.clone(),
-                    corpus.join(&part.path),
-                )
-            })
-            .collect()
-    };
+    let candidates: Vec<(String, String, PathBuf)> = corpus_parts(&dir, &source)?
+        .into_iter()
+        .map(|part| (part.rel, part.kind, part.path))
+        .collect();
     let mut rows = Vec::new();
     for (part, kind, path) in &candidates {
         if let Some(filter) = &filter {

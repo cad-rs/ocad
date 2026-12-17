@@ -27,7 +27,7 @@ use serde::Deserialize;
 use crate::corpus_common::{repo_root, take_value};
 use crate::mesh_bin::write_mesh_bin;
 use crate::mesh_metrics::{point_segment_distance2, triangle_centroid};
-use crate::step_corpus::corpus_parts;
+use crate::step_corpus::{CorpusSource, corpus_parts};
 use crate::step_freeform::Freeform;
 use crate::step_ref_mesh::load_or_build;
 
@@ -132,7 +132,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .ref_dir
         .clone()
         .unwrap_or_else(|| opts.dir.join("report").join("ref_mesh"));
-    let parts = corpus_parts(&opts.dir, opts.nist)?;
+    let parts = corpus_parts(
+        &opts.dir,
+        &if opts.nist {
+            CorpusSource::Nist
+        } else {
+            CorpusSource::Repo
+        },
+    )?;
     let mut rows: Vec<Row> = Vec::new();
     let mut scored = 0usize;
     let mut passed = 0usize;
