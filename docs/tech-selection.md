@@ -8139,8 +8139,8 @@ pending; 冒烟最终体计数一致); `cargo test -p ocad-modeling --lib`:
   解析面边的 ON/内部面块未纳入 / 切向与同域重叠边界的进一步细分;
   `C2/C7/D7/E1/F1` 等样条/同域案已转绿.
 - `bcommon_simple` 80 pass/0 fail/3 command-skip (原 40/0/43);
-  `bcut_simple` 68/0/42; `bfuse_simple` 75/1/26, 唯一失败 L1 是
-  `maxtolerance` 输出列索引导致的容差规则文本判定 (槽位格式遗留), 非几何结果.
+  `bcut_simple` 68/0/42; `bfuse_simple` 76/0/26; `maxtolerance`
+  输出改为参考的 cout 流 + 命令返回空串 (修复 L1 用 `set tolerance [maxtolerance result]` 时把报告当列表捕获的判定).
 - `prism_wire_base` 多边线框基目前每边生成独立面 (未按共享边缝合成单壳);
   `compound`/`add` 为扁平体合并, 不保留 compound 类型标签; `shape` 空体
   不带类型标签; `bopaddpcs`/`btolx`/`fsameparameter`/`updatetolerance`

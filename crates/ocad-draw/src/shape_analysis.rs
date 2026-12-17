@@ -399,7 +399,8 @@ pub fn maxtolerance(session: &mut Session, args: &[String]) -> Result<String, St
             ));
         }
     }
-    Ok(out)
+    session.out.push_str(&out);
+    Ok(String::new())
 }
 
 /// The C++ `precision(5)` + `scientific` field: `1.00000e-07`.
@@ -429,7 +430,9 @@ mod maxtolerance_tests {
         let mut s = Session::new();
         crate::commands::box_cmd(&mut s, &["b".into(), "1".into(), "1".into(), "1".into()])
             .unwrap();
-        let text = maxtolerance(&mut s, &["b".into()]).unwrap();
+        let result = maxtolerance(&mut s, &["b".into()]).unwrap();
+        assert!(result.is_empty());
+        let text = s.out.clone();
         assert!(
             text.contains("## Tolerances on the shape b  (nbFaces:6  nbEdges:12 nbVtx:8)"),
             "{text}"
