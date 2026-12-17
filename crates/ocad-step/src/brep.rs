@@ -12,9 +12,10 @@
 //! Edge parameter ranges are projections of the end vertices onto the
 //! carried curve (not the curve's natural domain), and `EDGE_CURVE`
 //! orientation is resolved into the stored edge direction plus the loop
-//! use sense. A vertex off its curve by more than the strict linear
-//! tolerance is accepted up to a bounded gap and recorded on the edge,
-//! mirroring the reference reader's tolerance raising.
+//! use sense. A vertex off its curve lands its distance on the edge's
+//! tolerance (mirroring the reference reader's tolerance raising), and a
+//! straight edge displaced off its true position — equal vertex
+//! distances, correct direction — is shifted onto its vertices instead.
 //!
 //! The caller applies placement transforms with
 //! [`ocad_build::transformed_body`]; this module reads file coordinates
@@ -28,7 +29,9 @@ use ocad_brep::{
     TrimmedCurve3,
 };
 use ocad_build::{BodyBuilder, transformed_body};
-use ocad_geom::{BSplineCurve, Circle2, Curve2, Ellipse2, Hyperbola2, Parabola2, TrimmedCurve2};
+use ocad_geom::{
+    BSplineCurve, Circle2, Curve2, Ellipse2, Hyperbola2, Line3, Parabola2, TrimmedCurve2,
+};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, VertexId};
 
@@ -36,12 +39,6 @@ use crate::geom::{
     BoundRecord, EdgeCurveRecord, FaceRecord, LoopRecord, MappedCurve, MappedFile, MappedPoint,
     MappedSurface, OrientedEdgeRecord, ShellRecord, VertexLoopRecord, VertexPointRecord,
 };
-
-/// Largest vertex-to-curve gap accepted at import (internal millimetres
-/// after unit conversion). The reference reader raises vertex tolerances to
-/// the projected gap; this cap keeps a misassociated curve from being
-/// silently accepted.
-const MAX_VERTEX_GAP: f64 = 1e-2;
 
 /// Loader failures, all typed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -332,7 +329,36 @@ fn assemble_edge(
     let q1 = curve
         .point(range.1)
         .map_err(|_| BrepError::Unmapped("edge curve"))?;
-    let gap = (q0 - start_point).norm().max((q1 - end_point).norm());
+    let start_gap = (q0 - start_point).norm();
+    let end_gap = (q1 - end_point).norm();
+    let gap = start_gap.max(end_gap);
+    // A displaced straight edge: the line sits off its true position but
+    // keeps the correct direction (both vertex distances equal, and the
+    // parameter span still matches the vertex-to-vertex distance). The
+    // reference shifts such a line onto its vertices instead of raising
+    // tolerances, so the geometry stays honest.
+    let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
+    if let Curve3::Line(line) = &curve {
+        let vertex_span = (end_point - start_point).norm();
+        let same_displacement = (start_gap - end_gap).abs() <= precision;
+        let span_matches = ((range.1 - range.0) - vertex_span).abs() <= precision;
+        if gap > precision && same_displacement && span_matches && vertex_span > precision {
+            let direction = line.derivative();
+            let shifted = Line3::try_new(start_point - direction * range.0, direction)
+                .map_err(|_| BrepError::Unmapped("edge curve"))?;
+            // The start lands exactly on its vertex; the end only if the
+            // vertices really run along the written direction — whatever
+            // remains is the gap the tolerance has to cover.
+            let residual_gap = (shifted.point(range.1) - end_point).norm();
+            return Ok(EdgeAssembly {
+                curve: Curve3::Line(shifted),
+                range,
+                start_vertex,
+                end_vertex,
+                gap: residual_gap,
+            });
+        }
+    }
     Ok(EdgeAssembly {
         curve,
         range,
@@ -343,9 +369,10 @@ fn assemble_edge(
 }
 
 /// Adds a non-degenerate edge, using strict validation for exact endpoints
-/// and the unchecked append (with the measured tolerance) for a bounded
-/// endpoint gap. `precision` is the tolerance floor derived from the
-/// caller's strict tolerance and the file's stated uncertainty.
+/// and the unchecked append (with the measured tolerance) for an endpoint
+/// gap: the tolerance carries the gap. `precision` is the tolerance floor
+/// derived from the caller's strict tolerance and the file's stated
+/// uncertainty.
 fn add_edge_with_gap(
     builder: &mut BodyBuilder,
     edge: EdgeAssembly,
@@ -358,13 +385,13 @@ fn add_edge_with_gap(
         builder.add_edge(edge.curve, edge.range, start, end, t)
     } else if edge.gap <= precision && precision > t.linear {
         builder.add_edge_unchecked(edge.curve, edge.range, start, end, precision)
-    } else if edge.gap.is_finite() && edge.gap <= MAX_VERTEX_GAP {
+    } else if edge.gap.is_finite() {
         let tolerance = (edge.gap * 1.000001).max(precision);
         builder.add_edge_unchecked(edge.curve, edge.range, start, end, tolerance)
     } else {
         return Err(BrepError::Rejected {
             entity: "edge",
-            reason: format!("endpoint gap {:.6e} exceeds the import limit", edge.gap),
+            reason: format!("endpoint gap {:.6e} is not finite", edge.gap),
         });
     };
     result.map_err(|e| BrepError::Rejected {
@@ -1646,6 +1673,73 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert!((assembled.range.0 - 0.0).abs() < 1e-12);
         assert!((assembled.range.1 - 1.0).abs() < 1e-12);
         assert!(assembled.gap < 1e-12);
+    }
+
+    /// A straight edge displaced off its true position (equal vertex
+    /// distances, parameter span still matching the vertex distance) is
+    /// shifted onto its vertices, so the edge geometry passes through
+    /// them exactly instead of hiding behind a giant tolerance.
+    #[test]
+    fn displaced_line_edge_is_shifted_onto_its_vertices() {
+        // The written line runs along x at y = 0.5; both vertices sit on
+        // the true path y = 0.
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.5,0.));\n\
+#2=DIRECTION('',(1.,0.,0.));\n\
+#3=VECTOR('',#2,1.);\n\
+#4=LINE('',#1,#3);\n\
+#5=CARTESIAN_POINT('',(0.25,0.,0.));\n\
+#6=VERTEX_POINT('',#5);\n\
+#7=CARTESIAN_POINT('',(1.25,0.,0.));\n\
+#8=VERTEX_POINT('',#7);\n\
+#9=EDGE_CURVE('',#6,#8,#4,.T.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let ec = file.edge_curves.iter().find(|e| e.id == 9).unwrap();
+        let assembled = assemble_edge(&file, ec, &Tolerances::spike()).unwrap();
+        let Curve3::Line(line) = &assembled.curve else {
+            panic!("expected a line edge");
+        };
+        assert!((assembled.gap) < 1e-9, "gap {}", assembled.gap);
+        assert!(
+            (line.point(assembled.range.0) - Point3::new(0.25, 0.0, 0.0)).norm() < 1e-9,
+            "start {:?}",
+            line.point(assembled.range.0)
+        );
+        assert!(
+            (line.point(assembled.range.1) - Point3::new(1.25, 0.0, 0.0)).norm() < 1e-9,
+            "end {:?}",
+            line.point(assembled.range.1)
+        );
+    }
+
+    /// An endpoint gap beyond the old import cap is accepted, with the
+    /// edge's tolerance carrying the gap (the reference raises the
+    /// vertices' tolerances the same way).
+    #[test]
+    fn an_endpoint_gap_lands_on_the_edge_tolerance() {
+        use nalgebra::Vector3;
+        let mut builder = BodyBuilder::new();
+        let v0 = builder.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let v1 = builder.add_vertex(Point3::new(3.0, 0.5, 0.0));
+        let line = Line3::try_new(Point3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 0.0, 0.0)).unwrap();
+        let assembled = EdgeAssembly {
+            curve: Curve3::Line(line),
+            range: (1.0, 3.0),
+            start_vertex: 0,
+            end_vertex: 1,
+            gap: 0.5,
+        };
+        let t = Tolerances::spike();
+        let id = add_edge_with_gap(&mut builder, assembled, v0, v1, &t, 1.0e-9).unwrap();
+        let body = builder.build();
+        let geometry = body.edge(id).unwrap();
+        assert!(
+            (geometry.tolerance - 0.5 * 1.000001).abs() < 1e-12,
+            "tolerance {}",
+            geometry.tolerance
+        );
     }
 
     const QUAD_SHELLS: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
