@@ -17,7 +17,7 @@
 use std::collections::BTreeSet;
 
 use nalgebra::Point3;
-use ocad_brep::{Body, Curve3};
+use ocad_brep::{Body, Curve3, Surface};
 use ocad_topo::{EdgeId, FaceId, ShellId, SolidId, VertexId};
 
 /// Errors of the split table.
@@ -603,22 +603,31 @@ impl SplitTable {
 
     fn register_operand(&mut self, operand: u8, body: &Body, t: f64) -> Result<(), LedgerError> {
         let topo = body.topo();
-        // Vertices: ocad binds no per-vertex tolerance yet; the table-level
-        // vertex tolerance stands in (recorded divergence, §27.2).
+        // The per-operand lookup slots sit at their shape's own ordinal
+        // (the accessors' contract); the row ids inside follow the
+        // registration order.
+        let slot = &mut self.lookup[operand as usize];
+        slot.vertex = vec![RowId(u32::MAX); topo.len_vertices()];
+        slot.edge = vec![RowId(u32::MAX); topo.len_edges()];
+        slot.face = vec![RowId(u32::MAX); topo.len_faces()];
+        slot.shell = vec![RowId(u32::MAX); topo.len_shells()];
+        slot.solid = vec![RowId(u32::MAX); topo.len_solids()];
+        // Geometry-first pass: the per-shape bounds are computed off-row so
+        // the registration can emit rows in the reference's depth-first
+        // first-touch order (solid, shell, then each face with its wire's
+        // edges and their vertices in traversal order). Wire rows are not
+        // registered (the recorded divergence behind the nSource gap,
+        // §27.2); deleting them keeps the reference's relative row order,
+        // which the interference pair ordering and the vertex tables ride
+        // on.
+        let mut vertex_bounds = Vec::with_capacity(topo.len_vertices());
         for vi in 0..topo.len_vertices() {
             let p = body.point(VertexId(vi as u32))?;
-            let bounds = Bounds::around_point(p, self.tolerance.vertex + t);
-            let row = self.push_row(
-                RowKind::Vertex,
-                operand,
-                vi as u32,
-                bounds,
-                self.tolerance.vertex,
-            );
-            self.lookup[operand as usize].vertex.push(row);
+            // ocad binds no per-vertex tolerance yet; the table-level
+            // vertex tolerance stands in (recorded divergence, §27.2).
+            vertex_bounds.push(Bounds::around_point(p, self.tolerance.vertex + t));
         }
-        // Edges: curve extent box union the vertex boxes, then the
-        // preparation gap.
+        let mut edge_bounds = Vec::with_capacity(topo.len_edges());
         for ei in 0..topo.len_edges() {
             let id = EdgeId(ei as u32);
             let geo = body.edge(id)?;
@@ -626,89 +635,263 @@ impl SplitTable {
             bounds.set_gap(geo.tolerance);
             let v0 = topo.edge_start(id).ok_or(LedgerError::Missing)?;
             let v1 = topo.edge_end(id).ok_or(LedgerError::Missing)?;
-            let mut sub_rows = vec![self.lookup[operand as usize].vertex[v0.0 as usize]];
-            bounds.union(&self.rows[sub_rows[0].0 as usize].bounds);
+            bounds.union(&vertex_bounds[v0.0 as usize]);
             if v1 != v0 {
-                let vr = self.lookup[operand as usize].vertex[v1.0 as usize];
-                bounds.union(&self.rows[vr.0 as usize].bounds);
-                sub_rows.push(vr);
+                bounds.union(&vertex_bounds[v1.0 as usize]);
             }
             bounds.set_gap(bounds.gap + t);
-            let row = self.push_row(RowKind::Edge, operand, ei as u32, bounds, geo.tolerance);
-            let r = &mut self.rows[row.0 as usize];
-            r.curve = Some(geo.curve.clone());
-            r.sub_rows = sub_rows;
-            r.edge_range = Some(geo.range);
-            if geo.degenerated {
-                r.flag = Some(row);
-            }
-            self.lookup[operand as usize].edge.push(row);
+            edge_bounds.push(bounds);
         }
-        // Faces: flattened edge+vertex sub-rows; the bounds union the edge
-        // boxes (all ocad solid faces are wired, so the wired-face arm
-        // covers the slice; unwired faces are rejected at build time).
+        let mut face_bounds = Vec::with_capacity(topo.len_faces());
         for fi in 0..topo.len_faces() {
             let id = FaceId(fi as u32);
             let geo = body.face(id)?;
             let mut bounds = Bounds::void();
-            let mut flat: BTreeSet<u32> = BTreeSet::new();
+            let mut twice_used = false;
+            let mut seen_uses = std::collections::BTreeSet::new();
+            let mut v_lo = f64::INFINITY;
+            let mut v_hi = f64::NEG_INFINITY;
             for r in topo.iter_face_edge_uses(id) {
-                let erow = self.lookup[operand as usize].edge[r.edge.0 as usize];
-                flat.insert(erow.0);
-                bounds.union(&self.rows[erow.0 as usize].bounds);
-                for &vr in &self.rows[erow.0 as usize].sub_rows {
-                    flat.insert(vr.0);
+                bounds.union(&edge_bounds[r.edge.0 as usize]);
+                if !seen_uses.insert(r.edge) {
+                    twice_used = true;
                 }
+                let eg = body.edge(r.edge)?;
+                for t_end in [eg.range.0, eg.range.1] {
+                    if let Ok(p) = eg.curve.point(t_end)
+                        && let Ok((_, v)) = crate::domain::surface_to_uv(&geo.surface, p)
+                    {
+                        v_lo = v_lo.min(v);
+                        v_hi = v_hi.max(v);
+                    }
+                }
+            }
+            // The seam-split full-turn revolution wall carries the
+            // surface's own UV-window box (§27.2): its boundary edges
+            // (a meridian and two poles on a sphere) do not span the
+            // face, and the missing extent drops wall pairs at the scan.
+            if twice_used
+                && matches!(
+                    geo.surface,
+                    Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_)
+                )
+                && v_lo.is_finite()
+                && v_hi.is_finite()
+            {
+                let mut sampled = Bounds::void();
+                for k in 0..=8 {
+                    let v = v_lo + (v_hi - v_lo) * (k as f64) / 8.0;
+                    for j in 0..8 {
+                        let u = std::f64::consts::TAU * (j as f64) / 8.0;
+                        if let Ok(p) = crate::domain::uv_to_surface_point(&geo.surface, u, v) {
+                            sampled.add_point(p);
+                        }
+                    }
+                }
+                bounds = sampled;
             }
             bounds.set_gap(geo.tolerance + t);
-            let row = self.push_row(RowKind::Face, operand, fi as u32, bounds, geo.tolerance);
-            self.rows[row.0 as usize].sub_rows = flat.into_iter().map(RowId).collect();
-            let sub_rows = self.rows[row.0 as usize].sub_rows.clone();
-            for erow in sub_rows {
-                if self.rows[erow.0 as usize].flag.is_some() {
-                    self.rows[erow.0 as usize].flag = Some(row);
-                }
-            }
-            self.lookup[operand as usize].face.push(row);
+            face_bounds.push(bounds);
         }
-        // Shells: flattened face+edge sub-rows.
-        for si in 0..topo.len_shells() {
-            let id = ShellId(si as u32);
-            let tol = body.shell_tolerance(id)?;
-            let mut bounds = Bounds::void();
-            let mut flat: BTreeSet<u32> = BTreeSet::new();
-            for fu in topo.shell_faces(id).ok_or(LedgerError::Missing)? {
-                let frow = self.lookup[operand as usize].face[fu.face.0 as usize];
-                flat.insert(frow.0);
-                bounds.union(&self.rows[frow.0 as usize].bounds);
-                for &sr in &self.rows[frow.0 as usize].sub_rows {
-                    flat.insert(sr.0);
-                }
-            }
-            bounds.set_gap(tol + t);
-            let row = self.push_row(RowKind::Shell, operand, si as u32, bounds, tol);
-            self.rows[row.0 as usize].sub_rows = flat.into_iter().map(RowId).collect();
-            self.lookup[operand as usize].shell.push(row);
-        }
-        // Solids: flattened face+edge sub-rows (the shell level is skipped,
-        // mirroring the reference's solid flatten rule).
+        // The registration walk: one row per shape, vertices deduped
+        // across their edges (a closed edge registers its single vertex
+        // once).
+        let mut seen_v = vec![false; topo.len_vertices()];
+        let mut seen_e = vec![false; topo.len_edges()];
+        let mut seen_f = vec![false; topo.len_faces()];
+        let mut seen_s = vec![false; topo.len_shells()];
+        // One solid/shell subtree: the shell row, then each face with its
+        // wire's edges and their vertices in traversal order, then the
+        // flattening over the registered rows.
         for soi in 0..topo.len_solids() {
             let id = SolidId(soi as u32);
             let shell = topo.solid_shell(id).ok_or(LedgerError::Missing)?;
-            let mut bounds = Bounds::void();
-            let mut flat: BTreeSet<u32> = BTreeSet::new();
+            let mut extent = Bounds::void();
+            for fu in topo.shell_faces(shell).ok_or(LedgerError::Missing)? {
+                extent.union(&face_bounds[fu.face.0 as usize]);
+            }
+            let solid_row = self.push_row(RowKind::Solid, operand, soi as u32, extent, 0.0);
+            self.lookup[operand as usize].solid[soi] = solid_row;
+            if !seen_s[shell.0 as usize] {
+                seen_s[shell.0 as usize] = true;
+                self.register_shell(
+                    operand,
+                    body,
+                    shell,
+                    extent,
+                    &vertex_bounds,
+                    &edge_bounds,
+                    &face_bounds,
+                    &mut seen_v,
+                    &mut seen_e,
+                    &mut seen_f,
+                )?;
+            }
+            // The solid flattening over the registered rows (the shell
+            // index replacement of §27.2).
+            let mut solid_sub: Vec<RowId> = Vec::new();
             for fu in topo.shell_faces(shell).ok_or(LedgerError::Missing)? {
                 let frow = self.lookup[operand as usize].face[fu.face.0 as usize];
-                flat.insert(frow.0);
-                bounds.union(&self.rows[frow.0 as usize].bounds);
-                for &sr in &self.rows[frow.0 as usize].sub_rows {
-                    flat.insert(sr.0);
+                solid_sub.push(frow);
+                solid_sub.extend(self.rows[frow.0 as usize].sub_rows.iter().copied());
+            }
+            self.rows[solid_row.0 as usize].sub_rows = solid_sub;
+        }
+        // Shells outside any solid (sheet bodies).
+        for (si, seen) in seen_s.iter_mut().enumerate() {
+            if *seen {
+                continue;
+            }
+            *seen = true;
+            let id = ShellId(si as u32);
+            let mut extent = Bounds::void();
+            for fu in topo.shell_faces(id).ok_or(LedgerError::Missing)? {
+                extent.union(&face_bounds[fu.face.0 as usize]);
+            }
+            self.register_shell(
+                operand,
+                body,
+                id,
+                extent,
+                &vertex_bounds,
+                &edge_bounds,
+                &face_bounds,
+                &mut seen_v,
+                &mut seen_e,
+                &mut seen_f,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Registers one shell's subtree: the shell row, then each face with
+    /// its wire's edges and their vertices in traversal order (the
+    /// reference's depth-first first-touch rows), then the shell's
+    /// flattening.
+    #[allow(clippy::too_many_arguments)]
+    fn register_shell(
+        &mut self,
+        operand: u8,
+        body: &Body,
+        shell: ShellId,
+        extent: Bounds,
+        vertex_bounds: &[Bounds],
+        edge_bounds: &[Bounds],
+        face_bounds: &[Bounds],
+        seen_v: &mut [bool],
+        seen_e: &mut [bool],
+        seen_f: &mut [bool],
+    ) -> Result<(), LedgerError> {
+        let topo = body.topo();
+        let tol = body.shell_tolerance(shell)?;
+        let shell_row = self.push_row(RowKind::Shell, operand, shell.0, extent, tol);
+        self.lookup[operand as usize].shell[shell.0 as usize] = shell_row;
+        for fu in topo.shell_faces(shell).ok_or(LedgerError::Missing)? {
+            let fi = fu.face.0 as usize;
+            if seen_f[fi] {
+                continue;
+            }
+            seen_f[fi] = true;
+            let geo = body.face(FaceId(fi as u32))?;
+            let face_row = self.push_row(
+                RowKind::Face,
+                operand,
+                fi as u32,
+                face_bounds[fi],
+                geo.tolerance,
+            );
+            self.lookup[operand as usize].face[fi] = face_row;
+            // The wire walk: each use's edge, then the edge's vertices.
+            // The uses visit in ascending edge ordinal — the reference's
+            // per-face new-edge registration order (its primitive wires
+            // list their edges canonically; the stored loop here is a
+            // connected traversal whose listing may rotate the cycle, so
+            // the walk order comes from the ordinals instead). The face's
+            // flattening dedupes the shared sub-shapes into the
+            // deterministic row-id order (the bucketed map of §27.2).
+            let mut flat: std::collections::BTreeSet<RowId> = std::collections::BTreeSet::new();
+            let loops = topo
+                .face_loops(FaceId(fi as u32))
+                .ok_or(LedgerError::Missing)?;
+            let mut ordered_uses: Vec<&ocad_topo::EdgeUse> =
+                loops.iter().flat_map(|uses| uses.uses.iter()).collect();
+            ordered_uses.sort_by_key(|use_| use_.edge.0);
+            for use_ in ordered_uses {
+                let ei = use_.edge.0 as usize;
+                let erow = if seen_e[ei] {
+                    self.lookup[operand as usize].edge[ei]
+                } else {
+                    seen_e[ei] = true;
+                    let geo_e = body.edge(use_.edge)?;
+                    let erow = self.push_row(
+                        RowKind::Edge,
+                        operand,
+                        ei as u32,
+                        edge_bounds[ei],
+                        geo_e.tolerance,
+                    );
+                    self.lookup[operand as usize].edge[ei] = erow;
+                    self.rows[erow.0 as usize].curve = Some(geo_e.curve.clone());
+                    self.rows[erow.0 as usize].edge_range = Some(geo_e.range);
+                    if geo_e.degenerated {
+                        self.rows[erow.0 as usize].flag = Some(erow);
+                    }
+                    let v0 = topo.edge_start(use_.edge).ok_or(LedgerError::Missing)?;
+                    let v1 = topo.edge_end(use_.edge).ok_or(LedgerError::Missing)?;
+                    // The children register in the reference's add
+                    // order: the far (parameter-max) endpoint first,
+                    // the near endpoint second. A closed edge
+                    // registers its single vertex once.
+                    let mut rows: Vec<RowId> = Vec::with_capacity(2);
+                    for vi in [v1, v0] {
+                        let vrow = if seen_v[vi.0 as usize] {
+                            self.lookup[operand as usize].vertex[vi.0 as usize]
+                        } else {
+                            seen_v[vi.0 as usize] = true;
+                            let vrow = self.push_row(
+                                RowKind::Vertex,
+                                operand,
+                                vi.0,
+                                vertex_bounds[vi.0 as usize],
+                                self.tolerance.vertex,
+                            );
+                            self.lookup[operand as usize].vertex[vi.0 as usize] = vrow;
+                            vrow
+                        };
+                        rows.push(vrow);
+                    }
+                    let mut edge_sub = vec![rows[1]];
+                    if v1 != v0 {
+                        edge_sub.push(rows[0]);
+                    }
+                    self.rows[erow.0 as usize].sub_rows = edge_sub;
+                    erow
+                };
+                flat.insert(erow);
+                flat.extend(self.rows[erow.0 as usize].sub_rows.iter().copied());
+            }
+            let sub_rows: Vec<RowId> = flat.into_iter().collect();
+            // The degenerate-edge marker rides the face row (the
+            // reference's prepareFaces rule); it lands after the face's
+            // edges exist.
+            for erow in sub_rows.iter() {
+                if self.rows[erow.0 as usize].kind == RowKind::Edge
+                    && self.rows[erow.0 as usize].flag.is_some()
+                {
+                    self.rows[erow.0 as usize].flag = Some(face_row);
                 }
             }
-            let row = self.push_row(RowKind::Solid, operand, soi as u32, bounds, 0.0);
-            self.rows[row.0 as usize].sub_rows = flat.into_iter().map(RowId).collect();
-            self.lookup[operand as usize].solid.push(row);
+            self.rows[face_row.0 as usize].sub_rows = sub_rows;
         }
+        // The shell flattening over the registered rows: the face rows
+        // plus each face's edge+vertex subs.
+        let mut shell_sub: Vec<RowId> = Vec::new();
+        for fu in topo.shell_faces(shell).ok_or(LedgerError::Missing)? {
+            let frow = self.lookup[operand as usize].face[fu.face.0 as usize];
+            shell_sub.push(frow);
+            shell_sub.extend(self.rows[frow.0 as usize].sub_rows.iter().copied());
+        }
+        self.rows[shell_row.0 as usize].sub_rows = shell_sub;
         Ok(())
     }
 

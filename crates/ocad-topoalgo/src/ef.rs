@@ -124,13 +124,6 @@ fn line_plane(
     let d2 = at(range.1);
     if direc.abs() < TOLANG {
         let s_ok = dis.abs() <= tol && sight(line, range, plane, domain);
-        eprintln!(
-            "[LP] dir0 dis={} mid=({},{}) sight={}",
-            dis,
-            (line.point(0.5 * (range.0 + range.1)) - plane.origin()).dot(&plane.u_dir()),
-            (line.point(0.5 * (range.0 + range.1)) - plane.origin()).dot(&plane.v_dir()),
-            s_ok
-        );
         if s_ok {
             return vec![EfPart::Ride { window: range }];
         }
@@ -221,7 +214,11 @@ impl Quadric {
 
 /// Line vs a quadric wall: riding when the whole window sits on the
 /// surface (the carrier line's every point within the band), otherwise
-/// the transversal roots inside the window and domain.
+/// the exact roots of the distance function inside the window and
+/// domain. The line's squared distance to a cylinder, cone, or sphere
+/// wall is a quadratic in the line parameter, so the roots (a tangency
+/// being its double root) come out exactly — the reference bean pass's
+/// own coefficient analysis on these carriers.
 fn line_quadric(
     line: &Line3,
     range: (f64, f64),
@@ -236,64 +233,78 @@ fn line_quadric(
     if whole_on {
         return vec![EfPart::Ride { window: range }];
     }
-    // Sample-and-bisect on the signed distance: the reference's bean pass
-    // is numerical on these carriers too; recorded in §27. Samples that
-    // land on the surface count as roots (one per maximal run).
-    let steps = 64;
-    let mut out = Vec::new();
-    let mut prev_t = range.0;
-    let mut prev_v = quadric.value(&line.point(prev_t));
-    let mut in_band = false;
-    for i in 1..=steps {
-        let t = range.0 + (range.1 - range.0) * (i as f64) / steps as f64;
-        let v = quadric.value(&line.point(t));
-        if prev_v.abs() <= tol && !in_band {
-            in_band = true;
-            prev_t = capture_root(&mut out, line, prev_t, quadric, domain, d, tol);
-        } else if prev_v * v < 0.0 {
-            in_band = false;
-            let (mut lo, mut hi) = (prev_t, t);
-            for _ in 0..60 {
-                let mid = 0.5 * (lo + hi);
-                if quadric.value(&line.point(lo)) * quadric.value(&line.point(mid)) <= 0.0 {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            let tc = 0.5 * (lo + hi);
-            let p = line.point(tc);
-            if let Some((u, v2)) = quadric.uv(&p) {
-                if domain(u, v2) {
-                    let slope = (d.dot(&surface_gradient(quadric, &p))).abs();
-                    out.push(EfPart::Point {
-                        t: tc,
-                        window: crossing_window(tc, slope, tol),
-                    });
-                }
-            }
-        } else {
-            in_band = false;
+    // The quadratic distance coefficients per carrier: f(t) = A t² + B t + C.
+    let (a, b, c) = match quadric {
+        Quadric::Cylinder(cy) => {
+            let axis = cy.axis();
+            let w = line.origin() - cy.origin();
+            let wp = w - axis * w.dot(&axis);
+            let dp = d - axis * d.dot(&axis);
+            (
+                dp.dot(&dp),
+                2.0 * wp.dot(&dp),
+                wp.dot(&wp) - cy.radius() * cy.radius(),
+            )
         }
-        prev_v = v;
-    }
-    out
-}
-
-/// Emits one crossing at an on-surface sample (the bisection collapses to
-/// the sample) and answers the captured parameter.
-fn capture_root(
-    out: &mut Vec<EfPart>,
-    line: &Line3,
-    t: f64,
-    quadric: &Quadric,
-    domain: &Domain,
-    d: Vector3<f64>,
-    tol: f64,
-) -> f64 {
-    let p = line.point(t);
-    if let Some((u, v2)) = quadric.uv(&p) {
-        if domain(u, v2) {
+        Quadric::Cone(k) => {
+            let axis = k.axis();
+            let tan = k.semi_angle().tan();
+            let w = line.origin() - k.apex();
+            let wp = w - axis * w.dot(&axis);
+            let dp = d - axis * d.dot(&axis);
+            let z0 = w.dot(&axis);
+            let z1 = d.dot(&axis);
+            (
+                dp.dot(&dp) - tan * tan * z1 * z1,
+                2.0 * (wp.dot(&dp) - tan * tan * z0 * z1),
+                wp.dot(&wp) - tan * tan * z0 * z0,
+            )
+        }
+        Quadric::Sphere(s) => {
+            let w = line.origin() - s.center();
+            (
+                d.dot(&d),
+                2.0 * w.dot(&d),
+                w.dot(&w) - s.radius() * s.radius(),
+            )
+        }
+    };
+    // The roots in the window; a near-zero discriminant is the tangency
+    // (one double root), a degenerate leading coefficient degrades to
+    // the linear root.
+    let scale = a.abs().max(b.abs()).max(c.abs()).max(1.0);
+    let disc = b * b - 4.0 * a * c;
+    // The tangency band: the tolerance-derived width, plus the double
+    // precision noise of the discriminant itself (the coefficients carry
+    // rounding from the same world distances, so a true tangency's disc
+    // sits at a few ulps of b², far below any tolerance scale — the
+    // reference's own exact root work on these carriers).
+    let band = (8.0 * f64::EPSILON * b.abs() * b.abs())
+        .max(8.0 * f64::EPSILON * (4.0 * a * c).abs())
+        .max(4.0 * a.abs() * 2.0 * tol * (2.0 * tol + tol));
+    let roots: Vec<f64> = if a.abs() <= 1.0e-14 * scale {
+        if b.abs() <= 1.0e-14 * scale {
+            Vec::new()
+        } else {
+            vec![-c / b]
+        }
+    } else if disc < -band {
+        Vec::new()
+    } else if disc <= band {
+        vec![-b / (2.0 * a)]
+    } else {
+        let sq = disc.sqrt();
+        vec![(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)]
+    };
+    let mut out = Vec::new();
+    for t in roots {
+        if t < range.0 - 1.0e-12 || t > range.1 + 1.0e-12 {
+            continue;
+        }
+        let p = line.point(t);
+        if let Some((u, v)) = quadric.uv(&p)
+            && domain(u, v)
+        {
             let slope = (d.dot(&surface_gradient(quadric, &p))).abs();
             out.push(EfPart::Point {
                 t,
@@ -301,7 +312,7 @@ fn capture_root(
             });
         }
     }
-    t
+    out
 }
 
 /// The surface gradient at a point (for the crossing window's slope).

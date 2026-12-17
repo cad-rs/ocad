@@ -143,7 +143,11 @@ pub fn box_solid(origin: [f64; 3], w: f64, d: f64, h: f64) -> Result<Body, Build
     let g = b.add_vertex(at(w, d, h));
     let hh = b.add_vertex(at(w, d, 0.0));
     // Edges #0..#11: each runs along its free axis in the positive
-    // direction.
+    // direction (the reference's own line construction). The per-face
+    // loop orders below are the reference's wire orders, which pin the
+    // depth-first registration order; the registration walk sorts each
+    // face's uses by edge ordinal (the reference's per-face new-edge
+    // registration order), so the two orderings agree on the rows.
     let e0 = line_edge(&mut b, at(0.0, 0.0, 0.0), at(0.0, 0.0, h), bb, a)?;
     let e1 = line_edge(&mut b, at(0.0, 0.0, h), at(0.0, d, h), a, c)?;
     let e2 = line_edge(&mut b, at(0.0, d, 0.0), at(0.0, d, h), dd, c)?;

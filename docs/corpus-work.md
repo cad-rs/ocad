@@ -768,3 +768,35 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
   `cargo xtask ci` 全绿; clippy / rustfmt 改动文件通过。
 - 剩余: 无 SSI 语料失败; 不追清单维持 (镜像 2 案, bug29994 样条过冲,
   4 个 command skip, 跨网格 data-blocked 案)。
+
+### 2026-12-17 PF 分阶段 (Ef 站全案点亮: DFS 登记/解析墙域/精确二次求根)
+
+- 命令: `cargo test -p ocad-topoalgo --test pf_staged -- --nocapture`
+  (77 案; 门禁 = Init/Prepare/Vv/Ve/Ee/Vf + Ef 全解析案; 样条案几何盲
+  站); `cargo xtask ci`; draw geometry/intss/bool 三扫描。
+- 结果: **77/77 全对齐, 0 blocked, 0 DIFF**——Ef 站 (边-面) 全解析案
+  点亮, 分阶段门禁正式扩到 Ef; 参考相位序的下一站 = 重复求交/
+  ForceEe/ForceEf/FF (容差事件线)。
+- 根因族 (逐对探针定位, 参考 IntTools_EdgeFace/BeanFaceIntersector/
+  BRepPrim_GWedge 回源核验):
+  1. **登记序**: ledger 重写为 DFS 首触序 (参考 BOPDS_DS::Init 形态),
+     面线环 walk 按边序号升序访问 (参考每面新边登记序 = prim 边序号),
+     子顶点参数大端先——配对处理序与参考一致, 顶点表序 P006 家族对齐;
+     lookup 槽位改按 source 序数。
+  2. **墙面盒**: 缝分环整周期回转墙取 UV 带采样盒 (§27.2 既有规格)——
+     球墙边界边 (经线+两极点) 不张成面, 边盒并集把柱缝排除在扫描外。
+  3. **墙域**: 锥/球等 u 素线臂 + 经线圆弧臂 (经度取区间中点, 极点端点
+     经度是 atan2 噪声) + 缝分环墙精确矩形域 [0,2π)×[v_lo,v_hi] (参考
+     2D pcurve 域); IsProjectable 语义回源确认 IN-or-ON (边界点可投影)。
+  4. **精确二次求根**: 线×柱/锥/球距离²是二次多项式, 精确求根 (切触=
+     重根) 替换 64 步符号采样; 切触判别带加 ulp 项 (真切触的判别式在
+     系数浮点噪声处, 行容差 2e-9 的容差带 9.6e-17 装不下噪声 1.1e-16)。
+  5. **面册收集**: phase_ef 按 pair 的实际 Face 行取 (pairscan 归一化
+     按行号, DFS 下面行可先于边行; 原 `&(_, f)` 漏建面册 → 接触静默丢)。
+- 回归: ocad-topoalgo 42 lib + 冒烟/孪生全绿; ocad-build 22; ocad-step
+  97 (体素往返修复); workspace ci 全绿; geometry 232/0/0; intss
+  91/29/91 失败集一致; bool 12/12; clippy/rustfmt 改动文件通过。
+- 挂账: face books 时序 KNOWN 打印 (参考 prepare 建册即更新, 我们惰性,
+  17 条); 顶点容差表级; wire 行不登记 (nSource 差异已录)。
+- 下一步: repeat_intersection + force_ee/force_ef (容差事件线),
+  phase_ff; ComputeToleranceOfCB。

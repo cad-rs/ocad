@@ -689,15 +689,15 @@ pub fn edge_uv_distance(
             };
             Ok(((dang * s.radius()).powi(2) + dv * dv).sqrt())
         }
-        (Surface::Cone(s), Curve3::Line(line)) => {
-            let dir_world = line.derivative();
-            let along = dir_world.dot(&s.axis()).abs();
-            if (along - dir_world.norm()).abs() > t.angular {
+        (Surface::Cone(s), Curve3::Line(_)) => {
+            // Iso-u ruling piece: on a cone the wall ruling is the slant
+            // generator, so the gate is the endpoints' shared longitude
+            // (the uv image is the vertical segment), not an
+            // axis-parallel direction.
+            let ((ue, v0), (ue1, v1)) = edge_uv_endpoints(surface, curve, range)?;
+            if angle_diff(ue, ue1).abs() > t.angular {
                 return Err(DomainError::Unsupported);
             }
-            // Iso-u ruling; the angular metric scales with the wall
-            // radius at the query's height.
-            let ((ue, v0), (_, v1)) = edge_uv_endpoints(surface, curve, range)?;
             let (lo, hi) = if v0 <= v1 { (v0, v1) } else { (v1, v0) };
             let dv = (v.clamp(lo, hi) - v).abs();
             let radius = v.abs() * s.semi_angle().tan();
@@ -705,6 +705,22 @@ pub fn edge_uv_distance(
             Ok((du * du + dv * dv).sqrt())
         }
         (Surface::Cone(s), Curve3::Circle(c)) => {
+            let tau = std::f64::consts::TAU;
+            if c.normal().dot(&s.axis()).abs() <= t.angular {
+                // Meridian arc (the seam family): its uv image is the
+                // vertical segment at the arc's longitude, read at the
+                // range midpoint — the arc's own endpoints may be poles
+                // whose raw longitude is atan2 noise.
+                let t_mid = 0.5 * (range.0 + range.1);
+                let (ue, _) = surface_to_uv(surface, c.point(t_mid))?;
+                let (_, v0) = surface_to_uv(surface, c.point(range.0))?;
+                let (_, v1) = surface_to_uv(surface, c.point(range.1))?;
+                let (lo, hi) = if v0 <= v1 { (v0, v1) } else { (v1, v0) };
+                let dv = (v.clamp(lo, hi) - v).abs();
+                let radius = v.abs() * s.semi_angle().tan();
+                let du = angle_diff(u, ue).abs() * radius.max(t.linear);
+                return Ok((du * du + dv * dv).sqrt());
+            }
             // Iso-v latitude rim: horizontal uv segment; the wall metric
             // scale is the rim's own radius.
             if (c.normal().dot(&s.axis()).abs() - 1.0).abs() > t.angular {
@@ -714,8 +730,7 @@ pub fn edge_uv_distance(
             let dv = v - vc;
             let scale = vc.abs() * s.semi_angle().tan();
             let (start_u, sweep) = arc_extent(s.axis(), c, range);
-            let rel = (u - start_u).rem_euclid(std::f64::consts::TAU);
-            let tau = std::f64::consts::TAU;
+            let rel = (u - start_u).rem_euclid(tau);
             let dang = if sweep >= 0.0 {
                 if rel <= sweep {
                     0.0
@@ -732,15 +747,13 @@ pub fn edge_uv_distance(
             };
             Ok(((dang * scale.max(t.linear)).powi(2) + dv * dv).sqrt())
         }
-        (Surface::Sphere(s), Curve3::Line(line)) => {
-            let dir_world = line.derivative();
-            let along = dir_world.dot(&s.z_dir()).abs();
-            if (along - dir_world.norm()).abs() > t.angular {
+        (Surface::Sphere(s), Curve3::Line(_)) => {
+            // Iso-u meridian (including the pole placeholders): the gate
+            // is the endpoints' shared longitude.
+            let ((ue, v0), (ue1, v1)) = edge_uv_endpoints(surface, curve, range)?;
+            if angle_diff(ue, ue1).abs() > t.angular {
                 return Err(DomainError::Unsupported);
             }
-            // Iso-u meridian; the angular metric scales with the
-            // parallel's radius at the query's latitude.
-            let ((ue, v0), (_, v1)) = edge_uv_endpoints(surface, curve, range)?;
             let (lo, hi) = if v0 <= v1 { (v0, v1) } else { (v1, v0) };
             let dv = (v.clamp(lo, hi) - v).abs();
             let parallel = s.radius() * v.cos();
@@ -748,6 +761,21 @@ pub fn edge_uv_distance(
             Ok((du * du + dv * dv).sqrt())
         }
         (Surface::Sphere(s), Curve3::Circle(c)) => {
+            let tau = std::f64::consts::TAU;
+            if c.normal().dot(&s.z_dir()).abs() <= t.angular {
+                // Meridian arc (the seam family): vertical uv segment at
+                // the arc's longitude, read at the range midpoint (the
+                // pole endpoints carry atan2 noise).
+                let t_mid = 0.5 * (range.0 + range.1);
+                let (ue, _) = surface_to_uv(surface, c.point(t_mid))?;
+                let (_, v0) = surface_to_uv(surface, c.point(range.0))?;
+                let (_, v1) = surface_to_uv(surface, c.point(range.1))?;
+                let (lo, hi) = if v0 <= v1 { (v0, v1) } else { (v1, v0) };
+                let dv = (v.clamp(lo, hi) - v).abs();
+                let parallel = (s.radius() * v.cos()).abs();
+                let du = angle_diff(u, ue).abs() * parallel.max(t.linear);
+                return Ok((du * du + dv * dv).sqrt());
+            }
             // Latitude rim: horizontal uv segment at the rim's latitude.
             if (c.normal().dot(&s.z_dir()).abs() - 1.0).abs() > t.angular {
                 return Err(DomainError::Unsupported);
@@ -756,8 +784,7 @@ pub fn edge_uv_distance(
             let dv = v - vc;
             let scale = (s.radius() * vc.cos()).abs();
             let (start_u, sweep) = arc_extent(s.z_dir(), c, range);
-            let rel = (u - start_u).rem_euclid(std::f64::consts::TAU);
-            let tau = std::f64::consts::TAU;
+            let rel = (u - start_u).rem_euclid(tau);
             let dang = if sweep >= 0.0 {
                 if rel <= sweep {
                     0.0
@@ -862,6 +889,42 @@ fn point_arc_distance(
 }
 
 /// Classifies `(u, v)` against one face's loops (even-odd).
+/// The exact v window of a seam-split full-turn revolution wall (the
+/// reference's rectangle domain): `Some((v_lo, v_hi))` when the face's
+/// carrier is an analytic revolution wall and some edge is used twice in
+/// its loops (the seam ring), `None` otherwise. The window comes from the
+/// loop edges' own uv endpoints (rim centers and seam endpoints), exact
+/// by construction.
+fn wall_v_window(body: &Body, face: FaceId, surface: &Surface) -> Option<(f64, f64)> {
+    if !matches!(
+        surface,
+        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_)
+    ) {
+        return None;
+    }
+    let topo = body.topo();
+    let loops = topo.face_loops(face)?;
+    let mut twice = false;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut v_lo = f64::INFINITY;
+    let mut v_hi = f64::NEG_INFINITY;
+    for uses in loops {
+        for use_ in &uses.uses {
+            if !seen.insert(use_.edge) {
+                twice = true;
+            }
+            let geo = body.edge(use_.edge).ok()?;
+            for t_end in [geo.range.0, geo.range.1] {
+                let p = geo.curve.point(t_end).ok()?;
+                let (_, v) = surface_to_uv(surface, p).ok()?;
+                v_lo = v_lo.min(v);
+                v_hi = v_hi.max(v);
+            }
+        }
+    }
+    if twice { Some((v_lo, v_hi)) } else { None }
+}
+
 pub fn point_in_domain(
     body: &Body,
     face: FaceId,
@@ -872,6 +935,41 @@ pub fn point_in_domain(
     let geometry = body.face(face).map_err(|_| DomainError::Missing)?;
     let mut crossings = 0usize;
     let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
+    // The analytic revolution wall whose ring traverses an edge twice (a
+    // seam-split full turn): its uv domain is the exact rectangle [0,
+    // 2π) × [v_lo, v_hi] — the reference's own 2D pcurve domain — so the
+    // membership is the v-range test, with the boundary proximity from
+    // the analytic wall arms. The per-edge ray parity has nothing to
+    // count here (a sphere wall's ring is two meridians and two poles),
+    // and the sampled chain winding is noise at the poles (the raw
+    // longitude there is atan2 garbage).
+    if let Some((v_lo, v_hi)) = wall_v_window(body, face, &geometry.surface) {
+        let (v0, v1) = if v_lo <= v_hi {
+            (v_lo, v_hi)
+        } else {
+            (v_hi, v_lo)
+        };
+        if v >= v0 - t.linear && v <= v1 + t.linear {
+            for uses in loops.iter() {
+                for use_ in &uses.uses {
+                    let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+                    let dist = edge_uv_distance(
+                        &geometry.surface,
+                        &edge_geometry.curve,
+                        edge_geometry.range,
+                        u,
+                        v,
+                        t,
+                    )?;
+                    if dist <= t.linear {
+                        return Ok(DomainSide::OnBoundary);
+                    }
+                }
+            }
+            return Ok(DomainSide::Inside);
+        }
+        return Ok(DomainSide::Outside);
+    }
     // The swept faces: membership runs on the whole loop's uv chain — a
     // periodic u axis splits a face's ring into per-edge copies of the
     // same seam curve (both meridians of a full-turn revolution sample
@@ -938,6 +1036,12 @@ impl SweptFaceDomain {
     fn carries(surface: &Surface, body: &Body, face: FaceId) -> bool {
         match surface {
             Surface::Extrusion(_) | Surface::Revolution(_) => true,
+            // The sphere wall's ring is two meridian halves and two poles:
+            // no latitude rims exist to enclose the uv region, so the
+            // per-edge ray parity has nothing to count and the chain
+            // machinery (the reference classifier's shape) owns the
+            // membership.
+            Surface::Sphere(_) => true,
             Surface::Plane(_) => body.topo().face_loops(face).is_some_and(|loops| {
                 loops.iter().any(|uses| {
                     uses.uses.iter().any(|use_| {
@@ -963,7 +1067,7 @@ impl SweptFaceDomain {
         // (the rim-circle wall — the uv chain must unwrap whole periods
         // across the seam or the winding collapses).
         let period = match &surface {
-            Surface::Revolution(_) => Some(std::f64::consts::TAU),
+            Surface::Revolution(_) | Surface::Sphere(_) => Some(std::f64::consts::TAU),
             Surface::Extrusion(s) => match &s.basis {
                 Curve3::Circle(_) => Some(std::f64::consts::TAU),
                 _ => None,
@@ -982,10 +1086,12 @@ impl SweptFaceDomain {
             // chain closes around the face's real uv window.
             let mut chain: Vec<(f64, f64, bool)> = Vec::new();
             let mut polyline: Vec<Point3<f64>> = Vec::new();
+            let mut walked: Vec<ocad_topo::EdgeId> = Vec::new();
             for use_ in &uses.uses {
                 let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
                 let forward = use_.sense.is_forward();
                 let mut use_chain: Vec<(f64, f64, bool)> = Vec::new();
+
                 const SAMPLES: usize = 32;
                 for k in 0..=SAMPLES {
                     let step = k as f64 / SAMPLES as f64;
@@ -1003,25 +1109,67 @@ impl SweptFaceDomain {
                             let axial = d.dot(&s.dir);
                             (d - s.dir * axial).norm() <= 1.0e-9 * s.v_domain().1.abs().max(1.0)
                         }
+                        Surface::Sphere(s) => {
+                            let d = sp - s.center();
+                            let axial = d.dot(&s.z_dir());
+                            (d - s.z_dir() * axial).norm() <= 1.0e-9 * s.radius()
+                        }
                         _ => false,
                     };
                     use_chain.push((pu, pv, pole));
                 }
+                // Within-use branch: unfold the raw samples
+                // sample-to-sample onto one whole-period branch (a
+                // near-axis longitude is atan2 noise that flaps between
+                // 0 and the period; the nearest-branch walk pins the use
+                // to one side). Pole samples carry the running branch.
+                let mut branched: Vec<(f64, f64, bool)> = Vec::with_capacity(use_chain.len());
+                let mut cur: Option<f64> = None;
+                for &(mut pu, pv, pole) in &use_chain {
+                    if pole {
+                        branched.push((cur.unwrap_or(pu), pv, true));
+                        continue;
+                    }
+                    if let (Some(last), Some(p)) = (cur, period) {
+                        while pu - last > std::f64::consts::PI {
+                            pu -= p;
+                        }
+                        while last - pu > std::f64::consts::PI {
+                            pu += p;
+                        }
+                    }
+                    cur = Some(pu);
+                    branched.push((pu, pv, false));
+                }
                 // Whole-period shift of the whole use so its first
                 // evaluable sample continues the chain (nearest branch to
                 // the previous use's end; a chain start takes the raw
-                // branch).
-                if let (Some(p), Some(last)) = (period, chain.last()) {
-                    if let Some((first_pu, _, _)) = use_chain.first() {
-                        let turns = ((last.0 - first_pu) / p).round();
-                        let shift = turns * p;
-                        if shift.abs() > 1.0e-9 {
-                            for sample in use_chain.iter_mut() {
-                                sample.0 += shift;
-                            }
+                // branch). A seam-split ring's second use anchors at a
+                // pole (the pole's own longitude is undefined), where the
+                // nearest-branch rule has nothing to lean on: it takes the
+                // next branch eastward so the two meridian copies close
+                // the uv window around the whole period (the reference's
+                // two seam pcurves at u and u+2π).
+                let pole_anchored = chain.last().is_some_and(|&(_, _, pole)| pole);
+                let first_pu = branched
+                    .iter()
+                    .find(|s| !s.2)
+                    .map(|s| s.0)
+                    .or_else(|| branched.first().map(|s| s.0));
+                if let (Some(p), Some(last), Some(first_pu)) = (period, chain.last(), first_pu) {
+                    let mut turns = ((last.0 - first_pu) / p).round();
+                    if pole_anchored && walked.contains(&use_.edge) {
+                        turns += 1.0;
+                    }
+                    let shift = turns * p;
+                    if shift.abs() > 1.0e-9 {
+                        for sample in branched.iter_mut() {
+                            sample.0 += shift;
                         }
                     }
                 }
+                walked.push(use_.edge);
+                use_chain = branched;
                 chain.extend(use_chain);
             }
             chains.push(chain);
@@ -1062,36 +1210,11 @@ impl SweptFaceDomain {
         // only wants the chain's turn around the point.
         let mut crossings = 0usize;
         for chain in &self.chains {
-            let mut unwrapped: Vec<(f64, f64)> = Vec::with_capacity(chain.len());
-            let mut fresh = true;
-            for &(mut pu, pv, pole) in chain {
-                if pole {
-                    // A pole's own u is undefined (the basis touches the
-                    // axis): the raw image, and the next sample starts a
-                    // fresh branch.
-                    fresh = true;
-                    unwrapped.push((pu, pv));
-                    continue;
-                }
-                if fresh {
-                    // The first sample after a break anchors its branch;
-                    // unwrapping resumes from here.
-                    fresh = false;
-                    unwrapped.push((pu, pv));
-                    continue;
-                }
-                if let Some(p) = self.period {
-                    if let Some(last) = unwrapped.last() {
-                        while pu - last.0 > std::f64::consts::PI {
-                            pu -= p;
-                        }
-                        while last.0 - pu > std::f64::consts::PI {
-                            pu += p;
-                        }
-                    }
-                }
-                unwrapped.push((pu, pv));
-            }
+            // The chains carry their final whole-period branches (built
+            // in [`Self::new`]: within-use unfold plus the per-use
+            // shift); re-unwrapping here would fold an intended +period
+            // branch back onto its neighbor, so the stored values stand.
+            let unwrapped: Vec<(f64, f64)> = chain.iter().map(|s| (s.0, s.1)).collect();
             if unwrapped.is_empty() {
                 continue;
             }
@@ -1271,20 +1394,32 @@ pub fn count_ray_crossing(
         }
         Surface::Cone(_) | Surface::Sphere(_) => {
             // Revolution walls share the cylinder wall's uv topology:
-            // latitude rims (horizontal uv segments) and rulings
-            // (iso-u verticals).
+            // latitude rims (horizontal uv segments), meridian arcs and
+            // rulings (iso-u verticals).
+            let axis = match surface {
+                Surface::Cone(cs) => cs.axis(),
+                Surface::Sphere(ss) => ss.z_dir(),
+                _ => return Err(DomainError::Unsupported),
+            };
             if let Curve3::Circle(c) = curve {
+                if c.normal().dot(&axis).abs() <= t.angular {
+                    // Meridian arc: a vertical uv segment crosses a
+                    // vertical ray only through grazing. The arc's
+                    // longitude reads at the range midpoint (the pole
+                    // endpoints carry atan2 noise).
+                    let t_mid = 0.5 * (range.0 + range.1);
+                    let (ue, _) = surface_to_uv(surface, c.point(t_mid))?;
+                    if angle_diff(u, ue).abs() <= t.angular {
+                        return Err(DomainError::Unsupported);
+                    }
+                    return Ok(0);
+                }
                 let (_, vc) = surface_to_uv(surface, c.center())?;
                 let du_a = angle_diff(u, a.0).abs();
                 let du_b = angle_diff(u, b.0).abs();
                 if du_a <= t.angular || du_b <= t.angular {
                     return Ok(0); // grazing an endpoint
                 }
-                let axis = match surface {
-                    Surface::Cone(cs) => cs.axis(),
-                    Surface::Sphere(ss) => ss.z_dir(),
-                    _ => return Err(DomainError::Unsupported),
-                };
                 let (start_u, sweep) = arc_extent(axis, c, range);
                 let rel = (u - start_u).rem_euclid(std::f64::consts::TAU);
                 let inside_span = if sweep >= 0.0 {

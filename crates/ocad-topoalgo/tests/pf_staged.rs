@@ -1634,12 +1634,14 @@ const COVERED: &[Phase] = &[
     Phase::Vf,
 ];
 
-/// The edge/face station's carrier whitelist: whitelisted cases compare
-/// through the Ef stage; the rest stop at the six landed stations. The
-/// wall-carrier cases (revolution walls and the residual ride-window
-/// rules) join as their rules close, one case per landing (§27.9
-/// whitelist grows per slice).
-const EF_WHITELIST: &[&str] = &["P002", "P003", "P004", "P005"];
+/// The edge/face station compares every analytic case; the spline
+/// patterns stay geometry-blind until their tolerance-sensitive phases
+/// land (§27.9).
+const EF_WHITELIST: &[&str] = &[
+    "P002", "P003", "P004", "P005", "P006", "P007", "P008", "P009", "P010", "P011", "P012", "P013",
+    "P014", "P016", "P017", "P018", "P019", "P020", "P021", "P023", "P024", "P025", "P026", "P028",
+    "P029", "P036", "P037", "P038", "P081",
+];
 
 /// The whitelist cases' gate: the landed stations plus the Ef stage.
 const EF_COVERED: &[Phase] = &[
@@ -1656,31 +1658,19 @@ const EF_COVERED: &[Phase] = &[
 /// counts-blind pcurve stub. The spline-pattern cases compare here only.
 const GEOMETRY_BLIND: &[Phase] = &[Phase::Init, Phase::Prepare];
 
-/// (v, e, f) sub-shape counts per operand kind: the row addressing of
-/// the operand's ledger block (vertices, edges, faces, shell, solid).
-fn shape_counts(kind: Kind) -> (usize, usize, usize) {
-    match kind {
-        Kind::Box | Kind::Prism => (8, 12, 6),
-        Kind::Cylinder | Kind::Cone => (2, 3, 3),
-        Kind::Sphere => (2, 3, 1),
+/// One entity's ledger row from (operand, ordinal) through the table's
+/// own registration (the depth-first first-touch layout); the generated
+/// table's (op, ord) pairs are layout-independent.
+fn entity_row(
+    table: &ocad_topoalgo::SplitTable,
+    op: usize,
+    ord: usize,
+    slot: u8,
+) -> ocad_topoalgo::RowId {
+    match slot {
+        1 => table.edge_row(op as u8, ocad_topo::EdgeId(ord as u32)),
+        _ => table.face_row(op as u8, ocad_topo::FaceId(ord as u32)),
     }
-}
-
-/// One entity's ledger row from (operand, ordinal).
-fn entity_row(pat: &P, op: usize, ord: usize, slot: u8) -> ocad_topoalgo::RowId {
-    let (v, e, _f) = shape_counts(if op == 0 { pat.s1.kind } else { pat.s2.kind });
-    let base = if op == 0 {
-        0
-    } else {
-        let (v1, e1, f1) = shape_counts(pat.s1.kind);
-        v1 + e1 + f1 + 2
-    };
-    let offset = match slot {
-        0 => ord,
-        1 => v + ord,
-        _ => v + e + ord,
-    };
-    ocad_topoalgo::RowId((base + offset) as u32)
 }
 
 /// Fine-grained comparison of one stage against the generated static
@@ -1762,14 +1752,14 @@ fn compare_expect(
         let _ = (rv.3, gv.tolerance);
     }
     for &(op, ord, want) in se.edge_pb {
-        let row = entity_row(pat, op, ord, 1);
+        let row = entity_row(&engine.table, op, ord, 1);
         let got = engine.table.segments_of(row).len();
         if got != want {
             diffs.push(format!("e{op}.{ord} nPB: ours {got} vs ref {want}"));
         }
     }
     for &(op, ord, pb_in, pb_on, _pb_sc, _nav, v_in, v_on) in se.face_info {
-        let row = entity_row(pat, op, ord, 2);
+        let row = entity_row(&engine.table, op, ord, 2);
         let got = engine
             .table
             .sides_of(row)

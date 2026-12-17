@@ -6343,3 +6343,70 @@ ssi-corpus (119 案精确真值 + 自带评分器; 工具链 `cargo xtask ssi-co
   真不相交窗口仍保留裸 `Same` 以维持无窗布尔层契约 (boolean.rs 走
   `intersect_analytic` 不受影响); NURBS 对照 c5n 继续走参数×参数
   tier 的 `coincident_boundary_polylines`。
+
+### 27.10 Ef 站全案点亮: DFS 登记、解析墙域与精确二次求根 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 只读回源)**:
+
+- OCCT `IntTools_EdgeFace.cxx`: `IsProjectable` = `Context::IsValidPointForFace`
+  (投影距 ≤ criteria 且 `IsPointInOnFace`——IN **或 ON**, 边界点可投影);
+  `MakeType`: 结果范围覆满原窗且端点距 > 2×criteria → EDGE 型, 否则
+  VERTEX@带中点 (CheckTouch 极值); Line×Cylinder 的 EDGE 件经 CheckTouch
+  降级 VERTEX; Circle×Plane 非共面/非等半径族的同类降级.
+- `IntTools_BeanFaceIntersector.cxx`: bean-面公共部 = 距离函数的精确
+  分段根 (线×柱/锥/球的距离²是参数的二次多项式), 每段结果范围经
+  IsProjectable(中点) 门.
+- `BRepPrim_GWedge.cxx`: `Wire(d1)` 每面线环边添加序 = [Edge(d1,dd4),
+  Edge(d1,dd3), Edge(d1,dd2), Edge(d1,dd1)] (XMin 族 dd = [ZMin,YMax,
+  ZMax,YMin] → 序 = 前竖/顶横/后竖/底横), use 旗标 [false,false,true,
+  true] (AddWireEdge: false = Reverse); `Edge(d1,d2)` 子顶点添加序 =
+  (dd2 端 = 参数大端, Reversed) 先、(dd1 端, Forward) 后; `Line(d1,d2)`
+  规范方向 = 自由轴正向、基点在最小角; `tab[i1][i2]` 边索引表给出参考
+  每面新边登记序 (= 我们 prim 的边序号).
+- `BOPDS_DS::Init` (TopoDS_Iterator): DFS 首触序登记; 顶点表序 = 行序.
+
+**落地**:
+
+1. `ledger.rs` 登记重写为 DFS 首触序 (solid → shell → 每面: 面行 → 其
+   线环 walk: 边行 → 子顶点行, 顶点访问 = 参数大端先), 与参考行号相对
+   序逐位一致 (wire 行不登记, 既有分歧); `lookup` 槽位按 source 序数
+   (访问器契约), 行 id 按登记序; 面 walk 按**边序号升序**访问 uses
+   (参考每面新边登记序; 我们存连通遍历, 列举可旋转, 访问序从序号取);
+   面 sub_rows 保持去重桶序; 退化边旗标面行覆写不变.
+2. 面包围盒: 缝分环整周期回转墙取**曲面 UV 带采样盒** (§27.2 既有规格
+   "柱/回转面按 UV 窗"的落地): 球墙的边界边 (一根经线 + 两极点) 不张成
+   面, 边盒并集把柱缝排除在扫描外 (P009/P016 缝对消失的根因); 柱/锥的
+   UV 盒与边盒并集相等 (零回归).
+3. `domain.rs` 解析墙域谓词: 锥/球**等 u 素线**臂 (闸门 = 端点共享经度,
+   覆盖斜素线/极点占位边; 原轴平行闸只对圆柱成立); **经线圆弧**臂 (法向
+   ⊥ 轴, 经度取**区间中点**采样——弧端点常是极点, 其原始经度是 atan2
+   噪声); `point_in_domain` 缝分环墙 = **精确矩形域** [0,2π)×[v_lo,v_hi]
+   (参考的 2D pcurve 域; 球墙环 = 两经线 + 两极点, 逐边射线奇偶无轨可
+   数), 边界邻近走既有解析墙臂; 纬线/经线在距离与计数两函数分家;
+   `SweptFaceDomain` 链式域保留给拉伸/回转/样条环面.
+4. `ef.rs` 线×二次曲面 = **精确二次求根** (距离² = t 的二次多项式, 切触
+   = 重根, 退化首项降线性) 替换 64 步符号采样 (采样丢近带根与全部切点,
+   P017/P029 的 x=0.2 切点、P008/P014 的第二横贯根); 切触判别带 =
+   max(4a·2tol·(2tol+tol), **8ε·max(b²,|4ac|)**): 真切触的判别式坐在
+   系数浮点噪声 (~ulp(b²)) 处——行容差 2e-9 时容差带 9.6e-17 装不下
+   判别式噪声 1.1e-16, 纯容差带漏切点.
+5. `phases.rs` phase_ef 的面册收集按 pair 的**实际 Face 行**取 (pairscan
+   归一化按行号排序, DFS 登记下面行可先于边行; 原 `&(_, f)` 取第二元素
+   在行号对调时漏建面册 → sides=None → 接触静默丢弃, P014/P028/P037 的
+   根因).
+6. `prim.rs` 盒面线环注释钉死参考线环序; `pf_staged.rs` 门禁扩 Ef: 全部
+   解析案经 EF_COVERED 比较 (样条案仍几何盲站); `entity_row` 改走表
+   访问器 (布局无关).
+
+**分歧/挂账 (不变+新增)**: wire 行不登记 (nSource 差异, 已录); face
+books 时序 KNOWN 打印挂账 (参考 prepare 建册各相位即时更新, 我们惰性);
+顶点容差表级 (容差事件切片启用); 我们存连通遍历线环 (内核校验连通),
+参考原始线环为乱序边集靠 pcurve 闭合——登记 walk 按序号访问吸收.
+
+**验证**: pf_staged **77/77 全对齐 (Ef 站全解析案零 DIFF)**; ocad-
+topoalgo 42 lib + pf_ref_smoke 2 + pf_spline_twin 5 + ef_tests 42;
+ocad-build 22 (prim 构造契约测试含新帧/sense 断言); ocad-step 97
+(图元体素往返修复——登记 walk 按序号访问后盒面绕向恢复); workspace ci
+全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36); draw geometry
+**232/0/0**; draw intss **91/29/91** 失败集与 I49 逐案 diff 为空; bool
+**12/12**.

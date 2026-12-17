@@ -1824,7 +1824,15 @@ fn phase_ef(engine: &mut crate::engine::SplitEngine) {
     // The faces' sides exist before the walk (the reference's
     // ChangeFaceInfo per pair).
     let mut face_rows = Vec::new();
-    for &(_, f) in &pairs {
+    for &(a, b) in &pairs {
+        // The pairs are normalized by row id, not by kind: the face sits
+        // first whenever its row precedes the edge's (the depth-first
+        // registration interleaves them).
+        let f = if engine.table.row(a).kind == RowKind::Face {
+            a
+        } else {
+            b
+        };
         if !face_rows.contains(&f) {
             face_rows.push(f);
         }
