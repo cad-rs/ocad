@@ -19,7 +19,7 @@ use nalgebra::Point3;
 use ocad_geom::AnalyticSurface;
 use ocad_math::Tolerances;
 
-use crate::domain::surface_to_uv;
+use crate::domain::{line_view, plane_view, surface_to_uv};
 use crate::engine::SplitEngine;
 use crate::ledger::{ContactFf, RowId, RowKind, SectionCurve, SegmentId};
 use crate::pairscan;
@@ -119,50 +119,32 @@ fn add_plane_curve_bounds(
         bb.2 = bb.2.min(v);
         bb.3 = bb.3.max(v);
     };
-    match curve {
-        ocad_brep::Curve3::Line(line) => {
-            let (Ok(a), Ok(b)) = (curve.point(range.0), curve.point(range.1)) else {
+    if let Some(line) = line_view(curve) {
+        let (ua, va) = to_uv(line.point(range.0));
+        let (ub, vb) = to_uv(line.point(range.1));
+        add(ua, va);
+        add(ub, vb);
+    } else if let ocad_brep::Curve3::Circle(c) = curve
+        && (range.1 - range.0).abs() >= TAU - 1.0e-7
+    {
+        let cu = (c.center() - pl.origin()).dot(&pl.u_dir());
+        let cv = (c.center() - pl.origin()).dot(&pl.v_dir());
+        let xu = c.x_dir().dot(&pl.u_dir());
+        let xv = c.x_dir().dot(&pl.v_dir());
+        let yu = c.y_dir().dot(&pl.u_dir());
+        let yv = c.y_dir().dot(&pl.v_dir());
+        let hu = c.radius() * (xu * xu + yu * yu).sqrt();
+        let hv = c.radius() * (xv * xv + yv * yv).sqrt();
+        add(cu - hu, cv - hv);
+        add(cu + hu, cv + hv);
+    } else {
+        for i in 0..=64 {
+            let t = range.0 + (range.1 - range.0) * (i as f64) / 64.0;
+            let Ok(p) = curve.point(t) else {
                 return false;
             };
-            let _ = line;
-            let (ua, va) = to_uv(a);
-            let (ub, vb) = to_uv(b);
-            add(ua, va);
-            add(ub, vb);
-        }
-        ocad_brep::Curve3::Spline(sp) if sp.line_view(range).is_some() => {
-            let Ok(a) = sp.point(range.0) else {
-                return false;
-            };
-            let Ok(b) = sp.point(range.1) else {
-                return false;
-            };
-            let (ua, va) = to_uv(a);
-            let (ub, vb) = to_uv(b);
-            add(ua, va);
-            add(ub, vb);
-        }
-        ocad_brep::Curve3::Circle(c) if (range.1 - range.0).abs() >= TAU - 1.0e-7 => {
-            let cu = (c.center() - pl.origin()).dot(&pl.u_dir());
-            let cv = (c.center() - pl.origin()).dot(&pl.v_dir());
-            let xu = c.x_dir().dot(&pl.u_dir());
-            let xv = c.x_dir().dot(&pl.v_dir());
-            let yu = c.y_dir().dot(&pl.u_dir());
-            let yv = c.y_dir().dot(&pl.v_dir());
-            let hu = c.radius() * (xu * xu + yu * yu).sqrt();
-            let hv = c.radius() * (xv * xv + yv * yv).sqrt();
-            add(cu - hu, cv - hv);
-            add(cu + hu, cv + hv);
-        }
-        _ => {
-            for i in 0..=64 {
-                let t = range.0 + (range.1 - range.0) * (i as f64) / 64.0;
-                let Ok(p) = curve.point(t) else {
-                    return false;
-                };
-                let (u, v) = to_uv(p);
-                add(u, v);
-            }
+            let (u, v) = to_uv(p);
+            add(u, v);
         }
     }
     true
@@ -189,10 +171,9 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
     let body = engine.bodies.get(row.operand as usize)?;
     let fid = ocad_topo::FaceId(row.source);
     let geo = body.face(fid).ok()?;
-    let canonical_surface = match &geo.surface {
-        ocad_brep::Surface::Spline(s) => ocad_brep::Surface::Plane(s.planar_view()?),
-        other => other.clone(),
-    };
+    let canonical_surface = plane_view(&geo.surface)
+        .map(ocad_brep::Surface::Plane)
+        .unwrap_or_else(|| geo.surface.clone());
     let _ = canonical_surface.analytic()?;
     let kind = kind_of_brep(&canonical_surface);
     let loops = body.topo().face_loops(fid)?;
@@ -216,12 +197,7 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
             let mut all_lines = true;
             for u in &uses {
                 let eg = body.edge(u.edge).ok()?;
-                let is_line = match &eg.curve {
-                    ocad_brep::Curve3::Line(_) => true,
-                    ocad_brep::Curve3::Spline(sp) => sp.line_view(eg.range).is_some(),
-                    _ => false,
-                };
-                if !is_line {
+                if line_view(&eg.curve).is_none() {
                     all_lines = false;
                 }
                 if !add_plane_curve_bounds(&pl, &eg.curve, eg.range, &mut bb) {
@@ -936,10 +912,8 @@ fn check_planes(engine: &SplitEngine, f1: RowId, f2: RowId) -> bool {
     false
 }
 
-/// The reference plane/plane classifier's coincidence quirk: a line
-/// lying along a face's max-side boundary (`u = u1` or `v = v1`) makes
-/// the reference classifier answer "no crossing", while min-side and
-/// interior lines succeed. Answers whether the pairing is rejected.
+/// Rejects a line lying along a domain's max-side boundary (`u = u1` or
+/// `v = v1`); interior and min-side lines pass.
 fn plane_line_rejected_by_boundary(curve: &FfCurve, d1: &Domain, d2: &Domain, tol: f64) -> bool {
     let FfCurve::Line(line) = curve else {
         return false;
@@ -948,11 +922,11 @@ fn plane_line_rejected_by_boundary(curve: &FfCurve, d1: &Domain, d2: &Domain, to
         let Some((u0, v0)) = dom.uv_of_point(line.point(0.0)) else {
             continue;
         };
-        let Some((u1, v0b)) = dom.uv_of_point(line.point(1.0)) else {
+        let Some((u1, v1)) = dom.uv_of_point(line.point(1.0)) else {
             continue;
         };
         let du = u1 - u0;
-        let dv = v0b - v0;
+        let dv = v1 - v0;
         let scale = du.abs().max(dv.abs()).max(1.0);
         if du.abs() <= 1.0e-12 * scale && (u0 - dom.u1).abs() <= tol {
             return true;
@@ -1031,26 +1005,17 @@ fn add_cylinder_sphere_endpoint_segment(
     });
 }
 
-/// The plane view of a face surface: analytic planes directly, planar
-/// converted B-spline patches through their exact plane image.
-fn face_plane_view(surface: &ocad_brep::Surface) -> Option<ocad_geom::Plane> {
-    match surface {
-        ocad_brep::Surface::Plane(pl) => Some(pl.clone()),
-        ocad_brep::Surface::Spline(s) => s.planar_view(),
-        _ => None,
-    }
-}
-
-/// Clips the line parameter interval to one domain rectangle (in the
-/// domain's own uv coordinates).
-fn clip_line_to_domain(line: &ocad_geom::Line3, dom: &Domain) -> Option<(f64, f64)> {
-    let p0 = line.point(0.0);
-    let p1 = line.point(1.0);
-    let (u0, v0) = dom.uv_of_point(p0)?;
-    let (u1, v1) = dom.uv_of_point(p1)?;
+/// Clips a line-parameter interval to one domain rectangle.
+fn clip_line_interval(
+    line: &ocad_geom::Line3,
+    dom: &Domain,
+    range: (f64, f64),
+) -> Option<(f64, f64)> {
+    let (u0, v0) = dom.uv_of_point(line.point(0.0))?;
+    let (u1, v1) = dom.uv_of_point(line.point(1.0))?;
     let (du, dv) = (u1 - u0, v1 - v0);
-    let mut lo = f64::NEG_INFINITY;
-    let mut hi = f64::INFINITY;
+    let mut lo = range.0;
+    let mut hi = range.1;
     for (c0, dc, lo_b, hi_b) in [(u0, du, dom.u0, dom.u1), (v0, dv, dom.v0, dom.v1)] {
         if !(lo_b.is_finite() && hi_b.is_finite()) {
             continue;
@@ -1074,59 +1039,21 @@ fn clip_line_to_domain(line: &ocad_geom::Line3, dom: &Domain) -> Option<(f64, f6
     (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
 }
 
-/// Clips an edge line segment (line parameter range `range`) to one
-/// domain rectangle; answers the surviving line-parameter interval.
+fn clip_line_to_domain(line: &ocad_geom::Line3, dom: &Domain) -> Option<(f64, f64)> {
+    clip_line_interval(line, dom, (f64::NEG_INFINITY, f64::INFINITY))
+}
+
 fn clip_segment_to_domain(
     line: &ocad_geom::Line3,
     range: (f64, f64),
     dom: &Domain,
 ) -> Option<(f64, f64)> {
-    let (t0, t1) = range;
-    if (t1 - t0).abs() <= 1.0e-14 {
-        return None;
-    }
-    let (u0, v0) = dom.uv_of_point(line.point(t0))?;
-    let (u1, v1) = dom.uv_of_point(line.point(t1))?;
-    let mut slo = 0.0f64;
-    let mut shi = 1.0f64;
-    for (c0, c1, lo_b, hi_b) in [(u0, u1, dom.u0, dom.u1), (v0, v1, dom.v0, dom.v1)] {
-        if !(lo_b.is_finite() && hi_b.is_finite()) {
-            continue;
-        }
-        let dc = c1 - c0;
-        let eps = 1.0e-9 * (hi_b - lo_b).abs().max(1.0);
-        if dc.abs() <= 1.0e-14 {
-            if c0 < lo_b - eps || c0 > hi_b + eps {
-                return None;
-            }
-            continue;
-        }
-        let a = (lo_b - c0) / dc;
-        let b = (hi_b - c0) / dc;
-        let (a, b) = if a <= b { (a, b) } else { (b, a) };
-        slo = slo.max(a);
-        shi = shi.min(b);
-        if shi < slo {
-            return None;
-        }
-    }
-    let lo_t = t0 + slo * (t1 - t0);
-    let hi_t = t0 + shi * (t1 - t0);
-    let (lo, hi) = if lo_t <= hi_t {
-        (lo_t, hi_t)
-    } else {
-        (hi_t, lo_t)
-    };
-    if hi - lo <= 1.0e-9 {
-        return None;
-    }
-    Some((lo, hi))
+    let clipped = clip_line_interval(line, dom, range)?;
+    (clipped.1 - clipped.0 > 1.0e-9).then_some(clipped)
 }
 
-/// The shared boundary curves of two coplanar faces: every boundary edge
-/// of the converted face clipped to the other face's rectangle (the
-/// reference's implicit/parametric path returns the converted patch's
-/// boundary restrictions lying inside the other face).
+/// Boundary edges of the converted face clipped to the other face's
+/// rectangle.
 fn coplanar_boundary_curves(
     engine: &SplitEngine,
     source_face: RowId,
@@ -1139,81 +1066,78 @@ fn coplanar_boundary_curves(
         return Vec::new();
     };
     let fid = ocad_topo::FaceId(row.source);
-    let Some(loops) = body.topo().face_loops(fid) else {
-        return Vec::new();
-    };
     let mut curves = Vec::new();
-    for lp in loops {
-        for use_ in &lp.uses {
-            let Ok(eg) = body.edge(use_.edge) else {
-                continue;
-            };
-            let line = match &eg.curve {
-                ocad_brep::Curve3::Line(line) => Some(line.clone()),
-                ocad_brep::Curve3::Spline(sp) => sp.line_view(eg.range),
-                _ => None,
-            };
-            let Some(line) = line else { continue };
-            let Some((lo, hi)) = clip_segment_to_domain(&line, eg.range, other_domain) else {
-                continue;
-            };
-            curves.push(SectionCurve {
-                curve: ocad_brep::Curve3::Line(line),
-                t_range: (lo, hi),
-                tolerance,
-                tang_tolerance,
-                segments: Vec::new(),
-            });
-        }
+    for use_ in body.topo().iter_face_edge_uses(fid) {
+        let Ok(edge) = body.edge(use_.edge) else {
+            continue;
+        };
+        let Some(line) = line_view(&edge.curve) else {
+            continue;
+        };
+        let Some((lo, hi)) = clip_segment_to_domain(&line, edge.range, other_domain) else {
+            continue;
+        };
+        curves.push(SectionCurve {
+            curve: ocad_brep::Curve3::Line(line),
+            t_range: (lo, hi),
+            tolerance,
+            tang_tolerance,
+            segments: Vec::new(),
+        });
     }
     curves
 }
 
-/// Section curves of a plane pair carrying at least one converted planar
-/// patch: transverse planes emit the single clipped intersection segment;
-/// coincident planes emit the converted face's boundary restrictions
-/// inside the other face; parallel distinct planes emit nothing.
-#[allow(clippy::too_many_arguments)]
-fn spline_planar_curves(
+/// Section curves of a plane pair with at least one planar spline patch:
+/// transverse planes give the clipped intersection segment, coincident
+/// planes give the converted face's boundary restrictions, and parallel
+/// distinct planes give nothing.
+fn planar_spline_section_curves(
     engine: &SplitEngine,
     f1: RowId,
     f2: RowId,
-    p1: &ocad_geom::Plane,
-    p2: &ocad_geom::Plane,
-    conv1: bool,
-    conv2: bool,
-    tolerance: f64,
-    tang_tolerance: f64,
+    surface1: &ocad_brep::Surface,
+    surface2: &ocad_brep::Surface,
+    fuzzy: f64,
 ) -> Vec<SectionCurve> {
+    let (Some(p1), Some(p2)) = (plane_view(surface1), plane_view(surface2)) else {
+        return Vec::new();
+    };
+    let tol1 = engine.table.tolerance_of(f1);
+    let tol2 = engine.table.tolerance_of(f2);
+    // Converted spline patches carry the lifted pair tolerance.
+    let curve_tol = tol1.max(tol2).max(5.0e-6);
+    let tang_tol = (tol1 + fuzzy * 0.5).max(tol2 + fuzzy * 0.5);
+    let (Some(d1), Some(d2)) = (raw_face_domain(engine, f1), raw_face_domain(engine, f2)) else {
+        return Vec::new();
+    };
     let n1 = p1.normal();
     let n2 = p2.normal();
     let cross = n1.cross(&n2);
     let cross_norm = cross.norm();
-    let (Some(d1), Some(d2)) = (raw_face_domain(engine, f1), raw_face_domain(engine, f2)) else {
-        return Vec::new();
-    };
     if cross_norm <= 1.0e-12 {
-        let dist = ((p2.origin() - p1.origin()).dot(&n1)).abs();
-        if dist <= 1.0e-7 {
-            if conv2 || !conv1 {
-                return coplanar_boundary_curves(engine, f2, &d1, tolerance, tang_tolerance);
-            }
-            return coplanar_boundary_curves(engine, f1, &d2, tolerance, tang_tolerance);
+        if ((p2.origin() - p1.origin()).dot(&n1)).abs() > CONFUSION {
+            return Vec::new();
         }
-        return Vec::new();
+        let spline1 = matches!(surface1, ocad_brep::Surface::Spline(_));
+        let spline2 = matches!(surface2, ocad_brep::Surface::Spline(_));
+        return if spline2 || !spline1 {
+            coplanar_boundary_curves(engine, f2, &d1, curve_tol, tang_tol)
+        } else {
+            coplanar_boundary_curves(engine, f1, &d2, curve_tol, tang_tol)
+        };
     }
     let d = cross / cross_norm;
     let c1 = n1.dot(&p1.origin().coords);
     let c2 = n2.dot(&p2.origin().coords);
-    let p0 = (n2 * c1 - n1 * c2).cross(&d) / cross_norm;
-    let p0 = Point3::from(p0);
+    let p0 = Point3::from((n2 * c1 - n1 * c2).cross(&d) / cross_norm);
     let Ok(line) = ocad_geom::Line3::try_new(p0, d) else {
         return Vec::new();
     };
-    let Some((a1, b1)) = clip_line_to_domain(&line, &d1) else {
-        return Vec::new();
-    };
-    let Some((a2, b2)) = clip_line_to_domain(&line, &d2) else {
+    let (Some((a1, b1)), Some((a2, b2))) = (
+        clip_line_to_domain(&line, &d1),
+        clip_line_to_domain(&line, &d2),
+    ) else {
         return Vec::new();
     };
     let lo = a1.max(a2);
@@ -1224,10 +1148,28 @@ fn spline_planar_curves(
     vec![SectionCurve {
         curve: ocad_brep::Curve3::Line(line),
         t_range: (lo, hi),
-        tolerance,
-        tang_tolerance,
+        tolerance: curve_tol,
+        tang_tolerance: tang_tol,
         segments: Vec::new(),
     }]
+}
+
+/// Appends one face pair's curves to the table and records interference.
+fn record_ff_curves(
+    engine: &mut SplitEngine,
+    f1: RowId,
+    f2: RowId,
+    contact: &mut ContactFf,
+    curves: Vec<SectionCurve>,
+) {
+    let base = engine.table.section_curves().len();
+    for (i, curve) in curves.into_iter().enumerate() {
+        contact.curves.push(base + i);
+        engine.table.section_curves_mut().push(curve);
+    }
+    if !contact.curves.is_empty() || !contact.points.is_empty() {
+        engine.table.add_interference(f1, f2);
+    }
 }
 
 /// The face/face phase body.
@@ -1278,30 +1220,9 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
         if matches!(surface1, ocad_brep::Surface::Spline(_))
             || matches!(surface2, ocad_brep::Surface::Spline(_))
         {
-            if let (Some(pl1), Some(pl2)) = (face_plane_view(&surface1), face_plane_view(&surface2))
-            {
-                let tol1 = engine.table.tolerance_of(f1);
-                let tol2 = engine.table.tolerance_of(f2);
-                let tol_f1 = tol1 + fuzzy * 0.5;
-                let tol_f2 = tol2 + fuzzy * 0.5;
-                let cf_tol = tol1.max(tol2).max(5.0e-6);
-                let cf_tang = tol_f1.max(tol_f2);
-                let conv1 = matches!(surface1, ocad_brep::Surface::Spline(_));
-                let conv2 = matches!(surface2, ocad_brep::Surface::Spline(_));
-                let curves =
-                    spline_planar_curves(engine, f1, f2, &pl1, &pl2, conv1, conv2, cf_tol, cf_tang);
-                let base = engine.table.section_curves().len();
-                for (i, c) in curves.iter().enumerate() {
-                    contact.curves.push(base + i);
-                    engine.table.section_curves_mut().push(c.clone());
-                }
-                if !contact.curves.is_empty() || !contact.points.is_empty() {
-                    engine.table.add_interference(f1, f2);
-                }
-                engine.table.contacts_ff_mut().push(contact);
-            } else {
-                engine.table.contacts_ff_mut().push(contact);
-            }
+            let curves = planar_spline_section_curves(engine, f1, f2, &surface1, &surface2, fuzzy);
+            record_ff_curves(engine, f1, f2, &mut contact, curves);
+            engine.table.contacts_ff_mut().push(contact);
             continue;
         }
         let Some(a1) = surface1.analytic() else {
@@ -1435,14 +1356,7 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
                 tol_f1.max(tol_f2),
             );
         }
-        let base = engine.table.section_curves().len();
-        for (i, c) in curves.iter().enumerate() {
-            contact.curves.push(base + i);
-            engine.table.section_curves_mut().push(c.clone());
-        }
-        if !contact.curves.is_empty() || !contact.points.is_empty() {
-            engine.table.add_interference(f1, f2);
-        }
+        record_ff_curves(engine, f1, f2, &mut contact, curves);
         engine.table.contacts_ff_mut().push(contact);
     }
 }

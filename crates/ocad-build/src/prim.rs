@@ -81,19 +81,20 @@ fn circle_edge(
     b.add_edge(Curve3::Circle(circle), (0.0, TAU), vertex, vertex, &TOL)
 }
 
-/// One planar face with a right-handed frame and a single loop; the
-/// caller guarantees the loop runs counter-clockwise around `u x v`.
+/// One planar face with a right-handed frame, same-sense flag, and a
+/// single loop.
 fn planar_face(
     b: &mut BodyBuilder,
     origin: Point3<f64>,
     u: Vector3<f64>,
     v: Vector3<f64>,
+    sense: bool,
     uses: Vec<EdgeUse>,
 ) -> Result<FaceId, BuildError> {
     let plane = Plane::try_new(origin, u, v).map_err(|_| BuildError::InvalidPrimitive {
         reason: "degenerate plane frame",
     })?;
-    b.add_face(Surface::Plane(plane), true, vec![Loop { uses }], &TOL)
+    b.add_face(Surface::Plane(plane), sense, vec![Loop { uses }], &TOL)
 }
 
 /// One use of `edge` in a face loop.
@@ -172,6 +173,7 @@ pub fn box_solid(origin: [f64; 3], w: f64, d: f64, h: f64) -> Result<Body, Build
         at(0.0, 0.0, 0.0),
         Vector3::new(0.0, 0.0, 1.0),
         Vector3::new(0.0, 1.0, 0.0),
+        true,
         vec![
             used(e0, Sense::Forward),
             used(e1, Sense::Forward),
@@ -184,6 +186,7 @@ pub fn box_solid(origin: [f64; 3], w: f64, d: f64, h: f64) -> Result<Body, Build
         at(w, 0.0, 0.0),
         Vector3::new(0.0, 1.0, 0.0),
         Vector3::new(0.0, 0.0, 1.0),
+        true,
         vec![
             used(e7, Sense::Forward),
             used(e6, Sense::Forward),
@@ -196,6 +199,7 @@ pub fn box_solid(origin: [f64; 3], w: f64, d: f64, h: f64) -> Result<Body, Build
         at(0.0, 0.0, 0.0),
         Vector3::new(1.0, 0.0, 0.0),
         Vector3::new(0.0, 0.0, 1.0),
+        true,
         vec![
             used(e8, Sense::Forward),
             used(e4, Sense::Forward),
@@ -208,6 +212,7 @@ pub fn box_solid(origin: [f64; 3], w: f64, d: f64, h: f64) -> Result<Body, Build
         at(0.0, d, 0.0),
         Vector3::new(0.0, 0.0, 1.0),
         Vector3::new(1.0, 0.0, 0.0),
+        true,
         vec![
             used(e2, Sense::Forward),
             used(e11, Sense::Forward),
@@ -220,6 +225,7 @@ pub fn box_solid(origin: [f64; 3], w: f64, d: f64, h: f64) -> Result<Body, Build
         at(0.0, 0.0, 0.0),
         Vector3::new(0.0, 1.0, 0.0),
         Vector3::new(1.0, 0.0, 0.0),
+        true,
         vec![
             used(e3, Sense::Forward),
             used(e10, Sense::Forward),
@@ -232,6 +238,7 @@ pub fn box_solid(origin: [f64; 3], w: f64, d: f64, h: f64) -> Result<Body, Build
         at(0.0, 0.0, h),
         Vector3::new(1.0, 0.0, 0.0),
         Vector3::new(0.0, 1.0, 0.0),
+        true,
         vec![
             used(e9, Sense::Forward),
             used(e5, Sense::Forward),
@@ -248,11 +255,8 @@ pub fn box_solid(origin: [f64; 3], w: f64, d: f64, h: f64) -> Result<Body, Build
 ///
 /// Registration order: vertices pair each corner bottom-then-top in
 /// profile order `(0,0), (w,0), (w,d), (0,d)`; edges follow the reference
-/// discovery walk (vertical, bottom and top perimeter edges alternating
-/// per side); faces are `y=0, x=w, y=d, x=0, z=0, z=h` with the reference
-/// plane frames and the reference face-orientation facts (the five
-/// inward-normal faces carry reversed same-sense, the top face carries
-/// the forward one).
+/// discovery walk; faces are `y=0, x=w, y=d, x=0, z=0, z=h` with the
+/// kernel's shared plane-frame convention and matching same-sense flags.
 pub fn prism_solid(w: f64, d: f64, h: f64) -> Result<Body, BuildError> {
     if !(w > 0.0 && d > 0.0 && h > 0.0) {
         return Err(BuildError::InvalidPrimitive {
@@ -334,7 +338,7 @@ pub fn prism_solid(w: f64, d: f64, h: f64) -> Result<Body, BuildError> {
         v7,
         v1,
     )?;
-    let f0 = prism_face(
+    let f0 = planar_face(
         &mut b,
         Point3::new(0.0, 0.0, 0.0),
         Vector3::new(1.0, 0.0, 0.0),
@@ -347,7 +351,7 @@ pub fn prism_solid(w: f64, d: f64, h: f64) -> Result<Body, BuildError> {
             used(e0, Sense::Forward),
         ],
     )?;
-    let f1 = prism_face(
+    let f1 = planar_face(
         &mut b,
         Point3::new(w, 0.0, 0.0),
         Vector3::new(0.0, 0.0, 1.0),
@@ -360,7 +364,7 @@ pub fn prism_solid(w: f64, d: f64, h: f64) -> Result<Body, BuildError> {
             used(e1, Sense::Forward),
         ],
     )?;
-    let f2 = prism_face(
+    let f2 = planar_face(
         &mut b,
         Point3::new(w, d, 0.0),
         Vector3::new(0.0, 0.0, -1.0),
@@ -373,7 +377,7 @@ pub fn prism_solid(w: f64, d: f64, h: f64) -> Result<Body, BuildError> {
             used(e4, Sense::Forward),
         ],
     )?;
-    let f3 = prism_face(
+    let f3 = planar_face(
         &mut b,
         Point3::new(0.0, d, 0.0),
         Vector3::new(0.0, -1.0, 0.0),
@@ -386,7 +390,7 @@ pub fn prism_solid(w: f64, d: f64, h: f64) -> Result<Body, BuildError> {
             used(e7, Sense::Forward),
         ],
     )?;
-    let f4 = prism_face(
+    let f4 = planar_face(
         &mut b,
         Point3::new(w * 0.5, d * 0.5, 0.0),
         Vector3::new(0.0, 1.0, 0.0),
@@ -399,7 +403,7 @@ pub fn prism_solid(w: f64, d: f64, h: f64) -> Result<Body, BuildError> {
             used(e2, Sense::Reversed),
         ],
     )?;
-    let f5 = prism_face(
+    let f5 = planar_face(
         &mut b,
         Point3::new(w * 0.5, d * 0.5, h),
         Vector3::new(1.0, 0.0, 0.0),
@@ -413,21 +417,6 @@ pub fn prism_solid(w: f64, d: f64, h: f64) -> Result<Body, BuildError> {
         ],
     )?;
     finish_solid(b, &[f0, f1, f2, f3, f4, f5])
-}
-
-/// One planar face with an explicit surface frame and same-sense fact.
-fn prism_face(
-    b: &mut BodyBuilder,
-    origin: Point3<f64>,
-    u: Vector3<f64>,
-    v: Vector3<f64>,
-    sense: bool,
-    uses: Vec<EdgeUse>,
-) -> Result<FaceId, BuildError> {
-    let plane = Plane::try_new(origin, u, v).map_err(|_| BuildError::InvalidPrimitive {
-        reason: "degenerate plane frame",
-    })?;
-    b.add_face(Surface::Plane(plane), sense, vec![Loop { uses }], &TOL)
 }
 
 /// Builds the revolution solid of `radius` and `height` about the z axis
@@ -491,26 +480,17 @@ fn revolved_solid(
         Point3::new(0.0, 0.0, height),
         Vector3::new(1.0, 0.0, 0.0),
         Vector3::new(0.0, 1.0, 0.0),
+        true,
         vec![used(e_top, Sense::Forward)],
     )?;
-    let f_bottom = {
-        let plane = Plane::try_new(
-            Point3::new(0.0, 0.0, 0.0),
-            Vector3::new(1.0, 0.0, 0.0),
-            Vector3::new(0.0, 1.0, 0.0),
-        )
-        .map_err(|_| BuildError::InvalidPrimitive {
-            reason: "degenerate plane frame",
-        })?;
-        b.add_face(
-            Surface::Plane(plane),
-            false,
-            vec![Loop {
-                uses: vec![used(e_bottom, Sense::Reversed)],
-            }],
-            &TOL,
-        )?
-    };
+    let f_bottom = planar_face(
+        &mut b,
+        Point3::new(0.0, 0.0, 0.0),
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.0, 1.0, 0.0),
+        false,
+        vec![used(e_bottom, Sense::Reversed)],
+    )?;
     finish_solid(b, &[f_wall, f_top, f_bottom])
 }
 
@@ -663,9 +643,7 @@ mod tests {
         assert_eq!(topo.len_faces(), 6);
         assert_eq!(topo.len_shells(), 1);
         assert_eq!(topo.len_solids(), 1);
-        // Face order is y-min, x-max, y-max, x-min, z-min, z-max: face 1
-        // lies on x = 1 and the first face's frame is the reference
-        // convention mapped through the shared plane-frame table.
+        // Face order is y-min, x-max, y-max, x-min, z-min, z-max.
         let f1 = prism.face(ocad_topo::FaceId(1)).unwrap();
         let Surface::Plane(p1) = &f1.surface else {
             panic!("prism face 1 should be planar");

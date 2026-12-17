@@ -15,6 +15,7 @@
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
+use ocad_geom::{Line3, Plane};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeUse, FaceId};
 
@@ -43,20 +44,37 @@ pub enum DomainSide {
     OnBoundary,
 }
 
-/// A planar patch surface viewed as its exact plane: affine rectangular
-/// B-spline patches converted from planar faces share the plane's own
-/// parameterization, so every analytic plane rule applies verbatim.
-fn planar_surface_view(surface: &Surface) -> Option<Surface> {
+/// The plane of an analytic plane or affine planar spline patch.
+pub(crate) fn plane_view(surface: &Surface) -> Option<Plane> {
     match surface {
-        Surface::Spline(s) => s.planar_view().map(Surface::Plane),
+        Surface::Plane(plane) => Some(plane.clone()),
+        Surface::Spline(spline) => spline.planar_view(),
         _ => None,
     }
 }
 
-/// A straight spline edge viewed as its exact line (degree-one conversion).
-fn straight_curve_view(curve: &Curve3, range: (f64, f64)) -> Option<Curve3> {
+/// The line of a straight edge or degree-one spline edge.
+pub(crate) fn line_view(curve: &Curve3) -> Option<Line3> {
     match curve {
-        Curve3::Spline(s) => s.line_view(range).map(Curve3::Line),
+        Curve3::Line(line) => Some(line.clone()),
+        Curve3::Spline(spline) => spline.line_view(),
+        _ => None,
+    }
+}
+
+/// The planar surface reduced from a planar spline patch (analytic
+/// surfaces stay borrowed by the caller).
+pub(crate) fn canonical_surface(surface: &Surface) -> Option<Surface> {
+    match surface {
+        Surface::Spline(_) => plane_view(surface).map(Surface::Plane),
+        _ => None,
+    }
+}
+
+/// The straight curve reduced from a degree-one spline edge.
+pub(crate) fn canonical_curve(curve: &Curve3) -> Option<Curve3> {
+    match curve {
+        Curve3::Spline(_) => line_view(curve).map(Curve3::Line),
         _ => None,
     }
 }
@@ -662,10 +680,10 @@ pub fn edge_uv_distance(
     v: f64,
     t: &Tolerances,
 ) -> Result<f64, DomainError> {
-    let owned_surface = planar_surface_view(surface);
-    let surface = owned_surface.as_ref().unwrap_or(surface);
-    let owned_curve = straight_curve_view(curve, range);
-    let curve = owned_curve.as_ref().unwrap_or(curve);
+    let planar = canonical_surface(surface);
+    let surface = planar.as_ref().unwrap_or(surface);
+    let straight = canonical_curve(curve);
+    let curve = straight.as_ref().unwrap_or(curve);
     match (surface, curve) {
         (Surface::Plane(_), Curve3::Line(_)) => {
             let ((u0, v0), (u1, v1)) = edge_uv_endpoints(surface, curve, range)?;
@@ -1299,10 +1317,10 @@ pub fn count_ray_crossing(
     v: f64,
     t: &Tolerances,
 ) -> Result<usize, DomainError> {
-    let owned_surface = planar_surface_view(surface);
-    let surface = owned_surface.as_ref().unwrap_or(surface);
-    let owned_curve = straight_curve_view(curve, range);
-    let curve = owned_curve.as_ref().unwrap_or(curve);
+    let planar = canonical_surface(surface);
+    let surface = planar.as_ref().unwrap_or(surface);
+    let straight = canonical_curve(curve);
+    let curve = straight.as_ref().unwrap_or(curve);
     // The piece's uv endpoints (for planes these are exact; for cylinder
     // walls the u values are wrapped angles, compared with angle_diff).
     let (a, b) = {

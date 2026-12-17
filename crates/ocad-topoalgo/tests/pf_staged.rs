@@ -3,16 +3,12 @@
 //! tech-selection §27.9) constructed as ocad fixtures, run through the
 //! split engine, and diffed stage by stage against the reference JSON.
 //!
-//! Stage gating: every landed phase (`COVERED`, all fifteen) is compared
-//! for every case, including the spline-pattern (`has_nurbs`) cases whose
-//! converted geometry matches the reference from Init through ProcessDe.
-//! Construction-blocked cases report BLOCKED and are skipped until the
-//! model carries them.
+//! Every case compares the same full field set across all fifteen phases,
+//! including the spline-pattern (`has_nurbs`) cases whose converted
+//! geometry matches the reference from Init through ProcessDe.
 //!
 //! Known divergences accepted here: ocad registers no wire rows, so the
-//! reference `nSource` is excluded from the comparison (§27.2); the
-//! comparison works on counts, contact totals, and pool totals, which
-//! construction-order differences do not disturb.
+//! reference `nSource` is excluded from the comparison (§27.2).
 
 #![allow(
     clippy::unwrap_used,
@@ -95,13 +91,10 @@ pub const fn prim(
 /// One staged case.
 pub struct P {
     pub id: &'static str,
-    /// The reference ran the shapes through nurbsconvert: topology-true,
     /// Operand one is converted to its exact rational B-spline twin.
     pub nurbs1: bool,
     /// Operand two is converted to its exact rational B-spline twin.
     pub nurbs2: bool,
-    /// Non-empty when the fixture cannot be constructed in this slice.
-    pub blocked: &'static str,
     pub s1: Prim,
     pub s2: Prim,
 }
@@ -112,7 +105,6 @@ pub const PATS: &[P] = &[
         id: "P002",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 0.0, 0.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Box,
@@ -133,7 +125,6 @@ pub const PATS: &[P] = &[
         id: "P003",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             1.0,
@@ -159,7 +150,6 @@ pub const PATS: &[P] = &[
         id: "P004",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             1.0,
@@ -189,7 +179,6 @@ pub const PATS: &[P] = &[
         id: "P005",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 0.0, 0.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Box,
@@ -206,7 +195,6 @@ pub const PATS: &[P] = &[
         id: "P006",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             1.0,
@@ -239,7 +227,6 @@ pub const PATS: &[P] = &[
         id: "P007",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Cone, 1.0, 2.0, 0.5, 0.0, 0.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Cone,
@@ -256,7 +243,6 @@ pub const PATS: &[P] = &[
         id: "P008",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 0.0, 0.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Cone,
@@ -273,7 +259,6 @@ pub const PATS: &[P] = &[
         id: "P009",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             1.0,
@@ -306,7 +291,6 @@ pub const PATS: &[P] = &[
         id: "P010",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 0.0, 0.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Cylinder,
@@ -323,7 +307,6 @@ pub const PATS: &[P] = &[
         id: "P011",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             1.0,
@@ -349,7 +332,6 @@ pub const PATS: &[P] = &[
         id: "P012",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             1.0,
@@ -382,7 +364,6 @@ pub const PATS: &[P] = &[
         id: "P013",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             1.0,
@@ -412,7 +393,6 @@ pub const PATS: &[P] = &[
         id: "P014",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 0.0, 0.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Cone,
@@ -436,7 +416,6 @@ pub const PATS: &[P] = &[
         id: "P016",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             1.0,
@@ -462,7 +441,6 @@ pub const PATS: &[P] = &[
         id: "P017",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 0.0, 0.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Cylinder,
@@ -479,7 +457,6 @@ pub const PATS: &[P] = &[
         id: "P018",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             1.0,
@@ -505,7 +482,6 @@ pub const PATS: &[P] = &[
         id: "P019",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             1.0,
@@ -531,7 +507,6 @@ pub const PATS: &[P] = &[
         id: "P020",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Cone, 1.0, 2.0, 0.5, 0.0, 0.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Cone,
@@ -555,7 +530,6 @@ pub const PATS: &[P] = &[
         id: "P021",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 0.0, 0.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Cylinder,
@@ -579,7 +553,6 @@ pub const PATS: &[P] = &[
         id: "P023",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 0.0, 0.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Box,
@@ -603,7 +576,6 @@ pub const PATS: &[P] = &[
         id: "P024",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             1.0,
@@ -629,7 +601,6 @@ pub const PATS: &[P] = &[
         id: "P025",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             1.0,
@@ -655,7 +626,6 @@ pub const PATS: &[P] = &[
         id: "P026",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Cone, 1.0, 2.0, 0.5, 0.0, 0.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Cone,
@@ -672,7 +642,6 @@ pub const PATS: &[P] = &[
         id: "P028",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 0.0, 0.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Cylinder,
@@ -693,7 +662,6 @@ pub const PATS: &[P] = &[
         id: "P029",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Prism, 0.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Cylinder,
@@ -710,7 +678,6 @@ pub const PATS: &[P] = &[
         id: "P081",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 0.0, 0.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Box,
@@ -731,7 +698,6 @@ pub const PATS: &[P] = &[
         id: "P030",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 0.5, 0.5, 0.0, 0.5, 0.5, [-0.5, -0.5, -0.5], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -739,7 +705,6 @@ pub const PATS: &[P] = &[
         id: "P031",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 0.5, 0.5, 0.0, 0.5, 0.5, [0.0, -0.5, -0.5], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -747,7 +712,6 @@ pub const PATS: &[P] = &[
         id: "P032",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 0.5, 0.5, 0.0, 0.5, 0.5, [0.0, -0.5, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -755,7 +719,6 @@ pub const PATS: &[P] = &[
         id: "P033",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 0.5, 1.0, 0.0, 0.5, 0.5, [0.0, -0.5, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -763,7 +726,6 @@ pub const PATS: &[P] = &[
         id: "P034",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 0.5, 1.0, 0.0, 0.5, 1.5, [0.0, -0.5, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -771,7 +733,6 @@ pub const PATS: &[P] = &[
         id: "P035",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 1.5, 0.5, 0.0, 1.5, 0.5, [0.0, -0.5, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -779,7 +740,6 @@ pub const PATS: &[P] = &[
         id: "P036",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             20.0,
@@ -807,7 +767,6 @@ pub const PATS: &[P] = &[
         id: "P037",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             50.0,
@@ -837,7 +796,6 @@ pub const PATS: &[P] = &[
         id: "P038",
         nurbs1: false,
         nurbs2: false,
-        blocked: "",
         s1: prim(
             Kind::Cylinder,
             10.0,
@@ -865,7 +823,6 @@ pub const PATS: &[P] = &[
         id: "P039",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 0.5, 0.5, 0.0, 0.5, 0.5, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -873,7 +830,6 @@ pub const PATS: &[P] = &[
         id: "P040",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 0.5, 0.5, 0.0, 0.5, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -881,7 +837,6 @@ pub const PATS: &[P] = &[
         id: "P041",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(
             Kind::Box,
             0.7071067811865476,
@@ -902,7 +857,6 @@ pub const PATS: &[P] = &[
         id: "P042",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 0.5, 0.5, 0.0, 0.5, 0.5, [-0.5, -0.5, -0.5], &[]),
     },
@@ -910,7 +864,6 @@ pub const PATS: &[P] = &[
         id: "P043",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 0.5, 0.5, 0.0, 0.5, 0.5, [0.0, -0.5, -0.5], &[]),
     },
@@ -918,7 +871,6 @@ pub const PATS: &[P] = &[
         id: "P044",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 0.5, 0.5, 0.0, 0.5, 0.5, [0.0, -0.5, 0.0], &[]),
     },
@@ -926,7 +878,6 @@ pub const PATS: &[P] = &[
         id: "P045",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 0.5, 1.0, 0.0, 0.5, 0.5, [0.0, -0.5, 0.0], &[]),
     },
@@ -934,7 +885,6 @@ pub const PATS: &[P] = &[
         id: "P046",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 0.5, 1.0, 0.0, 0.5, 1.5, [0.0, -0.5, 0.0], &[]),
     },
@@ -942,7 +892,6 @@ pub const PATS: &[P] = &[
         id: "P047",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.5, 0.5, 0.0, 1.5, 0.5, [0.0, -0.5, 0.0], &[]),
     },
@@ -950,7 +899,6 @@ pub const PATS: &[P] = &[
         id: "P048",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 0.5, 0.5, 0.0, 0.5, 0.5, [0.0, 0.0, 0.0], &[]),
     },
@@ -958,7 +906,6 @@ pub const PATS: &[P] = &[
         id: "P049",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 0.5, 0.5, 0.0, 0.5, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -966,7 +913,6 @@ pub const PATS: &[P] = &[
         id: "P050",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Box,
@@ -987,7 +933,6 @@ pub const PATS: &[P] = &[
         id: "P051",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -995,7 +940,6 @@ pub const PATS: &[P] = &[
         id: "P052",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -1003,7 +947,6 @@ pub const PATS: &[P] = &[
         id: "P053",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.5, [0.0, 0.0, 0.0], &[]),
     },
@@ -1011,7 +954,6 @@ pub const PATS: &[P] = &[
         id: "P054",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Box,
@@ -1032,7 +974,6 @@ pub const PATS: &[P] = &[
         id: "P055",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Box,
@@ -1053,7 +994,6 @@ pub const PATS: &[P] = &[
         id: "P056",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(
             Kind::Box,
@@ -1074,7 +1014,6 @@ pub const PATS: &[P] = &[
         id: "P057",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.5, 0.5, 0.0, 1.5, 0.5, [0.0, 0.0, 0.0], &[]),
     },
@@ -1082,7 +1021,6 @@ pub const PATS: &[P] = &[
         id: "P058",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 0.5, [0.0, 0.25, 0.0], &[]),
     },
@@ -1090,7 +1028,6 @@ pub const PATS: &[P] = &[
         id: "P059",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.5, 0.0], &[]),
     },
@@ -1098,7 +1035,6 @@ pub const PATS: &[P] = &[
         id: "P060",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 0.5, [0.0, 1.0, 0.0], &[]),
     },
@@ -1106,7 +1042,6 @@ pub const PATS: &[P] = &[
         id: "P061",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 0.5, 1.0, 0.0, 0.5, 0.5, [0.25, -0.5, 0.0], &[]),
     },
@@ -1114,7 +1049,6 @@ pub const PATS: &[P] = &[
         id: "P062",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 0.5, 1.0, 0.0, 0.5, 0.5, [0.25, 0.0, 0.0], &[]),
     },
@@ -1122,7 +1056,6 @@ pub const PATS: &[P] = &[
         id: "P063",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 0.5, 1.0, 0.0, 0.5, 1.5, [0.25, 0.0, 0.0], &[]),
     },
@@ -1130,7 +1063,6 @@ pub const PATS: &[P] = &[
         id: "P064",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 0.5, 0.0, 1.0, 1.0, [0.5, 0.0, -0.5], &[]),
     },
@@ -1138,7 +1070,6 @@ pub const PATS: &[P] = &[
         id: "P065",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 0.5, 0.0, 1.0, 1.0, [0.5, 0.0, 0.0], &[]),
     },
@@ -1146,7 +1077,6 @@ pub const PATS: &[P] = &[
         id: "P066",
         nurbs1: true,
         nurbs2: false,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [1.0, 1.0, 0.0], &[]),
     },
@@ -1154,7 +1084,6 @@ pub const PATS: &[P] = &[
         id: "P067",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.5, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -1162,7 +1091,6 @@ pub const PATS: &[P] = &[
         id: "P068",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(
             Kind::Box,
             1.3919410907075054,
@@ -1183,7 +1111,6 @@ pub const PATS: &[P] = &[
         id: "P069",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(
             Kind::Box,
             1.4142135623730951,
@@ -1204,7 +1131,6 @@ pub const PATS: &[P] = &[
         id: "P070",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(
             Kind::Box,
             1.4142135623730951,
@@ -1225,7 +1151,6 @@ pub const PATS: &[P] = &[
         id: "P071",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 1.5, 0.5, 0.0, 1.5, 0.5, [0.0, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -1233,7 +1158,6 @@ pub const PATS: &[P] = &[
         id: "P072",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 0.5, [0.0, 0.25, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -1241,7 +1165,6 @@ pub const PATS: &[P] = &[
         id: "P073",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.5, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -1249,7 +1172,6 @@ pub const PATS: &[P] = &[
         id: "P074",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 0.5, [0.0, 1.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -1257,7 +1179,6 @@ pub const PATS: &[P] = &[
         id: "P075",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 0.5, 1.0, 0.0, 0.5, 0.5, [0.25, -0.5, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -1265,7 +1186,6 @@ pub const PATS: &[P] = &[
         id: "P076",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 0.5, 1.0, 0.0, 0.5, 0.5, [0.25, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -1273,7 +1193,6 @@ pub const PATS: &[P] = &[
         id: "P077",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 0.5, 1.0, 0.0, 0.5, 1.5, [0.25, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -1281,7 +1200,6 @@ pub const PATS: &[P] = &[
         id: "P078",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 0.5, 0.0, 1.0, 1.0, [0.5, 0.0, -0.5], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -1289,7 +1207,6 @@ pub const PATS: &[P] = &[
         id: "P079",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 0.5, 0.0, 1.0, 1.0, [0.5, 0.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -1297,7 +1214,6 @@ pub const PATS: &[P] = &[
         id: "P080",
         nurbs1: false,
         nurbs2: true,
-        blocked: "",
         s1: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [1.0, 1.0, 0.0], &[]),
         s2: prim(Kind::Box, 1.0, 1.0, 0.0, 1.0, 1.0, [0.0, 0.0, 0.0], &[]),
     },
@@ -1323,7 +1239,7 @@ pub fn build_prim(p: &Prim) -> Option<Body> {
 
 /// Builds one operand of a pattern, applying its per-operand
 /// conversion flag (the reference driver converts after the transforms).
-fn build_operand(_p: &P, prim: &Prim, nurbs: bool) -> Option<Body> {
+fn build_operand(prim: &Prim, nurbs: bool) -> Option<Body> {
     let body = build_prim(prim)?;
     if nurbs {
         ocad_build::nurbs_convert_body(&body, &ocad_math::Tolerances::spike()).ok()
@@ -1393,7 +1309,6 @@ fn entity_row(
 /// table (the reference test's per-field form): counts, interference
 /// totals, vertex tables, per-edge pave counts, per-face books, and the
 /// decoded per-pair interferences for every case.
-#[allow(clippy::too_many_arguments)]
 fn compare_expect(
     stage: &str,
     engine: &SplitEngine,
@@ -1546,32 +1461,24 @@ fn staged_cases_match_the_reference_at_covered_stages() {
     );
 
     let mut aligned = 0usize;
-    let mut blocked = 0usize;
     let mut diffs: Vec<String> = Vec::new();
 
     for pat in PATS {
-        if !pat.blocked.is_empty() {
-            blocked += 1;
-            println!("{:6} BLOCKED {}", pat.id, pat.blocked);
-            continue;
-        }
         let (Some(a), Some(b)) = (
-            build_operand(pat, &pat.s1, pat.nurbs1),
-            build_operand(pat, &pat.s2, pat.nurbs2),
+            build_operand(&pat.s1, pat.nurbs1),
+            build_operand(&pat.s2, pat.nurbs2),
         ) else {
-            blocked += 1;
-            println!("{:6} BLOCKED fixture", pat.id);
+            diffs.push(format!("{}: fixture construction failed", pat.id));
             continue;
         };
         let mut case_diffs = Vec::new();
-        let gate: &[Phase] = COVERED;
-        // The reference test's stop-after form: a fresh engine per gated
-        // stage, each field asserted against the generated static table.
+        // The reference test's stop-after form: a fresh engine per phase,
+        // each field asserted against the generated static table.
         let Some(expect) = pf_stage_expect::CASES.iter().find(|c| c.id == pat.id) else {
             diffs.push(format!("{}: no generated expectation", pat.id));
             continue;
         };
-        for phase in gate {
+        for &phase in COVERED {
             let mut engine = SplitEngine::load(
                 &a,
                 &b,
@@ -1581,7 +1488,7 @@ fn staged_cases_match_the_reference_at_covered_stages() {
                 },
             )
             .unwrap();
-            engine.stop_after = Some(*phase);
+            engine.stop_after = Some(phase);
             let report = engine.run().unwrap();
             let Some((_, summary)) = report.summaries.last() else {
                 case_diffs.push(format!("{}: no summary", phase.stage_label()));
@@ -1610,8 +1517,8 @@ fn staged_cases_match_the_reference_at_covered_stages() {
     }
 
     println!(
-        "PF staged: {aligned} aligned, {blocked} blocked, {} diffing, {} cases total",
-        PATS.len() - aligned - blocked,
+        "PF staged: {aligned} aligned, {} diffing, {} cases total",
+        PATS.len() - aligned,
         PATS.len()
     );
     assert!(
@@ -1675,8 +1582,11 @@ fn staged_cases_attach_pcurves_for_every_booked_pair() {
     let (mut checked, mut attached) = (0usize, 0usize);
     let mut worst_ratio = 0.0f64;
     let mut worst_case = String::new();
-    for pat in PATS.iter().filter(|p| p.blocked.is_empty()) {
-        let (Some(a), Some(b)) = (build_prim(&pat.s1), build_prim(&pat.s2)) else {
+    for pat in PATS {
+        let (Some(a), Some(b)) = (
+            build_operand(&pat.s1, pat.nurbs1),
+            build_operand(&pat.s2, pat.nurbs2),
+        ) else {
             continue;
         };
         let mut engine = SplitEngine::load(

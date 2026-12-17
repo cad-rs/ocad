@@ -11,6 +11,8 @@ use nalgebra::{Point3, Vector3};
 use ocad_brep::{Curve3, Surface};
 use ocad_geom::{Circle3, Cylinder, Line3, Plane, Sphere};
 
+use crate::domain::{canonical_curve, canonical_surface};
+
 /// The angular equality bound for the parallel arms.
 const TOLANG: f64 = 1.0e-9;
 
@@ -47,17 +49,11 @@ pub fn edge_face_parts(
     surface: &Surface,
     domain: &Domain<'_>,
 ) -> Vec<EfPart> {
-    // A planar patch surface and a degree-one converted edge carry their
-    // analytic plane/line verbatim; dispatch through those arms.
-    let planar = match surface {
-        Surface::Spline(s) => s.planar_view().map(Surface::Plane),
-        _ => None,
-    };
+    // Reduce planar spline patches and degree-one spline edges to their
+    // analytic carriers before dispatch.
+    let planar = canonical_surface(surface);
     let surface = planar.as_ref().unwrap_or(surface);
-    let straight = match curve {
-        Curve3::Spline(s) => s.line_view(range).map(Curve3::Line),
-        _ => None,
-    };
+    let straight = canonical_curve(curve);
     let curve = straight.as_ref().unwrap_or(curve);
     match (curve, surface) {
         (Curve3::Line(line), Surface::Plane(plane)) => line_plane(line, range, tol, plane, domain),

@@ -995,13 +995,17 @@ impl BSplineCurve {
     /// The straight carrier of a degree-one two-pole spline over its own
     /// domain: the exact line whose arc-length parameterization the
     /// conversion preserves (`point(t)` agrees with the line over the
-    /// whole domain). Rational or non-linear poles answer `None`.
-    pub fn line_view(&self, _range: (f64, f64)) -> Option<crate::Line3> {
+    /// whole domain). Differing weights or a domain span away from the
+    /// chord answer `None`.
+    pub fn line_view(&self) -> Option<crate::Line3> {
         if self.degree != 1 || self.controls.len() != 2 {
             return None;
         }
         let (p0, p1) = (self.controls[0], self.controls[1]);
         if p0.w <= 0.0 || p1.w <= 0.0 {
+            return None;
+        }
+        if (p0.w - p1.w).abs() > 1.0e-12 * p0.w.max(p1.w) {
             return None;
         }
         let a = Point3::new(p0.x, p0.y, p0.z);
@@ -1030,7 +1034,16 @@ impl BSplineSurface {
         if self.degree_u != 1 || self.degree_v != 1 || self.n_u != 2 || self.n_v != 2 {
             return None;
         }
-        if self.controls.len() != 4 || self.controls.iter().any(|c| c.w <= 0.0) {
+        if self.controls.len() != 4 {
+            return None;
+        }
+        let weight = self.controls[0].w;
+        if weight <= 0.0
+            || self
+                .controls
+                .iter()
+                .any(|c| (c.w - weight).abs() > 1.0e-12 * weight)
+        {
             return None;
         }
         let corner = |idx: usize| {
@@ -1047,8 +1060,16 @@ impl BSplineSurface {
         }
         let x = (p10 - p00) / (u1 - u0);
         let y = (p01 - p00) / (v1 - v0);
-        let scale = x.norm().max(y.norm()).max(1.0);
+        let x_norm = x.norm();
+        let y_norm = y.norm();
+        let scale = x_norm.max(y_norm).max(1.0);
         if ((p11 - p10) - (p01 - p00)).norm() > 1.0e-9 * scale {
+            return None;
+        }
+        if (x_norm - 1.0).abs() > 1.0e-9
+            || (y_norm - 1.0).abs() > 1.0e-9
+            || x.dot(&y).abs() > 1.0e-9
+        {
             return None;
         }
         let origin = p00 - x * u0 - y * v0;
@@ -2379,6 +2400,82 @@ mod tests {
         let open = crate::convert_surface::plane_to_bspline(&plane, 0.0, 1.0, 0.0, 1.0).unwrap();
         assert_eq!(open.u_period(), None);
         assert_eq!(open.v_period(), None);
+    }
+
+    #[test]
+    fn line_view_matches_linear_parameterized_spline() {
+        let curve = BSplineCurve::try_new(
+            1,
+            vec![0.0, 0.0, 2.0, 2.0],
+            controls_xyz(&[(1.0, 0.0, 0.0), (3.0, 0.0, 0.0)]),
+        )
+        .unwrap();
+        let line = curve.line_view().unwrap();
+        for k in 0..=8 {
+            let t = 2.0 * k as f64 / 8.0;
+            assert!((line.point(t) - curve.point(t).unwrap()).norm() < 1.0e-12);
+        }
+        let short_domain = BSplineCurve::try_new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            controls_xyz(&[(0.0, 0.0, 0.0), (2.0, 0.0, 0.0)]),
+        )
+        .unwrap();
+        assert!(short_domain.line_view().is_none());
+        let differing_weights = BSplineCurve::try_new(
+            1,
+            vec![0.0, 0.0, 2.0, 2.0],
+            vec![
+                Vector4::new(0.0, 0.0, 0.0, 1.0),
+                Vector4::new(2.0, 0.0, 0.0, 2.0),
+            ],
+        )
+        .unwrap();
+        assert!(differing_weights.line_view().is_none());
+    }
+
+    #[test]
+    fn planar_view_matches_plane_conversion_and_rejects_non_affine() {
+        let plane =
+            crate::Plane::try_new(Point3::new(1.0, 2.0, 3.0), Vector3::x(), Vector3::y()).unwrap();
+        let patch = crate::convert_surface::plane_to_bspline(&plane, 0.0, 2.0, 1.0, 4.0).unwrap();
+        let view = patch.planar_view().unwrap();
+        assert!((view.origin() - plane.origin()).norm() < 1.0e-12);
+        assert!((view.u_dir() - plane.u_dir()).norm() < 1.0e-12);
+        assert!((view.v_dir() - plane.v_dir()).norm() < 1.0e-12);
+        for k in 0..=4 {
+            let u = 2.0 * k as f64 / 4.0;
+            let v = 1.0 + 3.0 * k as f64 / 4.0;
+            assert!((view.point(u, v) - patch.point(u, v).unwrap()).norm() < 1.0e-12);
+        }
+        let shear = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![
+                Vector4::new(0.0, 0.0, 0.0, 1.0),
+                Vector4::new(1.0, 0.0, 0.0, 1.0),
+                Vector4::new(1.0, 1.0, 0.0, 1.0),
+                Vector4::new(2.0, 1.0, 0.0, 1.0),
+            ],
+        )
+        .unwrap();
+        assert!(shear.planar_view().is_none());
+        let rational = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![
+                Vector4::new(0.0, 0.0, 0.0, 1.0),
+                Vector4::new(1.0, 0.0, 0.0, 1.0),
+                Vector4::new(0.0, 1.0, 0.0, 1.0),
+                Vector4::new(1.0, 1.0, 0.0, 2.0),
+            ],
+        )
+        .unwrap();
+        assert!(rational.planar_view().is_none());
     }
 
     #[test]

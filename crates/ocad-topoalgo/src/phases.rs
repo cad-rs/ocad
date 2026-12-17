@@ -1391,38 +1391,17 @@ fn intersect_segments(
         (Curve3::Line(l1), Curve3::Line(l2)) => intersect_line_line(l1, r1, tol1, l2, r2, tol2),
         (Curve3::Line(l), Curve3::Circle(c)) => intersect_line_circle(l, r1, tol1, c, r2, tol2),
         (Curve3::Circle(c), Curve3::Line(l)) => {
-            // The windows and windows' roles swap with the input order.
-            let mut parts = intersect_line_circle(l, r2, tol2, c, r1, tol1);
-            for p in &mut parts {
-                std::mem::swap(&mut p.r1, &mut p.r2);
-                std::mem::swap(&mut p.t1, &mut p.t2);
-            }
-            parts
+            swap_part_roles(intersect_line_circle(l, r2, tol2, c, r1, tol1))
         }
         (Curve3::Circle(a), Curve3::Circle(b)) => intersect_circle_circle(a, r1, tol1, b, r2, tol2),
-        (Curve3::Line(l), Curve3::Spline(b)) => match linear_of(b, r2) {
-            Some(l2) => intersect_line_line(l, r1, tol1, &l2, r2, tol2),
-            None if b.degree() == 2 => {
-                let mut parts = intersect_spline_rational_line(b, r2, tol2, l, r1, tol1);
-                for p in &mut parts {
-                    std::mem::swap(&mut p.r1, &mut p.r2);
-                    std::mem::swap(&mut p.t1, &mut p.t2);
-                }
-                parts
-            }
-            _ => Vec::new(),
-        },
-        (Curve3::Spline(a), Curve3::Line(l)) => match linear_of(a, r1) {
-            Some(l1) => intersect_line_line(&l1, r1, tol1, l, r2, tol2),
-            None if a.degree() == 2 => intersect_spline_rational_line(a, r1, tol1, l, r2, tol2),
-            _ => Vec::new(),
-        },
+        (Curve3::Line(l), Curve3::Spline(b)) => intersect_line_spline(l, r1, tol1, b, r2, tol2),
+        (Curve3::Spline(a), Curve3::Line(l)) => {
+            swap_part_roles(intersect_line_spline(l, r2, tol2, a, r1, tol1))
+        }
         (Curve3::Spline(a), Curve3::Spline(b)) => {
-            // Converted carriers: degree-one splines are their analytic
-            // lines verbatim (poles at the endpoints, knots at the trim
-            // parameters), so the closed-form line arms still hold;
+            // Converted straight splines collapse to their lines; other
             // rational pairs run the general crossing primitive.
-            match (linear_of(a, r1), linear_of(b, r2)) {
+            match (a.line_view(), b.line_view()) {
                 (Some(l1), Some(l2)) => intersect_line_line(&l1, r1, tol1, &l2, r2, tol2),
                 (Some(l), None) => match b.degree() {
                     2 => intersect_spline_rational_line(b, r2, tol2, &l, r1, tol1),
@@ -1468,11 +1447,48 @@ fn intersect_segments(
     }
 }
 
-/// The line a degree-one spline carries verbatim: poles at the
-/// endpoints, knot domain equal to the edge range (arc-length
-/// parameterization preserved by the conversion).
-fn linear_of(spline: &ocad_geom::BSplineCurve, range: (f64, f64)) -> Option<Line3> {
-    spline.line_view(range)
+/// Swaps the two role slots of every part (input roles reversed).
+fn swap_part_roles(parts: Vec<CommonPrt>) -> Vec<CommonPrt> {
+    parts
+        .into_iter()
+        .map(|mut part| {
+            std::mem::swap(&mut part.r1, &mut part.r2);
+            std::mem::swap(&mut part.t1, &mut part.t2);
+            part
+        })
+        .collect()
+}
+
+/// Intersections of a line and a spline in `(line, spline)` role order.
+fn intersect_line_spline(
+    line: &Line3,
+    line_range: (f64, f64),
+    line_tol: f64,
+    spline: &ocad_geom::BSplineCurve,
+    spline_range: (f64, f64),
+    spline_tol: f64,
+) -> Vec<CommonPrt> {
+    if let Some(carried) = spline.line_view() {
+        return intersect_line_line(
+            line,
+            line_range,
+            line_tol,
+            &carried,
+            spline_range,
+            spline_tol,
+        );
+    }
+    if spline.degree() == 2 {
+        return swap_part_roles(intersect_spline_rational_line(
+            spline,
+            spline_range,
+            spline_tol,
+            line,
+            line_range,
+            line_tol,
+        ));
+    }
+    Vec::new()
 }
 
 /// Rational-spline × line crossings: the line arm from the spline side,

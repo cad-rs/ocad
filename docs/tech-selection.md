@@ -7663,17 +7663,18 @@ ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
   直边是一次 2 极 B 样条, 均保留原曲面/曲线的弧长参数化:
   - 参考曲线包络 `curve_extent_box`: 样条取欧氏极点凸包 (一次直线退化为
     精确端点盒), 不再用采样半弦长导致边盒膨胀;
-  - `ocad-geom`: `BSplineCurve::line_view(range)` (次数 1、2 正权极点、弦长
-    与样条域跨度一致 -> 精确 `Line3`, 锚点 `a - unit*d0` 使 `point(t)` 与
-    样条全参数一致); `BSplineSurface::planar_view()` (u/v 次数 1、2×2 正权
-    极点、有限域、平行四边形残差 -> 精确 `Plane`, 原点 `p00 - x*u0 - y*v0`
-    保持 UV 参数化).
+  - `ocad-geom`: `BSplineCurve::line_view()` (次数 1、2 同权极点、弦长与样
+    条域跨度一致 -> 精确 `Line3`, 锚点 `a - unit*d0` 使 `point(t)` 与样条
+    全参数一致); `BSplineSurface::planar_view()` (u/v 次数 1、2×2 等权极
+    点、有限域、平行四边形残差、正交单位轴 -> 精确 `Plane`, 原点
+    `p00 - x*u0 - y*v0` 保持 UV 参数化).
   - `domain.rs`/`ef.rs`: 平面样条面经 `planar_view` 归约为 `Plane`, 一次样
     条边经 `line_view` 归约为 `Line`, 复用既有解析域/EF 分支; `domain.rs`
     的 `surface_to_uv`/`uv_to_surface_point` 增加样条平面/求值分支.
-  - `phases.rs`: `linear_of` 委托 `line_view`; `intersect_segments` 补
-    `(Line,Spline)`/`(Spline,Line)` 交叉臂 (一次样条走直线-直线, 二次有理
-    样条走既有 `intersect_spline_rational_line`) — 修复样条转换边 EE 为 0.
+  - `phases.rs`: `intersect_segments` 补 `(Line,Spline)`/`(Spline,Line)` 交
+    叉臂 (一次样条走直线-直线, 二次有理样条走既有
+    `intersect_spline_rational_line`, 角色互换共用 `swap_part_roles`) — 修
+    复样条转换边 EE 为 0.
 - 棱柱拓扑 (OCCT `BRepPrimAPI_MakePrism` 对 z=0 单位正方形面沿 +z 拉伸,
   探针 `temp/wp0.5-prism/scripts/prism_probe.cpp`):
   - DS 块大小 34; 顶点偏移 `[5,6,8,9,15,16,22,23]`, 边偏移
@@ -7697,10 +7698,10 @@ ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
    `BSplineSurface::planar_view`.
 2. `ocad-topoalgo/src/{domain,ef,phases,ledger}.rs`: 样条平面/直线规范化
    与平面域/EF/EE 交叉臂; `curve_extent_box` 样条欧氏极点盒.
-3. `ocad-topoalgo/src/ff.rs`: `face_plane_view`; `clip_line_to_domain` /
-   `clip_segment_to_domain`; `coplanar_boundary_curves` (转换面边界限制);
-   `spline_planar_curves` (平行相异空/重合边界限制/横截单线段); `run_ff`
-   样条分支只对双平面视图走该路径, 容差 `max(tol1,tol2,5e-6)` 与
+3. `ocad-topoalgo/src/ff.rs`: 共用 `clip_line_interval` (无限直线/边线段两
+   个入口); `coplanar_boundary_curves` (转换面边界限制);
+   `planar_spline_section_curves` (平行相异空/重合边界限制/横截单线段);
+   `run_ff` 样条分支只对双平面视图走该路径, 容差 `max(tol1,tol2,5e-6)` 与
    `max(tol_f1,tol_f2)`, 非平面样条面空 contact; `raw_face_domain` 把平面
    样条面归约为解析平面域; `add_plane_curve_bounds`/`all_lines` 识别一次
    样条直线.
@@ -7713,9 +7714,13 @@ ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
    `pf_stage_expect.rs` (含全部 Init 顶点表与 P029 完整 6 面/12 边).
 6. `pf_staged.rs`: 夹具按恢复的参考模式表重建 (精确 origin/变换/逐操作数
    帧转换); 删除 `EF_WHITELIST`/`EF_COVERED`/`GEOMETRY_BLIND`/`spline`
-   分叉与 P029 仅总数特例, 单一 `COVERED` 含全部 15 相位 (Init 到
-   ProcessDe), 77 案全字段比较; pcurve 契约测试扩到全部 77 案
-   (2930/2930 面册对, 最差偏差/容差 0.851).
+   分叉、P029 仅总数特例与 `blocked` 死分支, 单一 `COVERED` 含全部 15 相
+   位 (Init 到 ProcessDe), 77 案全字段比较; pcurve 契约测试扩到全部 77 案
+   并改用转换后夹具 (2930/2930 面册对, 最差偏差/容差 0.851).
+7. 审查清理: `planar_face` 合并原 `prism_face`/手写底面; `domain.rs` 统一
+   `plane_view`/`line_view` 与 `canonical_*` 供 `domain`/`ef`/`ff` 共用;
+   `curve_extent_box` 去掉冗余正权判断; 收紧样条视图的等权/正交单位校验并
+   补 `ocad-geom` 视图单测 +2.
 
 **分歧/挂账**:
 
@@ -7729,11 +7734,11 @@ ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
   与参考边适配器的底→顶参数方向相反; 几何轨迹、交点与拓扑对选一致. 棱柱
   面平面框架采用内核盒约定而非参考曲面自然框架, 由 `box_plane_map` 还原
   参考域坐标; 该约定与面法向符号相关的下游 (pcurve 投影) 保持几何不变.
-- `planar_view` 要求控制点正权且角点构成平行四边形; 有理权重非 1 时仍按
-  控制点取平面 (转换后的平面面片权重为 1); 样条面非双一次或 2×2 之外返回
-  `None` (走空 contact 回退).
-- `curve_extent_box` 样条极点盒只对正权样条启用; 权重非正时退回原采样
-  盒; 与参考曲线包络的区间端误差由样条凸包性质保证.
+- `planar_view` 要求 2×2 控制点等权、角点构成平行四边形且轴正交单位; 权重
+  不等、轴非正交或非双一次 2×2 返回 `None` (走空 contact 回退). `line_view`
+  要求两极点等权且域跨度等于弦长; 权重不等或参数非弧长返回 `None`.
+- `curve_extent_box` 样条直接取极点凸包盒 (构造保证正权); 与参考曲线包络
+  的区间端误差由样条凸包性质保证.
 - 棱柱 DS 布局偏移由 `prism_probe.cpp` 实测硬编码在 `gen_pf_tests.rs`;
   新增原始体类型需同法补布局与夹具.
 - pcurve 契约现覆盖样条转换案 (2930 对) 但投影仍只依赖 `planar_view`/
@@ -7741,6 +7746,6 @@ ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
 
 **验证**: `pf_staged` **77/77 全 15 相位零 DIFF** (含 48 个样条案与 P029
 棱柱全字段; pcurve 契约 2930/2930, 最差偏差/容差 0.851); ocad-topoalgo
-81 lib; ocad-build 19 lib (含新增 `prism_solid` 单测); clippy 全绿;
-`cargo xtask ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等
-36/36).
+81 lib; ocad-geom 80 lib (视图单测 +2); ocad-build 19 lib (含新增
+`prism_solid` 单测); clippy 全绿; `cargo xtask ci` 全绿
+(rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
