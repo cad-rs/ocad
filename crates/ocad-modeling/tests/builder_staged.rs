@@ -40,8 +40,7 @@ const OPS: [(&str, BoolOp); 3] = [
     ("COMMON", BoolOp::Common),
 ];
 
-/// Result topology assertions cover the empty-result prefix through the
-/// general-fuse split solids; the final boolean BuildShape stages are pending.
+/// Result topology assertions cover the full reference builder pipeline.
 const RESULT_COVERED_STAGES: &[&str] = &[
     "after_FillImagesVertices",
     "after_FillImagesEdges",
@@ -51,6 +50,8 @@ const RESULT_COVERED_STAGES: &[&str] = &[
     "after_FillImagesSolids",
     "after_BuildResultCompSolid",
     "after_FillImagesCompounds",
+    "after_PrepareHistory",
+    "after_PostTreat",
 ];
 
 /// The transform entries of a pattern shape.
@@ -1450,7 +1451,7 @@ fn staged_builder_smoke() {
     )
     .unwrap();
     engine.run().unwrap();
-    let (_body, snaps) = Builder::new(&engine, BoolOp::Fuse, Tolerances::spike())
+    let (body, snaps) = Builder::new(&engine, BoolOp::Fuse, Tolerances::spike())
         .build_with_history_stage_by_stage()
         .unwrap();
     assert_eq!(snaps.len(), STAGE_ORDER.len());
@@ -1468,4 +1469,11 @@ fn staged_builder_smoke() {
         assert!(window[1].n_brep_faces >= window[0].n_brep_faces);
         assert!(window[1].n_brep_vertices >= window[0].n_brep_vertices);
     }
+    let last = snaps.last().unwrap();
+    let topo = body.topo();
+    assert_eq!(last.n_brep_vertices, topo.len_vertices());
+    assert_eq!(last.n_brep_edges, topo.len_edges());
+    assert_eq!(last.n_brep_faces, topo.len_faces());
+    assert_eq!(last.n_brep_shells, topo.len_shells());
+    assert_eq!(last.n_brep_solids, topo.len_solids());
 }

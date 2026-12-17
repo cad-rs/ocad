@@ -7933,4 +7933,69 @@ ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
 **验证**: `cargo test -p ocad-modeling --test builder_staged`: 3 passed
 (77/77 案; 2310 条冻结 DS 全等; 693 条 s06..s08 结果检查全等; 462 条
 s09/s10 pending); `cargo test -p ocad-modeling --lib`: 25 passed;
-clipboard/clippy 与 `cargo xtask ci` 结果见提交说明.
+clippy 全绿; `cargo xtask ci` 全绿.
+
+### 27.29 布尔 Builder 最终结果 BuildShape 选择 (s09–s10 收口) (2026-12-17, Builder 对齐三片)
+
+**参考 (规则 6, 只读)**:
+
+- rocct 代码库 (硬盘 checkout `48aec99`):
+  `libs/rocct-algo/src/bop/algo/builder.rs` 的 `build_shape` (BOP 最终
+  BuildShape: `build_rc` / `build_solid` / 非容器结果的容器与
+  non-container 收集路径)、`build_rc` (FUSE 收集 `myShape` 中的全部实体
+  像; CUT/COMMON 按参数/工具实体像的形状与面集合比较, CUT 留参数侧
+  且不被工具包含者, COMMON 留双方共有者)、`build_solid` (把属于唯一
+  分割实体的面交给 BuilderSolid 重建结果实体)、`collect_containers`
+  (只收集 Wire/Shell/CompSolid/Compound).
+- OCCT 对应语义 (只读参照, 不复制代码/标识符): `BOPAlgo_BOP::BuildShape`
+  / `BuildRC` / `BuildSolid`; 对 3D+3D 的结果: FUSE 经 `BuildRC` 取全部
+  分割实体再由 `BuildSolid` 以单实体面集合重建并合并共享面, CUT 取
+  参数侧与工具侧分割实体作差, COMMON 取双方共有的分割实体; s09/s10
+  的最终结果即该布尔结果.
+- 仓内参考: 旧五段布尔流水线 (`ocad-modeling::boolean`) 的最终结果
+  重建与同域面/壳处理; 本仓 Builder s06–s08 的 General Fuse 分割单元
+  (cell) 与壳组装.
+
+**落地**:
+
+1. `crates/ocad-modeling/src/builder.rs`:
+   - `build_general_fuse` 返回 `FuseBuild`: 除 s06 结果 `Body` 外保留
+     焊接边定义 (`EdgeDef`)、代表面定义 (`FaceDef`: 曲面/朝向/边循环)、
+     分割点表与去重后的 cell 列表; 每个 cell 记录其面集合 (`key`)、
+     有向面 occurrence 与来源侧集合 (`sides`); 同面集合跨侧合并为同一
+     same-domain cell 并记录双侧成员.
+   - `build_boolean_result`: FUSE 统计每个面在 cell 中出现的次数, 仅保留
+     只属于一个 cell 的面 (外表面; 被两个 cell 共享的内面去除), 以保留
+     面的朝向 occurrence 经既有壳配对重建壳/实体; CUT 保留只属于 A 侧
+     的 cell; COMMON 保留同时属于 A/B 两侧的 cell; 每个保留 cell 直接
+     构成结果壳/实体.
+   - 结果 `Body` 从选中面重建紧凑拓扑: 只加入被选中面循环引用的边及其
+     端点顶点, 重新映射边/面/壳/实体 id; 丢弃 General Fuse 阶段未使用
+     的分割顶点与边, 使 s09/s10 结果计数与参考一致.
+   - `build_with_history_stage_by_stage`: s01..s05 空结果, s06..s08 报
+     General Fuse 计数, s09/s10 报最终布尔结果计数并返回最终 `Body`.
+2. `crates/ocad-modeling/tests/builder_staged.rs`:
+   - `RESULT_COVERED_STAGES` 扩到全部十阶段; 77 案 × 3 操作 × 10 阶段
+     全部结果计数 (2310 条) 与参考全等, pending 0.
+   - 冒烟测试补充最终 `Body` 的 V/E/F/Shell/Solid 计数等于 s10 快照.
+
+**分歧/挂账**:
+
+- 选择以 cell 面集合作为跨侧同域实体身份 (与本仓 s06–s08 same-domain
+  面/实体去重一致), 不重建参考的全局 history/container 或 BuildBOP
+  开实体回退路径; 当前 77 案夹具均为闭实体.
+- 最终结果壳按 cell 面集合直接组装 (FUSE 复用朝向 occurrence 的壳配对,
+  CUT/COMMON 每 cell 一壳); 参考 BuildSolid 的完整 BOPAlgo_BuilderSolid
+  PerformLoops 支边拆壳 / 嵌套 void shell 区域分类尚未移植, 本语料未出现
+  内部空腔/支边导致计数差异; 若后续引入空腔需补 `add_solid_with_voids`.
+- 最终结果面的几何朝向只按 occurrence flip 传入 FaceUse, 尚未做所有结果
+  体的面朝向全局校验 (当前测试门禁是拓扑计数); 无 BuildShape 对
+  Wire/Shell/Compound/CompSolid 容器的完整重建分支 (Builder API 固定
+  两闭实体).
+- 未做结果面的同域/共面合并 (参考 BuildSolid 亦不做 UnifySameDomain).
+
+**验证**: `cargo test -p ocad-modeling --test builder_staged`: 3 passed
+(77/77 案全十阶段零 DIFF, 2310 条冻结 DS + 2310 条结果检查全等, 0
+pending; 冒烟最终体计数一致); `cargo test -p ocad-modeling --lib`:
+25 passed; `cargo test -p ocad-topoalgo --lib`: 82 passed; clippy 全绿;
+`cargo xtask ci` 全绿.
