@@ -368,11 +368,11 @@ impl MappedFile {
     }
 
     fn accumulate_item_bounds(&self, item: u64, bounds: &mut Option<(Point3<f64>, Point3<f64>)>) {
+        // Coordinate frames (AXIS2_PLACEMENT_3D items) carry no geometry:
+        // placement normalization on write moves their origins, and the
+        // reference bounds measure only the geometry itself.
         if let Some(MappedPoint::P3(p)) = self.model.point(item) {
             include(bounds, *p);
-        }
-        if let Some(frame) = self.model.frame(item) {
-            include(bounds, frame.origin);
         }
         if let Some(solid) = self.solids.iter().find(|s| s.id == item) {
             if let Some(shell) = self.shells.iter().find(|s| s.id == solid.shell) {
@@ -620,6 +620,19 @@ pub(crate) fn extract_assembly(
                 cdsr_relationship.insert(id, relationship);
                 cdsr_pds.insert(id, pds);
             }
+        }
+    }
+
+    // Some writers name the relating/related side of an occurrence by the
+    // PRODUCT_DEFINITION_SHAPE wrapper instead of its product definition;
+    // resolve such references through the shape map so the occurrence tree
+    // still links to the real definitions.
+    for occurrence in &mut assembly.occurrences {
+        if let Some(&definition) = pds_definition.get(&occurrence.parent_definition) {
+            occurrence.parent_definition = definition;
+        }
+        if let Some(&definition) = pds_definition.get(&occurrence.child_definition) {
+            occurrence.child_definition = definition;
         }
     }
 
@@ -1114,6 +1127,7 @@ transformation&shape_representation_relationship"
                     Param::List(vec![
                         Param::Reference(104),
                         Param::Reference(101),
+                        Param::Reference(100),
                         Param::Reference(110),
                         Param::Reference(112),
                     ]),
@@ -1172,7 +1186,7 @@ transformation&shape_representation_relationship"
         );
         assert_eq!(
             file.definition_shape_items(82).unwrap(),
-            &[104, 101, 110, 112]
+            &[104, 101, 100, 110, 112]
         );
         assert_eq!(file.definition_solids(82), vec![110]);
         assert_eq!(file.definition_shell_models(82), vec![112]);
@@ -1188,7 +1202,7 @@ transformation&shape_representation_relationship"
         );
         let (wmin, wmax) = file.instantiated_bounds().expect("root bounds");
         assert!(
-            (wmin - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9,
+            (wmin - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-9,
             "{wmin:?}"
         );
         assert!(
@@ -1736,5 +1750,78 @@ transformation&shape_representation_relationship"
             .instantiated_bodies(&ocad_math::Tolerances::spike())
             .expect("instantiate");
         assert_eq!(bodies.len(), 1);
+    }
+
+    /// Some writers point an occurrence's relating side at the
+    /// PRODUCT_DEFINITION_SHAPE wrapper instead of the definition itself;
+    /// the reference resolves through the shape record, and so does the
+    /// occurrence tree (the corpus's bug25167).
+    #[test]
+    fn occurrence_pointing_at_a_shape_record_resolves_its_definition() {
+        let product = |id, name: &str| Entity {
+            id,
+            keyword: "product".into(),
+            params: vec![
+                Param::Str(name.into()),
+                Param::Str("".into()),
+                Param::List(vec![]),
+            ],
+        };
+        let formation = |id, product| Entity {
+            id,
+            keyword: "product_definition_formation".into(),
+            params: vec![
+                Param::Str("".into()),
+                Param::Str("".into()),
+                Param::Reference(product),
+            ],
+        };
+        let definition = |id, formation| Entity {
+            id,
+            keyword: "product_definition".into(),
+            params: vec![
+                Param::Str("".into()),
+                Param::Str("".into()),
+                Param::Reference(formation),
+                Param::Unset,
+            ],
+        };
+        let shape = |id, definition| Entity {
+            id,
+            keyword: "product_definition_shape".into(),
+            params: vec![
+                Param::Str("".into()),
+                Param::Str("".into()),
+                Param::Reference(definition),
+            ],
+        };
+        let entities = vec![
+            product(60, "parent"),
+            formation(61, 60),
+            definition(62, 61),
+            shape(63, 62),
+            product(80, "child"),
+            formation(81, 80),
+            definition(82, 81),
+            shape(83, 82),
+            Entity {
+                id: 90,
+                keyword: "next_assembly_usage_occurrence".into(),
+                params: vec![
+                    Param::Str("n1".into()),
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(63),
+                    Param::Reference(82),
+                    Param::Unset,
+                ],
+            },
+        ];
+        let file = parse(&entities);
+        assert_eq!(file.assembly().occurrences.len(), 1);
+        let occurrence = &file.assembly().occurrences[0];
+        assert_eq!(occurrence.parent_definition, 62);
+        assert_eq!(occurrence.child_definition, 82);
+        assert_eq!(file.assembly_root(), Some(62));
     }
 }

@@ -212,6 +212,9 @@ pub struct StepOccurrence {
     pub child: StepProduct,
     /// Child-local frame to parent-frame transform.
     pub transform: Rigid3,
+    /// Occurrence label written as the usage occurrence's name; an empty
+    /// label falls back to the child product's name.
+    pub name: String,
 }
 
 /// Why a body could not be written as STEP.
@@ -490,10 +493,10 @@ impl Context {
                 None => self.write_product(&child.child, true)?,
             };
             let placement = self.placement_axis(child.transform)?;
-            children.push((written, placement));
+            children.push((written, placement, child.name.clone()));
         }
         let (_, definition) = self.product_chain(&product.name)?;
-        for (_, placement) in &children {
+        for (_, placement, _) in &children {
             items.push(*placement);
         }
         let representation = self.representation(&items, &solid_items, &surface_items);
@@ -503,8 +506,8 @@ impl Context {
         self.builder.add(format!(
             "SHAPE_DEFINITION_REPRESENTATION(#{shape},#{representation})"
         ));
-        for (written, placement) in children {
-            self.occurrence(definition, representation, &written, placement)?;
+        for (written, placement, label) in children {
+            self.occurrence(definition, representation, &written, placement, &label)?;
         }
         Ok(WrittenProduct {
             definition,
@@ -566,15 +569,17 @@ impl Context {
         parent_rep: u64,
         child: &WrittenProduct,
         placement: u64,
+        label: &str,
     ) -> Result<(), WriteError> {
         self.occurrence_count += 1;
         let origin = child
             .origin_axis
             .ok_or(WriteError::Invalid("child has no origin axis"))?;
+        let occurrence_name = if label.is_empty() { &child.name } else { label };
         let nauo = self.builder.add(format!(
             "NEXT_ASSEMBLY_USAGE_OCCURRENCE('{}','{}','',#{parent},#{},$)",
             self.occurrence_count,
-            escape_text(&child.name),
+            escape_text(occurrence_name),
             child.definition
         ));
         let occurrence_shape = self
@@ -2501,6 +2506,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     nalgebra::Matrix3::identity(),
                     nalgebra::Vector3::new(5.0, 0.0, 0.0),
                 ),
+                name: String::new(),
             }],
         };
         let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
@@ -2572,6 +2578,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                         nalgebra::Matrix3::identity(),
                         nalgebra::Vector3::new(0.0, 0.0, 0.0),
                     ),
+                    name: String::new(),
                 },
                 StepOccurrence {
                     child,
@@ -2579,6 +2586,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                         nalgebra::Matrix3::identity(),
                         nalgebra::Vector3::new(10.0, 0.0, 0.0),
                     ),
+                    name: String::new(),
                 },
             ],
         };
@@ -2618,6 +2626,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 StepOccurrence {
                     child: StepProduct::from_parts("lower", vec![StepPart::from(&a)]),
                     transform: Rigid3::identity(),
+                    name: String::new(),
                 },
                 StepOccurrence {
                     child: StepProduct::from_parts("upper", vec![StepPart::from(&b)]),
@@ -2625,6 +2634,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                         nalgebra::Matrix3::identity(),
                         nalgebra::Vector3::new(0.0, 0.0, 5.0),
                     ),
+                    name: String::new(),
                 },
             ],
         };

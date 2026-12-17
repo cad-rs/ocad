@@ -68,34 +68,45 @@ fn build_definition(
         })
         .collect();
     let mut children = Vec::new();
-    if stack.insert(definition) {
-        for occurrence in file.occurrences_of(definition) {
-            // A rejected placement cannot write a trustworthy tree: refuse
-            // instead of emitting a wrong identity placement.
-            if let Some(&reason) = file.assembly().rejected_occurrences.get(&occurrence.id) {
-                return Err(BrepError::Rejected {
-                    entity: "assembly placement",
-                    reason: reason.to_string(),
-                });
-            }
-            if !stack.insert(occurrence.child_definition) {
-                continue;
-            }
-            let label = if occurrence.name.is_empty() {
-                &name
-            } else {
-                &occurrence.name
-            };
-            let child = build_definition(file, occurrence.child_definition, label, t, stack)?;
-            stack.remove(&occurrence.child_definition);
-            let transform = file
-                .occurrence_transform(occurrence)
-                .map(|r| r.to_math())
-                .unwrap_or_else(ocad_math::Rigid3::identity);
-            children.push(StepOccurrence { child, transform });
-        }
-        stack.remove(&definition);
+    if !stack.insert(definition) {
+        // A definition already being built higher up (cyclic hierarchy):
+        // keep its local geometry but do not recurse again.
+        return Ok(StepProduct {
+            name,
+            share_key: Some(definition),
+            parts,
+            children,
+        });
     }
+    for occurrence in file.occurrences_of(definition) {
+        // A rejected placement cannot write a trustworthy tree: refuse
+        // instead of emitting a wrong identity placement.
+        if let Some(&reason) = file.assembly().rejected_occurrences.get(&occurrence.id) {
+            return Err(BrepError::Rejected {
+                entity: "assembly placement",
+                reason: reason.to_string(),
+            });
+        }
+        if stack.contains(&occurrence.child_definition) {
+            continue;
+        }
+        let label = if occurrence.name.is_empty() {
+            &name
+        } else {
+            &occurrence.name
+        };
+        let child = build_definition(file, occurrence.child_definition, label, t, stack)?;
+        let transform = file
+            .occurrence_transform(occurrence)
+            .map(|r| r.to_math())
+            .unwrap_or_else(ocad_math::Rigid3::identity);
+        children.push(StepOccurrence {
+            child,
+            transform,
+            name: occurrence.name.clone(),
+        });
+    }
+    stack.remove(&definition);
     Ok(StepProduct {
         name,
         share_key: Some(definition),
@@ -188,6 +199,94 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             text_out.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(),
             2
         );
+    }
+
+    /// A nested hierarchy (top -> mid -> leaf) keeps every level: the
+    /// recursion guard must not treat the child definition it is about to
+    /// build as a cycle and drop the grandchildren. Occurrence labels ride
+    /// on the occurrences and through the NAUO name round trip.
+    #[test]
+    fn builds_nested_levels_and_keeps_occurrence_labels() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#8=APPLICATION_CONTEXT('core data for automotive mechanical design processes');\n\
+#9=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#8);\n\
+#10=PRODUCT('top','top','',(#8));\n\
+#11=PRODUCT_DEFINITION_FORMATION('','',#10);\n\
+#12=PRODUCT_DEFINITION('design','',#11,#9);\n\
+#13=PRODUCT_DEFINITION_SHAPE('','',#12);\n\
+#14=SHAPE_DEFINITION_REPRESENTATION(#13,#30);\n\
+#16=PRODUCT('mid','mid','',(#8));\n\
+#17=PRODUCT_DEFINITION_FORMATION('','',#16);\n\
+#18=PRODUCT_DEFINITION('design','',#17,#9);\n\
+#19=PRODUCT_DEFINITION_SHAPE('','',#18);\n\
+#20=SHAPE_DEFINITION_REPRESENTATION(#19,#40);\n\
+#21=PRODUCT('leaf','leaf','',(#8));\n\
+#22=PRODUCT_DEFINITION_FORMATION('','',#21);\n\
+#23=PRODUCT_DEFINITION('design','',#22,#9);\n\
+#24=PRODUCT_DEFINITION_SHAPE('','',#23);\n\
+#25=SHAPE_DEFINITION_REPRESENTATION(#24,#50);\n\
+#60=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#61=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#62=CARTESIAN_POINT('',(0.,5.,0.));\n\
+#63=DIRECTION('',(0.,0.,1.));\n\
+#64=DIRECTION('',(1.,0.,0.));\n\
+#80=AXIS2_PLACEMENT_3D('',#60,#63,#64);\n\
+#81=AXIS2_PLACEMENT_3D('',#61,#63,#64);\n\
+#82=AXIS2_PLACEMENT_3D('',#60,#63,#64);\n\
+#83=AXIS2_PLACEMENT_3D('',#62,#63,#64);\n\
+#30=SHAPE_REPRESENTATION('',(#80),#9);\n\
+#40=SHAPE_REPRESENTATION('',(#82,#81),#9);\n\
+#50=SHAPE_REPRESENTATION('',(#83,#71),#9);\n\
+#71=MANIFOLD_SOLID_BREP('',#72);\n\
+#72=CLOSED_SHELL('',());\n\
+#90=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','mid_occ','',#12,#18,$);\n\
+#91=PRODUCT_DEFINITION_SHAPE('Placement','',#90);\n\
+#92=ITEM_DEFINED_TRANSFORMATION('','',#82,#80);\n\
+#93=( REPRESENTATION_RELATIONSHIP('','',#40,#30) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#92) SHAPE_REPRESENTATION_RELATIONSHIP() );\n\
+#94=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#93,#91);\n\
+#95=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','leaf_occ','',#18,#23,$);\n\
+#96=PRODUCT_DEFINITION_SHAPE('Placement','',#95);\n\
+#97=ITEM_DEFINED_TRANSFORMATION('','',#83,#81);\n\
+#98=( REPRESENTATION_RELATIONSHIP('','',#50,#40) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#97) SHAPE_REPRESENTATION_RELATIONSHIP() );\n\
+#99=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#98,#96);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let tree = assembly_product_tree(&file, &Tolerances::spike())
+            .unwrap()
+            .expect("assembly tree");
+        assert_eq!(tree.name, "top");
+        assert_eq!(tree.children.len(), 1);
+        let mid = &tree.children[0];
+        assert_eq!(mid.name, "mid_occ");
+        assert_eq!(mid.child.name, "mid");
+        assert_eq!(mid.child.children.len(), 1, "nested occurrence survives");
+        let leaf = &mid.child.children[0];
+        assert_eq!(leaf.name, "leaf_occ");
+        assert_eq!(leaf.child.name, "leaf");
+        assert_eq!(leaf.child.parts.len(), 1, "leaf local body");
+        // The labels ride through the NAUO names and the nested levels
+        // survive a write-then-read cycle.
+        let text_out =
+            crate::write::write_assembly(&tree, &crate::write::StepWriteOptions::default())
+                .unwrap();
+        assert!(
+            text_out.contains("'mid_occ'"),
+            "missing mid label:\n{text_out}"
+        );
+        assert!(text_out.contains("'leaf_occ'"), "missing leaf label");
+        assert_eq!(
+            text_out.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(),
+            2
+        );
+        let back = parse_text(&text_out);
+        assert_eq!(back.assembly().occurrences.len(), 2);
+        let back_tree = assembly_product_tree(&back, &Tolerances::spike())
+            .unwrap()
+            .expect("back tree");
+        assert_eq!(back_tree.children.len(), 1);
+        assert_eq!(back_tree.children[0].name, "mid_occ");
+        assert_eq!(back_tree.children[0].child.children.len(), 1);
+        assert_eq!(back_tree.children[0].child.children[0].name, "leaf_occ");
     }
 
     /// A file without occurrences is not a tree.

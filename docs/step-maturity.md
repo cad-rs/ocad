@@ -36,9 +36,9 @@ cargo run -q -r -p xtask -- step-heal --corpus --occt --dir <语料目录>   # r
 
 | 门 | 结果 |
 |---|---|
-| OCCT import | bodies **691** built / 9 failed; sheets 592 / 5 failed |
+| OCCT import | bodies **698** built / 2 failed; sheets 592 / 5 failed |
 | OCCT write-roundtrip (flat) | **296 clean + 35 no_brep + 5 failed** (计 336 件) |
-| OCCT write-roundtrip (`--assembly` 树写模式) | **215 clean + 35 no_brep + 86 failed** |
+| OCCT write-roundtrip (`--assembly` 树写模式) | **296 clean + 35 no_brep + 5 failed** (与 flat 同水位; 0.82 由 215/86 修复) |
 | OCCT step-heal (release) | 634 例 **603 clean / 30 failed** (volume 幅值失配 ×29 + parse ×1) |
 | 主库 flat / NIST flat / assembly / import / heal 56 例 | 27/27 · 32+1 no_brep · 27 clean · 0 failed · 56/56 |
 
@@ -57,11 +57,11 @@ OCCT flat 剩余 5 条: `bug31292.stp` (record vertex missing) · `bug33665.step
 | B-rep 拓扑 (MSB/BWV/SBSM、壳/面/环/极点边/缝边/容差抬升) 读+写 | 成熟 | 0.80 端点间隙策略对齐参考 |
 | 单位/精度 | 成熟 | 五制线性单位、角度、不确定度→precision |
 | 装配 (NAUO/CDSR/IDT/SRR, CCD 子类型) 读 | 成熟 | 0.79 |
-| 装配树写回 (共享定义/occurrence) | **部分** | flat 296/336; 树写模式 215 clean / 86 failed (occurrence 收缩/名称/变换失配) |
+| 装配树写回 (共享定义/occurrence) | 成熟 | 0.82 修嵌套子树/occurrence 标签/几何包围盒/PDS 引用; flat 与 `--assembly` 均 296 clean / 5 failed |
 | 样式 (颜色/层/名称) | 部分 | fill colour + layer; 其余呈现元数据 Ignore |
 | 修复链 (H-01..H-12) | 成熟 | 语料 634 例 95% clean; 剩余为幅值保真缺口 ×29 |
 | **曲面构造类** `curve_bounded_surface` `polyline` `geometric_set` `geometric_curve_set` `connected_edge_set` `edge_based_wireframe_model` `boolean_result` `right_circular_cone/cylinder` `circular_closed_profile` | **缺口 (geometry)** | OCCT: 173 实例 / 14 关键字; NIST: 54 / 5 |
-| **装配映射** `MAPPED_ITEM` / `REPRESENTATION_MAP` | **缺口 (assembly)** | 95 文件出现; 目前多与合法无 B-rep 件同现, 14 件 no_brep 含之 → 需实例化实现 |
+| **装配映射** `MAPPED_ITEM` / `REPRESENTATION_MAP` | **缺口 (assembly, 低优先)** | 95 文件出现但语料调研为标注/呈现映射 (§4.2 注), 当前无几何丢失; 参考四家均已实现 |
 | **复合曲线** `composite_curve` / `composite_curve_segment` | **缺口 (geometry)** | 22 文件出现 |
 | **Tessellated** `tesellated_*` `complex_triangulated_*` `coordinates_list` | **缺口 (tessellated)** | OCCT 37 实例/11 关键字, NIST 83/10 |
 | **PMI/GD&T** `geometric_tolerance*` `dimensional_*` `datum*` `*_tolerance` `annotation_plane` 等 | **缺口 (pmi)** | OCCT 71 / 26, NIST **388 / 55** |
@@ -92,6 +92,8 @@ OCCT flat 剩余 5 条: `bug31292.stp` (record vertex missing) · `bug33665.step
 | `mapped_item` + `representation_map` | 95 | 22 | assembly |
 | `camera_image&...&mapped_item&...` (complex) | 12 | — | assembly |
 
+> 语料调研 (0.82): 95 文件出现 MAPPED_ITEM, 但 mapped rep 多为布局/标注/呈现 (parent 多为 DRAUGHTING_MODEL / PRESENTATION_VIEW / 空架 SHAPE_REPRESENTATION), 仅 4 文件在 shape rep 中引用且这些文件已 clean, 14 个 no_brep 的 MAPPED_ITEM 文件本身零 B-rep — 当前无几何丢失, 实现留待标注/呈现域或真装配映射样本。
+
 ### 4.3 Tessellated / PMI / Annotation / Feature / FEA (顶层实体摘要)
 
 | 族 | OCCT 实例 / 关键字 / 最高文件命中 | NIST 实例 / 关键字 / 最高文件命中 |
@@ -107,9 +109,9 @@ OCCT flat 剩余 5 条: `bug31292.stp` (record vertex missing) · `bug33665.step
 
 ## 5. 后续切片 (优先级)
 
-1. **装配树写回质量** — 86 failed: occurrence 收缩/名称/变换失配 (独立工作流, 0.79 基线)
-2. **MAPPED_ITEM 读侧实例化** — 95 文件出现; 参考: springrep read.rs:459 / brepkit assembly.rs:526 / cadrs step.rs:2333 / popkern shape_reach.rs:164 均实现
-3. **composite_curve** — 22 文件; 参考: cadrs / popkern / solidcore
+1. ~~装配树写回质量~~ (0.82 已修: `--assembly` 296 clean / 5 failed, 剩余 5 = flat 同 4 条 + trj4_s1-ai-214 畸形产品链)
+2. **composite_curve** — 22 文件; 参考: cadrs / popkern / solidcore
+3. **MAPPED_ITEM 读侧实例化** — 95 文件出现但语料调研为标注/呈现映射, 无几何丢失 (见 §4.2 注); 参考: springrep read.rs:459 / brepkit assembly.rs:526 / cadrs step.rs:2333 / popkern shape_reach.rs:164 均实现
 4. **曲线/曲面族补全** (`geometric_set`/`geometric_curve_set`/`curve_bounded_surface`/`polyline`/`connected_edge_set`/wireframe model) — 面向 wireframe/geometrically-bounded 表示
 5. **Tessellated 域** — `TESSELLATED_*`/`TRIANGULATED_*` 读 (OCCT 7 件含, NIST 10 关键字)
 6. **PMI/GD&T 域** — 最大 NIST 缺口 (388 实例/55 关键字)
