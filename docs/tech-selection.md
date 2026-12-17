@@ -7016,3 +7016,79 @@ UpdateFaceInfo、PutSEInOtherFaces) 尚未落地, 以上 helper 为其直接前�
 测试) + pf_ref_smoke 2 + pf_spline_twin 5 + pf_staged 1; clippy
 `-D warnings -A missing_docs` 全绿; `cargo xtask ci` 全绿
 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
+
+### 27.19 MakeBlocks 第一切片: FF 点拨升、曲线铺设与截面边生成 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, OCCT 只读参考; rcad-pro 多源对照; 代码均为本仓原创)**:
+
+- OCCT `BOPAlgo_PaveFiller_6.cxx` `MakeBlocks` (L649-1137) 及分件:
+  `PutPavesOnCurve` (L2372-2425)、`PutBoundPaveOnCurve` (L2308-2368)、
+  `PutClosingPaveOnCurve` (L3500-3605)、`IsExistingVertex`
+  (L1950-1984)、`IsExistingPaveBlock` (L2066-2251) 与 `MakeEdge`
+  (BOPTools_AlgoTools 路径)。语义要点: FF 接触点若无面册 ON/IN 既有
+  顶点(距离和容差)则建新顶点; 面册顶点按投影置于点所在曲线 (共有点
+  全收, 私有旧点只收新形状顶点; 容差和判定); 曲线两端无界顶点覆盖时
+  经两面点域判定后建界顶点并封口 (闭曲线两端共用起点); 参数排序去重
+  后相邻区间为候选块; 块两端点与中点须在两面的裁剪域内; 既有共享边或
+  面册 ON/IN 段的几何覆盖整块时复用该边 (仅按投影距离抬边容差并传播
+  到边子形状), 否则新建截面边 (端点顶点抬到曲线容差+1e-12).
+- rcad-pro 活跃库多源对照: `libs/rcad-algo/src/bop/algo/
+  pave_filler_make_blocks.rs` (3289 行, 1:1 Rust 移植) 与
+  `pave_filler.rs` (完整阶段管线). 核对其 `SharedPB` Arc 身份 +
+  `Pave`/`ExtPave` 列表模型、`make_edge` 端点容差抬升、`shared_edges`/
+  `is_existing_vertex`/`is_existing_pave_block` 分件职责; 本仓按
+  `RowId`/`SegmentId` 稳定索引与 `Curve3` 几何重新实现, 不复制其代码或
+  注释.
+- OCCT 源码仅作语义/流程参考, 本片代码与注释均按 ocad 既有风格原创.
+
+**落地**:
+
+1. 新增 `crates/ocad-topoalgo/src/make_blocks.rs`:
+   - `treat_points`: 对每条 FF 接触点, 在两面册 ON/IN 顶点并集内以
+     `tol_face + fuzzy + tol_vertex` 找既有顶点, 否则 `push_vertex` 新行
+     (容差=max 两面容差), 回写 `FfPoint.vertex`.
+   - `process_pair`: 每个 FF 曲线 —
+     * 候选顶点: `sub_shapes_on_in` 的 ON/IN 并集 (共有点全收, 私有仅收
+       新行), 以 `curve_closest_point` 在曲线区间内投影,
+       `dist <= tol_v + tol_r3d + fuzzy` 才收 (同顶点去重);
+     * 曲线界点: 检查界位是否已被既有顶点/同参数点覆盖; 未覆盖且两端
+       点经 `point_on_face` (曲面投影距 ≤ tol 且 `point_in_domain` 非
+       Outside) 两面有效时建界顶点; 闭曲线 (两端距 ≤ CONFUSION) 末端
+       共用起点;
+     * 按参数排序并按 `P_CONFUSION` 合并同槽; 相邻块以端点+中点三点
+       `block_valid` 判定两面域有效;
+     * 既有边复用: 候选为两面册 `on_in_blocks` 代表段边 + `shared_edges`;
+       块端点与中点投影到候选边曲线区间, 距离 ≤
+       `max(tol_r3d, 端点顶点容差) + fuzzy` 则复用, 仅当最大投影距 >
+       原边容差时抬边容差并同步边子形状顶点;
+     * 新建截面边行: `push_split_edge(curve, (t0,t1), v0,v1, tol_r3d)`
+       (区间有序), 两端顶点抬到 `tol_r3d + 1e-12`.
+2. `lib.rs` 加 `mod make_blocks`; `engine.rs`/`phases.rs` 分派
+   `Phase::MakeBlocks` 到 `run_make_blocks` (当前仅第一切片).
+3. 单测 `make_blocks::tests::rotated_boxes_emit_the_section_edge_row`:
+   旋转 45° 单位盒: MakeBlocks 后 nE = 前 + 1、nV 不变, 恰新增 1 条边列,
+   曲线/区间/两顶点子形状齐备. 临时探针核 P002/P003/P037 的 nE 总数与
+   参考 `after_MakeBlocks` 相同 (42/29/20).
+
+**分歧/挂账 (阶段未收口)**:
+
+- 门禁仍停 `MakeSplitEdges`; `Phase::MakeBlocks` 尚未加入
+  `COVERED/EF_COVERED`, 需待余下分件落地后一次性 77 案对齐.
+- 余项: `PutStickPavesOnCurve`/`PutEFPavesOnCurve`/`FilterPavesOnCurves`;
+  PaveBlock 参数包含/同槽顶点归并及 `aMVTol` 抬升-还原; 完整两点/中点
+  UV 2D 分类; `IsExistingPaveBlock` 细判 (薄面加容差、非直线夹角
+  0.9063 等); `ProcessExistingPaveBlocks`; `RemoveMicroSectionEdges`;
+  `MakeSDVerticesFF`; `PostTreatFF` (截段边/既有边合并、面册 Sc、拒绝
+  顶点); `CorrectToleranceOfSE`; `UpdateFaceInfo`; `UpdatePaveBlocks`;
+  `PutSEInOtherFaces`.
+- 临时探针门禁检查发现 P008/P009/P014/P016/P038 新边数偏少、P037 新顶点
+  偏少 3; 根因在缺失 stick/EF/bound paving、参数槽归并及 PostTreat 合并.
+- 当前 `ff.rs` 的 `SectionCurve.tolerance` 取搜索容差 `my_tol`, 参考
+  平面-平面取 max 面容差并按夹角算切向容差 (P002 实测 tol=1.5e-7,
+  tang=2.12e-7/3.92e-7); 本切片端点容差抬升因此偏大, 随 PostTreat/
+  容差还原切片一并修正.
+
+**验证**: `pf_staged` **77/77 零 DIFF** (门禁未扩); ocad-topoalgo 50 lib
+(+1 MakeBlocks 切片测试) + pf_ref_smoke 2 + pf_spline_twin 5 +
+pf_staged 1; clippy `-D warnings -A missing_docs` 全绿; `cargo xtask ci`
+全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).

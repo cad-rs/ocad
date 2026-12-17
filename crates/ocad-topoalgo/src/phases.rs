@@ -68,6 +68,7 @@ pub(crate) fn run_phase(engine: &mut crate::engine::SplitEngine, phase: crate::e
         crate::engine::Phase::ForceEf => phase_force_ef(engine),
         crate::engine::Phase::Ff => crate::ff::run_ff(engine),
         crate::engine::Phase::MakeSplitEdges => phase_make_split_edges(engine),
+        crate::engine::Phase::MakeBlocks => crate::make_blocks::run_make_blocks(engine),
         _ => {}
     }
 }
