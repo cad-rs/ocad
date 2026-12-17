@@ -1038,6 +1038,57 @@ fn resolve_shell(file: &MappedFile, id: u64) -> Result<ResolvedShell, BrepError>
     }
 }
 
+/// Whether every topology record a shell body needs resolves. Body
+/// construction drops a solid or shell model whose records reference missing
+/// entities; record-level bounds must skip the same items so they agree with
+/// the built bodies.
+pub(crate) fn shell_records_resolve(file: &MappedFile, boundary: u64) -> bool {
+    let Ok(shell) = resolve_shell(file, boundary) else {
+        return false;
+    };
+    let Some(shell) = file.shells.iter().find(|s| s.id == shell.id) else {
+        return false;
+    };
+    for face_id in &shell.faces {
+        let Some(face) = file.faces.iter().find(|f| f.id == *face_id) else {
+            return false;
+        };
+        for bound_id in &face.bounds {
+            let Some(bound) = file.bounds.iter().find(|b| b.id == *bound_id) else {
+                continue;
+            };
+            if let Some(loop_record) = file.loops.iter().find(|l| l.id == bound.bound) {
+                for oe in &loop_record.edges {
+                    let Some(oriented) = file.oriented_edges.iter().find(|o| o.id == *oe) else {
+                        return false;
+                    };
+                    let Some(edge) = file.edge_curves.iter().find(|e| e.id == oriented.element)
+                    else {
+                        return false;
+                    };
+                    for vertex in [edge.start, edge.end] {
+                        if !file.vertex_points.iter().any(|v| v.id == vertex) {
+                            return false;
+                        }
+                    }
+                }
+            } else if let Some(vertex_loop) = file.vertex_loops.iter().find(|v| v.id == bound.bound)
+            {
+                if !file
+                    .vertex_points
+                    .iter()
+                    .any(|v| v.id == vertex_loop.vertex)
+                {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Id-keyed views over the flat record lists, so shell assembly and body
 /// building stop rescanning them linearly per lookup.
 struct RecordIndex<'a> {
@@ -3188,6 +3239,33 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         ));
         let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
         assert_eq!(bodies.len(), 3, "good bodies survive, bad solid skipped");
+    }
+
+    #[test]
+    fn unbuildable_solid_does_not_contribute_definition_bounds() {
+        let text = QUAD_SHELLS
+            .replace(
+                "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n",
+                "#45=SHAPE_REPRESENTATION('SR',(#76),$);\n",
+            )
+            .replace(
+                "ENDSEC;\nEND-ISO-10303-21;\n",
+                "#70=EDGE_CURVE('',#5,#888,#18,.T.);\n\
+#71=ORIENTED_EDGE('',*,*,#70,.T.);\n\
+#72=EDGE_LOOP('',(#71));\n\
+#73=FACE_BOUND('',#72,.T.);\n\
+#74=ADVANCED_FACE('',(#73),#33,.T.);\n\
+#75=CLOSED_SHELL('',(#74));\n\
+#76=MANIFOLD_SOLID_BREP('',#75);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+            );
+        let file = parse_text(&text);
+        assert!(file.definition_bounds(43).is_none());
+        assert!(
+            file.definition_bodies(43, &Tolerances::spike())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -173,7 +173,8 @@ fn include(bounds: &mut Option<(Point3<f64>, Point3<f64>)>, p: Point3<f64>) {
 /// The assembly facts extracted from one file.
 #[derive(Debug, Default, Clone)]
 pub struct AssemblyModel {
-    /// Products in entity-id order.
+    /// Product definitions in entity-id order, one record per definition;
+    /// definitions sharing a product repeat its metadata.
     pub products: Vec<ProductRecord>,
     /// Occurrences in entity-id order.
     pub occurrences: Vec<OccurrenceRecord>,
@@ -312,7 +313,9 @@ impl MappedFile {
     /// (analytic anchors or spline control points) and faces -> bounds ->
     /// loops -> oriented edges -> edge curves -> vertex points -> points.
     /// Definitions with occurrences recursively include their children's
-    /// bounds, transformed by each occurrence's placement.
+    /// bounds, transformed by each occurrence's placement. Solids and shell
+    /// models whose records reference missing entities are skipped, matching
+    /// body construction.
     pub fn definition_bounds(&self, definition: u64) -> Option<(Point3<f64>, Point3<f64>)> {
         self.definition_bounds_guarded(definition, &mut BTreeSet::new())
     }
@@ -375,7 +378,12 @@ impl MappedFile {
             include(bounds, *p);
         }
         if let Some(solid) = self.solids.iter().find(|s| s.id == item) {
-            if let Some(shell) = self.shells.iter().find(|s| s.id == solid.shell) {
+            let boundaries = std::iter::once(solid.shell).chain(solid.voids.iter().copied());
+            if boundaries
+                .clone()
+                .all(|boundary| crate::brep::shell_records_resolve(self, boundary))
+                && let Some(shell) = self.shells.iter().find(|s| s.id == solid.shell)
+            {
                 for face in &shell.faces {
                     self.accumulate_face_bounds(*face, bounds);
                 }
@@ -389,6 +397,13 @@ impl MappedFile {
             self.accumulate_tessellated_face_bounds(item, bounds);
         }
         if let Some(model) = self.shell_models.iter().find(|m| m.id == item) {
+            if !model
+                .boundaries
+                .iter()
+                .all(|boundary| crate::brep::shell_records_resolve(self, *boundary))
+            {
+                return;
+            }
             for boundary in &model.boundaries {
                 let shell = self.shells.iter().find(|s| s.id == *boundary).or_else(|| {
                     self.oriented_shells
@@ -537,7 +552,7 @@ pub(crate) fn extract_assembly(
     file: &mut MappedFile,
 ) -> Result<(), StepError> {
     let mut assembly = AssemblyModel::default();
-    let mut products: Vec<ProductRecord> = Vec::new();
+    let mut product_info: BTreeMap<u64, ProductRecord> = BTreeMap::new();
     // formation id -> product id; definition id -> formation id.
     let mut formation_product: BTreeMap<u64, u64> = BTreeMap::new();
     let mut definition_formation: BTreeMap<u64, u64> = BTreeMap::new();
@@ -572,14 +587,17 @@ pub(crate) fn extract_assembly(
             } else {
                 raw_name
             };
-            products.push(ProductRecord {
+            product_info.insert(
                 id,
-                definition: 0,
-                identifier,
-                name,
-                description: name_of(2),
-                shape_rep: None,
-            });
+                ProductRecord {
+                    id,
+                    definition: 0,
+                    identifier,
+                    name,
+                    description: name_of(2),
+                    shape_rep: None,
+                },
+            );
         } else if simple
             && (entity.keyword == "product_definition_formation"
                 || entity.keyword == "product_definition_formation_with_specified_source")
@@ -766,15 +784,21 @@ pub(crate) fn extract_assembly(
         }
     }
 
-    // definition -> product (through the formation chain) + shape rep.
+    // One record per product definition: several definitions may share a
+    // formation (and its product), so the product metadata repeats while the
+    // shape representation stays attached to its own definition.
+    let mut products = Vec::new();
     for (&definition, &formation) in &definition_formation {
         let Some(&product_id) = formation_product.get(&formation) else {
             continue;
         };
-        if let Some(product) = products.iter_mut().find(|p| p.id == product_id) {
-            product.definition = definition;
-            product.shape_rep = definition_rep.get(&definition).copied();
-        }
+        let Some(base) = product_info.get(&product_id) else {
+            continue;
+        };
+        let mut product = base.clone();
+        product.definition = definition;
+        product.shape_rep = definition_rep.get(&definition).copied();
+        products.push(product);
     }
     assembly.products = products;
 
@@ -1869,5 +1893,58 @@ transformation&shape_representation_relationship"
         assert_eq!(occurrence.parent_definition, 62);
         assert_eq!(occurrence.child_definition, 82);
         assert_eq!(file.assembly_root(), Some(62));
+    }
+
+    /// Two product definitions can share one formation and product; the
+    /// second definition keeps its own shape representation instead of
+    /// overwriting the first, and a product without any definition is
+    /// ignored like the reference readers ignore it.
+    #[test]
+    fn shared_formation_definitions_and_dangling_products() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=PRODUCT('','shared','',());\n\
+#2=PRODUCT_DEFINITION_FORMATION('','',#1);\n\
+#3=PRODUCT_DEFINITION('child','',#2,$);\n\
+#4=PRODUCT_DEFINITION('root','',#2,$);\n\
+#5=PRODUCT('','dangling','',());\n\
+#6=PRODUCT_DEFINITION_SHAPE('','',#3);\n\
+#7=PRODUCT_DEFINITION_SHAPE('','',#4);\n\
+#8=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#9=DIRECTION('',(0.,0.,1.));\n\
+#10=DIRECTION('',(1.,0.,0.));\n\
+#11=AXIS2_PLACEMENT_3D('',#8,#9,#10);\n\
+#12=PLANE('',#11);\n\
+#13=ADVANCED_FACE('',(),#12,.T.);\n\
+#14=OPEN_SHELL('',(#13));\n\
+#15=SHELL_BASED_SURFACE_MODEL('',(#14));\n\
+#16=SHAPE_REPRESENTATION('child',(#15),$);\n\
+#17=SHAPE_REPRESENTATION('root',(#11),$);\n\
+#18=SHAPE_DEFINITION_REPRESENTATION(#6,#16);\n\
+#19=SHAPE_DEFINITION_REPRESENTATION(#7,#17);\n\
+#20=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','turbine_1','',#4,#3,$);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let mut driver = crate::parser::Driver::new();
+        let mut mapper = GeometryMapper::new();
+        driver.feed(text.as_bytes(), &mut mapper).unwrap();
+        driver.finish(&mut mapper).unwrap();
+        let file = mapper.finalize().unwrap();
+
+        assert_eq!(file.assembly_root(), Some(4));
+        assert_eq!(file.assembly().products.len(), 2);
+        let child = file.product_of_definition(3).expect("child definition");
+        assert_eq!((child.name.as_str(), child.shape_rep), ("shared", Some(16)));
+        let root = file.product_of_definition(4).expect("root definition");
+        assert_eq!((root.name.as_str(), root.shape_rep), ("shared", Some(17)));
+        let tolerances = ocad_math::Tolerances::spike();
+        assert_eq!(file.definition_bodies(3, &tolerances).unwrap().len(), 1);
+        assert!(file.definition_bodies(4, &tolerances).unwrap().is_empty());
+        assert_eq!(file.instantiated_bodies(&tolerances).unwrap().len(), 1);
+        let tree = crate::assembly_tree::assembly_product_tree(&file, &tolerances)
+            .unwrap()
+            .expect("assembly tree");
+        assert_eq!(tree.name, "shared");
+        assert_eq!(tree.children.len(), 1);
+        assert_eq!(tree.children[0].child.name, "shared");
+        assert_eq!(tree.children[0].child.parts.len(), 1);
     }
 }
