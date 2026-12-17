@@ -224,7 +224,10 @@ fn attach(engine: &mut SplitEngine, request: &PcurveRequest) {
     }
     if let Some(image) = input_image(engine, edge, face, segment) {
         let tolerance = engine.table.tolerance_of(edge);
-        engine.table.attach_pcurve(edge, face, image, tolerance);
+        let range = engine.table.row(edge).edge_range.unwrap_or((0.0, 0.0));
+        engine
+            .table
+            .attach_pcurve(edge, face, image, tolerance, range);
         if section {
             update_vertices(engine, edge, face);
         }
@@ -251,7 +254,9 @@ fn attach(engine: &mut SplitEngine, request: &PcurveRequest) {
         for v in vertices {
             engine.table.grow_vertex_tolerance(v, tolerance);
         }
-        engine.table.attach_pcurve(edge, face, image, tolerance);
+        engine
+            .table
+            .attach_pcurve(edge, face, image, tolerance, range);
         return;
     }
     let window = face_window(engine, face);
@@ -262,7 +267,7 @@ fn attach(engine: &mut SplitEngine, request: &PcurveRequest) {
     engine.table.grow_edge_tolerance(edge, image.tolerance);
     engine
         .table
-        .attach_pcurve(edge, face, placed, image.tolerance);
+        .attach_pcurve(edge, face, placed, image.tolerance, range);
     if section {
         update_vertices(engine, edge, face);
     }

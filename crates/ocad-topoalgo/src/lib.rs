@@ -16,6 +16,7 @@ pub mod measure;
 mod pairscan;
 mod pcurves;
 mod phases;
+mod process_de;
 pub mod projection;
 pub mod shrink;
 

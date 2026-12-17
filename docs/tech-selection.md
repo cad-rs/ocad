@@ -7318,3 +7318,94 @@ layers/workspace tests/几何恒等 36/36).
 ocad-topoalgo **64 lib** (projection 10 + pcurves 3) + pf_ref_smoke 2 +
 pf_spline_twin 5 + pf_staged 2; clippy 全绿; `cargo xtask ci` 全绿
 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
+
+### 27.22 ProcessDE 相位: 极点退化边分片与 2D 像铺设 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 只读)**:
+
+- 相位序: `BOPAlgo_PaveFiller.cxx` L336-355 (`MakePCurves` 后为
+  `ProcessDE`, 其间有 `CheckSelfInterference`/`UpdateInterfsWithSDVertices`
+  不改变表).
+- `BOPAlgo_PaveFiller_8.cxx`: L54-131 `ProcessDE` (源边带退化标记
+  遍历; 标记指向面 → `FindPaveBlocks`), L135-159 `FindPaveBlocks`
+  (面册 In/On/Sc 顺序收集端点过退化顶点的块), L163-214
+  `MakeSplitEdge` (逐块: 端点新形状或块数 >1 → 建新边行并重定向;
+  否则释放单块), L224-333 `FillPaves` (退化边 2D 像与过顶点块的
+  2D 像求交; 无交点时把过顶点端点的 2D 像投影到退化像上; 2D 线
+  不裁剪、其它曲线按参数范围裁剪; 容差 `aTolInt=max(PConfusion,
+  URes, VRes)`, `aTolCmp=max(PConfusion, 行方向 U/V Res)`), L335-358
+  `MakeSplitEdge1` (裁剪 2D 像范围至块参数, 容差 1e-7), L368-393
+  `AddSplitPoint` (严格内点 + 参数容差去重).
+- `BOPDS_DS.cxx` L429-473 `ChangePaveBlocks`/`InitPaveBlocks` (退化边
+  单顶点也生成一块 [f,l] 区间), L1660-1760 退化边标记；`Precision::
+  PConfusion()=Confusion*0.01=1e-9` (rcad-pro 端口取 1e-7, 以 OCCT
+  源码为准); `GeomAdaptor_Surface::UResolution/VResolution` 公式
+  (球/柱/环 `2*asin(R3d/(2R))`, 锥无界 v 取 `Parametric(R3d)=R3d*0.01`,
+  平面/柱/锥 v 取 R3d).
+- 退化边 2D 像约定由 OCCT 探针实测 (`BRepPrimAPI_MakeSphere`): 球极
+  点边无 3D 曲线, 边参数范围 [0, 2π], 面上 2D 像为水平线 v=±π/2 从
+  u=0 到 u=2π; 顶点朝向决定参数首末.
+- rcad-pro 结构参考: `libs/rcad-algo/src/bop/algo/pave_filler.rs`
+  `process_de`; 本实现按 ocad 行/段/面册模型原创重写.
+- 其它开源项目对照: openNURBS 以 "singular trim" (`m_ei=-1`,
+  `m_vi[0]==m_vi[1]`, 无 3D 边) 表示极点坍缩, 拓扑漫游跳过 singular
+  trim 组; truck-shapeops (SolidCraft vendor 补丁) 在投影失败时退到
+  最近参数并把端点吸附到容差内 — 对应本实现保留 "退化边行 + 面参数
+  像" 参考模型, 并在 FillPaves 无交点时走端点投影兜底.
+
+**快照对账**: `after_ProcessDE` 与 `after_MakePCurves` 在 77 案所有
+字段完全一致 (计数/顶点/面册/逐边 `edge_pb`, 含 P009/P016/P025 的
+极点退化边 flag=15, nPB=0). 因此本相位在解析 77 案上行为正确即"无
+可见变化": 退化边被过顶点块命中后重算 2D 交点无内点, 单块旧顶点被
+释放.
+
+**落地**:
+
+1. `ledger.rs`: `FacePcurve` 增 `range` (退化边的面参数窗, 普通边为
+   边区间); `EdgeSegment::append_bypass_cut` (退化边同一顶点多参数切
+   点绕过顶点栅栏); `extend_segments` 同步 `segment_group`;
+   `clear_edge_pool`; `push_degenerate_split_edge` (退化分片边行: 无
+   3D 曲线占位, `edge_range=块参数区间`, 标记指向面, 容差 1e-7).
+2. `process_de.rs` (新): `run_process_de` 遍历源边带标记者;
+   `pole_image` (球极点 v=±π/2, 锥顶点 v=0; 纬度线 u∈[0,2π]);
+   `ensure_pole_pcurve` 按需推导并挂表; `ensure_pole_segment` 懒建
+   单块; `find_blocks_through` (In/On/Sc 顺序); `surface_resolutions`
+   按参考 U/V 解析度公式; `fill_pole_splits` (2D 交点: 解析类型走
+   `ocad-geomalgo::gcc_ana::int_ana2d::AnaIntersection` (线-线/线-圆/
+   线-二次曲线, 参数取退化线参数), 样条/拟合像走符号距离采样+二分
+   根/黄金分割切点; 2D 线像不裁剪, 其它按范围裁剪并对圆/椭圆按角度
+   取周期代表; 无交点时把块在退化顶点的端点 2D 像投到退化线上);
+   `add_split_point` (严格内点 + 参数容差去重);
+   `resplit_pole_pool`; `rewrite_pole_edges` (多块或端点新行 → 建新
+   退化边行并挂裁剪范围 2D 像; 单块旧顶点 → 释放池); 无面退化边走
+   `process_loose_pole` 重定向新行.
+3. `projection.rs`: 顺带修正球面大圆闭环形式 — 等纬圆经 `parallel_circle_image`
+   (法向平行极轴), 子午圆仅当圆平面含极轴 (法向垂直极轴) 走
+   `meridian_circle_image`, 斜交大圆交给拟合; 补赤道单测.
+4. `engine.rs`/`phases.rs`/`lib.rs`: `Phase::ProcessDe` 分派到
+   `process_de::run_process_de`.
+5. `tests/pf_staged.rs`: `COVERED` 与 `EF_COVERED` 加 `Phase::ProcessDe`.
+6. `process_de.rs` 单测 6 个: 球/锥极点像; 穿越像切分为两片并裁剪像
+   范围; 平行/不交像走端点投影切分; 拟合样条像切分; 偏心柱面案中
+   过顶点块命中但不产生分片且释放极边池.
+
+**分歧/挂账**:
+
+- 退化边 2D 像由曲面+顶点解析推导 (球/锥) 挂在拆分表, 输入体本身不
+  存退化像; 其它曲面类型无极点像 (`pole_image` 返回空, 走释放路径).
+- FillPaves 的 2D 求交用解析闭式 + 容差过滤, 非闭式像用采样/二分;
+  圆/椭圆裁剪按角度周期判定; 抛物线/双曲线不做参数范围过滤 (仅解析
+  交点).
+- 新分片退化边行只入拆分表 (`curve=None`, `edge_range=块范围`, 标记
+  指向面, 容差 1e-7), 不写回 `Body`; 后续 Builder 接入时需按退化边
+  行直接取面参数像.
+- 无面退化边分支只做新行重定向; 77 案未涉及.
+-  degenerate pcurve 只在 ProcessDE 按需挂表 (MakePCurves 不为退化边
+  铺像, 与参考面册不含退化块一致).
+- 容差基值取 OCCT 源码 `PConfusion()=1e-9`; rcad-pro 端口用 1e-7,
+  记录为有意分歧.
+
+**验证**: `pf_staged` **77/77 零 DIFF (ProcessDe 入 COVERED/EF_COVERED)**;
+ocad-topoalgo **70 lib** (process_de 6 + projection 10 + pcurves 3 ...);
+clippy 全绿; `cargo xtask ci` 全绿 (rustfmt/clippy/layers/workspace
+tests/几何恒等 36/36).

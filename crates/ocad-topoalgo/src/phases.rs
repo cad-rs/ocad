@@ -70,6 +70,7 @@ pub(crate) fn run_phase(engine: &mut crate::engine::SplitEngine, phase: crate::e
         crate::engine::Phase::MakeSplitEdges => phase_make_split_edges(engine),
         crate::engine::Phase::MakeBlocks => crate::make_blocks::run_make_blocks(engine),
         crate::engine::Phase::MakePcurves => crate::pcurves::run_make_pcurves(engine),
+        crate::engine::Phase::ProcessDe => crate::process_de::run_process_de(engine),
         _ => {}
     }
 }

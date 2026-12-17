@@ -247,6 +247,13 @@ impl EdgeSegment {
         }
     }
 
+    /// Appends an interior cut without the vertex fence: a degenerate
+    /// edge splits at several parameters of its single vertex, so the
+    /// fence keyed by vertex row cannot arbitrate those cuts.
+    pub fn append_bypass_cut(&mut self, cut: EdgeCut) {
+        self.extra_cuts.push(cut);
+    }
+
     /// Removes the interior cut of `vertex`, releasing its fence so a
     /// later append of the same vertex is accepted again.
     pub fn remove_extra_cut(&mut self, vertex: RowId) {
@@ -544,8 +551,11 @@ pub struct FacePcurve {
     pub edge: RowId,
     /// The face row whose carrier the image lives on.
     pub face: RowId,
-    /// The 2D image, over the edge row's own parameter range.
+    /// The 2D image, evaluated at the edge row's own parameter.
     pub curve: Curve2,
+    /// The image parameter range: the edge row's range, or the face
+    /// parameter window of a degenerate pole edge.
+    pub range: (f64, f64),
     /// The reached 3D deviation between the edge curve and the lifted
     /// image.
     pub tolerance: f64,
@@ -1180,6 +1190,7 @@ impl SplitTable {
             self.segments.push(seg);
             ids.push(SegmentId((self.segments.len() - 1) as u32));
         }
+        self.segment_group.resize(self.segments.len(), None);
         ids
     }
 
@@ -1787,6 +1798,44 @@ impl SplitTable {
         &mut self.section_curves
     }
 
+    /// Releases an edge row's segment pool: the slot is forgotten so the
+    /// row reads as unsegmented again (the reference's empty-list
+    /// release of untouched edge rows).
+    pub fn clear_edge_pool(&mut self, edge: RowId) {
+        if let Some(slot) = self.rows[edge.0 as usize].segments_slot.take() {
+            self.pools[slot].clear();
+        }
+    }
+
+    /// Appends a split edge row of a degenerate pole edge: one placeholder
+    /// curve (none), the face-parameter range `range` as the edge range,
+    /// the end vertices, and the degenerate marker carrying `face`.
+    pub fn push_degenerate_split_edge(
+        &mut self,
+        face: RowId,
+        v_start: RowId,
+        v_end: RowId,
+        range: (f64, f64),
+        tolerance: f64,
+    ) -> RowId {
+        let p_start = self.vertex_point(v_start);
+        let mut bounds = Bounds::around_point(p_start, tolerance + 1.0e-7);
+        if v_end != v_start {
+            bounds.add_point(self.vertex_point(v_end));
+        }
+        let id = self.push_row(RowKind::Edge, u8::MAX, u32::MAX, bounds, tolerance);
+        self.vertex_edges.push(Vec::new());
+        let row = &mut self.rows[id.0 as usize];
+        row.edge_range = Some(range);
+        row.sub_rows = if v_start == v_end {
+            vec![v_start]
+        } else {
+            vec![v_start, v_end]
+        };
+        row.flag = Some(face);
+        id
+    }
+
     // -- pcurves ---------------------------------------------------------
 
     /// The pcurve of an edge row on a face row, once attached.
@@ -1802,12 +1851,20 @@ impl SplitTable {
     }
 
     /// Attaches the pcurve of `edge` on `face`, replacing an earlier one.
-    pub fn attach_pcurve(&mut self, edge: RowId, face: RowId, curve: Curve2, tolerance: f64) {
+    pub fn attach_pcurve(
+        &mut self,
+        edge: RowId,
+        face: RowId,
+        curve: Curve2,
+        tolerance: f64,
+        range: (f64, f64),
+    ) {
         let key = (edge.0, face.0);
         let entry = FacePcurve {
             edge,
             face,
             curve,
+            range,
             tolerance,
         };
         match self.pcurve_index.get(&key) {

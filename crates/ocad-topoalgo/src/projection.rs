@@ -277,16 +277,18 @@ fn closed_form_image(surface: &Surface, curve: &Curve3, range: (f64, f64)) -> Op
         }
         (Surface::Sphere(sp), Curve3::Circle(c)) => {
             if (c.center() - sp.center()).norm() <= CONFUSION {
-                // A great circle: a meridian when its plane holds the
-                // polar axis, the equator when it does not.
-                let mut radial = c.x_dir() - c.x_dir().dot(&sp.z_dir()) * sp.z_dir();
-                if radial.norm() <= 1.0e-12 {
-                    radial = c.y_dir() - c.y_dir().dot(&sp.z_dir()) * sp.z_dir();
-                }
-                if radial.norm() <= 1.0e-12 {
+                // A great circle: the equator when its plane is normal to
+                // the polar axis, a meridian when the plane holds the axis
+                // (normal perpendicular to it); a tilted great circle has
+                // no affine image.
+                if parallel(&c.normal(), &sp.z_dir()) {
                     return parallel_circle_image(surface, c, range);
                 }
-                return meridian_circle_image(surface, c, &sp.z_dir(), range);
+                let normal_dot = c.normal().dot(&sp.z_dir());
+                if normal_dot.abs() <= ANGULAR {
+                    return meridian_circle_image(surface, c, &sp.z_dir(), range);
+                }
+                return None;
             }
             if !parallel(&c.normal(), &sp.z_dir()) {
                 return None;
@@ -686,6 +688,16 @@ mod tests {
         let uv = image.curve.value(1.0).unwrap();
         assert!((uv.x - 1.0).abs() < 1.0e-12 && (uv.y - 0.6435011087932844).abs() < 1.0e-12);
         assert_lifted(&sphere, &latitude, range, &image);
+
+        let equator = circle(Point3::origin(), x, y, 5.0);
+        let image = project_curve(&sphere, &equator, (0.3, 2.0), TIGHT).unwrap();
+        assert!(matches!(image.curve, Curve2::Line(_)));
+        let uv = image.curve.value(0.7).unwrap();
+        assert!(
+            (uv.x - 0.7).abs() < 1.0e-12 && uv.y.abs() < 1.0e-12,
+            "{uv:?}"
+        );
+        assert_lifted(&sphere, &equator, (0.3, 2.0), &image);
     }
 
     #[test]

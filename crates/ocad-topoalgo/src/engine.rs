@@ -254,7 +254,8 @@ impl SplitEngine {
                 | Phase::Ff
                 | Phase::MakeSplitEdges
                 | Phase::MakeBlocks
-                | Phase::MakePcurves => crate::phases::run_phase(self, phase),
+                | Phase::MakePcurves
+                | Phase::ProcessDe => crate::phases::run_phase(self, phase),
                 _ => self.phase_stub(phase)?,
             }
             report.summaries.push((phase, self.summary()));
