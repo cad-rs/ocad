@@ -1243,6 +1243,70 @@ impl SplitTable {
         self.groups.len()
     }
 
+    /// Merges the groups owning any of `segments` (and the segments
+    /// themselves) into one common group, preserving the union of their
+    /// shared faces; the smallest original edge row leads. Answers the
+    /// merged group's id.
+    pub fn merge_into_group(&mut self, segments: &[SegmentId]) -> Option<GroupId> {
+        if segments.is_empty() {
+            return None;
+        }
+        let mut gids: Vec<GroupId> = Vec::new();
+        for &s in segments {
+            if let Some(g) = self.group_of(s)
+                && !gids.contains(&g)
+            {
+                gids.push(g);
+            }
+        }
+        let mut merged_tol = 0.0f64;
+        let mut members: Vec<SegmentId> = Vec::new();
+        let mut faces: Vec<RowId> = Vec::new();
+        for &g in &gids {
+            let group = &self.groups[g.0 as usize];
+            merged_tol = merged_tol.max(group.tolerance);
+            for &m in group.members() {
+                if !members.contains(&m) {
+                    members.push(m);
+                }
+            }
+            for &f in &group.faces {
+                if !faces.contains(&f) {
+                    faces.push(f);
+                }
+            }
+        }
+        for &s in segments {
+            if !members.contains(&s) {
+                members.push(s);
+            }
+        }
+        let gid = match gids.first() {
+            Some(&g) => g,
+            None => {
+                self.groups.push(CommonGroup::default());
+                GroupId((self.groups.len() - 1) as u32)
+            }
+        };
+        for &g in &gids {
+            if g != gid {
+                self.groups[g.0 as usize].members.clear();
+                self.groups[g.0 as usize].faces.clear();
+                self.groups[g.0 as usize].tolerance = 0.0;
+            }
+        }
+        members.sort_by_key(|m| (self.segment(*m).original_edge.0, m.0));
+        self.segment_group.resize(self.segments.len(), None);
+        for &m in &members {
+            self.segment_group[m.0 as usize] = Some(gid);
+        }
+        let group = &mut self.groups[gid.0 as usize];
+        group.members = members;
+        group.faces = faces;
+        group.tolerance = merged_tol;
+        Some(gid)
+    }
+
     /// Sets the group tolerance (monotonic: the tolerance only grows).
     pub fn set_group_tolerance(&mut self, id: GroupId, tolerance: f64) {
         let group = &mut self.groups[id.0 as usize];

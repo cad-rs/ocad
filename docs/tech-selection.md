@@ -6510,3 +6510,100 @@ RepeatIntersection 重跑 VF (薄板×盒: VF 4→8, 四角容差 2e-7→4.5e-7,
 对: 目标点移到三球均值, 容差覆盖增长球); ocad-topoalgo 44 lib +
 pf_ref_smoke 2 + pf_spline_twin 5; ocad-build 22 (含 4 nurbs 参考真值);
 `cargo xtask ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36).
+
+### 27.12 强制边-边与边-面: 同界段重扫、骑面印记与容差补查 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 只读回源; 多源调研)**:
+
+- OCCT `BOPAlgo_PaveFiller_3.cxx` `ForceInterfEE` (L997-1370):
+  1) 对所有 `HasInterf` 的源顶点 `InitPaveBlocksForVertex` (补建未初始化
+     边的 pave block 池); 2) 遍历源边非退化且已有 pave block 的池, 取
+     `RealPaveBlock` (同位组代表) 用 fence 去重, 按**包围顶点对**建
+     `IndexedDataMap<BOPDS_Pair, List<PB>>` (BOPDS_Pair 相等性不分端点
+     顺序); 3) 每桶 ≥2 段时对全部 i<j: 两段均已属同一 CB → 跳; 同操作数
+     边对仅当两顶点皆新/属他操作数时保留 (本次操作获得的共享顶点);
+     中点位切线 `aPm/aVTgt1` 失效则跳; 若非双直线, 把 `aPm` 投到边2
+     裁剪曲线 (`ProjPC` 用边区间), 投影切线夹角 |cos| < 0.9063 则
+     `bUseAddTol=false`; fuzzy = `myFuzzyValue + (bUseAddTol ? 2*max(容差
+     两顶点) : 0)` (SICheck 模式取 myFuzzyValue); `IntTools_EdgeEdge::
+     SetFuzzyValue` 钳到 ≥ Confusion, `myTol1 = tolE1 + fuzzy/2`,
+     `myTol = tol1+tol2`; 4) 结果只收 **恰好 1 个且 Type==EDGE** 的
+     公共部: 追加 `BOPDS_InterfEE` + `AddInterf(nE1,nE2)`; 为两段及其
+     既有 CB 的全部成员做对称 FillMap, `PerformCommonBlocks` 按连通分量
+     建/并 CB (face 列表取旧 CB 并集去重, 组容差由 ComputeToleranceOfCB
+     重算).
+- OCCT `BOPAlgo_PaveFiller_5.cxx` `ForceInterfEF` (L772-1140) +
+  `BOPAlgo_EdgeFace` (L55-160):
+  1) 收集全部源边非退化非 degenerate 池的 `RealPaveBlock` (IndexedMap
+     首次序去重); 2) 无有效 shrunk data 先 `FillShrunkData` (失败即无
+     盒跳过); 3) 遍历源面 (`HasReference` 有面册), 以面盒选 shrunk 盒
+     相交的 PB; 跳过已在面 ON/IN/SC PB 集内的 PB; 要求 PB 两端顶点都在
+     面顶点集 (面 ON/IN/SC 顶点 + 面 ON/IN/SC PB 端点); 取边 (PB 有附加
+     边用附加边否则原边, 后者同操作数跳); 4) 在 shrunk 区间
+     `IntermediatePoint(ts1,ts2) = (1-0.43213918)*ts1 + 0.43213918*ts2`
+     取点/切线 (+切向量近零跳), 投到面曲面得 (U,V,dist); 判据
+     `aTolCheck = 2*max(容差两顶点)`; `dist > aTolCheck + myFuzzyValue`
+     跳; `IsPointInFace(P2d)` 为**严格 IN** (非 OUT 且非 ON; FClass2d
+     用面容差); 非(平面×直线)时残余向量与切线 |cos| > 0.4226 则
+     `bUseAddTol=false`; 5) `aTolAdd` = shrunk 两端点投影距中 `< aTolCheck`
+     的最大者, >0 时减去 `tolE+tolF` 下限 0; 6) `bIntersect = aTolAdd > 0
+     || !myFPBDone[face].Contains(PB)` (myFPBDone 由 PerformEF 候选准备
+     时登记 submitted (face, PB) 对); 候选 fuzzy =
+     `max(myFuzzyValue + aTolAdd, Confusion)`; EdgeFace 求解器 criteria =
+     `(tolE+fuzz/2)+(tolF+fuzz/2) = tolE+tolF+fuzz` (spline 分支 100 比例
+     阈另算, 本子集走解析公式), solver range = PB 全区间; 7) 结果只收
+     恰好 1 个且 Type==EDGE (Ride): 追加 `BOPDS_InterfEF` (theAddInterf
+     真时) + AddInterf; `FaceInfo.In.PaveBlocks` 加该 PB;
+     FillMap(PB→面) → `PerformCommonBlocks` 把面并入 PB 所在 CB (无 CB
+     则新建单段 CB 挂 face).
+- 其余开源参考调研: rcad-pro 活动 `libs/` 无 PaveFiller 强制相位移植
+  (仅 temp worktree 的旧切片), 按引擎层权威以 OCCT 为准; 几何求解复用
+  我们已有的闭式 EE 核 (line/line·line/circle·circle/circle) 与
+  `ef::edge_face_parts` (BeanFace 闭式臂), 与参考数值求解语义对齐点:
+  EdgeEdge fuzzy 折半入两边容差, EdgeFace criteria 含整 fuzzy.
+
+**落地**:
+
+1. `engine.rs`: `SplitEngine` 加 `ef_done: BTreeSet<(RowId, SegmentId)>`
+   (参考 `myFPBDone` 的等价); run 分派 ForceEe/ForceEf 落地.
+2. `phases.rs` `phase_ef`: 候选准备在 `bounds_overlap` 通过后登记
+   `(face, segment)` 到 `ef_done` (含随后无公共部的段 — 参考在求解前
+   写入 fence).
+3. `phases.rs` `phase_force_ee`: 干扰源顶点补建段池 → 源边段池
+   `real_segment` 去重按无向端点对分桶 → 逐对做同操作数/同组/切线投影
+   过滤 (0.9063 阈) → fuzzy = `max(fuzzy,CONFUSION) + (bUseAddTol ?
+   2*max(容差顶点):0)` 调 `intersect_segments` → 只收单 Ride 公共部,
+   记 `ContactEe` (new_vertex=None)、`add_interference`、
+   `merge_into_group(&[pb1,pb2])`.
+4. `phases.rs` `phase_force_ef`: 源边段池 `real_segment` 首次序收集 →
+   shrunk data 缺失/失效重算, 无盒跳过 → 面循环建 aMVF/面块集, 盒相交
+   过滤 + 面块集跳过 + 端点必在面顶点集 + 附加边/原边同操作数规则 →
+   shrunk 中位 (0.43213918 偏置) 投影面曲面, 距阈 `2*max(vtol)+fuzzy`,
+   严格 IN 域判定, 非(平面×直线)残余夹角 0.4226 阈, 端点投影距离
+   `aTolAdd` (扣 tolE+tolF) → `aTolAdd>0 || !ef_done.contains((face,pb))`
+   才入候选 → 第二阶段按 PB 全区间、criteria = tolE+tolF+`max(fuzzy+
+   aTolAdd,CONFUSION)` 调 `edge_face_parts`, 只收单 Ride: 记
+   `ContactEf` (Ride, new_vertex=None)、`add_interference`、面
+   `sides.blocks_in` 加 PB、PB 所在/新建同组 `group_append_faces(face)`.
+5. `ledger.rs`: `group_count`/`set_group_tolerance`/`merge_into_group`
+   (并组合成员+共享面并集, 最小原始边首, 更新 segment_group; 被并旧组
+   清空留槽, 后续迭代跳过空组); `update_interfs_with_sd_vertices` 已在
+   27.11; merge 供 ForceEE 使用.
+6. 门禁: `COVERED` 与 `EF_COVERED` 同加 `ForceEe`/`ForceEf`; 参考 77
+   案在 `after_ForceInterfEE`/`after_ForceInterfEF` 全部摘要字段零变化
+   (逐项 diff 含 interf_pairs 为空), 我们的两相位在 77 案同样零 DIFF.
+
+**分歧/挂账**: 组容差计算仍是 ComputeToleranceOfCB (27.5, 第 4 站),
+`merge_into_group` 保留组容差 max 占位为零; `ef_done` 记录 (face,
+segment) 池段 id, 参考记 (face, PB) 句柄 — 当前分段/组代表一致, 后续
+MakeBlocks 接入时需随段切分同步; 初相 (phase_ee/ef) 的 solver fuzzy 仍按
+既有 raw fuzzy 口径 (已录), 强制相位按参考 `myFuzzyValue = max(fuzzy,
+Confusion)` 口径; 空组槽不回收 (GroupId 稳定, 摘要不涉组顺序).
+
+**验证**: `pf_staged` **77/77 零 DIFF (ForceEe/ForceEf 站入
+COVERED/EF_COVERED)**; 新增单测 2: 近重叠盒 (offset 2.5e-7, VV 融合
+4 角, 竖棱共享端点对) ForceEE 从 ee=0→4 骑面接触且组并、保留共享面;
+薄板×盒 ForceEF 在 repeat 容差增长后从 ef=4→8 记录远面骑面接触、
+face IN 记段、其余计数不变; ocad-topoalgo 46 lib + pf_ref_smoke 2 +
+pf_spline_twin 5; ocad-build 22; `cargo xtask ci` 全绿
+(rustfmt/clippy/layers/workspace tests/几何恒等 36).

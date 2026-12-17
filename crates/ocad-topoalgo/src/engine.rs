@@ -8,10 +8,12 @@
 //!
 //! Kernel crate: pure computation (chapter 6, rule 4).
 
+use std::collections::BTreeSet;
+
 use nalgebra::Point3;
 use ocad_brep::Body;
 
-use crate::ledger::{LedgerError, RowId, RowKind, SplitTable, SplitTolerance};
+use crate::ledger::{LedgerError, RowId, RowKind, SegmentId, SplitTable, SplitTolerance};
 
 /// One phase of the intersection stage, in execution order. The string
 /// labels are the reference stage names — the alignment contract's
@@ -217,6 +219,10 @@ pub struct SplitEngine {
     pub bodies: [Body; 2],
     /// Phases the run stops after (diagnostic hook).
     pub stop_after: Option<Phase>,
+    /// The face/pave-block pairs submitted to the edge/face phase (the
+    /// reference's done fence; the forced edge/face pass skips them
+    /// unless its tolerance addition makes a re-run necessary).
+    pub(crate) ef_done: BTreeSet<(RowId, SegmentId)>,
 }
 
 impl SplitEngine {
@@ -226,6 +232,7 @@ impl SplitEngine {
             table: SplitTable::load(a, b, tolerance)?,
             bodies: [a.clone(), b.clone()],
             stop_after: None,
+            ef_done: BTreeSet::new(),
         })
     }
 
@@ -241,7 +248,9 @@ impl SplitEngine {
                 | Phase::Ee
                 | Phase::Vf
                 | Phase::Ef
-                | Phase::RepeatIntersection => crate::phases::run_phase(self, phase),
+                | Phase::RepeatIntersection
+                | Phase::ForceEe
+                | Phase::ForceEf => crate::phases::run_phase(self, phase),
                 _ => self.phase_stub(phase)?,
             }
             report.summaries.push((phase, self.summary()));
