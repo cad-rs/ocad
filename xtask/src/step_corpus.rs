@@ -61,6 +61,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "import" => cmd_import(&args[1..]),
         "write-roundtrip" => cmd_write_roundtrip(&args[1..]),
         "mesh" => crate::step_mesh::run(&args[1..]),
+        "coverage" => crate::step_coverage::run(&args[1..]),
         other => Err(format!("unknown step-corpus command {other}; {}", usage())),
     }
 }

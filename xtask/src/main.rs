@@ -42,6 +42,7 @@ mod ref_topology;
 mod ssi_corpus;
 mod ssi_score;
 mod step_corpus;
+mod step_coverage;
 mod step_freeform;
 mod step_heal;
 mod step_mesh;

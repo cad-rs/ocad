@@ -1,0 +1,1011 @@
+//! STEP entity-coverage ledger over a corpus: counts every entity keyword
+//! across the corpus files (parser only, no geometry mapping), classifies
+//! each against this crate's read/write support table, and emits a tracking
+//! report. The classification tables below ARE the maturity ledger — extend
+//! them as slices land, and the unknown catch-all keeps the ledger honest.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+
+use ocad_step::{CountingSink, Driver};
+
+/// Read support: the reader turns the entity into geometry, topology,
+/// assembly, unit or style state (or consumes it structurally).
+const READ: &[&str] = &[
+    // Geometry.
+    "cartesian_point",
+    "direction",
+    "vector",
+    "axis1_placement",
+    "axis2_placement_2d",
+    "axis2_placement_3d",
+    "line",
+    "circle",
+    "ellipse",
+    "parabola",
+    "hyperbola",
+    "trimmed_curve",
+    "pcurve",
+    "definitional_representation",
+    "surface_curve",
+    "seam_curve",
+    "intersection_curve",
+    "b_spline_curve_with_knots",
+    "rational_b_spline_curve",
+    "uniform_curve",
+    "quasi_uniform_curve",
+    "bezier_curve",
+    "b_spline_surface_with_knots",
+    "rational_b_spline_surface",
+    "uniform_surface",
+    "quasi_uniform_surface",
+    "bezier_surface",
+    "plane",
+    "cylindrical_surface",
+    "conical_surface",
+    "spherical_surface",
+    "toroidal_surface",
+    "degenerate_toroidal_surface",
+    "rectangular_trimmed_surface",
+    "surface_of_revolution",
+    "surface_of_linear_extrusion",
+    "offset_surface",
+    // Topology.
+    "advanced_face",
+    "face_surface",
+    "face_bound",
+    "face_outer_bound",
+    "edge_loop",
+    "vertex_loop",
+    "oriented_edge",
+    "edge_curve",
+    "vertex_point",
+    "manifold_solid_brep",
+    "brep_with_voids",
+    "closed_shell",
+    "open_shell",
+    "oriented_closed_shell",
+    "oriented_open_shell",
+    "shell_based_surface_model",
+    "shape_representation",
+    // Structure: representations and their links.
+    "representation",
+    "property_definition_representation",
+    "advanced_brep_shape_representation",
+    "manifold_surface_shape_representation",
+    // Assembly chain (both CCD subtypes included).
+    "product",
+    "product_definition",
+    "product_definition_with_associated_documents",
+    "product_definition_formation",
+    "product_definition_formation_with_specified_source",
+    "product_definition_shape",
+    "shape_definition_representation",
+    "next_assembly_usage_occurrence",
+    "context_dependent_shape_representation",
+    "item_defined_transformation",
+    "representation_relationship",
+    "representation_relationship_with_transformation",
+    "shape_representation_relationship",
+    // Units and contexts.
+    "si_unit",
+    "conversion_based_unit",
+    "length_measure_with_unit",
+    "plane_angle_measure_with_unit",
+    "uncertainty_measure_with_unit",
+    "dimensional_exponents",
+    "geometric_representation_context",
+    "parametric_representation_context",
+    "global_unit_assigned_context",
+    "global_uncertainty_assigned_context",
+    "representation_context",
+    // Styles and layers.
+    "styled_item",
+    "over_riding_styled_item",
+    "presentation_layer_assignment",
+    "colour_rgb",
+    "presentation_style_assignment",
+    "surface_style_usage",
+    "surface_side_style",
+    "surface_style_fill_area",
+    "fill_area_style",
+    "fill_area_style_colour",
+];
+
+/// Known gaps: geometry or structure is lost when these are present.
+const GAP: &[&str] = &[
+    "composite_curve",
+    "composite_curve_segment",
+    "swept_surface",
+    "offset_curve_3d",
+    "curve_replica",
+    "surface_replica",
+    "degenerate_pcurve",
+    "mapped_item",
+    "representation_map",
+    "b_spline_curve",
+    "b_spline_surface",
+    "oriented_face",
+    "poly_loop",
+    "faceted_brep",
+    // Constructive/wireframe geometry the mapper does not build yet.
+    "curve_bounded_surface",
+    "polyline",
+    "geometric_curve_set",
+    "geometric_set",
+    "outer_boundary_curve",
+    "boundary_curve",
+    "edge_based_wireframe_model",
+    "boolean_result",
+    "circular_closed_profile",
+    "right_circular_cone",
+    "right_circular_cylinder",
+    "connected_edge_set",
+    "geometrically_bounded_2d_wireframe_representation",
+    // AP242 design-feature / history records.
+    "constructive_geometry_representation",
+    "constructive_geometry_representation_relationship",
+    "centre_of_symmetry",
+    "shape_representation_with_parameters",
+    "feature_component_definition",
+    "feature_component_relationship",
+    "path_feature_component",
+    "parametric_extruded_face_solid",
+    "edge_blend_fillet_fixed_radius",
+    "functional_parametric_history_model",
+    "hole_bottom",
+    "operation_sequence",
+    "make_from_usage_option",
+    "imported_reference_element",
+    "shape_defining_relationship",
+    "shape_aspect_associativity",
+    "shape_aspect_deriving_relationship",
+    "composite_group_shape_aspect",
+    "product_definition_formation_relationship",
+    // PMI links and values.
+    "measure_with_unit",
+    "tolerance_value",
+    "geometric_item_specific_usage",
+    "characterized_item_within_representation",
+    "item_identified_representation_usage",
+    // Analysis (FEA) records.
+    "node",
+    "node_set",
+    "node_group",
+    "freedoms_list",
+    "freedom_and_coefficient",
+    "result",
+    "state",
+    "state_relationship",
+    "calculated_state",
+    "specified_state",
+    "output_request_state",
+    "control",
+    "control_result_relationship",
+    "dummy_node",
+    "analysis_item_within_representation",
+    "mass_measure_with_unit",
+    "result_linear_static_analysis_sub_step",
+    "data_environment",
+    // AP242 semantic PMI aspects.
+    "composite_shape_aspect",
+    "all_around_shape_aspect",
+    "projected_zone_definition",
+    "placed_datum_target_feature",
+    "limits_and_fits",
+    "angular_location",
+    "angular_size",
+    "directed_dimensional_location",
+    // Drawing view structure and leaders.
+    "model_geometric_view",
+    "default_model_geometric_view",
+    "auxiliary_leader_line",
+    // AP242 location features.
+    "apll_point",
+    "apll_point_with_surface",
+];
+
+/// Management/context data skipped by design (non-geometric).
+const IGNORE: &[&str] = &[
+    "person",
+    "organization",
+    "person_and_organization",
+    "person_and_organization_role",
+    "applied_person_and_organization_assignment",
+    "applied_date_and_time_assignment",
+    "applied_external_identification_assignment",
+    "applied_group_assignment",
+    "applied_approval_assignment",
+    "applied_security_classification_assignment",
+    "approval",
+    "approval_status",
+    "approval_role",
+    "approval_date_time",
+    "approval_person_organization",
+    "cc_design_approval",
+    "cc_design_date_and_time_assignment",
+    "cc_design_person_and_organization_assignment",
+    "cc_design_security_classification",
+    "cc_design_specification_reference",
+    "security_classification",
+    "security_classification_level",
+    "date_and_time",
+    "date_time_role",
+    "local_time",
+    "coordinated_universal_time_offset",
+    "calendar_date",
+    "document",
+    "document_type",
+    "digital_document_reference",
+    "product_category",
+    "product_category_relationship",
+    "product_related_product_category",
+    "product_definition_context",
+    "product_definition_context_role",
+    "product_definition_context_shape",
+    "product_definition_substitute",
+    "design_context",
+    "mechanical_context",
+    "application_context",
+    "application_protocol_definition",
+    "measure_representation_item",
+    "value_representation_item",
+    "descriptive_representation_item",
+    "derived_unit",
+    "derived_unit_element",
+    "property_definition",
+    "general_property",
+    "general_property_association",
+    "shape_aspect",
+    "shape_aspect_relationship",
+    "product_context",
+    "product_type",
+    "personal_address",
+    "external_source",
+    "id_attribute",
+    "name_attribute",
+    "object_role",
+    "role_association",
+    "identification_role",
+    "organization_role",
+    "date_role",
+    "group",
+    "group_member_assignment",
+    "applied_organization_assignment",
+    "applied_date_assignment",
+    "approval_assignment",
+    "document_file",
+    "applied_document_reference",
+    "document_product_equivalence",
+    "document_representation_type",
+    "characterized_object",
+    "integer_representation_item",
+    "real_representation_item",
+    "boolean_representation_item",
+    "point_representation",
+    "auto_design_group_assignment",
+    "auto_design_drawing_revision",
+    "auto_design_presented_item",
+    // Abstract unit subtypes (the concrete units carry the factors).
+    "named_unit",
+    "length_unit",
+    "area_unit",
+    "plane_angle_unit",
+    "ratio_unit",
+    "volume_unit",
+    // Visual presentation metadata skipped by design.
+    "draughting_pre_defined_colour",
+    "colour",
+    "curve_style",
+    "curve_style_font",
+    "curve_style_font_pattern",
+    "externally_defined_text_font",
+    "point_style",
+    "surface_style_boundary",
+    "surface_style_parameter_line",
+    "surface_style_rendering_with_properties",
+    "surface_style_transparent",
+    "surface_texture_representation",
+    "presented_item_representation",
+    "applied_presented_item",
+    "invisibility",
+    "context_dependent_invisibility",
+    "planar_extent",
+    "planar_box",
+    "view_volume",
+    "mechanical_design_geometric_presentation_representation",
+    "value_format_type_qualifier",
+    "product_definition_context_association",
+    "mechanical_design_and_draughting_relationship",
+    "material_property",
+    "compound_representation_item",
+    "type_qualifier",
+    "description_attribute",
+];
+
+/// Entities our writer emits verbatim (lowercase keywords).
+const WRITE: &[&str] = &[
+    "cartesian_point",
+    "direction",
+    "vector",
+    "axis1_placement",
+    "axis2_placement_2d",
+    "axis2_placement_3d",
+    "line",
+    "circle",
+    "ellipse",
+    "parabola",
+    "hyperbola",
+    "trimmed_curve",
+    "pcurve",
+    "definitional_representation",
+    "surface_curve",
+    "seam_curve",
+    "b_spline_curve_with_knots",
+    "rational_b_spline_curve",
+    "b_spline_surface_with_knots",
+    "rational_b_spline_surface",
+    "plane",
+    "cylindrical_surface",
+    "conical_surface",
+    "spherical_surface",
+    "toroidal_surface",
+    "surface_of_revolution",
+    "surface_of_linear_extrusion",
+    "offset_surface",
+    "rectangular_trimmed_surface",
+    "advanced_face",
+    "face_bound",
+    "face_outer_bound",
+    "edge_loop",
+    "vertex_loop",
+    "oriented_edge",
+    "edge_curve",
+    "vertex_point",
+    "manifold_solid_brep",
+    "brep_with_voids",
+    "closed_shell",
+    "open_shell",
+    "oriented_closed_shell",
+    "oriented_open_shell",
+    "shell_based_surface_model",
+    "advanced_brep_shape_representation",
+    "manifold_surface_shape_representation",
+    "shape_representation",
+    "shape_definition_representation",
+    "product",
+    "product_definition",
+    "product_definition_formation",
+    "product_definition_shape",
+    "product_context",
+    "product_definition_context",
+    "product_related_product_category",
+    "application_context",
+    "application_protocol_definition",
+    "next_assembly_usage_occurrence",
+    "context_dependent_shape_representation",
+    "item_defined_transformation",
+    "representation_relationship",
+    "representation_relationship_with_transformation",
+    "shape_representation_relationship",
+    "si_unit",
+    "conversion_based_unit",
+    "length_measure_with_unit",
+    "plane_angle_measure_with_unit",
+    "uncertainty_measure_with_unit",
+    "dimensional_exponents",
+    "geometric_representation_context",
+    "styled_item",
+    "colour_rgb",
+    "presentation_style_assignment",
+    "surface_style_usage",
+    "surface_side_style",
+    "surface_style_fill_area",
+    "fill_area_style",
+    "fill_area_style_colour",
+];
+
+/// The tracked status of one entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Status {
+    /// Read support exists.
+    Read,
+    /// Known gap: geometry or structure is lost when present.
+    Gap,
+    /// Management/context data skipped by design.
+    Ignore,
+    /// Not in the ledger yet — must be triaged.
+    Unknown,
+}
+
+/// Prefix rules covering whole schema families (annotation, PMI,
+/// tessellated, kinematics, FEA) so the ledger stays short while still
+/// classifying their many class spellings.
+const PREFIX_RULES: &[(&str, Status, &str)] = &[
+    ("tessellated", Status::Gap, "tessellated"),
+    ("triangulated", Status::Gap, "tessellated"),
+    ("complex_triangulated", Status::Gap, "tessellated"),
+    ("coordinates_list", Status::Gap, "tessellated"),
+    ("geometric_tolerance", Status::Gap, "pmi"),
+    ("shape_dimension_", Status::Gap, "pmi"),
+    ("dimensional_characteristic", Status::Gap, "pmi"),
+    ("dimensional_size", Status::Gap, "pmi"),
+    ("dimensional_location", Status::Gap, "pmi"),
+    ("datum", Status::Gap, "pmi"),
+    ("plus_minus_", Status::Gap, "pmi"),
+    ("measure_qualification", Status::Gap, "pmi"),
+    ("value_range", Status::Gap, "pmi"),
+    ("tolerance_zone", Status::Gap, "pmi"),
+    ("annotation_", Status::Gap, "annotation"),
+    ("draughting_", Status::Gap, "annotation"),
+    ("drawing_", Status::Gap, "annotation"),
+    ("leader_", Status::Gap, "annotation"),
+    ("projection_curve", Status::Gap, "annotation"),
+    ("dimension_", Status::Gap, "annotation"),
+    ("terminator", Status::Gap, "annotation"),
+    ("symbol", Status::Gap, "annotation"),
+    ("defined_symbol", Status::Gap, "annotation"),
+    ("composite_text", Status::Gap, "annotation"),
+    ("text_style", Status::Ignore, "style"),
+    ("text_", Status::Gap, "annotation"),
+    ("pre_defined_", Status::Gap, "annotation"),
+    ("camera_", Status::Ignore, "visual"),
+    ("kinematic", Status::Gap, "kinematics"),
+    ("fea_", Status::Gap, "fea"),
+    ("feature_", Status::Gap, "feature"),
+    ("parametric_", Status::Gap, "feature"),
+    ("edge_blend_", Status::Gap, "feature"),
+    ("control_linear_static", Status::Gap, "fea"),
+    ("nodal_freedom_", Status::Gap, "fea"),
+    ("structural_response_", Status::Gap, "fea"),
+    ("single_point_constraint_", Status::Gap, "fea"),
+    ("volume_3d_element", Status::Gap, "fea"),
+    ("volume_element_location", Status::Gap, "fea"),
+    ("arbitrary_volume_3d_element", Status::Gap, "fea"),
+    ("element_", Status::Gap, "fea"),
+    ("styled_", Status::Ignore, "style"),
+    ("over_riding_", Status::Ignore, "style"),
+    ("presentation_", Status::Ignore, "style"),
+];
+
+/// Classifies one lowercase keyword (a simple entity name) into
+/// `(status, family)`.
+fn classify_simple(keyword: &str) -> (Status, &'static str) {
+    if READ.contains(&keyword) {
+        return (Status::Read, family_of(keyword));
+    }
+    if GAP.contains(&keyword) {
+        return (Status::Gap, family_of(keyword));
+    }
+    if IGNORE.contains(&keyword) {
+        let family = family_of(keyword);
+        return (
+            Status::Ignore,
+            if family == "other" {
+                "management"
+            } else {
+                family
+            },
+        );
+    }
+    for (prefix, status, family) in PREFIX_RULES {
+        if keyword.starts_with(prefix) {
+            return (*status, family);
+        }
+    }
+    // The reader collects every representation whose keyword ends with
+    // the shape-representation suffix as the product's shape.
+    if keyword.ends_with("shape_representation") {
+        return (Status::Read, "assembly");
+    }
+    // GD&T tolerance subtypes end with the suffix rather than sharing a
+    // prefix (flatness_tolerance, perpendicularity_tolerance, ...).
+    if keyword.ends_with("_tolerance") {
+        return (Status::Gap, "pmi");
+    }
+    (Status::Unknown, "other")
+}
+
+/// Family bucket for report grouping; `other` falls out for management
+/// data and anything not bucketed.
+fn family_of(keyword: &str) -> &'static str {
+    const GEOMETRY: &[&str] = &[
+        "cartesian_point",
+        "direction",
+        "vector",
+        "axis1_placement",
+        "axis2_placement_2d",
+        "axis2_placement_3d",
+        "line",
+        "circle",
+        "ellipse",
+        "parabola",
+        "hyperbola",
+        "trimmed_curve",
+        "pcurve",
+        "definitional_representation",
+        "surface_curve",
+        "seam_curve",
+        "intersection_curve",
+        "b_spline_curve_with_knots",
+        "rational_b_spline_curve",
+        "uniform_curve",
+        "quasi_uniform_curve",
+        "bezier_curve",
+        "b_spline_surface_with_knots",
+        "rational_b_spline_surface",
+        "uniform_surface",
+        "quasi_uniform_surface",
+        "bezier_surface",
+        "b_spline_curve",
+        "b_spline_surface",
+        "plane",
+        "cylindrical_surface",
+        "conical_surface",
+        "spherical_surface",
+        "toroidal_surface",
+        "degenerate_toroidal_surface",
+        "rectangular_trimmed_surface",
+        "surface_of_revolution",
+        "surface_of_linear_extrusion",
+        "offset_surface",
+        "swept_surface",
+        "offset_curve_3d",
+        "curve_replica",
+        "surface_replica",
+        "degenerate_pcurve",
+        "composite_curve",
+        "composite_curve_segment",
+        "curve_bounded_surface",
+        "polyline",
+        "geometric_curve_set",
+        "geometric_set",
+        "outer_boundary_curve",
+        "boundary_curve",
+        "boolean_result",
+        "circular_closed_profile",
+        "right_circular_cone",
+        "right_circular_cylinder",
+        "connected_edge_set",
+        "geometrically_bounded_2d_wireframe_representation",
+    ];
+    const TOPOLOGY: &[&str] = &[
+        "advanced_face",
+        "face_surface",
+        "oriented_face",
+        "face_bound",
+        "face_outer_bound",
+        "edge_loop",
+        "vertex_loop",
+        "poly_loop",
+        "oriented_edge",
+        "edge_curve",
+        "vertex_point",
+        "manifold_solid_brep",
+        "brep_with_voids",
+        "faceted_brep",
+        "closed_shell",
+        "open_shell",
+        "oriented_closed_shell",
+        "oriented_open_shell",
+        "shell_based_surface_model",
+        "edge_based_wireframe_model",
+    ];
+    const ASSEMBLY: &[&str] = &[
+        "product",
+        "product_definition",
+        "product_definition_with_associated_documents",
+        "product_definition_formation",
+        "product_definition_formation_with_specified_source",
+        "product_definition_shape",
+        "shape_definition_representation",
+        "shape_representation",
+        "shape_representation_with_parameters",
+        "construction_history_shape_representation",
+        "direction_shape_representation",
+        "geometrically_bounded_surface_shape_representation",
+        "geometrically_bounded_wireframe_shape_representation",
+        "geometrically_bounded_2d_wireframe_representation",
+        "edge_based_wireframe_shape_representation",
+        "advanced_brep_shape_representation",
+        "manifold_surface_shape_representation",
+        "next_assembly_usage_occurrence",
+        "context_dependent_shape_representation",
+        "item_defined_transformation",
+        "representation_relationship",
+        "representation_relationship_with_transformation",
+        "shape_representation_relationship",
+        "mapped_item",
+        "representation_map",
+    ];
+    const UNITS: &[&str] = &[
+        "si_unit",
+        "conversion_based_unit",
+        "length_measure_with_unit",
+        "plane_angle_measure_with_unit",
+        "uncertainty_measure_with_unit",
+        "dimensional_exponents",
+        "derived_unit",
+        "derived_unit_element",
+        "named_unit",
+        "length_unit",
+        "area_unit",
+        "plane_angle_unit",
+        "ratio_unit",
+        "volume_unit",
+    ];
+    const PMI: &[&str] = &[
+        "composite_shape_aspect",
+        "all_around_shape_aspect",
+        "projected_zone_definition",
+        "placed_datum_target_feature",
+        "limits_and_fits",
+        "angular_location",
+        "angular_size",
+        "directed_dimensional_location",
+        "measure_with_unit",
+        "tolerance_value",
+        "geometric_item_specific_usage",
+        "characterized_item_within_representation",
+        "item_identified_representation_usage",
+        "plus_minus_tolerance",
+        "dimensional_location",
+        "dimensional_size",
+        "flatness_tolerance",
+        "perpendicularity_tolerance",
+        "shape_dimension_representation",
+    ];
+    const FEATURE: &[&str] = &[
+        "feature_component_definition",
+        "feature_component_relationship",
+        "path_feature_component",
+        "parametric_extruded_face_solid",
+        "edge_blend_fillet_fixed_radius",
+        "functional_parametric_history_model",
+        "hole_bottom",
+        "operation_sequence",
+        "make_from_usage_option",
+        "imported_reference_element",
+        "shape_defining_relationship",
+        "shape_aspect_associativity",
+        "shape_aspect_deriving_relationship",
+        "composite_group_shape_aspect",
+        "product_definition_formation_relationship",
+        "constructive_geometry_representation",
+        "constructive_geometry_representation_relationship",
+        "centre_of_symmetry",
+        "shape_representation_with_parameters",
+        "apll_point",
+        "apll_point_with_surface",
+    ];
+    const ANNOTATION: &[&str] = &[
+        "model_geometric_view",
+        "default_model_geometric_view",
+        "auxiliary_leader_line",
+    ];
+    const FEA: &[&str] = &[
+        "node",
+        "node_set",
+        "node_group",
+        "freedoms_list",
+        "freedom_and_coefficient",
+        "result",
+        "state",
+        "state_relationship",
+        "calculated_state",
+        "specified_state",
+        "output_request_state",
+        "control",
+        "control_result_relationship",
+        "dummy_node",
+        "analysis_item_within_representation",
+        "mass_measure_with_unit",
+        "result_linear_static_analysis_sub_step",
+        "data_environment",
+    ];
+    const STYLE: &[&str] = &[
+        "styled_item",
+        "over_riding_styled_item",
+        "presentation_layer_assignment",
+        "colour_rgb",
+        "presentation_style_assignment",
+        "surface_style_usage",
+        "surface_side_style",
+        "surface_style_fill_area",
+        "fill_area_style",
+        "fill_area_style_colour",
+        "colour",
+        "curve_style",
+        "curve_style_font",
+        "curve_style_font_pattern",
+        "externally_defined_text_font",
+        "point_style",
+        "surface_style_boundary",
+        "surface_style_parameter_line",
+        "surface_style_rendering_with_properties",
+        "surface_style_transparent",
+        "text_style",
+        "draughting_pre_defined_colour",
+        "presented_item_representation",
+        "applied_presented_item",
+        "invisibility",
+        "context_dependent_invisibility",
+        "surface_texture_representation",
+    ];
+    for (name, table) in [
+        ("geometry", &GEOMETRY),
+        ("topology", &TOPOLOGY),
+        ("assembly", &ASSEMBLY),
+        ("units", &UNITS),
+        ("pmi", &PMI),
+        ("feature", &FEATURE),
+        ("annotation", &ANNOTATION),
+        ("fea", &FEA),
+        ("style", &STYLE),
+    ] {
+        if table.contains(&keyword) {
+            return name;
+        }
+    }
+    "other"
+}
+
+/// Classifies a keyword, reducing complex instances (`a&b&c`) by the
+/// strongest group: a read group carries the semantics, a gap group
+/// marks the loss, ignore groups ride along.
+fn classify(keyword: &str) -> (Status, &'static str) {
+    if !keyword.contains('&') {
+        return classify_simple(keyword);
+    }
+    let mut best = (Status::Unknown, "other");
+    for group in keyword.split('&') {
+        let (status, family) = classify_simple(group);
+        if status < best.0 {
+            best = (status, family);
+        }
+    }
+    best
+}
+
+/// Per-keyword aggregate over the corpus.
+struct Coverage {
+    rows: BTreeMap<String, (u64, BTreeSet<String>)>,
+}
+
+impl Coverage {
+    fn new() -> Self {
+        Self {
+            rows: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, keyword: &str, file: &str) {
+        let entry = self.rows.entry(keyword.to_string()).or_default();
+        entry.0 += 1;
+        entry.1.insert(file.to_string());
+    }
+
+    fn write_tsv(&self, path: &std::path::Path) -> Result<(), String> {
+        let mut out = String::from("keyword\tcount\tfiles\tread\twrite\tstatus\tfamily\n");
+        for (keyword, (count, files)) in &self.rows {
+            let (status, family) = classify(keyword);
+            let write = if WRITE.contains(&keyword.as_str()) {
+                "yes"
+            } else {
+                "no"
+            };
+            let read = match status {
+                Status::Read => "yes",
+                Status::Gap | Status::Ignore | Status::Unknown => "no",
+            };
+            out.push_str(&format!(
+                "{keyword}\t{count}\t{}\t{read}\t{write}\t{status:?}\t{family}\n",
+                files.len()
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("cannot create {parent:?}: {e}"))?;
+        }
+        fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut dir = repo_root().join("temp").join("corpus").join("step");
+    let mut out: Option<PathBuf> = None;
+    let mut with_occt = false;
+    let mut with_nist = false;
+    let mut occt_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--occt" => with_occt = true,
+            "--nist" => with_nist = true,
+            "--occt-dir" => occt_dir = Some(PathBuf::from(take_value(args, &mut i, "--occt-dir")?)),
+            other => return Err(format!("unknown step-corpus coverage argument {other}")),
+        }
+        i += 1;
+    }
+    let source = crate::step_corpus::corpus_source(with_nist, with_occt, occt_dir)?;
+    let parts = crate::step_corpus::corpus_parts(&dir, &source)?;
+    let source_tag = match source {
+        crate::step_corpus::CorpusSource::Occt(_) => "occt",
+        crate::step_corpus::CorpusSource::Nist => "nist",
+        _ => "repo",
+    };
+    let out_path = out.unwrap_or_else(|| {
+        dir.join("report")
+            .join(format!("step_coverage_{source_tag}.tsv"))
+    });
+
+    let mut coverage = Coverage::new();
+    let mut parsed = 0usize;
+    for part in &parts {
+        let Ok(bytes) = fs::read(&part.path) else {
+            continue;
+        };
+        let mut sink = CountingSink::new();
+        let mut driver = Driver::new();
+        let fed = (0..)
+            .map(|step| {
+                let start = step * 64 * 1024;
+                if start >= bytes.len() {
+                    None
+                } else {
+                    let end = (start + 64 * 1024).min(bytes.len());
+                    Some(&bytes[start..end])
+                }
+            })
+            .take_while(Option::is_some);
+        let mut error = false;
+        for chunk in fed.flatten() {
+            if driver.feed(chunk, &mut sink).is_err() {
+                error = true;
+                break;
+            }
+        }
+        if error || driver.finish(&mut sink).is_err() {
+            continue;
+        }
+        parsed += 1;
+        for keyword in sink.counts().keys() {
+            coverage.add(keyword, &part.rel);
+        }
+    }
+
+    coverage.write_tsv(&out_path)?;
+
+    let mut per_status: BTreeMap<&'static str, (u64, usize)> = BTreeMap::new();
+    let mut gaps: Vec<(String, u64, usize, &'static str)> = Vec::new();
+    let mut unknown: Vec<(String, u64, usize)> = Vec::new();
+    for (keyword, (count, files)) in &coverage.rows {
+        let (status, family) = classify(keyword);
+        let bucket = match status {
+            Status::Read => "read",
+            Status::Gap => "gap",
+            Status::Ignore => "ignore",
+            Status::Unknown => "unknown",
+        };
+        let entry = per_status.entry(bucket).or_default();
+        entry.0 += count;
+        entry.1 += 1;
+        match status {
+            Status::Gap => gaps.push((keyword.clone(), *count, files.len(), family)),
+            Status::Unknown => unknown.push((keyword.clone(), *count, files.len())),
+            _ => {}
+        }
+    }
+    println!(
+        "step-corpus coverage: parts={} parsed={} entities={} distinct={}",
+        parts.len(),
+        parsed,
+        coverage.rows.values().map(|(c, _)| c).sum::<u64>(),
+        coverage.rows.len(),
+    );
+    for (bucket, (count, kinds)) in &per_status {
+        println!("  {bucket}: {count} instances / {kinds} keywords");
+    }
+    gaps.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+    println!("gap ledger (by file hits):");
+    for (keyword, count, files, family) in &gaps {
+        println!("  {keyword} [{family}]: {count} in {files} files");
+    }
+    if !unknown.is_empty() {
+        unknown.sort_by_key(|row| std::cmp::Reverse(row.2));
+        println!("UNCLASSIFIED (extend the ledger):");
+        for (keyword, count, files) in &unknown {
+            println!("  {keyword}: {count} in {files} files");
+        }
+    }
+    println!("wrote {}", out_path.display());
+    Ok(())
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives in the workspace root")
+        .to_path_buf()
+}
+
+fn take_value(args: &[String], i: &mut usize, name: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("{name} needs a value"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_classifications_follow_the_ledger() {
+        assert_eq!(classify("cartesian_point"), (Status::Read, "geometry"));
+        assert_eq!(classify("toroidal_surface"), (Status::Read, "geometry"));
+        assert_eq!(
+            classify("degenerate_toroidal_surface"),
+            (Status::Read, "geometry")
+        );
+        assert_eq!(classify("composite_curve"), (Status::Gap, "geometry"));
+        assert_eq!(classify("mapped_item"), (Status::Gap, "assembly"));
+        assert_eq!(classify("approval"), (Status::Ignore, "management"));
+        assert_eq!(
+            classify("advanced_brep_shape_representation"),
+            (Status::Read, "assembly")
+        );
+    }
+
+    #[test]
+    fn complex_instances_reduce_to_the_strongest_group() {
+        // Rational with-knots complex: one read group wins.
+        let (status, _) = classify(
+            "b_spline_curve_with_knots&bounded_curve&b_spline_curve&curve&geometric_\
+representation_item&rational_b_spline_curve&representation_item",
+        );
+        assert_eq!(status, Status::Read);
+        // Tessellated complex: a gap group beats the structural riders.
+        let (status, family) =
+            classify("tessellated_face&tessellated_geometry_representation&tessellated_item");
+        assert_eq!(status, Status::Gap);
+        assert_eq!(family, "tessellated");
+    }
+
+    #[test]
+    fn prefix_rules_cover_whole_families() {
+        assert_eq!(classify("geometric_tolerance"), (Status::Gap, "pmi"));
+        assert_eq!(
+            classify("dimensional_characteristic_representation"),
+            (Status::Gap, "pmi")
+        );
+        assert_eq!(
+            classify("tessellated_shape_representation"),
+            (Status::Gap, "tessellated")
+        );
+        assert_eq!(classify("kinematic_pair"), (Status::Gap, "kinematics"));
+        assert_eq!(classify("annotation_plane"), (Status::Gap, "annotation"));
+    }
+
+    #[test]
+    fn unknown_catch_all_reports_for_triage() {
+        assert_eq!(classify("mystery_widget_9000"), (Status::Unknown, "other"));
+    }
+
+    #[test]
+    fn write_list_stays_inside_the_read_ledger() {
+        // The writer only emits entities the reader accepts back; its
+        // context/product-chain records are management data the reader
+        // deliberately skips, so Ignore is allowed next to Read.
+        for keyword in WRITE {
+            let (status, _) = classify(keyword);
+            assert!(
+                matches!(status, Status::Read | Status::Ignore),
+                "write keyword {keyword} classified {status:?}"
+            );
+        }
+    }
+}
