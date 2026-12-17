@@ -893,7 +893,7 @@ impl GeometryMapper {
             self.map_spline_curve(id, &params, has("rational_b_spline_curve"))
         } else if has("b_spline_surface_with_knots") {
             self.map_spline_surface(id, &params, has("rational_b_spline_surface"))
-        } else if has("quasi_uniform_curve") || has("bezier_curve") {
+        } else if has("quasi_uniform_curve") || has("uniform_curve") || has("bezier_curve") {
             self.map_implicit_spline_curve(
                 id,
                 &params,
@@ -901,7 +901,7 @@ impl GeometryMapper {
                 has("quasi_uniform_curve"),
                 has("bezier_curve"),
             )
-        } else if has("quasi_uniform_surface") || has("bezier_surface") {
+        } else if has("quasi_uniform_surface") || has("uniform_surface") || has("bezier_surface") {
             self.map_implicit_spline_surface(
                 id,
                 &params,
@@ -1461,10 +1461,14 @@ impl GeometryMapper {
         // groups in schema order with the name last:
         // (degree, points, form, closed, self_intersect, mults, knots, spec,
         //  [weights], name) = 10 parameters with the rational group.
+        // Complex instances concatenate their groups verbatim, so the
+        // inherited `name` may lead (simple instances), trail, or both;
+        // normalize before reading the fixed layout.
+        let params = strip_name_slots(params);
         let (degree_at, points_at, mults_at, knots_at, weights_at, expected) = if rational {
-            (0, 1, 5, 6, Some(8), 10)
+            (0, 1, 5, 6, Some(8), 9)
         } else {
-            (1, 2, 6, 7, None, 9)
+            (0, 1, 5, 6, None, 8)
         };
         if params.len() != expected {
             return Err(Skip::Bad("curve parameter count"));
@@ -1558,10 +1562,11 @@ impl GeometryMapper {
         // (u_degree, v_degree, rows, form, u_closed, v_closed, self_intersect,
         //  u_mults, v_mults, u_knots, v_knots, spec, [weights], name) = 14
         // with the rational group.
+        let params = strip_name_slots(params);
         let (degrees_at, rows_at, mults_at, knots_at, weights_at, expected) = if rational {
-            (0, 2, (7, 8), (9, 10), Some(12), 14)
+            (0, 2, (7, 8), (9, 10), Some(12), 13)
         } else {
-            (1, 3, (8, 9), (10, 11), None, 13)
+            (0, 2, (7, 8), (9, 10), None, 12)
         };
         if params.len() != expected {
             return Err(Skip::Bad("surface parameter count"));
@@ -2434,16 +2439,10 @@ fn minimize_2d_parameter(lo: f64, hi: f64, cost: impl Fn(f64) -> f64) -> Option<
 fn is_unsupported_geometry(groups: &[&str]) -> bool {
     let has = |name: &str| groups.contains(&name);
     // Bare `b_spline_curve` / `b_spline_surface` stay unsupported: the
-    // abstract groups carry no knots of their own. `uniform_curve` /
-    // `uniform_surface` stay unsupported for now too: their implied
-    // multiplicity-1 ends are unclamped, and the clamp path below
-    // degenerates on unclamped inputs (its trimming over-counts), so
-    // mapping them would silently bend the geometry; they return with
-    // the clamp fix.
+    // abstract groups carry no knots of their own (their subtypes
+    // quasi-uniform, uniform and bezier map above).
     has("b_spline_curve")
         || has("b_spline_surface")
-        || has("uniform_curve")
-        || has("uniform_surface")
         || has("composite_curve")
         || has("offset_curve_3d")
         || has("swept_surface")
@@ -2455,13 +2454,16 @@ fn is_unsupported_geometry(groups: &[&str]) -> bool {
 /// Drops the `name` slots a record may carry around the schema
 /// attributes: a leading string parameter and a trailing string parameter
 /// (complex instances concatenate every group verbatim, and writers
-/// disagree on where the inherited `name` lands).
+/// disagree on where the inherited `name` lands). Used by the B-spline
+/// curve and surface mappings, whose layouts are fixed once the names
+/// are gone.
 fn strip_name_slots(params: &[Param]) -> &[Param] {
+    let is_name_slot = |p: &Param| matches!(p, Param::Str(_) | Param::Unset);
     let mut s = params;
-    if matches!(s.first(), Some(Param::Str(_))) {
+    if s.first().is_some_and(is_name_slot) {
         s = &s[1..];
     }
-    if matches!(s.last(), Some(Param::Str(_))) {
+    if s.last().is_some_and(is_name_slot) {
         s = &s[..s.len() - 1];
     }
     s
@@ -4430,30 +4432,63 @@ CURVE()GEOMETRIC_REPRESENTATION_ITEM()QUASI_UNIFORM_CURVE()REPRESENTATION_ITEM('
         assert!((domain.0 - 0.0).abs() < 1e-12 && (domain.1 - 2.0).abs() < 1e-12);
     }
 
-    /// A plain `UNIFORM_CURVE` stays unsupported until the clamp path can
-    /// handle unclamped (multiplicity-1 end) knot vectors without
-    /// degenerating; mapping it now would silently bend the geometry.
+    /// A uniform cubic with multiplicity-1 ends (an unclamped knot
+    /// vector) must clamp into the same geometry as its explicit
+    /// `B_SPLINE_CURVE_WITH_KNOTS` twin: insert the boundary knots to
+    /// multiplicity `degree`, cut the window at [3, 4] and force the end
+    /// multiplicities to degree + 1 (the old trim degenerated the piece
+    /// into two poles).
     #[test]
-    fn uniform_curve_stays_unsupported_for_now() {
-        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+    fn uniform_curve_clamps_into_its_explicit_twin() {
+        let build = |record: &str| {
+            let text = format!(
+                "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #10=CARTESIAN_POINT('',(0.,0.,0.));\n\
 #11=CARTESIAN_POINT('',(1.,1.,0.));\n\
 #12=CARTESIAN_POINT('',(2.,0.,0.));\n\
-#13=CARTESIAN_POINT('',(3.,1.,0.));\n\
-#100=(BOUNDED_CURVE()B_SPLINE_CURVE('cv',3,(#10,#11,#12,#13),.UNSPECIFIED.,.F.,.U.)\
+#13=CARTESIAN_POINT('',(3.,1.,0.));\n{record}\nENDSEC;\nEND-ISO-10303-21;\n"
+            );
+            let mut driver = Driver::new();
+            let mut mapper = GeometryMapper::new();
+            driver.feed(text.as_bytes(), &mut mapper).unwrap();
+            driver.finish(&mut mapper).unwrap();
+            let file = mapper.finalize().unwrap();
+            assert!(
+                file.unsupported.is_empty(),
+                "unsupported: {:?}",
+                file.unsupported
+            );
+            match file.model.curve(100).expect("curve mapped") {
+                MappedCurve::Spline(s) => s.clone(),
+                other => panic!("expected a spline, got {other:?}"),
+            }
+        };
+        let uniform = build(
+            "#100=(BOUNDED_CURVE()B_SPLINE_CURVE('cv',3,(#10,#11,#12,#13),.UNSPECIFIED.,.F.,.U.)\
 CURVE()GEOMETRIC_REPRESENTATION_ITEM()UNIFORM_CURVE()RATIONAL_B_SPLINE_CURVE(\
-(1.0,3.0,3.0,1.0))REPRESENTATION_ITEM(''));\n\
-ENDSEC;\nEND-ISO-10303-21;\n";
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        let file = mapper.finalize().unwrap();
-        assert!(
-            file.unsupported.keys().any(|k| k.contains("uniform_curve")),
-            "uniform_curve must stay unsupported: {:?}",
-            file.unsupported
+(1.0,3.0,1.0,1.0))REPRESENTATION_ITEM(''));",
         );
-        assert!(file.model.curve(100).is_none());
+        let explicit = build(
+            "#100=(BOUNDED_CURVE()B_SPLINE_CURVE('cv',3,(#10,#11,#12,#13),.UNSPECIFIED.,.F.,.U.)\
+B_SPLINE_CURVE_WITH_KNOTS((1,1,1,1,1,1,1,1),(0.,1.,2.,3.,4.,5.,6.,7.),.UNSPECIFIED.)\
+CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE((1.0,3.0,1.0,1.0))\
+REPRESENTATION_ITEM(''));",
+        );
+        let udomain = uniform.domain();
+        assert!((udomain.0 - 3.0).abs() < 1e-12 && (udomain.1 - 4.0).abs() < 1e-12);
+        for step in 0..=8 {
+            let t = 3.0 + (step as f64) / 8.0;
+            let a = uniform.point(t).unwrap();
+            let b = explicit.point(t).unwrap();
+            assert!(
+                (a - b).norm() < 1e-9,
+                "clamped uniform drifts at {t}: {a:?} vs {b:?}"
+            );
+        }
+        // The rational weights lift the span middle above the unweighted
+        // 0.5 (knot 3 sits on a multiplicity-1 knot, so the half-open
+        // evaluation takes the right limit there).
+        let mid = uniform.point(3.5).unwrap();
+        assert!(mid.y > 0.7, "weights should lift the middle: {mid:?}");
     }
 }
