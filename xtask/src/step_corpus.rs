@@ -59,6 +59,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "report" => cmd_report(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
         "import" => cmd_import(&args[1..]),
+        "pmi" => cmd_pmi(&args[1..]),
         "write-roundtrip" => cmd_write_roundtrip(&args[1..]),
         "mesh" => crate::step_mesh::run(&args[1..]),
         "coverage" => crate::step_coverage::run(&args[1..]),
@@ -67,11 +68,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask step-corpus <fetch|report|diff|import|write-roundtrip|mesh> [...]\
+    "usage: cargo xtask step-corpus <fetch|report|diff|import|pmi|write-roundtrip|mesh> [...]\
      \n  fetch  [--dir DIR] [--rev REV] [--nist]\
      \n  report [--dir DIR] [--out DIR]\
      \n  diff   --old DIR --new DIR [--out FILE]\
      \n  import [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]\
+     \n  pmi    [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR]\
      \n  write-roundtrip [--dir DIR] [--out FILE] [--filter TEXT] [--nist] [--occt] [--occt-dir DIR] [--assembly] [--dump DIR]\
      \n  mesh   [--dir DIR] [--out FILE] [--filter TEXT] [--tolerance T] [--tolerances a,b,c] [--nist] [--write-meshes DIR]\n         [--reference-tolerance T] [--ref-dir DIR] [--occt-root DIR] [--refresh-reference] [--no-reference]"
         .into()
@@ -832,6 +834,146 @@ sheets_built={} sheet_failed={}",
     }
     println!("wrote {}", out_path.display());
     Ok(())
+}
+
+/// Summarizes semantic PMI records extracted from each corpus file:
+/// dimensions, geometric tolerances, datums (with target datums) and
+/// annotation-plane associations.
+fn cmd_pmi(args: &[String]) -> Result<(), String> {
+    let mut dir = default_dir();
+    let mut out: Option<PathBuf> = None;
+    let mut filter: Option<String> = None;
+    let mut with_nist = false;
+    let mut with_occt = false;
+    let mut occt_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
+            "--nist" => with_nist = true,
+            "--occt" => with_occt = true,
+            "--occt-dir" => occt_dir = Some(PathBuf::from(take_value(args, &mut i, "--occt-dir")?)),
+            other => return Err(format!("unknown pmi argument {other}")),
+        }
+        i += 1;
+    }
+    let source = corpus_source(with_nist, with_occt, occt_dir)?;
+    let out_path = out.unwrap_or_else(|| {
+        dir.join("report").join(match &source {
+            CorpusSource::Nist => "pmi_nist.tsv",
+            CorpusSource::Occt(_) => "pmi_occt.tsv",
+            CorpusSource::Repo => "pmi.tsv",
+        })
+    });
+    let candidates: Vec<(String, String, PathBuf)> = corpus_parts(&dir, &source)?
+        .into_iter()
+        .map(|part| (part.rel, part.kind, part.path))
+        .collect();
+    let mut rows = Vec::new();
+    let mut dimensions = 0usize;
+    let mut tolerances = 0usize;
+    let mut datums = 0usize;
+    let mut targets = 0usize;
+    let mut planes = 0usize;
+    let mut errors = 0usize;
+    for (part, kind, path) in &candidates {
+        if let Some(filter) = &filter {
+            if !part.contains(filter.as_str()) {
+                continue;
+            }
+        }
+        let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let row = match parse_step(&bytes) {
+            Ok(file) => {
+                let pmi = file.pmi();
+                let target_count = pmi.datums.iter().map(|d| d.targets.len()).sum::<usize>();
+                dimensions += pmi.dimensions.len();
+                tolerances += pmi.geometric_tolerances.len();
+                datums += pmi.datums.len();
+                targets += target_count;
+                planes += pmi.annotation_planes.len();
+                PmiRow {
+                    part: part.clone(),
+                    kind: kind.clone(),
+                    dimensions: pmi.dimensions.len(),
+                    tolerances: pmi.geometric_tolerances.len(),
+                    datums: pmi.datums.len(),
+                    targets: target_count,
+                    annotation_planes: pmi.annotation_planes.len(),
+                    error: None,
+                }
+            }
+            Err(e) => {
+                errors += 1;
+                PmiRow {
+                    part: part.clone(),
+                    kind: kind.clone(),
+                    dimensions: 0,
+                    tolerances: 0,
+                    datums: 0,
+                    targets: 0,
+                    annotation_planes: 0,
+                    error: Some(e),
+                }
+            }
+        };
+        rows.push(row);
+    }
+    fs::create_dir_all(out_path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|e| format!("cannot create report directory: {e}"))?;
+    let mut text = String::from(
+        "part\tkind\tdimensions\ttolerances\tdatums\ttarget_datums\tannotation_planes\terror\n",
+    );
+    for row in &rows {
+        let error = row
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .replace(['\t', '\n', '\r'], " ");
+        let _ = writeln!(
+            text,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            row.part,
+            row.kind,
+            row.dimensions,
+            row.tolerances,
+            row.datums,
+            row.targets,
+            row.annotation_planes,
+            error
+        );
+    }
+    fs::write(&out_path, text).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+    println!(
+        "step-corpus pmi: parts={} dimensions={} tolerances={} datums={} target_datums={} annotation_planes={} errors={}",
+        rows.len(),
+        dimensions,
+        tolerances,
+        datums,
+        targets,
+        planes,
+        errors
+    );
+    for row in &rows {
+        if let Some(error) = &row.error {
+            println!("  {}: {error}", row.part);
+        }
+    }
+    println!("wrote {}", out_path.display());
+    Ok(())
+}
+
+struct PmiRow {
+    part: String,
+    kind: String,
+    dimensions: usize,
+    tolerances: usize,
+    datums: usize,
+    targets: usize,
+    annotation_planes: usize,
+    error: Option<String>,
 }
 
 /// Writes every imported body back to STEP and reads it again, asserting

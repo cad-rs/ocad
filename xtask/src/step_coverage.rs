@@ -126,6 +126,61 @@ const READ: &[&str] = &[
     "surface_style_fill_area",
     "fill_area_style",
     "fill_area_style_colour",
+    // PMI / GD&T (dimensions, tolerances, datums, annotation-plane links).
+    "geometric_tolerance",
+    "geometric_tolerance_with_datum_reference",
+    "geometric_tolerance_with_modifiers",
+    "geometric_tolerance_with_maximum_tolerance",
+    "geometric_tolerance_with_defined_unit",
+    "geometric_tolerance_with_defined_area_unit",
+    "modified_geometric_tolerance",
+    "unequally_disposed_geometric_tolerance",
+    "angularity_tolerance",
+    "circular_runout_tolerance",
+    "roundness_tolerance",
+    "coaxiality_tolerance",
+    "concentricity_tolerance",
+    "cylindricity_tolerance",
+    "flatness_tolerance",
+    "parallelism_tolerance",
+    "perpendicularity_tolerance",
+    "position_tolerance",
+    "line_profile_tolerance",
+    "surface_profile_tolerance",
+    "straightness_tolerance",
+    "symmetry_tolerance",
+    "total_runout_tolerance",
+    "dimensional_size",
+    "dimensional_size_with_path",
+    "dimensional_size_with_datum_feature",
+    "dimensional_location",
+    "dimensional_location_with_path",
+    "directed_dimensional_location",
+    "dimensional_characteristic_representation",
+    "shape_dimension_representation",
+    "plus_minus_tolerance",
+    "tolerance_value",
+    "measure_with_unit",
+    "geometric_item_specific_usage",
+    "shape_aspect",
+    "shape_aspect_relationship",
+    "datum",
+    "datum_feature",
+    "datum_reference",
+    "datum_reference_compartment",
+    "datum_reference_element",
+    "datum_system",
+    "datum_target",
+    "placed_datum_target_feature",
+    "feature_for_datum_target_relationship",
+    "tolerance_zone",
+    "tolerance_zone_form",
+    "projected_zone_definition",
+    "runout_zone_definition",
+    "runout_zone_orientation",
+    "annotation_plane",
+    "draughting_model_item_association",
+    "draughting_model_item_association_with_placeholder",
 ];
 
 /// Known gaps: geometry or structure is lost when these are present.
@@ -171,9 +226,6 @@ const GAP: &[&str] = &[
     "composite_group_shape_aspect",
     "product_definition_formation_relationship",
     // PMI links and values.
-    "measure_with_unit",
-    "tolerance_value",
-    "geometric_item_specific_usage",
     "characterized_item_within_representation",
     "item_identified_representation_usage",
     // Analysis (FEA) records.
@@ -198,12 +250,9 @@ const GAP: &[&str] = &[
     // AP242 semantic PMI aspects.
     "composite_shape_aspect",
     "all_around_shape_aspect",
-    "projected_zone_definition",
-    "placed_datum_target_feature",
     "limits_and_fits",
     "angular_location",
     "angular_size",
-    "directed_dimensional_location",
     // Drawing view structure and leaders.
     "model_geometric_view",
     "default_model_geometric_view",
@@ -264,8 +313,6 @@ const IGNORE: &[&str] = &[
     "property_definition",
     "general_property",
     "general_property_association",
-    "shape_aspect",
-    "shape_aspect_relationship",
     "product_context",
     "product_type",
     "personal_address",
@@ -668,6 +715,8 @@ fn family_of(keyword: &str) -> &'static str {
         "composite_shape_aspect",
         "all_around_shape_aspect",
         "projected_zone_definition",
+        "runout_zone_definition",
+        "runout_zone_orientation",
         "placed_datum_target_feature",
         "limits_and_fits",
         "angular_location",
@@ -680,10 +729,47 @@ fn family_of(keyword: &str) -> &'static str {
         "item_identified_representation_usage",
         "plus_minus_tolerance",
         "dimensional_location",
+        "dimensional_location_with_path",
         "dimensional_size",
+        "dimensional_size_with_path",
+        "dimensional_size_with_datum_feature",
+        "dimensional_characteristic_representation",
+        "shape_dimension_representation",
         "flatness_tolerance",
         "perpendicularity_tolerance",
-        "shape_dimension_representation",
+        "position_tolerance",
+        "surface_profile_tolerance",
+        "line_profile_tolerance",
+        "angularity_tolerance",
+        "circular_runout_tolerance",
+        "total_runout_tolerance",
+        "roundness_tolerance",
+        "coaxiality_tolerance",
+        "concentricity_tolerance",
+        "cylindricity_tolerance",
+        "parallelism_tolerance",
+        "straightness_tolerance",
+        "symmetry_tolerance",
+        "geometric_tolerance",
+        "geometric_tolerance_with_datum_reference",
+        "geometric_tolerance_with_modifiers",
+        "geometric_tolerance_with_maximum_tolerance",
+        "geometric_tolerance_with_defined_unit",
+        "geometric_tolerance_with_defined_area_unit",
+        "modified_geometric_tolerance",
+        "unequally_disposed_geometric_tolerance",
+        "tolerance_zone",
+        "tolerance_zone_form",
+        "datum",
+        "datum_feature",
+        "datum_reference",
+        "datum_reference_compartment",
+        "datum_reference_element",
+        "datum_system",
+        "datum_target",
+        "feature_for_datum_target_relationship",
+        "shape_aspect",
+        "shape_aspect_relationship",
     ];
     const FEATURE: &[&str] = &[
         "feature_component_definition",
@@ -712,6 +798,9 @@ fn family_of(keyword: &str) -> &'static str {
         "model_geometric_view",
         "default_model_geometric_view",
         "auxiliary_leader_line",
+        "annotation_plane",
+        "draughting_model_item_association",
+        "draughting_model_item_association_with_placeholder",
     ];
     const FEA: &[&str] = &[
         "node",
@@ -1007,17 +1096,24 @@ representation_item&rational_b_spline_curve&representation_item",
 
     #[test]
     fn prefix_rules_cover_whole_families() {
-        assert_eq!(classify("geometric_tolerance"), (Status::Gap, "pmi"));
+        assert_eq!(
+            classify(
+                "geometric_tolerance&geometric_tolerance_with_datum_reference&position_tolerance"
+            ),
+            (Status::Read, "pmi")
+        );
         assert_eq!(
             classify("dimensional_characteristic_representation"),
-            (Status::Gap, "pmi")
+            (Status::Read, "pmi")
         );
         assert_eq!(
             classify("tessellated_shape_representation"),
             (Status::Read, "tessellated")
         );
         assert_eq!(classify("kinematic_pair"), (Status::Gap, "kinematics"));
-        assert_eq!(classify("annotation_plane"), (Status::Gap, "annotation"));
+        assert_eq!(classify("annotation_plane"), (Status::Read, "annotation"));
+        assert_eq!(classify("draughting_callout"), (Status::Gap, "annotation"));
+        assert_eq!(classify("all_around_shape_aspect"), (Status::Gap, "pmi"));
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub mod geom;
 pub mod lexer;
 pub mod metadata;
 pub mod parser;
+pub mod pmi;
 pub mod stats;
 pub mod units;
 pub mod write;
@@ -36,6 +37,11 @@ pub use geom::{
 pub use lexer::{Lexer, Token};
 pub use metadata::{ColourRgb, LayerRecord, MetadataModel, StyledItemRecord};
 pub use parser::{Driver, Entity, EntitySink, Param};
+pub use pmi::{
+    MaterialRequirement, PmiAnnotationPlane, PmiAttachment, PmiDatum, PmiDatumReference,
+    PmiDatumTarget, PmiDimension, PmiFrame, PmiGeometricTolerance, PmiModel, ToleranceKind,
+    ZoneDefinition, ZoneShape,
+};
 pub use stats::CountingSink;
 pub use units::FileUnits;
 pub use write::{

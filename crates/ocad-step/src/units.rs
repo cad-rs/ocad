@@ -49,7 +49,7 @@ pub(crate) struct ExtractedUnits {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Facet {
+pub(crate) enum Facet {
     Length,
     PlaneAngle,
     SolidAngle,
@@ -103,7 +103,11 @@ fn group_arity(group: &str) -> Option<usize> {
 
 /// The parameter slice belonging to `wanted` in a simple entity (the whole
 /// list) or a complex entity (each group contributes its known arity).
-fn group_params<'a>(keyword: &str, params: &'a [Param], wanted: &str) -> Option<&'a [Param]> {
+pub(crate) fn group_params<'a>(
+    keyword: &str,
+    params: &'a [Param],
+    wanted: &str,
+) -> Option<&'a [Param]> {
     if !keyword.contains('&') {
         return (keyword == wanted).then_some(params);
     }
@@ -177,7 +181,11 @@ fn measure_record(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<(f64, u64
 
 /// A unit's facet and factor into internal units: millimetres for length
 /// units and radians for plane-angle units.
-fn unit_factor(entities: &BTreeMap<u64, Entity>, id: u64, depth: usize) -> Option<(Facet, f64)> {
+pub(crate) fn unit_factor(
+    entities: &BTreeMap<u64, Entity>,
+    id: u64,
+    depth: usize,
+) -> Option<(Facet, f64)> {
     if depth > 8 {
         return None;
     }

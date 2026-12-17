@@ -12,6 +12,8 @@ cargo run -q -p xtask -- step-corpus coverage --nist --dir <语料目录>  # →
 cargo run -q -p xtask -- step-corpus coverage --dir <语料目录>          # 主库 → report/step_coverage_repo.tsv
 # 读写质量 (逐件)
 cargo run -q -p xtask -- step-corpus import --occt
+cargo run -q -p xtask -- step-corpus pmi --occt        # → report/pmi_occt.tsv
+cargo run -q -p xtask -- step-corpus pmi --nist --dir <语料目录>  # → report/pmi_nist.tsv
 cargo run -q -p xtask -- step-corpus write-roundtrip --occt
 cargo run -q -p xtask -- step-corpus write-roundtrip --occt --assembly
 cargo run -q -r -p xtask -- step-heal --corpus --occt --dir <语料目录>   # release 构建 ~5 分钟
@@ -22,24 +24,25 @@ cargo run -q -r -p xtask -- step-heal --corpus --occt --dir <语料目录>   # r
 状态含义: **Read** = 读侧已支持 (几何/拓扑/装配/单位/样式/结构); **Gap** = 存在即丢失 (几何/结构损失);
 **Ignore** = 设计上跳过的非几何管理/呈现元数据; **Unknown** = 待分诊。
 
-## 2. 当前基线 (2026-12-17, `0.87` 后)
+## 2. 当前基线 (2026-12-17, `0.88` 后)
 
 ### 2.1 语料规模与实体分类
 
 | 语料 | 文件 | 解析 | 实体实例 | 不同关键字 | Read | Gap | Ignore | Unknown |
 |---|---|---|---|---|---|---|---|---|
-| OCCT 336 件 | 336 | 335 | 19460 | 404 | 13575 / 144 | 1036 / 144 | 4849 / 116 | 0 |
+| OCCT 336 件 | 336 | 335 | 19460 | 404 | 13742 / 173 | 959 / 117 | 4759 / 114 | 0 |
 | 主库 27 件 | 27 | 27 | 996 | 78 | 844 / 67 | 0 | 152 / 11 | 0 |
-| NIST 33 件 | 33 | 33 | 3291 | 244 | 1726 / 82 | 716 / 90 | 849 / 72 | 0 |
+| NIST 33 件 | 33 | 33 | 3291 | 244 | 2151 / 135 | 332 / 39 | 808 / 70 | 0 |
 
 ### 2.2 质量门 (逐件)
 
 | 门 | 结果 |
 |---|---|
 | OCCT import | bodies **699** built / 1 failed; sheets 597 / 0 failed |
+| PMI 语义读取 (`step-corpus pmi`) | NIST 16 件 AP242 PMI: **dimensions 261 / tolerances 362 / datums 114 / datum targets 21 / annotation-plane associations 842** (0 errors); OCCT 336 件: 39 / 19 / 6 / 0 / 10 (bug32314 parse reject 1 不变) |
 | OCCT write-roundtrip (flat) | **324 clean + 11 no_brep + 1 failed** (计 336 件; 0.86 tessellated 读侧清零 5 件 no_brep; 0.87 修正 trj4 共享 formation 双定义实例化 9→11 体; 剩余唯一失败: bug32314 损坏解析拒收) |
 | OCCT write-roundtrip (`--assembly` 树写模式) | **324 clean + 11 no_brep + 1 failed** (0.87 清零 trj4_s1-ai-214 共享 formation 产品链与 bug31292 丢弃体包围盒; 仅剩 bug32314 损坏解析拒收, 与 flat 完全同水位) |
-| OCCT step-heal (release) | 660 例 **630 clean / 30 failed** (volume 幅值失配 ×29 + parse ×1; 0.87 结果不变; 批跑已改 rayon 文件/双注入并行, release batch 71.5s) |
+| OCCT step-heal (release) | 660 例 **630 clean / 30 failed** (volume 幅值失配 ×29 + parse ×1; 0.87/0.88 结果不变; 批跑已改 rayon 文件/双注入并行, 0.87 batch 71.5s → 0.88 79.6s 含 PMI 提取) |
 | 主库 flat / NIST flat / assembly / import / heal 56 例 | 27/27 · 33 clean · 27 clean · 0 failed · 56/56 |
 
 OCCT flat 剩余 1 条失败: `bug32314_corrupted.stp` (解析拒绝) + 11 no_brep: 10 仅轴系空 shape rep (`trj4_xr1-*` ×6 /
@@ -67,8 +70,8 @@ assembly 0.87 起无额外失败 (原 `trj4_s1-ai-214` 共享 formation 双定�
 | **曲面构造类剩余** `connected_edge_set` `edge_based_wireframe_model` `boolean_result` `right_circular_cone/cylinder` `circular_closed_profile` | **缺口 (geometry)** | 0.85 后剩余 OCCT: 16 实例 / 6 关键字; NIST: 0 |
 | **装配映射** `MAPPED_ITEM` / `REPRESENTATION_MAP` | **缺口 (assembly, 低优先)** | 95 文件出现但语料调研为标注/呈现映射 (§4.2 注), 当前无几何丢失; 参考四家均已实现 |
 | **Tessellated 几何** `TESSELLATED_SOLID`/`TESSELLATED_SHELL`/`TRIANGULATED_FACE`/`COMPLEX_TRIANGULATED_FACE`/`COORDINATES_LIST` | 部分 (0.86) | 读侧: 三角网格转 faceted 平面 B-rep (共享顶点/边; solid/shell/sheet), 写侧为 B-rep; 剩余 Gap: `complex_triangulated_surface_set`/`tessellated_geometric_set`/`tessellated_curve_set`/`tessellated_annotation_occurrence`/`repositioned_tessellated_item` (OCCT 14 实例/5 关键字, NIST 59/5) 与 native tessellated 写回 |
-| **PMI/GD&T** `geometric_tolerance*` `dimensional_*` `datum*` `*_tolerance` `annotation_plane` 等 | **缺口 (pmi)** | OCCT 71 / 26, NIST **388 / 55** |
-| **Annotation/Drawing** `draughting_*` `text_*` `symbol_*` `*_callout` `camera_*` 等 | **缺口 (annotation)** | OCCT 572 / 35 (draughting 字体/模型), NIST 160 / 17 |
+| **PMI/GD&T** `geometric_tolerance*` `dimensional_*` `datum*` `*_tolerance` `annotation_plane` 等 | **部分 (0.88)** | 读侧 0.88: 尺寸 (plus/minus)、几何公差 (复杂实例/修饰符/公差带/基准系统)、datum/target、annotation plane + DMIA 关联; NIST pmi Read 376/51, Gap 60/9; OCCT Read 158/27, Gap 8/4; 余写回与 `measure_qualification`/`value_range`/`limits_and_fits`/`angular_location|size`/`geometric_tolerance_relationship`/`characterized_item`/`item_identified_representation_usage`/`all_around_shape_aspect`/`composite_shape_aspect` 等 |
+| **Annotation/Drawing** `draughting_*` `text_*` `symbol_*` `*_callout` `camera_*` 等 | **部分 (0.88)** | 0.88 读出 annotation_plane + DMIA 关联 (OCCT Read 11/3, NIST Read 51/3); 剩余 Gap OCCT 561/32, NIST 109/14 (callout 文本/曲线/符号/字体/视图等) |
 | **设计特征/参数化历史 (AP242)** `feature_*` `parametric_*` `construction_history_*` `constructive_geometry_*` | **缺口 (feature)** | OCCT 50 / 20, NIST 60 / 9 |
 | **Kinematics** | **缺口 (kinematics)** | 语料 0 出现 (schema 域仍补) |
 | **FEA** `node*` `element_*` `nodal_freedom*` `structural_response_*` | **缺口 (fea)** | OCCT 90 / 45, NIST 2 / 1 |
@@ -100,8 +103,8 @@ assembly 0.87 起无额外失败 (原 `trj4_s1-ai-214` 共享 formation 双定�
 | 族 | OCCT 实例 / 关键字 / 最高文件命中 | NIST 实例 / 关键字 / 最高文件命中 |
 |---|---|---|
 | tessellated | 37 / 11 / Read 23 实例/6 关键字, Gap 14/5 | 83 / 10 / Read 24 实例/5 关键字, Gap 59/5 |
-| pmi | 71 / 26 / `dimensional_characteristic_representation` 7 | **388 / 55** / `geometric_item_specific_usage` 22 |
-| annotation | 572 / 35 / `draughting_pre_defined_curve_font` 128 | 160 / 17 / `annotation_plane` 22 |
+| pmi | Read 158 / 27, Gap 8 / 4 | **Read 376 / 51, Gap 60 / 9** |
+| annotation | Read 11 / 3, Gap 561 / 32 / `draughting_pre_defined_curve_font` 128 | Read 51 / 3, Gap 109 / 14 / `draughting_pre_defined_curve_font` 30 |
 | feature | 50 / 20 / `constructive_geometry_representation` 8 | 60 / 9 / `constructive_geometry_representation` 20 |
 | fea | 90 / 45 / `control_linear_static_analysis_step` 3 | 2 / 1 |
 | kinematics | 0 | 0 |
@@ -115,7 +118,7 @@ assembly 0.87 起无额外失败 (原 `trj4_s1-ai-214` 共享 formation 双定�
 3. **MAPPED_ITEM 读侧实例化** — 95 文件出现但语料调研为标注/呈现映射, 无几何丢失 (见 §4.2 注); 参考: springrep read.rs:459 / brepkit assembly.rs:526 / cadrs step.rs:2333 / popkern shape_reach.rs:164 均实现
 4. ~~**松散几何读+写**~~ (0.85 完成: `GEOMETRIC_SET`/`GEOMETRIC_CURVE_SET`/`CURVE_BOUNDED_SURFACE`/`POLYLINE`/composite/boundary; 剩余 `connected_edge_set`/`edge_based_wireframe_model`/`boolean_result`/`right_circular_cone/cylinder`/`circular_closed_profile`)
 5. ~~**Tessellated 几何读**~~ (0.86 完成: `TESSELLATED_SOLID/SHELL` + `TRIANGULATED/COMPLEX_TRIANGULATED_FACE` -> faceted B-rep, 清零 5 件 no_brep; 剩余 tessellated 标注/集合 `complex_triangulated_surface_set`/`tessellated_geometric_set`/`tessellated_curve_set`/`tessellated_annotation_occurrence`、native tessellated 写回)
-6. **PMI/GD&T 域** — 最大 NIST 缺口 (388 实例/55 关键字)
+6. **PMI/GD&T 域** — 0.88 读侧首片完成 (尺寸/几何公差/基准与基准目标/annotation plane; NIST Read 376/51, Gap 60/9; OCCT Read 158/27, Gap 8/4); 余 PMI 写回、`measure_qualification`/`value_range`/`limits_and_fits`/`angular_location|size`/`geometric_tolerance_relationship`/`characterized_item_within_representation`/`item_identified_representation_usage`/`all_around_shape_aspect`/`composite_shape_aspect`
 7. **Annotation/Drawing 域** — draughting/text/symbol/camera
 8. **Feature/History (AP242)** — constructive geometry / feature components
 9. **FEA / Kinematics** — 语料稀疏, 按 schema 补齐

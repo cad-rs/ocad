@@ -54,6 +54,7 @@ use crate::assembly::AssemblyModel;
 use crate::error::StepError;
 use crate::metadata::MetadataModel;
 use crate::parser::{Entity, EntitySink, Param};
+use crate::pmi::PmiModel;
 use crate::units::FileUnits;
 
 /// A mapped cartesian point (2D inside pcurve definitions, 3D otherwise).
@@ -754,6 +755,9 @@ pub struct MappedFile {
     /// Presentation metadata (item names, colours, layers), extracted at
     /// finalize; see [`crate::metadata`].
     pub metadata: MetadataModel,
+    /// Semantic PMI (dimensions, geometric tolerances, datums, annotation
+    /// planes), extracted at finalize; see [`crate::pmi`].
+    pub pmi: PmiModel,
     /// DATA-section entity count per (lowercase) keyword, complex instances
     /// under their `&`-joined keyword.
     pub counts: BTreeMap<String, u64>,
@@ -901,6 +905,7 @@ impl GeometryMapper {
         }
         crate::assembly::extract_assembly(&self.instances, &mut self.file)?;
         crate::metadata::extract_metadata(&self.instances, &mut self.file);
+        crate::pmi::extract_pmi(&self.instances, &mut self.file);
         Ok(self.file)
     }
 
