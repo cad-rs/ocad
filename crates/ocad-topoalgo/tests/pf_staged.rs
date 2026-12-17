@@ -1639,6 +1639,7 @@ const COVERED: &[Phase] = &[
     Phase::Ff,
     Phase::MakeSplitEdges,
     Phase::MakeBlocks,
+    Phase::MakePcurves,
 ];
 
 /// The edge/face station compares every analytic case; the spline
@@ -1665,6 +1666,7 @@ const EF_COVERED: &[Phase] = &[
     Phase::Ff,
     Phase::MakeSplitEdges,
     Phase::MakeBlocks,
+    Phase::MakePcurves,
 ];
 
 /// The stages whose counts are geometry-blind: table load and the
@@ -1977,5 +1979,122 @@ fn staged_cases_match_the_reference_at_covered_stages() {
         diffs.is_empty(),
         "covered-stage divergence against the OCCT reference:\n{}",
         diffs.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pcurve attachment contract (§27.21)
+// ---------------------------------------------------------------------------
+
+/// The (edge, face) pairs the pcurve phase is asked to cover for one
+/// engine at the end of the phase: every block of the three face books
+/// on its face, plus every section edge on both faces of its curve.
+fn pcurve_pairs(engine: &SplitEngine) -> Vec<(ocad_topoalgo::RowId, ocad_topoalgo::RowId)> {
+    let table = &engine.table;
+    let mut pairs = Vec::new();
+    for i in 0..table.nb_source() {
+        let face = ocad_topoalgo::RowId(i as u32);
+        if table.row(face).kind != ocad_topoalgo::RowKind::Face {
+            continue;
+        }
+        let Some(sides) = table.sides_of(face) else {
+            continue;
+        };
+        for &sid in sides
+            .blocks_in
+            .iter()
+            .chain(sides.blocks_on.iter())
+            .chain(sides.blocks_sc.iter())
+        {
+            if let Some(edge) = table.segment(sid).edge {
+                pairs.push((edge, face));
+            }
+        }
+    }
+    for contact in table.contacts_ff() {
+        for &ci in &contact.curves {
+            for &sid in &table.section_curves()[ci].segments {
+                if let Some(edge) = table.segment(sid).edge {
+                    pairs.push((edge, contact.f1));
+                    pairs.push((edge, contact.f2));
+                }
+            }
+        }
+    }
+    pairs.sort();
+    pairs.dedup();
+    pairs
+}
+
+/// The staged analytic cases after the pcurve phase: every booked pair
+/// carries an image, and every lifted image meets its edge curve within
+/// the edge tolerance the phase left behind (the reference dump carries
+/// no pcurve truth, so the phase's own contract is the gate).
+#[test]
+fn staged_cases_attach_pcurves_for_every_booked_pair() {
+    let mut problems = Vec::new();
+    let (mut checked, mut attached) = (0usize, 0usize);
+    let mut worst_ratio = 0.0f64;
+    let mut worst_case = String::new();
+    for pat in PATS.iter().filter(|p| p.blocked.is_empty() && !p.spline) {
+        let (Some(a), Some(b)) = (build_prim(&pat.s1), build_prim(&pat.s2)) else {
+            continue;
+        };
+        let mut engine = SplitEngine::load(
+            &a,
+            &b,
+            SplitTolerance {
+                vertex: VERTEX_TOL,
+                fuzzy: 0.0,
+            },
+        )
+        .unwrap();
+        engine.stop_after = Some(Phase::MakePcurves);
+        let _ = engine.run().unwrap();
+        let table = &engine.table;
+        for (edge, face) in pcurve_pairs(&engine) {
+            checked += 1;
+            let Some(pcurve) = table.pcurve_of(edge, face) else {
+                problems.push(format!(
+                    "{}: edge {} has no pcurve on face {}",
+                    pat.id, edge.0, face.0
+                ));
+                continue;
+            };
+            attached += 1;
+            let row = table.row(face);
+            let surface = engine.bodies[row.operand as usize]
+                .face(ocad_topo::FaceId(row.source))
+                .unwrap()
+                .surface
+                .clone();
+            let curve = table.edge_curve(edge).unwrap();
+            let range = table.row(edge).edge_range.unwrap();
+            let deviation =
+                ocad_topoalgo::image_deviation(&surface, curve, range, &pcurve.curve, 64).unwrap();
+            let allowed = table.tolerance_of(edge).max(1.0e-7);
+            let ratio = deviation / allowed;
+            if ratio > worst_ratio {
+                worst_ratio = ratio;
+                worst_case = format!(
+                    "{}: edge {} on face {} deviates {deviation:e} over tolerance {}",
+                    pat.id,
+                    edge.0,
+                    face.0,
+                    table.tolerance_of(edge)
+                );
+            }
+            if ratio > 2.0 {
+                problems.push(worst_case.clone());
+            }
+        }
+    }
+    println!(
+        "PF pcurves: {attached}/{checked} booked pairs attached; worst deviation/tolerance {worst_ratio:.3} ({worst_case})"
+    );
+    assert!(
+        problems.is_empty(),
+        "pcurve attachment contract violated:\n{}",
+        problems.join("\n")
     );
 }

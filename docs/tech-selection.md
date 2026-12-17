@@ -7216,3 +7216,104 @@ ocad-topoalgo 51 lib + pf_ref_smoke 2 + pf_spline_twin 5 + pf_staged 1;
 ocad-brep 7 lib; `cargo clippy -p ocad-topoalgo --all-targets -- -D
 warnings -A missing_docs` 全绿; `cargo xtask ci` 全绿 (rustfmt/clippy/
 layers/workspace tests/几何恒等 36/36).
+
+### 27.21 MakePCurves 相位: 未触边释放、面册重建、微边剔除与面 pcurve 铺设 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 只读)**:
+
+- OCCT 相位序: `BOPAlgo_PaveFiller.cxx` L330-355 (`MakeBlocks` 后
+  `UpdateInterfsWithSDVertices` → `ReleasePaveBlocks` → `RefineFaceInfoOn`
+  → `RemoveMicroEdges` → `MakePCurves` → `ProcessDE`).
+- `BOPAlgo_PaveFiller_7.cxx`: L589-801 `MakePCurves` (面册 IN/ON 铺
+  pcurve、公共块成员复制来源、截面边双面各一次、`UpdateVertices`),
+  L808-846 `UpdateVertices` (3D/2D 端点与曲面抬点比较、`DTolerance`
+  裕量). L432-644 的 `BOPTools_AlgoTools2D::MakePCurveOnFace` 容差梯
+  与周期调整 (L247-400 `AdjustPCurveOnSurf`).
+- `BOPDS_DS.cxx` L975-991 `RefineFaceInfoOn` (重算 ON 册并剔除无边段),
+  L1505-1545 `ReleasePaveBlocks` (单段、无组、两端旧顶点 → 释放池槽),
+  L792-833 `UpdateFaceInfoOn`/`FaceInfoOn` (ON 册 = 面自身子形状的
+  边段代表 + 端点/直接顶点).
+- `BOPAlgo_PaveFiller_6.cxx` L3830-3930 `RemovePaveBlocks` (池、截面曲
+  线、面册三处删除), L4403-4450 `RemoveMicroEdges` (切分后的同端点段
+  的收缩区间失败即微边).
+- 解析投影表: `ProjLib_Plane` / `_Cylinder` / `_Cone` / `_Sphere` /
+  `_Torus` (直线/圆在平面、柱轴直线、圆锥素线、圆/环的等 u/等 v 像
+  为直线; 平面圆/椭圆为 2D 圆/椭圆), 其余由 `ProjLib_ProjectedCurve`
+  近似 (此处以等参插值拟合代替).
+- rcad-pro 结构参考: `libs/rcad-algo/src/bop/algo/pave_filler.rs`
+  `make_pcurves`/`build_pcurve_mpc`/`update_vertices` 与
+  `bop/tools/algo_tools_2d.rs`; 本实现按 ocad RowId/Curve2/拆分表
+  模型原创重写, 未复制其代码.
+- 仓内既有实现: `ocad-healing` 的 H-06 投影管线 (16→128 采样、
+  等参 A9.1 插值、偏差回测) 与 `ocad-geom::interpolate::interpolate_curve`;
+  因 healing 依赖 topoalgo 形成反向依赖环, 将投影原语下沉到
+  `ocad-topoalgo::projection` 独立实现 (闭环形式表 + 拟合阶梯), 未复
+  用 healing 私有函数.
+
+**参考快照差异 (MakeBlocks → MakePCurves, 77 案)**: 仅三类变化 —
+面册 `pbOn` 169 处减少、逐边 `edge_pb` 131 处 1→0、`split.nPB` 总数
+相应减少; `after_ProcessDE` 与 `after_MakePCurves` 完全一致; 顶点
+坐标/容差 77 案无变化. 对应结构件即 `release_segments` (未触边释放
+池槽) + `refine_face_on` (ON 册重建剔除无边段) + `remove_micro_edges`.
+
+**落地**:
+
+1. `ledger.rs`: 新增 `FacePcurve { edge, face, curve, tolerance }` 与
+   拆分表存储 (`pcurve_of`, `pcurves`, `attach_pcurve`,
+   `remove_pcurves_of`); `release_segments` (单段无组旧端点 → 清池,
+   `segments_slot = None`); `refine_face_on` (`on_book_of` 从面自身子
+   行重建 ON 段/顶点, 剔除 `!has_edge()` 段); 原 `init_sides_slot`
+   复用 `on_book_of`.
+2. `projection.rs` (新, `ocad-topoalgo::projection`):
+   `project_curve(surface, curve, range, target) -> Option<CurveImage>`;
+   闭环形式表 (平面直线/圆/椭圆、柱轴直线、锥素线、柱/锥/球/环的等
+   u/等 v 圆像, 非单位速度像以一次 B 样条保参数); 其余按采样反演、
+   逐轴展开 (极点继承邻点经度)、`interpolate_curve` (A9.1) 插值, 采
+   样 16→512 阶梯直到抬升偏差 ≤ target; `adjust_to_window` 将周期像
+   按整周期移入面窗 (或无窗时取 `uv_bounds` 最近代表); `image_deviation`
+   抬升偏差; `fit_target` 为参考的容差梯 (0.1·tol 上限 1e3·Confusion,
+   否则 Confusion).
+3. `pcurves.rs` (新): `run_make_pcurves` 依参考序执行
+   `update_interfs_with_sd_vertices` → `release_segments` →
+   `refine_face_on` → `remove_micro_edges` (切分边同端点段
+   `fill_shrunk_data` 失败 → `remove_pave_blocks` 从池/截面曲线/三册
+   删除并清 pcurve) → `make_face_pcurves`.
+   `make_face_pcurves`: IN 册段无条件铺, ON 册已有 pcurve 则跳 (含输入
+   体存储行); ON 公共组多成员时优先复制同组已有像, 若抬升偏差可接受则
+   采用 (抬边/端点容差至偏差+裕量), 否则投影; 投影像 `grow_edge_tolerance`
+   并将像挂表; 截面边按 FF 曲线每 (边, 面) 一次, 投影/挂行后
+   `update_vertices` 按端点 3D 差抬端点容差 (`D_TOLERANCE`).
+   `input_image`: 源行 (拆分段取原始边) 在输入体同操作数面上的
+   `face_pcurve` 按边参数区间裁剪 (整区间原样, 子区间 `TrimmedCurve2`).
+4. `engine.rs`/`phases.rs`/`lib.rs`: `Phase::MakePcurves` 分派到
+   `pcurves::run_make_pcurves`, 导出 `projection` 与 `FacePcurve`.
+5. `tests/pf_staged.rs`: `COVERED` 与 `EF_COVERED` 加入 `Phase::MakePcurves`;
+   新增 `staged_cases_attach_pcurves_for_every_booked_pair` 契约测试
+   (全部解析案: 每个面册段与截面边在对应面有 pcurve 且抬升偏差 ≤
+   2×边容差).
+
+**分歧/挂账**:
+
+- 模型无 2D pcurve 字段: pcurve 存于拆分表 `FacePcurve` 而非写回
+  `Body`; 截面边像在 MakePCurves 相位现算 (参考在 MakeBlocks 由
+  `MakePCurve` 同时生成) — 因数据模型没有 MakeBlocks 阶段的 2D 槽.
+- 输入体存储行按 `face_pcurve` 首行读取 (seam 双分支 `sense` 不区分);
+  77 案输入无存储 pcurve, 该臂仅由单测覆盖.
+- 投影闭式表只覆盖柱/锥/球/环的等 u/等 v 圆像与平面二次曲线; 其余
+  曲线 (含球大圆斜交、柱斜圆等) 走样条拟合; 复曲/样条面依赖
+  `surface_to_uv` 的平面/柱/锥/球/拉伸/回转反演, Torus 用闭式, Spline/
+  Offset 等无解析反演时投影失败 (77 解析案未涉及).
+- `adjust_to_window` 用显式面窗 (`FaceGeometry.window`) 或 `uv_bounds`
+  的最近代表, 未运行 2D 面分类器判断窗口内; 参考以
+  `BRepClass_FaceClassifier` 复核.
+- `update_vertices` 仅在截面边请求时执行; IN/ON 投影未改顶点容差
+  (77 案顶点表在 MakePCurves 前后无变化, 与参考一致).
+- `RefineFaceInfoOn` 只重建 ON 册, 不从 IN 册剔除释放段 (参考同形);
+  顶点仍保留在 ON 册 (参考 `FaceInfoOn` 收集面边界顶点).
+- ProcessDE 未落 (77 案 `after_ProcessDE` 与 `after_MakePCurves` 一致).
+
+**验证**: `pf_staged` **77/77 零 DIFF (MakePCurves 入 COVERED/EF_COVERED)**;
+新增契约测试 974/974 面册对均挂 pcurve, 最差偏差/容差 0.851;
+ocad-topoalgo **64 lib** (projection 10 + pcurves 3) + pf_ref_smoke 2 +
+pf_spline_twin 5 + pf_staged 2; clippy 全绿; `cargo xtask ci` 全绿
+(rustfmt/clippy/layers/workspace tests/几何恒等 36/36).

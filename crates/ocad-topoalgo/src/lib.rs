@@ -14,7 +14,9 @@ pub mod ledger;
 mod make_blocks;
 pub mod measure;
 mod pairscan;
+mod pcurves;
 mod phases;
+pub mod projection;
 pub mod shrink;
 
 pub use classify::{ClassifyError, PointClass, classify_point};
@@ -30,11 +32,15 @@ pub use engine::{
 };
 pub use ledger::{
     Bounds, CommonGroup, CommonPart, ContactEe, ContactEf, ContactFf, ContactVe, ContactVf,
-    ContactVv, EdgeCut, EdgeSegment, FfPoint, GroupId, LedgerError, RowId, RowKind, SectionCurve,
-    SegmentId, ShapeRow, SplitTable, SplitTolerance,
+    ContactVv, EdgeCut, EdgeSegment, FacePcurve, FfPoint, GroupId, LedgerError, RowId, RowKind,
+    SectionCurve, SegmentId, ShapeRow, SplitTable, SplitTolerance,
 };
 pub use measure::{
     MeasureError, face_area, face_volume, solid_area, solid_length, solid_length_shared,
     solid_volume,
 };
 pub use ocad_topo;
+pub use projection::{
+    CurveImage, adjust_to_window, fit_target, image_deviation, point_to_uv, project_curve,
+    surface_periods,
+};

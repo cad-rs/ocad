@@ -69,6 +69,7 @@ pub(crate) fn run_phase(engine: &mut crate::engine::SplitEngine, phase: crate::e
         crate::engine::Phase::Ff => crate::ff::run_ff(engine),
         crate::engine::Phase::MakeSplitEdges => phase_make_split_edges(engine),
         crate::engine::Phase::MakeBlocks => crate::make_blocks::run_make_blocks(engine),
+        crate::engine::Phase::MakePcurves => crate::pcurves::run_make_pcurves(engine),
         _ => {}
     }
 }
@@ -438,7 +439,7 @@ fn update_vertices_of_cb(table: &mut SplitTable) {
 /// Fills the shrunk data of every edge in the pair list (the phase-head
 /// pass): pools initialize lazily on first touch, and each segment
 /// without valid data gets its window computed and analyzed.
-fn fill_shrunk_data(table: &mut SplitTable, pairs: &[(RowId, RowId)], fuzzy: f64) {
+pub(crate) fn fill_shrunk_data(table: &mut SplitTable, pairs: &[(RowId, RowId)], fuzzy: f64) {
     let mut fence = BTreeSet::new();
     let mut edges = Vec::new();
     for &(a, b) in pairs {
@@ -1163,7 +1164,7 @@ fn phase_repeat_intersection(engine: &mut crate::engine::SplitEngine) {
 
 /// Rewrites each contact's new-vertex index through the same-surface
 /// chain (the reference's update-interferences step).
-fn update_interfs_with_sd_vertices(table: &mut SplitTable) {
+pub(crate) fn update_interfs_with_sd_vertices(table: &mut SplitTable) {
     let vv: Vec<Option<RowId>> = table
         .contacts_vv()
         .iter()

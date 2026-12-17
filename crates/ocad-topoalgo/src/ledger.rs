@@ -14,10 +14,11 @@
 //!
 //! Kernel crate: pure computation (chapter 6, rule 4).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::Point3;
 use ocad_brep::{Body, Curve3, Surface};
+use ocad_geom::Curve2;
 use ocad_topo::{EdgeId, FaceId, ShellId, SolidId, VertexId};
 
 /// Errors of the split table.
@@ -535,6 +536,21 @@ pub struct SectionCurve {
     pub segments: Vec<SegmentId>,
 }
 
+/// One pcurve of the split table: the image of an edge row on a face
+/// row's carrier, evaluated at the edge parameter (§27.21).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FacePcurve {
+    /// The edge row.
+    pub edge: RowId,
+    /// The face row whose carrier the image lives on.
+    pub face: RowId,
+    /// The 2D image, over the edge row's own parameter range.
+    pub curve: Curve2,
+    /// The reached 3D deviation between the edge curve and the lifted
+    /// image.
+    pub tolerance: f64,
+}
+
 /// Tolerance inputs of the split table. ocad binds no per-vertex
 /// tolerance yet, so the vertex tolerance stands at the table level
 /// (recorded divergence; the per-vertex tolerance model lands with the
@@ -602,6 +618,8 @@ pub struct SplitTable {
     contact_ef: Vec<ContactEf>,
     contact_ff: Vec<ContactFf>,
     section_curves: Vec<SectionCurve>,
+    pcurves: Vec<FacePcurve>,
+    pcurve_index: BTreeMap<(u32, u32), usize>,
 }
 
 impl SplitTable {
@@ -1367,31 +1385,13 @@ impl SplitTable {
         if let Some(slot) = self.rows[face.0 as usize].sides_slot {
             return slot;
         }
+        let (blocks_on, vertices_on) = self.on_book_of(face);
         let mut sides = FaceSides {
             face: Some(face),
             ..FaceSides::default()
         };
-        let sub = self.rows[face.0 as usize].sub_rows.clone();
-        for r in sub {
-            match self.rows[r.0 as usize].kind {
-                RowKind::Edge => {
-                    for &sid in self.segments_of(r) {
-                        let seg = self.segment(sid);
-                        sides
-                            .vertices_on
-                            .insert(self.resolve_same_surface(seg.first.vertex));
-                        sides
-                            .vertices_on
-                            .insert(self.resolve_same_surface(seg.last.vertex));
-                        sides.blocks_on.insert(self.real_segment(sid));
-                    }
-                }
-                RowKind::Vertex => {
-                    sides.vertices_on.insert(self.resolve_same_surface(r));
-                }
-                _ => {}
-            }
-        }
+        sides.blocks_on = blocks_on;
+        sides.vertices_on = vertices_on;
         let slot = self.sides.len();
         self.sides.push(sides);
         self.rows[face.0 as usize].sides_slot = Some(slot);
@@ -1409,6 +1409,84 @@ impl SplitTable {
     pub fn sides_mut(&mut self, face: RowId) -> &mut FaceSides {
         let slot = self.init_sides_slot(face);
         &mut self.sides[slot]
+    }
+
+    /// The face's boundary book straight from its own sub-rows: every
+    /// segment of every edge row (endpoint vertices through the
+    /// same-surface chain, blocks through their group representatives)
+    /// plus the directly listed vertices.
+    fn on_book_of(&self, face: RowId) -> (BTreeSet<SegmentId>, BTreeSet<RowId>) {
+        let mut blocks = BTreeSet::new();
+        let mut vertices = BTreeSet::new();
+        for &r in &self.rows[face.0 as usize].sub_rows {
+            match self.rows[r.0 as usize].kind {
+                RowKind::Edge => {
+                    for &sid in self.segments_of(r) {
+                        let seg = self.segment(sid);
+                        vertices.insert(self.resolve_same_surface(seg.first.vertex));
+                        vertices.insert(self.resolve_same_surface(seg.last.vertex));
+                        blocks.insert(self.real_segment(sid));
+                    }
+                }
+                RowKind::Vertex => {
+                    vertices.insert(self.resolve_same_surface(r));
+                }
+                _ => {}
+            }
+        }
+        (blocks, vertices)
+    }
+
+    /// Releases the pool of every untouched edge: exactly one segment,
+    /// no common group, and both endpoints source vertices. The split
+    /// pass gave such an edge no image, so later passes must not list
+    /// it among the split edges (the reference's release pass ahead of
+    /// the boundary-book rebuild).
+    pub fn release_segments(&mut self) {
+        for i in 0..self.rows.len() {
+            if self.rows[i].kind != RowKind::Edge {
+                continue;
+            }
+            let Some(slot) = self.rows[i].segments_slot else {
+                continue;
+            };
+            if self.pools[slot].len() != 1 {
+                continue;
+            }
+            let sid = self.pools[slot][0];
+            if self.group_of(sid).is_some() {
+                continue;
+            }
+            let seg = &self.segments[sid.0 as usize];
+            let (v1, v2) = seg.indices();
+            if !self.is_new_row(v1) && !self.is_new_row(v2) {
+                self.pools[slot].clear();
+                self.rows[i].segments_slot = None;
+            }
+        }
+    }
+
+    /// Rebuilds every face's boundary book from its own sub-rows and
+    /// drops the blocks whose edge row was never attached (the
+    /// reference's boundary-book refine; interior and section books
+    /// stay untouched).
+    pub fn refine_face_on(&mut self) {
+        for i in 0..self.rows.len() {
+            if self.rows[i].kind != RowKind::Face {
+                continue;
+            }
+            let Some(slot) = self.rows[i].sides_slot else {
+                continue;
+            };
+            let (blocks, vertices) = self.on_book_of(RowId(i as u32));
+            let attached: BTreeSet<SegmentId> = blocks
+                .into_iter()
+                .filter(|&sid| self.segment(sid).has_edge())
+                .collect();
+            let sides = &mut self.sides[slot];
+            sides.blocks_on = attached;
+            sides.vertices_on = vertices;
+        }
     }
 
     /// Removes from every face's IN block book the blocks also present
@@ -1707,6 +1785,56 @@ impl SplitTable {
     /// The section curves, mutably.
     pub fn section_curves_mut(&mut self) -> &mut Vec<SectionCurve> {
         &mut self.section_curves
+    }
+
+    // -- pcurves ---------------------------------------------------------
+
+    /// The pcurve of an edge row on a face row, once attached.
+    pub fn pcurve_of(&self, edge: RowId, face: RowId) -> Option<&FacePcurve> {
+        self.pcurve_index
+            .get(&(edge.0, face.0))
+            .map(|&i| &self.pcurves[i])
+    }
+
+    /// Every attached pcurve, in attachment order.
+    pub fn pcurves(&self) -> &[FacePcurve] {
+        &self.pcurves
+    }
+
+    /// Attaches the pcurve of `edge` on `face`, replacing an earlier one.
+    pub fn attach_pcurve(&mut self, edge: RowId, face: RowId, curve: Curve2, tolerance: f64) {
+        let key = (edge.0, face.0);
+        let entry = FacePcurve {
+            edge,
+            face,
+            curve,
+            tolerance,
+        };
+        match self.pcurve_index.get(&key) {
+            Some(&i) => self.pcurves[i] = entry,
+            None => {
+                self.pcurves.push(entry);
+                self.pcurve_index.insert(key, self.pcurves.len() - 1);
+            }
+        }
+    }
+
+    /// Drops the pcurves of every edge row in `edges`.
+    pub fn remove_pcurves_of(&mut self, edges: &BTreeSet<RowId>) {
+        if self.pcurves.is_empty() {
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.pcurves.len());
+        self.pcurve_index.clear();
+        for entry in std::mem::take(&mut self.pcurves) {
+            if edges.contains(&entry.edge) {
+                continue;
+            }
+            self.pcurve_index
+                .insert((entry.edge.0, entry.face.0), kept.len());
+            kept.push(entry);
+        }
+        self.pcurves = kept;
     }
 
     // -- new rows --------------------------------------------------------
