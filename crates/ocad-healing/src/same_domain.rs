@@ -6,7 +6,9 @@
 //! spherical or toroidal surface rebuild one seam-bounded fundamental loop —
 //! two hemispheres that only share equator rings synthesize the missing
 //! meridian seam and keep their pole loops, and torus pieces split along
-//! the major angle reuse one shared tube circle as the seam; then edges
+//! the major angle reuse one shared tube circle as the seam, and cone
+//! halves that share generatrices down to the apex reuse one generatrix
+//! with the rim chain and the apex pole loops; then edges
 //! meeting at a redundant valence-two vertex are merged into one collinear
 //! line, co-circular or co-elliptical arc, or a shared spline carrier.
 //!
@@ -223,10 +225,11 @@ pub fn unify_same_domain(
                         eligible = false;
                         continue;
                     };
-                    // A degenerated edge only joins a group as a sphere pole
-                    // loop; any other collapse keeps the face out.
+                    // A degenerated edge only joins a group as a pole loop
+                    // (a sphere's latitude end or a cone's apex); any other
+                    // collapse keeps the face out.
                     if edge_geometry.degenerated
-                        && !sphere_pole_vertex(body, use_.edge, &geometry.surface, t)
+                        && !surface_pole_vertex(body, use_.edge, &geometry.surface, t)
                     {
                         eligible = false;
                     }
@@ -726,6 +729,43 @@ fn merge_group(
             },
             internal_edges: remaining,
         }));
+    }
+    // A cone group whose surviving boundary is one rim chain plus optional
+    // apex pole loops closes into a single seam-bounded cone face; other
+    // cone shapes keep the generic paths below.
+    if let Surface::Cone(_) = rep_surface {
+        if !surviving.is_empty() {
+            if let Some(plan) = closed_cone_plan(
+                body,
+                &rep_surface,
+                &internal,
+                &surviving,
+                &records,
+                edge_uses,
+                options,
+            ) {
+                let mut remaining = internal.clone();
+                for edge in &plan.kept_edges {
+                    remaining.remove(edge);
+                }
+                return Ok(Some(MergedGroup {
+                    representative,
+                    members: members.to_vec(),
+                    face: MergedFace {
+                        surface: rep_surface,
+                        sense: rep_geometry.sense,
+                        tolerance,
+                        loops: plan.loops,
+                        outer: plan.outer,
+                        pcurves: plan.pcurves,
+                        max_deviation: plan.max_deviation,
+                        new_vertices: plan.new_vertices,
+                        new_edges: plan.new_edges,
+                    },
+                    internal_edges: remaining,
+                }));
+            }
+        }
     }
     // A boundary mixing pole loops with real edges never chains into valid
     // cycles; leave the group alone.
@@ -2387,13 +2427,11 @@ fn closed_surface_plan(
     }
 }
 
-/// Whether the edge is degenerated onto one of the sphere's poles: such
-/// pole loops may join a merge group (they survive into the whole-sphere
-/// plan); any other degenerated edge keeps its face out of every group.
-fn sphere_pole_vertex(body: &Body, edge: EdgeId, surface: &Surface, t: Tolerances) -> bool {
-    let Surface::Sphere(sphere) = surface else {
-        return false;
-    };
+/// Whether the edge is degenerated onto a pole of its surface (one of the
+/// sphere's latitude ends or a cone's apex): such pole loops may join a
+/// merge group (they survive into the whole-surface plans); any other
+/// degenerated edge keeps its face out of every group.
+fn surface_pole_vertex(body: &Body, edge: EdgeId, surface: &Surface, t: Tolerances) -> bool {
     let Some(vertex) = body.topo().edge_start(edge) else {
         return false;
     };
@@ -2404,9 +2442,16 @@ fn sphere_pole_vertex(body: &Body, edge: EdgeId, surface: &Surface, t: Tolerance
         return false;
     };
     let allowed = t.linear.max(geometry.tolerance).max(1.0e-9);
-    let poles = sphere.z_dir() * sphere.radius();
-    let center = sphere.center();
-    (point - (center + poles)).norm() <= allowed || (point - (center - poles)).norm() <= allowed
+    match surface {
+        Surface::Sphere(sphere) => {
+            let poles = sphere.z_dir() * sphere.radius();
+            let center = sphere.center();
+            (point - (center + poles)).norm() <= allowed
+                || (point - (center - poles)).norm() <= allowed
+        }
+        Surface::Cone(cone) => (point - cone.apex()).norm() <= allowed,
+        _ => false,
+    }
 }
 
 /// The unwrapped u span an edge covers on the surface plus its latitude
@@ -2445,11 +2490,12 @@ fn edge_u_span(geometry: &EdgeGeometry, surface: &Surface, period: f64) -> Optio
     Some((last_u - first_u, v_lo, v_hi))
 }
 
-/// Whole-sphere merge for hemispherical faces that only share equator
-/// rings: no group edge runs pole to pole, so the fundamental loop cannot
-/// reuse an existing seam. The plan synthesizes one meridian edge between
-/// the poles (reusing pole-loop vertices where present), keeps the input
-/// pole loops, and drops the shared ring. The reference kernel refuses
+/// Whole-sphere merge for faces that only share latitude rings (two
+/// hemispheres on one equator, or caps joined by full-width bands): no
+/// group edge runs pole to pole, so the fundamental loop cannot reuse an
+/// existing seam. The plan synthesizes one meridian edge between the
+/// poles (reusing pole-loop vertices where present), keeps the input
+/// pole loops, and drops the shared rings. The reference kernel refuses
 /// this shape outright and leaves the halves split; the reference sweep
 /// kernel's STEP importer instead manufactures exactly this seam for a
 /// sphere bounded by pole loops only, and its general merge path
@@ -2471,28 +2517,30 @@ fn closed_sphere_cap_plan(
         return None;
     }
     let t = options.tolerances;
-    // Exactly one shared ring must close the full turn in u; several rings
-    // (banded spheres) or a partial arc leave the union short of the whole
-    // surface.
-    if internal.len() != 1 {
+    // Every shared ring must close the full turn in u at one latitude away
+    // from the poles; the pieces between them tile the whole sphere (the
+    // group's boundary is only the pole loops), so no cross-ring check is
+    // needed.
+    if internal.is_empty() {
         return None;
     }
-    let ring = *internal.iter().next()?;
-    let ring_geometry = body.edge(ring).ok()?;
-    if ring_geometry.degenerated {
-        return None;
-    }
-    let (span, v_lo, v_hi) = edge_u_span(ring_geometry, surface, period)?;
-    let ring_allowed = t.linear.max(ring_geometry.tolerance).max(1.0e-9);
-    let angular = ring_allowed / sphere.radius();
-    let v_mean = 0.5 * (v_lo + v_hi);
-    // The ring stays at one latitude away from the poles and covers the
-    // whole turn (a tolerance for the sampled unwrap).
-    if v_hi - v_lo > angular
-        || 0.5 * std::f64::consts::PI - v_mean.abs() <= angular
-        || (span - period).abs() > 0.05 * period
-    {
-        return None;
+    for &ring in internal {
+        let ring_geometry = body.edge(ring).ok()?;
+        if ring_geometry.degenerated {
+            return None;
+        }
+        let (span, v_lo, v_hi) = edge_u_span(ring_geometry, surface, period)?;
+        let ring_allowed = t.linear.max(ring_geometry.tolerance).max(1.0e-9);
+        let angular = ring_allowed / sphere.radius();
+        let v_mean = 0.5 * (v_lo + v_hi);
+        // The ring stays at one latitude and covers the whole turn (a
+        // tolerance for the sampled unwrap).
+        if v_hi - v_lo > angular
+            || 0.5 * std::f64::consts::PI - v_mean.abs() <= angular
+            || (span - period).abs() > 0.05 * period
+        {
+            return None;
+        }
     }
     let center = sphere.center();
     let radius = sphere.radius();
@@ -3224,6 +3272,280 @@ fn unwrap_samples(samples: &[Point2<f64>], v_period: f64) -> Option<(f64, f64)> 
         previous = last;
     }
     Some((first, last))
+}
+
+/// Whole-cone merge for pieces split along the major angle down to the
+/// apex: the pieces share their generatrices (iso-u open lines ending at
+/// the apex), the surviving boundary is the rim — one closed chain
+/// winding the full turn at one height — plus optional apex pole loops.
+/// One shared generatrix is reused as the seam with two pcurve branches a
+/// whole turn apart; the other generatrices vanish; the rim chain and the
+/// pole loops carry into the merged face.
+#[allow(clippy::too_many_arguments)]
+fn closed_cone_plan(
+    body: &Body,
+    surface: &Surface,
+    internal: &BTreeSet<EdgeId>,
+    surviving: &[usize],
+    records: &[SourceUse],
+    edge_uses: &BTreeMap<EdgeId, Vec<(FaceId, Sense)>>,
+    options: &HealingOptions,
+) -> Option<PeriodicSeamPlan> {
+    let Surface::Cone(cone) = surface else {
+        return None;
+    };
+    let period = u_period(surface);
+    if !period.is_finite() || period <= 0.0 || internal.is_empty() {
+        return None;
+    }
+    let t = options.tolerances;
+    let apex = cone.apex();
+
+    // Split the surviving uses into rim pieces and apex pole loops.
+    let mut rim_uses: Vec<(EdgeId, Sense)> = Vec::new();
+    let mut pole_edges: Vec<EdgeId> = Vec::new();
+    for &index in surviving {
+        let record = &records[index];
+        let Ok(geometry) = body.edge(record.edge) else {
+            return None;
+        };
+        if geometry.degenerated {
+            pole_edges.push(record.edge);
+        } else {
+            rim_uses.push((record.edge, record.sense));
+        }
+    }
+    if rim_uses.is_empty() {
+        return None;
+    }
+
+    // Every shared edge must be a generatrix: one constant u, one end at
+    // the apex.
+    for &edge in internal {
+        let geometry = body.edge(edge).ok()?;
+        if geometry.degenerated {
+            return None;
+        }
+        let (t0, t1) = geometry.range;
+        if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+            return None;
+        }
+        let allowed = t.linear.max(geometry.tolerance).max(1.0e-9);
+        edge_iso_u_line(geometry, surface, period, allowed)?;
+        let (Ok(p0), Ok(p1)) = (geometry.curve.point(t0), geometry.curve.point(t1)) else {
+            return None;
+        };
+        if (p0 - apex).norm() > 4.0 * allowed && (p1 - apex).norm() > 4.0 * allowed {
+            return None;
+        }
+    }
+
+    // Deterministic seam: the lowest-id shared generatrix.
+    let seam = *internal.iter().next()?;
+    let seam_geometry = body.edge(seam).ok()?;
+    let seam_allowed = t.linear.max(seam_geometry.tolerance).max(1.0e-9);
+    let (u_ref, _) = edge_iso_u_line(seam_geometry, surface, period, seam_allowed)?;
+    let (s0, s1) = seam_geometry.range;
+    let (Ok(sp0), Ok(sp1)) = (seam_geometry.curve.point(s0), seam_geometry.curve.point(s1)) else {
+        return None;
+    };
+    let apex_at_start = (sp0 - apex).norm() <= 4.0 * seam_allowed;
+    let apex_vertex = if apex_at_start {
+        body.topo().edge_start(seam)?
+    } else {
+        body.topo().edge_end(seam)?
+    };
+    let rim_vertex = if apex_at_start {
+        body.topo().edge_end(seam)?
+    } else {
+        body.topo().edge_start(seam)?
+    };
+
+    // The rim pieces must link into exactly one closed cycle that starts
+    // and ends at the seam's rim vertex.
+    let mut ends: BTreeMap<usize, (VertexId, VertexId)> = BTreeMap::new();
+    for (index, &(edge, sense)) in rim_uses.iter().enumerate() {
+        let (Some(start), Some(end)) = (body.topo().edge_start(edge), body.topo().edge_end(edge))
+        else {
+            return None;
+        };
+        let (from, to) = if sense.is_forward() {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        ends.insert(index, (from, to));
+    }
+    let mut outgoing: BTreeMap<VertexId, Vec<usize>> = BTreeMap::new();
+    for (&index, &(from, _)) in &ends {
+        outgoing.entry(from).or_default().push(index);
+    }
+    let mut chain: Vec<usize> = Vec::new();
+    let mut used = vec![false; rim_uses.len()];
+    let mut at = rim_vertex;
+    loop {
+        let list = outgoing.get(&at)?;
+        let cursor = list.iter().copied().find(|&k| !used[k])?;
+        used[cursor] = true;
+        chain.push(cursor);
+        at = ends[&cursor].1;
+        if at == rim_vertex {
+            break;
+        }
+    }
+    if used.iter().any(|flag| !flag) {
+        return None;
+    }
+
+    // The pole loops only survive when they collapse onto the seam's apex
+    // vertex and belong to this group alone.
+    let mut pole_loops: Vec<Loop> = Vec::new();
+    for &edge in &pole_edges {
+        if edge_uses.get(&edge).is_none_or(|uses| uses.len() != 1) {
+            return None;
+        }
+        let vertex = body.topo().edge_start(edge)?;
+        if vertex != apex_vertex {
+            return None;
+        }
+        pole_loops.push(Loop {
+            uses: vec![EdgeUse {
+                edge,
+                sense: Sense::Forward,
+            }],
+        });
+    }
+
+    // Walk the rim chain from the seam's longitude, unwrapping u as the
+    // pieces connect; each piece gets a horizontal pcurve, and together
+    // they must wind the full turn.
+    let mut cursor_u = u_ref;
+    let mut max_deviation = 0.0f64;
+    let mut rim_pcurves: Vec<Pcurve> = Vec::with_capacity(chain.len());
+    for &index in &chain {
+        let (edge, sense) = rim_uses[index];
+        let geometry = body.edge(edge).ok()?;
+        let allowed = t.linear.max(geometry.tolerance).max(1.0e-9);
+        let (t0, t1) = geometry.range;
+        if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+            return None;
+        }
+        const SAMPLES: usize = 8;
+        let mut walked: Vec<(f64, Point2<f64>)> = Vec::with_capacity(SAMPLES + 1);
+        for step in 0..=SAMPLES {
+            let fraction = step as f64 / SAMPLES as f64;
+            let raw = if sense.is_forward() {
+                t0 + (t1 - t0) * fraction
+            } else {
+                t1 - (t1 - t0) * fraction
+            };
+            let Ok(point) = geometry.curve.point(raw) else {
+                return None;
+            };
+            let (u_raw, v) = project_point_to_surface(surface, point)?;
+            let u = unwrap_u(cursor_u, u_raw, period);
+            cursor_u = u;
+            walked.push((raw, Point2::new(u, v)));
+        }
+        // The pcurve rides the edge's own parameter order, not the
+        // traversal order.
+        let &(_, first_uv) = walked.first()?;
+        let &(_, last_uv) = walked.last()?;
+        let (start_uv, end_uv) = if sense.is_forward() {
+            (first_uv, last_uv)
+        } else {
+            (last_uv, first_uv)
+        };
+        let curve = linear_uv_curve(start_uv, end_uv, (t0, t1))?;
+        let deviation = pcurve_fit_deviation(&curve, geometry, surface, 8);
+        if !deviation.is_finite() || deviation > allowed {
+            return None;
+        }
+        max_deviation = max_deviation.max(deviation);
+        rim_pcurves.push(Pcurve {
+            edge,
+            curve,
+            range: (t0, t1),
+            sense: None,
+        });
+    }
+    if ((cursor_u - u_ref).abs() - period).abs() > 0.05 * period {
+        return None;
+    }
+
+    // Seam pcurves: vertical lines at the seam's longitude and a whole
+    // turn away, spanning apex to rim.
+    let (_, v_start) = project_point_to_surface(surface, sp0)?;
+    let (_, v_end) = project_point_to_surface(surface, sp1)?;
+    let seam_range = (s0, s1);
+    let seam_forward = linear_uv_curve(
+        Point2::new(u_ref, v_start),
+        Point2::new(u_ref, v_end),
+        seam_range,
+    )?;
+    let seam_reversed = linear_uv_curve(
+        Point2::new(u_ref + period, v_start),
+        Point2::new(u_ref + period, v_end),
+        seam_range,
+    )?;
+    let deviation_forward = pcurve_fit_deviation(&seam_forward, seam_geometry, surface, 8);
+    let deviation_reversed = pcurve_fit_deviation(&seam_reversed, seam_geometry, surface, 8);
+    if !deviation_forward.is_finite()
+        || deviation_forward > seam_allowed
+        || !deviation_reversed.is_finite()
+        || deviation_reversed > seam_allowed
+    {
+        return None;
+    }
+    max_deviation = max_deviation.max(deviation_forward.max(deviation_reversed));
+
+    // The loop: seam down from the apex, the rim chain round the full
+    // turn, seam back up; the pole loops trail as their own bounds.
+    let seam_in = if apex_at_start {
+        Sense::Forward
+    } else {
+        Sense::Reversed
+    };
+    let mut loop_uses = vec![EdgeUse {
+        edge: seam,
+        sense: seam_in,
+    }];
+    for &index in &chain {
+        let (edge, sense) = rim_uses[index];
+        loop_uses.push(EdgeUse { edge, sense });
+    }
+    loop_uses.push(EdgeUse {
+        edge: seam,
+        sense: seam_in.flipped(),
+    });
+    let mut loops = vec![Loop { uses: loop_uses }];
+    loops.extend(pole_loops);
+    let mut outer = vec![true];
+    outer.extend(std::iter::repeat_n(false, loops.len() - 1));
+    let mut pcurves = rim_pcurves;
+    pcurves.push(Pcurve {
+        edge: seam,
+        curve: seam_forward,
+        range: seam_range,
+        sense: Some(Sense::Forward),
+    });
+    pcurves.push(Pcurve {
+        edge: seam,
+        curve: seam_reversed,
+        range: seam_range,
+        sense: Some(Sense::Reversed),
+    });
+    let mut kept_edges = BTreeSet::new();
+    kept_edges.insert(seam);
+    Some(PeriodicSeamPlan {
+        loops,
+        outer,
+        pcurves,
+        kept_edges,
+        max_deviation,
+        new_vertices: Vec::new(),
+        new_edges: Vec::new(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4580,6 +4902,399 @@ mod tests {
         .unwrap();
         let expected = 8.0 * std::f64::consts::PI * 2.0f64.sqrt();
         assert!((area - expected).abs() < 1.0e-9, "area {area}");
+    }
+
+    fn full_cone_apex_halves() -> Body {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let pi = std::f64::consts::PI;
+        let tau = std::f64::consts::TAU;
+        let apex_vertex = body.add_vertex(Point3::origin());
+        let v00 = body.add_vertex(Point3::new(1.0, 0.0, 1.0));
+        let v10 = body.add_vertex(Point3::new(-1.0, 0.0, 1.0));
+        let bottom_circle = Circle3::try_new(
+            Point3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let arc =
+            |body: &mut Body, circle: &Circle3, range: (f64, f64), from: VertexId, to: VertexId| {
+                body.add_edge(from, to, Curve3::Circle(circle.clone()), range, t.linear)
+                    .unwrap()
+            };
+        let bottom_a = arc(&mut body, &bottom_circle, (0.0, pi), v00, v10);
+        let bottom_b = arc(&mut body, &bottom_circle, (pi, tau), v10, v00);
+        let gen0 = add_line_edge(
+            &mut body,
+            v00,
+            apex_vertex,
+            Point3::new(1.0, 0.0, 1.0),
+            Point3::origin(),
+            &t,
+        );
+        let gen_pi = add_line_edge(
+            &mut body,
+            v10,
+            apex_vertex,
+            Point3::new(-1.0, 0.0, 1.0),
+            Point3::origin(),
+            &t,
+        );
+        let apex_a = body.add_degenerated_edge(apex_vertex, t.linear).unwrap();
+        let apex_b = body.add_degenerated_edge(apex_vertex, t.linear).unwrap();
+        let cone = Cone::try_new(
+            Point3::origin(),
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            std::f64::consts::FRAC_PI_4,
+        )
+        .unwrap();
+        let face_a = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: bottom_a,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: gen_pi,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: apex_a,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: gen0,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            Surface::Cone(cone.clone()),
+            true,
+            t.linear,
+        );
+        let face_b = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: bottom_b,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: gen0,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: apex_b,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: gen_pi,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            Surface::Cone(cone),
+            true,
+            t.linear,
+        );
+        body.add_shell(
+            vec![
+                FaceUse {
+                    face: face_a,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: face_b,
+                    sense: Sense::Forward,
+                },
+            ],
+            t.linear,
+        );
+        body
+    }
+
+    #[test]
+    fn full_cone_apex_halves_merge_keeping_the_pole_loops() {
+        let body = full_cone_apex_halves();
+        let options = HealingOptions::new(Tolerances::spike());
+        let input_defects = analyze(&body, &options).defects.len();
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        // The seam generatrix, the rim (the two arcs merge into one whole
+        // circle in the redundant-edge pass), and both apex pole edges.
+        assert_eq!(repair.body.topo().len_edges(), 4);
+        assert_eq!(repair.body.topo().len_vertices(), 2);
+        let face = FaceId(0);
+        let loops = repair.body.topo().face_loops(face).unwrap();
+        assert_eq!(loops.len(), 3);
+        assert_eq!(loops[0].uses.len(), 3);
+        let seam = loops[0]
+            .uses
+            .iter()
+            .map(|use_| use_.edge)
+            .find(|&edge| matches!(repair.body.edge(edge).unwrap().curve, Curve3::Line(_)))
+            .unwrap();
+        let seam_uses: Vec<Sense> = loops[0]
+            .uses
+            .iter()
+            .filter(|use_| use_.edge == seam)
+            .map(|use_| use_.sense)
+            .collect();
+        assert_eq!(seam_uses.len(), 2);
+        assert_ne!(seam_uses[0], seam_uses[1]);
+        for pole_loop in &loops[1..] {
+            assert_eq!(pole_loop.uses.len(), 1);
+            assert!(
+                repair
+                    .body
+                    .edge(pole_loop.uses[0].edge)
+                    .unwrap()
+                    .degenerated
+            );
+        }
+        let branches: Vec<&Pcurve> = repair.body.face_pcurves(face, seam).collect();
+        assert_eq!(branches.len(), 2);
+        let tau = std::f64::consts::TAU;
+        let geometry = repair.body.edge(seam).unwrap();
+        let mid = 0.5 * (geometry.range.0 + geometry.range.1);
+        let forward = repair
+            .body
+            .edge_parameter_to_uv_for_use(face, seam, Sense::Forward, mid)
+            .unwrap();
+        let reversed = repair
+            .body
+            .edge_parameter_to_uv_for_use(face, seam, Sense::Reversed, mid)
+            .unwrap();
+        assert!(
+            ((forward.x - reversed.x).abs() - tau).abs() < 1.0e-9,
+            "seam branches {forward:?} {reversed:?}"
+        );
+        let surface = &repair.body.face(face).unwrap().surface;
+        for branch in &branches {
+            for step in 0..=4 {
+                let t = branch.range.0 + (branch.range.1 - branch.range.0) * step as f64 / 4.0;
+                let uv = branch.curve.point(t);
+                let on_surface = surface.point(uv.x, uv.y).unwrap();
+                let on_edge = geometry.curve.point(t).unwrap();
+                assert!(
+                    (on_surface - on_edge).norm() < 1.0e-9,
+                    "cone seam pcurve deviation at {t}: {uv:?}"
+                );
+            }
+        }
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::SameDomainUnified {
+                faces_merged: 1,
+                edges_removed: 1,
+            }
+        )));
+        let area = ocad_topoalgo::face_area(
+            &repair.body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        let expected = std::f64::consts::PI * std::f64::consts::SQRT_2;
+        assert!((area - expected).abs() < 1.0e-9, "area {area}");
+        // The rim stays a free edge exactly as before the merge and the
+        // merge introduces no new defect (the redundant-edge pass can only
+        // lower the count).
+        let output_defects = analyze(&repair.body, &options).defects;
+        assert!(output_defects.len() <= input_defects, "defect count rose");
+        assert!(
+            output_defects
+                .iter()
+                .all(|defect| matches!(defect, crate::Defect::FreeEdge { .. })),
+            "unexpected defects: {output_defects:?}"
+        );
+    }
+
+    fn sphere_ring_bands() -> Body {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let tau = std::f64::consts::TAU;
+        let pi = std::f64::consts::PI;
+        let radius = 1.0f64;
+        let ring_z = 0.5f64;
+        let ring_r = (radius * radius - ring_z * ring_z).sqrt();
+        let north = body.add_vertex(Point3::new(0.0, 0.0, radius));
+        let south = body.add_vertex(Point3::new(0.0, 0.0, -radius));
+        let ring_north_vertex = body.add_vertex(Point3::new(ring_r, 0.0, ring_z));
+        let ring_south_vertex = body.add_vertex(Point3::new(ring_r, 0.0, -ring_z));
+        let ring_north_circle = Circle3::try_new(
+            Point3::new(0.0, 0.0, ring_z),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            ring_r,
+        )
+        .unwrap();
+        let ring_south_circle = Circle3::try_new(
+            Point3::new(0.0, 0.0, -ring_z),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            ring_r,
+        )
+        .unwrap();
+        let ring_north = body
+            .add_edge(
+                ring_north_vertex,
+                ring_north_vertex,
+                Curve3::Circle(ring_north_circle),
+                (0.0, tau),
+                t.linear,
+            )
+            .unwrap();
+        let ring_south = body
+            .add_edge(
+                ring_south_vertex,
+                ring_south_vertex,
+                Curve3::Circle(ring_south_circle),
+                (0.0, tau),
+                t.linear,
+            )
+            .unwrap();
+        let pole_north = body.add_degenerated_edge(north, t.linear).unwrap();
+        let pole_south = body.add_degenerated_edge(south, t.linear).unwrap();
+        let sphere = Sphere::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            radius,
+        )
+        .unwrap();
+        let face_north_cap = body.add_face(
+            vec![
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: ring_north,
+                        sense: Sense::Forward,
+                    }],
+                },
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: pole_north,
+                        sense: Sense::Forward,
+                    }],
+                },
+            ],
+            Surface::Sphere(sphere.clone()),
+            true,
+            t.linear,
+        );
+        let face_band = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: ring_north,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: ring_south,
+                        sense: Sense::Forward,
+                    },
+                ],
+            }],
+            Surface::Sphere(sphere.clone()),
+            true,
+            t.linear,
+        );
+        let face_south_cap = body.add_face(
+            vec![
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: ring_south,
+                        sense: Sense::Reversed,
+                    }],
+                },
+                Loop {
+                    uses: vec![EdgeUse {
+                        edge: pole_south,
+                        sense: Sense::Forward,
+                    }],
+                },
+            ],
+            Surface::Sphere(sphere),
+            true,
+            t.linear,
+        );
+        let latitude = (pi / 6.0).sin();
+        assert!((latitude - ring_z).abs() < 1.0e-12);
+        body.add_shell(
+            vec![
+                FaceUse {
+                    face: face_north_cap,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: face_band,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: face_south_cap,
+                    sense: Sense::Forward,
+                },
+            ],
+            t.linear,
+        );
+        body
+    }
+
+    #[test]
+    fn sphere_cap_band_cap_with_poles_merge_into_a_seam_bounded_ball() {
+        let body = sphere_ring_bands();
+        let options = HealingOptions::new(Tolerances::spike());
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        // The synthesized seam plus the two kept pole loops.
+        assert_eq!(repair.body.topo().len_edges(), 3);
+        assert_eq!(repair.body.topo().len_vertices(), 2);
+        let face = FaceId(0);
+        let loops = repair.body.topo().face_loops(face).unwrap();
+        assert_eq!(loops.len(), 3);
+        assert_eq!(loops[0].uses.len(), 2);
+        let seam = loops[0].uses[0].edge;
+        assert_eq!(loops[0].uses[1].edge, seam);
+        for pole_loop in &loops[1..] {
+            assert_eq!(pole_loop.uses.len(), 1);
+            assert!(
+                repair
+                    .body
+                    .edge(pole_loop.uses[0].edge)
+                    .unwrap()
+                    .degenerated
+            );
+        }
+        let branches: Vec<&Pcurve> = repair.body.face_pcurves(face, seam).collect();
+        assert_eq!(branches.len(), 2);
+        assert!(analyze(&repair.body, &options).is_valid());
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::SameDomainUnified {
+                faces_merged: 2,
+                edges_removed: 2,
+            }
+        )));
+        let volume = ocad_topoalgo::face_volume(
+            &repair.body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        let expected = 4.0 * std::f64::consts::PI / 3.0;
+        assert!((volume - expected).abs() < 1.0e-9, "volume {volume}");
     }
 
     fn stacked_full_cylinder_bands() -> Body {
