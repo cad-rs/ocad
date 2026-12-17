@@ -5,9 +5,10 @@
 //! path with one pcurve branch per loop direction, and faces closing a whole
 //! spherical or toroidal surface rebuild one seam-bounded fundamental loop —
 //! two hemispheres that only share equator rings synthesize the missing
-//! meridian seam and keep their pole loops; then edges meeting at a
-//! redundant valence-two vertex are merged into one collinear line,
-//! co-circular or co-elliptical arc, or a shared spline carrier.
+//! meridian seam and keep their pole loops, and torus pieces split along
+//! the major angle reuse one shared tube circle as the seam; then edges
+//! meeting at a redundant valence-two vertex are merged into one collinear
+//! line, co-circular or co-elliptical arc, or a shared spline carrier.
 //!
 //! Every merge candidate is checked against the surface geometry and the
 //! outward normals at the shared edge before the faces are grouped. A group
@@ -2374,8 +2375,11 @@ fn closed_surface_plan(
             )
         }
         Surface::Torus(_) => {
-            if member_seams.is_empty() || !pole_edges.is_empty() {
+            if !pole_edges.is_empty() {
                 return None;
+            }
+            if member_seams.is_empty() {
+                return closed_torus_usplit_plan(body, surface, internal, edge_uses, options);
             }
             closed_torus_plan(body, surface, internal, member_seams, edge_uses, options)
         }
@@ -3088,6 +3092,138 @@ fn closed_torus_plan(
         });
     }
     None
+}
+
+/// Whole-torus merge for pieces split along the major angle: every piece
+/// spans a u window with the full v turn and its boundary is tube circles
+/// (constant u, full v) shared with the neighboring pieces; no piece
+/// carries a seam of its own. One shared circle is reused as the merged
+/// seam with two pcurve branches a whole u period apart; the other shared
+/// circles vanish. Because the group's boundary is empty and every shared
+/// circle is crossed within the group, the pieces tile the whole torus, so
+/// no separate coverage check is needed.
+fn closed_torus_usplit_plan(
+    body: &Body,
+    surface: &Surface,
+    internal: &BTreeSet<EdgeId>,
+    edge_uses: &BTreeMap<EdgeId, Vec<(FaceId, Sense)>>,
+    options: &HealingOptions,
+) -> Option<PeriodicSeamPlan> {
+    let Surface::Torus(_) = surface else {
+        return None;
+    };
+    let period = u_period(surface);
+    let v_period = std::f64::consts::TAU;
+    if !period.is_finite() || period <= 0.0 || internal.is_empty() {
+        return None;
+    }
+    let t = options.tolerances;
+    for &edge in internal {
+        let geometry = body.edge(edge).ok()?;
+        if geometry.degenerated {
+            return None;
+        }
+        if edge_uses.get(&edge).is_none_or(|uses| uses.len() != 2) {
+            return None;
+        }
+        let (Some(start), Some(end)) = (body.topo().edge_start(edge), body.topo().edge_end(edge))
+        else {
+            return None;
+        };
+        if start != end {
+            return None;
+        }
+        let (t0, t1) = geometry.range;
+        if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+            return None;
+        }
+        let allowed = t.linear.max(geometry.tolerance).max(1.0e-9);
+        let (_, samples) = edge_iso_u_line(geometry, surface, period, allowed)?;
+        // The circle must sweep the whole turn in v, not an arc of the
+        // tube; the unwrapped samples also carry the closed edge's v
+        // travel (its endpoints coincide in 3d, so the raw projections
+        // alone cannot tell the turn).
+        let (v_start, v_end) = unwrap_samples(&samples, v_period)?;
+        if ((v_end - v_start).abs() - v_period).abs() > 0.05 * v_period {
+            return None;
+        }
+    }
+    // Deterministic seam: the first qualifying circle by edge id.
+    let seam_edge = *internal.iter().next()?;
+    let geometry = body.edge(seam_edge).ok()?;
+    let allowed = t.linear.max(geometry.tolerance).max(1.0e-9);
+    let (u_ref, samples) = edge_iso_u_line(geometry, surface, period, allowed)?;
+    let (v_start, v_end) = unwrap_samples(&samples, v_period)?;
+    let range = geometry.range;
+    let curve_forward = linear_uv_curve(
+        Point2::new(u_ref, v_start),
+        Point2::new(u_ref, v_end),
+        range,
+    )?;
+    let curve_reversed = linear_uv_curve(
+        Point2::new(u_ref + period, v_start),
+        Point2::new(u_ref + period, v_end),
+        range,
+    )?;
+    let deviation_forward = pcurve_fit_deviation(&curve_forward, geometry, surface, 8);
+    let deviation_reversed = pcurve_fit_deviation(&curve_reversed, geometry, surface, 8);
+    if !deviation_forward.is_finite()
+        || deviation_forward > allowed
+        || !deviation_reversed.is_finite()
+        || deviation_reversed > allowed
+    {
+        return None;
+    }
+    let loops = vec![Loop {
+        uses: vec![
+            EdgeUse {
+                edge: seam_edge,
+                sense: Sense::Forward,
+            },
+            EdgeUse {
+                edge: seam_edge,
+                sense: Sense::Reversed,
+            },
+        ],
+    }];
+    let pcurves = vec![
+        Pcurve {
+            edge: seam_edge,
+            curve: curve_forward,
+            range,
+            sense: Some(Sense::Forward),
+        },
+        Pcurve {
+            edge: seam_edge,
+            curve: curve_reversed,
+            range,
+            sense: Some(Sense::Reversed),
+        },
+    ];
+    let mut kept_edges = BTreeSet::new();
+    kept_edges.insert(seam_edge);
+    Some(PeriodicSeamPlan {
+        loops,
+        outer: vec![true],
+        pcurves,
+        kept_edges,
+        max_deviation: deviation_forward.max(deviation_reversed),
+        new_vertices: Vec::new(),
+        new_edges: Vec::new(),
+    })
+}
+
+/// The first and last v of an iso-u sample walk, unwrapping each raw
+/// projection onto the branch nearest the previous one.
+fn unwrap_samples(samples: &[Point2<f64>], v_period: f64) -> Option<(f64, f64)> {
+    let first = samples.first()?.y;
+    let mut previous = first;
+    let mut last = first;
+    for sample in &samples[1..] {
+        last = unwrap_u(previous, sample.y, v_period);
+        previous = last;
+    }
+    Some((first, last))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5428,6 +5564,348 @@ mod tests {
         .unwrap();
         let expected = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 2.0;
         assert!((volume - expected).abs() < 1.0e-9, "volume {volume}");
+    }
+
+    /// Tube circles (constant u, full v turn) at the given major angles;
+    /// each circle carries its own vertex at the parameter-zero point.
+    fn torus_tube_circle(body: &mut Body, torus: &Torus, u: f64, minor: f64, t: f64) -> EdgeId {
+        let tau = std::f64::consts::TAU;
+        let radial = torus.x_dir() * u.cos() + torus.y_dir() * u.sin();
+        let center = torus.center() + torus.z_dir() * 0.0 + radial * torus.major_radius();
+        let circle = Circle3::try_new(center, radial, torus.z_dir(), minor).unwrap();
+        let vertex = body.add_vertex(center + radial * minor);
+        body.add_edge(vertex, vertex, Curve3::Circle(circle), (0.0, tau), t)
+            .unwrap()
+    }
+
+    fn torus_u_halves() -> Body {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let pi = std::f64::consts::PI;
+        let torus = Torus::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            2.0,
+            1.0,
+        )
+        .unwrap();
+        let c0 = torus_tube_circle(&mut body, &torus, 0.0, 1.0, t.linear);
+        let chalf = torus_tube_circle(&mut body, &torus, pi, 1.0, t.linear);
+        let face_a = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: chalf,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: c0,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            Surface::Torus(torus.clone()),
+            true,
+            t.linear,
+        );
+        let face_b = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: c0,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: chalf,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            Surface::Torus(torus),
+            true,
+            t.linear,
+        );
+        body.add_shell(
+            vec![
+                FaceUse {
+                    face: face_a,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: face_b,
+                    sense: Sense::Forward,
+                },
+            ],
+            t.linear,
+        );
+        body
+    }
+
+    #[test]
+    fn torus_u_halves_without_seams_merge_into_a_seam_bounded_whole_torus() {
+        let body = torus_u_halves();
+        let options = HealingOptions::new(Tolerances::spike());
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        // One shared tube circle survives as the seam; the other vanishes.
+        assert_eq!(repair.body.topo().len_edges(), 1);
+        assert_eq!(repair.body.topo().len_vertices(), 1);
+        let face = FaceId(0);
+        let loops = repair.body.topo().face_loops(face).unwrap();
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].uses.len(), 2);
+        let seam = loops[0].uses[0].edge;
+        assert_eq!(loops[0].uses[1].edge, seam);
+        assert_ne!(loops[0].uses[0].sense, loops[0].uses[1].sense);
+        let branches: Vec<&Pcurve> = repair.body.face_pcurves(face, seam).collect();
+        assert_eq!(branches.len(), 2);
+        let geometry = repair.body.edge(seam).unwrap();
+        let mid = 0.5 * (geometry.range.0 + geometry.range.1);
+        let forward = repair
+            .body
+            .edge_parameter_to_uv_for_use(face, seam, Sense::Forward, mid)
+            .unwrap();
+        let reversed = repair
+            .body
+            .edge_parameter_to_uv_for_use(face, seam, Sense::Reversed, mid)
+            .unwrap();
+        let tau = std::f64::consts::TAU;
+        assert!(
+            ((forward.x - reversed.x).abs() - tau).abs() < 1.0e-9,
+            "seam branches {forward:?} {reversed:?}"
+        );
+        let surface = &repair.body.face(face).unwrap().surface;
+        for branch in &branches {
+            for step in 0..=4 {
+                let t = branch.range.0 + (branch.range.1 - branch.range.0) * step as f64 / 4.0;
+                let uv = branch.curve.point(t);
+                let on_surface = surface.point(uv.x, uv.y).unwrap();
+                let on_edge = geometry.curve.point(t).unwrap();
+                assert!(
+                    (on_surface - on_edge).norm() < 1.0e-9,
+                    "torus seam pcurve deviation at {t}: {uv:?}"
+                );
+            }
+        }
+        assert!(analyze(&repair.body, &options).is_valid());
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::SameDomainUnified {
+                faces_merged: 1,
+                edges_removed: 1,
+            }
+        )));
+        let volume = ocad_topoalgo::face_volume(
+            &repair.body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        let expected = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 2.0;
+        assert!((volume - expected).abs() < 1.0e-9, "volume {volume}");
+    }
+
+    fn torus_u_quarters() -> Body {
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let torus = Torus::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            2.0,
+            1.0,
+        )
+        .unwrap();
+        let circles: Vec<EdgeId> = (0..4)
+            .map(|k| torus_tube_circle(&mut body, &torus, half_pi * k as f64, 1.0, t.linear))
+            .collect();
+        let mut faces = Vec::new();
+        for k in 0..4 {
+            let next = circles[(k + 1) % 4];
+            let face = body.add_face(
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: next,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: circles[k],
+                            sense: Sense::Reversed,
+                        },
+                    ],
+                }],
+                Surface::Torus(torus.clone()),
+                true,
+                t.linear,
+            );
+            faces.push(face);
+        }
+        let uses: Vec<FaceUse> = faces
+            .into_iter()
+            .map(|face| FaceUse {
+                face,
+                sense: Sense::Forward,
+            })
+            .collect();
+        body.add_shell(uses, t.linear);
+        body
+    }
+
+    #[test]
+    fn torus_u_quarters_without_seams_merge_into_a_seam_bounded_whole_torus() {
+        let body = torus_u_quarters();
+        let options = HealingOptions::new(Tolerances::spike());
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 1);
+        // One shared tube circle survives as the seam; three vanish.
+        assert_eq!(repair.body.topo().len_edges(), 1);
+        assert_eq!(repair.body.topo().len_vertices(), 1);
+        let face = FaceId(0);
+        let loops = repair.body.topo().face_loops(face).unwrap();
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].uses.len(), 2);
+        assert!(analyze(&repair.body, &options).is_valid());
+        assert!(repair.report.actions.iter().any(|action| matches!(
+            action,
+            HealAction::SameDomainUnified {
+                faces_merged: 3,
+                edges_removed: 3,
+            }
+        )));
+        let volume = ocad_topoalgo::face_volume(
+            &repair.body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        let expected = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 2.0;
+        assert!((volume - expected).abs() < 1.0e-9, "volume {volume}");
+    }
+
+    #[test]
+    fn torus_v_bands_without_seams_stay_split() {
+        // Two pieces spanning v halves share full-u circles (constant v);
+        // they lack any iso-u seam circle, so the whole-torus plan refuses
+        // and the group stays untouched.
+        let t = Tolerances::spike();
+        let mut body = Body::new();
+        let tau = std::f64::consts::TAU;
+        let major = 2.0;
+        let minor = 1.0;
+        let torus = Torus::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            major,
+            minor,
+        )
+        .unwrap();
+        let outer_vertex = body.add_vertex(Point3::new(major + minor, 0.0, 0.0));
+        let inner_vertex = body.add_vertex(Point3::new(major - minor, 0.0, 0.0));
+        let outer = body
+            .add_edge(
+                outer_vertex,
+                outer_vertex,
+                Curve3::Circle(
+                    Circle3::try_new(
+                        Point3::origin(),
+                        Vector3::new(1.0, 0.0, 0.0),
+                        Vector3::new(0.0, 1.0, 0.0),
+                        major + minor,
+                    )
+                    .unwrap(),
+                ),
+                (0.0, tau),
+                t.linear,
+            )
+            .unwrap();
+        let inner = body
+            .add_edge(
+                inner_vertex,
+                inner_vertex,
+                Curve3::Circle(
+                    Circle3::try_new(
+                        Point3::origin(),
+                        Vector3::new(1.0, 0.0, 0.0),
+                        Vector3::new(0.0, 1.0, 0.0),
+                        major - minor,
+                    )
+                    .unwrap(),
+                ),
+                (0.0, tau),
+                t.linear,
+            )
+            .unwrap();
+        let face_a = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: outer,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: inner,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            Surface::Torus(torus.clone()),
+            true,
+            t.linear,
+        );
+        let face_b = body.add_face(
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: inner,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: outer,
+                        sense: Sense::Reversed,
+                    },
+                ],
+            }],
+            Surface::Torus(torus),
+            true,
+            t.linear,
+        );
+        body.add_shell(
+            vec![
+                FaceUse {
+                    face: face_a,
+                    sense: Sense::Forward,
+                },
+                FaceUse {
+                    face: face_b,
+                    sense: Sense::Forward,
+                },
+            ],
+            t.linear,
+        );
+        let options = HealingOptions::new(Tolerances::spike());
+        let repair = unify_same_domain(&body, &options).unwrap();
+        assert_eq!(repair.body.topo().len_faces(), 2);
+        assert_eq!(repair.body.topo().len_edges(), 2);
+        assert!(
+            repair
+                .report
+                .actions
+                .iter()
+                .all(|action| !matches!(action, HealAction::SameDomainUnified { .. }))
+        );
     }
 
     #[test]
