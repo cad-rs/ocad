@@ -58,6 +58,7 @@ fn pdot(p: Point3<f64>, v: Vector3<f64>) -> f64 {
 pub(crate) fn run_phase(engine: &mut crate::engine::SplitEngine, phase: crate::engine::Phase) {
     let table = &mut engine.table;
     match phase {
+        crate::engine::Phase::Prepare => crate::pcurves::run_prepare(engine),
         crate::engine::Phase::Vv => phase_vv(table),
         crate::engine::Phase::Ve => phase_ve(table),
         crate::engine::Phase::Ee => phase_ee(table),

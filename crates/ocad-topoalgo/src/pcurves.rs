@@ -36,6 +36,86 @@ pub(crate) fn run_make_pcurves(engine: &mut SplitEngine) {
     make_face_pcurves(engine);
 }
 
+/// One prepared plane image awaiting attachment.
+struct PreparedImage {
+    edge: RowId,
+    face: RowId,
+    curve: Curve2,
+    tolerance: f64,
+    range: (f64, f64),
+}
+
+/// The prepare pass: planar faces met by a candidate pair get exact
+/// 2D images for their boundary edges ahead of the tolerance-sensitive
+/// phases, so later passes see the images as stored workspace data.
+/// Faces whose edges already carry a stored image (or an attached one)
+/// stay untouched, and curved faces wait for the pcurve phase.
+pub(crate) fn run_prepare(engine: &mut SplitEngine) {
+    let mut faces: BTreeSet<RowId> = BTreeSet::new();
+    for (k1, k2) in [
+        (RowKind::Vertex, RowKind::Face),
+        (RowKind::Edge, RowKind::Face),
+        (RowKind::Face, RowKind::Face),
+    ] {
+        for (a, b) in crate::pairscan::scan(&engine.table, k1, k2) {
+            for r in [a, b] {
+                if engine.table.row(r).kind == RowKind::Face {
+                    faces.insert(r);
+                }
+            }
+        }
+    }
+    let mut attachments: Vec<PreparedImage> = Vec::new();
+    for face in faces {
+        let Some(surface) = face_carrier(engine, face) else {
+            continue;
+        };
+        if !matches!(surface, Surface::Plane(_)) {
+            continue;
+        }
+        let window = face_window(engine, face);
+        let sub = engine.table.row(face).sub_rows.clone();
+        for r in sub {
+            if engine.table.row(r).kind != RowKind::Edge || engine.table.row(r).flag.is_some() {
+                continue;
+            }
+            if engine.table.pcurve_of(r, face).is_some()
+                || input_image(engine, r, face, None).is_some()
+            {
+                continue;
+            }
+            let Some(range) = engine.table.row(r).edge_range else {
+                continue;
+            };
+            let Some(curve) = engine.table.edge_curve(r).cloned() else {
+                continue;
+            };
+            let edge_tolerance = engine.table.tolerance_of(r);
+            let Some(image) = project_curve(&surface, &curve, range, fit_target(edge_tolerance))
+            else {
+                continue;
+            };
+            let placed = adjust_to_window(&surface, &image.curve, range, window);
+            attachments.push(PreparedImage {
+                edge: r,
+                face,
+                curve: placed,
+                tolerance: image.tolerance,
+                range,
+            });
+        }
+    }
+    for image in attachments {
+        engine.table.attach_pcurve(
+            image.edge,
+            image.face,
+            image.curve,
+            image.tolerance,
+            image.range,
+        );
+    }
+}
+
 /// One pcurve request: an edge row on a face row, through the segment
 /// it was booked with.
 #[derive(Debug, Clone, Copy)]
@@ -456,7 +536,7 @@ mod tests {
     use ocad_brep::{Body, Pcurve, Surface};
     use ocad_build::{prim, transformed_body};
     use ocad_math::Rigid3;
-    use ocad_topo::FaceId;
+    use ocad_topo::{EdgeId, FaceId};
 
     const VERTEX_TOL: f64 = 1.0e-7;
 
@@ -667,5 +747,79 @@ mod tests {
             copied += 1;
         }
         assert!(copied > 0, "the shared face lists the first box's edges");
+    }
+
+    #[test]
+    fn prepare_attaches_plane_images_to_encountered_faces() {
+        let a = prim::box_solid([0.0; 3], 1.0, 1.0, 1.0).unwrap();
+        let b0 = prim::box_solid([0.0; 3], 1.0, 1.0, 1.0).unwrap();
+        let b = transformed_body(
+            &b0,
+            &Rigid3::new(nalgebra::Matrix3::identity(), Vector3::new(1.0, 0.0, 0.0)),
+        );
+        let engine = run_to(&a, &b, Phase::Prepare);
+        let table = &engine.table;
+        assert!(
+            !table.pcurves().is_empty(),
+            "touching plane faces build images"
+        );
+        for pcurve in table.pcurves() {
+            let row = table.row(pcurve.face);
+            let surface = engine.bodies[row.operand as usize]
+                .face(FaceId(row.source))
+                .unwrap()
+                .surface
+                .clone();
+            assert!(matches!(surface, Surface::Plane(_)));
+            assert_eq!(pcurve.range, table.row(pcurve.edge).edge_range.unwrap());
+            let curve = table.edge_curve(pcurve.edge).unwrap();
+            let range = table.row(pcurve.edge).edge_range.unwrap();
+            let dev = image_deviation(&surface, curve, range, &pcurve.curve, 32).unwrap();
+            assert!(dev < 1.0e-9, "plane image deviates {dev:e}");
+        }
+    }
+
+    #[test]
+    fn prepare_skips_far_faces_stored_rows_and_curved_faces() {
+        let a = prim::box_solid([0.0; 3], 1.0, 1.0, 1.0).unwrap();
+        let far = prim::box_solid([5.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let far_engine = run_to(&a, &far, Phase::Prepare);
+        assert!(
+            far_engine.table.pcurves().is_empty(),
+            "no candidate pair, no build"
+        );
+
+        let stored = box_with_pcurves();
+        let moved = transformed_body(
+            &stored,
+            &Rigid3::new(nalgebra::Matrix3::identity(), Vector3::new(1.0, 0.0, 0.0)),
+        );
+        let stored_engine = run_to(&stored, &moved, Phase::Prepare);
+        assert!(
+            stored_engine.table.pcurves().is_empty(),
+            "stored input rows win over the pre-build"
+        );
+
+        let sphere = prim::sphere_solid(1.0).unwrap();
+        let box_near = prim::box_solid([0.5, -0.5, 0.5], 0.5, 0.5, 0.5).unwrap();
+        let curved_engine = run_to(&sphere, &box_near, Phase::Prepare);
+        let table = &curved_engine.table;
+        for pcurve in table.pcurves() {
+            let row = table.row(pcurve.face);
+            let surface = curved_engine.bodies[row.operand as usize]
+                .face(FaceId(row.source))
+                .unwrap()
+                .surface
+                .clone();
+            assert!(matches!(surface, Surface::Plane(_)));
+        }
+        let sphere_face = table.face_row(0, FaceId(0));
+        let seam = table.edge_row(0, EdgeId(1));
+        assert!(
+            table.pcurve_of(seam, sphere_face).is_none(),
+            "the curved face waits for the pcurve phase"
+        );
+        let pole = table.edge_row(0, EdgeId(0));
+        assert!(table.pcurve_of(pole, sphere_face).is_none());
     }
 }

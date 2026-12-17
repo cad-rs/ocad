@@ -7409,3 +7409,62 @@ pf_spline_twin 5 + pf_staged 2; clippy 全绿; `cargo xtask ci` 全绿
 ocad-topoalgo **70 lib** (process_de 6 + projection 10 + pcurves 3 ...);
 clippy 全绿; `cargo xtask ci` 全绿 (rustfmt/clippy/layers/workspace
 tests/几何恒等 36/36).
+
+### 27.23 Prepare 相位: 平面基面上的 2D 像预建与相位补齐 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 只读)**:
+
+- `BOPAlgo_PaveFiller_7.cxx` L850-932 `Prepare`: 非破坏模式早退;
+  遍历 (V,F)/(E,F)/(F,F) 候选配对 (`BOPDS_Iterator`) 收集基于平面的
+  面 (`IsBasedOnPlane`: 解包 `Geom_RectangularTrimmedSurface` 得
+  `Geom_Plane`); 对每面每条子边生成 `BOPAlgo_BPC`; `Perform` 调
+  `BRepLib::BuildPCurveForEdgeOnPlane(E,F,curve,toUpdate)`; 仅
+  `toUpdate` 时以原边容差 `BRep_Builder::UpdateEdge(E, C2D, F, aTolE)`
+  挂 2D 行 (边容差不抬).
+- `BRepLib_1.cxx` L313-338: `CurveOnSurface(E,F,...,&isStored)` 对平面
+  面在无存储行时以 3D 曲线生成 `CurveOnPlane`; `bToUpdate = !isStored
+  && !aC2D.IsNull()` — 已有存储行 (输入体或先前相位) 与无 3D 曲线的
+  退化边都不建.
+- 配对来源: `BOPDS_Iterator` 的候选配对即跨参数盒相交对; `pairscan::
+  scan` 同语义 (无 BVH 依赖的 sweep-and-prune, §27 已记).
+- rcad-pro 结构参考: `pave_filler.rs` `prepare` (L3066-3210, BOPAlgo_BPC
+  容器、逐 pair perform、末尾 update); 本实现按 ocad 拆分表 `FacePcurve`
+  存储原创重写, 无 BRep 表示表与位置键.
+- 其它开源对照: openNURBS 把 2D 曲线挂在 trim (`ON_BrepTrim::m_c2i`,
+  按面使用) 而非边-面配对; OCCT 以边-面表示存储并带平面隐式回退; 本
+  实现沿用 ocad 边-面键控表 (与 OCCT 平面回退语义对齐为 "预建为显式
+  行").
+
+**快照对账**: `after_Prepare` 与 `after_Init` 在 77 案所有字段一致
+(Prepare 只增 2D 数据,不改计数/顶点/面册; 参考快照不含 pcurve 行).
+
+**落地**:
+
+1. `pcurves.rs`: `run_prepare(engine)` + `PreparedImage` — 用
+   `pairscan::scan` 收集 (V,F)/(E,F)/(F,F) 配对中的面, 过滤
+   `Surface::Plane`; 按面 `sub_rows` 遍历边行, 跳过退化边
+   (`flag.is_some()`)、已有表内像 (`pcurve_of`) 与输入体存储行
+   (`input_image`); 以 `project_curve` + `fit_target(edge_tol)` 投影,
+   `adjust_to_window` 放置 (平面无周期), `attach_pcurve` 取
+   `range = edge_range`、`tolerance = image.tolerance`; 不改边容差.
+2. `phases.rs`/`engine.rs`: `Phase::Prepare` 分派到 `run_prepare`
+   (此前为 no-op stub); 至此 15 相位全部有实体 (`Init` 由装载完成).
+3. `pcurves.rs` 单测 +2: 接触平面盒建立精确平面像 (范围/抬升偏差
+   检查); 远面/输入存储行/曲面 (球面) 均不预建, 球面等待 pcurve 相位.
+
+**分歧/挂账**:
+
+- 无破坏/非破坏模式开关; 平面基面仅识别 `Surface::Plane` (ocad 无
+  trimmed surface 包装).
+- 投影复用公共 `project_curve` (平面二次曲线闭式 + 非二次拟合), 参考
+  平面路径为专用 `BuildPCurveForEdgeOnPlane` 精确投影; 结果一致 (解析
+  载体闭式, 样条拟合在容差内).
+- `FacePcurve.tolerance` 存达成分离偏差; 参考仅以原边容差挂行; 边容差
+  均不抬.
+- 预建像只入拆分表, 未写回 `Body`; 输入体存储行按 `face_pcurve`
+  首行判存在 (seam 双分支仍挂账).
+
+**验证**: `pf_staged` **77/77 零 DIFF** (Prepare 仍入门禁且与
+`after_Prepare` 全等); ocad-topoalgo **72 lib** (pcurves 5 +
+process_de 6 + projection 10 + 其它 51); clippy 全绿; `cargo xtask
+ci` 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).

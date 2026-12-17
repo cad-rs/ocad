@@ -23,7 +23,7 @@ use crate::ledger::{LedgerError, RowId, RowKind, SegmentId, SplitTable, SplitTol
 pub enum Phase {
     /// Table load (registration, bounds, vertex-edge map).
     Init,
-    /// Pcurve pre-build on plane-based faces (lands in slice 2).
+    /// Pcurve pre-build on plane-based faces.
     Prepare,
     /// Vertex/vertex coincidence.
     Vv,
@@ -243,7 +243,8 @@ impl SplitEngine {
         let mut report = RunReport::default();
         for &phase in Phase::ALL.iter() {
             match phase {
-                Phase::Vv
+                Phase::Prepare
+                | Phase::Vv
                 | Phase::Ve
                 | Phase::Ee
                 | Phase::Vf
