@@ -388,6 +388,21 @@ impl FaceSides {
     }
 }
 
+/// The face-pair ON/IN book collections the reference's SubShapesOnIn
+/// derives: the union of both faces' ON/IN vertices and blocks, and the
+/// subset shared by both faces.
+#[derive(Debug, Clone, Default)]
+pub struct FaceOnInCollections {
+    /// Union of the ON/IN vertices of the two faces.
+    pub on_in_vertices: BTreeSet<RowId>,
+    /// Vertices present in both faces' ON/IN books.
+    pub common_vertices: BTreeSet<RowId>,
+    /// Union of the ON/IN blocks of the two faces.
+    pub on_in_blocks: BTreeSet<SegmentId>,
+    /// Blocks present in both faces' ON/IN books.
+    pub common_blocks: BTreeSet<SegmentId>,
+}
+
 /// The common-part kind of an edge/face contact: a crossing point or a
 /// riding segment (the edge lies on the face — the same-surface family).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1392,6 +1407,115 @@ impl SplitTable {
         &mut self.sides[slot]
     }
 
+    /// Removes from every face's IN block book the blocks also present
+    /// in its ON book (the reference's RefineFaceInfoIn).
+    pub fn refine_face_info_in(&mut self) {
+        let nb = self.nb_source;
+        for i in 0..nb {
+            if self.rows[i].kind != RowKind::Face {
+                continue;
+            }
+            let Some(slot) = self.rows[i].sides_slot else {
+                continue;
+            };
+            let sides = &mut self.sides[slot];
+            let on: &BTreeSet<SegmentId> = &sides.blocks_on;
+            let in_blocks: &mut BTreeSet<SegmentId> = &mut sides.blocks_in;
+            if in_blocks.is_empty() || on.is_empty() {
+                continue;
+            }
+            let to_remove: Vec<SegmentId> = in_blocks.intersection(on).copied().collect();
+            for sid in to_remove {
+                in_blocks.remove(&sid);
+            }
+        }
+    }
+
+    /// The reference's SubShapesOnIn for a face pair: collects both faces'
+    /// ON/IN blocks and vertices, their endpoints, and the shared subset.
+    pub fn sub_shapes_on_in(&self, f1: RowId, f2: RowId) -> FaceOnInCollections {
+        let mut out = FaceOnInCollections::default();
+        let add_block = |sid: SegmentId, out: &mut FaceOnInCollections| {
+            out.on_in_blocks.insert(sid);
+            let seg = self.segment(sid);
+            let (v1, v2) = seg.indices();
+            out.on_in_vertices.insert(self.resolve_same_surface(v1));
+            out.on_in_vertices.insert(self.resolve_same_surface(v2));
+        };
+        let add_face_blocks = |face: Option<&FaceSides>, out: &mut FaceOnInCollections| {
+            if let Some(s) = face {
+                for &sid in &s.blocks_on {
+                    add_block(sid, out);
+                }
+                for &sid in &s.blocks_in {
+                    add_block(sid, out);
+                }
+            }
+        };
+        let s1 = self.sides_of(f1);
+        let s2 = self.sides_of(f2);
+        add_face_blocks(s1, &mut out);
+        add_face_blocks(s2, &mut out);
+        if let (Some(a), Some(b)) = (s1, s2) {
+            for &sid in a.blocks_on.iter().chain(a.blocks_in.iter()) {
+                if b.blocks_on.contains(&sid) || b.blocks_in.contains(&sid) {
+                    out.common_blocks.insert(sid);
+                    let seg = self.segment(sid);
+                    let (v1, v2) = seg.indices();
+                    out.common_vertices.insert(self.resolve_same_surface(v1));
+                    out.common_vertices.insert(self.resolve_same_surface(v2));
+                }
+            }
+            for &v in a.vertices_on.iter().chain(a.vertices_in.iter()) {
+                let v = self.resolve_same_surface(v);
+                out.on_in_vertices.insert(v);
+                if b.vertices_on.contains(&v) || b.vertices_in.contains(&v) {
+                    out.common_vertices.insert(v);
+                }
+            }
+            for &v in b.vertices_on.iter().chain(b.vertices_in.iter()) {
+                out.on_in_vertices.insert(self.resolve_same_surface(v));
+            }
+        }
+        out
+    }
+
+    /// The reference's SharedEdges: edge rows of face1 (through their
+    /// segments' real edges, or the edge row itself when unsegmented)
+    /// also used by face2; answers the ordered list with duplicates.
+    pub fn shared_edges(&self, f1: RowId, f2: RowId) -> Vec<RowId> {
+        let mut first: BTreeSet<RowId> = BTreeSet::new();
+        let edge_set = |face: RowId, this: &Self| -> Vec<RowId> {
+            let mut out = Vec::new();
+            for &r in &this.rows[face.0 as usize].sub_rows {
+                if this.rows[r.0 as usize].kind != RowKind::Edge {
+                    continue;
+                }
+                let segs = this.segments_of(r);
+                if segs.is_empty() {
+                    out.push(r);
+                } else {
+                    for &sid in segs {
+                        let rep = this.real_segment(sid);
+                        let seg = this.segment(rep);
+                        out.push(seg.edge.unwrap_or(seg.original_edge));
+                    }
+                }
+            }
+            out
+        };
+        for e in edge_set(f1, self) {
+            first.insert(e);
+        }
+        let mut list = Vec::new();
+        for e in edge_set(f2, self) {
+            if first.contains(&e) {
+                list.push(e);
+            }
+        }
+        list
+    }
+
     // -- same-surface chain ---------------------------------------------
 
     /// Adds a same-surface link `row -> successor`; self links are
@@ -2128,6 +2252,75 @@ mod tests {
         );
         assert!(table.is_in_multi_group(sa));
         assert_eq!(table.group_of(members[1]), Some(gid));
+    }
+
+    #[test]
+    fn refine_face_info_in_drops_on_blocks_and_helpers_collect_face_books() {
+        let a = box_body([0.0; 3], [1.0, 1.0, 1.0]);
+        let b = box_body([2.0, 0.0, 0.0], [3.0, 1.0, 1.0]);
+        let mut table = load_two(&a, &b);
+        let faces: Vec<RowId> = (0..table.nb_source())
+            .map(|i| RowId(i as u32))
+            .filter(|&r| table.row(r).kind == RowKind::Face && table.row(r).operand == 0)
+            .collect();
+        let f1 = faces[0];
+        let edges1: Vec<RowId> = table
+            .row(f1)
+            .sub_rows
+            .iter()
+            .copied()
+            .filter(|&r| table.row(r).kind == RowKind::Edge)
+            .collect();
+        let e1 = edges1[0];
+        table.init_segments(e1);
+        let s1 = table.segments_of(e1)[0];
+        let (v1, v2) = table.segment(s1).indices();
+        {
+            let sides = table.sides_mut(f1);
+            sides.blocks_in.insert(s1);
+            sides.blocks_on.insert(s1);
+            sides.blocks_sc.insert(s1);
+            sides.vertices_in.insert(v1);
+            sides.vertices_on.insert(v2);
+        }
+        table.refine_face_info_in();
+        let sides = table.sides_of(f1).unwrap();
+        assert!(!sides.blocks_in.contains(&s1), "ON block leaves IN");
+        assert!(sides.blocks_on.contains(&s1));
+        assert!(sides.blocks_sc.contains(&s1), "SC survives");
+        assert!(sides.vertices_in.contains(&v1));
+
+        // Shared edge between two adjacent faces of the box.
+        let shared_pair = faces.iter().find_map(|&f| {
+            if f == f1 {
+                return None;
+            }
+            let shared = table
+                .row(f)
+                .sub_rows
+                .iter()
+                .copied()
+                .find(|&r| table.row(r).kind == RowKind::Edge && edges1.contains(&r));
+            shared.map(|e| (f, e))
+        });
+        let (f3, e3) = shared_pair.expect("two adjacent box faces share an edge");
+        let shared = table.shared_edges(f1, f3);
+        assert!(shared.contains(&e3));
+
+        // SubShapesOnIn unions and intersections.
+        table.init_segments(e3);
+        let s3 = table.segments_of(e3)[0];
+        let (w1, w2) = table.segment(s3).indices();
+        {
+            let sides = table.sides_mut(f3);
+            sides.blocks_in.insert(s3);
+            sides.vertices_in.insert(w1);
+            sides.vertices_on.insert(w2);
+        }
+        let coll = table.sub_shapes_on_in(f1, f3);
+        assert!(coll.on_in_blocks.contains(&s1) && coll.on_in_blocks.contains(&s3));
+        assert!(coll.on_in_vertices.contains(&v1) && coll.on_in_vertices.contains(&w1));
+        assert!(coll.common_vertices.contains(&v1) || coll.common_vertices.contains(&v2));
     }
 
     #[test]

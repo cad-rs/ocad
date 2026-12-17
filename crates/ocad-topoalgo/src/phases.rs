@@ -3140,6 +3140,7 @@ struct SplitAction {
 /// (or a group's representative) becomes a new edge row over its
 /// parameter range.
 fn phase_make_split_edges(engine: &mut crate::engine::SplitEngine) {
+    engine.table.refine_face_info_in();
     engine.table.update_segments_with_sd_vertices();
     let mut seen_groups: BTreeSet<GroupId> = BTreeSet::new();
     let mut actions: Vec<SplitAction> = Vec::new();

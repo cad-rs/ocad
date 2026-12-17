@@ -6954,3 +6954,63 @@ clippy `-D warnings -A missing_docs` 全绿; `cargo xtask ci` 全绿
 0 条); ocad-topoalgo 48 lib + pf_ref_smoke 2 + pf_spline_twin 5 +
 pf_staged 1; clippy `-D warnings -A missing_docs` 全绿; `cargo xtask ci`
 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
+
+### 27.18 MakeBlocks 前置: RefineFaceInfoIn、SubShapesOnIn 与 SharedEdges (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, 多源调研)**:
+
+- OCCT `BOPDS_DS.cxx`:
+  - `RefineFaceInfoIn` (L1009-1040): 遍历源面册, 若 `PaveBlocksIn` 与
+    `PaveBlocksOn` 非空, 从 IN 段集删除同时也在 ON 的段 (SC 集不动).
+  - `SubShapesOnIn` (L1066-1145): 汇总两面 ON/IN 段集 (PB) 到并集
+    `PBOnIn` 并把每段两端点 `nV1/nV2` 加入并集 `MVOnIn`; 对 face1 的
+    ON/IN 段若同时出现在 face2 ON/IN 则入 `PBCommon` 且其端点入
+    `MVCommon`; 两面 ON/IN 顶点集并入 `MVOnIn`, face1 的顶点若也在
+    face2 ON/IN 则入 `MVCommon`.
+  - `SharedEdges` (L1149-1210): face1 每条 Edge 子形状 — 无段池则取边
+    行自身, 否则取各段 `RealPaveBlock(PB)->Edge()` 的代表边; face2 同规则
+    生成并在 face1 集合内则逐个 Append 到结果表 (保留重复/顺序).
+  - 相位序 (`BOPAlgo_PaveFiller.cxx` L300-330):
+    `PerformFF` → `UpdateBlocksWithSharedVertices` → `RefineFaceInfoIn`
+    → `MakeSplitEdges`.
+- rcad-pro 活跃库调研: `libs/rcad-algo/src/bop/algo/
+  pave_filler_make_blocks.rs` (3289 行, 1:1 OCCT `MakeBlocks` 移植) 与
+  `libs/rcad-algo/src/bop/algo/pave_filler.rs` (含完整
+  `MakeSplitEdges`/`MakeBlocks` 阶段管线) 已核; 架构差异: rcad 以
+  `SharedPB` Arc 句柄与 `ShapeHandleKey` 标识对象, ocad 以
+  `SegmentId`/`RowId` 稳定索引集合; 本片按其语义在 ocad 表上实现等价
+  helper, 下一片 MakeBlocks 逐函数对照 OCCT 与 rcad 两份实现落地.
+
+**落地**:
+
+1. `ledger.rs`:
+   - `FaceOnInCollections { on_in_vertices, common_vertices,
+     on_in_blocks, common_blocks }`;
+   - `SplitTable::refine_face_info_in()`: 源面册 `blocks_in` 与
+     `blocks_on` 交集删除 (空则早退, SC/顶点集不动);
+   - `SplitTable::sub_shapes_on_in(f1,f2)`: 按参考四段遍历收集并集并取
+     交集, 段端点经 `resolve_same_surface`;
+   - `SplitTable::shared_edges(f1,f2)`: 面 sub_rows 的 Edge 行经段池
+     `real_segment(sid).edge.unwrap_or(original_edge)` (无段池用边行)
+     求 face1 集合, face2 同规则按序过滤输出 (保留重复).
+2. `phases.rs` `phase_make_split_edges`: 头部先调 `refine_face_info_in()`
+   (对齐 PerformFF→RefineFaceInfoIn→MakeSplitEdges 顺序), 再
+   `update_segments_with_sd_vertices()`; 当前 77 案无 IN/ON 重段, 结果
+   仍全对齐.
+3. 单测 `ledger::tests::refine_face_info_in_drops_on_blocks_and_helpers_
+   collect_face_books`: ON∩IN 段从 IN 移除且 SC 保留; 相邻盒面
+   `shared_edges` 命中共享边; 手工装册后 `sub_shapes_on_in` 并集/交集
+   断言.
+
+**分歧/挂账**: rcad 移植与 OCCT 的差异已登记 (句柄身份 vs 稳定索引;
+NCollection 桶序 vs BTreeSet 确定性序 — 下一片 pave 插入顺序如影响
+tolerance 以 77 案对账为准并回报); MakeBlocks 主体 (Treat Points/Curves、
+paving、section edge 生成、PostTreatFF、MakeSDVerticesFF、
+UpdateFaceInfo、PutSEInOtherFaces) 尚未落地, 以上 helper 为其直接前置;
+`SharedEdges` 中若段 `edge` 未绑定则回退 `original_edge` (参考 split 后
+`SetEdge` 保证有值, 本片容错处理).
+
+**验证**: `pf_staged` **77/77 零 DIFF**; ocad-topoalgo 49 lib (+1 helper
+测试) + pf_ref_smoke 2 + pf_spline_twin 5 + pf_staged 1; clippy
+`-D warnings -A missing_docs` 全绿; `cargo xtask ci` 全绿
+(rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
