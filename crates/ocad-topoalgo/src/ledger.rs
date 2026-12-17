@@ -38,6 +38,10 @@ pub enum LedgerError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct RowId(pub u32);
 
+/// The sentinel original edge of a section segment (the reference's
+/// negative original edge index).
+pub const NO_EDGE: RowId = RowId(u32::MAX);
+
 /// The kind of entity a row registers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
@@ -1743,6 +1747,37 @@ impl SplitTable {
         Ok(id)
     }
 
+    /// Appends a section segment over a new edge row: the edge holds the
+    /// clipped curve and its two endpoint vertices; the segment lives in
+    /// the arena without an owning pool (the reference's section pave
+    /// block has no original edge and no source pool slot).
+    pub fn push_section_segment(
+        &mut self,
+        curve: Curve3,
+        range: (f64, f64),
+        v_start: RowId,
+        v_end: RowId,
+        tolerance: f64,
+    ) -> Result<(RowId, SegmentId), LedgerError> {
+        let edge = self.push_split_edge(curve, range, v_start, v_end, tolerance)?;
+        let seg = EdgeSegment::new(
+            Some(edge),
+            NO_EDGE,
+            EdgeCut {
+                vertex: v_start,
+                parameter: range.0,
+            },
+            EdgeCut {
+                vertex: v_end,
+                parameter: range.1,
+            },
+        );
+        let sid = SegmentId(self.segments.len() as u32);
+        self.segments.push(seg);
+        self.segment_group.resize(self.segments.len(), None);
+        Ok((edge, sid))
+    }
+
     /// Grows an edge row's tolerance (only upward) and widens its box
     /// gap. Answers whether the tolerance grew.
     pub fn grow_edge_tolerance(&mut self, row: RowId, new_tolerance: f64) -> bool {
@@ -1763,6 +1798,25 @@ impl SplitTable {
     /// component's shapes).
     pub fn set_vertex_point(&mut self, row: RowId, p: Point3<f64>, tolerance: f64) {
         if let Some(r) = self.rows.get_mut(row.0 as usize) {
+            r.bounds = Bounds::around_point(p, tolerance + 1.0e-7);
+            r.tolerance = tolerance;
+        }
+    }
+
+    /// Sets an edge row's tolerance to exactly `tolerance` (the section
+    /// tolerance reduction pass, §27.5).
+    pub fn set_edge_tolerance(&mut self, row: RowId, tolerance: f64) {
+        if let Some(r) = self.rows.get_mut(row.0 as usize) {
+            r.tolerance = tolerance;
+        }
+    }
+
+    /// Sets a vertex row's tolerance to exactly `tolerance` and rebuilds
+    /// its bounds around the existing point (the section tolerance
+    /// reduction pass, §27.5).
+    pub fn set_vertex_tolerance(&mut self, row: RowId, tolerance: f64) {
+        if let Some(r) = self.rows.get_mut(row.0 as usize) {
+            let p = r.bounds.min;
             r.bounds = Bounds::around_point(p, tolerance + 1.0e-7);
             r.tolerance = tolerance;
         }

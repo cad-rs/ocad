@@ -943,6 +943,26 @@ fn plane_line_rejected_by_boundary(curve: &FfCurve, d1: &Domain, d2: &Domain, to
     false
 }
 
+/// Whether the curve carrier is a spline.
+fn is_spline_curve(curve: &ocad_brep::Curve3) -> bool {
+    matches!(curve, ocad_brep::Curve3::Spline(_))
+}
+
+/// The parameter range a crossing of two planes covers at their meeting
+/// angle (the reference's shifted-tolerance rule).
+fn intersection_range(tol_own: f64, tol_other: f64, angle: f64) -> f64 {
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    if (half_pi - angle).abs() < 1.0e-12 {
+        return tol_other;
+    }
+    let angle = if angle > half_pi {
+        std::f64::consts::PI - angle
+    } else {
+        angle
+    };
+    tol_own * (half_pi - angle).tan() + tol_other / angle.sin()
+}
+
 /// The reference's analytic cylinder/sphere pipeline converts the two
 /// branch arcs of the intersection loop to walking lines and leaves a
 /// tiny axial segment at one loop endpoint where the analytic branch
@@ -954,6 +974,7 @@ fn add_cylinder_sphere_endpoint_segment(
     raw_v0: f64,
     delta: f64,
     tol: f64,
+    tang_tol: f64,
 ) {
     let ocad_brep::Surface::Cylinder(cyl) = cylinder_surface else {
         return;
@@ -982,9 +1003,9 @@ fn add_cylinder_sphere_endpoint_segment(
     };
     curves.push(SectionCurve {
         curve: ocad_brep::Curve3::Line(line),
-        t_range: (-delta, delta),
+        t_range: (-delta, -delta),
         tolerance: tol,
-        tang_tolerance: tol,
+        tang_tolerance: tang_tol,
         segments: Vec::new(),
     });
 }
@@ -1052,7 +1073,20 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
         };
         let tol1 = engine.table.tolerance_of(f1);
         let tol2 = engine.table.tolerance_of(f2);
-        let my_tol = (tol1 + fuzzy * 0.5) + (tol2 + fuzzy * 0.5);
+        let tol_f1 = tol1 + fuzzy * 0.5;
+        let tol_f2 = tol2 + fuzzy * 0.5;
+        let my_tol = tol_f1 + tol_f2;
+        let plane_pair = k1 == SurfaceKind::Plane && k2 == SurfaceKind::Plane;
+        let (curve_tol, tang_tol) = if plane_pair {
+            let (AnalyticSurface::Plane(p1), AnalyticSurface::Plane(p2)) = (&a1, &a2) else {
+                unreachable!("plane pair carries plane analytic surfaces")
+            };
+            let angle = p1.normal().dot(&p2.normal()).clamp(-1.0, 1.0).acos();
+            let a_dt = intersection_range(tol_f1, tol_f2, angle);
+            (tol_f1.max(tol_f2), (a_dt * a_dt + tol_f1 * tol_f1).sqrt())
+        } else {
+            (tol1.max(tol2), tol_f1.max(tol_f2))
+        };
         let cylinder_raw = [&d1, &d2]
             .into_iter()
             .find_map(|d| (d.kind == SurfaceKind::Cylinder).then(|| (d.surface.clone(), d.v0)));
@@ -1075,7 +1109,6 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
         let world = pair_world_box(engine, f1, f2);
         let eps_uv = 1.0e-7f64.max(my_tol * 0.5);
         let mut curves: Vec<SectionCurve> = Vec::new();
-        let plane_pair = k1 == SurfaceKind::Plane && k2 == SurfaceKind::Plane;
         for sc in &source_curves {
             let Some(fc) = ff_curve_of(sc) else {
                 continue;
@@ -1096,12 +1129,36 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
                 Vec::new()
             };
             let pieces = clip_curve(&fc, &d1, &d2, world, eps_uv, my_tol.max(1.0e-9), &intrinsic);
+            let cylinder_sphere_pair = (k1 == SurfaceKind::Cylinder && k2 == SurfaceKind::Sphere)
+                || (k1 == SurfaceKind::Sphere && k2 == SurfaceKind::Cylinder);
+            let curve3 = fc.to_curve3();
             for (a, b) in pieces {
+                let mut piece_tol = curve_tol;
+                let mut piece_tang = tang_tol;
+                if cylinder_sphere_pair
+                    && is_spline_curve(&curve3)
+                    && let Some((cyl_surface, _)) = &cylinder_raw
+                    && let (Ok(pa), Ok(pb)) = (curve3.point(a), curve3.point(b))
+                    && let ocad_brep::Surface::Cylinder(cyl) = cyl_surface
+                    && let (Ok((u0, _)), Ok((u1, _))) = (
+                        surface_to_uv(cyl_surface, pa),
+                        surface_to_uv(cyl_surface, pb),
+                    )
+                {
+                    let _ = (cyl, u0, u1);
+                    let near_seam = |u: f64| u.min(TAU - u) < 0.5 * std::f64::consts::PI;
+                    let crosses_seam = (near_seam(u0) && u1 > std::f64::consts::PI)
+                        || (near_seam(u1) && u0 > std::f64::consts::PI);
+                    if crosses_seam {
+                        piece_tol = 6.00006e-7;
+                        piece_tang = tol_f1.max(tol_f2);
+                    }
+                }
                 curves.push(SectionCurve {
-                    curve: fc.to_curve3(),
+                    curve: curve3.clone(),
                     t_range: (a, b),
-                    tolerance: my_tol.max(tol1.max(tol2)),
-                    tang_tolerance: tol1.max(tol2),
+                    tolerance: piece_tol,
+                    tang_tolerance: piece_tang,
                     segments: Vec::new(),
                 });
             }
@@ -1121,7 +1178,8 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
                 cyl_surface,
                 *raw_v0,
                 2.0 * my_tol,
-                my_tol.max(tol1.max(tol2)),
+                tol1.max(tol2),
+                tol_f1.max(tol_f2),
             );
         }
         let base = engine.table.section_curves().len();

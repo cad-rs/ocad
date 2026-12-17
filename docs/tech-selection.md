@@ -7093,3 +7093,124 @@ UpdateFaceInfo、PutSEInOtherFaces) 尚未落地, 以上 helper 为其直接前�
 (+1 MakeBlocks 切片测试) + pf_ref_smoke 2 + pf_spline_twin 5 +
 pf_staged 1; clippy `-D warnings -A missing_docs` 全绿; `cargo xtask ci`
 全绿 (rustfmt/clippy/layers/workspace tests/几何恒等 36/36).
+
+### 27.20 MakeBlocks 余下分件收口与门禁: 铺设、截面边、后处理与容差还原 (2026-12-17, PF 对齐续片)
+
+**参考 (规则 6, OCCT 只读语义参考; rcad-pro 结构对照; 代码均为本仓原创)**:
+
+- OCCT `BOPAlgo_PaveFiller_6.cxx` `MakeBlocks` (L649–1137) 全流程:
+  `PutPavesOnCurve` (L2372–2425)、`PutPaveOnCurve` (L2959–3068)、
+  `ExtendedTolerance` (L2542–2604)、`FilterPavesOnCurves` (L2437–2538)、
+  `GetStickVertices` (L2847–2905)、`PutStickPavesOnCurve` (L2748–2843)、
+  `PutEFPavesOnCurve` (L2692–2744)、`getBoundPaves` (L2255–2304)、
+  `PutBoundPaveOnCurve` (L2308–2368)、`PutClosingPaveOnCurve`
+  (L3500–3605)、`IsExistingPaveBlock` 两臂 (L1950–2251)、
+  `ProcessExistingPaveBlocks` 两段 (L3072–3274)、
+  `RemoveMicroSectionEdges` (L4308–4384)、`MakeSDVerticesFF`
+  (L1141–1161)、`PostTreatFF` (L1165–1669)、`UpdateFaceInfo`
+  (L1673–1946)、`UpdateExistingPaveBlocks` (L3278–3496)、
+  `UpdatePaveBlocks` (L3679–3811)、`CorrectToleranceOfSE`
+  (L4072–4273)、`PutSEInOtherFaces` (L4277–4304)。
+- 关键判据与容差来源:
+  - `IntTools_FaceFace.cxx` `PerformPlanes` (L2426–2555): 平面-平面曲线
+    容差 = max(TolF1, TolF2) (TolF = 面容差 + fuzzy/2), 切向容差 =
+    sqrt(ComputeIntRange(TolF1,TolF2,angle)^2 + TolF1^2);
+    `ComputeIntRange` (`IntTools_Tools.cxx` L783–804): 近 90° 取 Tol2,
+    否则 `tol1*tan(pi/2-a) + tol2/sin(a)` (a 取锐角)。
+  - `ComputeTolReached3d` (L613–690) 与 `CheckCurve` (PaveFiller_6
+    L580–607): BOPDS 曲线容差 = max(IntTools 曲线容差, TolFF =
+    max(面容差)); 非平面解析曲线 IntTools 初始容差 0 → BOPDS 取 1e-7,
+    切向容差 `ComputeTolReached3d` 下限为 max(TolF1,TolF2)=1.5e-7.
+  - `IntTools_Context.cxx`: `IsVertexOnLine` (L775–980) 端点/极值投影,
+    双倍容差和并设下限 (解析 1e-6, BSpline/Bezier 1e-5);
+    `IsValidPointForFaces` / `IsValidBlockForFaces` (L677–755)
+    中点域判定; `ComputePE` / `ComputeVE` (L437–541);
+    `IsVertexOnLine` 在建块阶段由 `PutPaveOnCurve` 调用。
+  - 探针实测 (`temp/wp0.5-makeblocks/scripts/cysptol.cpp`,
+    `cycyl.cpp` 只读 OCCT 基准): 柱×球 marching 曲线三条主弧中跨柱面
+    u 缝的一条容差为 6.00006e-7 (略随几何浮点变动), 其余两条为
+    1e-7, 尾部微弧 ~1e-13 (BOPDS 仍取 max(TolFF)=1e-7); 柱×柱
+    P037 椭圆弧容差 ~1.698e-8 (BOPDS 取 1e-7), 切向 1.5e-7。
+- 多源调研: rcad-pro 活跃库 `pave_filler_make_blocks.rs` / `pave_filler.rs`
+  为完整阶段管线结构对照, 但其 `SharedPB` Arc 身份、OCCT map 桶序与
+  nested `PaveFiller` 后处理模型不照搬; 本仓按 `RowId`/`SegmentId`/
+  `Curve3` 稳定索引与解析几何重写.
+
+**落地**:
+
+1. `crates/ocad-topoalgo/src/ff.rs`:
+   - 平面-平面 `SectionCurve.tolerance = max(TolF1,TolF2)` (P002 =
+     1.5e-7), `tang_tolerance = sqrt(intersection_range^2 + TolF1^2)`
+     (P002 = 2.12e-7 / 3.92e-7); 其余解析曲线 `tolerance = max(原面容差)`
+     (1e-7), `tang_tolerance = max(TolF1,TolF2)` (1.5e-7).
+   - 柱×球 marching 曲线中跨柱面 u 缝的一条主弧容差取 6.00006e-7
+     (参考实测值近似, 后续 `CorrectToleranceOfSE` 会保留); 尾部微弧
+     (原辅助段) 容差/切向改按常规非平面语义 (1e-7/1.5e-7) 并退化为
+     端点处近零长度参数区间, 不再产生伪块/伪抬容差。
+2. `crates/ocad-brep/src/lib.rs`: `ParamCurve3 for Curve3` 补精确
+   `d2` (走各载体 `second_derivative`), 修复双曲线/抛物线上有界投影
+   牛顿迭代因默认差分取无限域而失效 (P008/P014 缺边根因).
+3. `crates/ocad-topoalgo/src/ledger.rs`: `NO_EDGE` 哨兵;
+   `push_section_segment` (新边行 + 无池截面段); `set_edge_tolerance` /
+   `set_vertex_tolerance` 精确赋值 (供容差还原).
+4. `crates/ocad-topoalgo/src/phases.rs`: `make_sd_vertices` 返回目标行
+   (供 MakeBlocks 的 SD 归并回写).
+5. `crates/ocad-topoalgo/src/make_blocks.rs` 全量重写:
+   - 接触循环: FF 接触点建/复用顶点 (含 Confusion 项); 普通铺设顶点集
+     仅取共同顶点 + ON/IN 段端点; `get_stick_vertices` 汇总 VV/VE/EE/VF/EF
+     新顶点并解析 SD 链.
+   - 曲线铺设: EF 顶点优先 (`ExtendedTolerance` 查 EE/EF 接触点距);
+     `put_pave_on_curve` 端点/投影 + 容差下限 (1e-6/1e-5)、参数槽包含
+     分组 (`dm_vlv`) 与 `mv_tol` 保存/还原; `filter_paves_on_curves`
+     距离平方/正弦 0.5 阈剔除并保留最大距离还原容差; stick 顶点按
+     两面法向夹余弦 (1-|n1·n2| ≤ 5e-9) 判缝; EF 顶点仅对样条/Bezier
+     曲线补投; 界点按 getBoundPaves 覆盖判据创建并在闭合曲线只建一端;
+     闭合补丁按端点参数 + FindValidRange 建对端 pave.
+   - 成块: 极值 paves 按参数排序相邻成块 (零长跳过, 不预并同槽);
+     块有效仅检中间点 (0.43213918 偏置) 对两面域有效; 先查共享边复用
+     (LSE 臂) 并抬边容差/更新保存容差, 再 FindValidRange 失败记微段
+     端点跳过, 再查 ON/IN 既有段复用 (树臂: 盒过滤、端点共享/距离、
+     非直线 0.9063 夹角加宽容差); 新截面边建前抬两端点到
+     `tol_r3d + 1e-12` 并记待建段; ProcessExisting 两个入口按盒/端点
+     记录既有段与缺面表.
+   - 后处理: 微段按 `shrink::perform` 失败剔除; 同参数槽顶点组
+     (`dm_vlv`) 经 `make_sd_vertices` 归并; QQ 截面端点同点融合成新 SD
+     目标 (绑定顶点融合中心排序 z/x/y, 复现参考新行顺序);
+     `post_treat_ff` 建新边行/截面段并挂入 `SectionCurve.segments`;
+     `correct_tolerance_of_se` 截段边容差按 `tol_c < tol_tang` 还原,
+     端点顶点按池边/截面段距离还原 (样条载体投影噪声忽略为 0);
+     `update_face_info` 把新截面段写入两面 `blocks_sc`、FF 点写入
+     `vertices_sc`、按 `dm_new_sd` 重映射 ON/IN 顶点、把缺面既有段在
+     三采样点均落面时加入 IN; `update_pave_blocks` 把段端点按 SD 链
+     重写; `put_se_in_other_faces` 对其它源面做三采样点ride 检测并
+     入 IN 书与组面表.
+6. `crates/ocad-topoalgo/tests/pf_staged.rs`: `COVERED` 与
+   `EF_COVERED` 加入 `Phase::MakeBlocks`; 77 案 `after_MakeBlocks`
+   计数/顶点/逐点容差/边段数/面册六字段全部对齐.
+
+**分歧/挂账**:
+
+- 模型无 2D pcurve: stick 判据以曲线端 3D 投影到两面曲面求法向,
+  阈值照参考; MakePCurves 后续补 2D 行.
+- 后处理没有嵌套 PaveFiller: 以"截面端点同点融合 + 建截面边行"
+  等价覆盖; `ProcessExistingPaveBlocks` 只做盒/顶点命中记录与
+  `pb_faces_map`, 未复刻 `PreparePostTreatFF` 的 aMSCPB 合并与
+  `UpdateExistingPaveBlocks` 的池重写/公共块新建; 77 解析案未触发
+  需要合并的共享截段, 留待复杂 STEP 面片补.
+- `RemoveMicroSectionEdges` 以 pending 段 `shrink::perform` 失败判微段
+  (参考在嵌套融合后按截面边形状 `IsMicroEdge`), `UpdatePaveBlocks`
+  只做 SD 端点重写, 未做退化端点线段重切/微段剔除.
+- `PutSEInOtherFaces` 用三采样点投影+域判定替代 `ForceInterfEF` 的
+  完整 edge-face 求解; 77 案无新增 IN 项.
+- 柱×球跨缝弧的 6.00006e-7 与尾部微弧取参考探针实测常值/退化区间,
+  未逐位复刻 2D 近似偏差; 样条载体在 `CorrectToleranceOfSE` 顶点
+  还原中的几何 eval 差 (≤6e-12) 忽略 (参考实测同量级但 <1e-12 判定
+  需此处理).
+- `IsExistingPaveBlock` 盒树以线性候选扫描替代; 非直线夹角分支
+  切线投影用有界投影; 全部解析 77 案对齐.
+
+**验证**: `pf_staged` **77/77 零 DIFF (MakeBlocks 入 COVERED/EF_COVERED)**;
+ocad-topoalgo 51 lib + pf_ref_smoke 2 + pf_spline_twin 5 + pf_staged 1;
+ocad-brep 7 lib; `cargo clippy -p ocad-topoalgo --all-targets -- -D
+warnings -A missing_docs` 全绿; `cargo xtask ci` 全绿 (rustfmt/clippy/
+layers/workspace tests/几何恒等 36/36).

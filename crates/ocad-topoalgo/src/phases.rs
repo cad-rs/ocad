@@ -250,9 +250,13 @@ fn bounding_vertex(members: &[(Point3<f64>, f64)]) -> (Point3<f64>, f64) {
 /// one row. With `add_interfs`, the pair records and interferences land
 /// as well (the vertex/vertex phase keeps them off; the forced paths
 /// switch them on).
-fn make_sd_vertices(table: &mut SplitTable, members: &[RowId], add_interfs: bool) {
+pub(crate) fn make_sd_vertices(
+    table: &mut SplitTable,
+    members: &[RowId],
+    add_interfs: bool,
+) -> RowId {
     if members.is_empty() {
-        return;
+        return RowId(u32::MAX);
     }
     // The fused shape: the first member carrying a same-surface target
     // selects that row (it survives and absorbs); every later member with
@@ -296,6 +300,7 @@ fn make_sd_vertices(table: &mut SplitTable, members: &[RowId], add_interfs: bool
             }
         }
     }
+    new_row
 }
 
 /// The vertex update of the reference's destructive mode: resolve the

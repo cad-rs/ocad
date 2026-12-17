@@ -226,6 +226,13 @@ impl ParamCurve3 for Curve3 {
         }
     }
 
+    fn d2(&self, t: f64) -> Result<nalgebra::Vector3<f64>, GeomError> {
+        match self {
+            Curve3::Spline(c) => c.second_derivative(t),
+            other => Self::second_derivative(other, t).map_err(|_| GeomError::OutOfDomain),
+        }
+    }
+
     fn bounds(&self) -> (f64, f64) {
         Self::domain(self)
     }
