@@ -39,7 +39,7 @@ cargo run -q -r -p xtask -- step-heal --corpus --occt --dir <语料目录>   # r
 | OCCT import | bodies **698** built / 2 failed; sheets 592 / 5 failed |
 | OCCT write-roundtrip (flat) | **296 clean + 35 no_brep + 5 failed** (计 336 件) |
 | OCCT write-roundtrip (`--assembly` 树写模式) | **296 clean + 35 no_brep + 5 failed** (与 flat 同水位; 0.82 由 215/86 修复) |
-| OCCT step-heal (release) | 634 例 **603 clean / 30 failed** (volume 幅值失配 ×29 + parse ×1) |
+| OCCT step-heal (release) | 633 例 **603 clean / 30 failed** (volume 幅值失配 ×29 + parse ×1) |
 | 主库 flat / NIST flat / assembly / import / heal 56 例 | 27/27 · 32+1 no_brep · 27 clean · 0 failed · 56/56 |
 
 OCCT flat 剩余 5 条: `bug31292.stp` (record vertex missing) · `bug33665.step` (record bound missing) ·
@@ -59,7 +59,7 @@ OCCT flat 剩余 5 条: `bug31292.stp` (record vertex missing) · `bug33665.step
 | 装配 (NAUO/CDSR/IDT/SRR, CCD 子类型) 读 | 成熟 | 0.79 |
 | 装配树写回 (共享定义/occurrence) | 成熟 | 0.82 修嵌套子树/occurrence 标签/几何包围盒/PDS 引用; flat 与 `--assembly` 均 296 clean / 5 failed |
 | 样式 (颜色/层/名称) | 部分 | fill colour + layer; 其余呈现元数据 Ignore |
-| 修复链 (H-01..H-12) | 成熟 | 语料 634 例 95% clean; 剩余为幅值保真缺口 ×29 |
+| 修复链 (H-01..H-12) | 成熟 | 语料 633 例 95% clean; 剩余为幅值保真缺口 ×29 |
 | **曲面构造类** `curve_bounded_surface` `polyline` `geometric_set` `geometric_curve_set` `connected_edge_set` `edge_based_wireframe_model` `boolean_result` `right_circular_cone/cylinder` `circular_closed_profile` | **缺口 (geometry)** | OCCT: 173 实例 / 14 关键字; NIST: 54 / 5 |
 | **装配映射** `MAPPED_ITEM` / `REPRESENTATION_MAP` | **缺口 (assembly, 低优先)** | 95 文件出现但语料调研为标注/呈现映射 (§4.2 注), 当前无几何丢失; 参考四家均已实现 |
 | **复合曲线** `composite_curve` / `composite_curve_segment` | **缺口 (geometry)** | 22 文件出现 |
