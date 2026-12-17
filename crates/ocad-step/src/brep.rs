@@ -2119,6 +2119,219 @@ fn geometric_set_body(
     Ok(Some(oriented.build()))
 }
 
+/// Appends the triangles of one tessellated face record to `out`, resolving
+/// each corner through its coordinates list. Missing references or
+/// out-of-range corners drop the triangle rather than the whole shape.
+fn collect_tessellated_face(file: &MappedFile, face_id: u64, out: &mut Vec<[Point3<f64>; 3]>) {
+    let Some(face) = file.tessellated_faces.iter().find(|f| f.id == face_id) else {
+        return;
+    };
+    let Some(coords) = file
+        .coordinates_lists
+        .iter()
+        .find(|c| c.id == face.coordinates)
+    else {
+        return;
+    };
+    for triangle in &face.triangles {
+        let [a, b, c] = triangle.map(|index| index as usize);
+        if a >= coords.points.len() || b >= coords.points.len() || c >= coords.points.len() {
+            continue;
+        }
+        out.push([coords.points[a], coords.points[b], coords.points[c]]);
+    }
+}
+
+/// Welds one tessellated point to an existing vertex within `tolerance`, or
+/// appends a new one and returns its index.
+fn welded_tessellated_vertex(
+    points: &mut Vec<Point3<f64>>,
+    point: Point3<f64>,
+    tolerance: f64,
+) -> u32 {
+    if let Some(index) = points
+        .iter()
+        .position(|existing| (*existing - point).norm() <= tolerance)
+    {
+        return index as u32;
+    }
+    points.push(point);
+    (points.len() - 1) as u32
+}
+
+/// Builds a faceted body from one tessellated shape item
+/// (`TESSELLATED_SOLID` / `TESSELLATED_SHELL`) or directly from one
+/// `TRIANGULATED_FACE` / `COMPLEX_TRIANGULATED_FACE`: every triangle becomes
+/// a planar face sharing welded vertices and edges with its neighbours, and
+/// a solid wraps the shell when the item is a tessellated solid. The
+/// references convert tessellated solids into faceted B-rep solids the same
+/// way; native tessellated write-back is a later slice.
+fn tessellated_body(
+    file: &MappedFile,
+    item_id: u64,
+    t: &Tolerances,
+) -> Result<Option<Body>, BrepError> {
+    let mut raw_triangles: Vec<[Point3<f64>; 3]> = Vec::new();
+    let solid = if let Some(shape) = file.tessellated_shapes.iter().find(|s| s.id == item_id) {
+        for &item in &shape.items {
+            collect_tessellated_face(file, item, &mut raw_triangles);
+        }
+        shape.solid
+    } else if file.tessellated_faces.iter().any(|f| f.id == item_id) {
+        collect_tessellated_face(file, item_id, &mut raw_triangles);
+        false
+    } else {
+        return Ok(None);
+    };
+    if raw_triangles.is_empty() {
+        return Ok(None);
+    }
+    let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
+    let weld = t.linear.max(1e-6);
+    let mut points: Vec<Point3<f64>> = Vec::new();
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+    let mut seen: BTreeSet<[u32; 3]> = BTreeSet::new();
+    for triangle in raw_triangles {
+        let welded = [
+            welded_tessellated_vertex(&mut points, triangle[0], weld),
+            welded_tessellated_vertex(&mut points, triangle[1], weld),
+            welded_tessellated_vertex(&mut points, triangle[2], weld),
+        ];
+        if welded[0] == welded[1] || welded[1] == welded[2] || welded[0] == welded[2] {
+            continue;
+        }
+        let [a, b, c] = welded.map(|index| points[index as usize]);
+        let area = (b - a).cross(&(c - a)).norm();
+        if !area.is_finite() || area <= 1e-14 {
+            continue;
+        }
+        let mut key = welded;
+        key.sort_unstable();
+        if !seen.insert(key) {
+            continue;
+        }
+        triangles.push(welded);
+    }
+    if triangles.is_empty() {
+        return Ok(None);
+    }
+    if solid {
+        // A closed mesh wound inside out is turned outward as a whole, like
+        // the reference mesh-solid path.
+        let volume: f64 = triangles
+            .iter()
+            .map(|triangle| {
+                let a = points[triangle[0] as usize].coords;
+                let b = points[triangle[1] as usize].coords;
+                let c = points[triangle[2] as usize].coords;
+                a.dot(&b.cross(&c))
+            })
+            .sum::<f64>()
+            / 6.0;
+        if volume < 0.0 {
+            for triangle in &mut triangles {
+                triangle.swap(1, 2);
+            }
+        }
+    }
+    let mut builder = BodyBuilder::new();
+    for &point in &points {
+        let _ = builder.add_vertex(point);
+    }
+    let mut edge_map: BTreeMap<(u32, u32), EdgeId> = BTreeMap::new();
+    let mut faces: Vec<FaceId> = Vec::new();
+    for triangle in &triangles {
+        let p0 = points[triangle[0] as usize];
+        let p1 = points[triangle[1] as usize];
+        let p2 = points[triangle[2] as usize];
+        let cross = (p1 - p0).cross(&(p2 - p0));
+        let length = cross.norm();
+        if !length.is_finite() || length <= 1e-14 {
+            continue;
+        }
+        let normal = cross / length;
+        let along = p1 - p0;
+        let along_norm = along.norm();
+        if !along_norm.is_finite() || along_norm <= 1e-14 {
+            continue;
+        }
+        let u_dir = along / along_norm;
+        let v_dir = normal.cross(&u_dir);
+        let Ok(plane) = ocad_geom::Plane::try_new(p0, u_dir, v_dir) else {
+            continue;
+        };
+        let cycle = [triangle[0], triangle[1], triangle[2], triangle[0]];
+        let mut uses = Vec::with_capacity(3);
+        let mut failed = false;
+        for k in 0..3 {
+            let (from, to) = (cycle[k], cycle[k + 1]);
+            let key = (from.min(to), from.max(to));
+            let edge = if let Some(&edge) = edge_map.get(&key) {
+                edge
+            } else {
+                let pa = points[key.0 as usize];
+                let pb = points[key.1 as usize];
+                let delta = pb - pa;
+                let span = delta.norm();
+                if !span.is_finite() || span <= 1e-14 {
+                    failed = true;
+                    break;
+                }
+                let Ok(line) = Line3::try_new(pa, delta / span) else {
+                    failed = true;
+                    break;
+                };
+                let edge = builder
+                    .add_edge_unchecked(
+                        Curve3::Line(line),
+                        (0.0, span),
+                        VertexId(key.0),
+                        VertexId(key.1),
+                        precision,
+                    )
+                    .map_err(|e| BrepError::Rejected {
+                        entity: "tessellated edge",
+                        reason: e.to_string(),
+                    })?;
+                edge_map.insert(key, edge);
+                edge
+            };
+            uses.push(EdgeUse {
+                edge,
+                sense: Sense::from_bool(from == key.0 && to == key.1),
+            });
+        }
+        if failed || uses.len() != 3 {
+            continue;
+        }
+        let face = builder.add_face_unchecked(Surface::Plane(plane), true, vec![Loop { uses }], t);
+        faces.push(face);
+    }
+    if faces.is_empty() {
+        return Ok(None);
+    }
+    let face_uses: Vec<FaceUse> = faces
+        .into_iter()
+        .map(|face| FaceUse {
+            face,
+            sense: Sense::Forward,
+        })
+        .collect();
+    let shell = builder
+        .add_shell(face_uses, t)
+        .map_err(|e| BrepError::Rejected {
+            entity: "tessellated shell",
+            reason: e.to_string(),
+        })?;
+    if solid {
+        builder.add_solid(shell).map_err(|e| BrepError::Rejected {
+            entity: "tessellated solid",
+            reason: e.to_string(),
+        })?;
+    }
+    Ok(Some(builder.build()))
+}
+
 /// Builds one oriented solid body from a `MANIFOLD_SOLID_BREP` or
 /// `BREP_WITH_VOIDS` record (outer shell plus any void shells).
 pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Body, BrepError> {
@@ -2196,6 +2409,15 @@ impl MappedFile {
                     Err(BrepError::Missing(_)) => {}
                     Err(e) => return Err(e),
                 }
+            } else if self.tessellated_shapes.iter().any(|shape| shape.id == item)
+                || self.tessellated_faces.iter().any(|face| face.id == item)
+            {
+                match tessellated_body(self, item, t) {
+                    Ok(Some(body)) => bodies.push(body),
+                    Ok(None) => {}
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(bodies)
@@ -2257,6 +2479,46 @@ impl MappedFile {
                     continue;
                 }
                 match geometric_set_body(self, set.id, t) {
+                    Ok(Some(body)) => out.push(body),
+                    Ok(None) => {}
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let rep_owned: BTreeSet<u64> = self
+                .assembly
+                .rep_items
+                .values()
+                .flatten()
+                .copied()
+                .collect();
+            let include_rep_owned = self.assembly.products.is_empty();
+            for shape in &self.tessellated_shapes {
+                if covered.contains(&shape.id)
+                    || (!include_rep_owned && rep_owned.contains(&shape.id))
+                {
+                    continue;
+                }
+                match tessellated_body(self, shape.id, t) {
+                    Ok(Some(body)) => out.push(body),
+                    Ok(None) => {}
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let owned_faces: BTreeSet<u64> = self
+                .tessellated_shapes
+                .iter()
+                .flat_map(|shape| shape.items.iter().copied())
+                .collect();
+            for face in &self.tessellated_faces {
+                if covered.contains(&face.id)
+                    || owned_faces.contains(&face.id)
+                    || (!include_rep_owned && rep_owned.contains(&face.id))
+                {
+                    continue;
+                }
+                match tessellated_body(self, face.id, t) {
                     Ok(Some(body)) => out.push(body),
                     Ok(None) => {}
                     Err(BrepError::Missing(_)) => {}
@@ -2497,6 +2759,73 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(back.topo().len_vertices(), 4);
         assert_eq!(back.topo().len_edges(), 4);
         assert_eq!(back.topo().len_faces(), 1);
+    }
+
+    #[test]
+    fn tessellated_solid_builds_a_closed_faceted_body_and_round_trips() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));\n\
+#2=TRIANGULATED_FACE('',#1,4,(),$,(),((1,3,2),(1,2,4)));\n\
+#3=COMPLEX_TRIANGULATED_FACE('',#1,4,(),$,(4,3,2,1),((4,1,2,3)),());\n\
+#4=TESSELLATED_SOLID('',(#2,#3),$);\n\
+#5=TESSELLATED_SHAPE_REPRESENTATION('',(#4),#6);\n\
+#6=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#7)) REPRESENTATION_CONTEXT('',''));\n\
+#7=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let body = tessellated_body(&file, 4, &Tolerances::spike())
+            .unwrap()
+            .expect("tessellated body");
+        assert_eq!(body.topo().len_vertices(), 4);
+        assert_eq!(body.topo().len_edges(), 6);
+        assert_eq!(body.topo().len_faces(), 4);
+        assert_eq!(body.topo().len_solids(), 1);
+        let volume =
+            ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &Tolerances::spike())
+                .unwrap();
+        assert!((volume - 1.0 / 6.0).abs() <= 1e-9, "volume {volume}");
+        let back = roundtrip_loose(&body);
+        assert_eq!(back.topo().len_vertices(), 4);
+        assert_eq!(back.topo().len_edges(), 6);
+        assert_eq!(back.topo().len_faces(), 4);
+        assert_eq!(back.topo().len_solids(), 1);
+        let back_volume =
+            ocad_topoalgo::solid_volume(&back, ocad_topo::SolidId(0), &Tolerances::spike())
+                .unwrap();
+        assert!(
+            (back_volume - 1.0 / 6.0).abs() <= 1e-9,
+            "volume {back_volume}"
+        );
+    }
+
+    #[test]
+    fn tessellated_shell_and_direct_faces_build_sheet_bodies() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(0.,1.,0.)));\n\
+#2=TRIANGULATED_FACE('',#1,4,(),$,(),((1,2,3),(1,3,4)));\n\
+#3=TESSELLATED_SHELL('',(#2),$);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let shell_body = tessellated_body(&file, 3, &Tolerances::spike())
+            .unwrap()
+            .expect("shell body");
+        assert_eq!(shell_body.topo().len_vertices(), 4);
+        assert_eq!(shell_body.topo().len_edges(), 5);
+        assert_eq!(shell_body.topo().len_faces(), 2);
+        assert_eq!(shell_body.topo().len_shells(), 1);
+        assert_eq!(shell_body.topo().len_solids(), 0);
+        let direct = tessellated_body(&file, 2, &Tolerances::spike())
+            .unwrap()
+            .expect("direct face body");
+        assert_eq!(direct.topo().len_vertices(), 4);
+        assert_eq!(direct.topo().len_edges(), 5);
+        assert_eq!(direct.topo().len_faces(), 2);
+        assert_eq!(direct.topo().len_solids(), 0);
+        let back = roundtrip_loose(&shell_body);
+        assert_eq!(back.topo().len_vertices(), 4);
+        assert_eq!(back.topo().len_edges(), 5);
+        assert_eq!(back.topo().len_faces(), 2);
+        assert_eq!(back.topo().len_solids(), 0);
     }
 
     #[test]

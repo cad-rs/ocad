@@ -381,6 +381,52 @@ impl MappedFile {
                 }
             }
         }
+        if let Some(shape) = self.tessellated_shapes.iter().find(|s| s.id == item) {
+            for &face in &shape.items {
+                self.accumulate_tessellated_face_bounds(face, bounds);
+            }
+        } else if self.tessellated_faces.iter().any(|f| f.id == item) {
+            self.accumulate_tessellated_face_bounds(item, bounds);
+        }
+        if let Some(model) = self.shell_models.iter().find(|m| m.id == item) {
+            for boundary in &model.boundaries {
+                let shell = self.shells.iter().find(|s| s.id == *boundary).or_else(|| {
+                    self.oriented_shells
+                        .iter()
+                        .find(|s| s.id == *boundary)
+                        .and_then(|oriented| self.shells.iter().find(|s| s.id == oriented.element))
+                });
+                if let Some(shell) = shell {
+                    for face in &shell.faces {
+                        self.accumulate_face_bounds(*face, bounds);
+                    }
+                }
+            }
+        }
+    }
+
+    fn accumulate_tessellated_face_bounds(
+        &self,
+        face_id: u64,
+        bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+    ) {
+        let Some(face) = self.tessellated_faces.iter().find(|f| f.id == face_id) else {
+            return;
+        };
+        let Some(coords) = self
+            .coordinates_lists
+            .iter()
+            .find(|c| c.id == face.coordinates)
+        else {
+            return;
+        };
+        for triangle in &face.triangles {
+            for &index in triangle {
+                if let Some(&point) = coords.points.get(index as usize) {
+                    include(bounds, point);
+                }
+            }
+        }
     }
 
     fn accumulate_face_bounds(&self, face: u64, bounds: &mut Option<(Point3<f64>, Point3<f64>)>) {

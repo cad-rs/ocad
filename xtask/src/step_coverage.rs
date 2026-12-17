@@ -60,6 +60,12 @@ const READ: &[&str] = &[
     "inner_boundary_curve",
     "geometric_set",
     "geometric_curve_set",
+    "coordinates_list",
+    "triangulated_face",
+    "complex_triangulated_face",
+    "tessellated_solid",
+    "tessellated_shell",
+    "tessellated_shape_representation",
     // Topology.
     "advanced_face",
     "face_surface",
@@ -600,6 +606,21 @@ fn family_of(keyword: &str) -> &'static str {
         "shell_based_surface_model",
         "edge_based_wireframe_model",
     ];
+    const TESSELLATED: &[&str] = &[
+        "coordinates_list",
+        "triangulated_face",
+        "complex_triangulated_face",
+        "tessellated_solid",
+        "tessellated_shell",
+        "tessellated_face",
+        "tessellated_surface_set",
+        "complex_triangulated_surface_set",
+        "tessellated_geometric_set",
+        "tessellated_curve_set",
+        "tessellated_annotation_occurrence",
+        "repositioned_tessellated_item",
+        "tessellated_shape_representation",
+    ];
     const ASSEMBLY: &[&str] = &[
         "product",
         "product_definition",
@@ -744,6 +765,7 @@ fn family_of(keyword: &str) -> &'static str {
     for (name, table) in [
         ("geometry", &GEOMETRY),
         ("topology", &TOPOLOGY),
+        ("tessellated", &TESSELLATED),
         ("assembly", &ASSEMBLY),
         ("units", &UNITS),
         ("pmi", &PMI),
@@ -992,7 +1014,7 @@ representation_item&rational_b_spline_curve&representation_item",
         );
         assert_eq!(
             classify("tessellated_shape_representation"),
-            (Status::Gap, "tessellated")
+            (Status::Read, "tessellated")
         );
         assert_eq!(classify("kinematic_pair"), (Status::Gap, "kinematics"));
         assert_eq!(classify("annotation_plane"), (Status::Gap, "annotation"));

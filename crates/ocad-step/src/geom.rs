@@ -657,6 +657,41 @@ pub struct GeometricSetRecord {
     pub curve_set: bool,
 }
 
+/// Structure record for `COORDINATES_LIST`: the point table of one
+/// tessellated face, converted to kernel millimetres.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoordinatesListRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Points in order; triangle indices are zero-based into this table.
+    pub points: Vec<Point3<f64>>,
+}
+
+/// Structure record for `TRIANGULATED_FACE` / `COMPLEX_TRIANGULATED_FACE`:
+/// the flattened triangles, with each corner already resolved through the
+/// face's point index to a zero-based `COORDINATES_LIST` point index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TessellatedFaceRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced `COORDINATES_LIST`.
+    pub coordinates: u64,
+    /// Triangles as `COORDINATES_LIST` point indices (zero-based).
+    pub triangles: Vec<[u32; 3]>,
+}
+
+/// Structure record for `TESSELLATED_SOLID` / `TESSELLATED_SHELL`: a list
+/// of tessellated face items and whether they close a solid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TessellatedShapeRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced tessellated face items.
+    pub items: Vec<u64>,
+    /// Whether the record is a `TESSELLATED_SOLID`.
+    pub solid: bool,
+}
+
 /// Everything mapped from one file: geometry values, topology structure
 /// records, keyword counts, and unmappable-entity counts.
 #[derive(Debug, Default, Clone)]
@@ -701,6 +736,12 @@ pub struct MappedFile {
     pub curve_bounded_surfaces: Vec<CurveBoundedSurfaceRecord>,
     /// `GEOMETRIC_SET` / `GEOMETRIC_CURVE_SET` records.
     pub geometric_sets: Vec<GeometricSetRecord>,
+    /// `COORDINATES_LIST` records.
+    pub coordinates_lists: Vec<CoordinatesListRecord>,
+    /// `TRIANGULATED_FACE` / `COMPLEX_TRIANGULATED_FACE` records.
+    pub tessellated_faces: Vec<TessellatedFaceRecord>,
+    /// `TESSELLATED_SOLID` / `TESSELLATED_SHELL` records.
+    pub tessellated_shapes: Vec<TessellatedShapeRecord>,
     /// Length and plane-angle factors the geometry values were converted
     /// with (target units: millimetres and radians).
     pub units: FileUnits,
@@ -1007,6 +1048,14 @@ impl GeometryMapper {
             self.record_curve_bounded_surface(id, &params)
         } else if (has("geometric_set") || has("geometric_curve_set")) && simple {
             self.record_geometric_set(id, &params, has("geometric_curve_set"))
+        } else if has("coordinates_list") && simple {
+            self.record_coordinates_list(id, &params)
+        } else if has("tessellated_solid") && simple {
+            self.record_tessellated_shape(id, &params, true)
+        } else if has("tessellated_shell") && simple {
+            self.record_tessellated_shape(id, &params, false)
+        } else if (has("triangulated_face") || has("complex_triangulated_face")) && simple {
+            self.record_tessellated_face(id, &params, has("complex_triangulated_face"))
         } else if is_unsupported_geometry(&groups) {
             Err(Skip::UnsupportedGeometry)
         } else if has("advanced_face") || has("face_surface") {
@@ -1128,6 +1177,115 @@ impl GeometryMapper {
             id,
             elements,
             curve_set,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_coordinates_list(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        // (name, ncoord, coordinates)
+        let raw = list(params.get(2)).map_err(|_| Skip::Bad("coordinates list points"))?;
+        let scale = self.units.length_to_mm;
+        let mut points = Vec::with_capacity(raw.len());
+        for item in raw {
+            let coords = list(Some(item)).map_err(|_| Skip::Bad("coordinate row"))?;
+            if coords.len() < 2 || coords.len() > 3 {
+                return Err(Skip::Bad("coordinate row dimension"));
+            }
+            let mut values = [0.0f64; 3];
+            for (index, value) in coords.iter().enumerate() {
+                let v = num(value).map_err(|_| Skip::Bad("coordinate value"))?;
+                if !v.is_finite() {
+                    return Err(Skip::Bad("non-finite coordinate"));
+                }
+                values[index] = v * scale;
+            }
+            points.push(Point3::new(values[0], values[1], values[2]));
+        }
+        self.file
+            .coordinates_lists
+            .push(CoordinatesListRecord { id, points });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_tessellated_shape(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        solid: bool,
+    ) -> Result<(), Skip> {
+        // (name, items, geometric_link?)
+        let items = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        self.file
+            .tessellated_shapes
+            .push(TessellatedShapeRecord { id, items, solid });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_tessellated_face(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        complex: bool,
+    ) -> Result<(), Skip> {
+        // (name, coordinates, pnmax, normals, geometric_link?, pnindex,
+        //  triangles | strips, fans)
+        let coordinates = ref_id(params.get(1))?;
+        let pnindex = face_point_index(params.get(5))?;
+        let mut triangles = Vec::new();
+        let mut push_triangle = |corners: [usize; 3]| {
+            let mut resolved = [0u32; 3];
+            for (slot, corner) in corners.iter().enumerate() {
+                let Some(point) = resolve_tessellated_corner(&pnindex, *corner) else {
+                    return;
+                };
+                let Ok(index) = u32::try_from(point) else {
+                    return;
+                };
+                resolved[slot] = index;
+            }
+            if resolved[0] == resolved[1]
+                || resolved[1] == resolved[2]
+                || resolved[0] == resolved[2]
+            {
+                return;
+            }
+            triangles.push(resolved);
+        };
+        if complex {
+            let strips = tessellated_rows(params.get(6))?;
+            for strip in strips {
+                for k in 2..strip.len() {
+                    if k % 2 == 0 {
+                        push_triangle([strip[k - 2], strip[k - 1], strip[k]]);
+                    } else {
+                        push_triangle([strip[k - 1], strip[k - 2], strip[k]]);
+                    }
+                }
+            }
+            let fans = tessellated_rows(params.get(7))?;
+            for fan in fans {
+                for k in 2..fan.len() {
+                    push_triangle([fan[0], fan[k - 1], fan[k]]);
+                }
+            }
+        } else {
+            let rows = tessellated_rows(params.get(6))?;
+            for row in rows {
+                if let [a, b, c] = row[..] {
+                    push_triangle([a, b, c]);
+                }
+            }
+        }
+        self.file.tessellated_faces.push(TessellatedFaceRecord {
+            id,
+            coordinates,
+            triangles,
         });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -2683,6 +2841,65 @@ pub(crate) fn num(p: &Param) -> Result<f64, ParamAccess> {
 /// Positional numeric argument.
 pub(crate) fn arg_num(params: &[Param], index: usize) -> Result<f64, ParamAccess> {
     num(params.get(index).ok_or(ParamAccess)?)
+}
+
+/// Parses the optional `pnindex` list of a tessellated face into zero-based
+/// `COORDINATES_LIST` point indices; empty when the attribute is unset.
+fn face_point_index(p: Option<&Param>) -> Result<Vec<usize>, Skip> {
+    match p {
+        None | Some(Param::Unset) | Some(Param::Derived) => Ok(Vec::new()),
+        Some(Param::List(items)) => items
+            .iter()
+            .map(|item| {
+                let value = num(item).map_err(|_| Skip::Bad("tessellated point index"))?;
+                if !value.is_finite() || value < 1.0 || value.fract().abs() > 1e-9 {
+                    return Err(Skip::Bad("tessellated point index"));
+                }
+                usize::try_from(value as u64)
+                    .map_err(|_| Skip::Bad("tessellated point index"))
+                    .map(|v| v - 1)
+            })
+            .collect(),
+        Some(_) => Err(Skip::Bad("tessellated point index")),
+    }
+}
+
+/// Parses a list of integer index rows (triangles, strips or fans) from a
+/// tessellated face attribute.
+fn tessellated_rows(p: Option<&Param>) -> Result<Vec<Vec<usize>>, Skip> {
+    let rows = match p {
+        Some(Param::List(items)) => items,
+        _ => return Ok(Vec::new()),
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let row = list(Some(row)).map_err(|_| Skip::Bad("tessellated index row"))?;
+        let mut values = Vec::with_capacity(row.len());
+        for item in row {
+            let value = num(item).map_err(|_| Skip::Bad("tessellated corner index"))?;
+            if !value.is_finite() || value < 1.0 || value.fract().abs() > 1e-9 {
+                return Err(Skip::Bad("tessellated corner index"));
+            }
+            values.push(
+                usize::try_from(value as u64).map_err(|_| Skip::Bad("tessellated corner index"))?,
+            );
+        }
+        out.push(values);
+    }
+    Ok(out)
+}
+
+/// Maps a one-based triangle corner index through the face's `pnindex`
+/// (when present) to a zero-based coordinate-list point index.
+fn resolve_tessellated_corner(pnindex: &[usize], corner: usize) -> Option<usize> {
+    if pnindex.is_empty() {
+        corner.checked_sub(1)
+    } else {
+        corner
+            .checked_sub(1)
+            .and_then(|index| pnindex.get(index))
+            .copied()
+    }
 }
 
 pub(crate) fn ref_id(p: Option<&Param>) -> Result<u64, ParamAccess> {
@@ -4665,6 +4882,49 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         assert!(matches!(basis.as_ref(), MappedCurve::Line(_, m) if (*m - 2.0).abs() < 1e-12));
         assert!((*u1 - 2.0).abs() < 1e-12 && (*u2 - 6.0).abs() < 1e-12 && *sense);
+    }
+
+    #[test]
+    fn tessellated_records_flatten_triangles_strips_and_fans() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));\n\
+#2=TRIANGULATED_FACE('',#1,4,(),$,(),((1,3,2),(1,2,4)));\n\
+#3=COMPLEX_TRIANGULATED_FACE('',#1,4,(),$,(),((1,2,3,4)),((1,2,3)));\n\
+#4=COMPLEX_TRIANGULATED_FACE('',#1,4,(),$,(4,3,2,1),((4,1,2,3)),());\n\
+#5=TESSELLATED_SOLID('',(#2,#3),$);\n\
+#6=TESSELLATED_SHELL('',(#2),$);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(file.coordinates_lists.len(), 1);
+        assert_eq!(file.coordinates_lists[0].points.len(), 4);
+        assert!((file.coordinates_lists[0].points[1] - Point3::new(1.0, 0.0, 0.0)).norm() <= 1e-12);
+        let face = |id: u64| {
+            file.tessellated_faces
+                .iter()
+                .find(|f| f.id == id)
+                .unwrap()
+                .triangles
+                .clone()
+        };
+        assert_eq!(face(2), vec![[0, 2, 1], [0, 1, 3]]);
+        assert_eq!(face(3), vec![[0, 1, 2], [2, 1, 3], [0, 1, 2]]);
+        assert_eq!(face(4), vec![[0, 3, 2], [2, 3, 1]]);
+        assert_eq!(
+            file.tessellated_shapes,
+            vec![
+                crate::geom::TessellatedShapeRecord {
+                    id: 5,
+                    items: vec![2, 3],
+                    solid: true,
+                },
+                crate::geom::TessellatedShapeRecord {
+                    id: 6,
+                    items: vec![2],
+                    solid: false,
+                },
+            ]
+        );
     }
 
     #[test]

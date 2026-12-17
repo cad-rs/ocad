@@ -1079,7 +1079,12 @@ fn write_roundtrip_part(
             return row;
         }
     };
-    if file.solids.is_empty() && file.shell_models.is_empty() && file.geometric_sets.is_empty() {
+    if file.solids.is_empty()
+        && file.shell_models.is_empty()
+        && file.geometric_sets.is_empty()
+        && file.tessellated_shapes.is_empty()
+        && file.tessellated_faces.is_empty()
+    {
         row.no_brep = true;
         return row;
     }
