@@ -744,3 +744,27 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
 - 剩余: 仅 `c5_cyl_quilt_seam` DEFERRED (solidcore `bspline_coincide`
   代数分类认证); 不追清单维持 (镜像 2 案, bug29994, 4 个 command skip,
   跨网格 data-blocked 案)。
+
+### 2026-12-17 W-1.2h (I51: c5 同柱面窗口退化共享边界)
+
+- 命令: `cargo xtask ssi-corpus run --jobs 4 --timeout 120`; `score --tol
+  1e-6 --jobs 8 --report temp/corpus/ssi/reports/i51_final.json`。
+- 结果: run **119 案: 119 ok / 0 deferred / 0 error / 0 crash**; 评分
+  **PASS=119** (i50: PASS=118 / DEFERRED=1); 唯一剩余 `c5_cyl_quilt_seam`
+  翻绿, SSI 语料全绿。
+- 修复 (`crates/ocad-geomalgo/src/surface_surface.rs`
+  `coincident_region_boundary` Cylinder×Cylinder 同轴同半径臂):
+  - 两片窗口退化为零面积接触时, 原 `ahi <= alo || vhi <= vlo` 返回
+    None, 让结果保持 `Same`, runner 计 DEFERRED。现按 1e-9 相对窗容差
+    分别判定角度/高度交叠: 角度零宽 + 高度有交 → 输出共享角度边界
+    直线 (角取两端中点, 高为交叠区间); 高度零宽 + 角度有交 → 输出
+    共享高度轮缘圆弧 (满周期为整圆, 否则 `cylinder_rim_arc`); 两者
+    均零宽 → None; 正面积交叠仍走原矩形环; 真不相交窗口仍留 `Same`
+    (不改布尔层无窗语义)。
+  - 单测 +1: `coaxial_cylinder_windows_touching_along_a_border_give_the_shared_curve`
+    (角度边界共享直线 + 满周期高度边界整圆), ocad-geomalgo 93→94。
+- 回归: intss **91/29/91** (失败集与 I50 逐案 diff 为空), geometry
+  **232/0/0**, bool **12/12**, pins 5 目标全通过, ocad-geomalgo **94**;
+  `cargo xtask ci` 全绿; clippy / rustfmt 改动文件通过。
+- 剩余: 无 SSI 语料失败; 不追清单维持 (镜像 2 案, bug29994 样条过冲,
+  4 个 command skip, 跨网格 data-blocked 案)。

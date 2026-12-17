@@ -480,11 +480,44 @@ fn coincident_region_boundary(
             let zb = c2.origin().coords.dot(&s);
             let (wlo, whi) = ((za + av1).max(zb + bv1), (za + av2).min(zb + bv2));
             let (vlo, vhi) = (wlo - za, whi - za);
-            if ahi <= alo || vhi <= vlo {
+            let eps_a = 1.0e-9 * (1.0 + alo.abs().max(ahi.abs()));
+            let eps_v = 1.0e-9 * (1.0 + vlo.abs().max(vhi.abs()));
+            if ahi < alo - eps_a || vhi < vlo - eps_v {
                 return None;
             }
+            let angle_span = ahi - alo;
+            let height_span = vhi - vlo;
+            let angle_point = angle_span <= eps_a;
+            let height_point = height_span <= eps_v;
+            if angle_point && height_point {
+                return None;
+            }
+            if angle_point {
+                // The patches share only an angular border ruling.
+                let ang = 0.5 * (alo + ahi);
+                let p0 = c1.point(ang, vlo);
+                let p1 = c1.point(ang, vhi);
+                let dir = p1 - p0;
+                if dir.norm() <= 1.0e-12 {
+                    return None;
+                }
+                let line = Line3::try_new(p0, dir.normalize()).ok()?;
+                return Some(vec![SectionCurve::Line(line)]);
+            }
+            if height_point {
+                // The patches share only a height rim arc.
+                let vv = 0.5 * (vlo + vhi);
+                if angle_span >= std::f64::consts::TAU - 1.0e-9 {
+                    let center = c1.origin() + c1.axis() * vv;
+                    let circle =
+                        ocad_geom::Circle3::try_new(center, c1.x_dir(), c1.y_dir(), c1.radius())
+                            .ok()?;
+                    return Some(vec![SectionCurve::Circle(circle)]);
+                }
+                return Some(cylinder_rim_arc(c1, vv, alo, ahi));
+            }
             let mut curves = Vec::new();
-            let full_turn = ahi - alo >= std::f64::consts::TAU - 1.0e-9;
+            let full_turn = angle_span >= std::f64::consts::TAU - 1.0e-9;
             if !full_turn {
                 // The angular window bounds: the two seam rails.
                 for &(ang, v0, v1) in &[(alo, vlo, vhi), (ahi, vlo, vhi)] {
@@ -3485,6 +3518,53 @@ mod tests {
             .collect();
         assert!(rims.iter().any(|z| (*z + 1.0).abs() < 1e-9));
         assert!(rims.iter().any(|z| (*z - 1.0).abs() < 1e-9));
+    }
+
+    #[test]
+    fn coaxial_cylinder_windows_touching_along_a_border_give_the_shared_curve() {
+        let t = Tolerances::spike();
+        let a = AnalyticSurface::Cylinder(
+            Cylinder::try_new(point![0.0, 0.0, 0.0], Z, X, Y, 1.0).unwrap(),
+        );
+        let b = AnalyticSurface::Cylinder(
+            Cylinder::try_new(point![0.0, 0.0, 0.0], Z, X, Y, 1.0).unwrap(),
+        );
+        let half = std::f64::consts::FRAC_PI_2;
+        let r = intersect_analytic_in(
+            &a,
+            &b,
+            &t,
+            Some((0.0, half, 0.0, 2.0)),
+            Some((half, 2.0 * half, 0.0, 2.0)),
+        )
+        .unwrap();
+        let SurfacePairResult::Regions(curves) = r else {
+            panic!("expected the shared border ruling, got {r:?}");
+        };
+        assert_eq!(curves.len(), 1);
+        let SectionCurve::Line(line) = &curves[0] else {
+            panic!("expected one line");
+        };
+        assert!((line.point(0.0) - point![0.0, 1.0, 0.0]).norm() < 1e-9);
+        assert!((line.point(2.0) - point![0.0, 1.0, 2.0]).norm() < 1e-9);
+
+        let full = std::f64::consts::TAU;
+        let r = intersect_analytic_in(
+            &a,
+            &b,
+            &t,
+            Some((0.0, full, 0.0, 1.0)),
+            Some((0.0, full, 1.0, 2.0)),
+        )
+        .unwrap();
+        let SurfacePairResult::Regions(curves) = r else {
+            panic!("expected the shared rim circle, got {r:?}");
+        };
+        assert_eq!(curves.len(), 1);
+        let SectionCurve::Circle(circle) = &curves[0] else {
+            panic!("expected one circle");
+        };
+        assert!((circle.center() - point![0.0, 0.0, 1.0]).norm() < 1e-9);
     }
 
     #[test]

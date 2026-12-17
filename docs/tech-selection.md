@@ -6287,3 +6287,55 @@ ssi-corpus (119 案精确真值 + 自带评分器; 工具链 `cargo xtask ssi-co
   参考接缝分段计数); runner 的分支精确覆盖/拼接在 runner 层完成, 不
   改库输出契约; c5_cyl_quilt_seam 仍需 solidcore
   `patches/bspline_coincide.rs` 代数 net 分类, 本片仍 DEFERRED.
+
+## 84. intss 续片 I51: 同柱面退化窗口的共享边界 (2026-12-17, intss 延续片 I51)
+
+### 84.1 参考 (规则 6, 只读)
+
+- solidcore `solidcore-ssi` `patches/coincide.rs` 的解析面重合区域边界
+  与 `patches/intersect.rs` 的边界重合形态 (0.61 (二)、§82、§83 已录):
+  一片窗边落在另一片上时以参数域判定并输出落在交叠边界的部分。
+- 本片案例 c5_cyl_quilt_seam 为同轴同半径两片圆柱解析面, 参数域窗口
+  角度 [0,90°] 与 [90,180°] 仅在 90° 边界相接 (零面积交叠), 共享边即
+  矩形窗口闭包的交边; c5n 的 NURBS 对照已由 I50
+  `coincident_boundary_polylines` 输出同一共享边线。解析臂的零宽退化
+  边界由既有窗口交叠构造取退化极限得到, 无新增独立算法.
+
+### 84.2 落地
+
+- `crates/ocad-geomalgo/src/surface_surface.rs`
+  `coincident_region_boundary` 的 (Cylinder, Cylinder) 同轴同半径臂:
+  - 角度/高度交叠分别以 `eps_a = 1e-9*(1+|alo|∨|ahi|)` 与
+    `eps_v = 1e-9*(1+|vlo|∨|vhi|)` 判定零宽;
+    仍不相交 (`ahi < alo-eps_a` 或 `vhi < vlo-eps_v`) 返回 None,
+    保持 `Same`。
+  - 角度零宽而高度有交: 取角中点, 输出交叠高度区间的共享边界直线
+    (`Line3`, 原点 `c1.point(ang, vlo)` 方向沿柱轴)。
+  - 高度零宽而角度有交: 取高度中点, 满周期输出 `Circle3`, 否则
+    `cylinder_rim_arc` 的有理二次圆弧。
+  - 两者均零宽返回 None; 正面积交叠保持原有两侧缝轨 + 上下轮缘环。
+- 单元测试新增
+  `coaxial_cylinder_windows_touching_along_a_border_give_the_shared_curve`:
+  90° 共享边界直线端点 (0,1,0)-(0,1,2), 以及满周期角度、高度相接时
+  的共享整圆圆心 (0,0,1)。
+
+### 84.3 验证
+
+- **SSI 语料**: run **119 ok / 0 deferred / 0 error / 0 crash**; score
+  **PASS=119** (i50: 118 PASS + 1 DEFERRED `c5_cyl_quilt_seam`);
+  该案输出 1 条自由端曲线, `max_dist_3d=0`, 拓扑与 truth 一致。
+- 回归零变化: intss **91/29/91** (失败集与 I50 逐案 diff 为空),
+  geometry **232/0/0**, bool **12/12**, pins 5 目标全通过,
+  ocad-geomalgo **94** (新增 1 测试); `cargo xtask ci` 全绿; clippy
+  geomalgo/xtask 与改动文件 rustfmt --edition 2024 通过; 语料门/pin
+  噪声带未放宽, 测量层零改动。
+- 累计 (0.61 调研后六片): **PASS 69 → 119** (语料全量通过), CRASH 1 → 0.
+
+### 84.4 参考差异 (记录)
+
+- 零宽窗口接触通过 `Regions` 输出共享边曲线 (参数域边界退化);
+  solidcore 的解析边界路径主要面向正面积窗交, 本片将交叠矩形裁剪取
+  零宽极限显式化。窗口容差取相对 1e-9 (与本仓其他参数域比较一致),
+  真不相交窗口仍保留裸 `Same` 以维持无窗布尔层契约 (boolean.rs 走
+  `intersect_analytic` 不受影响); NURBS 对照 c5n 继续走参数×参数
+  tier 的 `coincident_boundary_polylines`。
