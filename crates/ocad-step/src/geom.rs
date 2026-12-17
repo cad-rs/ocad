@@ -695,6 +695,121 @@ pub struct TessellatedShapeRecord {
     pub solid: bool,
 }
 
+/// Circular CSG primitive kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CsgPrimitiveKind {
+    /// `RIGHT_CIRCULAR_CYLINDER`.
+    RightCircularCylinder,
+    /// `RIGHT_CIRCULAR_CONE`.
+    RightCircularCone,
+}
+
+/// Structure record for `RIGHT_CIRCULAR_CYLINDER` / `RIGHT_CIRCULAR_CONE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CsgPrimitiveRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Representation item name.
+    pub name: Option<String>,
+    /// Primitive kind.
+    pub kind: CsgPrimitiveKind,
+    /// Referenced `AXIS1_PLACEMENT`.
+    pub position: u64,
+    /// Height in millimetres.
+    pub height_mm: f64,
+    /// Radius in millimetres.
+    pub radius_mm: f64,
+    /// Semi-angle in radians for a cone.
+    pub semi_angle_rad: Option<f64>,
+}
+
+/// Boolean operator of a CSG boolean result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BooleanOperator {
+    /// Union.
+    Union,
+    /// Intersection.
+    Intersection,
+    /// Difference.
+    Difference,
+}
+
+/// Structure record for `BOOLEAN_RESULT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BooleanResultRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Result name.
+    pub name: Option<String>,
+    /// Boolean operator.
+    pub operator: BooleanOperator,
+    /// First operand entity id.
+    pub first_operand: u64,
+    /// Second operand entity id.
+    pub second_operand: u64,
+}
+
+/// Structure record for `CIRCULAR_CLOSED_PROFILE`, a shape-aspect subtype.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CircularClosedProfileRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Aspect name.
+    pub name: Option<String>,
+    /// Aspect description.
+    pub description: Option<String>,
+    /// Owning product-definition shape.
+    pub of_shape: u64,
+    /// Product-definitional flag.
+    pub product_definitional: bool,
+}
+
+/// Structure record for `CONNECTED_EDGE_SET`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedEdgeSetRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Set name.
+    pub name: Option<String>,
+    /// Referenced topological edge ids.
+    pub edges: Vec<u64>,
+}
+
+/// Structure record for `EDGE_BASED_WIREFRAME_MODEL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeBasedWireframeModelRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Model name.
+    pub name: Option<String>,
+    /// Referenced connected-edge-set ids.
+    pub boundaries: Vec<u64>,
+}
+
+/// Kind of wireframe representation record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireframeRepresentationKind {
+    /// `GEOMETRICALLY_BOUNDED_2D_WIREFRAME_REPRESENTATION`.
+    TwoD,
+    /// `EDGE_BASED_WIREFRAME_SHAPE_REPRESENTATION`.
+    EdgeBased,
+}
+
+/// Structure record for wireframe shape representations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireframeRepresentationRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Representation name.
+    pub name: Option<String>,
+    /// Representation subtype.
+    pub kind: WireframeRepresentationKind,
+    /// Item references in representation order.
+    pub items: Vec<u64>,
+    /// Representation context reference.
+    pub context: Option<u64>,
+}
+
 /// Everything mapped from one file: geometry values, topology structure
 /// records, keyword counts, and unmappable-entity counts.
 #[derive(Debug, Default, Clone)]
@@ -745,6 +860,18 @@ pub struct MappedFile {
     pub tessellated_faces: Vec<TessellatedFaceRecord>,
     /// `TESSELLATED_SOLID` / `TESSELLATED_SHELL` records.
     pub tessellated_shapes: Vec<TessellatedShapeRecord>,
+    /// `RIGHT_CIRCULAR_CYLINDER` / `RIGHT_CIRCULAR_CONE` records.
+    pub csg_primitives: Vec<CsgPrimitiveRecord>,
+    /// `BOOLEAN_RESULT` records.
+    pub boolean_results: Vec<BooleanResultRecord>,
+    /// `CIRCULAR_CLOSED_PROFILE` records.
+    pub circular_closed_profiles: Vec<CircularClosedProfileRecord>,
+    /// `CONNECTED_EDGE_SET` records.
+    pub connected_edge_sets: Vec<ConnectedEdgeSetRecord>,
+    /// `EDGE_BASED_WIREFRAME_MODEL` records.
+    pub edge_based_wireframe_models: Vec<EdgeBasedWireframeModelRecord>,
+    /// Wireframe representation records.
+    pub wireframe_representations: Vec<WireframeRepresentationRecord>,
     /// Length and plane-angle factors the geometry values were converted
     /// with (target units: millimetres and radians).
     pub units: FileUnits,
@@ -1071,6 +1198,28 @@ impl GeometryMapper {
             self.record_tessellated_shape(id, &params, false)
         } else if (has("triangulated_face") || has("complex_triangulated_face")) && simple {
             self.record_tessellated_face(id, &params, has("complex_triangulated_face"))
+        } else if has("right_circular_cylinder") && simple {
+            self.record_csg_primitive(id, &params, CsgPrimitiveKind::RightCircularCylinder)
+        } else if has("right_circular_cone") && simple {
+            self.record_csg_primitive(id, &params, CsgPrimitiveKind::RightCircularCone)
+        } else if has("boolean_result") && simple {
+            self.record_boolean_result(id, &params)
+        } else if has("circular_closed_profile") && simple {
+            self.record_circular_closed_profile(id, &params)
+        } else if has("connected_edge_set") && simple {
+            self.record_connected_edge_set(id, &params)
+        } else if has("edge_based_wireframe_model") && simple {
+            self.record_edge_based_wireframe_model(id, &params)
+        } else if simple
+            && (has("geometrically_bounded_2d_wireframe_representation")
+                || has("edge_based_wireframe_shape_representation"))
+        {
+            let kind = if has("geometrically_bounded_2d_wireframe_representation") {
+                WireframeRepresentationKind::TwoD
+            } else {
+                WireframeRepresentationKind::EdgeBased
+            };
+            self.record_wireframe_representation(id, &params, kind)
         } else if is_unsupported_geometry(&groups) {
             Err(Skip::UnsupportedGeometry)
         } else if has("advanced_face") || has("face_surface") {
@@ -1302,6 +1451,124 @@ impl GeometryMapper {
             coordinates,
             triangles,
         });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_csg_primitive(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        kind: CsgPrimitiveKind,
+    ) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let height = arg_num(params, 2)? * self.units.length_to_mm;
+        let radius = arg_num(params, 3)? * self.units.length_to_mm;
+        let semi_angle = if kind == CsgPrimitiveKind::RightCircularCone {
+            let angle = arg_num(params, 4)? * self.units.angle_to_rad;
+            if !angle.is_finite() {
+                return Err(Skip::Bad("csg primitive values are not finite"));
+            }
+            Some(angle)
+        } else {
+            None
+        };
+        if !height.is_finite() || !radius.is_finite() {
+            return Err(Skip::Bad("csg primitive values are not finite"));
+        }
+        self.file.csg_primitives.push(CsgPrimitiveRecord {
+            id,
+            name: text_at(params, 0),
+            kind,
+            position,
+            height_mm: height,
+            radius_mm: radius,
+            semi_angle_rad: semi_angle,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_boolean_result(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let operator = match params.get(1) {
+            Some(Param::Enumeration(token)) => match token.to_ascii_uppercase().as_str() {
+                "UNION" => BooleanOperator::Union,
+                "INTERSECTION" => BooleanOperator::Intersection,
+                "DIFFERENCE" => BooleanOperator::Difference,
+                _ => return Err(Skip::Bad("boolean operator is not recognized")),
+            },
+            _ => return Err(Skip::Bad("boolean operator is not an enumeration")),
+        };
+        let first = operand_ref(params.get(2))?;
+        let second = operand_ref(params.get(3))?;
+        self.file.boolean_results.push(BooleanResultRecord {
+            id,
+            name: text_at(params, 0),
+            operator,
+            first_operand: first,
+            second_operand: second,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_circular_closed_profile(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let of_shape = ref_id(params.get(2))?;
+        let product_definitional = boolean(params.get(3))?;
+        self.file
+            .circular_closed_profiles
+            .push(CircularClosedProfileRecord {
+                id,
+                name: text_at(params, 0),
+                description: text_at(params, 1),
+                of_shape,
+                product_definitional,
+            });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_connected_edge_set(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let edges = reference_list(params.get(1))?;
+        self.file.connected_edge_sets.push(ConnectedEdgeSetRecord {
+            id,
+            name: text_at(params, 0),
+            edges,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_edge_based_wireframe_model(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let boundaries = reference_list(params.get(1))?;
+        self.file
+            .edge_based_wireframe_models
+            .push(EdgeBasedWireframeModelRecord {
+                id,
+                name: text_at(params, 0),
+                boundaries,
+            });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_wireframe_representation(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        kind: WireframeRepresentationKind,
+    ) -> Result<(), Skip> {
+        let items = reference_list(params.get(1))?;
+        let context = opt_ref(params.get(2))?;
+        self.file
+            .wireframe_representations
+            .push(WireframeRepresentationRecord {
+                id,
+                name: text_at(params, 0),
+                kind,
+                items,
+                context,
+            });
         self.built.insert(id, Built::Other);
         Ok(())
     }
@@ -2836,6 +3103,43 @@ fn strip_name_slots(params: &[Param]) -> &[Param] {
         s = &s[..s.len() - 1];
     }
     s
+}
+
+fn text_at(params: &[Param], index: usize) -> Option<String> {
+    match params.get(index) {
+        Some(Param::Str(value)) if !value.trim().is_empty() => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn operand_ref(param: Option<&Param>) -> Result<u64, Skip> {
+    match param.ok_or(ParamAccess)? {
+        Param::Reference(id) => Ok(*id),
+        Param::Typed(_, inner) => operand_ref(Some(inner)),
+        _ => Err(ParamAccess.into()),
+    }
+}
+
+fn collect_references(param: &Param, out: &mut Vec<u64>) {
+    match param {
+        Param::Reference(id) => out.push(*id),
+        Param::List(items) => {
+            for item in items {
+                collect_references(item, out);
+            }
+        }
+        Param::Typed(_, inner) => collect_references(inner, out),
+        _ => {}
+    }
+}
+
+fn reference_list(param: Option<&Param>) -> Result<Vec<u64>, ParamAccess> {
+    let items = list(param)?;
+    let mut out = Vec::new();
+    for item in items {
+        collect_references(item, &mut out);
+    }
+    Ok(out)
 }
 
 pub(crate) fn list(p: Option<&Param>) -> Result<&[Param], ParamAccess> {
@@ -5095,5 +5399,101 @@ REPRESENTATION_ITEM(''));",
         // evaluation takes the right limit there).
         let mid = uniform.point(3.5).unwrap();
         assert!(mid.y > 0.7, "weights should lift the middle: {mid:?}");
+    }
+
+    #[test]
+    fn csg_boolean_wireframe_and_profile_records_extract() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#4=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#5=DIRECTION('',(0.,0.,1.));\n\
+#6=AXIS1_PLACEMENT('',#4,#5);\n\
+#7=RIGHT_CIRCULAR_CYLINDER('cyl',#6,2.,1.);\n\
+#8=RIGHT_CIRCULAR_CONE('cone',#6,1.,0.5,0.7853981633974483);\n\
+#9=BOOLEAN_RESULT('join',.UNION.,#7,#8);\n\
+#10=BOOLEAN_RESULT('cut',.DIFFERENCE.,#7,#9);\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#22=VERTEX_POINT('',#20);\n\
+#23=VERTEX_POINT('',#21);\n\
+#24=DIRECTION('',(1.,0.,0.));\n\
+#25=VECTOR('',#24,1.);\n\
+#26=LINE('',#20,#25);\n\
+#27=EDGE_CURVE('',#22,#23,#26,.T.);\n\
+#28=CONNECTED_EDGE_SET('loop',(#27));\n\
+#29=EDGE_BASED_WIREFRAME_MODEL('wire',(#28));\n\
+#30=EDGE_BASED_WIREFRAME_SHAPE_REPRESENTATION('wire rep',(#29),#3);\n\
+#31=CARTESIAN_POINT('',(0.,0.));\n\
+#32=DIRECTION('',(1.,0.));\n\
+#33=AXIS2_PLACEMENT_2D('',#31,#32);\n\
+#34=GEOMETRICALLY_BOUNDED_2D_WIREFRAME_REPRESENTATION('2D',(#33),#3);\n\
+#35=CIRCULAR_CLOSED_PROFILE('circular profile',' ',#4,.F.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+
+        assert_eq!(file.csg_primitives.len(), 2);
+        let cylinder = &file.csg_primitives[0];
+        assert_eq!(cylinder.id, 7);
+        assert_eq!(cylinder.name.as_deref(), Some("cyl"));
+        assert_eq!(cylinder.kind, CsgPrimitiveKind::RightCircularCylinder);
+        assert_eq!(cylinder.position, 6);
+        assert!((cylinder.height_mm - 2.0).abs() < 1e-12);
+        assert!((cylinder.radius_mm - 1.0).abs() < 1e-12);
+        assert!(cylinder.semi_angle_rad.is_none());
+        let cone = &file.csg_primitives[1];
+        assert_eq!(cone.id, 8);
+        assert_eq!(cone.kind, CsgPrimitiveKind::RightCircularCone);
+        assert!((cone.height_mm - 1.0).abs() < 1e-12);
+        assert!((cone.radius_mm - 0.5).abs() < 1e-12);
+        assert!((cone.semi_angle_rad.unwrap() - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+
+        assert_eq!(file.boolean_results.len(), 2);
+        let join = &file.boolean_results[0];
+        assert_eq!(join.id, 9);
+        assert_eq!(join.name.as_deref(), Some("join"));
+        assert_eq!(join.operator, BooleanOperator::Union);
+        assert_eq!(join.first_operand, 7);
+        assert_eq!(join.second_operand, 8);
+        let cut = &file.boolean_results[1];
+        assert_eq!(cut.operator, BooleanOperator::Difference);
+        assert_eq!(cut.first_operand, 7);
+        assert_eq!(cut.second_operand, 9);
+
+        assert_eq!(file.connected_edge_sets.len(), 1);
+        assert_eq!(file.connected_edge_sets[0].id, 28);
+        assert_eq!(file.connected_edge_sets[0].name.as_deref(), Some("loop"));
+        assert_eq!(file.connected_edge_sets[0].edges, vec![27]);
+
+        assert_eq!(file.edge_based_wireframe_models.len(), 1);
+        assert_eq!(file.edge_based_wireframe_models[0].id, 29);
+        assert_eq!(
+            file.edge_based_wireframe_models[0].name.as_deref(),
+            Some("wire")
+        );
+        assert_eq!(file.edge_based_wireframe_models[0].boundaries, vec![28]);
+
+        assert_eq!(file.wireframe_representations.len(), 2);
+        let edge_rep = &file.wireframe_representations[0];
+        assert_eq!(edge_rep.id, 30);
+        assert_eq!(edge_rep.kind, WireframeRepresentationKind::EdgeBased);
+        assert_eq!(edge_rep.name.as_deref(), Some("wire rep"));
+        assert_eq!(edge_rep.items, vec![29]);
+        assert_eq!(edge_rep.context, Some(3));
+        let two_d = &file.wireframe_representations[1];
+        assert_eq!(two_d.id, 34);
+        assert_eq!(two_d.kind, WireframeRepresentationKind::TwoD);
+        assert_eq!(two_d.name.as_deref(), Some("2D"));
+        assert_eq!(two_d.items, vec![33]);
+        assert_eq!(two_d.context, Some(3));
+
+        assert_eq!(file.circular_closed_profiles.len(), 1);
+        let profile = &file.circular_closed_profiles[0];
+        assert_eq!(profile.id, 35);
+        assert_eq!(profile.name.as_deref(), Some("circular profile"));
+        assert!(profile.description.is_none());
+        assert_eq!(profile.of_shape, 4);
+        assert!(!profile.product_definitional);
     }
 }

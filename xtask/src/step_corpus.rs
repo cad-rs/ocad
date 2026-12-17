@@ -62,6 +62,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "pmi" => cmd_pmi(&args[1..]),
         "annotation" => cmd_annotation(&args[1..]),
         "mapping" => cmd_mapping(&args[1..]),
+        "geometry" => cmd_geometry(&args[1..]),
         "write-roundtrip" => cmd_write_roundtrip(&args[1..]),
         "mesh" => crate::step_mesh::run(&args[1..]),
         "coverage" => crate::step_coverage::run(&args[1..]),
@@ -70,7 +71,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask step-corpus <fetch|report|diff|import|pmi|annotation|write-roundtrip|mesh> [...]\
+    "usage: cargo xtask step-corpus <fetch|report|diff|import|pmi|annotation|geometry|write-roundtrip|mesh> [...]\
      \n  fetch  [--dir DIR] [--rev REV] [--nist]\
      \n  report [--dir DIR] [--out DIR]\
      \n  diff   --old DIR --new DIR [--out FILE]\
@@ -1034,6 +1035,91 @@ struct PmiRow {
     item_usages: usize,
     characterized_items: usize,
     error: Option<String>,
+}
+
+/// Summarizes CSG, wireframe and profile records extracted from each corpus
+/// file.
+fn cmd_geometry(args: &[String]) -> Result<(), String> {
+    let mut dir = default_dir();
+    let mut out: Option<PathBuf> = None;
+    let mut filter: Option<String> = None;
+    let mut with_nist = false;
+    let mut with_occt = false;
+    let mut occt_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
+            "--nist" => with_nist = true,
+            "--occt" => with_occt = true,
+            "--occt-dir" => occt_dir = Some(PathBuf::from(take_value(args, &mut i, "--occt-dir")?)),
+            other => return Err(format!("unknown geometry argument {other}")),
+        }
+        i += 1;
+    }
+    let source = corpus_source(with_nist, with_occt, occt_dir)?;
+    let out_path = out.unwrap_or_else(|| {
+        dir.join("report").join(match &source {
+            CorpusSource::Nist => "geometry_nist.tsv",
+            CorpusSource::Occt(_) => "geometry_occt.tsv",
+            CorpusSource::Repo => "geometry.tsv",
+        })
+    });
+    let candidates: Vec<(String, String, PathBuf)> = corpus_parts(&dir, &source)?
+        .into_iter()
+        .map(|part| (part.rel, part.kind, part.path))
+        .collect();
+    let mut text = String::from(
+        "part\tkind\tcsg_primitives\tboolean_results\tcircular_closed_profiles\tconnected_edge_sets\tedge_based_wireframe_models\twireframe_representations\terrors\n",
+    );
+    let mut totals = [0usize; 6];
+    let mut errors = 0usize;
+    let mut parts = 0usize;
+    for (part, kind, path) in &candidates {
+        if let Some(filter) = &filter {
+            if !part.contains(filter.as_str()) {
+                continue;
+            }
+        }
+        parts += 1;
+        let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        match parse_step(&bytes) {
+            Ok(file) => {
+                let values = [
+                    file.csg_primitives.len(),
+                    file.boolean_results.len(),
+                    file.circular_closed_profiles.len(),
+                    file.connected_edge_sets.len(),
+                    file.edge_based_wireframe_models.len(),
+                    file.wireframe_representations.len(),
+                ];
+                for (total, value) in totals.iter_mut().zip(values) {
+                    *total += value;
+                }
+                let _ = write!(text, "{part}\t{kind}");
+                for value in values {
+                    let _ = write!(text, "\t{value}");
+                }
+                text.push_str("\t\n");
+            }
+            Err(error) => {
+                errors += 1;
+                let error = error.replace(['\t', '\n', '\r'], " ");
+                let _ = writeln!(text, "{part}\t{kind}\t0\t0\t0\t0\t0\t0\t{error}");
+            }
+        }
+    }
+    fs::create_dir_all(out_path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|e| format!("cannot create report directory: {e}"))?;
+    fs::write(&out_path, text).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+    println!(
+        "step-corpus geometry: parts={} csg_primitives={} boolean_results={} circular_closed_profiles={} connected_edge_sets={} edge_based_wireframe_models={} wireframe_representations={} errors={}",
+        parts, totals[0], totals[1], totals[2], totals[3], totals[4], totals[5], errors
+    );
+    println!("wrote {}", out_path.display());
+    Ok(())
 }
 
 /// Summarizes annotation presentation records extracted from each corpus

@@ -60,6 +60,12 @@ const READ: &[&str] = &[
     "inner_boundary_curve",
     "geometric_set",
     "geometric_curve_set",
+    "right_circular_cylinder",
+    "right_circular_cone",
+    "boolean_result",
+    "circular_closed_profile",
+    "connected_edge_set",
+    "geometrically_bounded_2d_wireframe_representation",
     "coordinates_list",
     "triangulated_face",
     "complex_triangulated_face",
@@ -87,6 +93,7 @@ const READ: &[&str] = &[
     "oriented_closed_shell",
     "oriented_open_shell",
     "shell_based_surface_model",
+    "edge_based_wireframe_model",
     "shape_representation",
     // Structure: representations and their links.
     "representation",
@@ -273,14 +280,6 @@ const GAP: &[&str] = &[
     "oriented_face",
     "poly_loop",
     "faceted_brep",
-    // Constructive/wireframe geometry the mapper does not build yet.
-    "edge_based_wireframe_model",
-    "boolean_result",
-    "circular_closed_profile",
-    "right_circular_cone",
-    "right_circular_cylinder",
-    "connected_edge_set",
-    "geometrically_bounded_2d_wireframe_representation",
     // AP242 design-feature / history records.
     "constructive_geometry_representation",
     "constructive_geometry_representation_relationship",
@@ -1186,6 +1185,11 @@ mod tests {
             (Status::Read, "geometry")
         );
         assert_eq!(classify("composite_curve"), (Status::Read, "geometry"));
+        assert_eq!(classify("boolean_result"), (Status::Read, "geometry"));
+        assert_eq!(
+            classify("edge_based_wireframe_model"),
+            (Status::Read, "topology")
+        );
         assert_eq!(classify("mapped_item"), (Status::Read, "assembly"));
         assert_eq!(classify("swept_surface"), (Status::Gap, "geometry"));
         assert_eq!(classify("approval"), (Status::Ignore, "management"));

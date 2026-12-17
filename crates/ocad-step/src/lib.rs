@@ -40,11 +40,13 @@ pub use assembly_tree::assembly_product_tree;
 pub use brep::{BrepError, shell_body, shell_model_body, solid_body};
 pub use error::StepError;
 pub use geom::{
-    Axis1Frame, AxisFrame, AxisFrame2, BoundRecord, DefinitionalRepresentationRecord,
-    EdgeCurveRecord, FaceRecord, GeometryMapper, LoopRecord, MappedCurve, MappedDirection,
-    MappedFile, MappedModel, MappedPoint, MappedSurface, MappedVector, OrientedEdgeRecord,
-    OrientedShellRecord, PcurveRecord, ShellModelRecord, ShellRecord, SolidRecord,
-    SurfaceCurveRecord, VertexLoopRecord, VertexPointRecord,
+    Axis1Frame, AxisFrame, AxisFrame2, BooleanOperator, BooleanResultRecord, BoundRecord,
+    CircularClosedProfileRecord, ConnectedEdgeSetRecord, CsgPrimitiveKind, CsgPrimitiveRecord,
+    DefinitionalRepresentationRecord, EdgeBasedWireframeModelRecord, EdgeCurveRecord, FaceRecord,
+    GeometryMapper, LoopRecord, MappedCurve, MappedDirection, MappedFile, MappedModel, MappedPoint,
+    MappedSurface, MappedVector, OrientedEdgeRecord, OrientedShellRecord, PcurveRecord,
+    ShellModelRecord, ShellRecord, SolidRecord, SurfaceCurveRecord, VertexLoopRecord,
+    VertexPointRecord, WireframeRepresentationKind, WireframeRepresentationRecord,
 };
 pub use lexer::{Lexer, Token};
 pub use mapping::{
