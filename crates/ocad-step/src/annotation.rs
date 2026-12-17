@@ -11,6 +11,8 @@
 
 use std::collections::BTreeMap;
 
+use nalgebra::{Point3, Vector3};
+
 use crate::geom::MappedFile;
 use crate::parser::{Entity, Param};
 
@@ -267,6 +269,17 @@ pub struct ComplexTriangulatedSurfaceSetRecord {
     pub triangle_strips: Vec<Vec<u32>>,
     /// Triangle fans as one-based indices, kept as written.
     pub triangle_fans: Vec<Vec<u32>>,
+}
+
+/// Resolved presentation geometry of one tessellated annotation occurrence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationGeometry {
+    /// Owning annotation occurrence id.
+    pub occurrence_id: u64,
+    /// Polylines of tessellated curve sets, in world millimetres.
+    pub curves: Vec<Vec<Point3<f64>>>,
+    /// Triangles of complex triangulated surface sets, in world millimetres.
+    pub triangles: Vec<[Point3<f64>; 3]>,
 }
 
 /// The annotation symbol subtype.
@@ -533,6 +546,239 @@ impl MappedFile {
     /// Annotation and drawing presentation records for this file.
     pub fn annotations(&self) -> &AnnotationModel {
         &self.annotations
+    }
+
+    /// Resolves the presentation geometry of one tessellated annotation
+    /// occurrence into world-space millimetres. Repositioned geometric sets
+    /// apply their `AXIS2_PLACEMENT_3D` frame; curve chains become polylines
+    /// and complex surface strips/fans expand into triangles.
+    pub fn annotation_geometry(&self, occurrence_id: u64) -> Option<AnnotationGeometry> {
+        let occurrence = self
+            .annotations
+            .occurrences
+            .iter()
+            .find(|occurrence| occurrence.entity_id == occurrence_id)?;
+        let item = occurrence.item?;
+        let mut curves = Vec::new();
+        let mut triangles = Vec::new();
+        let resolved = if let Some(set) = self
+            .annotations
+            .tessellated_geometric_sets
+            .iter()
+            .find(|set| set.entity_id == item)
+        {
+            let transform = set
+                .location
+                .and_then(|location| self.model.frame(location))
+                .map(AnnotationTransform::from_frame)
+                .unwrap_or_else(AnnotationTransform::identity);
+            for &member in &set.items {
+                append_annotation_item(self, member, &transform, &mut curves, &mut triangles);
+            }
+            true
+        } else {
+            let transform = AnnotationTransform::identity();
+            let mut found = false;
+            if self
+                .annotations
+                .tessellated_curve_sets
+                .iter()
+                .any(|set| set.entity_id == item)
+            {
+                append_curve_set(self, item, &transform, &mut curves);
+                found = true;
+            }
+            if self
+                .annotations
+                .complex_triangulated_surface_sets
+                .iter()
+                .any(|set| set.entity_id == item)
+            {
+                append_surface_set(self, item, &transform, &mut triangles);
+                found = true;
+            }
+            found
+        };
+        resolved.then_some(AnnotationGeometry {
+            occurrence_id,
+            curves,
+            triangles,
+        })
+    }
+
+    /// Resolves every tessellated annotation occurrence in entity-id order.
+    pub fn tessellated_annotation_geometries(&self) -> Vec<AnnotationGeometry> {
+        self.annotations
+            .occurrences
+            .iter()
+            .filter_map(|occurrence| self.annotation_geometry(occurrence.entity_id))
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AnnotationTransform {
+    origin: Point3<f64>,
+    x: Vector3<f64>,
+    y: Vector3<f64>,
+    z: Vector3<f64>,
+}
+
+impl AnnotationTransform {
+    fn identity() -> Self {
+        Self {
+            origin: Point3::origin(),
+            x: Vector3::x(),
+            y: Vector3::y(),
+            z: Vector3::z(),
+        }
+    }
+
+    fn from_frame(frame: &crate::geom::AxisFrame) -> Self {
+        Self {
+            origin: frame.origin,
+            x: frame.x,
+            y: frame.y,
+            z: frame.z,
+        }
+    }
+
+    fn apply(&self, point: Point3<f64>) -> Point3<f64> {
+        self.origin + self.x * point.x + self.y * point.y + self.z * point.z
+    }
+}
+
+fn append_annotation_item(
+    file: &MappedFile,
+    item: u64,
+    transform: &AnnotationTransform,
+    curves: &mut Vec<Vec<Point3<f64>>>,
+    triangles: &mut Vec<[Point3<f64>; 3]>,
+) {
+    if file
+        .annotations
+        .tessellated_curve_sets
+        .iter()
+        .any(|set| set.entity_id == item)
+    {
+        append_curve_set(file, item, transform, curves);
+    } else if file
+        .annotations
+        .complex_triangulated_surface_sets
+        .iter()
+        .any(|set| set.entity_id == item)
+    {
+        append_surface_set(file, item, transform, triangles);
+    }
+}
+
+fn append_curve_set(
+    file: &MappedFile,
+    item: u64,
+    transform: &AnnotationTransform,
+    curves: &mut Vec<Vec<Point3<f64>>>,
+) {
+    let Some(record) = file
+        .annotations
+        .tessellated_curve_sets
+        .iter()
+        .find(|set| set.entity_id == item)
+    else {
+        return;
+    };
+    let Some(coordinates) = record
+        .coordinates
+        .and_then(|id| file.coordinates_lists.iter().find(|list| list.id == id))
+    else {
+        return;
+    };
+    for chain in &record.curves {
+        let mut polyline = Vec::with_capacity(chain.len());
+        for &index in chain {
+            let Some(point) = index
+                .checked_sub(1)
+                .and_then(|index| coordinates.points.get(index as usize))
+            else {
+                continue;
+            };
+            polyline.push(transform.apply(*point));
+        }
+        if polyline.len() >= 2 {
+            curves.push(polyline);
+        }
+    }
+}
+
+fn append_surface_set(
+    file: &MappedFile,
+    item: u64,
+    transform: &AnnotationTransform,
+    triangles: &mut Vec<[Point3<f64>; 3]>,
+) {
+    let Some(record) = file
+        .annotations
+        .complex_triangulated_surface_sets
+        .iter()
+        .find(|set| set.entity_id == item)
+    else {
+        return;
+    };
+    let Some(coordinates) = record
+        .coordinates
+        .and_then(|id| file.coordinates_lists.iter().find(|list| list.id == id))
+    else {
+        return;
+    };
+    let points = &coordinates.points;
+    let node_count = if record.normals.len() > 1 {
+        record.pnmax.unwrap_or(points.len() as u32) as usize
+    } else {
+        points.len()
+    };
+    let nodes: Vec<Option<Point3<f64>>> = (1..=node_count)
+        .map(|node| {
+            let coordinate_index = if record.normals.len() > 1 && !record.point_index.is_empty() {
+                *record.point_index.get(node - 1)? as usize
+            } else {
+                node
+            };
+            let point = coordinate_index
+                .checked_sub(1)
+                .and_then(|index| points.get(index))?;
+            Some(transform.apply(*point))
+        })
+        .collect();
+    let point = |index: u32| -> Option<Point3<f64>> {
+        nodes.get(index.checked_sub(1)? as usize).copied().flatten()
+    };
+    let mut push_triangle = |a: u32, b: u32, c: u32| {
+        if a == b || b == c || a == c {
+            return;
+        }
+        let (Some(pa), Some(pb), Some(pc)) = (point(a), point(b), point(c)) else {
+            return;
+        };
+        triangles.push([pa, pb, pc]);
+    };
+    for strip in &record.triangle_strips {
+        let n = strip.len();
+        for j in (2..n).step_by(2) {
+            let (a, b, c) = (strip[j - 2], strip[j], strip[j - 1]);
+            if b != a && b != c {
+                push_triangle(a, b, c);
+            }
+        }
+        for j in (3..n).step_by(2) {
+            let (a, b, c) = (strip[j - 2], strip[j - 1], strip[j]);
+            if c != a && c != b {
+                push_triangle(a, b, c);
+            }
+        }
+    }
+    for fan in &record.triangle_fans {
+        for j in 2..fan.len() {
+            push_triangle(fan[0], fan[j - 1], fan[j]);
+        }
     }
 }
 
@@ -1478,5 +1724,47 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let occurrence = &annotation.occurrences[0];
         assert_eq!(occurrence.kind, OccurrenceKind::Tessellated);
         assert_eq!(occurrence.item, Some(9));
+    }
+
+    #[test]
+    fn annotation_geometry_resolves_curves_triangles_and_placement() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#4=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#5=DIRECTION('',(0.,0.,1.));\n\
+#6=DIRECTION('',(0.,1.,0.));\n\
+#7=AXIS2_PLACEMENT_3D('',#4,#5,#6);\n\
+#10=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(0.,1.,0.)));\n\
+#11=TESSELLATED_CURVE_SET('edges',#10,((1,2,3)));\n\
+#12=COMPLEX_TRIANGULATED_SURFACE_SET('surf',#10,4,((0.,0.,1.)),(),((1,2,3,4)),((1,2,4)));\n\
+#13=TESSELLATED_GEOMETRIC_SET('datum',(#11,#12));\n\
+#14=( GEOMETRIC_REPRESENTATION_ITEM() REPOSITIONED_TESSELLATED_ITEM(#7) REPRESENTATION_ITEM('dim') TESSELLATED_GEOMETRIC_SET((#11,#12)) TESSELLATED_ITEM() );\n\
+#15=TESSELLATED_ANNOTATION_OCCURRENCE('moved',(),#14);\n\
+#16=TESSELLATED_ANNOTATION_OCCURRENCE('plain',(),#13);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+
+        let moved = file.annotation_geometry(15).unwrap();
+        assert_eq!(moved.occurrence_id, 15);
+        assert_eq!(moved.curves.len(), 1);
+        assert_eq!(moved.curves[0].len(), 3);
+        assert!((moved.curves[0][0] - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        assert!((moved.curves[0][1] - Point3::new(10.0, 1.0, 0.0)).norm() < 1e-12);
+        assert!((moved.curves[0][2] - Point3::new(9.0, 1.0, 0.0)).norm() < 1e-12);
+        assert_eq!(moved.triangles.len(), 3);
+        assert!((moved.triangles[0][0] - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        assert!((moved.triangles[0][1] - Point3::new(9.0, 1.0, 0.0)).norm() < 1e-12);
+        assert!((moved.triangles[0][2] - Point3::new(10.0, 1.0, 0.0)).norm() < 1e-12);
+        assert!((moved.triangles[1][2] - Point3::new(9.0, 0.0, 0.0)).norm() < 1e-12);
+        assert!((moved.triangles[2][2] - Point3::new(9.0, 0.0, 0.0)).norm() < 1e-12);
+
+        let plain = file.annotation_geometry(16).unwrap();
+        assert_eq!(plain.curves.len(), 1);
+        assert!((plain.curves[0][0] - Point3::origin()).norm() < 1e-12);
+        assert_eq!(plain.triangles.len(), 3);
+        assert!((plain.triangles[0][1] - Point3::new(1.0, 1.0, 0.0)).norm() < 1e-12);
+        assert_eq!(file.tessellated_annotation_geometries().len(), 2);
     }
 }

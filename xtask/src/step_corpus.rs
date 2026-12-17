@@ -1392,9 +1392,9 @@ fn cmd_annotation(args: &[String]) -> Result<(), String> {
         .map(|part| (part.rel, part.kind, part.path))
         .collect();
     let mut text = String::from(
-        "part\tkind\tmodels\tviews\tcameras\tcallouts\toccurrences\ttexts\tcomposite_texts\tsymbols\tleaders\tassociations\tdrawings\ttessellated_curve_sets\ttessellated_geometric_sets\tcomplex_triangulated_surface_sets\terrors\n",
+        "part\tkind\tmodels\tviews\tcameras\tcallouts\toccurrences\ttexts\tcomposite_texts\tsymbols\tleaders\tassociations\tdrawings\ttessellated_curve_sets\ttessellated_geometric_sets\tcomplex_triangulated_surface_sets\tgeometry_occurrences\tgeometry_curves\tgeometry_triangles\terrors\n",
     );
-    let mut totals = [0usize; 14];
+    let mut totals = [0usize; 17];
     let mut errors = 0usize;
     let mut parts = 0usize;
     for (part, kind, path) in &candidates {
@@ -1408,6 +1408,7 @@ fn cmd_annotation(args: &[String]) -> Result<(), String> {
         match parse_step(&bytes) {
             Ok(file) => {
                 let annotation = file.annotations();
+                let geometries = file.tessellated_annotation_geometries();
                 let values = [
                     annotation.models.len(),
                     annotation.views.len(),
@@ -1427,6 +1428,15 @@ fn cmd_annotation(args: &[String]) -> Result<(), String> {
                     annotation.tessellated_curve_sets.len(),
                     annotation.tessellated_geometric_sets.len(),
                     annotation.complex_triangulated_surface_sets.len(),
+                    geometries.len(),
+                    geometries
+                        .iter()
+                        .map(|geometry| geometry.curves.len())
+                        .sum::<usize>(),
+                    geometries
+                        .iter()
+                        .map(|geometry| geometry.triangles.len())
+                        .sum::<usize>(),
                 ];
                 for (total, value) in totals.iter_mut().zip(values) {
                     *total += value;
@@ -1442,7 +1452,7 @@ fn cmd_annotation(args: &[String]) -> Result<(), String> {
                 let error = error.replace(['\t', '\n', '\r'], " ");
                 let _ = writeln!(
                     text,
-                    "{part}\t{kind}\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t{error}"
+                    "{part}\t{kind}\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t{error}"
                 );
             }
         }
@@ -1451,7 +1461,7 @@ fn cmd_annotation(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("cannot create report directory: {e}"))?;
     fs::write(&out_path, text).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
     println!(
-        "step-corpus annotation: parts={} models={} views={} cameras={} callouts={} occurrences={} texts={} composite_texts={} symbols={} leaders={} associations={} drawings={} tessellated_curve_sets={} tessellated_geometric_sets={} complex_triangulated_surface_sets={} errors={}",
+        "step-corpus annotation: parts={} models={} views={} cameras={} callouts={} occurrences={} texts={} composite_texts={} symbols={} leaders={} associations={} drawings={} tessellated_curve_sets={} tessellated_geometric_sets={} complex_triangulated_surface_sets={} geometry_occurrences={} geometry_curves={} geometry_triangles={} errors={}",
         parts,
         totals[0],
         totals[1],
@@ -1467,6 +1477,9 @@ fn cmd_annotation(args: &[String]) -> Result<(), String> {
         totals[11],
         totals[12],
         totals[13],
+        totals[14],
+        totals[15],
+        totals[16],
         errors
     );
     println!("wrote {}", out_path.display());
