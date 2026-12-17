@@ -15,6 +15,7 @@ pub mod assembly;
 pub mod assembly_tree;
 pub mod brep;
 pub mod error;
+pub mod fea;
 pub mod feature;
 pub mod geom;
 pub mod lexer;
@@ -40,6 +41,21 @@ pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRe
 pub use assembly_tree::assembly_product_tree;
 pub use brep::{BrepError, shell_body, shell_model_body, solid_body};
 pub use error::StepError;
+pub use fea::{
+    FeaAnalysisItemRecord, FeaArbitraryCoordinateSystemRecord, FeaBoundaryVariableValueRecord,
+    FeaConstraintValuesRecord, FeaControlRecord, FeaControlResultRelationshipRecord,
+    FeaControlStepRecord, FeaCoordinateSystemRecord, FeaDataEnvironmentRecord,
+    FeaElementDescriptorRecord, FeaElementGeometricRelationshipRecord, FeaElementGroupRecord,
+    FeaElementMaterialRecord, FeaElementRecord, FeaFreedomCoefficientRecord, FeaFreedomsListRecord,
+    FeaLoadProcessRecord, FeaMassMeasureRecord, FeaMaterialPropertyKind, FeaMaterialPropertyRecord,
+    FeaMaterialPropertyRepresentationRecord, FeaModel, FeaModelDefinitionRecord, FeaModelRecord,
+    FeaNodalFreedomActionRecord, FeaNodalFreedomValuesRecord, FeaNodeGroupRecord, FeaNodeRecord,
+    FeaNodeSetRecord, FeaOutputRequestRecord, FeaParametricPointRecord, FeaResultRecord,
+    FeaResultSubStepRecord, FeaSinglePointConstraintRecord, FeaStateKind, FeaStateRecord,
+    FeaStateRelationshipRecord, FeaStructuralResponsePropertyRecord,
+    FeaStructuralResponseRepresentationRecord, FeaVolumeElementLocationRecord,
+    FeaVolumeValueAndLocationRecord, FeaVolumeVariableValuesRecord,
+};
 pub use feature::{
     ApllPointRecord, ConstructiveGeometryRelationshipRecord,
     ConstructiveGeometryRepresentationRecord, EdgeBlendFilletFixedRadiusRecord,

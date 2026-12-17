@@ -53,6 +53,7 @@ use ocad_geom::{
 use crate::annotation::AnnotationModel;
 use crate::assembly::AssemblyModel;
 use crate::error::StepError;
+use crate::fea::FeaModel;
 use crate::feature::FeatureModel;
 use crate::mapping::MappingModel;
 use crate::metadata::MetadataModel;
@@ -897,6 +898,8 @@ pub struct MappedFile {
     /// AP242 feature and construction-history records, extracted at finalize;
     /// see [`crate::feature`].
     pub features: FeatureModel,
+    /// Finite-element analysis records, extracted at finalize; see [`crate::fea`].
+    pub fea: FeaModel,
     /// DATA-section entity count per (lowercase) keyword, complex instances
     /// under their `&`-joined keyword.
     pub counts: BTreeMap<String, u64>,
@@ -1048,6 +1051,7 @@ impl GeometryMapper {
         crate::annotation::extract_annotation(&self.instances, &mut self.file);
         crate::mapping::extract_mappings(&self.instances, &mut self.file);
         crate::feature::extract_features(&self.instances, &mut self.file);
+        crate::fea::extract_fea(&self.instances, &mut self.file);
         Ok(self.file)
     }
 

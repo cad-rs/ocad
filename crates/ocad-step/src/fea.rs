@@ -1,0 +1,1479 @@
+//! AP242 finite-element analysis records: models, controls, states, results,
+//! nodes and groups, elements and materials, coordinate systems, freedoms,
+//! constraints, loads and analysis results.
+
+use std::collections::BTreeMap;
+
+use crate::geom::MappedFile;
+use crate::parser::{Entity, Param};
+
+/// One finite-element model representation (`FEA_MODEL_3D`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaModelRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Model name.
+    pub name: Option<String>,
+    /// Representation item references.
+    pub items: Vec<u64>,
+    /// Representation context reference.
+    pub context: Option<u64>,
+    /// Creating software name.
+    pub creating_software: Option<String>,
+    /// Intended analysis codes.
+    pub intended_analysis_codes: Vec<String>,
+    /// Model description.
+    pub description: Option<String>,
+    /// Analysis type token.
+    pub analysis_type: Option<String>,
+}
+
+/// One finite-element model definition (`FEA_MODEL_DEFINITION`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaModelDefinitionRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Definition name.
+    pub name: Option<String>,
+    /// Definition description.
+    pub description: Option<String>,
+    /// Owning product-definition shape.
+    pub of_shape: Option<u64>,
+    /// Product-definitional flag, when present.
+    pub product_definitional: Option<bool>,
+}
+
+/// One data environment (`DATA_ENVIRONMENT`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaDataEnvironmentRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Environment name.
+    pub name: Option<String>,
+    /// Environment description.
+    pub description: Option<String>,
+    /// Element references (property-definition representations).
+    pub elements: Vec<u64>,
+}
+
+/// One analysis control (`CONTROL`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaControlRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Referenced model.
+    pub model: Option<u64>,
+    /// Control name.
+    pub name: Option<String>,
+    /// Control source.
+    pub source: Option<String>,
+    /// Control description.
+    pub description: Option<String>,
+    /// Option strings in written order.
+    pub options: Vec<String>,
+}
+
+/// One linear-static analysis step control (`CONTROL_LINEAR_STATIC_ANALYSIS_STEP`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaControlStepRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Controlling `CONTROL`.
+    pub control: Option<u64>,
+    /// Step name.
+    pub name: Option<String>,
+    /// Step number.
+    pub step_number: Option<i64>,
+    /// Referenced state.
+    pub state: Option<u64>,
+    /// Step description.
+    pub description: Option<String>,
+    /// Referenced load-increment process.
+    pub process: Option<u64>,
+}
+
+/// One linear-static load-increment process (`CONTROL_LINEAR_STATIC_LOAD_INCREMENT_PROCESS`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaLoadProcessRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Process name.
+    pub name: Option<String>,
+    /// Process description.
+    pub description: Option<String>,
+    /// Optional referenced state.
+    pub state: Option<u64>,
+}
+
+/// One control/result relationship (`CONTROL_RESULT_RELATIONSHIP`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaControlResultRelationshipRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Related control step.
+    pub control_step: Option<u64>,
+    /// Related result sub-step.
+    pub result_sub_step: Option<u64>,
+}
+
+/// State subtype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeaStateKind {
+    /// `SPECIFIED_STATE`.
+    Specified,
+    /// `STATE`.
+    State,
+    /// `CALCULATED_STATE`.
+    Calculated,
+}
+
+/// One state record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaStateRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// State subtype.
+    pub kind: FeaStateKind,
+    /// State name.
+    pub name: Option<String>,
+    /// State description.
+    pub description: Option<String>,
+}
+
+/// One output-request state (`OUTPUT_REQUEST_STATE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaOutputRequestRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Request name.
+    pub name: Option<String>,
+    /// Request description.
+    pub description: Option<String>,
+    /// Requested control/result references.
+    pub requests: Vec<u64>,
+}
+
+/// One state relationship (`STATE_RELATIONSHIP`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaStateRelationshipRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Relationship name.
+    pub name: Option<String>,
+    /// Relationship description.
+    pub description: Option<String>,
+    /// Relating state.
+    pub relating: Option<u64>,
+    /// Related state.
+    pub related: Option<u64>,
+}
+
+/// One analysis result (`RESULT`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaResultRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Result name.
+    pub name: Option<String>,
+    /// Result description.
+    pub description: Option<String>,
+    /// Result kind/type string.
+    pub kind: Option<String>,
+}
+
+/// One linear-static result sub-step (`RESULT_LINEAR_STATIC_ANALYSIS_SUB_STEP`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaResultSubStepRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Controlling analysis step.
+    pub control_step: Option<u64>,
+    /// Referenced result.
+    pub result: Option<u64>,
+    /// Calculated state.
+    pub calculated_state: Option<u64>,
+}
+
+/// One structural-response property (`STRUCTURAL_RESPONSE_PROPERTY`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaStructuralResponsePropertyRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Property name.
+    pub name: Option<String>,
+    /// Property description.
+    pub description: Option<String>,
+    /// Property definition reference.
+    pub definition: Option<u64>,
+}
+
+/// One structural-response property representation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaStructuralResponseRepresentationRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Property definition reference.
+    pub definition: Option<u64>,
+    /// Used representation reference.
+    pub used_representation: Option<u64>,
+}
+
+/// One finite-element node or dummy node (`NODE` / `DUMMY_NODE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaNodeRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Whether this is a `DUMMY_NODE`.
+    pub dummy: bool,
+    /// Node name.
+    pub name: Option<String>,
+    /// Node representation item references.
+    pub items: Vec<u64>,
+    /// Representation context reference.
+    pub context: Option<u64>,
+    /// Owning model reference.
+    pub model: Option<u64>,
+}
+
+/// One node set (`NODE_SET`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaNodeSetRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Set name.
+    pub name: Option<String>,
+    /// Node references.
+    pub nodes: Vec<u64>,
+}
+
+/// One node group (`NODE_GROUP`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaNodeGroupRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Group name.
+    pub name: Option<String>,
+    /// Group description.
+    pub description: Option<String>,
+    /// Owning model reference.
+    pub model: Option<u64>,
+    /// Node references.
+    pub nodes: Vec<u64>,
+}
+
+/// One finite-element coordinate system (`FEA_AXIS2_PLACEMENT_3D`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaCoordinateSystemRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// System name.
+    pub name: Option<String>,
+    /// Placement location reference.
+    pub location: Option<u64>,
+    /// Placement axis reference.
+    pub axis: Option<u64>,
+    /// Placement reference direction.
+    pub ref_direction: Option<u64>,
+    /// Coordinate-system type token.
+    pub system_type: Option<String>,
+    /// System description.
+    pub description: Option<String>,
+}
+
+/// One arbitrary volume-element coordinate system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaArbitraryCoordinateSystemRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Coordinate-system name.
+    pub name: Option<String>,
+    /// Referenced placement.
+    pub coordinate_system: Option<u64>,
+}
+
+/// One parametric point (`FEA_PARAMETRIC_POINT`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaParametricPointRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Point name.
+    pub name: Option<String>,
+    /// Parametric coordinates.
+    pub coordinates: Vec<f64>,
+}
+
+/// One volume element representation (`VOLUME_3D_ELEMENT_REPRESENTATION`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaElementRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Element name.
+    pub name: Option<String>,
+    /// Representation item references.
+    pub items: Vec<u64>,
+    /// Representation context reference.
+    pub context: Option<u64>,
+    /// Referenced node ids.
+    pub nodes: Vec<u64>,
+    /// Owning model reference.
+    pub model: Option<u64>,
+    /// Element descriptor reference.
+    pub descriptor: Option<u64>,
+    /// Material reference.
+    pub material: Option<u64>,
+}
+
+/// One volume element descriptor (`VOLUME_3D_ELEMENT_DESCRIPTOR`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaElementDescriptorRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Topology-order token.
+    pub topology_order: Option<String>,
+    /// Descriptor description.
+    pub description: Option<String>,
+    /// Purpose tokens/strings.
+    pub purposes: Vec<String>,
+    /// Element-shape token.
+    pub shape: Option<String>,
+}
+
+/// One finite-element group (`ELEMENT_GROUP` / `VOLUME_3D_ELEMENT_GROUP`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaElementGroupRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Whether this is a `VOLUME_3D_ELEMENT_GROUP`.
+    pub volume_3d: bool,
+    /// Group name.
+    pub name: Option<String>,
+    /// Group description.
+    pub description: Option<String>,
+    /// Owning model reference.
+    pub model: Option<u64>,
+    /// Element references.
+    pub elements: Vec<u64>,
+}
+
+/// One element material (`ELEMENT_MATERIAL`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaElementMaterialRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Material identifier.
+    pub material_id: Option<String>,
+    /// Material description.
+    pub description: Option<String>,
+    /// Property representation references.
+    pub properties: Vec<u64>,
+}
+
+/// Finite-element material property kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeaMaterialPropertyKind {
+    /// `FEA_LINEAR_ELASTICITY`.
+    LinearElasticity,
+    /// `FEA_MASS_DENSITY`.
+    MassDensity,
+    /// `FEA_TANGENTIAL_COEFFICIENT_OF_LINEAR_THERMAL_EXPANSION`.
+    ThermalExpansion,
+}
+
+/// One finite-element material property item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaMaterialPropertyRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Property item name.
+    pub name: Option<String>,
+    /// Property kind.
+    pub kind: FeaMaterialPropertyKind,
+    /// Scalar value for mass density.
+    pub scalar: Option<f64>,
+    /// Tensor select name for tensor properties.
+    pub tensor_kind: Option<String>,
+    /// Tensor constants in written order.
+    pub constants: Vec<f64>,
+}
+
+/// One material property representation (`FEA_MATERIAL_PROPERTY_REPRESENTATION`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaMaterialPropertyRepresentationRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Property definition reference.
+    pub definition: Option<u64>,
+    /// Used representation reference.
+    pub used_representation: Option<u64>,
+    /// Dependent data environment reference.
+    pub dependent_environment: Option<u64>,
+}
+
+/// One element/geometry relationship (`ELEMENT_GEOMETRIC_RELATIONSHIP`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaElementGeometricRelationshipRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Referenced element or element group.
+    pub element: Option<u64>,
+    /// Referenced analysis item.
+    pub item: Option<u64>,
+    /// Element-aspect token.
+    pub aspect: Option<String>,
+}
+
+/// One analysis item within a representation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaAnalysisItemRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Item name.
+    pub name: Option<String>,
+    /// Item description.
+    pub description: Option<String>,
+    /// Referenced representation item.
+    pub item: Option<u64>,
+    /// Referenced representation.
+    pub representation: Option<u64>,
+}
+
+/// One volume element location (`VOLUME_ELEMENT_LOCATION`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaVolumeElementLocationRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Referenced parametric point.
+    pub point: Option<u64>,
+}
+
+/// One volume element value-and-location record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaVolumeValueAndLocationRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Value select type name.
+    pub value_kind: Option<String>,
+    /// Tensor constants in written order.
+    pub constants: Vec<f64>,
+    /// Referenced element location.
+    pub location: Option<u64>,
+    /// Optional coordinate-system reference.
+    pub coordinate_system: Option<u64>,
+}
+
+/// One volume element variable-values record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaVolumeVariableValuesRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Request state reference.
+    pub state: Option<u64>,
+    /// Element group reference.
+    pub group: Option<u64>,
+    /// Boolean flag.
+    pub flag: Option<bool>,
+    /// Value-and-location references in written order.
+    pub values: Vec<u64>,
+    /// Variable select type name.
+    pub variable_kind: Option<String>,
+    /// Variable token.
+    pub variable: Option<String>,
+}
+
+/// One volume boundary variable value record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaBoundaryVariableValueRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// State reference.
+    pub state: Option<u64>,
+    /// Element reference.
+    pub element: Option<u64>,
+    /// Value select type name.
+    pub value_kind: Option<String>,
+    /// Numeric value.
+    pub value: Option<f64>,
+    /// Variable token.
+    pub variable: Option<String>,
+    /// Component/index value.
+    pub index: Option<i64>,
+    /// Coordinate-system reference.
+    pub coordinate_system: Option<u64>,
+}
+
+/// One freedoms list (`FREEDOMS_LIST`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaFreedomsListRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Degree-of-freedom tokens.
+    pub freedoms: Vec<String>,
+}
+
+/// One freedom-and-coefficient record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaFreedomCoefficientRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Degree-of-freedom token.
+    pub freedom: Option<String>,
+    /// Numeric coefficient value, when present.
+    pub coefficient: Option<f64>,
+    /// Coefficient select name.
+    pub coefficient_kind: Option<String>,
+}
+
+/// One nodal freedom values record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaNodalFreedomValuesRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// State reference.
+    pub state: Option<u64>,
+    /// Node group reference.
+    pub node_group: Option<u64>,
+    /// Coordinate-system reference.
+    pub coordinate_system: Option<u64>,
+    /// Freedoms-list reference.
+    pub freedoms: Option<u64>,
+    /// Values (`None` for unspecified entries).
+    pub values: Vec<Option<f64>>,
+}
+
+/// One nodal freedom action definition record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaNodalFreedomActionRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// State reference.
+    pub state: Option<u64>,
+    /// Node group reference.
+    pub node_group: Option<u64>,
+    /// Coordinate-system reference.
+    pub coordinate_system: Option<u64>,
+    /// Freedoms-list reference.
+    pub freedoms: Option<u64>,
+    /// Values (`None` for unspecified entries).
+    pub values: Vec<Option<f64>>,
+    /// Action kind token.
+    pub action_type: Option<String>,
+}
+
+/// One single-point constraint element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaSinglePointConstraintRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Constraint name.
+    pub name: Option<String>,
+    /// Referenced control steps.
+    pub controls: Vec<u64>,
+    /// Node group reference.
+    pub node_group: Option<u64>,
+    /// Coordinate-system reference.
+    pub coordinate_system: Option<u64>,
+    /// Freedom-and-coefficient references.
+    pub freedoms: Vec<u64>,
+    /// Constraint description.
+    pub description: Option<String>,
+}
+
+/// One single-point constraint values record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaConstraintValuesRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// State reference.
+    pub state: Option<u64>,
+    /// Constraint element reference.
+    pub constraint: Option<u64>,
+    /// Freedoms-list reference.
+    pub freedoms: Option<u64>,
+    /// Values (`None` for unspecified entries).
+    pub values: Vec<Option<f64>>,
+}
+
+/// One standalone mass measure record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaMassMeasureRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Measure value.
+    pub value: Option<f64>,
+    /// Referenced unit.
+    pub unit: Option<u64>,
+}
+
+/// All finite-element analysis records extracted from one file.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FeaModel {
+    /// Model representations in entity-id order.
+    pub models: Vec<FeaModelRecord>,
+    /// Model definitions in entity-id order.
+    pub model_definitions: Vec<FeaModelDefinitionRecord>,
+    /// Data environments in entity-id order.
+    pub data_environments: Vec<FeaDataEnvironmentRecord>,
+    /// Controls in entity-id order.
+    pub controls: Vec<FeaControlRecord>,
+    /// Control steps in entity-id order.
+    pub control_steps: Vec<FeaControlStepRecord>,
+    /// Load-increment processes in entity-id order.
+    pub load_processes: Vec<FeaLoadProcessRecord>,
+    /// Control/result relationships in entity-id order.
+    pub control_result_relationships: Vec<FeaControlResultRelationshipRecord>,
+    /// States in entity-id order.
+    pub states: Vec<FeaStateRecord>,
+    /// Output-request states in entity-id order.
+    pub output_request_states: Vec<FeaOutputRequestRecord>,
+    /// State relationships in entity-id order.
+    pub state_relationships: Vec<FeaStateRelationshipRecord>,
+    /// Results in entity-id order.
+    pub results: Vec<FeaResultRecord>,
+    /// Result sub-steps in entity-id order.
+    pub result_sub_steps: Vec<FeaResultSubStepRecord>,
+    /// Structural-response properties in entity-id order.
+    pub structural_response_properties: Vec<FeaStructuralResponsePropertyRecord>,
+    /// Structural-response property representations in entity-id order.
+    pub structural_response_representations: Vec<FeaStructuralResponseRepresentationRecord>,
+    /// Nodes and dummy nodes in entity-id order.
+    pub nodes: Vec<FeaNodeRecord>,
+    /// Node sets in entity-id order.
+    pub node_sets: Vec<FeaNodeSetRecord>,
+    /// Node groups in entity-id order.
+    pub node_groups: Vec<FeaNodeGroupRecord>,
+    /// Coordinate systems in entity-id order.
+    pub coordinate_systems: Vec<FeaCoordinateSystemRecord>,
+    /// Arbitrary element coordinate systems in entity-id order.
+    pub arbitrary_coordinate_systems: Vec<FeaArbitraryCoordinateSystemRecord>,
+    /// Parametric points in entity-id order.
+    pub parametric_points: Vec<FeaParametricPointRecord>,
+    /// Volume element representations in entity-id order.
+    pub elements: Vec<FeaElementRecord>,
+    /// Element descriptors in entity-id order.
+    pub element_descriptors: Vec<FeaElementDescriptorRecord>,
+    /// Element groups in entity-id order.
+    pub element_groups: Vec<FeaElementGroupRecord>,
+    /// Element materials in entity-id order.
+    pub element_materials: Vec<FeaElementMaterialRecord>,
+    /// Material property items in entity-id order.
+    pub material_properties: Vec<FeaMaterialPropertyRecord>,
+    /// Material property representations in entity-id order.
+    pub material_property_representations: Vec<FeaMaterialPropertyRepresentationRecord>,
+    /// Element/geometry relationships in entity-id order.
+    pub element_geometric_relationships: Vec<FeaElementGeometricRelationshipRecord>,
+    /// Analysis items in entity-id order.
+    pub analysis_items: Vec<FeaAnalysisItemRecord>,
+    /// Volume element locations in entity-id order.
+    pub volume_element_locations: Vec<FeaVolumeElementLocationRecord>,
+    /// Volume values and locations in entity-id order.
+    pub volume_values_and_locations: Vec<FeaVolumeValueAndLocationRecord>,
+    /// Volume variable-values records in entity-id order.
+    pub volume_variable_values: Vec<FeaVolumeVariableValuesRecord>,
+    /// Boundary variable-value records in entity-id order.
+    pub boundary_variable_values: Vec<FeaBoundaryVariableValueRecord>,
+    /// Freedoms lists in entity-id order.
+    pub freedoms_lists: Vec<FeaFreedomsListRecord>,
+    /// Freedom-and-coefficient records in entity-id order.
+    pub freedom_coefficients: Vec<FeaFreedomCoefficientRecord>,
+    /// Nodal freedom values in entity-id order.
+    pub nodal_freedom_values: Vec<FeaNodalFreedomValuesRecord>,
+    /// Nodal freedom action definitions in entity-id order.
+    pub nodal_freedom_actions: Vec<FeaNodalFreedomActionRecord>,
+    /// Single-point constraint elements in entity-id order.
+    pub constraints: Vec<FeaSinglePointConstraintRecord>,
+    /// Single-point constraint values in entity-id order.
+    pub constraint_values: Vec<FeaConstraintValuesRecord>,
+    /// Standalone mass measures in entity-id order.
+    pub mass_measures: Vec<FeaMassMeasureRecord>,
+}
+
+impl MappedFile {
+    /// Finite-element analysis records for this file.
+    pub fn fea(&self) -> &FeaModel {
+        &self.fea
+    }
+}
+
+fn simple_keyword(entity: &Entity, keyword: &str) -> bool {
+    entity.keyword == keyword
+}
+
+fn string_at(params: &[Param], index: usize) -> Option<String> {
+    match params.get(index) {
+        Some(Param::Str(value)) if !value.trim().is_empty() => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn number_of(param: &Param) -> Option<f64> {
+    match param {
+        Param::Real(value) => Some(*value),
+        Param::Int(value) => Some(*value as f64),
+        Param::Typed(_, inner) => number_of(inner),
+        _ => None,
+    }
+}
+
+fn number_at(params: &[Param], index: usize) -> Option<f64> {
+    number_of(params.get(index)?)
+}
+
+fn integer_at(params: &[Param], index: usize) -> Option<i64> {
+    match params.get(index) {
+        Some(Param::Int(value)) => Some(*value),
+        Some(Param::Real(value)) if value.is_finite() && (value - value.trunc()).abs() <= 1e-9 => {
+            Some(*value as i64)
+        }
+        _ => None,
+    }
+}
+
+fn reference_at(params: &[Param], index: usize) -> Option<u64> {
+    match params.get(index) {
+        Some(Param::Reference(id)) => Some(*id),
+        _ => None,
+    }
+}
+
+fn boolean_at(params: &[Param], index: usize) -> Option<bool> {
+    match params.get(index) {
+        Some(Param::Enumeration(token)) if token == "t" => Some(true),
+        Some(Param::Enumeration(token)) if token == "f" => Some(false),
+        _ => None,
+    }
+}
+
+fn enum_at(params: &[Param], index: usize) -> Option<String> {
+    match params.get(index) {
+        Some(Param::Enumeration(token)) => Some(token.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+fn typed_name(param: &Param) -> Option<String> {
+    match param {
+        Param::Typed(name, _) => Some(name.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+fn collect_references(param: &Param, out: &mut Vec<u64>) {
+    match param {
+        Param::Reference(id) => out.push(*id),
+        Param::List(items) => {
+            for item in items {
+                collect_references(item, out);
+            }
+        }
+        Param::Typed(_, inner) => collect_references(inner, out),
+        _ => {}
+    }
+}
+
+fn references_at(params: &[Param], index: usize) -> Vec<u64> {
+    let Some(param) = params.get(index) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_references(param, &mut out);
+    out
+}
+
+fn collect_numbers(param: &Param, out: &mut Vec<f64>) {
+    match param {
+        Param::Real(value) => out.push(*value),
+        Param::Int(value) => out.push(*value as f64),
+        Param::List(items) => {
+            for item in items {
+                collect_numbers(item, out);
+            }
+        }
+        Param::Typed(_, inner) => collect_numbers(inner, out),
+        _ => {}
+    }
+}
+
+fn numbers_recursive(param: Option<&Param>) -> Vec<f64> {
+    let Some(param) = param else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_numbers(param, &mut out);
+    out
+}
+
+fn collect_strings(param: &Param, out: &mut Vec<String>) {
+    match param {
+        Param::Str(value) => out.push(value.clone()),
+        Param::List(items) => {
+            for item in items {
+                collect_strings(item, out);
+            }
+        }
+        Param::Typed(_, inner) => collect_strings(inner, out),
+        _ => {}
+    }
+}
+
+fn strings_from(params: &[Param], start: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for param in params.iter().skip(start) {
+        collect_strings(param, &mut out);
+    }
+    out
+}
+
+fn select_text(param: &Param) -> Option<String> {
+    match param {
+        Param::Enumeration(token) => Some(token.to_ascii_uppercase()),
+        Param::Str(value) if !value.trim().is_empty() => Some(value.clone()),
+        Param::Typed(_, inner) => select_text(inner),
+        Param::List(items) => items.iter().find_map(select_text),
+        _ => None,
+    }
+}
+
+fn select_text_at(params: &[Param], index: usize) -> Option<String> {
+    select_text(params.get(index)?)
+}
+
+fn select_text_list(param: Option<&Param>) -> Vec<String> {
+    match param {
+        Some(Param::List(items)) => items.iter().filter_map(select_text).collect(),
+        Some(param) => select_text(param).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+fn measured_values(param: Option<&Param>) -> Vec<Option<f64>> {
+    let Some(Param::List(items)) = param else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            Param::Typed(name, _) if name == "unspecified_value" => None,
+            Param::Enumeration(_) | Param::Unset | Param::Derived => None,
+            other => number_of(other),
+        })
+        .collect()
+}
+
+fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
+    let mut out = FeaModel::default();
+    for entity in instances.values() {
+        let id = entity.id;
+        let params = &entity.params;
+        if simple_keyword(entity, "fea_model_3d") {
+            out.models.push(FeaModelRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                items: references_at(params, 1),
+                context: reference_at(params, 2),
+                creating_software: string_at(params, 3),
+                intended_analysis_codes: select_text_list(params.get(4)),
+                description: string_at(params, 5),
+                analysis_type: string_at(params, 6),
+            });
+        } else if simple_keyword(entity, "fea_model_definition") {
+            out.model_definitions.push(FeaModelDefinitionRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+                of_shape: reference_at(params, 2),
+                product_definitional: boolean_at(params, 3),
+            });
+        } else if simple_keyword(entity, "data_environment") {
+            out.data_environments.push(FeaDataEnvironmentRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+                elements: references_at(params, 2),
+            });
+        } else if simple_keyword(entity, "control") {
+            out.controls.push(FeaControlRecord {
+                entity_id: id,
+                model: reference_at(params, 0),
+                name: string_at(params, 1),
+                source: string_at(params, 2),
+                description: string_at(params, 3),
+                options: strings_from(params, 4),
+            });
+        } else if simple_keyword(entity, "control_linear_static_analysis_step") {
+            out.control_steps.push(FeaControlStepRecord {
+                entity_id: id,
+                control: reference_at(params, 0),
+                name: string_at(params, 1),
+                step_number: integer_at(params, 2),
+                state: reference_at(params, 3),
+                description: string_at(params, 4),
+                process: reference_at(params, 5),
+            });
+        } else if simple_keyword(entity, "control_linear_static_load_increment_process") {
+            out.load_processes.push(FeaLoadProcessRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+                state: reference_at(params, 2),
+            });
+        } else if simple_keyword(entity, "control_result_relationship") {
+            out.control_result_relationships
+                .push(FeaControlResultRelationshipRecord {
+                    entity_id: id,
+                    control_step: reference_at(params, 0),
+                    result_sub_step: reference_at(params, 1),
+                });
+        } else if simple_keyword(entity, "specified_state")
+            || simple_keyword(entity, "state")
+            || simple_keyword(entity, "calculated_state")
+        {
+            let kind = match entity.keyword.as_str() {
+                "specified_state" => FeaStateKind::Specified,
+                "state" => FeaStateKind::State,
+                _ => FeaStateKind::Calculated,
+            };
+            out.states.push(FeaStateRecord {
+                entity_id: id,
+                kind,
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+            });
+        } else if simple_keyword(entity, "output_request_state") {
+            out.output_request_states.push(FeaOutputRequestRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+                requests: references_at(params, 2),
+            });
+        } else if simple_keyword(entity, "state_relationship") {
+            out.state_relationships.push(FeaStateRelationshipRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+                relating: reference_at(params, 2),
+                related: reference_at(params, 3),
+            });
+        } else if simple_keyword(entity, "result") {
+            out.results.push(FeaResultRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+                kind: string_at(params, 2),
+            });
+        } else if simple_keyword(entity, "result_linear_static_analysis_sub_step") {
+            out.result_sub_steps.push(FeaResultSubStepRecord {
+                entity_id: id,
+                control_step: reference_at(params, 0),
+                result: reference_at(params, 1),
+                calculated_state: reference_at(params, 2),
+            });
+        } else if simple_keyword(entity, "structural_response_property") {
+            out.structural_response_properties
+                .push(FeaStructuralResponsePropertyRecord {
+                    entity_id: id,
+                    name: string_at(params, 0),
+                    description: string_at(params, 1),
+                    definition: reference_at(params, 2),
+                });
+        } else if simple_keyword(
+            entity,
+            "structural_response_property_definition_representation",
+        ) {
+            out.structural_response_representations.push(
+                FeaStructuralResponseRepresentationRecord {
+                    entity_id: id,
+                    definition: reference_at(params, 0),
+                    used_representation: reference_at(params, 1),
+                },
+            );
+        } else if simple_keyword(entity, "node") || simple_keyword(entity, "dummy_node") {
+            out.nodes.push(FeaNodeRecord {
+                entity_id: id,
+                dummy: simple_keyword(entity, "dummy_node"),
+                name: string_at(params, 0),
+                items: references_at(params, 1),
+                context: reference_at(params, 2),
+                model: reference_at(params, 3),
+            });
+        } else if simple_keyword(entity, "node_set") {
+            out.node_sets.push(FeaNodeSetRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                nodes: references_at(params, 1),
+            });
+        } else if simple_keyword(entity, "node_group") {
+            out.node_groups.push(FeaNodeGroupRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+                model: reference_at(params, 2),
+                nodes: references_at(params, 3),
+            });
+        } else if simple_keyword(entity, "fea_axis2_placement_3d") {
+            out.coordinate_systems.push(FeaCoordinateSystemRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                location: reference_at(params, 1),
+                axis: reference_at(params, 2),
+                ref_direction: reference_at(params, 3),
+                system_type: enum_at(params, 4),
+                description: string_at(params, 5),
+            });
+        } else if simple_keyword(entity, "arbitrary_volume_3d_element_coordinate_system") {
+            out.arbitrary_coordinate_systems
+                .push(FeaArbitraryCoordinateSystemRecord {
+                    entity_id: id,
+                    name: string_at(params, 0),
+                    coordinate_system: reference_at(params, 1),
+                });
+        } else if simple_keyword(entity, "fea_parametric_point") {
+            out.parametric_points.push(FeaParametricPointRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                coordinates: numbers_recursive(params.get(1)),
+            });
+        } else if simple_keyword(entity, "volume_3d_element_representation") {
+            out.elements.push(FeaElementRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                items: references_at(params, 1),
+                context: reference_at(params, 2),
+                nodes: references_at(params, 3),
+                model: reference_at(params, 4),
+                descriptor: reference_at(params, 5),
+                material: reference_at(params, 6),
+            });
+        } else if simple_keyword(entity, "volume_3d_element_descriptor") {
+            out.element_descriptors.push(FeaElementDescriptorRecord {
+                entity_id: id,
+                topology_order: enum_at(params, 0),
+                description: string_at(params, 1),
+                purposes: select_text_list(params.get(2)),
+                shape: enum_at(params, 3),
+            });
+        } else if simple_keyword(entity, "element_group")
+            || simple_keyword(entity, "volume_3d_element_group")
+        {
+            out.element_groups.push(FeaElementGroupRecord {
+                entity_id: id,
+                volume_3d: simple_keyword(entity, "volume_3d_element_group"),
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+                model: reference_at(params, 2),
+                elements: references_at(params, 3),
+            });
+        } else if simple_keyword(entity, "element_material") {
+            out.element_materials.push(FeaElementMaterialRecord {
+                entity_id: id,
+                material_id: string_at(params, 0),
+                description: string_at(params, 1),
+                properties: references_at(params, 2),
+            });
+        } else if simple_keyword(entity, "fea_linear_elasticity")
+            || simple_keyword(entity, "fea_mass_density")
+            || simple_keyword(
+                entity,
+                "fea_tangential_coefficient_of_linear_thermal_expansion",
+            )
+        {
+            let (kind, scalar, tensor_kind, constants) =
+                if simple_keyword(entity, "fea_linear_elasticity") {
+                    (
+                        FeaMaterialPropertyKind::LinearElasticity,
+                        None,
+                        params.get(1).and_then(typed_name),
+                        numbers_recursive(params.get(1)),
+                    )
+                } else if simple_keyword(entity, "fea_mass_density") {
+                    (
+                        FeaMaterialPropertyKind::MassDensity,
+                        number_at(params, 1),
+                        None,
+                        Vec::new(),
+                    )
+                } else {
+                    (
+                        FeaMaterialPropertyKind::ThermalExpansion,
+                        None,
+                        params.get(1).and_then(typed_name),
+                        numbers_recursive(params.get(1)),
+                    )
+                };
+            out.material_properties.push(FeaMaterialPropertyRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                kind,
+                scalar,
+                tensor_kind,
+                constants,
+            });
+        } else if simple_keyword(entity, "fea_material_property_representation") {
+            out.material_property_representations
+                .push(FeaMaterialPropertyRepresentationRecord {
+                    entity_id: id,
+                    definition: reference_at(params, 0),
+                    used_representation: reference_at(params, 1),
+                    dependent_environment: reference_at(params, 2),
+                });
+        } else if simple_keyword(entity, "element_geometric_relationship") {
+            out.element_geometric_relationships
+                .push(FeaElementGeometricRelationshipRecord {
+                    entity_id: id,
+                    element: reference_at(params, 0),
+                    item: reference_at(params, 1),
+                    aspect: select_text_at(params, 2),
+                });
+        } else if simple_keyword(entity, "analysis_item_within_representation") {
+            out.analysis_items.push(FeaAnalysisItemRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                description: string_at(params, 1),
+                item: reference_at(params, 2),
+                representation: reference_at(params, 3),
+            });
+        } else if simple_keyword(entity, "volume_element_location") {
+            out.volume_element_locations
+                .push(FeaVolumeElementLocationRecord {
+                    entity_id: id,
+                    point: reference_at(params, 0),
+                });
+        } else if simple_keyword(entity, "volume_3d_element_value_and_location") {
+            out.volume_values_and_locations
+                .push(FeaVolumeValueAndLocationRecord {
+                    entity_id: id,
+                    value_kind: params.first().and_then(typed_name),
+                    constants: numbers_recursive(params.first()),
+                    location: reference_at(params, 1),
+                    coordinate_system: reference_at(params, 2),
+                });
+        } else if simple_keyword(entity, "volume_3d_element_location_point_variable_values") {
+            out.volume_variable_values
+                .push(FeaVolumeVariableValuesRecord {
+                    entity_id: id,
+                    state: reference_at(params, 0),
+                    group: reference_at(params, 1),
+                    flag: boolean_at(params, 2),
+                    values: references_at(params, 3),
+                    variable_kind: params.get(4).and_then(typed_name),
+                    variable: select_text_at(params, 4),
+                });
+        } else if simple_keyword(
+            entity,
+            "volume_3d_element_boundary_constant_specified_variable_value",
+        ) {
+            out.boundary_variable_values
+                .push(FeaBoundaryVariableValueRecord {
+                    entity_id: id,
+                    state: reference_at(params, 0),
+                    element: reference_at(params, 1),
+                    value_kind: params.get(2).and_then(typed_name),
+                    value: number_at(params, 2),
+                    variable: select_text_at(params, 3),
+                    index: integer_at(params, 4),
+                    coordinate_system: reference_at(params, 5),
+                });
+        } else if simple_keyword(entity, "freedoms_list") {
+            out.freedoms_lists.push(FeaFreedomsListRecord {
+                entity_id: id,
+                freedoms: select_text_list(params.first()),
+            });
+        } else if simple_keyword(entity, "freedom_and_coefficient") {
+            out.freedom_coefficients.push(FeaFreedomCoefficientRecord {
+                entity_id: id,
+                freedom: select_text_at(params, 0),
+                coefficient: number_at(params, 1),
+                coefficient_kind: params.get(1).and_then(typed_name),
+            });
+        } else if simple_keyword(entity, "nodal_freedom_values") {
+            out.nodal_freedom_values.push(FeaNodalFreedomValuesRecord {
+                entity_id: id,
+                state: reference_at(params, 0),
+                node_group: reference_at(params, 1),
+                coordinate_system: reference_at(params, 2),
+                freedoms: reference_at(params, 3),
+                values: measured_values(params.get(4)),
+            });
+        } else if simple_keyword(entity, "nodal_freedom_action_definition") {
+            out.nodal_freedom_actions.push(FeaNodalFreedomActionRecord {
+                entity_id: id,
+                state: reference_at(params, 0),
+                node_group: reference_at(params, 1),
+                coordinate_system: reference_at(params, 2),
+                freedoms: reference_at(params, 3),
+                values: measured_values(params.get(4)),
+                action_type: select_text_at(params, 5),
+            });
+        } else if simple_keyword(entity, "single_point_constraint_element") {
+            out.constraints.push(FeaSinglePointConstraintRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                controls: references_at(params, 1),
+                node_group: reference_at(params, 2),
+                coordinate_system: reference_at(params, 3),
+                freedoms: references_at(params, 4),
+                description: string_at(params, 5),
+            });
+        } else if simple_keyword(entity, "single_point_constraint_element_values") {
+            out.constraint_values.push(FeaConstraintValuesRecord {
+                entity_id: id,
+                state: reference_at(params, 0),
+                constraint: reference_at(params, 1),
+                freedoms: reference_at(params, 2),
+                values: measured_values(params.get(3)),
+            });
+        } else if simple_keyword(entity, "mass_measure_with_unit") {
+            out.mass_measures.push(FeaMassMeasureRecord {
+                entity_id: id,
+                value: number_at(params, 0),
+                unit: reference_at(params, 1),
+            });
+        }
+    }
+    out
+}
+
+/// Extracts finite-element analysis records from the buffered instances.
+pub(crate) fn extract_fea(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+    let fea = extract_model(instances);
+    file.fea = fea;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::geom::GeometryMapper;
+    use crate::parser::Driver;
+
+    fn parse_text(text: &str) -> MappedFile {
+        let mut driver = Driver::new();
+        let mut mapper = GeometryMapper::new();
+        driver.feed(text.as_bytes(), &mut mapper).unwrap();
+        driver.finish(&mut mapper).unwrap();
+        mapper.finalize().unwrap()
+    }
+
+    #[test]
+    fn ap242_fea_records_extract() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#4=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#5=DIRECTION('',(0.,0.,1.));\n\
+#6=AXIS2_PLACEMENT_3D('',#4,#5,#5);\n\
+#10=FEA_MODEL_3D('model',(#6),#3,'software',('CODE'),'desc','LINEAR_STATIC');\n\
+#11=FEA_MODEL_DEFINITION('def','desc',#4,.T.);\n\
+#12=DATA_ENVIRONMENT('env','ambient',(#10));\n\
+#13=CONTROL(#10,'ctrl','src','desc',('opt1','opt2'),('solver'));\n\
+#14=SPECIFIED_STATE('s0','desc0');\n\
+#15=STATE('s1','desc1');\n\
+#16=CALCULATED_STATE('s2','desc2');\n\
+#17=CONTROL_LINEAR_STATIC_ANALYSIS_STEP(#13,'step',1,#14,'desc',#18);\n\
+#18=CONTROL_LINEAR_STATIC_LOAD_INCREMENT_PROCESS('proc','long',#14);\n\
+#19=CONTROL_RESULT_RELATIONSHIP(#17,#20);\n\
+#20=RESULT('R1','desc','RESULTS STATIC');\n\
+#21=RESULT_LINEAR_STATIC_ANALYSIS_SUB_STEP(#17,#20,#16);\n\
+#22=STATE_RELATIONSHIP('rel','desc',#15,#16);\n\
+#23=OUTPUT_REQUEST_STATE('req','desc',(#17));\n\
+#24=STRUCTURAL_RESPONSE_PROPERTY('srp','desc',#11);\n\
+#25=STRUCTURAL_RESPONSE_PROPERTY_DEFINITION_REPRESENTATION(#24,#10);\n\
+#26=FEA_AXIS2_PLACEMENT_3D('cs',#4,#5,#5,.CARTESIAN.,'coord');\n\
+#27=ARBITRARY_VOLUME_3D_ELEMENT_COORDINATE_SYSTEM('arb',#26);\n\
+#28=FEA_PARAMETRIC_POINT('p',(1.,2.,3.));\n\
+#29=NODE('n1',(#26),#3,#10);\n\
+#30=DUMMY_NODE('n2',(#26),#3,#10);\n\
+#31=NODE_SET('set',(#29,#30));\n\
+#32=NODE_GROUP('group','desc',#10,(#29));\n\
+#33=FREEDOMS_LIST((ENUMERATED_DEGREE_OF_FREEDOM(.X_TRANSLATION.),ENUMERATED_DEGREE_OF_FREEDOM(.Y_TRANSLATION.)));\n\
+#34=FREEDOM_AND_COEFFICIENT(ENUMERATED_DEGREE_OF_FREEDOM(.X_TRANSLATION.),CONTEXT_DEPENDENT_MEASURE(1.5));\n\
+#35=NODAL_FREEDOM_VALUES(#23,#32,#26,#33,(CONTEXT_DEPENDENT_MEASURE(2.0),UNSPECIFIED_VALUE(.UNSPECIFIED.)));\n\
+#36=NODAL_FREEDOM_ACTION_DEFINITION(#14,#32,#26,#33,(CONTEXT_DEPENDENT_MEASURE(-3.0)),.APPLIED_LOADS.);\n\
+#37=SINGLE_POINT_CONSTRAINT_ELEMENT('c',(#17),#32,#26,(#34),'constraint');\n\
+#38=SINGLE_POINT_CONSTRAINT_ELEMENT_VALUES(#14,#37,#33,(CONTEXT_DEPENDENT_MEASURE(0.0)));\n\
+#39=FEA_MASS_DENSITY('rho',0.5);\n\
+#40=FEA_LINEAR_ELASTICITY('el',FEA_ISOTROPIC_SYMMETRIC_TENSOR4_3D((1000.,0.3)));\n\
+#41=FEA_TANGENTIAL_COEFFICIENT_OF_LINEAR_THERMAL_EXPANSION('th',ANISOTROPIC_SYMMETRIC_TENSOR2_3D((1.,2.,3.,4.,5.,6.)));\n\
+#42=FEA_MATERIAL_PROPERTY_REPRESENTATION(#24,#10,#12);\n\
+#43=ELEMENT_MATERIAL('mat','desc',(#39,#40,#41,#42));\n\
+#44=VOLUME_3D_ELEMENT_DESCRIPTOR(.LINEAR.,'tet',(ENUMERATED_VOLUME_ELEMENT_PURPOSE(.STRESS_DISPLACEMENT.),APPLICATION_DEFINED_ELEMENT_PURPOSE('Custom')),.TETRAHEDRON.);\n\
+#45=VOLUME_3D_ELEMENT_REPRESENTATION('e1',(#6,#28),#3,(#29,#30),#10,#44,#43);\n\
+#46=ELEMENT_GROUP('eg','desc',#10,(#45));\n\
+#47=VOLUME_3D_ELEMENT_GROUP('vg','desc',#10,(#45));\n\
+#48=ANALYSIS_ITEM_WITHIN_REPRESENTATION('ai','desc',#45,#10);\n\
+#49=ELEMENT_GEOMETRIC_RELATIONSHIP(#45,#48,ELEMENT_VOLUME(.VOLUME.));\n\
+#50=VOLUME_ELEMENT_LOCATION(#28);\n\
+#51=VOLUME_3D_ELEMENT_VALUE_AND_LOCATION(ANISOTROPIC_SYMMETRIC_TENSOR2_3D((1.,2.,3.,4.,5.,6.)),#50,#26);\n\
+#52=VOLUME_3D_ELEMENT_LOCATION_POINT_VARIABLE_VALUES(#23,#47,.F.,(#51),VOLUME_TENSOR2_3D_VARIABLE(.STRESS.));\n\
+#53=VOLUME_3D_ELEMENT_BOUNDARY_CONSTANT_SPECIFIED_VARIABLE_VALUE(#14,#45,SCALAR(100.),BOUNDARY_SURFACE_SCALAR_VARIABLE(.PRESSURE.),3,#27);\n\
+#54=MASS_MEASURE_WITH_UNIT(MASS_MEASURE(2.5),#1);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let fea = file.fea();
+
+        assert_eq!(fea.models.len(), 1);
+        let model = &fea.models[0];
+        assert_eq!(model.entity_id, 10);
+        assert_eq!(model.name.as_deref(), Some("model"));
+        assert_eq!(model.items, vec![6]);
+        assert_eq!(model.context, Some(3));
+        assert_eq!(model.creating_software.as_deref(), Some("software"));
+        assert_eq!(model.intended_analysis_codes, vec!["CODE"]);
+        assert_eq!(model.analysis_type.as_deref(), Some("LINEAR_STATIC"));
+
+        assert_eq!(fea.model_definitions.len(), 1);
+        assert_eq!(fea.model_definitions[0].product_definitional, Some(true));
+        assert_eq!(fea.data_environments.len(), 1);
+        assert_eq!(fea.data_environments[0].elements, vec![10]);
+        assert_eq!(fea.controls.len(), 1);
+        assert_eq!(fea.controls[0].model, Some(10));
+        assert_eq!(
+            fea.controls[0].options,
+            vec!["opt1".to_string(), "opt2".to_string(), "solver".to_string()]
+        );
+        assert_eq!(fea.control_steps.len(), 1);
+        assert_eq!(fea.control_steps[0].step_number, Some(1));
+        assert_eq!(fea.control_steps[0].state, Some(14));
+        assert_eq!(fea.control_steps[0].process, Some(18));
+        assert_eq!(fea.load_processes[0].state, Some(14));
+        assert_eq!(
+            fea.control_result_relationships[0].result_sub_step,
+            Some(20)
+        );
+
+        assert_eq!(fea.states.len(), 3);
+        assert_eq!(fea.states[0].kind, FeaStateKind::Specified);
+        assert_eq!(fea.states[1].kind, FeaStateKind::State);
+        assert_eq!(fea.states[2].kind, FeaStateKind::Calculated);
+        assert_eq!(fea.output_request_states[0].requests, vec![17]);
+        assert_eq!(fea.state_relationships[0].relating, Some(15));
+        assert_eq!(fea.results[0].kind.as_deref(), Some("RESULTS STATIC"));
+        assert_eq!(fea.result_sub_steps[0].calculated_state, Some(16));
+        assert_eq!(fea.structural_response_properties[0].definition, Some(11));
+        assert_eq!(
+            fea.structural_response_representations[0].used_representation,
+            Some(10)
+        );
+
+        assert_eq!(fea.nodes.len(), 2);
+        assert!(!fea.nodes[0].dummy);
+        assert_eq!(fea.nodes[0].items, vec![26]);
+        assert_eq!(fea.nodes[0].model, Some(10));
+        assert!(fea.nodes[1].dummy);
+        assert_eq!(fea.node_sets[0].nodes, vec![29, 30]);
+        assert_eq!(fea.node_groups[0].nodes, vec![29]);
+        assert_eq!(
+            fea.coordinate_systems[0].system_type.as_deref(),
+            Some("CARTESIAN")
+        );
+        assert_eq!(
+            fea.arbitrary_coordinate_systems[0].coordinate_system,
+            Some(26)
+        );
+        assert_eq!(fea.parametric_points[0].coordinates, vec![1.0, 2.0, 3.0]);
+
+        assert_eq!(fea.freedoms_lists.len(), 1);
+        assert_eq!(
+            fea.freedoms_lists[0].freedoms,
+            vec!["X_TRANSLATION", "Y_TRANSLATION"]
+        );
+        assert_eq!(
+            fea.freedom_coefficients[0].freedom.as_deref(),
+            Some("X_TRANSLATION")
+        );
+        assert_eq!(fea.freedom_coefficients[0].coefficient, Some(1.5));
+        assert_eq!(
+            fea.freedom_coefficients[0].coefficient_kind.as_deref(),
+            Some("CONTEXT_DEPENDENT_MEASURE")
+        );
+        assert_eq!(fea.nodal_freedom_values[0].values, vec![Some(2.0), None]);
+        assert_eq!(fea.nodal_freedom_actions[0].values, vec![Some(-3.0)]);
+        assert_eq!(
+            fea.nodal_freedom_actions[0].action_type.as_deref(),
+            Some("APPLIED_LOADS")
+        );
+        assert_eq!(fea.constraints[0].controls, vec![17]);
+        assert_eq!(fea.constraints[0].node_group, Some(32));
+        assert_eq!(fea.constraints[0].freedoms, vec![34]);
+        assert_eq!(
+            fea.constraints[0].description.as_deref(),
+            Some("constraint")
+        );
+        assert_eq!(fea.constraint_values[0].values, vec![Some(0.0)]);
+
+        assert_eq!(fea.material_properties.len(), 3);
+        let density = &fea.material_properties[0];
+        assert_eq!(density.kind, FeaMaterialPropertyKind::MassDensity);
+        assert_eq!(density.scalar, Some(0.5));
+        let elasticity = &fea.material_properties[1];
+        assert_eq!(elasticity.kind, FeaMaterialPropertyKind::LinearElasticity);
+        assert_eq!(
+            elasticity.tensor_kind.as_deref(),
+            Some("FEA_ISOTROPIC_SYMMETRIC_TENSOR4_3D")
+        );
+        assert_eq!(elasticity.constants, vec![1000.0, 0.3]);
+        let thermal = &fea.material_properties[2];
+        assert_eq!(thermal.kind, FeaMaterialPropertyKind::ThermalExpansion);
+        assert_eq!(thermal.constants, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(
+            fea.material_property_representations[0].dependent_environment,
+            Some(12)
+        );
+        assert_eq!(fea.element_materials[0].material_id.as_deref(), Some("mat"));
+        assert_eq!(fea.element_materials[0].properties, vec![39, 40, 41, 42]);
+
+        assert_eq!(
+            fea.element_descriptors[0].topology_order.as_deref(),
+            Some("LINEAR")
+        );
+        assert_eq!(
+            fea.element_descriptors[0].purposes,
+            vec!["STRESS_DISPLACEMENT", "Custom"]
+        );
+        assert_eq!(
+            fea.element_descriptors[0].shape.as_deref(),
+            Some("TETRAHEDRON")
+        );
+        assert_eq!(fea.elements[0].nodes, vec![29, 30]);
+        assert_eq!(fea.elements[0].descriptor, Some(44));
+        assert_eq!(fea.elements[0].material, Some(43));
+        assert_eq!(fea.element_groups.len(), 2);
+        assert!(!fea.element_groups[0].volume_3d);
+        assert!(fea.element_groups[1].volume_3d);
+        assert_eq!(fea.element_groups[0].elements, vec![45]);
+        assert_eq!(fea.analysis_items[0].item, Some(45));
+        assert_eq!(
+            fea.element_geometric_relationships[0].aspect.as_deref(),
+            Some("VOLUME")
+        );
+        assert_eq!(fea.volume_element_locations[0].point, Some(28));
+        let value = &fea.volume_values_and_locations[0];
+        assert_eq!(
+            value.value_kind.as_deref(),
+            Some("ANISOTROPIC_SYMMETRIC_TENSOR2_3D")
+        );
+        assert_eq!(value.constants, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(value.location, Some(50));
+        assert_eq!(value.coordinate_system, Some(26));
+        let variables = &fea.volume_variable_values[0];
+        assert_eq!(variables.state, Some(23));
+        assert_eq!(variables.group, Some(47));
+        assert_eq!(variables.flag, Some(false));
+        assert_eq!(variables.values, vec![51]);
+        assert_eq!(
+            variables.variable_kind.as_deref(),
+            Some("VOLUME_TENSOR2_3D_VARIABLE")
+        );
+        assert_eq!(variables.variable.as_deref(), Some("STRESS"));
+        let boundary = &fea.boundary_variable_values[0];
+        assert_eq!(boundary.state, Some(14));
+        assert_eq!(boundary.element, Some(45));
+        assert_eq!(boundary.value_kind.as_deref(), Some("SCALAR"));
+        assert_eq!(boundary.value, Some(100.0));
+        assert_eq!(boundary.variable.as_deref(), Some("PRESSURE"));
+        assert_eq!(boundary.index, Some(3));
+        assert_eq!(boundary.coordinate_system, Some(27));
+        assert_eq!(fea.mass_measures[0].value, Some(2.5));
+        assert_eq!(fea.mass_measures[0].unit, Some(1));
+    }
+}

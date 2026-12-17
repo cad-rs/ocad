@@ -20,6 +20,8 @@ cargo run -q -p xtask -- step-corpus geometry --occt     # → report/geometry_o
 cargo run -q -p xtask -- step-corpus geometry --nist --dir <语料目录>  # → report/geometry_nist.tsv
 cargo run -q -p xtask -- step-corpus feature --occt      # → report/feature_occt.tsv
 cargo run -q -p xtask -- step-corpus feature --nist --dir <语料目录>   # → report/feature_nist.tsv
+cargo run -q -p xtask -- step-corpus fea --occt          # → report/fea_occt.tsv
+cargo run -q -p xtask -- step-corpus fea --nist --dir <语料目录>       # → report/fea_nist.tsv
 cargo run -q -p xtask -- step-corpus mapping --occt     # → report/mapping_occt.tsv
 cargo run -q -p xtask -- step-corpus mapping --nist --dir <语料目录>  # → report/mapping_nist.tsv
 cargo run -q -p xtask -- step-corpus write-roundtrip --occt
@@ -32,15 +34,15 @@ cargo run -q -r -p xtask -- step-heal --corpus --occt --dir <语料目录>   # r
 状态含义: **Read** = 读侧已支持 (几何/拓扑/装配/单位/样式/结构); **Gap** = 存在即丢失 (几何/结构损失);
 **Ignore** = 设计上跳过的非几何管理/呈现元数据; **Unknown** = 待分诊。
 
-## 2. 当前基线 (2026-12-17, `0.94` 后)
+## 2. 当前基线 (2026-12-17, `0.95` 后)
 
 ### 2.1 语料规模与实体分类
 
 | 语料 | 文件 | 解析 | 实体实例 | 不同关键字 | Read | Gap | Ignore | Unknown |
 |---|---|---|---|---|---|---|---|---|
-| OCCT 336 件 | 336 | 335 | 19460 | 404 | 14727 / 251 | 90 / 45 | 4643 / 108 | 0 |
+| OCCT 336 件 | 336 | 335 | 19460 | 404 | 14817 / 296 | 0 / 0 | 4643 / 108 | 0 |
 | 主库 27 件 | 27 | 27 | 996 | 78 | 844 / 67 | 0 | 152 / 11 | 0 |
-| NIST 33 件 | 33 | 33 | 3291 | 244 | 2547 / 176 | 2 / 1 | 742 / 67 | 0 |
+| NIST 33 件 | 33 | 33 | 3291 | 244 | 2549 / 177 | 0 / 0 | 742 / 67 | 0 |
 
 ### 2.2 质量门 (逐件)
 
@@ -51,10 +53,11 @@ cargo run -q -r -p xtask -- step-heal --corpus --occt --dir <语料目录>   # r
 | Annotation 展示读取 (`step-corpus annotation`) | NIST: models 162 / views 56 / cameras 139 / callouts 840 / occurrences 1296 / symbols 16 / leaders 150 / tessellated_curve_sets 4975 / tessellated_geometric_sets 778 / complex_triangulated_surface_sets 1248 (0 errors); OCCT: models 154 / cameras 65 / callouts 186 / occurrences 930 / texts 219 / composite_texts 23 / symbols 294 / associations 38 / drawings 86 / tessellated_curve_sets 6084 / tessellated_geometric_sets 150 / complex_triangulated_surface_sets 69 (1 parse reject bug32314 不变) |
 | CSG/线框/表示读取 (`step-corpus geometry`) | NIST 全 0 (0 errors); OCCT: csg_primitives **4** / boolean_results **4** / circular_closed_profiles **3** / connected_edge_sets **34** / edge_based_wireframe_models **4** / wireframe_representations **24** (1 parse reject bug32314 不变) |
 | Feature/history 读取 (`step-corpus feature`) | NIST: constructive_geometry_representations 22 / constructive_geometry_relationships 22 / feature_shape_aspects 23 / apll_points 473 其余 0 (0 errors); OCCT: constructive_geometry_representations 10 / constructive_geometry_relationships 9 / feature_component_definitions 9 / feature_relations 17 / feature_shape_aspects 8 / operation_sequences 2 / imported_reference_elements 2 / functional_history_models 2 / parametric_extrusions 2 / edge_blends 4 / make_from_usage_options 1 / product_formation_relationships 4 / apll_points 0 (1 parse reject bug32314 不变) |
+| FEA 读取 (`step-corpus fea`) | NIST: mass_measures 2 其余 0 (0 errors); OCCT: models 3 / model_definitions 3 / data_environments 3 / controls 3 / control_steps 5 / load_processes 5 / control_result_relationships 3 / states 17 / output_request_states 3 / state_relationships 11 / results 3 / result_sub_steps 3 / structural_response_properties 3 / structural_response_representations 3 / nodes 1288 / node_sets 3 / node_groups 6 / coordinate_systems 12 / arbitrary_coordinate_systems 1 / parametric_points 22 / elements 2620 / element_descriptors 5 / element_groups 8 / element_materials 3 / material_properties 7 / material_property_representations 7 / element_geometric_relationships 3 / analysis_items 3 / volume_element_locations 21 / volume_values_and_locations 11565 / volume_variable_values 2310 / boundary_variable_values 16 / freedoms_lists 14 / freedom_coefficients 42 / nodal_freedom_values 1578 / nodal_freedom_actions 2 / constraints 8 / constraint_values 8 / mass_measures 2 (1 parse reject bug32314 不变) |
 | PMI 语义读取 (`step-corpus pmi`) | NIST 16 件 AP242 PMI: **dimensions 263 (+2 angular) / tolerances 362 / datums 114 / datum targets 21 / annotation planes 842 / shape_aspects 3513 / shape_aspect_relationships 2344 / limits_and_fits 6 / measure_qualifications 212 / value_ranges 0 / tolerance_relationships 42 / item_usages 54 / characterized_items 561** (0 errors); OCCT 336 件: dimensions 40 (+1 value_range) / tolerances 19 / datums 6 / target datums 0 / annotation planes 10 / shape_aspects 856 / shape_aspect_relationships 17 / limits_and_fits 0 / measure_qualifications 14 / value_ranges 1 / tolerance_relationships 0 / item_usages 16 / characterized_items 150 (bug32314 parse reject 1 不变) |
-| OCCT write-roundtrip (flat) | 0.93 基线 6b68551: **324 clean + 11 no_brep + 1 failed** (计 336 件; 0.86 tessellated 读侧清零 5 件 no_brep; 0.87 修正 trj4 共享 formation 双定义实例化 9→11 体; 唯一失败 bug32314 损坏解析拒收)。**0.94 验证在并行上游 90d5729 (modeling/topoalgo/domain/measure/surface 重构) 上实测 323 clean + 11 no_brep + 2 failed** (新增 `trj3_s1-md-214` volume 1.172e-1 失配; 属上游回归待并行片修复) |
+| OCCT write-roundtrip (flat) | 0.93 基线 6b68551: **324 clean + 11 no_brep + 1 failed** (计 336 件; 0.86 tessellated 读侧清零 5 件 no_brep; 0.87 修正 trj4 共享 formation 双定义实例化 9→11 体; 唯一失败 bug32314 损坏解析拒收)。**0.94 验证在并行上游 90d5729 (modeling/topoalgo/domain/measure/surface 重构) 上实测 323 clean + 11 no_brep + 2 failed** (新增 `trj3_s1-md-214` volume 1.172e-1 失配; 属上游回归待并行片修复)。**0.95 实测 323 clean + 11 no_brep + 2 failed (仍为 bug32314 + trj3_s1-md-214 volume 上游回归)** |
 | OCCT write-roundtrip (`--assembly` 树写模式) | 0.93 基线 6b68551: **324 clean + 11 no_brep + 1 failed** (0.87 清零 trj4_s1-ai-214 共享 formation 产品链与 bug31292 丢弃体包围盒; 仅剩 bug32314 损坏解析拒收, 与 flat 完全同水位)。**0.94 在 90d5729 上游回归下实测 324 clean + 11 no_brep + 1 failed (仍仅 bug32314 解析拒收)** |
-| OCCT step-heal (release) | 0.93 基线 6b68551: 660 例 **630 clean / 30 failed** (volume 幅值失配 ×29 + parse ×1; 0.87–0.93 结果不变; 批跑已改 rayon 文件/双注入并行, 0.87 batch 71.5s → 0.88 79.6s → 0.89 86.8s → 0.90 88.6s → 0.91 105.6s → 0.92 69.7s → 0.93 69.1s)。**0.94 在并行上游 90d5729 上实测 660 例 555 clean / 105 failed (batch 69.9s, volume/domain 回归待并行片修复)**; 含 PMI+annotation+mapping+tessellated/CSG/线框/feature 提取 |
+| OCCT step-heal (release) | 0.93 基线 6b68551: 660 例 **630 clean / 30 failed** (volume 幅值失配 ×29 + parse ×1; 0.87–0.93 结果不变; 批跑已改 rayon 文件/双注入并行, 0.87 batch 71.5s → 0.88 79.6s → 0.89 86.8s → 0.90 88.6s → 0.91 105.6s → 0.92 69.7s → 0.93 69.1s)。**0.94 在并行上游 90d5729 上实测 660 例 555 clean / 105 failed (batch 69.9s, volume/domain 回归待并行片修复)**; **0.95 实测 660 例 555 clean / 105 failed (batch 94.2s, 同一上游 volume/domain 回归)**; 含 PMI+annotation+mapping+tessellated/CSG/线框/feature/FEA 提取 |
 | 主库 flat / NIST flat / assembly / import / heal 56 例 | 27/27 · 33 clean · 27 clean · 0 failed · 56/56 |
 
 OCCT flat 剩余 1 条失败: `bug32314_corrupted.stp` (解析拒绝) + 11 no_brep: 10 仅轴系空 shape rep (`trj4_xr1-*` ×6 /
@@ -86,7 +89,7 @@ assembly 0.87 起无额外失败 (原 `trj4_s1-ai-214` 共享 formation 双定�
 | **Annotation/Drawing** `draughting_*` `text_*` `symbol_*` `*_callout` `camera_*` 等 | **部分 (0.89/0.91)** | 读侧 0.89: draughting model/视图相机/视图体/callout 与关系/annotation occurrence/文本与复合文本/符号与目标/leader/字体/drawing 管理记录; annotation family 两语料 **Gap 清零** (OCCT Read 783/56, NIST Read 242/23); 0.91 补齐 tessellated annotation 几何集合记录 (tessellated 族 Gap 清零); 写回与 annotation 展示几何实例化/渲染未做 |
 | **设计特征/参数化历史 (AP242)** `feature_*` `parametric_*` `construction_history_*` `constructive_geometry_*` | **读侧完成 (0.94)** | 0.94 新增 `FeatureModel`: constructive geometry representation/relationship、feature component definition、feature component/shape defining/shape aspect associativity relationships、path/hole bottom/centre of symmetry shape aspects、operation sequence、imported reference element、functional parametric history model、parametric extruded face solid、fixed-radius edge blend fillet、make-from usage option、product definition formation relationship、APLL point/with surface; **feature 族两语料 Gap 清零** (OCCT Read 47/18, NIST Read 58/8); 余 history 写回/求值与 AP242 专有 7 实体的 schema 级校验 |
 | **Kinematics** | **缺口 (kinematics)** | 语料 0 出现 (schema 域仍补) |
-| **FEA** `node*` `element_*` `nodal_freedom*` `structural_response_*` | **缺口 (fea)** | OCCT 90 / 45, NIST 2 / 1 |
+| **FEA** `node*` `element_*` `nodal_freedom*` `structural_response_*` 等 | **读侧完成 (0.95)** | 0.95 新增 `FeaModel`: 模型/控制/状态/结果/结构响应、节点/节点集与组/坐标系统/参数点、体单元/描述符/组/材料与材料属性/表示、单元几何关系/分析项、体单元位置与结果值/变量值/边界值、自由度列表与系数、nodal freedom values/action、单点约束及值、mass measure; **FEA 族两语料 Gap 清零** (OCCT Read 90/45, NIST Read 2/1); 余 FEA 求解/网格构建/写回与 kinematics schema |
 
 ## 4. 缺口台账 (按文件命中排序, 来自 `step_coverage_occt.tsv` / `_nist.tsv`)
 
@@ -118,6 +121,7 @@ assembly 0.87 起无额外失败 (原 `trj4_s1-ai-214` 共享 formation 双定�
 | tessellated | 37 / 11 / **Read 37/11, Gap 0** | 83 / 10 / **Read 83/10, Gap 0** |
 | pmi | **Read 166 / 31, Gap 0** | **Read 433 / 59, Gap 0** |
 | annotation | **Read 783 / 56, Gap 0** | **Read 242 / 23, Gap 0** |
+| fea | **Read 90 / 45, Gap 0** | **Read 2 / 1, Gap 0** |
 | feature | **Read 47 / 18, Gap 0** | **Read 58 / 8, Gap 0** |
 | fea | 90 / 45 / `control_linear_static_analysis_step` 3 | 2 / 1 |
 | kinematics | 0 | 0 |
@@ -134,7 +138,7 @@ assembly 0.87 起无额外失败 (原 `trj4_s1-ai-214` 共享 formation 双定�
 6. ~~**PMI/GD&T 域读侧**~~ — 0.88 首片 (尺寸/几何公差/基准与基准目标/annotation plane) + 0.92 补齐 (角度尺寸/位置、limits_and_fits、value_range、measure_qualification、tolerance relationship、shape aspect 子类与关系、item usage、characterized item), **pmi 族两语料 Gap 清零** (OCCT Read 166/31, NIST Read 433/59); 余 PMI 写回、MeasureQualification 与 complex QRI 互链/qualifier 数值化
 7. **Annotation/Drawing 域** — 0.89 读侧首片完成 (draughting model/视图相机/callout/occurrence/文本/符号/leader/字体/drawing 管理; annotation family 两语料 Gap 清零, OCCT Read 783/56, NIST Read 242/23); 0.91 补齐 tessellated annotation 几何集合记录 (complex/curve/geometric set + 重定位); 余 annotation 展示几何实例化/渲染与写回
 8. ~~**Feature/History (AP242)**~~ — 0.94 读侧完成 (constructive geometry、feature components/relations、shape aspects、operation sequence、imported reference、parametric extrusion、edge blend、make-from option、product formation relationship、APLL point), feature 族两语料 Gap 清零; 余 history 写回/求值与 schema 级约束
-9. **FEA / Kinematics** — 下一优先 (唯一剩余 Gap: OCCT FEA 90/45, NIST `mass_measure_with_unit` 2/1; kinematics 语料 0 出现, 按 schema 补齐)
+9. ~~**FEA 读侧**~~ — 0.95 完成 (全部 45 关键字结构化读取, FEA 族两语料 Gap 清零; 两语料实体 Gap 全清零); 余 FEA 求解/网格构建/写回; **Kinematics schema 待补** (语料 0 出现, 按 StepKinematics 域补齐)
 10. **heal 幅值保真 ×29** — 反向源件修复后 |out|≠|ref|
 11. **噪声尾** — 0.83 修 3 条 (loop 不连接 trj3_s1-al-214 / record missing bug31292 bug33665) + 0.84 修体积漂移 (`trj5_s1-in-214`, 圆柱面环首母线 u 展开); 剩余 flat 1 条: parse 拒绝 (`bug32314_corrupted` — 多处字节损坏, 拒收保留); assembly 附加 2 条 (trj4_s1-ai-214 / bug31292) 已在 0.87 清零
 

@@ -64,6 +64,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "mapping" => cmd_mapping(&args[1..]),
         "geometry" => cmd_geometry(&args[1..]),
         "feature" => cmd_feature(&args[1..]),
+        "fea" => cmd_fea(&args[1..]),
         "write-roundtrip" => cmd_write_roundtrip(&args[1..]),
         "mesh" => crate::step_mesh::run(&args[1..]),
         "coverage" => crate::step_coverage::run(&args[1..]),
@@ -72,7 +73,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask step-corpus <fetch|report|diff|import|pmi|annotation|geometry|feature|write-roundtrip|mesh> [...]\
+    "usage: cargo xtask step-corpus <fetch|report|diff|import|pmi|annotation|geometry|feature|fea|write-roundtrip|mesh> [...]\
      \n  fetch  [--dir DIR] [--rev REV] [--nist]\
      \n  report [--dir DIR] [--out DIR]\
      \n  diff   --old DIR --new DIR [--out FILE]\
@@ -1036,6 +1037,129 @@ struct PmiRow {
     item_usages: usize,
     characterized_items: usize,
     error: Option<String>,
+}
+
+/// Summarizes finite-element analysis records extracted from each corpus
+/// file.
+fn cmd_fea(args: &[String]) -> Result<(), String> {
+    let mut dir = default_dir();
+    let mut out: Option<PathBuf> = None;
+    let mut filter: Option<String> = None;
+    let mut with_nist = false;
+    let mut with_occt = false;
+    let mut occt_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => dir = PathBuf::from(take_value(args, &mut i, "--dir")?),
+            "--out" => out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--filter" => filter = Some(take_value(args, &mut i, "--filter")?),
+            "--nist" => with_nist = true,
+            "--occt" => with_occt = true,
+            "--occt-dir" => occt_dir = Some(PathBuf::from(take_value(args, &mut i, "--occt-dir")?)),
+            other => return Err(format!("unknown fea argument {other}")),
+        }
+        i += 1;
+    }
+    let source = corpus_source(with_nist, with_occt, occt_dir)?;
+    let out_path = out.unwrap_or_else(|| {
+        dir.join("report").join(match &source {
+            CorpusSource::Nist => "fea_nist.tsv",
+            CorpusSource::Occt(_) => "fea_occt.tsv",
+            CorpusSource::Repo => "fea.tsv",
+        })
+    });
+    let candidates: Vec<(String, String, PathBuf)> = corpus_parts(&dir, &source)?
+        .into_iter()
+        .map(|part| (part.rel, part.kind, part.path))
+        .collect();
+    let mut text = String::from(
+        "part\tkind\tmodels\tmodel_definitions\tdata_environments\tcontrols\tcontrol_steps\tload_processes\tcontrol_result_relationships\tstates\toutput_request_states\tstate_relationships\tresults\tresult_sub_steps\tstructural_response_properties\tstructural_response_representations\tnodes\tnode_sets\tnode_groups\tcoordinate_systems\tarbitrary_coordinate_systems\tparametric_points\telements\telement_descriptors\telement_groups\telement_materials\tmaterial_properties\tmaterial_property_representations\telement_geometric_relationships\tanalysis_items\tvolume_element_locations\tvolume_values_and_locations\tvolume_variable_values\tboundary_variable_values\tfreedoms_lists\tfreedom_coefficients\tnodal_freedom_values\tnodal_freedom_actions\tconstraints\tconstraint_values\tmass_measures\terrors\n",
+    );
+    let mut totals = [0usize; 39];
+    let mut errors = 0usize;
+    let mut parts = 0usize;
+    for (part, kind, path) in &candidates {
+        if let Some(filter) = &filter {
+            if !part.contains(filter.as_str()) {
+                continue;
+            }
+        }
+        parts += 1;
+        let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        match parse_step(&bytes) {
+            Ok(file) => {
+                let features = file.fea();
+                let values = [
+                    features.models.len(),
+                    features.model_definitions.len(),
+                    features.data_environments.len(),
+                    features.controls.len(),
+                    features.control_steps.len(),
+                    features.load_processes.len(),
+                    features.control_result_relationships.len(),
+                    features.states.len(),
+                    features.output_request_states.len(),
+                    features.state_relationships.len(),
+                    features.results.len(),
+                    features.result_sub_steps.len(),
+                    features.structural_response_properties.len(),
+                    features.structural_response_representations.len(),
+                    features.nodes.len(),
+                    features.node_sets.len(),
+                    features.node_groups.len(),
+                    features.coordinate_systems.len(),
+                    features.arbitrary_coordinate_systems.len(),
+                    features.parametric_points.len(),
+                    features.elements.len(),
+                    features.element_descriptors.len(),
+                    features.element_groups.len(),
+                    features.element_materials.len(),
+                    features.material_properties.len(),
+                    features.material_property_representations.len(),
+                    features.element_geometric_relationships.len(),
+                    features.analysis_items.len(),
+                    features.volume_element_locations.len(),
+                    features.volume_values_and_locations.len(),
+                    features.volume_variable_values.len(),
+                    features.boundary_variable_values.len(),
+                    features.freedoms_lists.len(),
+                    features.freedom_coefficients.len(),
+                    features.nodal_freedom_values.len(),
+                    features.nodal_freedom_actions.len(),
+                    features.constraints.len(),
+                    features.constraint_values.len(),
+                    features.mass_measures.len(),
+                ];
+                for (total, value) in totals.iter_mut().zip(values) {
+                    *total += value;
+                }
+                let _ = write!(text, "{part}\t{kind}");
+                for value in values {
+                    let _ = write!(text, "\t{value}");
+                }
+                text.push_str("\t\n");
+            }
+            Err(error) => {
+                errors += 1;
+                let error = error.replace(['\t', '\n', '\r'], " ");
+                let _ = writeln!(
+                    text,
+                    "{part}\t{kind}\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t{error}"
+                );
+            }
+        }
+    }
+    fs::create_dir_all(out_path.parent().unwrap_or_else(|| Path::new(".")))
+        .map_err(|e| format!("cannot create report directory: {e}"))?;
+    fs::write(&out_path, text).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+    let total: usize = totals.iter().sum();
+    println!(
+        "step-corpus fea: parts={} records={} errors={}",
+        parts, total, errors
+    );
+    println!("wrote {}", out_path.display());
+    Ok(())
 }
 
 /// Summarizes feature and construction-history records extracted from each
