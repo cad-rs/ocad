@@ -17,6 +17,7 @@ pub mod brep;
 pub mod error;
 pub mod geom;
 pub mod lexer;
+pub mod mapping;
 pub mod metadata;
 pub mod parser;
 pub mod pmi;
@@ -45,6 +46,9 @@ pub use geom::{
     SurfaceCurveRecord, VertexLoopRecord, VertexPointRecord,
 };
 pub use lexer::{Lexer, Token};
+pub use mapping::{
+    MappedItemRecord, MappingModel, MappingTransform, MappingTransform2D, RepresentationMapRecord,
+};
 pub use metadata::{ColourRgb, LayerRecord, MetadataModel, StyledItemRecord};
 pub use parser::{Driver, Entity, EntitySink, Param};
 pub use pmi::{

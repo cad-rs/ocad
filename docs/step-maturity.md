@@ -16,6 +16,8 @@ cargo run -q -p xtask -- step-corpus pmi --occt        # → report/pmi_occt.tsv
 cargo run -q -p xtask -- step-corpus pmi --nist --dir <语料目录>  # → report/pmi_nist.tsv
 cargo run -q -p xtask -- step-corpus annotation --occt   # → report/annotation_occt.tsv
 cargo run -q -p xtask -- step-corpus annotation --nist --dir <语料目录> # → report/annotation_nist.tsv
+cargo run -q -p xtask -- step-corpus mapping --occt     # → report/mapping_occt.tsv
+cargo run -q -p xtask -- step-corpus mapping --nist --dir <语料目录>  # → report/mapping_nist.tsv
 cargo run -q -p xtask -- step-corpus write-roundtrip --occt
 cargo run -q -p xtask -- step-corpus write-roundtrip --occt --assembly
 cargo run -q -r -p xtask -- step-heal --corpus --occt --dir <语料目录>   # release 构建 ~5 分钟
@@ -26,26 +28,27 @@ cargo run -q -r -p xtask -- step-heal --corpus --occt --dir <语料目录>   # r
 状态含义: **Read** = 读侧已支持 (几何/拓扑/装配/单位/样式/结构); **Gap** = 存在即丢失 (几何/结构损失);
 **Ignore** = 设计上跳过的非几何管理/呈现元数据; **Unknown** = 待分诊。
 
-## 2. 当前基线 (2026-12-17, `0.89` 后)
+## 2. 当前基线 (2026-12-17, `0.90` 后)
 
 ### 2.1 语料规模与实体分类
 
 | 语料 | 文件 | 解析 | 实体实例 | 不同关键字 | Read | Gap | Ignore | Unknown |
 |---|---|---|---|---|---|---|---|---|
-| OCCT 336 件 | 336 | 335 | 19460 | 404 | 14402 / 210 | 394 / 84 | 4664 / 110 | 0 |
+| OCCT 336 件 | 336 | 335 | 19460 | 404 | 14638 / 218 | 179 / 78 | 4643 / 108 | 0 |
 | 主库 27 件 | 27 | 27 | 996 | 78 | 844 / 67 | 0 | 152 / 11 | 0 |
-| NIST 33 件 | 33 | 33 | 3291 | 244 | 2342 / 153 | 207 / 24 | 742 / 67 | 0 |
+| NIST 33 件 | 33 | 33 | 3291 | 244 | 2389 / 156 | 160 / 21 | 742 / 67 | 0 |
 
 ### 2.2 质量门 (逐件)
 
 | 门 | 结果 |
 |---|---|
 | OCCT import | bodies **699** built / 1 failed; sheets 597 / 0 failed |
+| 映射读取 (`step-corpus mapping`) | NIST: representation_maps 159 / mapped_items 159 / camera_images 0 / resolved_transforms 147 (0 errors); OCCT: 399 / 375 / 69 / 304 (bug32314 1 parse reject 不变) |
 | Annotation 展示读取 (`step-corpus annotation`) | NIST: models 162 / views 56 / cameras 139 / callouts 840 / occurrences 1296 / symbols 16 / leaders 150 (0 errors); OCCT: models 154 / cameras 65 / callouts 186 / occurrences 930 / texts 219 / composite_texts 23 / symbols 294 / associations 38 / drawings 86 (1 parse reject bug32314 不变) |
 | PMI 语义读取 (`step-corpus pmi`) | NIST 16 件 AP242 PMI: **dimensions 261 / tolerances 362 / datums 114 / datum targets 21 / annotation-plane associations 842** (0 errors); OCCT 336 件: 39 / 19 / 6 / 0 / 10 (bug32314 parse reject 1 不变) |
 | OCCT write-roundtrip (flat) | **324 clean + 11 no_brep + 1 failed** (计 336 件; 0.86 tessellated 读侧清零 5 件 no_brep; 0.87 修正 trj4 共享 formation 双定义实例化 9→11 体; 剩余唯一失败: bug32314 损坏解析拒收) |
 | OCCT write-roundtrip (`--assembly` 树写模式) | **324 clean + 11 no_brep + 1 failed** (0.87 清零 trj4_s1-ai-214 共享 formation 产品链与 bug31292 丢弃体包围盒; 仅剩 bug32314 损坏解析拒收, 与 flat 完全同水位) |
-| OCCT step-heal (release) | 660 例 **630 clean / 30 failed** (volume 幅值失配 ×29 + parse ×1; 0.87/0.88/0.89 结果不变; 批跑已改 rayon 文件/双注入并行, 0.87 batch 71.5s → 0.88 79.6s → 0.89 86.8s 含 PMI+annotation 提取) |
+| OCCT step-heal (release) | 660 例 **630 clean / 30 failed** (volume 幅值失配 ×29 + parse ×1; 0.87/0.88/0.89/0.90 结果不变; 批跑已改 rayon 文件/双注入并行, 0.87 batch 71.5s → 0.88 79.6s → 0.89 86.8s → 0.90 88.6s 含 PMI+annotation+mapping 提取) |
 | 主库 flat / NIST flat / assembly / import / heal 56 例 | 27/27 · 33 clean · 27 clean · 0 failed · 56/56 |
 
 OCCT flat 剩余 1 条失败: `bug32314_corrupted.stp` (解析拒绝) + 11 no_brep: 10 仅轴系空 shape rep (`trj4_xr1-*` ×6 /
@@ -71,7 +74,7 @@ assembly 0.87 起无额外失败 (原 `trj4_s1-ai-214` 共享 formation 双定�
 | 修复链 (H-01..H-12) | 成熟 | 语料 660 例 95% clean; 剩余为幅值保真缺口 ×29 |
 | **松散/线框几何** `geometric_set` `geometric_curve_set` `curve_bounded_surface` `polyline` `composite_curve` `composite_curve_segment` `outer_boundary_curve` `boundary_curve` | 成熟 (0.85) | 读+写: 松散边/点/曲线边界曲面面; 无界 LINE 跳过 (bug27333 仍 no_brep); 无 MAPPED_ITEM 实例变换 |
 | **曲面构造类剩余** `connected_edge_set` `edge_based_wireframe_model` `boolean_result` `right_circular_cone/cylinder` `circular_closed_profile` | **缺口 (geometry)** | 0.85 后剩余 OCCT: 16 实例 / 6 关键字; NIST: 0 |
-| **装配映射** `MAPPED_ITEM` / `REPRESENTATION_MAP` | **缺口 (assembly, 低优先)** | 95 文件出现但语料调研为标注/呈现映射 (§4.2 注), 当前无几何丢失; 参考四家均已实现 |
+| **装配映射** `MAPPED_ITEM` / `REPRESENTATION_MAP` | **部分 (0.90)** | 读侧: `REPRESENTATION_MAP`/`CAMERA_USAGE` + `MAPPED_ITEM`/复杂 camera image 结构化记录与 2D/3D `target*origin⁻¹` 变换解析 (assembly family 两语料 Gap 清零: OCCT Read 28, NIST Read 16); 未递归实例化 mapped representation 几何/写回 |
 | **Tessellated 几何** `TESSELLATED_SOLID`/`TESSELLATED_SHELL`/`TRIANGULATED_FACE`/`COMPLEX_TRIANGULATED_FACE`/`COORDINATES_LIST` | 部分 (0.86/0.89) | 读侧: 三角网格转 faceted 平面 B-rep (共享顶点/边; solid/shell/sheet), `tessellated_annotation_occurrence` 0.89 入 Read; 写侧为 B-rep; 剩余 Gap: `complex_triangulated_surface_set`/`tessellated_geometric_set`/`tessellated_curve_set`/`repositioned_tessellated_item` (OCCT 10 实例/4 关键字, NIST 43/4) 与 native tessellated 写回; 当前 tessellated 族 Read 27/7 (OCCT), 40/6 (NIST) |
 | **PMI/GD&T** `geometric_tolerance*` `dimensional_*` `datum*` `*_tolerance` `annotation_plane` 等 | **部分 (0.88)** | 读侧 0.88: 尺寸 (plus/minus)、几何公差 (复杂实例/修饰符/公差带/基准系统)、datum/target、annotation plane + DMIA 关联; NIST pmi Read 376/51, Gap 60/9; OCCT Read 158/27, Gap 8/4; 余写回与 `measure_qualification`/`value_range`/`limits_and_fits`/`angular_location|size`/`geometric_tolerance_relationship`/`characterized_item`/`item_identified_representation_usage`/`all_around_shape_aspect`/`composite_shape_aspect` 等 |
 | **Annotation/Drawing** `draughting_*` `text_*` `symbol_*` `*_callout` `camera_*` 等 | **部分 (0.89)** | 读侧 0.89: draughting model/视图相机/视图体/callout 与关系/annotation occurrence/文本与复合文本/符号与目标/leader/字体/drawing 管理记录; annotation family 两语料 **Gap 清零** (OCCT Read 783/56, NIST Read 242/23); 写回与 annotation 展示几何渲染未做; tessellated_annotation_occurrence 入 Read 使 tessellated 域同期 Read 27/7 (OCCT) 与 40/6 (NIST) |
@@ -97,9 +100,9 @@ assembly 0.87 起无额外失败 (原 `trj4_s1-ai-214` 共享 formation 双定�
 | 实体 | OCCT 文件 | NIST 文件 | 族 |
 |---|---|---|---|
 | `mapped_item` + `representation_map` | 95 | 22 | assembly |
-| `camera_image&...&mapped_item&...` (complex) | 12 | — | assembly |
+| `camera_image&...&mapped_item&...` (complex) | 23 | — | assembly |
 
-> 语料调研 (0.82): 95 文件出现 MAPPED_ITEM, 但 mapped rep 多为布局/标注/呈现 (parent 多为 DRAUGHTING_MODEL / PRESENTATION_VIEW / 空架 SHAPE_REPRESENTATION), 仅 4 文件在 shape rep 中引用且这些文件已 clean, 14 个 no_brep 的 MAPPED_ITEM 文件本身零 B-rep — 当前无几何丢失, 实现留待标注/呈现域或真装配映射样本。
+> 语料调研 (0.82): 95 文件出现 MAPPED_ITEM, 但 mapped rep 多为布局/标注/呈现 (parent 多为 DRAUGHTING_MODEL / PRESENTATION_VIEW / 空架 SHAPE_REPRESENTATION), 仅 4 文件在 shape rep 中引用且这些文件已 clean, 14 个 no_brep 的 MAPPED_ITEM 文件本身零 B-rep — 当前无几何丢失。0.90 已落地结构化映射记录与 2D/3D target*origin⁻¹ 变换 (见 tech-selection 0.90), assembly family Gap 清零。
 
 ### 4.3 Tessellated / PMI / Annotation / Feature / FEA (顶层实体摘要)
 
@@ -118,7 +121,7 @@ assembly 0.87 起无额外失败 (原 `trj4_s1-ai-214` 共享 formation 双定�
 
 1. ~~装配树写回质量~~ (0.82 + 0.87 完成; `--assembly` 324 clean / 11 no_brep / 1 failed, 与 flat 一致, 仅剩损坏解析拒收)
 2. ~~**composite_curve**~~ — 0.85 已随线框/松散几何片完成 (`GEOMETRIC_SET` / `CURVE_BOUNDED_SURFACE` 边界拆段 + 写回)
-3. **MAPPED_ITEM 读侧实例化** — 95 文件出现但语料调研为标注/呈现映射, 无几何丢失 (见 §4.2 注); 参考: springrep read.rs:459 / brepkit assembly.rs:526 / cadrs step.rs:2333 / popkern shape_reach.rs:164 均实现
+3. ~~**MAPPED_ITEM 读侧**~~ (0.90 完成结构化映射记录 + 2D/3D transform, assembly family Gap 清零; 余 mapped representation 的递归几何实例化与写回)
 4. ~~**松散几何读+写**~~ (0.85 完成: `GEOMETRIC_SET`/`GEOMETRIC_CURVE_SET`/`CURVE_BOUNDED_SURFACE`/`POLYLINE`/composite/boundary; 剩余 `connected_edge_set`/`edge_based_wireframe_model`/`boolean_result`/`right_circular_cone/cylinder`/`circular_closed_profile`)
 5. ~~**Tessellated 几何读**~~ (0.86 完成: `TESSELLATED_SOLID/SHELL` + `TRIANGULATED/COMPLEX_TRIANGULATED_FACE` -> faceted B-rep, 清零 5 件 no_brep; 剩余 tessellated 集合 `complex_triangulated_surface_set`/`tessellated_geometric_set`/`tessellated_curve_set`、`repositioned_tessellated_item` 与 native tessellated 写回; `tessellated_annotation_occurrence` 0.89 已入 Read)
 6. **PMI/GD&T 域** — 0.88 读侧首片完成 (尺寸/几何公差/基准与基准目标/annotation plane; NIST Read 376/51, Gap 60/9; OCCT Read 158/27, Gap 8/4); 余 PMI 写回、`measure_qualification`/`value_range`/`limits_and_fits`/`angular_location|size`/`geometric_tolerance_relationship`/`characterized_item_within_representation`/`item_identified_representation_usage`/`all_around_shape_aspect`/`composite_shape_aspect`

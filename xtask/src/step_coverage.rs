@@ -181,6 +181,12 @@ const READ: &[&str] = &[
     "annotation_plane",
     "draughting_model_item_association",
     "draughting_model_item_association_with_placeholder",
+    "mapped_item",
+    "representation_map",
+    "camera_usage",
+    "camera_image_3d_with_scale",
+    "camera_image_2d_with_scale",
+    "shape_representation_with_parameters",
     "drawing_definition",
     "drawing_revision",
     "drawing_sheet_revision",
@@ -246,8 +252,6 @@ const GAP: &[&str] = &[
     "curve_replica",
     "surface_replica",
     "degenerate_pcurve",
-    "mapped_item",
-    "representation_map",
     "b_spline_curve",
     "b_spline_surface",
     "oriented_face",
@@ -265,7 +269,6 @@ const GAP: &[&str] = &[
     "constructive_geometry_representation",
     "constructive_geometry_representation_relationship",
     "centre_of_symmetry",
-    "shape_representation_with_parameters",
     "feature_component_definition",
     "feature_component_relationship",
     "path_feature_component",
@@ -744,6 +747,9 @@ fn family_of(keyword: &str) -> &'static str {
         "shape_representation_relationship",
         "mapped_item",
         "representation_map",
+        "camera_usage",
+        "camera_image_3d_with_scale",
+        "camera_image_2d_with_scale",
     ];
     const UNITS: &[&str] = &[
         "si_unit",
@@ -1174,7 +1180,8 @@ mod tests {
             (Status::Read, "geometry")
         );
         assert_eq!(classify("composite_curve"), (Status::Read, "geometry"));
-        assert_eq!(classify("mapped_item"), (Status::Gap, "assembly"));
+        assert_eq!(classify("mapped_item"), (Status::Read, "assembly"));
+        assert_eq!(classify("swept_surface"), (Status::Gap, "geometry"));
         assert_eq!(classify("approval"), (Status::Ignore, "management"));
         assert_eq!(
             classify("advanced_brep_shape_representation"),
