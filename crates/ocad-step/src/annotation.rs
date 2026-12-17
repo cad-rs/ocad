@@ -216,6 +216,59 @@ pub struct CompositeTextRecord {
     pub extent: Option<(f64, f64)>,
 }
 
+/// One tessellated curve set: a coordinate table reference and the
+/// polylines drawn over it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TessellatedCurveSetRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Item name.
+    pub name: Option<String>,
+    /// Referenced `COORDINATES_LIST`.
+    pub coordinates: Option<u64>,
+    /// Point chains as one-based indices into the coordinates list, kept as
+    /// written in the file.
+    pub curves: Vec<Vec<u32>>,
+}
+
+/// One tessellated geometric set, simple or repositioned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TessellatedGeometricSetRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Set name.
+    pub name: Option<String>,
+    /// Referenced tessellated items (curve sets or surface sets).
+    pub items: Vec<u64>,
+    /// Placement reference of a repositioned set; `None` for a plain set.
+    pub location: Option<u64>,
+    /// Whether the record carries a `REPOSITIONED_TESSELLATED_ITEM` group.
+    pub repositioned: bool,
+}
+
+/// One complex triangulated surface set: a coordinate table, normals,
+/// point-index table and triangle strips/fans.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComplexTriangulatedSurfaceSetRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Item name.
+    pub name: Option<String>,
+    /// Referenced `COORDINATES_LIST`.
+    pub coordinates: Option<u64>,
+    /// Declared point-normal pair bound, when present.
+    pub pnmax: Option<u32>,
+    /// Surface normals, one per row.
+    pub normals: Vec<[f64; 3]>,
+    /// Point-index table as one-based indices into the coordinates list,
+    /// kept as written in the file.
+    pub point_index: Vec<u32>,
+    /// Triangle strips as one-based indices, kept as written.
+    pub triangle_strips: Vec<Vec<u32>>,
+    /// Triangle fans as one-based indices, kept as written.
+    pub triangle_fans: Vec<Vec<u32>>,
+}
+
 /// The annotation symbol subtype.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolKind {
@@ -444,6 +497,12 @@ pub struct AnnotationModel {
     pub texts: Vec<AnnotationTextRecord>,
     /// Composite text records in entity-id order.
     pub composite_texts: Vec<CompositeTextRecord>,
+    /// Tessellated curve sets in entity-id order.
+    pub tessellated_curve_sets: Vec<TessellatedCurveSetRecord>,
+    /// Tessellated geometric sets in entity-id order.
+    pub tessellated_geometric_sets: Vec<TessellatedGeometricSetRecord>,
+    /// Complex triangulated surface sets in entity-id order.
+    pub complex_triangulated_surface_sets: Vec<ComplexTriangulatedSurfaceSetRecord>,
     /// Symbols in entity-id order.
     pub symbols: Vec<AnnotationSymbolRecord>,
     /// Symbol targets in entity-id order.
@@ -592,6 +651,126 @@ fn planar_extent(instances: &BTreeMap<u64, Entity>, id: Option<u64>) -> Option<(
         number_param(entity.params.get(1))?,
         number_param(entity.params.get(2))?,
     ))
+}
+
+fn one_based_index(param: &Param) -> Option<u32> {
+    let value = number_param(Some(param))?;
+    if !value.is_finite() || value < 1.0 || (value - value.round()).abs() > 1e-9 {
+        return None;
+    }
+    u32::try_from(value.round() as u64).ok()
+}
+
+fn nonnegative_u32(param: Option<&Param>) -> Option<u32> {
+    let value = number_param(param)?;
+    if !value.is_finite() || value < 0.0 || (value - value.round()).abs() > 1e-9 {
+        return None;
+    }
+    u32::try_from(value.round() as u64).ok()
+}
+
+fn positive_u32_indices(param: Option<&Param>) -> Vec<u32> {
+    match param {
+        Some(Param::List(items)) => items.iter().filter_map(one_based_index).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn index_rows(param: Option<&Param>) -> Vec<Vec<u32>> {
+    match param {
+        Some(Param::List(rows)) => rows
+            .iter()
+            .filter_map(|row| match row {
+                Param::List(_) => Some(positive_u32_indices(Some(row))),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn normal_rows(param: Option<&Param>) -> Vec<[f64; 3]> {
+    match param {
+        Some(Param::List(rows)) => rows
+            .iter()
+            .filter_map(|row| {
+                let Param::List(values) = row else {
+                    return None;
+                };
+                if values.len() < 3 {
+                    return None;
+                }
+                Some([
+                    number_param(values.first())?,
+                    number_param(values.get(1))?,
+                    number_param(values.get(2))?,
+                ])
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_tessellated_curve_set(entity: &Entity) -> Option<TessellatedCurveSetRecord> {
+    if entity.keyword != "tessellated_curve_set" {
+        return None;
+    }
+    Some(TessellatedCurveSetRecord {
+        entity_id: entity.id,
+        name: string_param(entity.params.first()),
+        coordinates: reference_param(entity.params.get(1)),
+        curves: index_rows(entity.params.get(2)),
+    })
+}
+
+fn parse_tessellated_geometric_set(entity: &Entity) -> Option<TessellatedGeometricSetRecord> {
+    if !entity.keyword.contains('&') {
+        if entity.keyword != "tessellated_geometric_set" {
+            return None;
+        }
+        return Some(TessellatedGeometricSetRecord {
+            entity_id: entity.id,
+            name: string_param(entity.params.first()),
+            items: split_item_list_deep(entity.params.get(1)),
+            location: None,
+            repositioned: false,
+        });
+    }
+    if !has_group(entity, "tessellated_geometric_set") {
+        return None;
+    }
+    let repositioned = has_group(entity, "repositioned_tessellated_item");
+    let location = if repositioned {
+        top_level_references(&entity.params).first().copied()
+    } else {
+        None
+    };
+    Some(TessellatedGeometricSetRecord {
+        entity_id: entity.id,
+        name: first_string(&entity.params),
+        items: first_list_refs(&entity.params),
+        location,
+        repositioned,
+    })
+}
+
+fn parse_complex_triangulated_surface_set(
+    entity: &Entity,
+) -> Option<ComplexTriangulatedSurfaceSetRecord> {
+    if entity.keyword != "complex_triangulated_surface_set" {
+        return None;
+    }
+    let params = &entity.params;
+    Some(ComplexTriangulatedSurfaceSetRecord {
+        entity_id: entity.id,
+        name: string_param(params.first()),
+        coordinates: reference_param(params.get(1)),
+        pnmax: nonnegative_u32(params.get(2)),
+        normals: normal_rows(params.get(3)),
+        point_index: positive_u32_indices(params.get(4)),
+        triangle_strips: index_rows(params.get(5)),
+        triangle_fans: index_rows(params.get(6)),
+    })
 }
 
 fn parse_callout(entity: &Entity) -> Option<CalloutRecord> {
@@ -940,6 +1119,12 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
                     None
                 },
             });
+        } else if let Some(curves) = parse_tessellated_curve_set(entity) {
+            out.tessellated_curve_sets.push(curves);
+        } else if let Some(set) = parse_tessellated_geometric_set(entity) {
+            out.tessellated_geometric_sets.push(set);
+        } else if let Some(surface) = parse_complex_triangulated_surface_set(entity) {
+            out.complex_triangulated_surface_sets.push(surface);
         } else if let Some(symbol) = parse_symbol(entity) {
             out.symbols.push(symbol);
         } else if entity.keyword == "symbol_target" {
@@ -1239,5 +1424,59 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(callout.kind, CalloutKind::DimensionCurveDirected);
         assert_eq!(callout.name.as_deref(), Some("dim"));
         assert_eq!(callout.contents, vec![10, 15]);
+    }
+
+    #[test]
+    fn tessellated_presentation_sets_and_repositioned_items_extract() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=COORDINATES_LIST('',6,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(1.,1.,0.),(2.,0.,0.),(0.,2.,0.)));\n\
+#6=TESSELLATED_CURVE_SET('edges',#5,((1,2),(2,3,1)));\n\
+#7=COMPLEX_TRIANGULATED_SURFACE_SET('face',#5,3,((0.,0.,1.)),(1,2,3),((1,2,3),(1,3,2)),((1,2,3)));\n\
+#8=TESSELLATED_GEOMETRIC_SET('datum',(#6,#7));\n\
+#9=( GEOMETRIC_REPRESENTATION_ITEM() REPOSITIONED_TESSELLATED_ITEM(#4) REPRESENTATION_ITEM('dim') TESSELLATED_GEOMETRIC_SET((#6,#7)) TESSELLATED_ITEM() );\n\
+#10=TESSELLATED_ANNOTATION_OCCURRENCE('occ',(),#9);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let annotation = file.annotations();
+
+        assert_eq!(annotation.tessellated_curve_sets.len(), 1);
+        let curves = &annotation.tessellated_curve_sets[0];
+        assert_eq!(curves.entity_id, 6);
+        assert_eq!(curves.name.as_deref(), Some("edges"));
+        assert_eq!(curves.coordinates, Some(5));
+        assert_eq!(curves.curves, vec![vec![1, 2], vec![2, 3, 1]]);
+
+        assert_eq!(annotation.complex_triangulated_surface_sets.len(), 1);
+        let surface = &annotation.complex_triangulated_surface_sets[0];
+        assert_eq!(surface.entity_id, 7);
+        assert_eq!(surface.name.as_deref(), Some("face"));
+        assert_eq!(surface.coordinates, Some(5));
+        assert_eq!(surface.pnmax, Some(3));
+        assert_eq!(surface.normals, vec![[0.0, 0.0, 1.0]]);
+        assert_eq!(surface.point_index, vec![1, 2, 3]);
+        assert_eq!(surface.triangle_strips, vec![vec![1, 2, 3], vec![1, 3, 2]]);
+        assert_eq!(surface.triangle_fans, vec![vec![1, 2, 3]]);
+
+        assert_eq!(annotation.tessellated_geometric_sets.len(), 2);
+        let plain = &annotation.tessellated_geometric_sets[0];
+        assert_eq!(plain.entity_id, 8);
+        assert_eq!(plain.name.as_deref(), Some("datum"));
+        assert_eq!(plain.items, vec![6, 7]);
+        assert_eq!(plain.location, None);
+        assert!(!plain.repositioned);
+        let moved = &annotation.tessellated_geometric_sets[1];
+        assert_eq!(moved.entity_id, 9);
+        assert_eq!(moved.name.as_deref(), Some("dim"));
+        assert_eq!(moved.items, vec![6, 7]);
+        assert_eq!(moved.location, Some(4));
+        assert!(moved.repositioned);
+
+        let occurrence = &annotation.occurrences[0];
+        assert_eq!(occurrence.kind, OccurrenceKind::Tessellated);
+        assert_eq!(occurrence.item, Some(9));
     }
 }

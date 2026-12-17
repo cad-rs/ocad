@@ -28,11 +28,12 @@ pub mod write;
 pub use annotation::{
     AnnotationAssociationRecord, AnnotationFontRecord, AnnotationModel, AnnotationOccurrenceRecord,
     AnnotationSymbolRecord, AnnotationTextRecord, AssociationKind, CalloutKind, CalloutRecord,
-    CalloutRelationshipRecord, CameraModelRecord, CompositeTextRecord, DraughtingModelRecord,
-    DraughtingTitleRecord, DrawingDefinitionRecord, DrawingRevisionRecord,
-    DrawingSheetRevisionRecord, DrawingSheetRevisionUsageRecord, LeaderKind, LeaderLineRecord,
-    ModelViewRecord, OccurrenceKind, PlanarBoxRecord, SymbolColourRecord, SymbolKind,
-    SymbolStyleRecord, SymbolTargetRecord, ViewVolumeRecord,
+    CalloutRelationshipRecord, CameraModelRecord, ComplexTriangulatedSurfaceSetRecord,
+    CompositeTextRecord, DraughtingModelRecord, DraughtingTitleRecord, DrawingDefinitionRecord,
+    DrawingRevisionRecord, DrawingSheetRevisionRecord, DrawingSheetRevisionUsageRecord, LeaderKind,
+    LeaderLineRecord, ModelViewRecord, OccurrenceKind, PlanarBoxRecord, SymbolColourRecord,
+    SymbolKind, SymbolStyleRecord, SymbolTargetRecord, TessellatedCurveSetRecord,
+    TessellatedGeometricSetRecord, ViewVolumeRecord,
 };
 pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3};
 pub use assembly_tree::assembly_product_tree;

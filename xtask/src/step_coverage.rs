@@ -66,6 +66,10 @@ const READ: &[&str] = &[
     "tessellated_solid",
     "tessellated_shell",
     "tessellated_shape_representation",
+    "complex_triangulated_surface_set",
+    "tessellated_curve_set",
+    "tessellated_geometric_set",
+    "repositioned_tessellated_item",
     // Topology.
     "advanced_face",
     "face_surface",
@@ -1202,6 +1206,13 @@ representation_item&rational_b_spline_curve&representation_item",
             classify("tessellated_face&tessellated_geometry_representation&tessellated_item");
         assert_eq!(status, Status::Gap);
         assert_eq!(family, "tessellated");
+        // Repositioned tessellated presentation set: the read groups win.
+        assert_eq!(
+            classify(
+                "geometric_representation_item&repositioned_tessellated_item&representation_item&tessellated_geometric_set&tessellated_item"
+            ),
+            (Status::Read, "tessellated")
+        );
     }
 
     #[test]
