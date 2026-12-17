@@ -142,3 +142,4 @@ OCCT flat 剩余 5 条: `bug31292.stp` (record vertex missing) · `bug33665.step
 |---|---|---|
 | 2026-12-17 | `d9ac7e4` | 初版: coverage 工具 + 分类台账 + 三语料零 unknown; OCCT wrt 296/5, heal 634/30; 目标定为 OCCT 同等成熟度 |
 | 2026-12-17 | `33c75c1` | 0.82: 装配树写回修复 (嵌套子树/occurrence 标签/几何包围盒/PDS 引用); `--assembly` 215→296 clean, import 691→698/2; MAPPED_ITEM 语料调研注记 |
+| 2026-12-17 | `0b9e1be` | 0.83: 读侧鲁棒性 (断开环面接受/缺 bound 跳过/缺记录 solid 跳过); flat 296→299/2, assembly 296→298/3, import 698→699/1, heal 633→636 例 603→606 clean; composite_curve 语料调研并线框片 |
