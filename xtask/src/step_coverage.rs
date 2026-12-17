@@ -266,6 +266,25 @@ const READ: &[&str] = &[
     "dimension_text_associativity",
     "draughting_pre_defined_curve_font",
     "draughting_pre_defined_text_font",
+    // AP242 feature/history records.
+    "constructive_geometry_representation",
+    "constructive_geometry_representation_relationship",
+    "feature_component_definition",
+    "feature_component_relationship",
+    "shape_defining_relationship",
+    "shape_aspect_associativity",
+    "path_feature_component",
+    "parametric_extruded_face_solid",
+    "operation_sequence",
+    "imported_reference_element",
+    "hole_bottom",
+    "functional_parametric_history_model",
+    "edge_blend_fillet_fixed_radius",
+    "make_from_usage_option",
+    "product_definition_formation_relationship",
+    "centre_of_symmetry",
+    "apll_point",
+    "apll_point_with_surface",
 ];
 
 /// Known gaps: geometry or structure is lost when these are present.
@@ -280,23 +299,6 @@ const GAP: &[&str] = &[
     "oriented_face",
     "poly_loop",
     "faceted_brep",
-    // AP242 design-feature / history records.
-    "constructive_geometry_representation",
-    "constructive_geometry_representation_relationship",
-    "centre_of_symmetry",
-    "feature_component_definition",
-    "feature_component_relationship",
-    "path_feature_component",
-    "parametric_extruded_face_solid",
-    "edge_blend_fillet_fixed_radius",
-    "functional_parametric_history_model",
-    "hole_bottom",
-    "operation_sequence",
-    "make_from_usage_option",
-    "imported_reference_element",
-    "shape_defining_relationship",
-    "shape_aspect_associativity",
-    "product_definition_formation_relationship",
     // Analysis (FEA) records.
     "node",
     "node_set",
@@ -317,9 +319,6 @@ const GAP: &[&str] = &[
     "result_linear_static_analysis_sub_step",
     "data_environment",
     // Drawing view structure and leaders.
-    // AP242 location features.
-    "apll_point",
-    "apll_point_with_surface",
 ];
 
 /// Management/context data skipped by design (non-geometric).
@@ -1186,6 +1185,11 @@ mod tests {
         );
         assert_eq!(classify("composite_curve"), (Status::Read, "geometry"));
         assert_eq!(classify("boolean_result"), (Status::Read, "geometry"));
+        assert_eq!(
+            classify("constructive_geometry_representation"),
+            (Status::Read, "feature")
+        );
+        assert_eq!(classify("apll_point"), (Status::Read, "feature"));
         assert_eq!(
             classify("edge_based_wireframe_model"),
             (Status::Read, "topology")

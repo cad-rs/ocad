@@ -15,6 +15,7 @@ pub mod assembly;
 pub mod assembly_tree;
 pub mod brep;
 pub mod error;
+pub mod feature;
 pub mod geom;
 pub mod lexer;
 pub mod mapping;
@@ -39,6 +40,14 @@ pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRe
 pub use assembly_tree::assembly_product_tree;
 pub use brep::{BrepError, shell_body, shell_model_body, solid_body};
 pub use error::StepError;
+pub use feature::{
+    ApllPointRecord, ConstructiveGeometryRelationshipRecord,
+    ConstructiveGeometryRepresentationRecord, EdgeBlendFilletFixedRadiusRecord,
+    FeatureComponentDefinitionRecord, FeatureModel, FeatureRelationKind, FeatureRelationRecord,
+    FeatureShapeAspectKind, FeatureShapeAspectRecord, FunctionalParametricHistoryModelRecord,
+    ImportedReferenceElementRecord, MakeFromUsageOptionRecord, OperationSequenceRecord,
+    ParametricExtrudedFaceSolidRecord, ProductDefinitionFormationRelationshipRecord,
+};
 pub use geom::{
     Axis1Frame, AxisFrame, AxisFrame2, BooleanOperator, BooleanResultRecord, BoundRecord,
     CircularClosedProfileRecord, ConnectedEdgeSetRecord, CsgPrimitiveKind, CsgPrimitiveRecord,
