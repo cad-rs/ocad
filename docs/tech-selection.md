@@ -8719,3 +8719,12 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 - 平面线-线边界打断: 参考 plane-plane 路径使用角度容差 1e-8 (OCCT `IntTools_FaceFace::PerformPlanes` 的 `TolAng = 1e-8`), 不是 1e-12; B7 中某截面线与源边界线实际重合但数值方向差约 1.4e-10, `curve_curve::line_line` 原按 `t.angular` 判为斜交并在参数 -1.37e-5 处打断, 造成额外顶点/微边. 对平面线-线边界打断采用 `angular.max(1.0e-8)` 判平行/重叠, B7 达到 V4/E7/F4/W4.
 - 挂账 `bcommon_complex/B1`: 输入为同一球面上不同标架的两片面 (f1 半球, f41 旋转 20° 的球冠); 参考 common 返回沿两片面的 seam 弧切开的两个球面片 (V4/E7/W2/F2, 采用容器 A 的球面标架). 我们的 `sheet_same_carrier_containment` 快路径返回球冠克隆 (V3/E4/W1/F1); 关闭快路径后的布置仍缺两 seam 叠加 (E2/F1). 需后续专门处理同球面异标架片面的 seam 切割叠加.
 - 结果与验证: `bcommon_complex` 22 passed / 1 failed (B1) / 2 skipped (data), 新增 `crates/ocad-draw/tests/nbshapes_ref/boolean/bcommon_complex/` 25 个参考 JSON; simple 网格全量回归通过.
+
+## 98. Complex 布尔次片: boptuc_complex 开放壳结果包装 (2026-12-19)
+
+### 98.1 参考与根因 (规则 6)
+
+- 参考生成: `cargo xtask gen-ref-topology --grid boptuc_complex` (本机参考运行时 8.0.2 DRAW + `OCCT_DATA_DIR` 7.9.0 数据集): 60 个 shape 记录, 13 个 error 记录 (数据缺失).
+- 开放壳结果包装: 参考对两开放壳/片操作数 (SHELL>0, SOLID=0) 的 boptuc 结果保留壳容器 (SHELL=n, SOLID=0), 且每个壳是结果面按共享边连通的连通分量; 我们此前 `boolean_with_builder` 对无实体输入直接返回 `boolean` 的裸面 body (`SHELL=0`). 现在当两操作数均无实体且至少一方带壳时, 按共享边 union-find 分面连通分量构建 `Shell` (容差 t.linear), 修复 G8/G9/H1/H2/H3/H4/H5/H6/H8, 其中 H4 得 2 壳、H5 得 4 壳与参考一致.
+- 结果: `boptuc_complex` 44 passed / 16 failed / 13 skipped (data), 较本片之前 35 passed 提升 9 个.
+- 剩余挂账 (下片): H9/I2 (开放圆柱面 cut 空结果), F9 (实体 cut 空结果), E7 (相切球 cut 少面/边), C7 (近重合柱面), B5/B7/B8/B9/C2/C3/C6/D1/D4/D8 (多壳/多实体结果拓扑切分差异), G1 (边-面 Spline 载体暂不支持).

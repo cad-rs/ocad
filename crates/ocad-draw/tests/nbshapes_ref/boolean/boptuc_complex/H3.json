@@ -1,0 +1,13 @@
+{
+  "COMPOUND": 1,
+  "COMPSOLID": 0,
+  "EDGE": 15,
+  "FACE": 4,
+  "SHAPE": 37,
+  "SHELL": 1,
+  "SOLID": 0,
+  "VERTEX": 12,
+  "WIRE": 4,
+  "case": "H3",
+  "grid": "boptuc_complex"
+}

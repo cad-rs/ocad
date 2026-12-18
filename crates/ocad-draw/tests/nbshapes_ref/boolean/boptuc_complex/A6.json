@@ -1,0 +1,6 @@
+{
+  "case": "A6",
+  "error": "no nbshapes capture (result variable holds no shape?)",
+  "grid": "boptuc_complex",
+  "status": "error"
+}

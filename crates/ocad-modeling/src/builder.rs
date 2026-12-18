@@ -138,7 +138,18 @@ pub fn boolean_with_builder(
     t: &Tolerances,
 ) -> Result<Body, BoolError> {
     if a.topo().len_solids() == 0 || b.topo().len_solids() == 0 {
-        return crate::boolean::boolean(op, a, b, t);
+        let body = crate::boolean::boolean(op, a, b, t)?;
+        let shell_inputs = a.topo().len_solids() == 0
+            && b.topo().len_solids() == 0
+            && (a.topo().len_shells() > 0 || b.topo().len_shells() > 0);
+        if shell_inputs
+            && body.topo().len_faces() > 0
+            && body.topo().len_shells() == 0
+            && body.topo().len_solids() == 0
+        {
+            return Ok(wrap_open_shells(body, t));
+        }
+        return Ok(body);
     }
     if let Some(body) = crate::boolean::same_carrier_solid_containment(op, a, b, t) {
         return Ok(body);
@@ -160,6 +171,54 @@ pub fn boolean_with_builder(
         .map_err(|e| BoolError::InvalidResult(format!("split engine rejected: {e}")))?;
     let (body, _stages) = Builder::new(&engine, op, *t).build_with_history_stage_by_stage()?;
     Ok(body)
+}
+
+/// Wraps an open result's faces into one shell per edge-connected component.
+fn wrap_open_shells(mut body: Body, t: &Tolerances) -> Body {
+    let faces = body.topo().len_faces();
+    if faces == 0 {
+        return body;
+    }
+    let mut edge_faces: BTreeMap<ocad_topo::EdgeId, Vec<usize>> = BTreeMap::new();
+    for fi in 0..faces {
+        let face = FaceId(fi as u32);
+        for use_ in body.topo().iter_face_edge_uses(face) {
+            edge_faces.entry(use_.edge).or_default().push(fi);
+        }
+    }
+    let mut parent: Vec<usize> = (0..faces).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for incident in edge_faces.values() {
+        for pair in incident.windows(2) {
+            let ra = find(&mut parent, pair[0]);
+            let rb = find(&mut parent, pair[1]);
+            if ra != rb {
+                parent[rb] = ra;
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<FaceId>> = BTreeMap::new();
+    for fi in 0..faces {
+        let root = find(&mut parent, fi);
+        groups.entry(root).or_default().push(FaceId(fi as u32));
+    }
+    for component in groups.into_values() {
+        let uses = component
+            .into_iter()
+            .map(|face| FaceUse {
+                face,
+                sense: Sense::Forward,
+            })
+            .collect();
+        body.add_shell(uses, t.linear);
+    }
+    body
 }
 
 /// One candidate edge of the section body.
