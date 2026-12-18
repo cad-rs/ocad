@@ -108,9 +108,10 @@ pub use geom::{
     CsgPrimitivePlacement, CsgPrimitiveRecord, CsgPrimitiveShape, DefinitionalRepresentationRecord,
     EdgeBasedWireframeModelRecord, EdgeCurveRecord, FaceRecord, GeometryMapper, LoopRecord,
     MappedCurve, MappedDirection, MappedFile, MappedModel, MappedPoint, MappedSurface,
-    MappedVector, OrientedEdgeRecord, OrientedShellRecord, PcurveRecord, ShellModelRecord,
-    ShellRecord, SolidRecord, SurfaceCurveRecord, VertexLoopRecord, VertexPointRecord,
-    WireframeRepresentationKind, WireframeRepresentationRecord,
+    MappedVector, OrientedEdgeRecord, OrientedFaceRecord, OrientedShellRecord, PcurveRecord,
+    PolyLoopRecord, ShellModelRecord, ShellRecord, SolidRecord, SurfaceCurveRecord,
+    VertexLoopRecord, VertexPointRecord, WireframeRepresentationKind,
+    WireframeRepresentationRecord,
 };
 pub use kinematics::{
     ContextDependentKinematicLinkRecord, KinematicActuation, KinematicAnalysis, KinematicComponent,

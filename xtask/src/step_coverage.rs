@@ -447,6 +447,9 @@ const READ: &[&str] = &[
     "mechanical_design_geometric_presentation_representation",
     "mechanical_design_and_draughting_relationship",
     "offset_curve_3d",
+    "oriented_face",
+    "poly_loop",
+    "faceted_brep",
 ];
 
 /// Known gaps: geometry or structure is lost when these are present.
@@ -457,9 +460,6 @@ const GAP: &[&str] = &[
     "degenerate_pcurve",
     "b_spline_curve",
     "b_spline_surface",
-    "oriented_face",
-    "poly_loop",
-    "faceted_brep",
     // Drawing view structure and leaders.
 ];
 

@@ -1144,9 +1144,21 @@ pub(crate) fn shell_records_resolve(file: &MappedFile, boundary: u64) -> bool {
         return false;
     };
     for face_id in &shell.faces {
-        let Some(face) = records.faces.get(face_id) else {
+        let Some((face, _)) = resolve_face_use(&records, *face_id) else {
             return false;
         };
+        if face.surface == 0 {
+            let Some(points) = &face.polygon else {
+                return false;
+            };
+            if points.len() < 3
+                || points
+                    .iter()
+                    .any(|point| !matches!(file.model.point(*point), Some(MappedPoint::P3(_))))
+            {
+                return false;
+            }
+        }
         for bound_id in &face.bounds {
             let Some(bound) = records.bounds.get(bound_id) else {
                 continue;
@@ -1165,6 +1177,15 @@ pub(crate) fn shell_records_resolve(file: &MappedFile, boundary: u64) -> bool {
                         }
                     }
                 }
+            } else if let Some(poly_loop) = records.poly_loops.get(&bound.bound) {
+                if poly_loop.points.len() < 3
+                    || poly_loop
+                        .points
+                        .iter()
+                        .any(|point| !matches!(file.model.point(*point), Some(MappedPoint::P3(_))))
+                {
+                    return false;
+                }
             } else if let Some(vertex_loop) = records.vertex_loops.get(&bound.bound) {
                 if !records.vertex_points.contains_key(&vertex_loop.vertex) {
                     return false;
@@ -1177,13 +1198,36 @@ pub(crate) fn shell_records_resolve(file: &MappedFile, boundary: u64) -> bool {
     true
 }
 
+fn resolve_face_use<'a>(records: &RecordIndex<'a>, id: u64) -> Option<(&'a FaceRecord, bool)> {
+    let mut current = id;
+    let mut flip = false;
+    let mut seen = BTreeSet::new();
+    for _ in 0..32 {
+        if !seen.insert(current) {
+            return None;
+        }
+        if let Some(oriented) = records.oriented_faces.get(&current) {
+            if !oriented.orientation {
+                flip = !flip;
+            }
+            current = oriented.element;
+            continue;
+        }
+        let face = records.faces.get(&current).copied()?;
+        return Some((face, flip));
+    }
+    None
+}
+
 /// Id-keyed views over the flat record lists, so shell assembly and body
 /// building stop rescanning them linearly per lookup.
 struct RecordIndex<'a> {
     shells: BTreeMap<u64, &'a ShellRecord>,
     faces: BTreeMap<u64, &'a FaceRecord>,
+    oriented_faces: BTreeMap<u64, &'a crate::geom::OrientedFaceRecord>,
     bounds: BTreeMap<u64, &'a BoundRecord>,
     loops: BTreeMap<u64, &'a LoopRecord>,
+    poly_loops: BTreeMap<u64, &'a crate::geom::PolyLoopRecord>,
     vertex_loops: BTreeMap<u64, &'a VertexLoopRecord>,
     oriented_edges: BTreeMap<u64, &'a OrientedEdgeRecord>,
     vertex_points: BTreeMap<u64, &'a VertexPointRecord>,
@@ -1195,8 +1239,10 @@ impl<'a> RecordIndex<'a> {
         Self {
             shells: file.shells.iter().map(|r| (r.id, r)).collect(),
             faces: file.faces.iter().map(|r| (r.id, r)).collect(),
+            oriented_faces: file.oriented_faces.iter().map(|r| (r.id, r)).collect(),
             bounds: file.bounds.iter().map(|r| (r.id, r)).collect(),
             loops: file.loops.iter().map(|r| (r.id, r)).collect(),
+            poly_loops: file.poly_loops.iter().map(|r| (r.id, r)).collect(),
             vertex_loops: file.vertex_loops.iter().map(|r| (r.id, r)).collect(),
             oriented_edges: file.oriented_edges.iter().map(|r| (r.id, r)).collect(),
             vertex_points: file.vertex_points.iter().map(|r| (r.id, r)).collect(),
@@ -1315,6 +1361,66 @@ fn copy_topology(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct FaceUseRef<'a> {
+    face: &'a FaceRecord,
+    flip: bool,
+}
+
+impl FaceUseRef<'_> {
+    fn same_sense(self) -> bool {
+        self.face.same_sense ^ self.flip
+    }
+}
+
+/// Plane inferred from a plain `FACE`'s first polygon loop: origin at the
+/// first point, normal from the Newell sum of the polygon cycle.
+fn polygon_plane_surface(file: &MappedFile, points: Option<&[u64]>) -> Result<Surface, BrepError> {
+    let points = points.ok_or(BrepError::Unmapped("polygon face"))?;
+    if points.len() < 3 {
+        return Err(BrepError::Unmapped("polygon face"));
+    }
+    let mut vertices = Vec::with_capacity(points.len());
+    for point_id in points {
+        let Some(MappedPoint::P3(point)) = file.model.point(*point_id) else {
+            return Err(BrepError::Unmapped("polygon point"));
+        };
+        vertices.push(*point);
+    }
+    let center = vertices
+        .iter()
+        .fold(Vector3::zeros(), |sum, point| sum + point.coords)
+        / vertices.len() as f64;
+    let mut normal = Vector3::zeros();
+    for index in 0..vertices.len() {
+        let a = vertices[index].coords - center;
+        let b = vertices[(index + 1) % vertices.len()].coords - center;
+        normal += a.cross(&b);
+    }
+    let norm = normal.norm();
+    if !norm.is_finite() || norm <= 1e-12 {
+        return Err(BrepError::Unmapped("degenerate polygon"));
+    }
+    let normal = normal / norm;
+    let origin = vertices[0];
+    let mut x_dir = Vector3::zeros();
+    for vertex in vertices.iter().skip(1) {
+        let candidate = *vertex - origin;
+        let projected = candidate - normal * candidate.dot(&normal);
+        if projected.norm() > 1e-12 {
+            x_dir = projected / projected.norm();
+            break;
+        }
+    }
+    if x_dir.norm() <= 1e-12 {
+        return Err(BrepError::Unmapped("degenerate polygon"));
+    }
+    let y_dir = normal.cross(&x_dir);
+    let plane =
+        Plane::try_new(origin, x_dir, y_dir).map_err(|_| BrepError::Unmapped("polygon plane"))?;
+    Ok(Surface::Plane(plane))
+}
+
 /// Builds one body from a set of resolved shells. When `solid_voids` is
 /// given, shells[0] is the outer shell, the listed shell indices are its
 /// void shells, and a solid wraps them; otherwise the result is a sheet
@@ -1329,31 +1435,33 @@ fn build_shells_body(
         return Err(BrepError::Missing("shell"));
     }
     let records = RecordIndex::new(file);
-    let mut faces: Vec<&crate::geom::FaceRecord> = Vec::new();
-    let mut face_index: BTreeMap<u64, usize> = BTreeMap::new();
-    let mut shell_face_ids: Vec<Vec<u64>> = Vec::with_capacity(shells.len());
+    let mut faces: Vec<FaceUseRef> = Vec::new();
+    let mut face_index: BTreeMap<(u64, bool), usize> = BTreeMap::new();
+    let mut shell_face_ids: Vec<Vec<(u64, bool)>> = Vec::with_capacity(shells.len());
     for spec in shells {
         let shell = records
             .shells
             .get(&spec.id)
             .ok_or(BrepError::Missing("shell"))?;
+        let mut resolved_faces = Vec::with_capacity(shell.faces.len());
         for face_id in &shell.faces {
-            if !face_index.contains_key(face_id) {
-                let face = records
-                    .faces
-                    .get(face_id)
-                    .ok_or(BrepError::Missing("face"))?;
-                face_index.insert(*face_id, faces.len());
-                faces.push(face);
+            let (face, flip) =
+                resolve_face_use(&records, *face_id).ok_or(BrepError::Missing("face"))?;
+            let key = (face.id, flip);
+            if let std::collections::btree_map::Entry::Vacant(entry) = face_index.entry(key) {
+                entry.insert(faces.len());
+                faces.push(FaceUseRef { face, flip });
             }
+            resolved_faces.push(key);
         }
-        shell_face_ids.push(shell.faces.clone());
+        shell_face_ids.push(resolved_faces);
     }
     let mut edge_ids: Vec<u64> = Vec::new();
     let mut vertex_ids: Vec<u64> = Vec::new();
     let mut vertex_loop_ids: Vec<u64> = Vec::new();
-    for face in &faces {
-        for bound_id in &face.bounds {
+    let mut poly_loop_ids: Vec<u64> = Vec::new();
+    for entry in &faces {
+        for bound_id in &entry.face.bounds {
             // A bound record missing from the file drops just that wire
             // (the reference adds each wire it can translate and keeps the
             // face); the face is then built from its remaining bounds.
@@ -1368,6 +1476,10 @@ fn build_shells_body(
                     if !edge_ids.contains(&oriented.element) {
                         edge_ids.push(oriented.element);
                     }
+                }
+            } else if let Some(poly_loop) = records.poly_loops.get(&bound.bound) {
+                if !poly_loop_ids.contains(&poly_loop.id) {
+                    poly_loop_ids.push(poly_loop.id);
                 }
             } else if let Some(vertex_loop) = records.vertex_loops.get(&bound.bound) {
                 if !vertex_loop_ids.contains(&vertex_loop.id) {
@@ -1403,8 +1515,86 @@ fn build_shells_body(
         };
         vertex_map.insert(vp.id, builder.add_vertex(*p));
     }
-    // Edges: parameter ranges come from the projected end vertices.
+    // Polygon-loop vertices and line edges (shared by point id and
+    // unordered point pair, like the reference faceted-brep mapping).
+    let mut poly_vertex_map: BTreeMap<u64, VertexId> = BTreeMap::new();
+    for loop_id in &poly_loop_ids {
+        let poly_loop = records
+            .poly_loops
+            .get(loop_id)
+            .ok_or(BrepError::Missing("poly loop"))?;
+        if poly_loop.points.len() < 3 {
+            return Err(BrepError::Rejected {
+                entity: "poly loop",
+                reason: "polygon loop needs at least 3 points".into(),
+            });
+        }
+        for &point_id in &poly_loop.points {
+            if poly_vertex_map.contains_key(&point_id) {
+                continue;
+            }
+            let Some(MappedPoint::P3(point)) = file.model.point(point_id) else {
+                return Err(BrepError::Unmapped("polygon point"));
+            };
+            poly_vertex_map.insert(point_id, builder.add_vertex(*point));
+        }
+    }
     let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
+    let mut poly_edges: BTreeMap<(u64, u64), EdgeId> = BTreeMap::new();
+    for loop_id in &poly_loop_ids {
+        let poly_loop = records
+            .poly_loops
+            .get(loop_id)
+            .ok_or(BrepError::Missing("poly loop"))?;
+        for index in 0..poly_loop.points.len() {
+            let a = poly_loop.points[index];
+            let b = poly_loop.points[(index + 1) % poly_loop.points.len()];
+            if a == b {
+                continue;
+            }
+            let key = (a.min(b), a.max(b));
+            if poly_edges.contains_key(&key) {
+                continue;
+            }
+            let Some(MappedPoint::P3(pa)) = file.model.point(a) else {
+                return Err(BrepError::Unmapped("polygon point"));
+            };
+            let Some(MappedPoint::P3(pb)) = file.model.point(b) else {
+                return Err(BrepError::Unmapped("polygon point"));
+            };
+            let (low_id, high_id, p_low, p_high) = if a < b {
+                (a, b, *pa, *pb)
+            } else {
+                (b, a, *pb, *pa)
+            };
+            let difference = p_high - p_low;
+            let length = difference.norm();
+            if !length.is_finite() || length <= 1e-12 {
+                return Err(BrepError::Rejected {
+                    entity: "poly loop",
+                    reason: "zero-length polygon edge".into(),
+                });
+            }
+            let line = Line3::try_new(p_low, difference / length)
+                .map_err(|_| BrepError::Unmapped("polygon edge line"))?;
+            let start = poly_vertex_map
+                .get(&low_id)
+                .copied()
+                .ok_or(BrepError::Missing("polygon vertex"))?;
+            let end = poly_vertex_map
+                .get(&high_id)
+                .copied()
+                .ok_or(BrepError::Missing("polygon vertex"))?;
+            let edge = builder
+                .add_edge_unchecked(Curve3::Line(line), (0.0, length), start, end, precision)
+                .map_err(|error| BrepError::Rejected {
+                    entity: "poly loop",
+                    reason: error.to_string(),
+                })?;
+            poly_edges.insert(key, edge);
+        }
+    }
+    // Edges: parameter ranges come from the projected end vertices.
     let mut edge_map: BTreeMap<u64, EdgeId> = BTreeMap::new();
     let mut edge_element_of: BTreeMap<EdgeId, u64> = BTreeMap::new();
     let mut edge_topo_agrees: BTreeMap<u64, bool> = BTreeMap::new();
@@ -1454,9 +1644,15 @@ fn build_shells_body(
     // Faces: bounds (with role and orientation) over oriented edge loops.
     // A globally reversed shell needs bound/sense parity on revolved carriers
     // whose latitude loops carry no planar area to renormalize.
-    let all_faces_inverted = faces.iter().all(|face| !face.same_sense);
-    for face in &faces {
-        let surface = kernel_surface(file, face.surface, &mut Vec::new())?;
+    let all_faces_inverted = faces.iter().all(|entry| !entry.same_sense());
+    for entry in &faces {
+        let face = entry.face;
+        let same_sense = entry.same_sense();
+        let surface = if face.surface == 0 {
+            polygon_plane_surface(file, face.polygon.as_deref())?
+        } else {
+            kernel_surface(file, face.surface, &mut Vec::new())?
+        };
         let mut loops = Vec::new();
         for bound_id in &face.bounds {
             let Some(bound) = records.bounds.get(bound_id) else {
@@ -1468,6 +1664,22 @@ fn build_shells_body(
                     edge,
                     sense: Sense::Forward,
                 });
+            } else if let Some(poly_loop) = records.poly_loops.get(&bound.bound) {
+                for (index, &a) in poly_loop.points.iter().enumerate() {
+                    let b = poly_loop.points[(index + 1) % poly_loop.points.len()];
+                    if a == b {
+                        continue;
+                    }
+                    let key = (a.min(b), a.max(b));
+                    let edge = poly_edges
+                        .get(&key)
+                        .copied()
+                        .ok_or(BrepError::Missing("polygon edge"))?;
+                    uses.push(EdgeUse {
+                        edge,
+                        sense: Sense::from_bool(a < b),
+                    });
+                }
             } else {
                 let loop_record = records
                     .loops
@@ -1496,9 +1708,10 @@ fn build_shells_body(
                     });
                 }
             }
+            let bound_orientation = bound.orientation ^ entry.flip;
             let sense_parity =
                 all_faces_inverted && matches!(surface, Surface::Cylinder(_) | Surface::Cone(_));
-            if (!bound.orientation) ^ (sense_parity && !face.same_sense) {
+            if (!bound_orientation) ^ (sense_parity && !same_sense) {
                 uses = uses
                     .into_iter()
                     .rev()
@@ -1510,14 +1723,15 @@ fn build_shells_body(
             }
             loops.push(Loop { uses });
         }
-        add_face_best_effort(&mut builder, surface, face.same_sense, loops, t)?;
+        add_face_best_effort(&mut builder, surface, same_sense, loops, t)?;
     }
     // Rebuild with the role-oriented loops (outer CCW, holes CW).
     let mut oriented = BodyBuilder::new();
     let built = builder.build();
     copy_topology(&built, &mut oriented, t)?;
     // The built body's faces sit in `faces` order.
-    for (face_slot, face) in faces.iter().enumerate() {
+    for (face_slot, entry) in faces.iter().enumerate() {
+        let face = entry.face;
         let built_face = FaceId(face_slot as u32);
         let Some(built_geometry) = built.face(built_face).ok().cloned() else {
             continue;
@@ -1544,13 +1758,15 @@ fn build_shells_body(
             loops,
             t,
         )?;
-        if let Some(window) = file.surface_window(face.surface) {
-            oriented
-                .set_face_window(final_face, Some(window))
-                .map_err(|_| BrepError::Rejected {
-                    entity: "face window",
-                    reason: "could not attach the trimmed-surface window".to_string(),
-                })?;
+        if face.surface != 0 {
+            if let Some(window) = file.surface_window(face.surface) {
+                oriented
+                    .set_face_window(final_face, Some(window))
+                    .map_err(|_| BrepError::Rejected {
+                        entity: "face window",
+                        reason: "could not attach the trimmed-surface window".to_string(),
+                    })?;
+            }
         }
         oriented
             .set_face_outer(final_face, outer_flags.clone())
@@ -1558,15 +1774,17 @@ fn build_shells_body(
                 entity: "face bounds",
                 reason: "outer bound flags do not match the face loops".to_string(),
             })?;
-        attach_face_pcurves(
-            file,
-            face.surface,
-            &built,
-            &mut oriented,
-            final_face,
-            &final_loops,
-            &edge_element_of,
-        )?;
+        if face.surface != 0 {
+            attach_face_pcurves(
+                file,
+                face.surface,
+                &built,
+                &mut oriented,
+                final_face,
+                &final_loops,
+                &edge_element_of,
+            )?;
+        }
     }
     let mut shell_ids = Vec::with_capacity(shells.len());
     for (spec, face_ids_in_shell) in shells.iter().zip(&shell_face_ids) {
@@ -3673,6 +3891,71 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let written =
             crate::write::write_step(&[&body], &crate::write::StepWriteOptions::default()).unwrap();
         assert!(written.contains("OFFSET_CURVE_3D('',#"));
+    }
+
+    #[test]
+    fn faceted_brep_with_poly_loops_and_oriented_face_builds_solid() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#3=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#4=CARTESIAN_POINT('',(0.,0.,1.));\n\
+#11=FACE_OUTER_BOUND('',#21,.T.);\n\
+#12=FACE_OUTER_BOUND('',#22,.T.);\n\
+#13=FACE_OUTER_BOUND('',#23,.T.);\n\
+#14=FACE_OUTER_BOUND('',#24,.T.);\n\
+#21=POLY_LOOP('',(#1,#3,#2));\n\
+#22=POLY_LOOP('',(#1,#2,#4));\n\
+#23=POLY_LOOP('',(#1,#4,#3));\n\
+#24=POLY_LOOP('',(#2,#3,#4));\n\
+#31=FACE('',(#11));\n\
+#32=FACE('',(#12));\n\
+#33=FACE('',(#13));\n\
+#34=FACE('',(#14));\n\
+#35=ORIENTED_FACE('',*,#34,.T.);\n\
+#40=CLOSED_SHELL('',(#31,#32,#33,#35));\n\
+#41=FACETED_BREP('tet',#40);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert_eq!(file.poly_loops.len(), 4);
+        assert_eq!(file.oriented_faces.len(), 1);
+        assert_eq!(file.solids.len(), 1);
+        assert_eq!(file.solids[0].id, 41);
+        let body = crate::brep::solid_body(&file, 41, &Tolerances::spike()).unwrap();
+        assert_eq!(body.topo().len_vertices(), 4);
+        assert_eq!(body.topo().len_edges(), 6);
+        assert_eq!(body.topo().len_faces(), 4);
+        assert_eq!(body.topo().len_solids(), 1);
+        let volume = ocad_topoalgo::measure::solid_volume(
+            &body,
+            ocad_topo::SolidId(0),
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        assert!((volume.abs() - 1.0 / 6.0).abs() < 1e-9, "{volume}");
+        let written =
+            crate::write::write_step(&[&body], &crate::write::StepWriteOptions::default()).unwrap();
+        let back = parse_text(&written);
+        let solid_id = back.solids[0].id;
+        let rebuilt = crate::brep::solid_body(&back, solid_id, &Tolerances::spike()).unwrap();
+        assert_eq!(rebuilt.topo().len_vertices(), 4);
+        assert_eq!(rebuilt.topo().len_edges(), 6);
+        assert_eq!(rebuilt.topo().len_faces(), 4);
+        let volume = ocad_topoalgo::measure::solid_volume(
+            &rebuilt,
+            ocad_topo::SolidId(0),
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        assert!((volume.abs() - 1.0 / 6.0).abs() < 1e-9, "{volume}");
+        let flipped_text = text.replace(
+            "#35=ORIENTED_FACE('',*,#34,.T.);",
+            "#35=ORIENTED_FACE('',*,#34,.F.);",
+        );
+        let flipped_file = parse_text(&flipped_text);
+        let flipped = crate::brep::solid_body(&flipped_file, 41, &Tolerances::spike()).unwrap();
+        assert_eq!(flipped.topo().len_faces(), 4);
+        assert!(!flipped.face(FaceId(3)).unwrap().sense);
     }
 
     #[test]

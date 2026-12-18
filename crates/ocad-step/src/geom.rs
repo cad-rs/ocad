@@ -469,13 +469,27 @@ impl MappedModel {
 pub struct FaceRecord {
     /// Entity id.
     pub id: u64,
-    /// Referenced surface entity.
+    /// Referenced surface entity; zero for a plain `FACE`, whose plane is
+    /// derived from `polygon`.
     pub surface: u64,
     /// Referenced `FACE_BOUND` / `FACE_OUTER_BOUND` entities.
     pub bounds: Vec<u64>,
     /// `same_sense` flag: whether the face normal agrees with the surface's
     /// own parametrization normal.
     pub same_sense: bool,
+    /// First polygon-loop points of a plain `FACE`, used to derive its plane.
+    pub polygon: Option<Vec<u64>>,
+}
+
+/// Structure record for `ORIENTED_FACE` (a face wrapper with a flip flag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrientedFaceRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced face element.
+    pub element: u64,
+    /// Orientation flag relative to the element.
+    pub orientation: bool,
 }
 
 /// Structure record for `CLOSED_SHELL` / `OPEN_SHELL`.
@@ -612,6 +626,15 @@ pub struct LoopRecord {
     pub id: u64,
     /// Referenced oriented edges, in path order.
     pub edges: Vec<u64>,
+}
+
+/// Structure record for `POLY_LOOP`: a polygon of cartesian points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolyLoopRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced `CARTESIAN_POINT` entities in polygon order.
+    pub points: Vec<u64>,
 }
 
 /// Structure record for `VERTEX_LOOP` (a face bound collapsed to one vertex,
@@ -982,8 +1005,10 @@ pub struct WireframeRepresentationRecord {
 pub struct MappedFile {
     /// Geometry by entity id.
     pub model: MappedModel,
-    /// `ADVANCED_FACE` records.
+    /// `ADVANCED_FACE`, `FACE_SURFACE` and plain `FACE` records.
     pub faces: Vec<FaceRecord>,
+    /// `ORIENTED_FACE` records.
+    pub oriented_faces: Vec<OrientedFaceRecord>,
     /// `CLOSED_SHELL` / `OPEN_SHELL` records.
     pub shells: Vec<ShellRecord>,
     /// `ORIENTED_CLOSED_SHELL` / `ORIENTED_OPEN_SHELL` records.
@@ -1010,6 +1035,8 @@ pub struct MappedFile {
     pub loops: Vec<LoopRecord>,
     /// `VERTEX_LOOP` records.
     pub vertex_loops: Vec<VertexLoopRecord>,
+    /// `POLY_LOOP` records.
+    pub poly_loops: Vec<PolyLoopRecord>,
     /// `POLYLINE` records.
     pub polylines: Vec<PolylineRecord>,
     /// `COMPOSITE_CURVE_SEGMENT` records.
@@ -1454,11 +1481,17 @@ impl GeometryMapper {
             Err(Skip::UnsupportedGeometry)
         } else if has("advanced_face") || has("face_surface") {
             self.record_face(id, &params)
+        } else if has("oriented_face") && simple {
+            self.record_oriented_face(id, &params)
+        } else if has("poly_loop") && simple {
+            self.record_poly_loop(id, &params)
+        } else if has("face") && simple {
+            self.record_plain_face(id, &params)
         } else if has("closed_shell") || has("open_shell") {
             self.record_shell(id, &params, has("closed_shell"))
         } else if (has("oriented_closed_shell") || has("oriented_open_shell")) && simple {
             self.record_oriented_shell(id, &params)
-        } else if has("manifold_solid_brep") && simple {
+        } else if (has("manifold_solid_brep") || has("faceted_brep")) && simple {
             self.record_solid(id, &params)
         } else if has("brep_with_voids") && simple {
             self.record_brep_with_voids(id, &params)
@@ -2920,6 +2953,63 @@ impl GeometryMapper {
             surface,
             bounds,
             same_sense,
+            polygon: None,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_oriented_face(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        // Params: name, derived bounds (*), face element, orientation.
+        let element = ref_id(params.get(2))?;
+        let orientation = boolean(params.get(3))?;
+        self.file.oriented_faces.push(OrientedFaceRecord {
+            id,
+            element,
+            orientation,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_poly_loop(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let points = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        self.file.poly_loops.push(PolyLoopRecord { id, points });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_plain_face(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let bounds = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        let mut polygon = None;
+        for &bound_id in &bounds {
+            self.resolve(bound_id);
+            let Some(bound) = self.file.bounds.iter().find(|b| b.id == bound_id).cloned() else {
+                continue;
+            };
+            self.resolve(bound.bound);
+            if let Some(loop_record) = self.file.poly_loops.iter().find(|p| p.id == bound.bound) {
+                if loop_record.points.len() >= 3 {
+                    polygon = Some(loop_record.points.clone());
+                    break;
+                }
+            }
+        }
+        let Some(polygon) = polygon else {
+            return Err(Skip::Bad("plain face without polygon loop"));
+        };
+        self.file.faces.push(FaceRecord {
+            id,
+            surface: 0,
+            bounds,
+            same_sense: true,
+            polygon: Some(polygon),
         });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -5103,7 +5193,8 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
                 id: 16,
                 surface: 5,
                 bounds: vec![12],
-                same_sense: true
+                same_sense: true,
+                polygon: None,
             }]
         );
         assert_eq!(
