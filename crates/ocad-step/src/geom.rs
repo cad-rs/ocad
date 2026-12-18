@@ -101,6 +101,16 @@ pub struct AxisFrame {
 }
 
 impl AxisFrame {
+    /// Builds a frame from an origin, an axis direction and an optional
+    /// reference direction, applying the orthogonalization and fallback rules.
+    pub(crate) fn from_directions(
+        origin: Point3<f64>,
+        z: Vector3<f64>,
+        x_hint: Option<Vector3<f64>>,
+    ) -> Option<Self> {
+        Self::try_new(origin, z, x_hint).ok()
+    }
+
     /// Builds and validates the frame: unit vectors, pairwise orthogonal
     /// within `1e-9`.
     fn try_new(
