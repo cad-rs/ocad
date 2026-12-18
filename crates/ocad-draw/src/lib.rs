@@ -18,6 +18,7 @@
 
 pub mod anchors;
 pub mod bin_reader;
+pub mod blend;
 pub mod bodies;
 pub mod booleans;
 pub mod boptest;
@@ -39,14 +40,17 @@ pub mod polecurves;
 pub mod poly;
 pub mod prelude;
 pub mod primitives;
+pub mod profile;
 pub mod project;
 pub mod props;
 pub mod protocol;
 pub mod registry;
 pub mod restore;
+pub mod revol;
 pub mod runner;
 pub mod server;
 pub mod session;
+pub mod sewing;
 pub mod shape_analysis;
 pub mod shapes;
 pub mod suite_boolean;

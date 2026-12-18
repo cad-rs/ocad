@@ -7,6 +7,7 @@
 //! check procs link each lookup variable to itself with `upvar`). Later
 //! command families append here per the corpus slice that needs them.
 
+use crate::blend;
 use crate::booleans;
 use crate::boptest;
 use crate::checks;
@@ -22,10 +23,13 @@ use crate::orientation;
 use crate::polecurves;
 use crate::poly;
 use crate::primitives;
+use crate::profile;
 use crate::project;
 use crate::props;
 use crate::restore;
+use crate::revol;
 use crate::session::Session;
+use crate::sewing;
 use crate::shape_analysis;
 use crate::shapes;
 use crate::surfaces;
@@ -754,6 +758,16 @@ impl Registry {
                     handler: topology::prism,
                 },
                 Command {
+                    name: "revol",
+                    bind: Some(Bind::Arg),
+                    handler: revol::revol,
+                },
+                Command {
+                    name: "profile",
+                    bind: Some(Bind::Arg),
+                    handler: profile::profile,
+                },
+                Command {
                     name: "vertex",
                     bind: Some(Bind::Arg),
                     handler: topology::vertex,
@@ -994,6 +1008,21 @@ impl Registry {
                     name: "explode",
                     bind: None,
                     handler: shapes::explode,
+                },
+                Command {
+                    name: "nexplode",
+                    bind: None,
+                    handler: shapes::nexplode,
+                },
+                Command {
+                    name: "sewing",
+                    bind: None,
+                    handler: sewing::sewing,
+                },
+                Command {
+                    name: "blend",
+                    bind: None,
+                    handler: blend::blend,
                 },
                 Command {
                     name: "mksurface",

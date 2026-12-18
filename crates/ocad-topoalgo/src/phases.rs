@@ -2280,8 +2280,16 @@ fn phase_ef(engine: &mut crate::engine::SplitEngine) {
                                 if *pave {
                                     let v = endpoints[j];
                                     let dist = pdist(engine.table.vertex_point(v), pnew);
-                                    update_vertex(&mut engine.table, v, dist);
-                                    engine.table.mark_avoid_extension(v);
+                                    let tol_v = engine.table.tolerance_of(v);
+                                    let max_dist = if tol_v < 0.01 {
+                                        (1.0e4 * tol_v).min(0.1)
+                                    } else {
+                                        1.0e4 * tol_v
+                                    };
+                                    if dist < max_dist {
+                                        update_vertex(&mut engine.table, v, dist);
+                                        engine.table.mark_avoid_extension(v);
+                                    }
                                 }
                             }
                         }

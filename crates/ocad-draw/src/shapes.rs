@@ -5,6 +5,7 @@
 //! (`psphere`/`ptorus`), the extrusion-surface constructor, and the
 //! viewer/profiling no-ops the corpus scripts expect.
 
+use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface, TrimmedCurve3};
 use ocad_topo::{EdgeId, FaceId, FaceUse, Loop, VertexId};
 
@@ -142,32 +143,185 @@ enum Exploded {
     Solids(Vec<ocad_topo::SolidId>),
 }
 
-fn children_of_type(body: &Body, letter: char) -> Result<Exploded, String> {
+fn explode_kind(token: &str) -> Result<ExplodedKind, String> {
+    let lower = token.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    match bytes.first().copied().unwrap_or(0) {
+        b'c' => match bytes.get(1).copied() {
+            Some(b'd') => Ok(ExplodedKind::Compounds),
+            Some(_) => Ok(ExplodedKind::CompSolids),
+            None => Ok(ExplodedKind::CompSolids),
+        },
+        b's' => match bytes.get(1).copied() {
+            Some(b'o') => Ok(ExplodedKind::Solids),
+            Some(b'h') => Ok(ExplodedKind::Shells),
+            _ => Err("Syntax error".to_string()),
+        },
+        b'f' => Ok(ExplodedKind::Faces),
+        b'w' => Ok(ExplodedKind::Wires),
+        b'e' => Ok(ExplodedKind::Edges),
+        b'v' => Ok(ExplodedKind::Vertices),
+        _ => Err("Syntax error".to_string()),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ExplodedKind {
+    Compounds,
+    CompSolids,
+    Solids,
+    Shells,
+    Faces,
+    Wires,
+    Edges,
+    Vertices,
+}
+
+fn kind_exploded(body: &Body, kind: ExplodedKind) -> Result<Exploded, String> {
     let topo = body.topo();
-    Ok(match letter {
-        'F' | 'f' => Exploded::Faces((0..topo.len_faces() as u32).map(FaceId).collect()),
-        'E' | 'e' => Exploded::Edges((0..topo.len_edges() as u32).map(EdgeId).collect()),
-        'V' | 'v' => Exploded::Vertices((0..topo.len_vertices() as u32).map(VertexId).collect()),
-        'S' | 's' => {
-            let lower = letter.is_ascii_lowercase();
-            if lower {
-                Exploded::Shells(
-                    (0..topo.len_shells() as u32)
-                        .map(ocad_topo::ShellId)
-                        .collect(),
-                )
-            } else {
-                Exploded::Solids(
-                    (0..topo.len_solids() as u32)
-                        .map(ocad_topo::SolidId)
-                        .collect(),
-                )
+    match kind {
+        ExplodedKind::Faces => Ok(Exploded::Faces(
+            (0..topo.len_faces() as u32).map(FaceId).collect(),
+        )),
+        ExplodedKind::Edges => Ok(Exploded::Edges(
+            (0..topo.len_edges() as u32).map(EdgeId).collect(),
+        )),
+        ExplodedKind::Vertices => Ok(Exploded::Vertices(
+            (0..topo.len_vertices() as u32).map(VertexId).collect(),
+        )),
+        ExplodedKind::Shells => Ok(Exploded::Shells(
+            (0..topo.len_shells() as u32)
+                .map(ocad_topo::ShellId)
+                .collect(),
+        )),
+        ExplodedKind::Solids => Ok(Exploded::Solids(
+            (0..topo.len_solids() as u32)
+                .map(ocad_topo::SolidId)
+                .collect(),
+        )),
+        ExplodedKind::Compounds | ExplodedKind::CompSolids | ExplodedKind::Wires => {
+            Err("explode: no carrier for type".to_string())
+        }
+    }
+}
+
+/// `nexplode name [V|E|F]`: the reference sub-shape walk over the
+/// requested type, sorted ascending by the linear-properties centre key
+/// `X*999 + Y*99 + Z*0.9`, stored as `name_1..name_N`.
+pub fn nexplode(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 2 {
+        return Err("Syntax error".to_string());
+    }
+    let base = &args[0];
+    let Some(body) = session.shape(base) else {
+        return Ok(String::new());
+    };
+    let kind = match args[1]
+        .as_bytes()
+        .first()
+        .copied()
+        .unwrap_or(0)
+        .to_ascii_uppercase()
+    {
+        b'F' => 2u8,
+        b'E' => 1u8,
+        b'V' => 0u8,
+        _ => return Err("Syntax error".to_string()),
+    };
+    let linear_center = |curve: &Curve3, range: (f64, f64)| -> (Vector3<f64>, f64) {
+        let n = 64usize;
+        let h = (range.1 - range.0) / n as f64;
+        let mut sum = Vector3::zeros();
+        let mut len = 0.0f64;
+        let mut weight = |t: f64, coef: f64| {
+            if let (Ok(p), Ok(d)) = (curve.point(t), curve.derivative(t)) {
+                let speed = d.norm();
+                if speed.is_finite() {
+                    sum += p.coords * (coef * speed);
+                    len += coef * speed;
+                }
+            }
+        };
+        weight(range.0, 1.0);
+        weight(range.1, 1.0);
+        for i in 1..n {
+            let coef = if i % 2 == 1 { 4.0 } else { 2.0 };
+            weight(range.0 + h * i as f64, coef);
+        }
+        len *= h / 3.0;
+        sum *= h / 3.0;
+        if len > 1.0e-15 {
+            (sum / len, len)
+        } else {
+            let mid = curve
+                .point(0.5 * (range.0 + range.1))
+                .unwrap_or_else(|_| Point3::origin());
+            (mid.coords, 0.0)
+        }
+    };
+    let mut found: Vec<(f64, Body)> = Vec::new();
+    match kind {
+        2 => {
+            let topo = body.topo();
+            for fi in 0..topo.len_faces() as u32 {
+                let face = FaceId(fi);
+                let mut centre = Vector3::zeros();
+                let mut total = 0.0f64;
+                if let Some(loops) = topo.face_loops(face) {
+                    for lp in loops {
+                        for use_ in &lp.uses {
+                            if let Ok(g) = body.edge(use_.edge) {
+                                let (c, l) = linear_center(&g.curve, g.range);
+                                centre += c * l;
+                                total += l;
+                            }
+                        }
+                    }
+                }
+                let centre = if total > 1.0e-15 {
+                    centre / total
+                } else {
+                    Vector3::zeros()
+                };
+                let sub = face_body(&body, face)?;
+                let key = centre.x * 999.0 + centre.y * 99.0 + centre.z * 0.9;
+                found.push((key, sub));
             }
         }
-        other => {
-            return Err(format!("explode: no carrier for type {other}"));
+        1 => {
+            let topo = body.topo();
+            for ei in 0..topo.len_edges() as u32 {
+                let edge = EdgeId(ei);
+                let (centre, _) = match body.edge(edge) {
+                    Ok(g) => linear_center(&g.curve, g.range),
+                    Err(_) => (Vector3::zeros(), 0.0),
+                };
+                let sub = edge_body(&body, edge)?;
+                let key = centre.x * 999.0 + centre.y * 99.0 + centre.z * 0.9;
+                found.push((key, sub));
+            }
         }
-    })
+        _ => {
+            let topo = body.topo();
+            for vi in 0..topo.len_vertices() as u32 {
+                let vertex = VertexId(vi);
+                let p = body.point(vertex).map_err(|e| e.to_string())?;
+                let sub = vertex_body(&body, vertex)?;
+                let key = p.x * 999.0 + p.y * 99.0 + p.z * 0.9;
+                found.push((key, sub));
+            }
+        }
+    }
+    // Linear properties of a face include its boundary edges; for edges and
+    // vertices the same key reduces to the point centre.
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut names = Vec::with_capacity(found.len());
+    for (i, (_, sub)) in found.into_iter().enumerate() {
+        let name = format!("{base}_{}", i + 1);
+        session.set_shape(&name, sub);
+        names.push(name);
+    }
+    Ok(names.join(" "))
 }
 
 /// `explode name [Cd/C/So/Sh/F/W/E/V]`: stores the children as
@@ -175,11 +329,8 @@ fn children_of_type(body: &Body, letter: char) -> Result<Exploded, String> {
 /// list-append convention, which the corpus captures with `set`).
 pub fn explode(session: &mut Session, args: &[String]) -> Result<String, String> {
     let (name, letter) = match args.len() {
-        1 => (args[0].clone(), ' '),
-        2 => (
-            args[0].clone(),
-            args[1].chars().next().ok_or("explode: empty type")?,
-        ),
+        1 => (args[0].clone(), None),
+        2 => (args[0].clone(), Some(args[1].clone())),
         _ => return Err("explode: wrong number of arguments".to_string()),
     };
     let Some(body) = session.shape(&name) else {
@@ -188,7 +339,7 @@ pub fn explode(session: &mut Session, args: &[String]) -> Result<String, String>
     // The untyped form on a restored compound reproduces the reference's
     // direct-child iteration (a compound of a solid and a free wire keeps
     // both); other shapes walk the body's highest stored level down.
-    if letter == ' ' {
+    if letter.is_none() {
         if let Some(children) = session.shape_children(&name) {
             let mut names = Vec::with_capacity(children.len());
             for (k, child) in children.into_iter().enumerate() {
@@ -199,19 +350,19 @@ pub fn explode(session: &mut Session, args: &[String]) -> Result<String, String>
             return Ok(names.join(" "));
         }
     }
-    let exploded = if letter == ' ' {
+    let exploded = if let Some(token) = letter {
+        kind_exploded(&body, explode_kind(&token)?)?
+    } else {
         let topo = body.topo();
         if topo.len_solids() > 0 {
-            children_of_type(&body, 'S')?
+            kind_exploded(&body, ExplodedKind::Solids)?
         } else if topo.len_shells() > 0 {
-            children_of_type(&body, 's')?
+            kind_exploded(&body, ExplodedKind::Shells)?
         } else if topo.len_faces() > 0 {
-            children_of_type(&body, 'F')?
+            kind_exploded(&body, ExplodedKind::Faces)?
         } else {
-            children_of_type(&body, 'E')?
+            kind_exploded(&body, ExplodedKind::Edges)?
         }
-    } else {
-        children_of_type(&body, letter)?
     };
     let mut names = Vec::new();
     let mut store = |sub: Body, k: usize, names: &mut Vec<String>| {

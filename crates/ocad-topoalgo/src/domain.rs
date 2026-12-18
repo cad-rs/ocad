@@ -168,21 +168,48 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
         }
         Surface::Revolution(s) => {
             // The meridian foot: the basis point carrying the point's
-            // (ring radius, axial height) pair, least-squares over the
-            // basis domain (sampled bracket + ternary refinement); then
-            // u from the rotation angle between the two radial
-            // directions about the axis.
+            // (ring radius, axial height) pair; then u from the rotation
+            // angle between the two radial directions about the axis.
             let d = p - s.origin;
             let axial = d.dot(&s.dir);
             let radial = d - s.dir * axial;
             let rho = radial.norm();
-            let residual = |v: f64| -> Result<f64, DomainError> {
-                let b = s.basis.point(v).map_err(|_| DomainError::Missing)? - s.origin;
-                let z = b.dot(&s.dir);
-                let r = (b - s.dir * z).norm();
-                Ok((r - rho) * (r - rho) + (z - axial) * (z - axial))
+            let v = if let Curve3::Line(line) = &s.basis {
+                // A straight basis line admits a closed-form foot: axial
+                // height fixes v unless the line lies normal to the axis,
+                // where the radius fixes it through a quadratic.
+                let p0 = line.point(0.0) - s.origin;
+                let tangent = line.derivative();
+                let z0 = p0.dot(&s.dir);
+                let tz = tangent.dot(&s.dir);
+                if tz.abs() > 1.0e-12 {
+                    (axial - z0) / tz
+                } else {
+                    let w0 = p0 - s.dir * z0;
+                    let tw = tangent - s.dir * tz;
+                    let a = tw.norm_squared();
+                    let b = 2.0 * w0.dot(&tw);
+                    let c = w0.norm_squared() - rho * rho;
+                    let disc = (b * b - 4.0 * a * c).max(0.0);
+                    let r0 = (-b - disc.sqrt()) / (2.0 * a);
+                    let r1 = (-b + disc.sqrt()) / (2.0 * a);
+                    let rel = p - line.point(0.0);
+                    let nearest = rel.dot(&tangent) / tangent.norm_squared();
+                    if (r0 - nearest).abs() <= (r1 - nearest).abs() {
+                        r0
+                    } else {
+                        r1
+                    }
+                }
+            } else {
+                let residual = |v: f64| -> Result<f64, DomainError> {
+                    let b = s.basis.point(v).map_err(|_| DomainError::Missing)? - s.origin;
+                    let z = b.dot(&s.dir);
+                    let r = (b - s.dir * z).norm();
+                    Ok((r - rho) * (r - rho) + (z - axial) * (z - axial))
+                };
+                minimize_in_domain(&s.v_domain(), &residual)?
             };
-            let v = minimize_in_domain(&s.v_domain(), &residual)?;
             let b = s.basis.point(v).map_err(|_| DomainError::Missing)? - s.origin;
             let bz = b.dot(&s.dir);
             let radial_b = b - s.dir * bz;
@@ -2017,6 +2044,7 @@ pub fn loop_uv_signed_area(
                     &edge_geometry.curve,
                     edge_geometry.range,
                     use_.sense.is_forward(),
+                    plane.origin(),
                     &plane.normal(),
                 )?;
                 continue;
@@ -2553,6 +2581,7 @@ fn planar_numeric_arc_twice_area(
     curve: &Curve3,
     range: (f64, f64),
     forward: bool,
+    origin: Point3<f64>,
     n: &Vector3<f64>,
 ) -> Result<f64, DomainError> {
     let (start, end) = if forward {
@@ -2603,7 +2632,8 @@ fn planar_numeric_arc_twice_area(
             let t = mid + half * *node;
             let p = curve.point(t).map_err(|_| DomainError::Missing)?;
             let d = curve.derivative(t).map_err(|_| DomainError::Missing)?;
-            integral += weight * half * p.coords.cross(&d).dot(n);
+            let rel = p - origin;
+            integral += weight * half * rel.cross(&d).dot(n);
         }
     }
     Ok(integral)
@@ -2635,6 +2665,7 @@ pub fn planar_loop_area_along(
                 &edge_geometry.curve,
                 edge_geometry.range,
                 use_.sense.is_forward(),
+                Point3::origin(),
                 &n,
             )?;
             continue;

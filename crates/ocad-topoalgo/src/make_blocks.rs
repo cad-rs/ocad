@@ -832,9 +832,10 @@ fn is_existing_pave_block(
         let Some(ec) = engine.table.edge_curve(edge) else {
             continue;
         };
-        let Some(er) = engine.table.row(edge).edge_range else {
-            continue;
-        };
+        let mut er = seg.range();
+        if er.0 > er.1 {
+            er = (er.1, er.0);
+        }
         let mut coeff = 1.0f64;
         let mut real_tol = tol_check;
         if engine.table.group_of(sid).is_some() {

@@ -17,15 +17,39 @@
 use crate::bodies::{cone_body, cylinder_body, framed_cone_body};
 use crate::session::{Session, try_real};
 
-/// `pcylinder name R H` / `cylinder name R H` (the reference primitive
-/// commands register both word forms on one handler).
+/// `pcylinder name [plane] R H` / `cylinder name ...` (the reference
+/// primitive commands register both word forms on one handler).
 pub fn pcylinder(session: &mut Session, args: &[String]) -> Result<String, String> {
-    if args.len() != 3 {
+    if args.len() < 3 || args.len() > 4 {
         return Err("Syntax error".to_string());
     }
-    let radius = try_real(session, &args[1]).ok_or("Syntax error")?;
-    let height = try_real(session, &args[2]).ok_or("Syntax error")?;
-    let body = cylinder_body(0.0, 0.0, radius, 0.0, height);
+    let plane_first = args.len() == 4 && try_real(session, &args[1]).is_none();
+    if args.len() == 4 && !plane_first {
+        return Err("pcylinder: partial angle forms are not supported".to_string());
+    }
+    let (frame, base) = if plane_first {
+        let Some(carrier) = session.surface(&args[1]) else {
+            return Err("Syntax error".to_string());
+        };
+        let ocad_brep::Surface::Plane(plane) = carrier.surface else {
+            return Err("Syntax error".to_string());
+        };
+        (Some(plane), 2usize)
+    } else {
+        (None, 1usize)
+    };
+    let radius = try_real(session, &args[base]).ok_or("Syntax error")?;
+    let height = try_real(session, &args[base + 1]).ok_or("Syntax error")?;
+    let body = match frame {
+        Some(plane) => {
+            let local = cylinder_body(0.0, 0.0, radius, 0.0, height);
+            let rotation =
+                nalgebra::Matrix3::from_columns(&[plane.u_dir(), plane.v_dir(), plane.normal()]);
+            let transform = ocad_math::Rigid3::new(rotation, plane.origin().coords);
+            ocad_build::transformed_body(&local, &transform)
+        }
+        None => cylinder_body(0.0, 0.0, radius, 0.0, height),
+    };
     session.set_shape(&args[0], body);
     Ok(String::new())
 }

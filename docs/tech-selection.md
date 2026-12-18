@@ -8378,3 +8378,53 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 - 2D/简单网格与 staged 门禁保持全绿.
 
 **验证**: `cargo xtask ci` 绿; `bcommon_complex` 16/7/2; simple 三网格 0 fail.
+
+## 91. 简单网格全绿: profile/revol/nexplode/sewing/blend 与 PaveFiller 容差/面规范修正 (2026-12-18)
+
+### 91.1 参考 (规则 6, 只读)
+
+- DRAW 命令面按分层规则从 rocct 的 `rocct-draw` 直接移植:
+  `profile.rs` (移动点二维轮廓解释器: 平面框架 O/P/S、F/X/Y/XX/YY/T/TT/L/R/RR/D/C/I/IX/IY/W/WW 指令、线/圆边生成与顶点 1e-7 合并、环面积定向),
+  `topology.rs` (`nexplode` 的子形状遍历后按线性性质质心键 `X*999+Y*99+Z*0.9` 升序命名; `add` 的容器兼容; `explode` 类型词 `So`/`Sh`/`Cd`/`C`/`f`/`e`/`v`),
+  `sewing.rs` (参数扫描、`+mint`/`+maxt` 与开关解析、容差错误文案),
+  `primitives.rs` (`pcylinder name plane R H` 的平面框架形式),
+  `fillet_commands.rs` (`blend result shape radius edge` 参数形态).
+- 几何引擎参考: OCCT `BOPAlgo_PaveFiller_5.cxx` `PerformEF` 顶点臂守卫
+  (`aMaxDist = 1e4 * aTol`, `aTol < 0.01` 时再封顶 `0.1`; 距离超限时不更新端点容差, 避免共面圆弧运行中点把顶点容差撑到大距离并触发错误块匹配);
+  PaveFiller 既有块树-arm 以候选 segment 自身参数范围投影而非整条 edge 行范围;
+  平面混合样条/直线边环面积以同一平面原点取线积分 (`domain.rs`);
+  圆棱柱墙在布尔 Builder 结果面中规范为解析柱面 (轴向取圆法向, 反向拉伸翻转 face sense), 原始 DRAW 实体保留挤出载体.
+- `revol` 参考旋转面构造语义: 对直线母线做解析载体识别 (平行轴→柱面、与轴相交斜线→锥面、垂直轴→平面, 其余保留 `RevolutionSurface`),
+  全周径向母线直接生成平面圆盘/圆环并复用轨道圆边, 局部角度生成起/终平面盖;
+  表面 `surface_to_uv` 对直线母线闭式求 v 足 (消除无界参数域上的数值最小化).
+
+### 91.2 落地
+
+1. `crates/ocad-draw/src/profile.rs`、`revol.rs` 与注册:
+   - `profile`: rocct 解释器 1:1 形态, 支持 `C` 圆弧/负半径/整圆和 `W`/`WW` 开放线; 闭合轮廓按平面法向定向成面.
+   - `revol result base px py pz dx dy dz angle [copy]`: 边界边扫掠生成解析柱/锥/平面或旋转面, 全周径向段生成并复用轨道圆边构成圆盘/圆环盖, 局部角度生成起/终平面盖 (`Rigid3` 旋转), 轴边退化跳过; 面 sense 按曲面实际导数法向与轮廓环外法向比较确定.
+2. `crates/ocad-draw/src/shapes.rs`、`sewing.rs`、`blend.rs`、`primitives.rs`、`topology.rs`:
+   - `nexplode name V|E|F`: 面/边/点按线性性质中心键排序存为 `name_1..N`.
+   - `sewing result ...`: 参数解析照搬 rocct-draw, 后端调用 `ocad_healing::sew` 焊接顶点/重合边、装配连通壳并闭合壳包成实体; 模式开关解析校验但不转发 (与 rocct 记录一致).
+   - `blend result shape radius edge`: 对两条正交平面相邻的直边, 构造沿两面向内 `r x r` 角块切除 + 切圆柱融合 (角块减切圆柱即移除材料), 支持多组半径/边依次应用.
+   - `explode`: 类型词按 `So`/`Sh`/`Cd`/`C`/`f`/`e`/`v` 解析 (大小写不敏感), 保留无类型直接子项路径.
+   - `pcylinder`: 支持 plane 框架形式 (`plane` 的 origin/u/v/normal 经 `Rigid3` 放置).
+   - `add`: 目标为空体且源仅含壳 (无实体) 时把壳包成实体 (corpus 的 `shape Solid1 So; add se Solid1` 链).
+3. `crates/ocad-modeling/src/builder.rs`: `canonical_face_surface` 将圆挤出墙结果面规范为解析 `Cylinder` (轴向=圆法向, 反向挤出翻转 sense), 修复 L3-L6 方向变体布尔结果并保持 DRAW 侧 `prism` 仍产出挤出载体 (不影响 intss 曲线计数).
+4. `crates/ocad-topoalgo/src/phases.rs`: EF 顶点臂加入参考距离上限守卫, 阻止共面圆弧部分运行中点到端点的大距离被写入顶点容差.
+5. `crates/ocad-topoalgo/src/make_blocks.rs`: 既有块匹配对候选 segment 使用自身范围投影 (原用整条 edge 行范围会把相邻弧段误判为既有块).
+6. `crates/ocad-topoalgo/src/domain.rs`: 旋转面 `surface_to_uv` 直线母线闭式足; 平面混合样条/直线环数值线积分以平面原点为参考 (修复 B1/A9 混合载体平面面积零/偏差).
+7. `crates/ocad-modeling/src/boolean.rs`: 本片同时落库的既有修正: 同域载体按局部点投影+法向平行比较 (`body_has_same_carrier_at`), 球面环内部见证按 source/face 方向修正, 平面零长直线自环过滤, Common 区域边界片继续扫描后再拒绝.
+
+### 91.3 结果与分歧
+
+- 简单网格全绿: `bcommon_simple` **83 passed / 0 failed / 0 skipped**,
+  `bcut_simple` **110 passed / 0 failed / 0 skipped**,
+  `bfuse_simple` **102 passed / 0 failed / 0 skipped**;
+  G6 (`nexplode`), L9/M1 (`sewing`), K2-K9 (`blend`), I1/I3/I4 与 E3/E4/K1/J9 (`profile`+`revol`), L3-L6 全过.
+- 分歧: `blend` 仅支持两条正交平面相邻的直边常半径圆角, 用角块布尔构造得到精确边界, 未移植完整变半径/行走混合引擎 (简单语料覆盖);
+  `revol` 的解析载体识别与 Builder 的圆柱规范是相对参考通用旋转/挤出面的主动规范化;
+  `sewing` 后端固定策略与 rocct 记录的模式忽略一致;
+  Builder 结果面圆柱规范与 DRAW 侧原挤出载体分离, 以兼顾布尔精度与相交命令计数.
+
+**验证**: `cargo xtask ci` 绿; 上述三张 simple 网格扫描全绿; `pin_intss_tolerance` 通过 (65s).

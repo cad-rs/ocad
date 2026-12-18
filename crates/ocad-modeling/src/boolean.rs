@@ -4781,6 +4781,14 @@ fn face_uv_pieces_raw(
                 let dir_to =
                     piece_uv_tangent_end(&surface, &piece.curve, piece.range, piece_forward, t)
                         .unwrap_or_else(|| uv_dir_straight(uv_from, uv_to, t));
+                if from == to && matches!(piece.curve, Curve3::Line(_)) {
+                    let mid = 0.5 * (piece.range.0 + piece.range.1);
+                    if let Ok(p_mid) = piece.curve.point(mid)
+                        && (p_mid - split.point(from)).norm() <= 1.0e-7
+                    {
+                        continue;
+                    }
+                }
                 loop_pieces.push(UvPiece {
                     piece: index,
                     ends: (from, to),
@@ -5741,7 +5749,11 @@ fn sphere_loop_interior_uv(
         let Ok(deriv) = piece.curve.derivative(mid) else {
             continue;
         };
-        let deriv = if forward { deriv } else { -deriv };
+        let deriv = if forward == piece.face_forward {
+            deriv
+        } else {
+            -deriv
+        };
         let q = (p - center) / radius;
         if q.norm() <= 0.5 {
             continue;
@@ -6165,33 +6177,49 @@ fn op_keeps(op: BoolOp, side: Side, other_point: PointClass) -> bool {
     }
 }
 
-/// Whether another body carries a face on the same geometric surface.
-fn body_has_same_surface(body: &Body, surface: &Surface, t: &Tolerances) -> bool {
+/// Whether another body carries a face on the same local carrier as
+/// `surface` at `point` (supports mixed representations such as a
+/// converted spline plane and its analytic plane).
+fn body_has_same_carrier_at(
+    body: &Body,
+    surface: &Surface,
+    point: Point3<f64>,
+    t: &Tolerances,
+) -> bool {
     let tol = t.linear.max(1.0e-7);
+    let Ok((u, v)) = ocad_topoalgo::surface_to_uv(surface, point) else {
+        return false;
+    };
+    let Ok((du, dv)) = surface.derivatives(u, v) else {
+        return false;
+    };
+    let n_own = du.cross(&dv);
+    let n_own_norm = n_own.norm();
+    if n_own_norm <= 1.0e-14 {
+        return false;
+    }
     faces_of(body).into_iter().any(|face| {
         let Ok(g) = body.face(face) else {
             return false;
         };
-        match (&g.surface, surface) {
-            (Surface::Plane(a), Surface::Plane(b)) => {
-                let na = a.normal();
-                let nb = b.normal();
-                na.cross(&nb).norm() <= tol && (b.origin() - a.origin()).dot(&na).abs() <= tol
-            }
-            (Surface::Sphere(a), Surface::Sphere(b)) => {
-                (a.center() - b.center()).norm() <= tol && (a.radius() - b.radius()).abs() <= tol
-            }
-            (Surface::Cylinder(a), Surface::Cylinder(b)) => {
-                let ax = a.axis();
-                let bx = b.axis();
-                if ax.cross(&bx).norm() > tol {
-                    return false;
-                }
-                let d = b.origin() - a.origin();
-                (d - ax * d.dot(&ax)).norm() <= tol && (a.radius() - b.radius()).abs() <= tol
-            }
-            _ => false,
+        let Ok((ou, ov)) = ocad_topoalgo::surface_to_uv(&g.surface, point) else {
+            return false;
+        };
+        let Ok(q) = g.surface.point(ou, ov) else {
+            return false;
+        };
+        if (q - point).norm() > tol {
+            return false;
         }
+        let Ok((du2, dv2)) = g.surface.derivatives(ou, ov) else {
+            return false;
+        };
+        let n_other = du2.cross(&dv2);
+        let n_other_norm = n_other.norm();
+        if n_other_norm <= 1.0e-14 {
+            return false;
+        }
+        n_own.cross(&n_other).norm() <= 1.0e-7 * n_own_norm * n_other_norm
     })
 }
 
@@ -6408,10 +6436,10 @@ fn region_kept(
         }
     };
     if matches!(geometry.surface, Surface::Sphere(_))
-        && body_has_same_surface(other, &geometry.surface, t)
         && let Some((u, v)) =
             sphere_loop_interior_uv(own, face, outer, pieces, &geometry.surface, t)
         && let Ok(sample) = ocad_topoalgo::uv_to_surface_point(&geometry.surface, u, v)
+        && body_has_same_carrier_at(other, &geometry.surface, sample, t)
         && let Ok(offset) = offset_for(&sample)
     {
         let other_in = state(other, sample - eps * offset)?;
@@ -6507,7 +6535,7 @@ fn region_kept(
         if material_other == PointClass::Inside
             && void_other == PointClass::Outside
             && !matches!(geometry.surface, Surface::Sphere(_))
-            && body_has_same_surface(other, &geometry.surface, t)
+            && body_has_same_carrier_at(other, &geometry.surface, sample, t)
         {
             crate::trace!(
                 "kept",
@@ -6567,7 +6595,15 @@ fn region_kept(
         match state(other, material_point)? {
             PointClass::OnBoundary => continue,
             other_state => {
-                kept_decision = Some(op_keeps(op, side, other_state));
+                let keep = op_keeps(op, side, other_state);
+                if !keep && op == BoolOp::Common && kept_decision.is_none() {
+                    // A boundary piece riding the other operand's face can
+                    // read outside for a face whose interior is inside;
+                    // keep scanning remaining pieces before rejecting.
+                    kept_decision = Some(false);
+                    continue;
+                }
+                kept_decision = Some(keep);
                 break;
             }
         }

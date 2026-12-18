@@ -448,6 +448,32 @@ fn topology_counts(body: &Body) -> (usize, usize, usize, usize, usize) {
     )
 }
 
+/// Maps a circular extrusion carrier to its analytic cylinder, adjusting
+/// the face sense when the extrusion direction opposes the circle normal.
+fn canonical_face_surface(surface: &Surface, sense: bool) -> (Surface, bool) {
+    let Surface::Extrusion(extrusion) = surface else {
+        return (surface.clone(), sense);
+    };
+    let Curve3::Circle(circle) = &extrusion.basis else {
+        return (surface.clone(), sense);
+    };
+    if circle.normal().cross(&extrusion.dir).norm() > 1.0e-9 {
+        return (surface.clone(), sense);
+    }
+    let normal = circle.normal();
+    let Ok(cylinder) = ocad_geom::Cylinder::try_new(
+        circle.center(),
+        normal,
+        circle.x_dir(),
+        circle.y_dir(),
+        circle.radius(),
+    ) else {
+        return (surface.clone(), sense);
+    };
+    let flip = extrusion.dir.dot(&normal) < 0.0;
+    (Surface::Cylinder(cylinder), sense ^ flip)
+}
+
 /// One raw face region image before same-domain face welding.
 struct FaceImage {
     side: Side,
@@ -746,10 +772,15 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             loops.push(Loop { uses });
         }
         let sample = region.sample;
+        // Circular extrusion walls carry the analytic cylinder geometry: the
+        // result image uses the canonical carrier so later measurement and
+        // boolean stages see the exact quadric (the source body keeps its
+        // original extrusion carrier for DRAW-level fidelity).
+        let (surface, sense) = canonical_face_surface(&geometry.surface, geometry.sense);
         images.push(FaceImage {
             side: region.side,
-            surface: geometry.surface.clone(),
-            sense: geometry.sense,
+            surface,
+            sense,
             loops,
             edge_set: edges_used.into_iter().collect(),
             sample,

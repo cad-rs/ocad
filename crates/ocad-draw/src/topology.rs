@@ -550,8 +550,18 @@ pub fn add(session: &mut Session, args: &[String]) -> Result<String, String> {
         return Err(format!("Error: {} is not a valid shape", args[1]));
     };
     if !wire_only(&what) || !single_face(&where_) {
+        let target_empty = where_.topo().len_faces() == 0
+            && where_.topo().len_edges() == 0
+            && where_.topo().len_shells() == 0
+            && where_.topo().len_solids() == 0;
+        let shell_only = what.topo().len_shells() > 0 && what.topo().len_solids() == 0;
         let mut merged = merge_bodies(&[where_.clone(), what]);
         merged.orientation = where_.orientation;
+        if target_empty && shell_only {
+            for sid in 0..merged.topo().len_shells() as u32 {
+                merged.add_solid(ocad_topo::ShellId(sid));
+            }
+        }
         session.set_shape(&args[1], merged);
         return Ok(String::new());
     }
