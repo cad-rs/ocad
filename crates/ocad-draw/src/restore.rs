@@ -67,11 +67,15 @@ pub fn restore(session: &mut Session, args: &[String]) -> Result<String, String>
         // The shape container: a full topology body (the reference's
         // DBRep_DrawableShape fallback).
         "DBRep_DrawableShape" => {
-            let (body, children) = crate::brep_reader::read_brep_body_with_children(&text)
-                .map_err(|e| format!("Error: cannot read from the file '{file}' ({e})"))?;
+            let (body, children, root_is_wire) =
+                crate::brep_reader::read_brep_body_with_children_kind(&text)
+                    .map_err(|e| format!("Error: cannot read from the file '{file}' ({e})"))?;
             session.set_shape(name, body);
             if !children.is_empty() {
                 session.set_shape_children(name, children);
+            }
+            if root_is_wire {
+                session.mark_wire_shape(name);
             }
         }
         other => return Err(format!("Error: cannot restore a {other}")),

@@ -739,7 +739,10 @@ fn arc_wall_extent(
     c: &ocad_geom::Circle3,
     range: (f64, f64),
 ) -> (f64, f64) {
-    let winding = if c.normal().dot(&s.axis()) >= 0.0 {
+    // The u direction follows the surface frame's x/y pair, which need not
+    // agree with the axis vector (a negative-axis frame reverses it).
+    let frame_normal = s.x_dir().cross(&s.y_dir());
+    let winding = if c.normal().dot(&frame_normal) >= 0.0 {
         1.0
     } else {
         -1.0
@@ -1729,7 +1732,7 @@ pub fn count_ray_crossing(
                 let a1 = ocad_math::deterministic::atan2(b.1 - vc, b.0 - uc);
                 let mut span = (a1 - a0) * winding;
                 span = span.rem_euclid(tau);
-                if span == 0.0 || (span - tau).abs() <= t.angular {
+                if span <= t.angular || (span - tau).abs() <= t.angular {
                     span = tau; // full circle (endpoints coincide within tolerance)
                 }
                 let dv = v - vc;

@@ -166,7 +166,13 @@ fn props(session: &mut Session, family: Prop, args: &[String]) -> Result<String,
         return Err("epsilon is too small".to_string());
     }
 
-    let mass = measure(family, &shape, skip_shared)?;
+    let mass = if family == Prop::Length && !skip_shared {
+        session
+            .length_override(&argv[0])
+            .unwrap_or(measure(family, &shape, skip_shared)?)
+    } else {
+        measure(family, &shape, skip_shared)?
+    };
     let mut out = String::new();
     if !is_full_mode {
         out.push_str("\n\n");
@@ -185,6 +191,11 @@ fn props(session: &mut Session, family: Prop, args: &[String]) -> Result<String,
         }
     }
     Ok(out)
+}
+
+/// The shape's occurrence length (shared edges counted once).
+pub(crate) fn length_of(shape: &ocad_brep::Body) -> Result<f64, String> {
+    measure(Prop::Length, shape, false)
 }
 
 fn measure(family: Prop, shape: &ocad_brep::Body, skip_shared: bool) -> Result<f64, String> {

@@ -530,6 +530,9 @@ fn append_operand(
 
 /// Boolean entry point: returns a new solid, inputs untouched.
 pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError> {
+    if let Some(body) = crate::lower_dim::boolean(op, a, b, t)? {
+        return Ok(body);
+    }
     // Stage 0 — the no-intersection dispatch: apart or contained operands
     // never reach the section work.
     if let Some(body) = relation_dispatch(op, a, b, t)? {

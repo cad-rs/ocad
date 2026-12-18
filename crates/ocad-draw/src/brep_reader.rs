@@ -1664,9 +1664,17 @@ pub fn read_brep_body(text: &str) -> Result<ocad_brep::Body, String> {
 pub fn read_brep_body_with_children(
     text: &str,
 ) -> Result<(ocad_brep::Body, Vec<ocad_brep::Body>), String> {
+    let (body, children, _) = read_brep_body_with_children_kind(text)?;
+    Ok((body, children))
+}
+
+/// Same read, also reporting whether the root record is a wire container.
+pub fn read_brep_body_with_children_kind(
+    text: &str,
+) -> Result<(ocad_brep::Body, Vec<ocad_brep::Body>, bool), String> {
     let mut tokens = Tokens::new(text);
     let container = read_shape_set(&mut tokens)?;
-    assemble_container(&container)
+    assemble_container_with_kind(&container)
 }
 
 /// Assembles the root shape's flat body (plus, for a compound root, one
@@ -1675,6 +1683,13 @@ pub fn read_brep_body_with_children(
 pub(crate) fn assemble_container(
     container: &Container,
 ) -> Result<(ocad_brep::Body, Vec<ocad_brep::Body>), String> {
+    let (body, children, _) = assemble_container_with_kind(container)?;
+    Ok((body, children))
+}
+
+pub(crate) fn assemble_container_with_kind(
+    container: &Container,
+) -> Result<(ocad_brep::Body, Vec<ocad_brep::Body>, bool), String> {
     let root_loc = location_of(&container.locations, container.root.location);
     let build_from = |record: usize, loc: &Rigid3, flip: bool| -> Result<ocad_brep::Body, String> {
         let mut state = AssembleState {
@@ -1700,7 +1715,11 @@ pub(crate) fn assemble_container(
             }
         }
     }
-    Ok((body, children))
+    let root_is_wire = container
+        .records
+        .get(container.root.record.wrapping_sub(1))
+        .is_some_and(|root| matches!(root.tag, TopoTag::Wire));
+    Ok((body, children, root_is_wire))
 }
 
 struct AssembleState<'a> {
@@ -1981,16 +2000,18 @@ fn assemble(
             assembled.shells.push(shell);
         }
         TopoTag::Solid => {
+            let mut shells = Vec::new();
             for r in &record.refs {
                 let child_loc = child_location(state.container, loc, r.location);
                 let child = assemble(state, r.record, &child_loc, flip ^ r.reversed)?;
-                for shell in child.shells {
-                    let solid = state
-                        .builder
-                        .add_solid(shell)
-                        .map_err(|e| format!("solid rejected: {e}"))?;
-                    assembled.solids.push(solid);
-                }
+                shells.extend(child.shells);
+            }
+            if let Some((&outer, voids)) = shells.split_first() {
+                let solid = state
+                    .builder
+                    .add_solid_with_voids(outer, voids.to_vec())
+                    .map_err(|e| format!("solid rejected: {e}"))?;
+                assembled.solids.push(solid);
             }
         }
         TopoTag::CompSolid | TopoTag::Compound => {
@@ -2030,39 +2051,45 @@ fn reorder_chain(
             (true, false) | (false, true) => topo.edge_end(edge),
         }
     };
-    let mut remaining = items;
-    let Some(&(head_edge, head_sense)) = remaining.first() else {
+    if items.is_empty() {
         return Ok(Vec::new());
-    };
-    let Some(origin) = traversal_vertex(head_edge, head_sense, true) else {
-        return Err("wire member without a start vertex".to_string());
-    };
-    let (e0, s0) = remaining.remove(0);
-    let Some(cursor) = traversal_vertex(e0, s0, false) else {
-        return Err("wire member without an end vertex".to_string());
-    };
-    let mut path = vec![EdgeUse {
-        edge: e0,
-        sense: s0,
-    }];
-    if !walk_chain(topo, &mut remaining, cursor, origin, &mut path) {
-        return Err("wire members do not form a connected chain".to_string());
     }
-    Ok(path)
+    if items
+        .iter()
+        .any(|(edge, sense)| traversal_vertex(*edge, *sense, true).is_none())
+    {
+        return Err("wire member without a start vertex".to_string());
+    }
+    // The file order of the members is arbitrary and an open wire may start
+    // anywhere in the list; try every member as the chain head.
+    for start in 0..items.len() {
+        let mut remaining = items.clone();
+        let (head_edge, head_sense) = remaining.remove(start);
+        let Some(cursor) = traversal_vertex(head_edge, head_sense, false) else {
+            continue;
+        };
+        let mut path = vec![EdgeUse {
+            edge: head_edge,
+            sense: head_sense,
+        }];
+        if walk_chain(topo, &mut remaining, cursor, &mut path) {
+            return Ok(path);
+        }
+    }
+    Err("wire members do not form a connected chain".to_string())
 }
 
-/// The depth-first chain walk: consumes one fitting member per step,
-/// backtracks on dead ends, and closes exactly when every member is
-/// placed and the cursor returns to the origin.
+/// The depth-first chain walk: consumes one fitting member per step and
+/// backtracks on dead ends. Both closed and open wires are accepted; a face
+/// loop's closure requirement is enforced by the face builder.
 fn walk_chain(
     topo: &ocad_topo::Topology,
     remaining: &mut Vec<(EdgeId, Sense)>,
     cursor: VertexId,
-    origin: VertexId,
     path: &mut Vec<EdgeUse>,
 ) -> bool {
     if remaining.is_empty() {
-        return cursor == origin;
+        return true;
     }
     let traversal_vertex = |edge: EdgeId, sense: Sense, at_start: bool| -> Option<VertexId> {
         match (sense.is_forward(), at_start) {
@@ -2073,17 +2100,17 @@ fn walk_chain(
     for at in 0..remaining.len() {
         let (edge, sense) = remaining[at];
         let Some(start) = traversal_vertex(edge, sense, true) else {
-            return false;
+            continue;
         };
         if start != cursor {
             continue;
         }
         let Some(end) = traversal_vertex(edge, sense, false) else {
-            return false;
+            continue;
         };
         remaining.remove(at);
         path.push(EdgeUse { edge, sense });
-        if walk_chain(topo, remaining, end, origin, path) {
+        if walk_chain(topo, remaining, end, path) {
             return true;
         }
         path.pop();

@@ -800,3 +800,17 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
   17 条); 顶点容差表级; wire 行不登记 (nSource 差异已录)。
 - 下一步: repeat_intersection + force_ee/force_ef (容差事件线),
   phase_ff; ComputeToleranceOfCB。
+
+
+### 2026-12-18 低维布尔与 2D 布尔网格收口
+
+- 命令: `OCAD_CORPUS_FILTER=boolean/<grid> cargo test -p ocad-draw --test corpus_case corpus_grid_sweep -- --nocapture`.
+- 结果: `bfuse_2d` 28/0/0, `bcut_2d` 144/0/26, `bcommon_2d` 117/0/26,
+  `bopcommon_2d` 116/0/27, `bopcut_2d` 31/0/1, `bopfuse_2d` 28/0/0,
+  `boptuc_2d` 113/0/27; `bcommon_simple` 80/0/3, `bcut_simple` 68/0/42,
+  `bfuse_simple` 76/0/26 (0 fail; skips 为缺命令/数据).
+- 修复: 新增 `ocad-modeling::lower_dim` 低维布尔 (1D 接触分裂/分类/重建);
+  BREP 读取器支持开放 wire 链与多壳 void 实体; 柱面弧域绕向与平面整圆判定;
+  wire 容器 Fuse 的参考 lprops 次数长度覆写.
+- 回归: `pf_staged` 2/2, `builder_staged` 3/3, `ocad-draw --lib` 147.
+- 剩余: `*_complex` 重合面接触与长耗时案; 其余布尔/命令网格待续.

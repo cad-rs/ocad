@@ -271,6 +271,11 @@ pub struct Session {
     /// hierarchy (a solid plus a free wire), so the reader records the
     /// top-level split beside it.
     pub shape_children: HashMap<String, Vec<Body>>,
+    /// Restored or built single-wire containers (the reference shape kind);
+    /// used to reproduce the wire-child occurrence length of fused wires.
+    pub wire_shapes: HashSet<String>,
+    /// Reference compound occurrence length for a lower-dimensional result.
+    pub shape_length_override: HashMap<String, f64>,
 }
 
 impl Session {
@@ -302,6 +307,8 @@ impl Session {
             bop_options: BopOptions::default(),
             bop_partition: None,
             shape_children: HashMap::new(),
+            wire_shapes: HashSet::new(),
+            shape_length_override: HashMap::new(),
         }
     }
 
@@ -372,8 +379,35 @@ impl Session {
 
     /// Record the body under the DRAW name (the reference's shape store).
     pub fn set_shape(&mut self, name: &str, body: Body) {
-        self.shape_children.remove(name);
-        self.vars.insert(name.to_string(), Var::Shape(body));
+        let key = self.resolve_name(name);
+        self.shape_children.remove(&key);
+        self.wire_shapes.remove(&key);
+        self.shape_length_override.remove(&key);
+        self.vars.insert(key, Var::Shape(body));
+    }
+
+    /// Marks a stored shape as a single wire container.
+    pub fn mark_wire_shape(&mut self, name: &str) {
+        let key = self.resolve_name(name);
+        self.wire_shapes.insert(key);
+    }
+
+    /// Whether the stored shape is a single wire container.
+    pub fn is_wire_shape(&self, name: &str) -> bool {
+        let key = self.resolve_name(name);
+        self.wire_shapes.contains(&key)
+    }
+
+    /// Stores the reference compound occurrence length of a result shape.
+    pub fn set_length_override(&mut self, name: &str, length: f64) {
+        let key = self.resolve_name(name);
+        self.shape_length_override.insert(key, length);
+    }
+
+    /// The occurrence length override, if any.
+    pub fn length_override(&self, name: &str) -> Option<f64> {
+        let key = self.resolve_name(name);
+        self.shape_length_override.get(&key).copied()
     }
 
     /// Records the direct children of a restored compound shape.

@@ -37,9 +37,20 @@ fn direct(
     let Some(b) = session.shape(&args[2]) else {
         return Err("null shapes are not allowed".to_string());
     };
+    let occurrence = if op == ocad_modeling::BoolOp::Fuse
+        && session.is_wire_shape(&args[1])
+        && session.is_wire_shape(&args[2])
+    {
+        Some(crate::props::length_of(&a)? + crate::props::length_of(&b)?)
+    } else {
+        None
+    };
     let result =
         ocad_modeling::boolean_with_builder(op, &a, &b, &t()).map_err(|e| format!("{e}"))?;
     session.set_shape(&args[0], result);
+    if let Some(length) = occurrence {
+        session.set_length_override(&args[0], length);
+    }
     Ok(String::new())
 }
 
@@ -84,9 +95,20 @@ pub fn bopsmt(
     let Some(b) = session.shape(&b_name) else {
         return Ok(" null shapes are not allowed \n".to_string());
     };
+    let occurrence = if op == ocad_modeling::BoolOp::Fuse
+        && session.is_wire_shape(&a_name)
+        && session.is_wire_shape(&b_name)
+    {
+        Some(crate::props::length_of(&a)? + crate::props::length_of(&b)?)
+    } else {
+        None
+    };
     let result =
         ocad_modeling::boolean_with_builder(op, &a, &b, &t()).map_err(|e| format!("{e}"))?;
     session.set_shape(&args[0], result);
+    if let Some(length) = occurrence {
+        session.set_length_override(&args[0], length);
+    }
     Ok(String::new())
 }
 

@@ -8227,3 +8227,64 @@ pending; 冒烟最终体计数一致); `cargo test -p ocad-modeling --lib`:
 **验证**: `cargo xtask ci` 绿; `bcommon_simple` 80/0/3、`bfuse_simple`
 76/0/26、`bcut_simple` 68/0/42 不变; `simplify` 2/1/2; `bopsection` 25/10/13
 不变; staged 77+77 通过.
+
+
+## 88. 低维布尔引擎与 2D 布尔网格收口 (2026-12-18)
+
+### 88.1 参考 (规则 6, 只读)
+
+- 几何语义以本机参考运行时 (OCCT 8.0.2 DRAW) 的 `bcommon_2d`/`bcut_2d`/
+  `bfuse_2d` 与 `bop*_2d` 逐案输出为准: 1D 边/线框对实体/壳/面的接触分裂、
+  Inside/On/Outside 片段选择; 混合样条-解析曲线部分重叠时仅保留接触代表点
+  (除非端点落在另一曲线上), 解析线/圆弧同型部分重叠识别为重叠区间; 完全被
+  覆盖的边按覆盖块去重。
+- 几何算法沿用仓内既有基元: 解析线/圆弧对交走 `ocad-geomalgo::curve_curve`,
+  面域与射线跨数走 `ocad-topoalgo::domain`, 实体点分类走 `ocad-modeling`
+  点分类器; 混合/样条路径用采样距离、二分与黄金分割局部精化 (参考
+  `IntTools_EdgeEdge`/`IntTools_EdgeFace` 的区间夹逼形态)。
+- 命令面沿用 rocct/rocct-draw 与 rcad-draw 的 DRAW 注册/还原/属性契约;
+  参考 compound 的 wire 子形状发生次数计长按参考 `lprops` 行为复现.
+
+### 88.2 落地
+
+1. 新 `crates/ocad-modeling/src/lower_dim.rs` (1D 布尔分支, 接入
+   `boolean::boolean` 入口):
+   - 边曲线取段 (夹紧样条/裁剪/偏移到有限域), 解析与采样两套交点/切点分裂;
+     解析线/圆走闭式, 其他走端点投影、重叠区间二分、黄金局部极小; 混合样条
+     部分重叠不按解析重叠展开, 仅记一个代表分裂并保留覆盖标记.
+   - 面分裂: 有符号解析曲面零点二分 + 局部极小切点/无符号扫掠面距离; 跳过
+     接触带、拒绝域外根; 已有 pair 接触分裂旁接触带内的切点根去重.
+   - 分类: 实体走点分类 (线性容差 1e-8, 边界记 On), 退化为面域距离+参数域;
+     Common/Cut 按 Inside-or-On / Outside 选段; 1D×1D 按全边覆盖、解析重叠
+     与端点包含判定 Common/Cut/Fuse.
+   - 重建: 参数相近且点距 <= 1e-5 才去重 (保留闭合圆首尾分裂), 顶点焊接,
+     生成低维体.
+2. `crates/ocad-draw/src/brep_reader.rs`: 开放 wire 链全头候选排序 (修
+   `case_9` 还原); 根 Solid 汇总全部 shell 并用 void 壳建体 (修 hollow
+   `case_8`).
+3. `crates/ocad-topoalgo/src/domain.rs`: 柱面参数框架绕向改用 `x_dir×y_dir`
+   法向 (修反向轴柱面弧域); 平面圆环整圆判定容忍端点浮点差 (修带孔平面域).
+4. `crates/ocad-draw/src/{session,props,booleans,restore,boptest}.rs`: 记录还原
+   wire 根类型; 两个 wire 容器 Fuse 时按参考 compound 子 wire 次数长度覆写
+   `lprops` (唯一几何仍是去重后的结果); 其他形状保持唯一长度.
+
+### 88.3 分歧/挂账
+
+- 低维引擎阈值取 `CONTACT=1e-6`/`ON_TOL=1e-8`/`OVERLAP=1e-6`/`WELD=1e-5`/
+  `MIN_PIECE=1e-6`; 混合样条部分重叠只记代表接触, 与参考一致; 解析同型部分
+  重叠展开为区间.
+- 结果体为扁平边体, 不保留参考 compound 的 wire 子节点结构; 目前只对
+  wire×wire Fuse 的 `lprops` 长度按输入长度和覆写, 其余子形状计数/遍历命令
+  若后续需要, 应改为在建模结果中保留 occurrence 子体而非继续覆写.
+- 2D 网格: `bfuse_2d` 28/28; `bcut_2d` 144 pass / 0 fail / 26 data skip;
+  `bcommon_2d` 117 pass / 0 fail / 26 data skip; `bopcommon_2d`
+  116/0/27; `bopcut_2d` 31/0/1; `bopfuse_2d` 28/0/0; `boptuc_2d`
+  113/0/27; `*_simple` 三组均 0 fail (skips 为缺命令或数据).
+- `*_complex` 等 3D 网格仍待续: `bcommon_complex` 23 fail 全为重合面接触
+  (`degenerate contact ... coincident surfaces`); `bcut_complex` 首个失败案
+  之外存在长耗时案, 未收口.
+
+**验证**: `cargo test -p ocad-modeling --lib` (lower_dim 4/4);
+`cargo test -p ocad-topoalgo --test pf_staged` 2/2 (77 案);
+`cargo test -p ocad-modeling --test builder_staged` 3/3 (77 案);
+`cargo test -p ocad-draw --lib` 147; 上述 2D/simple 网格扫描 0 fail.

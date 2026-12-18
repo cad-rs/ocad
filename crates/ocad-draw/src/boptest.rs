@@ -1046,6 +1046,7 @@ pub fn wire(session: &mut Session, args: &[String]) -> Result<String, String> {
         }
     }
     session.set_shape(&args[0], b.build());
+    session.mark_wire_shape(&args[0]);
     Ok(String::new())
 }
 

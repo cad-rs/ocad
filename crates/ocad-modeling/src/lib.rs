@@ -9,6 +9,7 @@
 
 pub mod boolean;
 pub mod builder;
+pub(crate) mod lower_dim;
 pub mod pcurve;
 pub mod port;
 pub mod trace;
