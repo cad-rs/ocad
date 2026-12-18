@@ -24,6 +24,7 @@ pub mod feature;
 pub mod feature_write;
 pub mod geom;
 pub mod kinematics;
+pub mod kinematics_scene;
 pub mod kinematics_write;
 pub mod lexer;
 pub mod mapping;
@@ -103,6 +104,7 @@ pub use kinematics::{
     KinematicsModel, MechanismRepresentationRecord, MechanismStateRepresentationRecord,
     OrientedJointRecord, PairRepresentationRelationshipRecord, RotationAboutDirectionRecord,
 };
+pub use kinematics_scene::{KinematicScene, KinematicSceneLink};
 pub use kinematics_write::{write_kinematics_step, write_kinematics_step_with_external};
 pub use lexer::{Lexer, Token};
 pub use mapping::{

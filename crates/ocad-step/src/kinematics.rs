@@ -557,11 +557,10 @@ impl MappedFile {
         Some(rigid_from_frame(frame))
     }
 
-    /// Computes a pair value's rigid motion in the placement frame of the
-    /// pair's first transformation item. Returns `None` when the pair or
-    /// value shape is not a supported motion form or the frame/direction is
-    /// unresolved.
-    pub fn evaluate_kinematic_pair_value(
+    /// Computes a pair value's local rigid motion in the pair frame.
+    /// Returns `None` when the value shape is not a supported motion form or
+    /// the referenced direction/placement is unresolved.
+    pub fn evaluate_kinematic_pair_motion(
         &self,
         value: &KinematicPairValueRecord,
     ) -> Option<Rigid3> {
@@ -571,16 +570,15 @@ impl MappedFile {
             .pairs
             .iter()
             .find(|pair| pair.entity_id == pair_id)?;
-        let base = pair
-            .transform_item1
-            .and_then(|id| self.resolve_rigid_placement(id))
-            .unwrap_or_else(Rigid3::identity);
         if let Some(orientation) = &value.orientation {
-            let local = self.resolve_kinematic_orientation(orientation)?;
-            return Some(compose(base, local));
+            return self.resolve_kinematic_orientation(orientation);
+        }
+        if value.kind == "UNCONSTRAINED_PAIR_VALUE" {
+            let placement = *value.items.first()?;
+            return self.resolve_rigid_placement(placement);
         }
         let first = *value.values.first()?;
-        let local = match value.kind.as_str() {
+        Some(match value.kind.as_str() {
             "REVOLUTE_PAIR_VALUE" => axis_rotation(Vector3::z(), first)?,
             "PRISMATIC_PAIR_VALUE" => translation(0.0, 0.0, first),
             "CYLINDRICAL_PAIR_VALUE" => {
@@ -633,12 +631,32 @@ impl MappedFile {
             "ROLLING_SURFACE_PAIR_VALUE" | "SLIDING_SURFACE_PAIR_VALUE" => {
                 axis_rotation(Vector3::z(), first)?
             }
-            "UNCONSTRAINED_PAIR_VALUE" => {
-                let placement = *value.items.first()?;
-                return self.resolve_rigid_placement(placement);
-            }
             _ => return None,
-        };
+        })
+    }
+
+    /// Computes a pair value's rigid motion in the placement frame of the
+    /// pair's first transformation item. Returns `None` when the pair or
+    /// value shape is not a supported motion form or the frame/direction is
+    /// unresolved.
+    pub fn evaluate_kinematic_pair_value(
+        &self,
+        value: &KinematicPairValueRecord,
+    ) -> Option<Rigid3> {
+        let pair_id = value.applies_to_pair?;
+        let pair = self
+            .kinematics
+            .pairs
+            .iter()
+            .find(|pair| pair.entity_id == pair_id)?;
+        if value.kind == "UNCONSTRAINED_PAIR_VALUE" {
+            return self.evaluate_kinematic_pair_motion(value);
+        }
+        let base = pair
+            .transform_item1
+            .and_then(|id| self.resolve_rigid_placement(id))
+            .unwrap_or_else(Rigid3::identity);
+        let local = self.evaluate_kinematic_pair_motion(value)?;
         Some(compose(base, local))
     }
 }
@@ -781,23 +799,31 @@ impl KinematicsModel {
             }
         }
         for association in &self.link_associations {
-            for (label, target) in [
-                ("relating", association.relating),
-                ("related", association.related),
-            ] {
-                match target {
-                    Some(id) if link_rep_ids.contains(&id) => {}
-                    Some(id) => issue(
-                        association.entity_id,
-                        KinematicsIssueKind::WrongReferenceKind,
-                        format!("{label} references unknown link representation #{id}"),
-                    ),
-                    None => issue(
-                        association.entity_id,
-                        KinematicsIssueKind::MissingReference,
-                        format!("missing {label}"),
-                    ),
-                }
+            match association.relating {
+                Some(id) if link_rep_ids.contains(&id) => {}
+                Some(id) => issue(
+                    association.entity_id,
+                    KinematicsIssueKind::WrongReferenceKind,
+                    format!("relating references unknown link representation #{id}"),
+                ),
+                None => issue(
+                    association.entity_id,
+                    KinematicsIssueKind::MissingReference,
+                    "missing relating".into(),
+                ),
+            }
+            match association.related {
+                Some(id) if link_rep_ids.contains(&id) => issue(
+                    association.entity_id,
+                    KinematicsIssueKind::WrongReferenceKind,
+                    format!("related references kinematic link representation #{id}"),
+                ),
+                Some(_) => {}
+                None => issue(
+                    association.entity_id,
+                    KinematicsIssueKind::MissingReference,
+                    "missing related".into(),
+                ),
             }
         }
         for rep in &self.mechanism_representations {

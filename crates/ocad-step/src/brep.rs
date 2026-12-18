@@ -3162,6 +3162,34 @@ impl MappedFile {
         Ok(bodies)
     }
 
+    /// Builds the local-coordinate bodies carried by one representation's
+    /// items, following representation relationships and mapped items. The
+    /// item kinds and body ordering match [`Self::definition_bodies`].
+    pub fn representation_bodies(
+        &self,
+        representation: u64,
+        t: &Tolerances,
+    ) -> Result<Vec<Body>, BrepError> {
+        let mut bodies = Vec::new();
+        let mut stack = Vec::new();
+        let mut wireframe = Vec::new();
+        for item in self.connected_representation_items(representation) {
+            if self
+                .edge_based_wireframe_models
+                .iter()
+                .any(|model| model.id == item)
+            {
+                wireframe.push(item);
+            } else {
+                self.append_item_bodies(item, t, &mut stack, &mut bodies)?;
+            }
+        }
+        for item in wireframe {
+            self.append_item_bodies(item, t, &mut stack, &mut bodies)?;
+        }
+        Ok(bodies)
+    }
+
     fn append_item_bodies(
         &self,
         item: u64,
