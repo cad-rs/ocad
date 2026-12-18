@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::geom::MappedFile;
 use crate::parser::{Entity, Param};
+use crate::units::FileUnits;
 
 /// One kinematic link (`KINEMATIC_LINK`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +28,47 @@ pub struct KinematicJointRecord {
     pub edge_start: Option<u64>,
     /// Ending vertex/link reference.
     pub edge_end: Option<u64>,
+}
+
+/// One oriented kinematic joint (`ORIENTED_JOINT`), an oriented edge whose
+/// element is a kinematic joint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrientedJointRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Joint item name.
+    pub name: Option<String>,
+    /// Starting vertex reference.
+    pub edge_start: Option<u64>,
+    /// Ending vertex reference.
+    pub edge_end: Option<u64>,
+    /// Underlying edge/joint reference.
+    pub edge_element: Option<u64>,
+    /// Orientation flag.
+    pub orientation: Option<bool>,
+}
+
+/// Actuation direction of one kinematic-pair degree of freedom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KinematicActuation {
+    /// Motion is allowed in both directions.
+    Bidirectional,
+    /// Motion is allowed in the positive direction only.
+    PositiveOnly,
+    /// Motion is allowed in the negative direction only.
+    NegativeOnly,
+    /// The degree of freedom is not actuated.
+    NotActuated,
+}
+
+/// Orientation select of a kinematic pair value: a rotation-about-direction
+/// reference or yaw/pitch/roll angles in radians.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KinematicOrientation {
+    /// Reference to a `ROTATION_ABOUT_DIRECTION` entity.
+    RotationAboutDirection(u64),
+    /// Yaw, pitch and roll angles in radians, in written order.
+    YawPitchRoll(Vec<f64>),
 }
 
 /// One kinematic link representation.
@@ -200,11 +242,17 @@ pub struct KinematicPairRecord {
     pub ry: Option<bool>,
     /// Rotation-Z degree-of-freedom flag.
     pub rz: Option<bool>,
-    /// Subtype numeric attributes in written order.
+    /// Actuation modes for `t_x`, `t_y`, `t_z`, `r_x`, `r_y`, `r_z`
+    /// (`ACTUATED_KINEMATIC_PAIR`); empty for other pair types.
+    pub actuation: [Option<KinematicActuation>; 6],
+    /// Pair orientation flag for curve/surface pairs.
+    pub orientation: Option<bool>,
+    /// Subtype numeric attributes in schema order; lengths are millimetres,
+    /// angles radians, other numbers as written.
     pub values: Vec<f64>,
-    /// Subtype reference attributes in written order.
+    /// Subtype reference attributes in schema order.
     pub items: Vec<u64>,
-    /// Subtype enumeration/string attributes in written order.
+    /// Subtype enumeration/string attributes in schema order.
     pub tokens: Vec<String>,
 }
 
@@ -219,11 +267,14 @@ pub struct KinematicPairValueRecord {
     pub name: Option<String>,
     /// Applied pair reference.
     pub applies_to_pair: Option<u64>,
-    /// Numeric attributes in written order.
+    /// Orientation select for pair values that carry one.
+    pub orientation: Option<KinematicOrientation>,
+    /// Numeric attributes in schema order; lengths are millimetres, angles
+    /// radians, other numbers as written.
     pub values: Vec<f64>,
-    /// Reference attributes in written order.
+    /// Reference attributes in schema order.
     pub items: Vec<u64>,
-    /// Enumeration/string attributes in written order.
+    /// Enumeration/string attributes in schema order.
     pub tokens: Vec<String>,
 }
 
@@ -255,7 +306,7 @@ pub struct RotationAboutDirectionRecord {
     pub name: Option<String>,
     /// Direction-of-axis reference.
     pub direction_of_axis: Option<u64>,
-    /// Rotation angle in file units.
+    /// Rotation angle in radians.
     pub rotation_angle: Option<f64>,
 }
 
@@ -266,6 +317,8 @@ pub struct KinematicsModel {
     pub links: Vec<KinematicLinkRecord>,
     /// Joints in entity-id order.
     pub joints: Vec<KinematicJointRecord>,
+    /// Oriented joints in entity-id order.
+    pub oriented_joints: Vec<OrientedJointRecord>,
     /// Link representations in entity-id order.
     pub link_representations: Vec<KinematicLinkRepresentationRecord>,
     /// Link representation associations in entity-id order.
@@ -458,9 +511,190 @@ fn pair_has_flags(params: &[Param]) -> bool {
         })
 }
 
-fn parse_pair(entity: &Entity) -> KinematicPairRecord {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+    Length,
+    Angle,
+    Number,
+    Reference,
+    OrientationFlag,
+    Orientation,
+}
+
+fn pair_tail_layout(kind: &str) -> Option<&'static [FieldKind]> {
+    use FieldKind::{Angle, Length, Number, OrientationFlag as Flag, Reference as Ref};
+    const EMPTY: &[FieldKind] = &[];
+    match kind {
+        "low_order_kinematic_pair"
+        | "revolute_pair"
+        | "prismatic_pair"
+        | "cylindrical_pair"
+        | "spherical_pair"
+        | "planar_pair"
+        | "fully_constrained_pair"
+        | "unconstrained_pair"
+        | "actuated_kinematic_pair"
+        | "spherical_pair_with_pin" => Some(EMPTY),
+        "universal_pair" | "homokinetic_pair" => Some(&[Angle]),
+        "revolute_pair_with_range" => Some(&[Angle, Angle]),
+        "prismatic_pair_with_range" => Some(&[Length, Length]),
+        "cylindrical_pair_with_range" => Some(&[Length, Length, Angle, Angle]),
+        "planar_pair_with_range" => Some(&[Angle, Angle, Length, Length, Length, Length]),
+        "universal_pair_with_range" => Some(&[Angle, Angle, Angle, Angle, Angle]),
+        "spherical_pair_with_range" => Some(&[Angle, Angle, Angle, Angle, Angle, Angle]),
+        "spherical_pair_with_pin_and_range" => Some(&[Angle, Angle, Angle, Angle]),
+        "low_order_kinematic_pair_with_range" => Some(&[
+            Angle, Angle, Angle, Angle, Angle, Angle, Length, Length, Length, Length, Length,
+            Length,
+        ]),
+        "linear_flexible_and_pinion_pair" | "rack_and_pinion_pair" | "screw_pair" => {
+            Some(&[Length])
+        }
+        "rack_and_pinion_pair_with_range" => Some(&[Length, Length, Length]),
+        "gear_pair" => Some(&[Length, Length, Angle, Angle, Number]),
+        "gear_pair_with_range" => Some(&[Length, Length, Angle, Angle, Number, Angle, Angle]),
+        "screw_pair_with_range" => Some(&[Length, Angle, Angle]),
+        "linear_flexible_and_planar_curve_pair" | "point_on_planar_curve_pair" => {
+            Some(&[Ref, Flag])
+        }
+        "planar_curve_pair" | "rolling_curve_pair" | "sliding_curve_pair" => {
+            Some(&[Ref, Ref, Flag])
+        }
+        "planar_curve_pair_range" => Some(&[Ref, Ref, Flag, Ref, Ref]),
+        "point_on_planar_curve_pair_with_range" => {
+            Some(&[Ref, Flag, Ref, Angle, Angle, Angle, Angle, Angle, Angle])
+        }
+        "point_on_surface_pair" => Some(&[Ref]),
+        "point_on_surface_pair_with_range" => {
+            Some(&[Ref, Ref, Angle, Angle, Angle, Angle, Angle, Angle])
+        }
+        "rolling_surface_pair" | "sliding_surface_pair" => Some(&[Ref, Ref, Flag]),
+        "surface_pair_with_range" => Some(&[Ref, Ref, Flag, Ref, Ref, Angle, Angle]),
+        _ => None,
+    }
+}
+
+fn pair_value_tail_layout(kind: &str) -> Option<&'static [FieldKind]> {
+    use FieldKind::{Angle, Length, Orientation, Reference as Ref};
+    match kind {
+        "revolute_pair_value" | "gear_pair_value" | "screw_pair_value" => Some(&[Angle]),
+        "prismatic_pair_value" | "rack_and_pinion_pair_value" => Some(&[Length]),
+        "cylindrical_pair_value" => Some(&[Length, Angle]),
+        "planar_pair_value" => Some(&[Angle, Length, Length]),
+        "low_order_kinematic_pair_value" => Some(&[Length, Length, Length, Angle, Angle, Angle]),
+        "universal_pair_value" => Some(&[Angle, Angle]),
+        "point_on_planar_curve_pair_value" | "point_on_surface_pair_value" => {
+            Some(&[Ref, Orientation])
+        }
+        "rolling_curve_pair_value" => Some(&[Ref]),
+        "rolling_surface_pair_value" => Some(&[Ref, Angle]),
+        "sliding_curve_pair_value" => Some(&[Ref, Ref]),
+        "sliding_surface_pair_value" => Some(&[Ref, Ref, Angle]),
+        "spherical_pair_value" => Some(&[Orientation]),
+        "unconstrained_pair_value" => Some(&[Ref]),
+        _ => None,
+    }
+}
+
+fn parse_actuation(param: &Param) -> Option<KinematicActuation> {
+    match param {
+        Param::Enumeration(token) => match token.as_str() {
+            "bidirectional" => Some(KinematicActuation::Bidirectional),
+            "positive_only" => Some(KinematicActuation::PositiveOnly),
+            "negative_only" => Some(KinematicActuation::NegativeOnly),
+            "not_actuated" => Some(KinematicActuation::NotActuated),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_orientation(param: &Param, units: &FileUnits) -> Option<KinematicOrientation> {
+    match param {
+        Param::Reference(id) => Some(KinematicOrientation::RotationAboutDirection(*id)),
+        Param::List(items) => {
+            let mut angles = Vec::with_capacity(items.len());
+            for item in items {
+                angles.push(number_of(item)? * units.angle_to_rad);
+            }
+            Some(KinematicOrientation::YawPitchRoll(angles))
+        }
+        Param::Typed(_, inner) => parse_orientation(inner, units),
+        _ => None,
+    }
+}
+
+fn record_unexpected_token(param: &Param, tokens: &mut Vec<String>) {
+    match param {
+        Param::Enumeration(token) => tokens.push(token.to_ascii_uppercase()),
+        Param::Str(value) if !value.trim().is_empty() => tokens.push(value.clone()),
+        _ => {}
+    }
+}
+
+fn parse_typed_fields(
+    params: &[Param],
+    start: usize,
+    layout: &[FieldKind],
+    units: &FileUnits,
+    values: &mut Vec<f64>,
+    items: &mut Vec<u64>,
+    tokens: &mut Vec<String>,
+) -> (Option<bool>, Option<KinematicOrientation>) {
+    let mut orientation_flag = None;
+    let mut orientation = None;
+    for (offset, kind) in layout.iter().enumerate() {
+        let Some(param) = params.get(start + offset) else {
+            break;
+        };
+        if matches!(param, Param::Unset) {
+            continue;
+        }
+        match kind {
+            FieldKind::Length => match number_of(param) {
+                Some(value) => values.push(value * units.length_to_mm),
+                None => record_unexpected_token(param, tokens),
+            },
+            FieldKind::Angle => match number_of(param) {
+                Some(value) => values.push(value * units.angle_to_rad),
+                None => record_unexpected_token(param, tokens),
+            },
+            FieldKind::Number => match number_of(param) {
+                Some(value) => values.push(value),
+                None => record_unexpected_token(param, tokens),
+            },
+            FieldKind::Reference => {
+                let before = items.len();
+                collect_references(param, items);
+                if items.len() == before {
+                    record_unexpected_token(param, tokens);
+                }
+            }
+            FieldKind::OrientationFlag => {
+                orientation_flag = boolean_at(params, start + offset);
+            }
+            FieldKind::Orientation => {
+                orientation = parse_orientation(param, units);
+            }
+        }
+    }
+    (orientation_flag, orientation)
+}
+
+fn parse_pair(entity: &Entity, units: &FileUnits) -> KinematicPairRecord {
     let params = &entity.params;
-    let (tx, ty, tz, rx, ry, rz, tail_start) = if pair_has_flags(params) {
+    let kind = entity.keyword.to_ascii_uppercase();
+    let mut values = Vec::new();
+    let mut items = Vec::new();
+    let mut tokens = Vec::new();
+    let mut actuation = [None; 6];
+    let mut orientation = None;
+    let (tx, ty, tz, rx, ry, rz, tail_start) = if kind == "ACTUATED_KINEMATIC_PAIR" {
+        for (slot, index) in actuation.iter_mut().zip(6..12) {
+            *slot = params.get(index).and_then(parse_actuation);
+        }
+        (None, None, None, None, None, None, 12)
+    } else if pair_has_flags(params) {
         (
             boolean_at(params, 6),
             boolean_at(params, 7),
@@ -473,13 +707,25 @@ fn parse_pair(entity: &Entity) -> KinematicPairRecord {
     } else {
         (None, None, None, None, None, None, 6)
     };
-    let mut values = Vec::new();
-    let mut items = Vec::new();
-    let mut tokens = Vec::new();
-    collect_tail(params, tail_start, &mut values, &mut items, &mut tokens);
+    if let Some(layout) = pair_tail_layout(&entity.keyword)
+        && params.len() == tail_start + layout.len()
+    {
+        let (flag, _) = parse_typed_fields(
+            params,
+            tail_start,
+            layout,
+            units,
+            &mut values,
+            &mut items,
+            &mut tokens,
+        );
+        orientation = flag;
+    } else {
+        collect_tail(params, tail_start, &mut values, &mut items, &mut tokens);
+    }
     KinematicPairRecord {
         entity_id: entity.id,
-        kind: entity.keyword.to_ascii_uppercase(),
+        kind,
         name: string_at(params, 0),
         transformation_name: string_at(params, 1),
         transformation_description: string_at(params, 2),
@@ -492,30 +738,50 @@ fn parse_pair(entity: &Entity) -> KinematicPairRecord {
         rx,
         ry,
         rz,
+        actuation,
+        orientation,
         values,
         items,
         tokens,
     }
 }
 
-fn parse_pair_value(entity: &Entity) -> KinematicPairValueRecord {
+fn parse_pair_value(entity: &Entity, units: &FileUnits) -> KinematicPairValueRecord {
     let params = &entity.params;
+    let kind = entity.keyword.to_ascii_uppercase();
     let mut values = Vec::new();
     let mut items = Vec::new();
     let mut tokens = Vec::new();
-    collect_tail(params, 2, &mut values, &mut items, &mut tokens);
+    let mut orientation = None;
+    if let Some(layout) = pair_value_tail_layout(&entity.keyword)
+        && params.len() == 2 + layout.len()
+    {
+        let (_, select) = parse_typed_fields(
+            params,
+            2,
+            layout,
+            units,
+            &mut values,
+            &mut items,
+            &mut tokens,
+        );
+        orientation = select;
+    } else {
+        collect_tail(params, 2, &mut values, &mut items, &mut tokens);
+    }
     KinematicPairValueRecord {
         entity_id: entity.id,
-        kind: entity.keyword.to_ascii_uppercase(),
+        kind,
         name: string_at(params, 0),
         applies_to_pair: reference_at(params, 1),
+        orientation,
         values,
         items,
         tokens,
     }
 }
 
-fn extract_model(instances: &BTreeMap<u64, Entity>) -> KinematicsModel {
+fn extract_model(instances: &BTreeMap<u64, Entity>, units: &FileUnits) -> KinematicsModel {
     let mut out = KinematicsModel::default();
     for entity in instances.values() {
         let id = entity.id;
@@ -532,6 +798,15 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> KinematicsModel {
                 name: string_at(params, 0),
                 edge_start: reference_at(params, 1),
                 edge_end: reference_at(params, 2),
+            });
+        } else if simple_keyword(entity, "oriented_joint") {
+            out.oriented_joints.push(OrientedJointRecord {
+                entity_id: id,
+                name: string_at(params, 0),
+                edge_start: reference_at(params, 1),
+                edge_end: reference_at(params, 2),
+                edge_element: reference_at(params, 3),
+                orientation: boolean_at(params, 4),
             });
         } else if is_link_representation(entity) {
             out.link_representations
@@ -642,20 +917,22 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> KinematicsModel {
                 entity_id: id,
                 name: string_at(params, 0),
                 direction_of_axis: reference_at(params, 1),
-                rotation_angle: number_at(params, 2),
+                rotation_angle: number_at(params, 2).map(|value| value * units.angle_to_rad),
             });
         } else if keyword.ends_with("_pair_value") || keyword == "pair_value" {
-            out.pair_values.push(parse_pair_value(entity));
+            out.pair_values.push(parse_pair_value(entity, units));
         } else if is_pair_keyword(keyword) {
-            out.pairs.push(parse_pair(entity));
+            out.pairs.push(parse_pair(entity, units));
         }
     }
     out
 }
 
-/// Extracts kinematics records from the buffered instances.
+/// Extracts kinematics records from the buffered instances using the file's
+/// length and plane-angle units.
 pub(crate) fn extract_kinematics(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
-    let kinematics = extract_model(instances);
+    let units = file.units;
+    let kinematics = extract_model(instances, &units);
     file.kinematics = kinematics;
 }
 
@@ -701,6 +978,16 @@ mod tests {
 #30=KINEMATIC_PROPERTY_MECHANISM_REPRESENTATION(#28,#23,#20);\n\
 #31=PAIR_REPRESENTATION_RELATIONSHIP('pair rel','rname','desc',#20,#23,#1);\n\
 #32=ROTATION_ABOUT_DIRECTION('rot',#2,0.5);\n\
+#18=ACTUATED_KINEMATIC_PAIR('act','t','',#1,#2,#12,.BIDIRECTIONAL.,.POSITIVE_ONLY.,.NOT_ACTUATED.,.NEGATIVE_ONLY.,$,$);\n\
+#19=ORIENTED_JOINT('oj',#10,#11,#12,.T.);\n\
+#33=REVOLUTE_PAIR_WITH_RANGE('rr','t','',#1,#2,#12,.F.,.F.,.F.,.T.,.F.,.F.,-1.57,1.57);\n\
+#34=GEAR_PAIR('gp','t','',#1,#2,#12,10.,20.,0.5,0.3,2.);\n\
+#35=POINT_ON_PLANAR_CURVE_PAIR('pc','t','',#1,#2,#12,#1,.T.);\n\
+#36=POINT_ON_SURFACE_PAIR_VALUE('psv',#15,#1,(0.1,0.2,0.3));\n\
+#37=SPHERICAL_PAIR_VALUE('spv',#13,#32);\n\
+#38=SLIDING_CURVE_PAIR_VALUE('scv',#13,#1,#2);\n\
+#39=UNIVERSAL_PAIR_VALUE('uv',#14,0.1,0.2);\n\
+#40=SLIDING_CURVE_PAIR('scp','t','',#1,#2,#12,#1,#2,.F.);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
         let file = parse_text(text);
         let kinematics = file.kinematics();
@@ -714,9 +1001,31 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(joint.edge_start, Some(10));
         assert_eq!(joint.edge_end, Some(11));
 
-        assert_eq!(kinematics.pairs.len(), 3);
-        let revolute = &kinematics.pairs[0];
-        assert_eq!(revolute.kind, "REVOLUTE_PAIR");
+        assert_eq!(kinematics.oriented_joints.len(), 1);
+        let oriented_joint = &kinematics.oriented_joints[0];
+        assert_eq!(oriented_joint.entity_id, 19);
+        assert_eq!(oriented_joint.name.as_deref(), Some("oj"));
+        assert_eq!(oriented_joint.edge_start, Some(10));
+        assert_eq!(oriented_joint.edge_end, Some(11));
+        assert_eq!(oriented_joint.edge_element, Some(12));
+        assert_eq!(oriented_joint.orientation, Some(true));
+        let oriented_edge = file
+            .oriented_edges
+            .iter()
+            .find(|edge| edge.id == 19)
+            .unwrap();
+        assert_eq!(oriented_edge.element, 12);
+        assert!(oriented_edge.orientation);
+
+        assert_eq!(kinematics.pairs.len(), 8);
+        let pair = |kind: &str| {
+            kinematics
+                .pairs
+                .iter()
+                .find(|pair| pair.kind == kind)
+                .unwrap()
+        };
+        let revolute = pair("REVOLUTE_PAIR");
         assert_eq!(revolute.name.as_deref(), Some("rev"));
         assert_eq!(revolute.transformation_name.as_deref(), Some("t"));
         assert_eq!(revolute.transformation_description.as_deref(), Some("d"));
@@ -725,26 +1034,72 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(revolute.joint, Some(12));
         assert_eq!(revolute.tx, Some(false));
         assert_eq!(revolute.rx, Some(true));
+        assert_eq!(revolute.orientation, None);
         assert!(revolute.values.is_empty());
-        let universal = &kinematics.pairs[1];
-        assert_eq!(universal.kind, "UNIVERSAL_PAIR");
+        let universal = pair("UNIVERSAL_PAIR");
         assert!(universal.transformation_description.is_none());
         assert_eq!(universal.ry, Some(true));
         assert_eq!(universal.values, vec![0.5]);
-        let point_on_surface = &kinematics.pairs[2];
-        assert_eq!(point_on_surface.kind, "POINT_ON_SURFACE_PAIR");
+        let point_on_surface = pair("POINT_ON_SURFACE_PAIR");
         assert!(point_on_surface.tx.is_none());
         assert_eq!(point_on_surface.items, vec![1]);
+        let actuated = pair("ACTUATED_KINEMATIC_PAIR");
+        assert_eq!(actuated.tx, None);
+        assert_eq!(
+            actuated.actuation,
+            [
+                Some(KinematicActuation::Bidirectional),
+                Some(KinematicActuation::PositiveOnly),
+                Some(KinematicActuation::NotActuated),
+                Some(KinematicActuation::NegativeOnly),
+                None,
+                None
+            ]
+        );
+        let revolute_range = pair("REVOLUTE_PAIR_WITH_RANGE");
+        assert_eq!(revolute_range.rx, Some(true));
+        assert_eq!(revolute_range.values, vec![-1.57, 1.57]);
+        let gear = pair("GEAR_PAIR");
+        assert_eq!(gear.values, vec![10.0, 20.0, 0.5, 0.3, 2.0]);
+        assert_eq!(gear.orientation, None);
+        let point_curve = pair("POINT_ON_PLANAR_CURVE_PAIR");
+        assert_eq!(point_curve.items, vec![1]);
+        assert_eq!(point_curve.orientation, Some(true));
+        let sliding_curve = pair("SLIDING_CURVE_PAIR");
+        assert_eq!(sliding_curve.items, vec![1, 2]);
+        assert_eq!(sliding_curve.orientation, Some(false));
 
-        assert_eq!(kinematics.pair_values.len(), 2);
-        let revolution_value = &kinematics.pair_values[0];
-        assert_eq!(revolution_value.kind, "REVOLUTE_PAIR_VALUE");
+        assert_eq!(kinematics.pair_values.len(), 6);
+        let value = |kind: &str| {
+            kinematics
+                .pair_values
+                .iter()
+                .find(|value| value.kind == kind)
+                .unwrap()
+        };
+        let revolution_value = value("REVOLUTE_PAIR_VALUE");
         assert_eq!(revolution_value.name.as_deref(), Some("rv"));
         assert_eq!(revolution_value.applies_to_pair, Some(13));
         assert_eq!(revolution_value.values, vec![0.25]);
-        let low_value = &kinematics.pair_values[1];
-        assert_eq!(low_value.kind, "LOW_ORDER_KINEMATIC_PAIR_VALUE");
+        assert_eq!(revolution_value.orientation, None);
+        let low_value = value("LOW_ORDER_KINEMATIC_PAIR_VALUE");
         assert_eq!(low_value.values, vec![1.0, 2.0, 3.0, 0.1, 0.2, 0.3]);
+        let surface_value = value("POINT_ON_SURFACE_PAIR_VALUE");
+        assert_eq!(surface_value.items, vec![1]);
+        assert_eq!(
+            surface_value.orientation,
+            Some(KinematicOrientation::YawPitchRoll(vec![0.1, 0.2, 0.3]))
+        );
+        let spherical_value = value("SPHERICAL_PAIR_VALUE");
+        assert_eq!(
+            spherical_value.orientation,
+            Some(KinematicOrientation::RotationAboutDirection(32))
+        );
+        let sliding_value = value("SLIDING_CURVE_PAIR_VALUE");
+        assert_eq!(sliding_value.items, vec![1, 2]);
+        assert_eq!(sliding_value.orientation, None);
+        let universal_value = value("UNIVERSAL_PAIR_VALUE");
+        assert_eq!(universal_value.values, vec![0.1, 0.2]);
 
         assert_eq!(kinematics.link_representations.len(), 1);
         let representation = &kinematics.link_representations[0];
@@ -813,5 +1168,169 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(rotation.name.as_deref(), Some("rot"));
         assert_eq!(rotation.direction_of_axis, Some(2));
         assert_eq!(rotation.rotation_angle, Some(0.5));
+    }
+
+    #[test]
+    fn kinematics_convert_lengths_angles_and_orientations() {
+        let mut instances = BTreeMap::new();
+        let string = |value: &str| Param::Str(value.into());
+        instances.insert(
+            1,
+            Entity {
+                id: 1,
+                keyword: "revolute_pair_value".into(),
+                params: vec![string("rv"), Param::Reference(2), Param::Real(90.0)],
+            },
+        );
+        instances.insert(
+            2,
+            Entity {
+                id: 2,
+                keyword: "low_order_kinematic_pair_value".into(),
+                params: vec![
+                    string("lv"),
+                    Param::Reference(2),
+                    Param::Real(1.0),
+                    Param::Real(2.0),
+                    Param::Real(3.0),
+                    Param::Real(30.0),
+                    Param::Real(90.0),
+                    Param::Real(180.0),
+                ],
+            },
+        );
+        instances.insert(
+            3,
+            Entity {
+                id: 3,
+                keyword: "gear_pair".into(),
+                params: vec![
+                    string("g"),
+                    string("t"),
+                    Param::Unset,
+                    Param::Reference(4),
+                    Param::Reference(4),
+                    Param::Reference(4),
+                    Param::Real(1.0),
+                    Param::Real(2.0),
+                    Param::Real(0.5),
+                    Param::Real(30.0),
+                    Param::Real(4.0),
+                ],
+            },
+        );
+        let mut range_params = vec![
+            string("rr"),
+            string("t"),
+            string(""),
+            Param::Reference(5),
+            Param::Reference(5),
+            Param::Reference(5),
+        ];
+        for token in ["f", "f", "f", "t", "f", "f"] {
+            range_params.push(Param::Enumeration(token.into()));
+        }
+        range_params.push(Param::Real(-90.0));
+        range_params.push(Param::Real(90.0));
+        instances.insert(
+            4,
+            Entity {
+                id: 4,
+                keyword: "revolute_pair_with_range".into(),
+                params: range_params,
+            },
+        );
+        instances.insert(
+            5,
+            Entity {
+                id: 5,
+                keyword: "point_on_surface_pair_value".into(),
+                params: vec![
+                    string("psv"),
+                    Param::Reference(3),
+                    Param::Reference(6),
+                    Param::List(vec![
+                        Param::Real(0.0),
+                        Param::Real(90.0),
+                        Param::Real(180.0),
+                    ]),
+                ],
+            },
+        );
+        instances.insert(
+            6,
+            Entity {
+                id: 6,
+                keyword: "rotation_about_direction".into(),
+                params: vec![string("rot"), Param::Reference(7), Param::Real(180.0)],
+            },
+        );
+        let units = FileUnits {
+            length_to_mm: 25.4,
+            angle_to_rad: std::f64::consts::PI / 180.0,
+        };
+        let model = extract_model(&instances, &units);
+        let close = |actual: f64, expected: f64| {
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "{actual} differs from {expected}"
+            );
+        };
+        let values = &model
+            .pair_values
+            .iter()
+            .find(|value| value.kind == "REVOLUTE_PAIR_VALUE")
+            .unwrap()
+            .values;
+        close(values[0], std::f64::consts::FRAC_PI_2);
+        let low = &model
+            .pair_values
+            .iter()
+            .find(|value| value.kind == "LOW_ORDER_KINEMATIC_PAIR_VALUE")
+            .unwrap()
+            .values;
+        close(low[0], 25.4);
+        close(low[1], 50.8);
+        close(low[2], 76.2);
+        close(low[3], std::f64::consts::FRAC_PI_6);
+        close(low[4], std::f64::consts::FRAC_PI_2);
+        close(low[5], std::f64::consts::PI);
+        let gear = &model
+            .pairs
+            .iter()
+            .find(|pair| pair.kind == "GEAR_PAIR")
+            .unwrap()
+            .values;
+        close(gear[0], 25.4);
+        close(gear[1], 50.8);
+        close(gear[2], 0.5 * std::f64::consts::PI / 180.0);
+        close(gear[3], std::f64::consts::FRAC_PI_6);
+        close(gear[4], 4.0);
+        let range = &model
+            .pairs
+            .iter()
+            .find(|pair| pair.kind == "REVOLUTE_PAIR_WITH_RANGE")
+            .unwrap()
+            .values;
+        close(range[0], -std::f64::consts::FRAC_PI_2);
+        close(range[1], std::f64::consts::FRAC_PI_2);
+        let orientation = model
+            .pair_values
+            .iter()
+            .find(|value| value.kind == "POINT_ON_SURFACE_PAIR_VALUE")
+            .unwrap()
+            .orientation
+            .clone()
+            .unwrap();
+        let KinematicOrientation::YawPitchRoll(angles) = orientation else {
+            panic!("expected yaw/pitch/roll orientation");
+        };
+        close(angles[0], 0.0);
+        close(angles[1], std::f64::consts::FRAC_PI_2);
+        close(angles[2], std::f64::consts::PI);
+        close(
+            model.rotations[0].rotation_angle.unwrap(),
+            std::f64::consts::PI,
+        );
     }
 }

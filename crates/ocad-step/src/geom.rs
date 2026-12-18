@@ -1249,7 +1249,7 @@ impl GeometryMapper {
             self.record_shell_model(id, &params)
         } else if has("edge_curve") && simple {
             self.record_edge_curve(id, &params)
-        } else if has("oriented_edge") && simple {
+        } else if (has("oriented_edge") || has("oriented_joint")) && simple {
             self.record_oriented_edge(id, &params)
         } else if has("vertex_point") && simple {
             self.record_vertex_point(id, &params)

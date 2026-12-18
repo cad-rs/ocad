@@ -334,6 +334,7 @@ const READ: &[&str] = &[
     // Kinematics schema records.
     "kinematic_link",
     "kinematic_joint",
+    "oriented_joint",
     "kinematic_link_representation",
     "rigid_link_representation",
     "linear_flexible_link_representation",
@@ -1086,6 +1087,7 @@ fn family_of(keyword: &str) -> &'static str {
     const KINEMATICS: &[&str] = &[
         "kinematic_link",
         "kinematic_joint",
+        "oriented_joint",
         "kinematic_link_representation",
         "rigid_link_representation",
         "linear_flexible_link_representation",
@@ -1476,6 +1478,7 @@ representation_item&rational_b_spline_curve&representation_item",
         );
         assert_eq!(classify("kinematic_pair"), (Status::Gap, "kinematics"));
         assert_eq!(classify("kinematic_link"), (Status::Read, "kinematics"));
+        assert_eq!(classify("oriented_joint"), (Status::Read, "kinematics"));
         assert_eq!(classify("revolute_pair"), (Status::Read, "kinematics"));
         assert_eq!(
             classify("kinematic_pair_value"),
