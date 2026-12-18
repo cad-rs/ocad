@@ -78,7 +78,8 @@ pub use fea::{
     FeaVolumeValueAndLocationRecord, FeaVolumeVariableValuesRecord,
 };
 pub use fea_mesh::{
-    FeaElementShape, FeaMesh, FeaMeshElement, FeaMeshIssue, FeaMeshIssueKind, FeaMeshNode,
+    FeaElementOrder, FeaElementShape, FeaMesh, FeaMeshElement, FeaMeshIssue, FeaMeshIssueKind,
+    FeaMeshNode,
 };
 pub use fea_result::{
     FeaBoundaryValue, FeaConstraintValue, FeaFieldValue, FeaNodalActionValue, FeaNodalValue,
