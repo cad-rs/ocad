@@ -30,6 +30,7 @@ pub mod mapping_write;
 pub mod metadata;
 pub mod parser;
 pub mod pmi;
+pub mod pmi_write;
 pub mod stats;
 #[cfg(test)]
 mod test_support;
@@ -111,6 +112,7 @@ pub use pmi::{
     PmiModel, PmiQualifier, PmiShapeAspect, PmiShapeAspectRelationship, PmiValueRange,
     ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
+pub use pmi_write::{write_pmi_step, write_pmi_step_with_external};
 pub use stats::CountingSink;
 pub use units::FileUnits;
 pub use write::{
