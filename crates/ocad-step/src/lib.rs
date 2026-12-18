@@ -39,7 +39,8 @@ pub mod write;
 
 pub use annotation::{
     AnnotationAssociationRecord, AnnotationFontRecord, AnnotationGeometry, AnnotationModel,
-    AnnotationOccurrenceRecord, AnnotationSymbolRecord, AnnotationTextRecord, AssociationKind,
+    AnnotationOccurrenceRecord, AnnotationPlacement, AnnotationSymbolGeometry,
+    AnnotationSymbolRecord, AnnotationTextGeometry, AnnotationTextRecord, AssociationKind,
     CalloutKind, CalloutRecord, CalloutRelationshipRecord, CameraModelRecord,
     ComplexTriangulatedSurfaceSetRecord, CompositeTextRecord, DraughtingModelRecord,
     DraughtingTitleRecord, DrawingDefinitionRecord, DrawingRevisionRecord,

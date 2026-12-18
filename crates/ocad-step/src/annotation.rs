@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use nalgebra::{Point3, Vector3};
+use nalgebra::{Point2, Point3, Vector2, Vector3};
 
 use crate::access::{
     boolean_param, deep_list_references, enumeration_param, first_string, has_group, number_param,
@@ -275,7 +275,7 @@ pub struct ComplexTriangulatedSurfaceSetRecord {
     pub triangle_fans: Vec<Vec<u32>>,
 }
 
-/// Resolved presentation geometry of one tessellated annotation occurrence.
+/// Resolved presentation geometry of one annotation occurrence.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnnotationGeometry {
     /// Owning annotation occurrence id.
@@ -284,6 +284,78 @@ pub struct AnnotationGeometry {
     pub curves: Vec<Vec<Point3<f64>>>,
     /// Triangles of complex triangulated surface sets, in world millimetres.
     pub triangles: Vec<[Point3<f64>; 3]>,
+    /// Resolved leader-line polylines in world millimetres.
+    pub leaders: Vec<Vec<Point3<f64>>>,
+    /// Resolved text literals, in occurrence item order.
+    pub texts: Vec<AnnotationTextGeometry>,
+    /// Resolved annotation symbols, in occurrence item order.
+    pub symbols: Vec<AnnotationSymbolGeometry>,
+}
+
+/// A resolved annotation placement: a 3D world frame or a 2D drawing frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnnotationPlacement {
+    /// 3D placement with world coordinates in millimetres.
+    ThreeD {
+        /// Placement origin in millimetres.
+        origin: Point3<f64>,
+        /// Unit x direction.
+        x_direction: Vector3<f64>,
+        /// Unit y direction.
+        y_direction: Vector3<f64>,
+        /// Unit z direction.
+        z_direction: Vector3<f64>,
+    },
+    /// 2D placement in its own annotation coordinate space, in file units
+    /// as written.
+    TwoD {
+        /// Placement origin in the 2D coordinate space.
+        origin: Point2<f64>,
+        /// Unit x direction.
+        x_direction: Vector2<f64>,
+        /// Unit y direction.
+        y_direction: Vector2<f64>,
+    },
+}
+
+/// Resolved geometry and presentation hints of one text literal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationTextGeometry {
+    /// `TEXT_LITERAL` entity id.
+    pub entity_id: u64,
+    /// Literal text content.
+    pub literal: String,
+    /// Resolved placement, when present.
+    pub placement: Option<AnnotationPlacement>,
+    /// Planar extent `(width, height)` in model units, when present.
+    pub extent: Option<(f64, f64)>,
+    /// Alignment description.
+    pub alignment: Option<String>,
+    /// Text path token (`RIGHT` / `LEFT` / `UP` / `DOWN`).
+    pub path: Option<String>,
+    /// Font reference.
+    pub font: Option<u64>,
+}
+
+/// Resolved geometry and target parameters of one annotation symbol.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationSymbolGeometry {
+    /// Symbol entity id.
+    pub entity_id: u64,
+    /// Symbol subtype.
+    pub kind: SymbolKind,
+    /// Symbol name or pre-defined token.
+    pub name: Option<String>,
+    /// Referenced symbol definition.
+    pub definition: Option<u64>,
+    /// Referenced symbol target entity id.
+    pub target: Option<u64>,
+    /// Resolved target placement, when present.
+    pub placement: Option<AnnotationPlacement>,
+    /// Target width factor as written.
+    pub size_x: Option<f64>,
+    /// Target height factor as written.
+    pub size_y: Option<f64>,
 }
 
 /// The annotation symbol subtype.
@@ -559,72 +631,77 @@ impl MappedFile {
     /// strips/fans expand into triangles; other occurrences resolve their
     /// geometric curve-set, polyline and curve items into sampled polylines
     /// (fixed 32-segment sampling; unbounded carriers and 2D parameter-space
-    /// points are skipped).
+    /// points are skipped). Leader lines resolve their point chains (3D
+    /// cartesian or APLL points), text literals and symbols resolve their
+    /// placements (3D or 2D frames) and target parameters.
     pub fn annotation_geometry(&self, occurrence_id: u64) -> Option<AnnotationGeometry> {
         let occurrence = self
             .annotations
             .occurrences
             .iter()
             .find(|occurrence| occurrence.entity_id == occurrence_id)?;
-        let item = occurrence.item?;
         let mut curves = Vec::new();
         let mut triangles = Vec::new();
-        let resolved = if let Some(set) = self
-            .annotations
-            .tessellated_geometric_sets
-            .iter()
-            .find(|set| set.entity_id == item)
-        {
-            let transform = set
-                .location
-                .and_then(|location| self.model.frame(location))
-                .map(AnnotationTransform::from_frame)
-                .unwrap_or_else(AnnotationTransform::identity);
-            for &member in &set.items {
-                append_annotation_item(self, member, &transform, &mut curves, &mut triangles);
+        let mut leaders = Vec::new();
+        let mut texts = Vec::new();
+        let mut symbols = Vec::new();
+        let mut resolved = false;
+        if let Some(item) = occurrence.item {
+            resolved = resolve_annotation_item_geometry(self, item, &mut curves, &mut triangles);
+            if !resolved {
+                append_annotation_curve_item(self, item, &mut curves, 0);
             }
-            true
-        } else {
-            let transform = AnnotationTransform::identity();
-            let mut found = false;
-            if self
-                .annotations
-                .tessellated_curve_sets
-                .iter()
-                .any(|set| set.entity_id == item)
-            {
-                append_curve_set(self, item, &transform, &mut curves);
-                found = true;
-            }
-            if self
-                .annotations
-                .complex_triangulated_surface_sets
-                .iter()
-                .any(|set| set.entity_id == item)
-            {
-                append_surface_set(self, item, &transform, &mut triangles);
-                found = true;
-            }
-            if self.tessellated_edges.iter().any(|edge| edge.id == item) {
-                append_tessellated_edge(self, item, &transform, &mut curves);
-                found = true;
-            }
-            found
-        };
-        if resolved {
-            return Some(AnnotationGeometry {
-                occurrence_id,
-                curves,
-                triangles,
-            });
+            append_annotation_text_item(self, item, &mut texts, 0);
+            append_annotation_symbol_item(self, item, &mut symbols);
         }
-        let mut curves = Vec::new();
-        append_annotation_curve_item(self, item, &mut curves, 0);
-        (!curves.is_empty()).then_some(AnnotationGeometry {
+        let mut leader_ids = Vec::new();
+        if let Some(item) = occurrence.item
+            && self
+                .annotations
+                .leaders
+                .iter()
+                .any(|leader| leader.entity_id == item)
+        {
+            leader_ids.push(item);
+        }
+        for &id in occurrence.leaders.iter().chain(occurrence.related.iter()) {
+            if !leader_ids.contains(&id)
+                && self
+                    .annotations
+                    .leaders
+                    .iter()
+                    .any(|leader| leader.entity_id == id)
+            {
+                leader_ids.push(id);
+            }
+        }
+        for id in leader_ids {
+            append_annotation_leader(self, id, &mut leaders);
+        }
+        let has_payload = resolved
+            || !curves.is_empty()
+            || !triangles.is_empty()
+            || !leaders.is_empty()
+            || !texts.is_empty()
+            || !symbols.is_empty();
+        has_payload.then_some(AnnotationGeometry {
             occurrence_id,
             curves,
-            triangles: Vec::new(),
+            triangles,
+            leaders,
+            texts,
+            symbols,
         })
+    }
+
+    /// Resolves every annotation occurrence with presentation geometry in
+    /// entity-id order.
+    pub fn annotation_geometries(&self) -> Vec<AnnotationGeometry> {
+        self.annotations
+            .occurrences
+            .iter()
+            .filter_map(|occurrence| self.annotation_geometry(occurrence.entity_id))
+            .collect()
     }
 
     /// Resolves every tessellated annotation occurrence in entity-id order.
@@ -636,6 +713,195 @@ impl MappedFile {
             .filter_map(|occurrence| self.annotation_geometry(occurrence.entity_id))
             .collect()
     }
+}
+
+fn resolve_annotation_item_geometry(
+    file: &MappedFile,
+    item: u64,
+    curves: &mut Vec<Vec<Point3<f64>>>,
+    triangles: &mut Vec<[Point3<f64>; 3]>,
+) -> bool {
+    if let Some(set) = file
+        .annotations
+        .tessellated_geometric_sets
+        .iter()
+        .find(|set| set.entity_id == item)
+    {
+        let transform = set
+            .location
+            .and_then(|location| file.model.frame(location))
+            .map(AnnotationTransform::from_frame)
+            .unwrap_or_else(AnnotationTransform::identity);
+        for &member in &set.items {
+            append_annotation_item(file, member, &transform, curves, triangles);
+        }
+        return true;
+    }
+    let transform = AnnotationTransform::identity();
+    let mut found = false;
+    if file
+        .annotations
+        .tessellated_curve_sets
+        .iter()
+        .any(|set| set.entity_id == item)
+    {
+        append_curve_set(file, item, &transform, curves);
+        found = true;
+    }
+    if file
+        .annotations
+        .complex_triangulated_surface_sets
+        .iter()
+        .any(|set| set.entity_id == item)
+    {
+        append_surface_set(file, item, &transform, triangles);
+        found = true;
+    }
+    if file.tessellated_edges.iter().any(|edge| edge.id == item) {
+        append_tessellated_edge(file, item, &transform, curves);
+        found = true;
+    }
+    found
+}
+
+fn resolve_annotation_placement(
+    file: &MappedFile,
+    placement: Option<u64>,
+) -> Option<AnnotationPlacement> {
+    let id = placement?;
+    if let Some(frame) = file.model.frame(id) {
+        return Some(AnnotationPlacement::ThreeD {
+            origin: frame.origin,
+            x_direction: frame.x,
+            y_direction: frame.y,
+            z_direction: frame.z,
+        });
+    }
+    file.model
+        .frame2d(id)
+        .map(|frame| AnnotationPlacement::TwoD {
+            origin: frame.origin,
+            x_direction: frame.x,
+            y_direction: frame.y,
+        })
+}
+
+fn append_annotation_text_item(
+    file: &MappedFile,
+    item: u64,
+    texts: &mut Vec<AnnotationTextGeometry>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    if let Some(record) = file
+        .annotations
+        .texts
+        .iter()
+        .find(|text| text.entity_id == item)
+    {
+        if texts.iter().any(|text| text.entity_id == item) {
+            return;
+        }
+        texts.push(AnnotationTextGeometry {
+            entity_id: record.entity_id,
+            literal: record.literal.clone(),
+            placement: resolve_annotation_placement(file, record.placement),
+            extent: record.extent,
+            alignment: record.alignment.clone(),
+            path: record.path.clone(),
+            font: record.font,
+        });
+        return;
+    }
+    if let Some(composite) = file
+        .annotations
+        .composite_texts
+        .iter()
+        .find(|text| text.entity_id == item)
+    {
+        for &text in &composite.texts {
+            append_annotation_text_item(file, text, texts, depth + 1);
+        }
+    }
+}
+
+fn append_annotation_symbol_item(
+    file: &MappedFile,
+    item: u64,
+    symbols: &mut Vec<AnnotationSymbolGeometry>,
+) {
+    let Some(symbol) = file
+        .annotations
+        .symbols
+        .iter()
+        .find(|symbol| symbol.entity_id == item)
+    else {
+        return;
+    };
+    if symbols.iter().any(|symbol| symbol.entity_id == item) {
+        return;
+    }
+    let target = symbol.target.and_then(|target| {
+        file.annotations
+            .symbol_targets
+            .iter()
+            .find(|record| record.entity_id == target)
+    });
+    symbols.push(AnnotationSymbolGeometry {
+        entity_id: symbol.entity_id,
+        kind: symbol.kind,
+        name: symbol.name.clone(),
+        definition: symbol.definition,
+        target: symbol.target,
+        placement: target.and_then(|target| resolve_annotation_placement(file, target.placement)),
+        size_x: target.and_then(|target| target.size_x),
+        size_y: target.and_then(|target| target.size_y),
+    });
+}
+
+fn append_annotation_leader(file: &MappedFile, item: u64, leaders: &mut Vec<Vec<Point3<f64>>>) {
+    let Some(record) = file
+        .annotations
+        .leaders
+        .iter()
+        .find(|leader| leader.entity_id == item)
+    else {
+        return;
+    };
+    let mut points = Vec::with_capacity(record.points.len());
+    for &point_id in &record.points {
+        let Some(point) = annotation_point(file, point_id) else {
+            return;
+        };
+        points.push(point);
+    }
+    if points.len() >= 2 {
+        leaders.push(points);
+    }
+}
+
+fn annotation_point(file: &MappedFile, id: u64) -> Option<Point3<f64>> {
+    if let Some(point) = file.model.point(id) {
+        return match point {
+            crate::geom::MappedPoint::P3(point) => Some(*point),
+            crate::geom::MappedPoint::P2(_) => None,
+        };
+    }
+    let point = file
+        .features
+        .apll_points
+        .iter()
+        .find(|point| point.entity_id == id)?;
+    if point.coordinates_mm.len() < 3 {
+        return None;
+    }
+    Some(Point3::new(
+        point.coordinates_mm[0],
+        point.coordinates_mm[1],
+        point.coordinates_mm[2],
+    ))
 }
 
 fn append_annotation_curve_item(
@@ -1852,5 +2118,134 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!((moved.curves[0][0] - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
         assert!((moved.curves[0][4] - Point3::new(11.0, 1.5, 0.0)).norm() < 1e-12);
         assert_eq!(file.tessellated_annotation_geometries().len(), 3);
+    }
+
+    #[test]
+    fn annotation_geometry_resolves_leader_text_and_symbol_items() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#4=CARTESIAN_POINT('',(2.,3.));\n\
+#5=DIRECTION('',(1.,0.));\n\
+#6=AXIS2_PLACEMENT_2D('',#4,#5);\n\
+#7=CARTESIAN_POINT('',(10.,20.,30.));\n\
+#8=DIRECTION('',(0.,0.,1.));\n\
+#9=DIRECTION('',(1.,0.,0.));\n\
+#10=AXIS2_PLACEMENT_3D('',#7,#8,#9);\n\
+#11=DRAUGHTING_PRE_DEFINED_TEXT_FONT('ISO');\n\
+#12=PLANAR_EXTENT('',6.25E-1,1.5625E-1);\n\
+#13=TEXT_LITERAL_WITH_EXTENT('text','10.00',#10,'baseline left',.RIGHT.,#11,#12);\n\
+#14=PRESENTATION_STYLE_ASSIGNMENT(());\n\
+#15=( ANNOTATION_OCCURRENCE() ANNOTATION_TEXT_OCCURRENCE() DRAUGHTING_ANNOTATION_OCCURRENCE() REPRESENTATION_ITEM('note') STYLED_ITEM((#14),#13) );\n\
+#16=TEXT_LITERAL('t2','TOP',#6,'baseline left',.RIGHT.,#11);\n\
+#17=( ANNOTATION_OCCURRENCE() ANNOTATION_TEXT_OCCURRENCE() DRAUGHTING_ANNOTATION_OCCURRENCE() REPRESENTATION_ITEM('t2') STYLED_ITEM((#14),#16) );\n\
+#18=COMPOSITE_TEXT('ct',(#13,#16));\n\
+#19=ANNOTATION_TEXT_OCCURRENCE('comp',(),#18);\n\
+#20=PRE_DEFINED_TERMINATOR_SYMBOL('unfilled arrow');\n\
+#21=AXIS2_PLACEMENT_2D('',#4,#5);\n\
+#22=SYMBOL_TARGET('',#21,7.5,2.5);\n\
+#23=DEFINED_SYMBOL('sym',#20,#22);\n\
+#24=( ANNOTATION_OCCURRENCE() ANNOTATION_SYMBOL_OCCURRENCE() DRAUGHTING_ANNOTATION_OCCURRENCE() LEADER_TERMINATOR() REPRESENTATION_ITEM('sym') STYLED_ITEM((#14),#23) );\n\
+#25=CARTESIAN_POINT('',(5.,6.,7.));\n\
+#26=SYMBOL_TARGET('',#27,1.,1.);\n\
+#27=AXIS2_PLACEMENT_3D('',#25,#8,#9);\n\
+#28=DEFINED_SYMBOL('sym3',#20,#26);\n\
+#29=ANNOTATION_OCCURRENCE('sym3',(#14),#28);\n\
+#30=APLL_POINT('Leader Point',(146.,204.,28.),.NONE.);\n\
+#31=APLL_POINT('Leader Point',(150.,204.,28.),.NONE.);\n\
+#32=CARTESIAN_POINT('',(151.,204.,28.));\n\
+#33=ANNOTATION_TO_MODEL_LEADER_LINE('lead',(#30,#31,#32));\n\
+#34=GEOMETRIC_SET('datum',());\n\
+#35=ANNOTATION_PLACEHOLDER_OCCURRENCE_WITH_LEADER_LINE('ph',(),#34,.GPS_DATA.,6.,(#33));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+
+        let three_d = file.annotation_geometry(15).unwrap();
+        assert!(three_d.curves.is_empty());
+        assert_eq!(three_d.texts.len(), 1);
+        let text3d = &three_d.texts[0];
+        assert_eq!(text3d.entity_id, 13);
+        assert_eq!(text3d.literal, "10.00");
+        assert_eq!(text3d.extent, Some((0.625, 0.15625)));
+        assert_eq!(text3d.alignment.as_deref(), Some("baseline left"));
+        assert_eq!(text3d.path.as_deref(), Some("RIGHT"));
+        assert_eq!(text3d.font, Some(11));
+        match text3d.placement.as_ref().unwrap() {
+            AnnotationPlacement::ThreeD {
+                origin,
+                x_direction,
+                y_direction,
+                z_direction,
+            } => {
+                assert!((*origin - Point3::new(10.0, 20.0, 30.0)).norm() < 1e-12);
+                assert!((*x_direction - Vector3::new(1.0, 0.0, 0.0)).norm() < 1e-12);
+                assert!((*y_direction - Vector3::new(0.0, 1.0, 0.0)).norm() < 1e-12);
+                assert!((*z_direction - Vector3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
+            }
+            other => panic!("expected 3D placement, got {other:?}"),
+        }
+
+        let two_d = file.annotation_geometry(17).unwrap();
+        assert_eq!(two_d.texts.len(), 1);
+        assert_eq!(two_d.texts[0].literal, "TOP");
+        assert!(two_d.texts[0].extent.is_none());
+        match two_d.texts[0].placement.as_ref().unwrap() {
+            AnnotationPlacement::TwoD {
+                origin,
+                x_direction,
+                y_direction,
+            } => {
+                assert!((*origin - Point2::new(2.0, 3.0)).norm() < 1e-12);
+                assert!((*x_direction - Vector2::new(1.0, 0.0)).norm() < 1e-12);
+                assert!((*y_direction - Vector2::new(0.0, 1.0)).norm() < 1e-12);
+            }
+            other => panic!("expected 2D placement, got {other:?}"),
+        }
+
+        let composite = file.annotation_geometry(19).unwrap();
+        assert_eq!(
+            composite
+                .texts
+                .iter()
+                .map(|text| text.entity_id)
+                .collect::<Vec<_>>(),
+            vec![13, 16]
+        );
+
+        let symbol2d = file.annotation_geometry(24).unwrap();
+        assert_eq!(symbol2d.symbols.len(), 1);
+        let symbol = &symbol2d.symbols[0];
+        assert_eq!(symbol.entity_id, 23);
+        assert_eq!(symbol.kind, SymbolKind::Defined);
+        assert_eq!(symbol.name.as_deref(), Some("sym"));
+        assert_eq!(symbol.definition, Some(20));
+        assert_eq!(symbol.target, Some(22));
+        assert_eq!(symbol.size_x, Some(7.5));
+        assert_eq!(symbol.size_y, Some(2.5));
+        assert!(matches!(
+            symbol.placement,
+            Some(AnnotationPlacement::TwoD { .. })
+        ));
+
+        let symbol3d = file.annotation_geometry(29).unwrap();
+        assert_eq!(symbol3d.symbols.len(), 1);
+        match symbol3d.symbols[0].placement.as_ref().unwrap() {
+            AnnotationPlacement::ThreeD { origin, .. } => {
+                assert!((*origin - Point3::new(5.0, 6.0, 7.0)).norm() < 1e-12);
+            }
+            other => panic!("expected 3D placement, got {other:?}"),
+        }
+
+        let leader = file.annotation_geometry(35).unwrap();
+        assert_eq!(leader.leaders.len(), 1);
+        assert_eq!(leader.leaders[0].len(), 3);
+        assert!((leader.leaders[0][0] - Point3::new(146.0, 204.0, 28.0)).norm() < 1e-12);
+        assert!((leader.leaders[0][1] - Point3::new(150.0, 204.0, 28.0)).norm() < 1e-12);
+        assert!((leader.leaders[0][2] - Point3::new(151.0, 204.0, 28.0)).norm() < 1e-12);
+        assert!(leader.curves.is_empty());
+        assert!(leader.texts.is_empty());
+        assert!(leader.symbols.is_empty());
+        assert_eq!(file.annotation_geometries().len(), 6);
     }
 }
