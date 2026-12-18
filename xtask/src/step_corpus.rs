@@ -1412,9 +1412,9 @@ fn cmd_geometry(args: &[String]) -> Result<(), String> {
         .map(|part| (part.rel, part.kind, part.path))
         .collect();
     let mut text = String::from(
-        "part\tkind\tcsg_primitives\tboolean_results\tcircular_closed_profiles\tconnected_edge_sets\tedge_based_wireframe_models\twireframe_representations\terrors\n",
+        "part\tkind\tcsg_primitives\tboolean_results\tcircular_closed_profiles\tconnected_edge_sets\tedge_based_wireframe_models\twireframe_representations\twireframe_2d_points\twireframe_2d_curves\terrors\n",
     );
-    let mut totals = [0usize; 6];
+    let mut totals = [0usize; 8];
     let mut errors = 0usize;
     let mut parts = 0usize;
     for (part, kind, path) in &candidates {
@@ -1427,6 +1427,7 @@ fn cmd_geometry(args: &[String]) -> Result<(), String> {
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         match parse_step(&bytes) {
             Ok(file) => {
+                let wireframe_2d = file.wireframe_2d_geometries();
                 let values = [
                     file.csg_primitives.len(),
                     file.boolean_results.len(),
@@ -1434,6 +1435,14 @@ fn cmd_geometry(args: &[String]) -> Result<(), String> {
                     file.connected_edge_sets.len(),
                     file.edge_based_wireframe_models.len(),
                     file.wireframe_representations.len(),
+                    wireframe_2d
+                        .iter()
+                        .map(|geometry| geometry.points.len())
+                        .sum(),
+                    wireframe_2d
+                        .iter()
+                        .map(|geometry| geometry.curves.len())
+                        .sum(),
                 ];
                 for (total, value) in totals.iter_mut().zip(values) {
                     *total += value;
@@ -1447,7 +1456,7 @@ fn cmd_geometry(args: &[String]) -> Result<(), String> {
             Err(error) => {
                 errors += 1;
                 let error = error.replace(['\t', '\n', '\r'], " ");
-                let _ = writeln!(text, "{part}\t{kind}\t0\t0\t0\t0\t0\t0\t{error}");
+                let _ = writeln!(text, "{part}\t{kind}\t0\t0\t0\t0\t0\t0\t0\t0\t{error}");
             }
         }
     }
@@ -1455,8 +1464,17 @@ fn cmd_geometry(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("cannot create report directory: {e}"))?;
     fs::write(&out_path, text).map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
     println!(
-        "step-corpus geometry: parts={} csg_primitives={} boolean_results={} circular_closed_profiles={} connected_edge_sets={} edge_based_wireframe_models={} wireframe_representations={} errors={}",
-        parts, totals[0], totals[1], totals[2], totals[3], totals[4], totals[5], errors
+        "step-corpus geometry: parts={} csg_primitives={} boolean_results={} circular_closed_profiles={} connected_edge_sets={} edge_based_wireframe_models={} wireframe_representations={} wireframe_2d_points={} wireframe_2d_curves={} errors={}",
+        parts,
+        totals[0],
+        totals[1],
+        totals[2],
+        totals[3],
+        totals[4],
+        totals[5],
+        totals[6],
+        totals[7],
+        errors
     );
     println!("wrote {}", out_path.display());
     Ok(())

@@ -37,6 +37,7 @@ pub mod tessellated_write;
 #[cfg(test)]
 mod test_support;
 pub mod units;
+pub mod wireframe2d;
 pub mod write;
 
 pub use annotation::{
@@ -120,6 +121,7 @@ pub use pmi_write::{write_pmi_step, write_pmi_step_with_external};
 pub use stats::CountingSink;
 pub use tessellated_write::{write_tessellated_step, write_tessellated_step_with_external};
 pub use units::FileUnits;
+pub use wireframe2d::Wireframe2DGeometry;
 pub use write::{
     StepOccurrence, StepPart, StepProduct, StepSchema, StepWriteOptions, WriteError,
     write_assembly, write_parts, write_step,
