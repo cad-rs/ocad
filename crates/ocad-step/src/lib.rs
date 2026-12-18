@@ -12,6 +12,7 @@
 
 mod access;
 pub mod annotation;
+pub mod annotation_write;
 pub mod assembly;
 pub mod assembly_tree;
 pub mod brep;
@@ -45,6 +46,7 @@ pub use annotation::{
     SymbolStyleRecord, SymbolTargetRecord, TessellatedCurveSetRecord,
     TessellatedGeometricSetRecord, ViewVolumeRecord,
 };
+pub use annotation_write::{write_annotation_step, write_annotation_step_with_external};
 pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3};
 pub use assembly_tree::assembly_product_tree;
 pub use brep::{BrepError, shell_body, shell_model_body, solid_body};
