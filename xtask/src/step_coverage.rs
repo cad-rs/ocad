@@ -446,12 +446,12 @@ const READ: &[&str] = &[
     "unconstrained_pair_value",
     "mechanical_design_geometric_presentation_representation",
     "mechanical_design_and_draughting_relationship",
+    "offset_curve_3d",
 ];
 
 /// Known gaps: geometry or structure is lost when these are present.
 const GAP: &[&str] = &[
     "swept_surface",
-    "offset_curve_3d",
     "curve_replica",
     "surface_replica",
     "degenerate_pcurve",
@@ -671,6 +671,7 @@ const WRITE: &[&str] = &[
     "invisibility",
     "mechanical_design_geometric_presentation_representation",
     "mechanical_design_and_draughting_relationship",
+    "offset_curve_3d",
 ];
 
 /// The tracked status of one entity.

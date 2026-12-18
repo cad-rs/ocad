@@ -1387,6 +1387,33 @@ fn mapped_curve_samples(curve: &MappedCurve) -> Vec<Point3<f64>> {
             }
             pts
         }
+        MappedCurve::Offset { basis, .. } => {
+            let mut params = mapped_curve_parameters(basis);
+            if let MappedCurve::Trimmed { sense: false, .. } = basis.as_ref() {
+                params.reverse();
+            }
+            params
+                .into_iter()
+                .filter_map(|t| crate::geom::mapped_curve_point(curve, t))
+                .collect()
+        }
+    }
+}
+
+fn mapped_curve_parameters(curve: &MappedCurve) -> Vec<f64> {
+    match curve {
+        MappedCurve::Line(_, _) => vec![0.0],
+        MappedCurve::Circle(_) | MappedCurve::Ellipse(_) => {
+            vec![0.0, std::f64::consts::PI]
+        }
+        MappedCurve::Parabola(_) => vec![-1.0, 0.0, 1.0],
+        MappedCurve::Hyperbola(_) => vec![-2.0, 0.0, 2.0],
+        MappedCurve::Spline(spline) => {
+            let (t0, t1) = spline.domain();
+            vec![t0, (t0 + t1) / 2.0, t1]
+        }
+        MappedCurve::Trimmed { u1, u2, .. } => vec![*u1, 0.5 * (u1 + u2), *u2],
+        MappedCurve::Offset { basis, .. } => mapped_curve_parameters(basis),
     }
 }
 

@@ -1766,7 +1766,14 @@ impl<'a> BodyWriter<'a> {
                     logical(trimmed.sense)
                 )))
             }
-            Curve3::Offset(_) => Err(WriteError::UnsupportedGeometry("offset curve")),
+            Curve3::Offset(offset) => {
+                let basis = self.write_curve(&offset.basis)?;
+                let distance = self.builder.length_real(offset.distance)?;
+                let direction = self.builder.direction(offset.ref_dir)?;
+                Ok(self.builder.add_dedup(format!(
+                    "OFFSET_CURVE_3D('',#{basis},{distance},.F.,#{direction})"
+                )))
+            }
         }
     }
 
@@ -1977,6 +1984,7 @@ fn trimmed_parameter_factor(basis: &Curve3, unit_scale: f64) -> f64 {
     match basis {
         Curve3::Line(_) | Curve3::Parabola(_) => unit_scale,
         Curve3::Trimmed(trimmed) => trimmed_parameter_factor(&trimmed.basis, unit_scale),
+        Curve3::Offset(offset) => trimmed_parameter_factor(&offset.basis, unit_scale),
         _ => 1.0,
     }
 }

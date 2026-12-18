@@ -258,6 +258,19 @@ pub enum MappedCurve {
         /// Whether traversal follows increasing basis parameter.
         sense: bool,
     },
+    /// `OFFSET_CURVE_3D`: basis shifted by `distance` along the normal
+    /// `T × ref_dir` (millimetres, signed); the parameterization matches the
+    /// basis curve.
+    Offset {
+        /// Mapped 3D basis curve.
+        basis: Box<MappedCurve>,
+        /// Basis curve entity id, kept for parameter-factor recursion.
+        basis_id: u64,
+        /// Offset distance in millimetres.
+        distance: f64,
+        /// Reference direction, normalized.
+        ref_dir: Vector3<f64>,
+    },
 }
 
 /// A mapped surface: the five analytic surfaces, a (rational) clamped
@@ -1352,6 +1365,8 @@ impl GeometryMapper {
             )
         } else if has("trimmed_curve") && simple {
             self.map_trimmed_curve(id, &params)
+        } else if has("offset_curve_3d") && simple {
+            self.map_offset_curve(id, &params)
         } else if has("polyline") && simple {
             self.record_polyline(id, &params)
         } else if has("composite_curve_segment") && simple {
@@ -3037,6 +3052,42 @@ impl GeometryMapper {
         Ok(())
     }
 
+    /// `OFFSET_CURVE_3D(name, basis_curve, distance, self_intersect,
+    /// ref_direction)`: the distance converts from the file's length unit,
+    /// the reference direction is normalized, and the self-intersection flag
+    /// is not carried (the kernel offset curve does not depend on it).
+    fn map_offset_curve(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let basis_id = ref_id(params.get(1))?;
+        let distance = arg_num(params, 2)? * self.units.length_to_mm;
+        if !distance.is_finite() {
+            return Err(Skip::Bad("offset distance is not finite"));
+        }
+        let direction_id = ref_id(params.get(4))?;
+        self.resolve(basis_id);
+        let basis = match self.built.get(&basis_id) {
+            Some(Built::Curve(curve)) => curve.clone(),
+            _ => return Err(Skip::Bad("offset curve basis is not a 3D curve")),
+        };
+        let ref_dir = match self.resolved_direction(direction_id) {
+            Some(MappedDirection::D3(direction)) => direction,
+            _ => return Err(Skip::Bad("offset curve reference direction unresolved")),
+        };
+        let norm = ref_dir.norm();
+        if !norm.is_finite() || norm <= 1e-12 {
+            return Err(Skip::Bad("offset curve reference direction is zero"));
+        }
+        self.built.insert(
+            id,
+            Built::Curve(MappedCurve::Offset {
+                basis: Box::new(basis),
+                basis_id,
+                distance,
+                ref_dir: ref_dir / norm,
+            }),
+        );
+        Ok(())
+    }
+
     fn map_trimmed_curve(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let basis_id = ref_id(params.get(1))?;
         let trim1 = params.get(2).ok_or(Skip::Bad("trimmed curve trim1"))?;
@@ -3067,6 +3118,10 @@ impl GeometryMapper {
             })?;
             let period = match &basis {
                 MappedCurve::Circle(_) | MappedCurve::Ellipse(_) => Some(std::f64::consts::TAU),
+                MappedCurve::Offset { basis, .. } => match basis.as_ref() {
+                    MappedCurve::Circle(_) | MappedCurve::Ellipse(_) => Some(std::f64::consts::TAU),
+                    _ => None,
+                },
                 _ => None,
             };
             let (u1, u2, sense_out) = normalize_trim(t1, t2, sense, period);
@@ -3184,6 +3239,9 @@ impl GeometryMapper {
             MappedCurve::Hyperbola(_) => (1.0, 0.0),
             MappedCurve::Spline(_) => (1.0, 0.0),
             MappedCurve::Trimmed { basis, .. } => self.mapped_trim_factor(basis_id, basis),
+            MappedCurve::Offset {
+                basis, basis_id, ..
+            } => self.mapped_trim_factor(*basis_id, basis),
         }
     }
 
@@ -3336,6 +3394,7 @@ pub(crate) fn mapped_curve_point(curve: &MappedCurve, t: f64) -> Option<Point3<f
         MappedCurve::Hyperbola(hyperbola) => Some(hyperbola.point(t)),
         MappedCurve::Spline(spline) => spline.point(t).ok(),
         MappedCurve::Trimmed { basis, .. } => mapped_curve_point(basis, t),
+        MappedCurve::Offset { .. } => crate::brep::mapped_curve_to_curve3(curve)?.point(t).ok(),
     }
 }
 
@@ -3398,7 +3457,68 @@ fn project_mapped_curve3(curve: &MappedCurve, p: Point3<f64>) -> Option<f64> {
             let hi = u1.max(*u2);
             project_mapped_curve3(basis, p).map(|t| t.clamp(lo, hi))
         }
+        MappedCurve::Offset { basis, .. } => {
+            let hint = project_mapped_curve3(basis, p);
+            let curve = crate::brep::mapped_curve_to_curve3(curve)?;
+            project_curve3(&curve, p, hint)
+        }
     }
+}
+
+/// Closest parameter of `p` on a kernel curve. Bounded curves sweep and
+/// refine with Newton on `(P - X) · P'`; unbounded curves refine from the
+/// supplied basis parameter hint with the same root.
+pub(crate) fn project_curve3(
+    curve: &ocad_brep::Curve3,
+    p: Point3<f64>,
+    hint: Option<f64>,
+) -> Option<f64> {
+    let (lo, hi) = curve.domain();
+    let mut best_t;
+    let (search_lo, search_hi) = if lo.is_finite() && hi.is_finite() {
+        (lo, hi)
+    } else {
+        let hint = hint?;
+        (hint - 10.0, hint + 10.0)
+    };
+    best_t = search_lo;
+    let mut best_distance = f64::INFINITY;
+    if lo.is_finite() && hi.is_finite() {
+        const STEPS: usize = 64;
+        for index in 0..=STEPS {
+            let t = search_lo + (search_hi - search_lo) * index as f64 / STEPS as f64;
+            let distance = (curve.point(t).ok()? - p).norm();
+            if distance < best_distance {
+                best_distance = distance;
+                best_t = t;
+            }
+        }
+    } else {
+        best_t = hint?;
+        best_distance = (curve.point(best_t).ok()? - p).norm();
+    }
+    let mut t = best_t;
+    for _ in 0..24 {
+        let point = curve.point(t).ok()?;
+        let d1 = curve.derivative(t).ok()?;
+        let d2 = curve.second_derivative(t).ok()?;
+        let g = (point - p).dot(&d1);
+        let slope = d1.dot(&d1) + (point - p).dot(&d2);
+        if slope.abs() < 1e-30 {
+            break;
+        }
+        let delta = (g / slope).clamp(-(search_hi - search_lo), search_hi - search_lo);
+        t = (t - delta).clamp(search_lo, search_hi);
+        let distance = (curve.point(t).ok()? - p).norm();
+        if distance <= best_distance {
+            best_distance = distance;
+            best_t = t;
+        }
+        if delta.abs() < 1e-14 * (search_hi - search_lo).max(1.0) {
+            break;
+        }
+    }
+    Some(best_t)
 }
 
 fn project_curve2(curve: &Curve2, p: nalgebra::Point2<f64>) -> Option<f64> {
@@ -3506,7 +3626,6 @@ fn is_unsupported_geometry(groups: &[&str]) -> bool {
     // quasi-uniform, uniform and bezier map above).
     has("b_spline_curve")
         || has("b_spline_surface")
-        || has("offset_curve_3d")
         || has("swept_surface")
         || has("curve_replica")
         || has("surface_replica")
@@ -4681,21 +4800,60 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
 
     #[test]
     fn unsupported_geometry_is_counted_not_fatal() {
-        let offset_curve = Entity {
+        let replica = Entity {
             id: 1,
-            keyword: "offset_curve_3d".into(),
-            params: vec![
-                Param::Str("".into()),
-                Param::Unset,
-                Param::Unset,
-                r(1.0),
-                Param::Unset,
-            ],
+            keyword: "curve_replica".into(),
+            params: vec![Param::Str("".into()), Param::Unset, Param::Unset],
         };
-        let file = run(&[offset_curve]).unwrap();
-        assert_eq!(file.unsupported.get("offset_curve_3d"), Some(&1));
+        let file = run(&[replica]).unwrap();
+        assert_eq!(file.unsupported.get("curve_replica"), Some(&1));
         assert_eq!(file.skip_reasons.get("unsupported geometry form"), Some(&1));
         assert_eq!(file.model.sizes(), (0, 0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn offset_curve_maps_and_evaluates() {
+        let file = run(&[
+            pt(1, 0.0, 0.0, 0.0),
+            dir(2, 0.0, 0.0, 1.0),
+            dir(3, 1.0, 0.0, 0.0),
+            placement(4, 1, 2, 3),
+            Entity {
+                id: 5,
+                keyword: "circle".into(),
+                params: vec![Param::Str("".into()), rr(4), r(1.0)],
+            },
+            Entity {
+                id: 6,
+                keyword: "offset_curve_3d".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    rr(5),
+                    r(2.0),
+                    Param::Enumeration("f".into()),
+                    rr(2),
+                ],
+            },
+        ])
+        .unwrap();
+        assert!(file.unsupported.is_empty());
+        let MappedCurve::Offset {
+            distance,
+            ref_dir,
+            basis,
+            ..
+        } = file.model.curve(6).unwrap()
+        else {
+            panic!("expected offset curve");
+        };
+        assert_eq!(*distance, 2.0);
+        assert!((*ref_dir - Vector3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
+        assert!(matches!(basis.as_ref(), MappedCurve::Circle(_)));
+        let p0 = mapped_curve_point(file.model.curve(6).unwrap(), 0.0).unwrap();
+        assert!((p0 - Point3::new(3.0, 0.0, 0.0)).norm() < 1e-12);
+        let p1 =
+            mapped_curve_point(file.model.curve(6).unwrap(), std::f64::consts::FRAC_PI_2).unwrap();
+        assert!((p1 - Point3::new(0.0, 3.0, 0.0)).norm() < 1e-12);
     }
 
     /// `PARABOLA` and `HYPERBOLA` map through their placements: the 3D

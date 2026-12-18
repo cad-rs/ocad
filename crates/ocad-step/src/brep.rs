@@ -25,8 +25,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Matrix3, Point2, Point3, Rotation3, Vector2, Vector3, Vector4};
 use ocad_brep::{
-    Body, Curve3, ExtrusionSurface, OffsetSurface, Pcurve, RevolutionSurface, Surface,
-    TrimmedCurve3,
+    Body, Curve3, ExtrusionSurface, OffsetCurve3, OffsetSurface, Pcurve, RevolutionSurface,
+    Surface, TrimmedCurve3,
 };
 use ocad_build::{BodyBuilder, transformed_body};
 use ocad_geom::{
@@ -371,6 +371,32 @@ fn assemble_edge(
             }));
             (curve, (t0, t1), sv, ev)
         }
+        Some(mapped @ MappedCurve::Offset { basis, .. }) => {
+            let (mut t0, mut t1) = match (
+                project_mapped_curve(mapped, p0),
+                project_mapped_curve(mapped, p1),
+            ) {
+                (Some(a), Some(b)) => (a, b),
+                _ => return Err(BrepError::Unmapped("edge curve")),
+            };
+            let mut sv = forward_start;
+            let mut ev = forward_end;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+                std::mem::swap(&mut sv, &mut ev);
+            }
+            let same_point = (p1 - p0).norm() <= t.linear.max(1e-12);
+            if same_point
+                && matches!(
+                    basis.as_ref(),
+                    MappedCurve::Circle(_) | MappedCurve::Ellipse(_)
+                )
+            {
+                t1 = t0 + std::f64::consts::TAU;
+            }
+            let curve = mapped_curve_to_curve3(mapped).ok_or(BrepError::Unmapped("edge curve"))?;
+            (curve, (t0, t1), sv, ev)
+        }
         None => return Err(BrepError::Unmapped("edge curve")),
     };
     let start_point = vertex_position(file, start_vertex)?;
@@ -452,7 +478,7 @@ fn add_edge_with_gap(
     })
 }
 
-fn mapped_curve_to_curve3(curve: &MappedCurve) -> Option<Curve3> {
+pub(crate) fn mapped_curve_to_curve3(curve: &MappedCurve) -> Option<Curve3> {
     match curve {
         MappedCurve::Line(line, _) => Some(Curve3::Line(line.clone())),
         MappedCurve::Circle(circle) => Some(Curve3::Circle(circle.clone())),
@@ -470,6 +496,16 @@ fn mapped_curve_to_curve3(curve: &MappedCurve) -> Option<Curve3> {
             u1: *u1,
             u2: *u2,
             sense: *sense,
+        }))),
+        MappedCurve::Offset {
+            basis,
+            distance,
+            ref_dir,
+            ..
+        } => Some(Curve3::Offset(Box::new(OffsetCurve3 {
+            basis: mapped_curve_to_curve3(basis)?,
+            distance: *distance,
+            ref_dir: *ref_dir,
         }))),
     }
 }
@@ -512,6 +548,11 @@ fn project_mapped_curve(curve: &MappedCurve, p: Point3<f64>) -> Option<f64> {
             let lo = u1.min(*u2);
             let hi = u1.max(*u2);
             project_mapped_curve(basis, p).map(|t| t.clamp(lo, hi))
+        }
+        MappedCurve::Offset { basis, .. } => {
+            let hint = project_mapped_curve(basis, p);
+            let curve = mapped_curve_to_curve3(curve)?;
+            crate::geom::project_curve3(&curve, p, hint)
         }
     }
 }
@@ -1662,6 +1703,11 @@ pub(crate) fn loose_curve_geometry(mapped: &MappedCurve) -> Option<(Curve3, (f64
             }
             let curve = mapped_curve_to_curve3(mapped)?;
             Some((curve, (lo, hi), forward))
+        }
+        MappedCurve::Offset { basis, .. } => {
+            let (_, range, forward) = loose_curve_geometry(basis)?;
+            let curve = mapped_curve_to_curve3(mapped)?;
+            Some((curve, range, forward))
         }
     }
 }
@@ -3593,6 +3639,40 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(back.topo().len_vertices(), 5);
         assert_eq!(back.topo().len_edges(), 3);
         assert_eq!(back.topo().len_faces(), 0);
+    }
+
+    #[test]
+    fn offset_curve_loose_body_round_trips() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CIRCLE('',#4,1.);\n\
+#6=DIRECTION('',(0.,0.,1.));\n\
+#7=OFFSET_CURVE_3D('',#5,2.,.F.,#6);\n\
+#8=GEOMETRIC_CURVE_SET('',(#7));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let body = loose_body_from_text(text, 8);
+        assert_eq!(body.topo().len_vertices(), 1);
+        assert_eq!(body.topo().len_edges(), 1);
+        assert_eq!(body.topo().len_faces(), 0);
+        let point = body.point(VertexId(0)).unwrap();
+        assert!(
+            (point - Point3::new(3.0, 0.0, 0.0)).norm() < 1e-9,
+            "{point:?}"
+        );
+        let back = roundtrip_loose(&body);
+        assert_eq!(back.topo().len_vertices(), 1);
+        assert_eq!(back.topo().len_edges(), 1);
+        let point = back.point(VertexId(0)).unwrap();
+        assert!(
+            (point - Point3::new(3.0, 0.0, 0.0)).norm() < 1e-9,
+            "{point:?}"
+        );
+        let written =
+            crate::write::write_step(&[&body], &crate::write::StepWriteOptions::default()).unwrap();
+        assert!(written.contains("OFFSET_CURVE_3D('',#"));
     }
 
     #[test]
