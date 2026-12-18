@@ -68,7 +68,8 @@ pub use fea::{
     FeaConstraintValuesRecord, FeaControlRecord, FeaControlResultRelationshipRecord,
     FeaControlStepRecord, FeaCoordinateSystemRecord, FeaDataEnvironmentRecord,
     FeaElementDescriptorRecord, FeaElementGeometricRelationshipRecord, FeaElementGroupRecord,
-    FeaElementMaterialRecord, FeaElementRecord, FeaFreedomCoefficientRecord, FeaFreedomsListRecord,
+    FeaElementMaterialRecord, FeaElementRecord, FeaFieldValueRecord, FeaFieldVariableKind,
+    FeaFieldVariableValueRecord, FeaFreedomCoefficientRecord, FeaFreedomsListRecord,
     FeaLoadProcessRecord, FeaMassMeasureRecord, FeaMaterialPropertyKind, FeaMaterialPropertyRecord,
     FeaMaterialPropertyRepresentationRecord, FeaModel, FeaModelDefinitionRecord, FeaModelRecord,
     FeaNodalFreedomActionRecord, FeaNodalFreedomValuesRecord, FeaNodeGroupRecord, FeaNodeRecord,
@@ -83,8 +84,9 @@ pub use fea_mesh::{
     FeaMeshNode,
 };
 pub use fea_result::{
-    FeaBoundaryValue, FeaConstraintValue, FeaFieldValue, FeaNodalActionValue, FeaNodalValue,
-    FeaResultEvaluation, FeaResultIssue, FeaResultIssueKind, FeaVolumeField, FeaVolumePointValue,
+    FeaBoundaryValue, FeaConstraintValue, FeaFieldValue, FeaFieldVariableValue,
+    FeaFieldVariableValues, FeaNodalActionValue, FeaNodalValue, FeaResultEvaluation,
+    FeaResultIssue, FeaResultIssueKind, FeaVolumeField, FeaVolumePointValue,
 };
 pub use fea_write::{write_fea_step, write_fea_step_with_external};
 pub use feature::{

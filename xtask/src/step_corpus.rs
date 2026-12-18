@@ -1125,10 +1125,8 @@ fn cmd_kinematics(args: &[String]) -> Result<(), String> {
             Err(error) => {
                 errors += 1;
                 let error = error.replace(['\t', '\n', '\r'], " ");
-                let _ = writeln!(
-                    text,
-                    "{part}\t{kind}\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t{error}"
-                );
+                let zeros = "\t0".repeat(54);
+                let _ = writeln!(text, "{part}\t{kind}{zeros}\t{error}");
             }
         }
     }
@@ -1179,9 +1177,9 @@ fn cmd_fea(args: &[String]) -> Result<(), String> {
         .map(|part| (part.rel, part.kind, part.path))
         .collect();
     let mut text = String::from(
-        "part\tkind\tmodels\tmodel_definitions\tdata_environments\tcontrols\tcontrol_steps\tload_processes\tcontrol_result_relationships\tstates\toutput_request_states\tstate_relationships\tresults\tresult_sub_steps\tstructural_response_properties\tstructural_response_representations\tnodes\tnode_sets\tnode_groups\tcoordinate_systems\tarbitrary_coordinate_systems\tparametric_points\telements\telement_descriptors\telement_groups\telement_materials\tmaterial_properties\tmaterial_property_representations\telement_geometric_relationships\tanalysis_items\tvolume_element_locations\tvolume_values_and_locations\tvolume_variable_values\tboundary_variable_values\tfreedoms_lists\tfreedom_coefficients\tnodal_freedom_values\tnodal_freedom_actions\tconstraints\tconstraint_values\tmass_measures\tmesh_models\tmesh_nodes\tmesh_elements\tmesh_triangles\tmesh_issues\tresult_evaluations\tresult_nodal_values\tresult_volume_fields\tresult_volume_points\tresult_boundary_values\tresult_nodal_actions\tresult_constraint_values\tresult_issues\terrors\n",
+        "part\tkind\tmodels\tmodel_definitions\tdata_environments\tcontrols\tcontrol_steps\tload_processes\tcontrol_result_relationships\tstates\toutput_request_states\tstate_relationships\tresults\tresult_sub_steps\tstructural_response_properties\tstructural_response_representations\tnodes\tnode_sets\tnode_groups\tcoordinate_systems\tarbitrary_coordinate_systems\tparametric_points\telements\telement_descriptors\telement_groups\telement_materials\tmaterial_properties\tmaterial_property_representations\telement_geometric_relationships\tanalysis_items\tvolume_element_locations\tvolume_values_and_locations\tvolume_variable_values\tboundary_variable_values\tfield_variable_values\tfreedoms_lists\tfreedom_coefficients\tnodal_freedom_values\tnodal_freedom_actions\tconstraints\tconstraint_values\tmass_measures\tmesh_models\tmesh_nodes\tmesh_elements\tmesh_triangles\tmesh_issues\tresult_evaluations\tresult_nodal_values\tresult_volume_fields\tresult_volume_points\tresult_boundary_values\tresult_field_values\tresult_nodal_actions\tresult_constraint_values\tresult_issues\terrors\n",
     );
-    let mut totals = [0usize; 52];
+    let mut totals = [0usize; 54];
     let mut errors = 0usize;
     let mut parts = 0usize;
     for (part, kind, path) in &candidates {
@@ -1222,6 +1220,10 @@ fn cmd_fea(args: &[String]) -> Result<(), String> {
                 let result_boundary_values = evaluations
                     .iter()
                     .map(|evaluation| evaluation.boundary_values.len())
+                    .sum::<usize>();
+                let result_field_values = evaluations
+                    .iter()
+                    .map(|evaluation| evaluation.field_variable_values.len())
                     .sum::<usize>();
                 let result_nodal_actions = evaluations
                     .iter()
@@ -1268,6 +1270,7 @@ fn cmd_fea(args: &[String]) -> Result<(), String> {
                     features.volume_values_and_locations.len(),
                     features.volume_variable_values.len(),
                     features.boundary_variable_values.len(),
+                    features.field_variable_values.len(),
                     features.freedoms_lists.len(),
                     features.freedom_coefficients.len(),
                     features.nodal_freedom_values.len(),
@@ -1285,6 +1288,7 @@ fn cmd_fea(args: &[String]) -> Result<(), String> {
                     result_volume_fields,
                     result_volume_points,
                     result_boundary_values,
+                    result_field_values,
                     result_nodal_actions,
                     result_constraint_values,
                     result_issues,

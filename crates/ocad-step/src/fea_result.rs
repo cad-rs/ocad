@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use nalgebra::Vector3;
 
 use crate::fea::{
-    FeaBoundaryVariableValueRecord, FeaConstraintValuesRecord, FeaNodalFreedomActionRecord,
+    FeaBoundaryVariableValueRecord, FeaConstraintValuesRecord, FeaFieldValueRecord,
+    FeaFieldVariableKind, FeaFieldVariableValueRecord, FeaNodalFreedomActionRecord,
     FeaNodalFreedomValuesRecord, FeaStateKind, FeaVolumeValueAndLocationRecord,
     FeaVolumeVariableValuesRecord,
 };
@@ -159,14 +160,59 @@ pub struct FeaBoundaryValue {
     pub state: u64,
     /// Target element entity id.
     pub element: u64,
-    /// Scalar value; `None` for an unspecified placeholder.
+    /// Scalar value; `None` for an unspecified or non-scalar value.
     pub value: Option<f64>,
+    /// Full decoded field value.
+    pub field: FeaFieldValue,
     /// Boundary variable token as written.
     pub variable: String,
     /// One-based element face index.
     pub face: i64,
     /// Optional coordinate system entity id.
     pub coordinate_system: Option<u64>,
+}
+
+/// Decoded values of one remaining volume/boundary field variable record.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FeaFieldVariableValues {
+    /// One whole-element, constant or whole-boundary value.
+    Single(FeaFieldValue),
+    /// Ordered nodal values on an element, face or edge.
+    Nodal {
+        /// Field values in written order.
+        values: Vec<FeaFieldValue>,
+        /// Whether additional node values are present.
+        additional_node_values: bool,
+    },
+    /// Values at parametric locations on an element, face or edge.
+    Locations(Vec<FeaVolumePointValue>),
+}
+
+/// One resolved remaining volume/boundary field variable record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaFieldVariableValue {
+    /// Source entity id.
+    pub record: u64,
+    /// Defined state entity id.
+    pub state: u64,
+    /// Element, group, descriptor or analysis-item reference as written.
+    pub output_reference: u64,
+    /// Expanded target element ids in entity-id order.
+    pub elements: Vec<u64>,
+    /// Basis flag on location-point records.
+    pub basis: Option<bool>,
+    /// Variable select type name as written.
+    pub variable_kind: Option<String>,
+    /// Variable token or application-defined name as written.
+    pub variable: Option<String>,
+    /// One-based element face index on boundary surface records.
+    pub face: Option<i64>,
+    /// One-based element edge index on boundary edge records.
+    pub edge: Option<i64>,
+    /// Optional coordinate system entity id on single-value records.
+    pub coordinate_system: Option<u64>,
+    /// Decoded field values.
+    pub values: FeaFieldVariableValues,
 }
 
 /// One resolved single-point constraint value record.
@@ -215,6 +261,8 @@ pub struct FeaResultEvaluation {
     pub nodal_values: Vec<FeaNodalValue>,
     /// Resolved volume element field records.
     pub volume_fields: Vec<FeaVolumeField>,
+    /// Resolved remaining volume/boundary field variable records.
+    pub field_variable_values: Vec<FeaFieldVariableValue>,
     /// Resolved boundary variable value records.
     pub boundary_values: Vec<FeaBoundaryValue>,
     /// Resolved nodal action records on input states.
@@ -542,6 +590,22 @@ impl MappedFile {
             }
         }
 
+        let mut field_variable_values = Vec::new();
+        for record in &fea.field_variable_values {
+            let Some(state) = record.state else {
+                continue;
+            };
+            if !boundary_states.contains(&state) {
+                continue;
+            }
+            let output_state = output_states.contains(&state);
+            if let Some(value) =
+                ctx.evaluate_field_variable_value(record, state, output_state, &mut issues)
+            {
+                field_variable_values.push(value);
+            }
+        }
+
         let mut boundary_values = Vec::new();
         for record in &fea.boundary_variable_values {
             let Some(state) = record.state else {
@@ -617,6 +681,7 @@ impl MappedFile {
             input_states: input_states.into_iter().collect(),
             nodal_values,
             volume_fields,
+            field_variable_values,
             boundary_values,
             nodal_actions,
             constraint_values,
@@ -645,6 +710,23 @@ enum ValueRole {
     Scalar,
     Vector3,
     Tensor3,
+}
+
+#[derive(Clone, Copy)]
+struct FieldExpectation<'a> {
+    state: u64,
+    output_state: bool,
+    role: ValueRole,
+    variable: &'a str,
+    kind_upper: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+struct InlineFieldCheck<'a> {
+    owner: u64,
+    expectation: FieldExpectation<'a>,
+    coordinate_system: Option<u64>,
+    require_coordinate_system: bool,
 }
 
 struct NodalFields {
@@ -1154,6 +1236,13 @@ impl<'a> EvalContext<'a> {
             );
             return None;
         }
+        let expectation = FieldExpectation {
+            state,
+            output_state,
+            role,
+            variable,
+            kind_upper: kind_upper.as_deref(),
+        };
         let mut values = Vec::new();
         for &value_id in &record.values {
             let Some(value_record) = self
@@ -1172,113 +1261,10 @@ impl<'a> EvalContext<'a> {
                 );
                 continue;
             };
-            let Some(value) = parse_field_value(value_record, issues) else {
-                continue;
-            };
-            if output_state && !value.is_unspecified() {
-                push_issue(
-                    issues,
-                    value_record.entity_id,
-                    FeaResultIssueKind::InconsistentData,
-                    format!("output request state #{state} carries a specified field value"),
-                );
-                continue;
-            }
-            if !value_matches_role(&value, role) {
-                push_issue(
-                    issues,
-                    value_record.entity_id,
-                    FeaResultIssueKind::InconsistentData,
-                    format!("field value does not match variable '{variable}' ({kind_upper:?})"),
-                );
-                continue;
-            }
-            if let Some(coordinate_system) = value_record.coordinate_system {
-                if !self.validate_coordinate_system(
-                    coordinate_system,
-                    value_record.entity_id,
-                    issues,
-                ) {
-                    continue;
-                }
-            }
-            if value_requires_coordinate_system(&value) && value_record.coordinate_system.is_none()
+            if let Some(point) = self.resolve_volume_point_value(value_record, expectation, issues)
             {
-                push_issue(
-                    issues,
-                    value_record.entity_id,
-                    FeaResultIssueKind::InconsistentData,
-                    "tensor or vector field value has no coordinate system".into(),
-                );
-                continue;
+                values.push(point);
             }
-            let Some(location_id) = value_record.location else {
-                push_issue(
-                    issues,
-                    value_record.entity_id,
-                    FeaResultIssueKind::MissingReference,
-                    "field value has no volume location".into(),
-                );
-                continue;
-            };
-            let Some(location) = self
-                .file
-                .fea
-                .volume_element_locations
-                .iter()
-                .find(|location| location.entity_id == location_id)
-            else {
-                report_unresolved(
-                    self.file,
-                    location_id,
-                    value_record.entity_id,
-                    "volume element location",
-                    issues,
-                );
-                continue;
-            };
-            let Some(point_id) = location.point else {
-                push_issue(
-                    issues,
-                    value_record.entity_id,
-                    FeaResultIssueKind::MissingReference,
-                    format!("volume location #{location_id} has no parametric point"),
-                );
-                continue;
-            };
-            let Some(point) = self
-                .file
-                .fea
-                .parametric_points
-                .iter()
-                .find(|point| point.entity_id == point_id)
-            else {
-                report_unresolved(
-                    self.file,
-                    point_id,
-                    value_record.entity_id,
-                    "parametric point",
-                    issues,
-                );
-                continue;
-            };
-            if !valid_parametric_coordinates(&point.coordinates) {
-                push_issue(
-                    issues,
-                    value_record.entity_id,
-                    FeaResultIssueKind::InvalidValue,
-                    format!("parametric point #{point_id} has invalid coordinates"),
-                );
-                continue;
-            }
-            values.push(FeaVolumePointValue {
-                record: value_record.entity_id,
-                value,
-                location: location_id,
-                parametric_point: point_id,
-                coordinates: point.coordinates.clone(),
-                coordinate_system: value_record.coordinate_system,
-            });
         }
         if values.is_empty() {
             return None;
@@ -1291,6 +1277,425 @@ impl<'a> EvalContext<'a> {
             basis,
             variable_kind: record.variable_kind.clone(),
             variable: record.variable.clone(),
+            values,
+        })
+    }
+
+    fn resolve_volume_point_value(
+        &self,
+        value_record: &FeaVolumeValueAndLocationRecord,
+        expectation: FieldExpectation<'_>,
+        issues: &mut Vec<FeaResultIssue>,
+    ) -> Option<FeaVolumePointValue> {
+        let value = parse_field_value(value_record, issues)?;
+        if expectation.output_state && !value.is_unspecified() {
+            push_issue(
+                issues,
+                value_record.entity_id,
+                FeaResultIssueKind::InconsistentData,
+                format!(
+                    "output request state #{} carries a specified field value",
+                    expectation.state
+                ),
+            );
+            return None;
+        }
+        if !value_matches_role(&value, expectation.role) {
+            push_issue(
+                issues,
+                value_record.entity_id,
+                FeaResultIssueKind::InconsistentData,
+                format!(
+                    "field value does not match variable '{}' ({:?})",
+                    expectation.variable, expectation.kind_upper
+                ),
+            );
+            return None;
+        }
+        if let Some(coordinate_system) = value_record.coordinate_system {
+            if !self.validate_coordinate_system(coordinate_system, value_record.entity_id, issues) {
+                return None;
+            }
+        }
+        if value_requires_coordinate_system(&value) && value_record.coordinate_system.is_none() {
+            push_issue(
+                issues,
+                value_record.entity_id,
+                FeaResultIssueKind::InconsistentData,
+                "tensor or vector field value has no coordinate system".into(),
+            );
+            return None;
+        }
+        let Some(location_id) = value_record.location else {
+            push_issue(
+                issues,
+                value_record.entity_id,
+                FeaResultIssueKind::MissingReference,
+                "field value has no volume location".into(),
+            );
+            return None;
+        };
+        let Some(location) = self
+            .file
+            .fea
+            .volume_element_locations
+            .iter()
+            .find(|location| location.entity_id == location_id)
+        else {
+            report_unresolved(
+                self.file,
+                location_id,
+                value_record.entity_id,
+                "volume element location",
+                issues,
+            );
+            return None;
+        };
+        let Some(point_id) = location.point else {
+            push_issue(
+                issues,
+                value_record.entity_id,
+                FeaResultIssueKind::MissingReference,
+                format!("volume location #{location_id} has no parametric point"),
+            );
+            return None;
+        };
+        let Some(point) = self
+            .file
+            .fea
+            .parametric_points
+            .iter()
+            .find(|point| point.entity_id == point_id)
+        else {
+            report_unresolved(
+                self.file,
+                point_id,
+                value_record.entity_id,
+                "parametric point",
+                issues,
+            );
+            return None;
+        };
+        if !valid_parametric_coordinates(&point.coordinates) {
+            push_issue(
+                issues,
+                value_record.entity_id,
+                FeaResultIssueKind::InvalidValue,
+                format!("parametric point #{point_id} has invalid coordinates"),
+            );
+            return None;
+        }
+        Some(FeaVolumePointValue {
+            record: value_record.entity_id,
+            value,
+            location: location_id,
+            parametric_point: point_id,
+            coordinates: point.coordinates.clone(),
+            coordinate_system: value_record.coordinate_system,
+        })
+    }
+
+    fn validate_inline_field_value(
+        &self,
+        value_record: &FeaFieldValueRecord,
+        check: InlineFieldCheck<'_>,
+        issues: &mut Vec<FeaResultIssue>,
+    ) -> Option<FeaFieldValue> {
+        let value = parse_field_value_record(value_record, check.owner, issues)?;
+        if check.expectation.output_state && !value.is_unspecified() {
+            push_issue(
+                issues,
+                check.owner,
+                FeaResultIssueKind::InconsistentData,
+                format!(
+                    "output request state #{} carries a specified field value",
+                    check.expectation.state
+                ),
+            );
+            return None;
+        }
+        if !value_matches_role(&value, check.expectation.role) {
+            push_issue(
+                issues,
+                check.owner,
+                FeaResultIssueKind::InconsistentData,
+                format!(
+                    "field value does not match variable '{}' ({:?})",
+                    check.expectation.variable, check.expectation.kind_upper
+                ),
+            );
+            return None;
+        }
+        if let Some(system) = check.coordinate_system {
+            if !self.validate_coordinate_system(system, check.owner, issues) {
+                return None;
+            }
+        }
+        if check.require_coordinate_system
+            && value_requires_coordinate_system(&value)
+            && check.coordinate_system.is_none()
+        {
+            push_issue(
+                issues,
+                check.owner,
+                FeaResultIssueKind::InconsistentData,
+                "tensor or vector field value has no coordinate system".into(),
+            );
+            return None;
+        }
+        Some(value)
+    }
+
+    fn evaluate_field_variable_value(
+        &self,
+        record: &FeaFieldVariableValueRecord,
+        state: u64,
+        output_state: bool,
+        issues: &mut Vec<FeaResultIssue>,
+    ) -> Option<FeaFieldVariableValue> {
+        let Some(output_reference) = record.element else {
+            push_issue(
+                issues,
+                record.entity_id,
+                FeaResultIssueKind::MissingReference,
+                "field variable record has no element reference".into(),
+            );
+            return None;
+        };
+        let elements =
+            self.resolve_element_reference(output_reference, record.entity_id, 0, issues)?;
+        let kind_upper = record.variable_kind.as_deref().map(str::to_ascii_uppercase);
+        let Some(kind_string) = kind_upper.as_deref() else {
+            push_issue(
+                issues,
+                record.entity_id,
+                FeaResultIssueKind::UnsupportedVariable,
+                "field variable record has no variable kind".into(),
+            );
+            return None;
+        };
+        if !field_variable_kinds(record.kind).contains(&kind_string) {
+            push_issue(
+                issues,
+                record.entity_id,
+                FeaResultIssueKind::UnsupportedVariable,
+                format!(
+                    "field variable record has unsupported variable kind {:?}",
+                    record.variable_kind
+                ),
+            );
+            return None;
+        }
+        let Some(role) = variable_role(kind_string) else {
+            push_issue(
+                issues,
+                record.entity_id,
+                FeaResultIssueKind::UnsupportedVariable,
+                format!(
+                    "field variable record has unsupported variable kind {:?}",
+                    record.variable_kind
+                ),
+            );
+            return None;
+        };
+        let Some(variable) = record
+            .variable
+            .as_deref()
+            .filter(|variable| !variable.trim().is_empty())
+        else {
+            push_issue(
+                issues,
+                record.entity_id,
+                FeaResultIssueKind::UnsupportedVariable,
+                "field variable record has no variable token".into(),
+            );
+            return None;
+        };
+        if !variable_token_allowed(kind_string, &variable.to_ascii_uppercase()) {
+            push_issue(
+                issues,
+                record.entity_id,
+                FeaResultIssueKind::UnsupportedVariable,
+                format!(
+                    "field variable '{variable}' does not match kind {:?}",
+                    record.variable_kind
+                ),
+            );
+            return None;
+        }
+        let expectation = FieldExpectation {
+            state,
+            output_state,
+            role,
+            variable,
+            kind_upper: kind_upper.as_deref(),
+        };
+        if matches!(
+            record.kind,
+            FeaFieldVariableKind::BoundaryLocationPoints
+                | FeaFieldVariableKind::BoundaryWholeFace
+                | FeaFieldVariableKind::BoundaryNodalSpecified
+        ) && !record.face.is_some_and(|face| (1..=6).contains(&face))
+        {
+            push_issue(
+                issues,
+                record.entity_id,
+                FeaResultIssueKind::InvalidValue,
+                format!("boundary field has invalid element face {:?}", record.face),
+            );
+            return None;
+        }
+        if matches!(
+            record.kind,
+            FeaFieldVariableKind::BoundaryEdgeLocationPoints
+                | FeaFieldVariableKind::BoundaryEdgeWholeEdge
+                | FeaFieldVariableKind::BoundaryEdgeConstantSpecified
+                | FeaFieldVariableKind::BoundaryEdgeNodalSpecified
+        ) && !record.edge.is_some_and(|edge| (1..=12).contains(&edge))
+        {
+            push_issue(
+                issues,
+                record.entity_id,
+                FeaResultIssueKind::InvalidValue,
+                format!(
+                    "boundary edge field has invalid element edge {:?}",
+                    record.edge
+                ),
+            );
+            return None;
+        }
+        let values = match record.kind {
+            FeaFieldVariableKind::VolumeWholeElement
+            | FeaFieldVariableKind::VolumeConstantSpecified
+            | FeaFieldVariableKind::BoundaryWholeFace
+            | FeaFieldVariableKind::BoundaryEdgeWholeEdge
+            | FeaFieldVariableKind::BoundaryEdgeConstantSpecified => {
+                if record.field_values.len() != 1 {
+                    push_issue(
+                        issues,
+                        record.entity_id,
+                        FeaResultIssueKind::InvalidValue,
+                        format!(
+                            "field variable record has {} simple values, expected 1",
+                            record.field_values.len()
+                        ),
+                    );
+                    return None;
+                }
+                let value = self.validate_inline_field_value(
+                    &record.field_values[0],
+                    InlineFieldCheck {
+                        owner: record.entity_id,
+                        expectation,
+                        coordinate_system: record.coordinate_system,
+                        require_coordinate_system: true,
+                    },
+                    issues,
+                )?;
+                FeaFieldVariableValues::Single(value)
+            }
+            FeaFieldVariableKind::VolumeNodalSpecified
+            | FeaFieldVariableKind::BoundaryNodalSpecified
+            | FeaFieldVariableKind::BoundaryEdgeNodalSpecified => {
+                let Some(additional_node_values) = record.additional_node_values else {
+                    push_issue(
+                        issues,
+                        record.entity_id,
+                        FeaResultIssueKind::InvalidValue,
+                        "field variable record has no additional-node-values flag".into(),
+                    );
+                    return None;
+                };
+                if record.field_values.is_empty() {
+                    push_issue(
+                        issues,
+                        record.entity_id,
+                        FeaResultIssueKind::InvalidValue,
+                        "field variable record has no nodal values".into(),
+                    );
+                    return None;
+                }
+                let mut values = Vec::new();
+                for value_record in &record.field_values {
+                    let value = self.validate_inline_field_value(
+                        value_record,
+                        InlineFieldCheck {
+                            owner: record.entity_id,
+                            expectation,
+                            coordinate_system: None,
+                            require_coordinate_system: false,
+                        },
+                        issues,
+                    )?;
+                    values.push(value);
+                }
+                FeaFieldVariableValues::Nodal {
+                    values,
+                    additional_node_values,
+                }
+            }
+            FeaFieldVariableKind::BoundaryLocationPoints
+            | FeaFieldVariableKind::BoundaryEdgeLocationPoints => {
+                let Some(basis) = record.basis else {
+                    push_issue(
+                        issues,
+                        record.entity_id,
+                        FeaResultIssueKind::InvalidValue,
+                        "field variable record has no basis flag".into(),
+                    );
+                    return None;
+                };
+                if record.values.is_empty() {
+                    push_issue(
+                        issues,
+                        record.entity_id,
+                        FeaResultIssueKind::InvalidValue,
+                        "field variable record has no value references".into(),
+                    );
+                    return None;
+                }
+                let mut values = Vec::new();
+                for &value_id in &record.values {
+                    let Some(value_record) = self
+                        .file
+                        .fea
+                        .volume_values_and_locations
+                        .iter()
+                        .find(|value| value.entity_id == value_id)
+                    else {
+                        report_unresolved(
+                            self.file,
+                            value_id,
+                            record.entity_id,
+                            "volume value",
+                            issues,
+                        );
+                        continue;
+                    };
+                    if let Some(point) =
+                        self.resolve_volume_point_value(value_record, expectation, issues)
+                    {
+                        values.push(point);
+                    }
+                }
+                if values.is_empty() {
+                    return None;
+                }
+                let _ = basis;
+                FeaFieldVariableValues::Locations(values)
+            }
+        };
+        Some(FeaFieldVariableValue {
+            record: record.entity_id,
+            state,
+            output_reference,
+            elements,
+            basis: record.basis,
+            variable_kind: record.variable_kind.clone(),
+            variable: record.variable.clone(),
+            face: record.face,
+            edge: record.edge,
+            coordinate_system: record.coordinate_system,
             values,
         })
     }
@@ -1345,19 +1750,60 @@ impl<'a> EvalContext<'a> {
             );
             return None;
         };
-        let kind_upper = record.value_kind.as_deref().map(str::to_ascii_uppercase);
-        let value = if kind_upper.as_deref() == Some("UNSPECIFIED_VALUE") {
-            if record.value.is_some() {
-                push_issue(
-                    issues,
-                    record.entity_id,
-                    FeaResultIssueKind::InvalidValue,
-                    "unspecified boundary value carries a number".into(),
-                );
-                return None;
-            }
-            None
-        } else if kind_upper.is_none() || kind_upper.as_deref() == Some("SCALAR") {
+        let Some(variable_kind) = record.variable_kind.as_deref() else {
+            push_issue(
+                issues,
+                record.entity_id,
+                FeaResultIssueKind::UnsupportedVariable,
+                "boundary value has no variable kind".into(),
+            );
+            return None;
+        };
+        let kind_upper = variable_kind.to_ascii_uppercase();
+        if !field_variable_kinds(FeaFieldVariableKind::BoundaryLocationPoints)
+            .contains(&kind_upper.as_str())
+        {
+            push_issue(
+                issues,
+                record.entity_id,
+                FeaResultIssueKind::UnsupportedVariable,
+                format!(
+                    "boundary value has unsupported variable kind {:?}",
+                    record.variable_kind
+                ),
+            );
+            return None;
+        }
+        let Some(role) = variable_role(&kind_upper) else {
+            push_issue(
+                issues,
+                record.entity_id,
+                FeaResultIssueKind::UnsupportedVariable,
+                format!(
+                    "boundary value has unsupported variable kind {:?}",
+                    record.variable_kind
+                ),
+            );
+            return None;
+        };
+        if !variable_token_allowed(&kind_upper, &variable.to_ascii_uppercase()) {
+            push_issue(
+                issues,
+                record.entity_id,
+                FeaResultIssueKind::UnsupportedVariable,
+                format!(
+                    "boundary value variable '{variable}' does not match kind {:?}",
+                    record.variable_kind
+                ),
+            );
+            return None;
+        }
+        let constants: Vec<f64> = if record.constants.is_empty() {
+            record.value.into_iter().collect()
+        } else {
+            record.constants.clone()
+        };
+        let field = if record.value_kind.is_none() {
             let Some(value) = record.value else {
                 push_issue(
                     issues,
@@ -1376,20 +1822,28 @@ impl<'a> EvalContext<'a> {
                 );
                 return None;
             }
-            Some(value)
+            FeaFieldValue::Scalar(value)
         } else {
+            parse_field_value_parts(
+                record.value_kind.as_deref(),
+                &constants,
+                record.entity_id,
+                issues,
+            )?
+        };
+        if !value_matches_role(&field, role) {
             push_issue(
                 issues,
                 record.entity_id,
-                FeaResultIssueKind::UnsupportedValue,
+                FeaResultIssueKind::InconsistentData,
                 format!(
-                    "boundary value has unsupported value kind {:?}",
-                    record.value_kind
+                    "field value does not match variable '{variable}' ({:?})",
+                    record.variable_kind
                 ),
             );
             return None;
-        };
-        if output_state && value.is_some() {
+        }
+        if output_state && !field.is_unspecified() {
             push_issue(
                 issues,
                 record.entity_id,
@@ -1412,11 +1866,25 @@ impl<'a> EvalContext<'a> {
                 return None;
             }
         }
+        if value_requires_coordinate_system(&field) && record.coordinate_system.is_none() {
+            push_issue(
+                issues,
+                record.entity_id,
+                FeaResultIssueKind::InconsistentData,
+                "tensor or vector field value has no coordinate system".into(),
+            );
+            return None;
+        }
+        let scalar = match field {
+            FeaFieldValue::Scalar(value) => Some(value),
+            _ => None,
+        };
         Some(FeaBoundaryValue {
             record: record.entity_id,
             state,
             element,
-            value,
+            value: scalar,
+            field,
             variable: variable.to_string(),
             face,
             coordinate_system: record.coordinate_system,
@@ -1599,13 +2067,40 @@ fn parse_field_value(
     record: &FeaVolumeValueAndLocationRecord,
     issues: &mut Vec<FeaResultIssue>,
 ) -> Option<FeaFieldValue> {
-    let kind_upper = record.value_kind.as_deref().map(str::to_ascii_uppercase);
+    parse_field_value_parts(
+        record.value_kind.as_deref(),
+        &record.constants,
+        record.entity_id,
+        issues,
+    )
+}
+
+fn parse_field_value_record(
+    record: &FeaFieldValueRecord,
+    entity_id: u64,
+    issues: &mut Vec<FeaResultIssue>,
+) -> Option<FeaFieldValue> {
+    parse_field_value_parts(
+        record.value_kind.as_deref(),
+        &record.constants,
+        entity_id,
+        issues,
+    )
+}
+
+fn parse_field_value_parts(
+    kind: Option<&str>,
+    constants: &[f64],
+    entity_id: u64,
+    issues: &mut Vec<FeaResultIssue>,
+) -> Option<FeaFieldValue> {
+    let kind_upper = kind.map(str::to_ascii_uppercase);
     match kind_upper.as_deref() {
         Some("UNSPECIFIED_VALUE") => {
-            if !record.constants.is_empty() {
+            if !constants.is_empty() {
                 push_issue(
                     issues,
-                    record.entity_id,
+                    entity_id,
                     FeaResultIssueKind::InvalidValue,
                     "unspecified field value carries components".into(),
                 );
@@ -1613,26 +2108,34 @@ fn parse_field_value(
             }
             Some(FeaFieldValue::Unspecified)
         }
-        Some("SCALAR") => {
-            expect_components::<1>(record, issues).map(|v| FeaFieldValue::Scalar(v[0]))
+        Some("SCALAR") => expect_components::<1>(constants, entity_id, issues)
+            .map(|v| FeaFieldValue::Scalar(v[0])),
+        Some("TENSOR1_2D") => {
+            expect_components::<2>(constants, entity_id, issues).map(FeaFieldValue::Vector2)
         }
-        Some("TENSOR1_2D") => expect_components::<2>(record, issues).map(FeaFieldValue::Vector2),
-        Some("TENSOR1_3D") => expect_components::<3>(record, issues).map(FeaFieldValue::Vector3),
+        Some("TENSOR1_3D") => {
+            expect_components::<3>(constants, entity_id, issues).map(FeaFieldValue::Vector3)
+        }
         Some("ANISOTROPIC_SYMMETRIC_TENSOR2_2D") => {
-            expect_components::<3>(record, issues).map(FeaFieldValue::SymmetricTensor2D)
+            expect_components::<3>(constants, entity_id, issues)
+                .map(FeaFieldValue::SymmetricTensor2D)
         }
-        Some("ISOTROPIC_SYMMETRIC_TENSOR2_3D") => expect_components::<1>(record, issues)
-            .map(|v| FeaFieldValue::IsotropicSymmetricTensor3D(v[0])),
+        Some("ISOTROPIC_SYMMETRIC_TENSOR2_3D") => {
+            expect_components::<1>(constants, entity_id, issues)
+                .map(|v| FeaFieldValue::IsotropicSymmetricTensor3D(v[0]))
+        }
         Some("ORTHOTROPIC_SYMMETRIC_TENSOR2_3D") => {
-            expect_components::<3>(record, issues).map(FeaFieldValue::OrthotropicSymmetricTensor3D)
+            expect_components::<3>(constants, entity_id, issues)
+                .map(FeaFieldValue::OrthotropicSymmetricTensor3D)
         }
         Some("ANISOTROPIC_SYMMETRIC_TENSOR2_3D") => {
-            expect_components::<6>(record, issues).map(FeaFieldValue::AnisotropicSymmetricTensor3D)
+            expect_components::<6>(constants, entity_id, issues)
+                .map(FeaFieldValue::AnisotropicSymmetricTensor3D)
         }
         Some(other) => {
             push_issue(
                 issues,
-                record.entity_id,
+                entity_id,
                 FeaResultIssueKind::UnsupportedValue,
                 format!("field value has unsupported kind '{other}'"),
             );
@@ -1641,7 +2144,7 @@ fn parse_field_value(
         None => {
             push_issue(
                 issues,
-                record.entity_id,
+                entity_id,
                 FeaResultIssueKind::UnsupportedValue,
                 "field value has no select kind".into(),
             );
@@ -1651,17 +2154,18 @@ fn parse_field_value(
 }
 
 fn expect_components<const N: usize>(
-    record: &FeaVolumeValueAndLocationRecord,
+    constants: &[f64],
+    entity_id: u64,
     issues: &mut Vec<FeaResultIssue>,
 ) -> Option<[f64; N]> {
-    let Ok(values) = <[f64; N]>::try_from(record.constants.as_slice()) else {
+    let Ok(values) = <[f64; N]>::try_from(constants) else {
         push_issue(
             issues,
-            record.entity_id,
+            entity_id,
             FeaResultIssueKind::InvalidValue,
             format!(
                 "field value has {} components, expected {N}",
-                record.constants.len()
+                constants.len()
             ),
         );
         return None;
@@ -1669,13 +2173,84 @@ fn expect_components<const N: usize>(
     if values.iter().any(|value| !value.is_finite()) {
         push_issue(
             issues,
-            record.entity_id,
+            entity_id,
             FeaResultIssueKind::InvalidValue,
             "field value has a non-finite component".into(),
         );
         return None;
     }
     Some(values)
+}
+
+fn variable_role(kind: &str) -> Option<ValueRole> {
+    match kind {
+        "VOLUME_SCALAR_VARIABLE"
+        | "VOLUME_ANGULAR_VARIABLE"
+        | "APPLICATION_DEFINED_SCALAR_VARIABLE"
+        | "AGGREGATED_SCALAR_VARIABLE"
+        | "AGGREGATED_ANGULAR_VARIABLE"
+        | "BOUNDARY_SURFACE_SCALAR_VARIABLE"
+        | "BOUNDARY_CURVE_SCALAR_VARIABLE" => Some(ValueRole::Scalar),
+        "VOLUME_VECTOR_3D_VARIABLE"
+        | "APPLICATION_DEFINED_VECTOR_3D_VARIABLE"
+        | "AGGREGATED_VECTOR_3D_VARIABLE"
+        | "BOUNDARY_SURFACE_VECTOR_3D_VARIABLE"
+        | "BOUNDARY_CURVE_VECTOR_3D_VARIABLE" => Some(ValueRole::Vector3),
+        "VOLUME_TENSOR2_3D_VARIABLE"
+        | "APPLICATION_DEFINED_TENSOR2_3D_VARIABLE"
+        | "AGGREGATED_TENSOR2_3D_VARIABLE" => Some(ValueRole::Tensor3),
+        _ => None,
+    }
+}
+
+fn field_variable_kinds(kind: FeaFieldVariableKind) -> &'static [&'static str] {
+    const VOLUME: &[&str] = &[
+        "VOLUME_SCALAR_VARIABLE",
+        "VOLUME_ANGULAR_VARIABLE",
+        "VOLUME_VECTOR_3D_VARIABLE",
+        "VOLUME_TENSOR2_3D_VARIABLE",
+        "APPLICATION_DEFINED_SCALAR_VARIABLE",
+        "APPLICATION_DEFINED_VECTOR_3D_VARIABLE",
+        "APPLICATION_DEFINED_TENSOR2_3D_VARIABLE",
+    ];
+    const AGGREGATED: &[&str] = &[
+        "AGGREGATED_SCALAR_VARIABLE",
+        "AGGREGATED_ANGULAR_VARIABLE",
+        "AGGREGATED_VECTOR_3D_VARIABLE",
+        "AGGREGATED_TENSOR2_3D_VARIABLE",
+        "APPLICATION_DEFINED_SCALAR_VARIABLE",
+        "APPLICATION_DEFINED_VECTOR_3D_VARIABLE",
+        "APPLICATION_DEFINED_TENSOR2_3D_VARIABLE",
+    ];
+    const BOUNDARY_SURFACE: &[&str] = &[
+        "BOUNDARY_SURFACE_SCALAR_VARIABLE",
+        "BOUNDARY_SURFACE_VECTOR_3D_VARIABLE",
+        "APPLICATION_DEFINED_SCALAR_VARIABLE",
+        "APPLICATION_DEFINED_VECTOR_3D_VARIABLE",
+    ];
+    const BOUNDARY_AGGREGATED: &[&str] = &[
+        "AGGREGATED_VECTOR_3D_VARIABLE",
+        "APPLICATION_DEFINED_VECTOR_3D_VARIABLE",
+    ];
+    const BOUNDARY_CURVE: &[&str] = &[
+        "BOUNDARY_CURVE_SCALAR_VARIABLE",
+        "BOUNDARY_CURVE_VECTOR_3D_VARIABLE",
+        "APPLICATION_DEFINED_SCALAR_VARIABLE",
+        "APPLICATION_DEFINED_VECTOR_3D_VARIABLE",
+    ];
+    match kind {
+        FeaFieldVariableKind::VolumeWholeElement => AGGREGATED,
+        FeaFieldVariableKind::VolumeConstantSpecified
+        | FeaFieldVariableKind::VolumeNodalSpecified => VOLUME,
+        FeaFieldVariableKind::BoundaryLocationPoints
+        | FeaFieldVariableKind::BoundaryNodalSpecified => BOUNDARY_SURFACE,
+        FeaFieldVariableKind::BoundaryWholeFace | FeaFieldVariableKind::BoundaryEdgeWholeEdge => {
+            BOUNDARY_AGGREGATED
+        }
+        FeaFieldVariableKind::BoundaryEdgeLocationPoints
+        | FeaFieldVariableKind::BoundaryEdgeConstantSpecified
+        | FeaFieldVariableKind::BoundaryEdgeNodalSpecified => BOUNDARY_CURVE,
+    }
 }
 
 fn variable_token_allowed(kind: &str, token: &str) -> bool {
@@ -1698,6 +2273,27 @@ fn variable_token_allowed(kind: &str, token: &str) -> bool {
                 | "ACCELERATION"
         ),
         "VOLUME_TENSOR2_3D_VARIABLE" => matches!(token, "TOTAL_STRAIN" | "STRESS"),
+        "AGGREGATED_SCALAR_VARIABLE" => {
+            matches!(token, "TOTAL_STRAIN_ENERGY" | "MASS" | "VOLUME")
+        }
+        "AGGREGATED_ANGULAR_VARIABLE" => matches!(
+            token,
+            "TOTAL_APPLIED_MOMENT" | "APPLICATION_DEFINED_AGGREGATED_ANGULAR_SCALAR_VARIABLE"
+        ),
+        "AGGREGATED_VECTOR_3D_VARIABLE" => {
+            matches!(token, "TOTAL_APPLIED_FORCE" | "CENTRE_OF_MASS_OFFSET")
+        }
+        "AGGREGATED_TENSOR2_3D_VARIABLE" => matches!(token, "ROTATIONAL_INERTIA"),
+        "BOUNDARY_SURFACE_SCALAR_VARIABLE" => matches!(token, "PRESSURE"),
+        "BOUNDARY_SURFACE_VECTOR_3D_VARIABLE" => matches!(
+            token,
+            "APPLIED_FORCE_PER_UNIT_AREA" | "APPLIED_MOMENT_PER_UNIT_AREA"
+        ),
+        "BOUNDARY_CURVE_SCALAR_VARIABLE" => matches!(token, "NORMAL_FORCE_PER_UNIT_LENGTH"),
+        "BOUNDARY_CURVE_VECTOR_3D_VARIABLE" => matches!(
+            token,
+            "APPLIED_FORCE_PER_UNIT_LENGTH" | "APPLIED_MOMENT_PER_UNIT_LENGTH"
+        ),
         "APPLICATION_DEFINED_SCALAR_VARIABLE"
         | "APPLICATION_DEFINED_VECTOR_3D_VARIABLE"
         | "APPLICATION_DEFINED_TENSOR2_3D_VARIABLE" => true,
@@ -2070,6 +2666,21 @@ mod tests {
 #165=VOLUME_3D_ELEMENT_LOCATION_POINT_VARIABLE_VALUES(#42,#200,.F.,(#162),VOLUME_TENSOR2_3D_VARIABLE(.STRESS.));\n\
 #166=VOLUME_3D_ELEMENT_LOCATION_POINT_VARIABLE_VALUES(#41,#200,.T.,(#160,#161),VOLUME_TENSOR2_3D_VARIABLE(.STRESS.));\n\
 #170=VOLUME_3D_ELEMENT_BOUNDARY_CONSTANT_SPECIFIED_VARIABLE_VALUE(#43,#200,SCALAR(100.0),BOUNDARY_SURFACE_SCALAR_VARIABLE(.PRESSURE.),3,#305);\n\
+#167=VOLUME_3D_ELEMENT_VALUE_AND_LOCATION(SCALAR(12.0),#150,$);\n\
+#168=VOLUME_3D_ELEMENT_VALUE_AND_LOCATION(SCALAR(13.0),#151,$);\n\
+#171=VOLUME_3D_ELEMENT_BOUNDARY_CONSTANT_SPECIFIED_VARIABLE_VALUE(#43,#200,TENSOR1_3D((1.0,2.0,3.0)),BOUNDARY_SURFACE_VECTOR_3D_VARIABLE(.APPLIED_FORCE_PER_UNIT_AREA.),2,#305);\n\
+#172=VOLUME_3D_ELEMENT_CONSTANT_SPECIFIED_VARIABLE_VALUE(#41,#200,TENSOR1_3D((0.1,0.2,0.3)),VOLUME_VECTOR_3D_VARIABLE(.DISPLACEMENT.),#305);\n\
+#173=VOLUME_3D_WHOLE_ELEMENT_VARIABLE_VALUE(#41,#200,SCALAR(2.5),AGGREGATED_SCALAR_VARIABLE(.VOLUME.),$);\n\
+#174=VOLUME_3D_ELEMENT_NODAL_SPECIFIED_VARIABLE_VALUES(#41,#200,(SCALAR(1.5),SCALAR(2.5)),.T.,VOLUME_SCALAR_VARIABLE(.TEMPERATURE.));\n\
+#175=VOLUME_3D_ELEMENT_BOUNDARY_LOCATION_POINT_VARIABLE_VALUES(#41,#200,.T.,(#167,#168),BOUNDARY_SURFACE_SCALAR_VARIABLE(.PRESSURE.),3);\n\
+#176=VOLUME_3D_ELEMENT_BOUNDARY_WHOLE_FACE_VARIABLE_VALUE(#41,#200,TENSOR1_3D((4.0,5.0,6.0)),AGGREGATED_VECTOR_3D_VARIABLE(.TOTAL_APPLIED_FORCE.),4,#305);\n\
+#177=VOLUME_3D_ELEMENT_BOUNDARY_NODAL_SPECIFIED_VARIABLE_VALUES(#41,#200,(SCALAR(7.0),SCALAR(8.0)),.F.,BOUNDARY_SURFACE_SCALAR_VARIABLE(.PRESSURE.),2);\n\
+#178=VOLUME_3D_ELEMENT_BOUNDARY_EDGE_LOCATION_POINT_VOLUME_VARIABLE_VALUES(#41,#200,.F.,(#167),BOUNDARY_CURVE_SCALAR_VARIABLE(.NORMAL_FORCE_PER_UNIT_LENGTH.),1);\n\
+#179=VOLUME_3D_ELEMENT_BOUNDARY_EDGE_WHOLE_EDGE_VARIABLE_VALUE(#41,#200,TENSOR1_3D((9.0,10.0,11.0)),AGGREGATED_VECTOR_3D_VARIABLE(.CENTRE_OF_MASS_OFFSET.),2,#305);\n\
+#181=VOLUME_3D_ELEMENT_BOUNDARY_EDGE_CONSTANT_SPECIFIED_VOLUME_VARIABLE_VALUE(#41,#200,SCALAR(14.0),BOUNDARY_CURVE_SCALAR_VARIABLE(.NORMAL_FORCE_PER_UNIT_LENGTH.),3,#305);\n\
+#182=VOLUME_3D_ELEMENT_BOUNDARY_EDGE_NODAL_SPECIFIED_VARIABLE_VALUES(#41,#200,(SCALAR(15.0),SCALAR(16.0)),.T.,BOUNDARY_CURVE_SCALAR_VARIABLE(.NORMAL_FORCE_PER_UNIT_LENGTH.),4);\n\
+#183=VOLUME_3D_ELEMENT_NODAL_SPECIFIED_VARIABLE_VALUES(#42,#200,(UNSPECIFIED_VALUE(.UNSPECIFIED.),UNSPECIFIED_VALUE(.UNSPECIFIED.)),.F.,VOLUME_SCALAR_VARIABLE(.TEMPERATURE.));\n\
+#184=VOLUME_3D_ELEMENT_CONSTANT_SPECIFIED_VARIABLE_VALUE(#43,#200,SCALAR(3.5),VOLUME_SCALAR_VARIABLE(.TEMPERATURE.),$);\n\
 #180=SINGLE_POINT_CONSTRAINT_ELEMENT('fix',(#22),#110,#300,(#121),'constraint');\n\
 #185=SINGLE_POINT_CONSTRAINT_ELEMENT_VALUES(#43,#180,#120,(CONTEXT_DEPENDENT_MEASURE(0.0),CONTEXT_DEPENDENT_MEASURE(0.0),CONTEXT_DEPENDENT_MEASURE(0.0)));\n\
 #200=VOLUME_3D_ELEMENT_REPRESENTATION('e1',(#7),#3,(#100,#101),#10,$,$);\n\
@@ -2134,13 +2745,136 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert_eq!(field.values[0].coordinate_system, Some(305));
         assert_eq!(field.values[1].coordinates, vec![0.5, 1.0, -1.0]);
 
-        assert_eq!(evaluation.boundary_values.len(), 1);
+        assert_eq!(evaluation.boundary_values.len(), 2);
         let boundary = &evaluation.boundary_values[0];
         assert_eq!(boundary.element, 200);
         assert_eq!(boundary.value, Some(100.0));
+        assert_eq!(boundary.field, FeaFieldValue::Scalar(100.0));
         assert_eq!(boundary.variable, "PRESSURE");
         assert_eq!(boundary.face, 3);
         assert_eq!(boundary.coordinate_system, Some(305));
+        let vector_boundary = &evaluation.boundary_values[1];
+        assert_eq!(vector_boundary.record, 171);
+        assert_eq!(vector_boundary.value, None);
+        assert_eq!(
+            vector_boundary.field,
+            FeaFieldValue::Vector3([1.0, 2.0, 3.0])
+        );
+        assert_eq!(vector_boundary.variable, "APPLIED_FORCE_PER_UNIT_AREA");
+        assert_eq!(vector_boundary.face, 2);
+
+        assert_eq!(evaluation.field_variable_values.len(), 12);
+        let field_record = |id: u64| {
+            evaluation
+                .field_variable_values
+                .iter()
+                .find(|value| value.record == id)
+                .unwrap()
+        };
+        let constant = field_record(172);
+        assert_eq!(constant.state, 41);
+        assert_eq!(constant.elements, vec![200]);
+        assert_eq!(constant.coordinate_system, Some(305));
+        assert_eq!(
+            constant.values,
+            FeaFieldVariableValues::Single(FeaFieldValue::Vector3([0.1, 0.2, 0.3]))
+        );
+        assert_eq!(
+            field_record(173).values,
+            FeaFieldVariableValues::Single(FeaFieldValue::Scalar(2.5))
+        );
+        assert_eq!(
+            field_record(174).values,
+            FeaFieldVariableValues::Nodal {
+                values: vec![FeaFieldValue::Scalar(1.5), FeaFieldValue::Scalar(2.5)],
+                additional_node_values: true
+            }
+        );
+        let boundary_points = field_record(175);
+        assert_eq!(boundary_points.basis, Some(true));
+        assert_eq!(boundary_points.face, Some(3));
+        assert_eq!(
+            boundary_points.values,
+            FeaFieldVariableValues::Locations(vec![
+                FeaVolumePointValue {
+                    record: 167,
+                    value: FeaFieldValue::Scalar(12.0),
+                    location: 150,
+                    parametric_point: 140,
+                    coordinates: vec![0.0, 0.0, 0.0],
+                    coordinate_system: None,
+                },
+                FeaVolumePointValue {
+                    record: 168,
+                    value: FeaFieldValue::Scalar(13.0),
+                    location: 151,
+                    parametric_point: 141,
+                    coordinates: vec![0.5, 1.0, -1.0],
+                    coordinate_system: None,
+                },
+            ])
+        );
+        let whole_face = field_record(176);
+        assert_eq!(whole_face.face, Some(4));
+        assert_eq!(
+            whole_face.values,
+            FeaFieldVariableValues::Single(FeaFieldValue::Vector3([4.0, 5.0, 6.0]))
+        );
+        assert_eq!(
+            field_record(177).values,
+            FeaFieldVariableValues::Nodal {
+                values: vec![FeaFieldValue::Scalar(7.0), FeaFieldValue::Scalar(8.0)],
+                additional_node_values: false
+            }
+        );
+        let edge_points = field_record(178);
+        assert_eq!(edge_points.edge, Some(1));
+        assert_eq!(edge_points.basis, Some(false));
+        assert_eq!(
+            edge_points.values,
+            FeaFieldVariableValues::Locations(vec![FeaVolumePointValue {
+                record: 167,
+                value: FeaFieldValue::Scalar(12.0),
+                location: 150,
+                parametric_point: 140,
+                coordinates: vec![0.0, 0.0, 0.0],
+                coordinate_system: None,
+            }])
+        );
+        let edge_whole = field_record(179);
+        assert_eq!(edge_whole.edge, Some(2));
+        assert_eq!(
+            edge_whole.values,
+            FeaFieldVariableValues::Single(FeaFieldValue::Vector3([9.0, 10.0, 11.0]))
+        );
+        let edge_constant = field_record(181);
+        assert_eq!(edge_constant.edge, Some(3));
+        assert_eq!(
+            edge_constant.values,
+            FeaFieldVariableValues::Single(FeaFieldValue::Scalar(14.0))
+        );
+        let edge_nodal = field_record(182);
+        assert_eq!(edge_nodal.edge, Some(4));
+        assert_eq!(
+            edge_nodal.values,
+            FeaFieldVariableValues::Nodal {
+                values: vec![FeaFieldValue::Scalar(15.0), FeaFieldValue::Scalar(16.0)],
+                additional_node_values: true
+            }
+        );
+        assert_eq!(field_record(183).state, 42);
+        assert_eq!(
+            field_record(183).values,
+            FeaFieldVariableValues::Nodal {
+                values: vec![FeaFieldValue::Unspecified, FeaFieldValue::Unspecified],
+                additional_node_values: false
+            }
+        );
+        assert_eq!(field_record(184).state, 43);
+        assert_eq!(
+            field_record(184).values,
+            FeaFieldVariableValues::Single(FeaFieldValue::Scalar(3.5))
+        );
 
         assert_eq!(evaluation.nodal_actions.len(), 1);
         assert_eq!(evaluation.nodal_actions[0].record, 132);
@@ -2183,7 +2917,8 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         let evaluation = file.evaluate_fea_result(30).unwrap();
         assert_eq!(evaluation.nodal_values.len(), 0);
         assert_eq!(evaluation.volume_fields.len(), 0);
-        assert_eq!(evaluation.boundary_values.len(), 0);
+        assert_eq!(evaluation.boundary_values.len(), 1);
+        assert_eq!(evaluation.boundary_values[0].record, 171);
         assert_eq!(evaluation.nodal_actions.len(), 0);
         assert_eq!(evaluation.constraint_values.len(), 0);
         let issue = |entity_id: u64, kind: FeaResultIssueKind| {
@@ -2222,6 +2957,58 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert!(issue(165, FeaResultIssueKind::UnsupportedVariable));
         assert!(issue(160, FeaResultIssueKind::UnsupportedValue));
         assert!(issue(161, FeaResultIssueKind::UnsupportedValue));
+    }
+
+    #[test]
+    fn reports_remaining_field_variable_issues() {
+        let mut file = parse_text(&fixture());
+        fn record(file: &mut crate::geom::MappedFile, id: u64) -> &mut FeaFieldVariableValueRecord {
+            file.fea
+                .field_variable_values
+                .iter_mut()
+                .find(|record| record.entity_id == id)
+                .unwrap()
+        }
+        record(&mut file, 172).variable = Some("BOGUS".into());
+        record(&mut file, 173).variable_kind = Some("BOUNDARY_SURFACE_SCALAR_VARIABLE".into());
+        record(&mut file, 174).field_values[0].value_kind = Some("SCALAR".into());
+        record(&mut file, 174).variable_kind = Some("VOLUME_VECTOR_3D_VARIABLE".into());
+        record(&mut file, 174).variable = Some("DISPLACEMENT".into());
+        record(&mut file, 175).face = Some(7);
+        record(&mut file, 176).coordinate_system = None;
+        record(&mut file, 178).edge = Some(13);
+        record(&mut file, 183).field_values[0].value_kind = Some("SCALAR".into());
+        record(&mut file, 183).field_values[0].constants = vec![1.0];
+        record(&mut file, 181).element = Some(999);
+        let evaluation = file.evaluate_fea_result(30).unwrap();
+        let issue = |entity_id: u64, kind: FeaResultIssueKind| {
+            evaluation
+                .issues
+                .iter()
+                .any(|issue| issue.entity_id == entity_id && issue.kind == kind)
+        };
+        assert!(issue(172, FeaResultIssueKind::UnsupportedVariable));
+        assert!(issue(173, FeaResultIssueKind::UnsupportedVariable));
+        assert!(issue(174, FeaResultIssueKind::InconsistentData));
+        assert!(issue(175, FeaResultIssueKind::InvalidValue));
+        assert!(issue(176, FeaResultIssueKind::InconsistentData));
+        assert!(issue(178, FeaResultIssueKind::InvalidValue));
+        assert!(issue(183, FeaResultIssueKind::InconsistentData));
+        assert!(issue(181, FeaResultIssueKind::MissingReference));
+        let valid: Vec<u64> = evaluation
+            .field_variable_values
+            .iter()
+            .map(|value| value.record)
+            .collect();
+        assert!(!valid.contains(&172));
+        assert!(!valid.contains(&173));
+        assert!(!valid.contains(&174));
+        assert!(!valid.contains(&175));
+        assert!(!valid.contains(&176));
+        assert!(!valid.contains(&178));
+        assert!(!valid.contains(&181));
+        assert!(!valid.contains(&183));
+        assert!(valid.contains(&179));
     }
 
     #[test]

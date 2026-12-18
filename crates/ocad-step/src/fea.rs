@@ -465,6 +465,71 @@ pub struct FeaVolumeValueAndLocationRecord {
     pub coordinate_system: Option<u64>,
 }
 
+/// One inline field value (`field_value` select).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaFieldValueRecord {
+    /// Value select type name.
+    pub value_kind: Option<String>,
+    /// Numeric components in written order.
+    pub constants: Vec<f64>,
+}
+
+/// Subtype of a 3D volume/boundary field variable record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeaFieldVariableKind {
+    /// `VOLUME_3D_WHOLE_ELEMENT_VARIABLE_VALUE`.
+    VolumeWholeElement,
+    /// `VOLUME_3D_ELEMENT_CONSTANT_SPECIFIED_VARIABLE_VALUE`.
+    VolumeConstantSpecified,
+    /// `VOLUME_3D_ELEMENT_NODAL_SPECIFIED_VARIABLE_VALUES`.
+    VolumeNodalSpecified,
+    /// `VOLUME_3D_ELEMENT_BOUNDARY_LOCATION_POINT_VARIABLE_VALUES`.
+    BoundaryLocationPoints,
+    /// `VOLUME_3D_ELEMENT_BOUNDARY_WHOLE_FACE_VARIABLE_VALUE`.
+    BoundaryWholeFace,
+    /// `VOLUME_3D_ELEMENT_BOUNDARY_NODAL_SPECIFIED_VARIABLE_VALUES`.
+    BoundaryNodalSpecified,
+    /// `VOLUME_3D_ELEMENT_BOUNDARY_EDGE_LOCATION_POINT_VOLUME_VARIABLE_VALUES`.
+    BoundaryEdgeLocationPoints,
+    /// `VOLUME_3D_ELEMENT_BOUNDARY_EDGE_WHOLE_EDGE_VARIABLE_VALUE`.
+    BoundaryEdgeWholeEdge,
+    /// `VOLUME_3D_ELEMENT_BOUNDARY_EDGE_CONSTANT_SPECIFIED_VOLUME_VARIABLE_VALUE`.
+    BoundaryEdgeConstantSpecified,
+    /// `VOLUME_3D_ELEMENT_BOUNDARY_EDGE_NODAL_SPECIFIED_VARIABLE_VALUES`.
+    BoundaryEdgeNodalSpecified,
+}
+
+/// One remaining 3D volume/boundary field variable record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeaFieldVariableValueRecord {
+    /// Entity id.
+    pub entity_id: u64,
+    /// Record subtype.
+    pub kind: FeaFieldVariableKind,
+    /// State reference.
+    pub state: Option<u64>,
+    /// Element (or group/descriptor/analysis-item) reference.
+    pub element: Option<u64>,
+    /// Basis flag on location-point subtypes.
+    pub basis: Option<bool>,
+    /// Value-and-location references in written order.
+    pub values: Vec<u64>,
+    /// Inline field values (single value or nodal list).
+    pub field_values: Vec<FeaFieldValueRecord>,
+    /// Additional-node-value flag on nodal subtypes.
+    pub additional_node_values: Option<bool>,
+    /// Variable select type name.
+    pub variable_kind: Option<String>,
+    /// Variable token or application-defined name.
+    pub variable: Option<String>,
+    /// One-based element face index on boundary surface subtypes.
+    pub face: Option<i64>,
+    /// One-based element edge index on boundary edge subtypes.
+    pub edge: Option<i64>,
+    /// Coordinate-system reference on single-value subtypes.
+    pub coordinate_system: Option<u64>,
+}
+
 /// One volume element variable-values record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeaVolumeVariableValuesRecord {
@@ -495,8 +560,12 @@ pub struct FeaBoundaryVariableValueRecord {
     pub element: Option<u64>,
     /// Value select type name.
     pub value_kind: Option<String>,
-    /// Numeric value.
+    /// Numeric value for scalar field values.
     pub value: Option<f64>,
+    /// Numeric components in written order.
+    pub constants: Vec<f64>,
+    /// Variable select type name.
+    pub variable_kind: Option<String>,
     /// Variable token.
     pub variable: Option<String>,
     /// Component/index value.
@@ -675,6 +744,8 @@ pub struct FeaModel {
     pub volume_variable_values: Vec<FeaVolumeVariableValuesRecord>,
     /// Boundary variable-value records in entity-id order.
     pub boundary_variable_values: Vec<FeaBoundaryVariableValueRecord>,
+    /// Remaining volume/boundary field variable records in entity-id order.
+    pub field_variable_values: Vec<FeaFieldVariableValueRecord>,
     /// Freedoms lists in entity-id order.
     pub freedoms_lists: Vec<FeaFreedomsListRecord>,
     /// Freedom-and-coefficient records in entity-id order.
@@ -726,6 +797,21 @@ fn numbers_recursive(param: Option<&Param>) -> Vec<f64> {
     let mut out = Vec::new();
     collect_numbers(param, &mut out);
     out
+}
+
+fn field_value_record(param: &Param) -> FeaFieldValueRecord {
+    FeaFieldValueRecord {
+        value_kind: typed_name(param),
+        constants: numbers_recursive(Some(param)),
+    }
+}
+
+fn field_value_list_at(params: &[Param], index: usize) -> Vec<FeaFieldValueRecord> {
+    match params.get(index) {
+        Some(Param::List(items)) => items.iter().map(field_value_record).collect(),
+        Some(param) => vec![field_value_record(param)],
+        None => Vec::new(),
+    }
 }
 
 fn collect_strings(param: &Param, out: &mut Vec<String>) {
@@ -1094,10 +1180,196 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> FeaModel {
                     element: reference_at(params, 1),
                     value_kind: params.get(2).and_then(typed_name),
                     value: number_at(params, 2),
+                    constants: numbers_recursive(params.get(2)),
+                    variable_kind: params.get(3).and_then(typed_name),
                     variable: select_text_at(params, 3),
                     index: integer_at(params, 4),
                     coordinate_system: reference_at(params, 5),
                 });
+        } else if simple_keyword(entity, "volume_3d_whole_element_variable_value") {
+            out.field_variable_values.push(FeaFieldVariableValueRecord {
+                entity_id: id,
+                kind: FeaFieldVariableKind::VolumeWholeElement,
+                state: reference_at(params, 0),
+                element: reference_at(params, 1),
+                basis: None,
+                values: Vec::new(),
+                field_values: params.get(2).map(field_value_record).into_iter().collect(),
+                additional_node_values: None,
+                variable_kind: params.get(3).and_then(typed_name),
+                variable: select_text_at(params, 3),
+                face: None,
+                edge: None,
+                coordinate_system: reference_at(params, 4),
+            });
+        } else if simple_keyword(
+            entity,
+            "volume_3d_element_constant_specified_variable_value",
+        ) {
+            out.field_variable_values.push(FeaFieldVariableValueRecord {
+                entity_id: id,
+                kind: FeaFieldVariableKind::VolumeConstantSpecified,
+                state: reference_at(params, 0),
+                element: reference_at(params, 1),
+                basis: None,
+                values: Vec::new(),
+                field_values: params.get(2).map(field_value_record).into_iter().collect(),
+                additional_node_values: None,
+                variable_kind: params.get(3).and_then(typed_name),
+                variable: select_text_at(params, 3),
+                face: None,
+                edge: None,
+                coordinate_system: reference_at(params, 4),
+            });
+        } else if simple_keyword(entity, "volume_3d_element_nodal_specified_variable_values") {
+            out.field_variable_values.push(FeaFieldVariableValueRecord {
+                entity_id: id,
+                kind: FeaFieldVariableKind::VolumeNodalSpecified,
+                state: reference_at(params, 0),
+                element: reference_at(params, 1),
+                basis: None,
+                values: Vec::new(),
+                field_values: field_value_list_at(params, 2),
+                additional_node_values: boolean_at(params, 3),
+                variable_kind: params.get(4).and_then(typed_name),
+                variable: select_text_at(params, 4),
+                face: None,
+                edge: None,
+                coordinate_system: None,
+            });
+        } else if simple_keyword(
+            entity,
+            "volume_3d_element_boundary_location_point_variable_values",
+        ) {
+            out.field_variable_values.push(FeaFieldVariableValueRecord {
+                entity_id: id,
+                kind: FeaFieldVariableKind::BoundaryLocationPoints,
+                state: reference_at(params, 0),
+                element: reference_at(params, 1),
+                basis: boolean_at(params, 2),
+                values: references_at(params, 3),
+                field_values: Vec::new(),
+                additional_node_values: None,
+                variable_kind: params.get(4).and_then(typed_name),
+                variable: select_text_at(params, 4),
+                face: integer_at(params, 5),
+                edge: None,
+                coordinate_system: None,
+            });
+        } else if simple_keyword(
+            entity,
+            "volume_3d_element_boundary_whole_face_variable_value",
+        ) {
+            out.field_variable_values.push(FeaFieldVariableValueRecord {
+                entity_id: id,
+                kind: FeaFieldVariableKind::BoundaryWholeFace,
+                state: reference_at(params, 0),
+                element: reference_at(params, 1),
+                basis: None,
+                values: Vec::new(),
+                field_values: params.get(2).map(field_value_record).into_iter().collect(),
+                additional_node_values: None,
+                variable_kind: params.get(3).and_then(typed_name),
+                variable: select_text_at(params, 3),
+                face: integer_at(params, 4),
+                edge: None,
+                coordinate_system: reference_at(params, 5),
+            });
+        } else if simple_keyword(
+            entity,
+            "volume_3d_element_boundary_nodal_specified_variable_values",
+        ) {
+            out.field_variable_values.push(FeaFieldVariableValueRecord {
+                entity_id: id,
+                kind: FeaFieldVariableKind::BoundaryNodalSpecified,
+                state: reference_at(params, 0),
+                element: reference_at(params, 1),
+                basis: None,
+                values: Vec::new(),
+                field_values: field_value_list_at(params, 2),
+                additional_node_values: boolean_at(params, 3),
+                variable_kind: params.get(4).and_then(typed_name),
+                variable: select_text_at(params, 4),
+                face: integer_at(params, 5),
+                edge: None,
+                coordinate_system: None,
+            });
+        } else if simple_keyword(
+            entity,
+            "volume_3d_element_boundary_edge_location_point_volume_variable_values",
+        ) {
+            out.field_variable_values.push(FeaFieldVariableValueRecord {
+                entity_id: id,
+                kind: FeaFieldVariableKind::BoundaryEdgeLocationPoints,
+                state: reference_at(params, 0),
+                element: reference_at(params, 1),
+                basis: boolean_at(params, 2),
+                values: references_at(params, 3),
+                field_values: Vec::new(),
+                additional_node_values: None,
+                variable_kind: params.get(4).and_then(typed_name),
+                variable: select_text_at(params, 4),
+                face: None,
+                edge: integer_at(params, 5),
+                coordinate_system: None,
+            });
+        } else if simple_keyword(
+            entity,
+            "volume_3d_element_boundary_edge_whole_edge_variable_value",
+        ) {
+            out.field_variable_values.push(FeaFieldVariableValueRecord {
+                entity_id: id,
+                kind: FeaFieldVariableKind::BoundaryEdgeWholeEdge,
+                state: reference_at(params, 0),
+                element: reference_at(params, 1),
+                basis: None,
+                values: Vec::new(),
+                field_values: params.get(2).map(field_value_record).into_iter().collect(),
+                additional_node_values: None,
+                variable_kind: params.get(3).and_then(typed_name),
+                variable: select_text_at(params, 3),
+                face: None,
+                edge: integer_at(params, 4),
+                coordinate_system: reference_at(params, 5),
+            });
+        } else if simple_keyword(
+            entity,
+            "volume_3d_element_boundary_edge_constant_specified_volume_variable_value",
+        ) {
+            out.field_variable_values.push(FeaFieldVariableValueRecord {
+                entity_id: id,
+                kind: FeaFieldVariableKind::BoundaryEdgeConstantSpecified,
+                state: reference_at(params, 0),
+                element: reference_at(params, 1),
+                basis: None,
+                values: Vec::new(),
+                field_values: params.get(2).map(field_value_record).into_iter().collect(),
+                additional_node_values: None,
+                variable_kind: params.get(3).and_then(typed_name),
+                variable: select_text_at(params, 3),
+                face: None,
+                edge: integer_at(params, 4),
+                coordinate_system: reference_at(params, 5),
+            });
+        } else if simple_keyword(
+            entity,
+            "volume_3d_element_boundary_edge_nodal_specified_variable_values",
+        ) {
+            out.field_variable_values.push(FeaFieldVariableValueRecord {
+                entity_id: id,
+                kind: FeaFieldVariableKind::BoundaryEdgeNodalSpecified,
+                state: reference_at(params, 0),
+                element: reference_at(params, 1),
+                basis: None,
+                values: Vec::new(),
+                field_values: field_value_list_at(params, 2),
+                additional_node_values: boolean_at(params, 3),
+                variable_kind: params.get(4).and_then(typed_name),
+                variable: select_text_at(params, 4),
+                face: None,
+                edge: integer_at(params, 5),
+                coordinate_system: None,
+            });
         } else if simple_keyword(entity, "freedoms_list") {
             out.freedoms_lists.push(FeaFreedomsListRecord {
                 entity_id: id,

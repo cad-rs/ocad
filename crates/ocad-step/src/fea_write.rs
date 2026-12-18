@@ -10,7 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use crate::fea::{FeaMaterialPropertyKind, FeaModel, FeaStateKind};
+use crate::fea::{
+    FeaFieldValueRecord, FeaFieldVariableKind, FeaMaterialPropertyKind, FeaModel, FeaStateKind,
+};
 use crate::write::{
     StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
     validate_write_options, write_file_footer, write_file_header,
@@ -126,6 +128,7 @@ fn model_is_empty(model: &FeaModel) -> bool {
         && model.volume_values_and_locations.is_empty()
         && model.volume_variable_values.is_empty()
         && model.boundary_variable_values.is_empty()
+        && model.field_variable_values.is_empty()
         && model.freedoms_lists.is_empty()
         && model.freedom_coefficients.is_empty()
         && model.nodal_freedom_values.is_empty()
@@ -438,7 +441,7 @@ impl FeaWriter<'_> {
         for rec in &model.volume_values_and_locations {
             let body = format!(
                 "VOLUME_3D_ELEMENT_VALUE_AND_LOCATION({},{},{})",
-                self.typed_tensor(rec.value_kind.as_deref(), &rec.constants)?,
+                self.typed_field_value(rec.value_kind.as_deref(), &rec.constants)?,
                 self.reference(rec.location, RefRole::Other),
                 self.reference(rec.coordinate_system, RefRole::Other)
             );
@@ -456,15 +459,79 @@ impl FeaWriter<'_> {
             self.add_record(rec.entity_id, body)?;
         }
         for rec in &model.boundary_variable_values {
+            let constants: Vec<f64> = if rec.constants.is_empty() {
+                rec.value.into_iter().collect()
+            } else {
+                rec.constants.clone()
+            };
             let body = format!(
                 "VOLUME_3D_ELEMENT_BOUNDARY_CONSTANT_SPECIFIED_VARIABLE_VALUE({},{},{},{},{},{})",
                 self.reference(rec.state, RefRole::Other),
                 self.reference(rec.element, RefRole::Other),
-                self.typed_measure(rec.value_kind.as_deref(), rec.value)?,
-                self.select_opt(rec.variable.as_deref()),
+                self.typed_field_value(rec.value_kind.as_deref(), &constants)?,
+                self.typed_variable(rec.variable_kind.as_deref(), rec.variable.as_deref()),
                 self.int_opt(rec.index),
                 self.reference(rec.coordinate_system, RefRole::Other)
             );
+            self.add_record(rec.entity_id, body)?;
+        }
+        for rec in &model.field_variable_values {
+            let state = self.reference(rec.state, RefRole::Other);
+            let element = self.reference(rec.element, RefRole::Other);
+            let variable =
+                self.typed_variable(rec.variable_kind.as_deref(), rec.variable.as_deref());
+            let single = self.field_value_opt(rec.field_values.first())?;
+            let list = self.field_value_list(&rec.field_values)?;
+            let locations = self.reference_list(&rec.values, RefRole::Other);
+            let body = match rec.kind {
+                FeaFieldVariableKind::VolumeWholeElement => format!(
+                    "VOLUME_3D_WHOLE_ELEMENT_VARIABLE_VALUE({state},{element},{single},{variable},{})",
+                    self.reference(rec.coordinate_system, RefRole::Other)
+                ),
+                FeaFieldVariableKind::VolumeConstantSpecified => format!(
+                    "VOLUME_3D_ELEMENT_CONSTANT_SPECIFIED_VARIABLE_VALUE({state},{element},{single},{variable},{})",
+                    self.reference(rec.coordinate_system, RefRole::Other)
+                ),
+                FeaFieldVariableKind::VolumeNodalSpecified => format!(
+                    "VOLUME_3D_ELEMENT_NODAL_SPECIFIED_VARIABLE_VALUES({state},{element},{list},{},{variable})",
+                    self.bool_opt(rec.additional_node_values)
+                ),
+                FeaFieldVariableKind::BoundaryLocationPoints => format!(
+                    "VOLUME_3D_ELEMENT_BOUNDARY_LOCATION_POINT_VARIABLE_VALUES({state},{element},{},{locations},{variable},{})",
+                    self.bool_opt(rec.basis),
+                    self.int_opt(rec.face)
+                ),
+                FeaFieldVariableKind::BoundaryWholeFace => format!(
+                    "VOLUME_3D_ELEMENT_BOUNDARY_WHOLE_FACE_VARIABLE_VALUE({state},{element},{single},{variable},{},{})",
+                    self.int_opt(rec.face),
+                    self.reference(rec.coordinate_system, RefRole::Other)
+                ),
+                FeaFieldVariableKind::BoundaryNodalSpecified => format!(
+                    "VOLUME_3D_ELEMENT_BOUNDARY_NODAL_SPECIFIED_VARIABLE_VALUES({state},{element},{list},{},{variable},{})",
+                    self.bool_opt(rec.additional_node_values),
+                    self.int_opt(rec.face)
+                ),
+                FeaFieldVariableKind::BoundaryEdgeLocationPoints => format!(
+                    "VOLUME_3D_ELEMENT_BOUNDARY_EDGE_LOCATION_POINT_VOLUME_VARIABLE_VALUES({state},{element},{},{locations},{variable},{})",
+                    self.bool_opt(rec.basis),
+                    self.int_opt(rec.edge)
+                ),
+                FeaFieldVariableKind::BoundaryEdgeWholeEdge => format!(
+                    "VOLUME_3D_ELEMENT_BOUNDARY_EDGE_WHOLE_EDGE_VARIABLE_VALUE({state},{element},{single},{variable},{},{})",
+                    self.int_opt(rec.edge),
+                    self.reference(rec.coordinate_system, RefRole::Other)
+                ),
+                FeaFieldVariableKind::BoundaryEdgeConstantSpecified => format!(
+                    "VOLUME_3D_ELEMENT_BOUNDARY_EDGE_CONSTANT_SPECIFIED_VOLUME_VARIABLE_VALUE({state},{element},{single},{variable},{},{})",
+                    self.int_opt(rec.edge),
+                    self.reference(rec.coordinate_system, RefRole::Other)
+                ),
+                FeaFieldVariableKind::BoundaryEdgeNodalSpecified => format!(
+                    "VOLUME_3D_ELEMENT_BOUNDARY_EDGE_NODAL_SPECIFIED_VARIABLE_VALUES({state},{element},{list},{},{variable},{})",
+                    self.bool_opt(rec.additional_node_values),
+                    self.int_opt(rec.edge)
+                ),
+            };
             self.add_record(rec.entity_id, body)?;
         }
         for rec in &model.freedoms_lists {
@@ -639,6 +706,47 @@ impl FeaWriter<'_> {
             Some(kind) => Ok(format!("{kind}({})", self.number_list(constants)?)),
             None => Ok("$".into()),
         }
+    }
+
+    fn typed_field_value(
+        &self,
+        kind: Option<&str>,
+        constants: &[f64],
+    ) -> Result<String, WriteError> {
+        let Some(kind) = kind else {
+            return Ok("$".into());
+        };
+        let kind_upper = kind.to_ascii_uppercase();
+        if kind_upper == "UNSPECIFIED_VALUE" {
+            return Ok("UNSPECIFIED_VALUE(.UNSPECIFIED.)".into());
+        }
+        if constants.is_empty() {
+            return Ok(format!("{kind}($)"));
+        }
+        if constants.len() == 1
+            && matches!(
+                kind_upper.as_str(),
+                "SCALAR" | "ISOTROPIC_SYMMETRIC_TENSOR2_3D"
+            )
+        {
+            return Ok(format!("{kind}({})", real(constants[0])?));
+        }
+        Ok(format!("{kind}({})", self.number_list(constants)?))
+    }
+
+    fn field_value_opt(&self, value: Option<&FeaFieldValueRecord>) -> Result<String, WriteError> {
+        match value {
+            Some(value) => self.typed_field_value(value.value_kind.as_deref(), &value.constants),
+            None => Ok("$".into()),
+        }
+    }
+
+    fn field_value_list(&self, values: &[FeaFieldValueRecord]) -> Result<String, WriteError> {
+        let mut parts = Vec::with_capacity(values.len());
+        for value in values {
+            parts.push(self.typed_field_value(value.value_kind.as_deref(), &value.constants)?);
+        }
+        Ok(format!("({})", parts.join(",")))
     }
 
     fn typed_variable(&self, kind: Option<&str>, variable: Option<&str>) -> String {
@@ -848,6 +956,16 @@ mod tests {
 #52=VOLUME_3D_ELEMENT_LOCATION_POINT_VARIABLE_VALUES(#23,#47,.F.,(#51),VOLUME_TENSOR2_3D_VARIABLE(.STRESS.));\n\
 #53=VOLUME_3D_ELEMENT_BOUNDARY_CONSTANT_SPECIFIED_VARIABLE_VALUE(#14,#45,SCALAR(100.),BOUNDARY_SURFACE_SCALAR_VARIABLE(.PRESSURE.),3,#27);\n\
 #54=MASS_MEASURE_WITH_UNIT(MASS_MEASURE(2.5),#1);\n\
+#55=VOLUME_3D_ELEMENT_CONSTANT_SPECIFIED_VARIABLE_VALUE(#14,#45,TENSOR1_3D((1.,2.,3.)),VOLUME_VECTOR_3D_VARIABLE(.DISPLACEMENT.),#26);\n\
+#56=VOLUME_3D_WHOLE_ELEMENT_VARIABLE_VALUE(#23,#45,SCALAR(2.5),AGGREGATED_SCALAR_VARIABLE(.VOLUME.),$);\n\
+#57=VOLUME_3D_ELEMENT_NODAL_SPECIFIED_VARIABLE_VALUES(#14,#45,(SCALAR(1.),SCALAR(2.)),.T.,VOLUME_SCALAR_VARIABLE(.TEMPERATURE.));\n\
+#58=VOLUME_3D_ELEMENT_BOUNDARY_LOCATION_POINT_VARIABLE_VALUES(#14,#45,.F.,(#51),BOUNDARY_SURFACE_SCALAR_VARIABLE(.PRESSURE.),3);\n\
+#59=VOLUME_3D_ELEMENT_BOUNDARY_WHOLE_FACE_VARIABLE_VALUE(#14,#45,TENSOR1_3D((1.,2.,3.)),AGGREGATED_VECTOR_3D_VARIABLE(.TOTAL_APPLIED_FORCE.),4,#27);\n\
+#60=VOLUME_3D_ELEMENT_BOUNDARY_NODAL_SPECIFIED_VARIABLE_VALUES(#14,#45,(SCALAR(5.),SCALAR(6.)),.F.,BOUNDARY_SURFACE_SCALAR_VARIABLE(.PRESSURE.),2);\n\
+#61=VOLUME_3D_ELEMENT_BOUNDARY_EDGE_LOCATION_POINT_VOLUME_VARIABLE_VALUES(#14,#45,.T.,(#51),BOUNDARY_CURVE_SCALAR_VARIABLE(.NORMAL_FORCE_PER_UNIT_LENGTH.),1);\n\
+#62=VOLUME_3D_ELEMENT_BOUNDARY_EDGE_WHOLE_EDGE_VARIABLE_VALUE(#14,#45,TENSOR1_3D((7.,8.,9.)),AGGREGATED_VECTOR_3D_VARIABLE(.CENTRE_OF_MASS_OFFSET.),2,#26);\n\
+#63=VOLUME_3D_ELEMENT_BOUNDARY_EDGE_CONSTANT_SPECIFIED_VOLUME_VARIABLE_VALUE(#14,#45,SCALAR(10.),BOUNDARY_CURVE_SCALAR_VARIABLE(.NORMAL_FORCE_PER_UNIT_LENGTH.),3,#27);\n\
+#64=VOLUME_3D_ELEMENT_BOUNDARY_EDGE_NODAL_SPECIFIED_VARIABLE_VALUES(#14,#45,(SCALAR(11.),SCALAR(12.)),.T.,BOUNDARY_CURVE_SCALAR_VARIABLE(.NORMAL_FORCE_PER_UNIT_LENGTH.),4);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
