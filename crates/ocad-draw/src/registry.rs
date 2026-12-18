@@ -596,6 +596,21 @@ impl Registry {
                     handler: boptest::baddobjects,
                 },
                 Command {
+                    name: "baddtools",
+                    bind: None,
+                    handler: boptest::baddtools,
+                },
+                Command {
+                    name: "baddcompound",
+                    bind: None,
+                    handler: boptest::baddcompound,
+                },
+                Command {
+                    name: "baddctools",
+                    bind: None,
+                    handler: boptest::baddctools,
+                },
+                Command {
                     name: "bclearobjects",
                     bind: None,
                     handler: boptest::bclearobjects,
@@ -604,6 +619,78 @@ impl Registry {
                     name: "bcleartools",
                     bind: None,
                     handler: boptest::bcleartools,
+                },
+                Command {
+                    name: "bclear",
+                    bind: None,
+                    handler: boptest::bclear,
+                },
+                // The BOPTest option state commands.
+                Command {
+                    name: "boptions",
+                    bind: None,
+                    handler: boptest::boptions,
+                },
+                Command {
+                    name: "bfuzzyvalue",
+                    bind: None,
+                    handler: boptest::bfuzzyvalue,
+                },
+                Command {
+                    name: "brunparallel",
+                    bind: None,
+                    handler: boptest::brunparallel,
+                },
+                Command {
+                    name: "bnondestructive",
+                    bind: None,
+                    handler: boptest::bnondestructive,
+                },
+                Command {
+                    name: "bglue",
+                    bind: None,
+                    handler: boptest::bglue,
+                },
+                Command {
+                    name: "bdrawwarnshapes",
+                    bind: None,
+                    handler: boptest::bdrawwarnshapes,
+                },
+                Command {
+                    name: "bcheckinverted",
+                    bind: None,
+                    handler: boptest::bcheckinverted,
+                },
+                Command {
+                    name: "buseobb",
+                    bind: None,
+                    handler: boptest::buseobb,
+                },
+                Command {
+                    name: "bsimplify",
+                    bind: None,
+                    handler: boptest::bsimplify,
+                },
+                // The BOPTest consumers over the object/tool lists.
+                Command {
+                    name: "bbop",
+                    bind: Some(Bind::Arg),
+                    handler: boptest::bbop,
+                },
+                Command {
+                    name: "buildbop",
+                    bind: Some(Bind::Arg),
+                    handler: boptest::buildbop,
+                },
+                Command {
+                    name: "bapibop",
+                    bind: Some(Bind::Arg),
+                    handler: boptest::bapibop,
+                },
+                Command {
+                    name: "invert",
+                    bind: None,
+                    handler: commands::noop,
                 },
                 // The partition pair (the reference's BOPTest partition
                 // command library): the edge partition prepared by the
@@ -804,6 +891,11 @@ impl Registry {
                     name: "checkshape",
                     bind: None,
                     handler: checks::checkshape,
+                },
+                Command {
+                    name: "bopcheck",
+                    bind: None,
+                    handler: checks::bopcheck,
                 },
                 Command {
                     name: "QACheckBends",

@@ -1,13 +1,15 @@
 //! The DRAW BOPTest command face for the intersection line: the cumulative
-//! object/tool lists (`baddobjects`, `bclearobjects`, `bcleartools`), the
-//! edge-only partition pair (`bfillds`, `bbuild`), the wire rebuild, and the
-//! bare face-face section probe (`bopcurves`), in the reference output
+//! object/tool lists (`baddobjects`, `baddtools`, ...), the option state,
+//! the edge-only partition pair (`bfillds`, `bbuild`), the BOP consumers
+//! (`bbop`, `buildbop`, `bapibop`), the wire rebuild, and the bare
+//! face-face section probe (`bopcurves`), in the reference output
 //! contract. The lists are session state snapshotted at add time; `bopcurves`
 //! runs the surface-surface engine on the two faces' carriers and stores the
 //! section curves `c_1..`, printing the `Tolerance Reached=` and count lines
 //! the corpus regexps ride on.
 
 use crate::bodies::t;
+use crate::booleans::{MultiOp, boolean_many};
 use crate::session::{CarrierSurface, Session};
 use ocad_build::BodyBuilder;
 
@@ -21,6 +23,432 @@ pub fn baddobjects(session: &mut Session, args: &[String]) -> Result<String, Str
     let snapshot: Vec<Option<ocad_brep::Body>> =
         args.iter().map(|name| session.shape(name)).collect();
     session.bop_objects.extend(snapshot);
+    Ok(String::new())
+}
+
+fn push_named_shapes(
+    session: &mut Session,
+    names: &[String],
+    into_tools: bool,
+) -> Result<String, String> {
+    if names.is_empty() {
+        return Err(String::new());
+    }
+    let snapshot: Vec<Option<ocad_brep::Body>> =
+        names.iter().map(|name| session.shape(name)).collect();
+    if into_tools {
+        session.bop_tools.extend(snapshot);
+    } else {
+        session.bop_objects.extend(snapshot);
+    }
+    Ok(String::new())
+}
+
+/// `baddtools s1 [s2 ...]`: append every name to the tool list.
+pub fn baddtools(session: &mut Session, args: &[String]) -> Result<String, String> {
+    push_named_shapes(session, args, true)
+}
+
+/// `baddcompound c`: explode the compound's first-level solids into
+/// objects.
+pub fn baddcompound(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Err(String::new());
+    }
+    if let Some(children) = session.shape_children(&args[0]) {
+        session.bop_objects.extend(children.into_iter().map(Some));
+        return Ok(String::new());
+    }
+    let Some(body) = session.shape(&args[0]) else {
+        session.bop_objects.push(None);
+        return Ok(String::new());
+    };
+    let topo = body.topo();
+    if topo.len_faces() > 1 && topo.len_solids() == 0 && topo.len_shells() == 0 {
+        for k in 0..topo.len_faces() as u32 {
+            if let Ok(part) = crate::shapes::face_body(&body, ocad_topo::FaceId(k)) {
+                session.bop_objects.push(Some(part));
+            }
+        }
+    } else {
+        session.bop_objects.push(Some(body));
+    }
+    Ok(String::new())
+}
+
+/// `baddctools c`: explode a compound edge/face set into individual tools.
+pub fn baddctools(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Err(String::new());
+    }
+    if let Some(children) = session.shape_children(&args[0]) {
+        session.bop_tools.extend(children.into_iter().map(Some));
+        return Ok(String::new());
+    }
+    let Some(body) = session.shape(&args[0]) else {
+        session.bop_tools.push(None);
+        return Ok(String::new());
+    };
+    let topo = body.topo();
+    if topo.len_edges() > 1 && topo.len_faces() == 0 && topo.len_solids() == 0 {
+        for k in 0..topo.len_edges() as u32 {
+            if let Ok(part) = crate::shapes::edge_body(&body, ocad_topo::EdgeId(k)) {
+                session.bop_tools.push(Some(part));
+            }
+        }
+    } else if topo.len_faces() > 1 && topo.len_solids() == 0 {
+        for k in 0..topo.len_faces() as u32 {
+            if let Ok(part) = crate::shapes::face_body(&body, ocad_topo::FaceId(k)) {
+                session.bop_tools.push(Some(part));
+            }
+        }
+    } else {
+        session.bop_tools.push(Some(body));
+    }
+    Ok(String::new())
+}
+
+/// `bclear`: clear both lists and reset the BOP options.
+pub fn bclear(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if !args.is_empty() {
+        return Err(String::new());
+    }
+    session.bop_objects.clear();
+    session.bop_tools.clear();
+    session.bop_options.set_default();
+    session.bop_partition = None;
+    Ok(String::new())
+}
+
+fn atof(session: &mut Session, text: &str) -> f64 {
+    crate::session::real(session, text).unwrap_or(0.0)
+}
+
+fn atoi(session: &mut Session, text: &str) -> i32 {
+    atof(session, text) as i32
+}
+
+fn yes_no(flag: bool) -> &'static str {
+    if flag { "Yes" } else { "No" }
+}
+
+/// `boptions [-default]`: report the option block or reset defaults.
+pub fn boptions(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() > 1 {
+        return Err(String::new());
+    }
+    if args.len() == 1 {
+        if args[0] != "-default" {
+            return Err(String::new());
+        }
+        session.bop_options.set_default();
+        return Ok(String::new());
+    }
+    let o = session.bop_options.clone();
+    let glue = match o.glue {
+        0 => "Off",
+        2 => "Full",
+        _ => "Shift",
+    };
+    let mut report = String::new();
+    report.push_str(&format!(
+        " RunParallel: {} \t\t(use \"brunparallel\" command to change)\n",
+        yes_no(o.run_parallel)
+    ));
+    report.push_str(&format!(
+        " NonDestructive: {} \t\t(use \"bnondestructive\" command to change)\n",
+        yes_no(o.non_destructive)
+    ));
+    report.push_str(&format!(
+        " FuzzyValue: {} \t\t(use \"bfuzzyvalue\" command to change)\n",
+        crate::props::occt_double(o.fuzzy_value)
+    ));
+    report.push_str(&format!(
+        " GlueOption: {} \t\t(use \"bglue\" command to change)\n",
+        glue
+    ));
+    report.push_str(&format!(
+        " Draw Warning Shapes: {} \t(use \"bdrawwarnshapes\" command to change)\n",
+        yes_no(o.draw_warn_shapes)
+    ));
+    report.push_str(&format!(
+        " Check for invert solids: {} \t(use \"bcheckinverted\" command to change)\n",
+        yes_no(o.check_inverted)
+    ));
+    report.push_str(&format!(
+        " Use OBB: {} \t\t\t(use \"buseobb\" command to change)\n",
+        yes_no(o.use_obb)
+    ));
+    report.push_str(&format!(
+        " Unify Edges: {} \t\t(use \"bsimplify -e\" command to change)\n",
+        yes_no(o.unify_edges)
+    ));
+    report.push_str(&format!(
+        " Unify Faces: {} \t\t(use \"bsimplify -f\" command to change)\n",
+        yes_no(o.unify_faces)
+    ));
+    report.push_str(&format!(
+        " Angular: {} \t\t(use \"bsimplify -a\" command to change)\n",
+        crate::props::occt_double(o.ang_tol)
+    ));
+    Ok(report)
+}
+
+/// `bfuzzyvalue value`.
+pub fn bfuzzyvalue(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 1 {
+        return Err(String::new());
+    }
+    session.bop_options.fuzzy_value = atof(session, &args[0]);
+    Ok(String::new())
+}
+
+/// `brunparallel 0/1`.
+pub fn brunparallel(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 1 {
+        return Err(String::new());
+    }
+    session.bop_options.run_parallel = atoi(session, &args[0]) != 0;
+    Ok(String::new())
+}
+
+/// `bnondestructive 0/1`.
+pub fn bnondestructive(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 1 {
+        return Err(String::new());
+    }
+    session.bop_options.non_destructive = atoi(session, &args[0]) != 0;
+    Ok(String::new())
+}
+
+/// `bglue [0|1|2]`.
+pub fn bglue(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 1 {
+        return Err(String::new());
+    }
+    let glue = atoi(session, &args[0]);
+    if !(0..=2).contains(&glue) {
+        return Err("Wrong value.\n".to_string());
+    }
+    session.bop_options.glue = glue;
+    Ok(String::new())
+}
+
+/// `bdrawwarnshapes 0/1`.
+pub fn bdrawwarnshapes(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 1 {
+        return Err(String::new());
+    }
+    session.bop_options.draw_warn_shapes = atoi(session, &args[0]) != 0;
+    Ok(String::new())
+}
+
+/// `bcheckinverted 0/1`.
+pub fn bcheckinverted(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 1 {
+        return Err(String::new());
+    }
+    session.bop_options.check_inverted = atoi(session, &args[0]) != 0;
+    Ok(String::new())
+}
+
+/// `buseobb 0/1`.
+pub fn buseobb(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 1 {
+        return Err(String::new());
+    }
+    session.bop_options.use_obb = atoi(session, &args[0]) != 0;
+    Ok(String::new())
+}
+
+/// `bsimplify [-e 0/1] [-f 0/1] [-a tol]`: set the simplification flags.
+pub fn bsimplify(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.is_empty() || args.len() % 2 == 1 {
+        return Err(String::new());
+    }
+    let mut i = 0usize;
+    while i + 1 < args.len() {
+        match args[i].as_str() {
+            "-e" => session.bop_options.unify_edges = atoi(session, &args[i + 1]) != 0,
+            "-f" => session.bop_options.unify_faces = atoi(session, &args[i + 1]) != 0,
+            "-a" => {
+                session.bop_options.ang_tol =
+                    atof(session, &args[i + 1]) * (std::f64::consts::PI / 180.0)
+            }
+            _ => return Err("Wrong key option.\n".to_string()),
+        }
+        i += 2;
+    }
+    Ok(String::new())
+}
+
+fn operation_type(text: &str) -> Option<MultiOp> {
+    let lower = text.to_ascii_lowercase();
+    if let Ok(value) = lower.parse::<i64>() {
+        return match value {
+            0 => Some(MultiOp::Common),
+            1 => Some(MultiOp::Fuse),
+            2 => Some(MultiOp::Cut),
+            3 => Some(MultiOp::Cut21),
+            4 => Some(MultiOp::Section),
+            _ => None,
+        };
+    }
+    match lower.as_str() {
+        "common" => Some(MultiOp::Common),
+        "fuse" => Some(MultiOp::Fuse),
+        "cut" => Some(MultiOp::Cut),
+        "tuc" | "cut21" => Some(MultiOp::Cut21),
+        "section" => Some(MultiOp::Section),
+        _ => None,
+    }
+}
+
+fn snapshot_lists(session: &Session) -> (Vec<ocad_brep::Body>, Vec<ocad_brep::Body>) {
+    let objects = session
+        .bop_objects
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
+    let tools = session
+        .bop_tools
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
+    (objects, tools)
+}
+
+fn simplify_result(session: &Session, body: ocad_brep::Body) -> ocad_brep::Body {
+    if !(session.bop_options.unify_faces || session.bop_options.unify_edges) {
+        return body;
+    }
+    let options = ocad_healing::HealingOptions::new(t());
+    ocad_healing::unify_same_domain(&body, &options)
+        .map(|repair| repair.body)
+        .unwrap_or(body)
+}
+
+/// `bbop result op [-t]`: build a boolean over the snapshotted object/tool
+/// lists after `bfillds`.
+pub fn bbop(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 2 || args.len() > 3 {
+        return Err(String::new());
+    }
+    let name = args[0].clone();
+    let Some(op) = operation_type(&args[1]) else {
+        return Ok("Invalid operation type\n".to_string());
+    };
+    let (show_time, invalid_key) = timer_flag(&args[2..]);
+    let mut msg = String::new();
+    if invalid_key {
+        msg.push_str("Warning: invalid key\n");
+    }
+    if session.bop_partition.is_none() {
+        msg.push_str("Prepare PaveFiller first\n");
+        return Ok(msg);
+    }
+    let started = std::time::Instant::now();
+    let (objects, tools) = snapshot_lists(session);
+    let result = simplify_result(session, boolean_many(op, &objects, &tools)?);
+    session.set_shape(&name, result);
+    if show_time {
+        push_elapsed(&mut msg, started);
+    }
+    Ok(msg)
+}
+
+/// `bapibop result op`: the BRepAlgoAPI Boolean consumer over the object
+/// and tool lists.
+pub fn bapibop(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 2 {
+        return Err(String::new());
+    }
+    let name = args[0].clone();
+    let Some(op) = operation_type(&args[1]) else {
+        return Ok("Invalid operation type\n".to_string());
+    };
+    let (objects, tools) = snapshot_lists(session);
+    let result = simplify_result(session, boolean_many(op, &objects, &tools)?);
+    session.set_shape(&name, result);
+    Ok(String::new())
+}
+
+/// `buildbop result [-o shapes...] [-t shapes...] -op operation`: the
+/// classification-style BOP over the named argument shapes.
+pub fn buildbop(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 2 {
+        return Err(String::new());
+    }
+    if session.bop_partition.is_none() {
+        return Ok("Error: perform intersection of arguments first".to_string());
+    }
+    let name = args[0].clone();
+    let mut object_names: Vec<String> = Vec::new();
+    let mut tool_names: Vec<String> = Vec::new();
+    let mut op = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "-t" => {
+                let key = args[i].as_str();
+                let target = if key == "-o" {
+                    &mut object_names
+                } else {
+                    &mut tool_names
+                };
+                let mut j = i + 1;
+                while j < args.len() && !args[j].starts_with('-') {
+                    target.push(args[j].clone());
+                    j += 1;
+                }
+                if j == i + 1 {
+                    return Ok(format!("Error: shapes are expected after the key {key}"));
+                }
+                i = j;
+            }
+            "-op" => {
+                if i + 1 >= args.len() {
+                    return Ok("Error: operation type is expected after the key -op".to_string());
+                }
+                i += 1;
+                op = match args[i].to_ascii_lowercase().as_str() {
+                    "common" => Some(MultiOp::Common),
+                    "fuse" => Some(MultiOp::Fuse),
+                    "cut" => Some(MultiOp::Cut),
+                    "tuc" => Some(MultiOp::Cut21),
+                    _ => return Ok("Error: unknown operation type".to_string()),
+                };
+                i += 1;
+            }
+            other => return Ok(format!("Error: {other} invalid key")),
+        }
+    }
+    let Some(op) = op else {
+        return Ok("Error: operation has not been specified".to_string());
+    };
+    if object_names.is_empty() && tool_names.is_empty() {
+        return Ok("Error: no shapes are given".to_string());
+    }
+    let resolve =
+        |session: &mut Session, names: &[String]| -> Result<Vec<ocad_brep::Body>, String> {
+            let mut out = Vec::new();
+            for name in names {
+                let Some(body) = session.shape(name) else {
+                    return Err(format!("Error: {name} is a null shape"));
+                };
+                if body.topo().len_solids() == 0 {
+                    return Err(format!("Error: {name} is not a solid"));
+                }
+                out.push(body);
+            }
+            Ok(out)
+        };
+    let objects = resolve(session, &object_names)?;
+    let tools = resolve(session, &tool_names)?;
+    let result = simplify_result(session, boolean_many(op, &objects, &tools)?);
+    session.set_shape(&name, result);
     Ok(String::new())
 }
 
@@ -854,5 +1282,42 @@ mod tests {
         assert_eq!(body.topo().len_vertices(), 2);
         // The reference's missing-shape error.
         assert!(wire(&mut s, &["w".into(), "nope".into()]).is_err());
+    }
+
+    #[test]
+    fn bop_options_and_simplified_fuse() {
+        let mut s = Session::new();
+        crate::commands::box_cmd(
+            &mut s,
+            &["b1".into(), "10".into(), "10".into(), "15".into()],
+        )
+        .unwrap();
+        crate::commands::box_cmd(
+            &mut s,
+            &[
+                "b2".into(),
+                "3".into(),
+                "7".into(),
+                "0".into(),
+                "10".into(),
+                "10".into(),
+                "15".into(),
+            ],
+        )
+        .unwrap();
+        boptions(&mut s, &[]).unwrap();
+        bsimplify(&mut s, &["-f".into(), "1".into()]).unwrap();
+        assert!(s.bop_options.unify_faces);
+        baddobjects(&mut s, &["b1".into()]).unwrap();
+        baddtools(&mut s, &["b2".into()]).unwrap();
+        bfillds(&mut s, &[]).unwrap();
+        bapibop(&mut s, &["r".into(), "1".into()]).unwrap();
+        let body = s.shape("r").unwrap();
+        assert_eq!(body.topo().len_faces(), 10);
+        assert_eq!(body.topo().len_edges(), 24);
+        bclear(&mut s, &[]).unwrap();
+        assert!(s.bop_objects.is_empty());
+        assert!(s.bop_tools.is_empty());
+        assert!(!s.bop_options.unify_faces);
     }
 }

@@ -196,6 +196,44 @@ pub fn trim_zeros(text: &str) -> String {
     text.to_string()
 }
 
+/// BOP option state shared by the BOPTest option commands.
+#[derive(Clone, Debug)]
+pub struct BopOptions {
+    pub run_parallel: bool,
+    pub non_destructive: bool,
+    pub fuzzy_value: f64,
+    pub glue: i32,
+    pub check_inverted: bool,
+    pub use_obb: bool,
+    pub draw_warn_shapes: bool,
+    pub unify_edges: bool,
+    pub unify_faces: bool,
+    pub ang_tol: f64,
+}
+
+impl Default for BopOptions {
+    fn default() -> Self {
+        Self {
+            run_parallel: false,
+            non_destructive: false,
+            fuzzy_value: ocad_kernel::precision::LINEAR,
+            glue: 0,
+            check_inverted: true,
+            use_obb: false,
+            draw_warn_shapes: false,
+            unify_edges: false,
+            unify_faces: false,
+            ang_tol: ocad_kernel::precision::ANGULAR,
+        }
+    }
+}
+
+impl BopOptions {
+    pub fn set_default(&mut self) {
+        *self = Self::default();
+    }
+}
+
 pub struct Session {
     pub vars: HashMap<String, Var>,
     /// The reference's protected flag — the names `protect` marks.
@@ -222,7 +260,9 @@ pub struct Session {
     /// variable name keeps the earlier shape); a missing name appends a
     /// null entry.
     pub bop_objects: Vec<Option<Body>>,
-    pub bop_tools: Vec<String>,
+    pub bop_tools: Vec<Option<Body>>,
+    /// BOP option state (`boptions` and the option setters).
+    pub bop_options: BopOptions,
     /// The object snapshot `bfillds` prepared for the partition builders.
     pub bop_partition: Option<Vec<Body>>,
     /// The direct children of a restored compound shape, in file order:
@@ -259,6 +299,7 @@ impl Session {
             bop_pair: None,
             bop_objects: Vec::new(),
             bop_tools: Vec::new(),
+            bop_options: BopOptions::default(),
             bop_partition: None,
             shape_children: HashMap::new(),
         }

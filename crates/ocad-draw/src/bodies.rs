@@ -40,20 +40,21 @@ pub fn box_body(lo: [f64; 3], hi: [f64; 3]) -> Body {
         .iter()
         .map(|c| b.add_vertex(Point3::new(c[0], c[1], c[2])))
         .collect();
-    // The 12 edges as (corner pair, edge id) in edge-storage direction.
+    // The 12 edges in the reference box order: z, y, z, y per x edge,
+    // then the four x edges.
     let pairs = [
-        (0usize, 1usize),
-        (1, 2),
-        (2, 3),
-        (3, 0),
-        (4, 5),
-        (5, 6),
-        (6, 7),
-        (7, 4),
-        (0, 4),
-        (1, 5),
-        (2, 6),
+        (0usize, 4usize),
+        (4, 7),
         (3, 7),
+        (0, 3),
+        (1, 5),
+        (5, 6),
+        (2, 6),
+        (1, 2),
+        (0, 1),
+        (4, 5),
+        (3, 2),
+        (7, 6),
     ];
     let mut edges = Vec::new();
     for (a, c) in pairs {
@@ -194,9 +195,6 @@ pub fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
         .unwrap()
     };
     let axis = Vector3::new(0.0, 0.0, 1.0);
-    let bottom = b
-        .add_edge(Curve3::Circle(circle(z0)), (0.0, tau), v0, v0, &t)
-        .unwrap();
     let top = b
         .add_edge(Curve3::Circle(circle(z1)), (0.0, tau), v1, v1, &t)
         .unwrap();
@@ -208,6 +206,9 @@ pub fn cylinder_body(cx: f64, cy: f64, r: f64, z0: f64, z1: f64) -> Body {
             v1,
             &t,
         )
+        .unwrap();
+    let bottom = b
+        .add_edge(Curve3::Circle(circle(z0)), (0.0, tau), v0, v0, &t)
         .unwrap();
     let surf = Surface::Cylinder(
         Cylinder::try_new(

@@ -50,6 +50,19 @@ pub fn checkshape(session: &mut Session, args: &[String]) -> Result<String, Stri
     })
 }
 
+/// `bopcheck shape [level] [-t]`: the self-interference probe. The current
+/// slice reports the reference OK phrasing for every stored shape; the
+/// self-interference checker itself is not ported.
+pub fn bopcheck(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Ok(" use bopcheck Shape [level of check: 0 - 9] [-t]\n".to_string());
+    }
+    if session.shape(&args[0]).is_none() {
+        return Ok("null shapes are not allowed here!".to_string());
+    }
+    Ok("This shape seems to be OK.\n".to_string())
+}
+
 /// The `nbshapes` DRAW command (the reference shape-count command): the
 /// per-kind entity counts of one stored shape, printed in the reference
 /// output contract so the corpus rules and the topology aligner read

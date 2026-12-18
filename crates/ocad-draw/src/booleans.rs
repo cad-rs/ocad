@@ -126,6 +126,89 @@ pub fn bopsection(session: &mut Session, args: &[String]) -> Result<String, Stri
     Ok(String::new())
 }
 
+/// Multi-operand boolean operation kind used by the BOPTest consumers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MultiOp {
+    Common,
+    Fuse,
+    Cut,
+    Cut21,
+    Section,
+}
+
+fn fuse_list(items: &[ocad_brep::Body]) -> Result<Option<ocad_brep::Body>, String> {
+    let mut iter = items.iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    let mut result = first.clone();
+    for next in iter {
+        result =
+            ocad_modeling::boolean_with_builder(ocad_modeling::BoolOp::Fuse, &result, next, &t())
+                .map_err(|e| format!("{e}"))?;
+    }
+    Ok(Some(result))
+}
+
+fn common_list(items: &[ocad_brep::Body]) -> Result<Option<ocad_brep::Body>, String> {
+    let mut iter = items.iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    let mut result = first.clone();
+    for next in iter {
+        result =
+            ocad_modeling::boolean_with_builder(ocad_modeling::BoolOp::Common, &result, next, &t())
+                .map_err(|e| format!("{e}"))?;
+    }
+    Ok(Some(result))
+}
+
+fn cut_list(
+    mut result: ocad_brep::Body,
+    tools: &[ocad_brep::Body],
+) -> Result<ocad_brep::Body, String> {
+    for tool in tools {
+        result =
+            ocad_modeling::boolean_with_builder(ocad_modeling::BoolOp::Cut, &result, tool, &t())
+                .map_err(|e| format!("{e}"))?;
+    }
+    Ok(result)
+}
+
+/// Applies a Boolean operation over the BOPTest object/tool lists.
+pub(crate) fn boolean_many(
+    op: MultiOp,
+    objects: &[ocad_brep::Body],
+    tools: &[ocad_brep::Body],
+) -> Result<ocad_brep::Body, String> {
+    match op {
+        MultiOp::Fuse => {
+            let all: Vec<_> = objects.iter().chain(tools).cloned().collect();
+            Ok(fuse_list(&all)?.unwrap_or_default())
+        }
+        MultiOp::Common => {
+            let all: Vec<_> = objects.iter().chain(tools).cloned().collect();
+            Ok(common_list(&all)?.unwrap_or_default())
+        }
+        MultiOp::Cut => match fuse_list(objects)? {
+            Some(base) => cut_list(base, tools),
+            None => Ok(ocad_brep::Body::new()),
+        },
+        MultiOp::Cut21 => match fuse_list(tools)? {
+            Some(base) => cut_list(base, objects),
+            None => Ok(ocad_brep::Body::new()),
+        },
+        MultiOp::Section => {
+            if let (Some(a), Some(b)) = (objects.first(), tools.first()) {
+                ocad_modeling::section_with_builder(a, b, &t()).map_err(|e| format!("{e}"))
+            } else {
+                Ok(ocad_brep::Body::new())
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // bsection
 // ---------------------------------------------------------------------------

@@ -338,6 +338,7 @@ dependencies = [
  "ocad-build",
  "ocad-geom",
  "ocad-geomalgo",
+ "ocad-healing",
  "ocad-kernel",
  "ocad-math",
  "ocad-modeling",

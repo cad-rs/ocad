@@ -18,7 +18,7 @@ use crate::session::{CarrierSurface, Session};
 /// One body holding only `face` of `body` (with its full arena: the
 /// loop edge ids stay valid). No shell/solid wrap — the drawable is the
 /// face itself.
-fn face_body(body: &Body, face: FaceId) -> Result<Body, String> {
+pub(crate) fn face_body(body: &Body, face: FaceId) -> Result<Body, String> {
     let topo = body.topo();
     let mut b = ocad_build::BodyBuilder::new();
     for k in 0..topo.len_vertices() {
@@ -49,7 +49,7 @@ fn face_body(body: &Body, face: FaceId) -> Result<Body, String> {
 
 /// One body holding only `edge` of `body` (with its endpoint vertices
 /// first, so the ids remap).
-fn edge_body(body: &Body, edge: EdgeId) -> Result<Body, String> {
+pub(crate) fn edge_body(body: &Body, edge: EdgeId) -> Result<Body, String> {
     let topo = body.topo();
     let Some(start) = topo.edge_start(edge) else {
         return Err("edge without a start vertex".to_string());
@@ -80,7 +80,7 @@ fn edge_body(body: &Body, edge: EdgeId) -> Result<Body, String> {
 }
 
 /// One body holding only `vertex` of `body`.
-fn vertex_body(body: &Body, vertex: VertexId) -> Result<Body, String> {
+pub(crate) fn vertex_body(body: &Body, vertex: VertexId) -> Result<Body, String> {
     let mut b = ocad_build::BodyBuilder::new();
     b.add_vertex(body.point(vertex).map_err(|e| e.to_string())?);
     Ok(b.build())
@@ -88,7 +88,7 @@ fn vertex_body(body: &Body, vertex: VertexId) -> Result<Body, String> {
 
 /// One body holding only `shell` of `body` (faces carried with their
 /// shell-level sense).
-fn shell_body(body: &Body, shell: ocad_topo::ShellId) -> Result<Body, String> {
+pub(crate) fn shell_body(body: &Body, shell: ocad_topo::ShellId) -> Result<Body, String> {
     let topo = body.topo();
     let mut b = ocad_build::BodyBuilder::new();
     for k in 0..topo.len_vertices() {

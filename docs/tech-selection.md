@@ -8155,3 +8155,72 @@ pending; 冒烟最终体计数一致); `cargo test -p ocad-modeling --lib`:
 `cargo test -p ocad-modeling --test builder_staged` 3 passed (77/77 全阶段);
 `cargo xtask ci` 绿; DRAW 网格: `bcommon_simple` 80/0/3,
 `bfuse_simple` 75/1/26, `bcut_simple` 68/0/42, `bopsection` 25/10/13.
+
+## 87. BOPTest 命令面续片: 对象/工具列表、选项状态、BOP 消费者与图元边序 (2026-12-18)
+
+### 87.1 参考 (规则 6, 只读)
+
+- DRAW 命令面 (rcad-draw 同源实现, rocct `libs/rocct-draw/src/{boptest,bop_consumer,cells,history,volume,fillet_commands}.rs`):
+  `baddtools`/`baddctools`/`baddcompound`/`bclear` 的对象/工具快照与清空语义,
+  `boptions` 十行选项报告与 `bfuzzyvalue`/`brunparallel`/`bnondestructive`/`bglue`/
+  `bdrawwarnshapes`/`bcheckinverted`/`buseobb`/`bsimplify` 参数解析,
+  `bbop`/`buildbop`/`bapibop` 的列表消费与 `-o/-t/-op` 解析, `bopcheck` 输出文本.
+- OCCT `BRepTest_BasicCommands`/`DBRep` 的 `invert` (本仓按 rcad-draw 注册为无操作占位),
+  `BRepTest_Objects` 的对象/工具列表生命周期; 图元边序 `BOPAlgo_ArgumentAnalyzer`
+  之外的基础构造序.
+- 简化: 参考 `BRepAlgoAPI_BuilderAlgo::SimplifyResult` 的 unify edges/faces 开关由
+  `bsimplify` 设置; 本仓映射到既有 `ocad-healing::unify_same_domain` (同域面合并
+  与边删减), 在不改布尔核心的前提下对 `bbop`/`buildbop`/`bapibop` 结果应用.
+- 盒/圆柱原始体边序: 从 OCCT `box` / `pcylinder` 导出 BRep 对照（`temp/draw-b-simple/scripts/ref_box.tcl`、
+  `ref_cyl.tcl`）: 盒边为 `z, y, z, y` 四组柱边再四条 x 边; 圆柱边为顶圆、母线、
+  底圆. 本仓 `box_body` 原为底环/顶环/竖边, `cylinder_body` 原为底/顶/母线,
+  导致 `explode ... e` 后 `plate_10`/`plate_1` 选中不同边, 修正构造顺序后与参考对齐.
+
+### 87.2 落地
+
+1. `crates/ocad-draw/src/session.rs`: 增 `BopOptions` (默认值对齐参考: fuzzy =
+   `ocad_kernel::precision::LINEAR`, angular = `ANGULAR`, check_inverted = true)
+   与 `bop_options`; `bop_tools` 由名字列表改为 `Vec<Option<Body>>` 快照, 与
+   `bop_objects` 同形.
+2. `crates/ocad-draw/src/boptest.rs`:
+   - `baddtools`/`baddctools`/`baddcompound`: 追加工具/对象快照; 边/面复合体
+     按 `edge_body`/`face_body` 拆成独立工具或对象; 还原 compound 的
+     `shape_children` 直接展开.
+   - `bclear`: 清空列表、重置选项与 `bop_partition`.
+   - `boptions` 及全部选项 setter (`bfuzzyvalue` 等), `bsimplify` 选项解析.
+   - `bbop`/`bapibop`/`buildbop`: 按操作码/名称解析 common/fuse/cut/tuc/section,
+     合并对象与工具列表并调用 `ocad_modeling::boolean_with_builder` (多操作数
+     以二元折叠; 显式记录与参考一次性 DS 分类的差异); `-t` 计时与非法键输出.
+   - `simplify_result`: 当 `bsimplify` 打开 unify_edges/unify_faces 时对结果运行
+     `ocad_healing::unify_same_domain` (选项默认 `HealingOptions::new(t())`).
+3. `crates/ocad-draw/src/booleans.rs`: 新 `MultiOp` 与 `boolean_many`
+   (对象/工具列表折叠: Fuse 合并全部, Common 求全部交, Cut 先融合对象再逐个切
+   工具, Cut21 反向, Section 走 `section_with_builder`).
+4. `crates/ocad-draw/src/checks.rs` + `registry.rs`: `bopcheck` 输出参考
+   `This shape seems to be OK.` (自干扰检查器尚未移植); 注册全部新命令.
+5. `crates/ocad-draw/src/bodies.rs`: `box_body` 边序改参考顺序; `cylinder_body`
+   边序改为顶圆/母线/底圆; `crates/ocad-draw/Cargo.toml` 增 `ocad-healing` 依赖.
+6. 单测: boptest +1 (`bop_options_and_simplified_fuse`: 选项、工具列表、
+   `bapibop` fuse + unify_faces 得到 10 面/24 边, `bclear` 重置).
+
+### 87.3 分歧/挂账
+
+- `simplify`: **2 pass / 1 failed / 2 skipped** (A1 fuse simplify、A4 百次切箱
+  逐轮计数与终值通过; A3 圆柱百次切结果碎裂, A2 缺 `sewing` 命令数据跳过,
+  A5 数据缺失跳过); A3 的残余是连续圆柱布尔分段/顺序全局化与本仓二元 builder 的
+  能力差距.
+- `opensolid`: 命令面补齐后 0 pass / 9 failed (原 0/8 skip); A1/A2/A3/A9 的
+  开壳实体 `add` 与空壳 Booleans 仍按扁平体走 legacy 路径导致边数/回路错误;
+  A4/A5/A6/A7/A8 的 `buildbop` 需完整 GF 单元分类 (当前二元折叠语义与参考
+  "objects/tools 分类建体"不同, 出现少面/空结果). 该命令面保留为后续实现完整
+  多体 BuildBop 的接线层.
+- `cells_test` 仍缺 `bcbuild` 66 (及 `bcadd`/`bcremove` 等), `splitter` 缺
+  `bsplit`/`bapisplit` 8, `history` 缺 `savehistory`/`setfillhistory`/`bcbuild`
+  等, `periodicity`/`mkconnected` 缺周期性重建命令, `removefeatures`/
+  `volumemaker`/`bcutblend` 缺对应建模算法; 这些命令族下一片再补.
+- `bopcheck` 只返回 OK 文本, 未移植自干扰检查; `invert` 按 rcad-draw 注册为
+  空操作 (opensolid A5 的负体积语义尚未对齐).
+
+**验证**: `cargo xtask ci` 绿; `bcommon_simple` 80/0/3、`bfuse_simple`
+76/0/26、`bcut_simple` 68/0/42 不变; `simplify` 2/1/2; `bopsection` 25/10/13
+不变; staged 77+77 通过.
