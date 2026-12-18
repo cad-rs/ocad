@@ -1853,7 +1853,7 @@ fn knot_mults(knots: &[f64]) -> (Vec<f64>, Vec<usize>) {
     (distinct, mults)
 }
 
-fn real(value: f64) -> Result<String, WriteError> {
+pub(crate) fn real(value: f64) -> Result<String, WriteError> {
     if !value.is_finite() {
         return Err(WriteError::NonFinite("number"));
     }
@@ -1875,7 +1875,7 @@ fn real(value: f64) -> Result<String, WriteError> {
     })
 }
 
-fn escape_text(value: &str) -> String {
+pub(crate) fn escape_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut encoded = Vec::new();
     let flush = |out: &mut String, encoded: &mut Vec<u16>| {

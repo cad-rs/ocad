@@ -385,6 +385,7 @@ const READ: &[&str] = &[
     "point_on_planar_curve_pair_with_range",
     "point_on_surface_pair",
     "point_on_surface_pair_with_range",
+    "surface_pair",
     "surface_pair_with_range",
     "rolling_curve_pair",
     "rolling_surface_pair",
@@ -1138,6 +1139,7 @@ fn family_of(keyword: &str) -> &'static str {
         "point_on_planar_curve_pair_with_range",
         "point_on_surface_pair",
         "point_on_surface_pair_with_range",
+        "surface_pair",
         "surface_pair_with_range",
         "rolling_curve_pair",
         "rolling_surface_pair",
@@ -1479,6 +1481,7 @@ representation_item&rational_b_spline_curve&representation_item",
         assert_eq!(classify("kinematic_pair"), (Status::Gap, "kinematics"));
         assert_eq!(classify("kinematic_link"), (Status::Read, "kinematics"));
         assert_eq!(classify("oriented_joint"), (Status::Read, "kinematics"));
+        assert_eq!(classify("surface_pair"), (Status::Read, "kinematics"));
         assert_eq!(classify("revolute_pair"), (Status::Read, "kinematics"));
         assert_eq!(
             classify("kinematic_pair_value"),

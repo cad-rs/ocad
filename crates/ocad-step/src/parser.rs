@@ -5,7 +5,8 @@
 //! are never stored globally, so memory stays bounded on large files (F-03,
 //! L-04). Complex instances arrive as one entity whose keyword is the group
 //! keywords joined with `&`, and whose parameters are the concatenation of
-//! the groups' parameter lists.
+//! the groups' parameter lists; the sink also receives the per-group
+//! parameter slices through [`EntitySink::complex_entity`].
 
 use crate::error::StepError;
 use crate::lexer::{Lexer, Token};
@@ -47,11 +48,25 @@ pub struct Entity {
     pub params: Vec<Param>,
 }
 
+/// Per-group parameter lists of one complex instance.
+pub type ComplexGroups = Vec<(String, Vec<Param>)>;
+
 /// Receives parse results as they stream past.
 pub trait EntitySink {
     /// Called once per DATA-section entity instance.
     fn entity(&mut self, entity: Entity) -> Result<(), StepError> {
         let _ = entity;
+        Ok(())
+    }
+
+    /// Called before [`Self::entity`] for a complex instance, with each
+    /// group keyword (lowercased) and its own parameter list.
+    fn complex_entity(
+        &mut self,
+        id: u64,
+        groups: &[(String, Vec<Param>)],
+    ) -> Result<(), StepError> {
+        let _ = (id, groups);
         Ok(())
     }
 
@@ -187,8 +202,11 @@ impl Driver {
                     }
                     let id = self.take_entity_id()?;
                     self.take_assign()?;
-                    let entity = self.take_entity(id)?;
+                    let (entity, groups) = self.take_entity(id)?;
                     self.take_statement_end()?;
+                    if let Some(groups) = &groups {
+                        sink.complex_entity(id, groups)?;
+                    }
                     sink.entity(entity)?;
                 }
                 Section::AfterData => {
@@ -217,13 +235,15 @@ impl Driver {
     }
 
     /// Parses `#id = KEYWORD(params);` or the complex-instance form
-    /// `#id = (A(params) B(params) ...);`.
-    fn take_entity(&mut self, id: u64) -> Result<Entity, StepError> {
+    /// `#id = (A(params) B(params) ...);`. Complex instances also return
+    /// their per-group parameter lists.
+    fn take_entity(&mut self, id: u64) -> Result<(Entity, Option<ComplexGroups>), StepError> {
         match self.pending.front() {
             Some(Token::ListOpen) => {
                 self.pending.pop_front();
                 let mut keyword = String::new();
                 let mut params = Vec::new();
+                let mut groups = Vec::new();
                 loop {
                     let group = match self.take_keyword_opt()? {
                         Some(k) => k,
@@ -239,6 +259,7 @@ impl Driver {
                         keyword.push('&');
                     }
                     keyword.push_str(&group);
+                    groups.push((group, group_params.clone()));
                     params.extend(group_params);
                     match self.pending.front() {
                         Some(Token::ListClose) => {
@@ -249,21 +270,27 @@ impl Driver {
                         None => return Err(StepError::UnexpectedEnd(self.lexer.offset())),
                     }
                 }
-                Ok(Entity {
-                    id,
-                    keyword,
-                    params,
-                })
+                Ok((
+                    Entity {
+                        id,
+                        keyword,
+                        params,
+                    },
+                    Some(groups),
+                ))
             }
             Some(Token::Keyword(k)) => {
                 let keyword = k.clone();
                 self.pending.pop_front();
                 let params = self.take_params()?;
-                Ok(Entity {
-                    id,
-                    keyword,
-                    params,
-                })
+                Ok((
+                    Entity {
+                        id,
+                        keyword,
+                        params,
+                    },
+                    None,
+                ))
             }
             _ => Err(StepError::UnexpectedToken(
                 self.lexer.offset(),

@@ -875,6 +875,8 @@ pub struct MappedFile {
     pub edge_based_wireframe_models: Vec<EdgeBasedWireframeModelRecord>,
     /// Wireframe representation records.
     pub wireframe_representations: Vec<WireframeRepresentationRecord>,
+    /// Per-group parameters of complex instances, keyed by entity id.
+    pub(crate) complex_groups: BTreeMap<u64, Vec<(String, Vec<Param>)>>,
     /// Length and plane-angle factors the geometry values were converted
     /// with (target units: millimetres and radians).
     pub units: FileUnits,
@@ -2907,6 +2909,15 @@ impl EntitySink for GeometryMapper {
         // in `finalize`, so forward references are free during streaming.
         *self.file.counts.entry(entity.keyword.clone()).or_insert(0) += 1;
         self.instances.insert(entity.id, entity);
+        Ok(())
+    }
+
+    fn complex_entity(
+        &mut self,
+        id: u64,
+        groups: &[(String, Vec<Param>)],
+    ) -> Result<(), StepError> {
+        self.file.complex_groups.insert(id, groups.to_vec());
         Ok(())
     }
 }

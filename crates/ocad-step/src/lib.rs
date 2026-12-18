@@ -19,6 +19,7 @@ pub mod fea;
 pub mod feature;
 pub mod geom;
 pub mod kinematics;
+pub mod kinematics_write;
 pub mod lexer;
 pub mod mapping;
 pub mod metadata;
@@ -76,13 +77,16 @@ pub use geom::{
     VertexPointRecord, WireframeRepresentationKind, WireframeRepresentationRecord,
 };
 pub use kinematics::{
-    ContextDependentKinematicLinkRecord, KinematicJointRecord, KinematicLinkAssociationRecord,
-    KinematicLinkRecord, KinematicLinkRepresentationRecord, KinematicPairRecord,
-    KinematicPairValueRecord, KinematicPropertyMechanismRecord, KinematicPropertyRecord,
-    KinematicPropertyRepresentationRecord, KinematicTopologyKind, KinematicTopologyStructureRecord,
+    ContextDependentKinematicLinkRecord, KinematicActuation, KinematicAnalysis, KinematicComponent,
+    KinematicJointRecord, KinematicLinkAssociationRecord, KinematicLinkRecord,
+    KinematicLinkRepresentationRecord, KinematicMobility, KinematicOrientation,
+    KinematicPairRecord, KinematicPairValueRecord, KinematicPropertyMechanismRecord,
+    KinematicPropertyRecord, KinematicPropertyRepresentationRecord, KinematicRangeLimit,
+    KinematicTopologyKind, KinematicTopologyStructureRecord, KinematicsIssue, KinematicsIssueKind,
     KinematicsModel, MechanismRepresentationRecord, MechanismStateRepresentationRecord,
-    PairRepresentationRelationshipRecord, RotationAboutDirectionRecord,
+    OrientedJointRecord, PairRepresentationRelationshipRecord, RotationAboutDirectionRecord,
 };
+pub use kinematics_write::{write_kinematics_step, write_kinematics_step_with_external};
 pub use lexer::{Lexer, Token};
 pub use mapping::{
     MappedItemRecord, MappingModel, MappingTransform, MappingTransform2D, RepresentationMapRecord,
