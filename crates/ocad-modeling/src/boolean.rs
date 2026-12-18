@@ -1854,20 +1854,27 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
         dedup_params(params, t);
     }
 
-    // Stage 2: global vertex pool + piece tables.
+    // Stage 2: global vertex pool + piece tables. The pool welds at the
+    // BREP tolerance scale: original shared vertices re-evaluated from
+    // adjacent edge curves can differ by a few ulps above the strict
+    // linear tolerance while staying inside each edge's own tolerance.
     let mut split = Split::default();
+    let pool_t = Tolerances {
+        linear: t.linear.max(1.0e-7),
+        angular: t.angular,
+    };
     for side in [Side::A, Side::B] {
         let own = side.body(a, b);
         for vertex in vertices_of(own) {
             let p = vertex_point(own, vertex)?;
-            split.vertex(p, t);
+            split.vertex(p, &pool_t);
         }
     }
     split.section_curves = section_curves;
     split.section_reached = section_reached;
     for mut piece in pieces {
-        let end0 = split.vertex(piece.ends.0, t);
-        let end1 = split.vertex(piece.ends.1, t);
+        let end0 = split.vertex(piece.ends.0, &pool_t);
+        let end1 = split.vertex(piece.ends.1, &pool_t);
         piece.ends_v = (end0, end1);
         split.sections.push(piece);
     }
@@ -1915,8 +1922,8 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                     .curve
                     .point(pair[1])
                     .map_err(|_| BoolError::Missing)?;
-                let end0 = split.vertex(p0, t);
-                let end1 = split.vertex(p1, t);
+                let end0 = split.vertex(p0, &pool_t);
+                let end1 = split.vertex(p1, &pool_t);
                 split.edges.push(EdgePiece {
                     curve: geometry.curve.clone(),
                     edge,
@@ -6158,6 +6165,36 @@ fn op_keeps(op: BoolOp, side: Side, other_point: PointClass) -> bool {
     }
 }
 
+/// Whether another body carries a face on the same geometric surface.
+fn body_has_same_surface(body: &Body, surface: &Surface, t: &Tolerances) -> bool {
+    let tol = t.linear.max(1.0e-7);
+    faces_of(body).into_iter().any(|face| {
+        let Ok(g) = body.face(face) else {
+            return false;
+        };
+        match (&g.surface, surface) {
+            (Surface::Plane(a), Surface::Plane(b)) => {
+                let na = a.normal();
+                let nb = b.normal();
+                na.cross(&nb).norm() <= tol && (b.origin() - a.origin()).dot(&na).abs() <= tol
+            }
+            (Surface::Sphere(a), Surface::Sphere(b)) => {
+                (a.center() - b.center()).norm() <= tol && (a.radius() - b.radius()).abs() <= tol
+            }
+            (Surface::Cylinder(a), Surface::Cylinder(b)) => {
+                let ax = a.axis();
+                let bx = b.axis();
+                if ax.cross(&bx).norm() > tol {
+                    return false;
+                }
+                let d = b.origin() - a.origin();
+                (d - ax * d.dot(&ax)).norm() <= tol && (a.radius() - b.radius()).abs() <= tol
+            }
+            _ => false,
+        }
+    })
+}
+
 /// Keeps or drops one region group by probing the material side at the
 /// outer cycle's first piece midpoint: both sides are classified against
 /// the region's own operand (a real boundary has material on exactly one
@@ -6182,7 +6219,7 @@ fn region_kept(
     // Deep enough to clear the classifier's boundary-tolerance regime
     // (1e-9: probes at 1e-8 sit in its rim-retry degeneracies), shallow
     // enough to stay well inside the region.
-    let eps = 1e-5;
+    let eps = 1.0e-4;
     let hug = 1e-6;
     let solid = SolidId(0);
     let state = |body: &Body, p: Point3<f64>| -> Result<PointClass, BoolError> {
@@ -6370,6 +6407,33 @@ fn region_kept(
             _ => Err(BoolError::UnsupportedGeometry("non-analytic face".into())),
         }
     };
+    if matches!(geometry.surface, Surface::Sphere(_))
+        && body_has_same_surface(other, &geometry.surface, t)
+        && let Some((u, v)) =
+            sphere_loop_interior_uv(own, face, outer, pieces, &geometry.surface, t)
+        && let Ok(sample) = ocad_topoalgo::uv_to_surface_point(&geometry.surface, u, v)
+        && let Ok(offset) = offset_for(&sample)
+    {
+        let other_in = state(other, sample - eps * offset)?;
+        let other_out = state(other, sample + eps * offset)?;
+        let own_in = state(own, sample - eps * offset)?;
+        let (material_other, void_other) = if own_in == PointClass::Inside {
+            (other_in, other_out)
+        } else {
+            (other_out, other_in)
+        };
+        if material_other == PointClass::Inside && void_other == PointClass::Outside {
+            let keep = match op {
+                BoolOp::Cut => false,
+                BoolOp::Fuse | BoolOp::Common => side == Side::A,
+            };
+            crate::trace!(
+                "kept",
+                "same-surface overlap {side:?} {face:?}: keep the A copy, drop the B copy"
+            );
+            return Ok(keep);
+        }
+    }
     let mut kept_decision: Option<bool> = None;
     for &(piece, forward) in &outer.uses {
         let uv_piece = &pieces[piece];
@@ -6380,7 +6444,7 @@ fn region_kept(
         };
         let d = (b.0 - a.0, b.1 - a.1);
         let n = (d.0 * d.0 + d.1 * d.1).sqrt();
-        if n <= t.linear {
+        if n <= (4.0 * eps).max(t.linear) {
             continue;
         }
         // The witness sits ON the piece: the mid-parameter curve point. The
@@ -6440,7 +6504,11 @@ fn region_kept(
         // survives, the first operand's, deterministically. Cut removes
         // the band whole (the A copy is the removed material, the B copy
         // is not a hole wall — its void side points outside the solid).
-        if material_other == PointClass::Inside && void_other == PointClass::Outside {
+        if material_other == PointClass::Inside
+            && void_other == PointClass::Outside
+            && !matches!(geometry.surface, Surface::Sphere(_))
+            && body_has_same_surface(other, &geometry.surface, t)
+        {
             crate::trace!(
                 "kept",
                 "same-surface overlap {side:?} {face:?}: keep the A copy, drop the B copy"
@@ -6575,6 +6643,21 @@ fn region_kept(
 // Stage 4: rebuild
 // ---------------------------------------------------------------------------
 
+/// Whether two canonical weld curves describe the same line segment or
+/// circular arc (periodic parameter offsets and rounding leave canonical
+/// origins a few ulps apart, so equality is geometric).
+fn weld_curves_match(a: &SectionCurve, b: &SectionCurve, tol: f64) -> bool {
+    match (a, b) {
+        (SectionCurve::Line(_), SectionCurve::Line(_)) => true,
+        (SectionCurve::Circle(ca), SectionCurve::Circle(cb)) => {
+            (ca.center() - cb.center()).norm() <= tol
+                && (ca.radius() - cb.radius()).abs() <= tol
+                && ca.normal().cross(&cb.normal()).norm() <= tol
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rebuild(
     op: BoolOp,
@@ -6689,8 +6772,13 @@ fn rebuild(
                         let merged = weld_key.as_ref().and_then(|key| {
                             weld_edges.iter().find_map(
                                 |(stored_curve, stored_ends, stored_mid, id)| {
+                                    const WELD_TOL: f64 = 1.0e-7;
                                     let same_segment =
-                                        stored_curve == &key.0 && stored_mid == &key.2;
+                                        weld_curves_match(stored_curve, &key.0, WELD_TOL)
+                                            && match (stored_mid, &key.2) {
+                                                (Some(a), Some(b)) => (*a - *b).norm() <= WELD_TOL,
+                                                _ => false,
+                                            };
                                     // Direction compares the vertex-id
                                     // pairs: the stored entry carries the
                                     // first piece's raw order, and a piece
@@ -6713,15 +6801,13 @@ fn rebuild(
                                 // 1e-5 level) — the built edge carries that
                                 // honest tolerance, as the reference's
                                 // built edges do.
-                                let piece_t = if piece < split.sections.len() {
-                                    let mut pt = *t;
-                                    pt.linear = t
+                                let mut piece_t = *t;
+                                piece_t.linear = t.linear.max(1.0e-7);
+                                if piece < split.sections.len() {
+                                    piece_t.linear = piece_t
                                         .linear
                                         .max(split.section_reached[split.sections[piece].section]);
-                                    pt
-                                } else {
-                                    *t
-                                };
+                                }
                                 let id = builder
                                     .add_edge(
                                         curve.clone(),
