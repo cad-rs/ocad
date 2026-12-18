@@ -12,12 +12,10 @@ ocad-build = { path = "../ocad-build" }
 ocad-brep = { path = "../ocad-brep" }
 ocad-geom = { path = "../ocad-geom" }
 ocad-math = { path = "../ocad-math" }
+ocad-tess = { path = "../ocad-tess" }
 ocad-topo = { path = "../ocad-topo" }
 ocad-topoalgo = { path = "../ocad-topoalgo" }
 thiserror.workspace = true
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-ocad-tess = { path = "../ocad-tess" }

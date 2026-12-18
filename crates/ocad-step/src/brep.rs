@@ -2216,7 +2216,7 @@ fn welded_tessellated_vertex(
 /// a planar face sharing welded vertices and edges with its neighbours, and
 /// a solid wraps the shell when the item is a tessellated solid. The
 /// references convert tessellated solids into faceted B-rep solids the same
-/// way; native tessellated write-back is a later slice.
+/// way; native tessellated write-back lives in the writer.
 fn tessellated_body(
     file: &MappedFile,
     item_id: u64,

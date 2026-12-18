@@ -26,6 +26,7 @@ use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_geom::Curve2;
 use ocad_math::Rigid3;
+use ocad_tess::{TessellationParams, tessellate_body};
 use ocad_topo::{EdgeId, FaceId, ShellId, SolidId, VertexId};
 
 /// The STEP application protocol the writer targets.
@@ -138,6 +139,14 @@ pub struct StepWriteOptions {
     /// The linear unit the file measures in (kernel values are always
     /// millimetres).
     pub length_unit: StepLengthUnit,
+    /// Emit bodies as native tessellated representations (`TESSELLATED_SOLID`
+    /// or `TESSELLATED_SHELL` with `TRIANGULATED_FACE` and `COORDINATES_LIST`)
+    /// instead of B-rep geometry.
+    pub tessellated: bool,
+    /// Linear deflection in millimetres for tessellated export.
+    pub tessellation_linear_mm: f64,
+    /// Angular deflection in radians for tessellated export.
+    pub tessellation_angular_rad: f64,
 }
 
 impl Default for StepWriteOptions {
@@ -150,6 +159,9 @@ impl Default for StepWriteOptions {
             author: String::new(),
             organization: String::new(),
             length_unit: StepLengthUnit::Millimetre,
+            tessellated: false,
+            tessellation_linear_mm: 0.1,
+            tessellation_angular_rad: 0.5,
         }
     }
 }
@@ -235,6 +247,9 @@ pub enum WriteError {
     /// An input shape cannot be represented in the emitted subset.
     #[error("invalid topology in STEP export: {0}")]
     Invalid(&'static str),
+    /// Native tessellated export could not tessellate a body.
+    #[error("tessellation failed in STEP export: {0}")]
+    Tessellation(String),
 }
 
 /// Writes bodies as a deterministic STEP exchange file.
@@ -276,6 +291,20 @@ pub fn write_assembly(
     root: &StepProduct,
     options: &StepWriteOptions,
 ) -> Result<String, WriteError> {
+    if options.tessellated {
+        if options.schema == StepSchema::Ap203 {
+            return Err(WriteError::Invalid(
+                "tessellated export requires AP214 or AP242",
+            ));
+        }
+        if !options.tessellation_linear_mm.is_finite()
+            || options.tessellation_linear_mm <= 0.0
+            || !options.tessellation_angular_rad.is_finite()
+            || options.tessellation_angular_rad <= 0.0
+        {
+            return Err(WriteError::Invalid("invalid tessellation deflection"));
+        }
+    }
     let uncertainty = product_tolerance(root).max(1e-6);
     let mut ctx = Context::new(options, uncertainty)?;
     ctx.write_product(root, false)?;
@@ -444,7 +473,9 @@ impl Context {
                     return Err(WriteError::NonFinite("colour"));
                 }
             }
-            let body_items = {
+            let body_items = if self.options.tessellated {
+                self.write_tessellated_body(&part.body, &part.name)?
+            } else {
                 let mut writer = BodyWriter::new(&mut self.builder, self.context_2d);
                 writer.write_body(&part.body, &part.name)?
             };
@@ -517,6 +548,105 @@ impl Context {
         })
     }
 
+    /// Writes one body as a `TESSELLATED_SOLID` (when it has solids) or
+    /// `TESSELLATED_SHELL` built from `TRIANGULATED_FACE` items sharing one
+    /// `COORDINATES_LIST`. Normals are left empty; coordinates and triangle
+    /// corners are in the file's linear unit with one-based corners.
+    fn write_tessellated_body(
+        &mut self,
+        body: &Body,
+        name: &str,
+    ) -> Result<Vec<(u64, bool)>, WriteError> {
+        let params = TessellationParams::new(
+            self.options.tessellation_linear_mm,
+            self.options.tessellation_angular_rad,
+        );
+        let mesh = tessellate_body(body, &params)
+            .map_err(|error| WriteError::Tessellation(error.to_string()))?;
+        if !mesh.errors.is_empty() {
+            return Err(WriteError::Tessellation(format!(
+                "{} face(s) failed to tessellate",
+                mesh.errors.len()
+            )));
+        }
+        let vertex_count = u32::try_from(mesh.vertices.len())
+            .map_err(|_| WriteError::Tessellation("coordinate list exceeds index range".into()))?;
+        let mut coordinates = None;
+        let mut faces = Vec::new();
+        for face in &mesh.faces {
+            let end = face.start.saturating_add(face.count);
+            let Some(triangles) = mesh.triangles.get(face.start..end) else {
+                return Err(WriteError::Tessellation(
+                    "face triangle range out of bounds".into(),
+                ));
+            };
+            if triangles.is_empty() {
+                continue;
+            }
+            let coords = match coordinates {
+                Some(id) => id,
+                None => {
+                    let id = self.write_tessellated_coordinates(&mesh.vertices)?;
+                    coordinates = Some(id);
+                    id
+                }
+            };
+            let mut rows = Vec::with_capacity(triangles.len());
+            for triangle in triangles {
+                for corner in triangle {
+                    if *corner >= vertex_count {
+                        return Err(WriteError::Tessellation(
+                            "triangle vertex index out of bounds".into(),
+                        ));
+                    }
+                }
+                rows.push(format!(
+                    "({},{},{})",
+                    triangle[0] + 1,
+                    triangle[1] + 1,
+                    triangle[2] + 1
+                ));
+            }
+            let pnmax = mesh.vertices.len();
+            let face_item = self.builder.add(format!(
+                "TRIANGULATED_FACE('',#{coords},{pnmax},(),$,(),({}))",
+                rows.join(",")
+            ));
+            faces.push(face_item);
+        }
+        if faces.is_empty() {
+            return Err(WriteError::Invalid("body has no triangles to tessellate"));
+        }
+        let keyword = if body.topo().len_solids() > 0 {
+            "TESSELLATED_SOLID"
+        } else {
+            "TESSELLATED_SHELL"
+        };
+        let solid = keyword == "TESSELLATED_SOLID";
+        let shape = self.builder.add(format!(
+            "{keyword}('{}',({}),$)",
+            escape_text(name),
+            refs(&faces)
+        ));
+        Ok(vec![(shape, solid)])
+    }
+
+    fn write_tessellated_coordinates(&mut self, vertices: &[[f64; 3]]) -> Result<u64, WriteError> {
+        let mut rows = Vec::with_capacity(vertices.len());
+        for point in vertices {
+            let x = self.builder.length_real(point[0])?;
+            let y = self.builder.length_real(point[1])?;
+            let z = self.builder.length_real(point[2])?;
+            rows.push(format!("({x},{y},{z})"));
+        }
+        let coordinates = self.builder.add(format!(
+            "COORDINATES_LIST('',{},({}))",
+            vertices.len(),
+            rows.join(",")
+        ));
+        Ok(coordinates)
+    }
+
     fn product_chain(&mut self, name: &str) -> Result<(u64, u64), WriteError> {
         let application = self.application;
         let product_context = self
@@ -543,7 +673,9 @@ impl Context {
     }
 
     fn representation(&mut self, items: &[u64], solids: &[u64], surfaces: &[u64]) -> u64 {
-        let keyword = if !solids.is_empty() && surfaces.is_empty() {
+        let keyword = if self.options.tessellated && (!solids.is_empty() || !surfaces.is_empty()) {
+            "TESSELLATED_SHAPE_REPRESENTATION"
+        } else if !solids.is_empty() && surfaces.is_empty() {
             "ADVANCED_BREP_SHAPE_REPRESENTATION"
         } else if solids.is_empty() && !surfaces.is_empty() {
             "MANIFOLD_SURFACE_SHAPE_REPRESENTATION"
@@ -2960,5 +3092,189 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             .edge_parameter_to_uv_for_use(side, seam, ocad_topo::Sense::Forward, mid)
             .unwrap();
         assert!((uv.y - 25.4).abs() < 1e-9, "seam v {uv:?}");
+    }
+
+    #[test]
+    fn tessellated_export_writes_solid_shell_and_assembly() {
+        let body = box_solid([1.0, 2.0, 3.0], 2.0, 3.0, 4.0).unwrap();
+        let options = StepWriteOptions {
+            tessellated: true,
+            tessellation_linear_mm: 0.25,
+            tessellation_angular_rad: 0.5,
+            ..StepWriteOptions::default()
+        };
+        let text = write_step(&[&body], &options).unwrap();
+        assert!(text.contains("TESSELLATED_SOLID("));
+        assert!(text.contains("TESSELLATED_SHAPE_REPRESENTATION("));
+        assert!(text.contains("TRIANGULATED_FACE("));
+        assert!(text.contains("COORDINATES_LIST("));
+        let file = parse_step_text(&text);
+        assert!(
+            file.unsupported.is_empty(),
+            "unsupported: {:?}; reasons: {:?}",
+            file.unsupported,
+            file.skip_reasons
+        );
+        assert_eq!(file.tessellated_shapes.len(), 1);
+        assert!(file.tessellated_shapes[0].solid);
+        assert_eq!(file.coordinates_lists.len(), 1);
+        let coordinates = &file.coordinates_lists[0];
+        for point in &coordinates.points {
+            assert!(point.x >= 0.999 && point.x <= 3.001, "{point:?}");
+            assert!(point.y >= 1.999 && point.y <= 5.001, "{point:?}");
+            assert!(point.z >= 2.999 && point.z <= 7.001, "{point:?}");
+        }
+        let triangles: usize = file
+            .tessellated_faces
+            .iter()
+            .map(|face| face.triangles.len())
+            .sum();
+        assert!(triangles >= 12, "box triangles {triangles}");
+        for face in &file.tessellated_faces {
+            assert_eq!(face.coordinates, coordinates.id);
+        }
+        let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].topo().len_solids(), 1);
+        let volume =
+            ocad_topoalgo::solid_volume(&bodies[0], SolidId(0), &Tolerances::spike()).unwrap();
+        assert!((volume - 24.0).abs() < 1e-6, "volume {volume}");
+
+        // A single planar face is a tessellated shell, not a solid.
+        let mut builder = ocad_build::BodyBuilder::new();
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(2.0, 3.0, 0.0),
+            Point3::new(0.0, 3.0, 0.0),
+        ];
+        let vertices: Vec<_> = corners
+            .iter()
+            .map(|&point| builder.add_vertex(point))
+            .collect();
+        let mut edges = Vec::new();
+        for index in 0..4 {
+            let from = corners[index];
+            let to = corners[(index + 1) % 4];
+            let delta = to - from;
+            let edge = builder
+                .add_edge(
+                    Curve3::Line(ocad_geom::Line3::try_new(from, delta / delta.norm()).unwrap()),
+                    (0.0, delta.norm()),
+                    vertices[index],
+                    vertices[(index + 1) % 4],
+                    &Tolerances::spike(),
+                )
+                .unwrap();
+            edges.push(edge);
+        }
+        let uses = edges
+            .iter()
+            .map(|&edge| ocad_topo::EdgeUse {
+                edge,
+                sense: ocad_topo::Sense::Forward,
+            })
+            .collect();
+        let face = builder
+            .add_face(
+                Surface::Plane(
+                    ocad_geom::Plane::try_new(
+                        Point3::origin(),
+                        Vector3::new(1.0, 0.0, 0.0),
+                        Vector3::new(0.0, 1.0, 0.0),
+                    )
+                    .unwrap(),
+                ),
+                true,
+                vec![Loop { uses }],
+                &Tolerances::spike(),
+            )
+            .unwrap();
+        builder
+            .add_shell(
+                vec![ocad_topo::FaceUse {
+                    face,
+                    sense: ocad_topo::Sense::Forward,
+                }],
+                &Tolerances::spike(),
+            )
+            .unwrap();
+        let sheet = builder.build();
+        let text = write_step(&[&sheet], &options).unwrap();
+        assert!(text.contains("TESSELLATED_SHELL("));
+        let file = parse_step_text(&text);
+        assert_eq!(file.tessellated_shapes.len(), 1);
+        assert!(!file.tessellated_shapes[0].solid);
+        let triangles: usize = file
+            .tessellated_faces
+            .iter()
+            .map(|face| face.triangles.len())
+            .sum();
+        assert!(triangles >= 2, "sheet triangles {triangles}");
+
+        // An assembly child keeps its tessellated representation under the
+        // placement chain.
+        let root = StepProduct {
+            name: "asm".to_string(),
+            share_key: None,
+            parts: Vec::new(),
+            children: vec![StepOccurrence {
+                child: StepProduct::from_parts("part", vec![StepPart::from(&body)]),
+                transform: Rigid3::new(
+                    nalgebra::Matrix3::identity(),
+                    nalgebra::Vector3::new(5.0, 0.0, 0.0),
+                ),
+                name: String::new(),
+            }],
+        };
+        let text = write_assembly(&root, &options).unwrap();
+        assert!(text.contains("TESSELLATED_SOLID("));
+        let file = parse_step_text(&text);
+        assert_eq!(file.assembly.occurrences.len(), 1);
+        assert_eq!(file.tessellated_shapes.len(), 1);
+        let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let (min, max) = file.instantiated_bounds().unwrap();
+        assert!((max.x - 8.0).abs() < 1e-6, "{min:?}..{max:?}");
+        assert!((max.y - 5.0).abs() < 1e-6, "{min:?}..{max:?}");
+        assert!((max.z - 7.0).abs() < 1e-6, "{min:?}..{max:?}");
+    }
+
+    #[test]
+    fn tessellated_export_respects_length_units_and_rejects_invalid_options() {
+        let body = box_solid([1.0, 2.0, 3.0], 2.0, 3.0, 4.0).unwrap();
+        let inch = StepWriteOptions {
+            tessellated: true,
+            length_unit: StepLengthUnit::Inch,
+            ..StepWriteOptions::default()
+        };
+        let text = write_step(&[&body], &inch).unwrap();
+        assert!(text.contains("CONVERSION_BASED_UNIT('INCH',#"));
+        let file = parse_step_text(&text);
+        assert!((file.units.length_to_mm - 25.4).abs() < 1e-9);
+        let coordinates = &file.coordinates_lists[0];
+        for point in &coordinates.points {
+            assert!(point.x >= 0.999 && point.x <= 3.001, "{point:?}");
+            assert!(point.y >= 1.999 && point.y <= 5.001, "{point:?}");
+            assert!(point.z >= 2.999 && point.z <= 7.001, "{point:?}");
+        }
+        let ap203 = StepWriteOptions {
+            tessellated: true,
+            schema: StepSchema::Ap203,
+            ..StepWriteOptions::default()
+        };
+        assert!(matches!(
+            write_step(&[&body], &ap203),
+            Err(WriteError::Invalid(_))
+        ));
+        let bad_deflection = StepWriteOptions {
+            tessellated: true,
+            tessellation_linear_mm: 0.0,
+            ..StepWriteOptions::default()
+        };
+        assert!(matches!(
+            write_step(&[&body], &bad_deflection),
+            Err(WriteError::Invalid(_))
+        ));
     }
 }
