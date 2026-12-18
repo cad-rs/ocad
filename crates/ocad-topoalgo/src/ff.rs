@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::f64::consts::TAU;
 
 use nalgebra::Point3;
+use ocad_brep::Curve3;
 use ocad_geom::AnalyticSurface;
 use ocad_math::Tolerances;
 
@@ -267,7 +268,13 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
     let canonical_surface = plane_view(&geo.surface)
         .map(ocad_brep::Surface::Plane)
         .unwrap_or_else(|| geo.surface.clone());
-    if !matches!(canonical_surface, ocad_brep::Surface::Spline(_)) {
+    if !matches!(
+        canonical_surface,
+        ocad_brep::Surface::Spline(_)
+            | ocad_brep::Surface::Revolution(_)
+            | ocad_brep::Surface::Extrusion(_)
+            | ocad_brep::Surface::Offset(_)
+    ) {
         let _ = canonical_surface.analytic_primitive()?;
     }
     let kind = kind_of_brep(&canonical_surface);
@@ -311,6 +318,7 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
         ocad_brep::Surface::Cylinder(_)
         | ocad_brep::Surface::Cone(_)
         | ocad_brep::Surface::Sphere(_)
+        | ocad_brep::Surface::Revolution(_)
             if seam || kind == SurfaceKind::Sphere =>
         {
             let mut vmin = f64::INFINITY;
@@ -344,6 +352,7 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
                 ocad_brep::Surface::Cylinder(_)
                     | ocad_brep::Surface::Cone(_)
                     | ocad_brep::Surface::Sphere(_)
+                    | ocad_brep::Surface::Revolution(_)
                     | ocad_brep::Surface::Torus(_)
             );
             let mut us: Vec<f64> = Vec::new();
@@ -1261,7 +1270,7 @@ fn spline_section_curves(
         let pieces = clip_curve(&fc, &d1, &d2, world, eps_uv, my_tol.max(1.0e-9), &[]);
         let curve3 = fc.to_curve3();
         for (a, b) in pieces {
-            if b - a <= 1.0e-12 {
+            if b - a <= my_tol.max(1.0e-9) {
                 continue;
             }
             curves.push(SectionCurve {
@@ -1273,7 +1282,179 @@ fn spline_section_curves(
             });
         }
     }
-    curves
+    let span = (world.1 - world.0).norm();
+    split_mutual_section_crossings(curves, span * 1.0e-7, curve_tol)
+}
+
+/// Splits section curves of one face pair at their mutual 3D crossings.
+/// The marching intersections of two tangent carriers cross at isolated
+/// points (the tangent-touch nodes); a planar arrangement needs the shared
+/// vertex there, so every crossing splits both curves at the closest pair.
+fn split_mutual_section_crossings(
+    mut curves: Vec<SectionCurve>,
+    accept: f64,
+    curve_tol: f64,
+) -> Vec<SectionCurve> {
+    let n = curves.len();
+    if n < 2 {
+        return curves;
+    }
+    let mut cuts: Vec<Vec<f64>> = vec![Vec::new(); n];
+    const SAMPLES: usize = 96;
+    let samples: Vec<Vec<(f64, Point3<f64>)>> = curves
+        .iter()
+        .map(|sc| {
+            let (lo, hi) = (
+                sc.t_range.0.min(sc.t_range.1),
+                sc.t_range.0.max(sc.t_range.1),
+            );
+            let mut pts = Vec::with_capacity(SAMPLES + 1);
+            for k in 0..=SAMPLES {
+                let t = lo + (hi - lo) * (k as f64) / (SAMPLES as f64);
+                if let Ok(p) = sc.curve.point(t) {
+                    pts.push((t, p));
+                }
+            }
+            pts
+        })
+        .collect();
+    let pitch = |pts: &[(f64, Point3<f64>)]| -> f64 {
+        let mut total = 0.0;
+        for pair in pts.windows(2) {
+            total += (pair[1].1 - pair[0].1).norm();
+        }
+        total / (pts.len().saturating_sub(1).max(1)) as f64
+    };
+    let pitches: Vec<f64> = samples.iter().map(|p| pitch(p)).collect();
+    let refine = |ca: &Curve3,
+                  ra: (f64, f64),
+                  cb: &Curve3,
+                  rb: (f64, f64),
+                  s0: f64,
+                  t0: f64|
+     -> Option<(f64, f64, f64, Point3<f64>)> {
+        let (slo, shi) = (ra.0.min(ra.1), ra.0.max(ra.1));
+        let (tlo, thi) = (rb.0.min(rb.1), rb.0.max(rb.1));
+        let (mut s, mut t) = (s0.clamp(slo, shi), t0.clamp(tlo, thi));
+        let mut best = (s, t, f64::INFINITY, Point3::origin());
+        for _ in 0..32 {
+            let (Ok(pa), Ok(pb)) = (ca.point(s), cb.point(t)) else {
+                break;
+            };
+            let r = pa - pb;
+            let norm = r.norm();
+            if norm < best.2 {
+                best = (s, t, norm, pa);
+            }
+            if norm <= 1.0e-12 {
+                break;
+            }
+            let (Ok(da), Ok(db)) = (ca.derivative(s), cb.derivative(t)) else {
+                break;
+            };
+            let j00 = da.x;
+            let j01 = -db.x;
+            let j10 = da.y;
+            let j11 = -db.y;
+            let j20 = da.z;
+            let j21 = -db.z;
+            let m00 = j00 * j00 + j10 * j10 + j20 * j20;
+            let m01 = j00 * j01 + j10 * j11 + j20 * j21;
+            let m11 = j01 * j01 + j11 * j11 + j21 * j21;
+            let det = m00 * m11 - m01 * m01;
+            if det.abs() <= 1.0e-30 {
+                break;
+            }
+            let x0 = -(j00 * r.x + j10 * r.y + j20 * r.z);
+            let x1 = -(j01 * r.x + j11 * r.y + j21 * r.z);
+            let ds = (m11 * x0 - m01 * x1) / det;
+            let dt = (m00 * x1 - m01 * x0) / det;
+            let step = (ds * ds + dt * dt).sqrt();
+            let cap = (0.5 * norm / step.max(1.0e-30)).min(1.0_f64);
+            s = (s + ds * cap).clamp(slo, shi);
+            t = (t + dt * cap).clamp(tlo, thi);
+            if (s - best.0).abs() + (t - best.1).abs() <= 1.0e-14 {
+                break;
+            }
+        }
+        (best.2 <= accept).then_some(best)
+    };
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let radius = 1.5 * (pitches[i].max(pitches[j]));
+            let mut found: Vec<(f64, f64, f64)> = Vec::new();
+            let (ra, rb) = (curves[i].t_range, curves[j].t_range);
+            let tol_s = (ra.1 - ra.0).abs() * 1.0e-6;
+            let tol_t = (rb.1 - rb.0).abs() * 1.0e-6;
+            for &(sa, pa) in &samples[i] {
+                let Some(&(tb, pb)) = samples[j]
+                    .iter()
+                    .min_by(|x, y| (x.1 - pa).norm().total_cmp(&(y.1 - pa).norm()))
+                else {
+                    continue;
+                };
+                if (pa - pb).norm() > radius {
+                    continue;
+                }
+                let Some((s, t, d, _p)) =
+                    refine(&curves[i].curve, ra, &curves[j].curve, rb, sa, tb)
+                else {
+                    continue;
+                };
+                if !found
+                    .iter()
+                    .any(|&(s0, t0, _)| (s - s0).abs() <= tol_s && (t - t0).abs() <= tol_t)
+                {
+                    found.push((s, t, d));
+                }
+            }
+            let (loa, hia) = (ra.0.min(ra.1), ra.0.max(ra.1));
+            let (lob, hib) = (rb.0.min(rb.1), rb.0.max(rb.1));
+            let margin_a = (hia - loa) * 1.0e-9;
+            let margin_b = (hib - lob) * 1.0e-9;
+            for (s, t, _d) in found {
+                if s > loa + margin_a && s < hia - margin_a {
+                    cuts[i].push(s);
+                }
+                if t > lob + margin_b && t < hib - margin_b {
+                    cuts[j].push(t);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (i, sc) in curves.drain(..).enumerate() {
+        let (lo, hi) = (
+            sc.t_range.0.min(sc.t_range.1),
+            sc.t_range.0.max(sc.t_range.1),
+        );
+        let mut params = vec![lo];
+        cuts[i].sort_by(f64::total_cmp);
+        for t in cuts[i].drain(..) {
+            if t > lo && t < hi && (t - params[params.len() - 1]).abs() > (hi - lo) * 1.0e-9 {
+                params.push(t);
+            }
+        }
+        params.push(hi);
+        params.dedup_by(|a, b| (*a - *b).abs() <= curve_tol);
+        if params.len() <= 2 {
+            out.push(sc);
+            continue;
+        }
+        for pair in params.windows(2) {
+            if pair[1] - pair[0] <= 1.0e-12 {
+                continue;
+            }
+            out.push(SectionCurve {
+                curve: sc.curve.clone(),
+                t_range: (pair[0], pair[1]),
+                tolerance: sc.tolerance,
+                tang_tolerance: sc.tang_tolerance,
+                segments: Vec::new(),
+            });
+        }
+    }
+    out
 }
 
 /// Section curves of a plane pair with at least one planar spline patch:
@@ -1405,8 +1586,11 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
             engine.table.contacts_ff_mut().push(contact);
             continue;
         };
+        let generic1 = plane_view(&surface1).is_none() && surface1.analytic_primitive().is_none();
+        let generic2 = plane_view(&surface2).is_none() && surface2.analytic_primitive().is_none();
         if matches!(surface1, ocad_brep::Surface::Spline(_))
             || matches!(surface2, ocad_brep::Surface::Spline(_))
+            || (generic1 && generic2)
         {
             let curves = if plane_view(&surface1).is_some() && plane_view(&surface2).is_some() {
                 planar_spline_section_curves(engine, f1, f2, &surface1, &surface2, fuzzy)

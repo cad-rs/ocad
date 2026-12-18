@@ -776,7 +776,8 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         // result image uses the canonical carrier so later measurement and
         // boolean stages see the exact quadric (the source body keeps its
         // original extrusion carrier for DRAW-level fidelity).
-        let (surface, sense) = canonical_face_surface(&geometry.surface, geometry.sense);
+        let effective_sense = crate::boolean::effective_face_sense(body, region.face);
+        let (surface, sense) = canonical_face_surface(&geometry.surface, effective_sense);
         images.push(FaceImage {
             side: region.side,
             surface,
@@ -968,14 +969,13 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             };
             let sample = def.sample;
             let normal = (|| -> Option<Vector3<f64>> {
-                let n = if let Some(n) =
-                    crate::boolean::geometric_surface_normal(&def.surface, sample)
-                {
-                    n
+                let (u, v) = ocad_topoalgo::surface_to_uv(&def.surface, sample).ok()?;
+                let (du, dv) = def.surface.derivatives(u, v).ok()?;
+                let area = du.cross(&dv);
+                let n = if def.sense {
+                    crate::boolean::geometric_surface_normal(&def.surface, sample).unwrap_or(area)
                 } else {
-                    let (u, v) = ocad_topoalgo::surface_to_uv(&def.surface, sample).ok()?;
-                    let (du, dv) = def.surface.derivatives(u, v).ok()?;
-                    du.cross(&dv)
+                    area
                 };
                 let len = n.norm();
                 if len <= 1.0e-14 {
@@ -1384,8 +1384,11 @@ fn edge_frame(
         }
         n / nnorm
     };
-    let mut normal =
-        crate::boolean::geometric_surface_normal(surface, point).unwrap_or(area_normal);
+    let mut normal = if sense {
+        crate::boolean::geometric_surface_normal(surface, point).unwrap_or(area_normal)
+    } else {
+        area_normal
+    };
     let nnorm = normal.norm();
     if nnorm <= 1.0e-14 {
         return None;

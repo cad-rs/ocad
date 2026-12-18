@@ -8435,3 +8435,39 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
   Builder 结果面圆柱规范与 DRAW 侧原挤出载体分离, 以兼顾布尔精度与相交命令计数.
 
 **验证**: `cargo xtask ci` 绿; 上述三张 simple 网格扫描全绿; `pin_intss_tolerance` 通过 (65s).
+
+## 92. 复杂旋转面布尔全绿: C7 切触节点、周期面域与面积/分类修正 (2026-12-18)
+
+### 92.1 参考 (规则 6, 只读)
+
+- OCCT `BOPAlgo_PaveFiller_6.cxx` `PerformFF` (L285-645, 交点曲线与切触点/隔离点构造) / `MakeBlocks` (L649+): 交点曲线在切触节点处需共享顶点; 边界顶点 (bound pave) 在既有块上分裂 (OCCT `ProcessExistingPaveBlocks` 的 ComputeVE 臂).
+- OCCT `IntTools_BeanFaceIntersector.cxx` `Perform` (L288+) 的通用曲线-面极值扫描: 曲线到载体距离采样、局部极小细化与域判定, 对应 `ef.rs` 通用臂.
+- 周期面/退化极点边语义对照参考 RLE 的极边 pcurve (`0..2π` 水平线) 与结果面环; 面积用密度原函数的边界线积分 (Green/Stokes), 对应 OCCT 面质量积分口径.
+- 源分层: 本片全部是几何引擎层; 未参考 rcad-pro 的 engine port (已知缺口), 直接对照 OCCT 源码与参考运行时输出.
+
+### 92.2 落地
+
+1. `crates/ocad-topoalgo/src/ff.rs`:
+   - 双方均无解析投影的载体 (`Revolution`/`Extrusion`/`Offset`) 走 `FfPort` 参数化行进 (`march_param_pair`), 原始面域支持 `Revolution` 周期缝/极点; 微片过滤阈值随容差 (`max(tol, 1e-9)`).
+   - `split_mutual_section_crossings`: 同面面对交战曲线在互相穿越处 (切触节点 E/F) 以采样最近点 + 阻尼最小范数 Newton 细化交点, 按同一点切分两条曲线, 生成共享顶点.
+2. `crates/ocad-topoalgo/src/ef.rs`:
+   - 通用曲线×面臂 `generic_edge_face_parts`: 曲线采样到面距离 (`surface_to_uv` 投影), golden-section 细化局部极小, 以曲面法向与曲线切线斜率生成 crossing window; 覆盖样条边×非解析面等闭式规则未列的组合.
+3. `crates/ocad-topoalgo/src/projection.rs` / `process_de.rs` / `domain.rs`:
+   - Revolution 极点判定 (`on_pole`)、退化极边的水平 pcurve (basis 参数 v 三分求足)、轴上 `surface_to_uv` 的确定 u=0, 修复极边/缝边 pcurve 投影振荡.
+4. `crates/ocad-topoalgo/src/domain.rs`:
+   - Revolution 面元密度取一般旋转度量 `rho * sqrt(m_r^2 + m_z^2)` (旋转等距, 去掉平面母线守卫).
+   - `swept_loop_density_integral` 对退化极边计入 `±2π F(v_pole)` (极边对应整周纬圆), 并修正 `SweptFaceDomain` 首极点样本继承分支; 修复封闭/绕缝面及操作数面积 (C7 操作数 1,063,720 vs 参考 1,063,800).
+   - `swept_ray_carrier_hits` 以精确子午侧函数与距离做扫描/二分 (替代 64 段折线符号, 修复近切射线漏交), 修复 Revolution 固体点分类.
+5. `crates/ocad-modeling/src/boolean.rs` / `builder.rs`:
+   - `effective_face_sense`: 面几何 sense 与壳 `FaceUse` 方向复合; 区域定向锚点与结果镜像面用有效方向. 定向锚点在有效 sense 为真时取 `geometric_surface_normal` 与面积法向点积符号 (修复左手参数化锥面等), 有效 sense 为假时取反向 (修复恢复 RLE 的反向壳面); `edge_frame`/壳法向在同一条件下用几何法向或面积法向, 兼顾解析圆锥原语与 C2/C4/C6/C7 的 RLE 面.
+   - 通用融合壳装配/空洞判定复用修正后的 Revolution 域分类; C7 结果 4 面单壳单实体 (参考结果另含 COMPOUND 包装).
+
+### 92.3 结果与分歧
+
+- `bcommon_complex` **23 passed / 0 failed / 2 skipped** (2 项既有 data skip), C7 翻绿: checkprops area 662842 vs expected 662100 (0.11% < 1% 默认 depsilon); 拓扑 V10/E16/W4/F4/S1/So1.
+- 分歧/挂账: C7 交线仍为行进分段样条近似 (面积误差 ~0.1%, 在 checkprops 1% 带内); 双交线切分只处理同面面对的成对穿越, 未做一般自交曲线细分; 通用 EF 臂以距离极小判交, 几乎相切曲线后续可再加密.
+- 平面×Revolution 的通用 FF 行进暂仅保留既有解析/其他路径 (未启用参数行进): G6 类旋转体平面切割在边界切线切触处 `boundary_cuts` 会产生大量近重合切点 (224 cuts) 导致片爆炸; 后续需修边界切线切触去重后再接入, 本片按 C7 双方非解析需求先只开双方无解析投影的配对.
+
+- 简单网格回归全绿: `bcommon_simple` 83/0/0, `bcut_simple` 110/0/0, `bfuse_simple` 102/0/0 (与上片一致).
+
+**验证**: `cargo xtask ci` 绿; `bcommon_complex` 23/0/2; C7 corpus test 通过; simple 三网格 83/110/102 全绿.

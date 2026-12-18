@@ -138,8 +138,135 @@ pub fn edge_face_parts(
         (Curve3::Circle(circle), Surface::Torus(torus)) => {
             circle_torus(circle, range, tol, torus, domain)
         }
-        _ => Vec::new(),
+        _ => generic_edge_face_parts(curve, range, tol, surface, domain),
     }
+}
+
+/// The general curve/surface arm: sample the curve's distance to the
+/// carrier (projected through the shared uv inverse), refine every local
+/// minimum by golden section, and keep the crossings inside the face
+/// domain. This follows the reference's curve/face extremum sweep for the
+/// carriers without a closed-form common-part rule.
+fn generic_edge_face_parts(
+    curve: &Curve3,
+    range: (f64, f64),
+    tol: f64,
+    surface: &Surface,
+    domain: &Domain<'_>,
+) -> Vec<EfPart> {
+    let lo = range.0.min(range.1);
+    let hi = range.0.max(range.1);
+    let span = hi - lo;
+    if !(lo.is_finite() && hi.is_finite() && span > 1.0e-12) {
+        return Vec::new();
+    }
+    let project = |t: f64| -> Option<(Point3<f64>, (f64, f64), f64)> {
+        let p = curve.point(t).ok()?;
+        let (u, v) = crate::domain::surface_to_uv(surface, p).ok()?;
+        let q = surface.point(u, v).ok()?;
+        Some((p, (u, v), (p - q).norm()))
+    };
+    let dist = |t: f64| -> f64 { project(t).map_or(f64::INFINITY, |(_, _, d)| d) };
+    const SAMPLES: usize = 96;
+    let mut ts = [0.0f64; SAMPLES + 1];
+    let mut ds = [f64::INFINITY; SAMPLES + 1];
+    for i in 0..=SAMPLES {
+        let t = lo + span * (i as f64) / (SAMPLES as f64);
+        ts[i] = t;
+        ds[i] = dist(t);
+    }
+    // Coincidence over a whole window: the sampled curve stays inside the
+    // tolerance band and the window midpoint lies on the face domain.
+    if ds.iter().all(|d| d.is_finite() && *d <= tol)
+        && let Some((_, uv, _)) = project(0.5 * (lo + hi))
+        && domain(uv.0, uv.1)
+    {
+        return vec![EfPart::Ride { window: range }];
+    }
+    let accept = tol.max(1.0e-9);
+    let mut candidates: Vec<(f64, f64, (f64, f64))> = Vec::new();
+    let phi = 0.618_033_988_749_894_9;
+    let bracket_min = |a: f64, b: f64| -> Option<(f64, f64, (f64, f64))> {
+        let mut lo_b = a;
+        let mut hi_b = b;
+        if hi_b - lo_b <= 1.0e-15 {
+            let (_, uv, d) = project(lo_b)?;
+            return Some((lo_b, d, uv));
+        }
+        let mut m1 = hi_b - phi * (hi_b - lo_b);
+        let mut m2 = lo_b + phi * (hi_b - lo_b);
+        let mut f1 = dist(m1);
+        let mut f2 = dist(m2);
+        for _ in 0..90 {
+            if hi_b - lo_b <= 1.0e-14 * span.max(1.0) {
+                break;
+            }
+            if f1 < f2 {
+                hi_b = m2;
+                m2 = m1;
+                f2 = f1;
+                m1 = hi_b - phi * (hi_b - lo_b);
+                f1 = dist(m1);
+            } else {
+                lo_b = m1;
+                m1 = m2;
+                f1 = f2;
+                m2 = lo_b + phi * (hi_b - lo_b);
+                f2 = dist(m2);
+            }
+        }
+        let t = 0.5 * (lo_b + hi_b);
+        let (_, uv, d) = project(t)?;
+        Some((t, d, uv))
+    };
+    for i in 0..=SAMPLES {
+        let left = if i == 0 { f64::INFINITY } else { ds[i - 1] };
+        let right = if i == SAMPLES {
+            f64::INFINITY
+        } else {
+            ds[i + 1]
+        };
+        if !(ds[i].is_finite() && ds[i] <= left && ds[i] <= right) {
+            continue;
+        }
+        let a = if i == 0 { ts[0] } else { ts[i - 1] };
+        let b = if i == SAMPLES { ts[SAMPLES] } else { ts[i + 1] };
+        let Some((t, d, uv)) = bracket_min(a, b) else {
+            continue;
+        };
+        if d > accept || !domain(uv.0, uv.1) {
+            continue;
+        }
+        if candidates
+            .iter()
+            .any(|(tc, ..)| (tc - t).abs() <= 1.0e-9 * span)
+        {
+            continue;
+        }
+        candidates.push((t, d, uv));
+    }
+    let mut parts = Vec::new();
+    for (t, _d, uv) in candidates {
+        let slope = surface
+            .derivatives(uv.0, uv.1)
+            .ok()
+            .map(|(du, dv)| {
+                let n = du.cross(&dv);
+                let len = n.norm();
+                if len <= 1.0e-14 {
+                    0.0
+                } else {
+                    let tangent = curve.derivative(t).unwrap_or_default();
+                    (n / len).dot(&tangent).abs()
+                }
+            })
+            .unwrap_or(0.0);
+        parts.push(EfPart::Point {
+            t,
+            window: crossing_window(t, slope, tol),
+        });
+    }
+    parts
 }
 
 /// The sight test for a line window vs a plane: the window midpoint's

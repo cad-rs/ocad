@@ -139,6 +139,37 @@ fn pole_image(surface: &Surface, point: Point3<f64>) -> Option<(Curve2, (f64, f6
             let d = point - c.apex();
             d.dot(&c.axis())
         }
+        Surface::Revolution(s) => {
+            let v_domain = s.v_domain();
+            // At an axis point the (radius, height) residual is minimized
+            // at the basis parameter whose own point collapses there.
+            let d = point - s.origin;
+            let axial = d.dot(&s.dir);
+            let residual = |v: f64| -> f64 {
+                let Ok(b) = s.basis.point(v) else {
+                    return f64::INFINITY;
+                };
+                let rel = b - s.origin;
+                let bz = rel.dot(&s.dir);
+                let br = (rel - bz * s.dir).norm();
+                br * br + (bz - axial) * (bz - axial)
+            };
+            let mut lo = v_domain.0;
+            let mut hi = v_domain.1;
+            if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+                return None;
+            }
+            for _ in 0..80 {
+                let m1 = lo + (hi - lo) / 3.0;
+                let m2 = hi - (hi - lo) / 3.0;
+                if residual(m1) < residual(m2) {
+                    hi = m2;
+                } else {
+                    lo = m1;
+                }
+            }
+            0.5 * (lo + hi)
+        }
         _ => return None,
     };
     let line = Line2::try_new(Point2::new(0.0, v), Vector2::new(1.0, 0.0)).ok()?;

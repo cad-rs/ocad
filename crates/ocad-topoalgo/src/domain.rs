@@ -213,10 +213,16 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
             let b = s.basis.point(v).map_err(|_| DomainError::Missing)? - s.origin;
             let bz = b.dot(&s.dir);
             let radial_b = b - s.dir * bz;
-            let scale = (radial_b.norm() * rho).max(1.0e-30);
-            let cos = (radial_b.dot(&radial) / scale).clamp(-1.0, 1.0);
-            let sin = (s.dir.dot(&radial_b.cross(&radial)) / scale).clamp(-1.0, 1.0);
-            let u = ocad_math::deterministic::atan2(sin, cos).rem_euclid(std::f64::consts::TAU);
+            let u = if rho <= 1.0e-10 * (1.0 + p.coords.norm())
+                || radial_b.norm() <= 1.0e-10 * (1.0 + b.norm())
+            {
+                0.0
+            } else {
+                let scale = (radial_b.norm() * rho).max(1.0e-30);
+                let cos = (radial_b.dot(&radial) / scale).clamp(-1.0, 1.0);
+                let sin = (s.dir.dot(&radial_b.cross(&radial)) / scale).clamp(-1.0, 1.0);
+                ocad_math::deterministic::atan2(sin, cos).rem_euclid(std::f64::consts::TAU)
+            };
             Ok((u, v))
         }
         Surface::Spline(s) => {
@@ -561,10 +567,6 @@ pub fn swept_ray_carrier_hits(
             if s_hi <= s_lo {
                 return Ok(Vec::new());
             }
-            // The signed side of the profile against the nearest meridian
-            // polyline segment (the polyline brackets; the exact side
-            // below decides), with the polyline's own distance for the
-            // grazing gate.
             let profile = |s_star: f64| -> (f64, f64) {
                 let d = origin + s_star * direction - s.origin;
                 let z = d.dot(&s.dir);
@@ -581,33 +583,11 @@ pub fn swept_ray_carrier_hits(
                 }
                 best.1
             };
-            let side = |s_star: f64| -> (f64, f64) {
-                let (rho, z) = profile(s_star);
-                let mut best = (f64::INFINITY, 0usize, 0.0f64);
-                for k in 0..MERIDIAN - 1 {
-                    let vr = mer[k + 1].1 - mer[k].1;
-                    let vz = mer[k + 1].2 - mer[k].2;
-                    let dr = rho - mer[k].1;
-                    let dz = z - mer[k].2;
-                    let len2 = vr * vr + vz * vz;
-                    let frac = if len2 > 0.0 {
-                        ((dr * vr + dz * vz) / len2).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let pr = mer[k].1 + frac * vr;
-                    let pz = mer[k].2 + frac * vz;
-                    let d2 = (rho - pr) * (rho - pr) + (z - pz) * (z - pz);
-                    if d2 < best.0 {
-                        best = (d2, k, vr * dz - vz * dr);
-                    }
-                }
-                (best.2, best.0)
-            };
-            // The exact side at one ray parameter: the profile point's
-            // exact meridian foot (local refinement around the nearest
-            // sample), signed against the meridian's own tangent.
-            let exact_side = |s_star: f64| -> Result<f64, DomainError> {
+            // The exact side and squared distance at one ray parameter:
+            // the profile point's exact meridian foot (local refinement
+            // around the nearest sample), signed against the meridian's
+            // own tangent.
+            let exact_side = |s_star: f64| -> Result<(f64, f64), DomainError> {
                 let (rho_q, z_q) = profile(s_star);
                 let k = nearest_vertex(rho_q, z_q);
                 let dv = (v1 - v0) / (MERIDIAN - 1) as f64;
@@ -645,27 +625,26 @@ pub fn swept_ray_carrier_hits(
                 let z_p = t_w.dot(&s.dir);
                 let radial_t = t_w - s.dir * z_p;
                 let rho_p = radial_t.dot(&(radial_b / radial_b.norm()));
+                let val = rho_p * (z_q - z_b) - z_p * (rho_q - radial_b.norm());
+                let d2 = (rho_q - radial_b.norm()).powi(2) + (z_q - z_b).powi(2);
                 // cross2((rho', z'), (rho_q - rho_m, z_q - z_m)).
-                Ok(rho_p * (z_q - z_b) - z_p * (rho_q - radial_b.norm()))
+                Ok((val, d2))
             };
             let mut prev_s = s_lo;
-            let (mut prev_f, mut prev_d2) = side(s_lo);
+            let (mut prev_f, mut prev_d2) = exact_side(s_lo)?;
             let mut hits = Vec::new();
             for k in 1..=SCAN {
                 let s_star = s_lo + (s_hi - s_lo) * k as f64 / SCAN as f64;
-                let (f, d2) = side(s_star);
+                let (f, d2) = exact_side(s_star)?;
                 if (prev_f > 0.0) != (f > 0.0) {
-                    // The polyline bracketed a crossing: bisect the
-                    // exact side inside the bracket — the polyline's
-                    // chord sagitta would leave the root off by its own
-                    // scale.
-                    let (mut a, mut fa) = (prev_s, exact_side(prev_s)?);
+                    // Bisect the exact side between the bracket ends.
+                    let (mut a, mut fa) = (prev_s, prev_f);
                     let mut b = s_star;
-                    let fb = exact_side(b)?;
+                    let fb = f;
                     if (fa > 0.0) != (fb > 0.0) {
                         for _ in 0..40 {
                             let m = 0.5 * (a + b);
-                            let fm = exact_side(m)?;
+                            let fm = exact_side(m)?.0;
                             if (fa > 0.0) != (fm > 0.0) {
                                 b = m;
                             } else {
@@ -1413,6 +1392,15 @@ impl SweptFaceDomain {
                     cur_u = Some(pu);
                     cur_v = Some(pv);
                     branched.push((pu, pv, false));
+                }
+                // Leading pole placeholders inherit the first defined
+                // sample's branch (a use that starts on the axis carries
+                // no longitude of its own).
+                if let Some(first) = branched.iter().position(|s| !s.2) {
+                    let inherited = branched[first].0;
+                    for sample in &mut branched[..first] {
+                        sample.0 = inherited;
+                    }
                 }
                 // Whole-period shift of the whole use so its first
                 // evaluable sample continues the chain (nearest branch to
@@ -2335,32 +2323,23 @@ pub fn swept_loop_density_integral(
         }
         Surface::Revolution(s) => {
             let (v0, v1) = s.v_domain();
-            // Planar-profile guard: the density rides v alone only while
-            // the profile's tangent carries no azimuthal component.
-            const GUARD: usize = 32;
-            for k in 0..=GUARD {
-                let v = v0 + (v1 - v0) * k as f64 / GUARD as f64;
-                let b = s.basis.point(v).map_err(|_| DomainError::Missing)? - s.origin;
-                let axial = b.dot(&s.dir);
-                let radial = b - s.dir * axial;
-                let rho = radial.norm();
-                if rho <= 1.0e-12 * (v1 - v0).abs().max(1.0) {
-                    continue;
-                }
-                let e_theta = s.dir.cross(&(radial / rho));
-                let m = s.basis.derivative(v).map_err(|_| DomainError::Missing)?;
-                if m.dot(&e_theta).abs() > 1.0e-6 * m.norm().max(1.0e-30) {
-                    return Err(DomainError::Unsupported);
-                }
-            }
+            // Rotation is an isometry, so |Su x Sv| depends only on v:
+            // with rho the ring radius and m the basis tangent, the
+            // azimuthal component rotates within the ring plane and crosses
+            // with Su only to zero; the metric keeps the axial and radial
+            // tangent components.
             let density = |v: f64| -> Result<f64, DomainError> {
                 let b = s.basis.point(v).map_err(|_| DomainError::Missing)? - s.origin;
                 let axial = b.dot(&s.dir);
                 let radial = b - s.dir * axial;
                 let rho = radial.norm();
+                if rho <= 1.0e-14 {
+                    return Ok(0.0);
+                }
+                let radial_hat = radial / rho;
                 let m = s.basis.derivative(v).map_err(|_| DomainError::Missing)?;
                 let mz = m.dot(&s.dir);
-                let mr = (m - s.dir * mz).norm();
+                let mr = m.dot(&radial_hat);
                 Ok(rho * (mr * mr + mz * mz).sqrt())
             };
             (DensityTable::build(v0, v1, None, &density)?, false)
@@ -2390,6 +2369,19 @@ pub fn swept_loop_density_integral(
     for use_ in uses {
         let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
         if edge_geometry.degenerated {
+            if matches!(surface, Surface::Revolution(_)) {
+                // A pole edge is the whole collapsed latitude circle: in
+                // the UV domain it contributes the full period at the
+                // pole's v, signed by its traversal.
+                let p = edge_geometry
+                    .curve
+                    .point(edge_geometry.range.0)
+                    .map_err(|_| DomainError::Missing)?;
+                let (_, v) = surface_to_uv(&surface, p)?;
+                let f = table.at(v);
+                let sign = if use_.sense.is_forward() { 1.0 } else { -1.0 };
+                integral += sign * tau * f;
+            }
             continue;
         }
         let forward = use_.sense.is_forward();

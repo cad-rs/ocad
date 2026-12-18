@@ -4032,12 +4032,11 @@ fn collect_regions(
                 "orientation of non-analytic face".into(),
             ));
         };
-        let outward = if geometry.sense {
-            surface_normal
+        let target = if effective_face_sense(own, region.face) {
+            surface_normal.dot(&area_normal).signum()
         } else {
-            -surface_normal
+            -1.0
         };
-        let target = outward.dot(&area_normal).signum();
         let outer_sign = region.cycles.first().map_or(0.0, |c| c.area.signum());
         if outer_sign != 0.0 && outer_sign != target {
             crate::trace!(
@@ -6969,6 +6968,23 @@ fn faces_of(body: &Body) -> Vec<FaceId> {
     (0..body.topo().len_faces())
         .map(|i| FaceId(i as u32))
         .collect()
+}
+
+/// The face's effective outward orientation: its own `sense` composed with
+/// the shell face-use orientation that references it. Restored B-rep shapes
+/// carry reversed face instances on the shell while the face row stays
+/// forward; folding the use into the effective sense keeps loop windings and
+/// surface normals consistent with the operand's actual boundary.
+pub(crate) fn effective_face_sense(body: &Body, face: FaceId) -> bool {
+    let base = body.face(face).is_ok_and(|g| g.sense);
+    for sid in 0..body.topo().len_shells() as u32 {
+        if let Some(uses) = body.topo().shell_faces(ocad_topo::ShellId(sid))
+            && let Some(use_) = uses.iter().find(|u| u.face == face)
+        {
+            return base ^ !use_.sense.is_forward();
+        }
+    }
+    base
 }
 
 fn edges_of(body: &Body) -> Vec<ocad_topo::EdgeId> {

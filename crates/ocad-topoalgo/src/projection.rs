@@ -89,6 +89,12 @@ fn on_pole(surface: &Surface, p: Point3<f64>) -> bool {
             let axial = d.dot(&s.axis());
             axial.abs() > 0.0 && (d - axial * s.axis()).norm() <= 1.0e-12 * axial.abs()
         }
+        Surface::Revolution(s) => {
+            let d = p - s.origin;
+            let axial = d.dot(&s.dir);
+            let radial = d - axial * s.dir;
+            radial.norm() <= 1.0e-10 * (1.0 + p.coords.norm())
+        }
         _ => false,
     }
 }
