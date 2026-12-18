@@ -3872,6 +3872,19 @@ pub(crate) fn march_param_pair_split(
     march_param_pair_impl(a, b, t, None, true)
 }
 
+/// Normalized cross product of the two carriers' normals: zero where their
+/// tangent planes coincide.
+fn tangency_metric(d: &[Vector3<f64>; 4]) -> f64 {
+    let n1 = d[0].cross(&d[1]);
+    let n2 = d[2].cross(&d[3]);
+    let denom = n1.norm() * n2.norm();
+    if denom > 1.0e-300 {
+        n1.cross(&n2).norm() / denom
+    } else {
+        0.0
+    }
+}
+
 /// Residual of an exact tangency between two carrier surfaces: the 3D
 /// coincidence rows plus the normalized normal cross product. Its zeros
 /// are the points where the intersection curve reaches a tangent contact.
@@ -4503,6 +4516,8 @@ fn isolated_touch_from_candidate(
 fn record_walk_endpoint(
     sink: &mut Vec<Point3<f64>>,
     sink_m: &mut Vec<f64>,
+    sink_x: &mut Vec<[f64; 4]>,
+    params: [f64; 4],
     point: Point3<f64>,
     metric_value: f64,
     snap: f64,
@@ -4513,11 +4528,68 @@ fn record_walk_endpoint(
             if let Some(last_m) = sink_m.last_mut() {
                 *last_m = metric_value;
             }
+            if let Some(last_x) = sink_x.last_mut() {
+                *last_x = params;
+            }
             return;
         }
     }
     sink.push(point);
     sink_m.push(metric_value);
+    sink_x.push(params);
+}
+
+/// Refines each deep tangent minimum of a walked polyline onto the exact
+/// tangency point before the line is split there.
+fn refine_tangent_minima(
+    joint: &Joint<'_>,
+    line: &mut [Point3<f64>],
+    line_x: &mut [[f64; 4]],
+    line_m: &mut [f64],
+) {
+    if line.len() < 3 || line_x.len() != line.len() || line_m.len() != line.len() {
+        return;
+    }
+    let refine_one =
+        |line: &mut [Point3<f64>], line_x: &mut [[f64; 4]], line_m: &mut [f64], idx: usize| {
+            if let Some(tx) = refine_tangency(joint, &line_x[idx])
+                && let Some((pt, _, d)) = joint.eval(&tx)
+            {
+                let refined_m = tangency_metric(&d);
+                if refined_m < line_m[idx] {
+                    line[idx] = pt;
+                    line_x[idx] = tx;
+                    line_m[idx] = refined_m;
+                }
+            }
+        };
+    let last = line.len() - 1;
+    if line_m[0] < 1.0e-2 {
+        refine_one(line, line_x, line_m, 0);
+    }
+    if line_m[last] < 1.0e-2 {
+        refine_one(line, line_x, line_m, last);
+    }
+    let mut i = 1usize;
+    while i < last {
+        if line_m[i] >= 1.0e-2 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i + 1 < last && line_m[i + 1] < 1.0e-2 {
+            i += 1;
+        }
+        let end = i;
+        let mut best = start;
+        for j in start..=end {
+            if line_m[j] < line_m[best] {
+                best = j;
+            }
+        }
+        refine_one(line, line_x, line_m, best);
+        i = end + 1;
+    }
 }
 
 /// The loop-gap completion walk (a deliberate divergence from the
@@ -5019,16 +5091,7 @@ fn march_param_pair_impl(
         if covered(&lines, &indices, pa, seed_cover) {
             continue;
         }
-        let metric = |d: &[Vector3<f64>; 4]| -> f64 {
-            let n1 = d[0].cross(&d[1]);
-            let n2 = d[2].cross(&d[3]);
-            let denom = n1.norm() * n2.norm();
-            if denom > 1.0e-300 {
-                n1.cross(&n2).norm() / denom
-            } else {
-                0.0
-            }
-        };
+        let metric = tangency_metric;
         let seed_metric = joint.eval(seed).map(|(_, _, d)| metric(&d)).unwrap_or(1.0);
         let seed_tangent =
             seed_metric < TANGENT_SIN && tangency_null_direction(&joint, seed).is_some();
@@ -5036,6 +5099,8 @@ fn march_param_pair_impl(
         let mut backward: Vec<Point3<f64>> = Vec::new();
         let mut forward_m: Vec<f64> = Vec::new();
         let mut backward_m: Vec<f64> = Vec::new();
+        let mut forward_x: Vec<[f64; 4]> = Vec::new();
+        let mut backward_x: Vec<[f64; 4]> = Vec::new();
         // A closed forward walk makes the backward pass redundant.
         let mut closed = false;
         // The cadre hardness: a direction that lands on a non-periodic
@@ -5062,13 +5127,14 @@ fn march_param_pair_impl(
             if step_budget == 0 {
                 break;
             }
-            let (sink, sink_m) = if direction > 0.0 {
-                (&mut forward, &mut forward_m)
+            let (sink, sink_m, sink_x) = if direction > 0.0 {
+                (&mut forward, &mut forward_m, &mut forward_x)
             } else {
-                (&mut backward, &mut backward_m)
+                (&mut backward, &mut backward_m, &mut backward_x)
             };
             sink.push(pa);
             sink_m.push(seed_metric);
+            sink_x.push(*seed);
             let mut x = *seed;
             let seed_params = *seed;
             // The near-parallel zone (the tangent contact approach): once
@@ -5262,6 +5328,8 @@ fn march_param_pair_impl(
                             record_walk_endpoint(
                                 sink,
                                 sink_m,
+                                sink_x,
+                                x,
                                 pa_now,
                                 metric(&d_cand),
                                 extent * 1.0e-5,
@@ -5361,6 +5429,7 @@ fn march_param_pair_impl(
                             tangence_fired = true;
                             sink.push(pa_now);
                             sink_m.push(metric(&d_cand));
+                            sink_x.push(cand);
                             if direction > 0.0 {
                                 tail_hard = true;
                             } else {
@@ -5379,6 +5448,7 @@ fn march_param_pair_impl(
                                 tangence_fired = true;
                                 sink.push(pa_now);
                                 sink_m.push(metric(&d_cand));
+                                sink_x.push(cand);
                                 if direction > 0.0 {
                                     tail_hard = true;
                                 } else {
@@ -5397,6 +5467,7 @@ fn march_param_pair_impl(
                                 tangence_fired = true;
                                 sink.push(pa_now);
                                 sink_m.push(metric(&d_cand));
+                                sink_x.push(cand);
                                 if direction > 0.0 {
                                     tail_hard = true;
                                 } else {
@@ -5486,6 +5557,8 @@ fn march_param_pair_impl(
                                     record_walk_endpoint(
                                         sink,
                                         sink_m,
+                                        sink_x,
+                                        x,
                                         pa_end,
                                         metric(&d_end),
                                         extent * 1.0e-5,
@@ -5679,7 +5752,15 @@ fn march_param_pair_impl(
                         // crossing step stops near it, and the stored
                         // curve's two ends must meet (the reference's
                         // closed WLine).
-                        record_walk_endpoint(sink, sink_m, pa, seed_metric, extent * 1.0e-5);
+                        record_walk_endpoint(
+                            sink,
+                            sink_m,
+                            sink_x,
+                            seed_params,
+                            pa,
+                            seed_metric,
+                            extent * 1.0e-5,
+                        );
                         break; // closed the loop
                     }
                 }
@@ -5717,7 +5798,15 @@ fn march_param_pair_impl(
                     }
                 }
                 if on_border {
-                    record_walk_endpoint(sink, sink_m, pa_now, metric(&d_cand), extent * 1.0e-5);
+                    record_walk_endpoint(
+                        sink,
+                        sink_m,
+                        sink_x,
+                        x,
+                        pa_now,
+                        metric(&d_cand),
+                        extent * 1.0e-5,
+                    );
                 }
                 if tail_hard && direction > 0.0 || head_hard && direction < 0.0 {
                     break;
@@ -5725,6 +5814,7 @@ fn march_param_pair_impl(
                 stalled = 0;
                 sink.push(pa_now);
                 sink_m.push(metric(&d_cand));
+                sink_x.push(x);
                 // The line-span calibration (the reference's
                 // ComputePasInit): the ceilings rise toward twice pasMax
                 // times the walked line's own uv extent, with the 1%
@@ -5758,9 +5848,13 @@ fn march_param_pair_impl(
                                             if let Some(m) = sink_m.last_mut() {
                                                 *m = metric(&d_t);
                                             }
+                                            if let Some(last_x) = sink_x.last_mut() {
+                                                *last_x = tx;
+                                            }
                                         } else if dist < extent * 1.0e-3 {
                                             sink.push(pt);
                                             sink_m.push(metric(&d_t));
+                                            sink_x.push(tx);
                                         }
                                     }
                                     if direction > 0.0 {
@@ -5798,10 +5892,13 @@ fn march_param_pair_impl(
         }
         backward.reverse();
         backward_m.reverse();
+        backward_x.reverse();
         backward.extend(forward);
         backward_m.extend(forward_m);
+        backward_x.extend(forward_x);
         let mut line: Vec<Point3<f64>> = Vec::with_capacity(backward.len());
         let mut line_m: Vec<f64> = Vec::with_capacity(backward_m.len());
+        let mut line_x: Vec<[f64; 4]> = Vec::with_capacity(backward_x.len());
         for (idx, p) in backward.iter().enumerate() {
             if line
                 .last()
@@ -5809,6 +5906,7 @@ fn march_param_pair_impl(
             {
                 line.push(*p);
                 line_m.push(backward_m.get(idx).copied().unwrap_or(1.0));
+                line_x.push(backward_x.get(idx).copied().unwrap_or(*seed));
             }
         }
         // The dedup spacing above is coarser than the step collapse near a
@@ -5820,8 +5918,12 @@ fn march_param_pair_impl(
                 if let Some(m) = line_m.last_mut() {
                     *m = backward_m.last().copied().unwrap_or(*m);
                 }
+                if let (Some(last_x), Some(&x_last)) = (line_x.last_mut(), backward_x.last()) {
+                    *last_x = x_last;
+                }
             }
         }
+        refine_tangent_minima(&joint, &mut line, &mut line_x, &mut line_m);
         // A closed loop cut at the same periodic border point from both
         // directions is the reference's boundary-split closed WLine: keep
         // its two seed-to-border arcs separate (the reference returns one
@@ -6650,12 +6752,31 @@ mod tests {
     fn record_walk_endpoint_snaps_a_border_point_within_dedup_spacing() {
         let mut sink = vec![point![1.0, 0.0, 0.0019]];
         let mut metrics = vec![0.5];
-        record_walk_endpoint(&mut sink, &mut metrics, point![1.0, 0.0, 0.0], 0.9, 0.0038);
+        let mut params = vec![[0.0; 4]];
+        record_walk_endpoint(
+            &mut sink,
+            &mut metrics,
+            &mut params,
+            [1.0, 2.0, 3.0, 4.0],
+            point![1.0, 0.0, 0.0],
+            0.9,
+            0.0038,
+        );
         assert_eq!(sink, vec![point![1.0, 0.0, 0.0]]);
         assert_eq!(metrics, vec![0.9]);
-        record_walk_endpoint(&mut sink, &mut metrics, point![0.0, 0.0, 0.0], 0.1, 0.0038);
+        assert_eq!(params, vec![[1.0, 2.0, 3.0, 4.0]]);
+        record_walk_endpoint(
+            &mut sink,
+            &mut metrics,
+            &mut params,
+            [4.0, 3.0, 2.0, 1.0],
+            point![0.0, 0.0, 0.0],
+            0.1,
+            0.0038,
+        );
         assert_eq!(sink.len(), 2);
         assert_eq!(metrics, vec![0.9, 0.1]);
+        assert_eq!(params, vec![[1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0]]);
     }
 
     /// The bug29807 i5002 pair (two DRAW cones, one quasi-cylindrical):

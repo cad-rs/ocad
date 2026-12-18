@@ -3888,6 +3888,62 @@ mod march_tests {
         }
     }
 
+    /// Perpendicular tori meet at the four axis tangency points; the walked
+    /// pieces must end on those points, not at the near-tangent samples.
+    #[test]
+    fn perpendicular_tori_curves_end_at_the_tangency_points() {
+        use ocad_geom::Torus;
+        let origin = Point3::origin();
+        let x = Vector3::new(1.0, 0.0, 0.0);
+        let a = Torus::try_new(
+            origin,
+            x,
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            100.0,
+            20.0,
+        )
+        .unwrap();
+        let b = Torus::try_new(
+            origin,
+            x,
+            Vector3::new(0.0, 0.0, -1.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            100.0,
+            20.0,
+        )
+        .unwrap();
+        let r = intersect_analytic(
+            &AnalyticSurface::Torus(a),
+            &AnalyticSurface::Torus(b),
+            &tols(),
+        )
+        .unwrap();
+        let SurfacePairResult::Curves(curves) = r else {
+            panic!("expected curves, got {r:?}");
+        };
+        assert_eq!(curves.len(), 8);
+        let tangencies = [
+            Point3::new(120.0, 0.0, 0.0),
+            Point3::new(80.0, 0.0, 0.0),
+            Point3::new(-80.0, 0.0, 0.0),
+            Point3::new(-120.0, 0.0, 0.0),
+        ];
+        for curve in &curves {
+            let SectionCurve::Spline(spline) = curve else {
+                panic!("expected walked splines, got {curve:?}");
+            };
+            let (t0, t1) = spline.domain();
+            for t in [t0, t1] {
+                let p = spline.point(t).unwrap();
+                assert!(
+                    tangencies.iter().any(|q| (p - *q).norm() < 1e-8),
+                    "endpoint {p:?} is not a tangency point"
+                );
+            }
+        }
+    }
+
     /// Two equal oblique cylinders (the bug21750 configuration shape):
     /// the reference reports exactly two intersection curves.
     #[test]

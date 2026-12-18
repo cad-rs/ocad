@@ -8692,6 +8692,7 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 - FF 周期 seam 二分: `boundary_cuts` 只在周期 seam 两侧符号严格相反时二分, 排除闭合曲线端点零值样本造成的伪 seam 切点 (`bcommon_simple/J2`).
 - FF 面边界裁剪: 参考 `IntTools_FaceFace` 按真实面边拓扑分类交线, 且 `CorrectPlaneBoundaries` 只对 Cylinder/Cone/Torus 放大平面 UV 矩形 (不含 Sphere; rocct `libs/rocct-algo/src/bop/int_tools/face_face.rs` 同形移植). 我们的域裁剪用 UV 包围矩形近似面域, 当交线与单边面域的唯一边界边完全重合 (ZI1/ZI3 平面圆盘盖与截面圆) 时, 矩形切点会产生伪裁剪; 现仅在面仅有一条非退化边界边且交线采样全在该边上时跳过该面的矩形域裁剪, 保留另一面的正常裁剪。**偏离**: 未移植参考的完整面边拓扑裁剪, 以该受限条件避免影响矩形面/多边面的既有裁剪.
 - 解析 plane-cylinder 截面圆标架: 参考结果保留圆柱自身 `x_dir/y_dir` (OCCT `IntAna` 圆截面参数化), 不再按平面法向重造 `in_plane_frame`; 修正 `bfuse_simple/K7/K9` 圆柱 seam 与既有圆弧端点重合时的额外顶点. `intersect.rs` 的周期 admits 区间在无显式 seam cut 时合并首尾跨 0/2π 段, 保持跨 seam 角窗口的弧为单段.
+- marching 切线节点精度: 参考在切触区停步并以精确切触点作为分段端点 (OCCT `IntPatch_ImpImpIntersection` 的 tangent zone / WLine 切触处理; rocct `libs/rocct-algo/src/geomalgo/int_patch/imp_prm/i_walking.rs` 的 tangency 端点与 `compute_tangency`). 我们原 `tangent_split_ranges` 直接以采样点切分, torus-torus 在 `y=±z` 对称切触附近留下离奇异点约 1e-2 的端点, 造成双环面 fuse 多顶点/多边/多余 slit wire (ZP6 x1: V6/E13/W8). 现 `param_surface` 行走并行记录 4D 参数, 在拆分前对内部及首尾的深切触极小点调用既有 `refine_tangency` 精化到精确切触点; x1 达 V4/E12/W4/F4, 最终 V12/E36/W12/F12/S1, 与参考完全一致.
 - Builder 拓扑细节:
   - 全局细分仅使用被 region cycle 实际引用的顶点端点, 避免无关分裂点切割 seam;
   - 退化极边按 result piece 各自建边, 不再按极点合并 (`bcut_simple/A4/G4`);
@@ -8706,6 +8707,5 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 
 ### 96.2 结果与挂账
 
-- 拓扑断言通过: `bcommon_simple 83/83`, `bcut_simple 110/110`, `bfuse_simple 102/102`, `bopcommon_simple 374/374 (4 skip)`, `bopcut_simple 375/375 (4 skip)`, `boptuc_simple 373/373`, `bopfuse_simple 374/375`。
-- 剩余: `bopfuse_simple/ZP6` (三个互相垂直 `ptorus` 的 fuse; 参考脚本自身标注 TODO CR33225 面积挂账; 我方 torus 周期 u/v 面域环分解仍与参考 12 面/36 边/12 顶点不一致, 需按 torus 双周期面域专项对齐)。
+- 拓扑断言通过: `bcommon_simple 83/83`, `bcut_simple 110/110`, `bfuse_simple 102/102`, `bopcommon_simple 374/374 (4 skip)`, `bopcut_simple 375/375 (4 skip)`, `boptuc_simple 373/373`, `bopfuse_simple 375/375` (含 ZP6 三环面 fuse).
 - complex/非布尔网格参考拓扑仍待后续补齐并推进。
