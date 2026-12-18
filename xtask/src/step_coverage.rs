@@ -149,6 +149,12 @@ const READ: &[&str] = &[
     "surface_style_fill_area",
     "fill_area_style",
     "fill_area_style_colour",
+    "draughting_pre_defined_colour",
+    "presentation_style_by_context",
+    "curve_style",
+    "surface_style_rendering",
+    "surface_style_rendering_with_properties",
+    "surface_style_transparent",
     // PMI / GD&T (dimensions, tolerances, datums, annotation-plane links).
     "geometric_tolerance",
     "geometric_tolerance_with_datum_reference",
@@ -527,17 +533,13 @@ const IGNORE: &[&str] = &[
     "ratio_unit",
     "volume_unit",
     // Visual presentation metadata skipped by design.
-    "draughting_pre_defined_colour",
     "colour",
-    "curve_style",
     "curve_style_font",
     "curve_style_font_pattern",
     "externally_defined_text_font",
     "point_style",
     "surface_style_boundary",
     "surface_style_parameter_line",
-    "surface_style_rendering_with_properties",
-    "surface_style_transparent",
     "surface_texture_representation",
     "presented_item_representation",
     "applied_presented_item",
@@ -639,6 +641,9 @@ const WRITE: &[&str] = &[
     "surface_style_fill_area",
     "fill_area_style",
     "fill_area_style_colour",
+    "surface_style_rendering",
+    "surface_style_rendering_with_properties",
+    "surface_style_transparent",
 ];
 
 /// The tracked status of one entity.
@@ -1196,6 +1201,7 @@ fn family_of(keyword: &str) -> &'static str {
         "presentation_layer_assignment",
         "colour_rgb",
         "presentation_style_assignment",
+        "presentation_style_by_context",
         "surface_style_usage",
         "surface_side_style",
         "surface_style_fill_area",
@@ -1209,6 +1215,7 @@ fn family_of(keyword: &str) -> &'static str {
         "point_style",
         "surface_style_boundary",
         "surface_style_parameter_line",
+        "surface_style_rendering",
         "surface_style_rendering_with_properties",
         "surface_style_transparent",
         "text_style",
@@ -1461,6 +1468,23 @@ mod tests {
         assert_eq!(
             classify("advanced_brep_shape_representation"),
             (Status::Read, "assembly")
+        );
+        assert_eq!(
+            classify("draughting_pre_defined_colour"),
+            (Status::Read, "style")
+        );
+        assert_eq!(classify("curve_style"), (Status::Read, "style"));
+        assert_eq!(
+            classify("surface_style_rendering_with_properties"),
+            (Status::Read, "style")
+        );
+        assert_eq!(
+            classify("surface_style_transparent"),
+            (Status::Read, "style")
+        );
+        assert_eq!(
+            classify("presentation_style_by_context"),
+            (Status::Read, "style")
         );
     }
 

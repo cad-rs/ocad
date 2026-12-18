@@ -166,7 +166,7 @@ impl Default for StepWriteOptions {
     }
 }
 
-/// One body with its export name and optional fill colour.
+/// One body with its export name and optional appearance.
 #[derive(Debug, Clone)]
 pub struct StepPart {
     /// Body to export.
@@ -175,6 +175,9 @@ pub struct StepPart {
     pub name: String,
     /// Optional RGB fill colour (components in `0..=1`).
     pub colour: Option<[f64; 3]>,
+    /// Optional transparency in `0..=1` (0 opaque, 1 invisible); requires
+    /// `colour` and is written as a surface rendering property.
+    pub transparency: Option<f64>,
 }
 
 impl<'a> From<&'a Body> for StepPart {
@@ -183,6 +186,7 @@ impl<'a> From<&'a Body> for StepPart {
             body: body.clone(),
             name: String::new(),
             colour: None,
+            transparency: None,
         }
     }
 }
@@ -432,6 +436,17 @@ impl Context {
                     return Err(WriteError::NonFinite("colour"));
                 }
             }
+            if let Some(transparency) = part.transparency {
+                if !transparency.is_finite() {
+                    return Err(WriteError::NonFinite("transparency"));
+                }
+                if !(0.0..=1.0).contains(&transparency) {
+                    return Err(WriteError::Invalid("transparency"));
+                }
+                if part.colour.is_none() {
+                    return Err(WriteError::Invalid("transparency without colour"));
+                }
+            }
             let body_items = if self.options.tessellated {
                 self.write_tessellated_body(&part.body, &part.name)?
             } else {
@@ -449,7 +464,7 @@ impl Context {
             }
             items.extend(part_items.iter().copied());
             if let Some(colour) = part.colour {
-                self.style_items(&part_items, colour)?;
+                self.style_items(&part_items, colour, part.transparency)?;
             }
             self.any_geometry = true;
         }
@@ -760,7 +775,12 @@ impl Context {
         self.builder.axis2(origin, z, x)
     }
 
-    fn style_items(&mut self, items: &[u64], colour: [f64; 3]) -> Result<(), WriteError> {
+    fn style_items(
+        &mut self,
+        items: &[u64],
+        colour: [f64; 3],
+        transparency: Option<f64>,
+    ) -> Result<(), WriteError> {
         if items.is_empty() {
             return Ok(());
         }
@@ -779,9 +799,21 @@ impl Context {
         let surface = self
             .builder
             .add(format!("SURFACE_STYLE_FILL_AREA(#{fill})"));
+        let side_items = if let Some(transparency) = transparency {
+            let value = self.builder.real(transparency)?;
+            let transparent = self
+                .builder
+                .add(format!("SURFACE_STYLE_TRANSPARENT({value})"));
+            let rendering = self.builder.add(format!(
+                "SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.NORMAL_SHADING.,#{rgb},(#{transparent}))"
+            ));
+            format!("#{surface},#{rendering}")
+        } else {
+            format!("#{surface}")
+        };
         let side = self
             .builder
-            .add(format!("SURFACE_SIDE_STYLE('',(#{surface}))"));
+            .add(format!("SURFACE_SIDE_STYLE('',({side_items}))"));
         let usage = self
             .builder
             .add(format!("SURFACE_STYLE_USAGE(.BOTH.,#{side})"));
@@ -2525,6 +2557,7 @@ mod tests {
             body,
             name: "plate 'A' Ω".to_string(),
             colour: Some([0.25, 0.5, 0.75]),
+            transparency: None,
         };
         let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
         let mut driver = Driver::new();
@@ -2554,11 +2587,66 @@ mod tests {
             body,
             name: String::new(),
             colour: Some([1.5, 0.0, 0.0]),
+            transparency: None,
         };
         assert_eq!(
             write_parts(&[part], &StepWriteOptions::default()),
             Err(WriteError::NonFinite("colour"))
         );
+        let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let part = StepPart {
+            body,
+            name: String::new(),
+            colour: Some([0.25, 0.5, 0.75]),
+            transparency: Some(1.5),
+        };
+        assert_eq!(
+            write_parts(&[part], &StepWriteOptions::default()),
+            Err(WriteError::Invalid("transparency"))
+        );
+        let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let part = StepPart {
+            body,
+            name: String::new(),
+            colour: None,
+            transparency: Some(0.5),
+        };
+        assert_eq!(
+            write_parts(&[part], &StepWriteOptions::default()),
+            Err(WriteError::Invalid("transparency without colour"))
+        );
+    }
+
+    #[test]
+    fn writes_part_transparency_and_reads_back_surface_style() {
+        let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let part = StepPart {
+            body,
+            name: "glass".to_string(),
+            colour: Some([0.25, 0.5, 0.75]),
+            transparency: Some(0.4),
+        };
+        let text = write_parts(&[part], &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("SURFACE_STYLE_TRANSPARENT("));
+        assert!(text.contains("SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.NORMAL_SHADING.,"));
+        let mut driver = Driver::new();
+        let mut mapper = GeometryMapper::new();
+        driver.feed(text.as_bytes(), &mut mapper).unwrap();
+        driver.finish(&mut mapper).unwrap();
+        let file = mapper.finalize().unwrap();
+        let solid = file.solids[0].id;
+        let styled = &file.metadata().styled_items[0];
+        assert_eq!(styled.item, solid);
+        assert_eq!(styled.surface_styles.len(), 1);
+        let style = &styled.surface_styles[0];
+        assert_eq!(style.side, crate::SurfaceSide::Both);
+        let fill = style.fill.as_ref().unwrap();
+        assert_eq!(fill.rgb, Some([0.25, 0.5, 0.75]));
+        assert_eq!(
+            style.rendering.as_ref().unwrap().rgb,
+            Some([0.25, 0.5, 0.75])
+        );
+        assert_eq!(style.transparency, Some(0.4));
     }
 
     /// A planar face with one pcurved edge (two seam branches in the file,
@@ -2904,6 +2992,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 body: base,
                 name: "base".to_string(),
                 colour: None,
+                transparency: None,
             }],
             children: vec![StepOccurrence {
                 child: StepProduct {
@@ -2913,6 +3002,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                         body: post,
                         name: "post".to_string(),
                         colour: None,
+                        transparency: None,
                     }],
                     children: Vec::new(),
                 },

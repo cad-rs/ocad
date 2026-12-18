@@ -45,6 +45,7 @@ pub fn healthy_box_text() -> String {
         body,
         name: String::new(),
         colour: None,
+        transparency: None,
     };
     ocad_step::write_parts(&[part], &StepWriteOptions::default()).unwrap()
 }
@@ -459,6 +460,7 @@ pub fn heal_case(case: &str, text: &str) -> (CaseRow, String) {
         body: healed.body.clone(),
         name: String::new(),
         colour: None,
+        transparency: None,
     };
     let out = match ocad_step::write_parts(&[part], &StepWriteOptions::default()) {
         Ok(text) => text,

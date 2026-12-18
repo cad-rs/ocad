@@ -65,6 +65,7 @@ fn build_definition(
             body,
             name: String::new(),
             colour: None,
+            transparency: None,
         })
         .collect();
     let mut children = Vec::new();

@@ -126,7 +126,10 @@ pub use mapping::{
     MappedItemRecord, MappingModel, MappingTransform, MappingTransform2D, RepresentationMapRecord,
 };
 pub use mapping_write::{write_mapping_step, write_mapping_step_with_external};
-pub use metadata::{ColourRgb, LayerRecord, MetadataModel, StyledItemRecord};
+pub use metadata::{
+    ColourRgb, CurveStyleRecord, LayerRecord, MetadataModel, StyleColour, StyledItemRecord,
+    SurfaceSide, SurfaceStyleRecord, pre_defined_colour_rgb,
+};
 pub use parser::{Driver, Entity, EntitySink, Param};
 pub use pmi::{
     AngularSelection, MaterialRequirement, PmiAnnotationPlane, PmiAttachment, PmiCharacterizedItem,

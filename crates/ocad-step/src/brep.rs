@@ -5044,6 +5044,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             body,
             name: String::new(),
             colour: None,
+            transparency: None,
         };
         let out =
             crate::write::write_parts(&[part], &crate::write::StepWriteOptions::default()).unwrap();
@@ -5408,6 +5409,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
                     body,
                     name: String::new(),
                     colour: None,
+                    transparency: None,
                 }],
                 &crate::write::StepWriteOptions::default(),
             )
@@ -5597,6 +5599,7 @@ ENDSEC;\nEND-ISO-10303-21;\n",
                 body: body.clone(),
                 name: String::new(),
                 colour: None,
+                transparency: None,
             })
             .collect();
         let text = write_parts(&parts, &StepWriteOptions::default()).expect("write");

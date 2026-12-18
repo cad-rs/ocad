@@ -2093,6 +2093,7 @@ fn write_roundtrip_part(
                     body: body.clone(),
                     name: String::new(),
                     colour: None,
+                    transparency: None,
                 })
                 .collect();
             match ocad_step::write_parts(&parts, &ocad_step::StepWriteOptions::default()) {
