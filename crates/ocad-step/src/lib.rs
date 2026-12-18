@@ -21,6 +21,7 @@ pub mod error;
 pub mod fea;
 pub mod fea_write;
 pub mod feature;
+pub mod feature_history;
 pub mod feature_write;
 pub mod geom;
 pub mod kinematics;
@@ -82,6 +83,10 @@ pub use feature::{
     FeatureShapeAspectKind, FeatureShapeAspectRecord, FunctionalParametricHistoryModelRecord,
     ImportedReferenceElementRecord, MakeFromUsageOptionRecord, OperationSequenceRecord,
     ParametricExtrudedFaceSolidRecord, ProductDefinitionFormationRelationshipRecord,
+};
+pub use feature_history::{
+    FeatureHistoryEvaluation, FeatureIssue, FeatureIssueKind, FeatureOperation,
+    FeatureOperationKind,
 };
 pub use feature_write::{write_feature_step, write_feature_step_with_external};
 pub use geom::{
