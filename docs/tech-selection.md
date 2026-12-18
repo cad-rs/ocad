@@ -8550,3 +8550,41 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
   球面绕极环面积固定纬度范围 `[-π/2,π/2]` 与 2π 周期; 定向扫掠上限触发时
   仅记录 trace, 斜交退化分区仍可能留下未消解方向冲突; 平面圆弧 uv 角变换
   假定圆与平面共面, 非共面圆不进入该分支.
+
+## 94. bcut_complex B/C 组: 同载体薄片/实体包含 Cut 与空结果接受 (2026-12-18)
+
+### 94.1 参考 (规则 6, 只读)
+
+- 本片仍是几何引擎层, 按分层约定对照 OCCT: 同载体薄片/面片的包含与挖孔
+  对照 `BOPAlgo_BuilderFace` 的环重建与 `BOPAlgo_BuilderSolid` 的壳装配,
+  结果空集接受语义对照参考 `BRepAlgoAPI_Cut`/`BOPAlgo_BuildShape` 的空
+  结果形态; 面域包含判定沿用 `BRepClass_FaceClassifier`/`IntTools_FClass2d`
+  的 2D 环链语义 (§85/§93).
+- 薄片包含与共同球载体的判定复用已有顺序探针 (probes) 与记录的分歧, 未新增
+  自创几何谓词.
+
+### 94.2 落地
+
+1. `crates/ocad-modeling/src/boolean.rs`:
+   - 重建后的空结果在 `validate` 中接受 (阶段 4.5 的 material-lost 守卫已
+     负责拒绝真正丢料的空集), 修复 B1/B3/B5/C2/C4/C8 等合法空 cut.
+   - `sheet_same_carrier_containment` 扩展到 `Cut`: 严格包含且边界不相交的
+     同载体薄片, B 在 A 内时把 B 的环反向后追加为 A 面的内环 (控孔面);
+     A 在 B 内时返回空体; B4/C3 等面积与拓扑恢复.
+   - 同载体实体包含 `same_carrier_solid_containment` 增加 Cut 分支: A 在 B
+     内返回空体 (C6/C8); B 在 A 内走 `cut_contained_same_carrier`, 对严格
+     包含的同载体面把 B 边界环反向焊为 A 面的孔环, 其余 B 面翻环作为内腔壁
+     (C5); 同载体面边界接触/重合不满足严格包含时回退旧分区流水线 (C7).
+   - 同载体面的内点保留判定取消球面排除: 球面重叠区
+     也按材料侧/空侧与同载体判定处理 (C6 及同球面重叠区域).
+2. 语料结果: `bcut_complex` 的 B1-B9、C1-C9、D1-D7 已通过 (D8/D9/E9 仍挂账).
+
+### 94.3 分歧/挂账
+
+- 同载体 Cut 快速路径仅覆盖单面薄片/单壳实体且匹配面边界严格位于对象面域内;
+  边界接触/重合 (如 C7 的球面/平面楔) 仍交回通用分区流水线, 不维护第二套
+  布尔拓扑器.
+- `same_carrier_surface` 的平面同载体判定要求同向法向与同平面偏移, 反向共面
+  或参数化不同的载体暂交回通用路径.
+- D8/D9 为同载体多面重复边验证失败 (边使用 4 次), E9 为 RLE 恢复体面积偏差,
+  均留待后续切片.

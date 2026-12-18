@@ -560,7 +560,7 @@ pub(crate) fn same_carrier_solid_containment(
     b: &Body,
     t: &Tolerances,
 ) -> Option<Body> {
-    if !matches!(op, BoolOp::Common | BoolOp::Fuse) {
+    if !matches!(op, BoolOp::Common | BoolOp::Fuse | BoolOp::Cut) {
         return None;
     }
     if a.solid_faces(SolidId(0)).is_err() || b.solid_faces(SolidId(0)).is_err() {
@@ -631,27 +631,214 @@ pub(crate) fn same_carrier_solid_containment(
     let (b_inside, _b_on, b_outside) = tally(&pb, a)?;
     let (a_inside, _a_on, a_outside) = tally(&pa, b)?;
     if b_outside == 0 && b_inside > 0 && a_outside > 0 {
-        return Some(match op {
-            BoolOp::Common => b.clone(),
-            BoolOp::Fuse => a.clone(),
-            _ => return None,
-        });
+        return match op {
+            BoolOp::Common => Some(b.clone()),
+            BoolOp::Fuse => Some(a.clone()),
+            BoolOp::Cut => cut_contained_same_carrier(a, b, t),
+        };
     }
     if a_outside == 0 && a_inside > 0 && b_outside > 0 {
         return Some(match op {
             BoolOp::Common => a.clone(),
             BoolOp::Fuse => b.clone(),
-            _ => return None,
+            BoolOp::Cut => Body::new(),
         });
     }
     None
+}
+
+fn same_carrier_surface(a: &Surface, b: &Surface, t: &Tolerances) -> bool {
+    match (a, b) {
+        (Surface::Sphere(sa), Surface::Sphere(sb)) => {
+            let eps = 1.0e-8 * sa.radius().max(sb.radius()).max(1.0);
+            (sa.center() - sb.center()).norm() <= eps && (sa.radius() - sb.radius()).abs() <= eps
+        }
+        (Surface::Plane(pa), Surface::Plane(pb)) => {
+            let na = pa.normal();
+            let nb = pb.normal();
+            if na.dot(&nb) < 1.0 - t.angular {
+                return false;
+            }
+            let offset = na.dot(&(pa.origin() - pb.origin()));
+            offset.abs() <= 1.0e-7 * pa.origin().coords.norm().max(1.0)
+        }
+        _ => false,
+    }
+}
+
+fn remap_loop(
+    loop_: &Loop,
+    emap: &BTreeMap<ocad_topo::EdgeId, ocad_topo::EdgeId>,
+    reverse: bool,
+) -> Option<Loop> {
+    let mut uses: Vec<EdgeUse> = loop_
+        .uses
+        .iter()
+        .map(|use_| {
+            Some(EdgeUse {
+                edge: *emap.get(&use_.edge)?,
+                sense: use_.sense,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if reverse {
+        uses.reverse();
+        for use_ in uses.iter_mut() {
+            use_.sense = use_.sense.flipped();
+        }
+    }
+    Some(Loop { uses })
+}
+
+fn copy_body_geometry(
+    src: &Body,
+    builder: &mut BodyBuilder,
+    t: &Tolerances,
+) -> Option<(
+    BTreeMap<VertexId, VertexId>,
+    BTreeMap<ocad_topo::EdgeId, ocad_topo::EdgeId>,
+)> {
+    let mut vmap = BTreeMap::new();
+    for index in 0..src.topo().len_vertices() as u32 {
+        let vertex = VertexId(index);
+        vmap.insert(vertex, builder.add_vertex(src.point(vertex).ok()?));
+    }
+    let mut emap = BTreeMap::new();
+    for index in 0..src.topo().len_edges() as u32 {
+        let edge = ocad_topo::EdgeId(index);
+        let geometry = src.edge(edge).ok()?;
+        let start = src.topo().edge_start(edge)?;
+        let end = src.topo().edge_end(edge)?;
+        let mapped = if geometry.degenerated {
+            builder.add_degenerated_edge(vmap[&start], t).ok()?
+        } else {
+            builder
+                .add_edge_unchecked(
+                    geometry.curve.clone(),
+                    geometry.range,
+                    vmap[&start],
+                    vmap[&end],
+                    geometry.tolerance,
+                )
+                .ok()?
+        };
+        emap.insert(edge, mapped);
+    }
+    Some((vmap, emap))
+}
+
+/// Cut a tool strictly inside the object while the two solids share a
+/// carrier face: the tool face boundary becomes a hole in the matching
+/// object face, and the tool's remaining faces close the cavity.
+fn cut_contained_same_carrier(a: &Body, b: &Body, t: &Tolerances) -> Option<Body> {
+    let a_faces = a.solid_faces(SolidId(0)).ok()?;
+    let b_faces = b.solid_faces(SolidId(0)).ok()?;
+    let mut builder = BodyBuilder::new();
+    let (_, a_edges) = copy_body_geometry(a, &mut builder, t)?;
+    let (_, b_edges) = copy_body_geometry(b, &mut builder, t)?;
+    let mut consumed = vec![false; b_faces.len()];
+    let mut out_faces = Vec::new();
+    for a_use in a_faces {
+        let ga = a.face(a_use.face).ok()?;
+        let a_loops = a.topo().face_loops(a_use.face)?;
+        let mut matched = None;
+        for (bi, b_use) in b_faces.iter().enumerate() {
+            if consumed[bi] {
+                continue;
+            }
+            let gb = b.face(b_use.face).ok()?;
+            if !same_carrier_surface(&ga.surface, &gb.surface, t) {
+                continue;
+            }
+            let b_loops = b.topo().face_loops(b_use.face)?;
+            let mut samples = Vec::new();
+            for loop_ in b_loops {
+                let mut counts: BTreeMap<ocad_topo::EdgeId, usize> = BTreeMap::new();
+                for use_ in &loop_.uses {
+                    *counts.entry(use_.edge).or_default() += 1;
+                }
+                for use_ in &loop_.uses {
+                    if counts.get(&use_.edge).copied().unwrap_or(0) > 1 {
+                        continue;
+                    }
+                    let edge = b.edge(use_.edge).ok()?;
+                    if edge.degenerated {
+                        continue;
+                    }
+                    for k in 1..=8 {
+                        let param = edge.range.0 + (edge.range.1 - edge.range.0) * k as f64 / 9.0;
+                        if let Ok(p) = edge.curve.point(param) {
+                            samples.push(p);
+                        }
+                    }
+                }
+            }
+            if samples.is_empty() {
+                continue;
+            }
+            let strictly_inside = samples.iter().all(|&p| {
+                ocad_topoalgo::surface_to_uv(&ga.surface, p)
+                    .ok()
+                    .and_then(|(u, v)| ocad_topoalgo::point_in_domain(a, a_use.face, u, v, t).ok())
+                    == Some(ocad_topoalgo::DomainSide::Inside)
+            });
+            if !strictly_inside {
+                return None;
+            }
+            matched = Some(bi);
+            break;
+        }
+        let mut loops: Vec<Loop> = a_loops
+            .iter()
+            .map(|l| remap_loop(l, &a_edges, false))
+            .collect::<Option<Vec<_>>>()?;
+        let mut outer = ga.outer.clone();
+        if let Some(bi) = matched {
+            consumed[bi] = true;
+            let b_loops = b.topo().face_loops(b_faces[bi].face)?;
+            loops.extend(
+                b_loops
+                    .iter()
+                    .map(|l| remap_loop(l, &b_edges, true))
+                    .collect::<Option<Vec<_>>>()?,
+            );
+            outer.resize(loops.len(), false);
+        }
+        let face = builder.add_face_unchecked(ga.surface.clone(), ga.sense, loops, t);
+        builder.set_face_outer(face, outer).ok()?;
+        out_faces.push(ocad_topo::FaceUse {
+            face,
+            sense: a_use.sense,
+        });
+    }
+    for (bi, b_use) in b_faces.iter().enumerate() {
+        if consumed[bi] {
+            continue;
+        }
+        let gb = b.face(b_use.face).ok()?;
+        let b_loops = b.topo().face_loops(b_use.face)?;
+        let loops = b_loops
+            .iter()
+            .map(|l| remap_loop(l, &b_edges, true))
+            .collect::<Option<Vec<_>>>()?;
+        let face = builder.add_face_unchecked(gb.surface.clone(), gb.sense, loops, t);
+        out_faces.push(ocad_topo::FaceUse {
+            face,
+            sense: b_use.sense,
+        });
+    }
+    let mut shell_t = *t;
+    shell_t.linear = operand_shell_tolerance(a, b).ok()?;
+    let shell = builder.add_shell(out_faces, &shell_t).ok()?;
+    builder.add_solid(shell).ok()?;
+    Some(builder.build())
 }
 
 /// Single-face sheet containment on one spherical carrier: when no
 /// boundary crosses and one patch lies wholly inside the other, the
 /// common/fuse result is the contained/larger face itself.
 fn sheet_same_carrier_containment(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Option<Body> {
-    if !matches!(op, BoolOp::Common | BoolOp::Fuse) {
+    if !matches!(op, BoolOp::Common | BoolOp::Fuse | BoolOp::Cut) {
         return None;
     }
     if faces_of(a).len() != 1 || faces_of(b).len() != 1 {
@@ -719,17 +906,101 @@ fn sheet_same_carrier_containment(op: BoolOp, a: &Body, b: &Body, t: &Tolerances
         return Some(match op {
             BoolOp::Common => b.clone(),
             BoolOp::Fuse => a.clone(),
-            _ => return None,
+            BoolOp::Cut => cut_sheet_hole(a, fa, b, fb, t)?,
         });
     }
     if a_in_b && b_has_out && !b_in_a {
         return Some(match op {
             BoolOp::Common => a.clone(),
             BoolOp::Fuse => b.clone(),
-            _ => return None,
+            BoolOp::Cut => Body::new(),
         });
     }
     None
+}
+
+/// Copies one sheet face's loops into `builder`, returning the remapped
+/// loops. `reverse` flips every loop's traversal (the hole sense of an
+/// enclosed sheet boundary).
+fn copy_sheet_loops(
+    src: &Body,
+    face: FaceId,
+    builder: &mut BodyBuilder,
+    reverse: bool,
+    t: &Tolerances,
+) -> Option<Vec<Loop>> {
+    let loops = src.topo().face_loops(face)?;
+    let mut vmap: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+    for index in 0..src.topo().len_vertices() as u32 {
+        let vertex = VertexId(index);
+        let point = src.point(vertex).ok()?;
+        vmap.insert(vertex, builder.add_vertex(point));
+    }
+    let mut emap: BTreeMap<ocad_topo::EdgeId, ocad_topo::EdgeId> = BTreeMap::new();
+    let mut out = Vec::with_capacity(loops.len());
+    for loop_ in loops {
+        let mut uses = Vec::with_capacity(loop_.uses.len());
+        for use_ in &loop_.uses {
+            let edge = if let Some(&mapped) = emap.get(&use_.edge) {
+                mapped
+            } else {
+                let geometry = src.edge(use_.edge).ok()?;
+                let start = src.topo().edge_start(use_.edge)?;
+                let end = src.topo().edge_end(use_.edge)?;
+                let mapped = if geometry.degenerated {
+                    builder.add_degenerated_edge(vmap[&start], t).ok()?
+                } else {
+                    builder
+                        .add_edge_unchecked(
+                            geometry.curve.clone(),
+                            geometry.range,
+                            vmap[&start],
+                            vmap[&end],
+                            geometry.tolerance,
+                        )
+                        .ok()?
+                };
+                emap.insert(use_.edge, mapped);
+                mapped
+            };
+            uses.push(EdgeUse {
+                edge,
+                sense: use_.sense,
+            });
+        }
+        out.push(Loop { uses });
+    }
+    if reverse {
+        for loop_ in out.iter_mut() {
+            loop_.uses.reverse();
+            for use_ in loop_.uses.iter_mut() {
+                use_.sense = Sense::from_bool(!use_.sense.is_forward());
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Cuts an enclosed same-carrier sheet patch out of the outer sheet: one
+/// face carrying the outer loops plus the inner boundary loops reversed as
+/// holes.
+fn cut_sheet_hole(
+    outer: &Body,
+    outer_face: FaceId,
+    inner: &Body,
+    inner_face: FaceId,
+    t: &Tolerances,
+) -> Option<Body> {
+    let geometry = outer.face(outer_face).ok()?;
+    let mut builder = BodyBuilder::new();
+    let mut loops = copy_sheet_loops(outer, outer_face, &mut builder, false, t)?;
+    let holes = copy_sheet_loops(inner, inner_face, &mut builder, true, t)?;
+    loops.extend(holes);
+    let mut outer_flags = geometry.outer.clone();
+    outer_flags.resize(loops.len(), false);
+    let face = builder.add_face_unchecked(geometry.surface.clone(), geometry.sense, loops, t);
+    builder.set_face_outer(face, outer_flags).ok()?;
+    Some(builder.build())
 }
 
 /// Coincident spherical faces need a parametrization whose poles and seam
@@ -7004,7 +7275,6 @@ fn region_kept(
                     let other_void = state(other, void_probe)?;
                     if other_state == PointClass::Inside
                         && other_void == PointClass::Outside
-                        && !matches!(geometry.surface, Surface::Sphere(_))
                         && body_has_same_carrier_at(other, &geometry.surface, witness, t)
                     {
                         let keep = match op {
@@ -7501,8 +7771,10 @@ fn validate(body: &Body, _t: &Tolerances, sheet_result: bool) -> Result<(), Bool
         Ok(uses) => uses.iter().map(|use_| use_.face).collect(),
         Err(_) => faces_of(body),
     };
+    // An empty result is legal once the material-lost guard has passed;
+    // the relation arms and the pipeline's empty cut both serve it.
     if faces.is_empty() {
-        return Err(BoolError::InvalidResult("empty result".into()));
+        return Ok(());
     }
     // Every edge exactly once per direction: a closed, consistently
     // oriented shell.
