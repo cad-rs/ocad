@@ -1225,6 +1225,17 @@ impl Body {
         Some(pcurve_uv(pcurve, t))
     }
 
+    /// Replaces one face's carrying surface (used when re-choosing a
+    /// periodic carrier frame without changing its geometry).
+    pub fn set_face_surface(&mut self, face: FaceId, surface: Surface) -> Result<(), BodyError> {
+        let entry = self
+            .faces
+            .get_mut(face.0 as usize)
+            .ok_or(BodyError::Missing)?;
+        entry.surface = surface;
+        Ok(())
+    }
+
     /// Sets the rectangular UV restriction carried beside a face.
     pub fn set_face_window(
         &mut self,

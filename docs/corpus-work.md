@@ -814,3 +814,14 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored
   wire 容器 Fuse 的参考 lprops 次数长度覆写.
 - 回归: `pf_staged` 2/2, `builder_staged` 3/3, `ocad-draw --lib` 147.
 - 剩余: `*_complex` 重合面接触与长耗时案; 其余布尔/命令网格待续.
+
+
+### 2026-12-18 复杂球面同域布尔首片
+
+- 命令: `OCAD_CORPUS_FILTER=boolean/<grid> cargo test -p ocad-draw --test corpus_case corpus_grid_sweep -- --nocapture`.
+- 结果: `bcommon_complex` 12 pass / 11 fail / 2 data skip (A1-A9, B1-B3 翻绿);
+  simple 三网格保持 80/0/3, 68/0/42, 76/0/26; 2D 七网格保持 0 fail.
+- 修复: 异面圆对交; 圆参数区间不夹回 2π 并展开到边范围; 同域球面边界弧
+  窗口/接缝跳过/边面命中过滤; 球面框架重选与三维内侧见证; 片/实体同载体
+  包含快路径.
+- 挂账: B4-B9 结果边闭合错; C2/C4-C7 空结果; bcut/bfuse complex 未扫.

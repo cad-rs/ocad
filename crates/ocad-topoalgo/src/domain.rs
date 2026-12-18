@@ -1322,9 +1322,13 @@ impl SweptFaceDomain {
                 let forward = use_.sense.is_forward();
                 let mut use_chain: Vec<(f64, f64, bool)> = Vec::new();
 
-                const SAMPLES: usize = 32;
-                for k in 0..=SAMPLES {
-                    let step = k as f64 / SAMPLES as f64;
+                let samples = if matches!(surface, Surface::Sphere(_)) {
+                    512usize
+                } else {
+                    32usize
+                };
+                for k in 0..=samples {
+                    let step = k as f64 / samples as f64;
                     let step = if forward { step } else { 1.0 - step };
                     let tt = edge_geometry.range.0
                         + (edge_geometry.range.1 - edge_geometry.range.0) * step;

@@ -8288,3 +8288,58 @@ pending; 冒烟最终体计数一致); `cargo test -p ocad-modeling --lib`:
 `cargo test -p ocad-topoalgo --test pf_staged` 2/2 (77 案);
 `cargo test -p ocad-modeling --test builder_staged` 3/3 (77 案);
 `cargo test -p ocad-draw --lib` 147; 上述 2D/simple 网格扫描 0 fail.
+
+
+## 89. 复杂球面/平面布尔: 三维异面圆求交、球面同域边界与片包含 (2026-12-18)
+
+### 89.1 参考 (规则 6, 只读)
+
+- 几何语义以本机参考运行时 (OCCT 8.0.2 DRAW) 的 `bcommon_complex` 输出
+  为准; 球面同域面 (同球心半径的两个球面片/实体) 以对方边界作为压印,
+  解析线/圆仍走 `ocad-geomalgo::curve_curve`, 异面圆对交按参考
+  `IntAna_CircleCircle` 形态 (两平面交线 + 二次径向根) 扩展.
+- 球面域分类与边界采样沿用 `ocad-topoalgo::domain` 的立体投影/绕数
+  (`SweptFaceDomain::classify_sphere`); 面包含关系用实体/面边界探针.
+- 命令面沿用既有 DRAW 还原/布尔契约; 无新增公开命令.
+
+### 89.2 落地
+
+1. `crates/ocad-geomalgo/src/curve_curve.rs`: 三维圆对交支持异面圆:
+   求两圆平面交线, 在该线上解径向二次根并双圆残差过滤; 平行异面圆
+   先按平面偏移判空 (原实现只看圆心距). 单测 +2 (`skew_plane_circles...`,
+   `parallel_planes_do_not_intersect...`).
+2. `crates/ocad-modeling/src/boolean.rs`:
+   - 周期曲线区间: 仅对样条/裁剪/偏移载体做参数域夹紧, 圆不再被折回
+     `[0,2π)`; 边参数投影对圆按整周期展开到声明范围 (修长弧/跨 2π 边).
+   - 同域球面边界压印: 边界曲线挂到对侧宿主面, 保留源边弧窗口
+     (`SectionData.window`), 跳过同线环内的接缝边/退化边; 跳过边落在
+     面载体上的 edge-face 采样命中; 球面环生成跳过接缝边并启用周期展开.
+   - 球面载体参数化: 共享球面在进入布置前按边界方向空隙重选零度/极点
+     框架 (`rebase_sphere_frames` + `Body::set_face_surface`), 避开边界
+     极点与接缝; 球面域边界采样 512 段, 面内见证偏移 1e-4; 三维球面
+     有向内侧见证 (`sphere_loop_interior_uv`) 用于同域单元与固体探针;
+     `region_kept` 的实体偏移法向支持球面.
+   - 同载体包含: 单面球面片 (`sheet_same_carrier_containment`) 与共享球面
+     实体 (`same_carrier_solid_containment`) 在 Common/Fuse 下直接返回
+     包含/被包含体; 共享球面实体在 `boolean_with_builder` 中进入直接
+     引擎路径, 保留简单网格既有行为.
+3. `crates/ocad-brep/src/lib.rs`: 增 `Body::set_face_surface`, 供球面框架
+   重选而不改几何.
+4. `crates/ocad-topoalgo/src/domain.rs`: 球面 SweptFaceDomain 采样 512,
+   其余载体保持 32, 避免全局性能回退.
+
+### 89.3 分歧/挂账
+
+- `bcommon_complex` 由起点 0 pass/23 fail 提升到 **12 pass / 11 fail /
+  2 data skip**: 单面球面片 A1-A9 全过, 共享球面实体 B1-B3 过
+  (B2/B3 走包含快路径); B4-B9 仍为结果环/边闭合失败; C2/C4-C7 仍空结果.
+- 简单网格全绿: `bcommon_simple` 80/0/3, `bcut_simple` 68/0/42,
+  `bfuse_simple` 76/0/26; 2D 网格全绿不变; `pf_staged` 77/77,
+  `builder_staged` 77/77.
+- 球面布置/同域仍靠框架重选与包含快路径, 非同域球面间通用 3D 实体单元
+  重建 (B4-B9) 与 C 组历史实体案仍待下片.
+
+**验证**: `cargo test -p ocad-geomalgo --lib curve_curve` 10/10;
+`cargo test -p ocad-topoalgo --test pf_staged` 2/2; `cargo test -p
+ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
+上述复杂/简单/2D 网格扫描结果.

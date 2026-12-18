@@ -529,8 +529,382 @@ fn append_operand(
 }
 
 /// Boolean entry point: returns a new solid, inputs untouched.
+/// Whether the two bodies carry spherical faces on one common carrier.
+pub(crate) fn shares_sphere_carrier(a: &Body, b: &Body) -> bool {
+    let spheres = |body: &Body| -> Vec<ocad_geom::Sphere> {
+        faces_of(body)
+            .into_iter()
+            .filter_map(|face| body.face(face).ok())
+            .filter_map(|g| match &g.surface {
+                Surface::Sphere(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let sa = spheres(a);
+    let sb = spheres(b);
+    sa.iter().any(|x| {
+        sb.iter().any(|y| {
+            let eps = 1.0e-8 * x.radius().abs().max(y.radius().abs()).max(1.0);
+            (x.center() - y.center()).norm() <= eps && (x.radius() - y.radius()).abs() <= eps
+        })
+    })
+}
+
+/// Solid containment on a shared spherical carrier: when every sampled
+/// boundary point of one operand lies inside-or-on the other and the
+/// reverse does not hold, the common/fuse result is the operand itself.
+pub(crate) fn same_carrier_solid_containment(
+    op: BoolOp,
+    a: &Body,
+    b: &Body,
+    t: &Tolerances,
+) -> Option<Body> {
+    if !matches!(op, BoolOp::Common | BoolOp::Fuse) {
+        return None;
+    }
+    if a.solid_faces(SolidId(0)).is_err() || b.solid_faces(SolidId(0)).is_err() {
+        return None;
+    }
+    let has_shared_sphere = faces_of(a).iter().any(|&fa| {
+        let Ok(ga) = a.face(fa) else { return false };
+        let Surface::Sphere(sa) = &ga.surface else {
+            return false;
+        };
+        faces_of(b).iter().any(|&fb| {
+            let Ok(gb) = b.face(fb) else { return false };
+            let Surface::Sphere(sb) = &gb.surface else {
+                return false;
+            };
+            let eps = 1.0e-8 * sa.radius().max(sb.radius()).max(1.0);
+            (sa.center() - sb.center()).norm() <= eps && (sa.radius() - sb.radius()).abs() <= eps
+        })
+    });
+    if !has_shared_sphere {
+        return None;
+    }
+    let probes = |body: &Body| -> Vec<Point3<f64>> {
+        let mut out = Vec::new();
+        for face in faces_of(body) {
+            let Some(win) = face_uv_window(body, face, t) else {
+                continue;
+            };
+            let Ok(geometry) = body.face(face) else {
+                continue;
+            };
+            if let Ok(point) = ocad_topoalgo::uv_to_surface_point(
+                &geometry.surface,
+                (win.0 + win.1) / 2.0,
+                (win.2 + win.3) / 2.0,
+            ) && matches!(
+                classify_point(body, SolidId(0), point, t),
+                Ok(PointClass::OnBoundary)
+            ) {
+                out.push(point);
+            }
+        }
+        for vertex in vertices_of(body) {
+            if let Ok(p) = vertex_point(body, vertex) {
+                out.push(p);
+            }
+        }
+        out
+    };
+    let pa = probes(a);
+    let pb = probes(b);
+    if pa.is_empty() || pb.is_empty() {
+        return None;
+    }
+    let tally = |points: &[Point3<f64>], other: &Body| -> Option<(usize, usize, usize)> {
+        let mut inside = 0usize;
+        let mut on = 0usize;
+        let mut outside = 0usize;
+        for &p in points.iter().take(48) {
+            match classify_point(other, SolidId(0), p, t).ok()? {
+                PointClass::Inside => inside += 1,
+                PointClass::OnBoundary => on += 1,
+                PointClass::Outside => outside += 1,
+            }
+        }
+        Some((inside, on, outside))
+    };
+    let (b_inside, _b_on, b_outside) = tally(&pb, a)?;
+    let (a_inside, _a_on, a_outside) = tally(&pa, b)?;
+    if b_outside == 0 && b_inside > 0 && a_outside > 0 {
+        return Some(match op {
+            BoolOp::Common => b.clone(),
+            BoolOp::Fuse => a.clone(),
+            _ => return None,
+        });
+    }
+    if a_outside == 0 && a_inside > 0 && b_outside > 0 {
+        return Some(match op {
+            BoolOp::Common => a.clone(),
+            BoolOp::Fuse => b.clone(),
+            _ => return None,
+        });
+    }
+    None
+}
+
+/// Single-face sheet containment on one spherical carrier: when no
+/// boundary crosses and one patch lies wholly inside the other, the
+/// common/fuse result is the contained/larger face itself.
+fn sheet_same_carrier_containment(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Option<Body> {
+    if !matches!(op, BoolOp::Common | BoolOp::Fuse) {
+        return None;
+    }
+    if faces_of(a).len() != 1 || faces_of(b).len() != 1 {
+        return None;
+    }
+    if a.solid_faces(SolidId(0)).is_ok() || b.solid_faces(SolidId(0)).is_ok() {
+        return None;
+    }
+    let fa = faces_of(a)[0];
+    let fb = faces_of(b)[0];
+    let ga = a.face(fa).ok()?;
+    let gb = b.face(fb).ok()?;
+    let (Surface::Sphere(sa), Surface::Sphere(sb)) = (&ga.surface, &gb.surface) else {
+        return None;
+    };
+    let eps = 1.0e-8 * sa.radius().max(sb.radius()).max(1.0);
+    if (sa.center() - sb.center()).norm() > eps || (sa.radius() - sb.radius()).abs() > eps {
+        return None;
+    }
+    let strict_inside = |body: &Body, face: FaceId, p: Point3<f64>| -> Option<bool> {
+        let geometry = body.face(face).ok()?;
+        let (u, v) = ocad_topoalgo::surface_to_uv(&geometry.surface, p).ok()?;
+        match ocad_topoalgo::point_in_domain(body, face, u, v, t) {
+            Ok(ocad_topoalgo::DomainSide::Inside) => Some(true),
+            Ok(_) => Some(false),
+            Err(_) => None,
+        }
+    };
+    let boundary_samples = |body: &Body, face: FaceId| -> Option<Vec<Point3<f64>>> {
+        let loops = body.topo().face_loops(face)?;
+        let mut pts = Vec::new();
+        for uses in loops {
+            let mut counts: BTreeMap<ocad_topo::EdgeId, usize> = BTreeMap::new();
+            for use_ in &uses.uses {
+                *counts.entry(use_.edge).or_default() += 1;
+            }
+            for use_ in &uses.uses {
+                if counts.get(&use_.edge).copied().unwrap_or(0) > 1 {
+                    continue;
+                }
+                let edge = body.edge(use_.edge).ok()?;
+                if edge.degenerated {
+                    continue;
+                }
+                for k in 1..=8 {
+                    let param = edge.range.0 + (edge.range.1 - edge.range.0) * k as f64 / 9.0;
+                    if let Ok(p) = edge.curve.point(param) {
+                        pts.push(p);
+                    }
+                }
+            }
+        }
+        Some(pts)
+    };
+    let pa = boundary_samples(a, fa)?;
+    let pb = boundary_samples(b, fb)?;
+    if pa.is_empty() || pb.is_empty() {
+        return None;
+    }
+    let b_in_a = pb.iter().all(|&p| strict_inside(a, fa, p).unwrap_or(false));
+    let a_in_b = pa.iter().all(|&p| strict_inside(b, fb, p).unwrap_or(false));
+    let a_has_out = pa.iter().any(|&p| strict_inside(b, fb, p) == Some(false));
+    let b_has_out = pb.iter().any(|&p| strict_inside(a, fa, p) == Some(false));
+    if b_in_a && a_has_out && !a_in_b {
+        return Some(match op {
+            BoolOp::Common => b.clone(),
+            BoolOp::Fuse => a.clone(),
+            _ => return None,
+        });
+    }
+    if a_in_b && b_has_out && !b_in_a {
+        return Some(match op {
+            BoolOp::Common => a.clone(),
+            BoolOp::Fuse => b.clone(),
+            _ => return None,
+        });
+    }
+    None
+}
+
+/// Coincident spherical faces need a parametrization whose poles and seam
+/// avoid their boundaries; the carrier is invariant under rotating its
+/// frame, so re-frame each shared carrier once before the arrangement.
+fn rebase_sphere_frames(a: &Body, b: &Body, t: &Tolerances) -> Option<(Body, Body)> {
+    use ocad_geom::Sphere;
+    let faces_with_sphere = |body: &Body| -> Vec<(FaceId, Sphere)> {
+        let mut out = Vec::new();
+        for face in faces_of(body) {
+            if let Ok(g) = body.face(face)
+                && let Surface::Sphere(sphere) = &g.surface
+            {
+                out.push((face, sphere.clone()));
+            }
+        }
+        out
+    };
+    let fa = faces_with_sphere(a);
+    let fb = faces_with_sphere(b);
+    if fa.is_empty() || fb.is_empty() {
+        return None;
+    }
+    let scale = |s: &Sphere| s.radius().abs().max(1.0);
+    let same = |x: &Sphere, y: &Sphere| {
+        let eps = 1.0e-8 * scale(x).max(scale(y));
+        (x.center() - y.center()).norm() <= eps && (x.radius() - y.radius()).abs() <= eps
+    };
+    let mut groups: Vec<Sphere> = Vec::new();
+    for (_, s) in fa.iter().chain(fb.iter()) {
+        if !groups.iter().any(|g| same(g, s)) {
+            groups.push(s.clone());
+        }
+    }
+    groups.retain(|g| fa.iter().any(|(_, s)| same(g, s)) && fb.iter().any(|(_, s)| same(g, s)));
+    if groups.is_empty() {
+        return None;
+    }
+    let mut ra = a.clone();
+    let mut rb = b.clone();
+    let mut changed = false;
+    for group in &groups {
+        let center = group.center();
+        let radius = group.radius();
+        // All boundary sample directions of this carrier's faces.
+        let mut dirs: Vec<nalgebra::Vector3<f64>> = Vec::new();
+        for body in [a, b] {
+            for face in faces_of(body) {
+                let Ok(g) = body.face(face) else { continue };
+                let Surface::Sphere(sphere) = &g.surface else {
+                    continue;
+                };
+                if !same(sphere, group) {
+                    continue;
+                }
+                if g.window.is_some() {
+                    continue;
+                }
+                let Some(loops) = body.topo().face_loops(face) else {
+                    continue;
+                };
+                for uses in loops {
+                    for use_ in &uses.uses {
+                        let Ok(edge) = edge_geometry(body, use_.edge) else {
+                            continue;
+                        };
+                        if edge.degenerated {
+                            continue;
+                        }
+                        for k in 0..=16 {
+                            let param =
+                                edge.range.0 + (edge.range.1 - edge.range.0) * k as f64 / 16.0;
+                            if let Ok(p) = edge.curve.point(param) {
+                                let q = (p - center) / radius;
+                                if q.norm() > 0.5 {
+                                    dirs.push(q);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if dirs.is_empty() {
+            continue;
+        }
+        // Fibonacci directions: pick the z pole farthest from all samples.
+        let mut best_z = nalgebra::Vector3::new(0.0, 0.0, 1.0);
+        let mut best_margin = -1.0f64;
+        let count = 96usize;
+        let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+        for i in 0..count {
+            let z = (i as f64 + 0.5) / count as f64;
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            let theta = golden * i as f64;
+            let cand = nalgebra::Vector3::new(r * theta.cos(), r * theta.sin(), z);
+            let margin = dirs
+                .iter()
+                .map(|q| 1.0 - q.dot(&cand).abs())
+                .fold(f64::INFINITY, f64::min);
+            if margin > best_margin {
+                best_margin = margin;
+                best_z = cand;
+            }
+        }
+        // In-plane reference frame for the z pole, then place the seam
+        // direction in the largest azimuth gap of the boundary samples.
+        let helper = if best_z.x.abs() < 0.9 {
+            nalgebra::Vector3::new(1.0, 0.0, 0.0)
+        } else {
+            nalgebra::Vector3::new(0.0, 1.0, 0.0)
+        };
+        let u0 = best_z.cross(&helper).normalize();
+        let v0 = best_z.cross(&u0).normalize();
+        let mut az: Vec<f64> = dirs
+            .iter()
+            .map(|q| {
+                ocad_math::deterministic::atan2(q.dot(&v0), q.dot(&u0))
+                    .rem_euclid(std::f64::consts::TAU)
+            })
+            .collect();
+        az.sort_by(f64::total_cmp);
+        let mut gap_start = 0.0f64;
+        let mut gap_size = -1.0f64;
+        for i in 0..az.len() {
+            let a0 = az[i];
+            let a1 = if i + 1 < az.len() {
+                az[i + 1]
+            } else {
+                az[0] + std::f64::consts::TAU
+            };
+            if a1 - a0 > gap_size {
+                gap_size = a1 - a0;
+                gap_start = a0;
+            }
+        }
+        let seam_az = gap_start + 0.5 * gap_size;
+        let x_dir = (seam_az.cos() * u0 + seam_az.sin() * v0).normalize();
+        let y_dir = best_z.cross(&x_dir).normalize();
+        let Ok(frame) = Sphere::try_new(center, x_dir, y_dir, best_z, radius) else {
+            continue;
+        };
+        let replacement = Surface::Sphere(frame);
+        for (target, source) in [(&mut ra, a), (&mut rb, b)] {
+            for face in faces_of(source) {
+                let Ok(g) = source.face(face) else { continue };
+                let Surface::Sphere(sphere) = &g.surface else {
+                    continue;
+                };
+                if same(sphere, group) && g.window.is_none() {
+                    let _ = target.set_face_surface(face, replacement.clone());
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        let _ = t;
+        Some((ra, rb))
+    } else {
+        None
+    }
+}
+
 pub fn boolean(op: BoolOp, a: &Body, b: &Body, t: &Tolerances) -> Result<Body, BoolError> {
     if let Some(body) = crate::lower_dim::boolean(op, a, b, t)? {
+        return Ok(body);
+    }
+    let rebased = rebase_sphere_frames(a, b, t);
+    let (a_ref, b_ref) = match &rebased {
+        Some((ra, rb)) => (ra, rb),
+        None => (a, b),
+    };
+    let (a, b) = (a_ref, b_ref);
+    if let Some(body) = sheet_same_carrier_containment(op, a, b, t) {
         return Ok(body);
     }
     // Stage 0 — the no-intersection dispatch: apart or contained operands
@@ -915,6 +1289,34 @@ fn canonical_section(curve: SectionCurve) -> SectionCurve {
     }
 }
 
+/// The edge arc's parameter window on the canonical section curve.
+fn arc_window(curve: &SectionCurve, source: &Curve3, range: (f64, f64)) -> Option<(f64, f64)> {
+    match (curve, source) {
+        (SectionCurve::Line(l), Curve3::Line(_)) => {
+            let p0 = source.point(range.0).ok()?;
+            let p1 = source.point(range.1).ok()?;
+            let d = l.derivative();
+            let w0 = (p0 - l.point(0.0)).dot(&d);
+            let w1 = (p1 - l.point(0.0)).dot(&d);
+            Some((w0.min(w1), w0.max(w1)))
+        }
+        (SectionCurve::Circle(c), Curve3::Circle(src)) => {
+            let p0 = source.point(range.0).ok()?;
+            let v = p0 - c.center();
+            let start = ocad_math::deterministic::atan2(v.dot(&c.y_dir()), v.dot(&c.x_dir()));
+            let sign = if src.normal().dot(&c.normal()) >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let span = range.1 - range.0;
+            let end = start + sign * span;
+            Some((start.min(end), start.max(end)))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SectionData {
     /// Exact curve; line params are arc lengths, circle params angles.
@@ -932,6 +1334,10 @@ struct SectionData {
     /// probe on the curve must gate at this distance, not at the
     /// point-coincidence tolerance.
     reached: f64,
+    /// The source edge's arc window on the canonical curve (same-domain
+    /// boundary imprints carry only their edge's extent, not the whole
+    /// carrier).
+    window: Option<(f64, f64)>,
 }
 
 /// One trimmed piece of a section curve, inside every bordering face.
@@ -1154,6 +1560,9 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                         ) | (
                             Some(ocad_geom::AnalyticSurface::Cylinder(_)),
                             Some(ocad_geom::AnalyticSurface::Cylinder(_))
+                        ) | (
+                            Some(ocad_geom::AnalyticSurface::Sphere(_)),
+                            Some(ocad_geom::AnalyticSurface::Sphere(_))
                         )
                     );
                     if !same_domain {
@@ -1163,25 +1572,42 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                     }
                     for (edge_side, edge_face) in [(Side::A, face_a), (Side::B, face_b)] {
                         let own = edge_side.body(a, b);
+                        let host = match edge_side {
+                            Side::A => (Side::B, face_b),
+                            Side::B => (Side::A, face_a),
+                        };
                         let Some(loops) = own.topo().face_loops(edge_face) else {
                             continue;
                         };
                         for uses in loops {
+                            let mut edge_uses: BTreeMap<ocad_topo::EdgeId, usize> = BTreeMap::new();
                             for use_ in &uses.uses {
+                                *edge_uses.entry(use_.edge).or_default() += 1;
+                            }
+                            for use_ in &uses.uses {
+                                if edge_uses.get(&use_.edge).copied().unwrap_or(0) > 1 {
+                                    continue;
+                                }
                                 let geometry = edge_geometry(own, use_.edge)?;
+                                if geometry.degenerated
+                                    || (geometry.range.1 - geometry.range.0).abs() <= t.linear
+                                {
+                                    continue;
+                                }
                                 let section_curve = match &geometry.curve {
                                     Curve3::Line(l) => SectionCurve::Line(l.clone()),
                                     Curve3::Circle(c) => SectionCurve::Circle(c.clone()),
                                     _ => continue,
                                 };
                                 let section_curve = canonical_section(section_curve);
-                                if let Some(existing) =
-                                    section_data.iter_mut().find(|s| s.curve == section_curve)
+                                let window =
+                                    arc_window(&section_curve, &geometry.curve, geometry.range);
+                                if let Some(existing) = section_data
+                                    .iter_mut()
+                                    .find(|s| s.curve == section_curve && s.window == window)
                                 {
-                                    for pair in [(Side::A, face_a), (Side::B, face_b)] {
-                                        if !existing.faces.contains(&pair) {
-                                            existing.faces.push(pair);
-                                        }
+                                    if !existing.faces.contains(&host) {
+                                        existing.faces.push(host);
                                     }
                                     // A same-domain contributor makes the
                                     // whole section strict: its imprint
@@ -1190,9 +1616,10 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                                 } else {
                                     section_data.push(SectionData {
                                         curve: section_curve,
-                                        faces: vec![(Side::A, face_a), (Side::B, face_b)],
+                                        faces: vec![host],
                                         same_domain: true,
                                         reached: 0.0,
+                                        window,
                                     });
                                 }
                             }
@@ -1249,6 +1676,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                                 faces: vec![(Side::A, face_a), (Side::B, face_b)],
                                 same_domain: false,
                                 reached,
+                                window: None,
                             });
                         }
                     }
@@ -1263,8 +1691,16 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
         let (own, other) = (side.body(a, b), side.other().body(a, b));
         for edge in edges_of(own) {
             let geometry = edge_geometry(own, edge)?;
+            if geometry.degenerated {
+                continue;
+            }
             for face in faces_of(other) {
                 if !edge_face_boxes_overlap(own, edge, other, face, t) {
+                    continue;
+                }
+                if let Ok(other_face) = other.face(face)
+                    && edge_lies_on_surface(&other_face.surface, &geometry, t)
+                {
                     continue;
                 }
                 for param in edge_face_hits(&geometry, other, face, t)? {
@@ -1445,8 +1881,12 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
             // the curve (the reference's MakeEdge tolerates the same
             // PConfusion slack instead of rewriting the stored range).
             let (dom_lo, dom_hi) = geometry.curve.domain();
+            let clamp_domain = matches!(
+                geometry.curve,
+                Curve3::Spline(_) | Curve3::Trimmed(_) | Curve3::Offset(_)
+            );
             let sat = |x: f64| -> f64 {
-                if dom_lo.is_finite() && dom_hi.is_finite() {
+                if clamp_domain && dom_lo.is_finite() && dom_hi.is_finite() {
                     x.clamp(dom_lo, dom_hi)
                 } else {
                     x
@@ -1506,8 +1946,18 @@ fn section_boundary_breaks(
             continue;
         };
         for uses in loops {
+            let mut edge_uses: BTreeMap<ocad_topo::EdgeId, usize> = BTreeMap::new();
             for use_ in &uses.uses {
+                *edge_uses.entry(use_.edge).or_default() += 1;
+            }
+            for use_ in &uses.uses {
+                if edge_uses.get(&use_.edge).copied().unwrap_or(0) > 1 {
+                    continue;
+                }
                 let geometry = edge_geometry(body, use_.edge)?;
+                if geometry.degenerated || (geometry.range.1 - geometry.range.0).abs() <= t.linear {
+                    continue;
+                }
                 // Spline sections and edges (the march tiers' outputs and
                 // the swept carriers' rings) intersect through the
                 // sampled pair refinement; lines and circles keep the
@@ -1534,6 +1984,9 @@ fn section_boundary_breaks(
                     )),
                 };
                 for point in points {
+                    if param_on_edge(&geometry, point, t).is_none() {
+                        continue;
+                    }
                     if let Some(raw) = raw_section_param(&section.curve, point, t) {
                         breaks.push(raw);
                     }
@@ -1874,6 +2327,10 @@ fn trim_section(
                     hi = hi.max(s);
                 }
             }
+            if let Some((w0, w1)) = section.window {
+                lo = lo.max(w0);
+                hi = hi.min(w1);
+            }
             if lo >= hi {
                 return Ok(pieces);
             }
@@ -1927,6 +2384,35 @@ fn trim_section(
         }
         SectionCurve::Circle(_) => {
             let tau = std::f64::consts::TAU;
+            if let Some((w0, w1)) = section.window
+                && w1 - w0 < tau - t.angular
+            {
+                let mut params = vec![w0, w1];
+                for cut in &cuts {
+                    let k = ((w0 - *cut) / tau).ceil();
+                    for delta in [0.0, 1.0] {
+                        let candidate = *cut + (k + delta) * tau;
+                        if candidate > w0 && candidate < w1 {
+                            params.push(candidate);
+                        }
+                    }
+                }
+                params.sort_by(|x, y| x.total_cmp(y));
+                dedup_params(&mut params, t);
+                for pair in params.windows(2) {
+                    let mid = (pair[0] + pair[1]) / 2.0;
+                    if inside_every(mid) {
+                        pieces.push(SectionPiece {
+                            section: usize::MAX,
+                            range: (pair[0], pair[1]),
+                            ends: (point_at(pair[0]), point_at(pair[1])),
+                            ends_v: (usize::MAX, usize::MAX),
+                            faces: section.faces.clone(),
+                        });
+                    }
+                }
+                return Ok(pieces);
+            }
             if cuts.is_empty() {
                 // One closed piece around the whole circle.
                 if inside_every(0.0) {
@@ -2104,7 +2590,13 @@ fn inside_faces_gate(
     point: Point3<f64>,
     gate: f64,
 ) -> bool {
+    let mut saw_side = false;
     for side in [Side::A, Side::B] {
+        let has_side = faces.iter().any(|(s, _)| *s == side);
+        if !has_side {
+            continue;
+        }
+        saw_side = true;
         let own = side.body(a, b);
         let hit = faces
             .iter()
@@ -2114,7 +2606,7 @@ fn inside_faces_gate(
             return false;
         }
     }
-    true
+    saw_side
 }
 
 /// The deterministic u base of a cylinder face: the raw u of the first
@@ -2236,6 +2728,29 @@ fn inside_face_strict(body: &Body, face: FaceId, point: Point3<f64>, t: &Toleran
 
 /// Edge-face hit parameters (slice: line-plane, line-cylinder,
 /// circle-plane).
+/// Whether every sampled point of an edge lies on the carrier surface
+/// (the coincident-carrier edge-contact case: the edge contributes an
+/// imprint section, not transversal edge-face hits).
+fn edge_lies_on_surface(surface: &Surface, edge: &EdgeGeometry, t: &Tolerances) -> bool {
+    let tol = (t.linear * 1000.0).max(1.0e-7);
+    for k in 0..=4 {
+        let param = edge.range.0 + (edge.range.1 - edge.range.0) * k as f64 / 4.0;
+        let Ok(p) = edge.curve.point(param) else {
+            return false;
+        };
+        let Ok((u, v)) = ocad_topoalgo::surface_to_uv(surface, p) else {
+            return false;
+        };
+        let Ok(q) = surface.point(u, v) else {
+            return false;
+        };
+        if (q - p).norm() > tol {
+            return false;
+        }
+    }
+    true
+}
+
 fn edge_face_hits(
     geometry: &EdgeGeometry,
     other: &Body,
@@ -3152,11 +3667,26 @@ fn param_on_edge_within(geometry: &EdgeGeometry, p: Point3<f64>, gate: f64) -> O
             },
         ),
     }?;
-    if param >= geometry.range.0 - gate && param <= geometry.range.1 + gate {
-        Some(param.clamp(geometry.range.0, geometry.range.1))
+    let param = if matches!(geometry.curve, Curve3::Circle(_)) {
+        let tau = std::f64::consts::TAU;
+        let mid = 0.5 * (geometry.range.0 + geometry.range.1);
+        let base = ((mid - param) / tau).round();
+        let mut found = None;
+        for delta in [-1.0, 0.0, 1.0] {
+            let candidate = param + (base + delta) * tau;
+            if candidate >= geometry.range.0 - gate && candidate <= geometry.range.1 + gate {
+                found = Some(candidate);
+                break;
+            }
+        }
+        found?
     } else {
-        None
-    }
+        if param < geometry.range.0 - gate || param > geometry.range.1 + gate {
+            return None;
+        }
+        param
+    };
+    Some(param.clamp(geometry.range.0, geometry.range.1))
 }
 
 fn dedup_params(params: &mut Vec<f64>, t: &Tolerances) {
@@ -3356,11 +3886,31 @@ fn collect_regions(
                 .clone();
             let groups = group_cycles(&cycles, &pieces, &surface, t)?;
             for group in groups {
-                let sample_uv = region_interior_uv(&group, &pieces, &surface);
-                if let Some((u, v)) = sample_uv
-                    && ocad_topoalgo::point_in_domain(own, face, u, v, t)
-                        == Ok(ocad_topoalgo::DomainSide::Outside)
-                {
+                let polygon_uv = region_interior_uv(&group, &pieces, &surface);
+                let mut sample_uv = polygon_uv;
+                let inside_own = |uv: Option<(f64, f64)>| -> bool {
+                    uv.is_some_and(|(u, v)| {
+                        ocad_topoalgo::point_in_domain(own, face, u, v, t)
+                            != Ok(ocad_topoalgo::DomainSide::Outside)
+                    })
+                };
+                if !inside_own(sample_uv) {
+                    let left_uv = group
+                        .first()
+                        .and_then(|c| left_of_cycle(c, &pieces, &surface, t).ok());
+                    if inside_own(left_uv) {
+                        sample_uv = left_uv;
+                    }
+                }
+                if !inside_own(sample_uv) {
+                    let sphere_uv = group
+                        .first()
+                        .and_then(|c| sphere_loop_interior_uv(own, face, c, &pieces, &surface, t));
+                    if inside_own(sphere_uv) {
+                        sample_uv = sphere_uv;
+                    }
+                }
+                if !inside_own(sample_uv) {
                     continue;
                 }
                 let keep = match op {
@@ -4081,15 +4631,34 @@ fn face_uv_pieces_raw(
             })
         })
     });
+    let has_seam_edge = own.topo().face_loops(face).is_some_and(|loops| {
+        loops.iter().any(|loop_| {
+            let mut counts: BTreeMap<ocad_topo::EdgeId, usize> = BTreeMap::new();
+            for use_ in &loop_.uses {
+                *counts.entry(use_.edge).or_default() += 1;
+            }
+            counts.values().any(|&count| count > 1)
+        })
+    });
     let cursor_face = matches!(surface, Surface::Revolution(_))
-        || (matches!(surface, Surface::Cylinder(_)) && full_turn_ring);
+        || (matches!(surface, Surface::Cylinder(_) | Surface::Sphere(_))
+            && (full_turn_ring || has_seam_edge));
     let seam_fix_face = matches!(surface, Surface::Cylinder(_)) && !cursor_face;
     let mut assigned: BTreeMap<usize, f64> = BTreeMap::new();
     let mut cursor_u: Option<f64> = None;
     let mut cursor_vertex: Option<usize> = None;
     for uses in loops.iter() {
+        let mut loop_edge_counts: BTreeMap<ocad_topo::EdgeId, usize> = BTreeMap::new();
+        for use_ in &uses.uses {
+            *loop_edge_counts.entry(use_.edge).or_default() += 1;
+        }
         let mut loop_pieces: Vec<UvPiece> = Vec::new();
         for use_ in &uses.uses {
+            if matches!(surface, Surface::Sphere(_))
+                && loop_edge_counts.get(&use_.edge).copied().unwrap_or(0) > 1
+            {
+                continue;
+            }
             let Some(indices) = pieces_of_edge.get(&use_.edge) else {
                 continue;
             };
@@ -4160,7 +4729,7 @@ fn face_uv_pieces_raw(
                     // piece's true chord direction). The closed-turn arm
                     // alone is the revolution faces' standing form.
                     let unwrap_arc = !closed_turn
-                        && matches!(surface, Surface::Cylinder(_))
+                        && matches!(surface, Surface::Cylinder(_) | Surface::Sphere(_))
                         && matches!(&piece.curve, Curve3::Circle(_));
                     // A closed full-turn piece unwraps FORWARD from its own
                     // range whatever the loop's use sense — its span is the
@@ -4419,9 +4988,12 @@ fn piece_uv_tangent_at(
     };
     let span = t_to - t_from;
     let (ta, tb) = if at_end {
-        (t_from + span * (1.0 - 1.0e-3), t_to)
+        (
+            t_from + span * (1.0 - 2.0e-3),
+            t_from + span * (1.0 - 1.0e-3),
+        )
     } else {
-        (t_from, t_from + span * 1.0e-3)
+        (t_from + span * 1.0e-3, t_from + span * 2.0e-3)
     };
     let p0 = curve.point(ta).ok()?;
     let p1 = curve.point(tb).ok()?;
@@ -4571,7 +5143,7 @@ fn uv_dir_straight(from: (f64, f64), to: (f64, f64), t: &Tolerances) -> (f64, f6
 fn uv_dir_of_curve(
     surface: &Surface,
     curve: &Curve3,
-    _range: (f64, f64),
+    range: (f64, f64),
     uv_from: (f64, f64),
     uv_to: (f64, f64),
     t: &Tolerances,
@@ -4596,7 +5168,8 @@ fn uv_dir_of_curve(
             };
             Ok((-radial.1 * winding, radial.0 * winding))
         }
-        _ => Ok(uv_dir_straight(uv_from, uv_to, t)),
+        _ => Ok(piece_uv_tangent(surface, curve, range, true, t)
+            .unwrap_or_else(|| uv_dir_straight(uv_from, uv_to, t))),
     }
 }
 
@@ -5130,6 +5703,66 @@ fn cycle_uv_polygon(cycle: &Cycle, pieces: &[UvPiece], surface: &Surface) -> Vec
 
 /// Picks a point strictly inside the uv region bounded by `group` (outer
 /// cycle first, holes after) using a horizontal scanline.
+/// A uv witness just inside the oriented boundary loop on a spherical
+/// carrier, found by stepping to both sides in 3D and keeping the side
+/// that lies inside the face's trimmed domain.
+fn sphere_loop_interior_uv(
+    body: &Body,
+    face: FaceId,
+    cycle: &Cycle,
+    pieces: &[UvPiece],
+    surface: &Surface,
+    t: &Tolerances,
+) -> Option<(f64, f64)> {
+    let Surface::Sphere(sphere) = surface else {
+        return None;
+    };
+    let center = sphere.center();
+    let radius = sphere.radius();
+    for &(piece_index, forward) in &cycle.uses {
+        let Some(piece) = pieces.get(piece_index) else {
+            continue;
+        };
+        let span = (piece.range.1 - piece.range.0).abs();
+        if span <= t.linear {
+            continue;
+        }
+        let mid = 0.5 * (piece.range.0 + piece.range.1);
+        let Ok(p) = piece.curve.point(mid) else {
+            continue;
+        };
+        let Ok(deriv) = piece.curve.derivative(mid) else {
+            continue;
+        };
+        let deriv = if forward { deriv } else { -deriv };
+        let q = (p - center) / radius;
+        if q.norm() <= 0.5 {
+            continue;
+        }
+        let q = q.normalize();
+        let tangent = deriv - q * deriv.dot(&q);
+        let tn = tangent.norm();
+        if tn <= 1.0e-12 {
+            continue;
+        }
+        let tangent = tangent / tn;
+        let left = q.cross(&tangent);
+        let arc = span * radius * 0.05;
+        let eps = (arc / radius.max(1.0)).clamp(1.0e-4, 1.0e-3);
+        let q_off = (q * eps.cos() + left * eps.sin()).normalize();
+        let candidate = center + q_off * radius;
+        if let Ok((u, v)) = ocad_topoalgo::surface_to_uv(surface, candidate)
+            && matches!(
+                ocad_topoalgo::point_in_domain(body, face, u, v, t),
+                Ok(ocad_topoalgo::DomainSide::Inside)
+            )
+        {
+            return Some((u, v));
+        }
+    }
+    None
+}
+
 fn region_interior_uv(
     group: &[Cycle],
     pieces: &[UvPiece],
@@ -5313,7 +5946,7 @@ fn left_of_cycle(
         }
         let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
         let left = (-d.1 / n, d.0 / n);
-        Some((mid.0 + left.0 * 1.0e-6, mid.1 + left.1 * 1.0e-6))
+        Some((mid.0 + left.0 * 1.0e-4, mid.1 + left.1 * 1.0e-4))
     };
     for &(piece_index, forward) in &cycle.uses {
         let Some(uv_piece) = pieces.get(piece_index) else {
@@ -5388,7 +6021,7 @@ fn left_of_cycle(
         })();
         if let Some((du, dv)) = tangent {
             let left = (-dv, du);
-            return Ok((u_mid + left.0 * 1.0e-6, v_mid + left.1 * 1.0e-6));
+            return Ok((u_mid + left.0 * 1.0e-4, v_mid + left.1 * 1.0e-4));
         }
         if let Some(w) = chord_witness(uv_piece, forward) {
             return Ok(w);
@@ -5406,7 +6039,7 @@ fn left_of_cycle(
             }
             let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
             let left = (-d.1 / n, d.0 / n);
-            return Ok((mid.0 + left.0 * 1e-6, mid.1 + left.1 * 1e-6));
+            return Ok((mid.0 + left.0 * 1e-4, mid.1 + left.1 * 1e-4));
         }
     }
     for &(piece, _) in &cycle.uses {
@@ -5708,6 +6341,13 @@ fn region_kept(
                 let radial = d - d.dot(&s.axis()) * s.axis();
                 Ok(own.face_outward_normal(face, radial.normalize()))
             }
+            (Surface::Sphere(s), _) => {
+                let radial = p - s.center();
+                if radial.norm() <= 1.0e-14 {
+                    return Err(BoolError::UnsupportedGeometry("sphere axis point".into()));
+                }
+                Ok(own.face_outward_normal(face, radial.normalize()))
+            }
             // The swept kinds the boolean's march tiers carry: the
             // outward normal at the point's own parametric foot — the
             // domain mapper answers the foot, the shared derivative
@@ -5889,7 +6529,11 @@ fn region_kept(
     if count == 0 {
         return Ok(false);
     }
-    let witness_uv = (uv_sum.0 / count as f64, uv_sum.1 / count as f64);
+    let mut witness_uv = (uv_sum.0 / count as f64, uv_sum.1 / count as f64);
+    if let Some(sphere_uv) = sphere_loop_interior_uv(own, face, outer, pieces, &geometry.surface, t)
+    {
+        witness_uv = sphere_uv;
+    }
     let witness = ocad_topoalgo::uv_to_surface_point(&geometry.surface, witness_uv.0, witness_uv.1)
         .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()))?;
     let offset = offset_for(&witness)?;

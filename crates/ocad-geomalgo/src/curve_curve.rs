@@ -177,6 +177,9 @@ fn circle_circle(c1: &Circle3, c2: &Circle3, t: &Tolerances) -> CurveCurveHit {
     let cross = n1.cross(&n2);
     let center_gap = c2.center() - c1.center();
     if cross.norm() <= t.angular {
+        if center_gap.dot(&n1).abs() > t.linear {
+            return CurveCurveHit::None;
+        }
         // Coplanar-parallel planes: overlap iff centers coincide within
         // tolerance and radii agree.
         if center_gap.norm() <= t.linear && t.within(c1.radius(), c2.radius()) {
@@ -185,8 +188,54 @@ fn circle_circle(c1: &Circle3, c2: &Circle3, t: &Tolerances) -> CurveCurveHit {
             circle_circle_coplanar(c1, c2, t)
         }
     } else {
-        // Skewed planes: outside the slice (see module docs).
-        CurveCurveHit::None
+        circle_circle_skew(c1, c2, t)
+    }
+}
+
+/// Circle-circle in two distinct planes: the planes meet along a line, and
+/// each circle cuts it at roots offset from the line's closest point.
+fn circle_circle_skew(c1: &Circle3, c2: &Circle3, t: &Tolerances) -> CurveCurveHit {
+    let n1 = c1.normal();
+    let n2 = c2.normal();
+    let cross = n1.cross(&n2);
+    let d2 = cross.norm_squared();
+    if d2 <= t.angular * t.angular {
+        return CurveCurveHit::None;
+    }
+    let dhat = cross / d2.sqrt();
+    let c = n1.dot(&n2);
+    let b = n2.dot(&(c2.center() - c1.center())) / d2;
+    let a = -b * c;
+    let line_point = c1.center() + a * n1 + b * n2;
+    let along = line_point - c1.center();
+    let h2 = c1.radius() * c1.radius() - along.norm_squared();
+    if h2 < -t.linear {
+        return CurveCurveHit::None;
+    }
+    let accept = |p: Point3<f64>| -> Option<CurveCurvePoint> {
+        let r1 = ((p - c1.center()).norm() - c1.radius()).abs();
+        let r2 = ((p - c2.center()).norm() - c2.radius()).abs();
+        (r1 <= t.linear && r2 <= t.linear).then(|| CurveCurvePoint {
+            t_a: angle_of(c1, p),
+            t_b: angle_of(c2, p),
+            point: p,
+        })
+    };
+    if h2 <= t.linear {
+        let p = line_point;
+        return match accept(p) {
+            Some(hit) => CurveCurveHit::Point(hit),
+            None => CurveCurveHit::None,
+        };
+    }
+    let h = h2.sqrt();
+    let hit_a = accept(line_point + h * dhat);
+    let hit_b = accept(line_point - h * dhat);
+    match (hit_a, hit_b) {
+        (Some(a), Some(b)) => CurveCurveHit::Two([a, b]),
+        (Some(a), None) => CurveCurveHit::Point(a),
+        (None, Some(b)) => CurveCurveHit::Point(b),
+        (None, None) => CurveCurveHit::None,
     }
 }
 
@@ -389,5 +438,37 @@ mod tests {
             &tols(),
         );
         assert_eq!(hit, CurveCurveHit::Overlap);
+    }
+    #[test]
+    fn skew_plane_circles_meet_at_their_two_common_points() {
+        let horizontal = Circle3::try_new(ORIGIN, X, Y, 5.0).unwrap();
+        let vertical = Circle3::try_new(ORIGIN, X, Z, 5.0).unwrap();
+        let hit = curve_curve(
+            &LineOrCircle::Circle(&horizontal),
+            &LineOrCircle::Circle(&vertical),
+            &tols(),
+        );
+        let CurveCurveHit::Two(points) = hit else {
+            panic!("expected two points, got {hit:?}");
+        };
+        for p in points {
+            assert!((p.point.x.abs() - 5.0).abs() < 1e-12);
+            assert!(p.point.y.abs() < 1e-12);
+            assert!(p.point.z.abs() < 1e-12);
+            assert!((p.point - horizontal.point(p.t_a)).norm() < 1e-12);
+            assert!((p.point - vertical.point(p.t_b)).norm() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn parallel_planes_do_not_intersect_even_with_overlapping_projections() {
+        let lower = Circle3::try_new(ORIGIN, X, Y, 5.0).unwrap();
+        let raised = Circle3::try_new(point![0.0, 0.0, 7.0], X, Y, 5.0).unwrap();
+        let hit = curve_curve(
+            &LineOrCircle::Circle(&lower),
+            &LineOrCircle::Circle(&raised),
+            &tols(),
+        );
+        assert!(matches!(hit, CurveCurveHit::None));
     }
 }
