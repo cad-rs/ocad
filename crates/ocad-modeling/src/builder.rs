@@ -962,6 +962,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         extent: f64,
         point: Point3<f64>,
         normal: Vector3<f64>,
+        in_other: bool,
     }
     let face_geometry = builder.peek().clone();
     let section_edges: BTreeSet<EdgeId> = edge_defs
@@ -1094,12 +1095,38 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             let eps = (extent * 1.0e-3).max(t.linear * 100.0);
             let p_out = sample + eps * normal;
             let inward = point_in_faces(&shell, p_out);
+            // Probe the cell interior from its face sample, halving the
+            // inward step until the point is inside this cell. Thin shells
+            // need a step below their wall thickness, and the adaptive
+            // halving lands inside them while staying clear of the other
+            // body's boundary tolerance.
+            let mut in_other = false;
+            if !inward {
+                let other_body = &engine.bodies[other_side as usize];
+                let mut step = eps;
+                for _ in 0..24 {
+                    let p_in = sample - step * normal;
+                    if point_in_faces(&shell, p_in) {
+                        match classify_point(other_body, SolidId(0), p_in, t) {
+                            Ok(PointClass::Inside) => {
+                                in_other = true;
+                                break;
+                            }
+                            Ok(PointClass::Outside) => break,
+                            Ok(PointClass::OnBoundary) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    step *= 0.5;
+                }
+            }
             let rec = ShellRec {
                 faces: shell,
                 key: key_u32,
                 extent,
                 point: sample,
                 normal,
+                in_other,
             };
             if inward {
                 negatives.push(rec);
@@ -1118,6 +1145,9 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                     sides: BTreeSet::new(),
                 });
             entry.sides.insert(side);
+            if pos.in_other {
+                entry.sides.insert(other_side);
+            }
         }
         for neg in &negatives {
             let eps = (neg.extent * 1.0e-3).max(t.linear * 100.0);

@@ -8747,3 +8747,16 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 
 - `boptuc_complex/C7`: 拓扑断言与 `checkprops` 面积均通过; `builder_staged` P038 (相切内孔) 无回归.
 - 全量回归: `builder_staged` 3 passed (77/77); `boptuc_complex` 45 passed / 15 failed / 13 skipped (data), 较 §98 提升 C7 一案 (`C3` 仍挂账); `bcommon_complex` 22 passed / 1 failed (B1) / 2 skipped; simple 7 网格全量通过.
+
+## 100. Boolean 分块侧归属: 自适应内探测判定修 C3 (2026-12-19)
+
+### 100.1 参考与根因 (规则 6)
+
+- `boptuc_complex/C3` 输入为菱形棱柱与圆柱 (boptuc 为圆柱减棱柱), 参考结果 2 实体 8 面 / 8 环 / 14 边 (V9 E14 W8 F8 SHELL2 SOLID2, 面积 6240.45). 旧 Builder 的分块壳组装使用贪心半边配对 (§27.28 挂账的参考 shell splitter 简化版), 工具体一侧 (棱柱) 的面像被合并成 12 面大壳, 导致圆柱侧的重叠分块面集合无法与棱柱侧匹配; 该重叠分块的 `sides` 仅有 `{A}`, Cut 选择时被当作仅参数侧保留, 结果多出一个重叠实体 (3 实体 10 面).
+- 参考在分割实体阶段按其它操作数的包含关系确定分块归属 (`BOPAlgo_Builder` 的分割实体/`BOPAlgo_BOP::BuildRC` 的 cell 选择语义), 不依赖两侧面集合完全一致的字符串键. 本片保留既有壳组装实现, 对每个正向 cell 增加自适应内探测判定: 从代表面采样点沿面内法向逐步减半内缩, 直到探测点落在本 cell 壳内 (用既有 `point_in_faces` 验证), 再用 `classify_point` 对另一操作数分类; 分类为 `Inside` 时把 `other_side` 加入 cell `sides`.
+- 采样语义: 固定大步长内缩会在薄壳 (如 C7 的 1.5e-6 径向薄环) 中越过腔壁而误判; 仅按边界采样点判定又会把 ZP8 这类仅边界接触/共用的 cell 误标为重叠. 自适应减半步长在薄壳内找到本 cell 的内点, 遇 `OnBoundary` 继续收缩避开另一侧边界容差, 该判定只补全 cell 侧集合, 不改变面像/壳拓扑.
+
+### 100.2 结果与验证
+
+- `boptuc_complex/C3` 拓扑断言与 `checkprops` 面积均通过; C7/C1/F7 与 `builder_staged` P038、`bopcommon_simple/ZP8` 保持通过.
+- 全量回归: `builder_staged` 3 passed (77/77); `boptuc_complex` 46 passed / 14 failed / 13 skipped (data), 较 §99 再提升 C3 一案; simple 7 网格全量通过.
