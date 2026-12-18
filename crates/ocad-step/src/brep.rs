@@ -82,34 +82,58 @@ fn project_onto_spline(curve: &BSplineCurve, p: Point3<f64>) -> f64 {
     if !span.is_finite() || span <= 0.0 {
         return t0;
     }
-    const SAMPLES: usize = 64;
-    let mut best_index = 0usize;
-    let mut best_distance = f64::INFINITY;
-    for i in 0..=SAMPLES {
-        let t = t0 + span * (i as f64 / SAMPLES as f64);
-        if let Ok(q) = curve.point(t) {
-            let d = (q - p).norm_squared();
-            if d < best_distance {
-                best_distance = d;
-                best_index = i;
-            }
-        }
-    }
-    let mut lo = if best_index == 0 {
-        t0
-    } else {
-        t0 + span * ((best_index - 1) as f64 / SAMPLES as f64)
-    };
-    let mut hi = if best_index == SAMPLES {
-        t1
-    } else {
-        t0 + span * ((best_index + 1) as f64 / SAMPLES as f64)
-    };
     let distance = |t: f64| {
         curve
             .point(t)
             .map(|q| (q - p).norm_squared())
             .unwrap_or(f64::INFINITY)
+    };
+    // Sample every knot span: a high-span closed curve can pass close to a
+    // vertex inside a narrow span that a uniform global scan misses.
+    let mut knots: Vec<f64> = curve
+        .knots()
+        .iter()
+        .copied()
+        .filter(|&k| k >= t0 && k <= t1)
+        .collect();
+    knots.sort_by(f64::total_cmp);
+    knots.dedup();
+    if knots.first().copied() != Some(t0) {
+        knots.insert(0, t0);
+    }
+    if knots.last().copied() != Some(t1) {
+        knots.push(t1);
+    }
+    const SAMPLES_PER_SPAN: usize = 8;
+    let mut samples: Vec<(f64, f64)> = Vec::new();
+    for pair in knots.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if b <= a {
+            continue;
+        }
+        for step in 0..SAMPLES_PER_SPAN {
+            let t = a + (b - a) * (step as f64 / SAMPLES_PER_SPAN as f64);
+            samples.push((t, distance(t)));
+        }
+    }
+    samples.push((t1, distance(t1)));
+    let mut best_index = 0usize;
+    let mut best_distance = f64::INFINITY;
+    for (index, &(_, d)) in samples.iter().enumerate() {
+        if d < best_distance {
+            best_distance = d;
+            best_index = index;
+        }
+    }
+    let mut lo = if best_index == 0 {
+        t0
+    } else {
+        samples[best_index - 1].0
+    };
+    let mut hi = if best_index + 1 == samples.len() {
+        t1
+    } else {
+        samples[best_index + 1].0
     };
     let phi = (5.0_f64.sqrt() - 1.0) / 2.0;
     let mut c = hi - phi * (hi - lo);
@@ -136,14 +160,40 @@ fn project_onto_spline(curve: &BSplineCurve, p: Point3<f64>) -> f64 {
     }
     let mut best_t = (lo + hi) / 2.0;
     let mut best = distance(best_t);
-    for candidate in [t0, t1, lo, hi] {
+    for candidate in [t0, t1, lo, hi, samples[best_index].0] {
         let d = distance(candidate);
         if d < best {
             best = d;
             best_t = candidate;
         }
     }
-    best_t.clamp(t0, t1)
+    best_t = best_t.clamp(t0, t1);
+    // Polish the stationary point with Newton steps on distance squared:
+    // golden-section alone loses digits when the target sits slightly off
+    // the curve, and the trim parameter must stay stable across rewrites.
+    for _ in 0..12 {
+        let (Ok(q), Ok(d1), Ok(d2)) = (
+            curve.point(best_t),
+            curve.derivative(best_t),
+            curve.second_derivative(best_t),
+        ) else {
+            break;
+        };
+        let diff = q - p;
+        let gradient = diff.dot(&d1);
+        let hessian = d1.dot(&d1) + diff.dot(&d2);
+        if !(hessian.is_finite() && hessian > 0.0) {
+            break;
+        }
+        let step = (gradient / hessian).clamp(-span.abs(), span.abs());
+        let next = (best_t - step).clamp(t0, t1);
+        let settled = (next - best_t).abs() <= 1e-15 * span.abs().max(1.0);
+        best_t = next;
+        if settled {
+            break;
+        }
+    }
+    best_t
 }
 
 /// One assembled edge: the curve with its vertex-projected range, the two

@@ -54,12 +54,30 @@ pub fn healthy_box_text() -> String {
 pub fn inject_inverted_faces(text: &str) -> String {
     text.lines()
         .map(|line| {
-            if line.contains("ADVANCED_FACE") && line.trim_end().ends_with(".T.);") {
-                let cut = line.trim_end().len() - 5;
-                format!("{}.F.);", &line[..cut])
-            } else {
-                line.to_string()
+            if !line.contains("ADVANCED_FACE")
+                && !line.contains("FACE_BOUND")
+                && !line.contains("FACE_OUTER_BOUND")
+            {
+                return line.to_string();
             }
+            let Some((at, flip_to)) = [(".T.", ".F."), (".F.", ".T.")]
+                .into_iter()
+                .filter_map(|(from, to)| {
+                    let at = line.rfind(from)?;
+                    let suffix = line[at + from.len()..]
+                        .chars()
+                        .filter(|ch| !ch.is_whitespace())
+                        .collect::<String>();
+                    let boolean_end = suffix == ");";
+                    boolean_end.then_some((at, to))
+                })
+                .max_by_key(|(at, _)| *at)
+            else {
+                return line.to_string();
+            };
+            let mut flipped = line.to_string();
+            flipped.replace_range(at..at + 3, flip_to);
+            flipped
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -532,6 +550,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn inverted_face_injection_accepts_spaced_syntax() {
+        let text = "#54 = ADVANCED_FACE ( \'NONE\', ( #48 ), #53, .F. ) ;\n\
+#55 = FACE_OUTER_BOUND ( \'NONE\', #47, .T. ) ;\n";
+        let flipped = inject_inverted_faces(text);
+        assert!(flipped.contains("ADVANCED_FACE ( 'NONE', ( #48 ), #53, .T. ) ;"));
+        assert!(flipped.contains("FACE_OUTER_BOUND ( 'NONE', #47, .F. ) ;"));
+    }
+
     /// The inverted-shell case reads with a negative volume, the heal
     /// repairs the orientation, and the healed write re-reads with the
     /// box's positive volume back.
@@ -566,8 +593,9 @@ mod tests {
         );
     }
 
-    /// The detached-vertex case carries a real gap; the healer closes it
-    /// and the healed write re-reads at the box volume with no error.
+    /// The detached-vertex case carries a real gap; the healer either
+    /// pulls the vertex back or raises tolerances, and the healed write
+    /// re-reads at the box volume with no error.
     #[test]
     fn vertex_gap_closes_and_round_trips() {
         let (row, _) = heal_case(
@@ -576,7 +604,7 @@ mod tests {
         );
         assert!(row.error.is_none(), "{:?}", row.error);
         assert!(
-            row.actions.contains("GapsClosed") || row.actions.contains("ToleranceRecomputed"),
+            row.actions.contains("GapsClosed") || row.actions.contains("TolerancesRecomputed"),
             "actions {}",
             row.actions
         );

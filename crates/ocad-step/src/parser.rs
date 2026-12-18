@@ -7,6 +7,10 @@
 //! keywords joined with `&`, and whose parameters are the concatenation of
 //! the groups' parameter lists; the sink also receives the per-group
 //! parameter slices through [`EntitySink::complex_entity`].
+//!
+//! Malformed DATA-section statements are skipped through their terminating
+//! `;`, mirroring the reference reader's statement-level error recovery:
+//! damaged files still deliver every intact record after the corruption.
 
 use crate::error::StepError;
 use crate::lexer::{Lexer, Token};
@@ -96,12 +100,18 @@ pub struct Driver {
     section: Section,
     finished: bool,
     eof: bool,
+    skipped: usize,
 }
 
 impl Driver {
     /// A fresh driver with no input yet.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Number of malformed DATA statements skipped during recovery.
+    pub fn skipped_statements(&self) -> usize {
+        self.skipped
     }
 
     /// Feeds a chunk and parses every statement it completes.
@@ -201,14 +211,32 @@ impl Driver {
                         }
                         Some(_) => {}
                     }
-                    let id = self.take_entity_id()?;
-                    self.take_assign()?;
-                    let (entity, groups) = self.take_entity(id)?;
-                    self.take_statement_end()?;
-                    if let Some(groups) = &groups {
-                        sink.complex_entity(id, groups)?;
+                    let statement = (|| {
+                        let id = self.take_entity_id()?;
+                        self.take_assign()?;
+                        let (entity, groups) = self.take_entity(id)?;
+                        self.take_statement_end()?;
+                        Ok::<_, StepError>((entity, groups))
+                    })();
+                    match statement {
+                        Ok((entity, groups)) => {
+                            if let Some(groups) = &groups {
+                                sink.complex_entity(entity.id, groups)?;
+                            }
+                            sink.entity(entity)?;
+                        }
+                        Err(error) => {
+                            let Some(end) = self
+                                .pending
+                                .iter()
+                                .position(|token| matches!(token, Token::StatementEnd))
+                            else {
+                                return Err(error);
+                            };
+                            self.pending.drain(..=end);
+                            self.skipped += 1;
+                        }
                     }
-                    sink.entity(entity)?;
                 }
                 Section::AfterData => {
                     let keyword = match self.take_keyword_opt() {
@@ -512,6 +540,25 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             run_chunked(input, 64),
             Err(StepError::UnexpectedToken(_, _))
         ));
+    }
+
+    #[test]
+    fn malformed_data_statements_are_skipped() {
+        let input = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=BROKEN keyword without args;\n\
+#2=CARTESIAN_POINT('',(1.0,2.0,3.0));\n\
+#3=also broken;\n\
+#4=DIRECTION('',(1.0,0.0,0.0));\nENDSEC;\nEND-ISO-10303-21;\n";
+        for chunk in [1usize, 7, 64, input.len()] {
+            let mut driver = Driver::new();
+            let mut sink = CountingSink::new();
+            for piece in input.as_bytes().chunks(chunk) {
+                driver.feed(piece, &mut sink).unwrap();
+            }
+            driver.finish(&mut sink).unwrap();
+            assert_eq!(sink.total(), 2, "chunk {chunk}");
+            assert_eq!(driver.skipped_statements(), 2, "chunk {chunk}");
+        }
     }
 
     /// Manual probe against a real file: set OCAD_STEP_PROBE and run with

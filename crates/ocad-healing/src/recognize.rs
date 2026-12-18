@@ -131,7 +131,10 @@ pub(crate) fn recognize_analytic(
         if !pcurves_ok {
             continue;
         }
-        let tolerance = t.linear.max(geometry.tolerance);
+        // Recognition replaces geometry, so it must stay inside the
+        // caller's working tolerance rather than consume the shape's
+        // pre-existing read tolerance.
+        let tolerance = t.linear;
         let Some((curve, range, deviation)) =
             recognize_spline_curve(spline, geometry.range, tolerance, angular)
         else {

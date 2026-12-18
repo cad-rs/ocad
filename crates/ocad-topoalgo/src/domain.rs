@@ -2535,7 +2535,7 @@ fn planar_arc_correction(curve: &Curve3, delta: f64, n_param: &Vector3<f64>) -> 
 }
 
 /// Traversal endpoints of one edge use in world space.
-fn traversal_endpoints(
+pub(crate) fn traversal_endpoints(
     curve: &Curve3,
     range: (f64, f64),
     forward: bool,

@@ -2688,6 +2688,7 @@ pub fn close_gaps(body: &Body, options: &HealingOptions) -> Result<GapRepair, He
     let defects = analyze(body, options).defects;
     let mut targets: Vec<Vec<Point3<f64>>> = vec![Vec::new(); topo.len_vertices()];
     let mut shortest: Vec<f64> = vec![f64::INFINITY; topo.len_vertices()];
+    let mut needs_fix: Vec<bool> = vec![false; topo.len_vertices()];
     for index in 0..topo.len_edges() {
         let edge = EdgeId(index as u32);
         let geometry = body
@@ -2714,12 +2715,16 @@ pub fn close_gaps(body: &Body, options: &HealingOptions) -> Result<GapRepair, He
             .map_err(|_| HealError::Missing("vertex point"))?;
         let forward = (p0 - ps).norm() + (p1 - pe).norm();
         let reversed = (p0 - pe).norm() + (p1 - ps).norm();
-        if forward <= reversed {
-            targets[start.0 as usize].push(p0);
-            targets[end.0 as usize].push(p1);
+        let (gap, start_point, end_point) = if forward <= reversed {
+            ((p0 - ps).norm().max((p1 - pe).norm()), p0, p1)
         } else {
-            targets[start.0 as usize].push(p1);
-            targets[end.0 as usize].push(p0);
+            ((p0 - pe).norm().max((p1 - ps).norm()), p1, p0)
+        };
+        targets[start.0 as usize].push(start_point);
+        targets[end.0 as usize].push(end_point);
+        if gap > geometry.tolerance.max(t.linear) {
+            needs_fix[start.0 as usize] = true;
+            needs_fix[end.0 as usize] = true;
         }
         if let Some(length) = edge_length(geometry) {
             shortest[start.0 as usize] = shortest[start.0 as usize].min(length);
@@ -2746,7 +2751,7 @@ pub fn close_gaps(body: &Body, options: &HealingOptions) -> Result<GapRepair, He
         let distance = (mean - current).norm();
         let limit = options.max_tolerance.min(0.25 * shortest[index].max(0.0));
         let threshold = t.linear * 1e-3;
-        if distance > threshold && distance <= limit {
+        if needs_fix[index] && distance > threshold && distance <= limit {
             points.push(mean);
             moved_vertices += 1;
             max_move = max_move.max(distance);
@@ -4138,6 +4143,29 @@ mod tests {
             repair.body.point(VertexId(1)).unwrap(),
             Point3::new(1.0, 0.0, 5.0)
         );
+    }
+
+    #[test]
+    fn gap_closing_skips_deviations_within_edge_tolerance() {
+        let options = HealingOptions::new(Tolerances::spike());
+        let jitter = Vector3::new(0.0, 0.0, 5.0e-4);
+        let jittered = quad_sheet(unit_square(), Vector3::zeros(), Some((1, jitter)));
+        let edge_count = jittered.topo().len_edges();
+        let face_count = jittered.topo().len_faces();
+        let shell_count = jittered.topo().len_shells();
+        let covered = rebuild_body(
+            &jittered,
+            &vec![1.0e-3; edge_count],
+            &vec![1.0e-3; face_count],
+            &vec![1.0e-3; shell_count],
+            &[],
+        )
+        .unwrap();
+        let repair = close_gaps(&covered, &options).unwrap();
+        assert!(repair.report.actions.is_empty());
+        let moved = repair.body.point(VertexId(1)).unwrap();
+        let expected = Point3::new(1.0, 0.0, 0.0) + jitter;
+        assert!((moved - expected).norm() < 1e-12, "moved vertex {moved:?}");
     }
 
     #[test]

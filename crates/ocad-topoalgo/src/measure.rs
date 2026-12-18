@@ -74,15 +74,16 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
         }
         return Ok(offset * area / 3.0);
     }
+    if let Surface::Cylinder(cyl) = &geometry.surface {
+        let (uv_area, vector_area) = cylinder_boundary_integrals(body, use_.face, cyl)?;
+        let origin = cyl.origin().coords;
+        let r = cyl.radius();
+        return Ok((origin.dot(&vector_area) + r * r * uv_area) / 3.0);
+    }
     if let Some(cyl) = match &geometry.surface {
-        Surface::Cylinder(s) => Some(s.clone()),
         Surface::Extrusion(e) => e.as_cylinder(),
         _ => None,
     } {
-        // p . n_out = +/- R on the lateral surface (the anchor is on the
-        // axis), with the sign carried by the loop orientation:
-        // orient_face_loops already ran the loops to the outward frame, so
-        // the integral is exactly R^2 times the oriented uv area.
         let mut uv_area = 0.0;
         for loop_index in 0..loops.len() {
             uv_area += signed_uv_area(body, use_.face, loop_index)?;
@@ -114,14 +115,46 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
             )
         }
         Surface::Sphere(s) => {
-            // The crown integral over the natural bounds (the corpus
-            // measures the full-face form; bounded windows walk their
-            // loops in a later slice). The integrand R^2 cos(v) over
-            // [0, 2 pi] x [-pi/2, pi/2] closes to 4 pi; the crown identity
-            // on the closed sphere reduces it to V = R * A / 3.
-            let sense = if geometry.sense { 1.0 } else { -1.0 };
-            let r = s.radius();
-            Ok(sense * r * r * r * 4.0 * std::f64::consts::PI / 3.0)
+            // Divergence integral over a spherical patch: p = C + R q with
+            // outward normal n_out = sense q, so
+            // (1/3) int p . n_out dA
+            //   = (C . int n_out dA + sense R * patch_area) / 3.
+            // The boundary loop integral gives int n_out dA directly; the
+            // area reuses the spherical solid-angle integral.
+            let area = sphere_face_area(body, use_.face, s)?;
+            let center = s.center();
+            let radius = s.radius();
+            let loops = body
+                .topo()
+                .face_loops(use_.face)
+                .ok_or(MeasureError::Missing)?;
+            let mut boundary_area = nalgebra::Vector3::zeros();
+            for loop_ in loops {
+                for use_ in &loop_.uses {
+                    let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+                    if edge.degenerated {
+                        continue;
+                    }
+                    let (t0, t1) = edge.range;
+                    let (start, end) = if use_.sense.is_forward() {
+                        (t0, t1)
+                    } else {
+                        (t1, t0)
+                    };
+                    for (t, weight) in edge_quadrature(&edge.curve, start, end) {
+                        let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                        let dp = edge
+                            .curve
+                            .derivative(t)
+                            .map_err(|_| MeasureError::Missing)?;
+                        let (q, dq) = sphere_direction_and_derivative(p - center, &dp);
+                        boundary_area += q.cross(&dq) * (radius * radius * weight);
+                    }
+                }
+            }
+            let boundary_area = boundary_area * 0.5;
+            let sign = if geometry.sense { 1.0 } else { -1.0 };
+            Ok((center.coords.dot(&boundary_area) + sign * radius * area) / 3.0)
         }
         Surface::Torus(s) => {
             let big = s.major_radius();
@@ -146,6 +179,90 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
         }
         _ => Err(MeasureError::Unsupported),
     }
+}
+
+/// Boundary integrals for a cylindrical face patch over its loops:
+/// `(uv_area, vector_area)` where `uv_area = -sum(v du)` and
+/// `vector_area = -R sum(v n_s(u) du)` (Green's theorem on the cylinder,
+/// which keeps the offset between disjoint latitude circles). Latitude
+/// circles and rulings use closed forms; other carrier curves integrate
+/// the same parameter derivatives along their parameter span.
+fn cylinder_boundary_integrals(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    cyl: &ocad_geom::Cylinder,
+) -> Result<(f64, nalgebra::Vector3<f64>), MeasureError> {
+    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
+    let surface = Surface::Cylinder(cyl.clone());
+    let axis = cyl.axis();
+    let origin = cyl.origin();
+    let radius = cyl.radius();
+    let x = cyl.x_dir();
+    let y = cyl.y_dir();
+    let mut uv_area = 0.0;
+    let mut vector_area = nalgebra::Vector3::zeros();
+    for loop_ in loops {
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            let (p0, _) = crate::domain::traversal_endpoints(
+                &edge.curve,
+                edge.range,
+                use_.sense.is_forward(),
+            )
+            .map_err(domain_map)?;
+            match &edge.curve {
+                Curve3::Circle(circle) if circle.normal().cross(&axis).norm() <= 1.0e-9 => {
+                    let (u0, v) = surface_to_uv(&surface, p0).map_err(domain_map)?;
+                    let winding = if circle.normal().dot(&axis) >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let delta = if use_.sense.is_forward() {
+                        edge.range.1 - edge.range.0
+                    } else {
+                        edge.range.0 - edge.range.1
+                    };
+                    let du = winding * delta;
+                    let u1 = u0 + du;
+                    uv_area -= v * du;
+                    let n_integral = x * (u1.sin() - u0.sin()) + y * (u0.cos() - u1.cos());
+                    vector_area -= radius * v * n_integral;
+                }
+                Curve3::Line(_) => {}
+                _ => {
+                    let (start, end) = if use_.sense.is_forward() {
+                        edge.range
+                    } else {
+                        (edge.range.1, edge.range.0)
+                    };
+                    let mut uv_sum = 0.0;
+                    let mut vec_sum = nalgebra::Vector3::zeros();
+                    for (t, weight) in edge_quadrature(&edge.curve, start, end) {
+                        let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                        let dp = edge
+                            .curve
+                            .derivative(t)
+                            .map_err(|_| MeasureError::Missing)?;
+                        let (u, v) = surface_to_uv(&surface, p).map_err(domain_map)?;
+                        let radial = x * u.cos() + y * u.sin();
+                        let tangent = -x * u.sin() + y * u.cos();
+                        let rho = (p - origin - axis * v).norm();
+                        let du = dp.dot(&tangent) / rho;
+                        let v = (p - origin).dot(&axis);
+                        uv_sum += weight * v * du;
+                        vec_sum += radial * (weight * radius * v * du);
+                    }
+                    uv_area -= uv_sum;
+                    vector_area -= vec_sum;
+                }
+            }
+        }
+    }
+    Ok((uv_area, vector_area))
 }
 
 /// The unwrapped u window of a cone-of-revolution lateral face: the same
@@ -322,6 +439,10 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
     if let Surface::Sphere(s) = &geometry.surface {
         return sphere_face_area(body, use_.face, s);
     }
+    if let Surface::Cylinder(s) = &geometry.surface {
+        let (uv_area, _) = cylinder_boundary_integrals(body, use_.face, s)?;
+        return Ok(s.radius() * uv_area.abs());
+    }
     let mut uv_area = 0.0;
     for loop_index in 0..loops.len() {
         uv_area += signed_uv_area(body, use_.face, loop_index)?;
@@ -410,6 +531,70 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
     }
 }
 
+/// Unit radial direction and its derivative from a sphere-local point and
+/// point derivative. Projecting to the direction removes the small radial
+/// deviation of boundary curves that approximate the sphere.
+fn sphere_direction_and_derivative(
+    local: nalgebra::Vector3<f64>,
+    derivative: &nalgebra::Vector3<f64>,
+) -> (nalgebra::Vector3<f64>, nalgebra::Vector3<f64>) {
+    let distance = local.norm();
+    if !(distance.is_finite() && distance > 0.0) {
+        return (nalgebra::Vector3::zeros(), nalgebra::Vector3::zeros());
+    }
+    let q = local / distance;
+    let dq = (*derivative - q * q.dot(derivative)) / distance;
+    (q, dq)
+}
+
+/// Gauss-Legendre nodes and weights over an edge's traversal range. Spline
+/// edges break at their interior knots so every polynomial span gets its own
+/// rule; the node list carries the traversal sign (reversed ranges have
+/// negative weights).
+fn edge_quadrature(curve: &Curve3, start: f64, end: f64) -> Vec<(f64, f64)> {
+    let sign = if end >= start { 1.0 } else { -1.0 };
+    let (lo, hi) = if end >= start {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+        return Vec::new();
+    }
+    let mut breaks = vec![lo];
+    if let Curve3::Spline(spline) = curve {
+        let mut interior: Vec<f64> = spline
+            .knots()
+            .iter()
+            .copied()
+            .filter(|&k| k > lo && k < hi)
+            .collect();
+        interior.sort_by(f64::total_cmp);
+        interior.dedup();
+        breaks.extend(interior);
+    }
+    breaks.push(hi);
+    let order = match curve {
+        Curve3::Spline(_) => 16,
+        _ => 32,
+    };
+    let xs = ocad_math::gauss_points::gauss_points(order);
+    let ws = ocad_math::gauss_points::gauss_weights(order);
+    let mut nodes = Vec::new();
+    for pair in breaks.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if b <= a {
+            continue;
+        }
+        let mid = 0.5 * (a + b);
+        let half = 0.5 * (b - a) * sign;
+        for (&x, &w) in xs.iter().zip(&ws) {
+            nodes.push((mid + half * x, half * w));
+        }
+    }
+    nodes
+}
+
 /// Area of one spherical face by the solid-angle line integral
 /// (`a` is a reference direction chosen away from the loop; the result is
 /// the face area modulo the full-sphere solid angle `4 pi`).
@@ -424,7 +609,10 @@ fn sphere_face_area(
     let radius = sphere.radius();
     let center = sphere.center();
     let local = |p: nalgebra::Point3<f64>| -> nalgebra::Vector3<f64> { p.coords - center.coords };
-    let unit = |p: nalgebra::Point3<f64>| -> nalgebra::Vector3<f64> { local(p) / radius };
+    let unit = |p: nalgebra::Point3<f64>| -> nalgebra::Vector3<f64> {
+        let v = local(p);
+        v / v.norm()
+    };
     let mut edges = Vec::new();
     for uses in loops.iter() {
         for use_ in &uses.uses {
@@ -461,10 +649,14 @@ fn sphere_face_area(
         (-0.5773502691896258, 0.5773502691896258, -0.5773502691896258),
         (0.5773502691896258, -0.5773502691896258, -0.5773502691896258),
     ];
+    // Dense boundary sampling catches a pole/singularity the sparse
+    // quadrature nodes could otherwise miss when choosing the reference
+    // direction for the solid-angle field.
     let mut samples = Vec::new();
     for &(curve, start, end) in &edges {
-        for step in 0..=8 {
-            let t = start + (end - start) * step as f64 / 8.0;
+        const SAMPLES: usize = 64;
+        for step in 0..=SAMPLES {
+            let t = start + (end - start) * step as f64 / SAMPLES as f64;
             if let Ok(p) = curve.point(t) {
                 samples.push(unit(p));
             }
@@ -478,38 +670,25 @@ fn sphere_face_area(
             .iter()
             .map(|q| 1.0 + q.dot(&a))
             .fold(f64::INFINITY, f64::min);
-        if margin > best_margin {
+        // Keep the first direction on near-ties: boundary sampling noise
+        // must not switch the reference axis and perturb the integral.
+        if margin > best_margin + 1.0e-9 {
             best_margin = margin;
             best_a = a;
         }
     }
-    const STEPS: usize = 128;
     let mut total: f64 = 0.0;
     for &(curve, start, end) in &edges {
-        let mut integral = 0.0;
-        for step in 0..=STEPS {
-            let t = start + (end - start) * step as f64 / STEPS as f64;
-            let weight = if step == 0 || step == STEPS {
-                1.0
-            } else if step % 2 == 0 {
-                2.0
-            } else {
-                4.0
-            };
+        for (t, weight) in edge_quadrature(curve, start, end) {
             let p = curve.point(t).map_err(|_| MeasureError::Missing)?;
             let dp = curve.derivative(t).map_err(|_| MeasureError::Missing)?;
-            let q = unit(p);
-            // Unit-sphere solid-angle form times R^2:
-            // ((p x dp) . a) / (1 + (p/R) . a) * (dt / R? no: p x dp is R^2 q x dq)
-            // q x dq scales as 1/R^2 of p x dp, so with unit q this is
-            // ((p x dp) . a) / (R^2 (1 + q . a)) * R^2 = ((p x dp) . a)/(1 + q . a).
-            let numerator = local(p).cross(&dp).dot(&best_a);
+            let (q, dq) = sphere_direction_and_derivative(local(p), &dp);
+            let numerator = q.cross(&dq).dot(&best_a) * radius * radius;
             let denom = 1.0 + q.dot(&best_a);
             if denom.abs() > 1.0e-12 {
-                integral += weight * numerator / denom;
+                total += weight * numerator / denom;
             }
         }
-        total += integral * (end - start) / (3.0 * STEPS as f64);
     }
     let sphere_area = 4.0 * std::f64::consts::PI * radius * radius;
     let area = (orientation * total).rem_euclid(sphere_area);
@@ -714,7 +893,7 @@ mod tests {
     use nalgebra::{Vector3, point, vector};
     use ocad_brep::{Curve3, EdgeGeometry};
     use ocad_build::BodyBuilder;
-    use ocad_geom::{Circle3, Line3, Plane};
+    use ocad_geom::{Circle3, Cylinder, Line3, Plane, Sphere};
     use ocad_topo::Sense;
     use ocad_topo::{EdgeUse, FaceId, FaceUse, Loop, VertexId};
 
@@ -971,6 +1150,159 @@ mod tests {
             (shared - expected_shared).abs() < 1e-9,
             "shared length {shared} vs {expected_shared}"
         );
+    }
+
+    #[test]
+    fn spherical_patch_volume_and_area_follow_the_boundary() {
+        let t = tols();
+        let r = 2.0f64;
+        let center = point![3.0, -1.0, 2.0];
+        let sphere = Sphere::try_new(center, X, Y, Z, r).unwrap();
+
+        let mut b = BodyBuilder::new();
+        let face = b
+            .add_face(Surface::Sphere(sphere.clone()), true, vec![], &t)
+            .unwrap();
+        let shell = b
+            .add_shell(
+                vec![FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                }],
+                &t,
+            )
+            .unwrap();
+        let solid = b.add_solid(shell).unwrap();
+        let body = b.build();
+        let volume = solid_volume(&body, solid, &t).unwrap();
+        let expected = 4.0 * std::f64::consts::PI * r * r * r / 3.0;
+        assert!((volume - expected).abs() < 1e-9, "volume {volume}");
+
+        // Upper hemisphere: the equator loop's vector integral contributes
+        // pi r^2 along the pole, so an off-origin center shows up in the
+        // divergence term.
+        let mut b = BodyBuilder::new();
+        let vertex = b.add_vertex(point![center.x + r, center.y, center.z]);
+        let circle = Circle3::try_new(center, X, Y, r).unwrap();
+        let edge = b
+            .add_edge(
+                Curve3::Circle(circle),
+                (0.0, std::f64::consts::TAU),
+                vertex,
+                vertex,
+                &t,
+            )
+            .unwrap();
+        let face = b
+            .add_face(
+                Surface::Sphere(sphere),
+                true,
+                vec![Loop {
+                    uses: vec![EdgeUse {
+                        edge,
+                        sense: Sense::Forward,
+                    }],
+                }],
+                &t,
+            )
+            .unwrap();
+        let body = b.build();
+        let area = face_area(
+            &body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &t,
+        )
+        .unwrap();
+        let expected_area = 2.0 * std::f64::consts::PI * r * r;
+        assert!((area - expected_area).abs() < 1e-9, "area {area}");
+        let got = face_volume(
+            &body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &t,
+        )
+        .unwrap();
+        let boundary = std::f64::consts::PI * r * r * center.z;
+        let expected = (boundary + r * expected_area) / 3.0;
+        assert!((got - expected).abs() < 1e-9, "volume {got} vs {expected}");
+    }
+
+    #[test]
+    fn cylinder_band_with_disjoint_latitude_loops_measures_exact() {
+        let t = tols();
+        let (r, h) = (2.0f64, 3.0);
+        let mut b = BodyBuilder::new();
+        let bottom = b.add_vertex(point![r, 0.0, 0.0]);
+        let top = b.add_vertex(point![r, 0.0, h]);
+        let bottom_circle = Circle3::try_new(point![0.0, 0.0, 0.0], X, Y, r).unwrap();
+        let top_circle = Circle3::try_new(point![0.0, 0.0, h], X, Y, r).unwrap();
+        let bottom_edge = b
+            .add_edge(
+                Curve3::Circle(bottom_circle),
+                (0.0, std::f64::consts::TAU),
+                bottom,
+                bottom,
+                &t,
+            )
+            .unwrap();
+        let top_edge = b
+            .add_edge(
+                Curve3::Circle(top_circle),
+                (0.0, std::f64::consts::TAU),
+                top,
+                top,
+                &t,
+            )
+            .unwrap();
+        let face = b
+            .add_face(
+                Surface::Cylinder(Cylinder::try_new(point![0.0, 0.0, 0.0], Z, X, Y, r).unwrap()),
+                true,
+                vec![
+                    Loop {
+                        uses: vec![EdgeUse {
+                            edge: bottom_edge,
+                            sense: Sense::Forward,
+                        }],
+                    },
+                    Loop {
+                        uses: vec![EdgeUse {
+                            edge: top_edge,
+                            sense: Sense::Reversed,
+                        }],
+                    },
+                ],
+                &t,
+            )
+            .unwrap();
+        let body = b.build();
+        let area = face_area(
+            &body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &t,
+        )
+        .unwrap();
+        let expected_area = std::f64::consts::TAU * r * h;
+        assert!((area - expected_area).abs() < 1e-9, "area {area}");
+        let got = face_volume(
+            &body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &t,
+        )
+        .unwrap();
+        let expected = r * expected_area / 3.0;
+        assert!((got - expected).abs() < 1e-9, "volume {got} vs {expected}");
     }
 
     /// The geometry corpus `revsurf/A1` surface: the degree-5 basis curve
