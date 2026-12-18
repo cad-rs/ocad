@@ -39,6 +39,7 @@ use crate::geom::{
     BoundRecord, EdgeCurveRecord, FaceRecord, LoopRecord, MappedCurve, MappedFile, MappedPoint,
     MappedSurface, OrientedEdgeRecord, ShellRecord, VertexLoopRecord, VertexPointRecord,
 };
+use crate::mapping::{MappedItemRecord, MappingTransform};
 
 /// Loader failures, all typed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -2527,8 +2528,12 @@ pub fn shell_model_body(
 
 impl MappedFile {
     /// Builds the local-coordinate bodies carried by one product
-    /// definition's shape representation: every solid and shell-model item in
-    /// item order. Occurrence placements are applied with
+    /// definition's shape representation: every solid, shell-model,
+    /// geometric-set, tessellated or mapped item in item order. Mapped items
+    /// recursively instantiate the bodies of their mapped representation and
+    /// place them with the resolved mapping transform; unresolved transforms
+    /// and cyclic mapping chains are rejected when they carry bodies.
+    /// Occurrence placements are applied with
     /// [`crate::assembly::Rigid3::to_math`] and
     /// [`ocad_build::transformed_body`].
     pub fn definition_bodies(
@@ -2537,41 +2542,140 @@ impl MappedFile {
         t: &Tolerances,
     ) -> Result<Vec<Body>, BrepError> {
         let mut bodies = Vec::new();
+        let mut stack = Vec::new();
         for item in self.connected_definition_items(definition) {
-            if self.solids.iter().any(|solid| solid.id == item) {
-                // A solid whose records reference missing entities is dropped
-                // like the reference transfer drops the failed shape, while
-                // the remaining solids still build.
-                match solid_body(self, item, t) {
-                    Ok(body) => bodies.push(body),
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            } else if self.shell_models.iter().any(|model| model.id == item) {
-                match shell_model_body(self, item, t) {
-                    Ok(body) => bodies.push(body),
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            } else if self.geometric_sets.iter().any(|set| set.id == item) {
-                match geometric_set_body(self, item, t) {
-                    Ok(Some(body)) => bodies.push(body),
-                    Ok(None) => {}
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            } else if self.tessellated_shapes.iter().any(|shape| shape.id == item)
-                || self.tessellated_faces.iter().any(|face| face.id == item)
-            {
-                match tessellated_body(self, item, t) {
-                    Ok(Some(body)) => bodies.push(body),
-                    Ok(None) => {}
-                    Err(BrepError::Missing(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
+            self.append_item_bodies(item, t, &mut stack, &mut bodies)?;
         }
         Ok(bodies)
+    }
+
+    fn append_item_bodies(
+        &self,
+        item: u64,
+        t: &Tolerances,
+        stack: &mut Vec<u64>,
+        bodies: &mut Vec<Body>,
+    ) -> Result<(), BrepError> {
+        if let Some(mapped) = self
+            .mappings
+            .mapped_items
+            .iter()
+            .find(|mapped| mapped.entity_id == item)
+        {
+            return self.append_mapped_bodies(mapped, t, stack, bodies);
+        }
+        if self.solids.iter().any(|solid| solid.id == item) {
+            // A solid whose records reference missing entities is dropped
+            // like the reference transfer drops the failed shape, while
+            // the remaining solids still build.
+            match solid_body(self, item, t) {
+                Ok(body) => bodies.push(body),
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self.shell_models.iter().any(|model| model.id == item) {
+            match shell_model_body(self, item, t) {
+                Ok(body) => bodies.push(body),
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self.geometric_sets.iter().any(|set| set.id == item) {
+            match geometric_set_body(self, item, t) {
+                Ok(Some(body)) => bodies.push(body),
+                Ok(None) => {}
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self.tessellated_shapes.iter().any(|shape| shape.id == item)
+            || self.tessellated_faces.iter().any(|face| face.id == item)
+        {
+            match tessellated_body(self, item, t) {
+                Ok(Some(body)) => bodies.push(body),
+                Ok(None) => {}
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn append_mapped_bodies(
+        &self,
+        mapped: &MappedItemRecord,
+        t: &Tolerances,
+        stack: &mut Vec<u64>,
+        bodies: &mut Vec<Body>,
+    ) -> Result<(), BrepError> {
+        let Some(rep) = mapped.mapped_representation else {
+            return Ok(());
+        };
+        if stack.contains(&rep) {
+            return Err(BrepError::Rejected {
+                entity: "mapped representation",
+                reason: "cyclic mapping chain".into(),
+            });
+        }
+        stack.push(rep);
+        let mut inner = Vec::new();
+        let mut failed = None;
+        for item in self.connected_representation_items(rep) {
+            if let Err(error) = self.append_item_bodies(item, t, stack, &mut inner) {
+                failed = Some(error);
+                break;
+            }
+        }
+        stack.pop();
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        if inner.is_empty() {
+            return Ok(());
+        }
+        let transform = match &mapped.transform {
+            Some(MappingTransform::ThreeD(rigid)) => rigid,
+            Some(MappingTransform::TwoD(_)) => {
+                return Err(BrepError::Rejected {
+                    entity: "mapped item",
+                    reason: "2D mapping cannot place 3D bodies".into(),
+                });
+            }
+            None => {
+                return Err(BrepError::Rejected {
+                    entity: "mapped item",
+                    reason: "mapping transform is unresolved".into(),
+                });
+            }
+        };
+        for body in inner {
+            bodies.push(transformed_body(&body, transform));
+        }
+        Ok(())
+    }
+
+    fn cover_items_with_mappings(
+        &self,
+        items: &[u64],
+        covered: &mut Vec<u64>,
+        stack: &mut Vec<u64>,
+    ) {
+        for &item in items {
+            if let Some(mapped) = self
+                .mappings
+                .mapped_items
+                .iter()
+                .find(|mapped| mapped.entity_id == item)
+                && let Some(rep) = mapped.mapped_representation
+                && !stack.contains(&rep)
+            {
+                stack.push(rep);
+                let mapped_items = self.connected_representation_items(rep);
+                self.cover_items_with_mappings(&mapped_items, covered, stack);
+                stack.pop();
+            }
+            if !covered.contains(&item) {
+                covered.push(item);
+            }
+        }
     }
 
     /// Builds every body of the file in world coordinates, walking the
@@ -2589,11 +2693,8 @@ impl MappedFile {
                         continue;
                     }
                     seen.push(product.definition);
-                    for item in self.connected_definition_items(product.definition) {
-                        if !covered.contains(&item) {
-                            covered.push(item);
-                        }
-                    }
+                    let items = self.connected_definition_items(product.definition);
+                    self.cover_items_with_mappings(&items, &mut covered, &mut Vec::new());
                     let local = self.definition_bodies(product.definition, t)?;
                     out.extend(local);
                 }
@@ -3224,6 +3325,157 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert_eq!(product.identifier, "p1");
         assert_eq!(product.name, "Part One");
         assert_eq!(product.description, "desc");
+    }
+
+    fn body_bounds(body: &Body) -> (Point3<f64>, Point3<f64>) {
+        let topo = body.topo();
+        let mut min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for i in 0..topo.len_vertices() {
+            let p = body.point(VertexId(i as u32)).unwrap();
+            min = min.inf(&p);
+            max = max.sup(&p);
+        }
+        (min, max)
+    }
+
+    #[test]
+    fn definition_bodies_instantiates_mapped_representation_bodies() {
+        let text = QUAD_SHELLS
+            .replace(
+                "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n",
+                "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n\
+#50=AXIS2_PLACEMENT_3D('',#1,#9,#10);\n\
+#51=REPRESENTATION_MAP(#50,#45);\n\
+#52=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#53=AXIS2_PLACEMENT_3D('',#52,#9,#10);\n\
+#54=MAPPED_ITEM('inst',#51,#53);\n\
+#55=SHAPE_REPRESENTATION('ASM',(#54),$);\n",
+            )
+            .replace(
+                "SHAPE_DEFINITION_REPRESENTATION(#44,#45)",
+                "SHAPE_DEFINITION_REPRESENTATION(#44,#55)",
+            );
+        let file = parse_text(&text);
+        let bodies = file.definition_bodies(43, &Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let (min, max) = body_bounds(&bodies[0]);
+        assert!((min - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(11.0, 1.0, 0.0)).norm() < 1e-9, "{max:?}");
+        let (bound_min, bound_max) = file.definition_bounds(43).unwrap();
+        assert!((bound_min - min).norm() < 1e-9, "{bound_min:?}");
+        assert!((bound_max - max).norm() < 1e-9, "{bound_max:?}");
+        let instantiated = file.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(instantiated.len(), 3);
+        assert_eq!(
+            instantiated
+                .iter()
+                .filter(|body| {
+                    let (min, max) = body_bounds(body);
+                    (min - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-9
+                        && (max - Point3::new(11.0, 1.0, 0.0)).norm() < 1e-9
+                })
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn nested_mapped_items_compose_placements() {
+        let text = QUAD_SHELLS
+            .replace(
+                "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n",
+                "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n\
+#50=AXIS2_PLACEMENT_3D('',#1,#9,#10);\n\
+#51=REPRESENTATION_MAP(#50,#45);\n\
+#52=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#53=AXIS2_PLACEMENT_3D('',#52,#9,#10);\n\
+#54=MAPPED_ITEM('inner',#51,#53);\n\
+#55=SHAPE_REPRESENTATION('INNER',(#54),$);\n\
+#56=REPRESENTATION_MAP(#50,#55);\n\
+#57=CARTESIAN_POINT('',(0.,20.,0.));\n\
+#58=DIRECTION('',(0.,1.,0.));\n\
+#59=DIRECTION('',(0.,0.,1.));\n\
+#60=AXIS2_PLACEMENT_3D('',#57,#59,#58);\n\
+#61=MAPPED_ITEM('outer',#56,#60);\n\
+#62=SHAPE_REPRESENTATION('ASM',(#61),$);\n",
+            )
+            .replace(
+                "SHAPE_DEFINITION_REPRESENTATION(#44,#45)",
+                "SHAPE_DEFINITION_REPRESENTATION(#44,#62)",
+            );
+        let file = parse_text(&text);
+        let bodies = file.definition_bodies(43, &Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let (min, max) = body_bounds(&bodies[0]);
+        assert!(
+            (min - Point3::new(-1.0, 30.0, 0.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!((max - Point3::new(0.0, 31.0, 0.0)).norm() < 1e-9, "{max:?}");
+        let (bound_min, bound_max) = file.definition_bounds(43).unwrap();
+        assert!((bound_min - min).norm() < 1e-9, "{bound_min:?}");
+        assert!((bound_max - max).norm() < 1e-9, "{bound_max:?}");
+    }
+
+    #[test]
+    fn cyclic_mapped_representation_is_rejected() {
+        let text = QUAD_SHELLS
+            .replace(
+                "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n",
+                "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n\
+#50=AXIS2_PLACEMENT_3D('',#1,#9,#10);\n\
+#51=REPRESENTATION_MAP(#50,#55);\n\
+#52=MAPPED_ITEM('cycle',#51,#50);\n\
+#55=SHAPE_REPRESENTATION('CYCLE',(#52),$);\n",
+            )
+            .replace(
+                "SHAPE_DEFINITION_REPRESENTATION(#44,#45)",
+                "SHAPE_DEFINITION_REPRESENTATION(#44,#55)",
+            );
+        let file = parse_text(&text);
+        let error = file
+            .definition_bodies(43, &Tolerances::spike())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            BrepError::Rejected {
+                entity: "mapped representation",
+                ..
+            }
+        ));
+        assert!(file.definition_bounds(43).is_none());
+    }
+
+    #[test]
+    fn unresolved_mapping_transform_is_rejected_for_bodies() {
+        let text = QUAD_SHELLS
+            .replace(
+                "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n",
+                "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n\
+#50=AXIS2_PLACEMENT_3D('',#1,#9,#10);\n\
+#51=REPRESENTATION_MAP(#50,#45);\n\
+#52=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#53=AXIS2_PLACEMENT_3D('',#52,#9,#10);\n\
+#54=MAPPED_ITEM('inst',#51,#53);\n\
+#55=SHAPE_REPRESENTATION('ASM',(#54),$);\n",
+            )
+            .replace(
+                "SHAPE_DEFINITION_REPRESENTATION(#44,#45)",
+                "SHAPE_DEFINITION_REPRESENTATION(#44,#55)",
+            );
+        let mut file = parse_text(&text);
+        file.mappings.mapped_items[0].transform = None;
+        let error = file
+            .definition_bodies(43, &Tolerances::spike())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            BrepError::Rejected {
+                entity: "mapped item",
+                ..
+            }
+        ));
     }
 
     #[test]

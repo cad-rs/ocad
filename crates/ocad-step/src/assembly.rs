@@ -268,6 +268,10 @@ impl MappedFile {
         else {
             return Vec::new();
         };
+        self.connected_representation_items(rep)
+    }
+
+    pub(crate) fn connected_representation_items(&self, rep: u64) -> Vec<u64> {
         let mut queue = vec![rep];
         let mut seen = Vec::new();
         let mut items = Vec::new();
@@ -317,10 +321,11 @@ impl MappedFile {
     /// representation items -> solids -> shells -> faces -> surfaces
     /// (analytic anchors or spline control points) and faces -> bounds ->
     /// loops -> oriented edges -> edge curves -> vertex points -> points.
-    /// Definitions with occurrences recursively include their children's
-    /// bounds, transformed by each occurrence's placement. Solids and shell
-    /// models whose records reference missing entities are skipped, matching
-    /// body construction.
+    /// Mapped item representations contribute their items' bounds transformed
+    /// by the resolved mapping placement. Definitions with occurrences
+    /// recursively include their children's bounds, transformed by each
+    /// occurrence's placement. Solids and shell models whose records reference
+    /// missing entities are skipped, matching body construction.
     pub fn definition_bounds(&self, definition: u64) -> Option<(Point3<f64>, Point3<f64>)> {
         self.definition_bounds_guarded(definition, &mut BTreeSet::new())
     }
@@ -345,7 +350,7 @@ impl MappedFile {
         if let Some(product) = self.product_of_definition(definition) {
             if product.shape_rep.is_some() {
                 for item in self.connected_definition_items(definition) {
-                    self.accumulate_item_bounds(item, &mut bounds);
+                    self.accumulate_item_bounds_guarded(item, stack, &mut bounds);
                 }
             }
         }
@@ -373,6 +378,47 @@ impl MappedFile {
         }
         stack.remove(&definition);
         bounds
+    }
+
+    fn accumulate_item_bounds_guarded(
+        &self,
+        item: u64,
+        stack: &mut BTreeSet<u64>,
+        bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+    ) {
+        let Some(mapped) = self
+            .mappings
+            .mapped_items
+            .iter()
+            .find(|mapped| mapped.entity_id == item)
+        else {
+            self.accumulate_item_bounds(item, bounds);
+            return;
+        };
+        let Some(rep) = mapped.mapped_representation else {
+            return;
+        };
+        if !stack.insert(rep) {
+            return;
+        }
+        let mut local: Option<(Point3<f64>, Point3<f64>)> = None;
+        for item in self.connected_representation_items(rep) {
+            self.accumulate_item_bounds_guarded(item, stack, &mut local);
+        }
+        stack.remove(&rep);
+        let Some((min, max)) = local else {
+            return;
+        };
+        let Some(crate::mapping::MappingTransform::ThreeD(rigid)) = mapped.transform else {
+            return;
+        };
+        let transform = Rigid3 {
+            rotation: rigid.rotation,
+            translation: rigid.translation,
+        };
+        let (tmin, tmax) = transform.transform_bounds(&min, &max);
+        include(bounds, tmin);
+        include(bounds, tmax);
     }
 
     fn accumulate_item_bounds(&self, item: u64, bounds: &mut Option<(Point3<f64>, Point3<f64>)>) {
