@@ -929,7 +929,9 @@ impl MappedFile {
                     }
                 }
             }
-            MappedSurface::Extrusion { basis, direction } => {
+            MappedSurface::Extrusion {
+                basis, direction, ..
+            } => {
                 if let Some(curve) = self.model.curve(*basis) {
                     for p in mapped_curve_samples(curve) {
                         include(bounds, p);

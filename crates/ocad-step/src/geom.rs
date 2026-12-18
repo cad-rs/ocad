@@ -38,7 +38,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
+use nalgebra::{Matrix2, Point2, Point3, Vector2, Vector3, Vector4};
 
 use ocad_geom::{
     BSplineCurve, BSplineSurface, Circle2, Circle3, Cone, Curve2, Cylinder, Ellipse2, Ellipse3,
@@ -303,6 +303,8 @@ pub enum MappedSurface {
         basis: u64,
         /// Unit extrusion direction.
         direction: Vector3<f64>,
+        /// Length of the defining extrusion vector in millimetres.
+        magnitude: f64,
     },
     /// `OFFSET_SURFACE`: the basis surface pushed by `distance` along its
     /// own parametrization normal (in millimetres). The `self_intersect`
@@ -591,6 +593,21 @@ pub struct PcurveRecord {
     pub basis_surface: u64,
     /// Definitional representation of the 2D curve.
     pub representation: u64,
+}
+
+/// Structure record for `DEGENERATE_PCURVE` / `EVALUATED_DEGENERATE_PCURVE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DegeneratePcurveRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Basis surface.
+    pub basis_surface: u64,
+    /// Definitional representation of the 2D curve.
+    pub representation: u64,
+    /// Equivalent 3D point (`EVALUATED_DEGENERATE_PCURVE` only).
+    pub equivalent_point: Option<u64>,
+    /// Whether the record is an `EVALUATED_DEGENERATE_PCURVE`.
+    pub evaluated: bool,
 }
 
 /// Structure record for `DEFINITIONAL_REPRESENTATION` (the container holding
@@ -1027,6 +1044,8 @@ pub struct MappedFile {
     pub surface_curves: Vec<SurfaceCurveRecord>,
     /// `PCURVE` records.
     pub pcurves: Vec<PcurveRecord>,
+    /// `DEGENERATE_PCURVE` / `EVALUATED_DEGENERATE_PCURVE` records.
+    pub degenerate_pcurves: Vec<DegeneratePcurveRecord>,
     /// `DEFINITIONAL_REPRESENTATION` records.
     pub definitional_representations: Vec<DefinitionalRepresentationRecord>,
     /// `FACE_BOUND` / `FACE_OUTER_BOUND` records.
@@ -1154,6 +1173,14 @@ enum Res {
 enum Skip {
     UnsupportedGeometry,
     Bad(&'static str),
+}
+
+/// A 2D similarity parsed from a `CARTESIAN_TRANSFORMATION_OPERATOR_2D`.
+#[derive(Debug, Clone, Copy)]
+struct Similarity2 {
+    rotation: Matrix2<f64>,
+    scale: f64,
+    translation: Vector2<f64>,
 }
 
 /// A placement resolved as either the 2D or 3D frame form.
@@ -1335,6 +1362,18 @@ impl GeometryMapper {
 
         if has("cartesian_point") && simple {
             self.map_point(id, &params)
+        } else if (has("cylindrical_point") || has("spherical_point") || has("polar_point"))
+            && simple
+        {
+            self.map_derived_point(id, &params, &entity.keyword)
+        } else if has("point_replica") && simple {
+            self.map_point_replica(id, &params)
+        } else if has("point_on_curve") && simple {
+            self.map_point_on_curve(id, &params)
+        } else if has("point_on_surface") && simple {
+            self.map_point_on_surface(id, &params)
+        } else if (has("degenerate_pcurve") || has("evaluated_degenerate_pcurve")) && simple {
+            self.map_degenerate_pcurve(id, &params, has("evaluated_degenerate_pcurve"))
         } else if has("direction") && simple {
             self.map_direction(id, &params)
         } else if has("vector") && simple {
@@ -2083,6 +2122,365 @@ impl GeometryMapper {
         Ok(())
     }
 
+    /// Maps the derived cartesian point subtypes (`CYLINDRICAL_POINT`,
+    /// `SPHERICAL_POINT`, `POLAR_POINT`) from their polar coordinates.
+    fn map_derived_point(&mut self, id: u64, params: &[Param], keyword: &str) -> Result<(), Skip> {
+        use ocad_math::deterministic::{cos, sin};
+        let length = self.units.length_to_mm;
+        let angle = self.units.angle_to_rad;
+        let raw_r = arg_num(params, 1)?;
+        let raw_theta = arg_num(params, 2)?;
+        if !raw_r.is_finite() || !raw_theta.is_finite() || raw_r < 0.0 {
+            return Err(Skip::Bad("invalid derived point coordinates"));
+        }
+        let point = match keyword {
+            "cylindrical_point" => {
+                let raw_z = arg_num(params, 3)?;
+                if !raw_z.is_finite() {
+                    return Err(Skip::Bad("invalid cylindrical point height"));
+                }
+                let theta = raw_theta * angle;
+                let r = raw_r * length;
+                MappedPoint::P3(Point3::new(r * cos(theta), r * sin(theta), raw_z * length))
+            }
+            "spherical_point" => {
+                let raw_phi = arg_num(params, 3)?;
+                if !raw_phi.is_finite() {
+                    return Err(Skip::Bad("invalid spherical point azimuth"));
+                }
+                let theta = raw_theta * angle;
+                let phi = raw_phi * angle;
+                let r = raw_r * length;
+                let sin_theta = sin(theta);
+                MappedPoint::P3(Point3::new(
+                    r * sin_theta * cos(phi),
+                    r * sin_theta * sin(phi),
+                    r * cos(theta),
+                ))
+            }
+            "polar_point" => {
+                // A 2D point stays in the raw parameter space, like a
+                // 2D cartesian point.
+                let theta = raw_theta * angle;
+                MappedPoint::P2(Point2::new(raw_r * cos(theta), raw_r * sin(theta)))
+            }
+            _ => return Err(Skip::Bad("unknown derived point type")),
+        };
+        self.built.insert(id, Built::Point(point));
+        Ok(())
+    }
+
+    fn replica_axis_2d(&mut self, slot: Option<&Param>) -> Result<Option<Vector2<f64>>, Skip> {
+        match slot {
+            None | Some(Param::Unset) | Some(Param::Derived) => Ok(None),
+            Some(Param::Reference(id)) => match self.resolved_direction(*id) {
+                Some(MappedDirection::D2(direction)) => Ok(Some(direction)),
+                _ => Err(Skip::Bad("unresolved 2D replica operator axis")),
+            },
+            _ => Err(Skip::Bad("invalid 2D replica operator axis")),
+        }
+    }
+
+    fn replica_transform_2d(&mut self, operator_id: u64) -> Result<Similarity2, Skip> {
+        let Some(operator) = self.instances.get(&operator_id).cloned() else {
+            return Err(Skip::Bad("missing 2D point replica transformation"));
+        };
+        if !operator
+            .keyword
+            .split('&')
+            .any(|group| group.eq_ignore_ascii_case("cartesian_transformation_operator_2d"))
+        {
+            return Err(Skip::Bad(
+                "point replica transformation is not a 2D operator",
+            ));
+        }
+        let params = crate::assembly::operator_fields(&operator, 4)
+            .ok_or(Skip::Bad("invalid 2D operator attributes"))?;
+        let axis1 = self.replica_axis_2d(params.first())?;
+        let axis2 = self.replica_axis_2d(params.get(1))?;
+        let origin_id = match params.get(2) {
+            Some(Param::Reference(id)) => *id,
+            _ => return Err(Skip::Bad("unresolved 2D operator origin")),
+        };
+        let origin = match self.point_of(origin_id)? {
+            MappedPoint::P2(point) => point,
+            MappedPoint::P3(_) => return Err(Skip::Bad("2D operator origin is not 2D")),
+        };
+        let scale = match params.get(3) {
+            Some(Param::Real(value)) => *value,
+            Some(Param::Int(value)) => *value as f64,
+            _ => 1.0,
+        };
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(Skip::Bad("invalid 2D operator scale"));
+        }
+        let normalize = |vector: Vector2<f64>| -> Result<Vector2<f64>, Skip> {
+            let norm = vector.norm();
+            if !norm.is_finite() || norm <= 1e-12 {
+                Err(Skip::Bad("zero 2D operator axis"))
+            } else {
+                Ok(vector / norm)
+            }
+        };
+        let (x, y) = match (axis1, axis2) {
+            (Some(axis1), axis2) => {
+                let x = normalize(axis1)?;
+                let mut y = Vector2::new(-x.y, x.x);
+                if let Some(axis2) = axis2 {
+                    if axis2.dot(&y) < 0.0 {
+                        y = -y;
+                    }
+                }
+                (x, y)
+            }
+            (None, Some(axis2)) => {
+                let direction = normalize(axis2)?;
+                (Vector2::new(direction.y, -direction.x), direction)
+            }
+            (None, None) => (Vector2::new(1.0, 0.0), Vector2::new(0.0, 1.0)),
+        };
+        let unit = 1e-9;
+        if (x.norm() - 1.0).abs() > unit || (y.norm() - 1.0).abs() > unit || x.dot(&y).abs() > unit
+        {
+            return Err(Skip::Bad("non-orthonormal 2D operator basis"));
+        }
+        Ok(Similarity2 {
+            rotation: Matrix2::from_columns(&[x, y]),
+            scale,
+            translation: origin.coords,
+        })
+    }
+
+    fn map_point_replica(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let parent_id = ref_id(params.get(1))?;
+        let operator_id = ref_id(params.get(2))?;
+        let parent = self.point_of(parent_id)?;
+        let point = match parent {
+            MappedPoint::P3(point) => {
+                let transform = self.replica_transform(operator_id)?;
+                MappedPoint::P3(transform.point(point))
+            }
+            MappedPoint::P2(point) => {
+                let transform = self.replica_transform_2d(operator_id)?;
+                MappedPoint::P2(Point2::from(
+                    transform.translation + transform.rotation * (point.coords * transform.scale),
+                ))
+            }
+        };
+        self.built.insert(id, Built::Point(point));
+        Ok(())
+    }
+
+    /// Maps a STEP curve parameter into the mapped curve's parameterization.
+    fn curve_step_parameter(&mut self, curve_id: u64, raw: f64) -> Result<f64, Skip> {
+        self.resolve(curve_id);
+        let built = self.built.get(&curve_id).cloned();
+        match built {
+            Some(Built::Curve(curve)) => {
+                let (factor, shift) = self.mapped_trim_factor(curve_id, &curve);
+                Ok(shift + factor * raw)
+            }
+            Some(Built::Curve2(curve)) => {
+                let (factor, shift) = self.curve2_trim_factor(curve_id, &curve);
+                Ok(shift + factor * raw)
+            }
+            _ => Err(Skip::Bad("referenced entity is not a curve")),
+        }
+    }
+
+    fn kernel_surface_of(&mut self, id: u64, depth: usize) -> Result<ocad_brep::Surface, Skip> {
+        if depth > 16 {
+            return Err(Skip::Bad("surface nesting is too deep"));
+        }
+        let surface = self.surface_of(id)?;
+        Ok(match surface {
+            MappedSurface::Plane(surface) => ocad_brep::Surface::Plane(surface),
+            MappedSurface::Cylinder(surface) => ocad_brep::Surface::Cylinder(surface),
+            MappedSurface::Cone(surface) => ocad_brep::Surface::Cone(surface),
+            MappedSurface::Sphere(surface) => ocad_brep::Surface::Sphere(surface),
+            MappedSurface::Torus(surface) => ocad_brep::Surface::Torus(surface),
+            MappedSurface::Spline(surface) => ocad_brep::Surface::Spline(surface),
+            MappedSurface::Revolution { basis, axis } => {
+                let mapped = self.mapped_curve_of(basis)?;
+                let curve = crate::brep::mapped_curve_to_curve3(&mapped)
+                    .ok_or(Skip::Bad("surface basis curve did not map"))?;
+                let surface = ocad_brep::RevolutionSurface::try_new(curve, axis.origin, axis.dir)
+                    .map_err(|_| Skip::Bad("revolution surface did not validate"))?;
+                ocad_brep::Surface::Revolution(surface)
+            }
+            MappedSurface::Extrusion {
+                basis, direction, ..
+            } => {
+                let mapped = self.mapped_curve_of(basis)?;
+                let curve = crate::brep::mapped_curve_to_curve3(&mapped)
+                    .ok_or(Skip::Bad("surface basis curve did not map"))?;
+                let surface = ocad_brep::ExtrusionSurface::try_new(curve, direction)
+                    .map_err(|_| Skip::Bad("extrusion surface did not validate"))?;
+                ocad_brep::Surface::Extrusion(surface)
+            }
+            MappedSurface::Offset { basis, distance } => {
+                let basis = self.kernel_surface_of(basis, depth + 1)?;
+                ocad_brep::Surface::Offset(Box::new(ocad_brep::OffsetSurface { basis, distance }))
+            }
+        })
+    }
+
+    fn surface_step_parameters(
+        &mut self,
+        surface_id: u64,
+        raw_u: f64,
+        raw_v: f64,
+        depth: usize,
+    ) -> Result<(f64, f64), Skip> {
+        if depth > 16 {
+            return Err(Skip::Bad("surface parameter nesting is too deep"));
+        }
+        if !raw_u.is_finite() || !raw_v.is_finite() {
+            return Err(Skip::Bad("non-finite surface point parameters"));
+        }
+        let length = self.units.length_to_mm;
+        let angle = self.units.angle_to_rad;
+        let surface = self.surface_of(surface_id)?;
+        match surface {
+            MappedSurface::Plane(_) => Ok((raw_u * length, raw_v * length)),
+            MappedSurface::Cylinder(_) => Ok((raw_u * angle, raw_v * length)),
+            MappedSurface::Cone(cone) => Ok((raw_u * angle, cone.v_zero() + raw_v * length)),
+            MappedSurface::Sphere(_) | MappedSurface::Torus(_) => {
+                Ok((raw_u * angle, raw_v * angle))
+            }
+            MappedSurface::Spline(_) => Ok((raw_u, raw_v)),
+            MappedSurface::Revolution { basis, .. } => {
+                let v = self.curve_step_parameter(basis, raw_v)?;
+                Ok((raw_u * angle, v))
+            }
+            MappedSurface::Extrusion {
+                basis, magnitude, ..
+            } => {
+                let u = self.curve_step_parameter(basis, raw_u)?;
+                Ok((u, raw_v * magnitude))
+            }
+            MappedSurface::Offset { basis, .. } => {
+                self.surface_step_parameters(basis, raw_u, raw_v, depth + 1)
+            }
+        }
+    }
+
+    fn evaluate_surface_step(
+        &mut self,
+        surface_id: u64,
+        raw_u: f64,
+        raw_v: f64,
+    ) -> Result<Point3<f64>, Skip> {
+        let (u, v) = self.surface_step_parameters(surface_id, raw_u, raw_v, 0)?;
+        let surface = self.kernel_surface_of(surface_id, 0)?;
+        surface
+            .point(u, v)
+            .map_err(|_| Skip::Bad("surface evaluation failed"))
+    }
+
+    fn map_point_on_curve(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let curve_id = ref_id(params.get(1))?;
+        let raw = arg_num(params, 2)?;
+        if !raw.is_finite() {
+            return Err(Skip::Bad("non-finite point-on-curve parameter"));
+        }
+        self.resolve(curve_id);
+        let built = self.built.get(&curve_id).cloned();
+        let point = match built {
+            Some(Built::Curve(curve)) => {
+                let (factor, shift) = self.mapped_trim_factor(curve_id, &curve);
+                let t = shift + factor * raw;
+                let point = mapped_curve_point(&curve, t)
+                    .ok_or(Skip::Bad("point-on-curve evaluation failed"))?;
+                MappedPoint::P3(point)
+            }
+            Some(Built::Curve2(curve)) => {
+                let (factor, shift) = self.curve2_trim_factor(curve_id, &curve);
+                let t = shift + factor * raw;
+                MappedPoint::P2(curve.point(t))
+            }
+            _ => return Err(Skip::Bad("point-on-curve basis is not a curve")),
+        };
+        self.built.insert(id, Built::Point(point));
+        Ok(())
+    }
+
+    fn map_point_on_surface(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let surface_id = ref_id(params.get(1))?;
+        let raw_u = arg_num(params, 2)?;
+        let raw_v = arg_num(params, 3)?;
+        let point = self.evaluate_surface_step(surface_id, raw_u, raw_v)?;
+        self.built.insert(id, Built::Point(MappedPoint::P3(point)));
+        Ok(())
+    }
+
+    fn representation_curve2(&mut self, representation: u64) -> Result<Curve2, Skip> {
+        self.resolve(representation);
+        let record = self
+            .file
+            .definitional_representations
+            .iter()
+            .find(|record| record.id == representation)
+            .cloned()
+            .ok_or(Skip::Bad("degenerate pcurve representation did not map"))?;
+        let item = record
+            .items
+            .first()
+            .copied()
+            .ok_or(Skip::Bad("degenerate pcurve representation has no curve"))?;
+        self.resolve(item);
+        match self.built.get(&item).cloned() {
+            Some(Built::Curve2(curve)) => Ok(curve),
+            _ => Err(Skip::Bad("degenerate pcurve item is not a 2D curve")),
+        }
+    }
+
+    fn map_degenerate_pcurve(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        evaluated: bool,
+    ) -> Result<(), Skip> {
+        let basis_surface = ref_id(params.get(1))?;
+        let representation = ref_id(params.get(2))?;
+        self.resolve(basis_surface);
+        let _ = self.surface_of(basis_surface)?;
+        let equivalent_point = if evaluated {
+            Some(ref_id(params.get(3))?)
+        } else {
+            None
+        };
+        let point = if let Some(equivalent) = equivalent_point {
+            match self.point_of(equivalent)? {
+                MappedPoint::P3(point) => point,
+                MappedPoint::P2(_) => {
+                    return Err(Skip::Bad("degenerate pcurve equivalent point is not 3D"));
+                }
+            }
+        } else {
+            let curve = self.representation_curve2(representation)?;
+            let (lo, hi) = curve.domain();
+            let t = if lo.is_finite() {
+                lo
+            } else if hi.is_finite() {
+                hi
+            } else {
+                0.0
+            };
+            let uv = curve.point(t);
+            self.evaluate_surface_step(basis_surface, uv.x, uv.y)?
+        };
+        self.file.degenerate_pcurves.push(DegeneratePcurveRecord {
+            id,
+            basis_surface,
+            representation,
+            equivalent_point,
+            evaluated,
+        });
+        self.built.insert(id, Built::Point(MappedPoint::P3(point)));
+        Ok(())
+    }
+
     fn map_direction(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let ratios = list(params.get(1))?;
         // Check the magnitude before normalizing: a zero-length direction
@@ -2468,9 +2866,11 @@ impl GeometryMapper {
         }
         // The AP214 `radius` is the radius at the placement plane; the apex
         // sits on the axis below it at radius / tan(semi_angle).
-        let apex = frame.origin - (radius / semi_angle.tan()) * frame.z;
+        let v_zero = radius / semi_angle.tan();
+        let apex = frame.origin - v_zero * frame.z;
         let cone = Cone::try_new(apex, frame.z, frame.x, frame.y, semi_angle)
-            .map_err(|_| Skip::Bad("cone did not validate"))?;
+            .map_err(|_| Skip::Bad("cone did not validate"))?
+            .with_v_zero(v_zero);
         self.built
             .insert(id, Built::Surface(MappedSurface::Cone(cone)));
         Ok(())
@@ -2535,7 +2935,11 @@ impl GeometryMapper {
         }
         self.built.insert(
             id,
-            Built::Surface(MappedSurface::Extrusion { basis, direction }),
+            Built::Surface(MappedSurface::Extrusion {
+                basis,
+                direction,
+                magnitude: vector.magnitude,
+            }),
         );
         Ok(())
     }
@@ -3337,7 +3741,11 @@ impl GeometryMapper {
                     },
                 }
             }
-            MappedSurface::Extrusion { basis, direction } => {
+            MappedSurface::Extrusion {
+                basis,
+                direction,
+                magnitude,
+            } => {
                 let mapped = self.mapped_curve_of(*basis)?;
                 let replicated = replicate_curve(&mapped, transform, depth + 1)
                     .ok_or(Skip::Bad("replicated extrusion basis failed"))?;
@@ -3345,6 +3753,7 @@ impl GeometryMapper {
                 MappedSurface::Extrusion {
                     basis: basis_id,
                     direction: direction_or_err(transform.direction(*direction))?,
+                    magnitude: magnitude * scale,
                 }
             }
             MappedSurface::Offset { .. } => return Err(Skip::UnsupportedGeometry),
@@ -4038,10 +4447,7 @@ fn is_unsupported_geometry(groups: &[&str]) -> bool {
     // Bare `b_spline_curve` / `b_spline_surface` stay unsupported: the
     // abstract groups carry no knots of their own (their subtypes
     // quasi-uniform, uniform and bezier map above).
-    has("b_spline_curve")
-        || has("b_spline_surface")
-        || has("swept_surface")
-        || has("degenerate_pcurve")
+    has("b_spline_curve") || has("b_spline_surface") || has("swept_surface")
 }
 
 /// Drops the `name` slots a record may carry around the schema
@@ -4738,11 +5144,17 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         assert_eq!(*basis, 5);
         assert!((a.dir - Vector3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
-        let Some(MappedSurface::Extrusion { basis, direction }) = file.model.surface(9) else {
+        let Some(MappedSurface::Extrusion {
+            basis,
+            direction,
+            magnitude,
+        }) = file.model.surface(9)
+        else {
             panic!("expected extrusion surface");
         };
         assert_eq!(*basis, 5);
         assert!((*direction - Vector3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
+        assert!((*magnitude - 2.0).abs() < 1e-12);
         // A direction parallel to a line basis is rejected like the reference.
         assert_eq!(
             file.skip_reasons
@@ -6486,5 +6898,155 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(profile.description.is_none());
         assert_eq!(profile.of_shape, 4);
         assert!(!profile.product_definitional);
+    }
+
+    #[test]
+    fn derived_cartesian_points_follow_schema_formulas() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CYLINDRICAL_POINT('',2.,1.5707963267948966,3.);\n\
+#2=SPHERICAL_POINT('',2.,1.5707963267948966,0.);\n\
+#3=POLAR_POINT('',2.,3.141592653589793);\n\
+#4=CYLINDRICAL_POINT('',-1.,0.,0.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        )
+        .unwrap();
+        assert_eq!(file.unsupported.get("cylindrical_point"), Some(&1));
+        let Some(MappedPoint::P3(cylindrical)) = file.model.point(1) else {
+            panic!("cylindrical point did not map");
+        };
+        assert!((*cylindrical - Point3::new(0.0, 2.0, 3.0)).norm() < 1e-12);
+        let Some(MappedPoint::P3(spherical)) = file.model.point(2) else {
+            panic!("spherical point did not map");
+        };
+        assert!((*spherical - Point3::new(2.0, 0.0, 0.0)).norm() < 1e-12);
+        let Some(MappedPoint::P2(polar)) = file.model.point(3) else {
+            panic!("polar point did not map");
+        };
+        assert!((*polar - Point2::new(-2.0, 0.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn point_on_curve_and_surface_evaluate_step_parameters() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CIRCLE('',#4,2.);\n\
+#6=POINT_ON_CURVE('',#5,1.5707963267948966);\n\
+#7=PLANE('',#4);\n\
+#8=POINT_ON_SURFACE('',#7,3.,-2.);\n\
+#9=CONICAL_SURFACE('',#4,2.,0.7853981633974483);\n\
+#10=POINT_ON_SURFACE('',#9,1.5707963267948966,1.);\n\
+#11=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#12=DIRECTION('',(1.,0.,0.));\n\
+#13=VECTOR('',#12,2.);\n\
+#14=LINE('',#11,#13);\n\
+#15=DIRECTION('',(0.,1.,0.));\n\
+#16=VECTOR('',#15,3.);\n\
+#17=SURFACE_OF_LINEAR_EXTRUSION('',#14,#16);\n\
+#18=POINT_ON_SURFACE('',#17,0.5,2.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        )
+        .unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let Some(MappedPoint::P3(on_curve)) = file.model.point(6) else {
+            panic!("point on circle did not map");
+        };
+        assert!((*on_curve - Point3::new(0.0, 2.0, 0.0)).norm() < 1e-12);
+        let Some(MappedPoint::P3(on_plane)) = file.model.point(8) else {
+            panic!("point on plane did not map");
+        };
+        assert!((*on_plane - Point3::new(3.0, -2.0, 0.0)).norm() < 1e-12);
+        let Some(MappedPoint::P3(on_cone)) = file.model.point(10) else {
+            panic!("point on cone did not map");
+        };
+        assert!((*on_cone - Point3::new(0.0, 3.0, 1.0)).norm() < 1e-12);
+        let Some(MappedPoint::P3(on_extrusion)) = file.model.point(18) else {
+            panic!("point on extrusion did not map");
+        };
+        assert!((*on_extrusion - Point3::new(2.0, 6.0, 0.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn point_replica_applies_2d_and_3d_operators() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(1.,2.,3.));\n\
+#2=DIRECTION('',(0.,1.,0.));\n\
+#3=DIRECTION('',(-1.,0.,0.));\n\
+#4=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#5=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',#2,#3,#4,2.,*);\n\
+#6=POINT_REPLICA('',#1,#5);\n\
+#7=CARTESIAN_POINT('',(2.,0.));\n\
+#8=DIRECTION('',(0.,1.));\n\
+#9=CARTESIAN_POINT('',(3.,0.));\n\
+#10=CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#8,*,#9,0.5);\n\
+#11=POINT_REPLICA('',#7,#10);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        )
+        .unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let Some(MappedPoint::P3(point3)) = file.model.point(6) else {
+            panic!("3D point replica did not map");
+        };
+        assert!((*point3 - Point3::new(6.0, 2.0, 6.0)).norm() < 1e-12);
+        assert_eq!(
+            file.model.point(11),
+            Some(&MappedPoint::P2(Point2::new(3.0, 1.0)))
+        );
+    }
+
+    #[test]
+    fn degenerate_pcurve_maps_equivalent_and_2d_curve_points() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=CARTESIAN_POINT('',(2.,3.));\n\
+#7=DIRECTION('',(1.,0.));\n\
+#8=AXIS2_PLACEMENT_2D('',#6,#7);\n\
+#9=CIRCLE('',#8,4.);\n\
+#10=DEFINITIONAL_REPRESENTATION('',(#9),#11);\n\
+#11=( GEOMETRIC_REPRESENTATION_CONTEXT(2) REPRESENTATION_CONTEXT('2D SPACE','') );\n\
+#12=DEGENERATE_PCURVE('',#5,#10);\n\
+#13=CARTESIAN_POINT('',(5.,6.,7.));\n\
+#14=EVALUATED_DEGENERATE_PCURVE('',#5,#10,#13);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        )
+        .unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(
+            file.degenerate_pcurves,
+            vec![
+                DegeneratePcurveRecord {
+                    id: 12,
+                    basis_surface: 5,
+                    representation: 10,
+                    equivalent_point: None,
+                    evaluated: false,
+                },
+                DegeneratePcurveRecord {
+                    id: 14,
+                    basis_surface: 5,
+                    representation: 10,
+                    equivalent_point: Some(13),
+                    evaluated: true,
+                },
+            ]
+        );
+        let Some(MappedPoint::P3(plain)) = file.model.point(12) else {
+            panic!("plain degenerate pcurve did not map");
+        };
+        assert!((*plain - Point3::new(6.0, 3.0, 0.0)).norm() < 1e-12);
+        let Some(MappedPoint::P3(evaluated)) = file.model.point(14) else {
+            panic!("evaluated degenerate pcurve did not map");
+        };
+        assert!((*evaluated - Point3::new(5.0, 6.0, 7.0)).norm() < 1e-12);
     }
 }

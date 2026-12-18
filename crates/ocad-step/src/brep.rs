@@ -632,7 +632,9 @@ fn kernel_surface(
                 })?;
             Ok(Surface::Revolution(surface))
         }
-        MappedSurface::Extrusion { basis, direction } => {
+        MappedSurface::Extrusion {
+            basis, direction, ..
+        } => {
             let basis_curve = file
                 .model
                 .curve(*basis)
@@ -4228,6 +4230,56 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             .filter(|e| body.edge(*e).unwrap().degenerated)
             .count();
         assert_eq!(degenerate, 1);
+    }
+
+    #[test]
+    fn evaluated_degenerate_pcurve_supplies_vertex_loop_geometry() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CIRCLE('',#4,10.);\n\
+#6=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#7=VERTEX_POINT('',#6);\n\
+#8=EDGE_CURVE('',#7,#7,#5,.T.);\n\
+#9=ORIENTED_EDGE('',*,*,#8,.T.);\n\
+#10=EDGE_LOOP('',(#9));\n\
+#11=FACE_OUTER_BOUND('',#10,.T.);\n\
+#12=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#13=DIRECTION('',(0.,0.,-1.));\n\
+#14=DIRECTION('',(1.,0.,0.));\n\
+#15=AXIS2_PLACEMENT_3D('',#12,#13,#14);\n\
+#16=CONICAL_SURFACE('',#15,10.,0.3217505543966422);\n\
+#17=CARTESIAN_POINT('',(0.,0.,30.));\n\
+#18=VERTEX_POINT('',#30);\n\
+#19=VERTEX_LOOP('',#18);\n\
+#20=FACE_BOUND('',#19,.T.);\n\
+#21=ADVANCED_FACE('',(#11,#20),#16,.T.);\n\
+#22=CLOSED_SHELL('',(#21));\n\
+#23=MANIFOLD_SOLID_BREP('',#22);\n\
+#24=CARTESIAN_POINT('',(0.,0.));\n\
+#25=DIRECTION('',(1.,0.));\n\
+#26=AXIS2_PLACEMENT_2D('',#24,#25);\n\
+#27=CIRCLE('',#26,0.5);\n\
+#28=DEFINITIONAL_REPRESENTATION('',(#27),#29);\n\
+#29=( GEOMETRIC_REPRESENTATION_CONTEXT(2) REPRESENTATION_CONTEXT('2D SPACE','') );\n\
+#30=EVALUATED_DEGENERATE_PCURVE('',#16,#28,#17);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        assert_eq!(file.degenerate_pcurves.len(), 1);
+        let body = solid_body(&file, 23, &Tolerances::spike()).unwrap();
+        assert_eq!(body.topo().len_vertices(), 2);
+        let positions: Vec<_> = (0..body.topo().len_vertices() as u32)
+            .map(|i| body.point(VertexId(i)).unwrap())
+            .collect();
+        assert!(
+            positions
+                .iter()
+                .any(|p| (*p - Point3::new(0.0, 0.0, 30.0)).norm() < 1e-9),
+            "{positions:?}"
+        );
     }
 
     #[test]

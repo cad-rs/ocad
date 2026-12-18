@@ -15,6 +15,14 @@ use ocad_step::{CountingSink, Driver};
 const READ: &[&str] = &[
     // Geometry.
     "cartesian_point",
+    "cylindrical_point",
+    "spherical_point",
+    "polar_point",
+    "point_replica",
+    "point_on_curve",
+    "point_on_surface",
+    "degenerate_pcurve",
+    "evaluated_degenerate_pcurve",
     "direction",
     "vector",
     "axis1_placement",
@@ -457,7 +465,6 @@ const READ: &[&str] = &[
 /// Known gaps: geometry or structure is lost when these are present.
 const GAP: &[&str] = &[
     "swept_surface",
-    "degenerate_pcurve",
     "b_spline_curve",
     "b_spline_surface",
     // Drawing view structure and leaders.
@@ -778,6 +785,14 @@ fn classify_simple(keyword: &str) -> (Status, &'static str) {
 fn family_of(keyword: &str) -> &'static str {
     const GEOMETRY: &[&str] = &[
         "cartesian_point",
+        "cylindrical_point",
+        "spherical_point",
+        "polar_point",
+        "point_replica",
+        "point_on_curve",
+        "point_on_surface",
+        "degenerate_pcurve",
+        "evaluated_degenerate_pcurve",
         "direction",
         "vector",
         "axis1_placement",
@@ -1497,6 +1512,8 @@ mod tests {
         );
         assert_eq!(classify("mapped_item"), (Status::Read, "assembly"));
         assert_eq!(classify("swept_surface"), (Status::Gap, "geometry"));
+        assert_eq!(classify("degenerate_pcurve"), (Status::Read, "geometry"));
+        assert_eq!(classify("point_replica"), (Status::Read, "geometry"));
         assert_eq!(classify("approval"), (Status::Ignore, "management"));
         assert_eq!(
             classify("advanced_brep_shape_representation"),
