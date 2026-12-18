@@ -211,6 +211,34 @@ pub struct SurfaceTextureRepresentationRecord {
     pub context: Option<u64>,
 }
 
+/// One `MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentationRepresentationRecord {
+    /// Presentation representation entity id.
+    pub id: u64,
+    /// Representation name.
+    pub name: String,
+    /// Presentation item references in written order.
+    pub items: Vec<u64>,
+    /// Representation context reference.
+    pub context: Option<u64>,
+}
+
+/// One `MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentationRelationshipRecord {
+    /// Relationship entity id.
+    pub id: u64,
+    /// Relationship name.
+    pub name: String,
+    /// Relationship description.
+    pub description: String,
+    /// First related representation reference.
+    pub rep_1: Option<u64>,
+    /// Second related representation reference.
+    pub rep_2: Option<u64>,
+}
+
 /// One `STYLED_ITEM` / `OVER_RIDING_STYLED_ITEM` with its resolved styles.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StyledItemRecord {
@@ -309,6 +337,11 @@ pub struct MetadataModel {
     pub presentation_views: Vec<PresentationViewRecord>,
     /// Surface texture representations in entity-id order.
     pub surface_texture_representations: Vec<SurfaceTextureRepresentationRecord>,
+    /// Mechanical design geometric presentation representations in entity-id
+    /// order.
+    pub presentation_representations: Vec<PresentationRepresentationRecord>,
+    /// Mechanical design and draughting relationships in entity-id order.
+    pub presentation_relationships: Vec<PresentationRelationshipRecord>,
 }
 
 impl MappedFile {
@@ -905,6 +938,27 @@ pub(crate) fn extract_metadata(
                         context: reference_param(params.get(2)),
                     });
             }
+            "mechanical_design_geometric_presentation_representation" => {
+                metadata
+                    .presentation_representations
+                    .push(PresentationRepresentationRecord {
+                        id,
+                        name: text_or_empty(params.first()),
+                        items: list_references(params.get(1)),
+                        context: reference_param(params.get(2)),
+                    });
+            }
+            "mechanical_design_and_draughting_relationship" => {
+                metadata
+                    .presentation_relationships
+                    .push(PresentationRelationshipRecord {
+                        id,
+                        name: text_or_empty(params.first()),
+                        description: text_or_empty(params.get(1)),
+                        rep_1: reference_param(params.get(2)),
+                        rep_2: reference_param(params.get(3)),
+                    });
+            }
             "presentation_style_assignment" | "presentation_style_by_context" => {
                 let styles = list_references(params.first());
                 let by_context = keyword == "presentation_style_by_context";
@@ -1216,6 +1270,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #31=STYLED_ITEM('all',(#30),#6);\n\
 #32=( ANNOTATION_OCCURRENCE() ANNOTATION_TEXT_OCCURRENCE() DRAUGHTING_ANNOTATION_OCCURRENCE() REPRESENTATION_ITEM('note') STYLED_ITEM((#33),#6) );\n\
 #33=PRESENTATION_STYLE_ASSIGNMENT((#23));\n\
+#34=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('md',(#31),#4);\n\
+#35=MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP('mr','desc',#34,#27);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
         let file = parse_text(text);
         let styled = &file.metadata().styled_items[0];
@@ -1275,6 +1331,15 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(metadata.presentation_views[0].context, Some(4));
         assert_eq!(metadata.surface_texture_representations.len(), 1);
         assert_eq!(metadata.surface_texture_representations[0].name, "tex");
+        assert_eq!(metadata.presentation_representations.len(), 1);
+        assert_eq!(metadata.presentation_representations[0].name, "md");
+        assert_eq!(metadata.presentation_representations[0].items, vec![31]);
+        assert_eq!(metadata.presentation_representations[0].context, Some(4));
+        assert_eq!(metadata.presentation_relationships.len(), 1);
+        assert_eq!(metadata.presentation_relationships[0].name, "mr");
+        assert_eq!(metadata.presentation_relationships[0].description, "desc");
+        assert_eq!(metadata.presentation_relationships[0].rep_1, Some(34));
+        assert_eq!(metadata.presentation_relationships[0].rep_2, Some(27));
     }
 
     #[test]

@@ -427,6 +427,7 @@ impl Context {
         let mut items = Vec::new();
         let mut solid_items = Vec::new();
         let mut surface_items = Vec::new();
+        let mut styled_items = Vec::new();
         for part in &product.parts {
             if let Some(colour) = part.colour {
                 if colour
@@ -464,9 +465,20 @@ impl Context {
             }
             items.extend(part_items.iter().copied());
             if let Some(colour) = part.colour {
-                self.style_items(&part_items, colour, part.transparency)?;
+                styled_items.extend(self.style_items(&part_items, colour, part.transparency)?);
             }
             self.any_geometry = true;
+        }
+        if !styled_items.is_empty() {
+            let list = styled_items
+                .iter()
+                .map(|id| format!("#{id}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            self.builder.add(format!(
+                "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',({list}),#{})",
+                self.context
+            ));
         }
         let origin_axis = if is_child {
             let axis = self.builder.axis2(
@@ -780,9 +792,9 @@ impl Context {
         items: &[u64],
         colour: [f64; 3],
         transparency: Option<f64>,
-    ) -> Result<(), WriteError> {
+    ) -> Result<Vec<u64>, WriteError> {
         if items.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let red = self.builder.real(colour[0])?;
         let green = self.builder.real(colour[1])?;
@@ -820,11 +832,14 @@ impl Context {
         let assignment = self
             .builder
             .add(format!("PRESENTATION_STYLE_ASSIGNMENT((#{usage}))"));
+        let mut styled = Vec::with_capacity(items.len());
         for item in items {
-            self.builder
-                .add(format!("STYLED_ITEM('',(#{assignment}),#{item})"));
+            styled.push(
+                self.builder
+                    .add(format!("STYLED_ITEM('',(#{assignment}),#{item})")),
+            );
         }
-        Ok(())
+        Ok(styled)
     }
 
     fn finish(self) -> Result<String, WriteError> {
@@ -2572,6 +2587,14 @@ mod tests {
         assert!((colour.green - 0.5).abs() < 1e-12);
         assert!((colour.blue - 0.75).abs() < 1e-12);
         assert!(text.contains("\\X2\\03A9\\X0\\"));
+        assert!(text.contains("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',"));
+        let presentation = &file.metadata().presentation_representations;
+        assert_eq!(presentation.len(), 1);
+        assert_eq!(
+            presentation[0].items.len(),
+            file.metadata().styled_items.len()
+        );
+        assert!(presentation[0].context.is_some());
     }
 
     #[test]

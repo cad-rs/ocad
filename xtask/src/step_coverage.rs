@@ -444,6 +444,8 @@ const READ: &[&str] = &[
     "screw_pair_value",
     "spherical_pair_value",
     "unconstrained_pair_value",
+    "mechanical_design_geometric_presentation_representation",
+    "mechanical_design_and_draughting_relationship",
 ];
 
 /// Known gaps: geometry or structure is lost when these are present.
@@ -549,10 +551,8 @@ const IGNORE: &[&str] = &[
     "volume_unit",
     // Visual presentation metadata skipped by design.
     "colour",
-    "mechanical_design_geometric_presentation_representation",
     "value_format_type_qualifier",
     "product_definition_context_association",
-    "mechanical_design_and_draughting_relationship",
     "material_property",
     "compound_representation_item",
     "type_qualifier",
@@ -669,6 +669,8 @@ const WRITE: &[&str] = &[
     "surface_texture_representation",
     "presentation_layer_assignment",
     "invisibility",
+    "mechanical_design_geometric_presentation_representation",
+    "mechanical_design_and_draughting_relationship",
 ];
 
 /// The tracked status of one entity.
@@ -1253,6 +1255,8 @@ fn family_of(keyword: &str) -> &'static str {
         "invisibility",
         "context_dependent_invisibility",
         "surface_texture_representation",
+        "mechanical_design_geometric_presentation_representation",
+        "mechanical_design_and_draughting_relationship",
     ];
     for (name, table) in [
         ("geometry", &GEOMETRY),

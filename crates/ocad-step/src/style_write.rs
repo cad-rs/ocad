@@ -114,6 +114,8 @@ fn model_is_empty(model: &MetadataModel) -> bool {
         && model.applied_presented_items.is_empty()
         && model.presentation_views.is_empty()
         && model.surface_texture_representations.is_empty()
+        && model.presentation_representations.is_empty()
+        && model.presentation_relationships.is_empty()
 }
 
 fn bump(max: &mut u64, id: u64) {
@@ -245,6 +247,18 @@ fn model_max_id(model: &MetadataModel, prepared: &PreparedStyleModel) -> u64 {
         for &item in &record.items {
             bump(&mut max, item);
         }
+    }
+    for record in &model.presentation_representations {
+        bump(&mut max, record.id);
+        bump_opt(&mut max, record.context);
+        for &item in &record.items {
+            bump(&mut max, item);
+        }
+    }
+    for record in &model.presentation_relationships {
+        bump(&mut max, record.id);
+        bump_opt(&mut max, record.rep_1);
+        bump_opt(&mut max, record.rep_2);
     }
     for layer in &model.layers {
         bump(&mut max, layer.id);
@@ -755,6 +769,38 @@ impl StyleWriter<'_> {
                 ),
             )?;
         }
+        for record in &model.presentation_representations {
+            let items = self.reference_list(&record.items, RefRole::Item)?;
+            let context = match record.context {
+                Some(context) => self.reference(context, RefRole::Context)?,
+                None => "$".into(),
+            };
+            self.put(
+                record.id,
+                format!(
+                    "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('{}',{items},{context})",
+                    escape_text(&record.name)
+                ),
+            )?;
+        }
+        for record in &model.presentation_relationships {
+            let rep_1 = match record.rep_1 {
+                Some(rep_1) => self.reference(rep_1, RefRole::Other)?,
+                None => "$".into(),
+            };
+            let rep_2 = match record.rep_2 {
+                Some(rep_2) => self.reference(rep_2, RefRole::Other)?,
+                None => "$".into(),
+            };
+            self.put(
+                record.id,
+                format!(
+                    "MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP('{}','{}',{rep_1},{rep_2})",
+                    escape_text(&record.name),
+                    escape_text(&record.description)
+                ),
+            )?;
+        }
         Ok(())
     }
 
@@ -934,6 +980,8 @@ mod tests {
 #42=PRESENTATION_STYLE_BY_CONTEXT((#41,#39),#6);\n\
 #43=STYLED_ITEM('context',(#42),#6);\n\
 #44=OVER_RIDING_STYLED_ITEM('override',(#30),#6,#31);\n\
+#45=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('md',(#31,#43,#44),#4);\n\
+#46=MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP('rel','desc',#45,#4);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
 
     #[test]
@@ -967,6 +1015,14 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(
             round.surface_texture_representations,
             model.surface_texture_representations
+        );
+        assert_eq!(
+            round.presentation_representations,
+            model.presentation_representations
+        );
+        assert_eq!(
+            round.presentation_relationships,
+            model.presentation_relationships
         );
         assert_eq!(
             round.styled_items[0].surface_styles[0]
