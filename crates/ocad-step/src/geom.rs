@@ -1204,7 +1204,8 @@ impl GeometryMapper {
             }
         }
         crate::assembly::extract_assembly(&self.instances, &mut self.file)?;
-        crate::metadata::extract_metadata(&self.instances, &mut self.file);
+        self.file.metadata =
+            crate::metadata::extract_metadata(&self.instances, &self.file.complex_groups);
         crate::pmi::extract_pmi(&self.instances, &mut self.file);
         crate::annotation::extract_annotation(&self.instances, &mut self.file);
         crate::mapping::extract_mappings(&self.instances, &mut self.file);

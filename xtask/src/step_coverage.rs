@@ -155,6 +155,21 @@ const READ: &[&str] = &[
     "surface_style_rendering",
     "surface_style_rendering_with_properties",
     "surface_style_transparent",
+    "curve_style_font",
+    "curve_style_font_pattern",
+    "externally_defined_text_font",
+    "point_style",
+    "surface_style_boundary",
+    "surface_style_parameter_line",
+    "surface_texture_representation",
+    "presented_item_representation",
+    "applied_presented_item",
+    "presentation_view",
+    "invisibility",
+    "context_dependent_invisibility",
+    "text_style",
+    "text_style_for_defined_font",
+    "text_style_with_box_characteristics",
     // PMI / GD&T (dimensions, tolerances, datums, annotation-plane links).
     "geometric_tolerance",
     "geometric_tolerance_with_datum_reference",
@@ -534,17 +549,6 @@ const IGNORE: &[&str] = &[
     "volume_unit",
     // Visual presentation metadata skipped by design.
     "colour",
-    "curve_style_font",
-    "curve_style_font_pattern",
-    "externally_defined_text_font",
-    "point_style",
-    "surface_style_boundary",
-    "surface_style_parameter_line",
-    "surface_texture_representation",
-    "presented_item_representation",
-    "applied_presented_item",
-    "invisibility",
-    "context_dependent_invisibility",
     "mechanical_design_geometric_presentation_representation",
     "value_format_type_qualifier",
     "product_definition_context_association",
@@ -1219,9 +1223,12 @@ fn family_of(keyword: &str) -> &'static str {
         "surface_style_rendering_with_properties",
         "surface_style_transparent",
         "text_style",
+        "text_style_for_defined_font",
+        "text_style_with_box_characteristics",
         "draughting_pre_defined_colour",
         "presented_item_representation",
         "applied_presented_item",
+        "presentation_view",
         "invisibility",
         "context_dependent_invisibility",
         "surface_texture_representation",
@@ -1486,6 +1493,25 @@ mod tests {
             classify("presentation_style_by_context"),
             (Status::Read, "style")
         );
+        for keyword in [
+            "curve_style_font",
+            "curve_style_font_pattern",
+            "externally_defined_text_font",
+            "point_style",
+            "surface_style_boundary",
+            "surface_style_parameter_line",
+            "surface_texture_representation",
+            "presented_item_representation",
+            "applied_presented_item",
+            "presentation_view",
+            "invisibility",
+            "context_dependent_invisibility",
+            "text_style",
+            "text_style_for_defined_font",
+            "text_style_with_box_characteristics",
+        ] {
+            assert_eq!(classify(keyword), (Status::Read, "style"), "{keyword}");
+        }
     }
 
     #[test]

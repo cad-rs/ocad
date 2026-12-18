@@ -6,9 +6,15 @@
 //! entities. Surface styles resolve through the surface style usage / side
 //! style / fill area or rendering chain and carry the fill colour, rendering
 //! colour and transparency; curve styles carry their width, font reference and
-//! colour. Colours may be `COLOUR_RGB` or `DRAUGHTING_PRE_DEFINED_COLOUR`
-//! (the eight ISO 10303-46 names have a fixed RGB table). Layers come from
-//! `PRESENTATION_LAYER_ASSIGNMENT` and `INVISIBILITY` marks a layer hidden.
+//! colour. Point styles carry marker/size/colour; text styles carry their
+//! character colour and box characteristics; curve style fonts and patterns are
+//! kept in entity-id order. Colours may be `COLOUR_RGB` or
+//! `DRAUGHTING_PRE_DEFINED_COLOUR` (the eight ISO 10303-46 names have a fixed
+//! RGB table). Present presentation records (`PRESENTED_ITEM_REPRESENTATION`,
+//! `APPLIED_PRESENTED_ITEM`, `PRESENTATION_VIEW`, and
+//! `SURFACE_TEXTURE_REPRESENTATION`) are kept alongside the layers. Layers come
+//! from `PRESENTATION_LAYER_ASSIGNMENT` and `INVISIBILITY` marks a layer
+//! hidden.
 //! Products, occurrences, and placements are extracted separately in
 //! [`crate::assembly`]; this module stores per-item names for shape and
 //! topology entities (the reference reader names product and occurrence
@@ -22,7 +28,7 @@ use std::collections::BTreeMap;
 
 use crate::access::{enum_at, list_references, number_param, reference_param, text_or_empty};
 use crate::geom::MappedFile;
-use crate::parser::Entity;
+use crate::parser::{Entity, Param};
 
 /// An RGB colour component set, components in the file's 0..1 range.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +79,12 @@ pub struct SurfaceStyleRecord {
     pub rendering: Option<StyleColour>,
     /// Transparency in `0..=1` as written (0 opaque, 1 invisible).
     pub transparency: Option<f64>,
+    /// Boundary curve style, when its target is a `CURVE_STYLE`.
+    pub boundary: Option<CurveStyleRecord>,
+    /// Parameter-line curve style, when its target is a `CURVE_STYLE`.
+    pub parameter_line: Option<CurveStyleRecord>,
+    /// Parameter-line direction count tokens, when present.
+    pub parameter_line_counts: Vec<String>,
 }
 
 /// One resolved `CURVE_STYLE`.
@@ -88,6 +100,113 @@ pub struct CurveStyleRecord {
     pub width: Option<f64>,
     /// Curve colour, when present.
     pub colour: Option<StyleColour>,
+}
+
+/// One `CURVE_STYLE_FONT_PATTERN`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CurveStyleFontPatternRecord {
+    /// Pattern entity id.
+    pub id: u64,
+    /// Visible segment length as written in file units.
+    pub visible_length: Option<f64>,
+    /// Invisible segment length as written in file units.
+    pub invisible_length: Option<f64>,
+}
+
+/// One `CURVE_STYLE_FONT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurveStyleFontRecord {
+    /// Font entity id.
+    pub id: u64,
+    /// Font name.
+    pub name: String,
+    /// Pattern entity references in written order.
+    pub patterns: Vec<u64>,
+}
+
+/// One resolved `POINT_STYLE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointStyleRecord {
+    /// `POINT_STYLE` entity id.
+    pub id: u64,
+    /// Style name.
+    pub name: String,
+    /// Marker name or token when resolved.
+    pub marker: Option<String>,
+    /// Marker size as written in file units.
+    pub size: Option<f64>,
+    /// Marker colour, when present.
+    pub colour: Option<StyleColour>,
+}
+
+/// One resolved `TEXT_STYLE` or subtype.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextStyleRecord {
+    /// Text style entity id.
+    pub id: u64,
+    /// Style name.
+    pub name: String,
+    /// Character colour resolved through `TEXT_STYLE_FOR_DEFINED_FONT`.
+    pub colour: Option<StyleColour>,
+    /// Box characteristics rendered as text (for example `BOX_HEIGHT(3)`).
+    pub box_characteristics: Vec<String>,
+}
+
+/// One `EXTERNALLY_DEFINED_TEXT_FONT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternallyDefinedTextFontRecord {
+    /// Font entity id.
+    pub id: u64,
+    /// External font identifier/name.
+    pub name: String,
+    /// Optional referenced font entity.
+    pub source: Option<u64>,
+}
+
+/// One `PRESENTED_ITEM_REPRESENTATION`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentedItemRepresentationRecord {
+    /// Record entity id.
+    pub id: u64,
+    /// Presentation representation reference.
+    pub presentation: Option<u64>,
+    /// Presented item reference.
+    pub item: Option<u64>,
+}
+
+/// One `APPLIED_PRESENTED_ITEM`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedPresentedItemRecord {
+    /// Record entity id.
+    pub id: u64,
+    /// Presented item references in written order.
+    pub items: Vec<u64>,
+}
+
+/// One `PRESENTATION_VIEW`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentationViewRecord {
+    /// View entity id.
+    pub id: u64,
+    /// View name.
+    pub name: String,
+    /// View item references in written order.
+    pub items: Vec<u64>,
+    /// Representation context reference.
+    pub context: Option<u64>,
+}
+
+/// One `SURFACE_TEXTURE_REPRESENTATION`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceTextureRepresentationRecord {
+    /// Texture representation entity id.
+    pub id: u64,
+    /// Representation name.
+    pub name: String,
+    /// Representation item references in written order.
+    pub items: Vec<u64>,
+    /// Representation context reference.
+    pub context: Option<u64>,
 }
 
 /// One `STYLED_ITEM` / `OVER_RIDING_STYLED_ITEM` with its resolved styles.
@@ -111,6 +230,10 @@ pub struct StyledItemRecord {
     pub surface_styles: Vec<SurfaceStyleRecord>,
     /// Resolved curve styles in written order.
     pub curve_styles: Vec<CurveStyleRecord>,
+    /// Resolved point styles in written order.
+    pub point_styles: Vec<PointStyleRecord>,
+    /// Resolved text styles in written order.
+    pub text_styles: Vec<TextStyleRecord>,
 }
 
 /// One `PRESENTATION_LAYER_ASSIGNMENT`.
@@ -144,6 +267,20 @@ pub struct MetadataModel {
     pub item_colours: BTreeMap<u64, u64>,
     /// Layer assignments in entity-id order.
     pub layers: Vec<LayerRecord>,
+    /// Curve style fonts in entity-id order.
+    pub curve_style_fonts: Vec<CurveStyleFontRecord>,
+    /// Curve style font patterns in entity-id order.
+    pub curve_style_font_patterns: Vec<CurveStyleFontPatternRecord>,
+    /// Externally defined text fonts in entity-id order.
+    pub externally_defined_text_fonts: Vec<ExternallyDefinedTextFontRecord>,
+    /// Presented item representations in entity-id order.
+    pub presented_items: Vec<PresentedItemRepresentationRecord>,
+    /// Applied presented items in entity-id order.
+    pub applied_presented_items: Vec<AppliedPresentedItemRecord>,
+    /// Presentation views in entity-id order.
+    pub presentation_views: Vec<PresentationViewRecord>,
+    /// Surface texture representations in entity-id order.
+    pub surface_texture_representations: Vec<SurfaceTextureRepresentationRecord>,
 }
 
 impl MappedFile {
@@ -166,6 +303,14 @@ impl MappedFile {
     /// Resolved style colour entity by id.
     pub fn style_colour(&self, id: u64) -> Option<&StyleColour> {
         self.metadata.style_colours.get(&id)
+    }
+
+    /// Curve style font by entity id.
+    pub fn curve_font(&self, id: u64) -> Option<&CurveStyleFontRecord> {
+        self.metadata
+            .curve_style_fonts
+            .iter()
+            .find(|font| font.id == id)
     }
 
     /// Styled item records targeting `item`, in entity-id order.
@@ -234,6 +379,74 @@ struct CurveStyleRaw {
     colour: Option<u64>,
 }
 
+struct PointStyleRaw {
+    id: u64,
+    name: String,
+    marker: Option<String>,
+    size: Option<f64>,
+    colour: Option<u64>,
+}
+
+struct TextStyleRaw {
+    id: u64,
+    name: String,
+    appearance: Option<u64>,
+    box_characteristics: Vec<String>,
+}
+
+fn text_value(param: Option<&Param>) -> Option<String> {
+    match param? {
+        Param::Str(value) => Some(value.clone()),
+        Param::Typed(_, inner) => text_value(Some(inner)),
+        _ => None,
+    }
+}
+
+fn characteristic_text(param: &Param) -> String {
+    match param {
+        Param::Typed(name, inner) => {
+            format!(
+                "{}({})",
+                name.to_ascii_uppercase(),
+                characteristic_text(inner)
+            )
+        }
+        Param::List(items) => format!(
+            "({})",
+            items
+                .iter()
+                .map(characteristic_text)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Param::Real(value) => format!("{value}"),
+        Param::Int(value) => format!("{value}"),
+        Param::Str(value) => format!("'{value}'"),
+        Param::Enumeration(value) => format!(".{}.", value.to_ascii_uppercase()),
+        Param::Reference(id) => format!("#{id}"),
+        Param::Unset => "$".into(),
+        Param::Derived => "*".into(),
+        Param::Binary(value) => format!("\"{value}\""),
+    }
+}
+
+fn characteristic_list(param: Option<&Param>) -> Vec<String> {
+    match param {
+        Some(Param::List(items)) => items.iter().map(characteristic_text).collect(),
+        Some(param) => vec![characteristic_text(param)],
+        None => Vec::new(),
+    }
+}
+
+fn marker_text(entity: &Entity) -> Option<String> {
+    text_value(entity.params.first()).or_else(|| {
+        entity.params.first().and_then(|param| match param {
+            Param::Enumeration(token) => Some(token.to_ascii_uppercase()),
+            _ => None,
+        })
+    })
+}
+
 fn fill_area_colour(
     style_id: u64,
     fill_area_styles: &BTreeMap<u64, Vec<u64>>,
@@ -283,6 +496,10 @@ struct SurfaceStyleTables<'a> {
     renderings: &'a BTreeMap<u64, u64>,
     rendering_properties: &'a BTreeMap<u64, Vec<u64>>,
     transparencies: &'a BTreeMap<u64, f64>,
+    boundaries: &'a BTreeMap<u64, u64>,
+    parameter_lines: &'a BTreeMap<u64, u64>,
+    parameter_line_counts: &'a BTreeMap<u64, Vec<String>>,
+    curve_styles: &'a BTreeMap<u64, CurveStyleRaw>,
     style_colours: &'a BTreeMap<u64, StyleColour>,
 }
 
@@ -297,6 +514,9 @@ impl SurfaceStyleTables<'_> {
         let mut fill = None;
         let mut rendering = None;
         let mut transparency = None;
+        let mut boundary = None;
+        let mut parameter_line = None;
+        let mut parameter_line_counts = Vec::new();
         if let Some(side_items) = self.side_styles.get(side_ref) {
             for item in side_items {
                 if fill.is_none() {
@@ -324,6 +544,23 @@ impl SurfaceStyleTables<'_> {
                 if transparency.is_none() {
                     transparency = self.transparencies.get(item).copied();
                 }
+                if boundary.is_none() {
+                    if let Some(target) = self.boundaries.get(item) {
+                        boundary =
+                            resolve_curve_style(*target, self.curve_styles, self.style_colours);
+                    }
+                }
+                if parameter_line.is_none() {
+                    if let Some(target) = self.parameter_lines.get(item) {
+                        parameter_line =
+                            resolve_curve_style(*target, self.curve_styles, self.style_colours);
+                        parameter_line_counts = self
+                            .parameter_line_counts
+                            .get(item)
+                            .cloned()
+                            .unwrap_or_default();
+                    }
+                }
             }
         }
         Some(SurfaceStyleRecord {
@@ -331,6 +568,9 @@ impl SurfaceStyleTables<'_> {
             fill,
             rendering,
             transparency,
+            boundary,
+            parameter_line,
+            parameter_line_counts,
         })
     }
 }
@@ -352,9 +592,49 @@ fn resolve_curve_style(
     })
 }
 
-/// Extracts presentation metadata from the buffered instances into `file`.
-/// Called once from [`crate::geom::GeometryMapper::finalize`].
-pub(crate) fn extract_metadata(instances: &BTreeMap<u64, Entity>, file: &mut MappedFile) {
+fn resolve_point_style(
+    style_ref: u64,
+    raw_point_styles: &BTreeMap<u64, PointStyleRaw>,
+    style_colours: &BTreeMap<u64, StyleColour>,
+) -> Option<PointStyleRecord> {
+    let raw = raw_point_styles.get(&style_ref)?;
+    Some(PointStyleRecord {
+        id: raw.id,
+        name: raw.name.clone(),
+        marker: raw.marker.clone(),
+        size: raw.size,
+        colour: raw
+            .colour
+            .and_then(|colour| style_colours.get(&colour).cloned()),
+    })
+}
+
+fn resolve_text_style(
+    style_ref: u64,
+    raw_text_styles: &BTreeMap<u64, TextStyleRaw>,
+    text_font_colours: &BTreeMap<u64, u64>,
+    style_colours: &BTreeMap<u64, StyleColour>,
+) -> Option<TextStyleRecord> {
+    let raw = raw_text_styles.get(&style_ref)?;
+    let colour = raw
+        .appearance
+        .and_then(|appearance| text_font_colours.get(&appearance))
+        .and_then(|colour| style_colours.get(colour))
+        .cloned();
+    Some(TextStyleRecord {
+        id: raw.id,
+        name: raw.name.clone(),
+        colour,
+        box_characteristics: raw.box_characteristics.clone(),
+    })
+}
+
+/// Extracts presentation metadata from the buffered instances and complex
+/// entity groups. Called once from [`crate::geom::GeometryMapper::finalize`].
+pub(crate) fn extract_metadata(
+    instances: &BTreeMap<u64, Entity>,
+    complex_groups: &BTreeMap<u64, Vec<(String, Vec<Param>)>>,
+) -> MetadataModel {
     let mut metadata = MetadataModel::default();
 
     let mut surface_style_sides: BTreeMap<u64, SurfaceSide> = BTreeMap::new();
@@ -366,7 +646,13 @@ pub(crate) fn extract_metadata(instances: &BTreeMap<u64, Entity>, file: &mut Map
     let mut surface_style_renderings: BTreeMap<u64, u64> = BTreeMap::new();
     let mut rendering_properties: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut surface_style_transparencies: BTreeMap<u64, f64> = BTreeMap::new();
+    let mut surface_style_boundaries: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut surface_style_parameter_lines: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut parameter_line_counts: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     let mut raw_curve_styles: BTreeMap<u64, CurveStyleRaw> = BTreeMap::new();
+    let mut raw_point_styles: BTreeMap<u64, PointStyleRaw> = BTreeMap::new();
+    let mut raw_text_styles: BTreeMap<u64, TextStyleRaw> = BTreeMap::new();
+    let mut text_font_colours: BTreeMap<u64, u64> = BTreeMap::new();
     let mut presentation_style_assignments: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut raw_styled_items: Vec<(u64, String, u64, Vec<u64>, bool)> = Vec::new();
     let mut invisible: Vec<u64> = Vec::new();
@@ -482,6 +768,17 @@ pub(crate) fn extract_metadata(instances: &BTreeMap<u64, Entity>, file: &mut Map
                     surface_style_transparencies.insert(id, value);
                 }
             }
+            "surface_style_boundary" => {
+                if let Some(style) = reference_param(params.first()) {
+                    surface_style_boundaries.insert(id, style);
+                }
+            }
+            "surface_style_parameter_line" => {
+                if let Some(style) = reference_param(params.first()) {
+                    surface_style_parameter_lines.insert(id, style);
+                    parameter_line_counts.insert(id, characteristic_list(params.get(1)));
+                }
+            }
             "curve_style" => {
                 raw_curve_styles.insert(
                     id,
@@ -493,6 +790,88 @@ pub(crate) fn extract_metadata(instances: &BTreeMap<u64, Entity>, file: &mut Map
                         colour: reference_param(params.get(3)),
                     },
                 );
+            }
+            "curve_style_font_pattern" => {
+                metadata
+                    .curve_style_font_patterns
+                    .push(CurveStyleFontPatternRecord {
+                        id,
+                        visible_length: number_param(params.first())
+                            .filter(|value| value.is_finite()),
+                        invisible_length: number_param(params.get(1))
+                            .filter(|value| value.is_finite()),
+                    });
+            }
+            "curve_style_font" => {
+                metadata.curve_style_fonts.push(CurveStyleFontRecord {
+                    id,
+                    name: text_or_empty(params.first()),
+                    patterns: list_references(params.get(1)),
+                });
+            }
+            "point_style" => {
+                let marker = reference_param(params.get(1))
+                    .and_then(|marker| instances.get(&marker))
+                    .and_then(marker_text);
+                raw_point_styles.insert(
+                    id,
+                    PointStyleRaw {
+                        id,
+                        name: text_or_empty(params.first()),
+                        marker,
+                        size: number_param(params.get(2)).filter(|size| size.is_finite()),
+                        colour: reference_param(params.get(3)),
+                    },
+                );
+            }
+            "text_style_for_defined_font" => {
+                if let Some(colour) = reference_param(params.first()) {
+                    text_font_colours.insert(id, colour);
+                }
+            }
+            "externally_defined_text_font" => {
+                metadata
+                    .externally_defined_text_fonts
+                    .push(ExternallyDefinedTextFontRecord {
+                        id,
+                        name: text_value(params.first()).unwrap_or_default(),
+                        source: reference_param(params.get(1)),
+                    });
+            }
+            "presented_item_representation" => {
+                metadata
+                    .presented_items
+                    .push(PresentedItemRepresentationRecord {
+                        id,
+                        presentation: reference_param(params.first()),
+                        item: reference_param(params.get(1)),
+                    });
+            }
+            "applied_presented_item" => {
+                metadata
+                    .applied_presented_items
+                    .push(AppliedPresentedItemRecord {
+                        id,
+                        items: list_references(params.first()),
+                    });
+            }
+            "presentation_view" => {
+                metadata.presentation_views.push(PresentationViewRecord {
+                    id,
+                    name: text_or_empty(params.first()),
+                    items: list_references(params.get(1)),
+                    context: reference_param(params.get(2)),
+                });
+            }
+            "surface_texture_representation" => {
+                metadata
+                    .surface_texture_representations
+                    .push(SurfaceTextureRepresentationRecord {
+                        id,
+                        name: text_or_empty(params.first()),
+                        items: list_references(params.get(1)),
+                        context: reference_param(params.get(2)),
+                    });
             }
             "presentation_style_assignment" | "presentation_style_by_context" => {
                 let styles = list_references(params.first());
@@ -522,9 +901,52 @@ pub(crate) fn extract_metadata(instances: &BTreeMap<u64, Entity>, file: &mut Map
                     invisible.extend(list_references(Some(param)));
                 }
             }
+            _ if keyword == "text_style" || keyword.starts_with("text_style_with_") => {
+                let box_characteristics = if keyword == "text_style_with_box_characteristics" {
+                    characteristic_list(params.get(2))
+                } else {
+                    Vec::new()
+                };
+                raw_text_styles.insert(
+                    id,
+                    TextStyleRaw {
+                        id,
+                        name: text_or_empty(params.first()),
+                        appearance: reference_param(params.get(1)),
+                        box_characteristics,
+                    },
+                );
+            }
             _ => {}
         }
     }
+
+    for (&id, groups) in complex_groups {
+        let Some((group_name, params)) = groups.iter().find(|(name, _)| {
+            name.starts_with("styled_item") || name.starts_with("over_riding_styled_item")
+        }) else {
+            continue;
+        };
+        let mut styles = Vec::new();
+        let mut refs = Vec::new();
+        for param in params {
+            match param {
+                Param::List(_) => styles = list_references(Some(param)),
+                Param::Reference(item) => refs.push(*item),
+                _ => {}
+            }
+        }
+        let Some(item) = refs.first().copied() else {
+            continue;
+        };
+        let name = groups
+            .iter()
+            .find(|(group, _)| group == "representation_item")
+            .and_then(|(_, params)| text_or_empty(params.first()).into())
+            .unwrap_or_default();
+        raw_styled_items.push((id, name, item, styles, group_name != "styled_item"));
+    }
+    raw_styled_items.sort_by_key(|entry| entry.0);
 
     for layer in &mut metadata.layers {
         if invisible.contains(&layer.id) {
@@ -542,12 +964,18 @@ pub(crate) fn extract_metadata(instances: &BTreeMap<u64, Entity>, file: &mut Map
         renderings: &surface_style_renderings,
         rendering_properties: &rendering_properties,
         transparencies: &surface_style_transparencies,
+        boundaries: &surface_style_boundaries,
+        parameter_lines: &surface_style_parameter_lines,
+        parameter_line_counts: &parameter_line_counts,
+        curve_styles: &raw_curve_styles,
         style_colours: &metadata.style_colours,
     };
     for (id, name, item, styles, over_riding) in raw_styled_items {
         let mut colour = None;
         let mut surface_styles = Vec::new();
         let mut curve_styles = Vec::new();
+        let mut point_styles = Vec::new();
+        let mut text_styles = Vec::new();
         for style_assignment in &styles {
             let candidates = match presentation_style_assignments.get(style_assignment) {
                 Some(inner) => inner.as_slice(),
@@ -569,6 +997,21 @@ pub(crate) fn extract_metadata(instances: &BTreeMap<u64, Entity>, file: &mut Map
                     resolve_curve_style(*style_ref, &raw_curve_styles, &metadata.style_colours)
                 {
                     curve_styles.push(curve);
+                    continue;
+                }
+                if let Some(point) =
+                    resolve_point_style(*style_ref, &raw_point_styles, &metadata.style_colours)
+                {
+                    point_styles.push(point);
+                    continue;
+                }
+                if let Some(text) = resolve_text_style(
+                    *style_ref,
+                    &raw_text_styles,
+                    &text_font_colours,
+                    &metadata.style_colours,
+                ) {
+                    text_styles.push(text);
                     continue;
                 }
                 if colour.is_none() {
@@ -595,10 +1038,12 @@ pub(crate) fn extract_metadata(instances: &BTreeMap<u64, Entity>, file: &mut Map
             over_riding,
             surface_styles,
             curve_styles,
+            point_styles,
+            text_styles,
         });
     }
 
-    file.metadata = metadata;
+    metadata
 }
 
 #[cfg(test)]
@@ -657,6 +1102,97 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         );
         assert_eq!(file.style_colour(8).unwrap().name, "steel");
         assert_eq!(file.styles_of(6).len(), 2);
+    }
+
+    #[test]
+    fn resolves_point_text_boundary_and_presentation_records() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('base',#4);\n\
+#6=ADVANCED_FACE('face',(),#5,.T.);\n\
+#10=COLOUR_RGB('ink',0.1,0.2,0.3);\n\
+#11=CURVE_STYLE_FONT_PATTERN(0.25,0.125);\n\
+#12=CURVE_STYLE_FONT('dash',(#11));\n\
+#14=CURVE_STYLE('edge',#12,POSITIVE_LENGTH_MEASURE(0.5),#10);\n\
+#15=SURFACE_STYLE_BOUNDARY(#14);\n\
+#16=SURFACE_STYLE_PARAMETER_LINE(#14,(U_DIRECTION_COUNT(5),V_DIRECTION_COUNT(5)));\n\
+#17=SURFACE_SIDE_STYLE('',(#15,#16));\n\
+#18=SURFACE_STYLE_USAGE(.POSITIVE.,#17);\n\
+#20=PRE_DEFINED_POINT_MARKER_SYMBOL('dot');\n\
+#21=POINT_STYLE('marker',#20,POSITIVE_LENGTH_MEASURE(0.35),#10);\n\
+#22=TEXT_STYLE_FOR_DEFINED_FONT(#10);\n\
+#23=TEXT_STYLE_WITH_BOX_CHARACTERISTICS('text style',#22,(BOX_HEIGHT(3.0),BOX_WIDTH(3.999)));\n\
+#24=EXTERNALLY_DEFINED_TEXT_FONT(IDENTIFIER('ROMANS.SHX'),#12);\n\
+#25=PRESENTED_ITEM_REPRESENTATION(#27,#26);\n\
+#26=APPLIED_PRESENTED_ITEM((#6));\n\
+#27=PRESENTATION_VIEW('main_view',(#6),#4);\n\
+#28=SURFACE_TEXTURE_REPRESENTATION('tex',(#6),#4);\n\
+#30=PRESENTATION_STYLE_ASSIGNMENT((#18,#21,#23));\n\
+#31=STYLED_ITEM('all',(#30),#6);\n\
+#32=( ANNOTATION_OCCURRENCE() ANNOTATION_TEXT_OCCURRENCE() DRAUGHTING_ANNOTATION_OCCURRENCE() REPRESENTATION_ITEM('note') STYLED_ITEM((#33),#6) );\n\
+#33=PRESENTATION_STYLE_ASSIGNMENT((#23));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let styled = &file.metadata().styled_items[0];
+        assert_eq!(styled.name, "all");
+        assert_eq!(styled.surface_styles.len(), 1);
+        let surface = &styled.surface_styles[0];
+        assert_eq!(surface.side, SurfaceSide::Positive);
+        let boundary = surface.boundary.as_ref().unwrap();
+        assert_eq!(boundary.id, 14);
+        assert_eq!(boundary.width, Some(0.5));
+        assert_eq!(boundary.colour.as_ref().unwrap().name, "ink");
+        assert_eq!(surface.parameter_line.as_ref().unwrap().id, 14);
+        assert_eq!(
+            surface.parameter_line_counts,
+            vec!["U_DIRECTION_COUNT(5)", "V_DIRECTION_COUNT(5)"]
+        );
+        assert_eq!(styled.point_styles.len(), 1);
+        let point = &styled.point_styles[0];
+        assert_eq!(point.name, "marker");
+        assert_eq!(point.marker.as_deref(), Some("dot"));
+        assert_eq!(point.size, Some(0.35));
+        assert_eq!(point.colour.as_ref().unwrap().name, "ink");
+        assert_eq!(styled.text_styles.len(), 1);
+        let text_style = &styled.text_styles[0];
+        assert_eq!(text_style.name, "text style");
+        assert_eq!(text_style.colour.as_ref().unwrap().name, "ink");
+        assert_eq!(text_style.box_characteristics.len(), 2);
+        assert!(text_style.box_characteristics[0].starts_with("BOX_HEIGHT("));
+        assert_eq!(file.metadata().styled_items.len(), 2);
+        let complex = &file.metadata().styled_items[1];
+        assert_eq!(complex.name, "note");
+        assert_eq!(complex.item, 6);
+        assert_eq!(complex.text_styles.len(), 1);
+
+        let metadata = file.metadata();
+        assert_eq!(metadata.curve_style_fonts.len(), 1);
+        let font = &metadata.curve_style_fonts[0];
+        assert_eq!(font.name, "dash");
+        assert_eq!(font.patterns, vec![11]);
+        assert_eq!(file.curve_font(12).unwrap().name, "dash");
+        assert_eq!(metadata.curve_style_font_patterns.len(), 1);
+        let pattern = &metadata.curve_style_font_patterns[0];
+        assert_eq!(pattern.visible_length, Some(0.25));
+        assert_eq!(pattern.invisible_length, Some(0.125));
+        assert_eq!(metadata.externally_defined_text_fonts.len(), 1);
+        let external = &metadata.externally_defined_text_fonts[0];
+        assert_eq!(external.name, "ROMANS.SHX");
+        assert_eq!(external.source, Some(12));
+        assert_eq!(metadata.presented_items.len(), 1);
+        assert_eq!(metadata.presented_items[0].presentation, Some(27));
+        assert_eq!(metadata.presented_items[0].item, Some(26));
+        assert_eq!(metadata.applied_presented_items.len(), 1);
+        assert_eq!(metadata.applied_presented_items[0].items, vec![6]);
+        assert_eq!(metadata.presentation_views.len(), 1);
+        assert_eq!(metadata.presentation_views[0].name, "main_view");
+        assert_eq!(metadata.presentation_views[0].items, vec![6]);
+        assert_eq!(metadata.presentation_views[0].context, Some(4));
+        assert_eq!(metadata.surface_texture_representations.len(), 1);
+        assert_eq!(metadata.surface_texture_representations[0].name, "tex");
     }
 
     #[test]
