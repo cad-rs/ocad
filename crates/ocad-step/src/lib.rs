@@ -19,6 +19,7 @@ pub mod brep;
 pub mod csg_write;
 pub mod error;
 pub mod fea;
+pub mod fea_mesh;
 pub mod fea_write;
 pub mod feature;
 pub mod feature_history;
@@ -74,6 +75,9 @@ pub use fea::{
     FeaStateRelationshipRecord, FeaStructuralResponsePropertyRecord,
     FeaStructuralResponseRepresentationRecord, FeaVolumeElementLocationRecord,
     FeaVolumeValueAndLocationRecord, FeaVolumeVariableValuesRecord,
+};
+pub use fea_mesh::{
+    FeaElementShape, FeaMesh, FeaMeshElement, FeaMeshIssue, FeaMeshIssueKind, FeaMeshNode,
 };
 pub use fea_write::{write_fea_step, write_fea_step_with_external};
 pub use feature::{

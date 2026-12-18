@@ -1179,9 +1179,9 @@ fn cmd_fea(args: &[String]) -> Result<(), String> {
         .map(|part| (part.rel, part.kind, part.path))
         .collect();
     let mut text = String::from(
-        "part\tkind\tmodels\tmodel_definitions\tdata_environments\tcontrols\tcontrol_steps\tload_processes\tcontrol_result_relationships\tstates\toutput_request_states\tstate_relationships\tresults\tresult_sub_steps\tstructural_response_properties\tstructural_response_representations\tnodes\tnode_sets\tnode_groups\tcoordinate_systems\tarbitrary_coordinate_systems\tparametric_points\telements\telement_descriptors\telement_groups\telement_materials\tmaterial_properties\tmaterial_property_representations\telement_geometric_relationships\tanalysis_items\tvolume_element_locations\tvolume_values_and_locations\tvolume_variable_values\tboundary_variable_values\tfreedoms_lists\tfreedom_coefficients\tnodal_freedom_values\tnodal_freedom_actions\tconstraints\tconstraint_values\tmass_measures\terrors\n",
+        "part\tkind\tmodels\tmodel_definitions\tdata_environments\tcontrols\tcontrol_steps\tload_processes\tcontrol_result_relationships\tstates\toutput_request_states\tstate_relationships\tresults\tresult_sub_steps\tstructural_response_properties\tstructural_response_representations\tnodes\tnode_sets\tnode_groups\tcoordinate_systems\tarbitrary_coordinate_systems\tparametric_points\telements\telement_descriptors\telement_groups\telement_materials\tmaterial_properties\tmaterial_property_representations\telement_geometric_relationships\tanalysis_items\tvolume_element_locations\tvolume_values_and_locations\tvolume_variable_values\tboundary_variable_values\tfreedoms_lists\tfreedom_coefficients\tnodal_freedom_values\tnodal_freedom_actions\tconstraints\tconstraint_values\tmass_measures\tmesh_models\tmesh_nodes\tmesh_elements\tmesh_triangles\tmesh_issues\terrors\n",
     );
-    let mut totals = [0usize; 39];
+    let mut totals = [0usize; 44];
     let mut errors = 0usize;
     let mut parts = 0usize;
     for (part, kind, path) in &candidates {
@@ -1195,6 +1195,15 @@ fn cmd_fea(args: &[String]) -> Result<(), String> {
         match parse_step(&bytes) {
             Ok(file) => {
                 let features = file.fea();
+                let meshes = file.fea_meshes();
+                let mesh_models = meshes.len();
+                let mesh_nodes = meshes.iter().map(|mesh| mesh.nodes.len()).sum::<usize>();
+                let mesh_elements = meshes.iter().map(|mesh| mesh.elements.len()).sum::<usize>();
+                let mesh_triangles = meshes
+                    .iter()
+                    .map(|mesh| mesh.boundary_triangles.len())
+                    .sum::<usize>();
+                let mesh_issues = meshes.iter().map(|mesh| mesh.issues.len()).sum::<usize>();
                 let values = [
                     features.models.len(),
                     features.model_definitions.len(),
@@ -1235,6 +1244,11 @@ fn cmd_fea(args: &[String]) -> Result<(), String> {
                     features.constraints.len(),
                     features.constraint_values.len(),
                     features.mass_measures.len(),
+                    mesh_models,
+                    mesh_nodes,
+                    mesh_elements,
+                    mesh_triangles,
+                    mesh_issues,
                 ];
                 for (total, value) in totals.iter_mut().zip(values) {
                     *total += value;
@@ -1250,7 +1264,7 @@ fn cmd_fea(args: &[String]) -> Result<(), String> {
                 let error = error.replace(['\t', '\n', '\r'], " ");
                 let _ = writeln!(
                     text,
-                    "{part}\t{kind}\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t{error}"
+                    "{part}\t{kind}\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t{error}"
                 );
             }
         }
