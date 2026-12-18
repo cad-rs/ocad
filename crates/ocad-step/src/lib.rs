@@ -18,6 +18,7 @@ pub mod brep;
 pub mod error;
 pub mod fea;
 pub mod feature;
+pub mod feature_write;
 pub mod geom;
 pub mod kinematics;
 pub mod kinematics_write;
@@ -70,6 +71,7 @@ pub use feature::{
     ImportedReferenceElementRecord, MakeFromUsageOptionRecord, OperationSequenceRecord,
     ParametricExtrudedFaceSolidRecord, ProductDefinitionFormationRelationshipRecord,
 };
+pub use feature_write::{write_feature_step, write_feature_step_with_external};
 pub use geom::{
     Axis1Frame, AxisFrame, AxisFrame2, BooleanOperator, BooleanResultRecord, BoundRecord,
     CircularClosedProfileRecord, ConnectedEdgeSetRecord, CsgPrimitiveKind, CsgPrimitiveRecord,
