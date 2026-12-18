@@ -153,15 +153,78 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
                 return Ok((u / dlen, v));
             }
             // u: the perpendicular projection of p onto the basis curve
-            // (sampled bracket + ternary refinement over the basis
-            // domain); v: the along-direction component of the residual
-            // at that foot.
+            // (coarse scan bracket + damped Newton on the squared distance,
+            // refinement fallback); v: the along-direction residual at the
+            // foot.
             let perp = |x: nalgebra::Vector3<f64>| x - s.dir * x.dot(&s.dir);
             let residual = |u: f64| -> Result<f64, DomainError> {
                 let b = s.basis.point(u).map_err(|_| DomainError::Missing)?;
                 Ok(perp(p - b).norm_squared())
             };
-            let u = minimize_in_domain(&s.u_domain(), &residual)?;
+            let (lo, hi) = s.u_domain();
+            if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+                return Err(DomainError::Unsupported);
+            }
+            const SCAN: usize = 32;
+            let mut best_u = lo;
+            let mut best_f = f64::INFINITY;
+            for k in 0..=SCAN {
+                let u = lo + (hi - lo) * k as f64 / SCAN as f64;
+                let f = residual(u)?;
+                if f < best_f {
+                    best_f = f;
+                    best_u = u;
+                }
+            }
+            let mut u = best_u;
+            let mut converged = false;
+            for _ in 0..24 {
+                let b = s.basis.point(u).map_err(|_| DomainError::Missing)?;
+                let d = s.basis.derivative(u).map_err(|_| DomainError::Missing)?;
+                let a = s
+                    .basis
+                    .second_derivative(u)
+                    .map_err(|_| DomainError::Missing)?;
+                let r = perp(p - b);
+                let t = perp(d);
+                let acc = perp(a);
+                let f = r.norm_squared();
+                let fp = -2.0 * r.dot(&t);
+                let fpp = 2.0 * (t.norm_squared() - r.dot(&acc));
+                if fpp <= 1.0e-28 {
+                    break;
+                }
+                let step = fp / fpp;
+                if step.abs() <= 1.0e-14 * (1.0 + u.abs()) {
+                    u = (u - step).clamp(lo, hi);
+                    converged = true;
+                    break;
+                }
+                let mut alpha = 1.0;
+                let mut accepted = false;
+                for _ in 0..8 {
+                    let cand = (u - alpha * step).clamp(lo, hi);
+                    if residual(cand)? <= f {
+                        let delta = (cand - u).abs();
+                        u = cand;
+                        accepted = true;
+                        if delta <= 1.0e-14 * (1.0 + u.abs()) {
+                            converged = true;
+                        }
+                        break;
+                    }
+                    alpha *= 0.5;
+                }
+                if !accepted {
+                    break;
+                }
+                if converged {
+                    break;
+                }
+            }
+            if !converged {
+                u = minimize_in_domain(&(lo, hi), &residual)?;
+            }
             let b = s.basis.point(u).map_err(|_| DomainError::Missing)?;
             let v = (p - b).dot(&s.dir);
             Ok((u, v))
@@ -284,8 +347,8 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
                 }
                 let step_u = (g11 * rhs0 - g01 * rhs1) / det;
                 let step_v = (g00 * rhs1 - g01 * rhs0) / det;
-                u = (u - step_u).clamp(u0, u1);
-                v = (v - step_v).clamp(v0, v1);
+                u = (u + step_u).clamp(u0, u1);
+                v = (v + step_v).clamp(v0, v1);
                 if step_u.abs() + step_v.abs() <= 1.0e-14 {
                     break;
                 }
@@ -800,9 +863,26 @@ pub fn edge_uv_distance(
             let ((u0, v0), (u1, v1)) = edge_uv_endpoints(surface, curve, range)?;
             Ok(point_segment_distance(u, v, u0, v0, u1, v1))
         }
-        (Surface::Plane(_), Curve3::Circle(c)) => {
+        (Surface::Plane(plane), Curve3::Circle(c)) => {
             let (uc, vc) = surface_to_uv(surface, c.center())?;
-            Ok(point_arc_distance(u, v, uc, vc, c.radius(), range, t))
+            let (e0, e1) = edge_uv_endpoints(surface, curve, range)?;
+            // A circle's own frame need not align with the plane's uv axes.
+            let a0 = ocad_math::deterministic::atan2(e0.1 - vc, e0.0 - uc);
+            let orientation = if c.normal().dot(&plane.normal()) >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let sweep = orientation * (range.1 - range.0);
+            let arc = PlaneArc {
+                center: (uc, vc),
+                radius: c.radius(),
+                a0,
+                sweep,
+                e0,
+                e1,
+            };
+            Ok(point_arc_distance(u, v, &arc, t))
         }
         (Surface::Cylinder(s), Curve3::Line(line)) => {
             let dir_world = line.derivative();
@@ -1003,44 +1083,32 @@ fn point_segment_distance(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64) 
 
 /// 2D point-to-arc distance (arc of the circle `(uc, vc, r)` over the
 /// angle range; angles may wrap).
-fn point_arc_distance(
-    px: f64,
-    py: f64,
-    uc: f64,
-    vc: f64,
-    r: f64,
-    range: (f64, f64),
-    t: &Tolerances,
-) -> f64 {
+struct PlaneArc {
+    center: (f64, f64),
+    radius: f64,
+    a0: f64,
+    sweep: f64,
+    e0: (f64, f64),
+    e1: (f64, f64),
+}
+
+fn point_arc_distance(px: f64, py: f64, arc: &PlaneArc, t: &Tolerances) -> f64 {
+    let (uc, vc) = arc.center;
     let dx = px - uc;
     let dy = py - vc;
     let angle = ocad_math::deterministic::atan2(dy, dx);
-    // Arc extent = the parametric sweep `range.1 - range.0`, never the
-    // wrapped endpoint difference (which collapses a full-circle range
-    // to span 0).
     let tau = std::f64::consts::TAU;
-    let sweep = range.1 - range.0;
-    let off = (angle - range.0).rem_euclid(tau);
-    let in_range = if sweep >= 0.0 {
-        off <= sweep + t.angular
+    let off = (angle - arc.a0).rem_euclid(tau);
+    let in_range = if arc.sweep >= 0.0 {
+        off <= arc.sweep + t.angular
     } else {
-        off >= sweep + tau - t.angular
+        off >= arc.sweep + tau - t.angular
     };
     if in_range {
-        ((dx * dx + dy * dy).sqrt() - r).abs()
+        ((dx * dx + dy * dy).sqrt() - arc.radius).abs()
     } else {
-        let a0 = range.0;
-        let a1 = range.1;
-        let e0 = (
-            uc + r * ocad_math::deterministic::cos(a0),
-            vc + r * ocad_math::deterministic::sin(a0),
-        );
-        let e1 = (
-            uc + r * ocad_math::deterministic::cos(a1),
-            vc + r * ocad_math::deterministic::sin(a1),
-        );
-        let d0 = ((px - e0.0).powi(2) + (py - e0.1).powi(2)).sqrt();
-        let d1 = ((px - e1.0).powi(2) + (py - e1.1).powi(2)).sqrt();
+        let d0 = ((px - arc.e0.0).powi(2) + (py - arc.e0.1).powi(2)).sqrt();
+        let d1 = ((px - arc.e1.0).powi(2) + (py - arc.e1.1).powi(2)).sqrt();
         d0.min(d1)
     }
 }
@@ -1246,6 +1314,7 @@ pub struct SweptFaceDomain {
     period_v: Option<f64>,
     chains: Vec<Vec<(f64, f64, bool)>>,
     boundaries: Vec<Vec<Point3<f64>>>,
+    edges: Vec<(Curve3, (f64, f64))>,
 }
 
 impl SweptFaceDomain {
@@ -1273,6 +1342,7 @@ impl SweptFaceDomain {
                     })
                 })
             }),
+            Surface::Spline(_) => true,
             _ => false,
         }
     }
@@ -1303,6 +1373,7 @@ impl SweptFaceDomain {
         let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
         let mut chains = Vec::with_capacity(loops.len());
         let mut boundaries = Vec::with_capacity(loops.len());
+        let mut edges: Vec<(Curve3, (f64, f64))> = Vec::new();
         for uses in loops {
             // The loop-order uv chain, walked in each use's traversal
             // sense (a reversed use descends its edge's range) and
@@ -1325,6 +1396,7 @@ impl SweptFaceDomain {
                     walked.push(use_.edge);
                     continue;
                 }
+                edges.push((edge_geometry.curve.clone(), edge_geometry.range));
                 let forward = use_.sense.is_forward();
                 let mut use_chain: Vec<(f64, f64, bool)> = Vec::new();
 
@@ -1467,6 +1539,7 @@ impl SweptFaceDomain {
             period_v,
             chains,
             boundaries,
+            edges,
         })
     }
 
@@ -1475,6 +1548,7 @@ impl SweptFaceDomain {
         // Boundary proximity first: the metric-honest 3D distance from the
         // query's world image to each boundary edge's sampled polyline.
         let world = uv_to_surface_point(&self.surface, u, v)?;
+        let mut poly_min = f64::INFINITY;
         for polyline in &self.boundaries {
             let mut best = f64::INFINITY;
             let mut prev: Option<Point3<f64>> = None;
@@ -1487,8 +1561,21 @@ impl SweptFaceDomain {
                 }
                 prev = Some(*p);
             }
-            if best <= t.linear {
-                return Ok(DomainSide::OnBoundary);
+            poly_min = poly_min.min(best);
+        }
+        if poly_min <= t.linear {
+            return Ok(DomainSide::OnBoundary);
+        }
+        // The sampled polylines carry chord sagitta on curved rims; when a
+        // query lands within that coarse band, confirm the boundary
+        // distance against the exact carrier curves.
+        if poly_min <= 1.0e-2 {
+            for (curve, range) in &self.edges {
+                if let Ok((_, dist)) = ocad_geom::project::curve_closest_point(curve, *range, world)
+                    && dist <= t.linear
+                {
+                    return Ok(DomainSide::OnBoundary);
+                }
             }
         }
         if let Surface::Sphere(sphere) = &self.surface {

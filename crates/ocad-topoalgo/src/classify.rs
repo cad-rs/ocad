@@ -73,6 +73,11 @@ fn surface_distance(surface: &ocad_brep::Surface, p: Point3<f64>) -> Result<f64,
         ocad_brep::Surface::Extrusion(_) | ocad_brep::Surface::Revolution(_) => {
             swept_surface_distance(surface, p).map_err(domain_map)
         }
+        ocad_brep::Surface::Spline(_) => {
+            let (u, v) = surface_to_uv(surface, p).map_err(domain_map)?;
+            let foot = crate::domain::uv_to_surface_point(surface, u, v).map_err(domain_map)?;
+            Ok((p - foot).norm())
+        }
         _ => Err(ClassifyError::Unsupported),
     }
 }
@@ -292,6 +297,26 @@ fn ray_face_crossings(
             }
             Ok(Ok(count))
         }
+        ocad_brep::Surface::Spline(spline) => {
+            let Some(hits) = bilinear_ray_hits(spline, origin, direction, t) else {
+                return Err(ClassifyError::Unsupported);
+            };
+            let Ok(hits) = hits else {
+                return Ok(Err(()));
+            };
+            let mut count = 0usize;
+            for (u, v) in hits {
+                let Ok(q) = spline.point(u, v) else {
+                    return Ok(Err(()));
+                };
+                match domain_of(q)? {
+                    Ok(DomainSide::Inside) => count += 1,
+                    Ok(DomainSide::Outside) => {}
+                    Ok(DomainSide::OnBoundary) | Err(()) => return Ok(Err(())),
+                }
+            }
+            Ok(Ok(count))
+        }
         ocad_brep::Surface::Extrusion(_) | ocad_brep::Surface::Revolution(_) => {
             // The swept carrier's hits come from the reduced-plane
             // crossing machinery; each hit's uv-domain side comes from
@@ -320,6 +345,119 @@ fn ray_face_crossings(
         }
         _ => Err(ClassifyError::Unsupported),
     }
+}
+
+/// Ray intersections with a non-rational bilinear spline patch: the
+/// coplanarity condition between the ray and each patch ruling is quadratic
+/// in the patch `v`; each real root yields one ruling/ray crossing, returned
+/// as `(u, v)` patch parameters. `None` means the patch is outside the
+/// bilinear subset; `Some(Err(()))` marks a tangent or degenerate ray.
+#[allow(clippy::type_complexity)]
+fn bilinear_ray_hits(
+    spline: &ocad_geom::BSplineSurface,
+    origin: Point3<f64>,
+    dir: Vector3<f64>,
+    t: &Tolerances,
+) -> Option<Result<Vec<(f64, f64)>, ()>> {
+    if spline.degree_u() != 1 || spline.degree_v() != 1 || spline.n_u() != 2 || spline.n_v() != 2 {
+        return None;
+    }
+    let controls = spline.controls();
+    if controls.len() != 4 {
+        return None;
+    }
+    let w0 = controls[0].w;
+    if w0.abs() <= 1.0e-14
+        || controls
+            .iter()
+            .any(|c| (c.w - w0).abs() > 1.0e-9 * w0.abs())
+    {
+        return None;
+    }
+    let p = |c: &nalgebra::Vector4<f64>| Point3::new(c.x, c.y, c.z);
+    let (p00, p10, p01, p11) = (
+        p(&controls[0]),
+        p(&controls[1]),
+        p(&controls[2]),
+        p(&controls[3]),
+    );
+    let a = p00.coords;
+    let b = p10.coords - p00.coords;
+    let c = p01.coords - p00.coords;
+    let d = p11.coords - p10.coords - p01.coords + p00.coords;
+    let u_vec = origin.coords - a;
+    let bd = b.cross(&dir);
+    let dd = d.cross(&dir);
+    let c2 = -c.dot(&dd);
+    let c1 = u_vec.dot(&dd) - c.dot(&bd);
+    let c0 = u_vec.dot(&bd);
+    let scale = c2.abs().max(c1.abs()).max(c0.abs()).max(1.0);
+    let eps = 1.0e-14 * scale;
+    let roots: Vec<f64> = if c2.abs() <= eps {
+        if c1.abs() <= eps {
+            if c0.abs() <= eps {
+                return Some(Err(()));
+            }
+            return Some(Ok(Vec::new()));
+        }
+        vec![-c0 / c1]
+    } else {
+        let disc = c1 * c1 - 4.0 * c2 * c0;
+        let tol_disc = 1.0e-12 * (c1 * c1).max((4.0 * c2 * c0).abs()).max(1.0);
+        if disc < -tol_disc {
+            return Some(Ok(Vec::new()));
+        }
+        if disc <= tol_disc {
+            let root = -c1 / (2.0 * c2);
+            return Some(if (-1.0e-9..=1.0 + 1.0e-9).contains(&root) {
+                Err(())
+            } else {
+                Ok(Vec::new())
+            });
+        }
+        let sq = disc.sqrt();
+        vec![(-c1 - sq) / (2.0 * c2), (-c1 + sq) / (2.0 * c2)]
+    };
+    let ((u0, u1), (v0, v1)) = spline.domain();
+    let tol = t.linear.max(1.0e-7) * 10.0;
+    let mut hits: Vec<(f64, f64)> = Vec::new();
+    for tv in roots {
+        if !(-1.0e-9..=1.0 + 1.0e-9).contains(&tv) {
+            continue;
+        }
+        let tv = tv.clamp(0.0, 1.0);
+        let ruling = b + tv * d;
+        let denom = ruling.cross(&dir);
+        let denom_sq = denom.norm_squared();
+        if denom_sq <= 1.0e-24 {
+            return Some(Err(()));
+        }
+        let line_pt = a + tv * c;
+        let w = origin.coords - line_pt;
+        let sv = w.cross(&dir).dot(&denom) / denom_sq;
+        if !(-1.0e-9..=1.0 + 1.0e-9).contains(&sv) {
+            continue;
+        }
+        let sv = sv.clamp(0.0, 1.0);
+        let hit = line_pt + sv * ruling;
+        let ray_r = (hit - origin.coords).dot(&dir);
+        if ray_r <= t.linear {
+            continue;
+        }
+        let on_ray = origin.coords + ray_r * dir;
+        if (hit - on_ray).norm() > tol {
+            continue;
+        }
+        let u = u0 + sv * (u1 - u0);
+        let v = v0 + tv * (v1 - v0);
+        if !hits
+            .iter()
+            .any(|&(u2, v2)| (u - u2).abs() <= 1.0e-9 && (v - v2).abs() <= 1.0e-9)
+        {
+            hits.push((u, v));
+        }
+    }
+    Some(Ok(hits))
 }
 
 fn domain_map(e: DomainError) -> ClassifyError {
@@ -385,7 +523,7 @@ pub fn classify_point(
                 ocad_brep::Surface::Revolution(_) => {
                     Some(SweptFaceDomain::new(body, use_.face).map_err(domain_map)?)
                 }
-                ocad_brep::Surface::Torus(_) => {
+                ocad_brep::Surface::Torus(_) | ocad_brep::Surface::Spline(_) => {
                     Some(SweptFaceDomain::new(body, use_.face).map_err(domain_map)?)
                 }
                 _ => None,

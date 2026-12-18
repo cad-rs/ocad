@@ -8479,3 +8479,72 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 - 简单网格回归全绿: `bcommon_simple` 83/0/0, `bcut_simple` 110/0/0, `bfuse_simple` 102/0/0 (与上片一致).
 
 **验证**: `cargo xtask ci` 绿; `bcommon_complex` 23/0/2; C7 corpus test 通过; simple 三网格 83/110/102 全绿.
+
+## 93. 复杂布尔 O1/O2/D6/C7: 样条面域与布尔分区、球面周期环与平面圆弧判定 (2026-12-18)
+
+### 93.1 参考 (规则 6, 只读)
+
+- 本片是几何引擎层 (面域归属、点分类、面面积、面-面交线), 按分层约定以
+  OCCT 源码为准: 参数域反求与最近点形状对照 `GeomAPI_ProjectPointOnSurf` /
+  `Extrema_ExtPS`; 面-面交线 (含样条/挤出面) 对照 `IntPatch` 的解析闭式与
+  参数行进形态; 域内判定与球面周期缝/极点处理对照 `IntTools_FClass2d` /
+  `BRepClass_FaceClassifier` 的 2D 环链/边界距离语义; 面面积对照
+  `BRepGProp_Face` / `BRepGProp` 的面积积分口径; 布尔区域定向与重建对照
+  `BOPAlgo_BuilderFace` / `BOPAlgo_BuilderSolid` 的环定向/面外法向.
+- 边界贴合与容差传播对照参考的 `IntTools_Tools::PutToBoundary` 与
+  `ComputeTolerance` 形状 (交点曲线端点贴到域边界后容差随实际端点间隙扩大).
+- 语料命令壳层未改, 沿用既有 rcad-draw (rocct) 同源布尔 DRAW 命令实现;
+  周期环的 seam 双分支与面面积边界线积分沿用既有记录 (§85/§92).
+
+### 93.2 落地
+
+1. `crates/ocad-topoalgo/src/domain.rs`:
+   - 样条面 `surface_to_uv` 的 Gauss-Newton 更新符号改为 `u += step` /
+     `v += step`, 消除反求发散导致的域边界误切与 O1 挂死.
+   - 挤出面 `surface_to_uv` 用粗扫描 + 阻尼 Newton (平方垂直距离) 求基曲线
+     足, 保留采样细化兜底.
+   - `SweptFaceDomain`: `Surface::Spline` 走采样链/边界 3D 折线判定;
+     折线距离进入弦高误差带 (`<=1e-2`) 时用精确边界曲线最近点确认
+     `OnBoundary`, 修复 O2 成员签名噪声切点.
+   - 平面圆弧边界距离: 将圆弧自身帧参数角按端点 uv 角与圆/平面法向变换
+     到平面 uv 帧 (`a0`/`sweep`/`e0`/`e1`), 修复旋转圆帧的平面弧域误判
+     (C7 多余交点曲线与错误区域, 同时保持 A1 等 Builder 简单网格).
+2. `crates/ocad-topoalgo/src/classify.rs`:
+   - `surface_distance` 增加样条投影距离; `ray_face_crossings` 增加非有理
+     双线性样条片的解析射线-直纹交点 (关于 `v` 的二次共面方程), 切触/退化
+     标记为可重试; 样条面构造缓存域.
+3. `crates/ocad-topoalgo/src/measure.rs`:
+   - 新增样条面面积: 在曲面参数域用 Green 恒等式沿边界 uv 折线作 Gauss
+     积分 (`|Su x Sv|` 原函数), 支撑 O1/O2 结果测量.
+4. `crates/ocad-modeling/src/boolean.rs`:
+   - 样条面规范化: 平面样条面转 `Plane`, 沿 `v` 线性平移的样条面转
+     `Extrusion` (保留 3D 曲面, 改变 v 参数化), 使 O2 走精确解析交线路径.
+   - 新增挤出面×平面精确截线: 平面横截挤出方向时对样条控制点仿射切片,
+     平行时求基曲线法向零点并沿挤出方向取直线, 替代 O2 巨量细分行进样条.
+   - 采样曲线对求交: 用精确曲线投影识别近重合段, 仅输出重合段端点;
+     降低采样密度与成员签名切点规模; 截面面域缓存 `SweptFaceDomain`
+     复用, 过滤结果片贴面判定.
+   - 重建边容差携带端点贴边后的实际间隙, 修复 O2 `RangeOutsideDomain`.
+   - 旧布尔分区: 深层内部见证 `region_interior_uv` (扫描线中点与质心候选取
+     最大边界间隙); 同球载体重叠区在非球面上按材料侧/空侧判定唯一保留副本;
+     定向扫掠加 64 次迭代上限防自消退化片死循环 (D6); 定向锚点对非球/非平面
+     沿用 uv 环绕向, 对平面与球面回退到有效面 sense 与参数法向符号 (兼容
+     A1 与 C7).
+   - 球面周期环面积: 连续展开跨缝 uv 折线, 绕极环用极点封口计面积
+     (`with_areas`/`ring_uv_area`), `cycle_uv_polygon` 同步跨缝展开并对绕极
+     环补极点边, 使球面内区域与外部区域正确分组/选见证 (C7 补齐大区域).
+5. 结果: C7 结果 V6/E8/F4 单壳单实体, 面积 863.938, 体积 1570.8; O1/O2/D6
+   语料通过.
+
+### 93.3 结果与分歧
+
+- `boolean/bcut_complex/{O1,O2,D6,C7}` 全部通过; `bcommon_simple` 83/0/0,
+  `bcut_simple` 110/0/0, `bfuse_simple` 102/0/0; `bcommon_complex`
+  23 passed / 0 failed / 2 skipped (既有 data skip); `builder_staged`
+  3 tests (77/77); `cargo test -p ocad-topoalgo` 通过.
+- 分歧/挂账: 样条面面积用固定采样 + 8 阶 Gauss (非自适应); 双线性射线分类
+  只覆盖非有理双线性样条片; 样条规范化会改变曲面参数化 (3D 几何保持);
+  O2 结果拓扑仍带额外分段边/壳数差 (语料按面积判定通过), 后续收敛焊边;
+  球面绕极环面积固定纬度范围 `[-π/2,π/2]` 与 2π 周期; 定向扫掠上限触发时
+  仅记录 trace, 斜交退化分区仍可能留下未消解方向冲突; 平面圆弧 uv 角变换
+  假定圆与平面共面, 非共面圆不进入该分支.

@@ -443,6 +443,9 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
         let (uv_area, _) = cylinder_boundary_integrals(body, use_.face, s)?;
         return Ok(s.radius() * uv_area.abs());
     }
+    if let Surface::Spline(s) = &geometry.surface {
+        return spline_face_area(body, use_.face, s);
+    }
     let mut uv_area = 0.0;
     for loop_index in 0..loops.len() {
         uv_area += signed_uv_area(body, use_.face, loop_index)?;
@@ -697,6 +700,116 @@ fn sphere_face_area(
     } else {
         Ok(area)
     }
+}
+
+/// Face area on a non-planar spline surface: Green's identity in the
+/// surface's parameter plane,
+/// `integral_D |Su x Sv| du dv = sum_loops integral_boundary F(u, v) dv`
+/// with `F(u, v) = integral_{u_min}^{u} |Su x Sv| dxi`, evaluated by Gauss
+/// quadrature along the sampled uv image of each loop. This mirrors the
+/// reference's Gauss surface integral over the face domain, replacing its
+/// pcurve walk with the edges' projected uv polylines.
+fn spline_face_area(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    spline: &ocad_geom::BSplineSurface,
+) -> Result<f64, MeasureError> {
+    let surface = Surface::Spline(spline.clone());
+    let ((u0, u1), (v0, v1)) = spline.domain();
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0)
+    {
+        return Err(MeasureError::Unsupported);
+    }
+    let order = 8usize;
+    let xs = ocad_math::gauss_points::gauss_points(order);
+    let ws = ocad_math::gauss_points::gauss_weights(order);
+    let density = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        let u = u.clamp(u0, u1);
+        let v = v.clamp(v0, v1);
+        let du = spline
+            .u_derivative(u, v)
+            .map_err(|_| MeasureError::Unsupported)?;
+        let dv = spline
+            .v_derivative(u, v)
+            .map_err(|_| MeasureError::Unsupported)?;
+        Ok(du.cross(&dv).norm())
+    };
+    let potential = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        let span = u - u0;
+        if span.abs() <= 1.0e-15 * (u1 - u0).max(1.0) {
+            return Ok(0.0);
+        }
+        let half = 0.5 * span;
+        let mid = u0 + half;
+        let mut total = 0.0;
+        for (&x, &w) in xs.iter().zip(ws.iter()) {
+            let xi = mid + half * x;
+            total += w * density(xi, v)?;
+        }
+        Ok(half * total)
+    };
+    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
+    let mut integral = 0.0;
+    for loop_ in loops {
+        let mut first: Option<(f64, f64)> = None;
+        let mut prev: Option<(f64, f64)> = None;
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            let (t0, t1) = edge.range;
+            let (start, end) = if use_.sense.is_forward() {
+                (t0, t1)
+            } else {
+                (t1, t0)
+            };
+            if (end - start).abs() <= 1.0e-15 {
+                continue;
+            }
+            let samples = match &edge.curve {
+                Curve3::Line(_) => 16usize,
+                Curve3::Circle(_) => 48usize,
+                _ => 32usize,
+            };
+            for k in 0..=samples {
+                let t = start + (end - start) * (k as f64) / (samples as f64);
+                let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                let (u, v) = surface_to_uv(&surface, p).map_err(domain_map)?;
+                let q = (u.clamp(u0, u1), v.clamp(v0, v1));
+                if let Some(p0) = prev {
+                    let (du, dv) = (q.0 - p0.0, q.1 - p0.1);
+                    if du.abs() + dv.abs() > 1.0e-14 {
+                        let mut seg = 0.0;
+                        for (&x, &w) in xs.iter().zip(ws.iter()) {
+                            let s = 0.5 * (x + 1.0);
+                            let u = p0.0 + s * du;
+                            let v = p0.1 + s * dv;
+                            seg += w * potential(u, v)?;
+                        }
+                        integral += 0.5 * dv * seg;
+                    }
+                } else {
+                    first = Some(q);
+                }
+                prev = Some(q);
+            }
+        }
+        if let (Some(p0), Some(p1)) = (prev, first) {
+            let (du, dv) = (p1.0 - p0.0, p1.1 - p0.1);
+            if du.abs() + dv.abs() > 1.0e-14 {
+                let mut seg = 0.0;
+                for (&x, &w) in xs.iter().zip(ws.iter()) {
+                    let s = 0.5 * (x + 1.0);
+                    let u = p0.0 + s * du;
+                    let v = p0.1 + s * dv;
+                    seg += w * potential(u, v)?;
+                }
+                integral += 0.5 * dv * seg;
+            }
+        }
+    }
+    Ok(integral.abs())
 }
 
 /// Area of a face's natural bounds: the double integral of |Du x Dv| over
