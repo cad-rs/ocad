@@ -880,34 +880,73 @@ pub(crate) fn extract_assembly(
     Ok(())
 }
 
+/// Returns the five rigid attributes of a 3D cartesian transformation
+/// operator: `(axis1, axis2, local_origin, scale, axis3)`.
+///
+/// Files spell the inherited labels in three forms: one name, a name plus a
+/// description, or three labels (representation-item name plus the
+/// transformation name and description). A reference in the second slot or
+/// an unset second slot on the short parameter count identifies the
+/// single-label form; the long form with a non-reference third slot carries
+/// all three labels.
+fn operator_attributes(entity: &Entity) -> Option<&[Param]> {
+    const FIELDS: usize = 5;
+    const WITH_DESCRIPTION: usize = FIELDS + 2;
+    let params = &entity.params;
+    let labels = match params.get(1) {
+        Some(Param::Reference(_)) => 1,
+        Some(Param::Unset) | Some(Param::Derived) | None
+            if params.len() + 1 == WITH_DESCRIPTION =>
+        {
+            1
+        }
+        _ if params.len() == WITH_DESCRIPTION + 1
+            && !matches!(params.get(2), Some(Param::Reference(_))) =>
+        {
+            3
+        }
+        _ => 2,
+    };
+    let fields = params.get(labels..)?;
+    (fields.len() == FIELDS).then_some(fields)
+}
+
 /// Resolves a `CARTESIAN_TRANSFORMATION_OPERATOR_3D` into the rigid
 /// transform that maps child coordinates into the parent's (the reference
 /// reads the operator through its transformation maker and inverts it into
 /// a location; the net semantics are `p_parent = origin + [x y z] ·
-/// p_child`). Attributes are `(name, axis1, axis2, local_origin, scale,
-/// axis3)` — the same flattened layout for the simple and the complex
-/// instance; unset axes default to x/y/z like the reference's defaults.
+/// p_child`). Unset axes default to x/y/z like the reference's defaults.
 /// The scale is dimensionless and must be 1: the kernel places assemblies
 /// with rigid transforms only, so a scaled operator is a rejection, not a
 /// silent identity.
-fn parse_operator_placement(entity: &Entity, file: &MappedFile) -> Result<Rigid3, &'static str> {
+pub(crate) fn parse_operator_placement(
+    entity: &Entity,
+    file: &MappedFile,
+) -> Result<Rigid3, &'static str> {
     const UNIT: f64 = 1e-9;
-    let params = &entity.params;
-    let axis1 = operator_axis(params.get(1), file, Vector3::new(1.0, 0.0, 0.0))?;
-    let axis2 = operator_axis(params.get(2), file, Vector3::new(0.0, 1.0, 0.0))?;
-    let origin = match params.get(3).and_then(|p| ref_id(Some(p)).ok()) {
+    if !entity
+        .keyword
+        .split('&')
+        .any(|group| group.eq_ignore_ascii_case("cartesian_transformation_operator_3d"))
+    {
+        return Err("not a placement operator");
+    }
+    let params = operator_attributes(entity).ok_or("invalid placement operator attributes")?;
+    let axis1 = operator_axis(params.first(), file, Vector3::new(1.0, 0.0, 0.0))?;
+    let axis2 = operator_axis(params.get(1), file, Vector3::new(0.0, 1.0, 0.0))?;
+    let origin = match params.get(2).and_then(|p| ref_id(Some(p)).ok()) {
         Some(id) => match file.model.point(id) {
             Some(MappedPoint::P3(p)) => *p,
             _ => return Err("unresolved placement operator origin"),
         },
         None => return Err("unresolved placement operator origin"),
     };
-    let scale = match params.get(4) {
+    let scale = match params.get(3) {
         Some(Param::Real(value)) => *value,
         Some(Param::Int(value)) => *value as f64,
         _ => 1.0,
     };
-    let axis3 = operator_axis(params.get(5), file, axis1.cross(&axis2))?;
+    let axis3 = operator_axis(params.get(4), file, axis1.cross(&axis2))?;
     if !scale.is_finite() || (scale - 1.0).abs() > UNIT {
         return Err("scaled placement operator");
     }
@@ -1589,6 +1628,39 @@ transformation&shape_representation_relationship"
             .instantiated_bodies(&ocad_math::Tolerances::spike())
             .unwrap();
         assert_eq!(bodies.len(), 4);
+    }
+
+    #[test]
+    fn operator_label_prefixes_resolve_to_the_same_placement() {
+        fn prefixed_operator(id: u64, labels: usize) -> Entity {
+            let mut params = vec![Param::Str(String::new()); labels];
+            params.extend([
+                Param::Unset,
+                Param::Unset,
+                Param::Reference(50),
+                Param::Unset,
+                Param::Unset,
+            ]);
+            Entity {
+                id,
+                keyword: "cartesian_transformation_operator_3d".into(),
+                params,
+            }
+        }
+        let entities = operator_assembly(&[prefixed_operator(92, 3), prefixed_operator(99, 2)]);
+        let file = parse(&entities);
+        assert!(file.assembly().rejected_occurrences.is_empty());
+        let transforms: Vec<_> = file
+            .assembly()
+            .occurrences
+            .iter()
+            .map(|o| file.occurrence_transform(o).expect("operator placement"))
+            .collect();
+        assert_eq!(transforms.len(), 2);
+        for transform in transforms {
+            assert!((transform.rotation - Matrix3::identity()).norm() < 1e-12);
+            assert!((transform.translation - Vector3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        }
     }
 
     /// A scaled operator is rejected, not silently read as identity: the

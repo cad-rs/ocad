@@ -5,9 +5,11 @@
 //! mapped representation define a local source frame. The target placement
 //! defines where that frame lands in the referring representation, so the
 //! resolved transform is `target * origin^-1` (the same composition the
-//! reference readers apply to mapped items). Both 3D axis placements and 2D
-//! drawing placements resolve; other placement forms stay recorded with
-//! their references and no resolved transform.
+//! reference readers apply to mapped items). 3D targets may be an axis
+//! placement or a rigid cartesian transformation operator (with one, two or
+//! three inherited name labels); 2D axis placements resolve too. Other
+//! placement forms stay recorded with their references and no resolved
+//! transform.
 
 use std::collections::BTreeMap;
 
@@ -92,11 +94,43 @@ impl MappedFile {
     }
 }
 
-fn transform_between(file: &MappedFile, origin: u64, target: u64) -> Option<MappingTransform> {
-    if let (Some(from), Some(to)) = (file.model.frame(origin), file.model.frame(target)) {
-        return Some(MappingTransform::ThreeD(
-            crate::assembly::Rigid3::from_placements(from, to).to_math(),
-        ));
+fn placement_frame(
+    instances: &BTreeMap<u64, Entity>,
+    file: &MappedFile,
+    id: u64,
+) -> Option<ocad_math::Rigid3> {
+    if let Some(frame) = file.model.frame(id) {
+        return Some(crate::assembly::Rigid3::from_frame(frame).to_math());
+    }
+    let entity = instances.get(&id)?;
+    if !entity
+        .keyword
+        .split('&')
+        .any(|group| group.eq_ignore_ascii_case("cartesian_transformation_operator_3d"))
+    {
+        return None;
+    }
+    crate::assembly::parse_operator_placement(entity, file)
+        .map(|placement| placement.to_math())
+        .ok()
+}
+
+fn transform_between(
+    instances: &BTreeMap<u64, Entity>,
+    file: &MappedFile,
+    origin: u64,
+    target: u64,
+) -> Option<MappingTransform> {
+    if let (Some(from), Some(to)) = (
+        placement_frame(instances, file, origin),
+        placement_frame(instances, file, target),
+    ) {
+        let rotation = to.rotation * from.rotation.transpose();
+        let translation = to.translation - rotation * from.translation;
+        return Some(MappingTransform::ThreeD(ocad_math::Rigid3::new(
+            rotation,
+            translation,
+        )));
     }
     if let (Some(from), Some(to)) = (file.model.frame2d(origin), file.model.frame2d(target)) {
         let from_basis = Matrix2::from_columns(&[from.x, from.y]);
@@ -149,7 +183,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> Mappin
         let mapping_origin = source_record.and_then(|record| record.mapping_origin);
         let transform = mapping_origin
             .zip(mapping_target)
-            .and_then(|(origin, target)| transform_between(file, origin, target));
+            .and_then(|(origin, target)| transform_between(instances, file, origin, target));
         out.mapped_items.push(MappedItemRecord {
             entity_id: entity.id,
             name: first_string(&entity.params),
@@ -234,5 +268,71 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(camera.mapping_source, Some(8));
         assert_eq!(camera.mapping_target, Some(6));
         assert!(camera.name.is_none());
+    }
+
+    #[test]
+    fn mapped_items_resolve_operator_targets() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#6=DIRECTION('',(0.,1.,0.));\n\
+#7=DIRECTION('',(-1.,0.,0.));\n\
+#8=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',#6,#7,#5,1.,$);\n\
+#9=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','desc',#6,#7,#5,1.,$);\n\
+#10=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','','',$, $, #5, $, $);\n\
+#11=SHAPE_REPRESENTATION('src',(),$);\n\
+#12=REPRESENTATION_MAP(#4,#11);\n\
+#13=MAPPED_ITEM('operator',#12,#8);\n\
+#14=MAPPED_ITEM('described',#12,#9);\n\
+#15=CARTESIAN_TRANSFORMATION_OPERATOR_3D('', $, $, #5, 2., $);\n\
+#16=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','','',$, $, #5, $, $);\n\
+#17=MAPPED_ITEM('triple',#12,#16);\n\
+#18=MAPPED_ITEM('scaled',#12,#15);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let mappings = file.mappings();
+        assert_eq!(mappings.mapped_items.len(), 4);
+        for id in [13u64, 14] {
+            let item = mappings
+                .mapped_items
+                .iter()
+                .find(|item| item.entity_id == id)
+                .unwrap();
+            let MappingTransform::ThreeD(transform) = item.transform.unwrap() else {
+                panic!("expected 3D operator transform for #{id}");
+            };
+            let p = transform.apply_point(nalgebra::Point3::new(1.0, 0.0, 0.0));
+            assert!((p - nalgebra::Point3::new(10.0, 1.0, 0.0)).norm() < 1e-12);
+        }
+        let triple = mappings
+            .mapped_items
+            .iter()
+            .find(|item| item.entity_id == 17)
+            .unwrap();
+        let MappingTransform::ThreeD(transform) = triple.transform.unwrap() else {
+            panic!("expected triple-label operator transform");
+        };
+        assert!((transform.rotation - nalgebra::Matrix3::identity()).norm() < 1e-12);
+        assert!((transform.translation - nalgebra::Vector3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        let scaled = mappings
+            .mapped_items
+            .iter()
+            .find(|item| item.entity_id == 18)
+            .unwrap();
+        assert!(scaled.transform.is_none());
+        assert_eq!(scaled.mapping_target, Some(15));
+        assert_eq!(scaled.mapping_origin, Some(4));
+        assert_eq!(scaled.mapped_representation, Some(11));
+
+        let written = crate::mapping_write::write_mapping_step(
+            mappings,
+            &crate::write::StepWriteOptions::default(),
+        )
+        .unwrap();
+        let back = parse_text(&written);
+        assert_eq!(back.mappings(), file.mappings());
     }
 }
