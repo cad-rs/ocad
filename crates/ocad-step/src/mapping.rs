@@ -7,17 +7,17 @@
 //! resolved transform is `target * origin^-1` (the same composition the
 //! reference readers apply to mapped items). 3D targets may be an axis
 //! placement or a rigid cartesian transformation operator (with one, two or
-//! three inherited name labels); 2D axis placements resolve too. Other
-//! placement forms stay recorded with their references and no resolved
-//! transform.
+//! three inherited name labels); 2D axis placements and 2D transformation
+//! operators resolve too. Other placement forms stay recorded with their
+//! references and no resolved transform.
 
 use std::collections::BTreeMap;
 
 use nalgebra::{Matrix2, Point2, Vector2};
 
 use crate::access::{first_string, has_group, top_level_references};
-use crate::geom::MappedFile;
-use crate::parser::Entity;
+use crate::geom::{MappedDirection, MappedFile, MappedPoint};
+use crate::parser::{Entity, Param};
 
 /// A resolved 2D rigid transform: `p' = translation + rotation * p`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -132,17 +132,68 @@ fn transform_between(
             translation,
         )));
     }
-    if let (Some(from), Some(to)) = (file.model.frame2d(origin), file.model.frame2d(target)) {
-        let from_basis = Matrix2::from_columns(&[from.x, from.y]);
-        let to_basis = Matrix2::from_columns(&[to.x, to.y]);
-        let rotation = to_basis * from_basis.transpose();
-        let translation = to.origin.coords - rotation * from.origin.coords;
+    if let (Some(from), Some(to)) = (
+        placement_frame_2d(instances, file, origin),
+        placement_frame_2d(instances, file, target),
+    ) {
+        let rotation = to.rotation * from.rotation.transpose();
+        let translation = to.translation - rotation * from.translation;
         return Some(MappingTransform::TwoD(MappingTransform2D {
             rotation,
             translation,
         }));
     }
     None
+}
+
+fn placement_frame_2d(
+    instances: &BTreeMap<u64, Entity>,
+    file: &MappedFile,
+    id: u64,
+) -> Option<MappingTransform2D> {
+    if let Some(frame) = file.model.frame2d(id) {
+        return Some(MappingTransform2D {
+            rotation: Matrix2::from_columns(&[frame.x, frame.y]),
+            translation: frame.origin.coords,
+        });
+    }
+    let entity = instances.get(&id)?;
+    if !entity
+        .keyword
+        .split('&')
+        .any(|group| group.eq_ignore_ascii_case("cartesian_transformation_operator_2d"))
+    {
+        return None;
+    }
+    let params = crate::assembly::operator_fields(entity, 4)?;
+    let x = match params.first() {
+        Some(Param::Reference(direction)) => match file.model.direction(*direction) {
+            Some(MappedDirection::D2(direction)) => *direction,
+            _ => return None,
+        },
+        _ => Vector2::new(1.0, 0.0),
+    };
+    let scale = match params.get(3) {
+        Some(Param::Real(value)) => *value,
+        Some(Param::Int(value)) => *value as f64,
+        _ => 1.0,
+    };
+    if !scale.is_finite() || (scale - 1.0).abs() > 1e-9 {
+        return None;
+    }
+    let origin_id = params.get(2).and_then(|param| match param {
+        Param::Reference(id) => Some(*id),
+        _ => None,
+    })?;
+    let Some(MappedPoint::P2(origin)) = file.model.point(origin_id) else {
+        return None;
+    };
+    let origin = *origin;
+    let y = Vector2::new(-x.y, x.x);
+    Some(MappingTransform2D {
+        rotation: Matrix2::from_columns(&[x, y]),
+        translation: origin.coords,
+    })
 }
 
 fn extract_model(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> MappingModel {
@@ -327,6 +378,56 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(scaled.mapping_origin, Some(4));
         assert_eq!(scaled.mapped_representation, Some(11));
 
+        let written = crate::mapping_write::write_mapping_step(
+            mappings,
+            &crate::write::StepWriteOptions::default(),
+        )
+        .unwrap();
+        let back = parse_text(&written);
+        assert_eq!(back.mappings(), file.mappings());
+    }
+
+    #[test]
+    fn mapped_items_resolve_2d_operator_targets() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(1.,2.));\n\
+#2=DIRECTION('',(1.,0.));\n\
+#3=AXIS2_PLACEMENT_2D('',#1,#2);\n\
+#4=CARTESIAN_POINT('',(5.,2.));\n\
+#5=DIRECTION('',(0.,1.));\n\
+#6=CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#5,$,#4,$);\n\
+#7=CARTESIAN_TRANSFORMATION_OPERATOR_2D('','desc',#5,$,#4,$);\n\
+#8=CARTESIAN_TRANSFORMATION_OPERATOR_2D('','','',#5,$,#4,$);\n\
+#9=GEOMETRICALLY_BOUNDED_2D_WIREFRAME_REPRESENTATION('src',(),$);\n\
+#10=REPRESENTATION_MAP(#3,#9);\n\
+#11=MAPPED_ITEM('op2',#10,#6);\n\
+#12=MAPPED_ITEM('op2b',#10,#7);\n\
+#13=MAPPED_ITEM('op2c',#10,#8);\n\
+#14=CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#5,$,#4,2.);\n\
+#15=MAPPED_ITEM('scaled',#10,#14);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let mappings = file.mappings();
+        assert_eq!(mappings.mapped_items.len(), 4);
+        for id in [11u64, 12, 13] {
+            let item = mappings
+                .mapped_items
+                .iter()
+                .find(|item| item.entity_id == id)
+                .unwrap();
+            let MappingTransform::TwoD(transform) = item.transform.unwrap() else {
+                panic!("expected 2D operator transform for #{id}");
+            };
+            let p = transform.apply(Point2::new(1.0, 2.0));
+            assert!((p - Point2::new(5.0, 2.0)).norm() < 1e-12);
+        }
+        let scaled = mappings
+            .mapped_items
+            .iter()
+            .find(|item| item.entity_id == 15)
+            .unwrap();
+        assert!(scaled.transform.is_none());
+        assert_eq!(scaled.mapping_target, Some(14));
         let written = crate::mapping_write::write_mapping_step(
             mappings,
             &crate::write::StepWriteOptions::default(),

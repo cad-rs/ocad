@@ -925,8 +925,8 @@ pub(crate) fn extract_assembly(
     Ok(())
 }
 
-/// Returns the five rigid attributes of a 3D cartesian transformation
-/// operator: `(axis1, axis2, local_origin, scale, axis3)`.
+/// Returns the `field_count` attributes of a cartesian transformation
+/// operator after its inherited name labels.
 ///
 /// Files spell the inherited labels in three forms: one name, a name plus a
 /// description, or three labels (representation-item name plus the
@@ -934,18 +934,17 @@ pub(crate) fn extract_assembly(
 /// an unset second slot on the short parameter count identifies the
 /// single-label form; the long form with a non-reference third slot carries
 /// all three labels.
-fn operator_attributes(entity: &Entity) -> Option<&[Param]> {
-    const FIELDS: usize = 5;
-    const WITH_DESCRIPTION: usize = FIELDS + 2;
+pub(crate) fn operator_fields(entity: &Entity, field_count: usize) -> Option<&[Param]> {
+    let with_description = field_count + 2;
     let params = &entity.params;
     let labels = match params.get(1) {
         Some(Param::Reference(_)) => 1,
         Some(Param::Unset) | Some(Param::Derived) | None
-            if params.len() + 1 == WITH_DESCRIPTION =>
+            if params.len() + 1 == with_description =>
         {
             1
         }
-        _ if params.len() == WITH_DESCRIPTION + 1
+        _ if params.len() == with_description + 1
             && !matches!(params.get(2), Some(Param::Reference(_))) =>
         {
             3
@@ -953,7 +952,7 @@ fn operator_attributes(entity: &Entity) -> Option<&[Param]> {
         _ => 2,
     };
     let fields = params.get(labels..)?;
-    (fields.len() == FIELDS).then_some(fields)
+    (fields.len() == field_count).then_some(fields)
 }
 
 /// Resolves a `CARTESIAN_TRANSFORMATION_OPERATOR_3D` into the rigid
@@ -976,7 +975,7 @@ pub(crate) fn parse_operator_placement(
     {
         return Err("not a placement operator");
     }
-    let params = operator_attributes(entity).ok_or("invalid placement operator attributes")?;
+    let params = operator_fields(entity, 5).ok_or("invalid placement operator attributes")?;
     let axis1 = operator_axis(params.first(), file, Vector3::new(1.0, 0.0, 0.0))?;
     let axis2 = operator_axis(params.get(1), file, Vector3::new(0.0, 1.0, 0.0))?;
     let origin = match params.get(2).and_then(|p| ref_id(Some(p)).ok()) {
