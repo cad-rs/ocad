@@ -613,8 +613,22 @@ impl Context {
                 pnindex.push(format!("{}", vertex + 1));
             }
             let pnmax = slots.len();
+            let geometry = body
+                .face(face.face)
+                .map_err(|_| WriteError::Missing("tessellated face geometry"))?;
+            let geometric_link = {
+                let mut writer = BodyWriter {
+                    builder: &mut self.builder,
+                    context_2d: self.context_2d,
+                    vertex_ids: Vec::new(),
+                    edge_ids: Vec::new(),
+                    face_ids: Vec::new(),
+                    shell_refs: Vec::new(),
+                };
+                writer.write_face_surface(geometry)?
+            };
             let face_item = self.builder.add(format!(
-                "TRIANGULATED_FACE('',#{coords},{pnmax},({}),$,({}),({}))",
+                "TRIANGULATED_FACE('',#{coords},{pnmax},({}),#{geometric_link},({}),({}))",
                 normal_rows.join(","),
                 pnindex.join(","),
                 rows.join(",")
@@ -3453,6 +3467,17 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         for face in &faces {
             // (name, coordinates, pnmax, normals, geometric_link, pnindex, triangles)
             assert_eq!(face.params.len(), 7, "unexpected triangulated face arity");
+            let crate::parser::Param::Reference(link) = face.params[4] else {
+                panic!(
+                    "tessellated face lost its geometric link: {:?}",
+                    face.params[4]
+                );
+            };
+            let linked = entities
+                .iter()
+                .find(|entity| entity.id == link)
+                .expect("geometric link entity");
+            assert_eq!(linked.keyword, "plane", "box face link should be a plane");
             let pnmax = param_int(&face.params[2]);
             assert!(pnmax > 0, "pnmax {pnmax}");
             let normals = param_list(&face.params[3]);

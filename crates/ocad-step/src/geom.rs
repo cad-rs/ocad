@@ -681,6 +681,8 @@ pub struct TessellatedFaceRecord {
     pub coordinates: u64,
     /// Triangles as `COORDINATES_LIST` point indices (zero-based).
     pub triangles: Vec<[u32; 3]>,
+    /// Optional linked face or surface entity.
+    pub geometric_link: Option<u64>,
 }
 
 /// Structure record for `TESSELLATED_SOLID` / `TESSELLATED_SHELL`: a list
@@ -693,6 +695,8 @@ pub struct TessellatedShapeRecord {
     pub items: Vec<u64>,
     /// Whether the record is a `TESSELLATED_SOLID`.
     pub solid: bool,
+    /// Optional linked geometric or topological entity.
+    pub geometric_link: Option<u64>,
 }
 
 /// Circular CSG primitive kind.
@@ -1411,9 +1415,13 @@ impl GeometryMapper {
             .iter()
             .map(|p| ref_id(Some(p)))
             .collect::<Result<Vec<u64>, _>>()?;
-        self.file
-            .tessellated_shapes
-            .push(TessellatedShapeRecord { id, items, solid });
+        let geometric_link = opt_ref(params.get(2))?;
+        self.file.tessellated_shapes.push(TessellatedShapeRecord {
+            id,
+            items,
+            solid,
+            geometric_link,
+        });
         self.built.insert(id, Built::Other);
         Ok(())
     }
@@ -1427,6 +1435,7 @@ impl GeometryMapper {
         // (name, coordinates, pnmax, normals, geometric_link?, pnindex,
         //  triangles | strips, fans)
         let coordinates = ref_id(params.get(1))?;
+        let geometric_link = opt_ref(params.get(4))?;
         let pnindex = face_point_index(params.get(5))?;
         let mut triangles = Vec::new();
         let mut push_triangle = |corners: [usize; 3]| {
@@ -1473,6 +1482,7 @@ impl GeometryMapper {
             id,
             coordinates,
             triangles,
+            geometric_link,
         });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -5213,14 +5223,36 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     id: 5,
                     items: vec![2, 3],
                     solid: true,
+                    geometric_link: None,
                 },
                 crate::geom::TessellatedShapeRecord {
                     id: 6,
                     items: vec![2],
                     solid: false,
+                    geometric_link: None,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn tessellated_records_keep_geometric_links() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=COORDINATES_LIST('',3,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n\
+#2=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#3=DIRECTION('',(0.,0.,1.));\n\
+#4=DIRECTION('',(1.,0.,0.));\n\
+#5=AXIS2_PLACEMENT_3D('',#2,#3,#4);\n\
+#6=PLANE('',#5);\n\
+#7=TRIANGULATED_FACE('',#1,3,(),#6,(),((1,2,3)));\n\
+#8=TESSELLATED_SHELL('',(#7),#6);\n\
+#9=TRIANGULATED_FACE('',#1,3,(),$,(),((1,2,3)));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        let face = |id: u64| file.tessellated_faces.iter().find(|f| f.id == id).unwrap();
+        assert_eq!(face(7).geometric_link, Some(6));
+        assert_eq!(face(9).geometric_link, None);
+        assert_eq!(file.tessellated_shapes[0].geometric_link, Some(6));
     }
 
     #[test]
