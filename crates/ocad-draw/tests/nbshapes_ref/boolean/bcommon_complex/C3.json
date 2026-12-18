@@ -1,0 +1,6 @@
+{
+  "case": "C3",
+  "error": "no nbshapes capture (result variable holds no shape?)",
+  "grid": "bcommon_complex",
+  "status": "error"
+}

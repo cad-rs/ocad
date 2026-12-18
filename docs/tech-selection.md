@@ -8709,3 +8709,13 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 
 - 拓扑断言通过: `bcommon_simple 83/83`, `bcut_simple 110/110`, `bfuse_simple 102/102`, `bopcommon_simple 374/374 (4 skip)`, `bopcut_simple 375/375 (4 skip)`, `boptuc_simple 373/373`, `bopfuse_simple 375/375` (含 ZP6 三环面 fuse).
 - complex/非布尔网格参考拓扑仍待后续补齐并推进。
+
+## 97. Complex 布尔首片: bcommon_complex 参考拓扑与球面极点退化边/平面线角容差 (2026-12-18)
+
+### 97.1 参考与根因 (规则 6)
+
+- 参考生成: `cargo xtask gen-ref-topology --grid bcommon_complex` (本机参考运行时 8.0.2 DRAW + `OCCT_DATA_DIR` 7.9.0 数据集): 23 个 shape 记录, 2 个 error 记录 (C1/C3 无 shape 捕获); 断言比较 located census `nbshapes -t`.
+- 球面极点退化边: 参考结果在球面面边界经过参数极点时保留退化边 (零长 Line 边, 面 loop 中单次 use; 实体边界校验允许退化边单次使用). 例 A1/A3/A4/A7/A8/A9 片面结果与 B4-B9 实体结果均有该边. 我们此前 `intersect_and_split` 对零长边不产出 EdgePiece, `face_uv_pieces_raw` 无 pcurve 分支又过滤零长 Line 自环, 结果丢失退化边; 现退化边生成自环 piece 供重建, 在面循环重建时按源面 loop 中的退化边插入到包含该极点顶点的结果 loop, 且 `validate` 允许退化边单次 use (与参考一致).
+- 平面线-线边界打断: 参考 plane-plane 路径使用角度容差 1e-8 (OCCT `IntTools_FaceFace::PerformPlanes` 的 `TolAng = 1e-8`), 不是 1e-12; B7 中某截面线与源边界线实际重合但数值方向差约 1.4e-10, `curve_curve::line_line` 原按 `t.angular` 判为斜交并在参数 -1.37e-5 处打断, 造成额外顶点/微边. 对平面线-线边界打断采用 `angular.max(1.0e-8)` 判平行/重叠, B7 达到 V4/E7/F4/W4.
+- 挂账 `bcommon_complex/B1`: 输入为同一球面上不同标架的两片面 (f1 半球, f41 旋转 20° 的球冠); 参考 common 返回沿两片面的 seam 弧切开的两个球面片 (V4/E7/W2/F2, 采用容器 A 的球面标架). 我们的 `sheet_same_carrier_containment` 快路径返回球冠克隆 (V3/E4/W1/F1); 关闭快路径后的布置仍缺两 seam 叠加 (E2/F1). 需后续专门处理同球面异标架片面的 seam 切割叠加.
+- 结果与验证: `bcommon_complex` 22 passed / 1 failed (B1) / 2 skipped (data), 新增 `crates/ocad-draw/tests/nbshapes_ref/boolean/bcommon_complex/` 25 个参考 JSON; simple 网格全量回归通过.

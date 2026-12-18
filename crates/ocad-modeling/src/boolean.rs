@@ -2400,6 +2400,19 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
         let own = side.body(a, b);
         for edge in edges_of(own) {
             let geometry = edge_geometry(own, edge)?;
+            if geometry.degenerated {
+                let vertex = own.topo().edge_start(edge).ok_or(BoolError::Missing)?;
+                let p = vertex_point(own, vertex)?;
+                let end = split.vertex(p, &pool_t);
+                split.edges.push(EdgePiece {
+                    curve: geometry.curve.clone(),
+                    edge,
+                    side,
+                    range: geometry.range,
+                    ends: (end, end),
+                });
+                continue;
+            }
             // The piece ranges saturate into the curve's own domain: the
             // dumps' edge ranges can carry one rounding step past the
             // carried knots, and the endpoint evaluations must land on
@@ -2502,6 +2515,17 @@ fn section_boundary_breaks(
                         | Curve3::Parabola(_)
                         | Curve3::Hyperbola(_),
                     ) => sampled_pair_points(&section.curve, &geometry.curve, geometry.range, t),
+                    (SectionCurve::Line(_), Curve3::Line(_)) => {
+                        let line_t = Tolerances {
+                            linear: t.linear,
+                            angular: t.angular.max(1.0e-8),
+                        };
+                        hit_points(ocad_geomalgo::curve_curve(
+                            &section_lc(&section.curve)?,
+                            &edge_lc(&geometry.curve)?,
+                            &line_t,
+                        ))
+                    }
                     _ => hit_points(ocad_geomalgo::curve_curve(
                         &section_lc(&section.curve)?,
                         &edge_lc(&geometry.curve)?,
@@ -7701,9 +7725,29 @@ fn rebuild(
         ocad_topo::EdgeId,
     )> = Vec::new();
     let mut out_faces = Vec::new();
+    let mut degenerate_edges: BTreeMap<(u8, u32, usize), ocad_topo::EdgeId> = BTreeMap::new();
     for region in regions {
         let own = region.side.body(a, b);
         let geometry = own.face(region.face).map_err(|_| BoolError::Missing)?;
+        let mut face_degenerate: Vec<usize> = Vec::new();
+        if let Some(loops) = own.topo().face_loops(region.face) {
+            for lp in loops {
+                for use_ in &lp.uses {
+                    if !own.edge(use_.edge).is_ok_and(|g| g.degenerated) {
+                        continue;
+                    }
+                    for ep in &split.edges {
+                        if ep.side == region.side
+                            && ep.edge == use_.edge
+                            && ep.ends.0 == ep.ends.1
+                            && !face_degenerate.contains(&ep.ends.0)
+                        {
+                            face_degenerate.push(ep.ends.0);
+                        }
+                    }
+                }
+            }
+        }
         // Whole-region orientation, the second level of the reference's
         // contract (the reference's solid builder keeps the assembled
         // pieces and re-orients at the solid level, never per operand):
@@ -7867,6 +7911,51 @@ fn rebuild(
                     }),
                 });
             }
+            for &v in &face_degenerate {
+                let touches = cycle.uses.iter().any(|&(piece, _)| {
+                    let (a, b) = split.piece_ends(piece);
+                    a == v || b == v
+                });
+                if !touches {
+                    continue;
+                }
+                let key = (
+                    if matches!(region.side, Side::A) { 0 } else { 1 },
+                    region.face.0,
+                    v,
+                );
+                let deg_edge = if let Some(&id) = degenerate_edges.get(&key) {
+                    id
+                } else {
+                    let id = builder
+                        .add_degenerated_edge(vertex_ids[v], t)
+                        .map_err(|e| {
+                            BoolError::InvalidResult(format!("degenerate edge rejected: {e}"))
+                        })?;
+                    degenerate_edges.insert(key, id);
+                    id
+                };
+                let mut pos = uses.len();
+                for (i, &(piece, forward)) in cycle.uses.iter().enumerate() {
+                    let (v0, v1) = split.piece_ends(piece);
+                    let (start, end) = if forward { (v0, v1) } else { (v1, v0) };
+                    if start == v {
+                        pos = i;
+                        break;
+                    }
+                    if end == v {
+                        pos = i + 1;
+                        break;
+                    }
+                }
+                uses.insert(
+                    pos.min(uses.len()),
+                    EdgeUse {
+                        edge: deg_edge,
+                        sense: ocad_topo::Sense::Forward,
+                    },
+                );
+            }
             if invert {
                 uses.reverse();
             }
@@ -7934,7 +8023,8 @@ fn validate(body: &Body, _t: &Tolerances, sheet_result: bool) -> Result<(), Bool
     for (edge, entries) in &uses {
         let forward = entries.iter().filter(|(_, f)| *f).count();
         let backward = entries.len() - forward;
-        let ok = if sheet_result {
+        let degenerate = body.edge(*edge).is_ok_and(|g| g.degenerated);
+        let ok = if sheet_result || degenerate {
             (entries.len() == 1) || (entries.len() == 2 && forward == 1 && backward == 1)
         } else {
             entries.len() == 2 && forward == 1 && backward == 1
