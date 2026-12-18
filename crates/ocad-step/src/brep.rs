@@ -1622,7 +1622,7 @@ impl LooseVertices {
 /// geometric-set curve item. Unbounded carriers (raw lines, parabolas and
 /// hyperbolas) have no edge and are skipped, matching the reference
 /// bounded-curve transfer.
-fn loose_curve_geometry(mapped: &MappedCurve) -> Option<(Curve3, (f64, f64), bool)> {
+pub(crate) fn loose_curve_geometry(mapped: &MappedCurve) -> Option<(Curve3, (f64, f64), bool)> {
     match mapped {
         MappedCurve::Line(_, _) | MappedCurve::Parabola(_) | MappedCurve::Hyperbola(_) => None,
         MappedCurve::Circle(_) | MappedCurve::Ellipse(_) => {
