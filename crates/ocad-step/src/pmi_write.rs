@@ -18,7 +18,7 @@ use nalgebra::{Point3, Vector3};
 
 use crate::pmi::{
     AngularSelection, MaterialRequirement, PmiAttachment, PmiDatumReference, PmiFrame, PmiModel,
-    ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
+    PmiQualifier, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 use crate::write::{
     StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
@@ -35,6 +35,7 @@ struct PmiWriter<'a> {
     context: Option<u64>,
     inert_aspect: Option<u64>,
     angle_units: BTreeMap<u64, u64>,
+    qualifiers: BTreeMap<u64, (String, Option<String>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -85,6 +86,7 @@ pub fn write_pmi_step_with_external(
         context: None,
         inert_aspect: None,
         angle_units: BTreeMap::new(),
+        qualifiers: BTreeMap::new(),
     };
     writer.emit_records(model)?;
     writer.finish()
@@ -124,15 +126,28 @@ fn bump_attachments(max: &mut u64, attachments: &[PmiAttachment]) {
     }
 }
 
+fn bump_qualifiers(max: &mut u64, qualifiers: &[PmiQualifier]) {
+    for qualifier in qualifiers {
+        bump(max, qualifier.entity_id);
+    }
+}
+
 fn model_max_id(model: &PmiModel) -> u64 {
     let mut max = 0u64;
     for dimension in &model.dimensions {
         bump(&mut max, dimension.entity_id);
         bump_opt(&mut max, dimension.limits_and_fits);
+        bump_qualifiers(&mut max, &dimension.nominal_qualifiers);
+        bump_qualifiers(&mut max, &dimension.upper_limit_qualifiers);
+        bump_qualifiers(&mut max, &dimension.lower_limit_qualifiers);
+        bump_qualifiers(&mut max, &dimension.upper_deviation_qualifiers);
+        bump_qualifiers(&mut max, &dimension.lower_deviation_qualifiers);
         bump_attachments(&mut max, &dimension.attachments);
     }
     for tolerance in &model.geometric_tolerances {
         bump(&mut max, tolerance.entity_id);
+        bump_qualifiers(&mut max, &tolerance.magnitude_qualifiers);
+        bump_qualifiers(&mut max, &tolerance.max_value_qualifiers);
         for reference in &tolerance.datum_references {
             bump(&mut max, reference.datum);
         }
@@ -154,9 +169,8 @@ fn model_max_id(model: &PmiModel) -> u64 {
     for record in &model.measure_qualifications {
         bump(&mut max, record.entity_id);
         bump_opt(&mut max, record.qualified_measure);
-        for qualifier in &record.qualifiers {
-            bump(&mut max, qualifier.entity_id);
-        }
+        bump_qualifiers(&mut max, &record.qualifiers);
+        bump_qualifiers(&mut max, &record.qualified_item_qualifiers);
     }
     for record in &model.value_ranges {
         bump(&mut max, record.entity_id);
@@ -304,28 +318,17 @@ impl PmiWriter<'_> {
     }
 
     fn emit_measure_qualifications(&mut self, model: &PmiModel) -> Result<(), WriteError> {
-        let mut emitted: BTreeMap<u64, (String, Option<String>)> = BTreeMap::new();
         for record in &model.measure_qualifications {
-            let mut qualifier_refs = Vec::with_capacity(record.qualifiers.len());
-            for qualifier in &record.qualifiers {
-                let entry = (qualifier.kind.clone(), qualifier.text.clone());
-                if let Some(previous) = emitted.get(&qualifier.entity_id) {
-                    if *previous != entry {
-                        return Err(WriteError::Invalid(
-                            "conflicting qualifier records share one entity id",
-                        ));
-                    }
-                } else {
-                    let text = match &qualifier.text {
-                        Some(text) => format!("'{}'", escape_text(text)),
-                        None => "$".into(),
-                    };
-                    let body = format!("{}({text})", qualifier.kind);
-                    self.add_record(qualifier.entity_id, body)?;
-                    emitted.insert(qualifier.entity_id, entry);
-                }
-                qualifier_refs.push(self.remember(qualifier.entity_id));
+            if let Some(target) = record.qualified_measure {
+                let _ = self.emit_measure(
+                    Some(target),
+                    record.qualified_value_mm,
+                    record.qualified_value_deg,
+                    None,
+                    &record.qualified_item_qualifiers,
+                )?;
             }
+            let qualifier_refs = self.qualifier_refs(&record.qualifiers)?;
             let body = format!(
                 "MEASURE_QUALIFICATION({},{},{},({}))",
                 self.string_opt(record.name.as_deref()),
@@ -420,23 +423,47 @@ impl PmiWriter<'_> {
             let mut items = Vec::new();
             if dimension.is_angular {
                 if let Some(deg) = dimension.nominal_deg {
-                    items.push(self.angle_measure_named(deg, "nominal value")?);
+                    items.push(self.angle_measure_named(
+                        deg,
+                        "nominal value",
+                        &dimension.nominal_qualifiers,
+                    )?);
                 }
                 if let Some(deg) = dimension.upper_limit_deg {
-                    items.push(self.angle_measure_named(deg, "upper limit")?);
+                    items.push(self.angle_measure_named(
+                        deg,
+                        "upper limit",
+                        &dimension.upper_limit_qualifiers,
+                    )?);
                 }
                 if let Some(deg) = dimension.lower_limit_deg {
-                    items.push(self.angle_measure_named(deg, "lower limit")?);
+                    items.push(self.angle_measure_named(
+                        deg,
+                        "lower limit",
+                        &dimension.lower_limit_qualifiers,
+                    )?);
                 }
             } else {
                 if let Some(mm) = dimension.nominal_mm {
-                    items.push(self.length_measure_named(mm, "nominal value")?);
+                    items.push(self.length_measure_named(
+                        mm,
+                        "nominal value",
+                        &dimension.nominal_qualifiers,
+                    )?);
                 }
                 if let Some(mm) = dimension.upper_limit_mm {
-                    items.push(self.length_measure_named(mm, "upper limit")?);
+                    items.push(self.length_measure_named(
+                        mm,
+                        "upper limit",
+                        &dimension.upper_limit_qualifiers,
+                    )?);
                 }
                 if let Some(mm) = dimension.lower_limit_mm {
-                    items.push(self.length_measure_named(mm, "lower limit")?);
+                    items.push(self.length_measure_named(
+                        mm,
+                        "lower limit",
+                        &dimension.lower_limit_qualifiers,
+                    )?);
                 }
             }
             let item_refs: Vec<String> = items.iter().map(|id| format!("#{id}")).collect();
@@ -457,10 +484,12 @@ impl PmiWriter<'_> {
                 let lower = self.deviation_measure(
                     dimension.lower_deviation_mm,
                     dimension.lower_deviation_deg,
+                    &dimension.lower_deviation_qualifiers,
                 )?;
                 let upper = self.deviation_measure(
                     dimension.upper_deviation_mm,
                     dimension.upper_deviation_deg,
+                    &dimension.upper_deviation_qualifiers,
                 )?;
                 let value = self.alloc_extra(format!("TOLERANCE_VALUE({lower},{upper})"));
                 self.alloc_extra(format!(
@@ -482,7 +511,9 @@ impl PmiWriter<'_> {
     fn emit_tolerances(&mut self, model: &PmiModel) -> Result<(), WriteError> {
         for tolerance in &model.geometric_tolerances {
             let magnitude = match tolerance.value_mm {
-                Some(mm) => self.length_measure_simple(mm)?,
+                Some(mm) => {
+                    self.length_measure_with_qualifiers(mm, &tolerance.magnitude_qualifiers)?
+                }
                 None => "$".into(),
             };
             let aspect_ref = match tolerance.attachments.first() {
@@ -516,7 +547,8 @@ impl PmiWriter<'_> {
                 ));
             }
             if let Some(mm) = tolerance.max_value_mm {
-                let max = self.length_measure_simple(mm)?;
+                let max =
+                    self.length_measure_with_qualifiers(mm, &tolerance.max_value_qualifiers)?;
                 groups.push(format!("GEOMETRIC_TOLERANCE_WITH_MAXIMUM_TOLERANCE({max})"));
             }
             let body = format!("( {} )", groups.join(" "));
@@ -593,11 +625,11 @@ impl PmiWriter<'_> {
                 {
                     let mut items = Vec::new();
                     if let Some(mm) = target.length_mm {
-                        let id = self.length_measure_named(mm, "target length")?;
+                        let id = self.length_measure_named(mm, "target length", &[])?;
                         items.push(format!("#{id}"));
                     }
                     if let Some(mm) = target.width_mm {
-                        let id = self.length_measure_named(mm, "target width")?;
+                        let id = self.length_measure_named(mm, "target width", &[])?;
                         items.push(format!("#{id}"));
                     }
                     if let Some(frame) = target.axis {
@@ -802,26 +834,38 @@ impl PmiWriter<'_> {
         Ok(format!("#{id}"))
     }
 
-    fn length_measure_named(&mut self, mm: f64, name: &str) -> Result<u64, WriteError> {
-        let units = self.ensure_units()?;
-        let raw = real(mm / self.options.length_unit.mm_per_unit())?;
-        let id = self.alloc_extra(format!(
-            "( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(LENGTH_MEASURE({raw}),#{}) REPRESENTATION_ITEM('{}') )",
-            units.length,
-            escape_text(name)
-        ));
-        Ok(id)
+    fn length_measure_with_qualifiers(
+        &mut self,
+        mm: f64,
+        qualifiers: &[PmiQualifier],
+    ) -> Result<String, WriteError> {
+        if qualifiers.is_empty() {
+            return self.length_measure_simple(mm);
+        }
+        let Some(id) = self.emit_measure(None, Some(mm), None, None, qualifiers)? else {
+            return Err(WriteError::Invalid("length measure definition is missing"));
+        };
+        Ok(format!("#{id}"))
     }
 
-    fn angle_measure_named(&mut self, deg: f64, name: &str) -> Result<u64, WriteError> {
-        let units = self.ensure_units()?;
-        let raw = real(deg.to_radians())?;
-        let id = self.alloc_extra(format!(
-            "( PLANE_ANGLE_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE({raw}),#{}) REPRESENTATION_ITEM('{}') )",
-            units.angle,
-            escape_text(name)
-        ));
-        Ok(id)
+    fn length_measure_named(
+        &mut self,
+        mm: f64,
+        name: &str,
+        qualifiers: &[PmiQualifier],
+    ) -> Result<u64, WriteError> {
+        self.emit_measure(None, Some(mm), None, Some(name), qualifiers)?
+            .ok_or(WriteError::Invalid("length measure definition is missing"))
+    }
+
+    fn angle_measure_named(
+        &mut self,
+        deg: f64,
+        name: &str,
+        qualifiers: &[PmiQualifier],
+    ) -> Result<u64, WriteError> {
+        self.emit_measure(None, None, Some(deg), Some(name), qualifiers)?
+            .ok_or(WriteError::Invalid("angle measure definition is missing"))
     }
 
     fn angle_measure_simple(&mut self, deg: f64) -> Result<String, WriteError> {
@@ -838,9 +882,36 @@ impl PmiWriter<'_> {
         &mut self,
         mm: Option<f64>,
         deg: Option<f64>,
+        qualifiers: &[PmiQualifier],
     ) -> Result<String, WriteError> {
+        match self.emit_measure(None, mm, deg, None, qualifiers)? {
+            Some(id) => Ok(format!("#{id}")),
+            None => Ok("$".into()),
+        }
+    }
+
+    fn measure_definition(
+        &mut self,
+        mm: Option<f64>,
+        deg: Option<f64>,
+        name: Option<&str>,
+        qualifiers: &[PmiQualifier],
+    ) -> Result<Option<String>, WriteError> {
         match (mm, deg) {
-            (None, None) => Ok("$".into()),
+            (None, None) => {
+                if qualifiers.is_empty() {
+                    return Ok(None);
+                }
+                let refs = self.qualifier_refs(qualifiers)?;
+                if refs.is_empty() {
+                    return Ok(None);
+                }
+                let item_name = escape_text(name.unwrap_or(""));
+                Ok(Some(format!(
+                    "( QUALIFIED_REPRESENTATION_ITEM(({})) REPRESENTATION_ITEM('{item_name}') )",
+                    refs.join(",")
+                )))
+            }
             (Some(mm_value), Some(deg_value)) => {
                 let factor = if mm_value == 0.0 {
                     1.0
@@ -855,14 +926,134 @@ impl PmiWriter<'_> {
                 };
                 let unit = self.angle_unit_for_factor(factor)?;
                 let raw = real(mm_value)?;
-                let id = self.alloc_extra(format!(
-                    "PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE({raw}),#{unit})"
-                ));
-                Ok(format!("#{id}"))
+                Ok(Some(self.measure_text(
+                    "PLANE_ANGLE_MEASURE_WITH_UNIT",
+                    &format!("PLANE_ANGLE_MEASURE({raw})"),
+                    unit,
+                    name,
+                    qualifiers,
+                )?))
             }
-            (Some(mm_value), None) => self.length_measure_simple(mm_value),
-            (None, Some(deg_value)) => self.angle_measure_simple(deg_value),
+            (Some(mm_value), None) => {
+                let units = self.ensure_units()?;
+                let raw = real(mm_value / self.options.length_unit.mm_per_unit())?;
+                Ok(Some(self.measure_text(
+                    "LENGTH_MEASURE_WITH_UNIT",
+                    &format!("LENGTH_MEASURE({raw})"),
+                    units.length,
+                    name,
+                    qualifiers,
+                )?))
+            }
+            (None, Some(deg_value)) => {
+                let units = self.ensure_units()?;
+                let raw = real(deg_value.to_radians())?;
+                Ok(Some(self.measure_text(
+                    "PLANE_ANGLE_MEASURE_WITH_UNIT",
+                    &format!("PLANE_ANGLE_MEASURE({raw})"),
+                    units.angle,
+                    name,
+                    qualifiers,
+                )?))
+            }
         }
+    }
+
+    fn measure_text(
+        &mut self,
+        keyword: &str,
+        value: &str,
+        unit: u64,
+        name: Option<&str>,
+        qualifiers: &[PmiQualifier],
+    ) -> Result<String, WriteError> {
+        if name.is_none() && qualifiers.is_empty() {
+            return Ok(format!("{keyword}({value},#{unit})"));
+        }
+        let qualifier_group = if qualifiers.is_empty() {
+            String::new()
+        } else {
+            let refs = self.qualifier_refs(qualifiers)?;
+            format!(" QUALIFIED_REPRESENTATION_ITEM(({}))", refs.join(","))
+        };
+        let item_name = escape_text(name.unwrap_or(""));
+        Ok(format!(
+            "( {keyword}() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT({value},#{unit}){qualifier_group} REPRESENTATION_ITEM('{item_name}') )"
+        ))
+    }
+
+    fn emit_measure(
+        &mut self,
+        fixed_id: Option<u64>,
+        mm: Option<f64>,
+        deg: Option<f64>,
+        name: Option<&str>,
+        qualifiers: &[PmiQualifier],
+    ) -> Result<Option<u64>, WriteError> {
+        if let Some(id) = fixed_id {
+            if self.rows.contains_key(&id) || self.external.contains_key(&id) {
+                self.remember(id);
+                return Ok(Some(id));
+            }
+        }
+        let Some(body) = self.measure_definition(mm, deg, name, qualifiers)? else {
+            return Ok(None);
+        };
+        let id = match fixed_id {
+            Some(id) => {
+                self.add_record(id, body)?;
+                id
+            }
+            None => self.alloc_extra(body),
+        };
+        Ok(Some(id))
+    }
+
+    fn ensure_qualifier(&mut self, qualifier: &PmiQualifier) -> Result<String, WriteError> {
+        let entry = (qualifier.kind.clone(), qualifier.text.clone());
+        if let Some(previous) = self.qualifiers.get(&qualifier.entity_id) {
+            if *previous != entry {
+                return Err(WriteError::Invalid(
+                    "conflicting qualifier records share one entity id",
+                ));
+            }
+        } else {
+            let value = if qualifier.kind == "PRECISION_QUALIFIER" {
+                let precision = qualifier.precision.or_else(|| {
+                    qualifier
+                        .text
+                        .as_deref()
+                        .and_then(|text| text.trim().parse::<i64>().ok())
+                });
+                match precision {
+                    Some(value) => value.to_string(),
+                    None => match &qualifier.text {
+                        Some(text) => format!("'{}'", escape_text(text)),
+                        None => "$".into(),
+                    },
+                }
+            } else {
+                match &qualifier.text {
+                    Some(text) => format!("'{}'", escape_text(text)),
+                    None => "$".into(),
+                }
+            };
+            let body = format!("{}({value})", qualifier.kind);
+            self.add_record(qualifier.entity_id, body)?;
+            self.qualifiers.insert(qualifier.entity_id, entry);
+        }
+        Ok(self.remember(qualifier.entity_id))
+    }
+
+    fn qualifier_refs(&mut self, qualifiers: &[PmiQualifier]) -> Result<Vec<String>, WriteError> {
+        let mut refs = Vec::with_capacity(qualifiers.len());
+        for qualifier in qualifiers {
+            let reference = self.ensure_qualifier(qualifier)?;
+            if !refs.contains(&reference) {
+                refs.push(reference);
+            }
+        }
+        Ok(refs)
     }
 
     fn angle_unit_for_factor(&mut self, factor: f64) -> Result<u64, WriteError> {
@@ -1055,9 +1246,23 @@ mod tests {
         assert_eq!(original.limits_and_fits, converted.limits_and_fits);
         assert_eq!(original.value_ranges, converted.value_ranges);
         assert_eq!(
-            original.measure_qualifications,
-            converted.measure_qualifications
+            original.measure_qualifications.len(),
+            converted.measure_qualifications.len()
         );
+        for (a, b) in original
+            .measure_qualifications
+            .iter()
+            .zip(&converted.measure_qualifications)
+        {
+            assert_eq!(a.entity_id, b.entity_id);
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.description, b.description);
+            assert_eq!(a.qualified_measure, b.qualified_measure);
+            assert_eq!(a.qualifiers, b.qualifiers);
+            assert_eq!(a.qualified_item_qualifiers, b.qualified_item_qualifiers);
+            assert_close(a.qualified_value_mm, b.qualified_value_mm);
+            assert_close(a.qualified_value_deg, b.qualified_value_deg);
+        }
         assert_eq!(
             original.geometric_tolerance_relationships,
             converted.geometric_tolerance_relationships
@@ -1082,6 +1287,11 @@ mod tests {
             assert_close(a.upper_limit_deg, b.upper_limit_deg);
             assert_close(a.lower_limit_deg, b.lower_limit_deg);
             assert_eq!(a.limits_and_fits, b.limits_and_fits);
+            assert_eq!(a.nominal_qualifiers, b.nominal_qualifiers);
+            assert_eq!(a.upper_limit_qualifiers, b.upper_limit_qualifiers);
+            assert_eq!(a.lower_limit_qualifiers, b.lower_limit_qualifiers);
+            assert_eq!(a.upper_deviation_qualifiers, b.upper_deviation_qualifiers);
+            assert_eq!(a.lower_deviation_qualifiers, b.lower_deviation_qualifiers);
             assert_attachments_close(&a.attachments, &b.attachments);
         }
         assert_eq!(
@@ -1099,6 +1309,8 @@ mod tests {
             assert_eq!(a.material_requirement, b.material_requirement);
             assert_eq!(a.other_modifiers, b.other_modifiers);
             assert_close(a.max_value_mm, b.max_value_mm);
+            assert_eq!(a.magnitude_qualifiers, b.magnitude_qualifiers);
+            assert_eq!(a.max_value_qualifiers, b.max_value_qualifiers);
             assert_eq!(a.zone_shape, b.zone_shape);
             match (&a.zone_definition, &b.zone_definition) {
                 (None, None) => {}
@@ -1516,6 +1728,43 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     #[test]
     fn pmi_face_attachment_round_trips() {
         let (original, converted, _) = roundtrip(FACE_FIXTURE, &StepWriteOptions::default());
+        assert_models_close(&original, &converted);
+    }
+
+    const QUALIFIER_FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#4=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#5=SHAPE_ASPECT('','',#4,.T.);\n\
+#6=VALUE_FORMAT_TYPE_QUALIFIER('NR2S 3.2');\n\
+#7=PRECISION_QUALIFIER(4);\n\
+#8=TYPE_QUALIFIER('minimum');\n\
+#9=VALUE_FORMAT_TYPE_QUALIFIER('NR2..2.3');\n\
+#10=( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(LENGTH_MEASURE(10.),#1) QUALIFIED_REPRESENTATION_ITEM((#6)) REPRESENTATION_ITEM('nominal value') );\n\
+#11=SHAPE_DIMENSION_REPRESENTATION('',(#10),#3);\n\
+#12=DIMENSIONAL_SIZE(#5,'width');\n\
+#13=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#12,#11);\n\
+#14=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+#15=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.1),#1);\n\
+#16=TOLERANCE_VALUE(#15,#14);\n\
+#17=PLUS_MINUS_TOLERANCE(#16,#12);\n\
+#18=MEASURE_QUALIFICATION('dev','',#14,(#6));\n\
+#19=MEASURE_QUALIFICATION('dev2','',#15,(#9));\n\
+#20=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.05),#1);\n\
+#21=( GEOMETRIC_TOLERANCE('tol','',#20,#5) FLATNESS_TOLERANCE() );\n\
+#22=MEASURE_QUALIFICATION('tolq','',#20,(#8));\n\
+#23=MEASURE_QUALIFICATION('qri','desc',#10,(#7,#8));\n\
+#24=PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.5),#2);\n\
+#25=MEASURE_QUALIFICATION('ang','',#24,());\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn pmi_measure_qualifier_numerics_and_qri_round_trip() {
+        let (original, converted, written) =
+            roundtrip(QUALIFIER_FIXTURE, &StepWriteOptions::default());
+        assert!(written.contains("PRECISION_QUALIFIER(4)"));
+        assert!(written.contains("QUALIFIED_REPRESENTATION_ITEM((#6))"));
         assert_models_close(&original, &converted);
     }
 }

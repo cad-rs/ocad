@@ -109,8 +109,8 @@ pub use pmi::{
     AngularSelection, MaterialRequirement, PmiAnnotationPlane, PmiAttachment, PmiCharacterizedItem,
     PmiDatum, PmiDatumReference, PmiDatumTarget, PmiDimension, PmiFrame, PmiGeometricTolerance,
     PmiGeometricToleranceRelationship, PmiItemUsage, PmiLimitsAndFits, PmiMeasureQualification,
-    PmiModel, PmiQualifier, PmiShapeAspect, PmiShapeAspectRelationship, PmiValueRange,
-    ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
+    PmiModel, PmiQualifier, PmiShapeAspect, PmiShapeAspectRelationship, PmiValueFormat,
+    PmiValueRange, ShapeAspectKind, ToleranceKind, ZoneDefinition, ZoneShape,
 };
 pub use pmi_write::{write_pmi_step, write_pmi_step_with_external};
 pub use stats::CountingSink;

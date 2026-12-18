@@ -85,6 +85,16 @@ pub struct PmiDimension {
     pub lower_limit_deg: Option<f64>,
     /// Attached `LIMITS_AND_FITS` record id, when the tolerance range uses one.
     pub limits_and_fits: Option<u64>,
+    /// Qualifiers attached to the nominal measure item.
+    pub nominal_qualifiers: Vec<PmiQualifier>,
+    /// Qualifiers attached to the upper-limit measure item.
+    pub upper_limit_qualifiers: Vec<PmiQualifier>,
+    /// Qualifiers attached to the lower-limit measure item.
+    pub lower_limit_qualifiers: Vec<PmiQualifier>,
+    /// Qualifiers attached to the upper-deviation measure.
+    pub upper_deviation_qualifiers: Vec<PmiQualifier>,
+    /// Qualifiers attached to the lower-deviation measure.
+    pub lower_deviation_qualifiers: Vec<PmiQualifier>,
     /// Attachment anchors in referenced shape-aspect order.
     pub attachments: Vec<PmiAttachment>,
 }
@@ -141,7 +151,22 @@ pub struct PmiValueRange {
     pub items: Vec<u64>,
 }
 
-/// One value qualifier referenced by a measure qualification.
+/// Decoded numeric format of a `VALUE_FORMAT_TYPE_QUALIFIER`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmiValueFormat {
+    /// Format code (`NR2`, `NR3`, `NR1`, or another format type).
+    pub format_type: String,
+    /// Whether the signed (`S`) marker is present.
+    pub signed: bool,
+    /// Whether the variable-length (`..`) marker is present.
+    pub variable_length: bool,
+    /// Digits before the decimal mark, when specified.
+    pub integer_digits: Option<u32>,
+    /// Digits after the decimal mark, when specified.
+    pub fractional_digits: Option<u32>,
+}
+
+/// One value qualifier referenced by a measure qualification or QRI group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PmiQualifier {
     /// Entity id.
@@ -150,10 +175,16 @@ pub struct PmiQualifier {
     pub kind: String,
     /// First textual or numeric value, as written.
     pub text: Option<String>,
+    /// Integer precision value of a `PRECISION_QUALIFIER`.
+    pub precision: Option<i64>,
+    /// Decoded numeric format of a `VALUE_FORMAT_TYPE_QUALIFIER`.
+    pub value_format: Option<PmiValueFormat>,
+    /// Type name of a `TYPE_QUALIFIER`.
+    pub type_name: Option<String>,
 }
 
 /// One measure qualification record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PmiMeasureQualification {
     /// Entity id.
     pub entity_id: u64,
@@ -165,6 +196,13 @@ pub struct PmiMeasureQualification {
     pub qualified_measure: Option<u64>,
     /// Resolved qualifier records.
     pub qualifiers: Vec<PmiQualifier>,
+    /// Resolved value of the qualified measure in millimetres.
+    pub qualified_value_mm: Option<f64>,
+    /// Resolved value of the qualified measure in degrees.
+    pub qualified_value_deg: Option<f64>,
+    /// Qualifiers attached to the qualified item through a
+    /// `QUALIFIED_REPRESENTATION_ITEM` group.
+    pub qualified_item_qualifiers: Vec<PmiQualifier>,
 }
 
 /// One shape aspect record.
@@ -363,6 +401,10 @@ pub struct PmiGeometricTolerance {
     pub other_modifiers: Vec<String>,
     /// Maximum tolerance value in millimetres, when present.
     pub max_value_mm: Option<f64>,
+    /// Qualifiers attached to the magnitude measure.
+    pub magnitude_qualifiers: Vec<PmiQualifier>,
+    /// Qualifiers attached to the maximum-tolerance value measure.
+    pub max_value_qualifiers: Vec<PmiQualifier>,
     /// Tolerance-zone shape, when a zone targets this tolerance.
     pub zone_shape: Option<ZoneShape>,
     /// Tolerance-zone definition, when present.
@@ -729,6 +771,217 @@ fn measure_item_value_deg(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<(
     None
 }
 
+fn parse_qualifier(entities: &BTreeMap<u64, Entity>, id: u64) -> Option<PmiQualifier> {
+    let qualifier = entities.get(&id)?;
+    let kind = qualifier.keyword.to_ascii_uppercase();
+    let text = match qualifier.params.first() {
+        Some(Param::Str(value)) => Some(value.clone()),
+        Some(Param::Int(value)) => Some(value.to_string()),
+        Some(Param::Real(value)) => Some(value.to_string()),
+        _ => None,
+    };
+    let precision = if kind == "PRECISION_QUALIFIER" {
+        qualifier.params.first().and_then(integer_param)
+    } else {
+        None
+    };
+    let type_name = (kind == "TYPE_QUALIFIER").then(|| text.clone()).flatten();
+    let value_format = if kind == "VALUE_FORMAT_TYPE_QUALIFIER" {
+        text.as_deref().and_then(parse_value_format)
+    } else {
+        None
+    };
+    Some(PmiQualifier {
+        entity_id: id,
+        kind,
+        text,
+        precision,
+        value_format,
+        type_name,
+    })
+}
+
+fn integer_param(param: &Param) -> Option<i64> {
+    match param {
+        Param::Int(value) => Some(*value),
+        Param::Real(value) if value.is_finite() && value.fract() == 0.0 => Some(*value as i64),
+        Param::Str(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn parse_value_format(text: &str) -> Option<PmiValueFormat> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let head_end = trimmed
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(trimmed.len());
+    let head = &trimmed[..head_end];
+    let (code, signed) = match head.strip_suffix('S') {
+        Some(code) => (code, true),
+        None => (head, false),
+    };
+    let split = code
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(code.len());
+    let (letters, digits) = code.split_at(split);
+    if letters.is_empty()
+        || !letters.chars().all(|c| c.is_ascii_uppercase())
+        || !digits.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut rest = trimmed[head_end..].trim_start();
+    let variable_length = match rest.strip_prefix("..") {
+        Some(after) => {
+            rest = after;
+            true
+        }
+        None => false,
+    };
+    let core = rest.split(['E', 'e']).next().unwrap_or("").trim();
+    let (integer_digits, fractional_digits) = if !code.starts_with("NR") || core.is_empty() {
+        (None, None)
+    } else if let Some((whole, fractional)) = core.split_once('.') {
+        (
+            whole.trim().parse::<u32>().ok(),
+            fractional.trim().parse::<u32>().ok(),
+        )
+    } else {
+        (core.parse::<u32>().ok(), None)
+    };
+    Some(PmiValueFormat {
+        format_type: code.to_string(),
+        signed,
+        variable_length,
+        integer_digits,
+        fractional_digits,
+    })
+}
+
+fn resolve_qualifiers(entities: &BTreeMap<u64, Entity>, ids: &[u64]) -> Vec<PmiQualifier> {
+    let mut out = Vec::new();
+    for &id in ids {
+        let Some(qualifier) = parse_qualifier(entities, id) else {
+            continue;
+        };
+        if !out.iter().any(|entry: &PmiQualifier| entry.entity_id == id) {
+            out.push(qualifier);
+        }
+    }
+    out
+}
+
+fn collect_qualified_item_qualifiers(
+    entities: &BTreeMap<u64, Entity>,
+) -> BTreeMap<u64, Vec<PmiQualifier>> {
+    let mut out = BTreeMap::new();
+    for (&id, entity) in entities {
+        let ids = if entity.keyword.contains('&') {
+            let Some(slice) = group_slice(entity, "qualified_representation_item") else {
+                continue;
+            };
+            slice.first().map(references_of).unwrap_or_default()
+        } else if entity.keyword == "qualified_representation_item" {
+            entity.params.get(1).map(references_of).unwrap_or_default()
+        } else {
+            continue;
+        };
+        let qualifiers = resolve_qualifiers(entities, &ids);
+        if !qualifiers.is_empty() {
+            out.insert(id, qualifiers);
+        }
+    }
+    out
+}
+
+fn collect_measure_qualification_qualifiers(
+    entities: &BTreeMap<u64, Entity>,
+) -> BTreeMap<u64, Vec<PmiQualifier>> {
+    let mut out: BTreeMap<u64, Vec<PmiQualifier>> = BTreeMap::new();
+    for entity in entities.values() {
+        if !simple_keyword(entity, "measure_qualification") {
+            continue;
+        }
+        let Some(target) = entity.params.get(2).and_then(reference) else {
+            continue;
+        };
+        let ids = entity.params.get(3).map(references_of).unwrap_or_default();
+        let qualifiers = resolve_qualifiers(entities, &ids);
+        let entry = out.entry(target).or_default();
+        for qualifier in qualifiers {
+            if !entry
+                .iter()
+                .any(|existing| existing.entity_id == qualifier.entity_id)
+            {
+                entry.push(qualifier);
+            }
+        }
+    }
+    out
+}
+
+fn qualifiers_for_measure(
+    qri: &BTreeMap<u64, Vec<PmiQualifier>>,
+    mq: &BTreeMap<u64, Vec<PmiQualifier>>,
+    measure: u64,
+) -> Vec<PmiQualifier> {
+    let mut out = Vec::new();
+    for source in [qri.get(&measure), mq.get(&measure)] {
+        let Some(qualifiers) = source else {
+            continue;
+        };
+        for qualifier in qualifiers {
+            if !out
+                .iter()
+                .any(|existing: &PmiQualifier| existing.entity_id == qualifier.entity_id)
+            {
+                out.push(qualifier.clone());
+            }
+        }
+    }
+    out
+}
+
+fn qualifiers_for_param(
+    param: Option<&Param>,
+    qri: &BTreeMap<u64, Vec<PmiQualifier>>,
+    mq: &BTreeMap<u64, Vec<PmiQualifier>>,
+) -> Vec<PmiQualifier> {
+    match param {
+        Some(Param::Reference(id)) => qualifiers_for_measure(qri, mq, *id),
+        _ => Vec::new(),
+    }
+}
+
+fn measure_ref(param: Option<&Param>) -> Option<u64> {
+    match param {
+        Some(Param::Reference(id)) => Some(*id),
+        _ => None,
+    }
+}
+
+fn qualified_measure_values(
+    entities: &BTreeMap<u64, Entity>,
+    id: u64,
+) -> (Option<f64>, Option<f64>) {
+    if let Some(deg) = measure_record_deg(entities, id) {
+        return (None, Some(deg));
+    }
+    if let Some((_, deg)) = measure_item_value_deg(entities, id) {
+        return (None, Some(deg));
+    }
+    if let Some(mm) = measure_record_mm(entities, id) {
+        return (Some(mm), None);
+    }
+    if let Some((_, mm)) = measure_item_value_mm(entities, id) {
+        return (Some(mm), None);
+    }
+    (None, None)
+}
+
 fn tolerance_kind(entity: &Entity) -> Option<ToleranceKind> {
     for group in entity.keyword.split('&') {
         if group.ends_with("_tolerance") && !group.starts_with("geometric_tolerance") {
@@ -1019,6 +1272,8 @@ struct DimensionTolerance {
     upper_mm: Option<f64>,
     lower_deg: Option<f64>,
     upper_deg: Option<f64>,
+    lower_measure: Option<u64>,
+    upper_measure: Option<u64>,
     limits_and_fits: Option<u64>,
 }
 
@@ -1133,6 +1388,8 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
     let mut repr_by_property: BTreeMap<u64, u64> = BTreeMap::new();
     let mut zone_by_target: BTreeMap<u64, (u64, Option<u64>)> = BTreeMap::new();
     let mut plane_item_by_callout: BTreeMap<u64, u64> = BTreeMap::new();
+    let qri_qualifiers = collect_qualified_item_qualifiers(instances);
+    let mq_qualifiers = collect_measure_qualification_qualifiers(instances);
 
     for (&id, entity) in instances {
         if simple_keyword(entity, "geometric_item_specific_usage") {
@@ -1176,6 +1433,8 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
                     measure_param_deg(instances, file.units.angle_to_rad, lower).map(f64::abs);
                 entry.upper_deg =
                     measure_param_deg(instances, file.units.angle_to_rad, upper).map(f64::abs);
+                entry.lower_measure = measure_ref(lower);
+                entry.upper_measure = measure_ref(upper);
             } else if value_entity.keyword == "limits_and_fits" {
                 entry.limits_and_fits = Some(value_id);
             }
@@ -1314,12 +1573,16 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
         let mut nominal_deg = None;
         let mut upper_limit_deg = None;
         let mut lower_limit_deg = None;
+        let mut nominal_qualifiers = Vec::new();
+        let mut upper_limit_qualifiers = Vec::new();
+        let mut lower_limit_qualifiers = Vec::new();
         if let Some(representation_id) = dcr_by_characteristic.get(&id).copied()
             && let Some(representation) = instances.get(&representation_id)
             && representation.keyword == "shape_dimension_representation"
         {
             let items = expand_value_range_items(instances, representation_items(representation));
             for item in items {
+                let qualifiers = qualifiers_for_measure(&qri_qualifiers, &mq_qualifiers, item);
                 if is_angular {
                     let Some((item_name, value)) = measure_item_value_deg(instances, item) else {
                         continue;
@@ -1327,10 +1590,13 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
                     let lowered = item_name.to_ascii_lowercase();
                     if lowered.contains("upper") || lowered.contains("maximum") {
                         upper_limit_deg = Some(value);
+                        upper_limit_qualifiers = qualifiers;
                     } else if lowered.contains("lower") || lowered.contains("minimum") {
                         lower_limit_deg = Some(value);
+                        lower_limit_qualifiers = qualifiers;
                     } else if nominal_deg.is_none() {
                         nominal_deg = Some(value);
+                        nominal_qualifiers = qualifiers;
                     }
                 } else {
                     let Some((item_name, value_mm)) = measure_item_value_mm(instances, item) else {
@@ -1339,10 +1605,13 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
                     let lowered = item_name.to_ascii_lowercase();
                     if lowered.contains("upper") || lowered.contains("maximum") {
                         upper_limit_mm = Some(value_mm);
+                        upper_limit_qualifiers = qualifiers;
                     } else if lowered.contains("lower") || lowered.contains("minimum") {
                         lower_limit_mm = Some(value_mm);
+                        lower_limit_qualifiers = qualifiers;
                     } else if nominal_mm.is_none() {
                         nominal_mm = Some(value_mm);
+                        nominal_qualifiers = qualifiers;
                     }
                 }
             }
@@ -1361,6 +1630,14 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
             .filter_map(|aspect| attachment_anchor(file, &gisu_by_aspect, *aspect))
             .collect();
         let tolerance = plus_minus.get(&id).copied().unwrap_or_default();
+        let upper_deviation_qualifiers = tolerance
+            .upper_measure
+            .map(|measure| qualifiers_for_measure(&qri_qualifiers, &mq_qualifiers, measure))
+            .unwrap_or_default();
+        let lower_deviation_qualifiers = tolerance
+            .lower_measure
+            .map(|measure| qualifiers_for_measure(&qri_qualifiers, &mq_qualifiers, measure))
+            .unwrap_or_default();
         out.dimensions.push(PmiDimension {
             entity_id: id,
             name,
@@ -1378,6 +1655,11 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
             upper_limit_deg,
             lower_limit_deg,
             limits_and_fits: tolerance.limits_and_fits,
+            nominal_qualifiers,
+            upper_limit_qualifiers,
+            lower_limit_qualifiers,
+            upper_deviation_qualifiers,
+            lower_deviation_qualifiers,
             attachments,
         });
     }
@@ -1401,6 +1683,10 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
             }
         }
         let max_value_mm = measure_param_mm(instances, file.units.length_to_mm, parsed.max_value);
+        let magnitude_qualifiers =
+            qualifiers_for_param(parsed.magnitude, &qri_qualifiers, &mq_qualifiers);
+        let max_value_qualifiers =
+            qualifiers_for_param(parsed.max_value, &qri_qualifiers, &mq_qualifiers);
         let (zone_shape, zone_definition) = resolve_zone_chain(instances, &zone_by_target, id);
         let datum_references = resolve_datum_references(instances, &parsed.datum_system_refs);
         let attachments = attachment_anchor(file, &gisu_by_aspect, parsed.aspect)
@@ -1413,6 +1699,8 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
             material_requirement,
             other_modifiers,
             max_value_mm,
+            magnitude_qualifiers,
+            max_value_qualifiers,
             zone_shape,
             zone_definition,
             datum_references,
@@ -1486,29 +1774,23 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
             });
         } else if simple_keyword(entity, "measure_qualification") {
             let qualifier_ids = entity.params.get(3).map(references_of).unwrap_or_default();
-            let qualifiers = qualifier_ids
-                .into_iter()
-                .filter_map(|qualifier_id| {
-                    let qualifier = instances.get(&qualifier_id)?;
-                    let text = qualifier.params.first().and_then(|param| match param {
-                        Param::Str(value) => Some(value.clone()),
-                        Param::Int(value) => Some(value.to_string()),
-                        Param::Real(value) => Some(value.to_string()),
-                        _ => None,
-                    });
-                    Some(PmiQualifier {
-                        entity_id: qualifier_id,
-                        kind: qualifier.keyword.to_ascii_uppercase(),
-                        text,
-                    })
-                })
-                .collect();
+            let qualifiers = resolve_qualifiers(instances, &qualifier_ids);
+            let qualified_measure = entity.params.get(2).and_then(reference);
+            let (qualified_value_mm, qualified_value_deg) = qualified_measure
+                .map(|target| qualified_measure_values(instances, target))
+                .unwrap_or((None, None));
+            let qualified_item_qualifiers = qualified_measure
+                .and_then(|target| qri_qualifiers.get(&target).cloned())
+                .unwrap_or_default();
             out.measure_qualifications.push(PmiMeasureQualification {
                 entity_id: id,
                 name: string_at(&entity.params, 0),
                 description: string_at(&entity.params, 1),
-                qualified_measure: entity.params.get(2).and_then(reference),
+                qualified_measure,
                 qualifiers,
+                qualified_value_mm,
+                qualified_value_deg,
+                qualified_item_qualifiers,
             });
         } else if simple_keyword(entity, "geometric_tolerance_relationship") {
             out.geometric_tolerance_relationships
@@ -1921,5 +2203,139 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(derived.name.as_deref(), Some("derived"));
         assert_eq!(derived.relating, Some(10));
         assert_eq!(derived.related, Some(44));
+    }
+
+    #[test]
+    fn measure_qualification_numerics_and_qri_links_extract() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#4=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#5=SHAPE_ASPECT('','',#4,.T.);\n\
+#6=VALUE_FORMAT_TYPE_QUALIFIER('NR2S 3.2');\n\
+#7=PRECISION_QUALIFIER(4);\n\
+#8=TYPE_QUALIFIER('minimum');\n\
+#9=VALUE_FORMAT_TYPE_QUALIFIER('NR2..2.3');\n\
+#10=( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(LENGTH_MEASURE(10.),#1) QUALIFIED_REPRESENTATION_ITEM((#6)) REPRESENTATION_ITEM('nominal value') );\n\
+#11=SHAPE_DIMENSION_REPRESENTATION('',(#10),#3);\n\
+#12=DIMENSIONAL_SIZE(#5,'width');\n\
+#13=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#12,#11);\n\
+#14=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.2),#1);\n\
+#15=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.1),#1);\n\
+#16=TOLERANCE_VALUE(#15,#14);\n\
+#17=PLUS_MINUS_TOLERANCE(#16,#12);\n\
+#18=MEASURE_QUALIFICATION('dev','',#14,(#6));\n\
+#19=MEASURE_QUALIFICATION('dev2','',#15,(#9));\n\
+#20=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.05),#1);\n\
+#21=( GEOMETRIC_TOLERANCE('tol','',#20,#5) FLATNESS_TOLERANCE() );\n\
+#22=MEASURE_QUALIFICATION('tolq','',#20,(#8));\n\
+#23=MEASURE_QUALIFICATION('qri','desc',#10,(#7,#8));\n\
+#24=PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.5),#2);\n\
+#25=MEASURE_QUALIFICATION('ang','',#24,());\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let pmi = file.pmi();
+
+        let qualification = |id: u64| {
+            pmi.measure_qualifications
+                .iter()
+                .find(|record| record.entity_id == id)
+                .unwrap()
+        };
+        let format = qualification(18).qualifiers[0]
+            .value_format
+            .clone()
+            .unwrap();
+        assert_eq!(format.format_type, "NR2");
+        assert!(format.signed);
+        assert!(!format.variable_length);
+        assert_eq!(format.integer_digits, Some(3));
+        assert_eq!(format.fractional_digits, Some(2));
+        assert_eq!(qualification(18).qualified_value_mm, Some(0.2));
+        assert_eq!(qualification(18).qualified_value_deg, None);
+        assert!(qualification(18).qualified_item_qualifiers.is_empty());
+
+        let variable = qualification(19).qualifiers[0]
+            .value_format
+            .clone()
+            .unwrap();
+        assert_eq!(variable.format_type, "NR2");
+        assert!(!variable.signed);
+        assert!(variable.variable_length);
+        assert_eq!(variable.integer_digits, Some(2));
+        assert_eq!(variable.fractional_digits, Some(3));
+
+        let precision = &qualification(23).qualifiers[0];
+        assert_eq!(precision.kind, "PRECISION_QUALIFIER");
+        assert_eq!(precision.text.as_deref(), Some("4"));
+        assert_eq!(precision.precision, Some(4));
+        assert!(precision.value_format.is_none());
+        assert!(precision.type_name.is_none());
+        let kind = &qualification(23).qualifiers[1];
+        assert_eq!(kind.kind, "TYPE_QUALIFIER");
+        assert_eq!(kind.type_name.as_deref(), Some("minimum"));
+        assert!(kind.precision.is_none());
+        assert_eq!(qualification(23).qualified_value_mm, Some(10.0));
+        assert_eq!(qualification(23).qualified_item_qualifiers.len(), 1);
+        assert_eq!(
+            qualification(23).qualified_item_qualifiers[0]
+                .value_format
+                .as_ref()
+                .unwrap()
+                .format_type,
+            "NR2"
+        );
+        assert_eq!(qualification(25).qualified_value_mm, None);
+        assert!(
+            (qualification(25).qualified_value_deg.unwrap() - 0.5_f64.to_degrees()).abs() < 1e-9
+        );
+
+        let dimension = pmi
+            .dimensions
+            .iter()
+            .find(|dimension| dimension.entity_id == 12)
+            .unwrap();
+        assert_eq!(dimension.nominal_mm, Some(10.0));
+        assert_eq!(
+            dimension
+                .nominal_qualifiers
+                .iter()
+                .map(|qualifier| qualifier.entity_id)
+                .collect::<Vec<_>>(),
+            vec![6, 7, 8]
+        );
+        assert_eq!(
+            dimension
+                .upper_deviation_qualifiers
+                .iter()
+                .map(|qualifier| qualifier.entity_id)
+                .collect::<Vec<_>>(),
+            vec![6]
+        );
+        assert_eq!(
+            dimension
+                .lower_deviation_qualifiers
+                .iter()
+                .map(|qualifier| qualifier.entity_id)
+                .collect::<Vec<_>>(),
+            vec![9]
+        );
+        assert!(dimension.upper_limit_qualifiers.is_empty());
+
+        let tolerance = pmi
+            .geometric_tolerances
+            .iter()
+            .find(|tolerance| tolerance.entity_id == 21)
+            .unwrap();
+        assert_eq!(
+            tolerance
+                .magnitude_qualifiers
+                .iter()
+                .map(|qualifier| qualifier.entity_id)
+                .collect::<Vec<_>>(),
+            vec![8]
+        );
+        assert!(tolerance.max_value_qualifiers.is_empty());
     }
 }
