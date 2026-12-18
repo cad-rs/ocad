@@ -214,31 +214,15 @@ pub(crate) fn attach_polylines(
     face_chunks: &[Option<usize>],
     polylines: &[EdgePolyline],
 ) {
-    let face_count = body.topo().len_faces();
-    let edge_count = body.topo().len_edges();
-    let mut edge_owner: Vec<Option<usize>> = vec![None; edge_count];
-    for fi in 0..face_count {
-        let Some(loops) = body.topo().face_loops(FaceId(fi as u32)) else {
-            continue;
-        };
-        for loop_data in loops {
-            for use_ in &loop_data.uses {
-                if let Some(owner) = edge_owner.get_mut(use_.edge.0 as usize)
-                    && owner.is_none()
-                {
-                    *owner = Some(fi);
-                }
-            }
-        }
-    }
+    let uses = crate::sampling::edge_face_uses(body);
     let mut trailing: Option<MeshChunk> = None;
     for polyline in polylines {
         let edge_index = polyline.edge.0 as usize;
-        let target = edge_owner
-            .get(edge_index)
-            .copied()
-            .flatten()
-            .and_then(|face_index| face_chunks.get(face_index).copied().flatten());
+        let target = uses.get(edge_index).and_then(|edge_uses| {
+            edge_uses
+                .iter()
+                .find_map(|(face, _)| face_chunks.get(face.0 as usize).copied().flatten())
+        });
         let chunk = match target {
             Some(index) => chunks.get_mut(index),
             None => {
@@ -339,4 +323,86 @@ pub fn tessellate_body_chunks_cancellable(
         outputs.push(prepared.tessellate_face(face_index, cancel));
     }
     prepared.finish_chunks_cancellable(outputs, max_triangles, cancel)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use nalgebra::{Point3, Vector3};
+    use ocad_brep::{Curve3, Surface};
+    use ocad_geom::{Line3, Plane};
+    use ocad_math::Tolerances;
+    use ocad_topo::{EdgeUse, Loop, Sense};
+
+    /// An edge attaches to the first incident face that produced a chunk,
+    /// skipping an earlier incident face that failed or produced no triangle.
+    #[test]
+    fn polyline_owner_skips_faces_without_chunks() {
+        let tolerances = Tolerances::spike();
+        let mut builder = ocad_build::BodyBuilder::new();
+        let v0 = builder.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let v1 = builder.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let v2 = builder.add_vertex(Point3::new(0.0, 1.0, 0.0));
+        let e0 = builder
+            .add_edge_unchecked(
+                Curve3::Line(Line3::try_new(Point3::origin(), Vector3::x()).unwrap()),
+                (0.0, 1.0),
+                v0,
+                v1,
+                tolerances.linear,
+            )
+            .unwrap();
+        let e1 = builder
+            .add_edge_unchecked(
+                Curve3::Line(Line3::try_new(Point3::new(1.0, 0.0, 0.0), Vector3::y()).unwrap()),
+                (0.0, 1.0),
+                v1,
+                v2,
+                tolerances.linear,
+            )
+            .unwrap();
+        let e2 = builder
+            .add_edge_unchecked(
+                Curve3::Line(Line3::try_new(Point3::new(0.0, 1.0, 0.0), Vector3::x()).unwrap()),
+                (0.0, 1.0),
+                v2,
+                v0,
+                tolerances.linear,
+            )
+            .unwrap();
+        let loop_ = || Loop {
+            uses: vec![
+                EdgeUse {
+                    edge: e0,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e1,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: e2,
+                    sense: Sense::Forward,
+                },
+            ],
+        };
+        let surface =
+            Surface::Plane(Plane::try_new(Point3::origin(), Vector3::x(), Vector3::y()).unwrap());
+        builder.add_face_unchecked(surface.clone(), true, vec![loop_()], &tolerances);
+        builder.add_face_unchecked(surface, true, vec![loop_()], &tolerances);
+        let body = builder.build();
+
+        let mut chunks = vec![MeshChunk::default()];
+        let face_chunks = [None, Some(0)];
+        let polylines = vec![EdgePolyline {
+            edge: e0,
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            class: EdgeClass::Sharp,
+        }];
+        attach_polylines(&body, &mut chunks, &face_chunks, &polylines);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].polyline_points.len(), 6);
+        assert_eq!(chunks[0].polylines.len(), 1);
+    }
 }

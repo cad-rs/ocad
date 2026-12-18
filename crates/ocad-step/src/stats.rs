@@ -18,6 +18,7 @@ pub struct CountingSink {
 }
 
 impl CountingSink {
+    /// An empty counter.
     pub fn new() -> Self {
         Self::default()
     }
@@ -47,7 +48,7 @@ impl CountingSink {
         self.header_records
     }
 
-    /// Count of assembly-structure entities (NAUO + product definitions).
+    /// Count of next-assembly-usage-occurrence entities.
     pub fn assembly_instances(&self) -> u64 {
         self.counts
             .get("next_assembly_usage_occurrence")

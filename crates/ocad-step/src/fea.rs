@@ -4,6 +4,10 @@
 
 use std::collections::BTreeMap;
 
+use crate::access::{
+    boolean_at, enum_at, integer_at, number_at, number_of, reference_at, references_at,
+    simple_keyword, string_at,
+};
 use crate::geom::MappedFile;
 use crate::parser::{Entity, Param};
 
@@ -694,89 +698,11 @@ impl MappedFile {
     }
 }
 
-fn simple_keyword(entity: &Entity, keyword: &str) -> bool {
-    entity.keyword == keyword
-}
-
-fn string_at(params: &[Param], index: usize) -> Option<String> {
-    match params.get(index) {
-        Some(Param::Str(value)) if !value.trim().is_empty() => Some(value.clone()),
-        _ => None,
-    }
-}
-
-fn number_of(param: &Param) -> Option<f64> {
-    match param {
-        Param::Real(value) => Some(*value),
-        Param::Int(value) => Some(*value as f64),
-        Param::Typed(_, inner) => number_of(inner),
-        _ => None,
-    }
-}
-
-fn number_at(params: &[Param], index: usize) -> Option<f64> {
-    number_of(params.get(index)?)
-}
-
-fn integer_at(params: &[Param], index: usize) -> Option<i64> {
-    match params.get(index) {
-        Some(Param::Int(value)) => Some(*value),
-        Some(Param::Real(value)) if value.is_finite() && (value - value.trunc()).abs() <= 1e-9 => {
-            Some(*value as i64)
-        }
-        _ => None,
-    }
-}
-
-fn reference_at(params: &[Param], index: usize) -> Option<u64> {
-    match params.get(index) {
-        Some(Param::Reference(id)) => Some(*id),
-        _ => None,
-    }
-}
-
-fn boolean_at(params: &[Param], index: usize) -> Option<bool> {
-    match params.get(index) {
-        Some(Param::Enumeration(token)) if token == "t" => Some(true),
-        Some(Param::Enumeration(token)) if token == "f" => Some(false),
-        _ => None,
-    }
-}
-
-fn enum_at(params: &[Param], index: usize) -> Option<String> {
-    match params.get(index) {
-        Some(Param::Enumeration(token)) => Some(token.to_ascii_uppercase()),
-        _ => None,
-    }
-}
-
 fn typed_name(param: &Param) -> Option<String> {
     match param {
         Param::Typed(name, _) => Some(name.to_ascii_uppercase()),
         _ => None,
     }
-}
-
-fn collect_references(param: &Param, out: &mut Vec<u64>) {
-    match param {
-        Param::Reference(id) => out.push(*id),
-        Param::List(items) => {
-            for item in items {
-                collect_references(item, out);
-            }
-        }
-        Param::Typed(_, inner) => collect_references(inner, out),
-        _ => {}
-    }
-}
-
-fn references_at(params: &[Param], index: usize) -> Vec<u64> {
-    let Some(param) = params.get(index) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    collect_references(param, &mut out);
-    out
 }
 
 fn collect_numbers(param: &Param, out: &mut Vec<f64>) {
@@ -1242,16 +1168,7 @@ pub(crate) fn extract_fea(instances: &BTreeMap<u64, Entity>, file: &mut MappedFi
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::geom::GeometryMapper;
-    use crate::parser::Driver;
-
-    fn parse_text(text: &str) -> MappedFile {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        mapper.finalize().unwrap()
-    }
+    use crate::test_support::parse_text;
 
     #[test]
     fn ap242_fea_records_extract() {

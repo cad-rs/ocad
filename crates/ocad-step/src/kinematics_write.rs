@@ -14,8 +14,12 @@ use std::fmt::Write as _;
 use crate::kinematics::{
     KinematicActuation, KinematicLinkRepresentationRecord, KinematicOrientation,
     KinematicPairRecord, KinematicPairValueRecord, KinematicsModel, RotationAboutDirectionRecord,
+    pair_uses_low_order_flags,
 };
-use crate::write::{StepWriteOptions, WriteError, escape_text, real};
+use crate::write::{
+    StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
+    validate_write_options, write_file_footer, write_file_header,
+};
 
 /// Role of an entity referenced by a kinematics record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,16 +57,8 @@ struct KinematicsWriter<'a> {
     defined: BTreeSet<u64>,
     roles: BTreeMap<u64, RefRole>,
     next_extra: u64,
-    units: Option<Units>,
+    units: Option<WriterUnits>,
     geometry: GeometryPlaceholders,
-}
-
-#[derive(Clone, Copy)]
-struct Units {
-    length: u64,
-    angle: u64,
-    solid_angle: u64,
-    uncertainty: u64,
 }
 
 #[derive(Default)]
@@ -97,14 +93,7 @@ pub fn write_kinematics_step_with_external(
     if model_is_empty(model) {
         return Err(WriteError::Invalid("empty kinematics model"));
     }
-    if options.file_name.contains('\0')
-        || options.product_name.contains('\0')
-        || options.timestamp.contains('\0')
-        || options.author.contains('\0')
-        || options.organization.contains('\0')
-    {
-        return Err(WriteError::Invalid("string contains NUL"));
-    }
+    validate_write_options(options)?;
     for (id, text) in external {
         if *id == 0 {
             return Err(WriteError::Invalid("external entity id must be nonzero"));
@@ -552,26 +541,11 @@ impl KinematicsWriter<'_> {
             self.rows.insert(id, body);
         }
         let mut out = String::new();
-        out.push_str("ISO-10303-21;\nHEADER;\n");
-        out.push_str("FILE_DESCRIPTION(('ocad kinematics export'),'2;1');\n");
-        let _ = writeln!(
-            out,
-            "FILE_NAME('{}','{}',('{}'),('{}'),'ocad-step','ocad-step','');",
-            escape_text(&self.options.file_name),
-            escape_text(&self.options.timestamp),
-            escape_text(&self.options.author),
-            escape_text(&self.options.organization)
-        );
-        let _ = writeln!(
-            out,
-            "FILE_SCHEMA(('{}'));",
-            self.options.schema.identifier()
-        );
-        out.push_str("ENDSEC;\nDATA;\n");
+        write_file_header(&mut out, self.options, "ocad kinematics export");
         for (id, body) in &self.rows {
             let _ = writeln!(out, "#{id}={body};");
         }
-        out.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+        write_file_footer(&mut out);
         Ok(out)
     }
 
@@ -667,47 +641,12 @@ impl KinematicsWriter<'_> {
         Ok(id)
     }
 
-    fn ensure_units(&mut self) -> Result<Units, WriteError> {
+    fn ensure_units(&mut self) -> Result<WriterUnits, WriteError> {
         if let Some(units) = self.units {
             return Ok(units);
         }
-        let millimetre =
-            self.alloc_extra("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))".into());
-        let length = match self.options.length_unit {
-            crate::write::StepLengthUnit::Millimetre => millimetre,
-            crate::write::StepLengthUnit::Centimetre => {
-                self.alloc_extra("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.))".into())
-            }
-            crate::write::StepLengthUnit::Metre => {
-                self.alloc_extra("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.METRE.))".into())
-            }
-            crate::write::StepLengthUnit::Inch | crate::write::StepLengthUnit::Foot => {
-                let scale = real(self.options.length_unit.mm_per_unit())?;
-                let measure = self.alloc_extra(format!(
-                    "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({scale}),#{millimetre})"
-                ));
-                let exponents =
-                    self.alloc_extra("DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.)".into());
-                self.alloc_extra(format!(
-                    "(CONVERSION_BASED_UNIT('{}',#{measure}) LENGTH_UNIT() NAMED_UNIT(#{exponents}))",
-                    self.options.length_unit.conversion_name()
-                ))
-            }
-        };
-        let angle =
-            self.alloc_extra("(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))".into());
-        let solid_angle =
-            self.alloc_extra("(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT())".into());
-        let uncertainty_value = real(1e-6 / self.options.length_unit.mm_per_unit())?;
-        let uncertainty = self.alloc_extra(format!(
-            "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({uncertainty_value}),#{length},'distance_accuracy_value','')"
-        ));
-        let units = Units {
-            length,
-            angle,
-            solid_angle,
-            uncertainty,
-        };
+        let unit = self.options.length_unit;
+        let units = add_writer_units(unit, 1e-6, |text| self.alloc_extra(text))?;
         self.units = Some(units);
         Ok(units)
     }
@@ -736,31 +675,6 @@ impl KinematicsWriter<'_> {
         self.rows.insert(id, body);
         id
     }
-}
-
-fn pair_uses_low_order_flags(kind: &str) -> bool {
-    matches!(
-        kind,
-        "low_order_kinematic_pair"
-            | "revolute_pair"
-            | "prismatic_pair"
-            | "cylindrical_pair"
-            | "spherical_pair"
-            | "planar_pair"
-            | "universal_pair"
-            | "fully_constrained_pair"
-            | "unconstrained_pair"
-            | "homokinetic_pair"
-            | "spherical_pair_with_pin"
-            | "revolute_pair_with_range"
-            | "prismatic_pair_with_range"
-            | "cylindrical_pair_with_range"
-            | "planar_pair_with_range"
-            | "universal_pair_with_range"
-            | "spherical_pair_with_range"
-            | "spherical_pair_with_pin_and_range"
-            | "low_order_kinematic_pair_with_range"
-    )
 }
 
 fn pair_item_role(kind: &str, offset: usize) -> RefRole {
@@ -802,16 +716,7 @@ fn pair_value_item_role(kind: &str, _offset: usize) -> RefRole {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::geom::GeometryMapper;
-    use crate::parser::Driver;
-
-    fn parse_text(text: &str) -> crate::geom::MappedFile {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        mapper.finalize().unwrap()
-    }
+    use crate::test_support::parse_text;
 
     const FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
 #1=CARTESIAN_POINT('',(0.,0.,0.));\n\

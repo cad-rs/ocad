@@ -25,8 +25,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
 use ocad_brep::{
-    Body, Curve3, EdgeGeometry, ExtrusionSurface, OffsetSurface, Pcurve, RevolutionSurface,
-    Surface, TrimmedCurve3,
+    Body, Curve3, ExtrusionSurface, OffsetSurface, Pcurve, RevolutionSurface, Surface,
+    TrimmedCurve3,
 };
 use ocad_build::{BodyBuilder, transformed_body};
 use ocad_geom::{
@@ -1046,39 +1046,34 @@ pub(crate) fn shell_records_resolve(file: &MappedFile, boundary: u64) -> bool {
     let Ok(shell) = resolve_shell(file, boundary) else {
         return false;
     };
-    let Some(shell) = file.shells.iter().find(|s| s.id == shell.id) else {
+    let records = RecordIndex::new(file);
+    let Some(shell) = records.shells.get(&shell.id) else {
         return false;
     };
     for face_id in &shell.faces {
-        let Some(face) = file.faces.iter().find(|f| f.id == *face_id) else {
+        let Some(face) = records.faces.get(face_id) else {
             return false;
         };
         for bound_id in &face.bounds {
-            let Some(bound) = file.bounds.iter().find(|b| b.id == *bound_id) else {
+            let Some(bound) = records.bounds.get(bound_id) else {
                 continue;
             };
-            if let Some(loop_record) = file.loops.iter().find(|l| l.id == bound.bound) {
+            if let Some(loop_record) = records.loops.get(&bound.bound) {
                 for oe in &loop_record.edges {
-                    let Some(oriented) = file.oriented_edges.iter().find(|o| o.id == *oe) else {
+                    let Some(oriented) = records.oriented_edges.get(oe) else {
                         return false;
                     };
-                    let Some(edge) = file.edge_curves.iter().find(|e| e.id == oriented.element)
-                    else {
+                    let Some(edge) = records.edge_curves.get(&oriented.element) else {
                         return false;
                     };
                     for vertex in [edge.start, edge.end] {
-                        if !file.vertex_points.iter().any(|v| v.id == vertex) {
+                        if !records.vertex_points.contains_key(&vertex) {
                             return false;
                         }
                     }
                 }
-            } else if let Some(vertex_loop) = file.vertex_loops.iter().find(|v| v.id == bound.bound)
-            {
-                if !file
-                    .vertex_points
-                    .iter()
-                    .any(|v| v.id == vertex_loop.vertex)
-                {
+            } else if let Some(vertex_loop) = records.vertex_loops.get(&bound.bound) {
+                if !records.vertex_points.contains_key(&vertex_loop.vertex) {
                     return false;
                 }
             } else {
@@ -1178,6 +1173,53 @@ fn infer_outer_flags(body: &Body, face: FaceId, mut outer: Vec<bool>) -> Vec<boo
     }
     outer[best_index] = true;
     outer
+}
+
+/// Copies the vertices and edges of `built` into an assembling builder.
+fn copy_topology(
+    built: &Body,
+    oriented: &mut BodyBuilder,
+    t: &Tolerances,
+) -> Result<(), BrepError> {
+    let topo = built.topo();
+    for i in 0..topo.len_vertices() {
+        let p = built
+            .point(VertexId(i as u32))
+            .map_err(|_| BrepError::Missing("vertex"))?;
+        oriented.add_vertex(p);
+    }
+    for i in 0..topo.len_edges() {
+        let edge = EdgeId(i as u32);
+        let geometry = built
+            .edge(edge)
+            .map_err(|_| BrepError::Missing("edge"))?
+            .clone();
+        let (s, e) = (
+            topo.edge_start(edge)
+                .ok_or(BrepError::Missing("edge start"))?,
+            topo.edge_end(edge).ok_or(BrepError::Missing("edge end"))?,
+        );
+        if geometry.degenerated {
+            let edge_tolerance = Tolerances {
+                linear: geometry.tolerance,
+                angular: t.angular,
+            };
+            oriented
+                .add_degenerated_edge(s, &edge_tolerance)
+                .map_err(|e| BrepError::Rejected {
+                    entity: "degenerated edge",
+                    reason: e.to_string(),
+                })?;
+        } else {
+            oriented
+                .add_edge_unchecked(geometry.curve, geometry.range, s, e, geometry.tolerance)
+                .map_err(|e| BrepError::Rejected {
+                    entity: "edge",
+                    reason: e.to_string(),
+                })?;
+        }
+    }
+    Ok(())
 }
 
 /// Builds one body from a set of resolved shells. When `solid_voids` is
@@ -1324,7 +1366,7 @@ fn build_shells_body(
         let surface = kernel_surface(file, face.surface, &mut Vec::new())?;
         let mut loops = Vec::new();
         for bound_id in &face.bounds {
-            let Some(bound) = file.bounds.iter().find(|b| b.id == *bound_id) else {
+            let Some(bound) = records.bounds.get(bound_id) else {
                 continue;
             };
             let mut uses = Vec::new();
@@ -1334,16 +1376,14 @@ fn build_shells_body(
                     sense: Sense::Forward,
                 });
             } else {
-                let loop_record = file
+                let loop_record = records
                     .loops
-                    .iter()
-                    .find(|l| l.id == bound.bound)
+                    .get(&bound.bound)
                     .ok_or(BrepError::Missing("loop"))?;
                 for oe in &loop_record.edges {
-                    let oriented = file
+                    let oriented = records
                         .oriented_edges
-                        .iter()
-                        .find(|x| x.id == *oe)
+                        .get(oe)
                         .ok_or(BrepError::Missing("oriented edge"))?;
                     let edge = edge_map
                         .get(&oriented.element)
@@ -1382,44 +1422,7 @@ fn build_shells_body(
     // Rebuild with the role-oriented loops (outer CCW, holes CW).
     let mut oriented = BodyBuilder::new();
     let built = builder.build();
-    let topo = built.topo();
-    for i in 0..topo.len_vertices() {
-        let p = built
-            .point(VertexId(i as u32))
-            .map_err(|_| BrepError::Missing("vertex"))?;
-        oriented.add_vertex(p);
-    }
-    for i in 0..topo.len_edges() {
-        let edge = EdgeId(i as u32);
-        let geometry = built
-            .edge(edge)
-            .map_err(|_| BrepError::Missing("edge"))?
-            .clone();
-        let (s, e) = (
-            topo.edge_start(edge)
-                .ok_or(BrepError::Missing("edge start"))?,
-            topo.edge_end(edge).ok_or(BrepError::Missing("edge end"))?,
-        );
-        if geometry.degenerated {
-            let edge_tolerance = Tolerances {
-                linear: geometry.tolerance,
-                angular: t.angular,
-            };
-            oriented
-                .add_degenerated_edge(s, &edge_tolerance)
-                .map_err(|e| BrepError::Rejected {
-                    entity: "degenerated edge",
-                    reason: e.to_string(),
-                })?;
-        } else {
-            oriented
-                .add_edge_unchecked(geometry.curve, geometry.range, s, e, geometry.tolerance)
-                .map_err(|e| BrepError::Rejected {
-                    entity: "edge",
-                    reason: e.to_string(),
-                })?;
-        }
-    }
+    copy_topology(&built, &mut oriented, t)?;
     // The built body's faces sit in `faces` order.
     for (face_slot, face) in faces.iter().enumerate() {
         let built_face = FaceId(face_slot as u32);
@@ -2708,23 +2711,13 @@ fn compose_rigid(
     }
 }
 
-/// Unused alias kept for callers reaching for the edge payload type.
-pub type LoadedEdgeGeometry = EdgeGeometry;
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(crate) mod tests {
     use super::*;
     use crate::geom::GeometryMapper;
     use crate::parser::Driver;
-
-    fn parse_text(text: &str) -> MappedFile {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        mapper.finalize().unwrap()
-    }
+    use crate::test_support::parse_text;
 
     fn loose_body_from_text(text: &str, set_id: u64) -> Body {
         let file = parse_text(text);

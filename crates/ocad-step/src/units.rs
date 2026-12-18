@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::access::{keyword_has_group, number_of};
 use crate::parser::{Entity, Param};
 
 /// Length and plane-angle conversion factors of a mapped file.
@@ -56,16 +57,12 @@ pub(crate) enum Facet {
     Other,
 }
 
-fn has_group(keyword: &str, wanted: &str) -> bool {
-    keyword.split('&').any(|group| group == wanted)
-}
-
 fn facet_of(keyword: &str) -> Facet {
-    if has_group(keyword, "length_unit") {
+    if keyword_has_group(keyword, "length_unit") {
         Facet::Length
-    } else if has_group(keyword, "plane_angle_unit") {
+    } else if keyword_has_group(keyword, "plane_angle_unit") {
         Facet::PlaneAngle
-    } else if has_group(keyword, "solid_angle_unit") {
+    } else if keyword_has_group(keyword, "solid_angle_unit") {
         Facet::SolidAngle
     } else {
         Facet::Other
@@ -108,32 +105,10 @@ pub(crate) fn group_params<'a>(
     params: &'a [Param],
     wanted: &str,
 ) -> Option<&'a [Param]> {
-    if !keyword.contains('&') {
-        return (keyword == wanted).then_some(params);
-    }
-    let mut offset = 0usize;
-    for group in keyword.split('&') {
-        let arity = group_arity(group)?;
-        let end = offset.checked_add(arity)?;
-        let slice = params.get(offset..end)?;
-        if group == wanted {
-            return Some(slice);
-        }
-        offset = end;
-    }
-    None
+    crate::access::group_params_with(keyword, params, wanted, group_arity)
 }
 
-fn number(param: &Param) -> Option<f64> {
-    match param {
-        Param::Real(value) => Some(*value),
-        Param::Int(value) => Some(*value as f64),
-        Param::Typed(_, inner) => number(inner),
-        _ => None,
-    }
-}
-
-fn si_prefix(prefix: &str) -> Option<f64> {
+pub(crate) fn si_prefix(prefix: &str) -> Option<f64> {
     match prefix {
         "exa" => Some(1e18),
         "peta" => Some(1e15),
@@ -158,7 +133,7 @@ fn si_prefix(prefix: &str) -> Option<f64> {
 /// `(value, unit reference)` of a measure-with-unit record, simple or
 /// complex.
 fn measure_pair(params: &[Param]) -> Option<(f64, u64)> {
-    let value = number(params.first()?)?;
+    let value = number_of(params.first()?)?;
     let unit = match params.get(1)? {
         Param::Reference(id) => *id,
         _ => return None,
@@ -194,7 +169,7 @@ pub(crate) fn unit_factor(
     if facet == Facet::Other {
         return None;
     }
-    if has_group(&entity.keyword, "si_unit") {
+    if keyword_has_group(&entity.keyword, "si_unit") {
         let slice = group_params(&entity.keyword, &entity.params, "si_unit")?;
         let prefix = match slice.first() {
             Some(Param::Enumeration(name)) => si_prefix(name)?,
@@ -212,7 +187,7 @@ pub(crate) fn unit_factor(
         };
         return (factor.is_finite() && factor > 0.0).then_some((facet, factor));
     }
-    if has_group(&entity.keyword, "conversion_based_unit") {
+    if keyword_has_group(&entity.keyword, "conversion_based_unit") {
         let slice = group_params(&entity.keyword, &entity.params, "conversion_based_unit")?;
         let measure_ref = match slice.get(1) {
             Some(Param::Reference(reference)) => *reference,

@@ -16,7 +16,7 @@ use ocad_topo::{EdgeId, FaceId};
 
 use crate::cancel::CancelToken;
 use crate::face::{self, FaceAttempt, UvCache};
-use crate::mapping::SurfaceEval;
+use crate::mapping::{SurfaceEval, unwrap_periodic};
 use crate::predicates::Vec2;
 use crate::{
     BodyMesh, ChunkedMesh, FaceCopy, FaceFailure, FaceTriangles, Sampling, TessError,
@@ -61,11 +61,7 @@ impl<'a> PreparedTessellation<'a> {
         params: &TessellationParams,
         cancel: &CancelToken,
     ) -> Result<Self, TessError> {
-        validate(params)?;
-        cancel.check()?;
-        let mut sampling = Sampling::new(body, params, cancel)?;
-        crate::uncross::refine_shared_samples(body, &mut sampling, cancel)?;
-        crate::drop_unresolved_samples(body, &mut sampling, params, cancel)?;
+        let sampling = Sampling::prepare(body, params, None, cancel)?;
         Self::after_uncross(body, *params, sampling)
     }
 
@@ -81,11 +77,7 @@ impl<'a> PreparedTessellation<'a> {
         edge_parameters: Vec<Vec<f64>>,
         cancel: &CancelToken,
     ) -> Result<Self, TessError> {
-        validate(params)?;
-        cancel.check()?;
-        let mut sampling = Sampling::from_parameters(body, edge_parameters, cancel)?;
-        crate::uncross::refine_shared_samples(body, &mut sampling, cancel)?;
-        crate::drop_unresolved_samples(body, &mut sampling, params, cancel)?;
+        let sampling = Sampling::prepare(body, params, Some(edge_parameters), cancel)?;
         Self::after_uncross(body, *params, sampling)
     }
 
@@ -104,6 +96,41 @@ impl<'a> PreparedTessellation<'a> {
             face_caches,
             base_count,
         })
+    }
+
+    fn validate_outputs(
+        &self,
+        outputs: &[Result<FaceTaskOutput, TessError>],
+    ) -> Result<(), TessError> {
+        if outputs.len() != self.face_caches.len() {
+            return Err(TessError::InvalidTaskOutputs);
+        }
+        for (face_index, output) in outputs.iter().enumerate() {
+            match output {
+                Ok(task) if task.face == FaceId(face_index as u32) => {}
+                Ok(_) => return Err(TessError::InvalidTaskOutputs),
+                Err(TessError::Canceled) => return Err(TessError::Canceled),
+                Err(error) => return Err(error.clone()),
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_shared_chords(
+        &self,
+        outputs: &mut [Result<FaceTaskOutput, TessError>],
+        cancel: &CancelToken,
+    ) -> Result<(), TessError> {
+        // Two faces can join the same two boundary points by an interior
+        // side of their triangles; the mesh edge would then be non-manifold.
+        // Insert a point in the middle of that chord in each face and mesh
+        // the affected faces again.
+        let splits = shared_chord_splits(self.body, self.base_count, outputs);
+        for (face_index, uvs) in splits {
+            cancel.check()?;
+            outputs[face_index] = Ok(self.tessellate_face_forced(face_index, &uvs, cancel)?);
+        }
+        Ok(())
     }
 
     /// Number of face work items; indices run `0..face_count()`.
@@ -279,27 +306,8 @@ impl<'a> PreparedTessellation<'a> {
         mut outputs: Vec<Result<FaceTaskOutput, TessError>>,
         cancel: &CancelToken,
     ) -> Result<BodyMesh, TessError> {
-        let face_count = self.face_caches.len();
-        if outputs.len() != face_count {
-            return Err(TessError::InvalidTaskOutputs);
-        }
-        for output in &outputs {
-            if let Err(error) = output {
-                return Err(match error {
-                    TessError::Canceled => TessError::Canceled,
-                    other => other.clone(),
-                });
-            }
-        }
-        // Two faces can join the same two boundary points by an interior
-        // side of their triangles; the mesh edge would then be non-manifold.
-        // Insert a point in the middle of that chord in each face and mesh
-        // the affected faces again, as the reference does.
-        let splits = shared_chord_splits(self.body, self.base_count, &outputs);
-        for (face_index, uvs) in splits {
-            cancel.check()?;
-            outputs[face_index] = Ok(self.tessellate_face_forced(face_index, &uvs, cancel)?);
-        }
+        self.validate_outputs(&outputs)?;
+        self.resolve_shared_chords(&mut outputs, cancel)?;
         let PreparedTessellation {
             body,
             mut sampling,
@@ -337,31 +345,18 @@ impl<'a> PreparedTessellation<'a> {
                             (base_count + offset + (index - base_count)) as u32
                         }
                     };
-                    for tri in result.triangles {
-                        let (Some(n0), Some(n1), Some(n2)) = (
-                            result.nodes.get(tri[0] as usize),
-                            result.nodes.get(tri[1] as usize),
-                            result.nodes.get(tri[2] as usize),
-                        ) else {
-                            continue;
-                        };
-                        let geom = (n1.pos - n0.pos).cross(&(n2.pos - n0.pos));
-                        let len = geom.norm();
-                        let geom_n = if len > 1e-30 {
-                            geom / len
-                        } else {
-                            Vector3::new(0.0, 0.0, 1.0)
-                        };
-                        let mut corner = [[0.0f64; 3]; 3];
-                        for (slot, node) in [n0, n1, n2].iter().enumerate() {
-                            let n = match node.normal {
-                                Some(n) => n,
-                                None => eval.normal(node.uv.x, node.uv.y).unwrap_or(geom_n),
-                            };
-                            corner[slot] = to_array(Point3::from(if sense { n } else { -n }));
-                        }
-                        mesh.triangles
-                            .push([map_gid(n0.gid), map_gid(n1.gid), map_gid(n2.gid)]);
+                    for (gids, _, corner) in
+                        decoded_face_triangles(&eval, sense, &result, map_gid, |gid| {
+                            sampling
+                                .pool
+                                .points
+                                .get(map_gid(gid) as usize)
+                                .copied()
+                                .map(to_array)
+                                .unwrap_or([0.0; 3])
+                        })
+                    {
+                        mesh.triangles.push(gids);
                         mesh.normals.push(corner);
                     }
                 }
@@ -402,23 +397,9 @@ impl<'a> PreparedTessellation<'a> {
         if max_triangles == 0 {
             return Err(TessError::InvalidParameter("chunk triangle limit"));
         }
+        self.validate_outputs(&outputs)?;
+        self.resolve_shared_chords(&mut outputs, cancel)?;
         let face_count = self.face_caches.len();
-        if outputs.len() != face_count {
-            return Err(TessError::InvalidTaskOutputs);
-        }
-        for output in &outputs {
-            if let Err(error) = output {
-                return Err(match error {
-                    TessError::Canceled => TessError::Canceled,
-                    other => other.clone(),
-                });
-            }
-        }
-        let splits = shared_chord_splits(self.body, self.base_count, &outputs);
-        for (face_index, uvs) in splits {
-            cancel.check()?;
-            outputs[face_index] = Ok(self.tessellate_face_forced(face_index, &uvs, cancel)?);
-        }
         let PreparedTessellation {
             body,
             sampling,
@@ -474,35 +455,10 @@ impl<'a> PreparedTessellation<'a> {
                                 .unwrap_or([0.0; 3])
                         }
                     };
-                    let mut triangles = Vec::with_capacity(result.triangles.len());
-                    for tri in result.triangles {
-                        let (Some(n0), Some(n1), Some(n2)) = (
-                            result.nodes.get(tri[0] as usize),
-                            result.nodes.get(tri[1] as usize),
-                            result.nodes.get(tri[2] as usize),
-                        ) else {
-                            continue;
-                        };
-                        let geom = (n1.pos - n0.pos).cross(&(n2.pos - n0.pos));
-                        let len = geom.norm();
-                        let geom_n = if len > 1e-30 {
-                            geom / len
-                        } else {
-                            Vector3::new(0.0, 0.0, 1.0)
-                        };
-                        let mut corner = [[0.0f64; 3]; 3];
-                        for (slot, node) in [n0, n1, n2].iter().enumerate() {
-                            let n = match node.normal {
-                                Some(n) => n,
-                                None => eval.normal(node.uv.x, node.uv.y).unwrap_or(geom_n),
-                            };
-                            corner[slot] = to_array(Point3::from(if sense { n } else { -n }));
-                        }
-                        let gids = [map_gid(n0.gid), map_gid(n1.gid), map_gid(n2.gid)];
-                        let positions = [position(n0.gid), position(n1.gid), position(n2.gid)];
-                        triangles.push((gids, positions, corner));
-                    }
-                    sink.push_face(face, triangles);
+                    sink.push_face(
+                        face,
+                        decoded_face_triangles(&eval, sense, &result, map_gid, position),
+                    );
                 }
                 Err(TessError::Canceled) => return Err(TessError::Canceled),
                 Err(reason) => errors.push(FaceFailure { face, reason }),
@@ -516,6 +472,50 @@ impl<'a> PreparedTessellation<'a> {
             max_triangles,
         })
     }
+}
+
+/// Decodes one face's triangles into mapped global ids, corner positions and
+/// outward corner normals for both assembly paths.
+type DecodedTriangle = ([u32; 3], [[f64; 3]; 3], [[f64; 3]; 3]);
+
+fn decoded_face_triangles(
+    eval: &SurfaceEval<'_>,
+    sense: bool,
+    result: &face::FaceMeshResult,
+    map_gid: impl Fn(u32) -> u32,
+    position: impl Fn(u32) -> [f64; 3],
+) -> Vec<DecodedTriangle> {
+    let mut triangles = Vec::with_capacity(result.triangles.len());
+    for tri in &result.triangles {
+        let (Some(n0), Some(n1), Some(n2)) = (
+            result.nodes.get(tri[0] as usize),
+            result.nodes.get(tri[1] as usize),
+            result.nodes.get(tri[2] as usize),
+        ) else {
+            continue;
+        };
+        let geom = (n1.pos - n0.pos).cross(&(n2.pos - n0.pos));
+        let len = geom.norm();
+        let geom_n = if len > 1e-30 {
+            geom / len
+        } else {
+            Vector3::new(0.0, 0.0, 1.0)
+        };
+        let mut corner = [[0.0f64; 3]; 3];
+        for (slot, node) in [n0, n1, n2].iter().enumerate() {
+            let n = match node.normal {
+                Some(n) => n,
+                None => eval.normal(node.uv.x, node.uv.y).unwrap_or(geom_n),
+            };
+            corner[slot] = to_array(Point3::from(if sense { n } else { -n }));
+        }
+        triangles.push((
+            [map_gid(n0.gid), map_gid(n1.gid), map_gid(n2.gid)],
+            [position(n0.gid), position(n1.gid), position(n2.gid)],
+            corner,
+        ));
+    }
+    triangles
 }
 
 /// Per face, the parameter-plane midpoints of the boundary-point chords
@@ -604,25 +604,16 @@ fn shared_chord_splits(
             if !seen.insert(edge.local) {
                 continue;
             }
-            let uv = (edge.uv_a + facing(edge.uv_c, edge.uv_a, periods)) * 0.5;
+            let uv = (edge.uv_a
+                + Vec2::new(
+                    unwrap_periodic(edge.uv_c.x, edge.uv_a.x, periods.0),
+                    unwrap_periodic(edge.uv_c.y, edge.uv_a.y, periods.1),
+                ))
+                * 0.5;
             forced.entry(fi).or_default().push(uv);
         }
     }
     forced.into_iter().collect()
-}
-
-/// The image of `uv` nearest `toward` along each periodic axis: a chord's
-/// two ends can sit a whole period apart in the parameter plane, and the
-/// midpoint has to be taken on one sheet.
-fn facing(uv: Vec2, toward: Vec2, periods: (Option<f64>, Option<f64>)) -> Vec2 {
-    let shift = |value: f64, target: f64, period: Option<f64>| match period {
-        Some(p) if p > 0.0 => value + ((target - value) / p).round() * p,
-        _ => value,
-    };
-    Vec2::new(
-        shift(uv.x, toward.x, periods.0),
-        shift(uv.y, toward.y, periods.1),
-    )
 }
 
 /// Samples one edge's curve parameters for a tessellation run.

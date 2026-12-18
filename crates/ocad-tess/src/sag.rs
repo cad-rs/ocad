@@ -19,7 +19,7 @@ use ocad_brep::Curve3;
 use ocad_geom::BSplineCurve;
 use ocad_geom::bspl_ops::{KnotInsertion, insert_knots};
 
-use crate::face::point_segment_distance;
+use crate::predicates::point_segment_distance;
 
 /// Upper bound on the stretch's distance from its chord, or infinity.
 pub(crate) fn sag_bound(curve: &Curve3, t0: f64, t1: f64) -> f64 {

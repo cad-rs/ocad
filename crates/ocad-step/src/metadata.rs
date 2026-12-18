@@ -17,8 +17,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::access::{list_references, number_param, reference_param, text_or_empty};
 use crate::geom::MappedFile;
-use crate::parser::{Entity, Param};
+use crate::parser::Entity;
 
 /// An RGB colour component set, components in the file's 0..1 range.
 #[derive(Debug, Clone, PartialEq)]
@@ -103,41 +104,6 @@ impl MappedFile {
             .iter()
             .filter(|layer| layer.items.contains(&item))
             .collect()
-    }
-}
-
-fn text_of(p: Option<&Param>) -> String {
-    match p {
-        Some(Param::Str(value)) => value.clone(),
-        _ => String::new(),
-    }
-}
-
-fn number_of(p: Option<&Param>) -> Option<f64> {
-    match p {
-        Some(Param::Real(value)) => Some(*value),
-        Some(Param::Int(value)) => Some(*value as f64),
-        _ => None,
-    }
-}
-
-fn ref_of(p: Option<&Param>) -> Option<u64> {
-    match p {
-        Some(Param::Reference(id)) => Some(*id),
-        _ => None,
-    }
-}
-
-fn refs_of_list(p: Option<&Param>) -> Vec<u64> {
-    match p {
-        Some(Param::List(items)) => items
-            .iter()
-            .filter_map(|item| match item {
-                Param::Reference(id) => Some(*id),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
     }
 }
 
@@ -243,7 +209,7 @@ pub(crate) fn extract_metadata(instances: &BTreeMap<u64, Entity>, file: &mut Map
         let keyword = entity.keyword.as_str();
         let params = &entity.params;
         if simple && carries_item_name(&groups) {
-            let name = text_of(params.first());
+            let name = text_or_empty(params.first());
             if !name.is_empty() {
                 metadata.item_names.insert(id, name);
             }
@@ -253,11 +219,11 @@ pub(crate) fn extract_metadata(instances: &BTreeMap<u64, Entity>, file: &mut Map
         }
         match keyword {
             "colour_rgb" => {
-                let name = text_of(params.first());
+                let name = text_or_empty(params.first());
                 let values = (
-                    number_of(params.get(1)),
-                    number_of(params.get(2)),
-                    number_of(params.get(3)),
+                    number_param(params.get(1)),
+                    number_param(params.get(2)),
+                    number_param(params.get(3)),
                 );
                 if let (Some(red), Some(green), Some(blue)) = values {
                     metadata.colours.insert(
@@ -272,51 +238,51 @@ pub(crate) fn extract_metadata(instances: &BTreeMap<u64, Entity>, file: &mut Map
                 }
             }
             "fill_area_style_colour" => {
-                if let Some(colour) = ref_of(params.get(1)) {
+                if let Some(colour) = reference_param(params.get(1)) {
                     fill_area_style_colours.insert(id, colour);
                 }
             }
             "fill_area_style" => {
-                let parts = refs_of_list(params.get(1));
+                let parts = list_references(params.get(1));
                 fill_area_styles.insert(id, parts);
             }
             "surface_style_fill_area" => {
-                if let Some(fill) = ref_of(params.first()) {
+                if let Some(fill) = reference_param(params.first()) {
                     surface_style_fill_areas.insert(id, fill);
                 }
             }
             "surface_side_style" => {
-                let styles = refs_of_list(params.get(1));
+                let styles = list_references(params.get(1));
                 surface_side_styles.insert(id, styles);
             }
             "surface_style_usage" => {
-                if let Some(side) = ref_of(params.get(1)) {
+                if let Some(side) = reference_param(params.get(1)) {
                     surface_style_usages.insert(id, side);
                 }
             }
             "presentation_style_assignment" => {
-                let styles = refs_of_list(params.first());
+                let styles = list_references(params.first());
                 presentation_style_assignments.insert(id, styles);
             }
             "styled_item" | "over_riding_styled_item" => {
-                if let Some(item) = ref_of(params.get(2)) {
-                    let styles = refs_of_list(params.get(1));
+                if let Some(item) = reference_param(params.get(2)) {
+                    let styles = list_references(params.get(1));
                     raw_styled_items.push((id, item, styles, keyword == "over_riding_styled_item"));
                 }
             }
             "presentation_layer_assignment" => {
-                let items = refs_of_list(params.get(2));
+                let items = list_references(params.get(2));
                 metadata.layers.push(LayerRecord {
                     id,
-                    name: text_of(params.first()),
-                    description: text_of(params.get(1)),
+                    name: text_or_empty(params.first()),
+                    description: text_or_empty(params.get(1)),
                     items,
                     visible: true,
                 });
             }
             "invisibility" => {
                 for param in params {
-                    invisible.extend(refs_of_list(Some(param)));
+                    invisible.extend(list_references(Some(param)));
                 }
             }
             _ => {}
@@ -369,16 +335,7 @@ pub(crate) fn extract_metadata(instances: &BTreeMap<u64, Entity>, file: &mut Map
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use crate::geom::GeometryMapper;
-    use crate::parser::Driver;
-
-    fn parse_text(text: &str) -> crate::geom::MappedFile {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        mapper.finalize().unwrap()
-    }
+    use crate::test_support::parse_text;
 
     #[test]
     fn colours_layers_and_names_follow_the_presentation_chain() {

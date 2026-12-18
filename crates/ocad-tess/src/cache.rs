@@ -7,7 +7,6 @@
 //! be cleared or dropped and rebuilt from the bodies at any time. An optional
 //! two-generation byte budget bounds resident meshes for large assemblies.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ocad_brep::Body;
@@ -15,6 +14,7 @@ use ocad_brep::Body;
 use crate::cancel::CancelToken;
 use crate::face_cache::FaceCache;
 use crate::lod::TessellationPlan;
+use crate::two_gen::TwoGeneration;
 use crate::{BodyMesh, TessError, TessellationParams};
 
 /// Identifies one immutable prototype body across the tessellation cache.
@@ -105,15 +105,10 @@ fn mesh_bytes(mesh: &BodyMesh) -> usize {
 /// budget promotes the newest generation and discards the older one.
 #[derive(Debug, Clone, Default)]
 pub struct TessellationCache {
-    new: BTreeMap<CacheKey, CacheEntry>,
-    new_bytes: usize,
-    old: BTreeMap<CacheKey, CacheEntry>,
-    old_bytes: usize,
-    budget: Option<usize>,
+    entries: TwoGeneration<CacheKey, CacheEntry>,
     face_cache: FaceCache,
     hits: u64,
     misses: u64,
-    evictions: u64,
 }
 
 impl TessellationCache {
@@ -128,32 +123,30 @@ impl TessellationCache {
     /// can hold up to about twice the budget.
     pub fn with_budget(max_bytes: usize) -> Self {
         Self {
-            budget: Some(max_bytes),
+            entries: TwoGeneration::with_budget(Some(max_bytes)),
             ..Self::default()
         }
     }
 
     /// The configured per-generation byte budget, if any.
     pub fn budget(&self) -> Option<usize> {
-        self.budget
+        self.entries.budget()
     }
 
     /// Approximate bytes held by both resident body-mesh generations plus
     /// the per-face template cache.
     pub fn bytes(&self) -> usize {
-        self.new_bytes
-            .saturating_add(self.old_bytes)
-            .saturating_add(self.face_cache.bytes())
+        self.entries.bytes().saturating_add(self.face_cache.bytes())
     }
 
     /// Number of cached prototype/precision entries.
     pub fn len(&self) -> usize {
-        self.new.len() + self.old.len()
+        self.entries.len()
     }
 
     /// Whether the cache holds no entries.
     pub fn is_empty(&self) -> bool {
-        self.new.is_empty() && self.old.is_empty()
+        self.entries.is_empty()
     }
 
     /// Cumulative lookup counters.
@@ -161,45 +154,27 @@ impl TessellationCache {
         CacheStats {
             hits: self.hits,
             misses: self.misses,
-            evictions: self.evictions,
+            evictions: self.entries.evictions(),
         }
     }
 
     /// Whether an entry for this prototype and precision exists.
     pub fn contains(&self, prototype: PrototypeId, params: &TessellationParams) -> bool {
         let key = CacheKey::new(prototype, params);
-        self.new.contains_key(&key) || self.old.contains_key(&key)
+        self.entries.contains(&key)
     }
 
-    fn store(&mut self, key: CacheKey, entry: CacheEntry) {
-        if let Some(previous) = self.new.remove(&key) {
-            self.new_bytes = self.new_bytes.saturating_sub(previous.bytes);
-        }
-        if let Some(previous) = self.old.remove(&key) {
-            self.old_bytes = self.old_bytes.saturating_sub(previous.bytes);
-        }
-        if let Some(limit) = self.budget
-            && self.new_bytes.saturating_add(entry.bytes) > limit
-        {
-            let previous_new = std::mem::take(&mut self.new);
-            let discarded = std::mem::replace(&mut self.old, previous_new);
-            self.old_bytes = self.new_bytes;
-            self.new_bytes = 0;
-            self.evictions = self.evictions.saturating_add(discarded.len() as u64);
-        }
-        self.new_bytes = self.new_bytes.saturating_add(entry.bytes);
-        self.new.insert(key, entry);
+    fn store(&mut self, key: CacheKey, entry: CacheEntry) -> Option<Arc<BodyMesh>> {
+        let bytes = entry.bytes;
+        self.entries
+            .insert(key, entry, bytes, |entry| entry.bytes)
+            .map(|entry| entry.mesh)
     }
 
     fn lookup(&mut self, key: CacheKey) -> Option<Arc<BodyMesh>> {
-        if let Some(entry) = self.new.get(&key) {
-            return Some(Arc::clone(&entry.mesh));
-        }
-        let entry = self.old.remove(&key)?;
-        self.old_bytes = self.old_bytes.saturating_sub(entry.bytes);
-        let mesh = Arc::clone(&entry.mesh);
-        self.store(key, entry);
-        Some(mesh)
+        self.entries
+            .get(key, |entry| entry.bytes)
+            .map(|entry| Arc::clone(&entry.mesh))
     }
 
     /// Returns a cached mesh without tessellating; a hit counts toward
@@ -274,14 +249,8 @@ impl TessellationCache {
     ) -> Result<Option<Arc<BodyMesh>>, TessError> {
         crate::validate(params)?;
         let key = CacheKey::new(prototype, params);
-        let previous = self
-            .new
-            .get(&key)
-            .or_else(|| self.old.get(&key))
-            .map(|entry| Arc::clone(&entry.mesh));
         let bytes = mesh_bytes(&mesh);
-        self.store(key, CacheEntry { mesh, bytes });
-        Ok(previous)
+        Ok(self.store(key, CacheEntry { mesh, bytes }))
     }
 
     /// Drops one prototype/precision entry.
@@ -291,22 +260,16 @@ impl TessellationCache {
         params: &TessellationParams,
     ) -> Option<Arc<BodyMesh>> {
         let key = CacheKey::new(prototype, params);
-        if let Some(entry) = self.new.remove(&key) {
-            self.new_bytes = self.new_bytes.saturating_sub(entry.bytes);
-            return Some(entry.mesh);
-        }
-        let entry = self.old.remove(&key)?;
-        self.old_bytes = self.old_bytes.saturating_sub(entry.bytes);
-        Some(entry.mesh)
+        self.entries
+            .remove(&key, |entry| entry.bytes)
+            .map(|entry| entry.mesh)
     }
 
     /// Drops every entry of one prototype and returns how many were removed.
     pub fn remove_prototype(&mut self, prototype: PrototypeId) -> usize {
         let before = self.len();
-        self.new.retain(|key, _| key.prototype != prototype);
-        self.old.retain(|key, _| key.prototype != prototype);
-        self.new_bytes = self.new.values().map(|entry| entry.bytes).sum();
-        self.old_bytes = self.old.values().map(|entry| entry.bytes).sum();
+        self.entries
+            .retain(|key, _| key.prototype != prototype, |entry| entry.bytes);
         before - self.len()
     }
 
@@ -315,10 +278,7 @@ impl TessellationCache {
     /// body-mesh entries were removed.
     pub fn clear(&mut self) -> usize {
         let removed = self.len();
-        self.new.clear();
-        self.old.clear();
-        self.new_bytes = 0;
-        self.old_bytes = 0;
+        self.entries.clear();
         self.face_cache.clear();
         removed
     }

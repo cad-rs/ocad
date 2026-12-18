@@ -11,10 +11,11 @@
 
 use std::collections::BTreeMap;
 
-use nalgebra::{Matrix2, Matrix3, Point2, Vector2};
+use nalgebra::{Matrix2, Point2, Vector2};
 
+use crate::access::{first_string, has_group, top_level_references};
 use crate::geom::MappedFile;
-use crate::parser::{Entity, Param};
+use crate::parser::Entity;
 
 /// A resolved 2D rigid transform: `p' = translation + rotation * p`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,37 +92,11 @@ impl MappedFile {
     }
 }
 
-fn has_group(entity: &Entity, group: &str) -> bool {
-    entity.keyword.split('&').any(|item| item == group)
-}
-
-fn top_level_references(params: &[Param]) -> Vec<u64> {
-    params
-        .iter()
-        .filter_map(|param| match param {
-            Param::Reference(id) => Some(*id),
-            _ => None,
-        })
-        .collect()
-}
-
-fn entity_name(entity: &Entity) -> Option<String> {
-    entity.params.iter().find_map(|param| match param {
-        Param::Str(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
-        _ => None,
-    })
-}
-
 fn transform_between(file: &MappedFile, origin: u64, target: u64) -> Option<MappingTransform> {
     if let (Some(from), Some(to)) = (file.model.frame(origin), file.model.frame(target)) {
-        let from_basis = Matrix3::from_columns(&[from.x, from.y, from.z]);
-        let to_basis = Matrix3::from_columns(&[to.x, to.y, to.z]);
-        let rotation = to_basis * from_basis.transpose();
-        let translation = to.origin.coords - rotation * from.origin.coords;
-        return Some(MappingTransform::ThreeD(ocad_math::Rigid3::new(
-            rotation,
-            translation,
-        )));
+        return Some(MappingTransform::ThreeD(
+            crate::assembly::Rigid3::from_placements(from, to).to_math(),
+        ));
     }
     if let (Some(from), Some(to)) = (file.model.frame2d(origin), file.model.frame2d(target)) {
         let from_basis = Matrix2::from_columns(&[from.x, from.y]);
@@ -177,7 +152,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> Mappin
             .and_then(|(origin, target)| transform_between(file, origin, target));
         out.mapped_items.push(MappedItemRecord {
             entity_id: entity.id,
-            name: entity_name(entity),
+            name: first_string(&entity.params),
             mapping_source,
             mapping_target,
             mapped_representation,
@@ -200,16 +175,7 @@ pub(crate) fn extract_mappings(instances: &BTreeMap<u64, Entity>, file: &mut Map
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::geom::GeometryMapper;
-    use crate::parser::Driver;
-
-    fn parse_text(text: &str) -> MappedFile {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        mapper.finalize().unwrap()
-    }
+    use crate::test_support::parse_text;
 
     #[test]
     fn mapped_items_resolve_3d_and_2d_transforms() {

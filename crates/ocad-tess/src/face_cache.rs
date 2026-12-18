@@ -28,6 +28,7 @@ use ocad_topo::{FaceId, Sense};
 
 use crate::TessellationParams;
 use crate::face::{EdgeSamples, FaceNode, FaceTemplate};
+use crate::two_gen::TwoGeneration;
 
 const DEFAULT_BUDGET: usize = 32 << 20;
 
@@ -47,11 +48,7 @@ struct Entry {
 /// Two-generation byte-bounded cache of face mesh templates (T-04).
 #[derive(Debug, Clone)]
 pub(crate) struct FaceCache {
-    new: BTreeMap<FaceKey, Entry>,
-    new_bytes: usize,
-    old: BTreeMap<FaceKey, Entry>,
-    old_bytes: usize,
-    budget: usize,
+    entries: TwoGeneration<FaceKey, Entry>,
     hits: u64,
     reused: u64,
 }
@@ -59,11 +56,7 @@ pub(crate) struct FaceCache {
 impl Default for FaceCache {
     fn default() -> Self {
         Self {
-            new: BTreeMap::new(),
-            new_bytes: 0,
-            old: BTreeMap::new(),
-            old_bytes: 0,
-            budget: DEFAULT_BUDGET,
+            entries: TwoGeneration::with_budget(Some(DEFAULT_BUDGET)),
             hits: 0,
             reused: 0,
         }
@@ -72,14 +65,11 @@ impl Default for FaceCache {
 
 impl FaceCache {
     pub(crate) fn bytes(&self) -> usize {
-        self.new_bytes.saturating_add(self.old_bytes)
+        self.entries.bytes()
     }
 
     pub(crate) fn clear(&mut self) {
-        self.new.clear();
-        self.old.clear();
-        self.new_bytes = 0;
-        self.old_bytes = 0;
+        self.entries.clear();
     }
 
     #[cfg(test)]
@@ -97,34 +87,21 @@ impl FaceCache {
     }
 
     pub(crate) fn insert(&mut self, key: FaceKey, template: FaceTemplate) {
-        self.insert_arc(key, Arc::new(template));
-    }
-
-    fn insert_arc(&mut self, key: FaceKey, template: Arc<FaceTemplate>) {
+        let template = Arc::new(template);
         let bytes = template_bytes(&template);
-        if self.new_bytes.saturating_add(bytes) > self.budget {
-            self.old = std::mem::take(&mut self.new);
-            self.old_bytes = self.new_bytes;
-            self.new = BTreeMap::new();
-            self.new_bytes = 0;
-        }
-        if let Some(previous) = self.new.insert(key, Entry { template, bytes }) {
-            self.new_bytes = self.new_bytes.saturating_sub(previous.bytes);
-        }
-        self.new_bytes = self.new_bytes.saturating_add(bytes);
+        self.entries
+            .insert(key, Entry { template, bytes }, bytes, |entry| entry.bytes);
     }
 
     pub(crate) fn get(&mut self, key: FaceKey) -> Option<Arc<FaceTemplate>> {
-        if let Some(entry) = self.new.get(&key) {
+        let template = self
+            .entries
+            .get(key, |entry| entry.bytes)
+            .map(|entry| Arc::clone(&entry.template));
+        if template.is_some() {
             self.hits += 1;
-            return Some(Arc::clone(&entry.template));
         }
-        let entry = self.old.remove(&key)?;
-        self.old_bytes = self.old_bytes.saturating_sub(entry.bytes);
-        let template = Arc::clone(&entry.template);
-        self.insert_arc(key, Arc::clone(&template));
-        self.hits += 1;
-        Some(template)
+        template
     }
 }
 

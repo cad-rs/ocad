@@ -11,12 +11,13 @@
 
 use nalgebra::Vector3;
 use ocad_brep::{Body, Curve3, Pcurve};
-use ocad_math::deterministic;
-use ocad_topo::{EdgeId, FaceId};
+use ocad_topo::EdgeId;
 
 use crate::TessError;
 use crate::cancel::CancelToken;
-use crate::mapping::SurfaceEval;
+use crate::mapping::{SurfaceEval, pcurve_uv, unwrap_periodic};
+use crate::predicates::angle_between;
+use crate::sampling::edge_face_uses;
 use crate::{TessellationParams, validate};
 
 const MAX_ROUNDS: usize = 24;
@@ -38,26 +39,15 @@ impl<'a> EdgeSide<'a> {
     /// periodic seam.
     fn uv_at(&self, curve: &Curve3, t: f64, hint: Option<(f64, f64)>) -> Option<(f64, f64)> {
         if let Some(pcurve) = self.pcurve {
-            let lo = pcurve.range.0.min(pcurve.range.1);
-            let hi = pcurve.range.0.max(pcurve.range.1);
-            let tt = if hi > lo { t.clamp(lo, hi) } else { t };
-            let q = pcurve.curve.point(tt);
-            (q.x.is_finite() && q.y.is_finite()).then_some((q.x, q.y))
+            let (u, v) = pcurve_uv(pcurve, t);
+            (u.is_finite() && v.is_finite()).then_some((u, v))
         } else {
             let point = curve.point(t).ok()?;
             let (mut u, mut v) = self.eval.project(point, hint).ok()?;
             if let Some((hu, hv)) = hint {
                 let periods = self.eval.periods();
-                if let Some(period) = periods.0
-                    && period > 0.0
-                {
-                    u += ((hu - u) / period).round() * period;
-                }
-                if let Some(period) = periods.1
-                    && period > 0.0
-                {
-                    v += ((hv - v) / period).round() * period;
-                }
+                u = unwrap_periodic(u, hu, periods.0);
+                v = unwrap_periodic(v, hv, periods.1);
             }
             Some((u, v))
         }
@@ -94,25 +84,20 @@ impl<'a> EdgeSampler<'a> {
     pub fn new(body: &'a Body, params: &TessellationParams) -> Result<Self, TessError> {
         validate(params)?;
         let edge_count = body.topo().len_edges();
-        let face_count = body.topo().len_faces();
+        let uses = edge_face_uses(body);
         let mut sides: Vec<Vec<EdgeSide<'a>>> = (0..edge_count).map(|_| Vec::new()).collect();
-        for fi in 0..face_count {
-            let face = FaceId(fi as u32);
-            let geometry = body.face(face).map_err(|_| TessError::Missing)?;
-            let Some(loops) = body.topo().face_loops(face) else {
+        for (edge_index, edge_uses) in uses.iter().enumerate() {
+            let edge = EdgeId(edge_index as u32);
+            let Some(list) = sides.get_mut(edge_index) else {
                 continue;
             };
-            for loop_data in loops {
-                for use_ in &loop_data.uses {
-                    let Some(list) = sides.get_mut(use_.edge.0 as usize) else {
-                        continue;
-                    };
-                    let pcurve = body.face_pcurve_for_use(face, use_.edge, use_.sense);
-                    list.push(EdgeSide {
-                        eval: SurfaceEval::new(&geometry.surface),
-                        pcurve,
-                    });
-                }
+            for &(face, sense) in edge_uses {
+                let geometry = body.face(face).map_err(|_| TessError::Missing)?;
+                let pcurve = body.face_pcurve_for_use(face, edge, sense);
+                list.push(EdgeSide {
+                    eval: SurfaceEval::new(&geometry.surface),
+                    pcurve,
+                });
             }
         }
         Ok(Self {
@@ -191,11 +176,6 @@ fn drop_bunched_samples(curve: &Curve3, ts: Vec<f64>, gap: f64) -> Vec<f64> {
     }
     kept.push(last);
     kept
-}
-
-fn angle_between(a: Vector3<f64>, b: Vector3<f64>) -> f64 {
-    let dot = a.dot(&b).clamp(-1.0, 1.0);
-    deterministic::acos(dot)
 }
 
 fn fit_edge_to_faces(

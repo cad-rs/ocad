@@ -52,6 +52,7 @@ pub struct Lexer {
 }
 
 impl Lexer {
+    /// An empty lexer.
     pub fn new() -> Self {
         Self::default()
     }
@@ -343,12 +344,7 @@ impl Lexer {
     /// input the rewind precedes the error so offsets stay diagnostic.
     fn lex_string(&mut self) -> Result<Option<Token>, StepError> {
         let entry = self.pos;
-        let error_at = |lexer: &Lexer, kind: StringError| {
-            let at = lexer.base + entry as u64;
-            match kind {
-                StringError::Unterminated => StepError::UnterminatedString(at),
-            }
-        };
+        let error_at = |lexer: &Lexer| StepError::UnterminatedString(lexer.base + entry as u64);
         self.pos += 1; // opening quote
         let mut out: Vec<u8> = Vec::new();
         loop {
@@ -358,7 +354,7 @@ impl Lexer {
             }
             if self.pos >= self.buf.len() {
                 self.pos = entry;
-                return Err(error_at(self, StringError::Unterminated));
+                return Err(error_at(self));
             }
             let b = self.buf[self.pos];
             match b {
@@ -403,7 +399,7 @@ impl Lexer {
                     }
                     if self.pos >= self.buf.len() {
                         self.pos = entry;
-                        return Err(error_at(self, StringError::Unterminated));
+                        return Err(error_at(self));
                     }
                     let letter = self.buf[self.pos];
                     // \ \ (doubled backslash): one literal backslash.
@@ -479,7 +475,7 @@ impl Lexer {
                         }
                         if self.pos + 1 >= self.buf.len() {
                             self.pos = entry;
-                            return Err(error_at(self, StringError::Unterminated));
+                            return Err(error_at(self));
                         }
                         match self.buf[self.pos + 1] {
                             // \X\hh: two hex digits (one byte, U+00FF range).
@@ -499,15 +495,9 @@ impl Lexer {
                                 self.pos += 4;
                                 continue;
                             }
-                            // \X2\...\X0\: a UTF-16BE hex segment. A stray
-                            // \X0\ without an open segment is consumed
-                            // silently (the reference decode does the same).
-                            // \X4\ is not supported and falls through as
-                            // literal data (zero files in the corpus; pending
-                            // question).
-                            // A stray \X0\ without an open segment is
-                            // consumed silently (the reference decode does
-                            // the same); \X2\/\X4\ open a hex segment.
+                            // \X2\...\X0\ and \X4\...\X0\ open a UTF-16 or
+                            // UTF-32 hex segment. A stray \X0\ without an
+                            // open segment is consumed silently.
                             b'0' => {
                                 self.pos += 3;
                                 continue;
@@ -528,7 +518,7 @@ impl Lexer {
                                 }
                                 if self.pos + 3 >= self.buf.len() {
                                     self.pos = entry;
-                                    return Err(error_at(self, StringError::Unterminated));
+                                    return Err(error_at(self));
                                 }
                                 // Skip past the directive itself: the
                                 // segment scan starts at the hex content.
@@ -630,10 +620,6 @@ impl Lexer {
         }
         Ok(true)
     }
-}
-
-enum StringError {
-    Unterminated,
 }
 
 fn hex_digit(b: u8) -> Option<u8> {

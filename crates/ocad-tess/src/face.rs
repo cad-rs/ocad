@@ -20,9 +20,9 @@ use crate::TessError;
 use crate::TessellationParams;
 use crate::cancel::CancelToken;
 use crate::cdt::{BOX, Cdt, Located, NONE};
-use crate::mapping::SurfaceEval;
+use crate::mapping::{SurfaceEval, pcurve_uv, unwrap_periodic};
 use crate::predicates::distance3;
-use crate::predicates::{Vec2, circumcenter, orient};
+use crate::predicates::{Vec2, circumcenter, orient, point_segment_distance, segments_cross};
 
 /// Sample parameters and global vertex ids of one edge polyline.
 #[derive(Debug, Clone, Default)]
@@ -139,9 +139,7 @@ struct CdtBuilder {
     nodes: Vec<FaceNode>,
     local_of_cdt: Vec<Option<u32>>,
     scale: Vec2,
-    min_uv: Vec2,
     inside: Vec<bool>,
-    normals: Vec<Option<nalgebra::Vector3<f64>>>,
     /// How far the surface strays from each interior side's midpoint,
     /// keyed by the side's CDT endpoints, lower first: side deviation is
     /// symmetric in its endpoints and does not change as the CDT evolves.
@@ -149,15 +147,13 @@ struct CdtBuilder {
 }
 
 impl CdtBuilder {
-    fn new(lo: Vec2, hi: Vec2, scale: Vec2, min_uv: Vec2) -> Self {
+    fn new(lo: Vec2, hi: Vec2, scale: Vec2) -> Self {
         Self {
             cdt: Cdt::new(lo, hi),
             nodes: Vec::new(),
             local_of_cdt: vec![None; 4],
             scale,
-            min_uv,
             inside: Vec::new(),
-            normals: Vec::new(),
             side_strays: std::collections::HashMap::new(),
         }
     }
@@ -168,33 +164,23 @@ impl CdtBuilder {
         cdt_v: u32,
     ) -> Option<nalgebra::Vector3<f64>> {
         let local = self.local_of_cdt.get(cdt_v as usize).and_then(|x| *x)? as usize;
-        if let Some(n) = self.normals.get(local).and_then(|x| *x) {
-            return Some(n);
+        let node = self.nodes.get(local)?;
+        if let Some(normal) = node.normal {
+            return Some(normal);
         }
-        let uv = self.nodes.get(local)?.uv;
-        let n = eval.normal(uv.x, uv.y).ok();
-        if self.normals.len() <= local {
-            self.normals.resize(local + 1, None);
-        }
-        self.normals[local] = n;
+        let normal = eval.normal(node.uv.x, node.uv.y).ok();
         if let Some(node) = self.nodes.get_mut(local) {
-            node.normal = n;
+            node.normal = normal;
         }
-        n
+        normal
     }
 
     fn to_scaled(&self, uv: Vec2) -> Vec2 {
-        Vec2::new(
-            (uv.x - self.min_uv.x) * self.scale.x,
-            (uv.y - self.min_uv.y) * self.scale.y,
-        )
+        Vec2::new(uv.x * self.scale.x, uv.y * self.scale.y)
     }
 
     fn to_uv(&self, p: Vec2) -> Vec2 {
-        Vec2::new(
-            p.x / self.scale.x + self.min_uv.x,
-            p.y / self.scale.y + self.min_uv.y,
-        )
+        Vec2::new(p.x / self.scale.x, p.y / self.scale.y)
     }
 
     fn insert_boundary(&mut self, nodes: &[FaceNode]) -> Result<Vec<u32>, TessError> {
@@ -206,7 +192,6 @@ impl CdtBuilder {
                     self.local_of_cdt.resize(self.cdt.p.len(), None);
                     let local = self.nodes.len() as u32;
                     self.nodes.push(node.clone());
-                    self.normals.push(node.normal);
                     if let Some(slot) = self.local_of_cdt.get_mut(v as usize) {
                         *slot = Some(local);
                     }
@@ -319,7 +304,6 @@ impl CdtBuilder {
             source: None,
             normal: None,
         });
-        self.normals.push(None);
         self.local_of_cdt.resize(self.cdt.p.len(), None);
         if let Some(slot) = self.local_of_cdt.get_mut(v as usize) {
             *slot = Some(local);
@@ -459,10 +443,9 @@ impl CdtBuilder {
             };
             // Degenerate triangles carry no deflection to refine: a collapsed
             // pole fan or a numerically zero-area sliver would only feed the
-            // angular test rounding-noise normals and split forever. The
-            // reference's face mesher likewise skips triangles with a tiny
-            // three-dimensional link or zero parameter-plane area, and scores
-            // normals only where one exists.
+            // angular test rounding-noise normals and split forever. Skip
+            // triangles with a tiny three-dimensional link or zero
+            // parameter-plane area, and score normals only where one exists.
             if (p0 - p1).norm_squared() <= 1e-12
                 || (p1 - p2).norm_squared() <= 1e-12
                 || (p2 - p0).norm_squared() <= 1e-12
@@ -708,13 +691,6 @@ pub(crate) fn uv_close(a: Vec2, b: Vec2) -> bool {
     (a - b).norm() <= 1e-7 * (1.0 + a.norm().max(b.norm()))
 }
 
-fn unwrap_axis(raw: f64, previous: f64, period: Option<f64>) -> f64 {
-    match period {
-        Some(p) if p > 1e-14 => raw + ((previous - raw) / p).round() * p,
-        _ => raw,
-    }
-}
-
 /// Cached parameter-plane projections of boundary samples. Keyed by face,
 /// edge and the sample parameter's exact bits, holding the raw (pre-unwrapped)
 /// projection: a sample keeps the projection it first got, so uncross rounds
@@ -746,15 +722,20 @@ impl UvCache {
 /// returns the poles of degenerated edge uses with their global vertices.
 /// Emits one face-debugging line when `OCAD_FACE_DEBUG` is set (walk and
 /// triangulation diagnostics for the corpus boundary cases; quiet otherwise).
+fn debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("OCAD_FACE_DEBUG").is_some())
+}
+
 fn face_debug(face: FaceId, what: &str) {
-    if std::env::var("OCAD_FACE_DEBUG").is_ok() {
+    if debug_enabled() {
         eprintln!("FACE{} {what}", face.0);
     }
 }
 
 /// Emits a context-free face-debugging line when `OCAD_FACE_DEBUG` is set.
 fn debug_line(what: &str) {
-    if std::env::var("OCAD_FACE_DEBUG").is_ok() {
+    if debug_enabled() {
         eprintln!("DBG {what}");
     }
 }
@@ -830,14 +811,7 @@ pub(crate) fn walk_face_loops(
                 let idx = if forward { step } else { n - 1 - step };
                 let gid = samples.gids[idx];
                 let pos = *points.get(gid as usize).ok_or(TessError::Missing)?;
-                let pcurve_uv = pcurve.map(|pc| {
-                    let t = samples.parameters[idx];
-                    let lo = pc.range.0.min(pc.range.1);
-                    let hi = pc.range.0.max(pc.range.1);
-                    let tt = if hi > lo { t.clamp(lo, hi) } else { t };
-                    let q = pc.curve.point(tt);
-                    (q.x, q.y)
-                });
+                let pcurve_uv = pcurve.map(|pc| pcurve_uv(pc, samples.parameters[idx]));
                 let mut uv_raw = match pcurve_uv {
                     Some((u, v)) if u.is_finite() && v.is_finite() => (u, v),
                     _ => {
@@ -853,13 +827,13 @@ pub(crate) fn walk_face_loops(
                     }
                 };
                 if let Some(prev) = prev_uv {
-                    uv_raw.0 = unwrap_axis(uv_raw.0, prev.x, u_period);
-                    uv_raw.1 = unwrap_axis(uv_raw.1, prev.y, v_period);
+                    uv_raw.0 = unwrap_periodic(uv_raw.0, prev.x, u_period);
+                    uv_raw.1 = unwrap_periodic(uv_raw.1, prev.y, v_period);
                 }
                 // At a cone apex the angle is undefined (atan2 at zero
-                // radius). The reference's pole parameter decides it from the
-                // edge's own geometry: the angle of a point a hair beside the
-                // pole along the tangent toward the run's neighboring sample.
+                // radius). Decide it from the edge geometry: the angle of a
+                // point a hair beside the pole along the tangent toward the
+                // run's neighboring sample.
                 // A pole the run departs from (its first sample) takes the
                 // whole-period image that keeps the loop's angular cluster
                 // tight; a pole the run arrives at (its last sample) continues
@@ -907,7 +881,7 @@ pub(crate) fn walk_face_loops(
                                 uv_raw.0 = best;
                             } else {
                                 uv_raw.0 = match prev_uv {
-                                    Some(prev) => unwrap_axis(beside_u, prev.x, u_period),
+                                    Some(prev) => unwrap_periodic(beside_u, prev.x, u_period),
                                     None => beside_u,
                                 };
                             }
@@ -934,8 +908,8 @@ pub(crate) fn walk_face_loops(
                         // order of magnitude wider): keeping both endpoint
                         // samples leaves a sliver segment that the
                         // uncrossing reads as a self-crossing and splits a
-                        // phantom fragment off the chain. The reference's
-                        // wire repair merges the junction into one point.
+                        // phantom fragment off the chain, so merge the
+                        // junction into one point.
                         merged_into_last = true;
                         face_debug(
                             face,
@@ -1190,9 +1164,8 @@ pub(crate) fn build_face_domain(
                 return Err(TessError::Triangulation);
             }
             // A loop whose endpoints sit on different period images is a
-            // pole-touching sector (the reference's one-sheet rule: only a
-            // whole-period drift makes a winding loop); the triangulation
-            // closes the polygon across the corner.
+            // pole-touching sector: only a whole-period drift makes a winding
+            // loop; the triangulation closes the polygon across the corner.
         }
         if nodes.len() < 3 {
             return Err(TessError::Triangulation);
@@ -1287,8 +1260,7 @@ pub(crate) fn build_face_domain(
             winding.len() == 1 && winding[0].nodes.iter().any(|n| eval.at_angular_pole(n.pos));
         if winding.len() <= 2 && poles.is_empty() && (chain_touches_pole || !boundaries.is_empty())
         {
-            // A band with holes (the reference's one-sheet rule, part
-            // three): one winding loop spans a whole period, so its bbox is
+            // A band with holes: one winding loop spans a whole period, so its bbox is
             // the band rectangle; two winding loops are the seam-split
             // circuit pair assembled as one band. Each regular hole joins
             // them on the same sheet by whole-period shifts.
@@ -1346,7 +1318,6 @@ pub(crate) fn build_face_domain(
             } else {
                 build_band_boundary(&winding, &eval, geometry.sense, pool, params)?
             };
-            u_period.ok_or(TessError::UnsupportedSurface)?;
             boundaries.push(band);
         } else if boundaries.is_empty() {
             let boundary = if winding.len() == 1 {
@@ -1622,8 +1593,7 @@ fn build_boundary_cdt(
     let scale = metric_scale(eval, boundaries, span_u, span_v);
     let scaled_lo = Vec2::new(lo.x * scale.x, lo.y * scale.y);
     let scaled_hi = Vec2::new(hi.x * scale.x, hi.y * scale.y);
-    let mut builder = CdtBuilder::new(scaled_lo, scaled_hi, scale, Vec2::zeros());
-    builder.min_uv = Vec2::zeros();
+    let mut builder = CdtBuilder::new(scaled_lo, scaled_hi, scale);
     let mut constraints: Vec<(u32, u32)> = Vec::new();
     for boundary in boundaries {
         let cdt_ids = builder.insert_boundary(boundary).inspect_err(|_| {
@@ -1800,14 +1770,6 @@ fn unfold_folded(triangles: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
         .zip(folded)
         .filter_map(|(g, f)| (!f).then_some(g))
         .collect()
-}
-
-pub(crate) fn segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
-    let o1 = orient(a, b, c);
-    let o2 = orient(a, b, d);
-    let o3 = orient(c, d, a);
-    let o4 = orient(c, d, b);
-    (o1 > 0.0 && o2 < 0.0 || o1 < 0.0 && o2 > 0.0) && (o3 > 0.0 && o4 < 0.0 || o3 < 0.0 && o4 > 0.0)
 }
 
 fn find_first_crossing(nodes: &[FaceNode]) -> Option<(usize, usize, Vec2)> {
@@ -2000,8 +1962,8 @@ pub(crate) fn uncross_loop(
                     let mid = (node.uv + next.uv) * 0.5;
                     let raw = eval.project(pos, Some((mid.x, mid.y)))?;
                     let uv = Vector2::new(
-                        unwrap_axis(raw.0, mid.x, u_period),
-                        unwrap_axis(raw.1, mid.y, v_period),
+                        unwrap_periodic(raw.0, mid.x, u_period),
+                        unwrap_periodic(raw.1, mid.y, v_period),
                     );
                     if out.len() >= max_nodes {
                         break;
@@ -2207,16 +2169,6 @@ fn sample_rect_boundary(
         }
     }
     Ok(nodes)
-}
-
-pub(crate) fn point_segment_distance(p: Point3<f64>, a: Point3<f64>, b: Point3<f64>) -> f64 {
-    let ab = b - a;
-    let len2 = ab.norm_squared();
-    if len2 <= 1e-30 {
-        return (p - a).norm();
-    }
-    let s = ((p - a).dot(&ab) / len2).clamp(0.0, 1.0);
-    (p - (a + ab * s)).norm()
 }
 
 fn polygon_signed_area(nodes: &[FaceNode]) -> f64 {
@@ -2483,7 +2435,7 @@ fn build_band_boundary(
     } else if v_up_raw <= v_low {
         return Err(TessError::Triangulation);
     }
-    // The reference's seamed band: the two whole-period rings merge into one
+    // The seamed band: the two whole-period rings merge into one
     // continuous ring on a seam meridian — lower full turn, seam up, upper
     // full turn, seam down, winding sum zero. Both rings lift in walk order
     // (each u step rounds to its whole-period image, so a ring that steps
@@ -2574,8 +2526,7 @@ fn lift_chain(path: &[FaceNode], pu: f64) -> Vec<FaceNode> {
 
 /// Lays every smaller loop in the largest loop's parameter-plane sheet:
 /// whole-period shifts on both periodic axes move the loop's midpoint
-/// inside the outer polygon, choosing the smallest such shift. This is the
-/// reference's one-sheet rule for holes seeded in other period images.
+/// inside the outer polygon, choosing the smallest such shift.
 fn harmonize_loops(loops: &mut [Vec<FaceNode>], u_period: Option<f64>, v_period: Option<f64>) {
     if loops.len() < 2 || (u_period.is_none() && v_period.is_none()) {
         return;
@@ -2635,8 +2586,8 @@ fn harmonize_loops(loops: &mut [Vec<FaceNode>], u_period: Option<f64>, v_period:
 
 /// Shifts a loop by whole periods so it sits wholly inside the window
 /// `[u_lo, u_hi]`: the smallest placement whose left end clears the window's
-/// left edge (the reference ceils the span after the seam and refuses a hole
-/// that crosses it). A loop that fits no placement — it wraps the seam
+/// left edge; the span is rounded up after the seam and a hole that crosses
+/// it is refused. A loop that fits no placement — it wraps the seam
 /// physically — falls back to the center-aligned shift; a seam clear of
 /// holes is a recorded follow-up.
 fn shift_loop_into_window(loop_nodes: &mut [FaceNode], u_lo: f64, u_hi: f64, period: f64) {
@@ -2663,8 +2614,8 @@ fn shift_loop_into_window(loop_nodes: &mut [FaceNode], u_lo: f64, u_hi: f64, per
 /// Rotates a lifted ring (one whole period, rising) to start on the seam
 /// meridian `u_s`, so the merged band's seam corners sit on both rings. A
 /// sample already on the meridian anchors the ring; otherwise a new vertex
-/// is cut where the ring crosses the meridian — the reference's split-edge
-/// fallback. Either way the anchor ends up at exactly `u_s`, one whole
+/// is cut where the ring crosses the meridian. Either way the anchor ends up
+/// at exactly `u_s`, one whole
 /// period image of its true position.
 ///
 /// Returns an open chain starting at the anchor and ending at the sample
@@ -2740,8 +2691,7 @@ fn anchor_ring_at_seam(
     // its shifted start sample are the same physical vertex (up to the walk's
     // endpoint drift). The rotated circuit crosses that joint whenever the
     // anchor is not the chain's own start, and the pair's leftover drift
-    // becomes a sliver constraint, so keep the closure point once — the
-    // reference's re-root rule.
+    // becomes a sliver constraint, so keep the closure point once.
     let mut kept: Vec<FaceNode> = Vec::with_capacity(out.len());
     for node in out.drain(..) {
         if let Some(last) = kept.last() {

@@ -7,7 +7,8 @@
 //! evaluation is sufficient. The expansion form follows the classic
 //! adaptive-precision formulation (Shewchuk 1997).
 
-use nalgebra::Vector2;
+use nalgebra::{Point3, Vector2, Vector3};
+use ocad_math::deterministic;
 
 /// A 2D point in the triangulation plane.
 pub(crate) type Vec2 = Vector2<f64>;
@@ -60,6 +61,46 @@ fn grow(expansion: &mut Vec<f64>, value: f64) {
         out.push(q);
     }
     *expansion = out;
+}
+
+/// Distance from `p` to the segment `a..b`.
+pub(crate) fn point_segment_distance(p: Point3<f64>, a: Point3<f64>, b: Point3<f64>) -> f64 {
+    let ab = b - a;
+    let len2 = ab.norm_squared();
+    if len2 <= 1e-30 {
+        return (p - a).norm();
+    }
+    let s = ((p - a).dot(&ab) / len2).clamp(0.0, 1.0);
+    (p - (a + ab * s)).norm()
+}
+
+/// Whether the open segments `a..b` and `c..d` properly cross.
+pub(crate) fn segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let o1 = orient(a, b, c);
+    let o2 = orient(a, b, d);
+    let o3 = orient(c, d, a);
+    let o4 = orient(c, d, b);
+    (o1 > 0.0 && o2 < 0.0 || o1 < 0.0 && o2 > 0.0) && (o3 > 0.0 && o4 < 0.0 || o3 < 0.0 && o4 > 0.0)
+}
+
+/// Angle between two 3D vectors; a degenerate vector turns by `PI`.
+pub(crate) fn angle_between(a: Vector3<f64>, b: Vector3<f64>) -> f64 {
+    let an = a.norm();
+    let bn = b.norm();
+    if an <= 1e-14 || bn <= 1e-14 {
+        return std::f64::consts::PI;
+    }
+    deterministic::acos((a.dot(&b) / (an * bn)).clamp(-1.0, 1.0))
+}
+
+/// Chord step for a circle of `radius` within `tolerance` sag.
+pub(crate) fn chord_step_angle(radius: f64, tolerance: f64) -> f64 {
+    if radius > tolerance {
+        let x = (1.0 - tolerance / radius).clamp(-1.0, 1.0);
+        2.0 * deterministic::acos(x)
+    } else {
+        std::f64::consts::PI
+    }
 }
 
 /// Whether `d` lies clearly inside the circle through the

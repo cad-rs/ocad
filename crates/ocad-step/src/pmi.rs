@@ -17,9 +17,13 @@ use std::collections::BTreeMap;
 
 use nalgebra::{Point3, Vector3};
 
+use crate::access::{
+    boolean_at, collect_enumerations, collect_references, first_string, has_group,
+    number_of as number, reference_of as reference, references_of, simple_keyword, string_at,
+};
 use crate::geom::{MappedFile, MappedPoint};
 use crate::parser::{Entity, Param};
-use crate::units::{Facet, group_params, unit_factor};
+use crate::units::{Facet, group_params, si_prefix, unit_factor};
 
 /// A resolved PMI plane frame: origin, normal and reference direction.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -448,10 +452,6 @@ impl MappedFile {
     }
 }
 
-fn has_group(entity: &Entity, name: &str) -> bool {
-    entity.keyword.split('&').any(|group| group == name)
-}
-
 fn group_arity(group: &str) -> Option<usize> {
     Some(match group {
         "geometric_tolerance" => 4,
@@ -499,86 +499,7 @@ fn group_arity(group: &str) -> Option<usize> {
 }
 
 fn group_slice<'a>(entity: &'a Entity, wanted: &str) -> Option<&'a [Param]> {
-    if !entity.keyword.contains('&') {
-        return (entity.keyword == wanted).then_some(entity.params.as_slice());
-    }
-    let mut offset = 0usize;
-    for group in entity.keyword.split('&') {
-        let arity = group_arity(group)?;
-        let end = offset.checked_add(arity)?;
-        let slice = entity.params.get(offset..end)?;
-        if group == wanted {
-            return Some(slice);
-        }
-        offset = end;
-    }
-    None
-}
-
-fn number(param: &Param) -> Option<f64> {
-    match param {
-        Param::Real(value) => Some(*value),
-        Param::Int(value) => Some(*value as f64),
-        Param::Typed(_, inner) => number(inner),
-        _ => None,
-    }
-}
-
-fn reference(param: &Param) -> Option<u64> {
-    match param {
-        Param::Reference(id) => Some(*id),
-        _ => None,
-    }
-}
-
-fn collect_references(param: &Param, out: &mut Vec<u64>) {
-    match param {
-        Param::Reference(id) => out.push(*id),
-        Param::List(items) => {
-            for item in items {
-                collect_references(item, out);
-            }
-        }
-        Param::Typed(_, inner) => collect_references(inner, out),
-        _ => {}
-    }
-}
-
-fn references_of(param: &Param) -> Vec<u64> {
-    let mut out = Vec::new();
-    collect_references(param, &mut out);
-    out
-}
-
-fn collect_enumerations(param: &Param, out: &mut Vec<String>) {
-    match param {
-        Param::Enumeration(token) => out.push(token.to_ascii_uppercase()),
-        Param::List(items) => {
-            for item in items {
-                collect_enumerations(item, out);
-            }
-        }
-        Param::Typed(_, inner) => collect_enumerations(inner, out),
-        _ => {}
-    }
-}
-
-fn first_string(params: &[Param]) -> Option<String> {
-    for param in params {
-        if let Param::Str(value) = param
-            && !value.is_empty()
-        {
-            return Some(value.clone());
-        }
-    }
-    None
-}
-
-fn string_at(params: &[Param], index: usize) -> Option<String> {
-    match params.get(index) {
-        Some(Param::Str(value)) if !value.is_empty() => Some(value.clone()),
-        _ => None,
-    }
+    crate::access::group_params_with(&entity.keyword, &entity.params, wanted, group_arity)
 }
 
 fn length_factor(entities: &BTreeMap<u64, Entity>, unit: u64) -> f64 {
@@ -604,22 +525,7 @@ fn angle_factor(entities: &BTreeMap<u64, Entity>, unit: u64) -> f64 {
         return 1.0;
     };
     let prefix = match slice.first() {
-        Some(Param::Enumeration(prefix)) => match prefix.as_str() {
-            "exa" => 1e18,
-            "peta" => 1e15,
-            "tera" => 1e12,
-            "giga" => 1e9,
-            "mega" => 1e6,
-            "kilo" => 1e3,
-            "hecto" => 1e2,
-            "deca" => 10.0,
-            "deci" => 1e-1,
-            "centi" => 1e-2,
-            "milli" => 1e-3,
-            "micro" => 1e-6,
-            "nano" => 1e-9,
-            _ => 1.0,
-        },
+        Some(Param::Enumeration(prefix)) => si_prefix(prefix).unwrap_or(1.0),
         _ => 1.0,
     };
     let name = match slice.get(1) {
@@ -1058,13 +964,11 @@ fn face_vertex_centroid(file: &MappedFile, face_id: u64) -> Option<Point3<f64>> 
 }
 
 fn attachment_anchor(
-    entities: &BTreeMap<u64, Entity>,
     file: &MappedFile,
     gisu_by_aspect: &BTreeMap<u64, Vec<u64>>,
     aspect: u64,
 ) -> Option<PmiAttachment> {
     let identified = *gisu_by_aspect.get(&aspect)?.first()?;
-    let _ = entities;
     let edge_vertices = edge_endpoints(file, identified);
     let face_centroid = face_vertex_centroid(file, identified);
     Some(PmiAttachment {
@@ -1073,10 +977,6 @@ fn attachment_anchor(
         edge_vertices,
         face_centroid,
     })
-}
-
-fn simple_keyword(entity: &Entity, keyword: &str) -> bool {
-    entity.keyword == keyword
 }
 
 fn representation_items(entity: &Entity) -> Vec<u64> {
@@ -1120,14 +1020,6 @@ struct DimensionTolerance {
     lower_deg: Option<f64>,
     upper_deg: Option<f64>,
     limits_and_fits: Option<u64>,
-}
-
-fn boolean_at(params: &[Param], index: usize) -> Option<bool> {
-    match params.get(index) {
-        Some(Param::Enumeration(token)) if token == "t" => Some(true),
-        Some(Param::Enumeration(token)) if token == "f" => Some(false),
-        _ => None,
-    }
 }
 
 fn angular_selection_at(params: &[Param], index: usize) -> Option<AngularSelection> {
@@ -1466,7 +1358,7 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
         }
         let attachments = aspects
             .iter()
-            .filter_map(|aspect| attachment_anchor(instances, file, &gisu_by_aspect, *aspect))
+            .filter_map(|aspect| attachment_anchor(file, &gisu_by_aspect, *aspect))
             .collect();
         let tolerance = plus_minus.get(&id).copied().unwrap_or_default();
         out.dimensions.push(PmiDimension {
@@ -1511,7 +1403,7 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
         let max_value_mm = measure_param_mm(instances, file.units.length_to_mm, parsed.max_value);
         let (zone_shape, zone_definition) = resolve_zone_chain(instances, &zone_by_target, id);
         let datum_references = resolve_datum_references(instances, &parsed.datum_system_refs);
-        let attachments = attachment_anchor(instances, file, &gisu_by_aspect, parsed.aspect)
+        let attachments = attachment_anchor(file, &gisu_by_aspect, parsed.aspect)
             .into_iter()
             .collect();
         out.geometric_tolerances.push(PmiGeometricTolerance {
@@ -1558,15 +1450,13 @@ fn build_pmi(instances: &BTreeMap<u64, Entity>, file: &MappedFile) -> PmiModel {
                     axis: parameters.axis,
                 });
                 if let Some(aspect) = target_feature_aspect.get(&feature) {
-                    if let Some(anchor) =
-                        attachment_anchor(instances, file, &gisu_by_aspect, *aspect)
-                    {
+                    if let Some(anchor) = attachment_anchor(file, &gisu_by_aspect, *aspect) {
                         attachments.push(anchor);
                     }
                 }
                 continue;
             }
-            if let Some(anchor) = attachment_anchor(instances, file, &gisu_by_aspect, feature) {
+            if let Some(anchor) = attachment_anchor(file, &gisu_by_aspect, feature) {
                 attachments.push(anchor);
             }
         }
@@ -1719,16 +1609,7 @@ pub(crate) fn extract_pmi(instances: &BTreeMap<u64, Entity>, file: &mut MappedFi
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::geom::GeometryMapper;
-    use crate::parser::Driver;
-
-    fn parse_text(text: &str) -> MappedFile {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        mapper.finalize().unwrap()
-    }
+    use crate::test_support::parse_text;
 
     #[test]
     fn dimension_plus_minus_scales_metre_units() {

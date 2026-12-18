@@ -10,6 +10,7 @@
 //!
 //! See docs/requirements.md for the responsibilities of this crate.
 
+mod access;
 pub mod annotation;
 pub mod assembly;
 pub mod assembly_tree;
@@ -26,6 +27,8 @@ pub mod metadata;
 pub mod parser;
 pub mod pmi;
 pub mod stats;
+#[cfg(test)]
+mod test_support;
 pub mod units;
 pub mod write;
 

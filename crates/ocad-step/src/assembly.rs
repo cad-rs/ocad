@@ -1,17 +1,12 @@
 //! Assembly structure reading (L-04 foundation, L-06 data): products,
 //! occurrence hierarchy, and per-instance rigid transforms.
 //!
-//! Reference behavior (read-only, nothing copied, 5.7): the reference STEP
-//! reader treats each `NEXT_ASSEMBLY_USAGE_OCCURRENCE`
-//! (linked through a `PRODUCT_DEFINITION_SHAPE` to a
-//! `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`) as one component placement;
-//! the `ITEM_DEFINED_TRANSFORMATION(item1, item2)` becomes the rigid
-//! transform that maps the child's coordinate frame (`item1`) into the
-//! parent's (`item2`), i.e. `origin2 + R2 * R1^T * (p - origin1)`, and
-//! transforms compose along the tree. The self-developed reference
-//! `rcad-step` reads only the NAUO parent/child links and bakes transforms
-//! into coordinates when writing, so the transform semantics above follow
-//! the reference reader and the as1 corpus instead.
+//! Each `NEXT_ASSEMBLY_USAGE_OCCURRENCE` (linked through a
+//! `PRODUCT_DEFINITION_SHAPE` to a `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`)
+//! is one component placement. `ITEM_DEFINED_TRANSFORMATION(item1, item2)`
+//! maps the child's coordinate frame (`item1`) into the parent's (`item2`),
+//! `origin2 + R2 * R1^T * (p - origin1)`, and transforms compose along the
+//! tree.
 //!
 //! Structure is recorded flat (same policy as the topology records in
 //! [`crate::geom`]): products, occurrences, and per-occurrence placements;
@@ -98,6 +93,7 @@ pub struct Rigid3 {
 }
 
 impl Rigid3 {
+    /// The identity transform.
     pub fn identity() -> Self {
         Self {
             rotation: Matrix3::identity(),
@@ -116,6 +112,15 @@ impl Rigid3 {
         Self {
             rotation,
             translation,
+        }
+    }
+
+    /// The transform from the identity frame into `frame` (axes as columns
+    /// and the frame origin as translation).
+    pub fn from_frame(frame: &AxisFrame) -> Self {
+        Self {
+            rotation: Matrix3::from_columns(&[frame.x, frame.y, frame.z]),
+            translation: frame.origin.coords,
         }
     }
 
@@ -147,8 +152,8 @@ impl Rigid3 {
         min: &Point3<f64>,
         max: &Point3<f64>,
     ) -> (Point3<f64>, Point3<f64>) {
-        let mut new_min = Point3::from(self.translation);
-        let mut new_max = new_min;
+        let mut new_min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut new_max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for cx in [min.x, max.x] {
             for cy in [min.y, max.y] {
                 for cz in [min.z, max.z] {
@@ -958,39 +963,7 @@ mod tests {
     use super::*;
     use crate::geom::GeometryMapper;
     use crate::parser::{EntitySink, Param};
-
-    fn r(v: f64) -> Param {
-        Param::Real(v)
-    }
-
-    fn pt(id: u64, x: f64, y: f64, z: f64) -> Entity {
-        Entity {
-            id,
-            keyword: "cartesian_point".into(),
-            params: vec![Param::Str("".into()), Param::List(vec![r(x), r(y), r(z)])],
-        }
-    }
-
-    fn dir(id: u64, x: f64, y: f64, z: f64) -> Entity {
-        Entity {
-            id,
-            keyword: "direction".into(),
-            params: vec![Param::Str("".into()), Param::List(vec![r(x), r(y), r(z)])],
-        }
-    }
-
-    fn placement(id: u64, loc: u64, axis: u64, ref_dir: u64) -> Entity {
-        Entity {
-            id,
-            keyword: "axis2_placement_3d".into(),
-            params: vec![
-                Param::Str("".into()),
-                Param::Reference(loc),
-                Param::Reference(axis),
-                Param::Reference(ref_dir),
-            ],
-        }
-    }
+    use crate::test_support::{dir, placement, pt};
 
     fn parse(entities: &[Entity]) -> MappedFile {
         let mut mapper = GeometryMapper::new();
@@ -1003,8 +976,8 @@ mod tests {
     /// The as1-style placement convention: item2's axis points the child's
     /// z axis along parent +x, so a child point (0,0,d) lands at
     /// origin2 + d on the parent x axis. This pins the
-    /// `SetTransformation(Ax3Targ, Ax3Orig)` contract (direction, transpose,
-    /// sign) that every instance placement depends on.
+    /// placement-transform contract (direction, transpose, sign) that every
+    /// instance placement depends on.
     #[test]
     fn rigid_maps_child_z_to_world_x() {
         let item1 = AxisFrame {
@@ -1946,5 +1919,21 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(tree.children.len(), 1);
         assert_eq!(tree.children[0].child.name, "shared");
         assert_eq!(tree.children[0].child.parts.len(), 1);
+    }
+    #[test]
+    fn transformed_bounds_exclude_the_local_origin() {
+        let identity = Rigid3::identity();
+        let (lo, hi) =
+            identity.transform_bounds(&Point3::new(1.0, 2.0, 3.0), &Point3::new(2.0, 4.0, 5.0));
+        assert!((lo - Point3::new(1.0, 2.0, 3.0)).norm() < 1e-12);
+        assert!((hi - Point3::new(2.0, 4.0, 5.0)).norm() < 1e-12);
+        let moved = Rigid3 {
+            rotation: identity.rotation,
+            translation: Vector3::new(10.0, -1.0, 2.0),
+        };
+        let (lo, hi) =
+            moved.transform_bounds(&Point3::new(1.0, 2.0, 3.0), &Point3::new(2.0, 4.0, 5.0));
+        assert!((lo - Point3::new(11.0, 1.0, 5.0)).norm() < 1e-12);
+        assert!((hi - Point3::new(12.0, 3.0, 7.0)).norm() < 1e-12);
     }
 }

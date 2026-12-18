@@ -9,7 +9,7 @@
 
 use nalgebra::{Point3, Vector3};
 
-use ocad_brep::{Curve3, Surface};
+use ocad_brep::{Curve3, Pcurve, Surface};
 use ocad_geom::BSplineSurface;
 use ocad_math::deterministic;
 
@@ -17,6 +17,16 @@ use crate::TessError;
 
 /// Position and the two first partial derivatives of a point on a spline.
 type SplineJet = (Point3<f64>, Vector3<f64>, Vector3<f64>);
+
+/// The parameter-plane image of `pcurve` at edge parameter `t`, clamped to
+/// the pcurve's range.
+pub(crate) fn pcurve_uv(pcurve: &Pcurve, t: f64) -> (f64, f64) {
+    let lo = pcurve.range.0.min(pcurve.range.1);
+    let hi = pcurve.range.0.max(pcurve.range.1);
+    let tt = if hi > lo { t.clamp(lo, hi) } else { t };
+    let q = pcurve.curve.point(tt);
+    (q.x, q.y)
+}
 
 /// A surface together with its periodic/closed axis facts, optionally
 /// viewed transposed: every entry point swaps the two parameters, so a face
@@ -33,6 +43,17 @@ pub(crate) struct SurfaceEval<'a> {
     /// derivative below a small fraction of it belongs to a collapsed
     /// parameter direction (a pole edge or apex), not to a tangent.
     spline_scale: Option<(f64, f64)>,
+}
+
+/// Unit normal from two surface partial derivatives.
+fn unit_cross(du: Vector3<f64>, dv: Vector3<f64>) -> Result<Vector3<f64>, TessError> {
+    let n = du.cross(&dv);
+    let len = n.norm();
+    if len <= 1e-14 {
+        Err(TessError::Evaluation)
+    } else {
+        Ok(n / len)
+    }
 }
 
 impl<'a> SurfaceEval<'a> {
@@ -80,9 +101,14 @@ impl<'a> SurfaceEval<'a> {
         eval
     }
 
-    /// Natural `(u, v)` bounds.
+    /// Carrier `(u, v)` bounds in natural parameter order.
+    fn natural_bounds(&self) -> (f64, f64, f64, f64) {
+        self.surface.uv_bounds()
+    }
+
+    /// Bounds in the view's parameter order.
     pub(crate) fn bounds(&self) -> (f64, f64, f64, f64) {
-        let (u0, u1, v0, v1) = self.surface.uv_bounds();
+        let (u0, u1, v0, v1) = self.natural_bounds();
         if self.transposed {
             (v0, v1, u0, u1)
         } else {
@@ -90,9 +116,9 @@ impl<'a> SurfaceEval<'a> {
         }
     }
 
-    /// Periodic span on each axis, when the axis wraps.
+    /// Periodic span in the view's parameter order.
     pub(crate) fn periods(&self) -> (Option<f64>, Option<f64>) {
-        let (u_period, v_period) = self.periods_inner();
+        let (u_period, v_period) = self.periods_natural();
         if self.transposed {
             (v_period, u_period)
         } else {
@@ -100,7 +126,7 @@ impl<'a> SurfaceEval<'a> {
         }
     }
 
-    fn periods_inner(&self) -> (Option<f64>, Option<f64>) {
+    fn periods_natural(&self) -> (Option<f64>, Option<f64>) {
         match self.surface {
             Surface::Plane(_) => (None, None),
             Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) => {
@@ -128,7 +154,7 @@ impl<'a> SurfaceEval<'a> {
                 let period = match &s.basis {
                     Curve3::Circle(_) | Curve3::Ellipse(_) => {
                         let (a, b) = s.basis.domain();
-                        Some(b - a)
+                        Some((b - a).abs())
                     }
                     _ => None,
                 };
@@ -187,21 +213,9 @@ impl<'a> SurfaceEval<'a> {
         }
     }
 
-    /// Canonical parameter pair (wrapped/clamped into the carrier domain).
-    pub(crate) fn canonical_uv(&self, u: f64, v: f64) -> (f64, f64) {
-        if self.transposed {
-            // The carrier's u-domain wraps the caller's v: wrap both, then
-            // swap back into the transposed order.
-            let (uu, vv) = self.canonical_uv_inner(v, u);
-            (vv, uu)
-        } else {
-            self.canonical_uv_inner(u, v)
-        }
-    }
-
-    fn canonical_uv_inner(&self, u: f64, v: f64) -> (f64, f64) {
-        let (u0, u1, v0, v1) = self.bounds();
-        let (u_period, v_period) = self.periods();
+    fn canonical_natural_uv(&self, u: f64, v: f64) -> (f64, f64) {
+        let (u0, u1, v0, v1) = self.natural_bounds();
+        let (u_period, v_period) = self.periods_natural();
         let uu = if u0.is_finite() && u1.is_finite() {
             Self::wrap_axis(u, u_period.is_some(), u0, u1)
         } else {
@@ -215,16 +229,16 @@ impl<'a> SurfaceEval<'a> {
         (uu, vv)
     }
 
-    /// Position at `(u, v)`; closed spline axes accept parameters outside
-    /// their base domain by wrapping.
+    /// Position at `(u, v)` in the view's parameter order; closed spline
+    /// axes accept parameters outside their base domain by wrapping.
     pub(crate) fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, TessError> {
         if self.transposed {
-            return self.point_inner(v, u);
+            return self.point_natural(v, u);
         }
-        self.point_inner(u, v)
+        self.point_natural(u, v)
     }
 
-    fn point_inner(&self, u: f64, v: f64) -> Result<Point3<f64>, TessError> {
+    fn point_natural(&self, u: f64, v: f64) -> Result<Point3<f64>, TessError> {
         match self.surface {
             Surface::Plane(s) => Ok(s.point(u, v)),
             Surface::Cylinder(s) => Ok(s.point(u, v)),
@@ -232,7 +246,7 @@ impl<'a> SurfaceEval<'a> {
             Surface::Sphere(s) => Ok(s.point(u, v)),
             Surface::Torus(s) => Ok(s.point(u, v)),
             Surface::Spline(s) => {
-                let (u, v) = self.canonical_uv(u, v);
+                let (u, v) = self.canonical_natural_uv(u, v);
                 s.point(u, v).map_err(|_| TessError::Evaluation)
             }
             Surface::Revolution(s) => s.point(u, v).map_err(|_| TessError::Evaluation),
@@ -243,13 +257,13 @@ impl<'a> SurfaceEval<'a> {
         }
     }
 
-    fn spline_derivatives(
+    fn spline_derivatives_natural(
         &self,
         s: &BSplineSurface,
         u: f64,
         v: f64,
     ) -> Result<SplineJet, TessError> {
-        let (u, v) = self.canonical_uv(u, v);
+        let (u, v) = self.canonical_natural_uv(u, v);
         let p = s.point(u, v).map_err(|_| TessError::Evaluation)?;
         let du = s.u_derivative(u, v).map_err(|_| TessError::Evaluation)?;
         let dv = s.v_derivative(u, v).map_err(|_| TessError::Evaluation)?;
@@ -260,12 +274,12 @@ impl<'a> SurfaceEval<'a> {
     /// the swapped normal to keep the surface's own orientation.
     pub(crate) fn normal(&self, u: f64, v: f64) -> Result<Vector3<f64>, TessError> {
         if self.transposed {
-            return Ok(-self.normal_inner(v, u)?);
+            return Ok(-self.normal_natural(v, u)?);
         }
-        self.normal_inner(u, v)
+        self.normal_natural(u, v)
     }
 
-    fn normal_inner(&self, u: f64, v: f64) -> Result<Vector3<f64>, TessError> {
+    fn normal_natural(&self, u: f64, v: f64) -> Result<Vector3<f64>, TessError> {
         match self.surface {
             Surface::Plane(s) => Ok(s.normal()),
             Surface::Cylinder(s) => Ok(s.normal(u)),
@@ -276,18 +290,12 @@ impl<'a> SurfaceEval<'a> {
                 let slope = s.semi_angle().tan();
                 let du = tangent * (v * slope);
                 let dv = s.axis() + radial * slope;
-                let n = du.cross(&dv);
-                let len = n.norm();
-                if len <= 1e-14 {
-                    Err(TessError::Evaluation)
-                } else {
-                    Ok(n / len)
-                }
+                unit_cross(du, dv)
             }
             Surface::Sphere(s) => Ok(s.normal(u, v)),
             Surface::Torus(s) => Ok(s.normal(u, v)),
             Surface::Spline(s) => {
-                let (u, v) = self.canonical_uv(u, v);
+                let (u, v) = self.canonical_natural_uv(u, v);
                 let du = s.u_derivative(u, v).map_err(|_| TessError::Evaluation)?;
                 let dv = s.v_derivative(u, v).map_err(|_| TessError::Evaluation)?;
                 if let Some((su, sv)) = self.spline_scale {
@@ -295,34 +303,16 @@ impl<'a> SurfaceEval<'a> {
                         return Err(TessError::Evaluation);
                     }
                 }
-                let n = du.cross(&dv);
-                let len = n.norm();
-                if len <= 1e-14 {
-                    Err(TessError::Evaluation)
-                } else {
-                    Ok(n / len)
-                }
+                unit_cross(du, dv)
             }
             Surface::Revolution(s) => {
                 let du = s.u_derivative(u, v).map_err(|_| TessError::Evaluation)?;
                 let dv = s.v_derivative(u, v).map_err(|_| TessError::Evaluation)?;
-                let n = du.cross(&dv);
-                let len = n.norm();
-                if len <= 1e-14 {
-                    Err(TessError::Evaluation)
-                } else {
-                    Ok(n / len)
-                }
+                unit_cross(du, dv)
             }
             Surface::Extrusion(s) => {
                 let du = s.u_derivative(u).map_err(|_| TessError::Evaluation)?;
-                let n = du.cross(&s.v_derivative());
-                let len = n.norm();
-                if len <= 1e-14 {
-                    Err(TessError::Evaluation)
-                } else {
-                    Ok(n / len)
-                }
+                unit_cross(du, s.v_derivative())
             }
             // An offset surface's normal is its basis's, flipped for a
             // negative distance.
@@ -342,13 +332,13 @@ impl<'a> SurfaceEval<'a> {
         hint: Option<(f64, f64)>,
     ) -> Result<(f64, f64), TessError> {
         if self.transposed {
-            let (u, v) = self.project_inner(p, hint.map(|(u, v)| (v, u)))?;
+            let (u, v) = self.project_natural(p, hint.map(|(u, v)| (v, u)))?;
             return Ok((v, u));
         }
-        self.project_inner(p, hint)
+        self.project_natural(p, hint)
     }
 
-    fn project_inner(
+    fn project_natural(
         &self,
         p: Point3<f64>,
         hint: Option<(f64, f64)>,
@@ -393,7 +383,7 @@ impl<'a> SurfaceEval<'a> {
                     v.rem_euclid(std::f64::consts::TAU),
                 ))
             }
-            Surface::Spline(s) => self.project_spline(s, p, hint),
+            Surface::Spline(s) => self.project_spline_natural(s, p, hint),
             Surface::Revolution(s) => {
                 let origin = s.origin;
                 let axis = s.dir;
@@ -443,11 +433,8 @@ impl<'a> SurfaceEval<'a> {
                             None => f64::INFINITY,
                         }
                     };
-                    if matches!(&s.basis, Curve3::Circle(_) | Curve3::Ellipse(_)) {
-                        minimize_1d_periodic(v0, v1, hint.map(|h| h.1), cost)?
-                    } else {
-                        minimize_1d(v0, v1, hint.map(|h| h.1), cost)?
-                    }
+                    let periodic = matches!(&s.basis, Curve3::Circle(_) | Curve3::Ellipse(_));
+                    minimize_1d(v0, v1, hint.map(|h| h.1), periodic, cost)?
                 };
                 let c = s.basis.point(v).map_err(|_| TessError::Evaluation)? - origin;
                 let c_perp = c - c.dot(&axis) * axis;
@@ -491,11 +478,7 @@ impl<'a> SurfaceEval<'a> {
                     }
                 };
                 let period = matches!(&s.basis, Curve3::Circle(_) | Curve3::Ellipse(_));
-                let u = if period {
-                    minimize_1d_periodic(u0, u1, hint.map(|h| h.0), cost)?
-                } else {
-                    minimize_1d_domain(u0, u1, hint.map(|h| h.0), cost)?
-                };
+                let u = minimize_1d(u0, u1, hint.map(|h| h.0), period, cost)?;
                 let c = s.basis.point(u).map_err(|_| TessError::Evaluation)?;
                 let v = (p - c).dot(&dir);
                 Ok((u, v))
@@ -516,14 +499,14 @@ impl<'a> SurfaceEval<'a> {
         }
     }
 
-    fn project_spline(
+    fn project_spline_natural(
         &self,
         s: &BSplineSurface,
         p: Point3<f64>,
         hint: Option<(f64, f64)>,
     ) -> Result<(f64, f64), TessError> {
         let ((u0, u1), (v0, v1)) = s.domain();
-        let (u_period, v_period) = self.periods();
+        let (u_period, v_period) = self.periods_natural();
         let open_clamp = |x: f64, lo: f64, hi: f64, period: Option<f64>| {
             if period.is_some() { x } else { x.clamp(lo, hi) }
         };
@@ -562,22 +545,25 @@ impl<'a> SurfaceEval<'a> {
         // Slightly nudge a clamped seed inward so one-sided derivatives are
         // available at the domain ends.
         let nudge = |x: f64, lo: f64, hi: f64, period: Option<f64>| {
-            if period.is_some() {
-                x
-            } else {
-                let eps = 1e-9 * (hi - lo).max(1.0);
-                x.clamp(lo + eps, hi - eps)
+            if period.is_some() || hi <= lo {
+                return x;
             }
+            let span = hi - lo;
+            if span <= 2.0 * 1e-9 * span.max(1.0) {
+                return 0.5 * (lo + hi);
+            }
+            let eps = 1e-9 * span.max(1.0);
+            x.clamp(lo + eps, hi - eps)
         };
         let mut u = nudge(best_seed.0, u0, u1, u_period);
         let mut v = nudge(best_seed.1, v0, v1, v_period);
-        let mut f = self.distance_sq(s, u, v, p);
+        let mut f = self.distance_sq_natural(s, u, v, p);
         for _ in 0..40 {
-            let (_, du, dv) = match self.spline_derivatives(s, u, v) {
+            let (_, du, dv) = match self.spline_derivatives_natural(s, u, v) {
                 Ok(x) => x,
                 Err(_) => break,
             };
-            let q = match self.point(u, v) {
+            let q = match self.point_natural(u, v) {
                 Ok(x) => x,
                 Err(_) => break,
             };
@@ -606,7 +592,7 @@ impl<'a> SurfaceEval<'a> {
             for _ in 0..16 {
                 let nu = open_clamp(u + alpha * step_u, u0, u1, u_period);
                 let nv = open_clamp(v + alpha * step_v, v0, v1, v_period);
-                let nf = self.distance_sq(s, nu, nv, p);
+                let nf = self.distance_sq_natural(s, nu, nv, p);
                 if nf < f {
                     u = nu;
                     v = nv;
@@ -625,12 +611,12 @@ impl<'a> SurfaceEval<'a> {
                 break;
             }
         }
-        let (u, v) = self.canonical_uv(u, v);
+        let (u, v) = self.canonical_natural_uv(u, v);
         Ok((u, v))
     }
 
-    fn distance_sq(&self, s: &BSplineSurface, u: f64, v: f64, p: Point3<f64>) -> f64 {
-        let (u, v) = self.canonical_uv(u, v);
+    fn distance_sq_natural(&self, s: &BSplineSurface, u: f64, v: f64, p: Point3<f64>) -> f64 {
+        let (u, v) = self.canonical_natural_uv(u, v);
         match s.point(u, v) {
             Ok(q) => (q - p).norm_squared(),
             Err(_) => f64::INFINITY,
@@ -674,22 +660,14 @@ fn rows_equal(s: &BSplineSurface) -> bool {
     max_diff <= 1e-9 * max_mag.max(1.0)
 }
 
+/// Deterministic one-dimensional minimizer: a coarse sweep (or a local
+/// window around the hint) followed by golden-section refinement. A periodic
+/// carrier keeps the hint's window unwrapped across the seam.
 fn minimize_1d(
     lo: f64,
     hi: f64,
     hint: Option<f64>,
-    cost: impl Fn(f64) -> f64,
-) -> Result<f64, TessError> {
-    minimize_1d_domain(lo, hi, hint, cost)
-}
-
-/// Deterministic one-dimensional minimizer for a periodic carrier: the
-/// hint's local window may run past the base domain because the cost is
-/// periodic, keeping the branch continuous across the seam.
-fn minimize_1d_periodic(
-    lo: f64,
-    hi: f64,
-    hint: Option<f64>,
+    periodic: bool,
     cost: impl Fn(f64) -> f64,
 ) -> Result<f64, TessError> {
     if !lo.is_finite() || !hi.is_finite() || hi < lo {
@@ -699,49 +677,44 @@ fn minimize_1d_periodic(
     if span.abs() <= 1e-15 {
         return Ok(lo);
     }
-    let hint = hint.filter(|h| h.is_finite());
-    let (center, width) = match hint {
-        Some(h) => (h, span / 8.0),
-        None => (lo, span),
-    };
-    let (a, b) = if hint.is_some() {
-        (center - width, center + width)
+    let (scan_a, scan_b) = if let Some(h) = hint.filter(|h| h.is_finite()) {
+        let width = span / 8.0;
+        if periodic {
+            (h - width, h + width)
+        } else {
+            let h = h.clamp(lo, hi);
+            ((h - width).max(lo), (h + width).min(hi))
+        }
     } else {
         (lo, hi)
     };
     let samples = 48usize;
-    let mut best_t = a;
-    let mut best_c = f64::INFINITY;
     let mut values = Vec::with_capacity(samples + 1);
-    values.push(a);
+    values.push(scan_a);
+    let mut best_t = scan_a;
+    let mut best_c = f64::INFINITY;
+    let mut best_index = 0usize;
     for i in 1..=samples {
-        let t = a + (b - a) * i as f64 / samples as f64;
+        let t = scan_a + (scan_b - scan_a) * i as f64 / samples as f64;
         values.push(t);
         let c = cost(t);
         if c < best_c {
             best_c = c;
             best_t = t;
-        }
-    }
-    let phi = (5.0_f64.sqrt() - 1.0) / 2.0;
-    // Find the best sampled index by re-evaluating the window (cheap).
-    let mut best_index = 0usize;
-    for (i, &t) in values.iter().enumerate() {
-        if (t - best_t).abs() <= 1e-15 {
             best_index = i;
-            break;
         }
     }
     let mut left = if best_index == 0 {
-        a
+        scan_a
     } else {
         values[best_index - 1]
     };
     let mut right = if best_index == samples {
-        b
+        scan_b
     } else {
         values[best_index + 1]
     };
+    let phi = (5.0_f64.sqrt() - 1.0) / 2.0;
     let mut c = right - phi * (right - left);
     let mut d = left + phi * (right - left);
     let mut fc = cost(c);
@@ -769,84 +742,17 @@ fn minimize_1d_periodic(
     if ct <= best_c { Ok(t) } else { Ok(best_t) }
 }
 
-/// Deterministic one-dimensional minimizer over a bounded interval: a coarse
-/// sweep (or a local window around the hint) followed by golden-section
-/// refinement.
-fn minimize_1d_domain(
-    lo: f64,
-    hi: f64,
-    hint: Option<f64>,
-    cost: impl Fn(f64) -> f64,
-) -> Result<f64, TessError> {
-    if !lo.is_finite() || !hi.is_finite() || hi < lo {
-        return Err(TessError::UnsupportedSurface);
+/// Wraps `value` to the period image nearest `reference`.
+pub(crate) fn unwrap_periodic(value: f64, reference: f64, period: Option<f64>) -> f64 {
+    match period {
+        Some(p) if p > 1e-14 => value + ((reference - value) / p).round() * p,
+        _ => value,
     }
-    if (hi - lo).abs() <= 1e-15 {
-        return Ok(lo);
-    }
-    let samples = 48usize;
-    let (mut a, mut b) = if let Some(h) = hint.filter(|h| h.is_finite()) {
-        let h = h.clamp(lo, hi);
-        let width = (hi - lo) / 8.0;
-        ((h - width).max(lo), (h + width).min(hi))
-    } else {
-        (lo, hi)
-    };
-    let scan_a = a;
-    let scan_b = b;
-    let mut best_t = a;
-    let mut best_c = f64::INFINITY;
-    let mut best_index = 0usize;
-    let mut values = Vec::with_capacity(samples + 1);
-    values.push(a);
-    for i in 1..=samples {
-        let t = scan_a + (scan_b - scan_a) * i as f64 / samples as f64;
-        values.push(t);
-        let c = cost(t);
-        if c < best_c {
-            best_c = c;
-            best_t = t;
-            best_index = i;
-        }
-    }
-    let left = if best_index == 0 {
-        scan_a
-    } else {
-        values[best_index - 1]
-    };
-    let right = if best_index == samples {
-        scan_b
-    } else {
-        values[best_index + 1]
-    };
-    a = left;
-    b = right;
-    let phi = (5.0_f64.sqrt() - 1.0) / 2.0;
-    let mut c = b - phi * (b - a);
-    let mut d = a + phi * (b - a);
-    let mut fc = cost(c);
-    let mut fd = cost(d);
-    for _ in 0..60 {
-        if (b - a).abs() <= 1e-14 * (hi - lo).max(1.0) {
-            break;
-        }
-        if fc < fd {
-            b = d;
-            d = c;
-            fd = fc;
-            c = b - phi * (b - a);
-            fc = cost(c);
-        } else {
-            a = c;
-            c = d;
-            fc = fd;
-            d = a + phi * (b - a);
-            fd = cost(d);
-        }
-    }
-    let t = (a + b) * 0.5;
-    let ct = cost(t);
-    if ct <= best_c { Ok(t) } else { Ok(best_t) }
+}
+
+/// Signed whole-period shift closest to `delta`.
+pub(crate) fn period_shift(delta: f64, period: f64) -> f64 {
+    period * (delta / period).round()
 }
 
 #[cfg(test)]
@@ -958,6 +864,39 @@ mod tests {
             .project(p, Some((0.25, 0.75)))
             .unwrap();
         assert!((u - 0.3).abs() < 1e-9 && (v - 0.7).abs() < 1e-9);
+
+        let transposed = SurfaceEval::new_transposed(&spline);
+        let p_t = transposed.point(0.7, 0.3).unwrap();
+        assert!((p_t - p).norm() < 1e-12);
+        let (u, v) = transposed.project(p_t, Some((0.75, 0.25))).unwrap();
+        assert!((u - 0.7).abs() < 1e-9 && (v - 0.3).abs() < 1e-9);
+        let n = SurfaceEval::new(&spline).normal(0.3, 0.7).unwrap();
+        let n_t = transposed.normal(0.7, 0.3).unwrap();
+        assert!((n_t + n).norm() < 1e-12);
+    }
+
+    #[test]
+    fn spline_projection_handles_a_tiny_domain_without_panicking() {
+        let eps = 1e-10;
+        let spline = Surface::Spline(
+            BSplineSurface::try_new(
+                1,
+                1,
+                vec![0.0, 0.0, eps, eps],
+                vec![0.0, 0.0, eps, eps],
+                vec![
+                    nalgebra::Vector4::new(0.0, 0.0, 0.0, 1.0),
+                    nalgebra::Vector4::new(1.0, 0.0, 0.0, 1.0),
+                    nalgebra::Vector4::new(0.0, 1.0, 0.0, 1.0),
+                    nalgebra::Vector4::new(1.0, 1.0, 0.0, 1.0),
+                ],
+            )
+            .unwrap(),
+        );
+        let eval = SurfaceEval::new(&spline);
+        let p = eval.point(0.5 * eps, 0.5 * eps).unwrap();
+        let (u, v) = eval.project(p, None).unwrap();
+        assert!(u.is_finite() && v.is_finite());
     }
 
     #[test]

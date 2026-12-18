@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use nalgebra::{Matrix3, Vector3};
 use ocad_math::Rigid3;
 
+use crate::access::{
+    boolean_at, collect_references, number_at, number_of, reference_at, references_at,
+    simple_keyword, string_at,
+};
 use crate::geom::{AxisFrame, MappedDirection, MappedFile};
 use crate::parser::{Entity, Param};
 use crate::units::FileUnits;
@@ -640,13 +644,7 @@ impl MappedFile {
 }
 
 fn rigid_from_frame(frame: &AxisFrame) -> Rigid3 {
-    Rigid3::new(
-        Matrix3::new(
-            frame.x.x, frame.y.x, frame.z.x, frame.x.y, frame.y.y, frame.z.y, frame.x.z, frame.y.z,
-            frame.z.z,
-        ),
-        frame.origin.coords,
-    )
+    crate::assembly::Rigid3::from_frame(frame).to_math()
 }
 
 /// Returns `first` applied after `second`.
@@ -1072,67 +1070,6 @@ impl KinematicsModel {
     }
 }
 
-fn simple_keyword(entity: &Entity, keyword: &str) -> bool {
-    entity.keyword == keyword
-}
-
-fn string_at(params: &[Param], index: usize) -> Option<String> {
-    match params.get(index) {
-        Some(Param::Str(value)) if !value.trim().is_empty() => Some(value.clone()),
-        _ => None,
-    }
-}
-
-fn number_of(param: &Param) -> Option<f64> {
-    match param {
-        Param::Real(value) => Some(*value),
-        Param::Int(value) => Some(*value as f64),
-        Param::Typed(_, inner) => number_of(inner),
-        _ => None,
-    }
-}
-
-fn number_at(params: &[Param], index: usize) -> Option<f64> {
-    number_of(params.get(index)?)
-}
-
-fn reference_at(params: &[Param], index: usize) -> Option<u64> {
-    match params.get(index) {
-        Some(Param::Reference(id)) => Some(*id),
-        _ => None,
-    }
-}
-
-fn boolean_at(params: &[Param], index: usize) -> Option<bool> {
-    match params.get(index) {
-        Some(Param::Enumeration(token)) if token == "t" => Some(true),
-        Some(Param::Enumeration(token)) if token == "f" => Some(false),
-        _ => None,
-    }
-}
-
-fn collect_references(param: &Param, out: &mut Vec<u64>) {
-    match param {
-        Param::Reference(id) => out.push(*id),
-        Param::List(items) => {
-            for item in items {
-                collect_references(item, out);
-            }
-        }
-        Param::Typed(_, inner) => collect_references(inner, out),
-        _ => {}
-    }
-}
-
-fn references_at(params: &[Param], index: usize) -> Vec<u64> {
-    let Some(param) = params.get(index) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    collect_references(param, &mut out);
-    out
-}
-
 fn collect_tail(
     params: &[Param],
     start: usize,
@@ -1173,53 +1110,44 @@ fn is_link_representation(entity: &Entity) -> bool {
         || simple_keyword(entity, "linear_flexible_link_representation")
 }
 
+pub(crate) fn pair_uses_low_order_flags(kind: &str) -> bool {
+    matches!(
+        kind,
+        "low_order_kinematic_pair"
+            | "revolute_pair"
+            | "prismatic_pair"
+            | "cylindrical_pair"
+            | "spherical_pair"
+            | "planar_pair"
+            | "universal_pair"
+            | "fully_constrained_pair"
+            | "unconstrained_pair"
+            | "homokinetic_pair"
+            | "spherical_pair_with_pin"
+            | "revolute_pair_with_range"
+            | "prismatic_pair_with_range"
+            | "cylindrical_pair_with_range"
+            | "planar_pair_with_range"
+            | "universal_pair_with_range"
+            | "spherical_pair_with_range"
+            | "spherical_pair_with_pin_and_range"
+            | "low_order_kinematic_pair_with_range"
+    )
+}
+
 fn is_pair_keyword(keyword: &str) -> bool {
     if keyword == "kinematic_pair" || keyword.contains("pair_value") {
         return false;
     }
-    keyword == "low_order_kinematic_pair"
-        || keyword == "revolute_pair"
-        || keyword == "prismatic_pair"
-        || keyword == "cylindrical_pair"
-        || keyword == "spherical_pair"
-        || keyword == "planar_pair"
-        || keyword == "universal_pair"
-        || keyword == "fully_constrained_pair"
-        || keyword == "unconstrained_pair"
-        || keyword == "homokinetic_pair"
-        || keyword == "actuated_kinematic_pair"
-        || keyword == "spherical_pair_with_pin"
-        || keyword == "revolute_pair_with_range"
-        || keyword == "prismatic_pair_with_range"
-        || keyword == "cylindrical_pair_with_range"
-        || keyword == "planar_pair_with_range"
-        || keyword == "universal_pair_with_range"
-        || keyword == "spherical_pair_with_range"
-        || keyword == "spherical_pair_with_pin_and_range"
-        || keyword == "low_order_kinematic_pair_with_range"
-        || keyword == "screw_pair"
-        || keyword == "screw_pair_with_range"
-        || keyword == "gear_pair"
-        || keyword == "gear_pair_with_range"
-        || keyword == "rack_and_pinion_pair"
-        || keyword == "rack_and_pinion_pair_with_range"
-        || keyword == "linear_flexible_and_pinion_pair"
-        || keyword == "linear_flexible_and_planar_curve_pair"
-        || keyword == "planar_curve_pair"
-        || keyword == "planar_curve_pair_range"
-        || keyword == "point_on_planar_curve_pair"
-        || keyword == "point_on_planar_curve_pair_with_range"
-        || keyword == "point_on_surface_pair"
-        || keyword == "point_on_surface_pair_with_range"
-        || keyword == "surface_pair_with_range"
-        || keyword == "rolling_curve_pair"
-        || keyword == "surface_pair"
-        || keyword == "rolling_surface_pair"
-        || keyword == "rolling_surface_pair_with_range"
-        || keyword == "sliding_curve_pair"
-        || keyword == "sliding_surface_pair"
-        || keyword == "sliding_surface_pair_with_range"
-        || keyword == "actuated_kin_pair_and_order_kin_pair"
+    pair_tail_layout(keyword).is_some()
+        || matches!(
+            keyword,
+            "rolling_surface_pair_with_range"
+                | "sliding_surface_pair_with_range"
+                | "actuated_kin_pair_and_order_kin_pair"
+                | "high_order_kinematic_pair"
+                | "low_order_kinematic_pair_with_motion_coupling"
+        )
 }
 
 fn pair_has_flags(params: &[Param]) -> bool {
@@ -1228,6 +1156,36 @@ fn pair_has_flags(params: &[Param]) -> bool {
             matches!(param, Param::Enumeration(token) if token == "t" || token == "f")
                 || matches!(param, Param::Unset)
         })
+}
+
+type LowOrderFlags = (
+    Option<bool>,
+    Option<bool>,
+    Option<bool>,
+    Option<bool>,
+    Option<bool>,
+    Option<bool>,
+);
+
+fn low_order_flags(params: Option<&[Param]>) -> LowOrderFlags {
+    let params = params.unwrap_or(&[]);
+    (
+        boolean_at(params, 0),
+        boolean_at(params, 1),
+        boolean_at(params, 2),
+        boolean_at(params, 3),
+        boolean_at(params, 4),
+        boolean_at(params, 5),
+    )
+}
+
+fn actuation_values(params: Option<&[Param]>) -> [Option<KinematicActuation>; 6] {
+    let params = params.unwrap_or(&[]);
+    let mut actuation = [None; 6];
+    for (slot, index) in actuation.iter_mut().zip(0..6) {
+        *slot = params.get(index).and_then(parse_actuation);
+    }
+    actuation
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1406,23 +1364,18 @@ fn parse_pair(entity: &Entity, units: &FileUnits) -> KinematicPairRecord {
     let mut values = Vec::new();
     let mut items = Vec::new();
     let mut tokens = Vec::new();
-    let mut actuation = [None; 6];
     let mut orientation = None;
-    let (tx, ty, tz, rx, ry, rz, tail_start) = if kind == "ACTUATED_KINEMATIC_PAIR" {
-        for (slot, index) in actuation.iter_mut().zip(6..12) {
-            *slot = params.get(index).and_then(parse_actuation);
-        }
+    let actuated = kind == "ACTUATED_KINEMATIC_PAIR";
+    let actuation = if actuated {
+        actuation_values(params.get(6..).filter(|p| !p.is_empty()))
+    } else {
+        [None; 6]
+    };
+    let (tx, ty, tz, rx, ry, rz, tail_start) = if actuated {
         (None, None, None, None, None, None, 12)
     } else if pair_has_flags(params) {
-        (
-            boolean_at(params, 6),
-            boolean_at(params, 7),
-            boolean_at(params, 8),
-            boolean_at(params, 9),
-            boolean_at(params, 10),
-            boolean_at(params, 11),
-            12,
-        )
+        let (tx, ty, tz, rx, ry, rz) = low_order_flags(Some(&params[6..12]));
+        (tx, ty, tz, rx, ry, rz, 12)
     } else {
         (None, None, None, None, None, None, 6)
     };
@@ -1619,18 +1572,14 @@ fn parse_complex_pair(
     let pair = group_params(groups, "kinematic_pair");
     let low_order = group_params(groups, "low_order_kinematic_pair");
     let actuated = group_params(groups, "actuated_kinematic_pair");
-    let mut kind_group = "";
-    for group in PAIR_GROUP_ORDER {
-        if group_params(groups, group).is_some() {
-            kind_group = group;
-        }
-    }
-    if kind_group.is_empty() {
-        return None;
-    }
+    let kind_group = PAIR_GROUP_ORDER
+        .iter()
+        .rev()
+        .find(|group| group_params(groups, group).is_some())?;
     let mut values = Vec::new();
     let mut items = Vec::new();
     let mut tokens = Vec::new();
+    let mut orientation = None;
     let mut tail = Vec::new();
     for group in PAIR_GROUP_ORDER {
         if *group == "low_order_kinematic_pair" || *group == "actuated_kinematic_pair" {
@@ -1652,87 +1601,32 @@ fn parse_complex_pair(
             &mut items,
             &mut tokens,
         );
-        let flags = low_order.map(|group| {
-            (
-                boolean_at(group, 0),
-                boolean_at(group, 1),
-                boolean_at(group, 2),
-                boolean_at(group, 3),
-                boolean_at(group, 4),
-                boolean_at(group, 5),
-            )
-        });
-        let (tx, ty, tz, rx, ry, rz) = flags.unwrap_or((None, None, None, None, None, None));
-        Some(KinematicPairRecord {
-            entity_id,
-            kind: kind_group.to_ascii_uppercase(),
-            name: representation.and_then(|params| string_at(params, 0)),
-            transformation_name: transformation.and_then(|params| string_at(params, 0)),
-            transformation_description: transformation.and_then(|params| string_at(params, 1)),
-            transform_item1: transformation.and_then(|params| reference_at(params, 2)),
-            transform_item2: transformation.and_then(|params| reference_at(params, 3)),
-            joint: pair.and_then(|params| reference_at(params, 0)),
-            tx,
-            ty,
-            tz,
-            rx,
-            ry,
-            rz,
-            actuation: if let Some(group) = actuated {
-                let mut actuation = [None; 6];
-                for (slot, index) in actuation.iter_mut().zip(0..6) {
-                    *slot = group.get(index).and_then(parse_actuation);
-                }
-                actuation
-            } else {
-                [None; 6]
-            },
-            orientation: flag,
-            values,
-            items,
-            tokens,
-        })
+        orientation = flag;
     } else {
         collect_tail(&tail, 0, &mut values, &mut items, &mut tokens);
-        let mut actuation = [None; 6];
-        if let Some(group) = actuated {
-            for (slot, index) in actuation.iter_mut().zip(0..6) {
-                *slot = group.get(index).and_then(parse_actuation);
-            }
-        }
-        let flags = low_order.map(|group| {
-            (
-                boolean_at(group, 0),
-                boolean_at(group, 1),
-                boolean_at(group, 2),
-                boolean_at(group, 3),
-                boolean_at(group, 4),
-                boolean_at(group, 5),
-            )
-        });
-        let (tx, ty, tz, rx, ry, rz) = flags.unwrap_or((None, None, None, None, None, None));
-        Some(KinematicPairRecord {
-            entity_id,
-            kind: kind_group.to_ascii_uppercase(),
-            name: representation.and_then(|params| string_at(params, 0)),
-            transformation_name: transformation.and_then(|params| string_at(params, 0)),
-            transformation_description: transformation.and_then(|params| string_at(params, 1)),
-            transform_item1: transformation.and_then(|params| reference_at(params, 2)),
-            transform_item2: transformation.and_then(|params| reference_at(params, 3)),
-            joint: pair.and_then(|params| reference_at(params, 0)),
-            tx,
-            ty,
-            tz,
-            rx,
-            ry,
-            rz,
-            actuation,
-            orientation: None,
-            values,
-            items,
-            tokens,
-        })
     }
+    let (tx, ty, tz, rx, ry, rz) = low_order_flags(low_order);
+    Some(KinematicPairRecord {
+        entity_id,
+        kind: kind_group.to_ascii_uppercase(),
+        name: representation.and_then(|params| string_at(params, 0)),
+        transformation_name: transformation.and_then(|params| string_at(params, 0)),
+        transformation_description: transformation.and_then(|params| string_at(params, 1)),
+        transform_item1: transformation.and_then(|params| reference_at(params, 2)),
+        transform_item2: transformation.and_then(|params| reference_at(params, 3)),
+        joint: pair.and_then(|params| reference_at(params, 0)),
+        tx,
+        ty,
+        tz,
+        rx,
+        ry,
+        rz,
+        actuation: actuation_values(actuated),
+        orientation,
+        values,
+        items,
+        tokens,
+    })
 }
 
 fn parse_complex_pair_value(
@@ -1940,16 +1834,7 @@ pub(crate) fn extract_kinematics(instances: &BTreeMap<u64, Entity>, file: &mut M
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::geom::GeometryMapper;
-    use crate::parser::Driver;
-
-    fn parse_text(text: &str) -> MappedFile {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        mapper.finalize().unwrap()
-    }
+    use crate::test_support::parse_text;
 
     #[test]
     fn kinematics_core_and_pair_records_extract() {
@@ -2714,5 +2599,22 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!((point.x - 1.0).abs() < 1e-9, "{point:?}");
         assert!((point.y - 3.0).abs() < 1e-9, "{point:?}");
         assert!((point.z - 3.0).abs() < 1e-9, "{point:?}");
+    }
+    #[test]
+    fn high_order_and_motion_coupling_pairs_are_parsed() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#1=HIGH_ORDER_KINEMATIC_PAIR('hop','','',$,$,$,.F.,.F.,.F.,.F.,.F.,.F.);\n\
+#2=LOW_ORDER_KINEMATIC_PAIR_WITH_MOTION_COUPLING('loc','','',$,$,$,.F.,.F.,.F.,.T.,.F.,.F.);\n\
+#3=(GEOMETRIC_REPRESENTATION_ITEM() HIGH_ORDER_KINEMATIC_PAIR('hopc','','',$,$,$,.F.,.F.,.F.,.F.,.F.,.F.) REPRESENTATION_ITEM(''));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let pairs = &file.kinematics().pairs;
+        assert_eq!(pairs.len(), 3, "{pairs:?}");
+        assert!(pairs.iter().any(|p| p.kind == "HIGH_ORDER_KINEMATIC_PAIR"));
+        assert!(
+            pairs
+                .iter()
+                .any(|p| p.kind == "LOW_ORDER_KINEMATIC_PAIR_WITH_MOTION_COUPLING")
+        );
     }
 }

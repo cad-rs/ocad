@@ -20,8 +20,9 @@ use ocad_brep::Body;
 use ocad_topo::{EdgeId, FaceId};
 
 use crate::cancel::CancelToken;
-use crate::face::{segments_cross, uv_close, walk_face_loops};
+use crate::face::{uv_close, walk_face_loops};
 use crate::predicates::Vec2;
+use crate::predicates::segments_cross;
 use crate::sag::sag_bound;
 use crate::{Sampling, TessError};
 

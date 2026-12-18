@@ -13,7 +13,11 @@ use std::collections::BTreeMap;
 
 use nalgebra::{Point3, Vector3};
 
-use crate::geom::MappedFile;
+use crate::access::{
+    boolean_param, deep_list_references, enumeration_param, first_string, has_group, number_param,
+    raw_string_param, reference_param, string_param, top_level_references,
+};
+use crate::geom::{MappedFile, triangle_strip_indices};
 use crate::parser::{Entity, Param};
 
 /// One draughting model or representation carrying annotation presentation.
@@ -761,18 +765,8 @@ fn append_surface_set(
         triangles.push([pa, pb, pc]);
     };
     for strip in &record.triangle_strips {
-        let n = strip.len();
-        for j in (2..n).step_by(2) {
-            let (a, b, c) = (strip[j - 2], strip[j], strip[j - 1]);
-            if b != a && b != c {
-                push_triangle(a, b, c);
-            }
-        }
-        for j in (3..n).step_by(2) {
-            let (a, b, c) = (strip[j - 2], strip[j - 1], strip[j]);
-            if c != a && c != b {
-                push_triangle(a, b, c);
-            }
+        for [a, b, c] in triangle_strip_indices(strip) {
+            push_triangle(a, b, c);
         }
     }
     for fan in &record.triangle_fans {
@@ -780,93 +774,6 @@ fn append_surface_set(
             push_triangle(fan[0], fan[j - 1], fan[j]);
         }
     }
-}
-
-fn has_group(entity: &Entity, group: &str) -> bool {
-    entity.keyword.split('&').any(|item| item == group)
-}
-
-fn string_param(param: Option<&Param>) -> Option<String> {
-    match param {
-        Some(Param::Str(value)) if !value.trim().is_empty() => Some(value.clone()),
-        _ => None,
-    }
-}
-
-fn raw_string_param(param: Option<&Param>) -> Option<String> {
-    match param {
-        Some(Param::Str(value)) => Some(value.clone()),
-        _ => None,
-    }
-}
-
-fn first_string(params: &[Param]) -> Option<String> {
-    params.iter().find_map(|param| match param {
-        Param::Str(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
-        _ => None,
-    })
-}
-
-fn number_param(param: Option<&Param>) -> Option<f64> {
-    match param {
-        Some(Param::Real(value)) => Some(*value),
-        Some(Param::Int(value)) => Some(*value as f64),
-        Some(Param::Typed(_, inner)) => number_param(Some(inner)),
-        _ => None,
-    }
-}
-
-fn reference_param(param: Option<&Param>) -> Option<u64> {
-    match param {
-        Some(Param::Reference(id)) => Some(*id),
-        _ => None,
-    }
-}
-
-fn enumeration_param(param: Option<&Param>) -> Option<String> {
-    match param {
-        Some(Param::Enumeration(value)) => Some(value.to_ascii_uppercase()),
-        _ => None,
-    }
-}
-
-fn boolean_param(param: Option<&Param>) -> bool {
-    matches!(param, Some(Param::Enumeration(value)) if value == "t")
-}
-
-fn split_item_list_deep(param: Option<&Param>) -> Vec<u64> {
-    fn walk(param: &Param, out: &mut Vec<u64>) {
-        match param {
-            Param::Reference(id) => out.push(*id),
-            Param::List(items) => {
-                for item in items {
-                    walk(item, out);
-                }
-            }
-            Param::Typed(_, inner) => walk(inner, out),
-            _ => {}
-        }
-    }
-    match param {
-        Some(Param::List(items)) => {
-            let mut out = Vec::new();
-            for item in items {
-                walk(item, &mut out);
-            }
-            out
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn top_level_references(params: &[Param]) -> Vec<u64> {
-    params
-        .iter()
-        .filter_map(|param| match param {
-            Param::Reference(id) => Some(*id),
-            _ => None,
-        })
-        .collect()
 }
 
 fn first_list_index(params: &[Param]) -> Option<usize> {
@@ -877,7 +784,7 @@ fn first_list_index(params: &[Param]) -> Option<usize> {
 
 fn first_list_refs(params: &[Param]) -> Vec<u64> {
     first_list_index(params)
-        .map(|index| split_item_list_deep(params.get(index)))
+        .map(|index| deep_list_references(params.get(index)))
         .unwrap_or_default()
 }
 
@@ -977,7 +884,7 @@ fn parse_tessellated_geometric_set(entity: &Entity) -> Option<TessellatedGeometr
         return Some(TessellatedGeometricSetRecord {
             entity_id: entity.id,
             name: string_param(entity.params.first()),
-            items: split_item_list_deep(entity.params.get(1)),
+            items: deep_list_references(entity.params.get(1)),
             location: None,
             repositioned: false,
         });
@@ -1030,7 +937,7 @@ fn parse_callout(entity: &Entity) -> Option<CalloutRecord> {
             _ => return None,
         };
         let name = string_param(entity.params.first());
-        let contents = split_item_list_deep(entity.params.get(1));
+        let contents = deep_list_references(entity.params.get(1));
         return Some(CalloutRecord {
             entity_id: entity.id,
             name,
@@ -1074,7 +981,7 @@ fn parse_occurrence(entity: &Entity, kind: OccurrenceKind) -> AnnotationOccurren
     let name;
     if simple {
         name = string_param(entity.params.first());
-        styles = split_item_list_deep(entity.params.get(1));
+        styles = deep_list_references(entity.params.get(1));
         item = reference_param(entity.params.get(2));
         if matches!(
             kind,
@@ -1083,7 +990,7 @@ fn parse_occurrence(entity: &Entity, kind: OccurrenceKind) -> AnnotationOccurren
             role = enumeration_param(entity.params.get(3));
             scale = number_param(entity.params.get(4));
             if kind == OccurrenceKind::PlaceholderWithLeaderLine {
-                leaders = split_item_list_deep(entity.params.get(5));
+                leaders = deep_list_references(entity.params.get(5));
             }
         } else if let Some(token) = first_direct_enumeration(&entity.params) {
             role = Some(token);
@@ -1096,7 +1003,7 @@ fn parse_occurrence(entity: &Entity, kind: OccurrenceKind) -> AnnotationOccurren
     } else {
         name = first_string(&entity.params);
         if let Some(index) = first_list_index(&entity.params) {
-            styles = split_item_list_deep(entity.params.get(index));
+            styles = deep_list_references(entity.params.get(index));
             if let Some(found) = entity.params[index + 1..]
                 .iter()
                 .find_map(|param| match param {
@@ -1137,7 +1044,7 @@ fn parse_occurrence(entity: &Entity, kind: OccurrenceKind) -> AnnotationOccurren
     }
 }
 
-fn parse_text(
+fn parse_text_record(
     entity: &Entity,
     instances: &BTreeMap<u64, Entity>,
     with_extent: bool,
@@ -1221,7 +1128,7 @@ fn parse_leader(entity: &Entity) -> Option<LeaderLineRecord> {
         "auxiliary_leader_line" => (LeaderKind::Auxiliary, 1, Some(2)),
         _ => return None,
     };
-    let points = split_item_list_deep(entity.params.get(points_index));
+    let points = deep_list_references(entity.params.get(points_index));
     let target = target_index.and_then(|index| reference_param(entity.params.get(index)));
     Some(LeaderLineRecord {
         entity_id: entity.id,
@@ -1349,16 +1256,16 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
         } else if let Some(kind) = simple_occurrence_kind(entity) {
             out.occurrences.push(parse_occurrence(entity, kind));
         } else if entity.keyword == "text_literal" {
-            out.texts.push(parse_text(entity, instances, false));
+            out.texts.push(parse_text_record(entity, instances, false));
         } else if entity.keyword == "text_literal_with_extent" {
-            out.texts.push(parse_text(entity, instances, true));
+            out.texts.push(parse_text_record(entity, instances, true));
         } else if entity.keyword == "composite_text"
             || entity.keyword == "composite_text_with_extent"
         {
             out.composite_texts.push(CompositeTextRecord {
                 entity_id: id,
                 name: string_param(entity.params.first()),
-                texts: split_item_list_deep(entity.params.get(1)),
+                texts: deep_list_references(entity.params.get(1)),
                 extent: if entity.keyword == "composite_text_with_extent" {
                     planar_extent(instances, reference_param(entity.params.get(2)))
                 } else {
@@ -1424,7 +1331,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
                 .push(DrawingSheetRevisionRecord {
                     entity_id: id,
                     name: string_param(entity.params.first()),
-                    items: split_item_list_deep(entity.params.get(1)),
+                    items: deep_list_references(entity.params.get(1)),
                     reference: reference_param(entity.params.get(2)),
                     description: string_param(entity.params.get(3)),
                 });
@@ -1439,7 +1346,7 @@ fn extract_model(instances: &BTreeMap<u64, Entity>) -> AnnotationModel {
         } else if entity.keyword == "draughting_title" {
             out.draughting_titles.push(DraughtingTitleRecord {
                 entity_id: id,
-                items: split_item_list_deep(entity.params.first()),
+                items: deep_list_references(entity.params.first()),
                 language: string_param(entity.params.get(1)),
                 contents: raw_string_param(entity.params.get(2)),
             });
@@ -1489,16 +1396,7 @@ pub(crate) fn extract_annotation(instances: &BTreeMap<u64, Entity>, file: &mut M
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::geom::GeometryMapper;
-    use crate::parser::Driver;
-
-    fn parse_text(text: &str) -> MappedFile {
-        let mut driver = Driver::new();
-        let mut mapper = GeometryMapper::new();
-        driver.feed(text.as_bytes(), &mut mapper).unwrap();
-        driver.finish(&mut mapper).unwrap();
-        mapper.finalize().unwrap()
-    }
+    use crate::test_support::parse_text;
 
     #[test]
     fn models_views_callouts_texts_symbols_and_leaders_extract() {
@@ -1755,8 +1653,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!((moved.curves[0][2] - Point3::new(9.0, 1.0, 0.0)).norm() < 1e-12);
         assert_eq!(moved.triangles.len(), 3);
         assert!((moved.triangles[0][0] - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
-        assert!((moved.triangles[0][1] - Point3::new(9.0, 1.0, 0.0)).norm() < 1e-12);
-        assert!((moved.triangles[0][2] - Point3::new(10.0, 1.0, 0.0)).norm() < 1e-12);
+        assert!((moved.triangles[0][1] - Point3::new(10.0, 1.0, 0.0)).norm() < 1e-12);
+        assert!((moved.triangles[0][2] - Point3::new(9.0, 1.0, 0.0)).norm() < 1e-12);
         assert!((moved.triangles[1][2] - Point3::new(9.0, 0.0, 0.0)).norm() < 1e-12);
         assert!((moved.triangles[2][2] - Point3::new(9.0, 0.0, 0.0)).norm() < 1e-12);
 
@@ -1764,7 +1662,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(plain.curves.len(), 1);
         assert!((plain.curves[0][0] - Point3::origin()).norm() < 1e-12);
         assert_eq!(plain.triangles.len(), 3);
-        assert!((plain.triangles[0][1] - Point3::new(1.0, 1.0, 0.0)).norm() < 1e-12);
+        assert!((plain.triangles[0][1] - Point3::new(1.0, 0.0, 0.0)).norm() < 1e-12);
         assert_eq!(file.tessellated_annotation_geometries().len(), 2);
     }
 }

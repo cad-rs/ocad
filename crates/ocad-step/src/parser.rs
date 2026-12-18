@@ -99,6 +99,7 @@ pub struct Driver {
 }
 
 impl Driver {
+    /// A fresh driver with no input yet.
     pub fn new() -> Self {
         Self::default()
     }
@@ -150,7 +151,7 @@ impl Driver {
                     self.section = Section::Header;
                 }
                 Section::Header => {
-                    let keyword = match self.take_keyword_opt()? {
+                    let keyword = match self.take_keyword_opt() {
                         Some(k) => k,
                         None => return Ok(()),
                     };
@@ -169,7 +170,7 @@ impl Driver {
                     sink.header(&keyword, &params)?;
                 }
                 Section::BetweenSections => {
-                    let keyword = match self.take_keyword_opt()? {
+                    let keyword = match self.take_keyword_opt() {
                         Some(k) => k,
                         None => return Ok(()),
                     };
@@ -210,7 +211,7 @@ impl Driver {
                     sink.entity(entity)?;
                 }
                 Section::AfterData => {
-                    let keyword = match self.take_keyword_opt()? {
+                    let keyword = match self.take_keyword_opt() {
                         Some(k) => k,
                         None => return Ok(()),
                     };
@@ -245,7 +246,7 @@ impl Driver {
                 let mut params = Vec::new();
                 let mut groups = Vec::new();
                 loop {
-                    let group = match self.take_keyword_opt()? {
+                    let group = match self.take_keyword_opt() {
                         Some(k) => k,
                         None => {
                             return Err(StepError::UnexpectedToken(
@@ -299,19 +300,19 @@ impl Driver {
         }
     }
 
-    fn take_keyword_opt(&mut self) -> Result<Option<String>, StepError> {
+    fn take_keyword_opt(&mut self) -> Option<String> {
         match self.pending.front() {
             Some(Token::Keyword(k)) => {
                 let k = k.clone();
                 self.pending.pop_front();
-                Ok(Some(k))
+                Some(k)
             }
-            _ => Ok(None),
+            _ => None,
         }
     }
 
     fn take_keyword(&mut self) -> Result<String, StepError> {
-        self.take_keyword_opt()?
+        self.take_keyword_opt()
             .ok_or(StepError::UnexpectedEnd(self.lexer.offset()))
     }
 
@@ -360,6 +361,11 @@ impl Driver {
             }
             None => return Err(StepError::UnexpectedEnd(self.lexer.offset())),
         }
+        self.take_list_body()
+    }
+
+    /// Comma-separated parameters up to and including the closing `)`.
+    fn take_list_body(&mut self) -> Result<Vec<Param>, StepError> {
         if matches!(self.pending.front(), Some(Token::ListClose)) {
             self.pending.pop_front();
             return Ok(Vec::new());
@@ -397,33 +403,7 @@ impl Driver {
             Some(Token::Enumeration(e)) => Ok(Param::Enumeration(e)),
             Some(Token::Dollar) => Ok(Param::Unset),
             Some(Token::Asterisk) => Ok(Param::Derived),
-            Some(Token::ListOpen) => {
-                let mut items = Vec::new();
-                loop {
-                    if matches!(self.pending.front(), Some(Token::ListClose)) {
-                        self.pending.pop_front();
-                        break;
-                    }
-                    items.push(self.take_param()?);
-                    match self.pending.front() {
-                        Some(Token::Comma) => {
-                            self.pending.pop_front();
-                        }
-                        Some(Token::ListClose) => {
-                            self.pending.pop_front();
-                            break;
-                        }
-                        Some(_) => {
-                            return Err(StepError::UnexpectedToken(
-                                self.lexer.offset(),
-                                "expected , or )",
-                            ));
-                        }
-                        None => return Err(StepError::UnexpectedEnd(self.lexer.offset())),
-                    }
-                }
-                Ok(Param::List(items))
-            }
+            Some(Token::ListOpen) => Ok(Param::List(self.take_list_body()?)),
             Some(Token::Keyword(k)) => {
                 match self.pending.pop_front() {
                     Some(Token::ListOpen) => {}

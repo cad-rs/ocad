@@ -374,11 +374,7 @@ struct Context {
 
 impl Context {
     fn new(options: &StepWriteOptions, uncertainty_value: f64) -> Result<Self, WriteError> {
-        validate_text(&options.file_name)?;
-        validate_text(&options.product_name)?;
-        validate_text(&options.timestamp)?;
-        validate_text(&options.author)?;
-        validate_text(&options.organization)?;
+        validate_write_options(options)?;
         let unit = options.length_unit;
         let mut builder = Builder {
             unit_scale: unit.mm_per_unit(),
@@ -394,50 +390,13 @@ impl Context {
             schema.protocol(),
             schema.protocol_year()
         ));
-        // The millimetre SI unit is always present: it anchors the
-        // conversion-based unit for non-metric choices, and is the length
-        // unit itself for the metric ones.
-        let si_millimetre =
-            builder.add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))".into());
-        let length_unit = match unit {
-            StepLengthUnit::Millimetre => si_millimetre,
-            StepLengthUnit::Centimetre => {
-                builder.add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.))".into())
-            }
-            StepLengthUnit::Metre => {
-                builder.add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.METRE.))".into())
-            }
-            StepLengthUnit::Inch | StepLengthUnit::Foot => {
-                // The reference's conversion chain: dimensional exponents of
-                // length, the scale measure over the millimetre, then the
-                // named complex unit.
-                // The unit definition itself: millimetres per file unit,
-                // not a scaled value.
-                let scale = builder.real(unit.mm_per_unit())?;
-                let measure = builder.add(format!(
-                    "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({scale}),#{si_millimetre})"
-                ));
-                let exponents = builder.add("DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.)".into());
-                builder.add(format!(
-                    "(CONVERSION_BASED_UNIT('{}',#{measure}) LENGTH_UNIT() NAMED_UNIT(#{exponents}))",
-                    unit.conversion_name()
-                ))
-            }
-        };
-        let angle_unit =
-            builder.add("(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))".into());
-        let solid_angle =
-            builder.add("(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT())".into());
-        // The uncertainty measures the same linear unit as the geometry.
-        let uncertainty_text = builder.length_real(uncertainty_value)?;
-        let uncertainty = builder.add(format!(
-            "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({uncertainty_text}),#{length_unit},'distance_accuracy_value','')"
-        ));
+        let units = add_writer_units(unit, uncertainty_value, |text| builder.add(text))?;
         let context = builder.add(format!(
-            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{uncertainty})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{length_unit},#{angle_unit},#{solid_angle})) REPRESENTATION_CONTEXT('',''))"
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{},#{},#{})) REPRESENTATION_CONTEXT('',''))",
+            units.uncertainty, units.length, units.angle, units.solid_angle
         ));
-        // The 2D context is geometric: the reference readers reject a bare
-        // parametric context as the definitional representation's context.
+        // The 2D context is geometric: readers reject a bare parametric
+        // context as the definitional representation's context.
         let context_2d = builder.add(
             "(GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE',''))"
                 .into(),
@@ -777,24 +736,13 @@ impl Context {
     fn finish(self) -> Result<String, WriteError> {
         let options = &self.options;
         let mut out = String::new();
-        out.push_str("ISO-10303-21;\nHEADER;\n");
-        out.push_str("FILE_DESCRIPTION(('ocad step export'),'2;1');\n");
-        let _ = writeln!(
-            out,
-            "FILE_NAME('{}','{}',('{}'),('{}'),'ocad-step','ocad-step','');",
-            escape_text(&options.file_name),
-            escape_text(&options.timestamp),
-            escape_text(&options.author),
-            escape_text(&options.organization)
-        );
-        let _ = writeln!(out, "FILE_SCHEMA(('{}'));", options.schema.identifier());
-        out.push_str("ENDSEC;\nDATA;\n");
+        write_file_header(&mut out, options, "ocad step export");
         for (index, row) in self.builder.rows.iter().enumerate() {
             if let Some(row) = row {
                 let _ = writeln!(out, "#{}={};", index + 1, row);
             }
         }
-        out.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+        write_file_footer(&mut out);
         Ok(out)
     }
 }
@@ -2050,6 +1998,91 @@ fn validate_text(value: &str) -> Result<(), WriteError> {
     Ok(())
 }
 
+/// Validates the string fields shared by both writers.
+pub(crate) fn validate_write_options(options: &StepWriteOptions) -> Result<(), WriteError> {
+    validate_text(&options.file_name)?;
+    validate_text(&options.product_name)?;
+    validate_text(&options.timestamp)?;
+    validate_text(&options.author)?;
+    validate_text(&options.organization)?;
+    Ok(())
+}
+
+/// Writes the ISO header and DATA-section preamble.
+pub(crate) fn write_file_header(out: &mut String, options: &StepWriteOptions, description: &str) {
+    out.push_str("ISO-10303-21;\nHEADER;\n");
+    let _ = writeln!(out, "FILE_DESCRIPTION(('{description}'),'2;1');");
+    let _ = writeln!(
+        out,
+        "FILE_NAME('{}','{}',('{}'),('{}'),'ocad-step','ocad-step','');",
+        escape_text(&options.file_name),
+        escape_text(&options.timestamp),
+        escape_text(&options.author),
+        escape_text(&options.organization)
+    );
+    let _ = writeln!(out, "FILE_SCHEMA(('{}'));", options.schema.identifier());
+    out.push_str("ENDSEC;\nDATA;\n");
+}
+
+/// Writes the DATA-section footer.
+pub(crate) fn write_file_footer(out: &mut String) {
+    out.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+}
+
+/// Unit entity ids shared by both writers' representation contexts.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WriterUnits {
+    pub(crate) length: u64,
+    pub(crate) angle: u64,
+    pub(crate) solid_angle: u64,
+    pub(crate) uncertainty: u64,
+}
+
+/// Adds the length, angle, solid-angle and uncertainty entities through `add`.
+///
+/// The millimetre unit is emitted only for millimetre files or as the
+/// conversion base of inch/foot files, avoiding an unreferenced entity in
+/// centimetre and metre files.
+pub(crate) fn add_writer_units(
+    length_unit: StepLengthUnit,
+    uncertainty_mm: f64,
+    mut add: impl FnMut(String) -> u64,
+) -> Result<WriterUnits, WriteError> {
+    let length = match length_unit {
+        StepLengthUnit::Millimetre => {
+            add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))".into())
+        }
+        StepLengthUnit::Centimetre => {
+            add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.))".into())
+        }
+        StepLengthUnit::Metre => add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.METRE.))".into()),
+        StepLengthUnit::Inch | StepLengthUnit::Foot => {
+            let millimetre = add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))".into());
+            let scale = real(length_unit.mm_per_unit())?;
+            let measure = add(format!(
+                "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({scale}),#{millimetre})"
+            ));
+            let exponents = add("DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.)".into());
+            add(format!(
+                "(CONVERSION_BASED_UNIT('{}',#{measure}) LENGTH_UNIT() NAMED_UNIT(#{exponents}))",
+                length_unit.conversion_name()
+            ))
+        }
+    };
+    let angle = add("(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))".into());
+    let solid_angle = add("(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT())".into());
+    let uncertainty_text = real(uncertainty_mm / length_unit.mm_per_unit())?;
+    let uncertainty = add(format!(
+        "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({uncertainty_text}),#{length},'distance_accuracy_value','')"
+    ));
+    Ok(WriterUnits {
+        length,
+        angle,
+        solid_angle,
+        uncertainty,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -3018,6 +3051,12 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             };
             let text = write_step(&[&body], &options).unwrap();
             assert!(text.contains(marker), "{unit:?}: missing {marker}:\n{text}");
+            if matches!(unit, StepLengthUnit::Centimetre | StepLengthUnit::Metre) {
+                assert!(
+                    !text.contains("SI_UNIT(.MILLI.,.METRE.)"),
+                    "{unit:?}: orphan millimetre unit:\n{text}"
+                );
+            }
             let file = parse_step_text(&text);
             let factor = file.units.length_to_mm;
             assert!(

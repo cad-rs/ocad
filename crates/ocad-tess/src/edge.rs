@@ -8,9 +8,9 @@
 
 use nalgebra::Point3;
 use ocad_brep::Curve3;
-use ocad_math::deterministic;
 
 use crate::cancel::CancelToken;
+use crate::predicates::{angle_between, chord_step_angle, point_segment_distance};
 use crate::{TessError, TessellationParams};
 
 const MAX_DEPTH: usize = 28;
@@ -38,13 +38,7 @@ pub(crate) fn sample_parameters(
     match curve {
         Curve3::Line(_) => Ok(vec![t0, t1]),
         Curve3::Circle(circle) => {
-            let radius = circle.radius();
-            let chord_step = if radius > params.linear_deflection {
-                let x = (1.0 - params.linear_deflection / radius).clamp(-1.0, 1.0);
-                2.0 * deterministic::acos(x)
-            } else {
-                std::f64::consts::PI
-            };
+            let chord_step = chord_step_angle(circle.radius(), params.linear_deflection);
             let step = chord_step.min(params.angular_deflection).max(1e-6);
             let mut n = (span / step).ceil().max(1.0) as usize;
             if (span - std::f64::consts::TAU).abs() <= 1e-9 {
@@ -132,10 +126,10 @@ fn subdivide(
     for &s in &[0.25, 0.5, 0.75] {
         let t = a + (b - a) * s;
         let p = curve.point(t).map_err(|_| TessError::Evaluation)?;
-        deviation = deviation.max(point_to_segment_distance(p, pa, pb));
+        deviation = deviation.max(point_segment_distance(p, pa, pb));
     }
     let chord = (pb - pa).norm();
-    let turn = tangent_turn(da, db);
+    let turn = angle_between(da, db);
     let flat = deviation <= params.linear_deflection;
     let angular_ok = turn <= params.angular_deflection;
     let tiny = chord <= params.linear_deflection * 1e-6;
@@ -155,26 +149,6 @@ fn subdivide(
     subdivide(curve, a, m, pa, pm, da, dm, params, cancel, depth + 1, out)?;
     subdivide(curve, m, b, pm, pb, dm, db, params, cancel, depth + 1, out)?;
     Ok(())
-}
-
-fn point_to_segment_distance(p: Point3<f64>, a: Point3<f64>, b: Point3<f64>) -> f64 {
-    let ab = b - a;
-    let len2 = ab.norm_squared();
-    if len2 <= 1e-30 {
-        return (p - a).norm();
-    }
-    let s = ((p - a).dot(&ab) / len2).clamp(0.0, 1.0);
-    (p - (a + ab * s)).norm()
-}
-
-fn tangent_turn(a: nalgebra::Vector3<f64>, b: nalgebra::Vector3<f64>) -> f64 {
-    let an = a.norm();
-    let bn = b.norm();
-    if an <= 1e-14 || bn <= 1e-14 {
-        return std::f64::consts::PI;
-    }
-    let dot = (a.dot(&b) / (an * bn)).clamp(-1.0, 1.0);
-    deterministic::acos(dot)
 }
 
 #[cfg(test)]
@@ -215,7 +189,7 @@ mod tests {
             let pa = curve.point(w[0]).unwrap();
             let pb = curve.point(w[1]).unwrap();
             let pm = curve.point(mid).unwrap();
-            let deviation = point_to_segment_distance(pm, pa, pb);
+            let deviation = point_segment_distance(pm, pa, pb);
             assert!(deviation <= linear + 1e-9, "deviation {deviation}");
         }
     }
@@ -249,7 +223,7 @@ mod tests {
             for s in [0.25, 0.5, 0.75] {
                 let t = w[0] + (w[1] - w[0]) * s;
                 let p = curve.point(t).unwrap();
-                assert!(point_to_segment_distance(p, pa, pb) <= 0.02 + 1e-9);
+                assert!(point_segment_distance(p, pa, pb) <= 0.02 + 1e-9);
             }
         }
     }

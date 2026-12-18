@@ -19,7 +19,8 @@ use ocad_topo::FaceId;
 
 use crate::cancel::CancelToken;
 use crate::face::{self, FacePoints, FaceRegion, UvCache};
-use crate::mapping::SurfaceEval;
+use crate::mapping::{SurfaceEval, period_shift, unwrap_periodic};
+use crate::predicates::chord_step_angle;
 use crate::{Sampling, TessError, TessellationParams};
 use ocad_math::deterministic;
 
@@ -185,9 +186,7 @@ impl<'a> PreparedSilhouette<'a> {
         let parsed_view = parse_view(view)?;
         cancel.check()?;
         let boundary_params = TessellationParams::new(params.tolerance, 0.5);
-        let mut sampling = Sampling::new(body, &boundary_params, cancel)?;
-        crate::uncross::refine_shared_samples(body, &mut sampling, cancel)?;
-        crate::drop_unresolved_samples(body, &mut sampling, &boundary_params, cancel)?;
+        let mut sampling = Sampling::prepare(body, &boundary_params, None, cancel)?;
         let face_count = body.topo().len_faces();
         let face_caches = sampling.uv_cache.split_by_face(face_count);
         Ok(Self {
@@ -706,13 +705,7 @@ fn perpendicular(v: Vector3<f64>) -> Vector3<f64> {
 }
 
 fn circle_sample_count(radius: f64, span: f64, tolerance: f64) -> usize {
-    let step = if radius > tolerance {
-        let x = (1.0 - tolerance / radius).clamp(-1.0, 1.0);
-        2.0 * deterministic::acos(x)
-    } else {
-        PI
-    }
-    .clamp(1e-4, PI / 2.0);
+    let step = chord_step_angle(radius, tolerance).clamp(1e-4, PI / 2.0);
     ((span / step).ceil() as usize).clamp(16, 16384)
 }
 
@@ -763,17 +756,10 @@ where
         let p = point_at(t);
         let (u, v) = eval.project(p, prev.map(|q| (q.x, q.y)))?;
         let uv = if let Some(q) = prev {
-            let mut uu = u;
-            let mut vv = v;
-            if let Some(period) = u_period {
-                let raw = uu - q.x;
-                uu = q.x + raw - period * (raw / period).round();
-            }
-            if let Some(period) = v_period {
-                let raw = vv - q.y;
-                vv = q.y + raw - period * (raw / period).round();
-            }
-            Vector2::new(uu, vv)
+            Vector2::new(
+                unwrap_periodic(u, q.x, u_period),
+                unwrap_periodic(v, q.y, v_period),
+            )
         } else {
             Vector2::new(u, v)
         };
@@ -1614,10 +1600,7 @@ fn build_profile_run(
             continue;
         };
         let u = match last_u {
-            Some(previous) => {
-                let delta = raw - previous;
-                previous + delta - period * (delta / period).round()
-            }
+            Some(previous) => unwrap_periodic(raw, previous, Some(period)),
             None => raw,
         };
         last_u = Some(u);
@@ -1847,11 +1830,10 @@ fn build_meridian_chain(
 /// Silhouette of a revolution surface from its profile: at each profile
 /// parameter the normal dot sight is `c + a cos u + b sin u` (parallel or
 /// perspective), so its zeros are two explicit branches over the profile
-/// parameter. Follows the reference revolution silhouette solver: sample the
-/// profile, add the critical profile parameters where the normal
-/// axis/radial components vanish (narrow intervals near axis-aligned views),
-/// bisect the branch ends where `|c| = amplitude`, and refine each branch's
-/// chords to the tolerance.
+/// parameter. Sample the profile, add critical profile parameters where the
+/// normal axis/radial components vanish (narrow intervals near axis-aligned
+/// views), bisect the branch ends where `|c| = amplitude`, and refine each
+/// branch's chords to the tolerance.
 #[allow(clippy::too_many_arguments)]
 fn revolution_profile_silhouette(
     eval: &SurfaceEval<'_>,
@@ -2641,12 +2623,12 @@ fn merge_seam_curves(
         let mut crossed = false;
         match u_seam {
             Some(p) => {
-                let k = ((a.x - b.x) / p).round();
-                if ((a.x - b.x) - k * p).abs() > eps_u {
+                let offset = period_shift(a.x - b.x, p);
+                if ((a.x - b.x) - offset).abs() > eps_u {
                     return None;
                 }
-                crossed |= k != 0.0;
-                shift.x = k * p;
+                crossed |= offset != 0.0;
+                shift.x = offset;
             }
             None => {
                 if (a.x - b.x).abs() > eps_u {
@@ -2656,12 +2638,12 @@ fn merge_seam_curves(
         }
         match v_seam {
             Some(p) => {
-                let k = ((a.y - b.y) / p).round();
-                if ((a.y - b.y) - k * p).abs() > eps_v {
+                let offset = period_shift(a.y - b.y, p);
+                if ((a.y - b.y) - offset).abs() > eps_v {
                     return None;
                 }
-                crossed |= k != 0.0;
-                shift.y = k * p;
+                crossed |= offset != 0.0;
+                shift.y = offset;
             }
             None => {
                 if (a.y - b.y).abs() > eps_v {
