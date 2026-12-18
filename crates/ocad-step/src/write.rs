@@ -509,8 +509,10 @@ impl Context {
 
     /// Writes one body as a `TESSELLATED_SOLID` (when it has solids) or
     /// `TESSELLATED_SHELL` built from `TRIANGULATED_FACE` items sharing one
-    /// `COORDINATES_LIST`. Normals are left empty; coordinates and triangle
-    /// corners are in the file's linear unit with one-based corners.
+    /// `COORDINATES_LIST`. Coordinates are in the file's linear unit with
+    /// one-based corners; each face carries unit corner normals deduplicated
+    /// into point-normal slots (`pnmax` slots, `pnindex` mapping each slot to
+    /// the shared coordinates table, triangles indexing the slots).
     fn write_tessellated_body(
         &mut self,
         body: &Body,
@@ -550,25 +552,71 @@ impl Context {
                     id
                 }
             };
+            let Some(corner_normals) = mesh.normals.get(face.start..end) else {
+                return Err(WriteError::Tessellation(
+                    "face normal range out of bounds".into(),
+                ));
+            };
+            if corner_normals.len() != triangles.len() {
+                return Err(WriteError::Tessellation(
+                    "triangle and normal counts differ".into(),
+                ));
+            }
+            // One slot per distinct (vertex, corner normal) pair; triangles
+            // index slots and `pnindex` resolves each slot to the shared
+            // coordinates table.
+            let mut lookup: BTreeMap<(u32, i64, i64, i64), u32> = BTreeMap::new();
+            let mut slots: Vec<(u32, [f64; 3])> = Vec::new();
             let mut rows = Vec::with_capacity(triangles.len());
-            for triangle in triangles {
-                for corner in triangle {
+            for (triangle, normals) in triangles.iter().zip(corner_normals) {
+                let mut corners = [0u32; 3];
+                for (slot, (corner, normal)) in triangle.iter().zip(normals).enumerate() {
                     if *corner >= vertex_count {
                         return Err(WriteError::Tessellation(
                             "triangle vertex index out of bounds".into(),
                         ));
                     }
+                    let normal = unit_corner_normal(*normal);
+                    let key = (
+                        *corner,
+                        (normal[0] * 1.0e9).round() as i64,
+                        (normal[1] * 1.0e9).round() as i64,
+                        (normal[2] * 1.0e9).round() as i64,
+                    );
+                    let index = match lookup.get(&key) {
+                        Some(&index) => index,
+                        None => {
+                            let index = slots.len() as u32;
+                            slots.push((*corner, normal));
+                            lookup.insert(key, index);
+                            index
+                        }
+                    };
+                    corners[slot] = index;
                 }
                 rows.push(format!(
                     "({},{},{})",
-                    triangle[0] + 1,
-                    triangle[1] + 1,
-                    triangle[2] + 1
+                    corners[0] + 1,
+                    corners[1] + 1,
+                    corners[2] + 1
                 ));
             }
-            let pnmax = mesh.vertices.len();
+            let mut normal_rows = Vec::with_capacity(slots.len());
+            let mut pnindex = Vec::with_capacity(slots.len());
+            for (vertex, normal) in &slots {
+                normal_rows.push(format!(
+                    "({},{},{})",
+                    real(normal[0])?,
+                    real(normal[1])?,
+                    real(normal[2])?
+                ));
+                pnindex.push(format!("{}", vertex + 1));
+            }
+            let pnmax = slots.len();
             let face_item = self.builder.add(format!(
-                "TRIANGULATED_FACE('',#{coords},{pnmax},(),$,(),({}))",
+                "TRIANGULATED_FACE('',#{coords},{pnmax},({}),$,({}),({}))",
+                normal_rows.join(","),
+                pnindex.join(","),
                 rows.join(",")
             ));
             faces.push(face_item);
@@ -1931,6 +1979,17 @@ fn knot_mults(knots: &[f64]) -> (Vec<f64>, Vec<usize>) {
         }
     }
     (distinct, mults)
+}
+
+/// A unit corner normal for the tessellated writer: normalized when finite
+/// and nonzero, else the default +Z direction.
+fn unit_corner_normal(normal: [f64; 3]) -> [f64; 3] {
+    let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    if length.is_finite() && length > 1.0e-12 {
+        [normal[0] / length, normal[1] / length, normal[2] / length]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
 }
 
 pub(crate) fn real(value: f64) -> Result<String, WriteError> {
@@ -3315,5 +3374,133 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             write_step(&[&body], &bad_deflection),
             Err(WriteError::Invalid(_))
         ));
+    }
+
+    /// Collects DATA-section entities verbatim from a written file.
+    struct RawEntities(Vec<crate::parser::Entity>);
+
+    impl crate::parser::EntitySink for RawEntities {
+        fn entity(&mut self, entity: crate::parser::Entity) -> Result<(), crate::StepError> {
+            self.0.push(entity);
+            Ok(())
+        }
+    }
+
+    fn raw_entities(text: &str) -> Vec<crate::parser::Entity> {
+        let mut driver = Driver::new();
+        let mut raw = RawEntities(Vec::new());
+        driver.feed(text.as_bytes(), &mut raw).unwrap();
+        driver.finish(&mut raw).unwrap();
+        raw.0
+    }
+
+    fn param_list(p: &crate::parser::Param) -> Vec<&crate::parser::Param> {
+        match p {
+            crate::parser::Param::List(items) => items.iter().collect(),
+            other => panic!("expected a list, got {other:?}"),
+        }
+    }
+
+    fn param_real(p: &crate::parser::Param) -> f64 {
+        match p {
+            crate::parser::Param::Real(v) => *v,
+            crate::parser::Param::Int(v) => *v as f64,
+            other => panic!("expected a number, got {other:?}"),
+        }
+    }
+
+    fn param_int(p: &crate::parser::Param) -> i64 {
+        match p {
+            crate::parser::Param::Int(v) => *v,
+            other => panic!("expected an integer, got {other:?}"),
+        }
+    }
+
+    fn tessellated_normals(entities: &[crate::parser::Entity]) -> Vec<f64> {
+        let Some(face) = entities
+            .iter()
+            .find(|entity| entity.keyword == "triangulated_face")
+        else {
+            panic!("no triangulated face");
+        };
+        param_list(&face.params[3])
+            .iter()
+            .flat_map(|row| {
+                param_list(row)
+                    .into_iter()
+                    .map(param_real)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tessellated_export_writes_unit_normals_and_pnindex_slots() {
+        let body = box_solid([1.0, 2.0, 3.0], 2.0, 3.0, 4.0).unwrap();
+        let options = StepWriteOptions {
+            tessellated: true,
+            tessellation_linear_mm: 0.25,
+            tessellation_angular_rad: 0.5,
+            ..StepWriteOptions::default()
+        };
+        let text = write_step(&[&body], &options).unwrap();
+        let entities = raw_entities(&text);
+        let faces: Vec<_> = entities
+            .iter()
+            .filter(|entity| entity.keyword == "triangulated_face")
+            .collect();
+        assert!(!faces.is_empty(), "no triangulated faces");
+        for face in &faces {
+            // (name, coordinates, pnmax, normals, geometric_link, pnindex, triangles)
+            assert_eq!(face.params.len(), 7, "unexpected triangulated face arity");
+            let pnmax = param_int(&face.params[2]);
+            assert!(pnmax > 0, "pnmax {pnmax}");
+            let normals = param_list(&face.params[3]);
+            let pnindex = param_list(&face.params[5]);
+            let triangles = param_list(&face.params[6]);
+            assert_eq!(normals.len() as i64, pnmax, "normals count != pnmax");
+            assert_eq!(pnindex.len() as i64, pnmax, "pnindex count != pnmax");
+            assert!(!triangles.is_empty(), "empty triangle list");
+            for row in &normals {
+                let coords = param_list(row);
+                assert_eq!(coords.len(), 3, "normal row arity");
+                let length2: f64 = coords.iter().map(|v| param_real(v).powi(2)).sum();
+                assert!((length2 - 1.0).abs() < 1e-9, "normal not unit: {length2}");
+                for value in &coords {
+                    let v = param_real(value);
+                    // A box face's normals lie along one axis.
+                    assert!(
+                        (v.abs() - 1.0).abs() < 1e-9 || v.abs() < 1e-9,
+                        "box normal component {v}"
+                    );
+                }
+            }
+            for value in &pnindex {
+                assert!(param_int(value) >= 1, "pnindex entry below 1");
+            }
+            for row in &triangles {
+                let corners = param_list(row);
+                assert_eq!(corners.len(), 3, "triangle arity");
+                for corner in &corners {
+                    let index = param_int(corner);
+                    assert!(
+                        (1..=pnmax).contains(&index),
+                        "corner {index} out of 1..={pnmax}"
+                    );
+                }
+            }
+        }
+        // Inches scale coordinates but leave direction vectors untouched.
+        let inch = StepWriteOptions {
+            tessellated: true,
+            length_unit: StepLengthUnit::Inch,
+            ..options
+        };
+        let inch_text = write_step(&[&body], &inch).unwrap();
+        let inch_entities = raw_entities(&inch_text);
+        assert_eq!(
+            tessellated_normals(&entities),
+            tessellated_normals(&inch_entities)
+        );
     }
 }
