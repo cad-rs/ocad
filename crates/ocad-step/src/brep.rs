@@ -1139,6 +1139,47 @@ fn add_face_best_effort(
     }
 }
 
+/// Fills in the outer-bound flag when a STEP face marks every bound as a
+/// plain `FACE_BOUND`: a single loop is the outer wire; with several loops
+/// the largest projected loop is the outer wire and the rest are holes.
+fn infer_outer_flags(body: &Body, face: FaceId, mut outer: Vec<bool>) -> Vec<bool> {
+    if outer.iter().any(|&flag| flag) || outer.is_empty() {
+        return outer;
+    }
+    if outer.len() == 1 {
+        outer[0] = true;
+        return outer;
+    }
+    let Ok(geometry) = body.face(face) else {
+        outer[0] = true;
+        return outer;
+    };
+    let mut best_index = 0usize;
+    let mut best_area = -1.0f64;
+    for loop_index in 0..outer.len() {
+        let area = match &geometry.surface {
+            Surface::Plane(plane) => {
+                let n_out = body.face_outward_normal(face, plane.normal());
+                ocad_topoalgo::domain::planar_loop_area_along(body, face, loop_index, n_out)
+                    .map(f64::abs)
+                    .unwrap_or(0.0)
+            }
+            Surface::Cylinder(_) | Surface::Cone(_) => {
+                ocad_topoalgo::domain::loop_uv_signed_area(body, face, loop_index)
+                    .map(f64::abs)
+                    .unwrap_or(0.0)
+            }
+            _ => 0.0,
+        };
+        if area > best_area {
+            best_area = area;
+            best_index = loop_index;
+        }
+    }
+    outer[best_index] = true;
+    outer
+}
+
 /// Builds one body from a set of resolved shells. When `solid_voids` is
 /// given, shells[0] is the outer shell, the listed shell indices are its
 /// void shells, and a solid wraps them; otherwise the result is a sheet
@@ -1276,6 +1317,9 @@ fn build_shells_body(
         degenerate_edges.insert(*loop_id, edge);
     }
     // Faces: bounds (with role and orientation) over oriented edge loops.
+    // A globally reversed shell needs bound/sense parity on revolved carriers
+    // whose latitude loops carry no planar area to renormalize.
+    let all_faces_inverted = faces.iter().all(|face| !face.same_sense);
     for face in &faces {
         let surface = kernel_surface(file, face.surface, &mut Vec::new())?;
         let mut loops = Vec::new();
@@ -1319,7 +1363,9 @@ fn build_shells_body(
                     });
                 }
             }
-            if !bound.orientation {
+            let sense_parity =
+                all_faces_inverted && matches!(surface, Surface::Cylinder(_) | Surface::Cone(_));
+            if (!bound.orientation) ^ (sense_parity && !face.same_sense) {
                 uses = uses
                     .into_iter()
                     .rev()
@@ -1386,6 +1432,7 @@ fn build_shells_body(
                 outer_flags.push(bound.outer);
             }
         }
+        let outer_flags = infer_outer_flags(&built, built_face, outer_flags);
         let loops =
             ocad_topoalgo::orient_face_loops(&built, built_face, &outer_flags).map_err(|e| {
                 BrepError::Rejected {

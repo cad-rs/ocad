@@ -2009,6 +2009,18 @@ pub fn loop_uv_signed_area(
         let mut twice_area = 0.0;
         for use_ in uses {
             let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+            if matches!(
+                edge_geometry.curve,
+                Curve3::Spline(_) | Curve3::Trimmed(_) | Curve3::Offset(_)
+            ) {
+                twice_area += planar_numeric_arc_twice_area(
+                    &edge_geometry.curve,
+                    edge_geometry.range,
+                    use_.sense.is_forward(),
+                    &plane.normal(),
+                )?;
+                continue;
+            }
             let (p0, p1) = traversal_endpoints(
                 &edge_geometry.curve,
                 edge_geometry.range,
@@ -2533,6 +2545,70 @@ fn traversal_endpoints(
     Ok(if forward { (p0, p1) } else { (p1, p0) })
 }
 
+/// Twice the signed planar area contribution of one edge whose carrier has
+/// no closed-form chord correction (splines and trimmed/offset curves),
+/// obtained from the line integral `integral (p x p') . n dt` with
+/// composite Gauss quadrature split at spline knots.
+fn planar_numeric_arc_twice_area(
+    curve: &Curve3,
+    range: (f64, f64),
+    forward: bool,
+    n: &Vector3<f64>,
+) -> Result<f64, DomainError> {
+    let (start, end) = if forward {
+        (range.0, range.1)
+    } else {
+        (range.1, range.0)
+    };
+    let span = end - start;
+    if span == 0.0 {
+        return Ok(0.0);
+    }
+    const ORDER: usize = 8;
+    let nodes = ocad_math::gauss_points::gauss_points(ORDER);
+    let weights = ocad_math::gauss_points::gauss_weights(ORDER);
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    if let Curve3::Spline(spline) = curve {
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let mut breaks = vec![lo, hi];
+        for &knot in spline.knots() {
+            if knot > lo && knot < hi {
+                breaks.push(knot);
+            }
+        }
+        breaks.sort_by(|a, b| a.total_cmp(b));
+        breaks.dedup_by(|a, b| (*a - *b).abs() <= 1e-15);
+        for pair in breaks.windows(2) {
+            let a = if start <= end { pair[0] } else { pair[1] };
+            let b = if start <= end { pair[1] } else { pair[0] };
+            intervals.push((a, b));
+        }
+    } else {
+        let count = 16usize;
+        for i in 0..count {
+            let a = start + span * i as f64 / count as f64;
+            let b = start + span * (i + 1) as f64 / count as f64;
+            intervals.push((a, b));
+        }
+    }
+    let mut integral = 0.0;
+    for (a, b) in intervals {
+        let mid = 0.5 * (a + b);
+        let half = 0.5 * (b - a);
+        for (node, weight) in nodes.iter().zip(weights.iter()) {
+            let t = mid + half * *node;
+            let p = curve.point(t).map_err(|_| DomainError::Missing)?;
+            let d = curve.derivative(t).map_err(|_| DomainError::Missing)?;
+            integral += weight * half * p.coords.cross(&d).dot(n);
+        }
+    }
+    Ok(integral)
+}
+
 /// Signed planar loop area along the unit normal `n`: shoelace over
 /// traversal chords plus exact arc-segment corrections for circles,
 /// ellipses, parabolas and hyperbolas, for a loop lying in a plane whose
@@ -2551,6 +2627,18 @@ pub fn planar_loop_area_along(
     let mut twice_area = 0.0;
     for use_ in uses {
         let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+        if matches!(
+            edge_geometry.curve,
+            Curve3::Spline(_) | Curve3::Trimmed(_) | Curve3::Offset(_)
+        ) {
+            twice_area += planar_numeric_arc_twice_area(
+                &edge_geometry.curve,
+                edge_geometry.range,
+                use_.sense.is_forward(),
+                &n,
+            )?;
+            continue;
+        }
         let (p0, p1) = traversal_endpoints(
             &edge_geometry.curve,
             edge_geometry.range,

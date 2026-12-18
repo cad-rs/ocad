@@ -251,12 +251,28 @@ fn cone_v_bounds(
 }
 
 /// Exact signed volume of the solid bounded by one shell. Positive iff the
-/// faces are oriented outwards.
+/// faces are oriented outwards; void shells subtract their cavity magnitude,
+/// so the result follows the outer shell's orientation.
 pub fn solid_volume(body: &Body, solid: SolidId, t: &Tolerances) -> Result<f64, MeasureError> {
-    let faces = body
-        .solid_all_faces(solid)
-        .map_err(|_| MeasureError::Missing)?;
-    faces.iter().map(|use_| face_volume(body, use_, t)).sum()
+    let data = body.solid(solid).map_err(|_| MeasureError::Missing)?;
+    let outer = body
+        .topo()
+        .shell_faces(data.shell)
+        .ok_or(MeasureError::Missing)?;
+    let mut total = 0.0f64;
+    for use_ in outer {
+        total += face_volume(body, use_, t)?;
+    }
+    let outer_sign = if total >= 0.0 { 1.0 } else { -1.0 };
+    for void in data.voids {
+        let faces = body.topo().shell_faces(void).ok_or(MeasureError::Missing)?;
+        let mut cavity = 0.0f64;
+        for use_ in faces {
+            cavity += face_volume(body, use_, t)?;
+        }
+        total -= outer_sign * cavity.abs();
+    }
+    Ok(total)
 }
 
 /// Exact unsigned area of one face: planes sum their loops' signed uv
