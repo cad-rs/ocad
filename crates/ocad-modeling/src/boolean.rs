@@ -4484,6 +4484,8 @@ fn collect_regions(
                 periods,
                 branch_nodes,
             )?;
+            let cycles = split_backtrack_cycles(cycles, &pieces);
+            let cycles = split_touching_cycles(cycles, &pieces, periods);
             let mut cycles = with_areas(own, face, split, &cycles, &pieces)?;
             normalize_face_cycles(&mut cycles, t);
             crate::trace!(
@@ -6176,6 +6178,142 @@ fn wire_walk_dcel(
         );
     }
     Ok(loops)
+}
+
+/// Splits an immediate forward/backward use pair of one edge into its own
+/// wire, matching the reference wire splitter's standalone slit loops.
+fn split_backtrack_cycles(
+    cycles: Vec<Vec<(usize, bool)>>,
+    pieces: &[UvPiece],
+) -> Vec<Vec<(usize, bool)>> {
+    let directed = |(pi, forward): (usize, bool)| {
+        let ends = pieces[pi].ends;
+        if forward { ends } else { (ends.1, ends.0) }
+    };
+    let raw_forward = |(pi, forward): (usize, bool)| forward == pieces[pi].face_forward;
+    let inverse = |a: (usize, bool), b: (usize, bool)| {
+        pieces[a.0].piece == pieces[b.0].piece
+            && raw_forward(a) != raw_forward(b)
+            && directed(a).0 == directed(b).1
+            && directed(a).1 == directed(b).0
+    };
+    let mut out = Vec::new();
+    for cycle in cycles {
+        let mut work = cycle.clone();
+        let mut loops = Vec::new();
+        loop {
+            let n = work.len();
+            if n < 2 {
+                break;
+            }
+            let mut found = None;
+            for i in 0..n {
+                let j = (i + 1) % n;
+                if inverse(work[i], work[j]) {
+                    found = Some((i, j));
+                    break;
+                }
+            }
+            let Some((i, j)) = found else {
+                break;
+            };
+            if n == 2 {
+                loops.push(work.clone());
+                work.clear();
+                break;
+            }
+            if j == i + 1 {
+                let first = work.remove(i);
+                let second = work.remove(i);
+                loops.push(vec![first, second]);
+            } else {
+                let Some(last) = work.pop() else { break };
+                let first = work.remove(0);
+                loops.push(vec![last, first]);
+            }
+        }
+        if !work.is_empty() {
+            loops.push(work);
+        } else if loops.is_empty() {
+            loops.push(cycle);
+        }
+        out.extend(loops);
+    }
+    out
+}
+
+/// Splits a traced cycle at repeated seam-branch nodes into the simple
+/// boundary loops the reference wires preserve (touching outer and hole
+/// boundaries stay separate wires; periodic copies keep distinct nodes).
+fn split_touching_cycles(
+    cycles: Vec<Vec<(usize, bool)>>,
+    pieces: &[UvPiece],
+    periods: (f64, f64),
+) -> Vec<Vec<(usize, bool)>> {
+    type Node = (usize, i64, i64);
+    let branch = |value: f64, period: f64| -> i64 {
+        if period <= 0.0 {
+            0
+        } else {
+            ((value / period) * 1.0e6).round() as i64
+        }
+    };
+    let node = |vertex: usize, uv: (f64, f64)| -> Node {
+        (vertex, branch(uv.0, periods.0), branch(uv.1, periods.1))
+    };
+    let mut out = Vec::new();
+    for cycle in cycles {
+        let mut path: Vec<(usize, bool)> = Vec::new();
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut index: std::collections::BTreeMap<Node, usize> = std::collections::BTreeMap::new();
+        let mut loops = Vec::new();
+        let mut valid = true;
+        for &(pi, forward) in &cycle {
+            let ends = pieces[pi].ends;
+            let uv = pieces[pi].uv;
+            let (v0, v1, uv0, uv1) = if forward {
+                (ends.0, ends.1, uv.0, uv.1)
+            } else {
+                (ends.1, ends.0, uv.1, uv.0)
+            };
+            let n0 = node(v0, uv0);
+            let n1 = node(v1, uv1);
+            if nodes.is_empty() {
+                nodes.push(n0);
+                index.insert(n0, 0);
+            } else if nodes.last().copied() != Some(n0) {
+                valid = false;
+                break;
+            }
+            if n0 == n1 {
+                loops.push(vec![(pi, forward)]);
+                continue;
+            }
+            if let Some(&pos) = index.get(&n1) {
+                path.push((pi, forward));
+                let sub = path.split_off(pos);
+                if !sub.is_empty() {
+                    loops.push(sub);
+                }
+                nodes.truncate(pos + 1);
+                index.clear();
+                for (i, &node) in nodes.iter().enumerate() {
+                    index.insert(node, i);
+                }
+            } else {
+                path.push((pi, forward));
+                let pos = nodes.len();
+                nodes.push(n1);
+                index.insert(n1, pos);
+            }
+        }
+        if !valid || !path.is_empty() || loops.is_empty() {
+            out.push(cycle);
+        } else {
+            out.extend(loops);
+        }
+    }
+    out
 }
 
 /// Signed uv area per traced cycle (chord shoelace + exact circular
@@ -9652,6 +9790,74 @@ mod table_split {
             });
             sec_piece_rows.push(edge_row);
             sec_piece_vs.push(vs);
+        }
+        // Split edge pieces at every section vertex lying on their span so
+        // the region graph and the built edges share the same paves.
+        {
+            let tol = t.linear.max(1.0e-7) * 10.0;
+            let points = split.points.clone();
+            let old_edges = std::mem::take(&mut split.edges);
+            let old_rows = std::mem::take(&mut edge_piece_rows);
+            let old_vs = std::mem::take(&mut edge_piece_vs);
+            let old_orig = std::mem::take(&mut edge_piece_orig);
+            for (index, piece) in old_edges.into_iter().enumerate() {
+                let (lo, hi) = if piece.range.0 <= piece.range.1 {
+                    (piece.range.0, piece.range.1)
+                } else {
+                    (piece.range.1, piece.range.0)
+                };
+                let span = hi - lo;
+                let mut cuts: Vec<(f64, usize)> = Vec::new();
+                if span > 1.0e-12 {
+                    for (vid, &pt) in points.iter().enumerate() {
+                        if vid == piece.ends.0 || vid == piece.ends.1 {
+                            continue;
+                        }
+                        if let Ok((param, dist)) =
+                            ocad_geom::project::curve_closest_point(&piece.curve, (lo, hi), pt)
+                            && dist <= tol
+                            && param > lo + span * 1.0e-9
+                            && param < hi - span * 1.0e-9
+                        {
+                            cuts.push((param, vid));
+                        }
+                    }
+                    cuts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    cuts.dedup_by(|a, b| (a.0 - b.0).abs() <= span * 1.0e-9);
+                }
+                if cuts.is_empty() {
+                    split.edges.push(piece);
+                    edge_piece_rows.push(old_rows[index]);
+                    edge_piece_vs.push(old_vs[index]);
+                    edge_piece_orig.push(old_orig[index]);
+                    continue;
+                }
+                let mut chain: Vec<(f64, usize)> = Vec::with_capacity(cuts.len() + 2);
+                chain.push((piece.range.0, piece.ends.0));
+                if piece.range.0 <= piece.range.1 {
+                    chain.extend(cuts.iter().copied());
+                } else {
+                    chain.extend(cuts.iter().rev().copied());
+                }
+                chain.push((piece.range.1, piece.ends.1));
+                for pair in chain.windows(2) {
+                    let (ta, va) = pair[0];
+                    let (tb, vb) = pair[1];
+                    if (tb - ta).abs() <= 1.0e-12 {
+                        continue;
+                    }
+                    split.edges.push(EdgePiece {
+                        curve: piece.curve.clone(),
+                        edge: piece.edge,
+                        side: piece.side,
+                        range: (ta, tb),
+                        ends: (va, vb),
+                    });
+                    edge_piece_rows.push(old_rows[index]);
+                    edge_piece_vs.push(old_vs[index]);
+                    edge_piece_orig.push(old_orig[index]);
+                }
+            }
         }
         {
             let ns = split.sections.len();

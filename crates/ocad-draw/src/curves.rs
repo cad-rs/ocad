@@ -142,14 +142,35 @@ fn circle_at(center: Point3<f64>, normal: Vector3<f64>, radius: f64) -> Result<C
     Circle3::try_new(center, x, y, radius).map_err(|e| format!("{e:?}"))
 }
 
-/// The default X direction of the reference's point+normal frame (the
-/// cross-crossed product).
+/// The default X direction of the reference's point+normal frame: the
+/// direction perpendicular to `normal` with a zero coordinate in the
+/// smallest component axis (the reference `gp_Ax2(P, V)` rule, also
+/// ported as `Ax2::from_direction` in rocct).
 fn default_x_dir(normal: Vector3<f64>) -> Vector3<f64> {
-    let cross = Vector3::z().cross(&normal);
-    if cross.norm() < 1e-12 {
+    let n = normal.normalize();
+    let (a, b, c) = (n.x, n.y, n.z);
+    let (aa, ba, ca) = (a.abs(), b.abs(), c.abs());
+    let d = if ba <= aa && ba <= ca {
+        if aa > ca {
+            Vector3::new(-c, 0.0, a)
+        } else {
+            Vector3::new(c, 0.0, -a)
+        }
+    } else if aa <= ba && aa <= ca {
+        if ba > ca {
+            Vector3::new(0.0, -c, b)
+        } else {
+            Vector3::new(0.0, c, -b)
+        }
+    } else if aa > ba {
+        Vector3::new(-b, a, 0.0)
+    } else {
+        Vector3::new(b, -a, 0.0)
+    };
+    if d.norm() <= 1.0e-14 {
         Vector3::x()
     } else {
-        cross.cross(&normal).normalize()
+        d.normalize()
     }
 }
 

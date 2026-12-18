@@ -740,25 +740,26 @@ fn boundary_cuts(
             for i in 0..n {
                 if let (Some((ua, _)), Some((ub, _))) = (uvs[i], uvs[i + 1])
                     && (ub - ua).abs() > std::f64::consts::PI
+                    && let (Some(fa), Some(fb)) = (seam(ts[i]), seam(ts[i + 1]))
+                    && fa * fb < 0.0
                 {
                     let mut a = ts[i];
                     let mut b = ts[i + 1];
-                    if let Some(mut fa) = seam(a) {
-                        for _ in 0..70 {
-                            let m = 0.5 * (a + b);
-                            let Some(fm) = seam(m) else { break };
-                            if (fm <= 0.0) == (fa <= 0.0) {
-                                a = m;
-                                fa = fm;
-                            } else {
-                                b = m;
-                            }
-                            if (b - a).abs() < 1.0e-14 * (1.0 + m.abs()) {
-                                break;
-                            }
+                    let mut fa = fa;
+                    for _ in 0..70 {
+                        let m = 0.5 * (a + b);
+                        let Some(fm) = seam(m) else { break };
+                        if (fm <= 0.0) == (fa <= 0.0) {
+                            a = m;
+                            fa = fm;
+                        } else {
+                            b = m;
                         }
-                        cuts.push(0.5 * (a + b));
+                        if (b - a).abs() < 1.0e-14 * (1.0 + m.abs()) {
+                            break;
+                        }
                     }
+                    cuts.push(0.5 * (a + b));
                 }
             }
         }
@@ -855,6 +856,7 @@ fn boundary_cuts(
 
 /// Splits one curve into its pieces inside both domains; answers the
 /// pieces' parameter intervals.
+#[allow(clippy::too_many_arguments)]
 fn clip_curve(
     curve: &FfCurve,
     d1: &Domain,
@@ -863,23 +865,39 @@ fn clip_curve(
     eps_uv: f64,
     merge_tol: f64,
     intrinsic: &[f64],
+    use_d1: bool,
+    use_d2: bool,
 ) -> Vec<(f64, f64)> {
     let Some((t0, t1)) = curve.param_range(world) else {
         return Vec::new();
     };
     let period = curve.closed_period((t0, t1));
-    let cuts = boundary_cuts(curve, &[d1, d2], t0, t1, merge_tol, intrinsic);
+    let mut domains: Vec<&Domain> = Vec::new();
+    if use_d1 {
+        domains.push(d1);
+    }
+    if use_d2 {
+        domains.push(d2);
+    }
+    let cuts = boundary_cuts(curve, &domains, t0, t1, merge_tol, intrinsic);
     let inside_at = |t: f64| -> bool {
-        let Some((u1, v1)) = uv_of(curve, d1, t) else {
-            return false;
-        };
-        if !in_rect(d1, u1, v1, eps_uv) {
-            return false;
+        if use_d1 {
+            let Some((u1, v1)) = uv_of(curve, d1, t) else {
+                return false;
+            };
+            if !in_rect(d1, u1, v1, eps_uv) {
+                return false;
+            }
         }
-        let Some((u2, v2)) = uv_of(curve, d2, t) else {
-            return false;
-        };
-        in_rect(d2, u2, v2, eps_uv)
+        if use_d2 {
+            let Some((u2, v2)) = uv_of(curve, d2, t) else {
+                return false;
+            };
+            if !in_rect(d2, u2, v2, eps_uv) {
+                return false;
+            }
+        }
+        true
     };
     let mut pieces: Vec<(f64, f64)> = Vec::new();
     match period {
@@ -1262,12 +1280,31 @@ fn spline_section_curves(
     };
     let world = pair_world_box(engine, f1, f2);
     let eps_uv = 1.0e-7f64.max(my_tol * 0.5);
+    let boundary_tol = (curve_tol * 10.0).max(1.0e-6);
     let mut curves = Vec::new();
     for sc in &source_curves {
         let Some(fc) = ff_curve_of(sc) else {
             continue;
         };
-        let pieces = clip_curve(&fc, &d1, &d2, world, eps_uv, my_tol.max(1.0e-9), &[]);
+        let Some(curve_range) = fc.param_range(world) else {
+            continue;
+        };
+        if curve_on_face_boundary(engine, f1, &fc, curve_range, boundary_tol)
+            || curve_on_face_boundary(engine, f2, &fc, curve_range, boundary_tol)
+        {
+            continue;
+        }
+        let pieces = clip_curve(
+            &fc,
+            &d1,
+            &d2,
+            world,
+            eps_uv,
+            my_tol.max(1.0e-9),
+            &[],
+            true,
+            true,
+        );
         let curve3 = fc.to_curve3();
         for (a, b) in pieces {
             if b - a <= my_tol.max(1.0e-9) {
@@ -1284,6 +1321,106 @@ fn spline_section_curves(
     }
     let span = (world.1 - world.0).norm();
     split_mutual_section_crossings(curves, span * 1.0e-7, curve_tol)
+}
+
+/// Whether a face bounded by one non-degenerate edge has the section curve
+/// along that edge; clipping such a curve to the face's UV rectangle would
+/// only add artificial tangency cuts.
+fn curve_carries_single_edge_boundary(
+    engine: &SplitEngine,
+    face_row: RowId,
+    curve: &FfCurve,
+    range: (f64, f64),
+    tol: f64,
+) -> bool {
+    let row = engine.table.row(face_row);
+    let Some(body) = engine.bodies.get(row.operand as usize) else {
+        return false;
+    };
+    let face = ocad_topo::FaceId(row.source);
+    let Some(loops) = body.topo().face_loops(face) else {
+        return false;
+    };
+    let mut edges = loops
+        .iter()
+        .flat_map(|lp| lp.uses.iter())
+        .filter(|use_| body.edge(use_.edge).is_ok_and(|g| !g.degenerated));
+    let Some(first) = edges.next() else {
+        return false;
+    };
+    if edges.next().is_some() {
+        return false;
+    }
+    let Ok(edge) = body.edge(first.edge) else {
+        return false;
+    };
+    for k in 0..=16 {
+        let t = range.0 + (range.1 - range.0) * (k as f64) / 16.0;
+        let Some(p) = curve.point(t) else {
+            return false;
+        };
+        if !p.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let Ok((_, dist)) = ocad_geom::project::curve_closest_point(&edge.curve, edge.range, p)
+        else {
+            return false;
+        };
+        if dist > tol {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the section curve sampling stays on the face's existing boundary
+/// edges (its intersection with the other face is then carried by those
+/// edges, not by a new section row).
+fn curve_on_face_boundary(
+    engine: &SplitEngine,
+    face_row: RowId,
+    curve: &FfCurve,
+    range: (f64, f64),
+    tol: f64,
+) -> bool {
+    let row = engine.table.row(face_row);
+    let Some(body) = engine.bodies.get(row.operand as usize) else {
+        return false;
+    };
+    let face = ocad_topo::FaceId(row.source);
+    let Some(loops) = body.topo().face_loops(face) else {
+        return false;
+    };
+    let edges: Vec<(Curve3, (f64, f64))> = loops
+        .iter()
+        .flat_map(|lp| lp.uses.iter())
+        .filter_map(|use_| {
+            let g = body.edge(use_.edge).ok()?;
+            (!g.degenerated).then_some((g.curve.clone(), g.range))
+        })
+        .collect();
+    if edges.is_empty() {
+        return false;
+    }
+    let mut checked = 0usize;
+    for k in 0..=16 {
+        let t = range.0 + (range.1 - range.0) * (k as f64) / 16.0;
+        let Some(p) = curve.point(t) else {
+            return false;
+        };
+        if !p.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let near = edges.iter().any(|(edge_curve, edge_range)| {
+            ocad_geom::project::curve_closest_point(edge_curve, *edge_range, p)
+                .is_ok_and(|(_, dist)| dist <= tol)
+        });
+        if !near {
+            return false;
+        }
+        checked += 1;
+    }
+    checked > 0
 }
 
 /// Splits section curves of one face pair at their mutual 3D crossings.
@@ -1590,7 +1727,8 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
         let generic2 = plane_view(&surface2).is_none() && surface2.analytic_primitive().is_none();
         if matches!(surface1, ocad_brep::Surface::Spline(_))
             || matches!(surface2, ocad_brep::Surface::Spline(_))
-            || (generic1 && generic2)
+            || generic1
+            || generic2
         {
             let curves = if plane_view(&surface1).is_some() && plane_view(&surface2).is_some() {
                 planar_spline_section_curves(engine, f1, f2, &surface1, &surface2, fuzzy)
@@ -1678,7 +1816,24 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
             } else {
                 Vec::new()
             };
-            let pieces = clip_curve(&fc, &d1, &d2, world, eps_uv, my_tol.max(1.0e-9), &intrinsic);
+            let boundary_tol = (curve_tol * 10.0).max(1.0e-6);
+            let on_boundary1 = fc.param_range(world).is_some_and(|range| {
+                curve_carries_single_edge_boundary(engine, f1, &fc, range, boundary_tol)
+            });
+            let on_boundary2 = fc.param_range(world).is_some_and(|range| {
+                curve_carries_single_edge_boundary(engine, f2, &fc, range, boundary_tol)
+            });
+            let pieces = clip_curve(
+                &fc,
+                &d1,
+                &d2,
+                world,
+                eps_uv,
+                my_tol.max(1.0e-9),
+                &intrinsic,
+                !on_boundary1,
+                !on_boundary2,
+            );
             let cylinder_sphere_pair = (k1 == SurfaceKind::Cylinder && k2 == SurfaceKind::Sphere)
                 || (k1 == SurfaceKind::Sphere && k2 == SurfaceKind::Cylinder);
             let curve3 = fc.to_curve3();

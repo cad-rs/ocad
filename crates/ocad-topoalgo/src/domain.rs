@@ -1842,35 +1842,12 @@ pub fn count_ray_crossing(
                     span = tau; // full circle (endpoints coincide within tolerance)
                 }
                 let dv = v - vc;
-                if dv.abs() > r - t.linear {
-                    if (dv.abs() - r).abs() > t.linear {
-                        return Ok(0);
-                    }
-                    // Grazing +u ray (the point's v sits at the circle's
-                    // tangent height): retry with the +v ray, whose
-                    // crossing test is the same math with u and v swapped.
-                    let du_r = u - uc;
-                    if du_r.abs() > r - t.linear {
-                        if (du_r.abs() - r).abs() <= t.linear {
-                            return Err(DomainError::Unsupported);
-                        }
-                        return Ok(0);
-                    }
-                    let dv_r = (r * r - du_r * du_r).sqrt();
-                    let mut count_r = 0;
-                    for cand in [vc + dv_r, vc - dv_r] {
-                        let ac = ocad_math::deterministic::atan2(cand - vc, du_r);
-                        let mut off = (ac - a0) * winding;
-                        off = off.rem_euclid(tau);
-                        let on_start = off <= t.angular || (tau - off) <= t.angular;
-                        let in_span = off < span - t.angular;
-                        if (on_start || in_span) && cand > v + t.linear {
-                            count_r += 1;
-                        }
-                    }
-                    return Ok(count_r);
+                if dv.abs() > r + t.linear {
+                    return Ok(0);
                 }
-                let du = (r * r - dv * dv).sqrt();
+                // A tangent ray meets the circle in two coincident roots,
+                // which the arc-membership loop counts as an even pair.
+                let du = (r * r - dv * dv).max(0.0).sqrt();
                 let mut count = 0;
                 for cand in [uc + du, uc - du] {
                     let ac = ocad_math::deterministic::atan2(dv, cand - uc);

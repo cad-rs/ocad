@@ -8677,3 +8677,31 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
   边/面/环拓扑切分.
 
 **验证**: `cargo xtask ci` 绿; `asserttopology` 注入 runner 通过 pinned slice; `bcommon_simple` 81/83、`bcut_simple` 102/110、`bfuse_simple` 86/102 通过拓扑断言; `bcut_complex` B1/C2 通过.
+
+## 96. Simple 网格拓扑对齐补片 (2026-12-18)
+
+### 96.1 参考与根因 (规则 6)
+
+- 圆默认标架: OCCT `gp_Ax2(P, N)` 的参考轴选择规则 (rocct `libs/rocct-kernel/src/math/gp/gp.rs::Ax2::from_direction` 为同形移植), 替代此前 `Z×N` 自造公式; 修正 `bcommon_simple/I9` 圆参数起点差异导致的边/顶点切分.
+- 平面圆弧射线奇偶: `domain.rs` 的 grazing 分支曾对单条边改换 +v 射线, 与同 loop 其余边的 +u 射线混用破坏奇偶; 改为同一 +u 射线处理相切双根 (同点重根计偶数 0), 修正 `ring` 扇形外 1° 点被误判为域内导致的 `bfuse_simple/E4/J9` 主圆柱 seam 误切.
+- FF 通用求交: `Revolution` 等非解析面与解析面组合原先落进空分支; 按 `march_imp_param` 路径纳入 generic 分支, 并按参考对落在既存边界边上的 section 曲线跳过 (G6 的 Revolution 轮廓弧), 修正 `bcut_simple/G6`.
+- FF 周期 seam 二分: `boundary_cuts` 只在周期 seam 两侧符号严格相反时二分, 排除闭合曲线端点零值样本造成的伪 seam 切点 (`bcommon_simple/J2`).
+- FF 面边界裁剪: 参考 `IntTools_FaceFace` 按真实面边拓扑分类交线, 且 `CorrectPlaneBoundaries` 只对 Cylinder/Cone/Torus 放大平面 UV 矩形 (不含 Sphere; rocct `libs/rocct-algo/src/bop/int_tools/face_face.rs` 同形移植). 我们的域裁剪用 UV 包围矩形近似面域, 当交线与单边面域的唯一边界边完全重合 (ZI1/ZI3 平面圆盘盖与截面圆) 时, 矩形切点会产生伪裁剪; 现仅在面仅有一条非退化边界边且交线采样全在该边上时跳过该面的矩形域裁剪, 保留另一面的正常裁剪。**偏离**: 未移植参考的完整面边拓扑裁剪, 以该受限条件避免影响矩形面/多边面的既有裁剪.
+- 解析 plane-cylinder 截面圆标架: 参考结果保留圆柱自身 `x_dir/y_dir` (OCCT `IntAna` 圆截面参数化), 不再按平面法向重造 `in_plane_frame`; 修正 `bfuse_simple/K7/K9` 圆柱 seam 与既有圆弧端点重合时的额外顶点. `intersect.rs` 的周期 admits 区间在无显式 seam cut 时合并首尾跨 0/2π 段, 保持跨 seam 角窗口的弧为单段.
+- Builder 拓扑细节:
+  - 全局细分仅使用被 region cycle 实际引用的顶点端点, 避免无关分裂点切割 seam;
+  - 退化极边按 result piece 各自建边, 不再按极点合并 (`bcut_simple/A4/G4`);
+  - 既有 `all_closed` 分环限定于切触闭合圆边 (参考的 tangent circles), 不拆分 ZE7 的闭合样条边环;
+  - Fuse 仅在恰好两个单侧 cell、key 互不相交且各自闭壳时保留两个壳/实体 (U7/U8 的线接触), 其余仍按外边界组装;
+  - 平面相切 cycle 与周期面包围的 section 环按 seam-branch 节点拆分 (H9/ZD9/ZE7/ZF1), 并对立即正反同一 piece 的 slit 拆独立 wire (Z2/W6/Y1).
+  - `split_from_engine` 在 section 顶点落在边 piece 内部时切分边 piece, 使区域图与 Builder pave 一致 (ZD9 的两实体、ZE7/8/9/ZF1 的环面 wire).
+- 圆角与缝合:
+  - `blend` 的 cut+fuse 近似结果调用既有 `ocad_healing::unify_same_domain` (OCCT `ShapeUpgrade_UnifySameDomain` / rocct 移植), 得到参考 7 面圆角体 (K2–K9);
+  - `ocad_healing::sew` 按 OCCT `BRepBuilderAPI_Sewing::Cutting/CreateCuttingNodes` 及 rocct port 的切割语义, 在顶点缝焊后按落在边上的已焊顶点切分边, 再合并重合子边 (L9/M1); DRAW `sewing` 输出按参考 `CreateSewedShape`: 不包 solid, 单面 shell 退化为裸 face.
+- DRAW 命令补齐/一致性: `shell_body` 仅复制 shell 实际使用的顶点/边/面且不包 solid; `add` 对 shell_only 目标在 reversed orientation 时翻转 shell face-use sense 并包 solid (ZP4); 新增 `emptycopy`; `revol` 支持 wire 输入生成 shell-only 结果 (ZP7).
+
+### 96.2 结果与挂账
+
+- 拓扑断言通过: `bcommon_simple 83/83`, `bcut_simple 110/110`, `bfuse_simple 102/102`, `bopcommon_simple 374/374 (4 skip)`, `bopcut_simple 375/375 (4 skip)`, `boptuc_simple 373/373`, `bopfuse_simple 374/375`。
+- 剩余: `bopfuse_simple/ZP6` (三个互相垂直 `ptorus` 的 fuse; 参考脚本自身标注 TODO CR33225 面积挂账; 我方 torus 周期 u/v 面域环分解仍与参考 12 面/36 边/12 顶点不一致, 需按 torus 双周期面域专项对齐)。
+- complex/非布尔网格参考拓扑仍待后续补齐并推进。

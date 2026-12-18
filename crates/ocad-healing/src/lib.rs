@@ -3049,8 +3049,12 @@ pub fn sew(bodies: &[&Body], options: &HealingOptions) -> Result<SewResult, Heal
         source_vertex_map.push(map);
     }
     let merged_vertices = total_vertices.saturating_sub(root_to_vertex.len());
+    let result_points: Vec<(VertexId, Point3<f64>)> = root_to_vertex
+        .iter()
+        .map(|(&root, &vertex)| (vertex, points[root]))
+        .collect();
     let mut edge_base: Vec<usize> = Vec::with_capacity(bodies.len());
-    let mut edge_maps: Vec<EdgeMap> = Vec::new();
+    let mut edge_maps: Vec<Vec<EdgeMap>> = Vec::new();
     let mut merged_edges: Vec<MergedEdge> = Vec::new();
     let mut edge_candidates: BTreeMap<(VertexId, VertexId), Vec<usize>> = BTreeMap::new();
     let mut merged_edge_count = 0usize;
@@ -3072,102 +3076,143 @@ pub fn sew(bodies: &[&Body], options: &HealingOptions) -> Result<SewResult, Heal
                 let id = out
                     .add_degenerated_edge(start, geometry.tolerance.max(t.linear))
                     .ok_or(HealError::Rebuild("degenerated edge"))?;
-                edge_maps.push(EdgeMap {
+                edge_maps.push(vec![EdgeMap {
                     edge: id,
                     reversed: false,
                     copy_pcurves: true,
-                });
+                }]);
                 continue;
             }
-            let key = if start.0 <= end.0 {
-                (start, end)
+            // Split the edge at every sewn vertex lying on its curve, as the
+            // reference cutting pass does before edge merging.
+            let (lo, hi) = if geometry.range.0 <= geometry.range.1 {
+                (geometry.range.0, geometry.range.1)
             } else {
-                (end, start)
+                (geometry.range.1, geometry.range.0)
             };
-            let mut chosen: Option<(usize, bool, f64)> = None;
-            if let Some(candidates) = edge_candidates.get(&key) {
-                for &candidate_index in candidates {
-                    let candidate = &merged_edges[candidate_index];
-                    let same_direction = candidate.start == start && candidate.end == end;
-                    let reverse_direction = candidate.start == end && candidate.end == start;
-                    let mut options_for_candidate = Vec::new();
-                    if same_direction {
-                        options_for_candidate.push(false);
+            let span = hi - lo;
+            let mut cuts: Vec<(f64, VertexId)> = Vec::new();
+            if span > 1.0e-12
+                && let (Ok(start_point), Ok(end_point)) = (out.point(start), out.point(end))
+            {
+                let split_tol = tolerance.max(geometry.tolerance);
+                for &(vid, pt) in &result_points {
+                    if vid == start || vid == end {
+                        continue;
                     }
-                    if reverse_direction && (!same_direction || start == end) {
-                        options_for_candidate.push(true);
+                    if (pt - start_point).norm() <= tolerance
+                        || (pt - end_point).norm() <= tolerance
+                    {
+                        continue;
                     }
-                    for reversed in options_for_candidate {
-                        if let Some(deviation) = curve_deviation(
-                            &geometry.curve,
-                            geometry.range,
-                            &candidate.curve,
-                            candidate.range,
-                            reversed,
-                        ) {
-                            if deviation <= tolerance
-                                && chosen.is_none_or(|(_, _, best)| deviation < best)
-                            {
-                                chosen = Some((candidate_index, reversed, deviation));
+                    if let Ok((param, dist)) =
+                        ocad_geom::project::curve_closest_point(&geometry.curve, (lo, hi), pt)
+                        && dist <= split_tol
+                        && param > lo + span * 1.0e-9
+                        && param < hi - span * 1.0e-9
+                    {
+                        cuts.push((param, vid));
+                    }
+                }
+                cuts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                cuts.dedup_by(|a, b| (a.0 - b.0).abs() <= span * 1.0e-9);
+            }
+            let mut chain: Vec<(f64, VertexId)> = Vec::with_capacity(cuts.len() + 2);
+            chain.push((geometry.range.0, start));
+            if geometry.range.0 <= geometry.range.1 {
+                chain.extend(cuts.iter().copied());
+            } else {
+                chain.extend(cuts.iter().rev().copied());
+            }
+            chain.push((geometry.range.1, end));
+            let mut piece_maps = Vec::with_capacity(chain.len().saturating_sub(1));
+            for pair in chain.windows(2) {
+                let (ta, va) = pair[0];
+                let (tb, vb) = pair[1];
+                if (tb - ta).abs() <= 1.0e-12 {
+                    continue;
+                }
+                let key = if va.0 <= vb.0 { (va, vb) } else { (vb, va) };
+                let mut chosen: Option<(usize, bool, f64)> = None;
+                if let Some(candidates) = edge_candidates.get(&key) {
+                    for &candidate_index in candidates {
+                        let candidate = &merged_edges[candidate_index];
+                        let same_direction = candidate.start == va && candidate.end == vb;
+                        let reverse_direction = candidate.start == vb && candidate.end == va;
+                        let mut options_for_candidate = Vec::new();
+                        if same_direction {
+                            options_for_candidate.push(false);
+                        }
+                        if reverse_direction && (!same_direction || va == vb) {
+                            options_for_candidate.push(true);
+                        }
+                        for reversed in options_for_candidate {
+                            if let Some(deviation) = curve_deviation(
+                                &geometry.curve,
+                                (ta, tb),
+                                &candidate.curve,
+                                candidate.range,
+                                reversed,
+                            ) {
+                                if deviation <= tolerance
+                                    && chosen.is_none_or(|(_, _, best)| deviation < best)
+                                {
+                                    chosen = Some((candidate_index, reversed, deviation));
+                                }
                             }
                         }
                     }
                 }
-            }
-            if let Some((candidate_index, reversed, deviation)) = chosen {
-                let candidate = &merged_edges[candidate_index];
-                max_deviation = max_deviation.max(deviation);
-                let copy_pcurves =
-                    !reversed && ranges_close(geometry.range, candidate.range, t.linear);
-                edge_maps.push(EdgeMap {
-                    edge: candidate.edge,
-                    reversed,
-                    copy_pcurves,
-                });
-                merged_edge_count += 1;
-                continue;
-            }
-            let start_point = out
-                .point(start)
-                .map_err(|_| HealError::Missing("sewn vertex"))?;
-            let end_point = out
-                .point(end)
-                .map_err(|_| HealError::Missing("sewn vertex"))?;
-            let p0 = geometry.curve.point(geometry.range.0).ok();
-            let p1 = geometry.curve.point(geometry.range.1).ok();
-            let endpoint_gap = match (p0, p1) {
-                (Some(p0), Some(p1)) => {
-                    let forward = (p0 - start_point).norm().max((p1 - end_point).norm());
-                    let reversed = (p0 - end_point).norm().max((p1 - start_point).norm());
-                    forward.min(reversed)
+                if let Some((candidate_index, reversed, deviation)) = chosen {
+                    let candidate = &merged_edges[candidate_index];
+                    max_deviation = max_deviation.max(deviation);
+                    let copy_pcurves =
+                        !reversed && ranges_close((ta, tb), candidate.range, t.linear);
+                    piece_maps.push(EdgeMap {
+                        edge: candidate.edge,
+                        reversed,
+                        copy_pcurves,
+                    });
+                    merged_edge_count += 1;
+                    continue;
                 }
-                _ => 0.0,
-            };
-            max_deviation = max_deviation.max(endpoint_gap);
-            let edge_tolerance = geometry.tolerance.max(t.linear).max(endpoint_gap);
-            let new_edge = out
-                .add_edge(
-                    start,
-                    end,
-                    geometry.curve.clone(),
-                    geometry.range,
-                    edge_tolerance,
-                )
-                .ok_or(HealError::Rebuild("sewn edge"))?;
-            let merged_index = merged_edges.len();
-            merged_edges.push(MergedEdge {
-                edge: new_edge,
-                start,
-                end,
-                curve: geometry.curve.clone(),
-                range: geometry.range,
-            });
-            edge_candidates.entry(key).or_default().push(merged_index);
-            edge_maps.push(EdgeMap {
-                edge: new_edge,
-                reversed: false,
-                copy_pcurves: true,
-            });
+                let start_point = out
+                    .point(va)
+                    .map_err(|_| HealError::Missing("sewn vertex"))?;
+                let end_point = out
+                    .point(vb)
+                    .map_err(|_| HealError::Missing("sewn vertex"))?;
+                let p0 = geometry.curve.point(ta).ok();
+                let p1 = geometry.curve.point(tb).ok();
+                let endpoint_gap = match (p0, p1) {
+                    (Some(p0), Some(p1)) => {
+                        let forward = (p0 - start_point).norm().max((p1 - end_point).norm());
+                        let reversed = (p0 - end_point).norm().max((p1 - start_point).norm());
+                        forward.min(reversed)
+                    }
+                    _ => 0.0,
+                };
+                max_deviation = max_deviation.max(endpoint_gap);
+                let edge_tolerance = geometry.tolerance.max(t.linear).max(endpoint_gap);
+                let new_edge = out
+                    .add_edge(va, vb, geometry.curve.clone(), (ta, tb), edge_tolerance)
+                    .ok_or(HealError::Rebuild("sewn edge"))?;
+                let merged_index = merged_edges.len();
+                merged_edges.push(MergedEdge {
+                    edge: new_edge,
+                    start: va,
+                    end: vb,
+                    curve: geometry.curve.clone(),
+                    range: (ta, tb),
+                });
+                edge_candidates.entry(key).or_default().push(merged_index);
+                piece_maps.push(EdgeMap {
+                    edge: new_edge,
+                    reversed: false,
+                    copy_pcurves: true,
+                });
+            }
+            edge_maps.push(piece_maps);
         }
     }
     let mut new_faces = Vec::new();
@@ -3187,18 +3232,29 @@ pub fn sew(bodies: &[&Body], options: &HealingOptions) -> Result<SewResult, Heal
             for lp in loops {
                 let mut uses = Vec::with_capacity(lp.uses.len());
                 for use_ in &lp.uses {
-                    let entry = edge_maps
+                    let entries = edge_maps
                         .get(edge_base[body_index] + use_.edge.0 as usize)
                         .ok_or(HealError::Missing("sewn edge map"))?;
-                    let sense = if entry.reversed {
-                        use_.sense.flipped()
-                    } else {
-                        use_.sense
+                    let mut push_piece = |entry: &EdgeMap| {
+                        let sense = if entry.reversed {
+                            use_.sense.flipped()
+                        } else {
+                            use_.sense
+                        };
+                        uses.push(ocad_topo::EdgeUse {
+                            edge: entry.edge,
+                            sense,
+                        });
                     };
-                    uses.push(ocad_topo::EdgeUse {
-                        edge: entry.edge,
-                        sense,
-                    });
+                    if use_.sense.is_forward() {
+                        for entry in entries {
+                            push_piece(entry);
+                        }
+                    } else {
+                        for entry in entries.iter().rev() {
+                            push_piece(entry);
+                        }
+                    }
                 }
                 new_loops.push(Loop { uses });
             }
@@ -3214,8 +3270,12 @@ pub fn sew(bodies: &[&Body], options: &HealingOptions) -> Result<SewResult, Heal
             out.set_face_outer(new_face, geometry.outer.clone())
                 .map_err(|_| HealError::Rebuild("sewn face outer bounds"))?;
             for pcurve in &geometry.pcurves {
-                let Some(entry) = edge_maps.get(edge_base[body_index] + pcurve.edge.0 as usize)
+                let Some(entries) = edge_maps.get(edge_base[body_index] + pcurve.edge.0 as usize)
                 else {
+                    dropped_pcurves += 1;
+                    continue;
+                };
+                let Some(entry) = (entries.len() == 1).then(|| &entries[0]) else {
                     dropped_pcurves += 1;
                     continue;
                 };

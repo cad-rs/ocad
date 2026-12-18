@@ -142,8 +142,12 @@ fn make_fillet(body: &Body, edge_shape: &Body, radius: f64) -> Result<Body, Stri
     let tol = crate::bodies::t();
     let base = boolean_with_builder(BoolOp::Cut, body, &corner_block, &tol)
         .map_err(|e: BoolError| format!("blend: {e}"))?;
-    boolean_with_builder(BoolOp::Fuse, &base, &cylinder, &tol)
-        .map_err(|e: BoolError| format!("blend: {e}"))
+    let fused = boolean_with_builder(BoolOp::Fuse, &base, &cylinder, &tol)
+        .map_err(|e: BoolError| format!("blend: {e}"))?;
+    let options = ocad_healing::HealingOptions::new(tol);
+    Ok(ocad_healing::unify_same_domain(&fused, &options)
+        .map(|repair| repair.body)
+        .unwrap_or(fused))
 }
 
 pub fn blend(session: &mut Session, args: &[String]) -> Result<String, String> {

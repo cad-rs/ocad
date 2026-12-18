@@ -130,6 +130,55 @@ pub fn sewing(session: &mut Session, args: &[String]) -> Result<String, String> 
     let mut options = HealingOptions::new(crate::bodies::t());
     options.sew_tolerance = tol;
     let result = sew(&refs, &options).map_err(|e| format!("sewing: {e}"))?;
-    session.set_shape(name, result.body);
+    session.set_shape(name, reference_sewed_body(&result.body));
     Ok(String::new())
+}
+
+/// Mirrors the reference sewing output shape: shells are exposed without
+/// solid wrapping, and a single-face shell collapses to its bare face.
+fn reference_sewed_body(body: &ocad_brep::Body) -> ocad_brep::Body {
+    use ocad_topo::{EdgeId, FaceId, ShellId, VertexId};
+    let topo = body.topo();
+    let mut out = ocad_brep::Body::new();
+    for i in 0..topo.len_vertices() {
+        let p = body.point(VertexId(i as u32)).unwrap_or_default();
+        out.add_vertex(p);
+    }
+    for i in 0..topo.len_edges() {
+        let edge = EdgeId(i as u32);
+        let (Some(start), Some(end)) = (topo.edge_start(edge), topo.edge_end(edge)) else {
+            continue;
+        };
+        let Ok(g) = body.edge(edge) else {
+            continue;
+        };
+        if g.degenerated {
+            out.add_degenerated_edge(start, g.tolerance);
+        } else {
+            out.add_edge(start, end, g.curve.clone(), g.range, g.tolerance);
+        }
+    }
+    for i in 0..topo.len_faces() {
+        let face = FaceId(i as u32);
+        let loops = topo.face_loops(face).unwrap_or(&[]).to_vec();
+        let Ok(g) = body.face(face) else {
+            continue;
+        };
+        let built = out.add_face(loops, g.surface.clone(), g.sense, g.tolerance);
+        let _ = out.set_face_window(built, g.window);
+        let _ = out.set_face_outer(built, g.outer.clone());
+        for pcurve in &g.pcurves {
+            let _ = out.add_face_pcurve(built, pcurve.clone());
+        }
+    }
+    for i in 0..topo.len_shells() {
+        let shell = ShellId(i as u32);
+        let faces = topo.shell_faces(shell).unwrap_or(&[]);
+        if faces.len() <= 1 {
+            continue;
+        }
+        let tolerance = body.shell_tolerance(shell).unwrap_or(0.0);
+        out.add_shell(faces.to_vec(), tolerance);
+    }
+    out
 }

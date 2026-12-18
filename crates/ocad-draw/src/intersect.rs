@@ -1412,21 +1412,21 @@ fn periodic_admitted_intervals(
                 }
             }
         }
-        let cut_at_seam = seg_cuts
-            .iter()
-            .any(|&c| c <= 1.0e-10 || (TAU - c).abs() <= 1.0e-10);
-        if !cut_at_seam && split.len() >= 2 {
-            let first = split[0];
-            let last = split[split.len() - 1];
-            if first.0 <= 1.0e-10 && (last.1 - TAU).abs() <= 1.0e-10 {
-                let merged = (last.0, TAU + first.1);
-                let mut out = Vec::with_capacity(split.len() - 1);
-                out.push(merged);
-                out.extend(split[1..split.len() - 1].iter().copied());
-                split = out;
-            }
-        }
         intervals = split;
+    }
+    let cut_at_seam = seg_cuts
+        .iter()
+        .any(|&c| c <= 1.0e-10 || (TAU - c).abs() <= 1.0e-10);
+    if !cut_at_seam && intervals.len() >= 2 {
+        let first = intervals[0];
+        let last = intervals[intervals.len() - 1];
+        if first.0 <= 1.0e-10 && (last.1 - TAU).abs() <= 1.0e-10 {
+            let merged = (last.0, TAU + first.1);
+            let mut out = Vec::with_capacity(intervals.len() - 1);
+            out.push(merged);
+            out.extend(intervals[1..intervals.len() - 1].iter().copied());
+            intervals = out;
+        }
     }
     intervals
 }

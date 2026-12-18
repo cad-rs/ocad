@@ -72,8 +72,9 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
     let Some(base) = session.shape(&args[1]) else {
         return Err("Syntax error".to_string());
     };
-    if base.topo().len_faces() == 0 {
-        return Err("revol: base shape has no face".to_string());
+    let has_face = base.topo().len_faces() > 0;
+    if !has_face && base.topo().len_edges() == 0 {
+        return Err("revol: base shape has no profile".to_string());
     }
     let p = triple_at(session, args, 2)?;
     let d = triple_at(session, args, 5)?;
@@ -94,13 +95,59 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
         angle = std::f64::consts::TAU;
     }
     let shift = rigid_about(origin, axis, angle);
-    let face = FaceId(0);
-    let face_geometry = base.face(face).map_err(|e| e.to_string())?.clone();
-    let loops = base
-        .topo()
-        .face_loops(face)
-        .ok_or("revol: missing loops")?
-        .to_vec();
+    let face_geometry = if has_face {
+        Some(base.face(FaceId(0)).map_err(|e| e.to_string())?.clone())
+    } else {
+        None
+    };
+    let loops = if has_face {
+        base.topo()
+            .face_loops(FaceId(0))
+            .ok_or("revol: missing loops")?
+            .to_vec()
+    } else {
+        let uses: Vec<EdgeUse> = (0..base.topo().len_edges() as u32)
+            .map(|index| EdgeUse {
+                edge: EdgeId(index),
+                sense: Sense::Forward,
+            })
+            .collect();
+        vec![Loop { uses }]
+    };
+    let profile_normal = if has_face {
+        None
+    } else {
+        let mut acc = Vector3::zeros();
+        let mut first: Option<Point3<f64>> = None;
+        let mut last_end: Option<Point3<f64>> = None;
+        for lp in &loops {
+            for use_ in &lp.uses {
+                let edge = use_.edge;
+                let (Some(start), Some(end)) =
+                    (base.topo().edge_start(edge), base.topo().edge_end(edge))
+                else {
+                    continue;
+                };
+                let p0 = base.point(start).map_err(|e| e.to_string())?;
+                let p1 = base.point(end).map_err(|e| e.to_string())?;
+                if first.is_none() {
+                    first = Some(p0);
+                }
+                acc += p0.coords.cross(&p1.coords);
+                last_end = Some(p1);
+            }
+        }
+        if let (Some(a), Some(b)) = (first, last_end)
+            && (a - b).norm() > TOL
+        {
+            acc += b.coords.cross(&a.coords);
+        }
+        let norm = acc.norm();
+        if !norm.is_finite() || norm <= 1.0e-12 {
+            return Err("revol: degenerate profile".to_string());
+        }
+        Some(acc / norm)
+    };
 
     let mut builder = BodyBuilder::new();
     let mut vpool: Vec<(Point3<f64>, VertexId)> = Vec::new();
@@ -271,10 +318,12 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
                 -edge_tangent
             };
             let outward_normal = {
-                let n = if face_geometry.sense {
-                    plane_normal_of(&face_geometry.surface)?
-                } else {
-                    -plane_normal_of(&face_geometry.surface)?
+                let n = match &face_geometry {
+                    Some(geometry) => {
+                        let normal = plane_normal_of(&geometry.surface)?;
+                        if geometry.sense { normal } else { -normal }
+                    }
+                    None => profile_normal.ok_or("revol: degenerate profile")?,
                 };
                 loop_tangent.cross(&n)
             };
@@ -407,7 +456,7 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
         }
     }
 
-    if !full {
+    if !full && let Some(face_geometry) = &face_geometry {
         // Start and end caps: the profile face at u=0 and its rotated copy.
         let mut sample_sum = Vector3::zeros();
         let mut sample_n = 0usize;
@@ -544,9 +593,11 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
             &t(),
         )
         .map_err(|e| format!("revol: shell {e}"))?;
-    builder
-        .add_solid(shell)
-        .map_err(|e| format!("revol: {e}"))?;
+    if has_face {
+        builder
+            .add_solid(shell)
+            .map_err(|e| format!("revol: {e}"))?;
+    }
     session.set_shape(&args[0], builder.build());
     Ok(String::new())
 }

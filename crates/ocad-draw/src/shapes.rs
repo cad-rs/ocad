@@ -88,50 +88,97 @@ pub(crate) fn vertex_body(body: &Body, vertex: VertexId) -> Result<Body, String>
 }
 
 /// One body holding only `shell` of `body` (faces carried with their
-/// shell-level sense).
+/// shell-level sense, no solid wrapper).
 pub(crate) fn shell_body(body: &Body, shell: ocad_topo::ShellId) -> Result<Body, String> {
     let topo = body.topo();
-    let mut b = ocad_build::BodyBuilder::new();
-    for k in 0..topo.len_vertices() {
-        let p = body.point(VertexId(k as u32)).map_err(|e| e.to_string())?;
-        b.add_vertex(p);
-    }
-    for k in 0..topo.len_edges() {
-        let edge = EdgeId(k as u32);
-        let (Some(start), Some(end)) = (topo.edge_start(edge), topo.edge_end(edge)) else {
-            return Err("edge without endpoints".to_string());
-        };
-        let geometry = body.edge(edge).map_err(|e| e.to_string())?.clone();
-        if geometry.degenerated {
-            b.add_degenerated_edge(start, &t())
-                .map_err(|e| e.to_string())?;
-            continue;
-        }
-        // External-data convention: store the window as read.
-        b.add_edge_unchecked(geometry.curve, geometry.range, start, end, t().linear)
-            .map_err(|e| e.to_string())?;
-    }
     let face_uses: Vec<FaceUse> = topo
         .shell_faces(shell)
         .ok_or("shell without faces")?
         .to_vec();
+    let mut used_edges: std::collections::BTreeSet<EdgeId> = std::collections::BTreeSet::new();
+    let mut used_vertices: std::collections::BTreeSet<VertexId> = std::collections::BTreeSet::new();
+    for use_ in &face_uses {
+        for lp in topo.face_loops(use_.face).unwrap_or(&[]) {
+            for edge_use in &lp.uses {
+                used_edges.insert(edge_use.edge);
+                if let Some(v) = topo.edge_start(edge_use.edge) {
+                    used_vertices.insert(v);
+                }
+                if let Some(v) = topo.edge_end(edge_use.edge) {
+                    used_vertices.insert(v);
+                }
+            }
+        }
+    }
+    let t = t();
+    let mut b = ocad_build::BodyBuilder::new();
+    let mut vmap: std::collections::BTreeMap<VertexId, VertexId> =
+        std::collections::BTreeMap::new();
+    for vid in used_vertices {
+        let p = body.point(vid).map_err(|e| e.to_string())?;
+        vmap.insert(vid, b.add_vertex(p));
+    }
+    let mut emap: std::collections::BTreeMap<EdgeId, EdgeId> = std::collections::BTreeMap::new();
+    for eid in used_edges {
+        let (Some(start), Some(end)) = (topo.edge_start(eid), topo.edge_end(eid)) else {
+            return Err("edge without endpoints".to_string());
+        };
+        let geometry = body.edge(eid).map_err(|e| e.to_string())?.clone();
+        let ns = vmap[&start];
+        let ne = vmap[&end];
+        let id = if geometry.degenerated {
+            b.add_degenerated_edge(ns, &t).map_err(|e| e.to_string())?
+        } else {
+            b.add_edge_unchecked(geometry.curve, geometry.range, ns, ne, geometry.tolerance)
+                .map_err(|e| e.to_string())?
+        };
+        emap.insert(eid, id);
+    }
+    let mut remapped_faces = Vec::with_capacity(face_uses.len());
     for use_ in &face_uses {
         let geometry = body.face(use_.face).map_err(|e| e.to_string())?.clone();
-        let loops: Vec<Loop> = topo.face_loops(use_.face).unwrap_or(&[]).to_vec();
-        b.add_face(geometry.surface, geometry.sense, loops, &t())
+        let loops: Vec<Loop> = topo
+            .face_loops(use_.face)
+            .unwrap_or(&[])
+            .iter()
+            .map(|lp| Loop {
+                uses: lp
+                    .uses
+                    .iter()
+                    .filter_map(|edge_use| {
+                        emap.get(&edge_use.edge).map(|&edge| ocad_topo::EdgeUse {
+                            edge,
+                            sense: edge_use.sense,
+                        })
+                    })
+                    .collect(),
+            })
+            .collect();
+        let face = b
+            .add_face(geometry.surface, geometry.sense, loops, &t)
             .map_err(|e| e.to_string())?;
-    }
-    let remapped: Vec<FaceUse> = face_uses
-        .iter()
-        .enumerate()
-        .map(|(k, use_)| FaceUse {
-            face: FaceId(k as u32),
+        let _ = b.set_face_window(face, geometry.window);
+        let _ = b.set_face_outer(face, geometry.outer);
+        for pcurve in &geometry.pcurves {
+            if let Some(&edge) = emap.get(&pcurve.edge) {
+                let _ = b.add_face_pcurve_with_sense(
+                    face,
+                    edge,
+                    pcurve.curve.clone(),
+                    pcurve.range,
+                    pcurve.sense,
+                );
+            }
+        }
+        remapped_faces.push(FaceUse {
+            face,
             sense: use_.sense,
-        })
-        .collect();
-    let new_shell = b.add_shell(remapped, &t()).map_err(|e| e.to_string())?;
-    b.add_solid(new_shell).map_err(|e| e.to_string())?;
-    Ok(b.build())
+        });
+    }
+    b.add_shell(remapped_faces, &t).map_err(|e| e.to_string())?;
+    let mut out = b.build();
+    out.orientation = body.orientation;
+    Ok(out)
 }
 
 /// The children of one type letter: a `Vec` of (sub-body, count).

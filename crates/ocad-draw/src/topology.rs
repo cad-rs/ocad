@@ -327,6 +327,20 @@ pub fn compound(session: &mut Session, args: &[String]) -> Result<String, String
     Ok(String::new())
 }
 
+/// OCCT `emptycopy result shape`: an empty copy at the source's
+/// orientation; later `add` commands populate it.
+pub fn emptycopy(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 2 {
+        return Err("Syntax error".to_string());
+    }
+    let mut body = Body::new();
+    if let Some(source) = session.shape(&args[1]) {
+        body.orientation = source.orientation;
+    }
+    session.set_shape(&args[0], body);
+    Ok(String::new())
+}
+
 /// OCCT `shape name type`: an empty typed shape. The flat arena carries
 /// only the empty body; later `add` commands populate it.
 pub fn shape(session: &mut Session, args: &[String]) -> Result<String, String> {
@@ -535,6 +549,67 @@ pub(crate) fn loop_area_vector(body: &Body, loop_: &Loop) -> Vector3<f64> {
     acc * 0.5
 }
 
+/// Rebuilds a body with every shell face-use orientation flipped.
+fn reverse_shell_orientations(body: &Body) -> Body {
+    let topo = body.topo();
+    let mut out = Body::new();
+    for k in 0..topo.len_vertices() as u32 {
+        let p = body.point(VertexId(k)).unwrap_or_else(|_| Point3::origin());
+        out.add_vertex(p);
+    }
+    for k in 0..topo.len_edges() as u32 {
+        let edge = EdgeId(k);
+        let (Some(start), Some(end)) = (topo.edge_start(edge), topo.edge_end(edge)) else {
+            continue;
+        };
+        let Ok(geometry) = body.edge(edge) else {
+            continue;
+        };
+        if geometry.degenerated {
+            out.add_degenerated_edge(start, geometry.tolerance);
+        } else {
+            out.add_edge(
+                start,
+                end,
+                geometry.curve.clone(),
+                geometry.range,
+                geometry.tolerance,
+            );
+        }
+    }
+    for k in 0..topo.len_faces() as u32 {
+        let face = FaceId(k);
+        let loops = topo.face_loops(face).unwrap_or(&[]).to_vec();
+        let Ok(geometry) = body.face(face) else {
+            continue;
+        };
+        let built = out.add_face(
+            loops,
+            geometry.surface.clone(),
+            geometry.sense,
+            geometry.tolerance,
+        );
+        let _ = out.set_face_window(built, geometry.window);
+        let _ = out.set_face_outer(built, geometry.outer.clone());
+        let _ = out.set_face_pcurves(built, geometry.pcurves.clone());
+    }
+    for k in 0..topo.len_shells() as u32 {
+        let shell = ShellId(k);
+        let uses: Vec<FaceUse> = topo
+            .shell_faces(shell)
+            .unwrap_or(&[])
+            .iter()
+            .map(|use_| FaceUse {
+                face: use_.face,
+                sense: use_.sense.flipped(),
+            })
+            .collect();
+        let tolerance = body.shell_tolerance(shell).unwrap_or(0.0);
+        out.add_shell(uses, tolerance);
+    }
+    out
+}
+
 /// OCCT `add what where` — `what` (a wire or edge body) joins `where` (a
 /// face) as one more boundary loop. A reversed whole-shape flag on `what`
 /// flips the loop's traversal (the hole side of the corpus's annulus
@@ -555,6 +630,11 @@ pub fn add(session: &mut Session, args: &[String]) -> Result<String, String> {
             && where_.topo().len_shells() == 0
             && where_.topo().len_solids() == 0;
         let shell_only = what.topo().len_shells() > 0 && what.topo().len_solids() == 0;
+        let what = if shell_only && what.orientation.is_reversed() {
+            reverse_shell_orientations(&what)
+        } else {
+            what
+        };
         let mut merged = merge_bodies(&[where_.clone(), what]);
         merged.orientation = where_.orientation;
         if target_empty && shell_only {

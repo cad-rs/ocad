@@ -2213,7 +2213,7 @@ fn plane_cylinder(
         // tangency and emptiness are impossible in this configuration).
         let gap = (cy.origin() - pl.origin()).dot(&n);
         let center = cy.origin() - gap * n;
-        let (x_dir, y_dir) = in_plane_frame(n);
+        let (x_dir, y_dir) = (cy.x_dir(), cy.y_dir());
         match Circle3::try_new(center, x_dir, y_dir, cy.radius()) {
             Ok(circle) => Ok(SurfacePairResult::Curves(vec![SectionCurve::Circle(
                 circle,

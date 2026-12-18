@@ -564,12 +564,18 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             }
         }
     }
-
-    // Split every used piece at the global vertices lying inside its
-    // span, then weld the sub-pieces into result edges. Coincident split
-    // rows can otherwise carry overlapping edges with different
-    // intermediate vertices; subdividing at the shared vertices makes the
-    // welded graph consistent.
+    let used_points: BTreeSet<usize> = used_pieces
+        .iter()
+        .flat_map(|&piece| {
+            let (p0, p1) = split.piece_ends(piece);
+            [p0, p1]
+        })
+        .collect();
+    // Split every used piece at the used vertices lying inside its span,
+    // then weld the sub-pieces into result edges. Coincident split rows
+    // can otherwise carry overlapping edges with different intermediate
+    // vertices; subdividing at the shared vertices makes the welded graph
+    // consistent.
     struct SubPiece {
         curve: Curve3,
         range: (f64, f64),
@@ -584,7 +590,6 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         let (p0, p1) = split.piece_ends(piece);
         let curve = split.piece_curve(piece);
         let range = split.piece_range(piece);
-        let q0 = split.point(p0);
         let degenerate =
             p0 == p1 && ((range.1 - range.0).abs() <= 1.0e-12 || matches!(curve, Curve3::Line(_)));
         let section = piece < split.sections.len();
@@ -594,10 +599,11 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             let hi = range.0.max(range.1);
             let span = hi - lo;
             let tol = (t.linear.max(1.0e-7) * 10.0).max(1.0e-6);
-            for (vid, &pt) in split.points.iter().enumerate() {
+            for &vid in &used_points {
                 if vid == p0 || vid == p1 {
                     continue;
                 }
+                let pt = split.point(vid);
                 if let Ok((param, dist)) =
                     ocad_geom::project::curve_closest_point(&curve, (lo, hi), pt)
                     && dist <= tol
@@ -647,7 +653,6 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 subs.push(idx);
             }
         }
-        let _ = q0;
     }
 
     // Weld sub-pieces into result edges. A sub-piece maps to (edge, flipped).
@@ -661,9 +666,11 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         let curve = &sp.curve;
         let range = sp.range;
         let degenerate = sp.degenerate;
-        let q0 = split.point(p0);
         let key: EdgeKey = if degenerate {
-            vec![quantize(q0)]
+            // Degenerate pole edges are distinct per result piece: keeping
+            // them per use matches the reference's wire topology rather
+            // than collapsing same-pole occurrences into one edge.
+            Vec::new()
         } else {
             let span = range.1 - range.0;
             let mut samples = Vec::new();
@@ -676,7 +683,9 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             samples.sort();
             samples
         };
-        if let Some(&(edge, master_ends)) = edge_keys.get(&key) {
+        if !key.is_empty()
+            && let Some(&(edge, master_ends)) = edge_keys.get(&key)
+        {
             let mut flip = false;
             if !degenerate {
                 let (m0, m1) = master_ends;
@@ -769,7 +778,24 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                     }
                 }
             }
-            loops.push(Loop { uses });
+            let all_closed = uses.len() > 1
+                && uses.iter().all(|u| {
+                    let body = builder.peek();
+                    let topo = body.topo();
+                    topo.edge_start(u.edge) == topo.edge_end(u.edge)
+                        && body
+                            .edge(u.edge)
+                            .is_ok_and(|g| matches!(g.curve, Curve3::Circle(_)))
+                });
+            if all_closed {
+                // Closed boundary edges touching at one vertex (tangent
+                // circles) stay distinct wires in the reference result.
+                for use_ in uses {
+                    loops.push(Loop { uses: vec![use_] });
+                }
+            } else {
+                loops.push(Loop { uses });
+            }
         }
         let sample = region.sample;
         // Circular extrusion walls carry the analytic cylinder geometry: the
@@ -1104,34 +1130,92 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
                     *cell_counts.entry(*face).or_insert(0) += 1;
                 }
             }
-            let mut occurrences: BTreeSet<(FaceId, bool)> = BTreeSet::new();
+            let mut cell_faces: Vec<Vec<(FaceId, bool)>> = Vec::new();
             for cell in &fuse.cells {
-                for &(face, flip) in cell.faces.iter().chain(cell.voids.iter().flatten()) {
-                    if cell_counts.get(&face) == Some(&1) {
-                        occurrences.insert((face, flip));
+                let mut seen = BTreeSet::new();
+                let faces: Vec<(FaceId, bool)> = cell
+                    .faces
+                    .iter()
+                    .chain(cell.voids.iter().flatten())
+                    .copied()
+                    .filter(|(face, _)| cell_counts.get(face) == Some(&1) && seen.insert(*face))
+                    .collect();
+                cell_faces.push(faces);
+            }
+            // Two operand-only cells (touching along a lower-dimensional
+            // edge, or disjoint) stay separate shells when each closes on
+            // its own and no face belongs to both.
+            let mut separate_cells = fuse.cells.len() == 2
+                && fuse.cells[0].sides.len() == 1
+                && fuse.cells[1].sides.len() == 1
+                && fuse.cells[0].sides != fuse.cells[1].sides
+                && fuse.cells[0]
+                    .key
+                    .iter()
+                    .all(|face| !fuse.cells[1].key.contains(face))
+                && cell_faces.iter().all(|faces| !faces.is_empty());
+            if separate_cells {
+                let mut used = BTreeSet::new();
+                for faces in &cell_faces {
+                    if faces.iter().any(|(face, _)| !used.insert(*face)) {
+                        separate_cells = false;
+                        break;
                     }
                 }
             }
-            let components = assemble_shells(
-                &occurrences,
-                &fuse.faces,
-                &fuse.body,
-                &BTreeSet::new(),
-                None,
-            );
-            for component in components {
-                let mut seen = BTreeSet::new();
-                let shell: Vec<(FaceId, bool)> = component
-                    .into_iter()
-                    .filter(|(face, _)| seen.insert(*face))
-                    .collect();
-                if shell.is_empty() {
-                    continue;
+            if separate_cells {
+                for faces in &cell_faces {
+                    let occurrence: BTreeSet<(FaceId, bool)> = faces.iter().copied().collect();
+                    let components = assemble_shells(
+                        &occurrence,
+                        &fuse.faces,
+                        &fuse.body,
+                        &BTreeSet::new(),
+                        None,
+                    );
+                    if components.len() != 1 || components[0].len() != faces.len() {
+                        separate_cells = false;
+                        break;
+                    }
                 }
-                for &(face, flip) in &shell {
-                    selected_faces.entry(face).or_insert(flip);
+            }
+            if separate_cells {
+                for faces in cell_faces {
+                    for &(face, flip) in &faces {
+                        selected_faces.entry(face).or_insert(flip);
+                    }
+                    shell_groups.push((faces, Vec::new()));
                 }
-                shell_groups.push((shell, Vec::new()));
+            } else {
+                let mut occurrences: BTreeSet<(FaceId, bool)> = BTreeSet::new();
+                for cell in &fuse.cells {
+                    for &(face, flip) in cell.faces.iter().chain(cell.voids.iter().flatten()) {
+                        if cell_counts.get(&face) == Some(&1) {
+                            occurrences.insert((face, flip));
+                        }
+                    }
+                }
+                let components = assemble_shells(
+                    &occurrences,
+                    &fuse.faces,
+                    &fuse.body,
+                    &BTreeSet::new(),
+                    None,
+                );
+                for component in components {
+                    let mut seen = BTreeSet::new();
+                    let shell: Vec<(FaceId, bool)> = component
+                        .into_iter()
+                        .filter(|(face, _)| seen.insert(*face))
+                        .collect();
+                    if shell.is_empty() {
+                        continue;
+                    }
+                    for &(face, flip) in &shell {
+                        selected_faces.entry(face).or_insert(flip);
+                    }
+                    shell_groups.push((shell, Vec::new()));
+                }
             }
         }
         BoolOp::Cut | BoolOp::Common => {

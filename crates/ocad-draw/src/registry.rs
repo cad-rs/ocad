@@ -794,6 +794,11 @@ impl Registry {
                     handler: topology::shape,
                 },
                 Command {
+                    name: "emptycopy",
+                    bind: None,
+                    handler: topology::emptycopy,
+                },
+                Command {
                     name: "bopaddpcs",
                     bind: Some(Bind::Arg),
                     handler: topology::bopaddpcs,
