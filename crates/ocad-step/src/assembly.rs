@@ -1271,18 +1271,49 @@ pub(crate) fn operator_fields(entity: &Entity, field_count: usize) -> Option<&[P
     (fields.len() == field_count).then_some(fields)
 }
 
-/// Resolves a `CARTESIAN_TRANSFORMATION_OPERATOR_3D` into the rigid
-/// transform that maps child coordinates into the parent's (the reference
-/// reads the operator through its transformation maker and inverts it into
-/// a location; the net semantics are `p_parent = origin + [x y z] ·
-/// p_child`). Unset axes default to x/y/z like the reference's defaults.
-/// The scale is dimensionless and must be 1: the kernel places assemblies
-/// with rigid transforms only, so a scaled operator is a rejection, not a
-/// silent identity.
-pub(crate) fn parse_operator_placement(
+/// A proper similarity transform parsed from a
+/// `CARTESIAN_TRANSFORMATION_OPERATOR_3D`: `p' = translation + scale * R * p`
+/// with a right-handed orthonormal rotation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Similarity3 {
+    /// Rotation matrix (proper orthonormal).
+    pub(crate) rotation: Matrix3<f64>,
+    /// Positive uniform scale factor.
+    pub(crate) scale: f64,
+    /// Translation vector.
+    pub(crate) translation: Vector3<f64>,
+}
+
+impl Similarity3 {
+    /// Applies the similarity to a point.
+    pub(crate) fn point(self, point: Point3<f64>) -> Point3<f64> {
+        Point3::from(self.translation + self.rotation * (point.coords * self.scale))
+    }
+
+    /// Rotates a direction or vector (length preserved).
+    pub(crate) fn direction(self, direction: Vector3<f64>) -> Vector3<f64> {
+        self.rotation * direction
+    }
+
+    /// The rigid transform when the scale is one, else `None`.
+    pub(crate) fn rigid(self) -> Option<Rigid3> {
+        if (self.scale - 1.0).abs() <= 1e-9 {
+            Some(Rigid3 {
+                rotation: self.rotation,
+                translation: self.translation,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Parses a `CARTESIAN_TRANSFORMATION_OPERATOR_3D` allowing a positive
+/// uniform scale.
+pub(crate) fn parse_similarity_operator(
     entity: &Entity,
     file: &MappedFile,
-) -> Result<Rigid3, &'static str> {
+) -> Result<Similarity3, &'static str> {
     const UNIT: f64 = 1e-9;
     if !entity
         .keyword
@@ -1307,8 +1338,8 @@ pub(crate) fn parse_operator_placement(
         _ => 1.0,
     };
     let axis3 = operator_axis(params.get(4), file, axis1.cross(&axis2))?;
-    if !scale.is_finite() || (scale - 1.0).abs() > UNIT {
-        return Err("scaled placement operator");
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("invalid placement operator scale");
     }
     for (a, b) in [(axis1, axis2), (axis1, axis3), (axis2, axis3)] {
         if a.norm() - 1.0 > UNIT || b.norm() - 1.0 > UNIT || a.dot(&b).abs() > UNIT {
@@ -1319,10 +1350,27 @@ pub(crate) fn parse_operator_placement(
     if (rotation.determinant() - 1.0).abs() > UNIT {
         return Err("left-handed placement operator");
     }
-    Ok(Rigid3 {
+    Ok(Similarity3 {
         rotation,
+        scale,
         translation: origin.coords,
     })
+}
+
+/// Resolves a `CARTESIAN_TRANSFORMATION_OPERATOR_3D` into the rigid
+/// transform that maps child coordinates into the parent's (the reference
+/// reads the operator through its transformation maker and inverts it into
+/// a location; the net semantics are `p_parent = origin + [x y z] ·
+/// p_child`). Unset axes default to x/y/z like the reference's defaults.
+/// The scale is dimensionless and must be 1: the kernel places assemblies
+/// with rigid transforms only, so a scaled operator is a rejection, not a
+/// silent identity.
+pub(crate) fn parse_operator_placement(
+    entity: &Entity,
+    file: &MappedFile,
+) -> Result<Rigid3, &'static str> {
+    let similarity = parse_similarity_operator(entity, file)?;
+    similarity.rigid().ok_or("scaled placement operator")
 }
 
 /// The direction an operator axis slot references, or the default when the

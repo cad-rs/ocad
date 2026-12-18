@@ -1190,6 +1190,8 @@ pub struct GeometryMapper {
     in_progress: BTreeSet<u64>,
     /// File unit factors resolved before geometry mapping.
     units: FileUnits,
+    /// Next synthetic entity id for replicated swept-surface bases.
+    next_synthetic: u64,
 }
 
 impl GeometryMapper {
@@ -1205,6 +1207,13 @@ impl GeometryMapper {
         self.units = extracted.units;
         self.file.units = extracted.units;
         self.file.uncertainty_mm = extracted.uncertainty_mm;
+        self.next_synthetic = self
+            .instances
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
         let ids: Vec<u64> = self.instances.keys().copied().collect();
         for id in ids {
             self.resolve(id);
@@ -1477,6 +1486,10 @@ impl GeometryMapper {
                 WireframeRepresentationKind::EdgeBased
             };
             self.record_wireframe_representation(id, &params, kind)
+        } else if has("curve_replica") && simple {
+            self.map_curve_replica(id, &params)
+        } else if has("surface_replica") && simple {
+            self.map_surface_replica(id, &params)
         } else if is_unsupported_geometry(&groups) {
             Err(Skip::UnsupportedGeometry)
         } else if has("advanced_face") || has("face_surface") {
@@ -3142,6 +3155,202 @@ impl GeometryMapper {
         Ok(())
     }
 
+    fn synthetic_curve_id(&mut self, curve: MappedCurve) -> u64 {
+        let id = self.next_synthetic;
+        self.next_synthetic = self.next_synthetic.saturating_add(1);
+        self.built.insert(id, Built::Curve(curve));
+        id
+    }
+
+    fn replica_operator_axis(
+        &mut self,
+        slot: Option<&Param>,
+        default: Vector3<f64>,
+    ) -> Result<Vector3<f64>, Skip> {
+        let Some(Param::Reference(id)) = slot else {
+            return Ok(default);
+        };
+        match self.resolved_direction(*id) {
+            Some(MappedDirection::D3(direction)) => Ok(direction),
+            _ => Err(Skip::Bad("unresolved replica operator axis")),
+        }
+    }
+
+    fn replica_transform(
+        &mut self,
+        operator_id: u64,
+    ) -> Result<crate::assembly::Similarity3, Skip> {
+        let Some(operator) = self.instances.get(&operator_id).cloned() else {
+            return Err(Skip::Bad("missing replica transformation"));
+        };
+        if !operator
+            .keyword
+            .split('&')
+            .any(|group| group.eq_ignore_ascii_case("cartesian_transformation_operator_3d"))
+        {
+            return Err(Skip::Bad("replica transformation is not a 3D operator"));
+        }
+        let params = crate::assembly::operator_fields(&operator, 5)
+            .ok_or(Skip::Bad("invalid replica operator attributes"))?;
+        let axis1 = self.replica_operator_axis(params.first(), Vector3::new(1.0, 0.0, 0.0))?;
+        let axis2 = self.replica_operator_axis(params.get(1), Vector3::new(0.0, 1.0, 0.0))?;
+        let origin_id = params.get(2).and_then(|param| match param {
+            Param::Reference(id) => Some(*id),
+            _ => None,
+        });
+        let Some(origin_id) = origin_id else {
+            return Err(Skip::Bad("unresolved replica operator origin"));
+        };
+        let origin = match self.point_of(origin_id)? {
+            MappedPoint::P3(point) => point,
+            MappedPoint::P2(_) => return Err(Skip::Bad("replica operator origin is 2D")),
+        };
+        let scale = match params.get(3) {
+            Some(Param::Real(value)) => *value,
+            Some(Param::Int(value)) => *value as f64,
+            _ => 1.0,
+        };
+        let axis3 = self.replica_operator_axis(params.get(4), axis1.cross(&axis2))?;
+        let unit = 1e-9;
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(Skip::Bad("invalid replica operator scale"));
+        }
+        for (a, b) in [(axis1, axis2), (axis1, axis3), (axis2, axis3)] {
+            if a.norm() - 1.0 > unit || b.norm() - 1.0 > unit || a.dot(&b).abs() > unit {
+                return Err(Skip::Bad("non-orthonormal replica operator"));
+            }
+        }
+        let rotation = nalgebra::Matrix3::from_columns(&[axis1, axis2, axis3]);
+        if (rotation.determinant() - 1.0).abs() > unit {
+            return Err(Skip::Bad("left-handed replica operator"));
+        }
+        Ok(crate::assembly::Similarity3 {
+            rotation,
+            scale,
+            translation: origin.coords,
+        })
+    }
+
+    fn map_curve_replica(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let parent_id = ref_id(params.get(1))?;
+        let operator_id = ref_id(params.get(2))?;
+        self.resolve(parent_id);
+        let parent = match self.built.get(&parent_id) {
+            Some(Built::Curve(curve)) => curve.clone(),
+            _ => return Err(Skip::Bad("curve replica parent is not a 3D curve")),
+        };
+        let transform = self.replica_transform(operator_id)?;
+        let replicated = replicate_curve(&parent, transform, 0)
+            .ok_or(Skip::Bad("curve replica transform failed"))?;
+        self.built.insert(id, Built::Curve(replicated));
+        Ok(())
+    }
+
+    fn map_surface_replica(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let parent_id = ref_id(params.get(1))?;
+        let operator_id = ref_id(params.get(2))?;
+        self.resolve(parent_id);
+        let parent = match self.built.get(&parent_id) {
+            Some(Built::Surface(surface)) => surface.clone(),
+            _ => return Err(Skip::Bad("surface replica parent is not a surface")),
+        };
+        let transform = self.replica_transform(operator_id)?;
+        let replicated = self.replicate_surface(&parent, transform, 0)?;
+        self.built.insert(id, Built::Surface(replicated));
+        Ok(())
+    }
+
+    fn replicate_surface(
+        &mut self,
+        surface: &MappedSurface,
+        transform: crate::assembly::Similarity3,
+        depth: usize,
+    ) -> Result<MappedSurface, Skip> {
+        if depth > 16 {
+            return Err(Skip::Bad("surface replica nested too deeply"));
+        }
+        let scale = transform.scale;
+        Ok(match surface {
+            MappedSurface::Plane(plane) => {
+                let rigid = transform.rigid().ok_or(Skip::UnsupportedGeometry)?;
+                MappedSurface::Plane(plane.transformed(&rigid.to_math()))
+            }
+            MappedSurface::Cylinder(cylinder) => {
+                let rigid = transform.rigid().ok_or(Skip::UnsupportedGeometry)?;
+                MappedSurface::Cylinder(cylinder.transformed(&rigid.to_math()))
+            }
+            MappedSurface::Cone(cone) => {
+                let rigid = transform.rigid().ok_or(Skip::UnsupportedGeometry)?;
+                MappedSurface::Cone(cone.transformed(&rigid.to_math()))
+            }
+            MappedSurface::Sphere(sphere) => MappedSurface::Sphere(
+                Sphere::try_new(
+                    transform.point(sphere.center()),
+                    direction_or_err(transform.direction(sphere.x_dir()))?,
+                    direction_or_err(transform.direction(sphere.y_dir()))?,
+                    direction_or_err(transform.direction(sphere.z_dir()))?,
+                    sphere.radius() * scale,
+                )
+                .map_err(|_| Skip::Bad("replicated sphere did not validate"))?,
+            ),
+            MappedSurface::Torus(torus) => MappedSurface::Torus(
+                Torus::try_new(
+                    transform.point(torus.center()),
+                    direction_or_err(transform.direction(torus.x_dir()))?,
+                    direction_or_err(transform.direction(torus.y_dir()))?,
+                    direction_or_err(transform.direction(torus.z_dir()))?,
+                    torus.major_radius() * scale,
+                    torus.minor_radius() * scale,
+                )
+                .map_err(|_| Skip::Bad("replicated torus did not validate"))?,
+            ),
+            MappedSurface::Spline(surface) => {
+                let controls = surface
+                    .controls()
+                    .iter()
+                    .map(|control| {
+                        let point = transform.point(Point3::new(control.x, control.y, control.z));
+                        Vector4::new(point.x, point.y, point.z, control.w)
+                    })
+                    .collect();
+                MappedSurface::Spline(
+                    BSplineSurface::try_new(
+                        surface.degree_u(),
+                        surface.degree_v(),
+                        surface.knots_u().to_vec(),
+                        surface.knots_v().to_vec(),
+                        controls,
+                    )
+                    .map_err(|_| Skip::Bad("replicated spline surface did not validate"))?,
+                )
+            }
+            MappedSurface::Revolution { basis, axis } => {
+                let mapped = self.mapped_curve_of(*basis)?;
+                let replicated = replicate_curve(&mapped, transform, depth + 1)
+                    .ok_or(Skip::Bad("replicated revolution basis failed"))?;
+                let basis_id = self.synthetic_curve_id(replicated);
+                MappedSurface::Revolution {
+                    basis: basis_id,
+                    axis: Axis1Frame {
+                        origin: transform.point(axis.origin),
+                        dir: direction_or_err(transform.direction(axis.dir))?,
+                    },
+                }
+            }
+            MappedSurface::Extrusion { basis, direction } => {
+                let mapped = self.mapped_curve_of(*basis)?;
+                let replicated = replicate_curve(&mapped, transform, depth + 1)
+                    .ok_or(Skip::Bad("replicated extrusion basis failed"))?;
+                let basis_id = self.synthetic_curve_id(replicated);
+                MappedSurface::Extrusion {
+                    basis: basis_id,
+                    direction: direction_or_err(transform.direction(*direction))?,
+                }
+            }
+            MappedSurface::Offset { .. } => return Err(Skip::UnsupportedGeometry),
+        })
+    }
+
     /// `OFFSET_CURVE_3D(name, basis_curve, distance, self_intersect,
     /// ref_direction)`: the distance converts from the file's length unit,
     /// the reference direction is normalized, and the self-intersection flag
@@ -3555,6 +3764,121 @@ fn project_mapped_curve3(curve: &MappedCurve, p: Point3<f64>) -> Option<f64> {
     }
 }
 
+fn direction_or_err(direction: Vector3<f64>) -> Result<Vector3<f64>, Skip> {
+    let norm = direction.norm();
+    if !norm.is_finite() || norm <= 1e-12 {
+        return Err(Skip::Bad("replica produced a zero direction"));
+    }
+    Ok(direction / norm)
+}
+
+fn mapped_curve_parameter_scale(curve: &MappedCurve, scale: f64) -> f64 {
+    match curve {
+        MappedCurve::Line(_, _) | MappedCurve::Parabola(_) => scale,
+        MappedCurve::Trimmed { basis, .. } | MappedCurve::Offset { basis, .. } => {
+            mapped_curve_parameter_scale(basis, scale)
+        }
+        _ => 1.0,
+    }
+}
+
+fn replicate_curve(
+    curve: &MappedCurve,
+    transform: crate::assembly::Similarity3,
+    depth: usize,
+) -> Option<MappedCurve> {
+    if depth > 16 {
+        return None;
+    }
+    let scale = transform.scale;
+    Some(match curve {
+        MappedCurve::Line(line, magnitude) => MappedCurve::Line(
+            Line3::try_new(
+                transform.point(line.origin()),
+                direction_or_err(transform.direction(line.derivative())).ok()?,
+            )
+            .ok()?,
+            magnitude * scale,
+        ),
+        MappedCurve::Circle(circle) => MappedCurve::Circle(
+            Circle3::try_new(
+                transform.point(circle.center()),
+                direction_or_err(transform.direction(circle.x_dir())).ok()?,
+                direction_or_err(transform.direction(circle.y_dir())).ok()?,
+                circle.radius() * scale,
+            )
+            .ok()?,
+        ),
+        MappedCurve::Ellipse(ellipse) => MappedCurve::Ellipse(
+            Ellipse3::try_new(
+                transform.point(ellipse.center()),
+                direction_or_err(transform.direction(ellipse.x_dir())).ok()?,
+                direction_or_err(transform.direction(ellipse.y_dir())).ok()?,
+                ellipse.major_radius() * scale,
+                ellipse.minor_radius() * scale,
+            )
+            .ok()?,
+        ),
+        MappedCurve::Parabola(parabola) => MappedCurve::Parabola(
+            Parabola3::try_new_with_x(
+                transform.point(parabola.vertex()),
+                direction_or_err(transform.direction(parabola.normal())).ok()?,
+                direction_or_err(transform.direction(parabola.x_dir())).ok()?,
+                parabola.focal() * scale,
+            )
+            .ok()?,
+        ),
+        MappedCurve::Hyperbola(hyperbola) => MappedCurve::Hyperbola(
+            Hyperbola3::try_new(
+                transform.point(hyperbola.center()),
+                direction_or_err(transform.direction(hyperbola.x_dir())).ok()?,
+                direction_or_err(transform.direction(hyperbola.y_dir())).ok()?,
+                hyperbola.major_radius() * scale,
+                hyperbola.minor_radius() * scale,
+            )
+            .ok()?,
+        ),
+        MappedCurve::Spline(spline) => {
+            let controls = spline
+                .controls()
+                .iter()
+                .map(|control| {
+                    let point = transform.point(Point3::new(control.x, control.y, control.z));
+                    Vector4::new(point.x, point.y, point.z, control.w)
+                })
+                .collect();
+            MappedCurve::Spline(
+                BSplineCurve::try_new(spline.degree(), spline.knots().to_vec(), controls).ok()?,
+            )
+        }
+        MappedCurve::Trimmed {
+            basis,
+            u1,
+            u2,
+            sense,
+        } => {
+            let factor = mapped_curve_parameter_scale(basis, scale);
+            MappedCurve::Trimmed {
+                basis: Box::new(replicate_curve(basis, transform, depth + 1)?),
+                u1: u1 * factor,
+                u2: u2 * factor,
+                sense: *sense,
+            }
+        }
+        MappedCurve::Offset {
+            basis,
+            basis_id,
+            distance,
+            ref_dir,
+        } => MappedCurve::Offset {
+            basis: Box::new(replicate_curve(basis, transform, depth + 1)?),
+            basis_id: *basis_id,
+            distance: distance * scale,
+            ref_dir: direction_or_err(transform.direction(*ref_dir)).ok()?,
+        },
+    })
+}
+
 /// Closest parameter of `p` on a kernel curve. Bounded curves sweep and
 /// refine with Newton on `(P - X) · P'`; unbounded curves refine from the
 /// supplied basis parameter hint with the same root.
@@ -3717,8 +4041,6 @@ fn is_unsupported_geometry(groups: &[&str]) -> bool {
     has("b_spline_curve")
         || has("b_spline_surface")
         || has("swept_surface")
-        || has("curve_replica")
-        || has("surface_replica")
         || has("degenerate_pcurve")
 }
 
@@ -4890,13 +5212,13 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
 
     #[test]
     fn unsupported_geometry_is_counted_not_fatal() {
-        let replica = Entity {
+        let swept = Entity {
             id: 1,
-            keyword: "curve_replica".into(),
-            params: vec![Param::Str("".into()), Param::Unset, Param::Unset],
+            keyword: "swept_surface".into(),
+            params: vec![Param::Str("".into()), Param::Unset],
         };
-        let file = run(&[replica]).unwrap();
-        assert_eq!(file.unsupported.get("curve_replica"), Some(&1));
+        let file = run(&[swept]).unwrap();
+        assert_eq!(file.unsupported.get("swept_surface"), Some(&1));
         assert_eq!(file.skip_reasons.get("unsupported geometry form"), Some(&1));
         assert_eq!(file.model.sizes(), (0, 0, 0, 0, 0, 0));
     }
@@ -4944,6 +5266,67 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
         let p1 =
             mapped_curve_point(file.model.curve(6).unwrap(), std::f64::consts::FRAC_PI_2).unwrap();
         assert!((p1 - Point3::new(0.0, 3.0, 0.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn curve_and_surface_replicas_transform_geometry() {
+        let file = run(&[
+            pt(1, 0.0, 0.0, 0.0),
+            dir(2, 0.0, 0.0, 1.0),
+            dir(3, 1.0, 0.0, 0.0),
+            placement(4, 1, 2, 3),
+            Entity {
+                id: 5,
+                keyword: "circle".into(),
+                params: vec![Param::Str("".into()), rr(4), r(1.0)],
+            },
+            Entity {
+                id: 6,
+                keyword: "spherical_surface".into(),
+                params: vec![Param::Str("".into()), rr(4), r(1.0)],
+            },
+            pt(7, 10.0, 0.0, 0.0),
+            Entity {
+                id: 8,
+                keyword: "cartesian_transformation_operator_3d".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Unset,
+                    Param::Unset,
+                    rr(7),
+                    r(2.0),
+                    Param::Unset,
+                ],
+            },
+            Entity {
+                id: 9,
+                keyword: "curve_replica".into(),
+                params: vec![Param::Str("".into()), rr(5), rr(8)],
+            },
+            Entity {
+                id: 10,
+                keyword: "surface_replica".into(),
+                params: vec![Param::Str("".into()), rr(6), rr(8)],
+            },
+        ])
+        .unwrap();
+        assert!(file.unsupported.is_empty());
+        match file.model.curve(9).unwrap() {
+            MappedCurve::Circle(circle) => {
+                assert!((circle.center() - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+                assert!((circle.radius() - 2.0).abs() < 1e-12);
+            }
+            other => panic!("expected circle, got {other:?}"),
+        }
+        let point = mapped_curve_point(file.model.curve(9).unwrap(), 0.0).unwrap();
+        assert!((point - Point3::new(12.0, 0.0, 0.0)).norm() < 1e-12);
+        match file.model.surface(10).unwrap() {
+            MappedSurface::Sphere(sphere) => {
+                assert!((sphere.center() - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+                assert!((sphere.radius() - 2.0).abs() < 1e-12);
+            }
+            other => panic!("expected sphere, got {other:?}"),
+        }
     }
 
     /// `PARABOLA` and `HYPERBOLA` map through their placements: the 3D

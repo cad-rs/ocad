@@ -450,13 +450,13 @@ const READ: &[&str] = &[
     "oriented_face",
     "poly_loop",
     "faceted_brep",
+    "curve_replica",
+    "surface_replica",
 ];
 
 /// Known gaps: geometry or structure is lost when these are present.
 const GAP: &[&str] = &[
     "swept_surface",
-    "curve_replica",
-    "surface_replica",
     "degenerate_pcurve",
     "b_spline_curve",
     "b_spline_surface",
