@@ -26,6 +26,7 @@ pub mod kinematics;
 pub mod kinematics_write;
 pub mod lexer;
 pub mod mapping;
+pub mod mapping_write;
 pub mod metadata;
 pub mod parser;
 pub mod pmi;
@@ -100,6 +101,7 @@ pub use lexer::{Lexer, Token};
 pub use mapping::{
     MappedItemRecord, MappingModel, MappingTransform, MappingTransform2D, RepresentationMapRecord,
 };
+pub use mapping_write::{write_mapping_step, write_mapping_step_with_external};
 pub use metadata::{ColourRgb, LayerRecord, MetadataModel, StyledItemRecord};
 pub use parser::{Driver, Entity, EntitySink, Param};
 pub use pmi::{
