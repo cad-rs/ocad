@@ -728,32 +728,142 @@ pub struct TessellatedShapeRecord {
     pub geometric_link: Option<u64>,
 }
 
-/// Circular CSG primitive kind.
+/// Kind of a CSG primitive or half-space record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CsgPrimitiveKind {
     /// `RIGHT_CIRCULAR_CYLINDER`.
     RightCircularCylinder,
     /// `RIGHT_CIRCULAR_CONE`.
     RightCircularCone,
+    /// `SPHERE`.
+    Sphere,
+    /// `BLOCK`.
+    Block,
+    /// `RIGHT_ANGULAR_WEDGE`.
+    RightAngularWedge,
+    /// `TORUS`.
+    Torus,
+    /// `HALF_SPACE_SOLID` or `BOXED_HALF_SPACE`.
+    HalfSpace,
 }
 
-/// Structure record for `RIGHT_CIRCULAR_CYLINDER` / `RIGHT_CIRCULAR_CONE`.
+/// Referenced placement, centre or base entity of a CSG primitive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CsgPrimitivePlacement {
+    /// Referenced `AXIS1_PLACEMENT` (cylinder, cone, torus).
+    Axis1(u64),
+    /// Referenced `AXIS2_PLACEMENT_3D` (block, right angular wedge).
+    Axis2(u64),
+    /// Referenced centre `CARTESIAN_POINT` (sphere).
+    Point(u64),
+    /// Referenced base `SURFACE` (half-space solid).
+    Surface(u64),
+}
+
+/// Enclosure box of a boxed half-space solid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CsgBoxDomain {
+    /// `BOX_DOMAIN` entity id.
+    pub id: u64,
+    /// Referenced corner point.
+    pub corner: u64,
+    /// Side length along world x, in millimetres.
+    pub x_mm: f64,
+    /// Side length along world y, in millimetres.
+    pub y_mm: f64,
+    /// Side length along world z, in millimetres.
+    pub z_mm: f64,
+}
+
+/// Geometry payload of a CSG primitive or half-space record.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CsgPrimitiveShape {
+    /// `RIGHT_CIRCULAR_CYLINDER`.
+    RightCircularCylinder {
+        /// Height in millimetres.
+        height_mm: f64,
+        /// Radius in millimetres.
+        radius_mm: f64,
+    },
+    /// `RIGHT_CIRCULAR_CONE`.
+    RightCircularCone {
+        /// Height in millimetres.
+        height_mm: f64,
+        /// Radius at the placement plane, in millimetres.
+        radius_mm: f64,
+        /// Semi-angle in radians.
+        semi_angle_rad: f64,
+    },
+    /// `SPHERE`.
+    Sphere {
+        /// Radius in millimetres.
+        radius_mm: f64,
+    },
+    /// `BLOCK`.
+    Block {
+        /// Extent along local x, in millimetres.
+        x_mm: f64,
+        /// Extent along local y, in millimetres.
+        y_mm: f64,
+        /// Extent along local z, in millimetres.
+        z_mm: f64,
+    },
+    /// `RIGHT_ANGULAR_WEDGE`.
+    RightAngularWedge {
+        /// Extent along local x, in millimetres.
+        x_mm: f64,
+        /// Extent along local y, in millimetres.
+        y_mm: f64,
+        /// Extent along local z, in millimetres.
+        z_mm: f64,
+        /// Apex-line x position in `[0, x)`, in millimetres.
+        ltx_mm: f64,
+    },
+    /// `TORUS`.
+    Torus {
+        /// Major (ring) radius in millimetres.
+        major_radius_mm: f64,
+        /// Minor (tube) radius in millimetres.
+        minor_radius_mm: f64,
+    },
+    /// `HALF_SPACE_SOLID` / `BOXED_HALF_SPACE`.
+    HalfSpace {
+        /// True when the base surface normal points away from the
+        /// half-space material.
+        agreement_flag: bool,
+        /// Enclosure box of a boxed half-space solid.
+        enclosure: Option<CsgBoxDomain>,
+    },
+}
+
+/// Structure record for every CSG primitive and half-space entity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CsgPrimitiveRecord {
     /// Entity id.
     pub id: u64,
     /// Representation item name.
     pub name: Option<String>,
-    /// Primitive kind.
-    pub kind: CsgPrimitiveKind,
-    /// Referenced `AXIS1_PLACEMENT`.
-    pub position: u64,
-    /// Height in millimetres.
-    pub height_mm: f64,
-    /// Radius in millimetres.
-    pub radius_mm: f64,
-    /// Semi-angle in radians for a cone.
-    pub semi_angle_rad: Option<f64>,
+    /// Referenced placement, centre or base surface.
+    pub placement: CsgPrimitivePlacement,
+    /// Primitive geometry payload.
+    pub shape: CsgPrimitiveShape,
+}
+
+impl CsgPrimitiveRecord {
+    /// Primitive kind derived from the geometry payload.
+    pub fn kind(&self) -> CsgPrimitiveKind {
+        match self.shape {
+            CsgPrimitiveShape::RightCircularCylinder { .. } => {
+                CsgPrimitiveKind::RightCircularCylinder
+            }
+            CsgPrimitiveShape::RightCircularCone { .. } => CsgPrimitiveKind::RightCircularCone,
+            CsgPrimitiveShape::Sphere { .. } => CsgPrimitiveKind::Sphere,
+            CsgPrimitiveShape::Block { .. } => CsgPrimitiveKind::Block,
+            CsgPrimitiveShape::RightAngularWedge { .. } => CsgPrimitiveKind::RightAngularWedge,
+            CsgPrimitiveShape::Torus { .. } => CsgPrimitiveKind::Torus,
+            CsgPrimitiveShape::HalfSpace { .. } => CsgPrimitiveKind::HalfSpace,
+        }
+    }
 }
 
 /// Boolean operator of a CSG boolean result.
@@ -1284,6 +1394,18 @@ impl GeometryMapper {
             self.record_csg_primitive(id, &params, CsgPrimitiveKind::RightCircularCylinder)
         } else if has("right_circular_cone") && simple {
             self.record_csg_primitive(id, &params, CsgPrimitiveKind::RightCircularCone)
+        } else if has("sphere") && simple {
+            self.record_csg_sphere(id, &params)
+        } else if has("block") && simple {
+            self.record_csg_block(id, &params)
+        } else if has("right_angular_wedge") && simple {
+            self.record_csg_wedge(id, &params)
+        } else if has("torus") && simple {
+            self.record_csg_torus(id, &params)
+        } else if has("boxed_half_space") && simple {
+            self.record_csg_half_space(id, &params, true)
+        } else if has("half_space_solid") && simple {
+            self.record_csg_half_space(id, &params, false)
         } else if has("boolean_result") && simple {
             self.record_boolean_result(id, &params)
         } else if has("circular_closed_profile") && simple {
@@ -1613,28 +1735,173 @@ impl GeometryMapper {
         kind: CsgPrimitiveKind,
     ) -> Result<(), Skip> {
         let position = ref_id(params.get(1))?;
-        let height = arg_num(params, 2)? * self.units.length_to_mm;
-        let radius = arg_num(params, 3)? * self.units.length_to_mm;
-        let semi_angle = if kind == CsgPrimitiveKind::RightCircularCone {
-            let angle = arg_num(params, 4)? * self.units.angle_to_rad;
-            if !angle.is_finite() {
-                return Err(Skip::Bad("csg primitive values are not finite"));
+        let scale = self.units.length_to_mm;
+        let height_mm = arg_num(params, 2)? * scale;
+        let radius_mm = arg_num(params, 3)? * scale;
+        let shape = match kind {
+            CsgPrimitiveKind::RightCircularCylinder => {
+                if !height_mm.is_finite() || !radius_mm.is_finite() {
+                    return Err(Skip::Bad("csg primitive values are not finite"));
+                }
+                CsgPrimitiveShape::RightCircularCylinder {
+                    height_mm,
+                    radius_mm,
+                }
             }
-            Some(angle)
+            CsgPrimitiveKind::RightCircularCone => {
+                let semi_angle_rad = arg_num(params, 4)? * self.units.angle_to_rad;
+                if !height_mm.is_finite() || !radius_mm.is_finite() || !semi_angle_rad.is_finite() {
+                    return Err(Skip::Bad("csg primitive values are not finite"));
+                }
+                CsgPrimitiveShape::RightCircularCone {
+                    height_mm,
+                    radius_mm,
+                    semi_angle_rad,
+                }
+            }
+            _ => return Err(Skip::Bad("csg primitive kind mismatch")),
+        };
+        self.push_csg_primitive(
+            id,
+            text_at(params, 0),
+            CsgPrimitivePlacement::Axis1(position),
+            shape,
+        )
+    }
+
+    fn record_csg_sphere(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let radius_mm = arg_num(params, 1)? * self.units.length_to_mm;
+        let centre = ref_id(params.get(2))?;
+        if !radius_mm.is_finite() {
+            return Err(Skip::Bad("csg primitive values are not finite"));
+        }
+        self.push_csg_primitive(
+            id,
+            text_at(params, 0),
+            CsgPrimitivePlacement::Point(centre),
+            CsgPrimitiveShape::Sphere { radius_mm },
+        )
+    }
+
+    fn record_csg_block(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let scale = self.units.length_to_mm;
+        let x_mm = arg_num(params, 2)? * scale;
+        let y_mm = arg_num(params, 3)? * scale;
+        let z_mm = arg_num(params, 4)? * scale;
+        if !x_mm.is_finite() || !y_mm.is_finite() || !z_mm.is_finite() {
+            return Err(Skip::Bad("csg primitive values are not finite"));
+        }
+        self.push_csg_primitive(
+            id,
+            text_at(params, 0),
+            CsgPrimitivePlacement::Axis2(position),
+            CsgPrimitiveShape::Block { x_mm, y_mm, z_mm },
+        )
+    }
+
+    fn record_csg_wedge(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let scale = self.units.length_to_mm;
+        let x_mm = arg_num(params, 2)? * scale;
+        let y_mm = arg_num(params, 3)? * scale;
+        let z_mm = arg_num(params, 4)? * scale;
+        let ltx_mm = arg_num(params, 5)? * scale;
+        if !x_mm.is_finite() || !y_mm.is_finite() || !z_mm.is_finite() || !ltx_mm.is_finite() {
+            return Err(Skip::Bad("csg primitive values are not finite"));
+        }
+        self.push_csg_primitive(
+            id,
+            text_at(params, 0),
+            CsgPrimitivePlacement::Axis2(position),
+            CsgPrimitiveShape::RightAngularWedge {
+                x_mm,
+                y_mm,
+                z_mm,
+                ltx_mm,
+            },
+        )
+    }
+
+    fn record_csg_torus(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let scale = self.units.length_to_mm;
+        let major_radius_mm = arg_num(params, 2)? * scale;
+        let minor_radius_mm = arg_num(params, 3)? * scale;
+        if !major_radius_mm.is_finite() || !minor_radius_mm.is_finite() {
+            return Err(Skip::Bad("csg primitive values are not finite"));
+        }
+        self.push_csg_primitive(
+            id,
+            text_at(params, 0),
+            CsgPrimitivePlacement::Axis1(position),
+            CsgPrimitiveShape::Torus {
+                major_radius_mm,
+                minor_radius_mm,
+            },
+        )
+    }
+
+    fn record_csg_half_space(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        boxed: bool,
+    ) -> Result<(), Skip> {
+        let base_surface = ref_id(params.get(1))?;
+        let agreement_flag = boolean(params.get(2))?;
+        let enclosure = if boxed {
+            let enclosure_id = ref_id(params.get(3))?;
+            let entity = self
+                .instances
+                .get(&enclosure_id)
+                .ok_or(Skip::Bad("boxed half-space enclosure"))?;
+            if !entity.keyword.split('&').any(|group| group == "box_domain") {
+                return Err(Skip::Bad("boxed half-space enclosure is not a box domain"));
+            }
+            let corner = ref_id(entity.params.first())?;
+            let scale = self.units.length_to_mm;
+            let x_mm = arg_num(&entity.params, 1)? * scale;
+            let y_mm = arg_num(&entity.params, 2)? * scale;
+            let z_mm = arg_num(&entity.params, 3)? * scale;
+            if !x_mm.is_finite() || !y_mm.is_finite() || !z_mm.is_finite() {
+                return Err(Skip::Bad(
+                    "boxed half-space enclosure values are not finite",
+                ));
+            }
+            Some(CsgBoxDomain {
+                id: enclosure_id,
+                corner,
+                x_mm,
+                y_mm,
+                z_mm,
+            })
         } else {
             None
         };
-        if !height.is_finite() || !radius.is_finite() {
-            return Err(Skip::Bad("csg primitive values are not finite"));
-        }
+        self.push_csg_primitive(
+            id,
+            text_at(params, 0),
+            CsgPrimitivePlacement::Surface(base_surface),
+            CsgPrimitiveShape::HalfSpace {
+                agreement_flag,
+                enclosure,
+            },
+        )
+    }
+
+    fn push_csg_primitive(
+        &mut self,
+        id: u64,
+        name: Option<String>,
+        placement: CsgPrimitivePlacement,
+        shape: CsgPrimitiveShape,
+    ) -> Result<(), Skip> {
         self.file.csg_primitives.push(CsgPrimitiveRecord {
             id,
-            name: text_at(params, 0),
-            kind,
-            position,
-            height_mm: height,
-            radius_mm: radius,
-            semi_angle_rad: semi_angle,
+            name,
+            placement,
+            shape,
         });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -5631,24 +5898,113 @@ REPRESENTATION_ITEM(''));",
 #33=AXIS2_PLACEMENT_2D('',#31,#32);\n\
 #34=GEOMETRICALLY_BOUNDED_2D_WIREFRAME_REPRESENTATION('2D',(#33),#3);\n\
 #35=CIRCULAR_CLOSED_PROFILE('circular profile',' ',#4,.F.);\n\
+#40=CARTESIAN_POINT('',(1.,2.,3.));\n\
+#41=DIRECTION('',(0.,0.,1.));\n\
+#42=DIRECTION('',(1.,0.,0.));\n\
+#43=AXIS2_PLACEMENT_3D('',#40,#41,#42);\n\
+#44=SPHERE('ball',2.5,#40);\n\
+#45=BLOCK('block',#43,2.,3.,4.);\n\
+#46=RIGHT_ANGULAR_WEDGE('wedge',#43,4.,3.,2.,1.);\n\
+#47=TORUS('ring',#6,4.,1.);\n\
+#48=PLANE('',#43);\n\
+#49=HALF_SPACE_SOLID('hs',#48,.T.);\n\
+#50=BOX_DOMAIN(#40,2.,3.,4.);\n\
+#51=BOXED_HALF_SPACE('boxed',#48,.F.,#50);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
         let file = parse_text(text).unwrap();
 
-        assert_eq!(file.csg_primitives.len(), 2);
+        assert_eq!(file.csg_primitives.len(), 8);
         let cylinder = &file.csg_primitives[0];
         assert_eq!(cylinder.id, 7);
         assert_eq!(cylinder.name.as_deref(), Some("cyl"));
-        assert_eq!(cylinder.kind, CsgPrimitiveKind::RightCircularCylinder);
-        assert_eq!(cylinder.position, 6);
-        assert!((cylinder.height_mm - 2.0).abs() < 1e-12);
-        assert!((cylinder.radius_mm - 1.0).abs() < 1e-12);
-        assert!(cylinder.semi_angle_rad.is_none());
+        assert_eq!(cylinder.kind(), CsgPrimitiveKind::RightCircularCylinder);
+        assert_eq!(cylinder.placement, CsgPrimitivePlacement::Axis1(6));
+        assert_eq!(
+            cylinder.shape,
+            CsgPrimitiveShape::RightCircularCylinder {
+                height_mm: 2.0,
+                radius_mm: 1.0,
+            }
+        );
         let cone = &file.csg_primitives[1];
         assert_eq!(cone.id, 8);
-        assert_eq!(cone.kind, CsgPrimitiveKind::RightCircularCone);
-        assert!((cone.height_mm - 1.0).abs() < 1e-12);
-        assert!((cone.radius_mm - 0.5).abs() < 1e-12);
-        assert!((cone.semi_angle_rad.unwrap() - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+        assert_eq!(cone.kind(), CsgPrimitiveKind::RightCircularCone);
+        assert_eq!(cone.placement, CsgPrimitivePlacement::Axis1(6));
+        let CsgPrimitiveShape::RightCircularCone {
+            height_mm,
+            radius_mm,
+            semi_angle_rad,
+        } = cone.shape
+        else {
+            panic!("cone shape");
+        };
+        assert!((height_mm - 1.0).abs() < 1e-12);
+        assert!((radius_mm - 0.5).abs() < 1e-12);
+        assert!((semi_angle_rad - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+        assert_eq!(
+            file.csg_primitives[2].placement,
+            CsgPrimitivePlacement::Point(40)
+        );
+        assert_eq!(
+            file.csg_primitives[2].shape,
+            CsgPrimitiveShape::Sphere { radius_mm: 2.5 }
+        );
+        assert_eq!(
+            file.csg_primitives[3].placement,
+            CsgPrimitivePlacement::Axis2(43)
+        );
+        assert_eq!(
+            file.csg_primitives[3].shape,
+            CsgPrimitiveShape::Block {
+                x_mm: 2.0,
+                y_mm: 3.0,
+                z_mm: 4.0,
+            }
+        );
+        assert_eq!(
+            file.csg_primitives[4].shape,
+            CsgPrimitiveShape::RightAngularWedge {
+                x_mm: 4.0,
+                y_mm: 3.0,
+                z_mm: 2.0,
+                ltx_mm: 1.0,
+            }
+        );
+        assert_eq!(
+            file.csg_primitives[5].placement,
+            CsgPrimitivePlacement::Axis1(6)
+        );
+        assert_eq!(
+            file.csg_primitives[5].shape,
+            CsgPrimitiveShape::Torus {
+                major_radius_mm: 4.0,
+                minor_radius_mm: 1.0,
+            }
+        );
+        assert_eq!(
+            file.csg_primitives[6].placement,
+            CsgPrimitivePlacement::Surface(48)
+        );
+        assert_eq!(
+            file.csg_primitives[6].shape,
+            CsgPrimitiveShape::HalfSpace {
+                agreement_flag: true,
+                enclosure: None,
+            }
+        );
+        assert_eq!(
+            file.csg_primitives[7].shape,
+            CsgPrimitiveShape::HalfSpace {
+                agreement_flag: false,
+                enclosure: Some(CsgBoxDomain {
+                    id: 50,
+                    corner: 40,
+                    x_mm: 2.0,
+                    y_mm: 3.0,
+                    z_mm: 4.0,
+                }),
+            }
+        );
 
         assert_eq!(file.boolean_results.len(), 2);
         let join = &file.boolean_results[0];

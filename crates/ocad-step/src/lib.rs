@@ -85,12 +85,13 @@ pub use feature::{
 pub use feature_write::{write_feature_step, write_feature_step_with_external};
 pub use geom::{
     Axis1Frame, AxisFrame, AxisFrame2, BooleanOperator, BooleanResultRecord, BoundRecord,
-    CircularClosedProfileRecord, ConnectedEdgeSetRecord, CsgPrimitiveKind, CsgPrimitiveRecord,
-    DefinitionalRepresentationRecord, EdgeBasedWireframeModelRecord, EdgeCurveRecord, FaceRecord,
-    GeometryMapper, LoopRecord, MappedCurve, MappedDirection, MappedFile, MappedModel, MappedPoint,
-    MappedSurface, MappedVector, OrientedEdgeRecord, OrientedShellRecord, PcurveRecord,
-    ShellModelRecord, ShellRecord, SolidRecord, SurfaceCurveRecord, VertexLoopRecord,
-    VertexPointRecord, WireframeRepresentationKind, WireframeRepresentationRecord,
+    CircularClosedProfileRecord, ConnectedEdgeSetRecord, CsgBoxDomain, CsgPrimitiveKind,
+    CsgPrimitivePlacement, CsgPrimitiveRecord, CsgPrimitiveShape, DefinitionalRepresentationRecord,
+    EdgeBasedWireframeModelRecord, EdgeCurveRecord, FaceRecord, GeometryMapper, LoopRecord,
+    MappedCurve, MappedDirection, MappedFile, MappedModel, MappedPoint, MappedSurface,
+    MappedVector, OrientedEdgeRecord, OrientedShellRecord, PcurveRecord, ShellModelRecord,
+    ShellRecord, SolidRecord, SurfaceCurveRecord, VertexLoopRecord, VertexPointRecord,
+    WireframeRepresentationKind, WireframeRepresentationRecord,
 };
 pub use kinematics::{
     ContextDependentKinematicLinkRecord, KinematicActuation, KinematicAnalysis, KinematicComponent,

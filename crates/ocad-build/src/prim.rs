@@ -1,11 +1,13 @@
 //! Reference-faithful primitive solids (O-101: box, prism, cylinder,
-//! cone frustum, sphere). The sub-shape registration order (vertices, edges,
-//! faces), the wire edge orders, and the edge endpoints follow the
-//! reference primitive builders exactly; they are pinned by the collected
-//! phase reference (crates/ocad-topoalgo/tests/pavefiller_ref, whose
-//! per-shape index tables are the ground truth for these orders) with the
-//! construction-contract table and provenance recorded in tech-selection
-//! §27.
+//! cone frustum and apex cone, sphere, torus and wedge). The sub-shape
+//! registration order (vertices, edges, faces), the wire edge orders, and
+//! the edge endpoints of the box, prism, cylinder, cone frustum and sphere
+//! follow the reference primitive builders exactly; they are pinned by the
+//! collected phase reference (crates/ocad-topoalgo/tests/pavefiller_ref,
+//! whose per-shape index tables are the ground truth for these orders)
+//! with the construction-contract table and provenance recorded in
+//! tech-selection §27. The apex cone, torus and wedge extend the same
+//! construction contract from the reference primitive definitions.
 //!
 //! Face orientation uses this kernel's own convention: each planar frame
 //! is right-handed and `sense` records whether the loop runs
@@ -15,13 +17,10 @@
 //! flags here are the minimal adjustment that carries the identical
 //! effective outward and loop traversal through this encoding (recorded
 //! divergence, §27). Wire edge order stays in the reference's order.
-//!
-//! The apex cone (zero top radius), torus, and wedge are pending
-//! collected reference cases to pin their orders.
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
-use ocad_geom::{Circle3, Cone, Cylinder, Line3, Plane, Sphere};
+use ocad_geom::{Circle3, Cone, Cylinder, Line3, Plane, Sphere, Torus};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, VertexId};
 
@@ -461,7 +460,7 @@ fn revolved_solid(
     }
     if radius_top <= 0.0 {
         return Err(BuildError::InvalidPrimitive {
-            reason: "apex form pending collected reference cases",
+            reason: "revolution needs a positive top radius",
         });
     }
     let mut b = BodyBuilder::new();
@@ -538,12 +537,14 @@ pub fn cylinder_solid(radius: f64, height: f64) -> Result<Body, BuildError> {
 
 /// Builds the cone frustum `r1` at `z = 0` narrowing or widening to `r2`
 /// at `z = height` about the z axis (corresponds to
-/// `BRepPrimAPI_MakeCone(r1, r2, height)`). The wall surface's v axis
-/// points away from the apex (the kernel's cone point rule).
+/// `BRepPrimAPI_MakeCone(r1, r2, height)`). A zero `r2` builds the apex
+/// cone with the apex at `z = height` and a single base cap. The wall
+/// surface's v axis points away from the apex (the kernel's cone point
+/// rule).
 pub fn cone_solid(r1: f64, r2: f64, height: f64) -> Result<Body, BuildError> {
-    if !(r1 > 0.0 && r2 > 0.0 && height > 0.0) || r1 == r2 {
+    if !(r1 > 0.0 && r2 >= 0.0 && height > 0.0) || r1 == r2 {
         return Err(BuildError::InvalidPrimitive {
-            reason: "cone needs positive distinct radii and height",
+            reason: "cone needs a positive base radius, a non-negative distinct top radius and height",
         });
     }
     // The apex sits where the radius hits zero; the surface axis points
@@ -563,7 +564,223 @@ pub fn cone_solid(r1: f64, r2: f64, height: f64) -> Result<Body, BuildError> {
             reason: "degenerate cone frame",
         })?,
     );
+    if r2 == 0.0 {
+        return apex_cone_solid(wall, r1, height);
+    }
     revolved_solid(wall, r1, r2, height)
+}
+
+/// Builds the apex cone from its conical wall: two vertices, three edges
+/// (bottom circle, seam, degenerate apex edge) and two faces (wall and
+/// base cap).
+fn apex_cone_solid(wall: Surface, radius_bottom: f64, height: f64) -> Result<Body, BuildError> {
+    let mut b = BodyBuilder::new();
+    let base = b.add_vertex(Point3::new(radius_bottom, 0.0, 0.0));
+    let apex = b.add_vertex(Point3::new(0.0, 0.0, height));
+    let e_bottom = circle_edge(&mut b, 0.0, radius_bottom, base)?;
+    let e_seam = line_edge(
+        &mut b,
+        Point3::new(radius_bottom, 0.0, 0.0),
+        Point3::new(0.0, 0.0, height),
+        base,
+        apex,
+    )?;
+    let e_apex = b.add_degenerated_edge(apex, &TOL)?;
+    let f_wall = b.add_face(
+        wall,
+        true,
+        vec![Loop {
+            uses: vec![
+                used(e_bottom, Sense::Forward),
+                used(e_seam, Sense::Forward),
+                used(e_apex, Sense::Forward),
+                used(e_seam, Sense::Reversed),
+            ],
+        }],
+        &TOL,
+    )?;
+    let f_bottom = planar_face(
+        &mut b,
+        Point3::new(0.0, 0.0, 0.0),
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.0, 1.0, 0.0),
+        false,
+        vec![used(e_bottom, Sense::Reversed)],
+    )?;
+    finish_solid(b, &[f_wall, f_bottom])
+}
+
+/// Builds the torus `major_radius` about the z axis with tube radius
+/// `minor_radius` (corresponds to `BRepPrimAPI_MakeTorus(major, minor)`):
+/// one vertex at the seam crossing, the v-seam meridian circle and the
+/// u-seam ring, and one lateral toroidal face whose wire runs both seams
+/// twice.
+pub fn torus_solid(major_radius: f64, minor_radius: f64) -> Result<Body, BuildError> {
+    if !(minor_radius > 0.0 && major_radius > minor_radius) {
+        return Err(BuildError::InvalidPrimitive {
+            reason: "torus needs a positive minor radius smaller than the major radius",
+        });
+    }
+    let mut b = BodyBuilder::new();
+    let crossing = b.add_vertex(Point3::new(major_radius + minor_radius, 0.0, 0.0));
+    let v_seam = Circle3::try_new(
+        Point3::new(major_radius, 0.0, 0.0),
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.0, 0.0, 1.0),
+        minor_radius,
+    )
+    .map_err(|_| BuildError::InvalidPrimitive {
+        reason: "degenerate torus meridian",
+    })?;
+    let u_seam = Circle3::try_new(
+        Point3::new(0.0, 0.0, 0.0),
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.0, 1.0, 0.0),
+        major_radius + minor_radius,
+    )
+    .map_err(|_| BuildError::InvalidPrimitive {
+        reason: "degenerate torus equator",
+    })?;
+    let e_v = b.add_edge(Curve3::Circle(v_seam), (0.0, TAU), crossing, crossing, &TOL)?;
+    let e_u = b.add_edge(Curve3::Circle(u_seam), (0.0, TAU), crossing, crossing, &TOL)?;
+    let surface = Surface::Torus(
+        Torus::try_new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            major_radius,
+            minor_radius,
+        )
+        .map_err(|_| BuildError::InvalidPrimitive {
+            reason: "degenerate torus frame",
+        })?,
+    );
+    let face = b.add_face(
+        surface,
+        true,
+        vec![Loop {
+            uses: vec![
+                used(e_u, Sense::Forward),
+                used(e_v, Sense::Forward),
+                used(e_u, Sense::Reversed),
+                used(e_v, Sense::Reversed),
+            ],
+        }],
+        &TOL,
+    )?;
+    finish_solid(b, &[face])
+}
+
+/// One planar face over an explicit right-handed `(u, v)` frame whose
+/// normal is the outward direction and whose loop runs counter-clockwise.
+fn oriented_plane_face(
+    b: &mut BodyBuilder,
+    origin: Point3<f64>,
+    u: Vector3<f64>,
+    v: Vector3<f64>,
+    uses: Vec<EdgeUse>,
+) -> Result<FaceId, BuildError> {
+    let plane = Plane::try_new(origin, u, v).map_err(|_| BuildError::InvalidPrimitive {
+        reason: "degenerate plane frame",
+    })?;
+    b.add_face(Surface::Plane(plane), true, vec![Loop { uses }], &TOL)
+}
+
+/// Builds the STEP right angular wedge: the triangular prism with the
+/// right triangle `(0, 0)`, `(x, 0)`, `(ltx, y)` in the local xy plane
+/// extruded along local z from `0` to `z` (corresponds to
+/// `BRepPrimAPI_MakeWedge(x, y, z, ltx)`). Six vertices, nine edges and
+/// five planar faces.
+pub fn wedge_solid(x: f64, y: f64, z: f64, ltx: f64) -> Result<Body, BuildError> {
+    if !(x > 0.0 && y > 0.0 && z > 0.0 && ltx.is_finite() && ltx >= 0.0 && ltx < x) {
+        return Err(BuildError::InvalidPrimitive {
+            reason: "wedge needs positive extents and ltx in [0, x)",
+        });
+    }
+    let mut b = BodyBuilder::new();
+    let v0 = b.add_vertex(Point3::new(0.0, 0.0, 0.0));
+    let v1 = b.add_vertex(Point3::new(0.0, 0.0, z));
+    let v2 = b.add_vertex(Point3::new(ltx, y, 0.0));
+    let v3 = b.add_vertex(Point3::new(ltx, y, z));
+    let v4 = b.add_vertex(Point3::new(x, 0.0, 0.0));
+    let v5 = b.add_vertex(Point3::new(x, 0.0, z));
+    let p0 = Point3::new(0.0, 0.0, 0.0);
+    let p1 = Point3::new(0.0, 0.0, z);
+    let p2 = Point3::new(ltx, y, 0.0);
+    let p3 = Point3::new(ltx, y, z);
+    let p4 = Point3::new(x, 0.0, 0.0);
+    let p5 = Point3::new(x, 0.0, z);
+    let e0 = line_edge(&mut b, p0, p1, v0, v1)?;
+    let e1 = line_edge(&mut b, p2, p3, v2, v3)?;
+    let e2 = line_edge(&mut b, p4, p5, v4, v5)?;
+    let e3 = line_edge(&mut b, p0, p4, v0, v4)?;
+    let e4 = line_edge(&mut b, p1, p5, v1, v5)?;
+    let e5 = line_edge(&mut b, p0, p2, v0, v2)?;
+    let e6 = line_edge(&mut b, p1, p3, v1, v3)?;
+    let e7 = line_edge(&mut b, p4, p2, v4, v2)?;
+    let e8 = line_edge(&mut b, p5, p3, v5, v3)?;
+    let f_y0 = oriented_plane_face(
+        &mut b,
+        p0,
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.0, 0.0, 1.0),
+        vec![
+            used(e3, Sense::Forward),
+            used(e2, Sense::Forward),
+            used(e4, Sense::Reversed),
+            used(e0, Sense::Reversed),
+        ],
+    )?;
+    let f_bottom = oriented_plane_face(
+        &mut b,
+        p0,
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.0, -1.0, 0.0),
+        vec![
+            used(e5, Sense::Forward),
+            used(e7, Sense::Reversed),
+            used(e3, Sense::Reversed),
+        ],
+    )?;
+    let f_top = oriented_plane_face(
+        &mut b,
+        p1,
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.0, 1.0, 0.0),
+        vec![
+            used(e4, Sense::Forward),
+            used(e8, Sense::Forward),
+            used(e6, Sense::Reversed),
+        ],
+    )?;
+    let left_v = Vector3::new(ltx, y, 0.0).normalize();
+    let f_left = oriented_plane_face(
+        &mut b,
+        p0,
+        Vector3::new(0.0, 0.0, 1.0),
+        left_v,
+        vec![
+            used(e0, Sense::Forward),
+            used(e6, Sense::Forward),
+            used(e1, Sense::Reversed),
+            used(e5, Sense::Reversed),
+        ],
+    )?;
+    let right_u = Vector3::new(ltx - x, y, 0.0).normalize();
+    let f_right = oriented_plane_face(
+        &mut b,
+        p4,
+        right_u,
+        Vector3::new(0.0, 0.0, 1.0),
+        vec![
+            used(e7, Sense::Forward),
+            used(e1, Sense::Forward),
+            used(e8, Sense::Reversed),
+            used(e2, Sense::Reversed),
+        ],
+    )?;
+    finish_solid(b, &[f_y0, f_bottom, f_top, f_left, f_right])
 }
 
 /// Builds the sphere `radius` about the origin (corresponds to
@@ -680,6 +897,10 @@ mod tests {
         assert_eq!(cone.topo().len_vertices(), 2);
         assert_eq!(cone.topo().len_edges(), 3);
         assert_eq!(cone.topo().len_faces(), 3);
+        let apex = cone_solid(1.0, 0.0, 2.0).unwrap();
+        assert_eq!(apex.topo().len_vertices(), 2);
+        assert_eq!(apex.topo().len_edges(), 3);
+        assert_eq!(apex.topo().len_faces(), 2);
     }
 
     #[test]
@@ -691,12 +912,36 @@ mod tests {
     }
 
     #[test]
+    fn torus_registers_the_reference_subshape_counts() {
+        let torus = torus_solid(3.0, 1.0).unwrap();
+        assert_eq!(torus.topo().len_vertices(), 1);
+        assert_eq!(torus.topo().len_edges(), 2);
+        assert_eq!(torus.topo().len_faces(), 1);
+        assert_eq!(torus.topo().len_shells(), 1);
+        assert_eq!(torus.topo().len_solids(), 1);
+    }
+
+    #[test]
+    fn wedge_registers_the_reference_subshape_counts() {
+        let wedge = wedge_solid(4.0, 3.0, 2.0, 1.0).unwrap();
+        assert_eq!(wedge.topo().len_vertices(), 6);
+        assert_eq!(wedge.topo().len_edges(), 9);
+        assert_eq!(wedge.topo().len_faces(), 5);
+        assert_eq!(wedge.topo().len_shells(), 1);
+        assert_eq!(wedge.topo().len_solids(), 1);
+    }
+
+    #[test]
     fn invalid_arguments_are_rejected() {
         assert!(box_solid([0.0; 3], 0.0, 1.0, 1.0).is_err());
         assert!(cylinder_solid(-1.0, 1.0).is_err());
         assert!(cone_solid(1.0, 1.0, 2.0).is_err());
-        assert!(cone_solid(1.0, 0.0, 2.0).is_err());
+        assert!(cone_solid(0.0, 0.5, 2.0).is_err());
         assert!(sphere_solid(0.0).is_err());
+        assert!(torus_solid(2.0, 2.0).is_err());
+        assert!(torus_solid(1.0, 2.0).is_err());
+        assert!(wedge_solid(4.0, 3.0, 2.0, 4.0).is_err());
+        assert!(wedge_solid(4.0, 3.0, 2.0, -0.1).is_err());
         assert!(prism_solid(0.0, 1.0, 1.0).is_err());
         assert!(prism_solid(1.0, 1.0, -1.0).is_err());
     }

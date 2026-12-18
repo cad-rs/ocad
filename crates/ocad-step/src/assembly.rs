@@ -22,8 +22,8 @@ use nalgebra::{Matrix3, Point3, Vector3};
 
 use crate::error::StepError;
 use crate::geom::{
-    AxisFrame, BooleanOperator, CsgPrimitiveKind, CsgPrimitiveRecord, MappedCurve, MappedDirection,
-    MappedFile, MappedPoint, MappedSurface, ref_id,
+    AxisFrame, BooleanOperator, CsgPrimitivePlacement, CsgPrimitiveRecord, CsgPrimitiveShape,
+    MappedCurve, MappedDirection, MappedFile, MappedPoint, MappedSurface, ref_id,
 };
 use crate::parser::{Entity, Param};
 
@@ -174,6 +174,31 @@ fn include(bounds: &mut Option<(Point3<f64>, Point3<f64>)>, p: Point3<f64>) {
         Some((min, max)) => (min.inf(&p), max.sup(&p)),
         None => (p, p),
     });
+}
+
+fn include_disk_bounds(
+    bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+    center: Point3<f64>,
+    radius: f64,
+    direction: &Vector3<f64>,
+) {
+    if !radius.is_finite() || radius < 0.0 {
+        return;
+    }
+    let center_values = [center.x, center.y, center.z];
+    let direction_values = [direction.x, direction.y, direction.z];
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for axis in 0..3 {
+        let component = direction_values[axis];
+        let extent = radius * (1.0 - component * component).max(0.0).sqrt();
+        min[axis] = center_values[axis] - extent;
+        max[axis] = center_values[axis] + extent;
+    }
+    if min.iter().all(|value| value.is_finite()) && max.iter().all(|value| value.is_finite()) {
+        include(bounds, Point3::new(min[0], min[1], min[2]));
+        include(bounds, Point3::new(max[0], max[1], max[2]));
+    }
 }
 
 /// The assembly facts extracted from one file.
@@ -572,65 +597,225 @@ impl MappedFile {
         primitive: &CsgPrimitiveRecord,
         bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
     ) {
-        let Some(frame) = self.model.axis1(primitive.position) else {
-            return;
-        };
-        let direction = frame.dir;
-        if !direction.iter().all(|value| value.is_finite()) || direction.norm() < 0.5 {
-            return;
-        }
-        let direction = direction.normalize();
-        let (top_radius, base_radius, base_center) = match primitive.kind {
-            CsgPrimitiveKind::RightCircularCylinder => {
-                (primitive.radius_mm, primitive.radius_mm, frame.origin)
+        let axis1 = |position: u64| {
+            let frame = self.model.axis1(position)?;
+            let direction = frame.dir;
+            if !direction.iter().all(|value| value.is_finite()) || direction.norm() < 0.5 {
+                return None;
             }
-            CsgPrimitiveKind::RightCircularCone => {
-                let Some(semi_angle) = primitive.semi_angle_rad else {
+            Some((frame.origin, direction.normalize()))
+        };
+        match (&primitive.placement, &primitive.shape) {
+            (
+                CsgPrimitivePlacement::Axis1(position),
+                CsgPrimitiveShape::RightCircularCylinder {
+                    height_mm,
+                    radius_mm,
+                },
+            ) => {
+                let Some((origin, direction)) = axis1(*position) else {
                     return;
                 };
-                if !semi_angle.is_finite()
-                    || semi_angle <= 0.0
-                    || semi_angle >= std::f64::consts::FRAC_PI_2
+                if !height_mm.is_finite()
+                    || *height_mm < 0.0
+                    || !radius_mm.is_finite()
+                    || *radius_mm < 0.0
                 {
                     return;
                 }
-                let base_radius = primitive.radius_mm + primitive.height_mm * semi_angle.tan();
+                include_disk_bounds(bounds, origin, *radius_mm, &direction);
+                include_disk_bounds(
+                    bounds,
+                    origin + direction * *height_mm,
+                    *radius_mm,
+                    &direction,
+                );
+            }
+            (
+                CsgPrimitivePlacement::Axis1(position),
+                CsgPrimitiveShape::RightCircularCone {
+                    height_mm,
+                    radius_mm,
+                    semi_angle_rad,
+                },
+            ) => {
+                let Some((origin, direction)) = axis1(*position) else {
+                    return;
+                };
+                if !semi_angle_rad.is_finite()
+                    || *semi_angle_rad <= 0.0
+                    || *semi_angle_rad >= std::f64::consts::FRAC_PI_2
+                    || *radius_mm < 0.0
+                    || *height_mm <= 0.0
+                {
+                    return;
+                }
+                let base_radius = radius_mm + height_mm * semi_angle_rad.tan();
                 if !base_radius.is_finite() || base_radius < 0.0 {
                     return;
                 }
-                (
-                    primitive.radius_mm,
+                include_disk_bounds(bounds, origin, *radius_mm, &direction);
+                include_disk_bounds(
+                    bounds,
+                    origin - direction * *height_mm,
                     base_radius,
-                    frame.origin - direction * primitive.height_mm,
-                )
+                    &direction,
+                );
             }
-        };
-        if !primitive.height_mm.is_finite() || primitive.height_mm < 0.0 {
-            return;
-        }
-        let top_center = if matches!(primitive.kind, CsgPrimitiveKind::RightCircularCylinder) {
-            frame.origin + direction * primitive.height_mm
-        } else {
-            frame.origin
-        };
-        let direction_values = [direction.x, direction.y, direction.z];
-        let mut min = [f64::INFINITY; 3];
-        let mut max = [f64::NEG_INFINITY; 3];
-        for (center, radius) in [(top_center, top_radius), (base_center, base_radius)] {
-            if !radius.is_finite() || radius < 0.0 {
-                continue;
+            (
+                CsgPrimitivePlacement::Axis1(position),
+                CsgPrimitiveShape::Torus {
+                    major_radius_mm,
+                    minor_radius_mm,
+                },
+            ) => {
+                let Some((origin, direction)) = axis1(*position) else {
+                    return;
+                };
+                if !major_radius_mm.is_finite()
+                    || *major_radius_mm <= 0.0
+                    || !minor_radius_mm.is_finite()
+                    || *minor_radius_mm <= 0.0
+                {
+                    return;
+                }
+                let direction_values = [direction.x, direction.y, direction.z];
+                let center_values = [origin.x, origin.y, origin.z];
+                let mut min = [f64::INFINITY; 3];
+                let mut max = [f64::NEG_INFINITY; 3];
+                for axis in 0..3 {
+                    let component = direction_values[axis];
+                    let extent = major_radius_mm * (1.0 - component * component).max(0.0).sqrt()
+                        + minor_radius_mm;
+                    min[axis] = center_values[axis] - extent;
+                    max[axis] = center_values[axis] + extent;
+                }
+                if min.iter().all(|value| value.is_finite())
+                    && max.iter().all(|value| value.is_finite())
+                {
+                    include(bounds, Point3::new(min[0], min[1], min[2]));
+                    include(bounds, Point3::new(max[0], max[1], max[2]));
+                }
             }
-            let center_values = [center.x, center.y, center.z];
-            for axis in 0..3 {
-                let component = direction_values[axis];
-                let extent = radius * (1.0 - component * component).max(0.0).sqrt();
-                min[axis] = min[axis].min(center_values[axis] - extent);
-                max[axis] = max[axis].max(center_values[axis] + extent);
+            (CsgPrimitivePlacement::Point(center), CsgPrimitiveShape::Sphere { radius_mm }) => {
+                let Some(MappedPoint::P3(center)) = self.model.point(*center) else {
+                    return;
+                };
+                if !radius_mm.is_finite() || *radius_mm <= 0.0 {
+                    return;
+                }
+                include(
+                    bounds,
+                    Point3::new(
+                        center.x - radius_mm,
+                        center.y - radius_mm,
+                        center.z - radius_mm,
+                    ),
+                );
+                include(
+                    bounds,
+                    Point3::new(
+                        center.x + radius_mm,
+                        center.y + radius_mm,
+                        center.z + radius_mm,
+                    ),
+                );
             }
-        }
-        if min.iter().all(|value| value.is_finite()) && max.iter().all(|value| value.is_finite()) {
-            include(bounds, Point3::new(min[0], min[1], min[2]));
-            include(bounds, Point3::new(max[0], max[1], max[2]));
+            (
+                CsgPrimitivePlacement::Axis2(position),
+                CsgPrimitiveShape::Block { x_mm, y_mm, z_mm },
+            ) => {
+                let Some(frame) = self.model.frame(*position) else {
+                    return;
+                };
+                if !(x_mm.is_finite()
+                    && y_mm.is_finite()
+                    && z_mm.is_finite()
+                    && *x_mm > 0.0
+                    && *y_mm > 0.0
+                    && *z_mm > 0.0)
+                {
+                    return;
+                }
+                for px in [0.0, *x_mm] {
+                    for py in [0.0, *y_mm] {
+                        for pz in [0.0, *z_mm] {
+                            include(
+                                bounds,
+                                frame.origin + frame.x * px + frame.y * py + frame.z * pz,
+                            );
+                        }
+                    }
+                }
+            }
+            (
+                CsgPrimitivePlacement::Axis2(position),
+                CsgPrimitiveShape::RightAngularWedge {
+                    x_mm,
+                    y_mm,
+                    z_mm,
+                    ltx_mm,
+                },
+            ) => {
+                let Some(frame) = self.model.frame(*position) else {
+                    return;
+                };
+                if !(x_mm.is_finite()
+                    && y_mm.is_finite()
+                    && z_mm.is_finite()
+                    && ltx_mm.is_finite()
+                    && *x_mm > 0.0
+                    && *y_mm > 0.0
+                    && *z_mm > 0.0
+                    && *ltx_mm >= 0.0
+                    && *ltx_mm < *x_mm)
+                {
+                    return;
+                }
+                for (px, py, pz) in [
+                    (0.0, 0.0, 0.0),
+                    (0.0, 0.0, *z_mm),
+                    (*ltx_mm, *y_mm, 0.0),
+                    (*ltx_mm, *y_mm, *z_mm),
+                    (*x_mm, 0.0, 0.0),
+                    (*x_mm, 0.0, *z_mm),
+                ] {
+                    include(
+                        bounds,
+                        frame.origin + frame.x * px + frame.y * py + frame.z * pz,
+                    );
+                }
+            }
+            (
+                CsgPrimitivePlacement::Surface(_),
+                CsgPrimitiveShape::HalfSpace {
+                    enclosure: Some(enclosure),
+                    ..
+                },
+            ) => {
+                let Some(MappedPoint::P3(corner)) = self.model.point(enclosure.corner) else {
+                    return;
+                };
+                if !(enclosure.x_mm.is_finite()
+                    && enclosure.y_mm.is_finite()
+                    && enclosure.z_mm.is_finite()
+                    && enclosure.x_mm > 0.0
+                    && enclosure.y_mm > 0.0
+                    && enclosure.z_mm > 0.0)
+                {
+                    return;
+                }
+                include(
+                    bounds,
+                    Point3::new(
+                        corner.x + enclosure.x_mm,
+                        corner.y + enclosure.y_mm,
+                        corner.z + enclosure.z_mm,
+                    ),
+                );
+                include(bounds, *corner);
+            }
+            _ => {}
         }
     }
 
