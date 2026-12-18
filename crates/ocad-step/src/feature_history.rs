@@ -1,10 +1,12 @@
 //! AP242 feature-history validation and evaluation.
 //!
-//! Validates the AP242-only history records (operation sequences, imported
-//! references, functional history models, parametrized extrusions,
-//! fixed-radius edge blends and APLL points) against the mapped geometry and
-//! representations, then evaluates a functional history model into its
-//! ordered operation chain and final shape bodies.
+//! Validates the AP242 feature and history records (constructive geometry
+//! representations/relationships, feature components and shape aspects,
+//! feature relations, make-from and product-formation relationships,
+//! operation sequences, imported references, functional history models,
+//! parametrized extrusions, fixed-radius edge blends and APLL points) against
+//! the mapped geometry and representations, then evaluates a functional
+//! history model into its ordered operation chain and final shape bodies.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,10 +14,12 @@ use ocad_brep::Body;
 use ocad_math::Tolerances;
 
 use crate::brep::{BrepError, csg_body};
+use crate::feature::{FeatureRelationKind, FeatureShapeAspectKind};
 use crate::geom::{
     BooleanOperator, CsgPrimitiveKind, CsgPrimitivePlacement, MappedDirection, MappedFile,
     MappedSurface,
 };
+use crate::pmi::ShapeAspectKind;
 
 /// Category of one feature-history validation or evaluation issue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,6 +497,360 @@ impl MappedFile {
                 }
             }
         }
+        for representation in &features.constructive_geometry_representations {
+            match representation.context {
+                None | Some(0) => issue(
+                    representation.entity_id,
+                    FeatureIssueKind::MissingReference,
+                    "constructive geometry representation has no context".into(),
+                ),
+                Some(_) => {}
+            }
+            if representation.items.is_empty() {
+                issue(
+                    representation.entity_id,
+                    FeatureIssueKind::InconsistentData,
+                    "constructive geometry representation has no items".into(),
+                );
+            }
+            let mut seen = BTreeSet::new();
+            for &item in &representation.items {
+                if item == 0 {
+                    issue(
+                        representation.entity_id,
+                        FeatureIssueKind::MissingReference,
+                        "constructive geometry representation item id must be nonzero".into(),
+                    );
+                } else if !seen.insert(item) {
+                    issue(
+                        representation.entity_id,
+                        FeatureIssueKind::InconsistentData,
+                        format!("duplicate constructive geometry item #{item}"),
+                    );
+                }
+            }
+        }
+        for relationship in &features.constructive_geometry_relationships {
+            let relating = match relationship.relating {
+                None | Some(0) => {
+                    issue(
+                        relationship.entity_id,
+                        FeatureIssueKind::MissingReference,
+                        "constructive geometry relationship has no relating representation".into(),
+                    );
+                    None
+                }
+                Some(id) if is_known_representation(self, id) => Some(id),
+                Some(id) if is_known_item(self, id) => {
+                    issue(
+                        relationship.entity_id,
+                        FeatureIssueKind::WrongReferenceKind,
+                        format!(
+                            "constructive geometry relationship relating #{id} is not a representation"
+                        ),
+                    );
+                    None
+                }
+                Some(id) => {
+                    issue(
+                        relationship.entity_id,
+                        FeatureIssueKind::MissingReference,
+                        format!("constructive geometry relationship relating #{id} is unknown"),
+                    );
+                    None
+                }
+            };
+            let related = match relationship.related {
+                None | Some(0) => {
+                    issue(
+                        relationship.entity_id,
+                        FeatureIssueKind::MissingReference,
+                        "constructive geometry relationship has no related representation".into(),
+                    );
+                    None
+                }
+                Some(id)
+                    if features
+                        .constructive_geometry_representations
+                        .iter()
+                        .any(|record| record.entity_id == id) =>
+                {
+                    Some(id)
+                }
+                Some(id) if is_known_representation(self, id) || is_known_item(self, id) => {
+                    issue(
+                        relationship.entity_id,
+                        FeatureIssueKind::WrongReferenceKind,
+                        format!(
+                            "constructive geometry relationship related #{id} is not a constructive geometry representation"
+                        ),
+                    );
+                    None
+                }
+                Some(id) => {
+                    issue(
+                        relationship.entity_id,
+                        FeatureIssueKind::MissingReference,
+                        format!("constructive geometry relationship related #{id} is unknown"),
+                    );
+                    None
+                }
+            };
+            if let (Some(relating), Some(related)) = (relating, related) {
+                let context = |id: u64| {
+                    features
+                        .constructive_geometry_representations
+                        .iter()
+                        .find(|record| record.entity_id == id)
+                        .and_then(|record| record.context)
+                };
+                if let (Some(left), Some(right)) = (context(relating), context(related))
+                    && left != right
+                {
+                    issue(
+                        relationship.entity_id,
+                        FeatureIssueKind::InconsistentData,
+                        format!(
+                            "constructive geometry relationship contexts #{left} and #{right} differ"
+                        ),
+                    );
+                }
+            }
+        }
+        for aspect in &features.feature_shape_aspects {
+            match aspect.of_shape {
+                None | Some(0) => issue(
+                    aspect.entity_id,
+                    FeatureIssueKind::MissingReference,
+                    "feature shape aspect has no of_shape".into(),
+                ),
+                Some(id) => match self.assembly.product_definition_shapes.get(&id).copied() {
+                    Some(definition) => {
+                        if matches!(
+                            aspect.kind,
+                            FeatureShapeAspectKind::PathFeatureComponent
+                                | FeatureShapeAspectKind::HoleBottom
+                        ) && !is_feature_component_definition(self, definition)
+                        {
+                            issue(
+                                aspect.entity_id,
+                                FeatureIssueKind::WrongReferenceKind,
+                                format!(
+                                    "shape aspect of_shape definition #{definition} is not a feature component definition"
+                                ),
+                            );
+                        }
+                    }
+                    None if is_known_item(self, id) => issue(
+                        aspect.entity_id,
+                        FeatureIssueKind::WrongReferenceKind,
+                        format!("shape aspect of_shape #{id} is not a product definition shape"),
+                    ),
+                    None => issue(
+                        aspect.entity_id,
+                        FeatureIssueKind::MissingReference,
+                        format!("shape aspect of_shape #{id} is unknown"),
+                    ),
+                },
+            }
+            if aspect.product_definitional.is_none() {
+                issue(
+                    aspect.entity_id,
+                    FeatureIssueKind::MissingReference,
+                    "feature shape aspect has no product_definitional flag".into(),
+                );
+            }
+            let description = aspect.description.as_deref();
+            match aspect.kind {
+                FeatureShapeAspectKind::PathFeatureComponent => {
+                    if !matches!(
+                        description,
+                        Some("partial circular" | "complete circular" | "linear" | "complex")
+                    ) {
+                        issue(
+                            aspect.entity_id,
+                            FeatureIssueKind::InvalidValue,
+                            "path feature component description is not an allowed value".into(),
+                        );
+                    }
+                }
+                FeatureShapeAspectKind::HoleBottom => {
+                    if !matches!(
+                        description,
+                        Some(
+                            "through"
+                                | "flat"
+                                | "flat with radius"
+                                | "flat with taper"
+                                | "spherical"
+                                | "conical"
+                        )
+                    ) {
+                        issue(
+                            aspect.entity_id,
+                            FeatureIssueKind::InvalidValue,
+                            "hole bottom description is not an allowed value".into(),
+                        );
+                    }
+                }
+                FeatureShapeAspectKind::CentreOfSymmetry => {}
+            }
+        }
+        for relation in &features.feature_relations {
+            let check_aspect = |id: Option<u64>,
+                                label: &str|
+             -> Result<u64, (FeatureIssueKind, String)> {
+                match id {
+                    None | Some(0) => Err((
+                        FeatureIssueKind::MissingReference,
+                        format!("feature relation has no {label} shape aspect"),
+                    )),
+                    Some(id) if is_known_shape_aspect(self, id) => Ok(id),
+                    Some(id) if is_known_item(self, id) || is_known_feature_record(self, id) => {
+                        Err((
+                            FeatureIssueKind::WrongReferenceKind,
+                            format!("feature relation {label} #{id} is not a shape aspect"),
+                        ))
+                    }
+                    Some(id) => Err((
+                        FeatureIssueKind::MissingReference,
+                        format!("feature relation {label} #{id} is unknown"),
+                    )),
+                }
+            };
+            let relating = match check_aspect(relation.relating, "relating") {
+                Ok(id) => Some(id),
+                Err((kind, message)) => {
+                    issue(relation.entity_id, kind, message);
+                    None
+                }
+            };
+            let related = match check_aspect(relation.related, "related") {
+                Ok(id) => Some(id),
+                Err((kind, message)) => {
+                    issue(relation.entity_id, kind, message);
+                    None
+                }
+            };
+            match relation.kind {
+                FeatureRelationKind::ShapeAspectAssociativity => {
+                    if let Some(id) = relating
+                        && is_known_shape_aspect(self, id)
+                    {
+                        match shape_aspect_product_definitional(self, id) {
+                            Some(true) => {}
+                            Some(false) => issue(
+                                relation.entity_id,
+                                FeatureIssueKind::InconsistentData,
+                                "shape aspect associativity relating aspect is not product-definitional".into(),
+                            ),
+                            None => issue(
+                                relation.entity_id,
+                                FeatureIssueKind::MissingReference,
+                                "shape aspect associativity relating aspect has no product_definitional flag".into(),
+                            ),
+                        }
+                    }
+                    if let Some(id) = related
+                        && is_known_shape_aspect(self, id)
+                    {
+                        match shape_aspect_product_definitional(self, id) {
+                            Some(false) => {}
+                            Some(true) => issue(
+                                relation.entity_id,
+                                FeatureIssueKind::InconsistentData,
+                                "shape aspect associativity related aspect is product-definitional".into(),
+                            ),
+                            None => issue(
+                                relation.entity_id,
+                                FeatureIssueKind::MissingReference,
+                                "shape aspect associativity related aspect has no product_definitional flag".into(),
+                            ),
+                        }
+                    }
+                }
+                FeatureRelationKind::FeatureComponent => {
+                    if let Some(id) = relating
+                        && is_known_shape_aspect(self, id)
+                    {
+                        let composite = self.pmi.shape_aspects.iter().any(|aspect| {
+                            aspect.entity_id == id
+                                && matches!(
+                                    aspect.kind,
+                                    ShapeAspectKind::Composite | ShapeAspectKind::CompositeGroup
+                                )
+                        });
+                        let defines_component = shape_aspect_of_shape(self, id)
+                            .and_then(|pds| self.assembly.product_definition_shapes.get(&pds))
+                            .is_some_and(|definition| {
+                                is_feature_component_definition(self, *definition)
+                            });
+                        if !composite && !defines_component {
+                            issue(
+                                relation.entity_id,
+                                FeatureIssueKind::InconsistentData,
+                                "feature component relationship relating aspect is not a feature component or composite shape aspect".into(),
+                            );
+                        }
+                    }
+                }
+                FeatureRelationKind::ShapeDefining => {}
+            }
+        }
+        for option in &features.make_from_usage_options {
+            for (label, reference) in [
+                ("relating product definition", option.relating),
+                ("related product definition", option.related),
+            ] {
+                match reference {
+                    None | Some(0) => issue(
+                        option.entity_id,
+                        FeatureIssueKind::MissingReference,
+                        format!("make-from usage option has no {label}"),
+                    ),
+                    Some(id) if self.assembly.product_definitions.contains(&id) => {}
+                    Some(id) => issue(
+                        option.entity_id,
+                        FeatureIssueKind::MissingReference,
+                        format!("make-from usage option {label} #{id} is unknown"),
+                    ),
+                }
+            }
+            if option.ranking.is_none() {
+                issue(
+                    option.entity_id,
+                    FeatureIssueKind::MissingReference,
+                    "make-from usage option has no ranking".into(),
+                );
+            }
+            if option.quantity.is_none_or(|id| id == 0) {
+                issue(
+                    option.entity_id,
+                    FeatureIssueKind::MissingReference,
+                    "make-from usage option has no quantity".into(),
+                );
+            }
+        }
+        for relationship in &features.product_formation_relationships {
+            for (label, reference) in [
+                ("relating formation", relationship.relating),
+                ("related formation", relationship.related),
+            ] {
+                match reference {
+                    None | Some(0) => issue(
+                        relationship.entity_id,
+                        FeatureIssueKind::MissingReference,
+                        format!("product formation relationship has no {label}"),
+                    ),
+                    Some(id) if self.assembly.product_definition_formations.contains(&id) => {}
+                    Some(id) => issue(
+                        relationship.entity_id,
+                        FeatureIssueKind::MissingReference,
+                        format!("product formation relationship {label} #{id} is unknown"),
+                    ),
+                }
+            }
+        }
         issues.sort_by(|left, right| {
             (left.entity_id, &left.message).cmp(&(right.entity_id, &right.message))
         });
@@ -772,6 +1130,88 @@ fn classify_operation(file: &MappedFile, item: u64) -> Option<(FeatureOperationK
     }
 }
 
+fn complex_shape_aspect_params(file: &MappedFile, id: u64) -> Option<&[crate::parser::Param]> {
+    file.complex_groups
+        .get(&id)?
+        .iter()
+        .find(|(group, _)| group == "shape_aspect")
+        .map(|(_, params)| params.as_slice())
+}
+
+fn is_known_shape_aspect(file: &MappedFile, id: u64) -> bool {
+    file.features
+        .feature_shape_aspects
+        .iter()
+        .any(|aspect| aspect.entity_id == id)
+        || file
+            .pmi
+            .shape_aspects
+            .iter()
+            .any(|aspect| aspect.entity_id == id)
+        || file
+            .circular_closed_profiles
+            .iter()
+            .any(|profile| profile.id == id)
+        || complex_shape_aspect_params(file, id).is_some()
+}
+
+fn shape_aspect_product_definitional(file: &MappedFile, id: u64) -> Option<bool> {
+    file.features
+        .feature_shape_aspects
+        .iter()
+        .find(|aspect| aspect.entity_id == id)
+        .and_then(|aspect| aspect.product_definitional)
+        .or_else(|| {
+            file.pmi
+                .shape_aspects
+                .iter()
+                .find(|aspect| aspect.entity_id == id)
+                .and_then(|aspect| aspect.product_definitional)
+        })
+        .or_else(|| {
+            file.circular_closed_profiles
+                .iter()
+                .find(|profile| profile.id == id)
+                .map(|profile| profile.product_definitional)
+        })
+        .or_else(|| {
+            complex_shape_aspect_params(file, id)
+                .and_then(|params| crate::access::boolean_at(params, 3))
+        })
+}
+
+fn shape_aspect_of_shape(file: &MappedFile, id: u64) -> Option<u64> {
+    file.features
+        .feature_shape_aspects
+        .iter()
+        .find(|aspect| aspect.entity_id == id)
+        .and_then(|aspect| aspect.of_shape)
+        .or_else(|| {
+            file.pmi
+                .shape_aspects
+                .iter()
+                .find(|aspect| aspect.entity_id == id)
+                .and_then(|aspect| aspect.of_shape)
+        })
+        .or_else(|| {
+            file.circular_closed_profiles
+                .iter()
+                .find(|profile| profile.id == id)
+                .map(|profile| profile.of_shape)
+        })
+        .or_else(|| {
+            complex_shape_aspect_params(file, id)
+                .and_then(|params| crate::access::reference_at(params, 2))
+        })
+}
+
+fn is_feature_component_definition(file: &MappedFile, id: u64) -> bool {
+    file.features
+        .feature_component_definitions
+        .iter()
+        .any(|record| record.entity_id == id)
+}
+
 fn is_known_representation(file: &MappedFile, id: u64) -> bool {
     file.assembly.rep_items.contains_key(&id)
         || file
@@ -969,6 +1409,94 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!((volume - 2.0).abs() < 1e-9, "{volume}");
         assert_eq!(file.feature_history_evaluations(&t).len(), 1);
         assert!(file.evaluate_feature_history(999, &t).is_none());
+    }
+
+    const GENERIC_FIXTURE: &str = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#10=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#11=DIRECTION('',(0.,0.,1.));\n\
+#12=DIRECTION('',(1.,0.,0.));\n\
+#13=AXIS2_PLACEMENT_3D('',#10,#11,#12);\n\
+#20=PRODUCT('p','p','',());\n\
+#21=PRODUCT_DEFINITION_FORMATION('v1','',#20);\n\
+#22=PRODUCT_DEFINITION_FORMATION('v2','',#20);\n\
+#23=PRODUCT_DEFINITION('d1','',#21,());\n\
+#24=PRODUCT_DEFINITION('d2','',#22,());\n\
+#30=FEATURE_COMPONENT_DEFINITION('comp','');\n\
+#31=PRODUCT_DEFINITION_SHAPE('','',#30);\n\
+#32=PATH_FEATURE_COMPONENT('path','linear',#31,.F.);\n\
+#33=SHAPE_ASPECT('','occ',#31,.F.);\n\
+#34=SHAPE_DEFINING_RELATIONSHIP('','',#32,#33);\n\
+#35=SHAPE_ASPECT('','rel',#31,.T.);\n\
+#36=SHAPE_ASPECT('','rel2',#31,.F.);\n\
+#37=SHAPE_ASPECT_ASSOCIATIVITY('','',#35,#36);\n\
+#38=FEATURE_COMPONENT_RELATIONSHIP('','',#32,#33);\n\
+#39=SHAPE_ASPECT('','other',#45,.F.);\n\
+#40=CONSTRUCTIVE_GEOMETRY_REPRESENTATION('supp',(#13),#3);\n\
+#41=SHAPE_REPRESENTATION('shape',(#13),#3);\n\
+#42=CONSTRUCTIVE_GEOMETRY_REPRESENTATION_RELATIONSHIP('','',#41,#40);\n\
+#43=MAKE_FROM_USAGE_OPTION('id','name','desc',#23,#24,1,'first',#50);\n\
+#44=PRODUCT_DEFINITION_FORMATION_RELATIONSHIP('id','name','desc',#21,#22);\n\
+#45=PRODUCT_DEFINITION_SHAPE('','',#13);\n\
+#50=MEASURE_WITH_UNIT(COUNT_MEASURE(1.),#1);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+
+    #[test]
+    fn feature_validation_covers_generic_records() {
+        let file = parse_text(GENERIC_FIXTURE);
+        assert!(file.validate_feature_history().is_empty());
+
+        let mut file = parse_text(GENERIC_FIXTURE);
+        file.features.constructive_geometry_representations[0]
+            .items
+            .clear();
+        file.features.constructive_geometry_relationships[0].related = Some(41);
+        file.features.feature_shape_aspects[0].description = Some("bad".into());
+        file.features.feature_shape_aspects[0].of_shape = Some(999);
+        file.features.feature_relations[1].related = Some(35);
+        file.features.feature_relations[2].relating = Some(39);
+        file.features.make_from_usage_options[0].relating = Some(999);
+        file.features.make_from_usage_options[0].ranking = None;
+        file.features.make_from_usage_options[0].quantity = None;
+        file.features.product_formation_relationships[0].related = Some(23);
+        let issues = file.validate_feature_history();
+        let has = |entity_id: u64, kind: FeatureIssueKind, needle: &str| {
+            issues.iter().any(|issue| {
+                issue.entity_id == entity_id && issue.kind == kind && issue.message.contains(needle)
+            })
+        };
+        assert!(has(40, FeatureIssueKind::InconsistentData, "no items"));
+        assert!(has(
+            42,
+            FeatureIssueKind::WrongReferenceKind,
+            "not a constructive geometry representation"
+        ));
+        assert!(has(32, FeatureIssueKind::InvalidValue, "description"));
+        assert!(has(32, FeatureIssueKind::MissingReference, "of_shape"));
+        assert!(has(
+            37,
+            FeatureIssueKind::InconsistentData,
+            "related aspect is product-definitional"
+        ));
+        assert!(has(
+            38,
+            FeatureIssueKind::InconsistentData,
+            "not a feature component or composite"
+        ));
+        assert!(has(
+            43,
+            FeatureIssueKind::MissingReference,
+            "relating product definition"
+        ));
+        assert!(has(43, FeatureIssueKind::MissingReference, "ranking"));
+        assert!(has(43, FeatureIssueKind::MissingReference, "quantity"));
+        assert!(has(
+            44,
+            FeatureIssueKind::MissingReference,
+            "related formation"
+        ));
     }
 
     #[test]

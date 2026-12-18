@@ -215,6 +215,12 @@ pub struct AssemblyModel {
     /// Simple shape-representation relationships joining two representations
     /// (the product representation to the representation holding the solid).
     pub rep_links: Vec<(u64, u64)>,
+    /// Product-definition-shape entity id -> definition entity id.
+    pub product_definition_shapes: BTreeMap<u64, u64>,
+    /// Every `PRODUCT_DEFINITION` entity id in the file.
+    pub product_definitions: BTreeSet<u64>,
+    /// Every `PRODUCT_DEFINITION_FORMATION` entity id in the file.
+    pub product_definition_formations: BTreeSet<u64>,
     /// Occurrences whose placement transform exists in the file but cannot
     /// be represented as a rigid transform (a scaled or non-orthonormal
     /// cartesian transformation operator), keyed by occurrence id with the
@@ -955,6 +961,8 @@ pub(crate) fn extract_assembly(
     // formation id -> product id; definition id -> formation id.
     let mut formation_product: BTreeMap<u64, u64> = BTreeMap::new();
     let mut definition_formation: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut product_definition_formations: BTreeSet<u64> = BTreeSet::new();
+    let mut product_definitions: BTreeSet<u64> = BTreeSet::new();
     // product-definition-shape id -> definition id.
     let mut pds_definition: BTreeMap<u64, u64> = BTreeMap::new();
     // SDR (pds id -> rep id) pairs; linked after the pass because SDRs
@@ -1003,6 +1011,7 @@ pub(crate) fn extract_assembly(
         {
             // (name, description, of_product[, source]); the with-specified-
             // source subtype (AP203/AP242) keeps the first three attributes.
+            product_definition_formations.insert(id);
             if let Ok(product) = ref_id(params.get(2)) {
                 formation_product.insert(id, product);
             }
@@ -1013,6 +1022,7 @@ pub(crate) fn extract_assembly(
             // (name, description, formation, frame[, documents]); the
             // with-documents subtype (AP203 CC design) keeps the first
             // four attributes and only appends its document set.
+            product_definitions.insert(id);
             if let Ok(formation) = ref_id(params.get(2)) {
                 definition_formation.insert(id, formation);
             }
@@ -1224,6 +1234,9 @@ pub(crate) fn extract_assembly(
         }
     }
 
+    assembly.product_definition_shapes = pds_definition;
+    assembly.product_definitions = product_definitions;
+    assembly.product_definition_formations = product_definition_formations;
     file.assembly = assembly;
     Ok(())
 }

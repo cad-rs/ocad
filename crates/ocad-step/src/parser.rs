@@ -560,30 +560,4 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             assert_eq!(driver.skipped_statements(), 2, "chunk {chunk}");
         }
     }
-
-    /// Manual probe against a real file: set OCAD_STEP_PROBE and run with
-    /// `cargo test -p ocad-step -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "external-file probe; set OCAD_STEP_PROBE"]
-    #[allow(clippy::print_stdout)]
-    fn real_file_probe() {
-        let path = std::env::var("OCAD_STEP_PROBE").expect("set OCAD_STEP_PROBE");
-        let bytes = std::fs::read(&path).expect("read probe file");
-        let mut driver = Driver::new();
-        let mut sink = CountingSink::new();
-        for chunk in bytes.chunks(64 * 1024) {
-            driver.feed(chunk, &mut sink).unwrap();
-        }
-        driver.finish(&mut sink).unwrap();
-        println!("file: {:?}", sink.file_name());
-        println!("schemas: {:?}", sink.schemas());
-        println!("total entities: {}", sink.total());
-        println!("assembly instances: {}", sink.assembly_instances());
-        let mut top: Vec<_> = sink.counts().iter().collect();
-        top.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-        for (keyword, count) in top.iter().take(15) {
-            println!("{count:>7}  {keyword}");
-        }
-        assert!(sink.total() > 0);
-    }
 }
