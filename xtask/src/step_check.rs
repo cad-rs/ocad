@@ -539,30 +539,95 @@ fn reach(records: &BTreeMap<u64, Record>, id: u64) -> (Vec<Point3<f64>>, f64) {
     (points, r)
 }
 
-fn angle_unit(records: &BTreeMap<u64, Record>) -> f64 {
-    for rec in records.values() {
-        if !rec.has("global_unit_assigned_context") {
+fn is_shape_rep(rec: &Record) -> bool {
+    rec.groups
+        .iter()
+        .any(|(k, _)| k.ends_with("shape_representation"))
+        && !rec
+            .groups
+            .iter()
+            .any(|(k, _)| k.ends_with("representation_context"))
+}
+
+fn is_brep_item(rec: &Record) -> bool {
+    rec.kind == "manifold_solid_brep"
+        || rec.kind == "brep_with_voids"
+        || rec.kind == "faceted_brep"
+        || rec.kind.ends_with("shell")
+}
+
+/// The unit context the geometry is stated in: the context of the shape
+/// representation that carries the B-rep records, falling back to the last
+/// context in file order. This is the rule the reference readers use to pick
+/// units per representation (and this repo's own mapper); an unreferenced
+/// context elsewhere in the file does not conflict with it.
+fn select_context(records: &BTreeMap<u64, Record>) -> Option<u64> {
+    let mut preferred: Option<u64> = None;
+    'reps: for rec in records.values() {
+        if !is_shape_rep(rec) {
             continue;
         }
-        let Some(units) = rec.group_params("global_unit_assigned_context") else {
+        let Some(Param::List(items)) = rec.params.get(1) else {
             continue;
         };
-        for id in refs_of(units) {
-            let Some(unit) = records.get(&id) else {
+        let Some(Param::Reference(context)) = rec.params.get(2) else {
+            continue;
+        };
+        for item in items {
+            let Param::Reference(id) = item else {
                 continue;
             };
-            if !unit.has("plane_angle_unit") {
-                continue;
-            }
-            if unit.has("conversion_based_unit")
-                && let Some(m) = refs(unit).first().and_then(|&m| records.get(&m))
-                && let Some(&f) = numbers(m).first()
-                && f > 0.0
+            if let Some(item_rec) = records.get(id)
+                && is_brep_item(item_rec)
             {
-                return f;
+                preferred = Some(*context);
+                break 'reps;
             }
-            return 1.0;
         }
+    }
+    let mut last: Option<u64> = None;
+    for (&id, rec) in records {
+        if rec.has("global_unit_assigned_context") {
+            last = Some(id);
+        }
+    }
+    match preferred {
+        Some(p)
+            if records
+                .get(&p)
+                .is_some_and(|r| r.has("global_unit_assigned_context")) =>
+        {
+            Some(p)
+        }
+        _ => last,
+    }
+}
+
+fn angle_unit(records: &BTreeMap<u64, Record>) -> f64 {
+    let Some(context) = select_context(records) else {
+        return 1.0;
+    };
+    let Some(units) = records
+        .get(&context)
+        .and_then(|r| r.group_params("global_unit_assigned_context"))
+    else {
+        return 1.0;
+    };
+    for id in refs_of(units) {
+        let Some(unit) = records.get(&id) else {
+            continue;
+        };
+        if !unit.has("plane_angle_unit") {
+            continue;
+        }
+        if unit.has("conversion_based_unit")
+            && let Some(m) = refs(unit).first().and_then(|&m| records.get(&m))
+            && let Some(&f) = numbers(m).first()
+            && f > 0.0
+        {
+            return f;
+        }
+        return 1.0;
     }
     1.0
 }
@@ -632,40 +697,28 @@ fn resolve_unit(
     Err(format!("unrecognised length unit in entity #{id}"))
 }
 
-/// The length unit of every geometric context, which must all agree.
+/// The length unit of the context the geometry is stated in.
 fn length_unit(records: &BTreeMap<u64, Record>) -> Result<f64, String> {
-    let mut found: Option<(String, f64)> = None;
-    for rec in records.values() {
-        if !rec.has("global_unit_assigned_context") {
-            continue;
-        }
-        let Some(units) = rec.group_params("global_unit_assigned_context") else {
-            continue;
+    let Some(context) = select_context(records) else {
+        return Err("the file declares no length unit for its geometry".to_string());
+    };
+    let Some(units) = records
+        .get(&context)
+        .and_then(|r| r.group_params("global_unit_assigned_context"))
+    else {
+        return Err("the file declares no length unit for its geometry".to_string());
+    };
+    for id in refs_of(units) {
+        let Some(unit) = records.get(&id) else {
+            return Err(format!("entity #{id} is referenced but not defined"));
         };
-        for id in refs_of(units) {
-            let Some(unit) = records.get(&id) else {
-                return Err(format!("entity #{id} is referenced but not defined"));
-            };
-            if !unit.has("length_unit") {
-                continue;
-            }
-            let (name, mm) = resolve_unit(records, id, 0)?;
-            match &found {
-                None => found = Some((name, mm)),
-                Some((prev_name, prev_mm)) if (*prev_mm - mm).abs() <= *prev_mm * 1e-9 => {
-                    let _ = prev_name;
-                }
-                Some((prev_name, _)) => {
-                    return Err(format!(
-                        "the file declares conflicting length units: {prev_name} and {name}"
-                    ));
-                }
-            }
+        if !unit.has("length_unit") {
+            continue;
         }
+        let (_name, mm) = resolve_unit(records, id, 0)?;
+        return Ok(mm);
     }
-    found
-        .map(|(_, mm)| mm)
-        .ok_or_else(|| "the file declares no length unit for its geometry".to_string())
+    Err("the file declares no length unit for its geometry".to_string())
 }
 
 /// A surface whose distance can be taken exactly: a plane, cylinder, cone,
@@ -1401,6 +1454,32 @@ END-ISO-10303-21;
             indices: vec![0, 1, 2, 0, 2, 3],
             face_triangles: vec![2],
         }
+    }
+
+    /// A context nobody references does not conflict with the context the
+    /// geometry's shape representation carries: the reader rule picks the
+    /// shape representation's context (here inch) over the orphan (mm).
+    #[test]
+    fn an_unused_unit_context_does_not_conflict_with_the_geometry_context() {
+        let text = "ISO-10303-21;\nHEADER; FILE_SCHEMA (('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1);\n\
+#3=( LENGTH_UNIT() NAMED_UNIT(*) CONVERSION_BASED_UNIT('INCH',#2) );\n\
+#10=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1)) REPRESENTATION_CONTEXT('','3D') );\n\
+#11=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3)) REPRESENTATION_CONTEXT('','3D') );\n\
+#20=SHAPE_REPRESENTATION('',(#21),#11);\n\
+#21=MANIFOLD_SOLID_BREP('',#22);\n\
+#22=CLOSED_SHELL('',(#21));\n\
+#30=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#31=VERTEX_POINT('',#30);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let facts = facts(text).unwrap();
+        assert_eq!(facts.vertices.len(), 1);
+        assert!(
+            (facts.vertices[0].x - 25.4).abs() < 1e-12,
+            "expected the inch context: {:?}",
+            facts.vertices[0]
+        );
     }
 
     #[test]
