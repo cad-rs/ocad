@@ -8734,3 +8734,16 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 - 开放壳结果包装: 参考对两开放壳/片操作数 (SHELL>0, SOLID=0) 的 boptuc 结果保留壳容器 (SHELL=n, SOLID=0), 且每个壳是结果面按共享边连通的连通分量; 我们此前 `boolean_with_builder` 对无实体输入直接返回 `boolean` 的裸面 body (`SHELL=0`). 现在当两操作数均无实体且至少一方带壳时, 按共享边 union-find 分面连通分量构建 `Shell` (容差 t.linear), 修复 G8/G9/H1/H2/H3/H4/H5/H6/H8, 其中 H4 得 2 壳、H5 得 4 壳与参考一致.
 - 结果: `boptuc_complex` 44 passed / 16 failed / 13 skipped (data), 较本片之前 35 passed 提升 9 个.
 - 剩余挂账 (下片): H9/I2 (开放圆柱面 cut 空结果), F9 (实体 cut 空结果), E7 (相切球 cut 少面/边), C7 (近重合柱面), B5/B7/B8/B9/C2/C3/C6/D1/D4/D8 (多壳/多实体结果拓扑切分差异), G1 (边-面 Spline 载体暂不支持).
+
+## 99. boptuc_complex/C7 薄环孔嵌套判定 (2026-12-19)
+
+### 99.1 参考与根因 (规则 6)
+
+- C7 输入为两支同轴近重合圆柱: 半径 25 高 50 与半径 25.000001529 高 30 (boptuc 为工具体减参数体); 参考结果保留外柱面、内柱面、底盘、内底面与顶端薄环共 5 面 (V4/E6/W6/F5/SHELL1/SOLID1, 面积 12566.4).
+- 根因在面环分组 `boolean.rs::group_cycles`: 负向闭合圆环的孔归属依赖 `left_of_cycle` 外推 1e-3*r 的采样点; 薄环 (径向差约 1.5e-6) 中该点越出外圆, 孔环未归入外环分组, 顶面被当作两张重叠整盘, 拆分结果退化为工具体克隆 (V2/E3/F3).
+- 参考面环分组按环的 2D 包含关系判定 (见 §27.28 的 `BOPAlgo_BuilderFace` / rocct 对应路径), 不依赖固定外推距离. 本片不移植完整 2D 分类器, 仅对单 piece 闭合圆环补充精确径向包含: 圆心距 + 孔半径 <= 外半径 + `t.linear`; 容差同时保留相切内孔 (如 P038 的相切圆柱内孔) 的归属, 其余环保持原有 `left_of_cycle` 路径.
+
+### 99.2 结果与验证
+
+- `boptuc_complex/C7`: 拓扑断言与 `checkprops` 面积均通过; `builder_staged` P038 (相切内孔) 无回归.
+- 全量回归: `builder_staged` 3 passed (77/77); `boptuc_complex` 45 passed / 15 failed / 13 skipped (data), 较 §98 提升 C7 一案 (`C3` 仍挂账); `bcommon_complex` 22 passed / 1 failed (B1) / 2 skipped; simple 7 网格全量通过.

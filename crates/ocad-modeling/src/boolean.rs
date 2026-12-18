@@ -6823,6 +6823,23 @@ fn group_cycles(
             holes.push(index);
         }
     }
+    let circle_uv = |cycle: &Cycle| -> Option<((f64, f64), f64)> {
+        if cycle.uses.len() != 1 {
+            return None;
+        }
+        let (piece, _) = cycle.uses[0];
+        let up = pieces.get(piece)?;
+        if up.ends.0 != up.ends.1 {
+            return None;
+        }
+        let Curve3::Circle(circle) = &up.curve else {
+            return None;
+        };
+        let center = ocad_topoalgo::surface_to_uv(surface, circle.center()).ok()?;
+        let rim = up.uv.0;
+        let radius = (rim.0 - center.0).hypot(rim.1 - center.1);
+        (radius > t.linear).then_some((center, radius))
+    };
     let mut groups: Vec<Vec<Cycle>> = outers.iter().map(|&i| vec![cycles[i].clone()]).collect();
     for &hole in &holes {
         let sample = left_of_cycle(&cycles[hole], pieces, surface, t)?;
@@ -6831,7 +6848,14 @@ fn group_cycles(
             if mirror_cycles(&cycles[hole], &cycles[outer]) {
                 continue;
             }
-            let contained = if cycles[outer].uses.len() == 1 {
+            // Two circles nest by their exact radial relation: a witness
+            // nudged off a hole rim can cross a thin annular gap (the
+            // coincident-radius walls) and would drop the hole.
+            let contained = if let (Some((hc, hr)), Some((oc, or))) =
+                (circle_uv(&cycles[hole]), circle_uv(&cycles[outer]))
+            {
+                (hc.0 - oc.0).hypot(hc.1 - oc.1) + hr <= or + t.linear
+            } else if cycles[outer].uses.len() == 1 {
                 let (piece, _) = cycles[outer].uses[0];
                 let up = &pieces[piece];
                 if up.ends.0 == up.ends.1
