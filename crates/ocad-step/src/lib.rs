@@ -16,6 +16,7 @@ pub mod annotation_write;
 pub mod assembly;
 pub mod assembly_tree;
 pub mod brep;
+pub mod csg_write;
 pub mod error;
 pub mod fea;
 pub mod fea_write;
@@ -52,7 +53,8 @@ pub use annotation::{
 pub use annotation_write::{write_annotation_step, write_annotation_step_with_external};
 pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3};
 pub use assembly_tree::assembly_product_tree;
-pub use brep::{BrepError, shell_body, shell_model_body, solid_body};
+pub use brep::{BrepError, csg_body, shell_body, shell_model_body, solid_body};
+pub use csg_write::{write_csg_step, write_csg_step_with_external};
 pub use error::StepError;
 pub use fea::{
     FeaAnalysisItemRecord, FeaArbitraryCoordinateSystemRecord, FeaBoundaryVariableValueRecord,

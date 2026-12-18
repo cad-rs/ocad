@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nalgebra::{Point2, Point3, Vector2, Vector3, Vector4};
+use nalgebra::{Matrix3, Point2, Point3, Rotation3, Vector2, Vector3, Vector4};
 use ocad_brep::{
     Body, Curve3, ExtrusionSurface, OffsetSurface, Pcurve, RevolutionSurface, Surface,
     TrimmedCurve3,
@@ -32,12 +32,13 @@ use ocad_build::{BodyBuilder, transformed_body};
 use ocad_geom::{
     BSplineCurve, Circle2, Curve2, Ellipse2, Hyperbola2, Line3, Parabola2, TrimmedCurve2,
 };
-use ocad_math::Tolerances;
+use ocad_math::{Rigid3, Tolerances};
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, VertexId};
 
 use crate::geom::{
-    BoundRecord, EdgeCurveRecord, FaceRecord, LoopRecord, MappedCurve, MappedFile, MappedPoint,
-    MappedSurface, OrientedEdgeRecord, ShellRecord, VertexLoopRecord, VertexPointRecord,
+    BooleanOperator, BoundRecord, CsgPrimitiveKind, CsgPrimitiveRecord, EdgeCurveRecord,
+    FaceRecord, LoopRecord, MappedCurve, MappedFile, MappedPoint, MappedSurface,
+    OrientedEdgeRecord, ShellRecord, VertexLoopRecord, VertexPointRecord,
 };
 use crate::mapping::{MappedItemRecord, MappingTransform};
 
@@ -2600,6 +2601,162 @@ fn tessellated_body(
     Ok(Some(builder.build()))
 }
 
+/// Evaluates one CSG primitive or boolean result into a solid body.
+/// References to primitives or boolean results outside the CSG records
+/// resolve through the same recursion; missing operands and cone apices
+/// yield `None` rather than a partial body.
+pub fn csg_body(
+    file: &MappedFile,
+    item_id: u64,
+    t: &Tolerances,
+) -> Result<Option<Body>, BrepError> {
+    csg_item_body(file, item_id, t, &mut Vec::new(), 0)
+}
+
+const CSG_MAX_DEPTH: usize = 64;
+
+fn csg_item_body(
+    file: &MappedFile,
+    item_id: u64,
+    t: &Tolerances,
+    stack: &mut Vec<u64>,
+    depth: usize,
+) -> Result<Option<Body>, BrepError> {
+    if depth > CSG_MAX_DEPTH {
+        return Err(BrepError::Rejected {
+            entity: "csg",
+            reason: "CSG tree depth limit reached".into(),
+        });
+    }
+    if let Some(primitive) = file
+        .csg_primitives
+        .iter()
+        .find(|primitive| primitive.id == item_id)
+    {
+        return csg_primitive_body(file, primitive);
+    }
+    let Some(result) = file
+        .boolean_results
+        .iter()
+        .find(|result| result.id == item_id)
+    else {
+        return Ok(None);
+    };
+    if stack.contains(&item_id) {
+        return Err(BrepError::Rejected {
+            entity: "csg boolean result",
+            reason: "cyclic CSG operand chain".into(),
+        });
+    }
+    stack.push(item_id);
+    let first = csg_item_body(file, result.first_operand, t, stack, depth + 1)?;
+    let second = csg_item_body(file, result.second_operand, t, stack, depth + 1)?;
+    stack.pop();
+    let (Some(first), Some(second)) = (first, second) else {
+        return Ok(None);
+    };
+    let operator = match result.operator {
+        BooleanOperator::Union => ocad_modeling::BoolOp::Fuse,
+        BooleanOperator::Intersection => ocad_modeling::BoolOp::Common,
+        BooleanOperator::Difference => ocad_modeling::BoolOp::Cut,
+    };
+    let body = ocad_modeling::boolean(operator, &first, &second, t).map_err(|error| {
+        BrepError::Rejected {
+            entity: "csg boolean result",
+            reason: error.to_string(),
+        }
+    })?;
+    Ok(Some(body))
+}
+
+fn csg_primitive_body(
+    file: &MappedFile,
+    primitive: &CsgPrimitiveRecord,
+) -> Result<Option<Body>, BrepError> {
+    let frame = file
+        .model
+        .axis1(primitive.position)
+        .ok_or(BrepError::Missing("csg primitive axis"))?;
+    let direction = frame.dir;
+    if !direction.iter().all(|value| value.is_finite()) || direction.norm() < 0.5 {
+        return Err(BrepError::Rejected {
+            entity: "csg primitive",
+            reason: "degenerate axis direction".into(),
+        });
+    }
+    let direction = direction.normalize();
+    let rotation = csg_axis_rotation(&direction);
+    match primitive.kind {
+        CsgPrimitiveKind::RightCircularCylinder => {
+            if !(primitive.radius_mm > 0.0 && primitive.height_mm > 0.0) {
+                return Err(BrepError::Rejected {
+                    entity: "csg cylinder",
+                    reason: "cylinder needs positive radius and height".into(),
+                });
+            }
+            let base = ocad_build::prim::cylinder_solid(primitive.radius_mm, primitive.height_mm)
+                .map_err(|error| BrepError::Rejected {
+                entity: "csg cylinder",
+                reason: error.to_string(),
+            })?;
+            let transform = Rigid3::new(rotation, frame.origin.coords);
+            Ok(Some(transformed_body(&base, &transform)))
+        }
+        CsgPrimitiveKind::RightCircularCone => {
+            let Some(semi_angle) = primitive.semi_angle_rad else {
+                return Err(BrepError::Rejected {
+                    entity: "csg cone",
+                    reason: "cone is missing its semi-angle".into(),
+                });
+            };
+            if !semi_angle.is_finite()
+                || semi_angle <= 0.0
+                || semi_angle >= std::f64::consts::FRAC_PI_2
+                || primitive.radius_mm < 0.0
+                || primitive.height_mm <= 0.0
+            {
+                return Err(BrepError::Rejected {
+                    entity: "csg cone",
+                    reason: "cone parameters are out of range".into(),
+                });
+            }
+            if primitive.radius_mm == 0.0 {
+                return Ok(None);
+            }
+            let base_radius = primitive.radius_mm + primitive.height_mm * semi_angle.tan();
+            if !base_radius.is_finite() || base_radius <= primitive.radius_mm {
+                return Err(BrepError::Rejected {
+                    entity: "csg cone",
+                    reason: "cone base radius is degenerate".into(),
+                });
+            }
+            let base =
+                ocad_build::prim::cone_solid(base_radius, primitive.radius_mm, primitive.height_mm)
+                    .map_err(|error| BrepError::Rejected {
+                        entity: "csg cone",
+                        reason: error.to_string(),
+                    })?;
+            // The schema places the axis origin at the truncated top face;
+            // the local cone builder puts its top face at z = height.
+            let translation = frame.origin.coords - direction * primitive.height_mm;
+            let transform = Rigid3::new(rotation, translation);
+            Ok(Some(transformed_body(&base, &transform)))
+        }
+    }
+}
+
+fn csg_axis_rotation(direction: &Vector3<f64>) -> Matrix3<f64> {
+    let z = Vector3::new(0.0, 0.0, 1.0);
+    if let Some(rotation) = Rotation3::rotation_between(&z, direction) {
+        return rotation.into_inner();
+    }
+    if direction.z < 0.0 {
+        Matrix3::new(1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0)
+    } else {
+        Matrix3::identity()
+    }
+}
+
 /// Builds one oriented solid body from a `MANIFOLD_SOLID_BREP` or
 /// `BREP_WITH_VOIDS` record (outer shell plus any void shells).
 pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Body, BrepError> {
@@ -2645,7 +2802,7 @@ pub fn shell_model_body(
 impl MappedFile {
     /// Builds the local-coordinate bodies carried by one product
     /// definition's shape representation: every solid, shell-model,
-    /// geometric-set, tessellated, edge-based-wireframe or mapped item in
+    /// geometric-set, tessellated, CSG, edge-based-wireframe or mapped item in
     /// item order. Wireframe bodies are appended after the other items so
     /// existing body indices stay stable. Mapped items recursively
     /// instantiate the bodies of their mapped representation and place them
@@ -2730,6 +2887,18 @@ impl MappedFile {
             .any(|model| model.id == item)
         {
             match edge_based_wireframe_body(self, item, t) {
+                Ok(Some(body)) => bodies.push(body),
+                Ok(None) => {}
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self
+            .csg_primitives
+            .iter()
+            .any(|primitive| primitive.id == item)
+            || self.boolean_results.iter().any(|result| result.id == item)
+        {
+            match csg_body(self, item, t) {
                 Ok(Some(body)) => bodies.push(body),
                 Ok(None) => {}
                 Err(BrepError::Missing(_)) => {}
@@ -5085,5 +5254,71 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         let back = mapper.finalize().unwrap();
         let bodies_back = back.instantiated_bodies(&t).expect("re-instantiate");
         println!("out: {:?}", volumes(&bodies_back));
+    }
+
+    #[test]
+    fn csg_primitives_and_boolean_results_evaluate_into_bodies() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#10=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#11=DIRECTION('',(0.,0.,1.));\n\
+#12=AXIS1_PLACEMENT('',#10,#11);\n\
+#13=RIGHT_CIRCULAR_CYLINDER('a',#12,2.,1.);\n\
+#14=CARTESIAN_POINT('',(0.,0.,-1.));\n\
+#15=AXIS1_PLACEMENT('',#14,#11);\n\
+#16=RIGHT_CIRCULAR_CYLINDER('b',#15,4.,0.5);\n\
+#17=BOOLEAN_RESULT('cut',.DIFFERENCE.,#13,#16);\n\
+#18=CARTESIAN_POINT('',(0.,0.,5.));\n\
+#19=AXIS1_PLACEMENT('',#18,#11);\n\
+#20=RIGHT_CIRCULAR_CONE('frustum',#19,4.,1.,0.4636476090008061);\n\
+#21=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#22=AXIS1_PLACEMENT('',#21,#11);\n\
+#23=RIGHT_CIRCULAR_CONE('apex',#22,1.,0.,0.7853981633974483);\n\
+#24=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#25=DIRECTION('',(1.,0.,0.));\n\
+#26=AXIS1_PLACEMENT('',#24,#25);\n\
+#27=RIGHT_CIRCULAR_CYLINDER('x',#26,2.,1.);\n\
+#30=PRODUCT('p','P','',());\n\
+#31=PRODUCT_DEFINITION_FORMATION('','',#30);\n\
+#32=PRODUCT_DEFINITION('','',#31,$);\n\
+#33=PRODUCT_DEFINITION_SHAPE('','',#32);\n\
+#34=SHAPE_REPRESENTATION('SR',(#17),$);\n\
+#35=SHAPE_DEFINITION_REPRESENTATION(#33,#34);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let t = Tolerances::spike();
+        let volume =
+            |body: &Body| ocad_topoalgo::solid_volume(body, ocad_topo::SolidId(0), &t).unwrap();
+
+        let cylinder = csg_body(&file, 13, &t).unwrap().expect("cylinder body");
+        assert!((volume(&cylinder) - 2.0 * std::f64::consts::PI).abs() < 1e-6);
+
+        let cone = csg_body(&file, 20, &t).unwrap().expect("cone body");
+        let expected_cone = std::f64::consts::PI * 4.0 / 3.0 * (9.0 + 3.0 + 1.0);
+        assert!((volume(&cone) - expected_cone).abs() < 1e-6);
+
+        let rotated = csg_body(&file, 27, &t).unwrap().expect("rotated cylinder");
+        assert!((volume(&rotated) - 2.0 * std::f64::consts::PI).abs() < 1e-6);
+        let (min, max) = body_bounds(&rotated);
+        assert!((min - Point3::new(0.0, 0.0, -1.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(2.0, 0.0, -1.0)).norm() < 1e-9, "{max:?}");
+
+        assert!(csg_body(&file, 23, &t).unwrap().is_none());
+
+        let cut = csg_body(&file, 17, &t).unwrap().expect("cut body");
+        let expected_cut = 1.5 * std::f64::consts::PI;
+        assert!((volume(&cut) - expected_cut).abs() < 1e-6);
+
+        let bodies = file.definition_bodies(32, &t).unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!((volume(&bodies[0]) - expected_cut).abs() < 1e-6);
+        let (min, max) = file.definition_bounds(32).unwrap();
+        assert!(
+            (min - Point3::new(-1.0, -1.0, 0.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!((max - Point3::new(1.0, 1.0, 2.0)).norm() < 1e-9, "{max:?}");
     }
 }

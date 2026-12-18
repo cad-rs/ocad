@@ -22,7 +22,8 @@ use nalgebra::{Matrix3, Point3, Vector3};
 
 use crate::error::StepError;
 use crate::geom::{
-    AxisFrame, MappedCurve, MappedDirection, MappedFile, MappedPoint, MappedSurface, ref_id,
+    AxisFrame, BooleanOperator, CsgPrimitiveKind, CsgPrimitiveRecord, MappedCurve, MappedDirection,
+    MappedFile, MappedPoint, MappedSurface, ref_id,
 };
 use crate::parser::{Entity, Param};
 
@@ -513,6 +514,123 @@ impl MappedFile {
                     }
                 }
             }
+        }
+        self.accumulate_csg_bounds(item, bounds, &mut BTreeSet::new(), 0);
+    }
+
+    fn accumulate_csg_bounds(
+        &self,
+        item: u64,
+        bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+        stack: &mut BTreeSet<u64>,
+        depth: usize,
+    ) {
+        if depth > 64 || !stack.insert(item) {
+            return;
+        }
+        if let Some(primitive) = self
+            .csg_primitives
+            .iter()
+            .find(|primitive| primitive.id == item)
+        {
+            self.accumulate_csg_primitive_bounds(primitive, bounds);
+        } else if let Some(result) = self.boolean_results.iter().find(|result| result.id == item) {
+            match result.operator {
+                BooleanOperator::Union => {
+                    self.accumulate_csg_bounds(result.first_operand, bounds, stack, depth + 1);
+                    self.accumulate_csg_bounds(result.second_operand, bounds, stack, depth + 1);
+                }
+                BooleanOperator::Difference => {
+                    self.accumulate_csg_bounds(result.first_operand, bounds, stack, depth + 1);
+                }
+                BooleanOperator::Intersection => {
+                    let mut first = None;
+                    let mut second = None;
+                    self.accumulate_csg_bounds(result.first_operand, &mut first, stack, depth + 1);
+                    self.accumulate_csg_bounds(
+                        result.second_operand,
+                        &mut second,
+                        stack,
+                        depth + 1,
+                    );
+                    if let (Some((amin, amax)), Some((bmin, bmax))) = (first, second) {
+                        let min = amin.sup(&bmin);
+                        let max = amax.inf(&bmax);
+                        if min.x <= max.x && min.y <= max.y && min.z <= max.z {
+                            include(bounds, min);
+                            include(bounds, max);
+                        }
+                    }
+                }
+            }
+        }
+        stack.remove(&item);
+    }
+
+    fn accumulate_csg_primitive_bounds(
+        &self,
+        primitive: &CsgPrimitiveRecord,
+        bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+    ) {
+        let Some(frame) = self.model.axis1(primitive.position) else {
+            return;
+        };
+        let direction = frame.dir;
+        if !direction.iter().all(|value| value.is_finite()) || direction.norm() < 0.5 {
+            return;
+        }
+        let direction = direction.normalize();
+        let (top_radius, base_radius, base_center) = match primitive.kind {
+            CsgPrimitiveKind::RightCircularCylinder => {
+                (primitive.radius_mm, primitive.radius_mm, frame.origin)
+            }
+            CsgPrimitiveKind::RightCircularCone => {
+                let Some(semi_angle) = primitive.semi_angle_rad else {
+                    return;
+                };
+                if !semi_angle.is_finite()
+                    || semi_angle <= 0.0
+                    || semi_angle >= std::f64::consts::FRAC_PI_2
+                {
+                    return;
+                }
+                let base_radius = primitive.radius_mm + primitive.height_mm * semi_angle.tan();
+                if !base_radius.is_finite() || base_radius < 0.0 {
+                    return;
+                }
+                (
+                    primitive.radius_mm,
+                    base_radius,
+                    frame.origin - direction * primitive.height_mm,
+                )
+            }
+        };
+        if !primitive.height_mm.is_finite() || primitive.height_mm < 0.0 {
+            return;
+        }
+        let top_center = if matches!(primitive.kind, CsgPrimitiveKind::RightCircularCylinder) {
+            frame.origin + direction * primitive.height_mm
+        } else {
+            frame.origin
+        };
+        let direction_values = [direction.x, direction.y, direction.z];
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        for (center, radius) in [(top_center, top_radius), (base_center, base_radius)] {
+            if !radius.is_finite() || radius < 0.0 {
+                continue;
+            }
+            let center_values = [center.x, center.y, center.z];
+            for axis in 0..3 {
+                let component = direction_values[axis];
+                let extent = radius * (1.0 - component * component).max(0.0).sqrt();
+                min[axis] = min[axis].min(center_values[axis] - extent);
+                max[axis] = max[axis].max(center_values[axis] + extent);
+            }
+        }
+        if min.iter().all(|value| value.is_finite()) && max.iter().all(|value| value.is_finite()) {
+            include(bounds, Point3::new(min[0], min[1], min[2]));
+            include(bounds, Point3::new(max[0], max[1], max[2]));
         }
     }
 
