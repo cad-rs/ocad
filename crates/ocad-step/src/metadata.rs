@@ -71,6 +71,8 @@ pub enum SurfaceSide {
 /// One resolved `SURFACE_STYLE_USAGE` chain.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceStyleRecord {
+    /// `SURFACE_STYLE_USAGE` entity id.
+    pub id: u64,
     /// Surface side.
     pub side: SurfaceSide,
     /// Fill area colour, when present.
@@ -226,6 +228,9 @@ pub struct StyledItemRecord {
     /// Whether this record is an `OVER_RIDING_STYLED_ITEM` or
     /// `CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM`.
     pub over_riding: bool,
+    /// Style assignment or styled item overridden by this record, when
+    /// present.
+    pub over_riding_item: Option<u64>,
     /// Resolved surface styles in written order.
     pub surface_styles: Vec<SurfaceStyleRecord>,
     /// Resolved curve styles in written order.
@@ -234,6 +239,19 @@ pub struct StyledItemRecord {
     pub point_styles: Vec<PointStyleRecord>,
     /// Resolved text styles in written order.
     pub text_styles: Vec<TextStyleRecord>,
+}
+
+/// One `PRESENTATION_STYLE_ASSIGNMENT` or `PRESENTATION_STYLE_BY_CONTEXT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentationStyleAssignmentRecord {
+    /// Assignment entity id.
+    pub id: u64,
+    /// Referenced style entity ids in written order.
+    pub styles: Vec<u64>,
+    /// Whether the source record is a `PRESENTATION_STYLE_BY_CONTEXT`.
+    pub by_context: bool,
+    /// Context reference on a context-qualified assignment, when present.
+    pub context: Option<u64>,
 }
 
 /// One `PRESENTATION_LAYER_ASSIGNMENT`.
@@ -261,6 +279,16 @@ pub struct MetadataModel {
     pub colours: BTreeMap<u64, ColourRgb>,
     /// All resolved style colour entities by entity id.
     pub style_colours: BTreeMap<u64, StyleColour>,
+    /// Presentation style assignments in entity-id order.
+    pub style_assignments: Vec<PresentationStyleAssignmentRecord>,
+    /// Resolved surface style usages in entity-id order.
+    pub surface_styles: Vec<SurfaceStyleRecord>,
+    /// Resolved curve styles in entity-id order.
+    pub curve_styles: Vec<CurveStyleRecord>,
+    /// Resolved point styles in entity-id order.
+    pub point_styles: Vec<PointStyleRecord>,
+    /// Resolved text styles in entity-id order.
+    pub text_styles: Vec<TextStyleRecord>,
     /// Styled item records in entity-id order.
     pub styled_items: Vec<StyledItemRecord>,
     /// Resolved target item -> colour entity id.
@@ -378,6 +406,8 @@ struct CurveStyleRaw {
     width: Option<f64>,
     colour: Option<u64>,
 }
+
+type RawStyledItem = (u64, String, u64, Vec<u64>, bool, Option<u64>);
 
 struct PointStyleRaw {
     id: u64,
@@ -564,6 +594,7 @@ impl SurfaceStyleTables<'_> {
             }
         }
         Some(SurfaceStyleRecord {
+            id: style_ref,
             side,
             fill,
             rendering,
@@ -654,7 +685,8 @@ pub(crate) fn extract_metadata(
     let mut raw_text_styles: BTreeMap<u64, TextStyleRaw> = BTreeMap::new();
     let mut text_font_colours: BTreeMap<u64, u64> = BTreeMap::new();
     let mut presentation_style_assignments: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    let mut raw_styled_items: Vec<(u64, String, u64, Vec<u64>, bool)> = Vec::new();
+    let mut style_assignments: Vec<PresentationStyleAssignmentRecord> = Vec::new();
+    let mut raw_styled_items: Vec<RawStyledItem> = Vec::new();
     let mut invisible: Vec<u64> = Vec::new();
 
     for (&id, entity) in instances {
@@ -875,6 +907,18 @@ pub(crate) fn extract_metadata(
             }
             "presentation_style_assignment" | "presentation_style_by_context" => {
                 let styles = list_references(params.first());
+                let by_context = keyword == "presentation_style_by_context";
+                let context = if by_context {
+                    reference_param(params.get(1))
+                } else {
+                    None
+                };
+                style_assignments.push(PresentationStyleAssignmentRecord {
+                    id,
+                    styles: styles.clone(),
+                    by_context,
+                    context,
+                });
                 presentation_style_assignments.insert(id, styles);
             }
             "styled_item"
@@ -883,7 +927,13 @@ pub(crate) fn extract_metadata(
                 if let Some(item) = reference_param(params.get(2)) {
                     let styles = list_references(params.get(1));
                     let name = text_or_empty(params.first());
-                    raw_styled_items.push((id, name, item, styles, keyword != "styled_item"));
+                    let over_riding = keyword != "styled_item";
+                    let over_riding_item = if over_riding {
+                        reference_param(params.get(3))
+                    } else {
+                        None
+                    };
+                    raw_styled_items.push((id, name, item, styles, over_riding, over_riding_item));
                 }
             }
             "presentation_layer_assignment" => {
@@ -944,7 +994,8 @@ pub(crate) fn extract_metadata(
             .find(|(group, _)| group == "representation_item")
             .and_then(|(_, params)| text_or_empty(params.first()).into())
             .unwrap_or_default();
-        raw_styled_items.push((id, name, item, styles, group_name != "styled_item"));
+        let over_riding = group_name != "styled_item";
+        raw_styled_items.push((id, name, item, styles, over_riding, refs.get(1).copied()));
     }
     raw_styled_items.sort_by_key(|entry| entry.0);
 
@@ -970,7 +1021,11 @@ pub(crate) fn extract_metadata(
         curve_styles: &raw_curve_styles,
         style_colours: &metadata.style_colours,
     };
-    for (id, name, item, styles, over_riding) in raw_styled_items {
+    let resolved_surface_styles: Vec<SurfaceStyleRecord> = surface_style_usages
+        .keys()
+        .filter_map(|id| surface_tables.resolve(*id))
+        .collect();
+    for (id, name, item, styles, over_riding, over_riding_item) in raw_styled_items {
         let mut colour = None;
         let mut surface_styles = Vec::new();
         let mut curve_styles = Vec::new();
@@ -1036,12 +1091,34 @@ pub(crate) fn extract_metadata(
             styles,
             colour,
             over_riding,
+            over_riding_item,
             surface_styles,
             curve_styles,
             point_styles,
             text_styles,
         });
     }
+    metadata.style_assignments = style_assignments;
+    metadata.surface_styles = resolved_surface_styles;
+    metadata.curve_styles = raw_curve_styles
+        .keys()
+        .filter_map(|id| resolve_curve_style(*id, &raw_curve_styles, &metadata.style_colours))
+        .collect();
+    metadata.point_styles = raw_point_styles
+        .keys()
+        .filter_map(|id| resolve_point_style(*id, &raw_point_styles, &metadata.style_colours))
+        .collect();
+    metadata.text_styles = raw_text_styles
+        .keys()
+        .filter_map(|id| {
+            resolve_text_style(
+                *id,
+                &raw_text_styles,
+                &text_font_colours,
+                &metadata.style_colours,
+            )
+        })
+        .collect();
 
     metadata
 }
@@ -1091,6 +1168,11 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(!layers[1].visible);
         assert_eq!(file.metadata().styled_items.len(), 2);
         assert!(file.metadata().styled_items[1].over_riding);
+        assert_eq!(file.metadata().styled_items[1].over_riding_item, Some(7));
+        assert_eq!(file.metadata().style_assignments.len(), 2);
+        assert_eq!(file.metadata().style_assignments[0].styles, vec![10]);
+        assert_eq!(file.metadata().surface_styles.len(), 1);
+        assert_eq!(file.metadata().surface_styles[0].id, 10);
         assert_eq!(file.metadata().styled_items[1].colour, Some(8));
         let item = &file.metadata().styled_items[0];
         assert_eq!(item.name, "");

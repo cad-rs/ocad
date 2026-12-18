@@ -37,6 +37,7 @@ pub mod parser;
 pub mod pmi;
 pub mod pmi_write;
 pub mod stats;
+pub mod style_write;
 pub mod tessellated_write;
 #[cfg(test)]
 mod test_support;
@@ -129,9 +130,10 @@ pub use mapping_write::{write_mapping_step, write_mapping_step_with_external};
 pub use metadata::{
     AppliedPresentedItemRecord, ColourRgb, CurveStyleFontPatternRecord, CurveStyleFontRecord,
     CurveStyleRecord, ExternallyDefinedTextFontRecord, LayerRecord, MetadataModel,
-    PointStyleRecord, PresentationViewRecord, PresentedItemRepresentationRecord, StyleColour,
-    StyledItemRecord, SurfaceSide, SurfaceStyleRecord, SurfaceTextureRepresentationRecord,
-    TextStyleRecord, pre_defined_colour_rgb,
+    PointStyleRecord, PresentationStyleAssignmentRecord, PresentationViewRecord,
+    PresentedItemRepresentationRecord, StyleColour, StyledItemRecord, SurfaceSide,
+    SurfaceStyleRecord, SurfaceTextureRepresentationRecord, TextStyleRecord,
+    pre_defined_colour_rgb,
 };
 pub use parser::{Driver, Entity, EntitySink, Param};
 pub use pmi::{
@@ -143,6 +145,7 @@ pub use pmi::{
 };
 pub use pmi_write::{write_pmi_step, write_pmi_step_with_external};
 pub use stats::CountingSink;
+pub use style_write::{write_style_step, write_style_step_with_external};
 pub use tessellated_write::{write_tessellated_step, write_tessellated_step_with_external};
 pub use units::FileUnits;
 pub use wireframe2d::Wireframe2DGeometry;
