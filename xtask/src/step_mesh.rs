@@ -11,7 +11,6 @@
 //!                                [--occt-root DIR] [--refresh-reference]
 //!                                [--no-reference]
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -171,6 +170,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
             ),
         };
         let file_faces = file.as_ref().map_or(0, |f| f.faces.len());
+        let facts = match std::fs::read_to_string(&part.path) {
+            Ok(text) => crate::step_check::facts(&text),
+            Err(e) => Err(format!("cannot read file text: {e}")),
+        };
+        let (facts, facts_error) = match facts {
+            Ok(f) => (Some(f), None),
+            Err(e) => (None, Some(e)),
+        };
+        let file_faces = facts.as_ref().map_or(file_faces, |f| f.faces as usize);
         let truth = match part.truth.as_ref() {
             Some(path) => {
                 let truth = read_truth(path)?;
@@ -254,9 +262,46 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     if !combined.errors.is_empty() {
                         row.detail = combined.errors.join("; ");
                     }
-                    let reached =
-                        vertices_reached(&combined.topo_vertices, &combined.vertices, tol);
-                    row.vertices_reached = reached;
+                    let file_check = facts.as_ref().map(|facts| {
+                        let kernel = crate::step_check::KernelMesh {
+                            vertices: combined
+                                .vertices
+                                .iter()
+                                .map(|v| Point3::new(v[0], v[1], v[2]))
+                                .collect(),
+                            indices: combined
+                                .triangles
+                                .iter()
+                                .flat_map(|t| t.iter().map(|&i| i as usize))
+                                .collect(),
+                            face_triangles: combined
+                                .face_counts
+                                .iter()
+                                .map(|&c| c as usize)
+                                .collect(),
+                        };
+                        crate::step_check::check(facts, &kernel, tol)
+                    });
+                    row.file_check = match &file_check {
+                        Some(Ok(crate::step_check::FileCheck::Passed)) => "pass".to_string(),
+                        Some(Ok(crate::step_check::FileCheck::Skipped(why))) => {
+                            format!("skip: {why}")
+                        }
+                        Some(Err(problem)) => format!("fail: {problem}"),
+                        None => format!("n/a: {}", facts_error.as_deref().unwrap_or("no facts")),
+                    };
+                    if let Some(Err(problem)) = &file_check {
+                        if !row.detail.is_empty() {
+                            row.detail.push_str("; ");
+                        }
+                        row.detail.push_str(&format!("file check: {problem}"));
+                    }
+                    if let Some(err) = &facts_error {
+                        if !row.detail.is_empty() {
+                            row.detail.push_str("; ");
+                        }
+                        row.detail.push_str(&format!("facts: {err}"));
+                    }
                     if row.faces_file == 0 && row.faces_mesh == 0 && combined.errors.is_empty() {
                         row.status = "no_brep".into();
                         no_brep += 1;
@@ -269,7 +314,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     let checks = combined.errors.is_empty()
                         && row.empty_faces == 0
                         && row.faces_mesh >= row.faces_file
-                        && row.vertices_reached;
+                        && matches!(
+                            &file_check,
+                            Some(Ok(crate::step_check::FileCheck::Passed
+                                | crate::step_check::FileCheck::Skipped(_)))
+                        );
                     let mut score = None;
                     let mut reference_faces = 0usize;
                     if let Some(truth) = &truth {
@@ -449,18 +498,12 @@ struct Combined {
     face_counts: Vec<u64>,
     /// `(body index, face id)` of each entry in `face_counts`.
     face_labels: Vec<(usize, u32)>,
-    topo_vertices: Vec<[f64; 3]>,
     errors: Vec<String>,
 }
 
 fn tessellate_bodies(bodies: &[ocad_brep::Body], params: &TessellationParams) -> Combined {
     let mut out = Combined::default();
     for (bi, body) in bodies.iter().enumerate() {
-        for i in 0..body.topo().len_vertices() {
-            if let Ok(p) = body.point(ocad_topo::VertexId(i as u32)) {
-                out.topo_vertices.push([p.x, p.y, p.z]);
-            }
-        }
         match tessellate_body(body, params) {
             Ok(mesh) => merge_body_mesh(&mut out, &mesh, bi),
             Err(e) => out.errors.push(format!("body {bi}: {e}")),
@@ -510,52 +553,6 @@ fn merge_body_mesh(out: &mut Combined, mesh: &BodyMesh, bi: usize) {
     }
 }
 
-fn vertices_reached(file_vertices: &[[f64; 3]], mesh_vertices: &[[f64; 3]], tol: f64) -> bool {
-    if file_vertices.is_empty() {
-        return true;
-    }
-    let cell = tol.max(1e-6);
-    let key = |p: [f64; 3]| -> (i64, i64, i64) {
-        (
-            (p[0] / cell).floor() as i64,
-            (p[1] / cell).floor() as i64,
-            (p[2] / cell).floor() as i64,
-        )
-    };
-    let mut buckets: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
-    for (i, p) in mesh_vertices.iter().enumerate() {
-        buckets.entry(key(*p)).or_default().push(i);
-    }
-    let limit = tol * 1.01 + 1e-7;
-    for p in file_vertices {
-        let (kx, ky, kz) = key(*p);
-        let mut found = false;
-        'search: for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if let Some(list) = buckets.get(&(kx + dx, ky + dy, kz + dz)) {
-                        for &i in list {
-                            let q = mesh_vertices[i];
-                            let d = ((q[0] - p[0]).powi(2)
-                                + (q[1] - p[1]).powi(2)
-                                + (q[2] - p[2]).powi(2))
-                            .sqrt();
-                            if d <= limit {
-                                found = true;
-                                break 'search;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !found {
-            return false;
-        }
-    }
-    true
-}
-
 #[derive(Default)]
 struct Row {
     part: String,
@@ -567,7 +564,7 @@ struct Row {
     vertices: usize,
     triangles: usize,
     face_errors: usize,
-    vertices_reached: bool,
+    file_check: String,
     max_mesh_surface: f64,
     max_surface_mesh: f64,
     pass: Option<bool>,
@@ -579,7 +576,7 @@ struct Row {
 
 fn write_report(path: &Path, rows: &[Row]) -> Result<(), String> {
     let mut out = String::from(
-        "part\tkind\ttolerance_mm\tfaces_file\tfaces_mesh\tempty_faces\tvertices\ttriangles\tface_errors\tvertices_reached\tmax_mesh_surface\tmax_surface_mesh\tpass\tstatus\ttime_s\tread_s\tdetail\n",
+        "part\tkind\ttolerance_mm\tfaces_file\tfaces_mesh\tempty_faces\tvertices\ttriangles\tface_errors\tfile_check\tmax_mesh_surface\tmax_surface_mesh\tpass\tstatus\ttime_s\tread_s\tdetail\n",
     );
     for r in rows {
         let pass = match r.pass {
@@ -600,7 +597,7 @@ fn write_report(path: &Path, rows: &[Row]) -> Result<(), String> {
             r.vertices,
             r.triangles,
             r.face_errors,
-            r.vertices_reached,
+            r.file_check,
             r.max_mesh_surface,
             r.max_surface_mesh,
             pass,

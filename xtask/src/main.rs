@@ -42,6 +42,7 @@ mod probe_nurbs;
 mod ref_topology;
 mod ssi_corpus;
 mod ssi_score;
+mod step_check;
 mod step_corpus;
 mod step_coverage;
 mod step_freeform;
