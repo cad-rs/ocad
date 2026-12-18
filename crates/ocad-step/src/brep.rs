@@ -2332,6 +2332,7 @@ fn geometric_set_body(
 /// Appends the triangles of one tessellated face record to `out`, resolving
 /// each corner through its coordinates list. Missing references or
 /// out-of-range corners drop the triangle rather than the whole shape.
+/// Cubic Bezier triangles are sampled on a fixed barycentric lattice.
 fn collect_tessellated_face(file: &MappedFile, face_id: u64, out: &mut Vec<[Point3<f64>; 3]>) {
     let Some(face) = file.tessellated_faces.iter().find(|f| f.id == face_id) else {
         return;
@@ -2349,6 +2350,63 @@ fn collect_tessellated_face(file: &MappedFile, face_id: u64, out: &mut Vec<[Poin
             continue;
         }
         out.push([coords.points[a], coords.points[b], coords.points[c]]);
+    }
+    for controls in &face.cubic_triangles {
+        let mut points = [Point3::origin(); 10];
+        let mut valid = true;
+        for (slot, &index) in controls.iter().enumerate() {
+            let Some(&point) = coords.points.get(index as usize) else {
+                valid = false;
+                break;
+            };
+            points[slot] = point;
+        }
+        if valid {
+            sample_cubic_bezier_triangle(points, out);
+        }
+    }
+}
+
+/// Splits one cubic Bezier triangle into linear triangles by evaluating the
+/// cubic patch at a fixed triangular lattice of parameter values.
+fn sample_cubic_bezier_triangle(control: [Point3<f64>; 10], out: &mut Vec<[Point3<f64>; 3]>) {
+    const DIVISIONS: usize = 4;
+    let eval = |u: f64, v: f64| -> Point3<f64> {
+        let w = 1.0 - u - v;
+        let weights = [
+            w * w * w,
+            u * u * u,
+            v * v * v,
+            3.0 * w * w * u,
+            3.0 * w * u * u,
+            3.0 * u * u * v,
+            3.0 * u * v * v,
+            3.0 * w * v * v,
+            3.0 * w * w * v,
+            6.0 * u * v * w,
+        ];
+        let mut point = Point3::origin();
+        for (weight, p) in weights.iter().zip(control.iter()) {
+            point += p.coords * *weight;
+        }
+        point
+    };
+    let n = DIVISIONS;
+    let mut grid = [[Point3::origin(); DIVISIONS + 1]; DIVISIONS + 1];
+    for (i, row) in grid.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate().take(n - i + 1) {
+            *cell = eval(i as f64 / n as f64, j as f64 / n as f64);
+        }
+    }
+    for (i, row) in grid.iter().enumerate().take(n) {
+        for (j, &p00) in row.iter().enumerate().take(n - i) {
+            let p10 = grid[i + 1][j];
+            let p01 = grid[i][j + 1];
+            out.push([p00, p10, p01]);
+            if i + j + 2 <= n {
+                out.push([p10, grid[i + 1][j + 1], p01]);
+            }
+        }
     }
 }
 
@@ -3209,6 +3267,39 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(back.topo().len_edges(), 5);
         assert_eq!(back.topo().len_faces(), 2);
         assert_eq!(back.topo().len_solids(), 0);
+    }
+
+    #[test]
+    fn cubic_bezier_faces_sample_into_faceted_bodies() {
+        let flat = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=COORDINATES_LIST('',10,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.6666666666666666,0.,0.),(0.3333333333333333,0.,0.),(0.6666666666666666,0.3333333333333333,0.),(0.3333333333333333,0.6666666666666666,0.),(0.,0.6666666666666666,0.),(0.,0.3333333333333333,0.),(0.3333333333333333,0.3333333333333333,0.)));\n\
+#2=CUBIC_BEZIER_TRIANGULATED_FACE('',#1,10,(),$,((1,2,3,4,5,6,7,8,9,10)));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(flat);
+        let body = tessellated_body(&file, 2, &Tolerances::spike())
+            .unwrap()
+            .expect("cubic face body");
+        assert_eq!(body.topo().len_vertices(), 15);
+        assert_eq!(body.topo().len_edges(), 30);
+        assert_eq!(body.topo().len_faces(), 16);
+        assert_eq!(body.topo().len_solids(), 0);
+        let (min, max) = body_bounds(&body);
+        assert!((min - Point3::origin()).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(1.0, 1.0, 0.0)).norm() < 1e-9, "{max:?}");
+
+        let curved = flat.replace(
+            "(0.3333333333333333,0.3333333333333333,0.)",
+            "(0.3333333333333333,0.3333333333333333,1.)",
+        );
+        let file = parse_text(&curved);
+        let body = tessellated_body(&file, 2, &Tolerances::spike())
+            .unwrap()
+            .expect("curved face body");
+        assert_eq!(body.topo().len_vertices(), 15);
+        assert_eq!(body.topo().len_faces(), 16);
+        let (min, max) = body_bounds(&body);
+        assert!(min.z.abs() < 1e-12, "{min:?}");
+        assert!((max.z - 0.1875).abs() < 1e-12, "{max:?}");
     }
 
     #[test]

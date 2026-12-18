@@ -554,11 +554,12 @@ impl MappedFile {
 
     /// Resolves the presentation geometry of one annotation occurrence into
     /// world-space millimetres. Tessellated geometric sets apply their
-    /// `AXIS2_PLACEMENT_3D` frame, curve chains become polylines and complex
-    /// surface strips/fans expand into triangles; other occurrences resolve
-    /// their geometric curve-set, polyline and curve items into sampled
-    /// polylines (fixed 32-segment sampling; unbounded carriers and 2D
-    /// parameter-space points are skipped).
+    /// `AXIS2_PLACEMENT_3D` frame, curve chains become polylines, tessellated
+    /// edges become straight or sampled cubic polylines and complex surface
+    /// strips/fans expand into triangles; other occurrences resolve their
+    /// geometric curve-set, polyline and curve items into sampled polylines
+    /// (fixed 32-segment sampling; unbounded carriers and 2D parameter-space
+    /// points are skipped).
     pub fn annotation_geometry(&self, occurrence_id: u64) -> Option<AnnotationGeometry> {
         let occurrence = self
             .annotations
@@ -602,6 +603,10 @@ impl MappedFile {
                 .any(|set| set.entity_id == item)
             {
                 append_surface_set(self, item, &transform, &mut triangles);
+                found = true;
+            }
+            if self.tessellated_edges.iter().any(|edge| edge.id == item) {
+                append_tessellated_edge(self, item, &transform, &mut curves);
                 found = true;
             }
             found
@@ -738,6 +743,55 @@ fn append_annotation_item(
         .any(|set| set.entity_id == item)
     {
         append_surface_set(file, item, transform, triangles);
+    } else if file.tessellated_edges.iter().any(|edge| edge.id == item) {
+        append_tessellated_edge(file, item, transform, curves);
+    }
+}
+
+fn append_tessellated_edge(
+    file: &MappedFile,
+    item: u64,
+    transform: &AnnotationTransform,
+    curves: &mut Vec<Vec<Point3<f64>>>,
+) {
+    const CUBIC_SEGMENTS: usize = 8;
+    let Some(edge) = file.tessellated_edges.iter().find(|edge| edge.id == item) else {
+        return;
+    };
+    let Some(coordinates) = file
+        .coordinates_lists
+        .iter()
+        .find(|list| list.id == edge.coordinates)
+    else {
+        return;
+    };
+    let mut points = Vec::with_capacity(edge.line_strip.len());
+    for &index in &edge.line_strip {
+        let Some(point) = coordinates.points.get(index as usize) else {
+            return;
+        };
+        points.push(*point);
+    }
+    let mut sampled = Vec::new();
+    if edge.cubic && points.len() >= 4 && (points.len() - 1) % 3 == 0 {
+        sampled.push(points[0]);
+        for span in 0..(points.len() - 1) / 3 {
+            let control = &points[3 * span..3 * span + 4];
+            for step in 1..=CUBIC_SEGMENTS {
+                let t = step as f64 / CUBIC_SEGMENTS as f64;
+                let s = 1.0 - t;
+                let mut point = control[0].coords * (s * s * s);
+                point += control[1].coords * (3.0 * s * s * t);
+                point += control[2].coords * (3.0 * s * t * t);
+                point += control[3].coords * (t * t * t);
+                sampled.push(Point3::from(point));
+            }
+        }
+    } else {
+        sampled = points;
+    }
+    if sampled.len() >= 2 {
+        curves.push(sampled.into_iter().map(|p| transform.apply(p)).collect());
     }
 }
 
@@ -1759,5 +1813,44 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let poly = file.annotation_geometry(13).unwrap();
         assert_eq!(poly.curves, vec![curves.curves[0].clone()]);
         assert!(file.tessellated_annotation_geometries().is_empty());
+    }
+
+    #[test]
+    fn annotation_geometry_samples_cubic_and_straight_tessellated_edges() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=COORDINATES_LIST('',4,((0.,0.,0.),(0.,2.,0.),(2.,2.,0.),(2.,0.,0.)));\n\
+#2=CUBIC_BEZIER_TESSELLATED_EDGE('curve',#1,$,(1,2,3,4));\n\
+#3=TESSELLATED_EDGE('line',#1,$,(1,4));\n\
+#4=TESSELLATED_ANNOTATION_OCCURRENCE('curve',(),#2);\n\
+#5=TESSELLATED_GEOMETRIC_SET('set',(#3,#2));\n\
+#6=TESSELLATED_ANNOTATION_OCCURRENCE('set',(),#5);\n\
+#7=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#8=DIRECTION('',(0.,0.,1.));\n\
+#9=DIRECTION('',(1.,0.,0.));\n\
+#10=AXIS2_PLACEMENT_3D('',#7,#8,#9);\n\
+#11=( GEOMETRIC_REPRESENTATION_ITEM() REPOSITIONED_TESSELLATED_ITEM(#10) REPRESENTATION_ITEM('moved') TESSELLATED_GEOMETRIC_SET((#2)) TESSELLATED_ITEM() );\n\
+#12=TESSELLATED_ANNOTATION_OCCURRENCE('moved',(),#11);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let curve = file.annotation_geometry(4).unwrap();
+        assert_eq!(curve.curves.len(), 1);
+        let spline = &curve.curves[0];
+        assert_eq!(spline.len(), 9);
+        assert!((spline[0] - Point3::origin()).norm() < 1e-12);
+        assert!((spline[4] - Point3::new(1.0, 1.5, 0.0)).norm() < 1e-12);
+        assert!((spline[8] - Point3::new(2.0, 0.0, 0.0)).norm() < 1e-12);
+        assert!(curve.triangles.is_empty());
+
+        let set = file.annotation_geometry(6).unwrap();
+        assert_eq!(set.curves.len(), 2);
+        assert_eq!(set.curves[0].len(), 2);
+        assert!((set.curves[0][1] - Point3::new(2.0, 0.0, 0.0)).norm() < 1e-12);
+        assert_eq!(set.curves[1], *spline);
+
+        let moved = file.annotation_geometry(12).unwrap();
+        assert_eq!(moved.curves.len(), 1);
+        assert!((moved.curves[0][0] - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        assert!((moved.curves[0][4] - Point3::new(11.0, 1.5, 0.0)).norm() < 1e-12);
+        assert_eq!(file.tessellated_annotation_geometries().len(), 3);
     }
 }

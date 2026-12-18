@@ -670,9 +670,9 @@ pub struct CoordinatesListRecord {
     pub points: Vec<Point3<f64>>,
 }
 
-/// Structure record for `TRIANGULATED_FACE` / `COMPLEX_TRIANGULATED_FACE`:
-/// the flattened triangles, with each corner already resolved through the
-/// face's point index to a zero-based `COORDINATES_LIST` point index.
+/// Structure record for `TRIANGULATED_FACE` / `COMPLEX_TRIANGULATED_FACE` /
+/// `CUBIC_BEZIER_TRIANGULATED_FACE`: flattened linear triangles and cubic
+/// Bezier control triangles, as zero-based `COORDINATES_LIST` point indices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TessellatedFaceRecord {
     /// Entity id.
@@ -681,8 +681,37 @@ pub struct TessellatedFaceRecord {
     pub coordinates: u64,
     /// Triangles as `COORDINATES_LIST` point indices (zero-based).
     pub triangles: Vec<[u32; 3]>,
+    /// Cubic Bezier triangles as ten `COORDINATES_LIST` control-point
+    /// indices (zero-based): vertices, edge controls, interior control.
+    pub cubic_triangles: Vec<[u32; 10]>,
     /// Optional linked face or surface entity.
     pub geometric_link: Option<u64>,
+}
+
+/// Structure record for `TESSELLATED_EDGE` subtypes: a point chain in a
+/// coordinate list, either straight segments or piecewise cubic Bezier spans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TessellatedEdgeRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced `COORDINATES_LIST`.
+    pub coordinates: u64,
+    /// Optional linked edge or curve entity.
+    pub geometric_link: Option<u64>,
+    /// Point indices into the coordinate list (zero-based).
+    pub line_strip: Vec<u32>,
+    /// Whether `line_strip` holds cubic Bezier control points (`3n + 1`).
+    pub cubic: bool,
+    /// `SMOOTH` flag of connecting edges, when present.
+    pub smooth: Option<bool>,
+    /// First connected tessellated face of connecting edges.
+    pub face1: Option<u64>,
+    /// Second connected tessellated face of connecting edges.
+    pub face2: Option<u64>,
+    /// Point indices along the first face's edge (zero-based).
+    pub line_strip_face1: Vec<u32>,
+    /// Point indices along the second face's edge (zero-based).
+    pub line_strip_face2: Vec<u32>,
 }
 
 /// Structure record for `TESSELLATED_SOLID` / `TESSELLATED_SHELL`: a list
@@ -860,8 +889,10 @@ pub struct MappedFile {
     pub geometric_sets: Vec<GeometricSetRecord>,
     /// `COORDINATES_LIST` records.
     pub coordinates_lists: Vec<CoordinatesListRecord>,
-    /// `TRIANGULATED_FACE` / `COMPLEX_TRIANGULATED_FACE` records.
+    /// Tessellated face records, including cubic Bezier faces.
     pub tessellated_faces: Vec<TessellatedFaceRecord>,
+    /// Tessellated edge records, straight or piecewise cubic Bezier.
+    pub tessellated_edges: Vec<TessellatedEdgeRecord>,
     /// `TESSELLATED_SOLID` / `TESSELLATED_SHELL` records.
     pub tessellated_shapes: Vec<TessellatedShapeRecord>,
     /// `RIGHT_CIRCULAR_CYLINDER` / `RIGHT_CIRCULAR_CONE` records.
@@ -1227,8 +1258,28 @@ impl GeometryMapper {
             self.record_tessellated_shape(id, &params, true)
         } else if has("tessellated_shell") && simple {
             self.record_tessellated_shape(id, &params, false)
-        } else if (has("triangulated_face") || has("complex_triangulated_face")) && simple {
-            self.record_tessellated_face(id, &params, has("complex_triangulated_face"))
+        } else if (has("triangulated_face")
+            || has("complex_triangulated_face")
+            || has("cubic_bezier_triangulated_face"))
+            && simple
+        {
+            self.record_tessellated_face(
+                id,
+                &params,
+                has("complex_triangulated_face"),
+                has("cubic_bezier_triangulated_face"),
+            )
+        } else if (has("tessellated_edge")
+            || has("cubic_bezier_tessellated_edge")
+            || has("tessellated_connecting_edge")
+            || has("cubic_tessellated_connecting_edge"))
+            && simple
+        {
+            let cubic =
+                has("cubic_bezier_tessellated_edge") || has("cubic_tessellated_connecting_edge");
+            let connecting =
+                has("tessellated_connecting_edge") || has("cubic_tessellated_connecting_edge");
+            self.record_tessellated_edge(id, &params, cubic, connecting)
         } else if has("right_circular_cylinder") && simple {
             self.record_csg_primitive(id, &params, CsgPrimitiveKind::RightCircularCylinder)
         } else if has("right_circular_cone") && simple {
@@ -1431,50 +1482,77 @@ impl GeometryMapper {
         id: u64,
         params: &[Param],
         complex: bool,
+        cubic: bool,
     ) -> Result<(), Skip> {
         // (name, coordinates, pnmax, normals, geometric_link?, pnindex,
-        //  triangles | strips, fans)
+        //  triangles | strips, fans) or, for cubic faces, (name, coordinates,
+        //  pnmax, normals, geometric_link?, ctriangles).
         let coordinates = ref_id(params.get(1))?;
         let geometric_link = opt_ref(params.get(4))?;
-        let pnindex = face_point_index(params.get(5))?;
         let mut triangles = Vec::new();
-        let mut push_triangle = |corners: [usize; 3]| {
-            let mut resolved = [0u32; 3];
-            for (slot, corner) in corners.iter().enumerate() {
-                let Some(point) = resolve_tessellated_corner(&pnindex, *corner) else {
-                    return;
-                };
-                let Ok(index) = u32::try_from(point) else {
-                    return;
-                };
-                resolved[slot] = index;
-            }
-            if resolved[0] == resolved[1]
-                || resolved[1] == resolved[2]
-                || resolved[0] == resolved[2]
-            {
-                return;
-            }
-            triangles.push(resolved);
-        };
-        if complex {
-            let strips = tessellated_rows(params.get(6))?;
-            for strip in strips {
-                for triangle in triangle_strip_indices(&strip) {
-                    push_triangle(triangle);
+        let mut cubic_triangles = Vec::new();
+        if cubic {
+            for row in tessellated_rows(params.get(5))? {
+                if row.len() != 10 {
+                    continue;
                 }
-            }
-            let fans = tessellated_rows(params.get(7))?;
-            for fan in fans {
-                for k in 2..fan.len() {
-                    push_triangle([fan[0], fan[k - 1], fan[k]]);
+                let mut indices = [0u32; 10];
+                let mut valid = true;
+                for (slot, point) in row.iter().enumerate() {
+                    let Some(zero) = point.checked_sub(1) else {
+                        valid = false;
+                        break;
+                    };
+                    let Ok(index) = u32::try_from(zero) else {
+                        valid = false;
+                        break;
+                    };
+                    indices[slot] = index;
+                }
+                if valid {
+                    cubic_triangles.push(indices);
                 }
             }
         } else {
-            let rows = tessellated_rows(params.get(6))?;
-            for row in rows {
-                if let [a, b, c] = row[..] {
-                    push_triangle([a, b, c]);
+            let pnindex = face_point_index(params.get(5))?;
+            let mut push_triangle = |corners: [usize; 3]| {
+                let mut resolved = [0u32; 3];
+                for (slot, corner) in corners.iter().enumerate() {
+                    let Some(point) = resolve_tessellated_corner(&pnindex, *corner) else {
+                        return;
+                    };
+                    let Ok(index) = u32::try_from(point) else {
+                        return;
+                    };
+                    resolved[slot] = index;
+                }
+                if resolved[0] == resolved[1]
+                    || resolved[1] == resolved[2]
+                    || resolved[0] == resolved[2]
+                {
+                    return;
+                }
+                triangles.push(resolved);
+            };
+            if complex {
+                let strips = tessellated_rows(params.get(6))?;
+                for strip in strips {
+                    for triangle in triangle_strip_indices(&strip) {
+                        push_triangle(triangle);
+                    }
+                }
+                let fans = tessellated_rows(params.get(7))?;
+                for fan in fans {
+                    for k in 2..fan.len() {
+                        push_triangle([fan[0], fan[k - 1], fan[k]]);
+                    }
+                }
+            } else {
+                let rows = tessellated_rows(params.get(6))?;
+                for row in rows {
+                    if let [a, b, c] = row[..] {
+                        push_triangle([a, b, c]);
+                    }
                 }
             }
         }
@@ -1482,7 +1560,47 @@ impl GeometryMapper {
             id,
             coordinates,
             triangles,
+            cubic_triangles,
             geometric_link,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_tessellated_edge(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        cubic: bool,
+        connecting: bool,
+    ) -> Result<(), Skip> {
+        // (name, coordinates, geometric_link?, line_strip) or, for connecting
+        // edges, plus (smooth, face1, face2, line_strip_face1, line_strip_face2).
+        let coordinates = ref_id(params.get(1))?;
+        let geometric_link = opt_ref(params.get(2))?;
+        let line_strip = tessellated_index_list(params.get(3))?;
+        let (smooth, face1, face2, line_strip_face1, line_strip_face2) = if connecting {
+            (
+                opt_logical(params.get(4)),
+                opt_ref(params.get(5))?,
+                opt_ref(params.get(6))?,
+                tessellated_index_list(params.get(7))?,
+                tessellated_index_list(params.get(8))?,
+            )
+        } else {
+            (None, None, None, Vec::new(), Vec::new())
+        };
+        self.file.tessellated_edges.push(TessellatedEdgeRecord {
+            id,
+            coordinates,
+            geometric_link,
+            line_strip,
+            cubic,
+            smooth,
+            face1,
+            face2,
+            line_strip_face1,
+            line_strip_face2,
         });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -3197,6 +3315,23 @@ fn face_point_index(p: Option<&Param>) -> Result<Vec<usize>, Skip> {
             })
             .collect(),
         Some(_) => Err(Skip::Bad("tessellated point index")),
+    }
+}
+
+/// Parses a one-based tessellated point-index list into zero-based indices.
+fn tessellated_index_list(p: Option<&Param>) -> Result<Vec<u32>, Skip> {
+    face_point_index(p)?
+        .into_iter()
+        .map(|index| u32::try_from(index).map_err(|_| Skip::Bad("tessellated point index")))
+        .collect()
+}
+
+/// Parses an optional `LOGICAL` attribute, mapping unknown to absent.
+fn opt_logical(p: Option<&Param>) -> Option<bool> {
+    match p {
+        Some(Param::Enumeration(v)) if v == "t" => Some(true),
+        Some(Param::Enumeration(v)) if v == "f" => Some(false),
+        _ => None,
     }
 }
 
@@ -5253,6 +5388,63 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(face(7).geometric_link, Some(6));
         assert_eq!(face(9).geometric_link, None);
         assert_eq!(file.tessellated_shapes[0].geometric_link, Some(6));
+    }
+
+    #[test]
+    fn cubic_bezier_faces_and_tessellated_edges_record_schema_fields() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=COORDINATES_LIST('',10,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.),(0.,0.,2.),(0.,0.,3.),(0.,0.,4.),(0.,0.,5.),(0.,0.,6.),(0.,0.,7.)));\n\
+#2=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#3=DIRECTION('',(0.,0.,1.));\n\
+#4=DIRECTION('',(1.,0.,0.));\n\
+#5=AXIS2_PLACEMENT_3D('',#2,#3,#4);\n\
+#6=PLANE('',#5);\n\
+#7=CUBIC_BEZIER_TRIANGULATED_FACE('',#1,10,(),#6,((1,2,3,4,5,6,7,8,9,10),(1,2,3,4,5,6,7,8,9)));\n\
+#8=CUBIC_BEZIER_TESSELLATED_EDGE('e',#1,#6,(1,2,3,4));\n\
+#9=TESSELLATED_EDGE('line',#1,$,(1,10));\n\
+#10=TESSELLATED_CONNECTING_EDGE('conn',#1,$,(1,2,3),.T.,#7,#7,(1,2,3),(4,5,6));\n\
+#11=CUBIC_TESSELLATED_CONNECTING_EDGE('cconn',#1,$,(1,2,3,4),.F.,#7,#7,(1,2,3,4),(1,2,3,4));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let face = &file.tessellated_faces[0];
+        assert_eq!(face.id, 7);
+        assert_eq!(face.coordinates, 1);
+        assert_eq!(face.geometric_link, Some(6));
+        assert!(face.triangles.is_empty());
+        assert_eq!(face.cubic_triangles, vec![[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]]);
+
+        let edge = |id: u64| {
+            file.tessellated_edges
+                .iter()
+                .find(|edge| edge.id == id)
+                .unwrap()
+        };
+        assert_eq!(
+            *edge(8),
+            TessellatedEdgeRecord {
+                id: 8,
+                coordinates: 1,
+                geometric_link: Some(6),
+                line_strip: vec![0, 1, 2, 3],
+                cubic: true,
+                smooth: None,
+                face1: None,
+                face2: None,
+                line_strip_face1: Vec::new(),
+                line_strip_face2: Vec::new(),
+            }
+        );
+        assert_eq!(edge(9).line_strip, vec![0, 9]);
+        assert!(!edge(9).cubic);
+        assert_eq!(edge(10).smooth, Some(true));
+        assert_eq!(edge(10).face1, Some(7));
+        assert_eq!(edge(10).face2, Some(7));
+        assert_eq!(edge(10).line_strip_face1, vec![0, 1, 2]);
+        assert_eq!(edge(10).line_strip_face2, vec![3, 4, 5]);
+        assert!(edge(11).cubic);
+        assert_eq!(edge(11).smooth, Some(false));
+        assert_eq!(edge(11).line_strip, vec![0, 1, 2, 3]);
     }
 
     #[test]

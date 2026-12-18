@@ -69,6 +69,11 @@ const READ: &[&str] = &[
     "coordinates_list",
     "triangulated_face",
     "complex_triangulated_face",
+    "cubic_bezier_triangulated_face",
+    "tessellated_edge",
+    "cubic_bezier_tessellated_edge",
+    "tessellated_connecting_edge",
+    "cubic_tessellated_connecting_edge",
     "tessellated_solid",
     "tessellated_shell",
     "tessellated_shape_representation",
@@ -818,6 +823,11 @@ fn family_of(keyword: &str) -> &'static str {
         "coordinates_list",
         "triangulated_face",
         "complex_triangulated_face",
+        "cubic_bezier_triangulated_face",
+        "tessellated_edge",
+        "cubic_bezier_tessellated_edge",
+        "tessellated_connecting_edge",
+        "cubic_tessellated_connecting_edge",
         "tessellated_solid",
         "tessellated_shell",
         "tessellated_face",
@@ -1505,6 +1515,14 @@ representation_item&rational_b_spline_curve&representation_item",
         assert_eq!(
             classify("shape_aspect_deriving_relationship"),
             (Status::Read, "feature")
+        );
+        assert_eq!(
+            classify("cubic_bezier_triangulated_face"),
+            (Status::Read, "tessellated")
+        );
+        assert_eq!(
+            classify("cubic_bezier_tessellated_edge"),
+            (Status::Read, "tessellated")
         );
     }
 
