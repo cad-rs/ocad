@@ -17,6 +17,7 @@ pub mod assembly_tree;
 pub mod brep;
 pub mod error;
 pub mod fea;
+pub mod fea_write;
 pub mod feature;
 pub mod feature_write;
 pub mod geom;
@@ -63,6 +64,7 @@ pub use fea::{
     FeaStructuralResponseRepresentationRecord, FeaVolumeElementLocationRecord,
     FeaVolumeValueAndLocationRecord, FeaVolumeVariableValuesRecord,
 };
+pub use fea_write::{write_fea_step, write_fea_step_with_external};
 pub use feature::{
     ApllPointRecord, ConstructiveGeometryRelationshipRecord,
     ConstructiveGeometryRepresentationRecord, EdgeBlendFilletFixedRadiusRecord,
