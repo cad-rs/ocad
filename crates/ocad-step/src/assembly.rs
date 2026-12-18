@@ -469,6 +469,51 @@ impl MappedFile {
                 }
             }
         }
+        if let Some(model) = self
+            .edge_based_wireframe_models
+            .iter()
+            .find(|m| m.id == item)
+        {
+            for &set_id in &model.boundaries {
+                let Some(set) = self.connected_edge_sets.iter().find(|set| set.id == set_id) else {
+                    continue;
+                };
+                for &edge_id in &set.edges {
+                    let record_id = if self.edge_curves.iter().any(|edge| edge.id == edge_id) {
+                        edge_id
+                    } else if let Some(oriented) = self
+                        .oriented_edges
+                        .iter()
+                        .find(|oriented| oriented.id == edge_id)
+                    {
+                        oriented.element
+                    } else {
+                        continue;
+                    };
+                    let Some(edge) = self.edge_curves.iter().find(|edge| edge.id == record_id)
+                    else {
+                        continue;
+                    };
+                    if let Some(curve) = self.model.curve(edge.curve) {
+                        for point in mapped_curve_samples(curve) {
+                            include(bounds, point);
+                        }
+                    }
+                    for vertex_id in [edge.start, edge.end] {
+                        let Some(vertex) = self
+                            .vertex_points
+                            .iter()
+                            .find(|vertex| vertex.id == vertex_id)
+                        else {
+                            continue;
+                        };
+                        if let Some(MappedPoint::P3(point)) = self.model.point(vertex.point) {
+                            include(bounds, *point);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn accumulate_tessellated_face_bounds(

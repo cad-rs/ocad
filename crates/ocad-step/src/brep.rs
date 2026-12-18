@@ -1704,6 +1704,64 @@ fn add_loose_edge(
         })
 }
 
+/// Builds one loose wire body from an `EDGE_BASED_WIREFRAME_MODEL`: every
+/// edge in its connected-edge sets becomes an edge in one welded body with
+/// no shell or solid. Missing edge records are skipped like other loose
+/// geometry; an empty model yields `None`.
+fn edge_based_wireframe_body(
+    file: &MappedFile,
+    model_id: u64,
+    t: &Tolerances,
+) -> Result<Option<Body>, BrepError> {
+    let model = file
+        .edge_based_wireframe_models
+        .iter()
+        .find(|model| model.id == model_id)
+        .ok_or(BrepError::Missing("edge based wireframe model"))?;
+    let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
+    let weld = t.linear.max(1e-6);
+    let mut builder = BodyBuilder::new();
+    let mut vertices = LooseVertices::new(weld);
+    let mut seen = BTreeSet::new();
+    for &set_id in &model.boundaries {
+        let Some(set) = file.connected_edge_sets.iter().find(|set| set.id == set_id) else {
+            continue;
+        };
+        for &edge_id in &set.edges {
+            let record_id = if file.edge_curves.iter().any(|edge| edge.id == edge_id) {
+                edge_id
+            } else if let Some(oriented) = file.oriented_edges.iter().find(|o| o.id == edge_id) {
+                oriented.element
+            } else {
+                continue;
+            };
+            if !seen.insert(record_id) {
+                continue;
+            }
+            let Some(edge) = file.edge_curves.iter().find(|edge| edge.id == record_id) else {
+                continue;
+            };
+            let assembly = match assemble_edge(file, edge, t) {
+                Ok(assembly) => assembly,
+                Err(BrepError::Missing(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            add_loose_edge(
+                &mut builder,
+                &mut vertices,
+                assembly.curve,
+                assembly.range,
+                precision,
+            )?;
+        }
+    }
+    let body = builder.build();
+    if body.topo().len_vertices() == 0 && body.topo().len_edges() == 0 {
+        return Ok(None);
+    }
+    Ok(Some(body))
+}
+
 /// Flattens one composite-boundary curve (or plain composite curve) into
 /// its leaf `(parent curve, same_sense)` pairs.
 fn collect_loose_boundary_segments(
@@ -2529,12 +2587,13 @@ pub fn shell_model_body(
 impl MappedFile {
     /// Builds the local-coordinate bodies carried by one product
     /// definition's shape representation: every solid, shell-model,
-    /// geometric-set, tessellated or mapped item in item order. Mapped items
-    /// recursively instantiate the bodies of their mapped representation and
-    /// place them with the resolved mapping transform; unresolved transforms
-    /// and cyclic mapping chains are rejected when they carry bodies.
-    /// Occurrence placements are applied with
-    /// [`crate::assembly::Rigid3::to_math`] and
+    /// geometric-set, tessellated, edge-based-wireframe or mapped item in
+    /// item order. Wireframe bodies are appended after the other items so
+    /// existing body indices stay stable. Mapped items recursively
+    /// instantiate the bodies of their mapped representation and place them
+    /// with the resolved mapping transform; unresolved transforms and cyclic
+    /// mapping chains are rejected when they carry bodies. Occurrence
+    /// placements are applied with [`crate::assembly::Rigid3::to_math`] and
     /// [`ocad_build::transformed_body`].
     pub fn definition_bodies(
         &self,
@@ -2543,7 +2602,19 @@ impl MappedFile {
     ) -> Result<Vec<Body>, BrepError> {
         let mut bodies = Vec::new();
         let mut stack = Vec::new();
+        let mut wireframe = Vec::new();
         for item in self.connected_definition_items(definition) {
+            if self
+                .edge_based_wireframe_models
+                .iter()
+                .any(|model| model.id == item)
+            {
+                wireframe.push(item);
+            } else {
+                self.append_item_bodies(item, t, &mut stack, &mut bodies)?;
+            }
+        }
+        for item in wireframe {
             self.append_item_bodies(item, t, &mut stack, &mut bodies)?;
         }
         Ok(bodies)
@@ -2590,6 +2661,17 @@ impl MappedFile {
             || self.tessellated_faces.iter().any(|face| face.id == item)
         {
             match tessellated_body(self, item, t) {
+                Ok(Some(body)) => bodies.push(body),
+                Ok(None) => {}
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self
+            .edge_based_wireframe_models
+            .iter()
+            .any(|model| model.id == item)
+        {
+            match edge_based_wireframe_body(self, item, t) {
                 Ok(Some(body)) => bodies.push(body),
                 Ok(None) => {}
                 Err(BrepError::Missing(_)) => {}
@@ -2777,6 +2859,17 @@ impl MappedFile {
                     Err(e) => return Err(e),
                 }
             }
+            for model in &self.edge_based_wireframe_models {
+                if covered.contains(&model.id) {
+                    continue;
+                }
+                match edge_based_wireframe_body(self, model.id, t) {
+                    Ok(Some(body)) => out.push(body),
+                    Ok(None) => {}
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
             return Ok(out);
         }
         let mut roots = Vec::new();
@@ -2920,6 +3013,54 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(back.topo().len_vertices(), 5);
         assert_eq!(back.topo().len_edges(), 3);
         assert_eq!(back.topo().len_faces(), 0);
+    }
+
+    #[test]
+    fn edge_based_wireframe_model_builds_and_round_trips_loose_edges() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#3=CARTESIAN_POINT('',(2.,3.,0.));\n\
+#4=DIRECTION('',(1.,0.,0.));\n\
+#5=VECTOR('',#4,1.);\n\
+#6=LINE('',#1,#5);\n\
+#7=VERTEX_POINT('',#1);\n\
+#8=VERTEX_POINT('',#2);\n\
+#9=EDGE_CURVE('',#7,#8,#6,.T.);\n\
+#10=DIRECTION('',(0.,1.,0.));\n\
+#11=VECTOR('',#10,1.);\n\
+#12=LINE('',#2,#11);\n\
+#13=VERTEX_POINT('',#3);\n\
+#14=EDGE_CURVE('',#8,#13,#12,.T.);\n\
+#15=ORIENTED_EDGE('',*,*,#9,.F.);\n\
+#16=CONNECTED_EDGE_SET('edges',(#15,#14));\n\
+#17=EDGE_BASED_WIREFRAME_MODEL('wire',(#16));\n\
+#18=EDGE_BASED_WIREFRAME_SHAPE_REPRESENTATION('rep',(#17),$);\n\
+#19=PRODUCT('p','part','',());\n\
+#20=PRODUCT_DEFINITION_FORMATION('','',#19);\n\
+#21=PRODUCT_DEFINITION('','',#20,$);\n\
+#22=PRODUCT_DEFINITION_SHAPE('','',#21);\n\
+#23=SHAPE_DEFINITION_REPRESENTATION(#22,#18);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let bodies = file.definition_bodies(21, &Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let body = &bodies[0];
+        assert_eq!(body.topo().len_vertices(), 3);
+        assert_eq!(body.topo().len_edges(), 2);
+        assert_eq!(body.topo().len_faces(), 0);
+        assert_eq!(body.topo().len_solids(), 0);
+        let (min, max) = file.definition_bounds(21).unwrap();
+        assert!((min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(2.0, 3.0, 0.0)).norm() < 1e-9, "{max:?}");
+        let written =
+            crate::write::write_step(&[body], &crate::write::StepWriteOptions::default()).unwrap();
+        let back = parse_text(&written);
+        let back_bodies = back.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(back_bodies.len(), 1);
+        assert_eq!(back_bodies[0].topo().len_vertices(), 3);
+        assert_eq!(back_bodies[0].topo().len_edges(), 2);
+        assert_eq!(back_bodies[0].topo().len_faces(), 0);
     }
 
     #[test]
