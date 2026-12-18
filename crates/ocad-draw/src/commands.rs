@@ -363,17 +363,46 @@ pub fn nbshapes(session: &mut Session, args: &[String]) -> Result<String, String
 pub fn extent_counts(body: &Body) -> [usize; 8] {
     let topo = body.topo();
     let mut wires = 0usize;
-    for i in 0..topo.len_faces() {
-        wires += topo
-            .face_loops(ocad_topo::FaceId(i as u32))
-            .unwrap_or(&[])
-            .len();
+    let mut vertices: std::collections::BTreeSet<ocad_topo::VertexId> = Default::default();
+    let mut edges: std::collections::BTreeSet<ocad_topo::EdgeId> = Default::default();
+    let faces = topo.len_faces();
+    if faces > 0 {
+        for i in 0..faces {
+            for loop_ in topo.face_loops(ocad_topo::FaceId(i as u32)).unwrap_or(&[]) {
+                wires += 1;
+                for use_ in &loop_.uses {
+                    edges.insert(use_.edge);
+                    if let Some(v) = topo.edge_start(use_.edge) {
+                        vertices.insert(v);
+                    }
+                    if let Some(v) = topo.edge_end(use_.edge) {
+                        vertices.insert(v);
+                    }
+                }
+            }
+        }
+    } else {
+        for i in 0..topo.len_edges() {
+            let edge = ocad_topo::EdgeId(i as u32);
+            edges.insert(edge);
+            if let Some(v) = topo.edge_start(edge) {
+                vertices.insert(v);
+            }
+            if let Some(v) = topo.edge_end(edge) {
+                vertices.insert(v);
+            }
+        }
+        if topo.len_edges() == 0 {
+            for i in 0..topo.len_vertices() {
+                vertices.insert(ocad_topo::VertexId(i as u32));
+            }
+        }
     }
     [
-        topo.len_vertices(),
-        topo.len_edges(),
+        vertices.len(),
+        edges.len(),
         wires,
-        topo.len_faces(),
+        faces,
         topo.len_shells(),
         topo.len_solids(),
         0,

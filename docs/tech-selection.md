@@ -8595,3 +8595,69 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
   或参数化不同的载体暂交回通用路径.
 - D8/D9 为同载体多面重复边验证失败 (边使用 4 次), E9 为 RLE 恢复体面积偏差,
   均留待后续切片.
+
+## 95. DRAW 拓扑断言命令与参考拓扑数据迁移 (2026-12-18)
+
+### 95.1 参考 (规则 6, 只读)
+
+- 参考工具: rocct `tools/gen-occt-ref/gen_ref_topology.py` 与 `grid_cases.py`
+  (DRAWEXE batch 生成 nbshapes 参考 JSON、结果变量扫描、外部数据
+  `OCCT_DATA_DIR` / `CSF_TestDataPath` 注入、跳过断言/可视化行); ocad 已有
+  `xtask/src/ref_topology.rs` 为该工具的早期 Rust 移植, 本片补齐外部数据/复杂
+  网格生成能力并把结果变量扫描下沉共享到 `ocad-draw::topology_ref`.
+- 计数语义: OCCT `DBRep.cxx` 的 `nbshapes` 默认模式用 `BRepTools_ShapeSet::
+  DumpExtent` (按 TShape 去重, 同一 TShape 不同 Location 折叠), `-t` 模式用
+  `TopExp::MapShapes` / 形状映射统计 located occurrence。ocad 的 `Body` 不携带
+  Location/TShape 共享树, 几何变换直接烘焙到几何体; 实测 G4 (trotate/ttranslate
+  后的布尔结果) 默认计数为 V4/E8/F5, `-t` 计数为 V6/E9/F5, 后者与 ocad 的
+  几何拓扑一致。因此精确拓扑断言参考数据必须从 `nbshapes <var> -t` 生成
+  (旧 simple 参考 JSON 已按 located census 重新生成).
+- 扩展语义: `asserttopology` 比较结构拓扑计数 `VERTEX/EDGE/WIRE/FACE/SHELL/
+  SOLID/COMPSOLID`; 参考结果外层的 `COMPOUND` 包装和由其求和的 `SHAPE` 不参与
+  比较 (ocad 记录的无 Compound 包装分歧, 见 `checks.rs` nbshapes 注释).
+
+### 95.2 落地
+
+1. `crates/ocad-draw/src/topology_ref.rs` + `registry.rs`:
+   - 迁移结果变量扫描器 (`find_result_var`, 覆盖布尔/混合/修复/分区/拷贝等
+     rocct 命令表) 与参考 JSON 读取/计数比较;
+   - 新增 DRAW 命令 `asserttopology <shape> <reference.json>` (也接受
+     `asserttopology <shape> <group> <grid> <case>`): 结构计数完全一致返回空串,
+     任一计数不一致返回带差异的 `Error : topology mismatch ...` 使 Tcl 断言失败;
+     `status` 为 `no_shape_result`/`error` 的参考记录跳过;
+   - `inject_assertion` 把该命令插到 case 脚本第一个顶层 `check*`/`regexp`
+     断言命令之前, 原 OCCT 脚本不改动.
+2. `crates/ocad-draw/src/corpus.rs` + `tests/corpus_case.rs`:
+   - 新增 `run_corpus_case_asserted`: 若参考 JSON 存在且找到结果变量, 生成带
+     `asserttopology` 行的临时 case 脚本再 `source` (保留 begin/end 与 epilogue
+     结构); 测量工具仍可走无断言的 `run_corpus_case_epilogued`;
+   - `corpus_case.rs` 的 pinned/sweep 两个入口统一使用 asserted runner.
+3. `crates/ocad-draw/src/commands.rs`: `extent_counts` 改为从根面/环可达的
+  子形状统计 (面/环/边/顶点集合), 与参考形状遍历一致, 不再计入未引用的孤立行.
+4. `crates/ocad-modeling/src/boolean.rs`:
+   - `validate` 收紧为实体边使用方向 `1 forward + 1 backward` (薄片边界边 1 次,
+     内部接缝 1+1);
+   - 无可保留区域时 `rebuild` 直接返回空 `Body`, 避免空结果残留 split 顶点
+     (B1/C2 拓扑断言通过).
+5. `xtask/src/ref_topology.rs` + `audit_step.rs`:
+   - 显式 `--grid <complex>` 在设置 `OCCT_DATA_DIR` 时允许外部数据案, 并通过
+     `CSF_TestDataPath` 传入数据集; `DRAWHOME` 指向 DrawResources;
+   - 参考捕获改为 `nbshapes <result> -t`, 共享 `ocad_draw::topology_ref::
+     find_result_var`, 重新生成现有 7 张 simple 网格及 `bcut_complex` 参考树
+     (`bcut_complex`: 107 shape records, 46 error records).
+
+### 95.3 结果与分歧
+
+- 拓扑断言已接入 DRAW corpus runner; 按 located census 生成参考后:
+  `bcommon_simple` 81/83, `bcut_simple` 102/110, `bfuse_simple` 86/102 通过拓扑
+  断言; `bcut_complex` 中 B1/C2 (空结果) 拓扑断言通过, B3/B5/C4/C6/C8 等继续
+  通过, B4/C3/C5/C7 等仍存在面/边/环切分差异.
+- 已知分歧/挂账: 参考 JSON 的 `COMPOUND`/`SHAPE` row 不参与比较; 46 个
+  `bcut_complex` 参考生成 error 记录 (DRAWEXE 未产出 nbshapes, 例如 A1/F5 等
+  恢复 RLE 脚本), 断言对其跳过, 后续需排查生成环境命令; 其余 complex/非布尔
+  网格参考拓扑尚待用迁移后的工具生成并补齐; simple 网格剩余拓扑差异
+  (`bcommon_simple` I9/J2, `bcut_simple` A4/G4/G6/G9/H3/L9/M1/M3,
+  `bfuse_simple` A4/A5/D7/D8/E3/E4/J9/K2-K9/L3) 需要继续对齐 BOP 结果的
+  边/面/环拓扑切分.
+
+**验证**: `cargo xtask ci` 绿; `asserttopology` 注入 runner 通过 pinned slice; `bcommon_simple` 81/83、`bcut_simple` 102/110、`bfuse_simple` 86/102 通过拓扑断言; `bcut_complex` B1/C2 通过.

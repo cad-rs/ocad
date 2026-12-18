@@ -7540,6 +7540,9 @@ fn rebuild(
     flip_all: bool,
     sheet_result: bool,
 ) -> Result<Body, BoolError> {
+    if regions.is_empty() {
+        return Ok(Body::new());
+    }
     let mut builder = BodyBuilder::new();
     // Pool index -> result vertex id, collected at add time: the mapping
     // is by construction, never by order convention.
@@ -7786,27 +7789,22 @@ fn validate(body: &Body, _t: &Tolerances, sheet_result: bool) -> Result<(), Bool
                 .push((face, use_.sense.is_forward()));
         }
     }
-    // Every edge exactly twice: a closed shell. Same-domain welds add the
-    // reflex case — a 270-degree material edge whose two boundary faces
-    // traverse it in the SAME raw direction (the buried overlap drops the
-    // would-be opposite users) — so directions are counted, reported, but
-    // only the use total gates; the divergence identity in stage 5 stays
-    // the exact closure guard.
-    //
-    // A sheet result (the reference's face-operand rule) is an open
-    // shell: boundary edges ride once, region-separating seams twice.
+    // Every edge exactly twice with opposite traversal directions: a
+    // closed shell must be consistently oriented. A sheet result (the
+    // reference's face-operand rule) is an open shell: boundary edges ride
+    // once, region-separating seams twice in opposite directions.
     for (edge, entries) in &uses {
+        let forward = entries.iter().filter(|(_, f)| *f).count();
+        let backward = entries.len() - forward;
         let ok = if sheet_result {
-            (1..=2).contains(&entries.len())
+            (entries.len() == 1) || (entries.len() == 2 && forward == 1 && backward == 1)
         } else {
-            entries.len() == 2
+            entries.len() == 2 && forward == 1 && backward == 1
         };
         if !ok {
-            let forward = entries.iter().filter(|(_, f)| *f).count();
-            let backward = entries.len() - forward;
             return Err(BoolError::InvalidResult(format!(
                 "edge {edge:?} used {forward}+{backward} times, expected {} uses: {entries:?}",
-                if sheet_result { "1..2" } else { "2" }
+                if sheet_result { "1 or 1+1" } else { "1+1" }
             )));
         }
     }

@@ -34,6 +34,7 @@ use crate::shape_analysis;
 use crate::shapes;
 use crate::surfaces;
 use crate::topology;
+use crate::topology_ref;
 use crate::transform;
 
 /// The reference Tcl-variable side effect a command's handler performs,
@@ -905,6 +906,11 @@ impl Registry {
                     name: "checkshape",
                     bind: None,
                     handler: checks::checkshape,
+                },
+                Command {
+                    name: "asserttopology",
+                    bind: None,
+                    handler: topology_ref::asserttopology,
                 },
                 Command {
                     name: "bopcheck",

@@ -1,0 +1,13 @@
+{
+  "COMPOUND": 1,
+  "COMPSOLID": 0,
+  "EDGE": 37,
+  "FACE": 16,
+  "SHAPE": 97,
+  "SHELL": 1,
+  "SOLID": 1,
+  "VERTEX": 24,
+  "WIRE": 17,
+  "case": "N3",
+  "grid": "bcut_complex"
+}

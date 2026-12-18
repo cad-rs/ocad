@@ -1,12 +1,12 @@
 {
   "COMPOUND": 1,
   "COMPSOLID": 0,
-  "EDGE": 52,
+  "EDGE": 56,
   "FACE": 23,
-  "SHAPE": 134,
+  "SHAPE": 142,
   "SHELL": 1,
   "SOLID": 1,
-  "VERTEX": 32,
+  "VERTEX": 36,
   "WIRE": 24,
   "case": "J5",
   "grid": "bcut_simple"

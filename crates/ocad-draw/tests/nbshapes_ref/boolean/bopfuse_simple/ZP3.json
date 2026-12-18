@@ -1,12 +1,12 @@
 {
   "COMPOUND": 1,
   "COMPSOLID": 0,
-  "EDGE": 19,
+  "EDGE": 21,
   "FACE": 12,
-  "SHAPE": 53,
+  "SHAPE": 59,
   "SHELL": 1,
   "SOLID": 1,
-  "VERTEX": 7,
+  "VERTEX": 11,
   "WIRE": 12,
   "case": "ZP3",
   "grid": "bopfuse_simple"

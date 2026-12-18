@@ -11,11 +11,13 @@
 
 use std::path::{Path, PathBuf};
 
-use ocad_draw::corpus::{SkipKind, missing_prerequisite, run_corpus_case, skip_kind, tests_root};
+use ocad_draw::corpus::{
+    SkipKind, missing_prerequisite, run_corpus_case_asserted, skip_kind, tests_root,
+};
 
 /// Runs one corpus case (thin alias over the shared runner).
 fn run_case(root: &Path, group: &str, grid: &str, case: &str) -> (PathBuf, ocad_draw::RunReport) {
-    run_corpus_case(root, group, grid, case)
+    run_corpus_case_asserted(root, group, grid, case)
 }
 
 /// One `STATUS /regexp/ comment` line of an OCCT `parse.rules`.

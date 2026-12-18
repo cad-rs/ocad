@@ -72,88 +72,6 @@ const VIZ_COMMANDS: &[&str] = &[
     "view",
 ];
 
-/// Commands whose 2nd token names the produced shape (result = parts[1]).
-/// The boolean family, the session/API booleans, the builders, and the
-/// heal/partition/cells families whose every command writes arg1.
-const RESULT_OPS_ARG1: &[&str] = &[
-    // boolean and section operations
-    "bcommon",
-    "bcut",
-    "bfuse",
-    "btuc",
-    "bsection",
-    "bopfuse",
-    "bopcommon",
-    "bopcut",
-    "boptuc",
-    "bopsection",
-    "bbop",
-    "bapibop",
-    "bbuild",
-    "buildbop",
-    // blend/chamfer/draft families
-    "blend",
-    "bfuseblend",
-    "buildevol",
-    "mkevol",
-    "chamf",
-    "chamfer2d",
-    "fillet2d",
-    "depouille",
-    "draft",
-    // sweep families
-    "offsetshape",
-    "offsetperform",
-    "pipe",
-    "thrusections",
-    "buildsweep",
-    "evolved",
-    // face construction
-    "mkface",
-    "mkplane",
-    "edgestofaces",
-    // partition and volume makers
-    "bsplit",
-    "bapisplit",
-    "mkvolume",
-    // heal family drivers
-    "fixshape",
-    "fixwgaps",
-    "fixsmall",
-    "fixsmalledges",
-    "fixsmallfaces",
-    "unifysamedom",
-    "sewing",
-    "sameparameter",
-    "updatetolerance",
-    "directfaces",
-    "reshape",
-    "dt_splitbynumber",
-    "dt_splitangle",
-    "dt_shapedivide",
-    "dt_shapeconvert",
-    "dt_shapeconvertrev",
-    "dt_tobspl",
-    "dt_closedsplit",
-    "dt_splitbyarea",
-    // cells builder and repetition families
-    "bcbuild",
-    "bcaddall",
-    "bcadd",
-    "bcremove",
-    "bcremoveint",
-    "bcmakecontainers",
-    "repeatshape",
-    "crepeatshape",
-];
-
-/// Commands whose 3rd token names the produced shape (feature builders
-/// and sequence application; `copy` re-sets the destination variable).
-const RESULT_OPS_ARG2: &[&str] = &["featperform", "featperformval", "dt_applyseq", "copy"];
-
-/// Commands always writing the shape named `result`.
-const RESULT_OPS_IMPLICIT: &[&str] = &["offsetshape"];
-
 /// The count kinds carried in the reference JSON, in output order.
 const KINDS: &[&str] = &[
     "VERTEX",
@@ -190,41 +108,6 @@ fn is_skipped_line(s: &str) -> bool {
         || s.contains("${test_image}")
         || s.starts_with("set imagedir")
         || s.starts_with("set test_image")
-}
-
-/// The case's result variable: the last shape-producing command in the
-/// script names it (arg1 ops name parts[1], arg2 ops parts[2], implicit
-/// ops write `result`).
-fn find_result_var(script: &str) -> Option<String> {
-    let mut result = None;
-    for line in script.lines() {
-        let mut line = line.trim();
-        if let Some(pos) = line.find('#') {
-            line = line[..pos].trim();
-        }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        for i in 0..parts.len() {
-            let cmd = parts[i]
-                .trim_matches(|c| "{}[]\"'".contains(c))
-                .to_lowercase();
-            if RESULT_OPS_IMPLICIT.contains(&cmd.as_str()) {
-                result = Some("result".to_string());
-            } else if RESULT_OPS_ARG2.contains(&cmd.as_str()) && parts.len() > i + 2 {
-                result = Some(
-                    parts[i + 2]
-                        .trim_matches(|c| "{}[]\"'".contains(c))
-                        .to_string(),
-                );
-            } else if RESULT_OPS_ARG1.contains(&cmd.as_str()) && parts.len() > i + 1 {
-                result = Some(
-                    parts[i + 1]
-                        .trim_matches(|c| "{}[]\"'".contains(c))
-                        .to_string(),
-                );
-            }
-        }
-    }
-    result
 }
 
 /// Parses one `nbshapes` capture into per-kind counts. The capture is
@@ -272,7 +155,7 @@ fn run_case(
     std::fs::write(
         &body_path,
         format!(
-            "pload ALL\npload XDE\n{body}\nset _ch [open {{{}}} w]\nputs $_ch [nbshapes {}]\nclose $_ch\n",
+            "pload ALL\npload XDE\n{body}\nset _ch [open {{{}}} w]\nputs $_ch [nbshapes {} -t]\nclose $_ch\n",
             out_file.display(),
             result_var
         ),
@@ -285,6 +168,11 @@ fn run_case(
     command.stdout(Stdio::null());
     command.stderr(Stdio::null());
     apply_occt_env(&mut command, occt_root, drawexe);
+    if let Some(data) = std::env::var_os("OCCT_DATA_DIR")
+        && !data.is_empty()
+    {
+        command.env("CSF_TestDataPath", data);
+    }
 
     let mut child = command.spawn().map_err(|e| format!("spawn: {e}"))?;
     if let Some(stdin) = child.stdin.as_mut() {
@@ -397,25 +285,30 @@ pub fn run(args: &[String]) -> Result<(), String> {
         PathBuf::from(&drawexe_env)
     };
 
+    let data_root = std::env::var_os("OCCT_DATA_DIR").filter(|v| !v.is_empty());
     let grid_names: Vec<String> = {
         let mut all: Vec<String> = std::fs::read_dir(&group_dir)
             .map_err(|e| format!("read {}: {e}", group_dir.display()))?
             .filter_map(|e| e.ok())
             .filter(|e| e.path().is_dir())
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|g| !EXCLUDED_GRIDS.contains(&g.as_str()))
             .collect();
         all.sort();
         if grids.is_empty() {
-            all
+            all.into_iter()
+                .filter(|g| !EXCLUDED_GRIDS.contains(&g.as_str()))
+                .collect()
         } else {
             let wanted: std::collections::BTreeSet<&String> = grids.iter().collect();
             for g in &grids {
-                if EXCLUDED_GRIDS.contains(&g.as_str()) {
-                    return Err(format!("grid {g} is permanently excluded (external data)"));
+                if !all.contains(g) {
+                    return Err(format!("unknown boolean grid {g}"));
+                }
+                if EXCLUDED_GRIDS.contains(&g.as_str()) && data_root.is_none() {
+                    return Err(format!("grid {g} needs external data: set OCCT_DATA_DIR"));
                 }
             }
-            all.into_iter().filter(|g| wanted.contains(&g)).collect()
+            all.into_iter().filter(|g| wanted.contains(g)).collect()
         }
     };
 
@@ -439,13 +332,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         for case in &cases {
             let text = std::fs::read_to_string(grid_dir.join(case))
                 .map_err(|e| format!("read {grid}/{case}: {e}"))?;
-            if EXTERNAL_DATA_MARKERS.iter().any(|m| text.contains(m)) {
+            if EXTERNAL_DATA_MARKERS.iter().any(|m| text.contains(m)) && data_root.is_none() {
                 skipped += 1;
                 continue;
             }
             let case_tag = format!("{grid}_{case}").to_lowercase();
             let out_file = work_dir.join(format!("nbshapes_{case_tag}.txt"));
-            let Some(result_var) = find_result_var(&text) else {
+            let Some(result_var) = ocad_draw::topology_ref::find_result_var(&text) else {
                 skipped += 1;
                 continue;
             };

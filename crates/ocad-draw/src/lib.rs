@@ -57,6 +57,7 @@ pub mod suite_boolean;
 pub mod suite_geometry;
 pub mod surfaces;
 pub mod topology;
+pub mod topology_ref;
 pub mod transform;
 
 pub use registry::Registry;

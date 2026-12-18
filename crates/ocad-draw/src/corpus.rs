@@ -53,7 +53,18 @@ pub(crate) fn data_root() -> Option<PathBuf> {
 /// have set, so a
 /// case can reference `${imagedir}` / `${test_image}` unchanged.
 pub fn run_corpus_case(root: &Path, group: &str, grid: &str, case: &str) -> (PathBuf, RunReport) {
-    run_corpus_case_epilogued(root, group, grid, case, "")
+    run_corpus_case_impl(root, group, grid, case, "", false)
+}
+
+/// Runs one corpus case with the topology reference assertion injected
+/// immediately before the case's first assertion command.
+pub fn run_corpus_case_asserted(
+    root: &Path,
+    group: &str,
+    grid: &str,
+    case: &str,
+) -> (PathBuf, RunReport) {
+    run_corpus_case_impl(root, group, grid, case, "", true)
 }
 
 /// Same as [`run_corpus_case`], with `epilogue` tcl sourced right after the
@@ -67,6 +78,17 @@ pub fn run_corpus_case_epilogued(
     grid: &str,
     case: &str,
     epilogue: &str,
+) -> (PathBuf, RunReport) {
+    run_corpus_case_impl(root, group, grid, case, epilogue, false)
+}
+
+fn run_corpus_case_impl(
+    root: &Path,
+    group: &str,
+    grid: &str,
+    case: &str,
+    epilogue: &str,
+    assert_topology: bool,
 ) -> (PathBuf, RunReport) {
     let case_file = root.join(group).join(grid).join(case);
     let imagedir = std::env::temp_dir().join(format!("ocad_corpus_images_{}", std::process::id()));
@@ -92,6 +114,25 @@ pub fn run_corpus_case_epilogued(
     // they do under the reference interpreter.
     let group_dir = root.join(group);
     let grid_dir = group_dir.join(grid);
+    let mut case_source = case_file.clone();
+    let mut injected_path: Option<PathBuf> = None;
+    if assert_topology && let Ok(case_text) = std::fs::read_to_string(&case_file) {
+        let ref_path = crate::topology_ref::reference_path(group, grid, case);
+        if crate::topology_ref::load_reference(&ref_path)
+            .ok()
+            .flatten()
+            .is_some()
+            && let Some(result_var) = crate::topology_ref::find_result_var(&case_text)
+        {
+            let injected =
+                crate::topology_ref::inject_assertion(&case_text, &result_var, &ref_path);
+            let path = wrapper.with_extension("case.tcl");
+            if std::fs::write(&path, injected).is_ok() {
+                case_source = path.clone();
+                injected_path = Some(path);
+            }
+        }
+    }
     let src = |path: &Path| {
         format!(
             "if {{[file exists [list {}]]}} {{ source -encoding utf-8 [list {}] }}\n",
@@ -110,7 +151,7 @@ pub fn run_corpus_case_epilogued(
     body.push_str(&src(&grid_dir.join("begin")));
     body.push_str(&format!(
         "source -encoding utf-8 [list {}]\n",
-        forward(&case_file)
+        forward(&case_source)
     ));
     body.push_str(epilogue);
     body.push_str(&src(&grid_dir.join("end")));
@@ -127,6 +168,9 @@ pub fn run_corpus_case_epilogued(
         data_path: data_root(),
     })
     .expect("the driver runs");
+    if let Some(path) = injected_path {
+        let _ = std::fs::remove_file(path);
+    }
     (wrapper, report)
 }
 

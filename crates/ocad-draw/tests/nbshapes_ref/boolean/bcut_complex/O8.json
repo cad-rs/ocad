@@ -1,0 +1,6 @@
+{
+  "case": "O8",
+  "error": "no nbshapes capture (result variable holds no shape?)",
+  "grid": "bcut_complex",
+  "status": "error"
+}

@@ -409,6 +409,7 @@ pub(crate) fn apply_occt_env(command: &mut Command, occt_root: &Path, drawexe: &
         occt_root.join("share/opencascade/resources")
     };
     command.env("CSF_OCCTResourcePath", &resources);
+    command.env("DRAWHOME", resources.join("DrawResources"));
     command.env("CSF_DrawPluginDefaults", resources.join("DrawResources"));
     let lib_dir = drawexe
         .parent()
