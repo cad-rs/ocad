@@ -233,6 +233,13 @@ impl BodyBuilder {
         self.body.add_face(loops, surface, sense, tolerances.linear)
     }
 
+    /// Attaches one interior loop to an already-added face.
+    pub fn add_internal_loop(&mut self, face: FaceId, loop_: Loop) -> Result<(), BuildError> {
+        self.body
+            .add_internal_loop(face, loop_)
+            .map_err(|_| BuildError::MissingPrerequisite)
+    }
+
     /// Attaches a parameter-space curve to one edge of a face (M-03).
     pub fn add_face_pcurve(
         &mut self,

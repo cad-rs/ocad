@@ -4510,6 +4510,9 @@ pub(crate) struct Region {
     pub(crate) face: FaceId,
     pub(crate) side: Side,
     pub(crate) cycles: Vec<Cycle>,
+    /// Cycles formed by an edge walked forward and backward inside the
+    /// face: they bound no area but carry the face's interior edges.
+    pub(crate) internal_cycles: Vec<Cycle>,
     pub(crate) sample: Point3<f64>,
     /// Sign of the operand face's outer loop winding in its uv frame
     /// (computed before the per-face normalization), when the loop encloses
@@ -4672,6 +4675,26 @@ fn collect_regions(
                 .map_err(|_| BoolError::Missing)?
                 .surface
                 .clone();
+            // Interior edges surface as zero-area back-and-forth cycles:
+            // keep their midpoint so each one lands on the region that
+            // contains it.
+            let internal_candidates: Vec<(Cycle, Option<(f64, f64)>)> = cycles
+                .iter()
+                .filter(|cycle| {
+                    cycle.uses.len() == 2
+                        && cycle.uses[0].0 == cycle.uses[1].0
+                        && cycle.uses[0].1 != cycle.uses[1].1
+                })
+                .map(|cycle| {
+                    let uv = cycle
+                        .uses
+                        .first()
+                        .and_then(|&(index, _)| pieces.get(index))
+                        .and_then(|piece| piece_witness_point(piece).ok())
+                        .and_then(|p| ocad_topoalgo::surface_to_uv(&surface, p).ok());
+                    (cycle.clone(), uv)
+                })
+                .collect();
             let groups = group_cycles(&cycles, &pieces, &surface, t)?;
             for group in groups {
                 let polygon_uv = region_interior_uv(&group, &pieces, &surface);
@@ -4717,6 +4740,35 @@ fn collect_regions(
                     let sample = sample_uv
                         .and_then(|(u, v)| ocad_topoalgo::uv_to_surface_point(&surface, u, v).ok())
                         .unwrap_or_else(Point3::origin);
+                    let group_contains = |point: (f64, f64)| -> bool {
+                        let Some(outer) = group.first() else {
+                            return false;
+                        };
+                        if !uv_even_odd(point, outer, &pieces, &surface) {
+                            return false;
+                        }
+                        !group
+                            .iter()
+                            .skip(1)
+                            .any(|hole| uv_even_odd(point, hole, &pieces, &surface))
+                    };
+                    let internal_cycles: Vec<Cycle> = internal_candidates
+                        .iter()
+                        .filter_map(|(cycle, uv)| {
+                            uv.filter(|&point| group_contains(point))?;
+                            Some(Cycle {
+                                uses: cycle
+                                    .uses
+                                    .iter()
+                                    .map(|&(index, forward)| {
+                                        let uv_piece = &pieces[index];
+                                        (uv_piece.piece, forward == uv_piece.face_forward)
+                                    })
+                                    .collect(),
+                                area: cycle.area,
+                            })
+                        })
+                        .collect();
                     // Cycle uses carry this face's uv-array indexes; the
                     // region addresses pieces globally from here on.
                     regions.push(Region {
@@ -4741,6 +4793,7 @@ fn collect_regions(
                                 area: cycle.area,
                             })
                             .collect(),
+                        internal_cycles,
                         sample,
                         raw_loop_sign,
                     });
@@ -6971,13 +7024,16 @@ fn group_cycles(
 ) -> Result<Vec<Vec<Cycle>>, BoolError> {
     let multi_piece_face = pieces.len() > 1;
     let redundant = |cycle: &Cycle| {
-        multi_piece_face && cycle.uses.len() == 1 && {
-            let (piece, _) = cycle.uses[0];
-            let uv = &pieces[piece];
-            pieces[piece].ends.0 == pieces[piece].ends.1
-                && (uv.uv.0.1 - uv.uv.1.1).abs() <= t.linear
-                && (uv.uv.1.0 - uv.uv.0.0).abs() >= std::f64::consts::PI
-        }
+        (cycle.uses.len() == 2
+            && cycle.uses[0].0 == cycle.uses[1].0
+            && cycle.uses[0].1 != cycle.uses[1].1)
+            || (multi_piece_face && cycle.uses.len() == 1 && {
+                let (piece, _) = cycle.uses[0];
+                let uv = &pieces[piece];
+                pieces[piece].ends.0 == pieces[piece].ends.1
+                    && (uv.uv.0.1 - uv.uv.1.1).abs() <= t.linear
+                    && (uv.uv.1.0 - uv.uv.0.0).abs() >= std::f64::consts::PI
+            })
     };
     let mut outers: Vec<usize> = Vec::new();
     let mut holes: Vec<usize> = Vec::new();

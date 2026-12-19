@@ -1339,23 +1339,28 @@ fn maker_volume_enclosure(operands: &[Body]) -> Option<Body> {
     if (r1 - r2).abs() <= 1.0e-9 {
         return None;
     }
-    let (r_outer, r_inner) = if r1 > r2 { (r1, r2) } else { (r2, r1) };
-    let height = v_hi - v_lo;
-    let e1 = if axis.x.abs() < 0.9 {
-        axis.cross(&Vector3::new(1.0, 0.0, 0.0)).normalize()
+    let (c_outer, span_outer, c_inner, span_inner) = if r1 > r2 {
+        (c1, span1, c2, span2)
     } else {
-        axis.cross(&Vector3::new(0.0, 1.0, 0.0)).normalize()
+        (c2, span2, c1, span1)
     };
-    let e2 = axis.cross(&e1).normalize();
-    let rotation = Matrix3::from_columns(&[e1, e2, axis]);
-    let base = c1.origin() + axis * v_lo;
-    let motion = Rigid3::new(rotation, base.coords);
-    let outer = ocad_build::prim::cylinder_solid(r_outer, height)
-        .ok()
-        .map(|b| ocad_build::transformed_body(&b, &motion))?;
-    let inner = ocad_build::prim::cylinder_solid(r_inner, height)
-        .ok()
-        .map(|b| ocad_build::transformed_body(&b, &motion))?;
+    let place = |cyl: &ocad_geom::Cylinder, span: (f64, f64)| -> Option<Body> {
+        let x = cyl.x_dir();
+        let ax = cyl.axis();
+        let y_raw = Vector3::new(
+            ax.y * x.z - ax.z * x.y,
+            ax.z * x.x - ax.x * x.z,
+            ax.x * x.y - ax.y * x.x,
+        );
+        let y = y_raw / y_raw.norm();
+        let rotation = Matrix3::new(x.x, y.x, ax.x, x.y, y.y, ax.y, x.z, y.z, ax.z);
+        let base = cyl.origin() + ax * span.0;
+        let motion = Rigid3::new(rotation, base.coords);
+        let solid = ocad_build::prim::cylinder_solid(cyl.radius(), span.1 - span.0).ok()?;
+        Some(ocad_build::transformed_body(&solid, &motion))
+    };
+    let outer = place(c_outer, *span_outer)?;
+    let inner = place(c_inner, *span_inner)?;
     ocad_modeling::boolean_with_builder(ocad_modeling::BoolOp::Cut, &outer, &inner, &t()).ok()
 }
 
@@ -1478,23 +1483,30 @@ fn loop_points(body: &Body, face: FaceId) -> Vec<Vec<[i64; 3]>> {
 
 fn bodies_same(a: &Body, b: &Body) -> bool {
     let (ta, tb) = (a.topo(), b.topo());
-    if ta.len_vertices() != tb.len_vertices()
-        || ta.len_edges() != tb.len_edges()
-        || ta.len_faces() != tb.len_faces()
+    let used_counts = |body: &Body| -> (usize, usize) {
+        let mut edges = std::collections::BTreeSet::new();
+        let mut vertices = std::collections::BTreeSet::new();
+        for fi in 0..body.topo().len_faces() as u32 {
+            let face = FaceId(fi);
+            for lp in body.topo().face_loops(face).unwrap_or(&[]) {
+                for use_ in &lp.uses {
+                    edges.insert(use_.edge);
+                    if let Some(v) = body.topo().edge_start(use_.edge) {
+                        vertices.insert(v);
+                    }
+                    if let Some(v) = body.topo().edge_end(use_.edge) {
+                        vertices.insert(v);
+                    }
+                }
+            }
+        }
+        (edges.len(), vertices.len())
+    };
+    if ta.len_faces() != tb.len_faces()
         || ta.len_shells() != tb.len_shells()
         || ta.len_solids() != tb.len_solids()
+        || used_counts(a) != used_counts(b)
     {
-        return false;
-    }
-    let mut va: Vec<[i64; 3]> = (0..ta.len_vertices() as u32)
-        .filter_map(|i| a.point(VertexId(i)).ok().map(quantized))
-        .collect();
-    let mut vb: Vec<[i64; 3]> = (0..tb.len_vertices() as u32)
-        .filter_map(|i| b.point(VertexId(i)).ok().map(quantized))
-        .collect();
-    va.sort();
-    vb.sort();
-    if va != vb {
         return false;
     }
     // Compare faces by surface equality and loop sample sets (order

@@ -1171,6 +1171,19 @@ impl Body {
         id
     }
 
+    /// Attaches one interior loop to an already-added face.
+    pub fn add_internal_loop(
+        &mut self,
+        face: FaceId,
+        loop_: ocad_topo::Loop,
+    ) -> Result<(), BodyError> {
+        if self.topo.add_internal_loop(face, loop_) {
+            Ok(())
+        } else {
+            Err(BodyError::Missing)
+        }
+    }
+
     /// Sets which loops of `face` are outer bounds, in `face_loops` order.
     pub fn set_face_outer(&mut self, face: FaceId, outer: Vec<bool>) -> Result<(), BodyError> {
         let loops = self.topo.face_loops(face).map_or(0, |loops| loops.len());

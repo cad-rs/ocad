@@ -677,6 +677,7 @@ struct FaceImage {
     surface: Surface,
     sense: bool,
     loops: Vec<Loop>,
+    internal_loops: Vec<Loop>,
     edge_set: Vec<EdgeId>,
     sample: Point3<f64>,
 }
@@ -705,6 +706,7 @@ struct FaceDef {
     surface: Surface,
     sense: bool,
     loops: Vec<Vec<(EdgeId, bool)>>,
+    internal_loops: Vec<Vec<(EdgeId, bool)>>,
     sample: Point3<f64>,
 }
 
@@ -773,7 +775,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
     // Collect the pieces used by any region boundary.
     let mut used_pieces = BTreeSet::new();
     for region in &regions {
-        for cycle in &region.cycles {
+        for cycle in region.cycles.iter().chain(&region.internal_cycles) {
             for &(piece, _) in &cycle.uses {
                 used_pieces.insert(piece);
             }
@@ -1012,6 +1014,37 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 loops.push(Loop { uses });
             }
         }
+        let mut internal_loops = Vec::new();
+        for cycle in &region.internal_cycles {
+            let mut uses = Vec::new();
+            let mut seen_pieces = BTreeSet::new();
+            for &(piece, raw_forward) in &cycle.uses {
+                if !seen_pieces.insert(piece) {
+                    continue;
+                }
+                let subs = piece_subs.get(&piece).ok_or(BoolError::Missing)?;
+                let mut push_sub = |si: usize| -> Result<(), BoolError> {
+                    let (edge, flip) = sub_edges.get(si).copied().ok_or(BoolError::Missing)?;
+                    uses.push(EdgeUse {
+                        edge,
+                        sense: Sense::from_bool(raw_forward ^ flip),
+                    });
+                    Ok(())
+                };
+                if raw_forward {
+                    for &si in subs {
+                        push_sub(si)?;
+                    }
+                } else {
+                    for &si in subs.iter().rev() {
+                        push_sub(si)?;
+                    }
+                }
+            }
+            if !uses.is_empty() {
+                internal_loops.push(Loop { uses });
+            }
+        }
         let sample = region.sample;
         // Circular extrusion walls carry the analytic cylinder geometry: the
         // result image uses the canonical carrier so later measurement and
@@ -1024,6 +1057,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             surface,
             sense,
             loops,
+            internal_loops,
             edge_set: edges_used.into_iter().collect(),
             sample,
         });
@@ -1060,11 +1094,50 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         }
     }
 
+    // Interior loops follow the welded face they belong to; a flipped
+    // source image contributes them in the representative's orientation.
+    let mut rep_internal: BTreeMap<usize, Vec<Loop>> = BTreeMap::new();
+    for (i, img) in images.iter().enumerate() {
+        let Some((rep, flip)) = rep_of_image[i] else {
+            continue;
+        };
+        let entry = rep_internal.entry(rep).or_default();
+        for loop_ in &img.internal_loops {
+            let mapped = if flip {
+                Loop {
+                    uses: loop_
+                        .uses
+                        .iter()
+                        .rev()
+                        .map(|use_| EdgeUse {
+                            edge: use_.edge,
+                            sense: use_.sense.flipped(),
+                        })
+                        .collect(),
+                }
+            } else {
+                loop_.clone()
+            };
+            if !entry.iter().any(|existing| existing.uses == mapped.uses) {
+                entry.push(mapped);
+            }
+        }
+    }
+
     // Create the representative body faces.
     let mut rep_face_ids: BTreeMap<usize, FaceId> = BTreeMap::new();
     for &r in &reps {
         let img = &images[r];
         let face = builder.add_face_unchecked(img.surface.clone(), img.sense, img.loops.clone(), t);
+        if let Some(loops) = rep_internal.get(&r) {
+            for loop_ in loops {
+                builder
+                    .add_internal_loop(face, loop_.clone())
+                    .map_err(|e| {
+                        BoolError::InvalidResult(format!("interior loop rejected: {e}"))
+                    })?;
+            }
+        }
         rep_face_ids.insert(r, face);
     }
 
@@ -1096,6 +1169,19 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                         .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>();
+            let internal_loops = rep_internal
+                .get(rep)
+                .map(|list| {
+                    list.iter()
+                        .map(|lp| {
+                            lp.uses
+                                .iter()
+                                .map(|u| (u.edge, u.sense.is_forward()))
+                                .collect::<Vec<_>>()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let img = &images[*rep];
             (
                 *face,
@@ -1103,6 +1189,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                     surface: img.surface.clone(),
                     sense: img.sense,
                     loops,
+                    internal_loops,
                     sample: img.sample,
                 },
             )
@@ -1524,7 +1611,7 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
         let Some(def) = fuse.faces.get(face) else {
             continue;
         };
-        for lp in &def.loops {
+        for lp in def.loops.iter().chain(&def.internal_loops) {
             for &(edge, _) in lp {
                 old_edges.insert(edge);
             }
@@ -1589,6 +1676,30 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
             loops.push(Loop { uses });
         }
         let built = builder.add_face_unchecked(def.surface.clone(), def.sense ^ flip, loops, t);
+        for lp in &def.internal_loops {
+            let entries: Vec<(EdgeId, bool)> = if flip {
+                lp.iter().rev().map(|&(edge, dir)| (edge, !dir)).collect()
+            } else {
+                lp.clone()
+            };
+            let mut uses = Vec::with_capacity(entries.len());
+            for (edge, dir) in entries {
+                let Some(&mapped) = new_edges.get(&edge) else {
+                    continue;
+                };
+                uses.push(EdgeUse {
+                    edge: mapped,
+                    sense: Sense::from_bool(dir),
+                });
+            }
+            if !uses.is_empty() {
+                builder
+                    .add_internal_loop(built, Loop { uses })
+                    .map_err(|e| {
+                        BoolError::InvalidResult(format!("interior loop rejected: {e}"))
+                    })?;
+            }
+        }
         new_faces.insert(face, built);
     }
     for (shell, voids) in shell_groups {

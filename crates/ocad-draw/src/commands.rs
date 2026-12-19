@@ -368,7 +368,10 @@ pub fn extent_counts(body: &Body) -> [usize; 8] {
     let faces = topo.len_faces();
     if faces > 0 {
         for i in 0..faces {
-            for loop_ in topo.face_loops(ocad_topo::FaceId(i as u32)).unwrap_or(&[]) {
+            let face = ocad_topo::FaceId(i as u32);
+            let loops = topo.face_loops(face).unwrap_or(&[]);
+            let internal = topo.face_internal_loops(face).unwrap_or(&[]);
+            for loop_ in loops.iter().chain(internal) {
                 wires += 1;
                 for use_ in &loop_.uses {
                     edges.insert(use_.edge);

@@ -90,6 +90,11 @@ pub struct Loop {
 pub struct FaceData {
     /// Boundary loops; empty for an unbounded face.
     pub loops: Vec<Loop>,
+    /// Interior loops carried by the face: open or closed paths that lie
+    /// in the face interior and do not bound material. Kept apart from
+    /// the boundary loops so area, tessellation, and closure checks see
+    /// only the boundary.
+    pub internal_loops: Vec<Loop>,
 }
 
 /// The four-way orientation flag a whole-shape use can carry, beside the
@@ -245,13 +250,33 @@ impl Topology {
     /// Adds a face with the given loops.
     pub fn add_face(&mut self, loops: Vec<Loop>) -> FaceId {
         let id = FaceId(self.faces.len() as u32);
-        self.faces.push(FaceData { loops });
+        self.faces.push(FaceData {
+            loops,
+            internal_loops: Vec::new(),
+        });
         id
     }
 
-    /// Loops of `face`.
+    /// Boundary loops of `face`.
     pub fn face_loops(&self, face: FaceId) -> Option<&[Loop]> {
         self.faces.get(face.0 as usize).map(|f| f.loops.as_slice())
+    }
+
+    /// Interior loops of `face`.
+    pub fn face_internal_loops(&self, face: FaceId) -> Option<&[Loop]> {
+        self.faces
+            .get(face.0 as usize)
+            .map(|f| f.internal_loops.as_slice())
+    }
+
+    /// Attaches one interior loop to an already-added face.
+    pub fn add_internal_loop(&mut self, face: FaceId, loop_: Loop) -> bool {
+        if let Some(data) = self.faces.get_mut(face.0 as usize) {
+            data.internal_loops.push(loop_);
+            true
+        } else {
+            false
+        }
     }
 
     /// Adds a shell over the given face uses.
@@ -297,7 +322,7 @@ impl Topology {
             .map(|s| s.voids.as_slice())
     }
 
-    /// Every (loop position, edge use) of one face, in loop order.
+    /// Every edge use of one face's boundary loops, in loop order.
     pub fn iter_face_edge_uses(&self, face: FaceId) -> impl Iterator<Item = EdgeUse> + '_ {
         self.faces
             .get(face.0 as usize)

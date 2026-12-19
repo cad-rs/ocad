@@ -9054,3 +9054,51 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
   bopcut_simple 379/379, bopfuse_simple 375/375, boptuc_simple 373/373;
   `ocad-modeling` lib 29/29, `builder_staged` 3/3 (77/77).
 - 仍失败的复杂案: C2, C6, D1, D4, F9, G1, F2, F7 等.
+
+---
+
+## 107. bcut_complex F2: 面内退化回退环保留为内部线框与 mkvolume/compare 修复 (2026-12-19)
+
+### 107.1 根因与参考
+
+- F2 脚本先由 `mkvolume` 重建 `part` 实体，再 `bcut result part tool`;
+  结果面积/体积/面数/壳数已对齐，仅 WIRE 少 1 (`13` vs 参考 `14`)。
+- 参考结果底平面 `y=0` 有 3 个 wire: 外圆边界、内圆边界，以及一条单边
+  内部 wire (线段 `x∈[2.5,3.5], y=0, z=0` — tool 圆柱与底平面相切的
+  截线). OCCT `BOPAlgo_BuilderFace` 的 `MakeInternalWires` 把未被面环
+  分类使用的边标记为 `TopAbs_INTERNAL` 加入该面; `BOPAlgo_ShellSplitter`
+  等闭合检查跳过内部边.
+- 我们的 split engine 在底平面得到该线段的正反两次零面积回退环
+  `[(piece, false), (piece, true)]` (面积 0), 之前被 `group_cycles` 的
+  冗余过滤直接丢弃, 因此丢失内部线框. 同时 `mkvolume` 重建圆柱时用
+  自造右手标架覆盖源圆柱已有 frame, 以及 `compare` 对整 arena 顶点/边
+  计数 (face_body 复制全 arena) 导致 F2 前段比较失败.
+
+### 107.2 修复
+
+- `ocad-topo`: `FaceData` 增加 `internal_loops` (与边界 `loops` 分开
+  存储, 供 `face_internal_loops`/`add_internal_loop` 访问); 面积、体积、
+  曲面细分、`checkshape` 等闭合/域检查只看边界环, 不被内部线框扰动.
+- `ocad-brep`/`ocad-build`: `Body`/`BodyBuilder` 暴露 `add_internal_loop`.
+- `ocad-modeling`:
+  - `collect_regions` 识别零面积正反回退环作为 face 内部边候选, 按
+    piece 中点 UV 落在哪个已保留 region 域内挂到该 region 的
+    `internal_cycles` (参考 `MakeInternalWires`).
+  - `build_general_fuse` 将内部边纳入 used pieces 焊接, 每个回退环
+    (去重同 piece) 生成一条内部 wire Loop; 经同域焊接与
+    `build_boolean_result` 重建时随代表面/翻转方向保留.
+  - `group_cycles` 继续过滤精确的两用正反回退环, 避免其进入区域分组.
+- `ocad-draw`:
+  - `extent_counts`/`nbshapes` 将 `internal_loops` 计入 WIRE 以及
+    EDGE/VERTEX 集合.
+  - `mkvolume` 同轴圆筒包络保留各源圆柱 frame (由 axis×x 取右手 y)
+    与 span.
+  - `compare` 的 `bodies_same` 改为比较 used 拓扑计数与 face 几何,
+    不再把 `face_body` 复制的全 arena 顶点/边计入比较.
+
+### 107.3 结果
+
+- `bcut_complex/F2`: 通过 (V14/E25/W14/F11/S1/Solid1; 面积 5382.41,
+  体积 2643.38; `checkshape` valid; compare 成功).
+- `ocad-modeling` lib 29/29 通过.
+- 仍失败复杂案: `boptuc_complex` C2, C6, D1, D4, F9, G1; `bcut_complex` F7.

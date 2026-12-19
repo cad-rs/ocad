@@ -86,17 +86,20 @@ pub fn nbshapes(session: &mut Session, args: &[String]) -> Result<String, String
     if let Ok(faces_of_solid) = body.solid_faces(ocad_topo::SolidId(0)) {
         faces = faces_of_solid.len();
         for face_use in faces_of_solid {
-            if let Some(loops) = body.topo().face_loops(face_use.face) {
-                wires += loops.len();
-                for loop_ in loops {
-                    for use_ in &loop_.uses {
-                        edges.insert(use_.edge);
-                        if let Some(v) = body.topo().edge_start(use_.edge) {
-                            vertices.insert(v);
-                        }
-                        if let Some(v) = body.topo().edge_end(use_.edge) {
-                            vertices.insert(v);
-                        }
+            let loops = body.topo().face_loops(face_use.face).unwrap_or(&[]);
+            let internal = body
+                .topo()
+                .face_internal_loops(face_use.face)
+                .unwrap_or(&[]);
+            wires += loops.len() + internal.len();
+            for loop_ in loops.iter().chain(internal) {
+                for use_ in &loop_.uses {
+                    edges.insert(use_.edge);
+                    if let Some(v) = body.topo().edge_start(use_.edge) {
+                        vertices.insert(v);
+                    }
+                    if let Some(v) = body.topo().edge_end(use_.edge) {
+                        vertices.insert(v);
                     }
                 }
             }
