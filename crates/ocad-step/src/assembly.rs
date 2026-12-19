@@ -897,6 +897,48 @@ impl MappedFile {
                 }
             }
             (
+                CsgPrimitivePlacement::Axis2(position),
+                CsgPrimitiveShape::RectangularPyramid {
+                    x_mm,
+                    y_mm,
+                    height_mm,
+                },
+            ) => {
+                let Some(frame) = self.model.frame(*position) else {
+                    return;
+                };
+                if !(x_mm.is_finite()
+                    && y_mm.is_finite()
+                    && height_mm.is_finite()
+                    && *x_mm > 0.0
+                    && *y_mm > 0.0
+                    && *height_mm > 0.0)
+                {
+                    return;
+                }
+                for (px, py, pz) in [
+                    (0.0, 0.0, 0.0),
+                    (*x_mm, 0.0, 0.0),
+                    (*x_mm, *y_mm, 0.0),
+                    (0.0, *y_mm, 0.0),
+                    (0.5 * *x_mm, 0.5 * *y_mm, *height_mm),
+                ] {
+                    include(
+                        bounds,
+                        frame.origin + frame.x * px + frame.y * py + frame.z * pz,
+                    );
+                }
+            }
+            (
+                CsgPrimitivePlacement::World,
+                CsgPrimitiveShape::Tetrahedron { points_mm }
+                | CsgPrimitiveShape::ConvexHexahedron { points_mm },
+            ) => {
+                for point in points_mm {
+                    include(bounds, *point);
+                }
+            }
+            (
                 CsgPrimitivePlacement::Surface(_),
                 CsgPrimitiveShape::HalfSpace {
                     enclosure: Some(enclosure),

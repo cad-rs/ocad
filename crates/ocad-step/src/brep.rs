@@ -3612,6 +3612,85 @@ fn csg_primitive_body(
             Ok(Some(transformed_body(&base, &transform)))
         }
         (
+            CsgPrimitivePlacement::Axis2(position),
+            CsgPrimitiveShape::RectangularPyramid {
+                x_mm,
+                y_mm,
+                height_mm,
+            },
+        ) => {
+            let frame = file
+                .model
+                .frame(*position)
+                .ok_or(BrepError::Missing("csg primitive frame"))?;
+            if !(x_mm.is_finite()
+                && y_mm.is_finite()
+                && height_mm.is_finite()
+                && *x_mm > 0.0
+                && *y_mm > 0.0
+                && *height_mm > 0.0)
+            {
+                return Err(BrepError::Rejected {
+                    entity: "csg rectangular pyramid",
+                    reason: "pyramid needs positive extents".into(),
+                });
+            }
+            let local = [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(*x_mm, 0.0, 0.0),
+                Point3::new(*x_mm, *y_mm, 0.0),
+                Point3::new(0.0, *y_mm, 0.0),
+                Point3::new(0.5 * *x_mm, 0.5 * *y_mm, *height_mm),
+            ];
+            let faces = [
+                vec![0, 1, 2, 3],
+                vec![0, 1, 4],
+                vec![1, 2, 4],
+                vec![2, 3, 4],
+                vec![3, 0, 4],
+            ];
+            let base = polyhedral_solid(&local, &faces, t, "csg rectangular pyramid")?;
+            let transform = crate::assembly::Rigid3::from_frame(frame).to_math();
+            Ok(Some(transformed_body(&base, &transform)))
+        }
+        (CsgPrimitivePlacement::World, CsgPrimitiveShape::Tetrahedron { points_mm }) => {
+            if points_mm.len() != 4 {
+                return Err(BrepError::Rejected {
+                    entity: "csg tetrahedron",
+                    reason: "tetrahedron needs four points".into(),
+                });
+            }
+            let faces = [vec![0, 1, 2], vec![0, 1, 3], vec![0, 2, 3], vec![1, 2, 3]];
+            Ok(Some(polyhedral_solid(
+                points_mm,
+                &faces,
+                t,
+                "csg tetrahedron",
+            )?))
+        }
+        (CsgPrimitivePlacement::World, CsgPrimitiveShape::ConvexHexahedron { points_mm }) => {
+            if points_mm.len() != 8 {
+                return Err(BrepError::Rejected {
+                    entity: "csg convex hexahedron",
+                    reason: "convex hexahedron needs eight points".into(),
+                });
+            }
+            let faces = [
+                vec![0, 1, 2, 3],
+                vec![4, 5, 6, 7],
+                vec![0, 3, 7, 4],
+                vec![3, 2, 6, 7],
+                vec![2, 1, 5, 6],
+                vec![0, 4, 5, 1],
+            ];
+            Ok(Some(polyhedral_solid(
+                points_mm,
+                &faces,
+                t,
+                "csg convex hexahedron",
+            )?))
+        }
+        (
             CsgPrimitivePlacement::Surface(surface),
             CsgPrimitiveShape::HalfSpace {
                 agreement_flag,
@@ -3661,6 +3740,177 @@ fn csg_primitive_body(
             reason: "placement does not match primitive kind".into(),
         }),
     }
+}
+
+/// Builds one closed planar-faced convex polyhedron from world points and
+/// face cycles. Each face is oriented outward relative to the point centroid;
+/// shared edges keep one canonical lower-index-to-higher-index direction.
+fn polyhedral_solid(
+    points: &[Point3<f64>],
+    faces: &[Vec<usize>],
+    t: &Tolerances,
+    entity: &'static str,
+) -> Result<Body, BrepError> {
+    if points.len() < 4 || faces.len() < 4 {
+        return Err(BrepError::Rejected {
+            entity,
+            reason: "polyhedron needs at least four points and faces".into(),
+        });
+    }
+    if points
+        .iter()
+        .any(|point| !point.iter().all(|value| value.is_finite()))
+    {
+        return Err(BrepError::Rejected {
+            entity,
+            reason: "polyhedron point is not finite".into(),
+        });
+    }
+    let centroid = points
+        .iter()
+        .fold(Vector3::zeros(), |sum, point| sum + point.coords)
+        / points.len() as f64;
+    let mut builder = BodyBuilder::new();
+    for point in points {
+        let _ = builder.add_vertex(*point);
+    }
+    let precision = t.linear.max(1e-9);
+    let mut edge_map: BTreeMap<(usize, usize), EdgeId> = BTreeMap::new();
+    let mut face_ids = Vec::with_capacity(faces.len());
+    for face in faces {
+        if face.len() < 3 {
+            return Err(BrepError::Rejected {
+                entity,
+                reason: "polyhedron face has fewer than three corners".into(),
+            });
+        }
+        let mut loop_points = Vec::with_capacity(face.len());
+        for &index in face {
+            let Some(point) = points.get(index) else {
+                return Err(BrepError::Rejected {
+                    entity,
+                    reason: "polyhedron face index out of range".into(),
+                });
+            };
+            loop_points.push((index, *point));
+        }
+        let origin = loop_points[0].1;
+        let mut normal = Vector3::zeros();
+        for index in 0..loop_points.len() {
+            let a = loop_points[index].1 - origin;
+            let b = loop_points[(index + 1) % loop_points.len()].1 - origin;
+            normal += a.cross(&b);
+        }
+        let norm = normal.norm();
+        if !norm.is_finite() || norm <= 1e-14 {
+            return Err(BrepError::Rejected {
+                entity,
+                reason: "polyhedron face is degenerate".into(),
+            });
+        }
+        let mut normal = normal / norm;
+        let face_center = loop_points
+            .iter()
+            .fold(Vector3::zeros(), |sum, (_, point)| sum + point.coords)
+            / loop_points.len() as f64;
+        if normal.dot(&(face_center - centroid)) < 0.0 {
+            loop_points.reverse();
+            normal = -normal;
+        }
+        let origin = loop_points[0].1;
+        let along = loop_points[1].1 - origin;
+        let along_norm = along.norm();
+        if !along_norm.is_finite() || along_norm <= 1e-14 {
+            return Err(BrepError::Rejected {
+                entity,
+                reason: "polyhedron face edge is degenerate".into(),
+            });
+        }
+        let u_dir = along / along_norm;
+        let v_dir = normal.cross(&u_dir);
+        let v_norm = v_dir.norm();
+        if !v_norm.is_finite() || v_norm <= 1e-14 {
+            return Err(BrepError::Rejected {
+                entity,
+                reason: "polyhedron face frame is degenerate".into(),
+            });
+        }
+        let plane =
+            Plane::try_new(origin, u_dir, v_dir / v_norm).map_err(|_| BrepError::Rejected {
+                entity,
+                reason: "polyhedron face plane did not validate".into(),
+            })?;
+        let mut uses = Vec::with_capacity(loop_points.len());
+        for index in 0..loop_points.len() {
+            let from = loop_points[index].0;
+            let to = loop_points[(index + 1) % loop_points.len()].0;
+            if from == to {
+                return Err(BrepError::Rejected {
+                    entity,
+                    reason: "polyhedron face repeats a corner".into(),
+                });
+            }
+            let key = (from.min(to), from.max(to));
+            let edge = if let Some(&edge) = edge_map.get(&key) {
+                edge
+            } else {
+                let pa = points[key.0];
+                let pb = points[key.1];
+                let delta = pb - pa;
+                let span = delta.norm();
+                if !span.is_finite() || span <= 1e-14 {
+                    return Err(BrepError::Rejected {
+                        entity,
+                        reason: "polyhedron edge is degenerate".into(),
+                    });
+                }
+                let line = Line3::try_new(pa, delta / span).map_err(|_| BrepError::Rejected {
+                    entity,
+                    reason: "polyhedron edge line did not validate".into(),
+                })?;
+                let edge = builder
+                    .add_edge_unchecked(
+                        Curve3::Line(line),
+                        (0.0, span),
+                        VertexId(key.0 as u32),
+                        VertexId(key.1 as u32),
+                        precision,
+                    )
+                    .map_err(|error| BrepError::Rejected {
+                        entity,
+                        reason: error.to_string(),
+                    })?;
+                edge_map.insert(key, edge);
+                edge
+            };
+            uses.push(EdgeUse {
+                edge,
+                sense: Sense::from_bool(from < to),
+            });
+        }
+        let face = builder.add_face_unchecked(Surface::Plane(plane), true, vec![Loop { uses }], t);
+        face_ids.push(face);
+    }
+    let face_uses: Vec<FaceUse> = face_ids
+        .into_iter()
+        .map(|face| FaceUse {
+            face,
+            sense: Sense::Forward,
+        })
+        .collect();
+    let shell = builder
+        .add_shell(face_uses, t)
+        .map_err(|error| BrepError::Rejected {
+            entity,
+            reason: error.to_string(),
+        })?;
+    builder
+        .add_solid(shell)
+        .map_err(|error| BrepError::Rejected {
+            entity,
+            reason: error.to_string(),
+        })?;
+    Ok(builder.build())
 }
 
 struct CsgAxis1Frame {
@@ -6928,5 +7178,79 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             "{min:?}"
         );
         assert!((max - Point3::new(12.0, 4.0, 5.0)).norm() < 1e-9, "{max:?}");
+    }
+
+    #[test]
+    fn polyhedral_csg_primitives_evaluate_with_expected_volumes() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#10=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#11=DIRECTION('',(0.,0.,1.));\n\
+#12=DIRECTION('',(1.,0.,0.));\n\
+#13=AXIS2_PLACEMENT_3D('',#10,#11,#12);\n\
+#14=RECTANGULAR_PYRAMID('pyr',#13,2.,3.,6.);\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#22=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#23=CARTESIAN_POINT('',(0.,0.,1.));\n\
+#24=TETRAHEDRON('tet',(#20,#21,#22,#23));\n\
+#30=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#31=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#32=CARTESIAN_POINT('',(2.,3.,0.));\n\
+#33=CARTESIAN_POINT('',(0.,3.,0.));\n\
+#34=CARTESIAN_POINT('',(0.,0.,4.));\n\
+#35=CARTESIAN_POINT('',(2.,0.,4.));\n\
+#36=CARTESIAN_POINT('',(2.,3.,4.));\n\
+#37=CARTESIAN_POINT('',(0.,3.,4.));\n\
+#38=CONVEX_HEXAHEDRON('hex',(#30,#31,#32,#33,#34,#35,#36,#37));\n\
+#50=PRODUCT('p','P','',());\n\
+#51=PRODUCT_DEFINITION_FORMATION('','',#50);\n\
+#52=PRODUCT_DEFINITION('','',#51,$);\n\
+#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
+#54=SHAPE_REPRESENTATION('SR',(#14,#24,#38),$);\n\
+#55=SHAPE_DEFINITION_REPRESENTATION(#53,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let t = Tolerances::spike();
+        let volume =
+            |body: &Body| ocad_topoalgo::solid_volume(body, ocad_topo::SolidId(0), &t).unwrap();
+
+        let pyramid = csg_body(&file, 14, &t).unwrap().expect("pyramid body");
+        assert_eq!(pyramid.topo().len_vertices(), 5);
+        assert_eq!(pyramid.topo().len_edges(), 8);
+        assert_eq!(pyramid.topo().len_faces(), 5);
+        assert_eq!(pyramid.topo().len_solids(), 1);
+        assert!(
+            (volume(&pyramid) - 12.0).abs() < 1e-9,
+            "{}",
+            volume(&pyramid)
+        );
+        let (min, max) = body_bounds(&pyramid);
+        assert!((min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(2.0, 3.0, 6.0)).norm() < 1e-9, "{max:?}");
+
+        let tetra = csg_body(&file, 24, &t).unwrap().expect("tetrahedron body");
+        assert_eq!(tetra.topo().len_vertices(), 4);
+        assert_eq!(tetra.topo().len_edges(), 6);
+        assert_eq!(tetra.topo().len_faces(), 4);
+        assert!(
+            (volume(&tetra) - 1.0 / 6.0).abs() < 1e-9,
+            "{}",
+            volume(&tetra)
+        );
+
+        let hexa = csg_body(&file, 38, &t).unwrap().expect("hexahedron body");
+        assert_eq!(hexa.topo().len_vertices(), 8);
+        assert_eq!(hexa.topo().len_edges(), 12);
+        assert_eq!(hexa.topo().len_faces(), 6);
+        assert!((volume(&hexa) - 24.0).abs() < 1e-9, "{}", volume(&hexa));
+
+        let bodies = file.definition_bodies(52, &t).unwrap();
+        assert_eq!(bodies.len(), 3);
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!((min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(2.0, 3.0, 6.0)).norm() < 1e-9, "{max:?}");
     }
 }

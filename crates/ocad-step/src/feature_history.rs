@@ -1106,11 +1106,12 @@ fn classify_operation(file: &MappedFile, item: u64) -> Option<(FeatureOperationK
             CsgPrimitivePlacement::Axis1(id)
             | CsgPrimitivePlacement::Axis2(id)
             | CsgPrimitivePlacement::Point(id)
-            | CsgPrimitivePlacement::Surface(id) => id,
+            | CsgPrimitivePlacement::Surface(id) => Some(id),
+            CsgPrimitivePlacement::World => None,
         };
         return Some((
             FeatureOperationKind::CsgPrimitive(primitive.kind()),
-            vec![placement],
+            placement.into_iter().collect(),
         ));
     }
     if let Some(result) = file.boolean_results.iter().find(|result| result.id == item) {

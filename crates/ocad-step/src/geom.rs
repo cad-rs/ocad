@@ -924,6 +924,12 @@ pub enum CsgPrimitiveKind {
     Torus,
     /// `HALF_SPACE_SOLID` or `BOXED_HALF_SPACE`.
     HalfSpace,
+    /// `RECTANGULAR_PYRAMID`.
+    RectangularPyramid,
+    /// `TETRAHEDRON`.
+    Tetrahedron,
+    /// `CONVEX_HEXAHEDRON`.
+    ConvexHexahedron,
 }
 
 /// Referenced placement, centre or base entity of a CSG primitive.
@@ -937,6 +943,8 @@ pub enum CsgPrimitivePlacement {
     Point(u64),
     /// Referenced base `SURFACE` (half-space solid).
     Surface(u64),
+    /// No placement reference: faceted primitives carry world coordinates.
+    World,
 }
 
 /// Enclosure box of a boxed half-space solid.
@@ -1013,6 +1021,25 @@ pub enum CsgPrimitiveShape {
         /// Enclosure box of a boxed half-space solid.
         enclosure: Option<CsgBoxDomain>,
     },
+    /// `RECTANGULAR_PYRAMID`.
+    RectangularPyramid {
+        /// Base extent along local x, in millimetres.
+        x_mm: f64,
+        /// Base extent along local y, in millimetres.
+        y_mm: f64,
+        /// Apex height above the base plane, in millimetres.
+        height_mm: f64,
+    },
+    /// `TETRAHEDRON`.
+    Tetrahedron {
+        /// Four world-space corner points, in millimetres.
+        points_mm: Vec<Point3<f64>>,
+    },
+    /// `CONVEX_HEXAHEDRON`.
+    ConvexHexahedron {
+        /// Eight world-space corner points, in millimetres.
+        points_mm: Vec<Point3<f64>>,
+    },
 }
 
 /// Structure record for every CSG primitive and half-space entity.
@@ -1041,6 +1068,9 @@ impl CsgPrimitiveRecord {
             CsgPrimitiveShape::RightAngularWedge { .. } => CsgPrimitiveKind::RightAngularWedge,
             CsgPrimitiveShape::Torus { .. } => CsgPrimitiveKind::Torus,
             CsgPrimitiveShape::HalfSpace { .. } => CsgPrimitiveKind::HalfSpace,
+            CsgPrimitiveShape::RectangularPyramid { .. } => CsgPrimitiveKind::RectangularPyramid,
+            CsgPrimitiveShape::Tetrahedron { .. } => CsgPrimitiveKind::Tetrahedron,
+            CsgPrimitiveShape::ConvexHexahedron { .. } => CsgPrimitiveKind::ConvexHexahedron,
         }
     }
 }
@@ -1645,6 +1675,12 @@ impl GeometryMapper {
             self.record_csg_block(id, &params)
         } else if has("right_angular_wedge") && simple {
             self.record_csg_wedge(id, &params)
+        } else if has("rectangular_pyramid") && simple {
+            self.record_csg_rectangular_pyramid(id, &params)
+        } else if has("tetrahedron") && simple {
+            self.record_csg_faceted_primitive(id, &params, 4, CsgPrimitiveKind::Tetrahedron)
+        } else if has("convex_hexahedron") && simple {
+            self.record_csg_faceted_primitive(id, &params, 8, CsgPrimitiveKind::ConvexHexahedron)
         } else if has("torus") && simple {
             self.record_csg_torus(id, &params)
         } else if has("boxed_half_space") && simple {
@@ -2213,6 +2249,56 @@ impl GeometryMapper {
                 ltx_mm,
             },
         )
+    }
+
+    fn record_csg_rectangular_pyramid(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let scale = self.units.length_to_mm;
+        let x_mm = arg_num(params, 2)? * scale;
+        let y_mm = arg_num(params, 3)? * scale;
+        let height_mm = arg_num(params, 4)? * scale;
+        if !x_mm.is_finite() || !y_mm.is_finite() || !height_mm.is_finite() {
+            return Err(Skip::Bad("csg primitive values are not finite"));
+        }
+        self.push_csg_primitive(
+            id,
+            text_at(params, 0),
+            CsgPrimitivePlacement::Axis2(position),
+            CsgPrimitiveShape::RectangularPyramid {
+                x_mm,
+                y_mm,
+                height_mm,
+            },
+        )
+    }
+
+    fn record_csg_faceted_primitive(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        expected: usize,
+        kind: CsgPrimitiveKind,
+    ) -> Result<(), Skip> {
+        let items = list(params.get(1))?;
+        if items.len() != expected {
+            return Err(Skip::Bad("faceted primitive point count"));
+        }
+        let mut points_mm = Vec::with_capacity(expected);
+        for item in items {
+            let point_id = ref_id(Some(item))?;
+            match self.point_of(point_id)? {
+                MappedPoint::P3(point) => points_mm.push(point),
+                MappedPoint::P2(_) => {
+                    return Err(Skip::Bad("faceted primitive point is not 3D"));
+                }
+            }
+        }
+        let shape = match kind {
+            CsgPrimitiveKind::Tetrahedron => CsgPrimitiveShape::Tetrahedron { points_mm },
+            CsgPrimitiveKind::ConvexHexahedron => CsgPrimitiveShape::ConvexHexahedron { points_mm },
+            _ => return Err(Skip::Bad("faceted primitive kind mismatch")),
+        };
+        self.push_csg_primitive(id, text_at(params, 0), CsgPrimitivePlacement::World, shape)
     }
 
     fn record_csg_torus(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
@@ -7579,6 +7665,71 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert!((p0.x - 15.0).abs() < 1e-9 && p0.y.abs() < 1e-9, "{p0:?}");
         let p1 = curve.point(std::f64::consts::FRAC_PI_2);
         assert!(p1.x.abs() < 1e-9 && (p1.y - 15.0).abs() < 1e-9, "{p1:?}");
+    }
+
+    #[test]
+    fn polyhedral_csg_primitives_map_points_and_dimensions() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#10=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#11=DIRECTION('',(0.,0.,1.));\n\
+#12=DIRECTION('',(1.,0.,0.));\n\
+#13=AXIS2_PLACEMENT_3D('',#10,#11,#12);\n\
+#14=RECTANGULAR_PYRAMID('pyr',#13,2.,3.,6.);\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#22=CARTESIAN_POINT('',(0.,3.,0.));\n\
+#23=CARTESIAN_POINT('',(0.,0.,4.));\n\
+#24=TETRAHEDRON('tet',(#20,#21,#22,#23));\n\
+#30=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#31=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#32=CARTESIAN_POINT('',(2.,3.,0.));\n\
+#33=CARTESIAN_POINT('',(0.,3.,0.));\n\
+#34=CARTESIAN_POINT('',(0.,0.,4.));\n\
+#35=CARTESIAN_POINT('',(2.,0.,4.));\n\
+#36=CARTESIAN_POINT('',(2.,3.,4.));\n\
+#37=CARTESIAN_POINT('',(0.,3.,4.));\n\
+#38=CONVEX_HEXAHEDRON('hex',(#30,#31,#32,#33,#34,#35,#36,#37));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(file.csg_primitives.len(), 3);
+        let pyramid = &file.csg_primitives[0];
+        assert_eq!(pyramid.id, 14);
+        assert_eq!(pyramid.kind(), CsgPrimitiveKind::RectangularPyramid);
+        assert_eq!(pyramid.placement, CsgPrimitivePlacement::Axis2(13));
+        assert_eq!(
+            pyramid.shape,
+            CsgPrimitiveShape::RectangularPyramid {
+                x_mm: 2.0,
+                y_mm: 3.0,
+                height_mm: 6.0,
+            }
+        );
+        let tetra = &file.csg_primitives[1];
+        assert_eq!(tetra.kind(), CsgPrimitiveKind::Tetrahedron);
+        assert_eq!(tetra.placement, CsgPrimitivePlacement::World);
+        assert_eq!(
+            tetra.shape,
+            CsgPrimitiveShape::Tetrahedron {
+                points_mm: vec![
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(2.0, 0.0, 0.0),
+                    Point3::new(0.0, 3.0, 0.0),
+                    Point3::new(0.0, 0.0, 4.0),
+                ],
+            }
+        );
+        let hexa = &file.csg_primitives[2];
+        assert_eq!(hexa.kind(), CsgPrimitiveKind::ConvexHexahedron);
+        assert_eq!(hexa.placement, CsgPrimitivePlacement::World);
+        let CsgPrimitiveShape::ConvexHexahedron { points_mm } = &hexa.shape else {
+            panic!("expected convex hexahedron");
+        };
+        assert_eq!(points_mm.len(), 8);
+        assert_eq!(points_mm[6], Point3::new(2.0, 3.0, 4.0));
     }
 
     #[test]

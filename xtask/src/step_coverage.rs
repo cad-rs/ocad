@@ -76,6 +76,9 @@ const READ: &[&str] = &[
     "sphere",
     "block",
     "right_angular_wedge",
+    "rectangular_pyramid",
+    "tetrahedron",
+    "convex_hexahedron",
     "torus",
     "half_space_solid",
     "boxed_half_space",
@@ -868,6 +871,9 @@ fn family_of(keyword: &str) -> &'static str {
         "sphere",
         "block",
         "right_angular_wedge",
+        "rectangular_pyramid",
+        "tetrahedron",
+        "convex_hexahedron",
         "torus",
         "half_space_solid",
         "boxed_half_space",
@@ -1550,6 +1556,9 @@ mod tests {
         assert_eq!(classify("point_replica"), (Status::Read, "geometry"));
         assert_eq!(classify("offset_curve_2d"), (Status::Read, "geometry"));
         assert_eq!(classify("surface_patch"), (Status::Read, "geometry"));
+        assert_eq!(classify("rectangular_pyramid"), (Status::Read, "geometry"));
+        assert_eq!(classify("tetrahedron"), (Status::Read, "geometry"));
+        assert_eq!(classify("convex_hexahedron"), (Status::Read, "geometry"));
         assert_eq!(
             classify("rectangular_composite_surface"),
             (Status::Read, "geometry")

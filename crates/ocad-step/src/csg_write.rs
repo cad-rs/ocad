@@ -83,9 +83,10 @@ fn validate_model(file: &MappedFile) -> Result<(), WriteError> {
             CsgPrimitivePlacement::Axis1(id)
             | CsgPrimitivePlacement::Axis2(id)
             | CsgPrimitivePlacement::Point(id)
-            | CsgPrimitivePlacement::Surface(id) => id,
+            | CsgPrimitivePlacement::Surface(id) => Some(id),
+            CsgPrimitivePlacement::World => None,
         };
-        if primitive.id == 0 || placement == 0 {
+        if primitive.id == 0 || placement == Some(0) {
             return Err(WriteError::Invalid("CSG entity id must be nonzero"));
         }
         if !ids.insert(primitive.id) {
@@ -121,6 +122,7 @@ fn model_max_id(file: &MappedFile) -> u64 {
             | CsgPrimitivePlacement::Axis2(id)
             | CsgPrimitivePlacement::Point(id)
             | CsgPrimitivePlacement::Surface(id) => max.max(id),
+            CsgPrimitivePlacement::World => max,
         };
         if let CsgPrimitiveShape::HalfSpace {
             enclosure: Some(enclosure),
@@ -215,6 +217,31 @@ impl CsgWriter<'_> {
                     format!("RIGHT_ANGULAR_WEDGE({name},{position},{x},{y},{z},{ltx})")
                 }
                 (
+                    CsgPrimitivePlacement::Axis2(position),
+                    CsgPrimitiveShape::RectangularPyramid {
+                        x_mm,
+                        y_mm,
+                        height_mm,
+                    },
+                ) => {
+                    let position = self.axis2_ref(*position)?;
+                    let x = real(*x_mm / scale)?;
+                    let y = real(*y_mm / scale)?;
+                    let height = real(*height_mm / scale)?;
+                    format!("RECTANGULAR_PYRAMID({name},{position},{x},{y},{height})")
+                }
+                (CsgPrimitivePlacement::World, CsgPrimitiveShape::Tetrahedron { points_mm }) => {
+                    let points = self.faceted_points(points_mm)?;
+                    format!("TETRAHEDRON({name},{points})")
+                }
+                (
+                    CsgPrimitivePlacement::World,
+                    CsgPrimitiveShape::ConvexHexahedron { points_mm },
+                ) => {
+                    let points = self.faceted_points(points_mm)?;
+                    format!("CONVEX_HEXAHEDRON({name},{points})")
+                }
+                (
                     CsgPrimitivePlacement::Surface(surface),
                     CsgPrimitiveShape::HalfSpace {
                         agreement_flag,
@@ -306,6 +333,22 @@ impl CsgWriter<'_> {
         let z = real(coords.z / scale)?;
         self.add_record(point, format!("CARTESIAN_POINT('',({x},{y},{z}))"))?;
         Ok(format!("#{point}"))
+    }
+
+    fn faceted_points(
+        &mut self,
+        points_mm: &[nalgebra::Point3<f64>],
+    ) -> Result<String, WriteError> {
+        let scale = self.options.length_unit.mm_per_unit();
+        let mut refs = Vec::with_capacity(points_mm.len());
+        for point in points_mm {
+            let x = real(point.x / scale)?;
+            let y = real(point.y / scale)?;
+            let z = real(point.z / scale)?;
+            let id = self.alloc_extra(format!("CARTESIAN_POINT('',({x},{y},{z}))"));
+            refs.push(format!("#{id}"));
+        }
+        Ok(format!("({})", refs.join(",")))
     }
 
     fn surface_ref(&mut self, surface: u64) -> Result<String, WriteError> {
@@ -521,10 +564,34 @@ mod tests {
 #34=HALF_SPACE_SOLID('hs',#32,.T.);\n\
 #35=BOX_DOMAIN(#14,2.,3.,4.);\n\
 #36=BOXED_HALF_SPACE('boxed',#32,.F.,#35);\n\
+#60=RECTANGULAR_PYRAMID('pyr',#24,2.,3.,6.);\n\
+#61=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#62=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#63=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#64=CARTESIAN_POINT('',(0.,0.,1.));\n\
+#65=TETRAHEDRON('tet',(#61,#62,#63,#64));\n\
+#70=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#71=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#72=CARTESIAN_POINT('',(2.,3.,0.));\n\
+#73=CARTESIAN_POINT('',(0.,3.,0.));\n\
+#74=CARTESIAN_POINT('',(0.,0.,4.));\n\
+#75=CARTESIAN_POINT('',(2.,0.,4.));\n\
+#76=CARTESIAN_POINT('',(2.,3.,4.));\n\
+#77=CARTESIAN_POINT('',(0.,3.,4.));\n\
+#78=CONVEX_HEXAHEDRON('hex',(#70,#71,#72,#73,#74,#75,#76,#77));\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
 
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() <= 1e-7 * a.abs().max(1.0), "{a} vs {b}");
+    }
+
+    fn points_close(a: &[nalgebra::Point3<f64>], b: &[nalgebra::Point3<f64>]) {
+        assert_eq!(a.len(), b.len());
+        for (pa, pb) in a.iter().zip(b) {
+            close(pa.x, pb.x);
+            close(pa.y, pb.y);
+            close(pa.z, pb.z);
+        }
     }
 
     fn assert_primitives_close(original: &MappedFile, converted: &MappedFile) {
@@ -624,6 +691,30 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     close(*amin, *bmin);
                 }
                 (
+                    CsgPrimitiveShape::RectangularPyramid {
+                        x_mm: ax,
+                        y_mm: ay,
+                        height_mm: ah,
+                    },
+                    CsgPrimitiveShape::RectangularPyramid {
+                        x_mm: bx,
+                        y_mm: by,
+                        height_mm: bh,
+                    },
+                ) => {
+                    close(*ax, *bx);
+                    close(*ay, *by);
+                    close(*ah, *bh);
+                }
+                (
+                    CsgPrimitiveShape::Tetrahedron { points_mm: ap },
+                    CsgPrimitiveShape::Tetrahedron { points_mm: bp },
+                )
+                | (
+                    CsgPrimitiveShape::ConvexHexahedron { points_mm: ap },
+                    CsgPrimitiveShape::ConvexHexahedron { points_mm: bp },
+                ) => points_close(ap, bp),
+                (
                     CsgPrimitiveShape::HalfSpace {
                         agreement_flag: aflag,
                         enclosure: ae,
@@ -686,6 +777,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     assert!((pa.origin() - pb.origin()).norm() <= 1e-6);
                     assert!((pa.normal() - pb.normal()).norm() <= 1e-9);
                 }
+                (CsgPrimitivePlacement::World, CsgPrimitivePlacement::World) => {}
                 (x, y) => panic!("placement mismatch: {x:?} vs {y:?}"),
             }
         }
@@ -705,6 +797,9 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(written.contains("TORUS('ring',"));
         assert!(written.contains("HALF_SPACE_SOLID('hs',"));
         assert!(written.contains("BOXED_HALF_SPACE('boxed',"));
+        assert!(written.contains("RECTANGULAR_PYRAMID('pyr',"));
+        assert!(written.contains("TETRAHEDRON('tet',"));
+        assert!(written.contains("CONVEX_HEXAHEDRON('hex',"));
         assert_eq!(written.matches("PLANE('',").count(), 1);
         assert_eq!(written.matches("BOX_DOMAIN(").count(), 1);
         let back = parse_text(&written);
