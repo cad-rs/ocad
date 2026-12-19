@@ -147,6 +147,14 @@ impl HlrView {
         }
     }
 
+    /// View depth of `p`: smaller values are nearer the eye.
+    pub fn depth(&self, p: Point3<f64>) -> f64 {
+        match self.eye {
+            Some(eye) => (p - eye).dot(&self.forward),
+            None => p.coords.dot(&self.forward),
+        }
+    }
+
     /// Whether this is a parallel view.
     pub fn is_parallel(&self) -> bool {
         self.eye.is_none()
@@ -531,7 +539,7 @@ pub(crate) fn hidden_lines_with_oracle(
             });
         }
     }
-    cover_curves(&mut out, params);
+    cover_curves(&mut out, view, params);
     Ok(out)
 }
 
@@ -539,25 +547,55 @@ struct CoverSegment {
     curve: usize,
     a: [f64; 2],
     b: [f64; 2],
+    da: f64,
+    db: f64,
 }
 
-/// Removes hidden/uncertain curves lying on a visible curve and duplicate
-/// visible curves lying on an earlier visible one (reference coverage pass).
-fn cover_curves(curves: &mut Vec<HlrCurve>, params: &HlrParams) {
+fn kind_rank(kind: HlrLineKind) -> u8 {
+    match kind {
+        HlrLineKind::Outline => 0,
+        HlrLineKind::Smooth | HlrLineKind::Sharp => 1,
+    }
+}
+
+/// Removes curves hidden or covered by their visibility/depth/kind peers
+/// (reference coverage pass):
+/// - visible lines cover hidden/uncertain lines unless the covered line is a
+///   hidden silhouette (kept under visible lines, as the reference post-pass
+///   does);
+/// - coincident lines of the same visibility keep the nearer one; equal depth
+///   prefers outlines over edges, then the earlier curve.
+fn cover_curves(curves: &mut Vec<HlrCurve>, view: &HlrView, params: &HlrParams) {
     if curves.len() < 2 {
         return;
     }
     let coverage = 2.0 * params.tolerance.max(1.0e-12) + params.tolerances.linear;
+    let depth_epsilon = params.tolerances.linear.max(1.0e-12);
+    let depths: Vec<Vec<f64>> = curves
+        .iter()
+        .map(|curve| {
+            curve
+                .points
+                .iter()
+                .map(|p| view.depth(Point3::new(p[0], p[1], p[2])))
+                .collect()
+        })
+        .collect();
     let mut segments = Vec::new();
     for (index, curve) in curves.iter().enumerate() {
-        if curve.visibility != HlrVisibility::Visible {
+        if curve.visibility == HlrVisibility::Uncertain {
             continue;
         }
-        for pair in curve.screen.windows(2) {
+        if depths[index].len() != curve.screen.len() {
+            continue;
+        }
+        for (k, pair) in curve.screen.windows(2).enumerate() {
             segments.push(CoverSegment {
                 curve: index,
                 a: pair[0],
                 b: pair[1],
+                da: depths[index][k],
+                db: depths[index][k + 1],
             });
         }
     }
@@ -605,7 +643,12 @@ fn cover_curves(curves: &mut Vec<HlrCurve>, params: &HlrParams) {
             }
         }
     }
-    let query = |p: [f64; 2], own: usize, own_visibility: HlrVisibility| -> bool {
+    let query = |p: [f64; 2],
+                 own: usize,
+                 own_visibility: HlrVisibility,
+                 own_kind: HlrLineKind,
+                 own_depth: f64|
+     -> bool {
         if p[0] < lo[0] - coverage
             || p[0] > hi[0] + coverage
             || p[1] < lo[1] - coverage
@@ -616,30 +659,49 @@ fn cover_curves(curves: &mut Vec<HlrCurve>, params: &HlrParams) {
         let (i, j) = cell_of(p);
         grid[j * nx + i].iter().any(|&index| {
             let seg = &segments[index as usize];
-            let hides = match own_visibility {
-                HlrVisibility::Visible => seg.curve < own,
-                HlrVisibility::Hidden | HlrVisibility::Uncertain => true,
+            if seg.curve == own {
+                return false;
+            }
+            let other = &curves[seg.curve];
+            let hides = match (own_visibility, other.visibility) {
+                (HlrVisibility::Hidden | HlrVisibility::Uncertain, HlrVisibility::Visible) => {
+                    own_kind != HlrLineKind::Outline
+                }
+                (HlrVisibility::Visible, HlrVisibility::Visible)
+                | (HlrVisibility::Hidden, HlrVisibility::Hidden) => {
+                    let (_distance, fraction) = point_segment(p, seg.a, seg.b);
+                    let other_depth = seg.da + (seg.db - seg.da) * fraction;
+                    if (other_depth - own_depth).abs() > depth_epsilon {
+                        other_depth < own_depth
+                    } else {
+                        (kind_rank(other.kind), seg.curve) < (kind_rank(own_kind), own)
+                    }
+                }
+                _ => false,
             };
             hides && point_segment_distance(p, seg.a, seg.b) <= coverage
         })
     };
     let mut covered = vec![false; curves.len()];
     for (index, curve) in curves.iter().enumerate() {
-        if curve.screen.len() < 2 {
+        if curve.screen.len() < 2 || depths[index].len() != curve.screen.len() {
             continue;
         }
         let mut all = true;
-        for pair in curve.screen.windows(2) {
+        for (segment_index, pair) in curve.screen.windows(2).enumerate() {
             let len = (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
             let step = (coverage * 0.5).max(1.0e-12);
             let count = ((len / step).ceil() as usize).clamp(1, 4096);
+            let d0 = depths[index][segment_index];
+            let d1 = depths[index][segment_index + 1];
             for k in 0..=count {
                 let f = k as f64 / count as f64;
                 let q = [
                     pair[0][0] + (pair[1][0] - pair[0][0]) * f,
                     pair[0][1] + (pair[1][1] - pair[0][1]) * f,
                 ];
-                if !query(q, index, curve.visibility) {
+                let depth = d0 + (d1 - d0) * f;
+                if !query(q, index, curve.visibility, curve.kind, depth) {
                     all = false;
                     break;
                 }
@@ -659,7 +721,7 @@ fn cover_curves(curves: &mut Vec<HlrCurve>, params: &HlrParams) {
     *curves = kept;
 }
 
-fn point_segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+fn point_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, f64) {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let len2 = dx * dx + dy * dy;
@@ -670,7 +732,11 @@ fn point_segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     };
     let qx = a[0] + dx * t;
     let qy = a[1] + dy * t;
-    (p[0] - qx).hypot(p[1] - qy)
+    ((p[0] - qx).hypot(p[1] - qy), t)
+}
+
+fn point_segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    point_segment(p, a, b).0
 }
 
 pub(crate) fn validate_params(params: &HlrParams) -> Result<(), HlrError> {
@@ -1051,6 +1117,19 @@ mod tests {
         out
     }
 
+    fn line_at(z: f64, kind: HlrLineKind) -> HlrStroke {
+        HlrStroke {
+            body: 0,
+            source: match kind {
+                HlrLineKind::Outline => HlrSource::Face(FaceId(0)),
+                HlrLineKind::Sharp | HlrLineKind::Smooth => HlrSource::Edge(EdgeId(0)),
+            },
+            kind,
+            points: vec![Point3::new(0.2, 0.5, z), Point3::new(0.8, 0.5, z)],
+            closed: false,
+        }
+    }
+
     #[test]
     fn view_rejects_degenerate_parameters() {
         assert!(HlrView::parallel(Vector3::zeros(), Vector3::y()).is_err());
@@ -1231,5 +1310,77 @@ mod tests {
             1,
             "visible runs across the closed start merge into one curve"
         );
+    }
+
+    #[test]
+    fn coverage_keeps_hidden_outline_under_visible_edge() {
+        let body = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        let params = HlrParams::new(1.0e-4);
+        let strokes = vec![
+            line_at(2.0, HlrLineKind::Sharp),
+            line_at(-1.0, HlrLineKind::Outline),
+        ];
+        let curves = hidden_lines(&[&body], &view, &strokes, &params).unwrap();
+        assert_eq!(
+            curves.len(),
+            2,
+            "hidden silhouette stays under a coincident visible edge: {curves:?}"
+        );
+        assert!(
+            curves
+                .iter()
+                .any(|c| c.kind == HlrLineKind::Outline && c.visibility == HlrVisibility::Hidden)
+        );
+    }
+
+    #[test]
+    fn coverage_keeps_the_nearer_visible_curve() {
+        let body = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        let params = HlrParams::new(1.0e-4);
+        let strokes = vec![
+            line_at(2.0, HlrLineKind::Sharp),
+            line_at(3.0, HlrLineKind::Sharp),
+        ];
+        let curves = hidden_lines(&[&body], &view, &strokes, &params).unwrap();
+        assert_eq!(curves.len(), 1, "nearer visible curve stays");
+        assert_eq!(curves[0].visibility, HlrVisibility::Visible);
+        assert!(
+            curves[0].points.iter().all(|p| (p[2] - 3.0).abs() < 1.0e-9),
+            "the nearer (z=3) curve must be kept"
+        );
+    }
+
+    #[test]
+    fn coverage_keeps_the_nearer_hidden_duplicate() {
+        let body = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        let params = HlrParams::new(1.0e-4);
+        let strokes = vec![
+            line_at(-2.0, HlrLineKind::Sharp),
+            line_at(-1.0, HlrLineKind::Sharp),
+        ];
+        let curves = hidden_lines(&[&body], &view, &strokes, &params).unwrap();
+        assert_eq!(curves.len(), 1, "nearer hidden duplicate stays");
+        assert_eq!(curves[0].visibility, HlrVisibility::Hidden);
+        assert!(
+            curves[0].points.iter().all(|p| (p[2] + 1.0).abs() < 1.0e-9),
+            "the nearer (z=-1) hidden curve must be kept"
+        );
+    }
+
+    #[test]
+    fn coverage_prefers_an_outline_on_equal_depth() {
+        let body = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        let params = HlrParams::new(1.0e-4);
+        let strokes = vec![
+            line_at(2.0, HlrLineKind::Sharp),
+            line_at(2.0, HlrLineKind::Outline),
+        ];
+        let curves = hidden_lines(&[&body], &view, &strokes, &params).unwrap();
+        assert_eq!(curves.len(), 1);
+        assert_eq!(curves[0].kind, HlrLineKind::Outline);
     }
 }
