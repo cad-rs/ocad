@@ -64,6 +64,7 @@ pub use brep::{
     BrepError, csg_body, extruded_area_solid_body, extruded_face_solid_body,
     face_based_surface_model_body, revolved_area_solid_body, revolved_face_solid_body,
     shell_based_wireframe_model_body, shell_body, shell_model_body, solid_body, solid_replica_body,
+    surface_curve_swept_area_solid_body, surface_curve_swept_face_solid_body,
 };
 pub use csg_write::{write_csg_step, write_csg_step_with_external};
 pub use error::StepError;
@@ -117,8 +118,9 @@ pub use geom::{
     OrientedEdgeRecord, OrientedFaceRecord, OrientedShellRecord, PcurveRecord, PolyLoopRecord,
     RectangularCompositeSurfaceRecord, RevolvedAreaSolidRecord, RevolvedFaceSolidRecord,
     ShellBasedWireframeModelRecord, ShellModelRecord, ShellRecord, SolidRecord, SolidReplicaRecord,
-    SurfaceCurveRecord, SurfacePatchRecord, TransitionCode, VertexLoopRecord, VertexPointRecord,
-    VertexShellRecord, WireShellRecord, WireframeRepresentationKind, WireframeRepresentationRecord,
+    SurfaceCurveRecord, SurfaceCurveSweptAreaSolidRecord, SurfaceCurveSweptFaceSolidRecord,
+    SurfacePatchRecord, TransitionCode, VertexLoopRecord, VertexPointRecord, VertexShellRecord,
+    WireShellRecord, WireframeRepresentationKind, WireframeRepresentationRecord,
 };
 pub use kinematics::{
     ContextDependentKinematicLinkRecord, KinematicActuation, KinematicAnalysis, KinematicComponent,

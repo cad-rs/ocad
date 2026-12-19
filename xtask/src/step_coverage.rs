@@ -129,6 +129,8 @@ const READ: &[&str] = &[
     "extruded_face_solid",
     "revolved_area_solid",
     "revolved_face_solid",
+    "surface_curve_swept_area_solid",
+    "surface_curve_swept_face_solid",
     "edge_based_wireframe_model",
     "wire_shell",
     "vertex_shell",
@@ -917,6 +919,8 @@ fn family_of(keyword: &str) -> &'static str {
         "extruded_face_solid",
         "revolved_area_solid",
         "revolved_face_solid",
+        "surface_curve_swept_area_solid",
+        "surface_curve_swept_face_solid",
         "edge_based_wireframe_model",
         "wire_shell",
         "vertex_shell",
@@ -1591,6 +1595,14 @@ mod tests {
         assert_eq!(classify("extruded_face_solid"), (Status::Read, "topology"));
         assert_eq!(classify("revolved_area_solid"), (Status::Read, "topology"));
         assert_eq!(classify("revolved_face_solid"), (Status::Read, "topology"));
+        assert_eq!(
+            classify("surface_curve_swept_area_solid"),
+            (Status::Read, "topology")
+        );
+        assert_eq!(
+            classify("surface_curve_swept_face_solid"),
+            (Status::Read, "topology")
+        );
         assert_eq!(classify("approval"), (Status::Ignore, "management"));
         assert_eq!(
             classify("advanced_brep_shape_representation"),

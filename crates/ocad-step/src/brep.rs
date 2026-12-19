@@ -4606,7 +4606,7 @@ fn extruded_solid_from_profile(
     Ok(builder.build())
 }
 
-fn extruded_area_profile_body(
+fn curve_bounded_profile_body(
     file: &MappedFile,
     record: &crate::geom::CurveBoundedSurfaceRecord,
     t: &Tolerances,
@@ -4647,7 +4647,7 @@ pub fn extruded_area_solid_body(
         .iter()
         .find(|profile| profile.id == record.swept_area)
         .ok_or(BrepError::Missing("extrusion profile"))?;
-    let body = extruded_area_profile_body(file, profile, t)?;
+    let body = curve_bounded_profile_body(file, profile, t)?;
     extruded_solid_from_profile(&body, record.direction * record.depth_mm, t)
 }
 
@@ -4914,6 +4914,56 @@ fn add_radial_revolution_cap(
             reason: error.to_string(),
         })?;
     Ok(face)
+}
+
+/// Signed uv area of a face loop on a parametric surface, sampled at a few
+/// points per edge with periodic coordinates unwrapped nearest to the
+/// previous sample. Used to orient generated revolve walls so their loops
+/// wind around the face's outward normal regardless of the profile edge's
+/// own direction.
+fn loop_uv_orientation(body: &Body, surface: &Surface, uses: &[EdgeUse]) -> Option<f64> {
+    let tau = std::f64::consts::TAU;
+    let (u_period, v_period) = match surface {
+        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Revolution(_) => (Some(tau), None),
+        Surface::Torus(_) => (Some(tau), Some(tau)),
+        _ => (None, None),
+    };
+    let unwrap = |raw: f64, previous: f64, period: Option<f64>| match period {
+        Some(p) => raw + ((previous - raw) / p).round() * p,
+        None => raw,
+    };
+    let mut previous: Option<(f64, f64)> = None;
+    let mut twice_area = 0.0;
+    for use_ in uses {
+        let edge = body.edge(use_.edge).ok()?;
+        if edge.degenerated {
+            continue;
+        }
+        let samples = match &edge.curve {
+            Curve3::Line(_) => 1usize,
+            Curve3::Circle(_) => 16usize,
+            _ => 8usize,
+        };
+        let (start, end) = if use_.sense.is_forward() {
+            edge.range
+        } else {
+            (edge.range.1, edge.range.0)
+        };
+        for k in 0..=samples {
+            let t = start + (end - start) * k as f64 / samples as f64;
+            let point = edge.curve.point(t).ok()?;
+            let (raw_u, raw_v) = ocad_topoalgo::surface_to_uv(surface, point).ok()?;
+            let (u, v) = match previous {
+                Some((pu, pv)) => (unwrap(raw_u, pu, u_period), unwrap(raw_v, pv, v_period)),
+                None => (raw_u, raw_v),
+            };
+            if let Some((pu, pv)) = previous {
+                twice_area += pu * v - u * pv;
+            }
+            previous = Some((u, v));
+        }
+    }
+    Some(twice_area / 2.0)
 }
 
 /// Builds a solid by revolving a planar profile face around an axis by a
@@ -5397,6 +5447,13 @@ fn revolved_solid_from_profile(
                     },
                 ]
             };
+            let mut uses = uses;
+            if let Some(area) = loop_uv_orientation(builder.peek(), &surface, &uses)
+                && area.abs() > 1.0e-14
+                && ((area > 0.0) != sense)
+            {
+                reverse_loop_uses(&mut uses);
+            }
             let face_id = builder
                 .add_face(surface, sense, vec![Loop { uses }], t)
                 .map_err(|error| BrepError::Rejected {
@@ -5542,7 +5599,7 @@ fn revolved_solid_from_profile(
     Ok(builder.build())
 }
 
-fn revolved_area_profile_body(
+fn curve_bounded_revolve_profile_body(
     file: &MappedFile,
     record: &crate::geom::CurveBoundedSurfaceRecord,
     t: &Tolerances,
@@ -5583,7 +5640,7 @@ pub fn revolved_area_solid_body(
         .iter()
         .find(|profile| profile.id == record.swept_area)
         .ok_or(BrepError::Missing("revolution profile"))?;
-    let body = revolved_area_profile_body(file, profile, t)?;
+    let body = curve_bounded_revolve_profile_body(file, profile, t)?;
     revolved_solid_from_profile(
         &body,
         record.axis.origin,
@@ -5627,6 +5684,231 @@ pub fn revolved_face_solid_body(
         record.axis.origin,
         record.axis.dir,
         record.angle_rad,
+        t,
+    )
+}
+
+fn swept_reference_plane(file: &MappedFile, surface_id: u64) -> Result<Plane, BrepError> {
+    match kernel_surface(file, surface_id, &mut Vec::new())? {
+        Surface::Plane(plane) => Ok(plane),
+        _ => Err(BrepError::Unmapped("swept reference surface")),
+    }
+}
+
+fn swept_directrix_curve(file: &MappedFile, directrix: u64) -> Result<Curve3, BrepError> {
+    let mapped = file
+        .model
+        .curve(directrix)
+        .ok_or(BrepError::Unmapped("swept directrix"))?;
+    mapped_curve_to_curve3(mapped).ok_or(BrepError::Unmapped("swept directrix"))
+}
+
+fn profile_plane(profile: &Body) -> Result<Plane, BrepError> {
+    let geometry = profile
+        .face(FaceId(0))
+        .map_err(|_| BrepError::Missing("swept profile face"))?;
+    match &geometry.surface {
+        Surface::Plane(plane) => Ok(plane.clone()),
+        _ => Err(BrepError::Unmapped("swept profile surface")),
+    }
+}
+
+/// Places a planar profile at `origin` with its plane axes mapped to the
+/// local sweep frame `(x_axis, z_axis)`: the profile u axis follows
+/// `x_axis`, v follows `z_axis x x_axis`, and the normal follows `z_axis`.
+fn placed_swept_profile(
+    profile: &Body,
+    source: &Plane,
+    origin: Point3<f64>,
+    reference_normal: Vector3<f64>,
+    tangent: Vector3<f64>,
+) -> Result<Body, BrepError> {
+    let x = reference_normal
+        .try_normalize(1e-12)
+        .ok_or(BrepError::Rejected {
+            entity: "swept profile frame",
+            reason: "reference surface normal is degenerate".into(),
+        })?;
+    let z = tangent.try_normalize(1e-12).ok_or(BrepError::Rejected {
+        entity: "swept profile frame",
+        reason: "directrix tangent is degenerate".into(),
+    })?;
+    if x.dot(&z).abs() > 1e-7 {
+        return Err(BrepError::Rejected {
+            entity: "swept profile frame",
+            reason: "reference normal is not perpendicular to the directrix tangent".into(),
+        });
+    }
+    let y = z
+        .cross(&x)
+        .try_normalize(1e-12)
+        .ok_or(BrepError::Rejected {
+            entity: "swept profile frame",
+            reason: "swept profile frame is degenerate".into(),
+        })?;
+    let source_normal = source.normal();
+    let source_frame = Matrix3::from_columns(&[source.u_dir(), source.v_dir(), source_normal]);
+    let target_frame = Matrix3::from_columns(&[x, y, z]);
+    let rotation = target_frame * source_frame.transpose();
+    let translation = origin.coords - rotation * source.origin().coords;
+    let rigid = Rigid3::new(rotation, translation);
+    Ok(transformed_body(profile, &rigid))
+}
+
+fn surface_curve_swept_solid_from_profile(
+    file: &MappedFile,
+    profile: &Body,
+    directrix: u64,
+    start_param: f64,
+    end_param: f64,
+    reference_surface: u64,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let source = profile_plane(profile)?;
+    let reference = swept_reference_plane(file, reference_surface)?;
+    let normal = reference.normal();
+    let tol = t.linear.max(1e-7);
+    let curve = swept_directrix_curve(file, directrix)?;
+    match &curve {
+        Curve3::Line(line) => {
+            let direction = line.derivative();
+            let dir_len = direction.norm();
+            if !dir_len.is_finite() || dir_len <= 1e-12 {
+                return Err(BrepError::Unmapped("swept directrix tangent"));
+            }
+            let tangent = direction / dir_len;
+            if tangent.dot(&normal).abs() > 1e-7 {
+                return Err(BrepError::Rejected {
+                    entity: "swept line directrix",
+                    reason: "line directrix is not parallel to the reference plane".into(),
+                });
+            }
+            let start = curve
+                .point(start_param)
+                .map_err(|_| BrepError::Unmapped("swept directrix start"))?;
+            let end = curve
+                .point(end_param)
+                .map_err(|_| BrepError::Unmapped("swept directrix end"))?;
+            if (start - reference.origin()).dot(&normal).abs() > tol
+                || (end - reference.origin()).dot(&normal).abs() > tol
+            {
+                return Err(BrepError::Rejected {
+                    entity: "swept line directrix",
+                    reason: "line directrix does not lie on the reference plane".into(),
+                });
+            }
+            let sweep = end - start;
+            if sweep.norm() <= 1e-12 {
+                return Err(BrepError::Missing("swept line extent"));
+            }
+            let placed = placed_swept_profile(profile, &source, start, normal, tangent)?;
+            extruded_solid_from_profile(&placed, sweep, t)
+        }
+        Curve3::Circle(circle) => {
+            let tangent = curve
+                .derivative(start_param)
+                .map_err(|_| BrepError::Unmapped("swept directrix tangent"))?;
+            let circle_normal = circle.normal();
+            if circle_normal.cross(&normal).norm() > 1e-7 {
+                return Err(BrepError::Rejected {
+                    entity: "swept circle directrix",
+                    reason: "circle directrix is not parallel to the reference plane".into(),
+                });
+            }
+            if (circle.center() - reference.origin()).dot(&normal).abs() > tol {
+                return Err(BrepError::Rejected {
+                    entity: "swept circle directrix",
+                    reason: "circle directrix does not lie on the reference plane".into(),
+                });
+            }
+            let delta = end_param - start_param;
+            if delta.abs() > std::f64::consts::TAU + 1e-7 {
+                return Err(BrepError::Rejected {
+                    entity: "swept circle directrix",
+                    reason: "circle directrix span exceeds one turn".into(),
+                });
+            }
+            let start = curve
+                .point(start_param)
+                .map_err(|_| BrepError::Unmapped("swept directrix start"))?;
+            let placed = placed_swept_profile(profile, &source, start, normal, tangent)?;
+            let orientation = if circle_normal.dot(&normal) >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let angle = delta * orientation;
+            revolved_solid_from_profile(&placed, circle.center(), normal, angle, t)
+        }
+        _ => Err(BrepError::Unmapped("swept directrix")),
+    }
+}
+
+/// Builds one solid from a `SURFACE_CURVE_SWEPT_AREA_SOLID`: its planar
+/// curve-bounded profile transported along the line or circular directrix.
+pub fn surface_curve_swept_area_solid_body(
+    file: &MappedFile,
+    solid_id: u64,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let record = file
+        .surface_curve_swept_area_solids
+        .iter()
+        .find(|record| record.id == solid_id)
+        .ok_or(BrepError::Missing("surface curve swept area solid"))?;
+    let profile = file
+        .curve_bounded_surfaces
+        .iter()
+        .find(|profile| profile.id == record.swept_area)
+        .ok_or(BrepError::Missing("swept profile"))?;
+    let body = curve_bounded_profile_body(file, profile, t)?;
+    surface_curve_swept_solid_from_profile(
+        file,
+        &body,
+        record.directrix,
+        record.start_param,
+        record.end_param,
+        record.reference_surface,
+        t,
+    )
+}
+
+/// Builds one solid from a `SURFACE_CURVE_SWEPT_FACE_SOLID`: its planar
+/// face-surface profile transported along the line or circular directrix.
+pub fn surface_curve_swept_face_solid_body(
+    file: &MappedFile,
+    solid_id: u64,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let record = file
+        .surface_curve_swept_face_solids
+        .iter()
+        .find(|record| record.id == solid_id)
+        .ok_or(BrepError::Missing("surface curve swept face solid"))?;
+    if !file.faces.iter().any(|face| face.id == record.swept_face)
+        && !file
+            .oriented_faces
+            .iter()
+            .any(|face| face.id == record.swept_face)
+    {
+        return Err(BrepError::Missing("swept profile"));
+    }
+    let body = build_face_groups_body(
+        file,
+        &[FaceGroup {
+            faces: vec![record.swept_face],
+            reversed: false,
+        }],
+        None,
+        t,
+    )?;
+    surface_curve_swept_solid_from_profile(
+        file,
+        &body,
+        record.directrix,
+        record.start_param,
+        record.end_param,
+        record.reference_surface,
         t,
     )
 }
@@ -5829,6 +6111,26 @@ impl MappedFile {
             .any(|record| record.id == item)
         {
             match revolved_face_solid_body(self, item, t) {
+                Ok(body) => bodies.push(body),
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self
+            .surface_curve_swept_area_solids
+            .iter()
+            .any(|record| record.id == item)
+        {
+            match surface_curve_swept_area_solid_body(self, item, t) {
+                Ok(body) => bodies.push(body),
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self
+            .surface_curve_swept_face_solids
+            .iter()
+            .any(|record| record.id == item)
+        {
+            match surface_curve_swept_face_solid_body(self, item, t) {
                 Ok(body) => bodies.push(body),
                 Err(BrepError::Missing(_)) => {}
                 Err(e) => return Err(e),
@@ -6076,6 +6378,26 @@ impl MappedFile {
                     continue;
                 }
                 match revolved_face_solid_body(self, record.id, t) {
+                    Ok(body) => out.push(body),
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for record in &self.surface_curve_swept_area_solids {
+                if covered.contains(&record.id) {
+                    continue;
+                }
+                match surface_curve_swept_area_solid_body(self, record.id, t) {
+                    Ok(body) => out.push(body),
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for record in &self.surface_curve_swept_face_solids {
+                if covered.contains(&record.id) {
+                    continue;
+                }
+                match surface_curve_swept_face_solid_body(self, record.id, t) {
                     Ok(body) => out.push(body),
                     Err(BrepError::Missing(_)) => {}
                     Err(e) => return Err(e),
@@ -7310,6 +7632,140 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             (volume - 1.0).abs() < 1e-8,
             "roundtrip dome volume {volume}"
         );
+    }
+
+    #[test]
+    fn surface_curve_swept_solids_follow_line_and_circle_directrices() {
+        let line_solid = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#7=DIRECTION('',(1.,0.,0.));\n\
+#8=VECTOR('',#7,1.);\n\
+#9=LINE('',#6,#8);\n\
+#10=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#11=VERTEX_POINT('',#10);\n\
+#12=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#13=VERTEX_POINT('',#12);\n\
+#14=CARTESIAN_POINT('',(2.,3.,0.));\n\
+#15=VERTEX_POINT('',#14);\n\
+#16=CARTESIAN_POINT('',(0.,3.,0.));\n\
+#17=VERTEX_POINT('',#16);\n\
+#18=DIRECTION('',(1.,0.,0.));\n\
+#19=VECTOR('',#18,1.);\n\
+#20=LINE('',#10,#19);\n\
+#21=EDGE_CURVE('',#11,#13,#20,.T.);\n\
+#22=DIRECTION('',(0.,1.,0.));\n\
+#23=VECTOR('',#22,1.);\n\
+#24=LINE('',#12,#23);\n\
+#25=EDGE_CURVE('',#13,#15,#24,.T.);\n\
+#26=DIRECTION('',(-1.,0.,0.));\n\
+#27=VECTOR('',#26,1.);\n\
+#28=LINE('',#14,#27);\n\
+#29=EDGE_CURVE('',#15,#17,#28,.T.);\n\
+#30=DIRECTION('',(0.,-1.,0.));\n\
+#31=VECTOR('',#30,1.);\n\
+#32=LINE('',#16,#31);\n\
+#33=EDGE_CURVE('',#17,#11,#32,.T.);\n\
+#34=ORIENTED_EDGE('',*,*,#21,.T.);\n\
+#35=ORIENTED_EDGE('',*,*,#25,.T.);\n\
+#36=ORIENTED_EDGE('',*,*,#29,.T.);\n\
+#37=ORIENTED_EDGE('',*,*,#33,.T.);\n\
+#38=EDGE_LOOP('',(#34,#35,#36,#37));\n\
+#39=FACE_OUTER_BOUND('',#38,.T.);\n\
+#40=FACE_SURFACE('',(#39),#5,.T.);\n\
+#41=DIRECTION('',(1.,0.,0.));\n\
+#42=VECTOR('',#41,1.);\n\
+#43=LINE('',#1,#42);\n\
+#44=SURFACE_CURVE_SWEPT_FACE_SOLID('lineface',#40,#43,0.,4.,#5);\n\
+#50=PRODUCT('p','P','',());\n\
+#51=PRODUCT_DEFINITION_FORMATION('','',#50);\n\
+#52=PRODUCT_DEFINITION('','',#51,$);\n\
+#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
+#54=SHAPE_REPRESENTATION('SR',(#44),$);\n\
+#55=SHAPE_DEFINITION_REPRESENTATION(#53,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(line_solid);
+        let t = Tolerances::spike();
+        let body = surface_curve_swept_face_solid_body(&file, 44, &t).unwrap();
+        assert_eq!(body.topo().len_vertices(), 8);
+        assert_eq!(body.topo().len_edges(), 12);
+        assert_eq!(body.topo().len_faces(), 6);
+        assert_eq!(body.topo().len_solids(), 1);
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).unwrap();
+        assert!((volume - 24.0).abs() < 1e-9, "line swept volume {volume}");
+        let (min, max) = body_bounds(&body);
+        assert!((min - Point3::new(0.0, -3.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(4.0, 0.0, 2.0)).norm() < 1e-9, "{max:?}");
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!((min - Point3::new(0.0, -3.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(4.0, 0.0, 2.0)).norm() < 1e-9, "{max:?}");
+
+        let ring_solid = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#7=DIRECTION('',(1.,0.,0.));\n\
+#8=VECTOR('',#7,1.);\n\
+#9=LINE('',#6,#8);\n\
+#10=TRIMMED_CURVE('',#9,(0.),(2.),.T.,.PARAMETER.);\n\
+#11=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#12=DIRECTION('',(0.,1.,0.));\n\
+#13=VECTOR('',#12,1.);\n\
+#14=LINE('',#11,#13);\n\
+#15=TRIMMED_CURVE('',#14,(0.),(1.),.T.,.PARAMETER.);\n\
+#16=CARTESIAN_POINT('',(2.,1.,0.));\n\
+#17=DIRECTION('',(-1.,0.,0.));\n\
+#18=VECTOR('',#17,1.);\n\
+#19=LINE('',#16,#18);\n\
+#20=TRIMMED_CURVE('',#19,(0.),(2.),.T.,.PARAMETER.);\n\
+#21=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#22=DIRECTION('',(0.,-1.,0.));\n\
+#23=VECTOR('',#22,1.);\n\
+#24=LINE('',#21,#23);\n\
+#25=TRIMMED_CURVE('',#24,(0.),(1.),.T.,.PARAMETER.);\n\
+#26=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#10);\n\
+#27=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#15);\n\
+#28=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#20);\n\
+#29=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#25);\n\
+#30=OUTER_BOUNDARY_CURVE('',(#26,#27,#28,#29),.F.);\n\
+#31=CURVE_BOUNDED_SURFACE('',#5,(#30),.F.);\n\
+#32=CIRCLE('',#4,5.);\n\
+#33=SURFACE_CURVE_SWEPT_AREA_SOLID('ring',#31,#32,0.,6.283185307179586,#5);\n\
+#50=PRODUCT('p','P','',());\n\
+#51=PRODUCT_DEFINITION_FORMATION('','',#50);\n\
+#52=PRODUCT_DEFINITION('','',#51,$);\n\
+#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
+#54=SHAPE_REPRESENTATION('SR',(#33),$);\n\
+#55=SHAPE_DEFINITION_REPRESENTATION(#53,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(ring_solid);
+        let t = Tolerances::spike();
+        let body = surface_curve_swept_area_solid_body(&file, 33, &t).unwrap();
+        assert_eq!(body.topo().len_vertices(), 4);
+        assert_eq!(body.topo().len_edges(), 6);
+        assert_eq!(body.topo().len_faces(), 4);
+        assert_eq!(body.topo().len_solids(), 1);
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).unwrap();
+        let expected = 22.0 * std::f64::consts::PI;
+        assert!(
+            (volume - expected).abs() < 1e-8,
+            "ring swept volume {volume}, expected {expected}"
+        );
+        let bodies = file.definition_bodies(52, &t).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!(
+            (min - Point3::new(-6.0, -6.0, 0.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!((max - Point3::new(6.0, 6.0, 2.0)).norm() < 1e-9, "{max:?}");
     }
 
     #[test]

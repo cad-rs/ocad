@@ -654,6 +654,46 @@ pub struct RevolvedFaceSolidRecord {
     pub angle_rad: f64,
 }
 
+/// Structure record for `SURFACE_CURVE_SWEPT_AREA_SOLID`: a planar
+/// curve-bounded area swept along a directrix on a reference surface.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SurfaceCurveSweptAreaSolidRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Solid name.
+    pub name: Option<String>,
+    /// Referenced planar `CURVE_BOUNDED_SURFACE` profile.
+    pub swept_area: u64,
+    /// Referenced directrix curve.
+    pub directrix: u64,
+    /// Start parameter on the directrix (kernel curve units).
+    pub start_param: f64,
+    /// End parameter on the directrix (kernel curve units).
+    pub end_param: f64,
+    /// Referenced surface containing the directrix.
+    pub reference_surface: u64,
+}
+
+/// Structure record for `SURFACE_CURVE_SWEPT_FACE_SOLID`: a planar
+/// `FACE_SURFACE` swept along a directrix on a reference surface.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SurfaceCurveSweptFaceSolidRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Solid name.
+    pub name: Option<String>,
+    /// Referenced planar `FACE_SURFACE` profile.
+    pub swept_face: u64,
+    /// Referenced directrix curve.
+    pub directrix: u64,
+    /// Start parameter on the directrix (kernel curve units).
+    pub start_param: f64,
+    /// End parameter on the directrix (kernel curve units).
+    pub end_param: f64,
+    /// Referenced surface containing the directrix.
+    pub reference_surface: u64,
+}
+
 /// Structure record for `GEOMETRIC_SET_REPLICA`: a transformed parent set.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GeometricSetReplicaRecord {
@@ -1290,6 +1330,10 @@ pub struct MappedFile {
     pub revolved_area_solids: Vec<RevolvedAreaSolidRecord>,
     /// `REVOLVED_FACE_SOLID` records.
     pub revolved_face_solids: Vec<RevolvedFaceSolidRecord>,
+    /// `SURFACE_CURVE_SWEPT_AREA_SOLID` records.
+    pub surface_curve_swept_area_solids: Vec<SurfaceCurveSweptAreaSolidRecord>,
+    /// `SURFACE_CURVE_SWEPT_FACE_SOLID` records.
+    pub surface_curve_swept_face_solids: Vec<SurfaceCurveSweptFaceSolidRecord>,
     /// `EDGE_CURVE` records.
     pub edge_curves: Vec<EdgeCurveRecord>,
     /// `ORIENTED_EDGE` records.
@@ -1852,6 +1896,10 @@ impl GeometryMapper {
             self.record_revolved_area_solid(id, &params)
         } else if has("revolved_face_solid") && simple {
             self.record_revolved_face_solid(id, &params)
+        } else if has("surface_curve_swept_area_solid") && simple {
+            self.record_surface_curve_swept_area_solid(id, &params)
+        } else if has("surface_curve_swept_face_solid") && simple {
+            self.record_surface_curve_swept_face_solid(id, &params)
         } else if has("shell_based_surface_model") && simple {
             self.record_shell_model(id, &params)
         } else if has("connected_face_set") && simple {
@@ -2137,6 +2185,70 @@ impl GeometryMapper {
                 swept_face,
                 axis,
                 angle_rad,
+            });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn surface_curve_swept_fields(
+        &mut self,
+        params: &[Param],
+    ) -> Result<(u64, u64, f64, f64, u64), Skip> {
+        let swept = ref_id(params.get(1))?;
+        let directrix = ref_id(params.get(2))?;
+        let mapped = self.mapped_curve_of(directrix)?;
+        let (factor, shift) = self.mapped_trim_factor(directrix, &mapped);
+        let start_param = arg_num(params, 3)? * factor + shift;
+        let end_param = arg_num(params, 4)? * factor + shift;
+        if !start_param.is_finite()
+            || !end_param.is_finite()
+            || (end_param - start_param).abs() <= 1e-12
+        {
+            return Err(Skip::Bad("swept curve range is empty"));
+        }
+        let reference_surface = ref_id(params.get(5))?;
+        Ok((swept, directrix, start_param, end_param, reference_surface))
+    }
+
+    fn record_surface_curve_swept_area_solid(
+        &mut self,
+        id: u64,
+        params: &[Param],
+    ) -> Result<(), Skip> {
+        let (swept_area, directrix, start_param, end_param, reference_surface) =
+            self.surface_curve_swept_fields(params)?;
+        self.file
+            .surface_curve_swept_area_solids
+            .push(SurfaceCurveSweptAreaSolidRecord {
+                id,
+                name: text_at(params, 0),
+                swept_area,
+                directrix,
+                start_param,
+                end_param,
+                reference_surface,
+            });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_surface_curve_swept_face_solid(
+        &mut self,
+        id: u64,
+        params: &[Param],
+    ) -> Result<(), Skip> {
+        let (swept_face, directrix, start_param, end_param, reference_surface) =
+            self.surface_curve_swept_fields(params)?;
+        self.file
+            .surface_curve_swept_face_solids
+            .push(SurfaceCurveSweptFaceSolidRecord {
+                id,
+                name: text_at(params, 0),
+                swept_face,
+                directrix,
+                start_param,
+                end_param,
+                reference_surface,
             });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -7826,6 +7938,55 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     dir: Vector3::new(0.0, 0.0, 1.0),
                 },
                 angle_rad: std::f64::consts::TAU,
+            }]
+        );
+    }
+
+    #[test]
+    fn surface_curve_swept_solid_records_extract() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#5=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#6=DIRECTION('',(1.,0.,0.));\n\
+#7=VECTOR('',#6,2.);\n\
+#8=LINE('',#5,#7);\n\
+#9=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#10=DIRECTION('',(0.,0.,1.));\n\
+#11=DIRECTION('',(1.,0.,0.));\n\
+#12=AXIS2_PLACEMENT_3D('',#9,#10,#11);\n\
+#13=PLANE('',#12);\n\
+#14=CIRCLE('',#12,5.);\n\
+#15=CURVE_BOUNDED_SURFACE('',#13,(#20),.F.);\n\
+#16=FACE_SURFACE('',(),#13,.T.);\n\
+#30=SURFACE_CURVE_SWEPT_AREA_SOLID('sa',#15,#8,1.,2.5,#13);\n\
+#31=SURFACE_CURVE_SWEPT_FACE_SOLID('sf',#16,#14,0.5,2.,#13);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(
+            file.surface_curve_swept_area_solids,
+            vec![SurfaceCurveSweptAreaSolidRecord {
+                id: 30,
+                name: Some("sa".into()),
+                swept_area: 15,
+                directrix: 8,
+                start_param: 2.0,
+                end_param: 5.0,
+                reference_surface: 13,
+            }]
+        );
+        assert_eq!(
+            file.surface_curve_swept_face_solids,
+            vec![SurfaceCurveSweptFaceSolidRecord {
+                id: 31,
+                name: Some("sf".into()),
+                swept_face: 16,
+                directrix: 14,
+                start_param: 0.5,
+                end_param: 2.0,
+                reference_surface: 13,
             }]
         );
     }

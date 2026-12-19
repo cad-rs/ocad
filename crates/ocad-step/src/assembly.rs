@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Matrix3, Point3, Vector3};
+use ocad_brep::Curve3;
 
 use crate::error::StepError;
 use crate::geom::{
@@ -610,6 +611,54 @@ impl MappedFile {
                 bounds,
             );
         }
+        if let Some(record) = self
+            .surface_curve_swept_face_solids
+            .iter()
+            .find(|r| r.id == item)
+        {
+            let mut points = Vec::new();
+            self.collect_face_boundary_points(record.swept_face, &mut points);
+            let profile_surface = self
+                .faces
+                .iter()
+                .find(|face| face.id == record.swept_face)
+                .map(|face| face.surface)
+                .unwrap_or(0);
+            self.accumulate_surface_curve_swept_bounds(
+                &points,
+                profile_surface,
+                record.directrix,
+                record.start_param,
+                record.end_param,
+                record.reference_surface,
+                bounds,
+            );
+        }
+        if let Some(record) = self
+            .surface_curve_swept_area_solids
+            .iter()
+            .find(|r| r.id == item)
+        {
+            let mut points = Vec::new();
+            let profile_surface = self
+                .curve_bounded_surfaces
+                .iter()
+                .find(|profile| profile.id == record.swept_area)
+                .map(|profile| {
+                    self.collect_area_boundary_points(profile.id, &mut points);
+                    profile.basis_surface
+                })
+                .unwrap_or(0);
+            self.accumulate_surface_curve_swept_bounds(
+                &points,
+                profile_surface,
+                record.directrix,
+                record.start_param,
+                record.end_param,
+                record.reference_surface,
+                bounds,
+            );
+        }
         if let Some(model) = self.shell_models.iter().find(|m| m.id == item) {
             if !model
                 .boundaries
@@ -1157,6 +1206,94 @@ impl MappedFile {
                     include(bounds, point);
                 }
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_surface_curve_swept_bounds(
+        &self,
+        profile_points: &[Point3<f64>],
+        profile_surface: u64,
+        directrix: u64,
+        start_param: f64,
+        end_param: f64,
+        reference_surface: u64,
+        bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+    ) {
+        let Some(MappedSurface::Plane(profile_plane)) = self.model.surface(profile_surface) else {
+            return;
+        };
+        let Some(MappedSurface::Plane(reference_plane)) = self.model.surface(reference_surface)
+        else {
+            return;
+        };
+        let Some(mapped) = self.model.curve(directrix) else {
+            return;
+        };
+        let Some(curve) = crate::brep::mapped_curve_to_curve3(mapped) else {
+            return;
+        };
+        let normal = reference_plane.normal();
+        let local: Vec<(f64, f64)> = profile_points
+            .iter()
+            .map(|point| {
+                let offset = point - profile_plane.origin();
+                (
+                    offset.dot(&profile_plane.u_dir()),
+                    offset.dot(&profile_plane.v_dir()),
+                )
+            })
+            .collect();
+        match &curve {
+            Curve3::Line(_) => {
+                let Ok(start) = curve.point(start_param) else {
+                    return;
+                };
+                let Ok(end) = curve.point(end_param) else {
+                    return;
+                };
+                let Ok(tangent) = curve.derivative(start_param) else {
+                    return;
+                };
+                let Some(tangent) = tangent.try_normalize(1e-12) else {
+                    return;
+                };
+                let Some(y_axis) = tangent.cross(&normal).try_normalize(1e-12) else {
+                    return;
+                };
+                let sweep = end - start;
+                for &(a, b) in &local {
+                    let point = start + normal * a + y_axis * b;
+                    include(bounds, point);
+                    include(bounds, point + sweep);
+                }
+            }
+            Curve3::Circle(circle) => {
+                let Ok(start) = curve.point(start_param) else {
+                    return;
+                };
+                let Ok(tangent) = curve.derivative(start_param) else {
+                    return;
+                };
+                let Some(tangent) = tangent.try_normalize(1e-12) else {
+                    return;
+                };
+                let Some(y_axis) = tangent.cross(&normal).try_normalize(1e-12) else {
+                    return;
+                };
+                let world: Vec<Point3<f64>> = local
+                    .iter()
+                    .map(|&(a, b)| start + normal * a + y_axis * b)
+                    .collect();
+                let sign = if circle.normal().dot(&normal) >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let angle = (end_param - start_param) * sign;
+                include_revolved_points(&world, circle.center(), normal, angle, bounds);
+            }
+            _ => {}
         }
     }
 
