@@ -451,7 +451,8 @@ impl Context {
             let body_items = if self.options.tessellated {
                 self.write_tessellated_body(&part.body, &part.name)?
             } else {
-                let mut writer = BodyWriter::new(&mut self.builder, self.context_2d);
+                let mut writer =
+                    BodyWriter::new(&mut self.builder, self.context_2d, self.options.schema);
                 writer.write_body(&part.body, &part.name)?
             };
             let mut part_items = Vec::with_capacity(body_items.len());
@@ -647,6 +648,7 @@ impl Context {
                 let mut writer = BodyWriter {
                     builder: &mut self.builder,
                     context_2d: self.context_2d,
+                    schema: self.options.schema,
                     vertex_ids: Vec::new(),
                     edge_ids: Vec::new(),
                     face_ids: Vec::new(),
@@ -1002,9 +1004,29 @@ impl Builder {
     }
 }
 
+struct BSplineSurfaceGroups {
+    degree_u: usize,
+    degree_v: usize,
+    rows: String,
+    u_mults: String,
+    v_mults: String,
+    u_knots: String,
+    v_knots: String,
+    weights: Option<String>,
+}
+
+enum SurfaceParts {
+    Simple {
+        keyword: &'static str,
+        attributes: String,
+    },
+    Spline(BSplineSurfaceGroups),
+}
+
 struct BodyWriter<'a> {
     builder: &'a mut Builder,
     context_2d: u64,
+    schema: StepSchema,
     vertex_ids: Vec<u64>,
     edge_ids: Vec<Option<u64>>,
     face_ids: Vec<u64>,
@@ -1024,10 +1046,11 @@ struct PcurveEntry {
 }
 
 impl<'a> BodyWriter<'a> {
-    fn new(builder: &'a mut Builder, context_2d: u64) -> Self {
+    fn new(builder: &'a mut Builder, context_2d: u64, schema: StepSchema) -> Self {
         Self {
             builder,
             context_2d,
+            schema,
             vertex_ids: Vec::new(),
             edge_ids: Vec::new(),
             face_ids: Vec::new(),
@@ -1355,15 +1378,17 @@ impl<'a> BodyWriter<'a> {
     }
 
     /// The face's surface, wrapped in a rectangular trimmed surface when the
-    /// face carries a natural parameter window.
+    /// face carries a natural parameter window. Without a window, a reversed
+    /// loose face is wrapped in an oriented surface so the carrier keeps its
+    /// sense; a plain face keeps the unwrapped carrier.
     fn write_face_surface_with_flip(
         &mut self,
         face: &ocad_brep::FaceGeometry,
         reverse_surface: bool,
     ) -> Result<(u64, bool, bool), WriteError> {
-        let basis = self.write_surface(&face.surface)?;
         match face.window {
             Some((u1, u2, v1, v2)) => {
+                let basis = self.write_surface(&face.surface)?;
                 let (uf, vf) = pcurve_factors(&face.surface, self.builder.unit_scale);
                 let (u1, u2, v1, v2) = (u1 / uf, u2 / uf, v1 / vf, v2 / vf);
                 let bounds = self.reals(&[u1, u2, v1, v2])?;
@@ -1389,7 +1414,15 @@ impl<'a> BodyWriter<'a> {
                     reverse_v,
                 ))
             }
-            None => Ok((basis, false, false)),
+            None if reverse_surface => {
+                if self.schema == StepSchema::Ap203 {
+                    return Err(WriteError::UnsupportedGeometry(
+                        "oriented surface requires AP214 or AP242",
+                    ));
+                }
+                Ok((self.write_oriented_surface(&face.surface)?, false, false))
+            }
+            None => Ok((self.write_surface(&face.surface)?, false, false)),
         }
     }
 
@@ -1864,38 +1897,75 @@ impl<'a> BodyWriter<'a> {
     }
 
     fn write_surface(&mut self, surface: &Surface) -> Result<u64, WriteError> {
-        match surface {
+        match self.surface_parts(surface)? {
+            SurfaceParts::Simple {
+                keyword,
+                attributes,
+            } => Ok(self
+                .builder
+                .add_dedup(format!("{keyword}('',{attributes})"))),
+            SurfaceParts::Spline(parts) => self.write_spline_surface_groups(&parts, false),
+        }
+    }
+
+    /// Writes a surface whose parameterization normal is the reverse of the
+    /// kernel carrier's, as an `ORIENTED_SURFACE` complex instance. Loose
+    /// faces without a parameter window have no other STEP place to carry
+    /// their reversed sense.
+    fn write_oriented_surface(&mut self, surface: &Surface) -> Result<u64, WriteError> {
+        match self.surface_parts(surface)? {
+            SurfaceParts::Simple {
+                keyword,
+                attributes,
+            } => Ok(self.builder.add_dedup(format!(
+                "(ORIENTED_SURFACE(.F.) {keyword}({attributes}) SURFACE() GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM(''))"
+            ))),
+            SurfaceParts::Spline(parts) => self.write_spline_surface_groups(&parts, true),
+        }
+    }
+
+    /// The carrier's keyword and attributes, or its spline group fields. The
+    /// attributes exclude the inherited `name` slot so the same material can
+    /// form a simple entity or a complex oriented-surface group.
+    fn surface_parts(&mut self, surface: &Surface) -> Result<SurfaceParts, WriteError> {
+        Ok(match surface {
             Surface::Plane(plane) => {
                 let placement =
                     self.builder
                         .axis2(plane.origin(), plane.normal(), plane.u_dir())?;
-                Ok(self.builder.add_dedup(format!("PLANE('',#{placement})")))
+                SurfaceParts::Simple {
+                    keyword: "PLANE",
+                    attributes: format!("#{placement}"),
+                }
             }
             Surface::Cylinder(cylinder) => {
                 let placement =
                     self.builder
                         .axis2(cylinder.origin(), cylinder.axis(), cylinder.x_dir())?;
                 let radius = self.builder.length_real(cylinder.radius())?;
-                Ok(self
-                    .builder
-                    .add_dedup(format!("CYLINDRICAL_SURFACE('',#{placement},{radius})")))
+                SurfaceParts::Simple {
+                    keyword: "CYLINDRICAL_SURFACE",
+                    attributes: format!("#{placement},{radius}"),
+                }
             }
             Surface::Cone(cone) => {
                 let placement = self.builder.axis2(cone.apex(), cone.axis(), cone.x_dir())?;
                 let radius = self.builder.length_real(0.0)?;
                 let angle = self.builder.real(cone.semi_angle())?;
-                Ok(self
-                    .builder
-                    .add_dedup(format!("CONICAL_SURFACE('',#{placement},{radius},{angle})")))
+                SurfaceParts::Simple {
+                    keyword: "CONICAL_SURFACE",
+                    attributes: format!("#{placement},{radius},{angle}"),
+                }
             }
             Surface::Sphere(sphere) => {
                 let placement =
                     self.builder
                         .axis2(sphere.center(), sphere.z_dir(), sphere.x_dir())?;
                 let radius = self.builder.length_real(sphere.radius())?;
-                Ok(self
-                    .builder
-                    .add_dedup(format!("SPHERICAL_SURFACE('',#{placement},{radius})")))
+                SurfaceParts::Simple {
+                    keyword: "SPHERICAL_SURFACE",
+                    attributes: format!("#{placement},{radius}"),
+                }
             }
             Surface::Torus(torus) => {
                 let placement = self
@@ -1903,41 +1973,54 @@ impl<'a> BodyWriter<'a> {
                     .axis2(torus.center(), torus.z_dir(), torus.x_dir())?;
                 let major = self.builder.length_real(torus.major_radius())?;
                 let minor = self.builder.length_real(torus.minor_radius())?;
-                Ok(self
-                    .builder
-                    .add_dedup(format!("TOROIDAL_SURFACE('',#{placement},{major},{minor})")))
+                SurfaceParts::Simple {
+                    keyword: "TOROIDAL_SURFACE",
+                    attributes: format!("#{placement},{major},{minor}"),
+                }
             }
-            Surface::Spline(spline) => self.write_bspline_surface(spline),
+            Surface::Spline(spline) => SurfaceParts::Spline(self.spline_surface_groups(spline)?),
             Surface::Revolution(revolution) => {
                 let basis = self.write_curve(&revolution.basis)?;
                 let axis = self.builder.axis1(revolution.origin, revolution.dir)?;
-                Ok(self
-                    .builder
-                    .add_dedup(format!("SURFACE_OF_REVOLUTION('',#{basis},#{axis})")))
+                SurfaceParts::Simple {
+                    keyword: "SURFACE_OF_REVOLUTION",
+                    attributes: format!("#{basis},#{axis}"),
+                }
             }
             Surface::Extrusion(extrusion) => {
                 let basis = self.write_curve(&extrusion.basis)?;
                 let direction = self.builder.vector(extrusion.dir, 1.0)?;
-                Ok(self.builder.add_dedup(format!(
-                    "SURFACE_OF_LINEAR_EXTRUSION('',#{basis},#{direction})"
-                )))
+                SurfaceParts::Simple {
+                    keyword: "SURFACE_OF_LINEAR_EXTRUSION",
+                    attributes: format!("#{basis},#{direction}"),
+                }
             }
             Surface::Offset(offset) => {
                 let basis = self.write_surface(&offset.basis)?;
                 let distance = self.builder.length_real(offset.distance)?;
                 // The flag says nothing the geometry does not carry; the
                 // reference writers emit an unset value here.
-                Ok(self
-                    .builder
-                    .add_dedup(format!("OFFSET_SURFACE('',#{basis},{distance},.F.)")))
+                SurfaceParts::Simple {
+                    keyword: "OFFSET_SURFACE",
+                    attributes: format!("#{basis},{distance},.F."),
+                }
             }
-        }
+        })
     }
 
+    #[cfg(test)]
     fn write_bspline_surface(
         &mut self,
         surface: &ocad_geom::BSplineSurface,
     ) -> Result<u64, WriteError> {
+        let parts = self.spline_surface_groups(surface)?;
+        self.write_spline_surface_groups(&parts, false)
+    }
+
+    fn spline_surface_groups(
+        &mut self,
+        surface: &ocad_geom::BSplineSurface,
+    ) -> Result<BSplineSurfaceGroups, WriteError> {
         let controls = surface.controls();
         let (n_u, n_v) = (surface.n_u(), surface.n_v());
         let mut row_refs = Vec::with_capacity(n_u);
@@ -1952,36 +2035,78 @@ impl<'a> BodyWriter<'a> {
             }
             row_refs.push(row);
         }
-        let rows_text = row_refs
+        let rows = row_refs
             .iter()
             .map(|row| format!("({})", refs(row)))
             .collect::<Vec<_>>()
             .join(",");
         let (u_distinct, u_mults) = knot_mults(surface.knots_u());
         let (v_distinct, v_mults) = knot_mults(surface.knots_v());
-        let u_mults_text = ints(&u_mults);
-        let v_mults_text = ints(&v_mults);
-        let u_knots_text = self.reals(&u_distinct)?;
-        let v_knots_text = self.reals(&v_distinct)?;
-        let rational = controls.iter().any(|c| c.w != 1.0);
-        if rational {
-            let weights = (0..n_u)
-                .map(|i| {
-                    let row: Vec<f64> = (0..n_v).map(|j| controls[j * n_u + i].w).collect();
-                    Ok(format!("({})", self.reals(&row)?))
-                })
-                .collect::<Result<Vec<_>, WriteError>>()?
-                .join(",");
+        let u_mults = ints(&u_mults);
+        let v_mults = ints(&v_mults);
+        let u_knots = self.reals(&u_distinct)?;
+        let v_knots = self.reals(&v_distinct)?;
+        let weights = if controls.iter().any(|c| c.w != 1.0) {
+            Some(
+                (0..n_u)
+                    .map(|i| {
+                        let row: Vec<f64> = (0..n_v).map(|j| controls[j * n_u + i].w).collect();
+                        Ok(format!("({})", self.reals(&row)?))
+                    })
+                    .collect::<Result<Vec<_>, WriteError>>()?
+                    .join(","),
+            )
+        } else {
+            None
+        };
+        Ok(BSplineSurfaceGroups {
+            degree_u: surface.degree_u(),
+            degree_v: surface.degree_v(),
+            rows,
+            u_mults,
+            v_mults,
+            u_knots,
+            v_knots,
+            weights,
+        })
+    }
+
+    fn write_spline_surface_groups(
+        &mut self,
+        parts: &BSplineSurfaceGroups,
+        oriented: bool,
+    ) -> Result<u64, WriteError> {
+        if oriented || parts.weights.is_some() {
+            let rational = parts
+                .weights
+                .as_ref()
+                .map(|weights| format!(" RATIONAL_B_SPLINE_SURFACE(({weights}))"))
+                .unwrap_or_default();
+            let orientation = if oriented {
+                " ORIENTED_SURFACE(.F.)"
+            } else {
+                ""
+            };
             Ok(self.builder.add_dedup(format!(
-                "(BOUNDED_SURFACE() B_SPLINE_SURFACE({},{},({rows_text}),.UNSPECIFIED.,.F.,.F.,.F.) B_SPLINE_SURFACE_WITH_KNOTS(({u_mults_text}),({v_mults_text}),({u_knots_text}),({v_knots_text}),.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(({weights})) REPRESENTATION_ITEM('') SURFACE())",
-                surface.degree_u(),
-                surface.degree_v()
+                "(BOUNDED_SURFACE() B_SPLINE_SURFACE({},{},({}),.UNSPECIFIED.,.F.,.F.,.F.) B_SPLINE_SURFACE_WITH_KNOTS(({}),({}),({}),({}),.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM(){orientation}{rational} REPRESENTATION_ITEM('') SURFACE())",
+                parts.degree_u,
+                parts.degree_v,
+                parts.rows,
+                parts.u_mults,
+                parts.v_mults,
+                parts.u_knots,
+                parts.v_knots
             )))
         } else {
             Ok(self.builder.add_dedup(format!(
-                "B_SPLINE_SURFACE_WITH_KNOTS('',{},{},({rows_text}),.UNSPECIFIED.,.F.,.F.,.F.,({u_mults_text}),({v_mults_text}),({u_knots_text}),({v_knots_text}),.UNSPECIFIED.)",
-                surface.degree_u(),
-                surface.degree_v()
+                "B_SPLINE_SURFACE_WITH_KNOTS('',{},{},({}),.UNSPECIFIED.,.F.,.F.,.F.,({}),({}),({}),({}),.UNSPECIFIED.)",
+                parts.degree_u,
+                parts.degree_v,
+                parts.rows,
+                parts.u_mults,
+                parts.v_mults,
+                parts.u_knots,
+                parts.v_knots
             )))
         }
     }
@@ -3056,6 +3181,166 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn loose_unwindowed_face_sense_round_trips_through_oriented_surface() {
+        use ocad_topo::{EdgeUse, Sense};
+        let tols = Tolerances::spike();
+        let make_body = |sense: bool| -> Body {
+            let mut b = ocad_build::BodyBuilder::new();
+            let v0 = b.add_vertex(Point3::new(0.0, 0.0, 0.0));
+            let v1 = b.add_vertex(Point3::new(1.0, 0.0, 0.0));
+            let v2 = b.add_vertex(Point3::new(1.0, 1.0, 0.0));
+            let v3 = b.add_vertex(Point3::new(0.0, 1.0, 0.0));
+            let line = |origin: Point3<f64>, direction: Vector3<f64>| {
+                Curve3::Line(ocad_geom::Line3::try_new(origin, direction).unwrap())
+            };
+            let edges = [
+                b.add_edge(
+                    line(Point3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 0.0, 0.0)),
+                    (0.0, 1.0),
+                    v0,
+                    v1,
+                    &tols,
+                )
+                .unwrap(),
+                b.add_edge(
+                    line(Point3::new(1.0, 0.0, 0.0), Vector3::new(0.0, 1.0, 0.0)),
+                    (0.0, 1.0),
+                    v1,
+                    v2,
+                    &tols,
+                )
+                .unwrap(),
+                b.add_edge(
+                    line(Point3::new(1.0, 1.0, 0.0), Vector3::new(-1.0, 0.0, 0.0)),
+                    (0.0, 1.0),
+                    v2,
+                    v3,
+                    &tols,
+                )
+                .unwrap(),
+                b.add_edge(
+                    line(Point3::new(0.0, 1.0, 0.0), Vector3::new(0.0, -1.0, 0.0)),
+                    (0.0, 1.0),
+                    v3,
+                    v0,
+                    &tols,
+                )
+                .unwrap(),
+            ];
+            let plane = ocad_geom::Plane::try_new(
+                Point3::origin(),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap();
+            let face = b
+                .add_face(
+                    Surface::Plane(plane),
+                    sense,
+                    vec![Loop {
+                        uses: edges
+                            .into_iter()
+                            .map(|edge| EdgeUse {
+                                edge,
+                                sense: Sense::Forward,
+                            })
+                            .collect(),
+                    }],
+                    &tols,
+                )
+                .unwrap();
+            let pcurve =
+                ocad_geom::Line2::try_new(Point2::new(0.0, 0.0), Vector2::new(1.0, 0.0)).unwrap();
+            b.add_face_pcurve(face, edges[0], Curve2::Line(pcurve), (0.0, 1.0))
+                .unwrap();
+            b.build()
+        };
+        for (sense, expect_oriented, outward_z) in [(false, true, -1.0), (true, false, 1.0)] {
+            let body = make_body(sense);
+            let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+            assert_eq!(
+                text.contains("ORIENTED_SURFACE(.F.) PLANE("),
+                expect_oriented,
+                "{text}"
+            );
+            let back = &read_bodies(&text)[0];
+            let face = FaceId(0);
+            assert_eq!(back.topo().len_faces(), 1);
+            let geometry = back.face(face).unwrap();
+            assert_eq!(geometry.sense, sense);
+            let normal = geometry.surface.parametrization_normal().unwrap();
+            let outward = back.face_outward_normal(face, normal);
+            assert!(
+                (outward - Vector3::new(0.0, 0.0, outward_z)).norm() < 1e-9,
+                "outward {outward:?}"
+            );
+            let pcurve = back
+                .face_pcurve(face, EdgeId(0))
+                .expect("loose pcurve lost");
+            let uv = pcurve.curve.point(0.5);
+            assert!((uv.x - 0.5).abs() < 1e-9 && uv.y.abs() < 1e-9, "{uv:?}");
+            let on_surface = geometry.surface.point(uv.x, uv.y).unwrap();
+            let on_edge = back.edge(EdgeId(0)).unwrap().curve.point(0.5).unwrap();
+            assert!(
+                (on_surface - on_edge).norm() < 1e-9,
+                "{on_surface:?} vs {on_edge:?}"
+            );
+        }
+        let ap203 = StepWriteOptions {
+            schema: StepSchema::Ap203,
+            ..StepWriteOptions::default()
+        };
+        let body = make_body(false);
+        assert!(matches!(
+            write_step(&[&body], &ap203),
+            Err(WriteError::UnsupportedGeometry(_))
+        ));
+    }
+
+    #[test]
+    fn loose_unwindowed_spline_face_sense_uses_oriented_complex_surface() {
+        let tols = Tolerances::spike();
+        for rational in [false, true] {
+            let weight = |w: f64| if rational { w } else { 1.0 };
+            let controls = vec![
+                Vector4::new(0.0, 0.0, 0.0, weight(1.0)),
+                Vector4::new(1.0, 0.0, 0.0, weight(2.0)),
+                Vector4::new(0.0, 1.0, 0.0, weight(1.0)),
+                Vector4::new(1.0, 1.0, 0.0, weight(1.5)),
+            ];
+            let surface = ocad_geom::BSplineSurface::try_new(
+                1,
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+                controls,
+            )
+            .unwrap();
+            let mut b = ocad_build::BodyBuilder::new();
+            b.add_face(Surface::Spline(surface), false, Vec::new(), &tols)
+                .unwrap();
+            let body = b.build();
+            let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+            assert!(
+                text.contains("GEOMETRIC_REPRESENTATION_ITEM() ORIENTED_SURFACE(.F.)")
+                    && text.contains("B_SPLINE_SURFACE(1,1,"),
+                "{text}"
+            );
+            if rational {
+                assert!(
+                    text.contains("ORIENTED_SURFACE(.F.) RATIONAL_B_SPLINE_SURFACE("),
+                    "{text}"
+                );
+            } else {
+                assert!(!text.contains("RATIONAL_B_SPLINE_SURFACE"), "{text}");
+            }
+            let back = &read_bodies(&text)[0];
+            assert_eq!(back.topo().len_faces(), 1);
+            assert!(!back.face(FaceId(0)).unwrap().sense);
+        }
+    }
+
+    #[test]
     fn round_trips_an_offset_pcurve() {
         let tols = Tolerances::spike();
         let mut b = ocad_build::BodyBuilder::new();
@@ -3625,7 +3910,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             ..Builder::default()
         };
         {
-            let mut writer = BodyWriter::new(&mut builder, 1);
+            let mut writer = BodyWriter::new(&mut builder, 1, StepSchema::Ap214);
             let line = Curve3::Line(
                 ocad_geom::Line3::try_new(Point3::origin(), Vector3::new(1.0, 0.0, 0.0)).unwrap(),
             );
