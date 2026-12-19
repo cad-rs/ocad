@@ -332,6 +332,67 @@ impl<'a> PreparedSilhouette<'a> {
     }
 }
 
+/// OCCT-style baseline sample counts along the two surface parameters for a
+/// parameter window: planar faces need two, torus 20 by 15, other swept
+/// surfaces 10 by 15, and splines `distinct_knots * degree` (at least two)
+/// scaled by the window fraction, with windows on coarse grids clamped to at
+/// least five samples.
+pub fn surface_sample_counts(
+    surface: &Surface,
+    u_range: (f64, f64),
+    v_range: (f64, f64),
+) -> (usize, usize) {
+    let distinct = |knots: &[f64]| -> usize {
+        let mut count = 0usize;
+        let mut previous: Option<f64> = None;
+        for &knot in knots {
+            if previous.is_none_or(|p| (knot - p).abs() > 1.0e-12) {
+                count += 1;
+                previous = Some(knot);
+            }
+        }
+        count
+    };
+    let (base_u, base_v) = match surface {
+        Surface::Plane(_) => (2, 2),
+        Surface::Spline(surface) => (
+            (distinct(surface.knots_u()) * surface.degree_u()).max(2),
+            (distinct(surface.knots_v()) * surface.degree_v()).max(2),
+        ),
+        Surface::Torus(_) => (20, 15),
+        Surface::Cylinder(_)
+        | Surface::Cone(_)
+        | Surface::Sphere(_)
+        | Surface::Extrusion(_)
+        | Surface::Revolution(_) => (10, 15),
+        _ => (10, 10),
+    };
+    if base_u <= 10 && base_v <= 10 {
+        return (base_u, base_v);
+    }
+    let ((du0, du1), (dv0, dv1)) = match surface {
+        Surface::Spline(surface) => surface.domain(),
+        Surface::Torus(_) => ((0.0, TAU), (0.0, TAU)),
+        _ => return (base_u, base_v),
+    };
+    let windowed = |base: usize, range: (f64, f64), domain: (f64, f64)| -> usize {
+        if base <= 10 {
+            return base;
+        }
+        let full = domain.1 - domain.0;
+        if full <= 1.0e-12 {
+            return base;
+        }
+        let ratio = ((range.1 - range.0) / full).min(1.0);
+        let count = (base as f64 * ratio) as usize;
+        count.max(5)
+    };
+    (
+        windowed(base_u, u_range, (du0, du1)),
+        windowed(base_v, v_range, (dv0, dv1)),
+    )
+}
+
 /// Extracts view-dependent silhouette curves from every face of `body`.
 ///
 /// The returned curves are ordered by face and within each face by curve
@@ -3409,6 +3470,98 @@ mod tests {
         assert!(
             (length - expected).abs() < 0.01 * expected,
             "length {length} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn occt_gtest_spline_sampling_and_edge_on_projection() {
+        use nalgebra::Vector4;
+        use ocad_geom::BSplineSurface;
+
+        let a_y = [0.0, 0.25, -0.25, 0.0];
+        let controls: Vec<Vector4<f64>> = (0..2)
+            .flat_map(|j| (0..4).map(move |i| Vector4::new(i as f64 / 3.0, a_y[i], j as f64, 1.0)))
+            .collect();
+        let knots_u = vec![0.0; 4]
+            .into_iter()
+            .chain(vec![1.0; 4])
+            .collect::<Vec<f64>>();
+        let knots_v = vec![0.0, 0.0, 1.0, 1.0];
+        let surface = BSplineSurface::try_new(3, 1, knots_u, knots_v, controls).unwrap();
+        assert_eq!((surface.degree_u(), surface.degree_v()), (3, 1));
+        assert_eq!(surface.domain(), ((0.0, 1.0), (0.0, 1.0)));
+
+        let spline = Surface::Spline(surface.clone());
+        let original_box = surface_sample_counts(&spline, (0.0, 1.0), (0.0, 1.0));
+        assert_eq!(original_box, (6, 2));
+
+        // Degree elevation to (6, 11) and knot-domain change to [-2,6] x
+        // [100,104], as in the reference surface test.
+        let mut elevated = surface.clone();
+        elevated.increase_degree_u(6).unwrap();
+        elevated.increase_degree_v(11).unwrap();
+        let mapped_u: Vec<f64> = elevated.knots_u().iter().map(|k| -2.0 + 8.0 * k).collect();
+        let mapped_v: Vec<f64> = elevated.knots_v().iter().map(|k| 100.0 + 4.0 * k).collect();
+        let high = BSplineSurface::try_new(6, 11, mapped_u, mapped_v, elevated.controls().to_vec())
+            .unwrap();
+        assert_eq!(high.degree_u(), 6);
+        assert_eq!(high.degree_v(), 11);
+        assert_eq!(high.domain(), ((-2.0, 6.0), (100.0, 104.0)));
+        let high_surface = Surface::Spline(high.clone());
+        let usamples = 2 * 6;
+        let vsamples = 2 * 11;
+        assert_eq!(
+            surface_sample_counts(&high_surface, (-2.0, 6.0), (100.0, 104.0)),
+            (usamples, vsamples)
+        );
+        assert_eq!(
+            surface_sample_counts(&high_surface, (-2.0, 2.0), (102.0, 104.0)),
+            (usamples / 2, vsamples / 2)
+        );
+        assert_eq!(
+            surface_sample_counts(&high_surface, (-2.0, -1.5), (100.0, 100.25)),
+            (5, 5)
+        );
+        assert_eq!(
+            surface_sample_counts(&high_surface, (-4.0, 8.0), (98.0, 106.0)),
+            (usamples, vsamples)
+        );
+
+        // Geometry survives elevation and knot-domain rescaling.
+        for &(u, v) in &[(0.0, 0.0), (0.25, 0.5), (0.5, 0.75), (1.0, 1.0)] {
+            let before = surface.point(u, v).unwrap();
+            let after = high.point(-2.0 + 8.0 * u, 100.0 + 4.0 * v).unwrap();
+            assert!(
+                (before - after).norm() < 1.0e-9,
+                "geometry moved: {before:?} {after:?}"
+            );
+        }
+
+        // Edge-on projection: every pole row collapses along the projection
+        // axis, so the whole boundary is the silhouette.
+        let params = SilhouetteParams::new(0.01, 32);
+        let region = rectangle_region(0.0, 1.0, 0.0, 1.0);
+        let curves = surfaces_curves(&spline, &region, View::Parallel(Vector3::z()), &params);
+        assert!(!curves.is_empty(), "edge-on spline silhouette missing");
+        for curve in &curves {
+            for pair in curve.windows(2) {
+                assert!((pair[0].0 - pair[1].0).norm() > 0.0);
+            }
+            for (point, _) in curve {
+                assert!((-1.0e-6..=1.0 + 1.0e-6).contains(&point.z));
+                assert!(point.x.abs() <= 1.0 + 1.0e-6);
+            }
+        }
+        let high_region = rectangle_region(-2.0, 6.0, 100.0, 104.0);
+        let high_curves = surfaces_curves(
+            &high_surface,
+            &high_region,
+            View::Parallel(Vector3::z()),
+            &params,
+        );
+        assert!(
+            !high_curves.is_empty(),
+            "elevated edge-on spline silhouette missing"
         );
     }
 }

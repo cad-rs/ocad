@@ -55,6 +55,7 @@ pub use lod::{LodSelector, TessellationPlan};
 pub use prepared::{FaceTaskOutput, PreparedTessellation, sample_edge_parameters};
 pub use silhouette::{
     PreparedSilhouette, SilhouetteCurve, SilhouetteParams, SilhouetteView, silhouette_lines,
+    surface_sample_counts,
 };
 
 #[cfg(test)]
