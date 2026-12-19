@@ -1176,6 +1176,56 @@ pub(crate) fn face_set_records_resolve(file: &MappedFile, set_id: u64) -> bool {
         .all(|face_id| face_records_resolve(file, &records, *face_id))
 }
 
+/// Resolves an `ORIENTED_EDGE` chain (nested oriented edges are legal) to
+/// its underlying `EDGE_CURVE` and the combined traversal parity.
+fn resolve_oriented_edge<'a>(
+    records: &RecordIndex<'a>,
+    id: u64,
+) -> Option<(&'a EdgeCurveRecord, bool)> {
+    let mut current = id;
+    let mut forward = true;
+    let mut seen = BTreeSet::new();
+    for _ in 0..32 {
+        if !seen.insert(current) {
+            return None;
+        }
+        if let Some(oriented) = records.oriented_edges.get(&current) {
+            if !oriented.orientation {
+                forward = !forward;
+            }
+            current = oriented.element;
+            continue;
+        }
+        return records
+            .edge_curves
+            .get(&current)
+            .map(|edge| (*edge, forward));
+    }
+    None
+}
+
+/// Resolves an `ORIENTED_EDGE` chain against the flat file lists to its
+/// underlying `EDGE_CURVE` id.
+fn resolve_oriented_edge_id(file: &MappedFile, id: u64) -> Option<u64> {
+    let mut current = id;
+    let mut seen = BTreeSet::new();
+    for _ in 0..32 {
+        if !seen.insert(current) {
+            return None;
+        }
+        if let Some(oriented) = file.oriented_edges.iter().find(|edge| edge.id == current) {
+            current = oriented.element;
+            continue;
+        }
+        return file
+            .edge_curves
+            .iter()
+            .any(|edge| edge.id == current)
+            .then_some(current);
+    }
+    None
+}
+
 fn face_records_resolve(file: &MappedFile, records: &RecordIndex<'_>, face_id: u64) -> bool {
     let Some((face, _)) = resolve_face_use(records, face_id) else {
         return false;
@@ -1198,10 +1248,7 @@ fn face_records_resolve(file: &MappedFile, records: &RecordIndex<'_>, face_id: u
         };
         if let Some(loop_record) = records.loops.get(&bound.bound) {
             for oe in &loop_record.edges {
-                let Some(oriented) = records.oriented_edges.get(oe) else {
-                    return false;
-                };
-                let Some(edge) = records.edge_curves.get(&oriented.element) else {
+                let Some((edge, _)) = resolve_oriented_edge(records, *oe) else {
                     return false;
                 };
                 for vertex in [edge.start, edge.end] {
@@ -1536,11 +1583,11 @@ fn build_face_groups_body(
             };
             if let Some(loop_record) = records.loops.get(&bound.bound) {
                 for oe in &loop_record.edges {
-                    let Some(oriented) = records.oriented_edges.get(oe) else {
+                    let Some((edge, _)) = resolve_oriented_edge(&records, *oe) else {
                         return Err(BrepError::Missing("oriented edge"));
                     };
-                    if !edge_ids.contains(&oriented.element) {
-                        edge_ids.push(oriented.element);
+                    if !edge_ids.contains(&edge.id) {
+                        edge_ids.push(edge.id);
                     }
                 }
             } else if let Some(poly_loop) = records.poly_loops.get(&bound.bound) {
@@ -1752,21 +1799,19 @@ fn build_face_groups_body(
                     .get(&bound.bound)
                     .ok_or(BrepError::Missing("loop"))?;
                 for oe in &loop_record.edges {
-                    let oriented = records
-                        .oriented_edges
-                        .get(oe)
+                    let (edge_record, chain_forward) = resolve_oriented_edge(&records, *oe)
                         .ok_or(BrepError::Missing("oriented edge"))?;
                     let edge = edge_map
-                        .get(&oriented.element)
+                        .get(&edge_record.id)
                         .copied()
                         .ok_or(BrepError::Missing("edge"))?;
                     let topo_agrees = *edge_topo_agrees
-                        .get(&oriented.element)
+                        .get(&edge_record.id)
                         .ok_or(BrepError::Missing("edge"))?;
                     let forward = if topo_agrees {
-                        oriented.orientation
+                        chain_forward
                     } else {
-                        !oriented.orientation
+                        !chain_forward
                     };
                     uses.push(EdgeUse {
                         edge,
@@ -2059,11 +2104,7 @@ fn edge_based_wireframe_body(
             continue;
         };
         for &edge_id in &set.edges {
-            let record_id = if file.edge_curves.iter().any(|edge| edge.id == edge_id) {
-                edge_id
-            } else if let Some(oriented) = file.oriented_edges.iter().find(|o| o.id == edge_id) {
-                oriented.element
-            } else {
+            let Some(record_id) = resolve_oriented_edge_id(file, edge_id) else {
                 continue;
             };
             if !seen.insert(record_id) {
@@ -2172,13 +2213,7 @@ pub fn shell_based_wireframe_model_body(
             for &loop_id in &shell.loops {
                 if let Some(loop_record) = file.loops.iter().find(|l| l.id == loop_id) {
                     for &edge_id in &loop_record.edges {
-                        let record_id = if file.edge_curves.iter().any(|e| e.id == edge_id) {
-                            edge_id
-                        } else if let Some(oriented) =
-                            file.oriented_edges.iter().find(|o| o.id == edge_id)
-                        {
-                            oriented.element
-                        } else {
+                        let Some(record_id) = resolve_oriented_edge_id(file, edge_id) else {
                             continue;
                         };
                         if !seen.insert(record_id) {
@@ -8380,6 +8415,100 @@ ENDSEC;\nEND-ISO-10303-21;\n"
                 "outward {outward:?}"
             );
         }
+    }
+
+    #[test]
+    fn negative_major_torus_reverses_trimmed_face_sense() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=TOROIDAL_SURFACE('',#4,2.,0.5);\n\
+#6=RECTANGULAR_TRIMMED_SURFACE('',#5,0.,1.5707963267948966,0.,1.5707963267948966,.T.,.T.);\n\
+#7=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#8=AXIS2_PLACEMENT_3D('',#7,#2,#3);\n\
+#9=TOROIDAL_SURFACE('',#8,-2.,0.5);\n\
+#10=RECTANGULAR_TRIMMED_SURFACE('',#9,0.,1.5707963267948966,0.,1.5707963267948966,.T.,.T.);\n\
+#11=CARTESIAN_POINT('',(20.,0.,0.));\n\
+#12=AXIS2_PLACEMENT_3D('',#11,#2,#3);\n\
+#13=TOROIDAL_SURFACE('',#12,-2.,0.5);\n\
+#14=RECTANGULAR_TRIMMED_SURFACE('',#13,0.,1.5707963267948966,0.,1.5707963267948966,.F.,.T.);\n\
+#15=GEOMETRIC_SET('',(#6,#10,#14));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let body = loose_body_from_text(text, 15);
+        assert_eq!(body.topo().len_faces(), 3);
+        assert!(body.face(FaceId(0)).unwrap().sense);
+        assert!(!body.face(FaceId(1)).unwrap().sense);
+        // RTS usense false flips once more on top of the negative radius.
+        assert!(body.face(FaceId(2)).unwrap().sense);
+        let back = roundtrip_loose(&body);
+        assert!(back.face(FaceId(0)).unwrap().sense);
+        assert!(!back.face(FaceId(1)).unwrap().sense);
+        assert!(back.face(FaceId(2)).unwrap().sense);
+    }
+
+    #[test]
+    fn nested_oriented_edges_preserve_loop_traversal() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#3=CARTESIAN_POINT('',(2.,1.,0.));\n\
+#4=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#5=VERTEX_POINT('',#1);\n\
+#6=VERTEX_POINT('',#2);\n\
+#7=VERTEX_POINT('',#3);\n\
+#8=VERTEX_POINT('',#4);\n\
+#9=DIRECTION('',(1.,0.,0.));\n\
+#10=VECTOR('',#9,1.);\n\
+#11=LINE('',#1,#10);\n\
+#12=EDGE_CURVE('',#5,#6,#11,.T.);\n\
+#13=DIRECTION('',(0.,1.,0.));\n\
+#14=VECTOR('',#13,1.);\n\
+#15=LINE('',#2,#14);\n\
+#16=EDGE_CURVE('',#6,#7,#15,.T.);\n\
+#17=DIRECTION('',(-1.,0.,0.));\n\
+#18=VECTOR('',#17,1.);\n\
+#19=LINE('',#3,#18);\n\
+#20=EDGE_CURVE('',#7,#8,#19,.T.);\n\
+#21=DIRECTION('',(0.,-1.,0.));\n\
+#22=VECTOR('',#21,1.);\n\
+#23=LINE('',#4,#22);\n\
+#24=EDGE_CURVE('',#8,#5,#23,.T.);\n\
+#25=ORIENTED_EDGE('',*,*,#12,.T.);\n\
+#26=ORIENTED_EDGE('',*,*,#16,.F.);\n\
+#27=ORIENTED_EDGE('',*,*,#26,.F.);\n\
+#28=ORIENTED_EDGE('',*,*,#20,.T.);\n\
+#29=ORIENTED_EDGE('',*,*,#24,.T.);\n\
+#30=EDGE_LOOP('',(#25,#27,#28,#29));\n\
+#31=FACE_OUTER_BOUND('',#30,.T.);\n\
+#32=DIRECTION('',(0.,0.,1.));\n\
+#33=AXIS2_PLACEMENT_3D('',#1,#32,#9);\n\
+#34=PLANE('',#33);\n\
+#35=FACE_SURFACE('',(#31),#34,.T.);\n\
+#36=OPEN_SHELL('',(#35));\n\
+#37=SHELL_BASED_SURFACE_MODEL('',(#36));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert!(shell_records_resolve(&file, 36));
+        let sheet = shell_model_body(&file, 37, &Tolerances::spike()).unwrap();
+        assert_eq!(sheet.topo().len_faces(), 1);
+        assert_eq!(sheet.topo().len_edges(), 4);
+        let loops = sheet.topo().face_loops(FaceId(0)).unwrap();
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].uses.len(), 4);
+        assert!(loops[0].uses.iter().all(|u| u.sense.is_forward()));
+        let area = ocad_topoalgo::measure::face_area(
+            &sheet,
+            &FaceUse {
+                face: FaceId(0),
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        assert!((area - 2.0).abs() < 1e-9, "area {area}");
     }
 
     #[test]

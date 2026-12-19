@@ -3924,13 +3924,20 @@ impl GeometryMapper {
         let position = ref_id(params.get(1))?;
         // Some writers push a spindle torus through a negative major radius
         // (outside the schema's positive-measure rule); the reference maps
-        // both radii through their absolute value, so the sign never
-        // reaches the kernel.
-        let major = arg_num(params, 2)?.abs() * self.units.length_to_mm;
+        // both radii through their absolute value and reads the negative
+        // major radius as a reversed face orientation, so keep the sign as
+        // a surface-normal flip while the kernel carries the absolute radii.
+        let raw_major = arg_num(params, 2)?;
+        let major = raw_major.abs() * self.units.length_to_mm;
         let minor = arg_num(params, 3)?.abs() * self.units.length_to_mm;
         let frame = self.frame_of(position)?;
         let torus = Torus::try_new(frame.origin, frame.x, frame.y, frame.z, major, minor)
             .map_err(|_| Skip::Bad("torus did not validate"))?;
+        if raw_major < 0.0 {
+            self.file.model.flipped_surfaces.insert(id);
+        } else {
+            self.file.model.flipped_surfaces.remove(&id);
+        }
         self.built
             .insert(id, Built::Surface(MappedSurface::Torus(torus)));
         Ok(())
@@ -8667,5 +8674,25 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             (*distance + 2.0).abs() < 1e-12,
             "offset distance {distance}"
         );
+    }
+
+    #[test]
+    fn negative_major_torus_flips_surface_and_trimmed_orientation() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=TOROIDAL_SURFACE('',#4,2.,0.5);\n\
+#6=TOROIDAL_SURFACE('',#4,-2.,0.5);\n\
+#7=RECTANGULAR_TRIMMED_SURFACE('',#6,0.,1.,0.,1.,.T.,.T.);\n\
+#8=(ORIENTED_SURFACE(.F.) TOROIDAL_SURFACE(#4,-2.,0.5) SURFACE() GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM(''));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert!(!file.surface_flipped(5));
+        assert!(file.surface_flipped(6));
+        assert!(file.surface_flipped(7));
+        assert!(!file.surface_flipped(8));
     }
 }
