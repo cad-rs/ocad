@@ -1857,6 +1857,66 @@ pub(crate) fn operator_fields(entity: &Entity, field_count: usize) -> Option<&[P
     (fields.len() == field_count).then_some(fields)
 }
 
+/// The five transformation-operator attribute slots, whether the file
+/// writes a simple instance or splits them across the complex components
+/// (`CARTESIAN_TRANSFORMATION_OPERATOR` holds axis1, axis2, local_origin and
+/// scale; the 3D subtype group holds axis3).
+pub(crate) struct OperatorAttributes {
+    pub(crate) axis1: Option<Param>,
+    pub(crate) axis2: Option<Param>,
+    pub(crate) origin: Option<Param>,
+    pub(crate) scale: Option<Param>,
+    pub(crate) axis3: Option<Param>,
+}
+
+/// Reads the four or five operator attributes for a 2D or 3D operator.
+/// Complex instances split the inherited `axis1`, `axis2`, `local_origin`
+/// and `scale` into their base component and keep `axis3` in the 3D
+/// component (the 2D component adds no attributes); simple instances carry
+/// all of them in one attribute list after the inherited name labels.
+pub(crate) fn operator_attributes(
+    entity: &Entity,
+    file: &MappedFile,
+    dim: usize,
+) -> Option<OperatorAttributes> {
+    if let Some(groups) = file.complex_groups.get(&entity.id) {
+        let base = groups
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("cartesian_transformation_operator"))?
+            .1
+            .as_slice();
+        let subtype_name = match dim {
+            2 => "cartesian_transformation_operator_2d",
+            3 => "cartesian_transformation_operator_3d",
+            _ => return None,
+        };
+        let subtype = groups
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(subtype_name))?
+            .1
+            .as_slice();
+        if base.len() < 4 {
+            return None;
+        }
+        let base = &base[base.len() - 4..];
+        return Some(OperatorAttributes {
+            axis1: Some(base[0].clone()),
+            axis2: Some(base[1].clone()),
+            origin: Some(base[2].clone()),
+            scale: Some(base[3].clone()),
+            axis3: (dim == 3).then(|| subtype.last().cloned()).flatten(),
+        });
+    }
+    let fields = operator_fields(entity, if dim == 3 { 5 } else { 4 })?;
+    Some(OperatorAttributes {
+        axis1: fields.first().cloned(),
+        axis2: fields.get(1).cloned(),
+        origin: fields.get(2).cloned(),
+        scale: fields.get(3).cloned(),
+        axis3: fields.get(4).cloned(),
+    })
+}
+
 /// A proper similarity transform parsed from a
 /// `CARTESIAN_TRANSFORMATION_OPERATOR_3D`: `p' = translation + scale * R * p`
 /// with a right-handed orthonormal rotation.
@@ -1990,18 +2050,19 @@ pub(crate) fn parse_similarity_operator(
     {
         return Err("not a placement operator");
     }
-    let params = operator_fields(entity, 5).ok_or("invalid placement operator attributes")?;
-    let axis1 = operator_axis(params.first(), file)?;
-    let axis2 = operator_axis(params.get(1), file)?;
-    let axis3 = operator_axis(params.get(4), file)?;
-    let origin = match params.get(2).and_then(|p| ref_id(Some(p)).ok()) {
+    let attrs =
+        operator_attributes(entity, file, 3).ok_or("invalid placement operator attributes")?;
+    let axis1 = operator_axis(attrs.axis1.as_ref(), file)?;
+    let axis2 = operator_axis(attrs.axis2.as_ref(), file)?;
+    let axis3 = operator_axis(attrs.axis3.as_ref(), file)?;
+    let origin = match attrs.origin.as_ref().and_then(|p| ref_id(Some(p)).ok()) {
         Some(id) => match file.model.point(id) {
             Some(MappedPoint::P3(p)) => *p,
             _ => return Err("unresolved placement operator origin"),
         },
         None => return Err("unresolved placement operator origin"),
     };
-    let scale = match params.get(3) {
+    let scale = match attrs.scale.as_ref() {
         Some(Param::Real(value)) => *value,
         Some(Param::Int(value)) => *value as f64,
         _ => 1.0,

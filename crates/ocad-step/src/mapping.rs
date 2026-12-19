@@ -6,11 +6,11 @@
 //! defines where that frame lands in the referring representation, so the
 //! resolved transform is `target * origin^-1` (the same composition the
 //! reference readers apply to mapped items). 3D targets may be an axis
-//! placement or a rigid cartesian transformation operator (with one, two or
-//! three inherited name labels); 2D axis placements and 2D transformation
-//! operators resolve too, carrying uniform scale and reflections. Other
-//! placement forms stay recorded with their references and no resolved
-//! transform.
+//! placement or a rigid cartesian transformation operator (simple or split
+//! across complex components, with one, two or three inherited name labels);
+//! 2D axis placements and 2D transformation operators resolve too, carrying
+//! uniform scale and reflections. Other placement forms stay recorded with
+//! their references and no resolved transform.
 
 use std::collections::BTreeMap;
 
@@ -172,7 +172,7 @@ fn placement_frame_2d(
     {
         return None;
     }
-    let params = crate::assembly::operator_fields(entity, 4)?;
+    let attrs = crate::assembly::operator_attributes(entity, file, 2)?;
     let axis = |slot: Option<&Param>| -> Option<Option<Vector2<f64>>> {
         match slot {
             None | Some(Param::Unset) | Some(Param::Derived) => Some(None),
@@ -183,9 +183,9 @@ fn placement_frame_2d(
             _ => None,
         }
     };
-    let axis1 = axis(params.first())?;
-    let axis2 = axis(params.get(1))?;
-    let scale = match params.get(3) {
+    let axis1 = axis(attrs.axis1.as_ref())?;
+    let axis2 = axis(attrs.axis2.as_ref())?;
+    let scale = match attrs.scale.as_ref() {
         Some(Param::Real(value)) => *value,
         Some(Param::Int(value)) => *value as f64,
         _ => 1.0,
@@ -193,7 +193,7 @@ fn placement_frame_2d(
     if !scale.is_finite() || scale <= 0.0 {
         return None;
     }
-    let origin_id = params.get(2).and_then(|param| match param {
+    let origin_id = attrs.origin.as_ref().and_then(|param| match param {
         Param::Reference(id) => Some(*id),
         _ => None,
     })?;
@@ -580,6 +580,75 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             written.contains("CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#"),
             "{written}"
         );
+        let back = parse_text(&written);
+        assert_eq!(back.mappings(), file.mappings());
+    }
+
+    #[test]
+    fn mapped_items_accept_complex_transformation_operator_components() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,1.,0.));\n\
+#3=DIRECTION('',(-1.,0.,0.));\n\
+#4=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#5=DIRECTION('',(0.,0.,1.));\n\
+#6=( CARTESIAN_TRANSFORMATION_OPERATOR(#2,#3,#4,1.) CARTESIAN_TRANSFORMATION_OPERATOR_3D(#5) FUNCTIONALLY_DEFINED_TRANSFORMATION('','') GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('') );\n\
+#7=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#8=DIRECTION('',(0.,0.,1.));\n\
+#9=DIRECTION('',(1.,0.,0.));\n\
+#10=AXIS2_PLACEMENT_3D('',#7,#8,#9);\n\
+#11=SHAPE_REPRESENTATION('src',(),$);\n\
+#12=REPRESENTATION_MAP(#10,#11);\n\
+#13=MAPPED_ITEM('complex3d',#12,#6);\n\
+#14=CARTESIAN_POINT('',(1.,2.));\n\
+#15=DIRECTION('',(1.,0.));\n\
+#16=AXIS2_PLACEMENT_2D('',#14,#15);\n\
+#17=CARTESIAN_POINT('',(5.,2.));\n\
+#18=DIRECTION('',(0.,1.));\n\
+#19=( CARTESIAN_TRANSFORMATION_OPERATOR(#18,$,#17,2.) CARTESIAN_TRANSFORMATION_OPERATOR_2D() FUNCTIONALLY_DEFINED_TRANSFORMATION('','') GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('') );\n\
+#20=GEOMETRICALLY_BOUNDED_2D_WIREFRAME_REPRESENTATION('src2',(),$);\n\
+#21=REPRESENTATION_MAP(#16,#20);\n\
+#22=MAPPED_ITEM('complex2d',#21,#19);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let mappings = file.mappings();
+        let item = mappings
+            .mapped_items
+            .iter()
+            .find(|item| item.entity_id == 13)
+            .unwrap();
+        let MappingTransform::ThreeD(transform) = item.transform.unwrap() else {
+            panic!("expected complex 3D operator transform");
+        };
+        let p = transform.apply_point(nalgebra::Point3::new(1.0, 0.0, 0.0));
+        assert!(
+            (p - nalgebra::Point3::new(10.0, 1.0, 0.0)).norm() < 1e-12,
+            "{p:?}"
+        );
+        let item = mappings
+            .mapped_items
+            .iter()
+            .find(|item| item.entity_id == 22)
+            .unwrap();
+        let MappingTransform::TwoD(transform) = item.transform.unwrap() else {
+            panic!("expected complex 2D operator transform");
+        };
+        assert!((transform.scale - 2.0).abs() < 1e-12);
+        let origin = transform.apply(Point2::new(1.0, 2.0));
+        assert!(
+            (origin - Point2::new(5.0, 2.0)).norm() < 1e-12,
+            "{origin:?}"
+        );
+        let offset = transform.apply(Point2::new(2.0, 2.0));
+        assert!(
+            (offset - Point2::new(5.0, 4.0)).norm() < 1e-12,
+            "{offset:?}"
+        );
+        let written = crate::mapping_write::write_mapping_step(
+            mappings,
+            &crate::write::StepWriteOptions::default(),
+        )
+        .unwrap();
         let back = parse_text(&written);
         assert_eq!(back.mappings(), file.mappings());
     }

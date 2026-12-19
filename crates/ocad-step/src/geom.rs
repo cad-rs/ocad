@@ -3350,11 +3350,11 @@ impl GeometryMapper {
                 "point replica transformation is not a 2D operator",
             ));
         }
-        let params = crate::assembly::operator_fields(&operator, 4)
+        let attrs = crate::assembly::operator_attributes(&operator, &self.file, 2)
             .ok_or(Skip::Bad("invalid 2D operator attributes"))?;
-        let axis1 = self.replica_axis_2d(params.first())?;
-        let axis2 = self.replica_axis_2d(params.get(1))?;
-        let origin_id = match params.get(2) {
+        let axis1 = self.replica_axis_2d(attrs.axis1.as_ref())?;
+        let axis2 = self.replica_axis_2d(attrs.axis2.as_ref())?;
+        let origin_id = match attrs.origin.as_ref() {
             Some(Param::Reference(id)) => *id,
             _ => return Err(Skip::Bad("unresolved 2D operator origin")),
         };
@@ -3362,7 +3362,7 @@ impl GeometryMapper {
             MappedPoint::P2(point) => point,
             MappedPoint::P3(_) => return Err(Skip::Bad("2D operator origin is not 2D")),
         };
-        let scale = match params.get(3) {
+        let scale = match attrs.scale.as_ref() {
             Some(Param::Real(value)) => *value,
             Some(Param::Int(value)) => *value as f64,
             _ => 1.0,
@@ -4972,12 +4972,12 @@ impl GeometryMapper {
         {
             return Err(Skip::Bad("replica transformation is not a 3D operator"));
         }
-        let params = crate::assembly::operator_fields(&operator, 5)
+        let attrs = crate::assembly::operator_attributes(&operator, &self.file, 3)
             .ok_or(Skip::Bad("invalid replica operator attributes"))?;
-        let axis1 = self.replica_operator_axis(params.first())?;
-        let axis2 = self.replica_operator_axis(params.get(1))?;
-        let axis3 = self.replica_operator_axis(params.get(4))?;
-        let origin_id = params.get(2).and_then(|param| match param {
+        let axis1 = self.replica_operator_axis(attrs.axis1.as_ref())?;
+        let axis2 = self.replica_operator_axis(attrs.axis2.as_ref())?;
+        let axis3 = self.replica_operator_axis(attrs.axis3.as_ref())?;
+        let origin_id = attrs.origin.as_ref().and_then(|param| match param {
             Param::Reference(id) => Some(*id),
             _ => None,
         });
@@ -4988,7 +4988,7 @@ impl GeometryMapper {
             MappedPoint::P3(point) => point,
             MappedPoint::P2(_) => return Err(Skip::Bad("replica operator origin is 2D")),
         };
-        let scale = match params.get(3) {
+        let scale = match attrs.scale.as_ref() {
             Some(Param::Real(value)) => *value,
             Some(Param::Int(value)) => *value as f64,
             _ => 1.0,
@@ -7209,6 +7209,37 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
             }
             other => panic!("expected sphere, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn replicas_accept_complex_transformation_operator_components() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(1.,0.,0.));\n\
+#3=VECTOR('',#2,1.);\n\
+#4=LINE('',#1,#3);\n\
+#5=CARTESIAN_POINT('',(5.,0.,0.));\n\
+#6=( CARTESIAN_TRANSFORMATION_OPERATOR($,$,#5,2.) CARTESIAN_TRANSFORMATION_OPERATOR_3D($) FUNCTIONALLY_DEFINED_TRANSFORMATION('','') GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('') );\n\
+#7=CURVE_REPLICA('',#4,#6);\n\
+#8=CARTESIAN_POINT('',(1.,2.));\n\
+#9=DIRECTION('',(0.,1.));\n\
+#10=CARTESIAN_POINT('',(3.,0.));\n\
+#11=( CARTESIAN_TRANSFORMATION_OPERATOR(#9,$,#10,2.) CARTESIAN_TRANSFORMATION_OPERATOR_2D() FUNCTIONALLY_DEFINED_TRANSFORMATION('','') GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('') );\n\
+#12=POINT_REPLICA('',#8,#11);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        match file.model.curve(7).unwrap() {
+            MappedCurve::Line(line, magnitude) => {
+                assert!((line.origin() - Point3::new(5.0, 0.0, 0.0)).norm() < 1e-12);
+                assert!((*magnitude - 2.0).abs() < 1e-12);
+            }
+            other => panic!("expected line, got {other:?}"),
+        }
+        assert_eq!(
+            file.model.point(12),
+            Some(&MappedPoint::P2(Point2::new(-1.0, 2.0)))
+        );
     }
 
     /// `PARABOLA` and `HYPERBOLA` map through their placements: the 3D
