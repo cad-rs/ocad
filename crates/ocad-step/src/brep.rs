@@ -1399,11 +1399,12 @@ fn copy_topology(
 struct FaceUseRef<'a> {
     face: &'a FaceRecord,
     flip: bool,
+    surface_flipped: bool,
 }
 
 impl FaceUseRef<'_> {
     fn same_sense(self) -> bool {
-        self.face.same_sense ^ self.flip
+        self.face.same_sense ^ self.flip ^ self.surface_flipped
     }
 }
 
@@ -1510,7 +1511,12 @@ fn build_face_groups_body(
             let key = (face.id, flip);
             if let std::collections::btree_map::Entry::Vacant(entry) = face_index.entry(key) {
                 entry.insert(faces.len());
-                faces.push(FaceUseRef { face, flip });
+                let surface_flipped = face.surface != 0 && file.model.surface_flipped(face.surface);
+                faces.push(FaceUseRef {
+                    face,
+                    flip,
+                    surface_flipped,
+                });
             }
             resolved_faces.push(key);
         }
@@ -2340,9 +2346,11 @@ fn loose_loop_area(body: &Body, lp: &Loop) -> f64 {
 
 /// Builds a face over a surface's full natural patch (or the rectangular
 /// window of a trimmed surface carrier) as a four-edge boundary loop.
+#[allow(clippy::too_many_arguments)]
 fn add_natural_spline_face(
     spline: &ocad_geom::BSplineSurface,
     window: Option<(f64, f64, f64, f64)>,
+    flipped: bool,
     t: &Tolerances,
     precision: f64,
     builder: &mut BodyBuilder,
@@ -2404,6 +2412,7 @@ fn add_natural_spline_face(
             (top_curve, top_range),
             (left_curve, left_range),
         ],
+        flipped,
         t,
         precision,
         builder,
@@ -2419,6 +2428,7 @@ fn add_natural_face_from_sides(
     surface: Surface,
     window: Option<(f64, f64, f64, f64)>,
     sides: [(Curve3, (f64, f64)); 4],
+    flipped: bool,
     t: &Tolerances,
     precision: f64,
     builder: &mut BodyBuilder,
@@ -2429,7 +2439,7 @@ fn add_natural_face_from_sides(
     for (curve, range) in sides {
         edges.push(add_loose_edge(builder, vertices, curve, range, precision)?);
     }
-    let uses = vec![
+    let mut uses = vec![
         EdgeUse {
             edge: edges[0],
             sense: Sense::Forward,
@@ -2447,7 +2457,17 @@ fn add_natural_face_from_sides(
             sense: Sense::Reversed,
         },
     ];
-    let face_id = add_face_best_effort(builder, surface, true, vec![Loop { uses }], t)?;
+    if flipped {
+        uses = uses
+            .into_iter()
+            .rev()
+            .map(|use_| EdgeUse {
+                edge: use_.edge,
+                sense: use_.sense.flipped(),
+            })
+            .collect();
+    }
+    let face_id = add_face_best_effort(builder, surface, !flipped, vec![Loop { uses }], t)?;
     if let Some(w) = window {
         builder
             .set_face_window(face_id, Some(w))
@@ -2506,10 +2526,11 @@ fn add_bounded_surface_face(
     let Some(mapped) = file.model.surface(surface_id) else {
         return Ok(());
     };
+    let flipped = file.model.surface_flipped(surface_id);
     if let MappedSurface::Spline(spline) = mapped {
         let window = file.surface_window(surface_id);
         return add_natural_spline_face(
-            spline, window, t, precision, builder, vertices, face_infos,
+            spline, window, flipped, t, precision, builder, vertices, face_infos,
         );
     }
     let Some(window @ (a, b, c, d)) = file.surface_window(surface_id) else {
@@ -2713,6 +2734,7 @@ fn add_bounded_surface_face(
         surface,
         Some(window),
         sides,
+        flipped,
         t,
         precision,
         builder,
@@ -2767,6 +2789,7 @@ fn add_curve_bounded_face(
 ) -> Result<(), BrepError> {
     let surface = kernel_surface(file, record.basis_surface, &mut Vec::new())?;
     let window = file.surface_window(record.basis_surface);
+    let flipped = file.model.surface_flipped(record.basis_surface);
     let factors = pcurve_unit_factors(file, record.basis_surface);
     let mut loops = Vec::new();
     let mut outer_marks = Vec::new();
@@ -2816,7 +2839,7 @@ fn add_curve_bounded_face(
         if record.implicit_outer {
             if let Surface::Spline(spline) = &surface {
                 add_natural_spline_face(
-                    spline, window, t, precision, builder, vertices, face_infos,
+                    spline, window, flipped, t, precision, builder, vertices, face_infos,
                 )?;
             }
         }
@@ -2840,7 +2863,7 @@ fn add_curve_bounded_face(
             outer[best] = true;
         }
     }
-    let face_id = add_face_best_effort(builder, surface, true, loops, t)?;
+    let face_id = add_face_best_effort(builder, surface, !flipped, loops, t)?;
     if let Some(w) = window {
         builder
             .set_face_window(face_id, Some(w))
@@ -2929,7 +2952,9 @@ fn add_loose_element(
         if file.surface_window(element).is_some() {
             add_bounded_surface_face(file, element, t, precision, builder, vertices, face_infos)?;
         } else if let MappedSurface::Spline(spline) = surface.clone() {
-            add_natural_spline_face(&spline, None, t, precision, builder, vertices, face_infos)?;
+            add_natural_spline_face(
+                &spline, None, false, t, precision, builder, vertices, face_infos,
+            )?;
         }
         return Ok(());
     }
@@ -8241,6 +8266,75 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let back = roundtrip_loose(&body);
         assert_eq!(back.topo().len_faces(), 4);
         assert_eq!(back.topo().len_edges(), 16);
+    }
+
+    #[test]
+    fn rectangular_trimmed_surface_senses_flip_face_normals() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=RECTANGULAR_TRIMMED_SURFACE('',#5,0.,2.,0.,1.,.F.,.T.);\n\
+#7=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#8=AXIS2_PLACEMENT_3D('',#7,#2,#3);\n\
+#9=PLANE('',#8);\n\
+#10=RECTANGULAR_TRIMMED_SURFACE('',#9,0.,2.,0.,1.,.F.,.F.);\n\
+#11=CARTESIAN_POINT('',(20.,0.,0.));\n\
+#12=AXIS2_PLACEMENT_3D('',#11,#2,#3);\n\
+#13=CYLINDRICAL_SURFACE('',#12,1.);\n\
+#14=RECTANGULAR_TRIMMED_SURFACE('',#13,0.,1.5707963267948966,0.,2.,.F.,.T.);\n\
+#15=CARTESIAN_POINT('',(30.,0.,0.));\n\
+#16=AXIS2_PLACEMENT_3D('',#15,#2,#3);\n\
+#17=TOROIDAL_SURFACE('',#16,2.,0.5);\n\
+#18=RECTANGULAR_TRIMMED_SURFACE('',#17,0.,1.5707963267948966,0.,1.5707963267948966,.F.,.F.);\n\
+#19=GEOMETRIC_SET('',(#6,#10,#14,#18));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let body = loose_body_from_text(text, 19);
+        assert_eq!(body.topo().len_faces(), 4);
+        // Plane: usense false on the open u axis flips once; both false flip
+        // twice and keep the basis normal.
+        assert!(!body.face(FaceId(0)).unwrap().sense);
+        assert!(body.face(FaceId(1)).unwrap().sense);
+        // Cylinder: u is periodic, so usense false flips the normal.
+        assert!(!body.face(FaceId(2)).unwrap().sense);
+        // Torus: both axes are periodic, so two false senses cancel.
+        assert!(body.face(FaceId(3)).unwrap().sense);
+        let back = roundtrip_loose(&body);
+        assert!(!back.face(FaceId(0)).unwrap().sense);
+        assert!(back.face(FaceId(1)).unwrap().sense);
+        assert!(!back.face(FaceId(2)).unwrap().sense);
+        assert!(back.face(FaceId(3)).unwrap().sense);
+
+        let face_text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=RECTANGULAR_TRIMMED_SURFACE('',#5,0.,2.,0.,1.,.F.,.T.);\n\
+#7=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#8=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#9=CARTESIAN_POINT('',(2.,1.,0.));\n\
+#10=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#11=POLY_LOOP('',(#7,#8,#9,#10));\n\
+#12=FACE_OUTER_BOUND('',#11,.T.);\n\
+#13=FACE_SURFACE('',(#12),#6,.T.);\n\
+#14=OPEN_SHELL('',(#13));\n\
+#15=SHELL_BASED_SURFACE_MODEL('',(#14));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(face_text);
+        let sheet = shell_model_body(&file, 15, &Tolerances::spike()).unwrap();
+        assert_eq!(sheet.topo().len_faces(), 1);
+        assert!(!sheet.face(FaceId(0)).unwrap().sense);
+        let face = sheet.face(FaceId(0)).unwrap();
+        let normal = face.surface.parametrization_normal().unwrap();
+        assert!((normal - Vector3::new(0.0, 0.0, 1.0)).norm() < 1e-9);
+        assert!(
+            (sheet.face_outward_normal(FaceId(0), normal) - Vector3::new(0.0, 0.0, -1.0)).norm()
+                < 1e-9
+        );
     }
 
     #[test]

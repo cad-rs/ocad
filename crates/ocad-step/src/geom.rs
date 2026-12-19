@@ -362,6 +362,72 @@ fn surface_param_factors(
     }
 }
 
+/// Whether a mapped curve's own parameterization is periodic (circle or
+/// ellipse, or an offset/trimmed carrier over one). Clamped splines stay
+/// open even when geometrically closed, matching the reference surface
+/// periodicity predicates.
+fn mapped_curve_periodic(curve: &MappedCurve, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match curve {
+        MappedCurve::Circle(_) | MappedCurve::Ellipse(_) => true,
+        MappedCurve::Offset { basis, .. } => mapped_curve_periodic(basis, depth + 1),
+        MappedCurve::Trimmed { .. }
+        | MappedCurve::Line(_, _)
+        | MappedCurve::Parabola(_)
+        | MappedCurve::Hyperbola(_)
+        | MappedCurve::Spline(_) => false,
+    }
+}
+
+/// The `(u, v)` parameter periodicities of a mapped surface's own
+/// parameterization (planes open; cylinder/cone/sphere u-periodic; torus
+/// both; revolution u-periodic and v from its basis curve; extrusion u from
+/// its basis curve; offset inherits its basis).
+fn mapped_surface_periodicities(
+    model: &MappedModel,
+    surface: &MappedSurface,
+    depth: usize,
+) -> (bool, bool) {
+    if depth > 8 {
+        return (false, false);
+    }
+    match surface {
+        MappedSurface::Plane(_) | MappedSurface::Spline(_) => (false, false),
+        MappedSurface::Cylinder(_) | MappedSurface::Cone(_) | MappedSurface::Sphere(_) => {
+            (true, false)
+        }
+        MappedSurface::Torus(_) => (true, true),
+        MappedSurface::Revolution { basis, .. } => (
+            true,
+            model
+                .curve(*basis)
+                .is_some_and(|curve| mapped_curve_periodic(curve, depth + 1)),
+        ),
+        MappedSurface::Extrusion { basis, .. } => (
+            model
+                .curve(*basis)
+                .is_some_and(|curve| mapped_curve_periodic(curve, depth + 1)),
+            false,
+        ),
+        MappedSurface::Offset { basis, .. } => {
+            model.surface(*basis).map_or((false, false), |basis| {
+                mapped_surface_periodicities(model, basis, depth + 1)
+            })
+        }
+    }
+}
+
+/// Whether a rectangular trim reverses the surface's normal along one
+/// parameter axis. A periodic axis follows the explicit sense flag; an
+/// open axis encodes the direction in the bound order as well, exactly as
+/// the reference trimmed-surface constructor does (`U2 < U1` swaps the
+/// bounds and inverts the sense).
+fn trimmed_axis_flip(periodic: bool, sense: bool, p1: f64, p2: f64) -> bool {
+    if periodic { !sense } else { sense ^ (p2 > p1) }
+}
+
 /// All geometry built from the DATA section, keyed by entity id.
 #[derive(Debug, Default, Clone)]
 pub struct MappedModel {
@@ -377,6 +443,9 @@ pub struct MappedModel {
     /// Natural parameter windows of `RECTANGULAR_TRIMMED_SURFACE` records,
     /// keyed by the trimmed-surface entity id.
     surface_windows: BTreeMap<u64, (f64, f64, f64, f64)>,
+    /// Surface entity ids whose parameterization normal is reversed by a
+    /// rectangular trim (the kernel surface stays the basis).
+    flipped_surfaces: BTreeSet<u64>,
 }
 
 impl MappedModel {
@@ -430,6 +499,12 @@ impl MappedModel {
     /// `RECTANGULAR_TRIMMED_SURFACE`, in the basis surface's parameters.
     pub fn surface_window(&self, id: u64) -> Option<(f64, f64, f64, f64)> {
         self.surface_windows.get(&id).copied()
+    }
+
+    /// Whether the mapped surface's natural normal is reversed by a
+    /// rectangular trim.
+    pub fn surface_flipped(&self, id: u64) -> bool {
+        self.flipped_surfaces.contains(&id)
     }
 
     /// Built value counts: `(points, directions, vectors, frames, curves,
@@ -1469,6 +1544,12 @@ impl MappedFile {
     /// record, in the basis surface's parameters.
     pub fn surface_window(&self, surface: u64) -> Option<(f64, f64, f64, f64)> {
         self.model.surface_window(surface)
+    }
+
+    /// Whether the surface's natural normal is reversed by a rectangular
+    /// trim.
+    pub fn surface_flipped(&self, surface: u64) -> bool {
+        self.model.surface_flipped(surface)
     }
 }
 
@@ -3672,7 +3753,11 @@ impl GeometryMapper {
     }
 
     /// A `RECTANGULAR_TRIMMED_SURFACE`: the face's surface is the basis
-    /// surface, and the bounds become its natural parameter window.
+    /// surface, the bounds become its natural parameter window, and the
+    /// explicit sense flags (together with the bound order on open axes)
+    /// decide whether the trimmed parameterization reverses the basis
+    /// normal. The kernel surface keeps the basis and the normal reversal
+    /// is carried as a face-sense flip.
     fn map_rectangular_trimmed_surface(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let basis = ref_id(params.get(1))?;
         let surface = self.surface_of(basis)?;
@@ -3684,6 +3769,17 @@ impl GeometryMapper {
         let u2 = bound(3)?;
         let v1 = num(params.get(4).ok_or(Skip::Bad("trimmed surface bound"))?)? * vf;
         let v2 = num(params.get(5).ok_or(Skip::Bad("trimmed surface bound"))?)? * vf;
+        let u_sense = boolean(params.get(6))?;
+        let v_sense = boolean(params.get(7))?;
+        let (periodic_u, periodic_v) = mapped_surface_periodicities(&self.file.model, &surface, 8);
+        let own_flip = trimmed_axis_flip(periodic_u, u_sense, u1, u2)
+            ^ trimmed_axis_flip(periodic_v, v_sense, v1, v2);
+        let flipped = self.file.model.surface_flipped(basis) ^ own_flip;
+        if flipped {
+            self.file.model.flipped_surfaces.insert(id);
+        } else {
+            self.file.model.flipped_surfaces.remove(&id);
+        }
         self.file.model.surface_windows.insert(id, (u1, u2, v1, v2));
         self.built.insert(id, Built::Surface(surface));
         Ok(())

@@ -652,7 +652,7 @@ impl Context {
                     face_ids: Vec::new(),
                     shell_refs: Vec::new(),
                 };
-                writer.write_face_surface(geometry)?
+                writer.write_face_surface_with_flip(geometry, false)?
             };
             let face_item = self.builder.add(format!(
                 "TRIANGULATED_FACE('',#{coords},{pnmax},({}),#{geometric_link},({}),({}))",
@@ -1056,7 +1056,7 @@ impl<'a> BodyWriter<'a> {
             let face = body
                 .face(FaceId(index as u32))
                 .map_err(|_| WriteError::Missing("face geometry"))?;
-            surface_ids.push(self.write_face_surface(face)?);
+            surface_ids.push(self.write_face_surface_with_flip(face, false)?);
         }
         let pcurves = self.write_pcurves(body, &surface_ids)?;
         self.edge_ids = Vec::with_capacity(topo.len_edges());
@@ -1188,7 +1188,7 @@ impl<'a> BodyWriter<'a> {
             let face = body
                 .face(face_id)
                 .map_err(|_| WriteError::Missing("face geometry"))?;
-            let surface = self.write_face_surface(face)?;
+            let surface = self.write_face_surface_with_flip(face, !face.sense)?;
             let loops = body
                 .topo()
                 .face_loops(face_id)
@@ -1350,13 +1350,29 @@ impl<'a> BodyWriter<'a> {
 
     /// The face's surface, wrapped in a rectangular trimmed surface when the
     /// face carries a natural parameter window.
-    fn write_face_surface(&mut self, face: &ocad_brep::FaceGeometry) -> Result<u64, WriteError> {
+    fn write_face_surface_with_flip(
+        &mut self,
+        face: &ocad_brep::FaceGeometry,
+        reverse_surface: bool,
+    ) -> Result<u64, WriteError> {
         let basis = self.write_surface(&face.surface)?;
         match face.window {
             Some((u1, u2, v1, v2)) => {
                 let bounds = self.reals(&[u1, u2, v1, v2])?;
+                let (periodic_u, periodic_v) = surface_parameter_periodicity(&face.surface);
+                let (u_sense, v_sense) = if reverse_surface {
+                    let u_sense = if periodic_u { false } else { u2 <= u1 };
+                    let v_sense = if periodic_v { true } else { v2 > v1 };
+                    (u_sense, v_sense)
+                } else {
+                    let u_sense = if periodic_u { true } else { u2 > u1 };
+                    let v_sense = if periodic_v { true } else { v2 > v1 };
+                    (u_sense, v_sense)
+                };
                 Ok(self.builder.add_dedup(format!(
-                    "RECTANGULAR_TRIMMED_SURFACE('',#{basis},{bounds},.T.,.T.)"
+                    "RECTANGULAR_TRIMMED_SURFACE('',#{basis},{bounds},{},{})",
+                    logical(u_sense),
+                    logical(v_sense)
                 )))
             }
             None => Ok(basis),
@@ -1961,6 +1977,28 @@ fn surface_left_handed(surface: &Surface) -> bool {
         Surface::Sphere(s) => s.x_dir().cross(&s.y_dir()).dot(&s.z_dir()) < 0.0,
         Surface::Torus(t) => t.x_dir().cross(&t.y_dir()).dot(&t.z_dir()) < 0.0,
         _ => false,
+    }
+}
+
+/// Whether a kernel curve's parameterization is periodic (circle/ellipse
+/// or an offset over one), matching the reader's trimmed-surface sense rule.
+fn curve_parameter_periodic(curve: &ocad_brep::Curve3) -> bool {
+    match curve {
+        ocad_brep::Curve3::Circle(_) | ocad_brep::Curve3::Ellipse(_) => true,
+        ocad_brep::Curve3::Offset(offset) => curve_parameter_periodic(&offset.basis),
+        _ => false,
+    }
+}
+
+/// The `(u, v)` parameter periodicities of a kernel surface.
+fn surface_parameter_periodicity(surface: &Surface) -> (bool, bool) {
+    match surface {
+        Surface::Plane(_) | Surface::Spline(_) => (false, false),
+        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) => (true, false),
+        Surface::Torus(_) => (true, true),
+        Surface::Revolution(revolution) => (true, curve_parameter_periodic(&revolution.basis)),
+        Surface::Extrusion(extrusion) => (curve_parameter_periodic(&extrusion.basis), false),
+        Surface::Offset(offset) => surface_parameter_periodicity(&offset.basis),
     }
 }
 
