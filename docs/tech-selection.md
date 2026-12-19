@@ -9007,3 +9007,48 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 - 回归: bcommon_simple 83/83, boptuc_simple 373/373; bcommon_complex 的
   A1-A9 与 B1 均通过. 仍失败的复杂案: C2, C6, D4, F9, G1, F2, F7 及 D1/D7 等
   既有基线差异不在本片范围.
+
+## 106. 布尔续片: 闭合边界环镜像区域的面域过滤 (2026-12-19)
+
+### 106.1 参考与根因 (规则 6)
+
+- `boptuc_complex/D7`: 操作数为 a138 (空心管: 外柱面 r=25、内孔 r=15,
+  z∈[-25,25], 上下环形端面) 与 b140 (阶梯轴: 下柱 r=7.3609567,
+  z∈[0,25], 上柱 r=15, z∈[25,45]); 两实体沿 z=25 的 r=15 圆仅边界相切,
+  材料互不重叠, 故 boptuc 结果应与 b140 一致: 参考 `V4/E6/W6/F5/S1`, 5 面
+  面积分别为 1884.96、706.858、170.223、1156.26、536.635, 总面积
+  4454.93. 原结果只有 4 面 (缺 r=7.3609567 下柱侧面 1156.26, 并把 z=25
+  的环形面拆成环+内盘), 根因不在切分几何, 而在
+  `collect_regions` 对闭合圆环边界的区域过滤:
+  - 平面环形面 (如 b140 的 z=25 端面两圈 r=7.36/r=15) 的每条完整圆边在
+    DCEL 行走中产生正负两个镜像 cycle; `group_cycles` 正确把负的小圆环
+    挂为大圆外环的孔 (面积 706.858-170.223=536.635), 同时保留小圆的正向
+    镜像作为独立圆盘 region (该行为由既有单测
+    `interior_disc_groups_as_region_and_hole` 固化: 区域归属由 face domain/
+    region_kept 决定，不由 grouping 丢弃).
+  - 该正向镜像圆盘 region 的多边形内部采样点本应落在孔内、被
+    `point_in_domain` 判为 Outside 而丢弃; 但原 `collect_regions` 在
+    `inside_own` 为 false 时用 `left_of_cycle` 的切线小偏移 witness 再试.
+    对单条闭合圆 piece 的 cycle, 切线 witness 可能跨过圆周落到外环环域
+    (域内), 于是把孔内镜像圆盘误当作合法 region 保留. 结果每个含环形端面
+    的源面都多出伪造 face image (A/B 两侧各多 1/2 个), 壳装配/分块侧归属
+    被破坏, 最终 Cut 丢失 b140 下柱并多出 z=25 内盘.
+  - 修复: `collect_regions` 中当 group 仅含单个 cycle 且该 cycle 只引用
+    一条闭合 piece (`ends.0 == ends.1`) 时, 不再用 `left_of_cycle` 切线
+    witness 兜底; 其多边形内部采样已是无歧义的内点, 直接以 face domain
+    判定. 该过滤只影响单个闭合边界环的镜像候选; `group_cycles` 的
+    grouping 行为与既有单测保持不变.
+- 备注 (试错记录): 曾尝试在 `group_cycles` 中把 "镜像负环已作为孔挂接" 的
+  正向外环标记丢弃; 该做法会破坏单测 `interior_disc_groups_as_region_and_hole`
+  且使 `bcut_complex/E3` 中由封闭截面曲线切出的真实内盘 region 丢失
+  (面域变为空), 故回退; 正确层次是在 face domain 判定处过滤而非分组阶段.
+
+### 106.2 结果
+
+- `boptuc_complex/D7`: 通过 (V4/E6/W6/F5/S1, 面积 4454.93).
+- `ocad-modeling` 单测 `interior_disc_groups_as_region_and_hole` 保持通过;
+  `bcut_complex/E3`、`bcommon_complex/A6`、`B1` 保持通过.
+- 回归: bcommon_simple 83/83, bfuse_simple 102/102, bopcommon_simple 378/378,
+  bopcut_simple 379/379, bopfuse_simple 375/375, boptuc_simple 373/373;
+  `ocad-modeling` lib 29/29, `builder_staged` 3/3 (77/77).
+- 仍失败的复杂案: C2, C6, D1, D4, F9, G1, F2, F7 等.

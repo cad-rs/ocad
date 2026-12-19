@@ -4682,7 +4682,15 @@ fn collect_regions(
                             != Ok(ocad_topoalgo::DomainSide::Outside)
                     })
                 };
-                if !inside_own(sample_uv) {
+                // A lone closed-piece cycle's polygon sample is its
+                // unambiguous interior point; the tangent nudge can cross
+                // the rim into an adjacent region and keep a boundary-hole
+                // twin that the face domain rejects.
+                let single_closed_piece = group.len() == 1 && group[0].uses.len() == 1 && {
+                    let (piece, _) = group[0].uses[0];
+                    pieces.get(piece).is_some_and(|up| up.ends.0 == up.ends.1)
+                };
+                if !inside_own(sample_uv) && !single_closed_piece {
                     let left_uv = group
                         .first()
                         .and_then(|c| left_of_cycle(c, &pieces, &surface, t).ok());
