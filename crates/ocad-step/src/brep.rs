@@ -30,8 +30,8 @@ use ocad_brep::{
 };
 use ocad_build::{BodyBuilder, transformed_body};
 use ocad_geom::{
-    BSplineCurve, Circle2, Curve2, Ellipse2, Hyperbola2, Line3, OffsetCurve2, Parabola2, Plane,
-    TrimmedCurve2,
+    BSplineCurve, Circle2, Circle3, Curve2, Ellipse2, Hyperbola2, Line3, OffsetCurve2, Parabola2,
+    Plane, TrimmedCurve2,
 };
 use ocad_math::{Rigid3, Tolerances};
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, VertexId};
@@ -2395,35 +2395,59 @@ fn add_natural_spline_face(
     let (right_curve, right_range) = wrap(right, v_lo, v_hi);
     let (top_curve, top_range) = wrap(top, u_lo, u_hi);
     let (left_curve, left_range) = wrap(left, v_lo, v_hi);
-    let bottom_edge = add_loose_edge(builder, vertices, bottom_curve, bottom_range, precision)?;
-    let right_edge = add_loose_edge(builder, vertices, right_curve, right_range, precision)?;
-    let top_edge = add_loose_edge(builder, vertices, top_curve, top_range, precision)?;
-    let left_edge = add_loose_edge(builder, vertices, left_curve, left_range, precision)?;
+    add_natural_face_from_sides(
+        Surface::Spline(spline.clone()),
+        window,
+        [
+            (bottom_curve, bottom_range),
+            (right_curve, right_range),
+            (top_curve, top_range),
+            (left_curve, left_range),
+        ],
+        t,
+        precision,
+        builder,
+        vertices,
+        face_infos,
+    )
+}
+
+/// Builds one loose face from four ascending boundary curves ordered
+/// bottom, right, top, left; the top and left edges are traversed reversed.
+#[allow(clippy::too_many_arguments)]
+fn add_natural_face_from_sides(
+    surface: Surface,
+    window: Option<(f64, f64, f64, f64)>,
+    sides: [(Curve3, (f64, f64)); 4],
+    t: &Tolerances,
+    precision: f64,
+    builder: &mut BodyBuilder,
+    vertices: &mut LooseVertices,
+    face_infos: &mut Vec<LooseFaceInfo>,
+) -> Result<(), BrepError> {
+    let mut edges = Vec::with_capacity(4);
+    for (curve, range) in sides {
+        edges.push(add_loose_edge(builder, vertices, curve, range, precision)?);
+    }
     let uses = vec![
         EdgeUse {
-            edge: bottom_edge,
+            edge: edges[0],
             sense: Sense::Forward,
         },
         EdgeUse {
-            edge: right_edge,
+            edge: edges[1],
             sense: Sense::Forward,
         },
         EdgeUse {
-            edge: top_edge,
+            edge: edges[2],
             sense: Sense::Reversed,
         },
         EdgeUse {
-            edge: left_edge,
+            edge: edges[3],
             sense: Sense::Reversed,
         },
     ];
-    let face_id = add_face_best_effort(
-        builder,
-        Surface::Spline(spline.clone()),
-        true,
-        vec![Loop { uses }],
-        t,
-    )?;
+    let face_id = add_face_best_effort(builder, surface, true, vec![Loop { uses }], t)?;
     if let Some(w) = window {
         builder
             .set_face_window(face_id, Some(w))
@@ -2437,6 +2461,247 @@ fn add_natural_spline_face(
         outer: vec![true],
         pcurves: Vec::new(),
     });
+    Ok(())
+}
+
+/// One straight natural boundary side from `p0` to `p1`.
+fn loose_line_side(p0: Point3<f64>, p1: Point3<f64>) -> Option<(Curve3, (f64, f64))> {
+    let delta = p1 - p0;
+    let length = delta.norm();
+    if !length.is_finite() || length <= 1e-12 {
+        return None;
+    }
+    let line = Line3::try_new(p0, delta / length).ok()?;
+    Some((Curve3::Line(line), (0.0, length)))
+}
+
+/// One circular natural boundary arc over `lo..hi`.
+fn loose_arc_side(
+    center: Point3<f64>,
+    x_dir: Vector3<f64>,
+    y_dir: Vector3<f64>,
+    radius: f64,
+    lo: f64,
+    hi: f64,
+) -> Option<(Curve3, (f64, f64))> {
+    if !radius.is_finite() || radius <= 1e-12 || hi <= lo {
+        return None;
+    }
+    let circle = Circle3::try_new(center, x_dir, y_dir, radius).ok()?;
+    Some((Curve3::Circle(circle), (lo, hi)))
+}
+
+/// Builds one loose face for a bounded parent surface of a composite surface
+/// patch. B-spline carriers keep their exact iso curves; rectangular trimmed
+/// analytic carriers get exact line/arc boundaries over the stored window.
+fn add_bounded_surface_face(
+    file: &MappedFile,
+    surface_id: u64,
+    t: &Tolerances,
+    precision: f64,
+    builder: &mut BodyBuilder,
+    vertices: &mut LooseVertices,
+    face_infos: &mut Vec<LooseFaceInfo>,
+) -> Result<(), BrepError> {
+    let Some(mapped) = file.model.surface(surface_id) else {
+        return Ok(());
+    };
+    if let MappedSurface::Spline(spline) = mapped {
+        let window = file.surface_window(surface_id);
+        return add_natural_spline_face(
+            spline, window, t, precision, builder, vertices, face_infos,
+        );
+    }
+    let Some(window @ (a, b, c, d)) = file.surface_window(surface_id) else {
+        return Ok(());
+    };
+    if ![a, b, c, d].iter().all(|value| value.is_finite()) {
+        return Ok(());
+    }
+    let (u_lo, u_hi) = if a <= b { (a, b) } else { (b, a) };
+    let (v_lo, v_hi) = if c <= d { (c, d) } else { (d, c) };
+    if u_hi <= u_lo || v_hi <= v_lo {
+        return Ok(());
+    }
+    let surface = kernel_surface(file, surface_id, &mut Vec::new())?;
+    let radial = |u: f64, x: &Vector3<f64>, y: &Vector3<f64>| -> Vector3<f64> {
+        ocad_math::deterministic::cos(u) * x + ocad_math::deterministic::sin(u) * y
+    };
+    let sides: Option<[(Curve3, (f64, f64)); 4]> = match &surface {
+        Surface::Plane(plane) => (|| -> Option<[(Curve3, (f64, f64)); 4]> {
+            Some([
+                loose_line_side(plane.point(u_lo, v_lo), plane.point(u_hi, v_lo))?,
+                loose_line_side(plane.point(u_hi, v_lo), plane.point(u_hi, v_hi))?,
+                loose_line_side(plane.point(u_lo, v_hi), plane.point(u_hi, v_hi))?,
+                loose_line_side(plane.point(u_lo, v_lo), plane.point(u_lo, v_hi))?,
+            ])
+        })(),
+        Surface::Cylinder(cylinder) => (|| -> Option<[(Curve3, (f64, f64)); 4]> {
+            let radius = cylinder.radius();
+            let bottom = loose_arc_side(
+                cylinder.origin() + cylinder.axis() * v_lo,
+                cylinder.x_dir(),
+                cylinder.y_dir(),
+                radius,
+                u_lo,
+                u_hi,
+            )?;
+            let top = loose_arc_side(
+                cylinder.origin() + cylinder.axis() * v_hi,
+                cylinder.x_dir(),
+                cylinder.y_dir(),
+                radius,
+                u_lo,
+                u_hi,
+            )?;
+            let right = loose_line_side(cylinder.point(u_hi, v_lo), cylinder.point(u_hi, v_hi))?;
+            let left = loose_line_side(cylinder.point(u_lo, v_lo), cylinder.point(u_lo, v_hi))?;
+            Some([bottom, right, top, left])
+        })(),
+        Surface::Cone(cone) => (|| -> Option<[(Curve3, (f64, f64)); 4]> {
+            let tan = cone.semi_angle().tan();
+            let bottom = loose_arc_side(
+                cone.apex() + cone.axis() * v_lo,
+                cone.x_dir(),
+                cone.y_dir(),
+                v_lo * tan,
+                u_lo,
+                u_hi,
+            )?;
+            let top = loose_arc_side(
+                cone.apex() + cone.axis() * v_hi,
+                cone.x_dir(),
+                cone.y_dir(),
+                v_hi * tan,
+                u_lo,
+                u_hi,
+            )?;
+            let right = loose_line_side(cone.point(u_hi, v_lo), cone.point(u_hi, v_hi))?;
+            let left = loose_line_side(cone.point(u_lo, v_lo), cone.point(u_lo, v_hi))?;
+            Some([bottom, right, top, left])
+        })(),
+        Surface::Sphere(sphere) => (|| -> Option<[(Curve3, (f64, f64)); 4]> {
+            let radius = sphere.radius();
+            let bottom = loose_arc_side(
+                sphere.center() + sphere.z_dir() * (radius * ocad_math::deterministic::sin(v_lo)),
+                sphere.x_dir(),
+                sphere.y_dir(),
+                radius * ocad_math::deterministic::cos(v_lo),
+                u_lo,
+                u_hi,
+            )?;
+            let top = loose_arc_side(
+                sphere.center() + sphere.z_dir() * (radius * ocad_math::deterministic::sin(v_hi)),
+                sphere.x_dir(),
+                sphere.y_dir(),
+                radius * ocad_math::deterministic::cos(v_hi),
+                u_lo,
+                u_hi,
+            )?;
+            let right = loose_arc_side(
+                sphere.center(),
+                radial(u_hi, &sphere.x_dir(), &sphere.y_dir()),
+                sphere.z_dir(),
+                radius,
+                v_lo,
+                v_hi,
+            )?;
+            let left = loose_arc_side(
+                sphere.center(),
+                radial(u_lo, &sphere.x_dir(), &sphere.y_dir()),
+                sphere.z_dir(),
+                radius,
+                v_lo,
+                v_hi,
+            )?;
+            Some([bottom, right, top, left])
+        })(),
+        Surface::Torus(torus) => (|| -> Option<[(Curve3, (f64, f64)); 4]> {
+            let major = torus.major_radius();
+            let minor = torus.minor_radius();
+            let bottom = loose_arc_side(
+                torus.center() + torus.z_dir() * (minor * ocad_math::deterministic::sin(v_lo)),
+                torus.x_dir(),
+                torus.y_dir(),
+                major + minor * ocad_math::deterministic::cos(v_lo),
+                u_lo,
+                u_hi,
+            )?;
+            let top = loose_arc_side(
+                torus.center() + torus.z_dir() * (minor * ocad_math::deterministic::sin(v_hi)),
+                torus.x_dir(),
+                torus.y_dir(),
+                major + minor * ocad_math::deterministic::cos(v_hi),
+                u_lo,
+                u_hi,
+            )?;
+            let radial_hi = radial(u_hi, &torus.x_dir(), &torus.y_dir());
+            let right = loose_arc_side(
+                torus.center() + major * radial_hi,
+                radial_hi,
+                torus.z_dir(),
+                minor,
+                v_lo,
+                v_hi,
+            )?;
+            let radial_lo = radial(u_lo, &torus.x_dir(), &torus.y_dir());
+            let left = loose_arc_side(
+                torus.center() + major * radial_lo,
+                radial_lo,
+                torus.z_dir(),
+                minor,
+                v_lo,
+                v_hi,
+            )?;
+            Some([bottom, right, top, left])
+        })(),
+        _ => None,
+    };
+    let Some(sides) = sides else {
+        return Ok(());
+    };
+    add_natural_face_from_sides(
+        surface,
+        Some(window),
+        sides,
+        t,
+        precision,
+        builder,
+        vertices,
+        face_infos,
+    )
+}
+
+/// Builds one loose face per patch of a `RECTANGULAR_COMPOSITE_SURFACE`.
+fn add_composite_surface_faces(
+    file: &MappedFile,
+    record: &crate::geom::RectangularCompositeSurfaceRecord,
+    t: &Tolerances,
+    precision: f64,
+    builder: &mut BodyBuilder,
+    vertices: &mut LooseVertices,
+    face_infos: &mut Vec<LooseFaceInfo>,
+) -> Result<(), BrepError> {
+    for row in &record.segments {
+        for &patch_id in row {
+            let Some(patch) = file
+                .surface_patches
+                .iter()
+                .find(|patch| patch.id == patch_id)
+            else {
+                continue;
+            };
+            add_bounded_surface_face(
+                file,
+                patch.parent_surface,
+                t,
+                precision,
+                builder,
+                vertices,
+                face_infos,
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -2581,6 +2846,14 @@ fn add_loose_element(
     }
     if let Some(record) = file.curve_bounded_surfaces.iter().find(|c| c.id == element) {
         add_curve_bounded_face(file, record, t, precision, builder, vertices, face_infos)?;
+        return Ok(());
+    }
+    if let Some(record) = file
+        .rectangular_composite_surfaces
+        .iter()
+        .find(|c| c.id == element)
+    {
+        add_composite_surface_faces(file, record, t, precision, builder, vertices, face_infos)?;
         return Ok(());
     }
     if file.composite_curves.iter().any(|c| c.id == element) {
@@ -4511,6 +4784,105 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(back.topo().len_vertices(), 4);
         assert_eq!(back.topo().len_edges(), 4);
         assert_eq!(back.topo().len_faces(), 1);
+    }
+
+    #[test]
+    fn rectangular_composite_surface_builds_one_face_per_patch() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#3=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#4=CARTESIAN_POINT('',(1.,1.,0.));\n\
+#5=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#1,#2),(#3,#4)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);\n\
+#6=SURFACE_PATCH(#5,.CONTINUOUS.,.CONTINUOUS.,.T.,.T.);\n\
+#7=RECTANGULAR_TRIMMED_SURFACE('',#5,0.25,0.75,0.,1.,.T.,.T.);\n\
+#8=SURFACE_PATCH(#7,.CONT_SAME_GRADIENT.,.CONTINUOUS.,.T.,.T.);\n\
+#9=CARTESIAN_POINT('',(0.,0.,5.));\n\
+#10=DIRECTION('',(0.,0.,1.));\n\
+#11=DIRECTION('',(1.,0.,0.));\n\
+#12=AXIS2_PLACEMENT_3D('',#9,#10,#11);\n\
+#13=PLANE('',#12);\n\
+#14=RECTANGULAR_TRIMMED_SURFACE('',#13,0.,2.,0.,1.,.T.,.T.);\n\
+#15=SURFACE_PATCH(#14,.CONTINUOUS.,.CONTINUOUS.,.T.,.T.);\n\
+#16=RECTANGULAR_COMPOSITE_SURFACE('grid',((#6,#8,#15)));\n\
+#17=GEOMETRIC_SET('',(#16));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let body = loose_body_from_text(text, 17);
+        let topo = body.topo();
+        assert_eq!(topo.len_vertices(), 12);
+        assert_eq!(topo.len_edges(), 12);
+        assert_eq!(topo.len_faces(), 3);
+        let first = body.face(FaceId(0)).unwrap();
+        assert!(matches!(first.surface, Surface::Spline(_)));
+        assert_eq!(first.window, None);
+        let second = body.face(FaceId(1)).unwrap();
+        assert!(matches!(second.surface, Surface::Spline(_)));
+        assert_eq!(second.window, Some((0.25, 0.75, 0.0, 1.0)));
+        let third = body.face(FaceId(2)).unwrap();
+        assert!(matches!(third.surface, Surface::Plane(_)));
+        assert_eq!(third.window, Some((0.0, 2.0, 0.0, 1.0)));
+        let (min, max) = body_bounds(&body);
+        assert!((min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(2.0, 1.0, 5.0)).norm() < 1e-9, "{max:?}");
+        let back = roundtrip_loose(&body);
+        assert_eq!(back.topo().len_vertices(), 12);
+        assert_eq!(back.topo().len_edges(), 12);
+        assert_eq!(back.topo().len_faces(), 3);
+    }
+
+    #[test]
+    fn rectangular_composite_analytic_patches_build_faces() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CYLINDRICAL_SURFACE('',#4,1.);\n\
+#6=RECTANGULAR_TRIMMED_SURFACE('',#5,0.,1.5707963267948966,0.,2.,.T.,.T.);\n\
+#7=SURFACE_PATCH(#6,.CONTINUOUS.,.CONTINUOUS.,.T.,.T.);\n\
+#8=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#9=AXIS2_PLACEMENT_3D('',#8,#2,#3);\n\
+#10=SPHERICAL_SURFACE('',#9,1.);\n\
+#11=RECTANGULAR_TRIMMED_SURFACE('',#10,0.,1.5707963267948966,0.,0.7853981633974483,.T.,.T.);\n\
+#12=SURFACE_PATCH(#11,.CONTINUOUS.,.CONTINUOUS.,.T.,.T.);\n\
+#13=CARTESIAN_POINT('',(20.,0.,0.));\n\
+#14=AXIS2_PLACEMENT_3D('',#13,#2,#3);\n\
+#15=TOROIDAL_SURFACE('',#14,2.,0.5);\n\
+#16=RECTANGULAR_TRIMMED_SURFACE('',#15,0.,1.5707963267948966,0.,1.5707963267948966,.T.,.T.);\n\
+#17=SURFACE_PATCH(#16,.CONTINUOUS.,.CONTINUOUS.,.T.,.T.);\n\
+#18=CARTESIAN_POINT('',(30.,0.,0.));\n\
+#19=AXIS2_PLACEMENT_3D('',#18,#2,#3);\n\
+#20=CONICAL_SURFACE('',#19,1.,0.5);\n\
+#21=RECTANGULAR_TRIMMED_SURFACE('',#20,0.,1.5707963267948966,2.,4.,.T.,.T.);\n\
+#22=SURFACE_PATCH(#21,.CONTINUOUS.,.CONTINUOUS.,.T.,.T.);\n\
+#23=RECTANGULAR_COMPOSITE_SURFACE('analytic',((#7,#12,#17,#22)));\n\
+#24=GEOMETRIC_SET('',(#23));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let body = loose_body_from_text(text, 24);
+        let topo = body.topo();
+        assert_eq!(topo.len_vertices(), 16);
+        assert_eq!(topo.len_edges(), 16);
+        assert_eq!(topo.len_faces(), 4);
+        assert!(matches!(
+            body.face(FaceId(0)).unwrap().surface,
+            Surface::Cylinder(_)
+        ));
+        assert!(matches!(
+            body.face(FaceId(1)).unwrap().surface,
+            Surface::Sphere(_)
+        ));
+        assert!(matches!(
+            body.face(FaceId(2)).unwrap().surface,
+            Surface::Torus(_)
+        ));
+        assert!(matches!(
+            body.face(FaceId(3)).unwrap().surface,
+            Surface::Cone(_)
+        ));
+        let back = roundtrip_loose(&body);
+        assert_eq!(back.topo().len_vertices(), 16);
+        assert_eq!(back.topo().len_edges(), 16);
+        assert_eq!(back.topo().len_faces(), 4);
     }
 
     #[test]

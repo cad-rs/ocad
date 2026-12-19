@@ -63,6 +63,8 @@ const READ: &[&str] = &[
     "composite_curve",
     "composite_curve_segment",
     "curve_bounded_surface",
+    "surface_patch",
+    "rectangular_composite_surface",
     "boundary_curve",
     "outer_boundary_curve",
     "inner_boundary_curve",
@@ -850,6 +852,8 @@ fn family_of(keyword: &str) -> &'static str {
         "composite_curve",
         "composite_curve_segment",
         "curve_bounded_surface",
+        "surface_patch",
+        "rectangular_composite_surface",
         "polyline",
         "geometric_curve_set",
         "geometric_set",
@@ -1545,6 +1549,11 @@ mod tests {
         assert_eq!(classify("degenerate_pcurve"), (Status::Read, "geometry"));
         assert_eq!(classify("point_replica"), (Status::Read, "geometry"));
         assert_eq!(classify("offset_curve_2d"), (Status::Read, "geometry"));
+        assert_eq!(classify("surface_patch"), (Status::Read, "geometry"));
+        assert_eq!(
+            classify("rectangular_composite_surface"),
+            (Status::Read, "geometry")
+        );
         assert_eq!(classify("connected_face_set"), (Status::Read, "topology"));
         assert_eq!(classify("solid_replica"), (Status::Read, "topology"));
         assert_eq!(

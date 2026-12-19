@@ -1308,6 +1308,10 @@ fn is_known_item(file: &MappedFile, id: u64) -> bool {
             .shell_based_wireframe_models
             .iter()
             .any(|record| record.id == id)
+        || file
+            .rectangular_composite_surfaces
+            .iter()
+            .any(|record| record.id == id)
         || file.edge_curves.iter().any(|record| record.id == id)
         || file.vertex_points.iter().any(|record| record.id == id)
         || file.csg_primitives.iter().any(|record| record.id == id)

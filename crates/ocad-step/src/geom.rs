@@ -787,6 +787,47 @@ pub struct CurveBoundedSurfaceRecord {
     pub implicit_outer: bool,
 }
 
+/// Continuity transition between adjacent surface patches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionCode {
+    /// No continuity across the patch boundary.
+    Discontinuous,
+    /// Position continuity.
+    Continuous,
+    /// Position and tangent continuity.
+    ContSameGradient,
+    /// Position, tangent and curvature continuity.
+    ContSameGradientSameCurvature,
+}
+
+/// Structure record for `SURFACE_PATCH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfacePatchRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced bounded parent surface.
+    pub parent_surface: u64,
+    /// Transition along the patch's u boundary.
+    pub u_transition: TransitionCode,
+    /// Transition along the patch's v boundary.
+    pub v_transition: TransitionCode,
+    /// Patch u-sense flag.
+    pub u_sense: bool,
+    /// Patch v-sense flag.
+    pub v_sense: bool,
+}
+
+/// Structure record for `RECTANGULAR_COMPOSITE_SURFACE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RectangularCompositeSurfaceRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Surface name.
+    pub name: Option<String>,
+    /// Rectangular grid of referenced `SURFACE_PATCH` ids, outer index u.
+    pub segments: Vec<Vec<u64>>,
+}
+
 /// Structure record for `GEOMETRIC_SET` / `GEOMETRIC_CURVE_SET`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeometricSetRecord {
@@ -1147,6 +1188,10 @@ pub struct MappedFile {
     pub composite_curves: Vec<CompositeCurveRecord>,
     /// `CURVE_BOUNDED_SURFACE` records.
     pub curve_bounded_surfaces: Vec<CurveBoundedSurfaceRecord>,
+    /// `SURFACE_PATCH` records.
+    pub surface_patches: Vec<SurfacePatchRecord>,
+    /// `RECTANGULAR_COMPOSITE_SURFACE` records.
+    pub rectangular_composite_surfaces: Vec<RectangularCompositeSurfaceRecord>,
     /// `GEOMETRIC_SET` / `GEOMETRIC_CURVE_SET` records.
     pub geometric_sets: Vec<GeometricSetRecord>,
     /// `GEOMETRIC_SET_REPLICA` records.
@@ -1554,6 +1599,10 @@ impl GeometryMapper {
             )
         } else if has("curve_bounded_surface") && simple {
             self.record_curve_bounded_surface(id, &params)
+        } else if has("surface_patch") && simple {
+            self.record_surface_patch(id, &params)
+        } else if has("rectangular_composite_surface") && simple {
+            self.record_rectangular_composite_surface(id, &params)
         } else if (has("geometric_set") || has("geometric_curve_set")) && simple {
             self.record_geometric_set(id, &params, has("geometric_curve_set"))
         } else if has("geometric_set_replica") && simple {
@@ -1749,6 +1798,81 @@ impl GeometryMapper {
                 basis_surface,
                 boundaries,
                 implicit_outer,
+            });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_surface_patch(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        // `SURFACE_PATCH` is a `FOUNDED_ITEM` with no name attribute:
+        // (parent_surface, u_transition, v_transition, u_sense, v_sense).
+        let parent_surface = ref_id(params.first())?;
+        let transition = |at: usize| -> Result<TransitionCode, Skip> {
+            let token = match params.get(at) {
+                Some(Param::Enumeration(token)) => token.to_ascii_uppercase(),
+                _ => return Err(Skip::Bad("surface patch transition is not an enumeration")),
+            };
+            match token.as_str() {
+                "DISCONTINUOUS" => Ok(TransitionCode::Discontinuous),
+                "CONTINUOUS" => Ok(TransitionCode::Continuous),
+                "CONT_SAME_GRADIENT" => Ok(TransitionCode::ContSameGradient),
+                "CONT_SAME_GRADIENT_SAME_CURVATURE" => {
+                    Ok(TransitionCode::ContSameGradientSameCurvature)
+                }
+                _ => Err(Skip::Bad("surface patch transition is not recognized")),
+            }
+        };
+        let u_transition = transition(1)?;
+        let v_transition = transition(2)?;
+        let u_sense = boolean(params.get(3))?;
+        let v_sense = boolean(params.get(4))?;
+        self.file.surface_patches.push(SurfacePatchRecord {
+            id,
+            parent_surface,
+            u_transition,
+            v_transition,
+            u_sense,
+            v_sense,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_rectangular_composite_surface(
+        &mut self,
+        id: u64,
+        params: &[Param],
+    ) -> Result<(), Skip> {
+        let rows = list(params.get(1))?;
+        if rows.is_empty() {
+            return Err(Skip::Bad("composite surface has no rows"));
+        }
+        let mut segments = Vec::with_capacity(rows.len());
+        let mut width = None;
+        for row in rows {
+            let cells = list(Some(row))?;
+            if cells.is_empty() {
+                return Err(Skip::Bad("composite surface has an empty row"));
+            }
+            if let Some(expected) = width {
+                if expected != cells.len() {
+                    return Err(Skip::Bad("composite surface rows differ in length"));
+                }
+            } else {
+                width = Some(cells.len());
+            }
+            let mut ids = Vec::with_capacity(cells.len());
+            for cell in cells {
+                ids.push(ref_id(Some(cell))?);
+            }
+            segments.push(ids);
+        }
+        self.file
+            .rectangular_composite_surfaces
+            .push(RectangularCompositeSurfaceRecord {
+                id,
+                name: text_at(params, 0),
+                segments,
             });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -7245,6 +7369,40 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(rep.kind, WireframeRepresentationKind::ShellBased);
         assert_eq!(rep.items, vec![6]);
         assert_eq!(rep.context, None);
+    }
+
+    #[test]
+    fn rectangular_composite_surface_records_extract() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#3=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#4=CARTESIAN_POINT('',(1.,1.,0.));\n\
+#5=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#1,#2),(#3,#4)),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);\n\
+#6=SURFACE_PATCH(#5,.CONTINUOUS.,.CONT_SAME_GRADIENT.,.T.,.F.);\n\
+#7=RECTANGULAR_COMPOSITE_SURFACE('grid',((#6)));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(
+            file.surface_patches,
+            vec![SurfacePatchRecord {
+                id: 6,
+                parent_surface: 5,
+                u_transition: TransitionCode::Continuous,
+                v_transition: TransitionCode::ContSameGradient,
+                u_sense: true,
+                v_sense: false,
+            }]
+        );
+        assert_eq!(
+            file.rectangular_composite_surfaces,
+            vec![RectangularCompositeSurfaceRecord {
+                id: 7,
+                name: Some("grid".into()),
+                segments: vec![vec![6]],
+            }]
+        );
     }
 
     #[test]

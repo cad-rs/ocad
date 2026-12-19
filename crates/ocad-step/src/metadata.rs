@@ -420,6 +420,7 @@ fn carries_item_name(groups: &[&str]) -> bool {
         || has("brep_with_voids")
         || has("shell_based_surface_model")
         || has("shell_based_wireframe_model")
+        || has("rectangular_composite_surface")
         || has("wire_shell")
         || has("vertex_shell")
         || has("edge_curve")

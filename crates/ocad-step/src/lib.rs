@@ -113,8 +113,9 @@ pub use geom::{
     EdgeCurveRecord, FaceBasedSurfaceModelRecord, FaceRecord, GeometricSetReplicaRecord,
     GeometryMapper, LoopRecord, MappedCurve, MappedDirection, MappedFile, MappedModel, MappedPoint,
     MappedSurface, MappedVector, OrientedEdgeRecord, OrientedFaceRecord, OrientedShellRecord,
-    PcurveRecord, PolyLoopRecord, ShellBasedWireframeModelRecord, ShellModelRecord, ShellRecord,
-    SolidRecord, SolidReplicaRecord, SurfaceCurveRecord, VertexLoopRecord, VertexPointRecord,
+    PcurveRecord, PolyLoopRecord, RectangularCompositeSurfaceRecord,
+    ShellBasedWireframeModelRecord, ShellModelRecord, ShellRecord, SolidRecord, SolidReplicaRecord,
+    SurfaceCurveRecord, SurfacePatchRecord, TransitionCode, VertexLoopRecord, VertexPointRecord,
     VertexShellRecord, WireShellRecord, WireframeRepresentationKind, WireframeRepresentationRecord,
 };
 pub use kinematics::{
