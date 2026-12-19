@@ -520,6 +520,70 @@ impl MappedFile {
         } else if self.tessellated_faces.iter().any(|f| f.id == item) {
             self.accumulate_tessellated_face_bounds(item, bounds);
         }
+        if let Some(record) = self.extruded_face_solids.iter().find(|r| r.id == item) {
+            let mut local: Option<(Point3<f64>, Point3<f64>)> = None;
+            self.accumulate_face_bounds(record.swept_face, &mut local);
+            if let Some((min, max)) = local {
+                let shift = record.direction * record.depth_mm;
+                include(bounds, min);
+                include(bounds, max);
+                include(bounds, min + shift);
+                include(bounds, max + shift);
+            }
+        }
+        if let Some(record) = self.extruded_area_solids.iter().find(|r| r.id == item) {
+            let mut local: Option<(Point3<f64>, Point3<f64>)> = None;
+            if let Some(profile) = self
+                .curve_bounded_surfaces
+                .iter()
+                .find(|profile| profile.id == record.swept_area)
+            {
+                self.accumulate_surface_bounds(profile.basis_surface, &mut local, 8);
+                for &boundary in &profile.boundaries {
+                    let mut segments = Vec::new();
+                    crate::brep::collect_loose_boundary_segments(self, boundary, &mut segments);
+                    for (parent, _) in segments {
+                        let Some(curve) = self.model.curve(parent) else {
+                            continue;
+                        };
+                        match curve {
+                            MappedCurve::Circle(circle) => {
+                                for angle in [
+                                    0.0,
+                                    std::f64::consts::FRAC_PI_2,
+                                    std::f64::consts::PI,
+                                    1.5 * std::f64::consts::PI,
+                                ] {
+                                    include(&mut local, circle.point(angle));
+                                }
+                            }
+                            MappedCurve::Ellipse(ellipse) => {
+                                for angle in [
+                                    0.0,
+                                    std::f64::consts::FRAC_PI_2,
+                                    std::f64::consts::PI,
+                                    1.5 * std::f64::consts::PI,
+                                ] {
+                                    include(&mut local, ellipse.point(angle));
+                                }
+                            }
+                            _ => {
+                                for point in mapped_curve_samples(curve) {
+                                    include(&mut local, point);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((min, max)) = local {
+                let shift = record.direction * record.depth_mm;
+                include(bounds, min);
+                include(bounds, max);
+                include(bounds, min + shift);
+                include(bounds, max + shift);
+            }
+        }
         if let Some(model) = self.shell_models.iter().find(|m| m.id == item) {
             if !model
                 .boundaries

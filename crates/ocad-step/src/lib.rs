@@ -61,8 +61,9 @@ pub use annotation_write::{write_annotation_step, write_annotation_step_with_ext
 pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3};
 pub use assembly_tree::assembly_product_tree;
 pub use brep::{
-    BrepError, csg_body, face_based_surface_model_body, shell_based_wireframe_model_body,
-    shell_body, shell_model_body, solid_body, solid_replica_body,
+    BrepError, csg_body, extruded_area_solid_body, extruded_face_solid_body,
+    face_based_surface_model_body, shell_based_wireframe_model_body, shell_body, shell_model_body,
+    solid_body, solid_replica_body,
 };
 pub use csg_write::{write_csg_step, write_csg_step_with_external};
 pub use error::StepError;
@@ -110,13 +111,14 @@ pub use geom::{
     CircularClosedProfileRecord, ConnectedEdgeSetRecord, ConnectedFaceSetRecord, CsgBoxDomain,
     CsgPrimitiveKind, CsgPrimitivePlacement, CsgPrimitiveRecord, CsgPrimitiveShape,
     DefinitionalRepresentationRecord, DegeneratePcurveRecord, EdgeBasedWireframeModelRecord,
-    EdgeCurveRecord, FaceBasedSurfaceModelRecord, FaceRecord, GeometricSetReplicaRecord,
-    GeometryMapper, LoopRecord, MappedCurve, MappedDirection, MappedFile, MappedModel, MappedPoint,
-    MappedSurface, MappedVector, OrientedEdgeRecord, OrientedFaceRecord, OrientedShellRecord,
-    PcurveRecord, PolyLoopRecord, RectangularCompositeSurfaceRecord,
-    ShellBasedWireframeModelRecord, ShellModelRecord, ShellRecord, SolidRecord, SolidReplicaRecord,
-    SurfaceCurveRecord, SurfacePatchRecord, TransitionCode, VertexLoopRecord, VertexPointRecord,
-    VertexShellRecord, WireShellRecord, WireframeRepresentationKind, WireframeRepresentationRecord,
+    EdgeCurveRecord, ExtrudedAreaSolidRecord, ExtrudedFaceSolidRecord, FaceBasedSurfaceModelRecord,
+    FaceRecord, GeometricSetReplicaRecord, GeometryMapper, LoopRecord, MappedCurve,
+    MappedDirection, MappedFile, MappedModel, MappedPoint, MappedSurface, MappedVector,
+    OrientedEdgeRecord, OrientedFaceRecord, OrientedShellRecord, PcurveRecord, PolyLoopRecord,
+    RectangularCompositeSurfaceRecord, ShellBasedWireframeModelRecord, ShellModelRecord,
+    ShellRecord, SolidRecord, SolidReplicaRecord, SurfaceCurveRecord, SurfacePatchRecord,
+    TransitionCode, VertexLoopRecord, VertexPointRecord, VertexShellRecord, WireShellRecord,
+    WireframeRepresentationKind, WireframeRepresentationRecord,
 };
 pub use kinematics::{
     ContextDependentKinematicLinkRecord, KinematicActuation, KinematicAnalysis, KinematicComponent,

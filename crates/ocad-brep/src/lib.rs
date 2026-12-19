@@ -714,6 +714,23 @@ impl RevolutionSurface {
     }
 }
 
+fn straight_basis_line(curve: &Curve3) -> Option<ocad_geom::Line3> {
+    match curve {
+        Curve3::Line(line) => Some(line.clone()),
+        Curve3::Spline(spline) => spline.line_view(),
+        Curve3::Trimmed(trimmed) => straight_basis_line(&trimmed.basis),
+        _ => None,
+    }
+}
+
+fn circle_basis(curve: &Curve3) -> Option<&ocad_geom::Circle3> {
+    match curve {
+        Curve3::Circle(circle) => Some(circle),
+        Curve3::Trimmed(trimmed) => circle_basis(&trimmed.basis),
+        _ => None,
+    }
+}
+
 /// A linear-extrusion surface: the basis curve swept along the constant
 /// unit `dir` by the parameter `v`; `u` runs in the basis curve's own
 /// parametrization (the reference's linear-extrusion surface).
@@ -767,9 +784,7 @@ impl ExtrusionSurface {
     /// differs from the extrusion's oblique `(u, v)` unless the two
     /// directions are perpendicular).
     pub fn as_plane_geometric(&self) -> Option<ocad_geom::Plane> {
-        let Curve3::Line(line) = &self.basis else {
-            return None;
-        };
+        let line = straight_basis_line(&self.basis)?;
         let direction = line.derivative();
         let d = direction.norm();
         if d <= 1.0e-12 {
@@ -790,9 +805,7 @@ impl ExtrusionSurface {
     /// extrusion direction is perpendicular to it (the parameterization
     /// matches exactly).
     pub fn as_plane(&self) -> Option<ocad_geom::Plane> {
-        let Curve3::Line(line) = &self.basis else {
-            return None;
-        };
+        let line = straight_basis_line(&self.basis)?;
         let direction = line.derivative();
         let len = direction.norm();
         if len <= 1.0e-12 {
@@ -808,9 +821,7 @@ impl ExtrusionSurface {
     /// The equivalent right circular cylinder when the basis is a circle
     /// and the extrusion direction is parallel to its plane normal.
     pub fn as_cylinder(&self) -> Option<ocad_geom::Cylinder> {
-        let Curve3::Circle(circle) = &self.basis else {
-            return None;
-        };
+        let circle = circle_basis(&self.basis)?;
         if circle.normal().cross(&self.dir).norm() > 1.0e-9 {
             return None;
         }

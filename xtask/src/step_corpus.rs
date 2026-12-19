@@ -2026,6 +2026,8 @@ fn write_roundtrip_part(
     };
     if file.solids.is_empty()
         && file.solid_replicas.is_empty()
+        && file.extruded_area_solids.is_empty()
+        && file.extruded_face_solids.is_empty()
         && file.shell_models.is_empty()
         && file.face_based_surface_models.is_empty()
         && file.geometric_sets.is_empty()
@@ -2042,6 +2044,8 @@ fn write_roundtrip_part(
         Ok(_)
             if file.solids.is_empty()
                 && file.solid_replicas.is_empty()
+                && file.extruded_area_solids.is_empty()
+                && file.extruded_face_solids.is_empty()
                 && file.shell_models.is_empty()
                 && file.face_based_surface_models.is_empty()
                 && file.geometric_sets.is_empty()

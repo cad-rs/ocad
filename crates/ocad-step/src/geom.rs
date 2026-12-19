@@ -590,6 +590,38 @@ pub struct SolidReplicaRecord {
     pub transform: crate::assembly::Rigid3,
 }
 
+/// Structure record for `EXTRUDED_AREA_SOLID`: a planar curve-bounded area
+/// swept along a direction by a depth.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtrudedAreaSolidRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Solid name.
+    pub name: Option<String>,
+    /// Referenced planar `CURVE_BOUNDED_SURFACE` profile.
+    pub swept_area: u64,
+    /// Unit extrusion direction.
+    pub direction: Vector3<f64>,
+    /// Extrusion depth in millimetres.
+    pub depth_mm: f64,
+}
+
+/// Structure record for `EXTRUDED_FACE_SOLID`: a planar `FACE_SURFACE`
+/// swept along a direction by a depth.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtrudedFaceSolidRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Solid name.
+    pub name: Option<String>,
+    /// Referenced planar `FACE_SURFACE` profile.
+    pub swept_face: u64,
+    /// Unit extrusion direction.
+    pub direction: Vector3<f64>,
+    /// Extrusion depth in millimetres.
+    pub depth_mm: f64,
+}
+
 /// Structure record for `GEOMETRIC_SET_REPLICA`: a transformed parent set.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GeometricSetReplicaRecord {
@@ -1218,6 +1250,10 @@ pub struct MappedFile {
     pub solids: Vec<SolidRecord>,
     /// `SOLID_REPLICA` records.
     pub solid_replicas: Vec<SolidReplicaRecord>,
+    /// `EXTRUDED_AREA_SOLID` records.
+    pub extruded_area_solids: Vec<ExtrudedAreaSolidRecord>,
+    /// `EXTRUDED_FACE_SOLID` records.
+    pub extruded_face_solids: Vec<ExtrudedFaceSolidRecord>,
     /// `EDGE_CURVE` records.
     pub edge_curves: Vec<EdgeCurveRecord>,
     /// `ORIENTED_EDGE` records.
@@ -1772,6 +1808,10 @@ impl GeometryMapper {
             self.record_brep_with_voids(id, &params)
         } else if has("solid_replica") && simple {
             self.map_solid_replica(id, &params)
+        } else if has("extruded_area_solid") && simple {
+            self.record_extruded_area_solid(id, &params)
+        } else if has("extruded_face_solid") && simple {
+            self.record_extruded_face_solid(id, &params)
         } else if has("shell_based_surface_model") && simple {
             self.record_shell_model(id, &params)
         } else if has("connected_face_set") && simple {
@@ -1968,6 +2008,54 @@ impl GeometryMapper {
             parent_solid,
             transform,
         });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn extruded_direction_and_depth(
+        &mut self,
+        params: &[Param],
+    ) -> Result<(Vector3<f64>, f64), Skip> {
+        let direction_id = ref_id(params.get(2))?;
+        let direction = match self.direction_of(direction_id)? {
+            MappedDirection::D3(direction) => direction,
+            MappedDirection::D2(_) => return Err(Skip::Bad("extrusion direction is not 3D")),
+        };
+        let depth_mm = arg_num(params, 3)? * self.units.length_to_mm;
+        if !depth_mm.is_finite() || depth_mm <= 0.0 {
+            return Err(Skip::Bad("extrusion depth is not positive"));
+        }
+        Ok((direction, depth_mm))
+    }
+
+    fn record_extruded_area_solid(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let swept_area = ref_id(params.get(1))?;
+        let (direction, depth_mm) = self.extruded_direction_and_depth(params)?;
+        self.file
+            .extruded_area_solids
+            .push(ExtrudedAreaSolidRecord {
+                id,
+                name: text_at(params, 0),
+                swept_area,
+                direction,
+                depth_mm,
+            });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_extruded_face_solid(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let swept_face = ref_id(params.get(1))?;
+        let (direction, depth_mm) = self.extruded_direction_and_depth(params)?;
+        self.file
+            .extruded_face_solids
+            .push(ExtrudedFaceSolidRecord {
+                id,
+                name: text_at(params, 0),
+                swept_face,
+                direction,
+                depth_mm,
+            });
         self.built.insert(id, Built::Other);
         Ok(())
     }
@@ -7576,6 +7664,42 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 id: 7,
                 name: Some("grid".into()),
                 segments: vec![vec![6]],
+            }]
+        );
+    }
+
+    #[test]
+    fn extruded_solid_records_extract() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#4=DIRECTION('',(0.,0.,1.));\n\
+#5=CURVE_BOUNDED_SURFACE('',#20,(#30),.F.);\n\
+#6=FACE_SURFACE('',(),#20,.T.);\n\
+#7=EXTRUDED_AREA_SOLID('area',#5,#4,4.);\n\
+#8=EXTRUDED_FACE_SOLID('face',#6,#4,2.5);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(
+            file.extruded_area_solids,
+            vec![ExtrudedAreaSolidRecord {
+                id: 7,
+                name: Some("area".into()),
+                swept_area: 5,
+                direction: Vector3::new(0.0, 0.0, 1.0),
+                depth_mm: 4.0,
+            }]
+        );
+        assert_eq!(
+            file.extruded_face_solids,
+            vec![ExtrudedFaceSolidRecord {
+                id: 8,
+                name: Some("face".into()),
+                swept_face: 6,
+                direction: Vector3::new(0.0, 0.0, 1.0),
+                depth_mm: 2.5,
             }]
         );
     }

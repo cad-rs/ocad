@@ -2225,7 +2225,7 @@ pub fn shell_based_wireframe_model_body(
 
 /// Flattens one composite-boundary curve (or plain composite curve) into
 /// its leaf `(parent curve, same_sense)` pairs.
-fn collect_loose_boundary_segments(
+pub(crate) fn collect_loose_boundary_segments(
     file: &MappedFile,
     boundary_id: u64,
     out: &mut Vec<(u64, bool)>,
@@ -2955,8 +2955,16 @@ fn geometric_set_model_body(
         }
         return Ok(Some(body));
     }
+    Ok(Some(finalize_loose_face_body(builder, &face_infos, t)?))
+}
+
+fn finalize_loose_face_body(
+    builder: BodyBuilder,
+    face_infos: &[LooseFaceInfo],
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
     let mut built = builder.build();
-    for info in &face_infos {
+    for info in face_infos {
         for pending in &info.pcurves {
             built
                 .add_face_pcurve(
@@ -3064,7 +3072,7 @@ fn geometric_set_model_body(
                 })?;
         }
     }
-    Ok(Some(oriented.build()))
+    Ok(oriented.build())
 }
 
 /// Appends the triangles of one tessellated face record to `out`, resolving
@@ -4177,6 +4185,504 @@ fn solid_model_body(
     result
 }
 
+/// One vertical extrusion edge over `old_vertex`, cached per profile vertex.
+#[allow(clippy::too_many_arguments)]
+fn vertical_extrusion_edge(
+    profile: &Body,
+    old_vertex: VertexId,
+    bottom_vertices: &BTreeMap<u32, VertexId>,
+    top_vertices: &BTreeMap<u32, VertexId>,
+    cache: &mut BTreeMap<u32, EdgeId>,
+    dir: Vector3<f64>,
+    length: f64,
+    builder: &mut BodyBuilder,
+    t: &Tolerances,
+) -> Result<EdgeId, BrepError> {
+    if let Some(&edge) = cache.get(&old_vertex.0) {
+        return Ok(edge);
+    }
+    let point = profile
+        .point(old_vertex)
+        .map_err(|_| BrepError::Missing("profile vertex"))?;
+    let line = Line3::try_new(point, dir).map_err(|_| BrepError::Rejected {
+        entity: "extrusion edge",
+        reason: "degenerate extrusion direction".into(),
+    })?;
+    let start = *bottom_vertices
+        .get(&old_vertex.0)
+        .ok_or(BrepError::Missing("profile vertex"))?;
+    let end = *top_vertices
+        .get(&old_vertex.0)
+        .ok_or(BrepError::Missing("profile vertex"))?;
+    let edge = builder
+        .add_edge_unchecked(
+            Curve3::Line(line),
+            (0.0, length),
+            start,
+            end,
+            t.linear.max(1e-9),
+        )
+        .map_err(|error| BrepError::Rejected {
+            entity: "extrusion edge",
+            reason: error.to_string(),
+        })?;
+    cache.insert(old_vertex.0, edge);
+    Ok(edge)
+}
+
+/// Builds a linear-extruded solid from a planar profile sheet body: the
+/// profile face becomes the base and top caps with opposite orientations,
+/// and every profile edge gets a planar extrusion wall capped by shared
+/// vertical edges. The extrusion direction must not lie in the profile plane.
+fn extruded_solid_from_profile(
+    profile: &Body,
+    extrusion: Vector3<f64>,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let length = extrusion.norm();
+    if !length.is_finite() || length <= 1e-12 {
+        return Err(BrepError::Rejected {
+            entity: "extrusion",
+            reason: "extrusion direction has zero length".into(),
+        });
+    }
+    let topo = profile.topo();
+    if topo.len_faces() == 0 {
+        return Err(BrepError::Missing("extrusion profile face"));
+    }
+    let face_id = FaceId(0);
+    let geometry = profile
+        .face(face_id)
+        .map_err(|_| BrepError::Missing("extrusion profile face"))?
+        .clone();
+    let loops = topo
+        .face_loops(face_id)
+        .ok_or(BrepError::Missing("extrusion profile loops"))?
+        .to_vec();
+    let outer = if geometry.outer.len() == loops.len() {
+        geometry.outer.clone()
+    } else {
+        (0..loops.len()).map(|index| index == 0).collect()
+    };
+    let Surface::Plane(plane) = &geometry.surface else {
+        return Err(BrepError::Unmapped("extrusion profile surface"));
+    };
+    let n_surface = plane.normal();
+    let h = extrusion.dot(&n_surface);
+    if h.abs() <= 1e-12 {
+        return Err(BrepError::Rejected {
+            entity: "extrusion",
+            reason: "extrusion direction is parallel to the profile plane".into(),
+        });
+    }
+    let n_prof_out = if geometry.sense {
+        n_surface
+    } else {
+        -n_surface
+    };
+    let n_base = if h > 0.0 { -n_surface } else { n_surface };
+    let reverse_loops = n_prof_out.dot(&n_base) < 0.0;
+    let dir = extrusion / length;
+    let translation = Rigid3::new(Matrix3::identity(), extrusion);
+    let mut builder = BodyBuilder::new();
+    let mut bottom_vertices: BTreeMap<u32, VertexId> = BTreeMap::new();
+    let mut top_vertices: BTreeMap<u32, VertexId> = BTreeMap::new();
+    for index in 0..topo.len_vertices() {
+        let old = VertexId(index as u32);
+        let point = profile
+            .point(old)
+            .map_err(|_| BrepError::Missing("profile vertex"))?;
+        bottom_vertices.insert(index as u32, builder.add_vertex(point));
+        top_vertices.insert(index as u32, builder.add_vertex(point + extrusion));
+    }
+    let mut used_edges: BTreeSet<u32> = BTreeSet::new();
+    for lp in &loops {
+        for use_ in &lp.uses {
+            used_edges.insert(use_.edge.0);
+        }
+    }
+    let mut bottom_edges: BTreeMap<u32, EdgeId> = BTreeMap::new();
+    let mut top_edges: BTreeMap<u32, EdgeId> = BTreeMap::new();
+    for &edge_index in &used_edges {
+        let old_edge = EdgeId(edge_index);
+        let edge_geometry = profile
+            .edge(old_edge)
+            .map_err(|_| BrepError::Missing("profile edge"))?
+            .clone();
+        let start = topo
+            .edge_start(old_edge)
+            .ok_or(BrepError::Missing("profile edge start"))?;
+        let end = topo
+            .edge_end(old_edge)
+            .ok_or(BrepError::Missing("profile edge end"))?;
+        let b_start = *bottom_vertices
+            .get(&start.0)
+            .ok_or(BrepError::Missing("profile vertex"))?;
+        let b_end = *bottom_vertices
+            .get(&end.0)
+            .ok_or(BrepError::Missing("profile vertex"))?;
+        let t_start = *top_vertices
+            .get(&start.0)
+            .ok_or(BrepError::Missing("profile vertex"))?;
+        let t_end = *top_vertices
+            .get(&end.0)
+            .ok_or(BrepError::Missing("profile vertex"))?;
+        let edge_tolerances = Tolerances {
+            linear: edge_geometry.tolerance,
+            angular: t.angular,
+        };
+        let bottom_edge = if edge_geometry.degenerated {
+            builder
+                .add_degenerated_edge(b_start, &edge_tolerances)
+                .map_err(|error| BrepError::Rejected {
+                    entity: "extrusion edge",
+                    reason: error.to_string(),
+                })?
+        } else {
+            builder
+                .add_edge_unchecked(
+                    edge_geometry.curve.clone(),
+                    edge_geometry.range,
+                    b_start,
+                    b_end,
+                    edge_geometry.tolerance,
+                )
+                .map_err(|error| BrepError::Rejected {
+                    entity: "extrusion edge",
+                    reason: error.to_string(),
+                })?
+        };
+        let top_edge = if edge_geometry.degenerated {
+            builder
+                .add_degenerated_edge(t_start, &edge_tolerances)
+                .map_err(|error| BrepError::Rejected {
+                    entity: "extrusion edge",
+                    reason: error.to_string(),
+                })?
+        } else {
+            builder
+                .add_edge_unchecked(
+                    edge_geometry.curve.transformed(&translation),
+                    edge_geometry.range,
+                    t_start,
+                    t_end,
+                    edge_geometry.tolerance,
+                )
+                .map_err(|error| BrepError::Rejected {
+                    entity: "extrusion edge",
+                    reason: error.to_string(),
+                })?
+        };
+        bottom_edges.insert(edge_index, bottom_edge);
+        top_edges.insert(edge_index, top_edge);
+    }
+    let mut oriented_loops: Vec<Vec<(u32, Sense)>> = Vec::with_capacity(loops.len());
+    for lp in &loops {
+        let mut uses: Vec<(u32, Sense)> = lp
+            .uses
+            .iter()
+            .map(|use_| (use_.edge.0, use_.sense))
+            .collect();
+        if reverse_loops {
+            uses.reverse();
+            for (_, sense) in &mut uses {
+                *sense = sense.flipped();
+            }
+        }
+        oriented_loops.push(uses);
+    }
+    let base_plane = if n_base.dot(&n_surface) >= 0.0 {
+        plane.clone()
+    } else {
+        Plane::try_new(plane.origin(), plane.u_dir(), -plane.v_dir()).map_err(|_| {
+            BrepError::Rejected {
+                entity: "extrusion base",
+                reason: "profile plane did not flip".into(),
+            }
+        })?
+    };
+    let base_loops = oriented_loops
+        .iter()
+        .map(|uses| {
+            let uses = uses
+                .iter()
+                .map(|&(old_edge, sense)| EdgeUse {
+                    edge: *bottom_edges.get(&old_edge).unwrap_or(&EdgeId(u32::MAX)),
+                    sense,
+                })
+                .collect::<Vec<_>>();
+            Loop { uses }
+        })
+        .collect::<Vec<_>>();
+    if base_loops
+        .iter()
+        .any(|lp| lp.uses.iter().any(|u| u.edge == EdgeId(u32::MAX)))
+    {
+        return Err(BrepError::Missing("profile edge"));
+    }
+    let base_face =
+        builder.add_face_unchecked(Surface::Plane(base_plane.clone()), true, base_loops, t);
+    builder
+        .set_face_outer(base_face, outer.clone())
+        .map_err(|error| BrepError::Rejected {
+            entity: "extrusion base",
+            reason: error.to_string(),
+        })?;
+    let top_plane = Plane::try_new(
+        base_plane.origin() + extrusion,
+        base_plane.u_dir(),
+        -base_plane.v_dir(),
+    )
+    .map_err(|_| BrepError::Rejected {
+        entity: "extrusion top",
+        reason: "profile top plane did not validate".into(),
+    })?;
+    let top_loops = oriented_loops
+        .iter()
+        .map(|uses| {
+            let uses = uses
+                .iter()
+                .rev()
+                .map(|&(old_edge, sense)| EdgeUse {
+                    edge: *top_edges.get(&old_edge).unwrap_or(&EdgeId(u32::MAX)),
+                    sense: sense.flipped(),
+                })
+                .collect::<Vec<_>>();
+            Loop { uses }
+        })
+        .collect::<Vec<_>>();
+    if top_loops
+        .iter()
+        .any(|lp| lp.uses.iter().any(|u| u.edge == EdgeId(u32::MAX)))
+    {
+        return Err(BrepError::Missing("profile edge"));
+    }
+    let top_face = builder.add_face_unchecked(Surface::Plane(top_plane), true, top_loops, t);
+    builder
+        .set_face_outer(top_face, outer)
+        .map_err(|error| BrepError::Rejected {
+            entity: "extrusion top",
+            reason: error.to_string(),
+        })?;
+    let mut side_faces = Vec::new();
+    let mut vertical_edges: BTreeMap<u32, EdgeId> = BTreeMap::new();
+    for uses in &oriented_loops {
+        for &(old_edge_index, use_sense) in uses {
+            let old_edge = EdgeId(old_edge_index);
+            let edge_geometry = profile
+                .edge(old_edge)
+                .map_err(|_| BrepError::Missing("profile edge"))?
+                .clone();
+            if edge_geometry.degenerated {
+                continue;
+            }
+            let fwd = use_sense.is_forward();
+            let sample_t = 0.5 * (edge_geometry.range.0 + edge_geometry.range.1);
+            let t_curve = edge_geometry
+                .curve
+                .derivative(sample_t)
+                .map_err(|_| BrepError::Unmapped("profile edge tangent"))?;
+            let t_loop = if fwd { t_curve } else { -t_curve };
+            let outward = t_loop.cross(&n_base);
+            let s_n = t_curve.cross(&dir);
+            if s_n.norm_squared() <= 1e-20 || outward.norm_squared() <= 1e-20 {
+                return Err(BrepError::Rejected {
+                    entity: "extrusion wall",
+                    reason: "degenerate profile edge frame".into(),
+                });
+            }
+            let normal_out = s_n.dot(&outward) > 0.0;
+            let old_start = topo
+                .edge_start(old_edge)
+                .ok_or(BrepError::Missing("profile edge start"))?;
+            let old_end = topo
+                .edge_end(old_edge)
+                .ok_or(BrepError::Missing("profile edge end"))?;
+            let (v_start, v_end) = if fwd {
+                (old_start, old_end)
+            } else {
+                (old_end, old_start)
+            };
+            let vert_start = vertical_extrusion_edge(
+                profile,
+                v_start,
+                &bottom_vertices,
+                &top_vertices,
+                &mut vertical_edges,
+                dir,
+                length,
+                &mut builder,
+                t,
+            )?;
+            let vert_end = vertical_extrusion_edge(
+                profile,
+                v_end,
+                &bottom_vertices,
+                &top_vertices,
+                &mut vertical_edges,
+                dir,
+                length,
+                &mut builder,
+                t,
+            )?;
+            let bottom_edge = *bottom_edges
+                .get(&old_edge_index)
+                .ok_or(BrepError::Missing("profile edge"))?;
+            let top_edge = *top_edges
+                .get(&old_edge_index)
+                .ok_or(BrepError::Missing("profile edge"))?;
+            let basic = vec![
+                EdgeUse {
+                    edge: bottom_edge,
+                    sense: use_sense,
+                },
+                EdgeUse {
+                    edge: vert_end,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: top_edge,
+                    sense: use_sense.flipped(),
+                },
+                EdgeUse {
+                    edge: vert_start,
+                    sense: Sense::Reversed,
+                },
+            ];
+            let reversed = || {
+                basic
+                    .iter()
+                    .rev()
+                    .map(|use_| EdgeUse {
+                        edge: use_.edge,
+                        sense: use_.sense.flipped(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (side_uses, face_sense) = if normal_out {
+                (reversed(), true)
+            } else {
+                (basic, false)
+            };
+            let surface =
+                ExtrusionSurface::try_new(edge_geometry.curve.clone(), dir).map_err(|_| {
+                    BrepError::Rejected {
+                        entity: "extrusion wall",
+                        reason: "extrusion surface did not validate".into(),
+                    }
+                })?;
+            let face = builder.add_face_unchecked(
+                Surface::Extrusion(surface),
+                face_sense,
+                vec![Loop { uses: side_uses }],
+                t,
+            );
+            side_faces.push(face);
+        }
+    }
+    let mut all_faces = vec![base_face, top_face];
+    all_faces.extend(side_faces);
+    let shell = builder
+        .add_shell(
+            all_faces
+                .into_iter()
+                .map(|face| FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                })
+                .collect(),
+            t,
+        )
+        .map_err(|error| BrepError::Rejected {
+            entity: "extrusion shell",
+            reason: error.to_string(),
+        })?;
+    builder
+        .add_solid(shell)
+        .map_err(|error| BrepError::Rejected {
+            entity: "extrusion solid",
+            reason: error.to_string(),
+        })?;
+    Ok(builder.build())
+}
+
+fn extruded_area_profile_body(
+    file: &MappedFile,
+    record: &crate::geom::CurveBoundedSurfaceRecord,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
+    let mut builder = BodyBuilder::new();
+    let mut vertices = LooseVertices::new(t.linear.max(1e-6));
+    let mut face_infos = Vec::new();
+    add_curve_bounded_face(
+        file,
+        record,
+        t,
+        precision,
+        &mut builder,
+        &mut vertices,
+        &mut face_infos,
+    )?;
+    if face_infos.is_empty() {
+        return Err(BrepError::Missing("extrusion profile"));
+    }
+    finalize_loose_face_body(builder, &face_infos, t)
+}
+
+/// Builds one oriented solid from an `EXTRUDED_AREA_SOLID`: its planar
+/// curve-bounded profile swept by `direction * depth`.
+pub fn extruded_area_solid_body(
+    file: &MappedFile,
+    solid_id: u64,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let record = file
+        .extruded_area_solids
+        .iter()
+        .find(|record| record.id == solid_id)
+        .ok_or(BrepError::Missing("extruded area solid"))?;
+    let profile = file
+        .curve_bounded_surfaces
+        .iter()
+        .find(|profile| profile.id == record.swept_area)
+        .ok_or(BrepError::Missing("extrusion profile"))?;
+    let body = extruded_area_profile_body(file, profile, t)?;
+    extruded_solid_from_profile(&body, record.direction * record.depth_mm, t)
+}
+
+/// Builds one oriented solid from an `EXTRUDED_FACE_SOLID`: its planar face
+/// profile swept by `direction * depth`.
+pub fn extruded_face_solid_body(
+    file: &MappedFile,
+    solid_id: u64,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let record = file
+        .extruded_face_solids
+        .iter()
+        .find(|record| record.id == solid_id)
+        .ok_or(BrepError::Missing("extruded face solid"))?;
+    if !file.faces.iter().any(|face| face.id == record.swept_face)
+        && !file
+            .oriented_faces
+            .iter()
+            .any(|face| face.id == record.swept_face)
+    {
+        return Err(BrepError::Missing("extrusion profile"));
+    }
+    let body = build_face_groups_body(
+        file,
+        &[FaceGroup {
+            faces: vec![record.swept_face],
+            reversed: false,
+        }],
+        None,
+        t,
+    )?;
+    extruded_solid_from_profile(&body, record.direction * record.depth_mm, t)
+}
+
 /// Builds one oriented sheet body from a closed or open shell (or an
 /// oriented shell wrapper) without wrapping it in a solid.
 pub fn shell_body(file: &MappedFile, shell_id: u64, t: &Tolerances) -> Result<Body, BrepError> {
@@ -4335,6 +4841,26 @@ impl MappedFile {
             }
         } else if self.solid_replicas.iter().any(|replica| replica.id == item) {
             match solid_replica_body(self, item, t) {
+                Ok(body) => bodies.push(body),
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self
+            .extruded_area_solids
+            .iter()
+            .any(|record| record.id == item)
+        {
+            match extruded_area_solid_body(self, item, t) {
+                Ok(body) => bodies.push(body),
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self
+            .extruded_face_solids
+            .iter()
+            .any(|record| record.id == item)
+        {
+            match extruded_face_solid_body(self, item, t) {
                 Ok(body) => bodies.push(body),
                 Err(BrepError::Missing(_)) => {}
                 Err(e) => return Err(e),
@@ -4542,6 +5068,26 @@ impl MappedFile {
                     continue;
                 }
                 match solid_replica_body(self, replica.id, t) {
+                    Ok(body) => out.push(body),
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for record in &self.extruded_area_solids {
+                if covered.contains(&record.id) {
+                    continue;
+                }
+                match extruded_area_solid_body(self, record.id, t) {
+                    Ok(body) => out.push(body),
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for record in &self.extruded_face_solids {
+                if covered.contains(&record.id) {
+                    continue;
+                }
+                match extruded_face_solid_body(self, record.id, t) {
                     Ok(body) => out.push(body),
                     Err(BrepError::Missing(_)) => {}
                     Err(e) => return Err(e),
@@ -5063,6 +5609,147 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(back.topo().len_vertices(), 4);
         assert_eq!(back.topo().len_edges(), 4);
         assert_eq!(back.topo().len_faces(), 1);
+    }
+
+    #[test]
+    fn extruded_area_solid_sweeps_curve_bounded_profile() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#7=DIRECTION('',(1.,0.,0.));\n\
+#8=VECTOR('',#7,1.);\n\
+#9=LINE('',#6,#8);\n\
+#10=TRIMMED_CURVE('',#9,(0.),(2.),.T.,.PARAMETER.);\n\
+#11=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#12=DIRECTION('',(0.,1.,0.));\n\
+#13=VECTOR('',#12,1.);\n\
+#14=LINE('',#11,#13);\n\
+#15=TRIMMED_CURVE('',#14,(0.),(3.),.T.,.PARAMETER.);\n\
+#16=CARTESIAN_POINT('',(2.,3.,0.));\n\
+#17=DIRECTION('',(-1.,0.,0.));\n\
+#18=VECTOR('',#17,1.);\n\
+#19=LINE('',#16,#18);\n\
+#20=TRIMMED_CURVE('',#19,(0.),(2.),.T.,.PARAMETER.);\n\
+#21=CARTESIAN_POINT('',(0.,3.,0.));\n\
+#22=DIRECTION('',(0.,-1.,0.));\n\
+#23=VECTOR('',#22,1.);\n\
+#24=LINE('',#21,#23);\n\
+#25=TRIMMED_CURVE('',#24,(0.),(3.),.T.,.PARAMETER.);\n\
+#26=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#10);\n\
+#27=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#15);\n\
+#28=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#20);\n\
+#29=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#25);\n\
+#30=OUTER_BOUNDARY_CURVE('',(#26,#27,#28,#29),.F.);\n\
+#31=CURVE_BOUNDED_SURFACE('',#5,(#30),.F.);\n\
+#32=DIRECTION('',(0.,0.,1.));\n\
+#33=EXTRUDED_AREA_SOLID('ext',#31,#32,4.);\n\
+#50=PRODUCT('p','P','',());\n\
+#51=PRODUCT_DEFINITION_FORMATION('','',#50);\n\
+#52=PRODUCT_DEFINITION('','',#51,$);\n\
+#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
+#54=SHAPE_REPRESENTATION('SR',(#33),$);\n\
+#55=SHAPE_DEFINITION_REPRESENTATION(#53,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let t = Tolerances::spike();
+        let body = extruded_area_solid_body(&file, 33, &t).unwrap();
+        assert_eq!(body.topo().len_vertices(), 8);
+        assert_eq!(body.topo().len_edges(), 12);
+        assert_eq!(body.topo().len_faces(), 6);
+        assert_eq!(body.topo().len_solids(), 1);
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).unwrap();
+        assert!((volume - 24.0).abs() < 1e-9, "{volume}");
+        let (min, max) = body_bounds(&body);
+        assert!((min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(2.0, 3.0, 4.0)).norm() < 1e-9, "{max:?}");
+
+        let bodies = file.definition_bodies(52, &t).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!((min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(2.0, 3.0, 4.0)).norm() < 1e-9, "{max:?}");
+
+        let written =
+            crate::write::write_step(&[&body], &crate::write::StepWriteOptions::default())
+                .expect("write extruded solid");
+        let back = parse_text(&written);
+        let bodies = back.instantiated_bodies(&t).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let back_volume =
+            ocad_topoalgo::solid_volume(&bodies[0], ocad_topo::SolidId(0), &t).unwrap();
+        assert!((back_volume - 24.0).abs() < 1e-8, "{back_volume}");
+    }
+
+    #[test]
+    fn extruded_face_solid_sweeps_face_profile() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#7=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#8=CARTESIAN_POINT('',(2.,3.,0.));\n\
+#9=CARTESIAN_POINT('',(0.,3.,0.));\n\
+#10=VERTEX_POINT('',#6);\n\
+#11=VERTEX_POINT('',#7);\n\
+#12=VERTEX_POINT('',#8);\n\
+#13=VERTEX_POINT('',#9);\n\
+#14=DIRECTION('',(1.,0.,0.));\n\
+#15=VECTOR('',#14,1.);\n\
+#16=LINE('',#6,#15);\n\
+#17=EDGE_CURVE('',#10,#11,#16,.T.);\n\
+#18=DIRECTION('',(0.,1.,0.));\n\
+#19=VECTOR('',#18,1.);\n\
+#20=LINE('',#7,#19);\n\
+#21=EDGE_CURVE('',#11,#12,#20,.T.);\n\
+#22=DIRECTION('',(-1.,0.,0.));\n\
+#23=VECTOR('',#22,1.);\n\
+#24=LINE('',#8,#23);\n\
+#25=EDGE_CURVE('',#12,#13,#24,.T.);\n\
+#26=DIRECTION('',(0.,-1.,0.));\n\
+#27=VECTOR('',#26,1.);\n\
+#28=LINE('',#9,#27);\n\
+#29=EDGE_CURVE('',#13,#10,#28,.T.);\n\
+#30=ORIENTED_EDGE('',*,*,#17,.T.);\n\
+#31=ORIENTED_EDGE('',*,*,#21,.T.);\n\
+#32=ORIENTED_EDGE('',*,*,#25,.T.);\n\
+#33=ORIENTED_EDGE('',*,*,#29,.T.);\n\
+#34=EDGE_LOOP('',(#30,#31,#32,#33));\n\
+#35=FACE_OUTER_BOUND('',#34,.T.);\n\
+#36=FACE_SURFACE('',(#35),#5,.T.);\n\
+#37=DIRECTION('',(0.,0.,1.));\n\
+#38=EXTRUDED_FACE_SOLID('extface',#36,#37,4.);\n\
+#50=PRODUCT('p','P','',());\n\
+#51=PRODUCT_DEFINITION_FORMATION('','',#50);\n\
+#52=PRODUCT_DEFINITION('','',#51,$);\n\
+#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
+#54=SHAPE_REPRESENTATION('SR',(#38),$);\n\
+#55=SHAPE_DEFINITION_REPRESENTATION(#53,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let t = Tolerances::spike();
+        let body = extruded_face_solid_body(&file, 38, &t).unwrap();
+        assert_eq!(body.topo().len_vertices(), 8);
+        assert_eq!(body.topo().len_edges(), 12);
+        assert_eq!(body.topo().len_faces(), 6);
+        assert_eq!(body.topo().len_solids(), 1);
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).unwrap();
+        assert!((volume - 24.0).abs() < 1e-9, "{volume}");
+        let (min, max) = body_bounds(&body);
+        assert!((min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(2.0, 3.0, 4.0)).norm() < 1e-9, "{max:?}");
+
+        let bodies = file.definition_bodies(52, &t).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!((min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(2.0, 3.0, 4.0)).norm() < 1e-9, "{max:?}");
     }
 
     #[test]
