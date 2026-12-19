@@ -1688,6 +1688,8 @@ struct SectionData {
     /// boundary imprints carry only their edge's extent, not the whole
     /// carrier).
     window: Option<(f64, f64)>,
+    /// Boundary vertices of the source edge, as canonical curve params.
+    fixed_breaks: Vec<f64>,
 }
 
 /// One trimmed piece of a section curve, inside every bordering face.
@@ -1994,6 +1996,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                             same_domain: false,
                             reached: 0.0,
                             window: None,
+                            fixed_breaks: Vec::new(),
                         });
                     }
                 }
@@ -2049,6 +2052,8 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                         .map_err(|e| BoolError::UnsupportedGeometry(e.to_string()))?
                 }
             };
+            let sheet_pair =
+                a.solid_faces(SolidId(0)).is_err() || b.solid_faces(SolidId(0)).is_err();
             match result {
                 ocad_geomalgo::SurfacePairResult::Empty => {}
                 ocad_geomalgo::SurfacePairResult::Same => {
@@ -2113,6 +2118,17 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                                 let section_curve = canonical_section(section_curve);
                                 let window =
                                     arc_window(&section_curve, &geometry.curve, geometry.range);
+                                let mut fixed_breaks = Vec::new();
+                                if sheet_pair {
+                                    for param in [geometry.range.0, geometry.range.1] {
+                                        if let Ok(point) = geometry.curve.point(param)
+                                            && let Some(raw) =
+                                                raw_section_param(&section_curve, point, t)
+                                        {
+                                            fixed_breaks.push(raw);
+                                        }
+                                    }
+                                }
                                 if let Some(existing) = section_data
                                     .iter_mut()
                                     .find(|s| s.curve == section_curve && s.window == window)
@@ -2124,6 +2140,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                                     // whole section strict: its imprint
                                     // pieces ride faces' boundaries.
                                     existing.same_domain = true;
+                                    existing.fixed_breaks.extend(fixed_breaks.clone());
                                 } else {
                                     section_data.push(SectionData {
                                         curve: section_curve,
@@ -2131,6 +2148,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                                         same_domain: true,
                                         reached: 0.0,
                                         window,
+                                        fixed_breaks,
                                     });
                                 }
                             }
@@ -2188,6 +2206,7 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                                 same_domain: false,
                                 reached,
                                 window: None,
+                                fixed_breaks: Vec::new(),
                             });
                         }
                     }
@@ -2483,13 +2502,22 @@ fn section_boundary_breaks(
         let Some(loops) = body.topo().face_loops(*face) else {
             continue;
         };
+        let sheet_pair = a.solid_faces(SolidId(0)).is_err() || b.solid_faces(SolidId(0)).is_err();
+        let periodic = sheet_pair
+            && body.face(*face).ok().is_some_and(|geometry| {
+                let (period_u, period_v) =
+                    ocad_topoalgo::projection::surface_periods(&geometry.surface);
+                period_u > 0.0 || period_v > 0.0
+            });
         for uses in loops {
             let mut edge_uses: BTreeMap<ocad_topo::EdgeId, usize> = BTreeMap::new();
             for use_ in &uses.uses {
                 *edge_uses.entry(use_.edge).or_default() += 1;
             }
             for use_ in &uses.uses {
-                if edge_uses.get(&use_.edge).copied().unwrap_or(0) > 1 {
+                // Seam edges repeat in a periodic face's wire but still
+                // bound its cut: sections crossing one break there.
+                if !periodic && edge_uses.get(&use_.edge).copied().unwrap_or(0) > 1 {
                     continue;
                 }
                 let geometry = edge_geometry(body, use_.edge)?;
@@ -2543,6 +2571,7 @@ fn section_boundary_breaks(
             }
         }
     }
+    breaks.extend(section.fixed_breaks.iter().copied());
     Ok(breaks)
 }
 
@@ -4501,7 +4530,17 @@ fn collect_regions(
                 .surface
                 .clone();
             let periods = ocad_topoalgo::projection::surface_periods(&face_surface);
-            let branch_nodes = pieces.iter().any(|p| p.pcurve_backed);
+            // A pcurve-less closed ring spanning a period still occupies two
+            // distinct seam branches; collapse it and its band boundary
+            // folds onto one line.
+            let closed_branch = pieces.iter().any(|p| {
+                p.ends.0 == p.ends.1
+                    && ((periods.0 > 0.0 && (p.uv.1.0 - p.uv.0.0).abs() > 0.5 * periods.0)
+                        || (periods.1 > 0.0 && (p.uv.1.1 - p.uv.0.1).abs() > 0.5 * periods.1))
+            });
+            let sheet_own = own.solid_faces(SolidId(0)).is_err();
+            let branch_nodes =
+                pieces.iter().any(|p| p.pcurve_backed) || (sheet_own && closed_branch);
             let cycles = wire_walk_dcel(
                 &format!("{side:?} face {face:?}"),
                 &pieces,
@@ -5417,7 +5456,17 @@ fn face_uv_pieces_raw(
                     // collapses onto its own start and the chain's cursor
                     // runs away down the loop).
                     if closed_turn || unwrap_arc {
-                        let unwrap_forward = closed_turn || use_.sense.is_forward();
+                        // A full-turn cylinder rim unwraps along its loop
+                        // traversal so opposite rims of a band close the
+                        // parameter rectangle.
+                        let sheet_own = own.solid_faces(SolidId(0)).is_err();
+                        let cylinder_closed =
+                            sheet_own && matches!(surface, Surface::Cylinder(_)) && closed_turn;
+                        let unwrap_forward = if cylinder_closed {
+                            use_.sense.is_forward()
+                        } else {
+                            closed_turn || use_.sense.is_forward()
+                        };
                         if let Some(far) = unwrap_uv_along(
                             &surface,
                             &piece.curve,
@@ -5426,17 +5475,12 @@ fn face_uv_pieces_raw(
                             unwrap_forward,
                         ) {
                             uv_to = far;
-                            // The unwrap re-anchored the stored image onto
-                            // the edge's own raw direction, so the flag must
-                            // say "stored runs the edge forward" whatever
-                            // the use's sense was — the region flags read it
-                            // to map the traversal back onto edge senses.
-                            // Scoped to the cylinder walls, where the stale
-                            // flag provably inverts the band's top edge;
-                            // the revolution faces' standing behavior stays
-                            // as carried.
                             if matches!(surface, Surface::Cylinder(_)) && closed_turn {
-                                stored_raw_forward = true;
+                                stored_raw_forward = if cylinder_closed {
+                                    use_.sense.is_forward()
+                                } else {
+                                    true
+                                };
                             }
                         }
                     }
@@ -5531,6 +5575,20 @@ fn face_uv_pieces_raw(
             match unwrap_uv_along(&surface, &curve, piece.range, uv0, true) {
                 Some(far) => uv1 = far,
                 None => shift_uv_branch(&mut uv1, uv0.0),
+            }
+        }
+        // Center each section image in the face's principal period window;
+        // section pieces cut at the seam must not sit on a neighbouring
+        // branch from the other operand's frame.
+        let (period_u, _) = ocad_topoalgo::projection::surface_periods(&surface);
+        if own.solid_faces(SolidId(0)).is_err() && period_u > 0.0 {
+            let span = uv1.0 - uv0.0;
+            if span.abs() <= period_u + 1.0e-9 {
+                let mid = 0.5 * (uv0.0 + uv1.0);
+                let turns = ((0.5 * period_u - mid) / period_u).round();
+                let shift = turns * period_u;
+                uv0.0 += shift;
+                uv1.0 += shift;
             }
         }
         let dir = uv_dir_of_curve(&surface, &curve, piece.range, uv0, uv1, t)?;

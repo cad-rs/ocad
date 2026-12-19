@@ -8766,3 +8766,22 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 
 - `boptuc_complex/C3` 拓扑断言与 `checkprops` 面积均通过; C7/C1/F7 与 `builder_staged` P038、`bopcommon_simple/ZP8` 保持通过.
 - 全量回归: `builder_staged` 3 passed (77/77); `boptuc_complex` 46 passed / 14 failed / 13 skipped (data), 较 §99 再提升 C3 一案; simple 7 网格全量通过.
+
+## 101. 开放圆柱面布尔: 周期缝切分与同域压印顶点 (2026-12-19)
+
+### 101.1 参考与根因 (规则 6)
+
+- `boptuc_complex/I2` (sf5 与 sf55: 同为半径 100 的开放圆柱面带, 轴段与接缝标架不同) 与 `H9` (sf4 与 sf5: 同载体圆柱面带, 局部条带跨过接缝) 的参考结果均为单张周期柱面片, 接缝双分支与压印边界构成完整环链; 参考拓扑/面积: I2 V3/E4/W1/F1 (面积 25132.7), H9 V8/E10/W1/F1 (面积 61221).
+- 参考面环/线切分按周期缝双分支处理 (OCCT `BOPAlgo_BuilderFace` / rocct `libs/rocct-algo/src/bop/algo/wire_splitter.rs` 与 `face_face.rs` 的 seam pcurve 分支约定): 周期面上接缝边虽在同一 wire 中使用两次, 但仍是面域边界的一部分, 截面与接缝交点必须成为 break 并切开接缝; 同域压印 (伙伴面边界边作为截面) 保留源边界的顶点; 闭合整周期圆 piece 在 pcurve 缺失的回退路径上需要区分双分支并沿面环走向展开, 否则上下边同向展开或折叠到同一分支造成退化环.
+- 本片修复:
+  1. `section_boundary_breaks`: 周期面 (surface_periods 非零) 不再跳过 wire 中重复使用的接缝边, 截面与接缝的交点打断截面并切分接缝; 非周期面保持跳过重复边的既有行为 (避免平面 shell 的重复边误打断, 修复 H4/H5 回归).
+  2. 同域截面 `SectionData::fixed_breaks`: 由伙伴边界边端点记录规范曲线参数, 作为截面固定 break; 保留同域压印源边界顶点 (I2 顶圆上的 b1 接缝顶点), 且不扫描全域顶点 (避免 H4/H5 平面 shell 过切).
+  3. `collect_regions`: pcurve 缺失路径上, 单闭合 piece 跨过半周期时也启用 branch nodes (`closed_branch`), 避免闭合整周圆与环带边界的接缝副本折叠.
+  4. `face_uv_pieces_raw` 全周柱面圆边 (cylinder closed_turn) 按 loop use sense 展开并同步 `stored_raw_forward`, 使环带上下边方向相反, UV 矩形闭合.
+  5. 截面 UV 图元按周期居中到主周期窗口 `[0, period]`, 避免另一操作数标架下的接缝分支错位 (H9 跨接缝条带).
+- 与参考差异: 仍未移植完整 pcurve 生成/接缝双分支表, 以缺失 pcurve 的 UV 连续性与同上修正覆盖现有开放柱面用例; 完整 seam 分支体系留待后续统一.
+
+### 101.2 结果与验证
+
+- `boptuc_complex/I2`: 拓扑 (V3/E4/W1/F1) 与 `checkprops` 面积 25132.7 通过; `H9`: 拓扑 (V8/E10/W1/F1) 与面积 61221 通过; H4/H5/C7/C1/F7/C3 保持通过.
+- 全量回归: `boptuc_complex` 48 passed / 12 failed / 13 skipped (data), 较 §100 再提升 I2/H9 两案; `builder_staged` 3 passed (77/77); `bcommon_complex` 22 passed / 1 failed (B1) / 2 skipped; simple 7 网格全量通过.
