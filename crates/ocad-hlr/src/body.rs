@@ -7,8 +7,8 @@
 //! perspective; the silhouette extraction is the same one used by
 //! `ocad_tess::silhouette_lines`.
 
-use nalgebra::Point3;
-use ocad_brep::{Body, Curve3};
+use nalgebra::{Point3, Vector3};
+use ocad_brep::{Body, Curve3, Surface};
 use ocad_math::Rigid3;
 use ocad_tess::{
     CancelToken, EdgeClass, EdgeSampler, SilhouetteParams, SilhouetteView, TessError,
@@ -191,10 +191,14 @@ fn build_strokes(
         if curve.points.len() < 2 {
             continue;
         }
-        let points: Vec<Point3<f64>> = curve
+        let local_points: Vec<Point3<f64>> = curve
             .points
             .iter()
-            .map(|p| placement.apply_point(Point3::new(p[0], p[1], p[2])))
+            .map(|p| Point3::new(p[0], p[1], p[2]))
+            .collect();
+        let points: Vec<Point3<f64>> = local_points
+            .iter()
+            .map(|p| placement.apply_point(*p))
             .collect();
         if curve.closed
             && curve_lies_on_face_edges(
@@ -207,13 +211,21 @@ fn build_strokes(
         {
             continue;
         }
+        let exact = exact_silhouette_curve(
+            &geometry.surface,
+            &silhouette_view,
+            &local_points,
+            curve.closed,
+            placement,
+            params,
+        );
         strokes.push(HlrStroke {
             body: body_index,
             source: HlrSource::Face(curve.face),
             kind: HlrLineKind::Outline,
             points,
             closed: curve.closed,
-            exact: None,
+            exact,
         });
     }
     Ok(strokes)
@@ -276,7 +288,7 @@ fn point_segment_distance(p: Point3<f64>, a: Point3<f64>, b: Point3<f64>) -> f64
     (p - (a + ab * t)).norm()
 }
 
-fn exact_edge_curve(curve: &Curve3, range: (f64, f64)) -> Option<HlrExactCurve> {
+pub(crate) fn exact_edge_curve(curve: &Curve3, range: (f64, f64)) -> Option<HlrExactCurve> {
     match curve {
         Curve3::Line(_) => Some(HlrExactCurve::Line {
             start: curve.point(range.0).ok()?,
@@ -299,6 +311,514 @@ fn exact_edge_curve(curve: &Curve3, range: (f64, f64)) -> Option<HlrExactCurve> 
             start_angle: range.0,
             sweep_angle: range.1 - range.0,
         }),
+        _ => None,
+    }
+}
+
+fn perpendicular(v: Vector3<f64>) -> Vector3<f64> {
+    let v = v.normalize();
+    let axis = if v.x.abs() < 0.9 {
+        Vector3::x()
+    } else {
+        Vector3::y()
+    };
+    let x = v.cross(&axis);
+    let len = x.norm();
+    if len > 1e-12 { x / len } else { Vector3::x() }
+}
+
+fn exact_line_from_points(
+    points: &[Point3<f64>],
+    placement: &Rigid3,
+    tolerance: f64,
+) -> Option<HlrExactCurve> {
+    let first = *points.first()?;
+    let last = *points.last()?;
+    let delta = last - first;
+    let length = delta.norm();
+    if length <= tolerance {
+        return None;
+    }
+    let dir = delta / length;
+    for &point in points {
+        let offset = point - first;
+        let distance = (offset - dir * offset.dot(&dir)).norm();
+        if distance > tolerance {
+            return None;
+        }
+    }
+    Some(HlrExactCurve::Line {
+        start: placement.apply_point(first),
+        end: placement.apply_point(last),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conic_arc_angles(
+    points: &[Point3<f64>],
+    center: Point3<f64>,
+    x_axis: Vector3<f64>,
+    y_axis: Vector3<f64>,
+    x_radius: f64,
+    y_radius: f64,
+    closed: bool,
+    tolerance: f64,
+) -> Option<(f64, f64)> {
+    if points.len() < 2
+        || !x_radius.is_finite()
+        || !y_radius.is_finite()
+        || x_radius <= 0.0
+        || y_radius <= 0.0
+        || x_axis.cross(&y_axis).norm() <= f64::EPSILON
+    {
+        return None;
+    }
+    let x = x_axis.normalize();
+    let y = y_axis.normalize();
+    let mut angles = Vec::with_capacity(points.len());
+    for &point in points {
+        let d = point - center;
+        let cx = d.dot(&x) / x_radius;
+        let sy = d.dot(&y) / y_radius;
+        let angle = ocad_math::deterministic::atan2(sy, cx);
+        let (sin, cos) = (
+            ocad_math::deterministic::sin(angle),
+            ocad_math::deterministic::cos(angle),
+        );
+        let on_curve = center + (x * (x_radius * cos) + y * (y_radius * sin));
+        if (point - on_curve).norm() > tolerance {
+            return None;
+        }
+        angles.push(angle);
+    }
+    let start_angle = angles[0];
+    let mut previous = start_angle;
+    let mut sweep_angle = 0.0;
+    for &angle in &angles[1..] {
+        let mut delta = angle - previous;
+        while delta > std::f64::consts::PI {
+            delta -= std::f64::consts::TAU;
+        }
+        while delta < -std::f64::consts::PI {
+            delta += std::f64::consts::TAU;
+        }
+        sweep_angle += delta;
+        previous = angle;
+    }
+    if closed {
+        let mut delta = start_angle - previous;
+        while delta > std::f64::consts::PI {
+            delta -= std::f64::consts::TAU;
+        }
+        while delta < -std::f64::consts::PI {
+            delta += std::f64::consts::TAU;
+        }
+        sweep_angle += delta;
+    }
+    if !sweep_angle.is_finite() || sweep_angle.abs() <= 1.0e-12 {
+        return None;
+    }
+    Some((start_angle, sweep_angle))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exact_circle_from_points(
+    center: Point3<f64>,
+    normal: Vector3<f64>,
+    radius: f64,
+    points: &[Point3<f64>],
+    closed: bool,
+    placement: &Rigid3,
+    tolerance: f64,
+) -> Option<HlrExactCurve> {
+    if normal.norm() <= f64::EPSILON || !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let n = normal.normalize();
+    let x = perpendicular(n);
+    let y = n.cross(&x);
+    let (start_angle, sweep_angle) =
+        conic_arc_angles(points, center, x, y, radius, radius, closed, tolerance)?;
+    Some(HlrExactCurve::Circle {
+        center: placement.apply_point(center),
+        x_axis: placement.apply_vector(x),
+        y_axis: placement.apply_vector(y),
+        radius,
+        start_angle,
+        sweep_angle,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exact_ellipse_from_points(
+    center: Point3<f64>,
+    x_axis: Vector3<f64>,
+    y_axis: Vector3<f64>,
+    x_radius: f64,
+    y_radius: f64,
+    points: &[Point3<f64>],
+    closed: bool,
+    placement: &Rigid3,
+    tolerance: f64,
+) -> Option<HlrExactCurve> {
+    let (start_angle, sweep_angle) = conic_arc_angles(
+        points, center, x_axis, y_axis, x_radius, y_radius, closed, tolerance,
+    )?;
+    if (x_radius - y_radius).abs() <= 1.0e-9 * x_radius.max(y_radius) {
+        let x = x_axis.normalize();
+        let normal = x_axis.cross(&y_axis).normalize();
+        let y = normal.cross(&x);
+        return Some(HlrExactCurve::Circle {
+            center: placement.apply_point(center),
+            x_axis: placement.apply_vector(x),
+            y_axis: placement.apply_vector(y),
+            radius: x_radius,
+            start_angle,
+            sweep_angle,
+        });
+    }
+    Some(HlrExactCurve::Ellipse {
+        center: placement.apply_point(center),
+        x_axis: placement.apply_vector(x_axis.normalize()),
+        y_axis: placement.apply_vector(y_axis.normalize()),
+        x_radius,
+        y_radius,
+        start_angle,
+        sweep_angle,
+    })
+}
+
+struct CircleCandidate {
+    center: Point3<f64>,
+    x_axis: Vector3<f64>,
+    y_axis: Vector3<f64>,
+    radius: f64,
+}
+
+fn sphere_silhouette_circle(
+    center: Point3<f64>,
+    radius: f64,
+    view: &SilhouetteView,
+) -> Option<(Point3<f64>, Vector3<f64>, f64)> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    match view {
+        SilhouetteView::Parallel(v) => {
+            let d = Vector3::new(v[0], v[1], v[2]).normalize();
+            Some((center, d, radius))
+        }
+        SilhouetteView::Perspective(eye) => {
+            let eye = Point3::new(eye[0], eye[1], eye[2]);
+            let w = eye - center;
+            let dist = w.norm();
+            if dist <= radius * (1.0 + 1.0e-12) {
+                return None;
+            }
+            let wn = w / dist;
+            let circle_center = center + wn * (radius * radius / dist);
+            let circle_radius = radius * (dist * dist - radius * radius).sqrt() / dist;
+            Some((circle_center, wn, circle_radius))
+        }
+    }
+}
+
+fn torus_circle_candidates(
+    center: Point3<f64>,
+    axis: Vector3<f64>,
+    major: f64,
+    minor: f64,
+    view: &SilhouetteView,
+) -> Vec<CircleCandidate> {
+    let mut out = Vec::new();
+    if !major.is_finite() || !minor.is_finite() || minor <= 0.0 {
+        return out;
+    }
+    let axis = axis.normalize();
+    let (x, y) = {
+        let x = perpendicular(axis);
+        let y = axis.cross(&x).normalize();
+        (x, y)
+    };
+    let angular = 1.0e-9;
+    match view {
+        SilhouetteView::Parallel(v) => {
+            let d = Vector3::new(v[0], v[1], v[2]).normalize();
+            let axial = d.dot(&axis).abs();
+            if axial >= 1.0 - angular {
+                for radius in [major + minor, (major - minor).abs()] {
+                    if radius > 1.0e-12 {
+                        out.push(CircleCandidate {
+                            center,
+                            x_axis: x,
+                            y_axis: y,
+                            radius,
+                        });
+                    }
+                }
+            } else if axial <= angular {
+                let radial = axis.cross(&d);
+                let norm = radial.norm();
+                if norm > 1.0e-12 {
+                    let radial = radial / norm;
+                    for sign in [1.0, -1.0] {
+                        if major > 1.0e-12 {
+                            out.push(CircleCandidate {
+                                center: center + axis * (sign * minor),
+                                x_axis: x,
+                                y_axis: y,
+                                radius: major,
+                            });
+                        }
+                        out.push(CircleCandidate {
+                            center: center + radial * (sign * major),
+                            x_axis: radial,
+                            y_axis: axis,
+                            radius: minor,
+                        });
+                    }
+                }
+            }
+        }
+        SilhouetteView::Perspective(eye) => {
+            let eye = Point3::new(eye[0], eye[1], eye[2]);
+            let w = eye - center;
+            let h = w.dot(&axis);
+            let radial = w - axis * h;
+            if radial.norm() <= 1.0e-9 * (1.0 + w.norm()) {
+                let amplitude = major.hypot(h);
+                if amplitude > 1.0e-14 {
+                    let ratio = -minor / amplitude;
+                    if ratio.abs() <= 1.0 + 1.0e-12 {
+                        let phi = ocad_math::deterministic::atan2(-h, major);
+                        let alpha = ocad_math::deterministic::acos(ratio.clamp(-1.0, 1.0));
+                        let mut roots = vec![phi + alpha];
+                        if alpha > angular && std::f64::consts::PI - alpha > angular {
+                            roots.push(phi - alpha);
+                        }
+                        for v in roots {
+                            let ring = major + minor * ocad_math::deterministic::cos(v);
+                            let radius = ring.abs();
+                            if radius <= 1.0e-12 {
+                                continue;
+                            }
+                            out.push(CircleCandidate {
+                                center: center + axis * (minor * ocad_math::deterministic::sin(v)),
+                                x_axis: x,
+                                y_axis: y,
+                                radius,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn axis_in_plane(
+    origin: Point3<f64>,
+    axis: Vector3<f64>,
+    center: Point3<f64>,
+    normal: Vector3<f64>,
+) -> bool {
+    let angular = 1.0e-9;
+    let w = center - origin;
+    normal.dot(&axis).abs() <= angular && normal.dot(&w).abs() <= angular * (1.0 + w.norm())
+}
+
+fn spheroid_map(axis: Vector3<f64>, radial: f64, axial: f64, v: Vector3<f64>) -> Vector3<f64> {
+    let along = v.dot(&axis);
+    let perp = v - axis * along;
+    axis * (along / (axial * axial)) + perp / (radial * radial)
+}
+
+fn principal_axes(
+    u: Vector3<f64>,
+    v: Vector3<f64>,
+) -> Option<(Vector3<f64>, f64, Vector3<f64>, f64)> {
+    let a = u.dot(&u);
+    let b = u.dot(&v);
+    let c = v.dot(&v);
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() || a <= 0.0 || c <= 0.0 {
+        return None;
+    }
+    let phi = 0.5 * ocad_math::deterministic::atan2(2.0 * b, a - c);
+    let (sin, cos) = (
+        ocad_math::deterministic::sin(phi),
+        ocad_math::deterministic::cos(phi),
+    );
+    let first = u * cos + v * sin;
+    let second = v * cos - u * sin;
+    let r1 = first.norm();
+    let r2 = second.norm();
+    if r1 <= 1.0e-12 || r2 <= 1.0e-12 {
+        return None;
+    }
+    Some((first / r1, r1, second / r2, r2))
+}
+
+fn exact_silhouette_curve(
+    surface: &Surface,
+    view: &SilhouetteView,
+    points: &[Point3<f64>],
+    closed: bool,
+    placement: &Rigid3,
+    params: &HlrParams,
+) -> Option<HlrExactCurve> {
+    if points.len() < 2 {
+        return None;
+    }
+    let scale = points
+        .iter()
+        .fold(0.0f64, |m, p| m.max(p.coords.norm()))
+        .max(1.0);
+    if let Some(line) = exact_line_from_points(points, placement, 1.0e-6 * scale) {
+        return Some(line);
+    }
+    let tolerance = params
+        .tolerance
+        .max(params.tolerances.linear)
+        .max(1.0e-4 * scale);
+    match surface {
+        Surface::Sphere(sphere) => {
+            let (center, normal, radius) =
+                sphere_silhouette_circle(sphere.center(), sphere.radius(), view)?;
+            exact_circle_from_points(center, normal, radius, points, closed, placement, tolerance)
+        }
+        Surface::Torus(torus) => torus_circle_candidates(
+            torus.center(),
+            torus.z_dir(),
+            torus.major_radius(),
+            torus.minor_radius(),
+            view,
+        )
+        .into_iter()
+        .find_map(|candidate| {
+            exact_circle_from_points(
+                candidate.center,
+                candidate.x_axis.cross(&candidate.y_axis),
+                candidate.radius,
+                points,
+                closed,
+                placement,
+                tolerance,
+            )
+        }),
+        Surface::Revolution(rev) => match &rev.basis {
+            Curve3::Circle(circle) => {
+                if !axis_in_plane(rev.origin, rev.dir, circle.center(), circle.normal()) {
+                    return None;
+                }
+                let w = circle.center() - rev.origin;
+                let h = w.dot(&rev.dir);
+                let axis_center = Point3::from(rev.origin.coords + rev.dir * h);
+                let major = (circle.center() - axis_center).norm();
+                if major <= 1.0e-9 * (1.0 + circle.radius() + w.norm()) {
+                    let (center, normal, radius) =
+                        sphere_silhouette_circle(circle.center(), circle.radius(), view)?;
+                    exact_circle_from_points(
+                        center, normal, radius, points, closed, placement, tolerance,
+                    )
+                } else {
+                    torus_circle_candidates(axis_center, rev.dir, major, circle.radius(), view)
+                        .into_iter()
+                        .find_map(|candidate| {
+                            exact_circle_from_points(
+                                candidate.center,
+                                candidate.x_axis.cross(&candidate.y_axis),
+                                candidate.radius,
+                                points,
+                                closed,
+                                placement,
+                                tolerance,
+                            )
+                        })
+                }
+            }
+            Curve3::Ellipse(ellipse) => {
+                if !axis_in_plane(rev.origin, rev.dir, ellipse.center(), ellipse.normal()) {
+                    return None;
+                }
+                let w = ellipse.center() - rev.origin;
+                let h = w.dot(&rev.dir);
+                let axis_center = Point3::from(rev.origin.coords + rev.dir * h);
+                if (ellipse.center() - axis_center).norm()
+                    > 1.0e-9 * (1.0 + w.norm() + ellipse.major_radius())
+                {
+                    return None;
+                }
+                let angular = 1.0e-9;
+                let ax = ellipse.x_dir().dot(&rev.dir).abs();
+                let ay = ellipse.y_dir().dot(&rev.dir).abs();
+                let (radial, axial) = if (ax - 1.0).abs() <= angular {
+                    (ellipse.minor_radius(), ellipse.major_radius())
+                } else if (ay - 1.0).abs() <= angular {
+                    (ellipse.major_radius(), ellipse.minor_radius())
+                } else {
+                    return None;
+                };
+                if !radial.is_finite() || !axial.is_finite() || radial <= 0.0 || axial <= 0.0 {
+                    return None;
+                }
+                let axis = rev.dir;
+                let (plane_center, normal, rhs) = match view {
+                    SilhouetteView::Parallel(v) => {
+                        let d = Vector3::new(v[0], v[1], v[2]).normalize();
+                        (ellipse.center(), spheroid_map(axis, radial, axial, d), 1.0)
+                    }
+                    SilhouetteView::Perspective(eye) => {
+                        let eye = Point3::new(eye[0], eye[1], eye[2]);
+                        let w = eye - ellipse.center();
+                        let m = spheroid_map(axis, radial, axial, w);
+                        let s = w.dot(&m);
+                        if !s.is_finite() || s <= 1.0 {
+                            return None;
+                        }
+                        let rhs = 1.0 - 1.0 / s;
+                        if !rhs.is_finite() || rhs <= 0.0 {
+                            return None;
+                        }
+                        (ellipse.center() + w / s, m, rhs)
+                    }
+                };
+                if normal.norm() <= 1e-300 || rhs <= 1e-30 {
+                    return None;
+                }
+                let u = perpendicular(normal);
+                let v = normal.cross(&u).normalize();
+                let q00 = u.dot(&spheroid_map(axis, radial, axial, u));
+                let q01 = u.dot(&spheroid_map(axis, radial, axial, v));
+                let q11 = v.dot(&spheroid_map(axis, radial, axial, v));
+                if q00 <= 0.0 || q11 <= 0.0 {
+                    return None;
+                }
+                let l11 = q00.sqrt();
+                let l21 = q01 / l11;
+                let rem = q11 - l21 * l21;
+                if rem <= 0.0 {
+                    return None;
+                }
+                let l22 = rem.sqrt();
+                let scale = rhs.sqrt();
+                let u_coef = u * (scale / l11);
+                let v_coef = v * (scale / l22) - u * (scale * l21 / (l11 * l22));
+                let (x_axis, x_radius, y_axis, y_radius) = principal_axes(u_coef, v_coef)?;
+                exact_ellipse_from_points(
+                    plane_center,
+                    x_axis,
+                    y_axis,
+                    x_radius,
+                    y_radius,
+                    points,
+                    closed,
+                    placement,
+                    tolerance,
+                )
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -532,6 +1052,205 @@ mod tests {
                 .iter()
                 .any(|c| c.visibility == HlrVisibility::Visible)
         );
+    }
+
+    #[test]
+    fn cylinder_side_generators_carry_exact_line_shapes() {
+        let body = prim::cylinder_solid(1.0, 2.0).unwrap();
+        let view = HlrView::parallel(
+            nalgebra::Vector3::new(0.0, -1.0, 0.0),
+            nalgebra::Vector3::z(),
+        )
+        .unwrap();
+        let curves = hlr_lines(&body, &view, &HlrParams::new(1.0e-3), &CancelToken::new()).unwrap();
+        let outlines: Vec<_> = curves
+            .iter()
+            .filter(|c| c.kind == HlrLineKind::Outline)
+            .collect();
+        assert!(!outlines.is_empty(), "cylinder outline missing");
+        for curve in &outlines {
+            let crate::HlrCurveShape::Line { start, end } = curve.shape else {
+                panic!(
+                    "cylinder generator must report an exact line: {:?}",
+                    curve.shape
+                );
+            };
+            assert!(
+                (start[0] - end[0]).abs() < 1.0e-6,
+                "side-view generator must stay vertical on screen"
+            );
+            assert!(
+                ((end[1] - start[1]).abs() - 2.0).abs() < 1.0e-6,
+                "generator must span the cylinder height: {:?} {:?}",
+                start,
+                end
+            );
+        }
+    }
+
+    fn sphere_patch_body() -> Body {
+        let mut b = ocad_build::BodyBuilder::new();
+        let v = b.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let circle = ocad_geom::Circle3::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            1.0,
+        )
+        .unwrap();
+        let edge = b
+            .add_edge(
+                ocad_brep::Curve3::Circle(circle),
+                (0.0, std::f64::consts::TAU),
+                v,
+                v,
+                &ocad_math::Tolerances::spike(),
+            )
+            .unwrap();
+        let sphere = ocad_geom::Sphere::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            nalgebra::Vector3::z(),
+            1.0,
+        )
+        .unwrap();
+        b.add_face(
+            ocad_brep::Surface::Sphere(sphere),
+            true,
+            vec![ocad_topo::Loop {
+                uses: vec![ocad_topo::EdgeUse {
+                    edge,
+                    sense: ocad_topo::Sense::Forward,
+                }],
+            }],
+            &ocad_math::Tolerances::spike(),
+        )
+        .unwrap();
+        b.build()
+    }
+
+    #[test]
+    fn sphere_outline_reports_an_exact_arc_shape() {
+        let body = sphere_patch_body();
+        let view = HlrView::parallel(
+            nalgebra::Vector3::new(-1.0, -2.0, -3.0),
+            nalgebra::Vector3::z(),
+        )
+        .unwrap();
+        let curves = hlr_lines(&body, &view, &HlrParams::new(1.0e-3), &CancelToken::new()).unwrap();
+        let arcs: Vec<_> = curves
+            .iter()
+            .filter_map(|curve| match curve.shape {
+                crate::HlrCurveShape::Arc {
+                    center,
+                    radius,
+                    full,
+                    ..
+                } if curve.kind == HlrLineKind::Outline => Some((center, radius, full)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !arcs.is_empty(),
+            "sphere outline must report an exact arc: {:?}",
+            curves
+                .iter()
+                .map(|c| (c.kind, c.visibility, c.shape))
+                .collect::<Vec<_>>()
+        );
+        assert!(arcs.iter().all(|(center, radius, _)| {
+            center[0].abs() < 1.0e-6 && center[1].abs() < 1.0e-6 && (radius - 1.0).abs() < 1.0e-6
+        }));
+    }
+
+    #[test]
+    fn torus_axis_view_reports_exact_circle_shapes() {
+        let body = prim::torus_solid(2.0, 0.5).unwrap();
+        let view = HlrView::parallel(
+            nalgebra::Vector3::new(0.0, 0.0, -1.0),
+            nalgebra::Vector3::y(),
+        )
+        .unwrap();
+        let curves = hlr_lines(&body, &view, &HlrParams::new(1.0e-3), &CancelToken::new()).unwrap();
+        let radii: Vec<f64> = curves
+            .iter()
+            .filter_map(|curve| match curve.shape {
+                crate::HlrCurveShape::Arc { radius, .. } => Some(radius),
+                _ => None,
+            })
+            .collect();
+        assert!(!radii.is_empty(), "torus equators must report exact arcs");
+        assert!(radii.iter().any(|r| (r - 2.5).abs() < 1.0e-6));
+        assert!(radii.iter().any(|r| (r - 1.5).abs() < 1.0e-6));
+    }
+
+    #[test]
+    fn revolution_spheroid_silhouette_reports_an_exact_ellipse_carrier() {
+        let ellipse = ocad_geom::Ellipse3::try_new(
+            Point3::origin(),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::z(),
+            2.0,
+            1.5,
+        )
+        .unwrap();
+        let rev = ocad_brep::RevolutionSurface::try_new(
+            Curve3::Ellipse(ellipse),
+            Point3::origin(),
+            nalgebra::Vector3::z(),
+        )
+        .unwrap();
+        let surface = Surface::Revolution(rev);
+        let points: Vec<Point3<f64>> = (0..32)
+            .map(|k| {
+                let angle = std::f64::consts::TAU * k as f64 / 32.0;
+                Point3::new(0.0, 2.0 * angle.cos(), 1.5 * angle.sin())
+            })
+            .collect();
+        let exact = exact_silhouette_curve(
+            &surface,
+            &SilhouetteView::Parallel([1.0, 0.0, 0.0]),
+            &points,
+            true,
+            &Rigid3::identity(),
+            &HlrParams::new(1.0e-3),
+        )
+        .expect("spheroid silhouette must carry an exact ellipse");
+        let HlrExactCurve::Ellipse {
+            center,
+            x_axis,
+            y_axis,
+            x_radius,
+            y_radius,
+            start_angle,
+            sweep_angle,
+        } = exact
+        else {
+            panic!("expected an ellipse carrier: {exact:?}");
+        };
+        assert!((center - Point3::origin()).norm() < 1.0e-9);
+        assert!(x_axis.dot(&nalgebra::Vector3::x()).abs() < 1.0e-9);
+        assert!(y_axis.dot(&nalgebra::Vector3::x()).abs() < 1.0e-9);
+        let mut radii = [x_radius, y_radius];
+        radii.sort_by(f64::total_cmp);
+        assert!((radii[0] - 1.5).abs() < 1.0e-6, "minor {radii:?}");
+        assert!((radii[1] - 2.0).abs() < 1.0e-6, "major {radii:?}");
+        assert!(
+            (start_angle.is_finite() && (sweep_angle.abs() - std::f64::consts::TAU).abs() < 1.0e-6)
+        );
+        for &point in &points {
+            let d = point - center;
+            let cx = d.dot(&x_axis) / x_radius;
+            let sy = d.dot(&y_axis) / y_radius;
+            let angle = ocad_math::deterministic::atan2(sy, cx);
+            let (sin, cos) = (
+                ocad_math::deterministic::sin(angle),
+                ocad_math::deterministic::cos(angle),
+            );
+            let on = center + (x_axis * (x_radius * cos) + y_axis * (y_radius * sin));
+            assert!((point - on).norm() < 1.0e-6, "point off carrier: {point:?}");
+        }
     }
 
     #[test]

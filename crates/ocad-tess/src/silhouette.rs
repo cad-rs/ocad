@@ -614,6 +614,10 @@ fn generators(
             if u < lo.x - 1e-9 || u > hi.x + 1e-9 {
                 continue;
             }
+            let full_period = (hi.x - lo.x - period).abs() <= 1e-6 * period;
+            if full_period && u > hi.x - 1e-9 && u - period >= lo.x - 1e-9 {
+                continue;
+            }
             let a_uv = Vector2::new(u, lo.y);
             let b_uv = Vector2::new(u, hi.y);
             curves.extend(clip_line_segment(region, a_uv, b_uv, cancel)?);
@@ -629,7 +633,7 @@ fn clip_line_segment(
     cancel: &CancelToken,
 ) -> Result<Vec<UvCurve>, TessError> {
     const STEPS: usize = 256;
-    let val_at = |s: f64| region.contains(a + (b - a) * s);
+    let val_at = |s: f64| region.contains_near(a + (b - a) * s, 1.0e-9);
     let states: Vec<bool> = (0..=STEPS)
         .map(|i| {
             if i.is_multiple_of(64) {
@@ -1353,6 +1357,10 @@ fn extrusion_conic_generators(
             cancel.check()?;
             let u = r + k as f64 * period;
             if u < lo.x - 1e-9 || u > hi.x + 1e-9 {
+                continue;
+            }
+            let full_period = (hi.x - lo.x - period).abs() <= 1e-6 * period;
+            if full_period && u > hi.x - 1e-9 && u - period >= lo.x - 1e-9 {
                 continue;
             }
             let a_uv = Vector2::new(u, lo.y);
@@ -2748,7 +2756,10 @@ fn clip_uv_chain(
         return Ok(Vec::new());
     }
     cancel.check()?;
-    let inside: Vec<bool> = uv.iter().map(|p| region.contains(*p)).collect();
+    let inside: Vec<bool> = uv
+        .iter()
+        .map(|p| region.contains_near(*p, 1.0e-9))
+        .collect();
     if inside.iter().all(|&x| x) {
         return Ok(vec![UvCurve {
             uv: uv.to_vec(),
@@ -2763,7 +2774,7 @@ fn clip_uv_chain(
         let mut hi = b;
         for _ in 0..50 {
             let mid = (lo + hi) * 0.5;
-            if region.contains(mid) == inside_a {
+            if region.contains_near(mid, 1.0e-9) == inside_a {
                 lo = mid;
             } else {
                 hi = mid;

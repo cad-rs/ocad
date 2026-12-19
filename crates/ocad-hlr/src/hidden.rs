@@ -138,6 +138,36 @@ impl HlrView {
         [v.dot(&self.right), v.dot(&self.up)]
     }
 
+    pub(crate) fn project_derivative(
+        &self,
+        p: Point3<f64>,
+        dp: Vector3<f64>,
+    ) -> Option<([f64; 2], [f64; 2])> {
+        if let Some(eye) = self.eye {
+            let w = p - eye;
+            let depth = w.dot(&self.forward);
+            if depth <= 0.0 {
+                return None;
+            }
+            let wr = w.dot(&self.right);
+            let wu = w.dot(&self.up);
+            let dr = dp.dot(&self.right);
+            let du = dp.dot(&self.up);
+            let df = dp.dot(&self.forward);
+            let inv = 1.0 / depth;
+            let scale = self.scale * inv;
+            Some((
+                [wr * inv * self.scale, wu * inv * self.scale],
+                [(dr - wr * inv * df) * scale, (du - wu * inv * df) * scale],
+            ))
+        } else {
+            Some((
+                [p.coords.dot(&self.right), p.coords.dot(&self.up)],
+                [dp.dot(&self.right), dp.dot(&self.up)],
+            ))
+        }
+    }
+
     /// Unit direction from `p` toward the eye, or `None` when `p` is the
     /// perspective eye.
     pub fn toward_eye(&self, p: Point3<f64>) -> Option<Vector3<f64>> {
@@ -316,6 +346,23 @@ pub enum HlrCurveShape {
         /// Signed sweep in radians.
         sweep_angle: f64,
         /// Whether the arc covers a whole ellipse.
+        full: bool,
+    },
+    /// Perspective projection of a 3D circle or ellipse, in homogeneous
+    /// view coordinates: `(center + x_axis cos(t) + y_axis sin(t))`
+    /// dehomogenized by its third coordinate.
+    ProjectiveConic {
+        /// Homogeneous center.
+        center: [f64; 3],
+        /// Homogeneous conjugate radius vector at parameter zero.
+        x_axis: [f64; 3],
+        /// Homogeneous conjugate radius vector at parameter quarter turn.
+        y_axis: [f64; 3],
+        /// Start parameter in radians.
+        start_angle: f64,
+        /// Signed sweep in radians.
+        sweep_angle: f64,
+        /// Whether the arc covers a whole projected conic.
         full: bool,
     },
 }
@@ -642,7 +689,7 @@ pub(crate) fn hidden_lines_with_oracle(
         }
     }
     stats.strokes = data.len();
-    let cuts = crossings(&data, view, params, stats);
+    let cuts = crossings(&data, params, stats);
     let mut out = Vec::new();
     let mut emitted = 0usize;
     for (stroke, cuts) in data.iter().zip(cuts) {
@@ -982,6 +1029,11 @@ enum ExactProjection {
         x_axis: [f64; 2],
         y_axis: [f64; 2],
     },
+    ProjectiveConic {
+        center: [f64; 3],
+        x_axis: [f64; 3],
+        y_axis: [f64; 3],
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1089,9 +1141,6 @@ impl PreparedStroke {
     }
 
     fn exact_point_deriv(&self, s: f64) -> Option<([f64; 2], [f64; 2])> {
-        if !self.view.is_parallel() {
-            return None;
-        }
         let exact = self.exact?;
         let total = self.total();
         if total <= 0.0 {
@@ -1102,17 +1151,14 @@ impl PreparedStroke {
             ExactParam::Line { start, end, .. } => {
                 let delta = end - start;
                 let world = start + delta * q;
-                let screen = self.view.project(world)?;
-                let tangent = self.view.project_vector(delta / total);
-                Some((screen, tangent))
+                self.view.project_derivative(world, delta / total)
             }
             ExactParam::Conic(conic) => {
                 let theta = conic.start_angle + conic.sweep_angle * q;
                 let world = conic.point(theta);
-                let screen = self.view.project(world)?;
                 let d_theta = conic.sweep_angle / total;
                 let tangent_world = conic.derivative(theta) * d_theta;
-                Some((screen, self.view.project_vector(tangent_world)))
+                self.view.project_derivative(world, tangent_world)
             }
         }
     }
@@ -1185,9 +1231,6 @@ fn build_exact_param(
     cum: &mut Vec<f64>,
     total: &mut f64,
 ) -> Option<ExactParam> {
-    if !view.is_parallel() {
-        return None;
-    }
     match exact {
         Some(HlrExactCurve::Line { start, end }) => {
             let start = *start;
@@ -1388,14 +1431,16 @@ fn project_conic(
     view: &HlrView,
     params: &HlrParams,
 ) -> ExactProjection {
-    if !view.is_parallel()
-        || !x_radius.is_finite()
+    if !x_radius.is_finite()
         || !y_radius.is_finite()
         || x_radius <= 0.0
         || y_radius <= 0.0
         || x_axis.cross(&y_axis).norm() <= f64::EPSILON
     {
         return ExactProjection::None;
+    }
+    if !view.is_parallel() {
+        return project_conic_perspective(center, x_axis, y_axis, x_radius, y_radius, view, params);
     }
     let Some(center) = view.project(center) else {
         return ExactProjection::None;
@@ -1428,6 +1473,50 @@ fn project_conic(
             x_axis: u,
             y_axis: v,
         }
+    }
+}
+
+fn project_conic_perspective(
+    center: Point3<f64>,
+    x_axis: Vector3<f64>,
+    y_axis: Vector3<f64>,
+    x_radius: f64,
+    y_radius: f64,
+    view: &HlrView,
+    params: &HlrParams,
+) -> ExactProjection {
+    let Some(eye) = view.eye() else {
+        return ExactProjection::None;
+    };
+    let normal = x_axis.cross(&y_axis);
+    let normal_len = normal.norm();
+    if normal_len <= f64::EPSILON {
+        return ExactProjection::None;
+    }
+    let offset = (eye - center).dot(&normal) / normal_len;
+    let scale = x_radius.max(y_radius).max((eye - center).norm());
+    if offset.abs() <= params.tolerances.angular.max(1.0e-9) * scale {
+        return ExactProjection::Line;
+    }
+    let homogeneous_point = |p: Point3<f64>| -> [f64; 3] {
+        let w = p - eye;
+        [
+            w.dot(&view.right) * view.scale,
+            w.dot(&view.up) * view.scale,
+            w.dot(&view.forward),
+        ]
+    };
+    let homogeneous_vector = |v: Vector3<f64>| -> [f64; 3] {
+        [
+            v.dot(&view.right) * view.scale,
+            v.dot(&view.up) * view.scale,
+            v.dot(&view.forward),
+        ]
+    };
+    ExactProjection::ProjectiveConic {
+        center: homogeneous_point(center),
+        x_axis: homogeneous_vector(x_axis * x_radius),
+        y_axis: homogeneous_vector(y_axis * y_radius),
     }
 }
 
@@ -1550,6 +1639,39 @@ fn projected_shape(projection: ExactProjection, screen: &[[f64; 2]]) -> HlrCurve
                 full,
             }
         }
+        ExactProjection::ProjectiveConic {
+            center,
+            x_axis,
+            y_axis,
+        } => {
+            let mut angles = Vec::with_capacity(screen.len());
+            for point in screen {
+                let a1 = x_axis[0] - point[0] * x_axis[2];
+                let b1 = y_axis[0] - point[0] * y_axis[2];
+                let r1 = point[0] * center[2] - center[0];
+                let a2 = x_axis[1] - point[1] * x_axis[2];
+                let b2 = y_axis[1] - point[1] * y_axis[2];
+                let r2 = point[1] * center[2] - center[1];
+                let det = a1 * b2 - a2 * b1;
+                let scale = a1.abs().max(b1.abs()).max(a2.abs()).max(b2.abs());
+                if det.abs() <= 1.0e-12 * scale * scale {
+                    return HlrCurveShape::Polyline;
+                }
+                let cos = (r1 * b2 - r2 * b1) / det;
+                let sin = (a1 * r2 - a2 * r1) / det;
+                angles.push(ocad_math::deterministic::atan2(sin, cos));
+            }
+            let (start_angle, sweep_angle) = unwrap_sweep(&angles);
+            let full = (sweep_angle.abs() - std::f64::consts::TAU).abs() <= 1.0e-3;
+            HlrCurveShape::ProjectiveConic {
+                center,
+                x_axis,
+                y_axis,
+                start_angle,
+                sweep_angle,
+                full,
+            }
+        }
     }
 }
 
@@ -1566,7 +1688,6 @@ struct Segment {
 
 fn crossings(
     strokes: &[PreparedStroke],
-    view: &HlrView,
     params: &HlrParams,
     stats: &mut HlrStats,
 ) -> Vec<Vec<f64>> {
@@ -1643,7 +1764,7 @@ fn crossings(
                 if !fa.is_empty() || !fb.is_empty() {
                     stats.crossings += 1;
                 }
-                if fa.len() == 1 && fb.len() == 1 && view.is_parallel() {
+                if fa.len() == 1 && fb.len() == 1 {
                     let stroke_a = &strokes[sa.stroke];
                     let stroke_b = &strokes[sb.stroke];
                     let range_a = (stroke_a.cum[sa.index], stroke_a.cum[sa.index + 1]);
@@ -2027,7 +2148,7 @@ mod tests {
             .map(|stroke| prepare_stroke(stroke, Vec::new(), &view, &params).unwrap())
             .collect();
         let mut stats = HlrStats::default();
-        let cuts = crossings(&prepared, &view, &params, &mut stats);
+        let cuts = crossings(&prepared, &params, &mut stats);
         for cut_list in &cuts {
             let mut sorted = cut_list.clone();
             sorted.sort_by(f64::total_cmp);
@@ -2265,7 +2386,7 @@ mod tests {
             .map(|stroke| prepare_stroke(stroke, Vec::new(), &view, &params).unwrap())
             .collect();
         let mut stats = HlrStats::default();
-        let cuts = crossings(&prepared, &view, &params, &mut stats);
+        let cuts = crossings(&prepared, &params, &mut stats);
         let expected_y = 0.75_f64.sqrt();
         let has_cut = |stroke: usize, x: f64, y: f64| {
             cuts[stroke].iter().any(|&s| {
@@ -2323,7 +2444,7 @@ mod tests {
             .map(|stroke| prepare_stroke(stroke, Vec::new(), &view, &params).unwrap())
             .collect();
         let mut stats = HlrStats::default();
-        let cuts = crossings(&prepared, &view, &params, &mut stats);
+        let cuts = crossings(&prepared, &params, &mut stats);
         let expected_y = (15.0_f64).sqrt() / 4.0;
         let has_cut = |stroke: usize, x: f64, y: f64| {
             cuts[stroke].iter().any(|&s| {
@@ -2364,6 +2485,129 @@ mod tests {
         for p in &curve.screen {
             let value = p[0] * p[0] / 4.0 + p[1] * p[1];
             assert!((value - 1.0).abs() < 1.0e-9, "point off ellipse: {value}");
+        }
+    }
+
+    #[test]
+    fn perspective_exact_curves_refine_crossings_and_project_conic() {
+        let view = HlrView::perspective(Point3::new(0.0, 0.0, 4.0), Point3::origin(), Vector3::y())
+            .unwrap();
+        let params = HlrParams::new(1.0e-4);
+        let tau = std::f64::consts::TAU;
+        let circle_points: Vec<Point3<f64>> = (0..12)
+            .map(|k| {
+                let angle = tau * k as f64 / 12.0;
+                Point3::new(angle.cos(), angle.sin(), 2.0)
+            })
+            .collect();
+        let circle = HlrStroke {
+            body: 0,
+            source: HlrSource::Edge(EdgeId(0)),
+            kind: HlrLineKind::Sharp,
+            points: circle_points,
+            closed: true,
+            exact: Some(HlrExactCurve::Circle {
+                center: Point3::new(0.0, 0.0, 2.0),
+                x_axis: Vector3::x(),
+                y_axis: Vector3::y(),
+                radius: 1.0,
+                start_angle: 0.0,
+                sweep_angle: tau,
+            }),
+        };
+        let line = HlrStroke {
+            body: 0,
+            source: HlrSource::Edge(EdgeId(1)),
+            kind: HlrLineKind::Sharp,
+            points: vec![Point3::new(0.3, -2.0, 2.0), Point3::new(0.3, 2.0, 2.0)],
+            closed: false,
+            exact: Some(HlrExactCurve::Line {
+                start: Point3::new(0.3, -2.0, 2.0),
+                end: Point3::new(0.3, 2.0, 2.0),
+            }),
+        };
+        let strokes = [circle, line];
+        let prepared: Vec<_> = strokes
+            .iter()
+            .map(|stroke| prepare_stroke(stroke, Vec::new(), &view, &params).unwrap())
+            .collect();
+        let mut stats = HlrStats::default();
+        let cuts = crossings(&prepared, &params, &mut stats);
+        let expected_y = 0.91_f64.sqrt();
+        let expected = [
+            view.project(Point3::new(0.3, expected_y, 2.0)).unwrap(),
+            view.project(Point3::new(0.3, -expected_y, 2.0)).unwrap(),
+        ];
+        let distance_to = |stroke: usize, target: [f64; 2]| {
+            cuts[stroke]
+                .iter()
+                .map(|&s| {
+                    let (_, screen) = prepared[stroke].at(s);
+                    (screen[0] - target[0]).hypot(screen[1] - target[1])
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        for stroke in 0..2 {
+            for target in expected {
+                let distance = distance_to(stroke, target);
+                assert!(
+                    distance < 1.0e-5,
+                    "perspective crossing miss for stroke {stroke}: {distance}"
+                );
+            }
+        }
+
+        let body = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let curves = hidden_lines(&[&body], &view, &[strokes[0].clone()], &params).unwrap();
+        assert_eq!(curves.len(), 1);
+        let curve = &curves[0];
+        let HlrCurveShape::ProjectiveConic {
+            center,
+            x_axis,
+            y_axis,
+            full,
+            ..
+        } = curve.shape
+        else {
+            panic!(
+                "perspective circle must report a projective conic: {:?}",
+                curve.shape
+            );
+        };
+        let homogeneous = |p: Point3<f64>| -> [f64; 3] {
+            let screen = view.project(p).unwrap();
+            let depth = view.depth(p);
+            [screen[0] * depth, screen[1] * depth, depth]
+        };
+        let c = homogeneous(Point3::new(0.0, 0.0, 2.0));
+        let u = homogeneous(Point3::new(1.0, 0.0, 2.0));
+        let v = homogeneous(Point3::new(0.0, 1.0, 2.0));
+        for k in 0..3 {
+            assert!((center[k] - c[k]).abs() < 1.0e-9, "center {k}");
+            let ue = u[k] - c[k];
+            let ve = v[k] - c[k];
+            assert!((x_axis[k] - ue).abs() < 1.0e-9, "x_axis {k}");
+            assert!((y_axis[k] - ve).abs() < 1.0e-9, "y_axis {k}");
+        }
+        assert!(full);
+        for point in &curve.screen {
+            let value = {
+                let p = *point;
+                let a1 = x_axis[0] - p[0] * x_axis[2];
+                let b1 = y_axis[0] - p[0] * y_axis[2];
+                let r1 = p[0] * center[2] - center[0];
+                let a2 = x_axis[1] - p[1] * x_axis[2];
+                let b2 = y_axis[1] - p[1] * y_axis[2];
+                let r2 = p[1] * center[2] - center[1];
+                let det = a1 * b2 - a2 * b1;
+                let cos = (r1 * b2 - r2 * b1) / det;
+                let sin = (a1 * r2 - a2 * r1) / det;
+                (cos * cos + sin * sin).sqrt()
+            };
+            assert!(
+                (value - 1.0).abs() < 1.0e-9,
+                "screen point off conic: {value}"
+            );
         }
     }
 

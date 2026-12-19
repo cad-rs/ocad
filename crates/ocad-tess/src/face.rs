@@ -1082,6 +1082,33 @@ impl FaceRegion {
         }
         inside
     }
+
+    /// Whether `p` lies inside the region or within `tolerance` of one of
+    /// its boundary loops.
+    pub(crate) fn contains_near(&self, p: Vec2, tolerance: f64) -> bool {
+        if self.contains(p) {
+            return true;
+        }
+        let distance = |p: Vec2, a: Vec2, b: Vec2| -> f64 {
+            let ab = b - a;
+            let len2 = ab.dot(&ab);
+            let t = if len2 > 0.0 {
+                ((p - a).dot(&ab) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (p - (a + ab * t)).norm()
+        };
+        self.loops.iter().any(|nodes| {
+            if nodes.len() < 2 {
+                return false;
+            }
+            nodes
+                .windows(2)
+                .any(|w| distance(p, w[0].uv, w[1].uv) <= tolerance)
+                || distance(p, nodes[nodes.len() - 1].uv, nodes[0].uv) <= tolerance
+        })
+    }
 }
 
 /// Builds a face's trimmed parameter-plane domain: walks the boundary
