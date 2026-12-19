@@ -8,8 +8,9 @@
 //! reference readers apply to mapped items). 3D targets may be an axis
 //! placement or a rigid cartesian transformation operator (with one, two or
 //! three inherited name labels); 2D axis placements and 2D transformation
-//! operators resolve too. Other placement forms stay recorded with their
-//! references and no resolved transform.
+//! operators resolve too, carrying uniform scale and reflections. Other
+//! placement forms stay recorded with their references and no resolved
+//! transform.
 
 use std::collections::BTreeMap;
 
@@ -19,19 +20,22 @@ use crate::access::{first_string, has_group, top_level_references};
 use crate::geom::{MappedDirection, MappedFile, MappedPoint};
 use crate::parser::{Entity, Param};
 
-/// A resolved 2D rigid transform: `p' = translation + rotation * p`.
+/// A resolved 2D similarity transform: `p' = translation + scale * rotation * p`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MappingTransform2D {
-    /// 2x2 rotation matrix.
+    /// Orthogonal 2x2 linear part (a rotation, or a reflection when its
+    /// determinant is negative).
     pub rotation: Matrix2<f64>,
-    /// Translation applied after rotation.
+    /// Translation applied after scaling and rotation.
     pub translation: Vector2<f64>,
+    /// Positive uniform scale factor.
+    pub scale: f64,
 }
 
 impl MappingTransform2D {
     /// Applies the transform to a 2D point.
     pub fn apply(&self, p: Point2<f64>) -> Point2<f64> {
-        Point2::from(self.translation + self.rotation * p.coords)
+        Point2::from(self.translation + self.rotation * (p.coords * self.scale))
     }
 }
 
@@ -40,7 +44,7 @@ impl MappingTransform2D {
 pub enum MappingTransform {
     /// 3D rigid transform from the mapping origin frame to the target frame.
     ThreeD(ocad_math::Rigid3),
-    /// 2D rigid transform from the mapping origin frame to the target frame.
+    /// 2D similarity transform from the mapping origin frame to the target frame.
     TwoD(MappingTransform2D),
 }
 
@@ -137,10 +141,12 @@ fn transform_between(
         placement_frame_2d(instances, file, target),
     ) {
         let rotation = to.rotation * from.rotation.transpose();
-        let translation = to.translation - rotation * from.translation;
+        let scale = to.scale / from.scale;
+        let translation = to.translation - (rotation * from.translation) * scale;
         return Some(MappingTransform::TwoD(MappingTransform2D {
             rotation,
             translation,
+            scale,
         }));
     }
     None
@@ -155,6 +161,7 @@ fn placement_frame_2d(
         return Some(MappingTransform2D {
             rotation: Matrix2::from_columns(&[frame.x, frame.y]),
             translation: frame.origin.coords,
+            scale: 1.0,
         });
     }
     let entity = instances.get(&id)?;
@@ -183,7 +190,7 @@ fn placement_frame_2d(
         Some(Param::Int(value)) => *value as f64,
         _ => 1.0,
     };
-    if !scale.is_finite() || (scale - 1.0).abs() > 1e-9 {
+    if !scale.is_finite() || scale <= 0.0 {
         return None;
     }
     let origin_id = params.get(2).and_then(|param| match param {
@@ -198,6 +205,7 @@ fn placement_frame_2d(
     Some(MappingTransform2D {
         rotation: Matrix2::from_columns(&axes),
         translation: origin.coords,
+        scale,
     })
 }
 
@@ -446,13 +454,26 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             .iter()
             .find(|item| item.entity_id == 15)
             .unwrap();
-        assert!(scaled.transform.is_none());
+        let MappingTransform::TwoD(transform) = scaled.transform.unwrap() else {
+            panic!("expected scaled 2D operator transform");
+        };
+        assert!((transform.scale - 2.0).abs() < 1e-12);
+        let p = transform.apply(Point2::new(2.0, 2.0));
+        assert!(
+            (p - Point2::new(5.0, 4.0)).norm() < 1e-12,
+            "scaled 2D operator point {p:?}"
+        );
         assert_eq!(scaled.mapping_target, Some(14));
         let written = crate::mapping_write::write_mapping_step(
             mappings,
             &crate::write::StepWriteOptions::default(),
         )
         .unwrap();
+        assert!(
+            written.contains("CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#")
+                && written.contains(",2.0)"),
+            "{written}"
+        );
         let back = parse_text(&written);
         assert_eq!(back.mappings(), file.mappings());
     }
@@ -510,6 +531,53 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(
             written.contains("AXIS2_PLACEMENT_2D(")
                 && written.contains("CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#"),
+            "{written}"
+        );
+        let back = parse_text(&written);
+        assert_eq!(back.mappings(), file.mappings());
+    }
+
+    #[test]
+    fn mapped_items_combine_scaled_and_reflected_2d_operators() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(1.,2.));\n\
+#2=DIRECTION('',(1.,0.));\n\
+#3=DIRECTION('',(0.,1.));\n\
+#4=CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#2,$,#1,2.);\n\
+#5=CARTESIAN_POINT('',(5.,2.));\n\
+#6=CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#3,#2,#5,4.);\n\
+#7=GEOMETRICALLY_BOUNDED_2D_WIREFRAME_REPRESENTATION('src',(),$);\n\
+#8=REPRESENTATION_MAP(#4,#7);\n\
+#9=MAPPED_ITEM('combo',#8,#6);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let mappings = file.mappings();
+        let item = mappings
+            .mapped_items
+            .iter()
+            .find(|item| item.entity_id == 9)
+            .unwrap();
+        let MappingTransform::TwoD(transform) = item.transform.unwrap() else {
+            panic!("expected combined 2D transform");
+        };
+        assert!((transform.scale - 2.0).abs() < 1e-12);
+        let origin = transform.apply(Point2::new(1.0, 2.0));
+        assert!(
+            (origin - Point2::new(5.0, 2.0)).norm() < 1e-12,
+            "{origin:?}"
+        );
+        let offset = transform.apply(Point2::new(2.0, 2.0));
+        assert!(
+            (offset - Point2::new(5.0, 4.0)).norm() < 1e-12,
+            "{offset:?}"
+        );
+        let written = crate::mapping_write::write_mapping_step(
+            mappings,
+            &crate::write::StepWriteOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            written.contains("CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#"),
             "{written}"
         );
         let back = parse_text(&written);

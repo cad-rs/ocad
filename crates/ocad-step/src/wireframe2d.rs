@@ -239,7 +239,8 @@ fn curve2_forward(curve: &Curve2) -> bool {
 fn compose_2d(outer: MappingTransform2D, inner: MappingTransform2D) -> MappingTransform2D {
     MappingTransform2D {
         rotation: outer.rotation * inner.rotation,
-        translation: outer.rotation * inner.translation + outer.translation,
+        translation: outer.rotation * (inner.translation * outer.scale) + outer.translation,
+        scale: outer.scale * inner.scale,
     }
 }
 
@@ -415,5 +416,48 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             assert!((point.x - 15.0).abs() < 1e-12);
             assert!(point.y >= 5.0 && point.y <= 8.0);
         }
+    }
+
+    #[test]
+    fn wireframe_2d_geometry_applies_scaled_reflected_mapping() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );\n\
+#3=( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );\n\
+#4=( GEOMETRIC_REPRESENTATION_CONTEXT(2) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3)) REPRESENTATION_CONTEXT('2D','') );\n\
+#5=CARTESIAN_POINT('',(1.,0.));\n\
+#6=GEOMETRIC_CURVE_SET('',(#5));\n\
+#7=GEOMETRICALLY_BOUNDED_2D_WIREFRAME_REPRESENTATION('src',(#6),#4);\n\
+#8=CARTESIAN_POINT('',(0.,0.));\n\
+#9=DIRECTION('',(1.,0.));\n\
+#10=AXIS2_PLACEMENT_2D('',#8,#9);\n\
+#11=REPRESENTATION_MAP(#10,#7);\n\
+#12=CARTESIAN_POINT('',(10.,0.));\n\
+#16=DIRECTION('',(0.,1.));\n\
+#13=CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#16,#9,#12,2.);\n\
+#14=MAPPED_ITEM('scaled',#11,#13);\n\
+#15=GEOMETRICALLY_BOUNDED_2D_WIREFRAME_REPRESENTATION('outer',(#14),#4);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let geometry = file.wireframe_2d_geometry(15).unwrap();
+        assert_eq!(geometry.points, vec![Point2::new(10.0, 2.0)]);
+    }
+
+    #[test]
+    fn compose_2d_preserves_uniform_scale() {
+        let outer = MappingTransform2D {
+            rotation: nalgebra::Matrix2::identity(),
+            translation: nalgebra::Vector2::new(10.0, 0.0),
+            scale: 2.0,
+        };
+        let inner = MappingTransform2D {
+            rotation: nalgebra::Matrix2::identity(),
+            translation: nalgebra::Vector2::new(1.0, 0.0),
+            scale: 3.0,
+        };
+        let combined = compose_2d(outer, inner);
+        assert!((combined.scale - 6.0).abs() < 1e-12);
+        assert!((combined.apply(Point2::new(0.0, 0.0)) - Point2::new(12.0, 0.0)).norm() < 1e-12);
+        assert!((combined.apply(Point2::new(1.0, 0.0)) - Point2::new(18.0, 0.0)).norm() < 1e-12);
     }
 }

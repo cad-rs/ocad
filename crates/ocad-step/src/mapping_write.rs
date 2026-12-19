@@ -225,6 +225,7 @@ fn solve_placement_frames(
             MappingTransform::TwoD(_) => PlacementFrame::Two(MappingTransform2D {
                 rotation: Matrix2::identity(),
                 translation: Vector2::zeros(),
+                scale: 1.0,
             }),
         };
         frames.insert(root, root_frame);
@@ -277,10 +278,12 @@ fn invert_transform(transform: &MappingTransform) -> MappingTransform {
         }
         MappingTransform::TwoD(two) => {
             let rotation = two.rotation.transpose();
-            let translation = -(rotation * two.translation);
+            let scale = 1.0 / two.scale;
+            let translation = -(rotation * two.translation) * scale;
             MappingTransform::TwoD(MappingTransform2D {
                 rotation,
                 translation,
+                scale,
             })
         }
     }
@@ -300,7 +303,8 @@ fn compose_transform(
         (MappingTransform::TwoD(outer), PlacementFrame::Two(inner)) => {
             Ok(PlacementFrame::Two(MappingTransform2D {
                 rotation: outer.rotation * inner.rotation,
-                translation: outer.rotation * inner.translation + outer.translation,
+                translation: outer.rotation * (inner.translation * outer.scale) + outer.translation,
+                scale: outer.scale * inner.scale,
             }))
         }
         _ => Err(WriteError::Invalid(
@@ -321,6 +325,7 @@ fn frames_close(a: &PlacementFrame, b: &PlacementFrame) -> bool {
             matrix2_diff(&a.rotation, &b.rotation) <= EPS
                 && vector2_diff(a.translation, b.translation)
                     <= EPS * (1.0 + a.translation.norm().max(b.translation.norm()))
+                && (a.scale - b.scale).abs() <= EPS * (1.0 + a.scale.abs().max(b.scale.abs()))
         }
         _ => false,
     }
@@ -473,18 +478,26 @@ impl MappingWriter<'_> {
                 let x = self.alloc_extra(format!("DIRECTION('',({xx},{xy},{xz}))"));
                 Ok(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})"))
             }
-            PlacementFrame::Two(two) if two.rotation.determinant() < 0.0 => {
+            PlacementFrame::Two(two)
+                if two.rotation.determinant() < 0.0 || (two.scale - 1.0).abs() > 1e-9 =>
+            {
+                if !two.scale.is_finite() || two.scale <= 0.0 {
+                    return Err(WriteError::Invalid(
+                        "mapping 2D transform scale must be positive",
+                    ));
+                }
                 let px = real(two.translation.x)?;
                 let py = real(two.translation.y)?;
                 let xx = real(two.rotation[(0, 0)])?;
                 let xy = real(two.rotation[(1, 0)])?;
                 let yx = real(two.rotation[(0, 1)])?;
                 let yy = real(two.rotation[(1, 1)])?;
+                let scale = real(two.scale)?;
                 let point = self.alloc_extra(format!("CARTESIAN_POINT('',({px},{py}))"));
                 let x = self.alloc_extra(format!("DIRECTION('',({xx},{xy}))"));
                 let y = self.alloc_extra(format!("DIRECTION('',({yx},{yy}))"));
                 Ok(format!(
-                    "CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#{x},#{y},#{point},$)"
+                    "CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#{x},#{y},#{point},{scale})"
                 ))
             }
             PlacementFrame::Two(two) => {
@@ -597,6 +610,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             (MappingTransform::TwoD(a), MappingTransform::TwoD(b)) => {
                 matrix2_diff(&a.rotation, &b.rotation) <= 1e-9
                     && vector2_diff(a.translation, b.translation) <= 1e-7
+                    && (a.scale - b.scale).abs() <= 1e-9
             }
             _ => false,
         }
