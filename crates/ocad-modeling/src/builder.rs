@@ -139,9 +139,8 @@ pub fn boolean_with_builder(
 ) -> Result<Body, BoolError> {
     if a.topo().len_solids() == 0 || b.topo().len_solids() == 0 {
         let body = crate::boolean::boolean(op, a, b, t)?;
-        let shell_inputs = a.topo().len_solids() == 0
-            && b.topo().len_solids() == 0
-            && (a.topo().len_shells() > 0 || b.topo().len_shells() > 0);
+        let shell_inputs = (a.topo().len_solids() == 0 && a.topo().len_shells() > 0)
+            || (b.topo().len_solids() == 0 && b.topo().len_shells() > 0);
         if shell_inputs
             && body.topo().len_faces() > 0
             && body.topo().len_shells() == 0

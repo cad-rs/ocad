@@ -9129,3 +9129,50 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 - `bcut_complex/F2` 保持通过; `ocad-modeling` lib 29/29,
   `builder_staged` 3/3 (77/77) 通过.
 - 仍失败复杂案: `boptuc_complex` C2, C6, D4, F9, G1; `bcut_complex` F7.
+
+---
+
+## 109. boptuc_complex G1: 混合实体/片体布尔与边界分裂点合并 (2026-12-19)
+
+### 109.1 根因与参考
+
+- G1 操作数为盒实体 a208 与 3 面 B-spline 片体 b210, 经 `bop a b; boptuc`
+  (交换后的 Cut: 片体减盒体) 得到参考结果 V15/E19/W5/F5/SHELL1/SOLID0.
+  该路径走 legacy `boolean` + `boolean_with_builder` 的片体包装分支, 原先有
+  四类偏差:
+  1. DCEL 环遍历中, 截面在近重合断点处产生闭合到同一顶点的零长度小片
+     (参数跨度约为母曲线域的 1e-9, UV 端点重合). 其任意切线占据顶点角排序
+     槽位, 使 FaceId2 的外/内环划分错误. 真正的闭合曲线 (整圆等) 在 UV
+     中端点也相同, 但参数跨度覆盖母曲线域且曲线内部点远离端点, 必须保留.
+  2. 混合片体在 `Common/Cut` 下按环边界附近 `1e-6` 探针判定内外, 对恰好贴
+     在盒体边界面上的区域会误判. 需要按区域内部 UV 点转回三维后对另一操作
+     数分类, 仅当落在边界上才退回原边界/质心探针.
+  3. 片体作为混合操作数且其拓扑自带 shell 时, 结果由 legacy 重建输出开放
+     壳但未包装 shell; 原先只有两个操作数都非实体时才包装.
+  4. 行进法截线 (spline) 在片体边界线上的端点与边-面精确交点沿同一直线相
+     距 1.13e-7 (截面法向偏差约 5.9e-8 被边界斜率放大). 原边切割参数去重只
+     按严格线性容差/步进容差, 两参数都保留, 于是同一条源边被切成一段零长
+     小边并产生重复顶点 (E20/V16 vs 参考 E19/V15, 多出 Face1 上一条微边).
+     OCCT `BOPAlgo_PaveFiller_6.cxx` / `BOPAlgo_PaveFiller_7.cxx` 的
+     `UpdateVertices` 用三维曲线点与二维 pcurve 曲面点的偏差加
+     `BOPTools_AlgoTools::DTolerance()` 增长顶点容差 (G1 参考顶点容差
+     5.000001e-6), 从而把同一几何点的 pave 合并.
+- 修复:
+  - `wire_walk_dcel` 增加 `collapsed_loop`: 仅跳过端点同顶点、UV 端点重合
+    且参数跨度远小于母曲线域 (<= 1e-8) 或曲线内部点重合的零长度小片; 闭合
+    真曲线保持正常角排序.
+  - `region_kept` 混合片体 `Common/Cut` 分支先用 `region_interior_uv` 的
+    内部点做另一操作数分类 (非边界即决断), 再退回原边界见证.
+  - `boolean_with_builder` 的 `shell_inputs` 改为任一非实体操作数自带 shell
+    即包装开放结果壳.
+  - `intersect_and_split` 截面端点吸附到操作数边时, 以
+    `max(t.linear, 1e-7) + section.reached` 为合并门限, 若边上已有更早的边-
+    面交点切割参数则把截面端点吸附到该既有分割点并复用参数, 不再追加近重
+    合参数 (对应参考的截面容差并合).
+
+### 109.2 结果
+
+- `boptuc_complex/G1`: 通过 (V15/E19/W5/F5/SHELL1/SOLID0).
+- `bcut_complex/F2`、`boptuc_complex/D1` 保持通过; `ocad-modeling` lib
+  29/29, `builder_staged` 3/3 (77/77) 通过.
+- 仍失败复杂案: `boptuc_complex` C2, C6, D4, F9; `bcut_complex` F7.

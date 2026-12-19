@@ -2441,8 +2441,23 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                                     continue;
                                 };
                                 if let Ok(snapped) = geometry.curve.point(param) {
+                                    // A march section's end and an
+                                    // edge-face crossing of the same
+                                    // boundary point can sit apart by the
+                                    // section's reached tolerance; unify
+                                    // onto the existing cut instead of
+                                    // splitting the edge twice.
+                                    let merge = t.linear.max(1.0e-7) + section.reached;
+                                    let cuts = edge_cuts.entry((*side, use_.edge)).or_default();
+                                    if let Some(&existing) =
+                                        cuts.iter().find(|p| (**p - param).abs() <= merge)
+                                        && let Ok(pointed) = geometry.curve.point(existing)
+                                    {
+                                        *end = pointed;
+                                        break 'snap;
+                                    }
                                     *end = snapped;
-                                    edge_cuts.entry((*side, use_.edge)).or_default().push(param);
+                                    cuts.push(param);
                                     break 'snap;
                                 }
                             }
@@ -6353,9 +6368,37 @@ fn wire_walk_dcel(
     // A tiny chord-direction perturbation resolves tangential ties (an
     // arc tangent to a straight boundary edge) without disturbing any
     // resolved angular gap.
+    // A closed piece whose uv image and curve interior both collapse onto
+    // one point is a zero-length loop: it carries no area and its
+    // arbitrary tangent would otherwise occupy an angular slot at the
+    // vertex and hijack face traversal. A genuine closed curve shares its
+    // endpoints in uv but keeps an interior point away from them.
+    let collapsed_loop = |pi: usize| -> bool {
+        let piece = &pieces[pi];
+        if piece.ends.0 != piece.ends.1
+            || (piece.uv.1.0 - piece.uv.0.0).hypot(piece.uv.1.1 - piece.uv.0.1) > 1.0e-12
+        {
+            return false;
+        }
+        let mid = 0.5 * (piece.range.0 + piece.range.1);
+        let (dom_lo, dom_hi) = piece.curve.domain();
+        let dom_span = (dom_hi - dom_lo).abs();
+        let span = (piece.range.1 - piece.range.0).abs();
+        let tiny_slice = dom_span.is_finite() && dom_span > 0.0 && span <= dom_span * 1.0e-8;
+        if tiny_slice {
+            return true;
+        }
+        match (
+            piece.curve.point(piece.range.0),
+            piece.curve.point(mid),
+        ) {
+            (Ok(a), Ok(b)) => (a - b).norm() <= 1.0e-9,
+            _ => false,
+        }
+    };
     let mut outgoing: BTreeMap<(usize, i64, i64), Vec<usize>> = BTreeMap::new();
     for he in 0..(2 * n) {
-        if rep_of[he] == he {
+        if rep_of[he] == he && !collapsed_loop(he / 2) {
             outgoing.entry(node_key(he, false)).or_default().push(he);
         }
     }
@@ -6387,7 +6430,7 @@ fn wire_walk_dcel(
     let mut visited = vec![false; 2 * n];
     let mut loops = Vec::new();
     for start in 0..(2 * n) {
-        if visited[start] || rep_of[start] != start {
+        if visited[start] || rep_of[start] != start || collapsed_loop(start / 2) {
             continue;
         }
         let mut orbit = Vec::new();
@@ -7502,6 +7545,18 @@ fn region_kept(
         return Ok(keep);
     }
     if matches!(op, BoolOp::Common | BoolOp::Cut) && own_sheet {
+        if let Some((u, v)) = region_interior_uv(group, pieces, &geometry.surface)
+            && let Ok(witness) = ocad_topoalgo::uv_to_surface_point(&geometry.surface, u, v)
+            && let other_state = state(other, witness)?
+            && other_state != PointClass::OnBoundary
+        {
+            let decision = op_keeps(op, side, other_state);
+            crate::trace!(
+                "kept",
+                "sheet {side:?} {face:?}: interior decided {decision}"
+            );
+            return Ok(decision);
+        }
         let mut sheet_decision: Option<bool> = None;
         for &(piece, forward) in &outer.uses {
             let uv_piece = &pieces[piece];
