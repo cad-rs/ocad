@@ -1,10 +1,10 @@
 //! DRAW `blend` command: constant-radius fillet of straight edges.
 //!
-//! The corpus `blend result shape radius edge` form names one straight edge
-//! between two planar faces. For that case the rounded solid is constructed
-//! exactly from the edge frame: the corner block minus the tangent cylinder
-//! is the removed material, so a cut followed by a fuse yields the fillet
-//! boundary determined by the reference fillet surface.
+//! The corpus `blend result shape radius edge` form names straight edges
+//! between planar faces. Equal-radius selections are routed to the exact
+//! edge-blend engine, which rebuilds corners and mitres; single-edge
+//! requests outside that engine's scope fall back to the right-angle
+//! corner-block cut and fuse construction.
 
 use nalgebra::{Matrix3, Vector3};
 
@@ -23,9 +23,6 @@ fn find_target_edge(body: &Body, edge_shape: &Body) -> Option<ocad_topo::EdgeId>
     for i in 0..topo.len_edges() as u32 {
         let id = ocad_topo::EdgeId(i);
         let g = body.edge(id).ok()?;
-        if !matches!(g.curve, Curve3::Line(_)) {
-            continue;
-        }
         let (Ok(a), Ok(b)) = (g.curve.point(g.range.0), g.curve.point(g.range.1)) else {
             continue;
         };
@@ -62,6 +59,14 @@ fn make_fillet(body: &Body, edge_shape: &Body, radius: f64) -> Result<Body, Stri
         return Err("blend: invalid radius".to_string());
     }
     let edge = find_target_edge(body, edge_shape).ok_or("blend: edge not found in shape")?;
+    let tol = crate::bodies::t();
+    if let Ok(result) = ocad_modeling::fillet(body, &[edge], radius, &tol) {
+        return Ok(result);
+    }
+    make_fillet_tool(body, edge, radius)
+}
+
+fn make_fillet_tool(body: &Body, edge: ocad_topo::EdgeId, radius: f64) -> Result<Body, String> {
     let geometry = body.edge(edge).map_err(|e| e.to_string())?;
     let Curve3::Line(line) = &geometry.curve else {
         return Err("blend: only straight edges are supported".to_string());
@@ -157,18 +162,46 @@ pub fn blend(session: &mut Session, args: &[String]) -> Result<String, String> {
     let Some(target) = session.shape(&args[1]) else {
         return Err("Syntax error".to_string());
     };
-    let mut result = target.clone();
-    let mut applied = false;
+    let mut selections = Vec::new();
     let mut i = 2usize;
     while i + 1 < args.len() {
         let radius = real(session, &args[i]).map_err(|_| "Syntax error".to_string())?;
-        if let Some(edge_shape) = session.shape(&args[i + 1]) {
-            if edge_shape.topo().len_edges() > 0 {
-                result = make_fillet(&result, &edge_shape, radius)?;
-                applied = true;
+        let edge_shape = session
+            .shape(&args[i + 1])
+            .filter(|shape| shape.topo().len_edges() > 0);
+        selections.push((radius, edge_shape));
+        i += 2;
+    }
+    if let Some((radius, _)) = selections.first() {
+        let radius = *radius;
+        let all_same = selections.iter().all(|(r, _)| *r == radius);
+        let resolved: Option<Vec<ocad_topo::EdgeId>> = selections
+            .iter()
+            .map(|(_, shape)| {
+                shape
+                    .as_ref()
+                    .and_then(|shape| find_target_edge(&target, shape))
+            })
+            .collect();
+        if all_same && radius.is_finite() && radius > 0.0 {
+            if let Some(edges) = resolved {
+                if !edges.is_empty() {
+                    let tol = crate::bodies::t();
+                    if let Ok(result) = ocad_modeling::fillet(&target, &edges, radius, &tol) {
+                        session.set_shape(&args[0], result);
+                        return Ok(String::new());
+                    }
+                }
             }
         }
-        i += 2;
+    }
+    let mut result = target.clone();
+    let mut applied = false;
+    for (radius, edge_shape) in &selections {
+        if let Some(edge_shape) = edge_shape {
+            result = make_fillet(&result, edge_shape, *radius)?;
+            applied = true;
+        }
     }
     if !applied {
         return Err("blend: no edge to fillet".to_string());

@@ -180,7 +180,10 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
                     * ((big * big + small * small) * v.sin()
                         + big * small * (1.5 * v + 0.25 * (2.0 * v).sin()))
             };
-            torus_loop_integral(body, &surface, loops, &pot)
+            let local = torus_loop_integral(body, &surface, loops, &pot)?;
+            let vector_area = loops_vector_area(body, loops)?;
+            let sign = if geometry.sense { 1.0 } else { -1.0 };
+            Ok(sign * (local + s.center().coords.dot(&vector_area) / 3.0))
         }
         Surface::Spline(spline) => {
             if is_bilinear_patch(spline) {
@@ -1632,6 +1635,38 @@ fn torus_loop_integral(
         }
     }
     Ok(total)
+}
+
+/// The oriented vector area of the surface bounded by `loops`:
+/// `(1/2) * integral(p x dp)` over every loop in traversal order.
+fn loops_vector_area(
+    body: &Body,
+    loops: &[ocad_topo::Loop],
+) -> Result<nalgebra::Vector3<f64>, MeasureError> {
+    let mut integral = nalgebra::Vector3::zeros();
+    for loop_ in loops {
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            let (t0, t1) = edge.range;
+            let (start, end) = if use_.sense.is_forward() {
+                (t0, t1)
+            } else {
+                (t1, t0)
+            };
+            for (t, weight) in edge_quadrature(&edge.curve, start, end) {
+                let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                let dp = edge
+                    .curve
+                    .derivative(t)
+                    .map_err(|_| MeasureError::Missing)?;
+                integral += p.coords.cross(&dp) * weight;
+            }
+        }
+    }
+    Ok(integral * 0.5)
 }
 
 /// Exact boundary area of one solid (the `sprops` mass).
