@@ -37,6 +37,9 @@ pub enum HlrError {
     /// A face carrier is outside the exact ray-classification set.
     #[error("hidden-line classification does not support this geometry")]
     Unsupported,
+    /// A deterministic work budget was exceeded.
+    #[error("hidden-line budget exceeded: {0}")]
+    Budget(&'static str),
 }
 
 impl From<ClassifyError> for HlrError {
@@ -301,13 +304,24 @@ pub struct HlrParams {
     pub tolerance: f64,
     /// Scalar tolerance policy for domain and ray decisions.
     pub tolerances: Tolerances,
+    /// Most visibility ray queries allowed in one call.
+    pub max_rays: usize,
+    /// Most emitted curve pieces allowed in one call.
+    pub max_pieces: usize,
 }
+
+/// Default visibility-query budget.
+pub const DEFAULT_MAX_RAYS: usize = 20_000_000;
+/// Default emitted-piece budget.
+pub const DEFAULT_MAX_PIECES: usize = 100_000;
 
 impl Default for HlrParams {
     fn default() -> Self {
         Self {
             tolerance: 0.01,
             tolerances: Tolerances::spike(),
+            max_rays: DEFAULT_MAX_RAYS,
+            max_pieces: DEFAULT_MAX_PIECES,
         }
     }
 }
@@ -319,8 +333,33 @@ impl HlrParams {
         Self {
             tolerance,
             tolerances: Tolerances::spike(),
+            max_rays: DEFAULT_MAX_RAYS,
+            max_pieces: DEFAULT_MAX_PIECES,
         }
     }
+}
+
+/// What one hidden-line run took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HlrStats {
+    /// Prepared strokes that entered classification.
+    pub strokes: usize,
+    /// Projected curve crossings found and cut.
+    pub crossings: usize,
+    /// Emitted pieces before merging and coverage removal.
+    pub pieces: usize,
+    /// Final visible curves.
+    pub visible_pieces: usize,
+    /// Final hidden curves.
+    pub hidden_pieces: usize,
+    /// Final uncertain curves.
+    pub uncertain_pieces: usize,
+    /// Curves removed by the coverage pass.
+    pub covered_removed: usize,
+    /// Visibility queries cast.
+    pub rays: usize,
+    /// Face or triangle ray tests inside visibility queries.
+    pub surface_tests: usize,
 }
 
 /// One visible, hidden or uncertain stretch of a stroke.
@@ -371,13 +410,29 @@ pub fn hidden_lines_scene(
     strokes: &[HlrStroke],
     params: &HlrParams,
 ) -> Result<Vec<HlrCurve>, HlrError> {
+    hidden_lines_scene_with_stats(bodies, view, strokes, params).map(|(curves, _)| curves)
+}
+
+/// Classifies a placed scene and returns the run's counters.
+///
+/// # Errors
+/// [`HlrError`] for invalid view/parameters/placements, out-of-range body
+/// indices, a missing bound entity or an exceeded budget.
+pub fn hidden_lines_scene_with_stats(
+    bodies: &[HlrPlacedBody<'_>],
+    view: &HlrView,
+    strokes: &[HlrStroke],
+    params: &HlrParams,
+) -> Result<(Vec<HlrCurve>, HlrStats), HlrError> {
     validate_params(params)?;
     for placed in bodies {
         validate_placement(&placed.placement, params)?;
     }
     let body_refs: Vec<&Body> = bodies.iter().map(|placed| placed.body).collect();
     let oracle = ExactOracle { bodies };
-    hidden_lines_with_oracle(&body_refs, &oracle, view, strokes, params)
+    let mut stats = HlrStats::default();
+    let curves = hidden_lines_with_oracle(&body_refs, &oracle, view, strokes, params, &mut stats)?;
+    Ok((curves, stats))
 }
 
 /// Classifies the projected strokes of an unplaced body scene into visible,
@@ -451,7 +506,12 @@ impl VisibilityOracle for ExactOracle<'_, '_> {
         p: Point3<f64>,
         view: &HlrView,
         params: &HlrParams,
+        stats: &mut HlrStats,
     ) -> Result<HlrVisibility, HlrError> {
+        stats.rays += 1;
+        if stats.rays > params.max_rays {
+            return Err(HlrError::Budget("visibility rays"));
+        }
         let Some(direction) = view.toward_eye(p) else {
             return Ok(HlrVisibility::Uncertain);
         };
@@ -463,6 +523,7 @@ impl VisibilityOracle for ExactOracle<'_, '_> {
             let local_direction = placement_local_dir(&placed.placement, direction);
             for fi in 0..placed.body.topo().len_faces() {
                 let face = FaceId(fi as u32);
+                stats.surface_tests += 1;
                 let hits = match ray_face_hits(
                     placed.body,
                     face,
@@ -509,6 +570,7 @@ pub(crate) trait VisibilityOracle {
         p: Point3<f64>,
         view: &HlrView,
         params: &HlrParams,
+        stats: &mut HlrStats,
     ) -> Result<HlrVisibility, HlrError>;
 }
 
@@ -518,6 +580,7 @@ pub(crate) fn hidden_lines_with_oracle(
     view: &HlrView,
     strokes: &[HlrStroke],
     params: &HlrParams,
+    stats: &mut HlrStats,
 ) -> Result<Vec<HlrCurve>, HlrError> {
     validate_params(params)?;
     let edge_faces = bodies
@@ -538,8 +601,10 @@ pub(crate) fn hidden_lines_with_oracle(
             data.push(prepared);
         }
     }
-    let cuts = crossings(&data, params);
+    stats.strokes = data.len();
+    let cuts = crossings(&data, params, stats);
     let mut out = Vec::new();
+    let mut emitted = 0usize;
     for (stroke, cuts) in data.iter().zip(cuts) {
         let mut pieces = Vec::new();
         let mut sorted = cuts;
@@ -550,7 +615,18 @@ pub(crate) fn hidden_lines_with_oracle(
             if b - a <= cut_epsilon(stroke, params) {
                 continue;
             }
-            refine_visibility(stroke, a, b, 0, oracle, view, params, &mut pieces)?;
+            refine_visibility(
+                stroke,
+                a,
+                b,
+                0,
+                oracle,
+                view,
+                params,
+                stats,
+                &mut emitted,
+                &mut pieces,
+            )?;
         }
         let mut runs: Vec<(f64, f64, HlrVisibility)> = Vec::new();
         for (a, b, visibility) in pieces {
@@ -599,7 +675,20 @@ pub(crate) fn hidden_lines_with_oracle(
             });
         }
     }
-    cover_curves(&mut out, view, params);
+    stats.pieces = emitted;
+    stats.covered_removed = cover_curves(&mut out, view, params);
+    stats.visible_pieces = out
+        .iter()
+        .filter(|curve| curve.visibility == HlrVisibility::Visible)
+        .count();
+    stats.hidden_pieces = out
+        .iter()
+        .filter(|curve| curve.visibility == HlrVisibility::Hidden)
+        .count();
+    stats.uncertain_pieces = out
+        .iter()
+        .filter(|curve| curve.visibility == HlrVisibility::Uncertain)
+        .count();
     Ok(out)
 }
 
@@ -625,9 +714,9 @@ fn kind_rank(kind: HlrLineKind) -> u8 {
 ///   does);
 /// - coincident lines of the same visibility keep the nearer one; equal depth
 ///   prefers outlines over edges, then the earlier curve.
-fn cover_curves(curves: &mut Vec<HlrCurve>, view: &HlrView, params: &HlrParams) {
+fn cover_curves(curves: &mut Vec<HlrCurve>, view: &HlrView, params: &HlrParams) -> usize {
     if curves.len() < 2 {
-        return;
+        return 0;
     }
     let coverage = 2.0 * params.tolerance.max(1.0e-12) + params.tolerances.linear;
     let depth_epsilon = params.tolerances.linear.max(1.0e-12);
@@ -660,7 +749,7 @@ fn cover_curves(curves: &mut Vec<HlrCurve>, view: &HlrView, params: &HlrParams) 
         }
     }
     if segments.is_empty() {
-        return;
+        return 0;
     }
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
@@ -772,6 +861,7 @@ fn cover_curves(curves: &mut Vec<HlrCurve>, view: &HlrView, params: &HlrParams) 
         }
         covered[index] = all;
     }
+    let removed = covered.iter().filter(|&&is_covered| is_covered).count();
     let mut kept = Vec::with_capacity(curves.len());
     for (curve, is_covered) in curves.drain(..).zip(covered) {
         if !is_covered {
@@ -779,6 +869,7 @@ fn cover_curves(curves: &mut Vec<HlrCurve>, view: &HlrView, params: &HlrParams) 
         }
     }
     *curves = kept;
+    removed
 }
 
 fn point_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, f64) {
@@ -1028,7 +1119,11 @@ struct Segment {
     len: f64,
 }
 
-fn crossings(strokes: &[PreparedStroke], params: &HlrParams) -> Vec<Vec<f64>> {
+fn crossings(
+    strokes: &[PreparedStroke],
+    params: &HlrParams,
+    stats: &mut HlrStats,
+) -> Vec<Vec<f64>> {
     let mut cuts: Vec<Vec<f64>> = strokes
         .iter()
         .map(|stroke| vec![0.0, stroke.total()])
@@ -1100,6 +1195,9 @@ fn crossings(strokes: &[PreparedStroke], params: &HlrParams) -> Vec<Vec<f64>> {
                     continue;
                 }
                 let (fa, fb) = intersect_segments(sa.a, sa.b, sb.a, sb.b, params);
+                if !fa.is_empty() || !fb.is_empty() {
+                    stats.crossings += 1;
+                }
                 for f in fa {
                     let s = strokes[sa.stroke].cum[sa.index] + f * sa.len;
                     cuts[sa.stroke].push(s);
@@ -1130,18 +1228,19 @@ fn intersect_segments(
     }
     let den = cross2(r, s);
     let w = [b0[0] - a0[0], b0[1] - a0[1]];
+    let endpoint = params.tolerances.linear.max(1.0e-12);
+    let eps_fa = endpoint / rl;
+    let eps_fb = endpoint / sl;
     if den.abs() > 1.0e-12 * rl * sl {
         let fa = cross2(w, s) / den;
         let fb = cross2(w, r) / den;
-        let eps_fa = 1.0e-12 / rl;
-        let eps_fb = 1.0e-12 / sl;
         if (-eps_fa..=1.0 + eps_fa).contains(&fa) && (-eps_fb..=1.0 + eps_fb).contains(&fb) {
             let mut ca = Vec::new();
             let mut cb = Vec::new();
-            if (0.0..1.0).contains(&fa) {
+            if fa > eps_fa && fa < 1.0 - eps_fa {
                 ca.push(fa);
             }
-            if (0.0..1.0).contains(&fb) {
+            if fb > eps_fb && fb < 1.0 - eps_fb {
                 cb.push(fb);
             }
             return (ca, cb);
@@ -1156,13 +1255,13 @@ fn intersect_segments(
     let mut cb = Vec::new();
     for p in [b0, b1] {
         let f = ((p[0] - a0[0]) * r[0] + (p[1] - a0[1]) * r[1]) / (rl * rl);
-        if (0.0..1.0).contains(&f) {
+        if f > eps_fa && f < 1.0 - eps_fa {
             ca.push(f);
         }
     }
     for p in [a0, a1] {
         let f = ((p[0] - b0[0]) * s[0] + (p[1] - b0[1]) * s[1]) / (sl * sl);
-        if (0.0..1.0).contains(&f) {
+        if f > eps_fb && f < 1.0 - eps_fb {
             cb.push(f);
         }
     }
@@ -1179,9 +1278,10 @@ fn visibility_at(
     oracle: &dyn VisibilityOracle,
     view: &HlrView,
     params: &HlrParams,
+    stats: &mut HlrStats,
 ) -> Result<HlrVisibility, HlrError> {
     let (p, _) = stroke.at(s);
-    oracle.visibility(stroke.body, &stroke.own_faces, p, view, params)
+    oracle.visibility(stroke.body, &stroke.own_faces, p, view, params, stats)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1193,6 +1293,8 @@ fn refine_visibility(
     oracle: &dyn VisibilityOracle,
     view: &HlrView,
     params: &HlrParams,
+    stats: &mut HlrStats,
+    emitted: &mut usize,
     out: &mut Vec<(f64, f64, HlrVisibility)>,
 ) -> Result<(), HlrError> {
     let epsilon = cut_epsilon(stroke, params);
@@ -1204,7 +1306,7 @@ fn refine_visibility(
     let mut first = None;
     let mut uniform = true;
     for f in samples {
-        let visibility = visibility_at(stroke, a + span * f, oracle, view, params)?;
+        let visibility = visibility_at(stroke, a + span * f, oracle, view, params, stats)?;
         match first {
             Some(v) if v != visibility => uniform = false,
             None => first = Some(visibility),
@@ -1212,12 +1314,38 @@ fn refine_visibility(
         }
     }
     if uniform || depth >= 10 || span <= epsilon * 8.0 {
+        *emitted += 1;
+        if *emitted > params.max_pieces {
+            return Err(HlrError::Budget("pieces"));
+        }
         out.push((a, b, first.unwrap_or(HlrVisibility::Uncertain)));
         return Ok(());
     }
     let mid = 0.5 * (a + b);
-    refine_visibility(stroke, a, mid, depth + 1, oracle, view, params, out)?;
-    refine_visibility(stroke, mid, b, depth + 1, oracle, view, params, out)
+    refine_visibility(
+        stroke,
+        a,
+        mid,
+        depth + 1,
+        oracle,
+        view,
+        params,
+        stats,
+        emitted,
+        out,
+    )?;
+    refine_visibility(
+        stroke,
+        mid,
+        b,
+        depth + 1,
+        oracle,
+        view,
+        params,
+        stats,
+        emitted,
+        out,
+    )
 }
 
 fn stroke_points(stroke: &PreparedStroke, a: f64, b: f64) -> (Vec<[f64; 3]>, Vec<[f64; 2]>) {
@@ -1392,7 +1520,8 @@ mod tests {
             .iter()
             .map(|stroke| prepare_stroke(stroke, Vec::new(), &view, &params).unwrap())
             .collect();
-        let cuts = crossings(&prepared, &params);
+        let mut stats = HlrStats::default();
+        let cuts = crossings(&prepared, &params, &mut stats);
         for cut_list in &cuts {
             let mut sorted = cut_list.clone();
             sorted.sort_by(f64::total_cmp);
@@ -1537,5 +1666,53 @@ mod tests {
         let curves = hidden_lines(&[&body], &view, &strokes, &params).unwrap();
         assert_eq!(curves.len(), 1);
         assert_eq!(curves[0].kind, HlrLineKind::Outline);
+    }
+
+    #[test]
+    fn stats_count_strokes_pieces_and_ray_tests() {
+        let body = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let view = HlrView::parallel(Vector3::new(-1.0, -1.0, -1.0), Vector3::z()).unwrap();
+        let params = HlrParams::new(1.0e-4);
+        let strokes = box_edges(&body);
+        let (curves, stats) = hidden_lines_scene_with_stats(
+            &[HlrPlacedBody {
+                body: &body,
+                placement: Rigid3::identity(),
+            }],
+            &view,
+            &strokes,
+            &params,
+        )
+        .unwrap();
+        assert_eq!(stats.strokes, 12);
+        assert_eq!(stats.crossings, 0);
+        assert_eq!(stats.pieces, 12);
+        assert_eq!(stats.visible_pieces, 9);
+        assert_eq!(stats.hidden_pieces, 3);
+        assert_eq!(stats.uncertain_pieces, 0);
+        assert_eq!(stats.covered_removed, 0);
+        assert!(stats.rays > 0);
+        assert!(stats.surface_tests >= stats.rays);
+        assert_eq!(stats.pieces, curves.len());
+    }
+
+    #[test]
+    fn budgets_stop_runs_with_typed_errors() {
+        let body = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        let strokes = box_edges(&body);
+        let placed = [HlrPlacedBody {
+            body: &body,
+            placement: Rigid3::identity(),
+        }];
+        let mut ray_params = HlrParams::new(1.0e-4);
+        ray_params.max_rays = 1;
+        let rays = hidden_lines_scene_with_stats(&placed, &view, &strokes, &ray_params);
+        assert!(matches!(rays, Err(HlrError::Budget("visibility rays"))));
+
+        let mut piece_params = HlrParams::new(1.0e-4);
+        piece_params.max_pieces = 1;
+        let pieces = hidden_lines_scene_with_stats(&placed, &view, &strokes, &piece_params);
+        assert!(matches!(pieces, Err(HlrError::Budget("pieces"))));
     }
 }

@@ -16,9 +16,10 @@ mod body;
 pub mod hidden;
 mod mesh;
 
-pub use body::{HlrLinesError, hlr_lines, hlr_scene_lines};
+pub use body::{HlrLinesError, hlr_lines, hlr_scene_lines, hlr_scene_lines_with_stats};
 pub use hidden::{
-    HlrCurve, HlrCurveShape, HlrError, HlrExactCurve, HlrLineKind, HlrParams, HlrPlacedBody,
-    HlrSource, HlrStroke, HlrView, HlrVisibility, hidden_lines, hidden_lines_scene,
+    DEFAULT_MAX_PIECES, DEFAULT_MAX_RAYS, HlrCurve, HlrCurveShape, HlrError, HlrExactCurve,
+    HlrLineKind, HlrParams, HlrPlacedBody, HlrSource, HlrStats, HlrStroke, HlrView, HlrVisibility,
+    hidden_lines, hidden_lines_scene, hidden_lines_scene_with_stats,
 };
-pub use mesh::{hlr_mesh_lines, hlr_mesh_scene_lines};
+pub use mesh::{hlr_mesh_lines, hlr_mesh_scene_lines, hlr_mesh_scene_lines_with_stats};

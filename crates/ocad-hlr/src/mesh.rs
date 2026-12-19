@@ -19,8 +19,9 @@ use ocad_topo::FaceId;
 
 use crate::body::HlrLinesError;
 use crate::hidden::{
-    HlrCurve, HlrError, HlrLineKind, HlrParams, HlrPlacedBody, HlrSource, HlrStroke, HlrView,
-    HlrVisibility, VisibilityOracle, hidden_lines_with_oracle, validate_params, validate_placement,
+    HlrCurve, HlrError, HlrLineKind, HlrParams, HlrPlacedBody, HlrSource, HlrStats, HlrStroke,
+    HlrView, HlrVisibility, VisibilityOracle, hidden_lines_with_oracle, validate_params,
+    validate_placement,
 };
 
 /// Extracts visible and hidden drawing curves of `body` from its
@@ -74,6 +75,22 @@ pub fn hlr_mesh_scene_lines(
     params: &HlrParams,
     cancel: &CancelToken,
 ) -> Result<Vec<HlrCurve>, HlrLinesError> {
+    hlr_mesh_scene_lines_with_stats(bodies, view, tessellation, params, cancel)
+        .map(|(curves, _)| curves)
+}
+
+/// Extracts a placed scene's mesh hidden lines and returns run counters.
+///
+/// # Errors
+/// [`HlrLinesError`] for invalid parameters, placements, cancelled runs,
+/// missing geometry or an exceeded budget.
+pub fn hlr_mesh_scene_lines_with_stats(
+    bodies: &[HlrPlacedBody<'_>],
+    view: &HlrView,
+    tessellation: &TessellationParams,
+    params: &HlrParams,
+    cancel: &CancelToken,
+) -> Result<(Vec<HlrCurve>, HlrStats), HlrLinesError> {
     validate_params(params).map_err(HlrLinesError::Hlr)?;
     for placed in bodies {
         validate_placement(&placed.placement, params).map_err(HlrLinesError::Hlr)?;
@@ -95,9 +112,9 @@ pub fn hlr_mesh_scene_lines(
     }
     let oracle = MeshOracle::new(&meshes, view, tessellation, params, cancel)?;
     let body_refs: Vec<&Body> = bodies.iter().map(|placed| placed.body).collect();
-    Ok(hidden_lines_with_oracle(
-        &body_refs, &oracle, view, &strokes, params,
-    )?)
+    let mut stats = HlrStats::default();
+    let curves = hidden_lines_with_oracle(&body_refs, &oracle, view, &strokes, params, &mut stats)?;
+    Ok((curves, stats))
 }
 
 fn place_mesh(mesh: &BodyMesh, placement: &Rigid3) -> BodyMesh {
@@ -536,8 +553,13 @@ impl VisibilityOracle for MeshOracle {
         own_faces: &[FaceId],
         p: Point3<f64>,
         view: &HlrView,
-        _params: &HlrParams,
+        params: &HlrParams,
+        stats: &mut HlrStats,
     ) -> Result<HlrVisibility, HlrError> {
+        stats.rays += 1;
+        if stats.rays > params.max_rays {
+            return Err(HlrError::Budget("visibility rays"));
+        }
         let Some(direction) = view.toward_eye(p) else {
             return Ok(HlrVisibility::Uncertain);
         };
@@ -548,6 +570,7 @@ impl VisibilityOracle for MeshOracle {
             let Some(tri) = self.triangles.get(index as usize) else {
                 continue;
             };
+            stats.surface_tests += 1;
             let own = tri.body == body && own_faces.contains(&tri.face);
             let skin = if own { self.skin_own } else { self.skin_tri };
             if ray_triangle(p, direction, &tri.points, skin) {

@@ -15,10 +15,12 @@ use ocad_tess::{
     TessellationParams, edge_classes, silhouette_lines,
 };
 use ocad_topo::EdgeId;
+use ocad_topo::FaceId;
 
 use crate::hidden::{
-    HlrCurve, HlrError, HlrExactCurve, HlrLineKind, HlrParams, HlrPlacedBody, HlrSource, HlrStroke,
-    HlrView, hidden_lines_scene, placement_local_dir, placement_local_point, validate_placement,
+    HlrCurve, HlrError, HlrExactCurve, HlrLineKind, HlrParams, HlrPlacedBody, HlrSource, HlrStats,
+    HlrStroke, HlrView, hidden_lines_scene_with_stats, placement_local_dir, placement_local_point,
+    validate_placement,
 };
 
 /// Hidden-line extraction failures.
@@ -76,6 +78,20 @@ pub fn hlr_scene_lines(
     params: &HlrParams,
     cancel: &CancelToken,
 ) -> Result<Vec<HlrCurve>, HlrLinesError> {
+    hlr_scene_lines_with_stats(bodies, view, params, cancel).map(|(curves, _)| curves)
+}
+
+/// Extracts a placed scene's exact hidden lines and returns run counters.
+///
+/// # Errors
+/// [`HlrLinesError`] for invalid parameters, placements, cancelled runs,
+/// missing geometry or an exceeded budget.
+pub fn hlr_scene_lines_with_stats(
+    bodies: &[HlrPlacedBody<'_>],
+    view: &HlrView,
+    params: &HlrParams,
+    cancel: &CancelToken,
+) -> Result<(Vec<HlrCurve>, HlrStats), HlrLinesError> {
     for placed in bodies {
         validate_placement(&placed.placement, params).map_err(HlrLinesError::Hlr)?;
     }
@@ -90,7 +106,9 @@ pub fn hlr_scene_lines(
             cancel,
         )?);
     }
-    Ok(hidden_lines_scene(bodies, view, &strokes, params)?)
+    Ok(hidden_lines_scene_with_stats(
+        bodies, view, &strokes, params,
+    )?)
 }
 
 fn silhouette_view(view: &HlrView, placement: &Rigid3) -> Option<SilhouetteView> {
@@ -173,11 +191,22 @@ fn build_strokes(
         if curve.points.len() < 2 {
             continue;
         }
-        let points = curve
+        let points: Vec<Point3<f64>> = curve
             .points
             .iter()
             .map(|p| placement.apply_point(Point3::new(p[0], p[1], p[2])))
             .collect();
+        if curve.closed
+            && curve_lies_on_face_edges(
+                body,
+                curve.face,
+                &points,
+                &strokes,
+                params.tolerance.max(params.tolerances.linear),
+            )
+        {
+            continue;
+        }
         strokes.push(HlrStroke {
             body: body_index,
             source: HlrSource::Face(curve.face),
@@ -188,6 +217,63 @@ fn build_strokes(
         });
     }
     Ok(strokes)
+}
+
+/// Whether a face's silhouette curve is just its boundary loop seen
+/// edge-on (for example a cylinder wall viewed along its axis).
+fn curve_lies_on_face_edges(
+    body: &Body,
+    face: FaceId,
+    points: &[Point3<f64>],
+    strokes: &[HlrStroke],
+    tolerance: f64,
+) -> bool {
+    if points.is_empty() {
+        return false;
+    }
+    let mut face_edges: Vec<EdgeId> = Vec::new();
+    let loops = body
+        .topo()
+        .face_loops(face)
+        .into_iter()
+        .flatten()
+        .chain(body.topo().face_internal_loops(face).into_iter().flatten());
+    for lp in loops {
+        for use_ in &lp.uses {
+            if !face_edges.contains(&use_.edge) {
+                face_edges.push(use_.edge);
+            }
+        }
+    }
+    let mut covered = vec![false; points.len()];
+    for stroke in strokes {
+        let HlrSource::Edge(edge) = stroke.source else {
+            continue;
+        };
+        if !face_edges.contains(&edge) {
+            continue;
+        }
+        for pair in stroke.points.windows(2) {
+            for (index, point) in points.iter().enumerate() {
+                if !covered[index] && point_segment_distance(*point, pair[0], pair[1]) <= tolerance
+                {
+                    covered[index] = true;
+                }
+            }
+        }
+    }
+    covered.into_iter().all(|hit| hit)
+}
+
+fn point_segment_distance(p: Point3<f64>, a: Point3<f64>, b: Point3<f64>) -> f64 {
+    let ab = b - a;
+    let len2 = ab.norm_squared();
+    let t = if len2 > 0.0 {
+        ((p - a).dot(&ab) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p - (a + ab * t)).norm()
 }
 
 fn exact_edge_curve(curve: &Curve3, range: (f64, f64)) -> Option<HlrExactCurve> {
@@ -255,7 +341,14 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(!arcs.is_empty(), "cylinder cap circle must report an arc");
+        assert!(
+            !arcs.is_empty(),
+            "cylinder cap circle must report an arc: {:?}",
+            curves
+                .iter()
+                .map(|c| (c.kind, c.visibility, c.shape, c.screen.len()))
+                .collect::<Vec<_>>()
+        );
         assert!(arcs.iter().any(|(center, radius, _)| {
             center[0].abs() < 1.0e-6 && center[1].abs() < 1.0e-6 && (radius - 1.0).abs() < 1.0e-6
         }));
