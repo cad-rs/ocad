@@ -1162,6 +1162,154 @@ impl PreparedStroke {
             }
         }
     }
+
+    fn exact_screen_residual(&self, p: [f64; 2]) -> Option<f64> {
+        let exact = self.exact?;
+        match exact {
+            ExactParam::Line { start, end } => {
+                let s0 = self.view.project(start)?;
+                let s1 = self.view.project(end)?;
+                let r = [s1[0] - s0[0], s1[1] - s0[1]];
+                let length = r[0].hypot(r[1]);
+                if length <= 1.0e-15 {
+                    return None;
+                }
+                let w = [p[0] - s0[0], p[1] - s0[1]];
+                Some(cross2(w, r).abs() / length)
+            }
+            ExactParam::Conic(conic) => {
+                let (center, x_axis, y_axis) = conic_homogeneous(&conic, &self.view)?;
+                let (norm, scale) = solve_conic_angle(center, x_axis, y_axis, p)?;
+                Some((norm - 1.0).abs() * scale)
+            }
+        }
+    }
+
+    fn exact_parameter_at_screen(&self, p: [f64; 2]) -> Option<f64> {
+        let exact = self.exact?;
+        let total = self.total();
+        if total <= 0.0 {
+            return None;
+        }
+        let q = match exact {
+            ExactParam::Line { start, end } => {
+                let h0 = homogeneous_point(&self.view, start)?;
+                let h1 = homogeneous_point(&self.view, end)?;
+                let d = [h1[0] - h0[0], h1[1] - h0[1], h1[2] - h0[2]];
+                let denom_x = d[0] - p[0] * d[2];
+                let denom_y = d[1] - p[1] * d[2];
+                let (denom, num) = if denom_x.abs() >= denom_y.abs() {
+                    (denom_x, p[0] * h0[2] - h0[0])
+                } else {
+                    (denom_y, p[1] * h0[2] - h0[1])
+                };
+                if denom.abs() <= 1.0e-18 {
+                    return None;
+                }
+                num / denom
+            }
+            ExactParam::Conic(conic) => {
+                let (center, x_axis, y_axis) = conic_homogeneous(&conic, &self.view)?;
+                let (norm, scale) = solve_conic_angle(center, x_axis, y_axis, p)?;
+                let _ = scale;
+                if (norm - 1.0).abs() <= 1.0e-6 {
+                    let (cos, sin) = solve_conic_unit(center, x_axis, y_axis, p)?;
+                    let theta = ocad_math::deterministic::atan2(sin, cos);
+                    let sweep = conic.sweep_angle;
+                    if sweep.abs() <= 1.0e-12 {
+                        return None;
+                    }
+                    let base = (theta - conic.start_angle) / sweep;
+                    let period = std::f64::consts::TAU / sweep.abs();
+                    let mut best: Option<(f64, f64)> = None;
+                    for k in -2..=2 {
+                        let candidate = base + k as f64 * period * sweep.signum();
+                        if (-1.0e-6..=1.0 + 1.0e-6).contains(&candidate) {
+                            let distance = (candidate - 0.5).abs();
+                            if best.is_none_or(|(_, d)| distance < d) {
+                                best = Some((candidate, distance));
+                            }
+                        }
+                    }
+                    best.map(|(q, _)| q.clamp(0.0, 1.0))?
+                } else {
+                    return None;
+                }
+            }
+        };
+        (-1.0e-6..=1.0 + 1.0e-6)
+            .contains(&q)
+            .then_some(q.clamp(0.0, 1.0) * total)
+    }
+}
+
+fn homogeneous_point(view: &HlrView, p: Point3<f64>) -> Option<[f64; 3]> {
+    if let Some(eye) = view.eye {
+        let w = p - eye;
+        let depth = w.dot(&view.forward);
+        if depth <= 0.0 {
+            return None;
+        }
+        Some([
+            w.dot(&view.right) * view.scale,
+            w.dot(&view.up) * view.scale,
+            depth,
+        ])
+    } else {
+        let q = view.project(p)?;
+        Some([q[0], q[1], 1.0])
+    }
+}
+
+fn homogeneous_vector(view: &HlrView, v: Vector3<f64>) -> [f64; 3] {
+    if view.eye.is_some() {
+        [
+            v.dot(&view.right) * view.scale,
+            v.dot(&view.up) * view.scale,
+            v.dot(&view.forward),
+        ]
+    } else {
+        let q = view.project_vector(v);
+        [q[0], q[1], 0.0]
+    }
+}
+
+fn conic_homogeneous(conic: &ExactConic, view: &HlrView) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+    let center = homogeneous_point(view, conic.center)?;
+    let x_axis = homogeneous_vector(view, conic.x_axis * conic.x_radius);
+    let y_axis = homogeneous_vector(view, conic.y_axis * conic.y_radius);
+    Some((center, x_axis, y_axis))
+}
+
+fn solve_conic_unit(
+    center: [f64; 3],
+    x_axis: [f64; 3],
+    y_axis: [f64; 3],
+    p: [f64; 2],
+) -> Option<(f64, f64)> {
+    let a1 = x_axis[0] - p[0] * x_axis[2];
+    let b1 = y_axis[0] - p[0] * y_axis[2];
+    let r1 = p[0] * center[2] - center[0];
+    let a2 = x_axis[1] - p[1] * x_axis[2];
+    let b2 = y_axis[1] - p[1] * y_axis[2];
+    let r2 = p[1] * center[2] - center[1];
+    let det = a1 * b2 - a2 * b1;
+    let scale = a1.abs().max(b1.abs()).max(a2.abs()).max(b2.abs());
+    if det.abs() <= 1.0e-12 * scale * scale {
+        return None;
+    }
+    Some(((r1 * b2 - r2 * b1) / det, (a1 * r2 - a2 * r1) / det))
+}
+
+fn solve_conic_angle(
+    center: [f64; 3],
+    x_axis: [f64; 3],
+    y_axis: [f64; 3],
+    p: [f64; 2],
+) -> Option<(f64, f64)> {
+    let (cos, sin) = solve_conic_unit(center, x_axis, y_axis, p)?;
+    let radius = (x_axis[0].hypot(x_axis[1]) + y_axis[0].hypot(y_axis[1])).max(1.0e-12);
+    Some((cos.hypot(sin), radius))
 }
 
 fn prepare_stroke(
@@ -1714,6 +1862,50 @@ fn crossings(
     if segments.len() < 2 {
         return cuts;
     }
+    let coverage = 2.0 * params.tolerance.max(1.0e-12) + params.tolerances.linear;
+    let bounds: Vec<([f64; 2], [f64; 2])> = strokes
+        .iter()
+        .map(|stroke| {
+            let mut lo = [f64::INFINITY; 2];
+            let mut hi = [f64::NEG_INFINITY; 2];
+            for p in &stroke.screen {
+                lo[0] = lo[0].min(p[0]);
+                lo[1] = lo[1].min(p[1]);
+                hi[0] = hi[0].max(p[0]);
+                hi[1] = hi[1].max(p[1]);
+            }
+            (lo, hi)
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..strokes.len())
+        .filter(|&index| strokes[index].exact.is_some())
+        .collect();
+    order.sort_by(|&a, &b| {
+        bounds[a].0[0]
+            .total_cmp(&bounds[b].0[0])
+            .then_with(|| a.cmp(&b))
+    });
+    let mut coincident: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for i in 0..order.len() {
+        let a = order[i];
+        let max_x = bounds[a].1[0] + coverage;
+        for &b in &order[i + 1..] {
+            if bounds[b].0[0] > max_x {
+                break;
+            }
+            if bounds[b].0[1] > bounds[a].1[1] + coverage
+                || bounds[b].1[1] < bounds[a].0[1] - coverage
+            {
+                continue;
+            }
+            if !strokes_coincide(&strokes[a], &strokes[b], coverage) {
+                continue;
+            }
+            let pair = (a.min(b), a.max(b));
+            coincident.insert(pair);
+            add_coincident_cuts(strokes, a, b, &mut cuts, coverage, params);
+        }
+    }
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
     for seg in &segments {
@@ -1758,6 +1950,14 @@ fn crossings(
                 }
                 let (sa, sb) = (&segments[a], &segments[b]);
                 if sa.stroke == sb.stroke {
+                    continue;
+                }
+                let pair = if sa.stroke < sb.stroke {
+                    (sa.stroke, sb.stroke)
+                } else {
+                    (sb.stroke, sa.stroke)
+                };
+                if coincident.contains(&pair) {
                     continue;
                 }
                 let (fa, fb) = intersect_segments(sa.a, sa.b, sb.a, sb.b, params);
@@ -1837,6 +2037,67 @@ fn refine_crossing(
     let (pa, _) = strokes[stroke_a].exact_point_deriv(ta)?;
     let (pb, _) = strokes[stroke_b].exact_point_deriv(tb)?;
     ((pa[0] - pb[0]).hypot(pa[1] - pb[1]) <= tolerance).then_some((ta, tb))
+}
+
+fn strokes_coincide(a: &PreparedStroke, b: &PreparedStroke, tolerance: f64) -> bool {
+    if a.exact.is_none() || b.exact.is_none() {
+        return false;
+    }
+    let total_a = a.total();
+    let total_b = b.total();
+    if total_a <= 0.0 || total_b <= 0.0 {
+        return false;
+    }
+    for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let (_, pa) = a.at(total_a * fraction);
+        let (_, pb) = b.at(total_b * fraction);
+        if b.exact_screen_residual(pa)
+            .is_none_or(|residual| residual > tolerance)
+            || a.exact_screen_residual(pb)
+                .is_none_or(|residual| residual > tolerance)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn add_coincident_cuts(
+    strokes: &[PreparedStroke],
+    a: usize,
+    b: usize,
+    cuts: &mut [Vec<f64>],
+    coverage: f64,
+    params: &HlrParams,
+) {
+    let endpoints_b = [0.0, strokes[b].total()];
+    let endpoints_a = [0.0, strokes[a].total()];
+    let eps_a = cut_epsilon(&strokes[a], params);
+    let eps_b = cut_epsilon(&strokes[b], params);
+    for s in endpoints_b {
+        let (_, point) = strokes[b].at(s);
+        if strokes[a]
+            .exact_screen_residual(point)
+            .is_some_and(|residual| residual <= coverage)
+            && let Some(cut) = strokes[a].exact_parameter_at_screen(point)
+            && cut > eps_a
+            && cut < strokes[a].total() - eps_a
+        {
+            cuts[a].push(cut);
+        }
+    }
+    for s in endpoints_a {
+        let (_, point) = strokes[a].at(s);
+        if strokes[b]
+            .exact_screen_residual(point)
+            .is_some_and(|residual| residual <= coverage)
+            && let Some(cut) = strokes[b].exact_parameter_at_screen(point)
+            && cut > eps_b
+            && cut < strokes[b].total() - eps_b
+        {
+            cuts[b].push(cut);
+        }
+    }
 }
 
 fn intersect_segments(
@@ -2637,5 +2898,190 @@ mod tests {
         };
         assert!((start[0] + 1.0).abs() < 1.0e-9 && (end[0] - 1.0).abs() < 1.0e-9);
         assert!((start[1] - 2.0).abs() < 1.0e-9 && (end[1] - 2.0).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn coincident_exact_lines_split_at_exact_overlap_endpoints() {
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        let params = HlrParams::new(1.0e-4);
+        let line = |start: Point3<f64>, end: Point3<f64>| HlrStroke {
+            body: 0,
+            source: HlrSource::Edge(EdgeId(0)),
+            kind: HlrLineKind::Sharp,
+            points: vec![start, end],
+            closed: false,
+            exact: Some(HlrExactCurve::Line { start, end }),
+        };
+        let strokes = [
+            line(Point3::new(0.0, 0.0, 2.0), Point3::new(2.0, 0.0, 2.0)),
+            line(Point3::new(1.0, 0.0, 2.0), Point3::new(3.0, 0.0, 2.0)),
+        ];
+        let prepared: Vec<_> = strokes
+            .iter()
+            .map(|stroke| prepare_stroke(stroke, Vec::new(), &view, &params).unwrap())
+            .collect();
+        let mut stats = HlrStats::default();
+        let cuts = crossings(&prepared, &params, &mut stats);
+        assert_eq!(stats.crossings, 0, "coincident lines are not crossings");
+        assert_eq!(cuts[0].len(), 3, "line A split at B's start: {:?}", cuts[0]);
+        assert_eq!(cuts[1].len(), 3, "line B split at A's end: {:?}", cuts[1]);
+        let (_, p) = prepared[0].at(1.0);
+        assert!((p[0] - 1.0).abs() < 1.0e-9 && p[1].abs() < 1.0e-9);
+        let (_, q) = prepared[1].at(1.0);
+        assert!((q[0] - 2.0).abs() < 1.0e-9 && q[1].abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn coincident_exact_circle_arcs_split_at_exact_angles() {
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        let params = HlrParams::new(1.0e-4);
+        let center = Point3::new(0.0, 0.0, 2.0);
+        let tau = std::f64::consts::TAU;
+        let full_points: Vec<Point3<f64>> = (0..8)
+            .map(|k| {
+                let angle = tau * k as f64 / 8.0;
+                Point3::new(angle.cos(), angle.sin(), 2.0)
+            })
+            .collect();
+        let start = 0.3 * std::f64::consts::PI;
+        let sweep = 0.4 * std::f64::consts::PI;
+        let arc_points: Vec<Point3<f64>> = (0..=4)
+            .map(|k| {
+                let angle = start + sweep * k as f64 / 4.0;
+                Point3::new(angle.cos(), angle.sin(), 2.0)
+            })
+            .collect();
+        let strokes = [
+            HlrStroke {
+                body: 0,
+                source: HlrSource::Edge(EdgeId(0)),
+                kind: HlrLineKind::Sharp,
+                points: full_points,
+                closed: true,
+                exact: Some(HlrExactCurve::Circle {
+                    center,
+                    x_axis: Vector3::x(),
+                    y_axis: Vector3::y(),
+                    radius: 1.0,
+                    start_angle: 0.0,
+                    sweep_angle: tau,
+                }),
+            },
+            HlrStroke {
+                body: 0,
+                source: HlrSource::Edge(EdgeId(1)),
+                kind: HlrLineKind::Sharp,
+                points: arc_points,
+                closed: false,
+                exact: Some(HlrExactCurve::Circle {
+                    center,
+                    x_axis: Vector3::x(),
+                    y_axis: Vector3::y(),
+                    radius: 1.0,
+                    start_angle: start,
+                    sweep_angle: sweep,
+                }),
+            },
+        ];
+        let prepared: Vec<_> = strokes
+            .iter()
+            .map(|stroke| prepare_stroke(stroke, Vec::new(), &view, &params).unwrap())
+            .collect();
+        let mut stats = HlrStats::default();
+        let cuts = crossings(&prepared, &params, &mut stats);
+        assert_eq!(stats.crossings, 0, "coincident arcs are not crossings");
+        assert_eq!(
+            cuts[0].len(),
+            4,
+            "only the two arc endpoints cut the full circle: {:?}",
+            cuts[0]
+        );
+        let has_angle = |target: f64| {
+            cuts[0].iter().any(|&s| {
+                let (_, p) = prepared[0].at(s);
+                let angle = p[1].atan2(p[0]);
+                (angle - target).abs() < 1.0e-5
+            })
+        };
+        assert!(has_angle(start));
+        assert!(has_angle(start + sweep));
+        assert_eq!(
+            cuts[1].len(),
+            2,
+            "arc endpoints lie outside the full circle"
+        );
+    }
+
+    #[test]
+    fn coincident_exact_ellipse_arcs_split_at_exact_angles() {
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        let params = HlrParams::new(1.0e-4);
+        let center = Point3::new(0.0, 0.0, 2.0);
+        let tau = std::f64::consts::TAU;
+        let point_at = |angle: f64| Point3::new(2.0 * angle.cos(), angle.sin(), 2.0);
+        let full_points: Vec<Point3<f64>> =
+            (0..16).map(|k| point_at(tau * k as f64 / 16.0)).collect();
+        let start = 0.3 * std::f64::consts::PI;
+        let sweep = 0.5 * std::f64::consts::PI;
+        let arc_points: Vec<Point3<f64>> = (0..=4)
+            .map(|k| point_at(start + sweep * k as f64 / 4.0))
+            .collect();
+        let exact = HlrExactCurve::Ellipse {
+            center,
+            x_axis: Vector3::x(),
+            y_axis: Vector3::y(),
+            x_radius: 2.0,
+            y_radius: 1.0,
+            start_angle: 0.0,
+            sweep_angle: tau,
+        };
+        let strokes = [
+            HlrStroke {
+                body: 0,
+                source: HlrSource::Edge(EdgeId(0)),
+                kind: HlrLineKind::Sharp,
+                points: full_points,
+                closed: true,
+                exact: Some(exact),
+            },
+            HlrStroke {
+                body: 0,
+                source: HlrSource::Edge(EdgeId(1)),
+                kind: HlrLineKind::Sharp,
+                points: arc_points,
+                closed: false,
+                exact: Some(HlrExactCurve::Ellipse {
+                    center,
+                    x_axis: Vector3::x(),
+                    y_axis: Vector3::y(),
+                    x_radius: 2.0,
+                    y_radius: 1.0,
+                    start_angle: start,
+                    sweep_angle: sweep,
+                }),
+            },
+        ];
+        let prepared: Vec<_> = strokes
+            .iter()
+            .map(|stroke| prepare_stroke(stroke, Vec::new(), &view, &params).unwrap())
+            .collect();
+        let mut stats = HlrStats::default();
+        let cuts = crossings(&prepared, &params, &mut stats);
+        assert_eq!(stats.crossings, 0);
+        assert_eq!(
+            cuts[0].len(),
+            4,
+            "ellipse cut only at arc ends: {:?}",
+            cuts[0]
+        );
+        let has_angle = |target: f64| {
+            cuts[0].iter().any(|&s| {
+                let (_, p) = prepared[0].at(s);
+                let angle = ocad_math::deterministic::atan2(p[1], p[0] * 0.5);
+                (angle - target).abs() < 1.0e-5
+            })
+        };
+        assert!(has_angle(start));
+        assert!(has_angle(start + sweep));
     }
 }
