@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nalgebra::{Matrix3, Point3, Vector3};
+use nalgebra::{Matrix3, Point3, Vector2, Vector3};
 use ocad_brep::Curve3;
 
 use crate::error::StepError;
@@ -1938,6 +1938,44 @@ pub(crate) fn operator_axes_3d(
     Ok([x, y, z])
 }
 
+/// The unit `[X, Y]` axes of a `CARTESIAN_TRANSFORMATION_OPERATOR_2D`,
+/// derived as ISO 10303-42 `base_axis` does: X from `axis1` (default +X),
+/// Y its counter-clockwise orthogonal complement unless `axis2` points to the
+/// negative side; with no `axis1`, Y follows `axis2` (default +Y) and X is
+/// the clockwise complement.
+pub(crate) fn operator_axes_2d(
+    axis1: Option<Vector2<f64>>,
+    axis2: Option<Vector2<f64>>,
+) -> Result<[Vector2<f64>; 2], &'static str> {
+    const UNIT: f64 = 1e-12;
+    let normalize = |v: Vector2<f64>, error: &'static str| -> Result<Vector2<f64>, &'static str> {
+        let norm = v.norm();
+        if norm.is_finite() && norm > UNIT {
+            Ok(v / norm)
+        } else {
+            Err(error)
+        }
+    };
+    match (axis1, axis2) {
+        (Some(axis1), axis2) => {
+            let x = normalize(axis1, "zero placement operator first axis")?;
+            let mut y = Vector2::new(-x.y, x.x);
+            if let Some(axis2) = axis2 {
+                let axis2 = normalize(axis2, "zero placement operator second axis")?;
+                if axis2.dot(&y) < 0.0 {
+                    y = -y;
+                }
+            }
+            Ok([x, y])
+        }
+        (None, Some(axis2)) => {
+            let y = normalize(axis2, "zero placement operator second axis")?;
+            Ok([Vector2::new(y.y, -y.x), y])
+        }
+        (None, None) => Ok([Vector2::new(1.0, 0.0), Vector2::new(0.0, 1.0)]),
+    }
+}
+
 /// Parses a `CARTESIAN_TRANSFORMATION_OPERATOR_3D` allowing a positive
 /// uniform scale.
 pub(crate) fn parse_similarity_operator(
@@ -2777,6 +2815,51 @@ transformation&shape_representation_relationship"
         assert!(Matrix3::from_columns(&mirror).determinant() < 0.0);
         // X parallel to Z cannot define a frame.
         assert!(operator_axes_3d(Some(x), None, Some(x)).is_err());
+    }
+
+    #[test]
+    fn operator_axes_follow_iso_base_axis_for_two_dimensions() {
+        let x = Vector2::new(1.0, 0.0);
+        let y = Vector2::new(0.0, 1.0);
+        let neg_x = Vector2::new(-1.0, 0.0);
+        assert_eq!(
+            operator_axes_2d(None, None).unwrap(),
+            [x, y],
+            "default frame"
+        );
+        assert_eq!(
+            operator_axes_2d(Some(y), None).unwrap(),
+            [y, Vector2::new(-1.0, 0.0)],
+            "axis1 only"
+        );
+        assert_eq!(
+            operator_axes_2d(Some(y), Some(x)).unwrap(),
+            [y, x],
+            "axis2 flips the complement"
+        );
+        assert_eq!(
+            operator_axes_2d(Some(y), Some(neg_x)).unwrap(),
+            [y, Vector2::new(-1.0, 0.0)],
+            "axis2 keeps the negative side"
+        );
+        assert_eq!(
+            operator_axes_2d(Some(x), Some(Vector2::new(1.0, -2.0))).unwrap(),
+            [x, Vector2::new(0.0, -1.0)],
+            "axis2 projection only chooses the sign"
+        );
+        assert_eq!(
+            operator_axes_2d(None, Some(x)).unwrap(),
+            [Vector2::new(0.0, -1.0), x],
+            "axis2 only"
+        );
+        assert_eq!(
+            operator_axes_2d(None, Some(y)).unwrap(),
+            [x, y],
+            "default axis1 with axis2"
+        );
+        assert!(operator_axes_2d(Some(Vector2::zeros()), None).is_err());
+        assert!(operator_axes_2d(Some(x), Some(Vector2::zeros())).is_err());
+        assert!(operator_axes_2d(None, Some(Vector2::zeros())).is_err());
     }
 
     /// A cartesian transformation operator carries the occurrence placement:

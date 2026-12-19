@@ -3370,38 +3370,9 @@ impl GeometryMapper {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(Skip::Bad("invalid 2D operator scale"));
         }
-        let normalize = |vector: Vector2<f64>| -> Result<Vector2<f64>, Skip> {
-            let norm = vector.norm();
-            if !norm.is_finite() || norm <= 1e-12 {
-                Err(Skip::Bad("zero 2D operator axis"))
-            } else {
-                Ok(vector / norm)
-            }
-        };
-        let (x, y) = match (axis1, axis2) {
-            (Some(axis1), axis2) => {
-                let x = normalize(axis1)?;
-                let mut y = Vector2::new(-x.y, x.x);
-                if let Some(axis2) = axis2 {
-                    if axis2.dot(&y) < 0.0 {
-                        y = -y;
-                    }
-                }
-                (x, y)
-            }
-            (None, Some(axis2)) => {
-                let direction = normalize(axis2)?;
-                (Vector2::new(direction.y, -direction.x), direction)
-            }
-            (None, None) => (Vector2::new(1.0, 0.0), Vector2::new(0.0, 1.0)),
-        };
-        let unit = 1e-9;
-        if (x.norm() - 1.0).abs() > unit || (y.norm() - 1.0).abs() > unit || x.dot(&y).abs() > unit
-        {
-            return Err(Skip::Bad("non-orthonormal 2D operator basis"));
-        }
+        let axes = crate::assembly::operator_axes_2d(axis1, axis2).map_err(Skip::Bad)?;
         Ok(Similarity2 {
-            rotation: Matrix2::from_columns(&[x, y]),
+            rotation: Matrix2::from_columns(&axes),
             scale,
             translation: origin.coords,
         })
@@ -8823,6 +8794,42 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert_eq!(
             file.model.point(11),
             Some(&MappedPoint::P2(Point2::new(3.0, 1.0)))
+        );
+    }
+
+    #[test]
+    fn point_replica_uses_2d_base_axis_projection() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(1.,1.));\n\
+#2=DIRECTION('',(1.,0.));\n\
+#3=DIRECTION('',(0.,1.));\n\
+#4=DIRECTION('',(-1.,0.));\n\
+#5=CARTESIAN_POINT('',(0.,0.));\n\
+#6=CARTESIAN_TRANSFORMATION_OPERATOR_2D('',$,#2,#5,$);\n\
+#7=CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#3,#2,#5,$);\n\
+#8=CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#3,#4,#5,$);\n\
+#9=POINT_REPLICA('',#1,#6);\n\
+#10=POINT_REPLICA('',#1,#7);\n\
+#11=POINT_REPLICA('',#1,#8);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        )
+        .unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(
+            file.model.point(9),
+            Some(&MappedPoint::P2(Point2::new(1.0, -1.0))),
+            "axis2-only operator uses the clockwise first axis"
+        );
+        assert_eq!(
+            file.model.point(10),
+            Some(&MappedPoint::P2(Point2::new(1.0, 1.0))),
+            "axis2 flips the complement"
+        );
+        assert_eq!(
+            file.model.point(11),
+            Some(&MappedPoint::P2(Point2::new(-1.0, 1.0))),
+            "axis2 keeps the complement orientation"
         );
     }
 

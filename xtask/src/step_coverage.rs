@@ -28,6 +28,8 @@ const READ: &[&str] = &[
     "axis1_placement",
     "axis2_placement_2d",
     "axis2_placement_3d",
+    "cartesian_transformation_operator_2d",
+    "cartesian_transformation_operator_3d",
     "line",
     "circle",
     "ellipse",
@@ -598,6 +600,7 @@ const WRITE: &[&str] = &[
     "axis1_placement",
     "axis2_placement_2d",
     "axis2_placement_3d",
+    "cartesian_transformation_operator_2d",
     "line",
     "circle",
     "ellipse",
@@ -972,6 +975,8 @@ fn family_of(keyword: &str) -> &'static str {
         "next_assembly_usage_occurrence",
         "context_dependent_shape_representation",
         "item_defined_transformation",
+        "cartesian_transformation_operator_2d",
+        "cartesian_transformation_operator_3d",
         "representation_relationship",
         "representation_relationship_with_transformation",
         "shape_representation_relationship",
@@ -1571,6 +1576,14 @@ mod tests {
             (Status::Read, "assembly")
         );
         assert_eq!(classify("mapped_item"), (Status::Read, "assembly"));
+        assert_eq!(
+            classify("cartesian_transformation_operator_2d"),
+            (Status::Read, "assembly")
+        );
+        assert_eq!(
+            classify("cartesian_transformation_operator_3d"),
+            (Status::Read, "assembly")
+        );
         assert_eq!(classify("swept_surface"), (Status::Gap, "geometry"));
         assert_eq!(classify("degenerate_pcurve"), (Status::Read, "geometry"));
         assert_eq!(classify("point_replica"), (Status::Read, "geometry"));

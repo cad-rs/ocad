@@ -473,6 +473,20 @@ impl MappingWriter<'_> {
                 let x = self.alloc_extra(format!("DIRECTION('',({xx},{xy},{xz}))"));
                 Ok(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})"))
             }
+            PlacementFrame::Two(two) if two.rotation.determinant() < 0.0 => {
+                let px = real(two.translation.x)?;
+                let py = real(two.translation.y)?;
+                let xx = real(two.rotation[(0, 0)])?;
+                let xy = real(two.rotation[(1, 0)])?;
+                let yx = real(two.rotation[(0, 1)])?;
+                let yy = real(two.rotation[(1, 1)])?;
+                let point = self.alloc_extra(format!("CARTESIAN_POINT('',({px},{py}))"));
+                let x = self.alloc_extra(format!("DIRECTION('',({xx},{xy}))"));
+                let y = self.alloc_extra(format!("DIRECTION('',({yx},{yy}))"));
+                Ok(format!(
+                    "CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#{x},#{y},#{point},$)"
+                ))
+            }
             PlacementFrame::Two(two) => {
                 let px = real(two.translation.x)?;
                 let py = real(two.translation.y)?;

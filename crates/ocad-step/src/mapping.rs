@@ -166,13 +166,18 @@ fn placement_frame_2d(
         return None;
     }
     let params = crate::assembly::operator_fields(entity, 4)?;
-    let x = match params.first() {
-        Some(Param::Reference(direction)) => match file.model.direction(*direction) {
-            Some(MappedDirection::D2(direction)) => *direction,
-            _ => return None,
-        },
-        _ => Vector2::new(1.0, 0.0),
+    let axis = |slot: Option<&Param>| -> Option<Option<Vector2<f64>>> {
+        match slot {
+            None | Some(Param::Unset) | Some(Param::Derived) => Some(None),
+            Some(Param::Reference(direction)) => match file.model.direction(*direction) {
+                Some(MappedDirection::D2(direction)) => Some(Some(*direction)),
+                _ => None,
+            },
+            _ => None,
+        }
     };
+    let axis1 = axis(params.first())?;
+    let axis2 = axis(params.get(1))?;
     let scale = match params.get(3) {
         Some(Param::Real(value)) => *value,
         Some(Param::Int(value)) => *value as f64,
@@ -189,9 +194,9 @@ fn placement_frame_2d(
         return None;
     };
     let origin = *origin;
-    let y = Vector2::new(-x.y, x.x);
+    let axes = crate::assembly::operator_axes_2d(axis1, axis2).ok()?;
     Some(MappingTransform2D {
-        rotation: Matrix2::from_columns(&[x, y]),
+        rotation: Matrix2::from_columns(&axes),
         translation: origin.coords,
     })
 }
@@ -448,6 +453,65 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             &crate::write::StepWriteOptions::default(),
         )
         .unwrap();
+        let back = parse_text(&written);
+        assert_eq!(back.mappings(), file.mappings());
+    }
+
+    #[test]
+    fn mapped_items_use_2d_operator_base_axis_projection() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(1.,2.));\n\
+#2=DIRECTION('',(1.,0.));\n\
+#3=AXIS2_PLACEMENT_2D('',#1,#2);\n\
+#4=CARTESIAN_POINT('',(5.,2.));\n\
+#5=DIRECTION('',(0.,1.));\n\
+#6=DIRECTION('',(1.,0.));\n\
+#7=DIRECTION('',(-1.,0.));\n\
+#8=CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#5,$,#4,$);\n\
+#9=CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#5,#6,#4,$);\n\
+#10=CARTESIAN_TRANSFORMATION_OPERATOR_2D('',$,#6,#4,$);\n\
+#11=CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#5,#7,#4,$);\n\
+#12=GEOMETRICALLY_BOUNDED_2D_WIREFRAME_REPRESENTATION('src',(),$);\n\
+#13=REPRESENTATION_MAP(#3,#12);\n\
+#14=MAPPED_ITEM('axis1',#13,#8);\n\
+#15=MAPPED_ITEM('flip',#13,#9);\n\
+#16=MAPPED_ITEM('axis2',#13,#10);\n\
+#17=MAPPED_ITEM('keep',#13,#11);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let mappings = file.mappings();
+        let transform = |id: u64| -> MappingTransform2D {
+            let item = mappings
+                .mapped_items
+                .iter()
+                .find(|item| item.entity_id == id)
+                .unwrap();
+            let MappingTransform::TwoD(transform) = item.transform.unwrap() else {
+                panic!("expected 2D transform for #{id}");
+            };
+            transform
+        };
+        let axis1 = transform(14);
+        assert!((axis1.apply(Point2::new(2.0, 2.0)) - Point2::new(5.0, 3.0)).norm() < 1e-12);
+        assert!((axis1.apply(Point2::new(1.0, 3.0)) - Point2::new(4.0, 2.0)).norm() < 1e-12);
+        let flip = transform(15);
+        assert!((flip.apply(Point2::new(2.0, 2.0)) - Point2::new(5.0, 3.0)).norm() < 1e-12);
+        assert!((flip.apply(Point2::new(1.0, 3.0)) - Point2::new(6.0, 2.0)).norm() < 1e-12);
+        let axis2 = transform(16);
+        assert!((axis2.apply(Point2::new(2.0, 2.0)) - Point2::new(5.0, 1.0)).norm() < 1e-12);
+        assert!((axis2.apply(Point2::new(1.0, 3.0)) - Point2::new(6.0, 2.0)).norm() < 1e-12);
+        let keep = transform(17);
+        assert!((keep.apply(Point2::new(1.0, 3.0)) - Point2::new(4.0, 2.0)).norm() < 1e-12);
+        let written = crate::mapping_write::write_mapping_step(
+            mappings,
+            &crate::write::StepWriteOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            written.contains("AXIS2_PLACEMENT_2D(")
+                && written.contains("CARTESIAN_TRANSFORMATION_OPERATOR_2D('',#"),
+            "{written}"
+        );
         let back = parse_text(&written);
         assert_eq!(back.mappings(), file.mappings());
     }
