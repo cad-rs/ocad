@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::Body;
+use ocad_math::Rigid3;
 use ocad_tess::{
     BodyMesh, CancelToken, EdgeClass, TessError, TessellationParams, tessellate_body_cancellable,
 };
@@ -18,8 +19,8 @@ use ocad_topo::FaceId;
 
 use crate::body::HlrLinesError;
 use crate::hidden::{
-    HlrCurve, HlrError, HlrLineKind, HlrParams, HlrSource, HlrStroke, HlrView, HlrVisibility,
-    VisibilityOracle, hidden_lines_with_oracle, validate_params,
+    HlrCurve, HlrError, HlrLineKind, HlrParams, HlrPlacedBody, HlrSource, HlrStroke, HlrView,
+    HlrVisibility, VisibilityOracle, hidden_lines_with_oracle, validate_params, validate_placement,
 };
 
 /// Extracts visible and hidden drawing curves of `body` from its
@@ -43,21 +44,86 @@ pub fn hlr_mesh_lines(
     params: &HlrParams,
     cancel: &CancelToken,
 ) -> Result<Vec<HlrCurve>, HlrLinesError> {
-    validate_params(params).map_err(HlrLinesError::Hlr)?;
-    let mesh = tessellate_body_cancellable(body, tessellation, cancel)?;
-    let strokes = mesh_strokes(&mesh, view, tessellation, params, cancel)?;
-    let oracle = MeshOracle::new(&mesh, view, tessellation, params, cancel)?;
-    Ok(hidden_lines_with_oracle(
-        &[body],
-        &oracle,
+    hlr_mesh_scene_lines(
+        &[HlrPlacedBody {
+            body,
+            placement: Rigid3::identity(),
+        }],
         view,
-        &strokes,
+        tessellation,
         params,
+        cancel,
+    )
+}
+
+/// Extracts visible and hidden drawing curves of a placed scene from its
+/// tessellation.
+///
+/// Each body is tessellated and placed into world coordinates, then edge
+/// polylines, mesh silhouettes and mesh triangles from all placed bodies
+/// enter the shared hidden-line classifier. Output curve points are in world
+/// coordinates and `body` indexes the input slice.
+///
+/// # Errors
+/// [`HlrLinesError`] for invalid parameters, placements, cancelled runs, or
+/// missing geometry.
+pub fn hlr_mesh_scene_lines(
+    bodies: &[HlrPlacedBody<'_>],
+    view: &HlrView,
+    tessellation: &TessellationParams,
+    params: &HlrParams,
+    cancel: &CancelToken,
+) -> Result<Vec<HlrCurve>, HlrLinesError> {
+    validate_params(params).map_err(HlrLinesError::Hlr)?;
+    for placed in bodies {
+        validate_placement(&placed.placement, params).map_err(HlrLinesError::Hlr)?;
+    }
+    let mut meshes = Vec::with_capacity(bodies.len());
+    let mut strokes = Vec::new();
+    for (index, placed) in bodies.iter().enumerate() {
+        let mesh = tessellate_body_cancellable(placed.body, tessellation, cancel)?;
+        let placed_mesh = place_mesh(&mesh, &placed.placement);
+        strokes.extend(mesh_strokes(
+            &placed_mesh,
+            index,
+            view,
+            tessellation,
+            params,
+            cancel,
+        )?);
+        meshes.push(placed_mesh);
+    }
+    let oracle = MeshOracle::new(&meshes, view, tessellation, params, cancel)?;
+    let body_refs: Vec<&Body> = bodies.iter().map(|placed| placed.body).collect();
+    Ok(hidden_lines_with_oracle(
+        &body_refs, &oracle, view, &strokes, params,
     )?)
+}
+
+fn place_mesh(mesh: &BodyMesh, placement: &Rigid3) -> BodyMesh {
+    let mut out = mesh.clone();
+    for vertex in &mut out.vertices {
+        let point = placement.apply_point(Point3::new(vertex[0], vertex[1], vertex[2]));
+        *vertex = [point.x, point.y, point.z];
+    }
+    for normals in &mut out.normals {
+        for normal in normals {
+            let vector = placement.apply_vector(Vector3::new(normal[0], normal[1], normal[2]));
+            *normal = [vector.x, vector.y, vector.z];
+        }
+    }
+    for line in &mut out.edges {
+        for point in &mut line.points {
+            let placed = placement.apply_point(Point3::new(point[0], point[1], point[2]));
+            *point = [placed.x, placed.y, placed.z];
+        }
+    }
+    out
 }
 
 fn mesh_strokes(
     mesh: &BodyMesh,
+    body: usize,
     view: &HlrView,
     tessellation: &TessellationParams,
     params: &HlrParams,
@@ -83,7 +149,7 @@ fn mesh_strokes(
             .collect();
         let closed = (points[0] - points[points.len() - 1]).norm() <= params.tolerance;
         strokes.push(HlrStroke {
-            body: 0,
+            body,
             source: HlrSource::Edge(line.edge),
             kind,
             points,
@@ -105,7 +171,7 @@ fn mesh_strokes(
             }
             let closed = (chain[0] - chain[chain.len() - 1]).norm() <= merge;
             strokes.push(HlrStroke {
-                body: 0,
+                body,
                 source: HlrSource::Face(face_range.face),
                 kind: HlrLineKind::Outline,
                 points: chain,
@@ -292,6 +358,7 @@ fn chain_segments(segments: Vec<[Point3<f64>; 2]>, tolerance: f64) -> Vec<Vec<Po
 struct MeshTriangle {
     points: [Point3<f64>; 3],
     face: FaceId,
+    body: usize,
 }
 
 struct Grid {
@@ -410,38 +477,42 @@ struct MeshOracle {
 
 impl MeshOracle {
     fn new(
-        mesh: &BodyMesh,
+        meshes: &[BodyMesh],
         view: &HlrView,
         tessellation: &TessellationParams,
         params: &HlrParams,
         cancel: &CancelToken,
     ) -> Result<Self, HlrLinesError> {
-        let mut face_of = vec![FaceId(0); mesh.triangles.len()];
-        for range in &mesh.faces {
-            let end = range.start.saturating_add(range.count).min(face_of.len());
-            if let Some(slice) = face_of.get_mut(range.start..end) {
-                slice.fill(range.face);
+        let total: usize = meshes.iter().map(|mesh| mesh.triangles.len()).sum();
+        let mut triangles = Vec::with_capacity(total);
+        for (body, mesh) in meshes.iter().enumerate() {
+            let mut face_of = vec![FaceId(0); mesh.triangles.len()];
+            for range in &mesh.faces {
+                let end = range.start.saturating_add(range.count).min(face_of.len());
+                if let Some(slice) = face_of.get_mut(range.start..end) {
+                    slice.fill(range.face);
+                }
             }
-        }
-        let mut triangles = Vec::with_capacity(mesh.triangles.len());
-        for (index, tri) in mesh.triangles.iter().enumerate() {
-            if cancel.is_canceled() {
-                return Err(HlrLinesError::Tess(TessError::Canceled));
-            }
-            let mut points = [Point3::origin(); 3];
-            let mut ok = true;
-            for (k, &vertex) in tri.iter().enumerate() {
-                let Some(position) = mesh.vertices.get(vertex as usize) else {
-                    ok = false;
-                    break;
-                };
-                points[k] = Point3::new(position[0], position[1], position[2]);
-            }
-            if ok {
-                triangles.push(MeshTriangle {
-                    points,
-                    face: face_of[index],
-                });
+            for (index, tri) in mesh.triangles.iter().enumerate() {
+                if cancel.is_canceled() {
+                    return Err(HlrLinesError::Tess(TessError::Canceled));
+                }
+                let mut points = [Point3::origin(); 3];
+                let mut ok = true;
+                for (k, &vertex) in tri.iter().enumerate() {
+                    let Some(position) = mesh.vertices.get(vertex as usize) else {
+                        ok = false;
+                        break;
+                    };
+                    points[k] = Point3::new(position[0], position[1], position[2]);
+                }
+                if ok {
+                    triangles.push(MeshTriangle {
+                        points,
+                        face: face_of[index],
+                        body,
+                    });
+                }
             }
         }
         let grid = Grid::build(view, &triangles).unwrap_or_else(Grid::empty);
@@ -465,9 +536,6 @@ impl VisibilityOracle for MeshOracle {
         view: &HlrView,
         _params: &HlrParams,
     ) -> Result<HlrVisibility, HlrError> {
-        if body != 0 {
-            return Ok(HlrVisibility::Visible);
-        }
         let Some(direction) = view.toward_eye(p) else {
             return Ok(HlrVisibility::Uncertain);
         };
@@ -478,7 +546,7 @@ impl VisibilityOracle for MeshOracle {
             let Some(tri) = self.triangles.get(index as usize) else {
                 continue;
             };
-            let own = own_faces.contains(&tri.face);
+            let own = tri.body == body && own_faces.contains(&tri.face);
             let skin = if own { self.skin_own } else { self.skin_tri };
             if ray_triangle(p, direction, &tri.points, skin) {
                 return Ok(HlrVisibility::Hidden);
@@ -608,5 +676,79 @@ mod tests {
             .count();
         assert_eq!(hidden, 3);
         assert_eq!(visible, 9);
+    }
+
+    #[test]
+    fn mesh_scene_hides_the_rear_body() {
+        let front = prim::box_solid([-1.0, -1.0, 2.0], 4.0, 4.0, 1.0).unwrap();
+        let rear = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        let tess = TessellationParams::new(0.05, 0.5);
+        let curves = hlr_mesh_scene_lines(
+            &[
+                HlrPlacedBody {
+                    body: &front,
+                    placement: Rigid3::identity(),
+                },
+                HlrPlacedBody {
+                    body: &rear,
+                    placement: Rigid3::identity(),
+                },
+            ],
+            &view,
+            &tess,
+            &HlrParams::new(1.0e-4),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let rear_curves: Vec<_> = curves.iter().filter(|c| c.body == 1).collect();
+        assert!(!rear_curves.is_empty(), "mesh rear body curves missing");
+        assert!(
+            rear_curves
+                .iter()
+                .all(|c| c.visibility == HlrVisibility::Hidden),
+            "mesh rear body must be hidden by the front body"
+        );
+        assert!(curves.iter().any(|c| c.body == 0));
+    }
+
+    #[test]
+    fn mesh_scene_places_a_rotated_box() {
+        let body = prim::box_solid([-0.5, -0.5, -0.5], 1.0, 1.0, 1.0).unwrap();
+        let angle = std::f64::consts::FRAC_PI_2;
+        let (s, c) = (angle.sin(), angle.cos());
+        let rotation = nalgebra::Matrix3::new(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0);
+        let placement = Rigid3::new(rotation, Vector3::new(10.0, 0.0, 0.0));
+        let view = HlrView::parallel(Vector3::new(-1.0, -1.0, -1.0), Vector3::z()).unwrap();
+        let curves = hlr_mesh_scene_lines(
+            &[HlrPlacedBody {
+                body: &body,
+                placement,
+            }],
+            &view,
+            &TessellationParams::new(0.02, 0.5),
+            &HlrParams::new(1.0e-4),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert!(curves.iter().all(|c| c.points.iter().all(|p| {
+            (9.5..=10.5).contains(&p[0])
+                && (-0.5 - 1.0e-6..=0.5 + 1.0e-6).contains(&p[1])
+                && (-0.5 - 1.0e-6..=0.5 + 1.0e-6).contains(&p[2])
+        })));
+        assert_eq!(
+            curves
+                .iter()
+                .filter(|c| c.visibility == HlrVisibility::Visible)
+                .count(),
+            9
+        );
+        assert_eq!(
+            curves
+                .iter()
+                .filter(|c| c.visibility == HlrVisibility::Hidden)
+                .count(),
+            3
+        );
     }
 }

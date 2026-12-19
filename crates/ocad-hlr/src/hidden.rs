@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::Body;
-use ocad_math::Tolerances;
+use ocad_math::{Rigid3, Tolerances};
 use ocad_topo::{EdgeId, FaceId};
 
 use ocad_topoalgo::classify::{ClassifyError, ray_face_hits};
@@ -276,14 +276,48 @@ pub struct HlrCurve {
     pub screen: Vec<[f64; 2]>,
 }
 
-/// Classifies the projected strokes of a scene into visible, hidden and
-/// uncertain stretches.
+/// One placed body in a hidden-line scene: `world = rotation * local + translation`.
+#[derive(Debug, Clone, Copy)]
+pub struct HlrPlacedBody<'a> {
+    /// The body in its own model coordinates.
+    pub body: &'a Body,
+    /// Rigid placement from the body's coordinates into the scene.
+    pub placement: Rigid3,
+}
+
+/// Classifies the projected strokes of a placed scene into visible, hidden
+/// and uncertain stretches.
 ///
-/// Strokes are split where their 2D projections cross or touch, and then
-/// each piece is classified by a ray toward the eye against every face of
-/// every scene body. Pieces whose visibility changes inside them are refined
-/// by deterministic sampling and subdivision. Output order follows the input
-/// stroke order and then parameter order within each stroke.
+/// Stroke and curve points are in world coordinates; each body's faces are
+/// tested in its local coordinates through the inverse placement. Strokes are
+/// split where their 2D projections cross or touch, and then each piece is
+/// classified by a ray toward the eye against every face of every scene body.
+/// Pieces whose visibility changes inside them are refined by deterministic
+/// sampling and subdivision. Output order follows the input stroke order and
+/// then parameter order within each stroke.
+///
+/// # Errors
+/// [`HlrError`] for invalid view/parameters/placements, out-of-range body
+/// indices or a missing bound entity.
+pub fn hidden_lines_scene(
+    bodies: &[HlrPlacedBody<'_>],
+    view: &HlrView,
+    strokes: &[HlrStroke],
+    params: &HlrParams,
+) -> Result<Vec<HlrCurve>, HlrError> {
+    validate_params(params)?;
+    for placed in bodies {
+        validate_placement(&placed.placement, params)?;
+    }
+    let body_refs: Vec<&Body> = bodies.iter().map(|placed| placed.body).collect();
+    let oracle = ExactOracle { bodies };
+    hidden_lines_with_oracle(&body_refs, &oracle, view, strokes, params)
+}
+
+/// Classifies the projected strokes of an unplaced body scene into visible,
+/// hidden and uncertain stretches.
+///
+/// This is [`hidden_lines_scene`] with an identity placement for every body.
 ///
 /// # Errors
 /// [`HlrError`] for invalid view/parameters, out-of-range body indices or a
@@ -294,17 +328,56 @@ pub fn hidden_lines(
     strokes: &[HlrStroke],
     params: &HlrParams,
 ) -> Result<Vec<HlrCurve>, HlrError> {
-    let oracle = ExactOracle { bodies };
-    hidden_lines_with_oracle(bodies, &oracle, view, strokes, params)
+    let placed: Vec<HlrPlacedBody<'_>> = bodies
+        .iter()
+        .map(|&body| HlrPlacedBody {
+            body,
+            placement: Rigid3::identity(),
+        })
+        .collect();
+    hidden_lines_scene(&placed, view, strokes, params)
 }
 
-/// The visibility source behind [`hidden_lines`]: exact rays against the
-/// scene's trimmed B-rep faces.
-struct ExactOracle<'a> {
-    bodies: &'a [&'a Body],
+const PLACEMENT_EPS: f64 = 1.0e-9;
+
+pub(crate) fn validate_placement(placement: &Rigid3, params: &HlrParams) -> Result<(), HlrError> {
+    let rotation = &placement.rotation;
+    let translation = &placement.translation;
+    if !rotation.iter().all(|v| v.is_finite()) || !translation.iter().all(|v| v.is_finite()) {
+        return Err(HlrError::InvalidParameter("body placement"));
+    }
+    let eps = PLACEMENT_EPS.max(params.tolerances.angular);
+    let product = rotation.transpose() * rotation;
+    for i in 0..3 {
+        for j in 0..3 {
+            let target = if i == j { 1.0 } else { 0.0 };
+            if (product[(i, j)] - target).abs() > eps {
+                return Err(HlrError::InvalidParameter("body placement"));
+            }
+        }
+    }
+    if (rotation.determinant() - 1.0).abs() > PLACEMENT_EPS {
+        return Err(HlrError::InvalidParameter("body placement"));
+    }
+    Ok(())
 }
 
-impl VisibilityOracle for ExactOracle<'_> {
+pub(crate) fn placement_local_point(placement: &Rigid3, p: Point3<f64>) -> Point3<f64> {
+    let r = placement.rotation.transpose();
+    Point3::from(r * (p.coords - placement.translation))
+}
+
+pub(crate) fn placement_local_dir(placement: &Rigid3, v: Vector3<f64>) -> Vector3<f64> {
+    placement.rotation.transpose() * v
+}
+
+/// The visibility source behind [`hidden_lines_scene`]: exact rays against the
+/// placed scene's trimmed B-rep faces.
+struct ExactOracle<'a, 'b> {
+    bodies: &'a [HlrPlacedBody<'b>],
+}
+
+impl VisibilityOracle for ExactOracle<'_, '_> {
     fn visibility(
         &self,
         body: usize,
@@ -319,11 +392,18 @@ impl VisibilityOracle for ExactOracle<'_> {
         let skin = params.tolerance.max(params.tolerances.linear);
         let origin = p + direction * skin;
         let mut uncertain = false;
-        for (bi, source) in self.bodies.iter().enumerate() {
-            for fi in 0..source.topo().len_faces() {
+        for (bi, placed) in self.bodies.iter().enumerate() {
+            let local_origin = placement_local_point(&placed.placement, origin);
+            let local_direction = placement_local_dir(&placed.placement, direction);
+            for fi in 0..placed.body.topo().len_faces() {
                 let face = FaceId(fi as u32);
-                let hits = match ray_face_hits(source, face, origin, direction, &params.tolerances)
-                {
+                let hits = match ray_face_hits(
+                    placed.body,
+                    face,
+                    local_origin,
+                    local_direction,
+                    &params.tolerances,
+                ) {
                     Ok(hits) => hits,
                     Err(ClassifyError::Unsupported | ClassifyError::Undecidable) => {
                         uncertain = true;

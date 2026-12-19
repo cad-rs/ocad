@@ -9,6 +9,7 @@
 
 use nalgebra::Point3;
 use ocad_brep::Body;
+use ocad_math::Rigid3;
 use ocad_tess::{
     CancelToken, EdgeClass, EdgeSampler, SilhouetteParams, SilhouetteView, TessError,
     TessellationParams, edge_classes, silhouette_lines,
@@ -16,7 +17,8 @@ use ocad_tess::{
 use ocad_topo::EdgeId;
 
 use crate::hidden::{
-    HlrCurve, HlrError, HlrLineKind, HlrParams, HlrSource, HlrStroke, HlrView, hidden_lines,
+    HlrCurve, HlrError, HlrLineKind, HlrParams, HlrPlacedBody, HlrSource, HlrStroke, HlrView,
+    hidden_lines_scene, placement_local_dir, placement_local_point, validate_placement,
 };
 
 /// Hidden-line extraction failures.
@@ -47,25 +49,66 @@ pub fn hlr_lines(
     params: &HlrParams,
     cancel: &CancelToken,
 ) -> Result<Vec<HlrCurve>, HlrLinesError> {
-    let strokes = build_strokes(body, view, params, cancel)?;
-    Ok(hidden_lines(&[body], view, &strokes, params)?)
+    hlr_scene_lines(
+        &[HlrPlacedBody {
+            body,
+            placement: Rigid3::identity(),
+        }],
+        view,
+        params,
+        cancel,
+    )
 }
 
-fn silhouette_view(view: &HlrView) -> Option<SilhouetteView> {
+/// Extracts visible, hidden and uncertain drawing curves of a placed scene.
+///
+/// Each body is sampled and silhouetted in its local frame and placed into
+/// world coordinates by its rigid placement; the hidden-line classifier then
+/// tests rays against every placed body. Output curve points are in world
+/// coordinates and `body` indexes the input slice.
+///
+/// # Errors
+/// [`HlrLinesError`] for invalid parameters, placements, cancelled runs, or
+/// missing geometry.
+pub fn hlr_scene_lines(
+    bodies: &[HlrPlacedBody<'_>],
+    view: &HlrView,
+    params: &HlrParams,
+    cancel: &CancelToken,
+) -> Result<Vec<HlrCurve>, HlrLinesError> {
+    for placed in bodies {
+        validate_placement(&placed.placement, params).map_err(HlrLinesError::Hlr)?;
+    }
+    let mut strokes = Vec::new();
+    for (index, placed) in bodies.iter().enumerate() {
+        strokes.extend(build_strokes(
+            placed.body,
+            &placed.placement,
+            index,
+            view,
+            params,
+            cancel,
+        )?);
+    }
+    Ok(hidden_lines_scene(bodies, view, &strokes, params)?)
+}
+
+fn silhouette_view(view: &HlrView, placement: &Rigid3) -> Option<SilhouetteView> {
     if let Some(direction) = view.parallel_direction() {
-        Some(SilhouetteView::Parallel([
-            direction.x,
-            direction.y,
-            direction.z,
-        ]))
+        let local = placement_local_dir(placement, direction);
+        Some(SilhouetteView::Parallel([local.x, local.y, local.z]))
     } else {
-        view.eye()
-            .map(|eye| SilhouetteView::Perspective([eye.x, eye.y, eye.z]))
+        view.eye().map(|eye| {
+            let local = placement_local_point(placement, eye);
+            SilhouetteView::Perspective([local.x, local.y, local.z])
+        })
     }
 }
 
 fn build_strokes(
     body: &Body,
+    placement: &Rigid3,
+    body_index: usize,
     view: &HlrView,
     params: &HlrParams,
     cancel: &CancelToken,
@@ -98,25 +141,26 @@ fn build_strokes(
             .map_err(HlrLinesError::Tess)?;
         let mut points = Vec::with_capacity(samples.len());
         for &t in &samples {
-            points.push(geometry.curve.point(t).map_err(|_| TessError::Evaluation)?);
+            let point = geometry.curve.point(t).map_err(|_| TessError::Evaluation)?;
+            points.push(placement.apply_point(point));
         }
         if points.len() < 2 {
             continue;
         }
         let closed = (points[0] - points[points.len() - 1]).norm() <= params.tolerance;
         strokes.push(HlrStroke {
-            body: 0,
+            body: body_index,
             source: HlrSource::Edge(edge_id),
             kind,
             points,
             closed,
         });
     }
-    let Some(view) = silhouette_view(view) else {
+    let Some(silhouette_view) = silhouette_view(view, placement) else {
         return Err(HlrLinesError::Hlr(HlrError::InvalidParameter("view")));
     };
     let silhouette_params = SilhouetteParams::new(params.tolerance, 128);
-    let curves = silhouette_lines(body, &view, &silhouette_params, cancel)?;
+    let curves = silhouette_lines(body, &silhouette_view, &silhouette_params, cancel)?;
     for curve in curves {
         if cancel.is_canceled() {
             return Err(HlrLinesError::Tess(TessError::Canceled));
@@ -131,10 +175,10 @@ fn build_strokes(
         let points = curve
             .points
             .iter()
-            .map(|p| Point3::new(p[0], p[1], p[2]))
+            .map(|p| placement.apply_point(Point3::new(p[0], p[1], p[2])))
             .collect();
         strokes.push(HlrStroke {
-            body: 0,
+            body: body_index,
             source: HlrSource::Face(curve.face),
             kind: HlrLineKind::Outline,
             points,
@@ -271,5 +315,106 @@ mod tests {
                 .any(|c| c.kind == HlrLineKind::Outline && !c.points.is_empty()),
             "sphere outline missing"
         );
+    }
+
+    #[test]
+    fn placed_scene_rotates_and_translates_strokes() {
+        let body = prim::box_solid([-0.5, -0.5, -0.5], 1.0, 1.0, 1.0).unwrap();
+        let angle = std::f64::consts::FRAC_PI_2;
+        let (s, c) = (angle.sin(), angle.cos());
+        let rotation = nalgebra::Matrix3::new(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0);
+        let placement = Rigid3::new(rotation, nalgebra::Vector3::new(10.0, 0.0, 0.0));
+        let view = HlrView::parallel(
+            nalgebra::Vector3::new(-1.0, -1.0, -1.0),
+            nalgebra::Vector3::z(),
+        )
+        .unwrap();
+        let curves = hlr_scene_lines(
+            &[HlrPlacedBody {
+                body: &body,
+                placement,
+            }],
+            &view,
+            &HlrParams::new(1.0e-4),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let visible = curves
+            .iter()
+            .filter(|c| c.visibility == HlrVisibility::Visible)
+            .count();
+        let hidden = curves
+            .iter()
+            .filter(|c| c.visibility == HlrVisibility::Hidden)
+            .count();
+        assert_eq!(visible, 9);
+        assert_eq!(hidden, 3);
+        for curve in &curves {
+            for p in &curve.points {
+                assert!((9.5..=10.5).contains(&p[0]), "x out of placed box: {p:?}");
+                assert!((-0.5 - 1.0e-9..=0.5 + 1.0e-9).contains(&p[1]));
+                assert!((-0.5 - 1.0e-9..=0.5 + 1.0e-9).contains(&p[2]));
+            }
+        }
+    }
+
+    #[test]
+    fn placed_scene_hides_the_rear_body() {
+        let front = prim::box_solid([-1.0, -1.0, 2.0], 4.0, 4.0, 1.0).unwrap();
+        let rear = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let view = HlrView::parallel(
+            nalgebra::Vector3::new(0.0, 0.0, -1.0),
+            nalgebra::Vector3::y(),
+        )
+        .unwrap();
+        let curves = hlr_scene_lines(
+            &[
+                HlrPlacedBody {
+                    body: &front,
+                    placement: Rigid3::identity(),
+                },
+                HlrPlacedBody {
+                    body: &rear,
+                    placement: Rigid3::identity(),
+                },
+            ],
+            &view,
+            &HlrParams::new(1.0e-4),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let rear_curves: Vec<_> = curves.iter().filter(|c| c.body == 1).collect();
+        assert!(!rear_curves.is_empty(), "rear body curves missing");
+        assert!(
+            rear_curves
+                .iter()
+                .all(|c| c.visibility == HlrVisibility::Hidden),
+            "rear body must be hidden by the front body"
+        );
+        assert!(curves.iter().any(|c| c.body == 0));
+    }
+
+    #[test]
+    fn invalid_placement_is_rejected() {
+        let body = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let placed = HlrPlacedBody {
+            body: &body,
+            placement: Rigid3::new(
+                nalgebra::Matrix3::identity() * 2.0,
+                nalgebra::Vector3::zeros(),
+            ),
+        };
+        let view = HlrView::parallel(
+            nalgebra::Vector3::new(0.0, 0.0, -1.0),
+            nalgebra::Vector3::y(),
+        )
+        .unwrap();
+        let result = hlr_scene_lines(
+            &[placed],
+            &view,
+            &HlrParams::new(1.0e-4),
+            &CancelToken::new(),
+        );
+        assert!(matches!(result, Err(HlrLinesError::Hlr(_))));
     }
 }
