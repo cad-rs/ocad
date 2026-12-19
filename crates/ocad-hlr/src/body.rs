@@ -650,6 +650,180 @@ fn circle_candidate(
     })
 }
 
+fn cylinder_line_candidates(
+    origin: Point3<f64>,
+    axis: Vector3<f64>,
+    x: Vector3<f64>,
+    y: Vector3<f64>,
+    radius: f64,
+    view: &SilhouetteView,
+) -> Vec<SurfaceCandidate> {
+    let axis = axis.normalize();
+    let mut out = Vec::new();
+    let (a, b, c) = match view {
+        SilhouetteView::Parallel(v) => {
+            let d = Vector3::new(v[0], v[1], v[2]).normalize();
+            (x.dot(&d), y.dot(&d), 0.0)
+        }
+        SilhouetteView::Perspective(eye) => {
+            let eye = Point3::new(eye[0], eye[1], eye[2]);
+            let w = origin - eye;
+            (x.dot(&w), y.dot(&w), -radius)
+        }
+    };
+    for u in sine_equation_roots(a, b, c) {
+        let radial = x * ocad_math::deterministic::cos(u) + y * ocad_math::deterministic::sin(u);
+        out.push(SurfaceCandidate::Line {
+            origin: origin + radial * radius,
+            direction: axis,
+        });
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cone_line_candidates(
+    apex: Point3<f64>,
+    axis: Vector3<f64>,
+    x: Vector3<f64>,
+    y: Vector3<f64>,
+    semi_angle: f64,
+    view: &SilhouetteView,
+) -> Vec<SurfaceCandidate> {
+    let axis = axis.normalize();
+    let tangent = ocad_math::deterministic::tan(semi_angle);
+    let (a, b, c) = match view {
+        SilhouetteView::Parallel(v) => {
+            let d = Vector3::new(v[0], v[1], v[2]).normalize();
+            (x.dot(&d), y.dot(&d), tangent * axis.dot(&d))
+        }
+        SilhouetteView::Perspective(eye) => {
+            let eye = Point3::new(eye[0], eye[1], eye[2]);
+            let w = apex - eye;
+            (x.dot(&w), y.dot(&w), tangent * axis.dot(&w))
+        }
+    };
+    let mut out = Vec::new();
+    for u in sine_equation_roots(a, b, c) {
+        let radial = x * ocad_math::deterministic::cos(u) + y * ocad_math::deterministic::sin(u);
+        let direction = axis + radial * tangent;
+        if direction.norm() > 1.0e-12 {
+            out.push(SurfaceCandidate::Line {
+                origin: apex,
+                direction: direction.normalize(),
+            });
+        }
+    }
+    out
+}
+
+#[allow(clippy::type_complexity)]
+fn extrusion_profile_conic(
+    ext: &ocad_brep::ExtrusionSurface,
+) -> Option<(Point3<f64>, Vector3<f64>, Vector3<f64>, f64, f64)> {
+    match &ext.basis {
+        Curve3::Circle(circle) => Some((
+            circle.center(),
+            circle.x_dir(),
+            circle.y_dir(),
+            circle.radius(),
+            circle.radius(),
+        )),
+        Curve3::Ellipse(ellipse) => Some((
+            ellipse.center(),
+            ellipse.x_dir(),
+            ellipse.y_dir(),
+            ellipse.major_radius(),
+            ellipse.minor_radius(),
+        )),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conic_profile_point_deriv(
+    center: Point3<f64>,
+    x_axis: Vector3<f64>,
+    y_axis: Vector3<f64>,
+    x_radius: f64,
+    y_radius: f64,
+    u: f64,
+) -> (Point3<f64>, Vector3<f64>) {
+    let (sin, cos) = (
+        ocad_math::deterministic::sin(u),
+        ocad_math::deterministic::cos(u),
+    );
+    let point = center + (x_axis * (x_radius * cos) + y_axis * (y_radius * sin));
+    let tangent = x_axis * (-x_radius * sin) + y_axis * (y_radius * cos);
+    (point, tangent)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extrusion_perspective_roots(
+    center: Point3<f64>,
+    x_axis: Vector3<f64>,
+    y_axis: Vector3<f64>,
+    x_radius: f64,
+    y_radius: f64,
+    dir: Vector3<f64>,
+    eye: Point3<f64>,
+) -> Vec<f64> {
+    const SAMPLES: usize = 720;
+    let tau = std::f64::consts::TAU;
+    let f = |u: f64| -> f64 {
+        let (point, tangent) =
+            conic_profile_point_deriv(center, x_axis, y_axis, x_radius, y_radius, u);
+        tangent.cross(&dir).dot(&(point - eye))
+    };
+    let mut values = Vec::with_capacity(SAMPLES);
+    let mut max_value = 0.0f64;
+    let mut max_scale = 0.0f64;
+    for i in 0..SAMPLES {
+        let u = tau * i as f64 / SAMPLES as f64;
+        let value = f(u);
+        max_value = max_value.max(value.abs());
+        let (point, tangent) =
+            conic_profile_point_deriv(center, x_axis, y_axis, x_radius, y_radius, u);
+        max_scale = max_scale.max(tangent.norm() * (point - eye).norm());
+        values.push(value);
+    }
+    if max_value <= 1.0e-12 * max_scale.max(1e-300) {
+        return Vec::new();
+    }
+    let mut roots: Vec<f64> = Vec::new();
+    for i in 0..SAMPLES {
+        let j = (i + 1) % SAMPLES;
+        let a = values[i];
+        let b = values[j];
+        if !(a.is_finite() && b.is_finite()) || (a >= 0.0) == (b >= 0.0) {
+            continue;
+        }
+        let mut lo = tau * i as f64 / SAMPLES as f64;
+        let mut hi = tau * (i + 1) as f64 / SAMPLES as f64;
+        let mut left = a;
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            let fm = f(mid);
+            if !fm.is_finite() {
+                break;
+            }
+            if (fm >= 0.0) == (left >= 0.0) {
+                lo = mid;
+                left = fm;
+            } else {
+                hi = mid;
+            }
+        }
+        let root = (0.5 * (lo + hi)).rem_euclid(tau);
+        if roots.iter().all(|q| {
+            (*q - root).abs() > 1.0e-9 * tau && ((*q - root).abs() - tau).abs() > 1.0e-9 * tau
+        }) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
 fn surface_silhouette_candidates(
     surface: &Surface,
     view: &SilhouetteView,
@@ -657,94 +831,57 @@ fn surface_silhouette_candidates(
     let mut out = Vec::new();
     match surface {
         Surface::Cylinder(cylinder) => {
-            let axis = cylinder.axis().normalize();
-            let x = cylinder.x_dir();
-            let y = cylinder.y_dir();
-            let radius = cylinder.radius();
-            let (a, b, c) = match view {
-                SilhouetteView::Parallel(v) => {
-                    let d = Vector3::new(v[0], v[1], v[2]).normalize();
-                    (x.dot(&d), y.dot(&d), 0.0)
-                }
-                SilhouetteView::Perspective(eye) => {
-                    let eye = Point3::new(eye[0], eye[1], eye[2]);
-                    let w = cylinder.origin() - eye;
-                    (x.dot(&w), y.dot(&w), -radius)
-                }
-            };
-            for u in sine_equation_roots(a, b, c) {
-                let radial =
-                    x * ocad_math::deterministic::cos(u) + y * ocad_math::deterministic::sin(u);
-                out.push(SurfaceCandidate::Line {
-                    origin: cylinder.origin() + radial * radius,
-                    direction: axis,
-                });
-            }
+            out.extend(cylinder_line_candidates(
+                cylinder.origin(),
+                cylinder.axis(),
+                cylinder.x_dir(),
+                cylinder.y_dir(),
+                cylinder.radius(),
+                view,
+            ));
         }
         Surface::Cone(cone) => {
-            let axis = cone.axis().normalize();
-            let x = cone.x_dir();
-            let y = cone.y_dir();
-            let tangent = ocad_math::deterministic::tan(cone.semi_angle());
-            let (a, b, c) = match view {
+            out.extend(cone_line_candidates(
+                cone.apex(),
+                cone.axis(),
+                cone.x_dir(),
+                cone.y_dir(),
+                cone.semi_angle(),
+                view,
+            ));
+        }
+        Surface::Extrusion(ext) => {
+            let Some((center, x_axis, y_axis, x_radius, y_radius)) = extrusion_profile_conic(ext)
+            else {
+                return out;
+            };
+            let roots = match view {
                 SilhouetteView::Parallel(v) => {
                     let d = Vector3::new(v[0], v[1], v[2]).normalize();
-                    (x.dot(&d), y.dot(&d), tangent * axis.dot(&d))
+                    let w = ext.dir.cross(&d);
+                    let a = x_radius * x_axis.dot(&w);
+                    let b = y_radius * y_axis.dot(&w);
+                    if a.hypot(b) <= 1.0e-12 {
+                        Vec::new()
+                    } else {
+                        let base = ocad_math::deterministic::atan2(b, a);
+                        vec![base, base + std::f64::consts::PI]
+                    }
                 }
                 SilhouetteView::Perspective(eye) => {
                     let eye = Point3::new(eye[0], eye[1], eye[2]);
-                    let w = cone.apex() - eye;
-                    (x.dot(&w), y.dot(&w), tangent * axis.dot(&w))
+                    extrusion_perspective_roots(
+                        center, x_axis, y_axis, x_radius, y_radius, ext.dir, eye,
+                    )
                 }
             };
-            for u in sine_equation_roots(a, b, c) {
-                let radial =
-                    x * ocad_math::deterministic::cos(u) + y * ocad_math::deterministic::sin(u);
-                let direction = axis + radial * tangent;
-                if direction.norm() > 1.0e-12 {
-                    out.push(SurfaceCandidate::Line {
-                        origin: cone.apex(),
-                        direction: direction.normalize(),
-                    });
-                }
-            }
-        }
-        Surface::Extrusion(ext) => {
-            let SilhouetteView::Parallel(v) = view else {
-                return out;
-            };
-            let d = Vector3::new(v[0], v[1], v[2]).normalize();
-            let w = ext.dir.cross(&d);
-            match &ext.basis {
-                Curve3::Circle(circle) => {
-                    let a = circle.radius() * circle.x_dir().dot(&w);
-                    let b = circle.radius() * circle.y_dir().dot(&w);
-                    if a.hypot(b) <= 1.0e-12 {
-                        return out;
-                    }
-                    let base = ocad_math::deterministic::atan2(b, a);
-                    for u in [base, base + std::f64::consts::PI] {
-                        out.push(SurfaceCandidate::Line {
-                            origin: circle.point(u),
-                            direction: ext.dir,
-                        });
-                    }
-                }
-                Curve3::Ellipse(ellipse) => {
-                    let a = ellipse.major_radius() * ellipse.x_dir().dot(&w);
-                    let b = ellipse.minor_radius() * ellipse.y_dir().dot(&w);
-                    if a.hypot(b) <= 1.0e-12 {
-                        return out;
-                    }
-                    let base = ocad_math::deterministic::atan2(b, a);
-                    for u in [base, base + std::f64::consts::PI] {
-                        out.push(SurfaceCandidate::Line {
-                            origin: ellipse.point(u),
-                            direction: ext.dir,
-                        });
-                    }
-                }
-                _ => {}
+            for u in roots {
+                let (point, _) =
+                    conic_profile_point_deriv(center, x_axis, y_axis, x_radius, y_radius, u);
+                out.push(SurfaceCandidate::Line {
+                    origin: point,
+                    direction: ext.dir,
+                });
             }
         }
         Surface::Sphere(sphere) => {
@@ -772,6 +909,51 @@ fn surface_silhouette_candidates(
             }
         }
         Surface::Revolution(rev) => match &rev.basis {
+            Curve3::Line(line) => {
+                let axis = rev.dir.normalize();
+                let derivative = line.derivative();
+                let len = derivative.norm();
+                if len <= 1.0e-12 {
+                    return out;
+                }
+                let d = derivative / len;
+                let w = line.origin() - rev.origin;
+                let x = perpendicular(axis);
+                let y = axis.cross(&x).normalize();
+                if d.cross(&axis).norm() <= 1.0e-9 {
+                    let radial = w - axis * w.dot(&axis);
+                    let radius = radial.norm();
+                    if radius > 1.0e-9 {
+                        out.extend(cylinder_line_candidates(
+                            rev.origin, axis, x, y, radius, view,
+                        ));
+                    }
+                } else {
+                    let w_perp = w - axis * w.dot(&axis);
+                    let d_perp = d - axis * d.dot(&axis);
+                    let denom = d_perp.norm_squared();
+                    if denom > 1.0e-18 {
+                        let s = -w_perp.dot(&d_perp) / denom;
+                        let apex = line.origin() + d * s;
+                        let off_axis = (apex - rev.origin) - axis * (apex - rev.origin).dot(&axis);
+                        if off_axis.norm() <= 1.0e-8 * (1.0 + w.norm()) {
+                            let mut cone_axis = axis;
+                            if d.dot(&cone_axis) < 0.0 {
+                                cone_axis = -cone_axis;
+                            }
+                            let cos_half = d.dot(&cone_axis).clamp(-1.0, 1.0);
+                            let half = ocad_math::deterministic::acos(cos_half);
+                            if half > 1.0e-9 && half < std::f64::consts::FRAC_PI_2 - 1.0e-9 {
+                                let cx = perpendicular(cone_axis);
+                                let cy = cone_axis.cross(&cx).normalize();
+                                out.extend(cone_line_candidates(
+                                    apex, cone_axis, cx, cy, half, view,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             Curve3::Circle(circle) => {
                 if !axis_in_plane(rev.origin, rev.dir, circle.center(), circle.normal()) {
                     return out;
@@ -1157,6 +1339,66 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(full_ellipses > 0, "a cap circle must stay a full ellipse");
+    }
+
+    #[test]
+    fn mesh_candidates_cover_extrusion_perspective_and_revolution_lines() {
+        let circle =
+            ocad_geom::Circle3::try_new(Point3::origin(), Vector3::x(), Vector3::y(), 1.0).unwrap();
+        let extrusion =
+            ocad_brep::ExtrusionSurface::try_new(Curve3::Circle(circle), Vector3::z()).unwrap();
+        let surface = Surface::Extrusion(extrusion);
+        let expected_x: f64 = 0.25;
+        let expected_y = (1.0 - expected_x * expected_x).sqrt();
+        let points = vec![
+            Point3::new(expected_x, expected_y, 0.0),
+            Point3::new(expected_x, expected_y, 1.0),
+            Point3::new(expected_x, expected_y, 2.0),
+        ];
+        let exact = exact_mesh_silhouette_curve(
+            &surface,
+            &SilhouetteView::Perspective([4.0, 0.0, 0.0]),
+            &points,
+            false,
+            &Rigid3::identity(),
+            1.0e-6,
+        )
+        .expect("perspective extrusion generator must match a line candidate");
+        let HlrExactCurve::Line { start, end } = exact else {
+            panic!("expected a line: {exact:?}");
+        };
+        assert!((start.x - expected_x).abs() < 1.0e-6);
+        assert!((start.y - expected_y).abs() < 1.0e-6);
+        assert!((end.z - 2.0).abs() < 1.0e-6);
+
+        let line = ocad_geom::Line3::try_new(Point3::new(2.0, 0.0, 0.0), Vector3::z()).unwrap();
+        let revolution = ocad_brep::RevolutionSurface::try_new(
+            Curve3::Line(line),
+            Point3::origin(),
+            Vector3::z(),
+        )
+        .unwrap();
+        let surface = Surface::Revolution(revolution);
+        let points = vec![
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 1.0),
+            Point3::new(2.0, 0.0, 2.0),
+        ];
+        let exact = exact_mesh_silhouette_curve(
+            &surface,
+            &SilhouetteView::Parallel([0.0, -1.0, 0.0]),
+            &points,
+            false,
+            &Rigid3::identity(),
+            1.0e-6,
+        )
+        .expect("revolution cylinder generator must match a line candidate");
+        let HlrExactCurve::Line { start, end } = exact else {
+            panic!("expected a line: {exact:?}");
+        };
+        assert!((start.x - 2.0).abs() < 1.0e-6);
+        assert!((start.y).abs() < 1.0e-6);
+        assert!((end.z - 2.0).abs() < 1.0e-6);
     }
 
     #[test]

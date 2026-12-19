@@ -1186,6 +1186,12 @@ impl PreparedStroke {
                 Some(cross2(w, r).abs() / length)
             }
             ExactParam::Conic(conic) => {
+                if matches!(self.projection, ExactProjection::Line)
+                    && let Some(line) = edge_on_projection_line(&conic, &self.view)
+                {
+                    let w = [p[0] - line.center[0], p[1] - line.center[1]];
+                    return Some(cross2(w, line.dir).abs());
+                }
                 let (center, x_axis, y_axis) = conic_homogeneous(&conic, &self.view)?;
                 let (norm, scale) = solve_conic_angle(center, x_axis, y_axis, p)?;
                 Some((norm - 1.0).abs() * scale)
@@ -1193,16 +1199,22 @@ impl PreparedStroke {
         }
     }
 
-    fn exact_parameter_at_screen(&self, p: [f64; 2]) -> Option<f64> {
-        let exact = self.exact?;
+    fn exact_parameters_at_screen(&self, p: [f64; 2]) -> Vec<f64> {
+        let Some(exact) = self.exact else {
+            return Vec::new();
+        };
         let total = self.total();
         if total <= 0.0 {
-            return None;
+            return Vec::new();
         }
         let q = match exact {
             ExactParam::Line { start, end } => {
-                let h0 = homogeneous_point(&self.view, start)?;
-                let h1 = homogeneous_point(&self.view, end)?;
+                let Some(h0) = homogeneous_point(&self.view, start) else {
+                    return Vec::new();
+                };
+                let Some(h1) = homogeneous_point(&self.view, end) else {
+                    return Vec::new();
+                };
                 let d = [h1[0] - h0[0], h1[1] - h0[1], h1[2] - h0[2]];
                 let denom_x = d[0] - p[0] * d[2];
                 let denom_y = d[1] - p[1] * d[2];
@@ -1212,43 +1224,117 @@ impl PreparedStroke {
                     (denom_y, p[1] * h0[2] - h0[1])
                 };
                 if denom.abs() <= 1.0e-18 {
-                    return None;
+                    return Vec::new();
                 }
                 num / denom
             }
             ExactParam::Conic(conic) => {
-                let (center, x_axis, y_axis) = conic_homogeneous(&conic, &self.view)?;
-                let (norm, scale) = solve_conic_angle(center, x_axis, y_axis, p)?;
-                let _ = scale;
-                if (norm - 1.0).abs() <= 1.0e-6 {
-                    let (cos, sin) = solve_conic_unit(center, x_axis, y_axis, p)?;
-                    let theta = ocad_math::deterministic::atan2(sin, cos);
-                    let sweep = conic.sweep_angle;
-                    if sweep.abs() <= 1.0e-12 {
-                        return None;
+                let mut thetas = Vec::new();
+                if matches!(self.projection, ExactProjection::Line)
+                    && let Some(line) = edge_on_projection_line(&conic, &self.view)
+                {
+                    let target = (p[0] - line.center[0]) * line.dir[0]
+                        + (p[1] - line.center[1]) * line.dir[1];
+                    let amplitude = line.a.hypot(line.b);
+                    if amplitude <= 1.0e-12 {
+                        return Vec::new();
                     }
-                    let base = (theta - conic.start_angle) / sweep;
-                    let period = std::f64::consts::TAU / sweep.abs();
-                    let mut best: Option<(f64, f64)> = None;
-                    for k in -2..=2 {
-                        let candidate = base + k as f64 * period * sweep.signum();
-                        if (-1.0e-6..=1.0 + 1.0e-6).contains(&candidate) {
-                            let distance = (candidate - 0.5).abs();
-                            if best.is_none_or(|(_, d)| distance < d) {
-                                best = Some((candidate, distance));
-                            }
-                        }
+                    let ratio = target / amplitude;
+                    if ratio.abs() > 1.0 + 1.0e-9 {
+                        return Vec::new();
                     }
-                    best.map(|(q, _)| q.clamp(0.0, 1.0))?
+                    let phi = ocad_math::deterministic::atan2(line.b, line.a);
+                    let alpha = ocad_math::deterministic::acos(ratio.clamp(-1.0, 1.0));
+                    thetas.push(phi + alpha);
+                    if alpha > 1.0e-12 && std::f64::consts::PI - alpha > 1.0e-12 {
+                        thetas.push(phi - alpha);
+                    }
                 } else {
-                    return None;
+                    let Some((center, x_axis, y_axis)) = conic_homogeneous(&conic, &self.view)
+                    else {
+                        return Vec::new();
+                    };
+                    let Some((norm, scale)) = solve_conic_angle(center, x_axis, y_axis, p) else {
+                        return Vec::new();
+                    };
+                    let _ = scale;
+                    if (norm - 1.0).abs() > 1.0e-6 {
+                        return Vec::new();
+                    }
+                    let Some((cos, sin)) = solve_conic_unit(center, x_axis, y_axis, p) else {
+                        return Vec::new();
+                    };
+                    thetas.push(ocad_math::deterministic::atan2(sin, cos));
                 }
+                return conic_parameter_values(&conic, &thetas, total);
             }
         };
-        (-1.0e-6..=1.0 + 1.0e-6)
-            .contains(&q)
-            .then_some(q.clamp(0.0, 1.0) * total)
+        if (-1.0e-6..=1.0 + 1.0e-6).contains(&q) {
+            vec![q.clamp(0.0, 1.0) * total]
+        } else {
+            Vec::new()
+        }
     }
+}
+
+struct EdgeOnLine {
+    center: [f64; 2],
+    dir: [f64; 2],
+    a: f64,
+    b: f64,
+}
+
+fn edge_on_projection_line(conic: &ExactConic, view: &HlrView) -> Option<EdgeOnLine> {
+    if !view.is_parallel() {
+        return None;
+    }
+    let center = view.project(conic.center)?;
+    let u = view.project_vector(conic.x_axis * conic.x_radius);
+    let v = view.project_vector(conic.y_axis * conic.y_radius);
+    let lu = u[0].hypot(u[1]);
+    let lv = v[0].hypot(v[1]);
+    let dir = if lu >= lv {
+        if lu <= 1.0e-15 {
+            return None;
+        }
+        [u[0] / lu, u[1] / lu]
+    } else {
+        if lv <= 1.0e-15 {
+            return None;
+        }
+        [v[0] / lv, v[1] / lv]
+    };
+    Some(EdgeOnLine {
+        center,
+        dir,
+        a: u[0] * dir[0] + u[1] * dir[1],
+        b: v[0] * dir[0] + v[1] * dir[1],
+    })
+}
+
+fn conic_parameter_values(conic: &ExactConic, thetas: &[f64], total: f64) -> Vec<f64> {
+    let sweep = conic.sweep_angle;
+    if sweep.abs() <= 1.0e-12 {
+        return Vec::new();
+    }
+    let period = std::f64::consts::TAU / sweep.abs();
+    let mut out = Vec::new();
+    for &theta in thetas {
+        let base = (theta - conic.start_angle) / sweep;
+        for k in -2..=2 {
+            let candidate = base + k as f64 * period * sweep.signum();
+            if (-1.0e-6..=1.0 + 1.0e-6).contains(&candidate) {
+                let s = candidate.clamp(0.0, 1.0) * total;
+                if out
+                    .iter()
+                    .all(|&existing: &f64| (existing - s).abs() > 1.0e-12 * total.max(1.0))
+                {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn homogeneous_point(view: &HlrView, p: Point3<f64>) -> Option<[f64; 3]> {
@@ -2087,11 +2173,12 @@ fn add_coincident_cuts(
         if strokes[a]
             .exact_screen_residual(point)
             .is_some_and(|residual| residual <= coverage)
-            && let Some(cut) = strokes[a].exact_parameter_at_screen(point)
-            && cut > eps_a
-            && cut < strokes[a].total() - eps_a
         {
-            cuts[a].push(cut);
+            for cut in strokes[a].exact_parameters_at_screen(point) {
+                if cut > eps_a && cut < strokes[a].total() - eps_a {
+                    cuts[a].push(cut);
+                }
+            }
         }
     }
     for s in endpoints_a {
@@ -2099,11 +2186,12 @@ fn add_coincident_cuts(
         if strokes[b]
             .exact_screen_residual(point)
             .is_some_and(|residual| residual <= coverage)
-            && let Some(cut) = strokes[b].exact_parameter_at_screen(point)
-            && cut > eps_b
-            && cut < strokes[b].total() - eps_b
         {
-            cuts[b].push(cut);
+            for cut in strokes[b].exact_parameters_at_screen(point) {
+                if cut > eps_b && cut < strokes[b].total() - eps_b {
+                    cuts[b].push(cut);
+                }
+            }
         }
     }
 }
@@ -3116,5 +3204,73 @@ mod tests {
         .unwrap();
         assert_eq!(stats.covered_removed, 0);
         assert_eq!(curves.len(), 3, "covered curves stay when coverage is off");
+    }
+
+    #[test]
+    fn edge_on_circle_meets_a_collinear_line_at_both_branches() {
+        let view = HlrView::parallel(Vector3::new(0.0, -1.0, 0.0), Vector3::z()).unwrap();
+        let params = HlrParams::new(1.0e-4);
+        let tau = std::f64::consts::TAU;
+        let circle_points: Vec<Point3<f64>> = (0..=32)
+            .map(|k| {
+                let angle = tau * k as f64 / 32.0;
+                Point3::new(angle.cos(), angle.sin(), 2.0)
+            })
+            .collect();
+        let circle = HlrStroke {
+            body: 0,
+            source: HlrSource::Edge(EdgeId(0)),
+            kind: HlrLineKind::Sharp,
+            points: circle_points,
+            closed: true,
+            exact: Some(HlrExactCurve::Circle {
+                center: Point3::new(0.0, 0.0, 2.0),
+                x_axis: Vector3::x(),
+                y_axis: Vector3::y(),
+                radius: 1.0,
+                start_angle: 0.0,
+                sweep_angle: tau,
+            }),
+        };
+        let line = HlrStroke {
+            body: 0,
+            source: HlrSource::Edge(EdgeId(1)),
+            kind: HlrLineKind::Sharp,
+            points: vec![Point3::new(-0.5, 0.0, 2.0), Point3::new(0.5, 0.0, 2.0)],
+            closed: false,
+            exact: Some(HlrExactCurve::Line {
+                start: Point3::new(-0.5, 0.0, 2.0),
+                end: Point3::new(0.5, 0.0, 2.0),
+            }),
+        };
+        let strokes = [circle, line];
+        let prepared: Vec<_> = strokes
+            .iter()
+            .map(|stroke| prepare_stroke(stroke, Vec::new(), &view, &params).unwrap())
+            .collect();
+        let mut stats = HlrStats::default();
+        let cuts = crossings(&prepared, &params, &mut stats);
+        assert_eq!(stats.crossings, 0);
+        assert_eq!(
+            cuts[0].len(),
+            6,
+            "both branches cut at each line end: {:?}",
+            cuts[0]
+        );
+        assert_eq!(cuts[1].len(), 2, "line ends lie outside the folded circle");
+        let total = prepared[0].total();
+        let mut x_values: Vec<f64> = cuts[0]
+            .iter()
+            .filter(|&&s| s > 1.0e-6 && s < total - 1.0e-6)
+            .map(|&s| prepared[0].at(s).1[0])
+            .collect();
+        x_values.sort_by(f64::total_cmp);
+        assert_eq!(x_values.len(), 4);
+        for value in x_values {
+            assert!(
+                (value.abs() - 0.5).abs() < 1.0e-6,
+                "cut x {value} must be at a line end"
+            );
+        }
     }
 }
