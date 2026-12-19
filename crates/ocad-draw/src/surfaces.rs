@@ -250,8 +250,15 @@ pub fn mkface(session: &mut Session, args: &[String]) -> Result<String, String> 
             let v2 = crate::session::real(session, &args[5])?;
             let (u_lo, u_hi) = if u1 <= u2 { (u1, u2) } else { (u2, u1) };
             let (v_lo, v_hi) = if v1 <= v2 { (v1, v2) } else { (v2, v1) };
+            if let Surface::Cylinder(cyl) = &surf.surface {
+                let body = build_cylinder_window(cyl, u_lo, u_hi, v_lo, v_hi)?;
+                session.set_shape(&args[0], body);
+                return Ok(String::new());
+            }
             let Surface::Plane(plane) = &surf.surface else {
-                return Err("mkface: the windowed form is carried for planes".to_string());
+                return Err(
+                    "mkface: the windowed form is carried for planes and cylinders".to_string(),
+                );
             };
             let corners = [
                 plane.point(u_lo, v_lo),
@@ -295,6 +302,174 @@ pub fn mkface(session: &mut Session, args: &[String]) -> Result<String, String> 
     };
     session.set_shape(&args[0], body);
     Ok(String::new())
+}
+
+/// Builds a rectangular parameter-window face on a cylinder (the
+/// reference `BRepBuilderAPI_MakeFace(surface, u1, u2, v1, v2)` face): the
+/// boundary edges follow the surface's own frame, and a full-turn u span
+/// closes into the two rim circles plus the seam ruling shared by the two
+/// seam uses of the loop.
+fn build_cylinder_window(
+    cyl: &ocad_geom::Cylinder,
+    u_lo: f64,
+    u_hi: f64,
+    v_lo: f64,
+    v_hi: f64,
+) -> Result<Body, String> {
+    let t = t();
+    let axis = cyl.axis();
+    let mut builder = BodyBuilder::new();
+    let full_turn = (u_hi - u_lo - std::f64::consts::TAU).abs() <= 1.0e-7;
+    if full_turn {
+        let bottom_center = cyl.origin() + axis * v_lo;
+        let top_center = cyl.origin() + axis * v_hi;
+        let bottom_circle =
+            ocad_geom::Circle3::try_new(bottom_center, cyl.x_dir(), cyl.y_dir(), cyl.radius())
+                .map_err(|e| format!("mkface: {e}"))?;
+        let top_circle =
+            ocad_geom::Circle3::try_new(top_center, cyl.x_dir(), cyl.y_dir(), cyl.radius())
+                .map_err(|e| format!("mkface: {e}"))?;
+        let p_bottom = bottom_circle.point(u_lo);
+        let p_top = top_circle.point(u_lo);
+        let v0 = builder.add_vertex(p_bottom);
+        let v1 = builder.add_vertex(p_top);
+        let bottom_edge = builder
+            .add_edge_unchecked(
+                Curve3::Circle(bottom_circle),
+                (u_lo, u_hi),
+                v0,
+                v0,
+                t.linear,
+            )
+            .map_err(|e| format!("mkface: {e}"))?;
+        let top_edge = builder
+            .add_edge_unchecked(Curve3::Circle(top_circle), (u_lo, u_hi), v1, v1, t.linear)
+            .map_err(|e| format!("mkface: {e}"))?;
+        let seam_line =
+            ocad_geom::Line3::try_new(p_bottom, axis).map_err(|e| format!("mkface: {e}"))?;
+        let seam_edge = builder
+            .add_edge_unchecked(
+                Curve3::Line(seam_line),
+                (0.0, v_hi - v_lo),
+                v0,
+                v1,
+                t.linear,
+            )
+            .map_err(|e| format!("mkface: {e}"))?;
+        let uses = vec![
+            ocad_topo::EdgeUse {
+                edge: bottom_edge,
+                sense: ocad_topo::Sense::Forward,
+            },
+            ocad_topo::EdgeUse {
+                edge: seam_edge,
+                sense: ocad_topo::Sense::Forward,
+            },
+            ocad_topo::EdgeUse {
+                edge: top_edge,
+                sense: ocad_topo::Sense::Reversed,
+            },
+            ocad_topo::EdgeUse {
+                edge: seam_edge,
+                sense: ocad_topo::Sense::Reversed,
+            },
+        ];
+        builder
+            .add_face(
+                surf_surface_cylinder(cyl),
+                true,
+                vec![ocad_topo::Loop { uses }],
+                &t,
+            )
+            .map_err(|e| format!("mkface: {e}"))?;
+        return Ok(builder.build());
+    }
+    let point = |u: f64, v: f64| {
+        cyl.origin()
+            + axis * v
+            + cyl.radius()
+                * (ocad_math::deterministic::cos(u) * cyl.x_dir()
+                    + ocad_math::deterministic::sin(u) * cyl.y_dir())
+    };
+    let a = point(u_lo, v_lo);
+    let b = point(u_hi, v_lo);
+    let c = point(u_hi, v_hi);
+    let d = point(u_lo, v_hi);
+    let va = builder.add_vertex(a);
+    let vb = builder.add_vertex(b);
+    let vc = builder.add_vertex(c);
+    let vd = builder.add_vertex(d);
+    let bottom = ocad_geom::Circle3::try_new(
+        cyl.origin() + axis * v_lo,
+        cyl.x_dir(),
+        cyl.y_dir(),
+        cyl.radius(),
+    )
+    .map_err(|e| format!("mkface: {e}"))?;
+    let top = ocad_geom::Circle3::try_new(
+        cyl.origin() + axis * v_hi,
+        cyl.x_dir(),
+        cyl.y_dir(),
+        cyl.radius(),
+    )
+    .map_err(|e| format!("mkface: {e}"))?;
+    let bottom_edge = builder
+        .add_edge_unchecked(Curve3::Circle(bottom), (u_lo, u_hi), va, vb, t.linear)
+        .map_err(|e| format!("mkface: {e}"))?;
+    let top_edge = builder
+        .add_edge_unchecked(Curve3::Circle(top), (u_lo, u_hi), vd, vc, t.linear)
+        .map_err(|e| format!("mkface: {e}"))?;
+    let right_line = ocad_geom::Line3::try_new(b, axis).map_err(|e| format!("mkface: {e}"))?;
+    let right_edge = builder
+        .add_edge_unchecked(
+            Curve3::Line(right_line),
+            (0.0, v_hi - v_lo),
+            vb,
+            vc,
+            t.linear,
+        )
+        .map_err(|e| format!("mkface: {e}"))?;
+    let left_line = ocad_geom::Line3::try_new(d, -axis).map_err(|e| format!("mkface: {e}"))?;
+    let left_edge = builder
+        .add_edge_unchecked(
+            Curve3::Line(left_line),
+            (0.0, v_hi - v_lo),
+            vd,
+            va,
+            t.linear,
+        )
+        .map_err(|e| format!("mkface: {e}"))?;
+    let uses = vec![
+        ocad_topo::EdgeUse {
+            edge: bottom_edge,
+            sense: ocad_topo::Sense::Forward,
+        },
+        ocad_topo::EdgeUse {
+            edge: right_edge,
+            sense: ocad_topo::Sense::Forward,
+        },
+        ocad_topo::EdgeUse {
+            edge: top_edge,
+            sense: ocad_topo::Sense::Reversed,
+        },
+        ocad_topo::EdgeUse {
+            edge: left_edge,
+            sense: ocad_topo::Sense::Forward,
+        },
+    ];
+    builder
+        .add_face(
+            surf_surface_cylinder(cyl),
+            true,
+            vec![ocad_topo::Loop { uses }],
+            &t,
+        )
+        .map_err(|e| format!("mkface: {e}"))?;
+    Ok(builder.build())
+}
+
+fn surf_surface_cylinder(cyl: &ocad_geom::Cylinder) -> Surface {
+    Surface::Cylinder(cyl.clone())
 }
 
 /// The one-natural-face body (the OCCT natural-face builder arm): a

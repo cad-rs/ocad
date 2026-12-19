@@ -8868,3 +8868,40 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
   boptuc_simple 373/373.
 - `builder_staged` 77/77 与 `cargo xtask ci` (rustfmt, clippy, layers,
   workspace tests, geometry grid 36/36) 通过.
+
+## 103. Boolean DRAW 命令补齐: halfspace / compare / breducetolerance / mkvolume (2026-12-19)
+
+### 103.1 参考与落地 (规则 6)
+
+- 缺失命令普查: 十个布尔语料网格的全部脚本 (含方括号命令替换) 对照注册表与
+  参考 Tcl 库后，缺口只有 `halfspace` (bcut_complex/E3 与 bopcommon_simple、
+  bopcut_simple 的 ZP3-ZP6)、`compare`+`mkvolume` (bcut_complex/F2)、
+  `breducetolerance` (bcut_complex/F7); 之前 bcut_complex 的 3 个 skipped
+  (E3/F2/F7) 与 simple 网格各 4 个 skipped 都来自这些命令缺口，另加 F2 需要
+  非平面 `mkface` 参数窗口。
+- `halfspace result face x y z`: 参考 `BRepPrimAPI_MakeHalfSpace` 构造单面开
+  实体，最近点法向与参考点同侧时翻转壳定向; 命令面按 rocct-draw
+  `shape_utils::halfspace` 移植, 法向投影走既有 `point_to_uv` + 曲面偏导 (参考
+  `BRepExtrema` 面投影); 平面半空间的布尔在 Builder 侧以覆盖盒闭实体裁剪
+  (覆盖盒其余面远离操作数而不出现在结果), ZP3-ZP6 的 common/cut 共 18 案通过.
+- `compare shape1 shape2`: 按 rocct-draw `shape_utils::compare` 的 same/equal
+  输出行; 平体无共享 TShape 指针, 以拓扑计数、顶点量化坐标与面载体/环采样集
+  几何等价替代身份比较 (已记录分歧).
+- `breducetolerance shape`: 按参考 `BOPTest_TolerCommands` 的
+  `ReduceVertexTolerance` / `ProcessVertex` 与 rocct-algo `reduce_tolerance`
+  移植: 顶点容差降到其关联边 3D 曲线端点偏差、且不低于关联边/面容差, 不放大;
+  RLE 恢复的平体不带 pcurve 行, pcurve-on-surface 偏差项缺失 (分歧).
+- `mkvolume result ... [-c] [-ni] [-ai]`: 参考 `BOPAlgo_MakerVolume` 及
+  rocct-draw `volume::mkvolume` / rocct-algo `maker_volume` 的完整流水线依赖
+  BuilderSolid 多面装配, 平体当前仅实现语料使用的同轴双圆柱面 + 两端轴向平面
+  围成环柱实体的情形 (原语圆柱与布尔 Cut), 其余面组合无结果 (分歧).
+- `mkface` 参数窗口: 参考 `BRepBuilderAPI_MakeFace(surface,u1,u2,v1,v2)` 的
+  圆柱面满周窗口 (F2 的 `f_in`), 生成上下纬圆与接缝边 (`V2/E3/W1/F1`).
+
+### 103.2 结果
+
+- `bopcommon_simple/ZP` 9/9、`bopcut_simple/ZP` 9/9 通过 (原 command skip 清零).
+- `bcut_complex` 的 E3/F2/F7 不再 skip, 现为运行后的几何/拓扑失败 (E3 非平面
+  半空间布尔与 F2 环形布尔切分、F7 容差缩减后的切分拓扑仍待修复).
+- 十个布尔网格脚本静态命令普查无缺口; 剩余 skipped 均为本地数据集缺失文件
+  (boptuc_complex 13 案, bcommon_complex C1/C3, bcut_complex 的参考 error 记录).

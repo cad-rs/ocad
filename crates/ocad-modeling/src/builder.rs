@@ -151,6 +151,12 @@ pub fn boolean_with_builder(
         }
         return Ok(body);
     }
+    if let Some((origin, normal)) = halfspace_plane(b) {
+        return clip_by_halfspace_plane(op, a, origin, normal, t, true);
+    }
+    if let Some((origin, normal)) = halfspace_plane(a) {
+        return clip_by_halfspace_plane(op, b, origin, normal, t, false);
+    }
     if let Some(body) = crate::boolean::same_carrier_solid_containment(op, a, b, t) {
         return Ok(body);
     }
@@ -177,6 +183,126 @@ pub fn boolean_with_builder(
     }
     let (body, _stages) = Builder::new(&engine, op, *t).build_with_history_stage_by_stage()?;
     Ok(body)
+}
+
+/// The plane and outward normal of a one-face solid (the `halfspace`
+/// command's open solid), when its face is planar.
+fn halfspace_plane(body: &Body) -> Option<(Point3<f64>, Vector3<f64>)> {
+    let topo = body.topo();
+    if topo.len_solids() != 1 || topo.len_faces() != 1 {
+        return None;
+    }
+    let solid = body.solid(SolidId(0)).ok()?;
+    if !solid.voids.is_empty() {
+        return None;
+    }
+    let uses = topo.shell_faces(solid.shell)?;
+    if uses.len() != 1 {
+        return None;
+    }
+    let use_ = uses[0];
+    let geometry = body.face(use_.face).ok()?;
+    let plane = match &geometry.surface {
+        Surface::Plane(plane) => plane.clone(),
+        Surface::Spline(spline) => spline.plane_carrier()?,
+        Surface::Extrusion(extrusion) => extrusion
+            .as_plane()
+            .or_else(|| extrusion.as_plane_geometric())?,
+        _ => return None,
+    };
+    let effective = geometry.sense ^ !use_.sense.is_forward();
+    let normal = if effective {
+        plane.normal()
+    } else {
+        -plane.normal()
+    };
+    Some((plane.origin(), normal))
+}
+
+/// Clips `operand` by the half-space bounded by the plane (material on the
+/// negative side of `normal`) through a covering box solid: the reference
+/// boolean treats the open half-space solid as an unbounded operand, so the
+/// covering faces lie outside the operand and fall away from the result.
+fn clip_by_halfspace_plane(
+    op: BoolOp,
+    operand: &Body,
+    origin: Point3<f64>,
+    normal: Vector3<f64>,
+    t: &Tolerances,
+    halfspace_is_right: bool,
+) -> Result<Body, BoolError> {
+    let op = match op {
+        BoolOp::Common => BoolOp::Common,
+        BoolOp::Cut if halfspace_is_right => BoolOp::Cut,
+        _ => {
+            return Err(BoolError::UnsupportedGeometry(
+                "halfspace operand in this boolean".into(),
+            ));
+        }
+    };
+    if normal.norm() <= 1.0e-14 {
+        return Err(BoolError::UnsupportedGeometry(
+            "degenerate halfspace plane".into(),
+        ));
+    }
+    let n = normal.normalize();
+    let x_dir = if n.x.abs() < 0.9 {
+        n.cross(&Vector3::new(1.0, 0.0, 0.0)).normalize()
+    } else {
+        n.cross(&Vector3::new(0.0, 1.0, 0.0)).normalize()
+    };
+    let y_dir = n.cross(&x_dir).normalize();
+    // Local frame coordinates of all operand samples.
+    let mut xmin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    let mut zmin = f64::INFINITY;
+    let mut zmax = f64::NEG_INFINITY;
+    let mut add = |p: Point3<f64>| {
+        let rel = p - origin;
+        let lx = rel.dot(&x_dir);
+        let ly = rel.dot(&y_dir);
+        let lz = rel.dot(&n);
+        xmin = xmin.min(lx);
+        xmax = xmax.max(lx);
+        ymin = ymin.min(ly);
+        ymax = ymax.max(ly);
+        zmin = zmin.min(lz);
+        zmax = zmax.max(lz);
+    };
+    let topo = operand.topo();
+    for vi in 0..topo.len_vertices() as u32 {
+        if let Ok(p) = operand.point(VertexId(vi)) {
+            add(p);
+        }
+    }
+    for ei in 0..topo.len_edges() as u32 {
+        if let Ok(edge) = operand.edge(EdgeId(ei)) {
+            if edge.degenerated {
+                continue;
+            }
+            for k in 0..=16 {
+                let param = edge.range.0 + (edge.range.1 - edge.range.0) * (k as f64) / 16.0;
+                if let Ok(p) = edge.curve.point(param) {
+                    add(p);
+                }
+            }
+        }
+    }
+    if !(xmin.is_finite() && ymin.is_finite() && zmin.is_finite()) {
+        return Err(BoolError::Missing);
+    }
+    let extent = (xmax - xmin).max(ymax - ymin).max(zmax - zmin).max(1.0);
+    let margin = extent * 0.1 + 1.0;
+    let m = xmax.abs().max(xmin.abs()).max(ymax.abs()).max(ymin.abs()) + margin;
+    let h = (-zmin).max(0.0) + margin;
+    let box_body = ocad_build::prim::box_solid([-m, -m, -h], 2.0 * m, 2.0 * m, h)
+        .map_err(|e| BoolError::InvalidResult(format!("halfspace box: {e}")))?;
+    let rotation = nalgebra::Matrix3::from_columns(&[x_dir, y_dir, n]);
+    let motion = ocad_math::Rigid3::new(rotation, origin.coords);
+    let big = ocad_build::transformed_body(&box_body, &motion);
+    boolean_with_builder(op, operand, &big, t)
 }
 
 /// Wraps an open result's faces into one shell per edge-connected component.

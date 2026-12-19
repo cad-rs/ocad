@@ -1200,6 +1200,434 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
     Ok(String::new())
 }
 
+/// `mkvolume result b1 b2 ... [-c] [-ni] [-ai]`: build the solids
+/// enclosed by a set of faces. The reference runs the complete MakerVolume
+/// pipeline; the flat kernel's carried form builds the annular cylinder
+/// enclosure (two coaxial cylindrical faces closed by two axial planes),
+/// the closed-face family the boolean corpus exercises, and leaves other
+/// arrangements without a result.
+pub fn mkvolume(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 2 {
+        return Err(String::new());
+    }
+    let mut operands: Vec<Body> = Vec::new();
+    let mut compounds = false;
+    let mut intersect = true;
+    let mut _avoid_internal = false;
+    for token in &args[1..] {
+        match token.as_str() {
+            "-c" => compounds = true,
+            "-ni" => intersect = false,
+            "-ai" => _avoid_internal = true,
+            _ => {
+                if let Some(body) = session.shape(token) {
+                    operands.push(body);
+                }
+            }
+        }
+    }
+    if operands.is_empty() {
+        return Ok(
+            "No shapes to process.\nType mkvolume without arguments for the usage of the command.\n"
+                .to_string(),
+        );
+    }
+    if intersect && compounds {
+        let mut children = Vec::new();
+        for body in &operands {
+            if body.topo().len_faces() > 1 {
+                for fi in 0..body.topo().len_faces() as u32 {
+                    if let Ok(face) = crate::shapes::face_body(body, FaceId(fi)) {
+                        children.push(face);
+                    }
+                }
+            } else {
+                children.push(body.clone());
+            }
+        }
+        operands = children;
+    }
+    if let Some(solid) = maker_volume_enclosure(&operands) {
+        session.set_shape(&args[0], solid);
+    }
+    Ok(String::new())
+}
+
+fn maker_volume_enclosure(operands: &[Body]) -> Option<Body> {
+    if operands.len() != 4 {
+        return None;
+    }
+    let single_face_surface = |body: &Body| -> Option<Surface> {
+        let topo = body.topo();
+        if topo.len_faces() != 1 || topo.len_shells() != 0 || topo.len_solids() != 0 {
+            return None;
+        }
+        body.face(FaceId(0)).ok().map(|g| g.surface.clone())
+    };
+    let mut cylinders: Vec<(ocad_geom::Cylinder, (f64, f64))> = Vec::new();
+    let mut planes: Vec<Plane> = Vec::new();
+    for body in operands {
+        match single_face_surface(body)? {
+            Surface::Cylinder(cyl) => {
+                let axis = cyl.axis();
+                let origin = cyl.origin();
+                let topo = body.topo();
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for vi in 0..topo.len_vertices() as u32 {
+                    if let Ok(p) = body.point(VertexId(vi)) {
+                        let d = (p - origin).dot(&axis);
+                        lo = lo.min(d);
+                        hi = hi.max(d);
+                    }
+                }
+                for ei in 0..topo.len_edges() as u32 {
+                    if let Ok(edge) = body.edge(EdgeId(ei)) {
+                        for k in 0..=8 {
+                            let t = edge.range.0 + (edge.range.1 - edge.range.0) * (k as f64) / 8.0;
+                            if let Ok(p) = edge.curve.point(t) {
+                                let d = (p - origin).dot(&axis);
+                                lo = lo.min(d);
+                                hi = hi.max(d);
+                            }
+                        }
+                    }
+                }
+                if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+                    return None;
+                }
+                cylinders.push((cyl, (lo, hi)));
+            }
+            Surface::Plane(plane) => planes.push(plane),
+            _ => return None,
+        }
+    }
+    if cylinders.len() != 2 || planes.len() != 2 {
+        return None;
+    }
+    let (c1, span1) = &cylinders[0];
+    let (c2, span2) = &cylinders[1];
+    let axis = c1.axis();
+    if c2.axis().cross(&axis).norm() > 1.0e-7 {
+        return None;
+    }
+    let off = c2.origin() - c1.origin();
+    if (off - axis * off.dot(&axis)).norm() > 1.0e-6 {
+        return None;
+    }
+    if (span1.0 - span2.0).abs() > 1.0e-6 || (span1.1 - span2.1).abs() > 1.0e-6 {
+        return None;
+    }
+    let (v_lo, v_hi) = *span1;
+    let mut plane_ends: Vec<f64> = Vec::new();
+    for plane in &planes {
+        if plane.normal().cross(&axis).norm() > 1.0e-7 {
+            return None;
+        }
+        let d = (plane.origin() - c1.origin()).dot(&axis);
+        if (d - v_lo).abs() > 1.0e-6 && (d - v_hi).abs() > 1.0e-6 {
+            return None;
+        }
+        plane_ends.push(d);
+    }
+    plane_ends.sort_by(f64::total_cmp);
+    if (plane_ends[0] - v_lo).abs() > 1.0e-6 || (plane_ends[1] - v_hi).abs() > 1.0e-6 {
+        return None;
+    }
+    let r1 = c1.radius();
+    let r2 = c2.radius();
+    if (r1 - r2).abs() <= 1.0e-9 {
+        return None;
+    }
+    let (r_outer, r_inner) = if r1 > r2 { (r1, r2) } else { (r2, r1) };
+    let height = v_hi - v_lo;
+    let e1 = if axis.x.abs() < 0.9 {
+        axis.cross(&Vector3::new(1.0, 0.0, 0.0)).normalize()
+    } else {
+        axis.cross(&Vector3::new(0.0, 1.0, 0.0)).normalize()
+    };
+    let e2 = axis.cross(&e1).normalize();
+    let rotation = Matrix3::from_columns(&[e1, e2, axis]);
+    let base = c1.origin() + axis * v_lo;
+    let motion = Rigid3::new(rotation, base.coords);
+    let outer = ocad_build::prim::cylinder_solid(r_outer, height)
+        .ok()
+        .map(|b| ocad_build::transformed_body(&b, &motion))?;
+    let inner = ocad_build::prim::cylinder_solid(r_inner, height)
+        .ok()
+        .map(|b| ocad_build::transformed_body(&b, &motion))?;
+    ocad_modeling::boolean_with_builder(ocad_modeling::BoolOp::Cut, &outer, &inner, &t()).ok()
+}
+
+/// `halfspace result face x y z` (the reference `BRepTest_TopologyCommands`
+/// half-space arm): an open solid whose single-face shell is the input face.
+/// The face normal decides the material side: when the reference point lies
+/// on the positive normal side the shell is reversed so the solid interior
+/// faces the reference point.
+pub fn halfspace(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() < 5 {
+        return Err(String::new());
+    }
+    let Some(shape) = session.shape(&args[1]) else {
+        return Ok(format!("{} must be a face or a shell\n", args[1]));
+    };
+    if shape.topo().len_faces() != 1 || shape.topo().len_solids() != 0 {
+        return Ok(format!("{} must be a face or a shell\n", args[1]));
+    }
+    let x = real(session, &args[2])?;
+    let y = real(session, &args[3])?;
+    let z = real(session, &args[4])?;
+    let ref_pnt = Point3::new(x, y, z);
+    let fid = FaceId(0);
+    let geometry = shape.face(fid).map_err(|e| e.to_string())?.clone();
+    let surface = &geometry.surface;
+    let Some((u, v)) = ocad_topoalgo::projection::point_to_uv(surface, ref_pnt) else {
+        return Ok(" HalfSpace NotDone\n".to_string());
+    };
+    let Ok(foot) = surface.point(u, v) else {
+        return Ok(" HalfSpace NotDone\n".to_string());
+    };
+    let Ok((du, dv)) = surface.derivatives(u, v) else {
+        return Ok(" HalfSpace NotDone\n".to_string());
+    };
+    let cross = du.cross(&dv);
+    let len = cross.norm();
+    if !(len.is_finite() && len > 1.0e-14) {
+        return Ok(" HalfSpace NotDone\n".to_string());
+    }
+    let mut normal = cross / len;
+    let mut sense = geometry.sense;
+    for sid in 0..shape.topo().len_shells() as u32 {
+        if let Some(uses) = shape.topo().shell_faces(ShellId(sid))
+            && let Some(use_) = uses.iter().find(|use_| use_.face == fid)
+        {
+            sense ^= !use_.sense.is_forward();
+            break;
+        }
+    }
+    if !sense {
+        normal = -normal;
+    }
+    let to_reverse = (ref_pnt - foot).dot(&normal) > 0.0;
+    let mut body = shape.clone();
+    let shell = body.add_shell(
+        vec![FaceUse {
+            face: fid,
+            sense: if to_reverse {
+                Sense::Reversed
+            } else {
+                Sense::Forward
+            },
+        }],
+        geometry.tolerance.max(t().linear),
+    );
+    if body.add_solid(shell).is_none() {
+        return Ok(" HalfSpace NotDone\n".to_string());
+    }
+    session.set_shape(&args[0], body);
+    Ok(String::new())
+}
+
+/// `compare shape1 shape2` (the reference topology identity comparison):
+/// the flat body carries no shared shape table, so geometric equality of the
+/// two bodies stands in for TShape identity; identical geometry reports
+/// `same shapes` (and `equal shapes` for the orientation predicate).
+pub fn compare(session: &mut Session, args: &[String]) -> Result<String, String> {
+    if args.len() != 2 {
+        return Err(String::new());
+    }
+    let a = session.shape(&args[0]);
+    let b = session.shape(&args[1]);
+    let same = match (&a, &b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => bodies_same(a, b),
+        _ => false,
+    };
+    if !same {
+        return Ok("shapes are not same\n".to_string());
+    }
+    Ok("same shapes\nequal shapes\n".to_string())
+}
+
+fn quantized(p: Point3<f64>) -> [i64; 3] {
+    let q = |v: f64| (v * 1.0e6).round() as i64;
+    [q(p.x), q(p.y), q(p.z)]
+}
+
+fn loop_points(body: &Body, face: FaceId) -> Vec<Vec<[i64; 3]>> {
+    let topo = body.topo();
+    let mut out = Vec::new();
+    for lp in topo.face_loops(face).unwrap_or(&[]) {
+        let mut pts = Vec::new();
+        for use_ in &lp.uses {
+            if let Ok(edge) = body.edge(use_.edge) {
+                for frac in [0.0, 0.5, 1.0] {
+                    let t = edge.range.0 + frac * (edge.range.1 - edge.range.0);
+                    if let Ok(p) = edge.curve.point(t) {
+                        pts.push(quantized(p));
+                    }
+                }
+            }
+        }
+        pts.sort();
+        out.push(pts);
+    }
+    out.sort();
+    out
+}
+
+fn bodies_same(a: &Body, b: &Body) -> bool {
+    let (ta, tb) = (a.topo(), b.topo());
+    if ta.len_vertices() != tb.len_vertices()
+        || ta.len_edges() != tb.len_edges()
+        || ta.len_faces() != tb.len_faces()
+        || ta.len_shells() != tb.len_shells()
+        || ta.len_solids() != tb.len_solids()
+    {
+        return false;
+    }
+    let mut va: Vec<[i64; 3]> = (0..ta.len_vertices() as u32)
+        .filter_map(|i| a.point(VertexId(i)).ok().map(quantized))
+        .collect();
+    let mut vb: Vec<[i64; 3]> = (0..tb.len_vertices() as u32)
+        .filter_map(|i| b.point(VertexId(i)).ok().map(quantized))
+        .collect();
+    va.sort();
+    vb.sort();
+    if va != vb {
+        return false;
+    }
+    // Compare faces by surface equality and loop sample sets (order
+    // independent across the two bodies).
+    let mut used = vec![false; tb.len_faces()];
+    for i in 0..ta.len_faces() as u32 {
+        let fa_id = FaceId(i);
+        let Ok(ga) = a.face(fa_id) else {
+            return false;
+        };
+        let la = loop_points(a, fa_id);
+        let mut matched = false;
+        for j in 0..tb.len_faces() as u32 {
+            if used[j as usize] {
+                continue;
+            }
+            let fb_id = FaceId(j);
+            let Ok(gb) = b.face(fb_id) else {
+                continue;
+            };
+            if ga.surface != gb.surface {
+                continue;
+            }
+            if la != loop_points(b, fb_id) {
+                continue;
+            }
+            used[j as usize] = true;
+            matched = true;
+            break;
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+/// `breducetolerance shape` (the reference `BOPTest_TolerCommands`
+/// ProcessVertex outer loop): reduce each vertex tolerance to the largest
+/// deviation between the vertex point and its incident edge curves, floored
+/// by the incident edge and face tolerances, never growing the tolerance.
+pub fn breducetolerance(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let Some(name) = args.first() else {
+        return Err(" use bupdatetolerance Shape\n".to_string());
+    };
+    let Some(mut body) = session.shape(name) else {
+        return Ok(" Null shape is not allowed \n".to_string());
+    };
+    let topo_edges: Vec<(EdgeId, Option<VertexId>, Option<VertexId>)> = (0
+        ..body.topo().len_edges() as u32)
+        .map(|i| {
+            let e = EdgeId(i);
+            (e, body.topo().edge_start(e), body.topo().edge_end(e))
+        })
+        .collect();
+    let mut edge_faces: std::collections::BTreeMap<EdgeId, std::collections::BTreeSet<FaceId>> =
+        std::collections::BTreeMap::new();
+    for fi in 0..body.topo().len_faces() as u32 {
+        let f = FaceId(fi);
+        for lp in body.topo().face_loops(f).unwrap_or(&[]) {
+            for use_ in &lp.uses {
+                edge_faces.entry(use_.edge).or_default().insert(f);
+            }
+        }
+    }
+    let mut updates: Vec<(VertexId, f64)> = Vec::new();
+    for vi in 0..body.topo().len_vertices() as u32 {
+        let v = VertexId(vi);
+        let Ok(pv) = body.point(v) else {
+            continue;
+        };
+        let old_tol = body.vertex_tolerance(v).unwrap_or(1.0e-7);
+        let incident_edges: Vec<EdgeId> = body.topo().vertex_edges(v).unwrap_or(&[]).to_vec();
+        let mut max_d2 = -1.0e6f64;
+        let mut faces: std::collections::BTreeSet<FaceId> = std::collections::BTreeSet::new();
+        for &e in &incident_edges {
+            let Ok(geom) = body.edge(e) else {
+                continue;
+            };
+            if !geom.degenerated {
+                let (start, end) = topo_edges
+                    .iter()
+                    .find(|x| x.0 == e)
+                    .map(|x| (x.1, x.2))
+                    .unwrap_or((None, None));
+                let mut params = Vec::new();
+                if start == Some(v) && end == Some(v) {
+                    params.push(geom.range.0);
+                    params.push(geom.range.1);
+                } else if start == Some(v) {
+                    params.push(geom.range.0);
+                } else if end == Some(v) {
+                    params.push(geom.range.1);
+                }
+                for param in params {
+                    if let Ok(q) = geom.curve.point(param) {
+                        max_d2 = max_d2.max((q - pv).norm_squared());
+                    }
+                }
+            }
+            if let Some(fs) = edge_faces.get(&e) {
+                faces.extend(fs.iter().copied());
+            }
+        }
+        if max_d2 < 0.0 {
+            continue;
+        }
+        let mut new_tol = max_d2.sqrt();
+        if new_tol > old_tol {
+            continue;
+        }
+        for &e in &incident_edges {
+            if let Ok(geom) = body.edge(e) {
+                new_tol = new_tol.max(geom.tolerance);
+            }
+        }
+        for &f in &faces {
+            if let Ok(geom) = body.face(f) {
+                new_tol = new_tol.max(geom.tolerance);
+            }
+        }
+        if new_tol > old_tol {
+            continue;
+        }
+        updates.push((v, new_tol));
+    }
+    for (v, tol) in updates {
+        let _ = body.set_vertex_tolerance(v, tol);
+    }
+    session.set_shape(name, body);
+    Ok(String::new())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

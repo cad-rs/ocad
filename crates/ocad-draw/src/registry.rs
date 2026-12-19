@@ -809,6 +809,26 @@ impl Registry {
                     handler: topology::tolerance_noop,
                 },
                 Command {
+                    name: "breducetolerance",
+                    bind: Some(Bind::Arg),
+                    handler: topology::breducetolerance,
+                },
+                Command {
+                    name: "halfspace",
+                    bind: Some(Bind::Arg),
+                    handler: topology::halfspace,
+                },
+                Command {
+                    name: "compare",
+                    bind: None,
+                    handler: topology::compare,
+                },
+                Command {
+                    name: "mkvolume",
+                    bind: Some(Bind::Arg),
+                    handler: topology::mkvolume,
+                },
+                Command {
                     name: "fsameparameter",
                     bind: None,
                     handler: topology::tolerance_noop,
