@@ -1260,6 +1260,34 @@ mod tests {
     }
 
     #[test]
+    fn full_sphere_body_draws_its_visible_silhouette_circle() {
+        let body = prim::sphere_solid(10.0).unwrap();
+        let view = HlrView::parallel(Vector3::new(0.0, -1.0, 0.0), Vector3::z()).unwrap();
+        let curves = hlr_lines(&body, &view, &HlrParams::new(1.0e-3), &CancelToken::new()).unwrap();
+        let outlines: Vec<_> = curves
+            .iter()
+            .filter(|curve| curve.kind == HlrLineKind::Outline)
+            .collect();
+        assert_eq!(outlines.len(), 1, "full sphere has one silhouette circle");
+        assert_eq!(outlines[0].visibility, HlrVisibility::Visible);
+        let crate::HlrCurveShape::Arc {
+            center,
+            radius,
+            full,
+            ..
+        } = outlines[0].shape
+        else {
+            panic!(
+                "sphere silhouette must stay an exact arc: {:?}",
+                outlines[0].shape
+            );
+        };
+        assert!(center[0].abs() < 1.0e-6 && center[1].abs() < 1.0e-6);
+        assert!((radius - 10.0).abs() < 1.0e-6);
+        assert!(full);
+    }
+
+    #[test]
     fn cylinder_side_generators_carry_exact_line_shapes() {
         let body = prim::cylinder_solid(1.0, 2.0).unwrap();
         let view = HlrView::parallel(

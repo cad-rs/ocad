@@ -395,6 +395,8 @@ pub struct HlrParams {
     pub max_rays: usize,
     /// Most emitted curve pieces allowed in one call.
     pub max_pieces: usize,
+    /// Whether the post-processing pass removes covered coincident curves.
+    pub coverage: bool,
 }
 
 /// Default visibility-query budget.
@@ -409,6 +411,7 @@ impl Default for HlrParams {
             tolerances: Tolerances::spike(),
             max_rays: DEFAULT_MAX_RAYS,
             max_pieces: DEFAULT_MAX_PIECES,
+            coverage: true,
         }
     }
 }
@@ -422,6 +425,7 @@ impl HlrParams {
             tolerances: Tolerances::spike(),
             max_rays: DEFAULT_MAX_RAYS,
             max_pieces: DEFAULT_MAX_PIECES,
+            coverage: true,
         }
     }
 }
@@ -763,7 +767,11 @@ pub(crate) fn hidden_lines_with_oracle(
         }
     }
     stats.pieces = emitted;
-    stats.covered_removed = cover_curves(&mut out, view, params);
+    stats.covered_removed = if params.coverage {
+        cover_curves(&mut out, view, params)
+    } else {
+        0
+    };
     stats.visible_pieces = out
         .iter()
         .filter(|curve| curve.visibility == HlrVisibility::Visible)
@@ -3083,5 +3091,30 @@ mod tests {
         };
         assert!(has_angle(start));
         assert!(has_angle(start + sweep));
+    }
+
+    #[test]
+    fn coverage_disabled_keeps_covered_curves() {
+        let body = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        let mut params = HlrParams::new(1.0e-4);
+        params.coverage = false;
+        let strokes = vec![
+            line_at(2.0, HlrLineKind::Sharp),
+            line_at(-1.0, HlrLineKind::Sharp),
+            line_at(2.0, HlrLineKind::Sharp),
+        ];
+        let (curves, stats) = hidden_lines_scene_with_stats(
+            &[HlrPlacedBody {
+                body: &body,
+                placement: Rigid3::identity(),
+            }],
+            &view,
+            &strokes,
+            &params,
+        )
+        .unwrap();
+        assert_eq!(stats.covered_removed, 0);
+        assert_eq!(curves.len(), 3, "covered curves stay when coverage is off");
     }
 }

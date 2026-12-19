@@ -240,6 +240,15 @@ impl<'a> PreparedSilhouette<'a> {
         if region.loops.is_empty() {
             return Ok(Vec::new());
         }
+        let region = if matches!(geometry.surface, Surface::Sphere(_))
+            && region
+                .bbox()
+                .is_none_or(|(lo, hi)| hi.x - lo.x <= 1e-9 && hi.y - lo.y > 1e-9)
+        {
+            full_sphere_region()
+        } else {
+            region
+        };
         let transposed = region.transposed;
         let eval = if transposed {
             SurfaceEval::new_transposed(&geometry.surface)
@@ -340,6 +349,26 @@ pub fn silhouette_lines(
         outputs.push(prepared.silhouette_face(face_index, cancel)?);
     }
     prepared.finish_cancellable(outputs, cancel)
+}
+
+fn full_sphere_region() -> FaceRegion {
+    let half = std::f64::consts::FRAC_PI_2;
+    let node = |u: f64, v: f64| crate::face::FaceNode {
+        uv: Vector2::new(u, v),
+        gid: 0,
+        pos: Point3::origin(),
+        source: None,
+        normal: None,
+    };
+    FaceRegion {
+        transposed: false,
+        loops: vec![vec![
+            node(0.0, -half),
+            node(TAU, -half),
+            node(TAU, half),
+            node(0.0, half),
+        ]],
+    }
 }
 
 enum Special {
@@ -3353,5 +3382,33 @@ mod tests {
         assert!((uv[1] - Vector2::new(0.0, 0.4)).norm() < 1e-12);
         let expected = Vector2::new(3.0 - 2.0 * TAU, 0.7);
         assert!((uv[2] - expected).norm() < 1e-9, "third point {:?}", uv[2]);
+    }
+
+    #[test]
+    fn full_sphere_body_silhouette_is_a_full_circle() {
+        let body = ocad_build::prim::sphere_solid(10.0).unwrap();
+        let params = SilhouetteParams::new(0.02, 32);
+        let curves = silhouette_lines(
+            &body,
+            &SilhouetteView::Parallel([0.0, -1.0, 0.0]),
+            &params,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(curves.len(), 1, "one silhouette circle: {}", curves.len());
+        let curve = &curves[0];
+        assert!(curve.closed, "sphere silhouette is closed");
+        assert!(curve.points.len() > 32);
+        for point in &curve.points {
+            let radius = (point[0] * point[0] + point[1] * point[1] + point[2] * point[2]).sqrt();
+            assert!((radius - 10.0).abs() < 1.0e-6, "off sphere: {point:?}");
+            assert!(point[1].abs() < 1.0e-6, "off silhouette plane: {point:?}");
+        }
+        let length = curve.length();
+        let expected = std::f64::consts::TAU * 10.0;
+        assert!(
+            (length - expected).abs() < 0.01 * expected,
+            "length {length} vs {expected}"
+        );
     }
 }
