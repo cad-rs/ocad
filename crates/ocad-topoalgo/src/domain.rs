@@ -2523,6 +2523,53 @@ impl DensityTable {
     }
 }
 
+/// Finite parameter range for a swept carrier's density table: the natural
+/// domain when finite, otherwise the face's rectangular window, and failing
+/// that the extents of the face loops' uv images (needed for line-based
+/// extrusion/revolution carriers whose natural parameter is unbounded).
+fn swept_density_range(
+    body: &Body,
+    face: FaceId,
+    surface: &Surface,
+    domain: (f64, f64),
+    u_parameter: bool,
+    window: Option<(f64, f64, f64, f64)>,
+) -> Result<(f64, f64), DomainError> {
+    let finite = |(a, b): (f64, f64)| a.is_finite() && b.is_finite() && b > a;
+    if finite(domain) {
+        return Ok(domain);
+    }
+    if let Some((u1, u2, v1, v2)) = window {
+        let (a, b) = if u_parameter { (u1, u2) } else { (v1, v2) };
+        let range = if a <= b { (a, b) } else { (b, a) };
+        if finite(range) {
+            return Ok(range);
+        }
+    }
+    let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for loop_ in loops {
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            for t in [edge.range.0, edge.range.1] {
+                let point = edge.curve.point(t).map_err(|_| DomainError::Missing)?;
+                let (u, v) = surface_to_uv(surface, point)?;
+                let value = if u_parameter { u } else { v };
+                lo = lo.min(value);
+                hi = hi.max(value);
+            }
+        }
+    }
+    if !finite((lo, hi)) {
+        return Err(DomainError::Unsupported);
+    }
+    Ok((lo, hi))
+}
+
 /// One loop's contribution to a swept face's area: the boundary integral
 /// of the carrier's metric-density antiderivative along the loop's uv
 /// image (Green's theorem — the carrier's area element depends on one
@@ -2550,7 +2597,8 @@ pub fn swept_loop_density_integral(
     // parameter's differential.
     let (table, density_rides_u) = match &surface {
         Surface::Extrusion(s) => {
-            let (u0, u1) = s.u_domain();
+            let (u0, u1) =
+                swept_density_range(body, face, &surface, s.u_domain(), true, geometry.window)?;
             let period = match &s.basis {
                 Curve3::Circle(_) => Some(std::f64::consts::TAU),
                 _ => None,
@@ -2563,7 +2611,8 @@ pub fn swept_loop_density_integral(
             (DensityTable::build(u0, u1, period, &density)?, true)
         }
         Surface::Revolution(s) => {
-            let (v0, v1) = s.v_domain();
+            let (v0, v1) =
+                swept_density_range(body, face, &surface, s.v_domain(), false, geometry.window)?;
             // Rotation is an isometry, so |Su x Sv| depends only on v:
             // with rho the ring radius and m the basis tangent, the
             // azimuthal component rotates within the ring plane and crosses

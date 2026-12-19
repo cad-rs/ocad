@@ -2655,6 +2655,55 @@ fn add_bounded_surface_face(
             )?;
             Some([bottom, right, top, left])
         })(),
+        Surface::Revolution(revolution) => (|| -> Option<[(Curve3, (f64, f64)); 4]> {
+            let latitude = |v: f64| -> Option<(Curve3, (f64, f64))> {
+                let point = revolution.basis.point(v).ok()?;
+                let offset = point - revolution.origin;
+                let axial = offset.dot(&revolution.dir);
+                let center = revolution.origin + revolution.dir * axial;
+                let radial = offset - revolution.dir * axial;
+                let radius = radial.norm();
+                let xdir = (radial / radius).try_normalize(1e-12)?;
+                let ydir = revolution.dir.cross(&xdir).try_normalize(1e-12)?;
+                loose_arc_side(center, xdir, ydir, radius, u_lo, u_hi)
+            };
+            let bottom = latitude(v_lo)?;
+            let top = latitude(v_hi)?;
+            let right = (
+                revolution.basis.transformed(&revolution_rigid(
+                    revolution.origin,
+                    revolution.dir,
+                    u_hi,
+                )),
+                (v_lo, v_hi),
+            );
+            let left = (
+                revolution.basis.transformed(&revolution_rigid(
+                    revolution.origin,
+                    revolution.dir,
+                    u_lo,
+                )),
+                (v_lo, v_hi),
+            );
+            Some([bottom, right, top, left])
+        })(),
+        Surface::Extrusion(extrusion) => (|| -> Option<[(Curve3, (f64, f64)); 4]> {
+            let translate = |amount: f64| -> Curve3 {
+                let t = Rigid3::new(Matrix3::identity(), extrusion.dir * amount);
+                extrusion.basis.transformed(&t)
+            };
+            let bottom = (translate(v_lo), (u_lo, u_hi));
+            let top = (translate(v_hi), (u_lo, u_hi));
+            let right = loose_line_side(
+                extrusion.point(u_hi, v_lo).ok()?,
+                extrusion.point(u_hi, v_hi).ok()?,
+            )?;
+            let left = loose_line_side(
+                extrusion.point(u_lo, v_lo).ok()?,
+                extrusion.point(u_lo, v_hi).ok()?,
+            )?;
+            Some([bottom, right, top, left])
+        })(),
         _ => None,
     };
     let Some(sides) = sides else {
@@ -2877,9 +2926,10 @@ fn add_loose_element(
         return Ok(());
     }
     if let Some(surface) = file.model.surface(element) {
-        if let MappedSurface::Spline(spline) = surface.clone() {
-            let window = file.surface_window(element);
-            add_natural_spline_face(&spline, window, t, precision, builder, vertices, face_infos)?;
+        if file.surface_window(element).is_some() {
+            add_bounded_surface_face(file, element, t, precision, builder, vertices, face_infos)?;
+        } else if let MappedSurface::Spline(spline) = surface.clone() {
+            add_natural_spline_face(&spline, None, t, precision, builder, vertices, face_infos)?;
         }
         return Ok(());
     }
@@ -8120,6 +8170,77 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(back.topo().len_vertices(), 12);
         assert_eq!(back.topo().len_edges(), 12);
         assert_eq!(back.topo().len_faces(), 3);
+    }
+
+    #[test]
+    fn standalone_rectangular_trimmed_surfaces_build_loose_faces() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=RECTANGULAR_TRIMMED_SURFACE('',#5,0.,2.,0.,1.,.T.,.T.);\n\
+#7=CYLINDRICAL_SURFACE('',#4,1.);\n\
+#8=RECTANGULAR_TRIMMED_SURFACE('',#7,0.,1.5707963267948966,0.,2.,.T.,.T.);\n\
+#9=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#10=DIRECTION('',(0.,0.,1.));\n\
+#11=VECTOR('',#10,1.);\n\
+#12=LINE('',#9,#11);\n\
+#13=AXIS1_PLACEMENT('',#1,#2);\n\
+#14=SURFACE_OF_REVOLUTION('',#12,#13);\n\
+#15=RECTANGULAR_TRIMMED_SURFACE('',#14,0.,1.5707963267948966,0.,3.,.T.,.T.);\n\
+#16=DIRECTION('',(1.,0.,0.));\n\
+#17=VECTOR('',#16,1.);\n\
+#18=LINE('',#1,#17);\n\
+#19=DIRECTION('',(0.,0.,1.));\n\
+#20=VECTOR('',#19,1.);\n\
+#21=SURFACE_OF_LINEAR_EXTRUSION('',#18,#20);\n\
+#22=RECTANGULAR_TRIMMED_SURFACE('',#21,0.,4.,0.,2.,.T.,.T.);\n\
+#23=GEOMETRIC_SET('',(#6,#8,#15,#22));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let body = loose_body_from_text(text, 23);
+        assert_eq!(body.topo().len_faces(), 4);
+        assert_eq!(body.topo().len_edges(), 16);
+        let t = Tolerances::spike();
+        assert!(matches!(
+            body.face(FaceId(0)).unwrap().surface,
+            Surface::Plane(_)
+        ));
+        assert!(matches!(
+            body.face(FaceId(1)).unwrap().surface,
+            Surface::Cylinder(_)
+        ));
+        assert!(matches!(
+            body.face(FaceId(2)).unwrap().surface,
+            Surface::Revolution(_)
+        ));
+        assert!(matches!(
+            body.face(FaceId(3)).unwrap().surface,
+            Surface::Extrusion(_)
+        ));
+        let area = |index: u32| {
+            ocad_topoalgo::measure::face_area(
+                &body,
+                &FaceUse {
+                    face: FaceId(index),
+                    sense: Sense::Forward,
+                },
+                &t,
+            )
+            .unwrap()
+        };
+        assert!((area(0) - 2.0).abs() < 1e-9, "{}", area(0));
+        assert!((area(1) - std::f64::consts::PI).abs() < 1e-8, "{}", area(1));
+        assert!(
+            (area(2) - 3.0 * std::f64::consts::PI).abs() < 1e-8,
+            "{}",
+            area(2)
+        );
+        assert!((area(3) - 8.0).abs() < 1e-9, "{}", area(3));
+        let back = roundtrip_loose(&body);
+        assert_eq!(back.topo().len_faces(), 4);
+        assert_eq!(back.topo().len_edges(), 16);
     }
 
     #[test]
