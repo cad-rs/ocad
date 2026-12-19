@@ -887,6 +887,7 @@ fn cylinder_boundary_integrals(
     let radius = cyl.radius();
     let x = cyl.x_dir();
     let y = cyl.y_dir();
+    let frame_normal = x.cross(&y);
     let mut uv_area = 0.0;
     let mut vector_area = nalgebra::Vector3::zeros();
     for loop_ in loops {
@@ -904,7 +905,7 @@ fn cylinder_boundary_integrals(
             match &edge.curve {
                 Curve3::Circle(circle) if circle.normal().cross(&axis).norm() <= 1.0e-9 => {
                     let (u0, v) = surface_to_uv(&surface, p0).map_err(domain_map)?;
-                    let winding = if circle.normal().dot(&axis) >= 0.0 {
+                    let winding = if circle.normal().dot(&frame_normal) >= 0.0 {
                         1.0
                     } else {
                         -1.0
@@ -2103,6 +2104,67 @@ mod tests {
         .unwrap();
         let expected = r * expected_area / 3.0;
         assert!((got - expected).abs() < 1e-9, "volume {got} vs {expected}");
+    }
+
+    #[test]
+    fn cylinder_arc_area_uses_the_parametric_frame_orientation() {
+        let t = tols();
+        let (r, h) = (2.0f64, 3.0);
+        let mut b = BodyBuilder::new();
+        let a_pt = point![r, 0.0, h];
+        let theta = std::f64::consts::FRAC_PI_2;
+        let b_pt = point![r * theta.cos(), r * theta.sin(), h];
+        let va = b.add_vertex(a_pt);
+        let vb = b.add_vertex(b_pt);
+        let arc = Circle3::try_new(point![0.0, 0.0, h], X, Y, r).unwrap();
+        let arc_edge = b
+            .add_edge(Curve3::Circle(arc), (0.0, theta), va, vb, &t)
+            .unwrap();
+        let chord = Curve3::Spline(
+            ocad_geom::BSplineCurve::try_new(
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![
+                    nalgebra::Vector4::new(b_pt.x, b_pt.y, b_pt.z, 1.0),
+                    nalgebra::Vector4::new(a_pt.x, a_pt.y, a_pt.z, 1.0),
+                ],
+            )
+            .unwrap(),
+        );
+        let chord_edge = b.add_edge(chord, (0.0, 1.0), vb, va, &t).unwrap();
+        // A left-handed surface frame: x cross y opposes the axis, so the
+        // standard circle's parameter winds backwards in the cylinder's u.
+        let cylinder = Cylinder::try_new(point![0.0, 0.0, 0.0], Z, X, -Y, r).unwrap();
+        let face = b
+            .add_face(
+                Surface::Cylinder(cylinder),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        EdgeUse {
+                            edge: arc_edge,
+                            sense: Sense::Forward,
+                        },
+                        EdgeUse {
+                            edge: chord_edge,
+                            sense: Sense::Forward,
+                        },
+                    ],
+                }],
+                &t,
+            )
+            .unwrap();
+        let body = b.build();
+        let area = face_area(
+            &body,
+            &FaceUse {
+                face,
+                sense: Sense::Forward,
+            },
+            &t,
+        )
+        .unwrap();
+        assert!(area < 1.0e-8, "closed zero-width loop area {area}");
     }
 
     /// The geometry corpus `revsurf/A1` surface: the degree-5 basis curve

@@ -18,7 +18,7 @@
 //! edge pieces; stages 3 and 4 address pieces by that single index, and
 //! every piece carries its own curve payload.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, EdgeGeometry, Surface};
@@ -834,6 +834,71 @@ fn cut_contained_same_carrier(a: &Body, b: &Body, t: &Tolerances) -> Option<Body
     Some(builder.build())
 }
 
+/// Whether the containing patch's seam edge runs through the contained
+/// patch away from that patch's own seam: the imprint then cuts the
+/// contained face, so the containment clone is not the reference result.
+fn sheet_seam_imprint_needed(
+    host: &Body,
+    host_face: FaceId,
+    contained: &Body,
+    contained_face: FaceId,
+    t: &Tolerances,
+) -> Option<bool> {
+    let seam_edges = |body: &Body, face: FaceId| -> Option<Vec<(Curve3, (f64, f64))>> {
+        let loops = body.topo().face_loops(face)?;
+        let mut counts: BTreeMap<ocad_topo::EdgeId, usize> = BTreeMap::new();
+        for loop_ in loops {
+            for use_ in &loop_.uses {
+                *counts.entry(use_.edge).or_default() += 1;
+            }
+        }
+        let mut out = Vec::new();
+        for (edge, count) in counts {
+            if count <= 1 {
+                continue;
+            }
+            let geometry = body.edge(edge).ok()?;
+            if geometry.degenerated {
+                continue;
+            }
+            out.push((geometry.curve.clone(), geometry.range));
+        }
+        Some(out)
+    };
+    let host_seams = seam_edges(host, host_face)?;
+    let contained_seams = seam_edges(contained, contained_face)?;
+    let geometry = contained.face(contained_face).ok()?;
+    let scale = match &geometry.surface {
+        Surface::Sphere(sphere) => sphere.radius().max(1.0),
+        _ => 1.0,
+    };
+    let tol = 1.0e-7 * scale;
+    for (curve, range) in host_seams {
+        for k in 1..=8 {
+            let param = range.0 + (range.1 - range.0) * k as f64 / 9.0;
+            let Ok(point) = curve.point(param) else {
+                continue;
+            };
+            let Ok((u, v)) = ocad_topoalgo::surface_to_uv(&geometry.surface, point) else {
+                continue;
+            };
+            if ocad_topoalgo::point_in_domain(contained, contained_face, u, v, t)
+                != Ok(ocad_topoalgo::DomainSide::Inside)
+            {
+                continue;
+            }
+            let coincident = contained_seams.iter().any(|(other, other_range)| {
+                ocad_geom::project::curve_closest_point(other, *other_range, point)
+                    .is_ok_and(|(_, distance)| distance <= tol)
+            });
+            if !coincident {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
 /// Single-face sheet containment on one spherical carrier: when no
 /// boundary crosses and one patch lies wholly inside the other, the
 /// common/fuse result is the contained/larger face itself.
@@ -903,6 +968,11 @@ fn sheet_same_carrier_containment(op: BoolOp, a: &Body, b: &Body, t: &Tolerances
     let a_has_out = pa.iter().any(|&p| strict_inside(b, fb, p) == Some(false));
     let b_has_out = pb.iter().any(|&p| strict_inside(a, fa, p) == Some(false));
     if b_in_a && a_has_out && !a_in_b {
+        if matches!(op, BoolOp::Common | BoolOp::Fuse)
+            && sheet_seam_imprint_needed(a, fa, b, fb, t)?
+        {
+            return None;
+        }
         return Some(match op {
             BoolOp::Common => b.clone(),
             BoolOp::Fuse => a.clone(),
@@ -910,6 +980,11 @@ fn sheet_same_carrier_containment(op: BoolOp, a: &Body, b: &Body, t: &Tolerances
         });
     }
     if a_in_b && b_has_out && !b_in_a {
+        if matches!(op, BoolOp::Common | BoolOp::Fuse)
+            && sheet_seam_imprint_needed(b, fb, a, fa, t)?
+        {
+            return None;
+        }
         return Some(match op {
             BoolOp::Common => a.clone(),
             BoolOp::Fuse => b.clone(),
@@ -2096,12 +2171,19 @@ fn intersect_and_split(a: &Body, b: &Body, t: &Tolerances) -> Result<Split, Bool
                             continue;
                         };
                         for uses in loops {
-                            let mut edge_uses: BTreeMap<ocad_topo::EdgeId, usize> = BTreeMap::new();
+                            let mut edge_counts: BTreeMap<ocad_topo::EdgeId, usize> =
+                                BTreeMap::new();
                             for use_ in &uses.uses {
-                                *edge_uses.entry(use_.edge).or_default() += 1;
+                                *edge_counts.entry(use_.edge).or_default() += 1;
                             }
+                            let mut seen_edges: BTreeSet<ocad_topo::EdgeId> = BTreeSet::new();
                             for use_ in &uses.uses {
-                                if edge_uses.get(&use_.edge).copied().unwrap_or(0) > 1 {
+                                if !sheet_pair
+                                    && edge_counts.get(&use_.edge).copied().unwrap_or(0) > 1
+                                {
+                                    continue;
+                                }
+                                if !seen_edges.insert(use_.edge) {
                                     continue;
                                 }
                                 let geometry = edge_geometry(own, use_.edge)?;
@@ -5381,6 +5463,7 @@ fn face_uv_pieces_raw(
     let mut assigned: BTreeMap<usize, f64> = BTreeMap::new();
     let mut cursor_u: Option<f64> = None;
     let mut cursor_vertex: Option<usize> = None;
+    let solid_own = own.solid_faces(SolidId(0)).is_ok();
     for uses in loops.iter() {
         let mut loop_edge_counts: BTreeMap<ocad_topo::EdgeId, usize> = BTreeMap::new();
         for use_ in &uses.uses {
@@ -5388,7 +5471,8 @@ fn face_uv_pieces_raw(
         }
         let mut loop_pieces: Vec<UvPiece> = Vec::new();
         for use_ in &uses.uses {
-            if matches!(surface, Surface::Sphere(_))
+            if solid_own
+                && matches!(surface, Surface::Sphere(_))
                 && loop_edge_counts.get(&use_.edge).copied().unwrap_or(0) > 1
             {
                 continue;
@@ -7841,8 +7925,8 @@ fn rebuild(
         ocad_topo::EdgeId,
     )> = Vec::new();
     let mut out_faces = Vec::new();
-    let mut degenerate_edges: BTreeMap<(u8, u32, usize), ocad_topo::EdgeId> = BTreeMap::new();
-    for region in regions {
+    let mut degenerate_edges: BTreeMap<(usize, u32, usize), ocad_topo::EdgeId> = BTreeMap::new();
+    for (region_index, region) in regions.iter().enumerate() {
         let own = region.side.body(a, b);
         let geometry = own.face(region.face).map_err(|_| BoolError::Missing)?;
         let mut face_degenerate: Vec<usize> = Vec::new();
@@ -8035,11 +8119,7 @@ fn rebuild(
                 if !touches {
                     continue;
                 }
-                let key = (
-                    if matches!(region.side, Side::A) { 0 } else { 1 },
-                    region.face.0,
-                    v,
-                );
+                let key = (region_index, region.face.0, v);
                 let deg_edge = if let Some(&id) = degenerate_edges.get(&key) {
                     id
                 } else {

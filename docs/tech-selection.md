@@ -8955,3 +8955,53 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 - 回归: 7 个 simple 网格保持全绿 (bcommon 83, bcut 110, bfuse 102,
   bopcommon 378, bopcut 379, bopfuse 375, boptuc 373), `builder_staged`
   77/77 通过; ZP8 的 reversed inner shell 空交在最终壳定向多数票下恢复为空.
+
+## 105. 布尔续片: 圆柱面线积分帧定向修正与同球面片面 seam 压印分裂 (2026-12-19)
+
+### 105.1 参考与根因 (规则 6)
+
+- `bcut_complex/E3` (非平面半空间 `bsurf2` 切 `revol1`): 结果拓扑
+  V4/E6/W4/F4/SHELL1/SOLID1 与参考一致, 但 `checkprops` 面积 0.351135 对参考
+  0.402138 (约 12.7% 缺). 逐面核对: 参考圆柱面面积 0.16125, 我们
+  0.11027; 参考与我们的曲面/环三维几何一致, 偏差来自面面积积分
+  `cylinder_boundary_integrals`. BREP 圆柱帧可为左手系 (记录中 XDir×YDir
+  与 Axis 反向, 例 E3 `revol1` 圆柱轴 +X, XDir=(0,-0.995,0.0998),
+  YDir=(0,0.0998,0.995), XDir×YDir=-X); 参考圆柱面的参数 u 沿
+  XDir/YDir 定向, 圆弧边的参数绕向应相对参数帧法向 XDir×YDir 判定而不是
+  相对 Axis. 原实现用 `circle.normal()·axis` 判 winding, 在左手机架上把
+  圆弧边的 du 符号翻反, 圆弧贡献与两条 B 样条截面边贡献相消出错. 现改为
+  `circle.normal()·(x_dir×y_dir)`. 新增回归单测
+  `cylinder_arc_area_uses_the_parametric_frame_orientation` (左手圆柱帧 +
+  圆弧/弦闭合零面积环, 错误符号会给出 2Rhθ 的非零面积).
+- `bcommon_complex/B1` (同球面不同标架片面: f1 半球与 f41 绕 Z 旋转 20° 的
+  球冠, bcommon): 参考共同区域为球冠, 但被 f1 的 seam 经线 (方位 0°) 与
+  f41 自身 seam (方位 20°) 切成两片, 面积 296.706 (340°) 与 17.4533 (20°),
+  拓扑 V4/E7/W2/F2. 原 `sheet_same_carrier_containment` 包含快路径直接
+  克隆球冠 (F1/E4/V3/W1), 丢失两条 seam 经线压印; 关闭快路径后通用分区仍有
+  三处缺口:
+  1. 同域截面边界收集 (`intersect_and_split` 的 Same 分支) 原先跳过面环中
+     使用次数 >1 的边, 把球面片面的 seam 边排除在压印之外; 参考
+     BuilderFace/Builder 把 seam 边也作为同域压印源 (其边界边/环均参与).
+     现在 sheet-sheet (`sheet_pair`) 同域收集纳入重复 seam 边并按边去重;
+     实体-实体的既有跳过行为保持不变.
+  2. `face_uv_pieces_raw` 无 pcurve 球面分支原无条件跳过环内重复 seam 边;
+     改为仅对实体面保持跳过, sheet 球面保留 seam 边参与 UV 分区 (B1 结果
+     两片各自需要 seam 边作为边界).
+  3. `rebuild` 的极点退化边缓存键原按 `(side, face, vertex)` 复用, 使同一
+     源面分出的两片共用一条退化边; 参考 B1 两片各有一条极点退化边 (E7),
+     现键加入结果区域序号, 每个结果面独立退化边.
+  4. `sheet_same_carrier_containment` 的 Common/Fuse 克隆路径新增
+     `sheet_seam_imprint_needed`: 若包含者 seam 边有一段严格位于被包含片面
+     内部且不与被包含者 seam 几何重合, 则不克隆而走通用压印分区 (B1 走通
+     用路径; A6 两片 seam 同方位重合, 仍直接克隆为参考的 F1/E4/V3/W1).
+- 备注 (分歧/已知): 尝试在 `group_cycles` 跳过零面积双 half-edge spur 环会
+  影响 Builder 的 `all_regions` 实体区域分组 (D1/D7 等), 已回退; A6 等 seam
+  重合情形由包含快路径覆盖.
+
+### 105.2 结果
+
+- `bcut_complex/E3`: 通过 (拓扑与面积 0.402138).
+- `bcommon_complex/B1`: 通过 (V4/E7/W2/F2, 面积 314.159); A1-A9 保持通过.
+- 回归: bcommon_simple 83/83, boptuc_simple 373/373; bcommon_complex 的
+  A1-A9 与 B1 均通过. 仍失败的复杂案: C2, C6, D4, F9, G1, F2, F7 及 D1/D7 等
+  既有基线差异不在本片范围.
