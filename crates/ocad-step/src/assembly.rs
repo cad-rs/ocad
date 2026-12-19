@@ -930,6 +930,37 @@ impl MappedFile {
                 }
             }
             (
+                CsgPrimitivePlacement::Axis2(position),
+                CsgPrimitiveShape::Ellipsoid {
+                    semi_axis_1_mm,
+                    semi_axis_2_mm,
+                    semi_axis_3_mm,
+                },
+            ) => {
+                let Some(frame) = self.model.frame(*position) else {
+                    return;
+                };
+                if !(semi_axis_1_mm.is_finite()
+                    && semi_axis_2_mm.is_finite()
+                    && semi_axis_3_mm.is_finite()
+                    && *semi_axis_1_mm > 0.0
+                    && *semi_axis_2_mm > 0.0
+                    && *semi_axis_3_mm > 0.0)
+                {
+                    return;
+                }
+                let dx = frame.x * *semi_axis_1_mm;
+                let dy = frame.y * *semi_axis_2_mm;
+                let dz = frame.z * *semi_axis_3_mm;
+                let half = Vector3::new(
+                    (dx.x * dx.x + dy.x * dy.x + dz.x * dz.x).sqrt(),
+                    (dx.y * dx.y + dy.y * dy.y + dz.y * dz.y).sqrt(),
+                    (dx.z * dx.z + dy.z * dy.z + dz.z * dz.z).sqrt(),
+                );
+                include(bounds, frame.origin - half);
+                include(bounds, frame.origin + half);
+            }
+            (
                 CsgPrimitivePlacement::World,
                 CsgPrimitiveShape::Tetrahedron { points_mm }
                 | CsgPrimitiveShape::ConvexHexahedron { points_mm },

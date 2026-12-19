@@ -142,11 +142,44 @@ pub fn cone_to_bspline(cone: &Cone, v1: f64, v2: f64) -> Result<BSplineSurface, 
 /// full-turn form, the meridian direction runs pole to pole with five
 /// pole rows (knots −π/2, 0, π/2, end multiplicity three).
 pub fn sphere_to_bspline(sphere: &Sphere) -> Result<BSplineSurface, GeomError> {
-    let center = sphere.center();
     let radius = sphere.radius();
-    let x = sphere.x_dir();
-    let y = sphere.y_dir();
-    let z = sphere.z_dir();
+    ellipsoid_surface(
+        sphere.center(),
+        sphere.x_dir(),
+        sphere.y_dir(),
+        sphere.z_dir(),
+        [radius, radius, radius],
+    )
+}
+
+/// The whole ellipsoid aligned with the supplied orthonormal frame and
+/// semi-axes: the affine image of the rational sphere scaffold, preserving
+/// the sphere's degree, knots and weights.
+pub fn ellipsoid_to_bspline(
+    center: nalgebra::Point3<f64>,
+    x_dir: nalgebra::Vector3<f64>,
+    y_dir: nalgebra::Vector3<f64>,
+    z_dir: nalgebra::Vector3<f64>,
+    semi_axes: [f64; 3],
+) -> Result<BSplineSurface, GeomError> {
+    if semi_axes
+        .iter()
+        .any(|axis| !axis.is_finite() || *axis <= 0.0)
+    {
+        return Err(GeomError::InvalidRadius);
+    }
+    // Reuse the sphere frame validation for finite orthonormal directions.
+    let _ = Sphere::try_new(center, x_dir, y_dir, z_dir, 1.0)?;
+    ellipsoid_surface(center, x_dir, y_dir, z_dir, semi_axes)
+}
+
+fn ellipsoid_surface(
+    center: nalgebra::Point3<f64>,
+    x: nalgebra::Vector3<f64>,
+    y: nalgebra::Vector3<f64>,
+    z: nalgebra::Vector3<f64>,
+    semi_axes: [f64; 3],
+) -> Result<BSplineSurface, GeomError> {
     // Meridian scaffold: the arc formula over [-π/2, π/2].
     let alpha_v = std::f64::consts::FRAC_PI_4;
     let rows = 5;
@@ -159,12 +192,15 @@ pub fn sphere_to_bspline(sphere: &Sphere) -> Result<BSplineSurface, GeomError> {
         // Row radius above the equator plane and height along z, both
         // following the meridian arc (odd rows sit at the tangent
         // intersection).
-        let radial = radius * cos(v) * scale_v;
-        let height = radius * sin(v) * scale_v;
+        let radial = cos(v) * scale_v;
+        let height = sin(v) * scale_v;
         for i in 0..TURN_POLE_COUNT {
             let theta = turn_angle(i);
-            let p =
-                center + (x * cos(theta) + y * sin(theta)) * (radial * turn_scale(i)) + z * height;
+            let lateral = radial * turn_scale(i);
+            let p = center
+                + x * (semi_axes[0] * lateral * cos(theta))
+                + y * (semi_axes[1] * lateral * sin(theta))
+                + z * (semi_axes[2] * height);
             controls.push(Vector4::new(p.x, p.y, p.z, turn_weight(i) * weight_v));
         }
     }
@@ -341,6 +377,35 @@ mod tests {
                 assert!(
                     ((p - sp.center()).norm() - 3.0).abs() < 1.0e-13,
                     "({u},{v}) drifted off the sphere"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ellipsoid_stays_on_the_ellipsoid() {
+        let (a, b, c) = (3.0, 4.0, 5.0);
+        let center = Point3::new(1.0, 2.0, 3.0);
+        let s = ellipsoid_to_bspline(
+            center,
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+            [a, b, c],
+        )
+        .unwrap();
+        assert_eq!(s.n_u(), 7);
+        assert_eq!(s.n_v(), 5);
+        for k in 0..=16 {
+            for m in 0..=12 {
+                let u = FULL_TURN * k as f64 / 16.0;
+                let v = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * m as f64 / 12.0;
+                let p = s.point(u, v).unwrap();
+                let d = p - center;
+                let implicit = (d.x / a).powi(2) + (d.y / b).powi(2) + (d.z / c).powi(2);
+                assert!(
+                    (implicit - 1.0).abs() < 1.0e-12,
+                    "({u},{v}) drifted: {implicit}"
                 );
             }
         }

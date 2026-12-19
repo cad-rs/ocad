@@ -177,8 +177,96 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
             };
             torus_loop_integral(body, &surface, loops, &pot)
         }
+        Surface::Spline(spline) => {
+            if spline.u_period().is_none() || !cancelled_loops_ignoring_degenerate(body, loops)? {
+                return Err(MeasureError::Unsupported);
+            }
+            spline_full_face_volume(spline, geometry.sense)
+        }
         _ => Err(MeasureError::Unsupported),
     }
+}
+
+/// Whether every non-degenerate edge of these loops is traversed equally in
+/// both directions: the whole-surface seam balance of a closed spline body
+/// such as an ellipsoid or a converted sphere.
+fn cancelled_loops_ignoring_degenerate(
+    body: &Body,
+    loops: &[ocad_topo::Loop],
+) -> Result<bool, MeasureError> {
+    let mut balance: std::collections::BTreeMap<ocad_topo::EdgeId, i32> =
+        std::collections::BTreeMap::new();
+    let mut any = false;
+    for loop_ in loops {
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            any = true;
+            let entry = balance.entry(use_.edge).or_insert(0);
+            *entry += if use_.sense.is_forward() { 1 } else { -1 };
+        }
+    }
+    Ok(any && balance.values().all(|&v| v == 0))
+}
+
+/// Full-domain divergence volume of a closed spline surface (an ellipsoid
+/// or converted sphere): `(1/3) int p . (Su x Sv) du dv` over the natural
+/// domain with tensor-product Gauss quadrature.
+fn spline_full_face_volume(
+    spline: &ocad_geom::BSplineSurface,
+    sense: bool,
+) -> Result<f64, MeasureError> {
+    let ((u0, u1), (v0, v1)) = spline.domain();
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0)
+    {
+        return Err(MeasureError::Unsupported);
+    }
+    let order = 8usize;
+    let xs = ocad_math::gauss_points::gauss_points(order);
+    let ws = ocad_math::gauss_points::gauss_weights(order);
+    let spans = |knots: &[f64], lo: f64, hi: f64| -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        for pair in knots.windows(2) {
+            if pair[1] > pair[0] && pair[0] >= lo && pair[1] <= hi {
+                out.push((pair[0], pair[1]));
+            }
+        }
+        if out.is_empty() {
+            out.push((lo, hi));
+        }
+        out
+    };
+    let u_spans = spans(spline.knots_u(), u0, u1);
+    let v_spans = spans(spline.knots_v(), v0, v1);
+    let mut total = 0.0;
+    for &(ua, ub) in &u_spans {
+        let half_u = 0.5 * (ub - ua);
+        let mut inner = 0.0;
+        for &(va, vb) in &v_spans {
+            let half_v = 0.5 * (vb - va);
+            let mut span_sum = 0.0;
+            for (iu, &xu) in xs.iter().enumerate() {
+                let u = ua + half_u * (xu + 1.0);
+                for (iv, &xv) in xs.iter().enumerate() {
+                    let v = va + half_v * (xv + 1.0);
+                    let point = spline.point(u, v).map_err(|_| MeasureError::Unsupported)?;
+                    let du = spline
+                        .u_derivative(u, v)
+                        .map_err(|_| MeasureError::Unsupported)?;
+                    let dv = spline
+                        .v_derivative(u, v)
+                        .map_err(|_| MeasureError::Unsupported)?;
+                    span_sum += ws[iu] * ws[iv] * point.coords.dot(&du.cross(&dv));
+                }
+            }
+            inner += span_sum * half_v;
+        }
+        total += inner * half_u;
+    }
+    let sign = if sense { 1.0 } else { -1.0 };
+    Ok(sign * total / 3.0)
 }
 
 /// Boundary integrals for a cylindrical face patch over its loops:

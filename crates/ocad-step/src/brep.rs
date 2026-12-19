@@ -3691,6 +3691,30 @@ fn csg_primitive_body(
             )?))
         }
         (
+            CsgPrimitivePlacement::Axis2(position),
+            CsgPrimitiveShape::Ellipsoid {
+                semi_axis_1_mm,
+                semi_axis_2_mm,
+                semi_axis_3_mm,
+            },
+        ) => {
+            let frame = file
+                .model
+                .frame(*position)
+                .ok_or(BrepError::Missing("csg primitive frame"))?;
+            let base = ocad_build::prim::ellipsoid_solid(
+                *semi_axis_1_mm,
+                *semi_axis_2_mm,
+                *semi_axis_3_mm,
+            )
+            .map_err(|error| BrepError::Rejected {
+                entity: "csg ellipsoid",
+                reason: error.to_string(),
+            })?;
+            let transform = crate::assembly::Rigid3::from_frame(frame).to_math();
+            Ok(Some(transformed_body(&base, &transform)))
+        }
+        (
             CsgPrimitivePlacement::Surface(surface),
             CsgPrimitiveShape::HalfSpace {
                 agreement_flag,
@@ -7252,5 +7276,49 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let (min, max) = file.definition_bounds(52).unwrap();
         assert!((min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
         assert!((max - Point3::new(2.0, 3.0, 6.0)).norm() < 1e-9, "{max:?}");
+    }
+
+    #[test]
+    fn ellipsoid_csg_primitive_evaluates_with_expected_volume_and_bounds() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#10=CARTESIAN_POINT('',(10.,20.,30.));\n\
+#11=DIRECTION('',(0.,0.,1.));\n\
+#12=DIRECTION('',(1.,0.,0.));\n\
+#13=AXIS2_PLACEMENT_3D('',#10,#11,#12);\n\
+#14=ELLIPSOID('ell',#13,3.,4.,5.);\n\
+#50=PRODUCT('p','P','',());\n\
+#51=PRODUCT_DEFINITION_FORMATION('','',#50);\n\
+#52=PRODUCT_DEFINITION('','',#51,$);\n\
+#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
+#54=SHAPE_REPRESENTATION('SR',(#14),$);\n\
+#55=SHAPE_DEFINITION_REPRESENTATION(#53,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let t = Tolerances::spike();
+        let ellipsoid = csg_body(&file, 14, &t).unwrap().expect("ellipsoid body");
+        assert_eq!(ellipsoid.topo().len_vertices(), 2);
+        assert_eq!(ellipsoid.topo().len_edges(), 3);
+        assert_eq!(ellipsoid.topo().len_faces(), 1);
+        assert_eq!(ellipsoid.topo().len_solids(), 1);
+        let volume = ocad_topoalgo::solid_volume(&ellipsoid, ocad_topo::SolidId(0), &t).unwrap();
+        let expected = 4.0 / 3.0 * std::f64::consts::PI * 3.0 * 4.0 * 5.0;
+        assert!(
+            (volume - expected).abs() < expected * 1e-4,
+            "ellipsoid volume {volume}, expected {expected}"
+        );
+        let bodies = file.definition_bodies(52, &t).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!(
+            (min - Point3::new(7.0, 16.0, 25.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!(
+            (max - Point3::new(13.0, 24.0, 35.0)).norm() < 1e-9,
+            "{max:?}"
+        );
     }
 }

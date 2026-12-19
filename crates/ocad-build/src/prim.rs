@@ -20,7 +20,7 @@
 
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
-use ocad_geom::{Circle3, Cone, Cylinder, Line3, Plane, Sphere, Torus};
+use ocad_geom::{Circle3, Cone, Cylinder, Ellipse3, Line3, Plane, Sphere, Torus, convert_surface};
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, VertexId};
 
@@ -853,6 +853,75 @@ pub fn sphere_solid(radius: f64) -> Result<Body, BuildError> {
     finish_solid(b, &[face])
 }
 
+/// Builds the ellipsoid with semi-axes `semi_axis_1`, `semi_axis_2` and
+/// `semi_axis_3` along local x, y and z, centered at the origin. The surface
+/// is the exact rational B-spline affine image of the sphere scaffold; the
+/// seam meridian is an `Ellipse3` south to north on the +x side.
+pub fn ellipsoid_solid(
+    semi_axis_1: f64,
+    semi_axis_2: f64,
+    semi_axis_3: f64,
+) -> Result<Body, BuildError> {
+    if !(semi_axis_1 > 0.0
+        && semi_axis_2 > 0.0
+        && semi_axis_3 > 0.0
+        && semi_axis_1.is_finite()
+        && semi_axis_2.is_finite()
+        && semi_axis_3.is_finite())
+    {
+        return Err(BuildError::InvalidPrimitive {
+            reason: "ellipsoid needs positive finite semi-axes",
+        });
+    }
+    let origin = Point3::origin();
+    let x = Vector3::new(1.0, 0.0, 0.0);
+    let y = Vector3::new(0.0, 1.0, 0.0);
+    let z = Vector3::new(0.0, 0.0, 1.0);
+    let mut b = BodyBuilder::new();
+    let north = b.add_vertex(Point3::new(0.0, 0.0, semi_axis_3));
+    let south = b.add_vertex(Point3::new(0.0, 0.0, -semi_axis_3));
+    let e_north = b.add_degenerated_edge(north, &TOL)?;
+    let meridian = Curve3::Ellipse(
+        Ellipse3::try_new(origin, x, z, semi_axis_1, semi_axis_3).map_err(|_| {
+            BuildError::InvalidPrimitive {
+                reason: "degenerate ellipsoid meridian frame",
+            }
+        })?,
+    );
+    let e_seam = b.add_edge(
+        meridian,
+        (1.5 * std::f64::consts::PI, 2.5 * std::f64::consts::PI),
+        south,
+        north,
+        &TOL,
+    )?;
+    let e_south = b.add_degenerated_edge(south, &TOL)?;
+    let surface = convert_surface::ellipsoid_to_bspline(
+        origin,
+        x,
+        y,
+        z,
+        [semi_axis_1, semi_axis_2, semi_axis_3],
+    )
+    .map_err(|_| BuildError::InvalidPrimitive {
+        reason: "ellipsoid surface did not convert",
+    })?;
+    let face = b.add_face(
+        Surface::Spline(surface),
+        true,
+        vec![Loop {
+            uses: vec![
+                used(e_north, Sense::Reversed),
+                used(e_seam, Sense::Reversed),
+                used(e_south, Sense::Forward),
+                used(e_seam, Sense::Forward),
+            ],
+        }],
+        &TOL,
+    )?;
+    finish_solid(b, &[face])
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -932,12 +1001,24 @@ mod tests {
     }
 
     #[test]
+    fn ellipsoid_registers_the_sphere_topology() {
+        let ellipsoid = ellipsoid_solid(3.0, 4.0, 5.0).unwrap();
+        assert_eq!(ellipsoid.topo().len_vertices(), 2);
+        assert_eq!(ellipsoid.topo().len_edges(), 3);
+        assert_eq!(ellipsoid.topo().len_faces(), 1);
+        assert_eq!(ellipsoid.topo().len_shells(), 1);
+        assert_eq!(ellipsoid.topo().len_solids(), 1);
+    }
+
+    #[test]
     fn invalid_arguments_are_rejected() {
         assert!(box_solid([0.0; 3], 0.0, 1.0, 1.0).is_err());
         assert!(cylinder_solid(-1.0, 1.0).is_err());
         assert!(cone_solid(1.0, 1.0, 2.0).is_err());
         assert!(cone_solid(0.0, 0.5, 2.0).is_err());
         assert!(sphere_solid(0.0).is_err());
+        assert!(ellipsoid_solid(0.0, 1.0, 1.0).is_err());
+        assert!(ellipsoid_solid(1.0, f64::NAN, 1.0).is_err());
         assert!(torus_solid(2.0, 2.0).is_err());
         assert!(torus_solid(1.0, 2.0).is_err());
         assert!(wedge_solid(4.0, 3.0, 2.0, 4.0).is_err());

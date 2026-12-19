@@ -242,6 +242,20 @@ impl CsgWriter<'_> {
                     format!("CONVEX_HEXAHEDRON({name},{points})")
                 }
                 (
+                    CsgPrimitivePlacement::Axis2(position),
+                    CsgPrimitiveShape::Ellipsoid {
+                        semi_axis_1_mm,
+                        semi_axis_2_mm,
+                        semi_axis_3_mm,
+                    },
+                ) => {
+                    let position = self.axis2_ref(*position)?;
+                    let a = real(*semi_axis_1_mm / scale)?;
+                    let b = real(*semi_axis_2_mm / scale)?;
+                    let c = real(*semi_axis_3_mm / scale)?;
+                    format!("ELLIPSOID({name},{position},{a},{b},{c})")
+                }
+                (
                     CsgPrimitivePlacement::Surface(surface),
                     CsgPrimitiveShape::HalfSpace {
                         agreement_flag,
@@ -579,6 +593,7 @@ mod tests {
 #76=CARTESIAN_POINT('',(2.,3.,4.));\n\
 #77=CARTESIAN_POINT('',(0.,3.,4.));\n\
 #78=CONVEX_HEXAHEDRON('hex',(#70,#71,#72,#73,#74,#75,#76,#77));\n\
+#80=ELLIPSOID('ell',#24,3.,4.,5.);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
 
     fn close(a: f64, b: f64) {
@@ -715,6 +730,22 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     CsgPrimitiveShape::ConvexHexahedron { points_mm: bp },
                 ) => points_close(ap, bp),
                 (
+                    CsgPrimitiveShape::Ellipsoid {
+                        semi_axis_1_mm: a1,
+                        semi_axis_2_mm: a2,
+                        semi_axis_3_mm: a3,
+                    },
+                    CsgPrimitiveShape::Ellipsoid {
+                        semi_axis_1_mm: b1,
+                        semi_axis_2_mm: b2,
+                        semi_axis_3_mm: b3,
+                    },
+                ) => {
+                    close(*a1, *b1);
+                    close(*a2, *b2);
+                    close(*a3, *b3);
+                }
+                (
                     CsgPrimitiveShape::HalfSpace {
                         agreement_flag: aflag,
                         enclosure: ae,
@@ -800,6 +831,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(written.contains("RECTANGULAR_PYRAMID('pyr',"));
         assert!(written.contains("TETRAHEDRON('tet',"));
         assert!(written.contains("CONVEX_HEXAHEDRON('hex',"));
+        assert!(written.contains("ELLIPSOID('ell',"));
         assert_eq!(written.matches("PLANE('',").count(), 1);
         assert_eq!(written.matches("BOX_DOMAIN(").count(), 1);
         let back = parse_text(&written);

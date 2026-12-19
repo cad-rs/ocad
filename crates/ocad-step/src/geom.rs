@@ -930,6 +930,8 @@ pub enum CsgPrimitiveKind {
     Tetrahedron,
     /// `CONVEX_HEXAHEDRON`.
     ConvexHexahedron,
+    /// `ELLIPSOID`.
+    Ellipsoid,
 }
 
 /// Referenced placement, centre or base entity of a CSG primitive.
@@ -1040,6 +1042,15 @@ pub enum CsgPrimitiveShape {
         /// Eight world-space corner points, in millimetres.
         points_mm: Vec<Point3<f64>>,
     },
+    /// `ELLIPSOID`.
+    Ellipsoid {
+        /// Semi-axis along local x, in millimetres.
+        semi_axis_1_mm: f64,
+        /// Semi-axis along local y, in millimetres.
+        semi_axis_2_mm: f64,
+        /// Semi-axis along local z, in millimetres.
+        semi_axis_3_mm: f64,
+    },
 }
 
 /// Structure record for every CSG primitive and half-space entity.
@@ -1071,6 +1082,7 @@ impl CsgPrimitiveRecord {
             CsgPrimitiveShape::RectangularPyramid { .. } => CsgPrimitiveKind::RectangularPyramid,
             CsgPrimitiveShape::Tetrahedron { .. } => CsgPrimitiveKind::Tetrahedron,
             CsgPrimitiveShape::ConvexHexahedron { .. } => CsgPrimitiveKind::ConvexHexahedron,
+            CsgPrimitiveShape::Ellipsoid { .. } => CsgPrimitiveKind::Ellipsoid,
         }
     }
 }
@@ -1683,6 +1695,8 @@ impl GeometryMapper {
             self.record_csg_faceted_primitive(id, &params, 8, CsgPrimitiveKind::ConvexHexahedron)
         } else if has("torus") && simple {
             self.record_csg_torus(id, &params)
+        } else if has("ellipsoid") && simple {
+            self.record_csg_ellipsoid(id, &params)
         } else if has("boxed_half_space") && simple {
             self.record_csg_half_space(id, &params, true)
         } else if has("half_space_solid") && simple {
@@ -2316,6 +2330,28 @@ impl GeometryMapper {
             CsgPrimitiveShape::Torus {
                 major_radius_mm,
                 minor_radius_mm,
+            },
+        )
+    }
+
+    fn record_csg_ellipsoid(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let scale = self.units.length_to_mm;
+        let semi_axis_1_mm = arg_num(params, 2)? * scale;
+        let semi_axis_2_mm = arg_num(params, 3)? * scale;
+        let semi_axis_3_mm = arg_num(params, 4)? * scale;
+        if !semi_axis_1_mm.is_finite() || !semi_axis_2_mm.is_finite() || !semi_axis_3_mm.is_finite()
+        {
+            return Err(Skip::Bad("csg primitive values are not finite"));
+        }
+        self.push_csg_primitive(
+            id,
+            text_at(params, 0),
+            CsgPrimitivePlacement::Axis2(position),
+            CsgPrimitiveShape::Ellipsoid {
+                semi_axis_1_mm,
+                semi_axis_2_mm,
+                semi_axis_3_mm,
             },
         )
     }
@@ -7730,6 +7766,34 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         assert_eq!(points_mm.len(), 8);
         assert_eq!(points_mm[6], Point3::new(2.0, 3.0, 4.0));
+    }
+
+    #[test]
+    fn ellipsoid_csg_primitive_maps_semi_axes() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#10=CARTESIAN_POINT('',(1.,2.,3.));\n\
+#11=DIRECTION('',(0.,0.,1.));\n\
+#12=DIRECTION('',(1.,0.,0.));\n\
+#13=AXIS2_PLACEMENT_3D('',#10,#11,#12);\n\
+#14=ELLIPSOID('ell',#13,3.,4.,5.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(file.csg_primitives.len(), 1);
+        let ellipsoid = &file.csg_primitives[0];
+        assert_eq!(ellipsoid.kind(), CsgPrimitiveKind::Ellipsoid);
+        assert_eq!(ellipsoid.placement, CsgPrimitivePlacement::Axis2(13));
+        assert_eq!(
+            ellipsoid.shape,
+            CsgPrimitiveShape::Ellipsoid {
+                semi_axis_1_mm: 3.0,
+                semi_axis_2_mm: 4.0,
+                semi_axis_3_mm: 5.0,
+            }
+        );
     }
 
     #[test]
