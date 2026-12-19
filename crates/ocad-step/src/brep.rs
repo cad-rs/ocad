@@ -8591,6 +8591,37 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn degenerate_torus_inner_sheet_evaluates_and_projects() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=DEGENERATE_TOROIDAL_SURFACE('',#4,2.,5.,.F.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert!(file.surface_flipped(5));
+        let surface = kernel_surface(&file, 5, &mut Vec::new()).unwrap();
+        assert!(matches!(surface, Surface::Revolution(_)));
+        let tau = std::f64::consts::TAU;
+        let u = 0.7;
+        let v = 3.0;
+        let point = surface.point(u, v).unwrap();
+        let expected = Point3::new(
+            (2.0 + 5.0 * v.cos()) * u.cos(),
+            (2.0 + 5.0 * v.cos()) * u.sin(),
+            5.0 * v.sin(),
+        );
+        assert!(
+            (point - expected).norm() < 1e-12,
+            "{point:?} vs {expected:?}"
+        );
+        let (got_u, got_v) = ocad_topoalgo::surface_to_uv(&surface, point).unwrap();
+        assert!((got_u - u.rem_euclid(tau)).abs() < 1e-9, "{got_u}");
+        assert!((got_v - v).abs() < 1e-9, "{got_v}");
+    }
+
+    #[test]
     fn rectangular_composite_analytic_patches_build_faces() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=CARTESIAN_POINT('',(0.,0.,0.));\n\

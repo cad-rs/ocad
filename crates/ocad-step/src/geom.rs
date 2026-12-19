@@ -2048,11 +2048,7 @@ impl GeometryMapper {
         } else if has("toroidal_surface") && simple {
             self.map_torus(id, &params)
         } else if has("degenerate_toroidal_surface") && simple {
-            // The degenerate subtype shares the torus layout plus a
-            // trailing sheet-selection flag; the flag only labels which
-            // sheet of a self-intersecting torus the loops trim, the
-            // parametric surface is the same, so the same mapping applies.
-            self.map_torus(id, &params)
+            self.map_degenerate_toroidal_surface(id, &params)
         } else if has("rectangular_trimmed_surface") && simple {
             self.map_rectangular_trimmed_surface(id, &params)
         } else if has("surface_of_revolution") && simple {
@@ -4217,6 +4213,53 @@ impl GeometryMapper {
         }
         self.built
             .insert(id, Built::Surface(MappedSurface::Torus(torus)));
+        Ok(())
+    }
+
+    /// `DEGENERATE_TOROIDAL_SURFACE(name, position, major, minor,
+    /// select_outer)`: valid only when the tube crosses the axis (`major <
+    /// minor`). The outer sheet is the kernel torus patch whose radial
+    /// coordinate stays positive; the inner sheet has a negative radial
+    /// coordinate in the torus formula and its projection folds onto the
+    /// wrong branch, so it is the same `(u, v)` parameterization carried by
+    /// the surface of revolution of the tube circle centered at
+    /// `origin + major * x` with x/z frame, whose natural normal runs
+    /// opposite the STEP inner-sheet normal and is flipped accordingly.
+    fn map_degenerate_toroidal_surface(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let position = ref_id(params.get(1))?;
+        let raw_major = arg_num(params, 2)?;
+        let raw_minor = arg_num(params, 3)?;
+        let select_outer = boolean(params.get(4))?;
+        let major = raw_major.abs() * self.units.length_to_mm;
+        let minor = raw_minor.abs() * self.units.length_to_mm;
+        if raw_major <= 0.0 || raw_minor <= 0.0 || major >= minor {
+            return Err(Skip::Bad(
+                "degenerate toroidal surface does not cross its axis",
+            ));
+        }
+        let frame = self.frame_of(position)?;
+        if select_outer {
+            let torus = Torus::try_new(frame.origin, frame.x, frame.y, frame.z, major, minor)
+                .map_err(|_| Skip::Bad("torus did not validate"))?;
+            self.file.model.flipped_surfaces.remove(&id);
+            self.built
+                .insert(id, Built::Surface(MappedSurface::Torus(torus)));
+            return Ok(());
+        }
+        let profile = Circle3::try_new(frame.origin + frame.x * major, frame.x, frame.z, minor)
+            .map_err(|_| Skip::Bad("degenerate torus profile did not validate"))?;
+        let basis = self.synthetic_curve_id(MappedCurve::Circle(profile));
+        self.file.model.flipped_surfaces.insert(id);
+        self.built.insert(
+            id,
+            Built::Surface(MappedSurface::Revolution {
+                basis,
+                axis: Axis1Frame {
+                    origin: frame.origin,
+                    dir: frame.z,
+                },
+            }),
+        );
         Ok(())
     }
 
@@ -6769,7 +6812,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     rr(4),
                     r(2.3),
                     r(5.1),
-                    Param::Enumeration("true".into()),
+                    Param::Enumeration("t".into()),
                 ],
             },
             // A spindle torus written with a negative major radius (outside
@@ -6801,6 +6844,49 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             (wrapped - Point3::new(3.5, 2.0, 3.0)).norm() < 1e-12,
             "{wrapped:?}"
         );
+    }
+
+    #[test]
+    fn degenerate_torus_inner_sheet_maps_as_a_revolution_sheet() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=DEGENERATE_TOROIDAL_SURFACE('',#4,2.,5.,.F.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        )
+        .unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert!(file.surface_flipped(5));
+        let MappedSurface::Revolution { basis, axis } = file.model.surface(5).unwrap() else {
+            panic!("expected inner sheet revolution");
+        };
+        assert_eq!(axis.origin, Point3::origin());
+        assert_eq!(axis.dir, Vector3::new(0.0, 0.0, 1.0));
+        let MappedCurve::Circle(profile) = file.model.curve(*basis).unwrap() else {
+            panic!("expected tube circle profile");
+        };
+        assert!((profile.center() - Point3::new(2.0, 0.0, 0.0)).norm() < 1e-12);
+        assert!((profile.radius() - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn degenerate_torus_requires_a_crossing_tube_and_a_sheet_flag() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=DEGENERATE_TOROIDAL_SURFACE('',#4,5.,2.,.T.);\n\
+#6=DEGENERATE_TOROIDAL_SURFACE('',#4,2.,5.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        )
+        .unwrap();
+        assert!(file.model.surface(5).is_none());
+        assert!(file.model.surface(6).is_none());
     }
 
     #[test]
