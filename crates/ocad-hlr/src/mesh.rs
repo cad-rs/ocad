@@ -17,11 +17,11 @@ use ocad_tess::{
 };
 use ocad_topo::FaceId;
 
-use crate::body::HlrLinesError;
+use crate::body::{HlrLinesError, exact_edge_curve, exact_mesh_silhouette_curve, silhouette_view};
 use crate::hidden::{
     HlrCurve, HlrError, HlrLineKind, HlrParams, HlrPlacedBody, HlrSource, HlrStats, HlrStroke,
-    HlrView, HlrVisibility, VisibilityOracle, hidden_lines_with_oracle, validate_params,
-    validate_placement,
+    HlrView, HlrVisibility, VisibilityOracle, hidden_lines_with_oracle, placement_local_point,
+    validate_params, validate_placement,
 };
 
 /// Extracts visible and hidden drawing curves of `body` from its
@@ -101,6 +101,8 @@ pub fn hlr_mesh_scene_lines_with_stats(
         let mesh = tessellate_body_cancellable(placed.body, tessellation, cancel)?;
         let placed_mesh = place_mesh(&mesh, &placed.placement);
         strokes.extend(mesh_strokes(
+            placed.body,
+            &placed.placement,
             &placed_mesh,
             index,
             view,
@@ -138,7 +140,10 @@ fn place_mesh(mesh: &BodyMesh, placement: &Rigid3) -> BodyMesh {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mesh_strokes(
+    body_ref: &Body,
+    placement: &Rigid3,
     mesh: &BodyMesh,
     body: usize,
     view: &HlrView,
@@ -165,15 +170,21 @@ fn mesh_strokes(
             .map(|p| Point3::new(p[0], p[1], p[2]))
             .collect();
         let closed = (points[0] - points[points.len() - 1]).norm() <= params.tolerance;
+        let exact = body_ref.edge(line.edge).ok().and_then(|geometry| {
+            exact_edge_curve(&geometry.curve.transformed(placement), geometry.range)
+        });
         strokes.push(HlrStroke {
             body,
             source: HlrSource::Edge(line.edge),
             kind,
             points,
             closed,
-            exact: None,
+            exact,
         });
     }
+    let local_view = silhouette_view(view, placement);
+    let contour_tolerance =
+        4.0 * tessellation.linear_deflection + params.tolerance.max(params.tolerances.linear);
     for face_range in &mesh.faces {
         if cancel.is_canceled() {
             return Err(HlrLinesError::Tess(TessError::Canceled));
@@ -188,13 +199,28 @@ fn mesh_strokes(
                 continue;
             }
             let closed = (chain[0] - chain[chain.len() - 1]).norm() <= merge;
+            let exact = local_view.as_ref().and_then(|local_view| {
+                let surface = &body_ref.face(face_range.face).ok()?.surface;
+                let local_points: Vec<Point3<f64>> = chain
+                    .iter()
+                    .map(|point| placement_local_point(placement, *point))
+                    .collect();
+                exact_mesh_silhouette_curve(
+                    surface,
+                    local_view,
+                    &local_points,
+                    closed,
+                    placement,
+                    contour_tolerance,
+                )
+            });
             strokes.push(HlrStroke {
                 body,
                 source: HlrSource::Face(face_range.face),
                 kind: HlrLineKind::Outline,
                 points: chain,
                 closed,
-                exact: None,
+                exact,
             });
         }
     }
@@ -774,6 +800,144 @@ mod tests {
                 .filter(|c| c.visibility == HlrVisibility::Hidden)
                 .count(),
             3
+        );
+    }
+
+    #[test]
+    fn mesh_edges_and_cylinder_outlines_carry_exact_shapes() {
+        let body = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let view = oblique_view();
+        let tess = TessellationParams::new(0.01, 0.5);
+        let params = HlrParams::new(1.0e-4);
+        let curves = hlr_mesh_lines(&body, &view, &tess, &params, &CancelToken::new()).unwrap();
+        assert!(!curves.is_empty());
+        for curve in &curves {
+            assert!(
+                matches!(curve.shape, crate::HlrCurveShape::Line { .. }),
+                "mesh box edge must report an exact line: {:?}",
+                curve.shape
+            );
+        }
+
+        let body = prim::cylinder_solid(1.0, 2.0).unwrap();
+        let view = HlrView::parallel(Vector3::new(0.0, -1.0, 0.0), Vector3::z()).unwrap();
+        let tess = TessellationParams::new(0.02, 0.3);
+        let curves = hlr_mesh_lines(
+            &body,
+            &view,
+            &tess,
+            &HlrParams::new(1.0e-3),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let outlines: Vec<_> = curves
+            .iter()
+            .filter(|c| c.kind == HlrLineKind::Outline)
+            .collect();
+        assert!(!outlines.is_empty(), "mesh cylinder outline missing");
+        for curve in &outlines {
+            let crate::HlrCurveShape::Line { start, end } = curve.shape else {
+                panic!(
+                    "mesh cylinder generator must report an exact line: {:?}",
+                    curve.shape
+                );
+            };
+            assert!((start[0].abs() - 1.0).abs() < 1.0e-6);
+            assert!(((end[1] - start[1]).abs() - 2.0).abs() < 1.0e-6);
+            for point in &curve.points {
+                assert!((point[0].abs() - 1.0).abs() < 1.0e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_perspective_cylinder_caps_report_projective_conics() {
+        let body = prim::cylinder_solid(1.0, 2.0).unwrap();
+        let view = HlrView::perspective(
+            Point3::new(3.0, 2.0, 4.0),
+            Point3::new(0.0, 0.0, 1.0),
+            Vector3::z(),
+        )
+        .unwrap();
+        let tess = TessellationParams::new(0.02, 0.3);
+        let curves = hlr_mesh_lines(
+            &body,
+            &view,
+            &tess,
+            &HlrParams::new(1.0e-3),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert!(
+            curves
+                .iter()
+                .any(|curve| matches!(curve.shape, crate::HlrCurveShape::ProjectiveConic { .. })),
+            "mesh perspective cylinder cap must report a projective conic: {:?}",
+            curves
+                .iter()
+                .map(|c| (c.kind, c.visibility, c.shape))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn mesh_sphere_patch_outline_reports_an_exact_arc_shape() {
+        let mut b = ocad_build::BodyBuilder::new();
+        let v = b.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let circle =
+            ocad_geom::Circle3::try_new(Point3::origin(), Vector3::x(), Vector3::y(), 1.0).unwrap();
+        let edge = b
+            .add_edge(
+                ocad_brep::Curve3::Circle(circle),
+                (0.0, std::f64::consts::TAU),
+                v,
+                v,
+                &ocad_math::Tolerances::spike(),
+            )
+            .unwrap();
+        let sphere = ocad_geom::Sphere::try_new(
+            Point3::origin(),
+            Vector3::x(),
+            Vector3::y(),
+            Vector3::z(),
+            1.0,
+        )
+        .unwrap();
+        b.add_face(
+            ocad_brep::Surface::Sphere(sphere),
+            true,
+            vec![ocad_topo::Loop {
+                uses: vec![ocad_topo::EdgeUse {
+                    edge,
+                    sense: ocad_topo::Sense::Forward,
+                }],
+            }],
+            &ocad_math::Tolerances::spike(),
+        )
+        .unwrap();
+        let body = b.build();
+        let view = HlrView::parallel(Vector3::new(-1.0, -2.0, -3.0), Vector3::z()).unwrap();
+        let curves = hlr_mesh_lines(
+            &body,
+            &view,
+            &TessellationParams::new(0.02, 0.5),
+            &HlrParams::new(1.0e-3),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert!(
+            curves.iter().any(|curve| {
+                curve.kind == HlrLineKind::Outline
+                    && matches!(
+                        curve.shape,
+                        crate::HlrCurveShape::Arc { radius, .. } if (radius - 1.0).abs() < 1.0e-6
+                    )
+            }),
+            "mesh sphere outline must report an exact arc: {:?}",
+            curves
+                .iter()
+                .map(|c| (c.kind, c.visibility, c.shape))
+                .collect::<Vec<_>>()
         );
     }
 }
