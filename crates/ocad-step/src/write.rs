@@ -1973,9 +1973,18 @@ impl<'a> BodyWriter<'a> {
                     .axis2(torus.center(), torus.z_dir(), torus.x_dir())?;
                 let major = self.builder.length_real(torus.major_radius())?;
                 let minor = self.builder.length_real(torus.minor_radius())?;
-                SurfaceParts::Simple {
-                    keyword: "TOROIDAL_SURFACE",
-                    attributes: format!("#{placement},{major},{minor}"),
+                // A self-intersecting torus selects its outer sheet explicitly;
+                // the kernel torus carrier is the outer sheet.
+                if torus.major_radius() < torus.minor_radius() {
+                    SurfaceParts::Simple {
+                        keyword: "DEGENERATE_TOROIDAL_SURFACE",
+                        attributes: format!("#{placement},{major},{minor},.T."),
+                    }
+                } else {
+                    SurfaceParts::Simple {
+                        keyword: "TOROIDAL_SURFACE",
+                        attributes: format!("#{placement},{major},{minor}"),
+                    }
                 }
             }
             Surface::Spline(spline) => SurfaceParts::Spline(self.spline_surface_groups(spline)?),
@@ -2735,7 +2744,8 @@ mod tests {
     fn round_trips_a_spindle_torus_sheet() {
         // A self-intersecting torus (major below minor, like the corpus
         // files that carry one): the band between two tube circles writes
-        // plain radii and reads back to the same parametrization.
+        // the degenerate subtype on its outer sheet and reads back to the
+        // same parametrization.
         let torus = Surface::Torus(
             ocad_geom::Torus::try_new(
                 Point3::origin(),
@@ -2799,7 +2809,10 @@ mod tests {
             .unwrap();
         let body = builder.build();
         let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
-        assert!(text.contains("TOROIDAL_SURFACE('',#"), "text:\n{text}");
+        assert!(
+            text.contains("DEGENERATE_TOROIDAL_SURFACE('',#") && text.contains(",2.3,5.1,.T.)"),
+            "text:\n{text}"
+        );
         let bodies = read_bodies(&text);
         assert_eq!(bodies.len(), 1);
         assert_eq!(bodies[0].topo().len_faces(), 1);
@@ -2833,6 +2846,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn round_trips_a_reversed_loose_spindle_torus_face() {
+        let torus = Surface::Torus(
+            ocad_geom::Torus::try_new(
+                Point3::origin(),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                Vector3::new(0.0, 0.0, 1.0),
+                2.3,
+                5.1,
+            )
+            .unwrap(),
+        );
+        let tube_circle = |builder: &mut ocad_build::BodyBuilder, u: f64| {
+            let radial = Vector3::new(u.cos(), u.sin(), 0.0);
+            let center = nalgebra::Point3::from(radial * 2.3);
+            let circle =
+                ocad_geom::Circle3::try_new(center, radial, Vector3::new(0.0, 0.0, 1.0), 5.1)
+                    .unwrap();
+            let vertex = builder.add_vertex(center + radial * 5.1);
+            builder
+                .add_edge(
+                    Curve3::Circle(circle),
+                    (0.0, std::f64::consts::TAU),
+                    vertex,
+                    vertex,
+                    &Tolerances::spike(),
+                )
+                .unwrap()
+        };
+        let mut builder = ocad_build::BodyBuilder::new();
+        let first = tube_circle(&mut builder, 0.0);
+        let second = tube_circle(&mut builder, std::f64::consts::FRAC_PI_2);
+        builder
+            .add_face(
+                torus.clone(),
+                false,
+                vec![
+                    Loop {
+                        uses: vec![ocad_topo::EdgeUse {
+                            edge: second,
+                            sense: ocad_topo::Sense::Forward,
+                        }],
+                    },
+                    Loop {
+                        uses: vec![ocad_topo::EdgeUse {
+                            edge: first,
+                            sense: ocad_topo::Sense::Reversed,
+                        }],
+                    },
+                ],
+                &Tolerances::spike(),
+            )
+            .unwrap();
+        let body = builder.build();
+        let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        assert!(
+            text.contains("ORIENTED_SURFACE(.F.) DEGENERATE_TOROIDAL_SURFACE(#")
+                && text.contains(",2.3,5.1,.T.)"),
+            "text:\n{text}"
+        );
+        let bodies = read_bodies(&text);
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].topo().len_faces(), 1);
+        let face = FaceId(0);
+        let geometry = bodies[0].face(face).unwrap();
+        assert!(!geometry.sense);
+        let Surface::Torus(back) = &geometry.surface else {
+            panic!("expected a torus carrier after the oriented round trip");
+        };
+        assert!((back.major_radius() - 2.3).abs() < 1e-9);
+        assert!((back.minor_radius() - 5.1).abs() < 1e-9);
     }
 
     #[test]

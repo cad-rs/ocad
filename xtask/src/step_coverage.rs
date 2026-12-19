@@ -620,6 +620,7 @@ const WRITE: &[&str] = &[
     "conical_surface",
     "spherical_surface",
     "toroidal_surface",
+    "degenerate_toroidal_surface",
     "surface_of_revolution",
     "surface_of_linear_extrusion",
     "offset_surface",

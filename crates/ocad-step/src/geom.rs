@@ -3977,7 +3977,9 @@ impl GeometryMapper {
             self.map_cone(id, &params)?;
         } else if has("spherical_surface") {
             self.map_sphere(id, &params)?;
-        } else if has("toroidal_surface") || has("degenerate_toroidal_surface") {
+        } else if has("degenerate_toroidal_surface") {
+            self.map_degenerate_toroidal_surface(id, &params)?;
+        } else if has("toroidal_surface") {
             self.map_torus(id, &params)?;
         } else if has("surface_of_revolution") {
             self.map_revolution(id, &params)?;
@@ -9107,6 +9109,37 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             (*distance + 2.0).abs() < 1e-12,
             "offset distance {distance}"
         );
+    }
+
+    #[test]
+    fn oriented_degenerate_torus_keeps_the_sheet_flag() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=(ORIENTED_SURFACE(.F.) DEGENERATE_TOROIDAL_SURFACE(#4,2.,5.,.F.) SURFACE() GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM(''));\n\
+#6=(ORIENTED_SURFACE(.T.) DEGENERATE_TOROIDAL_SURFACE(#4,2.,5.,.F.) SURFACE() GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM(''));\n\
+#7=(ORIENTED_SURFACE(.F.) DEGENERATE_TOROIDAL_SURFACE(#4,2.,5.,.T.) SURFACE() GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM(''));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        for id in [5u64, 6] {
+            assert!(
+                matches!(
+                    file.model.surface(id),
+                    Some(MappedSurface::Revolution { .. })
+                ),
+                "oriented inner sheet #{id} must map to the revolution carrier"
+            );
+        }
+        assert!(
+            matches!(file.model.surface(7), Some(MappedSurface::Torus(_))),
+            "oriented outer sheet maps to the torus carrier"
+        );
+        assert!(!file.surface_flipped(5));
+        assert!(file.surface_flipped(6));
+        assert!(file.surface_flipped(7));
     }
 
     #[test]
