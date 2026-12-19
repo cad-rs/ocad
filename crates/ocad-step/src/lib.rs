@@ -60,7 +60,9 @@ pub use annotation::{
 pub use annotation_write::{write_annotation_step, write_annotation_step_with_external};
 pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3};
 pub use assembly_tree::assembly_product_tree;
-pub use brep::{BrepError, csg_body, shell_body, shell_model_body, solid_body};
+pub use brep::{
+    BrepError, csg_body, face_based_surface_model_body, shell_body, shell_model_body, solid_body,
+};
 pub use csg_write::{write_csg_step, write_csg_step_with_external};
 pub use error::StepError;
 pub use fea::{
@@ -104,12 +106,13 @@ pub use feature_history::{
 pub use feature_write::{write_feature_step, write_feature_step_with_external};
 pub use geom::{
     Axis1Frame, AxisFrame, AxisFrame2, BooleanOperator, BooleanResultRecord, BoundRecord,
-    CircularClosedProfileRecord, ConnectedEdgeSetRecord, CsgBoxDomain, CsgPrimitiveKind,
-    CsgPrimitivePlacement, CsgPrimitiveRecord, CsgPrimitiveShape, DefinitionalRepresentationRecord,
-    DegeneratePcurveRecord, EdgeBasedWireframeModelRecord, EdgeCurveRecord, FaceRecord,
-    GeometryMapper, LoopRecord, MappedCurve, MappedDirection, MappedFile, MappedModel, MappedPoint,
-    MappedSurface, MappedVector, OrientedEdgeRecord, OrientedFaceRecord, OrientedShellRecord,
-    PcurveRecord, PolyLoopRecord, ShellModelRecord, ShellRecord, SolidRecord, SurfaceCurveRecord,
+    CircularClosedProfileRecord, ConnectedEdgeSetRecord, ConnectedFaceSetRecord, CsgBoxDomain,
+    CsgPrimitiveKind, CsgPrimitivePlacement, CsgPrimitiveRecord, CsgPrimitiveShape,
+    DefinitionalRepresentationRecord, DegeneratePcurveRecord, EdgeBasedWireframeModelRecord,
+    EdgeCurveRecord, FaceBasedSurfaceModelRecord, FaceRecord, GeometryMapper, LoopRecord,
+    MappedCurve, MappedDirection, MappedFile, MappedModel, MappedPoint, MappedSurface,
+    MappedVector, OrientedEdgeRecord, OrientedFaceRecord, OrientedShellRecord, PcurveRecord,
+    PolyLoopRecord, ShellModelRecord, ShellRecord, SolidRecord, SurfaceCurveRecord,
     VertexLoopRecord, VertexPointRecord, WireframeRepresentationKind,
     WireframeRepresentationRecord,
 };

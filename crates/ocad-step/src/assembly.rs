@@ -348,6 +348,19 @@ impl MappedFile {
             .collect()
     }
 
+    /// Face-based surface model ids directly carried by a definition's
+    /// shape representation, in item order.
+    pub fn definition_face_based_surface_models(&self, definition: u64) -> Vec<u64> {
+        self.connected_definition_items(definition)
+            .into_iter()
+            .filter(|item| {
+                self.face_based_surface_models
+                    .iter()
+                    .any(|model| model.id == *item)
+            })
+            .collect()
+    }
+
     /// Conservative axis-aligned bounds of one definition's geometry in its
     /// own coordinate system, walked through the recorded structure: shape
     /// representation items -> solids -> shells -> faces -> surfaces
@@ -496,6 +509,22 @@ impl MappedFile {
                 });
                 if let Some(shell) = shell {
                     for face in &shell.faces {
+                        self.accumulate_face_bounds(*face, bounds);
+                    }
+                }
+            }
+        }
+        if let Some(model) = self.face_based_surface_models.iter().find(|m| m.id == item) {
+            if !model
+                .face_sets
+                .iter()
+                .all(|set_id| crate::brep::face_set_records_resolve(self, *set_id))
+            {
+                return;
+            }
+            for set_id in &model.face_sets {
+                if let Some(set) = self.connected_face_sets.iter().find(|s| s.id == *set_id) {
+                    for face in &set.faces {
                         self.accumulate_face_bounds(*face, bounds);
                     }
                 }

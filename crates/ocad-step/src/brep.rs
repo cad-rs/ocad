@@ -1158,56 +1158,73 @@ pub(crate) fn shell_records_resolve(file: &MappedFile, boundary: u64) -> bool {
     let Some(shell) = records.shells.get(&shell.id) else {
         return false;
     };
-    for face_id in &shell.faces {
-        let Some((face, _)) = resolve_face_use(&records, *face_id) else {
+    shell
+        .faces
+        .iter()
+        .all(|face_id| face_records_resolve(file, &records, *face_id))
+}
+
+/// Whether every topology record a connected face set needs resolves.
+/// Record-level bounds skip face models that body construction drops.
+pub(crate) fn face_set_records_resolve(file: &MappedFile, set_id: u64) -> bool {
+    let records = RecordIndex::new(file);
+    let Some(set) = records.connected_face_sets.get(&set_id) else {
+        return false;
+    };
+    set.faces
+        .iter()
+        .all(|face_id| face_records_resolve(file, &records, *face_id))
+}
+
+fn face_records_resolve(file: &MappedFile, records: &RecordIndex<'_>, face_id: u64) -> bool {
+    let Some((face, _)) = resolve_face_use(records, face_id) else {
+        return false;
+    };
+    if face.surface == 0 {
+        let Some(points) = &face.polygon else {
             return false;
         };
-        if face.surface == 0 {
-            let Some(points) = &face.polygon else {
-                return false;
-            };
-            if points.len() < 3
-                || points
+        if points.len() < 3
+            || points
+                .iter()
+                .any(|point| !matches!(file.model.point(*point), Some(MappedPoint::P3(_))))
+        {
+            return false;
+        }
+    }
+    for bound_id in &face.bounds {
+        let Some(bound) = records.bounds.get(bound_id) else {
+            continue;
+        };
+        if let Some(loop_record) = records.loops.get(&bound.bound) {
+            for oe in &loop_record.edges {
+                let Some(oriented) = records.oriented_edges.get(oe) else {
+                    return false;
+                };
+                let Some(edge) = records.edge_curves.get(&oriented.element) else {
+                    return false;
+                };
+                for vertex in [edge.start, edge.end] {
+                    if !records.vertex_points.contains_key(&vertex) {
+                        return false;
+                    }
+                }
+            }
+        } else if let Some(poly_loop) = records.poly_loops.get(&bound.bound) {
+            if poly_loop.points.len() < 3
+                || poly_loop
+                    .points
                     .iter()
                     .any(|point| !matches!(file.model.point(*point), Some(MappedPoint::P3(_))))
             {
                 return false;
             }
-        }
-        for bound_id in &face.bounds {
-            let Some(bound) = records.bounds.get(bound_id) else {
-                continue;
-            };
-            if let Some(loop_record) = records.loops.get(&bound.bound) {
-                for oe in &loop_record.edges {
-                    let Some(oriented) = records.oriented_edges.get(oe) else {
-                        return false;
-                    };
-                    let Some(edge) = records.edge_curves.get(&oriented.element) else {
-                        return false;
-                    };
-                    for vertex in [edge.start, edge.end] {
-                        if !records.vertex_points.contains_key(&vertex) {
-                            return false;
-                        }
-                    }
-                }
-            } else if let Some(poly_loop) = records.poly_loops.get(&bound.bound) {
-                if poly_loop.points.len() < 3
-                    || poly_loop
-                        .points
-                        .iter()
-                        .any(|point| !matches!(file.model.point(*point), Some(MappedPoint::P3(_))))
-                {
-                    return false;
-                }
-            } else if let Some(vertex_loop) = records.vertex_loops.get(&bound.bound) {
-                if !records.vertex_points.contains_key(&vertex_loop.vertex) {
-                    return false;
-                }
-            } else {
+        } else if let Some(vertex_loop) = records.vertex_loops.get(&bound.bound) {
+            if !records.vertex_points.contains_key(&vertex_loop.vertex) {
                 return false;
             }
+        } else {
+            return false;
         }
     }
     true
@@ -1247,6 +1264,7 @@ struct RecordIndex<'a> {
     oriented_edges: BTreeMap<u64, &'a OrientedEdgeRecord>,
     vertex_points: BTreeMap<u64, &'a VertexPointRecord>,
     edge_curves: BTreeMap<u64, &'a EdgeCurveRecord>,
+    connected_face_sets: BTreeMap<u64, &'a crate::geom::ConnectedFaceSetRecord>,
 }
 
 impl<'a> RecordIndex<'a> {
@@ -1262,6 +1280,7 @@ impl<'a> RecordIndex<'a> {
             oriented_edges: file.oriented_edges.iter().map(|r| (r.id, r)).collect(),
             vertex_points: file.vertex_points.iter().map(|r| (r.id, r)).collect(),
             edge_curves: file.edge_curves.iter().map(|r| (r.id, r)).collect(),
+            connected_face_sets: file.connected_face_sets.iter().map(|r| (r.id, r)).collect(),
         }
     }
 }
@@ -1437,6 +1456,13 @@ fn polygon_plane_surface(file: &MappedFile, points: Option<&[u64]>) -> Result<Su
 }
 
 /// Builds one body from a set of resolved shells. When `solid_voids` is
+/// One face group in a sheet body: a shell's faces or a connected face
+/// set's faces, with the group's orientation.
+struct FaceGroup {
+    faces: Vec<u64>,
+    reversed: bool,
+}
+
 /// given, shells[0] is the outer shell, the listed shell indices are its
 /// void shells, and a solid wraps them; otherwise the result is a sheet
 /// body with only shells.
@@ -1446,20 +1472,39 @@ fn build_shells_body(
     solid_voids: Option<Vec<usize>>,
     t: &Tolerances,
 ) -> Result<Body, BrepError> {
-    if shells.is_empty() {
-        return Err(BrepError::Missing("shell"));
-    }
     let records = RecordIndex::new(file);
-    let mut faces: Vec<FaceUseRef> = Vec::new();
-    let mut face_index: BTreeMap<(u64, bool), usize> = BTreeMap::new();
-    let mut shell_face_ids: Vec<Vec<(u64, bool)>> = Vec::with_capacity(shells.len());
+    let mut groups = Vec::with_capacity(shells.len());
     for spec in shells {
         let shell = records
             .shells
             .get(&spec.id)
             .ok_or(BrepError::Missing("shell"))?;
-        let mut resolved_faces = Vec::with_capacity(shell.faces.len());
-        for face_id in &shell.faces {
+        groups.push(FaceGroup {
+            faces: shell.faces.clone(),
+            reversed: spec.reversed,
+        });
+    }
+    build_face_groups_body(file, &groups, solid_voids, t)
+}
+
+/// Builds a sheet or solid body from ordered face groups (shells or
+/// connected face sets). With `solid_voids` the groups form a solid.
+fn build_face_groups_body(
+    file: &MappedFile,
+    groups: &[FaceGroup],
+    solid_voids: Option<Vec<usize>>,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    if groups.is_empty() {
+        return Err(BrepError::Missing("shell"));
+    }
+    let records = RecordIndex::new(file);
+    let mut faces: Vec<FaceUseRef> = Vec::new();
+    let mut face_index: BTreeMap<(u64, bool), usize> = BTreeMap::new();
+    let mut shell_face_ids: Vec<Vec<(u64, bool)>> = Vec::with_capacity(groups.len());
+    for group in groups {
+        let mut resolved_faces = Vec::with_capacity(group.faces.len());
+        for face_id in &group.faces {
             let (face, flip) =
                 resolve_face_use(&records, *face_id).ok_or(BrepError::Missing("face"))?;
             let key = (face.id, flip);
@@ -1801,14 +1846,14 @@ fn build_shells_body(
             )?;
         }
     }
-    let mut shell_ids = Vec::with_capacity(shells.len());
-    for (spec, face_ids_in_shell) in shells.iter().zip(&shell_face_ids) {
+    let mut shell_ids = Vec::with_capacity(groups.len());
+    for (group, face_ids_in_shell) in groups.iter().zip(&shell_face_ids) {
         let mut face_uses = Vec::with_capacity(face_ids_in_shell.len());
         for face_id in face_ids_in_shell {
             let index = *face_index.get(face_id).ok_or(BrepError::Missing("face"))?;
             face_uses.push(FaceUse {
                 face: FaceId(index as u32),
-                sense: if spec.reversed {
+                sense: if group.reversed {
                     Sense::Reversed
                 } else {
                     Sense::Forward
@@ -3405,6 +3450,40 @@ pub fn shell_model_body(
     build_shells_body(file, &shells, None, t)
 }
 
+/// Builds one oriented sheet body from a `FACE_BASED_SURFACE_MODEL`: every
+/// non-empty `CONNECTED_FACE_SET` becomes one body shell and no solid is
+/// created.
+pub fn face_based_surface_model_body(
+    file: &MappedFile,
+    model_id: u64,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let model = file
+        .face_based_surface_models
+        .iter()
+        .find(|m| m.id == model_id)
+        .ok_or(BrepError::Missing("face model"))?;
+    let records = RecordIndex::new(file);
+    let mut groups = Vec::with_capacity(model.face_sets.len());
+    for &set_id in &model.face_sets {
+        let set = records
+            .connected_face_sets
+            .get(&set_id)
+            .ok_or(BrepError::Missing("face set"))?;
+        if set.faces.is_empty() {
+            continue;
+        }
+        groups.push(FaceGroup {
+            faces: set.faces.clone(),
+            reversed: false,
+        });
+    }
+    if groups.is_empty() {
+        return Err(BrepError::Missing("face set"));
+    }
+    build_face_groups_body(file, &groups, None, t)
+}
+
 impl MappedFile {
     /// Builds the local-coordinate bodies carried by one product
     /// definition's shape representation: every solid, shell-model,
@@ -3495,6 +3574,16 @@ impl MappedFile {
             }
         } else if self.shell_models.iter().any(|model| model.id == item) {
             match shell_model_body(self, item, t) {
+                Ok(body) => bodies.push(body),
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self
+            .face_based_surface_models
+            .iter()
+            .any(|model| model.id == item)
+        {
+            match face_based_surface_model_body(self, item, t) {
                 Ok(body) => bodies.push(body),
                 Err(BrepError::Missing(_)) => {}
                 Err(e) => return Err(e),
@@ -3664,6 +3753,16 @@ impl MappedFile {
                     continue;
                 }
                 match shell_model_body(self, model.id, t) {
+                    Ok(body) => out.push(body),
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for model in &self.face_based_surface_models {
+                if covered.contains(&model.id) {
+                    continue;
+                }
+                match face_based_surface_model_body(self, model.id, t) {
                     Ok(body) => out.push(body),
                     Err(BrepError::Missing(_)) => {}
                     Err(e) => return Err(e),
@@ -4494,6 +4593,33 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             oriented.topo().shell_faces(ocad_topo::ShellId(0)).unwrap()[0].sense,
             Sense::Reversed
         );
+    }
+
+    #[test]
+    fn face_based_surface_model_builds_sheet_bodies() {
+        let text = QUAD_SHELLS.replace(
+            "#38=SHELL_BASED_SURFACE_MODEL('',(#35));\n",
+            "#47=CONNECTED_FACE_SET('',(#34));\n\
+#48=CONNECTED_FACE_SUB_SET('',(#34),#47);\n\
+#38=FACE_BASED_SURFACE_MODEL('',(#48));\n",
+        );
+        let file = parse_text(&text);
+        assert_eq!(file.connected_face_sets.len(), 2);
+        assert_eq!(file.face_based_surface_models.len(), 1);
+        let sheet = face_based_surface_model_body(&file, 38, &Tolerances::spike()).unwrap();
+        assert_eq!(sheet.topo().len_faces(), 1);
+        assert_eq!(sheet.topo().len_shells(), 1);
+        assert_eq!(sheet.topo().len_solids(), 0);
+        assert_eq!(
+            sheet.topo().shell_faces(ocad_topo::ShellId(0)).unwrap()[0].sense,
+            Sense::Forward
+        );
+        let bodies = file.definition_bodies(43, &Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].topo().len_faces(), 1);
+        let (min, max) = file.definition_bounds(43).unwrap();
+        assert!((min - Point3::origin()).norm() < 1e-12, "{min:?}");
+        assert!((max - Point3::new(1.0, 1.0, 0.0)).norm() < 1e-12, "{max:?}");
     }
 
     #[test]

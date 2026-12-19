@@ -2026,6 +2026,7 @@ fn write_roundtrip_part(
     };
     if file.solids.is_empty()
         && file.shell_models.is_empty()
+        && file.face_based_surface_models.is_empty()
         && file.geometric_sets.is_empty()
         && file.tessellated_shapes.is_empty()
         && file.tessellated_faces.is_empty()
@@ -2036,7 +2037,11 @@ fn write_roundtrip_part(
     let tolerances = Tolerances::spike();
     let bodies = match file.instantiated_bodies(&tolerances) {
         Ok(bodies) if !bodies.is_empty() => bodies,
-        Ok(_) if file.solids.is_empty() && file.shell_models.is_empty() => {
+        Ok(_)
+            if file.solids.is_empty()
+                && file.shell_models.is_empty()
+                && file.face_based_surface_models.is_empty() =>
+        {
             row.no_brep = true;
             return row;
         }

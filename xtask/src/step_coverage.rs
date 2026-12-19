@@ -113,6 +113,9 @@ const READ: &[&str] = &[
     "oriented_closed_shell",
     "oriented_open_shell",
     "shell_based_surface_model",
+    "connected_face_set",
+    "connected_face_sub_set",
+    "face_based_surface_model",
     "edge_based_wireframe_model",
     "shape_representation",
     // Structure: representations and their links.
@@ -882,6 +885,9 @@ fn family_of(keyword: &str) -> &'static str {
         "oriented_closed_shell",
         "oriented_open_shell",
         "shell_based_surface_model",
+        "connected_face_set",
+        "connected_face_sub_set",
+        "face_based_surface_model",
         "edge_based_wireframe_model",
     ];
     const TESSELLATED: &[&str] = &[
@@ -1518,6 +1524,11 @@ mod tests {
         assert_eq!(classify("degenerate_pcurve"), (Status::Read, "geometry"));
         assert_eq!(classify("point_replica"), (Status::Read, "geometry"));
         assert_eq!(classify("offset_curve_2d"), (Status::Read, "geometry"));
+        assert_eq!(classify("connected_face_set"), (Status::Read, "topology"));
+        assert_eq!(
+            classify("face_based_surface_model"),
+            (Status::Read, "topology")
+        );
         assert_eq!(classify("approval"), (Status::Ignore, "management"));
         assert_eq!(
             classify("advanced_brep_shape_representation"),

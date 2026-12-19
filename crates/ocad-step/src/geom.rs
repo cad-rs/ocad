@@ -526,6 +526,26 @@ pub struct ShellModelRecord {
     pub boundaries: Vec<u64>,
 }
 
+/// Structure record for `CONNECTED_FACE_SET` / `CONNECTED_FACE_SUB_SET`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedFaceSetRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced face entities.
+    pub faces: Vec<u64>,
+    /// Parent face set for a `CONNECTED_FACE_SUB_SET`.
+    pub parent: Option<u64>,
+}
+
+/// Structure record for `FACE_BASED_SURFACE_MODEL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaceBasedSurfaceModelRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced `CONNECTED_FACE_SET` entities.
+    pub face_sets: Vec<u64>,
+}
+
 /// Structure record for `MANIFOLD_SOLID_BREP` and `BREP_WITH_VOIDS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolidRecord {
@@ -1032,6 +1052,10 @@ pub struct MappedFile {
     pub oriented_shells: Vec<OrientedShellRecord>,
     /// `SHELL_BASED_SURFACE_MODEL` records.
     pub shell_models: Vec<ShellModelRecord>,
+    /// `CONNECTED_FACE_SET` / `CONNECTED_FACE_SUB_SET` records.
+    pub connected_face_sets: Vec<ConnectedFaceSetRecord>,
+    /// `FACE_BASED_SURFACE_MODEL` records.
+    pub face_based_surface_models: Vec<FaceBasedSurfaceModelRecord>,
     /// `MANIFOLD_SOLID_BREP` and `BREP_WITH_VOIDS` records.
     pub solids: Vec<SolidRecord>,
     /// `EDGE_CURVE` records.
@@ -1551,6 +1575,12 @@ impl GeometryMapper {
             self.record_brep_with_voids(id, &params)
         } else if has("shell_based_surface_model") && simple {
             self.record_shell_model(id, &params)
+        } else if has("connected_face_set") && simple {
+            self.record_connected_face_set(id, &params, false)
+        } else if has("connected_face_sub_set") && simple {
+            self.record_connected_face_set(id, &params, true)
+        } else if has("face_based_surface_model") && simple {
+            self.record_face_based_surface_model(id, &params)
         } else if has("edge_curve") && simple {
             self.record_edge_curve(id, &params)
         } else if (has("oriented_edge") || has("oriented_joint")) && simple {
@@ -3487,6 +3517,40 @@ impl GeometryMapper {
         self.file
             .shell_models
             .push(ShellModelRecord { id, boundaries });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_connected_face_set(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        sub_set: bool,
+    ) -> Result<(), Skip> {
+        let faces = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        let parent = if sub_set {
+            Some(ref_id(params.get(2))?)
+        } else {
+            None
+        };
+        self.file
+            .connected_face_sets
+            .push(ConnectedFaceSetRecord { id, faces, parent });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_face_based_surface_model(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let face_sets = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        self.file
+            .face_based_surface_models
+            .push(FaceBasedSurfaceModelRecord { id, face_sets });
         self.built.insert(id, Built::Other);
         Ok(())
     }
@@ -6117,6 +6181,39 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 id: 5,
                 shell: 2,
                 voids: vec![3]
+            }]
+        );
+    }
+
+    #[test]
+    fn connected_face_sets_and_face_based_surface_model_are_extracted() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CONNECTED_FACE_SET('',(#20,#21));\n\
+#2=CONNECTED_FACE_SUB_SET('',(#20),#1);\n\
+#3=FACE_BASED_SURFACE_MODEL('',(#1,#2));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(
+            file.connected_face_sets,
+            vec![
+                ConnectedFaceSetRecord {
+                    id: 1,
+                    faces: vec![20, 21],
+                    parent: None,
+                },
+                ConnectedFaceSetRecord {
+                    id: 2,
+                    faces: vec![20],
+                    parent: Some(1),
+                },
+            ]
+        );
+        assert_eq!(
+            file.face_based_surface_models,
+            vec![FaceBasedSurfaceModelRecord {
+                id: 3,
+                face_sets: vec![1, 2],
             }]
         );
     }
