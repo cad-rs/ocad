@@ -568,42 +568,89 @@ impl MappedFile {
                     continue;
                 };
                 for &edge_id in &set.edges {
-                    let record_id = if self.edge_curves.iter().any(|edge| edge.id == edge_id) {
-                        edge_id
-                    } else if let Some(oriented) = self
-                        .oriented_edges
-                        .iter()
-                        .find(|oriented| oriented.id == edge_id)
-                    {
-                        oriented.element
-                    } else {
-                        continue;
-                    };
-                    let Some(edge) = self.edge_curves.iter().find(|edge| edge.id == record_id)
-                    else {
-                        continue;
-                    };
-                    if let Some(curve) = self.model.curve(edge.curve) {
-                        for point in mapped_curve_samples(curve) {
-                            include(bounds, point);
+                    self.accumulate_edge_curve_bounds(edge_id, bounds);
+                }
+            }
+        }
+        if let Some(model) = self
+            .shell_based_wireframe_models
+            .iter()
+            .find(|m| m.id == item)
+        {
+            for &boundary in &model.boundaries {
+                if let Some(shell) = self.wire_shells.iter().find(|s| s.id == boundary) {
+                    for &loop_id in &shell.loops {
+                        if let Some(loop_record) = self.loops.iter().find(|l| l.id == loop_id) {
+                            for &edge_id in &loop_record.edges {
+                                self.accumulate_edge_curve_bounds(edge_id, bounds);
+                            }
+                        } else if let Some(vertex_loop) =
+                            self.vertex_loops.iter().find(|l| l.id == loop_id)
+                        {
+                            self.accumulate_vertex_bounds(vertex_loop.vertex, bounds);
                         }
                     }
-                    for vertex_id in [edge.start, edge.end] {
-                        let Some(vertex) = self
-                            .vertex_points
-                            .iter()
-                            .find(|vertex| vertex.id == vertex_id)
-                        else {
-                            continue;
-                        };
-                        if let Some(MappedPoint::P3(point)) = self.model.point(vertex.point) {
-                            include(bounds, *point);
-                        }
-                    }
+                } else if let Some(shell) = self.vertex_shells.iter().find(|s| s.id == boundary)
+                    && let Some(vertex_loop) =
+                        self.vertex_loops.iter().find(|l| l.id == shell.vertex_loop)
+                {
+                    self.accumulate_vertex_bounds(vertex_loop.vertex, bounds);
                 }
             }
         }
         self.accumulate_csg_bounds(item, bounds, &mut BTreeSet::new(), 0);
+    }
+
+    fn accumulate_edge_curve_bounds(
+        &self,
+        edge_id: u64,
+        bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+    ) {
+        let record_id = if self.edge_curves.iter().any(|edge| edge.id == edge_id) {
+            edge_id
+        } else if let Some(oriented) = self
+            .oriented_edges
+            .iter()
+            .find(|oriented| oriented.id == edge_id)
+        {
+            oriented.element
+        } else {
+            return;
+        };
+        let Some(edge) = self.edge_curves.iter().find(|edge| edge.id == record_id) else {
+            return;
+        };
+        if let Some(curve) = self.model.curve(edge.curve) {
+            for point in mapped_curve_samples(curve) {
+                include(bounds, point);
+            }
+        } else if let Some(polyline) = self.polylines.iter().find(|p| p.id == edge.curve) {
+            for &point_id in &polyline.points {
+                if let Some(MappedPoint::P3(point)) = self.model.point(point_id) {
+                    include(bounds, *point);
+                }
+            }
+        }
+        for vertex_id in [edge.start, edge.end] {
+            self.accumulate_vertex_bounds(vertex_id, bounds);
+        }
+    }
+
+    fn accumulate_vertex_bounds(
+        &self,
+        vertex_id: u64,
+        bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+    ) {
+        let Some(vertex) = self
+            .vertex_points
+            .iter()
+            .find(|vertex| vertex.id == vertex_id)
+        else {
+            return;
+        };
+        if let Some(MappedPoint::P3(point)) = self.model.point(vertex.point) {
+            include(bounds, *point);
+        }
     }
 
     fn accumulate_csg_bounds(

@@ -526,6 +526,39 @@ pub struct ShellModelRecord {
     pub boundaries: Vec<u64>,
 }
 
+/// Structure record for `WIRE_SHELL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireShellRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Shell name.
+    pub name: Option<String>,
+    /// Referenced loops (`EDGE_LOOP` / `VERTEX_LOOP`).
+    pub loops: Vec<u64>,
+}
+
+/// Structure record for `VERTEX_SHELL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VertexShellRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Shell name.
+    pub name: Option<String>,
+    /// Referenced `VERTEX_LOOP`.
+    pub vertex_loop: u64,
+}
+
+/// Structure record for `SHELL_BASED_WIREFRAME_MODEL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellBasedWireframeModelRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Model name.
+    pub name: Option<String>,
+    /// Referenced `WIRE_SHELL` / `VERTEX_SHELL` boundaries.
+    pub boundaries: Vec<u64>,
+}
+
 /// Structure record for `CONNECTED_FACE_SET` / `CONNECTED_FACE_SUB_SET`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectedFaceSetRecord {
@@ -1041,6 +1074,8 @@ pub enum WireframeRepresentationKind {
     TwoD,
     /// `EDGE_BASED_WIREFRAME_SHAPE_REPRESENTATION`.
     EdgeBased,
+    /// `SHELL_BASED_WIREFRAME_SHAPE_REPRESENTATION`.
+    ShellBased,
 }
 
 /// Structure record for wireframe shape representations.
@@ -1134,6 +1169,12 @@ pub struct MappedFile {
     pub connected_edge_sets: Vec<ConnectedEdgeSetRecord>,
     /// `EDGE_BASED_WIREFRAME_MODEL` records.
     pub edge_based_wireframe_models: Vec<EdgeBasedWireframeModelRecord>,
+    /// `WIRE_SHELL` records.
+    pub wire_shells: Vec<WireShellRecord>,
+    /// `VERTEX_SHELL` records.
+    pub vertex_shells: Vec<VertexShellRecord>,
+    /// `SHELL_BASED_WIREFRAME_MODEL` records.
+    pub shell_based_wireframe_models: Vec<ShellBasedWireframeModelRecord>,
     /// Wireframe representation records.
     pub wireframe_representations: Vec<WireframeRepresentationRecord>,
     /// Per-group parameters of complex instances, keyed by entity id.
@@ -1569,14 +1610,23 @@ impl GeometryMapper {
             self.record_connected_edge_set(id, &params)
         } else if has("edge_based_wireframe_model") && simple {
             self.record_edge_based_wireframe_model(id, &params)
+        } else if has("wire_shell") && simple {
+            self.record_wire_shell(id, &params)
+        } else if has("vertex_shell") && simple {
+            self.record_vertex_shell(id, &params)
+        } else if has("shell_based_wireframe_model") && simple {
+            self.record_shell_based_wireframe_model(id, &params)
         } else if simple
             && (has("geometrically_bounded_2d_wireframe_representation")
-                || has("edge_based_wireframe_shape_representation"))
+                || has("edge_based_wireframe_shape_representation")
+                || has("shell_based_wireframe_shape_representation"))
         {
             let kind = if has("geometrically_bounded_2d_wireframe_representation") {
                 WireframeRepresentationKind::TwoD
-            } else {
+            } else if has("edge_based_wireframe_shape_representation") {
                 WireframeRepresentationKind::EdgeBased
+            } else {
+                WireframeRepresentationKind::ShellBased
             };
             self.record_wireframe_representation(id, &params, kind)
         } else if has("curve_replica") && simple {
@@ -2180,6 +2230,51 @@ impl GeometryMapper {
         self.file
             .edge_based_wireframe_models
             .push(EdgeBasedWireframeModelRecord {
+                id,
+                name: text_at(params, 0),
+                boundaries,
+            });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_wire_shell(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let loops = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        self.file.wire_shells.push(WireShellRecord {
+            id,
+            name: text_at(params, 0),
+            loops,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_vertex_shell(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let vertex_loop = ref_id(params.get(1))?;
+        self.file.vertex_shells.push(VertexShellRecord {
+            id,
+            name: text_at(params, 0),
+            vertex_loop,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_shell_based_wireframe_model(
+        &mut self,
+        id: u64,
+        params: &[Param],
+    ) -> Result<(), Skip> {
+        let boundaries = list(params.get(1))?
+            .iter()
+            .map(|p| ref_id(Some(p)))
+            .collect::<Result<Vec<u64>, _>>()?;
+        self.file
+            .shell_based_wireframe_models
+            .push(ShellBasedWireframeModelRecord {
                 id,
                 name: text_at(params, 0),
                 boundaries,
@@ -7105,6 +7200,51 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(profile.description.is_none());
         assert_eq!(profile.of_shape, 4);
         assert!(!profile.product_definitional);
+    }
+
+    #[test]
+    fn shell_based_wireframe_records_extract() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=VERTEX_POINT('',#1);\n\
+#3=VERTEX_LOOP('',#2);\n\
+#4=WIRE_SHELL('wires',(#3));\n\
+#5=VERTEX_SHELL('point',#3);\n\
+#6=SHELL_BASED_WIREFRAME_MODEL('shell wire',(#4,#5));\n\
+#7=SHELL_BASED_WIREFRAME_SHAPE_REPRESENTATION('shell rep',(#6),$);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(
+            file.wire_shells,
+            vec![WireShellRecord {
+                id: 4,
+                name: Some("wires".into()),
+                loops: vec![3],
+            }]
+        );
+        assert_eq!(
+            file.vertex_shells,
+            vec![VertexShellRecord {
+                id: 5,
+                name: Some("point".into()),
+                vertex_loop: 3,
+            }]
+        );
+        assert_eq!(
+            file.shell_based_wireframe_models,
+            vec![ShellBasedWireframeModelRecord {
+                id: 6,
+                name: Some("shell wire".into()),
+                boundaries: vec![4, 5],
+            }]
+        );
+        assert_eq!(file.wireframe_representations.len(), 1);
+        let rep = &file.wireframe_representations[0];
+        assert_eq!(rep.id, 7);
+        assert_eq!(rep.kind, WireframeRepresentationKind::ShellBased);
+        assert_eq!(rep.items, vec![6]);
+        assert_eq!(rep.context, None);
     }
 
     #[test]

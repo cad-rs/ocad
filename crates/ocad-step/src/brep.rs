@@ -2087,6 +2087,142 @@ fn edge_based_wireframe_body(
     Ok(Some(body))
 }
 
+/// Adds the welded vertex of one `VERTEX_POINT`, skipping a missing record
+/// like the loose edge path skips missing edges.
+fn add_loose_vertex(
+    file: &MappedFile,
+    vertex: u64,
+    builder: &mut BodyBuilder,
+    vertices: &mut LooseVertices,
+) -> Result<(), BrepError> {
+    match vertex_position(file, vertex) {
+        Ok(point) => {
+            let _ = vertices.vertex(builder, point);
+            Ok(())
+        }
+        Err(BrepError::Missing(_)) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Adds one `POLYLINE` as a chain of loose line edges, skipping degenerate
+/// zero-length steps and non-3D points.
+fn add_loose_polyline(
+    file: &MappedFile,
+    polyline_id: u64,
+    builder: &mut BodyBuilder,
+    vertices: &mut LooseVertices,
+    precision: f64,
+) -> Result<(), BrepError> {
+    let Some(polyline) = file.polylines.iter().find(|p| p.id == polyline_id) else {
+        return Ok(());
+    };
+    for pair in polyline.points.windows(2) {
+        let (Some(MappedPoint::P3(a)), Some(MappedPoint::P3(b))) =
+            (file.model.point(pair[0]), file.model.point(pair[1]))
+        else {
+            continue;
+        };
+        let delta = b - a;
+        let length = delta.norm();
+        if !length.is_finite() || length <= vertices.tolerance {
+            continue;
+        }
+        let Ok(line) = Line3::try_new(*a, delta / length) else {
+            continue;
+        };
+        add_loose_edge(
+            builder,
+            vertices,
+            Curve3::Line(line),
+            (0.0, length),
+            precision,
+        )?;
+    }
+    Ok(())
+}
+
+/// Builds one loose body from a `SHELL_BASED_WIREFRAME_MODEL`: edge loops
+/// become loose edges, vertex loops and vertex shells become standalone
+/// vertices, all welded into one body with no faces, shells or solids.
+/// Missing records are skipped; an empty model yields `None`.
+pub fn shell_based_wireframe_model_body(
+    file: &MappedFile,
+    model_id: u64,
+    t: &Tolerances,
+) -> Result<Option<Body>, BrepError> {
+    let model = file
+        .shell_based_wireframe_models
+        .iter()
+        .find(|model| model.id == model_id)
+        .ok_or(BrepError::Missing("shell based wireframe model"))?;
+    let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
+    let weld = t.linear.max(1e-6);
+    let mut builder = BodyBuilder::new();
+    let mut vertices = LooseVertices::new(weld);
+    let mut seen = BTreeSet::new();
+    for &boundary in &model.boundaries {
+        if let Some(shell) = file.wire_shells.iter().find(|shell| shell.id == boundary) {
+            for &loop_id in &shell.loops {
+                if let Some(loop_record) = file.loops.iter().find(|l| l.id == loop_id) {
+                    for &edge_id in &loop_record.edges {
+                        let record_id = if file.edge_curves.iter().any(|e| e.id == edge_id) {
+                            edge_id
+                        } else if let Some(oriented) =
+                            file.oriented_edges.iter().find(|o| o.id == edge_id)
+                        {
+                            oriented.element
+                        } else {
+                            continue;
+                        };
+                        if !seen.insert(record_id) {
+                            continue;
+                        }
+                        let Some(edge) = file.edge_curves.iter().find(|edge| edge.id == record_id)
+                        else {
+                            continue;
+                        };
+                        if file.polylines.iter().any(|p| p.id == edge.curve) {
+                            add_loose_polyline(
+                                file,
+                                edge.curve,
+                                &mut builder,
+                                &mut vertices,
+                                precision,
+                            )?;
+                            continue;
+                        }
+                        let assembly = match assemble_edge(file, edge, t) {
+                            Ok(assembly) => assembly,
+                            Err(BrepError::Missing(_)) => continue,
+                            Err(error) => return Err(error),
+                        };
+                        add_loose_edge(
+                            &mut builder,
+                            &mut vertices,
+                            assembly.curve,
+                            assembly.range,
+                            precision,
+                        )?;
+                    }
+                } else if let Some(vertex_loop) = file.vertex_loops.iter().find(|l| l.id == loop_id)
+                {
+                    add_loose_vertex(file, vertex_loop.vertex, &mut builder, &mut vertices)?;
+                }
+            }
+        } else if let Some(shell) = file.vertex_shells.iter().find(|shell| shell.id == boundary)
+            && let Some(vertex_loop) = file.vertex_loops.iter().find(|l| l.id == shell.vertex_loop)
+        {
+            add_loose_vertex(file, vertex_loop.vertex, &mut builder, &mut vertices)?;
+        }
+    }
+    let body = builder.build();
+    if body.topo().len_vertices() == 0 && body.topo().len_edges() == 0 {
+        return Ok(None);
+    }
+    Ok(Some(body))
+}
+
 /// Flattens one composite-boundary curve (or plain composite curve) into
 /// its leaf `(parent curve, same_sense)` pairs.
 fn collect_loose_boundary_segments(
@@ -2439,29 +2575,8 @@ fn add_loose_element(
         }
         return Ok(());
     }
-    if let Some(polyline) = file.polylines.iter().find(|p| p.id == element) {
-        for pair in polyline.points.windows(2) {
-            let (Some(MappedPoint::P3(a)), Some(MappedPoint::P3(b))) =
-                (file.model.point(pair[0]), file.model.point(pair[1]))
-            else {
-                continue;
-            };
-            let delta = b - a;
-            let length = delta.norm();
-            if !length.is_finite() || length <= vertices.tolerance {
-                continue;
-            }
-            let Ok(line) = Line3::try_new(*a, delta / length) else {
-                continue;
-            };
-            add_loose_edge(
-                builder,
-                vertices,
-                Curve3::Line(line),
-                (0.0, length),
-                precision,
-            )?;
-        }
+    if file.polylines.iter().any(|p| p.id == element) {
+        add_loose_polyline(file, element, builder, vertices, precision)?;
         return Ok(());
     }
     if let Some(record) = file.curve_bounded_surfaces.iter().find(|c| c.id == element) {
@@ -3569,6 +3684,10 @@ impl MappedFile {
                 .edge_based_wireframe_models
                 .iter()
                 .any(|model| model.id == item)
+                || self
+                    .shell_based_wireframe_models
+                    .iter()
+                    .any(|model| model.id == item)
             {
                 wireframe.push(item);
             } else {
@@ -3597,6 +3716,10 @@ impl MappedFile {
                 .edge_based_wireframe_models
                 .iter()
                 .any(|model| model.id == item)
+                || self
+                    .shell_based_wireframe_models
+                    .iter()
+                    .any(|model| model.id == item)
             {
                 wireframe.push(item);
             } else {
@@ -3688,6 +3811,17 @@ impl MappedFile {
             .any(|model| model.id == item)
         {
             match edge_based_wireframe_body(self, item, t) {
+                Ok(Some(body)) => bodies.push(body),
+                Ok(None) => {}
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self
+            .shell_based_wireframe_models
+            .iter()
+            .any(|model| model.id == item)
+        {
+            match shell_based_wireframe_model_body(self, item, t) {
                 Ok(Some(body)) => bodies.push(body),
                 Ok(None) => {}
                 Err(BrepError::Missing(_)) => {}
@@ -3923,6 +4057,17 @@ impl MappedFile {
                     continue;
                 }
                 match edge_based_wireframe_body(self, model.id, t) {
+                    Ok(Some(body)) => out.push(body),
+                    Ok(None) => {}
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for model in &self.shell_based_wireframe_models {
+                if covered.contains(&model.id) {
+                    continue;
+                }
+                match shell_based_wireframe_model_body(self, model.id, t) {
                     Ok(Some(body)) => out.push(body),
                     Ok(None) => {}
                     Err(BrepError::Missing(_)) => {}
@@ -4217,6 +4362,74 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(back_bodies[0].topo().len_vertices(), 3);
         assert_eq!(back_bodies[0].topo().len_edges(), 2);
         assert_eq!(back_bodies[0].topo().len_faces(), 0);
+    }
+
+    #[test]
+    fn shell_based_wireframe_model_builds_and_round_trips_loose_geometry() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#3=CARTESIAN_POINT('',(2.,3.,0.));\n\
+#4=CARTESIAN_POINT('',(5.,5.,5.));\n\
+#5=CARTESIAN_POINT('',(7.,0.,0.));\n\
+#6=DIRECTION('',(1.,0.,0.));\n\
+#7=VECTOR('',#6,1.);\n\
+#8=LINE('',#1,#7);\n\
+#9=VERTEX_POINT('',#1);\n\
+#10=VERTEX_POINT('',#2);\n\
+#11=EDGE_CURVE('',#9,#10,#8,.T.);\n\
+#12=DIRECTION('',(0.,1.,0.));\n\
+#13=VECTOR('',#12,1.);\n\
+#14=LINE('',#2,#13);\n\
+#15=VERTEX_POINT('',#3);\n\
+#16=EDGE_CURVE('',#10,#15,#14,.T.);\n\
+#17=ORIENTED_EDGE('',*,*,#11,.F.);\n\
+#18=EDGE_LOOP('',(#17,#16));\n\
+#19=VERTEX_POINT('',#4);\n\
+#20=VERTEX_LOOP('',#19);\n\
+#21=VERTEX_POINT('',#5);\n\
+#22=VERTEX_LOOP('',#21);\n\
+#23=WIRE_SHELL('wires',(#18,#20));\n\
+#24=VERTEX_SHELL('point',#22);\n\
+#25=POLYLINE('',(#1,#26,#27));\n\
+#26=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#27=CARTESIAN_POINT('',(0.,1.,2.));\n\
+#28=VERTEX_POINT('',#27);\n\
+#29=EDGE_CURVE('',#9,#28,#25,.T.);\n\
+#30=EDGE_LOOP('',(#29));\n\
+#31=WIRE_SHELL('poly',(#30));\n\
+#32=SHELL_BASED_WIREFRAME_MODEL('shell wire',(#23,#24,#31));\n\
+#33=SHELL_BASED_WIREFRAME_SHAPE_REPRESENTATION('rep',(#32),$);\n\
+#34=PRODUCT('p','part','',());\n\
+#35=PRODUCT_DEFINITION_FORMATION('','',#34);\n\
+#36=PRODUCT_DEFINITION('','',#35,$);\n\
+#37=PRODUCT_DEFINITION_SHAPE('','',#36);\n\
+#38=SHAPE_DEFINITION_REPRESENTATION(#37,#33);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let bodies = file.definition_bodies(36, &Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let body = &bodies[0];
+        assert_eq!(body.topo().len_vertices(), 7);
+        assert_eq!(body.topo().len_edges(), 4);
+        assert_eq!(body.topo().len_faces(), 0);
+        assert_eq!(body.topo().len_solids(), 0);
+        let (min, max) = file.definition_bounds(36).unwrap();
+        assert!((min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(7.0, 5.0, 5.0)).norm() < 1e-9, "{max:?}");
+        let written =
+            crate::write::write_step(&[body], &crate::write::StepWriteOptions::default()).unwrap();
+        let back = parse_text(&written);
+        let back_bodies = back.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(back_bodies.len(), 1);
+        assert_eq!(back_bodies[0].topo().len_vertices(), 7);
+        assert_eq!(back_bodies[0].topo().len_edges(), 4);
+        assert_eq!(back_bodies[0].topo().len_faces(), 0);
+        let built = crate::brep::shell_based_wireframe_model_body(&file, 32, &Tolerances::spike())
+            .unwrap()
+            .unwrap();
+        assert_eq!(built.topo().len_vertices(), 7);
+        assert_eq!(built.topo().len_edges(), 4);
     }
 
     #[test]

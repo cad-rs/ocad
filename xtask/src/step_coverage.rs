@@ -119,6 +119,9 @@ const READ: &[&str] = &[
     "connected_face_sub_set",
     "face_based_surface_model",
     "edge_based_wireframe_model",
+    "wire_shell",
+    "vertex_shell",
+    "shell_based_wireframe_model",
     "shape_representation",
     // Structure: representations and their links.
     "representation",
@@ -893,6 +896,9 @@ fn family_of(keyword: &str) -> &'static str {
         "connected_face_sub_set",
         "face_based_surface_model",
         "edge_based_wireframe_model",
+        "wire_shell",
+        "vertex_shell",
+        "shell_based_wireframe_model",
     ];
     const TESSELLATED: &[&str] = &[
         "coordinates_list",
@@ -930,6 +936,7 @@ fn family_of(keyword: &str) -> &'static str {
         "geometrically_bounded_wireframe_shape_representation",
         "geometrically_bounded_2d_wireframe_representation",
         "edge_based_wireframe_shape_representation",
+        "shell_based_wireframe_shape_representation",
         "advanced_brep_shape_representation",
         "manifold_surface_shape_representation",
         "next_assembly_usage_occurrence",
@@ -1522,6 +1529,16 @@ mod tests {
         assert_eq!(
             classify("edge_based_wireframe_model"),
             (Status::Read, "topology")
+        );
+        assert_eq!(classify("wire_shell"), (Status::Read, "topology"));
+        assert_eq!(classify("vertex_shell"), (Status::Read, "topology"));
+        assert_eq!(
+            classify("shell_based_wireframe_model"),
+            (Status::Read, "topology")
+        );
+        assert_eq!(
+            classify("shell_based_wireframe_shape_representation"),
+            (Status::Read, "assembly")
         );
         assert_eq!(classify("mapped_item"), (Status::Read, "assembly"));
         assert_eq!(classify("swept_surface"), (Status::Gap, "geometry"));
