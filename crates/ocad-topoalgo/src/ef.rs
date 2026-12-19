@@ -774,50 +774,44 @@ fn circle_plane(
 
 /// The circle's parameters where it meets the plane (up to two).
 fn circle_plane_roots(circle: &Circle3, range: (f64, f64), plane: &Plane, tol: f64) -> Vec<f64> {
-    let f = |t: f64| (circle.point(t) - plane.origin()).dot(&plane.normal());
-    // Sample-and-bisect across the window; wraps need the extra turn.
-    // Samples on the surface latch (one root per maximal run).
-    let mut roots = Vec::new();
-    let steps = 64;
-    let mut prev_t = range.0;
-    let mut prev_v = f(prev_t);
-    let mut in_band = false;
+    // Signed plane distance along the circle is offset + amp*cos(t - phi);
+    // solving it in closed form keeps the two closely spaced crossings of
+    // a near-tangent plane that a sampled sign scan would step over.
+    let n = plane.normal();
+    let offset = (circle.center() - plane.origin()).dot(&n);
+    let a = circle.x_dir().dot(&n);
+    let b = circle.y_dir().dot(&n);
+    let amp = circle.radius() * a.hypot(b);
+    if amp <= 1.0e-15 {
+        return Vec::new();
+    }
+    let rhs = -offset / amp;
+    if (rhs.abs() - 1.0).max(0.0) * amp > tol {
+        return Vec::new();
+    }
+    let clamped = rhs.clamp(-1.0, 1.0);
+    let phi = ocad_math::deterministic::atan2(b, a);
+    let delta = ocad_math::deterministic::acos(clamped);
+    let tau = std::f64::consts::TAU;
     let span = range.1 - range.0;
-    for i in 1..=steps {
-        let t = range.0 + span * (i as f64) / steps as f64;
-        let v = f(t);
-        if prev_v.abs() <= tol {
-            if !in_band {
-                in_band = true;
-                roots.push(prev_t);
+    let mut roots = Vec::new();
+    for angle in [phi + delta, phi - delta] {
+        let base = angle.rem_euclid(tau);
+        let k_first = ((range.0 - base) / tau).floor() as i64;
+        let k_last = ((range.1 - base) / tau).ceil() as i64;
+        for k in k_first..=k_last {
+            let t = base + k as f64 * tau;
+            if t >= range.0 - 1.0e-12 && t <= range.1 + 1.0e-12 {
+                roots.push(t.clamp(range.0, range.1));
             }
-        } else {
-            in_band = false;
         }
-        if prev_v.abs() > tol && prev_v * v < 0.0 {
-            let (mut lo, mut hi) = (prev_t, t);
-            for _ in 0..60 {
-                let mid = 0.5 * (lo + hi);
-                if f(lo) * f(mid) <= 0.0 {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            roots.push(0.5 * (lo + hi));
-        }
-        prev_t = t;
-        prev_v = v;
     }
-    if prev_v.abs() <= tol {
-        roots.push(prev_t);
-    }
-    roots.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    roots.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    roots.sort_by(|a, b| a.total_cmp(b));
+    roots.dedup_by(|a, b| (*a - *b).abs() < 1.0e-9);
     // A full-turn window's end coincides with its start: the wrap root is
     // the same physical meeting.
-    if roots.len() > 1 && span > std::f64::consts::TAU - 1e-9 {
-        roots.retain(|t| range.1 - *t > 1e-9);
+    if roots.len() > 1 && span > tau - 1.0e-9 {
+        roots.retain(|t| range.1 - *t > 1.0e-9);
     }
     roots
 }

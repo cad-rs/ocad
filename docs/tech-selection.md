@@ -9228,3 +9228,35 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 - 已知限制 (下一片): 输出/输入笔划为折线, 2D 交点用折线段求交 (未做精确 2D 弧线形状与 Newton 细化), 同一笔划的闭合圆跨起点仍未合并, 无覆盖/去重后处理 (隐藏/可见段重叠不删), 无预算/相位统计/工作项并行 (仅 wrapper 取消检查), `hlr_lines` 仅本体单体 (核心 `hidden_lines` 支持多体, 尚无刚体放置变换), 自由曲面/扫掠面由 `ray_face_hits` 给出精度或 `Uncertain`, 未跑 OCCT runner 对照; 快速路径已在下一片补齐.
 
 **快速路径落地 (2026-12-19, `crates/ocad-hlr/src/mesh.rs`)**: 新增 `hlr_mesh_lines`, 消费 `ocad_tess::BodyMesh`: 边折线 (跳过 seam) + 面三角网格角点法向视线符号变化取轮廓并按容差链成折线; `MeshOracle` 屏幕均匀网格找候选三角形, 射线-三角形遮挡测试使用 own-face/其他面的 deflection 皮肤 (`20*defl+tol` / `2*defl+tol`); `hidden.rs` 抽 `VisibilityOracle` 使两条路径共享 2D 切分/采样加密/合并/输出契约; 参考 Workpiece/cadrs/OCCT `PolyAlgo`, 测试 `ocad-hlr` 11 passed (新增盒体网格/精确计数一致、圆柱网格轮廓、透视盒体网格 9/3). 限制: 网格近似无精确不确定态、单体、大场景 z-buffer 未做、覆盖/去重后处理与精确 2D 弧/Newton 仍待后续.
+
+---
+
+## 111. bcut_complex F7: 近切平面-圆边交点解析求解与薄片实体保留 (2026-12-19)
+
+### 111.1 根因与参考
+
+- F7 操作数为带半径 59.75 外圆柱面的薄板 A 与多面体 B (经
+  `breducetolerance`、`explode so` 后 `bcut result a_1 b_1`). B 的一个竖直平面
+  近乎切于 A 的外圆柱面: 平面到轴距离 59.749974445, 与半径相差
+  2.555e-5, 在底/顶圆边界上截出相距约 0.1105 的两个交点 (透镜形小薄片).
+  参考结果为 2 个实体: 主实体 23 面 + 4 面透镜实体 (顶/底两片透镜面、
+  外圆柱窄条面与 B 平面窄条面), 合计 V48/E71/W31/F27/SHELL2/SOLID2.
+- 原 `ocad-topoalgo/src/ef.rs` 的 `circle_plane_roots` 用 64 点采样加符号
+  变化二分找圆-平面交点. 近切情形两个交点角距约 0.00185 rad, 远小于采样
+  步距 (~0.01 rad), 两点落入同一采样区间且两端函数值同号; 交点间最大平面
+  距离仅 2.555e-5 (大于容差带), 因此整对交点被漏掉 (F7 顶圆边界即漏,
+  导致两条透镜竖截线在 MakeBlocks 中只有单端 pave、不生成截面段), 4 面
+  小实体整体缺失. 参考的平面-圆交线按二次曲线与平面闭式求根, 不依赖采样
+  步距.
+- 修复: `circle_plane_roots` 改为闭式解 `offset + amp*cos(t - phi) = 0`,
+  `phi = atan2(b, a)`, `acos` 得两角并映射进圆边参数窗口 (支持跨圈与整圈
+  去重); 仅当 `|rhs| > 1` 且越界量乘 `amp` 不超过容差带时夹紧为切点.
+  随后 MakeBlocks 在截线两端各获得圆边交点顶点, 生成两条透镜竖截面段,
+  builder 组装出 4 面小实体.
+
+### 111.2 结果
+
+- `bcut_complex/F7`: 通过 (V48/E71/W31/F27/SHELL2/SOLID2).
+- `bcut_complex/F2`、`boptuc_complex` D1/G1 保持通过;
+  `ocad-topoalgo --lib` 88/88, `builder_staged` 3/3 (77/77) 通过.
+- 仍失败复杂案: `boptuc_complex` C2, C6, D4, F9.
