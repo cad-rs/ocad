@@ -9302,3 +9302,41 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 - `bcut_complex` F2/F7、`boptuc_complex` D1/G1 保持通过;
   `ocad-topoalgo --lib` 88/88, `builder_staged` 3/3 (77/77) 通过.
 - 仍失败复杂案: `boptuc_complex` C2, D4, F9.
+
+---
+
+## 113. boptuc_complex D4: 旋转面无界基线参数窗口与点分类修正 (2026-12-19)
+
+### 113.1 根因与参考
+
+- D4 操作数为盒 A `[-25,25]^3` 与 b132 (`bop a b; boptuc` = b132 减盒，
+  参考 V22/E48/W24/F23/SHELL1/SOLID1，面积 19918.1). b132 由半径 25 内筒、
+  母线为空间直线的旋转面 (单叶双曲面)、半径 27.503 外筒及 z=25/47.611
+  两平面围成；直线母线没有天然裁剪参数域，载体的 `v_domain()` 为
+  `(-inf, inf)`.
+- 原 `ocad-topoalgo/src/domain.rs` 的旋转面射线载体求交直接以 `v_domain()`
+  生成经线折线：无限区间上采样得到 NaN 包围盒，旋转面射线命中数为 0；
+  同时 `SweptFaceDomain::new` 用 `v_domain().1.abs()` 作为极点阈值尺度，
+  无限值把边界上每个采样点都标成极点，破坏了 UV 链展开. 结果
+  `classify_point` 把 b132 内部点 (例如盒面 x=-25 上
+  `(-25, 8.59, 8.59)`) 误判为 Outside，builder 在为 b132 侧收集另一操作数
+  的内部面时漏掉绝大多数盒面片，仅剩的 5 片又因相邻盒面缺失而在
+  `assemble_shells` 中被单面双翻转边退化剔除，最终 b132 的完整外表面被
+  当成一个封闭壳且探针落在盒内，Cut 结果为空.
+- 参考分类器对每个面以边界边投影出的有限 UV 窗口作为载体范围，而不是
+  使用无界基曲线的自然参数域；旋转面的射线求交也只在面包围的实际经线
+  区间内采样. 修复：
+  - `SweptFaceDomain` 记录由边界环 UV 链张成的有限 `u_bounds`/`v_bounds`
+    (`parameter_bounds`)；
+  - 旋转面链构建的极点判定改用局部空间尺度 `|p-origin|`，恢复 UV 链展开；
+  - 新增带面参数窗口的 `swept_ray_carrier_hits_in`: 旋转面以有限 `v` 区间
+    构建经线折线与轴距阈值，拉伸面同样采用面窗口内的 `u` 区间；无有限
+    窗口时返回空命中；
+  - `classify.rs` 调用时传入该面的 `parameter_bounds`.
+
+### 113.2 结果
+
+- `boptuc_complex/D4`: 通过 (V22/E48/W24/F23/SHELL1/SOLID1).
+- `bcut_complex` F2/F7、`boptuc_complex` D1/G1/C6 保持通过；
+  `ocad-topoalgo --lib` 88/88, `builder_staged` 3/3 通过.
+- 仍失败复杂案: `boptuc_complex` C2, F9.

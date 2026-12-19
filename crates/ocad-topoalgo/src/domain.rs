@@ -665,6 +665,17 @@ pub fn swept_ray_carrier_hits(
     direction: Vector3<f64>,
     t: &Tolerances,
 ) -> Result<Vec<(f64, f64)>, DomainError> {
+    swept_ray_carrier_hits_in(surface, origin, direction, t, None, None)
+}
+
+pub(crate) fn swept_ray_carrier_hits_in(
+    surface: &Surface,
+    origin: Point3<f64>,
+    direction: Vector3<f64>,
+    t: &Tolerances,
+    u_range: Option<(f64, f64)>,
+    v_range: Option<(f64, f64)>,
+) -> Result<Vec<(f64, f64)>, DomainError> {
     match surface {
         Surface::Extrusion(s) => {
             // A ruling-parallel ray never crosses the ruled wall
@@ -684,7 +695,13 @@ pub fn swept_ray_carrier_hits(
                 let w = b - origin - s.dir * (b - origin).dot(&s.dir);
                 Ok(w.dot(&n))
             };
-            let (u0, u1) = s.u_domain();
+            let (u0, u1) = match u_range {
+                Some((a, b)) if a.is_finite() && b.is_finite() && b > a => (a, b),
+                _ => s.u_domain(),
+            };
+            if !(u0.is_finite() && u1.is_finite() && u1 > u0) {
+                return Ok(Vec::new());
+            }
             let samples = match &s.basis {
                 Curve3::Spline(sp) => (sp.knots().len().saturating_sub(1) * 4).clamp(16, 256),
                 _ => 64,
@@ -741,7 +758,13 @@ pub fn swept_ray_carrier_hits(
             // meridian curve, the ray's image is its own profile.
             const MERIDIAN: usize = 64;
             const SCAN: usize = 128;
-            let (v0, v1) = s.v_domain();
+            let (v0, v1) = match v_range {
+                Some((a, b)) if a.is_finite() && b.is_finite() && b > a => (a, b),
+                _ => s.v_domain(),
+            };
+            if !(v0.is_finite() && v1.is_finite() && v1 > v0) {
+                return Ok(Vec::new());
+            }
             let mut mer = Vec::with_capacity(MERIDIAN);
             for k in 0..MERIDIAN {
                 let v = v0 + (v1 - v0) * k as f64 / (MERIDIAN - 1) as f64;
@@ -887,7 +910,7 @@ pub fn swept_ray_carrier_hits(
                         let d_q = q - s.origin;
                         let z_q = d_q.dot(&s.dir);
                         let radial_q = d_q - s.dir * z_q;
-                        if radial_q.norm() <= 1.0e-9 * s.v_domain().1.abs().max(1.0) {
+                        if radial_q.norm() <= 1.0e-9 * (v1 - v0).abs().max(1.0) {
                             // A hit at the axis: u undefined — the ray is
                             // unreliable.
                             return Err(DomainError::Unsupported);
@@ -1482,6 +1505,8 @@ pub struct SweptFaceDomain {
     chains: Vec<Vec<(f64, f64, bool)>>,
     boundaries: Vec<Vec<Point3<f64>>>,
     edges: Vec<(Curve3, (f64, f64))>,
+    u_bounds: (f64, f64),
+    v_bounds: (f64, f64),
 }
 
 impl SweptFaceDomain {
@@ -1588,7 +1613,7 @@ impl SweptFaceDomain {
                         Surface::Revolution(s) => {
                             let d = sp - s.origin;
                             let axial = d.dot(&s.dir);
-                            (d - s.dir * axial).norm() <= 1.0e-9 * s.v_domain().1.abs().max(1.0)
+                            (d - s.dir * axial).norm() <= 1.0e-9 * d.norm().max(1.0)
                         }
                         Surface::Sphere(s) => {
                             let d = sp - s.center();
@@ -1699,6 +1724,32 @@ impl SweptFaceDomain {
             chains.push(chain);
             boundaries.push(polyline);
         }
+        let mut u_lo = f64::INFINITY;
+        let mut u_hi = f64::NEG_INFINITY;
+        let mut v_lo = f64::INFINITY;
+        let mut v_hi = f64::NEG_INFINITY;
+        for chain in &chains {
+            for &(u, v, _) in chain {
+                if u.is_finite() {
+                    u_lo = u_lo.min(u);
+                    u_hi = u_hi.max(u);
+                }
+                if v.is_finite() {
+                    v_lo = v_lo.min(v);
+                    v_hi = v_hi.max(v);
+                }
+            }
+        }
+        let u_bounds = if u_lo.is_finite() && u_hi.is_finite() && u_hi > u_lo {
+            (u_lo, u_hi)
+        } else {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        };
+        let v_bounds = if v_lo.is_finite() && v_hi.is_finite() && v_hi > v_lo {
+            (v_lo, v_hi)
+        } else {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        };
         Ok(Self {
             surface,
             sense: geometry.sense,
@@ -1707,7 +1758,16 @@ impl SweptFaceDomain {
             chains,
             boundaries,
             edges,
+            u_bounds,
+            v_bounds,
         })
+    }
+
+    /// The face's parameter window spanned by its boundary loops: the
+    /// finite carrier bounds the face actually occupies when the carrier
+    /// itself is unbounded (a line basis for a revolution).
+    pub fn parameter_bounds(&self) -> ((f64, f64), (f64, f64)) {
+        (self.u_bounds, self.v_bounds)
     }
 
     /// The face's domain side at the surface point `(u, v)`.

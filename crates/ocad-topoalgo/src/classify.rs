@@ -12,7 +12,7 @@ use ocad_topo::SolidId;
 
 use crate::domain::{
     DomainError, DomainSide, SweptFaceDomain, point_in_domain, surface_to_uv,
-    swept_ray_carrier_hits, swept_surface_distance, uv_to_surface_point,
+    swept_ray_carrier_hits_in, swept_surface_distance, uv_to_surface_point,
 };
 
 /// Classification result.
@@ -365,7 +365,15 @@ fn ray_face_hits_with_swept(
         }
         ocad_brep::Surface::Extrusion(_) | ocad_brep::Surface::Revolution(_) => {
             let domain = swept.ok_or(ClassifyError::Missing)?;
-            let hits = match swept_ray_carrier_hits(&geometry.surface, origin, direction, t) {
+            let ((u0, u1), (v0, v1)) = domain.parameter_bounds();
+            let hits = match swept_ray_carrier_hits_in(
+                &geometry.surface,
+                origin,
+                direction,
+                t,
+                Some((u0, u1)),
+                Some((v0, v1)),
+            ) {
                 Ok(hits) => hits,
                 Err(DomainError::Unsupported) => {
                     out.grazing = true;
