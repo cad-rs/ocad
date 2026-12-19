@@ -8,7 +8,7 @@
 //! difference for its slope so carriers without second derivatives
 //! work. The result is deterministic: plain arithmetic only.
 
-use nalgebra::{Point3, Vector3};
+use nalgebra::Point3;
 
 use crate::{CurveKind, GeomError, ParamCurve3};
 
@@ -101,12 +101,6 @@ pub fn curve_projection_foot(
     let foot = curve.value(t)?;
     let dist = (foot - point).norm();
     Ok((t, foot, dist))
-}
-
-/// Distance from a point to a vector of three components.
-#[allow(dead_code)]
-fn dist3(a: &Vector3<f64>) -> f64 {
-    a.norm()
 }
 
 #[cfg(test)]

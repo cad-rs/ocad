@@ -71,7 +71,7 @@ pub(crate) fn run_prepare(engine: &mut SplitEngine) {
     }
     let mut attachments: Vec<PreparedImage> = Vec::new();
     for face in faces {
-        let Some(surface) = face_carrier(engine, face) else {
+        let Some(surface) = engine.face_surface(face) else {
             continue;
         };
         if !matches!(surface, Surface::Plane(_)) {
@@ -471,7 +471,7 @@ fn max_tolerance_edge(engine: &SplitEngine, face: RowId) -> f64 {
 /// outside (the reference's face-classifier check).
 fn face_side_outside(engine: &SplitEngine, face: RowId, u: f64, v: f64) -> bool {
     let row = engine.table.row(face);
-    let Some(body) = engine.bodies.get(row.operand as usize) else {
+    let Some(body) = engine.row_body(face) else {
         return false;
     };
     matches!(
@@ -500,15 +500,17 @@ fn adjust_pcurve_on_face(
     image: &Curve2,
     range: (f64, f64),
 ) -> Curve2 {
-    let Some(surface) = face_carrier(engine, face) else {
+    let Some(surface) = engine.face_surface(face) else {
         return image.clone();
     };
     let (period_u, period_v) = surface_periods(&surface);
     if period_u <= 0.0 && period_v <= 0.0 {
         return image.clone();
     }
-    let (u_min, u_max, v_min, v_max) =
-        face_window(engine, face).unwrap_or_else(|| surface.uv_bounds());
+    let (u_min, u_max, v_min, v_max) = engine
+        .face_geometry(face)
+        .and_then(|g| g.window)
+        .unwrap_or_else(|| surface.uv_bounds());
     let mid = 0.5 * (range.0 + range.1);
     let Ok(point) = image.value(mid) else {
         return image.clone();
@@ -593,24 +595,6 @@ fn adjust_pcurve_on_face(
     translate_curve2(image, du, dv).unwrap_or_else(|| image.clone())
 }
 
-/// The carrier of a face row.
-fn face_carrier(engine: &SplitEngine, face: RowId) -> Option<Surface> {
-    let row = engine.table.row(face);
-    let body = engine.bodies.get(row.operand as usize)?;
-    body.face(ocad_topo::FaceId(row.source))
-        .ok()
-        .map(|g| g.surface.clone())
-}
-
-/// The face's explicit parameter window, when it carries one.
-fn face_window(engine: &SplitEngine, face: RowId) -> Option<(f64, f64, f64, f64)> {
-    let row = engine.table.row(face);
-    let body = engine.bodies.get(row.operand as usize)?;
-    body.face(ocad_topo::FaceId(row.source))
-        .ok()
-        .and_then(|g| g.window)
-}
-
 /// Attaches one pcurve. An attached image is re-placed on a periodic
 /// face; an input-stored image is inherited; a common-group member's
 /// image is copied onto a boundary block when it fits the edge; everything
@@ -652,7 +636,7 @@ fn attach(engine: &mut SplitEngine, request: &PcurveRequest) {
         }
         return;
     }
-    let Some(surface) = face_carrier(engine, face) else {
+    let Some(surface) = engine.face_surface(face) else {
         return;
     };
     let Some(range) = engine.table.row(edge).edge_range else {
@@ -706,7 +690,7 @@ fn adjust_existing_pcurve(engine: &mut SplitEngine, edge: RowId, face: RowId) {
     let Some(existing) = engine.table.pcurve_of(edge, face).cloned() else {
         return;
     };
-    let Some(surface) = face_carrier(engine, face) else {
+    let Some(surface) = engine.face_surface(face) else {
         return;
     };
     let (period_u, period_v) = surface_periods(&surface);
@@ -761,7 +745,7 @@ fn ensure_seam_twin(engine: &mut SplitEngine, edge: RowId, face: RowId) {
     if entry.twin.is_some() || !is_seam_edge(engine, edge, face) {
         return;
     }
-    let Some(surface) = face_carrier(engine, face) else {
+    let Some(surface) = engine.face_surface(face) else {
         return;
     };
     let (period_u, period_v) = crate::projection::surface_periods(&surface);
@@ -777,7 +761,10 @@ fn ensure_seam_twin(engine: &mut SplitEngine, edge: RowId, face: RowId) {
         return;
     };
     let shift_u = period_u > 0.0 && (period_v <= 0.0 || d.x.abs() <= d.y.abs());
-    let (u0, u1, v0, v1) = face_window(engine, face).unwrap_or_else(|| surface.uv_bounds());
+    let (u0, u1, v0, v1) = engine
+        .face_geometry(face)
+        .and_then(|g| g.window)
+        .unwrap_or_else(|| surface.uv_bounds());
     let (period, value, bounds) = if shift_u {
         (period_u, m.x, (u0, u1))
     } else {
@@ -804,7 +791,7 @@ fn ensure_seam_twin(engine: &mut SplitEngine, edge: RowId, face: RowId) {
 /// the 3D curve and the lifted image at the range ends (the reference's
 /// endpoint check on section edges).
 fn update_vertices(engine: &mut SplitEngine, edge: RowId, face: RowId) {
-    let Some(surface) = face_carrier(engine, face) else {
+    let Some(surface) = engine.face_surface(face) else {
         return;
     };
     let table = &engine.table;
@@ -1340,7 +1327,7 @@ mod tests {
             .unwrap();
         assert_eq!(forward, &twin);
         assert_eq!(reversed, &entry.curve);
-        let surface = face_carrier(&engine, face).unwrap();
+        let surface = engine.face_surface(face).unwrap();
         for t in [0.2, 1.0, 1.8] {
             let a = surface.point(m0.x, t).unwrap();
             let b = surface.point(m1.x, t).unwrap();
@@ -1452,7 +1439,7 @@ mod tests {
         assert!(entry.twin.is_some(), "seam image carries its twin");
         let curve = table.edge_curve(entry.edge).unwrap();
         let range = table.row(entry.edge).edge_range.unwrap();
-        let surface = face_carrier(&engine, face).unwrap();
+        let surface = engine.face_surface(face).unwrap();
         let dev = image_deviation(&surface, curve, range, &entry.curve, 32).unwrap();
         let twin = entry.twin.as_ref().unwrap();
         let dev_twin = image_deviation(&surface, curve, range, twin, 32).unwrap();
@@ -1566,7 +1553,7 @@ mod tests {
             .edge_parameter_to_uv_for_use(face_id, seam_id, ocad_topo::Sense::Reversed, mid)
             .unwrap();
         assert!((uv_f - high).norm() < 1.0e-12 && (uv_r - low).norm() < 1.0e-12);
-        let surface = face_carrier(&engine, face).unwrap();
+        let surface = engine.face_surface(face).unwrap();
         let pf = surface.point(uv_f.x, uv_f.y).unwrap();
         let pr = surface.point(uv_r.x, uv_r.y).unwrap();
         assert!((pf - pr).norm() < 1.0e-9);

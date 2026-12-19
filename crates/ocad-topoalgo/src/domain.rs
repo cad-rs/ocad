@@ -1568,17 +1568,21 @@ impl SweptFaceDomain {
             // per-edge ray parity has nothing to count and the chain
             // machinery (the reference classifier's shape) owns the
             // membership.
-            Surface::Sphere(_) => true,
-            Surface::Torus(_) => true,
-            Surface::Plane(_) => body.topo().face_loops(face).is_some_and(|loops| {
-                loops.iter().any(|uses| {
-                    uses.uses.iter().any(|use_| {
-                        body.edge(use_.edge)
-                            .is_ok_and(|g| !matches!(g.curve, Curve3::Line(_) | Curve3::Circle(_)))
+            Surface::Sphere(_) | Surface::Torus(_) | Surface::Spline(_) => true,
+            // Analytic faces keep the direct line/circle parity path; a
+            // ring carrying an arc outside those curves (a spline or conic
+            // split boundary) needs the loop-chain winding instead.
+            Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) => {
+                body.topo().face_loops(face).is_some_and(|loops| {
+                    loops.iter().any(|uses| {
+                        uses.uses.iter().any(|use_| {
+                            body.edge(use_.edge).is_ok_and(|g| {
+                                !matches!(g.curve, Curve3::Line(_) | Curve3::Circle(_))
+                            })
+                        })
                     })
                 })
-            }),
-            Surface::Spline(_) => true,
+            }
             _ => false,
         }
     }
@@ -1605,7 +1609,10 @@ impl SweptFaceDomain {
         // extrusion is u-periodic exactly when its basis curve is closed
         // (the rim-circle wall), and a torus is periodic in both angles.
         let (period_u, period_v) = match &surface {
-            Surface::Revolution(_) | Surface::Sphere(_) => (Some(std::f64::consts::TAU), None),
+            Surface::Revolution(_)
+            | Surface::Sphere(_)
+            | Surface::Cylinder(_)
+            | Surface::Cone(_) => (Some(std::f64::consts::TAU), None),
             Surface::Extrusion(s) => (
                 match &s.basis {
                     Curve3::Circle(_) => Some(std::f64::consts::TAU),
@@ -2083,100 +2090,6 @@ impl SweptFaceDomain {
     }
 }
 
-/// Natural parameter periods of a surface along `(u, v)`.
-fn uv_periods(surface: &Surface) -> (Option<f64>, Option<f64>) {
-    let tau = std::f64::consts::TAU;
-    match surface {
-        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) => (Some(tau), None),
-        Surface::Torus(_) => (Some(tau), Some(tau)),
-        Surface::Extrusion(e) => match &e.basis {
-            Curve3::Circle(_) | Curve3::Ellipse(_) => (Some(tau), None),
-            _ => (None, None),
-        },
-        Surface::Revolution(_) => (Some(tau), None),
-        Surface::Spline(s) => (s.u_period(), s.v_period()),
-        _ => (None, None),
-    }
-}
-
-/// Crossings of the +u ray from `(u, v)` against a boundary curve by its
-/// sampled parameter-plane polyline; used for boundary curves without an
-/// analytic arm (splines, trimmed/offset rims).
-fn count_ray_crossing_sampled(
-    surface: &Surface,
-    curve: &Curve3,
-    range: (f64, f64),
-    u: f64,
-    v: f64,
-) -> Result<usize, DomainError> {
-    let samples = match curve {
-        Curve3::Spline(sp) => (sp.knots().len().saturating_sub(1) * 8).clamp(32, 128),
-        _ => 64,
-    };
-    let (period_u, period_v) = uv_periods(surface);
-    let mut chain: Vec<(f64, f64)> = Vec::with_capacity(samples + 1);
-    for k in 0..=samples {
-        let tt = range.0 + (range.1 - range.0) * k as f64 / samples as f64;
-        let Ok(p) = curve.point(tt) else {
-            continue;
-        };
-        let mut uv = surface_to_uv(surface, p)?;
-        if let Some(last) = chain.last() {
-            if let Some(period) = period_u {
-                while uv.0 - last.0 > 0.5 * period {
-                    uv.0 -= period;
-                }
-                while last.0 - uv.0 > 0.5 * period {
-                    uv.0 += period;
-                }
-            }
-            if let Some(period) = period_v {
-                while uv.1 - last.1 > 0.5 * period {
-                    uv.1 -= period;
-                }
-                while last.1 - uv.1 > 0.5 * period {
-                    uv.1 += period;
-                }
-            }
-        }
-        chain.push(uv);
-    }
-    if chain.len() < 2 {
-        return Ok(0);
-    }
-    // Shift the chain by whole periods onto the query's sheet.
-    if let Some(period) = period_u {
-        let nearest = chain
-            .iter()
-            .min_by(|a, b| {
-                let da = (a.0 - u).abs();
-                let db = (b.0 - u).abs();
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|p| p.0)
-            .unwrap_or(0.0);
-        let shift = period * ((u - nearest) / period).round();
-        if shift != 0.0 {
-            for p in &mut chain {
-                p.0 += shift;
-            }
-        }
-    }
-    let mut count = 0usize;
-    for pair in chain.windows(2) {
-        let (qu, qv) = pair[0];
-        let (pu, pv) = pair[1];
-        if (qv > v) != (pv > v) {
-            let s = (v - qv) / (pv - qv);
-            let u_hit = qu + s * (pu - qu);
-            if u_hit > u {
-                count += 1;
-            }
-        }
-    }
-    Ok(count)
-}
-
 /// Counts the crossings of the domain ray (horizontal +u on planes,
 /// vertical +v on cylinder walls) with one edge's uv image. All membership
 /// tests run against the piece's own uv endpoints — computed here from the
@@ -2194,9 +2107,6 @@ pub fn count_ray_crossing(
     let surface = planar.as_ref().unwrap_or(surface);
     let straight = canonical_curve(curve);
     let curve = straight.as_ref().unwrap_or(curve);
-    if !matches!(curve, Curve3::Line(_) | Curve3::Circle(_)) {
-        return count_ray_crossing_sampled(surface, curve, range, u, v);
-    }
     // The piece's uv endpoints (for planes these are exact; for cylinder
     // walls the u values are wrapped angles, compared with angle_diff).
     let (a, b) = {

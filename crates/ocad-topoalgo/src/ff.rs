@@ -262,7 +262,7 @@ fn add_plane_curve_bounds(
 /// domain adjustments).
 fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
     let row = engine.table.row(face_row);
-    let body = engine.bodies.get(row.operand as usize)?;
+    let body = engine.row_body(face_row)?;
     let fid = ocad_topo::FaceId(row.source);
     let geo = body.face(fid).ok()?;
     let canonical_surface = plane_view(&geo.surface)
@@ -1207,7 +1207,7 @@ fn coplanar_boundary_curves(
     tang_tolerance: f64,
 ) -> Vec<SectionCurve> {
     let row = engine.table.row(source_face);
-    let Some(body) = engine.bodies.get(row.operand as usize) else {
+    let Some(body) = engine.row_body(source_face) else {
         return Vec::new();
     };
     let fid = ocad_topo::FaceId(row.source);
@@ -1334,7 +1334,7 @@ fn curve_carries_single_edge_boundary(
     tol: f64,
 ) -> bool {
     let row = engine.table.row(face_row);
-    let Some(body) = engine.bodies.get(row.operand as usize) else {
+    let Some(body) = engine.row_body(face_row) else {
         return false;
     };
     let face = ocad_topo::FaceId(row.source);
@@ -1384,7 +1384,7 @@ fn curve_on_face_boundary(
     tol: f64,
 ) -> bool {
     let row = engine.table.row(face_row);
-    let Some(body) = engine.bodies.get(row.operand as usize) else {
+    let Some(body) = engine.row_body(face_row) else {
         return false;
     };
     let face = ocad_topo::FaceId(row.source);

@@ -236,6 +236,26 @@ impl SplitEngine {
         })
     }
 
+    /// The operand body a table row belongs to.
+    pub(crate) fn row_body(&self, row: RowId) -> Option<&Body> {
+        let r = self.table.row(row);
+        self.bodies.get(r.operand as usize)
+    }
+
+    /// The face geometry a face row addresses in its operand body.
+    pub(crate) fn face_geometry(&self, row: RowId) -> Option<&ocad_brep::FaceGeometry> {
+        let r = self.table.row(row);
+        self.bodies
+            .get(r.operand as usize)?
+            .face(ocad_topo::FaceId(r.source))
+            .ok()
+    }
+
+    /// The carried surface of a face row.
+    pub(crate) fn face_surface(&self, row: RowId) -> Option<ocad_brep::Surface> {
+        self.face_geometry(row).map(|g| g.surface.clone())
+    }
+
     /// Runs the phase sequence in order, capturing a summary after each
     /// phase. Landed phase bodies live in the phase module; later slices
     /// replace the remaining stubs (§27.7).

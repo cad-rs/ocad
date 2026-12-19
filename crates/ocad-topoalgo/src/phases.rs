@@ -2398,7 +2398,7 @@ fn in_domain_tol(
     tol: f64,
 ) -> bool {
     let row = engine.table.row(face);
-    let Some(body) = engine.bodies.get(row.operand as usize) else {
+    let Some(body) = engine.row_body(face) else {
         return false;
     };
     let Ok(geo) = body.face(ocad_topo::FaceId(row.source)) else {
@@ -2474,17 +2474,6 @@ fn project_on_face_surface(
     let (u, v) = crate::domain::surface_to_uv(surface, p).ok()?;
     let foot = crate::domain::uv_to_surface_point(surface, u, v).ok()?;
     Some((u, v, foot, pdist(p, foot)))
-}
-
-/// The surface of a face row, read through its operand body.
-fn face_surface_of(engine: &crate::engine::SplitEngine, face: RowId) -> Option<ocad_brep::Surface> {
-    let row = engine.table.row(face);
-    engine
-        .bodies
-        .get(row.operand as usize)?
-        .face(ocad_topo::FaceId(row.source))
-        .ok()
-        .map(|g| g.surface.clone())
 }
 
 /// Forced edge/edge (§27.3): the post-repeat common-block pass. Pave
@@ -2751,7 +2740,7 @@ fn phase_force_ef(engine: &mut crate::engine::SplitEngine) {
                 .chain(sides.blocks_sc.iter())
                 .copied()
                 .collect();
-            let Some(surface) = face_surface_of(engine_ref, f) else {
+            let Some(surface) = engine_ref.face_surface(f) else {
                 continue;
             };
             let row_f = table.row(f);
@@ -2863,7 +2852,7 @@ fn phase_force_ef(engine: &mut crate::engine::SplitEngine) {
         }
     }
     for cand in cands {
-        let Some(surface) = face_surface_of(engine, cand.face) else {
+        let Some(surface) = engine.face_surface(cand.face) else {
             continue;
         };
         let Some(curve) = engine.table.edge_curve(cand.edge).cloned() else {
@@ -2873,7 +2862,7 @@ fn phase_force_ef(engine: &mut crate::engine::SplitEngine) {
         let tol_e = engine.table.tolerance_of(cand.edge);
         let tol_f = engine.table.tolerance_of(cand.face);
         let row = engine.table.row(cand.face);
-        let Some(body) = engine.bodies.get(row.operand as usize) else {
+        let Some(body) = engine.row_body(cand.face) else {
             continue;
         };
         let face_id = ocad_topo::FaceId(row.source);

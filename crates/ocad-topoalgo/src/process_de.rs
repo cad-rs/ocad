@@ -187,7 +187,7 @@ fn ensure_pole_pcurve(
     if let Some(p) = engine.table.pcurve_of(edge, face) {
         return Some((p.curve.clone(), p.range));
     }
-    let surface = face_carrier(engine, face)?;
+    let surface = engine.face_surface(face)?;
     let point = engine.table.vertex_point(vertex);
     let (curve, range) = pole_image(&surface, point)?;
     engine
@@ -237,15 +237,6 @@ fn ensure_pole_segment_with_range(
     let sid = table.extend_segments(vec![seg])[0];
     table.pool_append(edge, sid);
     Some(sid)
-}
-
-/// The carrier of a face row.
-fn face_carrier(engine: &SplitEngine, face: RowId) -> Option<Surface> {
-    let row = engine.table.row(face);
-    let body = engine.bodies.get(row.operand as usize)?;
-    body.face(ocad_topo::FaceId(row.source))
-        .ok()
-        .map(|g| g.surface.clone())
 }
 
 /// The parametric resolutions of the carrier for a real tolerance
@@ -306,7 +297,7 @@ fn fill_pole_splits(
     pole_range: &(f64, f64),
     found: &[SegmentId],
 ) {
-    let Some(surface) = face_carrier(engine, face) else {
+    let Some(surface) = engine.face_surface(face) else {
         return;
     };
     let tol_v = engine.table.tolerance_of(vertex);

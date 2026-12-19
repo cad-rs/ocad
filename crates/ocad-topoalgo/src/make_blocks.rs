@@ -170,7 +170,7 @@ fn is_spline_curve(curve: &Curve3) -> bool {
 /// domain, boundary included).
 fn point_on_face(engine: &SplitEngine, face: RowId, p: Point3<f64>, tol: f64) -> bool {
     let row = engine.table.row(face);
-    let Some(body) = engine.bodies.get(row.operand as usize) else {
+    let Some(body) = engine.row_body(face) else {
         return false;
     };
     let Ok(geo) = body.face(ocad_topo::FaceId(row.source)) else {
@@ -193,17 +193,6 @@ fn point_on_face(engine: &SplitEngine, face: RowId, p: Point3<f64>, tol: f64) ->
         point_in_domain(body, ocad_topo::FaceId(row.source), u, v, &t),
         Ok(side) if side != DomainSide::Outside
     )
-}
-
-/// The surface of a face row.
-fn face_surface(engine: &SplitEngine, face: RowId) -> Option<Surface> {
-    let row = engine.table.row(face);
-    engine
-        .bodies
-        .get(row.operand as usize)?
-        .face(ocad_topo::FaceId(row.source))
-        .ok()
-        .map(|g| g.surface.clone())
 }
 
 /// The surface normal at the projection of `p`.
@@ -422,7 +411,7 @@ fn put_stick_paves_on_curve(
     if mv.is_empty() {
         return;
     }
-    let (Some(sur1), Some(sur2)) = (face_surface(engine, f1), face_surface(engine, f2)) else {
+    let (Some(sur1), Some(sur2)) = (engine.face_surface(f1), engine.face_surface(f2)) else {
         return;
     };
     let ends = [

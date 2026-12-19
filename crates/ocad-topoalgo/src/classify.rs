@@ -109,6 +109,28 @@ pub struct RayFaceHits {
     pub grazing: bool,
 }
 
+/// Builds the query-independent domain table for faces whose membership
+/// runs on the swept-chain machinery.
+fn swept_domain_for(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    surface: &ocad_brep::Surface,
+) -> Result<Option<SweptFaceDomain>, ClassifyError> {
+    let swept = match surface {
+        ocad_brep::Surface::Extrusion(_) if crate::domain::plane_view(surface).is_none() => true,
+        ocad_brep::Surface::Revolution(_)
+        | ocad_brep::Surface::Torus(_)
+        | ocad_brep::Surface::Spline(_) => true,
+        _ => false,
+    };
+    if !swept {
+        return Ok(None);
+    }
+    SweptFaceDomain::new(body, face)
+        .map(Some)
+        .map_err(domain_map)
+}
+
 /// Casts a ray against one face's carrier and classifies every hit in the
 /// face's trimmed domain. `direction` must be a unit vector; the caller
 /// owns the domain query for swept faces only through this entry.
@@ -156,9 +178,24 @@ fn push_domain_hit(
     distance: f64,
     t: &Tolerances,
 ) -> Result<(), ClassifyError> {
-    let (u, v) = surface_to_uv(surface, q).map_err(|_| ClassifyError::Unsupported)?;
+    let uv = surface_to_uv(surface, q).map_err(|_| ClassifyError::Unsupported)?;
+    push_domain_uv_hit(out, body, face, swept, uv, q, distance, t)
+}
+
+/// Appends one ray crossing whose surface parameters are already known.
+#[allow(clippy::too_many_arguments)]
+fn push_domain_uv_hit(
+    out: &mut RayFaceHits,
+    body: &Body,
+    face: ocad_topo::FaceId,
+    swept: Option<&SweptFaceDomain>,
+    uv: (f64, f64),
+    point: Point3<f64>,
+    distance: f64,
+    t: &Tolerances,
+) -> Result<(), ClassifyError> {
     let side = if let Some(domain) = swept {
-        match domain.classify(u, v, t) {
+        match domain.classify(uv.0, uv.1, t) {
             Ok(side) => side,
             Err(DomainError::Unsupported) => {
                 out.grazing = true;
@@ -167,7 +204,7 @@ fn push_domain_hit(
             Err(DomainError::Missing) => return Err(ClassifyError::Missing),
         }
     } else {
-        match point_in_domain(body, face, u, v, t) {
+        match point_in_domain(body, face, uv.0, uv.1, t) {
             Ok(side) => side,
             Err(DomainError::Unsupported) => {
                 out.grazing = true;
@@ -178,8 +215,8 @@ fn push_domain_hit(
     };
     out.hits.push(RayFaceHit {
         distance,
-        point: q,
-        uv: (u, v),
+        point,
+        uv,
         side,
     });
     Ok(())
@@ -381,16 +418,7 @@ fn ray_face_hits_with_swept(
                     return Ok(out);
                 };
                 let distance = (q - origin).dot(&direction);
-                push_domain_hit(
-                    &mut out,
-                    body,
-                    face,
-                    &geometry.surface,
-                    swept,
-                    q,
-                    distance,
-                    t,
-                )?;
+                push_domain_uv_hit(&mut out, body, face, swept, (u, v), q, distance, t)?;
             }
         }
         ocad_brep::Surface::Extrusion(_) | ocad_brep::Surface::Revolution(_) => {
@@ -412,22 +440,18 @@ fn ray_face_hits_with_swept(
                 Err(e) => return Err(domain_map(e)),
             };
             for (u, v) in hits {
-                let side = match domain.classify(u, v, t) {
-                    Ok(side) => side,
-                    Err(DomainError::Unsupported) => {
-                        out.grazing = true;
-                        continue;
-                    }
-                    Err(DomainError::Missing) => return Err(ClassifyError::Missing),
-                };
                 let point = uv_to_surface_point(&geometry.surface, u, v).map_err(domain_map)?;
                 let distance = (point - origin).dot(&direction);
-                out.hits.push(RayFaceHit {
-                    distance,
+                push_domain_uv_hit(
+                    &mut out,
+                    body,
+                    face,
+                    Some(domain),
+                    (u, v),
                     point,
-                    uv: (u, v),
-                    side,
-                });
+                    distance,
+                    t,
+                )?;
             }
         }
         _ => return Err(ClassifyError::Unsupported),
@@ -869,21 +893,7 @@ pub fn classify_point(
         .iter()
         .map(|use_| {
             let geometry = body.face(use_.face).map_err(|_| ClassifyError::Missing)?;
-            let swept = match geometry.surface {
-                ocad_brep::Surface::Extrusion(_)
-                    if crate::domain::plane_view(&geometry.surface).is_none() =>
-                {
-                    Some(SweptFaceDomain::new(body, use_.face).map_err(domain_map)?)
-                }
-                ocad_brep::Surface::Revolution(_) => {
-                    Some(SweptFaceDomain::new(body, use_.face).map_err(domain_map)?)
-                }
-                ocad_brep::Surface::Torus(_) | ocad_brep::Surface::Spline(_) => {
-                    Some(SweptFaceDomain::new(body, use_.face).map_err(domain_map)?)
-                }
-                _ => None,
-            };
-            Ok(swept)
+            swept_domain_for(body, use_.face, &geometry.surface)
         })
         .collect::<Result<Vec<_>, ClassifyError>>()?;
     let directions = [

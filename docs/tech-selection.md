@@ -9437,3 +9437,45 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
   `ocad-geomalgo --lib` 97/97, `ocad-topoalgo --lib` 88/88,
   `builder_staged` 3/3 通过.
 - 跟踪中的剩余复杂失败案已全部通过.
+
+---
+
+## 116. 复杂布尔/几何相关代码审查与重构 (2026-12-20)
+
+- **死代码清理**:
+  - 删除未挂入 `ocad-modeling/src/lib.rs` 的孤立旧布置器 `arrange.rs`
+    (796 行, 自 2026-12-16 加入后从未编译, 已被当前 DCEL 面分区流程取代).
+  - 删除 `ocad-modeling/src/boolean.rs` 中同样只服务离线探针的
+    `FacePcurvePiece`/`face_pcurves` 及其 `l8_wall_arrangements_...`
+    测试和 `probe_reference_cylinder` 辅助 (生产走 `face_uv_pieces_raw`
+    与 DCEL 行走); `pcurve` 适配器模块保留 (公开模块及自身单测).
+  - 删除 `ocad-geom/src/project.rs` 未使用的 `dist3`.
+- **下沉与去重**:
+  - `SplitEngine` 新增 `row_body`/`face_geometry`/`face_surface`, 取代
+    `make_blocks::face_surface`、`phases::face_surface_of`、
+    `pcurves::face_carrier`/`face_window`、`process_de::face_carrier`
+    以及 `ff.rs`/各阶段里重复的 `bodies.get(row.operand)` +
+    `face(FaceId(row.source))` 查找.
+  - `classify.rs` 抽出 `swept_domain_for` 统一 `classify_point` 的扫掠域
+    表构建 (与上游新增的 `SweptFaceDomain::prepare_for_face`/
+    `ray_face_hits_prepared`/`SplineRayGrid` 合并, 保留 prepared 入口与
+    样条种子网格); 抽出 `push_domain_uv_hit`, 让参数已知的 Spline/扫掠
+    命中与一般命中共用域分类与 grazing 处理.
+  - `domain.rs`: 上游 `count_ray_crossing_sampled` 对 Cone/Cylinder 上的
+    样条/圆锥截线边界按 +u 水平射线计数, 与解析臂的 +v 竖直射线语义
+    不一致并破坏 `builder_staged` P019/P037; 改为把环上含非 Line/Circle
+    边的 Plane/Cylinder/Cone 面纳入 `SweptFaceDomain` 环链绕数 (补
+    Cylinder/Cone 的 `period_u`), 删除该采样射线函数与 `uv_periods`;
+    P019/P037 恢复对齐, HLR 样条边界仍由 `SweptFaceDomain` 与
+    `edge_uv_distance` 世界距离回退承担.
+  - `boolean.rs`: `same_carrier_solid_containment` 复用
+    `shares_sphere_carrier`/`probe_points`/`probe_tally`; 合并
+    `inside_face_cached`/`inside_face_gate` 的重复实现为
+    `inside_face_with`; 抽出 `copy_edge_into` 共用
+    `copy_body_geometry`/`copy_sheet_loops` 的边复制; 反向操作改用
+    `Sense::flipped`.
+- **验证**: `cargo fmt --all -- --check`、目标 crate clippy
+  (`-D warnings -A missing_docs`) 通过; `ocad-geom` 82/82、
+  `ocad-geomalgo` 97/97、`ocad-topoalgo` 88/88、`ocad-modeling` 28/28、
+  `builder_staged` 3/3 通过; 复杂布尔回归 `boptuc_complex` C2/C6/D4/G1/F9
+  与 `bcut_complex` F7 通过; `cargo xtask ci` 通过 (结果见提交流水).
