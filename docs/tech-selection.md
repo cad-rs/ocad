@@ -9387,3 +9387,41 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 - `bcut_complex` F2/F7、`boptuc_complex` D1/G1/C6/D4 保持通过;
   `ocad-topoalgo --lib` 88/88, `builder_staged` 3/3 通过.
 - 跟踪中的复杂失败案只剩 `boptuc_complex/F9`.
+
+---
+
+## 115. boptuc_complex F9: 参数面步进种子三角交叉 UV 插值尺度修正 (2026-12-19)
+
+### 115.1 根因与参考
+
+- F9 操作数为 b199 (5 面弯曲三角棱柱, 3 个双线性样条侧面 + 2 个平面
+  端面) 与 a206 (6 面扭曲双线性样条立方体); `bop a b; boptuc` 得到
+  b199 减 a206, 参考结果 V18/E27/W11/F10/SHELL1/SOLID1.
+- 原结果 V17/E21/W9/F7: 缺少 a206 的 5 个内部盒面中的 3 个及盒角顶点
+  `(-25,25,25)`, 同时保留 b199 面内片. 根因在
+  `ocad-geomalgo/src/param_surface.rs::march_param_pair_impl` 的网格种子:
+  两个参数面的三角网格相交后, `tri_tri_pair`/`lerp_uv` 以三角形重心坐标
+  求交点的 uv 锚点, 再沿交线方向在三角形内插值. 原实现把求解出的三角形
+  边基系数直接当作 uv 增量相加, 没有乘以三角形自身的参数边长
+  (`ub-ua`, `uc-ua`). F9 的双线性样条面以 `u∈[0,46..117]`, `v∈[0,1]`
+  参数化, 两边尺度相差数十至上百倍, 该错位把种子 uv 推到窗口边界
+  (`u=50`), `joint.correct` 在边界夹紧后无法收敛, 使 b199 面 0 与 a206
+  面 1 的 FF 求交返回 Empty, 丢失 `(-7.126,-25,-7.126)` 到
+  `(1.974,-19.864,-9.927)` 的截线, 进而 b199 面 0 上的另一段截线成为
+  悬边被 DCW 闭合环丢弃. 参考的参数面步进在种子建立时按三角形自己的
+  uv 参数轴插值, 不混用三维边基系数与参数增量.
+- 修复:
+  - `lerp_uv` 将解出的边基系数通过三角形三条边的参数跨度映射回参数
+    空间 (`delta[0]*(ub-ua) + delta[1]*(uc-ua)`);
+  - 将 `Joint::correct_bounded` 的残差门限从 `tol*1e-3` 收紧到
+    `tol*1e-4`, 使近切圆锥-圆锥接缝环的行走端点落在既有闭合阈值
+    (1e-7) 内 (`quasi_cylindrical_cone_loops_close_on_the_seam` 回归).
+  - 修正后 F9 的缺失 FF 截线正常生成, 分裂表恢复完整面片与结果壳.
+
+### 115.2 结果
+
+- `boptuc_complex/F9`: 通过 (V18/E27/W11/F10/SHELL1/SOLID1).
+- `bcut_complex` F2/F7、`boptuc_complex` D1/G1/C6/D4/C2 保持通过;
+  `ocad-geomalgo --lib` 97/97, `ocad-topoalgo --lib` 88/88,
+  `builder_staged` 3/3 通过.
+- 跟踪中的剩余复杂失败案已全部通过.

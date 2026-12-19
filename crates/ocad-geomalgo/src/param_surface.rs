@@ -2191,10 +2191,12 @@ fn lerp_uv(anchor: Point3<f64>, tri: &MeshTri, dir: &Vector3<f64>, frac: f64) ->
             (a * dv.dot(d) - b * du.dot(d)) / det,
         ]
     };
-    // Cheap Jacobian estimate from the triangle edges.
+    // Cheap Jacobian estimate from the triangle edges: the solved
+    // coefficients are relative to the triangle's edge vectors, so carry
+    // them into parameter space through the edges' own parameter spans.
     let delta = j_inv(&v0, &v1, &(dir * frac));
-    uv[0] += delta[0];
-    uv[1] += delta[1];
+    uv[0] += delta[0] * (tri.ub[0] - tri.ua[0]) + delta[1] * (tri.uc[0] - tri.ua[0]);
+    uv[1] += delta[0] * (tri.ub[1] - tri.ua[1]) + delta[1] * (tri.uc[1] - tri.ua[1]);
     uv
 }
 
@@ -2374,7 +2376,7 @@ impl<'a> Joint<'a> {
         frozen: Option<(usize, f64)>,
         fold: Option<&[Option<f64>; 4]>,
     ) -> bool {
-        let gate = tol * 1.0e-3;
+        let gate = tol * 1.0e-4;
         for _ in 0..20 {
             let Some((pa, pb, d)) = self.eval(x) else {
                 return false;
