@@ -1814,14 +1814,26 @@ fn assemble(
             };
             let world = loc.apply_point(*p);
             // Weld into an existing row when the world points meet the
-            // wider of the two tolerances.
-            let existing = state.welds.iter().find_map(|(q, tol, id)| {
-                ((world - *q).norm() <= tolerance.max(*tol)).then_some(*id)
-            });
-            match existing {
-                Some(id) => assembled.vertices.push(id),
+            // wider of the two tolerances; the surviving row then carries
+            // the wider tolerance, so it still covers both records.
+            let mut hit = None;
+            for (i, (q, tol, _)) in state.welds.iter().enumerate() {
+                if (world - *q).norm() <= tolerance.max(*tol) {
+                    hit = Some(i);
+                    break;
+                }
+            }
+            match hit {
+                Some(i) => {
+                    let (id, tol) = (state.welds[i].2, state.welds[i].1);
+                    if *tolerance > tol {
+                        state.builder.set_vertex_tolerance(id, *tolerance);
+                        state.welds[i].1 = *tolerance;
+                    }
+                    assembled.vertices.push(id);
+                }
                 None => {
-                    let id = state.builder.add_vertex(world);
+                    let id = state.builder.add_vertex_with_tolerance(world, *tolerance);
                     state.welds.push((world, *tolerance, id));
                     assembled.vertices.push(id);
                 }

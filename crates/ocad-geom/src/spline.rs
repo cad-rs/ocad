@@ -992,45 +992,63 @@ fn derivative_at(
 }
 
 impl BSplineCurve {
+    /// The two poles of an affine degree-one spline: a straight segment.
+    fn segment_ends(&self) -> Option<(Point3<f64>, Point3<f64>)> {
+        if self.degree != 1 || self.controls.len() != 2 {
+            return None;
+        }
+        let (p0, p1) = (self.controls[0], self.controls[1]);
+        if p0.w <= 0.0 || p1.w <= 0.0 || (p0.w - p1.w).abs() > 1.0e-12 * p0.w.max(p1.w) {
+            return None;
+        }
+        Some((Point3::new(p0.x, p0.y, p0.z), Point3::new(p1.x, p1.y, p1.z)))
+    }
+
+    /// The straight carrier of a degree-one two-pole spline under its own
+    /// parameterization: the unit-speed line through the first pole and
+    /// the scale from the spline's parameter to arc length, so that
+    /// `point(u)` agrees with `line.point(scale * (u - domain.0))` over
+    /// the whole domain. Differing weights answer `None`.
+    pub fn straight(&self) -> Option<(crate::Line3, f64)> {
+        let (a, b) = self.segment_ends()?;
+        let delta = b - a;
+        let chord = delta.norm();
+        let (d0, d1) = self.domain();
+        if !chord.is_finite() || chord <= 1.0e-12 || !(d1 - d0).is_finite() || d1 <= d0 {
+            return None;
+        }
+        let line = crate::Line3::try_new(a, delta / chord).ok()?;
+        Some((line, chord / (d1 - d0)))
+    }
+
     /// The straight carrier of a degree-one two-pole spline over its own
     /// domain: the exact line whose arc-length parameterization the
     /// conversion preserves (`point(t)` agrees with the line over the
     /// whole domain). Differing weights or a domain span away from the
     /// chord answer `None`.
     pub fn line_view(&self) -> Option<crate::Line3> {
-        if self.degree != 1 || self.controls.len() != 2 {
-            return None;
-        }
-        let (p0, p1) = (self.controls[0], self.controls[1]);
-        if p0.w <= 0.0 || p1.w <= 0.0 {
-            return None;
-        }
-        if (p0.w - p1.w).abs() > 1.0e-12 * p0.w.max(p1.w) {
-            return None;
-        }
-        let a = Point3::new(p0.x, p0.y, p0.z);
-        let b = Point3::new(p1.x, p1.y, p1.z);
-        let delta = b - a;
-        let chord = delta.norm();
-        if !chord.is_finite() || chord <= 1.0e-12 {
-            return None;
-        }
+        let (line, scale) = self.straight()?;
         let (d0, d1) = self.domain();
-        if ((d1 - d0) - chord).abs() > 1.0e-9 * chord.max(1.0) {
+        if (scale - 1.0).abs() * (d1 - d0) > 1.0e-9 * (scale * (d1 - d0)).max(1.0) {
             return None;
         }
-        let unit = delta / chord;
-        crate::Line3::try_new(a - unit * d0, unit).ok()
+        crate::Line3::try_new(line.origin() - line.derivative() * d0, line.derivative()).ok()
     }
 }
 
+/// An affine bilinear patch: `point(u, v) = origin + x * (u - u0) + y * (v - v0)`.
+struct AffinePatch {
+    origin: Point3<f64>,
+    x: Vector3<f64>,
+    y: Vector3<f64>,
+    u0: f64,
+    v0: f64,
+}
+
 impl BSplineSurface {
-    /// The plane of an affine rectangular patch: degree one in both
-    /// directions, four equal-weight corners forming a parallelogram with
-    /// orthogonal axes. The returned frame is normalized; its
-    /// `point(u, v)` matches the surface exactly when the axes are unit
-    /// length (the exact image of a planar face conversion).
-    pub fn planar_view(&self) -> Option<crate::Plane> {
+    /// The affine form of a degree-one two-pole-per-direction patch whose
+    /// four equal-weight corners form a parallelogram.
+    fn affine_patch(&self) -> Option<AffinePatch> {
         if self.degree_u != 1 || self.degree_v != 1 || self.n_u != 2 || self.n_v != 2 {
             return None;
         }
@@ -1060,19 +1078,142 @@ impl BSplineSurface {
         }
         let x = (p10 - p00) / (u1 - u0);
         let y = (p01 - p00) / (v1 - v0);
-        let x_norm = x.norm();
-        let y_norm = y.norm();
-        let scale = x_norm.max(y_norm).max(1.0);
+        let scale = x.norm().max(y.norm()).max(1.0);
         if ((p11 - p10) - (p01 - p00)).norm() > 1.0e-9 * scale {
             return None;
         }
-        if x_norm <= 1.0e-12 || y_norm <= 1.0e-12 || x.dot(&y).abs() > 1.0e-9 * x_norm * y_norm {
+        Some(AffinePatch {
+            origin: p00,
+            x,
+            y,
+            u0,
+            v0,
+        })
+    }
+
+    /// The plane of an affine rectangular patch: degree one in both
+    /// directions, four equal-weight corners forming a parallelogram with
+    /// orthogonal axes. The returned frame is normalized; its
+    /// `point(u, v)` matches the surface exactly when the axes are unit
+    /// length (the exact image of a planar face conversion).
+    pub fn planar_view(&self) -> Option<crate::Plane> {
+        let patch = self.affine_patch()?;
+        let x_norm = patch.x.norm();
+        let y_norm = patch.y.norm();
+        if x_norm <= 1.0e-12
+            || y_norm <= 1.0e-12
+            || patch.x.dot(&patch.y).abs() > 1.0e-9 * x_norm * y_norm
+        {
             return None;
         }
-        let x_dir = x / x_norm;
-        let y_dir = y / y_norm;
-        let origin = p00 - x_dir * u0 - y_dir * v0;
+        let x_dir = patch.x / x_norm;
+        let y_dir = patch.y / y_norm;
+        let origin = patch.origin - x_dir * patch.u0 - y_dir * patch.v0;
         crate::Plane::try_new(origin, x_dir, y_dir).ok()
+    }
+
+    /// The geometric plane of an affine bilinear patch: degree one in both
+    /// directions, four equal-weight corners forming a parallelogram at
+    /// any angle. The frame is orthonormal with its first axis along the
+    /// patch's `u` direction; unlike [`Self::planar_view`] the parameters
+    /// are not preserved.
+    pub fn plane_carrier(&self) -> Option<crate::Plane> {
+        let patch = self.affine_patch()?;
+        let x_norm = patch.x.norm();
+        let normal = patch.x.cross(&patch.y);
+        let n_norm = normal.norm();
+        if x_norm <= 1.0e-12 || n_norm <= 1.0e-12 {
+            return None;
+        }
+        let x_dir = patch.x / x_norm;
+        // The frame's second axis lies in the patch, perpendicular to the
+        // first: the frame's normal is then the patch's.
+        let y_dir = normal.cross(&x_dir) / n_norm;
+        crate::Plane::try_new(patch.origin, x_dir, y_dir).ok()
+    }
+
+    /// The exact `(u, v)` of a point on a bilinear patch (degree one in
+    /// both directions over four equal-weight poles): the affine closed
+    /// form when the corners form a parallelogram, else a Gauss-Newton
+    /// solve from the domain center. A point off the patch answers the
+    /// nearest parameter inside the domain. Non-bilinear carriers answer
+    /// `None`.
+    pub fn bilinear_uv(&self, p: Point3<f64>) -> Option<(f64, f64)> {
+        if let Some(uv) = self.affine_uv(p) {
+            return Some(uv);
+        }
+        if self.degree_u != 1 || self.degree_v != 1 || self.n_u != 2 || self.n_v != 2 {
+            return None;
+        }
+        if self.controls.len() != 4 {
+            return None;
+        }
+        let weight = self.controls[0].w;
+        if weight <= 0.0
+            || self
+                .controls
+                .iter()
+                .any(|c| (c.w - weight).abs() > 1.0e-12 * weight)
+        {
+            return None;
+        }
+        let ((u0, u1), (v0, v1)) = self.domain();
+        if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite())
+            || u1 <= u0
+            || v1 <= v0
+        {
+            return None;
+        }
+        let mut u = 0.5 * (u0 + u1);
+        let mut v = 0.5 * (v0 + v1);
+        let scale = p.coords.norm().max(1.0);
+        for _ in 0..24 {
+            let q = self.point(u, v).ok()?;
+            let r = p - q;
+            if r.norm() <= 1.0e-12 * scale {
+                break;
+            }
+            let du = self.u_derivative(u, v).ok()?;
+            let dv = self.v_derivative(u, v).ok()?;
+            let g00 = du.dot(&du);
+            let g01 = du.dot(&dv);
+            let g11 = dv.dot(&dv);
+            let rhs0 = du.dot(&r);
+            let rhs1 = dv.dot(&r);
+            let det = g00 * g11 - g01 * g01;
+            if det.abs() <= 1.0e-30 {
+                return None;
+            }
+            let step_u = (g11 * rhs0 - g01 * rhs1) / det;
+            let step_v = (g00 * rhs1 - g01 * rhs0) / det;
+            u = (u + step_u).clamp(u0, u1);
+            v = (v + step_v).clamp(v0, v1);
+            if step_u.abs() + step_v.abs() <= 1.0e-14 {
+                break;
+            }
+        }
+        Some((u, v))
+    }
+
+    /// The exact `(u, v)` of a point on the affine patch's plane: the
+    /// two-by-two normal-equation solve of [`Self::plane_carrier`]'s
+    /// patch. Other surfaces answer `None`.
+    pub fn affine_uv(&self, p: Point3<f64>) -> Option<(f64, f64)> {
+        let patch = self.affine_patch()?;
+        let d = p - patch.origin;
+        let g00 = patch.x.dot(&patch.x);
+        let g01 = patch.x.dot(&patch.y);
+        let g11 = patch.y.dot(&patch.y);
+        let det = g00 * g11 - g01 * g01;
+        if !det.is_finite() || det <= 1.0e-30 {
+            return None;
+        }
+        let a = d.dot(&patch.x);
+        let b = d.dot(&patch.y);
+        Some((
+            (a * g11 - b * g01) / det + patch.u0,
+            (b * g00 - a * g01) / det + patch.v0,
+        ))
     }
 }
 

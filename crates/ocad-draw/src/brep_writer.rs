@@ -12,12 +12,11 @@
 //! reference after it. The geometry sections stream 17 significant
 //! digits, the record payloads 15 (the reference's stream precision).
 //!
-//! Flat-body divergences (recorded): vertex tolerances default to 1e-7
-//! (the flat body carries none); the seven flag booleans write a fixed
-//! non-semantic default; a wire shared by several faces writes once per
-//! face (the flat body keeps loops per face); degenerated edges write no
-//! 3D-curve representation (the flat body's placeholder curve is
-//! dropped); periodic b-spline surfaces write clamped (the carrier
+//! Flat-body divergences (recorded): the seven flag booleans write a
+//! fixed non-semantic default; a wire shared by several faces writes
+//! once per face (the flat body keeps loops per face); degenerated edges
+//! write no 3D-curve representation (the flat body's placeholder curve
+//! is dropped); periodic b-spline surfaces write clamped (the carrier
 //! clamps on read).
 
 use std::collections::HashMap;
@@ -280,7 +279,7 @@ fn surface_key(s: &Surface) -> String {
 // The flatten: bodies -> records + geometry tables
 // ---------------------------------------------------------------------------
 
-const DEFAULT_VERTEX_TOLERANCE: f64 = 1e-7;
+const DEFAULT_VERTEX_TOLERANCE: f64 = ocad_brep::DEFAULT_VERTEX_TOLERANCE;
 
 /// Flattens one body into records appended after the current table
 /// contents; returns the record index of the body's root shape. The
@@ -297,7 +296,9 @@ fn flatten_body(set: &mut FlatSet, body: &Body) -> usize {
         let p = body.point(id).unwrap_or_default();
         set.push(
             Rec::Vertex {
-                tolerance: DEFAULT_VERTEX_TOLERANCE,
+                tolerance: body
+                    .vertex_tolerance(id)
+                    .unwrap_or(DEFAULT_VERTEX_TOLERANCE),
                 p,
             },
             Vec::new(),

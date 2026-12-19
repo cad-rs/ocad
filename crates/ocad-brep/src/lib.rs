@@ -782,9 +782,13 @@ impl ExtrusionSurface {
     /// The geometric plane spanned by a straight-line basis and the
     /// extrusion direction, in an orthonormal frame (the parameterization
     /// differs from the extrusion's oblique `(u, v)` unless the two
-    /// directions are perpendicular).
+    /// directions are perpendicular). A degree-one two-pole spline basis
+    /// is a straight line too.
     pub fn as_plane_geometric(&self) -> Option<ocad_geom::Plane> {
-        let line = straight_basis_line(&self.basis)?;
+        let line = straight_basis_line(&self.basis).or_else(|| match &self.basis {
+            Curve3::Spline(spline) => spline.straight().map(|(line, _)| line),
+            _ => None,
+        })?;
         let direction = line.derivative();
         let d = direction.norm();
         if d <= 1.0e-12 {
@@ -931,11 +935,16 @@ pub struct FaceGeometry {
     pub pcurves: Vec<Pcurve>,
 }
 
+/// The tolerance of a vertex appended as a bare point: the reference's
+/// confusion precision, the default its vertex maker applies.
+pub const DEFAULT_VERTEX_TOLERANCE: f64 = 1.0e-7;
+
 /// One solid body: topology plus geometry.
 #[derive(Debug, Clone, Default)]
 pub struct Body {
     topo: Topology,
     points: Vec<Point3<f64>>,
+    vertex_tolerances: Vec<f64>,
     edges: Vec<EdgeGeometry>,
     faces: Vec<FaceGeometry>,
     shells: Vec<f64>,
@@ -1058,13 +1067,43 @@ impl Body {
         }
     }
 
-    /// Appends one vertex carrying `point`: the topology table and the
-    /// point table move together, so the parallel tables cannot drift
-    /// apart (the reference's builder-object form - geometry hangs off
-    /// the topology, one append per entity).
+    /// Tolerance of `vertex`: the radius of the ball every bound
+    /// geometry touching it must meet.
+    pub fn vertex_tolerance(&self, vertex: VertexId) -> Result<f64, BodyError> {
+        self.vertex_tolerances
+            .get(vertex.0 as usize)
+            .copied()
+            .ok_or(BodyError::Missing)
+    }
+
+    /// Replaces the tolerance of `vertex`.
+    pub fn set_vertex_tolerance(
+        &mut self,
+        vertex: VertexId,
+        tolerance: f64,
+    ) -> Result<(), BodyError> {
+        let slot = self
+            .vertex_tolerances
+            .get_mut(vertex.0 as usize)
+            .ok_or(BodyError::Missing)?;
+        *slot = tolerance;
+        Ok(())
+    }
+
+    /// Appends one vertex carrying `point`, toleranced with the default
+    /// [`DEFAULT_VERTEX_TOLERANCE`].
     pub fn add_vertex(&mut self, point: Point3<f64>) -> VertexId {
+        self.add_vertex_with_tolerance(point, DEFAULT_VERTEX_TOLERANCE)
+    }
+
+    /// Appends one vertex carrying `point` within `tolerance`: the
+    /// topology table and the geometry tables move together, so the
+    /// parallel tables cannot drift apart (the reference's builder-object
+    /// form - geometry hangs off the topology, one append per entity).
+    pub fn add_vertex_with_tolerance(&mut self, point: Point3<f64>, tolerance: f64) -> VertexId {
         let id = self.topo.add_vertex();
         self.points.push(point);
+        self.vertex_tolerances.push(tolerance);
         id
     }
 

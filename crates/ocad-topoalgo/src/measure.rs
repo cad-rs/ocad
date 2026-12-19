@@ -63,7 +63,10 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
         .ok_or(MeasureError::Missing)?;
     let canonical = crate::domain::canonical_surface(&geometry.surface);
     let surface = canonical.as_ref().unwrap_or(&geometry.surface);
-    if let Some(s) = crate::domain::plane_view(surface) {
+    // The geometric plane covers the oblique planar patches too: the
+    // integral runs along the loop in space, not in the carrier's own
+    // parameters.
+    if let Some(s) = crate::domain::geometric_plane(surface) {
         // p . n_out is constant over a plane: the face integral is
         // (offset of the plane along n_out) times the signed area.
         let n = s.normal();
@@ -180,6 +183,9 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
             torus_loop_integral(body, &surface, loops, &pot)
         }
         Surface::Spline(spline) => {
+            if is_bilinear_patch(spline) {
+                return bilinear_face_volume(body, use_, spline);
+            }
             if spline.u_period().is_none() || !cancelled_loops_ignoring_degenerate(body, loops)? {
                 return Err(MeasureError::Unsupported);
             }
@@ -556,6 +562,110 @@ fn spline_full_face_volume(
     }
     let sign = if sense { 1.0 } else { -1.0 };
     Ok(sign * total / 3.0)
+}
+
+/// Whether the patch is a non-rational bilinear patch: degree one in
+/// both directions over four unit-weight poles, where the point and the
+/// first partials are polynomial in the parameters.
+fn is_bilinear_patch(spline: &ocad_geom::BSplineSurface) -> bool {
+    spline.degree_u() == 1
+        && spline.degree_v() == 1
+        && spline.n_u() == 2
+        && spline.n_v() == 2
+        && spline
+            .controls()
+            .iter()
+            .all(|pole| (pole.w - 1.0).abs() <= 1.0e-12)
+}
+
+/// Signed volume contribution of a face on a bilinear patch: the density
+/// `p . (S_u x S_v)` is a polynomial of degree two in each parameter, so
+/// the boundary integral of its `v`-antiderivative along the loop's uv
+/// image (Green's theorem) is exact. At a node the antiderivative comes
+/// from the quadratic through the density at three `v` stations; the
+/// parameter speeds along the edge solve `S_u u' + S_v v' = p'`.
+fn bilinear_face_volume(
+    body: &Body,
+    use_: &FaceUse,
+    spline: &ocad_geom::BSplineSurface,
+) -> Result<f64, MeasureError> {
+    let geometry = body.face(use_.face).map_err(|_| MeasureError::Missing)?;
+    let loops = body
+        .topo()
+        .face_loops(use_.face)
+        .ok_or(MeasureError::Missing)?;
+    let surface = Surface::Spline(spline.clone());
+    let ((u_lo, u_hi), (v_lo, v_hi)) = spline.domain();
+    if !(u_hi - u_lo).is_finite() || !(v_hi - v_lo).is_finite() {
+        return Err(MeasureError::Unsupported);
+    }
+    let _ = u_lo;
+    let step = (v_hi - v_lo) / 4.0;
+    let density = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        let p = spline.point(u, v).map_err(|_| MeasureError::Missing)?;
+        let du = spline
+            .u_derivative(u, v)
+            .map_err(|_| MeasureError::Missing)?;
+        let dv = spline
+            .v_derivative(u, v)
+            .map_err(|_| MeasureError::Missing)?;
+        Ok(p.coords.dot(&du.cross(&dv)))
+    };
+    let antiderivative = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        // Newton forward differences through the stations v_lo, v_lo +
+        // step, v_lo + 2 step, integrated in s = (v - v_lo) / step.
+        let (p0, p1, p2) = (
+            density(u, v_lo)?,
+            density(u, v_lo + step)?,
+            density(u, v_lo + 2.0 * step)?,
+        );
+        let (d1, d2) = (p1 - p0, p2 - 2.0 * p1 + p0);
+        let s = (v - v_lo) / step;
+        Ok(step * (p0 * s + d1 * s * s / 2.0 + d2 * (s * s * s / 6.0 - s * s / 4.0)))
+    };
+    let mut total = 0.0;
+    for loop_ in loops {
+        for edge_use in &loop_.uses {
+            let edge = body
+                .edge(edge_use.edge)
+                .map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            let (t0, t1) = edge.range;
+            let (start, end) = if edge_use.sense.is_forward() {
+                (t0, t1)
+            } else {
+                (t1, t0)
+            };
+            for (t, weight) in edge_quadrature(&edge.curve, start, end) {
+                let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                let dp = edge
+                    .curve
+                    .derivative(t)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (u, v) = crate::domain::surface_to_uv(&surface, p).map_err(domain_map)?;
+                let su = spline
+                    .u_derivative(u, v)
+                    .map_err(|_| MeasureError::Missing)?;
+                let sv = spline
+                    .v_derivative(u, v)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (g00, g01, g11) = (su.dot(&su), su.dot(&sv), sv.dot(&sv));
+                let det = g00 * g11 - g01 * g01;
+                if !det.is_finite() || det <= 1.0e-30 {
+                    return Err(MeasureError::Unsupported);
+                }
+                let (a, b) = (su.dot(&dp), sv.dot(&dp));
+                let u_speed = (g11 * a - g01 * b) / det;
+                total += antiderivative(u, v)? * u_speed * weight;
+            }
+        }
+    }
+    // Green's theorem: the loop integral of the v-antiderivative in u is
+    // the negated surface integral of the density.
+    let sign = if geometry.sense { 1.0 } else { -1.0 };
+    Ok(-sign * total / 3.0)
 }
 
 /// Boundary integrals for a cylindrical face patch over its loops:

@@ -140,9 +140,8 @@ pub struct ShapeRow {
     pub source: u32,
     /// Bounding box with tolerance gap.
     pub bounds: Bounds,
-    /// The entity's own tolerance (the bound geometry's tolerance; vertices
-    /// start at the table-level vertex tolerance and grow in place through
-    /// the phase bodies).
+    /// The entity's own tolerance (the bound geometry's; vertices grow
+    /// in place through the phase bodies).
     pub tolerance: f64,
     /// The edge's bound curve (edges only; the phases evaluate it
     /// directly, mirroring rows carrying their shapes).
@@ -677,10 +676,11 @@ impl SplitTable {
         // on.
         let mut vertex_bounds = Vec::with_capacity(topo.len_vertices());
         for vi in 0..topo.len_vertices() {
-            let p = body.point(VertexId(vi as u32))?;
-            // ocad binds no per-vertex tolerance yet; the table-level
-            // vertex tolerance stands in (recorded divergence, §27.2).
-            vertex_bounds.push(Bounds::around_point(p, self.tolerance.vertex + t));
+            let id = VertexId(vi as u32);
+            let p = body.point(id)?;
+            // Each vertex's box gap rides its own tolerance (the bound
+            // geometry's), as in the reference's vertex preparation.
+            vertex_bounds.push(Bounds::around_point(p, body.vertex_tolerance(id)? + t));
         }
         let mut edge_bounds = Vec::with_capacity(topo.len_edges());
         for ei in 0..topo.len_edges() {
@@ -951,7 +951,7 @@ impl SplitTable {
                             operand,
                             vi.0,
                             vertex_bounds[vi.0 as usize],
-                            self.tolerance.vertex,
+                            body.vertex_tolerance(vi)?,
                         );
                         self.lookup[operand as usize].vertex[vi.0 as usize] = vrow;
                         vrow

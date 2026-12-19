@@ -1387,6 +1387,42 @@ fn intersect_segments(
     let tol2 = table.tolerance_of(edge2) + fuzzy * 0.5;
     let r1 = seg1.range();
     let r2 = seg2.range();
+    // Two straight segments meet as lines whatever their carriers: a
+    // degree-one two-pole spline is a line under an affine change of
+    // parameter, so the range, the tolerance and the results map through
+    // the scale (the reference's line/line path does not look at the
+    // carrier type).
+    let straight = |curve: &Curve3| -> Option<(Line3, f64, f64)> {
+        match curve {
+            Curve3::Line(line) => Some((line.clone(), 1.0, 0.0)),
+            Curve3::Spline(spline) => spline
+                .straight()
+                .map(|(line, scale)| (line, scale, spline.domain().0)),
+            _ => None,
+        }
+    };
+    if let (Some((l1, k1, u1)), Some((l2, k2, u2))) = (straight(c1), straight(c2)) {
+        let to_line = |k: f64, u0: f64, p: f64| k * (p - u0);
+        let to_own = |k: f64, u0: f64, p: f64| p / k + u0;
+        return intersect_line_line(
+            &l1,
+            (to_line(k1, u1, r1.0), to_line(k1, u1, r1.1)),
+            tol1 * k1,
+            &l2,
+            (to_line(k2, u2, r2.0), to_line(k2, u2, r2.1)),
+            tol2 * k2,
+        )
+        .into_iter()
+        .map(|part| CommonPrt {
+            kind: part.kind,
+            r1: (to_own(k1, u1, part.r1.0), to_own(k1, u1, part.r1.1)),
+            r2: (to_own(k2, u2, part.r2.0), to_own(k2, u2, part.r2.1)),
+            t1: to_own(k1, u1, part.t1),
+            t2: to_own(k2, u2, part.t2),
+            mix_line_range: None,
+        })
+        .collect();
+    }
     match (c1, c2) {
         (Curve3::Line(l1), Curve3::Line(l2)) => intersect_line_line(l1, r1, tol1, l2, r2, tol2),
         (Curve3::Line(l), Curve3::Circle(c)) => intersect_line_circle(l, r1, tol1, c, r2, tol2),

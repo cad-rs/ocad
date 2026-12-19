@@ -45,7 +45,7 @@ pub enum ClassifyError {
 /// offset; cylinder: radial distance minus radius; swept carriers: the
 /// projection foot's distance — the carrier minimum, unsigned).
 fn surface_distance(surface: &ocad_brep::Surface, p: Point3<f64>) -> Result<f64, ClassifyError> {
-    if let Some(plane) = crate::domain::plane_view(surface) {
+    if let Some(plane) = crate::domain::geometric_plane(surface) {
         return Ok((p - plane.origin()).dot(&plane.normal()));
     }
     match surface {
@@ -73,8 +73,12 @@ fn surface_distance(surface: &ocad_brep::Surface, p: Point3<f64>) -> Result<f64,
         ocad_brep::Surface::Extrusion(_) | ocad_brep::Surface::Revolution(_) => {
             swept_surface_distance(surface, p).map_err(domain_map)
         }
-        ocad_brep::Surface::Spline(_) => {
+        ocad_brep::Surface::Spline(s) => {
             let (u, v) = surface_to_uv(surface, p).map_err(domain_map)?;
+            // A solve landing on the carrier's extension measures from the
+            // patch rim.
+            let ((u0, u1), (v0, v1)) = s.domain();
+            let (u, v) = (u.clamp(u0, u1), v.clamp(v0, v1));
             let foot = crate::domain::uv_to_surface_point(surface, u, v).map_err(domain_map)?;
             Ok((p - foot).norm())
         }
@@ -111,11 +115,7 @@ fn ray_face_crossings(
             Err(DomainError::Missing) => Err(ClassifyError::Missing),
         }
     };
-    let plane_surface =
-        crate::domain::plane_view(&geometry.surface).or_else(|| match &geometry.surface {
-            ocad_brep::Surface::Extrusion(ext) => ext.as_plane_geometric(),
-            _ => None,
-        });
+    let plane_surface = crate::domain::geometric_plane(&geometry.surface);
     if let Some(s) = plane_surface {
         let denom = direction.dot(&s.normal());
         if denom.abs() <= t.angular {

@@ -155,6 +155,18 @@ pub(crate) fn plane_view(surface: &Surface) -> Option<Plane> {
     }
 }
 
+/// The geometric plane of any planar carrier: the parameter-preserving
+/// view when there is one, else the plane of an oblique bilinear patch or
+/// of a straight-basis extrusion. The normal agrees with the carrier's
+/// own cross product of partials; the parameters are not preserved.
+pub fn geometric_plane(surface: &Surface) -> Option<Plane> {
+    plane_view(surface).or_else(|| match surface {
+        Surface::Spline(spline) => spline.plane_carrier(),
+        Surface::Extrusion(extrusion) => extrusion.as_plane_geometric(),
+        _ => None,
+    })
+}
+
 /// The line of a straight edge or degree-one spline edge.
 pub(crate) fn line_view(curve: &Curve3) -> Option<Line3> {
     match curve {
@@ -395,6 +407,9 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
             Ok((u, v))
         }
         Surface::Spline(s) => {
+            if let Some(uv) = s.bilinear_uv(p) {
+                return Ok(uv);
+            }
             if let Some(pl) = s.planar_view() {
                 let d = p - pl.origin();
                 return Ok((d.dot(&pl.u_dir()), d.dot(&pl.v_dir())));
@@ -1655,7 +1670,13 @@ impl SweptFaceDomain {
     pub fn classify(&self, u: f64, v: f64, t: &Tolerances) -> Result<DomainSide, DomainError> {
         // Boundary proximity first: the metric-honest 3D distance from the
         // query's world image to each boundary edge's sampled polyline.
-        let world = uv_to_surface_point(&self.surface, u, v)?;
+        let world = match uv_to_surface_point(&self.surface, u, v) {
+            Ok(world) => world,
+            // A parameter outside the carrier's domain: the query sits on
+            // the extension of the surface, where no face lies.
+            Err(DomainError::Missing) => return Ok(DomainSide::Outside),
+            Err(e) => return Err(e),
+        };
         let mut poly_min = f64::INFINITY;
         for polyline in &self.boundaries {
             let mut best = f64::INFINITY;

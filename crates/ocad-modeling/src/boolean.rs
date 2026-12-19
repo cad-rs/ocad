@@ -3531,7 +3531,7 @@ fn edge_face_hits(
         // edge(t) = surface(u, v), seeded from the edge's samples, gated
         // on transversality (a riding edge belongs to the overlap
         // machinery, not to the crossing set).
-        (_, surface @ (Surface::Extrusion(_) | Surface::Revolution(_))) => {
+        (_, surface @ (Surface::Extrusion(_) | Surface::Revolution(_) | Surface::Spline(_))) => {
             swept_face_hits(surface, &geometry.curve, geometry.range, &mut push, t)?;
         }
         _ => {
@@ -3666,6 +3666,24 @@ fn swept_face_hits(
             (
                 (u0, u1),
                 s.v_domain(),
+                &|u: f64, v: f64| s.point(u, v).map_err(|_| BoolError::Missing),
+                &|u: f64, v: f64| {
+                    Ok((
+                        s.u_derivative(u, v).map_err(|_| BoolError::Missing)?,
+                        s.v_derivative(u, v).map_err(|_| BoolError::Missing)?,
+                    ))
+                },
+                &|u: f64, v: f64| match (s.u_derivative(u, v), s.v_derivative(u, v)) {
+                    (Ok(du), Ok(dv)) => Some(du.cross(&dv).normalize()),
+                    _ => None,
+                },
+            )
+        }
+        Surface::Spline(s) => {
+            let ((u0, u1), (v0, v1)) = s.domain();
+            (
+                (u0, u1),
+                (v0, v1),
                 &|u: f64, v: f64| s.point(u, v).map_err(|_| BoolError::Missing),
                 &|u: f64, v: f64| {
                     Ok((
@@ -6184,7 +6202,7 @@ fn wire_walk_dcel(
             -pieces[he / 2].curvature
         };
         let kappa_term = 1.0e-8 * (kappa / (1.0 + kappa.abs()));
-        (theta + 1.0e-7 * delta + kappa_term).rem_euclid(tau)
+        (theta + 1.0e-3 * delta + kappa_term).rem_euclid(tau)
     };
     // Outgoing representatives per vertex, ascending by departure angle.
     // A tiny chord-direction perturbation resolves tangential ties (an

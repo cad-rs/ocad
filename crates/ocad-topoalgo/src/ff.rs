@@ -20,7 +20,7 @@ use ocad_brep::Curve3;
 use ocad_geom::AnalyticSurface;
 use ocad_math::Tolerances;
 
-use crate::domain::{line_view, plane_view, surface_to_uv};
+use crate::domain::{geometric_plane, line_view, plane_view, surface_to_uv};
 use crate::engine::SplitEngine;
 use crate::ledger::{ContactFf, RowId, RowKind, SectionCurve, SegmentId};
 use crate::pairscan;
@@ -1262,7 +1262,7 @@ fn spline_section_curves(
     let primitive = |surface: &ocad_brep::Surface| {
         surface
             .analytic_primitive()
-            .or_else(|| plane_view(surface).map(AnalyticSurface::Plane))
+            .or_else(|| geometric_plane(surface).map(AnalyticSurface::Plane))
     };
     let a1 = primitive(surface1);
     let a2 = primitive(surface2);
@@ -1606,7 +1606,7 @@ fn planar_spline_section_curves(
     surface2: &ocad_brep::Surface,
     fuzzy: f64,
 ) -> Vec<SectionCurve> {
-    let (Some(p1), Some(p2)) = (plane_view(surface1), plane_view(surface2)) else {
+    let (Some(p1), Some(p2)) = (geometric_plane(surface1), geometric_plane(surface2)) else {
         return Vec::new();
     };
     let tol1 = engine.table.tolerance_of(f1);
@@ -1723,18 +1723,21 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
             engine.table.contacts_ff_mut().push(contact);
             continue;
         };
-        let generic1 = plane_view(&surface1).is_none() && surface1.analytic_primitive().is_none();
-        let generic2 = plane_view(&surface2).is_none() && surface2.analytic_primitive().is_none();
+        let generic1 =
+            geometric_plane(&surface1).is_none() && surface1.analytic_primitive().is_none();
+        let generic2 =
+            geometric_plane(&surface2).is_none() && surface2.analytic_primitive().is_none();
         if matches!(surface1, ocad_brep::Surface::Spline(_))
             || matches!(surface2, ocad_brep::Surface::Spline(_))
             || generic1
             || generic2
         {
-            let curves = if plane_view(&surface1).is_some() && plane_view(&surface2).is_some() {
-                planar_spline_section_curves(engine, f1, f2, &surface1, &surface2, fuzzy)
-            } else {
-                spline_section_curves(engine, f1, f2, &surface1, &surface2, fuzzy)
-            };
+            let curves =
+                if geometric_plane(&surface1).is_some() && geometric_plane(&surface2).is_some() {
+                    planar_spline_section_curves(engine, f1, f2, &surface1, &surface2, fuzzy)
+                } else {
+                    spline_section_curves(engine, f1, f2, &surface1, &surface2, fuzzy)
+                };
             record_ff_curves(engine, f1, f2, &mut contact, curves);
             engine.table.contacts_ff_mut().push(contact);
             continue;

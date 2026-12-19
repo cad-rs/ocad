@@ -2106,49 +2106,46 @@ fn sphere_sphere(
     s2: &ocad_geom::Sphere,
     t: &Tolerances,
 ) -> SurfacePairResult {
-    let d = s2.center() - s1.center();
-    let dist = d.norm();
+    let d_vec = s2.center() - s1.center();
+    let d = d_vec.norm();
     let (r1, r2) = (s1.radius(), s2.radius());
-    // Coincident centers: equal radii mean the same carrier. The equality
-    // gate is the carrier's rounding scale, not the caller's linear
-    // tolerance, so concentric spheres whose radii differ below the
-    // linear tolerance still report their (empty) separation rather than
-    // the same carrier.
-    let same_eps = 1.0e-9 * r1.abs().max(r2.abs()).max(1.0);
-    if dist <= same_eps {
-        if (r1 - r2).abs() <= same_eps {
-            return SurfacePairResult::Same;
-        }
+    let (r_min, r_max) = if r1 > r2 { (r2, r1) } else { (r1, r2) };
+    // The reference's globe-globe solver mirrors the tolerance gates
+    // exactly: identical carriers inside the tolerance, concentric
+    // distinct radii empty, internal tangency (within tolerance) a point,
+    // separated or nested pairs empty, and every remaining pair the
+    // radical-plane circle — near external tangency keeps the tiny
+    // positive-radius circle; only a circle under 0.01 confusion
+    // collapses to a point.
+    if d <= t.linear && (r1 - r2).abs() <= t.linear {
+        return SurfacePairResult::Same;
+    }
+    if d <= t.linear {
         return SurfacePairResult::Empty;
     }
-    if dist >= r1 + r2 - t.linear {
-        // External tangency (or separation): the touch point.
-        if dist <= r1 + r2 + t.linear {
-            let touch = s1.center() + d * (r1 / dist);
-            return SurfacePairResult::Points(vec![touch]);
-        }
+    let dir = d_vec / d;
+    let t_internal = r_max - d - r_min;
+    if t_internal >= 0.0 && t_internal <= t.linear {
+        let along = if r1 == r_max {
+            (r1 + (r2 + d)) * 0.5
+        } else {
+            (-r1 + (d - r2)) * 0.5
+        };
+        return SurfacePairResult::Points(vec![s1.center() + dir * along]);
+    }
+    if d > r1 + r2 + t.linear || r_max > d + r_min + t.linear {
         return SurfacePairResult::Empty;
     }
-    if dist <= (r1 - r2).abs() + t.linear {
-        // Internal tangency at one point, or strict containment.
-        if (dist - (r1 - r2).abs()).abs() <= t.linear {
-            let dir = d / dist;
-            let touch = if r1 > r2 {
-                s1.center() + dir * r1
-            } else {
-                s1.center() - dir * r1
-            };
-            return SurfacePairResult::Points(vec![touch]);
-        }
-        return SurfacePairResult::Empty;
+    let mut alpha = 0.5 * (r1 * r1 - r2 * r2 + d * d) / d;
+    let beta_sq = r1 * r1 - alpha * alpha;
+    let beta = if beta_sq > 0.0 { beta_sq.sqrt() } else { 0.0 };
+    if beta <= 1.0e-9 {
+        alpha = (r1 + (d - r2)) * 0.5;
+        return SurfacePairResult::Points(vec![s1.center() + dir * alpha]);
     }
-    // Transversal: the radical-plane circle.
-    let along = (r1 * r1 - r2 * r2 + dist * dist) / (2.0 * dist);
-    let half = (r1 * r1 - along * along).sqrt();
-    let dir = d / dist;
-    let center = s1.center() + dir * along;
+    let center = s1.center() + dir * alpha;
     let (x_dir, y_dir) = in_plane_frame(dir);
-    match Circle3::try_new(center, x_dir, y_dir, half) {
+    match Circle3::try_new(center, x_dir, y_dir, beta) {
         Ok(circle) => SurfacePairResult::Curves(vec![SectionCurve::Circle(circle)]),
         Err(_) => SurfacePairResult::Empty,
     }

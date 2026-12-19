@@ -8807,3 +8807,60 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 
 - `boptuc_complex/I2`: 拓扑 (V3/E4/W1/F1) 与 `checkprops` 面积 25132.7 通过; `H9`: 拓扑 (V8/E10/W1/F1) 与面积 61221 通过; H4/H5/C7/C1/F7/C3 保持通过.
 - 全量回归: `boptuc_complex` 48 passed / 12 failed / 13 skipped (data), 较 §100 再提升 I2/H9 两案; `builder_staged` 3 passed (77/77); `bcommon_complex` 22 passed / 1 failed (B1) / 2 skipped; simple 7 网格全量通过.
+
+## 102. Complex 布尔续片: 逐顶点容差、平面化双线性面片与切触排序 (2026-12-19)
+
+### 102.1 参考与根因 (规则 6)
+
+- 参考探针环境 (记录): 本机 DRAWEXE 批处理用 `echo "source <abs script.tcl>" | DRAWEXE -b`;
+  环境变量 `CASROOT`、`CSF_OCCTResourcePath=<root>/resources`、
+  `CSF_DrawPluginDefaults=<root>/resources/DrawResources`、`DYLD_LIBRARY_PATH=<install>/lib`,
+  首行 `pload ALL`. 多行脚本必须写文件再 `source` (stdin 逐行求值会断开 foreach);
+  `nbshapes` 直接返回字符串而 `dump`/`sprops`/`lprops` 批处理输出不可靠, 需 `puts [...]`
+  捕获; `save <name> <path>` 导出参考结果 BREP 供逐面比对; `coord` 命令不存在.
+- 逐顶点容差: b64/a102 等操作数 BREP 顶点容差为 0.003, 而分割表此前按表级 1e-7 登记
+  全部顶点 (`ledger.rs` 记录的 §27.2 分歧), VV 不融合、顶点盒与收缩区间过小, B7 的
+  V2 出现 4 个 1e-5 级重复顶点. 参考 `BRep_TVertex` 每顶点携带自身容差, 顶点准备盒
+  gap = 顶点容差 + max(fuzzy, Confusion)*0.5. 本片在内核 `Body` 增加逐顶点容差
+  (默认 Confusion 1e-7; BREP 读侧保留记录容差并在焊点时取宽者, 写侧输出真实值),
+  分割表顶点行与顶点盒使用各自容差.
+- 直线样条边: 参考 `GeomAdaptor_Curve` 将二次/一次样条按曲线类型分派, 两条直线段
+  相交走线-线路径而不看载体类型. 本片把 1 次 2 极点样条 (仿射直线段) 约化为
+  `Line3` 及参数尺度 `scale` (`BSplineCurve::straight`), `intersect_segments` 在线-线
+  前做该约化并映射参数/容差; B8/B9 由此通过.
+- 斜向双线性面片: 参考 `GeomAdaptor_Surface` 将 1x1 B 样条面片保持为
+  `GeomAbs_BSplineSurface`, 布尔切分经其面-面求交. 本片在 `BSplineSurface` 增加
+  `plane_carrier` (仿射平行四边形面片的几何平面, 法向由 `Su x Sv` 给出, 修正了初版
+  把法向当作第二轴的错误) 与 `affine_uv`/`bilinear_uv` (仿射闭式与一般双线性
+  Gauss-Newton 逆), 面-面求交与域分类用其精确平面/参数; `classify` 的
+  `surface_distance` 与 `SweptFaceDomain::classify` 对域外参数不再硬报 `Missing`,
+  而是按域外处理/夹到域边界, 修复 B7 面分类失败. `measure::face_volume` 的平面臂
+  扩展到斜向平面片 (`geometric_plane`), 并为非平面双线性面片补充基于格林公式的
+  精确体积积分 (被积密度对每个参数二次多项式, 3 点牛顿差分求反导数), 修复 B5 的
+  `vprops` 不支持与体积值 (31250 与参考一致); 同时以双线性逆加速其参数求解.
+- 切触顶点排序: D1 (两垂直圆柱) 与 D8 (盒与球) 的截面圆与面边界在边界点相切, 参考
+  线分割器按转角顺序在切触节点分派下一条边. 我们 DCEL 的出边角度取存储 pcurve 的
+  d1 切线, 拟合噪声 (约 8e-6 rad) 会颠倒切触边与边界的循环次序, 使外环误走内部
+  竖线. 在 `effective_angle_of` 中把弦方向扰动权重由 1e-7 提到 1e-3, 对切触边按
+  曲线弯向一侧分序 (与参考转角排序一致), D1/D8 拓扑与参考一致.
+- 球-球容差门: 参考 `IntAna_QuadQuadGeo::Perform(gp_Sphere, gp_Sphere, Tol)` 的门:
+  同心同半径同载体、同心异半径空、内切 (`Rmax - d - Rmin` 在 `[0,Tol]`) 为点、
+  `d > R1+R2+Tol` 或 `Rmax > d+Rmin+Tol` 为空, 其余按根平面圆计算, 半径
+  <= 0.01*Confusion 才退化为点. 此前 `sphere_sphere` 把外切容差内的近切球提前
+  判为切点. 按参考门重写后 E7 (两球半径差 2.02e-6 的微小截圆) 通过.
+- 载体面片边-面穿越: 旧 `boolean` 路径的 `swept_face_hits` 现在接受 Spline 面
+  (参数域、点、偏导、法向均由 B 样条面提供), 使 G1 不再报不支持; G1 剩余拓扑
+  差异 (退化环与少一三角片) 仍挂账.
+
+### 102.2 结果与验证
+
+- `boptuc_complex` 48 -> 55 passed / 5 failed / 13 skipped (data), 新增通过
+  B5, B7, B8, B9, D1, D8, E7 (共 +7); 剩余挂账: C2, C6, D4, F9, G1
+  (G1 已从"不支持几何"降为拓扑差异).
+- `bcommon_complex`: 22 passed / 1 failed (B1) / 2 skipped (data).
+- simple 7 网格全量通过: bcommon_simple 83/83, bcut_simple 110/110,
+  bfuse_simple 102/102, bopcommon_simple 374 passed (4 skip),
+  bopcut_simple 375 passed (4 skip), bopfuse_simple 375/375,
+  boptuc_simple 373/373.
+- `builder_staged` 77/77 与 `cargo xtask ci` (rustfmt, clippy, layers,
+  workspace tests, geometry grid 36/36) 通过.

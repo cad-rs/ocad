@@ -169,6 +169,12 @@ pub fn boolean_with_builder(
     engine
         .run()
         .map_err(|e| BoolError::InvalidResult(format!("split engine rejected: {e}")))?;
+    if crate::trace::channel_enabled("engine") {
+        let report = engine.summary_json(ocad_topoalgo::engine::Phase::ProcessDe, "boolean", 0);
+        for line in report.lines() {
+            crate::trace!("engine", "{line}");
+        }
+    }
     let (body, _stages) = Builder::new(&engine, op, *t).build_with_history_stage_by_stage()?;
     Ok(body)
 }
@@ -440,6 +446,12 @@ pub fn section_with_builder(a: &Body, b: &Body, t: &Tolerances) -> Result<Body, 
     engine
         .run()
         .map_err(|e| BoolError::InvalidResult(format!("split engine rejected: {e}")))?;
+    if crate::trace::channel_enabled("engine") {
+        let report = engine.summary_json(ocad_topoalgo::engine::Phase::ProcessDe, "boolean", 0);
+        for line in report.lines() {
+            crate::trace!("engine", "{line}");
+        }
+    }
     let split = split_table_to_split(&engine, t)?;
     let mut candidates: Vec<SectionEdge> = Vec::new();
     let dedup_tol = t.linear.max(1.0e-6);
@@ -1038,6 +1050,12 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 Ok(PointClass::Inside)
             )
         };
+        crate::trace!(
+            "cells",
+            "{side:?}: {} occurrences, {} shells",
+            occurrences.len(),
+            shells.len()
+        );
         let mut positives: Vec<ShellRec> = Vec::new();
         let mut negatives: Vec<ShellRec> = Vec::new();
         for shell in shells {
@@ -1120,6 +1138,12 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                     step *= 0.5;
                 }
             }
+            crate::trace!(
+                "cells",
+                "{side:?} shell faces={} inward={inward} in_other={in_other}",
+                shell.len()
+            );
+
             let rec = ShellRec {
                 faces: shell,
                 key: key_u32,
@@ -1179,6 +1203,15 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         }
     }
     let cells: Vec<CellData> = cells_map.into_values().collect();
+    for cell in &cells {
+        crate::trace!(
+            "cells",
+            "cell sides={:?} faces={} voids={}",
+            cell.sides,
+            cell.faces.len(),
+            cell.voids.len()
+        );
+    }
     // Create the general-fuse shells and one solid per cell image.
     for cell in &cells {
         let faces: Vec<FaceUse> = cell

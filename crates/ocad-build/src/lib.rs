@@ -72,6 +72,16 @@ impl BodyBuilder {
         self.body.add_vertex(point)
     }
 
+    /// Adds a vertex carrying `point` within `tolerance`.
+    pub fn add_vertex_with_tolerance(&mut self, point: Point3<f64>, tolerance: f64) -> VertexId {
+        self.body.add_vertex_with_tolerance(point, tolerance)
+    }
+
+    /// Replaces the tolerance of an already added vertex.
+    pub fn set_vertex_tolerance(&mut self, vertex: VertexId, tolerance: f64) {
+        let _ = self.body.set_vertex_tolerance(vertex, tolerance);
+    }
+
     /// Adds an edge over `curve` restricted to `range`, between two already
     /// added vertices; a closed edge passes the same vertex twice. The range
     /// must lie inside the curve's natural domain and its endpoints must
