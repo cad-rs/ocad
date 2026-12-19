@@ -2510,6 +2510,31 @@ fn geometric_set_body(
     set_id: u64,
     t: &Tolerances,
 ) -> Result<Option<Body>, BrepError> {
+    geometric_set_model_body(file, set_id, t, 0)
+}
+
+fn geometric_set_model_body(
+    file: &MappedFile,
+    set_id: u64,
+    t: &Tolerances,
+    depth: usize,
+) -> Result<Option<Body>, BrepError> {
+    if depth > 8 {
+        return Ok(None);
+    }
+    if let Some(replica) = file
+        .geometric_set_replicas
+        .iter()
+        .find(|replica| replica.id == set_id)
+    {
+        let Some(parent) = geometric_set_model_body(file, replica.parent_set, t, depth + 1)? else {
+            return Ok(None);
+        };
+        return Ok(Some(transformed_body(
+            &parent,
+            &replica.transform.to_math(),
+        )));
+    }
     let set = file
         .geometric_sets
         .iter()
@@ -3424,6 +3449,42 @@ pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Bo
     build_shells_body(file, &shells, Some(void_indices), t)
 }
 
+/// Builds one body from a `SOLID_REPLICA`: its parent solid model built
+/// recursively and mapped through the replica's rigid transform.
+pub fn solid_replica_body(
+    file: &MappedFile,
+    replica_id: u64,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let mut stack = Vec::new();
+    solid_model_body(file, replica_id, t, &mut stack)
+}
+
+fn solid_model_body(
+    file: &MappedFile,
+    id: u64,
+    t: &Tolerances,
+    stack: &mut Vec<u64>,
+) -> Result<Body, BrepError> {
+    if stack.contains(&id) || stack.len() > 32 {
+        return Err(BrepError::Rejected {
+            entity: "solid replica",
+            reason: "cyclic solid replica chain".into(),
+        });
+    }
+    stack.push(id);
+    let result = if file.solids.iter().any(|s| s.id == id) {
+        solid_body(file, id, t)
+    } else if let Some(replica) = file.solid_replicas.iter().find(|r| r.id == id) {
+        let parent = solid_model_body(file, replica.parent_solid, t, stack)?;
+        Ok(transformed_body(&parent, &replica.transform.to_math()))
+    } else {
+        Err(BrepError::Missing("solid model"))
+    };
+    stack.pop();
+    result
+}
+
 /// Builds one oriented sheet body from a closed or open shell (or an
 /// oriented shell wrapper) without wrapping it in a solid.
 pub fn shell_body(file: &MappedFile, shell_id: u64, t: &Tolerances) -> Result<Body, BrepError> {
@@ -3572,6 +3633,12 @@ impl MappedFile {
                 Err(BrepError::Missing(_)) => {}
                 Err(e) => return Err(e),
             }
+        } else if self.solid_replicas.iter().any(|replica| replica.id == item) {
+            match solid_replica_body(self, item, t) {
+                Ok(body) => bodies.push(body),
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
         } else if self.shell_models.iter().any(|model| model.id == item) {
             match shell_model_body(self, item, t) {
                 Ok(body) => bodies.push(body),
@@ -3590,6 +3657,17 @@ impl MappedFile {
             }
         } else if self.geometric_sets.iter().any(|set| set.id == item) {
             match geometric_set_body(self, item, t) {
+                Ok(Some(body)) => bodies.push(body),
+                Ok(None) => {}
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self
+            .geometric_set_replicas
+            .iter()
+            .any(|replica| replica.id == item)
+        {
+            match geometric_set_model_body(self, item, t, 0) {
                 Ok(Some(body)) => bodies.push(body),
                 Ok(None) => {}
                 Err(BrepError::Missing(_)) => {}
@@ -3748,6 +3826,16 @@ impl MappedFile {
                     Err(e) => return Err(e),
                 }
             }
+            for replica in &self.solid_replicas {
+                if covered.contains(&replica.id) {
+                    continue;
+                }
+                match solid_replica_body(self, replica.id, t) {
+                    Ok(body) => out.push(body),
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
             for model in &self.shell_models {
                 if covered.contains(&model.id) {
                     continue;
@@ -3773,6 +3861,17 @@ impl MappedFile {
                     continue;
                 }
                 match geometric_set_body(self, set.id, t) {
+                    Ok(Some(body)) => out.push(body),
+                    Ok(None) => {}
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for replica in &self.geometric_set_replicas {
+                if covered.contains(&replica.id) {
+                    continue;
+                }
+                match geometric_set_model_body(self, replica.id, t, 0) {
                     Ok(Some(body)) => out.push(body),
                     Ok(None) => {}
                     Err(BrepError::Missing(_)) => {}
@@ -4620,6 +4719,56 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         let (min, max) = file.definition_bounds(43).unwrap();
         assert!((min - Point3::origin()).norm() < 1e-12, "{min:?}");
         assert!((max - Point3::new(1.0, 1.0, 0.0)).norm() < 1e-12, "{max:?}");
+    }
+
+    #[test]
+    fn solid_replica_applies_rigid_transform_to_parent_body() {
+        let text = QUAD_SHELLS.replace(
+            "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n",
+            "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n\
+#50=CARTESIAN_POINT('',(10.,2.,0.));\n\
+#51=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#50,*,*);\n\
+#52=MANIFOLD_SOLID_BREP('',#36);\n\
+#53=SOLID_REPLICA('',#52,#51);\n",
+        );
+        let file = parse_text(&text);
+        let base = solid_body(&file, 52, &Tolerances::spike()).unwrap();
+        let replica = solid_replica_body(&file, 53, &Tolerances::spike()).unwrap();
+        assert_eq!(base.topo().len_faces(), 1);
+        assert_eq!(replica.topo().len_faces(), 1);
+        let (bmin, bmax) = body_bounds(&base);
+        let (rmin, rmax) = body_bounds(&replica);
+        assert!(
+            (rmin - (bmin + Vector3::new(10.0, 2.0, 0.0))).norm() < 1e-9,
+            "{rmin:?} vs {bmin:?}"
+        );
+        assert!(
+            (rmax - (bmax + Vector3::new(10.0, 2.0, 0.0))).norm() < 1e-9,
+            "{rmax:?} vs {bmax:?}"
+        );
+        assert_eq!(file.definition_solid_replicas(43), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn geometric_set_replica_transforms_parent_loose_geometry() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(1.,2.,3.));\n\
+#2=GEOMETRIC_SET('',(#1));\n\
+#3=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#4=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#3,*,*);\n\
+#5=GEOMETRIC_SET_REPLICA('',*,#2,#4);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let body = geometric_set_body(&file, 5, &Tolerances::spike())
+            .unwrap()
+            .expect("replicated loose set");
+        assert_eq!(body.topo().len_vertices(), 1);
+        let point = body.point(VertexId(0)).unwrap();
+        assert!(
+            (point - Point3::new(11.0, 2.0, 3.0)).norm() < 1e-9,
+            "{point:?}"
+        );
     }
 
     #[test]

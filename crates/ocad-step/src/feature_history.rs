@@ -1290,6 +1290,11 @@ fn is_known_item(file: &MappedFile, id: u64) -> bool {
         || file.faces.iter().any(|record| record.id == id)
         || file.shells.iter().any(|record| record.id == id)
         || file.solids.iter().any(|record| record.id == id)
+        || file.solid_replicas.iter().any(|record| record.id == id)
+        || file
+            .geometric_set_replicas
+            .iter()
+            .any(|record| record.id == id)
         || file.shell_models.iter().any(|record| record.id == id)
         || file
             .connected_face_sets

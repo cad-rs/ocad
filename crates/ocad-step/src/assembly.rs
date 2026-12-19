@@ -348,6 +348,19 @@ impl MappedFile {
             .collect()
     }
 
+    /// Solid-replica ids directly carried by a definition's shape
+    /// representation, in item order.
+    pub fn definition_solid_replicas(&self, definition: u64) -> Vec<u64> {
+        self.connected_definition_items(definition)
+            .into_iter()
+            .filter(|item| {
+                self.solid_replicas
+                    .iter()
+                    .any(|replica| replica.id == *item)
+            })
+            .collect()
+    }
+
     /// Face-based surface model ids directly carried by a definition's
     /// shape representation, in item order.
     pub fn definition_face_based_surface_models(&self, definition: u64) -> Vec<u64> {
@@ -431,6 +444,21 @@ impl MappedFile {
         stack: &mut BTreeSet<u64>,
         bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
     ) {
+        if let Some(replica) = self.solid_replicas.iter().find(|r| r.id == item) {
+            if !stack.insert(item) {
+                return;
+            }
+            let mut local: Option<(Point3<f64>, Point3<f64>)> = None;
+            self.accumulate_item_bounds_guarded(replica.parent_solid, stack, &mut local);
+            stack.remove(&item);
+            let Some((min, max)) = local else {
+                return;
+            };
+            let (tmin, tmax) = replica.transform.transform_bounds(&min, &max);
+            include(bounds, tmin);
+            include(bounds, tmax);
+            return;
+        }
         let Some(mapped) = self
             .mappings
             .mapped_items

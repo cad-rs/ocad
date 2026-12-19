@@ -68,6 +68,7 @@ const READ: &[&str] = &[
     "inner_boundary_curve",
     "geometric_set",
     "geometric_curve_set",
+    "geometric_set_replica",
     "right_circular_cylinder",
     "right_circular_cone",
     "sphere",
@@ -108,6 +109,7 @@ const READ: &[&str] = &[
     "vertex_point",
     "manifold_solid_brep",
     "brep_with_voids",
+    "solid_replica",
     "closed_shell",
     "open_shell",
     "oriented_closed_shell",
@@ -848,6 +850,7 @@ fn family_of(keyword: &str) -> &'static str {
         "polyline",
         "geometric_curve_set",
         "geometric_set",
+        "geometric_set_replica",
         "outer_boundary_curve",
         "inner_boundary_curve",
         "boundary_curve",
@@ -880,6 +883,7 @@ fn family_of(keyword: &str) -> &'static str {
         "manifold_solid_brep",
         "brep_with_voids",
         "faceted_brep",
+        "solid_replica",
         "closed_shell",
         "open_shell",
         "oriented_closed_shell",
@@ -1525,6 +1529,11 @@ mod tests {
         assert_eq!(classify("point_replica"), (Status::Read, "geometry"));
         assert_eq!(classify("offset_curve_2d"), (Status::Read, "geometry"));
         assert_eq!(classify("connected_face_set"), (Status::Read, "topology"));
+        assert_eq!(classify("solid_replica"), (Status::Read, "topology"));
+        assert_eq!(
+            classify("geometric_set_replica"),
+            (Status::Read, "geometry")
+        );
         assert_eq!(
             classify("face_based_surface_model"),
             (Status::Read, "topology")

@@ -546,6 +546,28 @@ pub struct FaceBasedSurfaceModelRecord {
     pub face_sets: Vec<u64>,
 }
 
+/// Structure record for `SOLID_REPLICA`: a transformed parent solid model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SolidReplicaRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced parent solid model entity.
+    pub parent_solid: u64,
+    /// Resolved rigid transform from parent coordinates to replica coordinates.
+    pub transform: crate::assembly::Rigid3,
+}
+
+/// Structure record for `GEOMETRIC_SET_REPLICA`: a transformed parent set.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeometricSetReplicaRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Referenced parent geometric set entity.
+    pub parent_set: u64,
+    /// Resolved rigid transform from parent coordinates to replica coordinates.
+    pub transform: crate::assembly::Rigid3,
+}
+
 /// Structure record for `MANIFOLD_SOLID_BREP` and `BREP_WITH_VOIDS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolidRecord {
@@ -1058,6 +1080,8 @@ pub struct MappedFile {
     pub face_based_surface_models: Vec<FaceBasedSurfaceModelRecord>,
     /// `MANIFOLD_SOLID_BREP` and `BREP_WITH_VOIDS` records.
     pub solids: Vec<SolidRecord>,
+    /// `SOLID_REPLICA` records.
+    pub solid_replicas: Vec<SolidReplicaRecord>,
     /// `EDGE_CURVE` records.
     pub edge_curves: Vec<EdgeCurveRecord>,
     /// `ORIENTED_EDGE` records.
@@ -1090,6 +1114,8 @@ pub struct MappedFile {
     pub curve_bounded_surfaces: Vec<CurveBoundedSurfaceRecord>,
     /// `GEOMETRIC_SET` / `GEOMETRIC_CURVE_SET` records.
     pub geometric_sets: Vec<GeometricSetRecord>,
+    /// `GEOMETRIC_SET_REPLICA` records.
+    pub geometric_set_replicas: Vec<GeometricSetReplicaRecord>,
     /// `COORDINATES_LIST` records.
     pub coordinates_lists: Vec<CoordinatesListRecord>,
     /// Tessellated face records, including cubic Bezier faces.
@@ -1489,6 +1515,8 @@ impl GeometryMapper {
             self.record_curve_bounded_surface(id, &params)
         } else if (has("geometric_set") || has("geometric_curve_set")) && simple {
             self.record_geometric_set(id, &params, has("geometric_curve_set"))
+        } else if has("geometric_set_replica") && simple {
+            self.map_geometric_set_replica(id, &params)
         } else if has("coordinates_list") && simple {
             self.record_coordinates_list(id, &params)
         } else if has("tessellated_solid") && simple {
@@ -1573,6 +1601,8 @@ impl GeometryMapper {
             self.record_solid(id, &params)
         } else if has("brep_with_voids") && simple {
             self.record_brep_with_voids(id, &params)
+        } else if has("solid_replica") && simple {
+            self.map_solid_replica(id, &params)
         } else if has("shell_based_surface_model") && simple {
             self.record_shell_model(id, &params)
         } else if has("connected_face_set") && simple {
@@ -1669,6 +1699,51 @@ impl GeometryMapper {
                 basis_surface,
                 boundaries,
                 implicit_outer,
+            });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    /// Resolves a replica's transformation operator as a rigid transform.
+    fn replica_rigid_transform(
+        &mut self,
+        operator_id: u64,
+        reason: &'static str,
+    ) -> Result<crate::assembly::Rigid3, Skip> {
+        let transform = self.replica_transform(operator_id)?;
+        transform.rigid().ok_or(Skip::Bad(reason))
+    }
+
+    fn map_solid_replica(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let parent_solid = ref_id(params.get(1))?;
+        let operator_id = ref_id(params.get(2))?;
+        let transform =
+            self.replica_rigid_transform(operator_id, "scaled solid replica operator")?;
+        self.file.solid_replicas.push(SolidReplicaRecord {
+            id,
+            parent_solid,
+            transform,
+        });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn map_geometric_set_replica(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        // The subtype redeclares the inherited elements attribute as
+        // derived (`*`); accept both three- and four-parameter instances.
+        let (parent_set, operator_id) = if params.len() >= 4 {
+            (ref_id(params.get(2))?, ref_id(params.get(3))?)
+        } else {
+            (ref_id(params.get(1))?, ref_id(params.get(2))?)
+        };
+        let transform =
+            self.replica_rigid_transform(operator_id, "scaled geometric set replica operator")?;
+        self.file
+            .geometric_set_replicas
+            .push(GeometricSetReplicaRecord {
+                id,
+                parent_set,
+                transform,
             });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -7206,5 +7281,28 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         assert!((p0.x - 15.0).abs() < 1e-9 && p0.y.abs() < 1e-9, "{p0:?}");
         let p1 = curve.point(std::f64::consts::FRAC_PI_2);
         assert!(p1.x.abs() < 1e-9 && (p1.y - 15.0).abs() < 1e-9, "{p1:?}");
+    }
+
+    #[test]
+    fn solid_and_geometric_set_replicas_map_rigid_transforms() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#2=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#1,*,*);\n\
+#3=MANIFOLD_SOLID_BREP('',#99);\n\
+#4=SOLID_REPLICA('',#3,#2);\n\
+#5=GEOMETRIC_SET('',(#100));\n\
+#6=GEOMETRIC_SET_REPLICA('',*,#5,#2);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        // The placeholder shell #99 and element #100 are unresolved record
+        // references, but the replica records themselves must map.
+        assert_eq!(file.solid_replicas.len(), 1);
+        let solid = &file.solid_replicas[0];
+        assert_eq!((solid.id, solid.parent_solid), (4, 3));
+        assert!((solid.transform.translation - Vector3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        assert_eq!(file.geometric_set_replicas.len(), 1);
+        let set = &file.geometric_set_replicas[0];
+        assert_eq!((set.id, set.parent_set), (6, 5));
+        assert!((set.transform.translation - Vector3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
     }
 }
