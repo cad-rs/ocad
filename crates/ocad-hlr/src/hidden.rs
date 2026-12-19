@@ -133,6 +133,11 @@ impl HlrView {
         }
     }
 
+    /// Projects a direction into the view's parallel affine part.
+    pub fn project_vector(&self, v: Vector3<f64>) -> [f64; 2] {
+        [v.dot(&self.right), v.dot(&self.up)]
+    }
+
     /// Unit direction from `p` toward the eye, or `None` when `p` is the
     /// perspective eye.
     pub fn toward_eye(&self, p: Point3<f64>) -> Option<Vector3<f64>> {
@@ -602,7 +607,7 @@ pub(crate) fn hidden_lines_with_oracle(
         }
     }
     stats.strokes = data.len();
-    let cuts = crossings(&data, params, stats);
+    let cuts = crossings(&data, view, params, stats);
     let mut out = Vec::new();
     let mut emitted = 0usize;
     for (stroke, cuts) in data.iter().zip(cuts) {
@@ -936,6 +941,22 @@ enum ExactProjection {
     Circle { center: [f64; 2], radius: f64 },
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ExactParam {
+    Line {
+        start: Point3<f64>,
+        end: Point3<f64>,
+    },
+    Circle {
+        center: Point3<f64>,
+        x_axis: Vector3<f64>,
+        y_axis: Vector3<f64>,
+        radius: f64,
+        start_angle: f64,
+        sweep_angle: f64,
+    },
+}
+
 struct PreparedStroke {
     body: usize,
     source: HlrSource,
@@ -946,6 +967,8 @@ struct PreparedStroke {
     own_faces: Vec<FaceId>,
     closed: bool,
     projection: ExactProjection,
+    exact: Option<ExactParam>,
+    view: HlrView,
 }
 
 impl PreparedStroke {
@@ -955,6 +978,33 @@ impl PreparedStroke {
 
     fn at(&self, s: f64) -> (Point3<f64>, [f64; 2]) {
         let total = self.total();
+        if let Some(exact) = self.exact
+            && total > 0.0
+        {
+            let q = (s / total).clamp(0.0, 1.0);
+            let world = match exact {
+                ExactParam::Line { start, end, .. } => start + (end - start) * q,
+                ExactParam::Circle {
+                    center,
+                    x_axis,
+                    y_axis,
+                    radius,
+                    start_angle,
+                    sweep_angle,
+                    ..
+                } => {
+                    let theta = start_angle + sweep_angle * q;
+                    let (sin, cos) = (
+                        ocad_math::deterministic::sin(theta),
+                        ocad_math::deterministic::cos(theta),
+                    );
+                    center + (x_axis * cos + y_axis * sin) * radius
+                }
+            };
+            if let Some(screen) = self.view.project(world) {
+                return (world, screen);
+            }
+        }
         if total <= 0.0 || self.points.is_empty() {
             let p = self.points.first().copied().unwrap_or_else(Point3::origin);
             return (p, self.screen.first().copied().unwrap_or([0.0, 0.0]));
@@ -976,6 +1026,47 @@ impl PreparedStroke {
         let a = self.screen[k];
         let b = self.screen[k + 1];
         (p, [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f])
+    }
+
+    fn exact_point_deriv(&self, s: f64) -> Option<([f64; 2], [f64; 2])> {
+        if !self.view.is_parallel() {
+            return None;
+        }
+        let exact = self.exact?;
+        let total = self.total();
+        if total <= 0.0 {
+            return None;
+        }
+        let q = (s / total).clamp(0.0, 1.0);
+        match exact {
+            ExactParam::Line { start, end, .. } => {
+                let delta = end - start;
+                let world = start + delta * q;
+                let screen = self.view.project(world)?;
+                let tangent = self.view.project_vector(delta / total);
+                Some((screen, tangent))
+            }
+            ExactParam::Circle {
+                center,
+                x_axis,
+                y_axis,
+                radius,
+                start_angle,
+                sweep_angle,
+                ..
+            } => {
+                let theta = start_angle + sweep_angle * q;
+                let (sin, cos) = (
+                    ocad_math::deterministic::sin(theta),
+                    ocad_math::deterministic::cos(theta),
+                );
+                let world = center + (x_axis * cos + y_axis * sin) * radius;
+                let screen = self.view.project(world)?;
+                let d_theta = sweep_angle / total;
+                let tangent_world = (-x_axis * sin + y_axis * cos) * (radius * d_theta);
+                Some((screen, self.view.project_vector(tangent_world)))
+            }
+        }
     }
 }
 
@@ -1014,6 +1105,15 @@ fn prepare_stroke(
     if total <= params.tolerances.linear {
         return None;
     }
+    let projection = project_exact(stroke.exact.as_ref(), view, params);
+    let exact = build_exact_param(
+        stroke.exact.as_ref(),
+        &points,
+        view,
+        params,
+        &mut cum,
+        &mut total,
+    );
     Some(PreparedStroke {
         body: stroke.body,
         source: stroke.source,
@@ -1023,8 +1123,145 @@ fn prepare_stroke(
         cum,
         own_faces,
         closed: stroke.closed,
-        projection: project_exact(stroke.exact.as_ref(), view, params),
+        projection,
+        exact,
+        view: *view,
     })
+}
+
+fn build_exact_param(
+    exact: Option<&HlrExactCurve>,
+    points: &[Point3<f64>],
+    view: &HlrView,
+    params: &HlrParams,
+    cum: &mut Vec<f64>,
+    total: &mut f64,
+) -> Option<ExactParam> {
+    if !view.is_parallel() {
+        return None;
+    }
+    match exact {
+        Some(HlrExactCurve::Line { start, end }) => {
+            let start = *start;
+            let end = *end;
+            let delta = end - start;
+            let len2 = delta.norm_squared();
+            if len2 <= params.tolerances.linear * params.tolerances.linear {
+                return None;
+            }
+            let screen_start = view.project(start)?;
+            let screen_end = view.project(end)?;
+            let screen_total =
+                (screen_end[0] - screen_start[0]).hypot(screen_end[1] - screen_start[1]);
+            if screen_total <= params.tolerances.linear {
+                return None;
+            }
+            let mut values = Vec::with_capacity(points.len());
+            let mut previous = f64::NEG_INFINITY;
+            for point in points {
+                let q = ((point - start).dot(&delta) / len2).clamp(0.0, 1.0);
+                if q + 1.0e-9 < previous {
+                    return None;
+                }
+                previous = q;
+                values.push(q * screen_total);
+            }
+            if values
+                .first()
+                .is_none_or(|v| v.abs() > 1.0e-6 * screen_total)
+                || values
+                    .last()
+                    .is_none_or(|v| (v - screen_total).abs() > 1.0e-6 * screen_total)
+            {
+                return None;
+            }
+            *cum = values;
+            *total = screen_total;
+            Some(ExactParam::Line { start, end })
+        }
+        Some(HlrExactCurve::Circle {
+            center,
+            x_axis,
+            y_axis,
+            radius,
+            start_angle,
+            sweep_angle,
+        }) => {
+            let sweep = *sweep_angle;
+            if !radius.is_finite()
+                || *radius <= 0.0
+                || sweep.abs() <= params.tolerances.angular
+                || x_axis.cross(y_axis).norm() <= f64::EPSILON
+            {
+                return None;
+            }
+            let angle_of = |p: Point3<f64>| {
+                let d = p - *center;
+                ocad_math::deterministic::atan2(d.dot(y_axis), d.dot(x_axis))
+            };
+            let taut = std::f64::consts::TAU;
+            let first_angle = angle_of(points[0]);
+            let mut start_delta = (first_angle - *start_angle).rem_euclid(taut);
+            if taut - start_delta < start_delta {
+                start_delta = taut - start_delta;
+            }
+            if start_delta > 1.0e-6 {
+                return None;
+            }
+            let sign = sweep.signum();
+            let arc_total = *radius * sweep.abs();
+            if arc_total <= params.tolerances.linear {
+                return None;
+            }
+            let mut values = Vec::with_capacity(points.len());
+            values.push(0.0);
+            let mut previous_point = points[0];
+            let mut previous_angle = first_angle;
+            let mut accumulated = 0.0;
+            let mut previous_q = 0.0;
+            for point in &points[1..] {
+                let step = (*point - previous_point).norm();
+                if step <= 1.0e-15 {
+                    values.push(previous_q * arc_total);
+                    continue;
+                }
+                let angle = angle_of(*point);
+                let mut delta = angle - previous_angle;
+                if sign > 0.0 {
+                    while delta <= 0.0 {
+                        delta += taut;
+                    }
+                } else {
+                    while delta >= 0.0 {
+                        delta -= taut;
+                    }
+                }
+                accumulated += delta;
+                let q = (accumulated / sweep.abs()).clamp(0.0, 1.0);
+                if q + 1.0e-9 < previous_q {
+                    return None;
+                }
+                previous_q = q;
+                values.push(q * arc_total);
+                previous_point = *point;
+                previous_angle = angle;
+            }
+            if (accumulated - sweep.abs()).abs() > 1.0e-6 * sweep.abs().max(1.0) {
+                return None;
+            }
+            *cum = values;
+            *total = arc_total;
+            Some(ExactParam::Circle {
+                center: *center,
+                x_axis: *x_axis,
+                y_axis: *y_axis,
+                radius: *radius,
+                start_angle: *start_angle,
+                sweep_angle: sweep,
+            })
+        }
+        None => None,
+    }
 }
 
 fn project_exact(
@@ -1116,11 +1353,11 @@ struct Segment {
     index: usize,
     a: [f64; 2],
     b: [f64; 2],
-    len: f64,
 }
 
 fn crossings(
     strokes: &[PreparedStroke],
+    view: &HlrView,
     params: &HlrParams,
     stats: &mut HlrStats,
 ) -> Vec<Vec<f64>> {
@@ -1140,7 +1377,6 @@ fn crossings(
                     index: k,
                     a,
                     b,
-                    len,
                 });
             }
         }
@@ -1198,18 +1434,79 @@ fn crossings(
                 if !fa.is_empty() || !fb.is_empty() {
                     stats.crossings += 1;
                 }
+                if fa.len() == 1 && fb.len() == 1 && view.is_parallel() {
+                    let stroke_a = &strokes[sa.stroke];
+                    let stroke_b = &strokes[sb.stroke];
+                    let range_a = (stroke_a.cum[sa.index], stroke_a.cum[sa.index + 1]);
+                    let range_b = (stroke_b.cum[sb.index], stroke_b.cum[sb.index + 1]);
+                    let ta = range_a.0 + fa[0] * (range_a.1 - range_a.0);
+                    let tb = range_b.0 + fb[0] * (range_b.1 - range_b.0);
+                    if let Some((ta, tb)) = refine_crossing(
+                        strokes, sa.stroke, ta, range_a, sb.stroke, tb, range_b, params,
+                    ) {
+                        cuts[sa.stroke].push(ta);
+                        cuts[sb.stroke].push(tb);
+                        continue;
+                    }
+                }
                 for f in fa {
-                    let s = strokes[sa.stroke].cum[sa.index] + f * sa.len;
+                    let span =
+                        strokes[sa.stroke].cum[sa.index + 1] - strokes[sa.stroke].cum[sa.index];
+                    let s = strokes[sa.stroke].cum[sa.index] + f * span;
                     cuts[sa.stroke].push(s);
                 }
                 for f in fb {
-                    let s = strokes[sb.stroke].cum[sb.index] + f * sb.len;
+                    let span =
+                        strokes[sb.stroke].cum[sb.index + 1] - strokes[sb.stroke].cum[sb.index];
+                    let s = strokes[sb.stroke].cum[sb.index] + f * span;
                     cuts[sb.stroke].push(s);
                 }
             }
         }
     }
     cuts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_crossing(
+    strokes: &[PreparedStroke],
+    stroke_a: usize,
+    mut ta: f64,
+    range_a: (f64, f64),
+    stroke_b: usize,
+    mut tb: f64,
+    range_b: (f64, f64),
+    params: &HlrParams,
+) -> Option<(f64, f64)> {
+    let tolerance = params.tolerances.linear.max(1.0e-12);
+    for _ in 0..10 {
+        let (pa, da) = strokes[stroke_a].exact_point_deriv(ta)?;
+        let (pb, db) = strokes[stroke_b].exact_point_deriv(tb)?;
+        let fx = pa[0] - pb[0];
+        let fy = pa[1] - pb[1];
+        if fx.hypot(fy) <= tolerance {
+            return Some((ta, tb));
+        }
+        let a0 = da[0];
+        let a1 = da[1];
+        let b0 = -db[0];
+        let b1 = -db[1];
+        let det = a0 * b1 - b0 * a1;
+        let scale = a0.abs().max(a1.abs()).max(b0.abs()).max(b1.abs());
+        if scale <= 1.0e-18 || det.abs() <= 1.0e-12 * scale * scale {
+            return None;
+        }
+        let dta = (-fx * b1 + b0 * fy) / det;
+        let dtb = (-a0 * fy + fx * a1) / det;
+        ta += dta;
+        tb += dtb;
+        if !(range_a.0..=range_a.1).contains(&ta) || !(range_b.0..=range_b.1).contains(&tb) {
+            return None;
+        }
+    }
+    let (pa, _) = strokes[stroke_a].exact_point_deriv(ta)?;
+    let (pb, _) = strokes[stroke_b].exact_point_deriv(tb)?;
+    ((pa[0] - pb[0]).hypot(pa[1] - pb[1]) <= tolerance).then_some((ta, tb))
 }
 
 fn intersect_segments(
@@ -1521,7 +1818,7 @@ mod tests {
             .map(|stroke| prepare_stroke(stroke, Vec::new(), &view, &params).unwrap())
             .collect();
         let mut stats = HlrStats::default();
-        let cuts = crossings(&prepared, &params, &mut stats);
+        let cuts = crossings(&prepared, &view, &params, &mut stats);
         for cut_list in &cuts {
             let mut sorted = cut_list.clone();
             sorted.sort_by(f64::total_cmp);
@@ -1714,5 +2011,62 @@ mod tests {
         piece_params.max_pieces = 1;
         let pieces = hidden_lines_scene_with_stats(&placed, &view, &strokes, &piece_params);
         assert!(matches!(pieces, Err(HlrError::Budget("pieces"))));
+    }
+
+    #[test]
+    fn exact_curves_refine_crossings_by_newton() {
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        let params = HlrParams::new(1.0e-4);
+        let tau = std::f64::consts::TAU;
+        let circle_points: Vec<Point3<f64>> = (0..8)
+            .map(|k| {
+                let angle = tau * k as f64 / 8.0;
+                Point3::new(angle.cos(), angle.sin(), 2.0)
+            })
+            .collect();
+        let circle = HlrStroke {
+            body: 0,
+            source: HlrSource::Edge(EdgeId(0)),
+            kind: HlrLineKind::Sharp,
+            points: circle_points,
+            closed: true,
+            exact: Some(HlrExactCurve::Circle {
+                center: Point3::new(0.0, 0.0, 2.0),
+                x_axis: Vector3::x(),
+                y_axis: Vector3::y(),
+                radius: 1.0,
+                start_angle: 0.0,
+                sweep_angle: tau,
+            }),
+        };
+        let line = HlrStroke {
+            body: 0,
+            source: HlrSource::Edge(EdgeId(1)),
+            kind: HlrLineKind::Sharp,
+            points: vec![Point3::new(0.5, -2.0, 2.0), Point3::new(0.5, 2.0, 2.0)],
+            closed: false,
+            exact: Some(HlrExactCurve::Line {
+                start: Point3::new(0.5, -2.0, 2.0),
+                end: Point3::new(0.5, 2.0, 2.0),
+            }),
+        };
+        let strokes = [circle, line];
+        let prepared: Vec<_> = strokes
+            .iter()
+            .map(|stroke| prepare_stroke(stroke, Vec::new(), &view, &params).unwrap())
+            .collect();
+        let mut stats = HlrStats::default();
+        let cuts = crossings(&prepared, &view, &params, &mut stats);
+        let expected_y = 0.75_f64.sqrt();
+        let has_cut = |stroke: usize, x: f64, y: f64| {
+            cuts[stroke].iter().any(|&s| {
+                let (_, screen) = prepared[stroke].at(s);
+                (screen[0] - x).abs() < 1.0e-5 && (screen[1] - y).abs() < 1.0e-5
+            })
+        };
+        assert!(has_cut(0, 0.5, expected_y));
+        assert!(has_cut(0, 0.5, -expected_y));
+        assert!(has_cut(1, 0.5, expected_y));
+        assert!(has_cut(1, 0.5, -expected_y));
     }
 }
