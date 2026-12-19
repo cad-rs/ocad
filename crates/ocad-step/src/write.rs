@@ -1086,7 +1086,7 @@ impl<'a> BodyWriter<'a> {
                     } else {
                         "SURFACE_CURVE"
                     };
-                    self.builder.add(format!(
+                    self.builder.add_dedup(format!(
                         "{keyword}('',#{base_curve},({refs_text}),.PCURVE_S1.)"
                     ))
                 }
@@ -1209,13 +1209,13 @@ impl<'a> BodyWriter<'a> {
                     {
                         Some(pcurve) => {
                             let curve2 = self.write_pcurve_curve(pcurve, &face.surface)?;
-                            let representation = self.builder.add(format!(
+                            let representation = self.builder.add_dedup(format!(
                                 "DEFINITIONAL_REPRESENTATION('',(#{curve2}),#{})",
                                 self.context_2d
                             ));
                             vec![
                                 self.builder
-                                    .add(format!("PCURVE('',#{surface},#{representation})")),
+                                    .add_dedup(format!("PCURVE('',#{surface},#{representation})")),
                             ]
                         }
                         None => Vec::new(),
@@ -1223,7 +1223,7 @@ impl<'a> BodyWriter<'a> {
                     let parent_curve = if pcurve_refs.is_empty() {
                         curve
                     } else {
-                        self.builder.add(format!(
+                        self.builder.add_dedup(format!(
                             "SURFACE_CURVE('',#{curve},({}),.PCURVE_S1.)",
                             refs(&pcurve_refs)
                         ))
@@ -1249,7 +1249,7 @@ impl<'a> BodyWriter<'a> {
                     } else {
                         !edge_same_sense
                     };
-                    let segment = self.builder.add(format!(
+                    let segment = self.builder.add_dedup(format!(
                         "COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,{},#{parent_curve})",
                         logical(segment_sense)
                     ));
@@ -1265,7 +1265,7 @@ impl<'a> BodyWriter<'a> {
                 };
                 boundaries.push(
                     self.builder
-                        .add(format!("{keyword}('',({}),.F.)", refs(&segments))),
+                        .add_dedup(format!("{keyword}('',({}),.F.)", refs(&segments))),
                 );
             }
             if boundaries.is_empty() {
@@ -1275,7 +1275,7 @@ impl<'a> BodyWriter<'a> {
                     return Err(WriteError::Invalid("loose face has no boundary"));
                 }
             } else {
-                let item = self.builder.add(format!(
+                let item = self.builder.add_dedup(format!(
                     "CURVE_BOUNDED_SURFACE('',#{surface},({}),.F.)",
                     refs(&boundaries)
                 ));
@@ -1343,7 +1343,7 @@ impl<'a> BodyWriter<'a> {
         let factor = trimmed_parameter_factor(basis, self.builder.unit_scale);
         let u1 = self.builder.real(range.0 / factor)?;
         let u2 = self.builder.real(range.1 / factor)?;
-        Ok(self.builder.add(format!(
+        Ok(self.builder.add_dedup(format!(
             "TRIMMED_CURVE('',#{base},(PARAMETER_VALUE({u1})),(PARAMETER_VALUE({u2})),.T.,.PARAMETER.)"
         )))
     }
@@ -1355,7 +1355,7 @@ impl<'a> BodyWriter<'a> {
         match face.window {
             Some((u1, u2, v1, v2)) => {
                 let bounds = self.reals(&[u1, u2, v1, v2])?;
-                Ok(self.builder.add(format!(
+                Ok(self.builder.add_dedup(format!(
                     "RECTANGULAR_TRIMMED_SURFACE('',#{basis},{bounds},.T.,.T.)"
                 )))
             }
@@ -1387,13 +1387,13 @@ impl<'a> BodyWriter<'a> {
                         continue;
                     };
                     let curve = self.write_pcurve_curve(pcurve, &face.surface)?;
-                    let representation = self.builder.add(format!(
+                    let representation = self.builder.add_dedup(format!(
                         "DEFINITIONAL_REPRESENTATION('',(#{curve}),#{})",
                         self.context_2d
                     ));
                     let entity = self
                         .builder
-                        .add(format!("PCURVE('',#{surface},#{representation})"));
+                        .add_dedup(format!("PCURVE('',#{surface},#{representation})"));
                     let entry = PcurveEntry {
                         pcurve: entity,
                         surface,
@@ -1519,7 +1519,7 @@ impl<'a> BodyWriter<'a> {
         let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
         let k0 = self.builder.real(lo)?;
         let k1 = self.builder.real(hi)?;
-        Ok(self.builder.add(format!(
+        Ok(self.builder.add_dedup(format!(
             "B_SPLINE_CURVE_WITH_KNOTS('',1,(#{pa},#{pb}),.UNSPECIFIED.,.F.,.F.,(2,2),({k0},{k1}),.UNSPECIFIED.)"
         )))
     }
@@ -1539,11 +1539,13 @@ impl<'a> BodyWriter<'a> {
         let major = self.builder.real(major)?;
         let minor = self.builder.real(minor)?;
         if (rx - ry).abs() <= 1e-12 * rx.abs().max(ry.abs()).max(1.0) {
-            Ok(self.builder.add(format!("CIRCLE('',#{placement},{major})")))
+            Ok(self
+                .builder
+                .add_dedup(format!("CIRCLE('',#{placement},{major})")))
         } else {
             Ok(self
                 .builder
-                .add(format!("ELLIPSE('',#{placement},{major},{minor})")))
+                .add_dedup(format!("ELLIPSE('',#{placement},{major},{minor})")))
         }
     }
 
@@ -1561,12 +1563,12 @@ impl<'a> BodyWriter<'a> {
         let rational = controls.iter().any(|c| c.w != 1.0);
         if rational {
             let weights = self.reals(&controls.iter().map(|c| c.w).collect::<Vec<_>>())?;
-            Ok(self.builder.add(format!(
+            Ok(self.builder.add_dedup(format!(
                 "(BOUNDED_CURVE() B_SPLINE_CURVE({},({controls_text}),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS(({mults_text}),({knots_text}),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({weights})) REPRESENTATION_ITEM(''))",
                 curve.degree()
             )))
         } else {
-            Ok(self.builder.add(format!(
+            Ok(self.builder.add_dedup(format!(
                 "B_SPLINE_CURVE_WITH_KNOTS('',{},({controls_text}),.UNSPECIFIED.,.F.,.F.,({mults_text}),({knots_text}),.UNSPECIFIED.)",
                 curve.degree()
             )))
@@ -1712,7 +1714,9 @@ impl<'a> BodyWriter<'a> {
             Curve3::Line(line) => {
                 let origin = self.builder.point(line.origin())?;
                 let vector = self.builder.vector(line.derivative(), 1.0)?;
-                Ok(self.builder.add(format!("LINE('',#{origin},#{vector})")))
+                Ok(self
+                    .builder
+                    .add_dedup(format!("LINE('',#{origin},#{vector})")))
             }
             Curve3::Circle(circle) => {
                 let placement =
@@ -1721,7 +1725,7 @@ impl<'a> BodyWriter<'a> {
                 let radius = self.builder.length_real(circle.radius())?;
                 Ok(self
                     .builder
-                    .add(format!("CIRCLE('',#{placement},{radius})")))
+                    .add_dedup(format!("CIRCLE('',#{placement},{radius})")))
             }
             Curve3::Ellipse(ellipse) => {
                 let placement =
@@ -1731,7 +1735,7 @@ impl<'a> BodyWriter<'a> {
                 let axis2 = self.builder.length_real(ellipse.minor_radius())?;
                 Ok(self
                     .builder
-                    .add(format!("ELLIPSE('',#{placement},{axis1},{axis2})")))
+                    .add_dedup(format!("ELLIPSE('',#{placement},{axis1},{axis2})")))
             }
             Curve3::Parabola(parabola) => {
                 // The placement origin is the vertex, z the plane normal,
@@ -1793,12 +1797,12 @@ impl<'a> BodyWriter<'a> {
         let rational = controls.iter().any(|c| c.w != 1.0);
         if rational {
             let weights = self.reals(&controls.iter().map(|c| c.w).collect::<Vec<_>>())?;
-            Ok(self.builder.add(format!(
+            Ok(self.builder.add_dedup(format!(
                 "(BOUNDED_CURVE() B_SPLINE_CURVE({},({controls_text}),.UNSPECIFIED.,.F.,.F.) B_SPLINE_CURVE_WITH_KNOTS(({mults_text}),({knots_text}),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({weights})) REPRESENTATION_ITEM(''))",
                 curve.degree()
             )))
         } else {
-            Ok(self.builder.add(format!(
+            Ok(self.builder.add_dedup(format!(
                 "B_SPLINE_CURVE_WITH_KNOTS('',{},({controls_text}),.UNSPECIFIED.,.F.,.F.,({mults_text}),({knots_text}),.UNSPECIFIED.)",
                 curve.degree()
             )))
@@ -1914,13 +1918,13 @@ impl<'a> BodyWriter<'a> {
                 })
                 .collect::<Result<Vec<_>, WriteError>>()?
                 .join(",");
-            Ok(self.builder.add(format!(
+            Ok(self.builder.add_dedup(format!(
                 "(BOUNDED_SURFACE() B_SPLINE_SURFACE({},{},({rows_text}),.UNSPECIFIED.,.F.,.F.,.F.) B_SPLINE_SURFACE_WITH_KNOTS(({u_mults_text}),({v_mults_text}),({u_knots_text}),({v_knots_text}),.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(({weights})) REPRESENTATION_ITEM('') SURFACE())",
                 surface.degree_u(),
                 surface.degree_v()
             )))
         } else {
-            Ok(self.builder.add(format!(
+            Ok(self.builder.add_dedup(format!(
                 "B_SPLINE_SURFACE_WITH_KNOTS('',{},{},({rows_text}),.UNSPECIFIED.,.F.,.F.,.F.,({u_mults_text}),({v_mults_text}),({u_knots_text}),({v_knots_text}),.UNSPECIFIED.)",
                 surface.degree_u(),
                 surface.degree_v()
@@ -3223,6 +3227,137 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let bodies = read_bodies(&text);
         assert_eq!(bodies.len(), 1);
         assert_eq!(sorted_points(&bodies[0]), sorted_points(&body));
+    }
+
+    /// Geometry rows are shared across parts: two identical bodies write
+    /// one set of geometry entities and keep their own topology records.
+    #[test]
+    fn duplicate_geometry_is_shared_across_parts() {
+        let a = cylinder_solid(2.0, 5.0).unwrap();
+        let b = cylinder_solid(2.0, 5.0).unwrap();
+        let single = write_step(&[&a], &StepWriteOptions::default()).unwrap();
+        let double = write_parts(
+            &[StepPart::from(&a), StepPart::from(&b)],
+            &StepWriteOptions::default(),
+        )
+        .unwrap();
+        for keyword in [
+            "LINE('',#",
+            "CIRCLE('',#",
+            "PLANE('',#",
+            "CYLINDRICAL_SURFACE('',#",
+            "AXIS2_PLACEMENT_3D(",
+            "CARTESIAN_POINT(",
+            "DIRECTION('',",
+        ] {
+            assert_eq!(
+                double.matches(keyword).count(),
+                single.matches(keyword).count(),
+                "{keyword}"
+            );
+        }
+        let single_vertices = single.matches("VERTEX_POINT(").count();
+        assert!(single_vertices > 0);
+        assert_eq!(double.matches("VERTEX_POINT(").count(), 2 * single_vertices);
+        assert_eq!(double.matches("MANIFOLD_SOLID_BREP(").count(), 2);
+        let bodies = read_bodies(&double);
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(sorted_points(&bodies[0]), sorted_points(&bodies[1]));
+    }
+
+    /// Pure-geometry writers reuse an existing row for an identical carrier,
+    /// including lines, conics, B-splines and parameter-space curves.
+    #[test]
+    fn identical_geometry_carriers_reuse_their_entity() {
+        let mut builder = Builder {
+            unit_scale: 1.0,
+            ..Builder::default()
+        };
+        {
+            let mut writer = BodyWriter::new(&mut builder, 1);
+            let line = Curve3::Line(
+                ocad_geom::Line3::try_new(Point3::origin(), Vector3::new(1.0, 0.0, 0.0)).unwrap(),
+            );
+            assert_eq!(
+                writer.write_curve(&line).unwrap(),
+                writer.write_curve(&line).unwrap()
+            );
+            let circle = Curve3::Circle(
+                ocad_geom::Circle3::try_new(
+                    Point3::origin(),
+                    Vector3::new(1.0, 0.0, 0.0),
+                    Vector3::new(0.0, 1.0, 0.0),
+                    2.0,
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                writer.write_curve(&circle).unwrap(),
+                writer.write_curve(&circle).unwrap()
+            );
+            let spline = ocad_geom::BSplineCurve::try_new(
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![
+                    Vector4::new(0.0, 0.0, 0.0, 1.0),
+                    Vector4::new(1.0, 0.0, 0.0, 1.0),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                writer.write_bspline_curve(&spline).unwrap(),
+                writer.write_bspline_curve(&spline).unwrap()
+            );
+            let surface = ocad_geom::BSplineSurface::try_new(
+                1,
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![
+                    Vector4::new(0.0, 0.0, 0.0, 1.0),
+                    Vector4::new(0.0, 1.0, 0.0, 1.0),
+                    Vector4::new(1.0, 0.0, 0.0, 1.0),
+                    Vector4::new(1.0, 1.0, 0.0, 1.0),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                writer.write_bspline_surface(&surface).unwrap(),
+                writer.write_bspline_surface(&surface).unwrap()
+            );
+            let mut segment = || {
+                writer
+                    .write_linear_segment(Point2::new(0.0, 0.0), Point2::new(1.0, 0.0), (0.0, 1.0))
+                    .unwrap()
+            };
+            assert_eq!(segment(), segment());
+            let mut conic = |rx: f64, ry: f64| {
+                writer
+                    .write_conic2(
+                        Point2::new(1.0, 2.0),
+                        Vector2::new(1.0, 0.0),
+                        Vector2::new(0.0, 1.0),
+                        rx,
+                        ry,
+                    )
+                    .unwrap()
+            };
+            assert_eq!(conic(2.0, 2.0), conic(2.0, 2.0));
+            assert_eq!(conic(2.0, 1.0), conic(2.0, 1.0));
+            let spline2 = ocad_geom::BSplineCurve::try_new(
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![
+                    Vector4::new(0.0, 0.0, 0.0, 1.0),
+                    Vector4::new(1.0, 0.0, 0.0, 1.0),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                writer.write_bspline_curve2(&spline2).unwrap(),
+                writer.write_bspline_curve2(&spline2).unwrap()
+            );
+        }
     }
 
     /// A file written in a non-millimetre linear unit re-reads with the
