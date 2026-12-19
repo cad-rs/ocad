@@ -7160,6 +7160,49 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn offset_surfaces_measure_after_step_round_trip() {
+        let mut body = ocad_build::prim::box_solid([0.0, 0.0, 0.0], 2.0, 3.0, 4.0).unwrap();
+        let mut replaced = false;
+        for index in 0..body.topo().len_faces() {
+            let face = FaceId(index as u32);
+            let geometry = body.face(face).unwrap().clone();
+            if let Surface::Plane(plane) = &geometry.surface
+                && (plane.origin().z - 4.0).abs() < 1e-9
+            {
+                let normal = plane.normal();
+                let base =
+                    Plane::try_new(plane.origin() - normal * 4.0, plane.u_dir(), plane.v_dir())
+                        .unwrap();
+                body.set_face_surface(
+                    face,
+                    Surface::Offset(Box::new(ocad_brep::OffsetSurface {
+                        basis: Surface::Offset(Box::new(ocad_brep::OffsetSurface {
+                            basis: Surface::Plane(base),
+                            distance: 0.5,
+                        })),
+                        distance: 3.5,
+                    })),
+                )
+                .unwrap();
+                replaced = true;
+                break;
+            }
+        }
+        assert!(replaced, "box top face not found");
+        let t = Tolerances::spike();
+        let text = crate::write::write_step(&[&body], &crate::write::StepWriteOptions::default())
+            .expect("write offset box");
+        assert!(text.contains("OFFSET_SURFACE"));
+        let file = parse_text(&text);
+        let bodies = file.instantiated_bodies(&t).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let volume = ocad_topoalgo::solid_volume(&bodies[0], ocad_topo::SolidId(0), &t).unwrap();
+        assert!((volume - 24.0).abs() < 1e-8, "offset box volume {volume}");
+        let area = ocad_topoalgo::solid_area(&bodies[0], ocad_topo::SolidId(0), &t).unwrap();
+        assert!((area - 52.0).abs() < 1e-8, "offset box area {area}");
+    }
+
+    #[test]
     fn natural_bounded_spline_surface_builds_a_face() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=CARTESIAN_POINT('',(0.,0.,0.));\n\

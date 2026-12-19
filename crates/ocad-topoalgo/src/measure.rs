@@ -61,7 +61,9 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
         .topo()
         .face_loops(use_.face)
         .ok_or(MeasureError::Missing)?;
-    if let Some(s) = crate::domain::plane_view(&geometry.surface) {
+    let canonical = crate::domain::canonical_surface(&geometry.surface);
+    let surface = canonical.as_ref().unwrap_or(&geometry.surface);
+    if let Some(s) = crate::domain::plane_view(surface) {
         // p . n_out is constant over a plane: the face integral is
         // (offset of the plane along n_out) times the signed area.
         let n = s.normal();
@@ -74,13 +76,13 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
         }
         return Ok(offset * area / 3.0);
     }
-    if let Surface::Cylinder(cyl) = &geometry.surface {
+    if let Surface::Cylinder(cyl) = surface {
         let (uv_area, vector_area) = cylinder_boundary_integrals(body, use_.face, cyl)?;
         let origin = cyl.origin().coords;
         let r = cyl.radius();
         return Ok((origin.dot(&vector_area) + r * r * uv_area) / 3.0);
     }
-    if let Some(cyl) = match &geometry.surface {
+    if let Some(cyl) = match surface {
         Surface::Extrusion(e) => e.as_cylinder(),
         _ => None,
     } {
@@ -90,7 +92,7 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
         }
         return Ok(cyl.radius() * cyl.radius() * uv_area / 3.0);
     }
-    match &geometry.surface {
+    match surface {
         Surface::Cone(s) => {
             // The lateral frustum wall, apex A, v the axial distance from
             // A: n_out dA = sense * v * k (r(u) - k a) du dv, k =
@@ -786,10 +788,12 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
         .topo()
         .face_loops(use_.face)
         .ok_or(MeasureError::Missing)?;
+    let canonical = crate::domain::canonical_surface(&geometry.surface);
+    let surface = canonical.as_ref().unwrap_or(&geometry.surface);
     if loops.is_empty() {
-        return natural_area(&geometry.surface);
+        return natural_area(surface);
     }
-    if crate::domain::plane_view(&geometry.surface).is_some() {
+    if crate::domain::plane_view(surface).is_some() {
         let mut area = 0.0;
         for loop_index in 0..loops.len() {
             area += signed_uv_area(body, use_.face, loop_index)?;
@@ -800,10 +804,7 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
     // antiderivative over each loop's uv image (the uv-area pre-pass
     // below only serves the analytic scalings, which the swept density
     // walk replaces).
-    if matches!(
-        geometry.surface,
-        Surface::Extrusion(_) | Surface::Revolution(_)
-    ) {
+    if matches!(surface, Surface::Extrusion(_) | Surface::Revolution(_)) {
         let mut total = 0.0;
         for loop_index in 0..loops.len() {
             total += crate::domain::swept_loop_density_integral(body, use_.face, loop_index)
@@ -811,21 +812,21 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
         }
         return Ok(total.abs());
     }
-    if let Surface::Sphere(s) = &geometry.surface {
+    if let Surface::Sphere(s) = surface {
         return sphere_face_area(body, use_.face, s);
     }
-    if let Surface::Cylinder(s) = &geometry.surface {
+    if let Surface::Cylinder(s) = surface {
         let (uv_area, _) = cylinder_boundary_integrals(body, use_.face, s)?;
         return Ok(s.radius() * uv_area.abs());
     }
-    if let Surface::Spline(s) = &geometry.surface {
+    if let Surface::Spline(s) = surface {
         return spline_face_area(body, use_.face, s);
     }
     let mut uv_area = 0.0;
     for loop_index in 0..loops.len() {
         uv_area += signed_uv_area(body, use_.face, loop_index)?;
     }
-    match &geometry.surface {
+    match surface {
         Surface::Plane(_) => Ok(uv_area.abs()),
         Surface::Cylinder(s) => Ok(s.radius() * uv_area.abs()),
         // The lateral wall's dA = |v| |k| sqrt(1 + k^2) du dv over the
@@ -1799,6 +1800,128 @@ mod tests {
     /// the integrand's radial factor vanishes there; the gauss natural
     /// area must still land on the reference harness's `sprops` mass
     /// 13.8136 (Pappus cross-check: int 2 pi r |T| dv, computed to 1e-4).
+    #[test]
+    fn analytic_offset_surfaces_measure_as_their_bases() {
+        use ocad_brep::OffsetSurface;
+        let wrap = |mut body: Body| -> Body {
+            for index in 0..body.topo().len_faces() {
+                let face = FaceId(index as u32);
+                let surface = body.face(face).unwrap().surface.clone();
+                let wrapped = match surface {
+                    Surface::Plane(plane) => {
+                        let normal = plane.normal();
+                        let base = Plane::try_new(
+                            plane.origin() - normal * 1.5,
+                            plane.u_dir(),
+                            plane.v_dir(),
+                        )
+                        .unwrap();
+                        Surface::Offset(Box::new(OffsetSurface {
+                            basis: Surface::Offset(Box::new(OffsetSurface {
+                                basis: Surface::Plane(base),
+                                distance: 0.5,
+                            })),
+                            distance: 1.0,
+                        }))
+                    }
+                    Surface::Cylinder(cylinder) => {
+                        let base = Cylinder::try_new(
+                            cylinder.origin(),
+                            cylinder.axis(),
+                            cylinder.x_dir(),
+                            cylinder.y_dir(),
+                            cylinder.radius() - 0.25,
+                        )
+                        .unwrap();
+                        Surface::Offset(Box::new(OffsetSurface {
+                            basis: Surface::Cylinder(base),
+                            distance: 0.25,
+                        }))
+                    }
+                    Surface::Sphere(sphere) => {
+                        let base = Sphere::try_new(
+                            sphere.center(),
+                            sphere.x_dir(),
+                            sphere.y_dir(),
+                            sphere.z_dir(),
+                            sphere.radius() - 0.25,
+                        )
+                        .unwrap();
+                        Surface::Offset(Box::new(OffsetSurface {
+                            basis: Surface::Sphere(base),
+                            distance: 0.25,
+                        }))
+                    }
+                    Surface::Torus(torus) => {
+                        let base = ocad_geom::Torus::try_new(
+                            torus.center(),
+                            torus.x_dir(),
+                            torus.y_dir(),
+                            torus.z_dir(),
+                            torus.major_radius(),
+                            torus.minor_radius() - 0.25,
+                        )
+                        .unwrap();
+                        Surface::Offset(Box::new(OffsetSurface {
+                            basis: Surface::Torus(base),
+                            distance: 0.25,
+                        }))
+                    }
+                    Surface::Cone(cone) => {
+                        let distance = 0.5;
+                        let shift = distance / ocad_math::deterministic::sin(cone.semi_angle());
+                        let base = ocad_geom::Cone::try_new(
+                            cone.apex() + cone.axis() * shift,
+                            cone.axis(),
+                            cone.x_dir(),
+                            cone.y_dir(),
+                            cone.semi_angle(),
+                        )
+                        .unwrap();
+                        Surface::Offset(Box::new(OffsetSurface {
+                            basis: Surface::Cone(base),
+                            distance,
+                        }))
+                    }
+                    _ => continue,
+                };
+                body.set_face_surface(face, wrapped).unwrap();
+            }
+            body
+        };
+        let pi = std::f64::consts::PI;
+
+        let cylinder = wrap(ocad_build::prim::cylinder_solid(2.0, 5.0).unwrap());
+        let volume = solid_volume(&cylinder, SolidId(0), &tols()).unwrap();
+        let area = solid_area(&cylinder, SolidId(0), &tols()).unwrap();
+        assert!(
+            (volume - 20.0 * pi).abs() < 1e-9,
+            "cylinder volume {volume}"
+        );
+        assert!((area - 28.0 * pi).abs() < 1e-9, "cylinder area {area}");
+
+        let sphere = wrap(ocad_build::prim::sphere_solid(3.0).unwrap());
+        let volume = solid_volume(&sphere, SolidId(0), &tols()).unwrap();
+        let area = solid_area(&sphere, SolidId(0), &tols()).unwrap();
+        assert!((volume - 36.0 * pi).abs() < 1e-8, "sphere volume {volume}");
+        assert!((area - 36.0 * pi).abs() < 1e-8, "sphere area {area}");
+
+        let torus = wrap(ocad_build::prim::torus_solid(4.0, 1.0).unwrap());
+        let volume = solid_volume(&torus, SolidId(0), &tols()).unwrap();
+        let area = solid_area(&torus, SolidId(0), &tols()).unwrap();
+        let expected_volume = 8.0 * pi * pi;
+        let expected_area = 16.0 * pi * pi;
+        assert!(
+            (volume - expected_volume).abs() < 1e-8,
+            "torus volume {volume}"
+        );
+        assert!((area - expected_area).abs() < 1e-8, "torus area {area}");
+
+        let cone = wrap(ocad_build::prim::cone_solid(2.0, 1.0, 3.0).unwrap());
+        let volume = solid_volume(&cone, SolidId(0), &tols()).unwrap();
+        assert!((volume - 7.0 * pi).abs() < 1e-8, "cone volume {volume}");
+    }
+
     #[test]
     fn revolution_natural_area_matches_the_corpus_anchor() {
         let poles: [[f64; 3]; 6] = [

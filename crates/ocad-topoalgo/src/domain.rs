@@ -44,12 +44,113 @@ pub enum DomainSide {
     OnBoundary,
 }
 
+/// Moves one analytic surface by `distance` along its parametrization
+/// normal: planes shift their origin, cylinders/spheres/tori change their
+/// radius, and cones shift their apex along the axis by `d / sin(semi)`.
+/// Returns `None` for non-analytic bases or when an offset radius collapses.
+fn offset_analytic(surface: &Surface, distance: f64) -> Option<Surface> {
+    use std::f64::consts::PI;
+    if !distance.is_finite() {
+        return None;
+    }
+    match surface {
+        Surface::Plane(plane) => {
+            let normal = plane.normal();
+            let origin = plane.origin() + normal * distance;
+            Plane::try_new(origin, plane.u_dir(), plane.v_dir())
+                .ok()
+                .map(Surface::Plane)
+        }
+        Surface::Cylinder(cylinder) => {
+            let radius = cylinder.radius() + distance;
+            if radius <= 1.0e-12 {
+                return None;
+            }
+            ocad_geom::Cylinder::try_new(
+                cylinder.origin(),
+                cylinder.axis(),
+                cylinder.x_dir(),
+                cylinder.y_dir(),
+                radius,
+            )
+            .ok()
+            .map(Surface::Cylinder)
+        }
+        Surface::Sphere(sphere) => {
+            let radius = sphere.radius() + distance;
+            if radius <= 1.0e-12 {
+                return None;
+            }
+            ocad_geom::Sphere::try_new(
+                sphere.center(),
+                sphere.x_dir(),
+                sphere.y_dir(),
+                sphere.z_dir(),
+                radius,
+            )
+            .ok()
+            .map(Surface::Sphere)
+        }
+        Surface::Torus(torus) => {
+            let minor = torus.minor_radius() + distance;
+            if minor <= 1.0e-12 {
+                return None;
+            }
+            ocad_geom::Torus::try_new(
+                torus.center(),
+                torus.x_dir(),
+                torus.y_dir(),
+                torus.z_dir(),
+                torus.major_radius(),
+                minor,
+            )
+            .ok()
+            .map(Surface::Torus)
+        }
+        Surface::Cone(cone) => {
+            let semi = cone.semi_angle();
+            let sine = ocad_math::deterministic::sin(semi);
+            if semi.abs() >= PI / 2.0 - 1e-9 || sine.abs() <= 1e-12 {
+                return None;
+            }
+            let apex = cone.apex() - cone.axis() * (distance / sine);
+            ocad_geom::Cone::try_new(apex, cone.axis(), cone.x_dir(), cone.y_dir(), semi)
+                .ok()
+                .map(Surface::Cone)
+        }
+        _ => None,
+    }
+}
+
+/// Reduces one `OFFSET_SURFACE` over analytic or reducible bases to the
+/// equivalent analytic carrier; the offset keeps the basis parameters.
+pub(crate) fn canonical_offset(surface: &Surface) -> Option<Surface> {
+    let Surface::Offset(offset) = surface else {
+        return None;
+    };
+    let base = match &offset.basis {
+        Surface::Offset(_) => canonical_offset(&offset.basis)?,
+        Surface::Plane(_)
+        | Surface::Cylinder(_)
+        | Surface::Sphere(_)
+        | Surface::Torus(_)
+        | Surface::Cone(_) => offset.basis.clone(),
+        Surface::Spline(_) | Surface::Extrusion(_) => canonical_surface(&offset.basis)?,
+        _ => return None,
+    };
+    offset_analytic(&base, offset.distance)
+}
+
 /// The plane of an analytic plane or affine planar spline patch.
 pub(crate) fn plane_view(surface: &Surface) -> Option<Plane> {
     match surface {
         Surface::Plane(plane) => Some(plane.clone()),
         Surface::Spline(spline) => spline.planar_view(),
         Surface::Extrusion(extrusion) => extrusion.as_plane(),
+        Surface::Offset(_) => canonical_offset(surface).and_then(|canonical| match canonical {
+            Surface::Plane(plane) => Some(plane),
+            _ => None,
+        }),
         _ => None,
     }
 }
@@ -71,6 +172,7 @@ pub(crate) fn canonical_surface(surface: &Surface) -> Option<Surface> {
         Surface::Extrusion(s) => plane_view(surface)
             .map(Surface::Plane)
             .or_else(|| s.as_cylinder().map(Surface::Cylinder)),
+        Surface::Offset(_) => canonical_offset(surface),
         _ => None,
     }
 }
@@ -229,6 +331,10 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
             let v = (p - b).dot(&s.dir);
             Ok((u, v))
         }
+        Surface::Offset(_) => {
+            let canonical = canonical_offset(surface).ok_or(DomainError::Unsupported)?;
+            surface_to_uv(&canonical, p)
+        }
         Surface::Revolution(s) => {
             // The meridian foot: the basis point carrying the point's
             // (ring radius, axial height) pair; then u from the rotation
@@ -355,7 +461,6 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
             }
             Ok((u, v))
         }
-        _ => Err(DomainError::Unsupported),
     }
 }
 
@@ -432,7 +537,10 @@ pub fn uv_to_surface_point(surface: &Surface, u: f64, v: f64) -> Result<Point3<f
         Surface::Extrusion(s) => s.point(u, v).map_err(|_| DomainError::Missing),
         Surface::Revolution(s) => s.point(u, v).map_err(|_| DomainError::Missing),
         Surface::Spline(s) => s.point(u, v).map_err(|_| DomainError::Missing),
-        _ => Err(DomainError::Unsupported),
+        Surface::Offset(_) => {
+            let canonical = canonical_offset(surface).ok_or(DomainError::Unsupported)?;
+            uv_to_surface_point(&canonical, u, v)
+        }
     }
 }
 
@@ -2083,8 +2191,10 @@ pub fn loop_uv_signed_area(
         .get(loop_index)
         .map(|l| l.uses.as_slice())
         .ok_or(DomainError::Missing)?;
+    let canonical = canonical_surface(&geometry.surface);
+    let surface = canonical.as_ref().unwrap_or(&geometry.surface);
     // Plane branch: plain wrapped coordinates are exact (orthonormal uv).
-    if let Some(plane) = plane_view(&geometry.surface) {
+    if let Some(plane) = plane_view(surface) {
         let mut twice_area = 0.0;
         for use_ in uses {
             let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
@@ -2106,8 +2216,8 @@ pub fn loop_uv_signed_area(
                 edge_geometry.range,
                 use_.sense.is_forward(),
             )?;
-            let (u0, v0) = surface_to_uv(&geometry.surface, p0)?;
-            let (u1, v1) = surface_to_uv(&geometry.surface, p1)?;
+            let (u0, v0) = surface_to_uv(surface, p0)?;
+            let (u1, v1) = surface_to_uv(surface, p1)?;
             twice_area += u0 * v1 - u1 * v0;
             let delta = if use_.sense.is_forward() {
                 edge_geometry.range.1 - edge_geometry.range.0
@@ -2125,7 +2235,7 @@ pub fn loop_uv_signed_area(
     // Cone-of-revolution walls run the same walk (latitude arcs advance u
     // by their winding span, rulings hold u, the uv window stays the exact
     // rectangle the measurement calibers integrate over).
-    let axis = match &geometry.surface {
+    let axis = match surface {
         Surface::Cylinder(s) => s.axis(),
         Surface::Cone(s) => s.axis(),
         _ => return Err(DomainError::Unsupported),
@@ -2148,8 +2258,8 @@ pub fn loop_uv_signed_area(
             edge_geometry.range,
             use_.sense.is_forward(),
         )?;
-        let (raw0, v0) = surface_to_uv(&geometry.surface, p0)?;
-        let (_, v1) = surface_to_uv(&geometry.surface, p1)?;
+        let (raw0, v0) = surface_to_uv(surface, p0)?;
+        let (_, v1) = surface_to_uv(surface, p1)?;
         let (u0, u1) = match (&edge_geometry.curve, cursor) {
             (Curve3::Circle(_), _) => {
                 // u advance comes from the parameter span, signed by the
@@ -2217,7 +2327,9 @@ pub(crate) fn loop_uv_signed_area_sampled(
         .get(loop_index)
         .map(|l| l.uses.as_slice())
         .ok_or(DomainError::Missing)?;
-    let (u_period, v_period) = match &geometry.surface {
+    let canonical = canonical_surface(&geometry.surface);
+    let surface = canonical.as_ref().unwrap_or(&geometry.surface);
+    let (u_period, v_period) = match surface {
         Surface::Plane(_) => (None, None),
         Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) => {
             (Some(std::f64::consts::TAU), None)
@@ -2258,7 +2370,7 @@ pub(crate) fn loop_uv_signed_area_sampled(
                 .curve
                 .point(t)
                 .map_err(|_| DomainError::Missing)?;
-            let (raw_u, raw_v) = surface_to_uv(&geometry.surface, p)?;
+            let (raw_u, raw_v) = surface_to_uv(surface, p)?;
             let (u, v) = match previous {
                 Some((pu, pv)) => (unwrap(raw_u, pu, u_period), unwrap(raw_v, pv, v_period)),
                 None => (raw_u, raw_v),
