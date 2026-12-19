@@ -21,7 +21,8 @@ pub mod projection;
 pub mod shrink;
 
 pub use classify::{
-    ClassifyError, PointClass, RayFaceHit, RayFaceHits, classify_point, ray_face_hits,
+    ClassifyError, PointClass, RayFaceHit, RayFaceHits, SplineRayGrid, classify_point,
+    ray_face_hits, ray_face_hits_prepared,
 };
 pub use domain::{
     DomainError, DomainSide, SweptFaceDomain, angle_in_range, count_ray_crossing, edge_uv_distance,

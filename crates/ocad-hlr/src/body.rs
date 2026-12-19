@@ -200,15 +200,13 @@ fn build_strokes(
             .iter()
             .map(|p| placement.apply_point(*p))
             .collect();
-        if curve.closed
-            && curve_lies_on_face_edges(
-                body,
-                curve.face,
-                &points,
-                &strokes,
-                params.tolerance.max(params.tolerances.linear),
-            )
-        {
+        if curve_lies_on_face_edges(
+            body,
+            curve.face,
+            &points,
+            &strokes,
+            params.tolerance.max(params.tolerances.linear),
+        ) {
             continue;
         }
         let exact = exact_silhouette_curve(
@@ -257,7 +255,24 @@ fn curve_lies_on_face_edges(
             }
         }
     }
-    let mut covered = vec![false; points.len()];
+    // Check along each segment as well as at its vertices: a silhouette
+    // whose two endpoints sit on cap circles must not be mistaken for a
+    // curve running on the face boundary.
+    let mut probes: Vec<Point3<f64>> = Vec::with_capacity(points.len() * 5);
+    if points.len() == 1 {
+        probes.push(points[0]);
+    } else {
+        for pair in points.windows(2) {
+            for k in 0..4 {
+                let f = k as f64 / 4.0;
+                probes.push(pair[0] + (pair[1] - pair[0]) * f);
+            }
+        }
+        if let Some(&last) = points.last() {
+            probes.push(last);
+        }
+    }
+    let mut covered = vec![false; probes.len()];
     for stroke in strokes {
         let HlrSource::Edge(edge) = stroke.source else {
             continue;
@@ -266,7 +281,7 @@ fn curve_lies_on_face_edges(
             continue;
         }
         for pair in stroke.points.windows(2) {
-            for (index, point) in points.iter().enumerate() {
+            for (index, point) in probes.iter().enumerate() {
                 if !covered[index] && point_segment_distance(*point, pair[0], pair[1]) <= tolerance
                 {
                     covered[index] = true;
@@ -1498,6 +1513,43 @@ mod tests {
             outlines
                 .iter()
                 .any(|c| c.visibility == HlrVisibility::Visible)
+        );
+    }
+
+    #[test]
+    fn oblique_torus_contour_is_visible() {
+        let body = prim::torus_solid(30.0, 10.0).unwrap();
+        let view = HlrView::parallel(
+            nalgebra::Vector3::new(-1.0, 1.0, -1.0),
+            nalgebra::Vector3::new(-1.0, 1.0, 2.0),
+        )
+        .unwrap();
+        let curves = hlr_lines(&body, &view, &HlrParams::new(0.01), &CancelToken::new()).unwrap();
+        let outlines: Vec<_> = curves
+            .iter()
+            .filter(|curve| curve.kind == HlrLineKind::Outline)
+            .collect();
+        assert!(!outlines.is_empty(), "oblique torus contour missing");
+        assert!(
+            outlines
+                .iter()
+                .all(|curve| curve.visibility == HlrVisibility::Visible),
+            "oblique torus contour self-occludes: {outlines:?}"
+        );
+        let visible: f64 = curves
+            .iter()
+            .filter(|curve| curve.visibility == HlrVisibility::Visible)
+            .map(|curve| {
+                curve
+                    .screen
+                    .windows(2)
+                    .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                    .sum::<f64>()
+            })
+            .sum();
+        assert!(
+            (visible - 302.685).abs() < 1.0,
+            "torus contour length {visible}"
         );
     }
 

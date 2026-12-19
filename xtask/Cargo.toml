@@ -25,4 +25,5 @@ ocad-topo = { path = "../crates/ocad-topo" }
 ocad-topoalgo = { path = "../crates/ocad-topoalgo" }
 ocad-tess = { path = "../crates/ocad-tess" }
 ocad-hlr = { path = "../crates/ocad-hlr" }
+ocad-modeling = { path = "../crates/ocad-modeling" }
 ocad-healing = { path = "../crates/ocad-healing" }

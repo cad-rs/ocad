@@ -119,19 +119,30 @@ pub fn ray_face_hits(
     direction: Vector3<f64>,
     t: &Tolerances,
 ) -> Result<RayFaceHits, ClassifyError> {
-    let geometry = body.face(face).map_err(|_| ClassifyError::Missing)?;
-    let swept = match &geometry.surface {
-        ocad_brep::Surface::Extrusion(_)
-            if crate::domain::plane_view(&geometry.surface).is_none() =>
-        {
-            Some(SweptFaceDomain::new(body, face).map_err(domain_map)?)
+    ray_face_hits_prepared(body, face, origin, direction, t, None, None)
+}
+
+/// [`ray_face_hits`] with caller-cached swept-face domain and spline seed
+/// grid tables. A `None` table is built on demand for the face when its
+/// carrier needs one.
+pub fn ray_face_hits_prepared(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    origin: Point3<f64>,
+    direction: Vector3<f64>,
+    t: &Tolerances,
+    swept: Option<&SweptFaceDomain>,
+    spline_grid: Option<&SplineRayGrid>,
+) -> Result<RayFaceHits, ClassifyError> {
+    let owned;
+    let swept = match swept {
+        Some(domain) => Some(domain),
+        None => {
+            owned = SweptFaceDomain::prepare_for_face(body, face).map_err(domain_map)?;
+            owned.as_ref()
         }
-        ocad_brep::Surface::Revolution(_) => {
-            Some(SweptFaceDomain::new(body, face).map_err(domain_map)?)
-        }
-        _ => None,
     };
-    ray_face_hits_with_swept(body, face, origin, direction, t, swept.as_ref())
+    ray_face_hits_with_swept(body, face, origin, direction, t, swept, spline_grid)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -181,6 +192,7 @@ fn ray_face_hits_with_swept(
     direction: Vector3<f64>,
     t: &Tolerances,
     swept: Option<&SweptFaceDomain>,
+    spline_grid: Option<&SplineRayGrid>,
 ) -> Result<RayFaceHits, ClassifyError> {
     let geometry = body.face(face).map_err(|_| ClassifyError::Missing)?;
     let mut out = RayFaceHits::default();
@@ -338,12 +350,30 @@ fn ray_face_hits_with_swept(
             }
         }
         ocad_brep::Surface::Spline(spline) => {
-            let Some(hits) = bilinear_ray_hits(spline, origin, direction, t) else {
-                return Err(ClassifyError::Unsupported);
-            };
-            let Ok(hits) = hits else {
-                out.grazing = true;
-                return Ok(out);
+            let hits = match bilinear_ray_hits(spline, origin, direction, t) {
+                Some(Ok(hits)) => hits,
+                Some(Err(())) => {
+                    out.grazing = true;
+                    return Ok(out);
+                }
+                None => {
+                    let built;
+                    let grid = match spline_grid {
+                        Some(grid) => grid,
+                        None => {
+                            built = SplineRayGrid::new(spline);
+                            match &built {
+                                Some(grid) => grid,
+                                None => return Err(ClassifyError::Unsupported),
+                            }
+                        }
+                    };
+                    let (hits, grazing) = spline_ray_hits(spline, grid, origin, direction, t);
+                    if grazing {
+                        out.grazing = true;
+                    }
+                    hits
+                }
             };
             for (u, v) in hits {
                 let Ok(q) = spline.point(u, v) else {
@@ -419,7 +449,7 @@ fn ray_face_crossings(
     t: &Tolerances,
     swept: Option<&SweptFaceDomain>,
 ) -> Result<Result<usize, ()>, ClassifyError> {
-    let result = ray_face_hits_with_swept(body, face, origin, direction, t, swept)?;
+    let result = ray_face_hits_with_swept(body, face, origin, direction, t, swept, None)?;
     if result.grazing {
         return Ok(Err(()));
     }
@@ -432,6 +462,244 @@ fn ray_face_crossings(
         }
     }
     Ok(Ok(count))
+}
+
+/// A reusable sample grid over a spline surface's parameter domain for ray
+/// intersection seeding. Built once per face and passed to
+/// [`ray_face_hits_prepared`].
+#[derive(Debug, Clone)]
+pub struct SplineRayGrid {
+    u_range: (f64, f64),
+    v_range: (f64, f64),
+    g: usize,
+    points: Vec<Point3<f64>>,
+    lo: Point3<f64>,
+    hi: Point3<f64>,
+}
+
+impl SplineRayGrid {
+    /// Samples the spline surface on a deterministic grid over its full
+    /// domain; returns `None` if the surface cannot be evaluated.
+    pub fn new(spline: &ocad_geom::BSplineSurface) -> Option<Self> {
+        let ((u0, u1), (v0, v1)) = spline.domain();
+        if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite())
+            || u1 <= u0
+            || v1 <= v0
+        {
+            return None;
+        }
+        let g = (4 * spline.n_u().max(spline.n_v())).clamp(16, 64);
+        let mut points = Vec::with_capacity((g + 1) * (g + 1));
+        let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for i in 0..=g {
+            let u = u0 + (u1 - u0) * i as f64 / g as f64;
+            for j in 0..=g {
+                let v = v0 + (v1 - v0) * j as f64 / g as f64;
+                let p = spline.point(u, v).ok()?;
+                if !p.coords.iter().all(|x| x.is_finite()) {
+                    return None;
+                }
+                lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+                hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+                points.push(p);
+            }
+        }
+        Some(Self {
+            u_range: (u0, u1),
+            v_range: (v0, v1),
+            g,
+            points,
+            lo,
+            hi,
+        })
+    }
+
+    fn uv(&self, i: usize, j: usize) -> (f64, f64) {
+        let u = self.u_range.0 + (self.u_range.1 - self.u_range.0) * i as f64 / self.g as f64;
+        let v = self.v_range.0 + (self.v_range.1 - self.v_range.0) * j as f64 / self.g as f64;
+        (u, v)
+    }
+}
+
+fn line_meets_box(
+    origin: Point3<f64>,
+    direction: Vector3<f64>,
+    lo: Point3<f64>,
+    hi: Point3<f64>,
+    tol: f64,
+) -> bool {
+    let mut tmin = f64::NEG_INFINITY;
+    let mut tmax = f64::INFINITY;
+    for axis in 0..3 {
+        let o = origin[axis];
+        let d = direction[axis];
+        let a = lo[axis] - tol;
+        let b = hi[axis] + tol;
+        if d.abs() <= 1.0e-15 {
+            if o < a || o > b {
+                return false;
+            }
+        } else {
+            let t1 = (a - o) / d;
+            let t2 = (b - o) / d;
+            let (lo_t, hi_t) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+            tmin = tmin.max(lo_t);
+            tmax = tmax.min(hi_t);
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    tmax >= -tol
+}
+
+/// Ray intersections with a general spline surface, seeded from a grid of
+/// surface points and refined by Newton on the two coordinates perpendicular
+/// to the ray. Returns the carrier `(u, v)` pairs and whether any near-tangent
+/// contact was detected.
+fn spline_ray_hits(
+    spline: &ocad_geom::BSplineSurface,
+    grid: &SplineRayGrid,
+    origin: Point3<f64>,
+    direction: Vector3<f64>,
+    t: &Tolerances,
+) -> (Vec<(f64, f64)>, bool) {
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    if !line_meets_box(origin, direction, grid.lo, grid.hi, t.linear + 1.0e-7) {
+        return (out, false);
+    }
+    let g = grid.g;
+    let ep = perpendicular_unit(direction);
+    let eq = direction.cross(&ep);
+    let q2 = |p: Point3<f64>| {
+        let w = p - origin;
+        [w.dot(&ep), w.dot(&eq)]
+    };
+    let shadow: Vec<[f64; 2]> = grid.points.iter().map(|p| q2(*p)).collect();
+    let size_hint = (grid.hi - grid.lo).norm().max(1.0);
+    let tol_res = (1.0e-7 * size_hint).max(t.linear);
+    let mut grazing = false;
+    let ((u0, u1), (v0, v1)) = (grid.u_range, grid.v_range);
+    let clamp = |uv: (f64, f64)| -> (f64, f64) { (uv.0.clamp(u0, u1), uv.1.clamp(v0, v1)) };
+    let eval = |uv: (f64, f64)| -> Option<(Point3<f64>, Vector3<f64>, Vector3<f64>)> {
+        let p = spline.point(uv.0, uv.1).ok()?;
+        let su = spline.u_derivative(uv.0, uv.1).ok()?;
+        let sv = spline.v_derivative(uv.0, uv.1).ok()?;
+        if !p.coords.iter().all(|x| x.is_finite())
+            || !su.iter().all(|x| x.is_finite())
+            || !sv.iter().all(|x| x.is_finite())
+        {
+            return None;
+        }
+        Some((p, su, sv))
+    };
+    for i in 0..g {
+        for j in 0..g {
+            let corners = [
+                i * (g + 1) + j,
+                (i + 1) * (g + 1) + j,
+                (i + 1) * (g + 1) + j + 1,
+                i * (g + 1) + j + 1,
+            ];
+            let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            for &k in &corners {
+                for a in 0..2 {
+                    lo[a] = lo[a].min(shadow[k][a]);
+                    hi[a] = hi[a].max(shadow[k][a]);
+                }
+            }
+            let cell = ((hi[0] - lo[0]).max(hi[1] - lo[1])).max(tol_res);
+            let pad = 0.25 * cell + tol_res;
+            if lo[0] - pad > 0.0 || hi[0] + pad < 0.0 || lo[1] - pad > 0.0 || hi[1] + pad < 0.0 {
+                continue;
+            }
+            let (a, b) = (grid.uv(i, j), grid.uv(i + 1, j + 1));
+            let mut uv = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+            let mut converged = false;
+            let mut last_res = f64::INFINITY;
+            for _ in 0..16 {
+                let Some((p, su, sv)) = eval(uv) else {
+                    break;
+                };
+                let f = q2(p);
+                let res = f[0].hypot(f[1]);
+                if res <= tol_res {
+                    converged = true;
+                    break;
+                }
+                if res >= last_res * (1.0 - 1.0e-12) && res > last_res {
+                    break;
+                }
+                last_res = res;
+                let j11 = su.dot(&ep);
+                let j12 = sv.dot(&ep);
+                let j21 = su.dot(&eq);
+                let j22 = sv.dot(&eq);
+                let det = j11 * j22 - j12 * j21;
+                if det.abs() <= 1.0e-300 {
+                    break;
+                }
+                let du = (f[0] * j22 - f[1] * j12) / det;
+                let dv = (f[1] * j11 - f[0] * j21) / det;
+                let next = clamp((uv.0 - du, uv.1 - dv));
+                if (next.0 - uv.0).abs() <= 1.0e-14 * (1.0 + uv.0.abs())
+                    && (next.1 - uv.1).abs() <= 1.0e-14 * (1.0 + uv.1.abs())
+                {
+                    uv = next;
+                    if let Some((p, _, _)) = eval(uv) {
+                        let r = q2(p);
+                        converged = r[0].hypot(r[1]) <= tol_res;
+                    }
+                    break;
+                }
+                uv = next;
+            }
+            if !converged {
+                continue;
+            }
+            let slack_u = (b.0 - a.0) * 1.0e-6;
+            let slack_v = (b.1 - a.1) * 1.0e-6;
+            if uv.0 < a.0 - slack_u
+                || uv.0 > b.0 + slack_u
+                || uv.1 < a.1 - slack_v
+                || uv.1 > b.1 + slack_v
+            {
+                continue;
+            }
+            let Some((_p, su, sv)) = eval(uv) else {
+                continue;
+            };
+            let normal = su.cross(&sv);
+            let nlen = normal.norm();
+            if nlen <= 1.0e-15 {
+                continue;
+            }
+            if (normal.dot(&direction).abs() / nlen) <= 1.0e-6 {
+                grazing = true;
+                continue;
+            }
+            if out
+                .iter()
+                .all(|q| (q.0 - uv.0).abs() + (q.1 - uv.1).abs() > 1.0e-6)
+            {
+                out.push(uv);
+            }
+        }
+    }
+    (out, grazing)
+}
+
+fn perpendicular_unit(v: Vector3<f64>) -> Vector3<f64> {
+    let n = v.norm();
+    let v = if n > 1.0e-15 { v / n } else { Vector3::z() };
+    let axis = if v.x.abs() < 0.9 {
+        Vector3::x()
+    } else {
+        Vector3::y()
+    };
+    let r = v.cross(&axis);
+    r / r.norm().max(1.0e-15)
 }
 
 /// Ray intersections with a non-rational bilinear spline patch: the

@@ -1228,32 +1228,76 @@ pub fn edge_uv_distance(
             };
             Ok(((dang * scale.max(t.linear)).powi(2) + dv * dv).sqrt())
         }
-        // The swept faces (and any later kind): the metric-honest generic
-        // arm — 3D distance from the domain point's world image to the
-        // edge's sampled polyline. Their uv units are neither metric nor
-        // mutually comparable, so a uv-plane distance would be meaningless.
-        (surface, _) if matches!(surface, Surface::Extrusion(_) | Surface::Revolution(_)) => {
+        // Any curve not covered by an analytic arm (a spline rim on a
+        // cylinder or plane, a trimmed/offset boundary): use the
+        // metric-honest 3D distance from the parameter point's world image
+        // to the exact edge curve.
+        (surface, curve) => {
             let world = uv_to_surface_point(surface, u, v)?;
-            const SAMPLES: usize = 32;
-            let mut best = f64::INFINITY;
-            let mut prev: Option<Point3<f64>> = None;
-            for k in 0..=SAMPLES {
-                let tt = range.0 + (range.1 - range.0) * k as f64 / SAMPLES as f64;
-                let Ok(p) = curve.point(tt) else {
-                    continue;
-                };
-                best = best.min((p - world).norm());
-                if let Some(q) = prev {
-                    let ab = p - q;
-                    let s = ((world - q).dot(&ab) / ab.norm_squared().max(1.0e-30)).clamp(0.0, 1.0);
-                    best = best.min((q + ab * s - world).norm());
-                }
-                prev = Some(p);
-            }
-            Ok(best)
+            world_distance_to_curve(curve, range, world)
         }
-        _ => Err(DomainError::Unsupported),
     }
+}
+
+/// Distance from `world` to the exact curve segment over `range`: a coarse
+/// sample bracket followed by Newton on the squared distance.
+fn world_distance_to_curve(
+    curve: &Curve3,
+    range: (f64, f64),
+    world: Point3<f64>,
+) -> Result<f64, DomainError> {
+    let samples = match curve {
+        Curve3::Spline(sp) => (sp.knots().len().saturating_sub(1) * 4).clamp(16, 64),
+        _ => 64,
+    };
+    let mut best_t = range.0;
+    let mut best_d = f64::INFINITY;
+    for k in 0..=samples {
+        let tt = range.0 + (range.1 - range.0) * k as f64 / samples as f64;
+        let Ok(p) = curve.point(tt) else {
+            continue;
+        };
+        let d = (p - world).norm_squared();
+        if d < best_d {
+            best_d = d;
+            best_t = tt;
+        }
+    }
+    if !best_d.is_finite() {
+        return Err(DomainError::Missing);
+    }
+    let (lo, hi) = if range.0 <= range.1 {
+        (range.0, range.1)
+    } else {
+        (range.1, range.0)
+    };
+    let mut t = best_t;
+    for _ in 0..24 {
+        let Ok(p) = curve.point(t) else {
+            break;
+        };
+        let Ok(d1) = curve.derivative(t) else {
+            break;
+        };
+        let Ok(d2) = curve.second_derivative(t) else {
+            break;
+        };
+        let r = p - world;
+        let f = r.dot(&d1);
+        let fpp = d1.norm_squared() + r.dot(&d2);
+        if fpp <= 1.0e-30 {
+            break;
+        }
+        let step = f / fpp;
+        let next = (t - step).clamp(lo, hi);
+        if (next - t).abs() <= 1.0e-14 * (1.0 + t.abs()) {
+            t = next;
+            break;
+        }
+        t = next;
+    }
+    let p = curve.point(t).map_err(|_| DomainError::Missing)?;
+    Ok((p - world).norm())
 }
 
 /// 2D point-segment distance.
@@ -1537,6 +1581,16 @@ impl SweptFaceDomain {
             Surface::Spline(_) => true,
             _ => false,
         }
+    }
+
+    /// Builds the domain tables when this face needs them, or returns
+    /// `None` for analytic faces that keep the direct uv parity path.
+    pub fn prepare_for_face(body: &Body, face: FaceId) -> Result<Option<Self>, DomainError> {
+        let geometry = body.face(face).map_err(|_| DomainError::Missing)?;
+        if !Self::carries(&geometry.surface, body, face) {
+            return Ok(None);
+        }
+        Self::new(body, face).map(Some)
     }
 
     /// Builds the tables for one swept (extrusion / revolution) face, or
@@ -2029,6 +2083,100 @@ impl SweptFaceDomain {
     }
 }
 
+/// Natural parameter periods of a surface along `(u, v)`.
+fn uv_periods(surface: &Surface) -> (Option<f64>, Option<f64>) {
+    let tau = std::f64::consts::TAU;
+    match surface {
+        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) => (Some(tau), None),
+        Surface::Torus(_) => (Some(tau), Some(tau)),
+        Surface::Extrusion(e) => match &e.basis {
+            Curve3::Circle(_) | Curve3::Ellipse(_) => (Some(tau), None),
+            _ => (None, None),
+        },
+        Surface::Revolution(_) => (Some(tau), None),
+        Surface::Spline(s) => (s.u_period(), s.v_period()),
+        _ => (None, None),
+    }
+}
+
+/// Crossings of the +u ray from `(u, v)` against a boundary curve by its
+/// sampled parameter-plane polyline; used for boundary curves without an
+/// analytic arm (splines, trimmed/offset rims).
+fn count_ray_crossing_sampled(
+    surface: &Surface,
+    curve: &Curve3,
+    range: (f64, f64),
+    u: f64,
+    v: f64,
+) -> Result<usize, DomainError> {
+    let samples = match curve {
+        Curve3::Spline(sp) => (sp.knots().len().saturating_sub(1) * 8).clamp(32, 128),
+        _ => 64,
+    };
+    let (period_u, period_v) = uv_periods(surface);
+    let mut chain: Vec<(f64, f64)> = Vec::with_capacity(samples + 1);
+    for k in 0..=samples {
+        let tt = range.0 + (range.1 - range.0) * k as f64 / samples as f64;
+        let Ok(p) = curve.point(tt) else {
+            continue;
+        };
+        let mut uv = surface_to_uv(surface, p)?;
+        if let Some(last) = chain.last() {
+            if let Some(period) = period_u {
+                while uv.0 - last.0 > 0.5 * period {
+                    uv.0 -= period;
+                }
+                while last.0 - uv.0 > 0.5 * period {
+                    uv.0 += period;
+                }
+            }
+            if let Some(period) = period_v {
+                while uv.1 - last.1 > 0.5 * period {
+                    uv.1 -= period;
+                }
+                while last.1 - uv.1 > 0.5 * period {
+                    uv.1 += period;
+                }
+            }
+        }
+        chain.push(uv);
+    }
+    if chain.len() < 2 {
+        return Ok(0);
+    }
+    // Shift the chain by whole periods onto the query's sheet.
+    if let Some(period) = period_u {
+        let nearest = chain
+            .iter()
+            .min_by(|a, b| {
+                let da = (a.0 - u).abs();
+                let db = (b.0 - u).abs();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|p| p.0)
+            .unwrap_or(0.0);
+        let shift = period * ((u - nearest) / period).round();
+        if shift != 0.0 {
+            for p in &mut chain {
+                p.0 += shift;
+            }
+        }
+    }
+    let mut count = 0usize;
+    for pair in chain.windows(2) {
+        let (qu, qv) = pair[0];
+        let (pu, pv) = pair[1];
+        if (qv > v) != (pv > v) {
+            let s = (v - qv) / (pv - qv);
+            let u_hit = qu + s * (pu - qu);
+            if u_hit > u {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
 /// Counts the crossings of the domain ray (horizontal +u on planes,
 /// vertical +v on cylinder walls) with one edge's uv image. All membership
 /// tests run against the piece's own uv endpoints — computed here from the
@@ -2046,6 +2194,9 @@ pub fn count_ray_crossing(
     let surface = planar.as_ref().unwrap_or(surface);
     let straight = canonical_curve(curve);
     let curve = straight.as_ref().unwrap_or(curve);
+    if !matches!(curve, Curve3::Line(_) | Curve3::Circle(_)) {
+        return count_ray_crossing_sampled(surface, curve, range, u, v);
+    }
     // The piece's uv endpoints (for planes these are exact; for cylinder
     // walls the u values are wrapped angles, compared with angle_diff).
     let (a, b) = {

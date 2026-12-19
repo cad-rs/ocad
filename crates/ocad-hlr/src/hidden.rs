@@ -19,8 +19,8 @@ use ocad_brep::Body;
 use ocad_math::{Rigid3, Tolerances};
 use ocad_topo::{EdgeId, FaceId};
 
-use ocad_topoalgo::classify::{ClassifyError, ray_face_hits};
-use ocad_topoalgo::domain::DomainSide;
+use ocad_topoalgo::classify::{ClassifyError, SplineRayGrid, ray_face_hits_prepared};
+use ocad_topoalgo::domain::{DomainSide, SweptFaceDomain};
 
 /// A hidden-line failure.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -520,7 +520,39 @@ pub fn hidden_lines_scene_with_stats(
         validate_placement(&placed.placement, params)?;
     }
     let body_refs: Vec<&Body> = bodies.iter().map(|placed| placed.body).collect();
-    let oracle = ExactOracle { bodies };
+    let spline_grids: Vec<Vec<Option<SplineRayGrid>>> = bodies
+        .iter()
+        .map(|placed| {
+            (0..placed.body.topo().len_faces())
+                .map(|index| {
+                    let face = FaceId(index as u32);
+                    let geometry = placed.body.face(face).ok()?;
+                    match &geometry.surface {
+                        ocad_brep::Surface::Spline(spline) => SplineRayGrid::new(spline),
+                        _ => None,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let swept_domains: Vec<Vec<Option<SweptFaceDomain>>> = bodies
+        .iter()
+        .map(|placed| {
+            (0..placed.body.topo().len_faces())
+                .map(|index| {
+                    let face = FaceId(index as u32);
+                    SweptFaceDomain::prepare_for_face(placed.body, face)
+                        .ok()
+                        .flatten()
+                })
+                .collect()
+        })
+        .collect();
+    let oracle = ExactOracle {
+        bodies,
+        spline_grids,
+        swept_domains,
+    };
     let mut stats = HlrStats::default();
     let curves = hidden_lines_with_oracle(&body_refs, &oracle, view, strokes, params, &mut stats)?;
     Ok((curves, stats))
@@ -587,6 +619,8 @@ pub(crate) fn placement_local_dir(placement: &Rigid3, v: Vector3<f64>) -> Vector
 /// placed scene's trimmed B-rep faces.
 struct ExactOracle<'a, 'b> {
     bodies: &'a [HlrPlacedBody<'b>],
+    spline_grids: Vec<Vec<Option<SplineRayGrid>>>,
+    swept_domains: Vec<Vec<Option<SweptFaceDomain>>>,
 }
 
 impl VisibilityOracle for ExactOracle<'_, '_> {
@@ -594,6 +628,7 @@ impl VisibilityOracle for ExactOracle<'_, '_> {
         &self,
         body: usize,
         own_faces: &[FaceId],
+        kind: HlrLineKind,
         p: Point3<f64>,
         view: &HlrView,
         params: &HlrParams,
@@ -607,7 +642,21 @@ impl VisibilityOracle for ExactOracle<'_, '_> {
             return Ok(HlrVisibility::Uncertain);
         };
         let skin = params.tolerance.max(params.tolerances.linear);
-        let origin = p + direction * skin;
+        let mut origin = p + direction * skin;
+        if kind == HlrLineKind::Outline
+            && let Some(placed) = self.bodies.get(body)
+            && let Some(&face) = own_faces.first()
+            && let Ok(geometry) = placed.body.face(face)
+            && let Ok((u, v)) = ocad_topoalgo::domain::surface_to_uv(&geometry.surface, p)
+            && let Ok((du, dv)) = geometry.surface.derivatives(u, v)
+        {
+            let n = du.cross(&dv);
+            let norm = n.norm();
+            if norm > 1.0e-30 {
+                let outward = placed.body.face_outward_normal(face, n / norm);
+                origin += outward * skin;
+            }
+        }
         let mut uncertain = false;
         for (bi, placed) in self.bodies.iter().enumerate() {
             let local_origin = placement_local_point(&placed.placement, origin);
@@ -615,12 +664,24 @@ impl VisibilityOracle for ExactOracle<'_, '_> {
             for fi in 0..placed.body.topo().len_faces() {
                 let face = FaceId(fi as u32);
                 stats.surface_tests += 1;
-                let hits = match ray_face_hits(
+                let grid = self
+                    .spline_grids
+                    .get(bi)
+                    .and_then(|grids| grids.get(fi))
+                    .and_then(Option::as_ref);
+                let swept = self
+                    .swept_domains
+                    .get(bi)
+                    .and_then(|domains| domains.get(fi))
+                    .and_then(Option::as_ref);
+                let hits = match ray_face_hits_prepared(
                     placed.body,
                     face,
                     local_origin,
                     local_direction,
                     &params.tolerances,
+                    swept,
+                    grid,
                 ) {
                     Ok(hits) => hits,
                     Err(ClassifyError::Unsupported | ClassifyError::Undecidable) => {
@@ -630,8 +691,11 @@ impl VisibilityOracle for ExactOracle<'_, '_> {
                     Err(ClassifyError::Missing) => return Err(HlrError::Missing),
                 };
                 let own = bi == body && own_faces.contains(&face);
+                // Boundary hits count as occluding: a ray grazing a trimmed
+                // face edge lies on the solid boundary (reference hiding
+                // treats ON boundary as hidden in its fallback class).
                 for hit in &hits.hits {
-                    if hit.side != DomainSide::Inside || hit.distance <= 0.0 {
+                    if hit.side == DomainSide::Outside || hit.distance <= 0.0 {
                         continue;
                     }
                     if own && hit.distance <= skin {
@@ -639,7 +703,10 @@ impl VisibilityOracle for ExactOracle<'_, '_> {
                     }
                     return Ok(HlrVisibility::Hidden);
                 }
-                if hits.grazing && !(own && hits.hits.iter().all(|h| h.distance <= skin)) {
+                if hits.grazing
+                    && !hits.hits.is_empty()
+                    && !(own && hits.hits.iter().all(|h| h.distance <= skin))
+                {
                     uncertain = true;
                 }
             }
@@ -654,10 +721,12 @@ impl VisibilityOracle for ExactOracle<'_, '_> {
 
 /// A visibility source shared by the exact and tessellation-based paths.
 pub(crate) trait VisibilityOracle {
+    #[allow(clippy::too_many_arguments)]
     fn visibility(
         &self,
         body: usize,
         own_faces: &[FaceId],
+        kind: HlrLineKind,
         p: Point3<f64>,
         view: &HlrView,
         params: &HlrParams,
@@ -2265,7 +2334,15 @@ fn visibility_at(
     stats: &mut HlrStats,
 ) -> Result<HlrVisibility, HlrError> {
     let (p, _) = stroke.at(s);
-    oracle.visibility(stroke.body, &stroke.own_faces, p, view, params, stats)
+    oracle.visibility(
+        stroke.body,
+        &stroke.own_faces,
+        stroke.kind,
+        p,
+        view,
+        params,
+        stats,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

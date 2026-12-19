@@ -723,6 +723,7 @@ dependencies = [
  "ocad-healing",
  "ocad-hlr",
  "ocad-math",
+ "ocad-modeling",
  "ocad-step",
  "ocad-tess",
  "ocad-topo",

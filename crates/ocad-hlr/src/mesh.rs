@@ -577,6 +577,7 @@ impl VisibilityOracle for MeshOracle {
         &self,
         body: usize,
         own_faces: &[FaceId],
+        _kind: HlrLineKind,
         p: Point3<f64>,
         view: &HlrView,
         params: &HlrParams,
