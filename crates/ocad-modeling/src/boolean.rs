@@ -6388,10 +6388,7 @@ fn wire_walk_dcel(
         if tiny_slice {
             return true;
         }
-        match (
-            piece.curve.point(piece.range.0),
-            piece.curve.point(mid),
-        ) {
+        match (piece.curve.point(piece.range.0), piece.curve.point(mid)) {
             (Ok(a), Ok(b)) => (a - b).norm() <= 1.0e-9,
             _ => false,
         }
