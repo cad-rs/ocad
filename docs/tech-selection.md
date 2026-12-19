@@ -8911,3 +8911,39 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
   半空间布尔与 F2 环形布尔切分、F7 容差缩减后的切分拓扑仍待修复).
 - 十个布尔网格脚本静态命令普查无缺口; 剩余 skipped 均为本地数据集缺失文件
   (boptuc_complex 13 案, bcommon_complex C1/C3, bcut_complex 的参考 error 记录).
+
+## 104. 壳装配按参考 ShellSplitter / BuilderSolid 移植与面环 witness 自适应 (2026-12-19)
+
+### 104.1 参考与落地 (规则 6)
+
+- 壳装配: 以 OCCT `BOPAlgo_ShellSplitter` (MakeConnexityBlocks / MakeShells /
+  SplitBlock / RefineShell) 与 `BOPAlgo_BuilderSolid` (PerformShapesToAvoid /
+  PerformLoops) 为准，并对照 rocct-algo 的 `shell_splitter.rs`、
+  `builder_solid.rs`、`builder.rs` (GetFaceOff / GetEdgeOff /
+  OrientFacesOnShell) 端口，替换原先按边贪心配对再取连通分量的简化实现。
+- SplitBlock: 先迭代剔除含自由边的面，再按面块遍历；候选面取共享边反向且
+  非同一面者，按共享边处两面内法向的最小有向夹角迭代选邻面 (边界面对非边界面
+  唯一候选时直接选定)，壳长成后按分支边 (使用数 >2 或两边同向使用) 用 BFS
+  细分，按边使用奇偶性判定闭合，非闭合子壳回退重试。
+- 面级避免: 按 BuilderSolid::PerformShapesToAvoid 迭代标记含自由边或仅由同一
+  面正反两份共享边的面，避免它们参与壳体生长。
+- 壳定向: 常规面块按边反向约束定向，并修正原先把 occurrence flip 与已含 flip
+  的边方向重复叠加的翻转错误；闭合壳的 inward 判定改为壳内各面在封闭体内外
+  的分类多数票 (几何围成域), 避免混合面定向时被首个面的法向符号误导。
+- 面环 witness: `left_of_cycle` 的 uv 左偏移由固定 1e-4 改为按 piece 自身 uv
+  尺度自适应 (1e-3 倍、夹在 1e-10..1e-4), 防止切线小边处 witness 跨越相邻
+  微边而把非嵌套负环误挂为外环内孔 (C2 的 Face5 出现同边双环即此因).
+- 注意: 参考 SplitBlock / BuilderSolid 内部面处理与我们的 cell 图式模型仍有
+  差异; `BOPAlgo_BuilderSolid::PerformInternalShapes` 的 internal shapes 归
+  属尚未移植，复杂奇异接触 (C2/F9/D4) 的 cell 组合仍有缺口 (记录为分歧).
+
+### 104.2 结果
+
+- C2 的 Face5 同边双环缺陷消失 (witness 自适应生效); F9 从空结果变为 1 个
+  闭合 7 面实体 (参考 10 面, 拓扑仍差 3 面); C6 为 1 个 12 面实体、39 条边
+  与参考边数一致、面/环差 1/3 个顶点; 仍失败的复杂案: C2 (8 面 vs 15),
+  C6 (12/16/23 vs 11/15/26), D4 (空), F9 (7/9/17 vs 10/11/18), G1 (6/10/14
+  vs 5/5/15), B1 (1 面 vs 2 面, 面片同球交叠的 seam 分裂未做).
+- 回归: 7 个 simple 网格保持全绿 (bcommon 83, bcut 110, bfuse 102,
+  bopcommon 378, bopcut 379, bopfuse 375, boptuc 373), `builder_staged`
+  77/77 通过; ZP8 的 reversed inner shell 空交在最终壳定向多数票下恢复为空.

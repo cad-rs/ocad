@@ -7000,7 +7000,20 @@ fn left_of_cycle(
     }
     // The witness rides the actual piece mid-image (a curved arc's chord
     // midpoint falls inside the arc and misclassifies the cycle side),
-    // nudged to the left of the traversal tangent.
+    // nudged to the left of the traversal tangent by a fraction of the
+    // piece's own uv extent; a fixed offset jumps across micro edges at
+    // tangencies and misclassifies adjacent cycles.
+    let piece_eps = |uv_piece: &UvPiece| -> f64 {
+        let (a, b) = (uv_piece.uv.0, uv_piece.uv.1);
+        let mut extent = (b.0 - a.0).hypot(b.1 - a.1);
+        if extent <= 1.0e-12 {
+            let poly = piece_uv_polyline(uv_piece, surface);
+            if let (Some(first), Some(second)) = (poly.first(), poly.last()) {
+                extent = extent.max((second.0 - first.0).hypot(second.1 - first.1));
+            }
+        }
+        (extent * 1.0e-3).clamp(1.0e-10, 1.0e-4)
+    };
     let chord_witness = |uv_piece: &UvPiece, forward: bool| -> Option<(f64, f64)> {
         let (a, b) = if forward {
             (uv_piece.uv.0, uv_piece.uv.1)
@@ -7014,7 +7027,8 @@ fn left_of_cycle(
         }
         let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
         let left = (-d.1 / n, d.0 / n);
-        Some((mid.0 + left.0 * 1.0e-4, mid.1 + left.1 * 1.0e-4))
+        let eps = piece_eps(uv_piece);
+        Some((mid.0 + left.0 * eps, mid.1 + left.1 * eps))
     };
     for &(piece_index, forward) in &cycle.uses {
         let Some(uv_piece) = pieces.get(piece_index) else {
@@ -7089,7 +7103,8 @@ fn left_of_cycle(
         })();
         if let Some((du, dv)) = tangent {
             let left = (-dv, du);
-            return Ok((u_mid + left.0 * 1.0e-4, v_mid + left.1 * 1.0e-4));
+            let eps = piece_eps(uv_piece);
+            return Ok((u_mid + left.0 * eps, v_mid + left.1 * eps));
         }
         if let Some(w) = chord_witness(uv_piece, forward) {
             return Ok(w);
@@ -7107,7 +7122,8 @@ fn left_of_cycle(
             }
             let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
             let left = (-d.1 / n, d.0 / n);
-            return Ok((mid.0 + left.0 * 1e-4, mid.1 + left.1 * 1e-4));
+            let eps = (n * 1.0e-3).clamp(1.0e-10, 1.0e-4);
+            return Ok((mid.0 + left.0 * eps, mid.1 + left.1 * eps));
         }
     }
     for &(piece, _) in &cycle.uses {

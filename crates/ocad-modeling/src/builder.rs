@@ -741,6 +741,24 @@ fn quantize(p: Point3<f64>) -> (i64, i64, i64) {
 /// Assembles the general-fuse (all split images) result body: unique
 /// vertices, welded edges, same-domain welded faces, and one solid per
 /// unique closed shell image of the source solids.
+/// Outward normal of one face occurrence at its stored sample point.
+fn face_sample_normal(def: &FaceDef, flip: bool) -> Option<Vector3<f64>> {
+    let (u, v) = ocad_topoalgo::surface_to_uv(&def.surface, def.sample).ok()?;
+    let (du, dv) = def.surface.derivatives(u, v).ok()?;
+    let area = du.cross(&dv);
+    let n = if def.sense {
+        crate::boolean::geometric_surface_normal(&def.surface, def.sample).unwrap_or(area)
+    } else {
+        area
+    };
+    let len = n.norm();
+    if len <= 1.0e-14 {
+        return None;
+    }
+    let sign = if def.sense ^ flip { 1.0 } else { -1.0 };
+    Some(n / len * sign)
+}
+
 fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild, BoolError> {
     let split = split_table_to_split(engine, t)?;
     let regions = all_regions(&engine.bodies[0], &engine.bodies[1], &split, t)?;
@@ -1115,10 +1133,16 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             Side::A => Side::B,
             Side::B => Side::A,
         };
-        let mut occurrences: BTreeSet<(FaceId, bool)> = BTreeSet::new();
+        let mut occurrence_set: BTreeSet<(FaceId, bool)> = BTreeSet::new();
+        let mut occurrences: Vec<(FaceId, bool)> = Vec::new();
         let mut occurrence_sides: BTreeMap<(FaceId, bool), BTreeSet<Side>> = BTreeMap::new();
+        let mut push_occurrence = |occ: (FaceId, bool), occurrences: &mut Vec<(FaceId, bool)>| {
+            if occurrence_set.insert(occ) {
+                occurrences.push(occ);
+            }
+        };
         for img in mapped.iter().filter(|img| img.side == side) {
-            occurrences.insert((img.face, img.flip));
+            push_occurrence((img.face, img.flip), &mut occurrences);
             occurrence_sides
                 .entry((img.face, img.flip))
                 .or_default()
@@ -1139,8 +1163,8 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         for img in mapped.iter().filter(|img| img.side == other_side) {
             let cls = classify_point(own_body, SolidId(0), img.sample, t);
             if cls == Ok(PointClass::Inside) {
-                occurrences.insert((img.face, false));
-                occurrences.insert((img.face, true));
+                push_occurrence((img.face, false), &mut occurrences);
+                push_occurrence((img.face, true), &mut occurrences);
                 occurrence_sides
                     .entry((img.face, false))
                     .or_default()
@@ -1198,23 +1222,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 continue;
             };
             let sample = def.sample;
-            let normal = (|| -> Option<Vector3<f64>> {
-                let (u, v) = ocad_topoalgo::surface_to_uv(&def.surface, sample).ok()?;
-                let (du, dv) = def.surface.derivatives(u, v).ok()?;
-                let area = du.cross(&dv);
-                let n = if def.sense {
-                    crate::boolean::geometric_surface_normal(&def.surface, sample).unwrap_or(area)
-                } else {
-                    area
-                };
-                let len = n.norm();
-                if len <= 1.0e-14 {
-                    return None;
-                }
-                let sign = if def.sense ^ first_flip { 1.0 } else { -1.0 };
-                Some(n / len * sign)
-            })()
-            .unwrap_or(Vector3::new(0.0, 0.0, 1.0));
+            let normal = face_sample_normal(def, first_flip).unwrap_or(Vector3::new(0.0, 0.0, 1.0));
             let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
             let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
             for &(face, _) in &shell {
@@ -1238,7 +1246,27 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             let extent = (hi - lo).norm();
             let eps = (extent * 1.0e-3).max(t.linear * 100.0);
             let p_out = sample + eps * normal;
-            let inward = point_in_faces(&shell, p_out);
+            let first_inward = point_in_faces(&shell, p_out);
+            let mut votes_in = 0usize;
+            let mut votes_out = 0usize;
+            for &(ff, fflip) in &shell {
+                let Some(df) = rep_faces.get(&ff) else {
+                    continue;
+                };
+                let Some(n) = face_sample_normal(df, fflip) else {
+                    continue;
+                };
+                if point_in_faces(&shell, df.sample + eps * n) {
+                    votes_in += 1;
+                } else {
+                    votes_out += 1;
+                }
+            }
+            let inward = match votes_in.cmp(&votes_out) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => first_inward,
+            };
             // Probe the cell interior from its face sample, halving the
             // inward step until the point is inside this cell. Thin shells
             // need a step below their wall thickness, and the adaptive
@@ -1413,7 +1441,7 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
             }
             if separate_cells {
                 for faces in &cell_faces {
-                    let occurrence: BTreeSet<(FaceId, bool)> = faces.iter().copied().collect();
+                    let occurrence: Vec<(FaceId, bool)> = faces.to_vec();
                     let components = assemble_shells(
                         &occurrence,
                         &fuse.faces,
@@ -1443,8 +1471,9 @@ fn build_boolean_result(fuse: &FuseBuild, op: BoolOp, t: &Tolerances) -> Result<
                         }
                     }
                 }
+                let occurrence_list: Vec<(FaceId, bool)> = occurrences.iter().copied().collect();
                 let components = assemble_shells(
-                    &occurrences,
+                    &occurrence_list,
                     &fuse.faces,
                     &fuse.body,
                     &BTreeSet::new(),
@@ -1679,15 +1708,6 @@ fn face_orientation_differs(a: &FaceImage, b: &FaceImage) -> bool {
     }
 }
 
-/// One boundary use of an oriented face occurrence at an edge.
-struct OccurrenceUse {
-    occ: usize,
-    edge: EdgeId,
-    dir: bool,
-    normal: Vector3<f64>,
-    inward: Vector3<f64>,
-}
-
 /// Computes the face's outward normal and the in-face direction leaving
 /// the edge for one oriented boundary use.
 fn edge_frame(
@@ -1742,40 +1762,461 @@ fn edge_frame(
     Some((normal, inward / inorm))
 }
 
-/// Groups oriented face occurrences into closed shells by matching edge
-/// uses with opposite directions; the geometric score pairs faces whose
-/// in-face directions bound the same cell wedge.
+type OccKey = (FaceId, bool);
+
+/// One edge use of a face occurrence for shell assembly.
+#[derive(Clone)]
+struct ShellEdgeUse {
+    edge: EdgeId,
+    dir: bool,
+    normal: Vector3<f64>,
+    inward: Vector3<f64>,
+}
+
+/// The edge uses of one occurrence in the precomputed table.
+fn shell_uses<'a>(
+    occ: OccKey,
+    occ_index: &BTreeMap<OccKey, usize>,
+    occ_uses: &'a [Vec<ShellEdgeUse>],
+) -> &'a [ShellEdgeUse] {
+    occ_index
+        .get(&occ)
+        .map_or(&[], |&oi| occ_uses[oi].as_slice())
+}
+
+/// Whether the edge appears more than once on the face (a periodic seam).
+fn edge_closed_on_face(face: FaceId, edge: EdgeId, faces: &BTreeMap<FaceId, FaceDef>) -> bool {
+    faces.get(&face).is_some_and(|def| {
+        def.loops
+            .iter()
+            .flat_map(|lp| lp.iter())
+            .filter(|&&(e, _)| e == edge)
+            .count()
+            > 1
+    })
+}
+
+/// The signed angle between two face interior directions around the shared
+/// edge, in [0, 2*pi). A missing frame yields the maximum angle so an
+/// unreliable candidate never wins over a well-defined one.
+fn face_off_angle(a: &ShellEdgeUse, b: &ShellEdgeUse) -> f64 {
+    let an = a.normal.norm();
+    let am = a.inward.norm();
+    let bn = b.normal.norm();
+    let bm = b.inward.norm();
+    if an <= 1.0e-12 || am <= 1.0e-12 || bn <= 1.0e-12 || bm <= 1.0e-12 {
+        return std::f64::consts::TAU;
+    }
+    let na = a.normal / an;
+    let ma = a.inward / am;
+    let mb = b.inward / bm;
+    let axis = na.cross(&ma);
+    let axis_norm = axis.norm();
+    if axis_norm <= 1.0e-12 {
+        return std::f64::consts::TAU;
+    }
+    let axis = axis / axis_norm;
+    let angle = axis.dot(&ma.cross(&mb)).atan2(ma.dot(&mb).clamp(-1.0, 1.0));
+    if angle < 0.0 {
+        angle + std::f64::consts::TAU
+    } else {
+        angle
+    }
+}
+
+/// Picks the candidate face making the smallest turn around the current
+/// edge use (the reference minimal-angle rule for shell growth).
+fn select_face_off(current: &ShellEdgeUse, cands: &[(OccKey, ShellEdgeUse)]) -> Option<OccKey> {
+    let mut best: Option<(f64, OccKey)> = None;
+    for (occ, use_) in cands {
+        let angle = face_off_angle(current, use_);
+        if best.is_none_or(|(a, _)| angle < a) {
+            best = Some((angle, *occ));
+        }
+    }
+    best.map(|(_, occ)| occ)
+}
+
+/// Whether a shell's non-degenerate edges pair up (every edge used an even
+/// number of times and at least one boundary edge present).
+fn shell_is_closed(
+    shell: &[OccKey],
+    occ_index: &BTreeMap<OccKey, usize>,
+    occ_uses: &[Vec<ShellEdgeUse>],
+) -> bool {
+    let mut parity: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut has_boundary = false;
+    for &occ in shell {
+        for u in shell_uses(occ, occ_index, occ_uses) {
+            has_boundary = true;
+            if !parity.insert(u.edge) {
+                parity.remove(&u.edge);
+            }
+        }
+    }
+    has_boundary && parity.is_empty()
+}
+
+/// Reorients the faces of a regular block so every shared non-seam edge is
+/// traversed in opposite directions by its two users, keeping the first
+/// face's orientation as the anchor.
+fn orient_regular_shell(
+    shapes: Vec<OccKey>,
+    faces: &BTreeMap<FaceId, FaceDef>,
+    occ_index: &BTreeMap<OccKey, usize>,
+    occ_uses: &[Vec<ShellEdgeUse>],
+) -> Vec<OccKey> {
+    if shapes.is_empty() {
+        return Vec::new();
+    }
+    let initial_flips: Vec<bool> = shapes.iter().map(|(_, flip)| *flip).collect();
+    let mut toggled = vec![false; shapes.len()];
+    let mut edge_lists: BTreeMap<EdgeId, Vec<(usize, bool)>> = BTreeMap::new();
+    let mut edge_order: Vec<EdgeId> = Vec::new();
+    for (i, &occ) in shapes.iter().enumerate() {
+        for u in shell_uses(occ, occ_index, occ_uses) {
+            let entry = edge_lists.entry(u.edge).or_insert_with(|| {
+                edge_order.push(u.edge);
+                Vec::new()
+            });
+            if entry.iter().all(|&(idx, _)| idx != i) {
+                entry.push((i, u.dir));
+            }
+        }
+    }
+    let mut processed = vec![false; shapes.len()];
+    let mut order: Vec<usize> = Vec::new();
+    for edge in edge_order {
+        let Some(list) = edge_lists.get(&edge) else {
+            continue;
+        };
+        if list.len() != 2 {
+            continue;
+        }
+        let (i, raw_i) = list[0];
+        let (j, raw_j) = list[1];
+        let p_i = processed[i];
+        let p_j = processed[j];
+        if p_i && p_j {
+            continue;
+        }
+        if !p_i && !p_j {
+            processed[i] = true;
+            order.push(i);
+        }
+        let or_i = raw_i ^ toggled[i];
+        let or_j = raw_j ^ toggled[j];
+        let seam = edge_closed_on_face(shapes[i].0, edge, faces)
+            || edge_closed_on_face(shapes[j].0, edge, faces);
+        if !p_j {
+            if or_i == or_j && !seam {
+                toggled[j] = !toggled[j];
+            }
+            processed[j] = true;
+            order.push(j);
+        } else if !p_i {
+            if or_i == or_j && !seam {
+                toggled[i] = !toggled[i];
+            }
+            processed[i] = true;
+            order.push(i);
+        }
+    }
+    for edge in edge_lists.keys() {
+        let Some(list) = edge_lists.get(edge) else {
+            continue;
+        };
+        if list.len() == 2 {
+            continue;
+        }
+        for &(i, _) in list {
+            if !processed[i] {
+                processed[i] = true;
+                order.push(i);
+            }
+        }
+    }
+    for (i, done) in processed.iter().enumerate() {
+        if !*done {
+            order.push(i);
+        }
+    }
+    order
+        .into_iter()
+        .map(|i| (shapes[i].0, initial_flips[i] ^ toggled[i]))
+        .collect()
+}
+
+/// Splits one non-regular face block into closed shells: first grows shells
+/// along free edges choosing the minimal-angle neighbour, then refines each
+/// shell along branch edges (edges shared by more than two uses or used in
+/// the same direction by both faces).
+fn split_block(
+    shapes_in: &[OccKey],
+    faces: &BTreeMap<FaceId, FaceDef>,
+    occ_index: &BTreeMap<OccKey, usize>,
+    occ_uses: &[Vec<ShellEdgeUse>],
+) -> Vec<Vec<OccKey>> {
+    let shapes: Vec<OccKey> = shapes_in.to_vec();
+    let mut active: BTreeSet<OccKey> = shapes.iter().copied().collect();
+    let build_edge_map = |active: &BTreeSet<OccKey>| -> BTreeMap<EdgeId, Vec<OccKey>> {
+        let mut map: BTreeMap<EdgeId, Vec<OccKey>> = BTreeMap::new();
+        for &occ in &shapes {
+            if !active.contains(&occ) {
+                continue;
+            }
+            for u in shell_uses(occ, occ_index, occ_uses) {
+                map.entry(u.edge).or_default().push(occ);
+            }
+        }
+        map
+    };
+    loop {
+        let edge_map = build_edge_map(&active);
+        let before = active.len();
+        for list in edge_map.values() {
+            if list.len() == 1 {
+                active.remove(&list[0]);
+            }
+        }
+        if active.is_empty() {
+            return Vec::new();
+        }
+        if active.len() == before {
+            break;
+        }
+    }
+    let edge_map = build_edge_map(&active);
+    let lf_connected: Vec<OccKey> = shapes
+        .iter()
+        .copied()
+        .filter(|occ| active.contains(occ))
+        .collect();
+    if lf_connected.is_empty() {
+        return Vec::new();
+    }
+    let mut boundary_faces: BTreeSet<FaceId> = BTreeSet::new();
+    for &occ in &lf_connected {
+        if !boundary_faces.insert(occ.0) {
+            boundary_faces.remove(&occ.0);
+        }
+    }
+    let n_shapes = lf_connected.len();
+    let mut added: BTreeSet<OccKey> = BTreeSet::new();
+    let mut loops_out: Vec<Vec<OccKey>> = Vec::new();
+    let mut all_taken = false;
+    for &start_occ in &lf_connected {
+        if all_taken {
+            break;
+        }
+        if !added.insert(start_occ) {
+            continue;
+        }
+        let mut shell: Vec<OccKey> = vec![start_occ];
+        let mut mefp: BTreeMap<EdgeId, usize> = BTreeMap::new();
+        for u in shell_uses(start_occ, occ_index, occ_uses) {
+            *mefp.entry(u.edge).or_insert(0) += 1;
+        }
+        let mut qi = 0usize;
+        while qi < shell.len() {
+            let cur = shell[qi];
+            qi += 1;
+            let is_boundary = boundary_faces.contains(&cur.0);
+            let cur_uses: Vec<ShellEdgeUse> = shell_uses(cur, occ_index, occ_uses).to_vec();
+            for u_cur in &cur_uses {
+                if mefp.get(&u_cur.edge).copied().unwrap_or(0) > 1 {
+                    continue;
+                }
+                let Some(list) = edge_map.get(&u_cur.edge) else {
+                    continue;
+                };
+                if list.is_empty() {
+                    continue;
+                }
+                let mut cands: Vec<(OccKey, ShellEdgeUse)> = Vec::new();
+                let mut seen: BTreeSet<OccKey> = BTreeSet::new();
+                for &cand_occ in list {
+                    if cand_occ.0 == cur.0 {
+                        continue;
+                    }
+                    if added.contains(&cand_occ) {
+                        continue;
+                    }
+                    if !active.contains(&cand_occ) {
+                        continue;
+                    }
+                    if !seen.insert(cand_occ) {
+                        continue;
+                    }
+                    let cand_uses = shell_uses(cand_occ, occ_index, occ_uses);
+                    if let Some(u_c) = cand_uses
+                        .iter()
+                        .find(|u| u.edge == u_cur.edge && u.dir != u_cur.dir)
+                    {
+                        cands.push((cand_occ, u_c.clone()));
+                    }
+                }
+                if cands.is_empty() {
+                    continue;
+                }
+                let non_boundary: Vec<OccKey> = cands
+                    .iter()
+                    .filter(|(occ, _)| !boundary_faces.contains(&occ.0))
+                    .map(|(occ, _)| *occ)
+                    .collect();
+                let selected = if is_boundary && non_boundary.len() == 1 {
+                    Some(non_boundary[0])
+                } else if cands.len() == 1 {
+                    Some(cands[0].0)
+                } else {
+                    select_face_off(u_cur, &cands)
+                };
+                if let Some(sel) = selected
+                    && added.insert(sel)
+                {
+                    shell.push(sel);
+                    for u in shell_uses(sel, occ_index, occ_uses) {
+                        *mefp.entry(u.edge).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let refined = refine_shell(&shell, occ_index, occ_uses);
+        let refined_len = refined.len();
+        let mut not_closed: Vec<Vec<OccKey>> = Vec::new();
+        for sh in refined {
+            if shell_is_closed(&sh, occ_index, occ_uses) {
+                loops_out.push(sh);
+            } else {
+                not_closed.push(sh);
+            }
+        }
+        let _ = faces;
+        all_taken = added.len() == n_shapes;
+        if all_taken {
+            break;
+        }
+        if refined_len == 1 {
+            continue;
+        }
+        for sh in not_closed {
+            for occ in sh {
+                added.remove(&occ);
+            }
+        }
+    }
+    loops_out
+}
+
+/// Splits a grown shell at branch edges into edge-connected sub-shells.
+fn refine_shell(
+    shell: &[OccKey],
+    occ_index: &BTreeMap<OccKey, usize>,
+    occ_uses: &[Vec<ShellEdgeUse>],
+) -> Vec<Vec<OccKey>> {
+    if shell.is_empty() {
+        return Vec::new();
+    }
+    let mut mef: BTreeMap<EdgeId, Vec<(OccKey, bool)>> = BTreeMap::new();
+    for &occ in shell {
+        for u in shell_uses(occ, occ_index, occ_uses) {
+            mef.entry(u.edge).or_default().push((occ, u.dir));
+        }
+    }
+    let mut branch_edges: BTreeSet<EdgeId> = BTreeSet::new();
+    for (&edge, list) in &mef {
+        if list.len() > 2 {
+            branch_edges.insert(edge);
+            continue;
+        }
+        if list.len() == 2 && list[0].1 == list[1].1 {
+            branch_edges.insert(edge);
+        }
+    }
+    if branch_edges.is_empty() {
+        return vec![shell.to_vec()];
+    }
+    let mut processed: BTreeSet<OccKey> = BTreeSet::new();
+    let mut out: Vec<Vec<OccKey>> = Vec::new();
+    for &start in shell {
+        if !processed.insert(start) {
+            continue;
+        }
+        let mut component: Vec<OccKey> = vec![start];
+        let mut component_faces: BTreeSet<FaceId> = BTreeSet::new();
+        component_faces.insert(start.0);
+        let mut frontier: Vec<OccKey> = vec![start];
+        loop {
+            let mut next: Vec<OccKey> = Vec::new();
+            for &fp in &frontier {
+                let edges: Vec<EdgeId> = shell_uses(fp, occ_index, occ_uses)
+                    .iter()
+                    .map(|u| u.edge)
+                    .collect();
+                for edge in edges {
+                    if branch_edges.contains(&edge) {
+                        continue;
+                    }
+                    let Some(list) = mef.get(&edge) else {
+                        continue;
+                    };
+                    for &(fp1, _) in list {
+                        if fp1.0 == fp.0 || component_faces.contains(&fp1.0) {
+                            continue;
+                        }
+                        if processed.insert(fp1) {
+                            component_faces.insert(fp1.0);
+                            component.push(fp1);
+                            next.push(fp1);
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        out.push(component);
+    }
+    out
+}
+
+/// Groups oriented face occurrences into closed shells by the reference
+/// shell-splitting traversal: faces with free boundary edges are pruned,
+/// edge-connected face blocks are oriented as shells or split along
+/// non-manifold edges by the minimal-angle neighbour rule, and every grown
+/// shell is refined at branch edges.
 fn assemble_shells(
-    occurrences: &BTreeSet<(FaceId, bool)>,
+    occurrences: &[OccKey],
     faces: &BTreeMap<FaceId, FaceDef>,
     body: &Body,
-    section_edges: &BTreeSet<EdgeId>,
-    occurrence_sides: Option<&BTreeMap<(FaceId, bool), BTreeSet<Side>>>,
-) -> Vec<Vec<(FaceId, bool)>> {
-    let occs: Vec<(FaceId, bool)> = occurrences.iter().copied().collect();
+    _section_edges: &BTreeSet<EdgeId>,
+    _occurrence_sides: Option<&BTreeMap<OccKey, BTreeSet<Side>>>,
+) -> Vec<Vec<OccKey>> {
+    let occs: Vec<OccKey> = occurrences.to_vec();
     if occs.is_empty() {
         return Vec::new();
     }
-    let mut uses: Vec<OccurrenceUse> = Vec::new();
+    let occ_index: BTreeMap<OccKey, usize> =
+        occs.iter().enumerate().map(|(i, &occ)| (occ, i)).collect();
+    let mut occ_uses: Vec<Vec<ShellEdgeUse>> = vec![Vec::new(); occs.len()];
     for (oi, &(face, flip)) in occs.iter().enumerate() {
         let Some(def) = faces.get(&face) else {
             continue;
         };
         for lp in &def.loops {
             for &(edge, dir) in lp {
-                if body.edge(edge).is_ok_and(|g| g.degenerated) {
+                let Ok(eg) = body.edge(edge) else {
+                    continue;
+                };
+                if eg.degenerated {
                     continue;
                 }
                 let dir_actual = dir ^ flip;
-                let (normal, inward) = body
-                    .edge(edge)
-                    .ok()
-                    .and_then(|edge_geom| {
-                        edge_frame(edge_geom, &def.surface, def.sense, flip, dir_actual)
-                    })
+                let (normal, inward) = edge_frame(eg, &def.surface, def.sense, flip, dir_actual)
                     .unwrap_or_else(|| (Vector3::zeros(), Vector3::zeros()));
-                uses.push(OccurrenceUse {
-                    occ: oi,
+                occ_uses[oi].push(ShellEdgeUse {
                     edge,
                     dir: dir_actual,
                     normal,
@@ -1784,96 +2225,106 @@ fn assemble_shells(
             }
         }
     }
-    let mut by_edge: BTreeMap<EdgeId, Vec<usize>> = BTreeMap::new();
-    for (ui, use_) in uses.iter().enumerate() {
-        by_edge.entry(use_.edge).or_default().push(ui);
-    }
-    let mut paired = vec![false; uses.len()];
-    let mut adjacency: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); occs.len()];
-    for (edge, list) in by_edge {
-        let mixed_sides = section_edges.contains(&edge)
-            && occurrence_sides.is_some_and(|sides| {
-                let mut all: BTreeSet<Side> = BTreeSet::new();
-                for &ui in &list {
-                    let key = occs[uses[ui].occ];
-                    if let Some(set) = sides.get(&key) {
-                        all.extend(set.iter().copied());
-                    }
-                }
-                all.len() > 1
-            });
-        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
-        for &a in &list {
-            for &b in &list {
-                if a >= b || uses[a].dir == uses[b].dir {
-                    continue;
-                }
-                if occs[uses[a].occ].0 == occs[uses[b].occ].0 {
-                    continue;
-                }
-                if mixed_sides && let Some(sides) = occurrence_sides {
-                    let key_a = (occs[uses[a].occ].0, occs[uses[a].occ].1);
-                    let key_b = (occs[uses[b].occ].0, occs[uses[b].occ].1);
-                    if let (Some(sa), Some(sb)) = (sides.get(&key_a), sides.get(&key_b))
-                        && sa.len() == 1
-                        && sb.len() == 1
-                        && sa == sb
-                    {
-                        continue;
-                    }
-                }
-                let ua = &uses[a];
-                let ub = &uses[b];
-                // The two faces bound a common cell wedge only when each
-                // face's interior ray lies in the other's material
-                // half-space and the planes are not coplanar continuations.
-                let normal_dot = ua.normal.dot(&ub.normal);
-                let parallel = normal_dot.abs() >= 1.0 - 1.0e-9;
-                let tangent = parallel && ua.inward.dot(&ub.inward) > 1.0 - 1.0e-9;
-                let wedge_ok = ua.normal.dot(&ub.inward) <= 1.0e-6
-                    && ub.normal.dot(&ua.inward) <= 1.0e-6
-                    && (!parallel || tangent);
-                let mut score = ua.inward.dot(&ub.inward);
-                if wedge_ok {
-                    score += 10.0;
-                }
-                pairs.push((score, a, b));
-            }
-        }
-        pairs.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
-        for (_score, a, b) in pairs {
-            if paired[a] || paired[b] {
+    let mut avoided: BTreeSet<OccKey> = BTreeSet::new();
+    loop {
+        let mut em: BTreeMap<EdgeId, Vec<OccKey>> = BTreeMap::new();
+        for &occ in &occs {
+            if avoided.contains(&occ) {
                 continue;
             }
-            paired[a] = true;
-            paired[b] = true;
-            let oa = uses[a].occ;
-            let ob = uses[b].occ;
-            if oa != ob {
-                adjacency[oa].insert(ob);
-                adjacency[ob].insert(oa);
+            for u in shell_uses(occ, &occ_index, &occ_uses) {
+                em.entry(u.edge).or_default().push(occ);
             }
         }
+        let before = avoided.len();
+        for (&edge, list) in &em {
+            if list.len() == 1 {
+                avoided.insert(list[0]);
+            } else if list.len() == 2 && list[0].0 == list[1].0 {
+                if edge_closed_on_face(list[0].0, edge, faces) {
+                    continue;
+                }
+                avoided.insert(list[0]);
+                avoided.insert(list[1]);
+            }
+        }
+        if avoided.len() == before {
+            break;
+        }
     }
-    let mut visited = vec![false; occs.len()];
-    let mut shells = Vec::new();
-    for start in 0..occs.len() {
-        if visited[start] {
+    let mut start_faces: Vec<OccKey> = Vec::new();
+    let mut first_of_face: BTreeSet<FaceId> = BTreeSet::new();
+    let mut multi_connected: BTreeSet<FaceId> = BTreeSet::new();
+    for &occ in &occs {
+        if avoided.contains(&occ) {
             continue;
         }
-        let mut component = Vec::new();
-        let mut stack = vec![start];
-        visited[start] = true;
-        while let Some(oi) = stack.pop() {
-            component.push(occs[oi]);
-            for &oj in &adjacency[oi] {
-                if !visited[oj] {
-                    visited[oj] = true;
-                    stack.push(oj);
+        if first_of_face.insert(occ.0) {
+            start_faces.push(occ);
+        } else {
+            multi_connected.insert(occ.0);
+        }
+    }
+    let mut edge_faces: BTreeMap<EdgeId, Vec<usize>> = BTreeMap::new();
+    let mut start_edge_counts: BTreeMap<EdgeId, usize> = BTreeMap::new();
+    for (si, &occ) in start_faces.iter().enumerate() {
+        for u in shell_uses(occ, &occ_index, &occ_uses) {
+            *start_edge_counts.entry(u.edge).or_insert(0) += 1;
+            edge_faces.entry(u.edge).or_default().push(si);
+        }
+    }
+    let mut blocks: Vec<Vec<usize>> = Vec::new();
+    let mut seen = vec![false; start_faces.len()];
+    for s in 0..start_faces.len() {
+        if seen[s] {
+            continue;
+        }
+        let mut block: Vec<usize> = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(s);
+        seen[s] = true;
+        while let Some(fi) = queue.pop_front() {
+            block.push(fi);
+            for u in shell_uses(start_faces[fi], &occ_index, &occ_uses) {
+                if let Some(list) = edge_faces.get(&u.edge) {
+                    for &ni in list {
+                        if !seen[ni] {
+                            seen[ni] = true;
+                            queue.push_back(ni);
+                        }
+                    }
                 }
             }
         }
-        shells.push(component);
+        blocks.push(block);
+    }
+    let mut shells: Vec<Vec<OccKey>> = Vec::new();
+    for block in blocks {
+        let mut regular = true;
+        let mut lcs: Vec<OccKey> = Vec::new();
+        for &fi in &block {
+            let occ = start_faces[fi];
+            if multi_connected.contains(&occ.0) {
+                regular = false;
+                lcs.push((occ.0, false));
+                lcs.push((occ.0, true));
+            } else {
+                lcs.push(occ);
+                if regular {
+                    for u in shell_uses(occ, &occ_index, &occ_uses) {
+                        if start_edge_counts.get(&u.edge).copied().unwrap_or(0) != 2 {
+                            regular = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if regular {
+            shells.push(orient_regular_shell(lcs, faces, &occ_index, &occ_uses));
+        } else {
+            shells.extend(split_block(&lcs, faces, &occ_index, &occ_uses));
+        }
     }
     shells
 }
