@@ -59,6 +59,7 @@ const READ: &[&str] = &[
     "surface_of_revolution",
     "surface_of_linear_extrusion",
     "offset_surface",
+    "oriented_surface",
     "polyline",
     "composite_curve",
     "composite_curve_segment",
@@ -855,6 +856,7 @@ fn family_of(keyword: &str) -> &'static str {
         "surface_of_revolution",
         "surface_of_linear_extrusion",
         "offset_surface",
+        "oriented_surface",
         "swept_surface",
         "offset_curve_3d",
         "offset_curve_2d",
@@ -1573,6 +1575,7 @@ mod tests {
         assert_eq!(classify("degenerate_pcurve"), (Status::Read, "geometry"));
         assert_eq!(classify("point_replica"), (Status::Read, "geometry"));
         assert_eq!(classify("offset_curve_2d"), (Status::Read, "geometry"));
+        assert_eq!(classify("oriented_surface"), (Status::Read, "geometry"));
         assert_eq!(classify("surface_patch"), (Status::Read, "geometry"));
         assert_eq!(classify("rectangular_pyramid"), (Status::Read, "geometry"));
         assert_eq!(classify("tetrahedron"), (Status::Read, "geometry"));

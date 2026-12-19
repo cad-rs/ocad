@@ -2953,7 +2953,14 @@ fn add_loose_element(
             add_bounded_surface_face(file, element, t, precision, builder, vertices, face_infos)?;
         } else if let MappedSurface::Spline(spline) = surface.clone() {
             add_natural_spline_face(
-                &spline, None, false, t, precision, builder, vertices, face_infos,
+                &spline,
+                None,
+                file.model.surface_flipped(element),
+                t,
+                precision,
+                builder,
+                vertices,
+                face_infos,
             )?;
         }
         return Ok(());
@@ -8335,6 +8342,44 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             (sheet.face_outward_normal(FaceId(0), normal) - Vector3::new(0.0, 0.0, -1.0)).norm()
                 < 1e-9
         );
+    }
+
+    #[test]
+    fn oriented_surface_complex_flips_face_normal() {
+        let make_text = |orientation: &str| {
+            format!(
+                "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=(ORIENTED_SURFACE({orientation}) PLANE(#4) SURFACE() GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM(''));\n\
+#7=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#8=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#9=CARTESIAN_POINT('',(2.,1.,0.));\n\
+#10=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#11=POLY_LOOP('',(#7,#8,#9,#10));\n\
+#12=FACE_OUTER_BOUND('',#11,.T.);\n\
+#13=FACE_SURFACE('',(#12),#5,.T.);\n\
+#14=OPEN_SHELL('',(#13));\n\
+#15=SHELL_BASED_SURFACE_MODEL('',(#14));\n\
+ENDSEC;\nEND-ISO-10303-21;\n"
+            )
+        };
+        for (flag, sense, outward_z) in [(".F.", false, -1.0), (".T.", true, 1.0)] {
+            let file = parse_text(&make_text(flag));
+            assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+            let sheet = shell_model_body(&file, 15, &Tolerances::spike()).unwrap();
+            assert_eq!(sheet.topo().len_faces(), 1);
+            let face = sheet.face(FaceId(0)).unwrap();
+            assert_eq!(face.sense, sense);
+            let normal = face.surface.parametrization_normal().unwrap();
+            let outward = sheet.face_outward_normal(FaceId(0), normal);
+            assert!(
+                (outward - Vector3::new(0.0, 0.0, outward_z)).norm() < 1e-9,
+                "outward {outward:?}"
+            );
+        }
     }
 
     #[test]

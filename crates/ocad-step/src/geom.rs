@@ -444,7 +444,8 @@ pub struct MappedModel {
     /// keyed by the trimmed-surface entity id.
     surface_windows: BTreeMap<u64, (f64, f64, f64, f64)>,
     /// Surface entity ids whose parameterization normal is reversed by a
-    /// rectangular trim (the kernel surface stays the basis).
+    /// rectangular trim or an oriented-surface complex wrapper (the kernel
+    /// surface stays the basis).
     flipped_surfaces: BTreeSet<u64>,
 }
 
@@ -502,7 +503,7 @@ impl MappedModel {
     }
 
     /// Whether the mapped surface's natural normal is reversed by a
-    /// rectangular trim.
+    /// rectangular trim or an oriented-surface wrapper.
     pub fn surface_flipped(&self, id: u64) -> bool {
         self.flipped_surfaces.contains(&id)
     }
@@ -1547,7 +1548,7 @@ impl MappedFile {
     }
 
     /// Whether the surface's natural normal is reversed by a rectangular
-    /// trim.
+    /// trim or an oriented-surface wrapper.
     pub fn surface_flipped(&self, surface: u64) -> bool {
         self.model.surface_flipped(surface)
     }
@@ -1809,6 +1810,8 @@ impl GeometryMapper {
             self.map_parabola(id, &params)
         } else if has("hyperbola") && simple {
             self.map_hyperbola(id, &params)
+        } else if has("oriented_surface") && !simple {
+            self.map_oriented_surface(id, &groups)
         } else if has("plane") && simple {
             self.map_plane(id, &params)
         } else if has("cylindrical_surface") && simple {
@@ -3742,6 +3745,89 @@ impl GeometryMapper {
         Ok(())
     }
 
+    /// A complex instance combining `ORIENTED_SURFACE(orientation)` with one
+    /// concrete surface subtype. The concrete group carries the geometry;
+    /// the oriented group flips the parameterization normal when its
+    /// orientation flag is false (the kernel surface keeps the basis, the
+    /// reversal is carried by `flipped_surfaces` and applied to face senses
+    /// and loose natural boundaries).
+    fn map_oriented_surface(&mut self, id: u64, groups: &[&str]) -> Result<(), Skip> {
+        let (orientation, params) = self.oriented_surface_parameters(id)?;
+        let has = |name: &str| groups.contains(&name);
+        if has("rectangular_trimmed_surface") {
+            self.map_rectangular_trimmed_surface(id, &params)?;
+        } else if has("plane") {
+            self.map_plane(id, &params)?;
+        } else if has("cylindrical_surface") {
+            self.map_cylinder(id, &params)?;
+        } else if has("conical_surface") {
+            self.map_cone(id, &params)?;
+        } else if has("spherical_surface") {
+            self.map_sphere(id, &params)?;
+        } else if has("toroidal_surface") || has("degenerate_toroidal_surface") {
+            self.map_torus(id, &params)?;
+        } else if has("surface_of_revolution") {
+            self.map_revolution(id, &params)?;
+        } else if has("surface_of_linear_extrusion") {
+            self.map_extrusion(id, &params)?;
+        } else if has("offset_surface") {
+            self.map_offset_surface(id, &params)?;
+        } else if has("b_spline_surface_with_knots") {
+            self.map_spline_surface(id, &params, has("rational_b_spline_surface"))?;
+        } else if has("quasi_uniform_surface") || has("uniform_surface") || has("bezier_surface") {
+            self.map_implicit_spline_surface(
+                id,
+                &params,
+                has("rational_b_spline_surface"),
+                has("quasi_uniform_surface"),
+                has("bezier_surface"),
+            )?;
+        } else if has("surface_replica") {
+            self.map_surface_replica(id, &params)?;
+        } else {
+            return Err(Skip::Bad("oriented surface base is not recognized"));
+        }
+        if !orientation {
+            if self.file.model.surface_flipped(id) {
+                self.file.model.flipped_surfaces.remove(&id);
+            } else {
+                self.file.model.flipped_surfaces.insert(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads an oriented-surface complex instance's boolean flag and
+    /// rebuilds the base-surface parameter list in the simple-instance shape
+    /// (`name` first, then the concrete groups' attributes in file order,
+    /// excluding the oriented and representation_item groups).
+    fn oriented_surface_parameters(&self, id: u64) -> Result<(bool, Vec<Param>), Skip> {
+        let groups = self
+            .file
+            .complex_groups
+            .get(&id)
+            .ok_or(Skip::Bad("oriented surface groups missing"))?;
+        let mut orientation = None;
+        let mut name = Param::Str(String::new());
+        let mut base = Vec::new();
+        for (group, params) in groups {
+            if group.eq_ignore_ascii_case("oriented_surface") {
+                orientation = Some(boolean(params.first())?);
+            } else if group.eq_ignore_ascii_case("representation_item") {
+                if let Some(first) = params.first() {
+                    name = first.clone();
+                }
+            } else {
+                base.extend(params.iter().cloned());
+            }
+        }
+        let orientation = orientation.ok_or(Skip::Bad("oriented surface lacks orientation"))?;
+        let mut params = Vec::with_capacity(base.len() + 1);
+        params.push(name);
+        params.extend(base);
+        Ok((orientation, params))
+    }
+
     fn map_plane(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let position = ref_id(params.get(1))?;
         let frame = self.frame_of(position)?;
@@ -3901,9 +3987,17 @@ impl GeometryMapper {
         // Force the basis through the mapper so a late-defined or
         // unmappable basis is reported here, at its reference site.
         self.surface_of(basis)?;
-        let distance = arg_num(params, 2)? * self.units.length_to_mm;
+        let mut distance = arg_num(params, 2)? * self.units.length_to_mm;
         if !distance.is_finite() {
             return Err(Skip::Bad("offset distance is not finite"));
+        }
+        // An oriented basis reverses the normal the offset travels along:
+        // negate the kernel distance so the geometry moves to the same side,
+        // and carry the orientation flip onto the offset surface itself.
+        let basis_flipped = self.file.model.surface_flipped(basis);
+        if basis_flipped {
+            distance = -distance;
+            self.file.model.flipped_surfaces.insert(id);
         }
         self.built.insert(
             id,
@@ -4641,6 +4735,9 @@ impl GeometryMapper {
         };
         let transform = self.replica_transform(operator_id)?;
         let replicated = self.replicate_surface(&parent, transform, 0)?;
+        if self.file.model.surface_flipped(parent_id) {
+            self.file.model.flipped_surfaces.insert(id);
+        }
         self.built.insert(id, Built::Surface(replicated));
         Ok(())
     }
@@ -8520,5 +8617,55 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let set = &file.geometric_set_replicas[0];
         assert_eq!((set.id, set.parent_set), (6, 5));
         assert!((set.transform.translation - Vector3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn oriented_surface_complex_maps_base_and_flips_normal() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#3=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#4=CARTESIAN_POINT('',(1.,1.,0.));\n\
+#5=(BOUNDED_SURFACE() B_SPLINE_SURFACE(1,1,((#1,#3),(#2,#4)),.UNSPECIFIED.,.F.,.F.,.F.) B_SPLINE_SURFACE_WITH_KNOTS((2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() ORIENTED_SURFACE(.F.) REPRESENTATION_ITEM('') SURFACE());\n\
+#6=(BOUNDED_SURFACE() B_SPLINE_SURFACE(1,1,((#1,#3),(#2,#4)),.UNSPECIFIED.,.F.,.F.,.F.) B_SPLINE_SURFACE_WITH_KNOTS((2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() ORIENTED_SURFACE(.T.) REPRESENTATION_ITEM('') SURFACE());\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        for (id, flipped) in [(5u64, true), (6u64, false)] {
+            let Some(MappedSurface::Spline(spline)) = file.model.surface(id) else {
+                panic!("expected spline surface for #{id}");
+            };
+            assert!((spline.point(0.0, 0.0).unwrap() - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-12);
+            assert_eq!(file.surface_flipped(id), flipped);
+        }
+    }
+
+    #[test]
+    fn oriented_surface_propagates_through_offset_trimmed_and_replica() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=(ORIENTED_SURFACE(.F.) PLANE(#4) SURFACE() GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM(''));\n\
+#6=OFFSET_SURFACE('',#5,2.,.F.);\n\
+#7=RECTANGULAR_TRIMMED_SURFACE('',#5,0.,1.,0.,1.,.T.,.T.);\n\
+#8=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#9=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#8,*,*);\n\
+#10=SURFACE_REPLICA('',#5,#9);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        for id in [5u64, 6, 7, 10] {
+            assert!(file.surface_flipped(id), "surface #{id} should be flipped");
+        }
+        let Some(MappedSurface::Offset { basis, distance }) = file.model.surface(6) else {
+            panic!("expected offset surface");
+        };
+        assert_eq!(*basis, 5);
+        assert!(
+            (*distance + 2.0).abs() < 1e-12,
+            "offset distance {distance}"
+        );
     }
 }
