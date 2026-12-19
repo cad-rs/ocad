@@ -4931,14 +4931,14 @@ impl GeometryMapper {
     fn replica_operator_axis(
         &mut self,
         slot: Option<&Param>,
-        default: Vector3<f64>,
-    ) -> Result<Vector3<f64>, Skip> {
-        let Some(Param::Reference(id)) = slot else {
-            return Ok(default);
-        };
-        match self.resolved_direction(*id) {
-            Some(MappedDirection::D3(direction)) => Ok(direction),
-            _ => Err(Skip::Bad("unresolved replica operator axis")),
+    ) -> Result<Option<Vector3<f64>>, Skip> {
+        match slot {
+            None | Some(Param::Unset) | Some(Param::Derived) => Ok(None),
+            Some(Param::Reference(id)) => match self.resolved_direction(*id) {
+                Some(MappedDirection::D3(direction)) => Ok(Some(direction)),
+                _ => Err(Skip::Bad("unresolved replica operator axis")),
+            },
+            _ => Err(Skip::Bad("invalid replica operator axis")),
         }
     }
 
@@ -4958,8 +4958,9 @@ impl GeometryMapper {
         }
         let params = crate::assembly::operator_fields(&operator, 5)
             .ok_or(Skip::Bad("invalid replica operator attributes"))?;
-        let axis1 = self.replica_operator_axis(params.first(), Vector3::new(1.0, 0.0, 0.0))?;
-        let axis2 = self.replica_operator_axis(params.get(1), Vector3::new(0.0, 1.0, 0.0))?;
+        let axis1 = self.replica_operator_axis(params.first())?;
+        let axis2 = self.replica_operator_axis(params.get(1))?;
+        let axis3 = self.replica_operator_axis(params.get(4))?;
         let origin_id = params.get(2).and_then(|param| match param {
             Param::Reference(id) => Some(*id),
             _ => None,
@@ -4976,17 +4977,12 @@ impl GeometryMapper {
             Some(Param::Int(value)) => *value as f64,
             _ => 1.0,
         };
-        let axis3 = self.replica_operator_axis(params.get(4), axis1.cross(&axis2))?;
         let unit = 1e-9;
         if !scale.is_finite() || scale <= 0.0 {
             return Err(Skip::Bad("invalid replica operator scale"));
         }
-        for (a, b) in [(axis1, axis2), (axis1, axis3), (axis2, axis3)] {
-            if a.norm() - 1.0 > unit || b.norm() - 1.0 > unit || a.dot(&b).abs() > unit {
-                return Err(Skip::Bad("non-orthonormal replica operator"));
-            }
-        }
-        let rotation = nalgebra::Matrix3::from_columns(&[axis1, axis2, axis3]);
+        let axes = crate::assembly::operator_axes_3d(axis1, axis2, axis3).map_err(Skip::Bad)?;
+        let rotation = nalgebra::Matrix3::from_columns(&axes);
         if (rotation.determinant() - 1.0).abs() > unit {
             return Err(Skip::Bad("left-handed replica operator"));
         }
@@ -8663,6 +8659,48 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             (*on_extrusion - Point3::new(2.0, 6.0, 0.0)).norm() < 1e-12,
             "{on_extrusion:?}"
         );
+    }
+
+    #[test]
+    fn replica_operators_project_sparse_axes_per_base_axis() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#3=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#4=DIRECTION('',(0.,1.,0.));\n\
+#5=DIRECTION('',(0.,0.,1.));\n\
+#6=DIRECTION('',(1.,0.,0.));\n\
+#7=DIRECTION('',(0.,0.,-1.));\n\
+#8=DIRECTION('',(0.,-1.,0.));\n\
+#9=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',#4,$,#1,1.,$);\n\
+#10=POINT_REPLICA('',#2,#9);\n\
+#11=POINT_REPLICA('',#3,#9);\n\
+#12=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',$,$,#1,1.,#6);\n\
+#13=POINT_REPLICA('',#2,#12);\n\
+#14=POINT_REPLICA('',#3,#12);\n\
+#15=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',$,#8,#1,1.,#7);\n\
+#16=POINT_REPLICA('',#2,#15);\n\
+#17=POINT_REPLICA('',#3,#15);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        )
+        .unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let close = |id: u64, want: Point3<f64>| {
+            let Some(MappedPoint::P3(point)) = file.model.point(id) else {
+                panic!("point replica #{id} did not map");
+            };
+            assert!(
+                (*point - want).norm() < 1e-12,
+                "#{id}: {point:?} vs {want:?}"
+            );
+        };
+        close(10, Point3::new(0.0, 1.0, 0.0));
+        close(11, Point3::new(-1.0, 0.0, 0.0));
+        close(13, Point3::new(0.0, 1.0, 0.0));
+        close(14, Point3::new(0.0, 0.0, 1.0));
+        close(16, Point3::new(1.0, 0.0, 0.0));
+        close(17, Point3::new(0.0, -1.0, 0.0));
     }
 
     #[test]

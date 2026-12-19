@@ -1894,6 +1894,50 @@ impl Similarity3 {
     }
 }
 
+/// The unit `[X, Y, Z]` axes of a `CARTESIAN_TRANSFORMATION_OPERATOR_3D`,
+/// derived as ISO 10303-42 `base_axis` does: Z from `axis3` (default +Z), X
+/// from `axis1` projected normal to Z (default +X, or +Y when Z runs along
+/// X), and Y from `axis2` projected normal to Z and then X (falling back to
+/// Z x X when that leaves nothing). The Y axis may have the opposite sign of
+/// Z x X, which makes the frame a mirror; callers that require a proper
+/// rotation reject that determinant.
+pub(crate) fn operator_axes_3d(
+    axis1: Option<Vector3<f64>>,
+    axis2: Option<Vector3<f64>>,
+    axis3: Option<Vector3<f64>>,
+) -> Result<[Vector3<f64>; 3], &'static str> {
+    const UNIT: f64 = 1e-12;
+    let normalize = |v: Vector3<f64>, error: &'static str| -> Result<Vector3<f64>, &'static str> {
+        let norm = v.norm();
+        if norm.is_finite() && norm > UNIT {
+            Ok(v / norm)
+        } else {
+            Err(error)
+        }
+    };
+    let z = normalize(
+        axis3.unwrap_or_else(|| Vector3::new(0.0, 0.0, 1.0)),
+        "zero placement operator third axis",
+    )?;
+    let default_x = if Vector3::new(1.0, 0.0, 0.0).cross(&z).norm() <= UNIT {
+        Vector3::new(0.0, 1.0, 0.0)
+    } else {
+        Vector3::new(1.0, 0.0, 0.0)
+    };
+    let x_hint = axis1.unwrap_or(default_x);
+    let x_projection = x_hint - z * x_hint.dot(&z);
+    let x = normalize(
+        x_projection,
+        "first placement operator axis is parallel to the third",
+    )?;
+    let y_hint = axis2.unwrap_or_else(|| Vector3::new(0.0, 1.0, 0.0));
+    let y_normal = y_hint - z * y_hint.dot(&z);
+    let y_projection = y_normal - x * y_normal.dot(&x);
+    let y = normalize(y_projection, "placement operator second axis is degenerate")
+        .unwrap_or_else(|_| z.cross(&x));
+    Ok([x, y, z])
+}
+
 /// Parses a `CARTESIAN_TRANSFORMATION_OPERATOR_3D` allowing a positive
 /// uniform scale.
 pub(crate) fn parse_similarity_operator(
@@ -1909,8 +1953,9 @@ pub(crate) fn parse_similarity_operator(
         return Err("not a placement operator");
     }
     let params = operator_fields(entity, 5).ok_or("invalid placement operator attributes")?;
-    let axis1 = operator_axis(params.first(), file, Vector3::new(1.0, 0.0, 0.0))?;
-    let axis2 = operator_axis(params.get(1), file, Vector3::new(0.0, 1.0, 0.0))?;
+    let axis1 = operator_axis(params.first(), file)?;
+    let axis2 = operator_axis(params.get(1), file)?;
+    let axis3 = operator_axis(params.get(4), file)?;
     let origin = match params.get(2).and_then(|p| ref_id(Some(p)).ok()) {
         Some(id) => match file.model.point(id) {
             Some(MappedPoint::P3(p)) => *p,
@@ -1923,16 +1968,11 @@ pub(crate) fn parse_similarity_operator(
         Some(Param::Int(value)) => *value as f64,
         _ => 1.0,
     };
-    let axis3 = operator_axis(params.get(4), file, axis1.cross(&axis2))?;
     if !scale.is_finite() || scale <= 0.0 {
         return Err("invalid placement operator scale");
     }
-    for (a, b) in [(axis1, axis2), (axis1, axis3), (axis2, axis3)] {
-        if a.norm() - 1.0 > UNIT || b.norm() - 1.0 > UNIT || a.dot(&b).abs() > UNIT {
-            return Err("non-orthonormal placement operator");
-        }
-    }
-    let rotation = Matrix3::from_columns(&[axis1, axis2, axis3]);
+    let axes = operator_axes_3d(axis1, axis2, axis3)?;
+    let rotation = Matrix3::from_columns(&axes);
     if (rotation.determinant() - 1.0).abs() > UNIT {
         return Err("left-handed placement operator");
     }
@@ -1959,19 +1999,18 @@ pub(crate) fn parse_operator_placement(
     similarity.rigid().ok_or("scaled placement operator")
 }
 
-/// The direction an operator axis slot references, or the default when the
-/// slot is unset.
+/// The direction an operator axis slot references, when present.
 fn operator_axis(
     slot: Option<&Param>,
     file: &MappedFile,
-    default: Vector3<f64>,
-) -> Result<Vector3<f64>, &'static str> {
-    let Some(Param::Reference(id)) = slot else {
-        return Ok(default);
-    };
-    match file.model.direction(*id) {
-        Some(MappedDirection::D3(d)) => Ok(*d),
-        _ => Err("unresolved placement operator axis"),
+) -> Result<Option<Vector3<f64>>, &'static str> {
+    match slot {
+        None | Some(Param::Unset) | Some(Param::Derived) => Ok(None),
+        Some(Param::Reference(id)) => match file.model.direction(*id) {
+            Some(MappedDirection::D3(d)) => Ok(Some(*d)),
+            _ => Err("unresolved placement operator axis"),
+        },
+        _ => Err("invalid placement operator axis"),
     }
 }
 
@@ -2690,6 +2729,56 @@ transformation&shape_representation_relationship"
         entities
     }
 
+    #[test]
+    fn operator_axes_follow_iso_base_axis_projection() {
+        let x = Vector3::new(1.0, 0.0, 0.0);
+        let y = Vector3::new(0.0, 1.0, 0.0);
+        let z = Vector3::new(0.0, 0.0, 1.0);
+        let close = |a: Vector3<f64>, b: Vector3<f64>| (a - b).norm() < 1e-12;
+        let check = |a1: Option<Vector3<f64>>,
+                     a2: Option<Vector3<f64>>,
+                     a3: Option<Vector3<f64>>,
+                     want: [Vector3<f64>; 3]| {
+            let got = operator_axes_3d(a1, a2, a3).expect("axes");
+            for axis in 0..3 {
+                assert!(
+                    close(got[axis], want[axis]),
+                    "{a1:?} {a2:?} {a3:?}: {got:?}"
+                );
+            }
+        };
+        check(None, None, None, [x, y, z]);
+        check(Some(y), None, None, [y, -x, z]);
+        check(Some(x), Some(y), None, [x, y, z]);
+        // Z first; X defaults to +Y when Z runs along X.
+        check(None, None, Some(x), [y, z, x]);
+        check(Some(y), None, Some(x), [y, z, x]);
+        // second_proj_axis uses the given or default Y to set the sign.
+        check(None, Some(-y), Some(-z), [x, -y, -z]);
+        // Skew inputs are projected normal to the earlier axes.
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        check(
+            Some(Vector3::new(1.0, 0.0, 1.0)),
+            Some(Vector3::new(0.0, 1.0, 5.0)),
+            Some(z),
+            [x, y, z],
+        );
+        check(
+            Some(Vector3::new(1.0, 1.0, 0.0)),
+            Some(Vector3::new(0.0, 1.0, 5.0)),
+            Some(z),
+            [Vector3::new(s, s, 0.0), Vector3::new(-s, s, 0.0), z],
+        );
+        // Nothing left of Y falls back to Z x X.
+        check(Some(y), Some(y), Some(z), [y, -x, z]);
+        // A negative-projection Y leaves a mirror frame, which the stable
+        // callers detect from its determinant.
+        let mirror = operator_axes_3d(None, None, Some(-z)).expect("axes");
+        assert!(Matrix3::from_columns(&mirror).determinant() < 0.0);
+        // X parallel to Z cannot define a frame.
+        assert!(operator_axes_3d(Some(x), None, Some(x)).is_err());
+    }
+
     /// A cartesian transformation operator carries the occurrence placement:
     /// unset axes default to x/y/z (translation only), explicit axes give a
     /// rotation, and both occurrences of the shared child resolve.
@@ -2739,6 +2828,53 @@ transformation&shape_representation_relationship"
             .instantiated_bodies(&ocad_math::Tolerances::spike())
             .unwrap();
         assert_eq!(bodies.len(), 4);
+    }
+
+    #[test]
+    fn occurrence_operator_axes_are_projected_per_base_axis() {
+        let mut entities = operator_assembly(&[]);
+        entities.push(dir(103, 0.0, 1.0, 0.0));
+        entities.push(operator_entity(92, Some(103), None, None));
+        entities.push(operator_entity(99, None, None, None));
+        let file = parse(&entities);
+        assert!(file.assembly().rejected_occurrences.is_empty());
+        let occurrence = &file.assembly().occurrences[0];
+        let transform = file.occurrence_transform(occurrence).expect("placement");
+        let rotated = transform.rotation * Vector3::new(1.0, 0.0, 0.0);
+        assert!(
+            (rotated - Vector3::new(0.0, 1.0, 0.0)).norm() < 1e-12,
+            "projected x axis maps x to {rotated}"
+        );
+        let second = transform.rotation * Vector3::new(0.0, 1.0, 0.0);
+        assert!(
+            (second - Vector3::new(-1.0, 0.0, 0.0)).norm() < 1e-12,
+            "derived y axis maps y to {second}"
+        );
+    }
+
+    #[test]
+    fn mirrored_operator_frame_is_rejected() {
+        let mut entities = operator_assembly(&[]);
+        entities.push(dir(103, 0.0, 0.0, -1.0));
+        entities.push(operator_entity(92, None, None, None));
+        // Replace #92 with an operator whose omitted second axis makes the
+        // frame [X, Y, -Z], a mirror.
+        let mut mirror = operator_entity(92, None, None, None);
+        if let Some(Param::Unset) = mirror.params.last() {
+            *mirror.params.last_mut().unwrap() = Param::Reference(103);
+        }
+        for entity in &mut entities {
+            if entity.id == 92 {
+                *entity = mirror.clone();
+            }
+        }
+        let file = parse(&entities);
+        let occurrence = &file.assembly().occurrences[0];
+        assert!(occurrence.placement.is_none());
+        assert_eq!(
+            file.assembly().rejected_occurrences.get(&occurrence.id),
+            Some(&"left-handed placement operator")
+        );
     }
 
     #[test]

@@ -342,10 +342,12 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #16=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','','',$, $, #5, $, $);\n\
 #17=MAPPED_ITEM('triple',#12,#16);\n\
 #18=MAPPED_ITEM('scaled',#12,#15);\n\
+#19=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',$,$,#5,1.,#3);\n\
+#20=MAPPED_ITEM('projected',#12,#19);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
         let file = parse_text(text);
         let mappings = file.mappings();
-        assert_eq!(mappings.mapped_items.len(), 4);
+        assert_eq!(mappings.mapped_items.len(), 5);
         for id in [13u64, 14] {
             let item = mappings
                 .mapped_items
@@ -377,6 +379,19 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(scaled.mapping_target, Some(15));
         assert_eq!(scaled.mapping_origin, Some(4));
         assert_eq!(scaled.mapped_representation, Some(11));
+        let projected = mappings
+            .mapped_items
+            .iter()
+            .find(|item| item.entity_id == 20)
+            .unwrap();
+        let MappingTransform::ThreeD(transform) = projected.transform.unwrap() else {
+            panic!("expected projected-axis operator transform");
+        };
+        let p = transform.apply_point(nalgebra::Point3::new(1.0, 0.0, 0.0));
+        assert!(
+            (p - nalgebra::Point3::new(10.0, 1.0, 0.0)).norm() < 1e-12,
+            "{p:?}"
+        );
 
         let written = crate::mapping_write::write_mapping_step(
             mappings,
