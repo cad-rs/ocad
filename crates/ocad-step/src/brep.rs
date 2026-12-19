@@ -7203,6 +7203,116 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn trimmed_spline_face_volume_survives_step_round_trip() {
+        let mut controls = Vec::new();
+        for j in 0..3 {
+            for i in 0..3 {
+                let x = [0.0, 0.5, 1.0][i];
+                let y = [0.0, 0.5, 1.0][j];
+                let z = if i == 1 && j == 1 { 9.0 } else { 0.0 };
+                controls.push(Vector4::new(x, y, z, 1.0));
+            }
+        }
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let spline =
+            ocad_geom::BSplineSurface::try_new(2, 2, knots.clone(), knots, controls).unwrap();
+        let t = Tolerances::spike();
+        let mut b = BodyBuilder::new();
+        let corners = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        ];
+        let verts: Vec<VertexId> = corners.iter().map(|&p| b.add_vertex(p)).collect();
+        let dirs = [
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(-1.0, 0.0, 0.0),
+            Vector3::new(0.0, -1.0, 0.0),
+        ];
+        let mut edges = Vec::new();
+        for k in 0..4 {
+            let start = corners[k];
+            let end = corners[(k + 1) % 4];
+            let edge = b
+                .add_edge(
+                    Curve3::Line(Line3::try_new(start, dirs[k]).unwrap()),
+                    (0.0, (end - start).norm()),
+                    verts[k],
+                    verts[(k + 1) % 4],
+                    &t,
+                )
+                .unwrap();
+            edges.push(edge);
+        }
+        let top = b
+            .add_face(
+                Surface::Spline(spline),
+                true,
+                vec![Loop {
+                    uses: edges
+                        .iter()
+                        .map(|&edge| EdgeUse {
+                            edge,
+                            sense: Sense::Forward,
+                        })
+                        .collect(),
+                }],
+                &t,
+            )
+            .unwrap();
+        let bottom = b
+            .add_face(
+                Surface::Plane(
+                    Plane::try_new(Point3::origin(), Vector3::x(), Vector3::y()).unwrap(),
+                ),
+                false,
+                vec![Loop {
+                    uses: edges
+                        .iter()
+                        .rev()
+                        .map(|&edge| EdgeUse {
+                            edge,
+                            sense: Sense::Reversed,
+                        })
+                        .collect(),
+                }],
+                &t,
+            )
+            .unwrap();
+        let shell = b
+            .add_shell(
+                vec![
+                    FaceUse {
+                        face: top,
+                        sense: Sense::Forward,
+                    },
+                    FaceUse {
+                        face: bottom,
+                        sense: Sense::Forward,
+                    },
+                ],
+                &t,
+            )
+            .unwrap();
+        b.add_solid(shell).unwrap();
+        let body = b.build();
+        let written =
+            crate::write::write_step(&[&body], &crate::write::StepWriteOptions::default())
+                .expect("write dome solid");
+        assert!(written.contains("B_SPLINE_SURFACE_WITH_KNOTS"));
+        let file = parse_text(&written);
+        let bodies = file.instantiated_bodies(&t).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let volume = ocad_topoalgo::solid_volume(&bodies[0], ocad_topo::SolidId(0), &t).unwrap();
+        assert!(
+            (volume - 1.0).abs() < 1e-8,
+            "roundtrip dome volume {volume}"
+        );
+    }
+
+    #[test]
     fn natural_bounded_spline_surface_builds_a_face() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=CARTESIAN_POINT('',(0.,0.,0.));\n\

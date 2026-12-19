@@ -186,10 +186,10 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
             if is_bilinear_patch(spline) {
                 return bilinear_face_volume(body, use_, spline);
             }
-            if spline.u_period().is_none() || !cancelled_loops_ignoring_degenerate(body, loops)? {
-                return Err(MeasureError::Unsupported);
+            if spline.u_period().is_some() && cancelled_loops_ignoring_degenerate(body, loops)? {
+                return spline_full_face_volume(spline, geometry.sense);
             }
-            spline_full_face_volume(spline, geometry.sense)
+            spline_trimmed_face_volume(body, use_, spline, geometry.sense)
         }
         Surface::Revolution(surface) => revolution_face_volume(body, use_.face, surface),
         Surface::Extrusion(surface) => extrusion_face_volume(body, use_.face, surface),
@@ -562,6 +562,129 @@ fn spline_full_face_volume(
     }
     let sign = if sense { 1.0 } else { -1.0 };
     Ok(sign * total / 3.0)
+}
+
+/// Divergence volume of a trimmed non-planar B-spline face: the boundary
+/// integral of the `u`-antiderivative of `p . (Su x Sv)` along the face
+/// loops (Green's theorem in parameter space), with the antiderivative
+/// integrated by Gauss quadrature split at interior `u` knots and the
+/// parameter speeds solved from the edge derivative. Loops are read in the
+/// surface's parametrization; the face sense selects the outward normal.
+fn spline_trimmed_face_volume(
+    body: &Body,
+    use_: &FaceUse,
+    spline: &ocad_geom::BSplineSurface,
+    sense: bool,
+) -> Result<f64, MeasureError> {
+    let surface = Surface::Spline(spline.clone());
+    let ((u0, u1), (v0, v1)) = spline.domain();
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u1 > u0 && v1 > v0)
+    {
+        return Err(MeasureError::Unsupported);
+    }
+    let order = 8usize;
+    let xs = ocad_math::gauss_points::gauss_points(order);
+    let ws = ocad_math::gauss_points::gauss_weights(order);
+    let density = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        let u = u.clamp(u0, u1);
+        let v = v.clamp(v0, v1);
+        let point = spline.point(u, v).map_err(|_| MeasureError::Missing)?;
+        let du = spline
+            .u_derivative(u, v)
+            .map_err(|_| MeasureError::Missing)?;
+        let dv = spline
+            .v_derivative(u, v)
+            .map_err(|_| MeasureError::Missing)?;
+        Ok(point.coords.dot(&du.cross(&dv)))
+    };
+    let potential = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        if (u - u0).abs() <= 1.0e-15 * (u1 - u0).max(1.0) {
+            return Ok(0.0);
+        }
+        let mut breaks = vec![u0];
+        let mut knots: Vec<f64> = spline
+            .knots_u()
+            .iter()
+            .copied()
+            .filter(|&k| k > u0 && k < u)
+            .collect();
+        knots.sort_by(f64::total_cmp);
+        knots.dedup();
+        breaks.extend(knots);
+        breaks.push(u);
+        let mut total = 0.0;
+        for pair in breaks.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if b <= a {
+                continue;
+            }
+            let mid = 0.5 * (a + b);
+            let half = 0.5 * (b - a);
+            for (&x, &w) in xs.iter().zip(&ws) {
+                total += w * density(mid + half * x, v)? * half;
+            }
+        }
+        Ok(total)
+    };
+    let loops = body
+        .topo()
+        .face_loops(use_.face)
+        .ok_or(MeasureError::Missing)?;
+    let mut integral = 0.0;
+    for loop_ in loops {
+        for edge_use in &loop_.uses {
+            let edge = body
+                .edge(edge_use.edge)
+                .map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            let forward = edge_use.sense.is_forward();
+            let (lo, hi) = if edge.range.0 <= edge.range.1 {
+                (edge.range.0, edge.range.1)
+            } else {
+                (edge.range.1, edge.range.0)
+            };
+            let mut nodes = edge_quadrature(&edge.curve, lo, hi);
+            nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let direction = if forward {
+                (edge.range.1 - edge.range.0).signum()
+            } else {
+                (edge.range.0 - edge.range.1).signum()
+            };
+            if direction < 0.0 {
+                nodes.reverse();
+            }
+            let mut edge_integral = 0.0;
+            for (t, weight) in nodes {
+                let point = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                let dp = edge
+                    .curve
+                    .derivative(t)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (raw_u, raw_v) = surface_to_uv(&surface, point).map_err(domain_map)?;
+                let u = raw_u.clamp(u0, u1);
+                let v = raw_v.clamp(v0, v1);
+                let su = spline
+                    .u_derivative(u, v)
+                    .map_err(|_| MeasureError::Missing)?;
+                let sv = spline
+                    .v_derivative(u, v)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (g00, g01, g11) = (su.dot(&su), su.dot(&sv), sv.dot(&sv));
+                let det = g00 * g11 - g01 * g01;
+                if !det.is_finite() || det <= 1.0e-30 {
+                    return Err(MeasureError::Unsupported);
+                }
+                let (a, b) = (su.dot(&dp), sv.dot(&dp));
+                let dv_dt = (g00 * b - g01 * a) / det;
+                edge_integral += weight * potential(u, v)? * dv_dt;
+            }
+            integral += direction * edge_integral;
+        }
+    }
+    let sign = if sense { 1.0 } else { -1.0 };
+    Ok(sign * integral / 3.0)
 }
 
 /// Whether the patch is a non-rational bilinear patch: degree one in
@@ -2030,6 +2153,99 @@ mod tests {
         let cone = wrap(ocad_build::prim::cone_solid(2.0, 1.0, 3.0).unwrap());
         let volume = solid_volume(&cone, SolidId(0), &tols()).unwrap();
         assert!((volume - 7.0 * pi).abs() < 1e-8, "cone volume {volume}");
+    }
+
+    #[test]
+    fn trimmed_spline_face_volume_matches_exact_integral() {
+        use nalgebra::Vector4;
+        use ocad_geom::BSplineSurface;
+        let mut controls = Vec::new();
+        for j in 0..3 {
+            for i in 0..3 {
+                let x = [0.0, 0.5, 1.0][i];
+                let y = [0.0, 0.5, 1.0][j];
+                let z = if i == 1 && j == 1 { 9.0 } else { 0.0 };
+                controls.push(Vector4::new(x, y, z, 1.0));
+            }
+        }
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let spline = BSplineSurface::try_new(2, 2, knots.clone(), knots, controls).unwrap();
+        let mut b = BodyBuilder::new();
+        let corners = [
+            point![0.0, 0.0, 0.0],
+            point![1.0, 0.0, 0.0],
+            point![1.0, 1.0, 0.0],
+            point![0.0, 1.0, 0.0],
+        ];
+        let verts: Vec<VertexId> = corners.iter().map(|&p| b.add_vertex(p)).collect();
+        let dirs = [X, Y, -X, -Y];
+        let mut edges = Vec::new();
+        for k in 0..4 {
+            let start = corners[k];
+            let end = corners[(k + 1) % 4];
+            let edge = b
+                .add_edge(
+                    Curve3::Line(Line3::try_new(start, dirs[k]).unwrap()),
+                    (0.0, (end - start).norm()),
+                    verts[k],
+                    verts[(k + 1) % 4],
+                    &tols(),
+                )
+                .unwrap();
+            edges.push(edge);
+        }
+        let top = b
+            .add_face(
+                Surface::Spline(spline),
+                true,
+                vec![Loop {
+                    uses: (0..4)
+                        .map(|k| EdgeUse {
+                            edge: edges[k],
+                            sense: Sense::Forward,
+                        })
+                        .collect(),
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let bottom = b
+            .add_face(
+                Surface::Plane(Plane::try_new(point![0.0, 0.0, 0.0], X, Y).unwrap()),
+                false,
+                vec![Loop {
+                    uses: (0..4)
+                        .rev()
+                        .map(|k| EdgeUse {
+                            edge: edges[k],
+                            sense: Sense::Reversed,
+                        })
+                        .collect(),
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let shell = b
+            .add_shell(
+                vec![
+                    FaceUse {
+                        face: top,
+                        sense: Sense::Forward,
+                    },
+                    FaceUse {
+                        face: bottom,
+                        sense: Sense::Forward,
+                    },
+                ],
+                &tols(),
+            )
+            .unwrap();
+        let solid = b.add_solid(shell).unwrap();
+        let body = b.build();
+        let volume = solid_volume(&body, solid, &tols()).unwrap();
+        assert!((volume - 1.0).abs() < 1e-8, "dome volume {volume}");
+        let area = solid_area(&body, solid, &tols()).unwrap();
+        assert!(area > 2.0, "dome area {area}");
     }
 
     #[test]
