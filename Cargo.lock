@@ -383,6 +383,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocad-hlr"
+version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "ocad-brep",
+ "ocad-build",
+ "ocad-geom",
+ "ocad-math",
+ "ocad-tess",
+ "ocad-topo",
+ "ocad-topoalgo",
+ "thiserror",
+]
+
+[[package]]
 name = "ocad-host"
 version = "0.1.0"
 

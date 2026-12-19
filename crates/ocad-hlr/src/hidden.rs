@@ -1,0 +1,882 @@
+//! View-dependent hidden-line classification for B-rep strokes (E-08).
+//!
+//! The caller supplies projected strokes (edges, silhouettes) as model-space
+//! polylines; this module splits them where their projections cross and
+//! classifies every piece by a ray toward the eye against the trimmed faces
+//! of the scene bodies. A piece is [`HlrVisibility::Visible`] when the ray
+//! reaches the viewer without meeting a face, [`HlrVisibility::Hidden`] when
+//! it meets one, and [`HlrVisibility::Uncertain`] when a face or ray cannot
+//! be decided cleanly. The rules follow the reference's exact hidden-line
+//! pipeline (docs/competitor-survey.md §7), without boolean operations.
+//!
+//! Kernel crate: pure computation (chapter 6, rule 4), deterministic and
+//! without threads.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nalgebra::{Point3, Vector3};
+use ocad_brep::Body;
+use ocad_math::Tolerances;
+use ocad_topo::{EdgeId, FaceId};
+
+use ocad_topoalgo::classify::{ClassifyError, ray_face_hits};
+use ocad_topoalgo::domain::DomainSide;
+
+/// A hidden-line failure.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum HlrError {
+    /// A view, stroke or parameter is invalid.
+    #[error("invalid hidden-line parameter: {0}")]
+    InvalidParameter(&'static str),
+    /// A stroke refers to a body index outside the scene.
+    #[error("stroke body index is out of range")]
+    InvalidBody,
+    /// A referenced topology entity has no bound geometry.
+    #[error("entity has no bound geometry")]
+    Missing,
+    /// A face carrier is outside the exact ray-classification set.
+    #[error("hidden-line classification does not support this geometry")]
+    Unsupported,
+}
+
+impl From<ClassifyError> for HlrError {
+    fn from(error: ClassifyError) -> Self {
+        match error {
+            ClassifyError::Missing => Self::Missing,
+            ClassifyError::Unsupported | ClassifyError::Undecidable => Self::Unsupported,
+        }
+    }
+}
+
+/// The view plane and projection used by hidden-line classification.
+///
+/// A parallel view looks along `direction` (from the eye into the scene)
+/// with `up` the approximate screen-up direction. A perspective view looks
+/// from `eye` toward `target` with `up` the approximate screen-up direction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HlrView {
+    right: Vector3<f64>,
+    up: Vector3<f64>,
+    forward: Vector3<f64>,
+    eye: Option<Point3<f64>>,
+    scale: f64,
+}
+
+impl HlrView {
+    /// A parallel view along `direction` (from the eye into the scene).
+    ///
+    /// # Errors
+    /// [`HlrError::InvalidParameter`] when `direction` or `up` is zero or
+    /// parallel to it.
+    pub fn parallel(direction: Vector3<f64>, up: Vector3<f64>) -> Result<Self, HlrError> {
+        let forward = unit(direction, "view direction")?;
+        let right = perpendicular_frame(forward, up)?;
+        let up = right.cross(&forward);
+        Ok(Self {
+            right,
+            up,
+            forward,
+            eye: None,
+            scale: 1.0,
+        })
+    }
+
+    /// A perspective view from `eye` toward `target`.
+    ///
+    /// # Errors
+    /// [`HlrError::InvalidParameter`] when `eye` and `target` coincide, or
+    /// when `up` is zero or parallel to the sight line.
+    pub fn perspective(
+        eye: Point3<f64>,
+        target: Point3<f64>,
+        up: Vector3<f64>,
+    ) -> Result<Self, HlrError> {
+        if !eye.coords.iter().all(|x| x.is_finite()) || !target.coords.iter().all(|x| x.is_finite())
+        {
+            return Err(HlrError::InvalidParameter("perspective eye or target"));
+        }
+        let sight = target - eye;
+        let distance = sight.norm();
+        if distance <= f64::EPSILON {
+            return Err(HlrError::InvalidParameter("perspective eye and target"));
+        }
+        let forward = sight / distance;
+        let right = perpendicular_frame(forward, up)?;
+        let up = right.cross(&forward);
+        Ok(Self {
+            right,
+            up,
+            forward,
+            eye: Some(eye),
+            scale: distance,
+        })
+    }
+
+    /// Projects `p` to view-plane coordinates, or `None` when a perspective
+    /// point lies at or behind the eye plane.
+    pub fn project(&self, p: Point3<f64>) -> Option<[f64; 2]> {
+        if let Some(eye) = self.eye {
+            let w = p - eye;
+            let depth = w.dot(&self.forward);
+            if depth <= 0.0 {
+                return None;
+            }
+            Some([
+                w.dot(&self.right) / depth * self.scale,
+                w.dot(&self.up) / depth * self.scale,
+            ])
+        } else {
+            Some([p.coords.dot(&self.right), p.coords.dot(&self.up)])
+        }
+    }
+
+    /// Unit direction from `p` toward the eye, or `None` when `p` is the
+    /// perspective eye.
+    pub fn toward_eye(&self, p: Point3<f64>) -> Option<Vector3<f64>> {
+        match self.eye {
+            Some(eye) => {
+                let v = eye - p;
+                let len = v.norm();
+                if len <= f64::EPSILON {
+                    None
+                } else {
+                    Some(v / len)
+                }
+            }
+            None => Some(-self.forward),
+        }
+    }
+
+    /// Whether this is a parallel view.
+    pub fn is_parallel(&self) -> bool {
+        self.eye.is_none()
+    }
+
+    /// The parallel direction (from the eye into the scene), if parallel.
+    pub fn parallel_direction(&self) -> Option<Vector3<f64>> {
+        self.eye.is_none().then_some(self.forward)
+    }
+
+    /// The perspective eye point, if perspective.
+    pub fn eye(&self) -> Option<Point3<f64>> {
+        self.eye
+    }
+}
+
+fn unit(v: Vector3<f64>, what: &'static str) -> Result<Vector3<f64>, HlrError> {
+    if !v.iter().all(|x| x.is_finite()) {
+        return Err(HlrError::InvalidParameter(what));
+    }
+    let len = v.norm();
+    if len <= f64::EPSILON {
+        return Err(HlrError::InvalidParameter(what));
+    }
+    Ok(v / len)
+}
+
+fn perpendicular_frame(forward: Vector3<f64>, up: Vector3<f64>) -> Result<Vector3<f64>, HlrError> {
+    let up = unit(up, "view up direction")?;
+    let right = forward.cross(&up);
+    let len = right.norm();
+    if len <= f64::EPSILON {
+        return Err(HlrError::InvalidParameter("view up direction"));
+    }
+    Ok(right / len)
+}
+
+/// What a stroke comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlrSource {
+    /// An edge of its body.
+    Edge(EdgeId),
+    /// The silhouette of a face of its body.
+    Face(FaceId),
+}
+
+/// How a stroke reads in a drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlrLineKind {
+    /// A boundary or crease edge of the model.
+    Sharp,
+    /// An edge between tangent faces.
+    Smooth,
+    /// A face silhouette where the surface turns away from the viewer.
+    Outline,
+}
+
+/// Whether a piece is seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlrVisibility {
+    /// Seen by the viewer.
+    Visible,
+    /// Hidden behind a face.
+    Hidden,
+    /// Not decided: a face or ray was grazing or unsupported.
+    Uncertain,
+}
+
+/// One stroke entering hidden-line classification.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HlrStroke {
+    /// Index into the scene's body slice.
+    pub body: usize,
+    /// The edge or face the stroke comes from.
+    pub source: HlrSource,
+    /// The stroke's drawing role.
+    pub kind: HlrLineKind,
+    /// Model-space polyline points.
+    pub points: Vec<Point3<f64>>,
+    /// Whether the last point connects back to the first.
+    pub closed: bool,
+}
+
+/// Hidden-line controls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HlrParams {
+    /// Chord/point tolerance used for near-coincidence and ray skin.
+    pub tolerance: f64,
+    /// Scalar tolerance policy for domain and ray decisions.
+    pub tolerances: Tolerances,
+}
+
+impl Default for HlrParams {
+    fn default() -> Self {
+        Self {
+            tolerance: 0.01,
+            tolerances: Tolerances::spike(),
+        }
+    }
+}
+
+impl HlrParams {
+    /// Builds parameters with the given linear tolerance and strict scalar
+    /// tolerance policy.
+    pub const fn new(tolerance: f64) -> Self {
+        Self {
+            tolerance,
+            tolerances: Tolerances::spike(),
+        }
+    }
+}
+
+/// One visible, hidden or uncertain stretch of a stroke.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HlrCurve {
+    /// Index into the scene's body slice.
+    pub body: usize,
+    /// The edge or face the stroke comes from.
+    pub source: HlrSource,
+    /// The stroke's drawing role.
+    pub kind: HlrLineKind,
+    /// Whether this stretch is seen.
+    pub visibility: HlrVisibility,
+    /// Model-space points along the stretch.
+    pub points: Vec<[f64; 3]>,
+    /// View-plane coordinates paired with `points`.
+    pub screen: Vec<[f64; 2]>,
+}
+
+/// Classifies the projected strokes of a scene into visible, hidden and
+/// uncertain stretches.
+///
+/// Strokes are split where their 2D projections cross or touch, and then
+/// each piece is classified by a ray toward the eye against every face of
+/// every scene body. Pieces whose visibility changes inside them are refined
+/// by deterministic sampling and subdivision. Output order follows the input
+/// stroke order and then parameter order within each stroke.
+///
+/// # Errors
+/// [`HlrError`] for invalid view/parameters, out-of-range body indices or a
+/// missing bound entity.
+pub fn hidden_lines(
+    bodies: &[&Body],
+    view: &HlrView,
+    strokes: &[HlrStroke],
+    params: &HlrParams,
+) -> Result<Vec<HlrCurve>, HlrError> {
+    if !params.tolerance.is_finite() || params.tolerance <= 0.0 {
+        return Err(HlrError::InvalidParameter("hidden-line tolerance"));
+    }
+    if !params.tolerances.linear.is_finite() || params.tolerances.linear < 0.0 {
+        return Err(HlrError::InvalidParameter("hidden-line linear tolerance"));
+    }
+    if !params.tolerances.angular.is_finite() || params.tolerances.angular < 0.0 {
+        return Err(HlrError::InvalidParameter("hidden-line angular tolerance"));
+    }
+    let edge_faces = bodies
+        .iter()
+        .map(|body| body_edge_faces(body))
+        .collect::<Vec<_>>();
+    let mut data = Vec::with_capacity(strokes.len());
+    for stroke in strokes {
+        bodies.get(stroke.body).ok_or(HlrError::InvalidBody)?;
+        let own_faces = match stroke.source {
+            HlrSource::Edge(edge) => edge_faces[stroke.body]
+                .get(edge.0 as usize)
+                .cloned()
+                .unwrap_or_default(),
+            HlrSource::Face(face) => vec![face],
+        };
+        if let Some(prepared) = prepare_stroke(stroke, own_faces, view, params) {
+            data.push(prepared);
+        }
+    }
+    let cuts = crossings(&data, params);
+    let mut out = Vec::new();
+    for (stroke, cuts) in data.iter().zip(cuts) {
+        let mut pieces = Vec::new();
+        let mut sorted = cuts;
+        sorted.sort_by(f64::total_cmp);
+        sorted.dedup_by(|a, b| (*a - *b).abs() <= cut_epsilon(stroke, params));
+        for pair in sorted.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if b - a <= cut_epsilon(stroke, params) {
+                continue;
+            }
+            refine_visibility(stroke, a, b, 0, bodies, view, params, &mut pieces)?;
+        }
+        let mut runs: Vec<(f64, f64, HlrVisibility)> = Vec::new();
+        for (a, b, visibility) in pieces {
+            match runs.last_mut() {
+                Some(last) if last.1 == a && last.2 == visibility => last.1 = b,
+                _ => runs.push((a, b, visibility)),
+            }
+        }
+        for (a, b, visibility) in runs {
+            let (points, screen) = stroke_points(stroke, a, b);
+            out.push(HlrCurve {
+                body: stroke.body,
+                source: stroke.source,
+                kind: stroke.kind,
+                visibility,
+                points,
+                screen,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The faces incident to each edge of `body`, in topology face order.
+fn body_edge_faces(body: &Body) -> Vec<Vec<FaceId>> {
+    let edge_count = body.topo().len_edges();
+    let face_count = body.topo().len_faces();
+    let mut out = vec![Vec::new(); edge_count];
+    for fi in 0..face_count {
+        let face = FaceId(fi as u32);
+        let loops = body
+            .topo()
+            .face_loops(face)
+            .into_iter()
+            .flatten()
+            .chain(body.topo().face_internal_loops(face).into_iter().flatten());
+        for lp in loops {
+            for use_ in &lp.uses {
+                if let Some(faces) = out.get_mut(use_.edge.0 as usize)
+                    && !faces.contains(&face)
+                {
+                    faces.push(face);
+                }
+            }
+        }
+    }
+    out
+}
+
+struct PreparedStroke {
+    body: usize,
+    source: HlrSource,
+    kind: HlrLineKind,
+    points: Vec<Point3<f64>>,
+    screen: Vec<[f64; 2]>,
+    cum: Vec<f64>,
+    own_faces: Vec<FaceId>,
+}
+
+impl PreparedStroke {
+    fn total(&self) -> f64 {
+        self.cum.last().copied().unwrap_or(0.0)
+    }
+
+    fn at(&self, s: f64) -> (Point3<f64>, [f64; 2]) {
+        let total = self.total();
+        if total <= 0.0 || self.points.is_empty() {
+            let p = self.points.first().copied().unwrap_or_else(Point3::origin);
+            return (p, self.screen.first().copied().unwrap_or([0.0, 0.0]));
+        }
+        let s = s.clamp(0.0, total);
+        let last = self.points.len() - 2;
+        let k = match self.cum.binary_search_by(|probe| probe.total_cmp(&s)) {
+            Ok(index) if index < self.points.len() - 1 => index,
+            Ok(_) => last,
+            Err(index) => index.saturating_sub(1).min(last),
+        };
+        let span = self.cum[k + 1] - self.cum[k];
+        let f = if span > 0.0 {
+            ((s - self.cum[k]) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let p = self.points[k] + (self.points[k + 1] - self.points[k]) * f;
+        let a = self.screen[k];
+        let b = self.screen[k + 1];
+        (p, [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f])
+    }
+}
+
+fn prepare_stroke(
+    stroke: &HlrStroke,
+    own_faces: Vec<FaceId>,
+    view: &HlrView,
+    params: &HlrParams,
+) -> Option<PreparedStroke> {
+    if stroke.points.is_empty() {
+        return None;
+    }
+    let near = params.tolerance.max(params.tolerances.linear);
+    let mut points = stroke.points.clone();
+    if stroke.closed && points.len() >= 2 {
+        let first = points[0];
+        let last = *points.last()?;
+        if (first - last).norm() > near {
+            points.push(first);
+        }
+    }
+    if points.len() < 2 {
+        return None;
+    }
+    let screen = points
+        .iter()
+        .map(|p| view.project(*p))
+        .collect::<Option<Vec<_>>>()?;
+    let mut cum = Vec::with_capacity(screen.len());
+    cum.push(0.0);
+    let mut total = 0.0;
+    for w in screen.windows(2) {
+        total += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+        cum.push(total);
+    }
+    if total <= params.tolerances.linear {
+        return None;
+    }
+    Some(PreparedStroke {
+        body: stroke.body,
+        source: stroke.source,
+        kind: stroke.kind,
+        points,
+        screen,
+        cum,
+        own_faces,
+    })
+}
+
+fn cut_epsilon(stroke: &PreparedStroke, params: &HlrParams) -> f64 {
+    1.0e-12 * stroke.total().max(1.0) + params.tolerances.linear
+}
+
+struct Segment {
+    stroke: usize,
+    index: usize,
+    a: [f64; 2],
+    b: [f64; 2],
+    len: f64,
+}
+
+fn crossings(strokes: &[PreparedStroke], params: &HlrParams) -> Vec<Vec<f64>> {
+    let mut cuts: Vec<Vec<f64>> = strokes
+        .iter()
+        .map(|stroke| vec![0.0, stroke.total()])
+        .collect();
+    let mut segments = Vec::new();
+    for (si, stroke) in strokes.iter().enumerate() {
+        for k in 0..stroke.points.len().saturating_sub(1) {
+            let a = stroke.screen[k];
+            let b = stroke.screen[k + 1];
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            if len > params.tolerances.linear {
+                segments.push(Segment {
+                    stroke: si,
+                    index: k,
+                    a,
+                    b,
+                    len,
+                });
+            }
+        }
+    }
+    if segments.len() < 2 {
+        return cuts;
+    }
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    for seg in &segments {
+        for p in [seg.a, seg.b] {
+            lo[0] = lo[0].min(p[0]);
+            lo[1] = lo[1].min(p[1]);
+            hi[0] = hi[0].max(p[0]);
+            hi[1] = hi[1].max(p[1]);
+        }
+    }
+    let n = ((segments.len() as f64).sqrt().ceil() as usize).clamp(1, 256);
+    let width = (hi[0] - lo[0]).max(params.tolerances.linear.max(1.0e-12));
+    let height = (hi[1] - lo[1]).max(params.tolerances.linear.max(1.0e-12));
+    let cell = (width.max(height) / n as f64).max(1.0e-12);
+    let nx = ((width / cell).ceil() as usize).max(1);
+    let ny = ((height / cell).ceil() as usize).max(1);
+    let cell_of = |p: [f64; 2]| -> (i64, i64) {
+        (
+            (((p[0] - lo[0]) / cell).floor() as i64).clamp(0, nx as i64 - 1),
+            (((p[1] - lo[1]) / cell).floor() as i64).clamp(0, ny as i64 - 1),
+        )
+    };
+    let mut grid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    for (index, seg) in segments.iter().enumerate() {
+        let (i0, j0) = cell_of([seg.a[0].min(seg.b[0]), seg.a[1].min(seg.b[1])]);
+        let (i1, j1) = cell_of([seg.a[0].max(seg.b[0]), seg.a[1].max(seg.b[1])]);
+        for i in i0..=i1 {
+            for j in j0..=j1 {
+                grid.entry((i, j)).or_default().push(index);
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for cell_segments in grid.values() {
+        for x in 0..cell_segments.len() {
+            for y in x + 1..cell_segments.len() {
+                let a = cell_segments[x];
+                let b = cell_segments[y];
+                let key = if a < b { (a, b) } else { (b, a) };
+                if !seen.insert(key) {
+                    continue;
+                }
+                let (sa, sb) = (&segments[a], &segments[b]);
+                if sa.stroke == sb.stroke {
+                    continue;
+                }
+                let (fa, fb) = intersect_segments(sa.a, sa.b, sb.a, sb.b, params);
+                for f in fa {
+                    let s = strokes[sa.stroke].cum[sa.index] + f * sa.len;
+                    cuts[sa.stroke].push(s);
+                }
+                for f in fb {
+                    let s = strokes[sb.stroke].cum[sb.index] + f * sb.len;
+                    cuts[sb.stroke].push(s);
+                }
+            }
+        }
+    }
+    cuts
+}
+
+fn intersect_segments(
+    a0: [f64; 2],
+    a1: [f64; 2],
+    b0: [f64; 2],
+    b1: [f64; 2],
+    params: &HlrParams,
+) -> (Vec<f64>, Vec<f64>) {
+    let r = [a1[0] - a0[0], a1[1] - a0[1]];
+    let s = [b1[0] - b0[0], b1[1] - b0[1]];
+    let rl = r[0].hypot(r[1]);
+    let sl = s[0].hypot(s[1]);
+    if rl <= params.tolerances.linear || sl <= params.tolerances.linear {
+        return (Vec::new(), Vec::new());
+    }
+    let den = cross2(r, s);
+    let w = [b0[0] - a0[0], b0[1] - a0[1]];
+    if den.abs() > 1.0e-12 * rl * sl {
+        let fa = cross2(w, s) / den;
+        let fb = cross2(w, r) / den;
+        let eps_fa = 1.0e-12 / rl;
+        let eps_fb = 1.0e-12 / sl;
+        if (-eps_fa..=1.0 + eps_fa).contains(&fa) && (-eps_fb..=1.0 + eps_fb).contains(&fb) {
+            let mut ca = Vec::new();
+            let mut cb = Vec::new();
+            if (0.0..1.0).contains(&fa) {
+                ca.push(fa);
+            }
+            if (0.0..1.0).contains(&fb) {
+                cb.push(fb);
+            }
+            return (ca, cb);
+        }
+        return (Vec::new(), Vec::new());
+    }
+    let tol = params.tolerance.max(params.tolerances.linear);
+    if cross2(r, w).abs() / rl > tol {
+        return (Vec::new(), Vec::new());
+    }
+    let mut ca = Vec::new();
+    let mut cb = Vec::new();
+    for p in [b0, b1] {
+        let f = ((p[0] - a0[0]) * r[0] + (p[1] - a0[1]) * r[1]) / (rl * rl);
+        if (0.0..1.0).contains(&f) {
+            ca.push(f);
+        }
+    }
+    for p in [a0, a1] {
+        let f = ((p[0] - b0[0]) * s[0] + (p[1] - b0[1]) * s[1]) / (sl * sl);
+        if (0.0..1.0).contains(&f) {
+            cb.push(f);
+        }
+    }
+    (ca, cb)
+}
+
+fn cross2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+fn visibility_at(
+    stroke: &PreparedStroke,
+    s: f64,
+    bodies: &[&Body],
+    view: &HlrView,
+    params: &HlrParams,
+) -> Result<HlrVisibility, HlrError> {
+    let (p, _) = stroke.at(s);
+    let Some(direction) = view.toward_eye(p) else {
+        return Ok(HlrVisibility::Uncertain);
+    };
+    let skin = params.tolerance.max(params.tolerances.linear);
+    let origin = p + direction * skin;
+    let mut uncertain = false;
+    for (bi, body) in bodies.iter().enumerate() {
+        for fi in 0..body.topo().len_faces() {
+            let face = FaceId(fi as u32);
+            let hits = match ray_face_hits(body, face, origin, direction, &params.tolerances) {
+                Ok(hits) => hits,
+                Err(ClassifyError::Unsupported | ClassifyError::Undecidable) => {
+                    uncertain = true;
+                    continue;
+                }
+                Err(ClassifyError::Missing) => return Err(HlrError::Missing),
+            };
+            let own = bi == stroke.body && stroke.own_faces.contains(&face);
+            for hit in &hits.hits {
+                if hit.side != DomainSide::Inside || hit.distance <= 0.0 {
+                    continue;
+                }
+                if own && hit.distance <= skin {
+                    continue;
+                }
+                return Ok(HlrVisibility::Hidden);
+            }
+            if hits.grazing && !(own && hits.hits.iter().all(|h| h.distance <= skin)) {
+                uncertain = true;
+            }
+        }
+    }
+    Ok(if uncertain {
+        HlrVisibility::Uncertain
+    } else {
+        HlrVisibility::Visible
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_visibility(
+    stroke: &PreparedStroke,
+    a: f64,
+    b: f64,
+    depth: usize,
+    bodies: &[&Body],
+    view: &HlrView,
+    params: &HlrParams,
+    out: &mut Vec<(f64, f64, HlrVisibility)>,
+) -> Result<(), HlrError> {
+    let epsilon = cut_epsilon(stroke, params);
+    if b - a <= epsilon {
+        return Ok(());
+    }
+    let span = b - a;
+    let samples = [0.25, 0.5, 0.75];
+    let mut first = None;
+    let mut uniform = true;
+    for f in samples {
+        let visibility = visibility_at(stroke, a + span * f, bodies, view, params)?;
+        match first {
+            Some(v) if v != visibility => uniform = false,
+            None => first = Some(visibility),
+            _ => {}
+        }
+    }
+    if uniform || depth >= 10 || span <= epsilon * 8.0 {
+        out.push((a, b, first.unwrap_or(HlrVisibility::Uncertain)));
+        return Ok(());
+    }
+    let mid = 0.5 * (a + b);
+    refine_visibility(stroke, a, mid, depth + 1, bodies, view, params, out)?;
+    refine_visibility(stroke, mid, b, depth + 1, bodies, view, params, out)
+}
+
+fn stroke_points(stroke: &PreparedStroke, a: f64, b: f64) -> (Vec<[f64; 3]>, Vec<[f64; 2]>) {
+    let mut params = vec![a];
+    for &s in &stroke.cum {
+        if s > a && s < b {
+            params.push(s);
+        }
+    }
+    params.push(b);
+    params.sort_by(f64::total_cmp);
+    params.dedup_by(|x, y| (*x - *y).abs() <= 1.0e-12 * b.max(1.0));
+    let mut points = Vec::with_capacity(params.len());
+    let mut screen = Vec::with_capacity(params.len());
+    for s in params {
+        let (p, q) = stroke.at(s);
+        points.push([p.x, p.y, p.z]);
+        screen.push(q);
+    }
+    (points, screen)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use ocad_build::prim;
+    use ocad_topo::EdgeId;
+
+    fn box_edges(body: &Body) -> Vec<HlrStroke> {
+        let mut out = Vec::new();
+        for i in 0..body.topo().len_edges() {
+            let edge = EdgeId(i as u32);
+            let geometry = body.edge(edge).unwrap();
+            let (t0, t1) = geometry.range;
+            let p0 = geometry.curve.point(t0).unwrap();
+            let p1 = geometry.curve.point(t1).unwrap();
+            out.push(HlrStroke {
+                body: 0,
+                source: HlrSource::Edge(edge),
+                kind: HlrLineKind::Sharp,
+                points: vec![p0, p1],
+                closed: false,
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn view_rejects_degenerate_parameters() {
+        assert!(HlrView::parallel(Vector3::zeros(), Vector3::y()).is_err());
+        assert!(HlrView::parallel(Vector3::z(), Vector3::z()).is_err());
+        assert!(HlrView::perspective(Point3::origin(), Point3::origin(), Vector3::y()).is_err());
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        assert_eq!(
+            view.project(Point3::new(1.0, 2.0, 3.0)).unwrap(),
+            [1.0, 2.0]
+        );
+        assert_eq!(view.toward_eye(Point3::origin()).unwrap(), Vector3::z());
+    }
+
+    #[test]
+    fn box_oblique_view_has_visible_edges_and_three_hidden_edges() {
+        let body = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let view = HlrView::parallel(Vector3::new(-1.0, -1.0, -1.0), Vector3::z()).unwrap();
+        let strokes = box_edges(&body);
+        let curves = hidden_lines(&[&body], &view, &strokes, &HlrParams::new(1.0e-4)).unwrap();
+        let mut visible = 0;
+        let mut hidden = 0;
+        for curve in &curves {
+            assert_ne!(curve.visibility, HlrVisibility::Uncertain);
+            match curve.visibility {
+                HlrVisibility::Visible => visible += 1,
+                HlrVisibility::Hidden => hidden += 1,
+                HlrVisibility::Uncertain => {}
+            }
+        }
+        assert_eq!(visible, 9, "nine edges are visible");
+        assert_eq!(hidden, 3, "the three far-corner edges are hidden");
+    }
+
+    #[test]
+    fn a_front_box_hides_edges_of_a_box_behind_it() {
+        let front = prim::box_solid([-1.0, -1.0, 2.0], 4.0, 4.0, 1.0).unwrap();
+        let rear = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        let mut strokes = box_edges(&rear);
+        for stroke in &mut strokes {
+            stroke.body = 1;
+        }
+        // One horizontal rear edge runs completely behind the front box.
+        let target = strokes
+            .iter()
+            .enumerate()
+            .find(|(_, s)| {
+                let p0 = s.points[0];
+                let p1 = s.points[1];
+                (p0.z - p1.z).abs() < 1.0e-9
+            })
+            .map(|(i, _)| i)
+            .unwrap();
+        let curves =
+            hidden_lines(&[&front, &rear], &view, &strokes, &HlrParams::new(1.0e-4)).unwrap();
+        let target_curves: Vec<_> = curves.iter().filter(|c| c.body == 1).collect();
+        assert!(
+            target_curves
+                .iter()
+                .filter(|c| c.source == strokes[target].source)
+                .all(|c| c.visibility == HlrVisibility::Hidden),
+            "rear edge should be hidden by the front box"
+        );
+    }
+
+    #[test]
+    fn perspective_box_keeps_front_visible_and_back_hidden() {
+        let body = prim::box_solid([-0.5, -0.5, -0.5], 1.0, 1.0, 1.0).unwrap();
+        let view = HlrView::perspective(Point3::new(3.0, 2.0, 4.0), Point3::origin(), Vector3::z())
+            .unwrap();
+        let strokes = box_edges(&body);
+        let curves = hidden_lines(&[&body], &view, &strokes, &HlrParams::new(1.0e-4)).unwrap();
+        let hidden = curves
+            .iter()
+            .filter(|c| c.visibility == HlrVisibility::Hidden)
+            .count();
+        let visible = curves
+            .iter()
+            .filter(|c| c.visibility == HlrVisibility::Visible)
+            .count();
+        assert_eq!(hidden, 3);
+        assert_eq!(visible, 9);
+    }
+
+    #[test]
+    fn crossing_projected_strokes_split_at_the_crossing() {
+        let body = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        let params = HlrParams::new(1.0e-4);
+        let strokes = vec![
+            HlrStroke {
+                body: 0,
+                source: HlrSource::Edge(EdgeId(0)),
+                kind: HlrLineKind::Sharp,
+                points: vec![Point3::new(-1.0, 0.5, 2.0), Point3::new(2.0, 0.5, 2.0)],
+                closed: false,
+            },
+            HlrStroke {
+                body: 0,
+                source: HlrSource::Edge(EdgeId(1)),
+                kind: HlrLineKind::Sharp,
+                points: vec![Point3::new(0.5, -1.0, 2.0), Point3::new(0.5, 2.0, 2.0)],
+                closed: false,
+            },
+        ];
+        let prepared: Vec<_> = strokes
+            .iter()
+            .map(|stroke| prepare_stroke(stroke, Vec::new(), &view, &params).unwrap())
+            .collect();
+        let cuts = crossings(&prepared, &params);
+        for cut_list in &cuts {
+            let mut sorted = cut_list.clone();
+            sorted.sort_by(f64::total_cmp);
+            assert_eq!(sorted.len(), 3, "crossing cuts each stroke once");
+            let mid = prepared[0].at(sorted[1]).1;
+            assert!((mid[0] - 0.5).abs() < 1.0e-9 && (mid[1] - 0.5).abs() < 1.0e-9);
+        }
+        let curves = hidden_lines(&[&body], &view, &strokes, &params).unwrap();
+        assert_eq!(curves.len(), 2, "equal-visibility pieces merge back");
+        for curve in &curves {
+            assert_eq!(curve.visibility, HlrVisibility::Visible);
+        }
+    }
+}

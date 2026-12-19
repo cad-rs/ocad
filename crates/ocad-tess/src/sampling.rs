@@ -50,7 +50,7 @@ fn outward_normal_at(body: &Body, face: FaceId, p: Point3<f64>) -> Option<Vector
     Some(n / norm)
 }
 
-fn classify_edge(body: &Body, edge_id: EdgeId, uses: &[FaceId]) -> EdgeClass {
+pub(crate) fn classify_edge(body: &Body, edge_id: EdgeId, uses: &[FaceId]) -> EdgeClass {
     let Ok(geometry) = body.edge(edge_id) else {
         return EdgeClass::Boundary;
     };

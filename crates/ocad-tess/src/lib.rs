@@ -193,6 +193,24 @@ pub(crate) fn to_array(p: Point3<f64>) -> [f64; 3] {
     [p.x, p.y, p.z]
 }
 
+/// Classifies every edge of `body` for line display (T-05), in topology
+/// edge order.
+pub fn edge_classes(body: &Body) -> Vec<EdgeClass> {
+    let uses = sampling::edge_face_uses(body);
+    (0..body.topo().len_edges())
+        .map(|index| {
+            let edge = EdgeId(index as u32);
+            let faces: Vec<FaceId> = uses
+                .get(index)
+                .into_iter()
+                .flatten()
+                .map(|(face, _)| *face)
+                .collect();
+            sampling::classify_edge(body, edge, &faces)
+        })
+        .collect()
+}
+
 impl BodyMesh {
     /// Number of triangles of `face`.
     pub fn face_triangle_count(&self, face: FaceId) -> usize {

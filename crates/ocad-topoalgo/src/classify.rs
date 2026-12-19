@@ -12,7 +12,7 @@ use ocad_topo::SolidId;
 
 use crate::domain::{
     DomainError, DomainSide, SweptFaceDomain, point_in_domain, surface_to_uv,
-    swept_ray_carrier_hits, swept_surface_distance,
+    swept_ray_carrier_hits, swept_surface_distance, uv_to_surface_point,
 };
 
 /// Classification result.
@@ -86,53 +86,116 @@ fn surface_distance(surface: &ocad_brep::Surface, p: Point3<f64>) -> Result<f64,
     }
 }
 
-/// One ray-face crossing count, or degenerate. A domain-level grazing
-/// (tangent-level plane hit, ray along a ruling) marks the *ray*
-/// degenerate — the reference classifier
-/// discards such rays and retries the next direction — so it comes back
-/// as `Err(())`, not as a hard error.
-fn ray_face_crossings(
+/// One ray-face crossing with its carrier point and domain side.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RayFaceHit {
+    /// Ray parameter (distance for a unit direction).
+    pub distance: f64,
+    /// Point on the carrier.
+    pub point: Point3<f64>,
+    /// Carrier parameters at `point`.
+    pub uv: (f64, f64),
+    /// Where `point` lies in the face's trimmed domain.
+    pub side: DomainSide,
+}
+
+/// All crossings of a ray with one face's carrier.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RayFaceHits {
+    /// Crossings sorted by distance.
+    pub hits: Vec<RayFaceHit>,
+    /// A tangent/degenerate hit or a boundary/carrier-domain graze; callers
+    /// needing a clean decision must not decide from this result.
+    pub grazing: bool,
+}
+
+/// Casts a ray against one face's carrier and classifies every hit in the
+/// face's trimmed domain. `direction` must be a unit vector; the caller
+/// owns the domain query for swept faces only through this entry.
+pub fn ray_face_hits(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    origin: Point3<f64>,
+    direction: Vector3<f64>,
+    t: &Tolerances,
+) -> Result<RayFaceHits, ClassifyError> {
+    let geometry = body.face(face).map_err(|_| ClassifyError::Missing)?;
+    let swept = match &geometry.surface {
+        ocad_brep::Surface::Extrusion(_)
+            if crate::domain::plane_view(&geometry.surface).is_none() =>
+        {
+            Some(SweptFaceDomain::new(body, face).map_err(domain_map)?)
+        }
+        ocad_brep::Surface::Revolution(_) => {
+            Some(SweptFaceDomain::new(body, face).map_err(domain_map)?)
+        }
+        _ => None,
+    };
+    ray_face_hits_with_swept(body, face, origin, direction, t, swept.as_ref())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_domain_hit(
+    out: &mut RayFaceHits,
+    body: &Body,
+    face: ocad_topo::FaceId,
+    surface: &ocad_brep::Surface,
+    swept: Option<&SweptFaceDomain>,
+    q: Point3<f64>,
+    distance: f64,
+    t: &Tolerances,
+) -> Result<(), ClassifyError> {
+    let (u, v) = surface_to_uv(surface, q).map_err(|_| ClassifyError::Unsupported)?;
+    let side = if let Some(domain) = swept {
+        match domain.classify(u, v, t) {
+            Ok(side) => side,
+            Err(DomainError::Unsupported) => {
+                out.grazing = true;
+                return Ok(());
+            }
+            Err(DomainError::Missing) => return Err(ClassifyError::Missing),
+        }
+    } else {
+        match point_in_domain(body, face, u, v, t) {
+            Ok(side) => side,
+            Err(DomainError::Unsupported) => {
+                out.grazing = true;
+                return Ok(());
+            }
+            Err(DomainError::Missing) => return Err(ClassifyError::Missing),
+        }
+    };
+    out.hits.push(RayFaceHit {
+        distance,
+        point: q,
+        uv: (u, v),
+        side,
+    });
+    Ok(())
+}
+
+fn ray_face_hits_with_swept(
     body: &Body,
     face: ocad_topo::FaceId,
     origin: Point3<f64>,
     direction: Vector3<f64>,
     t: &Tolerances,
     swept: Option<&SweptFaceDomain>,
-) -> Result<Result<usize, ()>, ClassifyError> {
+) -> Result<RayFaceHits, ClassifyError> {
     let geometry = body.face(face).map_err(|_| ClassifyError::Missing)?;
-    let domain_of = |q: Point3<f64>| -> Result<Result<DomainSide, ()>, ClassifyError> {
-        let (u, v) = surface_to_uv(&geometry.surface, q).map_err(|_| ClassifyError::Unsupported)?;
-        if let Some(domain) = swept {
-            return match domain.classify(u, v, t) {
-                Ok(side) => Ok(Ok(side)),
-                Err(DomainError::Unsupported) => Ok(Err(())),
-                Err(DomainError::Missing) => Err(ClassifyError::Missing),
-            };
-        }
-        match point_in_domain(body, face, u, v, t) {
-            Ok(side) => Ok(Ok(side)),
-            Err(DomainError::Unsupported) => Ok(Err(())),
-            Err(DomainError::Missing) => Err(ClassifyError::Missing),
-        }
-    };
+    let mut out = RayFaceHits::default();
     let plane_surface = crate::domain::geometric_plane(&geometry.surface);
     if let Some(s) = plane_surface {
         let denom = direction.dot(&s.normal());
-        if denom.abs() <= t.angular {
-            // Parallel ray: no crossing (the query point is not on the
-            // plane — boundary proximity was decided earlier).
-            return Ok(Ok(0));
+        if denom.abs() > t.angular {
+            let s_star = (s.origin() - origin).dot(&s.normal()) / denom;
+            if s_star > t.linear {
+                let q = origin + s_star * direction;
+                push_domain_hit(&mut out, body, face, &geometry.surface, swept, q, s_star, t)?;
+            }
         }
-        let s_star = (s.origin() - origin).dot(&s.normal()) / denom;
-        if s_star <= t.linear {
-            return Ok(Ok(0));
-        }
-        let q = origin + s_star * direction;
-        return match domain_of(q)? {
-            Ok(DomainSide::Inside) => Ok(Ok(1)),
-            Ok(DomainSide::Outside) => Ok(Ok(0)),
-            Ok(DomainSide::OnBoundary) | Err(()) => Ok(Err(())),
-        };
+        out.hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        return Ok(out);
     }
     match &geometry.surface {
         ocad_brep::Surface::Cone(s) => {
@@ -156,28 +219,23 @@ fn ray_face_crossings(
                 let disc = b * b - 4.0 * a * c;
                 let scale = (b * b + (4.0 * a * c).abs()).max(1.0);
                 if disc < -1.0e-12 * scale {
-                    return Ok(Ok(0));
+                    return Ok(out);
                 }
                 if disc.abs() <= 1.0e-12 * scale {
-                    return Ok(Err(()));
+                    out.grazing = true;
+                    return Ok(out);
                 }
                 let root = disc.sqrt();
                 roots.push((-b - root) / (2.0 * a));
                 roots.push((-b + root) / (2.0 * a));
             }
-            let mut count = 0usize;
             for s_star in roots {
                 if s_star <= t.linear {
                     continue;
                 }
                 let q = origin + s_star * direction;
-                match domain_of(q)? {
-                    Ok(DomainSide::Inside) => count += 1,
-                    Ok(DomainSide::Outside) => {}
-                    Ok(DomainSide::OnBoundary) | Err(()) => return Ok(Err(())),
-                }
+                push_domain_hit(&mut out, body, face, &geometry.surface, swept, q, s_star, t)?;
             }
-            Ok(Ok(count))
         }
         ocad_brep::Surface::Sphere(s) => {
             let w = origin - s.center();
@@ -187,29 +245,22 @@ fn ray_face_crossings(
             let disc = b * b - 4.0 * a * c;
             let scale = (b * b + (4.0 * a * c).abs()).max(1.0);
             if disc < -1.0e-12 * scale {
-                return Ok(Ok(0));
+                return Ok(out);
             }
             if disc.abs() <= 1.0e-12 * scale {
-                return Ok(Err(()));
+                out.grazing = true;
+                return Ok(out);
             }
             let root = disc.sqrt();
-            let mut count = 0usize;
             for s_star in [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)] {
                 if s_star <= t.linear {
                     continue;
                 }
                 let q = origin + s_star * direction;
-                let side = domain_of(q)?;
-                match side {
-                    Ok(DomainSide::Inside) => count += 1,
-                    Ok(DomainSide::Outside) => {}
-                    Ok(DomainSide::OnBoundary) | Err(()) => return Ok(Err(())),
-                }
+                push_domain_hit(&mut out, body, face, &geometry.surface, swept, q, s_star, t)?;
             }
-            Ok(Ok(count))
         }
         ocad_brep::Surface::Cylinder(s) => {
-            // |(origin + s*dir - anchor) - ((...).axis)| = R: quadratic in s.
             let w = origin - s.origin();
             let dw = direction - direction.dot(&s.axis()) * s.axis();
             let ww = w - w.dot(&s.axis()) * s.axis();
@@ -217,31 +268,24 @@ fn ray_face_crossings(
             let b = 2.0 * dw.dot(&ww);
             let c = ww.norm_squared() - s.radius() * s.radius();
             if a <= t.linear * t.linear {
-                // Ray parallel to the axis: no radial crossing.
-                return Ok(Ok(0));
+                return Ok(out);
             }
             let disc = b * b - 4.0 * a * c;
             if disc < -t.linear {
-                return Ok(Ok(0));
+                return Ok(out);
             }
             if disc.abs() <= t.linear {
-                // Tangential ray: unreliable, retry.
-                return Ok(Err(()));
+                out.grazing = true;
+                return Ok(out);
             }
             let root = disc.sqrt();
-            let mut count = 0;
             for s_star in [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)] {
                 if s_star <= t.linear {
                     continue;
                 }
                 let q = origin + s_star * direction;
-                match domain_of(q)? {
-                    Ok(DomainSide::Inside) => count += 1,
-                    Ok(DomainSide::Outside) => {}
-                    Ok(DomainSide::OnBoundary) | Err(()) => return Ok(Err(())),
-                }
+                push_domain_hit(&mut out, body, face, &geometry.surface, swept, q, s_star, t)?;
             }
-            Ok(Ok(count))
         }
         ocad_brep::Surface::Torus(s) => {
             let o = origin - s.center();
@@ -272,79 +316,114 @@ fn ray_face_crossings(
                 f4, f3, f2, f1, f0,
             );
             if !sol.is_done() || sol.infinite_roots() {
-                return Ok(Err(()));
+                out.grazing = true;
+                return Ok(out);
             }
             let mut roots: Vec<f64> = sol.roots().to_vec();
             roots.sort_by(f64::total_cmp);
-            let mut count = 0usize;
             let mut prev: Option<f64> = None;
             for s_star in roots {
                 if let Some(pv) = prev
                     && (s_star - pv).abs() <= 1.0e-7
                 {
-                    return Ok(Err(()));
+                    out.grazing = true;
+                    return Ok(out);
                 }
                 prev = Some(s_star);
                 if s_star <= t.linear {
                     continue;
                 }
                 let q = origin + s_star * direction;
-                match domain_of(q)? {
-                    Ok(DomainSide::Inside) => count += 1,
-                    Ok(DomainSide::Outside) => {}
-                    Ok(DomainSide::OnBoundary) | Err(()) => return Ok(Err(())),
-                }
+                push_domain_hit(&mut out, body, face, &geometry.surface, swept, q, s_star, t)?;
             }
-            Ok(Ok(count))
         }
         ocad_brep::Surface::Spline(spline) => {
             let Some(hits) = bilinear_ray_hits(spline, origin, direction, t) else {
                 return Err(ClassifyError::Unsupported);
             };
             let Ok(hits) = hits else {
-                return Ok(Err(()));
+                out.grazing = true;
+                return Ok(out);
             };
-            let mut count = 0usize;
             for (u, v) in hits {
                 let Ok(q) = spline.point(u, v) else {
-                    return Ok(Err(()));
+                    out.grazing = true;
+                    return Ok(out);
                 };
-                match domain_of(q)? {
-                    Ok(DomainSide::Inside) => count += 1,
-                    Ok(DomainSide::Outside) => {}
-                    Ok(DomainSide::OnBoundary) | Err(()) => return Ok(Err(())),
-                }
+                let distance = (q - origin).dot(&direction);
+                push_domain_hit(
+                    &mut out,
+                    body,
+                    face,
+                    &geometry.surface,
+                    swept,
+                    q,
+                    distance,
+                    t,
+                )?;
             }
-            Ok(Ok(count))
         }
         ocad_brep::Surface::Extrusion(_) | ocad_brep::Surface::Revolution(_) => {
-            // The swept carrier's hits come from the reduced-plane
-            // crossing machinery; each hit's uv-domain side comes from
-            // the per-face cached member tables (the reference counts a
-            // crossing only when the intersection point's own uv state
-            // is IN, retries the ray on OUT-of-face ON states, and
-            // discards tangent transitions).
             let domain = swept.ok_or(ClassifyError::Missing)?;
             let hits = match swept_ray_carrier_hits(&geometry.surface, origin, direction, t) {
                 Ok(hits) => hits,
-                Err(DomainError::Unsupported) => return Ok(Err(())),
+                Err(DomainError::Unsupported) => {
+                    out.grazing = true;
+                    return Ok(out);
+                }
                 Err(e) => return Err(domain_map(e)),
             };
-            let mut count = 0usize;
             for (u, v) in hits {
-                match domain.classify(u, v, t) {
-                    Ok(DomainSide::Inside) => count += 1,
-                    Ok(DomainSide::Outside) => {}
-                    Ok(DomainSide::OnBoundary) | Err(DomainError::Unsupported) => {
-                        return Ok(Err(()));
+                let side = match domain.classify(u, v, t) {
+                    Ok(side) => side,
+                    Err(DomainError::Unsupported) => {
+                        out.grazing = true;
+                        continue;
                     }
                     Err(DomainError::Missing) => return Err(ClassifyError::Missing),
-                }
+                };
+                let point = uv_to_surface_point(&geometry.surface, u, v).map_err(domain_map)?;
+                let distance = (point - origin).dot(&direction);
+                out.hits.push(RayFaceHit {
+                    distance,
+                    point,
+                    uv: (u, v),
+                    side,
+                });
             }
-            Ok(Ok(count))
         }
-        _ => Err(ClassifyError::Unsupported),
+        _ => return Err(ClassifyError::Unsupported),
     }
+    out.hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+    Ok(out)
+}
+
+/// One ray-face crossing count, or degenerate. A domain-level grazing
+/// (tangent-level plane hit, ray along a ruling) marks the *ray*
+/// degenerate — the reference classifier
+/// discards such rays and retries the next direction — so it comes back
+/// as `Err(())`, not as a hard error.
+fn ray_face_crossings(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    origin: Point3<f64>,
+    direction: Vector3<f64>,
+    t: &Tolerances,
+    swept: Option<&SweptFaceDomain>,
+) -> Result<Result<usize, ()>, ClassifyError> {
+    let result = ray_face_hits_with_swept(body, face, origin, direction, t, swept)?;
+    if result.grazing {
+        return Ok(Err(()));
+    }
+    let mut count = 0usize;
+    for hit in result.hits {
+        match hit.side {
+            DomainSide::Inside => count += 1,
+            DomainSide::Outside => {}
+            DomainSide::OnBoundary => return Ok(Err(())),
+        }
+    }
+    Ok(Ok(count))
 }
 
 /// Ray intersections with a non-rational bilinear spline patch: the

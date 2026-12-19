@@ -55,7 +55,7 @@ use std::collections::BTreeMap;
 use std::process::{Command, ExitCode};
 
 /// Kernel crates (docs/requirements.md, chapter 6): pure computation, no I/O, no threads.
-const KERNEL: [&str; 13] = [
+const KERNEL: [&str; 14] = [
     "ocad-kernel",
     "ocad-math",
     "ocad-geom",
@@ -68,6 +68,7 @@ const KERNEL: [&str; 13] = [
     "ocad-healing",
     "ocad-assembly",
     "ocad-tess",
+    "ocad-hlr",
     "ocad-step",
 ];
 

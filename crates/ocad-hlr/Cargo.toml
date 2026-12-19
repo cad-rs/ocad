@@ -1,0 +1,23 @@
+[package]
+name = "ocad-hlr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Hidden-line removal: exact view-dependent visible and hidden outline curves."
+
+[dependencies]
+ocad-brep = { path = "../ocad-brep" }
+ocad-math = { path = "../ocad-math" }
+ocad-tess = { path = "../ocad-tess" }
+ocad-topo = { path = "../ocad-topo" }
+ocad-topoalgo = { path = "../ocad-topoalgo" }
+nalgebra.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+ocad-build = { path = "../ocad-build" }
+ocad-geom = { path = "../ocad-geom" }

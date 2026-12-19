@@ -320,3 +320,56 @@
 3. **周期面与窄缝需要专门工程处理**：无 seam 的全周面在 UV 域表现为“绕行环”，需拆成矩形/带并补人工 seam；极点按曲面类型（Sphere/Revolution/Spline 退化行）用自然极点或显式 vertex loop；小于弦高步长的凹缝（freeform_panel 凹弯处拟合环实际自交/近接 0.0004 mm）不能靠单纯加密解决，springrep 先 `uncross` 细分、仍不收敛则把边界拆成简单环，本仓采用同一思路（细分若干轮后仍交则按交点拆成两个简单环）。
 4. **许可处置**：OCCT 只读行为参照（不复制代码/注释，规则 7）；springrep 为 MIT OR Apache-2.0，ocad-tess 的 CDT/加密结构参考其实现后改写，署名与差异记入 TS-23；SolidCore/brepkit/popkern 仅作设计对照，AGPL（brepkit）只读不取代码；TS-23 继续坚持自制 CDT，不引入第三方三角化库。
 5. **后续差距（记录给下一片，2026-12-15 第二次更新）**：T-05 边线分类已输出 `EdgeClass { Boundary, Seam, Smooth, Sharp }`（`EdgePolyline.class`）；共享边细化已按本节七家普查（OCCT/springrep/brepkit/popkern/solidcore/fornjot + OCCT healer）重构为两阶段——面网格化前全局 uncross 预循环细分共享采样表（`sag_bound`+edge tolerance 守卫，≤32 轮），每面只网格化一次；0.24 的 8 轮全局重画回写删除（七家无一面网格化后重画），freeform_panel 0.0125 细分 6.35s→1.49s、语料 108/108 无回归；出处与分歧见 tech-selection §55。pcurve 已按 loop use 方向直接消费 seam 分支并支持 2D trimmed/单位缩放。仍待做：T-02/T-03/T-04 原型缓存/LOD/按需批量、T-07 多线程、T-08 轮廓线、`fit_faces` 面感知边采样（springrep `mod.rs:905`/OCCT `splitByDeflection2d`）、`drop_unresolved`、弦内点检测、`split_shared_chords` 后处理、solidcore 交叉点精确参数插入、`ocad-topoalgo::domain` 切到 pcurve。
+
+---
+
+## 7. 隐藏线消除（HLR / Hidden Line Removal，2026-12-19）
+
+**调研问题**：`ocad-topoalgo` 的 E-08 隐藏线消除（指定视角下可见/隐藏轮廓线，以及基于细分结果的快速版）应选哪种总体架构与精度分档？核对范围：OCCT 8.0.2 `TKHLR`（`HLRBRep` / `HLRAlgo` / `HLRTopoBRep` / `Contap`，只读行为真值与语义参照）；本地 `rcad-pro/rocct/libs/rocct-algo/src/hlr`（OCCT 1:1 Rust 移植，只读对照）；本地快照 `temp/face-window-survey/repos/{solidcore,cadrs,springrep,brepkit,Workpiece}` 的 HLR 源码（只读；popkern/Fornjot 本地快照未检出 HLR 实现）。
+
+| 实现 | 精度档与方法族 | 总体流程 | 轮廓/边与投影切分 | 可见性判定 | 成熟度、限制与可借鉴点 | 源码出处（已核实） |
+|---|---|---|---|---|---|---|
+| **OCCT 8.0.2**（LGPL，行为真值，只读） | **双档**：精确 B-rep + 三角化快速版 | 精确版 `HLRBRep_Algo`：`Add` 多形状 + `Projector` → `Update` 建 `HLRBRep_Data`/轮廓 → `Hide` 逐面隐藏 → `HLRBRep_HLRToShape` 输出 V/H × `{VCompound,HCompound,Rg1Line,OutLine,IsoLine}`；快速版 `HLRBRep_PolyAlgo`：要求形状已三角化，边是三角化上的折线，三角形遮挡边，`HLRBRep_PolyHLRToShape` 取结果；`HLRAlgo_Projector` 支持平行与透视（`Perspective()`/`Focus()`） | 轮廓由 `Contap`（球/柱/锥解析，一般面行走）；精确版边-面边界 2D 求交得干扰点，无干扰时用投影射线与面求交（`IntCurveSurface`）+ 2D 域分类（`BRepTopAdaptor`）判边在面内/外，再处理 ON/边界转移，重建可见/隐藏/ON 段；支持等参线（`nbIso`）、多形状、选择/显示接口 | 逐面干扰列表（IN/ON）+ 精确区间状态机；非布尔运算，`TKHLR` 只依赖 `TKBRep/TKernel/TKMath/TKGeomBase/TKG2d/TKG3d/TKGeomAlgo/TKTopAlgo`，不依赖 TKBO/TKPrim | 功能最全、工业级行为基线（37,861 行 C++，`TKHLR` 全包）；代价是依赖链重（Contap 行走、2D 分类、Hatch/Approx 等），rcad-pro 的 1:1 Rust 精确移植已达 37,073 行且多轮验收才通过 box/bug25813_1/ptorus，poly 线路仍单列未移植；OCCT DRAW 侧有自身崩溃案例（见 rcad-pro 计划） | `OCCT/src/ModelingAlgorithms/TKHLR/{HLRBRep/HLRBRep_Algo.hxx,HLRBRep/HLRBRep_PolyAlgo.hxx,HLRBRep/HLRBRep_Hider.cxx,HLRBRep/HLRBRep_Data.cxx,HLRAlgo/HLRAlgo_Projector.hxx,HLRBRep/HLRBRep_HLRToShape.hxx,EXTERNLIB.cmake}` |
+| **rcad-pro rocct**（OCCT 移植，只读） | 精确 B-rep（OCCT 精确线路 1:1） | OCCT `HLRBRep_InternalAlgo`/`Data`/`Hider`/`EdgeBuilder`/`HLRToShape` 的 Rust 结构；精确线路已按 OCCT 验收 box/bug25813_1/ptorus；poly 线路 Stage 5 未开始 | 与 OCCT 精确版同构；`Contap` 轮廓 + `IntWalk` 行走 + 2D 分类 + 隐藏状态机 | 同 OCCT；验收含可见/隐藏质量与边数 | 证明 OCCT 方案可完整移植到 Rust，但代价与依赖规模也同步继承；只作结构对照（规则 6 提醒 rcad-pro 引擎移植有已知缺口，OCCT 才权威） | `rcad-pro/rocct/libs/rocct-algo/src/hlr/*`、`rcad-pro/rocct/docs/tkhlr-port-plan.md` |
+| **SolidCore**（Apache-2.0） | **精确 B-rep，正交视图**（自由曲面可选） | `prepare`/`hidden_lines`：体/放置 → 边分类（Sharp/Tangent/Seam）+ 面裁剪域（loops 采样、周期 unwrap、射线奇偶分类）→ 面轮廓（柱/锥解析母线、球精确圆、其余图格追踪细化；自由曲面默认不画并标 `unsupported`）→ 投影到 2D → 2D 交叉切分 → 每段光线判定 → 覆盖/去重后处理；输出屏幕毫米 `Seg2` 段（解析/有界/采样精度标注） | 曲线中心化视图坐标；2D 网格 + 线段求交 + 精确曲线 Newton 细化；共线重叠按端点切分；闭合段合并；轮廓解析直线/圆或网格+弦偏差 | 每段中点向视点发射线，对全部体的裁剪面做**精确射线-面求交**（平面/解析二次曲面/环面闭式、扫掠/样条数值）；本面/皮肤容差排除自身，自由曲面可选中做种子射线；结果是三态 `Visible/Hidden/Uncertain`（不支持面/预算/病态视线不猜）；覆盖后处理去掉被可见段覆盖的隐藏/不确定段 | 现代 Rust 最成熟的精确正交 HLR：源码约 10.5k 行 + 8,835 行测试，`Options` 有 `max_tracks`/`max_rays`/`trim_samples`/`threads`，取消、工作项注入线程（内核自己不起线程）、同输入任意线程数输出一致、逐相位统计；局限：仅正交（`View{x,y,d}`），无透视/等参线，自由曲面默认关闭或不确定，输出是绘图段而非 B-rep 新拓扑 | `solidcore/crates/solidcore-hlr/src/hlr.rs`（`View`/`Options`/`Visibility`/`Source`/`Stats`/`hidden_lines`/`silhouettes`）、`hlr/{surface,trim,silhouette,curve,spline}.rs`、`hlr/tests.rs`、`solidcore-ops/src/hlr.rs` |
+| **cadrs**（MIT OR Apache-2.0） | **精确 B-rep 正交**，非解析面三角化兜底 | `native/hlr.rs`：边（去 seam/退化，法向判 Smooth/Sharp）+ `domain_silhouettes`（仅 `View::Parallel`）→ 投影保持精确 2D 线/弧形状 → 2D 网格交叉切分 + Newton 细化 → 光线到视点 → 后处理（隐藏压在可见上删、同可见取近、圆闭合合并）；`projection.rs` 输出 `ProjVisibility/ProjClass/ProjSource` 与精确曲线/折线 | 轮廓解析（柱/锥母线、球圆、轴向环面）与追踪（环面/回转/拉伸等）；2D 交点精确曲线 Newton；闭合周期曲线跨点合并 | `Occluders`：`Plane/Cylinder/Cone/Sphere` 用解析 `ray_surface` + 裁剪域；其他面（环面/回转/拉伸/样条）一律三角化，用三角形求交并按 deflection 留 skin；自身/相邻面皮肤距离；bodies 互相遮挡；rayon 并行 | 代码量适中（`hlr.rs` 1,526 + `silhouette.rs` 1,062 + `projection.rs` 830 行），结构清晰、身份保留完整；局限：仅正交；环面/回转/样条遮挡退回三角网（精度随 mesh deflection）；无不确定态/预算/工作项分离，测试较少（6 个 HLR 单测）；适合作为中等规模精确 HLR 的务实参照 | `cadrs/crates/cadrs_kernel/src/native/hlr.rs`、`native/silhouette.rs`、`projection.rs` |
+| **springrep**（MIT OR Apache-2.0） | 精确 B-rep 正交 | `src/draw.rs`：笔划 = 锐边（可选光滑边）+ 面轮廓 → 2D 交叉与端点切分 → 每段中点做精确光线判定 → 相邻同可见合并；`hidden_lines`/`scene`（多体、`smooth` 选项） | 轮廓解析：柱/锥/拉伸/球/环面（含斜视环面参数化）/回转；其他面无轮廓；2D 切分用圆-线/平行圆解析 + 弦交叉 + Newton `pin_crossing`；轮廓按面参数线裁剪与 `in_face` | `Rays` 精确光线投射器：从边/轮廓沿外向法向偏移，排除自身面，区分 sheet/其他体，掠射则多点采样 `unwrap_or` 保守判隐藏 | 轻量实现（`draw.rs` 1,365 行 + `rays.rs` 1,333 行），解析轮廓覆盖较全、可读性好、有取消上下文；局限：仅正交；样条面无轮廓/靠网格种子；无三态不确定、无预算/相位统计；适合参考轮廓解析与光线分类细节 | `springrep/src/draw.rs`、`src/rays.rs` |
+| **brepkit**（AGPL-3.0，只读不取） | 精确光线、**仅边**（无面轮廓） | `operations/src/projection.rs::project_edges`：采样边折线 → 2D 线段网格找交叉并在交点两侧加点 → 每条边分段 → 光线判可见 → 输出可见/隐藏 2D 折线；支持多实体；`hidden_lines=false` 只返回可见 | 仅投影边，不生成面轮廓/等参线；2D 交叉用均匀网格 `SegmentGrid` 找 crossing，再在交叉附近插入采样点 | `SolidClassifier::ray_crossings` 精确射线计数；起点向相机微移并加 4 条横向偏移射线（处理掠射/贴边）；可见性改变处二分 `24` 次 | 代码最短（618 行），思路直白；核心缺口是 E-08 要求的面轮廓/隐藏线完整性，且无透视/不确定态/预算；AGPL 代码不取用，仅作算法形态参考 | `brepkit/crates/operations/src/projection.rs`、`crates/check/src/classify/{mod.rs,ray_surface.rs}` |
+| **Workpiece**（MIT/Apache-2.0） | **细分网格快速版**，正交 | `ops/drawing/src/lay/views.rs::see`：`tessellate` 生成边 runs + 三角形 → 边/轮廓线提取（三角面法向与视线符号变化跨边/顶点，屏幕空间 marching）→ 三角形网格/深度缓冲判遮挡 → 输出带 hidden 标志的 2D 线段；支持多体、剖视、图纸布局 | 轮廓完全基于网格法向符号变化（三角边与顶点）；无精确解析轮廓；按弦高过滤 `nearly_edge_on`；圆/边由网格近似 | 遮挡为射线-三角形或大场景光栅 z-buffer（`Nearest::of`）；网格三角形按屏幕网格分桶；半透明/剖面另处理 | 最接近“基于细分结果的快速版”的现成形态（`quick.rs` + `views.rs`，含 9 个绘图测试、多体/剖视/大型装配降细分策略）；局限：纯网格近似（轮廓与可见边界均带弦高误差）、仅正交、无解析精度、无不确定态；适合作快速路径蓝本，不适合作为精确默认路径 | `Workpiece/ops/drawing/src/lay/views.rs`、`ops/drawing/src/quick.rs` |
+| **popkern / Fornjot 等** | 无独立 HLR | 本地快照检索无 HLR 实现（仅有零散 “hidden” 字段/文档词） | — | — | 不构成候选；后续按需补查 | 本地快照 grep |
+
+### 行业收敛与关键观察
+
+1. **共同五段流水线**：所有实现都收敛为「视图投影 → 边 + 面轮廓(cut/outline)收集 → 投影曲线 2D 交叉/端点切分 → 每段光线可见性判定 → 隐藏/可见段后处理（去覆盖、去重、合并、闭合圆处理）」。差别只在精确度：OCCT/SolidCore/cadrs/springrep 用 B-rep 精确曲线与裁剪域，Workpiece 用三角网格近似；cadrs 对非解析面、OCCT PolyAlgo 对全部面走三角化。没有任何一家用布尔运算来做 HLR（前一轮结论再次确认）。
+2. **双档分工是共识**：需要精确图线时用 B-rep 路径（OCCT `HLRBRep_Algo`/SolidCore/cadrs/springrep），需要吞吐或只有网格时用细分路径（OCCT `HLRBRep_PolyAlgo`/Workpiece）。OCCT 是唯一同时提供精确版和三角化版、且支持平行+透视投影的成熟实现；SolidCore 是精确正交实现里工程契约最完整的现代 Rust 实现（三态不确定、预算、取消、工作项线程注入、确定性、逐相位统计、近 9k 行测试），但不支持透视/等参线。
+3. **核心几何能力是曲线-曲面求交、2D 曲线求交/分类与面域裁剪，不是布尔**：精确遮挡采用“从点向视点发射线，对裁剪面做精确交点+域成员判定”的模型（SolidCore/cadrs/springrep/brepkit 同构，OCCT 用曲线-曲面求交+二维分类器等价实现）。本仓已有 `ocad-topoalgo::classify` 的平面/圆柱/圆锥/球/环面/样条/扫掠精确射线穿越、`domain` 的参数域判定、`projection` 的曲线投影，以及 `ocad-tess` 的平行/透视轮廓线（T-08）与三角化/边分类结果，能够直接复用作两层路径的基础。
+4. **关键工程坑**：
+   - 2D 交叉切分是可见性变化的主要位置，但不完备（可见性改变可能发生在段内）：成熟实现都用“段内采样 + 二分”兜底（SolidCore `unexpected_transitions` 统计、cadrs 三点检验/bisection、springrep 中点 + 0.25/0.75 回退）；不能只切 2D 交点。
+   - 自身面/邻面擦边：必须用皮肤容差或外向偏移排除自身遮挡，并处理 ON（落在面边界/共面边）与掠射（grazing）情形；OCCT 用 ON/Boundary 状态机，SolidCore 用三态 Uncertain，cadrs 用偏移射线/三角 skin。
+   - 周期面/闭合曲线：投影跨 seam 的轮廓与闭合圆需按周期端点合并（本仓 `ocad-tess` 已处理周期轮廓合并；HLR 输出后处理也应保持圆闭合单段/弧线精确）。
+   - 远离原点的场景：SolidCore 建议在场景中心建视图帧（cadrs/springrep 也需注意），避免大坐标相减的精度漂移。
+   - 自由曲面/非解析面：精确射线求交代价高或病态（SolidCore `freeform` 默认关闭并报 `unsupported`；cadrs 用三角网兜底并带 skin；OCCT 有精确与 poly 两档），必须明确精度档/不确定标记，不能静默用网格猜。
+5. **许可处置**：OCCT 只读行为参照，代码与注释不复制（规则 7，类名/文件名只记入本文件与 tech-selection）；SolidCore/cadrs/springrep 为 Apache-2.0 或 MIT/Apache-2.0，可按规则 6 参考机制后以 ocad 自有类型改写并记录出处/差异；brepkit 为 AGPL-3.0，只读不取代码。
+
+### ocad 路线决策（E-08 隐藏线消除）
+
+- **选定总体路线**：**双层架构，精确 B-rep 为主、细分快速版为辅，采用 SolidCore 形态的精确正交流水线作为主引擎骨架，以 OCCT 的 HLR 语义/输出分类为行为真值，透视投影与面轮廓复用本仓 `ocad-tess::silhouette` 已具备的平行/透视能力。** 不采用 OCCT `TKHLR` 37k 行的 1:1 全量移植，也不采用纯网格实现作为默认路径。
+  - **精确路径**（`E-08` 主结果，独立内核 crate `ocad-hlr`，依赖 `ocad-topoalgo` 的精确射线求交与 `ocad-tess` 的边采样/边分类/轮廓提取）：
+    1. 输入：单个或多个 `Body` + 刚体放置 + 视图（平行方向/向上向量；透视眼点/向上向量）+ 参数（弦高容差、是否输出隐藏/光滑/等参/轮廓、预算、取消）。
+    2. 笔划收集：边界/锐利边、可选切向光滑边、面轮廓（复用 `ocad-tess::silhouette_lines` 的解析/追踪结果及平行/透视 `SilhouetteView`；seam/退化边剔除规则按 SolidCore/cadrs 一致）。
+    3. 投影与 2D 切分：视图坐标（场景中心化帧）投影到 2D；直线/圆弧保持精确 2D 形状，其余按容差采样；均匀网格找交叉 + 精确线段求交 + 精确曲线 Newton 细化 + 端点落在另一笔划上的切分 + 共线重叠按端点切分 + 闭合周期曲线合并（SolidCore `crossings`/`seg_meet`/`refine` 形态，cadrs/springrep 同构）。
+    4. 可见性分类：每段取中点向视点（平行取 `-dir`，透视取 `eye - p`）发线，对所有体（含多体互遮）的裁剪面做精确射线求交与域成员判定；扩展 `ocad-topoalgo::classify` 现有 `ray_face_crossings`（已有平面/圆锥/球/柱/环面/双线性样条与扫掠域精确臂）为返回命中点/最近深度的 `ray_face_hits`，并加自身面/邻面皮肤容差与 ON/掠射/边界处理；段内采样 + 二分兜底可见性变化；对不支持的载体/无法判定的病态情形返回 `Uncertain`/`Unsupported`（SolidCore 三态契约，禁止猜测；自由曲面可选项才启用数值种子求交）。
+    5. 后处理：去掉被可见段覆盖的隐藏/不确定段、同可见重叠取近/去重、合并相邻同可见段与闭合圆、输出带来源（体/边/面）、类别（Sharp/Smooth/Outline，后续可含 Iso）、可见性、精确性/偏差标注的段；确定性遍历与输出顺序。
+  - **快速路径**（`E-08` “基于细分结果的快速版”，可按 OCCT `HLRBRep_PolyAlgo` / Workpiece 形态实现）：消费 `ocad-tess` 的三角网格与边折线（`BodyMesh`），边/轮廓线从网格法向符号变化或抽样轮廓获得，遮挡用屏幕网格分桶的射线-三角形 / 大场景 z-buffer；输出 2D 可见/隐藏折线并标注网格弦高误差（不宣称解析精度）。`ocad-hlr` 独立成 crate 后两层都放在其中，依赖向下指向 `ocad-tess` 与 `ocad-topoalgo`，不产生反向依赖。
+  - **OCCT 语义对照**：用 OCCT `vcomputehlr`/`hcheck` 或 `rcad-pro` 已有 `occt-hlr-runner` 离线对照形状/可见隐藏类别/轮廓/边数/总长（规则 6 的调查产物，不进入发布物）；OCCT 内部类名/文件名只记入本调研节与 `docs/tech-selection.md`，不进入代码与注释。
+- **不选的路线与理由**：
+  - **OCCT 1:1 全量移植**：37,861 行 C++ 依赖 Contap 行走、2D 分类、Hatch/Approx 等大量本仓尚未具备的基础设施；rcad-pro 仅精确线路 37,073 行移植就动用多轮专用验收且 poly 线路仍未开始，对 P2 的 E-08 成本过高；只把 OCCT 作为语义真值/边角案例参照。
+  - **纯细分为默认路径（Workpiece 形态）**：轮廓和可见边界受弦高误差影响，无法满足精确/可认证几何目标（G-01/G-02）与精确图线要求；仅作快速版。
+  - **只做边不做面轮廓（brepkit 形态）**：不满足 E-08 “轮廓线”的完整范围（缺圆柱/球/环面等的轮廓线，曲面外形错误）。
+  - **把 HLR 建在布尔之上**：所有参照实现均无此依赖，布尔也不提供遮挡/可见性概念；前一轮已确认无需布尔，HLR 只依赖求交、域分类、投影与轮廓提取。
+- **分片建议（避免一次铺满）**：
+  1. 精确路径最小闭环：平行视图、锐边/光滑边 + 已实现的解析/追踪轮廓、2D 交叉切分、`ray_face_hits` 精确可见性、输出可见/隐藏段与来源；覆盖盒体/圆柱/球/环面/多体/远原点/掠射基础单测，并用 OCCT 对照盒体/圆柱/棱柱类结果。
+  2. 扩展扫掠/样条面与不确定态、自由曲面可选路径、预算/取消/工作项并行与统计（对齐 SolidCore 工程契约）。
+  3. 透视视图（复用 `SilhouetteView::Perspective` 与透视轮廓，`ocad-hlr` 射线用眼点；OCCT `HLRAlgo_Projector` 语义对照）与多体 placements。
+  4. 细分快速路径（`BodyMesh` + 网格轮廓 + 三角形/z-buffer 遮挡），与精确路径共享输出类型/来源信息/确定性约定。
+  5. 可选增强：切向边选项、等参线、输出按实体/视图选择；性能基线与规模预算（`max_tracks`/`max_rays` 等）。

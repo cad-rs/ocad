@@ -20,7 +20,9 @@ mod process_de;
 pub mod projection;
 pub mod shrink;
 
-pub use classify::{ClassifyError, PointClass, classify_point};
+pub use classify::{
+    ClassifyError, PointClass, RayFaceHit, RayFaceHits, classify_point, ray_face_hits,
+};
 pub use domain::{
     DomainError, DomainSide, SweptFaceDomain, angle_in_range, count_ray_crossing, edge_uv_distance,
     orient_face_loops, planar_arc_twice_area, point_in_domain, surface_param_spans, surface_to_uv,
