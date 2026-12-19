@@ -652,7 +652,7 @@ impl Context {
                     face_ids: Vec::new(),
                     shell_refs: Vec::new(),
                 };
-                writer.write_face_surface_with_flip(geometry, false)?
+                writer.write_face_surface_with_flip(geometry, false)?.0
             };
             let face_item = self.builder.add(format!(
                 "TRIANGULATED_FACE('',#{coords},{pnmax},({}),#{geometric_link},({}),({}))",
@@ -1056,7 +1056,7 @@ impl<'a> BodyWriter<'a> {
             let face = body
                 .face(FaceId(index as u32))
                 .map_err(|_| WriteError::Missing("face geometry"))?;
-            surface_ids.push(self.write_face_surface_with_flip(face, false)?);
+            surface_ids.push(self.write_face_surface_with_flip(face, false)?.0);
         }
         let pcurves = self.write_pcurves(body, &surface_ids)?;
         self.edge_ids = Vec::with_capacity(topo.len_edges());
@@ -1188,7 +1188,8 @@ impl<'a> BodyWriter<'a> {
             let face = body
                 .face(face_id)
                 .map_err(|_| WriteError::Missing("face geometry"))?;
-            let surface = self.write_face_surface_with_flip(face, !face.sense)?;
+            let (surface, reverse_u, reverse_v) =
+                self.write_face_surface_with_flip(face, !face.sense)?;
             let loops = body
                 .topo()
                 .face_loops(face_id)
@@ -1208,7 +1209,12 @@ impl<'a> BodyWriter<'a> {
                     let pcurve_refs = match body.face_pcurve_for_use(face_id, use_.edge, use_.sense)
                     {
                         Some(pcurve) => {
-                            let curve2 = self.write_pcurve_curve(pcurve, &face.surface)?;
+                            let curve2 = self.write_pcurve_curve(
+                                pcurve,
+                                &face.surface,
+                                reverse_u,
+                                reverse_v,
+                            )?;
                             let representation = self.builder.add_dedup(format!(
                                 "DEFINITIONAL_REPRESENTATION('',(#{curve2}),#{})",
                                 self.context_2d
@@ -1354,7 +1360,7 @@ impl<'a> BodyWriter<'a> {
         &mut self,
         face: &ocad_brep::FaceGeometry,
         reverse_surface: bool,
-    ) -> Result<u64, WriteError> {
+    ) -> Result<(u64, bool, bool), WriteError> {
         let basis = self.write_surface(&face.surface)?;
         match face.window {
             Some((u1, u2, v1, v2)) => {
@@ -1371,13 +1377,19 @@ impl<'a> BodyWriter<'a> {
                     let v_sense = if periodic_v { true } else { v2 > v1 };
                     (u_sense, v_sense)
                 };
-                Ok(self.builder.add_dedup(format!(
-                    "RECTANGULAR_TRIMMED_SURFACE('',#{basis},{bounds},{},{})",
-                    logical(u_sense),
-                    logical(v_sense)
-                )))
+                let reverse_u = trimmed_axis_flip(periodic_u, u_sense, u1, u2);
+                let reverse_v = trimmed_axis_flip(periodic_v, v_sense, v1, v2);
+                Ok((
+                    self.builder.add_dedup(format!(
+                        "RECTANGULAR_TRIMMED_SURFACE('',#{basis},{bounds},{},{})",
+                        logical(u_sense),
+                        logical(v_sense)
+                    )),
+                    reverse_u,
+                    reverse_v,
+                ))
             }
-            None => Ok(basis),
+            None => Ok((basis, false, false)),
         }
     }
 
@@ -1404,7 +1416,7 @@ impl<'a> BodyWriter<'a> {
                     else {
                         continue;
                     };
-                    let curve = self.write_pcurve_curve(pcurve, &face.surface)?;
+                    let curve = self.write_pcurve_curve(pcurve, &face.surface, false, false)?;
                     let representation = self.builder.add_dedup(format!(
                         "DEFINITIONAL_REPRESENTATION('',(#{curve}),#{})",
                         self.context_2d
@@ -1436,8 +1448,19 @@ impl<'a> BodyWriter<'a> {
         &mut self,
         pcurve: &ocad_brep::Pcurve,
         surface: &Surface,
+        reverse_u: bool,
+        reverse_v: bool,
     ) -> Result<u64, WriteError> {
         let (uf, vf) = pcurve_factors(surface, self.builder.unit_scale);
+        if reverse_u || reverse_v {
+            let (ruf, rus, rvf, rvs) = surface_reflection_affine(surface, reverse_u, reverse_v);
+            let reflected =
+                crate::brep::transform_pcurve(&pcurve.curve, ruf, rus, rvf, rvs, pcurve.range)
+                    .ok_or(WriteError::UnsupportedGeometry(
+                        "reversed pcurve reflection",
+                    ))?;
+            return self.write_curve2(&reflected, (uf, vf), pcurve.range);
+        }
         self.write_curve2(&pcurve.curve, (uf, vf), pcurve.range)
     }
 
@@ -2002,6 +2025,83 @@ fn surface_parameter_periodicity(surface: &Surface) -> (bool, bool) {
         Surface::Extrusion(extrusion) => (curve_parameter_periodic(&extrusion.basis), false),
         Surface::Offset(offset) => surface_parameter_periodicity(&offset.basis),
     }
+}
+
+/// Whether a trimmed-surface axis reverses its basis parameterization,
+/// mirroring the reader's rule for periodic and open axes.
+fn trimmed_axis_flip(periodic: bool, sense: bool, p1: f64, p2: f64) -> bool {
+    if periodic { !sense } else { sense ^ (p2 > p1) }
+}
+
+/// The constant of a kernel curve's reversed-parameter relation
+/// `t' = center - t` (lines and parabolas negate around zero, circles and
+/// ellipses mirror around one turn, splines mirror their knot domain, and
+/// trimmed/offset carriers delegate to their basis).
+fn kernel_curve_reversal_center(curve: &Curve3) -> f64 {
+    match curve {
+        Curve3::Line(_) | Curve3::Parabola(_) | Curve3::Hyperbola(_) => 0.0,
+        Curve3::Circle(_) | Curve3::Ellipse(_) => std::f64::consts::TAU,
+        Curve3::Spline(spline) => {
+            let (a, b) = spline.domain();
+            a + b
+        }
+        Curve3::Trimmed(trimmed) => kernel_curve_reversal_center(&trimmed.basis),
+        Curve3::Offset(offset) => kernel_curve_reversal_center(&offset.basis),
+    }
+}
+
+fn surface_u_reversal_center(surface: &Surface) -> f64 {
+    match surface {
+        Surface::Plane(_) => 0.0,
+        Surface::Cylinder(_)
+        | Surface::Cone(_)
+        | Surface::Sphere(_)
+        | Surface::Torus(_)
+        | Surface::Revolution(_) => std::f64::consts::TAU,
+        Surface::Spline(spline) => {
+            let ((u0, u1), _) = spline.domain();
+            u0 + u1
+        }
+        Surface::Extrusion(extrusion) => kernel_curve_reversal_center(&extrusion.basis),
+        Surface::Offset(offset) => surface_u_reversal_center(&offset.basis),
+    }
+}
+
+fn surface_v_reversal_center(surface: &Surface) -> f64 {
+    match surface {
+        Surface::Plane(_)
+        | Surface::Cylinder(_)
+        | Surface::Cone(_)
+        | Surface::Sphere(_)
+        | Surface::Extrusion(_) => 0.0,
+        Surface::Torus(_) => std::f64::consts::TAU,
+        Surface::Revolution(revolution) => kernel_curve_reversal_center(&revolution.basis),
+        Surface::Spline(spline) => {
+            let (_, (v0, v1)) = spline.domain();
+            v0 + v1
+        }
+        Surface::Offset(offset) => surface_v_reversal_center(&offset.basis),
+    }
+}
+
+/// The affine reflection of kernel surface parameters matching a reversed
+/// trimmed-surface axis, as `(uf, us, vf, vs)` with `q' = s + f*q`.
+fn surface_reflection_affine(
+    surface: &Surface,
+    reverse_u: bool,
+    reverse_v: bool,
+) -> (f64, f64, f64, f64) {
+    let (uf, us) = if reverse_u {
+        (-1.0, surface_u_reversal_center(surface))
+    } else {
+        (1.0, 0.0)
+    };
+    let (vf, vs) = if reverse_v {
+        (-1.0, surface_v_reversal_center(surface))
+    } else {
+        (1.0, 0.0)
+    };
+    (uf, us, vf, vs)
 }
 
 /// The parameter divisor from the kernel surface parameter to the file
@@ -2851,6 +2951,104 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!((window.1 - 50.8).abs() < 1e-9, "{window:?}");
         assert!(window.2.abs() < 1e-9, "{window:?}");
         assert!((window.3 - 25.4).abs() < 1e-9, "{window:?}");
+    }
+
+    #[test]
+    fn loose_face_pcurves_follow_a_reversed_trimmed_surface() {
+        use ocad_topo::{EdgeUse, Sense};
+        let tols = Tolerances::spike();
+        let mut b = ocad_build::BodyBuilder::new();
+        let v0 = b.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let v1 = b.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let v2 = b.add_vertex(Point3::new(1.0, 1.0, 0.0));
+        let v3 = b.add_vertex(Point3::new(0.0, 1.0, 0.0));
+        let line = |origin: Point3<f64>, direction: Vector3<f64>| {
+            Curve3::Line(ocad_geom::Line3::try_new(origin, direction).unwrap())
+        };
+        let e0 = b
+            .add_edge(
+                line(Point3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 0.0, 0.0)),
+                (0.0, 1.0),
+                v0,
+                v1,
+                &tols,
+            )
+            .unwrap();
+        let e1 = b
+            .add_edge(
+                line(Point3::new(1.0, 0.0, 0.0), Vector3::new(0.0, 1.0, 0.0)),
+                (0.0, 1.0),
+                v1,
+                v2,
+                &tols,
+            )
+            .unwrap();
+        let e2 = b
+            .add_edge(
+                line(Point3::new(1.0, 1.0, 0.0), Vector3::new(-1.0, 0.0, 0.0)),
+                (0.0, 1.0),
+                v2,
+                v3,
+                &tols,
+            )
+            .unwrap();
+        let e3 = b
+            .add_edge(
+                line(Point3::new(0.0, 1.0, 0.0), Vector3::new(0.0, -1.0, 0.0)),
+                (0.0, 1.0),
+                v3,
+                v0,
+                &tols,
+            )
+            .unwrap();
+        let plane = ocad_geom::Plane::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let face = b
+            .add_face(
+                Surface::Plane(plane),
+                false,
+                vec![Loop {
+                    uses: [e0, e1, e2, e3]
+                        .into_iter()
+                        .map(|edge| EdgeUse {
+                            edge,
+                            sense: Sense::Forward,
+                        })
+                        .collect(),
+                }],
+                &tols,
+            )
+            .unwrap();
+        b.set_face_window(face, Some((0.0, 1.0, 0.0, 1.0))).unwrap();
+        let pcurve =
+            ocad_geom::Line2::try_new(Point2::new(0.0, 0.0), Vector2::new(1.0, 0.0)).unwrap();
+        b.add_face_pcurve(face, e0, Curve2::Line(pcurve), (0.0, 1.0))
+            .unwrap();
+        let body = b.build();
+        let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        assert!(
+            text.contains("RECTANGULAR_TRIMMED_SURFACE('',#") && text.contains(".F.,.T.)"),
+            "loose reversed window missing:\n{text}"
+        );
+        let back = &read_bodies(&text)[0];
+        let face = FaceId(0);
+        assert_eq!(back.topo().len_faces(), 1);
+        assert!(!back.face(face).unwrap().sense);
+        let pcurve = back
+            .face_pcurve(face, EdgeId(0))
+            .expect("loose pcurve lost");
+        let uv = pcurve.curve.point(0.5);
+        assert!((uv.x - 0.5).abs() < 1e-9 && uv.y.abs() < 1e-9, "{uv:?}");
+        let on_surface = back.face(face).unwrap().surface.point(uv.x, uv.y).unwrap();
+        let on_edge = back.edge(EdgeId(0)).unwrap().curve.point(0.5).unwrap();
+        assert!(
+            (on_surface - on_edge).norm() < 1e-9,
+            "{on_surface:?} vs {on_edge:?}"
+        );
     }
 
     #[test]

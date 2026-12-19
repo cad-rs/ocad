@@ -499,6 +499,141 @@ pub(crate) fn surface_parameter_transform(
     )
 }
 
+/// The constant `c` of a mapped curve's reversed-parameter relation
+/// `t' = c - t` in the kernel parameterization (lines and parabolas negate
+/// around zero, circles and ellipses mirror around one turn, splines mirror
+/// their knot domain, and trimmed/offset carriers delegate to their basis).
+fn mapped_curve_reversal_center_with(curve: &MappedCurve, depth: usize) -> Option<f64> {
+    if depth > 16 {
+        return None;
+    }
+    match curve {
+        MappedCurve::Line(_, _) | MappedCurve::Parabola(_) | MappedCurve::Hyperbola(_) => Some(0.0),
+        MappedCurve::Circle(_) | MappedCurve::Ellipse(_) => Some(std::f64::consts::TAU),
+        MappedCurve::Spline(spline) => {
+            let (a, b) = spline.domain();
+            Some(a + b)
+        }
+        MappedCurve::Trimmed { basis, .. } | MappedCurve::Offset { basis, .. } => {
+            mapped_curve_reversal_center_with(basis, depth + 1)
+        }
+    }
+}
+
+/// Reflects the affine surface-parameter transform `(uf, us, vf, vs)` on the
+/// axes a rectangular trim reversed in the reference reader. The reference
+/// reverses periodic angular parameters around one turn (`2pi - u`), open or
+/// negative axes around their step-basis origin (`-v`), splines around their
+/// knot-domain midpoint, and swept axes through their basis curve's
+/// reversed-parameter relation.
+#[allow(clippy::too_many_arguments)]
+fn surface_parameter_transform_reflected_with(
+    surface: &MappedSurface,
+    transform: (f64, f64, f64, f64),
+    reverse_u: bool,
+    reverse_v: bool,
+    depth: usize,
+    curve_of: &mut dyn FnMut(u64) -> Option<MappedCurve>,
+    surface_of: &mut dyn FnMut(u64) -> Option<MappedSurface>,
+) -> (f64, f64, f64, f64) {
+    if depth > 16 || (!reverse_u && !reverse_v) {
+        return transform;
+    }
+    let (mut uf, mut us, mut vf, mut vs) = transform;
+    let centered = |factor: f64, shift: f64, center: f64| (-factor, center - shift);
+    match surface {
+        MappedSurface::Plane(_) => {
+            if reverse_u {
+                uf = -uf;
+            }
+            if reverse_v {
+                vf = -vf;
+            }
+        }
+        MappedSurface::Cylinder(_) | MappedSurface::Cone(_) | MappedSurface::Sphere(_) => {
+            if reverse_u {
+                (uf, us) = centered(uf, us, std::f64::consts::TAU);
+            }
+            if reverse_v {
+                vf = -vf;
+            }
+        }
+        MappedSurface::Torus(_) => {
+            if reverse_u {
+                (uf, us) = centered(uf, us, std::f64::consts::TAU);
+            }
+            if reverse_v {
+                (vf, vs) = centered(vf, vs, std::f64::consts::TAU);
+            }
+        }
+        MappedSurface::Spline(spline) => {
+            let ((u0, u1), (v0, v1)) = spline.domain();
+            if reverse_u {
+                (uf, us) = centered(uf, us, u0 + u1);
+            }
+            if reverse_v {
+                (vf, vs) = centered(vf, vs, v0 + v1);
+            }
+        }
+        MappedSurface::Revolution { basis, .. } => {
+            if reverse_u {
+                (uf, us) = centered(uf, us, std::f64::consts::TAU);
+            }
+            if reverse_v {
+                if let Some(center) = curve_of(*basis)
+                    .and_then(|curve| mapped_curve_reversal_center_with(&curve, depth + 1))
+                {
+                    (vf, vs) = centered(vf, vs, center);
+                }
+            }
+        }
+        MappedSurface::Extrusion { basis, .. } => {
+            if reverse_u {
+                if let Some(center) = curve_of(*basis)
+                    .and_then(|curve| mapped_curve_reversal_center_with(&curve, depth + 1))
+                {
+                    (uf, us) = centered(uf, us, center);
+                }
+            }
+            if reverse_v {
+                vf = -vf;
+            }
+        }
+        MappedSurface::Offset { basis, .. } => {
+            if let Some(inner) = surface_of(*basis) {
+                return surface_parameter_transform_reflected_with(
+                    &inner,
+                    transform,
+                    reverse_u,
+                    reverse_v,
+                    depth + 1,
+                    curve_of,
+                    surface_of,
+                );
+            }
+        }
+    }
+    (uf, us, vf, vs)
+}
+
+/// The affine STEP-to-kernel parameter transform of a surface entity,
+/// preferring the reflected transform recorded for a rectangular trimmed
+/// surface over its basis transform.
+pub(crate) fn surface_entity_parameter_transform(
+    model: &MappedModel,
+    id: u64,
+    units: &FileUnits,
+    depth: usize,
+) -> (f64, f64, f64, f64) {
+    if let Some(transform) = model.surface_transform(id) {
+        return transform;
+    }
+    match model.surface(id) {
+        Some(surface) => surface_parameter_transform(model, surface, units, depth),
+        None => (1.0, 0.0, 1.0, 0.0),
+    }
+}
+
 /// All geometry built from the DATA section, keyed by entity id.
 #[derive(Debug, Default, Clone)]
 pub struct MappedModel {
@@ -521,6 +656,10 @@ pub struct MappedModel {
     /// Parameter shifts of mapped curve ids whose kernel parameterization is
     /// rotated from the file one (the ellipse axis-order swap's pi/2).
     curve_shifts: BTreeMap<u64, f64>,
+    /// Reflected affine parameter transforms of surfaces whose STEP
+    /// parameterization reverses a basis axis (rectangular trimmed surfaces
+    /// with a false sense, inherited by offsets and replicas).
+    surface_transforms: BTreeMap<u64, (f64, f64, f64, f64)>,
 }
 
 impl MappedModel {
@@ -586,6 +725,12 @@ impl MappedModel {
     /// its file parameterization (zero when there is none).
     pub(crate) fn curve_shift(&self, id: u64) -> f64 {
         self.curve_shifts.get(&id).copied().unwrap_or(0.0)
+    }
+
+    /// The reflected parameter transform recorded for a surface entity, if
+    /// its STEP parameterization reverses an axis of the basis.
+    pub(crate) fn surface_transform(&self, id: u64) -> Option<(f64, f64, f64, f64)> {
+        self.surface_transforms.get(&id).copied()
     }
 
     /// Built value counts: `(points, directions, vectors, frames, curves,
@@ -3347,6 +3492,18 @@ impl GeometryMapper {
         )
     }
 
+    fn live_surface_entity_transform(
+        &self,
+        id: u64,
+        surface: &MappedSurface,
+        depth: usize,
+    ) -> (f64, f64, f64, f64) {
+        if let Some(transform) = self.file.model.surface_transform(id) {
+            return transform;
+        }
+        self.live_surface_parameter_transform(surface, depth)
+    }
+
     fn live_surface_periodicities(&self, surface: &MappedSurface, depth: usize) -> (bool, bool) {
         let mut curve_of = |id: u64| match self.built.get(&id) {
             Some(Built::Curve(curve)) => Some(curve.clone()),
@@ -3373,7 +3530,7 @@ impl GeometryMapper {
             return Err(Skip::Bad("non-finite surface point parameters"));
         }
         let surface = self.surface_of(surface_id)?;
-        let (uf, us, vf, vs) = self.live_surface_parameter_transform(&surface, depth);
+        let (uf, us, vf, vs) = self.live_surface_entity_transform(surface_id, &surface, depth);
         Ok((us + uf * raw_u, vs + vf * raw_v))
     }
 
@@ -3931,8 +4088,11 @@ impl GeometryMapper {
     /// surface, the bounds become its natural parameter window, and the
     /// explicit sense flags (together with the bound order on open axes)
     /// decide whether the trimmed parameterization reverses the basis
-    /// normal. The kernel surface keeps the basis and the normal reversal
-    /// is carried as a face-sense flip.
+    /// normal and parameter axes. The kernel surface keeps the basis, the
+    /// normal reversal is carried as a face-sense flip, and the axis
+    /// reversal is recorded as the reflected parameter transform applied to
+    /// pcurves and `POINT_ON_SURFACE` coordinates in the trimmed surface's
+    /// parameter space.
     fn map_rectangular_trimmed_surface(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let basis = ref_id(params.get(1))?;
         let surface = self.surface_of(basis)?;
@@ -3945,7 +4105,8 @@ impl GeometryMapper {
         let raw_u2 = raw(3)?;
         let raw_v1 = raw(4)?;
         let raw_v2 = raw(5)?;
-        let (uf, us, vf, vs) = self.live_surface_parameter_transform(&surface, 8);
+        let basis_transform = self.live_surface_entity_transform(basis, &surface, 8);
+        let (uf, us, vf, vs) = basis_transform;
         let u1 = us + uf * raw_u1;
         let u2 = us + uf * raw_u2;
         let v1 = vs + vf * raw_v1;
@@ -3953,14 +4114,35 @@ impl GeometryMapper {
         let u_sense = boolean(params.get(6))?;
         let v_sense = boolean(params.get(7))?;
         let (periodic_u, periodic_v) = self.live_surface_periodicities(&surface, 8);
-        let own_flip = trimmed_axis_flip(periodic_u, u_sense, u1, u2)
-            ^ trimmed_axis_flip(periodic_v, v_sense, v1, v2);
+        let reverse_u = trimmed_axis_flip(periodic_u, u_sense, u1, u2);
+        let reverse_v = trimmed_axis_flip(periodic_v, v_sense, v1, v2);
+        let own_flip = reverse_u ^ reverse_v;
         let flipped = self.file.model.surface_flipped(basis) ^ own_flip;
         if flipped {
             self.file.model.flipped_surfaces.insert(id);
         } else {
             self.file.model.flipped_surfaces.remove(&id);
         }
+        let reflected = {
+            let mut curve_of = |curve_id: u64| match self.built.get(&curve_id) {
+                Some(Built::Curve(curve)) => Some(curve.clone()),
+                _ => self.file.model.curve(curve_id).cloned(),
+            };
+            let mut surface_of = |surface_id: u64| match self.built.get(&surface_id) {
+                Some(Built::Surface(surface)) => Some(surface.clone()),
+                _ => self.file.model.surface(surface_id).cloned(),
+            };
+            surface_parameter_transform_reflected_with(
+                &surface,
+                basis_transform,
+                reverse_u,
+                reverse_v,
+                0,
+                &mut curve_of,
+                &mut surface_of,
+            )
+        };
+        self.file.model.surface_transforms.insert(id, reflected);
         self.file.model.surface_windows.insert(id, (u1, u2, v1, v2));
         self.built.insert(id, Built::Surface(surface));
         Ok(())
@@ -4100,6 +4282,9 @@ impl GeometryMapper {
         if basis_flipped {
             distance = -distance;
             self.file.model.flipped_surfaces.insert(id);
+        }
+        if let Some(transform) = self.file.model.surface_transform(basis) {
+            self.file.model.surface_transforms.insert(id, transform);
         }
         self.built.insert(
             id,
@@ -4843,6 +5028,9 @@ impl GeometryMapper {
         let replicated = self.replicate_surface(&parent, transform, 0)?;
         if self.file.model.surface_flipped(parent_id) {
             self.file.model.flipped_surfaces.insert(id);
+        }
+        if let Some(transform) = self.file.model.surface_transform(parent_id) {
+            self.file.model.surface_transforms.insert(id, transform);
         }
         self.built.insert(id, Built::Surface(replicated));
         Ok(())
@@ -8799,6 +8987,51 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(file.surface_flipped(7));
         assert!(!file.surface_flipped(8));
     }
+    #[test]
+    fn rectangular_trimmed_surface_reversals_transform_parameter_space() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CYLINDRICAL_SURFACE('',#4,1.);\n\
+#6=RECTANGULAR_TRIMMED_SURFACE('',#5,0.,1.5707963267948966,0.,2.,.F.,.T.);\n\
+#7=TOROIDAL_SURFACE('',#4,2.,0.5);\n\
+#8=RECTANGULAR_TRIMMED_SURFACE('',#7,0.,1.5707963267948966,0.,1.5707963267948966,.F.,.F.);\n\
+#9=CONICAL_SURFACE('',#4,10.,0.7853981633974483);\n\
+#10=RECTANGULAR_TRIMMED_SURFACE('',#9,0.,1.5707963267948966,0.,0.5,.T.,.F.);\n\
+#11=CIRCLE('',#4,1.);\n\
+#12=AXIS1_PLACEMENT('',#1,#2);\n\
+#13=SURFACE_OF_REVOLUTION('',#11,#12);\n\
+#14=RECTANGULAR_TRIMMED_SURFACE('',#13,0.,1.5707963267948966,0.,1.5707963267948966,.F.,.F.);\n\
+#15=POINT_ON_SURFACE('',#6,0.25,0.5);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let tau = std::f64::consts::TAU;
+        let close = |value: f64, expected: f64| (value - expected).abs() < 1e-12;
+        let transform = |id: u64| file.model.surface_transform(id).unwrap();
+        let (uf, us, vf, vs) = transform(6);
+        assert!(close(uf, -1.0) && close(us, tau), "{uf} {us}");
+        assert!(close(vf, 1.0) && close(vs, 0.0), "{vf} {vs}");
+        let (uf, us, vf, vs) = transform(8);
+        assert!(close(uf, -1.0) && close(us, tau), "{uf} {us}");
+        assert!(close(vf, -1.0) && close(vs, tau), "{vf} {vs}");
+        // The cone's axial origin (its ring at the placement plane) stays
+        // fixed when the axial direction reverses.
+        let (uf, us, vf, vs) = transform(10);
+        assert!(close(uf, 1.0) && close(us, 0.0), "{uf} {us}");
+        assert!(close(vf, -1.0) && close(vs, 10.0), "{vf} {vs}");
+        let (uf, us, vf, vs) = transform(14);
+        assert!(close(uf, -1.0) && close(us, tau), "{uf} {us}");
+        assert!(close(vf, -1.0) && close(vs, tau), "{vf} {vs}");
+        let Some(MappedPoint::P3(point)) = file.model.point(15) else {
+            panic!("point on surface did not map");
+        };
+        let expected = Point3::new((tau - 0.25).cos(), (tau - 0.25).sin(), 0.5);
+        assert!((*point - expected).norm() < 1e-12, "{point:?}");
+    }
+
     #[test]
     fn surface_parameter_transforms_match_step_parameterizations() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\

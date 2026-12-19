@@ -668,12 +668,7 @@ fn kernel_surface(
 }
 
 fn pcurve_parameter_transform(file: &MappedFile, surface_id: u64) -> (f64, f64, f64, f64) {
-    match file.model.surface(surface_id) {
-        Some(surface) => {
-            crate::geom::surface_parameter_transform(&file.model, surface, &file.units, 8)
-        }
-        None => (1.0, 0.0, 1.0, 0.0),
-    }
+    crate::geom::surface_entity_parameter_transform(&file.model, surface_id, &file.units, 8)
 }
 
 fn transform_point2(p: Point2<f64>, uf: f64, us: f64, vf: f64, vs: f64) -> Point2<f64> {
@@ -753,7 +748,7 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
     transform_pcurve(curve, uf, 0.0, vf, 0.0, range)
 }
 
-fn transform_pcurve(
+pub(crate) fn transform_pcurve(
     curve: &Curve2,
     uf: f64,
     us: f64,
@@ -829,11 +824,12 @@ fn transform_pcurve(
         Curve2::Circle(circle) => {
             if (uf - vf).abs() <= 1e-12 * uf.abs().max(vf.abs()).max(1.0) {
                 let center = transform_point2(circle.center(), uf, us, vf, vs);
+                let sign = if uf >= 0.0 { 1.0 } else { -1.0 };
                 Circle2::try_new(
                     center,
-                    circle.x_dir(),
-                    Some(circle.y_dir()),
-                    circle.radius() * uf,
+                    circle.x_dir() * sign,
+                    Some(circle.y_dir() * sign),
+                    circle.radius() * uf.abs(),
                 )
                 .ok()
                 .map(Curve2::Circle)
@@ -854,12 +850,13 @@ fn transform_pcurve(
         Curve2::Ellipse(ellipse) => {
             if (uf - vf).abs() <= 1e-12 * uf.abs().max(vf.abs()).max(1.0) {
                 let center = transform_point2(ellipse.center(), uf, us, vf, vs);
+                let sign = if uf >= 0.0 { 1.0 } else { -1.0 };
                 Ellipse2::try_new(
                     center,
-                    ellipse.x_dir(),
-                    Some(ellipse.y_dir()),
-                    ellipse.major_radius() * uf,
-                    ellipse.minor_radius() * uf,
+                    ellipse.x_dir() * sign,
+                    Some(ellipse.y_dir() * sign),
+                    ellipse.major_radius() * uf.abs(),
+                    ellipse.minor_radius() * uf.abs(),
                 )
                 .ok()
                 .map(Curve2::Ellipse)
@@ -930,7 +927,7 @@ fn transform_pcurve(
             let basis = transform_pcurve(&offset.basis, uf, us, vf, vs, range)?;
             Some(Curve2::Offset(Box::new(OffsetCurve2 {
                 basis,
-                distance: offset.distance * uf,
+                distance: offset.distance * uf.abs(),
             })))
         }
     }
@@ -8530,6 +8527,65 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!((center.x - 12.0).abs() < 1e-12, "{center:?}");
         assert!((center.y - 24.0).abs() < 1e-12, "{center:?}");
         assert!((moved.radius() - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pcurve_parameter_transform_reflects_reversed_trimmed_axes() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CYLINDRICAL_SURFACE('',#4,1.);\n\
+#6=RECTANGULAR_TRIMMED_SURFACE('',#5,0.,1.5707963267948966,0.,2.,.F.,.T.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let (uf, us, vf, vs) = pcurve_parameter_transform(&file, 6);
+        assert!((uf + 1.0).abs() < 1e-12 && (us - std::f64::consts::TAU).abs() < 1e-12);
+        assert!((vf - 1.0).abs() < 1e-12 && vs.abs() < 1e-12);
+        let circle = Curve2::Circle(
+            Circle2::try_new(
+                nalgebra::Point2::new(0.25, 0.5),
+                nalgebra::Vector2::new(1.0, 0.0),
+                Some(nalgebra::Vector2::new(0.0, 1.0)),
+                0.2,
+            )
+            .unwrap(),
+        );
+        let moved =
+            transform_pcurve(&circle, uf, us, vf, vs, (0.0, std::f64::consts::TAU)).unwrap();
+        for t in [0.0, 0.7, 2.1] {
+            let old = circle.point(t);
+            let got = moved.point(t);
+            assert!(
+                (got.x - (us + uf * old.x)).abs() < 1e-12
+                    && (got.y - (vs + vf * old.y)).abs() < 1e-12,
+                "t={t}: {got:?} vs {old:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_uniform_pcurve_scaling_keeps_the_frame_parameterization() {
+        let circle = Curve2::Circle(
+            Circle2::try_new(
+                nalgebra::Point2::new(1.0, 1.0),
+                nalgebra::Vector2::new(1.0, 0.0),
+                Some(nalgebra::Vector2::new(0.0, 1.0)),
+                2.0,
+            )
+            .unwrap(),
+        );
+        let moved = scale_pcurve(&circle, -3.0, -3.0, (0.0, 1.0)).unwrap();
+        for t in [0.0, 1.0, 4.0] {
+            let old = circle.point(t);
+            let got = moved.point(t);
+            assert!(
+                (got.x + 3.0 * old.x).abs() < 1e-12 && (got.y + 3.0 * old.y).abs() < 1e-12,
+                "t={t}: {got:?} vs {old:?}"
+            );
+        }
     }
 
     #[test]
