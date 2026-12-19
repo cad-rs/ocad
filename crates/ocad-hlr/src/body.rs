@@ -8,7 +8,7 @@
 //! `ocad_tess::silhouette_lines`.
 
 use nalgebra::Point3;
-use ocad_brep::Body;
+use ocad_brep::{Body, Curve3};
 use ocad_math::Rigid3;
 use ocad_tess::{
     CancelToken, EdgeClass, EdgeSampler, SilhouetteParams, SilhouetteView, TessError,
@@ -17,8 +17,8 @@ use ocad_tess::{
 use ocad_topo::EdgeId;
 
 use crate::hidden::{
-    HlrCurve, HlrError, HlrLineKind, HlrParams, HlrPlacedBody, HlrSource, HlrStroke, HlrView,
-    hidden_lines_scene, placement_local_dir, placement_local_point, validate_placement,
+    HlrCurve, HlrError, HlrExactCurve, HlrLineKind, HlrParams, HlrPlacedBody, HlrSource, HlrStroke,
+    HlrView, hidden_lines_scene, placement_local_dir, placement_local_point, validate_placement,
 };
 
 /// Hidden-line extraction failures.
@@ -154,6 +154,7 @@ fn build_strokes(
             kind,
             points,
             closed,
+            exact: exact_edge_curve(&geometry.curve.transformed(placement), geometry.range),
         });
     }
     let Some(silhouette_view) = silhouette_view(view, placement) else {
@@ -183,9 +184,28 @@ fn build_strokes(
             kind: HlrLineKind::Outline,
             points,
             closed: curve.closed,
+            exact: None,
         });
     }
     Ok(strokes)
+}
+
+fn exact_edge_curve(curve: &Curve3, range: (f64, f64)) -> Option<HlrExactCurve> {
+    match curve {
+        Curve3::Line(_) => Some(HlrExactCurve::Line {
+            start: curve.point(range.0).ok()?,
+            end: curve.point(range.1).ok()?,
+        }),
+        Curve3::Circle(circle) => Some(HlrExactCurve::Circle {
+            center: circle.center(),
+            x_axis: circle.x_dir(),
+            y_axis: circle.y_dir(),
+            radius: circle.radius(),
+            start_angle: range.0,
+            sweep_angle: range.1 - range.0,
+        }),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -194,6 +214,52 @@ mod tests {
     use super::*;
     use crate::hidden::HlrVisibility;
     use ocad_build::prim;
+
+    #[test]
+    fn box_edges_report_exact_line_shapes() {
+        let body = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let view = HlrView::parallel(
+            nalgebra::Vector3::new(-1.0, -1.0, -1.0),
+            nalgebra::Vector3::z(),
+        )
+        .unwrap();
+        let curves = hlr_lines(&body, &view, &HlrParams::new(1.0e-4), &CancelToken::new()).unwrap();
+        assert!(!curves.is_empty());
+        for curve in &curves {
+            assert!(
+                matches!(curve.shape, crate::HlrCurveShape::Line { .. }),
+                "box edge must project as an exact line: {:?}",
+                curve.shape
+            );
+        }
+    }
+
+    #[test]
+    fn cylinder_axis_view_reports_arc_shapes() {
+        let body = prim::cylinder_solid(1.0, 2.0).unwrap();
+        let view = HlrView::parallel(
+            nalgebra::Vector3::new(0.0, 0.0, -1.0),
+            nalgebra::Vector3::y(),
+        )
+        .unwrap();
+        let curves = hlr_lines(&body, &view, &HlrParams::new(1.0e-3), &CancelToken::new()).unwrap();
+        let arcs: Vec<_> = curves
+            .iter()
+            .filter_map(|curve| match curve.shape {
+                crate::HlrCurveShape::Arc {
+                    center,
+                    radius,
+                    full,
+                    ..
+                } => Some((center, radius, full)),
+                _ => None,
+            })
+            .collect();
+        assert!(!arcs.is_empty(), "cylinder cap circle must report an arc");
+        assert!(arcs.iter().any(|(center, radius, _)| {
+            center[0].abs() < 1.0e-6 && center[1].abs() < 1.0e-6 && (radius - 1.0).abs() < 1.0e-6
+        }));
+    }
 
     #[test]
     fn box_oblique_view_has_nine_visible_and_three_hidden_edges() {

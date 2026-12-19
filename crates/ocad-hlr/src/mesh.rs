@@ -154,6 +154,7 @@ fn mesh_strokes(
             kind,
             points,
             closed,
+            exact: None,
         });
     }
     for face_range in &mesh.faces {
@@ -176,6 +177,7 @@ fn mesh_strokes(
                 kind: HlrLineKind::Outline,
                 points: chain,
                 closed,
+                exact: None,
             });
         }
     }

@@ -18,7 +18,7 @@ mod mesh;
 
 pub use body::{HlrLinesError, hlr_lines, hlr_scene_lines};
 pub use hidden::{
-    HlrCurve, HlrError, HlrLineKind, HlrParams, HlrPlacedBody, HlrSource, HlrStroke, HlrView,
-    HlrVisibility, hidden_lines, hidden_lines_scene,
+    HlrCurve, HlrCurveShape, HlrError, HlrExactCurve, HlrLineKind, HlrParams, HlrPlacedBody,
+    HlrSource, HlrStroke, HlrView, HlrVisibility, hidden_lines, hidden_lines_scene,
 };
 pub use mesh::{hlr_mesh_lines, hlr_mesh_scene_lines};

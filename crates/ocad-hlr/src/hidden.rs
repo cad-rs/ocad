@@ -223,6 +223,60 @@ pub enum HlrVisibility {
     Uncertain,
 }
 
+/// Exact model-space carrier of a stroke, where one exists.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HlrExactCurve {
+    /// Straight segment between two points.
+    Line {
+        /// Segment start.
+        start: Point3<f64>,
+        /// Segment end.
+        end: Point3<f64>,
+    },
+    /// Circular arc in its own 3D frame.
+    Circle {
+        /// Circle center.
+        center: Point3<f64>,
+        /// Unit x axis of the circle plane.
+        x_axis: Vector3<f64>,
+        /// Unit y axis of the circle plane.
+        y_axis: Vector3<f64>,
+        /// Circle radius.
+        radius: f64,
+        /// Arc start angle, in radians.
+        start_angle: f64,
+        /// Arc signed sweep angle, in radians.
+        sweep_angle: f64,
+    },
+}
+
+/// Exact 2D shape of one projected curve piece.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HlrCurveShape {
+    /// Sampled polyline only.
+    Polyline,
+    /// Straight segment in view coordinates.
+    Line {
+        /// Segment start in view coordinates.
+        start: [f64; 2],
+        /// Segment end in view coordinates.
+        end: [f64; 2],
+    },
+    /// Circular arc in view coordinates.
+    Arc {
+        /// Center in view coordinates.
+        center: [f64; 2],
+        /// Arc radius in view coordinates.
+        radius: f64,
+        /// Start angle in radians.
+        start_angle: f64,
+        /// Signed sweep in radians.
+        sweep_angle: f64,
+        /// Whether the arc covers a whole circle.
+        full: bool,
+    },
+}
+
 /// One stroke entering hidden-line classification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HlrStroke {
@@ -236,6 +290,8 @@ pub struct HlrStroke {
     pub points: Vec<Point3<f64>>,
     /// Whether the last point connects back to the first.
     pub closed: bool,
+    /// Exact carrier when the stroke is a straight line or circle.
+    pub exact: Option<HlrExactCurve>,
 }
 
 /// Hidden-line controls.
@@ -282,6 +338,8 @@ pub struct HlrCurve {
     pub points: Vec<[f64; 3]>,
     /// View-plane coordinates paired with `points`.
     pub screen: Vec<[f64; 2]>,
+    /// Exact 2D shape when the carrier projects analytically.
+    pub shape: HlrCurveShape,
 }
 
 /// One placed body in a hidden-line scene: `world = rotation * local + translation`.
@@ -523,6 +581,7 @@ pub(crate) fn hidden_lines_with_oracle(
                 source: stroke.source,
                 kind: stroke.kind,
                 visibility: last.2,
+                shape: projected_shape(stroke.projection, &screen),
                 points,
                 screen,
             });
@@ -534,6 +593,7 @@ pub(crate) fn hidden_lines_with_oracle(
                 source: stroke.source,
                 kind: stroke.kind,
                 visibility,
+                shape: projected_shape(stroke.projection, &screen),
                 points,
                 screen,
             });
@@ -778,6 +838,13 @@ fn body_edge_faces(body: &Body) -> Vec<Vec<FaceId>> {
     out
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ExactProjection {
+    None,
+    Line,
+    Circle { center: [f64; 2], radius: f64 },
+}
+
 struct PreparedStroke {
     body: usize,
     source: HlrSource,
@@ -787,6 +854,7 @@ struct PreparedStroke {
     cum: Vec<f64>,
     own_faces: Vec<FaceId>,
     closed: bool,
+    projection: ExactProjection,
 }
 
 impl PreparedStroke {
@@ -864,7 +932,88 @@ fn prepare_stroke(
         cum,
         own_faces,
         closed: stroke.closed,
+        projection: project_exact(stroke.exact.as_ref(), view, params),
     })
+}
+
+fn project_exact(
+    exact: Option<&HlrExactCurve>,
+    view: &HlrView,
+    params: &HlrParams,
+) -> ExactProjection {
+    match exact {
+        Some(HlrExactCurve::Line { .. }) => ExactProjection::Line,
+        Some(HlrExactCurve::Circle {
+            center,
+            x_axis,
+            y_axis,
+            radius,
+            ..
+        }) => {
+            let Some(forward) = view.parallel_direction() else {
+                return ExactProjection::None;
+            };
+            let normal = x_axis.cross(y_axis);
+            let len = normal.norm();
+            if len <= f64::EPSILON || !radius.is_finite() || *radius <= 0.0 {
+                return ExactProjection::None;
+            }
+            let alignment = (normal / len).dot(&forward).abs();
+            let epsilon = params.tolerances.angular.max(1.0e-9);
+            if alignment >= 1.0 - epsilon {
+                view.project(*center)
+                    .map_or(ExactProjection::None, |center| ExactProjection::Circle {
+                        center,
+                        radius: *radius,
+                    })
+            } else if alignment <= epsilon {
+                ExactProjection::Line
+            } else {
+                ExactProjection::None
+            }
+        }
+        None => ExactProjection::None,
+    }
+}
+
+fn projected_shape(projection: ExactProjection, screen: &[[f64; 2]]) -> HlrCurveShape {
+    if screen.len() < 2 {
+        return HlrCurveShape::Polyline;
+    }
+    match projection {
+        ExactProjection::None => HlrCurveShape::Polyline,
+        ExactProjection::Line => HlrCurveShape::Line {
+            start: screen[0],
+            end: screen[screen.len() - 1],
+        },
+        ExactProjection::Circle { center, radius } => {
+            let mut previous =
+                ocad_math::deterministic::atan2(screen[0][1] - center[1], screen[0][0] - center[0]);
+            let start_angle = previous;
+            let mut sweep_angle = 0.0;
+            for point in &screen[1..] {
+                let angle =
+                    ocad_math::deterministic::atan2(point[1] - center[1], point[0] - center[0]);
+                let mut delta = angle - previous;
+                while delta > std::f64::consts::PI {
+                    delta -= std::f64::consts::TAU;
+                }
+                while delta < -std::f64::consts::PI {
+                    delta += std::f64::consts::TAU;
+                }
+                sweep_angle += delta;
+                previous = angle;
+            }
+            let full = (sweep_angle.abs() - std::f64::consts::TAU).abs() <= 1.0e-3;
+            HlrCurveShape::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep_angle,
+                full,
+            }
+        }
+    }
 }
 
 fn cut_epsilon(stroke: &PreparedStroke, params: &HlrParams) -> f64 {
@@ -1112,6 +1261,7 @@ mod tests {
                 kind: HlrLineKind::Sharp,
                 points: vec![p0, p1],
                 closed: false,
+                exact: None,
             });
         }
         out
@@ -1127,6 +1277,7 @@ mod tests {
             kind,
             points: vec![Point3::new(0.2, 0.5, z), Point3::new(0.8, 0.5, z)],
             closed: false,
+            exact: None,
         }
     }
 
@@ -1226,6 +1377,7 @@ mod tests {
                 kind: HlrLineKind::Sharp,
                 points: vec![Point3::new(-1.0, 0.5, 2.0), Point3::new(2.0, 0.5, 2.0)],
                 closed: false,
+                exact: None,
             },
             HlrStroke {
                 body: 0,
@@ -1233,6 +1385,7 @@ mod tests {
                 kind: HlrLineKind::Sharp,
                 points: vec![Point3::new(0.5, -1.0, 2.0), Point3::new(0.5, 2.0, 2.0)],
                 closed: false,
+                exact: None,
             },
         ];
         let prepared: Vec<_> = strokes
@@ -1265,6 +1418,7 @@ mod tests {
             kind: HlrLineKind::Sharp,
             points: vec![Point3::new(0.2, 0.5, z), Point3::new(0.8, 0.5, z)],
             closed: false,
+            exact: None,
         };
         let strokes = vec![line(2.0), line(-1.0), line(2.0)];
         let curves = hidden_lines(&[&body], &view, &strokes, &params).unwrap();
@@ -1293,6 +1447,7 @@ mod tests {
             kind: HlrLineKind::Sharp,
             points: square,
             closed: true,
+            exact: None,
         };
         let curves = hidden_lines(&[&body], &view, &[stroke], &params).unwrap();
         assert!(curves.iter().any(|c| c.visibility == HlrVisibility::Hidden));
