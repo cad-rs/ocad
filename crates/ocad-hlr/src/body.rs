@@ -290,6 +290,15 @@ fn exact_edge_curve(curve: &Curve3, range: (f64, f64)) -> Option<HlrExactCurve> 
             start_angle: range.0,
             sweep_angle: range.1 - range.0,
         }),
+        Curve3::Ellipse(ellipse) => Some(HlrExactCurve::Ellipse {
+            center: ellipse.center(),
+            x_axis: ellipse.x_dir(),
+            y_axis: ellipse.y_dir(),
+            x_radius: ellipse.major_radius(),
+            y_radius: ellipse.minor_radius(),
+            start_angle: range.0,
+            sweep_angle: range.1 - range.0,
+        }),
         _ => None,
     }
 }
@@ -352,6 +361,111 @@ mod tests {
         assert!(arcs.iter().any(|(center, radius, _)| {
             center[0].abs() < 1.0e-6 && center[1].abs() < 1.0e-6 && (radius - 1.0).abs() < 1.0e-6
         }));
+    }
+
+    #[test]
+    fn oblique_cylinder_caps_report_ellipse_shapes() {
+        let body = prim::cylinder_solid(1.0, 2.0).unwrap();
+        let view = HlrView::parallel(
+            nalgebra::Vector3::new(1.0, -1.0, -0.5),
+            nalgebra::Vector3::z(),
+        )
+        .unwrap();
+        let curves = hlr_lines(&body, &view, &HlrParams::new(1.0e-3), &CancelToken::new()).unwrap();
+        let forward = view.parallel_direction().unwrap();
+        let minor = forward.z.abs();
+        let mut full_ellipses = 0;
+        let mut ellipses = 0;
+        for curve in &curves {
+            let crate::HlrCurveShape::Ellipse {
+                center,
+                x_axis,
+                y_axis,
+                sweep_angle,
+                full,
+                ..
+            } = curve.shape
+            else {
+                continue;
+            };
+            ellipses += 1;
+            if full {
+                full_ellipses += 1;
+            }
+            assert!(
+                ((sweep_angle.abs() - std::f64::consts::TAU).abs() < 1.0e-3) == full,
+                "full flag must reflect a whole ellipse"
+            );
+            let det = x_axis[0] * y_axis[1] - x_axis[1] * y_axis[0];
+            assert!(det.abs() > 1.0e-6, "projected cap must not be edge-on");
+            for point in &curve.screen {
+                let d = [point[0] - center[0], point[1] - center[1]];
+                let a = (d[0] * y_axis[1] - d[1] * y_axis[0]) / det;
+                let b = (x_axis[0] * d[1] - x_axis[1] * d[0]) / det;
+                let radius = (a * a + b * b).sqrt();
+                assert!(
+                    (radius - 1.0).abs() < 1.0e-3,
+                    "cap point off the unit-circle preimage: radius {radius}"
+                );
+            }
+            let uu = x_axis[0] * x_axis[0] + x_axis[1] * x_axis[1];
+            let vv = y_axis[0] * y_axis[0] + y_axis[1] * y_axis[1];
+            let trace = uu + vv;
+            let disc = (trace * trace - 4.0 * det * det).max(0.0).sqrt();
+            let major = (0.5 * (trace + disc)).sqrt();
+            let minor_axis = (0.5 * (trace - disc).max(0.0)).sqrt();
+            assert!(
+                (major - 1.0).abs() < 1.0e-6,
+                "cap major semi-axis must equal the circle radius: {major}"
+            );
+            assert!(
+                (minor_axis - minor).abs() < 1.0e-6,
+                "cap minor semi-axis must equal r*|n.f|: {minor_axis} vs {minor}"
+            );
+        }
+        assert!(
+            ellipses > 0,
+            "oblique cylinder caps must report ellipse shapes: {:?}",
+            curves
+                .iter()
+                .map(|c| (c.kind, c.visibility, c.shape))
+                .collect::<Vec<_>>()
+        );
+        assert!(full_ellipses > 0, "a cap circle must stay a full ellipse");
+    }
+
+    #[test]
+    fn exact_edge_curve_maps_ellipses() {
+        let ellipse = ocad_geom::Ellipse3::try_new(
+            Point3::new(1.0, 2.0, 3.0),
+            nalgebra::Vector3::x(),
+            nalgebra::Vector3::y(),
+            2.0,
+            0.5,
+        )
+        .unwrap();
+        let curve = Curve3::Ellipse(ellipse);
+        let exact = exact_edge_curve(&curve, (0.25, 1.25)).unwrap();
+        match exact {
+            HlrExactCurve::Ellipse {
+                center,
+                x_axis,
+                y_axis,
+                x_radius,
+                y_radius,
+                start_angle,
+                sweep_angle,
+            } => {
+                assert_eq!(center, Point3::new(1.0, 2.0, 3.0));
+                assert_eq!(x_axis, nalgebra::Vector3::x());
+                assert_eq!(y_axis, nalgebra::Vector3::y());
+                assert_eq!(x_radius, 2.0);
+                assert_eq!(y_radius, 0.5);
+                assert_eq!(start_angle, 0.25);
+                assert_eq!(sweep_angle, 1.0);
+            }
+            other => panic!("expected an ellipse carrier: {other:?}"),
+        }
     }
 
     #[test]

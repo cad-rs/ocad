@@ -256,6 +256,24 @@ pub enum HlrExactCurve {
         /// Arc signed sweep angle, in radians.
         sweep_angle: f64,
     },
+    /// Elliptic arc in its own 3D frame, parameterized as
+    /// `center + x_radius cos(u) x_axis + y_radius sin(u) y_axis`.
+    Ellipse {
+        /// Ellipse center.
+        center: Point3<f64>,
+        /// Unit x axis of the ellipse plane.
+        x_axis: Vector3<f64>,
+        /// Unit y axis of the ellipse plane.
+        y_axis: Vector3<f64>,
+        /// Radius along `x_axis`.
+        x_radius: f64,
+        /// Radius along `y_axis`.
+        y_radius: f64,
+        /// Arc start eccentric angle, in radians.
+        start_angle: f64,
+        /// Arc signed sweep angle, in radians.
+        sweep_angle: f64,
+    },
 }
 
 /// Exact 2D shape of one projected curve piece.
@@ -283,6 +301,23 @@ pub enum HlrCurveShape {
         /// Whether the arc covers a whole circle.
         full: bool,
     },
+    /// Elliptic arc in view coordinates, parameterized as
+    /// `center + x_axis cos(t) + y_axis sin(t)`; the axis vectors are
+    /// conjugate radius vectors of the projected circle or ellipse.
+    Ellipse {
+        /// Center in view coordinates.
+        center: [f64; 2],
+        /// Conjugate radius vector along parameter zero.
+        x_axis: [f64; 2],
+        /// Conjugate radius vector along parameter quarter turn.
+        y_axis: [f64; 2],
+        /// Start parameter in radians.
+        start_angle: f64,
+        /// Signed sweep in radians.
+        sweep_angle: f64,
+        /// Whether the arc covers a whole ellipse.
+        full: bool,
+    },
 }
 
 /// One stroke entering hidden-line classification.
@@ -298,7 +333,7 @@ pub struct HlrStroke {
     pub points: Vec<Point3<f64>>,
     /// Whether the last point connects back to the first.
     pub closed: bool,
-    /// Exact carrier when the stroke is a straight line or circle.
+    /// Exact carrier when the stroke is a line, circle or ellipse.
     pub exact: Option<HlrExactCurve>,
 }
 
@@ -938,7 +973,51 @@ fn body_edge_faces(body: &Body) -> Vec<Vec<FaceId>> {
 enum ExactProjection {
     None,
     Line,
-    Circle { center: [f64; 2], radius: f64 },
+    Circle {
+        center: [f64; 2],
+        radius: f64,
+    },
+    Ellipse {
+        center: [f64; 2],
+        x_axis: [f64; 2],
+        y_axis: [f64; 2],
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExactConic {
+    center: Point3<f64>,
+    x_axis: Vector3<f64>,
+    y_axis: Vector3<f64>,
+    x_radius: f64,
+    y_radius: f64,
+    start_angle: f64,
+    sweep_angle: f64,
+}
+
+impl ExactConic {
+    fn point(&self, angle: f64) -> Point3<f64> {
+        let (sin, cos) = (
+            ocad_math::deterministic::sin(angle),
+            ocad_math::deterministic::cos(angle),
+        );
+        self.center + (self.x_axis * (self.x_radius * cos) + self.y_axis * (self.y_radius * sin))
+    }
+
+    fn derivative(&self, angle: f64) -> Vector3<f64> {
+        let (sin, cos) = (
+            ocad_math::deterministic::sin(angle),
+            ocad_math::deterministic::cos(angle),
+        );
+        self.x_axis * (-self.x_radius * sin) + self.y_axis * (self.y_radius * cos)
+    }
+
+    fn angle_of(&self, point: Point3<f64>) -> f64 {
+        let d = point - self.center;
+        let cx = d.dot(&self.x_axis) / self.x_radius;
+        let sy = d.dot(&self.y_axis) / self.y_radius;
+        ocad_math::deterministic::atan2(sy, cx)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -947,14 +1026,7 @@ enum ExactParam {
         start: Point3<f64>,
         end: Point3<f64>,
     },
-    Circle {
-        center: Point3<f64>,
-        x_axis: Vector3<f64>,
-        y_axis: Vector3<f64>,
-        radius: f64,
-        start_angle: f64,
-        sweep_angle: f64,
-    },
+    Conic(ExactConic),
 }
 
 struct PreparedStroke {
@@ -984,21 +1056,9 @@ impl PreparedStroke {
             let q = (s / total).clamp(0.0, 1.0);
             let world = match exact {
                 ExactParam::Line { start, end, .. } => start + (end - start) * q,
-                ExactParam::Circle {
-                    center,
-                    x_axis,
-                    y_axis,
-                    radius,
-                    start_angle,
-                    sweep_angle,
-                    ..
-                } => {
-                    let theta = start_angle + sweep_angle * q;
-                    let (sin, cos) = (
-                        ocad_math::deterministic::sin(theta),
-                        ocad_math::deterministic::cos(theta),
-                    );
-                    center + (x_axis * cos + y_axis * sin) * radius
+                ExactParam::Conic(conic) => {
+                    let theta = conic.start_angle + conic.sweep_angle * q;
+                    conic.point(theta)
                 }
             };
             if let Some(screen) = self.view.project(world) {
@@ -1046,24 +1106,12 @@ impl PreparedStroke {
                 let tangent = self.view.project_vector(delta / total);
                 Some((screen, tangent))
             }
-            ExactParam::Circle {
-                center,
-                x_axis,
-                y_axis,
-                radius,
-                start_angle,
-                sweep_angle,
-                ..
-            } => {
-                let theta = start_angle + sweep_angle * q;
-                let (sin, cos) = (
-                    ocad_math::deterministic::sin(theta),
-                    ocad_math::deterministic::cos(theta),
-                );
-                let world = center + (x_axis * cos + y_axis * sin) * radius;
+            ExactParam::Conic(conic) => {
+                let theta = conic.start_angle + conic.sweep_angle * q;
+                let world = conic.point(theta);
                 let screen = self.view.project(world)?;
-                let d_theta = sweep_angle / total;
-                let tangent_world = (-x_axis * sin + y_axis * cos) * (radius * d_theta);
+                let d_theta = conic.sweep_angle / total;
+                let tangent_world = conic.derivative(theta) * d_theta;
                 Some((screen, self.view.project_vector(tangent_world)))
             }
         }
@@ -1186,82 +1234,120 @@ fn build_exact_param(
             radius,
             start_angle,
             sweep_angle,
-        }) => {
-            let sweep = *sweep_angle;
-            if !radius.is_finite()
-                || *radius <= 0.0
-                || sweep.abs() <= params.tolerances.angular
-                || x_axis.cross(y_axis).norm() <= f64::EPSILON
-            {
-                return None;
-            }
-            let angle_of = |p: Point3<f64>| {
-                let d = p - *center;
-                ocad_math::deterministic::atan2(d.dot(y_axis), d.dot(x_axis))
-            };
-            let taut = std::f64::consts::TAU;
-            let first_angle = angle_of(points[0]);
-            let mut start_delta = (first_angle - *start_angle).rem_euclid(taut);
-            if taut - start_delta < start_delta {
-                start_delta = taut - start_delta;
-            }
-            if start_delta > 1.0e-6 {
-                return None;
-            }
-            let sign = sweep.signum();
-            let arc_total = *radius * sweep.abs();
-            if arc_total <= params.tolerances.linear {
-                return None;
-            }
-            let mut values = Vec::with_capacity(points.len());
-            values.push(0.0);
-            let mut previous_point = points[0];
-            let mut previous_angle = first_angle;
-            let mut accumulated = 0.0;
-            let mut previous_q = 0.0;
-            for point in &points[1..] {
-                let step = (*point - previous_point).norm();
-                if step <= 1.0e-15 {
-                    values.push(previous_q * arc_total);
-                    continue;
-                }
-                let angle = angle_of(*point);
-                let mut delta = angle - previous_angle;
-                if sign > 0.0 {
-                    while delta <= 0.0 {
-                        delta += taut;
-                    }
-                } else {
-                    while delta >= 0.0 {
-                        delta -= taut;
-                    }
-                }
-                accumulated += delta;
-                let q = (accumulated / sweep.abs()).clamp(0.0, 1.0);
-                if q + 1.0e-9 < previous_q {
-                    return None;
-                }
-                previous_q = q;
-                values.push(q * arc_total);
-                previous_point = *point;
-                previous_angle = angle;
-            }
-            if (accumulated - sweep.abs()).abs() > 1.0e-6 * sweep.abs().max(1.0) {
-                return None;
-            }
-            *cum = values;
-            *total = arc_total;
-            Some(ExactParam::Circle {
+        }) => build_conic_param(
+            ExactConic {
                 center: *center,
                 x_axis: *x_axis,
                 y_axis: *y_axis,
-                radius: *radius,
+                x_radius: *radius,
+                y_radius: *radius,
                 start_angle: *start_angle,
-                sweep_angle: sweep,
-            })
-        }
+                sweep_angle: *sweep_angle,
+            },
+            points,
+            params,
+            cum,
+            total,
+        ),
+        Some(HlrExactCurve::Ellipse {
+            center,
+            x_axis,
+            y_axis,
+            x_radius,
+            y_radius,
+            start_angle,
+            sweep_angle,
+        }) => build_conic_param(
+            ExactConic {
+                center: *center,
+                x_axis: *x_axis,
+                y_axis: *y_axis,
+                x_radius: *x_radius,
+                y_radius: *y_radius,
+                start_angle: *start_angle,
+                sweep_angle: *sweep_angle,
+            },
+            points,
+            params,
+            cum,
+            total,
+        ),
         None => None,
     }
+}
+
+fn build_conic_param(
+    conic: ExactConic,
+    points: &[Point3<f64>],
+    params: &HlrParams,
+    cum: &mut Vec<f64>,
+    total: &mut f64,
+) -> Option<ExactParam> {
+    let sweep = conic.sweep_angle;
+    if !conic.x_radius.is_finite()
+        || !conic.y_radius.is_finite()
+        || conic.x_radius <= 0.0
+        || conic.y_radius <= 0.0
+        || sweep.abs() <= params.tolerances.angular
+        || conic.x_axis.cross(&conic.y_axis).norm() <= f64::EPSILON
+    {
+        return None;
+    }
+    let taut = std::f64::consts::TAU;
+    let first_angle = conic.angle_of(points[0]);
+    let mut start_delta = (first_angle - conic.start_angle).rem_euclid(taut);
+    if taut - start_delta < start_delta {
+        start_delta = taut - start_delta;
+    }
+    if start_delta > 1.0e-6 {
+        return None;
+    }
+    let sign = sweep.signum();
+    let (a, b) = (conic.x_radius, conic.y_radius);
+    let perimeter = std::f64::consts::PI * (3.0 * (a + b) - ((3.0 * a + b) * (a + 3.0 * b)).sqrt());
+    let arc_total = perimeter * sweep.abs() / taut;
+    if arc_total <= params.tolerances.linear {
+        return None;
+    }
+    let mut values = Vec::with_capacity(points.len());
+    values.push(0.0);
+    let mut previous_point = points[0];
+    let mut previous_angle = first_angle;
+    let mut accumulated = 0.0;
+    let mut previous_q = 0.0;
+    for point in &points[1..] {
+        let step = (*point - previous_point).norm();
+        if step <= 1.0e-15 {
+            values.push(previous_q * arc_total);
+            continue;
+        }
+        let angle = conic.angle_of(*point);
+        let mut delta = angle - previous_angle;
+        if sign > 0.0 {
+            while delta <= 0.0 {
+                delta += taut;
+            }
+        } else {
+            while delta >= 0.0 {
+                delta -= taut;
+            }
+        }
+        accumulated += delta;
+        let q = (accumulated / sweep.abs()).clamp(0.0, 1.0);
+        if q + 1.0e-9 < previous_q {
+            return None;
+        }
+        previous_q = q;
+        values.push(q * arc_total);
+        previous_point = *point;
+        previous_angle = angle;
+    }
+    if (accumulated - sweep.abs()).abs() > 1.0e-6 * sweep.abs().max(1.0) {
+        return None;
+    }
+    *cum = values;
+    *total = arc_total;
+    Some(ExactParam::Conic(conic))
 }
 
 fn project_exact(
@@ -1277,31 +1363,134 @@ fn project_exact(
             y_axis,
             radius,
             ..
-        }) => {
-            let Some(forward) = view.parallel_direction() else {
-                return ExactProjection::None;
-            };
-            let normal = x_axis.cross(y_axis);
-            let len = normal.norm();
-            if len <= f64::EPSILON || !radius.is_finite() || *radius <= 0.0 {
-                return ExactProjection::None;
-            }
-            let alignment = (normal / len).dot(&forward).abs();
-            let epsilon = params.tolerances.angular.max(1.0e-9);
-            if alignment >= 1.0 - epsilon {
-                view.project(*center)
-                    .map_or(ExactProjection::None, |center| ExactProjection::Circle {
-                        center,
-                        radius: *radius,
-                    })
-            } else if alignment <= epsilon {
-                ExactProjection::Line
-            } else {
-                ExactProjection::None
-            }
-        }
+        }) => project_conic(*center, *x_axis, *y_axis, *radius, *radius, view, params),
+        Some(HlrExactCurve::Ellipse {
+            center,
+            x_axis,
+            y_axis,
+            x_radius,
+            y_radius,
+            ..
+        }) => project_conic(
+            *center, *x_axis, *y_axis, *x_radius, *y_radius, view, params,
+        ),
         None => ExactProjection::None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_conic(
+    center: Point3<f64>,
+    x_axis: Vector3<f64>,
+    y_axis: Vector3<f64>,
+    x_radius: f64,
+    y_radius: f64,
+    view: &HlrView,
+    params: &HlrParams,
+) -> ExactProjection {
+    if !view.is_parallel()
+        || !x_radius.is_finite()
+        || !y_radius.is_finite()
+        || x_radius <= 0.0
+        || y_radius <= 0.0
+        || x_axis.cross(&y_axis).norm() <= f64::EPSILON
+    {
+        return ExactProjection::None;
+    }
+    let Some(center) = view.project(center) else {
+        return ExactProjection::None;
+    };
+    let u = view.project_vector(x_axis * x_radius);
+    let v = view.project_vector(y_axis * y_radius);
+    let lu = u[0].hypot(u[1]);
+    let lv = v[0].hypot(v[1]);
+    let linear = params.tolerances.linear.max(1.0e-12);
+    if lu <= linear && lv <= linear {
+        return ExactProjection::None;
+    }
+    if lu <= linear || lv <= linear {
+        return ExactProjection::Line;
+    }
+    let scale = lu * lv;
+    let cross = (u[0] * v[1] - u[1] * v[0]).abs();
+    let dot = (u[0] * v[0] + u[1] * v[1]).abs();
+    let epsilon = params.tolerances.angular.max(1.0e-9);
+    if cross <= epsilon * scale {
+        ExactProjection::Line
+    } else if dot <= epsilon * scale && (lu - lv).abs() <= epsilon * lu.max(lv) {
+        ExactProjection::Circle {
+            center,
+            radius: 0.5 * (lu + lv),
+        }
+    } else {
+        ExactProjection::Ellipse {
+            center,
+            x_axis: u,
+            y_axis: v,
+        }
+    }
+}
+
+fn line_extent(screen: &[[f64; 2]]) -> ([f64; 2], [f64; 2]) {
+    let first = screen[0];
+    let last = screen[screen.len() - 1];
+    let mut dir = [last[0] - first[0], last[1] - first[1]];
+    let mut len = dir[0].hypot(dir[1]);
+    if len <= 1.0e-15 {
+        let mut best_len = 0.0;
+        for &point in screen {
+            let d = [point[0] - first[0], point[1] - first[1]];
+            let distance = d[0].hypot(d[1]);
+            if distance > best_len {
+                best_len = distance;
+                dir = d;
+            }
+        }
+        len = best_len;
+    }
+    if len <= 1.0e-15 {
+        return (first, last);
+    }
+    let unit = [dir[0] / len, dir[1] / len];
+    let along = |p: [f64; 2]| (p[0] - first[0]) * unit[0] + (p[1] - first[1]) * unit[1];
+    let mut min_point = first;
+    let mut max_point = first;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for &point in screen {
+        let s = along(point);
+        if s < min {
+            min = s;
+            min_point = point;
+        }
+        if s > max {
+            max = s;
+            max_point = point;
+        }
+    }
+    if along(last) < along(first) {
+        (max_point, min_point)
+    } else {
+        (min_point, max_point)
+    }
+}
+
+fn unwrap_sweep(angles: &[f64]) -> (f64, f64) {
+    let start_angle = angles[0];
+    let mut previous = start_angle;
+    let mut sweep_angle = 0.0;
+    for &angle in &angles[1..] {
+        let mut delta = angle - previous;
+        while delta > std::f64::consts::PI {
+            delta -= std::f64::consts::TAU;
+        }
+        while delta < -std::f64::consts::PI {
+            delta += std::f64::consts::TAU;
+        }
+        sweep_angle += delta;
+        previous = angle;
+    }
+    (start_angle, sweep_angle)
 }
 
 fn projected_shape(projection: ExactProjection, screen: &[[f64; 2]]) -> HlrCurveShape {
@@ -1310,32 +1499,52 @@ fn projected_shape(projection: ExactProjection, screen: &[[f64; 2]]) -> HlrCurve
     }
     match projection {
         ExactProjection::None => HlrCurveShape::Polyline,
-        ExactProjection::Line => HlrCurveShape::Line {
-            start: screen[0],
-            end: screen[screen.len() - 1],
-        },
+        ExactProjection::Line => {
+            let (start, end) = line_extent(screen);
+            HlrCurveShape::Line { start, end }
+        }
         ExactProjection::Circle { center, radius } => {
-            let mut previous =
-                ocad_math::deterministic::atan2(screen[0][1] - center[1], screen[0][0] - center[0]);
-            let start_angle = previous;
-            let mut sweep_angle = 0.0;
-            for point in &screen[1..] {
-                let angle =
-                    ocad_math::deterministic::atan2(point[1] - center[1], point[0] - center[0]);
-                let mut delta = angle - previous;
-                while delta > std::f64::consts::PI {
-                    delta -= std::f64::consts::TAU;
-                }
-                while delta < -std::f64::consts::PI {
-                    delta += std::f64::consts::TAU;
-                }
-                sweep_angle += delta;
-                previous = angle;
-            }
+            let angles: Vec<f64> = screen
+                .iter()
+                .map(|point| {
+                    ocad_math::deterministic::atan2(point[1] - center[1], point[0] - center[0])
+                })
+                .collect();
+            let (start_angle, sweep_angle) = unwrap_sweep(&angles);
             let full = (sweep_angle.abs() - std::f64::consts::TAU).abs() <= 1.0e-3;
             HlrCurveShape::Arc {
                 center,
                 radius,
+                start_angle,
+                sweep_angle,
+                full,
+            }
+        }
+        ExactProjection::Ellipse {
+            center,
+            x_axis,
+            y_axis,
+        } => {
+            let det = x_axis[0] * y_axis[1] - x_axis[1] * y_axis[0];
+            let scale = x_axis[0].hypot(x_axis[1]) * y_axis[0].hypot(y_axis[1]);
+            if det.abs() <= 1.0e-12 * scale {
+                return HlrCurveShape::Polyline;
+            }
+            let angles: Vec<f64> = screen
+                .iter()
+                .map(|point| {
+                    let d = [point[0] - center[0], point[1] - center[1]];
+                    let a = (d[0] * y_axis[1] - d[1] * y_axis[0]) / det;
+                    let b = (x_axis[0] * d[1] - x_axis[1] * d[0]) / det;
+                    ocad_math::deterministic::atan2(b, a)
+                })
+                .collect();
+            let (start_angle, sweep_angle) = unwrap_sweep(&angles);
+            let full = (sweep_angle.abs() - std::f64::consts::TAU).abs() <= 1.0e-3;
+            HlrCurveShape::Ellipse {
+                center,
+                x_axis,
+                y_axis,
                 start_angle,
                 sweep_angle,
                 full,
@@ -2068,5 +2277,121 @@ mod tests {
         assert!(has_cut(0, 0.5, -expected_y));
         assert!(has_cut(1, 0.5, expected_y));
         assert!(has_cut(1, 0.5, -expected_y));
+    }
+
+    #[test]
+    fn exact_ellipse_refines_crossings_and_projects_shape() {
+        let view = HlrView::parallel(Vector3::new(0.0, 0.0, -1.0), Vector3::y()).unwrap();
+        let params = HlrParams::new(1.0e-4);
+        let tau = std::f64::consts::TAU;
+        let ellipse_points: Vec<Point3<f64>> = (0..16)
+            .map(|k| {
+                let angle = tau * k as f64 / 16.0;
+                Point3::new(2.0 * angle.cos(), angle.sin(), 2.0)
+            })
+            .collect();
+        let ellipse = HlrStroke {
+            body: 0,
+            source: HlrSource::Edge(EdgeId(0)),
+            kind: HlrLineKind::Sharp,
+            points: ellipse_points,
+            closed: true,
+            exact: Some(HlrExactCurve::Ellipse {
+                center: Point3::new(0.0, 0.0, 2.0),
+                x_axis: Vector3::x(),
+                y_axis: Vector3::y(),
+                x_radius: 2.0,
+                y_radius: 1.0,
+                start_angle: 0.0,
+                sweep_angle: tau,
+            }),
+        };
+        let line = HlrStroke {
+            body: 0,
+            source: HlrSource::Edge(EdgeId(1)),
+            kind: HlrLineKind::Sharp,
+            points: vec![Point3::new(0.5, -2.0, 2.0), Point3::new(0.5, 2.0, 2.0)],
+            closed: false,
+            exact: Some(HlrExactCurve::Line {
+                start: Point3::new(0.5, -2.0, 2.0),
+                end: Point3::new(0.5, 2.0, 2.0),
+            }),
+        };
+        let strokes = [ellipse, line];
+        let prepared: Vec<_> = strokes
+            .iter()
+            .map(|stroke| prepare_stroke(stroke, Vec::new(), &view, &params).unwrap())
+            .collect();
+        let mut stats = HlrStats::default();
+        let cuts = crossings(&prepared, &view, &params, &mut stats);
+        let expected_y = (15.0_f64).sqrt() / 4.0;
+        let has_cut = |stroke: usize, x: f64, y: f64| {
+            cuts[stroke].iter().any(|&s| {
+                let (_, screen) = prepared[stroke].at(s);
+                (screen[0] - x).abs() < 1.0e-5 && (screen[1] - y).abs() < 1.0e-5
+            })
+        };
+        assert!(has_cut(0, 0.5, expected_y));
+        assert!(has_cut(0, 0.5, -expected_y));
+        assert!(has_cut(1, 0.5, expected_y));
+        assert!(has_cut(1, 0.5, -expected_y));
+
+        let body = prim::box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let curves = hidden_lines(&[&body], &view, &[strokes[0].clone()], &params).unwrap();
+        let ellipse_curves: Vec<_> = curves
+            .iter()
+            .filter(|c| matches!(c.shape, HlrCurveShape::Ellipse { .. }))
+            .collect();
+        assert_eq!(ellipse_curves.len(), 1, "ellipse stays one output curve");
+        let curve = ellipse_curves[0];
+        assert_eq!(curve.visibility, HlrVisibility::Visible);
+        let HlrCurveShape::Ellipse {
+            center,
+            x_axis,
+            y_axis,
+            sweep_angle,
+            full,
+            ..
+        } = curve.shape
+        else {
+            unreachable!();
+        };
+        assert_eq!(center, [0.0, 0.0]);
+        assert!((x_axis[0] - 2.0).abs() < 1.0e-6 && x_axis[1].abs() < 1.0e-6);
+        assert!(y_axis[0].abs() < 1.0e-6 && (y_axis[1] - 1.0).abs() < 1.0e-6);
+        assert!(full);
+        assert!((sweep_angle.abs() - tau).abs() < 1.0e-3);
+        for p in &curve.screen {
+            let value = p[0] * p[0] / 4.0 + p[1] * p[1];
+            assert!((value - 1.0).abs() < 1.0e-9, "point off ellipse: {value}");
+        }
+    }
+
+    #[test]
+    fn edge_on_circle_reports_its_full_line_extent() {
+        let view = HlrView::parallel(Vector3::new(0.0, -1.0, 0.0), Vector3::z()).unwrap();
+        let params = HlrParams::new(1.0e-4);
+        let circle = HlrExactCurve::Circle {
+            center: Point3::new(0.0, 0.0, 2.0),
+            x_axis: Vector3::x(),
+            y_axis: Vector3::y(),
+            radius: 1.0,
+            start_angle: 0.0,
+            sweep_angle: std::f64::consts::TAU,
+        };
+        let screen: Vec<[f64; 2]> = (0..=32)
+            .map(|k| {
+                let angle = std::f64::consts::TAU * k as f64 / 32.0;
+                let point = Point3::new(angle.cos(), angle.sin(), 2.0);
+                view.project(point).unwrap()
+            })
+            .collect();
+        let projection = project_exact(Some(&circle), &view, &params);
+        assert!(matches!(projection, ExactProjection::Line));
+        let HlrCurveShape::Line { start, end } = projected_shape(projection, &screen) else {
+            panic!("edge-on circle must project as a line");
+        };
+        assert!((start[0] + 1.0).abs() < 1.0e-9 && (end[0] - 1.0).abs() < 1.0e-9);
+        assert!((start[1] - 2.0).abs() < 1.0e-9 && (end[1] - 2.0).abs() < 1.0e-9);
     }
 }
