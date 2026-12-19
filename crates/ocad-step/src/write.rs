@@ -1504,7 +1504,16 @@ impl<'a> BodyWriter<'a> {
                     .builder
                     .add_dedup(format!("HYPERBOLA('',#{placement},{semi},{imag})")))
             }
-            Curve2::Offset(_) => Err(WriteError::UnsupportedGeometry("offset pcurve")),
+            Curve2::Offset(offset) => {
+                if (uf - vf).abs() > 1e-12 * uf.abs().max(vf.abs()).max(1.0) {
+                    return Err(WriteError::UnsupportedGeometry("offset pcurve scale"));
+                }
+                let basis = self.write_curve2(&offset.basis, factors, range)?;
+                let distance = self.builder.real(offset.distance / uf)?;
+                Ok(self
+                    .builder
+                    .add_dedup(format!("OFFSET_CURVE_2D('',#{basis},{distance},.F.)")))
+            }
         }
     }
 
@@ -2771,6 +2780,79 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             back.face(FaceId(0)).unwrap().window,
             Some((0.0, 1.0, 0.0, 1.0))
         );
+    }
+
+    #[test]
+    fn round_trips_an_offset_pcurve() {
+        let tols = Tolerances::spike();
+        let mut b = ocad_build::BodyBuilder::new();
+        let seam = b.add_vertex(Point3::new(1.0, 0.0, 0.0));
+        let circle = ocad_geom::Circle3::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        let edge = b
+            .add_edge(
+                Curve3::Circle(circle),
+                (0.0, std::f64::consts::TAU),
+                seam,
+                seam,
+                &tols,
+            )
+            .unwrap();
+        let plane = ocad_geom::Plane::try_new(
+            Point3::origin(),
+            Vector3::new(1.0, 0.0, 0.0),
+            Vector3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let face = b
+            .add_face(
+                Surface::Plane(plane),
+                true,
+                vec![ocad_topo::Loop {
+                    uses: vec![ocad_topo::EdgeUse {
+                        edge,
+                        sense: ocad_topo::Sense::Forward,
+                    }],
+                }],
+                &tols,
+            )
+            .unwrap();
+        let basis = Curve2::Circle(
+            ocad_geom::Circle2::try_new(Point2::origin(), Vector2::new(1.0, 0.0), None, 0.5)
+                .unwrap(),
+        );
+        let offset = Curve2::Offset(Box::new(ocad_geom::OffsetCurve2 {
+            basis,
+            distance: 0.5,
+        }));
+        b.add_face_pcurve(face, edge, offset, (0.0, std::f64::consts::TAU))
+            .unwrap();
+        b.add_shell(
+            vec![ocad_topo::FaceUse {
+                face,
+                sense: ocad_topo::Sense::Forward,
+            }],
+            &tols,
+        )
+        .unwrap();
+        let body = b.build();
+        let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("OFFSET_CURVE_2D('',#"), "{text}");
+        let back = &read_bodies(&text)[0];
+        let pcurve = back
+            .face_pcurve(FaceId(0), EdgeId(0))
+            .expect("offset pcurve lost");
+        let Curve2::Offset(offset) = &pcurve.curve else {
+            panic!("expected offset pcurve");
+        };
+        assert!((offset.distance - 0.5).abs() < 1e-9, "{}", offset.distance);
+        let p = pcurve.curve.point(0.0);
+        assert!((p.x - 1.0).abs() < 1e-9 && p.y.abs() < 1e-9, "{p:?}");
     }
 
     #[test]

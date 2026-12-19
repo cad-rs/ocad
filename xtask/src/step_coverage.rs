@@ -455,6 +455,7 @@ const READ: &[&str] = &[
     "mechanical_design_geometric_presentation_representation",
     "mechanical_design_and_draughting_relationship",
     "offset_curve_3d",
+    "offset_curve_2d",
     "oriented_face",
     "poly_loop",
     "faceted_brep",
@@ -679,6 +680,7 @@ const WRITE: &[&str] = &[
     "mechanical_design_geometric_presentation_representation",
     "mechanical_design_and_draughting_relationship",
     "offset_curve_3d",
+    "offset_curve_2d",
 ];
 
 /// The tracked status of one entity.
@@ -833,6 +835,7 @@ fn family_of(keyword: &str) -> &'static str {
         "offset_surface",
         "swept_surface",
         "offset_curve_3d",
+        "offset_curve_2d",
         "curve_replica",
         "surface_replica",
         "degenerate_pcurve",
@@ -1514,6 +1517,7 @@ mod tests {
         assert_eq!(classify("swept_surface"), (Status::Gap, "geometry"));
         assert_eq!(classify("degenerate_pcurve"), (Status::Read, "geometry"));
         assert_eq!(classify("point_replica"), (Status::Read, "geometry"));
+        assert_eq!(classify("offset_curve_2d"), (Status::Read, "geometry"));
         assert_eq!(classify("approval"), (Status::Ignore, "management"));
         assert_eq!(
             classify("advanced_brep_shape_representation"),

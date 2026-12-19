@@ -42,8 +42,8 @@ use nalgebra::{Matrix2, Point2, Point3, Vector2, Vector3, Vector4};
 
 use ocad_geom::{
     BSplineCurve, BSplineSurface, Circle2, Circle3, Cone, Curve2, Cylinder, Ellipse2, Ellipse3,
-    GeomError, Hyperbola2, Hyperbola3, Line2, Line3, Parabola2, Parabola3, Plane, Sphere, Torus,
-    TrimmedCurve2,
+    GeomError, Hyperbola2, Hyperbola3, Line2, Line3, OffsetCurve2, Parabola2, Parabola3, Plane,
+    Sphere, Torus, TrimmedCurve2,
 };
 
 use crate::access::collect_references;
@@ -1442,6 +1442,8 @@ impl GeometryMapper {
             self.map_trimmed_curve(id, &params)
         } else if has("offset_curve_3d") && simple {
             self.map_offset_curve(id, &params)
+        } else if has("offset_curve_2d") && simple {
+            self.map_offset_curve_2d(id, &params)
         } else if has("polyline") && simple {
             self.record_polyline(id, &params)
         } else if has("composite_curve_segment") && simple {
@@ -3796,6 +3798,28 @@ impl GeometryMapper {
         Ok(())
     }
 
+    /// `OFFSET_CURVE_2D(name, basis_curve, distance, self_intersect)`: the
+    /// 2D carrier keeps the raw parameter-space length unit (like every
+    /// mapped 2D point and conic radius); pcurve scaling converts it with
+    /// the surface factors, and wireframe sampling scales its points.
+    fn map_offset_curve_2d(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let basis_id = ref_id(params.get(1))?;
+        let distance = arg_num(params, 2)?;
+        if !distance.is_finite() {
+            return Err(Skip::Bad("2D offset distance is not finite"));
+        }
+        self.resolve(basis_id);
+        let basis = match self.built.get(&basis_id).cloned() {
+            Some(Built::Curve2(curve)) => curve,
+            _ => return Err(Skip::Bad("2D offset curve basis is not a 2D curve")),
+        };
+        self.built.insert(
+            id,
+            Built::Curve2(Curve2::Offset(Box::new(OffsetCurve2 { basis, distance }))),
+        );
+        Ok(())
+    }
+
     fn map_trimmed_curve(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let basis_id = ref_id(params.get(1))?;
         let trim1 = params.get(2).ok_or(Skip::Bad("trimmed curve trim1"))?;
@@ -4383,7 +4407,18 @@ fn project_curve2(curve: &Curve2, p: nalgebra::Point2<f64>) -> Option<f64> {
             let q = hyperbola.point(u);
             (q - p).norm_squared()
         }),
-        Curve2::Offset(_) => None,
+        Curve2::Offset(_) => {
+            let (t0, t1) = curve.domain();
+            let (lo, hi) = if t0.is_finite() && t1.is_finite() && t1 > t0 {
+                (t0, t1)
+            } else {
+                (-1.0e3, 1.0e3)
+            };
+            minimize_2d_parameter(lo, hi, |u| {
+                let q = curve.point(u);
+                (q - p).norm_squared()
+            })
+        }
     }
 }
 
@@ -7048,5 +7083,31 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             panic!("evaluated degenerate pcurve did not map");
         };
         assert!((*evaluated - Point3::new(5.0, 6.0, 7.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn offset_curve_2d_maps_and_evaluates() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.));\n\
+#2=DIRECTION('',(1.,0.));\n\
+#3=AXIS2_PLACEMENT_2D('',#1,#2);\n\
+#4=CIRCLE('',#3,5.);\n\
+#5=OFFSET_CURVE_2D('',#4,10.,.F.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        )
+        .unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let Some(curve) = file.model.curve2d(5) else {
+            panic!("2D offset curve did not map");
+        };
+        let Curve2::Offset(offset) = curve else {
+            panic!("expected 2D offset curve");
+        };
+        assert!((offset.distance - 10.0).abs() < 1e-12);
+        let p0 = curve.point(0.0);
+        assert!((p0.x - 15.0).abs() < 1e-9 && p0.y.abs() < 1e-9, "{p0:?}");
+        let p1 = curve.point(std::f64::consts::FRAC_PI_2);
+        assert!(p1.x.abs() < 1e-9 && (p1.y - 15.0).abs() < 1e-9, "{p1:?}");
     }
 }

@@ -30,7 +30,8 @@ use ocad_brep::{
 };
 use ocad_build::{BodyBuilder, transformed_body};
 use ocad_geom::{
-    BSplineCurve, Circle2, Curve2, Ellipse2, Hyperbola2, Line3, Parabola2, Plane, TrimmedCurve2,
+    BSplineCurve, Circle2, Curve2, Ellipse2, Hyperbola2, Line3, OffsetCurve2, Parabola2, Plane,
+    TrimmedCurve2,
 };
 use ocad_math::{Rigid3, Tolerances};
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, VertexId};
@@ -947,7 +948,19 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
             .map(Curve2::Hyperbola)
         }
         Curve2::Parabola(_) | Curve2::Hyperbola(_) => None,
-        Curve2::Offset(_) => Some(curve.clone()),
+        Curve2::Offset(offset) => {
+            // A uniform parameter-space scale commutes with the normal
+            // offset (the direction and the distance scale together); an
+            // anisotropic scale is not an offset of the scaled basis.
+            if (uf - vf).abs() > 1e-12 * uf.abs().max(vf.abs()).max(1.0) {
+                return None;
+            }
+            let basis = scale_pcurve(&offset.basis, uf, vf, range)?;
+            Some(Curve2::Offset(Box::new(OffsetCurve2 {
+                basis,
+                distance: offset.distance * uf,
+            })))
+        }
     }
 }
 
@@ -4943,6 +4956,25 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let h_a = horizontal(0.0);
         let h_b = horizontal(6.0);
         assert_eq!(select_forward_seam(&h_a, &h_b, (0.0, 1.0)), Some(1));
+    }
+
+    #[test]
+    fn offset_pcurve_scales_uniformly_and_rejects_anisotropic_axes() {
+        let basis = Curve2::Circle(
+            Circle2::try_new(Point2::origin(), Vector2::new(1.0, 0.0), None, 5.0).unwrap(),
+        );
+        let offset = Curve2::Offset(Box::new(OffsetCurve2 {
+            basis,
+            distance: 10.0,
+        }));
+        let scaled = scale_pcurve(&offset, 2.0, 2.0, (0.0, std::f64::consts::TAU)).unwrap();
+        let Curve2::Offset(out) = &scaled else {
+            panic!("expected offset pcurve");
+        };
+        assert!((out.distance - 20.0).abs() < 1e-12);
+        let p = scaled.point(0.0);
+        assert!((p.x - 30.0).abs() < 1e-9 && p.y.abs() < 1e-9, "{p:?}");
+        assert!(scale_pcurve(&offset, 2.0, 3.0, (0.0, std::f64::consts::TAU)).is_none());
     }
 
     #[test]
