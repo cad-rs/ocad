@@ -184,8 +184,184 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
             spline_full_face_volume(spline, geometry.sense)
         }
         Surface::Revolution(surface) => revolution_face_volume(body, use_.face, surface),
+        Surface::Extrusion(surface) => extrusion_face_volume(body, use_.face, surface),
         _ => Err(MeasureError::Unsupported),
     }
+}
+
+fn extrusion_knot_breaks(basis: &Curve3) -> Vec<f64> {
+    match basis {
+        Curve3::Spline(spline) => spline.knots().to_vec(),
+        Curve3::Trimmed(trimmed) => extrusion_knot_breaks(&trimmed.basis),
+        _ => Vec::new(),
+    }
+}
+
+fn extrusion_period(basis: &Curve3) -> Option<f64> {
+    match basis {
+        Curve3::Circle(_) | Curve3::Ellipse(_) => Some(std::f64::consts::TAU),
+        Curve3::Trimmed(trimmed) => extrusion_period(&trimmed.basis),
+        _ => None,
+    }
+}
+
+fn extrusion_g(basis: &Curve3, dir: &nalgebra::Vector3<f64>, u: f64) -> Result<f64, MeasureError> {
+    let point = basis.point(u).map_err(|_| MeasureError::Missing)?;
+    let tangent = basis.derivative(u).map_err(|_| MeasureError::Missing)?;
+    Ok(point.coords.dot(&tangent.cross(dir)))
+}
+
+fn extrusion_integral(
+    basis: &Curve3,
+    dir: &nalgebra::Vector3<f64>,
+    from: f64,
+    to: f64,
+) -> Result<f64, MeasureError> {
+    if (to - from).abs() <= 1.0e-15 {
+        return Ok(0.0);
+    }
+    let sign = if to >= from { 1.0 } else { -1.0 };
+    let (lo, hi) = if to >= from { (from, to) } else { (to, from) };
+    let mut breaks = vec![lo];
+    let mut interior: Vec<f64> = extrusion_knot_breaks(basis)
+        .into_iter()
+        .filter(|&k| k > lo && k < hi)
+        .collect();
+    interior.sort_by(f64::total_cmp);
+    interior.dedup();
+    breaks.extend(interior);
+    breaks.push(hi);
+    let order = if matches!(basis, Curve3::Spline(_)) {
+        16
+    } else {
+        32
+    };
+    let xs = ocad_math::gauss_points::gauss_points(order);
+    let ws = ocad_math::gauss_points::gauss_weights(order);
+    let mut total = 0.0;
+    for pair in breaks.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if b <= a {
+            continue;
+        }
+        let mid = 0.5 * (a + b);
+        let half = 0.5 * (b - a);
+        for (&x, &w) in xs.iter().zip(&ws) {
+            let value = extrusion_g(basis, dir, mid + half * x)?;
+            total += w * value * half;
+        }
+    }
+    Ok(sign * total)
+}
+
+/// Divergence volume of one face on a linear-extrusion surface. With
+/// `S(u,v) = c(u) + d v` the vector-area normal is `N(u) = c'(u) x d`,
+/// independent of `v`, and `p . N = c(u) . (c'(u) x d)` because `d . N = 0`.
+/// An antiderivative `F(u)` of that density turns the face integral into
+/// the loop boundary integral `∮ F(u) dv` (Green's theorem), integrated
+/// here with Gauss quadrature along each edge and the periodic `u` branch
+/// unwrapped when the basis is a full circle or ellipse.
+fn extrusion_face_volume(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    surface: &ocad_brep::ExtrusionSurface,
+) -> Result<f64, MeasureError> {
+    let parameterized = Surface::Extrusion(surface.clone());
+    let (domain_lo, domain_hi) = surface.u_domain();
+    if !(domain_lo.is_finite() && domain_hi.is_finite() && domain_hi > domain_lo) {
+        return Err(MeasureError::Unsupported);
+    }
+    let period = extrusion_period(&surface.basis);
+    let period_integral = match period {
+        Some(p) => Some(extrusion_integral(
+            &surface.basis,
+            &surface.dir,
+            domain_lo,
+            domain_lo + p,
+        )?),
+        None => None,
+    };
+    let potential = |u: f64| -> Result<f64, MeasureError> {
+        if let (Some(period), Some(full)) = (period, period_integral) {
+            let turns = ((u - domain_lo) / period).floor();
+            let residual = u - (domain_lo + turns * period);
+            Ok(turns * full
+                + extrusion_integral(
+                    &surface.basis,
+                    &surface.dir,
+                    domain_lo,
+                    domain_lo + residual,
+                )?)
+        } else {
+            extrusion_integral(&surface.basis, &surface.dir, domain_lo, u)
+        }
+    };
+    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
+    let nearest = |x: f64, anchor: f64| match period {
+        Some(p) => x + ((anchor - x) / p).round() * p,
+        None => x,
+    };
+    let mut total = 0.0;
+    for loop_ in loops {
+        let mut cursor: Option<f64> = None;
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            let forward = use_.sense.is_forward();
+            let (pa, pb) = crate::domain::traversal_endpoints(&edge.curve, edge.range, forward)
+                .map_err(domain_map)?;
+            let (ura, _) = surface_to_uv(&parameterized, pa).map_err(domain_map)?;
+            let (urb, _) = surface_to_uv(&parameterized, pb).map_err(domain_map)?;
+            let mut prev_u = match cursor {
+                Some(current) => nearest(ura, current),
+                None => ura,
+            };
+            let (lo, hi) = if edge.range.0 <= edge.range.1 {
+                (edge.range.0, edge.range.1)
+            } else {
+                (edge.range.1, edge.range.0)
+            };
+            let mut nodes = edge_quadrature(&edge.curve, lo, hi);
+            nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let direction = if forward {
+                (edge.range.1 - edge.range.0).signum()
+            } else {
+                (edge.range.0 - edge.range.1).signum()
+            };
+            if direction < 0.0 {
+                nodes.reverse();
+            }
+            let mut integral = 0.0;
+            for (t, weight) in nodes {
+                let point = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                let dp = edge
+                    .curve
+                    .derivative(t)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (raw_u, _) = surface_to_uv(&parameterized, point).map_err(domain_map)?;
+                let u = nearest(raw_u, prev_u);
+                prev_u = u;
+                let su = surface.u_derivative(u).map_err(|_| MeasureError::Missing)?;
+                let sv = surface.dir;
+                let a = su.norm_squared();
+                let b = su.dot(&sv);
+                let c = sv.norm_squared();
+                let det = a * c - b * b;
+                if det <= 1.0e-28 * (a * c).max(1.0) {
+                    return Err(MeasureError::Unsupported);
+                }
+                let rhs_u = su.dot(&dp);
+                let rhs_v = sv.dot(&dp);
+                let dv_dt = (a * rhs_v - b * rhs_u) / det;
+                integral += weight * potential(u)? * dv_dt;
+            }
+            total += direction * integral;
+            cursor = Some(nearest(urb, prev_u));
+        }
+    }
+    Ok(total / 3.0)
 }
 
 /// Divergence volume of one face on a surface of revolution. Rotating the

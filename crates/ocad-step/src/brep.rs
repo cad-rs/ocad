@@ -7070,6 +7070,96 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn extruded_face_solid_measures_elliptic_profile() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=ELLIPSE('',#4,2.,1.);\n\
+#7=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#8=VERTEX_POINT('',#7);\n\
+#9=EDGE_CURVE('',#8,#8,#6,.T.);\n\
+#10=ORIENTED_EDGE('',*,*,#9,.T.);\n\
+#11=EDGE_LOOP('',(#10));\n\
+#12=FACE_OUTER_BOUND('',#11,.T.);\n\
+#13=FACE_SURFACE('',(#12),#5,.T.);\n\
+#14=DIRECTION('',(0.,0.,1.));\n\
+#15=EXTRUDED_FACE_SOLID('elliptic',#13,#14,3.);\n\
+#16=CARTESIAN_POINT('',(-2.,0.,0.));\n\
+#17=VERTEX_POINT('',#16);\n\
+#18=DIRECTION('',(1.,0.,0.));\n\
+#19=VECTOR('',#18,1.);\n\
+#20=LINE('',#16,#19);\n\
+#21=EDGE_CURVE('',#8,#17,#6,.T.);\n\
+#22=EDGE_CURVE('',#17,#8,#20,.T.);\n\
+#23=ORIENTED_EDGE('',*,*,#21,.T.);\n\
+#24=ORIENTED_EDGE('',*,*,#22,.T.);\n\
+#25=EDGE_LOOP('',(#23,#24));\n\
+#26=FACE_OUTER_BOUND('',#25,.T.);\n\
+#27=FACE_SURFACE('',(#26),#5,.T.);\n\
+#28=EXTRUDED_FACE_SOLID('half_elliptic',#27,#14,3.);\n\
+#50=PRODUCT('p','P','',());\n\
+#51=PRODUCT_DEFINITION_FORMATION('','',#50);\n\
+#52=PRODUCT_DEFINITION('','',#51,$);\n\
+#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
+#54=SHAPE_REPRESENTATION('SR',(#15,#28),$);\n\
+#55=SHAPE_DEFINITION_REPRESENTATION(#53,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let t = Tolerances::spike();
+        let body = extruded_face_solid_body(&file, 15, &t).unwrap();
+        assert_eq!(body.topo().len_vertices(), 2);
+        assert_eq!(body.topo().len_edges(), 3);
+        assert_eq!(body.topo().len_faces(), 3);
+        assert_eq!(body.topo().len_solids(), 1);
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).unwrap();
+        let expected = 6.0 * std::f64::consts::PI;
+        assert!(
+            (volume - expected).abs() < 1e-8,
+            "elliptic prism volume {volume}, expected {expected}"
+        );
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!(
+            (min - Point3::new(-2.0, -1.0, 0.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!((max - Point3::new(2.0, 1.0, 3.0)).norm() < 1e-9, "{max:?}");
+
+        let written =
+            crate::write::write_step(&[&body], &crate::write::StepWriteOptions::default())
+                .expect("write elliptic prism");
+        let back = parse_text(&written);
+        let bodies = back.instantiated_bodies(&t).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let back_volume =
+            ocad_topoalgo::solid_volume(&bodies[0], ocad_topo::SolidId(0), &t).unwrap();
+        assert!(
+            (back_volume - expected).abs() < 1e-6,
+            "roundtrip elliptic prism volume {back_volume}"
+        );
+
+        let half = extruded_face_solid_body(&file, 28, &t).unwrap();
+        assert_eq!(half.topo().len_vertices(), 4);
+        assert_eq!(half.topo().len_edges(), 6);
+        assert_eq!(half.topo().len_faces(), 4);
+        assert_eq!(half.topo().len_solids(), 1);
+        let half_volume = ocad_topoalgo::solid_volume(&half, ocad_topo::SolidId(0), &t).unwrap();
+        let half_expected = 3.0 * std::f64::consts::PI;
+        assert!(
+            (half_volume - half_expected).abs() < 1e-8,
+            "half elliptic prism volume {half_volume}, expected {half_expected}"
+        );
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!(
+            (min - Point3::new(-2.0, -1.0, 0.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!((max - Point3::new(2.0, 1.0, 3.0)).norm() < 1e-9, "{max:?}");
+    }
+
+    #[test]
     fn natural_bounded_spline_surface_builds_a_face() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=CARTESIAN_POINT('',(0.,0.,0.));\n\

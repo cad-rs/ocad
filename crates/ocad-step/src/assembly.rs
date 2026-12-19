@@ -521,14 +521,12 @@ impl MappedFile {
             self.accumulate_tessellated_face_bounds(item, bounds);
         }
         if let Some(record) = self.extruded_face_solids.iter().find(|r| r.id == item) {
-            let mut local: Option<(Point3<f64>, Point3<f64>)> = None;
-            self.accumulate_face_bounds(record.swept_face, &mut local);
-            if let Some((min, max)) = local {
-                let shift = record.direction * record.depth_mm;
-                include(bounds, min);
-                include(bounds, max);
-                include(bounds, min + shift);
-                include(bounds, max + shift);
+            let mut points = Vec::new();
+            self.collect_face_boundary_points(record.swept_face, &mut points);
+            let shift = record.direction * record.depth_mm;
+            for point in points {
+                include(bounds, point);
+                include(bounds, point + shift);
             }
         }
         if let Some(record) = self.extruded_area_solids.iter().find(|r| r.id == item) {
