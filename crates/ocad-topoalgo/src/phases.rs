@@ -1694,15 +1694,12 @@ fn intersect_line_circle(
     let d = line.derivative();
     let d2x = d.dot(&x);
     let d2y = d.dot(&y);
-    let in_plane = (d2x * d2x + d2y * d2y).sqrt();
+    let dn = d.dot(&n);
     let mut out = Vec::new();
-    if in_plane < 1e-12 {
-        // The line is nearly perpendicular to the circle plane: at most
-        // one crossing, at the plane piercing point.
-        let dn = d.dot(&n);
-        if dn.abs() < 1e-14 {
-            return out;
-        }
+    if dn.abs() > 1.0e-12 * d.norm() {
+        // A line crossing the circle plane meets the circle only at the
+        // unique piercing point; projecting the line onto the plane first
+        // would invent near-miss intersections off the plane.
         let s = -w.dot(&n) / dn;
         if s < r1.0 || s > r1.1 {
             return out;
