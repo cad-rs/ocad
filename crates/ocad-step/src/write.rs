@@ -1550,7 +1550,9 @@ impl<'a> BodyWriter<'a> {
                     return Err(WriteError::UnsupportedGeometry("offset pcurve scale"));
                 }
                 let basis = self.write_curve2(&offset.basis, factors, range)?;
-                let distance = self.builder.real(offset.distance / uf)?;
+                // STEP's left normal is the negative of the kernel carrier's
+                // clockwise normal.
+                let distance = self.builder.real(-offset.distance / uf)?;
                 Ok(self
                     .builder
                     .add_dedup(format!("OFFSET_CURVE_2D('',#{basis},{distance},.F.)")))
@@ -1822,7 +1824,9 @@ impl<'a> BodyWriter<'a> {
             }
             Curve3::Offset(offset) => {
                 let basis = self.write_curve(&offset.basis)?;
-                let distance = self.builder.length_real(offset.distance)?;
+                // STEP's ref_direction x tangent is the negative of the
+                // kernel carrier's tangent x ref_direction.
+                let distance = self.builder.length_real(-offset.distance)?;
                 let direction = self.builder.direction(offset.ref_dir)?;
                 Ok(self.builder.add_dedup(format!(
                     "OFFSET_CURVE_3D('',#{basis},{distance},.F.,#{direction})"

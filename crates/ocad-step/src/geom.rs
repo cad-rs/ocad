@@ -5137,12 +5137,14 @@ impl GeometryMapper {
     }
 
     /// `OFFSET_CURVE_3D(name, basis_curve, distance, self_intersect,
-    /// ref_direction)`: the distance converts from the file's length unit,
-    /// the reference direction is normalized, and the self-intersection flag
-    /// is not carried (the kernel offset curve does not depend on it).
+    /// ref_direction)`: the distance converts from the file's length unit and
+    /// is negated because ISO 10303-42 offsets along `ref_direction × T`
+    /// while the kernel carrier offsets along `T × ref_direction`; the
+    /// reference direction is normalized, and the self-intersection flag is
+    /// not carried (the kernel offset curve does not depend on it).
     fn map_offset_curve(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let basis_id = ref_id(params.get(1))?;
-        let distance = arg_num(params, 2)? * self.units.length_to_mm;
+        let distance = -arg_num(params, 2)? * self.units.length_to_mm;
         if !distance.is_finite() {
             return Err(Skip::Bad("offset distance is not finite"));
         }
@@ -5178,11 +5180,14 @@ impl GeometryMapper {
 
     /// `OFFSET_CURVE_2D(name, basis_curve, distance, self_intersect)`: the
     /// 2D carrier keeps the raw parameter-space length unit (like every
-    /// mapped 2D point and conic radius); pcurve scaling converts it with
-    /// the surface factors, and wireframe sampling scales its points.
+    /// mapped 2D point and conic radius); the distance is negated because
+    /// ISO 10303-42 offsets along the counter-clockwise orthogonal
+    /// complement of the tangent while the kernel carrier uses the clockwise
+    /// one. Pcurve scaling converts its factor with the surface units, and
+    /// wireframe sampling scales its points.
     fn map_offset_curve_2d(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let basis_id = ref_id(params.get(1))?;
-        let distance = arg_num(params, 2)?;
+        let distance = -arg_num(params, 2)?;
         if !distance.is_finite() {
             return Err(Skip::Bad("2D offset distance is not finite"));
         }
@@ -7073,14 +7078,17 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
         else {
             panic!("expected offset curve");
         };
-        assert_eq!(*distance, 2.0);
+        // ISO 10303-42 offsets along ref_direction x tangent: for the +Z
+        // reference and a CCW circle that points inward, so the mapped
+        // kernel distance is negative.
+        assert_eq!(*distance, -2.0);
         assert!((*ref_dir - Vector3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
         assert!(matches!(basis.as_ref(), MappedCurve::Circle(_)));
         let p0 = mapped_curve_point(file.model.curve(6).unwrap(), 0.0).unwrap();
-        assert!((p0 - Point3::new(3.0, 0.0, 0.0)).norm() < 1e-12);
+        assert!((p0 - Point3::new(-1.0, 0.0, 0.0)).norm() < 1e-12);
         let p1 =
             mapped_curve_point(file.model.curve(6).unwrap(), std::f64::consts::FRAC_PI_2).unwrap();
-        assert!((p1 - Point3::new(0.0, 3.0, 0.0)).norm() < 1e-12);
+        assert!((p1 - Point3::new(0.0, -1.0, 0.0)).norm() < 1e-12);
     }
 
     #[test]
@@ -8802,11 +8810,13 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         let Curve2::Offset(offset) = curve else {
             panic!("expected 2D offset curve");
         };
-        assert!((offset.distance - 10.0).abs() < 1e-12);
+        // ISO 10303-42 offsets along the counter-clockwise left normal,
+        // opposite the kernel carrier's clockwise normal.
+        assert!((offset.distance + 10.0).abs() < 1e-12);
         let p0 = curve.point(0.0);
-        assert!((p0.x - 15.0).abs() < 1e-9 && p0.y.abs() < 1e-9, "{p0:?}");
+        assert!((p0.x + 5.0).abs() < 1e-9 && p0.y.abs() < 1e-9, "{p0:?}");
         let p1 = curve.point(std::f64::consts::FRAC_PI_2);
-        assert!(p1.x.abs() < 1e-9 && (p1.y - 15.0).abs() < 1e-9, "{p1:?}");
+        assert!(p1.x.abs() < 1e-9 && (p1.y + 5.0).abs() < 1e-9, "{p1:?}");
     }
 
     #[test]

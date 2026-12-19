@@ -6966,9 +6966,11 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(body.topo().len_vertices(), 1);
         assert_eq!(body.topo().len_edges(), 1);
         assert_eq!(body.topo().len_faces(), 0);
+        // ISO ref_direction x tangent: +Z x (+Y) = -X, so a +2 distance
+        // lands at (-1, 0, 0) on the unit circle.
         let point = body.point(VertexId(0)).unwrap();
         assert!(
-            (point - Point3::new(3.0, 0.0, 0.0)).norm() < 1e-9,
+            (point - Point3::new(-1.0, 0.0, 0.0)).norm() < 1e-9,
             "{point:?}"
         );
         let back = roundtrip_loose(&body);
@@ -6976,7 +6978,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(back.topo().len_edges(), 1);
         let point = back.point(VertexId(0)).unwrap();
         assert!(
-            (point - Point3::new(3.0, 0.0, 0.0)).norm() < 1e-9,
+            (point - Point3::new(-1.0, 0.0, 0.0)).norm() < 1e-9,
             "{point:?}"
         );
         let written =
