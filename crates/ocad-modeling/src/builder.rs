@@ -814,7 +814,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             let lo = range.0.min(range.1);
             let hi = range.0.max(range.1);
             let span = hi - lo;
-            let tol = (t.linear.max(1.0e-7) * 10.0).max(1.0e-6);
+            let tol = t.linear.max(1.0e-7);
             for &vid in &used_points {
                 if vid == p0 || vid == p1 {
                     continue;

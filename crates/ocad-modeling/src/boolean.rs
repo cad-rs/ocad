@@ -10196,7 +10196,7 @@ mod table_split {
         // Split edge pieces at every section vertex lying on their span so
         // the region graph and the built edges share the same paves.
         {
-            let tol = t.linear.max(1.0e-7) * 10.0;
+            let tol = t.linear.max(1.0e-7);
             let points = split.points.clone();
             let old_edges = std::mem::take(&mut split.edges);
             let old_rows = std::mem::take(&mut edge_piece_rows);

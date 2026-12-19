@@ -9358,3 +9358,32 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 - `bcut_complex` F2/F7、`boptuc_complex` D1/G1/C6 保持通过；
   `ocad-topoalgo --lib` 88/88, `builder_staged` 3/3 通过.
 - 仍失败复杂案: `boptuc_complex` C2, F9.
+
+---
+
+## 114. boptuc_complex C2: 面分裂/边细分容差收紧消除盒角伪顶点 (2026-12-19)
+
+### 114.1 根因与参考
+
+- C2 操作数为盒 A `[-25,25]^3` 与 b104 斜置圆柱 (半径 30.618620813771,
+  轴线在 xy 平面内沿对角线方向; `bop a b; boptuc` = 圆柱减盒), 参考结果
+  V18/E31/W17/F15/SHELL3/SOLID3. D4 分类修复后本体已到达 F15/W17/
+  SHELL3/SOLID3, 但多出 4 个位于精确盒角 `(25,25,±25)` 与
+  `(-25,-25,±25)` 的顶点 (V22/E35): 圆柱端盖圆与盒棱的真实交点在距盒角
+  1.18925e-6 处, 而盒角源顶点到端盖圆的距离为 9.710e-7.
+- 原 `ocad-modeling/src/builder.rs::build_general_fuse` 与
+  `ocad-modeling/src/boolean.rs::split_from_engine` 在把边/截面片段按
+  顶点细分时, 使用 `(t.linear.max(1e-7) * 10.0).max(1e-6) = 1e-6` 的
+  投影容差. 该容差大于 9.71e-7, 把本不在端盖圆上的盒角源顶点投影并切成
+  圆上的新顶点, 再将圆/盒棱片段在精确盒角处分段, 产生 4 份多余顶点与边.
+  参考结果的共享边细分只接受确实落在载体容差 (源点/边容差 1e-7) 内的
+  顶点, 不会把相距 9.71e-7 的盒角顶点当作圆上点.
+- 修复: 两处细分容差改为操作线性容差 `t.linear.max(1e-7)` (1e-7),
+  盒角伪切分不再生成; 圆柱端盖圆/盒棱保持真实近角交点拓扑.
+
+### 114.2 结果
+
+- `boptuc_complex/C2`: 通过 (V18/E31/W17/F15/SHELL3/SOLID3).
+- `bcut_complex` F2/F7、`boptuc_complex` D1/G1/C6/D4 保持通过;
+  `ocad-topoalgo --lib` 88/88, `builder_staged` 3/3 通过.
+- 跟踪中的复杂失败案只剩 `boptuc_complex/F9`.
