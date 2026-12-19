@@ -30,8 +30,8 @@ use ocad_brep::{
 };
 use ocad_build::{BodyBuilder, transformed_body};
 use ocad_geom::{
-    BSplineCurve, Circle2, Circle3, Curve2, Ellipse2, Hyperbola2, Line3, OffsetCurve2, Parabola2,
-    Plane, TrimmedCurve2,
+    BSplineCurve, Circle2, Circle3, Cone, Curve2, Cylinder, Ellipse2, Hyperbola2, Line3,
+    OffsetCurve2, Parabola2, Plane, TrimmedCurve2,
 };
 use ocad_math::{Rigid3, Tolerances};
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, VertexId};
@@ -4683,6 +4683,954 @@ pub fn extruded_face_solid_body(
     extruded_solid_from_profile(&body, record.direction * record.depth_mm, t)
 }
 
+/// Straight carrier of a basis curve, unwrapping trimmed and line-view spline
+/// wrappers so a trimmed profile edge still canonicalizes to a quadric.
+fn straight_revolution_line(curve: &Curve3) -> Option<Line3> {
+    match curve {
+        Curve3::Line(line) => Some(line.clone()),
+        Curve3::Spline(spline) => spline.line_view(),
+        Curve3::Trimmed(trimmed) => straight_revolution_line(&trimmed.basis),
+        _ => None,
+    }
+}
+
+fn revolution_on_axis(
+    point: Point3<f64>,
+    origin: Point3<f64>,
+    axis: Vector3<f64>,
+    tol: f64,
+) -> bool {
+    let d = point - origin;
+    (d - axis * d.dot(&axis)).norm() <= tol
+}
+
+fn revolution_rotation(axis: Vector3<f64>, angle: f64) -> Matrix3<f64> {
+    let c = ocad_math::deterministic::cos(angle);
+    let s = ocad_math::deterministic::sin(angle);
+    let v = 1.0 - c;
+    let (x, y, z) = (axis.x, axis.y, axis.z);
+    Matrix3::new(
+        c + v * x * x,
+        v * x * y - s * z,
+        v * x * z + s * y,
+        v * x * y + s * z,
+        c + v * y * y,
+        v * y * z - s * x,
+        v * x * z - s * y,
+        v * y * z + s * x,
+        c + v * z * z,
+    )
+}
+
+fn revolution_rigid(origin: Point3<f64>, axis: Vector3<f64>, angle: f64) -> Rigid3 {
+    let r = revolution_rotation(axis, angle);
+    let o = origin.coords;
+    Rigid3::new(r, o - r * o)
+}
+
+fn revolution_vertex_at(
+    builder: &mut BodyBuilder,
+    pool: &mut Vec<(Point3<f64>, VertexId)>,
+    point: Point3<f64>,
+    tol: f64,
+) -> VertexId {
+    if let Some(&(_, id)) = pool.iter().find(|(q, _)| (*q - point).norm() <= tol) {
+        return id;
+    }
+    let id = builder.add_vertex(point);
+    pool.push((point, id));
+    id
+}
+
+fn reverse_loop_uses(uses: &mut [EdgeUse]) {
+    uses.reverse();
+    for use_ in uses.iter_mut() {
+        use_.sense = use_.sense.flipped();
+    }
+}
+
+/// The analytic carrier of the revolution of a straight profile edge:
+/// parallel lines sweep cylinders (or degenerate on the axis), perpendicular
+/// lines sweep planes, and meridional oblique lines sweep cones. Skew lines
+/// keep the generic revolution carrier.
+fn analytic_revolution_surface(
+    curve: &Curve3,
+    origin: Point3<f64>,
+    axis: Vector3<f64>,
+    tol: f64,
+) -> Option<Surface> {
+    let line = straight_revolution_line(curve)?;
+    let p0 = line.point(0.0);
+    let t = line.derivative();
+    let rel = p0 - origin;
+    let axial0 = rel.dot(&axis);
+    let w0 = rel - axis * axial0;
+    let r0 = w0.norm();
+    let radial_t = t - axis * t.dot(&axis);
+    let scale = t.norm().max(1.0e-12);
+    if radial_t.norm() <= 1.0e-9 * scale {
+        if r0 <= tol {
+            return None;
+        }
+        let xdir = w0 / r0;
+        let ydir = axis.cross(&xdir).normalize();
+        let base = Point3::from(origin.coords + axis * axial0);
+        return Cylinder::try_new(base, axis, xdir, ydir, r0)
+            .ok()
+            .map(Surface::Cylinder);
+    }
+    if t.dot(&axis).abs() <= 1.0e-9 * scale {
+        let center = Point3::from(origin.coords + axis * axial0);
+        let mut xdir = if r0 > tol {
+            w0 / r0
+        } else {
+            let seed = if axis.x.abs() < 0.9 {
+                Vector3::new(1.0, 0.0, 0.0)
+            } else {
+                Vector3::new(0.0, 1.0, 0.0)
+            };
+            (seed - axis * seed.dot(&axis)).normalize()
+        };
+        if xdir.norm() <= tol {
+            xdir = Vector3::new(1.0, 0.0, 0.0);
+        }
+        let ydir = axis.cross(&xdir).normalize();
+        return Plane::try_new(center, xdir, ydir).ok().map(Surface::Plane);
+    }
+    let meridional = if r0 > tol {
+        w0.cross(&radial_t).norm() <= 1.0e-7 * (r0 * radial_t.norm()).max(1.0)
+    } else {
+        true
+    };
+    if !meridional {
+        return None;
+    }
+    let s = -w0.dot(&radial_t) / radial_t.norm_squared();
+    let apex = p0 + t * s;
+    let test = if r0 > tol { p0 } else { p0 + t };
+    let rel_t = test - apex;
+    let axial_t = rel_t.dot(&axis);
+    let w_t = rel_t - axis * axial_t;
+    let r_t = w_t.norm();
+    if r_t <= tol || axial_t.abs() <= tol {
+        return None;
+    }
+    let cone_axis = if axial_t < 0.0 { -axis } else { axis };
+    let z = axial_t.abs();
+    let semi = (r_t / z).atan();
+    let xdir = w_t / r_t;
+    let ydir = cone_axis.cross(&xdir).normalize();
+    Cone::try_new(apex, cone_axis, xdir, ydir, semi)
+        .ok()
+        .map(Surface::Cone)
+}
+
+/// If the straight edge sweeps a planar radial disk/annulus on a full turn,
+/// returns the endpoint radii.
+fn radial_revolution_geometry(
+    origin: Point3<f64>,
+    axis: Vector3<f64>,
+    p0: Point3<f64>,
+    p1: Point3<f64>,
+    line: &Line3,
+    tol: f64,
+) -> Option<(f64, f64)> {
+    let ax0 = (p0 - origin).dot(&axis);
+    let ax1 = (p1 - origin).dot(&axis);
+    if (ax0 - ax1).abs() > tol {
+        return None;
+    }
+    let mid = Point3::from((p0.coords + p1.coords) * 0.5);
+    let d = mid - origin;
+    let center = Point3::from(origin.coords + axis * d.dot(&axis));
+    let rmid = mid - center;
+    let tangent = line.derivative();
+    if rmid.cross(&tangent).norm() > tol * tangent.norm().max(1.0) {
+        return None;
+    }
+    let r0 = (p0 - center).norm();
+    let r1 = (p1 - center).norm();
+    Some((r0, r1))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_radial_revolution_cap(
+    builder: &mut BodyBuilder,
+    origin: Point3<f64>,
+    axis: Vector3<f64>,
+    outward_normal: Vector3<f64>,
+    inner_edge: Option<EdgeId>,
+    outer_edge: EdgeId,
+    outer_point: Point3<f64>,
+    t: &Tolerances,
+) -> Result<FaceId, BrepError> {
+    let d = outer_point - origin;
+    let center = Point3::from(origin.coords + axis * d.dot(&axis));
+    let u = (outer_point - center).normalize();
+    let n = outward_normal.normalize();
+    let v = n.cross(&u).normalize();
+    let plane = Plane::try_new(center, u, v).map_err(|_| BrepError::Rejected {
+        entity: "revolution radial cap",
+        reason: "degenerate cap plane".into(),
+    })?;
+    let outer_forward = axis.dot(&n) >= 0.0;
+    let mut loops = vec![Loop {
+        uses: vec![EdgeUse {
+            edge: outer_edge,
+            sense: if outer_forward {
+                Sense::Forward
+            } else {
+                Sense::Reversed
+            },
+        }],
+    }];
+    if let Some(inner_edge) = inner_edge {
+        loops.push(Loop {
+            uses: vec![EdgeUse {
+                edge: inner_edge,
+                sense: if outer_forward {
+                    Sense::Reversed
+                } else {
+                    Sense::Forward
+                },
+            }],
+        });
+    }
+    let outer = if inner_edge.is_some() {
+        vec![true, false]
+    } else {
+        vec![true]
+    };
+    let face = builder
+        .add_face(Surface::Plane(plane), true, loops, t)
+        .map_err(|error| BrepError::Rejected {
+            entity: "revolution radial cap",
+            reason: error.to_string(),
+        })?;
+    builder
+        .set_face_outer(face, outer)
+        .map_err(|error| BrepError::Rejected {
+            entity: "revolution radial cap",
+            reason: error.to_string(),
+        })?;
+    Ok(face)
+}
+
+/// Builds a solid by revolving a planar profile face around an axis by a
+/// signed angle. The profile face becomes the start and end caps for a
+/// partial turn, while every non-degenerate boundary edge sweeps a side face;
+/// a full turn closes the shell from the swept faces alone. Boundary edges
+/// lying on the axis sweep no face, vertices on the axis carry degenerate
+/// orbit edges, and straight edges canonicalize to cylinder, plane, or cone
+/// carriers.
+fn revolved_solid_from_profile(
+    profile: &Body,
+    origin: Point3<f64>,
+    mut axis: Vector3<f64>,
+    angle_rad: f64,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let norm = axis.norm();
+    if !norm.is_finite() || norm <= 1e-12 {
+        return Err(BrepError::Rejected {
+            entity: "revolution",
+            reason: "revolution axis has zero length".into(),
+        });
+    }
+    axis /= norm;
+    if !angle_rad.is_finite() {
+        return Err(BrepError::Rejected {
+            entity: "revolution",
+            reason: "revolution angle is not finite".into(),
+        });
+    }
+    let mut angle = angle_rad;
+    if angle < 0.0 {
+        angle = -angle;
+        axis = -axis;
+    }
+    while angle > std::f64::consts::TAU + 1e-9 {
+        angle -= std::f64::consts::TAU;
+    }
+    if angle <= 1e-12 {
+        return Err(BrepError::Rejected {
+            entity: "revolution",
+            reason: "revolution angle is zero".into(),
+        });
+    }
+    let full = angle >= std::f64::consts::TAU - 1e-9;
+    if full {
+        angle = std::f64::consts::TAU;
+    }
+    let tol = t.linear.max(1e-7);
+    let topo = profile.topo();
+    if topo.len_faces() == 0 {
+        return Err(BrepError::Missing("revolution profile face"));
+    }
+    let face_id = FaceId(0);
+    let face_geometry = profile
+        .face(face_id)
+        .map_err(|_| BrepError::Missing("revolution profile face"))?
+        .clone();
+    let loops = topo
+        .face_loops(face_id)
+        .ok_or(BrepError::Missing("revolution profile loops"))?
+        .to_vec();
+    let outer = if face_geometry.outer.len() == loops.len() {
+        face_geometry.outer.clone()
+    } else {
+        (0..loops.len()).map(|index| index == 0).collect()
+    };
+    let Surface::Plane(plane) = &face_geometry.surface else {
+        return Err(BrepError::Unmapped("revolution profile surface"));
+    };
+    let plane_normal = plane.normal();
+    let orig_outward = if face_geometry.sense {
+        plane_normal
+    } else {
+        -plane_normal
+    };
+    let shift = revolution_rigid(origin, axis, angle);
+    let edge_tolerance = Tolerances {
+        linear: t.linear,
+        angular: t.angular,
+    };
+    let mut builder = BodyBuilder::new();
+    let mut vpool: Vec<(Point3<f64>, VertexId)> = Vec::new();
+    let mut base_v: BTreeMap<u32, VertexId> = BTreeMap::new();
+    let mut rot_v: BTreeMap<u32, VertexId> = BTreeMap::new();
+    let mut base_edges: BTreeMap<u32, EdgeId> = BTreeMap::new();
+    let mut top_edges: BTreeMap<u32, EdgeId> = BTreeMap::new();
+    let mut arc_edges: BTreeMap<u32, EdgeId> = BTreeMap::new();
+
+    let base_vertex = |profile: &Body,
+                       builder: &mut BodyBuilder,
+                       vpool: &mut Vec<(Point3<f64>, VertexId)>,
+                       map: &mut BTreeMap<u32, VertexId>,
+                       v: VertexId|
+     -> Result<VertexId, BrepError> {
+        if let Some(&id) = map.get(&v.0) {
+            return Ok(id);
+        }
+        let point = profile
+            .point(v)
+            .map_err(|_| BrepError::Missing("revolution vertex"))?;
+        let id = revolution_vertex_at(builder, vpool, point, tol);
+        map.insert(v.0, id);
+        Ok(id)
+    };
+    let ensure_base_edge = |profile: &Body,
+                            builder: &mut BodyBuilder,
+                            vpool: &mut Vec<(Point3<f64>, VertexId)>,
+                            base_v: &mut BTreeMap<u32, VertexId>,
+                            base_edges: &mut BTreeMap<u32, EdgeId>,
+                            edge: EdgeId|
+     -> Result<EdgeId, BrepError> {
+        if let Some(&id) = base_edges.get(&edge.0) {
+            return Ok(id);
+        }
+        let geometry = profile
+            .edge(edge)
+            .map_err(|_| BrepError::Missing("revolution edge"))?
+            .clone();
+        let start = topo
+            .edge_start(edge)
+            .ok_or(BrepError::Missing("revolution edge start"))?;
+        let end = topo
+            .edge_end(edge)
+            .ok_or(BrepError::Missing("revolution edge end"))?;
+        let v0 = base_vertex(profile, builder, vpool, base_v, start)?;
+        let v1 = base_vertex(profile, builder, vpool, base_v, end)?;
+        let id = if geometry.degenerated {
+            builder
+                .add_degenerated_edge(v0, &edge_tolerance)
+                .map_err(|error| BrepError::Rejected {
+                    entity: "revolution edge",
+                    reason: error.to_string(),
+                })?
+        } else {
+            builder
+                .add_edge_unchecked(
+                    geometry.curve,
+                    geometry.range,
+                    v0,
+                    v1,
+                    geometry.tolerance.max(t.linear),
+                )
+                .map_err(|error| BrepError::Rejected {
+                    entity: "revolution edge",
+                    reason: error.to_string(),
+                })?
+        };
+        base_edges.insert(edge.0, id);
+        Ok(id)
+    };
+    let edge_on_axis = |profile: &Body, edge: EdgeId| -> Result<bool, BrepError> {
+        let geometry = profile
+            .edge(edge)
+            .map_err(|_| BrepError::Missing("revolution edge"))?;
+        let start = topo
+            .edge_start(edge)
+            .ok_or(BrepError::Missing("revolution edge start"))?;
+        let end = topo
+            .edge_end(edge)
+            .ok_or(BrepError::Missing("revolution edge end"))?;
+        let p0 = profile
+            .point(start)
+            .map_err(|_| BrepError::Missing("revolution vertex"))?;
+        let p1 = profile
+            .point(end)
+            .map_err(|_| BrepError::Missing("revolution vertex"))?;
+        if revolution_on_axis(p0, origin, axis, tol) && revolution_on_axis(p1, origin, axis, tol) {
+            let mid = 0.5 * (geometry.range.0 + geometry.range.1);
+            let pm = geometry
+                .curve
+                .point(mid)
+                .map_err(|_| BrepError::Missing("revolution edge"))?;
+            if revolution_on_axis(pm, origin, axis, tol) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let top_edge_for = |profile: &Body,
+                        builder: &mut BodyBuilder,
+                        vpool: &mut Vec<(Point3<f64>, VertexId)>,
+                        base_v: &mut BTreeMap<u32, VertexId>,
+                        rot_v: &mut BTreeMap<u32, VertexId>,
+                        base_edges: &mut BTreeMap<u32, EdgeId>,
+                        top_edges: &mut BTreeMap<u32, EdgeId>,
+                        edge: EdgeId|
+     -> Result<EdgeId, BrepError> {
+        if full {
+            return base_edges
+                .get(&edge.0)
+                .copied()
+                .ok_or(BrepError::Missing("revolution edge"));
+        }
+        if let Some(&id) = top_edges.get(&edge.0) {
+            return Ok(id);
+        }
+        if edge_on_axis(profile, edge)? {
+            let id = ensure_base_edge(profile, builder, vpool, base_v, base_edges, edge)?;
+            top_edges.insert(edge.0, id);
+            return Ok(id);
+        }
+        let geometry = profile
+            .edge(edge)
+            .map_err(|_| BrepError::Missing("revolution edge"))?
+            .clone();
+        let start = topo
+            .edge_start(edge)
+            .ok_or(BrepError::Missing("revolution edge start"))?;
+        let end = topo
+            .edge_end(edge)
+            .ok_or(BrepError::Missing("revolution edge end"))?;
+        for v in [start, end] {
+            if let std::collections::btree_map::Entry::Vacant(entry) = rot_v.entry(v.0) {
+                let point = profile
+                    .point(v)
+                    .map_err(|_| BrepError::Missing("revolution vertex"))?;
+                let rotated = shift.apply_point(point);
+                let id = revolution_vertex_at(builder, vpool, rotated, tol);
+                entry.insert(id);
+            }
+        }
+        let v0 = *rot_v
+            .get(&start.0)
+            .ok_or(BrepError::Missing("revolution vertex"))?;
+        let v1 = *rot_v
+            .get(&end.0)
+            .ok_or(BrepError::Missing("revolution vertex"))?;
+        let id = if geometry.degenerated {
+            builder
+                .add_degenerated_edge(v0, &edge_tolerance)
+                .map_err(|error| BrepError::Rejected {
+                    entity: "revolution top edge",
+                    reason: error.to_string(),
+                })?
+        } else {
+            builder
+                .add_edge_unchecked(
+                    geometry.curve.transformed(&shift),
+                    geometry.range,
+                    v0,
+                    v1,
+                    geometry.tolerance.max(t.linear),
+                )
+                .map_err(|error| BrepError::Rejected {
+                    entity: "revolution top edge",
+                    reason: error.to_string(),
+                })?
+        };
+        top_edges.insert(edge.0, id);
+        Ok(id)
+    };
+    let make_arc = |point: Point3<f64>,
+                    start_vertex: VertexId,
+                    builder: &mut BodyBuilder,
+                    vpool: &mut Vec<(Point3<f64>, VertexId)>,
+                    arc_edges: &mut BTreeMap<u32, EdgeId>|
+     -> Result<EdgeId, BrepError> {
+        if let Some(&id) = arc_edges.get(&start_vertex.0) {
+            return Ok(id);
+        }
+        let id = if revolution_on_axis(point, origin, axis, tol) {
+            builder
+                .add_degenerated_edge(start_vertex, &edge_tolerance)
+                .map_err(|error| BrepError::Rejected {
+                    entity: "revolution arc",
+                    reason: error.to_string(),
+                })?
+        } else {
+            let d = point - origin;
+            let axial = d.dot(&axis);
+            let center = Point3::from(origin.coords + axis * axial);
+            let radial = point - center;
+            let radius = radial.norm();
+            let xdir = radial / radius;
+            let ydir = axis.cross(&xdir).normalize();
+            let circle =
+                Circle3::try_new(center, xdir, ydir, radius).map_err(|_| BrepError::Rejected {
+                    entity: "revolution arc",
+                    reason: "degenerate orbit circle".into(),
+                })?;
+            let end = if full {
+                start_vertex
+            } else {
+                revolution_vertex_at(builder, vpool, shift.apply_point(point), tol)
+            };
+            let range = if full {
+                (0.0, std::f64::consts::TAU)
+            } else {
+                (0.0, angle)
+            };
+            builder
+                .add_edge(
+                    Curve3::Circle(circle),
+                    range,
+                    start_vertex,
+                    end,
+                    &edge_tolerance,
+                )
+                .map_err(|error| BrepError::Rejected {
+                    entity: "revolution arc",
+                    reason: error.to_string(),
+                })?
+        };
+        arc_edges.insert(start_vertex.0, id);
+        Ok(id)
+    };
+
+    if !full {
+        for lp in &loops {
+            for use_ in &lp.uses {
+                ensure_base_edge(
+                    profile,
+                    &mut builder,
+                    &mut vpool,
+                    &mut base_v,
+                    &mut base_edges,
+                    use_.edge,
+                )?;
+            }
+        }
+    }
+
+    let mut out_faces: Vec<FaceId> = Vec::new();
+    for lp in &loops {
+        for use_ in &lp.uses {
+            let edge = use_.edge;
+            let geometry = profile
+                .edge(edge)
+                .map_err(|_| BrepError::Missing("revolution edge"))?
+                .clone();
+            let start = topo
+                .edge_start(edge)
+                .ok_or(BrepError::Missing("revolution edge start"))?;
+            let end = topo
+                .edge_end(edge)
+                .ok_or(BrepError::Missing("revolution edge end"))?;
+            let p0 = profile
+                .point(start)
+                .map_err(|_| BrepError::Missing("revolution vertex"))?;
+            let p1 = profile
+                .point(end)
+                .map_err(|_| BrepError::Missing("revolution vertex"))?;
+            if edge_on_axis(profile, edge)? {
+                continue;
+            }
+            let mid_param = 0.5 * (geometry.range.0 + geometry.range.1);
+            let edge_tangent = geometry
+                .curve
+                .derivative(mid_param)
+                .map_err(|_| BrepError::Unmapped("revolution edge tangent"))?;
+            let loop_tangent = if use_.sense.is_forward() {
+                edge_tangent
+            } else {
+                -edge_tangent
+            };
+            let outward_normal = loop_tangent.cross(&orig_outward);
+            if full
+                && let Some(line) = straight_revolution_line(&geometry.curve)
+                && let Some((r0, r1)) = radial_revolution_geometry(origin, axis, p0, p1, &line, tol)
+            {
+                let (inner_point, inner_base_v, rmin, outer_point, outer_base_v) = if r0 <= r1 {
+                    (p0, start, r0, p1, end)
+                } else {
+                    (p1, end, r1, p0, start)
+                };
+                let outer_v =
+                    base_vertex(profile, &mut builder, &mut vpool, &mut base_v, outer_base_v)?;
+                let outer_edge = make_arc(
+                    outer_point,
+                    outer_v,
+                    &mut builder,
+                    &mut vpool,
+                    &mut arc_edges,
+                )?;
+                let inner_edge = if rmin > tol {
+                    let inner_v =
+                        base_vertex(profile, &mut builder, &mut vpool, &mut base_v, inner_base_v)?;
+                    Some(make_arc(
+                        inner_point,
+                        inner_v,
+                        &mut builder,
+                        &mut vpool,
+                        &mut arc_edges,
+                    )?)
+                } else {
+                    None
+                };
+                let face_id = add_radial_revolution_cap(
+                    &mut builder,
+                    origin,
+                    axis,
+                    outward_normal,
+                    inner_edge,
+                    outer_edge,
+                    outer_point,
+                    t,
+                )?;
+                out_faces.push(face_id);
+                continue;
+            }
+            let v0 = base_vertex(profile, &mut builder, &mut vpool, &mut base_v, start)?;
+            let v1 = base_vertex(profile, &mut builder, &mut vpool, &mut base_v, end)?;
+            let base_edge = ensure_base_edge(
+                profile,
+                &mut builder,
+                &mut vpool,
+                &mut base_v,
+                &mut base_edges,
+                edge,
+            )?;
+            let side_start = make_arc(p0, v0, &mut builder, &mut vpool, &mut arc_edges)?;
+            let side_end = make_arc(p1, v1, &mut builder, &mut vpool, &mut arc_edges)?;
+            let top_edge = top_edge_for(
+                profile,
+                &mut builder,
+                &mut vpool,
+                &mut base_v,
+                &mut rot_v,
+                &mut base_edges,
+                &mut top_edges,
+                edge,
+            )?;
+            let surface = match analytic_revolution_surface(&geometry.curve, origin, axis, tol) {
+                Some(surface) => surface,
+                None => Surface::Revolution(
+                    RevolutionSurface::try_new(geometry.curve.clone(), origin, axis).map_err(
+                        |_| BrepError::Rejected {
+                            entity: "revolution surface",
+                            reason: "revolution surface did not validate".into(),
+                        },
+                    )?,
+                ),
+            };
+            let sample = geometry
+                .curve
+                .point(mid_param)
+                .map_err(|_| BrepError::Unmapped("revolution edge sample"))?;
+            let uv = ocad_topoalgo::surface_to_uv(&surface, sample)
+                .map_err(|_| BrepError::Unmapped("revolution surface frame"))?;
+            let (du, dv) = surface
+                .derivatives(uv.0, uv.1)
+                .map_err(|_| BrepError::Unmapped("revolution surface derivative"))?;
+            let sense = du.cross(&dv).dot(&outward_normal) >= 0.0;
+            let uses = if full {
+                vec![
+                    EdgeUse {
+                        edge: side_start,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: base_edge,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: side_end,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: base_edge,
+                        sense: Sense::Reversed,
+                    },
+                ]
+            } else {
+                vec![
+                    EdgeUse {
+                        edge: side_start,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: top_edge,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: side_end,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: base_edge,
+                        sense: Sense::Reversed,
+                    },
+                ]
+            };
+            let face_id = builder
+                .add_face(surface, sense, vec![Loop { uses }], t)
+                .map_err(|error| BrepError::Rejected {
+                    entity: "revolution wall",
+                    reason: error.to_string(),
+                })?;
+            out_faces.push(face_id);
+        }
+    }
+
+    if !full {
+        let mut sample_sum = Vector3::zeros();
+        let mut sample_n = 0usize;
+        for lp in &loops {
+            for use_ in &lp.uses {
+                if let Some(v) = topo.edge_start(use_.edge)
+                    && let Ok(p) = profile.point(v)
+                {
+                    sample_sum += p.coords;
+                    sample_n += 1;
+                }
+            }
+        }
+        let sample = if sample_n > 0 {
+            Point3::from(sample_sum / sample_n as f64)
+        } else {
+            origin
+        };
+        let sweep_base = axis.cross(&(sample - origin));
+        let sweep_dot = sweep_base.dot(&orig_outward);
+        if sweep_dot.abs() <= 1e-12 {
+            return Err(BrepError::Rejected {
+                entity: "revolution caps",
+                reason: "profile plane does not bound the revolution".into(),
+            });
+        }
+        let sign = if sweep_dot >= 0.0 { 1.0 } else { -1.0 };
+        let start_normal = -sign * orig_outward;
+        let rotated_outward = shift.apply_vector(orig_outward);
+        let end_normal = sign * rotated_outward;
+        let mut start_loops = Vec::new();
+        for lp in &loops {
+            let mut uses = Vec::with_capacity(lp.uses.len());
+            for use_ in &lp.uses {
+                let edge = base_edges
+                    .get(&use_.edge.0)
+                    .copied()
+                    .ok_or(BrepError::Missing("revolution edge"))?;
+                uses.push(EdgeUse {
+                    edge,
+                    sense: use_.sense,
+                });
+            }
+            if orig_outward.dot(&start_normal) < 0.0 {
+                reverse_loop_uses(&mut uses);
+            }
+            start_loops.push(Loop { uses });
+        }
+        let start_sense = plane_normal.dot(&start_normal) >= 0.0;
+        let start_face = builder
+            .add_face(face_geometry.surface.clone(), start_sense, start_loops, t)
+            .map_err(|error| BrepError::Rejected {
+                entity: "revolution start cap",
+                reason: error.to_string(),
+            })?;
+        builder
+            .set_face_outer(start_face, outer.clone())
+            .map_err(|error| BrepError::Rejected {
+                entity: "revolution start cap",
+                reason: error.to_string(),
+            })?;
+        out_faces.push(start_face);
+
+        let end_surface = face_geometry.surface.transformed(&shift);
+        let end_plane_normal = match &end_surface {
+            Surface::Plane(pl) => pl.normal(),
+            _ => plane_normal,
+        };
+        let mut end_loops = Vec::new();
+        for lp in &loops {
+            let mut uses = Vec::new();
+            for use_ in &lp.uses {
+                let mapped = top_edge_for(
+                    profile,
+                    &mut builder,
+                    &mut vpool,
+                    &mut base_v,
+                    &mut rot_v,
+                    &mut base_edges,
+                    &mut top_edges,
+                    use_.edge,
+                )?;
+                uses.push(EdgeUse {
+                    edge: mapped,
+                    sense: use_.sense,
+                });
+            }
+            if rotated_outward.dot(&end_normal) < 0.0 {
+                reverse_loop_uses(&mut uses);
+            }
+            end_loops.push(Loop { uses });
+        }
+        let end_sense = end_plane_normal.dot(&end_normal) >= 0.0;
+        let end_face = builder
+            .add_face(end_surface, end_sense, end_loops, t)
+            .map_err(|error| BrepError::Rejected {
+                entity: "revolution end cap",
+                reason: error.to_string(),
+            })?;
+        builder
+            .set_face_outer(end_face, outer)
+            .map_err(|error| BrepError::Rejected {
+                entity: "revolution end cap",
+                reason: error.to_string(),
+            })?;
+        out_faces.push(end_face);
+    }
+
+    if out_faces.is_empty() {
+        return Err(BrepError::Missing("revolution faces"));
+    }
+    let shell = builder
+        .add_shell(
+            out_faces
+                .iter()
+                .map(|face| FaceUse {
+                    face: *face,
+                    sense: Sense::Forward,
+                })
+                .collect(),
+            t,
+        )
+        .map_err(|error| BrepError::Rejected {
+            entity: "revolution shell",
+            reason: error.to_string(),
+        })?;
+    builder
+        .add_solid(shell)
+        .map_err(|error| BrepError::Rejected {
+            entity: "revolution solid",
+            reason: error.to_string(),
+        })?;
+    Ok(builder.build())
+}
+
+fn revolved_area_profile_body(
+    file: &MappedFile,
+    record: &crate::geom::CurveBoundedSurfaceRecord,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let precision = t.linear.max(file.uncertainty_mm.unwrap_or(0.0));
+    let mut builder = BodyBuilder::new();
+    let mut vertices = LooseVertices::new(t.linear.max(1e-6));
+    let mut face_infos = Vec::new();
+    add_curve_bounded_face(
+        file,
+        record,
+        t,
+        precision,
+        &mut builder,
+        &mut vertices,
+        &mut face_infos,
+    )?;
+    if face_infos.is_empty() {
+        return Err(BrepError::Missing("revolution profile"));
+    }
+    finalize_loose_face_body(builder, &face_infos, t)
+}
+
+/// Builds one solid from a `REVOLVED_AREA_SOLID`: its planar
+/// curve-bounded profile swept around the axis by the signed angle.
+pub fn revolved_area_solid_body(
+    file: &MappedFile,
+    solid_id: u64,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let record = file
+        .revolved_area_solids
+        .iter()
+        .find(|record| record.id == solid_id)
+        .ok_or(BrepError::Missing("revolved area solid"))?;
+    let profile = file
+        .curve_bounded_surfaces
+        .iter()
+        .find(|profile| profile.id == record.swept_area)
+        .ok_or(BrepError::Missing("revolution profile"))?;
+    let body = revolved_area_profile_body(file, profile, t)?;
+    revolved_solid_from_profile(
+        &body,
+        record.axis.origin,
+        record.axis.dir,
+        record.angle_rad,
+        t,
+    )
+}
+
+/// Builds one solid from a `REVOLVED_FACE_SOLID`: its planar face profile
+/// swept around the axis by the signed angle.
+pub fn revolved_face_solid_body(
+    file: &MappedFile,
+    solid_id: u64,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let record = file
+        .revolved_face_solids
+        .iter()
+        .find(|record| record.id == solid_id)
+        .ok_or(BrepError::Missing("revolved face solid"))?;
+    if !file.faces.iter().any(|face| face.id == record.swept_face)
+        && !file
+            .oriented_faces
+            .iter()
+            .any(|face| face.id == record.swept_face)
+    {
+        return Err(BrepError::Missing("revolution profile"));
+    }
+    let body = build_face_groups_body(
+        file,
+        &[FaceGroup {
+            faces: vec![record.swept_face],
+            reversed: false,
+        }],
+        None,
+        t,
+    )?;
+    revolved_solid_from_profile(
+        &body,
+        record.axis.origin,
+        record.axis.dir,
+        record.angle_rad,
+        t,
+    )
+}
+
 /// Builds one oriented sheet body from a closed or open shell (or an
 /// oriented shell wrapper) without wrapping it in a solid.
 pub fn shell_body(file: &MappedFile, shell_id: u64, t: &Tolerances) -> Result<Body, BrepError> {
@@ -4861,6 +5809,26 @@ impl MappedFile {
             .any(|record| record.id == item)
         {
             match extruded_face_solid_body(self, item, t) {
+                Ok(body) => bodies.push(body),
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self
+            .revolved_area_solids
+            .iter()
+            .any(|record| record.id == item)
+        {
+            match revolved_area_solid_body(self, item, t) {
+                Ok(body) => bodies.push(body),
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self
+            .revolved_face_solids
+            .iter()
+            .any(|record| record.id == item)
+        {
+            match revolved_face_solid_body(self, item, t) {
                 Ok(body) => bodies.push(body),
                 Err(BrepError::Missing(_)) => {}
                 Err(e) => return Err(e),
@@ -5088,6 +6056,26 @@ impl MappedFile {
                     continue;
                 }
                 match extruded_face_solid_body(self, record.id, t) {
+                    Ok(body) => out.push(body),
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for record in &self.revolved_area_solids {
+                if covered.contains(&record.id) {
+                    continue;
+                }
+                match revolved_area_solid_body(self, record.id, t) {
+                    Ok(body) => out.push(body),
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for record in &self.revolved_face_solids {
+                if covered.contains(&record.id) {
+                    continue;
+                }
+                match revolved_face_solid_body(self, record.id, t) {
                     Ok(body) => out.push(body),
                     Err(BrepError::Missing(_)) => {}
                     Err(e) => return Err(e),
@@ -5750,6 +6738,234 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let (min, max) = file.definition_bounds(52).unwrap();
         assert!((min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
         assert!((max - Point3::new(2.0, 3.0, 4.0)).norm() < 1e-9, "{max:?}");
+    }
+
+    #[test]
+    fn revolved_area_solid_sweeps_profile_full_and_quarter_turns() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,-1.,0.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#7=DIRECTION('',(1.,0.,0.));\n\
+#8=VECTOR('',#7,1.);\n\
+#9=LINE('',#6,#8);\n\
+#10=TRIMMED_CURVE('',#9,(0.),(1.),.T.,.PARAMETER.);\n\
+#11=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#12=DIRECTION('',(0.,0.,1.));\n\
+#13=VECTOR('',#12,1.);\n\
+#14=LINE('',#11,#13);\n\
+#15=TRIMMED_CURVE('',#14,(0.),(3.),.T.,.PARAMETER.);\n\
+#16=CARTESIAN_POINT('',(2.,0.,3.));\n\
+#17=DIRECTION('',(-1.,0.,0.));\n\
+#18=VECTOR('',#17,1.);\n\
+#19=LINE('',#16,#18);\n\
+#20=TRIMMED_CURVE('',#19,(0.),(1.),.T.,.PARAMETER.);\n\
+#21=CARTESIAN_POINT('',(1.,0.,3.));\n\
+#22=DIRECTION('',(0.,0.,-1.));\n\
+#23=VECTOR('',#22,1.);\n\
+#24=LINE('',#21,#23);\n\
+#25=TRIMMED_CURVE('',#24,(0.),(3.),.T.,.PARAMETER.);\n\
+#26=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#10);\n\
+#27=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#15);\n\
+#28=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#20);\n\
+#29=COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#25);\n\
+#30=OUTER_BOUNDARY_CURVE('',(#26,#27,#28,#29),.F.);\n\
+#31=CURVE_BOUNDED_SURFACE('',#5,(#30),.F.);\n\
+#32=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#33=DIRECTION('',(0.,0.,1.));\n\
+#34=AXIS1_PLACEMENT('',#32,#33);\n\
+#40=REVOLVED_AREA_SOLID('full',#31,#34,6.283185307179586);\n\
+#41=REVOLVED_AREA_SOLID('quarter',#31,#34,1.5707963267948966);\n\
+#50=PRODUCT('p','P','',());\n\
+#51=PRODUCT_DEFINITION_FORMATION('','',#50);\n\
+#52=PRODUCT_DEFINITION('','',#51,$);\n\
+#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
+#54=SHAPE_REPRESENTATION('SR',(#40,#41),$);\n\
+#55=SHAPE_DEFINITION_REPRESENTATION(#53,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let t = Tolerances::spike();
+        let full = revolved_area_solid_body(&file, 40, &t).unwrap();
+        assert_eq!(full.topo().len_vertices(), 4);
+        assert_eq!(full.topo().len_edges(), 6);
+        assert_eq!(full.topo().len_faces(), 4);
+        assert_eq!(full.topo().len_solids(), 1);
+        let volume = ocad_topoalgo::solid_volume(&full, ocad_topo::SolidId(0), &t).unwrap();
+        let expected = 9.0 * std::f64::consts::PI;
+        assert!((volume - expected).abs() < 1e-8, "{volume}");
+
+        let quarter = revolved_area_solid_body(&file, 41, &t).unwrap();
+        assert_eq!(quarter.topo().len_vertices(), 8);
+        assert_eq!(quarter.topo().len_edges(), 12);
+        assert_eq!(quarter.topo().len_faces(), 6);
+        assert_eq!(quarter.topo().len_solids(), 1);
+        let volume = ocad_topoalgo::solid_volume(&quarter, ocad_topo::SolidId(0), &t).unwrap();
+        let expected = 9.0 * std::f64::consts::PI / 4.0;
+        assert!((volume - expected).abs() < 1e-8, "{volume}");
+
+        let bodies = file.definition_bodies(52, &t).unwrap();
+        assert_eq!(bodies.len(), 2);
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!(
+            (min - Point3::new(-2.0, -2.0, 0.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!((max - Point3::new(2.0, 2.0, 3.0)).norm() < 1e-9, "{max:?}");
+
+        let written =
+            crate::write::write_step(&[&full], &crate::write::StepWriteOptions::default())
+                .expect("write revolved solid");
+        let back = parse_text(&written);
+        let bodies = back.instantiated_bodies(&t).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let back_volume =
+            ocad_topoalgo::solid_volume(&bodies[0], ocad_topo::SolidId(0), &t).unwrap();
+        assert!((back_volume - expected * 4.0).abs() < 1e-7, "{back_volume}");
+    }
+
+    #[test]
+    fn revolved_face_solid_sweeps_face_profile_and_axis_touching_cone() {
+        let rectangle = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,-1.,0.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#7=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#8=CARTESIAN_POINT('',(2.,0.,3.));\n\
+#9=CARTESIAN_POINT('',(1.,0.,3.));\n\
+#10=VERTEX_POINT('',#6);\n\
+#11=VERTEX_POINT('',#7);\n\
+#12=VERTEX_POINT('',#8);\n\
+#13=VERTEX_POINT('',#9);\n\
+#14=DIRECTION('',(1.,0.,0.));\n\
+#15=VECTOR('',#14,1.);\n\
+#16=LINE('',#6,#15);\n\
+#17=EDGE_CURVE('',#10,#11,#16,.T.);\n\
+#18=DIRECTION('',(0.,0.,1.));\n\
+#19=VECTOR('',#18,1.);\n\
+#20=LINE('',#7,#19);\n\
+#21=EDGE_CURVE('',#11,#12,#20,.T.);\n\
+#22=DIRECTION('',(-1.,0.,0.));\n\
+#23=VECTOR('',#22,1.);\n\
+#24=LINE('',#8,#23);\n\
+#25=EDGE_CURVE('',#12,#13,#24,.T.);\n\
+#26=DIRECTION('',(0.,0.,-1.));\n\
+#27=VECTOR('',#26,1.);\n\
+#28=LINE('',#9,#27);\n\
+#29=EDGE_CURVE('',#13,#10,#28,.T.);\n\
+#30=ORIENTED_EDGE('',*,*,#17,.T.);\n\
+#31=ORIENTED_EDGE('',*,*,#21,.T.);\n\
+#32=ORIENTED_EDGE('',*,*,#25,.T.);\n\
+#33=ORIENTED_EDGE('',*,*,#29,.T.);\n\
+#34=EDGE_LOOP('',(#30,#31,#32,#33));\n\
+#35=FACE_OUTER_BOUND('',#34,.T.);\n\
+#36=FACE_SURFACE('',(#35),#5,.T.);\n\
+#37=AXIS1_PLACEMENT('',#1,#18);\n\
+#40=REVOLVED_FACE_SOLID('fullface',#36,#37,6.283185307179586);\n\
+#41=REVOLVED_FACE_SOLID('quarterface',#36,#37,1.5707963267948966);\n\
+#50=PRODUCT('p','P','',());\n\
+#51=PRODUCT_DEFINITION_FORMATION('','',#50);\n\
+#52=PRODUCT_DEFINITION('','',#51,$);\n\
+#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
+#54=SHAPE_REPRESENTATION('SR',(#40,#41),$);\n\
+#55=SHAPE_DEFINITION_REPRESENTATION(#53,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(rectangle);
+        let t = Tolerances::spike();
+        let full = revolved_face_solid_body(&file, 40, &t).unwrap();
+        assert_eq!(full.topo().len_vertices(), 4);
+        assert_eq!(full.topo().len_edges(), 6);
+        assert_eq!(full.topo().len_faces(), 4);
+        let volume = ocad_topoalgo::solid_volume(&full, ocad_topo::SolidId(0), &t).unwrap();
+        assert!(
+            (volume - 9.0 * std::f64::consts::PI).abs() < 1e-8,
+            "{volume}"
+        );
+        let quarter = revolved_face_solid_body(&file, 41, &t).unwrap();
+        assert_eq!(quarter.topo().len_vertices(), 8);
+        assert_eq!(quarter.topo().len_edges(), 12);
+        assert_eq!(quarter.topo().len_faces(), 6);
+        let volume = ocad_topoalgo::solid_volume(&quarter, ocad_topo::SolidId(0), &t).unwrap();
+        assert!(
+            (volume - 9.0 * std::f64::consts::PI / 4.0).abs() < 1e-8,
+            "{volume}"
+        );
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!(
+            (min - Point3::new(-2.0, -2.0, 0.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!((max - Point3::new(2.0, 2.0, 3.0)).norm() < 1e-9, "{max:?}");
+
+        let cone = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,-1.,0.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#7=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#8=CARTESIAN_POINT('',(0.,0.,3.));\n\
+#10=VERTEX_POINT('',#6);\n\
+#11=VERTEX_POINT('',#7);\n\
+#12=VERTEX_POINT('',#8);\n\
+#14=DIRECTION('',(1.,0.,0.));\n\
+#15=VECTOR('',#14,1.);\n\
+#16=LINE('',#6,#15);\n\
+#17=EDGE_CURVE('',#10,#11,#16,.T.);\n\
+#18=DIRECTION('',(-0.5547001962252291,0.,0.8320502943378437));\n\
+#19=VECTOR('',#18,1.);\n\
+#20=LINE('',#7,#19);\n\
+#21=EDGE_CURVE('',#11,#12,#20,.T.);\n\
+#22=DIRECTION('',(0.,0.,-1.));\n\
+#23=VECTOR('',#22,1.);\n\
+#24=LINE('',#8,#23);\n\
+#25=EDGE_CURVE('',#12,#10,#24,.T.);\n\
+#30=ORIENTED_EDGE('',*,*,#17,.T.);\n\
+#31=ORIENTED_EDGE('',*,*,#21,.T.);\n\
+#32=ORIENTED_EDGE('',*,*,#25,.T.);\n\
+#33=EDGE_LOOP('',(#30,#31,#32));\n\
+#34=FACE_OUTER_BOUND('',#33,.T.);\n\
+#35=FACE_SURFACE('',(#34),#5,.T.);\n\
+#36=DIRECTION('',(0.,0.,1.));\n\
+#37=AXIS1_PLACEMENT('',#1,#36);\n\
+#38=REVOLVED_FACE_SOLID('cone',#35,#37,6.283185307179586);\n\
+#39=REVOLVED_FACE_SOLID('quartercone',#35,#37,1.5707963267948966);\n\
+#50=PRODUCT('p','P','',());\n\
+#51=PRODUCT_DEFINITION_FORMATION('','',#50);\n\
+#52=PRODUCT_DEFINITION('','',#51,$);\n\
+#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
+#54=SHAPE_REPRESENTATION('SR',(#38,#39),$);\n\
+#55=SHAPE_DEFINITION_REPRESENTATION(#53,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(cone);
+        let body = revolved_face_solid_body(&file, 38, &t).unwrap();
+        assert_eq!(body.topo().len_vertices(), 2);
+        assert_eq!(body.topo().len_edges(), 3);
+        assert_eq!(body.topo().len_faces(), 2);
+        assert_eq!(body.topo().len_solids(), 1);
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).unwrap();
+        let expected = 4.0 * std::f64::consts::PI;
+        assert!((volume - expected).abs() < 1e-8, "{volume}");
+        let quarter = revolved_face_solid_body(&file, 39, &t).unwrap();
+        assert_eq!(quarter.topo().len_solids(), 1);
+        let quarter_volume =
+            ocad_topoalgo::solid_volume(&quarter, ocad_topo::SolidId(0), &t).unwrap();
+        assert!(
+            (quarter_volume - expected / 4.0).abs() < 1e-8,
+            "{quarter_volume}"
+        );
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!(
+            (min - Point3::new(-2.0, -2.0, 0.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!((max - Point3::new(2.0, 2.0, 3.0)).norm() < 1e-9, "{max:?}");
     }
 
     #[test]

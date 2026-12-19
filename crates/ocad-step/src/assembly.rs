@@ -584,6 +584,34 @@ impl MappedFile {
                 include(bounds, max + shift);
             }
         }
+        if let Some(record) = self.revolved_face_solids.iter().find(|r| r.id == item) {
+            let mut points = Vec::new();
+            self.collect_face_boundary_points(record.swept_face, &mut points);
+            include_revolved_points(
+                &points,
+                record.axis.origin,
+                record.axis.dir,
+                record.angle_rad,
+                bounds,
+            );
+        }
+        if let Some(record) = self.revolved_area_solids.iter().find(|r| r.id == item) {
+            let mut points = Vec::new();
+            if let Some(profile) = self
+                .curve_bounded_surfaces
+                .iter()
+                .find(|profile| profile.id == record.swept_area)
+            {
+                self.collect_area_boundary_points(profile.id, &mut points);
+            }
+            include_revolved_points(
+                &points,
+                record.axis.origin,
+                record.axis.dir,
+                record.angle_rad,
+                bounds,
+            );
+        }
         if let Some(model) = self.shell_models.iter().find(|m| m.id == item) {
             if !model
                 .boundaries
@@ -1134,6 +1162,58 @@ impl MappedFile {
         }
     }
 
+    fn collect_face_boundary_points(&self, face: u64, points: &mut Vec<Point3<f64>>) {
+        let Some(record) = self.faces.iter().find(|f| f.id == face) else {
+            return;
+        };
+        for bound in &record.bounds {
+            let Some(bound_record) = self.bounds.iter().find(|b| b.id == *bound) else {
+                continue;
+            };
+            let Some(loop_record) = self.loops.iter().find(|l| l.id == bound_record.bound) else {
+                continue;
+            };
+            for edge in &loop_record.edges {
+                let Some(oriented) = self.oriented_edges.iter().find(|o| o.id == *edge) else {
+                    continue;
+                };
+                let Some(edge_record) = self.edge_curves.iter().find(|e| e.id == oriented.element)
+                else {
+                    continue;
+                };
+                for vertex in [edge_record.start, edge_record.end] {
+                    if let Some(vertex_record) = self.vertex_points.iter().find(|v| v.id == vertex)
+                        && let Some(MappedPoint::P3(point)) = self.model.point(vertex_record.point)
+                    {
+                        points.push(*point);
+                    }
+                }
+                if let Some(curve) = self.model.curve(edge_record.curve) {
+                    push_mapped_curve_points(curve, points);
+                }
+            }
+        }
+    }
+
+    fn collect_area_boundary_points(&self, profile_id: u64, points: &mut Vec<Point3<f64>>) {
+        let Some(profile) = self
+            .curve_bounded_surfaces
+            .iter()
+            .find(|profile| profile.id == profile_id)
+        else {
+            return;
+        };
+        for &boundary in &profile.boundaries {
+            let mut segments = Vec::new();
+            crate::brep::collect_loose_boundary_segments(self, boundary, &mut segments);
+            for (parent, _) in segments {
+                if let Some(curve) = self.model.curve(parent) {
+                    push_mapped_curve_points(curve, points);
+                }
+            }
+        }
+    }
+
     fn accumulate_face_bounds(&self, face: u64, bounds: &mut Option<(Point3<f64>, Point3<f64>)>) {
         let Some(record) = self.faces.iter().find(|f| f.id == face) else {
             return;
@@ -1673,6 +1753,96 @@ fn operator_axis(
     match file.model.direction(*id) {
         Some(MappedDirection::D3(d)) => Ok(*d),
         _ => Err("unresolved placement operator axis"),
+    }
+}
+
+fn push_mapped_curve_points(curve: &MappedCurve, points: &mut Vec<Point3<f64>>) {
+    match curve {
+        MappedCurve::Circle(circle) => {
+            for angle in [
+                0.0,
+                std::f64::consts::FRAC_PI_2,
+                std::f64::consts::PI,
+                1.5 * std::f64::consts::PI,
+            ] {
+                points.push(circle.point(angle));
+            }
+        }
+        MappedCurve::Ellipse(ellipse) => {
+            for angle in [
+                0.0,
+                std::f64::consts::FRAC_PI_2,
+                std::f64::consts::PI,
+                1.5 * std::f64::consts::PI,
+            ] {
+                points.push(ellipse.point(angle));
+            }
+        }
+        _ => points.extend(mapped_curve_samples(curve)),
+    }
+}
+
+fn normalized_revolution(axis: Vector3<f64>, angle: f64) -> Option<(Vector3<f64>, f64)> {
+    let norm = axis.norm();
+    if !norm.is_finite() || norm <= 1e-12 || !angle.is_finite() {
+        return None;
+    }
+    let mut axis = axis / norm;
+    let mut angle = angle;
+    if angle < 0.0 {
+        angle = -angle;
+        axis = -axis;
+    }
+    while angle > std::f64::consts::TAU + 1e-9 {
+        angle -= std::f64::consts::TAU;
+    }
+    if angle <= 1e-12 {
+        return None;
+    }
+    if angle >= std::f64::consts::TAU - 1e-9 {
+        angle = std::f64::consts::TAU;
+    }
+    Some((axis, angle))
+}
+
+fn include_revolved_points(
+    points: &[Point3<f64>],
+    origin: Point3<f64>,
+    axis: Vector3<f64>,
+    angle: f64,
+    bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+) {
+    let Some((axis, angle)) = normalized_revolution(axis, angle) else {
+        return;
+    };
+    let evaluate = |point: Point3<f64>, u: f64| -> Point3<f64> {
+        let rel = point - origin;
+        let axial = axis * rel.dot(&axis);
+        let x = rel - axial;
+        let y = axis.cross(&x);
+        let c = ocad_math::deterministic::cos(u);
+        let s = ocad_math::deterministic::sin(u);
+        origin + axial + x * c + y * s
+    };
+    for &point in points {
+        include(bounds, evaluate(point, 0.0));
+        include(bounds, evaluate(point, angle));
+        let rel = point - origin;
+        let axial = axis * rel.dot(&axis);
+        let x = rel - axial;
+        let y = axis.cross(&x);
+        for k in 0..3 {
+            if x[k].hypot(y[k]) <= 1e-15 {
+                continue;
+            }
+            let phi = ocad_math::deterministic::atan2(y[k], x[k]);
+            for m in -2..=3 {
+                let u = phi + m as f64 * std::f64::consts::PI;
+                if u > 0.0 && u < angle {
+                    include(bounds, evaluate(point, u));
+                }
+            }
+        }
     }
 }
 

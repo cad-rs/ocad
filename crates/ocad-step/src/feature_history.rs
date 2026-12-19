@@ -1321,6 +1321,14 @@ fn is_known_item(file: &MappedFile, id: u64) -> bool {
             .extruded_face_solids
             .iter()
             .any(|record| record.id == id)
+        || file
+            .revolved_area_solids
+            .iter()
+            .any(|record| record.id == id)
+        || file
+            .revolved_face_solids
+            .iter()
+            .any(|record| record.id == id)
         || file.edge_curves.iter().any(|record| record.id == id)
         || file.vertex_points.iter().any(|record| record.id == id)
         || file.csg_primitives.iter().any(|record| record.id == id)

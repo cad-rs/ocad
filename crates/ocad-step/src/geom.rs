@@ -622,6 +622,38 @@ pub struct ExtrudedFaceSolidRecord {
     pub depth_mm: f64,
 }
 
+/// Structure record for `REVOLVED_AREA_SOLID`: a planar curve-bounded area
+/// revolved around an axis by an angle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RevolvedAreaSolidRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Solid name.
+    pub name: Option<String>,
+    /// Referenced planar `CURVE_BOUNDED_SURFACE` profile.
+    pub swept_area: u64,
+    /// Rotation axis.
+    pub axis: Axis1Frame,
+    /// Signed rotation angle in radians.
+    pub angle_rad: f64,
+}
+
+/// Structure record for `REVOLVED_FACE_SOLID`: a planar `FACE_SURFACE`
+/// revolved around an axis by an angle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RevolvedFaceSolidRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Solid name.
+    pub name: Option<String>,
+    /// Referenced planar `FACE_SURFACE` profile.
+    pub swept_face: u64,
+    /// Rotation axis.
+    pub axis: Axis1Frame,
+    /// Signed rotation angle in radians.
+    pub angle_rad: f64,
+}
+
 /// Structure record for `GEOMETRIC_SET_REPLICA`: a transformed parent set.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GeometricSetReplicaRecord {
@@ -1254,6 +1286,10 @@ pub struct MappedFile {
     pub extruded_area_solids: Vec<ExtrudedAreaSolidRecord>,
     /// `EXTRUDED_FACE_SOLID` records.
     pub extruded_face_solids: Vec<ExtrudedFaceSolidRecord>,
+    /// `REVOLVED_AREA_SOLID` records.
+    pub revolved_area_solids: Vec<RevolvedAreaSolidRecord>,
+    /// `REVOLVED_FACE_SOLID` records.
+    pub revolved_face_solids: Vec<RevolvedFaceSolidRecord>,
     /// `EDGE_CURVE` records.
     pub edge_curves: Vec<EdgeCurveRecord>,
     /// `ORIENTED_EDGE` records.
@@ -1812,6 +1848,10 @@ impl GeometryMapper {
             self.record_extruded_area_solid(id, &params)
         } else if has("extruded_face_solid") && simple {
             self.record_extruded_face_solid(id, &params)
+        } else if has("revolved_area_solid") && simple {
+            self.record_revolved_area_solid(id, &params)
+        } else if has("revolved_face_solid") && simple {
+            self.record_revolved_face_solid(id, &params)
         } else if has("shell_based_surface_model") && simple {
             self.record_shell_model(id, &params)
         } else if has("connected_face_set") && simple {
@@ -2055,6 +2095,48 @@ impl GeometryMapper {
                 swept_face,
                 direction,
                 depth_mm,
+            });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn revolved_axis_and_angle(&mut self, params: &[Param]) -> Result<(Axis1Frame, f64), Skip> {
+        let axis_id = ref_id(params.get(2))?;
+        let axis = self.axis1_of(axis_id)?;
+        let angle_rad = arg_num(params, 3)? * self.units.angle_to_rad;
+        if !angle_rad.is_finite() || angle_rad.abs() <= 1e-12 {
+            return Err(Skip::Bad("revolution angle is zero"));
+        }
+        Ok((axis, angle_rad))
+    }
+
+    fn record_revolved_area_solid(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let swept_area = ref_id(params.get(1))?;
+        let (axis, angle_rad) = self.revolved_axis_and_angle(params)?;
+        self.file
+            .revolved_area_solids
+            .push(RevolvedAreaSolidRecord {
+                id,
+                name: text_at(params, 0),
+                swept_area,
+                axis,
+                angle_rad,
+            });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_revolved_face_solid(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let swept_face = ref_id(params.get(1))?;
+        let (axis, angle_rad) = self.revolved_axis_and_angle(params)?;
+        self.file
+            .revolved_face_solids
+            .push(RevolvedFaceSolidRecord {
+                id,
+                name: text_at(params, 0),
+                swept_face,
+                axis,
+                angle_rad,
             });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -7700,6 +7782,50 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 swept_face: 6,
                 direction: Vector3::new(0.0, 0.0, 1.0),
                 depth_mm: 2.5,
+            }]
+        );
+    }
+
+    #[test]
+    fn revolved_solid_records_extract() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#5=CURVE_BOUNDED_SURFACE('',#20,(#30),.F.);\n\
+#6=FACE_SURFACE('',(),#20,.T.);\n\
+#9=CARTESIAN_POINT('',(1.,2.,3.));\n\
+#10=DIRECTION('',(0.,0.,1.));\n\
+#11=AXIS1_PLACEMENT('',#9,#10);\n\
+#12=REVOLVED_AREA_SOLID('rarea',#5,#11,1.5);\n\
+#13=REVOLVED_FACE_SOLID('rface',#6,#11,6.283185307179586);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(
+            file.revolved_area_solids,
+            vec![RevolvedAreaSolidRecord {
+                id: 12,
+                name: Some("rarea".into()),
+                swept_area: 5,
+                axis: Axis1Frame {
+                    origin: Point3::new(1.0, 2.0, 3.0),
+                    dir: Vector3::new(0.0, 0.0, 1.0),
+                },
+                angle_rad: 1.5,
+            }]
+        );
+        assert_eq!(
+            file.revolved_face_solids,
+            vec![RevolvedFaceSolidRecord {
+                id: 13,
+                name: Some("rface".into()),
+                swept_face: 6,
+                axis: Axis1Frame {
+                    origin: Point3::new(1.0, 2.0, 3.0),
+                    dir: Vector3::new(0.0, 0.0, 1.0),
+                },
+                angle_rad: std::f64::consts::TAU,
             }]
         );
     }
