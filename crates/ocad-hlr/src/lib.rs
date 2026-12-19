@@ -13,9 +13,11 @@
 
 mod body;
 pub mod hidden;
+mod mesh;
 
 pub use body::{HlrLinesError, hlr_lines};
 pub use hidden::{
     HlrCurve, HlrError, HlrLineKind, HlrParams, HlrSource, HlrStroke, HlrView, HlrVisibility,
     hidden_lines,
 };
+pub use mesh::hlr_mesh_lines;

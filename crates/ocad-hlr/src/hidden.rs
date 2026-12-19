@@ -294,15 +294,86 @@ pub fn hidden_lines(
     strokes: &[HlrStroke],
     params: &HlrParams,
 ) -> Result<Vec<HlrCurve>, HlrError> {
-    if !params.tolerance.is_finite() || params.tolerance <= 0.0 {
-        return Err(HlrError::InvalidParameter("hidden-line tolerance"));
+    let oracle = ExactOracle { bodies };
+    hidden_lines_with_oracle(bodies, &oracle, view, strokes, params)
+}
+
+/// The visibility source behind [`hidden_lines`]: exact rays against the
+/// scene's trimmed B-rep faces.
+struct ExactOracle<'a> {
+    bodies: &'a [&'a Body],
+}
+
+impl VisibilityOracle for ExactOracle<'_> {
+    fn visibility(
+        &self,
+        body: usize,
+        own_faces: &[FaceId],
+        p: Point3<f64>,
+        view: &HlrView,
+        params: &HlrParams,
+    ) -> Result<HlrVisibility, HlrError> {
+        let Some(direction) = view.toward_eye(p) else {
+            return Ok(HlrVisibility::Uncertain);
+        };
+        let skin = params.tolerance.max(params.tolerances.linear);
+        let origin = p + direction * skin;
+        let mut uncertain = false;
+        for (bi, source) in self.bodies.iter().enumerate() {
+            for fi in 0..source.topo().len_faces() {
+                let face = FaceId(fi as u32);
+                let hits = match ray_face_hits(source, face, origin, direction, &params.tolerances)
+                {
+                    Ok(hits) => hits,
+                    Err(ClassifyError::Unsupported | ClassifyError::Undecidable) => {
+                        uncertain = true;
+                        continue;
+                    }
+                    Err(ClassifyError::Missing) => return Err(HlrError::Missing),
+                };
+                let own = bi == body && own_faces.contains(&face);
+                for hit in &hits.hits {
+                    if hit.side != DomainSide::Inside || hit.distance <= 0.0 {
+                        continue;
+                    }
+                    if own && hit.distance <= skin {
+                        continue;
+                    }
+                    return Ok(HlrVisibility::Hidden);
+                }
+                if hits.grazing && !(own && hits.hits.iter().all(|h| h.distance <= skin)) {
+                    uncertain = true;
+                }
+            }
+        }
+        Ok(if uncertain {
+            HlrVisibility::Uncertain
+        } else {
+            HlrVisibility::Visible
+        })
     }
-    if !params.tolerances.linear.is_finite() || params.tolerances.linear < 0.0 {
-        return Err(HlrError::InvalidParameter("hidden-line linear tolerance"));
-    }
-    if !params.tolerances.angular.is_finite() || params.tolerances.angular < 0.0 {
-        return Err(HlrError::InvalidParameter("hidden-line angular tolerance"));
-    }
+}
+
+/// A visibility source shared by the exact and tessellation-based paths.
+pub(crate) trait VisibilityOracle {
+    fn visibility(
+        &self,
+        body: usize,
+        own_faces: &[FaceId],
+        p: Point3<f64>,
+        view: &HlrView,
+        params: &HlrParams,
+    ) -> Result<HlrVisibility, HlrError>;
+}
+
+pub(crate) fn hidden_lines_with_oracle(
+    bodies: &[&Body],
+    oracle: &dyn VisibilityOracle,
+    view: &HlrView,
+    strokes: &[HlrStroke],
+    params: &HlrParams,
+) -> Result<Vec<HlrCurve>, HlrError> {
+    validate_params(params)?;
     let edge_faces = bodies
         .iter()
         .map(|body| body_edge_faces(body))
@@ -333,7 +404,7 @@ pub fn hidden_lines(
             if b - a <= cut_epsilon(stroke, params) {
                 continue;
             }
-            refine_visibility(stroke, a, b, 0, bodies, view, params, &mut pieces)?;
+            refine_visibility(stroke, a, b, 0, oracle, view, params, &mut pieces)?;
         }
         let mut runs: Vec<(f64, f64, HlrVisibility)> = Vec::new();
         for (a, b, visibility) in pieces {
@@ -355,6 +426,19 @@ pub fn hidden_lines(
         }
     }
     Ok(out)
+}
+
+pub(crate) fn validate_params(params: &HlrParams) -> Result<(), HlrError> {
+    if !params.tolerance.is_finite() || params.tolerance <= 0.0 {
+        return Err(HlrError::InvalidParameter("hidden-line tolerance"));
+    }
+    if !params.tolerances.linear.is_finite() || params.tolerances.linear < 0.0 {
+        return Err(HlrError::InvalidParameter("hidden-line linear tolerance"));
+    }
+    if !params.tolerances.angular.is_finite() || params.tolerances.angular < 0.0 {
+        return Err(HlrError::InvalidParameter("hidden-line angular tolerance"));
+    }
+    Ok(())
 }
 
 /// The faces incident to each edge of `body`, in topology face order.
@@ -630,48 +714,12 @@ fn cross2(a: [f64; 2], b: [f64; 2]) -> f64 {
 fn visibility_at(
     stroke: &PreparedStroke,
     s: f64,
-    bodies: &[&Body],
+    oracle: &dyn VisibilityOracle,
     view: &HlrView,
     params: &HlrParams,
 ) -> Result<HlrVisibility, HlrError> {
     let (p, _) = stroke.at(s);
-    let Some(direction) = view.toward_eye(p) else {
-        return Ok(HlrVisibility::Uncertain);
-    };
-    let skin = params.tolerance.max(params.tolerances.linear);
-    let origin = p + direction * skin;
-    let mut uncertain = false;
-    for (bi, body) in bodies.iter().enumerate() {
-        for fi in 0..body.topo().len_faces() {
-            let face = FaceId(fi as u32);
-            let hits = match ray_face_hits(body, face, origin, direction, &params.tolerances) {
-                Ok(hits) => hits,
-                Err(ClassifyError::Unsupported | ClassifyError::Undecidable) => {
-                    uncertain = true;
-                    continue;
-                }
-                Err(ClassifyError::Missing) => return Err(HlrError::Missing),
-            };
-            let own = bi == stroke.body && stroke.own_faces.contains(&face);
-            for hit in &hits.hits {
-                if hit.side != DomainSide::Inside || hit.distance <= 0.0 {
-                    continue;
-                }
-                if own && hit.distance <= skin {
-                    continue;
-                }
-                return Ok(HlrVisibility::Hidden);
-            }
-            if hits.grazing && !(own && hits.hits.iter().all(|h| h.distance <= skin)) {
-                uncertain = true;
-            }
-        }
-    }
-    Ok(if uncertain {
-        HlrVisibility::Uncertain
-    } else {
-        HlrVisibility::Visible
-    })
+    oracle.visibility(stroke.body, &stroke.own_faces, p, view, params)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -680,7 +728,7 @@ fn refine_visibility(
     a: f64,
     b: f64,
     depth: usize,
-    bodies: &[&Body],
+    oracle: &dyn VisibilityOracle,
     view: &HlrView,
     params: &HlrParams,
     out: &mut Vec<(f64, f64, HlrVisibility)>,
@@ -694,7 +742,7 @@ fn refine_visibility(
     let mut first = None;
     let mut uniform = true;
     for f in samples {
-        let visibility = visibility_at(stroke, a + span * f, bodies, view, params)?;
+        let visibility = visibility_at(stroke, a + span * f, oracle, view, params)?;
         match first {
             Some(v) if v != visibility => uniform = false,
             None => first = Some(visibility),
@@ -706,8 +754,8 @@ fn refine_visibility(
         return Ok(());
     }
     let mid = 0.5 * (a + b);
-    refine_visibility(stroke, a, mid, depth + 1, bodies, view, params, out)?;
-    refine_visibility(stroke, mid, b, depth + 1, bodies, view, params, out)
+    refine_visibility(stroke, a, mid, depth + 1, oracle, view, params, out)?;
+    refine_visibility(stroke, mid, b, depth + 1, oracle, view, params, out)
 }
 
 fn stroke_points(stroke: &PreparedStroke, a: f64, b: f64) -> (Vec<[f64; 3]>, Vec<[f64; 2]>) {
