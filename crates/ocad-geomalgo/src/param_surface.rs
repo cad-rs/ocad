@@ -32,6 +32,9 @@ use crate::surface_surface::{SectionCurve, SurfacePairResult, polyline_to_spline
 /// their intersection is a tangent contact rather than a crossing.
 const TANGENT_SIN: f64 = 1.0e-7;
 
+/// Position and the two first partials at one parameter pair.
+pub type ParamPointAndDerivatives = (Point3<f64>, Vector3<f64>, Vector3<f64>);
+
 /// The parametric-surface port: what an intersection site may ask of a
 /// swept carrier regardless of where it came from (the curve-port twin of
 /// [`ocad_geom::ParamCurve3`], docs/tech-selection.md §26 shape).
@@ -43,6 +46,13 @@ pub trait ParamSurface {
     fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, GeomError>;
     /// The partial derivatives `(dS/du, dS/dv)` at `(u, v)`.
     fn derivatives(&self, u: f64, v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError>;
+    /// Position and the two first partials in one evaluation; carriers
+    /// with a shared basis pass override this to avoid evaluating twice.
+    fn point_and_derivatives(&self, u: f64, v: f64) -> Result<ParamPointAndDerivatives, GeomError> {
+        let p = self.point(u, v)?;
+        let (du, dv) = self.derivatives(u, v)?;
+        Ok((p, du, dv))
+    }
     /// The carrier's natural window; infinite bounds on ruled axes are
     /// allowed (the engines refine through [`ParamSurface::window_near`]).
     fn window(&self) -> ((f64, f64), (f64, f64));
@@ -219,10 +229,9 @@ type LevelSample = (
 );
 
 fn level(view: &ImplicitView<'_>, ps: &dyn ParamSurface, u: f64, v: f64) -> Option<LevelSample> {
-    let p = ps.point(u, v).ok()?;
+    let (p, du, dv) = ps.point_and_derivatives(u, v).ok()?;
     let f = view.value(p);
     let grad = view.gradient(p);
-    let (du, dv) = ps.derivatives(u, v).ok()?;
     Some((f, grad.dot(&du), grad.dot(&dv), du, dv, grad))
 }
 
@@ -1205,11 +1214,14 @@ pub fn march_imp_param_in(
             o >= b.range.0 - tol_other && o <= b.range.1 + tol_other
         })
     };
-    let mut scan = |p0: [f64; 2], p1: [f64; 2]| {
-        let (Some((f0, ..)), Some((f1, ..))) = (
-            level(&view, ps, p0[0], p0[1]),
-            level(&view, ps, p1[0], p1[1]),
-        ) else {
+    let mut grid_f: Vec<Option<f64>> = vec![None; nu * nv];
+    for (iu, &u) in us.iter().enumerate() {
+        for (iv, &v) in vs.iter().enumerate() {
+            grid_f[iu * nv + iv] = level(&view, ps, u, v).map(|(f, ..)| f);
+        }
+    }
+    let mut scan_cached = |p0: [f64; 2], p1: [f64; 2], f0: Option<f64>, f1: Option<f64>| {
+        let (Some(f0), Some(f1)) = (f0, f1) else {
             return;
         };
         if (f0 > 0.0) != (f1 > 0.0) {
@@ -1220,11 +1232,15 @@ pub fn march_imp_param_in(
             }
         }
     };
-    for &u in &us {
-        scan([u, win.1.0], [u, win.1.1]);
+    for (iu, &u) in us.iter().enumerate() {
+        let f0 = grid_f[iu * nv];
+        let f1 = grid_f[iu * nv + nv - 1];
+        scan_cached([u, win.1.0], [u, win.1.1], f0, f1);
     }
-    for &v in &vs {
-        scan([win.0.0, v], [win.0.1, v]);
+    for (iv, &v) in vs.iter().enumerate() {
+        let f0 = grid_f[iv];
+        let f1 = grid_f[(nu - 1) * nv + iv];
+        scan_cached([win.0.0, v], [win.0.1, v], f0, f1);
     }
     // Interior: crossings between adjacent grid samples only — the
     // reference's interior search is gated on the sampled grid showing a
@@ -1232,11 +1248,14 @@ pub fn march_imp_param_in(
     // stays small without crossing yields no seeds at all.
     for (iu, &u) in us.iter().enumerate() {
         for (iv, &v) in vs.iter().enumerate() {
+            let f = grid_f[iu * nv + iv];
             if iu + 1 < us.len() {
-                scan([u, v], [us[iu + 1], v]);
+                let next = grid_f[(iu + 1) * nv + iv];
+                scan_cached([u, v], [us[iu + 1], v], f, next);
             }
             if iv + 1 < vs.len() {
-                scan([u, v], [u, vs[iv + 1]]);
+                let next = grid_f[iu * nv + iv + 1];
+                scan_cached([u, v], [u, vs[iv + 1]], f, next);
             }
         }
     }
@@ -1267,12 +1286,6 @@ pub fn march_imp_param_in(
     // neighbours marks an extremum of the restricted level touching zero
     // (a tangency point); the sign-change scan above gives it no seed.
     let mut touch_seeds: Vec<[f64; 2]> = Vec::new();
-    let mut grid_f: Vec<Option<f64>> = vec![None; nu * nv];
-    for (iu, &u) in us.iter().enumerate() {
-        for (iv, &v) in vs.iter().enumerate() {
-            grid_f[iu * nv + iv] = level(&view, ps, u, v).map(|(f, ..)| f);
-        }
-    }
     for iu in 0..nu {
         for iv in 0..nv {
             let Some(f) = grid_f[iu * nv + iv] else {

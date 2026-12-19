@@ -2149,6 +2149,9 @@ fn phase_ef(engine: &mut crate::engine::SplitEngine) {
     {
         let table = &engine.table;
         let bodies = &engine.bodies;
+        let spike = ocad_math::Tolerances::spike();
+        let mut swept_cache: BTreeMap<RowId, Option<crate::domain::SweptFaceDomain>> =
+            BTreeMap::new();
         for (a, b) in pairs {
             let (e, f) = if table.row(a).kind == RowKind::Edge {
                 (a, b)
@@ -2171,11 +2174,20 @@ fn phase_ef(engine: &mut crate::engine::SplitEngine) {
             let Some(surface) = surface else { continue };
             let face_id = ocad_topo::FaceId(table.row(f).source);
             let body = &bodies[table.row(f).operand as usize];
-            let domain = move |u: f64, v: f64| {
-                matches!(
-                    crate::domain::point_in_domain(body, face_id, u, v, &ocad_math::Tolerances::spike()),
+            let swept = swept_cache
+                .entry(f)
+                .or_insert_with(|| crate::domain::SweptFaceDomain::new(body, face_id).ok());
+            let swept_ref = swept.as_ref();
+            let uv_window = swept_ref.map(|d| d.parameter_bounds());
+            let domain = |u: f64, v: f64| match swept_ref {
+                Some(d) => matches!(
+                    d.classify(u, v, &spike),
                     Ok(side) if side != crate::domain::DomainSide::Outside
-                )
+                ),
+                None => matches!(
+                    crate::domain::point_in_domain(body, face_id, u, v, &spike),
+                    Ok(side) if side != crate::domain::DomainSide::Outside
+                ),
             };
             for &sid in table.segments_of(e) {
                 let rep = table.real_segment(sid);
@@ -2195,8 +2207,14 @@ fn phase_ef(engine: &mut crate::engine::SplitEngine) {
                 };
                 let line_plane = matches!(curve, Curve3::Line(_))
                     && matches!(surface, ocad_brep::Surface::Plane(_));
-                let parts =
-                    crate::ef::edge_face_parts(&curve, win.range, tol_e + tol_f, &surface, &domain);
+                let parts = crate::ef::edge_face_parts_in(
+                    &curve,
+                    win.range,
+                    tol_e + tol_f,
+                    &surface,
+                    uv_window,
+                    &domain,
+                );
                 if parts.is_empty() {
                     continue;
                 }
@@ -2851,6 +2869,21 @@ fn phase_force_ef(engine: &mut crate::engine::SplitEngine) {
             }
         }
     }
+    let swept_by_face: BTreeMap<RowId, Option<crate::domain::SweptFaceDomain>> = {
+        let mut map: BTreeMap<RowId, Option<crate::domain::SweptFaceDomain>> = BTreeMap::new();
+        for cand in &cands {
+            if map.contains_key(&cand.face) {
+                continue;
+            }
+            let row = engine.table.row(cand.face);
+            let swept = engine.bodies.get(row.operand as usize).and_then(|body| {
+                crate::domain::SweptFaceDomain::new(body, ocad_topo::FaceId(row.source)).ok()
+            });
+            map.insert(cand.face, swept);
+        }
+        map
+    };
+    let spike = ocad_math::Tolerances::spike();
     for cand in cands {
         let Some(surface) = engine.face_surface(cand.face) else {
             continue;
@@ -2866,20 +2899,29 @@ fn phase_force_ef(engine: &mut crate::engine::SplitEngine) {
             continue;
         };
         let face_id = ocad_topo::FaceId(row.source);
+        let swept = swept_by_face
+            .get(&cand.face)
+            .and_then(|entry| entry.as_ref());
+        let uv_window = swept.map(|d| d.parameter_bounds());
         let parts = {
-            let domain = |u: f64, v: f64| {
-                matches!(
-                    crate::domain::point_in_domain(
-                        body,
-                        face_id,
-                        u,
-                        v,
-                        &ocad_math::Tolerances::spike()
-                    ),
+            let domain = |u: f64, v: f64| match swept {
+                Some(d) => matches!(
+                    d.classify(u, v, &spike),
                     Ok(side) if side != crate::domain::DomainSide::Outside
-                )
+                ),
+                None => matches!(
+                    crate::domain::point_in_domain(body, face_id, u, v, &spike),
+                    Ok(side) if side != crate::domain::DomainSide::Outside
+                ),
             };
-            crate::ef::edge_face_parts(&curve, range, tol_e + tol_f + cand.fuzzy, &surface, &domain)
+            crate::ef::edge_face_parts_in(
+                &curve,
+                range,
+                tol_e + tol_f + cand.fuzzy,
+                &surface,
+                uv_window,
+                &domain,
+            )
         };
         if parts.len() != 1 {
             continue;

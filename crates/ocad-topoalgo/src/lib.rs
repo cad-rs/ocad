@@ -20,15 +20,15 @@ mod process_de;
 pub mod projection;
 pub mod shrink;
 
-pub use classify::{
-    ClassifyError, PointClass, RayFaceHit, RayFaceHits, SplineRayGrid, classify_point,
-    ray_face_hits, ray_face_hits_prepared,
+pub use crate::domain::{
+    DomainError, DomainSide, FaceDomainCache, SweptFaceDomain, angle_in_range, count_ray_crossing,
+    edge_uv_distance, orient_face_loops, planar_arc_twice_area, point_in_domain,
+    surface_param_spans, surface_to_uv, surface_to_uv_seeded, swept_loop_density_integral,
+    swept_ray_carrier_hits, swept_surface_distance, uv_to_surface_point,
 };
-pub use domain::{
-    DomainError, DomainSide, SweptFaceDomain, angle_in_range, count_ray_crossing, edge_uv_distance,
-    orient_face_loops, planar_arc_twice_area, point_in_domain, surface_param_spans, surface_to_uv,
-    swept_loop_density_integral, swept_ray_carrier_hits, swept_surface_distance,
-    uv_to_surface_point,
+pub use classify::{
+    ClassifyCache, ClassifyError, PointClass, RayFaceHit, RayFaceHits, SplineRayGrid,
+    classify_point, classify_point_cached, ray_face_hits, ray_face_hits_prepared,
 };
 pub use engine::{
     Phase, PhaseSummary, RunReport, SplitEngine, SummaryCounts, SummaryEdge, SummaryFace,

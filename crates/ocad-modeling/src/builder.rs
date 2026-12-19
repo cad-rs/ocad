@@ -15,7 +15,8 @@ use ocad_build::BodyBuilder;
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId};
 use ocad_topoalgo::{
-    PointClass, SplitEngine, SplitTolerance, classify_point, point_in_domain, surface_to_uv,
+    ClassifyCache, PointClass, SplitEngine, SplitTolerance, classify_point_cached, point_in_domain,
+    surface_to_uv,
 };
 
 use crate::boolean::{BoolError, BoolOp, Side, all_regions, split_table_to_split};
@@ -1207,6 +1208,8 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         in_other: bool,
     }
     let face_geometry = builder.peek().clone();
+    let mut geometry_cache = ClassifyCache::new();
+    let mut own_caches = [ClassifyCache::new(), ClassifyCache::new()];
     let section_edges: BTreeSet<EdgeId> = edge_defs
         .iter()
         .filter(|(_, def)| def.section)
@@ -1247,7 +1250,13 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
         }
         // Internal faces: images of the other operand inside this solid.
         for img in mapped.iter().filter(|img| img.side == other_side) {
-            let cls = classify_point(own_body, SolidId(0), img.sample, t);
+            let cls = classify_point_cached(
+                own_body,
+                SolidId(0),
+                img.sample,
+                t,
+                &mut own_caches[side as usize],
+            );
             if cls == Ok(PointClass::Inside) {
                 push_occurrence((img.face, false), &mut occurrences);
                 push_occurrence((img.face, true), &mut occurrences);
@@ -1268,7 +1277,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
             &section_edges,
             Some(&occurrence_sides),
         );
-        let point_in_faces = |faces: &[(FaceId, bool)], p: Point3<f64>| -> bool {
+        let mut point_in_faces = |faces: &[(FaceId, bool)], p: Point3<f64>| -> bool {
             let mut tmp = face_geometry.clone();
             let uses: Vec<FaceUse> = faces
                 .iter()
@@ -1282,7 +1291,7 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 return false;
             }
             matches!(
-                classify_point(&tmp, SolidId(0), p, t),
+                classify_point_cached(&tmp, SolidId(0), p, t, &mut geometry_cache),
                 Ok(PointClass::Inside)
             )
         };
@@ -1365,7 +1374,13 @@ fn build_general_fuse(engine: &SplitEngine, t: &Tolerances) -> Result<FuseBuild,
                 for _ in 0..24 {
                     let p_in = sample - step * normal;
                     if point_in_faces(&shell, p_in) {
-                        match classify_point(other_body, SolidId(0), p_in, t) {
+                        match classify_point_cached(
+                            other_body,
+                            SolidId(0),
+                            p_in,
+                            t,
+                            &mut own_caches[other_side as usize],
+                        ) {
                             Ok(PointClass::Inside) => {
                                 in_other = true;
                                 break;

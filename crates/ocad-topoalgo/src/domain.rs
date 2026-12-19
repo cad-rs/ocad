@@ -13,6 +13,8 @@
 //! of the query point to any edge image is answered as
 //! [`DomainSide::OnBoundary`] before parity is consulted.
 
+use std::collections::BTreeMap;
+
 use nalgebra::{Point3, Vector3};
 use ocad_brep::{Body, Curve3, Surface};
 use ocad_geom::{Line3, Plane};
@@ -199,6 +201,18 @@ pub(crate) fn canonical_curve(curve: &Curve3) -> Option<Curve3> {
 
 /// Maps a world point to face (u, v) parameters for the supported surfaces.
 pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), DomainError> {
+    surface_to_uv_seeded(surface, p, None)
+}
+
+/// [`surface_to_uv`] with an optional previous parameter as the starting
+/// guess for the carried surfaces' local inversion; the guess is accepted
+/// only when the projected point lands on the carrier, otherwise the
+/// global scan still runs.
+pub fn surface_to_uv_seeded(
+    surface: &Surface,
+    p: Point3<f64>,
+    seed: Option<(f64, f64)>,
+) -> Result<(f64, f64), DomainError> {
     match surface {
         Surface::Plane(s) => {
             let d = p - s.origin();
@@ -279,6 +293,70 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
             if !(lo.is_finite() && hi.is_finite() && hi > lo) {
                 return Err(DomainError::Unsupported);
             }
+            let refine = |mut u: f64| -> Result<(f64, bool), DomainError> {
+                let mut converged = false;
+                for _ in 0..24 {
+                    let (b, d, a) = match &s.basis {
+                        Curve3::Spline(c) => {
+                            c.point_derivatives(u).map_err(|_| DomainError::Missing)?
+                        }
+                        basis => (
+                            basis.point(u).map_err(|_| DomainError::Missing)?,
+                            basis.derivative(u).map_err(|_| DomainError::Missing)?,
+                            basis
+                                .second_derivative(u)
+                                .map_err(|_| DomainError::Missing)?,
+                        ),
+                    };
+                    let r = perp(p - b);
+                    let t = perp(d);
+                    let acc = perp(a);
+                    let f = r.norm_squared();
+                    let fp = -2.0 * r.dot(&t);
+                    let fpp = 2.0 * (t.norm_squared() - r.dot(&acc));
+                    if fpp <= 1.0e-28 {
+                        break;
+                    }
+                    let step = fp / fpp;
+                    if step.abs() <= 1.0e-14 * (1.0 + u.abs()) {
+                        u = (u - step).clamp(lo, hi);
+                        converged = true;
+                        break;
+                    }
+                    let mut alpha = 1.0;
+                    let mut accepted = false;
+                    for _ in 0..8 {
+                        let cand = (u - alpha * step).clamp(lo, hi);
+                        if residual(cand)? <= f {
+                            let delta = (cand - u).abs();
+                            u = cand;
+                            accepted = true;
+                            if delta <= 1.0e-14 * (1.0 + u.abs()) {
+                                converged = true;
+                            }
+                            break;
+                        }
+                        alpha *= 0.5;
+                    }
+                    if !accepted {
+                        break;
+                    }
+                    if converged {
+                        break;
+                    }
+                }
+                Ok((u, converged))
+            };
+            if let Some((su, _)) = seed {
+                let su = su.clamp(lo, hi);
+                let (u, converged) = refine(su)?;
+                let fp = residual(u)?;
+                let gate = 1.0e-10 * (1.0 + p.coords.norm());
+                if converged && fp <= gate * gate {
+                    let b = s.basis.point(u).map_err(|_| DomainError::Missing)?;
+                    return Ok((u, (p - b).dot(&s.dir)));
+                }
+            }
             const SCAN: usize = 32;
             let mut best_u = lo;
             let mut best_f = f64::INFINITY;
@@ -290,52 +368,7 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
                     best_u = u;
                 }
             }
-            let mut u = best_u;
-            let mut converged = false;
-            for _ in 0..24 {
-                let b = s.basis.point(u).map_err(|_| DomainError::Missing)?;
-                let d = s.basis.derivative(u).map_err(|_| DomainError::Missing)?;
-                let a = s
-                    .basis
-                    .second_derivative(u)
-                    .map_err(|_| DomainError::Missing)?;
-                let r = perp(p - b);
-                let t = perp(d);
-                let acc = perp(a);
-                let f = r.norm_squared();
-                let fp = -2.0 * r.dot(&t);
-                let fpp = 2.0 * (t.norm_squared() - r.dot(&acc));
-                if fpp <= 1.0e-28 {
-                    break;
-                }
-                let step = fp / fpp;
-                if step.abs() <= 1.0e-14 * (1.0 + u.abs()) {
-                    u = (u - step).clamp(lo, hi);
-                    converged = true;
-                    break;
-                }
-                let mut alpha = 1.0;
-                let mut accepted = false;
-                for _ in 0..8 {
-                    let cand = (u - alpha * step).clamp(lo, hi);
-                    if residual(cand)? <= f {
-                        let delta = (cand - u).abs();
-                        u = cand;
-                        accepted = true;
-                        if delta <= 1.0e-14 * (1.0 + u.abs()) {
-                            converged = true;
-                        }
-                        break;
-                    }
-                    alpha *= 0.5;
-                }
-                if !accepted {
-                    break;
-                }
-                if converged {
-                    break;
-                }
-            }
+            let (mut u, converged) = refine(best_u)?;
             if !converged {
                 u = minimize_in_domain(&(lo, hi), &residual)?;
             }
@@ -345,7 +378,7 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
         }
         Surface::Offset(_) => {
             let canonical = canonical_offset(surface).ok_or(DomainError::Unsupported)?;
-            surface_to_uv(&canonical, p)
+            surface_to_uv_seeded(&canonical, p, seed)
         }
         Surface::Revolution(s) => {
             // The meridian foot: the basis point carrying the point's
@@ -428,6 +461,41 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
             {
                 return Err(DomainError::Unsupported);
             }
+            let refine = |mut u: f64, mut v: f64| -> (f64, f64, f64) {
+                for _ in 0..32 {
+                    let Ok((q, du, dv)) = s.point_and_derivatives(u, v) else {
+                        break;
+                    };
+                    let r = p - q;
+                    if r.norm() <= 1.0e-12 * (1.0 + p.coords.norm()) {
+                        break;
+                    }
+                    let g00 = du.dot(&du);
+                    let g01 = du.dot(&dv);
+                    let g11 = dv.dot(&dv);
+                    let rhs0 = du.dot(&r);
+                    let rhs1 = dv.dot(&r);
+                    let det = g00 * g11 - g01 * g01;
+                    if det.abs() <= 1.0e-30 {
+                        break;
+                    }
+                    let step_u = (g11 * rhs0 - g01 * rhs1) / det;
+                    let step_v = (g00 * rhs1 - g01 * rhs0) / det;
+                    u = (u + step_u).clamp(u0, u1);
+                    v = (v + step_v).clamp(v0, v1);
+                    if step_u.abs() + step_v.abs() <= 1.0e-14 {
+                        break;
+                    }
+                }
+                let dist = s.point(u, v).map_or(f64::INFINITY, |q| (p - q).norm());
+                (u, v, dist)
+            };
+            if let Some((su, sv)) = seed {
+                let (u, v, dist) = refine(su.clamp(u0, u1), sv.clamp(v0, v1));
+                if dist <= 1.0e-10 * (1.0 + p.coords.norm()) {
+                    return Ok((u, v));
+                }
+            }
             let grid = 8usize;
             let mut best = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
             let mut best_dist = f64::INFINITY;
@@ -448,36 +516,7 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
             if !best_dist.is_finite() {
                 return Err(DomainError::Unsupported);
             }
-            let mut u = best.0;
-            let mut v = best.1;
-            for _ in 0..32 {
-                let Ok(q) = s.point(u, v) else {
-                    break;
-                };
-                let r = p - q;
-                if r.norm() <= 1.0e-12 * (1.0 + p.coords.norm()) {
-                    break;
-                }
-                let (Ok(du), Ok(dv)) = (s.u_derivative(u, v), s.v_derivative(u, v)) else {
-                    break;
-                };
-                let g00 = du.dot(&du);
-                let g01 = du.dot(&dv);
-                let g11 = dv.dot(&dv);
-                let rhs0 = du.dot(&r);
-                let rhs1 = dv.dot(&r);
-                let det = g00 * g11 - g01 * g01;
-                if det.abs() <= 1.0e-30 {
-                    break;
-                }
-                let step_u = (g11 * rhs0 - g01 * rhs1) / det;
-                let step_v = (g00 * rhs1 - g01 * rhs0) / det;
-                u = (u + step_u).clamp(u0, u1);
-                v = (v + step_v).clamp(v0, v1);
-                if step_u.abs() + step_v.abs() <= 1.0e-14 {
-                    break;
-                }
-            }
+            let (u, v, _) = refine(best.0, best.1);
             Ok((u, v))
         }
     }
@@ -1441,12 +1480,48 @@ fn full_torus_wire(body: &Body, face: FaceId) -> bool {
     counts.len() == 2 && counts.values().all(|&c| c == 2)
 }
 
+/// Per-body cache of the swept faces' query-independent domain tables.
+#[derive(Default)]
+pub struct FaceDomainCache {
+    faces: BTreeMap<FaceId, Result<SweptFaceDomain, DomainError>>,
+}
+
+impl FaceDomainCache {
+    /// Empty cache for one body's faces.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// [`point_in_domain`] backed by this cache's face tables.
+    pub fn point_in_domain(
+        &mut self,
+        body: &Body,
+        face: FaceId,
+        u: f64,
+        v: f64,
+        t: &Tolerances,
+    ) -> Result<DomainSide, DomainError> {
+        point_in_domain_impl(body, face, u, v, t, Some(self))
+    }
+}
+
 pub fn point_in_domain(
     body: &Body,
     face: FaceId,
     u: f64,
     v: f64,
     t: &Tolerances,
+) -> Result<DomainSide, DomainError> {
+    point_in_domain_impl(body, face, u, v, t, None)
+}
+
+fn point_in_domain_impl(
+    body: &Body,
+    face: FaceId,
+    u: f64,
+    v: f64,
+    t: &Tolerances,
+    cache: Option<&mut FaceDomainCache>,
 ) -> Result<DomainSide, DomainError> {
     let geometry = body.face(face).map_err(|_| DomainError::Missing)?;
     // A full torus face has no trimmed boundary (its seam loop retraces);
@@ -1499,6 +1574,17 @@ pub fn point_in_domain(
     // query-independent: built here once for one-off callers, cached by
     // hot callers through [`SweptFaceDomain`].
     if SweptFaceDomain::carries(&geometry.surface, body, face) {
+        if let Some(cache) = cache {
+            cache
+                .faces
+                .entry(face)
+                .or_insert_with(|| SweptFaceDomain::new(body, face));
+            return match cache.faces.get(&face) {
+                Some(Ok(domain)) => domain.classify(u, v, t),
+                Some(Err(e)) => Err(e.clone()),
+                None => Err(DomainError::Missing),
+            };
+        }
         let domain = SweptFaceDomain::new(body, face)?;
         return domain.classify(u, v, t);
     }
@@ -1658,6 +1744,7 @@ impl SweptFaceDomain {
                 } else {
                     32usize
                 };
+                let mut seed_uv: Option<(f64, f64)> = None;
                 for k in 0..=samples {
                     let step = k as f64 / samples as f64;
                     let step = if forward { step } else { 1.0 - step };
@@ -1669,7 +1756,8 @@ impl SweptFaceDomain {
                     if !is_seam_cut {
                         polyline.push(sp);
                     }
-                    let (pu, pv) = surface_to_uv(&surface, sp)?;
+                    let (pu, pv) = surface_to_uv_seeded(&surface, sp, seed_uv)?;
+                    seed_uv = Some((pu, pv));
                     let pole = match &surface {
                         Surface::Revolution(s) => {
                             let d = sp - s.origin;

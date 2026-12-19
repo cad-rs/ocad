@@ -40,6 +40,9 @@ pub enum EfPart {
 /// tolerance policy).
 pub type Domain<'a> = dyn Fn(f64, f64) -> bool + 'a;
 
+/// A face's finite `(u, v)` parameter window, `((u_min, u_max), (v_min, v_max))`.
+pub type UvWindow = ((f64, f64), (f64, f64));
+
 /// The common parts of an edge window and a face. `tol` is the summed
 /// edge+face tolerance band (the reference's criteria).
 pub fn edge_face_parts(
@@ -47,6 +50,20 @@ pub fn edge_face_parts(
     range: (f64, f64),
     tol: f64,
     surface: &Surface,
+    domain: &Domain<'_>,
+) -> Vec<EfPart> {
+    edge_face_parts_in(curve, range, tol, surface, None, domain)
+}
+
+/// The common parts over a face's finite carrier parameter window: the
+/// window sizes the parametric carrier's grid when the face's boundary
+/// bounded a swept or free-form surface whose natural domain is unbounded.
+pub fn edge_face_parts_in(
+    curve: &Curve3,
+    range: (f64, f64),
+    tol: f64,
+    surface: &Surface,
+    uv_window: Option<UvWindow>,
     domain: &Domain<'_>,
 ) -> Vec<EfPart> {
     // Reduce planar spline patches and degree-one spline edges to their
@@ -138,7 +155,15 @@ pub fn edge_face_parts(
         (Curve3::Circle(circle), Surface::Torus(torus)) => {
             circle_torus(circle, range, tol, torus, domain)
         }
-        _ => generic_edge_face_parts(curve, range, tol, surface, domain),
+        _ => {
+            if let Curve3::Line(line) = curve
+                && let Some(parts) =
+                    line_surface_parts(line, range, tol, surface, uv_window, domain)
+            {
+                return parts;
+            }
+            generic_edge_face_parts(curve, range, tol, surface, domain)
+        }
     }
 }
 
@@ -267,6 +292,694 @@ fn generic_edge_face_parts(
         });
     }
     parts
+}
+
+/// The line/parametric-surface arm: a carrier grid in the face's uv
+/// window, line/triangle seeds, and the exact three-variable root. This
+/// is the reference curve/surface polyhedron sweep in the shape the
+/// closed-form carriers do not need.
+fn line_surface_parts(
+    line: &Line3,
+    range: (f64, f64),
+    tol: f64,
+    surface: &Surface,
+    uv_window: Option<UvWindow>,
+    domain: &Domain<'_>,
+) -> Option<Vec<EfPart>> {
+    let window = finite_window(surface, uv_window)?;
+    let mesh = ParamMesh::build(surface, window)?;
+    if line_rides_surface(line, range, tol, surface, &mesh, domain) {
+        return Some(vec![EfPart::Ride { window: range }]);
+    }
+    let lo = range.0.min(range.1);
+    let hi = range.0.max(range.1);
+    let (t0, t1) = clip_line_box(line, &mesh, lo, hi)?;
+    if t1 - t0 <= 1.0e-12 {
+        return Some(Vec::new());
+    }
+    let seeds = mesh.line_seeds(line, t0, t1, tol);
+    let accept = tol.max(1.0e-9);
+    let span = (hi - lo).max(1.0);
+    let mut roots: Vec<(f64, f64, f64)> = Vec::new();
+    for (su, sv, sw) in seeds {
+        let Some((u, v, t, dist)) = solve_line_surface(surface, line, window, (t0, t1), su, sv, sw)
+        else {
+            continue;
+        };
+        if dist > accept || t < lo - 1.0e-9 || t > hi + 1.0e-9 || !domain(u, v) {
+            continue;
+        }
+        if roots.iter().any(|&(rt, ru, rv)| {
+            (rt - t).abs() <= 1.0e-9 * span
+                && (ru - u).abs() <= 1.0e-8 * (1.0 + u.abs())
+                && (rv - v).abs() <= 1.0e-8 * (1.0 + v.abs())
+        }) {
+            continue;
+        }
+        roots.push((t, u, v));
+    }
+    roots.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let dir = line.derivative();
+    let mut parts = Vec::with_capacity(roots.len());
+    for (t, u, v) in roots {
+        let slope = surface
+            .derivatives(u, v)
+            .ok()
+            .map(|(du, dv)| {
+                let n = du.cross(&dv);
+                let len = n.norm();
+                if len <= 1.0e-14 {
+                    0.0
+                } else {
+                    (n / len).dot(&dir).abs()
+                }
+            })
+            .unwrap_or(0.0);
+        parts.push(EfPart::Point {
+            t,
+            window: crossing_window(t, slope, tol),
+        });
+    }
+    Some(parts)
+}
+
+/// The carrier grid's finite uv window. A supplied face window bounds a
+/// swept carrier's unbounded parameter; otherwise the natural bounds must
+/// already be finite.
+fn finite_window(surface: &Surface, given: Option<UvWindow>) -> Option<UvWindow> {
+    let natural = surface.uv_bounds();
+    let ((mut u0, mut u1), (mut v0, mut v1)) =
+        given.unwrap_or(((natural.0, natural.1), (natural.2, natural.3)));
+    if u0 > u1 {
+        std::mem::swap(&mut u0, &mut u1);
+    }
+    if v0 > v1 {
+        std::mem::swap(&mut v0, &mut v1);
+    }
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()) {
+        return None;
+    }
+    clamp_window_to_carrier(surface, &mut u0, &mut u1, &mut v0, &mut v1);
+    if !(u0.is_finite()
+        && u1.is_finite()
+        && v0.is_finite()
+        && v1.is_finite()
+        && u1 - u0 > 1.0e-12
+        && v1 - v0 > 1.0e-12)
+    {
+        return None;
+    }
+    Some(((u0, u1), (v0, v1)))
+}
+
+/// Restricts a window only on axes whose carrier evaluator rejects
+/// parameters outside its natural domain (unbounded rotation axes stay
+/// free, so a chain's unwrapped branch survives).
+fn clamp_window_to_carrier(
+    surface: &Surface,
+    u0: &mut f64,
+    u1: &mut f64,
+    v0: &mut f64,
+    v1: &mut f64,
+) {
+    match surface {
+        Surface::Spline(s) => {
+            let ((a, b), (c, d)) = s.domain();
+            *u0 = u0.max(a).min(b);
+            *u1 = u1.max(a).min(b);
+            *v0 = v0.max(c).min(d);
+            *v1 = v1.max(c).min(d);
+        }
+        Surface::Extrusion(e) => {
+            let (a, b) = e.basis.domain();
+            if a.is_finite() && b.is_finite() {
+                *u0 = u0.max(a).min(b);
+                *u1 = u1.max(a).min(b);
+            }
+        }
+        Surface::Revolution(r) => {
+            let (a, b) = r.basis.domain();
+            if a.is_finite() && b.is_finite() {
+                *v0 = v0.max(a).min(b);
+                *v1 = v1.max(a).min(b);
+            }
+        }
+        Surface::Offset(o) => clamp_window_to_carrier(&o.basis, u0, u1, v0, v1),
+        _ => {}
+    }
+}
+
+/// The number of grid cells along each parameter direction: the
+/// reference's carrier-dependent sample counts, range scaling on dense
+/// carriers, and the twenty-cell floor of the line sweep.
+fn grid_counts(surface: &Surface, window: UvWindow) -> (usize, usize) {
+    let (base_u, base_v) = match surface {
+        Surface::Spline(s) => (
+            distinct_knots(s.knots_u()) * s.degree_u(),
+            distinct_knots(s.knots_v()) * s.degree_v(),
+        ),
+        _ => (10, 10),
+    };
+    let (base_u, base_v) = (base_u.max(2), base_v.max(2));
+    let natural = surface.uv_bounds();
+    let scaled = |base: usize, lo: f64, hi: f64, nlo: f64, nhi: f64| -> usize {
+        let mut n = base as i64;
+        if base > 10 && nlo.is_finite() && nhi.is_finite() && nhi > nlo {
+            let fraction = ((hi - lo) / (nhi - nlo)) as i64;
+            n *= fraction;
+            if n > base as i64 || n > 50 {
+                n = base as i64;
+            }
+            if n < 5 {
+                n = 5;
+            }
+        }
+        n.max(20) as usize
+    };
+    let nu = scaled(base_u, window.0.0, window.0.1, natural.0, natural.1);
+    let nv = scaled(base_v, window.1.0, window.1.1, natural.2, natural.3);
+    (nu, nv)
+}
+
+fn distinct_knots(knots: &[f64]) -> usize {
+    let mut count = 0usize;
+    let mut previous: Option<f64> = None;
+    for &knot in knots {
+        if previous != Some(knot) {
+            count += 1;
+            previous = Some(knot);
+        }
+    }
+    count.max(1)
+}
+
+/// The sampled carrier grid (points, uv parameters, bounds and the
+/// chord deviation bound used to pad the mesh query).
+struct ParamMesh {
+    window: UvWindow,
+    nu: usize,
+    nv: usize,
+    us: Vec<f64>,
+    vs: Vec<f64>,
+    points: Vec<Point3<f64>>,
+    min: Point3<f64>,
+    max: Point3<f64>,
+    deflection: f64,
+}
+
+impl ParamMesh {
+    fn build(surface: &Surface, window: UvWindow) -> Option<Self> {
+        let ((u0, u1), (v0, v1)) = window;
+        let (nu, nv) = grid_counts(surface, window);
+        if nu == 0 || nv == 0 {
+            return None;
+        }
+        let mut us = Vec::with_capacity(nu + 1);
+        let mut vs = Vec::with_capacity(nv + 1);
+        for i in 0..=nu {
+            us.push(u0 + (u1 - u0) * (i as f64) / (nu as f64));
+        }
+        for j in 0..=nv {
+            vs.push(v0 + (v1 - v0) * (j as f64) / (nv as f64));
+        }
+        let mut points = Vec::with_capacity((nu + 1) * (nv + 1));
+        let mut min = Point3::from([f64::INFINITY; 3]);
+        let mut max = Point3::from([f64::NEG_INFINITY; 3]);
+        for &u in &us {
+            for &v in &vs {
+                let p = surface.point(u, v).ok()?;
+                for k in 0..3 {
+                    min.coords[k] = min.coords[k].min(p.coords[k]);
+                    max.coords[k] = max.coords[k].max(p.coords[k]);
+                }
+                points.push(p);
+            }
+        }
+        let mesh = Self {
+            window,
+            nu,
+            nv,
+            us,
+            vs,
+            points,
+            min,
+            max,
+            deflection: 0.0,
+        };
+        let mut max_deviation = 0.0f64;
+        for i in 0..nu {
+            for j in 0..nv {
+                for second in [false, true] {
+                    let (uvs, ps) = mesh.cell_triangle(i, j, second);
+                    let uc = (uvs[0].0 + uvs[1].0 + uvs[2].0) / 3.0;
+                    let vc = (uvs[0].1 + uvs[1].1 + uvs[2].1) / 3.0;
+                    let center = surface.point(uc, vc).ok()?;
+                    let n = (ps[1] - ps[0]).cross(&(ps[2] - ps[0]));
+                    let len = n.norm();
+                    if len <= 1.0e-14 {
+                        continue;
+                    }
+                    let deviation = ((center - ps[0]).dot(&n) / len).abs();
+                    max_deviation = max_deviation.max(deviation);
+                }
+            }
+        }
+        let deflection = (max_deviation * 1.2).max(1.0e-4);
+        let mut mesh = mesh;
+        mesh.deflection = deflection;
+        for k in 0..3 {
+            mesh.min.coords[k] -= deflection;
+            mesh.max.coords[k] += deflection;
+        }
+        Some(mesh)
+    }
+
+    fn node_index(&self, i: usize, j: usize) -> usize {
+        i * (self.nv + 1) + j
+    }
+
+    fn node_uv(&self, i: usize, j: usize) -> (f64, f64) {
+        (self.us[i], self.vs[j])
+    }
+
+    fn cell_triangle(
+        &self,
+        i: usize,
+        j: usize,
+        second: bool,
+    ) -> ([(f64, f64); 3], [Point3<f64>; 3]) {
+        let nodes = if second {
+            [(i, j), (i + 1, j + 1), (i, j + 1)]
+        } else {
+            [(i, j), (i + 1, j), (i + 1, j + 1)]
+        };
+        let uvs = [
+            self.node_uv(nodes[0].0, nodes[0].1),
+            self.node_uv(nodes[1].0, nodes[1].1),
+            self.node_uv(nodes[2].0, nodes[2].1),
+        ];
+        let ps = [
+            self.points[self.node_index(nodes[0].0, nodes[0].1)],
+            self.points[self.node_index(nodes[1].0, nodes[1].1)],
+            self.points[self.node_index(nodes[2].0, nodes[2].1)],
+        ];
+        (uvs, ps)
+    }
+
+    /// The mesh seed nearest to a point: its distance and the interpolation
+    /// parameters on the nearest triangle.
+    fn closest_seed(&self, p: &Point3<f64>) -> (f64, f64, f64) {
+        let mut best = f64::INFINITY;
+        let mut uv = (0.0, 0.0);
+        for i in 0..self.nu {
+            for j in 0..self.nv {
+                for second in [false, true] {
+                    let (uvs, ps) = self.cell_triangle(i, j, second);
+                    let (wa, wb, wc) = closest_barycentric(p, &ps[0], &ps[1], &ps[2]);
+                    let q = Point3::from(ps[0].coords * wa + ps[1].coords * wb + ps[2].coords * wc);
+                    let d2 = (q - p).norm_squared();
+                    if d2 < best {
+                        best = d2;
+                        uv = (
+                            uvs[0].0 * wa + uvs[1].0 * wb + uvs[2].0 * wc,
+                            uvs[0].1 * wa + uvs[1].1 * wb + uvs[2].1 * wc,
+                        );
+                    }
+                }
+            }
+        }
+        (best.sqrt(), uv.0, uv.1)
+    }
+
+    /// The line/triangle seeds inside the clipped line window, sorted and
+    /// deduplicated by parameter triple.
+    fn line_seeds(&self, line: &Line3, t0: f64, t1: f64, tol: f64) -> Vec<(f64, f64, f64)> {
+        let origin = line.origin();
+        let dir = line.derivative();
+        let mut seeds: Vec<(f64, f64, f64)> = Vec::new();
+        let bary_margin = 1.0e-8;
+        for i in 0..self.nu {
+            for j in 0..self.nv {
+                for second in [false, true] {
+                    let (uvs, ps) = self.cell_triangle(i, j, second);
+                    let n = (ps[1] - ps[0]).cross(&(ps[2] - ps[0]));
+                    let len = n.norm();
+                    if len <= 1.0e-14 {
+                        continue;
+                    }
+                    let normal = n / len;
+                    let denom = normal.dot(&dir);
+                    if denom.abs() > 1.0e-9 {
+                        let t = normal.dot(&(ps[0] - origin)) / denom;
+                        if t < t0 - 1.0e-9 || t > t1 + 1.0e-9 {
+                            continue;
+                        }
+                        let p = origin + dir * t;
+                        if let Some((wa, wb, wc)) = triangle_weights(&p, &ps[0], &ps[1], &ps[2])
+                            && wa >= -bary_margin
+                            && wb >= -bary_margin
+                            && wc >= -bary_margin
+                        {
+                            let u = wa * uvs[0].0 + wb * uvs[1].0 + wc * uvs[2].0;
+                            let v = wa * uvs[0].1 + wb * uvs[1].1 + wc * uvs[2].1;
+                            seeds.push((u, v, t));
+                        }
+                    } else if normal.dot(&(origin - ps[0])).abs() <= self.deflection + tol {
+                        const STEPS: usize = 4;
+                        for k in 0..=STEPS {
+                            let t = t0 + (t1 - t0) * (k as f64) / (STEPS as f64);
+                            let p = origin + dir * t;
+                            let offset = normal.dot(&(p - ps[0]));
+                            let projected = p - normal * offset;
+                            if let Some((wa, wb, wc)) =
+                                triangle_weights(&projected, &ps[0], &ps[1], &ps[2])
+                                && wa >= -bary_margin
+                                && wb >= -bary_margin
+                                && wc >= -bary_margin
+                            {
+                                let u = wa * uvs[0].0 + wb * uvs[1].0 + wc * uvs[2].0;
+                                let v = wa * uvs[0].1 + wb * uvs[1].1 + wc * uvs[2].1;
+                                seeds.push((u, v, t));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        seeds.sort_by(|a, b| {
+            a.2.total_cmp(&b.2)
+                .then(a.0.total_cmp(&b.0))
+                .then(a.1.total_cmp(&b.1))
+        });
+        let mut unique: Vec<(f64, f64, f64)> = Vec::with_capacity(seeds.len());
+        const SEED_TOL: f64 = 1.0e-8;
+        for seed in seeds {
+            if unique.last().is_some_and(|&(u, v, t)| {
+                (u - seed.0).abs() <= SEED_TOL
+                    && (v - seed.1).abs() <= SEED_TOL
+                    && (t - seed.2).abs() <= SEED_TOL
+            }) {
+                continue;
+            }
+            unique.push(seed);
+        }
+        unique
+    }
+}
+
+/// Slab clipping of one line parameter window against the mesh box
+/// (already padded by the grid deflection).
+fn clip_line_box(line: &Line3, mesh: &ParamMesh, lo: f64, hi: f64) -> Option<(f64, f64)> {
+    let origin = line.origin();
+    let dir = line.derivative();
+    let (mut t0, mut t1) = (lo.min(hi), lo.max(hi));
+    for k in 0..3 {
+        let o = origin.coords[k];
+        let d = dir[k];
+        if d.abs() <= 1.0e-14 {
+            if o < mesh.min.coords[k] || o > mesh.max.coords[k] {
+                return None;
+            }
+            continue;
+        }
+        let a = (mesh.min.coords[k] - o) / d;
+        let b = (mesh.max.coords[k] - o) / d;
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        t0 = t0.max(a);
+        t1 = t1.min(b);
+        if t0 > t1 {
+            return None;
+        }
+    }
+    Some((t0, t1))
+}
+
+/// Whether the line stays on the carrier over the whole window: every
+/// probe is within the mesh bound, then five projected probes confirm
+/// the exact carrier distance and the midpoint lies on the face.
+fn line_rides_surface(
+    line: &Line3,
+    range: (f64, f64),
+    tol: f64,
+    surface: &Surface,
+    mesh: &ParamMesh,
+    domain: &Domain<'_>,
+) -> bool {
+    let lo = range.0.min(range.1);
+    let hi = range.0.max(range.1);
+    let span = hi - lo;
+    if !(span.is_finite() && span > 1.0e-12) {
+        return false;
+    }
+    const SAMPLES: usize = 17;
+    let slack = mesh.deflection * 2.0 + tol * 2.0 + 1.0e-9;
+    let mut probes: Vec<(usize, f64, f64)> = Vec::new();
+    for k in 0..SAMPLES {
+        let t = lo + span * (k as f64 + 0.5) / (SAMPLES as f64);
+        let p = line.point(t);
+        let (d, u, v) = mesh.closest_seed(&p);
+        if d > slack {
+            return false;
+        }
+        if k == 0
+            || k == SAMPLES - 1
+            || k == SAMPLES / 2
+            || k == SAMPLES / 4
+            || k == (3 * SAMPLES) / 4
+        {
+            probes.push((k, u, v));
+        }
+    }
+    for (k, u, v) in probes {
+        let t = lo + span * (k as f64 + 0.5) / (SAMPLES as f64);
+        let p = line.point(t);
+        let Some((pu, pv, dist)) = project_point(surface, mesh.window, (u, v), &p) else {
+            return false;
+        };
+        if dist > tol {
+            return false;
+        }
+        if k == SAMPLES / 2 && !domain(pu, pv) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Least-squares Newton projection of a point onto the carrier, started
+/// from a mesh parameter seed.
+fn project_point(
+    surface: &Surface,
+    window: UvWindow,
+    seed: (f64, f64),
+    p: &Point3<f64>,
+) -> Option<(f64, f64, f64)> {
+    let ((u0, u1), (v0, v1)) = window;
+    let mut u = seed.0.clamp(u0, u1);
+    let mut v = seed.1.clamp(v0, v1);
+    let mut best = (u, v, f64::INFINITY);
+    for _ in 0..30 {
+        let q = surface.point(u, v).ok()?;
+        let r = q - p;
+        let dist = r.norm();
+        if dist < best.2 {
+            best = (u, v, dist);
+        }
+        if dist <= 1.0e-11 * (1.0 + p.coords.norm()) {
+            break;
+        }
+        let (du, dv) = surface.derivatives(u, v).ok()?;
+        let g00 = du.dot(&du);
+        let g01 = du.dot(&dv);
+        let g11 = dv.dot(&dv);
+        let det = g00 * g11 - g01 * g01;
+        if det.abs() <= 1.0e-30 {
+            break;
+        }
+        let rhs0 = -du.dot(&r);
+        let rhs1 = -dv.dot(&r);
+        let step_u = (g11 * rhs0 - g01 * rhs1) / det;
+        let step_v = (g00 * rhs1 - g01 * rhs0) / det;
+        let mut alpha = 1.0;
+        let mut moved = false;
+        for _ in 0..8 {
+            let nu = (u + alpha * step_u).clamp(u0, u1);
+            let nv = (v + alpha * step_v).clamp(v0, v1);
+            if let Ok(q2) = surface.point(nu, nv) {
+                let d2 = (q2 - p).norm();
+                if d2 < dist {
+                    let step = (nu - u).abs() + (nv - v).abs();
+                    if step > 1.0e-15 * (1.0 + nu.abs() + nv.abs()) {
+                        u = nu;
+                        v = nv;
+                        moved = true;
+                    }
+                    if d2 < best.2 {
+                        best = (nu, nv, d2);
+                    }
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        if !moved {
+            break;
+        }
+    }
+    Some(best)
+}
+
+/// The exact line/carrier root by Newton on `S(u, v) - (O + t D) = 0`,
+/// bounded by the face window and the clipped line parameter interval.
+fn solve_line_surface(
+    surface: &Surface,
+    line: &Line3,
+    window: UvWindow,
+    w_bound: (f64, f64),
+    seed_u: f64,
+    seed_v: f64,
+    seed_w: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let ((u0, u1), (v0, v1)) = window;
+    let (w0, w1) = w_bound;
+    let origin = line.origin();
+    let dir = line.derivative();
+    let mut u = seed_u.clamp(u0, u1);
+    let mut v = seed_v.clamp(v0, v1);
+    let mut w = seed_w.clamp(w0, w1);
+    let mut best = (u, v, w, f64::INFINITY);
+    for _ in 0..40 {
+        let q = surface.point(u, v).ok()?;
+        let p = origin + dir * w;
+        let r = q - p;
+        let dist = r.norm();
+        if dist < best.3 {
+            best = (u, v, w, dist);
+        }
+        if dist <= 1.0e-11 * (1.0 + p.coords.norm()) {
+            break;
+        }
+        let (du, dv) = surface.derivatives(u, v).ok()?;
+        let jacobian = nalgebra::Matrix3::from_columns(&[du, dv, -dir]);
+        let delta = jacobian.lu().solve(&(-r))?;
+        if !delta.iter().all(|x| x.is_finite()) || delta.norm() > 1.0e12 {
+            break;
+        }
+        let mut alpha = 1.0;
+        let mut moved = false;
+        for _ in 0..8 {
+            let nu = (u + alpha * delta.x).clamp(u0, u1);
+            let nv = (v + alpha * delta.y).clamp(v0, v1);
+            let nw = (w + alpha * delta.z).clamp(w0, w1);
+            if let Ok(q2) = surface.point(nu, nv) {
+                let p2 = origin + dir * nw;
+                let r2 = q2 - p2;
+                let d2 = r2.norm();
+                if d2 < dist {
+                    let step = (nu - u).abs() + (nv - v).abs() + (nw - w).abs();
+                    if step > 1.0e-15 * (1.0 + nu.abs() + nv.abs() + nw.abs()) {
+                        u = nu;
+                        v = nv;
+                        w = nw;
+                        moved = true;
+                    }
+                    if d2 < best.3 {
+                        best = (nu, nv, nw, d2);
+                    }
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        if !moved {
+            break;
+        }
+    }
+    Some(best)
+}
+
+/// Unclamped barycentric weights of a point in the triangle's plane.
+fn triangle_weights(
+    p: &Point3<f64>,
+    a: &Point3<f64>,
+    b: &Point3<f64>,
+    c: &Point3<f64>,
+) -> Option<(f64, f64, f64)> {
+    let n = (b - a).cross(&(c - a));
+    let nn = n.norm_squared();
+    if nn <= 1.0e-28 {
+        return None;
+    }
+    let wa = (c - b).cross(&(p - b)).dot(&n) / nn;
+    let wb = (a - c).cross(&(p - c)).dot(&n) / nn;
+    let wc = (b - a).cross(&(p - a)).dot(&n) / nn;
+    Some((wa, wb, wc))
+}
+
+/// Clamped barycentric coordinates of the triangle point closest to `p`.
+fn closest_barycentric(
+    p: &Point3<f64>,
+    a: &Point3<f64>,
+    b: &Point3<f64>,
+    c: &Point3<f64>,
+) -> (f64, f64, f64) {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(&ap);
+    let d2 = ac.dot(&ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (1.0, 0.0, 0.0);
+    }
+    let bp = p - b;
+    let d3 = ab.dot(&bp);
+    let d4 = ac.dot(&bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return (0.0, 1.0, 0.0);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3;
+        let v = if denom.abs() <= 1.0e-30 {
+            0.0
+        } else {
+            d1 / denom
+        };
+        return (1.0 - v, v, 0.0);
+    }
+    let cp = p - c;
+    let d5 = ab.dot(&cp);
+    let d6 = ac.dot(&cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return (0.0, 0.0, 1.0);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6;
+        let w = if denom.abs() <= 1.0e-30 {
+            0.0
+        } else {
+            d2 / denom
+        };
+        return (1.0 - w, 0.0, w);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let denom = (d4 - d3) + (d5 - d6);
+        let w = if denom.abs() <= 1.0e-30 {
+            0.0
+        } else {
+            (d4 - d3) / denom
+        };
+        return (0.0, 1.0 - w, w);
+    }
+    let denom = va + vb + vc;
+    if denom.abs() <= 1.0e-30 {
+        return (1.0, 0.0, 0.0);
+    }
+    let v = vb / denom;
+    let w = vc / denom;
+    (1.0 - v - w, v, w)
 }
 
 /// The sight test for a line window vs a plane: the window midpoint's

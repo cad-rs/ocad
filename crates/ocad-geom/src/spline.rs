@@ -11,6 +11,10 @@ use nalgebra::{Point3, Vector3, Vector4};
 use crate::GeomError;
 use ocad_math::Rigid3;
 
+/// Position and the two first partials (or first two derivatives) of a
+/// spline carrier at one parameter pair.
+type PointAndPartials = (Point3<f64>, Vector3<f64>, Vector3<f64>);
+
 /// A clamped B-spline curve: rational when any weight differs from 1.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BSplineCurve {
@@ -85,94 +89,160 @@ impl BSplineCurve {
 
     /// Evaluates the curve point at `t`.
     pub fn point(&self, t: f64) -> Result<Point3<f64>, GeomError> {
-        let (h, w) = self.homogeneous(t)?;
-        Ok(Point3::new(h.x / w, h.y / w, h.z / w))
+        let (t0, t1) = self.domain();
+        if !(t0..=t1).contains(&t) {
+            return Err(GeomError::OutOfDomain);
+        }
+        let p = self.degree;
+        let k = span(&self.knots, self.controls.len(), p, t);
+        if p < BASIS_STACK {
+            let mut basis = [0.0; BASIS_STACK];
+            basis_funs_slice(p, &self.knots, t, k, &mut basis);
+            return Ok(self.point_from_basis(k, &basis[..=p]));
+        }
+        let mut basis = Vec::new();
+        basis_funs_into(p, &self.knots, t, k, &mut basis);
+        Ok(self.point_from_basis(k, &basis))
     }
 
-    /// First derivative `dC/dt` via the quotient rule, exact for rational
-    /// curves: with `A = W * C` in homogeneous form, `C' = (A' - W' C) / W`.
-    /// The basis-function derivatives follow NURBS Book A1.7 directly on
-    /// the full knot vector (no derivative-curve window bookkeeping):
-    /// `N'_{i,p} = p * ( N_{i,p-1}/(t_{i+p}-t_i) - N_{i+1,p-1}/(t_{i+p+1}-t_{i+1}) )`.
-    pub fn derivative(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
-        let (h, w) = self.homogeneous(t)?;
-        let c = Vector3::new(h.x / w, h.y / w, h.z / w);
-        let n = self.controls.len();
-        let k = span(&self.knots, n, self.degree, t);
-        // Both A1.7 terms read the SAME p-1 degree table over window k
-        // (N_{j,p-1} for j in [k-p+1, k]): the second term is N_{j+1,p-1},
-        // the next entry of that table. Calling basis_funs at window k+1
-        // would re-evaluate at a window the parameter does not live in
-        // (zero at interior repeated knots).
-        let table = basis_funs(self.degree - 1, &self.knots, t, k);
-        let p = self.degree as f64;
-        // dN_{i,p} for i in [k-p, k]; index 0..=degree in the loop below.
-        let mut d_weights = vec![0.0; self.degree + 1];
-        for j in 0..=self.degree {
-            let i = k - self.degree + j; // the global basis index
-            let denom_left = self.knots[i + self.degree] - self.knots[i];
+    fn point_from_basis(&self, k: usize, basis: &[f64]) -> Point3<f64> {
+        let p = self.degree;
+        let (mut x, mut y, mut z, mut w) = (0.0, 0.0, 0.0, 0.0);
+        for (j, &b) in basis.iter().enumerate() {
+            let c = &self.controls[k - p + j];
+            let hw = c.w * b;
+            x += hw * c.x;
+            y += hw * c.y;
+            z += hw * c.z;
+            w += hw;
+        }
+        Point3::new(x / w, y / w, z / w)
+    }
+
+    /// Position and first derivative at `t` in one basis pass.
+    pub fn point_and_derivative(&self, t: f64) -> Result<(Point3<f64>, Vector3<f64>), GeomError> {
+        let (t0, t1) = self.domain();
+        if !(t0..=t1).contains(&t) {
+            return Err(GeomError::OutOfDomain);
+        }
+        let p = self.degree;
+        let k = span(&self.knots, self.controls.len(), p, t);
+        if p < BASIS_STACK {
+            let mut basis = [0.0; BASIS_STACK];
+            let mut table = [0.0; BASIS_STACK];
+            basis_funs_slice(p, &self.knots, t, k, &mut basis);
+            if p > 0 {
+                basis_funs_slice(p - 1, &self.knots, t, k, &mut table);
+            }
+            return Ok(self.point_and_derivative_from_basis(k, &basis[..=p], &table[..p]));
+        }
+        let mut basis = Vec::new();
+        basis_funs_into(p, &self.knots, t, k, &mut basis);
+        let mut table = Vec::new();
+        if p > 0 {
+            basis_funs_into(p - 1, &self.knots, t, k, &mut table);
+        }
+        Ok(self.point_and_derivative_from_basis(k, &basis, &table))
+    }
+
+    fn point_and_derivative_from_basis(
+        &self,
+        k: usize,
+        basis: &[f64],
+        table: &[f64],
+    ) -> (Point3<f64>, Vector3<f64>) {
+        let p = self.degree;
+        let (mut x0, mut y0, mut z0, mut w0) = (0.0, 0.0, 0.0, 0.0);
+        let (mut x1, mut y1, mut z1, mut w1) = (0.0, 0.0, 0.0, 0.0);
+        let pf = p as f64;
+        for j in 0..=p {
+            let c = &self.controls[k - p + j];
+            let n0 = basis[j];
+            let hx = c.w * c.x;
+            let hy = c.w * c.y;
+            let hz = c.w * c.z;
+            let hw = c.w;
+            x0 += n0 * hx;
+            y0 += n0 * hy;
+            z0 += n0 * hz;
+            w0 += n0 * hw;
+            if p == 0 {
+                continue;
+            }
+            let i = k - p + j;
+            let denom_left = self.knots[i + p] - self.knots[i];
             let term_left = if denom_left > 0.0 && j >= 1 {
                 table[j - 1] / denom_left
             } else {
                 0.0
             };
-            let denom_right = self.knots[i + self.degree + 1] - self.knots[i + 1];
-            let term_right = if denom_right > 0.0 && j < self.degree {
+            let denom_right = self.knots[i + p + 1] - self.knots[i + 1];
+            let term_right = if denom_right > 0.0 && j < p {
                 table[j] / denom_right
             } else {
                 0.0
             };
-            d_weights[j] = p * (term_left - term_right);
+            let n1 = pf * (term_left - term_right);
+            x1 += n1 * hx;
+            y1 += n1 * hy;
+            z1 += n1 * hz;
+            w1 += n1 * hw;
         }
-        let mut da = Vector3::zeros();
-        let mut dw = 0.0;
-        for (j, &dn) in d_weights.iter().enumerate() {
-            let control = &self.controls[k - self.degree + j];
-            da += dn * control.w * Vector3::new(control.x, control.y, control.z);
-            dw += dn * control.w;
-        }
-        Ok((da - dw * c) / w)
+        let x = x0 / w0;
+        let y = y0 / w0;
+        let z = z0 / w0;
+        (
+            Point3::new(x, y, z),
+            Vector3::new((x1 - x * w1) / w0, (y1 - y * w1) / w0, (z1 - z * w1) / w0),
+        )
     }
 
-    /// Second derivative `d2C/dt2` exactly, through the derivative-spline
-    /// construction (NURBS Book A3.3) on the homogeneous poles and the
-    /// weights, combined by the quotient rule:
-    /// `C = A/W`, `C' = (A' - C W')/W`, `C'' = (A'' - 2 C' W' - C W'')/W`.
-    /// (The former centered-difference approximation failed the corpus's
-    /// 1e-6 second-derivative comparisons at the domain ends.)
-    pub fn second_derivative(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
+    /// Position, first and second derivative at `t` in one basis pass;
+    /// rational weights ride through the homogeneous quotient rule.
+    pub fn point_derivatives(&self, t: f64) -> Result<PointAndPartials, GeomError> {
         let (t0, t1) = self.domain();
         if !(t0..=t1).contains(&t) {
             return Err(GeomError::OutOfDomain);
         }
-        if self.degree < 2 {
-            return Ok(Vector3::zeros());
-        }
         let p = self.degree;
-        let flat = &self.knots;
-        // A carries (w*x, w*y, w*z, w); W carries (w, 0, 0, 1) so its
-        // evaluations read W, W', W'' off the x slot.
-        let a_poles: Vec<Vector4<f64>> = self.controls.iter().map(homogeneous).collect();
-        let w_poles: Vec<Vector4<f64>> = self
-            .controls
+        let k = span(&self.knots, self.controls.len(), p, t);
+        let ders = basis_funs_derivs(p, &self.knots, t, k, 2);
+        let mut a0 = Vector4::zeros();
+        let mut a1 = Vector4::zeros();
+        let mut a2 = Vector4::zeros();
+        for (j, ((&n0, &n1), &n2)) in ders[0]
             .iter()
-            .map(|c| Vector4::new(c.w, 0.0, 0.0, 1.0))
-            .collect();
-        let flat1 = &flat[1..flat.len() - 1];
-        let a1 = derivative_poles(&a_poles, p, flat);
-        let w1 = derivative_poles(&w_poles, p, flat);
-        let flat2 = &flat1[1..flat1.len() - 1];
-        let a2 = derivative_poles(&a1, p - 1, flat1);
-        let w2 = derivative_poles(&w1, p - 1, flat1);
-        let a = plain_eval(p, flat, &a_poles, t);
-        let w = a.w;
-        let a1v = plain_eval(p - 1, flat1, &a1, t);
-        let w1v = plain_eval(p - 1, flat1, &w1, t);
-        let a2v = plain_eval(p - 2, flat2, &a2, t);
-        let w2v = plain_eval(p - 2, flat2, &w2, t);
-        let c = a.xyz() / w;
-        let c1 = (a1v.xyz() - w1v.x * c) / w;
-        Ok((a2v.xyz() - 2.0 * w1v.x * c1 - w2v.x * c) / w)
+            .zip(&ders[1])
+            .zip(&ders[2])
+            .enumerate()
+            .take(p + 1)
+        {
+            let h = homogeneous(&self.controls[k - p + j]);
+            a0 += h * n0;
+            a1 += h * n1;
+            a2 += h * n2;
+        }
+        let w = a0.w;
+        let c = a0.xyz() / w;
+        let d1 = (a1.xyz() - c * a1.w) / w;
+        let d2 = if p < 2 {
+            Vector3::zeros()
+        } else {
+            (a2.xyz() - 2.0 * d1 * a1.w - c * a2.w) / w
+        };
+        Ok((Point3::new(c.x, c.y, c.z), d1, d2))
+    }
+
+    /// First derivative `dC/dt` via the quotient rule, exact for rational
+    /// curves: with `A = W * C` in homogeneous form, `C' = (A' - W' C) / W`.
+    pub fn derivative(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
+        self.point_and_derivative(t).map(|(_, d1)| d1)
+    }
+
+    /// Second derivative `d2C/dt2` exactly, through the homogeneous
+    /// quotient rule and the basis second-derivative weights.
+    pub fn second_derivative(&self, t: f64) -> Result<Vector3<f64>, GeomError> {
+        self.point_derivatives(t).map(|(_, _, d2)| d2)
     }
 
     /// Third derivative exactly, through the same homogeneous quotient
@@ -215,16 +285,6 @@ impl BSplineCurve {
         let c1 = (a1v.xyz() - w1v.x * c) / w;
         let c2 = (a2v.xyz() - 2.0 * w1v.x * c1 - w2v.x * c) / w;
         Ok((a3v.xyz() - 3.0 * w1v.x * c2 - 3.0 * w2v.x * c1 - w3v.x * c) / w)
-    }
-
-    fn homogeneous(&self, t: f64) -> Result<(Vector4<f64>, f64), GeomError> {
-        let (t0, t1) = self.domain();
-        if !(t0..=t1).contains(&t) {
-            return Err(GeomError::OutOfDomain);
-        }
-        let k = span(&self.knots, self.controls.len(), self.degree, t);
-        let h = homogeneous_at(self.degree, &self.knots, &self.controls, t, k);
-        Ok((h, h.w))
     }
 
     /// The curve under a rigid transform: control positions move, weights
@@ -813,9 +873,21 @@ fn homogeneous(c: &Vector4<f64>) -> Vector4<f64> {
 /// and the half-open span convention with a closed last span comes from
 /// [`span`], so the clamped ends evaluate to exactly the first/last control.
 pub(crate) fn basis_funs(degree: usize, knots: &[f64], t: f64, k: usize) -> Vec<f64> {
+    let mut n = Vec::new();
+    basis_funs_into(degree, knots, t, k, &mut n);
+    n
+}
+
+/// Stack capacity for the basis values of one parameter direction.
+const BASIS_STACK: usize = 32;
+
+/// Fills the first `degree + 1` entries of `n` with the Cox-de Boor basis
+/// functions of degree `degree` on the control window ending at span `k`.
+fn basis_funs_slice(degree: usize, knots: &[f64], t: f64, k: usize, n: &mut [f64]) {
     // NURBS Book A2.2: n[r] holds the degree-(j-1) basis during level j, and
     // zero-width knot spans make the quotient zero (their basis is zero).
-    let mut n = vec![0.0; degree + 1];
+    let n = &mut n[..=degree];
+    n.fill(0.0);
     n[0] = 1.0;
     for j in 1..=degree {
         let mut saved = 0.0;
@@ -834,26 +906,102 @@ pub(crate) fn basis_funs(degree: usize, knots: &[f64], t: f64, k: usize) -> Vec<
     if n.iter().all(|&v| v == 0.0) {
         n[degree] = 1.0;
     }
-    n
+}
+
+/// Fills `n` with the Cox-de Boor basis functions of degree `degree` on the
+/// control window whose last index is the span `k`, reusing the buffer.
+pub(crate) fn basis_funs_into(degree: usize, knots: &[f64], t: f64, k: usize, n: &mut Vec<f64>) {
+    n.clear();
+    n.resize(degree + 1, 0.0);
+    basis_funs_slice(degree, knots, t, k, n);
+}
+
+/// Basis functions and derivatives up to order `max_order` over the
+/// control window ending at span `k`: `ders[order][j]` is the order
+/// derivative of the basis multiplying control `k - degree + j`.
+fn basis_funs_derivs(
+    degree: usize,
+    knots: &[f64],
+    t: f64,
+    k: usize,
+    max_order: usize,
+) -> Vec<Vec<f64>> {
+    let p = degree;
+    let max = max_order.min(p);
+    let mut ders = vec![vec![0.0; p + 1]; max_order + 1];
+    let mut base = Vec::new();
+    basis_funs_into(p, knots, t, k, &mut base);
+    ders[0][..=p].copy_from_slice(&base[..=p]);
+    if max >= 1 {
+        let mut table1 = Vec::new();
+        basis_funs_into(p - 1, knots, t, k, &mut table1);
+        let low1 = k + 1 - p;
+        let n1 = |index: usize| -> f64 {
+            if index >= low1 && index < low1 + table1.len() {
+                table1[index - low1]
+            } else {
+                0.0
+            }
+        };
+        let mut table2 = Vec::new();
+        if max >= 2 && p >= 2 {
+            basis_funs_into(p - 2, knots, t, k, &mut table2);
+        }
+        let low2 = k + 2 - p;
+        let n2 = |index: usize| -> f64 {
+            if index >= low2 && index < low2 + table2.len() {
+                table2[index - low2]
+            } else {
+                0.0
+            }
+        };
+        let denom_p = |index: usize| -> f64 {
+            if index + p >= knots.len() {
+                return 0.0;
+            }
+            let d = knots[index + p] - knots[index];
+            if d > 0.0 { d } else { 0.0 }
+        };
+        let t_value = |index: usize| -> f64 {
+            let d = denom_p(index);
+            if d > 0.0 { n1(index) / d } else { 0.0 }
+        };
+        let t_prime = |index: usize| -> f64 {
+            if p < 2 {
+                return 0.0;
+            }
+            let d = denom_p(index);
+            if d <= 0.0 {
+                return 0.0;
+            }
+            let left = {
+                let den = knots[index + p - 1] - knots[index];
+                if den > 0.0 { n2(index) / den } else { 0.0 }
+            };
+            let right = {
+                let den = knots[index + p] - knots[index + 1];
+                if den > 0.0 { n2(index + 1) / den } else { 0.0 }
+            };
+            ((p - 1) as f64 * (left - right)) / d
+        };
+        for (j, value) in ders[1].iter_mut().enumerate().take(p + 1) {
+            let i = k - p + j;
+            *value = p as f64 * (t_value(i) - t_value(i + 1));
+        }
+        if max >= 2 {
+            for (j, value) in ders[2].iter_mut().enumerate().take(p + 1) {
+                let i = k - p + j;
+                *value = p as f64 * (t_prime(i) - t_prime(i + 1));
+            }
+        }
+    }
+    ders
 }
 
 /// The controls in HOMOGENEOUS form `(w*x, w*y, w*z, w)` — the space the
 /// knot-operation blends are exact in for rational carriers.
 fn homogeneous_controls(controls: &[Vector4<f64>]) -> Vec<Vector4<f64>> {
     controls.iter().map(homogeneous).collect()
-}
-
-/// Homogeneous lift relative to `origin`: `(w*(x-ox), w*(y-oy), w*(z-oz), w)`.
-/// Deriving in this frame keeps a collapsed control line's zero partial
-/// exact instead of leaving the rounding residue of cancelling absolute
-/// coordinates.
-fn centered_homogeneous(c: &Vector4<f64>, origin: Point3<f64>) -> Vector4<f64> {
-    Vector4::new(
-        c.w * (c.x - origin.x),
-        c.w * (c.y - origin.y),
-        c.w * (c.z - origin.z),
-        c.w,
-    )
 }
 
 /// Window offset holding the largest basis value; ties keep the first.
@@ -934,61 +1082,6 @@ fn elevate_line(
             Ok(line.controls().to_vec())
         }
     }
-}
-
-/// Homogeneous point: basis values times the lifted control window, summed in
-/// fixed ascending order (determinism, 5.3).
-fn homogeneous_at(
-    degree: usize,
-    knots: &[f64],
-    controls: &[Vector4<f64>],
-    t: f64,
-    k: usize,
-) -> Vector4<f64> {
-    let basis = basis_funs(degree, knots, t, k);
-    let mut h = Vector4::zeros();
-    for (offset, &coeff) in basis.iter().enumerate() {
-        h += coeff * homogeneous(&controls[k - degree + offset]);
-    }
-    h
-}
-
-/// Homogeneous derivative of the collapse of `controls` at `t` over the
-/// window `k` (the A1.7 subtable on the p-1 basis — the same construction
-/// [`BSplineCurve::derivative`] runs, factored for the tensor-product
-/// evaluations).
-fn derivative_at(
-    degree: usize,
-    knots: &[f64],
-    controls: &[Vector4<f64>],
-    t: f64,
-    k: usize,
-    origin: Point3<f64>,
-) -> Vector4<f64> {
-    let sub = basis_funs(degree - 1, knots, t, k);
-    let p = degree as f64;
-    let mut d_weights = vec![0.0; degree + 1];
-    for j in 0..=degree {
-        let i = k - degree + j;
-        let denom_left = knots[i + degree] - knots[i];
-        let term_left = if denom_left > 0.0 && j >= 1 {
-            sub[j - 1] / denom_left
-        } else {
-            0.0
-        };
-        let denom_right = knots[i + degree + 1] - knots[i + 1];
-        let term_right = if denom_right > 0.0 && j < degree {
-            sub[j] / denom_right
-        } else {
-            0.0
-        };
-        d_weights[j] = p * (term_left - term_right);
-    }
-    let mut d = Vector4::zeros();
-    for (j, &dn) in d_weights.iter().enumerate() {
-        d += dn * centered_homogeneous(&controls[k - degree + j], origin);
-    }
-    d
 }
 
 impl BSplineCurve {
@@ -1388,20 +1481,214 @@ impl BSplineSurface {
             return Err(GeomError::OutOfDomain);
         }
         let ku = span(&self.knots_u, self.n_u, self.degree_u, u);
-        let mut row = Vec::with_capacity(self.n_v);
-        for j in 0..self.n_v {
-            let cells = &self.controls[j * self.n_u..(j + 1) * self.n_u];
-            row.push(homogeneous_at(self.degree_u, &self.knots_u, cells, u, ku));
-        }
-        // The row entries are already in homogeneous form (the u collapse
-        // lifted them): a plain basis sum, no further lift.
         let kv = span(&self.knots_v, self.n_v, self.degree_v, v);
-        let values = basis_funs(self.degree_v, &self.knots_v, v, kv);
-        let mut h = Vector4::zeros();
-        for (offset, &b) in values.iter().enumerate() {
-            h += b * row[kv - self.degree_v + offset];
+        let u_start = ku - self.degree_u;
+        let v_start = kv - self.degree_v;
+        if self.degree_u < BASIS_STACK && self.degree_v < BASIS_STACK {
+            let mut basis_u = [0.0; BASIS_STACK];
+            let mut basis_v = [0.0; BASIS_STACK];
+            basis_funs_slice(self.degree_u, &self.knots_u, u, ku, &mut basis_u);
+            basis_funs_slice(self.degree_v, &self.knots_v, v, kv, &mut basis_v);
+            return Ok(self.point_from_bases(
+                u_start,
+                v_start,
+                &basis_u[..=self.degree_u],
+                &basis_v[..=self.degree_v],
+            ));
         }
-        Ok(Point3::new(h.x / h.w, h.y / h.w, h.z / h.w))
+        let mut basis_u = Vec::new();
+        let mut basis_v = Vec::new();
+        basis_funs_into(self.degree_u, &self.knots_u, u, ku, &mut basis_u);
+        basis_funs_into(self.degree_v, &self.knots_v, v, kv, &mut basis_v);
+        Ok(self.point_from_bases(u_start, v_start, &basis_u, &basis_v))
+    }
+
+    fn point_from_bases(
+        &self,
+        u_start: usize,
+        v_start: usize,
+        basis_u: &[f64],
+        basis_v: &[f64],
+    ) -> Point3<f64> {
+        let (mut x, mut y, mut z, mut w) = (0.0, 0.0, 0.0, 0.0);
+        for (ov, &bv) in basis_v.iter().enumerate() {
+            let row = (v_start + ov) * self.n_u + u_start;
+            for (ou, &bu) in basis_u.iter().enumerate() {
+                let c = &self.controls[row + ou];
+                let coeff = bu * bv;
+                let hw = coeff * c.w;
+                x += hw * c.x;
+                y += hw * c.y;
+                z += hw * c.z;
+                w += hw;
+            }
+        }
+        Point3::new(x / w, y / w, z / w)
+    }
+
+    /// Position and the two first partials in a single tensor-product pass.
+    pub fn point_and_derivatives(&self, u: f64, v: f64) -> Result<PointAndPartials, GeomError> {
+        let (u, v) = self.wrap_parameters(u, v);
+        let ((u0, u1), (v0, v1)) = self.domain();
+        if !(u0..=u1).contains(&u) || !(v0..=v1).contains(&v) {
+            return Err(GeomError::OutOfDomain);
+        }
+        let ku = span(&self.knots_u, self.n_u, self.degree_u, u);
+        let kv = span(&self.knots_v, self.n_v, self.degree_v, v);
+        let u_start = ku - self.degree_u;
+        let v_start = kv - self.degree_v;
+        if self.degree_u < BASIS_STACK && self.degree_v < BASIS_STACK {
+            let mut basis_u = [0.0; BASIS_STACK];
+            let mut basis_v = [0.0; BASIS_STACK];
+            let mut sub = [0.0; BASIS_STACK];
+            let mut weights_u = [0.0; BASIS_STACK];
+            let mut weights_v = [0.0; BASIS_STACK];
+            basis_funs_slice(self.degree_u, &self.knots_u, u, ku, &mut basis_u);
+            basis_funs_slice(self.degree_v, &self.knots_v, v, kv, &mut basis_v);
+            if self.degree_u > 0 {
+                basis_funs_slice(self.degree_u - 1, &self.knots_u, u, ku, &mut sub);
+                self.derivative_weights(
+                    self.degree_u,
+                    &self.knots_u,
+                    ku,
+                    &sub[..self.degree_u],
+                    &mut weights_u[..=self.degree_u],
+                );
+            }
+            if self.degree_v > 0 {
+                basis_funs_slice(self.degree_v - 1, &self.knots_v, v, kv, &mut sub);
+                self.derivative_weights(
+                    self.degree_v,
+                    &self.knots_v,
+                    kv,
+                    &sub[..self.degree_v],
+                    &mut weights_v[..=self.degree_v],
+                );
+            }
+            return Ok(self.point_and_derivatives_from_bases(
+                u_start,
+                v_start,
+                &basis_u[..=self.degree_u],
+                &basis_v[..=self.degree_v],
+                &weights_u[..=self.degree_u],
+                &weights_v[..=self.degree_v],
+            ));
+        }
+        let mut basis_u = Vec::new();
+        let mut basis_v = Vec::new();
+        basis_funs_into(self.degree_u, &self.knots_u, u, ku, &mut basis_u);
+        basis_funs_into(self.degree_v, &self.knots_v, v, kv, &mut basis_v);
+        let mut sub = Vec::new();
+        let mut weights_u = vec![0.0; self.degree_u + 1];
+        if self.degree_u > 0 {
+            basis_funs_into(self.degree_u - 1, &self.knots_u, u, ku, &mut sub);
+            self.derivative_weights(self.degree_u, &self.knots_u, ku, &sub, &mut weights_u);
+        }
+        let mut weights_v = vec![0.0; self.degree_v + 1];
+        if self.degree_v > 0 {
+            basis_funs_into(self.degree_v - 1, &self.knots_v, v, kv, &mut sub);
+            self.derivative_weights(self.degree_v, &self.knots_v, kv, &sub, &mut weights_v);
+        }
+        Ok(self.point_and_derivatives_from_bases(
+            u_start, v_start, &basis_u, &basis_v, &weights_u, &weights_v,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn point_and_derivatives_from_bases(
+        &self,
+        u_start: usize,
+        v_start: usize,
+        basis_u: &[f64],
+        basis_v: &[f64],
+        weights_u: &[f64],
+        weights_v: &[f64],
+    ) -> (Point3<f64>, Vector3<f64>, Vector3<f64>) {
+        let peak_u = basis_peak(basis_u);
+        let peak_v = basis_peak(basis_v);
+        let origin_control = &self.controls[(v_start + peak_v) * self.n_u + u_start + peak_u];
+        let origin = Point3::new(origin_control.x, origin_control.y, origin_control.z);
+        let (mut px, mut py, mut pz, mut pw) = (0.0, 0.0, 0.0, 0.0);
+        let (mut ux, mut uy, mut uz, mut uw) = (0.0, 0.0, 0.0, 0.0);
+        let (mut vx, mut vy, mut vz, mut vw) = (0.0, 0.0, 0.0, 0.0);
+        for (ov, &bv) in basis_v.iter().enumerate() {
+            let row = (v_start + ov) * self.n_u + u_start;
+            let wv = weights_v[ov];
+            for (ou, &bu) in basis_u.iter().enumerate() {
+                let c = &self.controls[row + ou];
+                let cx = c.w * (c.x - origin.x);
+                let cy = c.w * (c.y - origin.y);
+                let cz = c.w * (c.z - origin.z);
+                let cw = c.w;
+                let cp = bu * bv;
+                px += cp * cx;
+                py += cp * cy;
+                pz += cp * cz;
+                pw += cp * cw;
+                let cu = weights_u[ou] * bv;
+                ux += cu * cx;
+                uy += cu * cy;
+                uz += cu * cz;
+                uw += cu * cw;
+                let cv = bu * wv;
+                vx += cv * cx;
+                vy += cv * cy;
+                vz += cv * cz;
+                vw += cv * cw;
+            }
+        }
+        let rx = px / pw;
+        let ry = py / pw;
+        let rz = pz / pw;
+        let d1 = Vector3::new(
+            (ux - rx * uw) / pw,
+            (uy - ry * uw) / pw,
+            (uz - rz * uw) / pw,
+        );
+        let d2 = Vector3::new(
+            (vx - rx * vw) / pw,
+            (vy - ry * vw) / pw,
+            (vz - rz * vw) / pw,
+        );
+        (
+            Point3::new(origin.x + rx, origin.y + ry, origin.z + rz),
+            d1,
+            d2,
+        )
+    }
+
+    /// The two first partials `(dS/du, dS/dv)` in a single tensor-product
+    /// pass; the quotient rule uses the same centered homogeneous collapse
+    /// as the one-direction accessors.
+    pub fn derivatives(&self, u: f64, v: f64) -> Result<(Vector3<f64>, Vector3<f64>), GeomError> {
+        self.point_and_derivatives(u, v).map(|(_, du, dv)| (du, dv))
+    }
+
+    fn derivative_weights(
+        &self,
+        degree: usize,
+        knots: &[f64],
+        k: usize,
+        sub: &[f64],
+        weights: &mut [f64],
+    ) {
+        let p = degree as f64;
+        for (j, weight) in weights.iter_mut().enumerate() {
+            let i = k - degree + j;
+            let denom_left = knots[i + degree] - knots[i];
+            let term_left = if denom_left > 0.0 && j >= 1 {
+                sub[j - 1] / denom_left
+            } else {
+                0.0
+            };
+            let denom_right = knots[i + degree + 1] - knots[i + 1];
+            let term_right = if denom_right > 0.0 && j < degree {
+                sub[j] / denom_right
+            } else {
+                0.0
+            };
+            *weight = p * (term_left - term_right);
+        }
     }
 
     /// `dS/du` through the quotient rule on the tensor-product collapse:
@@ -1409,72 +1696,12 @@ impl BSplineSurface {
     /// the same arm [`BSplineCurve::derivative`] runs), then the v
     /// direction collapses with plain basis values.
     pub fn u_derivative(&self, u: f64, v: f64) -> Result<Vector3<f64>, GeomError> {
-        let (u, v) = self.wrap_parameters(u, v);
-        let ((u0, u1), (v0, v1)) = self.domain();
-        if !(u0..=u1).contains(&u) || !(v0..=v1).contains(&v) {
-            return Err(GeomError::OutOfDomain);
-        }
-        let ku = span(&self.knots_u, self.n_u, self.degree_u, u);
-        let kv = span(&self.knots_v, self.n_v, self.degree_v, v);
-        let basis_u = basis_funs(self.degree_u, &self.knots_u, u, ku);
-        let basis_v = basis_funs(self.degree_v, &self.knots_v, v, kv);
-        let origin = self.window_origin(&basis_u, ku, &basis_v, kv);
-        let mut row = Vec::with_capacity(self.n_v);
-        for j in 0..self.n_v {
-            let cells = &self.controls[j * self.n_u..(j + 1) * self.n_u];
-            row.push(derivative_at(
-                self.degree_u,
-                &self.knots_u,
-                cells,
-                u,
-                ku,
-                origin,
-            ));
-        }
-        // The row entries carry the derivative IN HOMOGENEOUS form already
-        // (the w slot holds W_u): a plain basis sum, no further lift.
-        let mut a_u = Vector4::zeros();
-        for (offset, &b) in basis_v.iter().enumerate() {
-            a_u += b * row[kv - self.degree_v + offset];
-        }
-        let a = self.homogeneous_centered(u, v, ku, kv, origin);
-        let s = a.xyz() / a.w;
-        Ok((a_u.xyz() - s * a_u.w) / a.w)
+        self.derivatives(u, v).map(|(du, _)| du)
     }
 
     /// `dS/dv` — the transpose of [`BSplineSurface::u_derivative`].
     pub fn v_derivative(&self, u: f64, v: f64) -> Result<Vector3<f64>, GeomError> {
-        let (u, v) = self.wrap_parameters(u, v);
-        let ((u0, u1), (v0, v1)) = self.domain();
-        if !(u0..=u1).contains(&u) || !(v0..=v1).contains(&v) {
-            return Err(GeomError::OutOfDomain);
-        }
-        let ku = span(&self.knots_u, self.n_u, self.degree_u, u);
-        let kv = span(&self.knots_v, self.n_v, self.degree_v, v);
-        let basis_u = basis_funs(self.degree_u, &self.knots_u, u, ku);
-        let basis_v = basis_funs(self.degree_v, &self.knots_v, v, kv);
-        let origin = self.window_origin(&basis_u, ku, &basis_v, kv);
-        let mut column = Vec::with_capacity(self.n_u);
-        for i in 0..self.n_u {
-            let cells: Vec<Vector4<f64>> = (0..self.n_v)
-                .map(|j| self.controls[j * self.n_u + i])
-                .collect();
-            column.push(derivative_at(
-                self.degree_v,
-                &self.knots_v,
-                &cells,
-                v,
-                kv,
-                origin,
-            ));
-        }
-        let mut a_v = Vector4::zeros();
-        for (offset, &b) in basis_u.iter().enumerate() {
-            a_v += b * column[ku - self.degree_u + offset];
-        }
-        let a = self.homogeneous_centered(u, v, ku, kv, origin);
-        let s = a.xyz() / a.w;
-        Ok((a_v.xyz() - s * a_v.w) / a.w)
+        self.derivatives(u, v).map(|(_, dv)| dv)
     }
 
     /// The exact iso curve at fixed `u = u0` (the reference's u-iso):
@@ -1590,47 +1817,6 @@ impl BSplineSurface {
         self.knots_v = knots.ok_or(GeomError::CountsMismatch)?;
         self.n_v = new_n_v;
         Ok(())
-    }
-
-    /// The homogeneous double collapse in the frame centred at `origin`:
-    /// the tensor basis sum with each lifted control shifted by the origin.
-    fn homogeneous_centered(
-        &self,
-        u: f64,
-        v: f64,
-        ku: usize,
-        kv: usize,
-        origin: Point3<f64>,
-    ) -> Vector4<f64> {
-        let basis_u = basis_funs(self.degree_u, &self.knots_u, u, ku);
-        let mut row = Vec::with_capacity(self.n_v);
-        for j in 0..self.n_v {
-            let cells = &self.controls[j * self.n_u..(j + 1) * self.n_u];
-            let mut h = Vector4::zeros();
-            for (offset, &b) in basis_u.iter().enumerate() {
-                h += b * centered_homogeneous(&cells[ku - self.degree_u + offset], origin);
-            }
-            row.push(h);
-        }
-        let basis_v = basis_funs(self.degree_v, &self.knots_v, v, kv);
-        let mut h = Vector4::zeros();
-        for (offset, &b) in basis_v.iter().enumerate() {
-            h += b * row[kv - self.degree_v + offset];
-        }
-        h
-    }
-
-    /// A control position inside the active window, picked at the largest
-    /// basis values so the clamped ends land on the boundary control. The
-    /// derivative frame is centred there: at a collapsed boundary line the
-    /// active boundary controls share that origin, so their partial
-    /// vanishes exactly instead of being the rounding residue of a huge
-    /// coordinate sum.
-    fn window_origin(&self, basis_u: &[f64], ku: usize, basis_v: &[f64], kv: usize) -> Point3<f64> {
-        let i = ku - self.degree_u + basis_peak(basis_u);
-        let j = kv - self.degree_v + basis_peak(basis_v);
-        let c = &self.controls[j * self.n_u + i];
-        Point3::new(c.x, c.y, c.z)
     }
 
     /// The surface under a rigid transform: control positions move, weights

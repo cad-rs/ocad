@@ -20,7 +20,7 @@ use ocad_brep::Curve3;
 use ocad_geom::AnalyticSurface;
 use ocad_math::Tolerances;
 
-use crate::domain::{geometric_plane, line_view, plane_view, surface_to_uv};
+use crate::domain::{geometric_plane, line_view, plane_view, surface_to_uv, surface_to_uv_seeded};
 use crate::engine::SplitEngine;
 use crate::ledger::{ContactFf, RowId, RowKind, SectionCurve, SegmentId};
 use crate::pairscan;
@@ -40,7 +40,11 @@ struct Domain {
 
 impl Domain {
     fn uv_of_point(&self, p: Point3<f64>) -> Option<(f64, f64)> {
-        let (mut u, v) = surface_to_uv(&self.surface, p).ok()?;
+        self.uv_of_point_seeded(p, None)
+    }
+
+    fn uv_of_point_seeded(&self, p: Point3<f64>, seed: Option<(f64, f64)>) -> Option<(f64, f64)> {
+        let (mut u, v) = surface_to_uv_seeded(&self.surface, p, seed).ok()?;
         if !self.u_periodic
             && matches!(
                 self.surface,
@@ -70,28 +74,91 @@ impl Domain {
     }
 }
 
+/// Per-face evaluation cache shared across all pair marches against the
+/// same carrier: the seed lattice and early walk samples repeat across
+/// pairs, so point and derivative evaluation runs once per parameter.
+type EvalKey = (u64, u64);
+type EvalValue = (Point3<f64>, nalgebra::Vector3<f64>, nalgebra::Vector3<f64>);
+
+#[derive(Default)]
+struct SurfaceEvalCache {
+    points: std::cell::RefCell<std::collections::BTreeMap<EvalKey, Point3<f64>>>,
+    evals: std::cell::RefCell<std::collections::BTreeMap<EvalKey, EvalValue>>,
+}
+
+impl SurfaceEvalCache {
+    fn point(&self, u: f64, v: f64) -> Option<Point3<f64>> {
+        self.points
+            .borrow()
+            .get(&(u.to_bits(), v.to_bits()))
+            .copied()
+    }
+
+    fn eval(&self, u: f64, v: f64) -> Option<EvalValue> {
+        self.evals
+            .borrow()
+            .get(&(u.to_bits(), v.to_bits()))
+            .copied()
+    }
+
+    fn insert_point(&self, u: f64, v: f64, p: Point3<f64>) {
+        self.points
+            .borrow_mut()
+            .insert((u.to_bits(), v.to_bits()), p);
+    }
+
+    fn insert_eval(
+        &self,
+        u: f64,
+        v: f64,
+        p: Point3<f64>,
+        du: nalgebra::Vector3<f64>,
+        dv: nalgebra::Vector3<f64>,
+    ) {
+        let key = (u.to_bits(), v.to_bits());
+        self.evals.borrow_mut().insert(key, (p, du, dv));
+        self.points.borrow_mut().insert(key, p);
+    }
+}
+
 /// Parametric view of a B-rep surface face for the marching tiers.
 struct FfPort<'a> {
     surface: &'a ocad_brep::Surface,
     win: ((f64, f64), (f64, f64)),
     caller_window: bool,
+    eval_cache: Option<&'a SurfaceEvalCache>,
 }
 
 impl<'a> FfPort<'a> {
-    fn new(surface: &'a ocad_brep::Surface, dom: &Domain) -> Self {
+    fn new(
+        surface: &'a ocad_brep::Surface,
+        dom: &Domain,
+        eval_cache: Option<&'a SurfaceEvalCache>,
+    ) -> Self {
         Self {
             surface,
             win: ((dom.u0, dom.u1), (dom.v0, dom.v1)),
             caller_window: true,
+            eval_cache,
         }
     }
 }
 
 impl ocad_geomalgo::ParamSurface for FfPort<'_> {
     fn point(&self, u: f64, v: f64) -> Result<Point3<f64>, ocad_geom::GeomError> {
-        self.surface
+        if let Some(cache) = self.eval_cache
+            && let Some(p) = cache.point(u, v)
+        {
+            return Ok(p);
+        }
+        let p = self
+            .surface
             .point(u, v)
-            .map_err(|_| ocad_geom::GeomError::OutOfDomain)
+            .map_err(|_| ocad_geom::GeomError::OutOfDomain)?;
+        if let Some(cache) = self.eval_cache {
+            cache.insert_point(u, v, p);
+        }
+        Ok(p)
     }
 
     fn derivatives(
@@ -99,9 +166,32 @@ impl ocad_geomalgo::ParamSurface for FfPort<'_> {
         u: f64,
         v: f64,
     ) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>), ocad_geom::GeomError> {
-        self.surface
+        if let Some(cache) = self.eval_cache
+            && let Some((_, du, dv)) = cache.eval(u, v)
+        {
+            return Ok((du, dv));
+        }
+        let (du, dv) = self
+            .surface
             .derivatives(u, v)
-            .map_err(|_| ocad_geom::GeomError::OutOfDomain)
+            .map_err(|_| ocad_geom::GeomError::OutOfDomain)?;
+        Ok((du, dv))
+    }
+
+    fn point_and_derivatives(&self, u: f64, v: f64) -> Result<EvalValue, ocad_geom::GeomError> {
+        if let Some(cache) = self.eval_cache
+            && let Some(eval) = cache.eval(u, v)
+        {
+            return Ok(eval);
+        }
+        let (p, du, dv) = self
+            .surface
+            .point_and_derivatives(u, v)
+            .map_err(|_| ocad_geom::GeomError::OutOfDomain)?;
+        if let Some(cache) = self.eval_cache {
+            cache.insert_eval(u, v, p, du, dv);
+        }
+        Ok((p, du, dv))
     }
 
     fn window(&self) -> ((f64, f64), (f64, f64)) {
@@ -118,7 +208,7 @@ impl ocad_geomalgo::ParamSurface for FfPort<'_> {
         };
         let u = mid(self.win.0);
         let v = mid(self.win.1);
-        self.surface.point(u, v).unwrap_or(Point3::origin())
+        self.point(u, v).unwrap_or(Point3::origin())
     }
 
     fn extent_hint(&self) -> f64 {
@@ -134,10 +224,7 @@ impl ocad_geomalgo::ParamSurface for FfPort<'_> {
         let mut reach = 1.0f64;
         for i in 0..=4 {
             for j in 0..=4 {
-                if let Ok(p) = self
-                    .surface
-                    .point(at(i as f64 / 4.0, u0, u1), at(j as f64 / 4.0, v0, v1))
-                {
+                if let Ok(p) = self.point(at(i as f64 / 4.0, u0, u1), at(j as f64 / 4.0, v0, v1)) {
                     reach = reach.max((p - anchor).norm());
                 }
             }
@@ -325,10 +412,13 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
             let mut vmax = f64::NEG_INFINITY;
             for u in &uses {
                 let eg = body.edge(u.edge).ok()?;
+                let mut seed = None;
                 for i in 0..=32 {
                     let t = eg.range.0 + (eg.range.1 - eg.range.0) * (i as f64) / 32.0;
                     let p = eg.curve.point(t).ok()?;
-                    let (_, v) = surface_to_uv(&geo.surface, p).ok()?;
+                    let uv = surface_to_uv_seeded(&geo.surface, p, seed).ok()?;
+                    seed = Some(uv);
+                    let (_, v) = uv;
                     vmin = vmin.min(v);
                     vmax = vmax.max(v);
                 }
@@ -366,10 +456,12 @@ fn raw_face_domain(engine: &SplitEngine, face_row: RowId) -> Option<Domain> {
             );
             for u in &uses {
                 let eg = body.edge(u.edge).ok()?;
+                let mut seed = None;
                 for i in 0..=32 {
                     let t = eg.range.0 + (eg.range.1 - eg.range.0) * (i as f64) / 32.0;
                     let p = eg.curve.point(t).ok()?;
-                    let (uu, vv) = surface_to_uv(&geo.surface, p).ok()?;
+                    let (uu, vv) = surface_to_uv_seeded(&geo.surface, p, seed).ok()?;
+                    seed = Some((uu, vv));
                     if u_periodic_surface {
                         us.push(uu);
                         vmin = vmin.min(vv);
@@ -608,9 +700,14 @@ impl FfCurve {
     }
 }
 
-fn uv_of(curve: &FfCurve, dom: &Domain, t: f64) -> Option<(f64, f64)> {
+fn uv_of_seeded(
+    curve: &FfCurve,
+    dom: &Domain,
+    t: f64,
+    seed: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
     let p = curve.point(t)?;
-    dom.uv_of_point(p)
+    dom.uv_of_point_seeded(p, seed)
 }
 
 fn in_rect(dom: &Domain, u: f64, v: f64, eps: f64) -> bool {
@@ -627,14 +724,13 @@ fn bisect_sign(
     mut b: f64,
     fa: f64,
 ) -> Option<f64> {
-    let eval = |t: f64| -> Option<f64> {
-        let (u, v) = uv_of(curve, dom, t)?;
-        Some((if axis == 0 { u } else { v }) - bound)
-    };
     let mut fa = fa;
+    let mut seed = None;
     for _ in 0..70 {
         let m = 0.5 * (a + b);
-        let fm = eval(m)?;
+        let (u, v) = uv_of_seeded(curve, dom, m, seed)?;
+        seed = Some((u, v));
+        let fm = (if axis == 0 { u } else { v }) - bound;
         if (fm <= 0.0) == (fa <= 0.0) {
             a = m;
             fa = fm;
@@ -657,8 +753,10 @@ fn refine_touch(
     a: f64,
     b: f64,
 ) -> Option<(f64, f64)> {
-    let f = |t: f64| -> Option<f64> {
-        let (u, v) = uv_of(curve, dom, t)?;
+    let mut seed = None;
+    let mut f = |t: f64| -> Option<f64> {
+        let (u, v) = uv_of_seeded(curve, dom, t, seed)?;
+        seed = Some((u, v));
         Some(((if axis == 0 { u } else { v }) - bound).abs())
     };
     let phi = 0.6180339887498949;
@@ -706,14 +804,24 @@ fn boundary_cuts(
     for dom in domains {
         let mut ts = Vec::with_capacity(n + 1);
         let mut uvs: Vec<Option<(f64, f64)>> = Vec::with_capacity(n + 1);
+        let mut seed = None;
         for i in 0..=n {
             let t = t0 + (t1 - t0) * (i as f64) / (n as f64);
             ts.push(t);
-            uvs.push(uv_of(curve, dom, t));
+            let uv = uv_of_seeded(curve, dom, t, seed);
+            if uv.is_some() {
+                seed = uv;
+            }
+            uvs.push(uv);
         }
         if dom.u_periodic {
-            let seam = |t: f64| -> Option<f64> {
-                let (u, _) = uv_of(curve, dom, t)?;
+            let mut seam_seed = None;
+            let mut seam = |t: f64| -> Option<f64> {
+                let uv = uv_of_seeded(curve, dom, t, seam_seed);
+                if uv.is_some() {
+                    seam_seed = uv;
+                }
+                let (u, _) = uv?;
                 Some(if u > std::f64::consts::PI { u - TAU } else { u })
             };
             let svals: Vec<Option<f64>> = uvs
@@ -880,19 +988,23 @@ fn clip_curve(
         domains.push(d2);
     }
     let cuts = boundary_cuts(curve, &domains, t0, t1, merge_tol, intrinsic);
-    let inside_at = |t: f64| -> bool {
+    let mut seed1 = None;
+    let mut seed2 = None;
+    let mut inside_at = |t: f64| -> bool {
         if use_d1 {
-            let Some((u1, v1)) = uv_of(curve, d1, t) else {
+            let Some((u1, v1)) = uv_of_seeded(curve, d1, t, seed1) else {
                 return false;
             };
+            seed1 = Some((u1, v1));
             if !in_rect(d1, u1, v1, eps_uv) {
                 return false;
             }
         }
         if use_d2 {
-            let Some((u2, v2)) = uv_of(curve, d2, t) else {
+            let Some((u2, v2)) = uv_of_seeded(curve, d2, t, seed2) else {
                 return false;
             };
+            seed2 = Some((u2, v2));
             if !in_rect(d2, u2, v2, eps_uv) {
                 return false;
             }
@@ -1239,10 +1351,12 @@ fn spline_section_curves(
     engine: &SplitEngine,
     f1: RowId,
     f2: RowId,
-    surface1: &ocad_brep::Surface,
-    surface2: &ocad_brep::Surface,
+    surfaces: (&ocad_brep::Surface, &ocad_brep::Surface),
     fuzzy: f64,
+    domains: &std::collections::BTreeMap<RowId, Option<Domain>>,
+    caches: Option<(&SurfaceEvalCache, &SurfaceEvalCache)>,
 ) -> Vec<SectionCurve> {
+    let (surface1, surface2) = surfaces;
     let tol1 = engine.table.tolerance_of(f1);
     let tol2 = engine.table.tolerance_of(f2);
     let tol_f1 = tol1 + fuzzy * 0.5;
@@ -1250,11 +1364,18 @@ fn spline_section_curves(
     let my_tol = tol_f1 + tol_f2;
     let curve_tol = tol1.max(tol2);
     let tang_tol = tol_f1.max(tol_f2);
-    let (Some(d1), Some(d2)) = (raw_face_domain(engine, f1), raw_face_domain(engine, f2)) else {
+    let (Some(d1), Some(d2)) = (
+        domains.get(&f1).and_then(|d| d.as_ref()),
+        domains.get(&f2).and_then(|d| d.as_ref()),
+    ) else {
         return Vec::new();
     };
-    let port1 = FfPort::new(surface1, &d1);
-    let port2 = FfPort::new(surface2, &d2);
+    let (cache1, cache2) = match caches {
+        Some((c1, c2)) => (Some(c1), Some(c2)),
+        None => (None, None),
+    };
+    let port1 = FfPort::new(surface1, d1, cache1);
+    let port2 = FfPort::new(surface2, d2, cache2);
     let tols = Tolerances {
         linear: my_tol,
         angular: 1.0e-12,
@@ -1296,8 +1417,8 @@ fn spline_section_curves(
         }
         let pieces = clip_curve(
             &fc,
-            &d1,
-            &d2,
+            d1,
+            d2,
             world,
             eps_uv,
             my_tol.max(1.0e-9),
@@ -1605,6 +1726,7 @@ fn planar_spline_section_curves(
     surface1: &ocad_brep::Surface,
     surface2: &ocad_brep::Surface,
     fuzzy: f64,
+    domains: &std::collections::BTreeMap<RowId, Option<Domain>>,
 ) -> Vec<SectionCurve> {
     let (Some(p1), Some(p2)) = (geometric_plane(surface1), geometric_plane(surface2)) else {
         return Vec::new();
@@ -1614,7 +1736,10 @@ fn planar_spline_section_curves(
     // Converted spline patches carry the lifted pair tolerance.
     let curve_tol = tol1.max(tol2).max(5.0e-6);
     let tang_tol = (tol1 + fuzzy * 0.5).max(tol2 + fuzzy * 0.5);
-    let (Some(d1), Some(d2)) = (raw_face_domain(engine, f1), raw_face_domain(engine, f2)) else {
+    let (Some(d1), Some(d2)) = (
+        domains.get(&f1).and_then(|d| d.as_ref()),
+        domains.get(&f2).and_then(|d| d.as_ref()),
+    ) else {
         return Vec::new();
     };
     let n1 = p1.normal();
@@ -1628,9 +1753,9 @@ fn planar_spline_section_curves(
         let spline1 = matches!(surface1, ocad_brep::Surface::Spline(_));
         let spline2 = matches!(surface2, ocad_brep::Surface::Spline(_));
         return if spline2 || !spline1 {
-            coplanar_boundary_curves(engine, f2, &d1, curve_tol, tang_tol)
+            coplanar_boundary_curves(engine, f2, d1, curve_tol, tang_tol)
         } else {
-            coplanar_boundary_curves(engine, f1, &d2, curve_tol, tang_tol)
+            coplanar_boundary_curves(engine, f1, d2, curve_tol, tang_tol)
         };
     }
     let d = cross / cross_norm;
@@ -1641,8 +1766,8 @@ fn planar_spline_section_curves(
         return Vec::new();
     };
     let (Some((a1, b1)), Some((a2, b2))) = (
-        clip_line_to_domain(&line, &d1),
-        clip_line_to_domain(&line, &d2),
+        clip_line_to_domain(&line, d1),
+        clip_line_to_domain(&line, d2),
     ) else {
         return Vec::new();
     };
@@ -1697,6 +1822,17 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
     if pairs.is_empty() {
         return;
     }
+    let mut domains: std::collections::BTreeMap<RowId, Option<Domain>> =
+        std::collections::BTreeMap::new();
+    let mut eval_caches: std::collections::BTreeMap<RowId, std::rc::Rc<SurfaceEvalCache>> =
+        std::collections::BTreeMap::new();
+    for &(f1, f2) in &pairs {
+        for f in [f1, f2] {
+            domains
+                .entry(f)
+                .or_insert_with(|| raw_face_domain(engine, f));
+        }
+    }
     for (f1, f2) in pairs {
         let mut contact = ContactFf {
             f1,
@@ -1732,12 +1868,23 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
             || generic1
             || generic2
         {
-            let curves =
-                if geometric_plane(&surface1).is_some() && geometric_plane(&surface2).is_some() {
-                    planar_spline_section_curves(engine, f1, f2, &surface1, &surface2, fuzzy)
-                } else {
-                    spline_section_curves(engine, f1, f2, &surface1, &surface2, fuzzy)
-                };
+            let curves = if geometric_plane(&surface1).is_some()
+                && geometric_plane(&surface2).is_some()
+            {
+                planar_spline_section_curves(engine, f1, f2, &surface1, &surface2, fuzzy, &domains)
+            } else {
+                let cache1 = eval_caches.entry(f1).or_default().clone();
+                let cache2 = eval_caches.entry(f2).or_default().clone();
+                spline_section_curves(
+                    engine,
+                    f1,
+                    f2,
+                    (&surface1, &surface2),
+                    fuzzy,
+                    &domains,
+                    Some((cache1.as_ref(), cache2.as_ref())),
+                )
+            };
             record_ff_curves(engine, f1, f2, &mut contact, curves);
             engine.table.contacts_ff_mut().push(contact);
             continue;
@@ -1756,9 +1903,10 @@ pub(crate) fn run_ff(engine: &mut SplitEngine) {
             engine.table.contacts_ff_mut().push(contact);
             continue;
         }
-        let (Some(mut d1), Some(mut d2)) =
-            (raw_face_domain(engine, f1), raw_face_domain(engine, f2))
-        else {
+        let (Some(mut d1), Some(mut d2)) = (
+            domains.get(&f1).and_then(|d| d.as_ref()).cloned(),
+            domains.get(&f2).and_then(|d| d.as_ref()).cloned(),
+        ) else {
             engine.table.contacts_ff_mut().push(contact);
             continue;
         };

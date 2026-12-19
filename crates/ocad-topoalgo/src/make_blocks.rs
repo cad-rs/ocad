@@ -17,7 +17,7 @@ use ocad_brep::{Curve3, Surface};
 use ocad_geom::AnalyticSurface;
 use ocad_math::Tolerances;
 
-use crate::domain::{DomainSide, point_in_domain, surface_to_uv, uv_to_surface_point};
+use crate::domain::{DomainSide, FaceDomainCache, surface_to_uv, uv_to_surface_point};
 use crate::engine::SplitEngine;
 use crate::ledger::{Bounds, NO_EDGE, RowId, RowKind, SegmentId};
 use crate::shrink::{self, CONFUSION, End, P_CONFUSION};
@@ -168,7 +168,13 @@ fn is_spline_curve(curve: &Curve3) -> bool {
 /// Whether `p` lies on `face` within `tol` (its surface projection is
 /// within the tolerance band and its parameter is inside the trimmed
 /// domain, boundary included).
-fn point_on_face(engine: &SplitEngine, face: RowId, p: Point3<f64>, tol: f64) -> bool {
+fn point_on_face(
+    engine: &SplitEngine,
+    domains: &mut [FaceDomainCache; 2],
+    face: RowId,
+    p: Point3<f64>,
+    tol: f64,
+) -> bool {
     let row = engine.table.row(face);
     let Some(body) = engine.row_body(face) else {
         return false;
@@ -189,10 +195,12 @@ fn point_on_face(engine: &SplitEngine, face: RowId, p: Point3<f64>, tol: f64) ->
         linear: tol,
         angular: 1.0e-12,
     };
-    matches!(
-        point_in_domain(body, ocad_topo::FaceId(row.source), u, v, &t),
-        Ok(side) if side != DomainSide::Outside
-    )
+    let side = match row.operand {
+        0 => domains[0].point_in_domain(body, ocad_topo::FaceId(row.source), u, v, &t),
+        1 => domains[1].point_in_domain(body, ocad_topo::FaceId(row.source), u, v, &t),
+        _ => crate::domain::point_in_domain(body, ocad_topo::FaceId(row.source), u, v, &t),
+    };
+    matches!(side, Ok(side) if side != DomainSide::Outside)
 }
 
 /// The surface normal at the projection of `p`.
@@ -482,6 +490,7 @@ fn put_ef_paves_on_curve(
 #[allow(clippy::too_many_arguments)]
 fn put_bound_pave_on_curve(
     engine: &mut SplitEngine,
+    domains: &mut [FaceDomainCache; 2],
     state: &mut CurvePaves,
     f1: RowId,
     f2: RowId,
@@ -506,7 +515,9 @@ fn put_bound_pave_on_curve(
         if j == 1 && is_closed {
             continue;
         }
-        if !point_on_face(engine, f1, p[j], tol_r3d) || !point_on_face(engine, f2, p[j], tol_r3d) {
+        if !point_on_face(engine, domains, f1, p[j], tol_r3d)
+            || !point_on_face(engine, domains, f2, p[j], tol_r3d)
+        {
             continue;
         }
         let mut v = engine.table.push_vertex(p[j], tol_r3d);
@@ -894,8 +905,8 @@ fn is_existing_pave_block(
 /// both trimmed domains within `tol`.
 fn block_valid(
     engine: &SplitEngine,
-    f1: RowId,
-    f2: RowId,
+    domains: &mut [FaceDomainCache; 2],
+    faces: (RowId, RowId),
     curve: &Curve3,
     t1: f64,
     t2: f64,
@@ -905,7 +916,8 @@ fn block_valid(
     let Ok(p) = curve.point(tm) else {
         return false;
     };
-    point_on_face(engine, f1, p, tol) && point_on_face(engine, f2, p, tol)
+    point_on_face(engine, domains, faces.0, p, tol)
+        && point_on_face(engine, domains, faces.1, p, tol)
 }
 
 /// Raises the endpoint vertices of a new section edge to the curve
@@ -1038,7 +1050,12 @@ fn process_existing_bound_vertices(
 }
 
 /// The pave-block creation and section-edge collection of one pair.
-fn process_contact(engine: &mut SplitEngine, ci: usize, state: &mut BuildState) {
+fn process_contact(
+    engine: &mut SplitEngine,
+    ci: usize,
+    state: &mut BuildState,
+    domains: &mut [FaceDomainCache; 2],
+) {
     let contact = engine.table.contacts_ff()[ci].clone();
     if contact.points.is_empty() && contact.curves.is_empty() {
         return;
@@ -1206,7 +1223,15 @@ fn process_contact(engine: &mut SplitEngine, ci: usize, state: &mut BuildState) 
         let mut lbv = Vec::new();
         {
             let st = &mut states[j];
-            put_bound_pave_on_curve(engine, st, contact.f1, contact.f2, &mut mv_bounds, &mut lbv);
+            put_bound_pave_on_curve(
+                engine,
+                domains,
+                st,
+                contact.f1,
+                contact.f2,
+                &mut mv_bounds,
+                &mut lbv,
+            );
         }
         states[j].bound_vertices = lbv;
     }
@@ -1246,7 +1271,15 @@ fn process_contact(engine: &mut SplitEngine, ci: usize, state: &mut BuildState) 
                 continue;
             }
             let (v1, v2) = (a.vertex, b.vertex);
-            if !block_valid(engine, contact.f1, contact.f2, &curve, t1, t2, tol_r3d) {
+            if !block_valid(
+                engine,
+                domains,
+                (contact.f1, contact.f2),
+                &curve,
+                t1,
+                t2,
+                tol_r3d,
+            ) {
                 continue;
             }
             // Shared-edge reuse first.
@@ -1646,7 +1679,11 @@ fn correct_tolerance_of_se(engine: &mut SplitEngine) {
 
 /// Updates the face books with the section segments and touch-point
 /// vertices, and applies the post-treatment vertex merges.
-fn update_face_info(engine: &mut SplitEngine, state: &BuildState) {
+fn update_face_info(
+    engine: &mut SplitEngine,
+    state: &BuildState,
+    domains: &mut [FaceDomainCache; 2],
+) {
     let contacts = engine.table.contacts_ff().to_vec();
     let mut touched: BTreeSet<RowId> = BTreeSet::new();
     for contact in &contacts {
@@ -1725,7 +1762,7 @@ fn update_face_info(engine: &mut SplitEngine, state: &BuildState) {
                     ok = false;
                     break;
                 };
-                if !point_on_face(engine, f, p, tol) {
+                if !point_on_face(engine, domains, f, p, tol) {
                     ok = false;
                     break;
                 }
@@ -1774,7 +1811,7 @@ fn update_pave_blocks(engine: &mut SplitEngine, state: &BuildState) {
 }
 
 /// Distributes the section segments to the other faces they ride on.
-fn put_se_in_other_faces(engine: &mut SplitEngine) {
+fn put_se_in_other_faces(engine: &mut SplitEngine, domains: &mut [FaceDomainCache; 2]) {
     let contacts = engine.table.contacts_ff().to_vec();
     let mut section_sids: Vec<SegmentId> = Vec::new();
     for contact in &contacts {
@@ -1818,7 +1855,10 @@ fn put_se_in_other_faces(engine: &mut SplitEngine) {
                 continue;
             }
             let tol = tol_e.max(engine.table.tolerance_of(f)) + fuzzy;
-            if samples.iter().all(|&p| point_on_face(engine, f, p, tol)) {
+            if samples
+                .iter()
+                .all(|&p| point_on_face(engine, domains, f, p, tol))
+            {
                 engine.table.sides_mut(f).blocks_in.insert(sid);
                 if let Some(gid) = engine.table.group_of(sid) {
                     engine.table.group_append_faces(gid, &[f]);
@@ -1836,6 +1876,7 @@ pub(crate) fn run_make_blocks(engine: &mut SplitEngine) {
         return;
     }
     let mut state = BuildState::default();
+    let mut domains = [FaceDomainCache::new(), FaceDomainCache::new()];
     let nb_ff_prev = engine.table.contacts_ff().len();
     let mut nb_ff = nb_ff_prev;
     let mut recheck: VecDeque<usize> = VecDeque::new();
@@ -1852,7 +1893,7 @@ pub(crate) fn run_make_blocks(engine: &mut SplitEngine) {
         let contact = engine.table.contacts_ff()[cur].clone();
         let nb_c = contact.curves.len();
         let had_blocks_before = state.sections.len();
-        process_contact(engine, cur, &mut state);
+        process_contact(engine, cur, &mut state, &mut domains);
         // Recheck: a curve-pair with no block emitted is queued once.
         if nb_c > 0 && i < nb_ff_prev && state.sections.len() == had_blocks_before {
             // The reference queues every curve pair that has no paves
@@ -1871,9 +1912,9 @@ pub(crate) fn run_make_blocks(engine: &mut SplitEngine) {
     make_sd_vertices_ff(engine, &mut state);
     post_treat_ff(engine, &mut state);
     correct_tolerance_of_se(engine);
-    update_face_info(engine, &state);
+    update_face_info(engine, &state, &mut domains);
     update_pave_blocks(engine, &state);
-    put_se_in_other_faces(engine);
+    put_se_in_other_faces(engine, &mut domains);
 }
 
 #[cfg(test)]

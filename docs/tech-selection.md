@@ -9479,3 +9479,47 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
   `ocad-geomalgo` 97/97、`ocad-topoalgo` 88/88、`ocad-modeling` 28/28、
   `builder_staged` 3/3 通过; 复杂布尔回归 `boptuc_complex` C2/C6/D4/G1/F9
   与 `bcut_complex` F7 通过; `cargo xtask ci` 通过 (结果见提交流水).
+
+---
+
+## 117. 慢案性能修复: 样条求值/反演缓存、线-面网格求交与质量积分 (2026-12-20)
+
+- **根因**: H9 (`bcut_complex/H9`) / F9 (`boptuc_complex/F9`) / D4 / G1 等样条/扫掠重案的耗时集中在重复的高代价几何求值:
+  (1) `BSplineCurve`/`BSplineSurface` 每次求值都分配近似基函数向量, 且
+  `point` 与 `derivatives`/`u_derivative`/`v_derivative` 各跑一遍张量积;
+  (2) 曲面反演(Spline/Extrusion)在曲线采样、UV 折线、域表边界采样、测量
+  节点投影中反复从 8×8 全网格搜索, 相邻样本不延续参数;
+  (3) 点分类与 FF/RR 阶段对同一面反复重建 `SweptFaceDomain` 或重复计算
+  同一参数点的曲面值与偏导; (4) 高节点数样条边在质量积分中按每个节点
+  区间展开 Gauss 积分; (5) 参数面求种的 33×33 level 网格在边界/内部扫描
+  中重复计算; (6) 解析线 × 非解析曲面的 EF 走通用距离极小化.
+- **修复 (参考开源实现后自写)**:
+  - `ocad-geom/src/spline.rs`: 以栈上基函数缓冲替代每次分配 (保留大阶数
+    回退), 标量齐次累加, 单次张量积同时产出点与一阶偏导; 曲线点/一阶/
+    二阶导亦复用单趟基函数与导数权重 (NURBS Book A2.2/A3.3 公式; 参考
+    OCCT `BSplCLib`/`BSplSLib` 的基函数/导数内核形状).
+  - `ocad-brep`: 为 `Surface`/`ExtrusionSurface`/`RevolutionSurface` 增加
+    合并的 `point_and_derivatives`, 供域反演、求交与测量共用.
+  - `ocad-topoalgo/domain.rs`: 增加 `surface_to_uv_seeded` 局部 Newton
+    延续 (仅投影落回载体才接受, 否则回退全局网格扫描), 用于曲线/域采样/
+    投影/测量; `FaceDomainCache` 缓存每体各面的 `SweptFaceDomain`;
+    `projection.rs` 的曲线采样图像传递前一样本参数作为种子.
+  - `ocad-topoalgo/classify.rs`: `ClassifyCache` 缓存每体面的扫掠域表,
+    供布尔区域判定与构建器多点分类复用; 保留上游 `SplineRayGrid`/
+    `ray_face_hits_prepared`.
+  - `ocad-topoalgo/ef.rs`: 新增解析线 × 非解析曲面的 `line_surface_parts`:
+    按局部弦高网格采样曲面并求射线-三角种子, 再以有界 Newton 解
+    `S(u,v) - (O + t D) = 0` (参考 OCCT `IntCurveSurface_HInter`/
+    `IntCurveSurface_ThePolyhedronOfHInter` 的多面体网格种子 + Newton 形状).
+  - `ocad-topoalgo/ff.rs`: `SurfaceEvalCache` 按面对缓存点与偏导, 让同一
+    样条面与 12 个面的 FF 求交共享种子网格与行走早期样本.
+  - `ocad-geomalgo/param_surface.rs`: `march_imp_param_in` 预计算并复用
+    33×33 `level` 网格值, 边界与内部扫描不再重复求值.
+  - `ocad-topoalgo/measure.rs`: 样条面积/体积统一使用合并偏导, 外积
+    Gauss 阶数/边界采样降阶, 高节点数样条边改用单条最大阶 Gauss 规则,
+    节点 UV 投影使用延续种子 (参考 `BRepGProp`/`BRepGProp_Face` 的 Gauss
+    质量积分形状).
+- **结果**: `bcut_complex/H9` 通过 (V36/E54/W22/F20/SHELL1/SOLID1) 8.38s
+  (此前 >300s 超时, 直接 bcut 约 11.4s); `boptuc_complex/F9` 通过且
+  24.75s (此前约 125s); `boptuc_complex/D4` 5.34s (此前约 14s),
+  `G1` 1.62s (此前约 12.8s); C2/C6/F7 保持通过.

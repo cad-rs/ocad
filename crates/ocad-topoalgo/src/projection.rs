@@ -20,7 +20,7 @@ use ocad_geom::{
     BSplineCurve, Circle2, Circle3, Curve2, Ellipse2, Line2, Line3, ParamCurve2, Plane,
 };
 
-use crate::domain::surface_to_uv;
+use crate::domain::surface_to_uv_seeded;
 
 /// The image of one curve on one surface.
 #[derive(Debug, Clone)]
@@ -64,6 +64,16 @@ pub fn surface_periods(surface: &Surface) -> (f64, f64) {
 /// table plus the torus closed form, both over the canonical period
 /// window; `None` on carriers without an inverse evaluation.
 pub fn point_to_uv(surface: &Surface, p: Point3<f64>) -> Option<(f64, f64)> {
+    point_to_uv_seeded(surface, p, None)
+}
+
+/// [`point_to_uv`] taking a previous parameter as the starting guess of
+/// the carried surfaces' local inverse (used by ordered curve sampling).
+pub fn point_to_uv_seeded(
+    surface: &Surface,
+    p: Point3<f64>,
+    seed: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
     if let Surface::Torus(t) = surface {
         let d = p - t.center();
         let x = d.dot(&t.x_dir());
@@ -73,7 +83,7 @@ pub fn point_to_uv(surface: &Surface, p: Point3<f64>) -> Option<(f64, f64)> {
             .rem_euclid(TAU);
         return Some((u, v));
     }
-    surface_to_uv(surface, p).ok()
+    surface_to_uv_seeded(surface, p, seed).ok()
 }
 
 /// Whether the point sits on a parameterization pole where its first
@@ -414,7 +424,7 @@ fn sampled_image(
     for step in 0..=count {
         let t = range.0 + (range.1 - range.0) * step as f64 / count as f64;
         let p = curve.point(t).ok()?;
-        let (raw_u, raw_v) = point_to_uv(surface, p)?;
+        let (raw_u, raw_v) = point_to_uv_seeded(surface, p, previous)?;
         let (mut u, v) = match previous {
             Some((pu, pv)) => (unwrap(pu, raw_u, period_u), unwrap(pv, raw_v, period_v)),
             None => (raw_u, raw_v),

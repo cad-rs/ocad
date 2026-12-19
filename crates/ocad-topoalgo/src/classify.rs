@@ -5,10 +5,12 @@
 //! tangentially is abandoned, never guessed; the answer must come from a
 //! clean ray or be reported as undecidable.
 
+use std::collections::BTreeMap;
+
 use nalgebra::{Point3, Vector3, vector};
 use ocad_brep::Body;
 use ocad_math::Tolerances;
-use ocad_topo::SolidId;
+use ocad_topo::{FaceId, SolidId};
 
 use crate::domain::{
     DomainError, DomainSide, SweptFaceDomain, point_in_domain, surface_to_uv,
@@ -107,28 +109,6 @@ pub struct RayFaceHits {
     /// A tangent/degenerate hit or a boundary/carrier-domain graze; callers
     /// needing a clean decision must not decide from this result.
     pub grazing: bool,
-}
-
-/// Builds the query-independent domain table for faces whose membership
-/// runs on the swept-chain machinery.
-fn swept_domain_for(
-    body: &Body,
-    face: ocad_topo::FaceId,
-    surface: &ocad_brep::Surface,
-) -> Result<Option<SweptFaceDomain>, ClassifyError> {
-    let swept = match surface {
-        ocad_brep::Surface::Extrusion(_) if crate::domain::plane_view(surface).is_none() => true,
-        ocad_brep::Surface::Revolution(_)
-        | ocad_brep::Surface::Torus(_)
-        | ocad_brep::Surface::Spline(_) => true,
-        _ => false,
-    };
-    if !swept {
-        return Ok(None);
-    }
-    SweptFaceDomain::new(body, face)
-        .map(Some)
-        .map_err(domain_map)
 }
 
 /// Casts a ray against one face's carrier and classifies every hit in the
@@ -846,6 +826,20 @@ fn domain_map(e: DomainError) -> ClassifyError {
     }
 }
 
+/// Per-body cache of face-domain tables reused across repeated point
+/// classifications; one cache belongs to one body (or its geometry copy).
+#[derive(Default)]
+pub struct ClassifyCache {
+    swept: BTreeMap<FaceId, Option<SweptFaceDomain>>,
+}
+
+impl ClassifyCache {
+    /// Empty cache for one body's faces.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// Classifies a point against the solid bounded by one closed shell.
 ///
 /// Boundary proximity is decided first (face-distance plus domain check);
@@ -857,6 +851,18 @@ pub fn classify_point(
     solid: SolidId,
     p: Point3<f64>,
     t: &Tolerances,
+) -> Result<PointClass, ClassifyError> {
+    let mut cache = ClassifyCache::new();
+    classify_point_cached(body, solid, p, t, &mut cache)
+}
+
+/// [`classify_point`] backed by a per-body face-domain cache.
+pub fn classify_point_cached(
+    body: &Body,
+    solid: SolidId,
+    p: Point3<f64>,
+    t: &Tolerances,
+    cache: &mut ClassifyCache,
 ) -> Result<PointClass, ClassifyError> {
     let faces = body
         .solid_all_faces(solid)
@@ -889,13 +895,17 @@ pub fn classify_point(
     // Ray parity ladder: unit directions, deterministic order. The swept
     // faces' member tables build once per query (every direction reuses
     // them); the analytic arms don't carry one.
-    let swept_domains: Vec<Option<SweptFaceDomain>> = faces
+    for use_ in &faces {
+        if cache.swept.contains_key(&use_.face) {
+            continue;
+        }
+        let swept = SweptFaceDomain::prepare_for_face(body, use_.face).map_err(domain_map)?;
+        cache.swept.insert(use_.face, swept);
+    }
+    let swept_domains: Vec<Option<&SweptFaceDomain>> = faces
         .iter()
-        .map(|use_| {
-            let geometry = body.face(use_.face).map_err(|_| ClassifyError::Missing)?;
-            swept_domain_for(body, use_.face, &geometry.surface)
-        })
-        .collect::<Result<Vec<_>, ClassifyError>>()?;
+        .map(|use_| cache.swept.get(&use_.face).and_then(|entry| entry.as_ref()))
+        .collect();
     let directions = [
         vector![1.0, 0.0, 0.0],
         vector![0.0, 1.0, 0.0],
@@ -912,7 +922,7 @@ pub fn classify_point(
         let mut parity = 0usize;
         let mut clean = true;
         for (index, use_) in faces.iter().enumerate() {
-            match ray_face_crossings(body, use_.face, p, dir, t, swept_domains[index].as_ref()) {
+            match ray_face_crossings(body, use_.face, p, dir, t, swept_domains[index]) {
                 Ok(Ok(count)) => {
                     parity += count;
                 }

@@ -16,7 +16,7 @@ use ocad_topo::{EdgeUse, FaceUse, SolidId};
 
 use crate::domain::{
     DomainError, loop_uv_signed_area, loop_uv_signed_area_sampled, planar_loop_area_along,
-    surface_to_uv,
+    surface_to_uv, surface_to_uv_seeded,
 };
 
 /// Measurement failures, all typed.
@@ -568,12 +568,8 @@ fn spline_full_face_volume(
                 let u = ua + half_u * (xu + 1.0);
                 for (iv, &xv) in xs.iter().enumerate() {
                     let v = va + half_v * (xv + 1.0);
-                    let point = spline.point(u, v).map_err(|_| MeasureError::Unsupported)?;
-                    let du = spline
-                        .u_derivative(u, v)
-                        .map_err(|_| MeasureError::Unsupported)?;
-                    let dv = spline
-                        .v_derivative(u, v)
+                    let (point, du, dv) = spline
+                        .point_and_derivatives(u, v)
                         .map_err(|_| MeasureError::Unsupported)?;
                     span_sum += ws[iu] * ws[iv] * point.coords.dot(&du.cross(&dv));
                 }
@@ -625,12 +621,8 @@ fn spline_trimmed_face_volume(
         } else {
             v.clamp(v0, v1)
         };
-        let point = spline.point(u, v).map_err(|_| MeasureError::Missing)?;
-        let du = spline
-            .u_derivative(u, v)
-            .map_err(|_| MeasureError::Missing)?;
-        let dv = spline
-            .v_derivative(u, v)
+        let (point, du, dv) = spline
+            .point_and_derivatives(u, v)
             .map_err(|_| MeasureError::Missing)?;
         Ok(point.coords.dot(&du.cross(&dv)))
     };
@@ -717,7 +709,7 @@ fn spline_trimmed_face_volume(
             } else {
                 (edge.range.1, edge.range.0)
             };
-            let mut nodes = edge_quadrature(&edge.curve, lo, hi);
+            let mut nodes = boundary_edge_quadrature(&edge.curve, lo, hi);
             nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
             let direction = if forward {
                 (edge.range.1 - edge.range.0).signum()
@@ -734,16 +726,15 @@ fn spline_trimmed_face_volume(
                     .curve
                     .derivative(t)
                     .map_err(|_| MeasureError::Missing)?;
-                let (raw_u, raw_v) = surface_to_uv(&surface, point).map_err(domain_map)?;
+                let seed = Some((prev_u.clamp(u0, u1), prev_v.clamp(v0, v1)));
+                let (raw_u, raw_v) =
+                    surface_to_uv_seeded(&surface, point, seed).map_err(domain_map)?;
                 let u = nearest(raw_u, prev_u, u0, u1, u_period);
                 let v = nearest(raw_v, prev_v, v0, v1, v_period);
                 prev_u = u;
                 prev_v = v;
-                let su = spline
-                    .u_derivative(u, v)
-                    .map_err(|_| MeasureError::Missing)?;
-                let sv = spline
-                    .v_derivative(u, v)
+                let (_, su, sv) = spline
+                    .point_and_derivatives(u, v)
                     .map_err(|_| MeasureError::Missing)?;
                 let (g00, g01, g11) = (su.dot(&su), su.dot(&sv), sv.dot(&sv));
                 let det = g00 * g11 - g01 * g01;
@@ -1286,6 +1277,41 @@ fn edge_quadrature(curve: &Curve3, start: f64, end: f64) -> Vec<(f64, f64)> {
     nodes
 }
 
+/// Boundary quadrature for volume/area loop integrals; a spline edge with
+/// many knot spans (a converted boolean curve) uses one Gauss rule over the
+/// whole window rather than a rule per span.
+fn boundary_edge_quadrature(curve: &Curve3, start: f64, end: f64) -> Vec<(f64, f64)> {
+    if let Curve3::Spline(spline) = curve {
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let mut interior: Vec<f64> = spline
+            .knots()
+            .iter()
+            .copied()
+            .filter(|&k| k > lo && k < hi)
+            .collect();
+        interior.sort_by(f64::total_cmp);
+        interior.dedup();
+        if interior.len() > 32 {
+            let sign = if end >= start { 1.0 } else { -1.0 };
+            let order = ocad_math::gauss_points::GAUSS_POINTS_MAX;
+            let xs = ocad_math::gauss_points::gauss_points(order);
+            let ws = ocad_math::gauss_points::gauss_weights(order);
+            let mid = 0.5 * (lo + hi);
+            let half = 0.5 * (hi - lo) * sign;
+            return xs
+                .iter()
+                .zip(ws.iter())
+                .map(|(&x, &w)| (mid + half * x, half * w))
+                .collect();
+        }
+    }
+    edge_quadrature(curve, start, end)
+}
+
 /// Area of one spherical face by the solid-angle line integral
 /// (`a` is a reference direction chosen away from the loop; the result is
 /// the face area modulo the full-sphere solid angle `4 pi`).
@@ -1411,14 +1437,14 @@ fn spline_face_area(
     let order = 8usize;
     let xs = ocad_math::gauss_points::gauss_points(order);
     let ws = ocad_math::gauss_points::gauss_weights(order);
+    let seg_order = 3usize;
+    let seg_xs = ocad_math::gauss_points::gauss_points(seg_order);
+    let seg_ws = ocad_math::gauss_points::gauss_weights(seg_order);
     let density = |u: f64, v: f64| -> Result<f64, MeasureError> {
         let u = u.clamp(u0, u1);
         let v = v.clamp(v0, v1);
-        let du = spline
-            .u_derivative(u, v)
-            .map_err(|_| MeasureError::Unsupported)?;
-        let dv = spline
-            .v_derivative(u, v)
+        let (_, du, dv) = spline
+            .point_and_derivatives(u, v)
             .map_err(|_| MeasureError::Unsupported)?;
         Ok(du.cross(&dv).norm())
     };
@@ -1456,20 +1482,20 @@ fn spline_face_area(
                 continue;
             }
             let samples = match &edge.curve {
-                Curve3::Line(_) => 16usize,
-                Curve3::Circle(_) => 48usize,
-                _ => 32usize,
+                Curve3::Line(_) => 8usize,
+                Curve3::Circle(_) => 16usize,
+                _ => 16usize,
             };
             for k in 0..=samples {
                 let t = start + (end - start) * (k as f64) / (samples as f64);
                 let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
-                let (u, v) = surface_to_uv(&surface, p).map_err(domain_map)?;
+                let (u, v) = surface_to_uv_seeded(&surface, p, prev).map_err(domain_map)?;
                 let q = (u.clamp(u0, u1), v.clamp(v0, v1));
                 if let Some(p0) = prev {
                     let (du, dv) = (q.0 - p0.0, q.1 - p0.1);
                     if du.abs() + dv.abs() > 1.0e-14 {
                         let mut seg = 0.0;
-                        for (&x, &w) in xs.iter().zip(ws.iter()) {
+                        for (&x, &w) in seg_xs.iter().zip(seg_ws.iter()) {
                             let s = 0.5 * (x + 1.0);
                             let u = p0.0 + s * du;
                             let v = p0.1 + s * dv;
@@ -1487,7 +1513,7 @@ fn spline_face_area(
             let (du, dv) = (p1.0 - p0.0, p1.1 - p0.1);
             if du.abs() + dv.abs() > 1.0e-14 {
                 let mut seg = 0.0;
-                for (&x, &w) in xs.iter().zip(ws.iter()) {
+                for (&x, &w) in seg_xs.iter().zip(seg_ws.iter()) {
                     let s = 0.5 * (x + 1.0);
                     let u = p0.0 + s * du;
                     let v = p0.1 + s * dv;

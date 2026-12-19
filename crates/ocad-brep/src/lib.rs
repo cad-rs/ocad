@@ -17,6 +17,9 @@ use ocad_geom::{
 };
 use ocad_topo::{EdgeId, FaceId, Sense, ShellId, SolidId, Topology, VertexId};
 
+/// Position and the two first surface partials at one `(u, v)` parameter.
+pub type SurfacePartials = (Point3<f64>, nalgebra::Vector3<f64>, nalgebra::Vector3<f64>);
+
 /// The curve carried by one edge, in its own parametrization: [`Line3`] by
 /// arc length, [`Circle3`] by angle, the conics by their own angles
 /// (eccentric / focal form / hyperbolic), splines by knot parameter.
@@ -110,6 +113,27 @@ impl Curve3 {
                 let n1 = w1 / m - w * (w.dot(&w1) / (m * m * m));
                 Ok(basis_t1 + n1 * o.distance)
             }
+        }
+    }
+
+    /// Position and first derivative at `t` in one evaluation for the
+    /// hot carried curves; other variants share the point/derivative arms.
+    pub fn point_and_derivative(
+        &self,
+        t: f64,
+    ) -> Result<(Point3<f64>, nalgebra::Vector3<f64>), BodyError> {
+        match self {
+            Curve3::Line(c) => Ok((c.point(t), c.derivative())),
+            Curve3::Circle(c) => Ok((c.point(t), c.derivative(t))),
+            Curve3::Ellipse(c) => Ok((c.point(t), c.derivative(t))),
+            Curve3::Parabola(c) => Ok((c.point(t), c.derivative(t))),
+            Curve3::Hyperbola(c) => Ok((c.point(t), c.derivative(t))),
+            Curve3::Spline(c) => c.point_and_derivative(t).map_err(|_| BodyError::Evaluation),
+            Curve3::Trimmed(t2) => {
+                let (p, d) = t2.basis.point_and_derivative(t)?;
+                Ok((p, if t2.sense { d } else { -d }))
+            }
+            Curve3::Offset(_) => Ok((self.point(t)?, self.derivative(t)?)),
         }
     }
 
@@ -472,11 +496,7 @@ impl Surface {
                 let du = s.u_derivative(u).map_err(|_| BodyError::Evaluation)?;
                 Ok((du, s.v_derivative()))
             }
-            Surface::Spline(s) => {
-                let du = s.u_derivative(u, v).map_err(|_| BodyError::Evaluation)?;
-                let dv = s.v_derivative(u, v).map_err(|_| BodyError::Evaluation)?;
-                Ok((du, dv))
-            }
+            Surface::Spline(s) => s.derivatives(u, v).map_err(|_| BodyError::Evaluation),
             Surface::Cone(s) => {
                 use ocad_math::deterministic::{cos, sin};
                 let cu = cos(u);
@@ -506,6 +526,26 @@ impl Surface {
                 ))
             }
             Surface::Offset(s) => offset_surface_derivatives(s, u, v),
+        }
+    }
+}
+
+/// Position and the two first partials in one evaluation for the hot
+/// carried surfaces.
+impl Surface {
+    /// Position and `(dS/du, dS/dv)` at `(u, v)`.
+    pub fn point_and_derivatives(&self, u: f64, v: f64) -> Result<SurfacePartials, BodyError> {
+        match self {
+            Surface::Spline(s) => s
+                .point_and_derivatives(u, v)
+                .map_err(|_| BodyError::Evaluation),
+            Surface::Revolution(s) => s.point_and_derivatives(u, v),
+            Surface::Extrusion(s) => s.point_and_derivatives(u, v),
+            _ => {
+                let p = self.point(u, v)?;
+                let (du, dv) = self.derivatives(u, v)?;
+                Ok((p, du, dv))
+            }
         }
     }
 }
@@ -703,6 +743,25 @@ impl RevolutionSurface {
         Ok(self.dir.cross(&dv))
     }
 
+    /// Position and the two first partials in one rotation of the basis.
+    pub fn point_and_derivatives(&self, u: f64, v: f64) -> Result<SurfacePartials, BodyError> {
+        use ocad_math::deterministic::{cos, sin};
+        let (b, db) = self.basis.point_and_derivative(v)?;
+        let s = sin(u);
+        let c = cos(u);
+        let rotate = |vec: nalgebra::Vector3<f64>| -> nalgebra::Vector3<f64> {
+            let parallel = self.dir * vec.dot(&self.dir);
+            let perpendicular = vec - parallel;
+            let cross = self.dir.cross(&vec);
+            perpendicular * c + cross * s + parallel
+        };
+        let rel = rotate(b - self.origin);
+        let dv = rotate(db);
+        let p = self.origin + rel;
+        let du = self.dir.cross(&rel);
+        Ok((p, du, dv))
+    }
+
     /// The surface under a rigid transform: the basis curve moves as a
     /// curve, the axis point and direction move as a point and vector.
     pub fn transformed(&self, t: &ocad_math::Rigid3) -> Self {
@@ -777,6 +836,12 @@ impl ExtrusionSurface {
     /// `d2P/du2`: the basis second derivative.
     pub fn uu_derivative(&self, u: f64) -> Result<nalgebra::Vector3<f64>, BodyError> {
         self.basis.second_derivative(u)
+    }
+
+    /// Position and the two first partials from one basis evaluation.
+    pub fn point_and_derivatives(&self, u: f64, v: f64) -> Result<SurfacePartials, BodyError> {
+        let (b, db) = self.basis.point_and_derivative(u)?;
+        Ok((b + self.dir * v, db, self.dir))
     }
 
     /// The geometric plane spanned by a straight-line basis and the

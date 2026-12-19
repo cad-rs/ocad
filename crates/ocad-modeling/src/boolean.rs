@@ -27,7 +27,7 @@ use ocad_geom::{Curve2, ParamCurve2};
 use ocad_geomalgo::SectionCurve;
 use ocad_math::Tolerances;
 use ocad_topo::{EdgeUse, FaceId, Loop, Sense, SolidId, VertexId};
-use ocad_topoalgo::{PointClass, classify_point};
+use ocad_topoalgo::{ClassifyCache, PointClass, classify_point, classify_point_cached};
 
 /// Boolean operation kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4418,6 +4418,7 @@ fn collect_regions(
         _ => None,
     };
     let mut regions = Vec::new();
+    let mut caches: [ClassifyCache; 2] = [ClassifyCache::new(), ClassifyCache::new()];
     let solid_side_to_skip = mixed_sheet_side.map(Side::other);
     for side in [Side::A, Side::B] {
         if solid_side_to_skip == Some(side) {
@@ -4538,7 +4539,9 @@ fn collect_regions(
                     continue;
                 }
                 let keep = match op {
-                    Some(op) => region_kept(op, own, other, side, face, &group, &pieces, t)?,
+                    Some(op) => {
+                        region_kept(op, own, other, side, face, &group, &pieces, t, &mut caches)?
+                    }
                     None => true,
                 };
                 if keep {
@@ -6574,7 +6577,9 @@ fn piece_uv_polyline(uv_piece: &UvPiece, surface: &Surface) -> Vec<(f64, f64)> {
             points.push(uv);
             continue;
         }
-        let Some((mut u, mut v)) = ocad_topoalgo::surface_to_uv(surface, p).ok() else {
+        let Some((mut u, mut v)) =
+            ocad_topoalgo::surface_to_uv_seeded(surface, p, Some((prev_u, prev_v))).ok()
+        else {
             return vec![a, b];
         };
         if period_u > 0.0 {
@@ -7282,6 +7287,7 @@ fn region_kept(
     group: &[Cycle],
     pieces: &[UvPiece],
     t: &Tolerances,
+    caches: &mut [ClassifyCache; 2],
 ) -> Result<bool, BoolError> {
     let Some(outer) = group.first() else {
         return Ok(false);
@@ -7291,10 +7297,19 @@ fn region_kept(
     // (1e-9: probes at 1e-8 sit in its rim-retry degeneracies), shallow
     // enough to stay well inside the region.
     let eps = 1.0e-4;
-    let hug = 1e-6;
+    let hug = 1.0e-6;
     let solid = SolidId(0);
-    let state = |body: &Body, p: Point3<f64>| -> Result<PointClass, BoolError> {
-        classify_point(body, solid, p, t).map_err(|e| match e {
+    let own_cache = match side {
+        Side::A => 0,
+        Side::B => 1,
+    };
+    let other_cache = 1 - own_cache;
+    let mut state = |own_probe: bool,
+                     body: &Body,
+                     p: Point3<f64>|
+     -> Result<PointClass, BoolError> {
+        let cache = &mut caches[if own_probe { own_cache } else { other_cache }];
+        classify_point_cached(body, solid, p, t, cache).map_err(|e| match e {
             ocad_topoalgo::ClassifyError::Unsupported => BoolError::UnsupportedGeometry(format!(
                 "classification at ({:.6},{:.6},{:.6}) face {:?}",
                 p.coords.x, p.coords.y, p.coords.z, face
@@ -7334,7 +7349,7 @@ fn region_kept(
     if matches!(op, BoolOp::Common | BoolOp::Cut) && own_sheet {
         if let Some((u, v)) = region_interior_uv(group, pieces, &geometry.surface)
             && let Ok(witness) = ocad_topoalgo::uv_to_surface_point(&geometry.surface, u, v)
-            && let other_state = state(other, witness)?
+            && let other_state = state(false, other, witness)?
             && other_state != PointClass::OnBoundary
         {
             let decision = op_keeps(op, side, other_state);
@@ -7388,7 +7403,7 @@ fn region_kept(
             let witness =
                 ocad_topoalgo::uv_to_surface_point(&geometry.surface, sample_uv.0, sample_uv.1)
                     .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()))?;
-            match state(other, witness)? {
+            match state(false, other, witness)? {
                 PointClass::OnBoundary => continue,
                 other_state => {
                     sheet_decision = Some(op_keeps(op, side, other_state));
@@ -7429,7 +7444,7 @@ fn region_kept(
         let witness =
             ocad_topoalgo::uv_to_surface_point(&geometry.surface, witness_uv.0, witness_uv.1)
                 .map_err(|_| BoolError::UnsupportedGeometry("witness uv".into()))?;
-        let decision = match state(other, witness)? {
+        let decision = match state(false, other, witness)? {
             PointClass::OnBoundary => false,
             other_state => op_keeps(op, side, other_state),
         };
@@ -7497,9 +7512,9 @@ fn region_kept(
         && body_has_same_carrier_at(other, &geometry.surface, sample, t)
         && let Ok(offset) = offset_for(&sample)
     {
-        let other_in = state(other, sample - eps * offset)?;
-        let other_out = state(other, sample + eps * offset)?;
-        let own_in = state(own, sample - eps * offset)?;
+        let other_in = state(false, other, sample - eps * offset)?;
+        let other_out = state(false, other, sample + eps * offset)?;
+        let own_in = state(true, own, sample - eps * offset)?;
         let (material_other, void_other) = if own_in == PointClass::Inside {
             (other_in, other_out)
         } else {
@@ -7531,16 +7546,16 @@ fn region_kept(
         {
             let inward = witness - eps * offset;
             let outward = witness + eps * offset;
-            let in_inward = state(own, inward)?;
-            let in_outward = state(own, outward)?;
+            let in_inward = state(true, own, inward)?;
+            let in_outward = state(true, own, outward)?;
             if let Some((probe, void_probe)) = match (in_inward, in_outward) {
                 (PointClass::Inside, PointClass::Outside) => Some((inward, outward)),
                 (PointClass::Outside, PointClass::Inside) => Some((outward, inward)),
                 _ => None,
             } {
-                let other_state = state(other, probe)?;
+                let other_state = state(false, other, probe)?;
                 if other_state != PointClass::OnBoundary {
-                    let other_void = state(other, void_probe)?;
+                    let other_void = state(false, other, void_probe)?;
                     if other_state == PointClass::Inside
                         && other_void == PointClass::Outside
                         && body_has_same_carrier_at(other, &geometry.surface, witness, t)
@@ -7618,11 +7633,11 @@ fn region_kept(
         // All three operations probe the two face offsets first: material
         // classifications of the other operand just inside and just
         // outside the region.
-        let other_in = state(other, sample - eps * offset)?;
-        let other_out = state(other, sample + eps * offset)?;
+        let other_in = state(false, other, sample - eps * offset)?;
+        let other_out = state(false, other, sample + eps * offset)?;
         // One classify answers the own material side: a valid solid
         // holds material on exactly one side of the face.
-        let own_in = state(own, sample - eps * offset)?;
+        let own_in = state(true, own, sample - eps * offset)?;
         let (material_other, void_other) = if own_in == PointClass::Inside {
             (other_in, other_out)
         } else {
@@ -7683,7 +7698,7 @@ fn region_kept(
         if other_in != other_out {
             continue;
         }
-        let in_outward = state(own, sample + eps * offset)?;
+        let in_outward = state(true, own, sample + eps * offset)?;
         // Neither offset finds material: this piece midpoints a hole
         // opening (both sides void) or a degenerate contact - try the
         // next piece.
@@ -7695,7 +7710,7 @@ fn region_kept(
         let Some(material_point) = material_point else {
             continue;
         };
-        match state(other, material_point)? {
+        match state(false, other, material_point)? {
             PointClass::OnBoundary => continue,
             other_state => {
                 let keep = op_keeps(op, side, other_state);
@@ -7749,8 +7764,8 @@ fn region_kept(
     // Material side of the own operand: exactly one of the two offsets -
     // a region where neither holds is a hole opening (its both sides lie
     // outside the operand) and is dropped.
-    let in_inward = state(own, inward)?;
-    let in_outward = state(own, outward)?;
+    let in_inward = state(true, own, inward)?;
+    let in_outward = state(true, own, outward)?;
     let probe = match (in_inward, in_outward) {
         (PointClass::Inside, PointClass::Outside) => inward,
         (PointClass::Outside, PointClass::Inside) => outward,
@@ -7762,7 +7777,7 @@ fn region_kept(
             return Ok(false);
         }
     };
-    match state(other, probe)? {
+    match state(false, other, probe)? {
         PointClass::OnBoundary => {
             crate::trace!(
                 "kept",
