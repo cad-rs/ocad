@@ -9104,3 +9104,26 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
   体积 2643.38; `checkshape` valid; compare 成功).
 - `ocad-modeling` lib 29/29 通过.
 - 仍失败复杂案: `boptuc_complex` C2, C6, D1, D4, F9, G1; `bcut_complex` F7.
+
+---
+
+## 108. boptuc_complex D1: 同角候选面选择与四面实体壳分组 (2026-12-19)
+
+### 108.1 根因与参考
+
+- D1 操作数为两根正交等径圆柱 (a116/b126)，`bop a b; boptuc result` 结果
+  参考为 4 个各 3 面的实体 (V6/E14/W12/F12/SHELL4/SOLID4, 面积 11781)。
+- 原实现壳分组得到 `[3, 9, 3, 3]` 并丢失两个 occurrence (F15/E16/W15).
+- 参考 `BOPAlgo_ShellSplitter::SplitBlock` 在非流形边按 `GetFaceOff` 的最小
+  有向夹角选邻面；D1 的切触边 (圆柱切平面/同柱面延续) 上多个候选面的夹角
+  同为 π (法向相同、内法向相反)。此时候选遍历次序决定分组结果. 原
+  `select_face_off` 以严格 `<` 保留先出现候选，把 3 个本应各自闭合的 3 面
+  壳合并成 9 面壳; 改为 `<=` 保留后出现候选后，壳分组得到 `[3,8,3,3,3]`，
+  boptuc 取 4 个 3 面壳，与参考拓扑与面积一致.
+
+### 108.2 结果
+
+- `boptuc_complex/D1`: 通过 (V6/E14/W12/F12/SHELL4/SOLID4, 面积 11781).
+- `bcut_complex/F2` 保持通过; `ocad-modeling` lib 29/29,
+  `builder_staged` 3/3 (77/77) 通过.
+- 仍失败复杂案: `boptuc_complex` C2, C6, D4, F9, G1; `bcut_complex` F7.

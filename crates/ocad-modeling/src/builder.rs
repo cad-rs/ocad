@@ -1941,7 +1941,7 @@ fn select_face_off(current: &ShellEdgeUse, cands: &[(OccKey, ShellEdgeUse)]) -> 
     let mut best: Option<(f64, OccKey)> = None;
     for (occ, use_) in cands {
         let angle = face_off_angle(current, use_);
-        if best.is_none_or(|(a, _)| angle < a) {
+        if best.is_none_or(|(a, _)| angle <= a) {
             best = Some((angle, *occ));
         }
     }
