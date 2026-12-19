@@ -335,33 +335,6 @@ impl MappedSurface {
     }
 }
 
-/// The file-to-kernel factors of a surface's two parameter axes, used to
-/// convert a rectangular trimmed surface's bounds. An offset shares its
-/// basis's parameterization, so the factors recurse into the basis.
-fn surface_param_factors(
-    surface: &MappedSurface,
-    model: &MappedModel,
-    units: &FileUnits,
-    depth: usize,
-) -> (f64, f64) {
-    let length = units.length_to_mm;
-    let angle = units.angle_to_rad;
-    match surface {
-        MappedSurface::Plane(_) => (length, length),
-        MappedSurface::Cylinder(_) | MappedSurface::Cone(_) => (angle, length),
-        MappedSurface::Sphere(_) | MappedSurface::Torus(_) => (angle, angle),
-        MappedSurface::Revolution { .. }
-        | MappedSurface::Spline(_)
-        | MappedSurface::Extrusion { .. } => (angle, 1.0),
-        MappedSurface::Offset { basis, .. } => match model.surface(*basis) {
-            Some(basis_surface) if depth > 0 => {
-                surface_param_factors(basis_surface, model, units, depth - 1)
-            }
-            _ => (angle, 1.0),
-        },
-    }
-}
-
 /// Whether a mapped curve's own parameterization is periodic (circle or
 /// ellipse, or an offset/trimmed carrier over one). Clamped splines stay
 /// open even when geometrically closed, matching the reference surface
@@ -385,10 +358,12 @@ fn mapped_curve_periodic(curve: &MappedCurve, depth: usize) -> bool {
 /// parameterization (planes open; cylinder/cone/sphere u-periodic; torus
 /// both; revolution u-periodic and v from its basis curve; extrusion u from
 /// its basis curve; offset inherits its basis).
-fn mapped_surface_periodicities(
-    model: &MappedModel,
+#[allow(clippy::too_many_arguments)]
+fn mapped_surface_periodicities_with(
     surface: &MappedSurface,
     depth: usize,
+    curve_of: &mut dyn FnMut(u64) -> Option<MappedCurve>,
+    surface_of: &mut dyn FnMut(u64) -> Option<MappedSurface>,
 ) -> (bool, bool) {
     if depth > 8 {
         return (false, false);
@@ -401,21 +376,15 @@ fn mapped_surface_periodicities(
         MappedSurface::Torus(_) => (true, true),
         MappedSurface::Revolution { basis, .. } => (
             true,
-            model
-                .curve(*basis)
-                .is_some_and(|curve| mapped_curve_periodic(curve, depth + 1)),
+            curve_of(*basis).is_some_and(|curve| mapped_curve_periodic(&curve, depth + 1)),
         ),
         MappedSurface::Extrusion { basis, .. } => (
-            model
-                .curve(*basis)
-                .is_some_and(|curve| mapped_curve_periodic(curve, depth + 1)),
+            curve_of(*basis).is_some_and(|curve| mapped_curve_periodic(&curve, depth + 1)),
             false,
         ),
-        MappedSurface::Offset { basis, .. } => {
-            model.surface(*basis).map_or((false, false), |basis| {
-                mapped_surface_periodicities(model, basis, depth + 1)
-            })
-        }
+        MappedSurface::Offset { basis, .. } => surface_of(*basis).map_or((false, false), |basis| {
+            mapped_surface_periodicities_with(&basis, depth + 1, curve_of, surface_of)
+        }),
     }
 }
 
@@ -426,6 +395,108 @@ fn mapped_surface_periodicities(
 /// bounds and inverts the sense).
 fn trimmed_axis_flip(periodic: bool, sense: bool, p1: f64, p2: f64) -> bool {
     if periodic { !sense } else { sense ^ (p2 > p1) }
+}
+
+/// The affine transform from one mapped curve's file parameter to its
+/// kernel parameter: `kernel = shift + factor * file`, plus the shift for
+/// the ellipse axis-order swap. Trimmed and offset carriers share their
+/// basis parameterization, so they inherit its factor and the shift tracked
+/// under their own id.
+fn mapped_curve_parameter_affine_with(
+    curve: &MappedCurve,
+    id: u64,
+    units: &FileUnits,
+    shifts: &BTreeMap<u64, f64>,
+    depth: usize,
+) -> (f64, f64) {
+    if depth > 16 {
+        return (1.0, 0.0);
+    }
+    match curve {
+        MappedCurve::Line(_, magnitude) => (*magnitude, 0.0),
+        MappedCurve::Circle(_) => (units.angle_to_rad, 0.0),
+        MappedCurve::Ellipse(_) => (units.angle_to_rad, shifts.get(&id).copied().unwrap_or(0.0)),
+        MappedCurve::Parabola(_) => (units.length_to_mm, 0.0),
+        MappedCurve::Hyperbola(_) => (1.0, 0.0),
+        MappedCurve::Spline(_) => (1.0, 0.0),
+        MappedCurve::Trimmed { basis, .. } | MappedCurve::Offset { basis, .. } => {
+            mapped_curve_parameter_affine_with(basis, id, units, shifts, depth + 1)
+        }
+    }
+}
+
+/// The affine map from STEP surface parameters `(u, v)` to kernel surface
+/// parameters: `kernel_u = u_shift + u_factor * file_u`,
+/// `kernel_v = v_shift + v_factor * file_v`, using live mapper lookups for
+/// basis curves and offset bases (the final model tables are only populated
+/// once mapping finishes).
+#[allow(clippy::too_many_arguments)]
+fn surface_parameter_transform_with(
+    surface: &MappedSurface,
+    units: &FileUnits,
+    shifts: &BTreeMap<u64, f64>,
+    depth: usize,
+    curve_of: &mut dyn FnMut(u64) -> Option<MappedCurve>,
+    surface_of: &mut dyn FnMut(u64) -> Option<MappedSurface>,
+) -> (f64, f64, f64, f64) {
+    let length = units.length_to_mm;
+    let angle = units.angle_to_rad;
+    if depth > 16 {
+        return (1.0, 0.0, 1.0, 0.0);
+    }
+    match surface {
+        MappedSurface::Plane(_) => (length, 0.0, length, 0.0),
+        MappedSurface::Cylinder(_) => (angle, 0.0, length, 0.0),
+        MappedSurface::Cone(cone) => (angle, 0.0, length, cone.v_zero()),
+        MappedSurface::Sphere(_) | MappedSurface::Torus(_) => (angle, 0.0, angle, 0.0),
+        MappedSurface::Spline(_) => (1.0, 0.0, 1.0, 0.0),
+        MappedSurface::Revolution { basis, .. } => {
+            let (vf, vs) = curve_of(*basis).map_or((1.0, 0.0), |curve| {
+                mapped_curve_parameter_affine_with(&curve, *basis, units, shifts, depth + 1)
+            });
+            (angle, 0.0, vf, vs)
+        }
+        MappedSurface::Extrusion {
+            basis, magnitude, ..
+        } => {
+            let (uf, us) = curve_of(*basis).map_or((1.0, 0.0), |curve| {
+                mapped_curve_parameter_affine_with(&curve, *basis, units, shifts, depth + 1)
+            });
+            (uf, us, *magnitude, 0.0)
+        }
+        MappedSurface::Offset { basis, .. } => {
+            surface_of(*basis).map_or((1.0, 0.0, 1.0, 0.0), |basis_surface| {
+                surface_parameter_transform_with(
+                    &basis_surface,
+                    units,
+                    shifts,
+                    depth + 1,
+                    curve_of,
+                    surface_of,
+                )
+            })
+        }
+    }
+}
+
+/// The affine STEP-to-kernel parameter transform of a finalized mapped
+/// surface (`kernel = shift + factor * file` per axis).
+pub(crate) fn surface_parameter_transform(
+    model: &MappedModel,
+    surface: &MappedSurface,
+    units: &FileUnits,
+    depth: usize,
+) -> (f64, f64, f64, f64) {
+    let mut curve_of = |id: u64| model.curve(id).cloned();
+    let mut surface_of = |id: u64| model.surface(id).cloned();
+    surface_parameter_transform_with(
+        surface,
+        units,
+        &model.curve_shifts,
+        depth,
+        &mut curve_of,
+        &mut surface_of,
+    )
 }
 
 /// All geometry built from the DATA section, keyed by entity id.
@@ -447,6 +518,9 @@ pub struct MappedModel {
     /// rectangular trim or an oriented-surface complex wrapper (the kernel
     /// surface stays the basis).
     flipped_surfaces: BTreeSet<u64>,
+    /// Parameter shifts of mapped curve ids whose kernel parameterization is
+    /// rotated from the file one (the ellipse axis-order swap's pi/2).
+    curve_shifts: BTreeMap<u64, f64>,
 }
 
 impl MappedModel {
@@ -506,6 +580,12 @@ impl MappedModel {
     /// rectangular trim or an oriented-surface wrapper.
     pub fn surface_flipped(&self, id: u64) -> bool {
         self.flipped_surfaces.contains(&id)
+    }
+
+    /// The parameter shift of a mapped curve's kernel parameterization over
+    /// its file parameterization (zero when there is none).
+    pub(crate) fn curve_shift(&self, id: u64) -> f64 {
+        self.curve_shifts.get(&id).copied().unwrap_or(0.0)
     }
 
     /// Built value counts: `(points, directions, vectors, frames, curves,
@@ -3207,22 +3287,6 @@ impl GeometryMapper {
     }
 
     /// Maps a STEP curve parameter into the mapped curve's parameterization.
-    fn curve_step_parameter(&mut self, curve_id: u64, raw: f64) -> Result<f64, Skip> {
-        self.resolve(curve_id);
-        let built = self.built.get(&curve_id).cloned();
-        match built {
-            Some(Built::Curve(curve)) => {
-                let (factor, shift) = self.mapped_trim_factor(curve_id, &curve);
-                Ok(shift + factor * raw)
-            }
-            Some(Built::Curve2(curve)) => {
-                let (factor, shift) = self.curve2_trim_factor(curve_id, &curve);
-                Ok(shift + factor * raw)
-            }
-            _ => Err(Skip::Bad("referenced entity is not a curve")),
-        }
-    }
-
     fn kernel_surface_of(&mut self, id: u64, depth: usize) -> Result<ocad_brep::Surface, Skip> {
         if depth > 16 {
             return Err(Skip::Bad("surface nesting is too deep"));
@@ -3260,6 +3324,41 @@ impl GeometryMapper {
         })
     }
 
+    fn live_surface_parameter_transform(
+        &self,
+        surface: &MappedSurface,
+        depth: usize,
+    ) -> (f64, f64, f64, f64) {
+        let mut curve_of = |id: u64| match self.built.get(&id) {
+            Some(Built::Curve(curve)) => Some(curve.clone()),
+            _ => self.file.model.curve(id).cloned(),
+        };
+        let mut surface_of = |id: u64| match self.built.get(&id) {
+            Some(Built::Surface(surface)) => Some(surface.clone()),
+            _ => self.file.model.surface(id).cloned(),
+        };
+        surface_parameter_transform_with(
+            surface,
+            &self.units,
+            &self.file.model.curve_shifts,
+            depth,
+            &mut curve_of,
+            &mut surface_of,
+        )
+    }
+
+    fn live_surface_periodicities(&self, surface: &MappedSurface, depth: usize) -> (bool, bool) {
+        let mut curve_of = |id: u64| match self.built.get(&id) {
+            Some(Built::Curve(curve)) => Some(curve.clone()),
+            _ => self.file.model.curve(id).cloned(),
+        };
+        let mut surface_of = |id: u64| match self.built.get(&id) {
+            Some(Built::Surface(surface)) => Some(surface.clone()),
+            _ => self.file.model.surface(id).cloned(),
+        };
+        mapped_surface_periodicities_with(surface, depth, &mut curve_of, &mut surface_of)
+    }
+
     fn surface_step_parameters(
         &mut self,
         surface_id: u64,
@@ -3273,31 +3372,9 @@ impl GeometryMapper {
         if !raw_u.is_finite() || !raw_v.is_finite() {
             return Err(Skip::Bad("non-finite surface point parameters"));
         }
-        let length = self.units.length_to_mm;
-        let angle = self.units.angle_to_rad;
         let surface = self.surface_of(surface_id)?;
-        match surface {
-            MappedSurface::Plane(_) => Ok((raw_u * length, raw_v * length)),
-            MappedSurface::Cylinder(_) => Ok((raw_u * angle, raw_v * length)),
-            MappedSurface::Cone(cone) => Ok((raw_u * angle, cone.v_zero() + raw_v * length)),
-            MappedSurface::Sphere(_) | MappedSurface::Torus(_) => {
-                Ok((raw_u * angle, raw_v * angle))
-            }
-            MappedSurface::Spline(_) => Ok((raw_u, raw_v)),
-            MappedSurface::Revolution { basis, .. } => {
-                let v = self.curve_step_parameter(basis, raw_v)?;
-                Ok((raw_u * angle, v))
-            }
-            MappedSurface::Extrusion {
-                basis, magnitude, ..
-            } => {
-                let u = self.curve_step_parameter(basis, raw_u)?;
-                Ok((u, raw_v * magnitude))
-            }
-            MappedSurface::Offset { basis, .. } => {
-                self.surface_step_parameters(basis, raw_u, raw_v, depth + 1)
-            }
-        }
+        let (uf, us, vf, vs) = self.live_surface_parameter_transform(&surface, depth);
+        Ok((us + uf * raw_u, vs + vf * raw_v))
     }
 
     fn evaluate_surface_step(
@@ -3659,6 +3736,12 @@ impl GeometryMapper {
                 };
                 let ellipse = Ellipse2::try_new(frame.origin, x_dir, Some(y_dir), major, minor)
                     .map_err(|_| Skip::Bad("2D ellipse did not validate"))?;
+                if raw_axis1 < raw_axis2 {
+                    self.file
+                        .model
+                        .curve_shifts
+                        .insert(id, 0.5 * std::f64::consts::PI);
+                }
                 self.built
                     .insert(id, Built::Curve2(Curve2::Ellipse(ellipse)));
             }
@@ -3677,6 +3760,12 @@ impl GeometryMapper {
                 };
                 let ellipse = Ellipse3::try_new(frame.origin, x_dir, y_dir, major, minor)
                     .map_err(|_| Skip::Bad("ellipse did not validate"))?;
+                if raw_axis1 < raw_axis2 {
+                    self.file
+                        .model
+                        .curve_shifts
+                        .insert(id, 0.5 * std::f64::consts::PI);
+                }
                 self.built
                     .insert(id, Built::Curve(MappedCurve::Ellipse(ellipse)));
             }
@@ -3847,17 +3936,23 @@ impl GeometryMapper {
     fn map_rectangular_trimmed_surface(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let basis = ref_id(params.get(1))?;
         let surface = self.surface_of(basis)?;
-        let (uf, vf) = surface_param_factors(&surface, &self.file.model, &self.units, 8);
-        let bound = |at: usize| -> Result<f64, Skip> {
-            Ok(num(params.get(at).ok_or(Skip::Bad("trimmed surface bound"))?)? * uf)
+        let raw = |at: usize| -> Result<f64, Skip> {
+            Ok(num(params
+                .get(at)
+                .ok_or(Skip::Bad("trimmed surface bound"))?)?)
         };
-        let u1 = bound(2)?;
-        let u2 = bound(3)?;
-        let v1 = num(params.get(4).ok_or(Skip::Bad("trimmed surface bound"))?)? * vf;
-        let v2 = num(params.get(5).ok_or(Skip::Bad("trimmed surface bound"))?)? * vf;
+        let raw_u1 = raw(2)?;
+        let raw_u2 = raw(3)?;
+        let raw_v1 = raw(4)?;
+        let raw_v2 = raw(5)?;
+        let (uf, us, vf, vs) = self.live_surface_parameter_transform(&surface, 8);
+        let u1 = us + uf * raw_u1;
+        let u2 = us + uf * raw_u2;
+        let v1 = vs + vf * raw_v1;
+        let v2 = vs + vf * raw_v2;
         let u_sense = boolean(params.get(6))?;
         let v_sense = boolean(params.get(7))?;
-        let (periodic_u, periodic_v) = mapped_surface_periodicities(&self.file.model, &surface, 8);
+        let (periodic_u, periodic_v) = self.live_surface_periodicities(&surface, 8);
         let own_flip = trimmed_axis_flip(periodic_u, u_sense, u1, u2)
             ^ trimmed_axis_flip(periodic_v, v_sense, v1, v2);
         let flipped = self.file.model.surface_flipped(basis) ^ own_flip;
@@ -4729,6 +4824,10 @@ impl GeometryMapper {
         let replicated = replicate_curve(&parent, transform, 0)
             .ok_or(Skip::Bad("curve replica transform failed"))?;
         self.built.insert(id, Built::Curve(replicated));
+        let shift = self.file.model.curve_shift(parent_id);
+        if shift != 0.0 {
+            self.file.model.curve_shifts.insert(id, shift);
+        }
         Ok(())
     }
 
@@ -4818,6 +4917,10 @@ impl GeometryMapper {
                 let replicated = replicate_curve(&mapped, transform, depth + 1)
                     .ok_or(Skip::Bad("replicated revolution basis failed"))?;
                 let basis_id = self.synthetic_curve_id(replicated);
+                let shift = self.file.model.curve_shift(*basis);
+                if shift != 0.0 {
+                    self.file.model.curve_shifts.insert(basis_id, shift);
+                }
                 MappedSurface::Revolution {
                     basis: basis_id,
                     axis: Axis1Frame {
@@ -4835,6 +4938,10 @@ impl GeometryMapper {
                 let replicated = replicate_curve(&mapped, transform, depth + 1)
                     .ok_or(Skip::Bad("replicated extrusion basis failed"))?;
                 let basis_id = self.synthetic_curve_id(replicated);
+                let shift = self.file.model.curve_shift(*basis);
+                if shift != 0.0 {
+                    self.file.model.curve_shifts.insert(basis_id, shift);
+                }
                 MappedSurface::Extrusion {
                     basis: basis_id,
                     direction: direction_or_err(transform.direction(*direction))?,
@@ -4878,6 +4985,10 @@ impl GeometryMapper {
                 ref_dir: ref_dir / norm,
             }),
         );
+        let shift = self.file.model.curve_shift(basis_id);
+        if shift != 0.0 {
+            self.file.model.curve_shifts.insert(id, shift);
+        }
         Ok(())
     }
 
@@ -4900,6 +5011,10 @@ impl GeometryMapper {
             id,
             Built::Curve2(Curve2::Offset(Box::new(OffsetCurve2 { basis, distance }))),
         );
+        let shift = self.file.model.curve_shift(basis_id);
+        if shift != 0.0 {
+            self.file.model.curve_shifts.insert(id, shift);
+        }
         Ok(())
     }
 
@@ -4949,6 +5064,10 @@ impl GeometryMapper {
                     sense: sense_out,
                 }),
             );
+            let shift = self.file.model.curve_shift(basis_id);
+            if shift != 0.0 {
+                self.file.model.curve_shifts.insert(id, shift);
+            }
             Ok(())
         } else if let Some(basis) = basis2 {
             let (factor, shift) = self.curve2_trim_factor(basis_id, &basis);
@@ -4974,6 +5093,10 @@ impl GeometryMapper {
                     sense: sense_out,
                 }))),
             );
+            let shift = self.file.model.curve_shift(basis_id);
+            if shift != 0.0 {
+                self.file.model.curve_shifts.insert(id, shift);
+            }
             Ok(())
         } else {
             Err(Skip::Bad("trimmed curve basis is not a curve"))
@@ -5047,7 +5170,10 @@ impl GeometryMapper {
         match basis {
             MappedCurve::Line(_, magnitude) => (*magnitude, 0.0),
             MappedCurve::Circle(_) => (self.units.angle_to_rad, 0.0),
-            MappedCurve::Ellipse(_) => (self.units.angle_to_rad, self.ellipse_shift(basis_id)),
+            MappedCurve::Ellipse(_) => (
+                self.units.angle_to_rad,
+                self.file.model.curve_shift(basis_id),
+            ),
             // A parabola's parameter is a file length (the focal converts
             // with it); a hyperbola's is a dimensionless hyperbolic angle.
             MappedCurve::Parabola(_) => (self.units.length_to_mm, 0.0),
@@ -5064,7 +5190,10 @@ impl GeometryMapper {
         match basis {
             Curve2::Line(_) => (self.line2_magnitude(basis_id), 0.0),
             Curve2::Circle(_) => (self.units.angle_to_rad, 0.0),
-            Curve2::Ellipse(_) => (self.units.angle_to_rad, self.ellipse_shift(basis_id)),
+            Curve2::Ellipse(_) => (
+                self.units.angle_to_rad,
+                self.file.model.curve_shift(basis_id),
+            ),
             // The 2D conic records stay in the surface's own space: the
             // parabola parameter is a file length, the hyperbolic angle
             // dimensionless.
@@ -5087,34 +5216,6 @@ impl GeometryMapper {
         match self.vector_of(vector_ref) {
             Ok(v) => v.magnitude.max(1e-12),
             Err(_) => 1.0,
-        }
-    }
-
-    fn ellipse_shift(&self, ellipse_id: u64) -> f64 {
-        let Some(entity) = self.instances.get(&ellipse_id) else {
-            return 0.0;
-        };
-        if !entity.keyword.split('&').any(|g| g == "ellipse") {
-            return 0.0;
-        }
-        let Some(axis1) = entity.params.get(2).and_then(|p| match p {
-            Param::Real(v) => Some(*v),
-            Param::Int(v) => Some(*v as f64),
-            _ => None,
-        }) else {
-            return 0.0;
-        };
-        let Some(axis2) = entity.params.get(3).and_then(|p| match p {
-            Param::Real(v) => Some(*v),
-            Param::Int(v) => Some(*v as f64),
-            _ => None,
-        }) else {
-            return 0.0;
-        };
-        if axis1 < axis2 {
-            0.5 * std::f64::consts::PI
-        } else {
-            0.0
         }
     }
 
@@ -8370,7 +8471,10 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         let Some(MappedPoint::P3(on_extrusion)) = file.model.point(18) else {
             panic!("point on extrusion did not map");
         };
-        assert!((*on_extrusion - Point3::new(2.0, 6.0, 0.0)).norm() < 1e-12);
+        assert!(
+            (*on_extrusion - Point3::new(2.0, 6.0, 0.0)).norm() < 1e-12,
+            "{on_extrusion:?}"
+        );
     }
 
     #[test]
@@ -8694,5 +8798,60 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(file.surface_flipped(6));
         assert!(file.surface_flipped(7));
         assert!(!file.surface_flipped(8));
+    }
+    #[test]
+    fn surface_parameter_transforms_match_step_parameterizations() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=CYLINDRICAL_SURFACE('',#4,2.);\n\
+#7=CONICAL_SURFACE('',#4,1.,0.7853981633974483);\n\
+#8=SPHERICAL_SURFACE('',#4,1.);\n\
+#9=TOROIDAL_SURFACE('',#4,2.,0.5);\n\
+#10=CIRCLE('',#4,1.);\n\
+#11=AXIS1_PLACEMENT('',#1,#2);\n\
+#12=SURFACE_OF_REVOLUTION('',#10,#11);\n\
+#13=VECTOR('',#3,2.);\n\
+#14=SURFACE_OF_LINEAR_EXTRUSION('',#10,#13);\n\
+#15=OFFSET_SURFACE('',#5,3.,.F.);\n\
+#16=RECTANGULAR_TRIMMED_SURFACE('',#7,0.,0.5,2.,4.,.T.,.T.);\n\
+#17=LINE('',#1,#13);\n\
+#18=SURFACE_OF_REVOLUTION('',#17,#11);\n\
+#19=ELLIPSE('',#4,1.,2.);\n\
+#20=SURFACE_OF_REVOLUTION('',#19,#11);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let window = file.surface_window(16).unwrap();
+        assert!((window.0 - 0.0).abs() < 1e-12, "{window:?}");
+        assert!((window.1 - 0.5).abs() < 1e-12, "{window:?}");
+        assert!((window.2 - 3.0).abs() < 1e-12, "{window:?}");
+        assert!((window.3 - 5.0).abs() < 1e-12, "{window:?}");
+        let units = FileUnits {
+            length_to_mm: 25.4,
+            angle_to_rad: std::f64::consts::PI / 180.0,
+        };
+        let transform = |id: u64| {
+            surface_parameter_transform(&file.model, file.model.surface(id).unwrap(), &units, 8)
+        };
+        let deg = std::f64::consts::PI / 180.0;
+        assert_eq!(transform(5), (25.4, 0.0, 25.4, 0.0));
+        assert_eq!(transform(6), (deg, 0.0, 25.4, 0.0));
+        let (uf, us, vf, vs) = transform(7);
+        assert!((uf - deg).abs() < 1e-15 && us == 0.0);
+        assert!((vf - 25.4).abs() < 1e-12 && (vs - 1.0).abs() < 1e-12);
+        assert_eq!(transform(8), (deg, 0.0, deg, 0.0));
+        assert_eq!(transform(9), (deg, 0.0, deg, 0.0));
+        assert_eq!(transform(12), (deg, 0.0, deg, 0.0));
+        assert_eq!(transform(14), (deg, 0.0, 2.0, 0.0));
+        assert_eq!(transform(15), (25.4, 0.0, 25.4, 0.0));
+        assert_eq!(transform(18), (deg, 0.0, 2.0, 0.0));
+        let (uf, us, vf, vs) = transform(20);
+        assert!((uf - deg).abs() < 1e-15 && us == 0.0);
+        assert!((vf - deg).abs() < 1e-15);
+        assert!((vs - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{vs}");
     }
 }

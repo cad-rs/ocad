@@ -667,59 +667,36 @@ fn kernel_surface(
     }
 }
 
-fn pcurve_unit_factors(file: &MappedFile, surface_id: u64) -> (f64, f64) {
-    pcurve_unit_factors_guarded(file, surface_id, 8)
-}
-
-fn pcurve_unit_factors_guarded(file: &MappedFile, surface_id: u64, depth: usize) -> (f64, f64) {
-    let length = file.units.length_to_mm;
-    let angle = file.units.angle_to_rad;
+fn pcurve_parameter_transform(file: &MappedFile, surface_id: u64) -> (f64, f64, f64, f64) {
     match file.model.surface(surface_id) {
-        Some(MappedSurface::Plane(_)) => (length, length),
-        Some(MappedSurface::Cylinder(_)) => (angle, length),
-        Some(MappedSurface::Cone(cone)) => {
-            let cos = cone.semi_angle().cos();
-            let v = if cos.abs() > 1e-12 {
-                length / cos
-            } else {
-                length
-            };
-            (angle, v)
+        Some(surface) => {
+            crate::geom::surface_parameter_transform(&file.model, surface, &file.units, 8)
         }
-        Some(MappedSurface::Sphere(_) | MappedSurface::Torus(_)) => (angle, angle),
-        Some(MappedSurface::Revolution { .. }) => (angle, 1.0),
-        // An offset shares its basis's parameterization, so the pcurve
-        // factors are the basis's (the reference walks the same chain).
-        Some(MappedSurface::Offset { basis, .. }) if depth > 0 => {
-            pcurve_unit_factors_guarded(file, *basis, depth - 1)
-        }
-        Some(
-            MappedSurface::Spline(_)
-            | MappedSurface::Extrusion { .. }
-            | MappedSurface::Offset { .. },
-        )
-        | None => (1.0, 1.0),
+        None => (1.0, 0.0, 1.0, 0.0),
     }
 }
 
-fn scale_point2(p: Point2<f64>, uf: f64, vf: f64) -> Point2<f64> {
-    Point2::new(p.x * uf, p.y * vf)
+fn transform_point2(p: Point2<f64>, uf: f64, us: f64, vf: f64, vs: f64) -> Point2<f64> {
+    Point2::new(p.x * uf + us, p.y * vf + vs)
 }
 
 fn scale_vector2(v: Vector2<f64>, uf: f64, vf: f64) -> Vector2<f64> {
     Vector2::new(v.x * uf, v.y * vf)
 }
 
-fn scale_conic2(
+#[allow(clippy::too_many_arguments)]
+fn transform_conic2(
     center: Point2<f64>,
     x_dir: Vector2<f64>,
     y_dir: Vector2<f64>,
     rx: f64,
     ry: f64,
     uf: f64,
+    us: f64,
     vf: f64,
+    vs: f64,
 ) -> Option<Curve2> {
-    let center = scale_point2(center, uf, vf);
+    let center = transform_point2(center, uf, us, vf, vs);
     let vx = scale_vector2(x_dir * rx, uf, vf);
     let vy = scale_vector2(y_dir * ry, uf, vf);
     let nx = vx.norm();
@@ -737,17 +714,20 @@ fn scale_conic2(
 }
 
 /// The poles of a degree-1 span over `(a, b)` walking a linear carrier's
-/// window endpoints, scaled by the axis factors.
-fn linear_span(
+/// window endpoints, mapped by the affine parameter transform.
+#[allow(clippy::too_many_arguments)]
+fn linear_span_transform(
     p0: Point2<f64>,
     p1: Point2<f64>,
     uf: f64,
+    us: f64,
     vf: f64,
+    vs: f64,
     a: f64,
     b: f64,
 ) -> Option<Curve2> {
-    let q0 = scale_point2(p0, uf, vf);
-    let q1 = scale_point2(p1, uf, vf);
+    let q0 = transform_point2(p0, uf, us, vf, vs);
+    let q1 = transform_point2(p1, uf, us, vf, vs);
     let poles = vec![
         Vector4::new(q0.x, q0.y, 0.0, 1.0),
         Vector4::new(q1.x, q1.y, 0.0, 1.0),
@@ -768,19 +748,20 @@ fn is_linear_carrier(curve: &Curve2) -> bool {
     }
 }
 
+#[cfg(test)]
 fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<Curve2> {
+    transform_pcurve(curve, uf, 0.0, vf, 0.0, range)
+}
+
+fn transform_pcurve(
+    curve: &Curve2,
+    uf: f64,
+    us: f64,
+    vf: f64,
+    vs: f64,
+    range: (f64, f64),
+) -> Option<Curve2> {
     let (a, b) = (range.0.min(range.1), range.0.max(range.1));
-    // A linear carrier is re-based onto the edge's own range: attached
-    // pcurves are evaluated at edge parameters, and a linear parameter is a
-    // plain measure rather than a natural angle or knot domain the 3D edge
-    // shares. The re-base carries the axis scale and runs with or without
-    // one, so it stays ahead of the identity-scale early return below.
-    //
-    // A bare carrier spans its edge fully. A line's parameter is a file
-    // length, so its window ends sit at the range divided by the scaled
-    // direction's millimetres-per-parameter; a segment's knots already
-    // correspond affinely to the range, so its own poles move over as they
-    // are.
     if let Some(line) = match curve {
         Curve2::Line(line) => Some(line),
         _ => None,
@@ -788,14 +769,11 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
         if a.is_finite() && b.is_finite() && b > a {
             let o = line.origin();
             let d = line.derivative();
-            // Millimetres per unit of the line's own parameter after the
-            // axis scale: a unit file direction scaled by the factors. The
-            // window ends sit at the range divided by it.
             let per_param = (Vector2::new(d.x * uf, d.y * vf)).norm();
             if per_param > 1e-14 {
                 let p0 = o + d * (a / per_param);
                 let p1 = o + d * (b / per_param);
-                return linear_span(p0, p1, uf, vf, a, b);
+                return linear_span_transform(p0, p1, uf, us, vf, vs, a, b);
             }
             return None;
         }
@@ -810,13 +788,9 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
             let c = spline.controls();
             let p0 = Point2::new(c[0].x, c[0].y);
             let p1 = Point2::new(c[1].x, c[1].y);
-            return linear_span(p0, p1, uf, vf, a, b);
+            return linear_span_transform(p0, p1, uf, us, vf, vs, a, b);
         }
     }
-    // A trimmed wrapper around a linear carrier re-bases its window onto the
-    // range: the window is the edge's extent in the carrier's parameters, so
-    // the scaled span walks the window endpoints and the trim values map
-    // affinely onto the range.
     if let Curve2::Trimmed(trimmed) = curve {
         let (lo, hi) = (trimmed.u1.min(trimmed.u2), trimmed.u1.max(trimmed.u2));
         if a.is_finite() && b.is_finite() && b > a && hi > lo && is_linear_carrier(&trimmed.basis) {
@@ -831,7 +805,7 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
                 }
             };
             if let (Some(p0), Some(p1)) = (at(lo), at(hi)) {
-                let basis = linear_span(p0, p1, uf, vf, a, b)?;
+                let basis = linear_span_transform(p0, p1, uf, us, vf, vs, a, b)?;
                 let map = |s: f64| a + (s - lo) / (hi - lo) * (b - a);
                 return Some(Curve2::Trimmed(Box::new(TrimmedCurve2 {
                     basis,
@@ -843,16 +817,18 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
             return None;
         }
     }
-    if (uf - 1.0).abs() <= 1e-12 && (vf - 1.0).abs() <= 1e-12 {
+    if (uf - 1.0).abs() <= 1e-12
+        && (vf - 1.0).abs() <= 1e-12
+        && us.abs() <= 1e-12
+        && vs.abs() <= 1e-12
+    {
         return Some(curve.clone());
     }
     match curve {
-        // A bare line whose range is degenerate cannot be re-based; there is
-        // no valid attachment, so the caller falls back to projection.
         Curve2::Line(_) => None,
         Curve2::Circle(circle) => {
             if (uf - vf).abs() <= 1e-12 * uf.abs().max(vf.abs()).max(1.0) {
-                let center = scale_point2(circle.center(), uf, vf);
+                let center = transform_point2(circle.center(), uf, us, vf, vs);
                 Circle2::try_new(
                     center,
                     circle.x_dir(),
@@ -862,20 +838,22 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
                 .ok()
                 .map(Curve2::Circle)
             } else {
-                scale_conic2(
+                transform_conic2(
                     circle.center(),
                     circle.x_dir(),
                     circle.y_dir(),
                     circle.radius(),
                     circle.radius(),
                     uf,
+                    us,
                     vf,
+                    vs,
                 )
             }
         }
         Curve2::Ellipse(ellipse) => {
             if (uf - vf).abs() <= 1e-12 * uf.abs().max(vf.abs()).max(1.0) {
-                let center = scale_point2(ellipse.center(), uf, vf);
+                let center = transform_point2(ellipse.center(), uf, us, vf, vs);
                 Ellipse2::try_new(
                     center,
                     ellipse.x_dir(),
@@ -886,14 +864,16 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
                 .ok()
                 .map(Curve2::Ellipse)
             } else {
-                scale_conic2(
+                transform_conic2(
                     ellipse.center(),
                     ellipse.x_dir(),
                     ellipse.y_dir(),
                     ellipse.major_radius(),
                     ellipse.minor_radius(),
                     uf,
+                    us,
                     vf,
+                    vs,
                 )
             }
         }
@@ -901,7 +881,7 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
             let controls: Vec<Vector4<f64>> = spline
                 .controls()
                 .iter()
-                .map(|c| Vector4::new(c.x * uf, c.y * vf, c.z, c.w))
+                .map(|c| Vector4::new(c.x * uf + us, c.y * vf + vs, c.z, c.w))
                 .collect();
             BSplineCurve::try_new(spline.degree(), spline.knots().to_vec(), controls)
                 .ok()
@@ -910,7 +890,7 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
         Curve2::Trimmed(trimmed) => {
             let lo = trimmed.u1.min(trimmed.u2);
             let hi = trimmed.u1.max(trimmed.u2);
-            let basis = scale_pcurve(&trimmed.basis, uf, vf, (lo, hi))?;
+            let basis = transform_pcurve(&trimmed.basis, uf, us, vf, vs, (lo, hi))?;
             Some(Curve2::Trimmed(Box::new(TrimmedCurve2 {
                 basis,
                 u1: trimmed.u1,
@@ -918,16 +898,11 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
                 sense: trimmed.sense,
             })))
         }
-        // A uniform axis scale moves a parabola's vertex and focal and a
-        // hyperbola's center and radii with the parameters unchanged (the
-        // parabola parameter is a length, the hyperbolic angle
-        // dimensionless). An anisotropic scale is not the same conic: no
-        // attachment (the caller falls back to projection).
         Curve2::Parabola(parabola)
             if (uf - vf).abs() <= 1e-12 * uf.abs().max(vf.abs()).max(1.0) =>
         {
             Parabola2::try_new(
-                scale_point2(parabola.vertex(), uf, vf),
+                transform_point2(parabola.vertex(), uf, us, vf, vs),
                 parabola.x_dir(),
                 parabola.focal() * uf,
             )
@@ -938,7 +913,7 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
             if (uf - vf).abs() <= 1e-12 * uf.abs().max(vf.abs()).max(1.0) =>
         {
             Hyperbola2::try_new(
-                scale_point2(hyperbola.center(), uf, vf),
+                transform_point2(hyperbola.center(), uf, us, vf, vs),
                 hyperbola.x_dir(),
                 Some(hyperbola.y_dir()),
                 hyperbola.major_radius() * uf,
@@ -949,13 +924,10 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
         }
         Curve2::Parabola(_) | Curve2::Hyperbola(_) => None,
         Curve2::Offset(offset) => {
-            // A uniform parameter-space scale commutes with the normal
-            // offset (the direction and the distance scale together); an
-            // anisotropic scale is not an offset of the scaled basis.
             if (uf - vf).abs() > 1e-12 * uf.abs().max(vf.abs()).max(1.0) {
                 return None;
             }
-            let basis = scale_pcurve(&offset.basis, uf, vf, range)?;
+            let basis = transform_pcurve(&offset.basis, uf, us, vf, vs, range)?;
             Some(Curve2::Offset(Box::new(OffsetCurve2 {
                 basis,
                 distance: offset.distance * uf,
@@ -990,7 +962,7 @@ fn attach_face_pcurves(
     final_loops: &[Loop],
     edge_element_of: &BTreeMap<EdgeId, u64>,
 ) -> Result<(), BrepError> {
-    let factors = pcurve_unit_factors(file, face_surface);
+    let transform = pcurve_parameter_transform(file, face_surface);
     let mut seen = BTreeSet::new();
     let mut ambiguous = BTreeSet::new();
     for lp in final_loops {
@@ -1007,7 +979,16 @@ fn attach_face_pcurves(
             let range = edge_geometry.range;
             let Some(curves) = pcurves_for_edge(file, face_surface, element)
                 .into_iter()
-                .map(|curve| scale_pcurve(&curve, factors.0, factors.1, range))
+                .map(|curve| {
+                    transform_pcurve(
+                        &curve,
+                        transform.0,
+                        transform.1,
+                        transform.2,
+                        transform.3,
+                        range,
+                    )
+                })
                 .collect::<Option<Vec<_>>>()
             else {
                 continue;
@@ -2825,7 +2806,7 @@ fn add_curve_bounded_face(
     let surface = kernel_surface(file, record.basis_surface, &mut Vec::new())?;
     let window = file.surface_window(record.basis_surface);
     let flipped = file.model.surface_flipped(record.basis_surface);
-    let factors = pcurve_unit_factors(file, record.basis_surface);
+    let transform = pcurve_parameter_transform(file, record.basis_surface);
     let mut loops = Vec::new();
     let mut outer_marks = Vec::new();
     let mut pcurves = Vec::new();
@@ -2854,7 +2835,14 @@ fn add_curve_bounded_face(
                 sense: Sense::from_bool(forward),
             });
             for (_, pcurve) in loose_segment_pcurves(file, parent, record.basis_surface) {
-                if let Some(scaled) = scale_pcurve(&pcurve, factors.0, factors.1, range) {
+                if let Some(scaled) = transform_pcurve(
+                    &pcurve,
+                    transform.0,
+                    transform.1,
+                    transform.2,
+                    transform.3,
+                    range,
+                ) {
                     pcurves.push(PendingLoosePcurve {
                         edge,
                         curve: scaled,
@@ -8509,6 +8497,39 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         )
         .unwrap();
         assert!((area - 2.0).abs() < 1e-9, "area {area}");
+    }
+
+    #[test]
+    fn pcurve_parameter_transform_matches_surface_parameterization() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CONICAL_SURFACE('',#4,1.,0.7853981633974483);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let (uf, us, vf, vs) = pcurve_parameter_transform(&file, 5);
+        assert!((uf - 1.0).abs() < 1e-12 && us == 0.0);
+        assert!((vf - 1.0).abs() < 1e-12 && (vs - 1.0).abs() < 1e-12, "{vs}");
+        let circle = Curve2::Circle(
+            Circle2::try_new(
+                nalgebra::Point2::new(1.0, 2.0),
+                nalgebra::Vector2::new(1.0, 0.0),
+                Some(nalgebra::Vector2::new(0.0, 1.0)),
+                1.0,
+            )
+            .unwrap(),
+        );
+        let moved =
+            transform_pcurve(&circle, 2.0, 10.0, 2.0, 20.0, (0.0, std::f64::consts::TAU)).unwrap();
+        let Curve2::Circle(moved) = moved else {
+            panic!("expected circle");
+        };
+        let center = moved.center();
+        assert!((center.x - 12.0).abs() < 1e-12, "{center:?}");
+        assert!((center.y - 24.0).abs() < 1e-12, "{center:?}");
+        assert!((moved.radius() - 2.0).abs() < 1e-12);
     }
 
     #[test]

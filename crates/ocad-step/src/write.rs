@@ -1358,6 +1358,8 @@ impl<'a> BodyWriter<'a> {
         let basis = self.write_surface(&face.surface)?;
         match face.window {
             Some((u1, u2, v1, v2)) => {
+                let (uf, vf) = pcurve_factors(&face.surface, self.builder.unit_scale);
+                let (u1, u2, v1, v2) = (u1 / uf, u2 / uf, v1 / vf, v2 / vf);
                 let bounds = self.reals(&[u1, u2, v1, v2])?;
                 let (periodic_u, periodic_v) = surface_parameter_periodicity(&face.surface);
                 let (u_sense, v_sense) = if reverse_surface {
@@ -2002,26 +2004,34 @@ fn surface_parameter_periodicity(surface: &Surface) -> (bool, bool) {
     }
 }
 
-/// The surface's parameter factors: the file pcurve coordinate is the kernel
-/// parameter divided by these, mirroring the reader's a-priori scale. A cone
-/// measures `v` along its axis in the kernel but along its generator in
-/// STEP, so `v` is scaled by `unit_scale / cos(semi-angle)`; a plane's two
-/// axes are lengths and scale with the linear unit, a cylinder's `v` is a
-/// length, and the angular or knot parameters of the other carriers stay
-/// as they are; an offset shares its basis's parameterization and recurses
-/// into it.
+/// The parameter divisor from the kernel surface parameter to the file
+/// parameter for the surface representation `write_surface` emits: planar
+/// axes and cylindrical/axial-conical `v` are lengths, a revolution's `v`
+/// follows the written basis curve's parameterization, an extrusion's `u`
+/// follows its written basis curve and its dimensionless `v` scales with
+/// the unit-carrying extrusion vector, and angular/knot axes stay as they
+/// are. Offset surfaces share their basis parameterization.
+fn curve_written_parameter_factor(basis: &Curve3, unit_scale: f64) -> f64 {
+    match basis {
+        Curve3::Line(_) | Curve3::Parabola(_) => unit_scale,
+        Curve3::Trimmed(trimmed) => curve_written_parameter_factor(&trimmed.basis, unit_scale),
+        Curve3::Offset(offset) => curve_written_parameter_factor(&offset.basis, unit_scale),
+        _ => 1.0,
+    }
+}
+
 fn pcurve_factors(surface: &Surface, unit_scale: f64) -> (f64, f64) {
     match surface {
-        Surface::Cone(cone) => {
-            let cos = cone.semi_angle().cos();
-            if cos.abs() > 1e-12 {
-                (1.0, unit_scale / cos)
-            } else {
-                (1.0, unit_scale)
-            }
-        }
         Surface::Plane(_) => (unit_scale, unit_scale),
-        Surface::Cylinder(_) => (1.0, unit_scale),
+        Surface::Cylinder(_) | Surface::Cone(_) => (1.0, unit_scale),
+        Surface::Revolution(revolution) => (
+            1.0,
+            curve_written_parameter_factor(&revolution.basis, unit_scale),
+        ),
+        Surface::Extrusion(extrusion) => (
+            curve_written_parameter_factor(&extrusion.basis, unit_scale),
+            unit_scale,
+        ),
         Surface::Offset(offset) => pcurve_factors(&offset.basis, unit_scale),
         _ => (1.0, 1.0),
     }
@@ -2821,6 +2831,29 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn writes_face_windows_in_file_units() {
+        let mut body = read_bodies(PCURVE_FIXTURE).pop().unwrap();
+        body.set_face_window(FaceId(0), Some((25.4, 50.8, 0.0, 25.4)))
+            .unwrap();
+        let options = StepWriteOptions {
+            length_unit: StepLengthUnit::Inch,
+            ..StepWriteOptions::default()
+        };
+        let text = write_step(&[&body], &options).unwrap();
+        assert!(
+            text.contains("RECTANGULAR_TRIMMED_SURFACE('',#")
+                && text.contains(",1.0,2.0,0.,1.0,.T.,.T.)"),
+            "window not in inches:\n{text}"
+        );
+        let back = &read_bodies(&text)[0];
+        let window = back.face(FaceId(0)).unwrap().window.unwrap();
+        assert!((window.0 - 25.4).abs() < 1e-9, "{window:?}");
+        assert!((window.1 - 50.8).abs() < 1e-9, "{window:?}");
+        assert!(window.2.abs() < 1e-9, "{window:?}");
+        assert!((window.3 - 25.4).abs() < 1e-9, "{window:?}");
+    }
+
+    #[test]
     fn round_trips_an_offset_pcurve() {
         let tols = Tolerances::spike();
         let mut b = ocad_build::BodyBuilder::new();
@@ -2894,7 +2927,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
-    fn writes_cone_pcurves_with_the_generator_scale() {
+    fn writes_cone_pcurves_in_axial_parameterization() {
         let tols = Tolerances::spike();
         let mut b = ocad_build::BodyBuilder::new();
         let seam = b.add_vertex(Point3::new(1.0, 0.0, 1.0));
@@ -2954,15 +2987,11 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         .unwrap();
         let body = b.build();
         let factors = pcurve_factors(&body.face(face).unwrap().surface, 1.0);
-        assert!(
-            (factors.1 - std::f64::consts::SQRT_2).abs() < 1e-12,
-            "cone v factor {factors:?}"
-        );
+        assert!((factors.1 - 1.0).abs() < 1e-12, "cone v factor {factors:?}");
         let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
-        let scaled_v = real(std::f64::consts::FRAC_1_SQRT_2).unwrap();
         assert!(
-            text.contains(&format!("CARTESIAN_POINT('',(0.,{scaled_v}))")),
-            "cone pcurve v was not scaled by cos(semi-angle):\n{text}"
+            text.contains("CARTESIAN_POINT('',(0.,1.0))"),
+            "cone pcurve v was not written in axial parameters:\n{text}"
         );
         let back = &read_bodies(&text)[0];
         let pcurve = back
