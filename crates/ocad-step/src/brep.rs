@@ -3715,6 +3715,36 @@ fn csg_primitive_body(
             Ok(Some(transformed_body(&base, &transform)))
         }
         (
+            CsgPrimitivePlacement::Axis2(position),
+            CsgPrimitiveShape::EccentricCone {
+                semi_axis_1_mm,
+                semi_axis_2_mm,
+                height_mm,
+                x_offset_mm,
+                y_offset_mm,
+                ratio,
+            },
+        ) => {
+            let frame = file
+                .model
+                .frame(*position)
+                .ok_or(BrepError::Missing("csg primitive frame"))?;
+            let base = ocad_build::prim::eccentric_cone_solid(
+                *semi_axis_1_mm,
+                *semi_axis_2_mm,
+                *height_mm,
+                *x_offset_mm,
+                *y_offset_mm,
+                *ratio,
+            )
+            .map_err(|error| BrepError::Rejected {
+                entity: "csg eccentric cone",
+                reason: error.to_string(),
+            })?;
+            let transform = crate::assembly::Rigid3::from_frame(frame).to_math();
+            Ok(Some(transformed_body(&base, &transform)))
+        }
+        (
             CsgPrimitivePlacement::Surface(surface),
             CsgPrimitiveShape::HalfSpace {
                 agreement_flag,
@@ -7318,6 +7348,74 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         );
         assert!(
             (max - Point3::new(13.0, 24.0, 35.0)).norm() < 1e-9,
+            "{max:?}"
+        );
+    }
+
+    #[test]
+    fn eccentric_cone_csg_primitive_evaluates_frustum_and_apex() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#10=CARTESIAN_POINT('',(5.,6.,7.));\n\
+#11=DIRECTION('',(0.,0.,1.));\n\
+#12=DIRECTION('',(1.,0.,0.));\n\
+#13=AXIS2_PLACEMENT_3D('',#10,#11,#12);\n\
+#14=ECCENTRIC_CONE('frustum',#13,3.,4.,5.,1.,2.,0.5);\n\
+#15=ECCENTRIC_CONE('apex',#13,3.,4.,5.,1.,2.,0.);\n\
+#50=PRODUCT('p','P','',());\n\
+#51=PRODUCT_DEFINITION_FORMATION('','',#50);\n\
+#52=PRODUCT_DEFINITION('','',#51,$);\n\
+#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
+#54=SHAPE_REPRESENTATION('SR',(#14,#15),$);\n\
+#55=SHAPE_DEFINITION_REPRESENTATION(#53,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let t = Tolerances::spike();
+        let mesh_volume = |body: &Body| -> f64 {
+            let mesh =
+                ocad_tess::tessellate_body(body, &ocad_tess::TessellationParams::new(0.005, 0.2))
+                    .unwrap();
+            assert!(mesh.errors.is_empty(), "{:?}", mesh.errors);
+            mesh.triangles
+                .iter()
+                .map(|[a, b, c]| {
+                    let pa = Point3::from(mesh.vertices[*a as usize]);
+                    let pb = Point3::from(mesh.vertices[*b as usize]);
+                    let pc = Point3::from(mesh.vertices[*c as usize]);
+                    pa.coords.dot(&pb.coords.cross(&pc.coords)) / 6.0
+                })
+                .sum()
+        };
+        let frustum = csg_body(&file, 14, &t).unwrap().expect("frustum body");
+        assert_eq!(frustum.topo().len_vertices(), 2);
+        assert_eq!(frustum.topo().len_edges(), 3);
+        assert_eq!(frustum.topo().len_faces(), 3);
+        assert_eq!(frustum.topo().len_solids(), 1);
+        let expected_frustum = 35.0 * std::f64::consts::PI;
+        let got_frustum = mesh_volume(&frustum);
+        assert!(
+            (got_frustum - expected_frustum).abs() < expected_frustum * 2e-3,
+            "frustum volume {got_frustum}, expected {expected_frustum}"
+        );
+        let apex = csg_body(&file, 15, &t).unwrap().expect("apex body");
+        assert_eq!(apex.topo().len_vertices(), 2);
+        assert_eq!(apex.topo().len_edges(), 3);
+        assert_eq!(apex.topo().len_faces(), 2);
+        assert_eq!(apex.topo().len_solids(), 1);
+        let expected_apex = 20.0 * std::f64::consts::PI;
+        let got_apex = mesh_volume(&apex);
+        assert!(
+            (got_apex - expected_apex).abs() < expected_apex * 2e-3,
+            "apex volume {got_apex}, expected {expected_apex}"
+        );
+        let bodies = file.definition_bodies(52, &t).unwrap();
+        assert_eq!(bodies.len(), 2);
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!((min - Point3::new(2.0, 2.0, 7.0)).norm() < 1e-9, "{min:?}");
+        assert!(
+            (max - Point3::new(8.0, 10.0, 12.0)).norm() < 1e-9,
             "{max:?}"
         );
     }

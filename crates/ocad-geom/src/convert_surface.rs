@@ -10,7 +10,7 @@
 //! (recorded divergence, §28). Heights and rectangle directions are
 //! linear and therefore preserved exactly.
 
-use nalgebra::Vector4;
+use nalgebra::{Point3, Vector3, Vector4};
 use ocad_math::deterministic::{cos, sin, tan};
 
 use crate::{BSplineSurface, Cone, Cylinder, GeomError, Plane, Sphere, Torus};
@@ -243,6 +243,54 @@ pub fn torus_to_bspline(torus: &Torus) -> Result<BSplineSurface, GeomError> {
     BSplineSurface::try_new(2, 2, turn_knots(), turn_knots(), controls)
 }
 
+/// The lateral surface of an eccentric cone: elliptic base of semi-axes
+/// `semi_axis_1`/`semi_axis_2` in the frame's xy plane, top section similar
+/// with radii multiplied by `ratio` and centered at
+/// `(x_offset, y_offset, height)`. Degree (2,1): the ellipse direction is the
+/// clamped full-turn rational scaffold and the height direction is linear.
+#[allow(clippy::too_many_arguments)]
+pub fn eccentric_cone_to_bspline(
+    center: Point3<f64>,
+    x_dir: Vector3<f64>,
+    y_dir: Vector3<f64>,
+    z_dir: Vector3<f64>,
+    semi_axis_1: f64,
+    semi_axis_2: f64,
+    height: f64,
+    x_offset: f64,
+    y_offset: f64,
+    ratio: f64,
+) -> Result<BSplineSurface, GeomError> {
+    if !(semi_axis_1 > 0.0
+        && semi_axis_2 > 0.0
+        && height > 0.0
+        && ratio >= 0.0
+        && semi_axis_1.is_finite()
+        && semi_axis_2.is_finite()
+        && height.is_finite()
+        && ratio.is_finite()
+        && x_offset.is_finite()
+        && y_offset.is_finite())
+    {
+        return Err(GeomError::InvalidRadius);
+    }
+    // Reuse the sphere frame validation for finite orthonormal directions.
+    let _ = Sphere::try_new(center, x_dir, y_dir, z_dir, 1.0)?;
+    let top_center = center + x_dir * x_offset + y_dir * y_offset + z_dir * height;
+    let mut controls = Vec::with_capacity(TURN_POLE_COUNT * 2);
+    for (section_center, scale) in [(center, 1.0), (top_center, ratio)] {
+        for i in 0..TURN_POLE_COUNT {
+            let theta = turn_angle(i);
+            let lateral = turn_scale(i);
+            let p = section_center
+                + x_dir * (semi_axis_1 * scale * lateral * cos(theta))
+                + y_dir * (semi_axis_2 * scale * lateral * sin(theta));
+            controls.push(Vector4::new(p.x, p.y, p.z, turn_weight(i)));
+        }
+    }
+    BSplineSurface::try_new(2, 1, turn_knots(), vec![0.0, 0.0, height, height], controls)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -407,6 +455,35 @@ mod tests {
                     (implicit - 1.0).abs() < 1.0e-12,
                     "({u},{v}) drifted: {implicit}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn eccentric_cone_follows_its_linear_sections() {
+        let (a, b, h, xo, yo, ratio) = (3.0, 4.0, 5.0, 1.5, -2.0, 0.4);
+        let center = Point3::new(-1.0, 2.0, 3.0);
+        let x = Vector3::new(1.0, 0.0, 0.0);
+        let y = Vector3::new(0.0, 1.0, 0.0);
+        let z = Vector3::new(0.0, 0.0, 1.0);
+        let s = eccentric_cone_to_bspline(center, x, y, z, a, b, h, xo, yo, ratio).unwrap();
+        assert_eq!(s.n_u(), 7);
+        assert_eq!(s.n_v(), 2);
+        for k in 0..=16 {
+            for m in 0..=8 {
+                let u = FULL_TURN * k as f64 / 16.0;
+                let t = m as f64 / 8.0;
+                let v = t * h;
+                let p = s.point(u, v).unwrap();
+                let section_center = center + x * (t * xo) + y * (t * yo) + z * v;
+                let scale = 1.0 + t * (ratio - 1.0);
+                let d = p - section_center;
+                let implicit = (d.x / (scale * a)).powi(2) + (d.y / (scale * b)).powi(2);
+                assert!(
+                    (implicit - 1.0).abs() < 1.0e-12,
+                    "({u},{t}) drifted: {implicit}"
+                );
+                assert!(d.z.abs() < 1.0e-12, "({u},{t}) z drift: {}", d.z);
             }
         }
     }

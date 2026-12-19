@@ -922,6 +922,131 @@ pub fn ellipsoid_solid(
     finish_solid(b, &[face])
 }
 
+/// Builds the eccentric cone with elliptic base semi-axes `semi_axis_1`
+/// (local x) and `semi_axis_2` (local y), height along local z, top-section
+/// ratio `ratio`, and top center offset `(x_offset, y_offset)`. The lateral
+/// surface is the exact degree (2,1) rational B-spline of the linear section
+/// blend; a positive ratio closes with a top cap, ratio zero ends at an apex.
+#[allow(clippy::too_many_arguments)]
+pub fn eccentric_cone_solid(
+    semi_axis_1: f64,
+    semi_axis_2: f64,
+    height: f64,
+    x_offset: f64,
+    y_offset: f64,
+    ratio: f64,
+) -> Result<Body, BuildError> {
+    if !(semi_axis_1 > 0.0
+        && semi_axis_2 > 0.0
+        && height > 0.0
+        && ratio >= 0.0
+        && semi_axis_1.is_finite()
+        && semi_axis_2.is_finite()
+        && height.is_finite()
+        && ratio.is_finite()
+        && x_offset.is_finite()
+        && y_offset.is_finite())
+    {
+        return Err(BuildError::InvalidPrimitive {
+            reason: "eccentric cone needs positive semi-axes and height, non-negative ratio and finite offsets",
+        });
+    }
+    let origin = Point3::origin();
+    let x = Vector3::new(1.0, 0.0, 0.0);
+    let y = Vector3::new(0.0, 1.0, 0.0);
+    let z = Vector3::new(0.0, 0.0, 1.0);
+    let top_center = Point3::new(x_offset, y_offset, height);
+    let base_seam = Point3::new(semi_axis_1, 0.0, 0.0);
+    let top_seam = top_center + x * (semi_axis_1 * ratio);
+    let mut b = BodyBuilder::new();
+    let base = b.add_vertex(base_seam);
+    let top = b.add_vertex(top_seam);
+    let base_ellipse = Ellipse3::try_new(origin, x, y, semi_axis_1, semi_axis_2).map_err(|_| {
+        BuildError::InvalidPrimitive {
+            reason: "degenerate eccentric cone base frame",
+        }
+    })?;
+    let e_bottom = b.add_edge(Curve3::Ellipse(base_ellipse), (0.0, TAU), base, base, &TOL)?;
+    let e_seam = line_edge(&mut b, base_seam, top_seam, base, top)?;
+    let surface = convert_surface::eccentric_cone_to_bspline(
+        origin,
+        x,
+        y,
+        z,
+        semi_axis_1,
+        semi_axis_2,
+        height,
+        x_offset,
+        y_offset,
+        ratio,
+    )
+    .map_err(|_| BuildError::InvalidPrimitive {
+        reason: "eccentric cone surface did not convert",
+    })?;
+    let bottom_plane = Plane::try_new(origin, x, -y).map_err(|_| BuildError::InvalidPrimitive {
+        reason: "degenerate eccentric cone base plane",
+    })?;
+    let bottom = b.add_face(
+        Surface::Plane(bottom_plane),
+        true,
+        vec![Loop {
+            uses: vec![used(e_bottom, Sense::Reversed)],
+        }],
+        &TOL,
+    )?;
+    if ratio > 0.0 {
+        let top_ellipse =
+            Ellipse3::try_new(top_center, x, y, ratio * semi_axis_1, ratio * semi_axis_2).map_err(
+                |_| BuildError::InvalidPrimitive {
+                    reason: "degenerate eccentric cone top frame",
+                },
+            )?;
+        let e_top = b.add_edge(Curve3::Ellipse(top_ellipse), (0.0, TAU), top, top, &TOL)?;
+        let wall = b.add_face(
+            Surface::Spline(surface),
+            true,
+            vec![Loop {
+                uses: vec![
+                    used(e_top, Sense::Reversed),
+                    used(e_seam, Sense::Reversed),
+                    used(e_bottom, Sense::Forward),
+                    used(e_seam, Sense::Forward),
+                ],
+            }],
+            &TOL,
+        )?;
+        let top_plane =
+            Plane::try_new(top_center, x, y).map_err(|_| BuildError::InvalidPrimitive {
+                reason: "degenerate eccentric cone top plane",
+            })?;
+        let top_face = b.add_face(
+            Surface::Plane(top_plane),
+            true,
+            vec![Loop {
+                uses: vec![used(e_top, Sense::Forward)],
+            }],
+            &TOL,
+        )?;
+        finish_solid(b, &[wall, bottom, top_face])
+    } else {
+        let e_apex = b.add_degenerated_edge(top, &TOL)?;
+        let wall = b.add_face(
+            Surface::Spline(surface),
+            true,
+            vec![Loop {
+                uses: vec![
+                    used(e_apex, Sense::Forward),
+                    used(e_seam, Sense::Reversed),
+                    used(e_bottom, Sense::Forward),
+                    used(e_seam, Sense::Forward),
+                ],
+            }],
+            &TOL,
+        )?;
+        finish_solid(b, &[wall, bottom])
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -1011,6 +1136,22 @@ mod tests {
     }
 
     #[test]
+    fn eccentric_cone_registers_frustum_and_apex_topology() {
+        let frustum = eccentric_cone_solid(3.0, 4.0, 5.0, 1.0, 2.0, 0.5).unwrap();
+        assert_eq!(frustum.topo().len_vertices(), 2);
+        assert_eq!(frustum.topo().len_edges(), 3);
+        assert_eq!(frustum.topo().len_faces(), 3);
+        assert_eq!(frustum.topo().len_shells(), 1);
+        assert_eq!(frustum.topo().len_solids(), 1);
+        let apex = eccentric_cone_solid(3.0, 4.0, 5.0, 1.0, 2.0, 0.0).unwrap();
+        assert_eq!(apex.topo().len_vertices(), 2);
+        assert_eq!(apex.topo().len_edges(), 3);
+        assert_eq!(apex.topo().len_faces(), 2);
+        assert_eq!(apex.topo().len_shells(), 1);
+        assert_eq!(apex.topo().len_solids(), 1);
+    }
+
+    #[test]
     fn invalid_arguments_are_rejected() {
         assert!(box_solid([0.0; 3], 0.0, 1.0, 1.0).is_err());
         assert!(cylinder_solid(-1.0, 1.0).is_err());
@@ -1019,6 +1160,7 @@ mod tests {
         assert!(sphere_solid(0.0).is_err());
         assert!(ellipsoid_solid(0.0, 1.0, 1.0).is_err());
         assert!(ellipsoid_solid(1.0, f64::NAN, 1.0).is_err());
+        assert!(eccentric_cone_solid(1.0, 1.0, 1.0, 0.0, 0.0, -0.1).is_err());
         assert!(torus_solid(2.0, 2.0).is_err());
         assert!(torus_solid(1.0, 2.0).is_err());
         assert!(wedge_solid(4.0, 3.0, 2.0, 4.0).is_err());

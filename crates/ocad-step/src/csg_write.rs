@@ -256,6 +256,28 @@ impl CsgWriter<'_> {
                     format!("ELLIPSOID({name},{position},{a},{b},{c})")
                 }
                 (
+                    CsgPrimitivePlacement::Axis2(position),
+                    CsgPrimitiveShape::EccentricCone {
+                        semi_axis_1_mm,
+                        semi_axis_2_mm,
+                        height_mm,
+                        x_offset_mm,
+                        y_offset_mm,
+                        ratio,
+                    },
+                ) => {
+                    let position = self.axis2_ref(*position)?;
+                    let a = real(*semi_axis_1_mm / scale)?;
+                    let b = real(*semi_axis_2_mm / scale)?;
+                    let height = real(*height_mm / scale)?;
+                    let x_offset = real(*x_offset_mm / scale)?;
+                    let y_offset = real(*y_offset_mm / scale)?;
+                    let ratio = real(*ratio)?;
+                    format!(
+                        "ECCENTRIC_CONE({name},{position},{a},{b},{height},{x_offset},{y_offset},{ratio})"
+                    )
+                }
+                (
                     CsgPrimitivePlacement::Surface(surface),
                     CsgPrimitiveShape::HalfSpace {
                         agreement_flag,
@@ -594,6 +616,7 @@ mod tests {
 #77=CARTESIAN_POINT('',(0.,3.,4.));\n\
 #78=CONVEX_HEXAHEDRON('hex',(#70,#71,#72,#73,#74,#75,#76,#77));\n\
 #80=ELLIPSOID('ell',#24,3.,4.,5.);\n\
+#82=ECCENTRIC_CONE('ecc',#24,3.,4.,5.,1.,2.,0.5);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
 
     fn close(a: f64, b: f64) {
@@ -746,6 +769,31 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     close(*a3, *b3);
                 }
                 (
+                    CsgPrimitiveShape::EccentricCone {
+                        semi_axis_1_mm: a1,
+                        semi_axis_2_mm: a2,
+                        height_mm: ah,
+                        x_offset_mm: axo,
+                        y_offset_mm: ayo,
+                        ratio: ar,
+                    },
+                    CsgPrimitiveShape::EccentricCone {
+                        semi_axis_1_mm: b1,
+                        semi_axis_2_mm: b2,
+                        height_mm: bh,
+                        x_offset_mm: bxo,
+                        y_offset_mm: byo,
+                        ratio: br,
+                    },
+                ) => {
+                    close(*a1, *b1);
+                    close(*a2, *b2);
+                    close(*ah, *bh);
+                    close(*axo, *bxo);
+                    close(*ayo, *byo);
+                    close(*ar, *br);
+                }
+                (
                     CsgPrimitiveShape::HalfSpace {
                         agreement_flag: aflag,
                         enclosure: ae,
@@ -832,6 +880,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(written.contains("TETRAHEDRON('tet',"));
         assert!(written.contains("CONVEX_HEXAHEDRON('hex',"));
         assert!(written.contains("ELLIPSOID('ell',"));
+        assert!(written.contains("ECCENTRIC_CONE('ecc',"));
         assert_eq!(written.matches("PLANE('',").count(), 1);
         assert_eq!(written.matches("BOX_DOMAIN(").count(), 1);
         let back = parse_text(&written);

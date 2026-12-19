@@ -961,6 +961,50 @@ impl MappedFile {
                 include(bounds, frame.origin + half);
             }
             (
+                CsgPrimitivePlacement::Axis2(position),
+                CsgPrimitiveShape::EccentricCone {
+                    semi_axis_1_mm,
+                    semi_axis_2_mm,
+                    height_mm,
+                    x_offset_mm,
+                    y_offset_mm,
+                    ratio,
+                },
+            ) => {
+                let Some(frame) = self.model.frame(*position) else {
+                    return;
+                };
+                if !(semi_axis_1_mm.is_finite()
+                    && semi_axis_2_mm.is_finite()
+                    && height_mm.is_finite()
+                    && x_offset_mm.is_finite()
+                    && y_offset_mm.is_finite()
+                    && ratio.is_finite()
+                    && *semi_axis_1_mm > 0.0
+                    && *semi_axis_2_mm > 0.0
+                    && *height_mm > 0.0
+                    && *ratio >= 0.0)
+                {
+                    return;
+                }
+                let dx = frame.x * *semi_axis_1_mm;
+                let dy = frame.y * *semi_axis_2_mm;
+                let base_half = Vector3::new(
+                    (dx.x * dx.x + dy.x * dy.x).sqrt(),
+                    (dx.y * dx.y + dy.y * dy.y).sqrt(),
+                    (dx.z * dx.z + dy.z * dy.z).sqrt(),
+                );
+                let top_center = frame.origin
+                    + frame.x * *x_offset_mm
+                    + frame.y * *y_offset_mm
+                    + frame.z * *height_mm;
+                let top_half = base_half * *ratio;
+                include(bounds, frame.origin - base_half);
+                include(bounds, frame.origin + base_half);
+                include(bounds, top_center - top_half);
+                include(bounds, top_center + top_half);
+            }
+            (
                 CsgPrimitivePlacement::World,
                 CsgPrimitiveShape::Tetrahedron { points_mm }
                 | CsgPrimitiveShape::ConvexHexahedron { points_mm },

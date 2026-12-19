@@ -80,6 +80,7 @@ const READ: &[&str] = &[
     "tetrahedron",
     "convex_hexahedron",
     "ellipsoid",
+    "eccentric_cone",
     "torus",
     "half_space_solid",
     "boxed_half_space",
@@ -876,6 +877,7 @@ fn family_of(keyword: &str) -> &'static str {
         "tetrahedron",
         "convex_hexahedron",
         "ellipsoid",
+        "eccentric_cone",
         "torus",
         "half_space_solid",
         "boxed_half_space",
@@ -1562,6 +1564,7 @@ mod tests {
         assert_eq!(classify("tetrahedron"), (Status::Read, "geometry"));
         assert_eq!(classify("convex_hexahedron"), (Status::Read, "geometry"));
         assert_eq!(classify("ellipsoid"), (Status::Read, "geometry"));
+        assert_eq!(classify("eccentric_cone"), (Status::Read, "geometry"));
         assert_eq!(
             classify("rectangular_composite_surface"),
             (Status::Read, "geometry")

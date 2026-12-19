@@ -425,6 +425,7 @@ fn carries_item_name(groups: &[&str]) -> bool {
         || has("tetrahedron")
         || has("convex_hexahedron")
         || has("ellipsoid")
+        || has("eccentric_cone")
         || has("wire_shell")
         || has("vertex_shell")
         || has("edge_curve")
