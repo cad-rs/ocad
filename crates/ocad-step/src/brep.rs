@@ -6969,6 +6969,107 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn revolved_face_solid_measures_curved_profile() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,-1.,0.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#7=DIRECTION('',(0.,-1.,0.));\n\
+#8=DIRECTION('',(1.,0.,0.));\n\
+#9=AXIS2_PLACEMENT_3D('',#6,#7,#8);\n\
+#10=CIRCLE('',#9,1.);\n\
+#11=CARTESIAN_POINT('',(3.,0.,0.));\n\
+#12=VERTEX_POINT('',#11);\n\
+#13=EDGE_CURVE('',#12,#12,#10,.T.);\n\
+#14=ORIENTED_EDGE('',*,*,#13,.T.);\n\
+#15=EDGE_LOOP('',(#14));\n\
+#16=FACE_OUTER_BOUND('',#15,.T.);\n\
+#17=FACE_SURFACE('',(#16),#5,.T.);\n\
+#18=DIRECTION('',(0.,0.,1.));\n\
+#19=AXIS1_PLACEMENT('',#1,#18);\n\
+#20=REVOLVED_FACE_SOLID('torus',#17,#19,6.283185307179586);\n\
+#21=REVOLVED_FACE_SOLID('quarter_torus',#17,#19,1.5707963267948966);\n\
+#50=PRODUCT('p','P','',());\n\
+#51=PRODUCT_DEFINITION_FORMATION('','',#50);\n\
+#52=PRODUCT_DEFINITION('','',#51,$);\n\
+#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
+#54=SHAPE_REPRESENTATION('SR',(#20,#21),$);\n\
+#55=SHAPE_DEFINITION_REPRESENTATION(#53,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let t = Tolerances::spike();
+        let body = revolved_face_solid_body(&file, 20, &t).unwrap();
+        assert_eq!(body.topo().len_vertices(), 1);
+        assert_eq!(body.topo().len_edges(), 2);
+        assert_eq!(body.topo().len_faces(), 1);
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).unwrap();
+        let expected = 4.0 * std::f64::consts::PI * std::f64::consts::PI;
+        assert!(
+            (volume - expected).abs() < 1e-8,
+            "torus volume {volume}, expected {expected}"
+        );
+        let quarter = revolved_face_solid_body(&file, 21, &t).unwrap();
+        assert_eq!(quarter.topo().len_faces(), 3);
+        assert_eq!(quarter.topo().len_solids(), 1);
+        let quarter_volume =
+            ocad_topoalgo::solid_volume(&quarter, ocad_topo::SolidId(0), &t).unwrap();
+        assert!(
+            (quarter_volume - expected / 4.0).abs() < 1e-8,
+            "quarter torus volume {quarter_volume}, expected {}",
+            expected / 4.0
+        );
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!(
+            (min - Point3::new(-3.0, -3.0, -1.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!((max - Point3::new(3.0, 3.0, 1.0)).norm() < 1e-9, "{max:?}");
+
+        let written =
+            crate::write::write_step(&[&body], &crate::write::StepWriteOptions::default())
+                .expect("write torus solid");
+        let back = parse_text(&written);
+        let bodies = back.instantiated_bodies(&t).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let back_volume =
+            ocad_topoalgo::solid_volume(&bodies[0], ocad_topo::SolidId(0), &t).unwrap();
+        assert!(
+            (back_volume - expected).abs() < 1e-6,
+            "roundtrip torus volume {back_volume}"
+        );
+
+        let offset = text
+            .replace(
+                "#6=CARTESIAN_POINT('',(2.,0.,0.));",
+                "#6=CARTESIAN_POINT('',(3.,0.,0.));",
+            )
+            .replace(
+                "#11=CARTESIAN_POINT('',(3.,0.,0.));",
+                "#11=CARTESIAN_POINT('',(4.,0.,0.));",
+            )
+            .replace(
+                "#19=AXIS1_PLACEMENT('',#1,#18);",
+                "#22=CARTESIAN_POINT('',(1.,0.,0.));\n#19=AXIS1_PLACEMENT('',#22,#18);",
+            );
+        let file = parse_text(&offset);
+        let body = revolved_face_solid_body(&file, 20, &t).unwrap();
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).unwrap();
+        assert!(
+            (volume - expected).abs() < 1e-8,
+            "offset torus volume {volume}, expected {expected}"
+        );
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!(
+            (min - Point3::new(-2.0, -3.0, -1.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!((max - Point3::new(4.0, 3.0, 1.0)).norm() < 1e-9, "{max:?}");
+    }
+
+    #[test]
     fn natural_bounded_spline_surface_builds_a_face() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=CARTESIAN_POINT('',(0.,0.,0.));\n\

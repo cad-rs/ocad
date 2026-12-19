@@ -183,8 +183,119 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
             }
             spline_full_face_volume(spline, geometry.sense)
         }
+        Surface::Revolution(surface) => revolution_face_volume(body, use_.face, surface),
         _ => Err(MeasureError::Unsupported),
     }
+}
+
+/// Divergence volume of one face on a surface of revolution. Rotating the
+/// basis curve `c(v)` by `u` gives `S = A + z(v) a + R(u) r(v)`, where `A`
+/// is the axis origin, `z = (c - A) . a` and `r` is the perpendicular
+/// remainder. The vector-area normal is `Su x Sv = z' R r - (r . r') a`,
+/// so `p . (Su x Sv)` depends on `u` only through `A_perp . R(u) r`; its
+/// antiderivative in `u` is
+/// `F(u,v) = u (z'|r|^2 - (r.r')(A.a+z)) + z'(C sin u - S cos u)`
+/// with `C = A_perp . r` and `S = A_perp . (a x r)`. Green's theorem turns
+/// the face integral into the loop integral of `F dv`, evaluated here with
+/// Gauss quadrature in each edge parameter and the surface parameter map
+/// (unwrapped through the periodic `u` branch).
+fn revolution_face_volume(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    surface: &ocad_brep::RevolutionSurface,
+) -> Result<f64, MeasureError> {
+    let parameterized = Surface::Revolution(surface.clone());
+    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
+    let tau = std::f64::consts::TAU;
+    let nearest = |x: f64, anchor: f64| x + ((anchor - x) / tau).round() * tau;
+    let potential = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        let b = surface.basis.point(v).map_err(|_| MeasureError::Missing)? - surface.origin;
+        let z = b.dot(&surface.dir);
+        let r = b - surface.dir * z;
+        let rho2 = r.norm_squared();
+        let m = surface
+            .basis
+            .derivative(v)
+            .map_err(|_| MeasureError::Missing)?;
+        let z_prime = m.dot(&surface.dir);
+        let r_prime = m - surface.dir * z_prime;
+        let r_dot = r.dot(&r_prime);
+        let origin = surface.origin.coords;
+        let origin_axial = origin.dot(&surface.dir);
+        let origin_perp = origin - surface.dir * origin_axial;
+        let c = origin_perp.dot(&r);
+        let s = origin_perp.dot(&surface.dir.cross(&r));
+        let g = z_prime * rho2 - r_dot * (origin_axial + z);
+        let sin = ocad_math::deterministic::sin(u);
+        let cos = ocad_math::deterministic::cos(u);
+        Ok(u * g + z_prime * (c * sin - s * cos))
+    };
+    let mut total = 0.0;
+    for loop_ in loops {
+        let mut cursor: Option<f64> = None;
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            let forward = use_.sense.is_forward();
+            let (pa, pb) = crate::domain::traversal_endpoints(&edge.curve, edge.range, forward)
+                .map_err(domain_map)?;
+            let (ura, _) = surface_to_uv(&parameterized, pa).map_err(domain_map)?;
+            let (urb, _) = surface_to_uv(&parameterized, pb).map_err(domain_map)?;
+            let mut prev_u = match cursor {
+                Some(current) => nearest(ura, current),
+                None => ura,
+            };
+            let (lo, hi) = if edge.range.0 <= edge.range.1 {
+                (edge.range.0, edge.range.1)
+            } else {
+                (edge.range.1, edge.range.0)
+            };
+            let mut nodes = edge_quadrature(&edge.curve, lo, hi);
+            nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let direction = if forward {
+                (edge.range.1 - edge.range.0).signum()
+            } else {
+                (edge.range.0 - edge.range.1).signum()
+            };
+            if direction < 0.0 {
+                nodes.reverse();
+            }
+            let mut integral = 0.0;
+            for (t, weight) in nodes {
+                let point = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                let dp = edge
+                    .curve
+                    .derivative(t)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (raw_u, v) = surface_to_uv(&parameterized, point).map_err(domain_map)?;
+                let u = nearest(raw_u, prev_u);
+                prev_u = u;
+                let su = surface
+                    .u_derivative(u, v)
+                    .map_err(|_| MeasureError::Missing)?;
+                let sv = surface
+                    .v_derivative(u, v)
+                    .map_err(|_| MeasureError::Missing)?;
+                let a = su.norm_squared();
+                let b = su.dot(&sv);
+                let c = sv.norm_squared();
+                let det = a * c - b * b;
+                if det <= 1.0e-28 * (a * c).max(1.0) {
+                    return Err(MeasureError::Unsupported);
+                }
+                let rhs_u = su.dot(&dp);
+                let rhs_v = sv.dot(&dp);
+                let dv_dt = (a * rhs_v - b * rhs_u) / det;
+                let f = potential(u, v)?;
+                integral += weight * f * dv_dt;
+            }
+            total += direction * integral;
+            cursor = Some(nearest(urb, prev_u));
+        }
+    }
+    Ok(total / 3.0)
 }
 
 /// Whether every non-degenerate edge of these loops is traversed equally in
