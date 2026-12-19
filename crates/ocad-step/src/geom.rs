@@ -694,6 +694,26 @@ pub struct SurfaceCurveSweptFaceSolidRecord {
     pub reference_surface: u64,
 }
 
+/// Structure record for `SWEPT_DISK_SOLID`: a circular disk (optionally
+/// annular) swept along a three-dimensional directrix.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SweptDiskSolidRecord {
+    /// Entity id.
+    pub id: u64,
+    /// Solid name.
+    pub name: Option<String>,
+    /// Referenced directrix curve.
+    pub directrix: u64,
+    /// Outer disk radius in millimetres.
+    pub radius_mm: f64,
+    /// Optional inner hole radius in millimetres.
+    pub inner_radius_mm: Option<f64>,
+    /// Start parameter on the directrix (kernel curve units).
+    pub start_param: f64,
+    /// End parameter on the directrix (kernel curve units).
+    pub end_param: f64,
+}
+
 /// Structure record for `GEOMETRIC_SET_REPLICA`: a transformed parent set.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GeometricSetReplicaRecord {
@@ -1334,6 +1354,8 @@ pub struct MappedFile {
     pub surface_curve_swept_area_solids: Vec<SurfaceCurveSweptAreaSolidRecord>,
     /// `SURFACE_CURVE_SWEPT_FACE_SOLID` records.
     pub surface_curve_swept_face_solids: Vec<SurfaceCurveSweptFaceSolidRecord>,
+    /// `SWEPT_DISK_SOLID` records.
+    pub swept_disk_solids: Vec<SweptDiskSolidRecord>,
     /// `EDGE_CURVE` records.
     pub edge_curves: Vec<EdgeCurveRecord>,
     /// `ORIENTED_EDGE` records.
@@ -1900,6 +1922,8 @@ impl GeometryMapper {
             self.record_surface_curve_swept_area_solid(id, &params)
         } else if has("surface_curve_swept_face_solid") && simple {
             self.record_surface_curve_swept_face_solid(id, &params)
+        } else if has("swept_disk_solid") && simple {
+            self.record_swept_disk_solid(id, &params)
         } else if has("shell_based_surface_model") && simple {
             self.record_shell_model(id, &params)
         } else if has("connected_face_set") && simple {
@@ -2250,6 +2274,50 @@ impl GeometryMapper {
                 end_param,
                 reference_surface,
             });
+        self.built.insert(id, Built::Other);
+        Ok(())
+    }
+
+    fn record_swept_disk_solid(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+        let directrix = ref_id(params.get(1))?;
+        let mapped = self.mapped_curve_of(directrix)?;
+        let (factor, shift) = self.mapped_trim_factor(directrix, &mapped);
+        let radius_mm = arg_num(params, 2)? * self.units.length_to_mm;
+        let inner_radius_mm = match params.get(3) {
+            None | Some(Param::Unset) => None,
+            Some(_) => {
+                let value = arg_num(params, 3)? * self.units.length_to_mm;
+                if !value.is_finite() || value <= 0.0 {
+                    return Err(Skip::Bad("swept disk inner radius is not positive"));
+                }
+                Some(value)
+            }
+        };
+        if !radius_mm.is_finite() || radius_mm <= 0.0 {
+            return Err(Skip::Bad("swept disk radius is not positive"));
+        }
+        if inner_radius_mm.is_some_and(|inner| inner >= radius_mm) {
+            return Err(Skip::Bad(
+                "swept disk inner radius is not smaller than radius",
+            ));
+        }
+        let start_param = arg_num(params, 4)? * factor + shift;
+        let end_param = arg_num(params, 5)? * factor + shift;
+        if !start_param.is_finite()
+            || !end_param.is_finite()
+            || (end_param - start_param).abs() <= 1e-12
+        {
+            return Err(Skip::Bad("swept disk range is empty"));
+        }
+        self.file.swept_disk_solids.push(SweptDiskSolidRecord {
+            id,
+            name: text_at(params, 0),
+            directrix,
+            radius_mm,
+            inner_radius_mm,
+            start_param,
+            end_param,
+        });
         self.built.insert(id, Built::Other);
         Ok(())
     }
@@ -7988,6 +8056,50 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 end_param: 2.0,
                 reference_surface: 13,
             }]
+        );
+    }
+
+    #[test]
+    fn swept_disk_solid_record_extracts() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#2=( PLANE_ANGLE_UNIT() NAMED_UNIT(*) SI_UNIT($,.RADIAN.) );\n\
+#3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
+#5=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#6=DIRECTION('',(1.,0.,0.));\n\
+#7=VECTOR('',#6,2.);\n\
+#8=LINE('',#5,#7);\n\
+#9=DIRECTION('',(0.,0.,1.));\n\
+#10=DIRECTION('',(1.,0.,0.));\n\
+#11=AXIS2_PLACEMENT_3D('',#5,#9,#10);\n\
+#12=CIRCLE('',#11,5.);\n\
+#20=SWEPT_DISK_SOLID('pipe',#8,2.,$,1.,2.5);\n\
+#21=SWEPT_DISK_SOLID('shell',#12,1.,0.5,0.,6.283185307179586);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(
+            file.swept_disk_solids,
+            vec![
+                SweptDiskSolidRecord {
+                    id: 20,
+                    name: Some("pipe".into()),
+                    directrix: 8,
+                    radius_mm: 2.0,
+                    inner_radius_mm: None,
+                    start_param: 2.0,
+                    end_param: 5.0,
+                },
+                SweptDiskSolidRecord {
+                    id: 21,
+                    name: Some("shell".into()),
+                    directrix: 12,
+                    radius_mm: 1.0,
+                    inner_radius_mm: Some(0.5),
+                    start_param: 0.0,
+                    end_param: std::f64::consts::TAU,
+                },
+            ]
         );
     }
 

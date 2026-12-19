@@ -432,6 +432,7 @@ fn carries_item_name(groups: &[&str]) -> bool {
         || has("revolved_face_solid")
         || has("surface_curve_swept_area_solid")
         || has("surface_curve_swept_face_solid")
+        || has("swept_disk_solid")
         || has("wire_shell")
         || has("vertex_shell")
         || has("edge_curve")

@@ -659,6 +659,9 @@ impl MappedFile {
                 bounds,
             );
         }
+        if let Some(record) = self.swept_disk_solids.iter().find(|r| r.id == item) {
+            self.accumulate_swept_disk_bounds(record, bounds);
+        }
         if let Some(model) = self.shell_models.iter().find(|m| m.id == item) {
             if !model
                 .boundaries
@@ -1206,6 +1209,87 @@ impl MappedFile {
                     include(bounds, point);
                 }
             }
+        }
+    }
+
+    fn accumulate_swept_disk_bounds(
+        &self,
+        record: &crate::geom::SweptDiskSolidRecord,
+        bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+    ) {
+        let Some(mapped) = self.model.curve(record.directrix) else {
+            return;
+        };
+        let Some(curve) = crate::brep::mapped_curve_to_curve3(mapped) else {
+            return;
+        };
+        let radii: Vec<f64> = std::iter::once(record.radius_mm)
+            .chain(record.inner_radius_mm)
+            .collect();
+        let mut local = Vec::new();
+        for radius in radii {
+            local.extend_from_slice(&[
+                (radius, 0.0),
+                (-radius, 0.0),
+                (0.0, radius),
+                (0.0, -radius),
+            ]);
+        }
+        match &curve {
+            Curve3::Line(line) => {
+                let Some(tangent) = line.derivative().try_normalize(1e-12) else {
+                    return;
+                };
+                let (Ok(start), Ok(end)) = (
+                    curve.point(record.start_param),
+                    curve.point(record.end_param),
+                ) else {
+                    return;
+                };
+                let seed =
+                    if tangent.x.abs() <= tangent.y.abs() && tangent.x.abs() <= tangent.z.abs() {
+                        Vector3::x()
+                    } else if tangent.y.abs() <= tangent.z.abs() {
+                        Vector3::y()
+                    } else {
+                        Vector3::z()
+                    };
+                let Some(normal) = (seed - tangent * seed.dot(&tangent)).try_normalize(1e-12)
+                else {
+                    return;
+                };
+                let Some(y_axis) = tangent.cross(&normal).try_normalize(1e-12) else {
+                    return;
+                };
+                let sweep = end - start;
+                for &(a, b) in &local {
+                    let point = start + normal * a + y_axis * b;
+                    include(bounds, point);
+                    include(bounds, point + sweep);
+                }
+            }
+            Curve3::Circle(circle) => {
+                let normal = circle.normal();
+                let Ok(raw_tangent) = curve.derivative(record.start_param) else {
+                    return;
+                };
+                let Some(tangent) = raw_tangent.try_normalize(1e-12) else {
+                    return;
+                };
+                let Ok(start) = curve.point(record.start_param) else {
+                    return;
+                };
+                let Some(y_axis) = tangent.cross(&normal).try_normalize(1e-12) else {
+                    return;
+                };
+                let world: Vec<Point3<f64>> = local
+                    .iter()
+                    .map(|&(a, b)| start + normal * a + y_axis * b)
+                    .collect();
+                let delta = record.end_param - record.start_param;
+                include_revolved_points(&world, circle.center(), normal, delta, bounds);
+            }
+            _ => {}
         }
     }
 

@@ -427,6 +427,28 @@ fn revolution_face_volume(
                 .map_err(domain_map)?;
             let (ura, _) = surface_to_uv(&parameterized, pa).map_err(domain_map)?;
             let (urb, _) = surface_to_uv(&parameterized, pb).map_err(domain_map)?;
+            if let Curve3::Circle(circle) = &edge.curve {
+                let center = circle.center() - surface.origin;
+                let radial = center - surface.dir * center.dot(&surface.dir);
+                if radial.norm() <= 1.0e-7 && circle.normal().cross(&surface.dir).norm() <= 1.0e-9 {
+                    let winding = if circle.normal().dot(&surface.dir) >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let start = match cursor {
+                        Some(current) => nearest(ura, current),
+                        None => ura,
+                    };
+                    let span = if forward {
+                        edge.range.1 - edge.range.0
+                    } else {
+                        edge.range.0 - edge.range.1
+                    };
+                    cursor = Some(start + span * winding);
+                    continue;
+                }
+            }
             let mut prev_u = match cursor {
                 Some(current) => nearest(ura, current),
                 None => ura,

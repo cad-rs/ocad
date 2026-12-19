@@ -4559,7 +4559,7 @@ fn extruded_solid_from_profile(
                     })
                     .collect::<Vec<_>>()
             };
-            let (side_uses, face_sense) = if normal_out {
+            let (mut side_uses, face_sense) = if normal_out {
                 (reversed(), true)
             } else {
                 (basic, false)
@@ -4571,12 +4571,18 @@ fn extruded_solid_from_profile(
                         reason: "extrusion surface did not validate".into(),
                     }
                 })?;
-            let face = builder.add_face_unchecked(
-                Surface::Extrusion(surface),
-                face_sense,
-                vec![Loop { uses: side_uses }],
-                t,
-            );
+            let surface = Surface::Extrusion(surface);
+            if let Some(area) = loop_uv_orientation(builder.peek(), &surface, &side_uses)
+                && area.abs() > 1.0e-14
+                && ((area > 0.0) != face_sense)
+            {
+                side_uses.reverse();
+                for use_ in &mut side_uses {
+                    use_.sense = use_.sense.flipped();
+                }
+            }
+            let face =
+                builder.add_face_unchecked(surface, face_sense, vec![Loop { uses: side_uses }], t);
             side_faces.push(face);
         }
     }
@@ -4924,7 +4930,21 @@ fn add_radial_revolution_cap(
 fn loop_uv_orientation(body: &Body, surface: &Surface, uses: &[EdgeUse]) -> Option<f64> {
     let tau = std::f64::consts::TAU;
     let (u_period, v_period) = match surface {
-        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Revolution(_) => (Some(tau), None),
+        Surface::Cylinder(_) | Surface::Cone(_) => (Some(tau), None),
+        Surface::Revolution(revolution) => (
+            Some(tau),
+            match &revolution.basis {
+                Curve3::Circle(_) | Curve3::Ellipse(_) => Some(tau),
+                _ => None,
+            },
+        ),
+        Surface::Extrusion(extrusion) => (
+            match &extrusion.basis {
+                Curve3::Circle(_) | Curve3::Ellipse(_) => Some(tau),
+                _ => None,
+            },
+            None,
+        ),
         Surface::Torus(_) => (Some(tau), Some(tau)),
         _ => (None, None),
     };
@@ -5913,6 +5933,164 @@ pub fn surface_curve_swept_face_solid_body(
     )
 }
 
+fn swept_disk_profile(
+    radius: f64,
+    inner: Option<f64>,
+    t: &Tolerances,
+) -> Result<(Body, Plane), BrepError> {
+    let source = Plane::try_new(Point3::origin(), Vector3::x(), Vector3::y()).map_err(|_| {
+        BrepError::Rejected {
+            entity: "swept disk profile",
+            reason: "degenerate profile plane".into(),
+        }
+    })?;
+    let mut builder = BodyBuilder::new();
+    let circle_edge =
+        |builder: &mut BodyBuilder, r: f64| -> Result<EdgeId, BrepError> {
+            let circle = Circle3::try_new(Point3::origin(), Vector3::x(), Vector3::y(), r)
+                .map_err(|_| BrepError::Rejected {
+                    entity: "swept disk profile",
+                    reason: "degenerate disk circle".into(),
+                })?;
+            let vertex = builder.add_vertex(Point3::new(r, 0.0, 0.0));
+            builder
+                .add_edge(
+                    Curve3::Circle(circle),
+                    (0.0, std::f64::consts::TAU),
+                    vertex,
+                    vertex,
+                    t,
+                )
+                .map_err(|error| BrepError::Rejected {
+                    entity: "swept disk profile",
+                    reason: error.to_string(),
+                })
+        };
+    let outer_edge = circle_edge(&mut builder, radius)?;
+    let mut loops = vec![Loop {
+        uses: vec![EdgeUse {
+            edge: outer_edge,
+            sense: Sense::Forward,
+        }],
+    }];
+    let mut outer = vec![true];
+    if let Some(inner) = inner {
+        let inner_edge = circle_edge(&mut builder, inner)?;
+        loops.push(Loop {
+            uses: vec![EdgeUse {
+                edge: inner_edge,
+                sense: Sense::Reversed,
+            }],
+        });
+        outer.push(false);
+    }
+    let face = builder
+        .add_face(Surface::Plane(source.clone()), true, loops, t)
+        .map_err(|error| BrepError::Rejected {
+            entity: "swept disk profile",
+            reason: error.to_string(),
+        })?;
+    builder
+        .set_face_outer(face, outer)
+        .map_err(|error| BrepError::Rejected {
+            entity: "swept disk profile",
+            reason: error.to_string(),
+        })?;
+    Ok((builder.build(), source))
+}
+
+fn swept_disk_from_curve(
+    profile: &Body,
+    source: &Plane,
+    curve: &Curve3,
+    start_param: f64,
+    end_param: f64,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    match curve {
+        Curve3::Line(line) => {
+            let tangent = line
+                .derivative()
+                .try_normalize(1e-12)
+                .ok_or(BrepError::Unmapped("swept disk directrix tangent"))?;
+            let start = curve
+                .point(start_param)
+                .map_err(|_| BrepError::Unmapped("swept disk directrix start"))?;
+            let end = curve
+                .point(end_param)
+                .map_err(|_| BrepError::Unmapped("swept disk directrix end"))?;
+            if (end - start).norm() <= 1e-12 {
+                return Err(BrepError::Missing("swept disk extent"));
+            }
+            let seed = if tangent.x.abs() <= tangent.y.abs() && tangent.x.abs() <= tangent.z.abs() {
+                Vector3::x()
+            } else if tangent.y.abs() <= tangent.z.abs() {
+                Vector3::y()
+            } else {
+                Vector3::z()
+            };
+            let normal = (seed - tangent * seed.dot(&tangent))
+                .try_normalize(1e-12)
+                .ok_or(BrepError::Rejected {
+                    entity: "swept disk frame",
+                    reason: "disk frame is degenerate".into(),
+                })?;
+            let placed = placed_swept_profile(profile, source, start, normal, tangent)?;
+            extruded_solid_from_profile(&placed, end - start, t)
+        }
+        Curve3::Circle(circle) => {
+            let normal = circle.normal();
+            let tangent = curve
+                .derivative(start_param)
+                .map_err(|_| BrepError::Unmapped("swept disk directrix tangent"))?
+                .try_normalize(1e-12)
+                .ok_or(BrepError::Unmapped("swept disk directrix tangent"))?;
+            let start = curve
+                .point(start_param)
+                .map_err(|_| BrepError::Unmapped("swept disk directrix start"))?;
+            let delta = end_param - start_param;
+            if delta.abs() > std::f64::consts::TAU + 1e-7 {
+                return Err(BrepError::Rejected {
+                    entity: "swept disk circle directrix",
+                    reason: "directrix span exceeds one turn".into(),
+                });
+            }
+            let placed = placed_swept_profile(profile, source, start, normal, tangent)?;
+            revolved_solid_from_profile(&placed, circle.center(), normal, delta, t)
+        }
+        _ => Err(BrepError::Unmapped("swept disk directrix")),
+    }
+}
+
+/// Builds one solid from a `SWEPT_DISK_SOLID`: a circular or annular disk
+/// swept normally along a linear or circular directrix.
+pub fn swept_disk_solid_body(
+    file: &MappedFile,
+    solid_id: u64,
+    t: &Tolerances,
+) -> Result<Body, BrepError> {
+    let record = file
+        .swept_disk_solids
+        .iter()
+        .find(|record| record.id == solid_id)
+        .ok_or(BrepError::Missing("swept disk solid"))?;
+    let mapped = file
+        .model
+        .curve(record.directrix)
+        .ok_or(BrepError::Unmapped("swept disk directrix"))?;
+    let curve =
+        mapped_curve_to_curve3(mapped).ok_or(BrepError::Unmapped("swept disk directrix"))?;
+    let (profile, source) = swept_disk_profile(record.radius_mm, record.inner_radius_mm, t)?;
+    swept_disk_from_curve(
+        &profile,
+        &source,
+        &curve,
+        record.start_param,
+        record.end_param,
+        t,
+    )
+}
+
 /// Builds one oriented sheet body from a closed or open shell (or an
 /// oriented shell wrapper) without wrapping it in a solid.
 pub fn shell_body(file: &MappedFile, shell_id: u64, t: &Tolerances) -> Result<Body, BrepError> {
@@ -6131,6 +6309,16 @@ impl MappedFile {
             .any(|record| record.id == item)
         {
             match surface_curve_swept_face_solid_body(self, item, t) {
+                Ok(body) => bodies.push(body),
+                Err(BrepError::Missing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else if self
+            .swept_disk_solids
+            .iter()
+            .any(|record| record.id == item)
+        {
+            match swept_disk_solid_body(self, item, t) {
                 Ok(body) => bodies.push(body),
                 Err(BrepError::Missing(_)) => {}
                 Err(e) => return Err(e),
@@ -6398,6 +6586,16 @@ impl MappedFile {
                     continue;
                 }
                 match surface_curve_swept_face_solid_body(self, record.id, t) {
+                    Ok(body) => out.push(body),
+                    Err(BrepError::Missing(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for record in &self.swept_disk_solids {
+                if covered.contains(&record.id) {
+                    continue;
+                }
+                match swept_disk_solid_body(self, record.id, t) {
                     Ok(body) => out.push(body),
                     Err(BrepError::Missing(_)) => {}
                     Err(e) => return Err(e),
@@ -7766,6 +7964,93 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             "{min:?}"
         );
         assert!((max - Point3::new(6.0, 6.0, 2.0)).norm() < 1e-9, "{max:?}");
+    }
+
+    #[test]
+    fn swept_disk_solids_follow_line_and_circle_directrices() {
+        let line_solid = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(1.,0.,0.));\n\
+#3=VECTOR('',#2,1.);\n\
+#4=LINE('',#1,#3);\n\
+#20=SWEPT_DISK_SOLID('cyl',#4,2.,$,0.,4.);\n\
+#21=SWEPT_DISK_SOLID('tube',#4,2.,1.,0.,4.);\n\
+#50=PRODUCT('p','P','',());\n\
+#51=PRODUCT_DEFINITION_FORMATION('','',#50);\n\
+#52=PRODUCT_DEFINITION('','',#51,$);\n\
+#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
+#54=SHAPE_REPRESENTATION('SR',(#20,#21),$);\n\
+#55=SHAPE_DEFINITION_REPRESENTATION(#53,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(line_solid);
+        let t = Tolerances::spike();
+        let cylinder = swept_disk_solid_body(&file, 20, &t).unwrap();
+        assert_eq!(cylinder.topo().len_vertices(), 2);
+        assert_eq!(cylinder.topo().len_edges(), 3);
+        assert_eq!(cylinder.topo().len_faces(), 3);
+        let volume = ocad_topoalgo::solid_volume(&cylinder, ocad_topo::SolidId(0), &t).unwrap();
+        assert!(
+            (volume - 16.0 * std::f64::consts::PI).abs() < 1e-8,
+            "{volume}"
+        );
+        let tube = swept_disk_solid_body(&file, 21, &t).unwrap();
+        assert_eq!(tube.topo().len_vertices(), 4);
+        assert_eq!(tube.topo().len_edges(), 6);
+        assert_eq!(tube.topo().len_faces(), 4);
+        let volume = ocad_topoalgo::solid_volume(&tube, ocad_topo::SolidId(0), &t).unwrap();
+        assert!(
+            (volume - 12.0 * std::f64::consts::PI).abs() < 1e-8,
+            "{volume}"
+        );
+        let bodies = file.definition_bodies(52, &t).unwrap();
+        assert_eq!(bodies.len(), 2);
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!(
+            (min - Point3::new(0.0, -2.0, -2.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!((max - Point3::new(4.0, 2.0, 2.0)).norm() < 1e-9, "{max:?}");
+
+        let circle_solid = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CIRCLE('',#4,5.);\n\
+#20=SWEPT_DISK_SOLID('torus',#5,1.,$,0.,6.283185307179586);\n\
+#21=SWEPT_DISK_SOLID('shell',#5,1.,0.5,0.,6.283185307179586);\n\
+#50=PRODUCT('p','P','',());\n\
+#51=PRODUCT_DEFINITION_FORMATION('','',#50);\n\
+#52=PRODUCT_DEFINITION('','',#51,$);\n\
+#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
+#54=SHAPE_REPRESENTATION('SR',(#20,#21),$);\n\
+#55=SHAPE_DEFINITION_REPRESENTATION(#53,#54);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(circle_solid);
+        let t = Tolerances::spike();
+        let torus = swept_disk_solid_body(&file, 20, &t).unwrap();
+        assert_eq!(torus.topo().len_vertices(), 1);
+        assert_eq!(torus.topo().len_edges(), 2);
+        assert_eq!(torus.topo().len_faces(), 1);
+        let volume = ocad_topoalgo::solid_volume(&torus, ocad_topo::SolidId(0), &t).unwrap();
+        let expected = 10.0 * std::f64::consts::PI * std::f64::consts::PI;
+        assert!((volume - expected).abs() < 1e-7, "torus volume {volume}");
+        let shell = swept_disk_solid_body(&file, 21, &t).unwrap();
+        assert_eq!(shell.topo().len_faces(), 2);
+        let volume = ocad_topoalgo::solid_volume(&shell, ocad_topo::SolidId(0), &t).unwrap();
+        let shell_expected = 7.5 * std::f64::consts::PI * std::f64::consts::PI;
+        assert!(
+            (volume - shell_expected).abs() < 1e-7,
+            "shell volume {volume}"
+        );
+        let bodies = file.definition_bodies(52, &t).unwrap();
+        assert_eq!(bodies.len(), 2);
+        let (min, max) = file.definition_bounds(52).unwrap();
+        assert!(
+            (min - Point3::new(-6.0, -6.0, -1.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!((max - Point3::new(6.0, 6.0, 1.0)).norm() < 1e-9, "{max:?}");
     }
 
     #[test]

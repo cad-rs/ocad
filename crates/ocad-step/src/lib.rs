@@ -65,6 +65,7 @@ pub use brep::{
     face_based_surface_model_body, revolved_area_solid_body, revolved_face_solid_body,
     shell_based_wireframe_model_body, shell_body, shell_model_body, solid_body, solid_replica_body,
     surface_curve_swept_area_solid_body, surface_curve_swept_face_solid_body,
+    swept_disk_solid_body,
 };
 pub use csg_write::{write_csg_step, write_csg_step_with_external};
 pub use error::StepError;

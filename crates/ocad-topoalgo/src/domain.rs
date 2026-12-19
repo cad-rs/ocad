@@ -389,7 +389,11 @@ pub fn surface_to_uv(surface: &Surface, p: Point3<f64>) -> Result<(f64, f64), Do
                     let r = (b - s.dir * z).norm();
                     Ok((r - rho) * (r - rho) + (z - axial) * (z - axial))
                 };
-                minimize_in_domain(&s.v_domain(), &residual)?
+                if matches!(&s.basis, Curve3::Circle(_) | Curve3::Ellipse(_)) {
+                    minimize_periodic_in_domain(&s.v_domain(), &residual)?
+                } else {
+                    minimize_in_domain(&s.v_domain(), &residual)?
+                }
             };
             let b = s.basis.point(v).map_err(|_| DomainError::Missing)? - s.origin;
             let bz = b.dot(&s.dir);
@@ -517,6 +521,46 @@ fn minimize_in_domain(
         }
     }
     Ok(0.5 * (a + b))
+}
+
+/// Periodic counterpart of [`minimize_in_domain`] for a closed basis curve
+/// (circle or ellipse): the ternary bracket may cross the seam, so the
+/// minimum near either end of the domain is found without clamping.
+fn minimize_periodic_in_domain(
+    domain: &(f64, f64),
+    residual: &dyn Fn(f64) -> Result<f64, DomainError>,
+) -> Result<f64, DomainError> {
+    let (lo, hi) = *domain;
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return Err(DomainError::Unsupported);
+    }
+    let period = hi - lo;
+    const SCAN: usize = 64;
+    let pitch = period / SCAN as f64;
+    let mut best_k = 0usize;
+    let mut best = residual(lo)?;
+    for k in 1..SCAN {
+        let x = lo + pitch * k as f64;
+        let value = residual(x)?;
+        if value < best {
+            best = value;
+            best_k = k;
+        }
+    }
+    let center = lo + pitch * best_k as f64;
+    let mut a = center - pitch;
+    let mut b = center + pitch;
+    for _ in 0..60 {
+        let m1 = a + (b - a) / 3.0;
+        let m2 = b - (b - a) / 3.0;
+        if residual(m1)? <= residual(m2)? {
+            b = m2;
+        } else {
+            a = m1;
+        }
+    }
+    let v = 0.5 * (a + b);
+    Ok((v - lo).rem_euclid(period) + lo)
 }
 
 /// The surface's parametric spans (u span, v span), `INFINITY` on an
