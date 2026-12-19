@@ -590,8 +590,12 @@ fn spline_full_face_volume(
 /// integral of the `u`-antiderivative of `p . (Su x Sv)` along the face
 /// loops (Green's theorem in parameter space), with the antiderivative
 /// integrated by Gauss quadrature split at interior `u` knots and the
-/// parameter speeds solved from the edge derivative. Loops are read in the
-/// surface's parametrization; the face sense selects the outward normal.
+/// parameter speeds solved from the edge derivative. Periodic axes are
+/// unwrapped to the nearest branch along each loop traversal, and a
+/// periodic `u` extends the antiderivative by whole-period integrals, so
+/// trimmed faces crossing the seam measure the same as interior windows.
+/// Open axes clamp to the surface domain; the face sense selects the
+/// outward normal.
 fn spline_trimmed_face_volume(
     body: &Body,
     use_: &FaceUse,
@@ -604,12 +608,23 @@ fn spline_trimmed_face_volume(
     {
         return Err(MeasureError::Unsupported);
     }
+    let u_period = spline.u_period();
+    let v_period = spline.v_period();
     let order = 8usize;
     let xs = ocad_math::gauss_points::gauss_points(order);
     let ws = ocad_math::gauss_points::gauss_weights(order);
     let density = |u: f64, v: f64| -> Result<f64, MeasureError> {
-        let u = u.clamp(u0, u1);
-        let v = v.clamp(v0, v1);
+        let (u, v) = spline.wrap_parameters(u, v);
+        let u = if u_period.is_some() {
+            u
+        } else {
+            u.clamp(u0, u1)
+        };
+        let v = if v_period.is_some() {
+            v
+        } else {
+            v.clamp(v0, v1)
+        };
         let point = spline.point(u, v).map_err(|_| MeasureError::Missing)?;
         let du = spline
             .u_derivative(u, v)
@@ -619,41 +634,64 @@ fn spline_trimmed_face_volume(
             .map_err(|_| MeasureError::Missing)?;
         Ok(point.coords.dot(&du.cross(&dv)))
     };
-    let potential = |u: f64, v: f64| -> Result<f64, MeasureError> {
-        if (u - u0).abs() <= 1.0e-15 * (u1 - u0).max(1.0) {
+    let integrate_u = |a: f64, b: f64, v: f64| -> Result<f64, MeasureError> {
+        if b <= a {
             return Ok(0.0);
         }
-        let mut breaks = vec![u0];
+        let mut breaks = vec![a];
         let mut knots: Vec<f64> = spline
             .knots_u()
             .iter()
             .copied()
-            .filter(|&k| k > u0 && k < u)
+            .filter(|&k| k > a && k < b)
             .collect();
         knots.sort_by(f64::total_cmp);
         knots.dedup();
         breaks.extend(knots);
-        breaks.push(u);
+        breaks.push(b);
         let mut total = 0.0;
         for pair in breaks.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            if b <= a {
+            let (seg_a, seg_b) = (pair[0], pair[1]);
+            if seg_b <= seg_a {
                 continue;
             }
-            let mid = 0.5 * (a + b);
-            let half = 0.5 * (b - a);
+            let mid = 0.5 * (seg_a + seg_b);
+            let half = 0.5 * (seg_b - seg_a);
             for (&x, &w) in xs.iter().zip(&ws) {
                 total += w * density(mid + half * x, v)? * half;
             }
         }
         Ok(total)
     };
+    let potential = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        if let Some(period) = u_period {
+            let turns = ((u - u0) / period).floor();
+            let residual = u - (u0 + turns * period);
+            let mut total = turns * integrate_u(u0, u1, v)?;
+            if residual > 0.0 {
+                total += integrate_u(u0, u0 + residual, v)?;
+            }
+            Ok(total)
+        } else {
+            let u = u.clamp(u0, u1);
+            if (u - u0).abs() <= 1.0e-15 * (u1 - u0).max(1.0) {
+                Ok(0.0)
+            } else {
+                integrate_u(u0, u, v)
+            }
+        }
+    };
     let loops = body
         .topo()
         .face_loops(use_.face)
         .ok_or(MeasureError::Missing)?;
+    let nearest = |x: f64, anchor: f64, lo: f64, hi: f64, period: Option<f64>| match period {
+        Some(p) if p > 0.0 => x + ((anchor - x) / p).round() * p,
+        _ => x.clamp(lo, hi),
+    };
     let mut integral = 0.0;
     for loop_ in loops {
+        let mut cursor: Option<(f64, f64)> = None;
         for edge_use in &loop_.uses {
             let edge = body
                 .edge(edge_use.edge)
@@ -662,6 +700,18 @@ fn spline_trimmed_face_volume(
                 continue;
             }
             let forward = edge_use.sense.is_forward();
+            let (pa, pb) = crate::domain::traversal_endpoints(&edge.curve, edge.range, forward)
+                .map_err(domain_map)?;
+            let (ura, vra) = surface_to_uv(&surface, pa).map_err(domain_map)?;
+            let (urp, vrp) = surface_to_uv(&surface, pb).map_err(domain_map)?;
+            let mut prev_u = match cursor {
+                Some((cu, _)) => nearest(ura, cu, u0, u1, u_period),
+                None => nearest(ura, ura, u0, u1, u_period),
+            };
+            let mut prev_v = match cursor {
+                Some((_, cv)) => nearest(vra, cv, v0, v1, v_period),
+                None => nearest(vra, vra, v0, v1, v_period),
+            };
             let (lo, hi) = if edge.range.0 <= edge.range.1 {
                 (edge.range.0, edge.range.1)
             } else {
@@ -685,8 +735,10 @@ fn spline_trimmed_face_volume(
                     .derivative(t)
                     .map_err(|_| MeasureError::Missing)?;
                 let (raw_u, raw_v) = surface_to_uv(&surface, point).map_err(domain_map)?;
-                let u = raw_u.clamp(u0, u1);
-                let v = raw_v.clamp(v0, v1);
+                let u = nearest(raw_u, prev_u, u0, u1, u_period);
+                let v = nearest(raw_v, prev_v, v0, v1, v_period);
+                prev_u = u;
+                prev_v = v;
                 let su = spline
                     .u_derivative(u, v)
                     .map_err(|_| MeasureError::Missing)?;
@@ -703,6 +755,10 @@ fn spline_trimmed_face_volume(
                 edge_integral += weight * potential(u, v)? * dv_dt;
             }
             integral += direction * edge_integral;
+            cursor = Some((
+                nearest(urp, prev_u, u0, u1, u_period),
+                nearest(vrp, prev_v, v0, v1, v_period),
+            ));
         }
     }
     let sign = if sense { 1.0 } else { -1.0 };
@@ -2268,6 +2324,28 @@ mod tests {
         assert!((volume - 1.0).abs() < 1e-8, "dome volume {volume}");
         let area = solid_area(&body, solid, &tols()).unwrap();
         assert!(area > 2.0, "dome area {area}");
+    }
+
+    #[test]
+    fn periodic_spline_trimmed_face_volume_unwraps_the_seam() {
+        use ocad_geom::convert_surface::cylinder_to_bspline;
+        let mut cylinder = ocad_build::prim::cylinder_solid(2.0, 3.0).unwrap();
+        let wall = FaceId(0);
+        let Surface::Cylinder(analytic) = cylinder.face(wall).unwrap().surface.clone() else {
+            panic!("cylinder wall");
+        };
+        let spline = cylinder_to_bspline(&analytic, 0.0, 3.0).unwrap();
+        assert!(spline.u_period().is_some(), "wall spline must close in u");
+        cylinder
+            .set_face_surface(wall, Surface::Spline(spline))
+            .unwrap();
+        let pi = std::f64::consts::PI;
+        let volume = solid_volume(&cylinder, SolidId(0), &tols()).unwrap();
+        let expected = 12.0 * pi;
+        assert!(
+            (volume - expected).abs() < 1e-7,
+            "spline cylinder volume {volume}"
+        );
     }
 
     #[test]
