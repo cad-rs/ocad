@@ -5,7 +5,7 @@
 //! cuts on planar straight-edged solids, circular rims of coaxial
 //! cylinder, cone-frustum and apex-cone solids, and circular plane-revolved
 //! coaxial wall-pair, sphere-revolved, torus-revolved, plane-sphere,
-//! plane-torus and sphere-sphere rims on general solids)
+//! plane-torus, sphere-sphere and torus-sphere rims on general solids)
 //! in [`blend`].
 //!
 //! Kernel crate: pure computation (chapter 6, rule 4). Operations are
