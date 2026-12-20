@@ -182,8 +182,7 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
             };
             let local = torus_loop_integral(body, &surface, loops, &pot)?;
             let vector_area = loops_vector_area(body, loops)?;
-            let sign = if geometry.sense { 1.0 } else { -1.0 };
-            Ok(sign * (local + s.center().coords.dot(&vector_area) / 3.0))
+            Ok(local + s.center().coords.dot(&vector_area) / 3.0)
         }
         Surface::Spline(spline) => {
             if is_bilinear_patch(spline) {

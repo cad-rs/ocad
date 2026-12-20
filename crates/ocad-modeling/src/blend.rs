@@ -346,6 +346,7 @@ struct RimSection {
     cap_dir: Vector3<f64>,
     wall_normal: Vector3<f64>,
     cap_normal: Vector3<f64>,
+    convex: bool,
 }
 
 fn rim_section(wall: RevolvedWall, top: bool) -> RimSection {
@@ -360,6 +361,7 @@ fn rim_section(wall: RevolvedWall, top: bool) -> RimSection {
             cap_dir: -x,
             wall_normal,
             cap_normal: z,
+            convex: true,
         }
     } else {
         RimSection {
@@ -368,6 +370,7 @@ fn rim_section(wall: RevolvedWall, top: bool) -> RimSection {
             cap_dir: -x,
             wall_normal,
             cap_normal: -z,
+            convex: true,
         }
     }
 }
@@ -384,7 +387,7 @@ fn blend_dispatch(
     if let Some(result) = try_blend_apex_cone_rim(body, edges, spec, t)? {
         return Ok(result);
     }
-    if let Some(result) = try_blend_hole_rims(body, edges, spec, t)? {
+    if let Some(result) = try_blend_plane_cylinder_rims(body, edges, spec, t)? {
         return Ok(result);
     }
     blend_planar(body, edges, spec, t)
@@ -1411,7 +1414,7 @@ fn build_apex_cone_rim_blend(
     Ok(b.build())
 }
 
-fn try_blend_hole_rims(
+fn try_blend_plane_cylinder_rims(
     body: &Body,
     edges: &[EdgeId],
     spec: BlendSpec,
@@ -1425,7 +1428,7 @@ fn try_blend_hole_rims(
         let Some(&edge) = selected.iter().next() else {
             return Ok(None);
         };
-        return try_blend_hole_rim(body, &[edge], spec, t);
+        return try_blend_plane_cylinder_rim(body, &[edge], spec, t);
     }
     let scale = scale_of(body);
     let tol = match_tol(t, scale);
@@ -1453,19 +1456,18 @@ fn try_blend_hole_rims(
         ));
     }
     let first = *selected.iter().next().ok_or(BlendError::Missing)?;
-    let Some(mut result) = try_blend_hole_rim(body, &[first], spec, t)? else {
+    let Some(mut result) = try_blend_plane_cylinder_rim(body, &[first], spec, t)? else {
         return Ok(None);
     };
     for &(center, normal, radius, start_point) in sources.iter().skip(1) {
-        let Some(mapped) = find_hole_rim_edge(&result, center, normal, radius, start_point, tol)
-        else {
+        let Some(mapped) = find_rim_edge(&result, center, normal, radius, start_point, tol) else {
             return Err(BlendError::InvalidResult(
-                "a selected hole rim was lost during the local rebuild".to_string(),
+                "a selected rim was lost during the local rebuild".to_string(),
             ));
         };
-        let Some(next) = try_blend_hole_rim(&result, &[mapped], spec, t)? else {
+        let Some(next) = try_blend_plane_cylinder_rim(&result, &[mapped], spec, t)? else {
             return Err(BlendError::Unsupported(
-                "not all selected edges are cylindrical hole rims".to_string(),
+                "not all selected edges are plane-cylinder rims".to_string(),
             ));
         };
         result = next;
@@ -1473,7 +1475,7 @@ fn try_blend_hole_rims(
     Ok(Some(result))
 }
 
-fn find_hole_rim_edge(
+fn find_rim_edge(
     body: &Body,
     center: Point3<f64>,
     normal: Vector3<f64>,
@@ -1512,7 +1514,7 @@ fn find_hole_rim_edge(
     }
     None
 }
-fn try_blend_hole_rim(
+fn try_blend_plane_cylinder_rim(
     body: &Body,
     edges: &[EdgeId],
     spec: BlendSpec,
@@ -1609,36 +1611,33 @@ fn try_blend_hole_rim(
     if radial_offset.norm() > tol || (center - plane.origin()).dot(&plane.normal()).abs() > tol {
         return Ok(None);
     }
-    let top_loops = body
+    let plane_loops = body
         .topo()
         .face_loops(plane_face)
         .ok_or(BlendError::Missing)?;
-    let mut hole_loop_index = None;
-    for (index, loop_) in top_loops.iter().enumerate() {
+    let mut rim_loop_index = None;
+    for (index, loop_) in plane_loops.iter().enumerate() {
         let uses = loop_
             .uses
             .iter()
             .filter(|edge_use| edge_use.edge == edge)
             .count();
         if uses > 0 {
-            if uses != 1 || loop_.uses.len() != 1 || hole_loop_index.is_some() {
+            if uses != 1 || loop_.uses.len() != 1 || rim_loop_index.is_some() {
                 return Ok(None);
             }
-            hole_loop_index = Some(index);
+            rim_loop_index = Some(index);
         }
     }
-    let Some(hole_loop_index) = hole_loop_index else {
+    let Some(rim_loop_index) = rim_loop_index else {
         return Ok(None);
     };
-    if plane_geometry
+    let loop_outer = plane_geometry
         .outer
-        .get(hole_loop_index)
+        .get(rim_loop_index)
         .copied()
-        .unwrap_or(false)
-    {
-        return Ok(None);
-    }
-    let top_sense = top_loops[hole_loop_index].uses[0].sense;
+        .unwrap_or(rim_loop_index == 0);
+    let top_sense = plane_loops[rim_loop_index].uses[0].sense;
     let wall_loops = body
         .topo()
         .face_loops(cylinder_face)
@@ -1699,41 +1698,69 @@ fn try_blend_hole_rim(
     if !depth.is_finite() || depth <= tol {
         return Ok(None);
     }
-    let into = delta / depth;
-    if into.dot(&axis).abs() < 1.0 - 1.0e-7 {
+    let wall_dir = delta / depth;
+    if wall_dir.dot(&axis).abs() < 1.0 - 1.0e-7 {
         return Ok(None);
     }
-    let normal = -into;
     let radial_raw = rim_point - center;
     if (radial_raw.norm() - radius).abs() > tol {
         return Ok(None);
     }
     let radial = radial_raw
         .try_normalize(1.0e-9)
-        .ok_or_else(|| BlendError::Degenerate("degenerate hole rim radial".to_string()))?;
-    if radial.dot(&normal).abs() > 1.0e-6 {
+        .ok_or_else(|| BlendError::Degenerate("degenerate rim radial".to_string()))?;
+    if radial.dot(&axis).abs() > 1.0e-6 {
         return Ok(None);
     }
-    let circle_normal_dot = circle.normal().dot(&normal);
-    let top_direction = if top_sense.is_forward() {
-        circle_normal_dot
+    let t_forward = circle
+        .normal()
+        .cross(&radial)
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate rim tangent".to_string()))?;
+    let sign_cap = if loop_outer { -1.0 } else { 1.0 };
+    let cap_dir = radial * sign_cap;
+    let wall_tangent = if wall_sense.is_forward() {
+        t_forward
     } else {
-        -circle_normal_dot
+        -t_forward
     };
-    let wall_direction = if wall_sense.is_forward() {
-        circle_normal_dot
+    let wall_normal = wall_tangent
+        .cross(&wall_dir)
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate rim wall normal".to_string()))?;
+    if wall_normal.dot(&radial).abs() < 1.0 - 1.0e-7 {
+        return Ok(None);
+    }
+    let top_tangent = if top_sense.is_forward() {
+        t_forward
     } else {
-        -circle_normal_dot
+        -t_forward
     };
-    if top_direction >= 0.0 || wall_direction <= 0.0 {
+    let cap_normal = top_tangent
+        .cross(&cap_dir)
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate rim cap normal".to_string()))?;
+    if cap_normal.dot(&axis).abs() < 1.0 - 1.0e-7
+        || cap_normal.dot(&radial).abs() > 1.0e-6
+        || cap_normal.cross(&plane.normal()).norm() > 1.0e-6
+    {
+        return Ok(None);
+    }
+    let signed_side = wall_dir.dot(&cap_normal);
+    if (signed_side.abs() - 1.0).abs() > 1.0e-6 {
+        return Ok(None);
+    }
+    let side = if signed_side > 0.0 { 1.0 } else { -1.0 };
+    if (cap_dir.dot(&wall_normal) - side).abs() > 1.0e-5 {
         return Ok(None);
     }
     let section = RimSection {
         origin: rim_point,
-        wall_dir: -normal,
-        cap_dir: radial,
-        wall_normal: -radial,
-        cap_normal: normal,
+        wall_dir,
+        cap_dir,
+        wall_normal,
+        cap_normal,
+        convex: side < 0.0,
     };
     let (wall_distance, cap_distance) =
         rim_distances(spec, cylinder_face, plane_face, &section, tol)?;
@@ -1753,21 +1780,42 @@ fn try_blend_hole_rim(
     };
     if wall_distance <= tol || cap_distance <= tol {
         return Err(BlendError::InvalidInput(
-            "the hole rim blend size must be positive".to_string(),
+            "the rim blend size must be positive".to_string(),
         ));
     }
     if depth - wall_distance <= tol {
         return Err(BlendError::InvalidInput(
-            "the hole rim blend runs past the hole depth".to_string(),
+            "the rim blend runs past the wall".to_string(),
+        ));
+    }
+    let plane_radius = radius + sign_cap * cap_distance;
+    if !plane_radius.is_finite() || plane_radius <= tol {
+        return Err(BlendError::InvalidInput(
+            "the rim blend runs past the plane face".to_string(),
         ));
     }
 
-    let y_axis = normal
+    let y_axis = cap_normal
         .cross(&radial)
         .try_normalize(1.0e-9)
-        .ok_or_else(|| BlendError::Degenerate("degenerate hole rim frame".to_string()))?;
-    let top_point = center + radial * (radius + cap_distance);
-    let wall_point = center + radial * radius - normal * wall_distance;
+        .ok_or_else(|| BlendError::Degenerate("degenerate rim frame".to_string()))?;
+    let top_point = center + radial * plane_radius;
+    let wall_center = center + wall_dir * wall_distance;
+    let wall_point = wall_center + radial * radius;
+    let plane_use = if loop_outer {
+        Sense::Forward
+    } else {
+        Sense::Reversed
+    };
+    let wall_use = if (wall_normal.cross(&y_axis) - wall_dir).norm() <= 1.0e-5 {
+        Sense::Forward
+    } else if (wall_normal.cross(&(-y_axis)) - wall_dir).norm() <= 1.0e-5 {
+        Sense::Reversed
+    } else {
+        return Ok(None);
+    };
+    let band_top_use = plane_use.flipped();
+    let band_wall_use = wall_use.flipped();
     let mut builder = BodyBuilder::new();
     let mut vertex_map: Vec<Option<VertexId>> = vec![None; body.topo().len_vertices()];
     for (i, slot) in vertex_map.iter_mut().enumerate() {
@@ -1812,8 +1860,8 @@ fn try_blend_hole_rim(
         };
         *slot = Some(new_edge);
     }
-    let top_circle = Circle3::try_new(center, radial, y_axis, radius + cap_distance)
-        .map_err(|_| BlendError::Degenerate("degenerate hole top contact circle".to_string()))?;
+    let top_circle = Circle3::try_new(center, radial, y_axis, plane_radius)
+        .map_err(|_| BlendError::Degenerate("degenerate top contact circle".to_string()))?;
     let top_edge = builder
         .add_edge(
             Curve3::Circle(top_circle),
@@ -1823,8 +1871,8 @@ fn try_blend_hole_rim(
             t,
         )
         .map_err(map_build_error)?;
-    let wall_circle = Circle3::try_new(center - normal * wall_distance, radial, y_axis, radius)
-        .map_err(|_| BlendError::Degenerate("degenerate hole wall contact circle".to_string()))?;
+    let wall_circle = Circle3::try_new(wall_center, radial, y_axis, radius)
+        .map_err(|_| BlendError::Degenerate("degenerate wall contact circle".to_string()))?;
     let wall_edge = builder
         .add_edge(
             Curve3::Circle(wall_circle),
@@ -1853,11 +1901,11 @@ fn try_blend_hole_rim(
     let seam_length = seam_delta.norm();
     if seam_length <= tol || !seam_length.is_finite() {
         return Err(BlendError::Degenerate(
-            "a hole rim seam has no length".to_string(),
+            "a rim seam has no length".to_string(),
         ));
     }
     let seam_line = Line3::try_new(start_point, seam_delta / seam_length)
-        .map_err(|_| BlendError::Degenerate("degenerate hole rim seam".to_string()))?;
+        .map_err(|_| BlendError::Degenerate("degenerate rim seam".to_string()))?;
     let new_wall_seam = builder
         .add_edge(
             Curve3::Line(seam_line),
@@ -1869,21 +1917,19 @@ fn try_blend_hole_rim(
         .map_err(map_build_error)?;
     let (band_surface, band_seam, band_sense) = if let Some(radius_fillet) = fillet_radius {
         let torus = Torus::try_new(
-            center - normal * radius_fillet,
+            wall_center,
             radial,
             y_axis,
-            normal,
-            radius + radius_fillet,
+            cap_normal,
+            plane_radius,
             radius_fillet,
         )
-        .map_err(|_| BlendError::Degenerate("degenerate hole fillet torus".to_string()))?;
-        let seam_circle = Circle3::try_new(
-            top_point - normal * radius_fillet,
-            normal,
-            -radial,
-            radius_fillet,
-        )
-        .map_err(|_| BlendError::Degenerate("degenerate hole fillet seam".to_string()))?;
+        .map_err(|_| BlendError::Degenerate("degenerate rim fillet torus".to_string()))?;
+        let seam_center = wall_center + radial * plane_radius;
+        let u_top = -wall_dir;
+        let u_wall = -cap_dir;
+        let seam_circle = Circle3::try_new(seam_center, u_top, u_wall, radius_fillet)
+            .map_err(|_| BlendError::Degenerate("degenerate rim fillet seam".to_string()))?;
         let seam = builder
             .add_edge(
                 Curve3::Circle(seam_circle),
@@ -1893,26 +1939,73 @@ fn try_blend_hole_rim(
                 t,
             )
             .map_err(map_build_error)?;
-        (Surface::Torus(torus), seam, true)
+        let t_use = if band_top_use.is_forward() {
+            y_axis
+        } else {
+            -y_axis
+        };
+        let loop_normal = t_use
+            .cross(&u_wall)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate rim fillet normal".to_string()))?;
+        let natural = cap_normal * (-side);
+        let dot = loop_normal.dot(&natural);
+        if dot.abs() < 0.5 {
+            return Ok(None);
+        }
+        (Surface::Torus(torus), seam, dot > 0.0)
     } else {
-        let canonical =
-            revolved_linear_surface(-wall_distance, radius, 0.0, radius + cap_distance, tol)?;
-        let rotation = nalgebra::Matrix3::from_columns(&[radial, y_axis, normal]);
+        let z_wall = wall_dir.dot(&cap_normal) * wall_distance;
+        let (z_low, r_low, z_high, r_high) = if z_wall > 0.0 {
+            (0.0, plane_radius, z_wall, radius)
+        } else {
+            (z_wall, radius, 0.0, plane_radius)
+        };
+        let canonical = revolved_linear_surface(z_low, r_low, z_high, r_high, tol)?;
+        let rotation = nalgebra::Matrix3::from_columns(&[radial, y_axis, cap_normal]);
         let rigid = ocad_math::Rigid3::new(rotation, center.coords);
+        let local_top = Point3::new(plane_radius, 0.0, 0.0);
+        let v_param_top = match &canonical {
+            Surface::Cylinder(cyl) => (local_top - cyl.origin()).dot(&cyl.axis()),
+            Surface::Cone(cone) => (local_top - cone.apex()).dot(&cone.axis()),
+            _ => {
+                return Err(BlendError::Degenerate(
+                    "unexpected rim chamfer carrier".to_string(),
+                ));
+            }
+        };
         let surface = canonical.transformed(&rigid);
+        let natural = surface
+            .evaluate(0.0, v_param_top)
+            .map_err(|_| BlendError::Degenerate("degenerate rim chamfer carrier".to_string()))?
+            .normal;
         let face_delta = wall_point - top_point;
         let face_length = face_delta.norm();
         if face_length <= tol || !face_length.is_finite() {
             return Err(BlendError::Degenerate(
-                "a hole chamfer seam has no length".to_string(),
+                "a rim chamfer seam has no length".to_string(),
             ));
         }
-        let line = Line3::try_new(top_point, face_delta / face_length)
-            .map_err(|_| BlendError::Degenerate("degenerate hole chamfer seam".to_string()))?;
+        let direction = face_delta / face_length;
+        let t_use = if band_top_use.is_forward() {
+            y_axis
+        } else {
+            -y_axis
+        };
+        let loop_normal = t_use
+            .cross(&direction)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate rim chamfer normal".to_string()))?;
+        let dot = loop_normal.dot(&natural);
+        if dot.abs() < 0.5 {
+            return Ok(None);
+        }
+        let line = Line3::try_new(top_point, direction)
+            .map_err(|_| BlendError::Degenerate("degenerate rim chamfer seam".to_string()))?;
         let seam = builder
             .add_edge(Curve3::Line(line), (0.0, face_length), v_top, v_wall, t)
             .map_err(map_build_error)?;
-        (surface, seam, false)
+        (surface, seam, dot > 0.0)
     };
     let remap_loop = |loop_: &Loop| -> Result<Loop, BlendError> {
         let mut uses = Vec::with_capacity(loop_.uses.len());
@@ -1941,7 +2034,7 @@ fn try_blend_hole_rim(
                     if edge_use.edge == edge {
                         uses.push(EdgeUse {
                             edge: top_edge,
-                            sense: Sense::Reversed,
+                            sense: plane_use,
                         });
                     } else {
                         let mapped = edge_map
@@ -1963,7 +2056,7 @@ fn try_blend_hole_rim(
                     if edge_use.edge == edge {
                         uses.push(EdgeUse {
                             edge: wall_edge,
-                            sense: Sense::Forward,
+                            sense: wall_use,
                         });
                     } else if edge_use.edge == seam_edge {
                         uses.push(EdgeUse {
@@ -2029,7 +2122,7 @@ fn try_blend_hole_rim(
                 uses: vec![
                     EdgeUse {
                         edge: top_edge,
-                        sense: Sense::Forward,
+                        sense: band_top_use,
                     },
                     EdgeUse {
                         edge: band_seam,
@@ -2037,7 +2130,7 @@ fn try_blend_hole_rim(
                     },
                     EdgeUse {
                         edge: wall_edge,
-                        sense: Sense::Reversed,
+                        sense: band_wall_use,
                     },
                     EdgeUse {
                         edge: band_seam,
@@ -2069,6 +2162,7 @@ fn try_blend_hole_rim(
     validate_result(&result, t)?;
     Ok(Some(result))
 }
+
 fn rim_distances(
     spec: BlendSpec,
     wall_face: FaceId,
@@ -2098,7 +2192,7 @@ fn rim_distances(
                 dir0,
                 dir1,
                 normal0,
-                true,
+                section.convex,
                 distance,
                 angle,
                 tol,
@@ -2154,7 +2248,7 @@ fn revolved_linear_surface(
     } else {
         let apex_z = z_low + r_low * dz / (-dr);
         let semi_angle = ocad_math::deterministic::atan2(-dr, dz);
-        Cone::try_new(Point3::new(0.0, 0.0, apex_z), -z, x, y, semi_angle)
+        Cone::try_new(Point3::new(0.0, 0.0, apex_z), -z, x, -y, semi_angle)
             .map(Surface::Cone)
             .map_err(|_| BlendError::Degenerate("degenerate rim chamfer cone".to_string()))
     }
@@ -6149,6 +6243,206 @@ mod hole_rim_tests {
         assert!(
             (got - expected).abs() < 1e-6,
             "both hole rims vol={got} expected={expected}"
+        );
+        assert_eq!(both.topo().len_vertices(), body.topo().len_vertices() + 2);
+        assert_eq!(both.topo().len_edges(), body.topo().len_edges() + 4);
+        assert_eq!(both.topo().len_faces(), body.topo().len_faces() + 2);
+    }
+
+    fn box_with_boss() -> Body {
+        let t = Tolerances::spike();
+        let box_body = ocad_build::prim::box_solid([0.0, 0.0, 0.0], 10.0, 10.0, 4.0).unwrap();
+        let cylinder_base = ocad_build::prim::cylinder_solid(2.0, 6.0).unwrap();
+        let shift = ocad_math::Rigid3::new(Matrix3::identity(), Vector3::new(5.0, 5.0, 1.0));
+        let cylinder = ocad_build::transformed_body(&cylinder_base, &shift);
+        run_boolean(BoolOp::Fuse, &box_body, &cylinder, &t).unwrap()
+    }
+
+    fn boss_rim(body: &Body, z: f64) -> EdgeId {
+        for i in 0..body.topo().len_edges() {
+            let edge = EdgeId(i as u32);
+            let Ok(geometry) = body.edge(edge) else {
+                continue;
+            };
+            let Curve3::Circle(circle) = &geometry.curve else {
+                continue;
+            };
+            let center = circle.center();
+            if (center.x - 5.0).abs() < 1.0e-6
+                && (center.y - 5.0).abs() < 1.0e-6
+                && (center.z - z).abs() < 1.0e-6
+                && (circle.radius() - 2.0).abs() < 1.0e-6
+            {
+                return edge;
+            }
+        }
+        panic!("boss rim at z={z} not found");
+    }
+
+    fn rim_faces(body: &Body, edge: EdgeId) -> (FaceId, FaceId) {
+        let mut faces = Vec::new();
+        for i in 0..body.topo().len_faces() {
+            let face = FaceId(i as u32);
+            let loops = body.topo().face_loops(face).unwrap();
+            if loops
+                .iter()
+                .any(|lp| lp.uses.iter().any(|use_| use_.edge == edge))
+            {
+                faces.push(face);
+            }
+        }
+        assert_eq!(faces.len(), 2);
+        if matches!(body.face(faces[0]).unwrap().surface, Surface::Plane(_)) {
+            (faces[0], faces[1])
+        } else {
+            (faces[1], faces[0])
+        }
+    }
+
+    fn boss_fillet_section(radius: f64, r: f64) -> f64 {
+        let area = r * r * (1.0 - std::f64::consts::PI / 4.0);
+        radius * area + r * r * r * (5.0 / 6.0 - std::f64::consts::PI / 4.0)
+    }
+
+    fn boss_top_fillet_section(radius: f64, r: f64) -> f64 {
+        let area = r * r * (1.0 - std::f64::consts::PI / 4.0);
+        radius * area - r * r * r * (5.0 / 6.0 - std::f64::consts::PI / 4.0)
+    }
+
+    #[test]
+    fn boss_rims_fillet_and_chamfer_exact_volume() {
+        let t = Tolerances::spike();
+        let body = box_with_boss();
+        let base = boss_rim(&body, 4.0);
+        let top = boss_rim(&body, 7.0);
+        let original = 400.0 + 12.0 * std::f64::consts::PI;
+        let r = 0.5;
+        assert!((volume(&body, &t) - original).abs() < 1e-6);
+        let rounded_base = fillet(&body, &[base], r, &t).unwrap();
+        let added = 2.0 * std::f64::consts::PI * boss_fillet_section(2.0, r);
+        let got_base = volume(&rounded_base, &t);
+        assert!(
+            (got_base - (original + added)).abs() < 1e-6,
+            "boss base fillet vol={got_base} expected={}",
+            original + added
+        );
+        assert!((0..rounded_base.topo().len_faces()).any(|i| matches!(
+            rounded_base.face(FaceId(i as u32)).unwrap().surface,
+            Surface::Torus(_)
+        )));
+
+        let rounded_top = fillet(&body, &[top], r, &t).unwrap();
+        let removed = 2.0 * std::f64::consts::PI * boss_top_fillet_section(2.0, r);
+        let got_top = volume(&rounded_top, &t);
+        assert!(
+            (got_top - (original - removed)).abs() < 1e-6,
+            "boss top fillet vol={got_top} expected={}",
+            original - removed
+        );
+
+        let d = 0.5;
+        let base_chamfer = chamfer(&body, &[base], ChamferSpec::Symmetric(d), &t).unwrap();
+        let added_chamfer = std::f64::consts::PI * d * d * (2.0 + d / 3.0);
+        let got_base_chamfer = volume(&base_chamfer, &t);
+        assert!(
+            (got_base_chamfer - (original + added_chamfer)).abs() < 1e-6,
+            "boss base chamfer vol={got_base_chamfer} expected={}",
+            original + added_chamfer
+        );
+        let top_chamfer = chamfer(&body, &[top], ChamferSpec::Symmetric(d), &t).unwrap();
+        let removed_chamfer = std::f64::consts::PI * d * d * (2.0 - d / 3.0);
+        let got_top_chamfer = volume(&top_chamfer, &t);
+        assert!(
+            (got_top_chamfer - (original - removed_chamfer)).abs() < 1e-6,
+            "boss top chamfer vol={got_top_chamfer} expected={}",
+            original - removed_chamfer
+        );
+
+        let (plane_face, cylinder_face) = rim_faces(&body, base);
+        let (dw, dc) = if cylinder_face < plane_face {
+            (0.6, 0.4)
+        } else {
+            (0.4, 0.6)
+        };
+        let base_two = chamfer(&body, &[base], ChamferSpec::TwoDistances(0.6, 0.4), &t).unwrap();
+        let added_two = std::f64::consts::PI * dw * dc * (2.0 + dc / 3.0);
+        let got_two = volume(&base_two, &t);
+        assert!(
+            (got_two - (original + added_two)).abs() < 1e-6,
+            "boss base two-distance chamfer vol={got_two} expected={}",
+            original + added_two
+        );
+
+        let base_angle = chamfer(
+            &body,
+            &[base],
+            ChamferSpec::DistanceAngle {
+                distance: d,
+                angle: std::f64::consts::FRAC_PI_4,
+            },
+            &t,
+        )
+        .unwrap();
+        let got_angle = volume(&base_angle, &t);
+        assert!(
+            (got_angle - (original + added_chamfer)).abs() < 1e-6,
+            "boss base angle chamfer vol={got_angle} expected={}",
+            original + added_chamfer
+        );
+    }
+
+    #[test]
+    fn transformed_boss_base_rim_fillet_exact_volume() {
+        let t = Tolerances::spike();
+        let body = box_with_boss();
+        let rotation = Matrix3::from_columns(&[
+            Vector3::new(0.0, 1.0, 0.0),
+            Vector3::new(-1.0, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, 1.0),
+        ]);
+        let rigid = ocad_math::Rigid3::new(rotation, Vector3::new(3.0, -2.0, 7.0));
+        let moved = ocad_build::transformed_body(&body, &rigid);
+        let center = rigid.apply_point(Point3::new(5.0, 5.0, 4.0));
+        let base = (0..moved.topo().len_edges())
+            .map(|i| EdgeId(i as u32))
+            .find(|&edge| {
+                let Ok(geometry) = moved.edge(edge) else {
+                    return false;
+                };
+                let Curve3::Circle(circle) = &geometry.curve else {
+                    return false;
+                };
+                (circle.center() - center).norm() < 1.0e-6 && (circle.radius() - 2.0).abs() < 1.0e-6
+            })
+            .expect("transformed boss base rim not found");
+        let original = 400.0 + 12.0 * std::f64::consts::PI;
+        let r = 0.5;
+        let rounded = fillet(&moved, &[base], r, &t).unwrap();
+        let added = 2.0 * std::f64::consts::PI * boss_fillet_section(2.0, r);
+        let got = volume(&rounded, &t);
+        assert!(
+            (got - (original + added)).abs() < 1e-6,
+            "transformed boss base fillet vol={got} expected={}",
+            original + added
+        );
+    }
+
+    #[test]
+    fn both_boss_rims_selected_in_one_call_exact_volume() {
+        let t = Tolerances::spike();
+        let body = box_with_boss();
+        let base = boss_rim(&body, 4.0);
+        let top = boss_rim(&body, 7.0);
+        let original = 400.0 + 12.0 * std::f64::consts::PI;
+        let r = 0.5;
+        let both = fillet(&body, &[base, top], r, &t).unwrap();
+        let added = 2.0 * std::f64::consts::PI * boss_fillet_section(2.0, r);
+        let removed = 2.0 * std::f64::consts::PI * boss_top_fillet_section(2.0, r);
+        let got = volume(&both, &t);
+        assert!(
+            (got - (original + added - removed)).abs() < 1e-6,
+            "both boss rims vol={got} expected={}",
+            original + added - removed
         );
         assert_eq!(both.topo().len_vertices(), body.topo().len_vertices() + 2);
         assert_eq!(both.topo().len_edges(), body.topo().len_edges() + 4);
