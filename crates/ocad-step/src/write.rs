@@ -1713,6 +1713,11 @@ impl<'a> BodyWriter<'a> {
             point_refs.push(point);
         }
         let controls_text = refs(&point_refs);
+        if polyline_controls(curve).is_some() {
+            return Ok(self
+                .builder
+                .add_dedup(format!("POLYLINE('',({controls_text}))")));
+        }
         let (distinct, mults) = knot_mults(curve.knots());
         let mults_text = ints(&mults);
         let knots_text = self.reals(&distinct)?;
@@ -1949,6 +1954,11 @@ impl<'a> BodyWriter<'a> {
             point_refs.push(point);
         }
         let controls_text = refs(&point_refs);
+        if polyline_controls(curve).is_some() {
+            return Ok(self
+                .builder
+                .add_dedup(format!("POLYLINE('',({controls_text}))")));
+        }
         let (distinct, mults) = knot_mults(curve.knots());
         let mults_text = ints(&mults);
         let knots_text = self.reals(&distinct)?;
@@ -2358,6 +2368,41 @@ fn pcurve_factors(surface: &Surface, unit_scale: f64) -> (f64, f64) {
         Surface::Offset(offset) => pcurve_factors(&offset.basis, unit_scale),
         _ => (1.0, 1.0),
     }
+}
+
+/// The controls of a degree-one clamped spline with the native polyline knot
+/// layout `0,0,1,...,n-2,n-1,n-1` and unit weights, if it has that form.
+fn polyline_controls(spline: &ocad_geom::BSplineCurve) -> Option<&[Vector4<f64>]> {
+    let controls = spline.controls();
+    if controls.len() < 2 || spline.degree() != 1 {
+        return None;
+    }
+    if controls
+        .iter()
+        .any(|control| (control.w - 1.0).abs() > 1e-12)
+    {
+        return None;
+    }
+    let count = controls.len();
+    let last = (count - 1) as f64;
+    let mut expected = Vec::with_capacity(count + 2);
+    expected.extend([0.0, 0.0]);
+    for index in 1..count - 1 {
+        expected.push(index as f64);
+    }
+    expected.extend([last, last]);
+    let knots = spline.knots();
+    if knots.len() != expected.len() {
+        return None;
+    }
+    if knots
+        .iter()
+        .zip(&expected)
+        .any(|(actual, expected)| (actual - expected).abs() > 1e-12 * (1.0 + expected.abs()))
+    {
+        return None;
+    }
+    Some(controls)
 }
 
 /// The factor a trimmed curve's parameter values divide by for the file: a
@@ -4265,6 +4310,88 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let bodies = read_bodies(&double);
         assert_eq!(bodies.len(), 2);
         assert_eq!(sorted_points(&bodies[0]), sorted_points(&bodies[1]));
+    }
+
+    #[test]
+    fn polyline_splines_write_native_polyline_entities() {
+        let mut builder = Builder {
+            unit_scale: 1.0,
+            ..Builder::default()
+        };
+        let (id3, id2) = {
+            let mut writer = BodyWriter::new(&mut builder, 1, StepSchema::Ap214);
+            let spline3 = ocad_geom::BSplineCurve::try_new(
+                1,
+                vec![0.0, 0.0, 1.0, 2.0, 2.0],
+                vec![
+                    Vector4::new(0.0, 0.0, 0.0, 1.0),
+                    Vector4::new(2.0, 0.0, 0.0, 1.0),
+                    Vector4::new(2.0, 3.0, 0.0, 1.0),
+                ],
+            )
+            .unwrap();
+            let id3 = writer.write_curve(&Curve3::Spline(spline3)).unwrap();
+            let spline2 = ocad_geom::BSplineCurve::try_new(
+                1,
+                vec![0.0, 0.0, 1.0, 2.0, 2.0],
+                vec![
+                    Vector4::new(0.0, 0.0, 0.0, 1.0),
+                    Vector4::new(2.0, 0.0, 0.0, 1.0),
+                    Vector4::new(2.0, 3.0, 0.0, 1.0),
+                ],
+            )
+            .unwrap();
+            let id2 = writer.write_bspline_curve2(&spline2).unwrap();
+            (id3, id2)
+        };
+        let row = |id: u64| builder.rows[id as usize - 1].as_deref().unwrap();
+        assert!(row(id3).starts_with("POLYLINE('',("), "{}", row(id3));
+        assert!(row(id2).starts_with("POLYLINE('',("), "{}", row(id2));
+    }
+
+    #[test]
+    fn polyline_edge_round_trips_through_native_polyline() {
+        let mut builder = ocad_build::BodyBuilder::new();
+        let start = builder.add_vertex(Point3::new(0.0, 0.0, 0.0));
+        let end = builder.add_vertex(Point3::new(2.0, 3.0, 0.0));
+        let spline = ocad_geom::BSplineCurve::try_new(
+            1,
+            vec![0.0, 0.0, 1.0, 2.0, 2.0],
+            vec![
+                Vector4::new(0.0, 0.0, 0.0, 1.0),
+                Vector4::new(2.0, 0.0, 0.0, 1.0),
+                Vector4::new(2.0, 3.0, 0.0, 1.0),
+            ],
+        )
+        .unwrap();
+        builder
+            .add_edge(
+                Curve3::Spline(spline),
+                (0.0, 2.0),
+                start,
+                end,
+                &Tolerances::spike(),
+            )
+            .unwrap();
+        let body = builder.build();
+        let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        assert!(text.contains("POLYLINE('',("), "{text}");
+        let file = parse_step_text(&text);
+        let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let edge = bodies[0].edge(EdgeId(0)).unwrap();
+        let basis = match &edge.curve {
+            Curve3::Spline(spline) => spline,
+            Curve3::Trimmed(trimmed) => match &trimmed.basis {
+                Curve3::Spline(spline) => spline,
+                other => panic!("expected spline basis, got {other:?}"),
+            },
+            other => panic!("expected polyline spline edge, got {other:?}"),
+        };
+        assert_eq!(basis.degree(), 1);
+        assert_eq!(basis.controls().len(), 3);
+        assert!((basis.point(1.0).unwrap() - Point3::new(2.0, 0.0, 0.0)).norm() < 1e-12);
+        assert!((basis.point(2.0).unwrap() - Point3::new(2.0, 3.0, 0.0)).norm() < 1e-12);
     }
 
     /// Pure-geometry writers reuse an existing row for an identical carrier,
