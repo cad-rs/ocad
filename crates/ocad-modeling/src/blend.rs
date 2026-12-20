@@ -6784,6 +6784,19 @@ mod hole_rim_tests {
         std::f64::consts::PI * distance * distance * sin_phi * centroid_radius
     }
 
+    fn wedge_chamfer_volume_asym(
+        axis_radius: f64,
+        cap_distance: f64,
+        wall_distance: f64,
+        sign_cap: f64,
+        wall_radial: f64,
+    ) -> f64 {
+        let sin_phi = (1.0 - wall_radial * wall_radial).max(0.0).sqrt();
+        let centroid_radius =
+            axis_radius + (sign_cap * cap_distance + wall_radial * wall_distance) / 3.0;
+        std::f64::consts::PI * cap_distance * wall_distance * sin_phi * centroid_radius
+    }
+
     #[test]
     fn cone_boss_rims_fillet_and_chamfer_exact_volume() {
         let t = Tolerances::spike();
@@ -6826,6 +6839,36 @@ mod hole_rim_tests {
             (got_top_chamfer - (original - removed_chamfer)).abs() < 1e-6,
             "cone boss top chamfer vol={got_top_chamfer} expected={}",
             original - removed_chamfer
+        );
+        let base_two = chamfer(&body, &[base], ChamferSpec::TwoDistances(0.3, 0.4), &t).unwrap();
+        let two_cap = 0.3;
+        let two_wall = 0.4;
+        let added_two = wedge_chamfer_volume_asym(2.5, two_cap, two_wall, 1.0, wall_radial);
+        let got_two = volume(&base_two, &t);
+        assert!(
+            (got_two - (original + added_two)).abs() < 1e-6,
+            "cone boss base two-distance chamfer vol={got_two} expected={}",
+            original + added_two
+        );
+        let cap_angle = std::f64::consts::FRAC_PI_4;
+        let base_angle = chamfer(
+            &body,
+            &[base],
+            ChamferSpec::DistanceAngle {
+                distance: two_cap,
+                angle: cap_angle,
+            },
+            &t,
+        )
+        .unwrap();
+        let wa = (1.0 - wall_radial * wall_radial).max(0.0).sqrt();
+        let wall_angle = two_cap / (wall_radial + wa / cap_angle.tan());
+        let added_angle = wedge_chamfer_volume_asym(2.5, two_cap, wall_angle, 1.0, wall_radial);
+        let got_angle = volume(&base_angle, &t);
+        assert!(
+            (got_angle - (original + added_angle)).abs() < 1e-6,
+            "cone boss base angle chamfer vol={got_angle} expected={}",
+            original + added_angle
         );
     }
 
