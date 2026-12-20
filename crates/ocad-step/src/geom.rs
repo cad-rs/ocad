@@ -4338,7 +4338,7 @@ impl GeometryMapper {
         if params.len() != expected {
             return Err(Skip::Bad("curve parameter count"));
         }
-        let degree = num(&params[degree_at])? as usize;
+        let degree = spline_degree(&params[degree_at])?;
         let points = list(params.get(points_at))?;
         let mults = mult_list(&params[mults_at])?;
         let knots = knot_list(&params[knots_at])?;
@@ -4436,8 +4436,8 @@ impl GeometryMapper {
         if params.len() != expected {
             return Err(Skip::Bad("surface parameter count"));
         }
-        let degree_u = num(&params[degrees_at])? as usize;
-        let degree_v = num(&params[degrees_at + 1])? as usize;
+        let degree_u = spline_degree(&params[degrees_at])?;
+        let degree_v = spline_degree(&params[degrees_at + 1])?;
         let rows = list(params.get(rows_at))?;
         let mults_u = mult_list(&params[mults_at.0])?;
         let mults_v = mult_list(&params[mults_at.1])?;
@@ -4548,14 +4548,15 @@ impl GeometryMapper {
         if params.len() != expected {
             return Err(Skip::Bad("curve parameter count"));
         }
-        let degree = num(&params[0])? as usize;
+        let degree = spline_degree(&params[0])?;
         let points = list(params.get(1))?;
         let n = points.len();
         let (mults, knots) = if bezier {
-            if n != degree + 1 {
+            if degree.checked_add(1) != Some(n) {
                 return Err(Skip::Bad("bezier control count"));
             }
-            (vec![degree as i64 + 1, degree as i64 + 1], vec![0.0, 1.0])
+            let mult = i64::try_from(n).map_err(|_| Skip::Bad("bezier control count"))?;
+            (vec![mult, mult], vec![0.0, 1.0])
         } else if quasi {
             // n - degree + 1 knots one apart, degree + 1 at the two ends.
             if n <= degree {
@@ -4563,13 +4564,20 @@ impl GeometryMapper {
             }
             let nb_knots = n - degree + 1;
             let mut mults = vec![1i64; nb_knots];
-            mults[0] = degree as i64 + 1;
-            mults[nb_knots - 1] = degree as i64 + 1;
+            let mult = i64::try_from(degree + 1).map_err(|_| Skip::Bad("spline degree"))?;
+            mults[0] = mult;
+            mults[nb_knots - 1] = mult;
             let knots = (0..nb_knots).map(|k| k as f64).collect();
             (mults, knots)
         } else {
             // n + degree + 1 knots one apart, multiplicity 1 each.
-            let nb_knots = n + degree + 1;
+            if n <= degree {
+                return Err(Skip::Bad("curve degree above control count"));
+            }
+            let nb_knots = n
+                .checked_add(degree)
+                .and_then(|value| value.checked_add(1))
+                .ok_or(Skip::Bad("curve knot count overflow"))?;
             let mults = vec![1i64; nb_knots];
             let knots = (0..nb_knots).map(|k| k as f64).collect();
             (mults, knots)
@@ -4594,8 +4602,8 @@ impl GeometryMapper {
         if params.len() != expected {
             return Err(Skip::Bad("surface parameter count"));
         }
-        let degree_u = num(&params[0])? as usize;
-        let degree_v = num(&params[1])? as usize;
+        let degree_u = spline_degree(&params[0])?;
+        let degree_v = spline_degree(&params[1])?;
         let rows = list(params.get(2))?;
         let n_u = rows.len();
         let n_v = match rows.first() {
@@ -4604,22 +4612,30 @@ impl GeometryMapper {
         };
         let rule = |degree: usize, count: usize| -> Result<(Vec<i64>, Vec<f64>), Skip> {
             if bezier {
-                if count != degree + 1 {
+                if degree.checked_add(1) != Some(count) {
                     return Err(Skip::Bad("bezier control count"));
                 }
-                Ok((vec![degree as i64 + 1, degree as i64 + 1], vec![0.0, 1.0]))
+                let mult = i64::try_from(count).map_err(|_| Skip::Bad("bezier control count"))?;
+                Ok((vec![mult, mult], vec![0.0, 1.0]))
             } else if quasi {
                 if count <= degree {
                     return Err(Skip::Bad("surface degree above control count"));
                 }
                 let nb_knots = count - degree + 1;
                 let mut mults = vec![1i64; nb_knots];
-                mults[0] = degree as i64 + 1;
-                mults[nb_knots - 1] = degree as i64 + 1;
+                let mult = i64::try_from(degree + 1).map_err(|_| Skip::Bad("spline degree"))?;
+                mults[0] = mult;
+                mults[nb_knots - 1] = mult;
                 let knots = (0..nb_knots).map(|k| k as f64).collect();
                 Ok((mults, knots))
             } else {
-                let nb_knots = count + degree + 1;
+                if count <= degree {
+                    return Err(Skip::Bad("surface degree above control count"));
+                }
+                let nb_knots = count
+                    .checked_add(degree)
+                    .and_then(|value| value.checked_add(1))
+                    .ok_or(Skip::Bad("surface knot count overflow"))?;
                 let mults = vec![1i64; nb_knots];
                 let knots = (0..nb_knots).map(|k| k as f64).collect();
                 Ok((mults, knots))
@@ -5943,6 +5959,15 @@ pub(crate) fn arg_num(params: &[Param], index: usize) -> Result<f64, ParamAccess
     num(params.get(index).ok_or(ParamAccess)?)
 }
 
+/// A B-spline degree attribute: a positive whole number.
+fn spline_degree(p: &Param) -> Result<usize, Skip> {
+    let value = num(p).map_err(|_| Skip::Bad("spline degree"))?;
+    if !value.is_finite() || value < 1.0 || value.fract().abs() > 1e-9 {
+        return Err(Skip::Bad("spline degree"));
+    }
+    Ok(value as usize)
+}
+
 /// Parses the optional `pnindex` list of a tessellated face into zero-based
 /// `COORDINATES_LIST` point indices; empty when the attribute is unset.
 fn face_point_index(p: Option<&Param>) -> Result<Vec<usize>, Skip> {
@@ -6182,7 +6207,10 @@ fn clamp_bspline_knots(
         return None;
     }
     let n = controls.len();
-    if degree == 0 || n == 0 || flat.len() != n + degree + 1 {
+    let expected = n
+        .checked_add(degree)
+        .and_then(|value| value.checked_add(1))?;
+    if degree == 0 || n == 0 || flat.len() != expected {
         return None;
     }
     let lo = *flat.get(degree)?;
@@ -6976,6 +7004,162 @@ geometric_representation_item&rational_b_spline_curve&representation_item"
         assert!((mid.x - 1.5).abs() < 1e-12, "{mid:?}");
         assert_eq!(c.controls().len(), 4);
         assert!((c.controls()[1].w - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn spline_curve_reader_rejects_malformed_knots_degrees_and_weights() {
+        let controls: Vec<Entity> = (0..4).map(|k| pt(10 + k, k as f64, 0.0, 0.0)).collect();
+        let simple =
+            |id: u64, degree: Param, points: &[u64], mults: Vec<i64>, knots: Vec<f64>| -> Entity {
+                Entity {
+                    id,
+                    keyword: "b_spline_curve_with_knots".into(),
+                    params: vec![
+                        Param::Str(String::new()),
+                        degree,
+                        Param::List(points.iter().map(|&p| rr(p)).collect()),
+                        Param::Enumeration("unspecified".into()),
+                        Param::Enumeration("f".into()),
+                        Param::Enumeration("f".into()),
+                        Param::List(mults.into_iter().map(i).collect()),
+                        Param::List(knots.into_iter().map(r).collect()),
+                        Param::Enumeration("piecewise_bezier_knots".into()),
+                    ],
+                }
+            };
+        let rational = |id: u64,
+                        degree: Param,
+                        points: &[u64],
+                        mults: Vec<i64>,
+                        knots: Vec<f64>,
+                        weights: Vec<f64>|
+         -> Entity {
+            Entity {
+                id,
+                keyword: "bounded_curve&b_spline_curve&b_spline_curve_with_knots&curve&\
+geometric_representation_item&rational_b_spline_curve&representation_item"
+                    .into(),
+                params: vec![
+                    degree,
+                    Param::List(points.iter().map(|&p| rr(p)).collect()),
+                    Param::Enumeration("unspecified".into()),
+                    Param::Enumeration("f".into()),
+                    Param::Enumeration("f".into()),
+                    Param::List(mults.into_iter().map(i).collect()),
+                    Param::List(knots.into_iter().map(r).collect()),
+                    Param::Enumeration("piecewise_bezier_knots".into()),
+                    Param::List(weights.into_iter().map(r).collect()),
+                    Param::Str(String::new()),
+                ],
+            }
+        };
+
+        let mut entities = controls;
+        entities.push(simple(20, i(1), &[10, 11], vec![2, 2], vec![0.0, 1.0]));
+        entities.push(simple(21, i(1), &[10, 11], vec![2, 2], vec![0.0]));
+        entities.push(Entity {
+            id: 22,
+            keyword: "b_spline_curve_with_knots".into(),
+            params: vec![Param::Str(String::new()), i(1)],
+        });
+        entities.push(simple(23, i(1), &[10, 11], vec![2, 2], vec![0.0, f64::NAN]));
+        entities.push(simple(
+            24,
+            i(1),
+            &[10, 11],
+            vec![2_000_000_000, 2_000_000_000, 2],
+            vec![0.0, 0.0, 1.0],
+        ));
+        entities.push(simple(
+            25,
+            i(1),
+            &[10, 11, 12, 13],
+            vec![2, 2, 2],
+            vec![0.0, 1.0, 2.0],
+        ));
+        entities.push(simple(
+            26,
+            i(1),
+            &[10, 11],
+            vec![1, 1, 1, 1, 1],
+            vec![0.0, 1.0, 2.0, 3.0, 4.0],
+        ));
+        entities.push(simple(27, r(1.5), &[10, 11], vec![2, 2], vec![0.0, 1.0]));
+        entities.push(simple(28, i(0), &[10, 11], vec![2, 2], vec![0.0, 1.0]));
+        entities.push(rational(
+            29,
+            i(1),
+            &[10, 11],
+            vec![2, 2],
+            vec![0.0, 1.0],
+            vec![1.0, 2.0],
+        ));
+        entities.push(rational(
+            30,
+            i(1),
+            &[10, 11],
+            vec![2, 2],
+            vec![0.0, 1.0],
+            vec![1.0, f64::NAN],
+        ));
+        entities.push(rational(
+            31,
+            i(1),
+            &[10, 11],
+            vec![2, 2],
+            vec![0.0, 1.0],
+            vec![1.0, 0.0],
+        ));
+
+        let file = run(&entities).unwrap();
+        let MappedCurve::Spline(valid) = file.model.curve(20).unwrap() else {
+            panic!("expected spline");
+        };
+        assert_eq!(valid.point(0.5).unwrap(), Point3::new(0.5, 0.0, 0.0));
+        for id in 21..=28 {
+            assert!(
+                file.model.curve(id).is_none(),
+                "curve {id} should be rejected"
+            );
+        }
+        assert_eq!(file.skip_reasons.get("spline degree"), Some(&2));
+
+        let MappedCurve::Spline(rational_valid) = file.model.curve(29).unwrap() else {
+            panic!("expected spline");
+        };
+        assert_eq!(rational_valid.controls().len(), 2);
+        assert!((rational_valid.point(0.5).unwrap().x - 2.0 / 3.0).abs() < 1e-12);
+        for id in 30..=31 {
+            assert!(
+                file.model.curve(id).is_none(),
+                "rational curve {id} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn implicit_spline_with_huge_degree_is_rejected_without_allocation() {
+        let controls: Vec<Entity> = (0..2).map(|k| pt(10 + k, k as f64, 0.0, 0.0)).collect();
+        let curve = Entity {
+            id: 20,
+            keyword: "uniform_curve".into(),
+            params: vec![
+                Param::Str(String::new()),
+                Param::Int(1_000_000_000),
+                Param::List(vec![rr(10), rr(11)]),
+                Param::Enumeration("unspecified".into()),
+                Param::Enumeration("f".into()),
+                Param::Enumeration("f".into()),
+            ],
+        };
+        let mut entities = controls;
+        entities.push(curve);
+        let file = run(&entities).unwrap();
+        assert!(file.model.curve(20).is_none());
+        assert_eq!(
+            file.skip_reasons.get("curve degree above control count"),
+            Some(&1)
+        );
     }
 
     #[test]
