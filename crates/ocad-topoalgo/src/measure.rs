@@ -100,17 +100,23 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
     }
     match surface {
         Surface::Cone(s) => {
-            // The lateral frustum wall, apex A, v the axial distance from
-            // A: n_out dA = sense * v * k (r(u) - k a) du dv, k =
-            // tan(semi_angle). p . (r(u) - k a) = A.r(u) - k (A.a): the
-            // radial term survives on a seam-split half (it cancels only
-            // across the paired halves), so the integral keeps the uv
-            // window exactly:
-            //   (1/3) sense k (v1^2 - v0^2)/2 * [A_x(sin u1 - sin u0)
-            //                                     - A_y(cos u1 - cos u0)
-            //                                     - k (A.a) (u1 - u0)].
-            let (v0, v1) = cone_v_bounds(body, use_.face, s)?;
-            let (u0, u1) = cone_u_bounds(body, use_.face, s)?;
+            // An ordinary rectangular pole-to-rim wall integrates in closed
+            // form; a face trimmed by a curve (for example a blend end arc)
+            // falls back to the boundary integral of the same antiderivative.
+            let (v0, v1) = match cone_v_bounds(body, use_.face, s) {
+                Ok(bounds) => bounds,
+                Err(MeasureError::Unsupported) => {
+                    return cone_loop_volume(body, use_.face, s, geometry.sense);
+                }
+                Err(error) => return Err(error),
+            };
+            let (u0, u1) = match cone_u_bounds(body, use_.face, s) {
+                Ok(bounds) => bounds,
+                Err(MeasureError::Unsupported) => {
+                    return cone_loop_volume(body, use_.face, s, geometry.sense);
+                }
+                Err(error) => return Err(error),
+            };
             let k = s.semi_angle().tan();
             let apex = s.apex().coords;
             let radial_u = apex.dot(&s.x_dir()) * (u1.sin() - u0.sin())
@@ -1828,6 +1834,67 @@ fn torus_loops_cancel(loops: &[ocad_topo::Loop]) -> bool {
         }
     }
     any && balance.values().all(|&v| v == 0)
+}
+
+/// Divergence volume of a cone face with general boundary loops: the
+/// integrand `t v (A.rho(u) - t A.a)` has the v-antiderivative
+/// `P(u,v) = t v^2/2 (A.rho(u) - t A.a)`, so Green's theorem reduces the
+/// face integral to `sense * contour(P du) / 3` over the face loops.
+fn cone_loop_volume(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    cone: &ocad_geom::Cone,
+    sense: bool,
+) -> Result<f64, MeasureError> {
+    let surface = Surface::Cone(cone.clone());
+    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
+    let tau = std::f64::consts::TAU;
+    let k = cone.semi_angle().tan();
+    let apex = cone.apex().coords;
+    let axis_anchor = apex.dot(&cone.axis());
+    let potential = |u: f64, v: f64| -> f64 {
+        let rho = cone.x_dir() * ocad_math::deterministic::cos(u)
+            + cone.y_dir() * ocad_math::deterministic::sin(u);
+        let g = apex.dot(&rho) - k * axis_anchor;
+        0.5 * k * v * v * g
+    };
+    let mut total = 0.0;
+    for loop_ in loops {
+        let mut prev: Option<(f64, f64)> = None;
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            let (t0, t1) = edge.range;
+            let (start, end) = if use_.sense.is_forward() {
+                (t0, t1)
+            } else {
+                (t1, t0)
+            };
+            const STEPS: usize = 64;
+            for step in 0..=STEPS {
+                let param = if step == STEPS {
+                    end
+                } else {
+                    start + (end - start) * step as f64 / STEPS as f64
+                };
+                let point = edge.curve.point(param).map_err(|_| MeasureError::Missing)?;
+                let (raw_u, v) = surface_to_uv(&surface, point).map_err(domain_map)?;
+                let u = match prev {
+                    None => raw_u,
+                    Some((prev_u, _)) => raw_u + ((prev_u - raw_u) / tau).round() * tau,
+                };
+                let pot = potential(u, v);
+                if let Some((prev_u, prev_pot)) = prev {
+                    total += 0.5 * (prev_pot + pot) * (u - prev_u);
+                }
+                prev = Some((u, pot));
+            }
+        }
+    }
+    let sign = if sense { 1.0 } else { -1.0 };
+    Ok(sign * total / 3.0)
 }
 
 /// Green boundary integral of a torus carrier's density antiderivative

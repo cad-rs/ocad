@@ -12268,15 +12268,27 @@ fn try_blend_developable_line(
     let mut contact_points: [[Option<Point3<f64>>; 2]; 2] = [[None; 2]; 2];
     let mut new_contact_vertices: [[Option<VertexId>; 2]; 2] = [[None; 2]; 2];
     for &(vertex, _point, end_index) in &endpoints {
-        let incident_edges = body
+        let incident_edges_all = body
             .topo()
             .vertex_edges(vertex)
             .ok_or(BlendError::Missing)?;
+        let incident_edges: Vec<EdgeId> = incident_edges_all
+            .iter()
+            .copied()
+            .filter(|&e| {
+                let closed = body.topo().edge_start(e) == body.topo().edge_end(e);
+                !closed
+                    && body
+                        .edge(e)
+                        .map(|geometry| !geometry.degenerated)
+                        .unwrap_or(false)
+            })
+            .collect();
         if !incident_edges.contains(&edge) || incident_edges.len() != 3 {
             return Ok(None);
         }
         let mut incident_faces = BTreeSet::new();
-        for &e in incident_edges {
+        for &e in &incident_edges {
             if let Some(fs) = edge_faces.get(&e) {
                 for &f in fs {
                     incident_faces.insert(f);
@@ -12313,7 +12325,7 @@ fn try_blend_developable_line(
         third_faces[end_index] = Some(third);
         let vertex_point = body.point(vertex).map_err(|_| BlendError::Missing)?;
         third_planes[end_index] = third_normal.map(|normal| (normal, vertex_point));
-        for &e in incident_edges {
+        for &e in &incident_edges {
             if e == edge {
                 continue;
             }
@@ -12574,6 +12586,12 @@ fn try_blend_developable_line(
             .edge_start(old_edge)
             .ok_or(BlendError::Missing)?;
         let old_end = body.topo().edge_end(old_edge).ok_or(BlendError::Missing)?;
+        if (geometry.degenerated || old_start == old_end)
+            && (old_start == start_v || old_start == end_v)
+        {
+            collapsed_edges.insert(old_edge);
+            continue;
+        }
         let new_start = vertex_map[old_start.0 as usize].ok_or(BlendError::Missing)?;
         let new_end = vertex_map[old_end.0 as usize].ok_or(BlendError::Missing)?;
         let new_edge = if geometry.degenerated {
@@ -12712,6 +12730,9 @@ fn try_blend_developable_line(
                 let v = if end_index == 0 { start_v } else { end_v };
                 for index in 0..n_uses {
                     let edge_use = &old_loop.uses[index];
+                    if collapsed_edges.contains(&edge_use.edge) {
+                        continue;
+                    }
                     let next_use = &old_loop.uses[(index + 1) % n_uses];
                     let edge_end = body.topo().edge_end(edge_use.edge);
                     let edge_start = body.topo().edge_start(edge_use.edge);

@@ -832,6 +832,52 @@ mod tests {
         );
     }
 
+    /// An axis edge of an apex cone wedge ends at the pole vertex, where
+    /// the collapsed apex edge leaves the lateral loop; the trimmed cone
+    /// face is measured by its loop boundary integral.
+    #[test]
+    fn apex_cone_wedge_axis_edge_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        crate::primitives::pcone(
+            &mut s,
+            &[
+                "s".into(),
+                "50".into(),
+                "0".into(),
+                "120".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "10".into(), "s_7".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 12471.9).abs() < 12471.9 * 1.0e-3,
+            "area={area} expected 12471.9"
+        );
+    }
+
     /// A straight edge between two planes ending on a torus wedge wall:
     /// the end arc is the cylinder-torus intersection tracked on the third
     /// face.

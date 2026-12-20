@@ -421,3 +421,23 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **测试**: `ocad-draw --lib blend` 8 passed（继承上一片回归用例）。
 - **结果**: 第十五轮 93 ok / 121 failed / 12 skipped -> 本轮 **94 ok / 120 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过 `Y1`。
+
+## 21. 2026-12-20 第十七轮: 顶点锥楔轴线棱圆角与锥面一般边界环体积积分
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **退化/闭合邻边过滤** (`ocad-modeling/src/blend.rs::try_blend_developable_line`):
+  端点邻边集合过滤退化和闭合边，避免锥顶塌缩边占用第三条邻面；该边在选中棱
+  端点处标入 `collapsed_edges` 并跳过重建，面环重建跳过其 use。
+- **锥面一般环体积积分** (`ocad-topoalgo/src/measure.rs::cone_loop_volume`):
+  `cone_v_bounds`/`cone_u_bounds` 不支持（例如被端弧裁剪的锥面）时，对散度积分
+  的 v 原函数 `P(u,v) = t v^2/2 (A.rho(u) - t A.a)` 沿面环做 Green 边界积分并
+  按最近周期分支解绕 u；普通矩形锥面仍走闭式公式。参考 OCCT
+  `BRepGProp_Face.cxx:36-112` / `BRepGProp_Gauss.cxx` 与 springrep
+  `src/measure.rs:282-360,1238-1335` 的边界积分，偏离是回退分支采用 64 段数值
+  梯形积分。
+- **测试**: 新增 `apex_cone_wedge_axis_edge_fillet_matches_reference_area` (C7
+  面积 12471.9)；`ocad-draw --lib blend` 9 passed，`ocad-modeling --lib blend`
+  53 passed，`ocad-topoalgo --lib` 89 passed。
+- **结果**: 第十六轮 94 ok / 120 failed / 12 skipped -> 本轮 **95 ok / 119 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过 `C7`。
