@@ -575,3 +575,20 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `B7`、`D9`；与前一轮报告 diff 2 个
   fail→ok，无回归。
+
+## 29. 2026-12-21 第二十五轮: 单直棱可展圆角自由端邻边延长线扩展
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **端点接触分类与扩展边** (`try_blend_developable_line`): 复用
+  `edge_contact_extends_curve` 与 `TrihedralCornerContactKind`；含扩展接触的
+  端点保留旧顶点并生成旧顶点到接触点的直线扩展边。
+- **面环重建**: 相邻面环按选中棱 use 方向插入扩展边，第三面环按前/后侧边
+  扩展状态插入扩展边与端弧；侧边归属在邻面信息缺失时回退 `trim_map.face_index`，
+  并兼容折叠邻边与另一端扩展端点的顶点回退。
+- **测试**: `ocad-draw --lib blend` 23→24 passed（新增 N3 数据集回归，无数据集
+  时跳过）；`ocad-topoalgo --lib` 90 passed、`ocad-step --lib` 344 passed。
+- **结果**: 上一轮 116 ok / 96 failed / 12 skipped -> 本轮 **119 ok / 93 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `N3`、`N9`、`P6`；与前一轮报告 diff 3 个
+  fail→ok，C7/H4/Y1 无回归。

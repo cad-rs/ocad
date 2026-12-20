@@ -1799,4 +1799,39 @@ mod tests {
             "area {area} vs reference 27107.8"
         );
     }
+
+    /// A straight corner edge on a restored stepped block: the rolling
+    /// ball contact falls past the short radial edge ending at each end,
+    /// so the third faces keep the old vertices with extension edges.
+    #[test]
+    fn restored_block_corner_fillet_extends_past_short_radial_edge() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CFI_e5678fil.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "e".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "5".into(), "s_4".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 64521.3).abs() < 64521.3 * 1.0e-3,
+            "area={area} expected 64521.3"
+        );
+    }
 }

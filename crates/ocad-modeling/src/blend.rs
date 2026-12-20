@@ -13083,7 +13083,7 @@ enum CornerStrip {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrihedralCornerContactKind {
     Trimmed,
     Extended,
@@ -15681,6 +15681,8 @@ fn try_blend_developable_line(
     let mut third_faces = [None; 2];
     let mut third_planes: [Option<(Vector3<f64>, Point3<f64>)>; 2] = [None; 2];
     let mut contact_points: [[Option<Point3<f64>>; 2]; 2] = [[None; 2]; 2];
+    let mut contact_kinds: [[TrihedralCornerContactKind; 2]; 2] =
+        [[TrihedralCornerContactKind::Trimmed; 2]; 2];
     let mut new_contact_vertices: [[Option<VertexId>; 2]; 2] = [[None; 2]; 2];
     for &(vertex, _point, end_index) in &endpoints {
         let incident_edges_all = body
@@ -15820,6 +15822,16 @@ fn try_blend_developable_line(
             let trimmed =
                 trimmed_edge_parameter(&edge_geometry.curve, old_t, other_t, contact_point, tol);
             let Some(new_t) = trimmed else {
+                if edge_contact_extends_curve(
+                    &edge_geometry.curve,
+                    old_t,
+                    other_t,
+                    contact_point,
+                    tol,
+                ) {
+                    contact_kinds[end_index][face_index] = TrihedralCornerContactKind::Extended;
+                    continue;
+                }
                 return Err(BlendError::InvalidInput(
                     "the blend contact leaves the adjacent edge".to_string(),
                 ));
@@ -15874,10 +15886,12 @@ fn try_blend_developable_line(
     }
     let arc_in_surface = if y_arc.dot(&y_cyl) > 0.0 { 1.0 } else { -1.0 };
     let mut builder = BodyBuilder::new();
+    let keeps_start = contact_kinds[0].contains(&TrihedralCornerContactKind::Extended);
+    let keeps_end = contact_kinds[1].contains(&TrihedralCornerContactKind::Extended);
     let mut vertex_map: Vec<Option<VertexId>> = vec![None; body.topo().len_vertices()];
     for (i, slot) in vertex_map.iter_mut().enumerate() {
         let vertex = VertexId(i as u32);
-        if vertex == start_v || vertex == end_v {
+        if (vertex == start_v && !keeps_start) || (vertex == end_v && !keeps_end) {
             continue;
         }
         let point = body.point(vertex).map_err(|_| BlendError::Missing)?;
@@ -15890,7 +15904,7 @@ fn try_blend_developable_line(
             let mut reused = None;
             for vertex_index in 0..body.topo().len_vertices() {
                 let vertex = VertexId(vertex_index as u32);
-                if vertex == start_v || vertex == end_v {
+                if (vertex == start_v && !keeps_start) || (vertex == end_v && !keeps_end) {
                     continue;
                 }
                 let Ok(point) = body.point(vertex) else {
@@ -15912,6 +15926,40 @@ fn try_blend_developable_line(
     let p20 = new_contact_vertices[0][1].ok_or(BlendError::Missing)?;
     let p11 = new_contact_vertices[1][0].ok_or(BlendError::Missing)?;
     let p21 = new_contact_vertices[1][1].ok_or(BlendError::Missing)?;
+    let mut extension_edges: [[Option<EdgeId>; 2]; 2] = [[None; 2]; 2];
+    for end_index in 0..2 {
+        if !contact_kinds[end_index].contains(&TrihedralCornerContactKind::Extended) {
+            continue;
+        }
+        let old_vertex = if end_index == 0 { start_v } else { end_v };
+        let old_point = body.point(old_vertex).map_err(|_| BlendError::Missing)?;
+        let mapped_old = vertex_map[old_vertex.0 as usize].ok_or(BlendError::Missing)?;
+        for face_index in 0..2 {
+            if contact_kinds[end_index][face_index] != TrihedralCornerContactKind::Extended {
+                continue;
+            }
+            let contact_point = contact_points[end_index][face_index].ok_or(BlendError::Missing)?;
+            let delta = contact_point - old_point;
+            let length = delta.norm();
+            if !length.is_finite() || length <= tol {
+                return Ok(None);
+            }
+            let line = Line3::try_new(old_point, delta / length).map_err(|_| {
+                BlendError::Degenerate("degenerate blend extension line".to_string())
+            })?;
+            extension_edges[end_index][face_index] = Some(
+                builder
+                    .add_edge(
+                        Curve3::Line(line),
+                        (0.0, length),
+                        mapped_old,
+                        new_contact_vertices[end_index][face_index].ok_or(BlendError::Missing)?,
+                        t,
+                    )
+                    .map_err(map_build_error)?,
+            );
+        }
+    }
     let mut edge_map: Vec<Option<EdgeId>> = vec![None; body.topo().len_edges()];
     for (i, slot) in edge_map.iter_mut().enumerate() {
         let old_edge = EdgeId(i as u32);
@@ -15964,22 +16012,22 @@ fn try_blend_developable_line(
             } else {
                 None
             };
-            let new_start_t = if let Some(index) = start_end_index {
-                trimmed.params[index].ok_or(BlendError::Missing)?
-            } else {
-                original_start_t
-            };
-            let new_end_t = if let Some(index) = end_end_index {
-                trimmed.params[index].ok_or(BlendError::Missing)?
-            } else {
-                original_end_t
-            };
-            let new_start = if let Some(index) = start_end_index {
+            let start_trim = start_end_index
+                .and_then(|index| trimmed.params[index].map(|parameter| (parameter, index)));
+            let end_trim = end_end_index
+                .and_then(|index| trimmed.params[index].map(|parameter| (parameter, index)));
+            let new_start_t = start_trim
+                .map(|(parameter, _)| parameter)
+                .unwrap_or(original_start_t);
+            let new_end_t = end_trim
+                .map(|(parameter, _)| parameter)
+                .unwrap_or(original_end_t);
+            let new_start = if let Some((_, index)) = start_trim {
                 new_contact_vertices[index][trimmed.face_index].ok_or(BlendError::Missing)?
             } else {
                 vertex_map[old_start.0 as usize].ok_or(BlendError::Missing)?
             };
-            let new_end = if let Some(index) = end_end_index {
+            let new_end = if let Some((_, index)) = end_trim {
                 new_contact_vertices[index][trimmed.face_index].ok_or(BlendError::Missing)?
             } else {
                 vertex_map[old_end.0 as usize].ok_or(BlendError::Missing)?
@@ -16134,7 +16182,44 @@ fn try_blend_developable_line(
                     sense: edge_use.sense,
                 }));
             }
-            let mut insertions: Vec<(usize, EdgeId, bool)> = Vec::new();
+            let mut insertions: Vec<(usize, EdgeId, Sense)> = Vec::new();
+            let face_side = if face == adjacent[0] {
+                Some(0usize)
+            } else if face == adjacent[1] {
+                Some(1usize)
+            } else {
+                None
+            };
+            if let Some(side) = face_side {
+                for end_index in 0..2 {
+                    if contact_kinds[end_index][side] != TrihedralCornerContactKind::Extended {
+                        continue;
+                    }
+                    let old_vertex = if end_index == 0 { start_v } else { end_v };
+                    let extension = extension_edges[end_index][side].ok_or(BlendError::Missing)?;
+                    for index in 0..n_uses {
+                        let edge_use = &old_loop.uses[index];
+                        if edge_use.edge != edge {
+                            continue;
+                        }
+                        let edge_start = body.topo().edge_start(edge);
+                        let edge_end = body.topo().edge_end(edge);
+                        let (directed_start, directed_end) = if edge_use.sense.is_forward() {
+                            (edge_start, edge_end)
+                        } else {
+                            (edge_end, edge_start)
+                        };
+                        if directed_end == Some(old_vertex) {
+                            insertions.push((index, extension, Sense::Reversed));
+                        } else if directed_start == Some(old_vertex) {
+                            let at = (index + n_uses - 1) % n_uses;
+                            insertions.push((at, extension, Sense::Forward));
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
             for (end_index, third) in third_faces.iter().enumerate() {
                 let Some(third) = third else {
                     continue;
@@ -16166,18 +16251,73 @@ fn try_blend_developable_line(
                     if directed_end != Some(v) || next_directed_start != Some(v) {
                         continue;
                     }
-                    let Some(trimmed) = trim_map.get(&edge_use.edge) else {
+                    let side_of = |candidate: EdgeId| -> Option<usize> {
+                        let faces = edge_faces.get(&candidate)?;
+                        if !faces.contains(third) {
+                            return None;
+                        }
+                        if faces.contains(&adjacent[0]) && !faces.contains(&adjacent[1]) {
+                            Some(0)
+                        } else if faces.contains(&adjacent[1]) && !faces.contains(&adjacent[0]) {
+                            Some(1)
+                        } else {
+                            None
+                        }
+                    };
+                    let side_prev = side_of(edge_use.edge).or_else(|| {
+                        trim_map
+                            .get(&edge_use.edge)
+                            .map(|trimmed| trimmed.face_index)
+                    });
+                    let Some(side_prev) = side_prev else {
                         return Ok(None);
                     };
-                    if trimmed.params[end_index].is_none() {
+                    let side_next = side_of(next_use.edge);
+                    if side_next == Some(side_prev) {
                         return Ok(None);
+                    }
+                    if contact_kinds[end_index][side_prev] == TrihedralCornerContactKind::Trimmed {
+                        let Some(trimmed) = trim_map.get(&edge_use.edge) else {
+                            return Ok(None);
+                        };
+                        if trimmed.params[end_index].is_none() {
+                            return Ok(None);
+                        }
+                    }
+                    if let Some(side_next) = side_next {
+                        if !collapsed_edges.contains(&next_use.edge)
+                            && contact_kinds[end_index][side_next]
+                                == TrihedralCornerContactKind::Trimmed
+                        {
+                            let Some(trimmed) = trim_map.get(&next_use.edge) else {
+                                return Ok(None);
+                            };
+                            if trimmed.params[end_index].is_none() {
+                                return Ok(None);
+                            }
+                        }
                     }
                     let arc_edge = if end_index == 0 { arc0_edge } else { arc1_edge };
-                    let forward = trimmed.face_index == 0;
-                    if insertions.iter().any(|&(at, _, _)| at == index) {
-                        return Ok(None);
+                    if contact_kinds[end_index][side_prev] == TrihedralCornerContactKind::Extended {
+                        let extension =
+                            extension_edges[end_index][side_prev].ok_or(BlendError::Missing)?;
+                        insertions.push((index, extension, Sense::Forward));
                     }
-                    insertions.push((index, arc_edge, forward));
+                    let sense = if side_prev == 0 {
+                        Sense::Forward
+                    } else {
+                        Sense::Reversed
+                    };
+                    insertions.push((index, arc_edge, sense));
+                    if let Some(side_next) = side_next {
+                        if contact_kinds[end_index][side_next]
+                            == TrihedralCornerContactKind::Extended
+                        {
+                            let extension =
+                                extension_edges[end_index][side_next].ok_or(BlendError::Missing)?;
+                            insertions.push((index, extension, Sense::Reversed));
+                        }
+                    }
                 }
             }
             let mut uses = Vec::with_capacity(n_uses + insertions.len());
@@ -16185,15 +16325,11 @@ fn try_blend_developable_line(
                 if let Some(edge_use) = edge_use {
                     uses.push(edge_use);
                 }
-                for &(at, arc_edge, forward) in &insertions {
+                for &(at, inserted_edge, sense) in &insertions {
                     if at == index {
                         uses.push(EdgeUse {
-                            edge: arc_edge,
-                            sense: if forward {
-                                Sense::Forward
-                            } else {
-                                Sense::Reversed
-                            },
+                            edge: inserted_edge,
+                            sense,
                         });
                     }
                 }
