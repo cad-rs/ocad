@@ -142,6 +142,17 @@ fn validate_model(file: &MappedFile) -> Result<(), WriteError> {
                     "tessellated triangle index out of range",
                 ));
             }
+            if face
+                .strips
+                .iter()
+                .chain(face.fans.iter())
+                .flatten()
+                .any(|&index| index as usize >= node_count)
+            {
+                return Err(WriteError::Invalid(
+                    "tessellated primitive index out of range",
+                ));
+            }
             if !face.normals.is_empty()
                 && face.normals.len() != 1
                 && face.normals.len() != node_count
@@ -267,31 +278,50 @@ impl TessellatedWriter<'_> {
                 } else {
                     format!("({normals})")
                 };
-                let (pnmax, pnindex, source): (usize, String, &[[u32; 3]]) =
-                    if face.point_index.is_empty() {
-                        (count, "()".to_string(), &face.triangles)
-                    } else {
-                        (
-                            face.point_index.len(),
-                            format!("({})", index_list(&face.point_index)),
-                            &face.node_triangles,
-                        )
+                let (pnmax, pnindex) = if face.point_index.is_empty() {
+                    (count, "()".to_string())
+                } else {
+                    (
+                        face.point_index.len(),
+                        format!("({})", index_list(&face.point_index)),
+                    )
+                };
+                let complex = !face.strips.is_empty() || !face.fans.is_empty();
+                if complex {
+                    let rows = |primitives: &[Vec<u32>]| -> String {
+                        primitives
+                            .iter()
+                            .map(|row| format!("({})", index_list(row)))
+                            .collect::<Vec<_>>()
+                            .join(",")
                     };
-                let rows: Vec<String> = source
-                    .iter()
-                    .map(|triangle| {
-                        format!(
-                            "({},{},{})",
-                            u64::from(triangle[0]) + 1,
-                            u64::from(triangle[1]) + 1,
-                            u64::from(triangle[2]) + 1
-                        )
-                    })
-                    .collect();
-                format!(
-                    "TRIANGULATED_FACE('',{coordinates},{pnmax},{normals_text},{link},{pnindex},({}))",
-                    rows.join(",")
-                )
+                    format!(
+                        "COMPLEX_TRIANGULATED_FACE('',{coordinates},{pnmax},{normals_text},{link},{pnindex},({}),({}))",
+                        rows(&face.strips),
+                        rows(&face.fans)
+                    )
+                } else {
+                    let source: &[[u32; 3]] = if face.point_index.is_empty() {
+                        &face.triangles
+                    } else {
+                        &face.node_triangles
+                    };
+                    let rows: Vec<String> = source
+                        .iter()
+                        .map(|triangle| {
+                            format!(
+                                "({},{},{})",
+                                u64::from(triangle[0]) + 1,
+                                u64::from(triangle[1]) + 1,
+                                u64::from(triangle[2]) + 1
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "TRIANGULATED_FACE('',{coordinates},{pnmax},{normals_text},{link},{pnindex},({}))",
+                        rows.join(",")
+                    )
+                }
             };
             self.add_record(face.id, body)?;
         }
@@ -513,6 +543,9 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(normal_face.point_index, vec![1, 2, 3]);
         assert_eq!(normal_face.node_triangles, vec![[0, 1, 2], [0, 2, 1]]);
         let written = write_tessellated_step(&file, &StepWriteOptions::default()).unwrap();
+        assert!(
+            written.contains("COMPLEX_TRIANGULATED_FACE('',#11,4,(),$,(),((1,2,3,4)),((1,2,3)))")
+        );
         assert!(written.contains("CUBIC_BEZIER_TRIANGULATED_FACE"));
         assert!(written.contains("CUBIC_BEZIER_TESSELLATED_EDGE"));
         assert!(written.contains("TESSELLATED_CONNECTING_EDGE"));
