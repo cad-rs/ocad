@@ -1079,7 +1079,7 @@ impl<'a> BodyWriter<'a> {
             let face = body
                 .face(FaceId(index as u32))
                 .map_err(|_| WriteError::Missing("face geometry"))?;
-            surface_ids.push(self.write_face_surface_with_flip(face, false)?.0);
+            surface_ids.push(self.write_face_surface_with_flip(face, false)?);
         }
         let pcurves = self.write_pcurves(body, &surface_ids)?;
         self.edge_ids = Vec::with_capacity(topo.len_edges());
@@ -1132,7 +1132,7 @@ impl<'a> BodyWriter<'a> {
             self.edge_ids.push(Some(edge));
         }
         self.face_ids = Vec::with_capacity(topo.len_faces());
-        for (index, &surface) in surface_ids.iter().enumerate() {
+        for (index, &(surface, _, _)) in surface_ids.iter().enumerate() {
             let face = self.write_face(body, FaceId(index as u32), surface)?;
             self.face_ids.push(face);
         }
@@ -1380,15 +1380,28 @@ impl<'a> BodyWriter<'a> {
     /// The face's surface, wrapped in a rectangular trimmed surface when the
     /// face carries a natural parameter window. Without a window, a reversed
     /// loose face is wrapped in an oriented surface so the carrier keeps its
-    /// sense; a plain face keeps the unwrapped carrier.
+    /// sense; a plain face keeps the unwrapped carrier. A negative-angle cone
+    /// is written with its axis reversed and positive angle, which reflects
+    /// both surface parameters (`u' = 2*pi - u`, `v' = -v`); the returned
+    /// flags describe that reflection for pcurve writers.
     fn write_face_surface_with_flip(
         &mut self,
         face: &ocad_brep::FaceGeometry,
         reverse_surface: bool,
     ) -> Result<(u64, bool, bool), WriteError> {
+        let negative_cone = surface_is_negative_cone(&face.surface);
         match face.window {
-            Some((u1, u2, v1, v2)) => {
+            Some((mut u1, mut u2, mut v1, mut v2)) => {
                 let basis = self.write_surface(&face.surface)?;
+                if negative_cone {
+                    let (ruf, rus, rvf, rvs) = surface_reflection_affine(&face.surface, true, true);
+                    (u1, u2, v1, v2) = (
+                        rus + ruf * u1,
+                        rus + ruf * u2,
+                        rvs + rvf * v1,
+                        rvs + rvf * v2,
+                    );
+                }
                 let (uf, vf) = pcurve_factors(&face.surface, self.builder.unit_scale);
                 let (u1, u2, v1, v2) = (u1 / uf, u2 / uf, v1 / vf, v2 / vf);
                 let bounds = self.reals(&[u1, u2, v1, v2])?;
@@ -1402,8 +1415,8 @@ impl<'a> BodyWriter<'a> {
                     let v_sense = if periodic_v { true } else { v2 > v1 };
                     (u_sense, v_sense)
                 };
-                let reverse_u = trimmed_axis_flip(periodic_u, u_sense, u1, u2);
-                let reverse_v = trimmed_axis_flip(periodic_v, v_sense, v1, v2);
+                let reverse_u = trimmed_axis_flip(periodic_u, u_sense, u1, u2) ^ negative_cone;
+                let reverse_v = trimmed_axis_flip(periodic_v, v_sense, v1, v2) ^ negative_cone;
                 Ok((
                     self.builder.add_dedup(format!(
                         "RECTANGULAR_TRIMMED_SURFACE('',#{basis},{bounds},{},{})",
@@ -1420,9 +1433,17 @@ impl<'a> BodyWriter<'a> {
                         "oriented surface requires AP214 or AP242",
                     ));
                 }
-                Ok((self.write_oriented_surface(&face.surface)?, false, false))
+                Ok((
+                    self.write_oriented_surface(&face.surface)?,
+                    negative_cone,
+                    negative_cone,
+                ))
             }
-            None => Ok((self.write_surface(&face.surface)?, false, false)),
+            None => Ok((
+                self.write_surface(&face.surface)?,
+                negative_cone,
+                negative_cone,
+            )),
         }
     }
 
@@ -1432,10 +1453,10 @@ impl<'a> BodyWriter<'a> {
     fn write_pcurves(
         &mut self,
         body: &Body,
-        surface_ids: &[u64],
+        surface_ids: &[(u64, bool, bool)],
     ) -> Result<BTreeMap<EdgeId, Vec<PcurveEntry>>, WriteError> {
         let mut by_edge: BTreeMap<EdgeId, Vec<PcurveEntry>> = BTreeMap::new();
-        for (index, &surface) in surface_ids.iter().enumerate() {
+        for (index, &(surface, reverse_u, reverse_v)) in surface_ids.iter().enumerate() {
             let face_id = FaceId(index as u32);
             let face = body
                 .face(face_id)
@@ -1449,7 +1470,8 @@ impl<'a> BodyWriter<'a> {
                     else {
                         continue;
                     };
-                    let curve = self.write_pcurve_curve(pcurve, &face.surface, false, false)?;
+                    let curve =
+                        self.write_pcurve_curve(pcurve, &face.surface, reverse_u, reverse_v)?;
                     let representation = self.builder.add_dedup(format!(
                         "DEFINITIONAL_REPRESENTATION('',(#{curve}),#{})",
                         self.context_2d
@@ -1949,9 +1971,11 @@ impl<'a> BodyWriter<'a> {
                 }
             }
             Surface::Cone(cone) => {
-                let placement = self.builder.axis2(cone.apex(), cone.axis(), cone.x_dir())?;
+                let negative = cone.semi_angle() < 0.0;
+                let axis = if negative { -cone.axis() } else { cone.axis() };
+                let placement = self.builder.axis2(cone.apex(), axis, cone.x_dir())?;
                 let radius = self.builder.length_real(0.0)?;
-                let angle = self.builder.real(cone.semi_angle())?;
+                let angle = self.builder.real(cone.semi_angle().abs())?;
                 SurfaceParts::Simple {
                     keyword: "CONICAL_SURFACE",
                     attributes: format!("#{placement},{radius},{angle}"),
@@ -2165,7 +2189,19 @@ fn surface_parameter_periodicity(surface: &Surface) -> (bool, bool) {
     }
 }
 
+/// Whether the kernel carrier is a cone opening against its axis, which
+/// cannot be written as a STEP semi-angle; its canonical form reverses the
+/// axis and reflects both surface parameters.
+fn surface_is_negative_cone(surface: &Surface) -> bool {
+    match surface {
+        Surface::Cone(cone) => cone.semi_angle() < 0.0,
+        Surface::Offset(offset) => surface_is_negative_cone(&offset.basis),
+        _ => false,
+    }
+}
+
 /// Whether a trimmed-surface axis reverses its basis parameterization,
+/// mirroring the reader's rule for periodic and open axes./// Whether a trimmed-surface axis reverses its basis parameterization,
 /// mirroring the reader's rule for periodic and open axes.
 fn trimmed_axis_flip(periodic: bool, sense: bool, p1: f64, p2: f64) -> bool {
     if periodic { !sense } else { sense ^ (p2 > p1) }
@@ -3586,6 +3622,125 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 (on_cone - on_edge).norm() < 1e-7,
                 "pcurve drift at {t}: {on_cone:?} vs {on_edge:?}"
             );
+        }
+    }
+
+    #[test]
+    fn writes_negative_cone_as_positive_angle_with_reflected_pcurve() {
+        let tols = Tolerances::spike();
+        let tau = std::f64::consts::TAU;
+        for window in [false, true] {
+            let mut b = ocad_build::BodyBuilder::new();
+            let seam = b.add_vertex(Point3::new(1.0, 0.0, 1.0));
+            let circle = ocad_geom::Circle3::try_new(
+                Point3::new(0.0, 0.0, 1.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                1.0,
+            )
+            .unwrap();
+            let edge = b
+                .add_edge(Curve3::Circle(circle), (0.0, tau), seam, seam, &tols)
+                .unwrap();
+            let cone = ocad_geom::Cone::try_new(
+                Point3::origin(),
+                Vector3::new(0.0, 0.0, 1.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                -std::f64::consts::FRAC_PI_4,
+            )
+            .unwrap();
+            let face = b
+                .add_face(
+                    Surface::Cone(cone.clone()),
+                    true,
+                    vec![Loop {
+                        uses: vec![ocad_topo::EdgeUse {
+                            edge,
+                            sense: ocad_topo::Sense::Forward,
+                        }],
+                    }],
+                    &tols,
+                )
+                .unwrap();
+            if window {
+                b.set_face_window(face, Some((0.0, tau, 1.0, 2.0))).unwrap();
+            }
+            let pcurve = ocad_geom::Line2::try_new(
+                Point2::new(std::f64::consts::PI, 1.0),
+                Vector2::new(1.0, 0.0),
+            )
+            .unwrap();
+            b.add_face_pcurve(face, edge, Curve2::Line(pcurve), (0.0, tau))
+                .unwrap();
+            b.add_shell(
+                vec![ocad_topo::FaceUse {
+                    face,
+                    sense: ocad_topo::Sense::Forward,
+                }],
+                &tols,
+            )
+            .unwrap();
+            let body = b.build();
+            let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+            let cone_line = text
+                .lines()
+                .find(|line| line.contains("=CONICAL_SURFACE("))
+                .unwrap();
+            let angle: f64 = cone_line
+                .rsplit(',')
+                .next()
+                .unwrap()
+                .trim_end_matches(");")
+                .parse()
+                .unwrap();
+            assert!(
+                (angle - std::f64::consts::FRAC_PI_4).abs() < 1e-12,
+                "negative cone angle was not canonicalized: {cone_line}"
+            );
+            let back = &read_bodies(&text)[0];
+            let face_geometry = back.face(face).unwrap();
+            let Surface::Cone(back_cone) = &face_geometry.surface else {
+                panic!("expected a cone after the round trip");
+            };
+            assert!((back_cone.semi_angle() - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+            match face_geometry.window {
+                Some((u1, u2, v1, v2)) if window => {
+                    assert!((u1 - tau).abs() < 1e-9, "window u1 {u1}");
+                    assert!(u2.abs() < 1e-9, "window u2 {u2}");
+                    assert!((v1 + 1.0).abs() < 1e-9, "window v1 {v1}");
+                    assert!((v2 + 2.0).abs() < 1e-9, "window v2 {v2}");
+                }
+                None if !window => {}
+                other => panic!("unexpected window {other:?}"),
+            }
+            let pcurve = back.face_pcurve(face, EdgeId(0)).expect("cone pcurve lost");
+            for t in [0.0, 0.5, 1.5, 4.0] {
+                let uv = pcurve.curve.point(t);
+                let on_cone = face_geometry.surface.point(uv.x, uv.y).unwrap();
+                let on_edge = back.edge(EdgeId(0)).unwrap().curve.point(t).unwrap();
+                assert!(
+                    (on_cone - on_edge).norm() < 1e-7,
+                    "pcurve drift at {t}: {on_cone:?} vs {on_edge:?}"
+                );
+            }
+            let original = ocad_geom::AnalyticSurface::Cone(cone.clone());
+            let canonical = ocad_geom::AnalyticSurface::Cone(back_cone.clone());
+            for (u, v) in [(0.3, 0.7), (2.0, 1.5)] {
+                let expected = cone.point(u, v);
+                let mapped = ((tau - u).rem_euclid(tau), -v);
+                let got = back_cone.point(mapped.0, mapped.1);
+                assert!(
+                    (expected - got).norm() < 1e-9,
+                    "negative cone point drifted at ({u},{v}): {expected:?} vs {got:?}"
+                );
+                let original_normal = original.evaluate(u, v).normal;
+                let canonical_normal = canonical.evaluate(mapped.0, mapped.1).normal;
+                assert!(
+                    (original_normal - canonical_normal).norm() < 1e-9,
+                    "negative cone normal drifted at ({u},{v}): {original_normal:?} vs {canonical_normal:?}"
+                );
+            }
         }
     }
 
