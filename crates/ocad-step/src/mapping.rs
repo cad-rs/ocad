@@ -6,7 +6,8 @@
 //! defines where that frame lands in the referring representation, so the
 //! resolved transform is `target * origin^-1` (the same composition the
 //! reference readers apply to mapped items). 3D targets may be an axis
-//! placement or a rigid cartesian transformation operator (simple or split
+//! placement or a cartesian transformation operator carrying a positive
+//! uniform scale (simple or split
 //! across complex components, with one, two or three inherited name labels);
 //! 2D axis placements and 2D transformation operators resolve too, carrying
 //! uniform scale and reflections. Other placement forms stay recorded with
@@ -14,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use nalgebra::{Matrix2, Point2, Vector2};
+use nalgebra::{Matrix2, Matrix3, Point2, Point3, Vector2, Vector3};
 
 use crate::access::{first_string, has_group, top_level_references};
 use crate::geom::{MappedDirection, MappedFile, MappedPoint};
@@ -39,11 +40,29 @@ impl MappingTransform2D {
     }
 }
 
+/// A resolved 3D similarity transform: `p' = translation + scale * rotation * p`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MappingTransform3D {
+    /// Orthogonal 3x3 linear part (a proper rotation).
+    pub rotation: Matrix3<f64>,
+    /// Translation applied after scaling and rotation.
+    pub translation: Vector3<f64>,
+    /// Positive uniform scale factor.
+    pub scale: f64,
+}
+
+impl MappingTransform3D {
+    /// Applies the transform to a 3D point.
+    pub fn apply_point(&self, p: Point3<f64>) -> Point3<f64> {
+        Point3::from(self.translation + self.rotation * (p.coords * self.scale))
+    }
+}
+
 /// A resolved mapped-item transform.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MappingTransform {
-    /// 3D rigid transform from the mapping origin frame to the target frame.
-    ThreeD(ocad_math::Rigid3),
+    /// 3D similarity transform from the mapping origin frame to the target frame.
+    ThreeD(MappingTransform3D),
     /// 2D similarity transform from the mapping origin frame to the target frame.
     TwoD(MappingTransform2D),
 }
@@ -102,9 +121,14 @@ fn placement_frame(
     instances: &BTreeMap<u64, Entity>,
     file: &MappedFile,
     id: u64,
-) -> Option<ocad_math::Rigid3> {
+) -> Option<MappingTransform3D> {
     if let Some(frame) = file.model.frame(id) {
-        return Some(crate::assembly::Rigid3::from_frame(frame).to_math());
+        let rigid = crate::assembly::Rigid3::from_frame(frame);
+        return Some(MappingTransform3D {
+            rotation: rigid.rotation,
+            translation: rigid.translation,
+            scale: 1.0,
+        });
     }
     let entity = instances.get(&id)?;
     if !entity
@@ -114,9 +138,12 @@ fn placement_frame(
     {
         return None;
     }
-    crate::assembly::parse_operator_placement(entity, file)
-        .map(|placement| placement.to_math())
-        .ok()
+    let similarity = crate::assembly::parse_similarity_operator(entity, file).ok()?;
+    Some(MappingTransform3D {
+        rotation: similarity.rotation,
+        translation: similarity.translation,
+        scale: similarity.scale,
+    })
 }
 
 fn transform_between(
@@ -130,11 +157,13 @@ fn transform_between(
         placement_frame(instances, file, target),
     ) {
         let rotation = to.rotation * from.rotation.transpose();
-        let translation = to.translation - rotation * from.translation;
-        return Some(MappingTransform::ThreeD(ocad_math::Rigid3::new(
+        let scale = to.scale / from.scale;
+        let translation = to.translation - (rotation * from.translation) * scale;
+        return Some(MappingTransform::ThreeD(MappingTransform3D {
             rotation,
             translation,
-        )));
+            scale,
+        }));
     }
     if let (Some(from), Some(to)) = (
         placement_frame_2d(instances, file, origin),
@@ -388,7 +417,14 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             .iter()
             .find(|item| item.entity_id == 18)
             .unwrap();
-        assert!(scaled.transform.is_none());
+        let MappingTransform::ThreeD(transform) = scaled.transform.unwrap() else {
+            panic!("expected scaled 3D operator transform");
+        };
+        assert!((transform.scale - 2.0).abs() < 1e-12);
+        assert!((transform.rotation - nalgebra::Matrix3::identity()).norm() < 1e-12);
+        assert!((transform.translation - nalgebra::Vector3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        let p = transform.apply_point(Point3::new(1.0, 0.0, 0.0));
+        assert!((p - Point3::new(12.0, 0.0, 0.0)).norm() < 1e-12, "{p:?}");
         assert_eq!(scaled.mapping_target, Some(15));
         assert_eq!(scaled.mapping_origin, Some(4));
         assert_eq!(scaled.mapped_representation, Some(11));

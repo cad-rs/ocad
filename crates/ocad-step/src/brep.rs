@@ -6592,7 +6592,7 @@ impl MappedFile {
             return Ok(());
         }
         let transform = match &mapped.transform {
-            Some(MappingTransform::ThreeD(rigid)) => rigid,
+            Some(MappingTransform::ThreeD(transform)) => transform,
             Some(MappingTransform::TwoD(_)) => {
                 return Err(BrepError::Rejected {
                     entity: "mapped item",
@@ -6606,8 +6606,12 @@ impl MappedFile {
                 });
             }
         };
+        let rigid = crate::assembly::Rigid3 {
+            rotation: transform.rotation,
+            translation: transform.translation,
+        };
         for body in inner {
-            bodies.push(transformed_body(&body, transform));
+            bodies.push(replica_body(&body, &rigid, transform.scale)?);
         }
         Ok(())
     }
@@ -9691,6 +9695,41 @@ ENDSEC;\nEND-ISO-10303-21;\n",
                 })
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn scaled_mapped_item_scales_bodies_and_bounds() {
+        let text = QUAD_SHELLS
+            .replace(
+                "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n",
+                "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n\
+#50=AXIS2_PLACEMENT_3D('',#1,#9,#10);\n\
+#51=REPRESENTATION_MAP(#50,#45);\n\
+#52=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#53=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#52,2.,*);\n\
+#54=MAPPED_ITEM('inst',#51,#53);\n\
+#55=SHAPE_REPRESENTATION('ASM',(#54),$);\n",
+            )
+            .replace(
+                "SHAPE_DEFINITION_REPRESENTATION(#44,#45)",
+                "SHAPE_DEFINITION_REPRESENTATION(#44,#55)",
+            );
+        let file = parse_text(&text);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let bodies = file.definition_bodies(43, &Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let (min, max) = body_bounds(&bodies[0]);
+        assert!((min - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(12.0, 2.0, 0.0)).norm() < 1e-9, "{max:?}");
+        let (bound_min, bound_max) = file.definition_bounds(43).unwrap();
+        assert!(
+            (bound_min - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-9,
+            "{bound_min:?}"
+        );
+        assert!(
+            (bound_max - Point3::new(12.0, 2.0, 0.0)).norm() < 1e-9,
+            "{bound_max:?}"
         );
     }
 

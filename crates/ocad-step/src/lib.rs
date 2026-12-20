@@ -138,7 +138,8 @@ pub use kinematics_scene::{KinematicScene, KinematicSceneLink};
 pub use kinematics_write::{write_kinematics_step, write_kinematics_step_with_external};
 pub use lexer::{Lexer, Token};
 pub use mapping::{
-    MappedItemRecord, MappingModel, MappingTransform, MappingTransform2D, RepresentationMapRecord,
+    MappedItemRecord, MappingModel, MappingTransform, MappingTransform2D, MappingTransform3D,
+    RepresentationMapRecord,
 };
 pub use mapping_write::{write_mapping_step, write_mapping_step_with_external};
 pub use metadata::{

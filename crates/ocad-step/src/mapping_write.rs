@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 
 use nalgebra::{Matrix2, Matrix3, Vector2, Vector3};
 
-use crate::mapping::{MappingModel, MappingTransform, MappingTransform2D};
+use crate::mapping::{MappingModel, MappingTransform, MappingTransform2D, MappingTransform3D};
 use crate::write::{
     StepWriteOptions, WriteError, WriterUnits, add_writer_units, escape_text, real,
     validate_write_options, write_file_footer, write_file_header,
@@ -41,7 +41,7 @@ impl RefRole {
 
 #[derive(Debug, Clone, Copy)]
 enum PlacementFrame {
-    Three(ocad_math::Rigid3),
+    Three(MappingTransform3D),
     Two(MappingTransform2D),
 }
 
@@ -221,7 +221,11 @@ fn solve_placement_frames(
             continue;
         };
         let root_frame = match first.transform {
-            MappingTransform::ThreeD(_) => PlacementFrame::Three(ocad_math::Rigid3::identity()),
+            MappingTransform::ThreeD(_) => PlacementFrame::Three(MappingTransform3D {
+                rotation: Matrix3::identity(),
+                translation: Vector3::zeros(),
+                scale: 1.0,
+            }),
             MappingTransform::TwoD(_) => PlacementFrame::Two(MappingTransform2D {
                 rotation: Matrix2::identity(),
                 translation: Vector2::zeros(),
@@ -273,8 +277,13 @@ fn invert_transform(transform: &MappingTransform) -> MappingTransform {
     match transform {
         MappingTransform::ThreeD(rigid) => {
             let rotation = rigid.rotation.transpose();
-            let translation = -(rotation * rigid.translation);
-            MappingTransform::ThreeD(ocad_math::Rigid3::new(rotation, translation))
+            let scale = 1.0 / rigid.scale;
+            let translation = -(rotation * rigid.translation) * scale;
+            MappingTransform::ThreeD(MappingTransform3D {
+                rotation,
+                translation,
+                scale,
+            })
         }
         MappingTransform::TwoD(two) => {
             let rotation = two.rotation.transpose();
@@ -295,10 +304,11 @@ fn compose_transform(
 ) -> Result<PlacementFrame, WriteError> {
     match (transform, frame) {
         (MappingTransform::ThreeD(outer), PlacementFrame::Three(inner)) => {
-            Ok(PlacementFrame::Three(ocad_math::Rigid3::new(
-                outer.rotation * inner.rotation,
-                outer.rotation * inner.translation + outer.translation,
-            )))
+            Ok(PlacementFrame::Three(MappingTransform3D {
+                rotation: outer.rotation * inner.rotation,
+                translation: outer.rotation * (inner.translation * outer.scale) + outer.translation,
+                scale: outer.scale * inner.scale,
+            }))
         }
         (MappingTransform::TwoD(outer), PlacementFrame::Two(inner)) => {
             Ok(PlacementFrame::Two(MappingTransform2D {
@@ -320,6 +330,7 @@ fn frames_close(a: &PlacementFrame, b: &PlacementFrame) -> bool {
             matrix3_diff(&a.rotation, &b.rotation) <= EPS
                 && vector3_diff(a.translation, b.translation)
                     <= EPS * (1.0 + a.translation.norm().max(b.translation.norm()))
+                && (a.scale - b.scale).abs() <= EPS * (1.0 + a.scale.abs().max(b.scale.abs()))
         }
         (PlacementFrame::Two(a), PlacementFrame::Two(b)) => {
             matrix2_diff(&a.rotation, &b.rotation) <= EPS
@@ -463,20 +474,44 @@ impl MappingWriter<'_> {
     fn frame_body(&mut self, frame: PlacementFrame) -> Result<String, WriteError> {
         match frame {
             PlacementFrame::Three(rigid) => {
-                let scale = self.options.length_unit.mm_per_unit();
-                let tx = real(rigid.translation.x / scale)?;
-                let ty = real(rigid.translation.y / scale)?;
-                let tz = real(rigid.translation.z / scale)?;
-                let zx = real(rigid.rotation[(0, 2)])?;
-                let zy = real(rigid.rotation[(1, 2)])?;
-                let zz = real(rigid.rotation[(2, 2)])?;
-                let xx = real(rigid.rotation[(0, 0)])?;
-                let xy = real(rigid.rotation[(1, 0)])?;
-                let xz = real(rigid.rotation[(2, 0)])?;
+                let unit_scale = self.options.length_unit.mm_per_unit();
+                let tx = real(rigid.translation.x / unit_scale)?;
+                let ty = real(rigid.translation.y / unit_scale)?;
+                let tz = real(rigid.translation.z / unit_scale)?;
                 let point = self.alloc_extra(format!("CARTESIAN_POINT('',({tx},{ty},{tz}))"));
-                let z = self.alloc_extra(format!("DIRECTION('',({zx},{zy},{zz}))"));
-                let x = self.alloc_extra(format!("DIRECTION('',({xx},{xy},{xz}))"));
-                Ok(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})"))
+                if (rigid.scale - 1.0).abs() <= 1e-9 {
+                    let zx = real(rigid.rotation[(0, 2)])?;
+                    let zy = real(rigid.rotation[(1, 2)])?;
+                    let zz = real(rigid.rotation[(2, 2)])?;
+                    let xx = real(rigid.rotation[(0, 0)])?;
+                    let xy = real(rigid.rotation[(1, 0)])?;
+                    let xz = real(rigid.rotation[(2, 0)])?;
+                    let z = self.alloc_extra(format!("DIRECTION('',({zx},{zy},{zz}))"));
+                    let x = self.alloc_extra(format!("DIRECTION('',({xx},{xy},{xz}))"));
+                    Ok(format!("AXIS2_PLACEMENT_3D('',#{point},#{z},#{x})"))
+                } else {
+                    if !rigid.scale.is_finite() || rigid.scale <= 0.0 {
+                        return Err(WriteError::Invalid(
+                            "mapping 3D transform scale must be positive",
+                        ));
+                    }
+                    let xx = real(rigid.rotation[(0, 0)])?;
+                    let xy = real(rigid.rotation[(1, 0)])?;
+                    let xz = real(rigid.rotation[(2, 0)])?;
+                    let yx = real(rigid.rotation[(0, 1)])?;
+                    let yy = real(rigid.rotation[(1, 1)])?;
+                    let yz = real(rigid.rotation[(2, 1)])?;
+                    let zx = real(rigid.rotation[(0, 2)])?;
+                    let zy = real(rigid.rotation[(1, 2)])?;
+                    let zz = real(rigid.rotation[(2, 2)])?;
+                    let factor = real(rigid.scale)?;
+                    let x = self.alloc_extra(format!("DIRECTION('',({xx},{xy},{xz}))"));
+                    let y = self.alloc_extra(format!("DIRECTION('',({yx},{yy},{yz}))"));
+                    let z = self.alloc_extra(format!("DIRECTION('',({zx},{zy},{zz}))"));
+                    Ok(format!(
+                        "CARTESIAN_TRANSFORMATION_OPERATOR_3D('',#{x},#{y},#{point},{factor},#{z})"
+                    ))
+                }
             }
             PlacementFrame::Two(two)
                 if two.rotation.determinant() < 0.0 || (two.scale - 1.0).abs() > 1e-9 =>
@@ -606,6 +641,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             (MappingTransform::ThreeD(a), MappingTransform::ThreeD(b)) => {
                 matrix3_diff(&a.rotation, &b.rotation) <= 1e-9
                     && vector3_diff(a.translation, b.translation) <= 1e-7
+                    && (a.scale - b.scale).abs() <= 1e-9
             }
             (MappingTransform::TwoD(a), MappingTransform::TwoD(b)) => {
                 matrix2_diff(&a.rotation, &b.rotation) <= 1e-9
@@ -666,10 +702,11 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             .iter_mut()
             .find(|item| item.entity_id == 19)
             .unwrap();
-        item.transform = Some(MappingTransform::ThreeD(ocad_math::Rigid3::new(
-            Matrix3::identity(),
-            Vector3::new(99.0, 0.0, 0.0),
-        )));
+        item.transform = Some(MappingTransform::ThreeD(MappingTransform3D {
+            rotation: Matrix3::identity(),
+            translation: Vector3::new(99.0, 0.0, 0.0),
+            scale: 1.0,
+        }));
         let result = write_mapping_step(&model, &StepWriteOptions::default());
         assert!(matches!(result, Err(WriteError::Invalid(_))));
     }

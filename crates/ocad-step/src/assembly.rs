@@ -495,14 +495,14 @@ impl MappedFile {
         let Some((min, max)) = local else {
             return;
         };
-        let Some(crate::mapping::MappingTransform::ThreeD(rigid)) = mapped.transform else {
+        let Some(crate::mapping::MappingTransform::ThreeD(transform)) = mapped.transform else {
             return;
         };
-        let transform = Rigid3 {
-            rotation: rigid.rotation,
-            translation: rigid.translation,
+        let rigid = Rigid3 {
+            rotation: transform.rotation,
+            translation: transform.translation,
         };
-        let (tmin, tmax) = transform.transform_bounds(&min, &max);
+        let (tmin, tmax) = rigid.transform_scaled_bounds(&min, &max, transform.scale);
         include(bounds, tmin);
         include(bounds, tmax);
     }
