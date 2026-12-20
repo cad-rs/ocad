@@ -8760,6 +8760,21 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(area(5) > 0.0, "{}", area(5));
         let revolution_area = 2.5 * std::f64::consts::FRAC_PI_2 * 3.0;
         assert!((area(6) - revolution_area).abs() < 1e-7, "{}", area(6));
+        let revolution_volume = ocad_topoalgo::measure::face_volume(
+            &body,
+            &FaceUse {
+                face: FaceId(6),
+                sense: Sense::Forward,
+            },
+            &t,
+        )
+        .unwrap();
+        let expected_volume = 2.5 * 2.5 * std::f64::consts::FRAC_PI_2;
+        assert!(
+            (revolution_volume - expected_volume).abs() < 1e-7,
+            "{}",
+            revolution_volume
+        );
         let back = roundtrip_loose(&body);
         assert_eq!(back.topo().len_faces(), 7);
         assert_eq!(back.topo().len_edges(), 28);

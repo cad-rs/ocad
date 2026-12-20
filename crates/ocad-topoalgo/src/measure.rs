@@ -63,6 +63,9 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
         .ok_or(MeasureError::Missing)?;
     let canonical = crate::domain::canonical_surface(&geometry.surface);
     let surface = canonical.as_ref().unwrap_or(&geometry.surface);
+    if let Surface::Offset(_) = surface {
+        return offset_face_volume(body, surface, geometry.window, loops, geometry.sense);
+    }
     // The geometric plane covers the oblique planar patches too: the
     // integral runs along the loop in space, not in the carrier's own
     // parameters.
@@ -1545,6 +1548,52 @@ fn offset_face_area(
     window: Option<(f64, f64, f64, f64)>,
     loops: &[ocad_topo::Loop],
 ) -> Result<f64, MeasureError> {
+    let integrand = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        let (_, du, dv) = surface
+            .point_and_derivatives(u, v)
+            .map_err(|_| MeasureError::Unsupported)?;
+        Ok(du.cross(&dv).norm())
+    };
+    Ok(offset_face_integral(body, surface, window, loops, integrand)?.abs())
+}
+
+/// Divergence volume contribution of a face on a non-canonical offset
+/// surface: `(1/3) integral p . n_out dA`, with the density `p . (Du x Dv)`
+/// integrated over the face domain by the same boundary quadrature as
+/// [`offset_face_area`]. The face sense selects the outward orientation
+/// relative to the offset carrier's parametrization.
+fn offset_face_volume(
+    body: &Body,
+    surface: &Surface,
+    window: Option<(f64, f64, f64, f64)>,
+    loops: &[ocad_topo::Loop],
+    sense: bool,
+) -> Result<f64, MeasureError> {
+    let integrand = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        let (point, du, dv) = surface
+            .point_and_derivatives(u, v)
+            .map_err(|_| MeasureError::Unsupported)?;
+        Ok(point.coords.dot(&du.cross(&dv)))
+    };
+    let integral = offset_face_integral(body, surface, window, loops, integrand)?;
+    let sign = if sense { 1.0 } else { -1.0 };
+    Ok(sign * integral / 3.0)
+}
+
+/// Scalar integral of `integrand` over a face on a non-canonical offset
+/// surface, using a finite uv box (the face window or the finite natural
+/// domain), tensor Gauss when the face has no boundary loops, and
+/// Gauss-Green boundary integration along the uv-projected loops otherwise.
+fn offset_face_integral<F>(
+    body: &Body,
+    surface: &Surface,
+    window: Option<(f64, f64, f64, f64)>,
+    loops: &[ocad_topo::Loop],
+    integrand: F,
+) -> Result<f64, MeasureError>
+where
+    F: Fn(f64, f64) -> Result<f64, MeasureError>,
+{
     let (u0, u1, v0, v1) = match window {
         Some((a, b, c, d)) if [a, b, c, d].iter().all(|value| value.is_finite()) => {
             (a.min(b), a.max(b), c.min(d), c.max(d))
@@ -1561,20 +1610,15 @@ fn offset_face_area(
     if !(u1 > u0 && v1 > v0) {
         return Err(MeasureError::Unsupported);
     }
+    let value = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        integrand(u.clamp(u0, u1), v.clamp(v0, v1))
+    };
     let order = 8usize;
     let xs = ocad_math::gauss_points::gauss_points(order);
     let ws = ocad_math::gauss_points::gauss_weights(order);
     let seg_order = 3usize;
     let seg_xs = ocad_math::gauss_points::gauss_points(seg_order);
     let seg_ws = ocad_math::gauss_points::gauss_weights(seg_order);
-    let density = |u: f64, v: f64| -> Result<f64, MeasureError> {
-        let u = u.clamp(u0, u1);
-        let v = v.clamp(v0, v1);
-        let (_, du, dv) = surface
-            .point_and_derivatives(u, v)
-            .map_err(|_| MeasureError::Unsupported)?;
-        Ok(du.cross(&dv).norm())
-    };
     if loops.is_empty() {
         let half_u = 0.5 * (u1 - u0);
         let half_v = 0.5 * (v1 - v0);
@@ -1583,7 +1627,7 @@ fn offset_face_area(
             let u = u0 + half_u * (xu + 1.0);
             for (iv, &xv) in xs.iter().enumerate() {
                 let v = v0 + half_v * (xv + 1.0);
-                total += ws[iu] * ws[iv] * density(u, v)?;
+                total += ws[iu] * ws[iv] * value(u, v)?;
             }
         }
         return Ok(total * half_u * half_v);
@@ -1597,7 +1641,7 @@ fn offset_face_area(
         let mid = u0 + half;
         let mut total = 0.0;
         for (&x, &w) in xs.iter().zip(ws.iter()) {
-            total += w * density(mid + half * x, v)?;
+            total += w * value(mid + half * x, v)?;
         }
         Ok(half * total)
     };
@@ -1661,7 +1705,7 @@ fn offset_face_area(
             }
         }
     }
-    Ok(integral.abs())
+    Ok(integral)
 }
 
 /// Closest parameter pair of `point` on `surface` inside a finite uv box,
