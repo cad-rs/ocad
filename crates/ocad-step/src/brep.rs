@@ -748,6 +748,22 @@ fn scale_pcurve(curve: &Curve2, uf: f64, vf: f64, range: (f64, f64)) -> Option<C
     transform_pcurve(curve, uf, 0.0, vf, 0.0, range)
 }
 
+/// The common magnitude of an axis-aligned scaling or reflection. Conic
+/// pcurves stay exact under such a map (their frames may mirror, and the
+/// parabola's natural parameter scales with the magnitude); an anisotropic
+/// map can turn a conic into a different conic parameterization.
+fn conic_scale(uf: f64, vf: f64) -> Option<f64> {
+    let scale = uf.abs().max(vf.abs());
+    if scale <= 1e-12
+        || (uf.abs() - vf.abs()).abs() > 1e-12 * scale
+        || !uf.is_finite()
+        || !vf.is_finite()
+    {
+        return None;
+    }
+    Some(uf.abs())
+}
+
 pub(crate) fn transform_pcurve(
     curve: &Curve2,
     uf: f64,
@@ -895,41 +911,42 @@ pub(crate) fn transform_pcurve(
                 sense: trimmed.sense,
             })))
         }
-        Curve2::Parabola(parabola)
-            if (uf - vf).abs() <= 1e-12 * uf.abs().max(vf.abs()).max(1.0) =>
-        {
-            Parabola2::try_new(
+        Curve2::Parabola(parabola) if conic_scale(uf, vf).is_some() => {
+            let scale = conic_scale(uf, vf)?;
+            let direction = |v: Vector2<f64>| Vector2::new(v.x * uf, v.y * vf) / scale;
+            Parabola2::try_new_with_y(
                 transform_point2(parabola.vertex(), uf, us, vf, vs),
-                parabola.x_dir(),
-                parabola.focal() * uf,
+                direction(parabola.x_dir()),
+                direction(parabola.y_dir()),
+                parabola.focal() * scale,
             )
             .ok()
             .map(Curve2::Parabola)
         }
-        Curve2::Hyperbola(hyperbola)
-            if (uf - vf).abs() <= 1e-12 * uf.abs().max(vf.abs()).max(1.0) =>
-        {
+        Curve2::Hyperbola(hyperbola) if conic_scale(uf, vf).is_some() => {
+            let scale = conic_scale(uf, vf)?;
+            let direction = |v: Vector2<f64>| Vector2::new(v.x * uf, v.y * vf) / scale;
             Hyperbola2::try_new(
                 transform_point2(hyperbola.center(), uf, us, vf, vs),
-                hyperbola.x_dir(),
-                Some(hyperbola.y_dir()),
-                hyperbola.major_radius() * uf,
-                hyperbola.minor_radius() * uf,
+                direction(hyperbola.x_dir()),
+                Some(direction(hyperbola.y_dir())),
+                hyperbola.major_radius() * scale,
+                hyperbola.minor_radius() * scale,
             )
             .ok()
             .map(Curve2::Hyperbola)
         }
         Curve2::Parabola(_) | Curve2::Hyperbola(_) => None,
-        Curve2::Offset(offset) => {
-            if (uf - vf).abs() > 1e-12 * uf.abs().max(vf.abs()).max(1.0) {
-                return None;
-            }
+        Curve2::Offset(offset) if conic_scale(uf, vf).is_some() => {
+            let scale = conic_scale(uf, vf)?;
             let basis = transform_pcurve(&offset.basis, uf, us, vf, vs, range)?;
+            let orientation = if uf * vf < 0.0 { -1.0 } else { 1.0 };
             Some(Curve2::Offset(Box::new(OffsetCurve2 {
                 basis,
-                distance: offset.distance * uf.abs(),
+                distance: offset.distance * scale * orientation,
             })))
         }
+        Curve2::Offset(_) => None,
     }
 }
 
@@ -8587,6 +8604,92 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 (got.x + 3.0 * old.x).abs() < 1e-12 && (got.y + 3.0 * old.y).abs() < 1e-12,
                 "t={t}: {got:?} vs {old:?}"
             );
+        }
+    }
+
+    #[test]
+    fn reflected_and_negated_conic_pcurves_keep_parameterization() {
+        let parabola = Parabola2::try_new_with_y(
+            nalgebra::Point2::new(1.0, 2.0),
+            nalgebra::Vector2::new(3.0, 4.0),
+            nalgebra::Vector2::new(-4.0, 3.0),
+            1.5,
+        )
+        .unwrap();
+        let hyperbola = Hyperbola2::try_new(
+            nalgebra::Point2::new(-1.0, 0.5),
+            nalgebra::Vector2::new(3.0, 4.0),
+            Some(nalgebra::Vector2::new(-4.0, 3.0)),
+            2.0,
+            0.7,
+        )
+        .unwrap();
+        let circle = Circle2::try_new(
+            nalgebra::Point2::new(1.0, -2.0),
+            nalgebra::Vector2::new(1.0, 0.0),
+            Some(nalgebra::Vector2::new(0.0, 1.0)),
+            2.0,
+        )
+        .unwrap();
+        let offset = Curve2::Offset(Box::new(OffsetCurve2 {
+            basis: Curve2::Circle(circle.clone()),
+            distance: 1.25,
+        }));
+        let transforms: [(f64, f64); 5] = [
+            (-1.0, 1.0),
+            (1.0, -1.0),
+            (-1.0, -1.0),
+            (-3.0, -3.0),
+            (2.5, 2.5),
+        ];
+        let (us, vs) = (5.0, -2.0);
+        let map = |p: Point2<f64>, uf: f64, vf: f64| Point2::new(us + uf * p.x, vs + vf * p.y);
+        for (uf, vf) in transforms {
+            let scale = uf.abs();
+            let moved = transform_pcurve(
+                &Curve2::Parabola(parabola.clone()),
+                uf,
+                us,
+                vf,
+                vs,
+                (0.0, 1.0),
+            )
+            .expect("reflected parabola pcurve");
+            for tau in [0.2, 0.6, 1.1] {
+                let expected = map(parabola.point(tau), uf, vf);
+                let got = moved.point(scale * tau);
+                assert!(
+                    (got - expected).norm() < 1e-9,
+                    "parabola ({uf},{vf}) t={tau}: {got:?} vs {expected:?}"
+                );
+            }
+            let moved = transform_pcurve(
+                &Curve2::Hyperbola(hyperbola.clone()),
+                uf,
+                us,
+                vf,
+                vs,
+                (0.0, 1.0),
+            )
+            .expect("reflected hyperbola pcurve");
+            for u in [-0.8, 0.0, 0.9] {
+                let expected = map(hyperbola.point(u), uf, vf);
+                let got = moved.point(u);
+                assert!(
+                    (got - expected).norm() < 1e-9,
+                    "hyperbola ({uf},{vf}) u={u}: {got:?} vs {expected:?}"
+                );
+            }
+            let moved = transform_pcurve(&offset, uf, us, vf, vs, (0.0, 1.0))
+                .expect("reflected offset pcurve");
+            for t in [0.0, 0.7, 2.1] {
+                let expected = map(offset.point(t), uf, vf);
+                let got = moved.point(t);
+                assert!(
+                    (got - expected).norm() < 1e-9,
+                    "offset ({uf},{vf}) t={t}: {got:?} vs {expected:?}"
+                );
+            }
         }
     }
 
