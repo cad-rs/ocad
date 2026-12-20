@@ -278,3 +278,19 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **结果**: 第七轮 68 ok / 146 failed / 12 skipped -> 本轮 **75 ok / 139 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
   `S1`、`S3`、`S4`、`S9`、`T3`、`T9`、`X3`。
+
+## 13. 2026-12-20 第九轮: 环方向校正平面外法与全平面局部优先
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **环方向平面外法** (`ocad-modeling/src/blend.rs::planar_face_outward_normal`):
+  按 outer mask、边 use 朝向与曲线参数范围/端点对应关系采样外环，用叉积面积求
+  平面法向，并在与载体平面法向平行时采用；修正布尔结果面几何 `sense`、shell
+  use 与环方向不一致时的外法向，使直线局部补丁的凸凹与偏置符号正确 (`L4`)。
+- **全平面局部优先** (`blend_dispatch`): 全平面实体先尝试
+  `try_blend_developable_line`，无法局部修复时回退 `blend_planar`，避免平面
+  引擎拒绝后走不精确布尔回退；曲面体路径不变。
+- **测试**: `ocad-modeling --lib blend` 53 passed，`ocad-draw --lib blend` 5 passed。
+- **结果**: 第八轮 75 ok / 139 failed / 12 skipped -> 本轮 **76 ok / 138 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过 `L4`。
+

@@ -569,15 +569,10 @@ fn blend_dispatch(
             })
         });
     if all_planar {
-        match blend_planar(body, edges, spec, t) {
-            Ok(result) => return Ok(result),
-            Err(planar_error) => {
-                if let Some(result) = try_blend_developable_line(body, edges, spec, t, true)? {
-                    return Ok(result);
-                }
-                return Err(planar_error);
-            }
+        if let Ok(Some(result)) = try_blend_developable_line(body, edges, spec, t, true) {
+            return Ok(result);
         }
+        return blend_planar(body, edges, spec, t);
     }
     blend_planar(body, edges, spec, t)
 }
@@ -11161,6 +11156,75 @@ struct DevelopableLineInfo {
     interior: Vector3<f64>,
 }
 
+fn face_outer_loop_points(body: &Body, face: FaceId, tol: f64) -> Option<Vec<Point3<f64>>> {
+    let geometry = body.face(face).ok()?;
+    let loops = body.topo().face_loops(face)?;
+    let outer_index = geometry.outer.iter().position(|&flag| flag).unwrap_or(0);
+    let loop_ = loops.get(outer_index)?;
+    if loop_.uses.is_empty() {
+        return None;
+    }
+    let mut points = Vec::new();
+    for edge_use in &loop_.uses {
+        let edge = edge_use.edge;
+        let geometry = body.edge(edge).ok()?;
+        if geometry.degenerated {
+            continue;
+        }
+        let range = geometry.range;
+        let topology_start = body.point(body.topo().edge_start(edge)?).ok()?;
+        let topology_end = body.point(body.topo().edge_end(edge)?).ok()?;
+        let curve_start = geometry.curve.point(range.0).ok()?;
+        let curve_end = geometry.curve.point(range.1).ok()?;
+        let start_matches_range0 = (topology_start - curve_start).norm() <= 10.0 * tol
+            && (topology_end - curve_end).norm() <= 10.0 * tol;
+        let start_matches_range1 = (topology_start - curve_end).norm() <= 10.0 * tol
+            && (topology_end - curve_start).norm() <= 10.0 * tol;
+        let closed = curve_start == curve_end;
+        let topo_is_curve_forward = if closed || start_matches_range0 {
+            edge_use.sense.is_forward()
+        } else if start_matches_range1 {
+            !edge_use.sense.is_forward()
+        } else {
+            return None;
+        };
+        let (t0, t1) = if topo_is_curve_forward {
+            (range.0, range.1)
+        } else {
+            (range.1, range.0)
+        };
+        let samples = 8usize;
+        for k in 0..samples {
+            let t = t0 + (t1 - t0) * (k as f64) / (samples as f64);
+            if let Ok(point) = geometry.curve.point(t) {
+                points.push(point);
+            }
+        }
+    }
+    (points.len() >= 3).then_some(points)
+}
+
+fn planar_face_outward_normal(body: &Body, face: FaceId, tol: f64) -> Option<Vector3<f64>> {
+    let geometry = body.face(face).ok()?;
+    let plane_normal = match &geometry.surface {
+        Surface::Plane(plane) => plane.normal(),
+        _ => return None,
+    };
+    let points = face_outer_loop_points(body, face, tol)?;
+    let base = points[0];
+    let mut area = Vector3::zeros();
+    for i in 0..points.len() {
+        let a = points[i] - base;
+        let b = points[(i + 1) % points.len()] - base;
+        area += a.cross(&b);
+    }
+    let normal = area.try_normalize(1.0e-9)?;
+    if normal.dot(&plane_normal).abs() < 1.0 - 1.0e-6 {
+        return None;
+    }
+    Some(normal)
+}
+
 fn developable_face_info(
     body: &Body,
     face: FaceId,
@@ -11188,18 +11252,15 @@ fn developable_face_info(
         return Ok(None);
     };
     let (kind, outward) = match surface {
-        Surface::Plane(plane) => {
-            let normal = plane
-                .normal()
+        Surface::Plane(_plane) => {
+            let outward = body
+                .face_outward_normal(face, _plane.normal())
                 .try_normalize(1.0e-9)
                 .ok_or_else(|| BlendError::Degenerate("degenerate plane normal".to_string()))?;
-            if normal.dot(&edge_t).abs() > 1.0e-6 {
+            let outward = planar_face_outward_normal(body, face, tol).unwrap_or(outward);
+            if outward.dot(&edge_t).abs() > 1.0e-6 {
                 return Ok(None);
             }
-            let outward = body
-                .face_outward_normal(face, normal)
-                .try_normalize(1.0e-9)
-                .ok_or_else(|| BlendError::Degenerate("degenerate plane normal".to_string()))?;
             (DevelopableLineFace::Plane { normal: outward }, outward)
         }
         Surface::Cylinder(cylinder) => {
