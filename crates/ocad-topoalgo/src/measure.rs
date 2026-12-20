@@ -200,7 +200,7 @@ pub fn face_volume(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, 
             if spline.u_period().is_some() && cancelled_loops_ignoring_degenerate(body, loops)? {
                 return spline_full_face_volume(spline, geometry.sense);
             }
-            spline_trimmed_face_volume(body, use_, spline, geometry.sense)
+            spline_trimmed_face_volume(body, use_, spline)
         }
         Surface::Revolution(surface) => revolution_face_volume(body, use_.face, surface),
         Surface::Extrusion(surface) => extrusion_face_volume(body, use_.face, surface),
@@ -756,13 +756,12 @@ fn spline_full_face_volume(
 /// unwrapped to the nearest branch along each loop traversal, and a
 /// periodic `u` extends the antiderivative by whole-period integrals, so
 /// trimmed faces crossing the seam measure the same as interior windows.
-/// Open axes clamp to the surface domain; the face sense selects the
-/// outward normal.
+/// Open axes clamp to the surface domain; the stored loops already follow
+/// the face sense, so the boundary integral carries the outward orientation.
 fn spline_trimmed_face_volume(
     body: &Body,
     use_: &FaceUse,
     spline: &ocad_geom::BSplineSurface,
-    sense: bool,
 ) -> Result<f64, MeasureError> {
     let surface = Surface::Spline(spline.clone());
     let ((u0, u1), (v0, v1)) = spline.domain();
@@ -918,8 +917,7 @@ fn spline_trimmed_face_volume(
             ));
         }
     }
-    let sign = if sense { 1.0 } else { -1.0 };
-    Ok(sign * integral / 3.0)
+    Ok(integral / 3.0)
 }
 
 /// Whether the patch is a non-rational bilinear patch: degree one in
@@ -941,13 +939,14 @@ fn is_bilinear_patch(spline: &ocad_geom::BSplineSurface) -> bool {
 /// the boundary integral of its `v`-antiderivative along the loop's uv
 /// image (Green's theorem) is exact. At a node the antiderivative comes
 /// from the quadratic through the density at three `v` stations; the
-/// parameter speeds along the edge solve `S_u u' + S_v v' = p'`.
+/// parameter speeds along the edge solve `S_u u' + S_v v' = p'`. The stored
+/// loops follow the face sense, so the boundary integral carries the
+/// outward orientation without a second sense factor.
 fn bilinear_face_volume(
     body: &Body,
     use_: &FaceUse,
     spline: &ocad_geom::BSplineSurface,
 ) -> Result<f64, MeasureError> {
-    let geometry = body.face(use_.face).map_err(|_| MeasureError::Missing)?;
     let loops = body
         .topo()
         .face_loops(use_.face)
@@ -1021,9 +1020,9 @@ fn bilinear_face_volume(
         }
     }
     // Green's theorem: the loop integral of the v-antiderivative in u is
-    // the negated surface integral of the density.
-    let sign = if geometry.sense { 1.0 } else { -1.0 };
-    Ok(-sign * total / 3.0)
+    // the negated surface integral of the density; the stored loops already
+    // follow the face sense.
+    Ok(-total / 3.0)
 }
 
 /// Boundary integrals for a cylindrical face patch over its loops:
@@ -2922,6 +2921,206 @@ mod tests {
         assert!((volume - 1.0).abs() < 1e-8, "dome volume {volume}");
         let area = solid_area(&body, solid, &tols()).unwrap();
         assert!(area > 2.0, "dome area {area}");
+    }
+
+    #[test]
+    fn reversed_spline_face_volume_matches_its_plane_carrier() {
+        use nalgebra::Vector4;
+        use ocad_geom::BSplineSurface;
+        let t = tols();
+        let square_face = |surface: Surface, sense: bool| -> Body {
+            let mut b = BodyBuilder::new();
+            let corners = [
+                point![0.0, 0.0, 1.0],
+                point![1.0, 0.0, 1.0],
+                point![1.0, 1.0, 1.0],
+                point![0.0, 1.0, 1.0],
+            ];
+            let verts: Vec<VertexId> = corners.iter().map(|&p| b.add_vertex(p)).collect();
+            let dirs = [X, Y, -X, -Y];
+            let mut edges = Vec::new();
+            for k in 0..4 {
+                let start = corners[k];
+                let end = corners[(k + 1) % 4];
+                edges.push(
+                    b.add_edge(
+                        Curve3::Line(Line3::try_new(start, dirs[k]).unwrap()),
+                        (0.0, (end - start).norm()),
+                        verts[k],
+                        verts[(k + 1) % 4],
+                        &t,
+                    )
+                    .unwrap(),
+                );
+            }
+            b.add_face(
+                surface,
+                sense,
+                vec![Loop {
+                    uses: edges
+                        .iter()
+                        .map(|&edge| EdgeUse {
+                            edge,
+                            sense: Sense::Forward,
+                        })
+                        .collect(),
+                }],
+                &t,
+            )
+            .unwrap();
+            b.build()
+        };
+        let plane = Surface::Plane(Plane::try_new(point![0.0, 0.0, 1.0], X, Y).unwrap());
+        let plane_body = square_face(plane, false);
+        let expected = face_volume(
+            &plane_body,
+            &FaceUse {
+                face: FaceId(0),
+                sense: Sense::Forward,
+            },
+            &t,
+        )
+        .unwrap();
+        assert!((expected - 1.0 / 3.0).abs() < 1e-9, "plane {expected}");
+        let bilinear = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![
+                Vector4::new(0.0, 0.0, 1.0, 1.0),
+                Vector4::new(1.0, 0.0, 1.0, 1.0),
+                Vector4::new(0.0, 1.0, 1.0, 1.0),
+                Vector4::new(1.0, 1.0, 1.0, 1.0),
+            ],
+        )
+        .unwrap();
+        let bilinear_body = square_face(Surface::Spline(bilinear), false);
+        let bilinear_volume = face_volume(
+            &bilinear_body,
+            &FaceUse {
+                face: FaceId(0),
+                sense: Sense::Forward,
+            },
+            &t,
+        )
+        .unwrap();
+        assert!(
+            (bilinear_volume - expected).abs() < 1e-9,
+            "bilinear {bilinear_volume} vs plane {expected}"
+        );
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let mut controls = Vec::new();
+        for j in 0..3 {
+            for i in 0..3 {
+                controls.push(Vector4::new(
+                    [0.0, 0.5, 1.0][i],
+                    [0.0, 0.5, 1.0][j],
+                    1.0,
+                    1.0,
+                ));
+            }
+        }
+        let quadratic = BSplineSurface::try_new(2, 2, knots.clone(), knots, controls).unwrap();
+        let quadratic_body = square_face(Surface::Spline(quadratic), false);
+        let quadratic_volume = face_volume(
+            &quadratic_body,
+            &FaceUse {
+                face: FaceId(0),
+                sense: Sense::Forward,
+            },
+            &t,
+        )
+        .unwrap();
+        assert!(
+            (quadratic_volume - expected).abs() < 1e-9,
+            "quadratic {quadratic_volume} vs plane {expected}"
+        );
+
+        let twisted = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![
+                Vector4::new(0.0, 0.0, 0.0, 1.0),
+                Vector4::new(1.0, 0.0, 0.0, 1.0),
+                Vector4::new(0.0, 1.0, 0.0, 1.0),
+                Vector4::new(1.0, 1.0, 1.0, 1.0),
+            ],
+        )
+        .unwrap();
+        let twisted_volume = |sense: bool| -> f64 {
+            let mut b = BodyBuilder::new();
+            let corners = [
+                point![0.0, 0.0, 0.0],
+                point![1.0, 0.0, 0.0],
+                point![1.0, 1.0, 1.0],
+                point![0.0, 1.0, 0.0],
+            ];
+            let dirs = [
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 1.0),
+                Vector3::new(-1.0, 0.0, -1.0),
+                Vector3::new(0.0, -1.0, 0.0),
+            ];
+            let verts: Vec<VertexId> = corners.iter().map(|&p| b.add_vertex(p)).collect();
+            let edges: Vec<ocad_topo::EdgeId> = (0..4)
+                .map(|k| {
+                    let end = corners[(k + 1) % 4];
+                    let start = corners[k];
+                    b.add_edge(
+                        Curve3::Line(Line3::try_new(start, dirs[k].normalize()).unwrap()),
+                        (0.0, (end - start).norm()),
+                        verts[k],
+                        verts[(k + 1) % 4],
+                        &t,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let mut uses: Vec<EdgeUse> = edges
+                .iter()
+                .map(|&edge| EdgeUse {
+                    edge,
+                    sense: Sense::Forward,
+                })
+                .collect();
+            if !sense {
+                uses.reverse();
+                for use_ in &mut uses {
+                    use_.sense = use_.sense.flipped();
+                }
+            }
+            let face = b
+                .add_face(
+                    Surface::Spline(twisted.clone()),
+                    sense,
+                    vec![Loop { uses }],
+                    &t,
+                )
+                .unwrap();
+            let body = b.build();
+            face_volume(
+                &body,
+                &FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                },
+                &t,
+            )
+            .unwrap()
+        };
+        assert!(
+            (twisted_volume(true) + 1.0 / 12.0).abs() < 1e-9,
+            "twisted upper {}",
+            twisted_volume(true)
+        );
+        assert!(
+            (twisted_volume(false) - 1.0 / 12.0).abs() < 1e-9,
+            "twisted lower {}",
+            twisted_volume(false)
+        );
     }
 
     #[test]
