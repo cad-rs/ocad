@@ -179,6 +179,107 @@ fn face_center(body: &Body, face: ocad_topo::FaceId) -> Option<Vector3<f64>> {
     (count > 0).then(|| sum / count as f64)
 }
 
+fn planar_loop_outward_normal(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    tol: f64,
+) -> Option<Vector3<f64>> {
+    let geometry = body.face(face).ok()?;
+    let plane = match &geometry.surface {
+        Surface::Plane(plane) => plane,
+        _ => return None,
+    };
+    let plane_normal = plane.normal().try_normalize(1.0e-9)?;
+    let loops = body.topo().face_loops(face)?;
+    let outer_index = geometry.outer.iter().position(|&flag| flag).unwrap_or(0);
+    let loop_ = loops.get(outer_index)?;
+    if loop_.uses.is_empty() {
+        return None;
+    }
+    let mut points = Vec::new();
+    for edge_use in &loop_.uses {
+        let edge = edge_use.edge;
+        let eg = body.edge(edge).ok()?;
+        if eg.degenerated {
+            continue;
+        }
+        let start = body.point(body.topo().edge_start(edge)?).ok()?;
+        let end = body.point(body.topo().edge_end(edge)?).ok()?;
+        let curve_start = eg.curve.point(eg.range.0).ok()?;
+        let curve_end = eg.curve.point(eg.range.1).ok()?;
+        let closed = (curve_start - curve_end).norm() <= 10.0 * tol;
+        let start_matches_range0 = closed
+            || ((start - curve_start).norm() <= 10.0 * tol
+                && (end - curve_end).norm() <= 10.0 * tol);
+        let forward = if start_matches_range0 {
+            edge_use.sense.is_forward()
+        } else if (start - curve_end).norm() <= 10.0 * tol
+            && (end - curve_start).norm() <= 10.0 * tol
+        {
+            !edge_use.sense.is_forward()
+        } else {
+            return None;
+        };
+        let (t0, t1) = if forward {
+            (eg.range.0, eg.range.1)
+        } else {
+            (eg.range.1, eg.range.0)
+        };
+        const SAMPLES: usize = 8;
+        for k in 0..SAMPLES {
+            let t = t0 + (t1 - t0) * k as f64 / SAMPLES as f64;
+            if let Ok(point) = eg.curve.point(t) {
+                points.push(point);
+            }
+        }
+    }
+    if points.len() < 3 {
+        return None;
+    }
+    let base = points[0];
+    let mut area = Vector3::zeros();
+    for i in 0..points.len() {
+        let a = points[i] - base;
+        let b = points[(i + 1) % points.len()] - base;
+        area += a.cross(&b);
+    }
+    let normal = area.try_normalize(1.0e-9)?;
+    let agreement = normal.dot(&plane_normal);
+    if agreement.abs() < 1.0 - 1.0e-6 {
+        return None;
+    }
+    Some(if agreement > 0.0 {
+        plane_normal
+    } else {
+        -plane_normal
+    })
+}
+
+fn face_inward_direction(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    edge: ocad_topo::EdgeId,
+    outward: &Vector3<f64>,
+) -> Option<Vector3<f64>> {
+    let topo = body.topo();
+    let start = body.point(topo.edge_start(edge)?).ok()?;
+    let end = body.point(topo.edge_end(edge)?).ok()?;
+    let topo_forward = (end - start).try_normalize(1.0e-9)?;
+    for lp in topo.face_loops(face)? {
+        for use_ in &lp.uses {
+            if use_.edge == edge {
+                let directed = if use_.sense.is_forward() {
+                    topo_forward
+                } else {
+                    -topo_forward
+                };
+                return outward.cross(&directed).try_normalize(1.0e-9);
+            }
+        }
+    }
+    None
+}
+
 fn make_fillet(body: &Body, edge_shape: &Body, radius: f64) -> Result<Body, String> {
     if !(radius.is_finite() && radius > 0.0) {
         return Err("blend: invalid radius".to_string());
@@ -219,6 +320,7 @@ fn make_fillet_tool(body: &Body, edge: ocad_topo::EdgeId, radius: f64) -> Result
     if adjacent.len() != 2 {
         return Err("blend: edge must join two faces".to_string());
     }
+    let tol = crate::bodies::t();
     let mut normals = Vec::new();
     let mut inward = Vec::new();
     for &face in &adjacent {
@@ -226,17 +328,31 @@ fn make_fillet_tool(body: &Body, edge: ocad_topo::EdgeId, radius: f64) -> Result
         let ocad_brep::Surface::Plane(pl) = &g.surface else {
             return Err("blend: only planar adjacent faces are supported".to_string());
         };
-        let n = body.face_outward_normal(face, pl.normal());
+        let n = planar_loop_outward_normal(body, face, tol.linear)
+            .or_else(|| {
+                body.face_outward_normal(face, pl.normal())
+                    .try_normalize(1.0e-9)
+            })
+            .ok_or("blend: degenerate face normal")?;
         normals.push(n);
-        let center = face_center(body, face).ok_or("blend: face center")?;
+        let center = face_center(body, face);
         let mid = 0.5 * (p0.coords + p1.coords);
-        let raw = center - mid;
-        let u = raw - t * raw.dot(&t);
-        let un = u.norm();
-        if un <= 1.0e-9 {
-            return Err("blend: cannot determine face interior".to_string());
-        }
-        inward.push(u / un);
+        let center_u = center.and_then(|center| {
+            let raw = center - mid;
+            (raw - t * raw.dot(&t)).try_normalize(1.0e-9)
+        });
+        let loop_u = face_inward_direction(body, face, edge, &n);
+        // Inward directions agree on ordinary convex faces; the boundary
+        // average keeps the cleaner value there, while a genuine
+        // disagreement (a concave loop, or an average off the face) leaves
+        // the loop orientation authoritative.
+        let u = match (center_u, loop_u) {
+            (Some(center), Some(loop_)) if (center - loop_).norm() <= 1.0e-12 => center,
+            (_, Some(loop_)) => loop_,
+            (Some(center), None) => center,
+            (None, None) => return Err("blend: cannot determine face interior".to_string()),
+        };
+        inward.push(u);
     }
     let n1 = normals[0];
     let n2 = normals[1];
@@ -284,7 +400,6 @@ fn make_fillet_tool(body: &Body, edge: ocad_topo::EdgeId, radius: f64) -> Result
     let concavity = n2.dot(&u1);
     let other = n1.dot(&u2);
     let concave = concavity > 1.0e-6 && other > 1.0e-6;
-    let tol = crate::bodies::t();
     let fused = if concave {
         let filler = boolean_with_builder(BoolOp::Cut, &corner_block, &cylinder, &tol)
             .map_err(|e: BoolError| format!("blend: {e}"))?;

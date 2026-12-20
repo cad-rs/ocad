@@ -294,3 +294,25 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **结果**: 第八轮 75 ok / 139 failed / 12 skipped -> 本轮 **76 ok / 138 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过 `L4`。
 
+## 14. 2026-12-20 第十轮: 椭圆拉伸侧壁面积与工具回退内侧方向
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **椭圆/Trimmed 闭合基拉伸面周期展开** (`ocad-topoalgo/src/domain.rs`):
+  `closed_carrier_period` 将 Circle/Ellipse/Trimmed 闭合平面基统一为 `2π`
+  周期并用于 `SweptFaceDomain` 与 `swept_loop_density_integral`；接缝拆分环
+  （seam 边往返、顶底椭圆整圈边）的 u 分支按整周期推进，修复斜向椭圆
+  拉伸侧壁面积被抵消为 0；新增 `ellipse_extrusion_wall_area_unwraps_closed_seam`。
+- **拉伸面解析等价归入直棱补丁** (`ocad-modeling/src/blend.rs`): `surface_plane`/
+  `surface_cylinder` 识别 `Surface::Extrusion` 的平面/圆柱等价形式，用于相邻面与
+  第三面判断。
+- **工具回退平面内侧方向** (`ocad-draw/src/blend.rs`): 外法向由外环 Newell
+  方向定向，内侧方向结合环边遍历方向与边界平均方向（数值一致取平均、分歧取
+  环方向），修复 `N5` 的 `cannot determine face interior` 并纠正多个夹具的
+  凹凸判定。
+- **测试**: `ocad-topoalgo --lib` 89 passed，`ocad-modeling --lib blend` 53 passed，
+  `ocad-draw --lib blend` 5 passed。
+- **结果**: 第九轮 76 ok / 138 failed / 12 skipped -> 本轮 **85 ok / 129 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
+  `D7`、`K9`、`L3`、`M2`、`N5`、`T6`、`T7`、`U3`、`U4`。
+

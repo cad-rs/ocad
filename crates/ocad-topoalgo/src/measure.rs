@@ -2449,6 +2449,81 @@ mod tests {
     }
 
     #[test]
+    fn ellipse_extrusion_wall_area_unwraps_closed_seam() {
+        use ocad_geom::Ellipse3;
+        let a = 5.0_f64;
+        let b = 4.0_f64;
+        let dir = vector![0.6, 0.0, 0.8];
+        let height = 3.0_f64;
+        let tau = std::f64::consts::TAU;
+        let basis = Curve3::Ellipse(Ellipse3::try_new(point![0.0, 0.0, 0.0], X, Y, a, b).unwrap());
+        let top_basis = Curve3::Ellipse(
+            Ellipse3::try_new(point![0.0, 0.0, 0.0] + dir * height, X, Y, a, b).unwrap(),
+        );
+        let surface =
+            Surface::Extrusion(ocad_brep::ExtrusionSurface::try_new(basis.clone(), dir).unwrap());
+        let mut builder = BodyBuilder::new();
+        let v_bottom = builder.add_vertex(point![a, 0.0, 0.0]);
+        let v_top = builder.add_vertex(point![a, 0.0, 0.0] + dir * height);
+        let bottom = builder
+            .add_edge(basis, (0.0, tau), v_bottom, v_bottom, &tols())
+            .unwrap();
+        let top = builder
+            .add_edge(top_basis, (0.0, tau), v_top, v_top, &tols())
+            .unwrap();
+        let seam = builder
+            .add_edge(
+                Curve3::Line(Line3::try_new(point![a, 0.0, 0.0], dir).unwrap()),
+                (0.0, height),
+                v_bottom,
+                v_top,
+                &tols(),
+            )
+            .unwrap();
+        let use_edge = |edge, forward: bool| EdgeUse {
+            edge,
+            sense: if forward {
+                Sense::Forward
+            } else {
+                Sense::Reversed
+            },
+        };
+        let face = builder
+            .add_face(
+                surface,
+                true,
+                vec![Loop {
+                    uses: vec![
+                        use_edge(seam, false),
+                        use_edge(bottom, true),
+                        use_edge(seam, true),
+                        use_edge(top, false),
+                    ],
+                }],
+                &tols(),
+            )
+            .unwrap();
+        builder.set_face_outer(face, vec![true]).unwrap();
+        let shell = builder
+            .add_shell(
+                vec![FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                }],
+                &tols(),
+            )
+            .unwrap();
+        let solid = builder.add_solid(shell).unwrap();
+        let body = builder.build();
+        let expected = std::f64::consts::TAU * height * b;
+        let area = solid_area(&body, solid, &tols()).unwrap();
+        assert!(
+            (area - expected).abs() < 1.0e-9,
+            "extrusion wall area {area} expected {expected}"
+        );
+    }
+
+    #[test]
     fn periodic_spline_trimmed_face_volume_unwraps_the_seam() {
         use ocad_geom::convert_surface::cylinder_to_bspline;
         let mut cylinder = ocad_build::prim::cylinder_solid(2.0, 3.0).unwrap();

@@ -1699,13 +1699,7 @@ impl SweptFaceDomain {
             | Surface::Sphere(_)
             | Surface::Cylinder(_)
             | Surface::Cone(_) => (Some(std::f64::consts::TAU), None),
-            Surface::Extrusion(s) => (
-                match &s.basis {
-                    Curve3::Circle(_) => Some(std::f64::consts::TAU),
-                    _ => None,
-                },
-                None,
-            ),
+            Surface::Extrusion(s) => (closed_carrier_period(&s.basis), None),
             Surface::Torus(_) => (Some(std::f64::consts::TAU), Some(std::f64::consts::TAU)),
             _ => (None, None),
         };
@@ -2779,6 +2773,16 @@ fn swept_density_range(
     Ok((lo, hi))
 }
 
+/// The parameter period of a closed planar carrier curve (circle,
+/// ellipse, or a trimmed form of either).
+fn closed_carrier_period(curve: &Curve3) -> Option<f64> {
+    match curve {
+        Curve3::Circle(_) | Curve3::Ellipse(_) => Some(std::f64::consts::TAU),
+        Curve3::Trimmed(trimmed) => closed_carrier_period(&trimmed.basis),
+        _ => None,
+    }
+}
+
 /// One loop's contribution to a swept face's area: the boundary integral
 /// of the carrier's metric-density antiderivative along the loop's uv
 /// image (Green's theorem — the carrier's area element depends on one
@@ -2808,10 +2812,7 @@ pub fn swept_loop_density_integral(
         Surface::Extrusion(s) => {
             let (u0, u1) =
                 swept_density_range(body, face, &surface, s.u_domain(), true, geometry.window)?;
-            let period = match &s.basis {
-                Curve3::Circle(_) => Some(std::f64::consts::TAU),
-                _ => None,
-            };
+            let period = closed_carrier_period(&s.basis);
             let dir = s.dir;
             let density = |u: f64| -> Result<f64, DomainError> {
                 let c = s.basis.derivative(u).map_err(|_| DomainError::Missing)?;
@@ -2849,10 +2850,7 @@ pub fn swept_loop_density_integral(
     // always turns; an extrusion is periodic over a closed basis).
     let u_period = match &surface {
         Surface::Revolution(_) => Some(std::f64::consts::TAU),
-        Surface::Extrusion(s) => match &s.basis {
-            Curve3::Circle(_) => Some(std::f64::consts::TAU),
-            _ => None,
-        },
+        Surface::Extrusion(s) => closed_carrier_period(&s.basis),
         _ => None,
     };
     let tau = std::f64::consts::TAU;
@@ -2891,13 +2889,31 @@ pub fn swept_loop_density_integral(
         // span signed by the winding around the carrier axis (the
         // cylinder walk's rule); other pieces take the nearest branches.
         let (ua, ub) = match (&edge_geometry.curve, cursor) {
-            (Curve3::Circle(c), _) => {
+            (Curve3::Circle(circle), _) => {
                 let axis = match &surface {
                     Surface::Extrusion(s) => s.dir,
                     Surface::Revolution(s) => s.dir,
                     _ => return Err(DomainError::Unsupported),
                 };
-                let winding = c.normal().dot(&axis).signum();
+                let winding = circle.normal().dot(&axis).signum();
+                let span = if forward {
+                    edge_geometry.range.1 - edge_geometry.range.0
+                } else {
+                    edge_geometry.range.0 - edge_geometry.range.1
+                };
+                let start = match cursor {
+                    Some(cur) => nearest_uv_branch(ura, cur, u_period),
+                    None => ura,
+                };
+                (start, start + span * winding)
+            }
+            (Curve3::Ellipse(ellipse), _) => {
+                let axis = match &surface {
+                    Surface::Extrusion(s) => s.dir,
+                    Surface::Revolution(s) => s.dir,
+                    _ => return Err(DomainError::Unsupported),
+                };
+                let winding = ellipse.normal().dot(&axis).signum();
                 let span = if forward {
                     edge_geometry.range.1 - edge_geometry.range.0
                 } else {

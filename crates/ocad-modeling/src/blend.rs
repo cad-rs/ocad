@@ -11204,12 +11204,27 @@ fn face_outer_loop_points(body: &Body, face: FaceId, tol: f64) -> Option<Vec<Poi
     (points.len() >= 3).then_some(points)
 }
 
+fn surface_plane(surface: &Surface) -> Option<ocad_geom::Plane> {
+    match surface {
+        Surface::Plane(plane) => Some(plane.clone()),
+        Surface::Extrusion(extrusion) => extrusion
+            .as_plane()
+            .or_else(|| extrusion.as_plane_geometric()),
+        _ => None,
+    }
+}
+
+fn surface_cylinder(surface: &Surface) -> Option<ocad_geom::Cylinder> {
+    match surface {
+        Surface::Cylinder(cylinder) => Some(cylinder.clone()),
+        Surface::Extrusion(extrusion) => extrusion.as_cylinder(),
+        _ => None,
+    }
+}
+
 fn planar_face_outward_normal(body: &Body, face: FaceId, tol: f64) -> Option<Vector3<f64>> {
     let geometry = body.face(face).ok()?;
-    let plane_normal = match &geometry.surface {
-        Surface::Plane(plane) => plane.normal(),
-        _ => return None,
-    };
+    let plane_normal = surface_plane(&geometry.surface)?.normal();
     let points = face_outer_loop_points(body, face, tol)?;
     let base = points[0];
     let mut area = Vector3::zeros();
@@ -11234,7 +11249,16 @@ fn developable_face_info(
     tol: f64,
 ) -> Result<Option<DevelopableLineInfo>, BlendError> {
     let geometry = body.face(face).map_err(|_| BlendError::Missing)?;
-    let surface = &geometry.surface;
+    let canonical_surface;
+    let surface = if let Some(plane) = surface_plane(&geometry.surface) {
+        canonical_surface = Surface::Plane(plane);
+        &canonical_surface
+    } else if let Some(cylinder) = surface_cylinder(&geometry.surface) {
+        canonical_surface = Surface::Cylinder(cylinder);
+        &canonical_surface
+    } else {
+        return Ok(None);
+    };
     let loops = body.topo().face_loops(face).ok_or(BlendError::Missing)?;
     let mut directed_tangent = None;
     for loop_ in loops {
@@ -11655,7 +11679,7 @@ fn try_blend_developable_line(
             return Ok(None);
         };
         let third_geometry = body.face(third).map_err(|_| BlendError::Missing)?;
-        let Surface::Plane(plane) = &third_geometry.surface else {
+        let Some(plane) = surface_plane(&third_geometry.surface) else {
             return Ok(None);
         };
         let third_normal = plane
