@@ -11815,9 +11815,339 @@ fn trimmed_edge_parameter(
 }
 
 struct TrimmedLineEdge {
-    range: (f64, f64),
     face_index: usize,
-    end_index: usize,
+    /// The contact parameter on this edge at each endpoint of the selected
+    /// edge (index 0 = start vertex, 1 = end vertex); an edge can be
+    /// trimmed at both ends when it connects the two vertices.
+    params: [Option<f64>; 2],
+}
+
+/// Finds the point where the rolling-ball contact line through `rail_origin`
+/// along `rail_dir` meets an adjacent edge, searching from `vertex_t` toward
+/// `other_t` and taking the first local minimum of the perpendicular distance.
+fn rail_edge_contact(
+    curve: &Curve3,
+    vertex_t: f64,
+    other_t: f64,
+    rail_origin: Point3<f64>,
+    rail_dir: Vector3<f64>,
+    tol: f64,
+) -> Option<(f64, Point3<f64>)> {
+    let distance_sq = |t: f64| -> Option<f64> {
+        let point = curve.point(t).ok()?;
+        let delta = point - rail_origin;
+        let perpendicular = delta - rail_dir * delta.dot(&rail_dir);
+        Some(perpendicular.norm_squared())
+    };
+    const STEPS: usize = 64;
+    let mut samples = Vec::with_capacity(STEPS + 1);
+    for index in 0..=STEPS {
+        let fraction = index as f64 / STEPS as f64;
+        let t = vertex_t + (other_t - vertex_t) * fraction;
+        samples.push((t, distance_sq(t)?));
+    }
+    let tolerance = 10.0 * tol;
+    for index in 1..STEPS {
+        let left = samples[index - 1];
+        let middle = samples[index];
+        let right = samples[index + 1];
+        if middle.1 > left.1 || middle.1 > right.1 {
+            continue;
+        }
+        let mut low = left.0;
+        let mut high = right.0;
+        let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let mut c = high - ratio * (high - low);
+        let mut d = low + ratio * (high - low);
+        let mut fc = distance_sq(c)?;
+        let mut fd = distance_sq(d)?;
+        for _ in 0..80 {
+            if fc < fd {
+                high = d;
+                d = c;
+                fd = fc;
+                c = high - ratio * (high - low);
+                fc = distance_sq(c)?;
+            } else {
+                low = c;
+                c = d;
+                fc = fd;
+                d = low + ratio * (high - low);
+                fd = distance_sq(d)?;
+            }
+        }
+        let t = 0.5 * (low + high);
+        let value = distance_sq(t)?;
+        if value.sqrt() <= tolerance {
+            return Some((t, curve.point(t).ok()?));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cylinder_surface_arc(
+    axis_point: Point3<f64>,
+    axis: Vector3<f64>,
+    radius: f64,
+    radial0: Vector3<f64>,
+    radial_y: Vector3<f64>,
+    angle: f64,
+    p_start: Point3<f64>,
+    p_end: Point3<f64>,
+    surface: &Surface,
+    tol: f64,
+) -> Result<(Curve3, (f64, f64)), BlendError> {
+    let base_at = |phi: f64| -> Point3<f64> {
+        let radial = radial0 * ocad_math::deterministic::cos(phi)
+            + radial_y * ocad_math::deterministic::sin(phi);
+        Point3::from(axis_point.coords + radial * radius)
+    };
+    let base0 = base_at(0.0);
+    let (u0, v0) =
+        ocad_topoalgo::surface_to_uv(surface, p_start).map_err(|_| BlendError::Missing)?;
+    let s0 = (p_start - base0).dot(&axis);
+    let scale = (1.0 + radius + axis_point.coords.norm()).max(1.0);
+    let solve = |base: Point3<f64>,
+                 seed: (f64, f64, f64)|
+     -> Result<(f64, f64, f64, Point3<f64>), BlendError> {
+        let mut u = seed.0;
+        let mut v = seed.1;
+        let mut s = seed.2;
+        for _ in 0..40 {
+            let point = surface.point(u, v).map_err(|_| BlendError::Missing)?;
+            let (du, dv) = surface.derivatives(u, v).map_err(|_| BlendError::Missing)?;
+            let line = Point3::from(base.coords + axis * s);
+            let residual = point - line;
+            if residual.norm() <= 1.0e-11 * scale {
+                return Ok((u, v, s, line));
+            }
+            let matrix = nalgebra::Matrix3::from_columns(&[du, dv, -axis]);
+            let inverse = matrix.try_inverse().ok_or_else(|| {
+                BlendError::Degenerate("degenerate cylinder-surface section".to_string())
+            })?;
+            let delta = inverse * (-residual);
+            u += delta[0];
+            v += delta[1];
+            s += delta[2];
+        }
+        Err(BlendError::Degenerate(
+            "the blend end misses the third face".to_string(),
+        ))
+    };
+    const SAMPLES: usize = 24;
+    let base_end = base_at(angle);
+    let (u1, v1) = ocad_topoalgo::surface_to_uv(surface, p_end).map_err(|_| BlendError::Missing)?;
+    let s1 = (p_end - base_end).dot(&axis);
+    let march_forward = || -> Result<Vec<Point3<f64>>, BlendError> {
+        let mut points = Vec::with_capacity(SAMPLES + 1);
+        points.push(p_start);
+        let mut seed = (u0, v0, s0);
+        for index in 1..SAMPLES {
+            let phi = angle * index as f64 / SAMPLES as f64;
+            let next = solve(base_at(phi), seed)?;
+            seed = (next.0, next.1, next.2);
+            points.push(next.3);
+        }
+        let end = solve(base_end, seed)?;
+        if (end.3 - p_end).norm() > 1.0e-4 * scale {
+            return Err(BlendError::Degenerate(
+                "the blend end arc misses its end contact".to_string(),
+            ));
+        }
+        points.push(p_end);
+        Ok(points)
+    };
+    let march_backward = || -> Result<Vec<Point3<f64>>, BlendError> {
+        let mut reversed = Vec::with_capacity(SAMPLES);
+        reversed.push(p_end);
+        let mut seed = (u1, v1, s1);
+        for index in (1..SAMPLES).rev() {
+            let phi = angle * index as f64 / SAMPLES as f64;
+            let next = solve(base_at(phi), seed)?;
+            seed = (next.0, next.1, next.2);
+            reversed.push(next.3);
+        }
+        let start = solve(base0, seed)?;
+        if (start.3 - p_start).norm() > 1.0e-4 * scale {
+            return Err(BlendError::Degenerate(
+                "the blend end arc misses its start contact".to_string(),
+            ));
+        }
+        let mut points = Vec::with_capacity(SAMPLES + 1);
+        points.push(p_start);
+        for point in reversed.into_iter().skip(1).rev() {
+            points.push(point);
+        }
+        points.push(p_end);
+        Ok(points)
+    };
+    let points = match march_forward() {
+        Ok(points) => points,
+        Err(_) => march_backward()?,
+    };
+    let homogeneous: Vec<nalgebra::Vector4<f64>> = points
+        .iter()
+        .map(|point| nalgebra::Vector4::new(point.x, point.y, point.z, 1.0))
+        .collect();
+    let spline = ocad_geom::interpolate::interpolate_curve_chord(&homogeneous, (0.0, 1.0))
+        .map_err(|_| BlendError::Degenerate("degenerate blend end spline".to_string()))?;
+    let spline_curve = Curve3::Spline(spline);
+    let start_error = (spline_curve.point(0.0).map_err(|_| BlendError::Missing)? - p_start).norm();
+    let end_error = (spline_curve.point(1.0).map_err(|_| BlendError::Missing)? - p_end).norm();
+    if start_error > 10.0 * tol || end_error > 10.0 * tol {
+        return Err(BlendError::Degenerate(
+            "the blend end spline misses its contacts".to_string(),
+        ));
+    }
+    Ok((spline_curve, (0.0, 1.0)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extrusion_cylinder_arc(
+    axis_point: Point3<f64>,
+    axis: Vector3<f64>,
+    radius: f64,
+    radial0: Vector3<f64>,
+    radial_y: Vector3<f64>,
+    angle: f64,
+    p_start: Point3<f64>,
+    p_end: Point3<f64>,
+    surface: &Surface,
+    tol: f64,
+) -> Result<(Curve3, (f64, f64)), BlendError> {
+    let Surface::Extrusion(extrusion) = surface else {
+        return Err(BlendError::Unsupported(
+            "a curved blend end needs an extrusion face".to_string(),
+        ));
+    };
+    let direction = extrusion.dir;
+    let (u_lo, u_hi) = extrusion.u_domain();
+    if !(u_lo.is_finite() && u_hi.is_finite() && u_hi > u_lo) {
+        return Err(BlendError::Unsupported(
+            "an unbounded extrusion face cannot bound a blend end".to_string(),
+        ));
+    }
+    let axis_projected = axis - direction * axis.dot(&direction);
+    let axis_projected_sq = axis_projected.norm_squared();
+    if axis_projected_sq <= 1.0e-20 {
+        return Err(BlendError::Degenerate(
+            "the blend axis is parallel to the extrusion direction".to_string(),
+        ));
+    }
+    let e1 = axis_projected / axis_projected_sq.sqrt();
+    let e2 = direction
+        .cross(&e1)
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate extrusion end frame".to_string()))?;
+    let project = |value: Vector3<f64>| value - direction * value.dot(&direction);
+    let (u_start_seed, _) =
+        ocad_topoalgo::surface_to_uv(surface, p_start).map_err(|_| BlendError::Missing)?;
+    let (u_end_seed, _) =
+        ocad_topoalgo::surface_to_uv(surface, p_end).map_err(|_| BlendError::Missing)?;
+    let solve_root = |base: Point3<f64>, seed: f64| -> Result<(f64, Point3<f64>), BlendError> {
+        let evaluate = |u: f64| -> Result<(f64, f64), BlendError> {
+            let point = extrusion.basis.point(u).map_err(|_| BlendError::Missing)?;
+            let derivative = extrusion
+                .basis
+                .derivative(u)
+                .map_err(|_| BlendError::Missing)?;
+            let delta = project(point - base);
+            Ok((delta.dot(&e2), project(derivative).dot(&e2)))
+        };
+        let mut contract = (0.0, 0.0);
+        let mut u = seed.clamp(u_lo, u_hi);
+        let mut converged = false;
+        for _ in 0..32 {
+            let (value, derivative) = evaluate(u)?;
+            contract = (value, derivative);
+            if value.abs() <= 1.0e-11 * (1.0 + base.coords.norm()) {
+                converged = true;
+                break;
+            }
+            if derivative.abs() <= 1.0e-14 {
+                break;
+            }
+            let step = (value / derivative).clamp(-0.5 * (u_hi - u_lo), 0.5 * (u_hi - u_lo));
+            let next = (u - step).clamp(u_lo, u_hi);
+            if (next - u).abs() <= 1.0e-14 * (1.0 + u.abs()) {
+                u = next;
+                converged = true;
+                break;
+            }
+            u = next;
+        }
+        if !converged {
+            let scan = |candidate: f64| -> Result<f64, BlendError> {
+                let (value, _) = evaluate(candidate)?;
+                Ok(value)
+            };
+            const SCAN_STEPS: usize = 128;
+            let mut best_u = u;
+            let mut best_value = contract.0.abs();
+            for index in 0..=SCAN_STEPS {
+                let candidate = u_lo + (u_hi - u_lo) * index as f64 / SCAN_STEPS as f64;
+                let value = scan(candidate)?.abs();
+                if value < best_value {
+                    best_value = value;
+                    best_u = candidate;
+                }
+            }
+            u = best_u;
+            if evaluate(u)?.0.abs() > 1.0e-7 * (1.0 + radius) {
+                return Err(BlendError::Degenerate(
+                    "the blend end misses the extrusion face".to_string(),
+                ));
+            }
+        }
+        let profile_point = extrusion.basis.point(u).map_err(|_| BlendError::Missing)?;
+        let delta = project(profile_point - base);
+        let s = delta.dot(&axis_projected) / axis_projected_sq;
+        let contact = Point3::from(base.coords + axis * s);
+        Ok((u, contact))
+    };
+    const SAMPLES: usize = 24;
+    let mut points = Vec::with_capacity(SAMPLES + 1);
+    points.push(p_start);
+    let mut u_seed = u_start_seed.clamp(u_lo, u_hi);
+    for index in 1..SAMPLES {
+        let phi = angle * index as f64 / SAMPLES as f64;
+        let radial = radial0 * ocad_math::deterministic::cos(phi)
+            + radial_y * ocad_math::deterministic::sin(phi);
+        let base = Point3::from(axis_point.coords + radial * radius);
+        let (u, contact) = solve_root(base, u_seed)?;
+        u_seed = u;
+        points.push(contact);
+    }
+    let end_u_gap = (u_seed - u_end_seed).abs();
+    if end_u_gap > 0.25 * (u_hi - u_lo) {
+        return Err(BlendError::Degenerate(
+            "the blend end arc lost the extrusion face branch".to_string(),
+        ));
+    }
+    points.push(p_end);
+    let homogeneous: Vec<nalgebra::Vector4<f64>> = points
+        .iter()
+        .map(|point| nalgebra::Vector4::new(point.x, point.y, point.z, 1.0))
+        .collect();
+    let spline = ocad_geom::interpolate::interpolate_curve_chord(&homogeneous, (0.0, 1.0))
+        .map_err(|_| BlendError::Degenerate("degenerate blend end spline".to_string()))?;
+    let start_error = (Curve3::Spline(spline.clone())
+        .point(0.0)
+        .map_err(|_| BlendError::Missing)?
+        - p_start)
+        .norm();
+    let end_error = (Curve3::Spline(spline.clone())
+        .point(1.0)
+        .map_err(|_| BlendError::Missing)?
+        - p_end)
+        .norm();
+    if start_error > 10.0 * tol || end_error > 10.0 * tol {
+        return Err(BlendError::Degenerate(
+            "the blend end spline misses its contacts".to_string(),
+        ));
+    }
+    Ok((Curve3::Spline(spline), (0.0, 1.0)))
 }
 
 fn try_blend_developable_line(
@@ -11965,20 +12295,23 @@ fn try_blend_developable_line(
             return Ok(None);
         };
         let third_geometry = body.face(third).map_err(|_| BlendError::Missing)?;
-        let Some(plane) = surface_plane(&third_geometry.surface) else {
-            return Ok(None);
+        let plane = surface_plane(&third_geometry.surface);
+        let (third_normal, third_denom) = if let Some(plane) = &plane {
+            let normal = plane
+                .normal()
+                .try_normalize(1.0e-9)
+                .ok_or_else(|| BlendError::Degenerate("degenerate cap normal".to_string()))?;
+            let denom = normal.dot(&edge_t);
+            if denom.abs() <= 1.0e-9 {
+                return Ok(None);
+            }
+            (Some(normal), denom)
+        } else {
+            (None, 0.0)
         };
-        let third_normal = plane
-            .normal()
-            .try_normalize(1.0e-9)
-            .ok_or_else(|| BlendError::Degenerate("degenerate cap normal".to_string()))?;
-        let third_denom = third_normal.dot(&edge_t);
-        if third_denom.abs() <= 1.0e-9 {
-            return Ok(None);
-        }
         third_faces[end_index] = Some(third);
         let vertex_point = body.point(vertex).map_err(|_| BlendError::Missing)?;
-        third_planes[end_index] = Some((third_normal, vertex_point));
+        third_planes[end_index] = third_normal.map(|normal| (normal, vertex_point));
         for &e in incident_edges {
             if e == edge {
                 continue;
@@ -12021,9 +12354,23 @@ fn try_blend_developable_line(
             } else {
                 return Ok(None);
             };
-            let lambda = -rails[face_index].dot(&third_normal) / third_denom;
-            let contact_point =
-                Point3::from(vertex_point.coords + rails[face_index] + edge_t * lambda);
+            let contact_point = if let Some(normal) = third_normal {
+                let lambda = -rails[face_index].dot(&normal) / third_denom;
+                Point3::from(vertex_point.coords + rails[face_index] + edge_t * lambda)
+            } else {
+                let rail_origin = Point3::from(p0.coords + rails[face_index]);
+                let Some((_, point)) = rail_edge_contact(
+                    &edge_geometry.curve,
+                    old_t,
+                    other_t,
+                    rail_origin,
+                    edge_t,
+                    tol,
+                ) else {
+                    return Ok(None);
+                };
+                point
+            };
             contact_points[end_index][face_index] = Some(contact_point);
             let trimmed =
                 trimmed_edge_parameter(&edge_geometry.curve, old_t, other_t, contact_point, tol);
@@ -12032,37 +12379,16 @@ fn try_blend_developable_line(
                     "the blend contact leaves the adjacent edge".to_string(),
                 ));
             };
-            let new_range = if old_t == edge_geometry.range.0 {
-                (new_t, edge_geometry.range.1)
-            } else {
-                (edge_geometry.range.0, new_t)
-            };
-            if let Some(existing) = trim_map.get(&e) {
-                if existing.face_index != face_index {
-                    return Ok(None);
-                }
-                continue;
+            let entry = trim_map.entry(e).or_insert(TrimmedLineEdge {
+                face_index,
+                params: [None; 2],
+            });
+            if entry.face_index != face_index || entry.params[end_index].is_some() {
+                return Ok(None);
             }
-            trim_map.insert(
-                e,
-                TrimmedLineEdge {
-                    range: new_range,
-                    face_index,
-                    end_index,
-                },
-            );
+            entry.params[end_index] = Some(new_t);
         }
     }
-    if trim_map.len() != 4 {
-        return Ok(None);
-    }
-    let (
-        Some((start_plane_normal, start_plane_origin)),
-        Some((end_plane_normal, end_plane_origin)),
-    ) = (third_planes[0], third_planes[1])
-    else {
-        return Ok(None);
-    };
     let ([Some(contact_00), Some(contact_01)], [Some(contact_10), Some(contact_11)]) =
         (contact_points[0], contact_points[1])
     else {
@@ -12132,22 +12458,66 @@ fn try_blend_developable_line(
                 .edge_start(old_edge)
                 .ok_or(BlendError::Missing)?;
             let old_end = body.topo().edge_end(old_edge).ok_or(BlendError::Missing)?;
-            let new_start = if old_start == start_v || old_start == end_v {
-                let end_index = if old_start == start_v { 0 } else { 1 };
-                new_contact_vertices[end_index][trimmed.face_index].ok_or(BlendError::Missing)?
+            let old_start_point = body.point(old_start).map_err(|_| BlendError::Missing)?;
+            let old_end_point = body.point(old_end).map_err(|_| BlendError::Missing)?;
+            let curve_start_pt = geometry
+                .curve
+                .point(geometry.range.0)
+                .map_err(|_| BlendError::Missing)?;
+            let curve_end_pt = geometry
+                .curve
+                .point(geometry.range.1)
+                .map_err(|_| BlendError::Missing)?;
+            let (original_start_t, original_end_t) = if (old_start_point - curve_start_pt).norm()
+                <= 10.0 * tol
+                && (old_end_point - curve_end_pt).norm() <= 10.0 * tol
+            {
+                (geometry.range.0, geometry.range.1)
+            } else if (old_start_point - curve_end_pt).norm() <= 10.0 * tol
+                && (old_end_point - curve_start_pt).norm() <= 10.0 * tol
+            {
+                (geometry.range.1, geometry.range.0)
+            } else {
+                return Ok(None);
+            };
+            let start_end_index = if old_start == start_v {
+                Some(0usize)
+            } else if old_start == end_v {
+                Some(1usize)
+            } else {
+                None
+            };
+            let end_end_index = if old_end == start_v {
+                Some(0usize)
+            } else if old_end == end_v {
+                Some(1usize)
+            } else {
+                None
+            };
+            let new_start_t = if let Some(index) = start_end_index {
+                trimmed.params[index].ok_or(BlendError::Missing)?
+            } else {
+                original_start_t
+            };
+            let new_end_t = if let Some(index) = end_end_index {
+                trimmed.params[index].ok_or(BlendError::Missing)?
+            } else {
+                original_end_t
+            };
+            let new_start = if let Some(index) = start_end_index {
+                new_contact_vertices[index][trimmed.face_index].ok_or(BlendError::Missing)?
             } else {
                 vertex_map[old_start.0 as usize].ok_or(BlendError::Missing)?
             };
-            let new_end = if old_end == start_v || old_end == end_v {
-                let end_index = if old_end == start_v { 0 } else { 1 };
-                new_contact_vertices[end_index][trimmed.face_index].ok_or(BlendError::Missing)?
+            let new_end = if let Some(index) = end_end_index {
+                new_contact_vertices[index][trimmed.face_index].ok_or(BlendError::Missing)?
             } else {
                 vertex_map[old_end.0 as usize].ok_or(BlendError::Missing)?
             };
             let new_edge = builder
                 .add_edge_unchecked(
                     geometry.curve.clone(),
-                    trimmed.range,
+                    (new_start_t, new_end_t),
                     new_start,
                     new_end,
                     geometry.tolerance,
@@ -12200,34 +12570,53 @@ fn try_blend_developable_line(
     let rail2_edge = builder
         .add_edge(Curve3::Line(line2), (0.0, len2), p20, p21, t)
         .map_err(map_build_error)?;
-    let (arc0_curve, arc0_range) = cylinder_plane_arc(
-        c0_line,
-        edge_t,
-        radius,
-        start_plane_normal,
-        start_plane_origin,
-        contact_00,
-        contact_01,
-        start_plane_origin,
-        tol,
-    )?;
-    let arc0_edge = builder
-        .add_edge(arc0_curve, arc0_range, p10, p20, t)
-        .map_err(map_build_error)?;
-    let (arc1_curve, arc1_range) = cylinder_plane_arc(
-        c0_line,
-        edge_t,
-        radius,
-        end_plane_normal,
-        end_plane_origin,
-        contact_10,
-        contact_11,
-        end_plane_origin,
-        tol,
-    )?;
-    let arc1_edge = builder
-        .add_edge(arc1_curve, arc1_range, p11, p21, t)
-        .map_err(map_build_error)?;
+    let mut end_arc = |end_index: usize,
+                       contact_a: Point3<f64>,
+                       contact_b: Point3<f64>,
+                       start_vertex: VertexId,
+                       end_vertex: VertexId|
+     -> Result<EdgeId, BlendError> {
+        let (curve, range) = if let Some((normal, origin)) = third_planes[end_index] {
+            cylinder_plane_arc(
+                c0_line, edge_t, radius, normal, origin, contact_a, contact_b, origin, tol,
+            )?
+        } else {
+            let face = third_faces[end_index].ok_or(BlendError::Missing)?;
+            let geometry = body.face(face).map_err(|_| BlendError::Missing)?;
+            if matches!(&geometry.surface, Surface::Extrusion(_)) {
+                extrusion_cylinder_arc(
+                    c0_line,
+                    edge_t,
+                    radius,
+                    d1,
+                    y_arc,
+                    angle,
+                    contact_a,
+                    contact_b,
+                    &geometry.surface,
+                    tol,
+                )?
+            } else {
+                cylinder_surface_arc(
+                    c0_line,
+                    edge_t,
+                    radius,
+                    d1,
+                    y_arc,
+                    angle,
+                    contact_a,
+                    contact_b,
+                    &geometry.surface,
+                    tol,
+                )?
+            }
+        };
+        builder
+            .add_edge(curve, range, start_vertex, end_vertex, t)
+            .map_err(map_build_error)
+    };
+    let arc0_edge = end_arc(0, contact_00, contact_01, p10, p20)?;
+    let arc1_edge = end_arc(1, contact_10, contact_11, p11, p21)?;
     let use_ = |edge: EdgeId, forward: bool| EdgeUse {
         edge,
         sense: if forward {
@@ -12297,7 +12686,7 @@ fn try_blend_developable_line(
                     let Some(trimmed) = trim_map.get(&edge_use.edge) else {
                         return Ok(None);
                     };
-                    if trimmed.end_index != end_index {
+                    if trimmed.params[end_index].is_none() {
                         return Ok(None);
                     }
                     let arc_edge = if end_index == 0 { arc0_edge } else { arc1_edge };

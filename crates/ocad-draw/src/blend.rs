@@ -777,6 +777,99 @@ mod tests {
         );
     }
 
+    /// A cap-edge blend on a Bezier-profile prism: the third face is the
+    /// curved extrusion wall, so the end arcs and the incident profile
+    /// edges are trimmed against that face.
+    #[test]
+    fn bezier_prism_cap_edge_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        let args: Vec<String> = [
+            "w1", "5", "0", "0", "0", "20", "0", "0", "20", "5", "0", "25", "10", "0", "10", "20",
+            "0",
+        ]
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
+        crate::polecurves::beziercurve(&mut s, &args).unwrap();
+        crate::shapes::mkedge(&mut s, &["w1".into(), "w1".into()]).unwrap();
+        crate::topology::polyline(
+            &mut s,
+            &[
+                "w2".into(),
+                "10".into(),
+                "20".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+            ],
+        )
+        .unwrap();
+        crate::boptest::wire(&mut s, &["w".into(), "w1".into(), "w2".into()]).unwrap();
+        crate::topology::mkplane(&mut s, &["w".into(), "w".into()]).unwrap();
+        crate::topology::prism(
+            &mut s,
+            &["s".into(), "w".into(), "0".into(), "2".into(), "10".into()],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "10".into(), "s_6".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 107294.0).abs() < 107294.0 * 1.0e-3,
+            "area={area} expected 107294"
+        );
+    }
+
+    /// A straight edge between two planes ending on a torus wedge wall:
+    /// the end arc is the cylinder-torus intersection tracked on the third
+    /// face.
+    #[test]
+    fn torus_wedge_straight_edge_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        crate::shapes::ptorus(
+            &mut s,
+            &[
+                "s".into(),
+                "20".into(),
+                "5".into(),
+                "0".into(),
+                "160".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "10".into(), "s_8".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 124586.0).abs() < 124586.0 * 1.0e-3,
+            "area={area} expected 124586"
+        );
+    }
+
     /// The pyramid edge fillet exercises an acute dihedral angle on a
     /// non-rectangular wedge body.
     #[test]

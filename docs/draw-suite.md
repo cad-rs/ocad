@@ -385,3 +385,26 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **结果**: 第十三轮 85 ok / 129 failed / 12 skipped -> 本轮 **88 ok / 126 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
   `F4`、`F8`、`G7`。
+
+## 19. 2026-12-20 第十五轮: 曲面第三面的端部裁剪与通用圆柱面交线端弧
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **非平面第三面轨道求交** (`ocad-modeling/src/blend.rs::try_blend_developable_line`):
+  第三端面不再限于平面。非平面第三面下，两条接触轨道分别与相邻面的未选邻边
+  求交 (`rail_edge_contact` 沿邻边搜索轨道直线距离平方的首个局部极小并黄金
+  分割精化)，邻边按交点参数裁剪；`TrimmedLineEdge` 按选中棱两端分别保存裁剪
+  参数，支持同一邻边在两端同时裁剪 (如连接选中棱两端的轮廓边)。
+- **曲面端弧** (`extrusion_cylinder_arc`/`cylinder_surface_arc`): 平面端面继续
+  用既有 `cylinder_plane_arc`；拉伸端面在垂直拉伸方向的投影面按圆柱母线角
+  采样，求轮廓偏置交点并插值样条端弧；其它可参数化端面以 `(u,v,s)` Newton
+  连续跟踪圆柱母线与第三面的交点，正向失败时从终点反向跟踪。参考 cadrs
+  `fillet.rs:2969,3259-3340` 的 `rail_exit`/`free_end` 与
+  `fillet_geom.rs:1-15` 的偏置面滚动球模型；偏离是保持解析圆柱面，仅将端部
+  交线作为样条边写回局部拓扑。
+- **测试**: 新增 `bezier_prism_cap_edge_fillet_matches_reference_area` (G3 面积
+  107294) 与 `torus_wedge_straight_edge_fillet_matches_reference_area` (F2 面积
+  124586)；`ocad-draw --lib blend` 8 passed。
+- **结果**: 第十四轮 88 ok / 126 failed / 12 skipped -> 本轮 **93 ok / 121 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
+  `A4`、`F2`、`G3`、`G8`、`Y5`。
