@@ -1867,6 +1867,19 @@ pub(crate) fn extract_assembly(
             if let (Ok(rep1), Ok(rep2)) = (ref_id(params.get(2)), ref_id(params.get(3))) {
                 assembly.rep_links.push((rep1, rep2));
             }
+        } else if simple
+            && (entity.keyword == "representation_relationship_with_transformation"
+                || entity.keyword == "shape_representation_relationship_with_transformation")
+        {
+            // Simple subtype instance: inherited name, description, rep_1,
+            // rep_2 plus the transformation operator.
+            if let (Ok(rep1), Ok(rep2), Ok(operator)) = (
+                ref_id(params.get(2)),
+                ref_id(params.get(3)),
+                ref_id(params.get(4)),
+            ) {
+                relationship_operators.insert(id, (rep1, rep2, operator));
+            }
         } else if simple && entity.keyword == "next_assembly_usage_occurrence" {
             // (id, name, description, relating (parent), related (child),
             //  reference_designator).
@@ -1893,14 +1906,14 @@ pub(crate) fn extract_assembly(
                 transformation_items.insert(id, (item1, item2));
             }
         } else if has("representation_relationship")
-            && has("shape_representation_relationship")
+            && (has("representation_relationship_with_transformation")
+                || has("shape_representation_relationship_with_transformation"))
             && !simple
         {
             // Complex instance: representation_relationship(name, description,
             // rep1, rep2) + representation_relationship_with_transformation(
             // transformation_operator) [+ shape_representation_relationship()].
-            // Without a transformation group the operator slot is missing:
-            // param 4 is then the first shared attribute of the next group.
+            // The shape group is optional for a general representation pair.
             if let (Ok(rep1), Ok(rep2), Ok(operator)) = (
                 ref_id(params.get(2)),
                 ref_id(params.get(3)),
@@ -2831,6 +2844,94 @@ transformation&shape_representation_relationship"
             (wmax - Point3::new(11.0, 1.0, 1.0)).norm() < 1e-9,
             "{wmax:?}"
         );
+    }
+
+    #[test]
+    fn simple_transformed_relationship_subtypes_place_occurrences() {
+        let base = vec![
+            Entity {
+                id: 91,
+                keyword: "representation_relationship_with_transformation".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(70),
+                    Param::Reference(71),
+                    Param::Reference(92),
+                ],
+            },
+            Entity {
+                id: 90,
+                keyword: "context_dependent_shape_representation".into(),
+                params: vec![Param::Reference(91), Param::Reference(94)],
+            },
+            Entity {
+                id: 92,
+                keyword: "item_defined_transformation".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(104),
+                    Param::Reference(55),
+                ],
+            },
+            Entity {
+                id: 93,
+                keyword: "next_assembly_usage_occurrence".into(),
+                params: vec![
+                    Param::Str("n1".into()),
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(62),
+                    Param::Reference(82),
+                    Param::Unset,
+                ],
+            },
+            Entity {
+                id: 94,
+                keyword: "product_definition_shape".into(),
+                params: vec![
+                    Param::Str("".into()),
+                    Param::Str("".into()),
+                    Param::Reference(93),
+                ],
+            },
+            pt(100, 0.0, 0.0, 0.0),
+            dir(102, 0.0, 0.0, 1.0),
+            dir(103, 1.0, 0.0, 0.0),
+            placement(104, 100, 102, 103),
+            pt(50, 10.0, 0.0, 0.0),
+            placement(55, 50, 102, 103),
+        ];
+        for keyword in [
+            "representation_relationship_with_transformation",
+            "shape_representation_relationship_with_transformation",
+            "representation_relationship&representation_relationship_with_transformation",
+        ] {
+            let mut entities = base.clone();
+            entities[0].keyword = keyword.into();
+            let file = parse(&entities);
+            assert_eq!(file.assembly().occurrences.len(), 1, "{keyword}");
+            let occurrence = &file.assembly().occurrences[0];
+            let placement = occurrence
+                .placement
+                .expect("transformed relationship linked");
+            assert_eq!(
+                (placement.child_rep, placement.parent_rep),
+                (70, 71),
+                "{keyword}"
+            );
+            assert_eq!((placement.item1, placement.item2), (104, 55), "{keyword}");
+            let transform = file
+                .occurrence_transform(occurrence)
+                .expect("frames resolve");
+            assert!((transform.scale - 1.0).abs() < 1e-12, "{keyword}");
+            assert!(
+                (transform.point(Point3::new(0.0, 0.0, 0.0)) - Point3::new(10.0, 0.0, 0.0)).norm()
+                    < 1e-12,
+                "{keyword}"
+            );
+        }
     }
 
     fn operator_srr(id: u64, operator: u64) -> Entity {
