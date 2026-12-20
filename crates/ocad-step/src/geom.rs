@@ -5246,6 +5246,32 @@ impl GeometryMapper {
         };
         let transform = self.replica_transform(operator_id)?;
         let replicated = self.replicate_surface(&parent, transform, 0)?;
+        let window_scale = match &parent {
+            MappedSurface::Revolution { basis, .. } => (
+                1.0,
+                self.mapped_curve_of(*basis)
+                    .map(|curve| mapped_curve_parameter_scale(&curve, transform.scale))
+                    .unwrap_or(1.0),
+            ),
+            MappedSurface::Extrusion { basis, .. } => (
+                self.mapped_curve_of(*basis)
+                    .map(|curve| mapped_curve_parameter_scale(&curve, transform.scale))
+                    .unwrap_or(1.0),
+                transform.scale,
+            ),
+            _ => (1.0, 1.0),
+        };
+        if let Some((u1, u2, v1, v2)) = self.file.model.surface_window(parent_id) {
+            self.file.model.surface_windows.insert(
+                id,
+                (
+                    u1 * window_scale.0,
+                    u2 * window_scale.0,
+                    v1 * window_scale.1,
+                    v2 * window_scale.1,
+                ),
+            );
+        }
         if self.file.model.surface_flipped(parent_id) {
             self.file.model.flipped_surfaces.insert(id);
         }
@@ -7894,6 +7920,55 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
             }
             other => panic!("expected sphere, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn surface_replicas_propagate_and_scale_trim_windows() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=RECTANGULAR_TRIMMED_SURFACE('',#5,0.,2.,0.,1.,.T.,.T.);\n\
+#7=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#8=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#7,*,*);\n\
+#9=SURFACE_REPLICA('',#6,#8);\n\
+#10=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#11=DIRECTION('',(1.,0.,0.));\n\
+#12=VECTOR('',#11,1.);\n\
+#13=LINE('',#10,#12);\n\
+#14=AXIS1_PLACEMENT('',#10,#2);\n\
+#15=SURFACE_OF_REVOLUTION('',#13,#14);\n\
+#16=RECTANGULAR_TRIMMED_SURFACE('',#15,0.,1.5707963267948966,0.,3.,.T.,.T.);\n\
+#17=CARTESIAN_POINT('',(5.,0.,0.));\n\
+#18=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#17,2.,*);\n\
+#19=SURFACE_REPLICA('',#16,#18);\n\
+#20=DIRECTION('',(0.,1.,0.));\n\
+#21=VECTOR('',#20,1.);\n\
+#22=LINE('',#1,#21);\n\
+#23=DIRECTION('',(0.,0.,1.));\n\
+#24=VECTOR('',#23,2.);\n\
+#25=SURFACE_OF_LINEAR_EXTRUSION('',#22,#24);\n\
+#26=RECTANGULAR_TRIMMED_SURFACE('',#25,0.,1.,0.,1.5,.T.,.T.);\n\
+#27=SURFACE_REPLICA('',#26,#18);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(file.surface_window(6), Some((0.0, 2.0, 0.0, 1.0)));
+        assert_eq!(file.surface_window(9), Some((0.0, 2.0, 0.0, 1.0)));
+        let Some(MappedSurface::Plane(plane)) = file.model.surface(9) else {
+            panic!("expected replicated plane");
+        };
+        assert!((plane.origin() - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let close = |value: f64, expected: f64| (value - expected).abs() < 1e-12;
+        let (u1, u2, v1, v2) = file.surface_window(19).expect("revolution window");
+        assert!(close(u1, 0.0) && close(u2, half_pi), "{u1} {u2}");
+        assert!(close(v1, 0.0) && close(v2, 6.0), "{v1} {v2}");
+        let (u1, u2, v1, v2) = file.surface_window(27).expect("extrusion window");
+        assert!(close(u1, 0.0) && close(u2, 2.0), "{u1} {u2}");
+        assert!(close(v1, 0.0) && close(v2, 6.0), "{v1} {v2}");
     }
 
     #[test]
