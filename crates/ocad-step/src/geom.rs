@@ -4191,9 +4191,12 @@ impl GeometryMapper {
         let basis = ref_id(params.get(1))?;
         let surface = self.surface_of(basis)?;
         let raw = |at: usize| -> Result<f64, Skip> {
-            Ok(num(params
-                .get(at)
-                .ok_or(Skip::Bad("trimmed surface bound"))?)?)
+            let value = num(params.get(at).ok_or(Skip::Bad("trimmed surface bound"))?)?;
+            if value.is_finite() {
+                Ok(value)
+            } else {
+                Err(Skip::Bad("non-finite trimmed surface bound"))
+            }
         };
         let raw_u1 = raw(2)?;
         let raw_u2 = raw(3)?;
@@ -4205,6 +4208,12 @@ impl GeometryMapper {
         let u2 = us + uf * raw_u2;
         let v1 = vs + vf * raw_v1;
         let v2 = vs + vf * raw_v2;
+        if ![u1, u2, v1, v2].iter().all(|value| value.is_finite()) {
+            return Err(Skip::Bad("non-finite trimmed surface bound"));
+        }
+        if u1 == u2 || v1 == v2 {
+            return Err(Skip::Bad("zero-width trimmed surface bounds"));
+        }
         let u_sense = boolean(params.get(6))?;
         let v_sense = boolean(params.get(7))?;
         let (periodic_u, periodic_v) = self.live_surface_periodicities(&surface, 8);
@@ -5552,18 +5561,20 @@ impl GeometryMapper {
         };
         if prefer_param {
             if let Some(v) = param_value {
-                return Ok(shift + factor * v);
+                return scaled_trim_parameter(shift, factor, v);
             }
         }
         if let Some(pid) = point_ref {
             let point = self.point_of(pid)?;
-            if let Some(t) = project(point) {
+            if let Some(t) = project(point)
+                && t.is_finite()
+            {
                 return Ok(t);
             }
             return Err(Skip::Bad("trim point projection failed"));
         }
         if let Some(v) = param_value {
-            return Ok(shift + factor * v);
+            return scaled_trim_parameter(shift, factor, v);
         }
         Err(Skip::Bad("trim selection carries no value"))
     }
@@ -5746,22 +5757,31 @@ fn clamp_trim_domain(t1: f64, t2: f64, domain: (f64, f64)) -> (f64, f64) {
     }
 }
 
+fn scaled_trim_parameter(shift: f64, factor: f64, value: f64) -> Result<f64, Skip> {
+    let t = shift + factor * value;
+    if t.is_finite() {
+        Ok(t)
+    } else {
+        Err(Skip::Bad("non-finite trimmed curve parameter"))
+    }
+}
+
 fn normalize_trim(t1: f64, t2: f64, sense: bool, period: Option<f64>) -> (f64, f64, bool) {
-    if let Some(p) = period {
-        if sense {
-            let mut b = t2;
-            while b <= t1 + 1e-12 {
-                b += p;
-            }
-            (t1, b, true)
-        } else {
-            let mut b = t1;
-            while b <= t2 + 1e-12 {
-                b += p;
-            }
-            (t2, b, false)
+    if let Some(p) = period
+        && p.is_finite()
+        && p > 0.0
+        && t1.is_finite()
+        && t2.is_finite()
+    {
+        let (start, end) = if sense { (t1, t2) } else { (t2, t1) };
+        let start = start.rem_euclid(p);
+        let mut end = end.rem_euclid(p);
+        if end <= start + 1e-12 {
+            end += p;
         }
-    } else if t1 <= t2 {
+        return (start, end, sense);
+    }
+    if t1 <= t2 {
         (t1, t2, sense)
     } else {
         (t2, t1, !sense)
@@ -8754,6 +8774,67 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             panic!("expected reversed trimmed curve");
         };
         assert!((*u1).abs() < 1e-12 && (*u2 - 1.0).abs() < 1e-12 && !*sense);
+    }
+
+    #[test]
+    fn trim_boundaries_reject_non_finite_values_and_normalize_periodic_windows() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(1.,0.,0.));\n\
+#3=VECTOR('',#2,10.);\n\
+#4=LINE('',#1,#3);\n\
+#5=TRIMMED_CURVE('',#4,(PARAMETER_VALUE(1.E308)),(PARAMETER_VALUE(2.)),.T.,.PARAMETER.);\n\
+#6=TRIMMED_CURVE('',#4,(PARAMETER_VALUE(1.E400)),(PARAMETER_VALUE(2.)),.T.,.PARAMETER.);\n\
+#7=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#8=DIRECTION('',(0.,0.,1.));\n\
+#9=DIRECTION('',(1.,0.,0.));\n\
+#10=AXIS2_PLACEMENT_3D('',#7,#8,#9);\n\
+#11=CIRCLE('',#10,1.);\n\
+#12=TRIMMED_CURVE('',#11,(PARAMETER_VALUE(1.)),(PARAMETER_VALUE(1.)),.T.,.PARAMETER.);\n\
+#13=TRIMMED_CURVE('',#11,(PARAMETER_VALUE(-1.5707963267948966)),(PARAMETER_VALUE(4.71238898038469)),.T.,.PARAMETER.);\n\
+#14=TRIMMED_CURVE('',#11,(PARAMETER_VALUE(1.E16)),(PARAMETER_VALUE(1.E16)),.T.,.PARAMETER.);\n\
+#15=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#16=DIRECTION('',(0.,0.,1.));\n\
+#17=DIRECTION('',(1.,0.,0.));\n\
+#18=AXIS2_PLACEMENT_3D('',#15,#16,#17);\n\
+#19=PLANE('',#18);\n\
+#20=RECTANGULAR_TRIMMED_SURFACE('',#19,0.,1.E400,0.,1.,.T.,.T.);\n\
+#21=RECTANGULAR_TRIMMED_SURFACE('',#19,1.,1.,0.,1.,.T.,.T.);\n\
+#22=RECTANGULAR_TRIMMED_SURFACE('',#19,0.,2.,1.,1.,.T.,.T.);\n\
+#23=CARTESIAN_POINT('',(0.,0.));\n\
+#24=DIRECTION('',(1.,0.));\n\
+#25=VECTOR('',#24,10.);\n\
+#26=LINE('',#23,#25);\n\
+#27=TRIMMED_CURVE('',#26,(PARAMETER_VALUE(1.E400)),(PARAMETER_VALUE(2.)),.T.,.PARAMETER.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.model.curve(5).is_none());
+        assert!(file.model.curve(6).is_none());
+        assert!(file.model.curve(27).is_none());
+        assert_eq!(
+            file.skip_reasons.get("non-finite trimmed curve parameter"),
+            Some(&3)
+        );
+        let tau = std::f64::consts::TAU;
+        for id in [12, 13, 14] {
+            let Some(MappedCurve::Trimmed { u1, u2, sense, .. }) = file.model.curve(id) else {
+                panic!("periodic trimmed curve {id} did not map");
+            };
+            assert!(u1.is_finite() && u2.is_finite());
+            assert!((*u2 - *u1 - tau).abs() < 1e-9, "{id}: {u1} {u2}");
+            assert!(*sense);
+        }
+        for id in 20..=22 {
+            assert!(file.model.surface(id).is_none(), "surface {id}");
+        }
+        assert_eq!(
+            file.skip_reasons.get("non-finite trimmed surface bound"),
+            Some(&1)
+        );
+        assert_eq!(
+            file.skip_reasons.get("zero-width trimmed surface bounds"),
+            Some(&2)
+        );
     }
 
     /// A quadratic quasi-uniform curve with four control points is the
