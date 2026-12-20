@@ -1045,6 +1045,184 @@ mod tests {
         );
     }
 
+    /// Three convex straight edges meeting at a planar trihedral vertex on
+    /// an ellipse-profile prism: the strips stop on a spherical corner patch.
+    #[test]
+    fn ellipse_prism_trihedral_corner_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        crate::curves::ellipse(
+            &mut s,
+            &[
+                "w1".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "15".into(),
+                "10".into(),
+            ],
+        )
+        .unwrap();
+        crate::shapes::mkedge(&mut s, &["w1".into(), "w1".into(), "0".into(), "pi".into()])
+            .unwrap();
+        crate::topology::polyline(
+            &mut s,
+            &[
+                "w2".into(),
+                "-15".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "-5".into(),
+                "0".into(),
+                "15".into(),
+                "0".into(),
+                "0".into(),
+            ],
+        )
+        .unwrap();
+        crate::boptest::wire(&mut s, &["w".into(), "w1".into(), "w2".into()]).unwrap();
+        crate::topology::mkplane(&mut s, &["w".into(), "w".into()]).unwrap();
+        crate::topology::prism(
+            &mut s,
+            &["s".into(), "w".into(), "2".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_5".into(),
+                "10".into(),
+                "s_7".into(),
+                "10".into(),
+                "s_9".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 132307.0).abs() < 132307.0 * 1.0e-3,
+            "area={area} expected 132307"
+        );
+    }
+
+    /// Three convex straight edges of a partial cylinder wedge meeting at
+    /// one vertex of its planar cap and side faces.
+    #[test]
+    fn cylinder_wedge_trihedral_corner_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        crate::primitives::pcylinder(
+            &mut s,
+            &["s".into(), "50".into(), "100".into(), "90".into()],
+        )
+        .unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_9".into(),
+                "10".into(),
+                "s_6".into(),
+                "10".into(),
+                "s_5".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 20843.5).abs() < 20843.5 * 1.0e-3,
+            "area={area} expected 20843.5"
+        );
+    }
+
+    /// Three convex straight edges at a corner of a partial sphere wedge
+    /// with planar faces.
+    #[test]
+    fn sphere_wedge_trihedral_corner_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        crate::shapes::psphere(
+            &mut s,
+            &[
+                "s".into(),
+                "15".into(),
+                "-60".into(),
+                "60".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_9".into(),
+                "10".into(),
+                "s_6".into(),
+                "10".into(),
+                "s_5".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 134808.0).abs() < 134808.0 * 1.0e-3,
+            "area={area} expected 134808"
+        );
+    }
+
     /// Sequential blends on adjacent box edges select the residual trimmed
     /// segment on the original support line after the first blend.
     #[test]

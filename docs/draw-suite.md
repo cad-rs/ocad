@@ -504,3 +504,21 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
   `D4`、`E3`、`H2`、`H6`、`N1`、`N2`、`N6`、`Q1`、`Q2`、`W2`；与 HEAD 基线
   报告 diff 无回归。
+
+## 25. 2026-12-20 第二十一轮: 三棱共顶点凸角圆角与球形角补片
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **三棱共顶点角圆角** (`ocad-modeling/src/blend.rs::try_blend_trihedral_corner`):
+  三条选中直棱共用顶点、该顶点恰有三条邻边、三相邻面均为平面且全为凸棱时，
+  解三偏移平面线性方程得角球心 `(C - V)·n_i = -r`，校验球心在三个棱圆角圆柱
+  轴线上；复用单直棱滚动球偏置解生成各圆柱条带与自由端裁剪/端弧，角端轨线
+  汇聚到面接触点 `q_i = C + r n_i`，生成三条圆柱条带面与球面补片（边界为
+  各棱截面圆上的圆弧）。参考 cadrs `fillet_geom.rs:368-429` `ball3`、
+  `fillet.rs:11-13` 三棱角球面补片与 OCCT 角部流程；偏离是平面等半径角用
+  线性方程直接求球心，且仅覆盖全凸直棱/平面相邻面组合。
+- **测试**: 新增 F7/B1/D3 回归测试（面积 132307/20843.5/134808）；
+  `ocad-draw --lib blend` 14→17 passed。
+- **结果**: 上一轮 106 ok / 106 failed / 12 skipped -> 本轮 **109 ok / 103 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
+  `B1`、`D3`、`F7`；与前一轮报告 diff 无回归。
