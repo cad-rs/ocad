@@ -12,41 +12,51 @@ use ocad_math::Rigid3;
 
 use crate::session::{Session, real};
 
-/// `ttranslate name x y z` — translate in place.
+fn without_copy_flags(args: &[String]) -> usize {
+    let mut last = args.len();
+    while last > 0 && matches!(args[last - 1].as_str(), "-copy" | "-copymesh") {
+        last -= 1;
+    }
+    last
+}
+
+/// `ttranslate name... dx dy dz` — translate each named shape in place.
 pub fn ttranslate(session: &mut Session, args: &[String]) -> Result<String, String> {
-    if args.len() != 4 {
+    let last = without_copy_flags(args);
+    if last < 4 {
         return Err("Use: ttranslate name x y z".to_string());
     }
-    let Some(body) = session.shape(&args[0]) else {
-        return Ok(String::new()); // OCCT: a null shape is a no-op (return 0).
-    };
     let mut shift = [0.0f64; 3];
     for k in 0..3 {
-        shift[k] = real(session, &args[1 + k])?;
+        shift[k] = real(session, &args[last - 3 + k])?;
     }
     let translation = Vector3::new(shift[0], shift[1], shift[2]);
-    let moved = ocad_build::transformed_body(&body, &Rigid3::new(Matrix3::identity(), translation));
-    session.set_shape(&args[0], moved);
+    for target in &args[..last - 3] {
+        let Some(body) = session.shape(target) else {
+            continue; // A null shape is a no-op in the reference.
+        };
+        let moved =
+            ocad_build::transformed_body(&body, &Rigid3::new(Matrix3::identity(), translation));
+        session.set_shape(target, moved);
+    }
     Ok(String::new())
 }
 
-/// `trotate name x y z dx dy dz angle` — rotate in place about the axis
-/// through (x, y, z) along (dx, dy, dz); the angle is DEGREES (OCCT
-/// converts with `angle * M_PI / 180.`).
+/// `trotate name... x y z dx dy dz angle` — rotate each named shape in
+/// place about the axis through (x, y, z) along (dx, dy, dz); the angle
+/// is DEGREES.
 pub fn trotate(session: &mut Session, args: &[String]) -> Result<String, String> {
-    if args.len() != 8 {
+    let last = without_copy_flags(args);
+    if last < 8 {
         return Err("Use: trotate name x y z dx dy dz angle".to_string());
     }
-    let Some(body) = session.shape(&args[0]) else {
-        return Ok(String::new());
-    };
     let mut pivot = [0.0f64; 3];
     let mut dir = [0.0f64; 3];
     for k in 0..3 {
-        pivot[k] = real(session, &args[1 + k])?;
-        dir[k] = real(session, &args[4 + k])?;
+        pivot[k] = real(session, &args[last - 7 + k])?;
+        dir[k] = real(session, &args[last - 4 + k])?;
     }
-    let angle_deg = real(session, &args[7])?;
+    let angle_deg = real(session, &args[last - 1])?;
     let Some(axis) = Vector3::new(dir[0], dir[1], dir[2]).try_normalize(1e-12) else {
         return Err("null rotation axis".to_string());
     };
@@ -56,27 +66,30 @@ pub fn trotate(session: &mut Session, args: &[String]) -> Result<String, String>
     let pivot_v = Vector3::new(pivot[0], pivot[1], pivot[2]);
     // p -> R (p - pivot) + pivot: the translation absorbs the pivot.
     let translation = pivot_v - rotation * pivot_v;
-    let moved = ocad_build::transformed_body(&body, &Rigid3::new(rotation, translation));
-    session.set_shape(&args[0], moved);
+    for target in &args[..last - 7] {
+        let Some(body) = session.shape(target) else {
+            continue;
+        };
+        let moved = ocad_build::transformed_body(&body, &Rigid3::new(rotation, translation));
+        session.set_shape(target, moved);
+    }
     Ok(String::new())
 }
 
-/// `tmirror name px py pz dx dy dz` — mirror in place across the plane
-/// through (x, y, z) with the normal (dx, dy, dz). The reflection is an
-/// improper transform: the traversal senses flip with the geometry (the
-/// reference's own behaviour for a negative transform).
+/// `tmirror name... px py pz dx dy dz` — mirror each named shape in place
+/// across the plane through (x, y, z) with the normal (dx, dy, dz). The
+/// reflection is an improper transform: the traversal senses flip with
+/// the geometry (the reference's own behaviour for a negative transform).
 pub fn tmirror(session: &mut Session, args: &[String]) -> Result<String, String> {
-    if args.len() != 7 {
+    let last = without_copy_flags(args);
+    if last < 7 {
         return Err("Use: tmirror name px py pz dx dy dz".to_string());
     }
-    let Some(body) = session.shape(&args[0]) else {
-        return Ok(String::new()); // OCCT: a null shape is a no-op (return 0).
-    };
     let mut point = [0.0f64; 3];
     let mut normal = [0.0f64; 3];
     for k in 0..3 {
-        point[k] = real(session, &args[1 + k])?;
-        normal[k] = real(session, &args[4 + k])?;
+        point[k] = real(session, &args[last - 6 + k])?;
+        normal[k] = real(session, &args[last - 3 + k])?;
     }
     let Some(mirror) = Mirror::across_plane(
         Point3::new(point[0], point[1], point[2]),
@@ -84,12 +97,17 @@ pub fn tmirror(session: &mut Session, args: &[String]) -> Result<String, String>
     ) else {
         return Err("null mirror normal".to_string());
     };
-    // A carrier without a closed reflection form refuses the command (the
-    // kernel does not degrade silently).
-    let moved = ocad_build::reflected_body(&body, &mirror).ok_or_else(|| {
-        "tmirror: the body carries a carrier without a reflection form".to_string()
-    })?;
-    session.set_shape(&args[0], moved);
+    for target in &args[..last - 6] {
+        let Some(body) = session.shape(target) else {
+            continue;
+        };
+        // A carrier without a closed reflection form refuses the command (the
+        // kernel does not degrade silently).
+        let moved = ocad_build::reflected_body(&body, &mirror).ok_or_else(|| {
+            "tmirror: the body carries a carrier without a reflection form".to_string()
+        })?;
+        session.set_shape(target, moved);
+    }
     Ok(String::new())
 }
 
@@ -295,5 +313,59 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn ttranslate_moves_every_named_shape_and_strips_copy_flags() {
+        let mut s = Session::new();
+        for name in ["b1", "b2"] {
+            box_cmd(
+                &mut s,
+                &[
+                    name.into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                    "1".into(),
+                    "1".into(),
+                    "1".into(),
+                ],
+            )
+            .unwrap();
+        }
+        ttranslate(
+            &mut s,
+            &["b1".into(), "b2".into(), "1".into(), "2".into(), "3".into()],
+        )
+        .unwrap();
+        ttranslate(
+            &mut s,
+            &[
+                "b1".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "-copy".into(),
+                "-copymesh".into(),
+            ],
+        )
+        .unwrap();
+        let t = crate::bodies::t();
+        for (name, expected) in [
+            ("b1", nalgebra::Vector3::new(1.0, 2.0, 4.0)),
+            ("b2", nalgebra::Vector3::new(1.0, 2.0, 3.0)),
+        ] {
+            let body = s.shape(name).unwrap();
+            let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).unwrap();
+            assert!((volume - 1.0).abs() < 1e-9);
+            let mut lo = nalgebra::Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+            for k in 0..body.topo().len_vertices() as u32 {
+                let point = body.point(ocad_topo::VertexId(k)).unwrap();
+                lo.x = lo.x.min(point.x);
+                lo.y = lo.y.min(point.y);
+                lo.z = lo.z.min(point.z);
+            }
+            assert!((lo - nalgebra::Point3::from(expected)).norm() < 1e-9);
+        }
     }
 }

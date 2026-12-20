@@ -4,85 +4,122 @@
 //! two word forms on the same handler, so the corpus's `pcylinder name R H`
 //! and a direct `cylinder name R H` are one dispatch.
 //!
-//! Covered argument forms (the corpus's usage envelope: 902 of 973
-//! pcylinder and 288 of 325 pcone invocations):
-//! - `pcylinder name R H` — origin, +Z axis;
-//! - `pcone name R1 R2 H` — conical frustum on +Z, both radii positive;
-//! - `pcone name plane R1 R2 H` — the same frustum placed on a plane
-//!   surface's frame (the reference's `plane(Ax2)` argument).
+//! Covered argument forms:
+//! - `pcylinder name [plane] R H [angle]` — cylinder or partial wedge;
+//! - `pcone name [plane] R1 R2 H [angle]` — cone frustum, apex cone or
+//!   partial wedge placed on +Z or a plane surface's frame.
 //!
-//! The partial-angle forms error cleanly for now; the wedge lateral is its
-//! own slice.
+//! Partial-angle wheels are built analytically with exact cap and lateral
+//! faces; the argument arities follow the reference DRAW primitive command.
 
-use crate::bodies::{cone_body, cylinder_body, framed_cone_body};
+use crate::bodies::{
+    cone_body, cone_wedge_body, cylinder_body, cylinder_wedge_body, framed_cone_body,
+};
 use crate::session::{Session, try_real};
 
-/// `pcylinder name [plane] R H` / `cylinder name ...` (the reference
+fn partial_angle(degrees: f64, command: &str) -> Result<Option<f64>, String> {
+    if !degrees.is_finite() || degrees <= 0.0 {
+        return Err(format!("{command}: angle must be positive"));
+    }
+    if degrees >= 360.0 - 1.0e-9 {
+        return Ok(None);
+    }
+    Ok(Some(degrees * std::f64::consts::PI / 180.0))
+}
+
+fn place_on_plane(body: ocad_brep::Body, plane: &ocad_geom::Plane) -> ocad_brep::Body {
+    let rotation = nalgebra::Matrix3::from_columns(&[plane.u_dir(), plane.v_dir(), plane.normal()]);
+    let transform = ocad_math::Rigid3::new(rotation, plane.origin().coords);
+    ocad_build::transformed_body(&body, &transform)
+}
+
+/// `pcylinder name [plane] R H [angle]` / `cylinder name ...` (the reference
 /// primitive commands register both word forms on one handler).
 pub fn pcylinder(session: &mut Session, args: &[String]) -> Result<String, String> {
-    if args.len() < 3 || args.len() > 4 {
+    let n = args.len();
+    if !(3..=5).contains(&n) {
         return Err("Syntax error".to_string());
     }
-    let plane_first = args.len() == 4 && try_real(session, &args[1]).is_none();
-    if args.len() == 4 && !plane_first {
-        return Err("pcylinder: partial angle forms are not supported".to_string());
-    }
-    let (frame, base) = if plane_first {
+    let plane_first = n >= 4 && try_real(session, &args[1]).is_none();
+    let (frame, base, angle_index) = if plane_first {
+        if n != 4 && n != 5 {
+            return Err("Syntax error".to_string());
+        }
         let Some(carrier) = session.surface(&args[1]) else {
             return Err("Syntax error".to_string());
         };
         let ocad_brep::Surface::Plane(plane) = carrier.surface else {
             return Err("Syntax error".to_string());
         };
-        (Some(plane), 2usize)
+        (Some(plane), 2usize, (n == 5).then_some(4usize))
     } else {
-        (None, 1usize)
+        if n != 3 && n != 4 {
+            return Err("Syntax error".to_string());
+        }
+        (None, 1usize, (n == 4).then_some(3usize))
     };
     let radius = try_real(session, &args[base]).ok_or("Syntax error")?;
     let height = try_real(session, &args[base + 1]).ok_or("Syntax error")?;
-    let body = match frame {
-        Some(plane) => {
-            let local = cylinder_body(0.0, 0.0, radius, 0.0, height);
-            let rotation =
-                nalgebra::Matrix3::from_columns(&[plane.u_dir(), plane.v_dir(), plane.normal()]);
-            let transform = ocad_math::Rigid3::new(rotation, plane.origin().coords);
-            ocad_build::transformed_body(&local, &transform)
-        }
+    let angle = match angle_index {
+        Some(index) => partial_angle(
+            try_real(session, &args[index]).ok_or("Syntax error")?,
+            "pcylinder",
+        )?,
+        None => None,
+    };
+    let local = match angle {
+        Some(angle) => cylinder_wedge_body(radius, height, angle)?,
         None => cylinder_body(0.0, 0.0, radius, 0.0, height),
+    };
+    let body = match frame {
+        Some(plane) => place_on_plane(local, &plane),
+        None => local,
     };
     session.set_shape(&args[0], body);
     Ok(String::new())
 }
 
 /// `pcone name [plane] R1 R2 H [angle]` / `cone name ...` (the reference
-/// primitive command; the frustum forms carried, the partial-angle form
-/// rejected).
+/// primitive command).
 pub fn pcone(session: &mut Session, args: &[String]) -> Result<String, String> {
     let n = args.len();
-    let plane_first = n >= 4 && try_real(session, &args[1]).is_none();
-    let (frame, base) = if plane_first {
+    if !(4..=6).contains(&n) {
+        return Err("Syntax error".to_string());
+    }
+    let plane_first = try_real(session, &args[1]).is_none();
+    let (frame, base, angle_index) = if plane_first {
+        if n != 5 && n != 6 {
+            return Err("Syntax error".to_string());
+        }
         let Some(carrier) = session.surface(&args[1]) else {
             return Err("Syntax error".to_string());
         };
         let ocad_brep::Surface::Plane(plane) = carrier.surface else {
             return Err("Syntax error".to_string());
         };
-        (Some(plane), 2usize)
+        (Some(plane), 2usize, (n == 6).then_some(5usize))
     } else {
-        (None, 1usize)
+        if n != 4 && n != 5 {
+            return Err("Syntax error".to_string());
+        }
+        (None, 1usize, (n == 5).then_some(4usize))
     };
-    let expected = if plane_first { 5 } else { 4 };
-    if n != expected && n != expected + 1 {
-        return Err("Syntax error".to_string());
-    }
-    if n == expected + 1 {
-        return Err("pcone: partial cone angles are not supported".to_string());
-    }
     let r1 = try_real(session, &args[base]).ok_or("Syntax error")?;
     let r2 = try_real(session, &args[base + 1]).ok_or("Syntax error")?;
     let height = try_real(session, &args[base + 2]).ok_or("Syntax error")?;
-    let body = match frame {
-        Some(plane) => {
+    let angle = match angle_index {
+        Some(index) => partial_angle(
+            try_real(session, &args[index]).ok_or("Syntax error")?,
+            "pcone",
+        )?,
+        None => None,
+    };
+    let body = match (frame, angle) {
+        (Some(plane), Some(angle)) => {
+            let local = cone_wedge_body(r1, r2, height, angle)?;
+            place_on_plane(local, &plane)
+        }
+        (Some(plane), None) => {
             if r2 <= 0.0 {
                 return Err("pcone: the plane form needs both radii positive".to_string());
             }
@@ -96,7 +133,8 @@ pub fn pcone(session: &mut Session, args: &[String]) -> Result<String, String> {
                 height,
             )?
         }
-        None => cone_body(0.0, 0.0, r1, r2, 0.0, height)?,
+        (None, Some(angle)) => cone_wedge_body(r1, r2, height, angle)?,
+        (None, None) => cone_body(0.0, 0.0, r1, r2, 0.0, height)?,
     };
     session.set_shape(&args[0], body);
     Ok(String::new())
@@ -143,5 +181,67 @@ mod tests {
         let mut s = Session::new();
         assert!(pcylinder(&mut s, &["b".into(), "5".into()]).is_err());
         assert!(s.shape("b").is_none());
+    }
+
+    /// Partial primitives are exact wedges: quarter cylinder and cone
+    /// volumes, closed shells, and the reference edge ordering (the apex
+    /// collapsed edge first).
+    #[test]
+    fn partial_primitives_build_exact_wedges_with_reference_edges() {
+        let mut s = Session::new();
+        pcylinder(&mut s, &["c".into(), "10".into(), "20".into(), "90".into()]).unwrap();
+        let cyl = s.shape("c").unwrap();
+        assert_eq!(cyl.topo().len_edges(), 9);
+        assert_eq!(cyl.topo().len_faces(), 5);
+        let vol = ocad_topoalgo::solid_volume(&cyl, ocad_topo::SolidId(0), &t()).unwrap();
+        let expected = std::f64::consts::PI * 100.0 * 20.0 / 4.0;
+        assert!(
+            (vol - expected).abs() < 1e-6,
+            "cylinder wedge {vol} vs {expected}"
+        );
+
+        pcone(
+            &mut s,
+            &[
+                "a".into(),
+                "50".into(),
+                "0".into(),
+                "120".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        let apex = s.shape("a").unwrap();
+        assert_eq!(apex.topo().len_edges(), 7);
+        assert_eq!(apex.topo().len_faces(), 4);
+        assert!(apex.edge(ocad_topo::EdgeId(0)).unwrap().degenerated);
+        assert!(!apex.edge(ocad_topo::EdgeId(6)).unwrap().degenerated);
+        let vol = ocad_topoalgo::solid_volume(&apex, ocad_topo::SolidId(0), &t()).unwrap();
+        let expected = std::f64::consts::PI * 2500.0 * 120.0 / 12.0;
+        assert!(
+            (vol - expected).abs() < 1e-6,
+            "apex wedge {vol} vs {expected}"
+        );
+
+        pcone(
+            &mut s,
+            &[
+                "f".into(),
+                "15".into(),
+                "18".into(),
+                "20".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        let frustum = s.shape("f").unwrap();
+        assert_eq!(frustum.topo().len_edges(), 9);
+        assert_eq!(frustum.topo().len_faces(), 5);
+        let vol = ocad_topoalgo::solid_volume(&frustum, ocad_topo::SolidId(0), &t()).unwrap();
+        let expected = std::f64::consts::PI / 3.0 * 20.0 * (225.0 + 15.0 * 18.0 + 324.0) / 4.0;
+        assert!(
+            (vol - expected).abs() < 1e-6,
+            "frustum wedge {vol} vs {expected}"
+        );
     }
 }

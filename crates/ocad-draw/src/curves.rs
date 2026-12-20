@@ -1509,7 +1509,9 @@ fn anacurve_conic(
             // ellipse/hyperbola: two radii; the 3D-Z branch (n=7) omits the
             // normal, the 2D branches carry 2-vectors.
             let radii_at = |session: &mut Session, at: usize| -> Result<(f64, f64), String> {
-                Ok((real(session, &args[at])?, real(session, &args[at + 1])?))
+                let first = args.get(at).ok_or("Syntax error")?;
+                let second = args.get(at + 1).ok_or("Syntax error")?;
+                Ok((real(session, first)?, real(session, second)?))
             };
             match n {
                 6 => {
@@ -1517,7 +1519,7 @@ fn anacurve_conic(
                     Built::C2(conic2(kind, point2_at(session, 1)?, None, major, minor)?)
                 }
                 7 => {
-                    let (major, minor) = radii_at(session, 5)?;
+                    let (major, minor) = radii_at(session, 4)?;
                     Built::C3(conic3(
                         kind,
                         Point3::from(triple3(session, args, 1)?),
@@ -2063,5 +2065,27 @@ mod length_tests {
         };
         let length = bounded_length(&carrier, ocad_kernel::precision::LINEAR).unwrap();
         assert_eq!(length.to_bits(), std::f64::consts::TAU.to_bits());
+    }
+
+    #[test]
+    fn ellipse_3d_uses_the_two_trailing_radii() {
+        let mut session = Session::new();
+        ellipse(
+            &mut session,
+            &[
+                "w".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "15".into(),
+                "10".into(),
+            ],
+        )
+        .unwrap();
+        let curve = session.curve("w").unwrap();
+        let p0 = curve.point(0.0).unwrap();
+        assert!((p0 - nalgebra::Point3::new(15.0, 0.0, 0.0)).norm() < 1e-9);
+        let p1 = curve.point(std::f64::consts::FRAC_PI_2).unwrap();
+        assert!((p1 - nalgebra::Point3::new(0.0, 10.0, 0.0)).norm() < 1e-9);
     }
 }

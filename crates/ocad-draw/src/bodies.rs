@@ -15,7 +15,7 @@ use ocad_brep::{Body, Curve3, Surface};
 use ocad_build::BodyBuilder;
 use ocad_geom::{Circle3, Cylinder, Line3, Plane};
 use ocad_math::Tolerances;
-use ocad_topo::{EdgeUse, FaceUse, Loop, Sense};
+use ocad_topo::{EdgeUse, FaceUse, Loop, Sense, VertexId};
 
 pub fn t() -> Tolerances {
     Tolerances::spike()
@@ -830,6 +830,411 @@ pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result
         )
         .map_err(|e| format!("cone bottom cap: {e}"))?;
     Ok(finish(b, vec![wall, top_cap, bottom_cap]))
+}
+
+/// A cylindrical wedge (`pcylinder name R H angle`): the base sector at
+/// `z = 0`, the top sector at `z = height`, the partial lateral wall and
+/// the two meridian caps at azimuth 0 and `angle`. Edges are added in the
+/// reference primitive order so `explode` names select the same geometry.
+pub fn cylinder_wedge_body(radius: f64, height: f64, angle: f64) -> Result<Body, String> {
+    let t = t();
+    if !(radius.is_finite() && radius > 0.0)
+        || !(height.is_finite() && height > 0.0)
+        || !(angle.is_finite() && angle > 1.0e-12 && angle < std::f64::consts::TAU - 1.0e-12)
+    {
+        return Err("cylinder wedge: invalid radius, height or angle".to_string());
+    }
+    let x = Vector3::new(1.0, 0.0, 0.0);
+    let y = Vector3::new(0.0, 1.0, 0.0);
+    let z = Vector3::new(0.0, 0.0, 1.0);
+    let (sin_a, cos_a) = (
+        ocad_math::deterministic::sin(angle),
+        ocad_math::deterministic::cos(angle),
+    );
+    let r_end = Vector3::new(cos_a, sin_a, 0.0);
+    let p_axis_top = Point3::new(0.0, 0.0, height);
+    let p_b0 = Point3::new(radius, 0.0, 0.0);
+    let p_b1 = Point3::new(radius * cos_a, radius * sin_a, 0.0);
+    let p_t0 = Point3::new(radius, 0.0, height);
+    let p_t1 = Point3::new(radius * cos_a, radius * sin_a, height);
+    let mut b = BodyBuilder::new();
+    let v_axis_b = b.add_vertex(Point3::origin());
+    let v_axis_t = b.add_vertex(p_axis_top);
+    let v_b0 = b.add_vertex(p_b0);
+    let v_b1 = b.add_vertex(p_b1);
+    let v_t0 = b.add_vertex(p_t0);
+    let v_t1 = b.add_vertex(p_t1);
+    let arc = |b: &mut BodyBuilder,
+               center: Point3<f64>,
+               start: VertexId,
+               end: VertexId|
+     -> Result<ocad_topo::EdgeId, String> {
+        let circle = Circle3::try_new(center, x, y, radius)
+            .map_err(|e| format!("cylinder wedge arc: {e}"))?;
+        b.add_edge(Curve3::Circle(circle), (0.0, angle), start, end, &t)
+            .map_err(|e| format!("cylinder wedge arc edge: {e}"))
+    };
+    let line = |b: &mut BodyBuilder,
+                start: VertexId,
+                end: VertexId,
+                from: Point3<f64>,
+                to: Point3<f64>|
+     -> Result<ocad_topo::EdgeId, String> {
+        let delta = to - from;
+        let length = delta.norm();
+        if length <= 1.0e-12 {
+            return Err("cylinder wedge: degenerate edge".to_string());
+        }
+        let line = Line3::try_new(from, delta / length)
+            .map_err(|e| format!("cylinder wedge line: {e}"))?;
+        b.add_edge(Curve3::Line(line), (0.0, length), start, end, &t)
+            .map_err(|e| format!("cylinder wedge line edge: {e}"))
+    };
+    let top_arc = arc(&mut b, p_axis_top, v_t0, v_t1)?;
+    let vertical_end = line(&mut b, v_b1, v_t1, p_b1, p_t1)?;
+    let bottom_arc = arc(&mut b, Point3::origin(), v_b0, v_b1)?;
+    let vertical_zero = line(&mut b, v_b0, v_t0, p_b0, p_t0)?;
+    let top_zero = line(&mut b, v_axis_t, v_t0, p_axis_top, p_t0)?;
+    let top_end = line(&mut b, v_axis_t, v_t1, p_axis_top, p_t1)?;
+    let bottom_end = line(&mut b, v_axis_b, v_b1, Point3::origin(), p_b1)?;
+    let bottom_zero = line(&mut b, v_axis_b, v_b0, Point3::origin(), p_b0)?;
+    let axis = line(&mut b, v_axis_b, v_axis_t, Point3::origin(), p_axis_top)?;
+    let use_edge = |edge: ocad_topo::EdgeId, forward: bool| EdgeUse {
+        edge,
+        sense: if forward {
+            Sense::Forward
+        } else {
+            Sense::Reversed
+        },
+    };
+    let lateral = b
+        .add_face(
+            Surface::Cylinder(
+                Cylinder::try_new(Point3::origin(), z, x, y, radius)
+                    .map_err(|e| format!("cylinder wedge wall: {e}"))?,
+            ),
+            true,
+            vec![Loop {
+                uses: vec![
+                    use_edge(bottom_arc, true),
+                    use_edge(vertical_end, true),
+                    use_edge(top_arc, false),
+                    use_edge(vertical_zero, false),
+                ],
+            }],
+            &t,
+        )
+        .map_err(|e| format!("cylinder wedge lateral: {e}"))?;
+    let bottom = b
+        .add_face(
+            Surface::Plane(
+                Plane::try_new(Point3::origin(), x, y)
+                    .map_err(|e| format!("cylinder wedge bottom plane: {e}"))?,
+            ),
+            false,
+            vec![Loop {
+                uses: vec![
+                    use_edge(bottom_end, true),
+                    use_edge(bottom_arc, false),
+                    use_edge(bottom_zero, false),
+                ],
+            }],
+            &t,
+        )
+        .map_err(|e| format!("cylinder wedge bottom: {e}"))?;
+    let top = b
+        .add_face(
+            Surface::Plane(
+                Plane::try_new(p_axis_top, x, y)
+                    .map_err(|e| format!("cylinder wedge top plane: {e}"))?,
+            ),
+            true,
+            vec![Loop {
+                uses: vec![
+                    use_edge(top_zero, true),
+                    use_edge(top_arc, true),
+                    use_edge(top_end, false),
+                ],
+            }],
+            &t,
+        )
+        .map_err(|e| format!("cylinder wedge top: {e}"))?;
+    let cap_zero = b
+        .add_face(
+            Surface::Plane(
+                Plane::try_new(Point3::origin(), x, z)
+                    .map_err(|e| format!("cylinder wedge start plane: {e}"))?,
+            ),
+            true,
+            vec![Loop {
+                uses: vec![
+                    use_edge(bottom_zero, true),
+                    use_edge(vertical_zero, true),
+                    use_edge(top_zero, false),
+                    use_edge(axis, false),
+                ],
+            }],
+            &t,
+        )
+        .map_err(|e| format!("cylinder wedge start cap: {e}"))?;
+    let cap_end = b
+        .add_face(
+            Surface::Plane(
+                Plane::try_new(Point3::origin(), r_end, z)
+                    .map_err(|e| format!("cylinder wedge end plane: {e}"))?,
+            ),
+            false,
+            vec![Loop {
+                uses: vec![
+                    use_edge(axis, true),
+                    use_edge(top_end, true),
+                    use_edge(vertical_end, false),
+                    use_edge(bottom_end, false),
+                ],
+            }],
+            &t,
+        )
+        .map_err(|e| format!("cylinder wedge end cap: {e}"))?;
+    Ok(finish(b, vec![lateral, bottom, top, cap_zero, cap_end]))
+}
+
+/// A conical wedge (`pcone name R1 R2 H angle`): the frustum (`R2 > 0`) or
+/// apex cone (`R2 == 0`) cut to azimuth `[0, angle]`. The face loops follow
+/// the reference partial-revolution cap and lateral layout; the apex form
+/// keeps the collapsed apex edge in the lateral loop, matching the
+/// reference topology and edge ordering.
+pub fn cone_wedge_body(r1: f64, r2: f64, height: f64, angle: f64) -> Result<Body, String> {
+    if !(r1.is_finite() && r1 > 0.0)
+        || !(r2.is_finite() && r2 >= 0.0)
+        || !(height.is_finite() && height > 0.0)
+        || !(angle.is_finite() && angle > 1.0e-12 && angle < std::f64::consts::TAU - 1.0e-12)
+    {
+        return Err("cone wedge: invalid radii, height or angle".to_string());
+    }
+    if r2 > 0.0 && (r1 - r2).abs() <= 1.0e-12 {
+        return cylinder_wedge_body(r1, height, angle);
+    }
+    let t = t();
+    let x = Vector3::new(1.0, 0.0, 0.0);
+    let y = Vector3::new(0.0, 1.0, 0.0);
+    let z = Vector3::new(0.0, 0.0, 1.0);
+    let (sin_a, cos_a) = (
+        ocad_math::deterministic::sin(angle),
+        ocad_math::deterministic::cos(angle),
+    );
+    let r_end = Vector3::new(cos_a, sin_a, 0.0);
+    let apex_mode = r2 <= 0.0;
+    let p_axis_top = Point3::new(0.0, 0.0, height);
+    let p_b0 = Point3::new(r1, 0.0, 0.0);
+    let p_b1 = Point3::new(r1 * cos_a, r1 * sin_a, 0.0);
+    let p_t0 = if apex_mode {
+        p_axis_top
+    } else {
+        Point3::new(r2, 0.0, height)
+    };
+    let p_t1 = if apex_mode {
+        p_axis_top
+    } else {
+        Point3::new(r2 * cos_a, r2 * sin_a, height)
+    };
+    let mut b = BodyBuilder::new();
+    let v_axis_b = b.add_vertex(Point3::origin());
+    let v_axis_t = b.add_vertex(p_axis_top);
+    let v_b0 = b.add_vertex(p_b0);
+    let v_b1 = b.add_vertex(p_b1);
+    let (v_t0, v_t1) = if apex_mode {
+        (v_axis_t, v_axis_t)
+    } else {
+        (b.add_vertex(p_t0), b.add_vertex(p_t1))
+    };
+    let arc = |b: &mut BodyBuilder,
+               center: Point3<f64>,
+               radius: f64,
+               start: VertexId,
+               end: VertexId|
+     -> Result<ocad_topo::EdgeId, String> {
+        let circle =
+            Circle3::try_new(center, x, y, radius).map_err(|e| format!("cone wedge arc: {e}"))?;
+        b.add_edge(Curve3::Circle(circle), (0.0, angle), start, end, &t)
+            .map_err(|e| format!("cone wedge arc edge: {e}"))
+    };
+    let line = |b: &mut BodyBuilder,
+                start: VertexId,
+                end: VertexId,
+                from: Point3<f64>,
+                to: Point3<f64>|
+     -> Result<ocad_topo::EdgeId, String> {
+        let delta = to - from;
+        let length = delta.norm();
+        if length <= 1.0e-12 {
+            return Err("cone wedge: degenerate edge".to_string());
+        }
+        let line =
+            Line3::try_new(from, delta / length).map_err(|e| format!("cone wedge line: {e}"))?;
+        b.add_edge(Curve3::Line(line), (0.0, length), start, end, &t)
+            .map_err(|e| format!("cone wedge line edge: {e}"))
+    };
+    // Reference edge order: top arc (or collapsed apex), end slant, bottom
+    // arc, start slant, top radials, bottom radials, axis.
+    let top_arc = if apex_mode {
+        Some(
+            b.add_degenerated_edge(v_axis_t, &t)
+                .map_err(|e| format!("cone wedge apex edge: {e}"))?,
+        )
+    } else {
+        Some(arc(&mut b, p_axis_top, r2, v_t0, v_t1)?)
+    };
+    let slant_end = line(&mut b, v_b1, v_t1, p_b1, p_t1)?;
+    let bottom_arc = arc(&mut b, Point3::origin(), r1, v_b0, v_b1)?;
+    let slant_zero = line(&mut b, v_b0, v_t0, p_b0, p_t0)?;
+    let (top_zero, top_end) = if apex_mode {
+        (None, None)
+    } else {
+        (
+            Some(line(&mut b, v_axis_t, v_t0, p_axis_top, p_t0)?),
+            Some(line(&mut b, v_axis_t, v_t1, p_axis_top, p_t1)?),
+        )
+    };
+    let bottom_end = line(&mut b, v_axis_b, v_b1, Point3::origin(), p_b1)?;
+    let bottom_zero = line(&mut b, v_axis_b, v_b0, Point3::origin(), p_b0)?;
+    let axis = line(&mut b, v_axis_b, v_axis_t, Point3::origin(), p_axis_top)?;
+    let use_edge = |edge: ocad_topo::EdgeId, forward: bool| EdgeUse {
+        edge,
+        sense: if forward {
+            Sense::Forward
+        } else {
+            Sense::Reversed
+        },
+    };
+    let cone_surface = if apex_mode {
+        let semi_angle = (r1 / height).atan();
+        ocad_geom::Cone::try_new(p_axis_top, -z, x, y, semi_angle)
+            .map_err(|e| format!("cone wedge surface: {e}"))?
+    } else {
+        let delta_r = r2 - r1;
+        let apex_z = -r1 * height / delta_r;
+        let semi_angle = (delta_r / height).atan();
+        ocad_geom::Cone::try_new(Point3::new(0.0, 0.0, apex_z), z, x, y, semi_angle)
+            .map_err(|e| format!("cone wedge surface: {e}"))?
+    };
+    let top_edge = top_arc.ok_or_else(|| "cone wedge: missing top edge".to_string())?;
+    let lateral_uses = if apex_mode {
+        vec![
+            use_edge(bottom_arc, true),
+            use_edge(slant_end, true),
+            use_edge(top_edge, true),
+            use_edge(slant_zero, false),
+        ]
+    } else {
+        vec![
+            use_edge(bottom_arc, true),
+            use_edge(slant_end, true),
+            use_edge(top_edge, false),
+            use_edge(slant_zero, false),
+        ]
+    };
+    let lateral = b
+        .add_face(
+            Surface::Cone(cone_surface),
+            true,
+            vec![Loop { uses: lateral_uses }],
+            &t,
+        )
+        .map_err(|e| format!("cone wedge lateral: {e}"))?;
+    let bottom = b
+        .add_face(
+            Surface::Plane(
+                Plane::try_new(Point3::origin(), x, y)
+                    .map_err(|e| format!("cone wedge bottom plane: {e}"))?,
+            ),
+            false,
+            vec![Loop {
+                uses: vec![
+                    use_edge(bottom_end, true),
+                    use_edge(bottom_arc, false),
+                    use_edge(bottom_zero, false),
+                ],
+            }],
+            &t,
+        )
+        .map_err(|e| format!("cone wedge bottom: {e}"))?;
+    let top = if let (Some(top_zero), Some(top_end)) = (top_zero, top_end) {
+        Some(
+            b.add_face(
+                Surface::Plane(
+                    Plane::try_new(p_axis_top, x, y)
+                        .map_err(|e| format!("cone wedge top plane: {e}"))?,
+                ),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        use_edge(top_zero, true),
+                        use_edge(top_edge, true),
+                        use_edge(top_end, false),
+                    ],
+                }],
+                &t,
+            )
+            .map_err(|e| format!("cone wedge top: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let start_uses = if let Some(top_zero) = top_zero {
+        vec![
+            use_edge(bottom_zero, true),
+            use_edge(slant_zero, true),
+            use_edge(top_zero, false),
+            use_edge(axis, false),
+        ]
+    } else {
+        vec![
+            use_edge(bottom_zero, true),
+            use_edge(slant_zero, true),
+            use_edge(axis, false),
+        ]
+    };
+    let cap_zero = b
+        .add_face(
+            Surface::Plane(
+                Plane::try_new(Point3::origin(), x, z)
+                    .map_err(|e| format!("cone wedge start plane: {e}"))?,
+            ),
+            true,
+            vec![Loop { uses: start_uses }],
+            &t,
+        )
+        .map_err(|e| format!("cone wedge start cap: {e}"))?;
+    let end_uses = if let Some(top_end) = top_end {
+        vec![
+            use_edge(axis, true),
+            use_edge(top_end, true),
+            use_edge(slant_end, false),
+            use_edge(bottom_end, false),
+        ]
+    } else {
+        vec![
+            use_edge(axis, true),
+            use_edge(slant_end, false),
+            use_edge(bottom_end, false),
+        ]
+    };
+    let cap_end = b
+        .add_face(
+            Surface::Plane(
+                Plane::try_new(Point3::origin(), r_end, z)
+                    .map_err(|e| format!("cone wedge end plane: {e}"))?,
+            ),
+            false,
+            vec![Loop { uses: end_uses }],
+            &t,
+        )
+        .map_err(|e| format!("cone wedge end cap: {e}"))?;
+    let mut faces = vec![lateral, bottom, cap_zero, cap_end];
+    if let Some(top) = top {
+        faces.push(top);
+    }
+    Ok(finish(b, faces))
 }
 
 /// Conical frustum on an arbitrary right-handed frame: the base ring sits

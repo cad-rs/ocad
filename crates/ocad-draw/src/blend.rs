@@ -144,11 +144,24 @@ fn make_fillet_tool(body: &Body, edge: ocad_topo::EdgeId, radius: f64) -> Result
     let cyl_shift = ocad_math::Rigid3::new(cyl_rotation, center0.coords);
     let cylinder = ocad_build::transformed_body(&local_cyl, &cyl_shift);
 
+    let concavity = n2.dot(&u1);
+    let other = n1.dot(&u2);
+    let concave = concavity > 1.0e-6 && other > 1.0e-6;
     let tol = crate::bodies::t();
-    let base = boolean_with_builder(BoolOp::Cut, body, &corner_block, &tol)
-        .map_err(|e: BoolError| format!("blend: {e}"))?;
-    let fused = boolean_with_builder(BoolOp::Fuse, &base, &cylinder, &tol)
-        .map_err(|e: BoolError| format!("blend: {e}"))?;
+    let fused = if concave {
+        // A reentrant corner adds the block region outside the tangent
+        // cylinder: build the corner filler as block minus cylinder and
+        // fuse it into the body.
+        let filler = boolean_with_builder(BoolOp::Cut, &corner_block, &cylinder, &tol)
+            .map_err(|e: BoolError| format!("blend: {e}"))?;
+        boolean_with_builder(BoolOp::Fuse, body, &filler, &tol)
+            .map_err(|e: BoolError| format!("blend: {e}"))?
+    } else {
+        let base = boolean_with_builder(BoolOp::Cut, body, &corner_block, &tol)
+            .map_err(|e: BoolError| format!("blend: {e}"))?;
+        boolean_with_builder(BoolOp::Fuse, &base, &cylinder, &tol)
+            .map_err(|e: BoolError| format!("blend: {e}"))?
+    };
     let options = ocad_healing::HealingOptions::new(tol);
     Ok(ocad_healing::unify_same_domain(&fused, &options)
         .map(|repair| repair.body)

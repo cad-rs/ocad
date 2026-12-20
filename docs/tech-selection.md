@@ -9782,3 +9782,29 @@ ocad-modeling --test builder_staged` 3/3; `ocad-draw --lib` 147;
 - **实现**: 新增 `try_blend_torus_sphere_rim` 并在 dispatch 中置于 `try_blend_torus_revolved_rim` 之后. 识别单实体单壳无 void、整圆棱边、顶点度 3、两面为同轴 `Surface::Torus` 与 `Surface::Sphere`; 以 `RevolvedCircleSide` 统一两面子午圆信息 (球面: `circle_center`=球心、`circle_center2=(0,(S-center)·axis)`、半径=球半径; 环面: `circle_center`=棱边径向处管心点、`circle_center2=(major,(torus_center-center)·axis)`、半径=管半径), 校验两面中心在棱边轴线上、圆顶点落两面、接缝圆均以对应 `circle_center` 为圆心/半径匹配且法向垂直径向与轴; 由接缝切线加环向导出两面法向并校验各自自然法向 (`sigma_a`/`sigma_b`), 以 `dir_a·normal_b` 与 `dir_b·normal_a` 同号定凸凹并按 face id 排 `RimSection` 复用 `rim_distances`. 圆角在子午面对两偏移圆 `radius_i+side*sigma_i*r` 作一般圆-圆求交, 过滤径向非正、两触点未沿两面内切向与接缝参数越界并取距棱边最近根; 两接触点由各自 `circle_center` 指向混合中心按 `radius_i/|...|` 得到, 生成环面轴点/主半径/任意扫角接缝. 倒角对每面取子午圆与以棱边为心半径 `d_i` 圆的交点并按该面 `dir_i` 取正向支, 倒角带用 `revolved_linear_surface`; 两面接缝圆分别按 `meridian_seam_parameter` 求角参数并保留原 `Curve3::Circle` 裁短 range; 其余顶点/边/面/环/窗口/outer/pcurves/壳方向按既有局部修补复制并过 `validate_result`.
 - **测试**: 新增 `sphere_torus_bulge_rim_blends_exact_volume`: 手工 4 面回转体 (底面 z=0 半径 `sqrt(9+z_j²)` 盘, 球心原点半径同盘到 junction rho=3 z=z_j=`2+√3/2`, 环面 major=2.5 center z=2 minor=1 弧 `v∈[π/3,2π/3]` 到 rho=2, 顶盘 z=z_j 半径 2; 原始体积由 Pappus 边界积分断言); 球-环凸棱边圆角 r=0.2、对称倒角 d=0.2、双距离倒角 `(0.15,0.25)` 去除体积由子午边界积分 Pappus 闭式断言误差 <1e-6; `ocad-modeling --lib` 78 测试全绿.
 - **限制**: 仅单条整圆棱边、同轴环面与球面两面; 两面接缝须为大圆 `Curve3::Circle` 且过棱边顶点, 两面中心须在棱边轴线上; 未支持多棱边一次选择、环面-环面/平面-球面等已另行或其它组合、非大圆/样条接缝、变半径与自由曲面; 球面/环面倒角距离沿用 cadrs `rim_chamfer_at` 的 rim 半径圆弦距语义 (非弧长).
+
+## 119. DRAW 兼容层首轮测试修复 (2026-12-20)
+
+首轮用 `cargo xtask draw-corpus run --filter blend/simple --jobs 4` 实测得到
+修复前 12 ok / 81 failed / 133 skipped；修复后 16 ok / 64 failed / 146 skipped
+（跳过增加是因为 13 个原先前置原语失败的用例推进到尚未实现的 `tscale`；
+unknown panic 类失败清零）。
+
+- **部分圆柱/圆锥楔体**: 参数分派参考 rcad-draw `temp/rocct/libs/rocct-draw/src/primitives.rs:326-465`，
+  轮廓/回转可参考 cadrs `native/draw.rs:1207-1245,1473-1505,1622-1645` 与
+  springrep `sweep.rs:1240-1375`；边顺序与拓扑计数以本机 DRAWEXE 只读探针
+  核对（顶点圆锥 4V/7E/4F，圆台/圆柱 6V/9E/5F）。新增
+  `cylinder_wedge_body`/`cone_wedge_body`，`pcone`/`pcylinder` 支持 angle 参数，
+  精确体积与参考边顺序由单测锁定。
+- **3D 椭圆/双曲线半径参数**: 参考 rcad-draw `curves.rs:1166-1300` 的 conic
+  arity 表修正 `radii_at` 下标（n=7 为 `args[4..6]`），消除 panic；单测覆盖。
+- **`revol` 部分回转轴线边**: 参考 springrep `sweep.rs:1240-1375` 起止端盖与
+  轴线接触处理，轴线上轮廓边保留并共享于两端盖，修复 cap 缺键 panic。
+- **变换命令多目标**: 参考 rcad-draw `transform.rs:63-205` 剥离尾部
+  `-copy`/`-copymesh` 并遍历多个目标名；`ttranslate`/`trotate`/`tmirror`
+  支持多目标。
+- **凹直角平面棱边圆角**: 沿用 planar blend 的凸凹符号判据；`ocad-draw`
+  的直角棱边工具对凹棱边构造“角块减切圆柱”填充体再 Fuse，B4/C3 恢复通过。
+
+细节与剩余失败分类见 `docs/draw-suite.md`。
+

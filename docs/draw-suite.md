@@ -76,3 +76,55 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   `OCAD_CORPUS_MANIFEST` 和 `OCAD_CORPUS_CENSUS`。
 - 后续接入顺序: Mitcad 补丁 → 原版用例/自建回归交叉表；先补带闭式 oracle 的
   C8/D1 epilogue，再按机制批次移植 MIT 的 overflow / corner / chamfer 场景。
+
+## 5. 2026-12-20 第一轮 DRAW 兼容层修复记录
+
+首轮用 `cargo xtask draw-corpus run --filter blend/simple --jobs 4` 跑完 226 例：
+
+- 修复前: **12 ok / 81 failed / 133 skipped**（command=132, data=1）。
+- 修复后: **16 ok / 64 failed / 146 skipped**（command=145, data=1；跳过增加是因为
+  部分原先前置原语失败的用例推进到了尚未实现的 `tscale` 等命令）。
+- 新增通过: `B4`、`C3`（凹直角平面棱边），以及前置原语打通后的其余用例；
+  崩溃/错误类失败从 10 个 unknown panic 降为 0。
+
+本轮修复与参考出处:
+
+- **部分圆柱/圆锥楔体** (`pcone`/`pcylinder` 带 angle 参数):
+  - 参考 rcad-draw 参数分派 (`temp/rocct/libs/rocct-draw/src/primitives.rs:326-465`:
+    带 plane/angle 的 arity 与角度换算), cadrs 部分回转原语
+    (`temp/face-window-survey/repos/cadrs/crates/cadrs_kernel/src/native/draw.rs:1207-1245,1473-1505,1622-1645`:
+    `pcone_a`/`pcylinder_a` 轮廓点与 `revolve_section`), springrep 部分回转
+    (`temp/face-window-survey/repos/springrep/src/sweep.rs:1240-1375`: 起止端盖与
+    回转面边界, 包含轴线上被轮廓接触的点).
+  - 参考拓扑与边顺序用本机 DRAWEXE 只读探针核对: 顶点/边/面计数与边序列
+    (顶点圆锥 4V/7E/4F, 圆台/圆柱 6V/9E/5F; 顺序为顶弧/顶点退化边、θ 侧斜边、
+    底弧、0 侧斜边、顶径向(2)、底径向(2)、轴边).
+  - 本仓在 `crates/ocad-draw/src/bodies.rs` 新增 `cylinder_wedge_body` 与
+    `cone_wedge_body`，`crates/ocad-draw/src/primitives.rs` 接入
+    `pcone`/`pcylinder`；精确体积/边顺序由
+    `partial_primitives_build_exact_wedges_with_reference_edges` 锁定.
+- **3D 椭圆/双曲线半径参数错位**:
+  - 参考 rcad-draw `temp/rocct/libs/rocct-draw/src/curves.rs:1166-1300` 的
+    conic arity 表与参数位置 (n=7 半径在 `args[4..6]`).
+  - 修正 `crates/ocad-draw/src/curves.rs` 的 `radii_at` 下标越界 panic,
+    新增 `ellipse_3d_uses_the_two_trailing_radii`.
+- **`revol` 部分回转轮廓落在轴线上的边**:
+  - 参考 springrep `sweep.rs:1240-1375` 对轴线接触处的起止端盖与边共享处理.
+  - 修正 `crates/ocad-draw/src/revol.rs`：轴线上被跳过的轮廓边仍建立基准边并在
+    端盖之间共享，避免 cap 构建索引缺键 panic（H2–H5/H8 等不再崩溃）.
+- **`ttranslate`/`trotate`/`tmirror` 多目标与尾部 copy 标志**:
+  - 参考 rcad-draw `temp/rocct/libs/rocct-draw/src/transform.rs:63-205` 的
+    `last` 参数剥离与多个目标名遍历.
+  - 修正 `crates/ocad-draw/src/transform.rs`，新增多目标测试.
+- **凹直角平面棱边圆角**:
+  - 凸凹符号沿用本仓 `ocad-modeling` planar blend 的
+    `dir0·normal1`/`dir1·normal0` 判据 (参考 cadrs/springrep 的
+    ridge/groove 侧符号分类).
+  - 在 `crates/ocad-draw/src/blend.rs` 的工具构造中对凹棱边使用
+    “角块减切圆柱”的填充体再 Fuse（凸棱边保持原“切角块再 Fuse 圆柱”），
+    B4/C3 恢复通过.
+
+剩余失败的主要类别是曲线棱边/部分圆弧圆角（18）、多选顺序重定位（9）、
+部分环面原语（10）、`pipe` 轮廓环（11）、`C7/C8` 圆锥面参与顶点角（3）、
+`tscale` 未实现（146 跳过）以及少数 1% 面积/检查差异（6）.
+

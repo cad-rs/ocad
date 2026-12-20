@@ -301,6 +301,17 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
                     .point(mid)
                     .is_ok_and(|pm| on_axis(pm, origin, axis))
                 {
+                    if !full {
+                        let base_edge = ensure_base_edge(
+                            &base,
+                            &mut builder,
+                            &mut vpool,
+                            &mut base_v,
+                            &mut base_edges,
+                            edge,
+                        )?;
+                        top_edges.insert(edge, base_edge);
+                    }
                     continue;
                 }
             }
