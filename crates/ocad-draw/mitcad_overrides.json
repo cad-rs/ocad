@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "description": "Reviewed correction overlays for the reference DRAW corpus. Original reference scripts stay unmodified; entries here only annotate known stock-bug expectations and may add an epilogue check that prints OCAD_CHECK <name> <value> lines.",
+  "overrides": [
+    {
+      "case": "blend/simple/C8",
+      "mode": "stock-divergence",
+      "reference": "mitcad:0075",
+      "note": "0075 replaces the walked constant-radius section with a true rolling ball; the stock reference area expectation is about 1.4 percent smaller than the rolling-ball geometry."
+    },
+    {
+      "case": "blend/simple/D1",
+      "mode": "stock-divergence",
+      "reference": "mitcad:0075",
+      "note": "0075 replaces the walked constant-radius section with a true rolling ball; the stock reference area expectation is about 1.4 percent smaller than the rolling-ball geometry."
+    }
+  ]
+}

@@ -53,6 +53,7 @@ pub mod session;
 pub mod sewing;
 pub mod shape_analysis;
 pub mod shapes;
+pub mod suite;
 pub mod suite_boolean;
 pub mod suite_geometry;
 pub mod surfaces;

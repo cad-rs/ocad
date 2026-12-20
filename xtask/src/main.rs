@@ -17,11 +17,12 @@
 //! - `mesh-corpus`: fetch, catalog and diff the mesh fixture snapshots.
 //! - `hlr-cases`: compare ocad-hlr screen curve lengths per visibility/kind with OCCT DRAWEXE.
 //! - `hlr-draw`: run the available OCCT `tests/hlr/exact_hlr` DRAW cases against ocad-hlr.
+//! - `draw-corpus`: list, batch-run, report and diff the reference DRAW test corpus.
 //!
-//! The DRAW test tool runs standalone as its own private crate
-//! (`cargo run -p ocad-draw -- ...`), not as an xtask subcommand: it grew a
-//! real option surface of its own (--resources/--tclsh/--filter), after
-//! rcad-draw's standalone-bin shape.
+//! The single-session DRAW runtime lives in its own private crate
+//! (`cargo run -p ocad-draw -- ...`); the batched corpus tooling is
+//! `draw-corpus` here because it reads the same corpus layout and writes
+//! reports alongside the other corpus tools.
 
 mod align_nbshapes;
 mod align_props;
@@ -31,6 +32,7 @@ mod bool_bench;
 mod bool_corpus;
 mod conformance;
 mod corpus_common;
+mod draw_corpus;
 mod fixture_corpus;
 mod gen_builder_tests;
 mod gen_pf_tests;
@@ -353,9 +355,13 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             hlr_draw::run(&rest)
         }
+        Some("draw-corpus") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            draw_corpus::run(&rest)
+        }
         _ => {
             eprintln!(
-                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|gen-builder-tests|ssi-corpus|bool-corpus|step-corpus|step-heal|step-inspect|conformance|bench-corpus|bool-bench|fixture-corpus|mfcad-corpus|mesh-corpus|hlr-cases|hlr-draw>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
+                "usage: cargo xtask <layers|ci|audit-step|align-props|gen-ref-topology|align-nbshapes|gen-pf-tests|gen-builder-tests|ssi-corpus|bool-corpus|step-corpus|step-heal|step-inspect|conformance|bench-corpus|bool-bench|fixture-corpus|mfcad-corpus|mesh-corpus|hlr-cases|hlr-draw|draw-corpus>  (ocad-draw runs standalone: cargo run -p ocad-draw -- <geometry|boolean|run|list-commands>)"
             );
             return ExitCode::from(2);
         }
