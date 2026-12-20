@@ -5348,6 +5348,14 @@ impl GeometryMapper {
                 },
                 _ => None,
             };
+            let (t1, t2) = if period.is_none() {
+                let domain = crate::brep::mapped_curve_to_curve3(&basis)
+                    .map(|curve| curve.domain())
+                    .unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+                clamp_trim_domain(t1, t2, domain)
+            } else {
+                (t1, t2)
+            };
             let (u1, u2, sense_out) = normalize_trim(t1, t2, sense, period);
             self.built.insert(
                 id,
@@ -5605,6 +5613,19 @@ pub(crate) fn mapped_curve_point(curve: &MappedCurve, t: f64) -> Option<Point3<f
         MappedCurve::Spline(spline) => spline.point(t).ok(),
         MappedCurve::Trimmed { basis, .. } => mapped_curve_point(basis, t),
         MappedCurve::Offset { .. } => crate::brep::mapped_curve_to_curve3(curve)?.point(t).ok(),
+    }
+}
+
+fn clamp_trim_domain(t1: f64, t2: f64, domain: (f64, f64)) -> (f64, f64) {
+    let (lo, hi) = if domain.0 <= domain.1 {
+        domain
+    } else {
+        (domain.1, domain.0)
+    };
+    if lo.is_finite() && hi.is_finite() {
+        (t1.clamp(lo, hi), t2.clamp(lo, hi))
+    } else {
+        (t1, t2)
     }
 }
 
@@ -8539,6 +8560,27 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         // parameter alignment of trimmed line pcurves over unit-range
         // segments stays a recorded gap.
         assert!((trim2.u1 - 0.5).abs() < 1e-12 && (trim2.u2 - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn trimmed_curve_clamps_to_bounded_basis_domain() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#22=B_SPLINE_CURVE_WITH_KNOTS('',1,(#20,#21),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);\n\
+#23=TRIMMED_CURVE('',#22,(PARAMETER_VALUE(-1.)),(PARAMETER_VALUE(2.)),.T.,.PARAMETER.);\n\
+#24=TRIMMED_CURVE('',#22,(PARAMETER_VALUE(2.)),(PARAMETER_VALUE(-1.)),.T.,.PARAMETER.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let Some(MappedCurve::Trimmed { u1, u2, sense, .. }) = file.model.curve(23) else {
+            panic!("expected trimmed curve");
+        };
+        assert!((*u1).abs() < 1e-12 && (*u2 - 1.0).abs() < 1e-12 && *sense);
+        let Some(MappedCurve::Trimmed { u1, u2, sense, .. }) = file.model.curve(24) else {
+            panic!("expected reversed trimmed curve");
+        };
+        assert!((*u1).abs() < 1e-12 && (*u2 - 1.0).abs() < 1e-12 && !*sense);
     }
 
     /// A quadratic quasi-uniform curve with four control points is the
