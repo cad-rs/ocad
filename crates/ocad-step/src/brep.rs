@@ -8758,6 +8758,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!(area(3) > 0.0, "{}", area(3));
         assert!((area(4) - 2.0).abs() < 1e-9, "{}", area(4));
         assert!(area(5) > 0.0, "{}", area(5));
+        let revolution_area = 2.5 * std::f64::consts::FRAC_PI_2 * 3.0;
+        assert!((area(6) - revolution_area).abs() < 1e-7, "{}", area(6));
         let back = roundtrip_loose(&body);
         assert_eq!(back.topo().len_faces(), 7);
         assert_eq!(back.topo().len_edges(), 28);

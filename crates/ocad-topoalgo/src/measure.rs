@@ -1127,6 +1127,9 @@ pub fn face_area(body: &Body, use_: &FaceUse, _t: &Tolerances) -> Result<f64, Me
     if let Surface::Spline(s) = surface {
         return spline_face_area(body, use_.face, s);
     }
+    if let Surface::Offset(_) = surface {
+        return offset_face_area(body, surface, geometry.window, loops);
+    }
     let mut uv_area = 0.0;
     for loop_index in 0..loops.len() {
         uv_area += signed_uv_area(body, use_.face, loop_index)?;
@@ -1526,6 +1529,213 @@ fn spline_face_area(
         }
     }
     Ok(integral.abs())
+}
+
+/// Area of a face on a non-canonical offset surface. The analytic and
+/// planar-spline bases reduce to canonical carriers above; the remaining
+/// bases (a surface of revolution or a general spline) keep the offset
+/// parameterization and have no closed-form density table. The metric
+/// density |Du x Dv| is integrated through the uv boundary loops with
+/// Gauss quadrature (Green's theorem), the same boundary-integral shape as
+/// the spline path, and the boundary uv images come from a local Newton
+/// projection bounded by the face window (or the finite natural domain).
+fn offset_face_area(
+    body: &Body,
+    surface: &Surface,
+    window: Option<(f64, f64, f64, f64)>,
+    loops: &[ocad_topo::Loop],
+) -> Result<f64, MeasureError> {
+    let (u0, u1, v0, v1) = match window {
+        Some((a, b, c, d)) if [a, b, c, d].iter().all(|value| value.is_finite()) => {
+            (a.min(b), a.max(b), c.min(d), c.max(d))
+        }
+        _ => {
+            let (a, b, c, d) = surface.uv_bounds();
+            if [a, b, c, d].iter().all(|value| value.is_finite()) && b > a && d > c {
+                (a, b, c, d)
+            } else {
+                return Err(MeasureError::Unsupported);
+            }
+        }
+    };
+    if !(u1 > u0 && v1 > v0) {
+        return Err(MeasureError::Unsupported);
+    }
+    let order = 8usize;
+    let xs = ocad_math::gauss_points::gauss_points(order);
+    let ws = ocad_math::gauss_points::gauss_weights(order);
+    let seg_order = 3usize;
+    let seg_xs = ocad_math::gauss_points::gauss_points(seg_order);
+    let seg_ws = ocad_math::gauss_points::gauss_weights(seg_order);
+    let density = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        let u = u.clamp(u0, u1);
+        let v = v.clamp(v0, v1);
+        let (_, du, dv) = surface
+            .point_and_derivatives(u, v)
+            .map_err(|_| MeasureError::Unsupported)?;
+        Ok(du.cross(&dv).norm())
+    };
+    if loops.is_empty() {
+        let half_u = 0.5 * (u1 - u0);
+        let half_v = 0.5 * (v1 - v0);
+        let mut total = 0.0;
+        for (iu, &xu) in xs.iter().enumerate() {
+            let u = u0 + half_u * (xu + 1.0);
+            for (iv, &xv) in xs.iter().enumerate() {
+                let v = v0 + half_v * (xv + 1.0);
+                total += ws[iu] * ws[iv] * density(u, v)?;
+            }
+        }
+        return Ok(total * half_u * half_v);
+    }
+    let potential = |u: f64, v: f64| -> Result<f64, MeasureError> {
+        let span = u - u0;
+        if span.abs() <= 1.0e-15 * (u1 - u0).max(1.0) {
+            return Ok(0.0);
+        }
+        let half = 0.5 * span;
+        let mid = u0 + half;
+        let mut total = 0.0;
+        for (&x, &w) in xs.iter().zip(ws.iter()) {
+            total += w * density(mid + half * x, v)?;
+        }
+        Ok(half * total)
+    };
+    let bounds = (u0, u1, v0, v1);
+    let mut integral = 0.0;
+    for loop_ in loops {
+        let mut first: Option<(f64, f64)> = None;
+        let mut prev: Option<(f64, f64)> = None;
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            let (t0, t1) = edge.range;
+            let (start, end) = if use_.sense.is_forward() {
+                (t0, t1)
+            } else {
+                (t1, t0)
+            };
+            if (end - start).abs() <= 1.0e-15 {
+                continue;
+            }
+            let samples = match &edge.curve {
+                Curve3::Line(_) => 8usize,
+                Curve3::Circle(_) => 16usize,
+                _ => 16usize,
+            };
+            for k in 0..=samples {
+                let t = start + (end - start) * (k as f64) / (samples as f64);
+                let p = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                let q = project_surface_uv(surface, p, bounds, prev)?;
+                if let Some(p0) = prev {
+                    let (du, dv) = (q.0 - p0.0, q.1 - p0.1);
+                    if du.abs() + dv.abs() > 1.0e-14 {
+                        let mut seg = 0.0;
+                        for (&x, &w) in seg_xs.iter().zip(seg_ws.iter()) {
+                            let s = 0.5 * (x + 1.0);
+                            let u = p0.0 + s * du;
+                            let v = p0.1 + s * dv;
+                            seg += w * potential(u, v)?;
+                        }
+                        integral += 0.5 * dv * seg;
+                    }
+                } else {
+                    first = Some(q);
+                }
+                prev = Some(q);
+            }
+        }
+        if let (Some(p0), Some(p1)) = (prev, first) {
+            let (du, dv) = (p1.0 - p0.0, p1.1 - p0.1);
+            if du.abs() + dv.abs() > 1.0e-14 {
+                let mut seg = 0.0;
+                for (&x, &w) in seg_xs.iter().zip(seg_ws.iter()) {
+                    let s = 0.5 * (x + 1.0);
+                    let u = p0.0 + s * du;
+                    let v = p0.1 + s * dv;
+                    seg += w * potential(u, v)?;
+                }
+                integral += 0.5 * dv * seg;
+            }
+        }
+    }
+    Ok(integral.abs())
+}
+
+/// Closest parameter pair of `point` on `surface` inside a finite uv box,
+/// refined by Gauss-Newton on the two first partials. A previous parameter
+/// pair seeds the refinement; otherwise a coarse box scan finds the basin.
+fn project_surface_uv(
+    surface: &Surface,
+    point: nalgebra::Point3<f64>,
+    bounds: (f64, f64, f64, f64),
+    seed: Option<(f64, f64)>,
+) -> Result<(f64, f64), MeasureError> {
+    let (u0, u1, v0, v1) = bounds;
+    let refine = |mut u: f64, mut v: f64| -> (f64, f64, f64) {
+        for _ in 0..32 {
+            let Ok((q, du, dv)) = surface.point_and_derivatives(u, v) else {
+                break;
+            };
+            let r = point - q;
+            let a = du.dot(&du);
+            let b = du.dot(&dv);
+            let c = dv.dot(&dv);
+            let det = a * c - b * b;
+            if det.abs() <= 1.0e-30 * (a * c).max(1.0) {
+                break;
+            }
+            let rhs_u = du.dot(&r);
+            let rhs_v = dv.dot(&r);
+            let step_u = (c * rhs_u - b * rhs_v) / det;
+            let step_v = (a * rhs_v - b * rhs_u) / det;
+            if !step_u.is_finite() || !step_v.is_finite() {
+                break;
+            }
+            let next_u = (u + step_u).clamp(u0, u1);
+            let next_v = (v + step_v).clamp(v0, v1);
+            let moved = (next_u - u).abs() + (next_v - v).abs();
+            u = next_u;
+            v = next_v;
+            if moved <= 1.0e-13 * (1.0 + u.abs() + v.abs()) {
+                break;
+            }
+        }
+        let distance = surface
+            .point(u, v)
+            .map(|q| (point - q).norm())
+            .unwrap_or(f64::INFINITY);
+        (u, v, distance)
+    };
+    let tolerance = 1.0e-7 * (1.0 + point.coords.norm());
+    if let Some((seed_u, seed_v)) = seed {
+        let (u, v, distance) = refine(seed_u.clamp(u0, u1), seed_v.clamp(v0, v1));
+        if distance <= tolerance {
+            return Ok((u, v));
+        }
+    }
+    const GRID: usize = 8;
+    let mut best = (0.5 * (u0 + u1), 0.5 * (v0 + v1), f64::INFINITY);
+    for i in 0..=GRID {
+        let u = u0 + (u1 - u0) * (i as f64) / (GRID as f64);
+        for j in 0..=GRID {
+            let v = v0 + (v1 - v0) * (j as f64) / (GRID as f64);
+            if let Ok(q) = surface.point(u, v) {
+                let distance = (point - q).norm_squared();
+                if distance < best.2 {
+                    best = (u, v, distance);
+                }
+            }
+        }
+    }
+    let (u, v, distance) = refine(best.0, best.1);
+    if distance <= tolerance {
+        Ok((u, v))
+    } else {
+        Err(MeasureError::Unsupported)
+    }
 }
 
 /// Area of a face's natural bounds: the double integral of |Du x Dv| over
