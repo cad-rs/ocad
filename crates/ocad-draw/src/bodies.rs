@@ -1295,9 +1295,16 @@ pub fn cone_wedge_body(r1: f64, r2: f64, height: f64, angle: f64) -> Result<Body
     } else {
         let delta_r = r2 - r1;
         let apex_z = -r1 * height / delta_r;
-        let semi_angle = (delta_r / height).atan();
-        ocad_geom::Cone::try_new(Point3::new(0.0, 0.0, apex_z), z, x, y, semi_angle)
-            .map_err(|e| format!("cone wedge surface: {e}"))?
+        let semi_angle = (delta_r / height).abs().atan();
+        let (axis_dir, y_dir) = if delta_r > 0.0 { (z, y) } else { (-z, -y) };
+        ocad_geom::Cone::try_new(
+            Point3::new(0.0, 0.0, apex_z),
+            axis_dir,
+            x,
+            y_dir,
+            semi_angle,
+        )
+        .map_err(|e| format!("cone wedge surface: {e}"))?
     };
     let top_edge = top_arc.ok_or_else(|| "cone wedge: missing top edge".to_string())?;
     let lateral_uses = if apex_mode {

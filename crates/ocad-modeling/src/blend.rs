@@ -393,6 +393,12 @@ fn blend_dispatch(
     if let Some(result) = try_blend_revolved_rims(body, edges, spec, t)? {
         return Ok(result);
     }
+    if let Some(result) = try_blend_revolved_sector_rims(body, edges, spec, t)? {
+        return Ok(result);
+    }
+    if let Some(result) = try_blend_revolved_sector_apex_rim(body, edges, spec, t)? {
+        return Ok(result);
+    }
     if let Some(result) = try_blend_apex_cone_rim(body, edges, spec, t)? {
         return Ok(result);
     }
@@ -8874,6 +8880,1295 @@ fn build_revolved_rim_blend(
     Ok(b.build())
 }
 
+fn try_blend_revolved_sector_rims(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    if selected.is_empty()
+        || body.topo().len_solids() != 1
+        || body.topo().len_shells() != 1
+        || body.topo().len_faces() != 5
+    {
+        return Ok(None);
+    }
+    let solid = body.solid(SolidId(0)).map_err(|_| BlendError::Missing)?;
+    if !solid.voids.is_empty() {
+        return Ok(None);
+    }
+    let shell_faces = body
+        .solid_faces(SolidId(0))
+        .map_err(|_| BlendError::Missing)?;
+    let mut wall_face = None;
+    let mut support = None;
+    let mut planes = Vec::new();
+    for use_ in shell_faces {
+        let geometry = body.face(use_.face).map_err(|_| BlendError::Missing)?;
+        match &geometry.surface {
+            Surface::Plane(_) => planes.push(use_.face),
+            Surface::Cylinder(cylinder) if wall_face.is_none() => {
+                wall_face = Some(use_.face);
+                support = Some(RevolvedSupport::Cylinder(cylinder.clone()));
+            }
+            Surface::Cone(cone) if wall_face.is_none() && cone.semi_angle() > 0.0 => {
+                wall_face = Some(use_.face);
+                support = Some(RevolvedSupport::Cone(cone.clone()));
+            }
+            _ => return Ok(None),
+        }
+    }
+    let (Some(wall_face), Some(support)) = (wall_face, support) else {
+        return Ok(None);
+    };
+    if planes.len() != 4 {
+        return Ok(None);
+    }
+    let scale = scale_of(body);
+    let tol = match_tol(t, scale);
+    let axis = support
+        .axis()
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate sector axis".to_string()))?;
+    let axis_origin = support.axis_origin();
+    let plane_face_set: BTreeSet<FaceId> = planes.iter().copied().collect();
+    for &face in &planes {
+        let geometry = body.face(face).map_err(|_| BlendError::Missing)?;
+        let Surface::Plane(plane) = &geometry.surface else {
+            return Ok(None);
+        };
+        let alignment = plane.normal().dot(&axis).abs();
+        let is_cap = alignment > 1.0 - 1.0e-7;
+        let is_meridian = alignment < 1.0e-6;
+        if !is_cap && !is_meridian {
+            return Ok(None);
+        }
+    }
+    let wall_loops = body
+        .topo()
+        .face_loops(wall_face)
+        .ok_or(BlendError::Missing)?;
+    if wall_loops.len() != 1 || wall_loops[0].uses.len() != 4 {
+        return Ok(None);
+    }
+    let mut arc_edges = Vec::new();
+    let mut line_edges = Vec::new();
+    let mut used = BTreeSet::new();
+    for edge_use in &wall_loops[0].uses {
+        if !used.insert(edge_use.edge) {
+            return Ok(None);
+        }
+        let geometry = body.edge(edge_use.edge).map_err(|_| BlendError::Missing)?;
+        match &geometry.curve {
+            Curve3::Circle(circle) => {
+                if geometry.degenerated
+                    || geometry.range.1 <= geometry.range.0
+                    || (geometry.range.1 - geometry.range.0) >= std::f64::consts::TAU - tol
+                {
+                    return Ok(None);
+                }
+                arc_edges.push((edge_use.edge, circle.clone(), geometry.range));
+            }
+            Curve3::Line(_) => line_edges.push(edge_use.edge),
+            _ => return Ok(None),
+        }
+    }
+    if arc_edges.len() != 2 || line_edges.len() != 2 {
+        return Ok(None);
+    }
+    let span = arc_edges[0].2.1 - arc_edges[0].2.0;
+    if (span - (arc_edges[1].2.1 - arc_edges[1].2.0)).abs() > 1.0e-6
+        || span <= tol
+        || span >= std::f64::consts::TAU - tol
+    {
+        return Ok(None);
+    }
+    if (arc_edges[0].1.normal() - arc_edges[1].1.normal()).norm() > 1.0e-6
+        && (arc_edges[0].1.normal() + arc_edges[1].1.normal()).norm() > 1.0e-6
+    {
+        return Ok(None);
+    }
+    let mut arcs = Vec::with_capacity(2);
+    for (edge, circle, range) in &arc_edges {
+        let relative = circle.center() - axis_origin;
+        let axial = relative.dot(&axis);
+        let radial = relative - axis * axial;
+        if radial.norm() > tol
+            || circle.normal().dot(&axis).abs() < 1.0 - 1.0e-7
+            || circle.radius() <= tol
+        {
+            return Ok(None);
+        }
+        let Some(expected) = support.expected_radius(axial, tol) else {
+            return Ok(None);
+        };
+        if (circle.radius() - expected).abs() > tol {
+            return Ok(None);
+        }
+        arcs.push((*edge, circle.clone(), *range, axial));
+    }
+    arcs.sort_by(|a, b| a.3.total_cmp(&b.3));
+    let bottom_edge = arcs[0].0;
+    let top_edge = arcs[1].0;
+    if bottom_edge == top_edge
+        || (arcs[1].3 - arcs[0].3) <= tol
+        || (arcs[0].1.center() - arcs[1].1.center()).norm() <= tol
+    {
+        return Ok(None);
+    }
+    let low_center = arcs[0].1.center();
+    let high_center = arcs[1].1.center();
+    let height_vec = high_center - low_center;
+    let height = height_vec.norm();
+    if !height.is_finite() || height <= tol {
+        return Ok(None);
+    }
+    let direction = height_vec / height;
+    if direction.dot(&axis) < 1.0 - 1.0e-7 {
+        return Ok(None);
+    }
+    let bottom_span = arcs[0].2.1 - arcs[0].2.0;
+    let bottom_point = |parameter: f64| {
+        Curve3::Circle(arcs[0].1.clone())
+            .point(parameter)
+            .map_err(|_| BlendError::Missing)
+    };
+    let top_point = |parameter: f64| {
+        Curve3::Circle(arcs[1].1.clone())
+            .point(parameter)
+            .map_err(|_| BlendError::Missing)
+    };
+    let b_start = bottom_point(arcs[0].2.0)?;
+    let b_end = bottom_point(arcs[0].2.1)?;
+    let t_start = top_point(arcs[1].2.0)?;
+    let t_end = top_point(arcs[1].2.1)?;
+    let radial_dir =
+        |point: Point3<f64>, center: Point3<f64>| -> Result<Vector3<f64>, BlendError> {
+            (point - center)
+                .try_normalize(1.0e-9)
+                .ok_or_else(|| BlendError::Degenerate("degenerate sector arc radial".to_string()))
+        };
+    let bs_r = radial_dir(b_start, low_center)?;
+    let be_r = radial_dir(b_end, low_center)?;
+    let ts_r = radial_dir(t_start, high_center)?;
+    let te_r = radial_dir(t_end, high_center)?;
+    if (bs_r - ts_r).norm() > 1.0e-6 || (be_r - te_r).norm() > 1.0e-6 {
+        return Ok(None);
+    }
+    let bottom_start_vertex = body
+        .topo()
+        .edge_start(bottom_edge)
+        .ok_or(BlendError::Missing)?;
+    let bottom_end_vertex = body
+        .topo()
+        .edge_end(bottom_edge)
+        .ok_or(BlendError::Missing)?;
+    let top_start_vertex = body
+        .topo()
+        .edge_start(top_edge)
+        .ok_or(BlendError::Missing)?;
+    let top_end_vertex = body.topo().edge_end(top_edge).ok_or(BlendError::Missing)?;
+    let mut start_seam_seen = false;
+    let mut end_seam_seen = false;
+    for &line in &line_edges {
+        let Some((a, b)) = body.topo().edge_start(line).zip(body.topo().edge_end(line)) else {
+            return Ok(None);
+        };
+        let pair = (a.min(b), a.max(b));
+        let start_pair = (
+            bottom_start_vertex.min(top_start_vertex),
+            bottom_start_vertex.max(top_start_vertex),
+        );
+        let end_pair = (
+            bottom_end_vertex.min(top_end_vertex),
+            bottom_end_vertex.max(top_end_vertex),
+        );
+        if pair == start_pair {
+            start_seam_seen = true;
+        } else if pair == end_pair {
+            end_seam_seen = true;
+        } else {
+            return Ok(None);
+        }
+    }
+    if !start_seam_seen || !end_seam_seen {
+        return Ok(None);
+    }
+    let mut edge_faces: BTreeMap<EdgeId, BTreeSet<FaceId>> = BTreeMap::new();
+    for use_ in shell_faces {
+        let loops = body
+            .topo()
+            .face_loops(use_.face)
+            .ok_or(BlendError::Missing)?;
+        for loop_ in loops {
+            for edge_use in &loop_.uses {
+                edge_faces
+                    .entry(edge_use.edge)
+                    .or_default()
+                    .insert(use_.face);
+            }
+        }
+    }
+    let cap_face_for = |arc_edge: EdgeId| -> Option<FaceId> {
+        let faces = edge_faces.get(&arc_edge)?;
+        if faces.len() != 2 || !faces.contains(&wall_face) {
+            return None;
+        }
+        let face = *faces.iter().find(|&&face| face != wall_face)?;
+        if !plane_face_set.contains(&face) {
+            return None;
+        }
+        let geometry = body.face(face).ok()?;
+        let Surface::Plane(plane) = &geometry.surface else {
+            return None;
+        };
+        (plane.normal().dot(&axis).abs() > 1.0 - 1.0e-7).then_some(face)
+    };
+    let Some(bottom_cap_face) = cap_face_for(bottom_edge) else {
+        return Ok(None);
+    };
+    let Some(top_cap_face) = cap_face_for(top_edge) else {
+        return Ok(None);
+    };
+    if bottom_cap_face == top_cap_face {
+        return Ok(None);
+    }
+    for &edge in &selected {
+        if edge != bottom_edge && edge != top_edge {
+            return Ok(None);
+        }
+    }
+    let bottom_selected = selected.contains(&bottom_edge);
+    let top_selected = selected.contains(&top_edge);
+    if !bottom_selected && !top_selected {
+        return Ok(None);
+    }
+    let wall = RevolvedWall {
+        radius_bottom: arcs[0].1.radius(),
+        radius_top: arcs[1].1.radius(),
+        height,
+    };
+    let bottom_blend = if bottom_selected {
+        let section = rim_section(wall, false);
+        let (wall_distance, cap_distance) =
+            rim_distances(spec, wall_face, bottom_cap_face, &section, tol)?;
+        Some(if matches!(spec, BlendSpec::Fillet { .. }) {
+            RimBlend::Fillet {
+                radius: wall_distance,
+            }
+        } else {
+            RimBlend::Chamfer {
+                wall: wall_distance,
+                cap: cap_distance,
+            }
+        })
+    } else {
+        None
+    };
+    let top_blend = if top_selected {
+        let section = rim_section(wall, true);
+        let (wall_distance, cap_distance) =
+            rim_distances(spec, wall_face, top_cap_face, &section, tol)?;
+        Some(if matches!(spec, BlendSpec::Fillet { .. }) {
+            RimBlend::Fillet {
+                radius: wall_distance,
+            }
+        } else {
+            RimBlend::Chamfer {
+                wall: wall_distance,
+                cap: cap_distance,
+            }
+        })
+    } else {
+        None
+    };
+    let normal = arcs[0].1.normal();
+    let x_canonical = if normal.dot(&direction) > 0.0 {
+        bs_r
+    } else {
+        be_r
+    };
+    let y_canonical = direction
+        .cross(&x_canonical)
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate sector frame".to_string()))?;
+    if (x_canonical.cross(&y_canonical) - direction).norm() > 1.0e-6 {
+        return Ok(None);
+    }
+    let rotation = nalgebra::Matrix3::from_columns(&[x_canonical, y_canonical, direction]);
+    let transform = ocad_math::Rigid3::new(rotation, low_center.coords);
+    let canonical = build_revolved_sector_rim_blend(wall, bottom_span, bottom_blend, top_blend, t)?;
+    let result = ocad_build::transformed_body(&canonical, &transform);
+    validate_result(&result, t)?;
+    Ok(Some(result))
+}
+
+fn try_blend_revolved_sector_apex_rim(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    if selected.len() != 1
+        || body.topo().len_solids() != 1
+        || body.topo().len_shells() != 1
+        || body.topo().len_faces() != 4
+    {
+        return Ok(None);
+    }
+    let solid = body.solid(SolidId(0)).map_err(|_| BlendError::Missing)?;
+    if !solid.voids.is_empty() {
+        return Ok(None);
+    }
+    let shell_faces = body
+        .solid_faces(SolidId(0))
+        .map_err(|_| BlendError::Missing)?;
+    let mut wall_face = None;
+    let mut cone_support = None;
+    let mut planes = Vec::new();
+    for use_ in shell_faces {
+        let geometry = body.face(use_.face).map_err(|_| BlendError::Missing)?;
+        match &geometry.surface {
+            Surface::Plane(_) => planes.push(use_.face),
+            Surface::Cone(cone) if wall_face.is_none() && cone.semi_angle() > 0.0 => {
+                wall_face = Some(use_.face);
+                cone_support = Some(cone.clone());
+            }
+            _ => return Ok(None),
+        }
+    }
+    let (Some(wall_face), Some(cone)) = (wall_face, cone_support) else {
+        return Ok(None);
+    };
+    if planes.len() != 3 {
+        return Ok(None);
+    }
+    let scale = scale_of(body);
+    let tol = match_tol(t, scale);
+    let support = RevolvedSupport::Cone(cone);
+    let axis = support
+        .axis()
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate apex sector axis".to_string()))?;
+    let apex = support.axis_origin();
+    let plane_set: BTreeSet<FaceId> = planes.iter().copied().collect();
+    for &face in &planes {
+        let geometry = body.face(face).map_err(|_| BlendError::Missing)?;
+        let Surface::Plane(plane) = &geometry.surface else {
+            return Ok(None);
+        };
+        let alignment = plane.normal().dot(&axis).abs();
+        if alignment > 1.0 - 1.0e-7 || alignment < 1.0e-6 {
+            continue;
+        }
+        return Ok(None);
+    }
+    let wall_loops = body
+        .topo()
+        .face_loops(wall_face)
+        .ok_or(BlendError::Missing)?;
+    if wall_loops.len() != 1 || wall_loops[0].uses.len() != 4 {
+        return Ok(None);
+    }
+    let mut arc = None;
+    let mut lines = Vec::new();
+    let mut degenerate_count = 0usize;
+    let mut used = BTreeSet::new();
+    for edge_use in &wall_loops[0].uses {
+        if !used.insert(edge_use.edge) {
+            return Ok(None);
+        }
+        let geometry = body.edge(edge_use.edge).map_err(|_| BlendError::Missing)?;
+        if geometry.degenerated {
+            degenerate_count += 1;
+            continue;
+        }
+        match &geometry.curve {
+            Curve3::Circle(circle) => {
+                if arc.is_some()
+                    || geometry.range.1 <= geometry.range.0
+                    || (geometry.range.1 - geometry.range.0) >= std::f64::consts::TAU - tol
+                {
+                    return Ok(None);
+                }
+                arc = Some((edge_use.edge, circle.clone(), geometry.range));
+            }
+            Curve3::Line(_) => lines.push(edge_use.edge),
+            _ => return Ok(None),
+        }
+    }
+    let Some((bottom_edge, circle, range)) = arc else {
+        return Ok(None);
+    };
+    if lines.len() != 2 || degenerate_count != 1 {
+        return Ok(None);
+    }
+    let span = range.1 - range.0;
+    if span <= tol || span >= std::f64::consts::TAU - tol {
+        return Ok(None);
+    }
+    let relative = circle.center() - apex;
+    let axial = relative.dot(&axis);
+    let radial = relative - axis * axial;
+    if radial.norm() > tol
+        || circle.normal().dot(&axis).abs() < 1.0 - 1.0e-7
+        || circle.radius() <= tol
+    {
+        return Ok(None);
+    }
+    let Some(expected) = support.expected_radius(axial, tol) else {
+        return Ok(None);
+    };
+    if (circle.radius() - expected).abs() > tol {
+        return Ok(None);
+    }
+    let Some(&selected_edge) = selected.iter().next() else {
+        return Ok(None);
+    };
+    if selected_edge != bottom_edge {
+        return Ok(None);
+    }
+    let mut edge_faces: BTreeMap<EdgeId, BTreeSet<FaceId>> = BTreeMap::new();
+    for use_ in body
+        .solid_faces(SolidId(0))
+        .map_err(|_| BlendError::Missing)?
+    {
+        let loops = body
+            .topo()
+            .face_loops(use_.face)
+            .ok_or(BlendError::Missing)?;
+        for loop_ in loops {
+            for edge_use in &loop_.uses {
+                edge_faces
+                    .entry(edge_use.edge)
+                    .or_default()
+                    .insert(use_.face);
+            }
+        }
+    }
+    let Some(faces) = edge_faces.get(&bottom_edge) else {
+        return Ok(None);
+    };
+    if faces.len() != 2 || !faces.contains(&wall_face) {
+        return Ok(None);
+    }
+    let Some(cap_face) = faces.iter().copied().find(|&face| face != wall_face) else {
+        return Ok(None);
+    };
+    if !plane_set.contains(&cap_face) {
+        return Ok(None);
+    }
+    let cap_geometry = body.face(cap_face).map_err(|_| BlendError::Missing)?;
+    let Surface::Plane(cap_plane) = &cap_geometry.surface else {
+        return Ok(None);
+    };
+    if cap_plane.normal().dot(&axis).abs() < 1.0 - 1.0e-7 {
+        return Ok(None);
+    }
+    let low_center = circle.center();
+    let height_vec = apex - low_center;
+    let height = height_vec.norm();
+    if !height.is_finite() || height <= tol {
+        return Ok(None);
+    }
+    let direction = height_vec / height;
+    let low_point = Curve3::Circle(circle.clone())
+        .point(range.0)
+        .map_err(|_| BlendError::Missing)?;
+    let high_point = Curve3::Circle(circle.clone())
+        .point(range.1)
+        .map_err(|_| BlendError::Missing)?;
+    let radial_of = |point: Point3<f64>| -> Result<Vector3<f64>, BlendError> {
+        (point - low_center)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate apex rim radial".to_string()))
+    };
+    let start_radial = radial_of(low_point)?;
+    let end_radial = radial_of(high_point)?;
+    let normal = circle.normal();
+    let x_canonical = if normal.dot(&direction) > 0.0 {
+        start_radial
+    } else {
+        end_radial
+    };
+    let y_canonical = direction
+        .cross(&x_canonical)
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate apex sector frame".to_string()))?;
+    if (x_canonical.cross(&y_canonical) - direction).norm() > 1.0e-6 {
+        return Ok(None);
+    }
+    let wall = RevolvedWall {
+        radius_bottom: circle.radius(),
+        radius_top: 0.0,
+        height,
+    };
+    let section = rim_section(wall, false);
+    let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)?;
+    let blend = if matches!(spec, BlendSpec::Fillet { .. }) {
+        RimBlend::Fillet {
+            radius: wall_distance,
+        }
+    } else {
+        RimBlend::Chamfer {
+            wall: wall_distance,
+            cap: cap_distance,
+        }
+    };
+    let rotation = nalgebra::Matrix3::from_columns(&[x_canonical, y_canonical, direction]);
+    let transform = ocad_math::Rigid3::new(rotation, low_center.coords);
+    let canonical = build_revolved_sector_apex_rim_blend(wall, span, blend, t)?;
+    let result = ocad_build::transformed_body(&canonical, &transform);
+    validate_result(&result, t)?;
+    Ok(Some(result))
+}
+
+fn build_revolved_sector_apex_rim_blend(
+    wall: RevolvedWall,
+    angle: f64,
+    blend: RimBlend,
+    t: &Tolerances,
+) -> Result<Body, BlendError> {
+    let height = wall.height;
+    let radius_bottom = wall.radius_bottom;
+    let tol = match_tol(t, wall.scale());
+    if !angle.is_finite() || angle <= tol || angle >= std::f64::consts::TAU - 1.0e-9 {
+        return Err(BlendError::Degenerate(
+            "degenerate apex sector blend angle".to_string(),
+        ));
+    }
+    let (sin_a, cos_a) = wall.sin_cos_alpha();
+    let alpha = ocad_math::deterministic::atan2(-radius_bottom, height);
+    let (r_cap_bottom, z_wall_bottom, r_wall_bottom) = match blend {
+        RimBlend::Fillet { radius: r } => {
+            let cap_radius = radius_bottom - r * (1.0 - sin_a) / cos_a;
+            let wall_z = r * (1.0 - sin_a);
+            (cap_radius, wall_z, cap_radius + r * cos_a)
+        }
+        RimBlend::Chamfer { wall: wall_d, cap } => (
+            radius_bottom - cap,
+            wall_d * cos_a,
+            radius_bottom + wall_d * sin_a,
+        ),
+    };
+    if !(r_cap_bottom > tol && r_wall_bottom > tol) {
+        return Err(BlendError::InvalidInput(
+            "the blend size does not fit the apex cone".to_string(),
+        ));
+    }
+    if z_wall_bottom <= tol || z_wall_bottom >= height - tol {
+        return Err(BlendError::InvalidInput(
+            "the blend leaves no apex cone wall".to_string(),
+        ));
+    }
+    if (r_wall_bottom - wall.radius_at(z_wall_bottom)).abs() > tol {
+        return Err(BlendError::Degenerate(
+            "an apex blend contact left the cone wall".to_string(),
+        ));
+    }
+    let x = Vector3::new(1.0, 0.0, 0.0);
+    let y = Vector3::new(0.0, 1.0, 0.0);
+    let z = Vector3::new(0.0, 0.0, 1.0);
+    let radial =
+        |u: f64| x * ocad_math::deterministic::cos(u) + y * ocad_math::deterministic::sin(u);
+    let at = |r: f64, zz: f64, u: f64| Point3::from(radial(u) * r + z * zz);
+    let mut b = BodyBuilder::new();
+    let v_cb0 = b.add_vertex(at(r_cap_bottom, 0.0, 0.0));
+    let v_cb1 = b.add_vertex(at(r_cap_bottom, 0.0, angle));
+    let v_ab = b.add_vertex(Point3::origin());
+    let v_apex = b.add_vertex(Point3::new(0.0, 0.0, height));
+    let (v_wb0, v_wb1) = (
+        b.add_vertex(at(r_wall_bottom, z_wall_bottom, 0.0)),
+        b.add_vertex(at(r_wall_bottom, z_wall_bottom, angle)),
+    );
+    let add_arc = |b: &mut BodyBuilder,
+                   zz: f64,
+                   r: f64,
+                   start: VertexId,
+                   end: VertexId|
+     -> Result<EdgeId, BlendError> {
+        let circle = Circle3::try_new(Point3::new(0.0, 0.0, zz), x, y, r)
+            .map_err(|_| BlendError::Degenerate("degenerate apex sector arc".to_string()))?;
+        b.add_edge(Curve3::Circle(circle), (0.0, angle), start, end, t)
+            .map_err(map_build_error)
+    };
+    let add_line = |b: &mut BodyBuilder,
+                    start: VertexId,
+                    end: VertexId,
+                    p0: Point3<f64>,
+                    p1: Point3<f64>|
+     -> Result<EdgeId, BlendError> {
+        let delta = p1 - p0;
+        let length = delta.norm();
+        if length <= tol || !length.is_finite() {
+            return Err(BlendError::Degenerate(
+                "an apex sector edge has no length".to_string(),
+            ));
+        }
+        let line = Line3::try_new(p0, delta / length)
+            .map_err(|_| BlendError::Degenerate("degenerate apex sector line".to_string()))?;
+        b.add_edge(Curve3::Line(line), (0.0, length), start, end, t)
+            .map_err(map_build_error)
+    };
+    let e_bcap = add_arc(&mut b, 0.0, r_cap_bottom, v_cb0, v_cb1)?;
+    let e_wb = add_arc(&mut b, z_wall_bottom, r_wall_bottom, v_wb0, v_wb1)?;
+    let apex_edge = b.add_degenerated_edge(v_apex, t).map_err(map_build_error)?;
+    let e_wall_start = add_line(
+        &mut b,
+        v_wb0,
+        v_apex,
+        at(r_wall_bottom, z_wall_bottom, 0.0),
+        Point3::new(0.0, 0.0, height),
+    )?;
+    let e_wall_end = add_line(
+        &mut b,
+        v_wb1,
+        v_apex,
+        at(r_wall_bottom, z_wall_bottom, angle),
+        Point3::new(0.0, 0.0, height),
+    )?;
+    let e_brad_start = add_line(
+        &mut b,
+        v_ab,
+        v_cb0,
+        Point3::origin(),
+        at(r_cap_bottom, 0.0, 0.0),
+    )?;
+    let e_brad_end = add_line(
+        &mut b,
+        v_ab,
+        v_cb1,
+        Point3::origin(),
+        at(r_cap_bottom, 0.0, angle),
+    )?;
+    let e_axis = add_line(
+        &mut b,
+        v_ab,
+        v_apex,
+        Point3::origin(),
+        Point3::new(0.0, 0.0, height),
+    )?;
+    let add_blend_seam = |b: &mut BodyBuilder,
+                          u: f64,
+                          cap_vertex: VertexId,
+                          wall_vertex: VertexId|
+     -> Result<EdgeId, BlendError> {
+        let dir = radial(u);
+        match blend {
+            RimBlend::Fillet { radius: r } => {
+                let center = at(r_cap_bottom, r, u);
+                let circle = Circle3::try_new(center, dir, z, r).map_err(|_| {
+                    BlendError::Degenerate("degenerate apex sector seam".to_string())
+                })?;
+                b.add_edge(
+                    Curve3::Circle(circle),
+                    (1.5 * std::f64::consts::PI, std::f64::consts::TAU - alpha),
+                    cap_vertex,
+                    wall_vertex,
+                    t,
+                )
+                .map_err(map_build_error)
+            }
+            RimBlend::Chamfer { .. } => add_line(
+                b,
+                cap_vertex,
+                wall_vertex,
+                at(r_cap_bottom, 0.0, u),
+                at(r_wall_bottom, z_wall_bottom, u),
+            ),
+        }
+    };
+    let e_bseam_start = add_blend_seam(&mut b, 0.0, v_cb0, v_wb0)?;
+    let e_bseam_end = add_blend_seam(&mut b, angle, v_cb1, v_wb1)?;
+    let use_ = |edge: EdgeId, forward: bool| EdgeUse {
+        edge,
+        sense: if forward {
+            Sense::Forward
+        } else {
+            Sense::Reversed
+        },
+    };
+    let mut faces = Vec::new();
+    let bottom_plane = Plane::try_new(Point3::origin(), x, y)
+        .map_err(|_| BlendError::Degenerate("degenerate apex sector bottom".to_string()))?;
+    faces.push(
+        b.add_face(
+            Surface::Plane(bottom_plane),
+            false,
+            vec![Loop {
+                uses: vec![
+                    use_(e_brad_end, true),
+                    use_(e_bcap, false),
+                    use_(e_brad_start, false),
+                ],
+            }],
+            t,
+        )
+        .map_err(map_build_error)?,
+    );
+    let band_surface = match blend {
+        RimBlend::Fillet { radius: r } => Surface::Torus(
+            Torus::try_new(Point3::new(0.0, 0.0, r), x, y, z, r_cap_bottom, r)
+                .map_err(|_| BlendError::Degenerate("degenerate apex sector torus".to_string()))?,
+        ),
+        RimBlend::Chamfer { .. } => {
+            revolved_linear_surface(0.0, r_cap_bottom, z_wall_bottom, r_wall_bottom, tol)?
+        }
+    };
+    faces.push(
+        b.add_face(
+            band_surface,
+            true,
+            vec![Loop {
+                uses: vec![
+                    use_(e_wb, false),
+                    use_(e_bseam_start, false),
+                    use_(e_bcap, true),
+                    use_(e_bseam_end, true),
+                ],
+            }],
+            t,
+        )
+        .map_err(map_build_error)?,
+    );
+    let wall_surface = revolved_linear_surface(z_wall_bottom, r_wall_bottom, height, 0.0, tol)?;
+    faces.push(
+        b.add_face(
+            wall_surface,
+            true,
+            vec![Loop {
+                uses: vec![
+                    use_(e_wb, true),
+                    use_(e_wall_end, true),
+                    use_(apex_edge, true),
+                    use_(e_wall_start, false),
+                ],
+            }],
+            t,
+        )
+        .map_err(map_build_error)?,
+    );
+    let start_plane = Plane::try_new(Point3::origin(), x, z)
+        .map_err(|_| BlendError::Degenerate("degenerate apex sector start".to_string()))?;
+    faces.push(
+        b.add_face(
+            Surface::Plane(start_plane),
+            true,
+            vec![Loop {
+                uses: vec![
+                    use_(e_brad_start, true),
+                    use_(e_bseam_start, true),
+                    use_(e_wall_start, true),
+                    use_(e_axis, false),
+                ],
+            }],
+            t,
+        )
+        .map_err(map_build_error)?,
+    );
+    let end_radial = radial(angle);
+    let end_plane = Plane::try_new(Point3::origin(), end_radial, z)
+        .map_err(|_| BlendError::Degenerate("degenerate apex sector end".to_string()))?;
+    faces.push(
+        b.add_face(
+            Surface::Plane(end_plane),
+            false,
+            vec![Loop {
+                uses: vec![
+                    use_(e_axis, true),
+                    use_(e_wall_end, false),
+                    use_(e_bseam_end, false),
+                    use_(e_brad_end, false),
+                ],
+            }],
+            t,
+        )
+        .map_err(map_build_error)?,
+    );
+    let shell = b
+        .add_shell(
+            faces
+                .into_iter()
+                .map(|face| FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                })
+                .collect(),
+            t,
+        )
+        .map_err(map_build_error)?;
+    b.add_solid(shell).map_err(map_build_error)?;
+    Ok(b.build())
+}
+
+fn build_revolved_sector_rim_blend(
+    wall: RevolvedWall,
+    angle: f64,
+    bottom: Option<RimBlend>,
+    top: Option<RimBlend>,
+    t: &Tolerances,
+) -> Result<Body, BlendError> {
+    let height = wall.height;
+    let radius_bottom = wall.radius_bottom;
+    let radius_top = wall.radius_top;
+    let tol = match_tol(t, wall.scale());
+    if !angle.is_finite() || angle <= tol || angle >= std::f64::consts::TAU - 1.0e-9 {
+        return Err(BlendError::Degenerate(
+            "degenerate sector blend angle".to_string(),
+        ));
+    }
+    let (sin_a, cos_a) = wall.sin_cos_alpha();
+    let alpha = ocad_math::deterministic::atan2(radius_top - radius_bottom, height);
+    let mut z_wall_bottom = 0.0;
+    let mut r_wall_bottom = radius_bottom;
+    let mut r_cap_bottom = radius_bottom;
+    match bottom {
+        None => {}
+        Some(RimBlend::Fillet { radius: r }) => {
+            r_cap_bottom = radius_bottom - r * (1.0 - sin_a) / cos_a;
+            z_wall_bottom = r * (1.0 - sin_a);
+            r_wall_bottom = r_cap_bottom + r * cos_a;
+        }
+        Some(RimBlend::Chamfer { wall: wall_d, cap }) => {
+            r_cap_bottom = radius_bottom - cap;
+            z_wall_bottom = wall_d * cos_a;
+            r_wall_bottom = radius_bottom + wall_d * sin_a;
+        }
+    }
+    let mut z_wall_top = height;
+    let mut r_wall_top = radius_top;
+    let mut r_cap_top = radius_top;
+    match top {
+        None => {}
+        Some(RimBlend::Fillet { radius: r }) => {
+            r_cap_top = radius_top - r * (1.0 + sin_a) / cos_a;
+            z_wall_top = height - r * (1.0 + sin_a);
+            r_wall_top = r_cap_top + r * cos_a;
+        }
+        Some(RimBlend::Chamfer { wall: wall_d, cap }) => {
+            r_cap_top = radius_top - cap;
+            z_wall_top = height - wall_d * cos_a;
+            r_wall_top = radius_top - wall_d * sin_a;
+        }
+    }
+    if !(r_cap_bottom > tol && r_cap_top > tol) {
+        return Err(BlendError::InvalidInput(
+            "the blend size does not fit the revolved end radius".to_string(),
+        ));
+    }
+    if !(r_wall_bottom > tol && r_wall_top > tol) {
+        return Err(BlendError::InvalidInput(
+            "the blend size does not fit the revolved wall".to_string(),
+        ));
+    }
+    if z_wall_top - z_wall_bottom <= tol {
+        return Err(BlendError::InvalidInput(
+            "the blend size leaves no revolved wall".to_string(),
+        ));
+    }
+    if !z_wall_bottom.is_finite()
+        || !z_wall_top.is_finite()
+        || (r_wall_bottom - wall.radius_at(z_wall_bottom)).abs() > tol
+        || (r_wall_top - wall.radius_at(z_wall_top)).abs() > tol
+    {
+        return Err(BlendError::Degenerate(
+            "a blend contact left the revolved wall".to_string(),
+        ));
+    }
+    let x = Vector3::new(1.0, 0.0, 0.0);
+    let y = Vector3::new(0.0, 1.0, 0.0);
+    let z = Vector3::new(0.0, 0.0, 1.0);
+    let radial =
+        |u: f64| x * ocad_math::deterministic::cos(u) + y * ocad_math::deterministic::sin(u);
+    let at = |r: f64, zz: f64, u: f64| Point3::from(radial(u) * r + z * zz);
+    let mut b = BodyBuilder::new();
+    let v_cb0 = b.add_vertex(at(r_cap_bottom, 0.0, 0.0));
+    let v_cb1 = b.add_vertex(at(r_cap_bottom, 0.0, angle));
+    let v_ct0 = b.add_vertex(at(r_cap_top, height, 0.0));
+    let v_ct1 = b.add_vertex(at(r_cap_top, height, angle));
+    let v_ab = b.add_vertex(Point3::origin());
+    let v_at = b.add_vertex(Point3::new(0.0, 0.0, height));
+    let (v_wb0, v_wb1) = if bottom.is_some() {
+        (
+            b.add_vertex(at(r_wall_bottom, z_wall_bottom, 0.0)),
+            b.add_vertex(at(r_wall_bottom, z_wall_bottom, angle)),
+        )
+    } else {
+        (v_cb0, v_cb1)
+    };
+    let (v_wt0, v_wt1) = if top.is_some() {
+        (
+            b.add_vertex(at(r_wall_top, z_wall_top, 0.0)),
+            b.add_vertex(at(r_wall_top, z_wall_top, angle)),
+        )
+    } else {
+        (v_ct0, v_ct1)
+    };
+    let add_arc = |b: &mut BodyBuilder,
+                   zz: f64,
+                   r: f64,
+                   start: VertexId,
+                   end: VertexId|
+     -> Result<EdgeId, BlendError> {
+        let circle = Circle3::try_new(Point3::new(0.0, 0.0, zz), x, y, r)
+            .map_err(|_| BlendError::Degenerate("degenerate sector arc".to_string()))?;
+        b.add_edge(Curve3::Circle(circle), (0.0, angle), start, end, t)
+            .map_err(map_build_error)
+    };
+    let add_line = |b: &mut BodyBuilder,
+                    start: VertexId,
+                    end: VertexId,
+                    p0: Point3<f64>,
+                    p1: Point3<f64>|
+     -> Result<EdgeId, BlendError> {
+        let delta = p1 - p0;
+        let length = delta.norm();
+        if length <= tol || !length.is_finite() {
+            return Err(BlendError::Degenerate(
+                "a sector blend edge has no length".to_string(),
+            ));
+        }
+        let line = Line3::try_new(p0, delta / length)
+            .map_err(|_| BlendError::Degenerate("degenerate sector line".to_string()))?;
+        b.add_edge(Curve3::Line(line), (0.0, length), start, end, t)
+            .map_err(map_build_error)
+    };
+    let e_bcap = add_arc(&mut b, 0.0, r_cap_bottom, v_cb0, v_cb1)?;
+    let e_wb = if bottom.is_some() {
+        add_arc(&mut b, z_wall_bottom, r_wall_bottom, v_wb0, v_wb1)?
+    } else {
+        e_bcap
+    };
+    let e_tcap = add_arc(&mut b, height, r_cap_top, v_ct0, v_ct1)?;
+    let e_wt = if top.is_some() {
+        add_arc(&mut b, z_wall_top, r_wall_top, v_wt0, v_wt1)?
+    } else {
+        e_tcap
+    };
+    let e_wall_start = add_line(
+        &mut b,
+        v_wb0,
+        v_wt0,
+        at(r_wall_bottom, z_wall_bottom, 0.0),
+        at(r_wall_top, z_wall_top, 0.0),
+    )?;
+    let e_wall_end = add_line(
+        &mut b,
+        v_wb1,
+        v_wt1,
+        at(r_wall_bottom, z_wall_bottom, angle),
+        at(r_wall_top, z_wall_top, angle),
+    )?;
+    let e_brad_start = add_line(
+        &mut b,
+        v_ab,
+        v_cb0,
+        Point3::origin(),
+        at(r_cap_bottom, 0.0, 0.0),
+    )?;
+    let e_brad_end = add_line(
+        &mut b,
+        v_ab,
+        v_cb1,
+        Point3::origin(),
+        at(r_cap_bottom, 0.0, angle),
+    )?;
+    let e_trad_start = add_line(
+        &mut b,
+        v_at,
+        v_ct0,
+        Point3::new(0.0, 0.0, height),
+        at(r_cap_top, height, 0.0),
+    )?;
+    let e_trad_end = add_line(
+        &mut b,
+        v_at,
+        v_ct1,
+        Point3::new(0.0, 0.0, height),
+        at(r_cap_top, height, angle),
+    )?;
+    let e_axis = add_line(
+        &mut b,
+        v_ab,
+        v_at,
+        Point3::origin(),
+        Point3::new(0.0, 0.0, height),
+    )?;
+    let add_blend_seam = |b: &mut BodyBuilder,
+                          u: f64,
+                          cap_contact: (VertexId, f64),
+                          wall_contact: (VertexId, f64),
+                          blend: RimBlend,
+                          is_top: bool|
+     -> Result<EdgeId, BlendError> {
+        let cap_vertex = cap_contact.0;
+        let wall_vertex = wall_contact.0;
+        let dir = radial(u);
+        match blend {
+            RimBlend::Fillet { radius: r } => {
+                let center_z = if is_top { height - r } else { r };
+                let center_r = if is_top { r_cap_top } else { r_cap_bottom };
+                let center = at(center_r, center_z, u);
+                let circle = Circle3::try_new(center, dir, z, r).map_err(|_| {
+                    BlendError::Degenerate("degenerate sector fillet seam".to_string())
+                })?;
+                let range = if is_top {
+                    (std::f64::consts::TAU - alpha, 2.5 * std::f64::consts::PI)
+                } else {
+                    (1.5 * std::f64::consts::PI, std::f64::consts::TAU - alpha)
+                };
+                let (start, end) = if is_top {
+                    (wall_vertex, cap_vertex)
+                } else {
+                    (cap_vertex, wall_vertex)
+                };
+                b.add_edge(Curve3::Circle(circle), range, start, end, t)
+                    .map_err(map_build_error)
+            }
+            RimBlend::Chamfer { .. } => {
+                let p_cap = at(cap_contact.1, if is_top { height } else { 0.0 }, u);
+                let p_wall = at(
+                    wall_contact.1,
+                    if is_top { z_wall_top } else { z_wall_bottom },
+                    u,
+                );
+                if is_top {
+                    add_line(b, wall_vertex, cap_vertex, p_wall, p_cap)
+                } else {
+                    add_line(b, cap_vertex, wall_vertex, p_cap, p_wall)
+                }
+            }
+        }
+    };
+    let (e_bseam_start, e_bseam_end) = if let Some(blend) = bottom {
+        (
+            Some(add_blend_seam(
+                &mut b,
+                0.0,
+                (v_cb0, r_cap_bottom),
+                (v_wb0, r_wall_bottom),
+                blend,
+                false,
+            )?),
+            Some(add_blend_seam(
+                &mut b,
+                angle,
+                (v_cb1, r_cap_bottom),
+                (v_wb1, r_wall_bottom),
+                blend,
+                false,
+            )?),
+        )
+    } else {
+        (None, None)
+    };
+    let (e_tseam_start, e_tseam_end) = if let Some(blend) = top {
+        (
+            Some(add_blend_seam(
+                &mut b,
+                0.0,
+                (v_ct0, r_cap_top),
+                (v_wt0, r_wall_top),
+                blend,
+                true,
+            )?),
+            Some(add_blend_seam(
+                &mut b,
+                angle,
+                (v_ct1, r_cap_top),
+                (v_wt1, r_wall_top),
+                blend,
+                true,
+            )?),
+        )
+    } else {
+        (None, None)
+    };
+    let use_ = |edge: EdgeId, forward: bool| EdgeUse {
+        edge,
+        sense: if forward {
+            Sense::Forward
+        } else {
+            Sense::Reversed
+        },
+    };
+    let mut faces = Vec::new();
+    let bottom_plane = Plane::try_new(Point3::origin(), x, y)
+        .map_err(|_| BlendError::Degenerate("degenerate sector bottom cap".to_string()))?;
+    faces.push(
+        b.add_face(
+            Surface::Plane(bottom_plane),
+            false,
+            vec![Loop {
+                uses: vec![
+                    use_(e_brad_end, true),
+                    use_(e_bcap, false),
+                    use_(e_brad_start, false),
+                ],
+            }],
+            t,
+        )
+        .map_err(map_build_error)?,
+    );
+    if let Some(blend) = bottom {
+        let (Some(bseam_start), Some(bseam_end)) = (e_bseam_start, e_bseam_end) else {
+            return Err(BlendError::Degenerate(
+                "missing bottom sector blend seam".to_string(),
+            ));
+        };
+        let surface = match blend {
+            RimBlend::Fillet { radius: r } => Surface::Torus(
+                Torus::try_new(Point3::new(0.0, 0.0, r), x, y, z, r_cap_bottom, r)
+                    .map_err(|_| BlendError::Degenerate("degenerate sector torus".to_string()))?,
+            ),
+            RimBlend::Chamfer { .. } => {
+                revolved_linear_surface(0.0, r_cap_bottom, z_wall_bottom, r_wall_bottom, tol)?
+            }
+        };
+        faces.push(
+            b.add_face(
+                surface,
+                true,
+                vec![Loop {
+                    uses: vec![
+                        use_(e_wb, false),
+                        use_(bseam_start, false),
+                        use_(e_bcap, true),
+                        use_(bseam_end, true),
+                    ],
+                }],
+                t,
+            )
+            .map_err(map_build_error)?,
+        );
+    }
+    let wall_surface =
+        revolved_linear_surface(z_wall_bottom, r_wall_bottom, z_wall_top, r_wall_top, tol)?;
+    faces.push(
+        b.add_face(
+            wall_surface,
+            true,
+            vec![Loop {
+                uses: vec![
+                    use_(e_wb, true),
+                    use_(e_wall_end, true),
+                    use_(e_wt, false),
+                    use_(e_wall_start, false),
+                ],
+            }],
+            t,
+        )
+        .map_err(map_build_error)?,
+    );
+    if let Some(blend) = top {
+        let (Some(tseam_start), Some(tseam_end)) = (e_tseam_start, e_tseam_end) else {
+            return Err(BlendError::Degenerate(
+                "missing top sector blend seam".to_string(),
+            ));
+        };
+        let surface = match blend {
+            RimBlend::Fillet { radius: r } => Surface::Torus(
+                Torus::try_new(Point3::new(0.0, 0.0, height - r), x, y, z, r_cap_top, r)
+                    .map_err(|_| BlendError::Degenerate("degenerate sector torus".to_string()))?,
+            ),
+            RimBlend::Chamfer { .. } => {
+                revolved_linear_surface(z_wall_top, r_wall_top, height, r_cap_top, tol)?
+            }
+        };
+        faces.push(
+            b.add_face(
+                surface,
+                true,
+                vec![Loop {
+                    uses: vec![
+                        use_(e_tcap, false),
+                        use_(tseam_start, false),
+                        use_(e_wt, true),
+                        use_(tseam_end, true),
+                    ],
+                }],
+                t,
+            )
+            .map_err(map_build_error)?,
+        );
+    }
+    let top_plane = Plane::try_new(Point3::new(0.0, 0.0, height), x, y)
+        .map_err(|_| BlendError::Degenerate("degenerate sector top cap".to_string()))?;
+    faces.push(
+        b.add_face(
+            Surface::Plane(top_plane),
+            true,
+            vec![Loop {
+                uses: vec![
+                    use_(e_trad_start, true),
+                    use_(e_tcap, true),
+                    use_(e_trad_end, false),
+                ],
+            }],
+            t,
+        )
+        .map_err(map_build_error)?,
+    );
+    let start_plane = Plane::try_new(Point3::origin(), x, z)
+        .map_err(|_| BlendError::Degenerate("degenerate sector start plane".to_string()))?;
+    let mut start_uses = vec![use_(e_brad_start, true)];
+    if let Some(seam) = e_bseam_start {
+        start_uses.push(use_(seam, true));
+    }
+    start_uses.push(use_(e_wall_start, true));
+    if let Some(seam) = e_tseam_start {
+        start_uses.push(use_(seam, true));
+    }
+    start_uses.push(use_(e_trad_start, false));
+    start_uses.push(use_(e_axis, false));
+    faces.push(
+        b.add_face(
+            Surface::Plane(start_plane),
+            true,
+            vec![Loop { uses: start_uses }],
+            t,
+        )
+        .map_err(map_build_error)?,
+    );
+    let end_radial = radial(angle);
+    let end_plane = Plane::try_new(Point3::origin(), end_radial, z)
+        .map_err(|_| BlendError::Degenerate("degenerate sector end plane".to_string()))?;
+    let mut end_uses = vec![use_(e_axis, true), use_(e_trad_end, true)];
+    if let Some(seam) = e_tseam_end {
+        end_uses.push(use_(seam, false));
+    }
+    end_uses.push(use_(e_wall_end, false));
+    if let Some(seam) = e_bseam_end {
+        end_uses.push(use_(seam, false));
+    }
+    end_uses.push(use_(e_brad_end, false));
+    faces.push(
+        b.add_face(
+            Surface::Plane(end_plane),
+            false,
+            vec![Loop { uses: end_uses }],
+            t,
+        )
+        .map_err(map_build_error)?,
+    );
+    let shell = b
+        .add_shell(
+            faces
+                .into_iter()
+                .map(|face| FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                })
+                .collect(),
+            t,
+        )
+        .map_err(map_build_error)?;
+    b.add_solid(shell).map_err(map_build_error)?;
+    Ok(b.build())
+}
+
 fn blend_planar(
     body: &Body,
     edges: &[EdgeId],
@@ -11808,6 +13103,60 @@ mod cylinder_rim_tests {
         assert_eq!(both.topo().len_vertices(), 4);
         assert_eq!(both.topo().len_edges(), 7);
         assert_eq!(both.topo().len_faces(), 5);
+    }
+
+    #[test]
+    fn partial_revolution_rim_blends_match_the_sector_fraction() {
+        let t = Tolerances::spike();
+        let wall = RevolvedWall {
+            radius_bottom: 3.0,
+            radius_top: 3.0,
+            height: 5.0,
+        };
+        let r = 1.0;
+        let angle = 0.5 * std::f64::consts::PI;
+        let full = build_revolved_rim_blend(
+            wall,
+            Some(RimBlend::Fillet { radius: r }),
+            Some(RimBlend::Fillet { radius: r }),
+            &t,
+        )
+        .unwrap();
+        let sector = build_revolved_sector_rim_blend(
+            wall,
+            angle,
+            Some(RimBlend::Fillet { radius: r }),
+            Some(RimBlend::Fillet { radius: r }),
+            &t,
+        )
+        .unwrap();
+        validate_result(&sector, &t).unwrap();
+        let expected = volume(&full, &t) * angle / std::f64::consts::TAU;
+        let got = volume(&sector, &t);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "sector volume={got} expected={expected}"
+        );
+        assert_eq!(sector.topo().len_vertices(), 10);
+        assert_eq!(sector.topo().len_edges(), 15);
+        assert_eq!(sector.topo().len_faces(), 7);
+        let full_top =
+            build_revolved_rim_blend(wall, None, Some(RimBlend::Fillet { radius: r }), &t).unwrap();
+        let sector_top = build_revolved_sector_rim_blend(
+            wall,
+            angle,
+            None,
+            Some(RimBlend::Fillet { radius: r }),
+            &t,
+        )
+        .unwrap();
+        validate_result(&sector_top, &t).unwrap();
+        let expected_top = volume(&full_top, &t) * angle / std::f64::consts::TAU;
+        let got_top = volume(&sector_top, &t);
+        assert!(
+            (got_top - expected_top).abs() < 1e-6,
+            "sector top volume={got_top} expected={expected_top}"
+        );
     }
 
     #[test]

@@ -183,3 +183,26 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **结果**: 第二轮 44 ok / 173 failed / 9 skipped -> 本轮 **53 ok / 161 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
   `A5`–`A8`、`F6`、`V1`、`K6`、`P9`、`V9`；`wedge` 命令阻塞清零。
+
+## 8. 2026-12-20 第四轮: 部分回转楔体 rim 圆角
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **部分回转楔体 rim 引擎** (`ocad-modeling/src/blend.rs`): 新增
+  `try_blend_revolved_sector_rims` / `build_revolved_sector_rim_blend` 与顶点锥变体
+  `try_blend_revolved_sector_apex_rim` / `build_revolved_sector_apex_rim_blend`。
+  从 5 面柱/锥楔体或 4 面顶点锥楔体识别上下圆形 rim、支撑轴、角度跨度与子午端面；
+  滚动球接触半径/高度沿用完整回转 rim 构造的解析公式，fillet 使用同心 torus 带，
+  chamfer 使用线性锥/柱带，两侧子午平面精确截断，再以刚体变换映回原体。
+  参考本仓既有完整 rim 构造、cadrs `fillet.rs:1-30` 的闭合圆棱带描述、
+  springrep `sweep.rs:1240-1375` 的部分回转端盖与 OCCT
+  `ChFi3d_FilBuilder.cxx:197-232`；孤立 rim 直接用子午平面截断是相对通用
+  布尔/角点方案的有意简化，多选相邻棱的角点倒圆留给后续切片。
+- **锥台载体修复** (`ocad-draw/src/bodies.rs`): `cone_wedge_body` 在 `r2<r1`
+  时改为正半角、背离 apex 的轴与右手 `(x,-y,-z)` frame，与 `cone_body` /
+  `revolved_linear_surface` 一致；C3 保持通过。
+- **测试**: 新增 `partial_revolution_rim_blends_match_the_sector_fraction`
+  校验 90° sector 与完整 rim 体积比例（双 rim 与单 rim）及 V10/E15/F7 拓扑。
+- **结果**: 第三轮 53 ok / 161 failed / 12 skipped -> 本轮 **57 ok / 157 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
+  `B2`、`C1`、`C5`、`C9`。
