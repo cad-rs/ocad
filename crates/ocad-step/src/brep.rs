@@ -6901,6 +6901,25 @@ impl MappedFile {
                     out.extend(local);
                 }
             }
+            // Mapped items outside the product chain still place their
+            // source geometry: instantiate each once and cover its mapped
+            // representation so the fallback below does not emit the
+            // source items untransformed as well.
+            for mapped in &self.mappings.mapped_items {
+                if covered.contains(&mapped.entity_id) {
+                    continue;
+                }
+                let mut placed = Vec::new();
+                self.append_mapped_bodies(mapped, t, &mut Vec::new(), &mut placed)?;
+                out.extend(placed);
+                let mut ids = Vec::new();
+                self.cover_items_with_mappings(&[mapped.entity_id], &mut ids, &mut Vec::new());
+                for id in ids {
+                    if !covered.contains(&id) {
+                        covered.push(id);
+                    }
+                }
+            }
             // The product chain can miss the geometry on files whose product
             // structure is incomplete: shape representations only carry a
             // subset of the records, leaving solids and shell models that no
@@ -10086,6 +10105,64 @@ ENDSEC;\nEND-ISO-10303-21;\n",
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn fallback_instantiation_applies_mapped_item_transforms() {
+        let text = QUAD_SHELLS
+            .replace("#39=SHELL_BASED_SURFACE_MODEL('',(#37));\n", "")
+            .replace("#40=BREP_WITH_VOIDS('',#36,(#37));\n", "")
+            .replace("#41=PRODUCT('p1','Part One','desc',());\n", "")
+            .replace("#42=PRODUCT_DEFINITION_FORMATION('','',#41);\n", "")
+            .replace("#43=PRODUCT_DEFINITION('','',#42,$);\n", "")
+            .replace("#44=PRODUCT_DEFINITION_SHAPE('','',#43);\n", "")
+            .replace("#46=SHAPE_DEFINITION_REPRESENTATION(#44,#45);\n", "")
+            .replace(
+                "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n",
+                "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n\
+#50=AXIS2_PLACEMENT_3D('',#1,#9,#10);\n\
+#51=REPRESENTATION_MAP(#50,#45);\n\
+#52=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#53=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#52,2.,*);\n\
+#54=MAPPED_ITEM('inst',#51,#53);\n\
+#55=SHAPE_REPRESENTATION('ASM',(#54),$);\n",
+            );
+        let file = parse_text(&text);
+        assert!(file.assembly.products.is_empty());
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let (min, max) = body_bounds(&bodies[0]);
+        assert!((min - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(12.0, 2.0, 0.0)).norm() < 1e-9, "{max:?}");
+    }
+
+    #[test]
+    fn fallback_instantiation_maps_loose_geometric_sets() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#3=POLYLINE('',(#1,#2));\n\
+#4=GEOMETRIC_CURVE_SET('',(#3));\n\
+#5=SHAPE_REPRESENTATION('src',(#4),$);\n\
+#6=DIRECTION('',(0.,0.,1.));\n\
+#7=DIRECTION('',(1.,0.,0.));\n\
+#8=AXIS2_PLACEMENT_3D('',#1,#6,#7);\n\
+#9=REPRESENTATION_MAP(#8,#5);\n\
+#10=CARTESIAN_POINT('',(5.,0.,0.));\n\
+#11=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#10,2.,*);\n\
+#12=MAPPED_ITEM('inst',#9,#11);\n\
+#13=SHAPE_REPRESENTATION('out',(#12),$);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert!(file.assembly.products.is_empty());
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].topo().len_edges(), 1);
+        let (min, max) = body_bounds(&bodies[0]);
+        assert!((min - Point3::new(5.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(9.0, 0.0, 0.0)).norm() < 1e-9, "{max:?}");
     }
 
     #[test]
