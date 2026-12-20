@@ -5246,6 +5246,32 @@ impl GeometryMapper {
         };
         let transform = self.replica_transform(operator_id)?;
         let replicated = self.replicate_surface(&parent, transform, 0)?;
+        let window_scale = match &parent {
+            MappedSurface::Revolution { basis, .. } => (
+                1.0,
+                self.mapped_curve_of(*basis)
+                    .map(|curve| mapped_curve_parameter_scale(&curve, transform.scale))
+                    .unwrap_or(1.0),
+            ),
+            MappedSurface::Extrusion { basis, .. } => (
+                self.mapped_curve_of(*basis)
+                    .map(|curve| mapped_curve_parameter_scale(&curve, transform.scale))
+                    .unwrap_or(1.0),
+                transform.scale,
+            ),
+            _ => (1.0, 1.0),
+        };
+        if let Some((u1, u2, v1, v2)) = self.file.model.surface_window(parent_id) {
+            self.file.model.surface_windows.insert(
+                id,
+                (
+                    u1 * window_scale.0,
+                    u2 * window_scale.0,
+                    v1 * window_scale.1,
+                    v2 * window_scale.1,
+                ),
+            );
+        }
         if self.file.model.surface_flipped(parent_id) {
             self.file.model.flipped_surfaces.insert(id);
         }
@@ -6008,19 +6034,34 @@ pub(crate) fn project_curve3(
     hint: Option<f64>,
 ) -> Option<f64> {
     let (lo, hi) = curve.domain();
-    let mut best_t;
-    let (search_lo, search_hi) = if lo.is_finite() && hi.is_finite() {
-        (lo, hi)
-    } else {
-        let hint = hint?;
-        (hint - 10.0, hint + 10.0)
-    };
-    best_t = search_lo;
-    let mut best_distance = f64::INFINITY;
     if lo.is_finite() && hi.is_finite() {
+        return project_curve3_in_range(curve, p, lo, hi);
+    }
+    let hint = hint?;
+    let (search_lo, search_hi) = (hint - 10.0, hint + 10.0);
+    let best_distance = (curve.point(hint).ok()? - p).norm();
+    refine_curve3_parameter(curve, p, search_lo, search_hi, hint, best_distance)
+}
+
+/// Closest parameter of `p` on `curve` restricted to `[lo, hi]`. Used when a
+/// trimmed carrier's window lies outside the basis curve's own domain (for
+/// example a circle window crossing the seam above one turn).
+pub(crate) fn project_curve3_in_range(
+    curve: &ocad_brep::Curve3,
+    p: Point3<f64>,
+    lo: f64,
+    hi: f64,
+) -> Option<f64> {
+    if !(lo.is_finite() && hi.is_finite()) || hi < lo {
+        return None;
+    }
+    let span = hi - lo;
+    let mut best_t = lo;
+    let mut best_distance = f64::INFINITY;
+    if span > 0.0 {
         const STEPS: usize = 64;
         for index in 0..=STEPS {
-            let t = search_lo + (search_hi - search_lo) * index as f64 / STEPS as f64;
+            let t = lo + span * index as f64 / STEPS as f64;
             let distance = (curve.point(t).ok()? - p).norm();
             if distance < best_distance {
                 best_distance = distance;
@@ -6028,9 +6069,20 @@ pub(crate) fn project_curve3(
             }
         }
     } else {
-        best_t = hint?;
-        best_distance = (curve.point(best_t).ok()? - p).norm();
+        best_distance = (curve.point(lo).ok()? - p).norm();
     }
+    refine_curve3_parameter(curve, p, lo, hi, best_t, best_distance)
+}
+
+fn refine_curve3_parameter(
+    curve: &ocad_brep::Curve3,
+    p: Point3<f64>,
+    search_lo: f64,
+    search_hi: f64,
+    mut best_t: f64,
+    mut best_distance: f64,
+) -> Option<f64> {
+    let span = search_hi - search_lo;
     let mut t = best_t;
     for _ in 0..24 {
         let point = curve.point(t).ok()?;
@@ -6041,14 +6093,18 @@ pub(crate) fn project_curve3(
         if slope.abs() < 1e-30 {
             break;
         }
-        let delta = (g / slope).clamp(-(search_hi - search_lo), search_hi - search_lo);
+        let delta = if span > 0.0 {
+            (g / slope).clamp(-span, span)
+        } else {
+            0.0
+        };
         t = (t - delta).clamp(search_lo, search_hi);
         let distance = (curve.point(t).ok()? - p).norm();
         if distance <= best_distance {
             best_distance = distance;
             best_t = t;
         }
-        if delta.abs() < 1e-14 * (search_hi - search_lo).max(1.0) {
+        if delta.abs() < 1e-14 * span.max(1.0) {
             break;
         }
     }
@@ -7864,6 +7920,55 @@ geometric_representation_item&rational_b_spline_surface&representation_item&surf
             }
             other => panic!("expected sphere, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn surface_replicas_propagate_and_scale_trim_windows() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=RECTANGULAR_TRIMMED_SURFACE('',#5,0.,2.,0.,1.,.T.,.T.);\n\
+#7=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#8=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#7,*,*);\n\
+#9=SURFACE_REPLICA('',#6,#8);\n\
+#10=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#11=DIRECTION('',(1.,0.,0.));\n\
+#12=VECTOR('',#11,1.);\n\
+#13=LINE('',#10,#12);\n\
+#14=AXIS1_PLACEMENT('',#10,#2);\n\
+#15=SURFACE_OF_REVOLUTION('',#13,#14);\n\
+#16=RECTANGULAR_TRIMMED_SURFACE('',#15,0.,1.5707963267948966,0.,3.,.T.,.T.);\n\
+#17=CARTESIAN_POINT('',(5.,0.,0.));\n\
+#18=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#17,2.,*);\n\
+#19=SURFACE_REPLICA('',#16,#18);\n\
+#20=DIRECTION('',(0.,1.,0.));\n\
+#21=VECTOR('',#20,1.);\n\
+#22=LINE('',#1,#21);\n\
+#23=DIRECTION('',(0.,0.,1.));\n\
+#24=VECTOR('',#23,2.);\n\
+#25=SURFACE_OF_LINEAR_EXTRUSION('',#22,#24);\n\
+#26=RECTANGULAR_TRIMMED_SURFACE('',#25,0.,1.,0.,1.5,.T.,.T.);\n\
+#27=SURFACE_REPLICA('',#26,#18);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(file.surface_window(6), Some((0.0, 2.0, 0.0, 1.0)));
+        assert_eq!(file.surface_window(9), Some((0.0, 2.0, 0.0, 1.0)));
+        let Some(MappedSurface::Plane(plane)) = file.model.surface(9) else {
+            panic!("expected replicated plane");
+        };
+        assert!((plane.origin() - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let close = |value: f64, expected: f64| (value - expected).abs() < 1e-12;
+        let (u1, u2, v1, v2) = file.surface_window(19).expect("revolution window");
+        assert!(close(u1, 0.0) && close(u2, half_pi), "{u1} {u2}");
+        assert!(close(v1, 0.0) && close(v2, 6.0), "{v1} {v2}");
+        let (u1, u2, v1, v2) = file.surface_window(27).expect("extrusion window");
+        assert!(close(u1, 0.0) && close(u2, 2.0), "{u1} {u2}");
+        assert!(close(v1, 0.0) && close(v2, 6.0), "{v1} {v2}");
     }
 
     #[test]
