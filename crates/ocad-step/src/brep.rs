@@ -9687,14 +9687,18 @@ ENDSEC;\nEND-ISO-10303-21;\n",
 #9=VERTEX_POINT('',#8);\n\
 #10=SURFACE_CURVE('',#5,(),.CURVE_3D.);\n\
 #11=EDGE_CURVE('',#7,#9,#10,.T.);\n\
+#12=BOUNDED_SURFACE_CURVE('',#5,(),.CURVE_3D.);\n\
+#13=EDGE_CURVE('',#7,#9,#12,.T.);\n\
 ENDSEC;\nEND-ISO-10303-21;\n",
         );
-        let ec = file.edge_curves.iter().find(|e| e.id == 11).unwrap();
-        let assembled = assemble_edge(&file, ec, &Tolerances::spike()).unwrap();
-        assert!(matches!(assembled.curve, Curve3::Circle(_)));
-        assert!((assembled.range.0 - 0.0).abs() < 1e-12);
-        assert!((assembled.range.1 - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
-        assert!(assembled.gap < 1e-12);
+        for id in [11u64, 13] {
+            let ec = file.edge_curves.iter().find(|e| e.id == id).unwrap();
+            let assembled = assemble_edge(&file, ec, &Tolerances::spike()).unwrap();
+            assert!(matches!(assembled.curve, Curve3::Circle(_)));
+            assert!((assembled.range.0 - 0.0).abs() < 1e-12);
+            assert!((assembled.range.1 - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+            assert!(assembled.gap < 1e-12);
+        }
     }
 
     #[test]

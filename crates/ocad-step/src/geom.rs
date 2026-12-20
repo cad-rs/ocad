@@ -1073,11 +1073,26 @@ pub struct VertexPointRecord {
     pub point: u64,
 }
 
+/// Subtype of a `SURFACE_CURVE` record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceCurveKind {
+    /// Plain `SURFACE_CURVE`.
+    Surface,
+    /// `SEAM_CURVE`.
+    Seam,
+    /// `INTERSECTION_CURVE`.
+    Intersection,
+    /// `BOUNDED_SURFACE_CURVE`.
+    BoundedSurface,
+}
+
 /// Structure record for `SURFACE_CURVE` (and its attribute-less subtypes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurfaceCurveRecord {
     /// Entity id.
     pub id: u64,
+    /// Subtype.
+    pub kind: SurfaceCurveKind,
     /// 3D basis curve.
     pub curve_3d: u64,
     /// Associated geometry: pcurve or surface references.
@@ -1173,15 +1188,21 @@ pub struct PolylineRecord {
     pub points: Vec<u64>,
 }
 
-/// Structure record for `COMPOSITE_CURVE_SEGMENT`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Structure record for `COMPOSITE_CURVE_SEGMENT` and
+/// `REPARAMETRISED_COMPOSITE_CURVE_SEGMENT`.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompositeSegmentRecord {
     /// Entity id.
     pub id: u64,
-    /// Referenced parent curve (a curve, surface curve or pcurve).
-    pub parent_curve: u64,
+    /// Continuity transition to the next segment.
+    pub transition: TransitionCode,
     /// Whether the segment runs along the parent curve's own sense.
     pub same_sense: bool,
+    /// Referenced parent curve (a curve, surface curve or pcurve).
+    pub parent_curve: u64,
+    /// Segment parameter length in millimetres for a reparametrised
+    /// segment; `None` for a plain segment.
+    pub param_length_mm: Option<f64>,
 }
 
 /// Structure record for `COMPOSITE_CURVE`, its boundary-curve subtypes and
@@ -2100,8 +2121,10 @@ impl GeometryMapper {
             self.map_offset_curve_2d(id, &params)
         } else if has("polyline") && simple {
             self.record_polyline(id, &params)
+        } else if has("reparametrised_composite_curve_segment") && simple {
+            self.record_composite_segment(id, &params, true)
         } else if has("composite_curve_segment") && simple {
-            self.record_composite_segment(id, &params)
+            self.record_composite_segment(id, &params, false)
         } else if simple
             && (has("composite_curve")
                 || has("boundary_curve")
@@ -2258,8 +2281,21 @@ impl GeometryMapper {
             self.record_oriented_edge(id, &params)
         } else if has("vertex_point") && simple {
             self.record_vertex_point(id, &params)
-        } else if has("surface_curve") || has("seam_curve") || has("intersection_curve") {
-            self.record_surface_curve(id, &params)
+        } else if has("surface_curve")
+            || has("seam_curve")
+            || has("intersection_curve")
+            || has("bounded_surface_curve")
+        {
+            let kind = if has("seam_curve") {
+                SurfaceCurveKind::Seam
+            } else if has("intersection_curve") {
+                SurfaceCurveKind::Intersection
+            } else if has("bounded_surface_curve") {
+                SurfaceCurveKind::BoundedSurface
+            } else {
+                SurfaceCurveKind::Surface
+            };
+            self.record_surface_curve(id, &params, kind)
         } else if has("pcurve") && simple {
             self.record_pcurve(id, &params)
         } else if has("definitional_representation") && simple {
@@ -2290,14 +2326,35 @@ impl GeometryMapper {
         Ok(())
     }
 
-    fn record_composite_segment(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
-        // (transition, same_sense, parent_curve)
+    fn record_composite_segment(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        reparametrised: bool,
+    ) -> Result<(), Skip> {
+        // (transition, same_sense, parent_curve[, param_length])
+        let transition = transition_code(params.first())?;
         let same_sense = boolean(params.get(1))?;
         let parent_curve = ref_id(params.get(2))?;
+        let param_length_mm = if reparametrised {
+            let raw = num(params
+                .get(3)
+                .ok_or(Skip::Bad("composite segment parameter length"))?)
+            .map_err(|_| Skip::Bad("composite segment parameter length"))?;
+            let converted = raw * self.units.length_to_mm;
+            if !raw.is_finite() || raw <= 0.0 || !converted.is_finite() {
+                return Err(Skip::Bad("composite segment parameter length"));
+            }
+            Some(converted)
+        } else {
+            None
+        };
         self.file.composite_segments.push(CompositeSegmentRecord {
             id,
-            parent_curve,
+            transition,
             same_sense,
+            parent_curve,
+            param_length_mm,
         });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -2349,23 +2406,8 @@ impl GeometryMapper {
         // `SURFACE_PATCH` is a `FOUNDED_ITEM` with no name attribute:
         // (parent_surface, u_transition, v_transition, u_sense, v_sense).
         let parent_surface = ref_id(params.first())?;
-        let transition = |at: usize| -> Result<TransitionCode, Skip> {
-            let token = match params.get(at) {
-                Some(Param::Enumeration(token)) => token.to_ascii_uppercase(),
-                _ => return Err(Skip::Bad("surface patch transition is not an enumeration")),
-            };
-            match token.as_str() {
-                "DISCONTINUOUS" => Ok(TransitionCode::Discontinuous),
-                "CONTINUOUS" => Ok(TransitionCode::Continuous),
-                "CONT_SAME_GRADIENT" => Ok(TransitionCode::ContSameGradient),
-                "CONT_SAME_GRADIENT_SAME_CURVATURE" => {
-                    Ok(TransitionCode::ContSameGradientSameCurvature)
-                }
-                _ => Err(Skip::Bad("surface patch transition is not recognized")),
-            }
-        };
-        let u_transition = transition(1)?;
-        let v_transition = transition(2)?;
+        let u_transition = transition_code(params.get(1))?;
+        let v_transition = transition_code(params.get(2))?;
         let u_sense = boolean(params.get(3))?;
         let v_sense = boolean(params.get(4))?;
         self.file.surface_patches.push(SurfacePatchRecord {
@@ -5063,14 +5105,23 @@ impl GeometryMapper {
         Ok(())
     }
 
-    fn record_surface_curve(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
+    fn record_surface_curve(
+        &mut self,
+        id: u64,
+        params: &[Param],
+        kind: SurfaceCurveKind,
+    ) -> Result<(), Skip> {
         let curve_3d = ref_id(params.get(1))?;
         let associated = list(params.get(2))?
             .iter()
             .map(|p| ref_id(Some(p)))
             .collect::<Result<Vec<u64>, _>>()?;
+        if associated.len() > 2 {
+            return Err(Skip::Bad("surface curve has too many associated items"));
+        }
         self.file.surface_curves.push(SurfaceCurveRecord {
             id,
+            kind,
             curve_3d,
             associated,
         });
@@ -6359,6 +6410,20 @@ pub(crate) fn boolean(p: Option<&Param>) -> Result<bool, ParamAccess> {
     }
 }
 
+fn transition_code(p: Option<&Param>) -> Result<TransitionCode, Skip> {
+    let token = match p {
+        Some(Param::Enumeration(token)) => token.to_ascii_uppercase(),
+        _ => return Err(Skip::Bad("transition code is not an enumeration")),
+    };
+    match token.as_str() {
+        "DISCONTINUOUS" => Ok(TransitionCode::Discontinuous),
+        "CONTINUOUS" => Ok(TransitionCode::Continuous),
+        "CONT_SAME_GRADIENT" => Ok(TransitionCode::ContSameGradient),
+        "CONT_SAME_GRADIENT_SAME_CURVATURE" => Ok(TransitionCode::ContSameGradientSameCurvature),
+        _ => Err(Skip::Bad("transition code is not recognized")),
+    }
+}
+
 /// Knot multiplicities (integers) and knot values, validated pairwise.
 fn mult_list(p: &Param) -> Result<Vec<i64>, ParamAccess> {
     match p {
@@ -6773,6 +6838,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #13=PCURVE('',#12,#10);\n\
 #14=SURFACE_CURVE('',#5,(#13),.PCURVE_S1.);\n\
 #15=SEAM_CURVE('',#5,(#13),.PCURVE_S1.);\n\
+#16=BOUNDED_SURFACE_CURVE('',#5,(#13),.PCURVE_S1.);\n\
+#17=INTERSECTION_CURVE('',#5,(#13),.PCURVE_S1.);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
         let file = parse_text(text).unwrap();
         assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
@@ -6797,19 +6864,33 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             vec![
                 SurfaceCurveRecord {
                     id: 14,
+                    kind: SurfaceCurveKind::Surface,
                     curve_3d: 5,
                     associated: vec![13],
                 },
                 SurfaceCurveRecord {
                     id: 15,
+                    kind: SurfaceCurveKind::Seam,
+                    curve_3d: 5,
+                    associated: vec![13],
+                },
+                SurfaceCurveRecord {
+                    id: 16,
+                    kind: SurfaceCurveKind::BoundedSurface,
+                    curve_3d: 5,
+                    associated: vec![13],
+                },
+                SurfaceCurveRecord {
+                    id: 17,
+                    kind: SurfaceCurveKind::Intersection,
                     curve_3d: 5,
                     associated: vec![13],
                 },
             ]
         );
-        // Both surface-curve subtypes resolve to their 3D basis curve under
-        // their own id, and the pcurve chain reaches the 2D circle.
-        for id in [14u64, 15] {
+        // Every surface-curve subtype resolves to its 3D basis curve under
+        // its own id, and the pcurve chain reaches the 2D circle.
+        for id in [14u64, 15, 16, 17] {
             let Some(MappedCurve::Circle(circle)) = file.model.curve(id) else {
                 panic!("surface curve #{id} did not resolve");
             };
@@ -6825,6 +6906,71 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         assert_eq!(circle.center(), Point2::new(2.0, 3.0));
         assert!((circle.radius() - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn composite_segments_keep_transitions_and_reparametrised_lengths() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CIRCLE('',#4,10.);\n\
+#6=COMPOSITE_CURVE_SEGMENT(.DISCONTINUOUS.,.T.,#5);\n\
+#7=COMPOSITE_CURVE_SEGMENT(.CONT_SAME_GRADIENT.,.F.,#5);\n\
+#8=REPARAMETRISED_COMPOSITE_CURVE_SEGMENT(.CONT_SAME_GRADIENT_SAME_CURVATURE.,.T.,#5,2.5);\n\
+#9=COMPOSITE_CURVE_SEGMENT(.BOGUS.,.T.,#5);\n\
+#10=COMPOSITE_CURVE_SEGMENT(1,.T.,#5);\n\
+#11=REPARAMETRISED_COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#5,0.);\n\
+#12=REPARAMETRISED_COMPOSITE_CURVE_SEGMENT(.CONTINUOUS.,.T.,#5,1.E400);\n\
+#13=SURFACE_CURVE('',#5,(#90,#91,#92),.CURVE_3D.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.surface_curves.is_empty());
+        assert_eq!(
+            file.composite_segments,
+            vec![
+                CompositeSegmentRecord {
+                    id: 6,
+                    transition: TransitionCode::Discontinuous,
+                    same_sense: true,
+                    parent_curve: 5,
+                    param_length_mm: None,
+                },
+                CompositeSegmentRecord {
+                    id: 7,
+                    transition: TransitionCode::ContSameGradient,
+                    same_sense: false,
+                    parent_curve: 5,
+                    param_length_mm: None,
+                },
+                CompositeSegmentRecord {
+                    id: 8,
+                    transition: TransitionCode::ContSameGradientSameCurvature,
+                    same_sense: true,
+                    parent_curve: 5,
+                    param_length_mm: Some(2.5),
+                },
+            ]
+        );
+        assert_eq!(
+            file.skip_reasons.get("transition code is not recognized"),
+            Some(&1)
+        );
+        assert_eq!(
+            file.skip_reasons
+                .get("transition code is not an enumeration"),
+            Some(&1)
+        );
+        assert_eq!(
+            file.skip_reasons.get("composite segment parameter length"),
+            Some(&2)
+        );
+        assert_eq!(
+            file.skip_reasons
+                .get("surface curve has too many associated items"),
+            Some(&1)
+        );
     }
 
     #[test]
@@ -7980,6 +8126,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             file.surface_curves,
             vec![SurfaceCurveRecord {
                 id: 13,
+                kind: SurfaceCurveKind::Surface,
                 curve_3d: 9,
                 associated: vec![14]
             }]
@@ -8473,8 +8620,10 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             file.composite_segments,
             vec![CompositeSegmentRecord {
                 id: 8,
-                parent_curve: 7,
+                transition: TransitionCode::Continuous,
                 same_sense: false,
+                parent_curve: 7,
+                param_length_mm: None,
             }]
         );
         assert_eq!(

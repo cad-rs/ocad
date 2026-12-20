@@ -41,6 +41,7 @@ const READ: &[&str] = &[
     "surface_curve",
     "seam_curve",
     "intersection_curve",
+    "bounded_surface_curve",
     "b_spline_curve_with_knots",
     "rational_b_spline_curve",
     "uniform_curve",
@@ -65,6 +66,8 @@ const READ: &[&str] = &[
     "polyline",
     "composite_curve",
     "composite_curve_segment",
+    "reparametrised_composite_curve_segment",
+    "composite_curve_on_surface",
     "curve_bounded_surface",
     "surface_patch",
     "rectangular_composite_surface",
@@ -838,6 +841,7 @@ fn family_of(keyword: &str) -> &'static str {
         "surface_curve",
         "seam_curve",
         "intersection_curve",
+        "bounded_surface_curve",
         "b_spline_curve_with_knots",
         "rational_b_spline_curve",
         "uniform_curve",
@@ -869,6 +873,8 @@ fn family_of(keyword: &str) -> &'static str {
         "degenerate_pcurve",
         "composite_curve",
         "composite_curve_segment",
+        "reparametrised_composite_curve_segment",
+        "composite_curve_on_surface",
         "curve_bounded_surface",
         "surface_patch",
         "rectangular_composite_surface",
@@ -1551,6 +1557,18 @@ mod tests {
             (Status::Read, "geometry")
         );
         assert_eq!(classify("composite_curve"), (Status::Read, "geometry"));
+        assert_eq!(
+            classify("composite_curve_on_surface"),
+            (Status::Read, "geometry")
+        );
+        assert_eq!(
+            classify("reparametrised_composite_curve_segment"),
+            (Status::Read, "geometry")
+        );
+        assert_eq!(
+            classify("bounded_surface_curve"),
+            (Status::Read, "geometry")
+        );
         assert_eq!(classify("boolean_result"), (Status::Read, "geometry"));
         assert_eq!(
             classify("constructive_geometry_representation"),

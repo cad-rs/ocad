@@ -119,9 +119,10 @@ pub use geom::{
     OrientedEdgeRecord, OrientedFaceRecord, OrientedShellRecord, PcurveRecord, PolyLoopRecord,
     RectangularCompositeSurfaceRecord, RevolvedAreaSolidRecord, RevolvedFaceSolidRecord,
     ShellBasedWireframeModelRecord, ShellModelRecord, ShellRecord, SolidRecord, SolidReplicaRecord,
-    SurfaceCurveRecord, SurfaceCurveSweptAreaSolidRecord, SurfaceCurveSweptFaceSolidRecord,
-    SurfacePatchRecord, TransitionCode, VertexLoopRecord, VertexPointRecord, VertexShellRecord,
-    WireShellRecord, WireframeRepresentationKind, WireframeRepresentationRecord,
+    SurfaceCurveKind, SurfaceCurveRecord, SurfaceCurveSweptAreaSolidRecord,
+    SurfaceCurveSweptFaceSolidRecord, SurfacePatchRecord, TransitionCode, VertexLoopRecord,
+    VertexPointRecord, VertexShellRecord, WireShellRecord, WireframeRepresentationKind,
+    WireframeRepresentationRecord,
 };
 pub use kinematics::{
     ContextDependentKinematicLinkRecord, KinematicActuation, KinematicAnalysis, KinematicComponent,
