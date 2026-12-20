@@ -769,6 +769,18 @@ fn conic_scale(uf: f64, vf: f64) -> Option<f64> {
     Some(uf.abs())
 }
 
+/// The parameter scale of a 2D carrier under the axis-aligned map. Only
+/// parabolas have a length parameter; a trimmed or offset wrapper inherits
+/// its basis's scale.
+fn pcurve_parameter_scale(curve: &Curve2, uf: f64, vf: f64) -> Option<f64> {
+    match curve {
+        Curve2::Parabola(_) => conic_scale(uf, vf),
+        Curve2::Trimmed(trimmed) => pcurve_parameter_scale(&trimmed.basis, uf, vf),
+        Curve2::Offset(offset) => pcurve_parameter_scale(&offset.basis, uf, vf),
+        _ => Some(1.0),
+    }
+}
+
 pub(crate) fn transform_pcurve(
     curve: &Curve2,
     uf: f64,
@@ -908,11 +920,12 @@ pub(crate) fn transform_pcurve(
         Curve2::Trimmed(trimmed) => {
             let lo = trimmed.u1.min(trimmed.u2);
             let hi = trimmed.u1.max(trimmed.u2);
+            let parameter_scale = pcurve_parameter_scale(&trimmed.basis, uf, vf)?;
             let basis = transform_pcurve(&trimmed.basis, uf, us, vf, vs, (lo, hi))?;
             Some(Curve2::Trimmed(Box::new(TrimmedCurve2 {
                 basis,
-                u1: trimmed.u1,
-                u2: trimmed.u2,
+                u1: trimmed.u1 * parameter_scale,
+                u2: trimmed.u2 * parameter_scale,
                 sense: trimmed.sense,
             })))
         }
@@ -8747,6 +8760,22 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             basis: Curve2::Circle(circle.clone()),
             distance: 1.25,
         }));
+        let trimmed_parabola = Curve2::Trimmed(Box::new(TrimmedCurve2 {
+            basis: Curve2::Parabola(parabola.clone()),
+            u1: -0.5,
+            u2: 0.8,
+            sense: true,
+        }));
+        let parabola_offset = Curve2::Offset(Box::new(OffsetCurve2 {
+            basis: Curve2::Parabola(parabola.clone()),
+            distance: 0.75,
+        }));
+        let trimmed_offset = Curve2::Trimmed(Box::new(TrimmedCurve2 {
+            basis: parabola_offset.clone(),
+            u1: -0.4,
+            u2: 0.6,
+            sense: false,
+        }));
         let transforms: [(f64, f64); 5] = [
             (-1.0, 1.0),
             (1.0, -1.0),
@@ -8800,6 +8829,48 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 assert!(
                     (got - expected).norm() < 1e-9,
                     "offset ({uf},{vf}) t={t}: {got:?} vs {expected:?}"
+                );
+            }
+            let moved = transform_pcurve(&trimmed_parabola, uf, us, vf, vs, (0.0, 1.0))
+                .expect("reflected trimmed parabola pcurve");
+            let Curve2::Trimmed(trimmed) = &moved else {
+                panic!("expected trimmed parabola, got {moved:?}");
+            };
+            assert!(
+                (trimmed.u1 + 0.5 * scale).abs() < 1e-12
+                    && (trimmed.u2 - 0.8 * scale).abs() < 1e-12
+                    && trimmed.sense,
+                "trimmed parabola window {}..{}",
+                trimmed.u1,
+                trimmed.u2
+            );
+            for tau in [-0.3, 0.2, 0.7] {
+                let expected = map(parabola.point(tau), uf, vf);
+                let got = moved.point(scale * tau);
+                assert!(
+                    (got - expected).norm() < 1e-9,
+                    "trimmed parabola ({uf},{vf}) t={tau}: {got:?} vs {expected:?}"
+                );
+            }
+            let moved = transform_pcurve(&trimmed_offset, uf, us, vf, vs, (0.0, 1.0))
+                .expect("reflected trimmed offset parabola pcurve");
+            let Curve2::Trimmed(trimmed) = &moved else {
+                panic!("expected trimmed offset parabola, got {moved:?}");
+            };
+            assert!(
+                (trimmed.u1 + 0.4 * scale).abs() < 1e-12
+                    && (trimmed.u2 - 0.6 * scale).abs() < 1e-12
+                    && !trimmed.sense,
+                "trimmed offset window {}..{}",
+                trimmed.u1,
+                trimmed.u2
+            );
+            for tau in [-0.2, 0.3] {
+                let expected = map(parabola_offset.point(tau), uf, vf);
+                let got = moved.point(scale * tau);
+                assert!(
+                    (got - expected).norm() < 1e-9,
+                    "trimmed offset parabola ({uf},{vf}) t={tau}: {got:?} vs {expected:?}"
                 );
             }
         }
