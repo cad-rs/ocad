@@ -417,6 +417,9 @@
 
 - **多环平面面顶点倒角补充 (2026-12-20)**: cadrs `classify.rs:371-395,234-300` 以全环 polygon 奇偶包含处理带孔面, `fillet.rs` 顶点/孔面逻辑覆盖多环; springrep `sew.rs:740-790,1440-1480` 逐面逐环重建并保持环序. 本仓复用第十片 `FaceRec{loops,polygons,outer}` 多环结构把 `vertex_chamfer` 从单环扩展到带直边内环的平面多环体: 全环收集/顶点过渡查找/逐环重建并恢复 outer 掩码, 孔环与未改边原样复制; 新增矩形通孔板外角顶点切角精确体积测试.
 
+
+- **球面-回转壁同轴圆棱边补充 (2026-12-20)**: cadrs `rim_blend.rs:47-180,1100-1185` 的 `Meridian` 对 Sphere 圆与 Cylinder/Cone 直线做偏移/求交, `rim_chamfer_at` 定义曲面等距倒角取 rim 半径圆与面子午线交点; springrep `rolling.rs:850-1042,950-1050` 的 `Ring` 对 Sphere+Cylinder/Cone 等同轴回转面保存子午中心/接触与环面主半径/任意管弧; SolidCore `fillet_exact/class.rs:1540-1625` 用 `Meridian::Line`/`Meridian::Circle` 与 `circle_offset_meridian` 分类同轴偏移交点. 本仓据此新增 `try_blend_sphere_revolved_rim`: 球面偏移圆与圆柱/圆锥偏移线求交过滤多根, 球面接缝大圆与回转壁直线接缝分别裁短, 生成环面/回转线性倒角带; 新增手工圆柱-浅球冠体凸连接棱边圆角/倒角 Pappus 精确体积测试.
+
 2. **精度分两层是共识**：
    - **精确类（G-01 必须有）**：平面/平面直边→圆柱或平面倒角；平面/圆柱（含边界圆/直边条件）→环面/圆柱；平面/圆锥→有理二次/四次曲面；同轴回转、平行圆柱、球/柱/锥等闭式类。OCCT 用 `ChFiKPart_*` 逐组合解析；SolidCore 用 Dahl–Krasauskas 分类表统一生成精确有理面；cadrs/springrep/geop 对圆柱/环面/平面等闭式直建。
    - **通用层**：滚动球/倒角站位 + 沿链自适应布站 + 截面带构造。OCCT 用 `BRepBlend_AppSurf`（AppDef 拟合）；cadrs/springrep/geop 用**跨截面精确有理二次弧 + 沿链插值/蒙皮成有理 B-spline（横向 2 次、纵向 3 次）**，并在站位间中点按偏差加站；SolidCore 更进一步把面存成“定义 + 认证 B-spline 网”，用区间/Krawczyk 证明误差界 ε，只有导出时才展平。

@@ -4,7 +4,8 @@
 //! blends (O-401/O-402: constant-radius fillets, chamfers and vertex
 //! cuts on planar straight-edged solids, circular rims of coaxial
 //! cylinder, cone-frustum and apex-cone solids, and circular plane-revolved
-//! coaxial wall-pair and plane-sphere rims on general solids) in [`blend`].
+//! coaxial wall-pair, sphere-revolved and plane-sphere rims on general solids)
+//! in [`blend`].
 //!
 //! Kernel crate: pure computation (chapter 6, rule 4). Operations are
 //! non-destructive: inputs are immutable, the result is a new [`Body`]
