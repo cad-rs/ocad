@@ -263,3 +263,18 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **结果**: 第六轮 64 ok / 150 failed / 12 skipped -> 本轮 **68 ok / 146 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
   `W6`、`W8`、`W9`、`X2`。
+
+## 12. 2026-12-20 第八轮: 曲面体上的平面-平面直棱边圆角
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **平面-平面直棱局部补丁** (`ocad-modeling/src/blend.rs::try_blend_developable_line`):
+  新增 `Plane`+`Plane` 偏置截面解 `v = k/(1+n0·n1)·(n0+n1)`，复用既有局部裁剪与
+  解析圆柱圆角面重建；对含曲面面的实体不再因 `blend_planar` 只接受全平面体而退回
+  不精确布尔回退；全平面实体仍优先平面引擎，含曲面面的实体使用该局部补丁。
+  参考现有 planar blend 截面公式与 cadrs `fillet_prism.rs`。
+- **测试**: 新增 `cylinder_wedge_axis_plane_fillet_matches_reference_area`
+  (B4 面积 44956.6)。
+- **结果**: 第七轮 68 ok / 146 failed / 12 skipped -> 本轮 **75 ok / 139 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
+  `S1`、`S3`、`S4`、`S9`、`T3`、`T9`、`X3`。

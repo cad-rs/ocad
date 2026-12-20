@@ -478,6 +478,20 @@ mod tests {
     use crate::shapes::explode;
 
     #[test]
+    fn cylinder_wedge_axis_plane_fillet_matches_reference_area() {
+        let body =
+            crate::bodies::cylinder_wedge_body(50.0, 100.0, 270.0 * std::f64::consts::PI / 180.0)
+                .unwrap();
+        let out = ocad_modeling::fillet(&body, &[EdgeId(8)], 10.0, &crate::bodies::t()).unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&out, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 44956.6).abs() < 44956.6 * 1.0e-3,
+            "area={area} expected 44956.6"
+        );
+    }
+
+    #[test]
     fn partial_cylinder_wedge_seam_fillet_matches_reference_area() {
         let body =
             crate::bodies::cylinder_wedge_body(50.0, 100.0, 270.0 * std::f64::consts::PI / 180.0)

@@ -531,7 +531,7 @@ fn blend_dispatch(
     if let Some(result) = try_blend_revolved_sector_profile_rims(body, edges, spec, t)? {
         return Ok(result);
     }
-    if let Some(result) = try_blend_developable_line(body, edges, spec, t)? {
+    if let Some(result) = try_blend_developable_line(body, edges, spec, t, false)? {
         return Ok(result);
     }
     if let Some(result) = try_blend_apex_cone_rim(body, edges, spec, t)? {
@@ -560,6 +560,24 @@ fn blend_dispatch(
     }
     if let Some(result) = try_blend_sphere_sphere_rim(body, edges, spec, t)? {
         return Ok(result);
+    }
+    let all_planar = body.topo().len_solids() == 1
+        && body.solid_faces(SolidId(0)).is_ok_and(|faces| {
+            faces.iter().all(|use_| {
+                body.face(use_.face)
+                    .is_ok_and(|geometry| matches!(geometry.surface, Surface::Plane(_)))
+            })
+        });
+    if all_planar {
+        match blend_planar(body, edges, spec, t) {
+            Ok(result) => return Ok(result),
+            Err(planar_error) => {
+                if let Some(result) = try_blend_developable_line(body, edges, spec, t, true)? {
+                    return Ok(result);
+                }
+                return Err(planar_error);
+            }
+        }
     }
     blend_planar(body, edges, spec, t)
 }
@@ -11362,10 +11380,16 @@ fn solve_developable_center(
             let rail1 = q1 + (v - q1) * (*r1 / rc1);
             rails = [rail0, rail1];
         }
-        _ => {
-            return Err(BlendError::Unsupported(
-                "straight blends need two planes or cylinders".to_string(),
-            ));
+        (DevelopableLineFace::Plane { normal: n0 }, DevelopableLineFace::Plane { normal: n1 }) => {
+            let dot = n0.dot(n1).clamp(-1.0, 1.0);
+            let denominator = 1.0 + dot;
+            if denominator.abs() <= 1.0e-9 {
+                return Err(BlendError::Unsupported(
+                    "parallel straight blend faces are not supported".to_string(),
+                ));
+            }
+            v = (n0 + n1) * (k / denominator);
+            rails = [v - k * n0, v - k * n1];
         }
     }
     Ok((v, rails))
@@ -11432,6 +11456,7 @@ fn try_blend_developable_line(
     edges: &[EdgeId],
     spec: BlendSpec,
     t: &Tolerances,
+    allow_planar_planes: bool,
 ) -> Result<Option<Body>, BlendError> {
     let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
     if selected.len() != 1 || body.topo().len_solids() != 1 || body.topo().len_shells() != 1 {
@@ -11504,11 +11529,19 @@ fn try_blend_developable_line(
     let (Some(info0), Some(info1)) = (info0, info1) else {
         return Ok(None);
     };
-    if matches!(info0.kind, DevelopableLineFace::Plane { .. })
+    if !allow_planar_planes
+        && matches!(info0.kind, DevelopableLineFace::Plane { .. })
         && matches!(info1.kind, DevelopableLineFace::Plane { .. })
     {
-        return Ok(None);
+        let all_planar = shell_faces.iter().all(|use_| {
+            body.face(use_.face)
+                .is_ok_and(|geometry| matches!(geometry.surface, Surface::Plane(_)))
+        });
+        if all_planar {
+            return Ok(None);
+        }
     }
+
     let c1 = info1.outward.dot(&info0.interior);
     let c2 = info0.outward.dot(&info1.interior);
     let convex = if c1 < -1.0e-6 && c2 < -1.0e-6 {
