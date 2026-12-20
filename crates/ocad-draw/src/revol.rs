@@ -301,17 +301,6 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
                     .point(mid)
                     .is_ok_and(|pm| on_axis(pm, origin, axis))
                 {
-                    if !full {
-                        let base_edge = ensure_base_edge(
-                            &base,
-                            &mut builder,
-                            &mut vpool,
-                            &mut base_v,
-                            &mut base_edges,
-                            edge,
-                        )?;
-                        top_edges.insert(edge, base_edge);
-                    }
                     continue;
                 }
             }
@@ -382,10 +371,22 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
                 continue;
             }
 
+            let analytic = analytic_revolution_surface(&geometry.curve, origin, axis);
+            let side_is_plane = matches!(analytic, Some(Surface::Plane(_)));
             let v0 = base_vertex(&base, &mut builder, &mut vpool, &mut base_v, start)?;
             let v1 = base_vertex(&base, &mut builder, &mut vpool, &mut base_v, end)?;
-            let side_start = make_arc(p0, v0, &mut builder, &mut vpool, &mut arc_edges)?;
-            let side_end = make_arc(p1, v1, &mut builder, &mut vpool, &mut arc_edges)?;
+            let skip_start_arc = side_is_plane && on_axis(p0, origin, axis);
+            let skip_end_arc = side_is_plane && on_axis(p1, origin, axis);
+            let side_start = if skip_start_arc {
+                None
+            } else {
+                Some(make_arc(p0, v0, &mut builder, &mut vpool, &mut arc_edges)?)
+            };
+            let side_end = if skip_end_arc {
+                None
+            } else {
+                Some(make_arc(p1, v1, &mut builder, &mut vpool, &mut arc_edges)?)
+            };
             let base_edge = ensure_base_edge(
                 &base,
                 &mut builder,
@@ -404,7 +405,7 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
                 &mut top_edges,
                 edge,
             )?;
-            let surface = match analytic_revolution_surface(&geometry.curve, origin, axis) {
+            let surface = match analytic {
                 Some(surface) => surface,
                 None => Surface::Revolution(
                     RevolutionSurface::try_new(geometry.curve.clone(), origin, axis)
@@ -421,49 +422,70 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
                 .derivatives(uv.0, uv.1)
                 .map_err(|e| format!("revol: {e}"))?;
             let sense = du.cross(&dv).dot(&outward_normal) >= 0.0;
-            let uses = if full {
-                vec![
-                    EdgeUse {
-                        edge: side_start,
-                        sense: Sense::Forward,
-                    },
-                    EdgeUse {
-                        edge: base_edge,
-                        sense: Sense::Forward,
-                    },
-                    EdgeUse {
+            let mut uses = Vec::with_capacity(4);
+            if let Some(side_start) = side_start {
+                uses.push(EdgeUse {
+                    edge: side_start,
+                    sense: Sense::Forward,
+                });
+            }
+            if full {
+                uses.push(EdgeUse {
+                    edge: base_edge,
+                    sense: Sense::Forward,
+                });
+                if let Some(side_end) = side_end {
+                    uses.push(EdgeUse {
                         edge: side_end,
                         sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: base_edge,
-                        sense: Sense::Reversed,
-                    },
-                ]
+                    });
+                }
+                uses.push(EdgeUse {
+                    edge: base_edge,
+                    sense: Sense::Reversed,
+                });
             } else {
-                vec![
-                    EdgeUse {
-                        edge: side_start,
-                        sense: Sense::Forward,
-                    },
-                    EdgeUse {
-                        edge: top_edge,
-                        sense: Sense::Forward,
-                    },
-                    EdgeUse {
+                uses.push(EdgeUse {
+                    edge: top_edge,
+                    sense: Sense::Forward,
+                });
+                if let Some(side_end) = side_end {
+                    uses.push(EdgeUse {
                         edge: side_end,
                         sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: base_edge,
-                        sense: Sense::Reversed,
-                    },
-                ]
-            };
+                    });
+                }
+                uses.push(EdgeUse {
+                    edge: base_edge,
+                    sense: Sense::Reversed,
+                });
+            }
             let face_id = builder
                 .add_face(surface, sense, vec![Loop { uses }], &t())
                 .map_err(|e| format!("revol: {e}"))?;
             out_faces.push(face_id);
+        }
+    }
+
+    if face_geometry.is_some() {
+        for lp in &loops {
+            for use_ in &lp.uses {
+                let edge = use_.edge;
+                if base_edges.contains_key(&edge) {
+                    continue;
+                }
+                let base_edge = ensure_base_edge(
+                    &base,
+                    &mut builder,
+                    &mut vpool,
+                    &mut base_v,
+                    &mut base_edges,
+                    edge,
+                )?;
+                if !full {
+                    top_edges.insert(edge, base_edge);
+                }
+            }
         }
     }
 

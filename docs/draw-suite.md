@@ -345,3 +345,16 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **结果**: 第十一轮 85 ok / 129 failed / 12 skipped -> 本轮 **85 ok / 129 failed /
   12 skipped** (无回归；`G3` 从选错曲线边推进到正确 top line 边及面积差)。
 
+## 17. 2026-12-20 第十三轮: revolver 边序对齐参考
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **轴边延迟** (`ocad-draw/src/revol.rs`): 位于轴线的 profile 边不在 sweep
+  阶段提前创建 base 边，改在 walls 之后、caps 之前按 profile 环序补建并共享
+  top/base 边，对齐参考 `explode E` 中轴边在侧壁边之后的位置。
+- **平面径向侧壁无退化边**: 回转面为 `Surface::Plane` 的径向边在轴线端点省略
+  退化弧边，直接闭合 base/top/outer arc；非平面回转面轴线端点保留退化弧边。
+- **测试**: `ocad-draw --lib` 173 passed。
+- **结果**: 第十二轮 85 ok / 129 failed / 12 skipped -> 本轮 **85 ok / 129 failed /
+  12 skipped** (无回归；`H4/H5` 选到参考 axis 边并推进到布尔回退缺口)。
+
