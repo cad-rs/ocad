@@ -1297,6 +1297,12 @@ pub struct TessellatedFaceRecord {
     /// Linear triangles in zero-based mesh-node indices, parallel to
     /// `triangles` when `point_index` is non-empty; empty otherwise.
     pub node_triangles: Vec<[u32; 3]>,
+    /// `COMPLEX_TRIANGULATED_FACE` triangle strips as zero-based mesh-node
+    /// indices; empty for simple and cubic faces.
+    pub strips: Vec<Vec<u32>>,
+    /// `COMPLEX_TRIANGULATED_FACE` triangle fans as zero-based mesh-node
+    /// indices; empty for simple and cubic faces.
+    pub fans: Vec<Vec<u32>>,
     /// Optional linked face or surface entity.
     pub geometric_link: Option<u64>,
 }
@@ -2742,6 +2748,8 @@ impl GeometryMapper {
         let mut normals = Vec::new();
         let mut point_index = Vec::new();
         let mut node_triangles = Vec::new();
+        let mut strips_raw = Vec::new();
+        let mut fans_raw = Vec::new();
         if cubic {
             for row in tessellated_rows(params.get(5))? {
                 if row.len() != 10 {
@@ -2840,12 +2848,33 @@ impl GeometryMapper {
                 Ok(())
             };
             if complex {
-                for strip in strips.unwrap_or_default() {
+                let to_nodes = |rows: &[Vec<usize>]| -> Result<Vec<Vec<u32>>, Skip> {
+                    let mut out = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let mut converted = Vec::with_capacity(row.len());
+                        for &corner in row {
+                            let zero = corner
+                                .checked_sub(1)
+                                .ok_or(Skip::Bad("tessellated corner index"))?;
+                            converted.push(
+                                u32::try_from(zero)
+                                    .map_err(|_| Skip::Bad("tessellated corner index"))?,
+                            );
+                        }
+                        out.push(converted);
+                    }
+                    Ok(out)
+                };
+                let strips = strips.unwrap_or_default();
+                let fans = fans.unwrap_or_default();
+                strips_raw = to_nodes(&strips)?;
+                fans_raw = to_nodes(&fans)?;
+                for strip in strips {
                     for triangle in triangle_strip_indices(&strip) {
                         push_triangle(triangle)?;
                     }
                 }
-                for fan in fans.unwrap_or_default() {
+                for fan in fans {
                     for k in 2..fan.len() {
                         push_triangle([fan[0], fan[k - 1], fan[k]])?;
                     }
@@ -2866,6 +2895,8 @@ impl GeometryMapper {
             normals,
             point_index,
             node_triangles,
+            strips: strips_raw,
+            fans: fans_raw,
             geometric_link,
         });
         self.built.insert(id, Built::Other);
@@ -8498,6 +8529,16 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(face(2), vec![[0, 2, 1], [0, 1, 3]]);
         assert_eq!(face(3), vec![[0, 1, 2], [2, 1, 3], [0, 1, 2]]);
         assert_eq!(face(4), vec![[0, 3, 2], [2, 3, 1]]);
+        let record = |id: u64| {
+            file.tessellated_faces
+                .iter()
+                .find(|face| face.id == id)
+                .unwrap()
+        };
+        assert_eq!(record(3).strips, vec![vec![0, 1, 2, 3]]);
+        assert_eq!(record(3).fans, vec![vec![0, 1, 2]]);
+        assert_eq!(record(4).strips, vec![vec![3, 0, 1, 2]]);
+        assert!(record(4).fans.is_empty());
         assert_eq!(
             file.tessellated_shapes,
             vec![
