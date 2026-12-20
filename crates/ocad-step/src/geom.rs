@@ -3326,17 +3326,25 @@ impl GeometryMapper {
 
     fn map_point(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let coords = list(params.get(1))?;
-        let point = match coords.len() {
+        let mut values = Vec::with_capacity(coords.len());
+        for coord in coords {
+            let value = num(coord)?;
+            if !value.is_finite() {
+                return Err(Skip::Bad("non-finite coordinate"));
+            }
+            values.push(value);
+        }
+        let point = match values.as_slice() {
             // 2D points are pcurve parameters, not lengths (the reference
             // leaves them in the surface's own parameter space).
-            2 => MappedPoint::P2(Point2::new(num(&coords[0])?, num(&coords[1])?)),
-            3 => {
+            [x, y] => MappedPoint::P2(Point2::new(*x, *y)),
+            [x, y, z] => {
                 let f = self.units.length_to_mm;
-                MappedPoint::P3(Point3::new(
-                    num(&coords[0])? * f,
-                    num(&coords[1])? * f,
-                    num(&coords[2])? * f,
-                ))
+                let scaled = [x * f, y * f, z * f];
+                if scaled.iter().any(|value| !value.is_finite()) {
+                    return Err(Skip::Bad("non-finite coordinate"));
+                }
+                MappedPoint::P3(Point3::new(scaled[0], scaled[1], scaled[2]))
             }
             _ => return Err(Skip::Bad("point with unsupported dimension")),
         };
@@ -3690,17 +3698,31 @@ impl GeometryMapper {
         let direction = match ratios.len() {
             2 => {
                 let v = Vector2::new(num(&ratios[0])?, num(&ratios[1])?);
-                if v.norm() < 1e-12 {
+                if !v.iter().all(|value| value.is_finite()) {
+                    return Err(Skip::Bad("non-finite direction"));
+                }
+                let norm = v.norm();
+                if !norm.is_finite() {
+                    return Err(Skip::Bad("non-finite direction"));
+                }
+                if norm < 1e-12 {
                     return Err(Skip::Bad("zero-length direction"));
                 }
-                MappedDirection::D2(v.normalize())
+                MappedDirection::D2(v / norm)
             }
             3 => {
                 let v = Vector3::new(num(&ratios[0])?, num(&ratios[1])?, num(&ratios[2])?);
-                if v.norm() < 1e-12 {
+                if !v.iter().all(|value| value.is_finite()) {
+                    return Err(Skip::Bad("non-finite direction"));
+                }
+                let norm = v.norm();
+                if !norm.is_finite() {
+                    return Err(Skip::Bad("non-finite direction"));
+                }
+                if norm < 1e-12 {
                     return Err(Skip::Bad("zero-length direction"));
                 }
-                MappedDirection::D3(v.normalize())
+                MappedDirection::D3(v / norm)
             }
             _ => return Err(Skip::Bad("direction with unsupported dimension")),
         };
@@ -3720,7 +3742,13 @@ impl GeometryMapper {
         // Only 3D vector magnitudes are lengths; 2D vectors live in a
         // surface's parameter space and keep their file values.
         let magnitude = match direction {
-            MappedDirection::D3(_) => magnitude * self.units.length_to_mm,
+            MappedDirection::D3(_) => {
+                let scaled = magnitude * self.units.length_to_mm;
+                if !scaled.is_finite() {
+                    return Err(Skip::Bad("non-finite vector magnitude"));
+                }
+                scaled
+            }
             MappedDirection::D2(_) => magnitude,
         };
         self.built.insert(
@@ -6810,6 +6838,45 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let file = run(&[dir(1, 0.0, 0.0, 0.0)]).unwrap();
         assert!(file.model.direction(1).is_none());
         assert_eq!(file.skip_reasons.get("zero-length direction"), Some(&1));
+    }
+
+    #[test]
+    fn non_finite_coordinates_and_directions_are_rejected() {
+        let point = |id: u64, values: Vec<f64>| Entity {
+            id,
+            keyword: "cartesian_point".into(),
+            params: vec![
+                Param::Str(String::new()),
+                Param::List(values.into_iter().map(r).collect()),
+            ],
+        };
+        let direction = |id: u64, values: Vec<f64>| Entity {
+            id,
+            keyword: "direction".into(),
+            params: vec![
+                Param::Str(String::new()),
+                Param::List(values.into_iter().map(r).collect()),
+            ],
+        };
+        let file = run(&[
+            point(1, vec![f64::NAN, 0.0, 0.0]),
+            point(2, vec![0.0, f64::INFINITY, 0.0]),
+            point(3, vec![f64::NAN, 1.0]),
+            direction(4, vec![f64::NAN, 0.0, 0.0]),
+            direction(5, vec![0.0, f64::INFINITY, 1.0]),
+            direction(6, vec![1.0e308, 1.0e308, 0.0]),
+            dir(7, 0.0, 0.0, 1.0),
+        ])
+        .unwrap();
+        for id in 1..=3 {
+            assert!(file.model.point(id).is_none(), "point {id}");
+        }
+        for id in 4..=6 {
+            assert!(file.model.direction(id).is_none(), "direction {id}");
+        }
+        assert!(file.model.direction(7).is_some());
+        assert_eq!(file.skip_reasons.get("non-finite coordinate"), Some(&3));
+        assert_eq!(file.skip_reasons.get("non-finite direction"), Some(&3));
     }
 
     #[test]
