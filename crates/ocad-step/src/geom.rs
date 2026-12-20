@@ -4489,6 +4489,9 @@ impl GeometryMapper {
         if let Some(transform) = self.file.model.surface_transform(basis) {
             self.file.model.surface_transforms.insert(id, transform);
         }
+        if let Some(window) = self.file.model.surface_window(basis) {
+            self.file.model.surface_windows.insert(id, window);
+        }
         self.built.insert(
             id,
             Built::Surface(MappedSurface::Offset { basis, distance }),
@@ -5156,6 +5159,13 @@ impl GeometryMapper {
         id
     }
 
+    fn synthetic_surface_id(&mut self, surface: MappedSurface) -> u64 {
+        let id = self.next_synthetic;
+        self.next_synthetic = self.next_synthetic.saturating_add(1);
+        self.built.insert(id, Built::Surface(surface));
+        id
+    }
+
     fn replica_operator_axis(
         &mut self,
         slot: Option<&Param>,
@@ -5311,7 +5321,10 @@ impl GeometryMapper {
                     .unwrap_or(1.0),
                 scale,
             ),
-            MappedSurface::Offset { .. } => (1.0, 1.0),
+            MappedSurface::Offset { basis, .. } => self
+                .surface_of(*basis)
+                .map(|basis_surface| self.surface_replica_parameter_scaling(&basis_surface, scale))
+                .unwrap_or((1.0, 1.0)),
         }
     }
 
@@ -5432,7 +5445,16 @@ impl GeometryMapper {
                     magnitude: magnitude * scale,
                 }
             }
-            MappedSurface::Offset { .. } => return Err(Skip::UnsupportedGeometry),
+            MappedSurface::Offset { basis, distance } => {
+                let basis_surface = self.surface_of(*basis)?;
+                let replicated_basis =
+                    self.replicate_surface(&basis_surface, transform, depth + 1)?;
+                let basis_id = self.synthetic_surface_id(replicated_basis);
+                MappedSurface::Offset {
+                    basis: basis_id,
+                    distance: distance * scale,
+                }
+            }
         })
     }
 
@@ -8114,6 +8136,52 @@ ENDSEC;\nEND-ISO-10303-21;\n";
             "{:?}",
             point(19)
         );
+    }
+
+    #[test]
+    fn offset_surfaces_inherit_windows_and_replicate_their_bases() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=RECTANGULAR_TRIMMED_SURFACE('',#5,0.,2.,0.,1.,.F.,.T.);\n\
+#7=OFFSET_SURFACE('',#6,0.5,.F.);\n\
+#8=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#9=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#8,2.,*);\n\
+#10=SURFACE_REPLICA('',#7,#9);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(file.surface_window(6), Some((0.0, 2.0, 0.0, 1.0)));
+        assert_eq!(file.surface_window(7), Some((0.0, 2.0, 0.0, 1.0)));
+        assert_eq!(file.surface_window(10), Some((0.0, 4.0, 0.0, 2.0)));
+        let close = |value: f64, expected: f64| (value - expected).abs() < 1e-12;
+        let transform = |id: u64| file.model.surface_transform(id).unwrap();
+        let (uf, us, vf, vs) = transform(7);
+        assert!(close(uf, -1.0) && close(us, 0.0), "{uf} {us}");
+        assert!(close(vf, 1.0) && close(vs, 0.0), "{vf} {vs}");
+        let (uf, us, vf, vs) = transform(10);
+        assert!(close(uf, -2.0) && close(us, 0.0), "{uf} {us}");
+        assert!(close(vf, 2.0) && close(vs, 0.0), "{vf} {vs}");
+        for id in [6u64, 7, 10] {
+            assert!(file.surface_flipped(id), "surface #{id} should be flipped");
+        }
+        let Some(MappedSurface::Offset { basis, distance }) = file.model.surface(7) else {
+            panic!("expected offset surface");
+        };
+        assert_eq!(*basis, 6);
+        assert!(close(*distance, -0.5), "distance {distance}");
+        let Some(MappedSurface::Offset { basis, distance }) = file.model.surface(10) else {
+            panic!("expected replicated offset surface");
+        };
+        assert!(close(*distance, -1.0), "replica distance {distance}");
+        assert_ne!(*basis, 7);
+        let Some(MappedSurface::Plane(plane)) = file.model.surface(*basis) else {
+            panic!("expected replicated offset basis plane");
+        };
+        assert!((plane.origin() - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
     }
 
     #[test]

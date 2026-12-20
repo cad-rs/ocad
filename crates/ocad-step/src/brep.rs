@@ -10505,6 +10505,59 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!((basis.radius() - 25.4).abs() < 1e-9);
     }
 
+    #[test]
+    fn offset_surface_replica_builds_and_round_trips() {
+        let text = CYLINDER_INCH_DEGREE_SEAM
+            .replace(
+                "#46=ADVANCED_FACE('',(#44),#45,.T.);\n",
+                "#90=OFFSET_SURFACE('',#45,0.5,.F.);\n\
+#91=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#20,*,*);\n\
+#92=SURFACE_REPLICA('',#90,#91);\n\
+#46=ADVANCED_FACE('',(#44),#92,.T.);\n",
+            )
+            .replace("#69=PCURVE('',#45,#64);\n", "#69=PCURVE('',#92,#64);\n")
+            .replace("#70=PCURVE('',#45,#67);\n", "#70=PCURVE('',#92,#67);\n");
+        let file = parse_text(&text);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let body = solid_body(&file, 58, &Tolerances::spike()).unwrap();
+        assert_eq!(body.topo().len_faces(), 3);
+        let side = (0..body.topo().len_faces())
+            .map(|fi| FaceId(fi as u32))
+            .find(|id| matches!(body.face(*id).unwrap().surface, Surface::Offset(_)))
+            .expect("offset replica side face");
+        let surface = body.face(side).unwrap().surface.clone();
+        let Surface::Offset(offset) = &surface else {
+            unreachable!("checked above")
+        };
+        assert!((offset.distance - 12.7).abs() < 1e-9, "{}", offset.distance);
+        let Surface::Cylinder(basis) = &offset.basis else {
+            panic!("offset basis should be a cylinder");
+        };
+        assert!((basis.radius() - 25.4).abs() < 1e-9);
+        let written =
+            crate::write::write_step(&[&body], &crate::write::StepWriteOptions::default()).unwrap();
+        assert!(written.contains("OFFSET_SURFACE('"), "{written}");
+        let back = parse_text(&written);
+        assert!(back.unsupported.is_empty(), "{:?}", back.unsupported);
+        let bodies = back.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let back_surface = (0..bodies[0].topo().len_faces())
+            .map(|fi| FaceId(fi as u32))
+            .find_map(|face| match &bodies[0].face(face).unwrap().surface {
+                surface @ Surface::Offset(_) => Some(surface.clone()),
+                _ => None,
+            })
+            .expect("roundtrip offset surface");
+        for (u, v) in [(0.0, 0.0), (1.3, 12.7), (std::f64::consts::PI, 25.4)] {
+            let pa = surface.point(u, v).unwrap();
+            let pb = back_surface.point(u, v).unwrap();
+            assert!(
+                (pa - pb).norm() < 1e-9,
+                "offset sample ({u},{v}): {pa} vs {pb}"
+            );
+        }
+    }
+
     /// A body whose face rides an offset surface writes the
     /// `OFFSET_SURFACE` record over its basis and reads back to the same
     /// geometry: distance, basis, pcurve carriers and samples agree.
