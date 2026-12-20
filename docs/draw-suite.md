@@ -535,3 +535,25 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **结果**: 上一轮 109 ok / 103 failed / 12 skipped -> 本轮 **110 ok / 102 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过 `E2`；
   与前一轮报告 diff 无回归。
+
+## 27. 2026-12-21 第二十三轮: 三棱角圆角扩展到曲面邻面与圆周棱
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **角部曲面载体与中心求解** (`ocad-modeling/src/blend.rs::try_blend_trihedral_corner`):
+  新增 `CornerFaceSurface` 分类 `Plane`/`Sphere`/`Cylinder`/`Cone`；全平面仍解
+  线性偏移平面方程，新增“两平面 + 一曲面”分支用两偏移平面交线与球/圆柱/圆锥
+  偏置面求二次方程，取靠近角顶点 V 的根，并以 `q_i = C + r n_i` 校验接触点。
+- **圆周棱环面条带**: 圆弧中点的滚动球求解生成 `CornerStrip::Torus`，校验
+  角球心位于环面主圆上，轨线为圆周轨（按 `expected_span` 展开角度），角端弧
+  法向由两角接触点叉积确定，自由端使用 `rail_circle_contact` 裁剪邻边并以
+  `torus_plane_end_arc` 生成第三平面上的端弧；环面补片按共享边 use 方向闭合。
+- **直棱圆柱条带**: 保留 `developable_face_info`/`solve_developable_center`
+  路径并允许圆柱相邻面。
+- **测试**: `ocad-draw --lib blend` 18→21 passed（新增 B3/D5/E4 回归）；
+  `ocad-modeling --lib blend` 53 passed、`ocad-topoalgo --lib` 89 passed、
+  `ocad-step --lib` 343 passed。
+- **结果**: 上一轮 110 ok / 102 failed / 12 skipped -> 本轮 **114 ok / 98 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `B3`、`D5`、`E4`、`W5`；与前一轮报告
+  diff 4 个 fail→ok，无回归。

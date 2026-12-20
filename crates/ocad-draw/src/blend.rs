@@ -1283,6 +1283,174 @@ mod tests {
         );
     }
 
+    /// A corner where a circular rim and two straight edges meet on a
+    /// partial cylinder wedge: two planar faces and the cylindrical wall
+    /// share a common vertex.
+    #[test]
+    fn cylinder_wedge_circle_corner_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        crate::primitives::pcylinder(
+            &mut s,
+            &["s".into(), "50".into(), "100".into(), "90".into()],
+        )
+        .unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "270".into(),
+            ],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_1".into(),
+                "10".into(),
+                "s_4".into(),
+                "10".into(),
+                "s_5".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 20559.5).abs() < 20559.5 * 1.0e-3,
+            "area={area} expected 20559.5"
+        );
+    }
+
+    /// A corner where two circular rims and one straight radial edge meet
+    /// on a partial sphere wedge with two planar faces and the spherical
+    /// wall.
+    #[test]
+    fn sphere_wedge_circle_corner_fillet_matches_reference_area_d5() {
+        let mut s = Session::new();
+        crate::shapes::psphere(
+            &mut s,
+            &[
+                "s".into(),
+                "15".into(),
+                "-60".into(),
+                "60".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_2".into(),
+                "10".into(),
+                "s_1".into(),
+                "10".into(),
+                "s_6".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 134780.0).abs() < 134780.0 * 1.0e-3,
+            "area={area} expected 134780"
+        );
+    }
+
+    /// Two meridian rims and the axis edge meet at the pole of a partial
+    /// sphere wedge, with the spherical wall as the third corner face.
+    #[test]
+    fn sphere_wedge_circle_corner_fillet_matches_reference_area_e4() {
+        let mut s = Session::new();
+        crate::shapes::psphere(
+            &mut s,
+            &[
+                "s".into(),
+                "15".into(),
+                "-90".into(),
+                "60".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_2".into(),
+                "10".into(),
+                "s_7".into(),
+                "10".into(),
+                "s_4".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 134002.0).abs() < 134002.0 * 1.0e-3,
+            "area={area} expected 134002"
+        );
+    }
+
     /// Sequential blends on adjacent box edges select the residual trimmed
     /// segment on the original support line after the first blend.
     #[test]
