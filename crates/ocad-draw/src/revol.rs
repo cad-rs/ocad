@@ -408,8 +408,12 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
             let surface = match analytic {
                 Some(surface) => surface,
                 None => Surface::Revolution(
-                    RevolutionSurface::try_new(geometry.curve.clone(), origin, axis)
-                        .map_err(|e| e.to_string())?,
+                    RevolutionSurface::try_new(
+                        trimmed_revolution_basis(&geometry.curve, geometry.range),
+                        origin,
+                        axis,
+                    )
+                    .map_err(|e| e.to_string())?,
                 ),
             };
             let sample = geometry
@@ -599,7 +603,7 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
                     sense: use_.sense,
                 });
             }
-            if orig_outward.dot(&end_normal) < 0.0 {
+            if shift.apply_vector(orig_outward).dot(&end_normal) < 0.0 {
                 reverse_uses(&mut uses);
             }
             end_loops.push(Loop { uses });
@@ -633,6 +637,28 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
     }
     session.set_shape(&args[0], builder.build());
     Ok(String::new())
+}
+
+fn trimmed_revolution_basis(curve: &Curve3, range: (f64, f64)) -> Curve3 {
+    let (lo, hi) = curve.domain();
+    let full = lo.is_finite()
+        && hi.is_finite()
+        && hi > lo
+        && (range.1 - range.0).abs() >= (hi - lo) - 1.0e-9;
+    if full {
+        return curve.clone();
+    }
+    let (u1, u2) = if range.0 <= range.1 {
+        (range.0, range.1)
+    } else {
+        (range.1, range.0)
+    };
+    Curve3::Trimmed(Box::new(ocad_brep::TrimmedCurve3 {
+        basis: curve.clone(),
+        u1,
+        u2,
+        sense: true,
+    }))
 }
 
 /// The analytic carrier of the revolution of a straight profile edge,

@@ -2783,6 +2783,109 @@ fn closed_carrier_period(curve: &Curve3) -> Option<f64> {
     }
 }
 
+/// The radial distance of `p` from the revolution axis of `surface`.
+fn revolution_axis_radius(surface: &Surface, p: Point3<f64>) -> Option<f64> {
+    let Surface::Revolution(surface) = surface else {
+        return None;
+    };
+    let delta = p - surface.origin;
+    let axial = delta.dot(&surface.dir);
+    Some((delta - surface.dir * axial).norm())
+}
+
+/// Whether `p` lies on the revolution axis, where its azimuth is
+/// undefined and must inherit the neighbouring path's unwrapped u.
+fn on_revolution_axis(surface: &Surface, p: Point3<f64>) -> bool {
+    revolution_axis_radius(surface, p).is_some_and(|rho| rho <= 1.0e-10 * (1.0 + p.coords.norm()))
+}
+
+/// A single pole parameter of `surface`, when exactly one end of the
+/// revolution basis touches the axis.
+fn revolution_pole_parameter(surface: &Surface) -> Option<f64> {
+    let Surface::Revolution(surface) = surface else {
+        return None;
+    };
+    let (v0, v1) = surface.v_domain();
+    let radius = |v: f64| -> Option<(f64, f64)> {
+        let basis = surface.basis.point(v).ok()?;
+        let delta = basis - surface.origin;
+        let axial = delta.dot(&surface.dir);
+        let rho = (delta - surface.dir * axial).norm();
+        Some((rho, basis.coords.norm()))
+    };
+    let (r0, n0) = radius(v0)?;
+    let (r1, n1) = radius(v1)?;
+    let p0 = r0 <= 1.0e-8 * (1.0 + n0);
+    let p1 = r1 <= 1.0e-8 * (1.0 + n1);
+    match (p0, p1) {
+        (true, false) => Some(v0),
+        (false, true) => Some(v1),
+        _ => None,
+    }
+}
+
+/// The angular reach of a swept face around its revolution axis: the
+/// complement of the largest uncovered gap between sampled edge azimuths.
+fn face_u_span(body: &Body, face: FaceId) -> Result<f64, DomainError> {
+    let surface = body
+        .face(face)
+        .map_err(|_| DomainError::Missing)?
+        .surface
+        .clone();
+    let Surface::Revolution(revolution) = &surface else {
+        return Err(DomainError::Unsupported);
+    };
+    let loops = body.topo().face_loops(face).ok_or(DomainError::Missing)?;
+    let tau = std::f64::consts::TAU;
+    let mut angles = Vec::new();
+    for loop_ in loops {
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
+            if edge.degenerated {
+                continue;
+            }
+            let aligned_closed = match &edge.curve {
+                Curve3::Circle(circle) => circle.normal().dot(&revolution.dir).abs() > 0.5,
+                Curve3::Ellipse(ellipse) => ellipse.normal().dot(&revolution.dir).abs() > 0.5,
+                _ => false,
+            };
+            if aligned_closed && (edge.range.1 - edge.range.0).abs() >= tau - 1.0e-9 {
+                return Ok(tau);
+            }
+            let forward = use_.sense.is_forward();
+            let (t0, t1) = edge.range;
+            let (start, end) = if forward { (t0, t1) } else { (t1, t0) };
+            const STEPS: usize = 64;
+            for index in 0..=STEPS {
+                let t = start + (end - start) * index as f64 / STEPS as f64;
+                let point = edge.curve.point(t).map_err(|_| DomainError::Missing)?;
+                if on_revolution_axis(&surface, point) {
+                    continue;
+                }
+                let (raw_u, _) = surface_to_uv(&surface, point)?;
+                angles.push(raw_u.rem_euclid(tau));
+            }
+        }
+    }
+    if angles.len() < 2 {
+        return Ok(tau);
+    }
+    angles.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut largest_gap = f64::NEG_INFINITY;
+    for index in 0..angles.len() {
+        let next = if index + 1 < angles.len() {
+            angles[index + 1]
+        } else {
+            angles[0] + tau
+        };
+        largest_gap = largest_gap.max(next - angles[index]);
+    }
+    if !largest_gap.is_finite() || largest_gap <= tau * 1.0e-9 {
+        return Ok(tau);
+    }
+    Ok(tau - largest_gap)
+}
+
 /// One loop's contribution to a swept face's area: the boundary integral
 /// of the carrier's metric-density antiderivative along the loop's uv
 /// image (Green's theorem — the carrier's area element depends on one
@@ -2862,14 +2965,21 @@ pub fn swept_loop_density_integral(
         d
     };
     let mut integral = 0.0;
+    let carrier_axis = match &surface {
+        Surface::Extrusion(s) => Some(s.dir),
+        Surface::Revolution(s) => Some(s.dir),
+        _ => None,
+    };
+    let revolution = matches!(surface, Surface::Revolution(_));
     let mut cursor: Option<f64> = None;
+    let mut loop_start: Option<f64> = None;
     for use_ in uses {
         let edge_geometry = body.edge(use_.edge).map_err(|_| DomainError::Missing)?;
         if edge_geometry.degenerated {
-            if matches!(surface, Surface::Revolution(_)) {
-                // A pole edge is the whole collapsed latitude circle: in
-                // the UV domain it contributes the full period at the
-                // pole's v, signed by its traversal.
+            if revolution {
+                // A pole edge is a collapsed latitude arc: in UV it spans
+                // the face's angular reach at the pole's v, signed by its
+                // traversal (a partial revolution must not take a full turn).
                 let p = edge_geometry
                     .curve
                     .point(edge_geometry.range.0)
@@ -2877,7 +2987,14 @@ pub fn swept_loop_density_integral(
                 let (_, v) = surface_to_uv(&surface, p)?;
                 let f = table.at(v);
                 let sign = if use_.sense.is_forward() { 1.0 } else { -1.0 };
-                integral += sign * tau * f;
+                let span = face_u_span(body, face)?;
+                let jump = sign * span;
+                integral += jump * f;
+                let anchor = cursor.unwrap_or(0.0);
+                if loop_start.is_none() {
+                    loop_start = Some(anchor);
+                }
+                cursor = Some(anchor + jump);
             }
             continue;
         }
@@ -2885,16 +3002,16 @@ pub fn swept_loop_density_integral(
         let (pa, pb) = traversal_endpoints(&edge_geometry.curve, edge_geometry.range, forward)?;
         let (ura, va) = surface_to_uv(&surface, pa)?;
         let (urb, vb) = surface_to_uv(&surface, pb)?;
+        let near_a = revolution && on_revolution_axis(&surface, pa);
+        let near_b = revolution && on_revolution_axis(&surface, pb);
         // The unwrapped u pair: a circle's advance follows its parameter
         // span signed by the winding around the carrier axis (the
         // cylinder walk's rule); other pieces take the nearest branches.
         let (ua, ub) = match (&edge_geometry.curve, cursor) {
-            (Curve3::Circle(circle), _) => {
-                let axis = match &surface {
-                    Surface::Extrusion(s) => s.dir,
-                    Surface::Revolution(s) => s.dir,
-                    _ => return Err(DomainError::Unsupported),
-                };
+            (Curve3::Circle(circle), _)
+                if carrier_axis.is_some_and(|axis| circle.normal().dot(&axis).abs() > 0.5) =>
+            {
+                let axis = carrier_axis.ok_or(DomainError::Unsupported)?;
                 let winding = circle.normal().dot(&axis).signum();
                 let span = if forward {
                     edge_geometry.range.1 - edge_geometry.range.0
@@ -2907,12 +3024,10 @@ pub fn swept_loop_density_integral(
                 };
                 (start, start + span * winding)
             }
-            (Curve3::Ellipse(ellipse), _) => {
-                let axis = match &surface {
-                    Surface::Extrusion(s) => s.dir,
-                    Surface::Revolution(s) => s.dir,
-                    _ => return Err(DomainError::Unsupported),
-                };
+            (Curve3::Ellipse(ellipse), _)
+                if carrier_axis.is_some_and(|axis| ellipse.normal().dot(&axis).abs() > 0.5) =>
+            {
+                let axis = carrier_axis.ok_or(DomainError::Unsupported)?;
                 let winding = ellipse.normal().dot(&axis).signum();
                 let span = if forward {
                     edge_geometry.range.1 - edge_geometry.range.0
@@ -2927,12 +3042,21 @@ pub fn swept_loop_density_integral(
             }
             (_, cur) => {
                 let a = match cur {
+                    Some(c) if near_a => c,
                     Some(c) => nearest_uv_branch(ura, c, u_period),
                     None => ura,
                 };
-                (a, nearest_uv_branch(urb, a, u_period))
+                let b = if near_b {
+                    a
+                } else {
+                    nearest_uv_branch(urb, a, u_period)
+                };
+                (a, b)
             }
         };
+        if loop_start.is_none() {
+            loop_start = Some(ua);
+        }
         cursor = Some(ub);
         // Closed forms where the piece's uv image is exact; sampled
         // otherwise.
@@ -2966,7 +3090,9 @@ pub fn swept_loop_density_integral(
                         continue;
                     };
                     let (raw_u, v) = surface_to_uv(&surface, p)?;
+                    let near_axis = revolution && on_revolution_axis(&surface, p);
                     let u = match prev {
+                        Some((pu, _)) if near_axis => pu,
                         Some((pu, _)) => nearest_uv_branch(raw_u, pu, u_period),
                         None => ua,
                     };
@@ -2983,6 +3109,16 @@ pub fn swept_loop_density_integral(
             }
         };
         integral += contribution;
+    }
+    if revolution {
+        if let (Some(start), Some(end)) = (loop_start, cursor) {
+            let winding = ((end - start) / tau).round();
+            if winding != 0.0 {
+                if let Some(pole_v) = revolution_pole_parameter(&surface) {
+                    integral -= winding * tau * table.at(pole_v);
+                }
+            }
+        }
     }
     Ok(integral)
 }

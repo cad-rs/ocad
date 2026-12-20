@@ -441,3 +441,22 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   53 passed，`ocad-topoalgo --lib` 89 passed。
 - **结果**: 第十六轮 94 ok / 120 failed / 12 skipped -> 本轮 **95 ok / 119 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过 `C7`。
+
+## 22. 2026-12-20 第十八轮: 部分旋转端盖朝向与旋转面极点/接缝边界积分
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **部分旋转端盖与基曲线范围** (`ocad-draw/src/revol.rs`): 端盖环反向前先把
+  原始外法向随 `shift` 旋转再判断，修正 270° 旋转端盖剖面环反向；剖面曲线按边
+  实际参数范围包装 `Curve3::Trimmed`，使 Revolution 面的 v 域与弧段一致。
+- **旋转面极点/接缝积分** (`ocad-topoalgo/src/domain.rs`): 轴上点继承前一采样
+  的解绕 u，退化极点边更新 u 游标；`face_u_span` 改用方位角圆周最大间隙，完整
+  纬度圆返回 2π；有绕轴圈数的闭合环对单轴端极点补上极点奇异项
+  `-winding * 2π * table.at(v_pole)`。参考 OCCT `BRepGProp_Face.cxx:36-112` /
+  `BRepGProp_Gauss.cxx` 与 springrep `src/measure.rs:282-360,1238-1335` 的边界
+  积分，并用 DRAWEXE 参考结果核对原体及各面面积。
+- **测试**: 新增 `partial_revolution_axis_edge_fillet_matches_reference_area`
+  (H4 面积 426548，容差 0.1%)；`ocad-draw --lib blend` 10 passed，
+  `ocad-topoalgo --lib` 89 passed。
+- **结果**: 第十七轮 95 ok / 119 failed / 12 skipped -> 本轮 **96 ok / 118 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过 `H4`。

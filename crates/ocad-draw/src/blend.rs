@@ -685,6 +685,99 @@ mod tests {
         assert!((area - 31032.9).abs() < 0.5, "area {area}");
     }
 
+    /// A partial revolution of an elliptical profile: the axis edge joins
+    /// the two planar end caps and ends on the curved revolution wall,
+    /// whose face loop is trimmed by the cylinder-wall intersection.
+    #[test]
+    fn partial_revolution_axis_edge_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        crate::curves::ellipse(
+            &mut s,
+            &[
+                "w1".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "15".into(),
+                "10".into(),
+            ],
+        )
+        .unwrap();
+        crate::shapes::mkedge(
+            &mut s,
+            &["w1".into(), "w1".into(), "0".into(), "pi/2".into()],
+        )
+        .unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "w1".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "0".into(),
+                "0".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::topology::polyline(
+            &mut s,
+            &[
+                "w2".into(),
+                "0".into(),
+                "0".into(),
+                "10".into(),
+                "0".into(),
+                "0".into(),
+                "-10".into(),
+                "25".into(),
+                "0".into(),
+                "-10".into(),
+                "15".into(),
+                "0".into(),
+                "0".into(),
+            ],
+        )
+        .unwrap();
+        crate::boptest::wire(&mut s, &["w".into(), "w1".into(), "w2".into()]).unwrap();
+        crate::topology::mkplane(&mut s, &["w".into(), "w".into()]).unwrap();
+        crate::revol::revol(
+            &mut s,
+            &[
+                "s".into(),
+                "w".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "270".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "10".into(), "s_10".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 426548.0).abs() < 426548.0 * 1.0e-3,
+            "area={area} expected 426548"
+        );
+    }
+
     /// Sequential blends on adjacent box edges select the residual trimmed
     /// segment on the original support line after the first blend.
     #[test]
