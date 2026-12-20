@@ -1304,6 +1304,8 @@ pub struct TessellatedFaceRecord {
     pub id: u64,
     /// Referenced `COORDINATES_LIST`.
     pub coordinates: u64,
+    /// Declared point-normal bound (`pnmax`) when a non-negative integer.
+    pub pnmax: Option<u32>,
     /// Triangles as `COORDINATES_LIST` point indices (zero-based).
     pub triangles: Vec<[u32; 3]>,
     /// Cubic Bezier triangles as ten `COORDINATES_LIST` control-point
@@ -2784,6 +2786,7 @@ impl GeometryMapper {
         //  triangles | strips, fans) or, for cubic faces, (name, coordinates,
         //  pnmax, normals, geometric_link?, ctriangles).
         let coordinates = ref_id(params.get(1))?;
+        let pnmax = tessellated_pnmax(params.get(2));
         let geometric_link = opt_ref(params.get(4))?;
         let mut triangles = Vec::new();
         let mut cubic_triangles = Vec::new();
@@ -2932,6 +2935,7 @@ impl GeometryMapper {
         self.file.tessellated_faces.push(TessellatedFaceRecord {
             id,
             coordinates,
+            pnmax,
             triangles,
             cubic_triangles,
             normals,
@@ -6366,6 +6370,16 @@ fn tessellated_rows(p: Option<&Param>) -> Result<Vec<Vec<usize>>, Skip> {
     Ok(out)
 }
 
+/// Parses a tessellated face's declared `pnmax` bound, keeping only
+/// non-negative integer values.
+fn tessellated_pnmax(p: Option<&Param>) -> Option<u32> {
+    let value = num(p?).ok()?;
+    if !value.is_finite() || value < 0.0 || value.fract().abs() > 1e-9 {
+        return None;
+    }
+    u32::try_from(value.round() as u64).ok()
+}
+
 /// Parses the normal table: one normal for the whole face or one per mesh
 /// node, each with three finite components. Unsupported tables are ignored.
 fn tessellated_normals(p: Option<&Param>, node_count: usize) -> Vec<[f64; 3]> {
@@ -8775,6 +8789,33 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         assert!(matches!(basis.as_ref(), MappedCurve::Line(_, m) if (*m - 2.0).abs() < 1e-12));
         assert!((*u1 - 2.0).abs() < 1e-12 && (*u2 - 6.0).abs() < 1e-12 && *sense);
+    }
+
+    #[test]
+    fn tessellated_faces_keep_declared_pnmax() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));\n\
+#2=TRIANGULATED_FACE('',#1,2,(),$,(),((1,2,3)));\n\
+#3=COMPLEX_TRIANGULATED_FACE('',#1,$,(),$,(),((1,2,3,4)),());\n\
+#4=TRIANGULATED_FACE('',#1,-1,(),$,(),((1,2,3)));\n\
+#5=TRIANGULATED_FACE('',#1,3.5,(),$,(),((1,2,3)));\n\
+#6=TRIANGULATED_FACE('',#1,0,(),$,(),((1,2,3)));\n\
+#7=CUBIC_BEZIER_TRIANGULATED_FACE('',#1,7,(),$,((1,2,3,4,5,6,7,8,9,10)));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        let pnmax = |id: u64| {
+            file.tessellated_faces
+                .iter()
+                .find(|face| face.id == id)
+                .unwrap()
+                .pnmax
+        };
+        assert_eq!(pnmax(2), Some(2));
+        assert_eq!(pnmax(3), None);
+        assert_eq!(pnmax(4), None);
+        assert_eq!(pnmax(5), None);
+        assert_eq!(pnmax(6), Some(0));
+        assert_eq!(pnmax(7), Some(7));
     }
 
     #[test]

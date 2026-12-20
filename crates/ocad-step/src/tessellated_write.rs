@@ -250,6 +250,7 @@ impl TessellatedWriter<'_> {
         };
         for face in &self.file.tessellated_faces {
             let count = coordinates_len(face.coordinates);
+            let declared_pnmax = face.pnmax.map(|value| value as usize);
             let link = self.optional_ref(face.geometric_link);
             let coordinates = self.reference(face.coordinates);
             let body = if !face.cubic_triangles.is_empty() {
@@ -268,7 +269,8 @@ impl TessellatedWriter<'_> {
                     })
                     .collect();
                 format!(
-                    "CUBIC_BEZIER_TRIANGULATED_FACE('',{coordinates},{count},(),{link},({}))",
+                    "CUBIC_BEZIER_TRIANGULATED_FACE('',{coordinates},{},(),{link},({}))",
+                    declared_pnmax.unwrap_or(count),
                     rows.join(",")
                 )
             } else {
@@ -278,13 +280,16 @@ impl TessellatedWriter<'_> {
                 } else {
                     format!("({normals})")
                 };
-                let (pnmax, pnindex) = if face.point_index.is_empty() {
-                    (count, "()".to_string())
+                let computed_pnmax = if face.point_index.is_empty() {
+                    count
                 } else {
-                    (
-                        face.point_index.len(),
-                        format!("({})", index_list(&face.point_index)),
-                    )
+                    face.point_index.len()
+                };
+                let pnmax = declared_pnmax.unwrap_or(computed_pnmax);
+                let pnindex = if face.point_index.is_empty() {
+                    "()".to_string()
+                } else {
+                    format!("({})", index_list(&face.point_index))
                 };
                 let complex = !face.strips.is_empty() || !face.fans.is_empty();
                 if complex {
@@ -497,7 +502,7 @@ mod tests {
 #3=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2)) REPRESENTATION_CONTEXT('C','3D') );\n\
 #10=COORDINATES_LIST('',10,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.6666666666666666,0.,0.),(0.3333333333333333,0.,0.),(0.6666666666666666,0.3333333333333333,0.),(0.3333333333333333,0.6666666666666666,0.),(0.,0.6666666666666666,0.),(0.,0.3333333333333333,0.),(0.3333333333333333,0.3333333333333333,1.)));\n\
 #11=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(0.,1.,0.)));\n\
-#20=TRIANGULATED_FACE('',#11,4,(),$,(),((1,2,3),(1,3,4)));\n\
+#20=TRIANGULATED_FACE('',#11,2,(),$,(),((1,2,3),(1,3,4)));\n\
 #23=TRIANGULATED_FACE('',#11,3,((0.,0.,1.),(0.,0.,1.),(0.,0.,1.)),$,(2,3,4),((1,2,3),(1,3,2)));\n\
 #21=CUBIC_BEZIER_TRIANGULATED_FACE('',#10,10,(),$,((1,2,3,4,5,6,7,8,9,10)));\n\
 #22=COMPLEX_TRIANGULATED_FACE('',#11,4,(),$,(),((1,2,3,4)),((1,2,3)));\n\
@@ -543,6 +548,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert_eq!(normal_face.point_index, vec![1, 2, 3]);
         assert_eq!(normal_face.node_triangles, vec![[0, 1, 2], [0, 2, 1]]);
         let written = write_tessellated_step(&file, &StepWriteOptions::default()).unwrap();
+        assert!(written.contains("TRIANGULATED_FACE('',#11,2,(),$,(),((1,2,3),(1,3,4)))"));
         assert!(
             written.contains("COMPLEX_TRIANGULATED_FACE('',#11,4,(),$,(),((1,2,3,4)),((1,2,3)))")
         );
