@@ -714,6 +714,69 @@ mod tests {
         );
     }
 
+    /// A vertical corner edge of an oblique prism on a half-ellipse
+    /// profile: the curved wall is a ruled extrusion, and the caps are
+    /// oblique end faces of the rolling-ball cylinder.
+    #[test]
+    fn ellipse_prism_corner_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        crate::curves::ellipse(
+            &mut s,
+            &[
+                "w1".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "15".into(),
+                "10".into(),
+            ],
+        )
+        .unwrap();
+        crate::shapes::mkedge(&mut s, &["w1".into(), "w1".into(), "0".into(), "pi".into()])
+            .unwrap();
+        crate::topology::polyline(
+            &mut s,
+            &[
+                "w2".into(),
+                "-15".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "-5".into(),
+                "0".into(),
+                "15".into(),
+                "0".into(),
+                "0".into(),
+            ],
+        )
+        .unwrap();
+        crate::boptest::wire(&mut s, &["w".into(), "w1".into(), "w2".into()]).unwrap();
+        crate::topology::mkplane(&mut s, &["w".into(), "w".into()]).unwrap();
+        crate::topology::prism(
+            &mut s,
+            &["s".into(), "w".into(), "2".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "10".into(), "s_1".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 133501.0).abs() < 133501.0 * 1.0e-3,
+            "area={area} expected 133501"
+        );
+    }
+
     /// The pyramid edge fillet exercises an acute dihedral angle on a
     /// non-rectangular wedge body.
     #[test]

@@ -11148,6 +11148,17 @@ enum DevelopableLineFace {
         radius: f64,
         sigma: f64,
     },
+    /// A straight generator of a ruled extrusion face: the profile curve
+    /// parametrizes the cross-section and the edge is the extrusion
+    /// direction, so the rolling-ball contact is found by intersecting
+    /// the profile's offset with the other face's offset line.
+    Extrusion {
+        profile: Curve3,
+        direction: Vector3<f64>,
+        normal_sign: f64,
+        t_vertex: f64,
+        t_other: f64,
+    },
 }
 
 struct DevelopableLineInfo {
@@ -11252,12 +11263,12 @@ fn developable_face_info(
     let canonical_surface;
     let surface = if let Some(plane) = surface_plane(&geometry.surface) {
         canonical_surface = Surface::Plane(plane);
-        &canonical_surface
+        Some(&canonical_surface)
     } else if let Some(cylinder) = surface_cylinder(&geometry.surface) {
         canonical_surface = Surface::Cylinder(cylinder);
-        &canonical_surface
+        Some(&canonical_surface)
     } else {
-        return Ok(None);
+        None
     };
     let loops = body.topo().face_loops(face).ok_or(BlendError::Missing)?;
     let mut directed_tangent = None;
@@ -11273,6 +11284,147 @@ fn developable_face_info(
         }
     }
     let Some(directed_tangent) = directed_tangent else {
+        return Ok(None);
+    };
+    if surface.is_none() {
+        let Surface::Extrusion(extrusion) = &geometry.surface else {
+            return Ok(None);
+        };
+        let dir = extrusion.dir;
+        if dir.cross(&edge_t).norm() > 1.0e-6 {
+            return Ok(None);
+        }
+        let start_v = body.topo().edge_start(edge).ok_or(BlendError::Missing)?;
+        let end_v = body.topo().edge_end(edge).ok_or(BlendError::Missing)?;
+        let mut profile = None;
+        for &chosen in &[start_v, end_v] {
+            for loop_ in loops {
+                for edge_use in &loop_.uses {
+                    let candidate = edge_use.edge;
+                    if candidate == edge {
+                        continue;
+                    }
+                    let edge_start = body
+                        .topo()
+                        .edge_start(candidate)
+                        .ok_or(BlendError::Missing)?;
+                    let edge_end = body.topo().edge_end(candidate).ok_or(BlendError::Missing)?;
+                    if edge_start != chosen && edge_end != chosen {
+                        continue;
+                    }
+                    let edge_geometry = body.edge(candidate).map_err(|_| BlendError::Missing)?;
+                    if edge_geometry.degenerated {
+                        continue;
+                    }
+                    let curve_start = edge_geometry
+                        .curve
+                        .point(edge_geometry.range.0)
+                        .map_err(|_| BlendError::Missing)?;
+                    let curve_end = edge_geometry
+                        .curve
+                        .point(edge_geometry.range.1)
+                        .map_err(|_| BlendError::Missing)?;
+                    let edge_start_point =
+                        body.point(edge_start).map_err(|_| BlendError::Missing)?;
+                    let edge_end_point = body.point(edge_end).map_err(|_| BlendError::Missing)?;
+                    let forward = if (edge_start_point - curve_start).norm() <= 10.0 * tol
+                        && (edge_end_point - curve_end).norm() <= 10.0 * tol
+                    {
+                        true
+                    } else if (edge_start_point - curve_end).norm() <= 10.0 * tol
+                        && (edge_end_point - curve_start).norm() <= 10.0 * tol
+                    {
+                        false
+                    } else {
+                        return Ok(None);
+                    };
+                    let (t_vertex, t_other, other_vertex) = if chosen == edge_start {
+                        (
+                            if forward {
+                                edge_geometry.range.0
+                            } else {
+                                edge_geometry.range.1
+                            },
+                            if forward {
+                                edge_geometry.range.1
+                            } else {
+                                edge_geometry.range.0
+                            },
+                            edge_end,
+                        )
+                    } else {
+                        (
+                            if forward {
+                                edge_geometry.range.1
+                            } else {
+                                edge_geometry.range.0
+                            },
+                            if forward {
+                                edge_geometry.range.0
+                            } else {
+                                edge_geometry.range.1
+                            },
+                            edge_start,
+                        )
+                    };
+                    let _ = other_vertex;
+                    let vertex_derivative = edge_geometry
+                        .curve
+                        .derivative(t_vertex)
+                        .map_err(|_| BlendError::Missing)?;
+                    let Some(raw_normal) = vertex_derivative.cross(&dir).try_normalize(1.0e-9)
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(oriented) = body
+                        .face_outward_normal(face, raw_normal)
+                        .try_normalize(1.0e-9)
+                    else {
+                        return Ok(None);
+                    };
+                    let normal_sign = if oriented.dot(&raw_normal) >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let outward = raw_normal * normal_sign;
+                    let toward_other = if t_other >= t_vertex { 1.0 } else { -1.0 };
+                    let profile_into = vertex_derivative * toward_other;
+                    let profile_into = profile_into - edge_t * profile_into.dot(&edge_t);
+                    let interior = profile_into.try_normalize(1.0e-9).ok_or_else(|| {
+                        BlendError::Degenerate("degenerate face interior direction".to_string())
+                    })?;
+                    profile = Some((
+                        DevelopableLineFace::Extrusion {
+                            profile: edge_geometry.curve.clone(),
+                            direction: dir,
+                            normal_sign,
+                            t_vertex,
+                            t_other,
+                        },
+                        outward,
+                        interior,
+                    ));
+                    break;
+                }
+                if profile.is_some() {
+                    break;
+                }
+            }
+            if profile.is_some() {
+                break;
+            }
+        }
+        let Some((kind, outward, interior)) = profile else {
+            return Ok(None);
+        };
+        return Ok(Some(DevelopableLineInfo {
+            kind,
+            outward,
+            interior,
+        }));
+    }
+    let Some(surface) = surface else {
         return Ok(None);
     };
     let (kind, outward) = match surface {
@@ -11337,6 +11489,80 @@ fn developable_face_info(
         outward,
         interior,
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_extrusion_contact(
+    profile: &Curve3,
+    direction: Vector3<f64>,
+    normal_sign: f64,
+    t_vertex: f64,
+    t_other: f64,
+    n_plane: Vector3<f64>,
+    k: f64,
+    p0: Point3<f64>,
+    edge_t: Vector3<f64>,
+    interior: Vector3<f64>,
+    tol: f64,
+) -> Result<(Vector3<f64>, Vector3<f64>), BlendError> {
+    let eval = |parameter: f64| -> Result<(Vector3<f64>, Vector3<f64>), BlendError> {
+        let point = profile.point(parameter).map_err(|_| BlendError::Missing)?;
+        let tangent = profile
+            .derivative(parameter)
+            .map_err(|_| BlendError::Missing)?;
+        let normal = tangent
+            .cross(&direction)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| {
+                BlendError::Degenerate("degenerate extrusion profile tangent".to_string())
+            })?
+            * normal_sign;
+        let raw = point - p0;
+        let projected = raw - edge_t * raw.dot(&edge_t);
+        Ok((projected, normal))
+    };
+    let residual = |parameter: f64| -> Result<f64, BlendError> {
+        let (contact, normal) = eval(parameter)?;
+        Ok(contact.dot(&n_plane) + k * (normal.dot(&n_plane) - 1.0))
+    };
+    const SAMPLES: usize = 96;
+    let mut previous_t = t_vertex;
+    let mut previous_f = residual(previous_t)?;
+    let mut root = None;
+    for index in 1..=SAMPLES {
+        let fraction = index as f64 / SAMPLES as f64;
+        let current_t = t_vertex + (t_other - t_vertex) * fraction;
+        let current_f = residual(current_t)?;
+        if previous_f * current_f <= 0.0 {
+            let mut lo = previous_t;
+            let mut hi = current_t;
+            let mut flo = previous_f;
+            for _ in 0..80 {
+                let mid = 0.5 * (lo + hi);
+                let fmid = residual(mid)?;
+                if flo * fmid <= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    flo = fmid;
+                }
+            }
+            let candidate = 0.5 * (lo + hi);
+            let (contact, normal) = eval(candidate)?;
+            if contact.dot(&interior) >= -10.0 * tol {
+                root = Some((contact, normal));
+                break;
+            }
+        }
+        previous_t = current_t;
+        previous_f = current_f;
+    }
+    let Some((contact, normal)) = root else {
+        return Err(BlendError::InvalidInput(
+            "the blend contact does not fit the extrusion profile".to_string(),
+        ));
+    };
+    Ok((contact, normal))
 }
 
 fn solve_developable_center(
@@ -11476,6 +11702,56 @@ fn solve_developable_center(
             v = (n0 + n1) * (k / denominator);
             rails = [v - k * n0, v - k * n1];
         }
+        (
+            DevelopableLineFace::Plane { normal: n0 },
+            DevelopableLineFace::Extrusion {
+                profile,
+                direction,
+                normal_sign,
+                t_vertex,
+                t_other,
+            },
+        )
+        | (
+            DevelopableLineFace::Extrusion {
+                profile,
+                direction,
+                normal_sign,
+                t_vertex,
+                t_other,
+            },
+            DevelopableLineFace::Plane { normal: n0 },
+        ) => {
+            let extrusion_first = matches!(faces[0].kind, DevelopableLineFace::Extrusion { .. });
+            let extrusion_index = if extrusion_first { 0 } else { 1 };
+            let n_plane = *n0;
+            let (contact, normal) = solve_extrusion_contact(
+                profile,
+                *direction,
+                *normal_sign,
+                *t_vertex,
+                *t_other,
+                n_plane,
+                k,
+                p0,
+                t,
+                faces[extrusion_index].interior,
+                tol,
+            )?;
+            let center = contact + normal * k;
+            let plane_rail = center - n_plane * k;
+            v = center;
+            rails = if extrusion_first {
+                [contact, plane_rail]
+            } else {
+                [plane_rail, contact]
+            };
+        }
+        (_, _) => {
+            return Err(BlendError::Unsupported(
+                "the two developable faces have no supported line blend".to_string(),
+            ));
+        }
     }
     Ok((v, rails))
 }
@@ -11517,7 +11793,15 @@ fn trimmed_edge_parameter(
             }
             t
         }
-        _ => return None,
+        _ => {
+            let domain = (old_t.min(other_t), old_t.max(other_t));
+            let (t, distance) =
+                ocad_geom::project::curve_closest_point(curve, domain, point).ok()?;
+            if distance > 10.0 * tol {
+                return None;
+            }
+            t
+        }
     };
     let old_span = old_t - other_t;
     let new_span = new_t - other_t;
@@ -11649,6 +11933,8 @@ fn try_blend_developable_line(
     let endpoints = [(start_v, p0, 0usize), (end_v, p1, 1usize)];
     let mut trim_map: BTreeMap<EdgeId, TrimmedLineEdge> = BTreeMap::new();
     let mut third_faces = [None; 2];
+    let mut third_planes: [Option<(Vector3<f64>, Point3<f64>)>; 2] = [None; 2];
+    let mut contact_points: [[Option<Point3<f64>>; 2]; 2] = [[None; 2]; 2];
     let mut new_contact_vertices: [[Option<VertexId>; 2]; 2] = [[None; 2]; 2];
     for &(vertex, _point, end_index) in &endpoints {
         let incident_edges = body
@@ -11686,11 +11972,13 @@ fn try_blend_developable_line(
             .normal()
             .try_normalize(1.0e-9)
             .ok_or_else(|| BlendError::Degenerate("degenerate cap normal".to_string()))?;
-        if third_normal.dot(&edge_t).abs() < 1.0 - 1.0e-6 {
+        let third_denom = third_normal.dot(&edge_t);
+        if third_denom.abs() <= 1.0e-9 {
             return Ok(None);
         }
         third_faces[end_index] = Some(third);
         let vertex_point = body.point(vertex).map_err(|_| BlendError::Missing)?;
+        third_planes[end_index] = Some((third_normal, vertex_point));
         for &e in incident_edges {
             if e == edge {
                 continue;
@@ -11733,10 +12021,13 @@ fn try_blend_developable_line(
             } else {
                 return Ok(None);
             };
-            let contact_point = Point3::from(vertex_point.coords + rails[face_index]);
-            let Some(new_t) =
-                trimmed_edge_parameter(&edge_geometry.curve, old_t, other_t, contact_point, tol)
-            else {
+            let lambda = -rails[face_index].dot(&third_normal) / third_denom;
+            let contact_point =
+                Point3::from(vertex_point.coords + rails[face_index] + edge_t * lambda);
+            contact_points[end_index][face_index] = Some(contact_point);
+            let trimmed =
+                trimmed_edge_parameter(&edge_geometry.curve, old_t, other_t, contact_point, tol);
+            let Some(new_t) = trimmed else {
                 return Err(BlendError::InvalidInput(
                     "the blend contact leaves the adjacent edge".to_string(),
                 ));
@@ -11765,9 +12056,20 @@ fn try_blend_developable_line(
     if trim_map.len() != 4 {
         return Ok(None);
     }
+    let (
+        Some((start_plane_normal, start_plane_origin)),
+        Some((end_plane_normal, end_plane_origin)),
+    ) = (third_planes[0], third_planes[1])
+    else {
+        return Ok(None);
+    };
+    let ([Some(contact_00), Some(contact_01)], [Some(contact_10), Some(contact_11)]) =
+        (contact_points[0], contact_points[1])
+    else {
+        return Ok(None);
+    };
     let cap0 = center_offset;
     let c0_line = Point3::from(p0.coords + cap0);
-    let c1_line = Point3::from(p1.coords + cap0);
     let d1 = (rails[0] - cap0)
         .try_normalize(1.0e-9)
         .ok_or_else(|| BlendError::Degenerate("degenerate first rail".to_string()))?;
@@ -11811,10 +12113,10 @@ fn try_blend_developable_line(
         let vtol = body.vertex_tolerance(vertex).unwrap_or(t.linear);
         *slot = Some(builder.add_vertex_with_tolerance(point, vtol));
     }
-    let p10 = builder.add_vertex_with_tolerance(Point3::from(p0.coords + rails[0]), t.linear);
-    let p20 = builder.add_vertex_with_tolerance(Point3::from(p0.coords + rails[1]), t.linear);
-    let p11 = builder.add_vertex_with_tolerance(Point3::from(p1.coords + rails[0]), t.linear);
-    let p21 = builder.add_vertex_with_tolerance(Point3::from(p1.coords + rails[1]), t.linear);
+    let p10 = builder.add_vertex_with_tolerance(contact_00, t.linear);
+    let p20 = builder.add_vertex_with_tolerance(contact_01, t.linear);
+    let p11 = builder.add_vertex_with_tolerance(contact_10, t.linear);
+    let p21 = builder.add_vertex_with_tolerance(contact_11, t.linear);
     new_contact_vertices[0] = [Some(p10), Some(p20)];
     new_contact_vertices[1] = [Some(p11), Some(p21)];
     let mut edge_map: Vec<Option<EdgeId>> = vec![None; body.topo().len_edges()];
@@ -11878,25 +12180,53 @@ fn try_blend_developable_line(
         };
         *slot = Some(new_edge);
     }
-    let line1 = Line3::try_new(Point3::from(p0.coords + rails[0]), edge_t)
-        .map_err(|_| BlendError::Degenerate("degenerate first rail line".to_string()))?;
+    let rail_line = |from: Point3<f64>, to: Point3<f64>| -> Result<(Line3, f64), BlendError> {
+        let delta = to - from;
+        let len = delta.norm();
+        if !len.is_finite() || len <= tol {
+            return Err(BlendError::Degenerate(
+                "degenerate blend rail line".to_string(),
+            ));
+        }
+        let line = Line3::try_new(from, delta / len)
+            .map_err(|_| BlendError::Degenerate("degenerate blend rail line".to_string()))?;
+        Ok((line, len))
+    };
+    let (line1, len1) = rail_line(contact_00, contact_10)?;
     let rail1_edge = builder
-        .add_edge(Curve3::Line(line1), (0.0, length), p10, p11, t)
+        .add_edge(Curve3::Line(line1), (0.0, len1), p10, p11, t)
         .map_err(map_build_error)?;
-    let line2 = Line3::try_new(Point3::from(p0.coords + rails[1]), edge_t)
-        .map_err(|_| BlendError::Degenerate("degenerate second rail line".to_string()))?;
+    let (line2, len2) = rail_line(contact_01, contact_11)?;
     let rail2_edge = builder
-        .add_edge(Curve3::Line(line2), (0.0, length), p20, p21, t)
+        .add_edge(Curve3::Line(line2), (0.0, len2), p20, p21, t)
         .map_err(map_build_error)?;
-    let arc0_circle = Circle3::try_new(c0_line, d1, y_arc, radius)
-        .map_err(|_| BlendError::Degenerate("degenerate first fillet arc".to_string()))?;
+    let (arc0_curve, arc0_range) = cylinder_plane_arc(
+        c0_line,
+        edge_t,
+        radius,
+        start_plane_normal,
+        start_plane_origin,
+        contact_00,
+        contact_01,
+        start_plane_origin,
+        tol,
+    )?;
     let arc0_edge = builder
-        .add_edge(Curve3::Circle(arc0_circle), (0.0, angle), p10, p20, t)
+        .add_edge(arc0_curve, arc0_range, p10, p20, t)
         .map_err(map_build_error)?;
-    let arc1_circle = Circle3::try_new(c1_line, d1, y_arc, radius)
-        .map_err(|_| BlendError::Degenerate("degenerate second fillet arc".to_string()))?;
+    let (arc1_curve, arc1_range) = cylinder_plane_arc(
+        c0_line,
+        edge_t,
+        radius,
+        end_plane_normal,
+        end_plane_origin,
+        contact_10,
+        contact_11,
+        end_plane_origin,
+        tol,
+    )?;
     let arc1_edge = builder
-        .add_edge(Curve3::Circle(arc1_circle), (0.0, angle), p11, p21, t)
+        .add_edge(arc1_curve, arc1_range, p11, p21, t)
         .map_err(map_build_error)?;
     let use_ = |edge: EdgeId, forward: bool| EdgeUse {
         edge,

@@ -5,7 +5,7 @@
 
 use nalgebra::{Matrix3, Point3, Vector3};
 
-use ocad_brep::{Body, Curve3, ExtrusionSurface, Pcurve, Surface};
+use ocad_brep::{Body, Curve3, ExtrusionSurface, Pcurve, Surface, TrimmedCurve3};
 use ocad_build::BodyBuilder;
 use ocad_geom::{Line3, Plane};
 use ocad_math::Rigid3;
@@ -830,8 +830,11 @@ fn prism_wire_base(
                 Surface::Plane(Plane::try_new(p0, tangent, y_dir).map_err(|e| e.to_string())?)
             }
             _ => Surface::Extrusion(
-                ExtrusionSurface::try_new(geometry.curve.clone(), direction)
-                    .map_err(|e| e.to_string())?,
+                ExtrusionSurface::try_new(
+                    bounded_extrusion_basis(&geometry.curve, geometry.range),
+                    direction,
+                )
+                .map_err(|e| e.to_string())?,
             ),
         };
         out.add_face(vec![Loop { uses }], surface, true, t.linear);
@@ -847,6 +850,24 @@ fn prism_wire_base(
 /// sweep of a face into a solid: one wall face per boundary edge, then the
 /// base face and its translated twin as the caps (walls first, caps last,
 /// in the reference's explode order).
+fn bounded_extrusion_basis(curve: &Curve3, range: (f64, f64)) -> Curve3 {
+    let (lo, hi) = curve.domain();
+    if lo.is_finite() && hi.is_finite() && hi > lo {
+        return curve.clone();
+    }
+    let (u1, u2) = if range.0 <= range.1 {
+        (range.0, range.1)
+    } else {
+        (range.1, range.0)
+    };
+    Curve3::Trimmed(Box::new(TrimmedCurve3 {
+        basis: curve.clone(),
+        u1,
+        u2,
+        sense: true,
+    }))
+}
+
 pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 5 {
         return Err("Syntax error".to_string());
@@ -1147,7 +1168,8 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
                 Surface::Plane(Plane::try_new(origin, tangent, y_dir).map_err(|e| e.to_string())?)
             }
             _ => Surface::Extrusion(
-                ExtrusionSurface::try_new(g.curve.clone(), direction).map_err(|e| e.to_string())?,
+                ExtrusionSurface::try_new(bounded_extrusion_basis(&g.curve, g.range), direction)
+                    .map_err(|e| e.to_string())?,
             ),
         };
         let (mut uses, wall_sense) = if base_outward.is_some() {

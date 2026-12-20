@@ -358,3 +358,30 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **结果**: 第十二轮 85 ok / 129 failed / 12 skipped -> 本轮 **85 ok / 129 failed /
   12 skipped** (无回归；`H4/H5` 选到参考 axis 边并推进到布尔回退缺口)。
 
+
+## 18. 2026-12-20 第十四轮: 拉伸曲面壁与斜平面端面的直棱局部圆角
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **拉伸面相邻的直棱偏置解** (`ocad-modeling/src/blend.rs::try_blend_developable_line`):
+  `DevelopableLineFace` 新增 `Extrusion` 类，识别拉伸方向平行选中棱的
+  `Surface::Extrusion` 侧壁（任意平面轮廓的 prism 壁）；从面环取轮廓边界边作为
+  截面曲线，以面朝向定向 `profile' × dir` 外法向，在截面内对滚动球偏置条件
+  `(q_perp + k n)·n_plane = k` 沿轮廓边参数做粗采样 + 二分求首个入面内根，得到
+  圆心偏置与接触生成线后复用既有圆柱面局部拓扑重建。参考 cadrs
+  `fillet_geom.rs:1-15` 的偏置面接触模型、`fillet.rs:12958-12980` 的
+  plane/extrusion 沿直棱不变截面分类与 OCCT `ChFi3d_FilBuilder.cxx:197-232`
+  的 Rail 流程；`prism_uprights` 仅平面棱柱，本片推广到曲面拉伸壁。
+- **斜平面端面裁剪** (`try_blend_developable_line`): 端点接触点改为接触线与
+  第三平面求交 `λ = -(rails·n3)/(edge_t·n3)`，邻边裁剪对非 Line/Circle 曲线
+  增加 `curve_closest_point` 有界投影，端弧改用既有 `cylinder_plane_arc` 生成
+  圆柱∩端平面的精确圆/椭圆弧，并重建实际接触线长度；修复 `F4`。
+- **无界拉伸基曲线有界化** (`ocad-draw/src/topology.rs::bounded_extrusion_basis`):
+  prism 侧壁的 Parabola/Hyperbola 基曲线按棱参数范围包裹为 `Curve3::Trimmed`，
+  使 `extrusion_face_volume`/`surface_to_uv` 支持该面并可通过结果体积校验；
+  修复 `F8`。
+- **测试**: 新增 `ellipse_prism_corner_fillet_matches_reference_area` (F4 面积
+  133501)；`ocad-modeling --lib blend` 53 passed，`ocad-draw --lib blend` 6 passed。
+- **结果**: 第十三轮 85 ok / 129 failed / 12 skipped -> 本轮 **88 ok / 126 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
+  `F4`、`F8`、`G7`。
