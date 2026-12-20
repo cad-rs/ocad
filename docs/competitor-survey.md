@@ -480,3 +480,5 @@
 - **顺序叠加与已有混合带识别补充 (2026-12-20)**: cadrs `rim_blend.rs:220-330` 对每条完整圆棱边独立要求两面为同轴平面/回转面、整圈连续且方向一致, 子午线求偏移交点后重建并对退出面域 fail-closed; springrep `rim.rs:59-120` 先统计顶点度数、校验单实体/单壳、端盖圆心/轴/面配对后再重建; 本仓顺序叠加据此在已有带一侧保留解析载体不重建, 由 `Torus` 小半径/中心/主半径或 `Cone/Cylinder` 两触点圆反推并校验已有混合参数, 只对新选未混合端圆求截面后整体重建 canonical 体.
 
 - **顶点圆锥/退化边补充 (2026-12-20)**: cadrs `rim_blend.rs` 的整圆棱边重建仅接受平面/同轴回转面配对, 面循环与拓扑中显式处理退化边; springrep `rolling.rs:51` 将圆锥顶点退化边作为 pole 处理, `ring_of` 接受圆锥等回转面; SolidCore `fillet_exact/class.rs` 子午偏移线/圆脊分类同样覆盖平面与同轴圆锥; 本仓据此为顶点圆锥底圆棱边补充 `try_blend_apex_cone_rim`, 输出保留顶点退化边并让校验规则允许其单次使用.
+
+- **孔口圆棱边局部修补补充 (2026-12-20)**: springrep `rim.rs:1-430` 给出孔口整圆棱边的完整解析重建: 顶面单边内环、孔壁四边环、同轴圆柱向内, 环面 `major=rho+r, minor=r`, 中心在平面下 r, 顶接触 `p+r x`, 壁接触 `p-r n`, 接缝四分之一圆 `origin=on_top-r n, x_dir=n, y_dir=-x`, 复制其余拓扑/容差并替换顶面/孔壁环后过完整检查; cadrs `rim_blend.rs` 子午线求交与 `classify.rs::face_polygons`/`face_polygons_kept` 支持外环+孔环的面域判定; SolidCore 圆脊精确类按平面/同轴柱偏移求交得环面主半径. 本仓据此实现 `try_blend_hole_rim` 的本地修补 (复制未改实体、保留 pcurve/容差/窗口与壳方向, 仅重写顶面内环、孔壁环和新增环面/倒角面).

@@ -2,8 +2,9 @@
 //! reference five-stage pipeline — intersect, split, classify, rebuild,
 //! validate — per docs/tech-selection.md TS-20, and the first exact edge
 //! blends (O-401/O-402: constant-radius fillets, chamfers and vertex
-//! cuts on planar straight-edged solids and circular rims of coaxial
-//! cylinder, cone-frustum and apex-cone solids) in [`blend`].
+//! cuts on planar straight-edged solids, circular rims of coaxial
+//! cylinder, cone-frustum and apex-cone solids, and cylindrical hole rims
+//! in planar faces) in [`blend`].
 //!
 //! Kernel crate: pure computation (chapter 6, rule 4). Operations are
 //! non-destructive: inputs are immutable, the result is a new [`Body`]
