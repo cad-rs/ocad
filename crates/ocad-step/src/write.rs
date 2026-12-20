@@ -1181,8 +1181,14 @@ impl<'a> BodyWriter<'a> {
             self.edge_ids.push(Some(edge));
         }
         self.face_ids = Vec::with_capacity(topo.len_faces());
+        let all_faces_inverted = topo.len_faces() > 0
+            && (0..topo.len_faces()).all(|index| {
+                body.face(FaceId(index as u32))
+                    .map(|geometry| !geometry.sense)
+                    .unwrap_or(false)
+            });
         for (index, &(surface, _, _)) in surface_ids.iter().enumerate() {
-            let face = self.write_face(body, FaceId(index as u32), surface)?;
+            let face = self.write_face(body, FaceId(index as u32), surface, all_faces_inverted)?;
             self.face_ids.push(face);
         }
         self.shell_refs.clear();
@@ -1741,6 +1747,7 @@ impl<'a> BodyWriter<'a> {
         body: &Body,
         face_id: FaceId,
         surface: u64,
+        all_faces_inverted: bool,
     ) -> Result<u64, WriteError> {
         let geometry = body
             .face(face_id)
@@ -1750,6 +1757,14 @@ impl<'a> BodyWriter<'a> {
             .face_loops(face_id)
             .ok_or(WriteError::Missing("face loops"))?;
         let face_sense = geometry.sense;
+        // The reader reverses loops on a globally inverted cylinder/cone
+        // shell because latitude loops have no signed uv area to renormalize.
+        // Writing those bounds inverted cancels that pass on re-read, matching
+        // the reference writer's bound orientation for a reversed face.
+        let parity_flip = all_faces_inverted
+            && !face_sense
+            && matches!(geometry.surface, Surface::Cylinder(_) | Surface::Cone(_));
+        let bound_orientation = logical(!parity_flip);
         let mut bounds = Vec::with_capacity(loops.len());
         for (index, lp) in loops.iter().enumerate() {
             let mut regular = Vec::new();
@@ -1776,7 +1791,10 @@ impl<'a> BodyWriter<'a> {
                 } else {
                     "FACE_BOUND"
                 };
-                bounds.push(self.builder.add(format!("{keyword}('',#{loop_id},.T.)")));
+                bounds.push(
+                    self.builder
+                        .add(format!("{keyword}('',#{loop_id},{bound_orientation})")),
+                );
             }
             for (vertex_index, vertex) in degenerate_vertices.into_iter().enumerate() {
                 let vertex_loop = self.builder.add(format!("VERTEX_LOOP('',#{vertex})"));
@@ -1789,7 +1807,7 @@ impl<'a> BodyWriter<'a> {
                 };
                 bounds.push(
                     self.builder
-                        .add(format!("{keyword}('',#{vertex_loop},.T.)")),
+                        .add(format!("{keyword}('',#{vertex_loop},{bound_orientation})")),
                 );
             }
         }
@@ -2984,6 +3002,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn inverted_cone_shell_keeps_latitude_loop_orientation_through_round_trip() {
+        let t = Tolerances::spike();
+        let apex = Point3::new(1.0, -2.0, 0.5);
+        let axis = Vector3::new(0.0, 0.0, 1.0);
+        let x_dir = Vector3::new(1.0, 0.0, 0.0);
+        let y_dir = Vector3::new(0.0, 1.0, 0.0);
+        let semi_angle = 0.5f64;
+        let cone = ocad_geom::Cone::try_new(apex, axis, x_dir, y_dir, semi_angle).unwrap();
+        let mut builder = ocad_build::BodyBuilder::new();
+        let mut circle_edge = |v: f64| {
+            let radius = v * semi_angle.tan();
+            let center = apex + axis * v;
+            let circle = ocad_geom::Circle3::try_new(center, x_dir, y_dir, radius).unwrap();
+            let vertex = builder.add_vertex(center + x_dir * radius);
+            builder
+                .add_edge(
+                    Curve3::Circle(circle),
+                    (0.0, std::f64::consts::TAU),
+                    vertex,
+                    vertex,
+                    &t,
+                )
+                .unwrap()
+        };
+        let outer = circle_edge(1.0);
+        let inner = circle_edge(2.0);
+        let face = builder
+            .add_face(
+                Surface::Cone(cone),
+                false,
+                vec![
+                    Loop {
+                        uses: vec![ocad_topo::EdgeUse {
+                            edge: outer,
+                            sense: ocad_topo::Sense::Forward,
+                        }],
+                    },
+                    Loop {
+                        uses: vec![ocad_topo::EdgeUse {
+                            edge: inner,
+                            sense: ocad_topo::Sense::Reversed,
+                        }],
+                    },
+                ],
+                &t,
+            )
+            .unwrap();
+        let shell = builder
+            .add_shell(
+                vec![ocad_topo::FaceUse {
+                    face,
+                    sense: ocad_topo::Sense::Forward,
+                }],
+                &t,
+            )
+            .unwrap();
+        let solid = builder.add_solid(shell).unwrap();
+        let body = builder.build();
+        let volume = ocad_topoalgo::solid_volume(&body, solid, &t).unwrap();
+        assert!(volume.is_finite() && volume.abs() > 1e-3, "volume {volume}");
+
+        let text = write_step(&[&body], &StepWriteOptions::default()).unwrap();
+        let bodies = read_bodies(&text);
+        assert_eq!(bodies.len(), 1);
+        let back_volume = ocad_topoalgo::solid_volume(&bodies[0], SolidId(0), &t).unwrap();
+        assert!(
+            (back_volume - volume).abs() <= 1e-9 * volume.abs(),
+            "volume {volume} vs round-trip {back_volume}\n{text}"
+        );
+        let loops = bodies[0].topo().face_loops(FaceId(0)).unwrap();
+        assert_eq!(loops.len(), 2);
+        assert!(loops[0].uses[0].sense.is_forward());
+        assert!(!loops[1].uses[0].sense.is_forward());
     }
 
     #[test]
