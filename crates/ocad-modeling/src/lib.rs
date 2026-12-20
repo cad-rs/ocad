@@ -3,7 +3,7 @@
 //! validate — per docs/tech-selection.md TS-20, and the first exact edge
 //! blends (O-401/O-402: constant-radius fillets, chamfers and vertex
 //! cuts on planar straight-edged solids, circular rims of coaxial
-//! cylinder, cone-frustum and apex-cone solids, and circular plane-cylinder
+//! cylinder, cone-frustum and apex-cone solids, and circular plane-revolved
 //! rims on planar-shell solids) in [`blend`].
 //!
 //! Kernel crate: pure computation (chapter 6, rule 4). Operations are
