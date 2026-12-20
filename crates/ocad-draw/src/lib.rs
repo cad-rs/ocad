@@ -47,6 +47,7 @@ pub mod protocol;
 pub mod registry;
 pub mod restore;
 pub mod revol;
+mod revolved_body;
 pub mod runner;
 pub mod server;
 pub mod session;

@@ -10,7 +10,7 @@ use ocad_brep::{Body, Curve3, Surface, TrimmedCurve3};
 use ocad_topo::{EdgeId, FaceId, FaceUse, Loop, VertexId};
 
 use crate::bodies::t;
-use crate::session::{CarrierSurface, Session};
+use crate::session::{CarrierSurface, Session, real};
 
 // ---------------------------------------------------------------------------
 // Extraction: face/edge/vertex sub-bodies off the flat arena
@@ -74,8 +74,15 @@ pub(crate) fn edge_body(body: &Body, edge: EdgeId) -> Result<Body, String> {
         b.add_degenerated_edge(VertexId(0), &t())
             .map_err(|e| e.to_string())?;
     } else {
-        b.add_edge(geometry.curve, geometry.range, VertexId(0), new_end, &t())
-            .map_err(|e| e.to_string())?;
+        // External-data convention: store the window as read.
+        b.add_edge_unchecked(
+            geometry.curve,
+            geometry.range,
+            VertexId(0),
+            new_end,
+            geometry.tolerance,
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(b.build())
 }
@@ -740,66 +747,195 @@ pub fn extsurf(session: &mut Session, args: &[String]) -> Result<String, String>
     Ok(String::new())
 }
 
-/// `psphere name R [angle1 angle2] [angle]`: the analytic sphere
-/// primitive. The corpus form is the full sphere; segment windows are
-/// their own slice.
+/// The placement frame of an optional plane argument and the numeric
+/// argument offset after the name.
+fn placement_frame(session: &Session, args: &[String]) -> (Option<ocad_geom::Plane>, usize) {
+    let plane = args.get(1).and_then(|name| {
+        session
+            .surface(name)
+            .and_then(|carrier| match &carrier.surface {
+                Surface::Plane(plane) => Some(plane.clone()),
+                _ => None,
+            })
+    });
+    let offset = if plane.is_some() { 2 } else { 1 };
+    (plane, offset)
+}
+
+fn placed_on_plane(body: Body, plane: Option<&ocad_geom::Plane>) -> Body {
+    let Some(plane) = plane else {
+        return body;
+    };
+    let translation = nalgebra::Matrix3::identity();
+    let shift = ocad_math::Rigid3::new(translation, plane.origin().coords);
+    ocad_build::transformed_body(&body, &shift)
+}
+
+fn axes_of(
+    plane: Option<&ocad_geom::Plane>,
+) -> (
+    nalgebra::Vector3<f64>,
+    nalgebra::Vector3<f64>,
+    nalgebra::Vector3<f64>,
+) {
+    match plane {
+        Some(plane) => (plane.u_dir(), plane.v_dir(), plane.normal()),
+        None => (
+            nalgebra::Vector3::new(1.0, 0.0, 0.0),
+            nalgebra::Vector3::new(0.0, 1.0, 0.0),
+            nalgebra::Vector3::new(0.0, 0.0, 1.0),
+        ),
+    }
+}
+
+fn degrees_to_radians(degrees: f64) -> f64 {
+    degrees * std::f64::consts::PI / 180.0
+}
+
+/// `psphere name [plane] R [angle1 angle2] [angle]`: the sphere primitive
+/// in its full, meridian-segment, revolution-wedge and combined forms.
 pub fn psphere(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 2 || args.len() > 6 {
-        return Err("psphere: need name and radius".to_string());
+        return Err("Syntax error".to_string());
     }
-    // `psphere name [plane] R ...`: the placement-variable form carries
-    // the frame in a DRAW variable; our slice keeps the default frame
-    // and reads the radius after it.
-    let plane_name = if args.len() >= 3 && args[1].parse::<f64>().is_err() {
-        Some(args[1].as_str())
-    } else {
-        None
+    let (plane, base) = placement_frame(session, args);
+    let count = args.len();
+    let pi = std::f64::consts::FRAC_PI_2;
+    let tau = std::f64::consts::TAU;
+    let (radius, vmin, vmax, angle, axes, no_flip) = match count {
+        2 => (real(session, &args[1])?, -pi, pi, tau, axes_of(None), true),
+        3 => {
+            if plane.is_some() {
+                (
+                    real(session, &args[2])?,
+                    -pi,
+                    pi,
+                    tau,
+                    axes_of(plane.as_ref()),
+                    true,
+                )
+            } else {
+                let angle = degrees_to_radians(real(session, &args[2])?);
+                let (x, y, z) = axes_of(None);
+                let axes = if angle < 0.0 { (x, -y, -z) } else { (x, y, z) };
+                (real(session, &args[1])?, -pi, pi, angle.abs(), axes, true)
+            }
+        }
+        4 => {
+            if plane.is_some() {
+                (
+                    real(session, &args[2])?,
+                    -pi,
+                    pi,
+                    degrees_to_radians(real(session, &args[3])?),
+                    axes_of(plane.as_ref()),
+                    true,
+                )
+            } else {
+                (
+                    real(session, &args[1])?,
+                    degrees_to_radians(real(session, &args[2])?),
+                    degrees_to_radians(real(session, &args[3])?),
+                    tau,
+                    axes_of(None),
+                    true,
+                )
+            }
+        }
+        5 => {
+            if plane.is_some() {
+                (
+                    real(session, &args[2])?,
+                    degrees_to_radians(real(session, &args[3])?),
+                    degrees_to_radians(real(session, &args[4])?),
+                    tau,
+                    axes_of(plane.as_ref()),
+                    true,
+                )
+            } else {
+                (
+                    real(session, &args[1])?,
+                    degrees_to_radians(real(session, &args[2])?),
+                    degrees_to_radians(real(session, &args[3])?),
+                    degrees_to_radians(real(session, &args[4])?),
+                    axes_of(None),
+                    true,
+                )
+            }
+        }
+        _ => {
+            if plane.is_none() {
+                return Err("Syntax error".to_string());
+            }
+            (
+                real(session, &args[2])?,
+                degrees_to_radians(real(session, &args[3])?),
+                degrees_to_radians(real(session, &args[4])?),
+                degrees_to_radians(real(session, &args[5])?),
+                axes_of(plane.as_ref()),
+                true,
+            )
+        }
     };
-    let radius_slot = if plane_name.is_some() { 2 } else { 1 };
-    let r = crate::session::real(session, &args[radius_slot]).unwrap_or(0.0);
-    if !r.is_finite() || r <= 0.0 {
-        return Err("psphere: radius must be positive".to_string());
-    }
-    let base = crate::bodies::sphere_body(r)?;
-    let body = if let Some(name) = plane_name {
-        let Some(carrier) = session.surface(name) else {
-            return Err("psphere: unknown placement plane".to_string());
-        };
-        let Surface::Plane(plane) = carrier.surface else {
-            return Err("psphere: placement must be a plane".to_string());
-        };
-        let rotation =
-            nalgebra::Matrix3::from_columns(&[plane.u_dir(), plane.v_dir(), plane.normal()]);
-        let rigid = ocad_math::Rigid3::new(rotation, plane.origin().coords);
-        ocad_build::transformed_body(&base, &rigid)
-    } else {
-        base
-    };
-    session.set_shape(&args[0], body);
+    let _ = (base, no_flip);
+    let body = crate::revolved_body::sphere_form_body(radius, vmin, vmax, angle, axes)?;
+    session.set_shape(&args[0], placed_on_plane(body, plane.as_ref()));
     Ok(String::new())
 }
 
-/// `ptorus name R1 R2 [angle1 angle2] [angle]`: the analytic torus
-/// primitive. The corpus forms are the full torus and the u wedge
-/// (`ptorus name R1 R2 angle`); the segment windows are their own slice.
+/// `ptorus name [plane] R1 R2 [angle1 angle2] [angle]`: the torus primitive
+/// in its full, meridian-segment, revolution-wedge and combined forms.
 pub fn ptorus(session: &mut Session, args: &[String]) -> Result<String, String> {
-    if args.len() < 3 || args.len() > 6 {
-        return Err("ptorus: need name, major and minor radii".to_string());
+    if args.len() < 3 || args.len() > 7 {
+        return Err("Syntax error".to_string());
     }
-    let big = crate::session::real(session, &args[1])?;
-    let small = crate::session::real(session, &args[2])?;
-    if !big.is_finite() || !small.is_finite() || big <= 0.0 || small <= 0.0 || big <= small {
-        return Err("ptorus: radii must be positive with R1 > R2".to_string());
+    let (plane, base) = placement_frame(session, args);
+    if plane.is_none() && base != 1 {
+        return Err("Syntax error".to_string());
     }
-    let body = match args.len() {
-        3 => crate::bodies::torus_body(big, small)?,
-        4 => {
-            let wedge = crate::session::real(session, &args[3])?;
-            crate::bodies::torus_wedge_body(big, small, wedge * std::f64::consts::PI / 180.0)?
-        }
-        _ => return Err("ptorus: segment forms are their own slice".to_string()),
+    let major = real(session, &args[base])?;
+    let minor = real(session, &args[base + 1])?;
+    if !major.is_finite() || !minor.is_finite() || major <= 0.0 || minor <= 0.0 {
+        return Err("ptorus: radii must be positive".to_string());
+    }
+    let tau = std::f64::consts::TAU;
+    let count = args.len();
+    let (vmin, vmax, angle) = match (count, base) {
+        (3, 1) => (0.0, tau, tau),
+        (4, 1) => (0.0, tau, degrees_to_radians(real(session, &args[3])?)),
+        (4, 2) => (0.0, tau, tau),
+        (5, 1) => (
+            degrees_to_radians(real(session, &args[3])?),
+            degrees_to_radians(real(session, &args[4])?),
+            tau,
+        ),
+        (5, 2) => (0.0, tau, degrees_to_radians(real(session, &args[4])?)),
+        (6, 1) => (
+            degrees_to_radians(real(session, &args[3])?),
+            degrees_to_radians(real(session, &args[4])?),
+            degrees_to_radians(real(session, &args[5])?),
+        ),
+        (6, 2) => (
+            degrees_to_radians(real(session, &args[4])?),
+            degrees_to_radians(real(session, &args[5])?),
+            tau,
+        ),
+        (7, 2) => (
+            degrees_to_radians(real(session, &args[4])?),
+            degrees_to_radians(real(session, &args[5])?),
+            degrees_to_radians(real(session, &args[6])?),
+        ),
+        _ => return Err("Syntax error".to_string()),
     };
-    session.set_shape(&args[0], body);
+    let body = crate::revolved_body::torus_form_body(
+        major,
+        minor,
+        vmin,
+        vmax,
+        angle,
+        axes_of(plane.as_ref()),
+    )?;
+    session.set_shape(&args[0], placed_on_plane(body, plane.as_ref()));
     Ok(String::new())
 }
 
@@ -1056,6 +1192,144 @@ mod tests {
         // reference sphere counts V=2 E=3 F=1).
         assert_eq!(topo.len_edges(), 3);
         assert_eq!(topo.len_vertices(), 2);
+    }
+
+    /// The angular sphere and torus forms register the reference topology
+    /// and edge order (`explode E` indices match the reference scripts).
+    #[test]
+    fn angular_sphere_and_torus_forms_register_reference_edges() {
+        let mut s = Session::new();
+        psphere(
+            &mut s,
+            &[
+                "a".into(),
+                "15".into(),
+                "-60".into(),
+                "60".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        let sphere = s.shape("a").unwrap();
+        assert_eq!(
+            (
+                sphere.topo().len_vertices(),
+                sphere.topo().len_edges(),
+                sphere.topo().len_faces()
+            ),
+            (6, 9, 5)
+        );
+        // Edge 1 is the top circle at v = 60 degrees, edge 2 the end
+        // meridian, edge 9 the axis edge between the two side planes.
+        match &sphere.edge(EdgeId(0)).unwrap().curve {
+            Curve3::Circle(circle) => {
+                assert!((circle.radius() - 7.5).abs() < 1e-12);
+                assert!((circle.center().z - 12.99038105676658).abs() < 1e-9);
+            }
+            other => panic!("top edge is not a circle: {other:?}"),
+        }
+        assert!(matches!(
+            sphere.edge(EdgeId(8)).unwrap().curve,
+            Curve3::Line(_)
+        ));
+        let axis = sphere.edge(EdgeId(8)).unwrap();
+        assert!((axis.range.0 + 12.99038105676658).abs() < 1e-9);
+        assert!((axis.range.1 - 12.99038105676658).abs() < 1e-9);
+
+        psphere(
+            &mut s,
+            &[
+                "b".into(),
+                "15".into(),
+                "-90".into(),
+                "60".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        let clipped = s.shape("b").unwrap();
+        assert_eq!(
+            (
+                clipped.topo().len_vertices(),
+                clipped.topo().len_edges(),
+                clipped.topo().len_faces()
+            ),
+            (4, 7, 4)
+        );
+        assert!(clipped.edge(EdgeId(2)).unwrap().degenerated);
+        assert!(!clipped.edge(EdgeId(6)).unwrap().degenerated);
+
+        ptorus(&mut s, &["t".into(), "20".into(), "5".into(), "270".into()]).unwrap();
+        let wedge = s.shape("t").unwrap();
+        assert_eq!(
+            (
+                wedge.topo().len_vertices(),
+                wedge.topo().len_edges(),
+                wedge.topo().len_faces()
+            ),
+            (2, 3, 3)
+        );
+        let arc = wedge.edge(EdgeId(0)).unwrap();
+        assert!((arc.range.1 - 1.5 * std::f64::consts::PI).abs() < 1e-12);
+        assert!(matches!(
+            wedge.edge(EdgeId(1)).unwrap().curve,
+            Curve3::Circle(_)
+        ));
+
+        ptorus(
+            &mut s,
+            &["q".into(), "20".into(), "5".into(), "0".into(), "90".into()],
+        )
+        .unwrap();
+        let segment = s.shape("q").unwrap();
+        assert_eq!(
+            (
+                segment.topo().len_vertices(),
+                segment.topo().len_edges(),
+                segment.topo().len_faces()
+            ),
+            (2, 3, 3)
+        );
+        match &segment.edge(EdgeId(0)).unwrap().curve {
+            Curve3::Circle(circle) => {
+                assert!((circle.radius() - 20.0).abs() < 1e-12);
+                assert!((circle.center().z - 5.0).abs() < 1e-12);
+            }
+            other => panic!("top rim is not a circle: {other:?}"),
+        }
+        match &segment.edge(EdgeId(2)).unwrap().curve {
+            Curve3::Circle(circle) => {
+                assert!((circle.radius() - 25.0).abs() < 1e-12);
+                assert!(circle.center().z.abs() < 1e-12);
+            }
+            other => panic!("bottom rim is not a circle: {other:?}"),
+        }
+
+        ptorus(
+            &mut s,
+            &[
+                "p".into(),
+                "10".into(),
+                "10".into(),
+                "0".into(),
+                "45".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        let combined = s.shape("p").unwrap();
+        assert_eq!(
+            (
+                combined.topo().len_vertices(),
+                combined.topo().len_edges(),
+                combined.topo().len_faces()
+            ),
+            (6, 9, 5)
+        );
+        assert!(matches!(
+            combined.edge(EdgeId(8)).unwrap().curve,
+            Curve3::Line(_)
+        ));
     }
 
     #[test]

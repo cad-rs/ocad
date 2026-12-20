@@ -708,7 +708,8 @@ pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result
     let height = z1 - z0;
     let delta_r = r2 - r1;
     let apex_z = z0 - r1 * height / delta_r;
-    let semi_angle = (delta_r / height).atan();
+    let semi_angle = (delta_r / height).abs().atan();
+    let axis_dir = if delta_r > 0.0 { 1.0 } else { -1.0 };
     let mut b = BodyBuilder::new();
     let base = b.add_vertex(Point3::new(cx + r1, cy, z0));
     let top = b.add_vertex(Point3::new(cx + r2, cy, z1));
@@ -721,15 +722,6 @@ pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result
         )
         .unwrap()
     };
-    let bottom = b
-        .add_edge(
-            Curve3::Circle(circle(z0, r1)),
-            (0.0, std::f64::consts::TAU),
-            base,
-            base,
-            &t,
-        )
-        .unwrap();
     let top_edge = b
         .add_edge(
             Curve3::Circle(circle(z1, r2)),
@@ -752,10 +744,19 @@ pub fn cone_body(cx: f64, cy: f64, r1: f64, r2: f64, z0: f64, z1: f64) -> Result
             &t,
         )
         .unwrap();
+    let bottom = b
+        .add_edge(
+            Curve3::Circle(circle(z0, r1)),
+            (0.0, std::f64::consts::TAU),
+            base,
+            base,
+            &t,
+        )
+        .unwrap();
     let surf = Surface::Cone(
         ocad_geom::Cone::try_new(
             Point3::new(cx, cy, apex_z),
-            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(0.0, 0.0, axis_dir),
             Vector3::new(1.0, 0.0, 0.0),
             Vector3::new(0.0, 1.0, 0.0),
             semi_angle,

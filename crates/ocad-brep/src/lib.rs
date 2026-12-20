@@ -17,6 +17,10 @@ use ocad_geom::{
 };
 use ocad_topo::{EdgeId, FaceId, Sense, ShellId, SolidId, Topology, VertexId};
 
+fn scaled_point(center: Point3<f64>, factor: f64, point: Point3<f64>) -> Point3<f64> {
+    center + (point - center) * factor
+}
+
 /// Position and the two first surface partials at one `(u, v)` parameter.
 pub type SurfacePartials = (Point3<f64>, nalgebra::Vector3<f64>, nalgebra::Vector3<f64>);
 
@@ -204,6 +208,101 @@ impl Curve3 {
         }
     }
 
+    /// The factor mapping this curve's parameter under a positive uniform
+    /// scaling `factor` about any center: the scaled curve satisfies
+    /// `C'(factor * t) = scale(C(t))`. Arc-length and focal-parameter
+    /// carriers scale their parameter; angle, hyperbolic and knot carriers
+    /// keep it; trimmed and offset carriers inherit their basis.
+    pub fn parameter_scaling(&self, factor: f64) -> f64 {
+        match self {
+            Curve3::Line(_) | Curve3::Parabola(_) => factor,
+            Curve3::Trimmed(t2) => t2.basis.parameter_scaling(factor),
+            Curve3::Offset(o) => o.basis.parameter_scaling(factor),
+            _ => 1.0,
+        }
+    }
+
+    /// The curve under a positive uniform scaling about `center`: the same
+    /// geometric variant with scaled dimensions and parameters mapped by
+    /// [`Self::parameter_scaling`]. Returns `None` for a non-positive or
+    /// non-finite factor, or if a constructed carrier rejects its scaled data.
+    pub fn scaled(&self, center: Point3<f64>, factor: f64) -> Option<Self> {
+        if !(factor.is_finite() && factor > 0.0) {
+            return None;
+        }
+        let sp = |point| scaled_point(center, factor, point);
+        match self {
+            Curve3::Line(c) => ocad_geom::Line3::try_new(sp(c.origin()), c.derivative())
+                .ok()
+                .map(Curve3::Line),
+            Curve3::Circle(c) => ocad_geom::Circle3::try_new(
+                sp(c.center()),
+                c.x_dir(),
+                c.y_dir(),
+                c.radius() * factor,
+            )
+            .ok()
+            .map(Curve3::Circle),
+            Curve3::Ellipse(c) => ocad_geom::Ellipse3::try_new(
+                sp(c.center()),
+                c.x_dir(),
+                c.y_dir(),
+                c.major_radius() * factor,
+                c.minor_radius() * factor,
+            )
+            .ok()
+            .map(Curve3::Ellipse),
+            Curve3::Parabola(c) => ocad_geom::Parabola3::try_new_with_x(
+                sp(c.vertex()),
+                c.normal(),
+                c.x_dir(),
+                c.focal() * factor,
+            )
+            .ok()
+            .map(Curve3::Parabola),
+            Curve3::Hyperbola(c) => ocad_geom::Hyperbola3::try_new(
+                sp(c.center()),
+                c.x_dir(),
+                c.y_dir(),
+                c.major_radius() * factor,
+                c.minor_radius() * factor,
+            )
+            .ok()
+            .map(Curve3::Hyperbola),
+            Curve3::Spline(c) => {
+                let controls = c
+                    .controls()
+                    .iter()
+                    .map(|control| {
+                        let p = sp(Point3::new(control.x, control.y, control.z));
+                        nalgebra::Vector4::new(p.x, p.y, p.z, control.w)
+                    })
+                    .collect();
+                BSplineCurve::try_new(c.degree(), c.knots().to_vec(), controls)
+                    .ok()
+                    .map(Curve3::Spline)
+            }
+            Curve3::Trimmed(t2) => {
+                let window = t2.basis.parameter_scaling(factor);
+                let basis = t2.basis.scaled(center, factor)?;
+                Some(Curve3::Trimmed(Box::new(TrimmedCurve3 {
+                    basis,
+                    u1: t2.u1 * window,
+                    u2: t2.u2 * window,
+                    sense: t2.sense,
+                })))
+            }
+            Curve3::Offset(o) => {
+                let basis = o.basis.scaled(center, factor)?;
+                Some(Curve3::Offset(Box::new(OffsetCurve3 {
+                    basis,
+                    distance: o.distance * factor,
+                    ref_dir: o.ref_dir,
+                })))
+            }
+        }
+    }
+
     /// The curve under a rigid transform (same variant, K-06).
     pub fn transformed(&self, t: &ocad_math::Rigid3) -> Self {
         match self {
@@ -350,6 +449,113 @@ impl Surface {
                 .or_else(|| s.as_cylinder().map(ocad_geom::AnalyticSurface::Cylinder));
         }
         self.analytic()
+    }
+
+    /// The `(u, v)` parameter factors of a positive uniform scaling: the
+    /// scaled surface satisfies `S'(du * u, dv * v) = scale(S(u, v))`.
+    /// Planes scale both parameters; cylinders and cones scale only their
+    /// axial parameter; spheres, tori and splines keep angles and knots;
+    /// swept and offset carriers follow their basis.
+    pub fn parameter_scaling(&self, factor: f64) -> (f64, f64) {
+        match self {
+            Surface::Plane(_) => (factor, factor),
+            Surface::Cylinder(_) | Surface::Cone(_) => (1.0, factor),
+            Surface::Extrusion(s) => (s.basis.parameter_scaling(factor), factor),
+            Surface::Revolution(s) => (1.0, s.basis.parameter_scaling(factor)),
+            Surface::Offset(s) => s.basis.parameter_scaling(factor),
+            Surface::Sphere(_) | Surface::Torus(_) | Surface::Spline(_) => (1.0, 1.0),
+        }
+    }
+
+    /// The surface under a positive uniform scaling about `center`: the same
+    /// geometric variant with scaled dimensions and parameters mapped by
+    /// [`Self::parameter_scaling`]. Returns `None` for a non-positive or
+    /// non-finite factor, or if a constructed carrier rejects its scaled data.
+    pub fn scaled(&self, center: Point3<f64>, factor: f64) -> Option<Self> {
+        if !(factor.is_finite() && factor > 0.0) {
+            return None;
+        }
+        let sp = |point| scaled_point(center, factor, point);
+        match self {
+            Surface::Plane(s) => ocad_geom::Plane::try_new(sp(s.origin()), s.u_dir(), s.v_dir())
+                .ok()
+                .map(Surface::Plane),
+            Surface::Cylinder(s) => ocad_geom::Cylinder::try_new(
+                sp(s.origin()),
+                s.axis(),
+                s.x_dir(),
+                s.y_dir(),
+                s.radius() * factor,
+            )
+            .ok()
+            .map(Surface::Cylinder),
+            Surface::Cone(s) => ocad_geom::Cone::try_new(
+                sp(s.apex()),
+                s.axis(),
+                s.x_dir(),
+                s.y_dir(),
+                s.semi_angle(),
+            )
+            .ok()
+            .map(|cone| Surface::Cone(cone.with_v_zero(s.v_zero() * factor))),
+            Surface::Sphere(s) => ocad_geom::Sphere::try_new(
+                sp(s.center()),
+                s.x_dir(),
+                s.y_dir(),
+                s.z_dir(),
+                s.radius() * factor,
+            )
+            .ok()
+            .map(Surface::Sphere),
+            Surface::Torus(s) => ocad_geom::Torus::try_new(
+                sp(s.center()),
+                s.x_dir(),
+                s.y_dir(),
+                s.z_dir(),
+                s.major_radius() * factor,
+                s.minor_radius() * factor,
+            )
+            .ok()
+            .map(Surface::Torus),
+            Surface::Extrusion(s) => {
+                let basis = s.basis.scaled(center, factor)?;
+                ExtrusionSurface::try_new(basis, s.dir)
+                    .ok()
+                    .map(Surface::Extrusion)
+            }
+            Surface::Spline(s) => {
+                let controls = s
+                    .controls()
+                    .iter()
+                    .map(|control| {
+                        let p = sp(Point3::new(control.x, control.y, control.z));
+                        nalgebra::Vector4::new(p.x, p.y, p.z, control.w)
+                    })
+                    .collect();
+                BSplineSurface::try_new(
+                    s.degree_u(),
+                    s.degree_v(),
+                    s.knots_u().to_vec(),
+                    s.knots_v().to_vec(),
+                    controls,
+                )
+                .ok()
+                .map(Surface::Spline)
+            }
+            Surface::Revolution(s) => {
+                let basis = s.basis.scaled(center, factor)?;
+                RevolutionSurface::try_new(basis, sp(s.origin), s.dir)
+                    .ok()
+                    .map(Surface::Revolution)
+            }
+            Surface::Offset(s) => {
+                let basis = s.basis.scaled(center, factor)?;
+                Some(Surface::Offset(Box::new(OffsetSurface {
+                    basis,
+                    distance: s.distance * factor,
+                })))
+            }
+        }
     }
 
     /// The surface under a rigid transform (same variant, K-06).

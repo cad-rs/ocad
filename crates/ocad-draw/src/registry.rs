@@ -229,6 +229,11 @@ impl Registry {
                     bind: None,
                     handler: transform::trotate,
                 },
+                Command {
+                    name: "tscale",
+                    bind: None,
+                    handler: transform::tscale,
+                },
                 // The curve-carrier slice of the reference's curve command
                 // library. Every constructor stores under a[1] -> bind = Arg.
                 Command {
@@ -1174,6 +1179,7 @@ mod tests {
             "lprops",
             "ttranslate",
             "trotate",
+            "tscale",
             "dset",
             "dval",
             "isdraw",

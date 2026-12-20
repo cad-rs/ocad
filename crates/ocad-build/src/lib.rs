@@ -19,9 +19,11 @@ use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, ShellId, SolidId, Vertex
 pub mod edge_curve;
 pub mod nurbs;
 pub mod prim;
+mod scale;
 
 pub use edge_curve::{EdgeCurve, Ranged};
 pub use nurbs::nurbs_convert_body;
+pub use scale::{ScaleError, scaled_body};
 
 /// Assembly errors: builder-level, geometry-independent.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]

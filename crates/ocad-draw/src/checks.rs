@@ -28,6 +28,12 @@ pub fn checkshape(session: &mut Session, args: &[String]) -> Result<String, Stri
             if let Some(loops) = body.topo().face_loops(face_use.face) {
                 for loop_ in loops {
                     for use_ in &loop_.uses {
+                        let degenerate = body
+                            .edge(use_.edge)
+                            .is_ok_and(|geometry| geometry.degenerated);
+                        if degenerate {
+                            continue;
+                        }
                         *uses.entry(use_.edge).or_default() += 1;
                     }
                 }
@@ -246,6 +252,16 @@ mod tests {
             .sum();
         assert_eq!(total, 13, "kind rows must sum to the SHAPE row");
         assert_eq!(lines[9], format!(" SHAPE     : {total}"));
+    }
+
+    /// Degenerate pole edges occur once in their face loop and must not
+    /// fail the closure parity check.
+    #[test]
+    fn checkshape_accepts_degenerate_pole_edges() {
+        let mut s = Session::new();
+        s.set_shape("sp", crate::bodies::sphere_body(2.0).unwrap());
+        let out = checkshape(&mut s, &["sp".into()]).unwrap();
+        assert_eq!(out, "This shape seems to be valid\n");
     }
 
     #[test]

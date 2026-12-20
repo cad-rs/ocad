@@ -1,9 +1,8 @@
 //! The transform family (the reference basic commands): `ttranslate` /
 //! `trotate` re-store the named body through a rigid transform
 //! (`ocad_build::transformed_body`, K-06); `tmirror` re-stores it through
-//! a plane reflection (`ocad_build::reflected_body`). The scale word
-//! still needs a non-rigid mapping the kernel does not carry and stays
-//! unregistered rather than silently degrading.
+//! a plane reflection (`ocad_build::reflected_body`); `tscale` re-stores it
+//! through a positive uniform scaling (`ocad_build::scaled_body`).
 
 use nalgebra::{Matrix3, Point3, Rotation3, Vector3};
 
@@ -72,6 +71,33 @@ pub fn trotate(session: &mut Session, args: &[String]) -> Result<String, String>
         };
         let moved = ocad_build::transformed_body(&body, &Rigid3::new(rotation, translation));
         session.set_shape(target, moved);
+    }
+    Ok(String::new())
+}
+
+/// `tscale name... px py pz factor` — scale each named shape uniformly
+/// about the point (px, py, pz) by a positive factor, in place.
+pub fn tscale(session: &mut Session, args: &[String]) -> Result<String, String> {
+    let last = without_copy_flags(args);
+    if last < 5 {
+        return Err("Use: tscale name x y z factor".to_string());
+    }
+    let mut center = [0.0f64; 3];
+    for k in 0..3 {
+        center[k] = real(session, &args[last - 4 + k])?;
+    }
+    let factor = real(session, &args[last - 1])?;
+    if !(factor.is_finite() && factor > 0.0) {
+        return Err("tscale: scale factor must be finite and positive".to_string());
+    }
+    let center = Point3::new(center[0], center[1], center[2]);
+    for target in &args[..last - 4] {
+        let Some(body) = session.shape(target) else {
+            continue; // A null shape is a no-op in the transform family.
+        };
+        let scaled = ocad_build::scaled_body(&body, center, factor)
+            .map_err(|error| format!("tscale: {error}"))?;
+        session.set_shape(target, scaled);
     }
     Ok(String::new())
 }
@@ -367,5 +393,91 @@ mod tests {
             }
             assert!((lo - nalgebra::Point3::from(expected)).norm() < 1e-9);
         }
+    }
+
+    #[test]
+    fn tscale_scales_shapes_and_parses_multiple_targets() {
+        let mut s = Session::new();
+        for name in ["b1", "b2"] {
+            box_cmd(
+                &mut s,
+                &[
+                    name.into(),
+                    "1".into(),
+                    "2".into(),
+                    "3".into(),
+                    "1".into(),
+                    "1".into(),
+                    "1".into(),
+                ],
+            )
+            .unwrap();
+        }
+        tscale(
+            &mut s,
+            &[
+                "b1".into(),
+                "b2".into(),
+                "1".into(),
+                "2".into(),
+                "3".into(),
+                "2".into(),
+                "-copy".into(),
+                "-copymesh".into(),
+            ],
+        )
+        .unwrap();
+        let t = crate::bodies::t();
+        for name in ["b1", "b2"] {
+            let body = s.shape(name).unwrap();
+            let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).unwrap();
+            assert!((volume - 8.0).abs() < 1e-9, "{name} volume {volume}");
+            let corner = body.point(ocad_topo::VertexId(0)).unwrap();
+            assert!((corner - nalgebra::Point3::new(1.0, 2.0, 3.0)).norm() < 1e-9);
+            let far = body.point(ocad_topo::VertexId(6)).unwrap();
+            assert!((far - nalgebra::Point3::new(3.0, 4.0, 5.0)).norm() < 1e-9);
+        }
+        // A curved primitive scales exactly as well: volume x factor^3.
+        crate::primitives::pcylinder(&mut s, &["c".into(), "10".into(), "20".into()]).unwrap();
+        tscale(
+            &mut s,
+            &["c".into(), "0".into(), "0".into(), "0".into(), "0.5".into()],
+        )
+        .unwrap();
+        let body = s.shape("c").unwrap();
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &t).unwrap();
+        let expected = 0.125 * std::f64::consts::PI * 100.0 * 20.0;
+        assert!(
+            (volume - expected).abs() < 1e-5,
+            "volume {volume} vs {expected}"
+        );
+        // Invalid factors are refused; missing names stay a silent no-op.
+        assert!(
+            tscale(
+                &mut s,
+                &["c".into(), "0".into(), "0".into(), "0".into(), "0".into()]
+            )
+            .is_err()
+        );
+        assert!(
+            tscale(
+                &mut s,
+                &["c".into(), "0".into(), "0".into(), "0".into(), "-2".into()]
+            )
+            .is_err()
+        );
+        assert!(
+            tscale(
+                &mut s,
+                &[
+                    "ghost".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                    "2".into()
+                ]
+            )
+            .is_ok()
+        );
     }
 }

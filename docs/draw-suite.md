@@ -128,3 +128,36 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 部分环面原语（10）、`pipe` 轮廓环（11）、`C7/C8` 圆锥面参与顶点角（3）、
 `tscale` 未实现（146 跳过）以及少数 1% 面积/检查差异（6）.
 
+
+
+## 6. 2026-12-20 第二轮: `tscale` 与参数化球/环面原语
+
+修复 `tscale`、球/环面完整参数形式以及关联原语/检查缺陷后，以同一命令重跑
+`blend/simple`（226 例）：
+
+- 第一轮后: 16 ok / 64 failed / 146 skipped（command=145, data=1）。
+- 第二轮后: **44 ok / 173 failed / 9 skipped**（command=8, data=1；剩余跳过为
+  `wedge` 5、`pipe` 2、`encoderegularity` 1、数据缺失 1）。
+- 解除 137 个 `tscale` 跳过；新增通过 `J1`、`J2`、`S5`、`S6`、`S7`、`J4`、`J5`、
+  `D2`、`E1` 等（含前置恢复/缩放链路打通后的用例）。
+
+本片改动:
+
+- **`tscale` 与内核相似缩放**: `ocad-brep` 的 `Curve3`/`Surface::scaled` 与
+  `parameter_scaling`；`ocad-build::scaled_body`（容差/范围/窗口/pcurve 精确
+  映射，不能精确表示时 `UnsupportedCarrier`）；DRAW `tscale` 多目标解析与注册。
+  参考 rcad-draw `transform.rs`、OCCT `BRepTools_TrsfModification` 与各
+  `Geom_*::TransformParameters`、cadrs `kernel.rs::scale`/`affine.rs`；出处与
+  偏离记录在 `docs/tech-selection.md` 0.228。
+- **球/环面参数形式**: 新增 `ocad-draw::revolved_body` 通用一轴回转构造，
+  `psphere`/`ptorus` 支持 `[plane] R [angle1 angle2] [angle]` 与
+  `[plane] R1 R2 [angle1 angle2] [angle]`；边注册顺序与计数按参考 DRAWEXE
+  探测核对，体积单测对照 DRAW 真值。
+- **兼容修复**: `explode E` 边子体按外部数据读入（保留原 range/容差，
+  `Q9/R3/V7` 不再停在 `edge range outside domain`）；`checkshape` 闭合检查忽略
+  退化极边单次使用（`J2/S5/S6/S7`）；圆台 `cone_body` 改正半角/背向轴并按参考
+  边序注册（`J1`）。
+- **剩余失败分类**: 曲线棱边/非平面相邻 `blend` 109（部分圆弧、椭圆/样条轮廓、
+  平面-柱/锥直边、环面/球面楔棱边等）；多选或二次选择重定位 20；属性/有效性
+  16（含 blend 后 `explode` 边序与参考差异导致的二次选择）；`pipe`/`revol`
+  轮廓环 11；布尔几何无束缚 9；非直角平面棱边 5；其它 3。
