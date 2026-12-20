@@ -2770,6 +2770,7 @@ fn add_bounded_surface_face(
             )?;
             Some([bottom, right, top, left])
         })(),
+        Surface::Offset(offset) => offset_surface_sides(offset, u_lo, u_hi, v_lo, v_hi),
         _ => None,
     };
     let Some(sides) = sides else {
@@ -2786,6 +2787,193 @@ fn add_bounded_surface_face(
         vertices,
         face_infos,
     )
+}
+
+type OffsetArc = (Point3<f64>, Vector3<f64>, Vector3<f64>, f64);
+
+/// Natural boundary sides of a bounded offset surface. Analytic bases use
+/// their exact offset parameterization; an extrusion offsets its profile
+/// curve along the same reference direction. Other bases stay unsupported.
+fn offset_surface_sides(
+    offset: &OffsetSurface,
+    u_lo: f64,
+    u_hi: f64,
+    v_lo: f64,
+    v_hi: f64,
+) -> Option<[(Curve3, (f64, f64)); 4]> {
+    let point = |u: f64, v: f64| offset.point(u, v).ok();
+    let mut total_distance = offset.distance;
+    let mut basis = &offset.basis;
+    while let Surface::Offset(inner) = basis {
+        total_distance += inner.distance;
+        basis = &inner.basis;
+    }
+    let radial = |u: f64, x: &Vector3<f64>, y: &Vector3<f64>| -> Vector3<f64> {
+        ocad_math::deterministic::cos(u) * x + ocad_math::deterministic::sin(u) * y
+    };
+    match basis {
+        Surface::Plane(_) => {
+            let a = point(u_lo, v_lo)?;
+            let b = point(u_hi, v_lo)?;
+            let c = point(u_hi, v_hi)?;
+            let d = point(u_lo, v_hi)?;
+            Some([
+                loose_line_side(a, b)?,
+                loose_line_side(b, c)?,
+                loose_line_side(d, c)?,
+                loose_line_side(a, d)?,
+            ])
+        }
+        Surface::Cylinder(cylinder) => {
+            let circle = |v: f64| -> Option<OffsetArc> {
+                let center = cylinder.origin() + cylinder.axis() * v;
+                let signed_radius = (point(0.0, v)? - center).dot(&cylinder.x_dir());
+                if !signed_radius.is_finite() || signed_radius.abs() <= 1e-12 {
+                    return None;
+                }
+                let flip = if signed_radius < 0.0 { -1.0 } else { 1.0 };
+                Some((
+                    center,
+                    cylinder.x_dir() * flip,
+                    cylinder.y_dir() * flip,
+                    signed_radius.abs(),
+                ))
+            };
+            let (bottom_center, bx, by, br) = circle(v_lo)?;
+            let (top_center, tx, ty, tr) = circle(v_hi)?;
+            let bottom = loose_arc_side(bottom_center, bx, by, br, u_lo, u_hi)?;
+            let top = loose_arc_side(top_center, tx, ty, tr, u_lo, u_hi)?;
+            let right = loose_line_side(point(u_hi, v_lo)?, point(u_hi, v_hi)?)?;
+            let left = loose_line_side(point(u_lo, v_lo)?, point(u_lo, v_hi)?)?;
+            Some([bottom, right, top, left])
+        }
+        Surface::Cone(cone) => {
+            let circle = |v: f64| -> Option<OffsetArc> {
+                let p = point(0.0, v)?;
+                let axial = (p - cone.apex()).dot(&cone.axis());
+                let center = cone.apex() + cone.axis() * axial;
+                let signed_radius = (p - center).dot(&cone.x_dir());
+                if !signed_radius.is_finite() || signed_radius.abs() <= 1e-12 {
+                    return None;
+                }
+                let flip = if signed_radius < 0.0 { -1.0 } else { 1.0 };
+                Some((
+                    center,
+                    cone.x_dir() * flip,
+                    cone.y_dir() * flip,
+                    signed_radius.abs(),
+                ))
+            };
+            let (bottom_center, bx, by, br) = circle(v_lo)?;
+            let (top_center, tx, ty, tr) = circle(v_hi)?;
+            let bottom = loose_arc_side(bottom_center, bx, by, br, u_lo, u_hi)?;
+            let top = loose_arc_side(top_center, tx, ty, tr, u_lo, u_hi)?;
+            let right = loose_line_side(point(u_hi, v_lo)?, point(u_hi, v_hi)?)?;
+            let left = loose_line_side(point(u_lo, v_lo)?, point(u_lo, v_hi)?)?;
+            Some([bottom, right, top, left])
+        }
+        Surface::Sphere(sphere) => {
+            let center = sphere.center();
+            let radius = (point(0.0, 0.0)? - center).dot(&sphere.normal(0.0, 0.0));
+            if !radius.is_finite() || radius <= 1e-12 {
+                return None;
+            }
+            let bottom = loose_arc_side(
+                center + sphere.z_dir() * (radius * ocad_math::deterministic::sin(v_lo)),
+                sphere.x_dir(),
+                sphere.y_dir(),
+                radius * ocad_math::deterministic::cos(v_lo),
+                u_lo,
+                u_hi,
+            )?;
+            let top = loose_arc_side(
+                center + sphere.z_dir() * (radius * ocad_math::deterministic::sin(v_hi)),
+                sphere.x_dir(),
+                sphere.y_dir(),
+                radius * ocad_math::deterministic::cos(v_hi),
+                u_lo,
+                u_hi,
+            )?;
+            let right = loose_arc_side(
+                center,
+                radial(u_hi, &sphere.x_dir(), &sphere.y_dir()),
+                sphere.z_dir(),
+                radius,
+                v_lo,
+                v_hi,
+            )?;
+            let left = loose_arc_side(
+                center,
+                radial(u_lo, &sphere.x_dir(), &sphere.y_dir()),
+                sphere.z_dir(),
+                radius,
+                v_lo,
+                v_hi,
+            )?;
+            Some([bottom, right, top, left])
+        }
+        Surface::Torus(torus) => {
+            let center = torus.center();
+            let delta = (point(0.0, 0.0)? - torus.point(0.0, 0.0)).dot(&torus.normal(0.0, 0.0));
+            let minor = torus.minor_radius() + delta;
+            if !minor.is_finite() || minor <= 1e-12 {
+                return None;
+            }
+            let major = torus.major_radius();
+            let bottom = loose_arc_side(
+                center + torus.z_dir() * (minor * ocad_math::deterministic::sin(v_lo)),
+                torus.x_dir(),
+                torus.y_dir(),
+                major + minor * ocad_math::deterministic::cos(v_lo),
+                u_lo,
+                u_hi,
+            )?;
+            let top = loose_arc_side(
+                center + torus.z_dir() * (minor * ocad_math::deterministic::sin(v_hi)),
+                torus.x_dir(),
+                torus.y_dir(),
+                major + minor * ocad_math::deterministic::cos(v_hi),
+                u_lo,
+                u_hi,
+            )?;
+            let radial_hi = radial(u_hi, &torus.x_dir(), &torus.y_dir());
+            let right = loose_arc_side(
+                center + major * radial_hi,
+                radial_hi,
+                torus.z_dir(),
+                minor,
+                v_lo,
+                v_hi,
+            )?;
+            let radial_lo = radial(u_lo, &torus.x_dir(), &torus.y_dir());
+            let left = loose_arc_side(
+                center + major * radial_lo,
+                radial_lo,
+                torus.z_dir(),
+                minor,
+                v_lo,
+                v_hi,
+            )?;
+            Some([bottom, right, top, left])
+        }
+        Surface::Extrusion(extrusion) => {
+            let profile = Curve3::Offset(Box::new(OffsetCurve3 {
+                basis: extrusion.basis.clone(),
+                distance: total_distance,
+                ref_dir: extrusion.dir,
+            }));
+            let translate = |amount: f64| -> Curve3 {
+                let t = Rigid3::new(Matrix3::identity(), extrusion.dir * amount);
+                profile.transformed(&t)
+            };
+            let bottom = (translate(v_lo), (u_lo, u_hi));
+            let top = (translate(v_hi), (u_lo, u_hi));
+            let right = loose_line_side(point(u_hi, v_lo)?, point(u_hi, v_hi)?)?;
+            let left = loose_line_side(point(u_lo, v_lo)?, point(u_lo, v_hi)?)?;
+            Some([bottom, right, top, left])
+        }
+        _ => None,
+    }
 }
 
 /// Builds one loose face per patch of a `RECTANGULAR_COMPOSITE_SURFACE`.
@@ -8435,6 +8623,67 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let back = roundtrip_loose(&body);
         assert_eq!(back.topo().len_faces(), 4);
         assert_eq!(back.topo().len_edges(), 16);
+    }
+
+    #[test]
+    fn offset_surfaces_with_windows_build_loose_faces() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=RECTANGULAR_TRIMMED_SURFACE('',#5,0.,2.,0.,1.,.T.,.T.);\n\
+#7=OFFSET_SURFACE('',#6,0.5,.F.);\n\
+#8=CYLINDRICAL_SURFACE('',#4,1.);\n\
+#9=RECTANGULAR_TRIMMED_SURFACE('',#8,0.,1.5707963267948966,0.,2.,.T.,.T.);\n\
+#10=OFFSET_SURFACE('',#9,0.25,.F.);\n\
+#11=SPHERICAL_SURFACE('',#4,1.);\n\
+#12=RECTANGULAR_TRIMMED_SURFACE('',#11,0.,1.5707963267948966,0.2,0.8,.T.,.T.);\n\
+#13=OFFSET_SURFACE('',#12,0.5,.F.);\n\
+#14=TOROIDAL_SURFACE('',#4,1.,0.25);\n\
+#15=RECTANGULAR_TRIMMED_SURFACE('',#14,0.,1.5707963267948966,0.,1.5707963267948966,.T.,.T.);\n\
+#16=OFFSET_SURFACE('',#15,0.25,.F.);\n\
+#17=VECTOR('',#3,1.);\n\
+#18=LINE('',#1,#17);\n\
+#19=VECTOR('',#2,1.);\n\
+#20=SURFACE_OF_LINEAR_EXTRUSION('',#18,#19);\n\
+#21=RECTANGULAR_TRIMMED_SURFACE('',#20,0.,2.,0.,1.,.T.,.T.);\n\
+#22=OFFSET_SURFACE('',#21,0.5,.F.);\n\
+#23=CONICAL_SURFACE('',#4,1.,0.7853981633974483);\n\
+#24=RECTANGULAR_TRIMMED_SURFACE('',#23,0.,1.5707963267948966,0.,1.,.T.,.T.);\n\
+#25=OFFSET_SURFACE('',#24,0.25,.F.);\n\
+#30=GEOMETRIC_SET('',(#7,#10,#13,#16,#22,#25));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let body = loose_body_from_text(text, 30);
+        assert_eq!(body.topo().len_faces(), 6);
+        assert_eq!(body.topo().len_edges(), 24);
+        let t = Tolerances::spike();
+        let area = |index: u32| {
+            ocad_topoalgo::measure::face_area(
+                &body,
+                &FaceUse {
+                    face: FaceId(index),
+                    sense: Sense::Forward,
+                },
+                &t,
+            )
+            .unwrap()
+        };
+        assert!((area(0) - 2.0).abs() < 1e-9, "{}", area(0));
+        assert!(
+            (area(1) - 1.25 * std::f64::consts::PI).abs() < 1e-8,
+            "{}",
+            area(1)
+        );
+        let sphere_area = 0.5 * std::f64::consts::PI * 2.25 * ((0.8f64).sin() - (0.2f64).sin());
+        assert!((area(2) - sphere_area).abs() < 1e-8, "{}", area(2));
+        assert!(area(3) > 0.0, "{}", area(3));
+        assert!((area(4) - 2.0).abs() < 1e-9, "{}", area(4));
+        assert!(area(5) > 0.0, "{}", area(5));
+        let back = roundtrip_loose(&body);
+        assert_eq!(back.topo().len_faces(), 6);
+        assert_eq!(back.topo().len_edges(), 24);
     }
 
     #[test]
