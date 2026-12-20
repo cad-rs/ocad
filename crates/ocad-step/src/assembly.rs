@@ -154,13 +154,23 @@ impl Rigid3 {
         min: &Point3<f64>,
         max: &Point3<f64>,
     ) -> (Point3<f64>, Point3<f64>) {
+        self.transform_scaled_bounds(min, max, 1.0)
+    }
+
+    /// Conservative axis-aligned bounds of a box scaled by a positive factor
+    /// about the origin and then mapped by this rigid transform.
+    pub fn transform_scaled_bounds(
+        &self,
+        min: &Point3<f64>,
+        max: &Point3<f64>,
+        scale: f64,
+    ) -> (Point3<f64>, Point3<f64>) {
         let mut new_min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
         let mut new_max = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for cx in [min.x, max.x] {
             for cy in [min.y, max.y] {
                 for cz in [min.z, max.z] {
-                    let corner =
-                        Point3::from(self.translation + self.rotation * Vector3::new(cx, cy, cz));
+                    let corner = self.apply(Point3::new(cx * scale, cy * scale, cz * scale));
                     new_min = new_min.inf(&corner);
                     new_max = new_max.sup(&corner);
                 }
@@ -455,7 +465,9 @@ impl MappedFile {
             let Some((min, max)) = local else {
                 return;
             };
-            let (tmin, tmax) = replica.transform.transform_bounds(&min, &max);
+            let (tmin, tmax) = replica
+                .transform
+                .transform_scaled_bounds(&min, &max, replica.scale);
             include(bounds, tmin);
             include(bounds, tmax);
             return;

@@ -3052,10 +3052,11 @@ fn geometric_set_model_body(
         let Some(parent) = geometric_set_model_body(file, replica.parent_set, t, depth + 1)? else {
             return Ok(None);
         };
-        return Ok(Some(transformed_body(
+        return Ok(Some(replica_body(
             &parent,
-            &replica.transform.to_math(),
-        )));
+            &replica.transform,
+            replica.scale,
+        )?));
     }
     let set = file
         .geometric_sets
@@ -4284,7 +4285,7 @@ pub fn solid_body(file: &MappedFile, solid_id: u64, t: &Tolerances) -> Result<Bo
 }
 
 /// Builds one body from a `SOLID_REPLICA`: its parent solid model built
-/// recursively and mapped through the replica's rigid transform.
+/// recursively and mapped through the replica transform.
 pub fn solid_replica_body(
     file: &MappedFile,
     replica_id: u64,
@@ -4311,12 +4312,32 @@ fn solid_model_body(
         solid_body(file, id, t)
     } else if let Some(replica) = file.solid_replicas.iter().find(|r| r.id == id) {
         let parent = solid_model_body(file, replica.parent_solid, t, stack)?;
-        Ok(transformed_body(&parent, &replica.transform.to_math()))
+        replica_body(&parent, &replica.transform, replica.scale)
     } else {
         Err(BrepError::Missing("solid model"))
     };
     stack.pop();
     result
+}
+
+/// Maps a parent replica body by its positive uniform scale about the origin
+/// and then its rigid transform, matching the similarity
+/// `p' = translation + scale * rotation * p`.
+fn replica_body(
+    body: &Body,
+    transform: &crate::assembly::Rigid3,
+    scale: f64,
+) -> Result<Body, BrepError> {
+    if (scale - 1.0).abs() <= 1e-12 {
+        return Ok(transformed_body(body, &transform.to_math()));
+    }
+    let scaled = ocad_build::scaled_body(body, Point3::origin(), scale).map_err(|error| {
+        BrepError::Rejected {
+            entity: "replica",
+            reason: error.to_string(),
+        }
+    })?;
+    Ok(transformed_body(&scaled, &transform.to_math()))
 }
 
 /// One vertical extrusion edge over `old_vertex`, cached per profile vertex.
@@ -9478,6 +9499,111 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             "{rmax:?} vs {bmax:?}"
         );
         assert_eq!(file.definition_solid_replicas(43), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn scaled_solid_replica_scales_parent_body_and_bounds() {
+        let text = QUAD_SHELLS.replace(
+            "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n",
+            "#45=SHAPE_REPRESENTATION('SR',(#53),$);\n\
+#50=CARTESIAN_POINT('',(10.,2.,0.));\n\
+#51=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#50,2.,*);\n\
+#52=MANIFOLD_SOLID_BREP('',#36);\n\
+#53=SOLID_REPLICA('',#52,#51);\n",
+        );
+        let file = parse_text(&text);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let bodies = file.definition_bodies(43, &Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let replica = solid_replica_body(&file, 53, &Tolerances::spike()).unwrap();
+        for body in [&bodies[0], &replica] {
+            let (min, max) = body_bounds(body);
+            assert!((min - Point3::new(10.0, 2.0, 0.0)).norm() < 1e-9, "{min:?}");
+            assert!((max - Point3::new(12.0, 4.0, 0.0)).norm() < 1e-9, "{max:?}");
+        }
+        let (min, max) = file.definition_bounds(43).unwrap();
+        assert!((min - Point3::new(10.0, 2.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(12.0, 4.0, 0.0)).norm() < 1e-9, "{max:?}");
+        assert_eq!(file.definition_solid_replicas(43), vec![53]);
+    }
+
+    #[test]
+    fn scaled_geometric_set_replica_scales_loose_geometry() {
+        let file = parse_text(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(1.,2.,3.));\n\
+#2=GEOMETRIC_SET('',(#1));\n\
+#3=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#4=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#3,2.,*);\n\
+#5=GEOMETRIC_SET_REPLICA('',*,#2,#4);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let body = geometric_set_body(&file, 5, &Tolerances::spike())
+            .unwrap()
+            .expect("replicated loose set");
+        assert_eq!(body.topo().len_vertices(), 1);
+        let point = body.point(VertexId(0)).unwrap();
+        assert!(
+            (point - Point3::new(12.0, 4.0, 6.0)).norm() < 1e-9,
+            "{point:?}"
+        );
+    }
+
+    #[test]
+    fn scaled_solid_replica_rebuilds_curved_faces_and_pcurves() {
+        let text = CYLINDER_INCH_DEGREE_SEAM
+            .replace(
+                "#36=EDGE_CURVE('',#29,#31,#34,.T.);\n",
+                "#36=EDGE_CURVE('',#29,#31,#71,.T.);\n",
+            )
+            .replace(
+                "#37=EDGE_CURVE('',#29,#29,#26,.T.);\n",
+                "#37=EDGE_CURVE('',#29,#29,#86,.T.);\n",
+            )
+            .replace(
+                "ENDSEC;\nEND-ISO-10303-21;\n",
+                "#100=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#101=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#100,2.,*);\n\
+#102=SOLID_REPLICA('',#58,#101);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+            );
+        let file = parse_text(&text);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let body = solid_replica_body(&file, 102, &Tolerances::spike()).unwrap();
+        assert_eq!(body.topo().len_faces(), 3);
+        let side = (0..body.topo().len_faces())
+            .map(|fi| FaceId(fi as u32))
+            .find(|id| matches!(body.face(*id).unwrap().surface, Surface::Cylinder(_)))
+            .expect("cylinder side face");
+        let geometry = body.face(side).unwrap();
+        let Surface::Cylinder(cylinder) = &geometry.surface else {
+            unreachable!()
+        };
+        assert!((cylinder.radius() - 50.8).abs() < 1e-9);
+        assert!(
+            (cylinder.origin() - Point3::new(254.0, 0.0, 0.0)).norm() < 1e-9,
+            "{:?}",
+            cylinder.origin()
+        );
+        let bottom = (0..body.topo().len_faces())
+            .map(|fi| FaceId(fi as u32))
+            .find(|id| {
+                let geometry = body.face(*id).unwrap();
+                matches!(geometry.surface, Surface::Plane(_))
+                    && geometry
+                        .surface
+                        .point(0.0, 0.0)
+                        .is_ok_and(|p| (p.z).abs() < 1e-9)
+            })
+            .expect("bottom cap face");
+        let rim = body.topo().face_loops(bottom).unwrap()[0].uses[0].edge;
+        let uv = body
+            .edge_parameter_to_uv_for_use(bottom, rim, Sense::Forward, std::f64::consts::FRAC_PI_2)
+            .unwrap();
+        assert!(
+            uv.x.abs() < 1e-9 && (uv.y - 50.8).abs() < 1e-9,
+            "scaled rim uv {uv:?}"
+        );
     }
 
     #[test]

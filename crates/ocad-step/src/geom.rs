@@ -887,8 +887,12 @@ pub struct SolidReplicaRecord {
     pub id: u64,
     /// Referenced parent solid model entity.
     pub parent_solid: u64,
-    /// Resolved rigid transform from parent coordinates to replica coordinates.
+    /// Resolved rigid transform from parent coordinates to replica coordinates,
+    /// applied after the positive uniform scale.
     pub transform: crate::assembly::Rigid3,
+    /// Positive uniform scale factor from parent coordinates to replica
+    /// coordinates.
+    pub scale: f64,
 }
 
 /// Structure record for `EXTRUDED_AREA_SOLID`: a planar curve-bounded area
@@ -1022,8 +1026,12 @@ pub struct GeometricSetReplicaRecord {
     pub id: u64,
     /// Referenced parent geometric set entity.
     pub parent_set: u64,
-    /// Resolved rigid transform from parent coordinates to replica coordinates.
+    /// Resolved rigid transform from parent coordinates to replica coordinates,
+    /// applied after the positive uniform scale.
     pub transform: crate::assembly::Rigid3,
+    /// Positive uniform scale factor from parent coordinates to replica
+    /// coordinates.
+    pub scale: f64,
 }
 
 /// Structure record for `MANIFOLD_SOLID_BREP` and `BREP_WITH_VOIDS`.
@@ -2465,24 +2473,18 @@ impl GeometryMapper {
     }
 
     /// Resolves a replica's transformation operator as a rigid transform.
-    fn replica_rigid_transform(
-        &mut self,
-        operator_id: u64,
-        reason: &'static str,
-    ) -> Result<crate::assembly::Rigid3, Skip> {
-        let transform = self.replica_transform(operator_id)?;
-        transform.rigid().ok_or(Skip::Bad(reason))
-    }
-
     fn map_solid_replica(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let parent_solid = ref_id(params.get(1))?;
         let operator_id = ref_id(params.get(2))?;
-        let transform =
-            self.replica_rigid_transform(operator_id, "scaled solid replica operator")?;
+        let transform = self.replica_transform(operator_id)?;
         self.file.solid_replicas.push(SolidReplicaRecord {
             id,
             parent_solid,
-            transform,
+            transform: crate::assembly::Rigid3 {
+                rotation: transform.rotation,
+                translation: transform.translation,
+            },
+            scale: transform.scale,
         });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -2694,14 +2696,17 @@ impl GeometryMapper {
         } else {
             (ref_id(params.get(1))?, ref_id(params.get(2))?)
         };
-        let transform =
-            self.replica_rigid_transform(operator_id, "scaled geometric set replica operator")?;
+        let transform = self.replica_transform(operator_id)?;
         self.file
             .geometric_set_replicas
             .push(GeometricSetReplicaRecord {
                 id,
                 parent_set,
-                transform,
+                transform: crate::assembly::Rigid3 {
+                    rotation: transform.rotation,
+                    translation: transform.translation,
+                },
+                scale: transform.scale,
             });
         self.built.insert(id, Built::Other);
         Ok(())
@@ -10284,6 +10289,28 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let set = &file.geometric_set_replicas[0];
         assert_eq!((set.id, set.parent_set), (6, 5));
         assert!((set.transform.translation - Vector3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn solid_and_geometric_set_replicas_keep_scaled_transforms() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#2=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#1,2.,*);\n\
+#3=MANIFOLD_SOLID_BREP('',#99);\n\
+#4=SOLID_REPLICA('',#3,#2);\n\
+#5=GEOMETRIC_SET('',(#100));\n\
+#6=GEOMETRIC_SET_REPLICA('',*,#5,#2);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let solid = &file.solid_replicas[0];
+        assert_eq!((solid.id, solid.parent_solid), (4, 3));
+        assert!((solid.transform.translation - Vector3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        assert!((solid.scale - 2.0).abs() < 1e-12);
+        let set = &file.geometric_set_replicas[0];
+        assert_eq!((set.id, set.parent_set), (6, 5));
+        assert!((set.transform.translation - Vector3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        assert!((set.scale - 2.0).abs() < 1e-12);
     }
 
     #[test]
