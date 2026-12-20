@@ -410,6 +410,9 @@
 
 - **同轴回转壁对局部修补补充 (2026-12-20)**: springrep `rolling.rs:850-1042` 的 `Ring` 支持两面任选同轴 `Plane/Cylinder/Cone/Torus/Sphere/Revolution`, 在子午半平面保存球心与两接触点, 环面中心取球心轴向高度、主半径取球心到轴距离, 经向接缝覆盖任意 `tube` 扫角; `rolling.rs:950-1050` 的 `ring_of` 逐链接校验圆心在轴、同轴面与整圈封闭; cadrs `rim_blend.rs:1-180,220-450` 的 `Read::of` 对两同轴回转面作子午 `Meridian` 偏移求交, `cut_whole` 同时裁修两面并重建双面接缝/新接触圆; SolidCore `fillet_exact/class.rs:1500-1690` 按同轴回转面偏移线求交分类. 本仓据此新增 `try_blend_revolved_pair_rim`, 支持相邻面为同轴 `Cylinder`/正半角 `Cone` 的整圆棱边: 从两面环方向与接缝线导出面法向并校验载体自然法向, 共用楔角切线长/球心环与双面接触圆, 分别裁短两面接缝并构造环面或回转线性倒角带, 保持局部拓扑复制与其他未改几何不变; 新增手工圆柱-圆锥轴体凹棱边的精确圆角/倒角体积测试.
 
+
+- **同轴壁对多棱边一次选择补充 (2026-12-20)**: springrep `rim.rs:59-120,306-409` 的 `rims` 接收 `picked:&[Picked]` 多选圆棱边并按序重建/检查; cadrs `rim_blend.rs`/`fillet.rs` 对多圆棱边链逐条解析; 本仓复用既有 `try_blend_plane_revolved_rims` 多选重定位 (`find_rim_edge` 圆心/法向/半径/端点) 模式到同轴圆柱/圆锥壁对, 顺序修补并支持阶梯轴上下多条凹/凸连接棱边一次选择, 同时保留未改几何与前步新增混合带; 新增手工阶梯轴双连接棱边精确体积测试.
+
 2. **精度分两层是共识**：
    - **精确类（G-01 必须有）**：平面/平面直边→圆柱或平面倒角；平面/圆柱（含边界圆/直边条件）→环面/圆柱；平面/圆锥→有理二次/四次曲面；同轴回转、平行圆柱、球/柱/锥等闭式类。OCCT 用 `ChFiKPart_*` 逐组合解析；SolidCore 用 Dahl–Krasauskas 分类表统一生成精确有理面；cadrs/springrep/geop 对圆柱/环面/平面等闭式直建。
    - **通用层**：滚动球/倒角站位 + 沿链自适应布站 + 截面带构造。OCCT 用 `BRepBlend_AppSurf`（AppDef 拟合）；cadrs/springrep/geop 用**跨截面精确有理二次弧 + 沿链插值/蒙皮成有理 B-spline（横向 2 次、纵向 3 次）**，并在站位间中点按偏差加站；SolidCore 更进一步把面存成“定义 + 认证 B-spline 网”，用区间/Krawczyk 证明误差界 ε，只有导出时才展平。

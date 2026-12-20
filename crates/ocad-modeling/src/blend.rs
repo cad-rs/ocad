@@ -395,7 +395,7 @@ fn blend_dispatch(
     if let Some(result) = try_blend_plane_revolved_rims(body, edges, spec, t)? {
         return Ok(result);
     }
-    if let Some(result) = try_blend_revolved_pair_rim(body, edges, spec, t)? {
+    if let Some(result) = try_blend_revolved_pair_rims(body, edges, spec, t)? {
         return Ok(result);
     }
     blend_planar(body, edges, spec, t)
@@ -2274,6 +2274,67 @@ fn try_blend_plane_revolved_rim(
     builder.add_solid(new_shell).map_err(map_build_error)?;
     let result = builder.build();
     validate_result(&result, t)?;
+    Ok(Some(result))
+}
+
+fn try_blend_revolved_pair_rims(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    if selected.len() == 1 {
+        let Some(&edge) = selected.iter().next() else {
+            return Ok(None);
+        };
+        return try_blend_revolved_pair_rim(body, &[edge], spec, t);
+    }
+    let scale = scale_of(body);
+    let tol = match_tol(t, scale);
+    let mut sources = Vec::with_capacity(selected.len());
+    for &edge in &selected {
+        let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
+        if geometry.degenerated {
+            return Ok(None);
+        }
+        let Curve3::Circle(circle) = &geometry.curve else {
+            return Ok(None);
+        };
+        let start = body.topo().edge_start(edge).ok_or(BlendError::Missing)?;
+        let end = body.topo().edge_end(edge).ok_or(BlendError::Missing)?;
+        if start != end
+            || ((geometry.range.1 - geometry.range.0) - std::f64::consts::TAU).abs() > 1.0e-6
+        {
+            return Ok(None);
+        }
+        sources.push((
+            circle.center(),
+            circle.normal(),
+            circle.radius(),
+            body.point(start).map_err(|_| BlendError::Missing)?,
+        ));
+    }
+    let first = *selected.iter().next().ok_or(BlendError::Missing)?;
+    let Some(mut result) = try_blend_revolved_pair_rim(body, &[first], spec, t)? else {
+        return Ok(None);
+    };
+    for &(center, normal, radius, start_point) in sources.iter().skip(1) {
+        let Some(mapped) = find_rim_edge(&result, center, normal, radius, start_point, tol) else {
+            return Err(BlendError::InvalidResult(
+                "a selected rim was lost during the local rebuild".to_string(),
+            ));
+        };
+        let Some(next) = try_blend_revolved_pair_rim(&result, &[mapped], spec, t)? else {
+            return Err(BlendError::Unsupported(
+                "not all selected edges are coaxial revolved wall rims".to_string(),
+            ));
+        };
+        result = next;
+    }
     Ok(Some(result))
 }
 
@@ -7901,6 +7962,232 @@ mod hole_rim_tests {
             (got_chamfer - (original + added_chamfer)).abs() < 1e-6,
             "cylinder-cone chamfer vol={got_chamfer} expected={}",
             original + added_chamfer
+        );
+    }
+
+    fn cylinder_cone_cylinder_shaft() -> Body {
+        let t = Tolerances::spike();
+        let mut b = BodyBuilder::new();
+        let v_bottom = b.add_vertex_with_tolerance(Point3::new(2.0, 0.0, 0.0), t.linear);
+        let v_low = b.add_vertex_with_tolerance(Point3::new(2.0, 0.0, 2.0), t.linear);
+        let v_high = b.add_vertex_with_tolerance(Point3::new(4.0, 0.0, 4.0), t.linear);
+        let v_top = b.add_vertex_with_tolerance(Point3::new(4.0, 0.0, 6.0), t.linear);
+        let x = Vector3::new(1.0, 0.0, 0.0);
+        let y = Vector3::new(0.0, 1.0, 0.0);
+        let z = Vector3::new(0.0, 0.0, 1.0);
+        let circle = |center: Point3<f64>, radius: f64| {
+            Curve3::Circle(Circle3::try_new(center, x, y, radius).unwrap())
+        };
+        let e_bottom = b
+            .add_edge(
+                circle(Point3::origin(), 2.0),
+                (0.0, std::f64::consts::TAU),
+                v_bottom,
+                v_bottom,
+                &t,
+            )
+            .unwrap();
+        let e_low = b
+            .add_edge(
+                circle(Point3::new(0.0, 0.0, 2.0), 2.0),
+                (0.0, std::f64::consts::TAU),
+                v_low,
+                v_low,
+                &t,
+            )
+            .unwrap();
+        let e_high = b
+            .add_edge(
+                circle(Point3::new(0.0, 0.0, 4.0), 4.0),
+                (0.0, std::f64::consts::TAU),
+                v_high,
+                v_high,
+                &t,
+            )
+            .unwrap();
+        let e_top = b
+            .add_edge(
+                circle(Point3::new(0.0, 0.0, 6.0), 4.0),
+                (0.0, std::f64::consts::TAU),
+                v_top,
+                v_top,
+                &t,
+            )
+            .unwrap();
+        let seam_lower = b
+            .add_edge(
+                Curve3::Line(Line3::try_new(Point3::new(2.0, 0.0, 0.0), z).unwrap()),
+                (0.0, 2.0),
+                v_bottom,
+                v_low,
+                &t,
+            )
+            .unwrap();
+        let cone_dir = Vector3::new(1.0, 0.0, 1.0).normalize();
+        let seam_cone = b
+            .add_edge(
+                Curve3::Line(Line3::try_new(Point3::new(2.0, 0.0, 2.0), cone_dir).unwrap()),
+                (0.0, 8.0_f64.sqrt()),
+                v_low,
+                v_high,
+                &t,
+            )
+            .unwrap();
+        let seam_upper = b
+            .add_edge(
+                Curve3::Line(Line3::try_new(Point3::new(4.0, 0.0, 4.0), z).unwrap()),
+                (0.0, 2.0),
+                v_high,
+                v_top,
+                &t,
+            )
+            .unwrap();
+        let use_edge = |edge: EdgeId, forward: bool| EdgeUse {
+            edge,
+            sense: if forward {
+                Sense::Forward
+            } else {
+                Sense::Reversed
+            },
+        };
+        let plane = |origin: Point3<f64>| Surface::Plane(Plane::try_new(origin, x, y).unwrap());
+        let f_bottom = b
+            .add_face(
+                plane(Point3::origin()),
+                false,
+                vec![Loop {
+                    uses: vec![use_edge(e_bottom, false)],
+                }],
+                &t,
+            )
+            .unwrap();
+        let f_lower = b
+            .add_face(
+                Surface::Cylinder(Cylinder::try_new(Point3::origin(), z, x, y, 2.0).unwrap()),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        use_edge(e_low, false),
+                        use_edge(seam_lower, false),
+                        use_edge(e_bottom, true),
+                        use_edge(seam_lower, true),
+                    ],
+                }],
+                &t,
+            )
+            .unwrap();
+        let semi = 1.0_f64.atan();
+        let f_cone = b
+            .add_face(
+                Surface::Cone(Cone::try_new(Point3::origin(), z, x, y, semi).unwrap()),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        use_edge(e_high, false),
+                        use_edge(seam_cone, false),
+                        use_edge(e_low, true),
+                        use_edge(seam_cone, true),
+                    ],
+                }],
+                &t,
+            )
+            .unwrap();
+        let f_upper = b
+            .add_face(
+                Surface::Cylinder(Cylinder::try_new(Point3::origin(), z, x, y, 4.0).unwrap()),
+                true,
+                vec![Loop {
+                    uses: vec![
+                        use_edge(e_top, false),
+                        use_edge(seam_upper, false),
+                        use_edge(e_high, true),
+                        use_edge(seam_upper, true),
+                    ],
+                }],
+                &t,
+            )
+            .unwrap();
+        let f_top = b
+            .add_face(
+                plane(Point3::new(0.0, 0.0, 6.0)),
+                true,
+                vec![Loop {
+                    uses: vec![use_edge(e_top, true)],
+                }],
+                &t,
+            )
+            .unwrap();
+        let shell = b
+            .add_shell(
+                [f_bottom, f_lower, f_cone, f_upper, f_top]
+                    .into_iter()
+                    .map(|face| FaceUse {
+                        face,
+                        sense: Sense::Forward,
+                    })
+                    .collect(),
+                &t,
+            )
+            .unwrap();
+        b.add_solid(shell).unwrap();
+        b.build()
+    }
+
+    fn junction_edges(body: &Body) -> (EdgeId, EdgeId) {
+        let mut low = None;
+        let mut high = None;
+        for i in 0..body.topo().len_edges() {
+            let edge = EdgeId(i as u32);
+            let Ok(geometry) = body.edge(edge) else {
+                continue;
+            };
+            let Curve3::Circle(circle) = &geometry.curve else {
+                continue;
+            };
+            let center = circle.center();
+            if center.x.abs() < 1.0e-6 && center.y.abs() < 1.0e-6 {
+                if (center.z - 2.0).abs() < 1.0e-6 && (circle.radius() - 2.0).abs() < 1.0e-6 {
+                    low = Some(edge);
+                }
+                if (center.z - 4.0).abs() < 1.0e-6 && (circle.radius() - 4.0).abs() < 1.0e-6 {
+                    high = Some(edge);
+                }
+            }
+        }
+        (low.expect("low junction"), high.expect("high junction"))
+    }
+
+    #[test]
+    fn coaxial_pair_selections_on_stepped_shaft_exact_volume() {
+        let t = Tolerances::spike();
+        let body = cylinder_cone_cylinder_shaft();
+        let original = 176.0 * std::f64::consts::PI / 3.0;
+        assert!((volume(&body, &t) - original).abs() < 1e-6);
+        let (low, high) = junction_edges(&body);
+        let sqrt2 = std::f64::consts::SQRT_2;
+        let low_d1 = (0.0, -1.0);
+        let low_d2 = (1.0 / sqrt2, 1.0 / sqrt2);
+        let high_d1 = (-1.0 / sqrt2, -1.0 / sqrt2);
+        let high_d2 = (0.0, 1.0);
+        let r = 0.2;
+        let rounded = fillet(&body, &[low, high], r, &t).unwrap();
+        let added = wedge_fillet_volume_dirs(2.0, r, low_d1, low_d2);
+        let removed = wedge_fillet_volume_dirs(4.0, r, high_d1, high_d2);
+        let got = volume(&rounded, &t);
+        assert!(
+            (got - (original + added - removed)).abs() < 1e-6,
+            "stepped shaft fillet vol={got} expected={}",
+            original + added - removed
+        );
+        let d = 0.2;
+        let chamfered = chamfer(&body, &[low, high], ChamferSpec::Symmetric(d), &t).unwrap();
+        let added_chamfer = wedge_chamfer_volume_dirs(2.0, d, low_d1, low_d2);
+        let removed_chamfer = wedge_chamfer_volume_dirs(4.0, d, high_d1, high_d2);
+        let got_chamfer = volume(&chamfered, &t);
+        assert!(
+            (got_chamfer - (original + added_chamfer - removed_chamfer)).abs() < 1e-6,
+            "stepped shaft chamfer vol={got_chamfer} expected={}",
+            original + added_chamfer - removed_chamfer
         );
     }
 }
