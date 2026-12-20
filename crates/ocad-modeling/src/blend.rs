@@ -1,12 +1,12 @@
 //! Blends (O-401/O-402): constant-radius fillets and chamfers on straight
-//! edges between planar faces, on circular rims between a plane and a
-//! coaxial cylinder, and the planar vertex chamfer.
+//! edges between planar faces, on circular rims of a plane-capped coaxial
+//! cylinder or cone frustum, and the planar vertex chamfer.
 //!
-//! The first slice builds the exact analytic classes: a constant-radius
-//! fillet along a straight edge between two planes is a circular cylinder
-//! tangent to both faces, a chamfer is a plane through the two contact
-//! lines, a circular rim fillet is a torus band tangent to the cap and
-//! wall, and a circular rim chamfer is a cone band through both contact
+//! The built exact analytic classes: a constant-radius fillet along a
+//! straight edge between two planes is a circular cylinder tangent to both
+//! faces, a chamfer is a plane through the two contact lines, a circular
+//! rim fillet is a torus band tangent to the cap and wall, and a circular
+//! rim chamfer is a cone, cylinder or plane band through both contact
 //! circles. Rails, corners and ends are solved from the section geometry
 //! (the rolling ball centre on the two face offsets; the chamfer contacts at
 //! its requested face distances), the touching faces are trimmed locally,
@@ -14,9 +14,10 @@
 //! Free ends cap on the third face; two blends meeting at a vertex mitre on
 //! their exact intersection; three convex fillets close with a spherical
 //! patch; three convex chamfers meet at their common plane point. The
-//! first slice covers one closed solid of planar single-loop faces or a
-//! plain right circular cylinder; arbitrary curved faces, tangent-chain
-//! propagation, variable radius, setbacks and overflow are later slices.
+//! current coverage is one closed solid of planar single-loop faces or a
+//! plain plane-capped right cylinder or cone frustum; arbitrary curved
+//! faces, tangent-chain propagation, variable radius, setbacks and overflow
+//! are later slices.
 //!
 //! The geometry is pure and deterministic: inputs are immutable, every
 //! output is a new [`Body`], and failures are typed.
@@ -266,10 +267,114 @@ enum RimBlend {
 }
 
 #[derive(Debug, Clone)]
-struct CylinderRim {
+struct RevolvedRim {
     edge: EdgeId,
     cap_face: FaceId,
-    z: f64,
+    axial: f64,
+    radius: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RevolvedWall {
+    radius_bottom: f64,
+    radius_top: f64,
+    height: f64,
+}
+
+impl RevolvedWall {
+    fn tan_alpha(self) -> f64 {
+        (self.radius_top - self.radius_bottom) / self.height
+    }
+
+    fn sin_cos_alpha(self) -> (f64, f64) {
+        let rise = self.radius_top - self.radius_bottom;
+        let slant = (rise * rise + self.height * self.height).sqrt();
+        (rise / slant, self.height / slant)
+    }
+
+    fn radius_at(self, z: f64) -> f64 {
+        self.radius_bottom + self.tan_alpha() * z
+    }
+
+    fn scale(self) -> f64 {
+        self.radius_bottom
+            .max(self.radius_top)
+            .max(self.height)
+            .max(1.0)
+    }
+}
+
+enum RevolvedSupport {
+    Cylinder(Cylinder),
+    Cone(Cone),
+}
+
+impl RevolvedSupport {
+    fn axis(&self) -> Vector3<f64> {
+        match self {
+            Self::Cylinder(cylinder) => cylinder.axis(),
+            Self::Cone(cone) => cone.axis(),
+        }
+    }
+
+    fn axis_origin(&self) -> Point3<f64> {
+        match self {
+            Self::Cylinder(cylinder) => cylinder.origin(),
+            Self::Cone(cone) => cone.apex(),
+        }
+    }
+
+    fn x_dir(&self) -> Vector3<f64> {
+        match self {
+            Self::Cylinder(cylinder) => cylinder.x_dir(),
+            Self::Cone(cone) => cone.x_dir(),
+        }
+    }
+
+    fn expected_radius(&self, axial: f64, tol: f64) -> Option<f64> {
+        match self {
+            Self::Cylinder(cylinder) => Some(cylinder.radius()),
+            Self::Cone(cone) => {
+                if cone.semi_angle() <= 0.0 {
+                    return None;
+                }
+                let expected = axial * ocad_math::deterministic::tan(cone.semi_angle());
+                (expected.is_finite() && expected > tol).then_some(expected)
+            }
+        }
+    }
+}
+
+struct RimSection {
+    origin: Point3<f64>,
+    wall_dir: Vector3<f64>,
+    cap_dir: Vector3<f64>,
+    wall_normal: Vector3<f64>,
+    cap_normal: Vector3<f64>,
+}
+
+fn rim_section(wall: RevolvedWall, top: bool) -> RimSection {
+    let (sin_a, cos_a) = wall.sin_cos_alpha();
+    let x = Vector3::new(1.0, 0.0, 0.0);
+    let z = Vector3::new(0.0, 0.0, 1.0);
+    let wall_normal = cos_a * x - sin_a * z;
+    if top {
+        RimSection {
+            origin: Point3::new(wall.radius_top, 0.0, wall.height),
+            wall_dir: -sin_a * x - cos_a * z,
+            cap_dir: -x,
+            wall_normal,
+            cap_normal: z,
+        }
+    } else {
+        RimSection {
+            origin: Point3::new(wall.radius_bottom, 0.0, 0.0),
+            wall_dir: sin_a * x + cos_a * z,
+            cap_dir: -x,
+            wall_normal,
+            cap_normal: -z,
+        }
+    }
 }
 
 fn blend_dispatch(
@@ -278,13 +383,13 @@ fn blend_dispatch(
     spec: BlendSpec,
     t: &Tolerances,
 ) -> Result<Body, BlendError> {
-    if let Some(result) = try_blend_cylinder_rims(body, edges, spec, t)? {
+    if let Some(result) = try_blend_revolved_rims(body, edges, spec, t)? {
         return Ok(result);
     }
     blend_planar(body, edges, spec, t)
 }
 
-fn try_blend_cylinder_rims(
+fn try_blend_revolved_rims(
     body: &Body,
     edges: &[EdgeId],
     spec: BlendSpec,
@@ -305,7 +410,7 @@ fn try_blend_cylinder_rims(
         .solid_faces(SolidId(0))
         .map_err(|_| BlendError::Missing)?;
     let mut wall_face = None;
-    let mut wall_cylinder = None;
+    let mut wall_support = None;
     let mut cap_faces = Vec::new();
     for use_ in shell_faces {
         let geometry = body.face(use_.face).map_err(|_| BlendError::Missing)?;
@@ -315,13 +420,20 @@ fn try_blend_cylinder_rims(
                     return Ok(None);
                 }
                 wall_face = Some(use_.face);
-                wall_cylinder = Some(cylinder.clone());
+                wall_support = Some(RevolvedSupport::Cylinder(cylinder.clone()));
+            }
+            Surface::Cone(cone) => {
+                if wall_face.is_some() {
+                    return Ok(None);
+                }
+                wall_face = Some(use_.face);
+                wall_support = Some(RevolvedSupport::Cone(cone.clone()));
             }
             Surface::Plane(_) => cap_faces.push(use_.face),
             _ => return Ok(None),
         }
     }
-    let (Some(wall_face), Some(cylinder)) = (wall_face, wall_cylinder) else {
+    let (Some(wall_face), Some(support)) = (wall_face, wall_support) else {
         return Ok(None);
     };
     if cap_faces.len() != 2 {
@@ -329,8 +441,8 @@ fn try_blend_cylinder_rims(
     }
     let scale = scale_of(body);
     let tol = match_tol(t, scale);
-    let axis = cylinder.axis();
-    let radius = cylinder.radius();
+    let axis = support.axis();
+    let axis_origin = support.axis_origin();
     let mut edge_faces: BTreeMap<EdgeId, BTreeSet<FaceId>> = BTreeMap::new();
     for use_ in shell_faces {
         let loops = body
@@ -388,11 +500,14 @@ fn try_blend_cylinder_rims(
                 {
                     return Ok(None);
                 }
-                let relative = circle.center() - cylinder.origin();
-                let z = relative.dot(&axis);
-                let radial = relative - axis * z;
+                let relative = circle.center() - axis_origin;
+                let axial = relative.dot(&axis);
+                let radial = relative - axis * axial;
+                let Some(expected_radius) = support.expected_radius(axial, tol) else {
+                    return Ok(None);
+                };
                 if radial.norm() > tol
-                    || (circle.radius() - radius).abs() > tol
+                    || (circle.radius() - expected_radius).abs() > tol
                     || circle.normal().dot(&axis).abs() < 1.0 - 1.0e-7
                 {
                     return Ok(None);
@@ -416,7 +531,12 @@ fn try_blend_cylinder_rims(
                 if loops.len() != 1 || loops[0].uses.len() != 1 || loops[0].uses[0].edge != edge {
                     return Ok(None);
                 }
-                rims.push(CylinderRim { edge, cap_face, z });
+                rims.push(RevolvedRim {
+                    edge,
+                    cap_face,
+                    axial,
+                    radius: expected_radius,
+                });
             }
             _ => return Ok(None),
         }
@@ -424,11 +544,27 @@ fn try_blend_cylinder_rims(
     if rims.len() != 2 || seam_lines != 1 || rims[0].cap_face == rims[1].cap_face {
         return Ok(None);
     }
-    rims.sort_by(|a, b| a.z.total_cmp(&b.z));
-    let height = rims[1].z - rims[0].z;
+    rims.sort_by(|a, b| a.axial.total_cmp(&b.axial));
+    let height = rims[1].axial - rims[0].axial;
     if !height.is_finite() || height <= tol {
         return Ok(None);
     }
+    let (radius_bottom, radius_top) = if (rims[1].radius - rims[0].radius).abs() <= tol {
+        let radius = 0.5 * (rims[0].radius + rims[1].radius);
+        (radius, radius)
+    } else if rims[1].radius >= rims[0].radius {
+        (rims[0].radius, rims[1].radius)
+    } else {
+        return Ok(None);
+    };
+    if radius_bottom <= tol || radius_top <= tol {
+        return Ok(None);
+    }
+    let wall = RevolvedWall {
+        radius_bottom,
+        radius_top,
+        height,
+    };
     let mut bottom_selected = false;
     let mut top_selected = false;
     for &edge in &selected {
@@ -438,41 +574,55 @@ fn try_blend_cylinder_rims(
             top_selected = true;
         } else if edge_faces.contains_key(&edge) {
             return Err(BlendError::Unsupported(
-                "only plain cylinder rim edges are blended in this class".to_string(),
+                "only plain cylinder and cone rim edges are blended in this class".to_string(),
             ));
         } else {
             return Err(BlendError::Missing);
         }
     }
+    let bottom_section = rim_section(wall, false);
+    let top_section = rim_section(wall, true);
     let mut bottom_blend = None;
     if bottom_selected {
-        let (wall, cap) = rim_distances(spec, wall_face, rims[0].cap_face)?;
+        let (wall_distance, cap_distance) =
+            rim_distances(spec, wall_face, rims[0].cap_face, &bottom_section, tol)?;
         bottom_blend = Some(if matches!(spec, BlendSpec::Fillet { .. }) {
-            RimBlend::Fillet { radius: wall }
+            RimBlend::Fillet {
+                radius: wall_distance,
+            }
         } else {
-            RimBlend::Chamfer { wall, cap }
+            RimBlend::Chamfer {
+                wall: wall_distance,
+                cap: cap_distance,
+            }
         });
     }
     let mut top_blend = None;
     if top_selected {
-        let (wall, cap) = rim_distances(spec, wall_face, rims[1].cap_face)?;
+        let (wall_distance, cap_distance) =
+            rim_distances(spec, wall_face, rims[1].cap_face, &top_section, tol)?;
         top_blend = Some(if matches!(spec, BlendSpec::Fillet { .. }) {
-            RimBlend::Fillet { radius: wall }
+            RimBlend::Fillet {
+                radius: wall_distance,
+            }
         } else {
-            RimBlend::Chamfer { wall, cap }
+            RimBlend::Chamfer {
+                wall: wall_distance,
+                cap: cap_distance,
+            }
         });
     }
-    let canonical = build_cylinder_rim_blend(radius, height, bottom_blend, top_blend, t)?;
-    let x_dir = cylinder
+    let canonical = build_revolved_rim_blend(wall, bottom_blend, top_blend, t)?;
+    let x_dir = support
         .x_dir()
         .try_normalize(1.0e-9)
-        .ok_or_else(|| BlendError::Degenerate("degenerate cylinder frame".to_string()))?;
+        .ok_or_else(|| BlendError::Degenerate("degenerate revolved wall frame".to_string()))?;
     let y_dir = axis
         .cross(&x_dir)
         .try_normalize(1.0e-9)
-        .ok_or_else(|| BlendError::Degenerate("degenerate cylinder frame".to_string()))?;
+        .ok_or_else(|| BlendError::Degenerate("degenerate revolved wall frame".to_string()))?;
     let rotation = nalgebra::Matrix3::from_columns(&[x_dir, y_dir, axis]);
-    let bottom_center = cylinder.origin() + axis * rims[0].z;
+    let bottom_center = axis_origin + axis * rims[0].axial;
     let transform = ocad_math::Rigid3::new(rotation, bottom_center.coords);
     let result = ocad_build::transformed_body(&canonical, &transform);
     validate_result(&result, t)?;
@@ -483,33 +633,40 @@ fn rim_distances(
     spec: BlendSpec,
     wall_face: FaceId,
     cap_face: FaceId,
+    section: &RimSection,
+    tol: f64,
 ) -> Result<(f64, f64), BlendError> {
+    let lower_is_wall = wall_face < cap_face;
+    let (dir0, dir1, normal0) = if lower_is_wall {
+        (section.wall_dir, section.cap_dir, section.wall_normal)
+    } else {
+        (section.cap_dir, section.wall_dir, section.cap_normal)
+    };
     let (wall, cap) = match spec {
         BlendSpec::Fillet { radius } => (radius, radius),
         BlendSpec::Chamfer(ChamferSpec::Symmetric(d)) => (d, d),
         BlendSpec::Chamfer(ChamferSpec::TwoDistances(a, b)) => {
-            if wall_face < cap_face {
+            if lower_is_wall {
                 (a, b)
             } else {
                 (b, a)
             }
         }
         BlendSpec::Chamfer(ChamferSpec::DistanceAngle { distance, angle }) => {
-            if !(angle > 0.0 && angle < std::f64::consts::FRAC_PI_2) {
-                return Err(BlendError::InvalidInput(
-                    "the chamfer angle leaves the outer rim wedge".to_string(),
-                ));
-            }
-            let other = distance * ocad_math::deterministic::tan(angle);
-            if !other.is_finite() || other <= 0.0 {
-                return Err(BlendError::Degenerate(
-                    "the chamfer angle misses the second rim face".to_string(),
-                ));
-            }
-            if wall_face < cap_face {
-                (distance, other)
+            let second = distance_angle_second(
+                section.origin,
+                dir0,
+                dir1,
+                normal0,
+                true,
+                distance,
+                angle,
+                tol,
+            )?;
+            if lower_is_wall {
+                (distance, second)
             } else {
-                (other, distance)
+                (second, distance)
             }
         }
     };
@@ -522,67 +679,130 @@ fn rim_distances(
 }
 
 fn map_build_error(error: ocad_build::BuildError) -> BlendError {
-    BlendError::Degenerate(format!("cylinder blend construction failed: {error}"))
+    BlendError::Degenerate(format!("revolved rim blend construction failed: {error}"))
 }
 
-fn build_cylinder_rim_blend(
-    radius: f64,
-    height: f64,
+fn revolved_linear_surface(
+    z_low: f64,
+    r_low: f64,
+    z_high: f64,
+    r_high: f64,
+    tol: f64,
+) -> Result<Surface, BlendError> {
+    let x = Vector3::new(1.0, 0.0, 0.0);
+    let y = Vector3::new(0.0, 1.0, 0.0);
+    let z = Vector3::new(0.0, 0.0, 1.0);
+    let dz = z_high - z_low;
+    if !dz.is_finite() || dz <= tol {
+        return Err(BlendError::Degenerate(
+            "a rim blend band has no axial span".to_string(),
+        ));
+    }
+    let dr = r_high - r_low;
+    if dr.abs() <= tol {
+        let radius = 0.5 * (r_low + r_high);
+        return Cylinder::try_new(Point3::new(0.0, 0.0, z_low), z, x, y, radius)
+            .map(Surface::Cylinder)
+            .map_err(|_| BlendError::Degenerate("degenerate rim chamfer cylinder".to_string()));
+    }
+    if dr > 0.0 {
+        let apex_z = z_low - r_low * dz / dr;
+        let semi_angle = ocad_math::deterministic::atan2(dr, dz);
+        Cone::try_new(Point3::new(0.0, 0.0, apex_z), z, x, y, semi_angle)
+            .map(Surface::Cone)
+            .map_err(|_| BlendError::Degenerate("degenerate rim chamfer cone".to_string()))
+    } else {
+        let apex_z = z_low + r_low * dz / (-dr);
+        let semi_angle = ocad_math::deterministic::atan2(-dr, dz);
+        Cone::try_new(Point3::new(0.0, 0.0, apex_z), -z, x, y, semi_angle)
+            .map(Surface::Cone)
+            .map_err(|_| BlendError::Degenerate("degenerate rim chamfer cone".to_string()))
+    }
+}
+
+fn build_revolved_rim_blend(
+    wall: RevolvedWall,
     bottom: Option<RimBlend>,
     top: Option<RimBlend>,
     t: &Tolerances,
 ) -> Result<Body, BlendError> {
-    let scale = radius.max(height).max(1.0);
-    let tol = match_tol(t, scale);
+    let height = wall.height;
+    let radius_bottom = wall.radius_bottom;
+    let radius_top = wall.radius_top;
+    let tol = match_tol(t, wall.scale());
+    let (sin_a, cos_a) = wall.sin_cos_alpha();
+    let alpha = ocad_math::deterministic::atan2(radius_top - radius_bottom, height);
+
     let mut z_wall_bottom = 0.0;
-    let mut r_cap_bottom = radius;
+    let mut r_wall_bottom = radius_bottom;
+    let mut r_cap_bottom = radius_bottom;
     match bottom {
         None => {}
         Some(RimBlend::Fillet { radius: r }) => {
-            z_wall_bottom = r;
-            r_cap_bottom = radius - r;
+            r_cap_bottom = radius_bottom - r * (1.0 - sin_a) / cos_a;
+            z_wall_bottom = r * (1.0 - sin_a);
+            r_wall_bottom = r_cap_bottom + r * cos_a;
         }
-        Some(RimBlend::Chamfer { wall, cap }) => {
-            z_wall_bottom = wall;
-            r_cap_bottom = radius - cap;
+        Some(RimBlend::Chamfer { wall: wall_d, cap }) => {
+            r_cap_bottom = radius_bottom - cap;
+            z_wall_bottom = wall_d * cos_a;
+            r_wall_bottom = radius_bottom + wall_d * sin_a;
         }
     }
     let mut z_wall_top = height;
-    let mut r_cap_top = radius;
+    let mut r_wall_top = radius_top;
+    let mut r_cap_top = radius_top;
     match top {
         None => {}
         Some(RimBlend::Fillet { radius: r }) => {
-            z_wall_top = height - r;
-            r_cap_top = radius - r;
+            r_cap_top = radius_top - r * (1.0 + sin_a) / cos_a;
+            z_wall_top = height - r * (1.0 + sin_a);
+            r_wall_top = r_cap_top + r * cos_a;
         }
-        Some(RimBlend::Chamfer { wall, cap }) => {
-            z_wall_top = height - wall;
-            r_cap_top = radius - cap;
+        Some(RimBlend::Chamfer { wall: wall_d, cap }) => {
+            r_cap_top = radius_top - cap;
+            z_wall_top = height - wall_d * cos_a;
+            r_wall_top = radius_top - wall_d * sin_a;
         }
     }
     if !(r_cap_bottom > tol && r_cap_top > tol) {
         return Err(BlendError::InvalidInput(
-            "the blend size does not fit the cylinder radius".to_string(),
+            "the blend size does not fit the revolved end radius".to_string(),
+        ));
+    }
+    if !(r_wall_bottom > tol && r_wall_top > tol) {
+        return Err(BlendError::InvalidInput(
+            "the blend size does not fit the revolved wall".to_string(),
         ));
     }
     if z_wall_top - z_wall_bottom <= tol {
         return Err(BlendError::InvalidInput(
-            "the blend size leaves no cylinder wall".to_string(),
+            "the blend size leaves no revolved wall".to_string(),
         ));
     }
+    if !z_wall_bottom.is_finite()
+        || !z_wall_top.is_finite()
+        || (r_wall_bottom - wall.radius_at(z_wall_bottom)).abs() > tol
+        || (r_wall_top - wall.radius_at(z_wall_top)).abs() > tol
+    {
+        return Err(BlendError::Degenerate(
+            "a blend contact left the revolved wall".to_string(),
+        ));
+    }
+
     let x = Vector3::new(1.0, 0.0, 0.0);
     let y = Vector3::new(0.0, 1.0, 0.0);
     let z = Vector3::new(0.0, 0.0, 1.0);
     let mut b = BodyBuilder::new();
     let v_bcap = b.add_vertex(Point3::new(r_cap_bottom, 0.0, 0.0));
     let v_wb = if bottom.is_some() {
-        b.add_vertex(Point3::new(radius, 0.0, z_wall_bottom))
+        b.add_vertex(Point3::new(r_wall_bottom, 0.0, z_wall_bottom))
     } else {
         v_bcap
     };
     let v_tcap = b.add_vertex(Point3::new(r_cap_top, 0.0, height));
     let v_wt = if top.is_some() {
-        b.add_vertex(Point3::new(radius, 0.0, z_wall_top))
+        b.add_vertex(Point3::new(r_wall_top, 0.0, z_wall_top))
     } else {
         v_tcap
     };
@@ -592,7 +812,7 @@ fn build_cylinder_rim_blend(
                       vertex: VertexId|
      -> Result<EdgeId, BlendError> {
         let circle = Circle3::try_new(Point3::new(0.0, 0.0, center_z), x, y, r)
-            .map_err(|_| BlendError::Degenerate("degenerate cylinder blend circle".to_string()))?;
+            .map_err(|_| BlendError::Degenerate("degenerate revolved blend circle".to_string()))?;
         b.add_edge(
             Curve3::Circle(circle),
             (0.0, std::f64::consts::TAU),
@@ -604,28 +824,28 @@ fn build_cylinder_rim_blend(
     };
     let e_bcap = add_circle(&mut b, 0.0, r_cap_bottom, v_bcap)?;
     let e_wb = if bottom.is_some() {
-        add_circle(&mut b, z_wall_bottom, radius, v_wb)?
+        add_circle(&mut b, z_wall_bottom, r_wall_bottom, v_wb)?
     } else {
         e_bcap
     };
     let e_tcap = add_circle(&mut b, height, r_cap_top, v_tcap)?;
     let e_wt = if top.is_some() {
-        add_circle(&mut b, z_wall_top, radius, v_wt)?
+        add_circle(&mut b, z_wall_top, r_wall_top, v_wt)?
     } else {
         e_tcap
     };
-    let p_wb = Point3::new(radius, 0.0, z_wall_bottom);
-    let p_wt = Point3::new(radius, 0.0, z_wall_top);
+    let p_wb = Point3::new(r_wall_bottom, 0.0, z_wall_bottom);
+    let p_wt = Point3::new(r_wall_top, 0.0, z_wall_top);
     let wall_delta = p_wt - p_wb;
     let wall_length = wall_delta.norm();
     if wall_length <= tol || !wall_length.is_finite() {
         return Err(BlendError::Degenerate(
-            "cylinder wall seam has no length".to_string(),
+            "revolved wall seam has no length".to_string(),
         ));
     }
     let wall_dir = wall_delta / wall_length;
     let line = Line3::try_new(p_wb, wall_dir)
-        .map_err(|_| BlendError::Degenerate("degenerate cylinder seam".to_string()))?;
+        .map_err(|_| BlendError::Degenerate("degenerate revolved wall seam".to_string()))?;
     let e_wall_seam = b
         .add_edge(Curve3::Line(line), (0.0, wall_length), v_wb, v_wt, t)
         .map_err(map_build_error)?;
@@ -670,18 +890,21 @@ fn build_cylinder_rim_blend(
     if let Some(blend) = bottom {
         let (surface, seam) = match blend {
             RimBlend::Fillet { radius: r } => {
-                let torus = Torus::try_new(Point3::new(0.0, 0.0, r), x, y, z, radius - r, r)
+                let torus = Torus::try_new(Point3::new(0.0, 0.0, r), x, y, z, r_cap_bottom, r)
                     .map_err(|_| {
                         BlendError::Degenerate("degenerate rim fillet torus".to_string())
                     })?;
-                let seam_circle = Circle3::try_new(Point3::new(radius - r, 0.0, r), x, z, r)
+                let seam_circle = Circle3::try_new(Point3::new(r_cap_bottom, 0.0, r), x, z, r)
                     .map_err(|_| {
                         BlendError::Degenerate("degenerate rim fillet seam".to_string())
                     })?;
                 let seam = b
                     .add_edge(
                         Curve3::Circle(seam_circle),
-                        (1.5 * std::f64::consts::PI, 2.0 * std::f64::consts::PI),
+                        (
+                            1.5 * std::f64::consts::PI,
+                            2.0 * std::f64::consts::PI - alpha,
+                        ),
                         v_bcap,
                         v_wb,
                         t,
@@ -689,13 +912,9 @@ fn build_cylinder_rim_blend(
                     .map_err(map_build_error)?;
                 (Surface::Torus(torus), seam)
             }
-            RimBlend::Chamfer { wall, cap } => {
-                let apex_z = -(radius - cap) * wall / cap;
-                let semi_angle = ocad_math::deterministic::atan2(cap, wall);
-                let cone = Cone::try_new(Point3::new(0.0, 0.0, apex_z), z, x, y, semi_angle)
-                    .map_err(|_| {
-                        BlendError::Degenerate("degenerate rim chamfer cone".to_string())
-                    })?;
+            RimBlend::Chamfer { .. } => {
+                let surface =
+                    revolved_linear_surface(0.0, r_cap_bottom, z_wall_bottom, r_wall_bottom, tol)?;
                 let seam = make_line_seam(
                     &mut b,
                     v_bcap,
@@ -703,7 +922,7 @@ fn build_cylinder_rim_blend(
                     Point3::new(r_cap_bottom, 0.0, 0.0),
                     p_wb,
                 )?;
-                (Surface::Cone(cone), seam)
+                (surface, seam)
             }
         };
         let face = b
@@ -736,11 +955,22 @@ fn build_cylinder_rim_blend(
         faces.push(face);
     }
 
-    let wall_surface = Cylinder::try_new(Point3::origin(), z, x, y, radius)
-        .map_err(|_| BlendError::Degenerate("degenerate cylinder wall".to_string()))?;
+    let wall_surface = if (radius_top - radius_bottom).abs() <= tol {
+        let radius = 0.5 * (radius_bottom + radius_top);
+        Surface::Cylinder(
+            Cylinder::try_new(Point3::origin(), z, x, y, radius)
+                .map_err(|_| BlendError::Degenerate("degenerate revolved wall".to_string()))?,
+        )
+    } else {
+        let apex_z = -radius_bottom * height / (radius_top - radius_bottom);
+        Surface::Cone(
+            Cone::try_new(Point3::new(0.0, 0.0, apex_z), z, x, y, alpha)
+                .map_err(|_| BlendError::Degenerate("degenerate revolved wall".to_string()))?,
+        )
+    };
     let f_wall = b
         .add_face(
-            Surface::Cylinder(wall_surface),
+            wall_surface,
             true,
             vec![Loop {
                 uses: vec![
@@ -770,19 +1000,22 @@ fn build_cylinder_rim_blend(
     if let Some(blend) = top {
         let (surface, seam) = match blend {
             RimBlend::Fillet { radius: r } => {
-                let torus =
-                    Torus::try_new(Point3::new(0.0, 0.0, z_wall_top), x, y, z, radius - r, r)
-                        .map_err(|_| {
-                            BlendError::Degenerate("degenerate rim fillet torus".to_string())
-                        })?;
-                let seam_circle =
-                    Circle3::try_new(Point3::new(radius - r, 0.0, z_wall_top), x, z, r).map_err(
-                        |_| BlendError::Degenerate("degenerate rim fillet seam".to_string()),
-                    )?;
+                let center_z = height - r;
+                let torus = Torus::try_new(Point3::new(0.0, 0.0, center_z), x, y, z, r_cap_top, r)
+                    .map_err(|_| {
+                        BlendError::Degenerate("degenerate rim fillet torus".to_string())
+                    })?;
+                let seam_circle = Circle3::try_new(Point3::new(r_cap_top, 0.0, center_z), x, z, r)
+                    .map_err(|_| {
+                        BlendError::Degenerate("degenerate rim fillet seam".to_string())
+                    })?;
                 let seam = b
                     .add_edge(
                         Curve3::Circle(seam_circle),
-                        (0.0, std::f64::consts::FRAC_PI_2),
+                        (
+                            2.0 * std::f64::consts::PI - alpha,
+                            2.5 * std::f64::consts::PI,
+                        ),
                         v_wt,
                         v_tcap,
                         t,
@@ -790,13 +1023,9 @@ fn build_cylinder_rim_blend(
                     .map_err(map_build_error)?;
                 (Surface::Torus(torus), seam)
             }
-            RimBlend::Chamfer { wall, cap } => {
-                let apex_z = z_wall_top + radius * wall / cap;
-                let semi_angle = ocad_math::deterministic::atan2(cap, wall);
-                let cone = Cone::try_new(Point3::new(0.0, 0.0, apex_z), -z, x, y, semi_angle)
-                    .map_err(|_| {
-                        BlendError::Degenerate("degenerate rim chamfer cone".to_string())
-                    })?;
+            RimBlend::Chamfer { .. } => {
+                let surface =
+                    revolved_linear_surface(z_wall_top, r_wall_top, height, r_cap_top, tol)?;
                 let seam = make_line_seam(
                     &mut b,
                     v_wt,
@@ -804,7 +1033,7 @@ fn build_cylinder_rim_blend(
                     p_wt,
                     Point3::new(r_cap_top, 0.0, height),
                 )?;
-                (Surface::Cone(cone), seam)
+                (surface, seam)
             }
         };
         let face = b
@@ -3901,5 +4130,292 @@ mod cylinder_rim_tests {
         assert!(fillet(&body, &[EdgeId(1)], 1.0, &t).is_err());
         let short = ocad_build::prim::cylinder_solid(3.0, 1.5).unwrap();
         assert!(fillet(&short, &[EdgeId(0), EdgeId(2)], 1.0, &t).is_err());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod cone_rim_tests {
+    use super::*;
+    use nalgebra::Matrix3;
+    use ocad_topo::SolidId;
+
+    fn volume(body: &Body, t: &Tolerances) -> f64 {
+        ocad_topoalgo::solid_volume(body, SolidId(0), t).unwrap()
+    }
+
+    fn frustum_volume(r0: f64, r1: f64, h: f64) -> f64 {
+        std::f64::consts::PI * h * (r0 * r0 + r0 * r1 + r1 * r1) / 3.0
+    }
+
+    fn cone_fillet_removed(r0: f64, r1: f64, h: f64, top: bool, r: f64) -> f64 {
+        let alpha = (r1 - r0).atan2(h);
+        let sin_a = alpha.sin();
+        let phi = if top {
+            std::f64::consts::FRAC_PI_2 - alpha
+        } else {
+            std::f64::consts::FRAC_PI_2 + alpha
+        };
+        let rho_v = if top { r1 } else { r0 };
+        let z_v = if top { h } else { 0.0 };
+        let t = r / (0.5 * phi).tan();
+        let rho_cap = rho_v - t;
+        let (rho_wall, z_c) = if top {
+            (rho_v - t * sin_a, z_v - r)
+        } else {
+            (rho_v + t * sin_a, z_v + r)
+        };
+        let sigma = std::f64::consts::PI - phi;
+        let area_tri = 0.5 * t * t * phi.sin();
+        let area_seg = 0.5 * r * r * (sigma - sigma.sin());
+        let centroid_tri = (rho_v + rho_cap + rho_wall) / 3.0;
+        let d = ((rho_v - rho_cap).powi(2) + (z_v - z_c).powi(2)).sqrt();
+        let e_radial = (rho_v - rho_cap) / d;
+        let d_seg = 4.0 * r * (0.5 * sigma).sin().powi(3) / (3.0 * (sigma - sigma.sin()));
+        let centroid_seg = rho_cap + d_seg * e_radial;
+        let moment = area_tri * centroid_tri - area_seg * centroid_seg;
+        2.0 * std::f64::consts::PI * moment
+    }
+
+    fn cone_chamfer_removed(r0: f64, r1: f64, h: f64, top: bool, d_wall: f64, d_cap: f64) -> f64 {
+        let alpha = (r1 - r0).atan2(h);
+        let sin_a = alpha.sin();
+        let phi = if top {
+            std::f64::consts::FRAC_PI_2 - alpha
+        } else {
+            std::f64::consts::FRAC_PI_2 + alpha
+        };
+        let rho_v = if top { r1 } else { r0 };
+        let rho_cap = rho_v - d_cap;
+        let rho_wall = if top {
+            rho_v - d_wall * sin_a
+        } else {
+            rho_v + d_wall * sin_a
+        };
+        let area = 0.5 * d_cap * d_wall * phi.sin();
+        let centroid = (rho_v + rho_cap + rho_wall) / 3.0;
+        2.0 * std::f64::consts::PI * area * centroid
+    }
+
+    fn count_surface(body: &Body, predicate: impl Fn(&Surface) -> bool) -> usize {
+        (0..body.topo().len_faces())
+            .filter(|&i| predicate(&body.face(FaceId(i as u32)).unwrap().surface))
+            .count()
+    }
+
+    #[test]
+    fn cone_rim_fillet_exact_volume_carriers_and_both_orientations() {
+        let t = Tolerances::spike();
+        let r = 0.5;
+        let base = frustum_volume(1.0, 3.0, 4.0);
+        let widening = ocad_build::prim::cone_solid(1.0, 3.0, 4.0).unwrap();
+        let top = fillet(&widening, &[EdgeId(0)], r, &t).unwrap();
+        let expected_top = base - cone_fillet_removed(1.0, 3.0, 4.0, true, r);
+        let got_top = volume(&top, &t);
+        assert!(
+            (got_top - expected_top).abs() < 1e-6,
+            "top vol={got_top} expected={expected_top}"
+        );
+        assert_eq!(top.topo().len_vertices(), 3);
+        assert_eq!(top.topo().len_edges(), 5);
+        assert_eq!(top.topo().len_faces(), 4);
+        assert_eq!(count_surface(&top, |s| matches!(s, Surface::Torus(_))), 1);
+        assert_eq!(count_surface(&top, |s| matches!(s, Surface::Cone(_))), 1);
+        assert_eq!(count_surface(&top, |s| matches!(s, Surface::Plane(_))), 2);
+        let torus = (0..top.topo().len_faces())
+            .find_map(|i| match &top.face(FaceId(i as u32)).unwrap().surface {
+                Surface::Torus(surface) => Some(surface),
+                _ => None,
+            })
+            .unwrap();
+        assert!((torus.minor_radius() - r).abs() < 1e-9);
+
+        let bottom = fillet(&widening, &[EdgeId(2)], r, &t).unwrap();
+        let expected_bottom = base - cone_fillet_removed(1.0, 3.0, 4.0, false, r);
+        let got_bottom = volume(&bottom, &t);
+        assert!(
+            (got_bottom - expected_bottom).abs() < 1e-6,
+            "bottom vol={got_bottom} expected={expected_bottom}"
+        );
+        assert_eq!(bottom.topo().len_faces(), 4);
+
+        let both = fillet(&widening, &[EdgeId(0), EdgeId(2)], r, &t).unwrap();
+        let expected_both = base
+            - cone_fillet_removed(1.0, 3.0, 4.0, true, r)
+            - cone_fillet_removed(1.0, 3.0, 4.0, false, r);
+        let got_both = volume(&both, &t);
+        assert!(
+            (got_both - expected_both).abs() < 1e-6,
+            "both vol={got_both} expected={expected_both}"
+        );
+        assert_eq!(both.topo().len_vertices(), 4);
+        assert_eq!(both.topo().len_edges(), 7);
+        assert_eq!(both.topo().len_faces(), 5);
+
+        let narrowing = ocad_build::prim::cone_solid(3.0, 1.0, 4.0).unwrap();
+        let small_top = fillet(&narrowing, &[EdgeId(0)], r, &t).unwrap();
+        let expected_small = base - cone_fillet_removed(1.0, 3.0, 4.0, false, r);
+        let got_small = volume(&small_top, &t);
+        assert!(
+            (got_small - expected_small).abs() < 1e-6,
+            "narrow top vol={got_small} expected={expected_small}"
+        );
+        let large_bottom = fillet(&narrowing, &[EdgeId(2)], r, &t).unwrap();
+        let expected_large = base - cone_fillet_removed(1.0, 3.0, 4.0, true, r);
+        let got_large = volume(&large_bottom, &t);
+        assert!(
+            (got_large - expected_large).abs() < 1e-6,
+            "narrow bottom vol={got_large} expected={expected_large}"
+        );
+    }
+
+    #[test]
+    fn transformed_cone_rim_fillet_preserves_exact_volume() {
+        let base = ocad_build::prim::cone_solid(1.0, 3.0, 4.0).unwrap();
+        let rotation = Matrix3::new(1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0);
+        let rigid = ocad_math::Rigid3::new(rotation, Vector3::new(-3.0, 5.0, 2.0));
+        let body = ocad_build::transformed_body(&base, &rigid);
+        let t = Tolerances::spike();
+        let r = 0.5;
+        let out = fillet(&body, &[EdgeId(0)], r, &t).unwrap();
+        let expected = frustum_volume(1.0, 3.0, 4.0) - cone_fillet_removed(1.0, 3.0, 4.0, true, r);
+        let got = volume(&out, &t);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "vol={got} expected={expected}"
+        );
+        assert_eq!(out.topo().len_faces(), 4);
+    }
+
+    #[test]
+    fn cone_rim_chamfer_specs_exact_volume_and_surfaces() {
+        let t = Tolerances::spike();
+        let body = ocad_build::prim::cone_solid(1.0, 3.0, 4.0).unwrap();
+        let base = frustum_volume(1.0, 3.0, 4.0);
+        let d = 0.5;
+        let top = chamfer(&body, &[EdgeId(0)], ChamferSpec::Symmetric(d), &t).unwrap();
+        let expected_top = base - cone_chamfer_removed(1.0, 3.0, 4.0, true, d, d);
+        let got_top = volume(&top, &t);
+        assert!(
+            (got_top - expected_top).abs() < 1e-6,
+            "top vol={got_top} expected={expected_top}"
+        );
+        assert_eq!(top.topo().len_faces(), 4);
+        assert_eq!(count_surface(&top, |s| matches!(s, Surface::Cone(_))), 2);
+
+        let bottom = chamfer(&body, &[EdgeId(2)], ChamferSpec::Symmetric(d), &t).unwrap();
+        let expected_bottom = base - cone_chamfer_removed(1.0, 3.0, 4.0, false, d, d);
+        let got_bottom = volume(&bottom, &t);
+        assert!(
+            (got_bottom - expected_bottom).abs() < 1e-6,
+            "bottom vol={got_bottom} expected={expected_bottom}"
+        );
+        let both = chamfer(
+            &body,
+            &[EdgeId(0), EdgeId(2)],
+            ChamferSpec::Symmetric(d),
+            &t,
+        )
+        .unwrap();
+        let expected_both = base
+            - cone_chamfer_removed(1.0, 3.0, 4.0, true, d, d)
+            - cone_chamfer_removed(1.0, 3.0, 4.0, false, d, d);
+        let got_both = volume(&both, &t);
+        assert!(
+            (got_both - expected_both).abs() < 1e-6,
+            "both vol={got_both} expected={expected_both}"
+        );
+        assert_eq!(both.topo().len_faces(), 5);
+        assert_eq!(both.topo().len_vertices(), 4);
+        assert_eq!(both.topo().len_edges(), 7);
+
+        let two = chamfer(&body, &[EdgeId(0)], ChamferSpec::TwoDistances(0.4, 0.7), &t).unwrap();
+        let expected_two = base - cone_chamfer_removed(1.0, 3.0, 4.0, true, 0.4, 0.7);
+        let got_two = volume(&two, &t);
+        assert!(
+            (got_two - expected_two).abs() < 1e-6,
+            "two vol={got_two} expected={expected_two}"
+        );
+        let swapped =
+            chamfer(&body, &[EdgeId(0)], ChamferSpec::TwoDistances(0.7, 0.4), &t).unwrap();
+        let expected_swapped = base - cone_chamfer_removed(1.0, 3.0, 4.0, true, 0.7, 0.4);
+        let got_swapped = volume(&swapped, &t);
+        assert!(
+            (got_swapped - expected_swapped).abs() < 1e-6,
+            "swapped vol={got_swapped} expected={expected_swapped}"
+        );
+
+        let alpha = (3.0_f64 - 1.0_f64).atan2(4.0);
+        let phi_top = std::f64::consts::FRAC_PI_2 - alpha;
+        let angle_top = 0.5 * (std::f64::consts::PI - phi_top);
+        let angled_top = chamfer(
+            &body,
+            &[EdgeId(0)],
+            ChamferSpec::DistanceAngle {
+                distance: d,
+                angle: angle_top,
+            },
+            &t,
+        )
+        .unwrap();
+        let got_angled_top = volume(&angled_top, &t);
+        assert!(
+            (got_angled_top - expected_top).abs() < 1e-6,
+            "angled top vol={got_angled_top} expected={expected_top}"
+        );
+        let phi_bottom = std::f64::consts::FRAC_PI_2 + alpha;
+        let angle_bottom = 0.5 * (std::f64::consts::PI - phi_bottom);
+        let angled_bottom = chamfer(
+            &body,
+            &[EdgeId(2)],
+            ChamferSpec::DistanceAngle {
+                distance: d,
+                angle: angle_bottom,
+            },
+            &t,
+        )
+        .unwrap();
+        let got_angled_bottom = volume(&angled_bottom, &t);
+        assert!(
+            (got_angled_bottom - expected_bottom).abs() < 1e-6,
+            "angled bottom vol={got_angled_bottom} expected={expected_bottom}"
+        );
+
+        let sin_a = 2.0 / 20.0_f64.sqrt();
+        let wall_d = 1.0;
+        let cap_d = wall_d * sin_a;
+        let cylinder_band = chamfer(
+            &body,
+            &[EdgeId(0)],
+            ChamferSpec::TwoDistances(wall_d, cap_d),
+            &t,
+        )
+        .unwrap();
+        let expected_cylinder = base - cone_chamfer_removed(1.0, 3.0, 4.0, true, wall_d, cap_d);
+        let got_cylinder = volume(&cylinder_band, &t);
+        assert!(
+            (got_cylinder - expected_cylinder).abs() < 1e-6,
+            "cyl band vol={got_cylinder} expected={expected_cylinder}"
+        );
+        assert_eq!(
+            count_surface(&cylinder_band, |s| matches!(s, Surface::Cylinder(_))),
+            1
+        );
+        assert_eq!(
+            count_surface(&cylinder_band, |s| matches!(s, Surface::Cone(_))),
+            1
+        );
+    }
+
+    #[test]
+    fn oversized_and_seam_cone_rim_blends_are_refused() {
+        let body = ocad_build::prim::cone_solid(1.0, 3.0, 4.0).unwrap();
+        let t = Tolerances::spike();
+        assert!(fillet(&body, &[EdgeId(0)], 3.0, &t).is_err());
+        assert!(chamfer(&body, &[EdgeId(0)], ChamferSpec::Symmetric(3.0), &t).is_err());
+        assert!(chamfer(&body, &[EdgeId(0)], ChamferSpec::TwoDistances(1.0, 4.0), &t).is_err());
+        assert!(fillet(&body, &[EdgeId(1)], 0.2, &t).is_err());
+        let short = ocad_build::prim::cone_solid(1.0, 3.0, 0.8).unwrap();
+        assert!(fillet(&short, &[EdgeId(0), EdgeId(2)], 0.5, &t).is_err());
     }
 }
