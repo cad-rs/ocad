@@ -1277,7 +1277,7 @@ pub struct CoordinatesListRecord {
 /// Structure record for `TRIANGULATED_FACE` / `COMPLEX_TRIANGULATED_FACE` /
 /// `CUBIC_BEZIER_TRIANGULATED_FACE`: flattened linear triangles and cubic
 /// Bezier control triangles, as zero-based `COORDINATES_LIST` point indices.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TessellatedFaceRecord {
     /// Entity id.
     pub id: u64,
@@ -1288,6 +1288,15 @@ pub struct TessellatedFaceRecord {
     /// Cubic Bezier triangles as ten `COORDINATES_LIST` control-point
     /// indices (zero-based): vertices, edge controls, interior control.
     pub cubic_triangles: Vec<[u32; 10]>,
+    /// Supported surface normals: one normal for the whole face or one per
+    /// mesh node; empty when absent or malformed.
+    pub normals: Vec<[f64; 3]>,
+    /// Point-index table mapping mesh nodes to zero-based `COORDINATES_LIST`
+    /// points; empty when triangles reference coordinates directly.
+    pub point_index: Vec<u32>,
+    /// Linear triangles in zero-based mesh-node indices, parallel to
+    /// `triangles` when `point_index` is non-empty; empty otherwise.
+    pub node_triangles: Vec<[u32; 3]>,
     /// Optional linked face or surface entity.
     pub geometric_link: Option<u64>,
 }
@@ -2730,6 +2739,9 @@ impl GeometryMapper {
         let geometric_link = opt_ref(params.get(4))?;
         let mut triangles = Vec::new();
         let mut cubic_triangles = Vec::new();
+        let mut normals = Vec::new();
+        let mut point_index = Vec::new();
+        let mut node_triangles = Vec::new();
         if cubic {
             for row in tessellated_rows(params.get(5))? {
                 if row.len() != 10 {
@@ -2754,43 +2766,94 @@ impl GeometryMapper {
             }
         } else {
             let pnindex = face_point_index(params.get(5))?;
-            let mut push_triangle = |corners: [usize; 3]| {
+            let strips = if complex {
+                Some(tessellated_rows(params.get(6))?)
+            } else {
+                None
+            };
+            let fans = if complex {
+                Some(tessellated_rows(params.get(7))?)
+            } else {
+                None
+            };
+            let rows = if complex {
+                None
+            } else {
+                Some(tessellated_rows(params.get(6))?)
+            };
+            self.resolve(coordinates);
+            let Some(coordinates_record) = self
+                .file
+                .coordinates_lists
+                .iter()
+                .find(|list| list.id == coordinates)
+            else {
+                return Err(Skip::Bad("tessellated face without coordinates"));
+            };
+            let points = &coordinates_record.points;
+            if pnindex.iter().any(|&point| point >= points.len()) {
+                return Err(Skip::Bad("tessellated point index"));
+            }
+            let node_count = if pnindex.is_empty() {
+                points.len()
+            } else {
+                pnindex.len()
+            };
+            normals = tessellated_normals(params.get(3), node_count);
+            point_index = pnindex
+                .iter()
+                .map(|&point| {
+                    u32::try_from(point).map_err(|_| Skip::Bad("tessellated point index"))
+                })
+                .collect::<Result<Vec<u32>, _>>()?;
+            let track_nodes = !point_index.is_empty();
+            let mut push_triangle = |corners: [usize; 3]| -> Result<(), Skip> {
                 let mut resolved = [0u32; 3];
+                let mut nodes = [0u32; 3];
                 for (slot, corner) in corners.iter().enumerate() {
-                    let Some(point) = resolve_tessellated_corner(&pnindex, *corner) else {
-                        return;
-                    };
-                    let Ok(index) = u32::try_from(point) else {
-                        return;
-                    };
-                    resolved[slot] = index;
+                    let node = corner
+                        .checked_sub(1)
+                        .ok_or(Skip::Bad("tessellated corner index"))?;
+                    let point = resolve_tessellated_corner(&pnindex, node_count, *corner)
+                        .ok_or(Skip::Bad("tessellated corner index"))?;
+                    nodes[slot] =
+                        u32::try_from(node).map_err(|_| Skip::Bad("tessellated corner index"))?;
+                    resolved[slot] =
+                        u32::try_from(point).map_err(|_| Skip::Bad("tessellated point index"))?;
                 }
                 if resolved[0] == resolved[1]
                     || resolved[1] == resolved[2]
                     || resolved[0] == resolved[2]
                 {
-                    return;
+                    return Ok(());
+                }
+                let a = points[resolved[0] as usize];
+                let b = points[resolved[1] as usize];
+                let c = points[resolved[2] as usize];
+                if tessellated_triangle_is_degenerate(a, b, c) {
+                    return Ok(());
                 }
                 triangles.push(resolved);
+                if track_nodes {
+                    node_triangles.push(nodes);
+                }
+                Ok(())
             };
             if complex {
-                let strips = tessellated_rows(params.get(6))?;
-                for strip in strips {
+                for strip in strips.unwrap_or_default() {
                     for triangle in triangle_strip_indices(&strip) {
-                        push_triangle(triangle);
+                        push_triangle(triangle)?;
                     }
                 }
-                let fans = tessellated_rows(params.get(7))?;
-                for fan in fans {
+                for fan in fans.unwrap_or_default() {
                     for k in 2..fan.len() {
-                        push_triangle([fan[0], fan[k - 1], fan[k]]);
+                        push_triangle([fan[0], fan[k - 1], fan[k]])?;
                     }
                 }
             } else {
-                let rows = tessellated_rows(params.get(6))?;
-                for row in rows {
+                for row in rows.unwrap_or_default() {
                     if let [a, b, c] = row[..] {
-                        push_triangle([a, b, c]);
+                        push_triangle([a, b, c])?;
                     }
                 }
             }
@@ -2800,6 +2863,9 @@ impl GeometryMapper {
             coordinates,
             triangles,
             cubic_triangles,
+            normals,
+            point_index,
+            node_triangles,
             geometric_link,
         });
         self.built.insert(id, Built::Other);
@@ -3260,17 +3326,25 @@ impl GeometryMapper {
 
     fn map_point(&mut self, id: u64, params: &[Param]) -> Result<(), Skip> {
         let coords = list(params.get(1))?;
-        let point = match coords.len() {
+        let mut values = Vec::with_capacity(coords.len());
+        for coord in coords {
+            let value = num(coord)?;
+            if !value.is_finite() {
+                return Err(Skip::Bad("non-finite coordinate"));
+            }
+            values.push(value);
+        }
+        let point = match values.as_slice() {
             // 2D points are pcurve parameters, not lengths (the reference
             // leaves them in the surface's own parameter space).
-            2 => MappedPoint::P2(Point2::new(num(&coords[0])?, num(&coords[1])?)),
-            3 => {
+            [x, y] => MappedPoint::P2(Point2::new(*x, *y)),
+            [x, y, z] => {
                 let f = self.units.length_to_mm;
-                MappedPoint::P3(Point3::new(
-                    num(&coords[0])? * f,
-                    num(&coords[1])? * f,
-                    num(&coords[2])? * f,
-                ))
+                let scaled = [x * f, y * f, z * f];
+                if scaled.iter().any(|value| !value.is_finite()) {
+                    return Err(Skip::Bad("non-finite coordinate"));
+                }
+                MappedPoint::P3(Point3::new(scaled[0], scaled[1], scaled[2]))
             }
             _ => return Err(Skip::Bad("point with unsupported dimension")),
         };
@@ -3624,17 +3698,31 @@ impl GeometryMapper {
         let direction = match ratios.len() {
             2 => {
                 let v = Vector2::new(num(&ratios[0])?, num(&ratios[1])?);
-                if v.norm() < 1e-12 {
+                if !v.iter().all(|value| value.is_finite()) {
+                    return Err(Skip::Bad("non-finite direction"));
+                }
+                let norm = v.norm();
+                if !norm.is_finite() {
+                    return Err(Skip::Bad("non-finite direction"));
+                }
+                if norm < 1e-12 {
                     return Err(Skip::Bad("zero-length direction"));
                 }
-                MappedDirection::D2(v.normalize())
+                MappedDirection::D2(v / norm)
             }
             3 => {
                 let v = Vector3::new(num(&ratios[0])?, num(&ratios[1])?, num(&ratios[2])?);
-                if v.norm() < 1e-12 {
+                if !v.iter().all(|value| value.is_finite()) {
+                    return Err(Skip::Bad("non-finite direction"));
+                }
+                let norm = v.norm();
+                if !norm.is_finite() {
+                    return Err(Skip::Bad("non-finite direction"));
+                }
+                if norm < 1e-12 {
                     return Err(Skip::Bad("zero-length direction"));
                 }
-                MappedDirection::D3(v.normalize())
+                MappedDirection::D3(v / norm)
             }
             _ => return Err(Skip::Bad("direction with unsupported dimension")),
         };
@@ -3654,7 +3742,13 @@ impl GeometryMapper {
         // Only 3D vector magnitudes are lengths; 2D vectors live in a
         // surface's parameter space and keep their file values.
         let magnitude = match direction {
-            MappedDirection::D3(_) => magnitude * self.units.length_to_mm,
+            MappedDirection::D3(_) => {
+                let scaled = magnitude * self.units.length_to_mm;
+                if !scaled.is_finite() {
+                    return Err(Skip::Bad("non-finite vector magnitude"));
+                }
+                scaled
+            }
             MappedDirection::D2(_) => magnitude,
         };
         self.built.insert(
@@ -4136,13 +4230,20 @@ impl GeometryMapper {
             return Err(Skip::Bad("cone semi angle is not finite"));
         }
         let frame = self.frame_of(position)?;
-        // The comparison implementation clamps near-zero and negative file
-        // angles to its angular precision (the degraded near-cylinder IS the
-        // reference reader output); the upper bound stays strict.
-        let semi_angle = (raw_semi_angle * self.units.angle_to_rad).max(1e-12);
-        if !(semi_angle > 0.0 && semi_angle < std::f64::consts::FRAC_PI_2) {
-            return Err(Skip::Bad("cone semi angle outside (0, pi/2)"));
+        // Signed semi-angles are meaningful (a negative angle opens the cone
+        // against its axis, matching the reference readers); only near-zero
+        // magnitudes are lifted to the angular precision so the carrier
+        // stays a non-degenerate cone. The upper bound stays strict.
+        let radians = raw_semi_angle * self.units.angle_to_rad;
+        let magnitude = radians.abs();
+        if !(magnitude > 0.0 && magnitude < std::f64::consts::FRAC_PI_2) {
+            return Err(Skip::Bad("cone semi angle outside (-pi/2, pi/2)"));
         }
+        let semi_angle = if magnitude <= 1.0e-12 {
+            1.000_001e-12
+        } else {
+            radians
+        };
         // The AP214 `radius` is the radius at the placement plane; the apex
         // sits on the axis below it at radius / tan(semi_angle).
         let v_zero = radius / semi_angle.tan();
@@ -4331,7 +4432,7 @@ impl GeometryMapper {
         if params.len() != expected {
             return Err(Skip::Bad("curve parameter count"));
         }
-        let degree = num(&params[degree_at])? as usize;
+        let degree = spline_degree(&params[degree_at])?;
         let points = list(params.get(points_at))?;
         let mults = mult_list(&params[mults_at])?;
         let knots = knot_list(&params[knots_at])?;
@@ -4429,8 +4530,8 @@ impl GeometryMapper {
         if params.len() != expected {
             return Err(Skip::Bad("surface parameter count"));
         }
-        let degree_u = num(&params[degrees_at])? as usize;
-        let degree_v = num(&params[degrees_at + 1])? as usize;
+        let degree_u = spline_degree(&params[degrees_at])?;
+        let degree_v = spline_degree(&params[degrees_at + 1])?;
         let rows = list(params.get(rows_at))?;
         let mults_u = mult_list(&params[mults_at.0])?;
         let mults_v = mult_list(&params[mults_at.1])?;
@@ -4541,14 +4642,15 @@ impl GeometryMapper {
         if params.len() != expected {
             return Err(Skip::Bad("curve parameter count"));
         }
-        let degree = num(&params[0])? as usize;
+        let degree = spline_degree(&params[0])?;
         let points = list(params.get(1))?;
         let n = points.len();
         let (mults, knots) = if bezier {
-            if n != degree + 1 {
+            if degree.checked_add(1) != Some(n) {
                 return Err(Skip::Bad("bezier control count"));
             }
-            (vec![degree as i64 + 1, degree as i64 + 1], vec![0.0, 1.0])
+            let mult = i64::try_from(n).map_err(|_| Skip::Bad("bezier control count"))?;
+            (vec![mult, mult], vec![0.0, 1.0])
         } else if quasi {
             // n - degree + 1 knots one apart, degree + 1 at the two ends.
             if n <= degree {
@@ -4556,13 +4658,20 @@ impl GeometryMapper {
             }
             let nb_knots = n - degree + 1;
             let mut mults = vec![1i64; nb_knots];
-            mults[0] = degree as i64 + 1;
-            mults[nb_knots - 1] = degree as i64 + 1;
+            let mult = i64::try_from(degree + 1).map_err(|_| Skip::Bad("spline degree"))?;
+            mults[0] = mult;
+            mults[nb_knots - 1] = mult;
             let knots = (0..nb_knots).map(|k| k as f64).collect();
             (mults, knots)
         } else {
             // n + degree + 1 knots one apart, multiplicity 1 each.
-            let nb_knots = n + degree + 1;
+            if n <= degree {
+                return Err(Skip::Bad("curve degree above control count"));
+            }
+            let nb_knots = n
+                .checked_add(degree)
+                .and_then(|value| value.checked_add(1))
+                .ok_or(Skip::Bad("curve knot count overflow"))?;
             let mults = vec![1i64; nb_knots];
             let knots = (0..nb_knots).map(|k| k as f64).collect();
             (mults, knots)
@@ -4587,8 +4696,8 @@ impl GeometryMapper {
         if params.len() != expected {
             return Err(Skip::Bad("surface parameter count"));
         }
-        let degree_u = num(&params[0])? as usize;
-        let degree_v = num(&params[1])? as usize;
+        let degree_u = spline_degree(&params[0])?;
+        let degree_v = spline_degree(&params[1])?;
         let rows = list(params.get(2))?;
         let n_u = rows.len();
         let n_v = match rows.first() {
@@ -4597,22 +4706,30 @@ impl GeometryMapper {
         };
         let rule = |degree: usize, count: usize| -> Result<(Vec<i64>, Vec<f64>), Skip> {
             if bezier {
-                if count != degree + 1 {
+                if degree.checked_add(1) != Some(count) {
                     return Err(Skip::Bad("bezier control count"));
                 }
-                Ok((vec![degree as i64 + 1, degree as i64 + 1], vec![0.0, 1.0]))
+                let mult = i64::try_from(count).map_err(|_| Skip::Bad("bezier control count"))?;
+                Ok((vec![mult, mult], vec![0.0, 1.0]))
             } else if quasi {
                 if count <= degree {
                     return Err(Skip::Bad("surface degree above control count"));
                 }
                 let nb_knots = count - degree + 1;
                 let mut mults = vec![1i64; nb_knots];
-                mults[0] = degree as i64 + 1;
-                mults[nb_knots - 1] = degree as i64 + 1;
+                let mult = i64::try_from(degree + 1).map_err(|_| Skip::Bad("spline degree"))?;
+                mults[0] = mult;
+                mults[nb_knots - 1] = mult;
                 let knots = (0..nb_knots).map(|k| k as f64).collect();
                 Ok((mults, knots))
             } else {
-                let nb_knots = count + degree + 1;
+                if count <= degree {
+                    return Err(Skip::Bad("surface degree above control count"));
+                }
+                let nb_knots = count
+                    .checked_add(degree)
+                    .and_then(|value| value.checked_add(1))
+                    .ok_or(Skip::Bad("surface knot count overflow"))?;
                 let mults = vec![1i64; nb_knots];
                 let knots = (0..nb_knots).map(|k| k as f64).collect();
                 Ok((mults, knots))
@@ -5259,6 +5376,14 @@ impl GeometryMapper {
                 },
                 _ => None,
             };
+            let (t1, t2) = if period.is_none() {
+                let domain = crate::brep::mapped_curve_to_curve3(&basis)
+                    .map(|curve| curve.domain())
+                    .unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+                clamp_trim_domain(t1, t2, domain)
+            } else {
+                (t1, t2)
+            };
             let (u1, u2, sense_out) = normalize_trim(t1, t2, sense, period);
             self.built.insert(
                 id,
@@ -5275,15 +5400,56 @@ impl GeometryMapper {
             }
             Ok(())
         } else if let Some(basis) = basis2 {
-            let (factor, shift) = self.curve2_trim_factor(basis_id, &basis);
-            let t1 = self.trim_value(trim1, master, factor, shift, |pt| match pt {
-                MappedPoint::P2(p) => project_curve2(&basis, p),
-                _ => None,
-            })?;
-            let t2 = self.trim_value(trim2, master, factor, shift, |pt| match pt {
-                MappedPoint::P2(p) => project_curve2(&basis, p),
-                _ => None,
-            })?;
+            let (t1, t2, basis) = if matches!(basis, Curve2::Spline(_)) {
+                if let Some((origin, direction, magnitude)) = self
+                    .line2_geometry(basis_id)
+                    .filter(|(_, _, magnitude)| (*magnitude - 1.0).abs() > 1e-12)
+                {
+                    let project = |pt: MappedPoint| match pt {
+                        MappedPoint::P2(p) => Some((p - origin).dot(&direction) / magnitude),
+                        _ => None,
+                    };
+                    let t1 = self.trim_value(trim1, master, 1.0, 0.0, project)?;
+                    let t2 = self.trim_value(trim2, master, 1.0, 0.0, project)?;
+                    if t1.is_finite() && t2.is_finite() && (t1 - t2).abs() > 1e-12 {
+                        let lo = t1.min(t2);
+                        let hi = t1.max(t2);
+                        let p0 = origin + direction * (magnitude * lo);
+                        let p1 = origin + direction * (magnitude * hi);
+                        let controls = vec![
+                            nalgebra::Vector4::new(p0.x, p0.y, 0.0, 1.0),
+                            nalgebra::Vector4::new(p1.x, p1.y, 0.0, 1.0),
+                        ];
+                        let segment = BSplineCurve::try_new(1, vec![lo, lo, hi, hi], controls)
+                            .map_err(|_| Skip::Bad("2D trimmed line segment did not validate"))?;
+                        (t1, t2, Curve2::Spline(segment))
+                    } else {
+                        (t1, t2, basis)
+                    }
+                } else {
+                    let (factor, shift) = self.curve2_trim_factor(basis_id, &basis);
+                    let t1 = self.trim_value(trim1, master, factor, shift, |pt| match pt {
+                        MappedPoint::P2(p) => project_curve2(&basis, p),
+                        _ => None,
+                    })?;
+                    let t2 = self.trim_value(trim2, master, factor, shift, |pt| match pt {
+                        MappedPoint::P2(p) => project_curve2(&basis, p),
+                        _ => None,
+                    })?;
+                    (t1, t2, basis)
+                }
+            } else {
+                let (factor, shift) = self.curve2_trim_factor(basis_id, &basis);
+                let t1 = self.trim_value(trim1, master, factor, shift, |pt| match pt {
+                    MappedPoint::P2(p) => project_curve2(&basis, p),
+                    _ => None,
+                })?;
+                let t2 = self.trim_value(trim2, master, factor, shift, |pt| match pt {
+                    MappedPoint::P2(p) => project_curve2(&basis, p),
+                    _ => None,
+                })?;
+                (t1, t2, basis)
+            };
             let period = match &basis {
                 Curve2::Circle(_) | Curve2::Ellipse(_) => Some(std::f64::consts::TAU),
                 _ => None,
@@ -5408,6 +5574,23 @@ impl GeometryMapper {
         }
     }
 
+    fn line2_geometry(&mut self, line_id: u64) -> Option<(Point2<f64>, Vector2<f64>, f64)> {
+        let entity = self.instances.get(&line_id)?.clone();
+        if !entity.keyword.eq_ignore_ascii_case("line") {
+            return None;
+        }
+        let pnt_id = ref_id(entity.params.get(1)).ok()?;
+        let vec_id = ref_id(entity.params.get(2)).ok()?;
+        let MappedPoint::P2(origin) = self.point_of(pnt_id).ok()? else {
+            return None;
+        };
+        let vector = self.vector_of(vec_id).ok()?;
+        let MappedDirection::D2(direction) = vector.orientation else {
+            return None;
+        };
+        (vector.magnitude > 1e-12).then_some((origin, direction, vector.magnitude))
+    }
+
     fn line2_magnitude(&mut self, line_id: u64) -> f64 {
         let Some(entity) = self.instances.get(&line_id).cloned() else {
             return 1.0;
@@ -5516,6 +5699,19 @@ pub(crate) fn mapped_curve_point(curve: &MappedCurve, t: f64) -> Option<Point3<f
         MappedCurve::Spline(spline) => spline.point(t).ok(),
         MappedCurve::Trimmed { basis, .. } => mapped_curve_point(basis, t),
         MappedCurve::Offset { .. } => crate::brep::mapped_curve_to_curve3(curve)?.point(t).ok(),
+    }
+}
+
+fn clamp_trim_domain(t1: f64, t2: f64, domain: (f64, f64)) -> (f64, f64) {
+    let (lo, hi) = if domain.0 <= domain.1 {
+        domain
+    } else {
+        (domain.1, domain.0)
+    };
+    if lo.is_finite() && hi.is_finite() {
+        (t1.clamp(lo, hi), t2.clamp(lo, hi))
+    } else {
+        (t1, t2)
     }
 }
 
@@ -5936,6 +6132,15 @@ pub(crate) fn arg_num(params: &[Param], index: usize) -> Result<f64, ParamAccess
     num(params.get(index).ok_or(ParamAccess)?)
 }
 
+/// A B-spline degree attribute: a positive whole number.
+fn spline_degree(p: &Param) -> Result<usize, Skip> {
+    let value = num(p).map_err(|_| Skip::Bad("spline degree"))?;
+    if !value.is_finite() || value < 1.0 || value.fract().abs() > 1e-9 {
+        return Err(Skip::Bad("spline degree"));
+    }
+    Ok(value as usize)
+}
+
 /// Parses the optional `pnindex` list of a tessellated face into zero-based
 /// `COORDINATES_LIST` point indices; empty when the attribute is unset.
 fn face_point_index(p: Option<&Param>) -> Result<Vec<usize>, Skip> {
@@ -5983,6 +6188,10 @@ fn tessellated_rows(p: Option<&Param>) -> Result<Vec<Vec<usize>>, Skip> {
     };
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
+        if matches!(row, Param::Unset | Param::Derived) {
+            out.push(Vec::new());
+            continue;
+        }
         let row = list(Some(row)).map_err(|_| Skip::Bad("tessellated index row"))?;
         let mut values = Vec::with_capacity(row.len());
         for item in row {
@@ -5997,6 +6206,38 @@ fn tessellated_rows(p: Option<&Param>) -> Result<Vec<Vec<usize>>, Skip> {
         out.push(values);
     }
     Ok(out)
+}
+
+/// Parses the normal table: one normal for the whole face or one per mesh
+/// node, each with three finite components. Unsupported tables are ignored.
+fn tessellated_normals(p: Option<&Param>, node_count: usize) -> Vec<[f64; 3]> {
+    let Some(Param::List(rows)) = p else {
+        return Vec::new();
+    };
+    if rows.is_empty() || (rows.len() != 1 && rows.len() != node_count) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Param::List(values) = row else {
+            return Vec::new();
+        };
+        if values.len() != 3 {
+            return Vec::new();
+        }
+        let mut normal = [0.0; 3];
+        for (slot, item) in values.iter().enumerate() {
+            let Ok(value) = num(item) else {
+                return Vec::new();
+            };
+            if !value.is_finite() {
+                return Vec::new();
+            }
+            normal[slot] = value;
+        }
+        out.push(normal);
+    }
+    out
 }
 
 /// Maps a one-based triangle corner index through the face's `pnindex`
@@ -6014,15 +6255,34 @@ pub(crate) fn triangle_strip_indices<T: Copy>(strip: &[T]) -> Vec<[T; 3]> {
     triangles
 }
 
-fn resolve_tessellated_corner(pnindex: &[usize], corner: usize) -> Option<usize> {
-    if pnindex.is_empty() {
-        corner.checked_sub(1)
-    } else {
-        corner
-            .checked_sub(1)
-            .and_then(|index| pnindex.get(index))
-            .copied()
+fn resolve_tessellated_corner(
+    pnindex: &[usize],
+    node_count: usize,
+    corner: usize,
+) -> Option<usize> {
+    let node = corner.checked_sub(1)?;
+    if node >= node_count {
+        return None;
     }
+    if pnindex.is_empty() {
+        Some(node)
+    } else {
+        pnindex.get(node).copied()
+    }
+}
+
+/// Exact geometric degeneracy: coincident corners or a zero cross product.
+/// Tiny but nonzero triangles are preserved.
+pub(crate) fn tessellated_triangle_is_degenerate(
+    a: Point3<f64>,
+    b: Point3<f64>,
+    c: Point3<f64>,
+) -> bool {
+    if a == b || b == c || a == c {
+        return true;
+    }
+    let cross = (b - a).cross(&(c - a));
+    cross.x == 0.0 && cross.y == 0.0 && cross.z == 0.0
 }
 
 pub(crate) fn ref_id(p: Option<&Param>) -> Result<u64, ParamAccess> {
@@ -6175,7 +6435,10 @@ fn clamp_bspline_knots(
         return None;
     }
     let n = controls.len();
-    if degree == 0 || n == 0 || flat.len() != n + degree + 1 {
+    let expected = n
+        .checked_add(degree)
+        .and_then(|value| value.checked_add(1))?;
+    if degree == 0 || n == 0 || flat.len() != expected {
         return None;
     }
     let lo = *flat.get(degree)?;
@@ -6636,6 +6899,45 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn non_finite_coordinates_and_directions_are_rejected() {
+        let point = |id: u64, values: Vec<f64>| Entity {
+            id,
+            keyword: "cartesian_point".into(),
+            params: vec![
+                Param::Str(String::new()),
+                Param::List(values.into_iter().map(r).collect()),
+            ],
+        };
+        let direction = |id: u64, values: Vec<f64>| Entity {
+            id,
+            keyword: "direction".into(),
+            params: vec![
+                Param::Str(String::new()),
+                Param::List(values.into_iter().map(r).collect()),
+            ],
+        };
+        let file = run(&[
+            point(1, vec![f64::NAN, 0.0, 0.0]),
+            point(2, vec![0.0, f64::INFINITY, 0.0]),
+            point(3, vec![f64::NAN, 1.0]),
+            direction(4, vec![f64::NAN, 0.0, 0.0]),
+            direction(5, vec![0.0, f64::INFINITY, 1.0]),
+            direction(6, vec![1.0e308, 1.0e308, 0.0]),
+            dir(7, 0.0, 0.0, 1.0),
+        ])
+        .unwrap();
+        for id in 1..=3 {
+            assert!(file.model.point(id).is_none(), "point {id}");
+        }
+        for id in 4..=6 {
+            assert!(file.model.direction(id).is_none(), "direction {id}");
+        }
+        assert!(file.model.direction(7).is_some());
+        assert_eq!(file.skip_reasons.get("non-finite coordinate"), Some(&3));
+        assert_eq!(file.skip_reasons.get("non-finite direction"), Some(&3));
+    }
+
+    #[test]
     fn frame_general_position_matches_build_axes() {
         // z = (0,1,0); the normalized ref (1,1,0)/sqrt(2) projects onto the
         // plane orthogonal to z as x = (1,0,0); y = z x x = (0,0,-1).
@@ -6969,6 +7271,162 @@ geometric_representation_item&rational_b_spline_curve&representation_item"
         assert!((mid.x - 1.5).abs() < 1e-12, "{mid:?}");
         assert_eq!(c.controls().len(), 4);
         assert!((c.controls()[1].w - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn spline_curve_reader_rejects_malformed_knots_degrees_and_weights() {
+        let controls: Vec<Entity> = (0..4).map(|k| pt(10 + k, k as f64, 0.0, 0.0)).collect();
+        let simple =
+            |id: u64, degree: Param, points: &[u64], mults: Vec<i64>, knots: Vec<f64>| -> Entity {
+                Entity {
+                    id,
+                    keyword: "b_spline_curve_with_knots".into(),
+                    params: vec![
+                        Param::Str(String::new()),
+                        degree,
+                        Param::List(points.iter().map(|&p| rr(p)).collect()),
+                        Param::Enumeration("unspecified".into()),
+                        Param::Enumeration("f".into()),
+                        Param::Enumeration("f".into()),
+                        Param::List(mults.into_iter().map(i).collect()),
+                        Param::List(knots.into_iter().map(r).collect()),
+                        Param::Enumeration("piecewise_bezier_knots".into()),
+                    ],
+                }
+            };
+        let rational = |id: u64,
+                        degree: Param,
+                        points: &[u64],
+                        mults: Vec<i64>,
+                        knots: Vec<f64>,
+                        weights: Vec<f64>|
+         -> Entity {
+            Entity {
+                id,
+                keyword: "bounded_curve&b_spline_curve&b_spline_curve_with_knots&curve&\
+geometric_representation_item&rational_b_spline_curve&representation_item"
+                    .into(),
+                params: vec![
+                    degree,
+                    Param::List(points.iter().map(|&p| rr(p)).collect()),
+                    Param::Enumeration("unspecified".into()),
+                    Param::Enumeration("f".into()),
+                    Param::Enumeration("f".into()),
+                    Param::List(mults.into_iter().map(i).collect()),
+                    Param::List(knots.into_iter().map(r).collect()),
+                    Param::Enumeration("piecewise_bezier_knots".into()),
+                    Param::List(weights.into_iter().map(r).collect()),
+                    Param::Str(String::new()),
+                ],
+            }
+        };
+
+        let mut entities = controls;
+        entities.push(simple(20, i(1), &[10, 11], vec![2, 2], vec![0.0, 1.0]));
+        entities.push(simple(21, i(1), &[10, 11], vec![2, 2], vec![0.0]));
+        entities.push(Entity {
+            id: 22,
+            keyword: "b_spline_curve_with_knots".into(),
+            params: vec![Param::Str(String::new()), i(1)],
+        });
+        entities.push(simple(23, i(1), &[10, 11], vec![2, 2], vec![0.0, f64::NAN]));
+        entities.push(simple(
+            24,
+            i(1),
+            &[10, 11],
+            vec![2_000_000_000, 2_000_000_000, 2],
+            vec![0.0, 0.0, 1.0],
+        ));
+        entities.push(simple(
+            25,
+            i(1),
+            &[10, 11, 12, 13],
+            vec![2, 2, 2],
+            vec![0.0, 1.0, 2.0],
+        ));
+        entities.push(simple(
+            26,
+            i(1),
+            &[10, 11],
+            vec![1, 1, 1, 1, 1],
+            vec![0.0, 1.0, 2.0, 3.0, 4.0],
+        ));
+        entities.push(simple(27, r(1.5), &[10, 11], vec![2, 2], vec![0.0, 1.0]));
+        entities.push(simple(28, i(0), &[10, 11], vec![2, 2], vec![0.0, 1.0]));
+        entities.push(rational(
+            29,
+            i(1),
+            &[10, 11],
+            vec![2, 2],
+            vec![0.0, 1.0],
+            vec![1.0, 2.0],
+        ));
+        entities.push(rational(
+            30,
+            i(1),
+            &[10, 11],
+            vec![2, 2],
+            vec![0.0, 1.0],
+            vec![1.0, f64::NAN],
+        ));
+        entities.push(rational(
+            31,
+            i(1),
+            &[10, 11],
+            vec![2, 2],
+            vec![0.0, 1.0],
+            vec![1.0, 0.0],
+        ));
+
+        let file = run(&entities).unwrap();
+        let MappedCurve::Spline(valid) = file.model.curve(20).unwrap() else {
+            panic!("expected spline");
+        };
+        assert_eq!(valid.point(0.5).unwrap(), Point3::new(0.5, 0.0, 0.0));
+        for id in 21..=28 {
+            assert!(
+                file.model.curve(id).is_none(),
+                "curve {id} should be rejected"
+            );
+        }
+        assert_eq!(file.skip_reasons.get("spline degree"), Some(&2));
+
+        let MappedCurve::Spline(rational_valid) = file.model.curve(29).unwrap() else {
+            panic!("expected spline");
+        };
+        assert_eq!(rational_valid.controls().len(), 2);
+        assert!((rational_valid.point(0.5).unwrap().x - 2.0 / 3.0).abs() < 1e-12);
+        for id in 30..=31 {
+            assert!(
+                file.model.curve(id).is_none(),
+                "rational curve {id} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn implicit_spline_with_huge_degree_is_rejected_without_allocation() {
+        let controls: Vec<Entity> = (0..2).map(|k| pt(10 + k, k as f64, 0.0, 0.0)).collect();
+        let curve = Entity {
+            id: 20,
+            keyword: "uniform_curve".into(),
+            params: vec![
+                Param::Str(String::new()),
+                Param::Int(1_000_000_000),
+                Param::List(vec![rr(10), rr(11)]),
+                Param::Enumeration("unspecified".into()),
+                Param::Enumeration("f".into()),
+                Param::Enumeration("f".into()),
+            ],
+        };
+        let mut entities = controls;
+        entities.push(curve);
+        let file = run(&entities).unwrap();
+        assert!(file.model.curve(20).is_none());
+        assert_eq!(
+            file.skip_reasons.get("curve degree above control count"),
+            Some(&1)
+        );
     }
 
     #[test]
@@ -7864,6 +8322,48 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn negative_cone_semi_angle_maps_signed() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CONICAL_SURFACE('',#4,1.,-0.7853981633974483);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let Some(MappedSurface::Cone(cone)) = file.model.surface(5) else {
+            panic!("expected a cone");
+        };
+        assert!(
+            (cone.semi_angle() + std::f64::consts::FRAC_PI_4).abs() < 1e-12,
+            "signed semi-angle {}",
+            cone.semi_angle()
+        );
+        assert!(
+            (cone.v_zero() + 1.0).abs() < 1e-12,
+            "v_zero {}",
+            cone.v_zero()
+        );
+        assert!((cone.apex() - Point3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
+        let (vf, vs) = {
+            let (_, _, vf, vs) = surface_parameter_transform(
+                &file.model,
+                file.model.surface(5).unwrap(),
+                &file.units,
+                0,
+            );
+            (vf, vs)
+        };
+        assert!(
+            (vf - 1.0).abs() < 1e-12 && (vs + 1.0).abs() < 1e-12,
+            "{vf} {vs}"
+        );
+        let p = cone.point(0.0, -1.0);
+        assert!((p - Point3::new(1.0, 0.0, 0.0)).norm() < 1e-12, "{p:?}");
+    }
+
+    #[test]
     fn chunked_feeding_does_not_change_results() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=CARTESIAN_POINT('',(0.,0.,0.));\n\
@@ -8018,6 +8518,56 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn tessellated_face_validates_indices_and_accepts_empty_primitives() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#2=TRIANGULATED_FACE('valid',#10,4,(),$,(2,3,4),((1,2,3)));\n\
+#3=COMPLEX_TRIANGULATED_FACE('bad corner',#10,4,(),$,(2,3,4),((1,2,4)),());\n\
+#4=COMPLEX_TRIANGULATED_FACE('bad pnindex',#10,4,(),$,(1,5),((1,2,3)),());\n\
+#5=COMPLEX_TRIANGULATED_FACE('null strip',#10,4,(),$,(),($),());\n\
+#6=COMPLEX_TRIANGULATED_FACE('short strip',#10,4,(),$,(),((1,2)),());\n\
+#7=COMPLEX_TRIANGULATED_FACE('zero corner',#10,4,(),$,(),((0,1,2)),());\n\
+#8=TRIANGULATED_FACE('normals',#10,3,((0.,0.,1.),(0.,0.,1.),(0.,0.,1.)),$,(2,3,4),((1,2,3)));\n\
+#9=TRIANGULATED_FACE('bad normals',#10,4,((0.,0.,1.),(0.,0.,1.)),$,(),((1,2,4)));\n\
+#10=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(1.,1.,0.)));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        let face = |id: u64| file.tessellated_faces.iter().find(|face| face.id == id);
+        assert_eq!(face(2).unwrap().triangles, vec![[1, 2, 3]]);
+        assert_eq!(face(2).unwrap().point_index, vec![1, 2, 3]);
+        assert_eq!(face(2).unwrap().node_triangles, vec![[0, 1, 2]]);
+        assert!(face(2).unwrap().normals.is_empty());
+        assert_eq!(face(8).unwrap().triangles, vec![[1, 2, 3]]);
+        assert_eq!(face(8).unwrap().normals, vec![[0.0, 0.0, 1.0]; 3]);
+        assert_eq!(face(9).unwrap().triangles, vec![[0, 1, 3]]);
+        assert!(face(9).unwrap().normals.is_empty());
+        assert!(face(3).is_none());
+        assert!(face(4).is_none());
+        assert!(face(5).unwrap().triangles.is_empty());
+        assert!(face(6).unwrap().triangles.is_empty());
+        assert!(face(7).is_none());
+        assert_eq!(file.skip_reasons.get("tessellated corner index"), Some(&2));
+        assert_eq!(file.skip_reasons.get("tessellated point index"), Some(&1));
+    }
+
+    #[test]
+    fn tessellated_face_filters_exact_degenerates_and_keeps_small_triangles() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=COORDINATES_LIST('',5,((0.,0.,0.),(1.,0.,0.),(2.,0.,0.),(1.E-100,0.,0.),(0.,1.E-100,0.)));\n\
+#2=COMPLEX_TRIANGULATED_FACE('',#1,5,(),$,(),((1,2,3)),((1,4,5)));\n\
+#3=COMPLEX_TRIANGULATED_FACE('',#1,5,(),$,(1,1,2,3),((1,2,3)),((1,2,3)));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        let face = |id: u64| {
+            file.tessellated_faces
+                .iter()
+                .find(|face| face.id == id)
+                .unwrap()
+        };
+        assert_eq!(face(2).triangles, vec![[0, 3, 4]]);
+        assert!(face(3).triangles.is_empty());
+    }
+
+    #[test]
     fn tessellated_records_keep_geometric_links() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=COORDINATES_LIST('',3,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n\
@@ -8110,6 +8660,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #11=VECTOR('',#10,2.);\n\
 #12=LINE('',#9,#11);\n\
 #13=TRIMMED_CURVE('',#12,(PARAMETER_VALUE(0.5)),(PARAMETER_VALUE(2.)),.T.,.PARAMETER.);\n\
+#14=CARTESIAN_POINT('',(4.,0.));\n\
+#15=TRIMMED_CURVE('',#12,(#14),(#9),.T.,.CARTESIAN.);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
         let file = parse_text(text).unwrap();
         assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
@@ -8131,10 +8683,36 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let Some(Curve2::Trimmed(trim2)) = file.model.curve2d(13) else {
             panic!("2D trimmed curve did not map");
         };
-        // Raw trim parameters survive on the segment basis (factor 1); the
-        // parameter alignment of trimmed line pcurves over unit-range
-        // segments stays a recorded gap.
         assert!((trim2.u1 - 0.5).abs() < 1e-12 && (trim2.u2 - 2.0).abs() < 1e-12);
+        assert!((trim2.basis.point(0.5) - Point2::new(1.0, 0.0)).norm() < 1e-12);
+        assert!((trim2.basis.point(2.0) - Point2::new(4.0, 0.0)).norm() < 1e-12);
+        let Some(Curve2::Trimmed(cart)) = file.model.curve2d(15) else {
+            panic!("2D cartesian trimmed line did not map");
+        };
+        assert!(cart.u1.abs() < 1e-12 && (cart.u2 - 2.0).abs() < 1e-12 && !cart.sense);
+        assert!((cart.basis.point(0.0) - Point2::new(0.0, 0.0)).norm() < 1e-12);
+        assert!((cart.basis.point(2.0) - Point2::new(4.0, 0.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn trimmed_curve_clamps_to_bounded_basis_domain() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#20=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#21=CARTESIAN_POINT('',(1.,0.,0.));\n\
+#22=B_SPLINE_CURVE_WITH_KNOTS('',1,(#20,#21),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);\n\
+#23=TRIMMED_CURVE('',#22,(PARAMETER_VALUE(-1.)),(PARAMETER_VALUE(2.)),.T.,.PARAMETER.);\n\
+#24=TRIMMED_CURVE('',#22,(PARAMETER_VALUE(2.)),(PARAMETER_VALUE(-1.)),.T.,.PARAMETER.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let Some(MappedCurve::Trimmed { u1, u2, sense, .. }) = file.model.curve(23) else {
+            panic!("expected trimmed curve");
+        };
+        assert!((*u1).abs() < 1e-12 && (*u2 - 1.0).abs() < 1e-12 && *sense);
+        let Some(MappedCurve::Trimmed { u1, u2, sense, .. }) = file.model.curve(24) else {
+            panic!("expected reversed trimmed curve");
+        };
+        assert!((*u1).abs() < 1e-12 && (*u2 - 1.0).abs() < 1e-12 && !*sense);
     }
 
     /// A quadratic quasi-uniform curve with four control points is the

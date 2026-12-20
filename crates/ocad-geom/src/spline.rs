@@ -15,6 +15,35 @@ use ocad_math::Rigid3;
 /// spline carrier at one parameter pair.
 type PointAndPartials = (Point3<f64>, Vector3<f64>, Vector3<f64>);
 
+/// Clamped knot vectors allow `degree + 1` copies only at their two ends;
+/// an interior knot may be repeated at most `degree` times.
+fn validate_knot_multiplicities(degree: usize, knots: &[f64]) -> Result<(), GeomError> {
+    let mut run_start = 0;
+    while run_start < knots.len() {
+        let mut run_end = run_start + 1;
+        while run_end < knots.len() && knots[run_end] == knots[run_start] {
+            run_end += 1;
+        }
+        let run = run_end - run_start;
+        let interior = run_start > 0 && run_end < knots.len();
+        if run > degree + 1 || (interior && run > degree) {
+            return Err(GeomError::InvalidKnots);
+        }
+        run_start = run_end;
+    }
+    Ok(())
+}
+
+/// Clamped knot count for one surface direction: `knots - degree - 1`
+/// poles, more than `degree`.
+fn spline_axis_count(knot_count: usize, degree: usize) -> Result<usize, GeomError> {
+    let span = degree.checked_add(1).ok_or(GeomError::CountsMismatch)?;
+    match knot_count.checked_sub(span) {
+        Some(count) if count > degree => Ok(count),
+        _ => Err(GeomError::CountsMismatch),
+    }
+}
+
 /// A clamped B-spline curve: rational when any weight differs from 1.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BSplineCurve {
@@ -26,9 +55,11 @@ pub struct BSplineCurve {
 impl BSplineCurve {
     /// Builds a clamped curve. `controls.len()` must equal
     /// `knots.len() - degree - 1`; knots must be non-decreasing, clamped at
-    /// both ends, and span a non-degenerate domain; weights must be positive.
-    /// The `Vector4` carries `(x, y, z, w)` with the raw control position and
-    /// its weight — not pre-multiplied homogeneous coordinates.
+    /// both ends, have endpoint multiplicity `degree + 1` and interior
+    /// multiplicity at most `degree`, and span a non-degenerate domain;
+    /// weights must be positive. The `Vector4` carries `(x, y, z, w)` with
+    /// the raw control position and its weight — not pre-multiplied
+    /// homogeneous coordinates.
     pub fn try_new(
         degree: usize,
         knots: Vec<f64>,
@@ -46,7 +77,12 @@ impl BSplineCurve {
             return Err(GeomError::InvalidKnots);
         }
         let n = controls.len();
-        if n < degree + 1 || knots.len() != n + degree + 1 {
+        let min_controls = degree.checked_add(1).ok_or(GeomError::CountsMismatch)?;
+        let required_knots = n
+            .checked_add(degree)
+            .and_then(|value| value.checked_add(1))
+            .ok_or(GeomError::CountsMismatch)?;
+        if n < min_controls || knots.len() != required_knots {
             return Err(GeomError::CountsMismatch);
         }
         let clamped_start = knots[..=degree].iter().all(|k| *k == knots[0]);
@@ -57,6 +93,7 @@ impl BSplineCurve {
         if knots[degree] >= knots[n] {
             return Err(GeomError::DegenerateDomain);
         }
+        validate_knot_multiplicities(degree, &knots)?;
         if controls.iter().any(|c| c.w <= 0.0) {
             return Err(GeomError::NonPositiveWeight);
         }
@@ -1334,15 +1371,10 @@ impl BSplineSurface {
         knots_v: Vec<f64>,
         controls: Vec<Vector4<f64>>,
     ) -> Result<Self, GeomError> {
-        let n_u = match knots_u.len().checked_sub(degree_u + 1) {
-            Some(v) if v > degree_u => v,
-            _ => return Err(GeomError::CountsMismatch),
-        };
-        let n_v = match knots_v.len().checked_sub(degree_v + 1) {
-            Some(v) if v > degree_v => v,
-            _ => return Err(GeomError::CountsMismatch),
-        };
-        if controls.len() != n_u * n_v {
+        let n_u = spline_axis_count(knots_u.len(), degree_u)?;
+        let n_v = spline_axis_count(knots_v.len(), degree_v)?;
+        let expected = n_u.checked_mul(n_v).ok_or(GeomError::CountsMismatch)?;
+        if controls.len() != expected {
             return Err(GeomError::CountsMismatch);
         }
         // Reuse the curve validation per direction by splitting the grid.
@@ -1853,6 +1885,66 @@ mod tests {
             .iter()
             .map(|(x, y, z)| Vector4::new(*x, *y, *z, 1.0))
             .collect()
+    }
+
+    #[test]
+    fn rejects_interior_and_excess_knot_multiplicities() {
+        let controls = controls_xyz(&[(0., 0., 0.), (1., 0., 0.), (2., 0., 0.), (3., 0., 0.)]);
+        // Degree 1 with an interior knot repeated degree + 1 times splits the
+        // curve into two disconnected pieces and is not a valid basis.
+        let err =
+            BSplineCurve::try_new(1, vec![0., 0., 1., 1., 2., 2.], controls.clone()).unwrap_err();
+        assert_eq!(err, GeomError::InvalidKnots);
+
+        // Endpoint multiplicity above degree + 1 is equally invalid.
+        let err =
+            BSplineCurve::try_new(1, vec![0., 0., 0., 1., 1.], controls[..3].to_vec()).unwrap_err();
+        assert_eq!(err, GeomError::InvalidKnots);
+
+        // Interior multiplicity equal to degree is a valid C0 knot.
+        let valid = BSplineCurve::try_new(
+            2,
+            vec![0., 0., 0., 1., 1., 2., 2., 2.],
+            controls_xyz(&[
+                (0., 0., 0.),
+                (1., 0., 0.),
+                (2., 1., 0.),
+                (3., 1., 0.),
+                (4., 0., 0.),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(valid.degree(), 2);
+
+        let surface_err = BSplineSurface::try_new(
+            1,
+            1,
+            vec![0., 0., 1., 1., 2., 2.],
+            vec![0., 0., 1., 1.],
+            controls_xyz(&[
+                (0., 0., 0.),
+                (1., 0., 0.),
+                (0., 1., 0.),
+                (1., 1., 0.),
+                (2., 0., 0.),
+                (3., 0., 0.),
+                (2., 1., 0.),
+                (3., 1., 0.),
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(surface_err, GeomError::InvalidKnots);
+    }
+
+    #[test]
+    fn rejects_impossible_degrees_without_overflow() {
+        let controls = controls_xyz(&[(0., 0., 0.), (1., 0., 0.)]);
+        let err = BSplineCurve::try_new(usize::MAX, vec![0., 1.], controls.clone()).unwrap_err();
+        assert_eq!(err, GeomError::CountsMismatch);
+        let err =
+            BSplineSurface::try_new(usize::MAX, 1, vec![0., 1.], vec![0., 0., 1., 1.], controls)
+                .unwrap_err();
+        assert_eq!(err, GeomError::CountsMismatch);
     }
 
     // ------------------------------------------------------------------
