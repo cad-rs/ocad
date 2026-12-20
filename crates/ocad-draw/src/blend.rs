@@ -783,6 +783,268 @@ mod tests {
         );
     }
 
+    /// A circular edge between a partial sphere cap and a coaxial plane:
+    /// the rolling-ball fillet is an exact torus bounded by the meridian
+    /// plane at each end.
+    #[test]
+    fn sphere_wedge_circle_edge_fillet_matches_reference_area_d4() {
+        let mut s = Session::new();
+        crate::shapes::psphere(
+            &mut s,
+            &[
+                "s".into(),
+                "15".into(),
+                "-60".into(),
+                "60".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "10".into(), "s_2".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 135107.0).abs() < 135107.0 * 1.0e-3,
+            "area={area} expected 135107"
+        );
+    }
+
+    /// Same sphere wedge family as D4 with the wider latitude range.
+    #[test]
+    fn sphere_wedge_circle_edge_fillet_matches_reference_area_e3() {
+        let mut s = Session::new();
+        crate::shapes::psphere(
+            &mut s,
+            &[
+                "s".into(),
+                "15".into(),
+                "-90".into(),
+                "60".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "10".into(), "s_2".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 137105.0).abs() < 137105.0 * 1.0e-3,
+            "area={area} expected 137105"
+        );
+    }
+
+    /// A partial revolution of the elliptical profile with the other circular
+    /// rim edge selected; both adjacent walls are coaxial surfaces of
+    /// revolution and the blend patch is an exact torus.
+    #[test]
+    fn partial_revolution_circle_edge_fillet_matches_reference_area_h2() {
+        let mut s = Session::new();
+        crate::curves::ellipse(
+            &mut s,
+            &[
+                "w1".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "15".into(),
+                "10".into(),
+            ],
+        )
+        .unwrap();
+        crate::shapes::mkedge(
+            &mut s,
+            &["w1".into(), "w1".into(), "0".into(), "pi/2".into()],
+        )
+        .unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "w1".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "0".into(),
+                "0".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::topology::polyline(
+            &mut s,
+            &[
+                "w2".into(),
+                "0".into(),
+                "0".into(),
+                "10".into(),
+                "0".into(),
+                "0".into(),
+                "-10".into(),
+                "25".into(),
+                "0".into(),
+                "-10".into(),
+                "15".into(),
+                "0".into(),
+                "0".into(),
+            ],
+        )
+        .unwrap();
+        crate::boptest::wire(&mut s, &["w".into(), "w1".into(), "w2".into()]).unwrap();
+        crate::topology::mkplane(&mut s, &["w".into(), "w".into()]).unwrap();
+        crate::revol::revol(
+            &mut s,
+            &[
+                "s".into(),
+                "w".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "270".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "10".into(), "s_1".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 427289.0).abs() < 427289.0 * 1.0e-3,
+            "area={area} expected 427289"
+        );
+    }
+
+    /// A partial revolution of a polyline profile whose selected circular
+    /// edge ends on coaxial planar side caps.
+    #[test]
+    fn partial_revolution_polyline_circle_edge_fillet_matches_reference_area_h6() {
+        let mut s = Session::new();
+        crate::topology::polyline(
+            &mut s,
+            &[
+                "w".into(),
+                "0".into(),
+                "0".into(),
+                "25".into(),
+                "20".into(),
+                "0".into(),
+                "5".into(),
+                "5".into(),
+                "0".into(),
+                "5".into(),
+                "5".into(),
+                "0".into(),
+                "-5".into(),
+                "20".into(),
+                "0".into(),
+                "-5".into(),
+                "0".into(),
+                "0".into(),
+                "-25".into(),
+                "0".into(),
+                "0".into(),
+                "25".into(),
+            ],
+        )
+        .unwrap();
+        crate::topology::mkplane(&mut s, &["w".into(), "w".into()]).unwrap();
+        crate::revol::revol(
+            &mut s,
+            &[
+                "s".into(),
+                "w".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "270".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "10".into(), "s_8".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 555915.0).abs() < 555915.0 * 1.0e-3,
+            "area={area} expected 555915"
+        );
+    }
+
     /// Sequential blends on adjacent box edges select the residual trimmed
     /// segment on the original support line after the first blend.
     #[test]

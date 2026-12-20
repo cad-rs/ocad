@@ -477,3 +477,30 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   `ocad-step --lib` 342 passed。
 - **结果**: 上一轮 96 ok / 118 failed / 12 skipped -> 本轮 **96 ok / 118 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)，语料结果无变化。
+
+## 24. 2026-12-20 第二十轮: 同轴回转面开放圆边精确环面圆角与端部扩展拓扑
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **开放圆边精确环面圆角** (`ocad-modeling/src/blend.rs::try_blend_open_circle_torus`):
+  单条开放圆弧、两侧相邻面同轴回转（平面/圆柱/圆锥/球/环面/旋转面）时，
+  过圆弧中点与切向的截面内对两偏置面 `q_i + k n_i` 做 4x4 Newton 滚动球求解，
+  尝试 `k = ±r` 两个符号；构造环面与两轨圆，端弧由环面隐式方程在第三平面
+  预测-校正跟踪后插值样条，并局部重建相邻面/第三面/环面拓扑。参考 cadrs
+  `fillet_geom.rs:234-303,757-920` 的偏置球与 `Exact::Torus` 环面条带、
+  OCCT `ChFi3d_FilBuilder.cxx:197-232` 的边/Rail 流程；偏离是端弧写为样条边。
+- **端部轨圆接触落在邻边延长线** (`rail_circle_extension_contact`): 接触不落在
+  原邻边内而位于其直线延长线时，保留旧端点顶点，新建旧顶点到新接触点的连接
+  线边，并在邻面环/第三面环中插入扩展边与端弧。N6 槽口圆柱底边圆角的第三面
+  由矩形扩展为含端部补片的环，旧顶点与新接触顶点、(50,0,5)/(80,10,5) 连接边
+  及环面参数与 DRAWEXE 参考结果 BREP 一致（结果面积 61448.5）。
+- **部分旋转体环朝向** (`ocad-draw/src/revol.rs::orient_wall_loop`/
+  `orient_loop_outward`): 侧壁环按 `outward × tangent · (axis × (point-origin))`
+  定向，端盖环按离散向量面积与外法向定向，修复顺时针折线剖面旋转的旧环
+  反向（H6）。
+- **测试**: 新增 D4/E3/H2/H6 回归测试（面积 135107/137105/427289/555915）；
+  `ocad-draw --lib blend` 10→14 passed。
+- **结果**: 上一轮 96 ok / 118 failed / 12 skipped -> 本轮 **106 ok / 106 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
+  `D4`、`E3`、`H2`、`H6`、`N1`、`N2`、`N6`、`Q1`、`Q2`、`W2`；与 HEAD 基线
+  报告 diff 无回归。

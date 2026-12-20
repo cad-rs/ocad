@@ -65,6 +65,125 @@ fn reverse_uses(uses: &mut [EdgeUse]) {
     }
 }
 
+fn loop_vector_area(body: &Body, uses: &[EdgeUse]) -> Option<Vector3<f64>> {
+    let mut sum = Vector3::zeros();
+    const STEPS: usize = 16;
+    for use_ in uses {
+        let geometry = body.edge(use_.edge).ok()?;
+        if geometry.degenerated {
+            continue;
+        }
+        let start = body.topo().edge_start(use_.edge)?;
+        let end = body.topo().edge_end(use_.edge)?;
+        let topo_start = body.point(start).ok()?;
+        let topo_end = body.point(end).ok()?;
+        let curve_start = geometry.curve.point(geometry.range.0).ok()?;
+        let curve_end = geometry.curve.point(geometry.range.1).ok()?;
+        let start_at_range0 = (topo_start - curve_start).norm() <= 10.0 * TOL
+            && (topo_end - curve_end).norm() <= 10.0 * TOL;
+        let start_at_range1 = (topo_start - curve_end).norm() <= 10.0 * TOL
+            && (topo_end - curve_start).norm() <= 10.0 * TOL;
+        let topology_increases = if start_at_range0 {
+            true
+        } else if start_at_range1 {
+            false
+        } else {
+            return None;
+        };
+        let curve_increases = if use_.sense.is_forward() {
+            topology_increases
+        } else {
+            !topology_increases
+        };
+        let (t0, t1) = if curve_increases {
+            (geometry.range.0, geometry.range.1)
+        } else {
+            (geometry.range.1, geometry.range.0)
+        };
+        let mut previous = geometry.curve.point(t0).ok()?;
+        for index in 1..=STEPS {
+            let t = t0 + (t1 - t0) * index as f64 / STEPS as f64;
+            let point = geometry.curve.point(t).ok()?;
+            sum += previous.coords.cross(&point.coords);
+            previous = point;
+        }
+    }
+    Some(sum * 0.5)
+}
+
+fn loop_directed_tangent(
+    body: &Body,
+    edge: EdgeId,
+    forward: bool,
+) -> Option<(Point3<f64>, Vector3<f64>)> {
+    let geometry = body.edge(edge).ok()?;
+    if geometry.degenerated {
+        return None;
+    }
+    let start = body.topo().edge_start(edge)?;
+    let end = body.topo().edge_end(edge)?;
+    let topo_start = body.point(start).ok()?;
+    let topo_end = body.point(end).ok()?;
+    let curve_start = geometry.curve.point(geometry.range.0).ok()?;
+    let curve_end = geometry.curve.point(geometry.range.1).ok()?;
+    let start_at_range0 = (topo_start - curve_start).norm() <= 10.0 * TOL
+        && (topo_end - curve_end).norm() <= 10.0 * TOL;
+    let start_at_range1 = (topo_start - curve_end).norm() <= 10.0 * TOL
+        && (topo_end - curve_start).norm() <= 10.0 * TOL;
+    let topology_increases = if start_at_range0 {
+        true
+    } else if start_at_range1 {
+        false
+    } else {
+        return None;
+    };
+    let curve_increases = if forward {
+        topology_increases
+    } else {
+        !topology_increases
+    };
+    let mid = 0.5 * (geometry.range.0 + geometry.range.1);
+    let point = geometry.curve.point(mid).ok()?;
+    let derivative = geometry.curve.derivative(mid).ok()?;
+    let tangent = if curve_increases {
+        derivative
+    } else {
+        -derivative
+    };
+    Some((point, tangent))
+}
+
+fn orient_wall_loop(
+    body: &Body,
+    uses: &mut [EdgeUse],
+    outward: Vector3<f64>,
+    base_edge: EdgeId,
+    axis: Vector3<f64>,
+    origin: Point3<f64>,
+) {
+    let Some(use_) = uses.iter().find(|use_| use_.edge == base_edge) else {
+        return;
+    };
+    let Some((point, tangent)) = loop_directed_tangent(body, base_edge, use_.sense.is_forward())
+    else {
+        return;
+    };
+    let sweep = axis.cross(&(point - origin));
+    if sweep.norm() <= TOL {
+        return;
+    }
+    if outward.cross(&tangent).dot(&sweep) < 0.0 {
+        reverse_uses(uses);
+    }
+}
+
+fn orient_loop_outward(body: &Body, uses: &mut [EdgeUse], outward: Vector3<f64>) {
+    if let Some(area) = loop_vector_area(body, uses) {
+        if area.dot(&outward) < 0.0 {
+            reverse_uses(uses);
+        }
+    }
+}
 pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
     if args.len() < 9 {
         return Err("Syntax error".to_string());
@@ -464,6 +583,14 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
                     sense: Sense::Reversed,
                 });
             }
+            orient_wall_loop(
+                builder.peek(),
+                &mut uses,
+                outward_normal,
+                base_edge,
+                axis,
+                origin,
+            );
             let face_id = builder
                 .add_face(surface, sense, vec![Loop { uses }], &t())
                 .map_err(|e| format!("revol: {e}"))?;
@@ -568,6 +695,9 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
             }
             start_loops2.push(Loop { uses });
         }
+        for loop_ in &mut start_loops2 {
+            orient_loop_outward(builder.peek(), &mut loop_.uses, start_normal);
+        }
         let start_sense = plane_normal.dot(&start_normal) >= 0.0;
         let start_face = builder
             .add_face(
@@ -607,6 +737,9 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
                 reverse_uses(&mut uses);
             }
             end_loops.push(Loop { uses });
+        }
+        for loop_ in &mut end_loops {
+            orient_loop_outward(builder.peek(), &mut loop_.uses, end_normal);
         }
         let end_sense = end_plane_normal.dot(&end_normal) >= 0.0;
         let end_face = builder

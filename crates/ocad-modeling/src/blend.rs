@@ -561,6 +561,9 @@ fn blend_dispatch(
     if let Some(result) = try_blend_sphere_sphere_rim(body, edges, spec, t)? {
         return Ok(result);
     }
+    if let Some(result) = try_blend_open_circle_torus(body, edges, spec, t)? {
+        return Ok(result);
+    }
     let all_planar = body.topo().len_solids() == 1
         && body.solid_faces(SolidId(0)).is_ok_and(|faces| {
             faces.iter().all(|use_| {
@@ -12148,6 +12151,1410 @@ fn extrusion_cylinder_arc(
         ));
     }
     Ok((Curve3::Spline(spline), (0.0, 1.0)))
+}
+
+fn circle_surface_coaxial(surface: &Surface, circle: &Circle3, tol: f64) -> bool {
+    let Some(axis) = circle.normal().try_normalize(1.0e-9) else {
+        return false;
+    };
+    let center = circle.center();
+    let aligned = |dir: Vector3<f64>| {
+        dir.try_normalize(1.0e-9)
+            .is_some_and(|unit| unit.cross(&axis).norm() <= 1.0e-6)
+    };
+    let through = |origin: Point3<f64>| (origin - center).cross(&axis).norm() <= 10.0 * tol;
+    if let Some(plane) = surface_plane(surface) {
+        let normal = plane.normal();
+        return aligned(normal) && (center - plane.origin()).dot(&normal).abs() <= 10.0 * tol;
+    }
+    if let Some(cylinder) = surface_cylinder(surface) {
+        return aligned(cylinder.axis()) && through(cylinder.origin());
+    }
+    match surface {
+        Surface::Cone(cone) => aligned(cone.axis()) && through(cone.apex()),
+        Surface::Sphere(sphere) => through(sphere.center()),
+        Surface::Torus(torus) => aligned(torus.z_dir()) && through(torus.center()),
+        Surface::Revolution(revolution) => aligned(revolution.dir) && through(revolution.origin),
+        _ => false,
+    }
+}
+
+fn circle_face_normal(surface: &Surface, orient_sign: f64, uv: (f64, f64)) -> Option<Vector3<f64>> {
+    let (_, du, dv) = surface.point_and_derivatives(uv.0, uv.1).ok()?;
+    let normal = du.cross(&dv).try_normalize(1.0e-9)?;
+    Some(if orient_sign >= 0.0 { normal } else { -normal })
+}
+
+type CircleOffsetSample = (Point3<f64>, Point3<f64>, Vector3<f64>, Vector3<f64>);
+
+fn circle_offset_eval(
+    surface: &Surface,
+    orient_sign: f64,
+    k: f64,
+    uv: (f64, f64),
+) -> Result<CircleOffsetSample, BlendError> {
+    let (point, point_du, point_dv) = surface
+        .point_and_derivatives(uv.0, uv.1)
+        .map_err(|_| BlendError::Missing)?;
+    let normal = circle_face_normal(surface, orient_sign, uv)
+        .ok_or_else(|| BlendError::Degenerate("degenerate blend contact normal".to_string()))?;
+    let offset = Point3::from(point.coords + normal * k);
+    let normal_derivative = |along_u: bool| -> Vector3<f64> {
+        let step = 1.0e-5 * (1.0 + uv.0.abs().max(uv.1.abs()));
+        let plus = if along_u {
+            (uv.0 + step, uv.1)
+        } else {
+            (uv.0, uv.1 + step)
+        };
+        let minus = if along_u {
+            (uv.0 - step, uv.1)
+        } else {
+            (uv.0, uv.1 - step)
+        };
+        match (
+            circle_face_normal(surface, orient_sign, plus),
+            circle_face_normal(surface, orient_sign, minus),
+        ) {
+            (Some(np), Some(nm)) => (np - nm) / (2.0 * step),
+            (Some(np), None) => (np - normal) / step,
+            (None, Some(nm)) => (normal - nm) / step,
+            (None, None) => Vector3::zeros(),
+        }
+    };
+    let du = point_du + normal_derivative(true) * k;
+    let dv = point_dv + normal_derivative(false) * k;
+    Ok((offset, point, du, dv))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_circle_blend_ball(
+    surfaces: &[Surface; 2],
+    orient_sign: [f64; 2],
+    k: f64,
+    guess: [(f64, f64); 2],
+    plane_point: Point3<f64>,
+    plane_normal: Vector3<f64>,
+    radius: f64,
+    tol: f64,
+) -> Result<(Point3<f64>, [Point3<f64>; 2]), BlendError> {
+    let mut uv = guess;
+    let scale = 1.0 + plane_point.coords.norm() + radius;
+    let mut converged = false;
+    for iteration in 0..60 {
+        let a = circle_offset_eval(&surfaces[0], orient_sign[0], k, uv[0])?;
+        let b = circle_offset_eval(&surfaces[1], orient_sign[1], k, uv[1])?;
+        let residual = nalgebra::Vector4::new(
+            a.0.x - b.0.x,
+            a.0.y - b.0.y,
+            a.0.z - b.0.z,
+            (a.0 - plane_point).dot(&plane_normal),
+        );
+        if residual.norm() <= 1.0e-10 * scale {
+            converged = true;
+            break;
+        }
+        let matrix = nalgebra::Matrix4::new(
+            a.2.x,
+            a.3.x,
+            -b.2.x,
+            -b.3.x,
+            a.2.y,
+            a.3.y,
+            -b.2.y,
+            -b.3.y,
+            a.2.z,
+            a.3.z,
+            -b.2.z,
+            -b.3.z,
+            plane_normal.dot(&a.2),
+            plane_normal.dot(&a.3),
+            0.0,
+            0.0,
+        );
+        let Some(step) = matrix.lu().solve(&(-residual)) else {
+            return Err(BlendError::Degenerate(
+                "singular blend ball section".to_string(),
+            ));
+        };
+        let len_a = (a.2 * step[0] + a.3 * step[1]).norm();
+        let len_b = (b.2 * step[2] + b.3 * step[3]).norm();
+        let len = len_a.max(len_b);
+        let limit = 2.0 * radius.max(tol);
+        let factor = if len > limit { limit / len } else { 1.0 };
+        uv[0].0 += step[0] * factor;
+        uv[0].1 += step[1] * factor;
+        uv[1].0 += step[2] * factor;
+        uv[1].1 += step[3] * factor;
+        if iteration == 59 {
+            return Err(BlendError::Degenerate(
+                "the blend ball section did not converge".to_string(),
+            ));
+        }
+    }
+    if !converged {
+        return Err(BlendError::Degenerate(
+            "the blend ball section did not converge".to_string(),
+        ));
+    }
+    let a = circle_offset_eval(&surfaces[0], orient_sign[0], k, uv[0])?;
+    let b = circle_offset_eval(&surfaces[1], orient_sign[1], k, uv[1])?;
+    let center = Point3::from((a.0.coords + b.0.coords) * 0.5);
+    if (a.0 - b.0).norm() > 10.0 * tol || (a.0 - plane_point).dot(&plane_normal).abs() > 10.0 * tol
+    {
+        return Err(BlendError::Degenerate(
+            "the blend ball section missed its section plane".to_string(),
+        ));
+    }
+    for contact in [a.1, b.1] {
+        if ((contact - center).norm() - radius).abs() > 10.0 * tol {
+            return Err(BlendError::Degenerate(
+                "the blend ball contact is off the ball".to_string(),
+            ));
+        }
+    }
+    Ok((center, [a.1, b.1]))
+}
+
+fn rail_circle_contact(
+    curve: &Curve3,
+    vertex_t: f64,
+    other_t: f64,
+    circle_center: Point3<f64>,
+    circle_axis: Vector3<f64>,
+    circle_radius: f64,
+    tol: f64,
+) -> Option<(f64, Point3<f64>)> {
+    let distance_sq = |t: f64| -> Option<f64> {
+        let point = curve.point(t).ok()?;
+        let rel = point - circle_center;
+        let axial = rel.dot(&circle_axis);
+        let radial = rel - circle_axis * axial;
+        let radial_gap = radial.norm() - circle_radius;
+        Some(radial_gap * radial_gap + axial * axial)
+    };
+    const STEPS: usize = 64;
+    let mut samples = Vec::with_capacity(STEPS + 1);
+    for index in 0..=STEPS {
+        let fraction = index as f64 / STEPS as f64;
+        let t = vertex_t + (other_t - vertex_t) * fraction;
+        samples.push((t, distance_sq(t)?));
+    }
+    let tolerance = 10.0 * tol;
+    for index in 1..STEPS {
+        let left = samples[index - 1];
+        let middle = samples[index];
+        let right = samples[index + 1];
+        if middle.1 > left.1 || middle.1 > right.1 {
+            continue;
+        }
+        let mut low = left.0;
+        let mut high = right.0;
+        let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let mut c = high - ratio * (high - low);
+        let mut d = low + ratio * (high - low);
+        let mut fc = distance_sq(c)?;
+        let mut fd = distance_sq(d)?;
+        for _ in 0..80 {
+            if fc < fd {
+                high = d;
+                d = c;
+                fd = fc;
+                c = high - ratio * (high - low);
+                fc = distance_sq(c)?;
+            } else {
+                low = c;
+                c = d;
+                fc = fd;
+                d = low + ratio * (high - low);
+                fd = distance_sq(d)?;
+            }
+        }
+        let t = 0.5 * (low + high);
+        let value = distance_sq(t)?;
+        if value.sqrt() <= tolerance {
+            return Some((t, curve.point(t).ok()?));
+        }
+    }
+    None
+}
+
+fn torus_plane_end_arc(
+    torus: &Torus,
+    plane: &Plane,
+    start: Point3<f64>,
+    end: Point3<f64>,
+    tol: f64,
+) -> Result<(Curve3, (f64, f64)), BlendError> {
+    let origin = plane.origin();
+    let u_dir = plane.u_dir();
+    let v_dir = plane.v_dir();
+    let to_plane = |point: Point3<f64>| -> (f64, f64) {
+        let delta = point - origin;
+        (delta.dot(&u_dir), delta.dot(&v_dir))
+    };
+    let from_plane = |point: (f64, f64)| -> Point3<f64> {
+        Point3::from(origin.coords + u_dir * point.0 + v_dir * point.1)
+    };
+    let implicit = |point: Point3<f64>| -> (f64, Vector3<f64>) {
+        let rel = point - torus.center();
+        let axial = rel.dot(&torus.z_dir());
+        let radial = rel - torus.z_dir() * axial;
+        let rho = radial.norm();
+        let drho = rho - torus.major_radius();
+        let value = drho * drho + axial * axial - torus.minor_radius() * torus.minor_radius();
+        let gradient = if rho > 1.0e-12 {
+            radial * (2.0 * drho / rho) + torus.z_dir() * (2.0 * axial)
+        } else {
+            torus.z_dir() * (2.0 * axial)
+        };
+        (value, gradient)
+    };
+    let mut current = to_plane(start);
+    let target = to_plane(end);
+    let chord = (target.0 - current.0).hypot(target.1 - current.1);
+    if !chord.is_finite() || chord <= tol {
+        return Err(BlendError::Degenerate(
+            "degenerate blend end arc".to_string(),
+        ));
+    }
+    let gradient_at = |point: (f64, f64)| -> Option<(f64, f64, f64)> {
+        let (value, gradient) = implicit(from_plane(point));
+        Some((value, gradient.dot(&u_dir), gradient.dot(&v_dir)))
+    };
+    let initial = gradient_at(current)
+        .ok_or_else(|| BlendError::Degenerate("degenerate blend end arc".to_string()))?;
+    let initial_len = initial.1.hypot(initial.2);
+    if initial_len <= 1.0e-14 {
+        return Err(BlendError::Degenerate(
+            "degenerate blend end arc".to_string(),
+        ));
+    }
+    let mut tangent = (-initial.2 / initial_len, initial.1 / initial_len);
+    if tangent.0 * (target.0 - current.0) + tangent.1 * (target.1 - current.1) < 0.0 {
+        tangent = (-tangent.0, -tangent.1);
+    }
+    let step = chord / 64.0;
+    let mut points = vec![start];
+    let mut reached = false;
+    for _ in 0..512 {
+        let remaining = (target.0 - current.0).hypot(target.1 - current.1);
+        if remaining <= step * 0.5 {
+            reached = true;
+            break;
+        }
+        let mut next = (current.0 + tangent.0 * step, current.1 + tangent.1 * step);
+        for _ in 0..16 {
+            let (value, gx, gy) = gradient_at(next)
+                .ok_or_else(|| BlendError::Degenerate("degenerate blend end arc".to_string()))?;
+            let len2 = gx * gx + gy * gy;
+            if len2 <= 1.0e-24 {
+                return Err(BlendError::Degenerate(
+                    "degenerate blend end arc".to_string(),
+                ));
+            }
+            let scale = 1.0 + torus.major_radius() + torus.minor_radius();
+            if value.abs() <= 1.0e-11 * scale {
+                break;
+            }
+            next.0 -= value * gx / len2;
+            next.1 -= value * gy / len2;
+        }
+        let (value, gx, gy) = gradient_at(next)
+            .ok_or_else(|| BlendError::Degenerate("degenerate blend end arc".to_string()))?;
+        let scale = 1.0 + torus.major_radius() + torus.minor_radius();
+        if value.abs() > 1.0e-6 * scale {
+            return Err(BlendError::Degenerate(
+                "the blend end arc left the third face".to_string(),
+            ));
+        }
+        let glen = gx.hypot(gy);
+        if glen <= 1.0e-14 {
+            return Err(BlendError::Degenerate(
+                "degenerate blend end arc".to_string(),
+            ));
+        }
+        let next_tangent = (-gy / glen, gx / glen);
+        let dot = next_tangent.0 * tangent.0 + next_tangent.1 * tangent.1;
+        tangent = if dot < 0.0 {
+            (-next_tangent.0, -next_tangent.1)
+        } else {
+            next_tangent
+        };
+        current = next;
+        points.push(from_plane(current));
+        let remaining = (target.0 - current.0).hypot(target.1 - current.1);
+        if remaining <= step * 0.5 {
+            reached = true;
+            break;
+        }
+        if (current.0 - target.0).hypot(current.1 - target.1) > chord * 4.0 {
+            break;
+        }
+    }
+    if !reached {
+        let remaining = (target.0 - current.0).hypot(target.1 - current.1);
+        if remaining > step * 2.0 {
+            return Err(BlendError::Degenerate(
+                "the blend end arc missed its contact".to_string(),
+            ));
+        }
+    }
+    points.push(end);
+    let homogeneous: Vec<nalgebra::Vector4<f64>> = points
+        .iter()
+        .map(|point| nalgebra::Vector4::new(point.x, point.y, point.z, 1.0))
+        .collect();
+    let spline = ocad_geom::interpolate::interpolate_curve_chord(&homogeneous, (0.0, 1.0))
+        .map_err(|_| BlendError::Degenerate("degenerate blend end spline".to_string()))?;
+    let start_error = (Curve3::Spline(spline.clone())
+        .point(0.0)
+        .map_err(|_| BlendError::Missing)?
+        - start)
+        .norm();
+    let end_error = (Curve3::Spline(spline.clone())
+        .point(1.0)
+        .map_err(|_| BlendError::Missing)?
+        - end)
+        .norm();
+    if start_error > 10.0 * tol || end_error > 10.0 * tol {
+        return Err(BlendError::Degenerate(
+            "the blend end spline misses its contacts".to_string(),
+        ));
+    }
+    Ok((Curve3::Spline(spline), (0.0, 1.0)))
+}
+
+struct CircleTorusCandidate {
+    torus: Torus,
+    torus_face_sense: bool,
+    rail_center: [Point3<f64>; 2],
+    rail_radius: [f64; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CircleTorusContactKind {
+    Trimmed,
+    Extended,
+}
+
+struct CircleTorusEndpoints {
+    trim_map: BTreeMap<EdgeId, TrimmedLineEdge>,
+    contact_points: [[Option<Point3<f64>>; 2]; 2],
+    contact_kinds: [[CircleTorusContactKind; 2]; 2],
+    side_edges: [[Option<EdgeId>; 2]; 2],
+    end_curves: [Option<(Curve3, (f64, f64))>; 2],
+    third_faces: [Option<FaceId>; 2],
+}
+
+fn rail_circle_extension_contact(
+    curve: &Curve3,
+    vertex_t: f64,
+    other_t: f64,
+    circle_center: Point3<f64>,
+    circle_axis: Vector3<f64>,
+    circle_radius: f64,
+    tol: f64,
+) -> Option<Point3<f64>> {
+    if !matches!(curve, Curve3::Line(_)) {
+        return None;
+    }
+    let vertex_point = curve.point(vertex_t).ok()?;
+    let other_point = curve.point(other_t).ok()?;
+    let direction = (other_point - vertex_point).try_normalize(1.0e-9)?;
+    let axial_vertex = (vertex_point - circle_center).dot(&circle_axis);
+    let axial_direction = direction.dot(&circle_axis);
+    if axial_direction.abs() <= 1.0e-9 {
+        return None;
+    }
+    let parameter = -axial_vertex / axial_direction;
+    if parameter >= -tol {
+        return None;
+    }
+    let contact = vertex_point + direction * parameter;
+    let rel = contact - circle_center;
+    let axial = rel.dot(&circle_axis);
+    if axial.abs() > 10.0 * tol {
+        return None;
+    }
+    let radial = rel - circle_axis * axial;
+    if (radial.norm() - circle_radius).abs() > 10.0 * tol {
+        return None;
+    }
+    Some(contact)
+}
+
+fn build_circle_torus_candidate(
+    circle: &Circle3,
+    axis: Vector3<f64>,
+    ball_center: Point3<f64>,
+    contacts: [Point3<f64>; 2],
+    outward0: Vector3<f64>,
+    radius: f64,
+    tol: f64,
+) -> Option<CircleTorusCandidate> {
+    let circle_center = circle.center();
+    let h_ball = (ball_center - circle_center).dot(&axis);
+    let radial_ball = ball_center - circle_center - axis * h_ball;
+    let major = radial_ball.norm();
+    if major <= 10.0 * tol {
+        return None;
+    }
+    let torus_center = Point3::from(circle_center.coords + axis * h_ball);
+    let torus = Torus::try_new(
+        torus_center,
+        circle.x_dir(),
+        circle.y_dir(),
+        axis,
+        major,
+        radius,
+    )
+    .ok()?;
+    let mut rail_center = [Point3::origin(); 2];
+    let mut rail_radius = [0.0; 2];
+    for side in 0..2 {
+        let rel = contacts[side] - circle_center;
+        let axial = rel.dot(&axis);
+        let radial = rel - axis * axial;
+        let rho = radial.norm();
+        if rho <= 10.0 * tol {
+            return None;
+        }
+        let angle = ocad_math::deterministic::atan2(
+            radial.dot(&circle.y_dir()),
+            radial.dot(&circle.x_dir()),
+        );
+        let radial_unit = circle.x_dir() * ocad_math::deterministic::cos(angle)
+            + circle.y_dir() * ocad_math::deterministic::sin(angle);
+        let tube_center = Point3::from(torus_center.coords + radial_unit * major);
+        if ((contacts[side] - tube_center).norm() - radius).abs() > 100.0 * tol {
+            return None;
+        }
+        rail_center[side] = Point3::from(circle_center.coords + axis * axial);
+        rail_radius[side] = rho;
+    }
+    let rel = contacts[0] - torus_center;
+    let axial = rel.dot(&axis);
+    let radial = rel - axis * axial;
+    let rho = radial.norm();
+    let angle =
+        ocad_math::deterministic::atan2(radial.dot(&circle.y_dir()), radial.dot(&circle.x_dir()));
+    let v = ocad_math::deterministic::atan2(axial, rho - major);
+    let torus_normal = torus.normal(angle, v);
+    let torus_face_sense = torus_normal.dot(&outward0) >= 0.0;
+    Some(CircleTorusCandidate {
+        torus,
+        torus_face_sense,
+        rail_center,
+        rail_radius,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_circle_torus_endpoints(
+    body: &Body,
+    edge: EdgeId,
+    start_v: VertexId,
+    end_v: VertexId,
+    adjacent: &[FaceId],
+    edge_faces: &BTreeMap<EdgeId, Vec<FaceId>>,
+    axis: Vector3<f64>,
+    rail_center: [Point3<f64>; 2],
+    rail_radius: [f64; 2],
+    torus: &Torus,
+    tol: f64,
+) -> Option<CircleTorusEndpoints> {
+    let p_start = body.point(start_v).ok()?;
+    let p_end = body.point(end_v).ok()?;
+    let endpoints = [(start_v, p_start, 0usize), (end_v, p_end, 1usize)];
+    let mut trim_map: BTreeMap<EdgeId, TrimmedLineEdge> = BTreeMap::new();
+    let mut contact_points: [[Option<Point3<f64>>; 2]; 2] = [[None; 2]; 2];
+    let mut contact_kinds = [[CircleTorusContactKind::Trimmed; 2]; 2];
+    let mut side_edges: [[Option<EdgeId>; 2]; 2] = [[None; 2]; 2];
+    let mut end_curves: [Option<(Curve3, (f64, f64))>; 2] = [None, None];
+    let mut third_faces: [Option<FaceId>; 2] = [None, None];
+    for &(vertex, _point, end_index) in &endpoints {
+        let incident_all = body.topo().vertex_edges(vertex)?;
+        let incident_edges: Vec<EdgeId> = incident_all
+            .iter()
+            .copied()
+            .filter(|&e| {
+                let closed = body.topo().edge_start(e) == body.topo().edge_end(e);
+                !closed
+                    && body
+                        .edge(e)
+                        .map(|geometry| !geometry.degenerated)
+                        .unwrap_or(false)
+            })
+            .collect();
+        if !incident_edges.contains(&edge) || incident_edges.len() != 3 {
+            return None;
+        }
+        let mut incident_faces = BTreeSet::new();
+        for &e in &incident_edges {
+            if let Some(fs) = edge_faces.get(&e) {
+                for &f in fs {
+                    incident_faces.insert(f);
+                }
+            }
+        }
+        if incident_faces.len() != 3
+            || !incident_faces.contains(&adjacent[0])
+            || !incident_faces.contains(&adjacent[1])
+        {
+            return None;
+        }
+        let third = incident_faces
+            .iter()
+            .copied()
+            .find(|&f| f != adjacent[0] && f != adjacent[1])?;
+        let third_geometry = body.face(third).ok()?;
+        let plane = surface_plane(&third_geometry.surface)?;
+        third_faces[end_index] = Some(third);
+        let vertex_point = body.point(vertex).ok()?;
+        for &e in &incident_edges {
+            if e == edge {
+                continue;
+            }
+            let fs = edge_faces.get(&e)?;
+            if !fs.contains(&third) {
+                return None;
+            }
+            let face_index = if fs.contains(&adjacent[0]) {
+                0usize
+            } else if fs.contains(&adjacent[1]) {
+                1usize
+            } else {
+                return None;
+            };
+            if fs.iter().any(|&f| f != third && f != adjacent[face_index]) {
+                return None;
+            }
+            let edge_geometry = body.edge(e).ok()?;
+            if edge_geometry.degenerated {
+                return None;
+            }
+            let curve_start_pt = edge_geometry.curve.point(edge_geometry.range.0).ok()?;
+            let curve_end_pt = edge_geometry.curve.point(edge_geometry.range.1).ok()?;
+            let (old_t, other_t) = if (vertex_point - curve_start_pt).norm() <= 10.0 * tol {
+                (edge_geometry.range.0, edge_geometry.range.1)
+            } else if (vertex_point - curve_end_pt).norm() <= 10.0 * tol {
+                (edge_geometry.range.1, edge_geometry.range.0)
+            } else {
+                return None;
+            };
+            if side_edges[end_index][face_index].is_some() {
+                return None;
+            }
+            side_edges[end_index][face_index] = Some(e);
+            if let Some((_, contact_point)) = rail_circle_contact(
+                &edge_geometry.curve,
+                old_t,
+                other_t,
+                rail_center[face_index],
+                axis,
+                rail_radius[face_index],
+                tol,
+            ) {
+                let new_t = trimmed_edge_parameter(
+                    &edge_geometry.curve,
+                    old_t,
+                    other_t,
+                    contact_point,
+                    tol,
+                )?;
+                contact_points[end_index][face_index] = Some(contact_point);
+                let entry = trim_map.entry(e).or_insert(TrimmedLineEdge {
+                    face_index,
+                    params: [None; 2],
+                });
+                if entry.face_index != face_index || entry.params[end_index].is_some() {
+                    return None;
+                }
+                entry.params[end_index] = Some(new_t);
+            } else {
+                let contact_point = rail_circle_extension_contact(
+                    &edge_geometry.curve,
+                    old_t,
+                    other_t,
+                    rail_center[face_index],
+                    axis,
+                    rail_radius[face_index],
+                    tol,
+                )?;
+                contact_points[end_index][face_index] = Some(contact_point);
+                contact_kinds[end_index][face_index] = CircleTorusContactKind::Extended;
+            }
+        }
+        let q0 = contact_points[end_index][0]?;
+        let q1 = contact_points[end_index][1]?;
+        let (curve, range) = torus_plane_end_arc(torus, &plane, q0, q1, tol).ok()?;
+        end_curves[end_index] = Some((curve, range));
+    }
+    Some(CircleTorusEndpoints {
+        trim_map,
+        contact_points,
+        contact_kinds,
+        side_edges,
+        end_curves,
+        third_faces,
+    })
+}
+
+fn try_blend_open_circle_torus(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    if selected.len() != 1 || body.topo().len_solids() != 1 || body.topo().len_shells() != 1 {
+        return Ok(None);
+    }
+    let BlendSpec::Fillet { radius } = spec else {
+        return Ok(None);
+    };
+    if !radius.is_finite() || radius <= 0.0 {
+        return Ok(None);
+    }
+    let Some(&edge) = selected.iter().next() else {
+        return Ok(None);
+    };
+    let solid = body.solid(SolidId(0)).map_err(|_| BlendError::Missing)?;
+    if !solid.voids.is_empty() {
+        return Ok(None);
+    }
+    let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
+    if geometry.degenerated {
+        return Ok(None);
+    }
+    let Curve3::Circle(circle) = &geometry.curve else {
+        return Ok(None);
+    };
+    let start_v = body.topo().edge_start(edge).ok_or(BlendError::Missing)?;
+    let end_v = body.topo().edge_end(edge).ok_or(BlendError::Missing)?;
+    if start_v == end_v {
+        return Ok(None);
+    }
+    let scale = scale_of(body);
+    let tol = match_tol(t, scale);
+    let p_start = body.point(start_v).map_err(|_| BlendError::Missing)?;
+    let p_end = body.point(end_v).map_err(|_| BlendError::Missing)?;
+    let range = geometry.range;
+    let c_start = circle.point(range.0);
+    let c_end = circle.point(range.1);
+    let (t_start, t_end) =
+        if (p_start - c_start).norm() <= 10.0 * tol && (p_end - c_end).norm() <= 10.0 * tol {
+            (range.0, range.1)
+        } else if (p_start - c_end).norm() <= 10.0 * tol && (p_end - c_start).norm() <= 10.0 * tol {
+            (range.1, range.0)
+        } else {
+            return Ok(None);
+        };
+    if (t_end - t_start).abs() <= tol {
+        return Ok(None);
+    }
+    let t_mid = 0.5 * (t_start + t_end);
+    let p_mid = circle.point(t_mid);
+    let tangent_mid = circle
+        .derivative(t_mid)
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate circle tangent".to_string()))?;
+    let edge_dir = if t_end >= t_start {
+        tangent_mid
+    } else {
+        -tangent_mid
+    };
+    let shell_faces = body
+        .solid_faces(SolidId(0))
+        .map_err(|_| BlendError::Missing)?;
+    let mut edge_faces: BTreeMap<EdgeId, Vec<FaceId>> = BTreeMap::new();
+    let mut face_loops: BTreeMap<FaceId, Vec<Loop>> = BTreeMap::new();
+    for use_ in shell_faces {
+        let loops = body
+            .topo()
+            .face_loops(use_.face)
+            .ok_or(BlendError::Missing)?
+            .to_vec();
+        for loop_ in &loops {
+            for edge_use in &loop_.uses {
+                edge_faces.entry(edge_use.edge).or_default().push(use_.face);
+            }
+        }
+        face_loops.insert(use_.face, loops);
+    }
+    let adjacent = edge_faces.get(&edge).cloned().unwrap_or_default();
+    if adjacent.len() != 2 || adjacent[0] == adjacent[1] {
+        return Ok(None);
+    }
+    let surfaces: [Surface; 2] = [
+        body.face(adjacent[0])
+            .map_err(|_| BlendError::Missing)?
+            .surface
+            .clone(),
+        body.face(adjacent[1])
+            .map_err(|_| BlendError::Missing)?
+            .surface
+            .clone(),
+    ];
+    let mut orient_sign = [1.0; 2];
+    let mut outward = [Vector3::zeros(); 2];
+    let mut interior = [Vector3::zeros(); 2];
+    let mut guess = [(0.0, 0.0); 2];
+    let mut adjacent_selected_sense = [Sense::Forward; 2];
+    for side in 0..2 {
+        if !circle_surface_coaxial(&surfaces[side], circle, tol) {
+            return Ok(None);
+        }
+        let face = adjacent[side];
+        let uv = ocad_topoalgo::surface_to_uv(&surfaces[side], p_mid)
+            .map_err(|_| BlendError::Missing)?;
+        guess[side] = uv;
+        let (_, du, dv) = surfaces[side]
+            .point_and_derivatives(uv.0, uv.1)
+            .map_err(|_| BlendError::Missing)?;
+        let raw = du
+            .cross(&dv)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate adjacent face normal".to_string()))?;
+        let out = body
+            .face_outward_normal(face, raw)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate adjacent face normal".to_string()))?;
+        orient_sign[side] = if out.dot(&raw) >= 0.0 { 1.0 } else { -1.0 };
+        outward[side] = out;
+        let loops = face_loops.get(&face).ok_or(BlendError::Missing)?;
+        let mut directed = None;
+        for loop_ in loops {
+            for edge_use in &loop_.uses {
+                if edge_use.edge == edge {
+                    if directed.is_some() {
+                        return Ok(None);
+                    }
+                    directed = Some(if edge_use.sense.is_forward() {
+                        edge_dir
+                    } else {
+                        -edge_dir
+                    });
+                    adjacent_selected_sense[side] = edge_use.sense;
+                }
+            }
+        }
+        let Some(directed) = directed else {
+            return Ok(None);
+        };
+        interior[side] = out
+            .cross(&directed)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate face interior".to_string()))?;
+    }
+    let c1 = outward[1].dot(&interior[0]);
+    let c2 = outward[0].dot(&interior[1]);
+    let preferred_convex = if c1 < -1.0e-6 && c2 < -1.0e-6 {
+        Some(true)
+    } else if c1 > 1.0e-6 && c2 > 1.0e-6 {
+        Some(false)
+    } else {
+        None
+    };
+    let preferred_k = if preferred_convex == Some(false) {
+        radius
+    } else {
+        -radius
+    };
+    let axis = circle
+        .normal()
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate circle axis".to_string()))?;
+    let mut chosen = None;
+    for k in [preferred_k, -preferred_k] {
+        let Ok((ball_center, contacts)) = solve_circle_blend_ball(
+            &surfaces,
+            orient_sign,
+            k,
+            guess,
+            p_mid,
+            edge_dir,
+            radius,
+            tol,
+        ) else {
+            continue;
+        };
+        let Some(candidate) = build_circle_torus_candidate(
+            circle,
+            axis,
+            ball_center,
+            contacts,
+            outward[0],
+            radius,
+            tol,
+        ) else {
+            continue;
+        };
+        let Some(endpoints) = find_circle_torus_endpoints(
+            body,
+            edge,
+            start_v,
+            end_v,
+            &adjacent,
+            &edge_faces,
+            axis,
+            candidate.rail_center,
+            candidate.rail_radius,
+            &candidate.torus,
+            tol,
+        ) else {
+            continue;
+        };
+        chosen = Some((candidate, endpoints));
+        break;
+    }
+    let Some((candidate, endpoints)) = chosen else {
+        return Ok(None);
+    };
+    let CircleTorusCandidate {
+        torus,
+        torus_face_sense,
+        rail_center,
+        rail_radius,
+    } = candidate;
+    let CircleTorusEndpoints {
+        trim_map,
+        contact_points,
+        contact_kinds,
+        side_edges,
+        end_curves,
+        third_faces,
+    } = endpoints;
+    let mut collapsed_edges: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut builder = BodyBuilder::new();
+    let mut vertex_map: Vec<Option<VertexId>> = vec![None; body.topo().len_vertices()];
+    for (i, slot) in vertex_map.iter_mut().enumerate() {
+        let vertex = VertexId(i as u32);
+        let keeps_endpoint = if vertex == start_v {
+            contact_kinds[0][0] == CircleTorusContactKind::Extended
+                || contact_kinds[0][1] == CircleTorusContactKind::Extended
+        } else if vertex == end_v {
+            contact_kinds[1][0] == CircleTorusContactKind::Extended
+                || contact_kinds[1][1] == CircleTorusContactKind::Extended
+        } else {
+            true
+        };
+        if !keeps_endpoint {
+            continue;
+        }
+        let point = body.point(vertex).map_err(|_| BlendError::Missing)?;
+        let vtol = body.vertex_tolerance(vertex).unwrap_or(t.linear);
+        *slot = Some(builder.add_vertex_with_tolerance(point, vtol));
+    }
+    let mut contact_vertices = [[VertexId(0); 2]; 2];
+    for end_index in 0..2 {
+        for side in 0..2 {
+            let point = contact_points[end_index][side].ok_or(BlendError::Missing)?;
+            contact_vertices[end_index][side] = builder.add_vertex_with_tolerance(point, t.linear);
+        }
+    }
+    let mut extension_edges: [[Option<EdgeId>; 2]; 2] = [[None; 2]; 2];
+    for end_index in 0..2 {
+        for side in 0..2 {
+            if contact_kinds[end_index][side] != CircleTorusContactKind::Extended {
+                continue;
+            }
+            let old_vertex = if end_index == 0 { start_v } else { end_v };
+            let old_point = body.point(old_vertex).map_err(|_| BlendError::Missing)?;
+            let mapped_old = vertex_map[old_vertex.0 as usize].ok_or(BlendError::Missing)?;
+            let contact_point = contact_points[end_index][side].ok_or(BlendError::Missing)?;
+            let delta = contact_point - old_point;
+            let length = delta.norm();
+            if length <= tol || !length.is_finite() {
+                return Ok(None);
+            }
+            let line = Line3::try_new(old_point, delta / length).map_err(|_| {
+                BlendError::Degenerate("degenerate blend extension line".to_string())
+            })?;
+            extension_edges[end_index][side] = Some(
+                builder
+                    .add_edge(
+                        Curve3::Line(line),
+                        (0.0, length),
+                        mapped_old,
+                        contact_vertices[end_index][side],
+                        t,
+                    )
+                    .map_err(map_build_error)?,
+            );
+        }
+    }
+    let mut edge_map: Vec<Option<EdgeId>> = vec![None; body.topo().len_edges()];
+    for (i, slot) in edge_map.iter_mut().enumerate() {
+        let old_edge = EdgeId(i as u32);
+        if old_edge == edge {
+            continue;
+        }
+        let geometry = body.edge(old_edge).map_err(|_| BlendError::Missing)?;
+        if let Some(trimmed) = trim_map.get(&old_edge) {
+            let old_start = body
+                .topo()
+                .edge_start(old_edge)
+                .ok_or(BlendError::Missing)?;
+            let old_end = body.topo().edge_end(old_edge).ok_or(BlendError::Missing)?;
+            let old_start_point = body.point(old_start).map_err(|_| BlendError::Missing)?;
+            let old_end_point = body.point(old_end).map_err(|_| BlendError::Missing)?;
+            let curve_start_pt = geometry
+                .curve
+                .point(geometry.range.0)
+                .map_err(|_| BlendError::Missing)?;
+            let curve_end_pt = geometry
+                .curve
+                .point(geometry.range.1)
+                .map_err(|_| BlendError::Missing)?;
+            let (original_start_t, original_end_t) = if (old_start_point - curve_start_pt).norm()
+                <= 10.0 * tol
+                && (old_end_point - curve_end_pt).norm() <= 10.0 * tol
+            {
+                (geometry.range.0, geometry.range.1)
+            } else if (old_start_point - curve_end_pt).norm() <= 10.0 * tol
+                && (old_end_point - curve_start_pt).norm() <= 10.0 * tol
+            {
+                (geometry.range.1, geometry.range.0)
+            } else {
+                return Ok(None);
+            };
+            let start_end_index = if old_start == start_v {
+                Some(0usize)
+            } else if old_start == end_v {
+                Some(1usize)
+            } else {
+                None
+            };
+            let end_end_index = if old_end == start_v {
+                Some(0usize)
+            } else if old_end == end_v {
+                Some(1usize)
+            } else {
+                None
+            };
+            let new_start_t = if let Some(index) = start_end_index {
+                trimmed.params[index].ok_or(BlendError::Missing)?
+            } else {
+                original_start_t
+            };
+            let new_end_t = if let Some(index) = end_end_index {
+                trimmed.params[index].ok_or(BlendError::Missing)?
+            } else {
+                original_end_t
+            };
+            let new_start = if let Some(index) = start_end_index {
+                contact_vertices[index][trimmed.face_index]
+            } else {
+                vertex_map[old_start.0 as usize].ok_or(BlendError::Missing)?
+            };
+            let new_end = if let Some(index) = end_end_index {
+                contact_vertices[index][trimmed.face_index]
+            } else {
+                vertex_map[old_end.0 as usize].ok_or(BlendError::Missing)?
+            };
+            let new_edge = builder
+                .add_edge_unchecked(
+                    geometry.curve.clone(),
+                    (new_start_t, new_end_t),
+                    new_start,
+                    new_end,
+                    geometry.tolerance,
+                )
+                .map_err(map_build_error)?;
+            *slot = Some(new_edge);
+            continue;
+        }
+        let old_start = body
+            .topo()
+            .edge_start(old_edge)
+            .ok_or(BlendError::Missing)?;
+        let old_end = body.topo().edge_end(old_edge).ok_or(BlendError::Missing)?;
+        if (geometry.degenerated || old_start == old_end)
+            && (old_start == start_v || old_start == end_v)
+        {
+            collapsed_edges.insert(old_edge);
+            continue;
+        }
+        let new_start = vertex_map[old_start.0 as usize].ok_or(BlendError::Missing)?;
+        let new_end = vertex_map[old_end.0 as usize].ok_or(BlendError::Missing)?;
+        let new_edge = if geometry.degenerated {
+            builder
+                .add_degenerated_edge(new_start, t)
+                .map_err(map_build_error)?
+        } else {
+            builder
+                .add_edge_unchecked(
+                    geometry.curve.clone(),
+                    geometry.range,
+                    new_start,
+                    new_end,
+                    geometry.tolerance,
+                )
+                .map_err(map_build_error)?
+        };
+        *slot = Some(new_edge);
+    }
+    let mut rail_edges = [EdgeId(0); 2];
+    for side in 0..2 {
+        let angle_of = |point: Point3<f64>| -> Result<f64, BlendError> {
+            let rel = point - rail_center[side];
+            let x = rel.dot(&circle.x_dir());
+            let y = rel.dot(&circle.y_dir());
+            let angle = ocad_math::deterministic::atan2(y, x);
+            let predicted = rail_center[side]
+                + (circle.x_dir() * ocad_math::deterministic::cos(angle)
+                    + circle.y_dir() * ocad_math::deterministic::sin(angle))
+                    * rail_radius[side];
+            if (predicted - point).norm() > 10.0 * tol {
+                return Err(BlendError::Degenerate(
+                    "the blend rail is off its circle".to_string(),
+                ));
+            }
+            Ok(angle)
+        };
+        let start_angle = angle_of(contact_points[0][side].ok_or(BlendError::Missing)?)?;
+        let end_angle = angle_of(contact_points[1][side].ok_or(BlendError::Missing)?)?;
+        let expected = t_end - t_start;
+        let delta = end_angle - start_angle
+            + ((expected - (end_angle - start_angle)) / std::f64::consts::TAU).round()
+                * std::f64::consts::TAU;
+        let rail_circle = Circle3::try_new(
+            rail_center[side],
+            circle.x_dir(),
+            circle.y_dir(),
+            rail_radius[side],
+        )
+        .map_err(|_| BlendError::Degenerate("degenerate blend rail circle".to_string()))?;
+        rail_edges[side] = builder
+            .add_edge(
+                Curve3::Circle(rail_circle),
+                (start_angle, start_angle + delta),
+                contact_vertices[0][side],
+                contact_vertices[1][side],
+                t,
+            )
+            .map_err(map_build_error)?;
+    }
+    let mut arc_edges = [EdgeId(0); 2];
+    for end_index in 0..2 {
+        let (curve, range) = end_curves[end_index].clone().ok_or(BlendError::Missing)?;
+        arc_edges[end_index] = builder
+            .add_edge(
+                curve,
+                range,
+                contact_vertices[end_index][0],
+                contact_vertices[end_index][1],
+                t,
+            )
+            .map_err(map_build_error)?;
+    }
+    let mut face_map: Vec<Option<FaceId>> = vec![None; body.topo().len_faces()];
+    let mut arc_other_sense: [Option<Sense>; 2] = [None, None];
+    for (i, slot) in face_map.iter_mut().enumerate() {
+        let face = FaceId(i as u32);
+        let geometry = body.face(face).map_err(|_| BlendError::Missing)?;
+        let old_loops = face_loops.get(&face).ok_or(BlendError::Missing)?;
+        let mut new_loops = Vec::with_capacity(old_loops.len());
+        for old_loop in old_loops {
+            let n_uses = old_loop.uses.len();
+            let mut mapped_slots: Vec<Option<EdgeUse>> = vec![None; n_uses];
+            for (index, edge_use) in old_loop.uses.iter().enumerate() {
+                if collapsed_edges.contains(&edge_use.edge) {
+                    continue;
+                }
+                let mapped_edge = if edge_use.edge == edge {
+                    if face == adjacent[0] {
+                        rail_edges[0]
+                    } else if face == adjacent[1] {
+                        rail_edges[1]
+                    } else {
+                        return Ok(None);
+                    }
+                } else {
+                    edge_map
+                        .get(edge_use.edge.0 as usize)
+                        .and_then(|entry| *entry)
+                        .ok_or(BlendError::Missing)?
+                };
+                mapped_slots[index] = Some(EdgeUse {
+                    edge: mapped_edge,
+                    sense: edge_use.sense,
+                });
+            }
+            let mut insertions: Vec<(usize, EdgeId, Sense)> = Vec::new();
+            if let Some(side) = if face == adjacent[0] {
+                Some(0usize)
+            } else if face == adjacent[1] {
+                Some(1usize)
+            } else {
+                None
+            } {
+                for index in 0..n_uses {
+                    let edge_use = &old_loop.uses[index];
+                    if edge_use.edge != edge {
+                        continue;
+                    }
+                    let edge_start = body.topo().edge_start(edge);
+                    let edge_end = body.topo().edge_end(edge);
+                    let (directed_start, directed_end) = if edge_use.sense.is_forward() {
+                        (edge_start, edge_end)
+                    } else {
+                        (edge_end, edge_start)
+                    };
+                    for end_index in 0..2 {
+                        if contact_kinds[end_index][side] != CircleTorusContactKind::Extended {
+                            continue;
+                        }
+                        let v = if end_index == 0 { start_v } else { end_v };
+                        let extension =
+                            extension_edges[end_index][side].ok_or(BlendError::Missing)?;
+                        if directed_start == Some(v) {
+                            let at = (index + n_uses - 1) % n_uses;
+                            insertions.push((at, extension, Sense::Forward));
+                        } else if directed_end == Some(v) {
+                            insertions.push((index, extension, Sense::Reversed));
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            for (end_index, third) in third_faces.iter().enumerate() {
+                let Some(third) = third else {
+                    continue;
+                };
+                if *third != face {
+                    continue;
+                }
+                let v = if end_index == 0 { start_v } else { end_v };
+                for index in 0..n_uses {
+                    let edge_use = &old_loop.uses[index];
+                    if collapsed_edges.contains(&edge_use.edge) {
+                        continue;
+                    }
+                    let next_use = &old_loop.uses[(index + 1) % n_uses];
+                    let edge_end = body.topo().edge_end(edge_use.edge);
+                    let edge_start = body.topo().edge_start(edge_use.edge);
+                    let directed_end = if edge_use.sense.is_forward() {
+                        edge_end
+                    } else {
+                        edge_start
+                    };
+                    let next_start = body.topo().edge_start(next_use.edge);
+                    let next_end = body.topo().edge_end(next_use.edge);
+                    let next_directed_start = if next_use.sense.is_forward() {
+                        next_start
+                    } else {
+                        next_end
+                    };
+                    if directed_end != Some(v) || next_directed_start != Some(v) {
+                        continue;
+                    }
+                    let side_prev = if side_edges[end_index][0] == Some(edge_use.edge) {
+                        0usize
+                    } else if side_edges[end_index][1] == Some(edge_use.edge) {
+                        1usize
+                    } else {
+                        return Ok(None);
+                    };
+                    let side_next = if side_edges[end_index][0] == Some(next_use.edge) {
+                        0usize
+                    } else if side_edges[end_index][1] == Some(next_use.edge) {
+                        1usize
+                    } else {
+                        return Ok(None);
+                    };
+                    if side_prev == side_next {
+                        return Ok(None);
+                    }
+                    for side in [side_prev, side_next] {
+                        match contact_kinds[end_index][side] {
+                            CircleTorusContactKind::Trimmed => {
+                                let Some(side_edge) = side_edges[end_index][side] else {
+                                    return Ok(None);
+                                };
+                                let Some(trimmed) = trim_map.get(&side_edge) else {
+                                    return Ok(None);
+                                };
+                                if trimmed.params[end_index].is_none() {
+                                    return Ok(None);
+                                }
+                            }
+                            CircleTorusContactKind::Extended => {
+                                if extension_edges[end_index][side].is_none() {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                    }
+                    if contact_kinds[end_index][side_prev] == CircleTorusContactKind::Extended {
+                        let extension =
+                            extension_edges[end_index][side_prev].ok_or(BlendError::Missing)?;
+                        insertions.push((index, extension, Sense::Forward));
+                    }
+                    let arc_sense = if side_prev == 0 {
+                        Sense::Forward
+                    } else {
+                        Sense::Reversed
+                    };
+                    if arc_other_sense[end_index].is_some() {
+                        return Ok(None);
+                    }
+                    arc_other_sense[end_index] = Some(arc_sense);
+                    insertions.push((index, arc_edges[end_index], arc_sense));
+                    if contact_kinds[end_index][side_next] == CircleTorusContactKind::Extended {
+                        let extension =
+                            extension_edges[end_index][side_next].ok_or(BlendError::Missing)?;
+                        insertions.push((index, extension, Sense::Reversed));
+                    }
+                }
+            }
+            let mut uses = Vec::with_capacity(n_uses + insertions.len());
+            for (index, slot) in mapped_slots.iter_mut().enumerate() {
+                if let Some(edge_use) = slot.take() {
+                    uses.push(edge_use);
+                }
+                for &(at, inserted_edge, sense) in &insertions {
+                    if at == index {
+                        uses.push(EdgeUse {
+                            edge: inserted_edge,
+                            sense,
+                        });
+                    }
+                }
+            }
+            new_loops.push(Loop { uses });
+        }
+        let new_face = builder
+            .add_face(geometry.surface.clone(), geometry.sense, new_loops, t)
+            .map_err(map_build_error)?;
+        if let Some(window) = geometry.window {
+            builder
+                .set_face_window(new_face, Some(window))
+                .map_err(map_build_error)?;
+        }
+        if !geometry.outer.is_empty() && geometry.outer.len() == old_loops.len() {
+            let _ = builder.set_face_outer(new_face, geometry.outer.clone());
+        }
+        for pcurve in &geometry.pcurves {
+            let old_edge = pcurve.edge;
+            if old_edge == edge || trim_map.contains_key(&old_edge) {
+                continue;
+            }
+            let Some(mapped) = edge_map.get(old_edge.0 as usize).copied().flatten() else {
+                continue;
+            };
+            builder
+                .add_face_pcurve_with_sense(
+                    new_face,
+                    mapped,
+                    pcurve.curve.clone(),
+                    pcurve.range,
+                    pcurve.sense,
+                )
+                .map_err(map_build_error)?;
+        }
+        *slot = Some(new_face);
+    }
+    let (arc_start_sense, arc_end_sense) = match (arc_other_sense[0], arc_other_sense[1]) {
+        (Some(a), Some(b)) => (a, b),
+        _ => {
+            return Ok(None);
+        }
+    };
+    let edges_info: [(EdgeId, VertexId, VertexId, Sense); 4] = [
+        (
+            rail_edges[0],
+            contact_vertices[0][0],
+            contact_vertices[1][0],
+            adjacent_selected_sense[0].flipped(),
+        ),
+        (
+            rail_edges[1],
+            contact_vertices[0][1],
+            contact_vertices[1][1],
+            adjacent_selected_sense[1].flipped(),
+        ),
+        (
+            arc_edges[0],
+            contact_vertices[0][0],
+            contact_vertices[0][1],
+            arc_start_sense.flipped(),
+        ),
+        (
+            arc_edges[1],
+            contact_vertices[1][0],
+            contact_vertices[1][1],
+            arc_end_sense.flipped(),
+        ),
+    ];
+    let directed = |edge: EdgeId,
+                    a: VertexId,
+                    b: VertexId,
+                    sense: Sense|
+     -> (EdgeId, VertexId, VertexId, Sense) {
+        if sense.is_forward() {
+            (edge, a, b, sense)
+        } else {
+            (edge, b, a, sense)
+        }
+    };
+    let mut remaining: Vec<(EdgeId, VertexId, VertexId, Sense)> = edges_info
+        .iter()
+        .map(|&(edge, a, b, sense)| directed(edge, a, b, sense))
+        .collect();
+    let first = remaining.remove(0);
+    let mut cycle = vec![first];
+    let first_start = first.1;
+    let mut current_end = first.2;
+    while !remaining.is_empty() {
+        let Some(position) = remaining.iter().position(|item| item.1 == current_end) else {
+            return Err(BlendError::Degenerate(
+                "the blend patch loop does not close".to_string(),
+            ));
+        };
+        let item = remaining.remove(position);
+        current_end = item.2;
+        cycle.push(item);
+    }
+    if current_end != first_start {
+        return Err(BlendError::Degenerate(
+            "the blend patch loop does not close".to_string(),
+        ));
+    }
+    let blend_loop = Loop {
+        uses: cycle
+            .into_iter()
+            .map(|(edge, _, _, sense)| EdgeUse { edge, sense })
+            .collect(),
+    };
+    let blend_face = builder
+        .add_face(Surface::Torus(torus), torus_face_sense, vec![blend_loop], t)
+        .map_err(map_build_error)?;
+    let shell_uses = body
+        .topo()
+        .shell_faces(solid.shell)
+        .ok_or(BlendError::Missing)?;
+    let mut mapped_shell = Vec::with_capacity(shell_uses.len() + 1);
+    for use_ in shell_uses {
+        let mapped = face_map[use_.face.0 as usize].ok_or(BlendError::Missing)?;
+        mapped_shell.push(FaceUse {
+            face: mapped,
+            sense: use_.sense,
+        });
+    }
+    mapped_shell.push(FaceUse {
+        face: blend_face,
+        sense: Sense::Forward,
+    });
+    let new_shell = builder
+        .add_shell(mapped_shell, t)
+        .map_err(map_build_error)?;
+    builder.add_solid(new_shell).map_err(map_build_error)?;
+    let result = builder.build();
+    validate_result(&result, t)?;
+    Ok(Some(result))
 }
 
 fn try_blend_developable_line(
