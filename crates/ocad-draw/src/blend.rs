@@ -1332,6 +1332,85 @@ mod tests {
         );
     }
 
+    /// A corner where the straight radial edge ends at the reflex axis
+    /// vertex of a wide partial cylinder wedge: the free rail crosses past
+    /// the adjacent radial edge and extends the third face loop.
+    #[test]
+    fn wide_cylinder_wedge_circle_corner_fillets_extend_reflex_vertex() {
+        let mut s = Session::new();
+        crate::primitives::pcylinder(
+            &mut s,
+            &["s".into(), "50".into(), "100".into(), "270".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_2".into(),
+                "10".into(),
+                "s_1".into(),
+                "10".into(),
+                "s_6".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 43467.9).abs() < 43467.9 * 1.0e-3,
+            "area={area} expected 43467.9"
+        );
+    }
+
+    /// The same reflex-vertex extension on a wide partial sphere wedge.
+    #[test]
+    fn wide_sphere_wedge_circle_corner_fillets_extend_reflex_vertex() {
+        let mut s = Session::new();
+        crate::shapes::psphere(
+            &mut s,
+            &[
+                "s".into(),
+                "15".into(),
+                "-60".into(),
+                "60".into(),
+                "270".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_1".into(),
+                "10".into(),
+                "s_6".into(),
+                "10".into(),
+                "s_2".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 274895.0).abs() < 274895.0 * 1.0e-3,
+            "area={area} expected 274895"
+        );
+    }
+
     /// A corner where two circular rims and one straight radial edge meet
     /// on a partial sphere wedge with two planar faces and the spherical
     /// wall.
