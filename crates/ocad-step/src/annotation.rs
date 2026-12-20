@@ -1081,6 +1081,14 @@ fn append_curve_set(
     else {
         return;
     };
+    if record
+        .curves
+        .iter()
+        .flatten()
+        .any(|&index| index == 0 || index as usize > coordinates.points.len())
+    {
+        return;
+    }
     for chain in &record.curves {
         let mut polyline = Vec::with_capacity(chain.len());
         for &index in chain {
@@ -1088,7 +1096,7 @@ fn append_curve_set(
                 .checked_sub(1)
                 .and_then(|index| coordinates.points.get(index as usize))
             else {
-                continue;
+                return;
             };
             polyline.push(transform.apply(*point));
         }
@@ -1223,31 +1231,11 @@ fn nonnegative_u32(param: Option<&Param>) -> Option<u32> {
     u32::try_from(value.round() as u64).ok()
 }
 
-fn positive_u32_indices(param: Option<&Param>) -> Vec<u32> {
-    match param {
-        Some(Param::List(items)) => items.iter().filter_map(one_based_index).collect(),
-        _ => Vec::new(),
-    }
-}
-
 fn strict_positive_u32_indices(param: Option<&Param>) -> Option<Vec<u32>> {
     match param {
         None | Some(Param::Unset) | Some(Param::Derived) => Some(Vec::new()),
         Some(Param::List(items)) => items.iter().map(one_based_index).collect(),
         Some(_) => None,
-    }
-}
-
-fn index_rows(param: Option<&Param>) -> Vec<Vec<u32>> {
-    match param {
-        Some(Param::List(rows)) => rows
-            .iter()
-            .filter_map(|row| match row {
-                Param::List(_) => Some(positive_u32_indices(Some(row))),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
     }
 }
 
@@ -1296,7 +1284,7 @@ fn parse_tessellated_curve_set(entity: &Entity) -> Option<TessellatedCurveSetRec
         entity_id: entity.id,
         name: string_param(entity.params.first()),
         coordinates: reference_param(entity.params.get(1)),
-        curves: index_rows(entity.params.get(2)),
+        curves: strict_index_rows(entity.params.get(2))?,
     })
 }
 
@@ -2161,6 +2149,71 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         for (actual, expected) in geometry.triangles[0].iter().zip(expected.iter()) {
             assert!((*actual - *expected).norm() < 1e-12, "{actual:?}");
         }
+    }
+
+    #[test]
+    fn annotation_curve_sets_reject_invalid_indices_without_shifting() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(0.,1.,0.)));\n\
+#2=TESSELLATED_CURVE_SET('zero',#1,((1,0,3)));\n\
+#3=TESSELLATED_CURVE_SET('fraction',#1,((1,2.5,3)));\n\
+#4=TESSELLATED_CURVE_SET('bad row',#1,(1,2));\n\
+#5=TESSELLATED_CURVE_SET('out of range',#1,((1,2,9)));\n\
+#6=TESSELLATED_CURVE_SET('mixed',#1,((1,2),(2,9)));\n\
+#7=TESSELLATED_CURVE_SET('valid',#1,((1,2),(2,3,4)));\n\
+#8=TESSELLATED_CURVE_SET('null row',#1,($));\n\
+#10=TESSELLATED_ANNOTATION_OCCURRENCE('zero',(),#2);\n\
+#11=TESSELLATED_ANNOTATION_OCCURRENCE('fraction',(),#3);\n\
+#12=TESSELLATED_ANNOTATION_OCCURRENCE('bad row',(),#4);\n\
+#13=TESSELLATED_ANNOTATION_OCCURRENCE('out of range',(),#5);\n\
+#14=TESSELLATED_ANNOTATION_OCCURRENCE('mixed',(),#6);\n\
+#15=TESSELLATED_ANNOTATION_OCCURRENCE('valid',(),#7);\n\
+#16=TESSELLATED_ANNOTATION_OCCURRENCE('null row',(),#8);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let annotation = file.annotations();
+        let records: Vec<u64> = annotation
+            .tessellated_curve_sets
+            .iter()
+            .map(|set| set.entity_id)
+            .collect();
+        assert_eq!(records, vec![5, 6, 7, 8]);
+        assert_eq!(
+            annotation
+                .tessellated_curve_sets
+                .iter()
+                .find(|set| set.entity_id == 5)
+                .unwrap()
+                .curves,
+            vec![vec![1, 2, 9]]
+        );
+        for occurrence in [10, 11, 12] {
+            assert!(
+                file.annotation_geometry(occurrence).is_none(),
+                "rejected curve set {occurrence} should not have geometry"
+            );
+        }
+        for occurrence in [13, 14, 16] {
+            let geometry = file.annotation_geometry(occurrence).unwrap();
+            assert!(
+                geometry.curves.is_empty(),
+                "occurrence {occurrence} should not yield curves"
+            );
+        }
+        let geometry = file.annotation_geometry(15).unwrap();
+        assert_eq!(geometry.curves.len(), 2);
+        assert_eq!(
+            geometry.curves[0],
+            vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)]
+        );
+        assert_eq!(
+            geometry.curves[1],
+            vec![
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+                Point3::new(0.0, 1.0, 0.0)
+            ]
+        );
     }
 
     #[test]
