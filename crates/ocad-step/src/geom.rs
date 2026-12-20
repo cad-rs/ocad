@@ -2754,43 +2754,78 @@ impl GeometryMapper {
             }
         } else {
             let pnindex = face_point_index(params.get(5))?;
-            let mut push_triangle = |corners: [usize; 3]| {
+            let strips = if complex {
+                Some(tessellated_rows(params.get(6))?)
+            } else {
+                None
+            };
+            let fans = if complex {
+                Some(tessellated_rows(params.get(7))?)
+            } else {
+                None
+            };
+            let rows = if complex {
+                None
+            } else {
+                Some(tessellated_rows(params.get(6))?)
+            };
+            self.resolve(coordinates);
+            let Some(coordinates_record) = self
+                .file
+                .coordinates_lists
+                .iter()
+                .find(|list| list.id == coordinates)
+            else {
+                return Err(Skip::Bad("tessellated face without coordinates"));
+            };
+            let points = &coordinates_record.points;
+            if pnindex.iter().any(|&point| point >= points.len()) {
+                return Err(Skip::Bad("tessellated point index"));
+            }
+            let node_count = if pnindex.is_empty() {
+                points.len()
+            } else {
+                pnindex.len()
+            };
+            let mut push_triangle = |corners: [usize; 3]| -> Result<(), Skip> {
                 let mut resolved = [0u32; 3];
                 for (slot, corner) in corners.iter().enumerate() {
-                    let Some(point) = resolve_tessellated_corner(&pnindex, *corner) else {
-                        return;
-                    };
-                    let Ok(index) = u32::try_from(point) else {
-                        return;
-                    };
+                    let point = resolve_tessellated_corner(&pnindex, node_count, *corner)
+                        .ok_or(Skip::Bad("tessellated corner index"))?;
+                    let index =
+                        u32::try_from(point).map_err(|_| Skip::Bad("tessellated point index"))?;
                     resolved[slot] = index;
                 }
                 if resolved[0] == resolved[1]
                     || resolved[1] == resolved[2]
                     || resolved[0] == resolved[2]
                 {
-                    return;
+                    return Ok(());
+                }
+                let a = points[resolved[0] as usize];
+                let b = points[resolved[1] as usize];
+                let c = points[resolved[2] as usize];
+                if tessellated_triangle_is_degenerate(a, b, c) {
+                    return Ok(());
                 }
                 triangles.push(resolved);
+                Ok(())
             };
             if complex {
-                let strips = tessellated_rows(params.get(6))?;
-                for strip in strips {
+                for strip in strips.unwrap_or_default() {
                     for triangle in triangle_strip_indices(&strip) {
-                        push_triangle(triangle);
+                        push_triangle(triangle)?;
                     }
                 }
-                let fans = tessellated_rows(params.get(7))?;
-                for fan in fans {
+                for fan in fans.unwrap_or_default() {
                     for k in 2..fan.len() {
-                        push_triangle([fan[0], fan[k - 1], fan[k]]);
+                        push_triangle([fan[0], fan[k - 1], fan[k]])?;
                     }
                 }
             } else {
-                let rows = tessellated_rows(params.get(6))?;
-                for row in rows {
+                for row in rows.unwrap_or_default() {
                     if let [a, b, c] = row[..] {
-                        push_triangle([a, b, c]);
+                        push_triangle([a, b, c])?;
                     }
                 }
             }
@@ -6015,6 +6050,10 @@ fn tessellated_rows(p: Option<&Param>) -> Result<Vec<Vec<usize>>, Skip> {
     };
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
+        if matches!(row, Param::Unset | Param::Derived) {
+            out.push(Vec::new());
+            continue;
+        }
         let row = list(Some(row)).map_err(|_| Skip::Bad("tessellated index row"))?;
         let mut values = Vec::with_capacity(row.len());
         for item in row {
@@ -6046,15 +6085,34 @@ pub(crate) fn triangle_strip_indices<T: Copy>(strip: &[T]) -> Vec<[T; 3]> {
     triangles
 }
 
-fn resolve_tessellated_corner(pnindex: &[usize], corner: usize) -> Option<usize> {
-    if pnindex.is_empty() {
-        corner.checked_sub(1)
-    } else {
-        corner
-            .checked_sub(1)
-            .and_then(|index| pnindex.get(index))
-            .copied()
+fn resolve_tessellated_corner(
+    pnindex: &[usize],
+    node_count: usize,
+    corner: usize,
+) -> Option<usize> {
+    let node = corner.checked_sub(1)?;
+    if node >= node_count {
+        return None;
     }
+    if pnindex.is_empty() {
+        Some(node)
+    } else {
+        pnindex.get(node).copied()
+    }
+}
+
+/// Exact geometric degeneracy: coincident corners or a zero cross product.
+/// Tiny but nonzero triangles are preserved.
+pub(crate) fn tessellated_triangle_is_degenerate(
+    a: Point3<f64>,
+    b: Point3<f64>,
+    c: Point3<f64>,
+) -> bool {
+    if a == b || b == c || a == c {
+        return true;
+    }
+    let cross = (b - a).cross(&(c - a));
+    cross.x == 0.0 && cross.y == 0.0 && cross.z == 0.0
 }
 
 pub(crate) fn ref_id(p: Option<&Param>) -> Result<u64, ParamAccess> {
@@ -8248,6 +8306,47 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 },
             ]
         );
+    }
+
+    #[test]
+    fn tessellated_face_validates_indices_and_accepts_empty_primitives() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#2=TRIANGULATED_FACE('valid',#10,4,(),$,(2,3,4),((1,2,3)));\n\
+#3=COMPLEX_TRIANGULATED_FACE('bad corner',#10,4,(),$,(2,3,4),((1,2,4)),());\n\
+#4=COMPLEX_TRIANGULATED_FACE('bad pnindex',#10,4,(),$,(1,5),((1,2,3)),());\n\
+#5=COMPLEX_TRIANGULATED_FACE('null strip',#10,4,(),$,(),($),());\n\
+#6=COMPLEX_TRIANGULATED_FACE('short strip',#10,4,(),$,(),((1,2)),());\n\
+#7=COMPLEX_TRIANGULATED_FACE('zero corner',#10,4,(),$,(),((0,1,2)),());\n\
+#10=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(1.,1.,0.)));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        let face = |id: u64| file.tessellated_faces.iter().find(|face| face.id == id);
+        assert_eq!(face(2).unwrap().triangles, vec![[1, 2, 3]]);
+        assert!(face(3).is_none());
+        assert!(face(4).is_none());
+        assert!(face(5).unwrap().triangles.is_empty());
+        assert!(face(6).unwrap().triangles.is_empty());
+        assert!(face(7).is_none());
+        assert_eq!(file.skip_reasons.get("tessellated corner index"), Some(&2));
+        assert_eq!(file.skip_reasons.get("tessellated point index"), Some(&1));
+    }
+
+    #[test]
+    fn tessellated_face_filters_exact_degenerates_and_keeps_small_triangles() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=COORDINATES_LIST('',5,((0.,0.,0.),(1.,0.,0.),(2.,0.,0.),(1.E-100,0.,0.),(0.,1.E-100,0.)));\n\
+#2=COMPLEX_TRIANGULATED_FACE('',#1,5,(),$,(),((1,2,3)),((1,4,5)));\n\
+#3=COMPLEX_TRIANGULATED_FACE('',#1,5,(),$,(1,1,2,3),((1,2,3)),((1,2,3)));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        let face = |id: u64| {
+            file.tessellated_faces
+                .iter()
+                .find(|face| face.id == id)
+                .unwrap()
+        };
+        assert_eq!(face(2).triangles, vec![[0, 3, 4]]);
+        assert!(face(3).triangles.is_empty());
     }
 
     #[test]

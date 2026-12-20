@@ -17,7 +17,7 @@ use crate::access::{
     boolean_param, deep_list_references, enumeration_param, first_string, has_group, number_param,
     raw_string_param, reference_param, string_param, top_level_references,
 };
-use crate::geom::{MappedFile, triangle_strip_indices};
+use crate::geom::{MappedFile, tessellated_triangle_is_degenerate, triangle_strip_indices};
 use crate::parser::{Entity, Param};
 
 /// One draughting model or representation carrying annotation presentation.
@@ -1119,17 +1119,17 @@ fn append_surface_set(
         return;
     };
     let points = &coordinates.points;
-    let node_count = if record.normals.len() > 1 {
-        record.pnmax.unwrap_or(points.len() as u32) as usize
-    } else {
+    let node_count = if record.point_index.is_empty() {
         points.len()
+    } else {
+        record.point_index.len()
     };
     let nodes: Vec<Option<Point3<f64>>> = (1..=node_count)
         .map(|node| {
-            let coordinate_index = if record.normals.len() > 1 && !record.point_index.is_empty() {
-                *record.point_index.get(node - 1)? as usize
-            } else {
+            let coordinate_index = if record.point_index.is_empty() {
                 node
+            } else {
+                *record.point_index.get(node - 1)? as usize
             };
             let point = coordinate_index
                 .checked_sub(1)
@@ -1147,6 +1147,9 @@ fn append_surface_set(
         let (Some(pa), Some(pb), Some(pc)) = (point(a), point(b), point(c)) else {
             return;
         };
+        if tessellated_triangle_is_degenerate(pa, pb, pc) {
+            return;
+        }
         triangles.push([pa, pb, pc]);
     };
     for strip in &record.triangle_strips {
@@ -2050,6 +2053,30 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!((plain.triangles[0][1] - Point3::new(1.0, 0.0, 0.0)).norm() < 1e-12);
         assert_eq!(file.tessellated_annotation_geometries().len(), 2);
     }
+    #[test]
+    fn annotation_geometry_uses_pnindex_and_filters_degenerate_triangles() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=COORDINATES_LIST('',6,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(1.,1.,0.),(2.,0.,0.),(0.,2.,0.)));\n\
+#2=COMPLEX_TRIANGULATED_SURFACE_SET('surf',#1,3,((0.,0.,1.)),(2,3,4),((1,2,3)),((1,2,3)));\n\
+#3=COMPLEX_TRIANGULATED_SURFACE_SET('collinear',#1,6,((0.,0.,1.)),(),((1,2,5)),());\n\
+#4=TESSELLATED_GEOMETRIC_SET('set',(#2,#3));\n\
+#5=TESSELLATED_ANNOTATION_OCCURRENCE('occ',(),#4);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let geometry = file.annotation_geometry(5).unwrap();
+        assert_eq!(geometry.triangles.len(), 2);
+        let expected = [
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+        ];
+        for triangle in &geometry.triangles {
+            for (actual, expected) in triangle.iter().zip(expected.iter()) {
+                assert!((*actual - *expected).norm() < 1e-12, "{actual:?}");
+            }
+        }
+    }
+
     #[test]
     fn annotation_geometry_resolves_curve_sets_polylines_and_curves() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
