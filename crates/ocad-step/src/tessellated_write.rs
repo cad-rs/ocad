@@ -102,6 +102,61 @@ fn validate_model(file: &MappedFile) -> Result<(), WriteError> {
                 "tessellated face mixes linear and cubic triangles",
             ));
         }
+        if face.cubic_triangles.is_empty() {
+            let coordinate_count = file
+                .coordinates_lists
+                .iter()
+                .find(|list| list.id == face.coordinates)
+                .map_or(0, |list| list.points.len());
+            let node_count = if face.point_index.is_empty() {
+                coordinate_count
+            } else {
+                face.point_index.len()
+            };
+            if face
+                .point_index
+                .iter()
+                .any(|&index| index as usize >= coordinate_count)
+            {
+                return Err(WriteError::Invalid("tessellated point index out of range"));
+            }
+            if face.point_index.is_empty() && !face.node_triangles.is_empty() {
+                return Err(WriteError::Invalid(
+                    "tessellated node triangles without a point index",
+                ));
+            }
+            if face.node_triangles.len() != face.triangles.len() && !face.point_index.is_empty() {
+                return Err(WriteError::Invalid(
+                    "tessellated node triangle count mismatch",
+                ));
+            }
+            if face.node_triangles.iter().flatten().any(|&index| {
+                face.point_index.is_empty() || index as usize >= face.point_index.len()
+            }) || face
+                .triangles
+                .iter()
+                .flatten()
+                .any(|&index| index as usize >= coordinate_count)
+            {
+                return Err(WriteError::Invalid(
+                    "tessellated triangle index out of range",
+                ));
+            }
+            if !face.normals.is_empty()
+                && face.normals.len() != 1
+                && face.normals.len() != node_count
+            {
+                return Err(WriteError::Invalid("tessellated normal count mismatch"));
+            }
+            if face
+                .normals
+                .iter()
+                .flatten()
+                .any(|value| !value.is_finite())
+            {
+                return Err(WriteError::NonFinite("tessellated normal"));
+            }
+        }
     }
     for edge in &file.tessellated_edges {
         if edge.id == 0 || edge.coordinates == 0 {
@@ -206,8 +261,23 @@ impl TessellatedWriter<'_> {
                     rows.join(",")
                 )
             } else {
-                let rows: Vec<String> = face
-                    .triangles
+                let normals = normal_rows(&face.normals)?;
+                let normals_text = if normals.is_empty() {
+                    "()".to_string()
+                } else {
+                    format!("({normals})")
+                };
+                let (pnmax, pnindex, source): (usize, String, &[[u32; 3]]) =
+                    if face.point_index.is_empty() {
+                        (count, "()".to_string(), &face.triangles)
+                    } else {
+                        (
+                            face.point_index.len(),
+                            format!("({})", index_list(&face.point_index)),
+                            &face.node_triangles,
+                        )
+                    };
+                let rows: Vec<String> = source
                     .iter()
                     .map(|triangle| {
                         format!(
@@ -219,7 +289,7 @@ impl TessellatedWriter<'_> {
                     })
                     .collect();
                 format!(
-                    "TRIANGULATED_FACE('',{coordinates},{count},(),{link},(),({}))",
+                    "TRIANGULATED_FACE('',{coordinates},{pnmax},{normals_text},{link},{pnindex},({}))",
                     rows.join(",")
                 )
             };
@@ -372,6 +442,19 @@ fn index_list(indices: &[u32]) -> String {
         .join(",")
 }
 
+fn normal_rows(normals: &[[f64; 3]]) -> Result<String, WriteError> {
+    let mut rows = Vec::with_capacity(normals.len());
+    for normal in normals {
+        rows.push(format!(
+            "({},{},{})",
+            real(normal[0])?,
+            real(normal[1])?,
+            real(normal[2])?
+        ));
+    }
+    Ok(rows.join(","))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -385,6 +468,7 @@ mod tests {
 #10=COORDINATES_LIST('',10,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.6666666666666666,0.,0.),(0.3333333333333333,0.,0.),(0.6666666666666666,0.3333333333333333,0.),(0.3333333333333333,0.6666666666666666,0.),(0.,0.6666666666666666,0.),(0.,0.3333333333333333,0.),(0.3333333333333333,0.3333333333333333,1.)));\n\
 #11=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(0.,1.,0.)));\n\
 #20=TRIANGULATED_FACE('',#11,4,(),$,(),((1,2,3),(1,3,4)));\n\
+#23=TRIANGULATED_FACE('',#11,3,((0.,0.,1.),(0.,0.,1.),(0.,0.,1.)),$,(2,3,4),((1,2,3),(1,3,2)));\n\
 #21=CUBIC_BEZIER_TRIANGULATED_FACE('',#10,10,(),$,((1,2,3,4,5,6,7,8,9,10)));\n\
 #22=COMPLEX_TRIANGULATED_FACE('',#11,4,(),$,(),((1,2,3,4)),((1,2,3)));\n\
 #30=TESSELLATED_EDGE('line',#11,$,(1,2));\n\
@@ -420,6 +504,14 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     #[test]
     fn tessellated_round_trip_preserves_cubic_faces_edges_and_units() {
         let file = parse_text(FIXTURE);
+        let normal_face = file
+            .tessellated_faces
+            .iter()
+            .find(|face| face.id == 23)
+            .unwrap();
+        assert_eq!(normal_face.normals, vec![[0.0, 0.0, 1.0]; 3]);
+        assert_eq!(normal_face.point_index, vec![1, 2, 3]);
+        assert_eq!(normal_face.node_triangles, vec![[0, 1, 2], [0, 2, 1]]);
         let written = write_tessellated_step(&file, &StepWriteOptions::default()).unwrap();
         assert!(written.contains("CUBIC_BEZIER_TRIANGULATED_FACE"));
         assert!(written.contains("CUBIC_BEZIER_TESSELLATED_EDGE"));

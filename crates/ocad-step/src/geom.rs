@@ -1277,7 +1277,7 @@ pub struct CoordinatesListRecord {
 /// Structure record for `TRIANGULATED_FACE` / `COMPLEX_TRIANGULATED_FACE` /
 /// `CUBIC_BEZIER_TRIANGULATED_FACE`: flattened linear triangles and cubic
 /// Bezier control triangles, as zero-based `COORDINATES_LIST` point indices.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TessellatedFaceRecord {
     /// Entity id.
     pub id: u64,
@@ -1288,6 +1288,15 @@ pub struct TessellatedFaceRecord {
     /// Cubic Bezier triangles as ten `COORDINATES_LIST` control-point
     /// indices (zero-based): vertices, edge controls, interior control.
     pub cubic_triangles: Vec<[u32; 10]>,
+    /// Supported surface normals: one normal for the whole face or one per
+    /// mesh node; empty when absent or malformed.
+    pub normals: Vec<[f64; 3]>,
+    /// Point-index table mapping mesh nodes to zero-based `COORDINATES_LIST`
+    /// points; empty when triangles reference coordinates directly.
+    pub point_index: Vec<u32>,
+    /// Linear triangles in zero-based mesh-node indices, parallel to
+    /// `triangles` when `point_index` is non-empty; empty otherwise.
+    pub node_triangles: Vec<[u32; 3]>,
     /// Optional linked face or surface entity.
     pub geometric_link: Option<u64>,
 }
@@ -2730,6 +2739,9 @@ impl GeometryMapper {
         let geometric_link = opt_ref(params.get(4))?;
         let mut triangles = Vec::new();
         let mut cubic_triangles = Vec::new();
+        let mut normals = Vec::new();
+        let mut point_index = Vec::new();
+        let mut node_triangles = Vec::new();
         if cubic {
             for row in tessellated_rows(params.get(5))? {
                 if row.len() != 10 {
@@ -2787,14 +2799,27 @@ impl GeometryMapper {
             } else {
                 pnindex.len()
             };
+            normals = tessellated_normals(params.get(3), node_count);
+            point_index = pnindex
+                .iter()
+                .map(|&point| {
+                    u32::try_from(point).map_err(|_| Skip::Bad("tessellated point index"))
+                })
+                .collect::<Result<Vec<u32>, _>>()?;
+            let track_nodes = !point_index.is_empty();
             let mut push_triangle = |corners: [usize; 3]| -> Result<(), Skip> {
                 let mut resolved = [0u32; 3];
+                let mut nodes = [0u32; 3];
                 for (slot, corner) in corners.iter().enumerate() {
+                    let node = corner
+                        .checked_sub(1)
+                        .ok_or(Skip::Bad("tessellated corner index"))?;
                     let point = resolve_tessellated_corner(&pnindex, node_count, *corner)
                         .ok_or(Skip::Bad("tessellated corner index"))?;
-                    let index =
+                    nodes[slot] =
+                        u32::try_from(node).map_err(|_| Skip::Bad("tessellated corner index"))?;
+                    resolved[slot] =
                         u32::try_from(point).map_err(|_| Skip::Bad("tessellated point index"))?;
-                    resolved[slot] = index;
                 }
                 if resolved[0] == resolved[1]
                     || resolved[1] == resolved[2]
@@ -2809,6 +2834,9 @@ impl GeometryMapper {
                     return Ok(());
                 }
                 triangles.push(resolved);
+                if track_nodes {
+                    node_triangles.push(nodes);
+                }
                 Ok(())
             };
             if complex {
@@ -2835,6 +2863,9 @@ impl GeometryMapper {
             coordinates,
             triangles,
             cubic_triangles,
+            normals,
+            point_index,
+            node_triangles,
             geometric_link,
         });
         self.built.insert(id, Built::Other);
@@ -6070,6 +6101,38 @@ fn tessellated_rows(p: Option<&Param>) -> Result<Vec<Vec<usize>>, Skip> {
     Ok(out)
 }
 
+/// Parses the normal table: one normal for the whole face or one per mesh
+/// node, each with three finite components. Unsupported tables are ignored.
+fn tessellated_normals(p: Option<&Param>, node_count: usize) -> Vec<[f64; 3]> {
+    let Some(Param::List(rows)) = p else {
+        return Vec::new();
+    };
+    if rows.is_empty() || (rows.len() != 1 && rows.len() != node_count) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Param::List(values) = row else {
+            return Vec::new();
+        };
+        if values.len() != 3 {
+            return Vec::new();
+        }
+        let mut normal = [0.0; 3];
+        for (slot, item) in values.iter().enumerate() {
+            let Ok(value) = num(item) else {
+                return Vec::new();
+            };
+            if !value.is_finite() {
+                return Vec::new();
+            }
+            normal[slot] = value;
+        }
+        out.push(normal);
+    }
+    out
+}
+
 /// Maps a one-based triangle corner index through the face's `pnindex`
 /// (when present) to a zero-based coordinate-list point index.
 /// Expands one triangulated-face strip into consistently wound triangles.
@@ -8317,11 +8380,20 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #5=COMPLEX_TRIANGULATED_FACE('null strip',#10,4,(),$,(),($),());\n\
 #6=COMPLEX_TRIANGULATED_FACE('short strip',#10,4,(),$,(),((1,2)),());\n\
 #7=COMPLEX_TRIANGULATED_FACE('zero corner',#10,4,(),$,(),((0,1,2)),());\n\
+#8=TRIANGULATED_FACE('normals',#10,3,((0.,0.,1.),(0.,0.,1.),(0.,0.,1.)),$,(2,3,4),((1,2,3)));\n\
+#9=TRIANGULATED_FACE('bad normals',#10,4,((0.,0.,1.),(0.,0.,1.)),$,(),((1,2,4)));\n\
 #10=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(1.,1.,0.)));\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
         let file = parse_text(text).unwrap();
         let face = |id: u64| file.tessellated_faces.iter().find(|face| face.id == id);
         assert_eq!(face(2).unwrap().triangles, vec![[1, 2, 3]]);
+        assert_eq!(face(2).unwrap().point_index, vec![1, 2, 3]);
+        assert_eq!(face(2).unwrap().node_triangles, vec![[0, 1, 2]]);
+        assert!(face(2).unwrap().normals.is_empty());
+        assert_eq!(face(8).unwrap().triangles, vec![[1, 2, 3]]);
+        assert_eq!(face(8).unwrap().normals, vec![[0.0, 0.0, 1.0]; 3]);
+        assert_eq!(face(9).unwrap().triangles, vec![[0, 1, 3]]);
+        assert!(face(9).unwrap().normals.is_empty());
         assert!(face(3).is_none());
         assert!(face(4).is_none());
         assert!(face(5).unwrap().triangles.is_empty());
