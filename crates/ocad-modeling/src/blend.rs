@@ -12262,6 +12262,7 @@ fn try_blend_developable_line(
     }
     let endpoints = [(start_v, p0, 0usize), (end_v, p1, 1usize)];
     let mut trim_map: BTreeMap<EdgeId, TrimmedLineEdge> = BTreeMap::new();
+    let mut collapsed_edges: BTreeSet<EdgeId> = BTreeSet::new();
     let mut third_faces = [None; 2];
     let mut third_planes: [Option<(Vector3<f64>, Point3<f64>)>; 2] = [None; 2];
     let mut contact_points: [[Option<Point3<f64>>; 2]; 2] = [[None; 2]; 2];
@@ -12372,6 +12373,23 @@ fn try_blend_developable_line(
                 point
             };
             contact_points[end_index][face_index] = Some(contact_point);
+            let far_endpoint = if body.topo().edge_start(e) == Some(vertex) {
+                body.topo().edge_end(e)
+            } else if body.topo().edge_end(e) == Some(vertex) {
+                body.topo().edge_start(e)
+            } else {
+                None
+            };
+            let collapsed = far_endpoint.is_some_and(|far| {
+                let far_param_point = edge_geometry.curve.point(other_t).unwrap_or(curve_end_pt);
+                let far_vertex_point = body.point(far).unwrap_or(far_param_point);
+                (contact_point - far_param_point).norm() <= 10.0 * tol
+                    && (contact_point - far_vertex_point).norm() <= 10.0 * tol
+            });
+            if collapsed {
+                collapsed_edges.insert(e);
+                continue;
+            }
             let trimmed =
                 trimmed_edge_parameter(&edge_geometry.curve, old_t, other_t, contact_point, tol);
             let Some(new_t) = trimmed else {
@@ -12439,16 +12457,41 @@ fn try_blend_developable_line(
         let vtol = body.vertex_tolerance(vertex).unwrap_or(t.linear);
         *slot = Some(builder.add_vertex_with_tolerance(point, vtol));
     }
-    let p10 = builder.add_vertex_with_tolerance(contact_00, t.linear);
-    let p20 = builder.add_vertex_with_tolerance(contact_01, t.linear);
-    let p11 = builder.add_vertex_with_tolerance(contact_10, t.linear);
-    let p21 = builder.add_vertex_with_tolerance(contact_11, t.linear);
-    new_contact_vertices[0] = [Some(p10), Some(p20)];
-    new_contact_vertices[1] = [Some(p11), Some(p21)];
+    let contacts = [[contact_00, contact_01], [contact_10, contact_11]];
+    for (end_index, pair) in contacts.iter().enumerate() {
+        for (face_index, &contact) in pair.iter().enumerate() {
+            let mut reused = None;
+            for vertex_index in 0..body.topo().len_vertices() {
+                let vertex = VertexId(vertex_index as u32);
+                if vertex == start_v || vertex == end_v {
+                    continue;
+                }
+                let Ok(point) = body.point(vertex) else {
+                    continue;
+                };
+                if (point - contact).norm() <= 10.0 * tol
+                    && let Some(&Some(mapped)) = vertex_map.get(vertex_index)
+                {
+                    reused = Some(mapped);
+                    break;
+                }
+            }
+            let mapped =
+                reused.unwrap_or_else(|| builder.add_vertex_with_tolerance(contact, t.linear));
+            new_contact_vertices[end_index][face_index] = Some(mapped);
+        }
+    }
+    let p10 = new_contact_vertices[0][0].ok_or(BlendError::Missing)?;
+    let p20 = new_contact_vertices[0][1].ok_or(BlendError::Missing)?;
+    let p11 = new_contact_vertices[1][0].ok_or(BlendError::Missing)?;
+    let p21 = new_contact_vertices[1][1].ok_or(BlendError::Missing)?;
     let mut edge_map: Vec<Option<EdgeId>> = vec![None; body.topo().len_edges()];
     for (i, slot) in edge_map.iter_mut().enumerate() {
         let old_edge = EdgeId(i as u32);
         if old_edge == edge {
+            continue;
+        }
+        if collapsed_edges.contains(&old_edge) {
             continue;
         }
         let geometry = body.edge(old_edge).map_err(|_| BlendError::Missing)?;
@@ -12633,8 +12676,12 @@ fn try_blend_developable_line(
         let mut new_loops = Vec::with_capacity(old_loops.len());
         for old_loop in old_loops {
             let n_uses = old_loop.uses.len();
-            let mut mapped_uses = Vec::with_capacity(n_uses);
+            let mut mapped_uses: Vec<Option<EdgeUse>> = Vec::with_capacity(n_uses);
             for edge_use in &old_loop.uses {
+                if collapsed_edges.contains(&edge_use.edge) {
+                    mapped_uses.push(None);
+                    continue;
+                }
                 let mapped_edge = if edge_use.edge == edge {
                     if face == adjacent[0] {
                         rail1_edge
@@ -12649,10 +12696,10 @@ fn try_blend_developable_line(
                         .and_then(|entry| *entry)
                         .ok_or(BlendError::Missing)?
                 };
-                mapped_uses.push(EdgeUse {
+                mapped_uses.push(Some(EdgeUse {
                     edge: mapped_edge,
                     sense: edge_use.sense,
-                });
+                }));
             }
             let mut insertions: Vec<(usize, EdgeId, bool)> = Vec::new();
             for (end_index, third) in third_faces.iter().enumerate() {
@@ -12699,7 +12746,9 @@ fn try_blend_developable_line(
             }
             let mut uses = Vec::with_capacity(n_uses + insertions.len());
             for (index, edge_use) in mapped_uses.into_iter().enumerate() {
-                uses.push(edge_use);
+                if let Some(edge_use) = edge_use {
+                    uses.push(edge_use);
+                }
                 for &(at, arc_edge, forward) in &insertions {
                     if at == index {
                         uses.push(EdgeUse {
@@ -12728,7 +12777,10 @@ fn try_blend_developable_line(
         }
         for pcurve in &geometry.pcurves {
             let old_edge = pcurve.edge;
-            if old_edge == edge || trim_map.contains_key(&old_edge) {
+            if old_edge == edge
+                || collapsed_edges.contains(&old_edge)
+                || trim_map.contains_key(&old_edge)
+            {
                 continue;
             }
             let Some(mapped) = edge_map.get(old_edge.0 as usize).copied().flatten() else {

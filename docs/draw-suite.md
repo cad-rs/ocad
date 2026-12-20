@@ -408,3 +408,16 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **结果**: 第十四轮 88 ok / 126 failed / 12 skipped -> 本轮 **93 ok / 121 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
   `A4`、`F2`、`G3`、`G8`、`Y5`。
+
+## 20. 2026-12-20 第十六轮: 端部接触落在邻边远端的邻边折叠与顶点复用
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **邻边完全吃掉** (`ocad-modeling/src/blend.rs::try_blend_developable_line`):
+  接触点与相邻未选边远端顶点重合时，将该边标记为折叠边并跳过重建，从面环中
+  移除其 use；接触顶点若与已有未选顶点重合则复用已有映射顶点，保证轨边/端弧
+  与被裁剪边同一顶点闭合；面环重建按原索引插入端弧并跳过折叠 use。参考 cadrs
+  `fillet.rs:3295-3340` 的 `free_end` 邻边远端处理原则。
+- **测试**: `ocad-draw --lib blend` 8 passed（继承上一片回归用例）。
+- **结果**: 第十五轮 93 ok / 121 failed / 12 skipped -> 本轮 **94 ok / 120 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过 `Y1`。
