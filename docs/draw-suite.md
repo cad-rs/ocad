@@ -206,3 +206,24 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **结果**: 第三轮 53 ok / 161 failed / 12 skipped -> 本轮 **57 ok / 157 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
   `B2`、`C1`、`C5`、`C9`。
+
+## 9. 2026-12-20 第五轮: 球/环面部分楔体 rim 圆角
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **球/环面部分楔体 rim 引擎** (`ocad-modeling/src/blend.rs`): 新增
+  `try_blend_revolved_sector_profile_rims` 与 `build_revolved_sector_profile_blend`。
+  从 5 面球/环面楔体的侧曲面、上下水平平面 cap 与两条子午平面识别参数区间、
+  角跨度和选中的 rim 弧；由水平 cap 的滚动球中心高度与侧曲面内偏移子午线相交
+  (`z_c=(R-r) sin v_c` 球、`z_c=(r_0-r) sin v_c` 环面) 求接触纬度 `v_c`，
+  以 `r_cap=offset_x(v_c,r)` 与侧壁接触环构造解析 torus rim 带，规范坐标系重建
+  后按曲面 frame 与中心刚体变换映回。
+  参考本仓既有 `try_blend_plane_sphere_rim`/`try_blend_plane_torus_rims` 接触公式、
+  `revolved_body` 棱序、cadrs `fillet.rs:1-30` 与 OCCT
+  `ChFi3d_FilBuilder.cxx:197-232`；当前只做 fillet 与水平 cap 的 rim，子午侧棱
+  尚未覆盖。
+- **测试**: 新增 `profile_sector_rim_blends_scale_with_the_revolution_angle`
+  校验球/环面 90° 与 180° sector 体积比 2 与 F6 拓扑。
+- **结果**: 第四轮 57 ok / 157 failed / 12 skipped -> 本轮 **59 ok / 155 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
+  `D8`、`E7`。
