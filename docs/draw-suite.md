@@ -316,3 +316,20 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
   `D7`、`K9`、`L3`、`M2`、`N5`、`T6`、`T7`、`U3`、`U4`。
 
+## 15. 2026-12-20 第十一轮: prism/revol 生成体边顺序对齐参考
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **prism 惰性边序** (`ocad-draw/src/topology.rs::prism`): face 基体按参考
+  `explode E` 的 wall 遍历顺序惰性创建边，每个底边组依次
+  `[start 侧边, end 侧边, base copy, top copy]`（闭合底边 `[seam, base, top]`），
+  底部 cap 环重映射实际 base 边；矩形/半椭圆 prism 的参考边序探针固定为
+  单测 `prism_edges_follow_reference_explode_order`。
+- **revol 边序** (`ocad-draw/src/revol.rs`): 部分回转每个 profile 边按
+  `[side_start 弧, side_end 弧, base copy, top copy]` 创建边，对齐 H6 类
+  回转体参考爆炸边序。
+- **测试**: `ocad-draw --lib` 173 passed。
+- **结果**: 第十轮 85 ok / 129 failed / 12 skipped -> 本轮 **85 ok / 129 failed /
+  12 skipped** (无回归; `F6` 保持通过，`J6/J7` 现选到参考曲线 rim 边，`F7`
+  推进到面积差，剩余阻塞为曲线边/相邻曲面几何本身)。
+

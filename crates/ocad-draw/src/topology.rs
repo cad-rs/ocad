@@ -962,181 +962,246 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
             builder.add_vertex(p)
         })
         .collect();
-    // Edges: the base copies, then their translated twins.
-    let base_e: Vec<(ocad_topo::EdgeId, ocad_brep::EdgeGeometry)> = (0..topo.len_edges() as u32)
+    // Edge ids follow the reference's exploded order: each wall face
+    // contributes its side edges, base copy and translated twin lazily.
+    let base_edge_geoms: Vec<(ocad_brep::EdgeGeometry, VertexId, VertexId)> = (0..topo.len_edges()
+        as u32)
         .map(|k| {
             let edge = ocad_topo::EdgeId(k);
-            let g = base
-                .edge(edge)
-                .expect("edge ids from the same body")
-                .clone();
-            let start = topo.edge_start(edge).expect("edge endpoints");
-            let end = topo.edge_end(edge).expect("edge endpoints");
-            let id = builder
-                .add_edge_unchecked(g.curve.clone(), g.range, start, end, g.tolerance)
-                .expect("copied edge builds");
-            (id, g)
+            (
+                base.edge(edge)
+                    .expect("edge ids from the same body")
+                    .clone(),
+                topo.edge_start(edge).expect("edge endpoints"),
+                topo.edge_end(edge).expect("edge endpoints"),
+            )
         })
         .collect();
-    let top_e: Vec<ocad_topo::EdgeId> = (0..base_e.len() as u32)
-        .map(|k| {
-            let edge = ocad_topo::EdgeId(k);
-            let g = &base_e[k as usize].1;
-            let start = topo.edge_start(edge).expect("edge endpoints");
-            let end = topo.edge_end(edge).expect("edge endpoints");
-            builder
-                .add_edge_unchecked(
-                    g.curve.transformed(&shift),
-                    g.range,
-                    top_v[start.0 as usize],
-                    top_v[end.0 as usize],
-                    g.tolerance,
-                )
-                .expect("translated edge builds")
-        })
-        .collect();
-
-    // The walls: one face per distinct boundary edge (in loop order), the
-    // extrusion surface of the edge's curve along the sweep direction.
+    let mut base_e: Vec<Option<EdgeId>> = vec![None; base_edge_geoms.len()];
+    let mut top_e: Vec<Option<EdgeId>> = vec![None; base_edge_geoms.len()];
+    let mut side_edges: Vec<Option<EdgeId>> = vec![None; base_v.len()];
     let travel = direction.norm();
-    let mut side_edges: Vec<ocad_topo::EdgeId> = Vec::with_capacity(base_v.len());
-    for k in 0..base_v.len() {
-        let point = base
-            .point(VertexId(k as u32))
-            .expect("vertex ids from the same body");
-        let line = Line3::try_new(point, unit).map_err(|e| e.to_string())?;
-        let id = builder
-            .add_edge(Curve3::Line(line), (0.0, travel), base_v[k], top_v[k], &t)
-            .map_err(|e| e.to_string())?;
-        side_edges.push(id);
+    macro_rules! ensure_side {
+        ($v:expr) => {{
+            let v: VertexId = $v;
+            let idx = v.0 as usize;
+            if let Some(id) = side_edges[idx] {
+                id
+            } else {
+                let point = base.point(v).expect("vertex ids from the same body");
+                let line = Line3::try_new(point, unit).map_err(|e| e.to_string())?;
+                let id = builder
+                    .add_edge(
+                        Curve3::Line(line),
+                        (0.0, travel),
+                        base_v[idx],
+                        top_v[idx],
+                        &t,
+                    )
+                    .map_err(|e| e.to_string())?;
+                side_edges[idx] = Some(id);
+                id
+            }
+        }};
     }
+    macro_rules! ensure_base {
+        ($k:expr) => {{
+            let k: usize = $k;
+            if let Some(id) = base_e[k] {
+                id
+            } else {
+                let (g, start, end) = &base_edge_geoms[k];
+                let id = builder
+                    .add_edge_unchecked(
+                        g.curve.clone(),
+                        g.range,
+                        base_v[start.0 as usize],
+                        base_v[end.0 as usize],
+                        g.tolerance,
+                    )
+                    .expect("copied edge builds");
+                base_e[k] = Some(id);
+                id
+            }
+        }};
+    }
+    macro_rules! ensure_top {
+        ($k:expr) => {{
+            let k: usize = $k;
+            if let Some(id) = top_e[k] {
+                id
+            } else {
+                let (g, start, end) = &base_edge_geoms[k];
+                let id = builder
+                    .add_edge_unchecked(
+                        g.curve.transformed(&shift),
+                        g.range,
+                        top_v[start.0 as usize],
+                        top_v[end.0 as usize],
+                        g.tolerance,
+                    )
+                    .expect("translated edge builds");
+                top_e[k] = Some(id);
+                id
+            }
+        }};
+    }
+    let wall_order: Vec<EdgeId> = composed
+        .iter()
+        .flat_map(|loop_| loop_.uses.iter().map(|use_| use_.edge))
+        .collect();
+    let oriented_uses: Vec<EdgeUse> = base_loops
+        .iter()
+        .flat_map(|loop_| loop_.uses.iter().copied())
+        .collect();
     let mut seen = std::collections::BTreeSet::new();
     let mut wall_faces = Vec::new();
-    for loop_ in &base_loops {
-        for use_ in &loop_.uses {
-            if !seen.insert(use_.edge) {
-                continue;
-            }
-            let k = use_.edge.0;
-            let g = &base_e[k as usize].1;
-            if g.degenerated {
-                continue;
-            }
-            let start = topo.edge_start(use_.edge).expect("edge endpoints");
-            let end = topo.edge_end(use_.edge).expect("edge endpoints");
-            let closed = start == end;
-            let side_at_start = side_edges[start.0 as usize];
-            let side_at_end = if closed {
-                side_at_start
-            } else {
-                side_edges[end.0 as usize]
-            };
-            // The ring traversal follows the loop's use: a forward use runs
-            // profile -> far side -> translated twin (backwards) -> near
-            // side; a reversed use runs the mirror order. A closed edge
-            // carries the seam line twice (the reference's closed-prism
-            // ring).
-            let profile_edge = base_e[k as usize].0;
-            let twin_edge = top_e[k as usize];
-            let mut uses = if use_.sense.is_forward() {
-                vec![
-                    EdgeUse {
-                        edge: profile_edge,
-                        sense: Sense::Forward,
-                    },
-                    EdgeUse {
-                        edge: side_at_end,
-                        sense: Sense::Forward,
-                    },
-                    EdgeUse {
-                        edge: twin_edge,
-                        sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: side_at_start,
-                        sense: Sense::Reversed,
-                    },
-                ]
-            } else {
-                vec![
-                    EdgeUse {
-                        edge: profile_edge,
-                        sense: Sense::Reversed,
-                    },
-                    EdgeUse {
-                        edge: side_at_start,
-                        sense: Sense::Forward,
-                    },
-                    EdgeUse {
-                        edge: twin_edge,
-                        sense: Sense::Forward,
-                    },
-                    EdgeUse {
-                        edge: side_at_end,
-                        sense: Sense::Reversed,
-                    },
-                ]
-            };
-            let surface = match &g.curve {
-                Curve3::Line(_) => {
-                    let range = g.range;
-                    let mid = 0.5 * (range.0 + range.1);
-                    let tangent = g
-                        .curve
-                        .derivative(mid)
-                        .map_err(|e| e.to_string())?
-                        .normalize();
-                    let normal = tangent.cross(&unit);
-                    let norm = normal.norm();
-                    if norm <= 1.0e-12 {
-                        return Err("prism: degenerate wall plane".to_string());
-                    }
-                    let normal = normal / norm;
-                    let y_dir = normal.cross(&tangent).normalize();
-                    let origin = g.curve.point(range.0).map_err(|e| e.to_string())?;
-                    Surface::Plane(
-                        Plane::try_new(origin, tangent, y_dir).map_err(|e| e.to_string())?,
-                    )
-                }
-                _ => Surface::Extrusion(
-                    ExtrusionSurface::try_new(g.curve.clone(), direction)
-                        .map_err(|e| e.to_string())?,
-                ),
-            };
-            let (mut uses, wall_sense) = if base_outward.is_some() {
+    for edge in wall_order {
+        if !seen.insert(edge) {
+            continue;
+        }
+        let Some(use_) = oriented_uses
+            .iter()
+            .find(|oriented| oriented.edge == edge)
+            .copied()
+        else {
+            continue;
+        };
+        let k = edge.0 as usize;
+        let (g, topo_start, topo_end) = &base_edge_geoms[k];
+        if g.degenerated {
+            continue;
+        }
+        let start = *topo_start;
+        let end = *topo_end;
+        let closed = start == end;
+        let side_at_start = ensure_side!(start);
+        let side_at_end = if closed {
+            side_at_start
+        } else {
+            ensure_side!(end)
+        };
+        let profile_edge = ensure_base!(k);
+        let twin_edge = ensure_top!(k);
+        // The ring traversal follows the loop's use: a forward use runs
+        // profile -> far side -> translated twin (backwards) -> near
+        // side; a reversed use runs the mirror order. A closed edge
+        // carries the seam line twice (the reference's closed-prism
+        // ring).
+        let mut uses = if use_.sense.is_forward() {
+            vec![
+                EdgeUse {
+                    edge: profile_edge,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: side_at_end,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: twin_edge,
+                    sense: Sense::Reversed,
+                },
+                EdgeUse {
+                    edge: side_at_start,
+                    sense: Sense::Reversed,
+                },
+            ]
+        } else {
+            vec![
+                EdgeUse {
+                    edge: profile_edge,
+                    sense: Sense::Reversed,
+                },
+                EdgeUse {
+                    edge: side_at_start,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: twin_edge,
+                    sense: Sense::Forward,
+                },
+                EdgeUse {
+                    edge: side_at_end,
+                    sense: Sense::Reversed,
+                },
+            ]
+        };
+        let surface = match &g.curve {
+            Curve3::Line(_) => {
                 let range = g.range;
                 let mid = 0.5 * (range.0 + range.1);
-                let raw_t = g.curve.derivative(mid).map_err(|e| e.to_string())?;
-                let t_loop = if use_.sense.is_forward() {
-                    raw_t
-                } else {
-                    -raw_t
-                };
-                let desired = unit.cross(&t_loop).normalize();
-                let param_normal = g
+                let tangent = g
                     .curve
                     .derivative(mid)
                     .map_err(|e| e.to_string())?
-                    .cross(&unit)
                     .normalize();
-                reverse_loop(&mut uses);
-                (uses, param_normal.dot(&desired) > 0.0)
+                let normal = tangent.cross(&unit);
+                let norm = normal.norm();
+                if norm <= 1.0e-12 {
+                    return Err("prism: degenerate wall plane".to_string());
+                }
+                let normal = normal / norm;
+                let y_dir = normal.cross(&tangent).normalize();
+                let origin = g.curve.point(range.0).map_err(|e| e.to_string())?;
+                Surface::Plane(Plane::try_new(origin, tangent, y_dir).map_err(|e| e.to_string())?)
+            }
+            _ => Surface::Extrusion(
+                ExtrusionSurface::try_new(g.curve.clone(), direction).map_err(|e| e.to_string())?,
+            ),
+        };
+        let (mut uses, wall_sense) = if base_outward.is_some() {
+            let range = g.range;
+            let mid = 0.5 * (range.0 + range.1);
+            let raw_t = g.curve.derivative(mid).map_err(|e| e.to_string())?;
+            let t_loop = if use_.sense.is_forward() {
+                raw_t
             } else {
-                (uses, true)
+                -raw_t
             };
-            let face = builder
-                .add_face(
-                    surface,
-                    wall_sense,
-                    vec![Loop {
-                        uses: std::mem::take(&mut uses),
-                    }],
-                    &t,
-                )
-                .map_err(|e| e.to_string())?;
-            wall_faces.push(face);
+            let desired = unit.cross(&t_loop).normalize();
+            let param_normal = g
+                .curve
+                .derivative(mid)
+                .map_err(|e| e.to_string())?
+                .cross(&unit)
+                .normalize();
+            reverse_loop(&mut uses);
+            (uses, param_normal.dot(&desired) > 0.0)
+        } else {
+            (uses, true)
+        };
+        let face = builder
+            .add_face(
+                surface,
+                wall_sense,
+                vec![Loop {
+                    uses: std::mem::take(&mut uses),
+                }],
+                &t,
+            )
+            .map_err(|e| e.to_string())?;
+        wall_faces.push(face);
+    }
+
+    for k in 0..base_edge_geoms.len() {
+        if base_e[k].is_none() {
+            let _ = ensure_base!(k);
+        }
+        if top_e[k].is_none() {
+            let _ = ensure_top!(k);
         }
     }
+    for v in 0..base_v.len() {
+        if side_edges[v].is_none() {
+            let _ = ensure_side!(VertexId(v as u32));
+        }
+    }
+    let base_e: Vec<EdgeId> = base_e
+        .into_iter()
+        .map(|id| id.expect("base edge"))
+        .collect();
+    let top_e: Vec<EdgeId> = top_e.into_iter().map(|id| id.expect("top edge")).collect();
 
     // The caps: the base face and its translated twin (base edges on the
     // bottom, twin edges on the top). The sense follows the sweep: the
@@ -1165,12 +1230,38 @@ pub fn prism(session: &mut Session, args: &[String]) -> Result<String, String> {
                 Loop { uses }
             })
             .collect();
-        (bottom_sense, top_sense, base_loops.clone(), top_loops)
+        let bottom_loops: Vec<Loop> = base_loops
+            .iter()
+            .map(|l| Loop {
+                uses: l
+                    .uses
+                    .iter()
+                    .map(|u| EdgeUse {
+                        edge: base_e[u.edge.0 as usize],
+                        sense: u.sense,
+                    })
+                    .collect(),
+            })
+            .collect();
+        (bottom_sense, top_sense, bottom_loops, top_loops)
     } else {
+        let bottom_loops: Vec<Loop> = base_loops
+            .iter()
+            .map(|l| Loop {
+                uses: l
+                    .uses
+                    .iter()
+                    .map(|u| EdgeUse {
+                        edge: base_e[u.edge.0 as usize],
+                        sense: u.sense,
+                    })
+                    .collect(),
+            })
+            .collect();
         (
             geometry.sense,
             geometry.sense,
-            base_loops.clone(),
+            bottom_loops,
             base_loops
                 .iter()
                 .map(|l| Loop {
@@ -1773,6 +1864,71 @@ mod tests {
         let faces = p.solid_faces(ocad_topo::SolidId(0)).unwrap();
         let wall = p.topo().face_loops(faces[0].face).unwrap();
         assert_eq!(wall[0].uses[0].sense, Sense::Reversed);
+    }
+
+    #[test]
+    fn prism_edges_follow_reference_explode_order() {
+        let mut s = Session::new();
+        polyline(
+            &mut s,
+            &[
+                "w".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "10".into(),
+                "0".into(),
+                "0".into(),
+                "10".into(),
+                "5".into(),
+                "0".into(),
+                "0".into(),
+                "5".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+            ],
+        )
+        .unwrap();
+        mkplane(&mut s, &["f".into(), "w".into()]).unwrap();
+        prism(
+            &mut s,
+            &["p".into(), "f".into(), "0".into(), "0".into(), "7".into()],
+        )
+        .unwrap();
+        let p = s.shape("p").unwrap();
+        let endpoints = |edge: EdgeId| {
+            let g = p.edge(edge).unwrap();
+            let a = g.curve.point(g.range.0).unwrap();
+            let b = g.curve.point(g.range.1).unwrap();
+            [
+                (a.x.round() as i64, a.y.round() as i64, a.z.round() as i64),
+                (b.x.round() as i64, b.y.round() as i64, b.z.round() as i64),
+            ]
+        };
+        let expected: Vec<(i64, i64, i64, i64, i64, i64)> = vec![
+            (0, 0, 0, 0, 0, 7),
+            (10, 0, 0, 10, 0, 7),
+            (0, 0, 0, 10, 0, 0),
+            (0, 0, 7, 10, 0, 7),
+            (10, 5, 0, 10, 5, 7),
+            (10, 0, 0, 10, 5, 0),
+            (10, 0, 7, 10, 5, 7),
+            (0, 5, 0, 0, 5, 7),
+            (10, 5, 0, 0, 5, 0),
+            (10, 5, 7, 0, 5, 7),
+            (0, 5, 0, 0, 0, 0),
+            (0, 5, 7, 0, 0, 7),
+        ];
+        assert_eq!(p.topo().len_edges(), expected.len());
+        for (index, &(ax, ay, az, bx, by, bz)) in expected.iter().enumerate() {
+            let got = endpoints(EdgeId(index as u32));
+            let want = [(ax, ay, az), (bx, by, bz)];
+            let matches = (got[0] == want[0] && got[1] == want[1])
+                || (got[0] == want[1] && got[1] == want[0]);
+            assert!(matches, "edge {index}: got {got:?}, want {want:?}");
+        }
     }
 
     /// Vertex/edge/polyline feed mkplane and prism with shared topology;

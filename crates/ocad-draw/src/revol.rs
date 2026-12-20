@@ -384,6 +384,8 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
 
             let v0 = base_vertex(&base, &mut builder, &mut vpool, &mut base_v, start)?;
             let v1 = base_vertex(&base, &mut builder, &mut vpool, &mut base_v, end)?;
+            let side_start = make_arc(p0, v0, &mut builder, &mut vpool, &mut arc_edges)?;
+            let side_end = make_arc(p1, v1, &mut builder, &mut vpool, &mut arc_edges)?;
             let base_edge = ensure_base_edge(
                 &base,
                 &mut builder,
@@ -392,8 +394,6 @@ pub fn revol(session: &mut Session, args: &[String]) -> Result<String, String> {
                 &mut base_edges,
                 edge,
             )?;
-            let side_start = make_arc(p0, v0, &mut builder, &mut vpool, &mut arc_edges)?;
-            let side_end = make_arc(p1, v1, &mut builder, &mut vpool, &mut arc_edges)?;
             let top_edge = top_edge_for(
                 &base,
                 &mut builder,
