@@ -227,3 +227,23 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **结果**: 第四轮 57 ok / 157 failed / 12 skipped -> 本轮 **59 ok / 155 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
   `D8`、`E7`。
+
+## 10. 2026-12-20 第六轮: 平面-柱与平行柱-柱直棱边圆角
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **可展直棱局部补丁** (`ocad-modeling/src/blend.rs::try_blend_developable_line`):
+  单个直棱相邻面为 plane+cylinder 或两平行 cylinder 时，在垂直棱截面解滚动球
+  偏置交点得到接触线与解析圆柱圆角面；端点为垂直棱的平面端面时，局部重建相邻
+  面、端面环（插入圆角端弧）与裁剪邻边，保留其它面与 pcurve；外法向结合 shell
+  `FaceUse` 朝向处理还原夹具的反向使用面。
+  参考 cadrs `fillet_geom.rs:1-15`、`fillet_prism.rs:100-190`、OCCT
+  `ChFi3d_FilBuilder.cxx:197-232` 及本仓既有解析接触公式；当前只支持单棱、垂直
+  平面端部且接触线不越过相邻边，其余 run-out/角点与部分圆弧后续补齐。
+- **顺序选边残弧匹配** (`ocad-draw/src/blend.rs::find_target_edge`): 同圆载体上
+  被前序补丁裁短的圆弧按端点角度区间与重叠长度重定位。
+- **测试**: 新增 `partial_cylinder_wedge_seam_fillet_matches_reference_area`
+  (B6 角面积 44713.9)。
+- **结果**: 第五轮 59 ok / 155 failed / 12 skipped -> 本轮 **64 ok / 150 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
+  `B6`、`M4`、`M7`、`O8`、`P1`。

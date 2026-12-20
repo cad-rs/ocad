@@ -75,6 +75,87 @@ fn find_target_edge(body: &Body, edge_shape: &Body) -> Option<ocad_topo::EdgeId>
             best = Some((overlap, id));
         }
     }
+    // A previous blend in the same command may also trim an arc edge on the
+    // same carrier; match a residual arc whose endpoints lie on the source
+    // circle and inside the original angular range.
+    if let Curve3::Circle(source_circle) = &source.curve {
+        let s0 = source_range.0;
+        let s1 = source_range.1;
+        let span = s1 - s0;
+        if span > 1.0e-9 {
+            let scale = source_circle.radius().max(1.0);
+            let tol = 1.0e-6 * scale;
+            let angle_tol = 1.0e-6;
+            let mut best_arc: Option<(f64, ocad_topo::EdgeId)> = None;
+            for i in 0..topo.len_edges() as u32 {
+                let id = ocad_topo::EdgeId(i);
+                let Ok(g) = body.edge(id) else {
+                    continue;
+                };
+                let Curve3::Circle(circle) = &g.curve else {
+                    continue;
+                };
+                if (circle.center() - source_circle.center()).norm() > tol
+                    || (circle.radius() - source_circle.radius()).abs() > tol
+                    || circle.normal().cross(&source_circle.normal()).norm() > 1.0e-5
+                {
+                    continue;
+                }
+                let start = topo.edge_start(id);
+                let end = topo.edge_end(id);
+                let (Some(start), Some(end)) = (start, end) else {
+                    continue;
+                };
+                let (Ok(a), Ok(b)) = (body.point(start), body.point(end)) else {
+                    continue;
+                };
+                let angle_of = |point: Point3<f64>| -> Option<f64> {
+                    let rel = point - source_circle.center();
+                    if (rel.norm() - source_circle.radius()).abs() > tol {
+                        return None;
+                    }
+                    let base = ocad_math::deterministic::atan2(
+                        rel.dot(&source_circle.y_dir()),
+                        rel.dot(&source_circle.x_dir()),
+                    );
+                    let mid = 0.5 * (s0 + s1);
+                    let mut wrapped = base;
+                    while wrapped - mid > std::f64::consts::PI {
+                        wrapped -= std::f64::consts::TAU;
+                    }
+                    while wrapped - mid < -std::f64::consts::PI {
+                        wrapped += std::f64::consts::TAU;
+                    }
+                    let mut best: Option<f64> = None;
+                    for shift in -2..=2 {
+                        let candidate = wrapped + shift as f64 * std::f64::consts::TAU;
+                        if candidate >= s0 - angle_tol
+                            && candidate <= s1 + angle_tol
+                            && best.is_none_or(|old| (candidate - mid).abs() < (old - mid).abs())
+                        {
+                            best = Some(candidate);
+                        }
+                    }
+                    best
+                };
+                let (Some(ta), Some(tb)) = (angle_of(a), angle_of(b)) else {
+                    continue;
+                };
+                let lo = ta.min(tb);
+                let hi = ta.max(tb);
+                let overlap = hi.min(s1) - lo.max(s0);
+                if overlap <= angle_tol {
+                    continue;
+                }
+                if best_arc.is_none_or(|(best_overlap, _)| overlap > best_overlap) {
+                    best_arc = Some((overlap, id));
+                }
+            }
+            if let Some((_, id)) = best_arc {
+                return Some(id);
+            }
+        }
+    }
     let _ = source_range;
     best.map(|(_, id)| id)
 }
@@ -395,6 +476,20 @@ pub fn blend(session: &mut Session, args: &[String]) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::shapes::explode;
+
+    #[test]
+    fn partial_cylinder_wedge_seam_fillet_matches_reference_area() {
+        let body =
+            crate::bodies::cylinder_wedge_body(50.0, 100.0, 270.0 * std::f64::consts::PI / 180.0)
+                .unwrap();
+        let out = ocad_modeling::fillet(&body, &[EdgeId(1)], 10.0, &crate::bodies::t()).unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&out, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 44713.9).abs() < 44713.9 * 1.0e-3,
+            "area={area} expected 44713.9"
+        );
+    }
 
     /// Filleting a straight edge between non-right-angle planar faces:
     /// the reference area for the seven-number wedge with an oblique edge.
