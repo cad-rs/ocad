@@ -460,3 +460,20 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   `ocad-topoalgo --lib` 89 passed。
 - **结果**: 第十七轮 95 ok / 119 failed / 12 skipped -> 本轮 **96 ok / 118 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过 `H4`。
+
+## 23. 2026-12-20 第十九轮: 旋转面开放剖面体积的周期边界积分
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **旋转面开放剖面体积** (`ocad-topoalgo/src/measure.rs::revolution_face_volume`):
+  开放剖面改用周期 1-形式 `G(v) du` 沿面环做 Green 积分，处理轴上点、
+  退化极点边和绕轴一圈环的极点项；轴偏移项用 `loops_vector_area`。闭合剖面
+  （基曲线首尾重合，如圆环面）保留原有 `F(u,v) dv` 路径。H4 原体体积由
+  8.44303e6 修正到 1.31554e7（参考 1.31554e7），圆角后为 1.31597e7（参考约
+  1.31513e7）；参考 OCCT `BRepGProp_Face.cxx:36-112` /
+  `BRepGProp_Gauss.cxx` 与 springrep `src/measure.rs:282-360,1238-1335`。
+- **测试**: H4 回归测试新增体积断言（约 13151300，容差 0.2%）；
+  `ocad-draw --lib blend` 10 passed，`ocad-topoalgo --lib` 89 passed，
+  `ocad-step --lib` 342 passed。
+- **结果**: 上一轮 96 ok / 118 failed / 12 skipped -> 本轮 **96 ok / 118 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)，语料结果无变化。

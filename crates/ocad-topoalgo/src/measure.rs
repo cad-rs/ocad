@@ -383,18 +383,10 @@ fn extrusion_face_volume(
     Ok(total / 3.0)
 }
 
-/// Divergence volume of one face on a surface of revolution. Rotating the
-/// basis curve `c(v)` by `u` gives `S = A + z(v) a + R(u) r(v)`, where `A`
-/// is the axis origin, `z = (c - A) . a` and `r` is the perpendicular
-/// remainder. The vector-area normal is `Su x Sv = z' R r - (r . r') a`,
-/// so `p . (Su x Sv)` depends on `u` only through `A_perp . R(u) r`; its
-/// antiderivative in `u` is
-/// `F(u,v) = u (z'|r|^2 - (r.r')(A.a+z)) + z'(C sin u - S cos u)`
-/// with `C = A_perp . r` and `S = A_perp . (a x r)`. Green's theorem turns
-/// the face integral into the loop integral of `F dv`, evaluated here with
-/// Gauss quadrature in each edge parameter and the surface parameter map
-/// (unwrapped through the periodic `u` branch).
-fn revolution_face_volume(
+/// Divergence volume for a profile whose parameter range closes back on
+/// itself (a torus-like surface of revolution). The boundary-integral
+/// antiderivative follows the edge parameter map directly in `v`.
+fn revolution_face_volume_closed_profile(
     body: &Body,
     face: ocad_topo::FaceId,
     surface: &ocad_brep::RevolutionSurface,
@@ -513,6 +505,169 @@ fn revolution_face_volume(
         }
     }
     Ok(total / 3.0)
+}
+
+/// Divergence volume of a face of revolution. With the axis origin `O` and
+/// profile coordinates `z = (C - O) . a`, `r` perpendicular to the axis,
+/// the surface integrand is `g(v) = z'|r|^2 - (r.r') z` (independent of the
+/// rotation angle), plus the offset term `O . (Su x Sv)`. Integrating the
+/// periodic 1-form `G(v) du` (with `G' = g`) along the face loops gives the
+/// profile contribution through Green's theorem; a loop winding around a
+/// pole adds the pole's full-turn `G` term. The offset contribution uses
+/// the loops' vector area, so the result stays independent of the seam and
+/// branch-cut choices.
+fn revolution_face_volume(
+    body: &Body,
+    face: ocad_topo::FaceId,
+    surface: &ocad_brep::RevolutionSurface,
+) -> Result<f64, MeasureError> {
+    let parameterized = Surface::Revolution(surface.clone());
+    let loops = body.topo().face_loops(face).ok_or(MeasureError::Missing)?;
+    let (basis_lo, basis_hi) = surface.basis.domain();
+    if basis_lo.is_finite()
+        && basis_hi.is_finite()
+        && basis_hi > basis_lo
+        && let (Ok(p0), Ok(p1)) = (surface.basis.point(basis_lo), surface.basis.point(basis_hi))
+        && (p0 - p1).norm() <= 1.0e-9 * (1.0 + p0.coords.norm() + p1.coords.norm())
+    {
+        return revolution_face_volume_closed_profile(body, face, surface);
+    }
+    let tau = std::f64::consts::TAU;
+    let nearest = |x: f64, anchor: f64| x + ((anchor - x) / tau).round() * tau;
+    let g = |v: f64| -> Result<f64, MeasureError> {
+        let b = surface.basis.point(v).map_err(|_| MeasureError::Missing)? - surface.origin;
+        let z = b.dot(&surface.dir);
+        let r = b - surface.dir * z;
+        let rho2 = r.norm_squared();
+        let m = surface
+            .basis
+            .derivative(v)
+            .map_err(|_| MeasureError::Missing)?;
+        let z_prime = m.dot(&surface.dir);
+        let r_prime = m - surface.dir * z_prime;
+        Ok(z_prime * rho2 - r.dot(&r_prime) * z)
+    };
+    let (v_domain_lo, _) = surface.v_domain();
+    if !v_domain_lo.is_finite() {
+        return Err(MeasureError::Unsupported);
+    }
+    let order = 16usize;
+    let xs = ocad_math::gauss_points::gauss_points(order);
+    let ws = ocad_math::gauss_points::gauss_weights(order);
+    let antiderivative = |v: f64| -> Result<f64, MeasureError> {
+        if !v.is_finite() {
+            return Err(MeasureError::Missing);
+        }
+        if (v - v_domain_lo).abs() <= 1.0e-15 {
+            return Ok(0.0);
+        }
+        let (lo, hi, sign) = if v >= v_domain_lo {
+            (v_domain_lo, v, 1.0)
+        } else {
+            (v, v_domain_lo, -1.0)
+        };
+        const PANELS: usize = 4;
+        let mut sum = 0.0;
+        for panel in 0..PANELS {
+            let a = lo + (hi - lo) * panel as f64 / PANELS as f64;
+            let b = lo + (hi - lo) * (panel + 1) as f64 / PANELS as f64;
+            let mid = 0.5 * (a + b);
+            let half = 0.5 * (b - a);
+            for (&x, &w) in xs.iter().zip(ws.iter()) {
+                sum += w * g(mid + half * x)? * half;
+            }
+        }
+        Ok(sign * sum)
+    };
+    if cancelled_loops_ignoring_degenerate(body, loops)? {
+        let geometry = body.face(face).map_err(|_| MeasureError::Missing)?;
+        let sense = if geometry.sense { 1.0 } else { -1.0 };
+        let (v0, v1) = surface.v_domain();
+        if !v1.is_finite() {
+            return Err(MeasureError::Unsupported);
+        }
+        let _ = v0;
+        return Ok(sense * tau * antiderivative(v1)? / 3.0);
+    }
+    let pole_v = crate::domain::revolution_pole_parameter(&parameterized);
+    let mut profile_integral = 0.0;
+    for loop_ in loops {
+        let mut cursor: Option<f64> = None;
+        let mut loop_start: Option<f64> = None;
+        let mut integral = 0.0;
+        for use_ in &loop_.uses {
+            let edge = body.edge(use_.edge).map_err(|_| MeasureError::Missing)?;
+            if edge.degenerated {
+                let p = edge
+                    .curve
+                    .point(edge.range.0)
+                    .map_err(|_| MeasureError::Missing)?;
+                let (_, v) = surface_to_uv(&parameterized, p).map_err(domain_map)?;
+                let sign = if use_.sense.is_forward() { 1.0 } else { -1.0 };
+                let span = crate::domain::face_u_span(body, face).map_err(domain_map)?;
+                let jump = sign * span;
+                integral += jump * antiderivative(v)?;
+                let anchor = cursor.unwrap_or(0.0);
+                if loop_start.is_none() {
+                    loop_start = Some(anchor);
+                }
+                cursor = Some(anchor + jump);
+                continue;
+            }
+            let forward = use_.sense.is_forward();
+            let (pa, _) = crate::domain::traversal_endpoints(&edge.curve, edge.range, forward)
+                .map_err(domain_map)?;
+            let (ura, _) = surface_to_uv(&parameterized, pa).map_err(domain_map)?;
+            let near_a = crate::domain::on_revolution_axis(&parameterized, pa);
+            let initial_u = match cursor {
+                Some(current) if near_a => current,
+                Some(current) => nearest(ura, current),
+                None => ura,
+            };
+            if loop_start.is_none() {
+                loop_start = Some(initial_u);
+            }
+            const STEPS: usize = 64;
+            let mut prev: Option<(f64, f64, f64)> = None;
+            let mut previous_u = initial_u;
+            for step in 0..=STEPS {
+                let fraction = step as f64 / STEPS as f64;
+                let t = if forward {
+                    edge.range.0 + (edge.range.1 - edge.range.0) * fraction
+                } else {
+                    edge.range.1 - (edge.range.1 - edge.range.0) * fraction
+                };
+                let point = edge.curve.point(t).map_err(|_| MeasureError::Missing)?;
+                let (raw_u, v) = surface_to_uv(&parameterized, point).map_err(domain_map)?;
+                let near_axis = crate::domain::on_revolution_axis(&parameterized, point);
+                let u = match prev {
+                    Some((pu, _, _)) if near_axis => pu,
+                    Some((pu, _, _)) => nearest(raw_u, pu),
+                    None => initial_u,
+                };
+                let antiderivative_at_v = antiderivative(v)?;
+                if let Some((pu, _, previous_g)) = prev {
+                    integral += 0.5 * (previous_g + antiderivative_at_v) * (u - pu);
+                }
+                prev = Some((u, v, antiderivative_at_v));
+                previous_u = u;
+            }
+            cursor = Some(previous_u);
+        }
+        let mut j = -integral;
+        if let (Some(start), Some(end)) = (loop_start, cursor) {
+            let winding = ((end - start) / tau).round();
+            if winding != 0.0 {
+                if let Some(pole_v) = pole_v {
+                    j += winding * tau * antiderivative(pole_v)?;
+                }
+            }
+        }
+        profile_integral += j;
+    }
+    let vector_area = loops_vector_area(body, loops)?;
+    let origin = surface.origin.coords;
+    Ok((origin.dot(&vector_area) + profile_integral) / 3.0)
 }
 
 /// Whether every non-degenerate edge of these loops is traversed equally in

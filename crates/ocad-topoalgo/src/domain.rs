@@ -2795,13 +2795,13 @@ fn revolution_axis_radius(surface: &Surface, p: Point3<f64>) -> Option<f64> {
 
 /// Whether `p` lies on the revolution axis, where its azimuth is
 /// undefined and must inherit the neighbouring path's unwrapped u.
-fn on_revolution_axis(surface: &Surface, p: Point3<f64>) -> bool {
+pub(crate) fn on_revolution_axis(surface: &Surface, p: Point3<f64>) -> bool {
     revolution_axis_radius(surface, p).is_some_and(|rho| rho <= 1.0e-10 * (1.0 + p.coords.norm()))
 }
 
 /// A single pole parameter of `surface`, when exactly one end of the
 /// revolution basis touches the axis.
-fn revolution_pole_parameter(surface: &Surface) -> Option<f64> {
+pub(crate) fn revolution_pole_parameter(surface: &Surface) -> Option<f64> {
     let Surface::Revolution(surface) = surface else {
         return None;
     };
@@ -2826,7 +2826,7 @@ fn revolution_pole_parameter(surface: &Surface) -> Option<f64> {
 
 /// The angular reach of a swept face around its revolution axis: the
 /// complement of the largest uncovered gap between sampled edge azimuths.
-fn face_u_span(body: &Body, face: FaceId) -> Result<f64, DomainError> {
+pub(crate) fn face_u_span(body: &Body, face: FaceId) -> Result<f64, DomainError> {
     let surface = body
         .face(face)
         .map_err(|_| DomainError::Missing)?

@@ -770,11 +770,16 @@ mod tests {
         )
         .unwrap();
         let body = s.shape("result").unwrap();
-        let area =
-            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        let tol = crate::bodies::t();
+        let area = ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &tol).unwrap();
         assert!(
             (area - 426548.0).abs() < 426548.0 * 1.0e-3,
             "area={area} expected 426548"
+        );
+        let volume = ocad_topoalgo::solid_volume(&body, ocad_topo::SolidId(0), &tol).unwrap();
+        assert!(
+            (volume - 13_151_300.0).abs() < 13_151_300.0 * 2.0e-3,
+            "volume={volume} expected about 13151300"
         );
     }
 
