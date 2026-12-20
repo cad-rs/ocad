@@ -6354,26 +6354,35 @@ pub fn vertex_chamfer(
             .topo()
             .face_loops(use_.face)
             .ok_or(BlendError::Missing)?;
-        if loops.len() != 1 {
+        if loops.is_empty() {
             return Err(BlendError::Unsupported(
-                "faces with inner loops are not cut yet".to_string(),
+                "a face with no loop cannot be cut".to_string(),
             ));
         }
-        let loop_ = loops[0].clone();
-        let mut polygon = Vec::with_capacity(loop_.uses.len());
-        for use_edge in &loop_.uses {
-            let start = body
-                .topo()
-                .edge_start(use_edge.edge)
-                .ok_or(BlendError::Missing)?;
-            let end = body
-                .topo()
-                .edge_end(use_edge.edge)
-                .ok_or(BlendError::Missing)?;
-            let (vs, _) = directed_vertices(start, end, use_edge.sense);
-            polygon.push(body.point(vs).map_err(|_| BlendError::Missing)?);
+        let outer: Vec<bool> = if geometry.outer.len() == loops.len() {
+            geometry.outer.clone()
+        } else {
+            (0..loops.len()).map(|index| index == 0).collect()
+        };
+        let outer_index = outer.iter().position(|&flag| flag).unwrap_or(0);
+        let mut polygons = Vec::with_capacity(loops.len());
+        for loop_ in loops {
+            let mut polygon = Vec::with_capacity(loop_.uses.len());
+            for use_edge in &loop_.uses {
+                let start = body
+                    .topo()
+                    .edge_start(use_edge.edge)
+                    .ok_or(BlendError::Missing)?;
+                let end = body
+                    .topo()
+                    .edge_end(use_edge.edge)
+                    .ok_or(BlendError::Missing)?;
+                let (vs, _) = directed_vertices(start, end, use_edge.sense);
+                polygon.push(body.point(vs).map_err(|_| BlendError::Missing)?);
+            }
+            polygons.push(polygon);
         }
-        let normal = polygon_normal(&polygon)
+        let normal = polygon_normal(&polygons[outer_index])
             .ok_or_else(|| BlendError::Degenerate("a planar face has no area".to_string()))?;
         faces.insert(
             use_.face,
@@ -6382,9 +6391,9 @@ pub fn vertex_chamfer(
                 normal,
                 sense: geometry.sense,
                 window: geometry.window,
-                loops: vec![loop_],
-                polygons: vec![polygon],
-                outer: vec![true],
+                loops: loops.to_vec(),
+                polygons,
+                outer,
             },
         );
         face_order.push(use_.face);
@@ -6404,36 +6413,38 @@ pub fn vertex_chamfer(
     let mut incident_faces: BTreeMap<FaceId, (EdgeId, EdgeId)> = BTreeMap::new();
     for &fid in &face_order {
         let frec = faces.get(&fid).ok_or(BlendError::Missing)?;
-        let uses = &frec.loops[0].uses;
-        let n = uses.len();
         let mut transition: Option<(usize, EdgeId, EdgeId)> = None;
-        for index in 0..n {
-            let use_ = &uses[index];
-            let start = body
-                .topo()
-                .edge_start(use_.edge)
-                .ok_or(BlendError::Missing)?;
-            let end = body.topo().edge_end(use_.edge).ok_or(BlendError::Missing)?;
-            let (_, ve) = directed_vertices(start, end, use_.sense);
-            let next = &uses[(index + 1) % n];
-            let ns = body
-                .topo()
-                .edge_start(next.edge)
-                .ok_or(BlendError::Missing)?;
-            let ne = body.topo().edge_end(next.edge).ok_or(BlendError::Missing)?;
-            let (nvs, _) = directed_vertices(ns, ne, next.sense);
-            if ve == vertex && nvs == vertex {
-                if transition.is_some() {
-                    return Err(BlendError::Unsupported(
-                        "a face meets the vertex more than once".to_string(),
-                    ));
+        for loop_ in &frec.loops {
+            let uses = &loop_.uses;
+            let n = uses.len();
+            for index in 0..n {
+                let use_ = &uses[index];
+                let start = body
+                    .topo()
+                    .edge_start(use_.edge)
+                    .ok_or(BlendError::Missing)?;
+                let end = body.topo().edge_end(use_.edge).ok_or(BlendError::Missing)?;
+                let (_, ve) = directed_vertices(start, end, use_.sense);
+                let next = &uses[(index + 1) % n];
+                let ns = body
+                    .topo()
+                    .edge_start(next.edge)
+                    .ok_or(BlendError::Missing)?;
+                let ne = body.topo().edge_end(next.edge).ok_or(BlendError::Missing)?;
+                let (nvs, _) = directed_vertices(ns, ne, next.sense);
+                if ve == vertex && nvs == vertex {
+                    if transition.is_some() {
+                        return Err(BlendError::Unsupported(
+                            "a face meets the vertex more than once".to_string(),
+                        ));
+                    }
+                    if !v_edges.contains(&use_.edge) || !v_edges.contains(&next.edge) {
+                        return Err(BlendError::Unsupported(
+                            "an edge at the vertex is not a loop edge of its face".to_string(),
+                        ));
+                    }
+                    transition = Some((index, use_.edge, next.edge));
                 }
-                if !v_edges.contains(&use_.edge) || !v_edges.contains(&next.edge) {
-                    return Err(BlendError::Unsupported(
-                        "an edge at the vertex is not a loop edge of its face".to_string(),
-                    ));
-                }
-                transition = Some((index, use_.edge, next.edge));
             }
         }
         if let Some((_, a, b)) = transition {
@@ -6572,62 +6583,68 @@ pub fn vertex_chamfer(
     let mut face_uses = Vec::new();
     for &fid in &face_order {
         let frec = faces.get(&fid).ok_or(BlendError::Missing)?;
-        let uses = &frec.loops[0].uses;
-        let n = uses.len();
-        let mut new_uses = Vec::new();
-        for (index, use_) in uses.iter().enumerate() {
-            let edge = use_.edge;
-            let start = body.topo().edge_start(edge).ok_or(BlendError::Missing)?;
-            let end = body.topo().edge_end(edge).ok_or(BlendError::Missing)?;
-            let (vs, ve) = directed_vertices(start, end, use_.sense);
-            let map_v = |v: VertexId| -> Result<VertexId, BlendError> {
-                if v == vertex {
-                    p_vertex.get(&edge).copied().ok_or(BlendError::Missing)
-                } else {
-                    old_vertex_map.get(&v).copied().ok_or(BlendError::Missing)
-                }
-            };
-            let mvs = map_v(vs)?;
-            let mve = map_v(ve)?;
-            let new_edge = *edge_map.get(&edge).ok_or(BlendError::Missing)?;
-            let sense = use_sense(new_edge, &edge_ends, mvs, mve)?;
-            new_uses.push(EdgeUse {
-                edge: new_edge,
-                sense,
-            });
-            if ve == vertex {
-                let next = &uses[(index + 1) % n];
-                let key = if edge < next.edge {
-                    (edge, next.edge)
-                } else {
-                    (next.edge, edge)
+        let mut new_loops = Vec::with_capacity(frec.loops.len());
+        for old_loop in &frec.loops {
+            let uses = &old_loop.uses;
+            let n = uses.len();
+            let mut new_uses = Vec::new();
+            for (index, use_) in uses.iter().enumerate() {
+                let edge = use_.edge;
+                let start = body.topo().edge_start(edge).ok_or(BlendError::Missing)?;
+                let end = body.topo().edge_end(edge).ok_or(BlendError::Missing)?;
+                let (vs, ve) = directed_vertices(start, end, use_.sense);
+                let map_v = |v: VertexId| -> Result<VertexId, BlendError> {
+                    if v == vertex {
+                        p_vertex.get(&edge).copied().ok_or(BlendError::Missing)
+                    } else {
+                        old_vertex_map.get(&v).copied().ok_or(BlendError::Missing)
+                    }
                 };
-                let base = *base_edges.get(&key).ok_or(BlendError::Missing)?;
-                let from = *p_vertex.get(&edge).ok_or(BlendError::Missing)?;
-                let to = *p_vertex.get(&next.edge).ok_or(BlendError::Missing)?;
-                let base_sense = use_sense(base, &edge_ends, from, to)?;
+                let mvs = map_v(vs)?;
+                let mve = map_v(ve)?;
+                let new_edge = *edge_map.get(&edge).ok_or(BlendError::Missing)?;
+                let sense = use_sense(new_edge, &edge_ends, mvs, mve)?;
                 new_uses.push(EdgeUse {
-                    edge: base,
-                    sense: base_sense,
+                    edge: new_edge,
+                    sense,
                 });
+                if ve == vertex {
+                    let next = &uses[(index + 1) % n];
+                    let key = if edge < next.edge {
+                        (edge, next.edge)
+                    } else {
+                        (next.edge, edge)
+                    };
+                    let base = *base_edges.get(&key).ok_or(BlendError::Missing)?;
+                    let from = *p_vertex.get(&edge).ok_or(BlendError::Missing)?;
+                    let to = *p_vertex.get(&next.edge).ok_or(BlendError::Missing)?;
+                    let base_sense = use_sense(base, &edge_ends, from, to)?;
+                    new_uses.push(EdgeUse {
+                        edge: base,
+                        sense: base_sense,
+                    });
+                }
             }
+            new_loops.push(Loop { uses: new_uses });
         }
         let face_sense = match &frec.surface {
             Surface::Plane(plane) => plane.normal().dot(&frec.normal) > 0.0,
             _ => frec.sense,
         };
         let face = builder
-            .add_face(
-                frec.surface.clone(),
-                face_sense,
-                vec![Loop { uses: new_uses }],
-                t,
-            )
+            .add_face(frec.surface.clone(), face_sense, new_loops, t)
             .map_err(|_| {
                 BlendError::InvalidResult("a vertex chamfer face did not close".to_string())
             })?;
         if let Some(window) = frec.window {
             let _ = builder.set_face_window(face, Some(window));
+        }
+        if frec.outer.len() == frec.loops.len() {
+            builder
+                .set_face_outer(face, frec.outer.clone())
+                .map_err(|_| {
+                    BlendError::InvalidResult("a vertex chamfer face outer mask failed".to_string())
+                })?;
         }
         face_uses.push(FaceUse {
             face,
@@ -9260,6 +9277,28 @@ mod hole_rim_tests {
             (got_chamfer - (original + added_chamfer)).abs() < 1e-6,
             "hemisphere chamfer vol={got_chamfer} expected={}",
             original + added_chamfer
+        );
+    }
+
+    #[test]
+    fn plate_with_rectangular_hole_outer_vertex_chamfer_exact_volume() {
+        let t = Tolerances::spike();
+        let body = plate_with_rectangular_hole();
+        let corner = Point3::new(10.0, 10.0, 4.0);
+        let vertex = (0..body.topo().len_vertices())
+            .map(|i| VertexId(i as u32))
+            .find(|&v| (body.point(v).unwrap() - corner).norm() < 1.0e-6)
+            .expect("plate corner vertex");
+        let edges = body.topo().vertex_edges(vertex).unwrap().to_vec();
+        assert_eq!(edges.len(), 3);
+        let d = 0.5;
+        let spec: Vec<(EdgeId, f64)> = edges.iter().map(|&e| (e, d)).collect();
+        let cut = vertex_chamfer(&body, vertex, &spec, &t).unwrap();
+        let expected = 368.0 - d * d * d / 6.0;
+        let got = volume(&cut, &t);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "plate vertex chamfer vol={got} expected={expected}"
         );
     }
 }
