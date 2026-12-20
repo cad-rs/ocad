@@ -607,7 +607,7 @@ fn pcurves_for_edge(file: &MappedFile, face_surface: u64, edge_curve_id: u64) ->
 /// Converts one mapped surface into its kernel value, recursing through
 /// offset carriers (an offset over any supported basis keeps the offset
 /// record, like the reference reader; `visited` cuts malformed cycles).
-fn kernel_surface(
+pub(crate) fn kernel_surface(
     file: &MappedFile,
     surface_id: u64,
     visited: &mut Vec<u64>,
@@ -7249,6 +7249,30 @@ pub(crate) mod tests {
         let (min, max) = file.definition_bounds(43).unwrap();
         assert!((min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
         assert!((max - Point3::new(1.0, 1.0, 0.0)).norm() < 1e-9, "{max:?}");
+    }
+
+    #[test]
+    fn windowed_surface_in_geometric_set_uses_its_window_bounds() {
+        let text = QUAD_SHELLS.replace(
+            "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n",
+            "#45=SHAPE_REPRESENTATION('SR',(#38,#56),$);\n\
+#50=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#51=DIRECTION('',(0.,0.,1.));\n\
+#52=DIRECTION('',(1.,0.,0.));\n\
+#53=AXIS2_PLACEMENT_3D('',#50,#51,#52);\n\
+#54=CYLINDRICAL_SURFACE('',#53,1.);\n\
+#55=RECTANGULAR_TRIMMED_SURFACE('',#54,0.,1.5707963267948966,100.,102.,.T.,.T.);\n\
+#56=GEOMETRIC_SET('',(#55));\n",
+        );
+        let file = parse_text(&text);
+        let bodies = file.definition_bodies(43, &Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 2);
+        let (min, max) = file.definition_bounds(43).unwrap();
+        assert!((min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!(
+            (max - Point3::new(1.0, 1.0, 102.0)).norm() < 1e-9,
+            "{max:?}"
+        );
     }
 
     #[test]

@@ -883,16 +883,20 @@ impl MappedFile {
             return;
         }
         if let Some(MappedSurface::Spline(spline)) = self.model.surface(element) {
-            for control in spline.controls() {
-                include(bounds, Point3::new(control.x, control.y, control.z));
+            if let Some(window) = self.model.surface_window(element) {
+                self.accumulate_windowed_surface_bounds(element, window, bounds, 0);
+            } else {
+                for control in spline.controls() {
+                    include(bounds, Point3::new(control.x, control.y, control.z));
+                }
             }
             return;
         }
         if self.model.surface(element).is_some() {
             // Only a spline or a rectangular window becomes a loose face;
             // an unbounded bare surface has no finite body to bound.
-            if self.model.surface_window(element).is_some() {
-                self.accumulate_surface_bounds(element, bounds, 8);
+            if let Some(window) = self.model.surface_window(element) {
+                self.accumulate_windowed_surface_bounds(element, window, bounds, 0);
             }
             return;
         }
@@ -1702,6 +1706,45 @@ impl MappedFile {
                 }
                 if let Some(MappedCurve::Line(l, _)) = self.model.curve(edge_record.curve) {
                     include(bounds, l.point(0.0));
+                }
+            }
+        }
+    }
+
+    /// Bounds of a rectangular window on a loose surface. The kernel surface
+    /// is sampled on a 9x9 parameter grid, which covers the window corners
+    /// and the interior extrema of the analytic carriers; offset carriers
+    /// are evaluated through their kernel point, so no separate growth is
+    /// needed.
+    fn accumulate_windowed_surface_bounds(
+        &self,
+        surface_id: u64,
+        window: (f64, f64, f64, f64),
+        bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+        depth: usize,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let (a, b, c, d) = window;
+        if ![a, b, c, d].iter().all(|value| value.is_finite()) {
+            return;
+        }
+        let (u_lo, u_hi) = if a <= b { (a, b) } else { (b, a) };
+        let (v_lo, v_hi) = if c <= d { (c, d) } else { (d, c) };
+        if u_hi <= u_lo || v_hi <= v_lo {
+            return;
+        }
+        let Ok(surface) = crate::brep::kernel_surface(self, surface_id, &mut Vec::new()) else {
+            return;
+        };
+        const SAMPLES: usize = 8;
+        for i in 0..=SAMPLES {
+            let u = u_lo + (u_hi - u_lo) * (i as f64) / (SAMPLES as f64);
+            for j in 0..=SAMPLES {
+                let v = v_lo + (v_hi - v_lo) * (j as f64) / (SAMPLES as f64);
+                if let Ok(point) = surface.point(u, v) {
+                    include(bounds, point);
                 }
             }
         }
