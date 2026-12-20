@@ -247,3 +247,19 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **结果**: 第五轮 59 ok / 155 failed / 12 skipped -> 本轮 **64 ok / 150 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
   `B6`、`M4`、`M7`、`O8`、`P1`。
+
+## 11. 2026-12-20 第七轮: Trimmed 边载体展开与 shell 朝向合成
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **Trimmed 边展开** (`ocad-modeling/src/blend.rs::normalized_trimmed_body`): 在
+  `fillet`/`chamfer` 入口把 `sense=true` 的 `Curve3::Trimmed` 边展开为其基载体曲线
+  （保留原参数范围、容差、窗口、outer mask 与 pcurve），使夹具中以 trimmed circle
+  表示的完整 rim 进入既有解析 rim 引擎；`W6`、`W8`、`W9` 通过。
+- **shell 朝向合成** (`ocad-brep/src/lib.rs::face_outward_normal`): 组合面 `sense`
+  与所在 shell `FaceUse` 朝向，修复还原夹具 face.sense 恒 true、反向在 shell use
+  上导致的法向外翻问题；`X2` 通过，并移除直棱补丁里的重复翻转。
+- **测试**: 新增 `trimmed_curve_unwrapping_keeps_forward_geometry_only`。
+- **结果**: 第六轮 64 ok / 150 failed / 12 skipped -> 本轮 **68 ok / 146 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
+  `W6`、`W8`、`W9`、`X2`。

@@ -1325,13 +1325,25 @@ impl Body {
     }
 
     /// Effective outward normal direction of a face at a surface point,
-    /// composed of the surface normal and the face's `sense` fact.
+    /// composed of the surface normal, the face's `sense` fact, and the
+    /// containing shell's face-use orientation.
     pub fn face_outward_normal(
         &self,
         face: FaceId,
         surface_normal: nalgebra::Vector3<f64>,
     ) -> nalgebra::Vector3<f64> {
-        if self.faces.get(face.0 as usize).is_some_and(|f| f.sense) {
+        let face_forward = self.faces.get(face.0 as usize).is_some_and(|f| f.sense);
+        let mut shell_forward = true;
+        for i in 0..self.topo.len_shells() {
+            let shell = ocad_topo::ShellId(i as u32);
+            if let Some(faces) = self.topo.shell_faces(shell) {
+                if let Some(use_) = faces.iter().find(|use_| use_.face == face) {
+                    shell_forward = use_.sense.is_forward();
+                    break;
+                }
+            }
+        }
+        if face_forward == shell_forward {
             surface_normal
         } else {
             -surface_normal

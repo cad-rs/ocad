@@ -47,7 +47,7 @@ use ocad_brep::{Body, Curve3, Surface};
 use ocad_build::BodyBuilder;
 use ocad_geom::{Circle3, Cone, Cylinder, Ellipse3, Line3, Plane, Sphere, Torus};
 use ocad_math::Tolerances;
-use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, SolidId, VertexId};
+use ocad_topo::{EdgeId, EdgeUse, FaceId, FaceUse, Loop, Sense, ShellId, SolidId, VertexId};
 
 /// Blend operation failures.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -86,6 +86,124 @@ pub enum ChamferSpec {
     },
 }
 
+fn unwrap_trimmed_curve(curve: &Curve3) -> Option<Curve3> {
+    let Curve3::Trimmed(trimmed) = curve else {
+        return None;
+    };
+    if !trimmed.sense {
+        return None;
+    }
+    match unwrap_trimmed_curve(&trimmed.basis) {
+        Some(inner) => Some(inner),
+        None => match &trimmed.basis {
+            Curve3::Line(_)
+            | Curve3::Circle(_)
+            | Curve3::Ellipse(_)
+            | Curve3::Parabola(_)
+            | Curve3::Hyperbola(_)
+            | Curve3::Spline(_) => Some(trimmed.basis.clone()),
+            Curve3::Trimmed(_) | Curve3::Offset(_) => None,
+        },
+    }
+}
+
+fn normalized_trimmed_body(body: &Body) -> Option<Body> {
+    let mut convertible = false;
+    for i in 0..body.topo().len_edges() {
+        let edge = EdgeId(i as u32);
+        if let Ok(geometry) = body.edge(edge) {
+            if unwrap_trimmed_curve(&geometry.curve).is_some() {
+                convertible = true;
+                break;
+            }
+        }
+    }
+    if !convertible {
+        return None;
+    }
+    let base = Tolerances::spike();
+    let mut builder = BodyBuilder::new();
+    for i in 0..body.topo().len_vertices() {
+        let vertex = VertexId(i as u32);
+        let point = body.point(vertex).ok()?;
+        let tolerance = body.vertex_tolerance(vertex).unwrap_or(base.linear);
+        builder.add_vertex_with_tolerance(point, tolerance);
+    }
+    for i in 0..body.topo().len_edges() {
+        let edge = EdgeId(i as u32);
+        let geometry = body.edge(edge).ok()?;
+        let start = body.topo().edge_start(edge)?;
+        let end = body.topo().edge_end(edge)?;
+        if geometry.degenerated {
+            builder
+                .add_degenerated_edge(start, &Tolerances::spike())
+                .ok()?;
+            continue;
+        }
+        let curve = unwrap_trimmed_curve(&geometry.curve).unwrap_or_else(|| geometry.curve.clone());
+        builder
+            .add_edge_unchecked(curve, geometry.range, start, end, geometry.tolerance)
+            .ok()?;
+    }
+    for i in 0..body.topo().len_faces() {
+        let face = FaceId(i as u32);
+        let geometry = body.face(face).ok()?;
+        let loops = body.topo().face_loops(face)?.to_vec();
+        let tolerances = Tolerances {
+            linear: geometry.tolerance,
+            angular: base.angular,
+        };
+        let new_face = builder.add_face_unchecked(
+            geometry.surface.clone(),
+            geometry.sense,
+            loops,
+            &tolerances,
+        );
+        builder.set_face_window(new_face, geometry.window).ok()?;
+        if !geometry.outer.is_empty() {
+            builder
+                .set_face_outer(new_face, geometry.outer.clone())
+                .ok()?;
+        }
+        for pcurve in &geometry.pcurves {
+            builder
+                .add_face_pcurve_with_sense(
+                    new_face,
+                    pcurve.edge,
+                    pcurve.curve.clone(),
+                    pcurve.range,
+                    pcurve.sense,
+                )
+                .ok()?;
+        }
+    }
+    let mut shell_map = Vec::new();
+    for i in 0..body.topo().len_shells() {
+        let shell = ShellId(i as u32);
+        let faces = body.topo().shell_faces(shell)?.to_vec();
+        let tolerance = body.shell_tolerance(shell).unwrap_or(base.linear);
+        let tolerances = Tolerances {
+            linear: tolerance,
+            angular: base.angular,
+        };
+        let mapped = builder.add_shell(faces, &tolerances).ok()?;
+        shell_map.push(mapped);
+    }
+    for i in 0..body.topo().len_solids() {
+        let solid = SolidId(i as u32);
+        let shell = body.topo().solid_shell(solid)?;
+        let main = *shell_map.get(shell.0 as usize)?;
+        let voids = body
+            .topo()
+            .solid_voids(solid)?
+            .iter()
+            .map(|void| shell_map.get(void.0 as usize).copied())
+            .collect::<Option<Vec<_>>>()?;
+        builder.add_solid_with_voids(main, voids).ok()?;
+    }
+    Some(builder.build())
+}
+
 /// Builds a constant-radius fillet along `edges` (O-401, first slice).
 pub fn fillet(
     body: &Body,
@@ -98,7 +216,9 @@ pub fn fillet(
             "the fillet radius must be finite and positive".to_string(),
         ));
     }
-    blend_dispatch(body, edges, BlendSpec::Fillet { radius }, tolerances)
+    let normalized = normalized_trimmed_body(body);
+    let target = normalized.as_ref().unwrap_or(body);
+    blend_dispatch(target, edges, BlendSpec::Fillet { radius }, tolerances)
 }
 
 /// Builds a chamfer along `edges` (O-402, first slice).
@@ -125,7 +245,9 @@ pub fn chamfer(
             "chamfer distances must be finite and positive".to_string(),
         ));
     }
-    blend_dispatch(body, edges, BlendSpec::Chamfer(spec), tolerances)
+    let normalized = normalized_trimmed_body(body);
+    let target = normalized.as_ref().unwrap_or(body);
+    blend_dispatch(target, edges, BlendSpec::Chamfer(spec), tolerances)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -11024,7 +11146,6 @@ struct DevelopableLineInfo {
 fn developable_face_info(
     body: &Body,
     face: FaceId,
-    face_forward: bool,
     edge: EdgeId,
     edge_t: Vector3<f64>,
     mid: Point3<f64>,
@@ -11057,13 +11178,10 @@ fn developable_face_info(
             if normal.dot(&edge_t).abs() > 1.0e-6 {
                 return Ok(None);
             }
-            let mut outward = body
+            let outward = body
                 .face_outward_normal(face, normal)
                 .try_normalize(1.0e-9)
                 .ok_or_else(|| BlendError::Degenerate("degenerate plane normal".to_string()))?;
-            if !face_forward {
-                outward = -outward;
-            }
             (DevelopableLineFace::Plane { normal: outward }, outward)
         }
         Surface::Cylinder(cylinder) => {
@@ -11087,13 +11205,10 @@ fn developable_face_info(
                 radial_unit.dot(&cylinder.x_dir()),
             );
             let surface_normal = cylinder.normal(u);
-            let mut outward = body
+            let outward = body
                 .face_outward_normal(face, surface_normal)
                 .try_normalize(1.0e-9)
                 .ok_or_else(|| BlendError::Degenerate("degenerate cylinder normal".to_string()))?;
-            if !face_forward {
-                outward = -outward;
-            }
             let sigma = outward.dot(&radial_unit);
             if (sigma.abs() - 1.0).abs() > 1.0e-6 {
                 return Ok(None);
@@ -11367,9 +11482,7 @@ fn try_blend_developable_line(
         .map_err(|_| BlendError::Missing)?;
     let mut edge_faces: BTreeMap<EdgeId, Vec<FaceId>> = BTreeMap::new();
     let mut face_loops: BTreeMap<FaceId, Vec<Loop>> = BTreeMap::new();
-    let mut face_forward: BTreeMap<FaceId, bool> = BTreeMap::new();
     for use_ in shell_faces {
-        face_forward.insert(use_.face, use_.sense.is_forward());
         let loops = body
             .topo()
             .face_loops(use_.face)
@@ -11386,10 +11499,8 @@ fn try_blend_developable_line(
     if adjacent.len() != 2 || adjacent[0] == adjacent[1] {
         return Ok(None);
     }
-    let forward0 = *face_forward.get(&adjacent[0]).ok_or(BlendError::Missing)?;
-    let forward1 = *face_forward.get(&adjacent[1]).ok_or(BlendError::Missing)?;
-    let info0 = developable_face_info(body, adjacent[0], forward0, edge, edge_t, mid, tol)?;
-    let info1 = developable_face_info(body, adjacent[1], forward1, edge, edge_t, mid, tol)?;
+    let info0 = developable_face_info(body, adjacent[0], edge, edge_t, mid, tol)?;
+    let info1 = developable_face_info(body, adjacent[1], edge, edge_t, mid, tol)?;
     let (Some(info0), Some(info1)) = (info0, info1) else {
         return Ok(None);
     };
@@ -14228,6 +14339,31 @@ mod tests {
             }
         }
         panic!("edge not found");
+    }
+
+    #[test]
+    fn trimmed_curve_unwrapping_keeps_forward_geometry_only() {
+        let circle = Circle3::try_new(Point3::origin(), Vector3::x(), Vector3::y(), 2.0).unwrap();
+        let trimmed = Curve3::Trimmed(Box::new(ocad_brep::TrimmedCurve3 {
+            basis: Curve3::Circle(circle.clone()),
+            u1: 0.25,
+            u2: 1.5,
+            sense: true,
+        }));
+        match unwrap_trimmed_curve(&trimmed) {
+            Some(Curve3::Circle(converted)) => {
+                assert!((converted.radius() - 2.0).abs() < 1.0e-12);
+                assert!((converted.center() - circle.center()).norm() < 1.0e-12);
+            }
+            other => panic!("expected converted circle, got {other:?}"),
+        }
+        let reversed = Curve3::Trimmed(Box::new(ocad_brep::TrimmedCurve3 {
+            basis: Curve3::Circle(circle),
+            u1: 0.25,
+            u2: 1.5,
+            sense: false,
+        }));
+        assert!(unwrap_trimmed_curve(&reversed).is_none());
     }
 
     #[test]
