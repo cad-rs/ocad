@@ -187,6 +187,17 @@ fn include(bounds: &mut Option<(Point3<f64>, Point3<f64>)>, p: Point3<f64>) {
     });
 }
 
+fn include_box(
+    bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+    min: Point3<f64>,
+    max: Point3<f64>,
+) {
+    *bounds = Some(match bounds {
+        Some((lo, hi)) => (lo.inf(&min), hi.sup(&max)),
+        None => (min, max),
+    });
+}
+
 fn include_disk_bounds(
     bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
     center: Point3<f64>,
@@ -472,6 +483,23 @@ impl MappedFile {
             include(bounds, tmax);
             return;
         }
+        if let Some(replica) = self.geometric_set_replicas.iter().find(|r| r.id == item) {
+            if !stack.insert(item) {
+                return;
+            }
+            let mut local: Option<(Point3<f64>, Point3<f64>)> = None;
+            self.accumulate_item_bounds_guarded(replica.parent_set, stack, &mut local);
+            stack.remove(&item);
+            let Some((min, max)) = local else {
+                return;
+            };
+            let (tmin, tmax) = replica
+                .transform
+                .transform_scaled_bounds(&min, &max, replica.scale);
+            include(bounds, tmin);
+            include(bounds, tmax);
+            return;
+        }
         let Some(mapped) = self
             .mappings
             .mapped_items
@@ -513,6 +541,9 @@ impl MappedFile {
         // reference bounds measure only the geometry itself.
         if let Some(MappedPoint::P3(p)) = self.model.point(item) {
             include(bounds, *p);
+        }
+        if self.geometric_sets.iter().any(|set| set.id == item) {
+            self.accumulate_geometric_set_bounds(item, &mut BTreeSet::new(), bounds, 0);
         }
         if let Some(solid) = self.solids.iter().find(|s| s.id == item) {
             let boundaries = std::iter::once(solid.shell).chain(solid.voids.iter().copied());
@@ -753,6 +784,205 @@ impl MappedFile {
             }
         }
         self.accumulate_csg_bounds(item, bounds, &mut BTreeSet::new(), 0);
+    }
+
+    fn accumulate_geometric_set_bounds(
+        &self,
+        set_id: u64,
+        stack: &mut BTreeSet<u64>,
+        bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+        depth: usize,
+    ) {
+        if depth > 8 || !stack.insert(set_id) {
+            return;
+        }
+        if let Some(set) = self.geometric_sets.iter().find(|set| set.id == set_id) {
+            for &element in &set.elements {
+                self.accumulate_loose_element_bounds(element, stack, bounds, depth + 1);
+            }
+        }
+        stack.remove(&set_id);
+    }
+
+    fn accumulate_loose_element_bounds(
+        &self,
+        element: u64,
+        stack: &mut BTreeSet<u64>,
+        bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+        depth: usize,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        if self.geometric_sets.iter().any(|set| set.id == element) {
+            self.accumulate_geometric_set_bounds(element, stack, bounds, depth);
+            return;
+        }
+        if let Some(polyline) = self
+            .polylines
+            .iter()
+            .find(|polyline| polyline.id == element)
+        {
+            for &point_id in &polyline.points {
+                if let Some(MappedPoint::P3(point)) = self.model.point(point_id) {
+                    include(bounds, *point);
+                }
+            }
+            return;
+        }
+        if let Some(profile) = self
+            .curve_bounded_surfaces
+            .iter()
+            .find(|profile| profile.id == element)
+        {
+            self.accumulate_surface_bounds(profile.basis_surface, bounds, 8);
+            for &boundary in &profile.boundaries {
+                let mut segments = Vec::new();
+                crate::brep::collect_loose_boundary_segments(self, boundary, &mut segments);
+                for (parent, _) in segments {
+                    if let Some(curve) = self.model.curve(parent)
+                        && crate::brep::loose_curve_geometry(curve).is_some()
+                    {
+                        self.accumulate_loose_curve_bounds(curve, bounds, 0);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(composite) = self
+            .rectangular_composite_surfaces
+            .iter()
+            .find(|composite| composite.id == element)
+        {
+            for row in &composite.segments {
+                for &patch_id in row {
+                    if let Some(patch) = self
+                        .surface_patches
+                        .iter()
+                        .find(|patch| patch.id == patch_id)
+                    {
+                        self.accumulate_surface_bounds(patch.parent_surface, bounds, 8);
+                    }
+                }
+            }
+            return;
+        }
+        if self
+            .composite_curves
+            .iter()
+            .any(|curve| curve.id == element)
+        {
+            let mut segments = Vec::new();
+            crate::brep::collect_loose_boundary_segments(self, element, &mut segments);
+            for (parent, _) in segments {
+                if let Some(curve) = self.model.curve(parent)
+                    && crate::brep::loose_curve_geometry(curve).is_some()
+                {
+                    self.accumulate_loose_curve_bounds(curve, bounds, 0);
+                }
+            }
+            return;
+        }
+        if let Some(curve) = self.model.curve(element) {
+            if crate::brep::loose_curve_geometry(curve).is_some() {
+                self.accumulate_loose_curve_bounds(curve, bounds, 0);
+            }
+            return;
+        }
+        if let Some(MappedSurface::Spline(spline)) = self.model.surface(element) {
+            for control in spline.controls() {
+                include(bounds, Point3::new(control.x, control.y, control.z));
+            }
+            return;
+        }
+        if self.model.surface(element).is_some() {
+            self.accumulate_surface_bounds(element, bounds, 8);
+            return;
+        }
+        if let Some(MappedPoint::P3(point)) = self.model.point(element) {
+            include(bounds, *point);
+        }
+    }
+
+    fn accumulate_loose_curve_bounds(
+        &self,
+        curve: &MappedCurve,
+        bounds: &mut Option<(Point3<f64>, Point3<f64>)>,
+        depth: usize,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        match curve {
+            MappedCurve::Circle(circle) => {
+                let radius = circle.radius().abs();
+                let center = circle.center();
+                let x = circle.x_dir();
+                let y = circle.y_dir();
+                let extent = Vector3::new(
+                    (x.x * x.x + y.x * y.x).sqrt() * radius,
+                    (x.y * x.y + y.y * y.y).sqrt() * radius,
+                    (x.z * x.z + y.z * y.z).sqrt() * radius,
+                );
+                include_box(bounds, center - extent, center + extent);
+            }
+            MappedCurve::Ellipse(ellipse) => {
+                let center = ellipse.center();
+                let ax = ellipse.x_dir() * ellipse.major_radius();
+                let ay = ellipse.y_dir() * ellipse.minor_radius();
+                let extent = Vector3::new(
+                    (ax.x * ax.x + ay.x * ay.x).sqrt(),
+                    (ax.y * ax.y + ay.y * ay.y).sqrt(),
+                    (ax.z * ax.z + ay.z * ay.z).sqrt(),
+                );
+                include_box(bounds, center - extent, center + extent);
+            }
+            MappedCurve::Spline(spline) => {
+                for control in spline.controls() {
+                    include(bounds, Point3::new(control.x, control.y, control.z));
+                }
+            }
+            MappedCurve::Trimmed { basis, u1, u2, .. } => match basis.as_ref() {
+                MappedCurve::Line(line, _) => {
+                    include(bounds, line.point(*u1));
+                    include(bounds, line.point(*u2));
+                }
+                MappedCurve::Parabola(parabola) => {
+                    let mid = 0.5 * (u1 + u2);
+                    for t in [*u1, mid, *u2] {
+                        include(bounds, parabola.point(t));
+                    }
+                    if (u1.min(*u2)..=u1.max(*u2)).contains(&0.0) {
+                        include(bounds, parabola.vertex());
+                    }
+                }
+                MappedCurve::Hyperbola(hyperbola) => {
+                    let mid = 0.5 * (u1 + u2);
+                    for t in [*u1, mid, *u2] {
+                        include(bounds, hyperbola.point(t));
+                    }
+                    if (u1.min(*u2)..=u1.max(*u2)).contains(&0.0) {
+                        include(bounds, hyperbola.point(0.0));
+                    }
+                }
+                _ => self.accumulate_loose_curve_bounds(basis, bounds, depth + 1),
+            },
+            MappedCurve::Offset {
+                basis, distance, ..
+            } => {
+                let mut local = None;
+                self.accumulate_loose_curve_bounds(basis, &mut local, depth + 1);
+                if let Some((min, max)) = local {
+                    let grow = distance.abs();
+                    include_box(
+                        bounds,
+                        min - Vector3::repeat(grow),
+                        max + Vector3::repeat(grow),
+                    );
+                }
+            }
+            MappedCurve::Line(_, _) | MappedCurve::Parabola(_) | MappedCurve::Hyperbola(_) => {}
+        }
     }
 
     fn accumulate_edge_curve_bounds(

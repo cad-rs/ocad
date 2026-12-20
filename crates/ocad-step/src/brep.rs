@@ -6974,6 +6974,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn geometric_set_contributes_definition_bounds() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(1.,0.,0.));\n\
+#3=VECTOR('',#2,1.);\n\
+#4=LINE('',#1,#3);\n\
+#5=TRIMMED_CURVE('',#4,(0.),(2.),.T.,.PARAMETER.);\n\
+#6=CARTESIAN_POINT('',(10.,5.,0.));\n\
+#7=DIRECTION('',(0.,0.,1.));\n\
+#8=AXIS2_PLACEMENT_3D('',#1,#7,#2);\n\
+#9=CIRCLE('',#8,2.);\n\
+#10=GEOMETRIC_SET('',(#5,#6,#9));\n\
+#20=PRODUCT('p','P','',());\n\
+#21=PRODUCT_DEFINITION_FORMATION('','',#20);\n\
+#22=PRODUCT_DEFINITION('','',#21,$);\n\
+#23=PRODUCT_DEFINITION_SHAPE('','',#22);\n\
+#24=SHAPE_REPRESENTATION('SR',(#10),$);\n\
+#25=SHAPE_DEFINITION_REPRESENTATION(#23,#24);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let bodies = file.definition_bodies(22, &Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let (min, max) = file.definition_bounds(22).unwrap();
+        assert!(
+            (min - Point3::new(-2.0, -2.0, 0.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!((max - Point3::new(10.0, 5.0, 0.0)).norm() < 1e-9, "{max:?}");
+    }
+
+    #[test]
+    fn geometric_set_replica_scales_definition_bounds() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(1.,2.,3.));\n\
+#2=GEOMETRIC_SET('',(#1));\n\
+#3=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#4=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#3,2.,*);\n\
+#5=GEOMETRIC_SET_REPLICA('',*,#2,#4);\n\
+#20=PRODUCT('p','P','',());\n\
+#21=PRODUCT_DEFINITION_FORMATION('','',#20);\n\
+#22=PRODUCT_DEFINITION('','',#21,$);\n\
+#23=PRODUCT_DEFINITION_SHAPE('','',#22);\n\
+#24=SHAPE_REPRESENTATION('SR',(#5),$);\n\
+#25=SHAPE_DEFINITION_REPRESENTATION(#23,#24);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let (min, max) = file.definition_bounds(22).unwrap();
+        assert!((min - Point3::new(12.0, 4.0, 6.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(12.0, 4.0, 6.0)).norm() < 1e-9, "{max:?}");
+    }
+
+    #[test]
     fn geometric_curve_set_builds_welded_edges_and_points() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=CARTESIAN_POINT('',(0.,0.,0.));\n\
