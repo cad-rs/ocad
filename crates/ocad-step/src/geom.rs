@@ -2331,8 +2331,51 @@ impl GeometryMapper {
             .iter()
             .map(|p| ref_id(Some(p)))
             .collect::<Result<Vec<u64>, _>>()?;
-        self.file.polylines.push(PolylineRecord { id, points });
-        self.built.insert(id, Built::Other);
+        self.file.polylines.push(PolylineRecord {
+            id,
+            points: points.clone(),
+        });
+        if points.len() < 2 {
+            self.built.insert(id, Built::Other);
+            return Ok(());
+        }
+        let mapped = points
+            .iter()
+            .map(|point| self.point_of(*point))
+            .collect::<Result<Vec<_>, _>>()?;
+        let all_p3 = mapped
+            .iter()
+            .all(|point| matches!(point, MappedPoint::P3(_)));
+        let all_p2 = mapped
+            .iter()
+            .all(|point| matches!(point, MappedPoint::P2(_)));
+        let knots = polyline_knots(points.len());
+        if all_p3 {
+            let controls = mapped
+                .into_iter()
+                .map(|point| match point {
+                    MappedPoint::P3(point) => Vector4::new(point.x, point.y, point.z, 1.0),
+                    MappedPoint::P2(_) => unreachable!(),
+                })
+                .collect();
+            let spline = BSplineCurve::try_new(1, knots, controls)
+                .map_err(|_| Skip::Bad("3D polyline did not validate"))?;
+            self.built
+                .insert(id, Built::Curve(MappedCurve::Spline(spline)));
+        } else if all_p2 {
+            let controls = mapped
+                .into_iter()
+                .map(|point| match point {
+                    MappedPoint::P2(point) => Vector4::new(point.x, point.y, 0.0, 1.0),
+                    MappedPoint::P3(_) => unreachable!(),
+                })
+                .collect();
+            let spline = BSplineCurve::try_new(1, knots, controls)
+                .map_err(|_| Skip::Bad("2D polyline did not validate"))?;
+            self.built.insert(id, Built::Curve2(Curve2::Spline(spline)));
+        } else {
+            return Err(Skip::Bad("polyline mixes 2D and 3D points"));
+        }
         Ok(())
     }
 
@@ -5920,6 +5963,22 @@ fn scaled_trim_parameter(shift: f64, factor: f64, value: f64) -> Result<f64, Ski
     }
 }
 
+/// Clamped degree-one knots for a polyline of `count` points at parameters
+/// `0..=count-1` (matching the reference's polyline spline). End knots carry
+/// multiplicity two, interior knots multiplicity one.
+fn polyline_knots(count: usize) -> Vec<f64> {
+    let mut knots = Vec::with_capacity(count + 2);
+    knots.push(0.0);
+    knots.push(0.0);
+    for index in 1..count.saturating_sub(1) {
+        knots.push(index as f64);
+    }
+    let last = count.saturating_sub(1) as f64;
+    knots.push(last);
+    knots.push(last);
+    knots
+}
+
 fn normalize_trim(t1: f64, t2: f64, sense: bool, period: Option<f64>) -> (f64, f64, bool) {
     if let Some(p) = period
         && p.is_finite()
@@ -8907,6 +8966,61 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 None => reference = Some(snapshot),
                 Some(expected) => assert_eq!(&snapshot, expected, "chunk {chunk}"),
             }
+        }
+    }
+
+    #[test]
+    fn polylines_map_as_piecewise_linear_splines() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#3=CARTESIAN_POINT('',(2.,3.,0.));\n\
+#4=POLYLINE('',(#1,#2,#3));\n\
+#5=CARTESIAN_POINT('',(1.,2.));\n\
+#6=CARTESIAN_POINT('',(4.,2.));\n\
+#7=CARTESIAN_POINT('',(7.,2.));\n\
+#8=POLYLINE('',(#5,#6,#7));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        assert_eq!(file.polylines.len(), 2);
+        let Some(MappedCurve::Spline(spline)) = file.model.curve(4) else {
+            panic!("expected 3D polyline spline");
+        };
+        assert_eq!(spline.degree(), 1);
+        assert_eq!(spline.controls().len(), 3);
+        assert_eq!(spline.domain(), (0.0, 2.0));
+        for (t, expected) in [
+            (0.0, Point3::new(0.0, 0.0, 0.0)),
+            (1.0, Point3::new(2.0, 0.0, 0.0)),
+            (2.0, Point3::new(2.0, 3.0, 0.0)),
+            (0.5, Point3::new(1.0, 0.0, 0.0)),
+            (1.5, Point3::new(2.0, 1.5, 0.0)),
+        ] {
+            let p = spline.point(t).unwrap();
+            assert!(
+                (p - expected).norm() < 1e-12,
+                "t={t}: {p:?} vs {expected:?}"
+            );
+        }
+        let Some(Curve2::Spline(spline)) = file.model.curve2d(8) else {
+            panic!("expected 2D polyline spline");
+        };
+        assert_eq!(spline.degree(), 1);
+        assert_eq!(spline.controls().len(), 3);
+        assert_eq!(spline.domain(), (0.0, 2.0));
+        for (t, expected) in [
+            (0.0, Point2::new(1.0, 2.0)),
+            (1.0, Point2::new(4.0, 2.0)),
+            (2.0, Point2::new(7.0, 2.0)),
+        ] {
+            let p = spline.point(t).unwrap();
+            assert!(
+                (p.x - expected.x).abs() < 1e-12 && (p.y - expected.y).abs() < 1e-12,
+                "t={t}: ({}, {}) vs {expected:?}",
+                p.x,
+                p.y
+            );
         }
     }
 

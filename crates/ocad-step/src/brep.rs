@@ -7028,6 +7028,35 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn polyline_edge_geometry_assembles_as_spline() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#3=CARTESIAN_POINT('',(2.,3.,0.));\n\
+#4=POLYLINE('',(#1,#2,#3));\n\
+#5=VERTEX_POINT('',#1);\n\
+#6=VERTEX_POINT('',#3);\n\
+#7=EDGE_CURVE('',#5,#6,#4,.T.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let edge = file.edge_curves.iter().find(|edge| edge.id == 7).unwrap();
+        let assembled = assemble_edge(&file, edge, &Tolerances::spike()).unwrap();
+        let Curve3::Spline(spline) = &assembled.curve else {
+            panic!("expected polyline spline, got {:?}", assembled.curve);
+        };
+        assert_eq!(spline.degree(), 1);
+        assert!((assembled.range.0 - 0.0).abs() < 1e-12);
+        assert!((assembled.range.1 - 2.0).abs() < 1e-12);
+        assert!(assembled.gap < 1e-12);
+        let mid = assembled
+            .curve
+            .point(0.5 * (assembled.range.0 + assembled.range.1))
+            .unwrap();
+        assert!((mid - Point3::new(2.0, 0.0, 0.0)).norm() < 1e-12, "{mid:?}");
+    }
+
+    #[test]
     fn geometric_curve_set_builds_welded_edges_and_points() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=CARTESIAN_POINT('',(0.,0.,0.));\n\

@@ -148,13 +148,13 @@ fn collect_item(
         geometry.points.push(map_point(*point, transform, scale));
         return;
     }
-    if let Some(curve) = file.model.curve2d(item) {
-        if let Some(points) = sample_curve2d(curve) {
-            geometry.curves.push(map_curve(points, transform, scale));
-        }
+    if let Some(points) = sample_path(file, item, depth) {
+        geometry.curves.push(map_curve(points, transform, scale));
         return;
     }
-    if let Some(points) = sample_path(file, item, depth) {
+    if let Some(curve) = file.model.curve2d(item)
+        && let Some(points) = sample_curve2d(curve)
+    {
         geometry.curves.push(map_curve(points, transform, scale));
     }
 }
@@ -202,10 +202,11 @@ fn sample_path(file: &MappedFile, item: u64, depth: usize) -> Option<Vec<Point2<
 }
 
 fn sample_parent_curve(file: &MappedFile, curve_id: u64, depth: usize) -> Option<Vec<Point2<f64>>> {
-    if let Some(curve) = file.model.curve2d(curve_id) {
-        return sample_curve2d(curve);
+    if let Some(points) = sample_path(file, curve_id, depth) {
+        return Some(points);
     }
-    sample_path(file, curve_id, depth)
+    let curve = file.model.curve2d(curve_id)?;
+    sample_curve2d(curve)
 }
 
 fn sample_curve2d(curve: &Curve2) -> Option<Vec<Point2<f64>>> {
