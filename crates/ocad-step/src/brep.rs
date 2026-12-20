@@ -1180,7 +1180,7 @@ fn resolve_oriented_edge<'a>(
     let mut current = id;
     let mut forward = true;
     let mut seen = BTreeSet::new();
-    for _ in 0..32 {
+    loop {
         if !seen.insert(current) {
             return None;
         }
@@ -1196,7 +1196,6 @@ fn resolve_oriented_edge<'a>(
             .get(&current)
             .map(|edge| (*edge, forward));
     }
-    None
 }
 
 /// Resolves an `ORIENTED_EDGE` chain against the flat file lists to its
@@ -1204,7 +1203,7 @@ fn resolve_oriented_edge<'a>(
 fn resolve_oriented_edge_id(file: &MappedFile, id: u64) -> Option<u64> {
     let mut current = id;
     let mut seen = BTreeSet::new();
-    for _ in 0..32 {
+    loop {
         if !seen.insert(current) {
             return None;
         }
@@ -1218,7 +1217,6 @@ fn resolve_oriented_edge_id(file: &MappedFile, id: u64) -> Option<u64> {
             .any(|edge| edge.id == current)
             .then_some(current);
     }
-    None
 }
 
 fn face_records_resolve(file: &MappedFile, records: &RecordIndex<'_>, face_id: u64) -> bool {
@@ -1276,7 +1274,7 @@ fn resolve_face_use<'a>(records: &RecordIndex<'a>, id: u64) -> Option<(&'a FaceR
     let mut current = id;
     let mut flip = false;
     let mut seen = BTreeSet::new();
-    for _ in 0..32 {
+    loop {
         if !seen.insert(current) {
             return None;
         }
@@ -1290,7 +1288,6 @@ fn resolve_face_use<'a>(records: &RecordIndex<'a>, id: u64) -> Option<(&'a FaceR
         let face = records.faces.get(&current).copied()?;
         return Some((face, flip));
     }
-    None
 }
 
 /// Id-keyed views over the flat record lists, so shell assembly and body
@@ -8513,6 +8510,116 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         )
         .unwrap();
         assert!((area - 2.0).abs() < 1e-9, "area {area}");
+    }
+
+    fn oriented_chain_prefix(depth: usize) -> String {
+        let mut text = String::from(
+            "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#3=CARTESIAN_POINT('',(2.,1.,0.));\n\
+#4=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#5=VERTEX_POINT('',#1);\n\
+#6=VERTEX_POINT('',#2);\n\
+#7=VERTEX_POINT('',#3);\n\
+#8=VERTEX_POINT('',#4);\n\
+#9=DIRECTION('',(1.,0.,0.));\n\
+#10=VECTOR('',#9,1.);\n\
+#11=LINE('',#1,#10);\n\
+#12=EDGE_CURVE('',#5,#6,#11,.T.);\n",
+        );
+        let mut previous = 12u64;
+        for index in 0..depth {
+            let id = 100 + index as u64;
+            let flag = if index % 3 != 0 { ".T." } else { ".F." };
+            text.push_str(&format!(
+                "#{id}=ORIENTED_EDGE('',*,*,#{previous},{flag});\n"
+            ));
+            previous = id;
+        }
+        text
+    }
+
+    #[test]
+    fn deeply_nested_oriented_edges_resolve_with_parity() {
+        let file = parse_text(&(oriented_chain_prefix(256) + "ENDSEC;\nEND-ISO-10303-21;\n"));
+        let records = RecordIndex::new(&file);
+        let (edge, forward) = resolve_oriented_edge(&records, 355).unwrap();
+        assert_eq!(edge.id, 12);
+        assert!(forward);
+        assert_eq!(resolve_oriented_edge_id(&file, 355), Some(12));
+
+        // 255 layers have an odd number of reversals (indices 0, 3, ..., 252).
+        let file = parse_text(&(oriented_chain_prefix(255) + "ENDSEC;\nEND-ISO-10303-21;\n"));
+        let records = RecordIndex::new(&file);
+        let (edge, forward) = resolve_oriented_edge(&records, 354).unwrap();
+        assert_eq!(edge.id, 12);
+        assert!(!forward);
+        assert_eq!(resolve_oriented_edge_id(&file, 354), Some(12));
+    }
+
+    #[test]
+    fn deep_oriented_edge_chain_builds_a_shell_face() {
+        let mut text = oriented_chain_prefix(256);
+        text.push_str(
+            "#13=DIRECTION('',(0.,1.,0.));\n\
+#14=VECTOR('',#13,1.);\n\
+#15=LINE('',#2,#14);\n\
+#16=EDGE_CURVE('',#6,#7,#15,.T.);\n\
+#17=DIRECTION('',(-1.,0.,0.));\n\
+#18=VECTOR('',#17,1.);\n\
+#19=LINE('',#3,#18);\n\
+#20=EDGE_CURVE('',#7,#8,#19,.T.);\n\
+#21=DIRECTION('',(0.,-1.,0.));\n\
+#22=VECTOR('',#21,1.);\n\
+#23=LINE('',#4,#22);\n\
+#24=EDGE_CURVE('',#8,#5,#23,.T.);\n\
+#360=ORIENTED_EDGE('',*,*,#16,.F.);\n\
+#361=ORIENTED_EDGE('',*,*,#360,.F.);\n\
+#362=ORIENTED_EDGE('',*,*,#20,.T.);\n\
+#363=ORIENTED_EDGE('',*,*,#24,.T.);\n\
+#364=EDGE_LOOP('',(#355,#361,#362,#363));\n\
+#365=FACE_OUTER_BOUND('',#364,.T.);\n\
+#366=DIRECTION('',(0.,0.,1.));\n\
+#367=AXIS2_PLACEMENT_3D('',#1,#366,#9);\n\
+#368=PLANE('',#367);\n\
+#369=FACE_SURFACE('',(#365),#368,.T.);\n\
+#370=OPEN_SHELL('',(#369));\n\
+#371=SHELL_BASED_SURFACE_MODEL('',(#370));\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let file = parse_text(&text);
+        assert!(shell_records_resolve(&file, 370));
+        let sheet = shell_model_body(&file, 371, &Tolerances::spike()).unwrap();
+        assert_eq!(sheet.topo().len_faces(), 1);
+        assert_eq!(sheet.topo().len_edges(), 4);
+        let area = ocad_topoalgo::measure::face_area(
+            &sheet,
+            &FaceUse {
+                face: FaceId(0),
+                sense: Sense::Forward,
+            },
+            &Tolerances::spike(),
+        )
+        .unwrap();
+        assert!((area - 2.0).abs() < 1e-9, "area {area}");
+    }
+
+    #[test]
+    fn oriented_edge_cycles_are_rejected() {
+        let mut text = oriented_chain_prefix(0);
+        text.push_str(
+            "#100=ORIENTED_EDGE('',*,*,#100,.T.);\n\
+#101=ORIENTED_EDGE('',*,*,#102,.T.);\n\
+#102=ORIENTED_EDGE('',*,*,#101,.T.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        );
+        let file = parse_text(&text);
+        let records = RecordIndex::new(&file);
+        for id in [100, 101, 102] {
+            assert!(resolve_oriented_edge(&records, id).is_none());
+            assert_eq!(resolve_oriented_edge_id(&file, id), None);
+        }
     }
 
     #[test]
