@@ -2440,6 +2440,14 @@ pub(crate) fn escape_text(value: &str) -> String {
                 flush(&mut out, &mut encoded);
                 out.push_str("\\\\");
             }
+            '\n' => {
+                flush(&mut out, &mut encoded);
+                out.push_str("\\N\\");
+            }
+            '\t' => {
+                flush(&mut out, &mut encoded);
+                out.push_str("\\T\\");
+            }
             c if (' '..='~').contains(&c) => {
                 flush(&mut out, &mut encoded);
                 out.push(c);
@@ -3016,6 +3024,14 @@ mod tests {
             file.metadata().styled_items.len()
         );
         assert!(presentation[0].context.is_some());
+    }
+
+    #[test]
+    fn escape_text_emits_control_and_unicode_directives() {
+        assert_eq!(
+            escape_text("a\nb\tc'd\\e Ω"),
+            "a\\N\\b\\T\\c''d\\\\e \\X2\\03A9\\X0\\"
+        );
     }
 
     #[test]
