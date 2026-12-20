@@ -79,9 +79,9 @@ pub struct InstancePlacement {
     /// Unused (zero) when `operator` is set.
     pub item2: u64,
     /// The transformation operator as a cartesian transformation operator
-    /// (origin plus orthonormal axes, scale 1), resolved at extraction.
-    /// `None` keeps the item-defined frame pair.
-    pub operator: Option<Rigid3>,
+    /// (origin plus orthonormal axes and a positive uniform scale), resolved
+    /// at extraction. `None` keeps the item-defined frame pair.
+    pub operator: Option<Similarity3>,
 }
 
 /// A rigid transform mapping child-local coordinates to parent coordinates:
@@ -124,17 +124,6 @@ impl Rigid3 {
             rotation: Matrix3::from_columns(&[frame.x, frame.y, frame.z]),
             translation: frame.origin.coords,
         }
-    }
-
-    /// Resolves both placement items through the mapped frames. A placement
-    /// carrying a resolved transformation operator returns it directly.
-    pub fn from_placement_ids(placement: &InstancePlacement, file: &MappedFile) -> Option<Self> {
-        if let Some(transform) = placement.operator {
-            return Some(transform);
-        }
-        let item1 = file.model.frame(placement.item1)?;
-        let item2 = file.model.frame(placement.item2)?;
-        Some(Self::from_placements(item1, item2))
     }
 
     /// Applies to a point.
@@ -302,11 +291,11 @@ impl MappedFile {
 
     /// The instance transform of an occurrence, resolved through the mapped
     /// frames; identity is only implied when the file carries no placement.
-    pub fn occurrence_transform(&self, occurrence: &OccurrenceRecord) -> Option<Rigid3> {
+    pub fn occurrence_transform(&self, occurrence: &OccurrenceRecord) -> Option<Similarity3> {
         occurrence
             .placement
             .as_ref()
-            .and_then(|p| Rigid3::from_placement_ids(p, self))
+            .and_then(|p| Similarity3::from_placement_ids(p, self))
     }
 
     /// Items of the shape representation attached to a definition, if any.
@@ -451,8 +440,12 @@ impl MappedFile {
             };
             let transform = self
                 .occurrence_transform(occurrence)
-                .unwrap_or_else(Rigid3::identity);
-            let (tmin, tmax) = transform.transform_bounds(&cmin, &cmax);
+                .unwrap_or_else(Similarity3::identity);
+            let rigid = Rigid3 {
+                rotation: transform.rotation,
+                translation: transform.translation,
+            };
+            let (tmin, tmax) = rigid.transform_scaled_bounds(&cmin, &cmax, transform.scale);
             include(&mut bounds, tmin);
             include(&mut bounds, tmax);
         }
@@ -1949,9 +1942,9 @@ pub(crate) fn extract_assembly(
 
     // Resolve operators into placements (IDT entities and cartesian
     // transformation operators may be defined after the referencing
-    // relationship in file order, so this links in a pass). An operator
-    // that cannot be a rigid transform (scaled, non-orthonormal, or with
-    // unresolvable references) is rejected: the placement stays unset and
+    // relationship in file order, so this links in a pass). Invalid
+    // operators (non-positive scale, non-orthonormal, left-handed, or with
+    // unresolvable references) are rejected: the placement stays unset and
     // the eventual occurrence is refused by the walkers instead of being
     // placed at a silently wrong identity.
     let mut relationship_placements: BTreeMap<u64, InstancePlacement> = BTreeMap::new();
@@ -1980,7 +1973,7 @@ pub(crate) fn extract_assembly(
         {
             continue;
         }
-        match parse_operator_placement(operator_entity, file) {
+        match parse_similarity_operator(operator_entity, file) {
             Ok(transform) => {
                 relationship_placements.insert(
                     relationship,
@@ -2159,20 +2152,43 @@ pub(crate) fn operator_attributes(
     })
 }
 
-/// A proper similarity transform parsed from a
-/// `CARTESIAN_TRANSFORMATION_OPERATOR_3D`: `p' = translation + scale * R * p`
-/// with a right-handed orthonormal rotation.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Similarity3 {
+/// A proper similarity transform: `p' = translation + scale * R * p`
+/// with a right-handed orthonormal rotation and a positive uniform scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Similarity3 {
     /// Rotation matrix (proper orthonormal).
-    pub(crate) rotation: Matrix3<f64>,
+    pub rotation: Matrix3<f64>,
     /// Positive uniform scale factor.
-    pub(crate) scale: f64,
+    pub scale: f64,
     /// Translation vector.
-    pub(crate) translation: Vector3<f64>,
+    pub translation: Vector3<f64>,
 }
 
 impl Similarity3 {
+    /// The identity similarity (zero translation, identity rotation, scale 1).
+    pub fn identity() -> Self {
+        Self {
+            rotation: Matrix3::identity(),
+            scale: 1.0,
+            translation: Vector3::zeros(),
+        }
+    }
+
+    /// Resolves an occurrence placement into its similarity transform.
+    pub fn from_placement_ids(placement: &InstancePlacement, file: &MappedFile) -> Option<Self> {
+        if let Some(transform) = placement.operator {
+            return Some(transform);
+        }
+        let item1 = file.model.frame(placement.item1)?;
+        let item2 = file.model.frame(placement.item2)?;
+        let rigid = Rigid3::from_placements(item1, item2);
+        Some(Self {
+            rotation: rigid.rotation,
+            scale: 1.0,
+            translation: rigid.translation,
+        })
+    }
+
     /// Applies the similarity to a point.
     pub(crate) fn point(self, point: Point3<f64>) -> Point3<f64> {
         Point3::from(self.translation + self.rotation * (point.coords * self.scale))
@@ -2183,15 +2199,20 @@ impl Similarity3 {
         self.rotation * direction
     }
 
-    /// The rigid transform when the scale is one, else `None`.
-    pub(crate) fn rigid(self) -> Option<Rigid3> {
-        if (self.scale - 1.0).abs() <= 1e-9 {
-            Some(Rigid3 {
-                rotation: self.rotation,
-                translation: self.translation,
-            })
-        } else {
-            None
+    /// The rigid part (rotation and translation), discarding the scale.
+    pub(crate) fn rigid_part(self) -> Rigid3 {
+        Rigid3 {
+            rotation: self.rotation,
+            translation: self.translation,
+        }
+    }
+
+    /// Composes `self` after `inner` (`p' = self(inner(p))`).
+    pub(crate) fn compose(self, inner: Self) -> Self {
+        Self {
+            rotation: self.rotation * inner.rotation,
+            scale: self.scale * inner.scale,
+            translation: self.translation + self.rotation * (inner.translation * self.scale),
         }
     }
 }
@@ -2322,22 +2343,6 @@ pub(crate) fn parse_similarity_operator(
         scale,
         translation: origin.coords,
     })
-}
-
-/// Resolves a `CARTESIAN_TRANSFORMATION_OPERATOR_3D` into the rigid
-/// transform that maps child coordinates into the parent's (the reference
-/// reads the operator through its transformation maker and inverts it into
-/// a location; the net semantics are `p_parent = origin + [x y z] ·
-/// p_child`). Unset axes default to x/y/z like the reference's defaults.
-/// The scale is dimensionless and must be 1: the kernel places assemblies
-/// with rigid transforms only, so a scaled operator is a rejection, not a
-/// silent identity.
-pub(crate) fn parse_operator_placement(
-    entity: &Entity,
-    file: &MappedFile,
-) -> Result<Rigid3, &'static str> {
-    let similarity = parse_similarity_operator(entity, file)?;
-    similarity.rigid().ok_or("scaled placement operator")
 }
 
 /// The direction an operator axis slot references, when present.
@@ -2812,11 +2817,9 @@ transformation&shape_representation_relationship"
 
         // Child bounds [0,1]^3 placed at (10,0,0): root bounds shifted +x.
         let transform = file.occurrence_transform(occurrence).expect("frames exist");
-        let math_transform = transform.to_math();
-        assert_eq!(math_transform.rotation, transform.rotation);
-        assert_eq!(math_transform.translation, transform.translation);
+        assert!((transform.scale - 1.0).abs() < 1e-12);
         assert!(
-            (transform.apply(Point3::new(1.0, 1.0, 1.0)) - Point3::new(11.0, 1.0, 1.0)).norm()
+            (transform.point(Point3::new(1.0, 1.0, 1.0)) - Point3::new(11.0, 1.0, 1.0)).norm()
                 < 1e-12
         );
         let (wmin, wmax) = file.instantiated_bounds().expect("root bounds");
@@ -3296,34 +3299,44 @@ transformation&shape_representation_relationship"
         }
     }
 
-    /// A scaled operator is rejected, not silently read as identity: the
-    /// placement stays unset, the occurrence is recorded with its reason,
-    /// and the body walkers refuse the assembly.
+    /// A scaled operator carries the occurrence similarity: the child frame
+    /// is scaled about the origin before the rigid rotation/translation,
+    /// matching `p' = translation + scale * R * p`.
     #[test]
-    fn scaled_operators_are_rejected_not_silently_identified() {
-        let operators = vec![operator_entity(92, None, None, Some(2.0))];
+    fn scaled_operators_carry_similarity_placements() {
+        let operators = vec![
+            operator_entity(92, None, None, Some(2.0)),
+            operator_entity(99, None, None, Some(1.0)),
+        ];
         let entities = operator_assembly(&operators);
         let file = parse(&entities);
+        assert!(file.assembly().rejected_occurrences.is_empty());
         let occurrence = &file.assembly().occurrences[0];
-        assert!(occurrence.placement.is_none(), "scaled operator unset");
-        assert_eq!(
-            file.assembly().rejected_occurrences.get(&occurrence.id),
-            Some(&"scaled placement operator")
+        assert!(occurrence.placement.is_some(), "scaled operator resolved");
+        let transform = file.occurrence_transform(occurrence).expect("placement");
+        assert!((transform.scale - 2.0).abs() < 1e-12);
+        assert!((transform.rotation - Matrix3::identity()).norm() < 1e-12);
+        assert!((transform.translation - Vector3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        assert!(
+            (transform.point(Point3::new(1.0, 0.0, 0.0)) - Point3::new(12.0, 0.0, 0.0)).norm()
+                < 1e-12
         );
-        let error = file
+        let (wmin, wmax) = file.instantiated_bounds().expect("bounds");
+        assert!(
+            (wmin - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-9,
+            "{wmin:?}"
+        );
+        assert!(
+            (wmax - Point3::new(12.0, 2.0, 2.0)).norm() < 1e-9,
+            "{wmax:?}"
+        );
+        let bodies = file
             .instantiated_bodies(&ocad_math::Tolerances::spike())
-            .expect_err("scaled placement must refuse");
+            .unwrap();
+        assert_eq!(bodies.len(), 4);
         assert!(
-            error.to_string().contains("scaled placement operator"),
-            "{error}"
-        );
-        // The product-tree builder refuses the same way.
-        let error =
             crate::assembly_tree::assembly_product_tree(&file, &ocad_math::Tolerances::spike())
-                .expect_err("scaled placement must refuse the tree");
-        assert!(
-            error.to_string().contains("scaled placement operator"),
-            "{error}"
+                .is_ok()
         );
     }
 

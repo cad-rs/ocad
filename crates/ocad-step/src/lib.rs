@@ -58,7 +58,9 @@ pub use annotation::{
     TessellatedGeometricSetRecord, ViewVolumeRecord,
 };
 pub use annotation_write::{write_annotation_step, write_annotation_step_with_external};
-pub use assembly::{AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3};
+pub use assembly::{
+    AssemblyModel, InstancePlacement, OccurrenceRecord, ProductRecord, Rigid3, Similarity3,
+};
 pub use assembly_tree::assembly_product_tree;
 pub use brep::{
     BrepError, csg_body, extruded_area_solid_body, extruded_face_solid_body,

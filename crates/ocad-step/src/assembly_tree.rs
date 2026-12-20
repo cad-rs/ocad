@@ -97,13 +97,13 @@ fn build_definition(
             &occurrence.name
         };
         let child = build_definition(file, occurrence.child_definition, label, t, stack)?;
-        let transform = file
+        let similarity = file
             .occurrence_transform(occurrence)
-            .map(|r| r.to_math())
-            .unwrap_or_else(ocad_math::Rigid3::identity);
+            .unwrap_or_else(crate::assembly::Similarity3::identity);
         children.push(StepOccurrence {
             child,
-            transform,
+            transform: ocad_math::Rigid3::new(similarity.rotation, similarity.translation),
+            scale: similarity.scale,
             name: occurrence.name.clone(),
         });
     }

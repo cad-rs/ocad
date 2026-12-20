@@ -2253,7 +2253,7 @@ fn write_roundtrip_part(
 /// the transformed conservative bounds of the whole child subtree.
 struct OccurrenceFact {
     name: String,
-    transform: ocad_math::Rigid3,
+    transform: ocad_step::Similarity3,
     bounds: Option<(nalgebra::Point3<f64>, nalgebra::Point3<f64>)>,
 }
 
@@ -2277,8 +2277,7 @@ fn collect_facts(
         }
         let transform = file
             .occurrence_transform(occurrence)
-            .map(|r| r.to_math())
-            .unwrap_or_else(ocad_math::Rigid3::identity);
+            .unwrap_or_else(ocad_step::Similarity3::identity);
         let bounds = file
             .definition_bounds(occurrence.child_definition)
             .map(|(min, max)| {
@@ -2286,8 +2285,7 @@ fn collect_facts(
                     rotation: transform.rotation,
                     translation: transform.translation,
                 };
-                let (tmin, tmax) = assembly_transform.transform_bounds(&min, &max);
-                (tmin, tmax)
+                assembly_transform.transform_scaled_bounds(&min, &max, transform.scale)
             });
         out.push(OccurrenceFact {
             name: occurrence.name.clone(),
@@ -2320,7 +2318,8 @@ fn match_occurrence_facts(
             }
             let dr = candidate.transform.rotation - fact.transform.rotation;
             let dt = candidate.transform.translation - fact.transform.translation;
-            let mut distance = dr.norm() + dt.norm();
+            let ds = (candidate.transform.scale - fact.transform.scale).abs();
+            let mut distance = dr.norm() + dt.norm() + ds;
             match (fact.bounds, candidate.bounds) {
                 (Some((amin, amax)), Some((bmin, bmax))) => {
                     distance = distance.max((amin - bmin).norm()).max((amax - bmax).norm());

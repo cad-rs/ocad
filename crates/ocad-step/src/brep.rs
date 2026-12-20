@@ -7083,7 +7083,7 @@ impl MappedFile {
     fn walk_definition(
         &self,
         definition: u64,
-        transform: Option<ocad_math::Rigid3>,
+        transform: Option<crate::assembly::Similarity3>,
         t: &Tolerances,
         out: &mut Vec<Body>,
         stack: &mut Vec<u64>,
@@ -7095,9 +7095,10 @@ impl MappedFile {
             });
         }
         stack.push(definition);
-        // A placement that exists in the file but cannot be a rigid
-        // transform (a scaled or non-orthonormal cartesian operator) is
-        // refused here rather than placed at a silently wrong identity.
+        // A placement that exists in the file but cannot be a proper
+        // similarity (non-positive scale, non-orthonormal, or left-handed
+        // cartesian operator) is refused here rather than placed at a
+        // silently wrong identity.
         for occurrence in self.occurrences_of(definition) {
             if let Some(&reason) = self.assembly.rejected_occurrences.get(&occurrence.id) {
                 return Err(BrepError::Rejected {
@@ -7107,14 +7108,17 @@ impl MappedFile {
             }
         }
         for body in self.definition_bodies(definition, t)? {
-            out.push(match transform {
-                Some(tr) => transformed_body(&body, &tr),
-                None => body,
-            });
+            match transform {
+                Some(similarity) => {
+                    let rigid = similarity.rigid_part();
+                    out.push(replica_body(&body, &rigid, similarity.scale)?);
+                }
+                None => out.push(body),
+            }
         }
         for occurrence in self.occurrences_of(definition) {
-            let child = self.occurrence_transform(occurrence).map(|r| r.to_math());
-            let combined = compose_rigid(transform.as_ref(), child.as_ref());
+            let child = self.occurrence_transform(occurrence);
+            let combined = compose_similarity(transform, child);
             self.walk_definition(occurrence.child_definition, combined, t, out, stack)?;
         }
         stack.pop();
@@ -7122,18 +7126,15 @@ impl MappedFile {
     }
 }
 
-fn compose_rigid(
-    outer: Option<&ocad_math::Rigid3>,
-    inner: Option<&ocad_math::Rigid3>,
-) -> Option<ocad_math::Rigid3> {
+fn compose_similarity(
+    outer: Option<crate::assembly::Similarity3>,
+    inner: Option<crate::assembly::Similarity3>,
+) -> Option<crate::assembly::Similarity3> {
     match (outer, inner) {
         (None, None) => None,
-        (Some(o), None) => Some(*o),
-        (None, Some(i)) => Some(*i),
-        (Some(o), Some(i)) => Some(ocad_math::Rigid3::new(
-            o.rotation * i.rotation,
-            o.translation + o.rotation * i.translation,
-        )),
+        (Some(o), None) => Some(o),
+        (None, Some(i)) => Some(i),
+        (Some(o), Some(i)) => Some(o.compose(i)),
     }
 }
 

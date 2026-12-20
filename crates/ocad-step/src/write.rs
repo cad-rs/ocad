@@ -220,14 +220,17 @@ impl StepProduct {
     }
 }
 
-/// One child occurrence: a child product and the rigid transform that maps
-/// its frame into the parent product's frame.
+/// One child occurrence: a child product and the similarity transform that
+/// maps its frame into the parent product's frame.
 #[derive(Debug, Clone)]
 pub struct StepOccurrence {
     /// The child product.
     pub child: StepProduct,
-    /// Child-local frame to parent-frame transform.
+    /// Child-local frame to parent-frame rigid part (rotation and
+    /// translation), applied after the positive uniform scale.
     pub transform: Rigid3,
+    /// Positive uniform scale applied before `transform`.
+    pub scale: f64,
     /// Occurrence label written as the usage occurrence's name; an empty
     /// label falls back to the child product's name.
     pub name: String,
@@ -285,8 +288,10 @@ pub fn write_parts(parts: &[StepPart], options: &StepWriteOptions) -> Result<Str
 ///
 /// Every node becomes its own `PRODUCT`/`PRODUCT_DEFINITION` with a shape
 /// representation; each child occurrence carries a
-/// `NEXT_ASSEMBLY_USAGE_OCCURRENCE`, a `PRODUCT_DEFINITION_SHAPE` and an
-/// `ITEM_DEFINED_TRANSFORMATION` placement. Geometry is written once per
+/// `NEXT_ASSEMBLY_USAGE_OCCURRENCE`, a `PRODUCT_DEFINITION_SHAPE` and a
+/// rigid `ITEM_DEFINED_TRANSFORMATION` placement (or a Cartesian
+/// transformation operator when the occurrence has a non-unit scale).
+/// Geometry is written once per
 /// part, in the part's own frame; occurrences carry the placement. Children
 /// whose [`StepProduct::share_key`] repeats reuse the already-written chain
 /// and representation, so a shared definition's geometry appears once in the
@@ -345,6 +350,23 @@ fn product_tolerance(product: &StepProduct) -> f64 {
         worst = worst.max(product_tolerance(&child.child));
     }
     worst
+}
+
+/// A placement carried by the parent representation: a rigid placement axis
+/// wrapped by `ITEM_DEFINED_TRANSFORMATION`, or a similarity operator used
+/// directly as the transformation.
+#[derive(Debug, Clone, Copy)]
+enum PlacementTarget {
+    Axis(u64),
+    Operator(u64),
+}
+
+impl PlacementTarget {
+    fn id(self) -> u64 {
+        match self {
+            Self::Axis(id) | Self::Operator(id) => id,
+        }
+    }
 }
 
 /// A product node after its chain, representation and placement axes exist.
@@ -510,12 +532,12 @@ impl Context {
                 }
                 None => self.write_product(&child.child, true)?,
             };
-            let placement = self.placement_axis(child.transform)?;
+            let placement = self.placement_target(child.transform, child.scale)?;
             children.push((written, placement, child.name.clone()));
         }
         let (_, definition) = self.product_chain(&product.name)?;
         for (_, placement, _) in &children {
-            items.push(*placement);
+            items.push(placement.id());
         }
         let representation = self.representation(&items, &solid_items, &surface_items);
         let shape = self
@@ -750,7 +772,7 @@ impl Context {
         parent: u64,
         parent_rep: u64,
         child: &WrittenProduct,
-        placement: u64,
+        placement: PlacementTarget,
         label: &str,
     ) -> Result<(), WriteError> {
         self.occurrence_count += 1;
@@ -767,9 +789,12 @@ impl Context {
         let occurrence_shape = self
             .builder
             .add(format!("PRODUCT_DEFINITION_SHAPE('Placement','',#{nauo})"));
-        let transformation = self.builder.add(format!(
-            "ITEM_DEFINED_TRANSFORMATION('','',#{origin},#{placement})"
-        ));
+        let transformation = match placement {
+            PlacementTarget::Axis(axis) => self.builder.add(format!(
+                "ITEM_DEFINED_TRANSFORMATION('','',#{origin},#{axis})"
+            )),
+            PlacementTarget::Operator(operator) => operator,
+        };
         let relationship = self.builder.add(format!(
             "(REPRESENTATION_RELATIONSHIP('','',#{},#{parent_rep}) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{transformation}) SHAPE_REPRESENTATION_RELATIONSHIP())",
             child.representation
@@ -780,13 +805,37 @@ impl Context {
         Ok(())
     }
 
-    /// The axis placement carrying a rigid transform: the rotation's image
-    /// of the child frame's axes at the translation.
-    fn placement_axis(&mut self, transform: Rigid3) -> Result<u64, WriteError> {
-        let origin = Point3::from(transform.translation);
-        let z = transform.rotation * Vector3::new(0.0, 0.0, 1.0);
-        let x = transform.rotation * Vector3::new(1.0, 0.0, 0.0);
-        self.builder.axis2(origin, z, x)
+    /// The placement carrying one occurrence similarity: a rigid axis for
+    /// scale one, or a transformation operator when the scale differs.
+    fn placement_target(
+        &mut self,
+        transform: Rigid3,
+        scale: f64,
+    ) -> Result<PlacementTarget, WriteError> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(WriteError::Invalid("occurrence scale must be positive"));
+        }
+        if (scale - 1.0).abs() <= 1e-9 {
+            let origin = Point3::from(transform.translation);
+            let z = transform.rotation * Vector3::new(0.0, 0.0, 1.0);
+            let x = transform.rotation * Vector3::new(1.0, 0.0, 0.0);
+            return self.builder.axis2(origin, z, x).map(PlacementTarget::Axis);
+        }
+        let origin = self.builder.point(Point3::from(transform.translation))?;
+        let x = self
+            .builder
+            .direction(transform.rotation * Vector3::new(1.0, 0.0, 0.0))?;
+        let y = self
+            .builder
+            .direction(transform.rotation * Vector3::new(0.0, 1.0, 0.0))?;
+        let z = self
+            .builder
+            .direction(transform.rotation * Vector3::new(0.0, 0.0, 1.0))?;
+        let factor = self.builder.real(scale)?;
+        let operator = self.builder.add(format!(
+            "CARTESIAN_TRANSFORMATION_OPERATOR_3D('',#{x},#{y},#{origin},{factor},#{z})"
+        ));
+        Ok(PlacementTarget::Operator(operator))
     }
 
     fn style_items(
@@ -3939,6 +3988,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     nalgebra::Matrix3::identity(),
                     nalgebra::Vector3::new(5.0, 0.0, 0.0),
                 ),
+                scale: 1.0,
                 name: String::new(),
             }],
         };
@@ -3980,6 +4030,60 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         assert!((xs[1] - 7.0).abs() < 1e-9, "child min x {}", xs[1]);
     }
 
+    #[test]
+    fn writes_scaled_occurrence_similarity_and_reads_back_scaled_body() {
+        let body = box_solid([0.0, 0.0, 0.0], 1.0, 1.0, 1.0).unwrap();
+        let root = StepProduct {
+            name: "asm".to_string(),
+            share_key: None,
+            parts: Vec::new(),
+            children: vec![StepOccurrence {
+                child: StepProduct::from_parts("part", vec![StepPart::from(&body)]),
+                transform: Rigid3::new(
+                    nalgebra::Matrix3::identity(),
+                    nalgebra::Vector3::new(10.0, 0.0, 0.0),
+                ),
+                scale: 2.0,
+                name: String::new(),
+            }],
+        };
+        let text = write_assembly(&root, &StepWriteOptions::default()).unwrap();
+        assert!(
+            text.contains("CARTESIAN_TRANSFORMATION_OPERATOR_3D("),
+            "scaled occurrence was flattened:\n{text}"
+        );
+        let file = parse_step_text(&text);
+        assert_eq!(file.assembly.occurrences.len(), 1);
+        let occurrence = &file.assembly.occurrences[0];
+        let transform = file
+            .occurrence_transform(occurrence)
+            .expect("scaled occurrence transform");
+        assert!((transform.scale - 2.0).abs() < 1e-12);
+        assert!((transform.translation - nalgebra::Vector3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        let (min, max) = file.instantiated_bounds().unwrap();
+        assert!(
+            (min - nalgebra::Point3::new(10.0, 0.0, 0.0)).norm() < 1e-9,
+            "{min:?}"
+        );
+        assert!(
+            (max - nalgebra::Point3::new(12.0, 2.0, 2.0)).norm() < 1e-9,
+            "{max:?}"
+        );
+        let bodies = file.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let tree = crate::assembly_tree::assembly_product_tree(&file, &Tolerances::spike())
+            .unwrap()
+            .unwrap();
+        assert_eq!(tree.children.len(), 1);
+        assert!((tree.children[0].scale - 2.0).abs() < 1e-12);
+        let written = write_assembly(&tree, &StepWriteOptions::default()).unwrap();
+        let back = parse_step_text(&written);
+        let back_transform = back
+            .occurrence_transform(&back.assembly.occurrences[0])
+            .unwrap();
+        assert!((back_transform.scale - 2.0).abs() < 1e-12);
+    }
+
     fn parse_step_text(text: &str) -> crate::geom::MappedFile {
         let mut driver = Driver::new();
         let mut mapper = GeometryMapper::new();
@@ -4011,6 +4115,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                         nalgebra::Matrix3::identity(),
                         nalgebra::Vector3::new(0.0, 0.0, 0.0),
                     ),
+                    scale: 1.0,
                     name: String::new(),
                 },
                 StepOccurrence {
@@ -4019,6 +4124,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                         nalgebra::Matrix3::identity(),
                         nalgebra::Vector3::new(10.0, 0.0, 0.0),
                     ),
+                    scale: 1.0,
                     name: String::new(),
                 },
             ],
@@ -4059,6 +4165,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                 StepOccurrence {
                     child: StepProduct::from_parts("lower", vec![StepPart::from(&a)]),
                     transform: Rigid3::identity(),
+                    scale: 1.0,
                     name: String::new(),
                 },
                 StepOccurrence {
@@ -4067,6 +4174,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                         nalgebra::Matrix3::identity(),
                         nalgebra::Vector3::new(0.0, 0.0, 5.0),
                     ),
+                    scale: 1.0,
                     name: String::new(),
                 },
             ],
@@ -4486,6 +4594,7 @@ ENDSEC;\nEND-ISO-10303-21;\n";
                     nalgebra::Matrix3::identity(),
                     nalgebra::Vector3::new(5.0, 0.0, 0.0),
                 ),
+                scale: 1.0,
                 name: String::new(),
             }],
         };
