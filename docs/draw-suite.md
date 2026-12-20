@@ -522,3 +522,16 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
 - **结果**: 上一轮 106 ok / 106 failed / 12 skipped -> 本轮 **109 ok / 103 failed /
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过
   `B1`、`D3`、`F7`；与前一轮报告 diff 无回归。
+
+## 26. 2026-12-20 第二十二轮: 三棱角补片的退化极点边与折叠邻边插入修正
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **极点退化边折叠** (`ocad-modeling/src/blend.rs::try_blend_trihedral_corner`):
+  未选边复制时，若退化/闭合边端点位于被替换的角部或自由端点，将其记入
+  `collapsed_edges` 并跳过重建；第三面环插入端弧时跳过折叠边查找下一条
+  从自由端点出发的非折叠边，保证球面楔体极点处的面环连通（E2）。
+- **测试**: 新增 E2 回归测试（面积 137076）；`ocad-draw --lib blend` 17→18 passed。
+- **结果**: 上一轮 109 ok / 103 failed / 12 skipped -> 本轮 **110 ok / 102 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1)。新增通过 `E2`；
+  与前一轮报告 diff 无回归。

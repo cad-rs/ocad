@@ -13317,6 +13317,12 @@ fn try_blend_trihedral_corner(
             .edge_start(old_edge)
             .ok_or(BlendError::Missing)?;
         let old_end = body.topo().edge_end(old_edge).ok_or(BlendError::Missing)?;
+        if (geometry.degenerated || old_start == old_end)
+            && (skipped_vertices.contains(&old_start) || skipped_vertices.contains(&old_end))
+        {
+            collapsed_edges.insert(old_edge);
+            continue;
+        }
         if geometry.degenerated {
             let new_start = vertex_map[old_start.0 as usize].ok_or(BlendError::Missing)?;
             let _ = old_end;
@@ -13513,7 +13519,6 @@ fn try_blend_trihedral_corner(
                     if collapsed_edges.contains(&edge_use.edge) {
                         continue;
                     }
-                    let next_use = &old_loop.uses[(index + 1) % n_uses];
                     let edge_end = body.topo().edge_end(edge_use.edge);
                     let edge_start = body.topo().edge_start(edge_use.edge);
                     let directed_end = if edge_use.sense.is_forward() {
@@ -13521,16 +13526,30 @@ fn try_blend_trihedral_corner(
                     } else {
                         edge_start
                     };
-                    let next_start = body.topo().edge_start(next_use.edge);
-                    let next_end = body.topo().edge_end(next_use.edge);
-                    let next_directed_start = if next_use.sense.is_forward() {
-                        next_start
-                    } else {
-                        next_end
-                    };
-                    if directed_end != Some(v) || next_directed_start != Some(v) {
+                    if directed_end != Some(v) {
                         continue;
                     }
+                    let mut next_use = None;
+                    for step in 1..=n_uses {
+                        let candidate = &old_loop.uses[(index + step) % n_uses];
+                        if collapsed_edges.contains(&candidate.edge) {
+                            continue;
+                        }
+                        let candidate_start = body.topo().edge_start(candidate.edge);
+                        let candidate_end = body.topo().edge_end(candidate.edge);
+                        let directed_start = if candidate.sense.is_forward() {
+                            candidate_start
+                        } else {
+                            candidate_end
+                        };
+                        if directed_start == Some(v) {
+                            next_use = Some(candidate);
+                            break;
+                        }
+                    }
+                    let Some(next_use) = next_use else {
+                        continue;
+                    };
                     let side_prev = if data.side_edges[0] == Some(edge_use.edge) {
                         0usize
                     } else if data.side_edges[1] == Some(edge_use.edge) {

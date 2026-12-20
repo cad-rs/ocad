@@ -1223,6 +1223,66 @@ mod tests {
         );
     }
 
+    /// A sphere wedge reaching a pole has a collapsed pole edge at the free
+    /// end of the axis edge; the trihedral corner blend skips that collapsed
+    /// edge in the pole face loop and inserts its end arc there.
+    #[test]
+    fn sphere_pole_wedge_trihedral_corner_fillet_matches_reference_area() {
+        let mut s = Session::new();
+        crate::shapes::psphere(
+            &mut s,
+            &[
+                "s".into(),
+                "15".into(),
+                "-90".into(),
+                "60".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::trotate(
+            &mut s,
+            &[
+                "s".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "0".into(),
+                "1".into(),
+                "90".into(),
+            ],
+        )
+        .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "E".into()]).unwrap();
+        blend(
+            &mut s,
+            &[
+                "result".into(),
+                "s".into(),
+                "10".into(),
+                "s_7".into(),
+                "10".into(),
+                "s_6".into(),
+                "10".into(),
+                "s_5".into(),
+            ],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 137076.0).abs() < 137076.0 * 1.0e-3,
+            "area={area} expected 137076"
+        );
+    }
+
     /// Sequential blends on adjacent box edges select the residual trimmed
     /// segment on the original support line after the first blend.
     #[test]
