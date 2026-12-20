@@ -23,10 +23,17 @@ fn find_target_edge(body: &Body, edge_shape: &Body) -> Option<ocad_topo::EdgeId>
     let p0 = source.curve.point(source_range.0).ok()?;
     let p1 = source.curve.point(source_range.1).ok()?;
     let topo = body.topo();
+    let same_kind = |curve: &Curve3| -> bool {
+        match (curve_kind(&source.curve), curve_kind(curve)) {
+            (CurveKind::Trimmed, _) | (_, CurveKind::Trimmed) => true,
+            (a, b) => a == b,
+        }
+    };
     let matches_endpoints = |a: &Point3<f64>, b: &Point3<f64>| {
         ((*a - p0).norm() <= 1.0e-6 && (*b - p1).norm() <= 1.0e-6)
             || ((*a - p1).norm() <= 1.0e-6 && (*b - p0).norm() <= 1.0e-6)
     };
+    let mut endpoint_fallback = None;
     for i in 0..topo.len_edges() as u32 {
         let id = ocad_topo::EdgeId(i);
         let g = body.edge(id).ok()?;
@@ -34,7 +41,10 @@ fn find_target_edge(body: &Body, edge_shape: &Body) -> Option<ocad_topo::EdgeId>
             continue;
         };
         if matches_endpoints(&a, &b) {
-            return Some(id);
+            if same_kind(&g.curve) {
+                return Some(id);
+            }
+            endpoint_fallback.get_or_insert(id);
         }
     }
     // A previous blend in the same command may trim the selected edge to a
@@ -157,7 +167,31 @@ fn find_target_edge(body: &Body, edge_shape: &Body) -> Option<ocad_topo::EdgeId>
         }
     }
     let _ = source_range;
-    best.map(|(_, id)| id)
+    best.map(|(_, id)| id).or(endpoint_fallback)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CurveKind {
+    Line,
+    Circle,
+    Ellipse,
+    Parabola,
+    Hyperbola,
+    Spline,
+    Trimmed,
+}
+
+fn curve_kind(curve: &Curve3) -> CurveKind {
+    match curve {
+        Curve3::Line(_) => CurveKind::Line,
+        Curve3::Circle(_) => CurveKind::Circle,
+        Curve3::Ellipse(_) => CurveKind::Ellipse,
+        Curve3::Parabola(_) => CurveKind::Parabola,
+        Curve3::Hyperbola(_) => CurveKind::Hyperbola,
+        Curve3::Spline(_) => CurveKind::Spline,
+        Curve3::Trimmed(_) => CurveKind::Trimmed,
+        Curve3::Offset(_) => CurveKind::Trimmed,
+    }
 }
 
 fn face_center(body: &Body, face: ocad_topo::FaceId) -> Option<Vector3<f64>> {

@@ -333,3 +333,15 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (无回归; `F6` 保持通过，`J6/J7` 现选到参考曲线 rim 边，`F7`
   推进到面积差，剩余阻塞为曲线边/相邻曲面几何本身)。
 
+## 16. 2026-12-20 第十二轮: 目标边匹配优先同曲线类型
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **同类型优先端点匹配** (`ocad-draw/src/blend.rs::find_target_edge`): 精确端点
+  匹配优先返回与源边曲线类型相同的目标边 (Trimmed/Offset 通配)，其他曲线类型
+  的端点命中仅作最后回退，修复闭合轮廓中直线边与样条/椭圆边共享两端点时的
+  误选；保留直线残段与圆弧残弧匹配顺序。
+- **测试**: `ocad-draw --lib` 173 passed。
+- **结果**: 第十一轮 85 ok / 129 failed / 12 skipped -> 本轮 **85 ok / 129 failed /
+  12 skipped** (无回归；`G3` 从选错曲线边推进到正确 top line 边及面积差)。
+
