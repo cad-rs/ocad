@@ -384,7 +384,7 @@ fn blend_dispatch(
     if let Some(result) = try_blend_apex_cone_rim(body, edges, spec, t)? {
         return Ok(result);
     }
-    if let Some(result) = try_blend_hole_rim(body, edges, spec, t)? {
+    if let Some(result) = try_blend_hole_rims(body, edges, spec, t)? {
         return Ok(result);
     }
     blend_planar(body, edges, spec, t)
@@ -1411,6 +1411,107 @@ fn build_apex_cone_rim_blend(
     Ok(b.build())
 }
 
+fn try_blend_hole_rims(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    if selected.len() == 1 {
+        let Some(&edge) = selected.iter().next() else {
+            return Ok(None);
+        };
+        return try_blend_hole_rim(body, &[edge], spec, t);
+    }
+    let scale = scale_of(body);
+    let tol = match_tol(t, scale);
+    let mut sources = Vec::with_capacity(selected.len());
+    for &edge in &selected {
+        let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
+        if geometry.degenerated {
+            return Ok(None);
+        }
+        let Curve3::Circle(circle) = &geometry.curve else {
+            return Ok(None);
+        };
+        let start = body.topo().edge_start(edge).ok_or(BlendError::Missing)?;
+        let end = body.topo().edge_end(edge).ok_or(BlendError::Missing)?;
+        if start != end
+            || ((geometry.range.1 - geometry.range.0) - std::f64::consts::TAU).abs() > 1.0e-6
+        {
+            return Ok(None);
+        }
+        sources.push((
+            circle.center(),
+            circle.normal(),
+            circle.radius(),
+            body.point(start).map_err(|_| BlendError::Missing)?,
+        ));
+    }
+    let first = *selected.iter().next().ok_or(BlendError::Missing)?;
+    let Some(mut result) = try_blend_hole_rim(body, &[first], spec, t)? else {
+        return Ok(None);
+    };
+    for &(center, normal, radius, start_point) in sources.iter().skip(1) {
+        let Some(mapped) = find_hole_rim_edge(&result, center, normal, radius, start_point, tol)
+        else {
+            return Err(BlendError::InvalidResult(
+                "a selected hole rim was lost during the local rebuild".to_string(),
+            ));
+        };
+        let Some(next) = try_blend_hole_rim(&result, &[mapped], spec, t)? else {
+            return Err(BlendError::Unsupported(
+                "not all selected edges are cylindrical hole rims".to_string(),
+            ));
+        };
+        result = next;
+    }
+    Ok(Some(result))
+}
+
+fn find_hole_rim_edge(
+    body: &Body,
+    center: Point3<f64>,
+    normal: Vector3<f64>,
+    radius: f64,
+    start_point: Point3<f64>,
+    tol: f64,
+) -> Option<EdgeId> {
+    for i in 0..body.topo().len_edges() {
+        let edge = EdgeId(i as u32);
+        let Ok(geometry) = body.edge(edge) else {
+            continue;
+        };
+        if geometry.degenerated {
+            continue;
+        }
+        let Curve3::Circle(circle) = &geometry.curve else {
+            continue;
+        };
+        if (circle.center() - center).norm() > tol
+            || (circle.radius() - radius).abs() > tol
+            || circle.normal().dot(&normal).abs() < 1.0 - 1.0e-7
+        {
+            continue;
+        }
+        let start = body.topo().edge_start(edge);
+        let end = body.topo().edge_end(edge);
+        let (Some(start), Some(end)) = (start, end) else {
+            continue;
+        };
+        let (Ok(a), Ok(b)) = (body.point(start), body.point(end)) else {
+            continue;
+        };
+        if (a - start_point).norm() <= tol || (b - start_point).norm() <= tol {
+            return Some(edge);
+        }
+    }
+    None
+}
 fn try_blend_hole_rim(
     body: &Body,
     edges: &[EdgeId],
@@ -6012,5 +6113,45 @@ mod hole_rim_tests {
             Surface::Cone(_) | Surface::Cylinder(_)
         )));
         assert!(fillet(&body, &[rim], 5.0, &t).is_err());
+    }
+    fn bottom_hole_rim(body: &Body) -> EdgeId {
+        for i in 0..body.topo().len_edges() {
+            let edge = EdgeId(i as u32);
+            let Ok(geometry) = body.edge(edge) else {
+                continue;
+            };
+            let Curve3::Circle(circle) = &geometry.curve else {
+                continue;
+            };
+            let center = circle.center();
+            if (center.x - 5.0).abs() < 1.0e-6
+                && (center.y - 5.0).abs() < 1.0e-6
+                && center.z.abs() < 1.0e-6
+                && (circle.radius() - 2.0).abs() < 1.0e-6
+            {
+                return edge;
+            }
+        }
+        panic!("bottom hole rim edge not found");
+    }
+
+    #[test]
+    fn both_hole_rims_selected_in_one_call_exact_volume() {
+        let t = Tolerances::spike();
+        let body = box_with_hole();
+        let top = top_hole_rim(&body);
+        let bottom = bottom_hole_rim(&body);
+        let original = 400.0 - std::f64::consts::PI * 16.0;
+        let r = 0.5;
+        let both = fillet(&body, &[top, bottom], r, &t).unwrap();
+        let expected = original - 2.0 * hole_fillet_removed(2.0, r);
+        let got = volume(&both, &t);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "both hole rims vol={got} expected={expected}"
+        );
+        assert_eq!(both.topo().len_vertices(), body.topo().len_vertices() + 2);
+        assert_eq!(both.topo().len_edges(), body.topo().len_edges() + 4);
+        assert_eq!(both.topo().len_faces(), body.topo().len_faces() + 2);
     }
 }
