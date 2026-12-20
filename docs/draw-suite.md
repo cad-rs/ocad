@@ -592,3 +592,19 @@ cargo xtask draw-corpus diff --before <before.json> --after <after.json>
   12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
   下 `stock_divergence=2` 不变)。新增通过 `N3`、`N9`、`P6`；与前一轮报告 diff 3 个
   fail→ok，C7/H4/Y1 无回归。
+
+## 30. 2026-12-21 第二十六轮: 自由端延伸边沿圆弧载体延伸与双圆柱棱圆角
+
+改动与重跑 `blend/simple`（226 例）结果:
+
+- **延伸边曲线载体** (`extension_edge_curve`): 自由端扩展接触根据邻边载体生成
+  直线或同圆圆弧延伸边；负扫角时翻转圆框架 y 轴并取反参数以保持正参数区间。
+  三棱角与单直棱可展圆角统一使用该辅助函数，单直棱处理器记录 `side_edges`。
+- **修复**: `P4` 双圆柱交线直棱圆角的扩展边此前用弦线切过圆柱面，改为沿圆弧
+  载体延伸后面积 61058.6 与参考一致。
+- **测试**: `ocad-draw --lib blend` 24→25 passed（新增 P4 数据集回归，无数据集
+  时跳过）；`ocad-topoalgo --lib` 90 passed、`ocad-step --lib` 344 passed。
+- **结果**: 上一轮 119 ok / 93 failed / 12 skipped -> 本轮 **120 ok / 92 failed /
+  12 skipped** (command=11: pipe 10 + encoderegularity 1; data=1; corrected profile
+  下 `stock_divergence=2` 不变)。新增通过 `P4`；与前一轮报告 diff 1 个 fail→ok，
+  无回归。

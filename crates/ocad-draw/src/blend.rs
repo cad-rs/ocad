@@ -1834,4 +1834,39 @@ mod tests {
             "area={area} expected 64521.3"
         );
     }
+
+    /// A restored two-cylinder corner edge: the extended rail ends on a
+    /// circular adjacent edge, so the extension edge follows that circle
+    /// carrier instead of cutting a chord across the cylinder face.
+    #[test]
+    fn restored_cylinder_corner_fillet_extends_along_circular_edge() {
+        let Some(root) = crate::corpus::data_root() else {
+            return;
+        };
+        let path = root.join("brep").join("CFI_i1234fis.rle");
+        if !path.exists() {
+            return;
+        }
+        let mut s = Session::new();
+        crate::restore::restore(&mut s, &[path.to_string_lossy().into_owned(), "s".into()])
+            .unwrap();
+        crate::transform::tscale(
+            &mut s,
+            &["s".into(), "0".into(), "0".into(), "0".into(), "10".into()],
+        )
+        .unwrap();
+        explode(&mut s, &["s".into(), "e".into()]).unwrap();
+        blend(
+            &mut s,
+            &["result".into(), "s".into(), "5".into(), "s_3".into()],
+        )
+        .unwrap();
+        let body = s.shape("result").unwrap();
+        let area =
+            ocad_topoalgo::solid_area(&body, ocad_topo::SolidId(0), &crate::bodies::t()).unwrap();
+        assert!(
+            (area - 61058.6).abs() < 61058.6 * 1.0e-3,
+            "area={area} expected 61058.6"
+        );
+    }
 }

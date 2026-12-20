@@ -11801,6 +11801,86 @@ fn edge_contact_extends_curve(
     }
 }
 
+fn extension_edge_curve(
+    curve: &Curve3,
+    start: Point3<f64>,
+    end: Point3<f64>,
+    start_t: f64,
+    other_t: f64,
+    tol: f64,
+) -> Option<(Curve3, (f64, f64))> {
+    match curve {
+        Curve3::Line(_) => {
+            let delta = end - start;
+            let length = delta.norm();
+            if !length.is_finite() || length <= tol {
+                return None;
+            }
+            let line = Line3::try_new(start, delta / length).ok()?;
+            Some((Curve3::Line(line), (0.0, length)))
+        }
+        Curve3::Circle(circle) => {
+            let rel_start = start - circle.center();
+            let rel_end = end - circle.center();
+            if (rel_start.norm() - circle.radius()).abs() > 10.0 * tol
+                || (rel_end.norm() - circle.radius()).abs() > 10.0 * tol
+            {
+                return None;
+            }
+            let start_angle = ocad_math::deterministic::atan2(
+                rel_start.dot(&circle.y_dir()),
+                rel_start.dot(&circle.x_dir()),
+            );
+            let end_angle = ocad_math::deterministic::atan2(
+                rel_end.dot(&circle.y_dir()),
+                rel_end.dot(&circle.x_dir()),
+            );
+            let mut delta = end_angle - start_angle;
+            while delta > std::f64::consts::PI {
+                delta -= std::f64::consts::TAU;
+            }
+            while delta < -std::f64::consts::PI {
+                delta += std::f64::consts::TAU;
+            }
+            if delta.abs() <= tol {
+                return None;
+            }
+            if delta * (other_t - start_t) > 0.0 {
+                delta = if delta > 0.0 {
+                    delta - std::f64::consts::TAU
+                } else {
+                    delta + std::f64::consts::TAU
+                };
+            }
+            let reached = Curve3::Circle(circle.clone())
+                .point(start_angle + delta)
+                .ok()?;
+            if (reached - end).norm() > 10.0 * tol {
+                return None;
+            }
+            if delta > 0.0 {
+                Some((
+                    Curve3::Circle(circle.clone()),
+                    (start_angle, start_angle + delta),
+                ))
+            } else {
+                let flipped = Circle3::try_new(
+                    circle.center(),
+                    circle.x_dir(),
+                    -circle.y_dir(),
+                    circle.radius(),
+                )
+                .ok()?;
+                Some((
+                    Curve3::Circle(flipped),
+                    (-start_angle, -start_angle - delta),
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
 fn trimmed_edge_parameter(
     curve: &Curve3,
     old_t: f64,
@@ -13083,7 +13163,7 @@ enum CornerStrip {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum TrihedralCornerContactKind {
     Trimmed,
     Extended,
@@ -14038,19 +14118,38 @@ fn try_blend_trihedral_corner(
                 continue;
             }
             let contact_point = data.contacts[data.free_end][side];
-            let delta = contact_point - old_point;
-            let length = delta.norm();
-            if !length.is_finite() || length <= tol {
+            let incident = data.side_edges[side].ok_or(BlendError::Missing)?;
+            let incident_geometry = body.edge(incident).map_err(|_| BlendError::Missing)?;
+            let curve_start_pt = incident_geometry
+                .curve
+                .point(incident_geometry.range.0)
+                .map_err(|_| BlendError::Missing)?;
+            let curve_end_pt = incident_geometry
+                .curve
+                .point(incident_geometry.range.1)
+                .map_err(|_| BlendError::Missing)?;
+            let (start_t, other_t) = if (old_point - curve_start_pt).norm() <= 10.0 * tol {
+                (incident_geometry.range.0, incident_geometry.range.1)
+            } else if (old_point - curve_end_pt).norm() <= 10.0 * tol {
+                (incident_geometry.range.1, incident_geometry.range.0)
+            } else {
                 return Ok(None);
-            }
-            let line = Line3::try_new(old_point, delta / length).map_err(|_| {
-                BlendError::Degenerate("degenerate corner extension line".to_string())
-            })?;
+            };
+            let Some((curve, range)) = extension_edge_curve(
+                &incident_geometry.curve,
+                old_point,
+                contact_point,
+                start_t,
+                other_t,
+                tol,
+            ) else {
+                return Ok(None);
+            };
             extension_edges[edge_index][side] = Some(
                 builder
                     .add_edge(
-                        Curve3::Line(line),
-                        (0.0, length),
+                        curve,
+                        range,
                         old_vertex,
                         contact_vertices[edge_index][data.free_end][side],
                         t,
@@ -15683,6 +15782,7 @@ fn try_blend_developable_line(
     let mut contact_points: [[Option<Point3<f64>>; 2]; 2] = [[None; 2]; 2];
     let mut contact_kinds: [[TrihedralCornerContactKind; 2]; 2] =
         [[TrihedralCornerContactKind::Trimmed; 2]; 2];
+    let mut side_edges: [[Option<EdgeId>; 2]; 2] = [[None; 2]; 2];
     let mut new_contact_vertices: [[Option<VertexId>; 2]; 2] = [[None; 2]; 2];
     for &(vertex, _point, end_index) in &endpoints {
         let incident_edges_all = body
@@ -15802,6 +15902,7 @@ fn try_blend_developable_line(
                 point
             };
             contact_points[end_index][face_index] = Some(contact_point);
+            side_edges[end_index][face_index] = Some(e);
             let far_endpoint = if body.topo().edge_start(e) == Some(vertex) {
                 body.topo().edge_end(e)
             } else if body.topo().edge_end(e) == Some(vertex) {
@@ -15939,19 +16040,38 @@ fn try_blend_developable_line(
                 continue;
             }
             let contact_point = contact_points[end_index][face_index].ok_or(BlendError::Missing)?;
-            let delta = contact_point - old_point;
-            let length = delta.norm();
-            if !length.is_finite() || length <= tol {
+            let incident = side_edges[end_index][face_index].ok_or(BlendError::Missing)?;
+            let incident_geometry = body.edge(incident).map_err(|_| BlendError::Missing)?;
+            let curve_start_pt = incident_geometry
+                .curve
+                .point(incident_geometry.range.0)
+                .map_err(|_| BlendError::Missing)?;
+            let curve_end_pt = incident_geometry
+                .curve
+                .point(incident_geometry.range.1)
+                .map_err(|_| BlendError::Missing)?;
+            let (start_t, other_t) = if (old_point - curve_start_pt).norm() <= 10.0 * tol {
+                (incident_geometry.range.0, incident_geometry.range.1)
+            } else if (old_point - curve_end_pt).norm() <= 10.0 * tol {
+                (incident_geometry.range.1, incident_geometry.range.0)
+            } else {
                 return Ok(None);
-            }
-            let line = Line3::try_new(old_point, delta / length).map_err(|_| {
-                BlendError::Degenerate("degenerate blend extension line".to_string())
-            })?;
+            };
+            let Some((curve, range)) = extension_edge_curve(
+                &incident_geometry.curve,
+                old_point,
+                contact_point,
+                start_t,
+                other_t,
+                tol,
+            ) else {
+                return Ok(None);
+            };
             extension_edges[end_index][face_index] = Some(
                 builder
                     .add_edge(
-                        Curve3::Line(line),
-                        (0.0, length),
+                        curve,
+                        range,
                         mapped_old,
                         new_contact_vertices[end_index][face_index].ok_or(BlendError::Missing)?,
                         t,
