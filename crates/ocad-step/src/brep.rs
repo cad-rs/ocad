@@ -349,13 +349,18 @@ fn assemble_edge(
             u2,
             sense,
         }) => {
-            let (mut t0, mut t1) = match (
-                project_mapped_curve(basis, p0),
-                project_mapped_curve(basis, p1),
-            ) {
-                (Some(a), Some(b)) => (a, b),
-                _ => return Err(BrepError::Unmapped("edge curve")),
-            };
+            let mut projection = basis.as_ref();
+            while let MappedCurve::Trimmed { basis, .. } = projection {
+                projection = basis;
+            }
+            let projection_curve =
+                mapped_curve_to_curve3(projection).ok_or(BrepError::Unmapped("edge curve"))?;
+            let lo = u1.min(*u2);
+            let hi = u1.max(*u2);
+            let mut t0 = crate::geom::project_curve3_in_range(&projection_curve, p0, lo, hi)
+                .ok_or(BrepError::Unmapped("edge curve"))?;
+            let mut t1 = crate::geom::project_curve3_in_range(&projection_curve, p1, lo, hi)
+                .ok_or(BrepError::Unmapped("edge curve"))?;
             let mut sv = forward_start;
             let mut ev = forward_end;
             if t0 > t1 {
@@ -9699,6 +9704,44 @@ ENDSEC;\nEND-ISO-10303-21;\n",
             assert!((assembled.range.1 - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
             assert!(assembled.gap < 1e-12);
         }
+    }
+
+    #[test]
+    fn trimmed_circle_edge_range_stays_inside_the_trim_window() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CIRCLE('',#4,1.);\n\
+#6=CARTESIAN_POINT('',(0.,-1.,0.));\n\
+#7=VERTEX_POINT('',#6);\n\
+#8=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#9=VERTEX_POINT('',#8);\n\
+#10=TRIMMED_CURVE('',#5,(PARAMETER_VALUE(-1.5707963267948966)),(PARAMETER_VALUE(1.5707963267948966)),.T.,.PARAMETER.);\n\
+#11=EDGE_CURVE('',#7,#9,#10,.T.);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        let ec = file.edge_curves.iter().find(|edge| edge.id == 11).unwrap();
+        let assembled = assemble_edge(&file, ec, &Tolerances::spike()).unwrap();
+        let start = 3.0 * std::f64::consts::FRAC_PI_2;
+        let end = 5.0 * std::f64::consts::FRAC_PI_2;
+        assert!(
+            (assembled.range.0 - start).abs() < 1e-9 && (assembled.range.1 - end).abs() < 1e-9,
+            "range {:?}",
+            assembled.range
+        );
+        let middle = assembled
+            .curve
+            .point(0.5 * (assembled.range.0 + assembled.range.1))
+            .unwrap();
+        assert!(
+            (middle - Point3::new(1.0, 0.0, 0.0)).norm() < 1e-9,
+            "midpoint {middle:?}"
+        );
+        assert_eq!(assembled.start_vertex, 7);
+        assert_eq!(assembled.end_vertex, 9);
+        assert!(assembled.gap < 1e-9, "gap {}", assembled.gap);
     }
 
     #[test]

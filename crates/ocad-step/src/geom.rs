@@ -6008,19 +6008,34 @@ pub(crate) fn project_curve3(
     hint: Option<f64>,
 ) -> Option<f64> {
     let (lo, hi) = curve.domain();
-    let mut best_t;
-    let (search_lo, search_hi) = if lo.is_finite() && hi.is_finite() {
-        (lo, hi)
-    } else {
-        let hint = hint?;
-        (hint - 10.0, hint + 10.0)
-    };
-    best_t = search_lo;
-    let mut best_distance = f64::INFINITY;
     if lo.is_finite() && hi.is_finite() {
+        return project_curve3_in_range(curve, p, lo, hi);
+    }
+    let hint = hint?;
+    let (search_lo, search_hi) = (hint - 10.0, hint + 10.0);
+    let best_distance = (curve.point(hint).ok()? - p).norm();
+    refine_curve3_parameter(curve, p, search_lo, search_hi, hint, best_distance)
+}
+
+/// Closest parameter of `p` on `curve` restricted to `[lo, hi]`. Used when a
+/// trimmed carrier's window lies outside the basis curve's own domain (for
+/// example a circle window crossing the seam above one turn).
+pub(crate) fn project_curve3_in_range(
+    curve: &ocad_brep::Curve3,
+    p: Point3<f64>,
+    lo: f64,
+    hi: f64,
+) -> Option<f64> {
+    if !(lo.is_finite() && hi.is_finite()) || hi < lo {
+        return None;
+    }
+    let span = hi - lo;
+    let mut best_t = lo;
+    let mut best_distance = f64::INFINITY;
+    if span > 0.0 {
         const STEPS: usize = 64;
         for index in 0..=STEPS {
-            let t = search_lo + (search_hi - search_lo) * index as f64 / STEPS as f64;
+            let t = lo + span * index as f64 / STEPS as f64;
             let distance = (curve.point(t).ok()? - p).norm();
             if distance < best_distance {
                 best_distance = distance;
@@ -6028,9 +6043,20 @@ pub(crate) fn project_curve3(
             }
         }
     } else {
-        best_t = hint?;
-        best_distance = (curve.point(best_t).ok()? - p).norm();
+        best_distance = (curve.point(lo).ok()? - p).norm();
     }
+    refine_curve3_parameter(curve, p, lo, hi, best_t, best_distance)
+}
+
+fn refine_curve3_parameter(
+    curve: &ocad_brep::Curve3,
+    p: Point3<f64>,
+    search_lo: f64,
+    search_hi: f64,
+    mut best_t: f64,
+    mut best_distance: f64,
+) -> Option<f64> {
+    let span = search_hi - search_lo;
     let mut t = best_t;
     for _ in 0..24 {
         let point = curve.point(t).ok()?;
@@ -6041,14 +6067,18 @@ pub(crate) fn project_curve3(
         if slope.abs() < 1e-30 {
             break;
         }
-        let delta = (g / slope).clamp(-(search_hi - search_lo), search_hi - search_lo);
+        let delta = if span > 0.0 {
+            (g / slope).clamp(-span, span)
+        } else {
+            0.0
+        };
         t = (t - delta).clamp(search_lo, search_hi);
         let distance = (curve.point(t).ok()? - p).norm();
         if distance <= best_distance {
             best_distance = distance;
             best_t = t;
         }
-        if delta.abs() < 1e-14 * (search_hi - search_lo).max(1.0) {
+        if delta.abs() < 1e-14 * span.max(1.0) {
             break;
         }
     }
