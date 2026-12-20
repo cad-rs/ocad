@@ -406,6 +406,8 @@
 
 - **平面-圆锥回转壁局部修补补充 (2026-12-20)**: OCCT `ChFiKPart_ComputeData_FilPlnCon.cxx:45-175` 把平面与圆锥化为子午面直线, 由两面偏移线求球心并按两面切线夹角 `Ang/2` 取切线长 `Radius/tan(Ang/2)`, 再据球心到轴距离选环面或球面及轴方向 (`ChPlnCon`/`ChAsymPlnCon` 同法处理平面×圆锥倒角); springrep `rolling.rs:850-1042` 的 `Ring` 直接保存子午 `centre/contact`、环面中心/主半径与管弧角, 并按 `tube` 角符号构造任意扫角经向接缝; cadrs `rim_blend.rs:47-180` 的 `Meridian` 将 Plane/Cylinder/Cone 化为子午直线或圆求偏移交点; SolidCore `fillet_exact/class.rs:1586-1660` 按同轴圆锥偏移线分类. 本仓据此把局部平面-圆柱整圆修补泛化到正半角直圆锥壁: 由两面切向夹角求楔角切线长与母线触点, 环面主半径取平面接触圆半径, 经向接缝弧按平面/圆锥触点方向构造任意扫角, 壁接触圆按轴线投影通用化, 并保留平面内/外环与凸/凹两侧及局部拓扑复制; 新增手工轴对称底板+锥台凸台实体上的精确体积、底顶双棱边一次选择与刚体变换测试.
 
+- **平面多环面 (孔/多内环) 补充 (2026-12-20)**: cadrs `classify.rs:371-395` 的 `in_face` 遍历 face 的全部 loop polygon, 先以点到线段距离判边界, 再逐环 `point_in_polygon` 奇偶翻转; `classify.rs:234-300` 的 `face_polygons_kept` 按环缓存多边形并在面新增环时只重采样新环; `fillet/seam.rs:164-306` 寻缝避开 holes, `fillet.rs` 的 `hole_face` 与角点逻辑处理面内孔; springrep `sew.rs:740-790,1440-1480` 对每个 face 按 `face.loops` 顺序重建全部环并处理空环; OCCT/Mitcad 补丁集记录孔打断边环 (3426) 及孔口圆角/倒角场景. 本仓据此将平面直边引擎的 `FaceRec` 改为多环 `loops/polygons/outer`, 面内方向改用环内边有向切向与面法向叉积 (避免孔内环凹角沿邻边错向), 点面包含采用全环奇偶判定, 重建逐环生成并恢复 outer 掩码; 同时保留既有 outer 单环输入与 `vertex_chamfer` 单环约束兼容.
+
 2. **精度分两层是共识**：
    - **精确类（G-01 必须有）**：平面/平面直边→圆柱或平面倒角；平面/圆柱（含边界圆/直边条件）→环面/圆柱；平面/圆锥→有理二次/四次曲面；同轴回转、平行圆柱、球/柱/锥等闭式类。OCCT 用 `ChFiKPart_*` 逐组合解析；SolidCore 用 Dahl–Krasauskas 分类表统一生成精确有理面；cadrs/springrep/geop 对圆柱/环面/平面等闭式直建。
    - **通用层**：滚动球/倒角站位 + 沿链自适应布站 + 截面带构造。OCCT 用 `BRepBlend_AppSurf`（AppDef 拟合）；cadrs/springrep/geop 用**跨截面精确有理二次弧 + 沿链插值/蒙皮成有理 B-spline（横向 2 次、纵向 3 次）**，并在站位间中点按偏差加站；SolidCore 更进一步把面存成“定义 + 认证 B-spline 网”，用区间/Krawczyk 证明误差界 ε，只有导出时才展平。
