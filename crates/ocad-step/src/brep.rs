@@ -7232,6 +7232,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unbounded_surface_in_geometric_set_does_not_inflate_bounds() {
+        let text = QUAD_SHELLS.replace(
+            "#45=SHAPE_REPRESENTATION('SR',(#38),$);\n",
+            "#45=SHAPE_REPRESENTATION('SR',(#38,#55),$);\n\
+#50=CARTESIAN_POINT('',(0.,100.,0.));\n\
+#51=DIRECTION('',(0.,0.,1.));\n\
+#52=DIRECTION('',(1.,0.,0.));\n\
+#53=AXIS2_PLACEMENT_3D('',#50,#51,#52);\n\
+#54=PLANE('',#53);\n\
+#55=GEOMETRIC_CURVE_SET('',(#54));\n",
+        );
+        let file = parse_text(&text);
+        let bodies = file.definition_bodies(43, &Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let (min, max) = file.definition_bounds(43).unwrap();
+        assert!((min - Point3::new(0.0, 0.0, 0.0)).norm() < 1e-9, "{min:?}");
+        assert!((max - Point3::new(1.0, 1.0, 0.0)).norm() < 1e-9, "{max:?}");
+    }
+
+    #[test]
     fn geometric_set_contributes_definition_bounds() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=CARTESIAN_POINT('',(0.,0.,0.));\n\

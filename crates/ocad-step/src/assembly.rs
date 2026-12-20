@@ -889,7 +889,11 @@ impl MappedFile {
             return;
         }
         if self.model.surface(element).is_some() {
-            self.accumulate_surface_bounds(element, bounds, 8);
+            // Only a spline or a rectangular window becomes a loose face;
+            // an unbounded bare surface has no finite body to bound.
+            if self.model.surface_window(element).is_some() {
+                self.accumulate_surface_bounds(element, bounds, 8);
+            }
             return;
         }
         if let Some(MappedPoint::P3(point)) = self.model.point(element) {

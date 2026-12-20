@@ -2046,6 +2046,9 @@ fn write_roundtrip_part(
     let tolerances = Tolerances::spike();
     let bodies = match file.instantiated_bodies(&tolerances) {
         Ok(bodies) if !bodies.is_empty() => bodies,
+        // Geometric sets may hold only unbounded elements (for example a
+        // lone line), so an empty body list is still no_brep when no solid
+        // or sheet carrier was present.
         Ok(_)
             if file.solids.is_empty()
                 && file.solid_replicas.is_empty()
@@ -2057,9 +2060,7 @@ fn write_roundtrip_part(
                 && file.surface_curve_swept_face_solids.is_empty()
                 && file.swept_disk_solids.is_empty()
                 && file.shell_models.is_empty()
-                && file.face_based_surface_models.is_empty()
-                && file.geometric_sets.is_empty()
-                && file.geometric_set_replicas.is_empty() =>
+                && file.face_based_surface_models.is_empty() =>
         {
             row.no_brep = true;
             return row;
@@ -2592,5 +2593,25 @@ mod tests {
         assert!(is_step(Path::new("a.step")));
         assert!(is_step(Path::new("a.STP")));
         assert!(!is_step(Path::new("a.truth.json")));
+    }
+
+    #[test]
+    fn curve_set_with_unbounded_line_is_no_brep() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=VECTOR('',#2,1.);\n\
+#4=LINE('',#1,#3);\n\
+#5=GEOMETRIC_CURVE_SET('',(#4));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let path = std::env::temp_dir().join(format!("ocad-curve-set-{}.stp", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        let row = write_roundtrip_part(&path, "curve_set.stp", "occt", false, None);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            row.no_brep,
+            "unbounded curve set should be classified no_brep"
+        );
+        assert!(row.error.is_none(), "{:?}", row.error);
     }
 }
