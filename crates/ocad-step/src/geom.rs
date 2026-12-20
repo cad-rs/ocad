@@ -5400,15 +5400,56 @@ impl GeometryMapper {
             }
             Ok(())
         } else if let Some(basis) = basis2 {
-            let (factor, shift) = self.curve2_trim_factor(basis_id, &basis);
-            let t1 = self.trim_value(trim1, master, factor, shift, |pt| match pt {
-                MappedPoint::P2(p) => project_curve2(&basis, p),
-                _ => None,
-            })?;
-            let t2 = self.trim_value(trim2, master, factor, shift, |pt| match pt {
-                MappedPoint::P2(p) => project_curve2(&basis, p),
-                _ => None,
-            })?;
+            let (t1, t2, basis) = if matches!(basis, Curve2::Spline(_)) {
+                if let Some((origin, direction, magnitude)) = self
+                    .line2_geometry(basis_id)
+                    .filter(|(_, _, magnitude)| (*magnitude - 1.0).abs() > 1e-12)
+                {
+                    let project = |pt: MappedPoint| match pt {
+                        MappedPoint::P2(p) => Some((p - origin).dot(&direction) / magnitude),
+                        _ => None,
+                    };
+                    let t1 = self.trim_value(trim1, master, 1.0, 0.0, project)?;
+                    let t2 = self.trim_value(trim2, master, 1.0, 0.0, project)?;
+                    if t1.is_finite() && t2.is_finite() && (t1 - t2).abs() > 1e-12 {
+                        let lo = t1.min(t2);
+                        let hi = t1.max(t2);
+                        let p0 = origin + direction * (magnitude * lo);
+                        let p1 = origin + direction * (magnitude * hi);
+                        let controls = vec![
+                            nalgebra::Vector4::new(p0.x, p0.y, 0.0, 1.0),
+                            nalgebra::Vector4::new(p1.x, p1.y, 0.0, 1.0),
+                        ];
+                        let segment = BSplineCurve::try_new(1, vec![lo, lo, hi, hi], controls)
+                            .map_err(|_| Skip::Bad("2D trimmed line segment did not validate"))?;
+                        (t1, t2, Curve2::Spline(segment))
+                    } else {
+                        (t1, t2, basis)
+                    }
+                } else {
+                    let (factor, shift) = self.curve2_trim_factor(basis_id, &basis);
+                    let t1 = self.trim_value(trim1, master, factor, shift, |pt| match pt {
+                        MappedPoint::P2(p) => project_curve2(&basis, p),
+                        _ => None,
+                    })?;
+                    let t2 = self.trim_value(trim2, master, factor, shift, |pt| match pt {
+                        MappedPoint::P2(p) => project_curve2(&basis, p),
+                        _ => None,
+                    })?;
+                    (t1, t2, basis)
+                }
+            } else {
+                let (factor, shift) = self.curve2_trim_factor(basis_id, &basis);
+                let t1 = self.trim_value(trim1, master, factor, shift, |pt| match pt {
+                    MappedPoint::P2(p) => project_curve2(&basis, p),
+                    _ => None,
+                })?;
+                let t2 = self.trim_value(trim2, master, factor, shift, |pt| match pt {
+                    MappedPoint::P2(p) => project_curve2(&basis, p),
+                    _ => None,
+                })?;
+                (t1, t2, basis)
+            };
             let period = match &basis {
                 Curve2::Circle(_) | Curve2::Ellipse(_) => Some(std::f64::consts::TAU),
                 _ => None,
@@ -5531,6 +5572,23 @@ impl GeometryMapper {
             Curve2::Hyperbola(_) => (1.0, 0.0),
             _ => (1.0, 0.0),
         }
+    }
+
+    fn line2_geometry(&mut self, line_id: u64) -> Option<(Point2<f64>, Vector2<f64>, f64)> {
+        let entity = self.instances.get(&line_id)?.clone();
+        if !entity.keyword.eq_ignore_ascii_case("line") {
+            return None;
+        }
+        let pnt_id = ref_id(entity.params.get(1)).ok()?;
+        let vec_id = ref_id(entity.params.get(2)).ok()?;
+        let MappedPoint::P2(origin) = self.point_of(pnt_id).ok()? else {
+            return None;
+        };
+        let vector = self.vector_of(vec_id).ok()?;
+        let MappedDirection::D2(direction) = vector.orientation else {
+            return None;
+        };
+        (vector.magnitude > 1e-12).then_some((origin, direction, vector.magnitude))
     }
 
     fn line2_magnitude(&mut self, line_id: u64) -> f64 {
@@ -8602,6 +8660,8 @@ ENDSEC;\nEND-ISO-10303-21;\n";
 #11=VECTOR('',#10,2.);\n\
 #12=LINE('',#9,#11);\n\
 #13=TRIMMED_CURVE('',#12,(PARAMETER_VALUE(0.5)),(PARAMETER_VALUE(2.)),.T.,.PARAMETER.);\n\
+#14=CARTESIAN_POINT('',(4.,0.));\n\
+#15=TRIMMED_CURVE('',#12,(#14),(#9),.T.,.CARTESIAN.);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
         let file = parse_text(text).unwrap();
         assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
@@ -8623,10 +8683,15 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let Some(Curve2::Trimmed(trim2)) = file.model.curve2d(13) else {
             panic!("2D trimmed curve did not map");
         };
-        // Raw trim parameters survive on the segment basis (factor 1); the
-        // parameter alignment of trimmed line pcurves over unit-range
-        // segments stays a recorded gap.
         assert!((trim2.u1 - 0.5).abs() < 1e-12 && (trim2.u2 - 2.0).abs() < 1e-12);
+        assert!((trim2.basis.point(0.5) - Point2::new(1.0, 0.0)).norm() < 1e-12);
+        assert!((trim2.basis.point(2.0) - Point2::new(4.0, 0.0)).norm() < 1e-12);
+        let Some(Curve2::Trimmed(cart)) = file.model.curve2d(15) else {
+            panic!("2D cartesian trimmed line did not map");
+        };
+        assert!(cart.u1.abs() < 1e-12 && (cart.u2 - 2.0).abs() < 1e-12 && !cart.sense);
+        assert!((cart.basis.point(0.0) - Point2::new(0.0, 0.0)).norm() < 1e-12);
+        assert!((cart.basis.point(2.0) - Point2::new(4.0, 0.0)).norm() < 1e-12);
     }
 
     #[test]
