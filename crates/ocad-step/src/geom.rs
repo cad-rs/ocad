@@ -4136,13 +4136,20 @@ impl GeometryMapper {
             return Err(Skip::Bad("cone semi angle is not finite"));
         }
         let frame = self.frame_of(position)?;
-        // The comparison implementation clamps near-zero and negative file
-        // angles to its angular precision (the degraded near-cylinder IS the
-        // reference reader output); the upper bound stays strict.
-        let semi_angle = (raw_semi_angle * self.units.angle_to_rad).max(1e-12);
-        if !(semi_angle > 0.0 && semi_angle < std::f64::consts::FRAC_PI_2) {
-            return Err(Skip::Bad("cone semi angle outside (0, pi/2)"));
+        // Signed semi-angles are meaningful (a negative angle opens the cone
+        // against its axis, matching the reference readers); only near-zero
+        // magnitudes are lifted to the angular precision so the carrier
+        // stays a non-degenerate cone. The upper bound stays strict.
+        let radians = raw_semi_angle * self.units.angle_to_rad;
+        let magnitude = radians.abs();
+        if !(magnitude > 0.0 && magnitude < std::f64::consts::FRAC_PI_2) {
+            return Err(Skip::Bad("cone semi angle outside (-pi/2, pi/2)"));
         }
+        let semi_angle = if magnitude <= 1.0e-12 {
+            1.000_001e-12
+        } else {
+            radians
+        };
         // The AP214 `radius` is the radius at the placement plane; the apex
         // sits on the axis below it at radius / tan(semi_angle).
         let v_zero = radius / semi_angle.tan();
@@ -7861,6 +7868,48 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         };
         assert!((cone.semi_angle() - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
         assert!((cone.apex() - Point3::new(0.0, 0.0, -1.0)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn negative_cone_semi_angle_maps_signed() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=CONICAL_SURFACE('',#4,1.,-0.7853981633974483);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let Some(MappedSurface::Cone(cone)) = file.model.surface(5) else {
+            panic!("expected a cone");
+        };
+        assert!(
+            (cone.semi_angle() + std::f64::consts::FRAC_PI_4).abs() < 1e-12,
+            "signed semi-angle {}",
+            cone.semi_angle()
+        );
+        assert!(
+            (cone.v_zero() + 1.0).abs() < 1e-12,
+            "v_zero {}",
+            cone.v_zero()
+        );
+        assert!((cone.apex() - Point3::new(0.0, 0.0, 1.0)).norm() < 1e-12);
+        let (vf, vs) = {
+            let (_, _, vf, vs) = surface_parameter_transform(
+                &file.model,
+                file.model.surface(5).unwrap(),
+                &file.units,
+                0,
+            );
+            (vf, vs)
+        };
+        assert!(
+            (vf - 1.0).abs() < 1e-12 && (vs + 1.0).abs() < 1e-12,
+            "{vf} {vs}"
+        );
+        let p = cone.point(0.0, -1.0);
+        assert!((p - Point3::new(1.0, 0.0, 0.0)).norm() < 1e-12, "{p:?}");
     }
 
     #[test]
