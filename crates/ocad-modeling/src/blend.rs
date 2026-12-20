@@ -266,14 +266,6 @@ enum RimBlend {
     Chamfer { wall: f64, cap: f64 },
 }
 
-#[derive(Debug, Clone)]
-struct RevolvedRim {
-    edge: EdgeId,
-    cap_face: FaceId,
-    axial: f64,
-    radius: f64,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct RevolvedWall {
     radius_bottom: f64,
@@ -389,6 +381,441 @@ fn blend_dispatch(
     blend_planar(body, edges, spec, t)
 }
 
+#[derive(Debug, Clone)]
+struct RevolvedCap {
+    face: FaceId,
+    edge: EdgeId,
+    axial: f64,
+    radius: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RevolvedBoundary {
+    edge: EdgeId,
+    z: f64,
+    radius: f64,
+}
+
+struct ParsedRevolved {
+    wall: RevolvedWall,
+    low_axial: f64,
+    low_cap_face: FaceId,
+    top_cap_face: FaceId,
+    low_plain_edge: Option<EdgeId>,
+    top_plain_edge: Option<EdgeId>,
+    existing_bottom: Option<RimBlend>,
+    existing_top: Option<RimBlend>,
+}
+
+struct RevolvedParseCtx<'a> {
+    body: &'a Body,
+    wall: RevolvedWall,
+    low_axial: f64,
+    axis: Vector3<f64>,
+    axis_origin: Point3<f64>,
+    wall_face: FaceId,
+    cap_faces: &'a [FaceId],
+    wall_circles: &'a [RevolvedBoundary],
+    edge_faces: &'a BTreeMap<EdgeId, BTreeSet<FaceId>>,
+    tol: f64,
+}
+
+impl RevolvedParseCtx<'_> {
+    fn parse_side(
+        &self,
+        cap: &RevolvedCap,
+        top: bool,
+    ) -> Option<(RevolvedBoundary, Option<EdgeId>, Option<RimBlend>)> {
+        let rim_z = if top { self.wall.height } else { 0.0 };
+        let original_radius = self.wall.radius_at(rim_z);
+        if cap.radius <= self.tol || cap.radius > original_radius + self.tol {
+            return None;
+        }
+        if let Some(&boundary) = self
+            .wall_circles
+            .iter()
+            .find(|boundary| boundary.edge == cap.edge)
+        {
+            if (boundary.z - rim_z).abs() > self.tol
+                || (boundary.radius - cap.radius).abs() > self.tol
+                || (cap.radius - original_radius).abs() > self.tol
+            {
+                return None;
+            }
+            return Some((boundary, Some(cap.edge), None));
+        }
+        if cap.radius >= original_radius - self.tol {
+            return None;
+        }
+        let adjacent = self.edge_faces.get(&cap.edge)?;
+        if adjacent.len() != 2 || !adjacent.contains(&cap.face) {
+            return None;
+        }
+        let band_face = *adjacent.iter().find(|&&face| face != cap.face)?;
+        if band_face == self.wall_face || self.cap_faces.contains(&band_face) {
+            return None;
+        }
+        let band_loops = self.body.topo().face_loops(band_face)?;
+        if band_loops.len() != 1 {
+            return None;
+        }
+        let band_uses = &band_loops[0].uses;
+        if band_uses.len() != 4 {
+            return None;
+        }
+        let mut counts: BTreeMap<EdgeId, usize> = BTreeMap::new();
+        for edge_use in band_uses {
+            *counts.entry(edge_use.edge).or_default() += 1;
+        }
+        if counts.len() != 3 {
+            return None;
+        }
+        let mut band_circles = Vec::new();
+        let mut seam_seen = false;
+        for (&edge, &count) in &counts {
+            let geometry = self.body.edge(edge).ok()?;
+            match &geometry.curve {
+                Curve3::Circle(_) if count == 1 => band_circles.push(edge),
+                Curve3::Line(_) | Curve3::Circle(_) if count == 2 => {
+                    if seam_seen {
+                        return None;
+                    }
+                    seam_seen = true;
+                }
+                _ => return None,
+            }
+        }
+        if band_circles.len() != 2 || !seam_seen || !band_circles.contains(&cap.edge) {
+            return None;
+        }
+        let wall_edge = *band_circles.iter().find(|&&edge| edge != cap.edge)?;
+        let boundary = *self
+            .wall_circles
+            .iter()
+            .find(|boundary| boundary.edge == wall_edge)?;
+        if boundary.z <= self.tol || boundary.z >= self.wall.height - self.tol {
+            return None;
+        }
+        let (sin_a, cos_a) = self.wall.sin_cos_alpha();
+        let band_geometry = self.body.face(band_face).ok()?;
+        let existing = match &band_geometry.surface {
+            Surface::Torus(torus) => {
+                let radius = torus.minor_radius();
+                if !radius.is_finite() || radius <= self.tol {
+                    return None;
+                }
+                let expected_cap_radius = if top {
+                    self.wall.radius_top - radius * (1.0 + sin_a) / cos_a
+                } else {
+                    self.wall.radius_bottom - radius * (1.0 - sin_a) / cos_a
+                };
+                if expected_cap_radius <= self.tol
+                    || (cap.radius - expected_cap_radius).abs() > self.tol
+                {
+                    return None;
+                }
+                let expected_center_z = if top {
+                    self.wall.height - radius
+                } else {
+                    radius
+                };
+                let expected_center =
+                    self.axis_origin + self.axis * (self.low_axial + expected_center_z);
+                let expected_wall = if top {
+                    (
+                        self.wall.height - radius * (1.0 + sin_a),
+                        expected_cap_radius + radius * cos_a,
+                    )
+                } else {
+                    (radius * (1.0 - sin_a), expected_cap_radius + radius * cos_a)
+                };
+                let center_tol = 10.0 * self.tol.max(1.0e-9);
+                if (torus.center() - expected_center).norm() > center_tol
+                    || (torus.major_radius() - expected_cap_radius).abs() > center_tol
+                    || torus.z_dir().dot(&self.axis).abs() < 1.0 - 1.0e-7
+                    || (boundary.z - expected_wall.0).abs() > self.tol
+                    || (boundary.radius - expected_wall.1).abs() > self.tol
+                {
+                    return None;
+                }
+                RimBlend::Fillet { radius }
+            }
+            Surface::Cone(_) | Surface::Cylinder(_) => {
+                let cap_distance = original_radius - cap.radius;
+                if cap_distance <= self.tol {
+                    return None;
+                }
+                let dz_wall = boundary.z - rim_z;
+                let dr_wall = boundary.radius - original_radius;
+                let wall_distance = (dz_wall * dz_wall + dr_wall * dr_wall).sqrt();
+                if !wall_distance.is_finite() || wall_distance <= self.tol {
+                    return None;
+                }
+                let (expected_dz, expected_dr) = if top {
+                    (-cos_a, -sin_a)
+                } else {
+                    (cos_a, sin_a)
+                };
+                if (dz_wall / wall_distance - expected_dz).abs() > 1.0e-6
+                    || (dr_wall / wall_distance - expected_dr).abs() > 1.0e-6
+                {
+                    return None;
+                }
+                let (z_low, r_low, z_high, r_high) = if top {
+                    (boundary.z, boundary.radius, rim_z, cap.radius)
+                } else {
+                    (rim_z, cap.radius, boundary.z, boundary.radius)
+                };
+                let dz = z_high - z_low;
+                let dr = r_high - r_low;
+                if !dz.is_finite() || dz <= self.tol {
+                    return None;
+                }
+                match &band_geometry.surface {
+                    Surface::Cylinder(cylinder) => {
+                        if dr.abs() > self.tol {
+                            return None;
+                        }
+                        let radius = 0.5 * (r_low + r_high);
+                        if (cylinder.radius() - radius).abs() > self.tol
+                            || cylinder.axis().dot(&self.axis).abs() < 1.0 - 1.0e-7
+                        {
+                            return None;
+                        }
+                        let relative = cylinder.origin() - self.axis_origin;
+                        let radial = relative - self.axis * relative.dot(&self.axis);
+                        if radial.norm() > self.tol {
+                            return None;
+                        }
+                    }
+                    Surface::Cone(cone) => {
+                        if dr.abs() <= self.tol {
+                            return None;
+                        }
+                        let (apex_z, axis_sign, semi_angle) = if dr > 0.0 {
+                            (
+                                z_low - r_low * dz / dr,
+                                1.0,
+                                ocad_math::deterministic::atan2(dr, dz),
+                            )
+                        } else {
+                            (
+                                z_low + r_low * dz / (-dr),
+                                -1.0,
+                                ocad_math::deterministic::atan2(-dr, dz),
+                            )
+                        };
+                        let expected_apex =
+                            self.axis_origin + self.axis * (self.low_axial + apex_z);
+                        let expected_axis = if axis_sign > 0.0 {
+                            self.axis
+                        } else {
+                            -self.axis
+                        };
+                        let center_tol = 10.0 * self.tol.max(1.0e-9);
+                        if (cone.apex() - expected_apex).norm() > center_tol
+                            || cone.axis().dot(&expected_axis) < 1.0 - 1.0e-7
+                            || (cone.semi_angle() - semi_angle).abs() > 1.0e-6
+                        {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+                RimBlend::Chamfer {
+                    wall: wall_distance,
+                    cap: cap_distance,
+                }
+            }
+            _ => return None,
+        };
+        Some((boundary, None, Some(existing)))
+    }
+}
+
+fn parse_revolved_body(
+    body: &Body,
+    wall_face: FaceId,
+    support: &RevolvedSupport,
+    cap_faces: &[FaceId],
+    edge_faces: &BTreeMap<EdgeId, BTreeSet<FaceId>>,
+    tol: f64,
+) -> Option<ParsedRevolved> {
+    let axis = support.axis();
+    let axis_origin = support.axis_origin();
+    let mut caps = Vec::with_capacity(2);
+    for &cap_face in cap_faces {
+        let geometry = body.face(cap_face).ok()?;
+        let Surface::Plane(plane) = &geometry.surface else {
+            return None;
+        };
+        if plane.normal().dot(&axis).abs() < 1.0 - 1.0e-7 {
+            return None;
+        }
+        let loops = body.topo().face_loops(cap_face)?;
+        if loops.len() != 1 || loops[0].uses.len() != 1 {
+            return None;
+        }
+        let edge = loops[0].uses[0].edge;
+        let edge_geometry = body.edge(edge).ok()?;
+        let Curve3::Circle(circle) = &edge_geometry.curve else {
+            return None;
+        };
+        let start = body.topo().edge_start(edge)?;
+        let end = body.topo().edge_end(edge)?;
+        if start != end
+            || ((edge_geometry.range.1 - edge_geometry.range.0) - std::f64::consts::TAU).abs()
+                > 1.0e-6
+        {
+            return None;
+        }
+        let relative = circle.center() - axis_origin;
+        let axial = relative.dot(&axis);
+        let radial = relative - axis * axial;
+        if radial.norm() > tol
+            || circle.normal().dot(&axis).abs() < 1.0 - 1.0e-7
+            || (circle.center() - plane.origin())
+                .dot(&plane.normal())
+                .abs()
+                > tol
+        {
+            return None;
+        }
+        caps.push(RevolvedCap {
+            face: cap_face,
+            edge,
+            axial,
+            radius: circle.radius(),
+        });
+    }
+    if caps.len() != 2 {
+        return None;
+    }
+    caps.sort_by(|a, b| a.axial.total_cmp(&b.axial));
+    let height = caps[1].axial - caps[0].axial;
+    if !height.is_finite() || height <= tol {
+        return None;
+    }
+    let radius_bottom = support.expected_radius(caps[0].axial, tol)?;
+    let radius_top = support.expected_radius(caps[1].axial, tol)?;
+    if radius_bottom <= tol || radius_top <= tol || radius_top + tol < radius_bottom {
+        return None;
+    }
+    let (radius_bottom, radius_top) = if (radius_top - radius_bottom).abs() <= tol {
+        let radius = 0.5 * (radius_bottom + radius_top);
+        (radius, radius)
+    } else {
+        (radius_bottom, radius_top)
+    };
+    let wall = RevolvedWall {
+        radius_bottom,
+        radius_top,
+        height,
+    };
+    let wall_loops = body.topo().face_loops(wall_face)?;
+    if wall_loops.len() != 1 {
+        return None;
+    }
+    let uses = &wall_loops[0].uses;
+    if uses.len() != 4 {
+        return None;
+    }
+    let mut counts: BTreeMap<EdgeId, usize> = BTreeMap::new();
+    for edge_use in uses {
+        *counts.entry(edge_use.edge).or_default() += 1;
+    }
+    if counts.len() != 3 {
+        return None;
+    }
+    let low_axial = caps[0].axial;
+    let mut wall_circles = Vec::new();
+    let mut seam_seen = false;
+    for (&edge, &count) in &counts {
+        let geometry = body.edge(edge).ok()?;
+        match &geometry.curve {
+            Curve3::Circle(circle) => {
+                if count != 1 {
+                    return None;
+                }
+                let start = body.topo().edge_start(edge)?;
+                let end = body.topo().edge_end(edge)?;
+                if start != end
+                    || ((geometry.range.1 - geometry.range.0) - std::f64::consts::TAU).abs()
+                        > 1.0e-6
+                {
+                    return None;
+                }
+                let relative = circle.center() - axis_origin;
+                let axial = relative.dot(&axis);
+                let radial = relative - axis * axial;
+                if radial.norm() > tol || circle.normal().dot(&axis).abs() < 1.0 - 1.0e-7 {
+                    return None;
+                }
+                let z = axial - low_axial;
+                if (circle.radius() - wall.radius_at(z)).abs() > tol {
+                    return None;
+                }
+                wall_circles.push(RevolvedBoundary {
+                    edge,
+                    z,
+                    radius: circle.radius(),
+                });
+            }
+            Curve3::Line(_) => {
+                if count != 2 || seam_seen {
+                    return None;
+                }
+                seam_seen = true;
+            }
+            _ => return None,
+        }
+    }
+    if wall_circles.len() != 2 || !seam_seen {
+        return None;
+    }
+    wall_circles.sort_by(|a, b| a.z.total_cmp(&b.z));
+    if wall_circles[0].z < -tol
+        || wall_circles[1].z > height + tol
+        || wall_circles[1].z - wall_circles[0].z <= tol
+    {
+        return None;
+    }
+    let ctx = RevolvedParseCtx {
+        body,
+        wall,
+        low_axial,
+        axis,
+        axis_origin,
+        wall_face,
+        cap_faces,
+        wall_circles: &wall_circles,
+        edge_faces,
+        tol,
+    };
+    let (low_boundary, low_plain, existing_bottom) = ctx.parse_side(&caps[0], false)?;
+    let (top_boundary, top_plain, existing_top) = ctx.parse_side(&caps[1], true)?;
+    if low_boundary.edge != wall_circles[0].edge
+        || top_boundary.edge != wall_circles[1].edge
+        || low_boundary.z >= top_boundary.z
+    {
+        return None;
+    }
+    let band_count = usize::from(existing_bottom.is_some()) + usize::from(existing_top.is_some());
+    if body.topo().len_faces() != 3 + band_count {
+        return None;
+    }
+    Some(ParsedRevolved {
+        wall,
+        low_axial,
+        low_cap_face: caps[0].face,
+        top_cap_face: caps[1].face,
+        low_plain_edge: low_plain,
+        top_plain_edge: top_plain,
+        existing_bottom,
+        existing_top,
+    })
+}
+
 fn try_blend_revolved_rims(
     body: &Body,
     edges: &[EdgeId],
@@ -396,10 +823,11 @@ fn try_blend_revolved_rims(
     t: &Tolerances,
 ) -> Result<Option<Body>, BlendError> {
     let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
-    if selected.is_empty() || body.topo().len_solids() != 1 || body.topo().len_faces() != 3 {
-        return Ok(None);
-    }
-    if body.topo().len_edges() != 3 || body.topo().len_shells() != 1 {
+    if selected.is_empty()
+        || body.topo().len_solids() != 1
+        || body.topo().len_shells() != 1
+        || !(3..=5).contains(&body.topo().len_faces())
+    {
         return Ok(None);
     }
     let solid = body.solid(SolidId(0)).map_err(|_| BlendError::Missing)?;
@@ -409,40 +837,25 @@ fn try_blend_revolved_rims(
     let shell_faces = body
         .solid_faces(SolidId(0))
         .map_err(|_| BlendError::Missing)?;
-    let mut wall_face = None;
-    let mut wall_support = None;
     let mut cap_faces = Vec::new();
+    let mut candidates = Vec::new();
     for use_ in shell_faces {
         let geometry = body.face(use_.face).map_err(|_| BlendError::Missing)?;
         match &geometry.surface {
+            Surface::Plane(_) => cap_faces.push(use_.face),
             Surface::Cylinder(cylinder) => {
-                if wall_face.is_some() {
-                    return Ok(None);
-                }
-                wall_face = Some(use_.face);
-                wall_support = Some(RevolvedSupport::Cylinder(cylinder.clone()));
+                candidates.push((use_.face, RevolvedSupport::Cylinder(cylinder.clone())))
             }
             Surface::Cone(cone) => {
-                if wall_face.is_some() {
-                    return Ok(None);
-                }
-                wall_face = Some(use_.face);
-                wall_support = Some(RevolvedSupport::Cone(cone.clone()));
+                candidates.push((use_.face, RevolvedSupport::Cone(cone.clone())))
             }
-            Surface::Plane(_) => cap_faces.push(use_.face),
+            Surface::Torus(_) => {}
             _ => return Ok(None),
         }
     }
-    let (Some(wall_face), Some(support)) = (wall_face, wall_support) else {
-        return Ok(None);
-    };
-    if cap_faces.len() != 2 {
+    if cap_faces.len() != 2 || candidates.is_empty() {
         return Ok(None);
     }
-    let scale = scale_of(body);
-    let tol = match_tol(t, scale);
-    let axis = support.axis();
-    let axis_origin = support.axis_origin();
     let mut edge_faces: BTreeMap<EdgeId, BTreeSet<FaceId>> = BTreeMap::new();
     for use_ in shell_faces {
         let loops = body
@@ -458,175 +871,95 @@ fn try_blend_revolved_rims(
             }
         }
     }
-    let wall_loops = body
-        .topo()
-        .face_loops(wall_face)
-        .ok_or(BlendError::Missing)?;
-    if wall_loops.len() != 1 {
+    if edge_faces.len() != body.topo().len_edges() {
         return Ok(None);
     }
-    let wall_edges: BTreeSet<EdgeId> = wall_loops[0].uses.iter().map(|u| u.edge).collect();
-    let mut rims = Vec::new();
-    let mut seam_lines = 0usize;
-    for edge in wall_edges {
-        let adjacent = edge_faces.get(&edge).ok_or(BlendError::Missing)?;
-        if !adjacent.contains(&wall_face)
-            || adjacent
-                .iter()
-                .any(|face| !cap_faces.contains(face) && *face != wall_face)
-        {
-            return Ok(None);
-        }
-        let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
-        match &geometry.curve {
-            Curve3::Line(_) => {
-                if adjacent.iter().any(|&face| face != wall_face) {
-                    return Ok(None);
-                }
-                seam_lines += 1;
-            }
-            Curve3::Circle(circle) => {
-                if adjacent.len() != 2 {
-                    return Ok(None);
-                }
-                let Some(&cap_face) = adjacent.iter().find(|&&face| face != wall_face) else {
-                    return Ok(None);
-                };
-                let start = body.topo().edge_start(edge).ok_or(BlendError::Missing)?;
-                let end = body.topo().edge_end(edge).ok_or(BlendError::Missing)?;
-                if start != end
-                    || ((geometry.range.1 - geometry.range.0) - std::f64::consts::TAU).abs()
-                        > 1.0e-6
-                {
-                    return Ok(None);
-                }
-                let relative = circle.center() - axis_origin;
-                let axial = relative.dot(&axis);
-                let radial = relative - axis * axial;
-                let Some(expected_radius) = support.expected_radius(axial, tol) else {
-                    return Ok(None);
-                };
-                if radial.norm() > tol
-                    || (circle.radius() - expected_radius).abs() > tol
-                    || circle.normal().dot(&axis).abs() < 1.0 - 1.0e-7
-                {
-                    return Ok(None);
-                }
-                let cap_geometry = body.face(cap_face).map_err(|_| BlendError::Missing)?;
-                let Surface::Plane(plane) = &cap_geometry.surface else {
-                    return Ok(None);
-                };
-                if plane.normal().dot(&axis).abs() < 1.0 - 1.0e-7
-                    || (circle.center() - plane.origin())
-                        .dot(&plane.normal())
-                        .abs()
-                        > tol
-                {
-                    return Ok(None);
-                }
-                let loops = body
-                    .topo()
-                    .face_loops(cap_face)
-                    .ok_or(BlendError::Missing)?;
-                if loops.len() != 1 || loops[0].uses.len() != 1 || loops[0].uses[0].edge != edge {
-                    return Ok(None);
-                }
-                rims.push(RevolvedRim {
-                    edge,
-                    cap_face,
-                    axial,
-                    radius: expected_radius,
-                });
-            }
-            _ => return Ok(None),
-        }
-    }
-    if rims.len() != 2 || seam_lines != 1 || rims[0].cap_face == rims[1].cap_face {
-        return Ok(None);
-    }
-    rims.sort_by(|a, b| a.axial.total_cmp(&b.axial));
-    let height = rims[1].axial - rims[0].axial;
-    if !height.is_finite() || height <= tol {
-        return Ok(None);
-    }
-    let (radius_bottom, radius_top) = if (rims[1].radius - rims[0].radius).abs() <= tol {
-        let radius = 0.5 * (rims[0].radius + rims[1].radius);
-        (radius, radius)
-    } else if rims[1].radius >= rims[0].radius {
-        (rims[0].radius, rims[1].radius)
-    } else {
-        return Ok(None);
-    };
-    if radius_bottom <= tol || radius_top <= tol {
-        return Ok(None);
-    }
-    let wall = RevolvedWall {
-        radius_bottom,
-        radius_top,
-        height,
-    };
-    let mut bottom_selected = false;
-    let mut top_selected = false;
     for &edge in &selected {
-        if edge == rims[0].edge {
-            bottom_selected = true;
-        } else if edge == rims[1].edge {
-            top_selected = true;
-        } else if edge_faces.contains_key(&edge) {
-            return Err(BlendError::Unsupported(
-                "only plain cylinder and cone rim edges are blended in this class".to_string(),
-            ));
-        } else {
+        if !edge_faces.contains_key(&edge) {
             return Err(BlendError::Missing);
         }
     }
-    let bottom_section = rim_section(wall, false);
-    let top_section = rim_section(wall, true);
-    let mut bottom_blend = None;
-    if bottom_selected {
-        let (wall_distance, cap_distance) =
-            rim_distances(spec, wall_face, rims[0].cap_face, &bottom_section, tol)?;
-        bottom_blend = Some(if matches!(spec, BlendSpec::Fillet { .. }) {
-            RimBlend::Fillet {
-                radius: wall_distance,
+    let scale = scale_of(body);
+    let tol = match_tol(t, scale);
+    let mut selection_error = None;
+    for (wall_face, support) in candidates {
+        let Some(parsed) =
+            parse_revolved_body(body, wall_face, &support, &cap_faces, &edge_faces, tol)
+        else {
+            continue;
+        };
+        let mut bottom_selected = false;
+        let mut top_selected = false;
+        let mut valid_selection = true;
+        for &edge in &selected {
+            if parsed.low_plain_edge == Some(edge) {
+                bottom_selected = true;
+            } else if parsed.top_plain_edge == Some(edge) {
+                top_selected = true;
+            } else {
+                valid_selection = false;
+                selection_error = Some(BlendError::Unsupported(
+                    "only unblended revolved rim edges are blended in this class".to_string(),
+                ));
+                break;
             }
-        } else {
-            RimBlend::Chamfer {
-                wall: wall_distance,
-                cap: cap_distance,
-            }
-        });
+        }
+        if !valid_selection || (!bottom_selected && !top_selected) {
+            continue;
+        }
+        let bottom_section = rim_section(parsed.wall, false);
+        let top_section = rim_section(parsed.wall, true);
+        let mut bottom_blend = parsed.existing_bottom;
+        if bottom_selected {
+            let (wall_distance, cap_distance) =
+                rim_distances(spec, wall_face, parsed.low_cap_face, &bottom_section, tol)?;
+            bottom_blend = Some(if matches!(spec, BlendSpec::Fillet { .. }) {
+                RimBlend::Fillet {
+                    radius: wall_distance,
+                }
+            } else {
+                RimBlend::Chamfer {
+                    wall: wall_distance,
+                    cap: cap_distance,
+                }
+            });
+        }
+        let mut top_blend = parsed.existing_top;
+        if top_selected {
+            let (wall_distance, cap_distance) =
+                rim_distances(spec, wall_face, parsed.top_cap_face, &top_section, tol)?;
+            top_blend = Some(if matches!(spec, BlendSpec::Fillet { .. }) {
+                RimBlend::Fillet {
+                    radius: wall_distance,
+                }
+            } else {
+                RimBlend::Chamfer {
+                    wall: wall_distance,
+                    cap: cap_distance,
+                }
+            });
+        }
+        let canonical = build_revolved_rim_blend(parsed.wall, bottom_blend, top_blend, t)?;
+        let axis = support.axis();
+        let x_dir = support
+            .x_dir()
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate revolved wall frame".to_string()))?;
+        let y_dir = axis
+            .cross(&x_dir)
+            .try_normalize(1.0e-9)
+            .ok_or_else(|| BlendError::Degenerate("degenerate revolved wall frame".to_string()))?;
+        let rotation = nalgebra::Matrix3::from_columns(&[x_dir, y_dir, axis]);
+        let bottom_center = support.axis_origin() + axis * parsed.low_axial;
+        let transform = ocad_math::Rigid3::new(rotation, bottom_center.coords);
+        let result = ocad_build::transformed_body(&canonical, &transform);
+        validate_result(&result, t)?;
+        return Ok(Some(result));
     }
-    let mut top_blend = None;
-    if top_selected {
-        let (wall_distance, cap_distance) =
-            rim_distances(spec, wall_face, rims[1].cap_face, &top_section, tol)?;
-        top_blend = Some(if matches!(spec, BlendSpec::Fillet { .. }) {
-            RimBlend::Fillet {
-                radius: wall_distance,
-            }
-        } else {
-            RimBlend::Chamfer {
-                wall: wall_distance,
-                cap: cap_distance,
-            }
-        });
+    if let Some(error) = selection_error {
+        return Err(error);
     }
-    let canonical = build_revolved_rim_blend(wall, bottom_blend, top_blend, t)?;
-    let x_dir = support
-        .x_dir()
-        .try_normalize(1.0e-9)
-        .ok_or_else(|| BlendError::Degenerate("degenerate revolved wall frame".to_string()))?;
-    let y_dir = axis
-        .cross(&x_dir)
-        .try_normalize(1.0e-9)
-        .ok_or_else(|| BlendError::Degenerate("degenerate revolved wall frame".to_string()))?;
-    let rotation = nalgebra::Matrix3::from_columns(&[x_dir, y_dir, axis]);
-    let bottom_center = axis_origin + axis * rims[0].axial;
-    let transform = ocad_math::Rigid3::new(rotation, bottom_center.coords);
-    let result = ocad_build::transformed_body(&canonical, &transform);
-    validate_result(&result, t)?;
-    Ok(Some(result))
+    Ok(None)
 }
 
 fn rim_distances(
@@ -4121,6 +4454,57 @@ mod cylinder_rim_tests {
     }
 
     #[test]
+    fn sequential_mixed_rim_blends_preserve_existing_and_new() {
+        let base = ocad_build::prim::cylinder_solid(3.0, 5.0).unwrap();
+        let t = Tolerances::spike();
+        let original = std::f64::consts::PI * 45.0;
+        let first = fillet(&base, &[EdgeId(0)], 1.0, &t).unwrap();
+        assert!(fillet(&first, &[EdgeId(1)], 0.5, &t).is_err());
+        let second = fillet(&first, &[EdgeId(0)], 1.5, &t).unwrap();
+        let expected = original - rim_fillet_removed(3.0, 1.0) - rim_fillet_removed(3.0, 1.5);
+        let got = volume(&second, &t);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "vol={got} expected={expected}"
+        );
+        assert_eq!(second.topo().len_vertices(), 4);
+        assert_eq!(second.topo().len_edges(), 7);
+        assert_eq!(second.topo().len_faces(), 5);
+
+        let chamfered = chamfer(&base, &[EdgeId(0)], ChamferSpec::Symmetric(1.0), &t).unwrap();
+        let mixed = fillet(&chamfered, &[EdgeId(0)], 1.5, &t).unwrap();
+        let expected_mixed =
+            original - rim_chamfer_removed(3.0, 1.0, 1.0) - rim_fillet_removed(3.0, 1.5);
+        let got_mixed = volume(&mixed, &t);
+        assert!(
+            (got_mixed - expected_mixed).abs() < 1e-6,
+            "mixed vol={got_mixed} expected={expected_mixed}"
+        );
+        assert_eq!(mixed.topo().len_faces(), 5);
+
+        let twice = chamfer(&chamfered, &[EdgeId(0)], ChamferSpec::Symmetric(0.5), &t).unwrap();
+        let expected_twice =
+            original - rim_chamfer_removed(3.0, 1.0, 1.0) - rim_chamfer_removed(3.0, 0.5, 0.5);
+        let got_twice = volume(&twice, &t);
+        assert!(
+            (got_twice - expected_twice).abs() < 1e-6,
+            "twice vol={got_twice} expected={expected_twice}"
+        );
+
+        let rotation = Matrix3::new(1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0);
+        let rigid = ocad_math::Rigid3::new(rotation, Vector3::new(4.0, -3.0, 2.0));
+        let transformed = ocad_build::transformed_body(&base, &rigid);
+        let top = fillet(&transformed, &[EdgeId(0)], 1.0, &t).unwrap();
+        let both = fillet(&top, &[EdgeId(0)], 1.5, &t).unwrap();
+        let expected_both = original - rim_fillet_removed(3.0, 1.0) - rim_fillet_removed(3.0, 1.5);
+        let got_both = volume(&both, &t);
+        assert!(
+            (got_both - expected_both).abs() < 1e-6,
+            "transformed vol={got_both} expected={expected_both}"
+        );
+    }
+
+    #[test]
     fn oversized_and_degenerate_cylinder_rim_blends_are_refused() {
         let body = ocad_build::prim::cylinder_solid(3.0, 5.0).unwrap();
         let t = Tolerances::spike();
@@ -4405,6 +4789,38 @@ mod cone_rim_tests {
             count_surface(&cylinder_band, |s| matches!(s, Surface::Cone(_))),
             1
         );
+    }
+
+    #[test]
+    fn sequential_cone_rim_blends_preserve_existing_and_new() {
+        let base = ocad_build::prim::cone_solid(1.0, 3.0, 4.0).unwrap();
+        let t = Tolerances::spike();
+        let original = frustum_volume(1.0, 3.0, 4.0);
+        let first = fillet(&base, &[EdgeId(0)], 0.5, &t).unwrap();
+        let second = fillet(&first, &[EdgeId(0)], 0.6, &t).unwrap();
+        let expected = original
+            - cone_fillet_removed(1.0, 3.0, 4.0, true, 0.5)
+            - cone_fillet_removed(1.0, 3.0, 4.0, false, 0.6);
+        let got = volume(&second, &t);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "cone sequential vol={got} expected={expected}"
+        );
+        assert_eq!(second.topo().len_vertices(), 4);
+        assert_eq!(second.topo().len_edges(), 7);
+        assert_eq!(second.topo().len_faces(), 5);
+
+        let chamfered = chamfer(&base, &[EdgeId(0)], ChamferSpec::Symmetric(0.5), &t).unwrap();
+        let mixed = fillet(&chamfered, &[EdgeId(0)], 0.6, &t).unwrap();
+        let expected_mixed = original
+            - cone_chamfer_removed(1.0, 3.0, 4.0, true, 0.5, 0.5)
+            - cone_fillet_removed(1.0, 3.0, 4.0, false, 0.6);
+        let got_mixed = volume(&mixed, &t);
+        assert!(
+            (got_mixed - expected_mixed).abs() < 1e-6,
+            "cone mixed vol={got_mixed} expected={expected_mixed}"
+        );
+        assert_eq!(mixed.topo().len_faces(), 5);
     }
 
     #[test]

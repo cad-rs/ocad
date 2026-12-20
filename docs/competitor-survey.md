@@ -476,3 +476,5 @@
 - **OCCT / Mitcad** (`ChFiKPart_ComputeData_FilPlnCon.cxx`, `ChPlnCon.cxx`, `ChAsymPlnCon.cxx`; Mitcad `fillet-edge-overflow.md`, `chamfers.md`, `opencascade-patch-tests.md` 4508): `FilPlnCon` 用平面-圆锥求交得圆脊 (仅轴垂直平面圆类), 偏移后由球心到轴距离与半角选环面/球面; `ChPlnCon` 支持平面×圆锥倒角的距离/角度与锥面半角; Mitcad 补丁强调触点须留在面域内、边溢出/窄面消耗、同轴回转与倒角圆锥/环面退化 (如平面与同轴环面倒角退为锥面) 等边界.
 
 **本仓取舍**: 采用 SolidCore/cadrs 的“圆脊分类 + 子午半平面偏移交点”作为回转壁精确类骨架: 平面端盖与同轴圆柱/直圆锥台壁的任一圆周棱边都先在子午面求球心/触点, 圆角回转为环面、倒角回转为圆锥/圆柱 (半径相等) 或平面 (z 相等, 本仓当前不出现); 保留 springrep 的整圈棱边快速重建与严格落域拒绝, 不采用工具布尔; 参考 cadrs/springrep 记号但不用其实现代码, 以 ocad 自有 `BodyBuilder`/`Surface` 重建局部拓扑.
+
+- **顺序叠加与已有混合带识别补充 (2026-12-20)**: cadrs `rim_blend.rs:220-330` 对每条完整圆棱边独立要求两面为同轴平面/回转面、整圈连续且方向一致, 子午线求偏移交点后重建并对退出面域 fail-closed; springrep `rim.rs:59-120` 先统计顶点度数、校验单实体/单壳、端盖圆心/轴/面配对后再重建; 本仓顺序叠加据此在已有带一侧保留解析载体不重建, 由 `Torus` 小半径/中心/主半径或 `Cone/Cylinder` 两触点圆反推并校验已有混合参数, 只对新选未混合端圆求截面后整体重建 canonical 体.
