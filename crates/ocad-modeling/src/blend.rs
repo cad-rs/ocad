@@ -15,9 +15,9 @@
 //! their exact intersection; three convex fillets close with a spherical
 //! patch; three convex chamfers meet at their common plane point. The
 //! current coverage is one closed solid of planar single-loop faces or a
-//! plain plane-capped right cylinder or cone frustum; arbitrary curved
-//! faces, tangent-chain propagation, variable radius, setbacks and overflow
-//! are later slices.
+//! plain plane-capped right cylinder, cone frustum or apex cone; arbitrary
+//! curved faces, tangent-chain propagation, variable radius, setbacks and
+//! overflow are later slices.
 //!
 //! The geometry is pure and deterministic: inputs are immutable, every
 //! output is a new [`Body`], and failures are typed.
@@ -376,6 +376,9 @@ fn blend_dispatch(
     t: &Tolerances,
 ) -> Result<Body, BlendError> {
     if let Some(result) = try_blend_revolved_rims(body, edges, spec, t)? {
+        return Ok(result);
+    }
+    if let Some(result) = try_blend_apex_cone_rim(body, edges, spec, t)? {
         return Ok(result);
     }
     blend_planar(body, edges, spec, t)
@@ -960,6 +963,445 @@ fn try_blend_revolved_rims(
         return Err(error);
     }
     Ok(None)
+}
+
+fn try_blend_apex_cone_rim(
+    body: &Body,
+    edges: &[EdgeId],
+    spec: BlendSpec,
+    t: &Tolerances,
+) -> Result<Option<Body>, BlendError> {
+    let selected: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    if selected.is_empty()
+        || body.topo().len_solids() != 1
+        || body.topo().len_shells() != 1
+        || body.topo().len_faces() != 2
+        || body.topo().len_edges() != 3
+    {
+        return Ok(None);
+    }
+    let solid = body.solid(SolidId(0)).map_err(|_| BlendError::Missing)?;
+    if !solid.voids.is_empty() {
+        return Ok(None);
+    }
+    let shell_faces = body
+        .solid_faces(SolidId(0))
+        .map_err(|_| BlendError::Missing)?;
+    let mut wall_face = None;
+    let mut wall_cone = None;
+    let mut cap_face = None;
+    for use_ in shell_faces {
+        let geometry = body.face(use_.face).map_err(|_| BlendError::Missing)?;
+        match &geometry.surface {
+            Surface::Cone(cone) => {
+                if wall_face.is_some() {
+                    return Ok(None);
+                }
+                wall_face = Some(use_.face);
+                wall_cone = Some(cone.clone());
+            }
+            Surface::Plane(_) => {
+                if cap_face.is_some() {
+                    return Ok(None);
+                }
+                cap_face = Some(use_.face);
+            }
+            _ => return Ok(None),
+        }
+    }
+    let (Some(wall_face), Some(cone), Some(cap_face)) = (wall_face, wall_cone, cap_face) else {
+        return Ok(None);
+    };
+    if cone.semi_angle() <= 0.0 {
+        return Ok(None);
+    }
+    let axis = cone.axis();
+    let apex = cone.apex();
+    let tangent = ocad_math::deterministic::tan(cone.semi_angle());
+    if !tangent.is_finite() || tangent <= 0.0 {
+        return Ok(None);
+    }
+    let scale = scale_of(body);
+    let tol = match_tol(t, scale);
+    let mut edge_faces: BTreeMap<EdgeId, BTreeSet<FaceId>> = BTreeMap::new();
+    for use_ in shell_faces {
+        let loops = body
+            .topo()
+            .face_loops(use_.face)
+            .ok_or(BlendError::Missing)?;
+        for loop_ in loops {
+            for edge_use in &loop_.uses {
+                edge_faces
+                    .entry(edge_use.edge)
+                    .or_default()
+                    .insert(use_.face);
+            }
+        }
+    }
+    if edge_faces.len() != body.topo().len_edges() {
+        return Ok(None);
+    }
+    for &edge in &selected {
+        if !edge_faces.contains_key(&edge) {
+            return Err(BlendError::Missing);
+        }
+    }
+    let wall_loops = body
+        .topo()
+        .face_loops(wall_face)
+        .ok_or(BlendError::Missing)?;
+    if wall_loops.len() != 1 || wall_loops[0].uses.len() != 4 {
+        return Ok(None);
+    }
+    let mut counts: BTreeMap<EdgeId, usize> = BTreeMap::new();
+    for edge_use in &wall_loops[0].uses {
+        *counts.entry(edge_use.edge).or_default() += 1;
+    }
+    if counts.len() != 3 {
+        return Ok(None);
+    }
+    let mut rim_edge = None;
+    let mut rim_center = None;
+    let mut rim_radius = 0.0;
+    let mut rim_axial = 0.0;
+    let mut apex_vertex = None;
+    let mut seam_edge = None;
+    for (&edge, &count) in &counts {
+        let geometry = body.edge(edge).map_err(|_| BlendError::Missing)?;
+        if geometry.degenerated {
+            if count != 1 || apex_vertex.is_some() {
+                return Ok(None);
+            }
+            let vertex = body.topo().edge_start(edge).ok_or(BlendError::Missing)?;
+            let end = body.topo().edge_end(edge).ok_or(BlendError::Missing)?;
+            if vertex != end
+                || (body.point(vertex).map_err(|_| BlendError::Missing)? - apex).norm() > tol
+            {
+                return Ok(None);
+            }
+            apex_vertex = Some(vertex);
+            continue;
+        }
+        match &geometry.curve {
+            Curve3::Circle(circle) => {
+                if count != 1 || rim_edge.is_some() {
+                    return Ok(None);
+                }
+                let start = body.topo().edge_start(edge).ok_or(BlendError::Missing)?;
+                let end = body.topo().edge_end(edge).ok_or(BlendError::Missing)?;
+                if start != end
+                    || ((geometry.range.1 - geometry.range.0) - std::f64::consts::TAU).abs()
+                        > 1.0e-6
+                {
+                    return Ok(None);
+                }
+                let relative = circle.center() - apex;
+                let axial = relative.dot(&axis);
+                let radial = relative - axis * axial;
+                let expected_radius = axial * tangent;
+                if axial <= tol
+                    || radial.norm() > tol
+                    || expected_radius <= tol
+                    || (circle.radius() - expected_radius).abs() > tol
+                    || circle.normal().dot(&axis).abs() < 1.0 - 1.0e-7
+                {
+                    return Ok(None);
+                }
+                rim_edge = Some(edge);
+                rim_center = Some(circle.center());
+                rim_radius = expected_radius;
+                rim_axial = axial;
+            }
+            Curve3::Line(_) => {
+                if count != 2 || seam_edge.is_some() {
+                    return Ok(None);
+                }
+                seam_edge = Some(edge);
+            }
+            _ => return Ok(None),
+        }
+    }
+    let (Some(rim_edge), Some(center), Some(apex_vertex), Some(seam_edge)) =
+        (rim_edge, rim_center, apex_vertex, seam_edge)
+    else {
+        return Ok(None);
+    };
+    let rim_vertex = body
+        .topo()
+        .edge_start(rim_edge)
+        .ok_or(BlendError::Missing)?;
+    let seam_start = body
+        .topo()
+        .edge_start(seam_edge)
+        .ok_or(BlendError::Missing)?;
+    let seam_end = body.topo().edge_end(seam_edge).ok_or(BlendError::Missing)?;
+    if !((seam_start == rim_vertex && seam_end == apex_vertex)
+        || (seam_start == apex_vertex && seam_end == rim_vertex))
+    {
+        return Ok(None);
+    }
+    let adjacent = edge_faces.get(&rim_edge).ok_or(BlendError::Missing)?;
+    if adjacent.len() != 2 || !adjacent.contains(&wall_face) || !adjacent.contains(&cap_face) {
+        return Ok(None);
+    }
+    let cap_geometry = body.face(cap_face).map_err(|_| BlendError::Missing)?;
+    let Surface::Plane(plane) = &cap_geometry.surface else {
+        return Ok(None);
+    };
+    if plane.normal().dot(&axis).abs() < 1.0 - 1.0e-7
+        || (center - plane.origin()).dot(&plane.normal()).abs() > tol
+    {
+        return Ok(None);
+    }
+    let cap_loops = body
+        .topo()
+        .face_loops(cap_face)
+        .ok_or(BlendError::Missing)?;
+    if cap_loops.len() != 1 || cap_loops[0].uses.len() != 1 || cap_loops[0].uses[0].edge != rim_edge
+    {
+        return Ok(None);
+    }
+    for &edge in &selected {
+        if edge != rim_edge {
+            return Err(BlendError::Unsupported(
+                "only the base rim edge of an apex cone is blended in this class".to_string(),
+            ));
+        }
+    }
+    let wall = RevolvedWall {
+        radius_bottom: 0.0,
+        radius_top: rim_radius,
+        height: rim_axial,
+    };
+    let section = rim_section(wall, true);
+    let (wall_distance, cap_distance) = rim_distances(spec, wall_face, cap_face, &section, tol)?;
+    let blend = if matches!(spec, BlendSpec::Fillet { .. }) {
+        RimBlend::Fillet {
+            radius: wall_distance,
+        }
+    } else {
+        RimBlend::Chamfer {
+            wall: wall_distance,
+            cap: cap_distance,
+        }
+    };
+    let canonical = build_apex_cone_rim_blend(wall, blend, t)?;
+    let x_dir = cone
+        .x_dir()
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate apex cone frame".to_string()))?;
+    let y_dir = axis
+        .cross(&x_dir)
+        .try_normalize(1.0e-9)
+        .ok_or_else(|| BlendError::Degenerate("degenerate apex cone frame".to_string()))?;
+    let rotation = nalgebra::Matrix3::from_columns(&[x_dir, y_dir, axis]);
+    let transform = ocad_math::Rigid3::new(rotation, apex.coords);
+    let result = ocad_build::transformed_body(&canonical, &transform);
+    validate_result(&result, t)?;
+    Ok(Some(result))
+}
+
+fn build_apex_cone_rim_blend(
+    wall: RevolvedWall,
+    blend: RimBlend,
+    t: &Tolerances,
+) -> Result<Body, BlendError> {
+    let height = wall.height;
+    let radius_top = wall.radius_top;
+    let tol = match_tol(t, wall.scale());
+    let (sin_a, cos_a) = wall.sin_cos_alpha();
+    let alpha = ocad_math::deterministic::atan2(radius_top, height);
+    let (r_cap_top, z_wall_top, r_wall_top) = match blend {
+        RimBlend::Fillet { radius: r } => {
+            let r_cap = radius_top - r * (1.0 + sin_a) / cos_a;
+            let z_wall = height - r * (1.0 + sin_a);
+            (r_cap, z_wall, r_cap + r * cos_a)
+        }
+        RimBlend::Chamfer { wall: wall_d, cap } => (
+            radius_top - cap,
+            height - wall_d * cos_a,
+            radius_top - wall_d * sin_a,
+        ),
+    };
+    if !(r_cap_top > tol && r_wall_top > tol) {
+        return Err(BlendError::InvalidInput(
+            "the blend size does not fit the apex cone end radius".to_string(),
+        ));
+    }
+    if z_wall_top <= tol || height - z_wall_top <= tol {
+        return Err(BlendError::InvalidInput(
+            "the blend size leaves no apex cone wall".to_string(),
+        ));
+    }
+    if (r_wall_top - wall.radius_at(z_wall_top)).abs() > tol {
+        return Err(BlendError::Degenerate(
+            "a blend contact left the apex cone wall".to_string(),
+        ));
+    }
+    let x = Vector3::new(1.0, 0.0, 0.0);
+    let y = Vector3::new(0.0, 1.0, 0.0);
+    let z = Vector3::new(0.0, 0.0, 1.0);
+    let mut b = BodyBuilder::new();
+    let v_apex = b.add_vertex(Point3::origin());
+    let v_wt = b.add_vertex(Point3::new(r_wall_top, 0.0, z_wall_top));
+    let v_tcap = b.add_vertex(Point3::new(r_cap_top, 0.0, height));
+    let add_circle = |b: &mut BodyBuilder,
+                      center_z: f64,
+                      r: f64,
+                      vertex: VertexId|
+     -> Result<EdgeId, BlendError> {
+        let circle = Circle3::try_new(Point3::new(0.0, 0.0, center_z), x, y, r)
+            .map_err(|_| BlendError::Degenerate("degenerate apex blend circle".to_string()))?;
+        b.add_edge(
+            Curve3::Circle(circle),
+            (0.0, std::f64::consts::TAU),
+            vertex,
+            vertex,
+            t,
+        )
+        .map_err(map_build_error)
+    };
+    let e_wt = add_circle(&mut b, z_wall_top, r_wall_top, v_wt)?;
+    let e_tcap = add_circle(&mut b, height, r_cap_top, v_tcap)?;
+    let e_apex = b.add_degenerated_edge(v_apex, t).map_err(map_build_error)?;
+    let p_apex = Point3::origin();
+    let p_wt = Point3::new(r_wall_top, 0.0, z_wall_top);
+    let wall_delta = p_wt - p_apex;
+    let wall_length = wall_delta.norm();
+    if wall_length <= tol || !wall_length.is_finite() {
+        return Err(BlendError::Degenerate(
+            "apex cone seam has no length".to_string(),
+        ));
+    }
+    let wall_line = Line3::try_new(p_apex, wall_delta / wall_length)
+        .map_err(|_| BlendError::Degenerate("degenerate apex cone seam".to_string()))?;
+    let e_wall_seam = b
+        .add_edge(Curve3::Line(wall_line), (0.0, wall_length), v_apex, v_wt, t)
+        .map_err(map_build_error)?;
+    let (surface, seam) = match blend {
+        RimBlend::Fillet { radius: r } => {
+            let center_z = height - r;
+            let torus = Torus::try_new(Point3::new(0.0, 0.0, center_z), x, y, z, r_cap_top, r)
+                .map_err(|_| BlendError::Degenerate("degenerate rim fillet torus".to_string()))?;
+            let seam_circle = Circle3::try_new(Point3::new(r_cap_top, 0.0, center_z), x, z, r)
+                .map_err(|_| BlendError::Degenerate("degenerate rim fillet seam".to_string()))?;
+            let seam = b
+                .add_edge(
+                    Curve3::Circle(seam_circle),
+                    (
+                        2.0 * std::f64::consts::PI - alpha,
+                        2.5 * std::f64::consts::PI,
+                    ),
+                    v_wt,
+                    v_tcap,
+                    t,
+                )
+                .map_err(map_build_error)?;
+            (Surface::Torus(torus), seam)
+        }
+        RimBlend::Chamfer { .. } => {
+            let surface = revolved_linear_surface(z_wall_top, r_wall_top, height, r_cap_top, tol)?;
+            let p_tcap = Point3::new(r_cap_top, 0.0, height);
+            let delta = p_tcap - p_wt;
+            let length = delta.norm();
+            if length <= tol || !length.is_finite() {
+                return Err(BlendError::Degenerate(
+                    "a rim blend seam has no length".to_string(),
+                ));
+            }
+            let line = Line3::try_new(p_wt, delta / length)
+                .map_err(|_| BlendError::Degenerate("degenerate rim seam".to_string()))?;
+            let seam = b
+                .add_edge(Curve3::Line(line), (0.0, length), v_wt, v_tcap, t)
+                .map_err(map_build_error)?;
+            (surface, seam)
+        }
+    };
+    let wall_surface = Cone::try_new(Point3::origin(), z, x, y, alpha)
+        .map_err(|_| BlendError::Degenerate("degenerate apex cone wall".to_string()))?;
+    let f_wall = b
+        .add_face(
+            Surface::Cone(wall_surface),
+            true,
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: e_wt,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: e_wall_seam,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: e_apex,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: e_wall_seam,
+                        sense: Sense::Forward,
+                    },
+                ],
+            }],
+            t,
+        )
+        .map_err(map_build_error)?;
+    let f_band = b
+        .add_face(
+            surface,
+            true,
+            vec![Loop {
+                uses: vec![
+                    EdgeUse {
+                        edge: e_tcap,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: seam,
+                        sense: Sense::Reversed,
+                    },
+                    EdgeUse {
+                        edge: e_wt,
+                        sense: Sense::Forward,
+                    },
+                    EdgeUse {
+                        edge: seam,
+                        sense: Sense::Forward,
+                    },
+                ],
+            }],
+            t,
+        )
+        .map_err(map_build_error)?;
+    let top_plane = Plane::try_new(Point3::new(0.0, 0.0, height), x, y)
+        .map_err(|_| BlendError::Degenerate("degenerate top cap plane".to_string()))?;
+    let f_top = b
+        .add_face(
+            Surface::Plane(top_plane),
+            true,
+            vec![Loop {
+                uses: vec![EdgeUse {
+                    edge: e_tcap,
+                    sense: Sense::Forward,
+                }],
+            }],
+            t,
+        )
+        .map_err(map_build_error)?;
+    let shell = b
+        .add_shell(
+            vec![f_wall, f_band, f_top]
+                .into_iter()
+                .map(|face| FaceUse {
+                    face,
+                    sense: Sense::Forward,
+                })
+                .collect(),
+            t,
+        )
+        .map_err(map_build_error)?;
+    b.add_solid(shell).map_err(map_build_error)?;
+    Ok(b.build())
 }
 
 fn rim_distances(
@@ -3298,6 +3740,19 @@ fn validate_result(body: &Body, t: &Tolerances) -> Result<(), BlendError> {
     for i in 0..body.topo().len_edges() {
         let edge = EdgeId(i as u32);
         let entries = usage.get(&edge).map(Vec::as_slice).unwrap_or(&[]);
+        if body
+            .edge(edge)
+            .map(|geometry| geometry.degenerated)
+            .unwrap_or(false)
+        {
+            if entries.len() != 1 {
+                return Err(BlendError::InvalidResult(format!(
+                    "degenerated edge {edge:?} is used {} times",
+                    entries.len()
+                )));
+            }
+            continue;
+        }
         let fwd = entries.iter().filter(|(_, f)| *f).count();
         let rev = entries.len() - fwd;
         if entries.len() != 2 || fwd != 1 || rev != 1 {
@@ -4833,5 +5288,72 @@ mod cone_rim_tests {
         assert!(fillet(&body, &[EdgeId(1)], 0.2, &t).is_err());
         let short = ocad_build::prim::cone_solid(1.0, 3.0, 0.8).unwrap();
         assert!(fillet(&short, &[EdgeId(0), EdgeId(2)], 0.5, &t).is_err());
+    }
+
+    #[test]
+    fn apex_cone_rim_fillet_and_chamfer_exact_volume() {
+        let t = Tolerances::spike();
+        let body = ocad_build::prim::cone_solid(3.0, 0.0, 4.0).unwrap();
+        let original = std::f64::consts::PI * 3.0 * 3.0 * 4.0 / 3.0;
+        let r = 0.5;
+        let rounded = fillet(&body, &[EdgeId(0)], r, &t).unwrap();
+        let expected_rounded = original - cone_fillet_removed(0.0, 3.0, 4.0, true, r);
+        let got_rounded = volume(&rounded, &t);
+        assert!(
+            (got_rounded - expected_rounded).abs() < 1e-6,
+            "apex fillet vol={got_rounded} expected={expected_rounded}"
+        );
+        assert_eq!(rounded.topo().len_vertices(), 3);
+        assert_eq!(rounded.topo().len_edges(), 5);
+        assert_eq!(rounded.topo().len_faces(), 3);
+        assert_eq!(
+            count_surface(&rounded, |s| matches!(s, Surface::Torus(_))),
+            1
+        );
+        assert_eq!(
+            count_surface(&rounded, |s| matches!(s, Surface::Cone(_))),
+            1
+        );
+        assert_eq!(
+            count_surface(&rounded, |s| matches!(s, Surface::Plane(_))),
+            1
+        );
+
+        let d = 0.5;
+        let chamfered = chamfer(&body, &[EdgeId(0)], ChamferSpec::Symmetric(d), &t).unwrap();
+        let expected_chamfered = original - cone_chamfer_removed(0.0, 3.0, 4.0, true, d, d);
+        let got_chamfered = volume(&chamfered, &t);
+        assert!(
+            (got_chamfered - expected_chamfered).abs() < 1e-6,
+            "apex chamfer vol={got_chamfered} expected={expected_chamfered}"
+        );
+        assert_eq!(chamfered.topo().len_faces(), 3);
+        assert_eq!(
+            count_surface(&chamfered, |s| matches!(s, Surface::Cone(_))),
+            2
+        );
+
+        let two = chamfer(&body, &[EdgeId(0)], ChamferSpec::TwoDistances(0.4, 0.7), &t).unwrap();
+        let expected_two = original - cone_chamfer_removed(0.0, 3.0, 4.0, true, 0.4, 0.7);
+        let got_two = volume(&two, &t);
+        assert!(
+            (got_two - expected_two).abs() < 1e-6,
+            "apex two-distance vol={got_two} expected={expected_two}"
+        );
+
+        let rotation = Matrix3::new(1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0);
+        let rigid = ocad_math::Rigid3::new(rotation, Vector3::new(2.0, -4.0, 1.0));
+        let transformed = ocad_build::transformed_body(&body, &rigid);
+        let transformed_out = fillet(&transformed, &[EdgeId(0)], r, &t).unwrap();
+        let got_transformed = volume(&transformed_out, &t);
+        assert!(
+            (got_transformed - expected_rounded).abs() < 1e-6,
+            "transformed apex vol={got_transformed} expected={expected_rounded}"
+        );
+        assert_eq!(transformed_out.topo().len_faces(), 3);
+
+        assert!(fillet(&body, &[EdgeId(0)], 2.0, &t).is_err());
+        assert!(chamfer(&body, &[EdgeId(0)], ChamferSpec::Symmetric(3.0), &t).is_err());
+        assert!(fillet(&body, &[EdgeId(1)], r, &t).is_err());
     }
 }
