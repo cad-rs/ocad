@@ -8674,6 +8674,75 @@ ENDSEC;\nEND-ISO-10303-21;\n";
     }
 
     #[test]
+    fn scaled_surface_replica_pcurves_follow_the_scaled_parameters() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#1,2.,*);\n\
+#7=SURFACE_REPLICA('',#5,#6);\n\
+#8=CARTESIAN_POINT('',(2.,0.,0.));\n\
+#9=VERTEX_POINT('',#8);\n\
+#10=CIRCLE('',#4,2.);\n\
+#11=CARTESIAN_POINT('',(0.,0.));\n\
+#12=DIRECTION('',(1.,0.));\n\
+#13=AXIS2_PLACEMENT_2D('',#11,#12);\n\
+#14=CIRCLE('',#13,1.);\n\
+#15=DEFINITIONAL_REPRESENTATION('',(#14),$);\n\
+#16=PCURVE('',#7,#15);\n\
+#17=SURFACE_CURVE('',#10,(#16),.PCURVE_S1.);\n\
+#18=EDGE_CURVE('',#9,#9,#17,.T.);\n\
+#19=ORIENTED_EDGE('',*,*,#18,.T.);\n\
+#20=EDGE_LOOP('',(#19));\n\
+#21=FACE_OUTER_BOUND('',#20,.T.);\n\
+#22=ADVANCED_FACE('',(#21),#7,.T.);\n\
+#23=CLOSED_SHELL('',(#22));\n\
+#24=MANIFOLD_SOLID_BREP('',#23);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text);
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let body = solid_body(&file, 24, &Tolerances::spike()).unwrap();
+        assert_eq!(body.topo().len_faces(), 1);
+        assert_eq!(body.topo().len_edges(), 1);
+        let face = FaceId(0);
+        let edge = EdgeId(0);
+        let pcurve = body.face_pcurve(face, edge).expect("attached pcurve");
+        let Curve2::Circle(circle) = &pcurve.curve else {
+            panic!("expected circle pcurve, got {:?}", pcurve.curve);
+        };
+        assert!(
+            (circle.radius() - 2.0).abs() < 1e-12,
+            "pcurve radius {}",
+            circle.radius()
+        );
+        for t in [0.0, 0.4, 1.7] {
+            let uv = body.edge_parameter_to_uv(face, edge, t).unwrap();
+            let expected = nalgebra::Point2::new(2.0 * t.cos(), 2.0 * t.sin());
+            assert!(
+                (uv - expected).norm() < 1e-9,
+                "t={t}: uv {uv:?} vs {expected:?}"
+            );
+        }
+        let written =
+            crate::write::write_step(&[&body], &crate::write::StepWriteOptions::default()).unwrap();
+        let back = parse_text(&written);
+        let bodies = back.instantiated_bodies(&Tolerances::spike()).unwrap();
+        assert_eq!(bodies.len(), 1);
+        let back_face = FaceId(0);
+        let back_edge = EdgeId(0);
+        let back_uv = bodies[0]
+            .edge_parameter_to_uv(back_face, back_edge, 0.4)
+            .unwrap();
+        let expected = nalgebra::Point2::new(2.0 * 0.4f64.cos(), 2.0 * 0.4f64.sin());
+        assert!(
+            (back_uv - expected).norm() < 1e-8,
+            "{back_uv:?} vs {expected:?}"
+        );
+    }
+
+    #[test]
     fn pcurve_parameter_transform_reflects_reversed_trimmed_axes() {
         let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
 #1=CARTESIAN_POINT('',(0.,0.,0.));\n\

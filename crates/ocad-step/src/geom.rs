@@ -5250,40 +5250,69 @@ impl GeometryMapper {
         };
         let transform = self.replica_transform(operator_id)?;
         let replicated = self.replicate_surface(&parent, transform, 0)?;
-        let window_scale = match &parent {
-            MappedSurface::Revolution { basis, .. } => (
-                1.0,
-                self.mapped_curve_of(*basis)
-                    .map(|curve| mapped_curve_parameter_scale(&curve, transform.scale))
-                    .unwrap_or(1.0),
-            ),
-            MappedSurface::Extrusion { basis, .. } => (
-                self.mapped_curve_of(*basis)
-                    .map(|curve| mapped_curve_parameter_scale(&curve, transform.scale))
-                    .unwrap_or(1.0),
-                transform.scale,
-            ),
-            _ => (1.0, 1.0),
-        };
+        let scaling = self.surface_replica_parameter_scaling(&parent, transform.scale);
         if let Some((u1, u2, v1, v2)) = self.file.model.surface_window(parent_id) {
             self.file.model.surface_windows.insert(
                 id,
                 (
-                    u1 * window_scale.0,
-                    u2 * window_scale.0,
-                    v1 * window_scale.1,
-                    v2 * window_scale.1,
+                    u1 * scaling.0,
+                    u2 * scaling.0,
+                    v1 * scaling.1,
+                    v2 * scaling.1,
                 ),
             );
         }
         if self.file.model.surface_flipped(parent_id) {
             self.file.model.flipped_surfaces.insert(id);
         }
-        if let Some(transform) = self.file.model.surface_transform(parent_id) {
-            self.file.model.surface_transforms.insert(id, transform);
+        let parent_transform = self.file.model.surface_transform(parent_id).or_else(|| {
+            let scales = (scaling.0 - 1.0).abs() > 1e-12 || (scaling.1 - 1.0).abs() > 1e-12;
+            scales.then(|| self.live_surface_parameter_transform(&parent, 8))
+        });
+        if let Some((uf, us, vf, vs)) = parent_transform {
+            self.file.model.surface_transforms.insert(
+                id,
+                (
+                    uf * scaling.0,
+                    us * scaling.0,
+                    vf * scaling.1,
+                    vs * scaling.1,
+                ),
+            );
         }
         self.built.insert(id, Built::Surface(replicated));
         Ok(())
+    }
+
+    /// Parameter factors of a positive uniform surface scaling: the scaled
+    /// carrier satisfies `S'(du * u, dv * v) = scale(S(u, v))`. Planes scale
+    /// both parameters, cylinders and cones only their axial parameter, and
+    /// swept surfaces follow their basis curve.
+    fn surface_replica_parameter_scaling(
+        &mut self,
+        surface: &MappedSurface,
+        scale: f64,
+    ) -> (f64, f64) {
+        match surface {
+            MappedSurface::Plane(_) => (scale, scale),
+            MappedSurface::Cylinder(_) | MappedSurface::Cone(_) => (1.0, scale),
+            MappedSurface::Sphere(_) | MappedSurface::Torus(_) | MappedSurface::Spline(_) => {
+                (1.0, 1.0)
+            }
+            MappedSurface::Revolution { basis, .. } => (
+                1.0,
+                self.mapped_curve_of(*basis)
+                    .map(|curve| mapped_curve_parameter_scale(&curve, scale))
+                    .unwrap_or(1.0),
+            ),
+            MappedSurface::Extrusion { basis, .. } => (
+                self.mapped_curve_of(*basis)
+                    .map(|curve| mapped_curve_parameter_scale(&curve, scale))
+                    .unwrap_or(1.0),
+                scale,
+            ),
+            MappedSurface::Offset { .. } => (1.0, 1.0),
+        }
     }
 
     fn replicate_surface(
@@ -5297,18 +5326,35 @@ impl GeometryMapper {
         }
         let scale = transform.scale;
         Ok(match surface {
-            MappedSurface::Plane(plane) => {
-                let rigid = transform.rigid().ok_or(Skip::UnsupportedGeometry)?;
-                MappedSurface::Plane(plane.transformed(&rigid.to_math()))
-            }
-            MappedSurface::Cylinder(cylinder) => {
-                let rigid = transform.rigid().ok_or(Skip::UnsupportedGeometry)?;
-                MappedSurface::Cylinder(cylinder.transformed(&rigid.to_math()))
-            }
-            MappedSurface::Cone(cone) => {
-                let rigid = transform.rigid().ok_or(Skip::UnsupportedGeometry)?;
-                MappedSurface::Cone(cone.transformed(&rigid.to_math()))
-            }
+            MappedSurface::Plane(plane) => MappedSurface::Plane(
+                Plane::try_new(
+                    transform.point(plane.origin()),
+                    direction_or_err(transform.direction(plane.u_dir()))?,
+                    direction_or_err(transform.direction(plane.v_dir()))?,
+                )
+                .map_err(|_| Skip::Bad("replicated plane did not validate"))?,
+            ),
+            MappedSurface::Cylinder(cylinder) => MappedSurface::Cylinder(
+                Cylinder::try_new(
+                    transform.point(cylinder.origin()),
+                    direction_or_err(transform.direction(cylinder.axis()))?,
+                    direction_or_err(transform.direction(cylinder.x_dir()))?,
+                    direction_or_err(transform.direction(cylinder.y_dir()))?,
+                    cylinder.radius() * scale,
+                )
+                .map_err(|_| Skip::Bad("replicated cylinder did not validate"))?,
+            ),
+            MappedSurface::Cone(cone) => MappedSurface::Cone(
+                Cone::try_new(
+                    transform.point(cone.apex()),
+                    direction_or_err(transform.direction(cone.axis()))?,
+                    direction_or_err(transform.direction(cone.x_dir()))?,
+                    direction_or_err(transform.direction(cone.y_dir()))?,
+                    cone.semi_angle(),
+                )
+                .map_err(|_| Skip::Bad("replicated cone did not validate"))?
+                .with_v_zero(cone.v_zero() * scale),
+            ),
             MappedSurface::Sphere(sphere) => MappedSurface::Sphere(
                 Sphere::try_new(
                     transform.point(sphere.center()),
@@ -7983,6 +8029,91 @@ ENDSEC;\nEND-ISO-10303-21;\n";
         let (u1, u2, v1, v2) = file.surface_window(27).expect("extrusion window");
         assert!(close(u1, 0.0) && close(u2, 2.0), "{u1} {u2}");
         assert!(close(v1, 0.0) && close(v2, 6.0), "{v1} {v2}");
+    }
+
+    #[test]
+    fn scaled_analytic_surface_replicas_scale_parameters() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('X'));ENDSEC;\nDATA;\n\
+#1=CARTESIAN_POINT('',(0.,0.,0.));\n\
+#2=DIRECTION('',(0.,0.,1.));\n\
+#3=DIRECTION('',(1.,0.,0.));\n\
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+#5=PLANE('',#4);\n\
+#6=CYLINDRICAL_SURFACE('',#4,2.);\n\
+#7=CONICAL_SURFACE('',#4,1.,0.7853981633974483);\n\
+#8=CARTESIAN_POINT('',(10.,0.,0.));\n\
+#9=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',*,*,#8,2.,*);\n\
+#10=SURFACE_REPLICA('',#5,#9);\n\
+#11=SURFACE_REPLICA('',#6,#9);\n\
+#12=SURFACE_REPLICA('',#7,#9);\n\
+#13=RECTANGULAR_TRIMMED_SURFACE('',#5,0.,2.,0.,1.,.F.,.T.);\n\
+#14=SURFACE_REPLICA('',#13,#9);\n\
+#15=RECTANGULAR_TRIMMED_SURFACE('',#6,0.,1.5707963267948966,0.,2.,.F.,.T.);\n\
+#16=SURFACE_REPLICA('',#15,#9);\n\
+#17=POINT_ON_SURFACE('',#11,0.,3.);\n\
+#18=POINT_ON_SURFACE('',#12,0.,1.);\n\
+#19=POINT_ON_SURFACE('',#10,1.5,0.25);\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let file = parse_text(text).unwrap();
+        assert!(file.unsupported.is_empty(), "{:?}", file.unsupported);
+        let tau = std::f64::consts::TAU;
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let close = |value: f64, expected: f64| (value - expected).abs() < 1e-12;
+        let transform = |id: u64| file.model.surface_transform(id).unwrap();
+        let (uf, us, vf, vs) = transform(10);
+        assert!(close(uf, 2.0) && close(us, 0.0), "{uf} {us}");
+        assert!(close(vf, 2.0) && close(vs, 0.0), "{vf} {vs}");
+        let (uf, us, vf, vs) = transform(11);
+        assert!(close(uf, 1.0) && close(us, 0.0), "{uf} {us}");
+        assert!(close(vf, 2.0) && close(vs, 0.0), "{vf} {vs}");
+        let (uf, us, vf, vs) = transform(12);
+        assert!(close(uf, 1.0) && close(us, 0.0), "{uf} {us}");
+        assert!(close(vf, 2.0) && close(vs, 2.0), "{vf} {vs}");
+        let (uf, us, vf, vs) = transform(14);
+        assert!(close(uf, -2.0) && close(us, 0.0), "{uf} {us}");
+        assert!(close(vf, 2.0) && close(vs, 0.0), "{vf} {vs}");
+        let (uf, us, vf, vs) = transform(16);
+        assert!(close(uf, -1.0) && close(us, tau), "{uf} {us}");
+        assert!(close(vf, 2.0) && close(vs, 0.0), "{vf} {vs}");
+        let (u1, u2, v1, v2) = file.surface_window(14).expect("plane replica window");
+        assert!(close(u1, 0.0) && close(u2, 4.0), "{u1} {u2}");
+        assert!(close(v1, 0.0) && close(v2, 2.0), "{v1} {v2}");
+        let (u1, u2, v1, v2) = file.surface_window(16).expect("cylinder replica window");
+        assert!(close(u1, 0.0) && close(u2, half_pi), "{u1} {u2}");
+        assert!(close(v1, 0.0) && close(v2, 4.0), "{v1} {v2}");
+        let Some(MappedSurface::Plane(plane)) = file.model.surface(10) else {
+            panic!("expected replicated plane");
+        };
+        assert!((plane.origin() - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        let Some(MappedSurface::Cylinder(cylinder)) = file.model.surface(11) else {
+            panic!("expected replicated cylinder");
+        };
+        assert!((cylinder.origin() - Point3::new(10.0, 0.0, 0.0)).norm() < 1e-12);
+        assert!(close(cylinder.radius(), 4.0));
+        let Some(MappedSurface::Cone(cone)) = file.model.surface(12) else {
+            panic!("expected replicated cone");
+        };
+        assert!((cone.apex() - Point3::new(10.0, 0.0, -2.0)).norm() < 1e-12);
+        assert!(close(cone.v_zero(), 2.0));
+        let point = |id: u64| match file.model.point(id) {
+            Some(MappedPoint::P3(point)) => *point,
+            other => panic!("expected 3D point for #{id}, got {other:?}"),
+        };
+        assert!(
+            (point(17) - Point3::new(14.0, 0.0, 6.0)).norm() < 1e-12,
+            "{:?}",
+            point(17)
+        );
+        assert!(
+            (point(18) - Point3::new(14.0, 0.0, 2.0)).norm() < 1e-12,
+            "{:?}",
+            point(18)
+        );
+        assert!(
+            (point(19) - Point3::new(13.0, 0.5, 0.0)).norm() < 1e-12,
+            "{:?}",
+            point(19)
+        );
     }
 
     #[test]
